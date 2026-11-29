@@ -4,13 +4,18 @@
         <OutputType>Exe</OutputType>
         <TargetFramework>net10.0</TargetFramework>
         <ImplicitUsings>enable</ImplicitUsings>
-        <Nullable>enable</Nullable>
+        <!-- Annotations only: nullable flow analysis was about 40% of compile time. -->
+        <Nullable>annotations</Nullable>
         <AllowUnsafeBlocks>True</AllowUnsafeBlocks>
         <PlatformTarget>x64</PlatformTarget>
         <PublishAot>true</PublishAot>
         <InvariantGlobalization>true</InvariantGlobalization>
         <StripSymbols>true</StripSymbols>
         <ControlFlowGuard>Guard</ControlFlowGuard>
+        <!-- The Roslyn trim/AOT analyzers tripled compile time; ILC still reports trim/AOT warnings at publish. -->
+        <EnableTrimAnalyzer>false</EnableTrimAnalyzer>
+        <EnableAotAnalyzer>false</EnableAotAnalyzer>
+        <EnableSingleFileAnalyzer>false</EnableSingleFileAnalyzer>
     </PropertyGroup>
 
     <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Debug|AnyCPU'">
