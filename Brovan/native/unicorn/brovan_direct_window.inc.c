@@ -65,6 +65,7 @@ static void brov_window_lock(void)
 {
     while (atomic_xchg(&g_brov_window.lock, 1) != 0) {
         while (atomic_read(&g_brov_window.lock) != 0) {
+            brov_cpu_relax();
         }
     }
 }

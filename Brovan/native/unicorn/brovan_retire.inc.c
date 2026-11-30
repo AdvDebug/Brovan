@@ -104,6 +104,7 @@ static void brov_retire_list_lock(struct uc_struct *uc)
 {
     while (atomic_xchg(&uc->brov_retire_lock, 1) != 0) {
         while (atomic_read(&uc->brov_retire_lock) != 0) {
+            brov_cpu_relax();
         }
     }
 }

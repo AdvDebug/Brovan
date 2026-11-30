@@ -18,6 +18,7 @@
 #define smp_wmb() __atomic_thread_fence(__ATOMIC_RELEASE)
 #define smp_rmb() __atomic_thread_fence(__ATOMIC_ACQUIRE)
 #endif
+#define brov_cpu_relax() cpu_relax()
 
 #ifndef atomic_rcu_read__nocheck
 #define atomic_rcu_read__nocheck(ptr, valptr) __atomic_load(ptr, valptr, __ATOMIC_ACQUIRE)
@@ -36,6 +37,8 @@
 #define smp_mb() __faststorefence()
 #define smp_wmb() _ReadWriteBarrier()
 #define smp_rmb() _ReadWriteBarrier()
+/* The cpu_relax of qemu/processor.h has no pause for MSVC. */
+#define brov_cpu_relax() _mm_pause()
 
 /* Under /volatile:ms, the x64 default, a volatile read acquires and a volatile write releases. */
 #undef atomic_read

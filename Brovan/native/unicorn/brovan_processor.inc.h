@@ -60,6 +60,7 @@ static inline void brov_tlb_lock(CPUState *cpu)
     }
     while (atomic_xchg(&cpu->brov_run.tlb_lock, 1) != 0) {
         while (atomic_read(&cpu->brov_run.tlb_lock) != 0) {
+            brov_cpu_relax();
         }
     }
 }
