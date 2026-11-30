@@ -555,7 +555,7 @@ replace-all|qemu/include/qemu/atomic128.h|    Int128 save = *ptr;|    Int128 sav
 
 # Brovan's own guest memory ops ask for their order through brov_gen_order_before, as tcg_gen_qemu_ld and st do.
 replace-all|qemu/tcg/tcg-op.c|static void tcg_gen_req_mo(TCGContext *tcg_ctx, TCGBar type)|extern void tcg_gen_req_mo(TCGContext *tcg_ctx, TCGBar type)
-insert-after|qemu/include/tcg/tcg-op.h|void tcg_gen_mb(TCGContext *tcg_ctx, TCGBar);|void tcg_gen_req_mo(TCGContext *tcg_ctx, TCGBar type);
+insert-before|qemu/include/tcg/tcg-op.h|#include "brovan_order.inc.h"|void tcg_gen_req_mo(TCGContext *tcg_ctx, TCGBar type);
 insert-after|qemu/x86_64.h|#define tcg_gen_mb tcg_gen_mb_x86_64|#define tcg_gen_req_mo tcg_gen_req_mo_x86_64
 insert-after|qemu/aarch64.h|#define tcg_gen_mb tcg_gen_mb_aarch64|#define tcg_gen_req_mo tcg_gen_req_mo_aarch64
 
