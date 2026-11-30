@@ -111,11 +111,14 @@ namespace Brovan.Core.Emulation
 
         void DiscardRun(HostDiscardRuns.Run Run, T Block);
 
+        // The block can discard again, after a pin or an alias left: the pages that left meanwhile go now.
+        void DiscardableAgain(T Block);
+    }
+
+    internal interface IPageBackingSite<T> where T : BackingBlock
+    {
         // A live page of the block left: the binding's own per-page state, such as a window slot.
         void PageLeft(T Block, IntPtr HostPage);
-
-        // An alias page left a block that can discard again: the pages that left meanwhile go now.
-        void AliasLeft(T Block);
 
         void MarkPageDirty(ulong Guest);
 
@@ -139,145 +142,55 @@ namespace Brovan.Core.Emulation
             public long SealedAt;
         }
 
-        private const ulong PageSize = 0x1000;
-
         private readonly BackingTable<T> _table;
         private readonly IBackingFreeSite<T> _site;
-        private readonly GuestPaging _paging;
         private readonly List<IntPtr> _released = new();
-        private readonly LinkedList<BackingBlock> _parkedBlocks = new();
         private readonly Queue<Batch> _sealed = new();
         private Batch _open;
-        private IBackendHost _host;
+        private IFreeQuiescence _host;
         private ulong _deferredBytes;
         private int _sealedCount;
 
         public readonly HostDiscardRuns Discards = new();
 
-        public BackingFrees(BackingTable<T> Table, IBackingFreeSite<T> Site, GuestPaging Paging)
+        public BackingFrees(BackingTable<T> Table, IBackingFreeSite<T> Site)
         {
             _table = Table;
             _site = Site;
-            _paging = Paging;
         }
 
-        public void UseHost(IBackendHost Host) => _host = Host;
+        public void UseHost(IFreeQuiescence Host) => _host = Host;
 
         public bool HasDeferred => Volatile.Read(ref _sealedCount) != 0 || _open != null;
 
-        // A worker can still copy through a page it found before the unmap, so deferred host memory goes once every
-        // other worker has passed a quiescent point. A page committed again before that is zeroed in place instead.
+        // A reader can still copy through a page it found before the unmap, so deferred host memory goes once every
+        // reader has passed a quiescent point. A page committed again before that is zeroed in place instead.
         private bool Defers => _host != null && _host.DefersHostFrees;
 
         public void Released(IntPtr Base) => _released.Add(Base);
 
-        public void AddLive(T Block, int Pages)
-        {
-            if (Block.LivePages == 0)
-                Unpark(Block);
-            Block.LivePages += Pages;
-        }
+        public void DiscardableAgain(T Block) => _site.DiscardableAgain(Block);
 
-        // The page has left the page map. A parked page keeps its partition mapping, and its record holds one block
-        // reference until it is revived or dropped.
-        public void ReleasePage(ulong Guest, GuestPage Page, bool Park)
+        public void Unpin(IntPtr Base)
         {
-            if (Page.OwnedBacking == IntPtr.Zero || !_table.TryGet(Page.OwnedBacking, out T Block))
+            if (!_table.TryGet(Base, out T Block) || Block.Pins == 0)
                 return;
 
-            if (Page.IsAlias)
-            {
-                Block.AliasPages--;
-            }
-            else
-            {
-                Block.LivePages--;
-                _site.PageLeft(Block, Page.HostPage);
-                if (Park)
-                {
-                    Block.ParkedPages++;
-                    _paging.Park(Guest, Page);
-                }
-                if (Block.LivePages == 0 && Block.ParkedPages != 0)
-                    KeepParked(Block);
-            }
+            Block.Pins--;
+            if (Block.IsReferenced && Block.IsDiscardable)
+                _site.DiscardableAgain(Block);
+            FreeIfUnreferenced(Base, Block);
+            Settle();
+        }
 
-            if (!Block.IsReferenced)
-                Released(Page.OwnedBacking);
-            else if (!Block.IsDiscardable)
+        public void ReleaseHold(IntPtr Base)
+        {
+            T Block = _table.TakeHold(Base);
+            if (Block == null)
                 return;
-            else if (!Page.IsAlias)
-                Discards.Add(Page.OwnedBacking, Page.HostPage, PageSize);
-            else
-                _site.AliasLeft(Block);
-        }
 
-        // Revives the parked pages in the range that the new map gives their own host page, and drops the others. A
-        // dropped page's map goes before any PTE names its address again.
-        public bool EndParking(ulong Address, ulong Size, IntPtr HostBase)
-        {
-            bool Revived = false;
-            bool Dropped = false;
-            ulong End = Address + Size;
-            ulong Cursor = Address;
-            while (_paging.TryTakeParked(Cursor, End, Address, HostBase, out ulong Guest, out GuestPage Parked, out bool Same))
-            {
-                ReleaseParked(Parked);
-                Revived |= Same;
-                if (!Same)
-                {
-                    Dropped = true;
-                    _site.MarkPageDirty(Guest);
-                }
-                Cursor = Guest + PageSize;
-            }
-
-            if (Dropped)
-                _site.RebuildMappings();
-            return Revived;
-        }
-
-        // The caller removes the maps of the range: by the rebuild that MarkDirty asks for, or by an unmap it already made.
-        public void DropParked(ulong Start, ulong End, bool MarkDirty)
-        {
-            ulong Cursor = Start;
-            while (_paging.TryTakeParked(Cursor, End, Start, IntPtr.Zero, out ulong Guest, out GuestPage Parked, out _))
-            {
-                ReleaseParked(Parked);
-                if (MarkDirty)
-                    _site.MarkPageDirty(Guest);
-                Cursor = Guest + PageSize;
-            }
-        }
-
-        // A commit of a range whose every page is parked in one guest-placed block takes those pages again, zeroed now.
-        public bool TryReviveRange(ulong Address, ulong Size, out IntPtr Base, out IntPtr Host)
-        {
-            Base = IntPtr.Zero;
-            Host = IntPtr.Zero;
-            if (!_paging.TryGetNextParked(Address, Address + PageSize, out _, out GuestPage First)
-                || !_table.TryGet(First.OwnedBacking, out T Block)
-                || Block.GuestBase == 0
-                || !Block.IsDiscardable
-                || Address < Block.GuestBase
-                || Size > Block.Size - (Address - Block.GuestBase))
-                return false;
-
-            IntPtr Start = new IntPtr(First.OwnedBacking.ToInt64() + (long)(Address - Block.GuestBase));
-            for (ulong Offset = 0; Offset < Size; Offset += PageSize)
-            {
-                if (!_paging.IsParkedAt(Address + Offset, new IntPtr(Start.ToInt64() + (long)Offset)))
-                    return false;
-            }
-
-            if (!HostDiscard.ZeroUnderReaders(Start, Size))
-                return false;
-
-            WithdrawDiscards(First.OwnedBacking, Start, Size);
-            AddLive(Block, (int)(Size / PageSize));
-            Base = First.OwnedBacking;
-            Host = Start;
-            return true;
+            FreeIfUnreferenced(Base, Block);
+            Settle();
         }
 
         // A freed page that a new commit takes before its queued discard ran is live again, so its queued discard goes.
@@ -292,48 +205,6 @@ namespace Brovan.Core.Emulation
                 Pending.Bytes -= Gone;
                 _deferredBytes -= Gone;
             }
-        }
-
-        private void ReleaseParked(GuestPage Parked)
-        {
-            if (!_table.TryGet(Parked.OwnedBacking, out T Block))
-                return;
-
-            if (--Block.ParkedPages == 0)
-                Unpark(Block);
-            if (!Block.IsReferenced)
-                Released(Parked.OwnedBacking);
-        }
-
-        // A block whose live pages all left while it has parked pages stays for the next commit, up to
-        // MemoryBudget.ParkedBlocks blocks, oldest first out.
-        private void KeepParked(T Block)
-        {
-            if (Block.ParkedNode == null)
-                Block.ParkedNode = _parkedBlocks.AddLast(Block);
-
-            while (_parkedBlocks.Count > MemoryBudget.ParkedBlocks)
-            {
-                T Evicted = (T)_parkedBlocks.First!.Value;
-                Unpark(Evicted);
-                DropParked(Evicted.GuestBase, Evicted.GuestBase + Evicted.Size, true);
-            }
-        }
-
-        private void Unpark(T Block)
-        {
-            if (Block.ParkedNode == null)
-                return;
-
-            _parkedBlocks.Remove(Block.ParkedNode);
-            Block.ParkedNode = null;
-        }
-
-        public void Clear()
-        {
-            foreach (BackingBlock Block in _parkedBlocks)
-                Block.ParkedNode = null;
-            _parkedBlocks.Clear();
         }
 
         // A block that was never mapped has no reader to wait for.
@@ -480,6 +351,177 @@ namespace Brovan.Core.Emulation
 
         private bool TryGetDiscardable(in HostDiscardRuns.Run Run, out T Block)
             => _table.TryGet(Run.Key, out Block) && Block.IsDiscardable && !_site.IsBackingStillMapped(Run.Start, Run.Size);
+    }
+
+    // The page records' share of a block: its live, alias and parked pages, and the blocks kept for parked pages.
+    internal sealed class PageBackings<T> where T : BackingBlock
+    {
+        private const ulong PageSize = 0x1000;
+
+        private readonly BackingTable<T> _table;
+        private readonly BackingFrees<T> _frees;
+        private readonly IPageBackingSite<T> _site;
+        private readonly GuestPaging _paging;
+        private readonly LinkedList<BackingBlock> _parkedBlocks = new();
+
+        public PageBackings(BackingTable<T> Table, BackingFrees<T> Frees, IPageBackingSite<T> Site, GuestPaging Paging)
+        {
+            _table = Table;
+            _frees = Frees;
+            _site = Site;
+            _paging = Paging;
+        }
+
+        public void AddLive(T Block, int Pages)
+        {
+            if (Block.LivePages == 0)
+                Unpark(Block);
+            Block.LivePages += Pages;
+        }
+
+        // The page has left the page map. A parked page keeps its partition mapping, and its record holds one block
+        // reference until it is revived or dropped.
+        public void ReleasePage(ulong Guest, GuestPage Page, bool Park)
+        {
+            if (Page.OwnedBacking == IntPtr.Zero || !_table.TryGet(Page.OwnedBacking, out T Block))
+                return;
+
+            if (Page.IsAlias)
+            {
+                Block.AliasPages--;
+            }
+            else
+            {
+                Block.LivePages--;
+                _site.PageLeft(Block, Page.HostPage);
+                if (Park)
+                {
+                    Block.ParkedPages++;
+                    _paging.Park(Guest, Page);
+                }
+                if (Block.LivePages == 0 && Block.ParkedPages != 0)
+                    KeepParked(Block);
+            }
+
+            if (!Block.IsReferenced)
+                _frees.Released(Page.OwnedBacking);
+            else if (!Block.IsDiscardable)
+                return;
+            else if (!Page.IsAlias)
+                _frees.Discards.Add(Page.OwnedBacking, Page.HostPage, PageSize);
+            else
+                _frees.DiscardableAgain(Block);
+        }
+
+        // Revives the parked pages in the range that the new map gives their own host page, and drops the others. A
+        // dropped page's map goes before any PTE names its address again.
+        public bool EndParking(ulong Address, ulong Size, IntPtr HostBase)
+        {
+            bool Revived = false;
+            bool Dropped = false;
+            ulong End = Address + Size;
+            ulong Cursor = Address;
+            while (_paging.TryTakeParked(Cursor, End, Address, HostBase, out ulong Guest, out GuestPage Parked, out bool Same))
+            {
+                ReleaseParked(Parked);
+                Revived |= Same;
+                if (!Same)
+                {
+                    Dropped = true;
+                    _site.MarkPageDirty(Guest);
+                }
+                Cursor = Guest + PageSize;
+            }
+
+            if (Dropped)
+                _site.RebuildMappings();
+            return Revived;
+        }
+
+        // The caller removes the maps of the range: by the rebuild that MarkDirty asks for, or by an unmap it already made.
+        public void DropParked(ulong Start, ulong End, bool MarkDirty)
+        {
+            ulong Cursor = Start;
+            while (_paging.TryTakeParked(Cursor, End, Start, IntPtr.Zero, out ulong Guest, out GuestPage Parked, out _))
+            {
+                ReleaseParked(Parked);
+                if (MarkDirty)
+                    _site.MarkPageDirty(Guest);
+                Cursor = Guest + PageSize;
+            }
+        }
+
+        // A commit of a range whose every page is parked in one guest-placed block takes those pages again, zeroed now.
+        public bool TryReviveRange(ulong Address, ulong Size, out IntPtr Base, out IntPtr Host)
+        {
+            Base = IntPtr.Zero;
+            Host = IntPtr.Zero;
+            if (!_paging.TryGetNextParked(Address, Address + PageSize, out _, out GuestPage First)
+                || !_table.TryGet(First.OwnedBacking, out T Block)
+                || Block.GuestBase == 0
+                || !Block.IsDiscardable
+                || Address < Block.GuestBase
+                || Size > Block.Size - (Address - Block.GuestBase))
+                return false;
+
+            IntPtr Start = new IntPtr(First.OwnedBacking.ToInt64() + (long)(Address - Block.GuestBase));
+            for (ulong Offset = 0; Offset < Size; Offset += PageSize)
+            {
+                if (!_paging.IsParkedAt(Address + Offset, new IntPtr(Start.ToInt64() + (long)Offset)))
+                    return false;
+            }
+
+            if (!HostDiscard.ZeroUnderReaders(Start, Size))
+                return false;
+
+            _frees.WithdrawDiscards(First.OwnedBacking, Start, Size);
+            AddLive(Block, (int)(Size / PageSize));
+            Base = First.OwnedBacking;
+            Host = Start;
+            return true;
+        }
+
+        private void ReleaseParked(GuestPage Parked)
+        {
+            if (!_table.TryGet(Parked.OwnedBacking, out T Block))
+                return;
+
+            if (--Block.ParkedPages == 0)
+                Unpark(Block);
+            if (!Block.IsReferenced)
+                _frees.Released(Parked.OwnedBacking);
+        }
+
+        // A block whose live pages all left while it has parked pages stays for the next commit, up to
+        // MemoryBudget.ParkedBlocks blocks, oldest first out.
+        private void KeepParked(T Block)
+        {
+            if (Block.ParkedNode == null)
+                Block.ParkedNode = _parkedBlocks.AddLast(Block);
+
+            while (_parkedBlocks.Count > MemoryBudget.ParkedBlocks)
+            {
+                T Evicted = (T)_parkedBlocks.First!.Value;
+                Unpark(Evicted);
+                DropParked(Evicted.GuestBase, Evicted.GuestBase + Evicted.Size, true);
+            }
+        }
+
+        private void Unpark(T Block)
+        {
+            if (Block.ParkedNode == null)
+                return;
+
+            _parkedBlocks.Remove(Block.ParkedNode);
+            Block.ParkedNode = null;
+        }
+
+        public void Clear()
+        {
+            foreach (BackingBlock Block in _parkedBlocks)
+                Block.ParkedNode = null;
+            _parkedBlocks.Clear();
+        }
     }
 
     internal static class DeferredFreeStats

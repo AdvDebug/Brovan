@@ -60,6 +60,7 @@ namespace Brovan.Core.Emulation
         private readonly GuestPageMap _mappedPages = new(InternalPages.PageLimit(KvmConstants.InternalPageTableBase));
         private readonly BackingTable<BackingAllocation> _backings = new();
         private readonly BackingFrees<BackingAllocation> _frees;
+        private readonly PageBackings<BackingAllocation> _pageBackings;
 
         // Slots KVM refused to delete. Their host memory is freed only with the partition.
         private readonly List<InstalledSlot> _stillMappedBacking = new();
@@ -281,7 +282,9 @@ namespace Brovan.Core.Emulation
             _pool = new ProcessorPool(this);
             _gate = new GuestEntryGate(this, _pool);
             _paging = new GuestPaging(this, _gate, _mappedPages, KvmConstants.InternalPageTableBase);
-            _frees = new BackingFrees<BackingAllocation>(_backings, new FreeSite(this), _paging);
+            FreeSite freeSite = new FreeSite(this);
+            _frees = new BackingFrees<BackingAllocation>(_backings, freeSite);
+            _pageBackings = new PageBackings<BackingAllocation>(_backings, _frees, freeSite, _paging);
             _guest64 = mode == Mode.MODE_64;
             _userCodeSelector = _guest64 ? KvmConstants.UserCodeSelector : KvmConstants.UserCodeSelector32;
 
@@ -349,7 +352,7 @@ namespace Brovan.Core.Emulation
             IntPtr backing = IntPtr.Zero;
             BackingAllocation allocation = null;
             bool accessRemoved = false;
-            _frees.EndParking(address, size, IntPtr.Zero);
+            _pageBackings.EndParking(address, size, IntPtr.Zero);
 
             for (ulong off = 0; off < size; off += KvmConstants.PageSize)
             {
@@ -371,7 +374,7 @@ namespace Brovan.Core.Emulation
                     allocation.AliasPages++;
 
                 if (_mappedPages.TryGetValue(guest, out GuestPage previous))
-                    _frees.ReleasePage(guest, previous, false);
+                    _pageBackings.ReleasePage(guest, previous, false);
 
                 SetGuestPage(guest, new GuestPage
                 {
@@ -435,12 +438,7 @@ namespace Brovan.Core.Emulation
         {
             using RankedLock.Scope mappingHold = _paging.LockMappings();
             if (DisposedCheck()) return;
-            BackingAllocation allocation = _backings.TakeHold(storage);
-            if (allocation == null)
-                return;
-
-            _frees.FreeIfUnreferenced(storage, allocation);
-            _frees.Settle();
+            _frees.ReleaseHold(storage);
         }
 
         public bool MapMemory(ulong address, ulong size, MemoryProtection protection)
@@ -468,7 +466,7 @@ namespace Brovan.Core.Emulation
 
             if (canBatch && size > 0)
             {
-                if (!_frees.TryReviveRange(address, size, out IntPtr backing, out IntPtr host))
+                if (!_pageBackings.TryReviveRange(address, size, out IntPtr backing, out IntPtr host))
                 {
                     if (!TryAllocateGuestBacking(address, size, out backing, out bool hugePages))
                     {
@@ -487,7 +485,7 @@ namespace Brovan.Core.Emulation
                 }
 
                 long hostAddr = host.ToInt64();
-                bool revived = _frees.EndParking(address, size, host);
+                bool revived = _pageBackings.EndParking(address, size, host);
 
                 for (ulong off = 0; off < size; off += KvmConstants.PageSize)
                 {
@@ -592,7 +590,7 @@ namespace Brovan.Core.Emulation
                 {
                     bool park = CanPark(guest, page);
                     RemoveGuestPage(guest);
-                    _frees.ReleasePage(guest, page, park);
+                    _pageBackings.ReleasePage(guest, page, park);
                 }
             }
 
@@ -1854,7 +1852,7 @@ namespace Brovan.Core.Emulation
                 foreach (KeyValuePair<IntPtr, BackingAllocation> kv in _backings)
                     FreeAllocation(kv.Key, kv.Value);
                 _backings.Clear();
-                _frees.Clear();
+                _pageBackings.Clear();
                 _paging.Clear();
                 _gate.Dispose();
 
@@ -2120,7 +2118,7 @@ namespace Brovan.Core.Emulation
                 {
                     cursor = guest + KvmConstants.PageSize;
                     if (!IsInstalledAt(guest, parked.HostPage, out _))
-                        _frees.DropParked(guest, cursor, false);
+                        _pageBackings.DropParked(guest, cursor, false);
                 }
             }
         }
@@ -2140,7 +2138,7 @@ namespace Brovan.Core.Emulation
             return _frees.CompletePassed(all);
         }
 
-        private sealed class FreeSite : IBackingFreeSite<BackingAllocation>
+        private sealed class FreeSite : IBackingFreeSite<BackingAllocation>, IPageBackingSite<BackingAllocation>
         {
             private readonly Kvm _owner;
 
@@ -2170,8 +2168,8 @@ namespace Brovan.Core.Emulation
             {
             }
 
-            // A block keeps the pages that left while it was aliased until it goes.
-            public void AliasLeft(BackingAllocation allocation)
+            // A block keeps the pages that left while it was pinned or aliased until it goes.
+            public void DiscardableAgain(BackingAllocation allocation)
             {
             }
 
@@ -2261,12 +2259,8 @@ namespace Brovan.Core.Emulation
         public void UnpinBacking(IntPtr pin)
         {
             using RankedLock.Scope mappingHold = _paging.LockMappings();
-            if (DisposedCheck() || !_backings.TryGet(pin, out BackingAllocation allocation) || allocation.Pins == 0)
-                return;
-
-            allocation.Pins--;
-            _frees.FreeIfUnreferenced(pin, allocation);
-            _frees.Settle();
+            if (DisposedCheck()) return;
+            _frees.Unpin(pin);
         }
 
         private bool IsBackingStillMapped(IntPtr backing, ulong size)
@@ -2957,7 +2951,7 @@ namespace Brovan.Core.Emulation
         private void SetGuestPage(ulong guestAddress, GuestPage page)
         {
             if (_paging.ParkedCount != 0)
-                _frees.EndParking(guestAddress, KvmConstants.PageSize, page.HostPage);
+                _pageBackings.EndParking(guestAddress, KvmConstants.PageSize, page.HostPage);
             _paging.SetPage(guestAddress, page);
             _mappingsDirty = true;
             MarkSpanDirty(guestAddress, KvmConstants.PageSize);

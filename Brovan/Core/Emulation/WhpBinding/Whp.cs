@@ -37,6 +37,7 @@ namespace Brovan.Core.Emulation
         private readonly GuestPageMap _mappedPages = new(InternalPages.PageLimit(WhpConstants.InternalPageTableBase));
         private readonly BackingTable<BackingAllocation> _backings = new();
         private readonly BackingFrees<BackingAllocation> _frees;
+        private readonly PageBackings<BackingAllocation> _pageBackings;
         private readonly Dictionary<ulong, BackingAllocation> _windowBlocks = new();
 
         // WHvMapGpaRange and WHvUnmapGpaRange cost grows with the runs that are contiguous in both guest and host
@@ -513,7 +514,9 @@ namespace Brovan.Core.Emulation
             _pool = new ProcessorPool(this);
             _gate = new GuestEntryGate(this, _pool);
             _paging = new GuestPaging(this, _gate, _mappedPages, WhpConstants.InternalPageTableBase);
-            _frees = new BackingFrees<BackingAllocation>(_backings, new FreeSite(this), _paging);
+            FreeSite freeSite = new FreeSite(this);
+            _frees = new BackingFrees<BackingAllocation>(_backings, freeSite);
+            _pageBackings = new PageBackings<BackingAllocation>(_backings, _frees, freeSite, _paging);
             _guest64 = mode == Mode.MODE_64;
             _userCodeSegment = MakeSegment(_guest64 ? WhpConstants.UserCodeSelector : WhpConstants.UserCodeSelector32, true, true);
             _userDataSegment = MakeSegment(_guest64 ? WhpConstants.UserDataSelector : WhpConstants.UserDataSelector32, false, true);
@@ -584,7 +587,7 @@ namespace Brovan.Core.Emulation
             IntPtr backing = IntPtr.Zero;
             BackingAllocation allocation = null;
             bool replaced = false;
-            _frees.EndParking(address, size, IntPtr.Zero);
+            _pageBackings.EndParking(address, size, IntPtr.Zero);
 
             for (ulong off = 0; off < size; off += WhpConstants.PageSize)
             {
@@ -607,7 +610,7 @@ namespace Brovan.Core.Emulation
 
                 if (_mappedPages.TryGetValue(guest, out GuestPage previous))
                 {
-                    _frees.ReleasePage(guest, previous, false);
+                    _pageBackings.ReleasePage(guest, previous, false);
                     replaced = true;
                 }
 
@@ -675,12 +678,7 @@ namespace Brovan.Core.Emulation
         {
             using RankedLock.Scope mappingHold = _paging.LockMappings();
             if (DisposedCheck()) return;
-            BackingAllocation allocation = _backings.TakeHold(storage);
-            if (allocation == null)
-                return;
-
-            _frees.FreeIfUnreferenced(storage, allocation);
-            _frees.Settle();
+            _frees.ReleaseHold(storage);
         }
 
         public bool MapMemory(ulong address, ulong size, MemoryProtection protection)
@@ -715,7 +713,7 @@ namespace Brovan.Core.Emulation
                 }
 
                 long backingAddr = host.ToInt64();
-                bool revived = _frees.EndParking(address, size, host);
+                bool revived = _pageBackings.EndParking(address, size, host);
                 WithholdCoveredBlocks(address, size);
 
                 for (ulong off = 0; off < size; off += WhpConstants.PageSize)
@@ -751,7 +749,7 @@ namespace Brovan.Core.Emulation
                     return false;
                 }
 
-                bool revived = current == null && _frees.EndParking(guest, WhpConstants.PageSize, host);
+                bool revived = current == null && _pageBackings.EndParking(guest, WhpConstants.PageSize, host);
                 GuestPage page = new GuestPage
                 {
                     HostPage = host,
@@ -804,7 +802,7 @@ namespace Brovan.Core.Emulation
                     if (park)
                         accessRemoved |= _paging.SetLeaf(guest, GuestPagePermission.None);
                     RemoveGuestPage(guest);
-                    _frees.ReleasePage(guest, page, park);
+                    _pageBackings.ReleasePage(guest, page, park);
                 }
                 else if (_foreignStillMapped.TryGetValue(guest, out IntPtr stuck))
                     (foreign ??= new()).Add((guest, stuck));
@@ -2014,7 +2012,7 @@ namespace Brovan.Core.Emulation
                     FreeAllocation(kv.Key, kv.Value);
                 _backings.Clear();
                 _windowBlocks.Clear();
-                _frees.Clear();
+                _pageBackings.Clear();
                 _paging.Clear();
                 _gate.Dispose();
 
@@ -2214,7 +2212,7 @@ namespace Brovan.Core.Emulation
             }
 
             window.Commit(first, count);
-            _frees.AddLive(allocation, count);
+            _pageBackings.AddLive(allocation, count);
             host = slot;
             WindowStats.Placed();
             return true;
@@ -2274,7 +2272,7 @@ namespace Brovan.Core.Emulation
             return _frees.CompletePassed(all);
         }
 
-        private sealed class FreeSite : IBackingFreeSite<BackingAllocation>
+        private sealed class FreeSite : IBackingFreeSite<BackingAllocation>, IPageBackingSite<BackingAllocation>
         {
             private readonly Whp _owner;
 
@@ -2297,7 +2295,7 @@ namespace Brovan.Core.Emulation
 
             public void PageLeft(BackingAllocation allocation, IntPtr hostPage) => allocation.Window?.Free(hostPage);
 
-            public void AliasLeft(BackingAllocation allocation) => _owner.RequeueFreedSlots(allocation);
+            public void DiscardableAgain(BackingAllocation allocation) => _owner.RequeueFreedSlots(allocation);
 
             public void MarkPageDirty(ulong guest)
             {
@@ -2359,14 +2357,8 @@ namespace Brovan.Core.Emulation
         public void UnpinBacking(IntPtr pin)
         {
             using RankedLock.Scope mappingHold = _paging.LockMappings();
-            if (DisposedCheck() || !_backings.TryGet(pin, out BackingAllocation allocation) || allocation.Pins == 0)
-                return;
-
-            allocation.Pins--;
-            if (allocation.IsReferenced && allocation.IsDiscardable)
-                RequeueFreedSlots(allocation);
-            _frees.FreeIfUnreferenced(pin, allocation);
-            _frees.Settle();
+            if (DisposedCheck()) return;
+            _frees.Unpin(pin);
         }
 
         private bool IsBackingStillMapped(IntPtr backing, ulong size)
@@ -2989,7 +2981,7 @@ namespace Brovan.Core.Emulation
         private void SetGuestPage(ulong guestAddress, GuestPage page)
         {
             if (_paging.ParkedCount != 0)
-                _frees.EndParking(guestAddress, WhpConstants.PageSize, page.HostPage);
+                _pageBackings.EndParking(guestAddress, WhpConstants.PageSize, page.HostPage);
             _paging.SetPage(guestAddress, page);
             if (_foreignStillMapped.Count != 0)
                 _foreignStillMapped.Remove(guestAddress);
@@ -3159,7 +3151,7 @@ namespace Brovan.Core.Emulation
                 }
 
                 if (UnmapGpaRange(kv.Key, kv.Value.Size))
-                    _frees.DropParked(kv.Key, kv.Key + kv.Value.Size, false);
+                    _pageBackings.DropParked(kv.Key, kv.Key + kv.Value.Size, false);
                 else
                     _stillMappedBacking.Add(kv.Value);
                 _staleMapKeys.Add(kv.Key);
@@ -3495,7 +3487,7 @@ namespace Brovan.Core.Emulation
         {
             if (UnmapGpaRange(start, end - start))
             {
-                _frees.DropParked(start, end, false);
+                _pageBackings.DropParked(start, end, false);
                 return;
             }
 

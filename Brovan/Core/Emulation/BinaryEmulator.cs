@@ -534,11 +534,11 @@ namespace Brovan.Core.Emulation
 
         private bool DeferredFreeWaitDue(SchedulerWorker Self) => Self.DeferredFreeWaitDue || Volatile.Read(ref _deferredFreeWaitDue) != 0;
 
-        bool IBackendHost.DefersHostFrees => _passWithoutBig;
+        bool IFreeQuiescence.DefersHostFrees => _passWithoutBig;
 
         bool IBackendHost.MayReadPagesWithoutLock => _passWithoutBig && OwnWorker is SchedulerWorker Own && (Own.Quiescence & 1) != 0;
 
-        QuiescenceSnapshot IBackendHost.TakeQuiescence()
+        QuiescenceSnapshot IFreeQuiescence.TakeQuiescence()
         {
             SchedulerWorker[] Workers = Volatile.Read(ref _runWorkers);
             SchedulerWorker Own = OwnWorker;
@@ -553,7 +553,7 @@ namespace Brovan.Core.Emulation
             return new QuiescenceSnapshot(Workers, Seen);
         }
 
-        bool IBackendHost.HasPassed(QuiescenceSnapshot Snapshot)
+        bool IFreeQuiescence.HasPassed(QuiescenceSnapshot Snapshot)
         {
             SchedulerWorker[] Workers = (SchedulerWorker[])Snapshot.Source;
             // The workers of an earlier run are joined.
@@ -569,7 +569,7 @@ namespace Brovan.Core.Emulation
             return true;
         }
 
-        void IBackendHost.RequestQuiescentWait()
+        void IFreeQuiescence.RequestQuiescentWait()
         {
             if (OwnWorker is SchedulerWorker Own)
                 Own.DeferredFreeWaitDue = true;

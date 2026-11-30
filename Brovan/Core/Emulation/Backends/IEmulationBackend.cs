@@ -319,7 +319,23 @@ namespace Brovan.Core.Emulation
         public static bool IsCanonical(ulong address) => Canonicalize(address) == address;
     }
 
-    public interface IBackendHost
+    // When host memory that left the guest may go.
+    public interface IFreeQuiescence
+    {
+        // True while a reader can hold a pointer to pages after their unmap, so host memory outlives the unmap.
+        bool DefersHostFrees { get; }
+
+        // Taken after the pages were made unreachable. It names every reader that may still hold a pointer to them,
+        // and orders their earlier stores before it reads them.
+        QuiescenceSnapshot TakeQuiescence();
+
+        bool HasPassed(QuiescenceSnapshot snapshot);
+
+        // The freeing thread waits later, where it holds no ranked lock.
+        void RequestQuiescentWait();
+    }
+
+    public interface IBackendHost : IFreeQuiescence
     {
         // Held around a slice only on WholePass, and a hypervisor backend lets go of it while a processor is in the guest.
         RankedLock RunLock { get; }
@@ -327,19 +343,8 @@ namespace Brovan.Core.Emulation
         // Taken by every mapping change, and by every page record reader except a worker the deferred frees wait for.
         RankedLock MappingLock { get; }
 
-        // True while workers copy through pages found without the mapping lock, so host memory outlives its unmap.
-        bool DefersHostFrees { get; }
-
         // True on a worker outside the guest and outside every quiescent wait.
         bool MayReadPagesWithoutLock { get; }
-
-        // Taken after the pages were made unreachable. It orders every worker's earlier stores before it reads them.
-        QuiescenceSnapshot TakeQuiescence();
-
-        bool HasPassed(QuiescenceSnapshot snapshot);
-
-        // The freeing worker waits later, where it holds no ranked lock.
-        void RequestQuiescentWait();
 
         void EnteringGuest();
 
