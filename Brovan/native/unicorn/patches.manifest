@@ -249,6 +249,11 @@ replace-all|qemu/softmmu/memory.c|address_space_dispatch_compact(view->dispatch)
 replace-all|qemu/softmmu/memory.c|address_space_dispatch_compact(dst->dispatch);|brov_dispatch_compact(dst);
 replace-all|qemu/softmmu/memory.c|address_space_dispatch_compact(fv->dispatch);|brov_dispatch_compact(fv);
 
+# --- memory_map_ptr sets readonly from perms, as memory_region_init_ram does ------
+# A TLB path that takes a host pointer without the perms check (the rep fast path) refuses such a page only through
+# TLB_DISCARD_WRITE. split_region maps each piece through here too.
+insert-after|qemu/softmmu/memory.c|ram->perms = perms;|    ram->readonly = (perms & UC_PROT_WRITE) == 0;
+
 # --- a readonly flip changes its range and dispatch section in place --------
 insert-after|qemu/softmmu/memory.c|static bool brov_render_flat(FlatView *view, MemoryRegion *root);|static bool brov_set_readonly_in_place(MemoryRegion *mr, bool readonly);
 insert-in-body|qemu/softmmu/memory.c|void memory_region_set_readonly(MemoryRegion *mr, bool readonly)|    if (brov_set_readonly_in_place(mr, readonly)) { return; }
