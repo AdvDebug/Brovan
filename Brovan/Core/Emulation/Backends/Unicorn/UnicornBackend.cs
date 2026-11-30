@@ -1,6 +1,5 @@
 ﻿using System;
 using System.Runtime.InteropServices;
-using System.Diagnostics;
 using System.Text;
 
 namespace Brovan.Core.Emulation
@@ -146,11 +145,7 @@ namespace Brovan.Core.Emulation
         public bool Emulate(ulong start, ulong end, uint timeout = 0, uint count = 0)
         {
             HookFailure = null;
-            _armedBudget = count;
-            _sliceLimit = count;
-            _sliceStart = Stopwatch.GetTimestamp();
             bool Result = Inner.Emulate(start, end, timeout, count);
-            UpdateInstructionRate();
 
             if (HookFailure == null)
                 return Result;
@@ -159,47 +154,7 @@ namespace Brovan.Core.Emulation
             return false;
         }
 
-        private uint _armedBudget;
-        private uint _sliceLimit;
-        private long _sliceStart;
-        private double _instructionsPerMicrosecond = 200;
-        private const int MinimumLimitInstructions = 4000;
-        private const long RateSampleInstructions = 20_000;
-        private const double RateSampleMicroseconds = 100;
-
-        // A short slice is mostly slice cost and syscall time, so only long ones feed the rate. Pause
-        // charges count against the budget, so a short slice can also read as a very high rate.
-        private unsafe void UpdateInstructionRate()
-        {
-            int* Budget = Inner.BudgetPointer;
-            if (_armedBudget == 0 || Budget == null)
-                return;
-
-            int Remaining = *Budget;
-            long Consumed = Remaining < 0 ? _sliceLimit : (long)_sliceLimit - Remaining;
-            double Microseconds = (Stopwatch.GetTimestamp() - _sliceStart) * 1_000_000.0 / Stopwatch.Frequency;
-            if (Consumed < RateSampleInstructions || Microseconds < RateSampleMicroseconds)
-                return;
-
-            _instructionsPerMicrosecond = _instructionsPerMicrosecond * 0.9 + (Consumed / Microseconds) * 0.1;
-        }
-
-        // The budget only counts in a hook-free run.
-        public unsafe bool TryLimitSlice(int microseconds)
-        {
-            int* Budget = Inner.BudgetPointer;
-            if (!NoHooks || _armedBudget == 0 || Budget == null)
-                return false;
-
-            double Wanted = microseconds * _instructionsPerMicrosecond;
-            int Limit = Wanted >= int.MaxValue / 2 ? int.MaxValue / 2 : Math.Max(MinimumLimitInstructions, (int)Wanted);
-            if (*Budget > Limit)
-            {
-                *Budget = Limit;
-                _sliceLimit = (uint)Limit;
-            }
-            return true;
-        }
+        public bool TryLimitSlice(int microseconds) => Inner.TryLimitSlice(microseconds);
 
         public bool StopEmulation() => Inner.StopEmulation();
 
@@ -208,7 +163,7 @@ namespace Brovan.Core.Emulation
             if (callback == null) return IntPtr.Zero;
             if ((hookType & BackendHookType.MemoryProtected) != 0)
                 callback = CompleteWatchedAccesses(callback);
-            var thunk = new MemoryThunk(callback);
+            var thunk = new MemoryThunk(Inner, callback);
             return Inner.AddHookWithHandle(begin, end, TranslateHookType(hookType), thunk.NativePtr, thunk);
         }
 
@@ -231,21 +186,21 @@ namespace Brovan.Core.Emulation
         public IntPtr AddCodeHook(ulong begin, ulong end, CodeHookCallback callback)
         {
             if (callback == null) return IntPtr.Zero;
-            var thunk = new CodeThunk(callback);
+            var thunk = new CodeThunk(Inner, callback);
             return Inner.AddHookWithHandle(begin, end, Hooks.UC_HOOK_CODE, thunk.NativePtr, thunk);
         }
 
         public IntPtr AddInterruptHook(InterruptHookCallback callback)
         {
             if (callback == null) return IntPtr.Zero;
-            var thunk = new InterruptThunk(callback);
+            var thunk = new InterruptThunk(Inner, callback);
             return Inner.AddHookWithHandle(1, 0, Hooks.UC_HOOK_INTR, thunk.NativePtr, thunk);
         }
 
         public IntPtr AddInstructionHook(BackendInstructionHook instruction, InstructionHookCallback callback)
         {
             if (callback == null) return IntPtr.Zero;
-            var thunk = new InstructionThunk(callback);
+            var thunk = new InstructionThunk(Inner, callback);
             if (instruction == BackendInstructionHook.Invalid)
                 return Inner.AddHookWithHandle(0, 1, Hooks.UC_HOOK_INSN_INVALID, thunk.NativePtr, thunk);
             return Inner.AddHook(TranslateInstructionHook(instruction), thunk.NativePtr, thunk);
@@ -254,7 +209,7 @@ namespace Brovan.Core.Emulation
         public IntPtr AddInstructionBoolHook(BackendInstructionHook instruction, InstructionBoolHookCallback callback)
         {
             if (callback == null) return IntPtr.Zero;
-            var thunk = new InstructionBoolThunk(callback);
+            var thunk = new InstructionBoolThunk(Inner, callback);
             return Inner.AddHook(TranslateInstructionHook(instruction), thunk.NativePtr, thunk);
         }
 
@@ -350,19 +305,11 @@ namespace Brovan.Core.Emulation
         [ThreadStatic]
         private static Exception HookFailure;
 
-        private static void FailHook(IntPtr uc, Exception Error)
+        private static void FailHook(Unicorn Engine, Exception Error)
         {
             HookFailure ??= Error;
             Helpers.Utils.LogError($"[Unicorn] Hook callback threw, stopping the run: {Error}");
-
-            try
-            {
-                Native.uc_emu_stop(uc);
-            }
-            catch
-            {
-                // The run is already being torn down.
-            }
+            Engine.StopRun();
         }
 
         private delegate bool NativeMemoryDelegate(IntPtr uc, MemoryType type, ulong address, uint size, ulong value, IntPtr userData);
@@ -378,10 +325,10 @@ namespace Brovan.Core.Emulation
             private GCHandle _selfPin;
             public IntPtr NativePtr { get; }
 
-            public MemoryThunk(MemoryHookCallback user)
+            public MemoryThunk(Unicorn engine, MemoryHookCallback user)
             {
                 _user = user;
-                _thunk = (handle, type, address, size, value, _) =>
+                _thunk = (_, type, address, size, value, _) =>
                 {
                     try
                     {
@@ -389,7 +336,7 @@ namespace Brovan.Core.Emulation
                     }
                     catch (Exception Error)
                     {
-                        FailHook(handle, Error);
+                        FailHook(engine, Error);
                         return false;
                     }
                 };
@@ -406,10 +353,10 @@ namespace Brovan.Core.Emulation
             private GCHandle _selfPin;
             public IntPtr NativePtr { get; }
 
-            public CodeThunk(CodeHookCallback user)
+            public CodeThunk(Unicorn engine, CodeHookCallback user)
             {
                 _user = user;
-                _thunk = (handle, address, size, _) =>
+                _thunk = (_, address, size, _) =>
                 {
                     try
                     {
@@ -417,7 +364,7 @@ namespace Brovan.Core.Emulation
                     }
                     catch (Exception Error)
                     {
-                        FailHook(handle, Error);
+                        FailHook(engine, Error);
                     }
                 };
                 _selfPin = GCHandle.Alloc(this);
@@ -433,10 +380,10 @@ namespace Brovan.Core.Emulation
             private GCHandle _selfPin;
             public IntPtr NativePtr { get; }
 
-            public InterruptThunk(InterruptHookCallback user)
+            public InterruptThunk(Unicorn engine, InterruptHookCallback user)
             {
                 _user = user;
-                _thunk = (handle, intno) =>
+                _thunk = (_, intno) =>
                 {
                     try
                     {
@@ -444,7 +391,7 @@ namespace Brovan.Core.Emulation
                     }
                     catch (Exception Error)
                     {
-                        FailHook(handle, Error);
+                        FailHook(engine, Error);
                     }
                 };
                 _selfPin = GCHandle.Alloc(this);
@@ -460,10 +407,10 @@ namespace Brovan.Core.Emulation
             private GCHandle _selfPin;
             public IntPtr NativePtr { get; }
 
-            public InstructionThunk(InstructionHookCallback user)
+            public InstructionThunk(Unicorn engine, InstructionHookCallback user)
             {
                 _user = user;
-                _thunk = (handle, _) =>
+                _thunk = (_, _) =>
                 {
                     try
                     {
@@ -471,7 +418,7 @@ namespace Brovan.Core.Emulation
                     }
                     catch (Exception Error)
                     {
-                        FailHook(handle, Error);
+                        FailHook(engine, Error);
                     }
                 };
                 _selfPin = GCHandle.Alloc(this);
@@ -487,10 +434,10 @@ namespace Brovan.Core.Emulation
             private GCHandle _selfPin;
             public IntPtr NativePtr { get; }
 
-            public InstructionBoolThunk(InstructionBoolHookCallback user)
+            public InstructionBoolThunk(Unicorn engine, InstructionBoolHookCallback user)
             {
                 _user = user;
-                _thunk = (handle, _) =>
+                _thunk = (_, _) =>
                 {
                     try
                     {
@@ -498,7 +445,7 @@ namespace Brovan.Core.Emulation
                     }
                     catch (Exception Error)
                     {
-                        FailHook(handle, Error);
+                        FailHook(engine, Error);
                         return false;
                     }
                 };

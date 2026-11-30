@@ -28,11 +28,33 @@ namespace Brovan.Core.Emulation
         }
     }
 
-    public class Unicorn : IDisposable, IWriteWatchBackend
+    public class Unicorn : IDisposable, IWriteWatchBackend, IGuestEntryBackend
     {
         private IntPtr _uc;
         private Mode mode;
         private UCErrors _error;
+        private readonly ProcessorPool _pool;
+
+        private sealed unsafe class UnicornProcessor : GuestProcessor
+        {
+            public readonly object RegisterLock = new object();
+            public IntPtr[]? XmmSlots;
+            public IntPtr[]? X87Slots;
+            public IntPtr[]? DirectRegisters;
+            public byte[]? DirectRegisterState;
+            public int* Budget;
+            public uint ArmedBudget;
+            public uint SliceLimit;
+            public long SliceStart;
+            public double InstructionsPerMicrosecond = 200;
+        }
+
+        private readonly UnicornProcessor _soleProcessor;
+
+        // The engine runs one processor, so it is every thread's processor. A register access reads this, so it is a
+        // field, not the pool's per-thread selection.
+        private UnicornProcessor CurrentProcessor => _soleProcessor;
+
         private readonly List<IntPtr> _pendingFrees = new List<IntPtr>();
         private readonly Dictionary<IntPtr, BackingBlock> _blocks = new Dictionary<IntPtr, BackingBlock>();
         private readonly HostDiscardRuns _discardRuns = new HostDiscardRuns();
@@ -88,8 +110,6 @@ namespace Brovan.Core.Emulation
         private MemoryProtection _protectRun;
         private bool _protectFailed;
 
-        private readonly object _registerLock = new object();
-
         private readonly record struct HookEntry(IDisposable Owner, ulong Begin, ulong End, bool InTranslatedCode);
 
         private readonly Dictionary<IntPtr, HookEntry> _hooks = new Dictionary<IntPtr, HookEntry>();
@@ -112,6 +132,8 @@ namespace Brovan.Core.Emulation
         public Unicorn(Arch arch, Mode mode)
         {
             _watch = new WriteWatch(this);
+            _pool = new ProcessorPool(this);
+            _soleProcessor = OpenProcessor();
             _error = uc_open(arch, mode, out _uc);
 
             // A full TCG code buffer flushes every translated block. The engine clamps this size to its maximum.
@@ -136,7 +158,32 @@ namespace Brovan.Core.Emulation
                 throw new UnicornException("Invalid unicorn instance.");
 
             _watch = new WriteWatch(this);
+            _pool = new ProcessorPool(this);
+            _soleProcessor = OpenProcessor();
             _uc = instance;
+        }
+
+        private UnicornProcessor OpenProcessor()
+        {
+            UnicornProcessor Processor = new UnicornProcessor();
+            lock (_mapsLock)
+                _pool.Add(Processor);
+            return Processor;
+        }
+
+        // Engine: uc_emu_start clears a stop made before it enters, so a stop sent between runs is lost.
+        void IGuestEntryBackend.Kick(GuestProcessor Processor)
+        {
+            IntPtr Uc = _uc;
+            if (Uc != IntPtr.Zero)
+                uc_emu_stop(Uc);
+        }
+
+        // Never throws, so a hook thunk and the deferred free path can call it.
+        internal void StopRun()
+        {
+            if (!Disposed)
+                _pool.Stop(CurrentProcessor);
         }
 
         public UCErrors GetLastError()
@@ -538,8 +585,8 @@ namespace Brovan.Core.Emulation
         private void AddPendingBytes(ulong Bytes)
         {
             _pendingFreeBytes += Bytes;
-            if (_pendingFreeBytes >= MemoryBudget.PendingFreeBytes && _uc != IntPtr.Zero)
-                uc_emu_stop(_uc);
+            if (_pendingFreeBytes >= MemoryBudget.PendingFreeBytes)
+                StopRun();
         }
 
         /// <param name="length">Number of bytes to write. A value of 0 writes the full byte array.</param>
@@ -999,7 +1046,8 @@ namespace Brovan.Core.Emulation
             if (mode == Mode.MODE_32)
                 Register = To32BitRegister(Register);
 
-            ulong* Slot = DirectRegister(Register, DirectWritable);
+            UnicornProcessor Processor = CurrentProcessor;
+            ulong* Slot = DirectRegister(Processor, Register, DirectWritable);
             if (Slot != null)
             {
                 *Slot = Value;
@@ -1007,7 +1055,7 @@ namespace Brovan.Core.Emulation
                 return true;
             }
 
-            lock (_registerLock)
+            lock (Processor.RegisterLock)
             {
                 _error = uc_reg_write_raw(_uc, Register, ref Value);
             }
@@ -1021,7 +1069,7 @@ namespace Brovan.Core.Emulation
                 return false;
 
             uc_x86_mmr Value = new uc_x86_mmr { selector = 0, Base = Base, limit = Limit, flags = 0 };
-            lock (_registerLock)
+            lock (CurrentProcessor.RegisterLock)
             {
                 _error = uc_reg_write_mmr(_uc, Registers.UC_X86_REG_GDTR, ref Value);
                 return _error == UCErrors.UC_ERR_OK;
@@ -1078,7 +1126,7 @@ namespace Brovan.Core.Emulation
             if (mode == Mode.MODE_32)
                 Register = To32BitRegister(Register);
 
-            ulong* Slot = DirectRegister(Register, DirectReadable);
+            ulong* Slot = DirectRegister(CurrentProcessor, Register, DirectReadable);
             if (Slot != null)
             {
                 _error = UCErrors.UC_ERR_OK;
@@ -1144,10 +1192,11 @@ namespace Brovan.Core.Emulation
                 int* NativeRegs = stackalloc int[Count];
                 void** PtrArray = stackalloc void*[Count];
                 int NativeCount = 0;
+                UnicornProcessor Processor = CurrentProcessor;
 
                 for (int i = 0; i < Count; i++)
                 {
-                    ulong* Slot = DirectRegister(RegsPtr[i], DirectReadable);
+                    ulong* Slot = DirectRegister(Processor, RegsPtr[i], DirectReadable);
                     if (Slot != null)
                     {
                         ValsPtr[i] = *Slot;
@@ -1167,7 +1216,7 @@ namespace Brovan.Core.Emulation
                     return true;
                 }
 
-                lock (_registerLock)
+                lock (Processor.RegisterLock)
                 {
                     if (_uc == IntPtr.Zero)
                         return false;
@@ -1192,10 +1241,11 @@ namespace Brovan.Core.Emulation
                 int* NativeRegs = stackalloc int[Count];
                 void** PtrArray = stackalloc void*[Count];
                 int NativeCount = 0;
+                UnicornProcessor Processor = CurrentProcessor;
 
                 for (int i = 0; i < Count; i++)
                 {
-                    ulong* Slot = DirectRegister(RegsPtr[i], DirectWritable);
+                    ulong* Slot = DirectRegister(Processor, RegsPtr[i], DirectWritable);
                     if (Slot != null)
                     {
                         *Slot = ValsPtr[i];
@@ -1213,7 +1263,7 @@ namespace Brovan.Core.Emulation
                     return true;
                 }
 
-                lock (_registerLock)
+                lock (Processor.RegisterLock)
                 {
                     if (_uc == IntPtr.Zero)
                         return false;
@@ -1241,12 +1291,9 @@ namespace Brovan.Core.Emulation
             return Regs;
         }
 
-        private IntPtr[] _xmmSlots;
-        private IntPtr[] _x87Slots;
-
-        private IntPtr[] GetRegisterSlots(ref IntPtr[] Cache, int FirstRegister, int Count, ulong Bytes)
+        private IntPtr[] GetRegisterSlots(ref IntPtr[]? Cache, int FirstRegister, int Count, ulong Bytes)
         {
-            IntPtr[] Slots = Cache;
+            IntPtr[]? Slots = Cache;
             if (Slots != null)
                 return Slots;
 
@@ -1274,7 +1321,8 @@ namespace Brovan.Core.Emulation
             if (DisposedCheck() || Values == null || Values.Length < XmmRegisterCount * 2)
                 return false;
 
-            IntPtr[] Slots = GetRegisterSlots(ref _xmmSlots, (int)Registers.UC_X86_REG_XMM0, XmmRegisterCount, 16);
+            UnicornProcessor Processor = CurrentProcessor;
+            IntPtr[] Slots = GetRegisterSlots(ref Processor.XmmSlots, (int)Registers.UC_X86_REG_XMM0, XmmRegisterCount, 16);
             if (Slots.Length == XmmRegisterCount)
             {
                 fixed (ulong* ValsPtr = Values)
@@ -1291,7 +1339,7 @@ namespace Brovan.Core.Emulation
                 return true;
             }
 
-            lock (_registerLock)
+            lock (Processor.RegisterLock)
             {
                 if (_uc == IntPtr.Zero)
                     return false;
@@ -1323,7 +1371,7 @@ namespace Brovan.Core.Emulation
             if (DisposedCheck() || Values == null || Values.Length < X87RegisterCount * 2)
                 return false;
 
-            IntPtr[] Slots = GetRegisterSlots(ref _x87Slots, (int)Registers.UC_X86_REG_FP0, X87RegisterCount, 10);
+            IntPtr[] Slots = GetRegisterSlots(ref CurrentProcessor.X87Slots, (int)Registers.UC_X86_REG_FP0, X87RegisterCount, 10);
             if (Slots.Length != X87RegisterCount)
                 return false;
 
@@ -1610,6 +1658,10 @@ namespace Brovan.Core.Emulation
             if (DisposedCheck())
                 return false;
 
+            UnicornProcessor Processor = CurrentProcessor;
+            Processor.ArmedBudget = count;
+            Processor.SliceLimit = count;
+            Processor.SliceStart = System.Diagnostics.Stopwatch.GetTimestamp();
             _emuLock.EnterWriteLock();
             try
             {
@@ -1619,9 +1671,50 @@ namespace Brovan.Core.Emulation
             finally
             {
                 _emuLock.ExitWriteLock();
+                UpdateInstructionRate(Processor);
                 FlushPendingFrees();
                 ReleaseRetiredHooks();
             }
+        }
+
+        private const int MinimumLimitInstructions = 4000;
+        private const long RateSampleInstructions = 20_000;
+        private const double RateSampleMicroseconds = 100;
+
+        // A short slice is mostly slice cost and syscall time, so only long ones feed the rate. Pause
+        // charges count against the budget, so a short slice can also read as a very high rate.
+        private unsafe void UpdateInstructionRate(UnicornProcessor Processor)
+        {
+            int* Budget = BudgetPointer(Processor);
+            if (Processor.ArmedBudget == 0 || Budget == null)
+                return;
+
+            int Remaining = *Budget;
+            long Consumed = Remaining < 0 ? Processor.SliceLimit : (long)Processor.SliceLimit - Remaining;
+            double Microseconds = (System.Diagnostics.Stopwatch.GetTimestamp() - Processor.SliceStart) * 1_000_000.0 /
+                System.Diagnostics.Stopwatch.Frequency;
+            if (Consumed < RateSampleInstructions || Microseconds < RateSampleMicroseconds)
+                return;
+
+            Processor.InstructionsPerMicrosecond = Processor.InstructionsPerMicrosecond * 0.9 + (Consumed / Microseconds) * 0.1;
+        }
+
+        // The budget only counts in a hook-free run.
+        internal unsafe bool TryLimitSlice(int Microseconds)
+        {
+            UnicornProcessor Processor = CurrentProcessor;
+            int* Budget = BudgetPointer(Processor);
+            if (!NoHooks || Processor.ArmedBudget == 0 || Budget == null)
+                return false;
+
+            double Wanted = Microseconds * Processor.InstructionsPerMicrosecond;
+            int Limit = Wanted >= int.MaxValue / 2 ? int.MaxValue / 2 : Math.Max(MinimumLimitInstructions, (int)Wanted);
+            if (*Budget > Limit)
+            {
+                *Budget = Limit;
+                Processor.SliceLimit = (uint)Limit;
+            }
+            return true;
         }
 
         private static readonly bool ReportDirectWindow = Environment.GetEnvironmentVariable("BROVAN_DIRECT_MEM_STATS") == "1";
@@ -1675,8 +1768,9 @@ namespace Brovan.Core.Emulation
             if (DisposedCheck())
                 return false;
 
-            _error = uc_emu_stop(_uc);
-            return _error == UCErrors.UC_ERR_OK;
+            _pool.Stop(CurrentProcessor);
+            _error = UCErrors.UC_ERR_OK;
+            return true;
         }
 
         public IntPtr AddHook(INSTHooks Instruction, IntPtr Callback, IDisposable Owner)
@@ -1915,21 +2009,16 @@ namespace Brovan.Core.Emulation
             return _error == UCErrors.UC_ERR_OK;
         }
 
-        private unsafe int* _budget;
-
         /// <summary>
-        /// The running slice's remaining instruction budget, or null when the engine keeps none. Negative once
-        /// exhausted. Storing a smaller value shortens the slice from the next block on. Write it only from a
-        /// callback of the running slice or between slices.
+        /// The processor's remaining instruction budget in its running slice, or null when the engine keeps none.
+        /// Negative once exhausted. Storing a smaller value shortens the slice from the next block on. Write it only
+        /// from a callback of the running slice or between slices.
         /// </summary>
-        internal unsafe int* BudgetPointer
+        private unsafe int* BudgetPointer(UnicornProcessor Processor)
         {
-            get
-            {
-                if (_budget == null && _uc != IntPtr.Zero && brov_budget_ptr(_uc, out IntPtr Pointer) == UCErrors.UC_ERR_OK)
-                    _budget = (int*)Pointer;
-                return _budget;
-            }
+            if (Processor.Budget == null && _uc != IntPtr.Zero && brov_budget_ptr(_uc, out IntPtr Pointer) == UCErrors.UC_ERR_OK)
+                Processor.Budget = (int*)Pointer;
+            return Processor.Budget;
         }
 
         internal bool GetCodeCacheInfo(out BrovCacheInfo Info)
@@ -2045,20 +2134,17 @@ namespace Brovan.Core.Emulation
         private const byte DirectReadable = 0x2;
         private const byte DirectWritable = 0x4;
 
-        private IntPtr[] _directRegisters;
-        private byte[] _directRegisterState;
-
-        private byte ProbeDirectRegister(int Register)
+        private byte ProbeDirectRegister(UnicornProcessor Processor, int Register)
         {
-            IntPtr[] Pointers = _directRegisters;
-            byte[] State = _directRegisterState;
+            IntPtr[]? Pointers = Processor.DirectRegisters;
+            byte[]? State = Processor.DirectRegisterState;
 
             if (Pointers == null || State == null)
             {
-                Interlocked.CompareExchange(ref _directRegisters, new IntPtr[DirectRegisterCount], null);
-                Interlocked.CompareExchange(ref _directRegisterState, new byte[DirectRegisterCount], null);
-                Pointers = _directRegisters;
-                State = _directRegisterState;
+                Interlocked.CompareExchange(ref Processor.DirectRegisters, new IntPtr[DirectRegisterCount], null);
+                Interlocked.CompareExchange(ref Processor.DirectRegisterState, new byte[DirectRegisterCount], null);
+                Pointers = Processor.DirectRegisters!;
+                State = Processor.DirectRegisterState!;
             }
 
             byte Known = Volatile.Read(ref State[Register]);
@@ -2081,18 +2167,18 @@ namespace Brovan.Core.Emulation
             return Result;
         }
 
-        private unsafe ulong* DirectRegister(int Register, byte Access)
+        private unsafe ulong* DirectRegister(UnicornProcessor Processor, int Register, byte Access)
         {
             if ((uint)Register >= DirectRegisterCount)
                 return null;
 
-            byte[] State = _directRegisterState;
+            byte[]? State = Processor.DirectRegisterState;
             byte Known = State != null ? Volatile.Read(ref State[Register]) : (byte)0;
 
             if (Known == 0)
-                Known = ProbeDirectRegister(Register);
+                Known = ProbeDirectRegister(Processor, Register);
 
-            return (Known & Access) != 0 ? (ulong*)_directRegisters[Register] : null;
+            return (Known & Access) != 0 ? (ulong*)Processor.DirectRegisters![Register] : null;
         }
 
         private bool IsClosed => Disposed || Disposing || _uc == IntPtr.Zero;
@@ -2351,12 +2437,7 @@ namespace Brovan.Core.Emulation
 
             try
             {
-                try
-                {
-                    if (_uc != IntPtr.Zero)
-                        uc_emu_stop(_uc);
-                }
-                catch { }
+                _pool.StopAll();
 
                 if (_uc != IntPtr.Zero)
                 {
