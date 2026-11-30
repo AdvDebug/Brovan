@@ -125,7 +125,7 @@ namespace BrovanGUI.ViewModels
         {
             int Processors = Environment.ProcessorCount;
             Choice[] Items = new Choice[Processors + 1];
-            Items[0] = new Choice("0", "Automatic (" + Math.Max(1, Processors - 1) + ")");
+            Items[0] = new Choice("0", "Automatic");
             for (int i = 1; i <= Processors; i++)
                 Items[i] = new Choice(i.ToString(CultureInfo.InvariantCulture), i == 1 ? "1 core" : i + " cores");
 
@@ -441,7 +441,7 @@ namespace BrovanGUI.ViewModels
             if (Key.StartsWith("jit.", StringComparison.Ordinal))
                 return Hypervisor ? "Unicorn only" : null;
 
-            if (Key is "backend.smp" or "backend.guest-kernel" or CoresKey)
+            if (Key is "backend.guest-kernel")
                 return Hypervisor ? null : "Hypervisor only";
 
             return null;

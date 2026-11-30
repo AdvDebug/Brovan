@@ -2349,8 +2349,10 @@ namespace Brovan.EmulationMenu
             }
         }
 
-        public static void RunEmulator(string FilePath, bool Quick, bool Silent, [AllowNull] string Command, [AllowNull] string RawProgramArguments, string[] ProgramArguments, NetworkAccessPolicy NetworkPolicyValue, bool NoHooks, EmulationBackendKind BackendKind, [AllowNull] string WorkingDirectory = null, bool Smp = true, int SmpWorkers = 0, bool GuestKernel = true)
+        public static void RunEmulator(string FilePath, Brovan.Core.Settings.BrovanSettings Settings, [AllowNull] string Command, [AllowNull] string RawProgramArguments, string[] ProgramArguments, NetworkAccessPolicy NetworkPolicyValue, [AllowNull] string WorkingDirectory = null)
         {
+            bool Quick = Settings.Quick;
+            bool Silent = Settings.Silent;
             SilentMode = Silent;
 
             EnsureCancelKeyPressRegistered();
@@ -2416,11 +2418,11 @@ namespace Brovan.EmulationMenu
                     RawProgramArguments = RawProgramArguments,
                     WorkingDirectory = WorkingDirectory,
                     ProgramArguments = ProgramArguments ?? Array.Empty<string>(),
-                    NoHooks = NoHooks,
-                    BackendKind = BackendKind,
-                    Smp = Smp,
-                    SmpWorkers = SmpWorkers,
-                    GuestKernel = GuestKernel,
+                    NoHooks = !Settings.Hooks,
+                    BackendKind = Settings.Backend,
+                    Smp = Settings.Smp,
+                    SmpWorkers = Settings.Cores,
+                    GuestKernel = Settings.GuestKernel,
                     StartSuspended = GuestProcessLauncher.StartedSuspended()
                 };
 

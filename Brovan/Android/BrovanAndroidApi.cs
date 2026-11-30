@@ -29,7 +29,6 @@ namespace Brovan.Android
 
         private static int _initialized;
         private static int _running;
-        private static bool _verbose;
         private static IntPtr _exitSink;
         private static IntPtr _installProgressSink;
         private static IntPtr _spawnSink;
@@ -224,12 +223,11 @@ namespace Brovan.Android
                 }
 
                 SettingsStore.ApplyGlobals(settings);
-                _verbose = !settings.Silent;
 
                 Thread guestThread = new Thread(() =>
                 {
                     AndroidHost.PinToPerformanceCores();
-                    RunGuest(path, rawArguments, arguments, directory, command, settings.Backend, policy);
+                    RunGuest(path, rawArguments, arguments, directory, command, settings, policy);
                 })
                 {
                     IsBackground = false,
@@ -459,25 +457,18 @@ namespace Brovan.Android
             return new ReadOnlySpan<byte>(Text, Length);
         }
 
-        private static void RunGuest(string path, string rawArguments, string[] arguments, string workingDirectory, string command, EmulationBackendKind backend, NetworkAccessPolicy policy)
+        private static void RunGuest(string path, string rawArguments, string[] arguments, string workingDirectory, string command, BrovanSettings settings, NetworkAccessPolicy policy)
         {
             int reason = 0;
             try
             {
-                if (_verbose)
-                {
-                    // The verbose path runs the command chain, then falls into a Console.ReadLine loop, so
-                    // handing it nothing leaves the guest loaded at the debugger prompt. An app process has no
-                    // stdin, so an unparked reader would spin returning null forever.
+                // The verbose path runs the command chain, then falls into a Console.ReadLine loop, so handing it
+                // nothing leaves the guest loaded at the debugger prompt. An app process has no stdin, so an unparked
+                // reader would spin returning null forever.
+                if (!settings.Silent)
                     Console.SetIn(CommandReader.Instance);
-                    EmulationMenu.EmulationMenu.RunEmulator(path, true, false, command,
-                        rawArguments, arguments, policy, false, backend, workingDirectory);
-                }
-                else
-                {
-                    EmulationMenu.EmulationMenu.RunEmulator(path, true, true, command,
-                        rawArguments, arguments, policy, true, backend, workingDirectory);
-                }
+
+                EmulationMenu.EmulationMenu.RunEmulator(path, settings, command, rawArguments, arguments, policy, workingDirectory);
             }
             catch (Exception exception)
             {

@@ -110,7 +110,7 @@ namespace Brovan.Core.Settings
         public bool GuestKernel { get; set; } = true;
 
         [Setting("backend.cores", SettingCategory.Backend, Cli = "--cores", Min = 0, Max = 4096,
-            Help = "How many guest threads run at once. Automatic uses all but one of this computer's processors.")]
+            Help = "How many guest threads run at once. Automatic uses all but one of this computer's processors, or one with Unicorn on a host or for a guest that is not x86.")]
         public int Cores { get; set; }
 
         [Setting("backend.hooks", SettingCategory.Backend, CliNegated = "--no-hooks",

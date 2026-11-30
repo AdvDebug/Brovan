@@ -108,6 +108,8 @@
     <string name="settings_sustained_summary">Steadier speed during long runs</string>
     <string name="settings_low_memory">Low memory mode</string>
     <string name="settings_low_memory_summary">Uses smaller caches and reports less memory. Programs may run slower.</string>
+    <string name="settings_cores">Processor cores</string>
+    <string name="settings_cores_summary">More cores help programs that run many threads at once and slow down the rest.</string>
     <string name="settings_render_scale">Render scale</string>
     <string name="settings_display_scale">Display scale</string>
     <string name="settings_display_scale_summary">Size of text and controls in Windows programs. Automatic keeps a desktop-sized screen.</string>

@@ -870,7 +870,7 @@ namespace Brovan.Core.Emulation
 
         private int ResolveSmpWorkerCount()
         {
-            int Requested = Settings.SmpWorkers > 0 ? Settings.SmpWorkers : Math.Max(1, Environment.ProcessorCount - 1);
+            int Requested = Settings.SmpWorkers > 0 ? Settings.SmpWorkers : BackendFactory.AllButOneProcessor();
 
             // With residency one processor stays free, so a thread past the limit can always evict a parked one.
             int Limit = _emulator.SupportsThreadResidency ? _emulator.ProcessorLimit - 1 : _emulator.ProcessorLimit;
@@ -1385,8 +1385,8 @@ namespace Brovan.Core.Emulation
             RefreshDispatchObservation();
         }
 
-        // A backend without residency makes a processor per worker only when --cores asks for several.
-        private static int RequestedProcessors(BinaryEmulatorSettings Settings) => Settings.Smp && Settings.SmpWorkers > 1 ? Settings.SmpWorkers : 1;
+        // A backend without residency makes a processor per worker. Zero leaves the count to the backend.
+        private static int RequestedProcessors(BinaryEmulatorSettings Settings) => Settings.Smp ? Settings.SmpWorkers : 1;
 
         // This emulator's ranked locks, in rank order.
         private RankedLock[] _rankedLocks = Array.Empty<RankedLock>();

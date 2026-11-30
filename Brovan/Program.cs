@@ -90,8 +90,8 @@ namespace Brovan
             Console.WriteLine("  --net-allow=<ip>  Allow a specific IPv4 or IPv6 address in addition to the selected policy.");
             Console.WriteLine("  --no-hooks        Run the emulator with no hooks. useful when you want maximum performance and want to see some program output.");
             Console.WriteLine("  --backend=<name>  Choose the emulation backend: unicorn (default), kvm (Linux), or whp (Windows Hypervisor Platform).");
-            Console.WriteLine("  --cores=<n>       Guest threads run at once. On a hypervisor backend it defaults to the host's logical processors minus one; Unicorn runs one unless it is given.");
-            Console.WriteLine("  --no-smp          Run guest threads one at a time on a hypervisor backend, through the cooperative scheduler.");
+            Console.WriteLine("  --cores=<n>       Guest threads run at once. Defaults to the host's logical processors minus one, except Unicorn on a non-x86 host or with a non-x86 guest, which runs one unless it is given.");
+            Console.WriteLine("  --no-smp          Run guest threads one at a time, through the cooperative scheduler.");
             Console.WriteLine("  --no-guest-kernel Send every system call to the host, even those a hypervisor backend can serve inside the guest.");
             Console.WriteLine("  --cwd <dir>       Directory the emulated program starts in. Defaults to the directory of the binary.");
             Console.WriteLine("  --jit-cache[=<dir>]");
@@ -467,7 +467,7 @@ namespace Brovan
                 ProgramArguments = SplitCommandLine(GuestCommandLine);
 
             NativeLibraryResolver.Register();
-            EmulationMenu.EmulationMenu.RunEmulator(FilePath, Settings.Quick, Settings.Silent, Command, RawProgramArguments, ProgramArguments, NetworkPolicy, !Settings.Hooks, Settings.Backend, WorkingDirectory, Settings.Smp, Settings.Cores, GuestKernel: Settings.GuestKernel);
+            EmulationMenu.EmulationMenu.RunEmulator(FilePath, Settings, Command, RawProgramArguments, ProgramArguments, NetworkPolicy, WorkingDirectory);
         }
 
         private static bool TryPrepareWindowsFiles()

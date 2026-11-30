@@ -20,6 +20,9 @@ final class Settings {
     /** Must match the platform.low-memory values the emulator accepts. */
     static final String[] LOW_MEMORY_LEVELS = {"off", "minimal", "medium", "high", "aggressive"};
 
+    /** One choice per processor, from one core up. */
+    static final int CORE_CHOICES = Runtime.getRuntime().availableProcessors();
+
     private static final String FILE = "brovan";
     private static final String KEY_NETWORK = "network";
     private static final String KEY_DEVELOPER = "developer";
@@ -27,6 +30,7 @@ final class Settings {
     private static final String KEY_JIT_CACHE = "jit_cache";
     private static final String KEY_RELAX_VULKAN = "relax_vulkan";
     private static final String KEY_LOW_MEMORY = "low_memory";
+    private static final String KEY_CORES = "cores";
     private static final String KEY_RENDER_SCALE = "render_scale";
     private static final String KEY_DISPLAY_SCALE = "display_scale";
     private static final String KEY_SUSTAINED = "sustained";
@@ -105,6 +109,23 @@ final class Settings {
 
     String lowMemoryLevel() {
         return LOW_MEMORY_LEVELS[lowMemory()];
+    }
+
+    /** Index into the core choices, one less than the core count. */
+    int cores() {
+        return clampIndex(preferences.getInt(KEY_CORES, 0), CORE_CHOICES);
+    }
+
+    void setCores(int value) {
+        preferences.edit().putInt(KEY_CORES, clampIndex(value, CORE_CHOICES)).apply();
+    }
+
+    static String[] coreLabels() {
+        String[] labels = new String[CORE_CHOICES];
+        for (int i = 0; i < labels.length; i++) {
+            labels[i] = Integer.toString(i + 1);
+        }
+        return labels;
     }
 
     /** Index into RENDER_SCALES. */

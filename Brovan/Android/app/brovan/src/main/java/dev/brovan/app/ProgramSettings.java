@@ -19,7 +19,7 @@ final class ProgramSettings {
 
     static final String[] OVERRIDE_KEYS = {
             "controls", "pointer", "pointer_speed", "layout", "network", "jit_cache",
-            "relax_vulkan", "low_memory", "render_scale", "display_scale", "sustained", "developer"
+            "relax_vulkan", "low_memory", "cores", "render_scale", "display_scale", "sustained", "developer"
     };
 
     private final Library library;
@@ -104,6 +104,7 @@ final class ProgramSettings {
     int network() { return integer("network", defaults.network(), Settings.NETWORK_MODE_COUNT); }
     int renderScale() { return integer("render_scale", defaults.renderScale(), Settings.RENDER_SCALES.length); }
     int lowMemory() { return integer("low_memory", defaults.lowMemory(), Settings.LOW_MEMORY_LEVELS.length); }
+    int cores() { return integer("cores", defaults.cores(), Settings.CORE_CHOICES); }
     boolean jitCache() { return bool("jit_cache", defaults.jitCache()); }
     boolean relaxVulkan() { return bool("relax_vulkan", defaults.relaxVulkan()); }
     boolean sustainedPerformance() { return bool("sustained", defaults.sustainedPerformance()); }
@@ -117,7 +118,9 @@ final class ProgramSettings {
             result.put("graphics.relax-vulkan", relaxVulkan());
             result.put("graphics.render-scale", Math.round(Settings.RENDER_SCALES[renderScale()] * 100f) / 100.0);
             result.put("platform.low-memory", Settings.LOW_MEMORY_LEVELS[lowMemory()]);
+            result.put("backend.cores", cores() + 1);
             result.put("log.silent", !developerMode());
+            result.put("backend.hooks", developerMode());
         } catch (JSONException failure) {
             throw new IllegalStateException("Could not build launch settings.", failure);
         }

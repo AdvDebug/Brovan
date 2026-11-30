@@ -1247,6 +1247,7 @@ public class MainActivity extends AppCompatActivity {
                 settings::setDisplayScale);
         choice(view, R.id.low_memory, getResources().getStringArray(R.array.low_memory_levels), settings.lowMemory(),
                 settings::setLowMemory);
+        choice(view, R.id.cores, Settings.coreLabels(), settings.cores(), settings::setCores);
         view.findViewById(R.id.edit_controls).setOnClickListener(button ->
                 startActivity(new Intent(this, ControlsActivity.class)));
         bindSwitch(view, R.id.jit_cache, settings.jitCache(), settings::setJitCache);

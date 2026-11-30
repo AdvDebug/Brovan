@@ -2056,6 +2056,16 @@ namespace Brovan.Core.Emulation
 
         private static readonly bool ParallelBlocks = Environment.GetEnvironmentVariable("BROVAN_PARALLEL_BLOCKS") == "1";
 
+        // TCG orders every guest access in parallel blocks on a host whose memory model is weaker than x86
+        // (TCG_GUEST_DEFAULT_MO against TCG_TARGET_DEFAULT_MO).
+        private static readonly bool ParallelOrdersEveryAccess =
+            RuntimeInformation.ProcessArchitecture is not (Architecture.X64 or Architecture.X86);
+
+        // Only an x86 engine makes more than one processor (brov_processor_create). Where parallel blocks order every
+        // access, each thread pays for that order, so the default is one.
+        public static int AutomaticProcessors(Arch Guest)
+            => Guest == Arch.X86 && !ParallelOrdersEveryAccess ? BackendFactory.AllButOneProcessor() : 1;
+
         private const string StepStatsVariable = "BROVAN_UNICORN_SMP_STATS";
         private static readonly bool StepStatsEnabled = Environment.GetEnvironmentVariable(StepStatsVariable) == "1";
         // brov_processor_counts: the reasons an exclusive step ran, the events with several processors, then the RCPC

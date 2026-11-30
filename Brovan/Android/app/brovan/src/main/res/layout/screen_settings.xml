@@ -69,6 +69,15 @@
                             android:visibility="gone" />
                     </LinearLayout>
                 </LinearLayout>
+                <LinearLayout style="@style/SettingsIconRow">
+                    <ImageView style="@style/SettingsRowIcon" android:src="@drawable/ic_row_cpu" />
+                    <LinearLayout style="@style/SettingsIconRowText">
+                        <TextView style="@style/SettingsChoiceLabel" android:text="@string/settings_cores" />
+                        <TextView android:id="@+id/cores" style="@style/SettingsChoiceValue" />
+                        <TextView style="@style/SettingsRowSummary" android:text="@string/settings_cores_summary"
+                            android:visibility="gone" />
+                    </LinearLayout>
+                </LinearLayout>
                 <LinearLayout style="@style/SettingsSwitchRow">
                     <ImageView style="@style/SettingsRowIcon" android:src="@drawable/ic_row_bolt" />
                     <LinearLayout style="@style/SettingsSwitchText">
