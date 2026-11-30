@@ -10,5 +10,9 @@
 static bool brov_try_alloc_code_gen_buffer(struct uc_struct *uc, size_t tb_size);
 static bool brov_owns_code_gen_buffer(struct uc_struct *uc);
 static void brov_install(struct uc_struct *uc);
+static void brov_blocks_reset(struct uc_struct *uc);
+static void brov_tb_pending_exit(CPUState *cpu);
+static void brov_code_page_protect(struct uc_struct *uc, TranslationBlock *tb, unsigned n);
+static TranslationBlock *brov_tb_lookup(struct uc_struct *uc, uintptr_t host_pc);
 
 #endif

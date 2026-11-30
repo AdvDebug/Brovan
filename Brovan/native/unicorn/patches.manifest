@@ -115,7 +115,7 @@ insert-after|uc.c|uc->emu_count = count;|    brov_arm_budget(uc, count);
 insert-before|qemu/include/exec/exec-all.h|static inline bool uc_mem_hook_installed(struct uc_struct *uc, hwaddr paddr)|#include "brovan_mem_hooks.inc.h"
 insert-in-body|qemu/include/exec/exec-all.h|static inline bool uc_mem_hook_installed(struct uc_struct *uc, hwaddr paddr)|    return brov_mem_hook_needs_slow_path(uc, paddr);
 insert-after|qemu/accel/tcg/cputlb.c|#include <glib_compat.h>|#include "brovan_notdirty.inc.h"
-insert-in-body|qemu/accel/tcg/cputlb.c|static void notdirty_write(CPUState *cpu, vaddr mem_vaddr, unsigned size,|    if (!brov_alias_store(cpu, mem_vaddr, size, retaddr, tlbe) && brov_notdirty_promote(cpu, mem_vaddr, tlbe)) { tlb_set_dirty(cpu, mem_vaddr); }
+insert-in-body|qemu/accel/tcg/cputlb.c|static void notdirty_write(CPUState *cpu, vaddr mem_vaddr, unsigned size,|    if (!brov_alias_store(cpu, mem_vaddr, size, retaddr, tlbe) && brov_notdirty_promote(cpu, mem_vaddr, tlbe)) { brov_tlb_set_dirty_checked(cpu, mem_vaddr, iotlbentry); }
 
 # --- one host page mapped at several guest addresses shares its translated blocks
 insert-in-body|qemu/accel/tcg/cputlb.c|void tlb_protect_code(struct uc_struct *uc, ram_addr_t ram_addr)|    brov_alias_protect_code(uc, ram_addr);
@@ -349,7 +349,7 @@ insert-in-body|qemu/target/i386/translate.c|static inline void gen_sto_env_A0(Di
 insert-before|qemu/include/hw/core/cpu.h|static inline void cpu_tb_jmp_cache_clear(CPUState *cpu)|#include "brovan_uc.h"
 insert-in-body|qemu/include/hw/core/cpu.h|static inline void cpu_tb_jmp_cache_clear(CPUState *cpu)|    brov_jmp_clear_cpu(cpu);
 insert-after|qemu/accel/tcg/translate-all.c|h = tb_jmp_cache_hash_func(uc, tb->pc);|    brov_jmp_clear_pc(uc, (uint64_t)tb->pc); /* brov: the jump cache may no longer hold this block */
-insert-in-body|qemu/accel/tcg/translate-all.c|static void tb_jmp_cache_clear_page(CPUState *cpu, target_ulong page_addr)|    brov_jmp_clear_page(cpu->uc, (uint64_t)page_addr);
+insert-in-body|qemu/accel/tcg/translate-all.c|static void tb_jmp_cache_clear_page(CPUState *cpu, target_ulong page_addr)|    brov_jmp_clear_cpu(cpu);
 insert-before|qemu/target/i386/translate.c|static void gen_eob(DisasContext *s);|#include "brovan_tcg_lookup.inc.h"
 replace-all|qemu/target/i386/translate.c|        tcg_gen_lookup_and_goto_ptr(tcg_ctx);|        brov_gen_lookup_inline(s);
 
@@ -602,7 +602,6 @@ replace-all|qemu/accel/tcg/translate-all.c|uc->nested_level|brov_here->brov_run.
 replace-all|qemu/accel/tcg/translate-all.c|get_page_addr_code(uc->cpu->env_ptr, start_addr)|get_page_addr_code(brov_here->env_ptr, start_addr)
 replace-all|qemu/accel/tcg/translate-all.c|    CPUState *cpu = uc->cpu;|    CPUState *cpu = brov_cpu(uc);
 insert-after|qemu/accel/tcg/translate-all.c|brov_jmp_clear_pc(uc, (uint64_t)tb->pc); /* brov: the jump cache may no longer hold this block */|    brov_tb_jmp_cache_drop_all(uc, h, tb);
-replace-all|qemu/accel/tcg/translate-all.c|        tlb_reset_dirty_by_vaddr(cpu, pc & TARGET_PAGE_MASK,|        brov_tlb_reset_dirty_all(cpu->uc, pc & TARGET_PAGE_MASK,
 replace-all|qemu/accel/tcg/translate-all.c|    cpu_tb_jmp_cache_clear(cpu);|    brov_tb_jmp_cache_clear_all(cpu->uc);
 replace-all|qemu/accel/tcg/translate-all.c|    tlb_flush(uc->cpu);|    brov_tlb_flush_all(uc);
 replace-all|qemu/accel/tcg/cputlb.c|uc->invalid_error|env_cpu(env)->brov_run.invalid_error
@@ -645,4 +644,66 @@ replace-all|uc.c|uc->invalid_error|BROV_RUN(uc)->invalid_error
 replace-all|uc.c|uc->size_recur_mem|BROV_RUN(uc)->size_recur_mem
 replace-all|uc.c|uc->stop_request|BROV_RUN(uc)->stop_request
 replace-all|uc.c|    qemu_vfree(uc->cpu);|    brov_cpu_free(uc, uc->cpu);
-insert-before|uc.c|if (uc->release) {|    brov_processors_release(uc);
+insert-before|uc.c|// Cleanup CPU.|    brov_processors_release(uc);
+
+# Translation with several processors. One translation lock (brov_tb_lock) is held where blocks are translated,
+# linked, chained and invalidated, as mmap_lock is in user mode. Lookups take no lock. The block table stops resizing
+# when a second processor exists and publishes with release. A code fetch that would call a hook abandons its block.
+# A flush inside a run with other processors waits for the binding. A page that gets its first block resets the
+# write entries of every processor under each TLB's lock.
+replace-all|qemu/accel/tcg/translate-all.c|#define assert_memory_lock()|#define assert_memory_lock() brov_tb_assert_held()
+replace-all|qemu/accel/tcg/translate-all.c|        tb = tcg_tb_lookup(tcg_ctx, host_pc);|        tb = brov_tb_lookup(uc, host_pc);
+replace-all|qemu/accel/tcg/translate-all.c|                tb_phys_invalidate(tcg_ctx, tb, -1);|                brov_tb_lock(uc); tb_phys_invalidate(tcg_ctx, tb, -1);
+replace-all|qemu/accel/tcg/translate-all.c|                tcg_tb_remove(tcg_ctx, tb);|                tcg_tb_remove(tcg_ctx, tb); brov_tb_unlock(uc);
+insert-in-body|qemu/accel/tcg/translate-all.c|page_collection_lock(struct uc_struct *uc, tb_page_addr_t start, tb_page_addr_t end)|    brov_tb_lock(uc);
+replace-all|qemu/accel/tcg/translate-all.c|page_collection_unlock(pages);|brov_pages_unlock(uc, pages);
+replace-all|qemu/accel/tcg/translate-all.c|    tb_invalidate_phys_range(uc, start, end);|    brov_tb_lock(uc); tb_invalidate_phys_range(uc, start, end); brov_tb_unlock(uc);
+replace-all|qemu/accel/tcg/cputlb.c|page_collection_unlock(pages);|brov_pages_unlock(cpu->uc, pages); brov_code_store_note(cpu, ram_addr, size);
+replace-all|qemu/accel/tcg/translate-all.c|            mmap_lock();|            brov_tb_lock(uc);
+replace-all|qemu/accel/tcg/translate-all.c|            mmap_unlock();|            brov_tb_unlock(uc);
+insert-in-body|qemu/accel/tcg/translate-all.c|void tb_flush(CPUState *cpu)|    if (brov_tb_flush_deferred(cpu->uc)) { return; }
+replace-all|qemu/accel/tcg/translate-all.c|    do_tb_flush(cpu, RUN_ON_CPU_HOST_INT(tb_flush_count));|    brov_tb_lock(cpu->uc); do_tb_flush(cpu, RUN_ON_CPU_HOST_INT(tb_flush_count)); brov_tb_unlock(cpu->uc);
+replace-all|qemu/accel/tcg/translate-all.c|    qht_reset_size(cpu->uc, &cpu->uc->tcg_ctx->tb_ctx.htable, CODE_GEN_HTABLE_SIZE);|    brov_blocks_reset(cpu->uc);
+insert-after|qemu/accel/tcg/translate-all.c|/* Make the execution loop process the flush as soon as possible.  */|        brov_tb_release(cpu->uc);
+insert-before|qemu/accel/tcg/translate-all.c|phys_pc = get_page_addr_code(env, pc);|    brov_tb_pending_exit(cpu);
+insert-after|qemu/accel/tcg/translate-all.c|tlb_protect_code(uc, page_addr);|        brov_code_page_protect(uc, tb, n);
+replace-all|qemu/accel/tcg/translate-all.c|        void **p = *lp;|        void **p = atomic_rcu_read(lp);
+replace-all|qemu/accel/tcg/translate-all.c|                *lp = p;|                atomic_rcu_set(lp, p);
+replace-all|qemu/accel/tcg/translate-all.c|    pd = *lp;|    pd = atomic_rcu_read(lp);
+replace-all|qemu/accel/tcg/translate-all.c|            *lp = pd;|            atomic_rcu_set(lp, pd);
+insert-after|qemu/accel/tcg/cpu-exec.c|#include "exec/tb-lookup.h"|#include "exec/cpu_ldst.h"
+replace-all|qemu/accel/tcg/cpu-exec.c|        mmap_lock();|        brov_tb_translate_begin(cpu);
+replace-all|qemu/accel/tcg/cpu-exec.c|        mmap_unlock();|        brov_tb_translate_end(cpu);
+replace-all|qemu/accel/tcg/cpu-exec.c|    tcg_tb_remove(cpu->uc->tcg_ctx, tb);|    brov_tb_remove(cpu->uc, tb);
+replace-all|qemu/accel/tcg/cpu-exec.c|    mmap_lock();|    brov_tb_lock(cpu->uc);
+replace-all|qemu/accel/tcg/cpu-exec.c|    mmap_unlock();|    brov_tb_unlock(cpu->uc);
+replace-all|qemu/accel/tcg/cpu-exec.c|        tb_add_jump(last_tb, tb_exit, tb);|        if (brov_tb_chain_begin(cpu, last_tb, tb_exit, tb)) { tb_add_jump(last_tb, tb_exit, tb); brov_tb_unlock(cpu->uc); }
+insert-after|qemu/accel/tcg/cpu-exec.c|assert_no_pages_locked();|        brov_tb_landing(cpu);
+insert-in-body|qemu/accel/tcg/cpu-exec-common.c|void cpu_loop_exit(CPUState *cpu)|    brov_tb_assert_unheld();
+replace-all|qemu/include/tcg/tcg-apple-jit.h|(void)uc;|(void)uc; brov_tb_assert_unheld();
+replace-all|qemu/tcg/i386/tcg-target.h|    *(int32_t *)jmp_addr = addr - (jmp_addr + 4);|    atomic_set((int32_t *)jmp_addr, (int32_t)(addr - (jmp_addr + 4)));
+insert-in-body|qemu/accel/tcg/cputlb.c|void tlb_set_page_with_attrs(CPUState *cpu, target_ulong vaddr,|    brov_tlb_lock(cpu);
+insert-after|qemu/accel/tcg/cputlb.c|tlb_n_used_entries_inc(env, mmu_idx);|    brov_tlb_unlock(cpu);
+insert-after|qemu/accel/tcg/cputlb.c|CPUTLBEntry tmptlb, *tlb = &env_tlb(env)->f[mmu_idx].table[index];|            brov_tlb_lock(env_cpu(env));
+insert-after|qemu/accel/tcg/cputlb.c|tmpio = *io; *io = *vio; *vio = tmpio;|            brov_tlb_unlock(env_cpu(env));
+replace-all|qemu/accel/tcg/cputlb.c|        tlb_flush_one_mmuidx_locked(env, mmu_idx, now);|        brov_tlb_lock(cpu); tlb_flush_one_mmuidx_locked(env, mmu_idx, now); brov_tlb_unlock(cpu);
+replace-all|qemu/accel/tcg/cputlb.c|            tlb_flush_page_locked(env, mmu_idx, addr);|            brov_tlb_lock(cpu); tlb_flush_page_locked(env, mmu_idx, addr); brov_tlb_unlock(cpu);
+replace-all|qemu/accel/tcg/cputlb.c|        tlb_set_dirty(cpu, mem_vaddr);|        brov_tlb_set_dirty_checked(cpu, mem_vaddr, iotlbentry);
+replace-all|qemu/accel/tcg/cputlb.c|            store_memop(haddr, val, op);|            store_memop(haddr, val, op); brov_code_store_done(env_cpu(env));
+replace-all|qemu/accel/tcg/cputlb.c|store_memop(haddr, val, op ^ MO_BSWAP);|store_memop(haddr, val, op ^ MO_BSWAP); brov_code_store_done(env_cpu(env));
+replace-all|qemu/accel/tcg/cputlb.c|#define ATOMIC_MMU_CLEANUP|#define ATOMIC_MMU_CLEANUP brov_code_store_done(env_cpu(env))
+insert-after|qemu/accel/tcg/cputlb.c|// memory might be still unmapped while reading or fetching|    if (code_read && mr == NULL) { brov_tb_fetch_abandon(env_cpu(env), addr, size); }
+replace-all|qemu/accel/tcg/cputlb.c|HOOK_FOREACH(uc, hook, UC_HOOK_MEM_FETCH_PROT) {|if (!brov_tb_fetch_passed(env_cpu(env), addr, size, &handled)) HOOK_FOREACH(uc, hook, UC_HOOK_MEM_FETCH_PROT) {
+replace-all|qemu/util/qht.c|            if (b->hashes[i] == hash) {|            if (atomic_read(&b->hashes[i]) == hash) {
+replace-all|qemu/util/qht.c|                void *p = b->pointers[i];|                void *p = atomic_rcu_read(&b->pointers[i]);
+replace-all|qemu/util/qht.c|        b = b->next;|        b = atomic_rcu_read(&b->next);
+replace-all|qemu/util/qht.c|    map = ht->map;|    map = atomic_rcu_read(&ht->map);
+replace-all|qemu/util/qht.c|        prev->next = b;|        atomic_set(&b->hashes[i], hash); atomic_rcu_set(&b->pointers[i], p); atomic_rcu_set(&prev->next, b); return NULL;
+replace-all|qemu/util/qht.c|    b->hashes[i] = hash;|    atomic_set(&b->hashes[i], hash);
+replace-all|qemu/util/qht.c|    b->pointers[i] = p;|    atomic_rcu_set(&b->pointers[i], p);
+replace-all|qemu/util/qht.c|    to->hashes[i] = from->hashes[j];|    atomic_set(&to->hashes[i], from->hashes[j]);
+replace-all|qemu/util/qht.c|    to->pointers[i] = from->pointers[j];|    atomic_rcu_set(&to->pointers[i], from->pointers[j]);
+replace-all|qemu/util/qht.c|    from->hashes[j] = 0;|    atomic_set(&from->hashes[j], 0);
+replace-all|qemu/util/qht.c|    from->pointers[j] = NULL;|    atomic_set(&from->pointers[j], NULL);
+replace-all|qemu/util/qht.c|        orig->hashes[pos] = 0;|        atomic_set(&orig->hashes[pos], 0);
+replace-all|qemu/util/qht.c|        orig->pointers[pos] = NULL;|        atomic_set(&orig->pointers[pos], NULL);

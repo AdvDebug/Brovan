@@ -116,7 +116,13 @@ namespace Brovan.Core.Emulation
         public static extern UCErrors brov_processor_flush(IntPtr uc, uint id);
 
         [DllImport("unicorn", CallingConvention = CallingConvention.Cdecl)]
-        public static extern UCErrors brov_processor_create(IntPtr uc, uint limit, out uint id);
+        public static extern UCErrors brov_processor_create(IntPtr uc, uint limit, uint blockEntries, out uint id);
+
+        [DllImport("unicorn", CallingConvention = CallingConvention.Cdecl)]
+        public static extern UCErrors brov_flush_pending_ptr(IntPtr uc, out IntPtr pending);
+
+        [DllImport("unicorn", CallingConvention = CallingConvention.Cdecl)]
+        public static extern UCErrors brov_flush_run(IntPtr uc);
 
         [DllImport("unicorn", CallingConvention = CallingConvention.Cdecl)]
         public static extern UCErrors uc_hook_add(IntPtr uc, out IntPtr hh, Hooks type, IntPtr callback, IntPtr user_data, ulong begin, ulong end);

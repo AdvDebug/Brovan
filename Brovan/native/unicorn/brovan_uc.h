@@ -12,7 +12,7 @@
 #include <stdbool.h>
 #include <stdlib.h>
 
-#define BROV_ABI_VERSION 6u
+#define BROV_ABI_VERSION 7u
 #define BROV_BLOB_MAGIC 0x4356524Bu /* "KRVC" */
 
 /* The guest backing file exists only on a host whose TCG backend emits direct guest memory accesses. */
@@ -282,7 +282,7 @@ struct brov_ops {
     bool (*page_has_tbs)(struct uc_struct *uc, uint64_t ram_addr);
     void (*set_window_base)(struct CPUState *cpu, uint64_t base);
     void (*release)(struct uc_struct *uc);
-    struct CPUState *(*create_cpu)(struct uc_struct *uc);
+    struct CPUState *(*create_cpu)(struct uc_struct *uc, uint32_t block_entries);
     void (*release_cpu)(struct CPUState *cpu);
     void (*flush_cpu)(struct CPUState *cpu);
 };
@@ -352,12 +352,20 @@ typedef struct brov_proc_tail {
     uint64_t run_gen;                                                          \
     uint64_t stop_gen;                                                         \
     uint64_t atomic_steps[BROV_ATOMIC_REASONS];                                \
+    uint64_t fetch_addr;                                                       \
+    uint64_t fetch_pass[2];                                                    \
+    uint64_t code_store_ram;                                                   \
+    uint32_t code_store_size;                                                  \
+    bool code_store;                                                           \
     size_t emu_count;                                                          \
     size_t emu_counter;                                                        \
     int invalid_error;                                                         \
     int nested_level;                                                          \
     int size_recur_mem;                                                        \
+    int tlb_lock;                                                              \
     uint32_t id;                                                               \
+    uint32_t fetch_size;                                                       \
+    bool fetch_retry;                                                          \
     bool emulation_done;                                                       \
     bool stop_request;                                                         \
     bool quit_request;                                                         \
@@ -426,6 +434,10 @@ enum {
     struct CPUState *brov_cpus[BROV_MAX_PROCESSORS];                           \
     uint32_t brov_cpu_count;                                                   \
     size_t brov_cpu_bytes;                                                     \
+    uint64_t brov_tb_mutex[8];                                                 \
+    uintptr_t brov_tb_owner;                                                   \
+    uint32_t brov_tb_depth;                                                    \
+    int brov_flush_pending;                                                    \
     struct brov_ops brov;
 
 #define BROV_PIN_MAX 32
@@ -535,8 +547,27 @@ uint64_t brov_arena_used(void);
 uintptr_t brov_image_base(void);
 bool brov_image_range(uint64_t *lo, uint64_t *hi);
 void brov_jmp_clear_pc(struct uc_struct *uc, uint64_t pc);
-void brov_jmp_clear_page(struct uc_struct *uc, uint64_t page_addr);
 void brov_jmp_clear_cpu(struct CPUState *cpu);
+void brov_tb_lock(struct uc_struct *uc);
+void brov_tb_unlock(struct uc_struct *uc);
+bool brov_tb_held(struct uc_struct *uc);
+void brov_tb_release(struct uc_struct *uc);
+void brov_tb_landing(struct CPUState *cpu);
+void brov_tb_check(bool held);
+bool brov_tb_flush_deferred(struct uc_struct *uc);
+
+/* More than one processor: the only case in which another host thread translates, invalidates or touches a TLB of the
+ * engine during a run. */
+#define brov_engine_shared(u) ((u)->brov_cpu_count > 1)
+
+/* page_collection_lock takes the translation lock, and its unlock has no uc. */
+#define brov_pages_unlock(u, pages) do { page_collection_unlock(pages); brov_tb_unlock(u); } while (0)
+
+/* BROVAN_LOCK_ORDER=1: the translation lock is held where blocks are linked, chained and invalidated, and never at a
+ * hook call or a loop exit. */
+extern signed char brov_lock_checks;
+#define brov_tb_assert_held() do { if (brov_lock_checks != 0) { brov_tb_check(true); } } while (0)
+#define brov_tb_assert_unheld() do { if (brov_lock_checks != 0) { brov_tb_check(false); } } while (0)
 bool brov_jmp_enabled(struct uc_struct *uc);
 void *brov_cpu_alloc(struct uc_struct *uc, size_t size);
 void brov_cpu_free(struct uc_struct *uc, void *cpu);

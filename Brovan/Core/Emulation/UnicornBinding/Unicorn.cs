@@ -118,6 +118,7 @@ namespace Brovan.Core.Emulation
         private MemoryProtection _protectRun;
         private bool _protectFailed;
         private bool _protectChanged;
+        private unsafe int* _flushPending;
 
         private readonly record struct HookEntry(IDisposable Owner, ulong Begin, ulong End, bool InTranslatedCode);
 
@@ -173,7 +174,8 @@ namespace Brovan.Core.Emulation
 
             for (int i = 1; i < ProofProcessors; i++)
             {
-                UCErrors Created = brov_processor_create(_uc, (uint)Math.Min(ProofProcessors, MemoryBudget.UnicornProcessors), out uint Id);
+                UCErrors Created = brov_processor_create(_uc, (uint)Math.Min(ProofProcessors, MemoryBudget.UnicornProcessors),
+                    MemoryBudget.UnicornBlockEntries, out uint Id);
                 if (Created != UCErrors.UC_ERR_OK)
                 {
                     Utils.LogError($"[Unicorn] The engine refused processor {i} ({Created}), so it runs {i}.");
@@ -1769,12 +1771,13 @@ namespace Brovan.Core.Emulation
                 {
                     _error = brov_emu_start(_uc, Processor.Id, (ulong)Processor.EntrySequence, start, end, timeout,
                         new UIntPtr(count));
-                    return _error == UCErrors.UC_ERR_OK;
                 }
                 finally
                 {
                     _gate.LeaveGuest(Processor, false);
                 }
+                RunPendingFlush();
+                return _error == UCErrors.UC_ERR_OK;
             }
             finally
             {
@@ -2180,6 +2183,19 @@ namespace Brovan.Core.Emulation
             if (Processor.Budget == null && _uc != IntPtr.Zero && brov_budget_ptr(_uc, Processor.Id, out IntPtr Pointer) == UCErrors.UC_ERR_OK)
                 Processor.Budget = (int*)Pointer;
             return Processor.Budget;
+        }
+
+        // A flush asked for inside a run with other processors ends that run and waits here. It frees every block, so
+        // it runs with every processor out of its run.
+        private unsafe void RunPendingFlush()
+        {
+            if (_flushPending == null && brov_flush_pending_ptr(_uc, out IntPtr Pointer) == UCErrors.UC_ERR_OK)
+                _flushPending = (int*)Pointer;
+            if (_flushPending == null || Volatile.Read(ref *_flushPending) == 0)
+                return;
+
+            using (_gate.HoldProcessorsOutOfGuest())
+                brov_flush_run(_uc);
         }
 
         internal bool GetCodeCacheInfo(out BrovCacheInfo Info)

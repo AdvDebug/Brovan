@@ -1,6 +1,7 @@
 /* Included into qemu/accel/tcg/{cpu-exec,tcg-runtime}.c and
- * qemu/target/i386/misc_helper.c. Carries the two things Brovan adds to the
- * block dispatch path: the scheduling quantum, and the jump cache below.
+ * qemu/target/i386/misc_helper.c. Carries what Brovan adds to the block
+ * dispatch path: the scheduling quantum, the jump cache below, and the
+ * translation lock around translation and chaining.
  *
  * Unicorn enforces the uc_emu_start() instruction limit with a UC_HOOK_CODE
  * hook. A code hook makes target/i386/translate.c wrap *every* guest
@@ -115,12 +116,85 @@ static inline bool brov_lookup_tb_ptr(CPUArchState *env, void **out)
 
     if (cs_base == 0 && *cpu->trace_dstate == 0 && id != 0) {
         e->tc_ptr = tb->tc.ptr;
-        e->key = brov_jmp_key((uint64_t)pc, id);
+        atomic_set(&e->key, brov_jmp_key((uint64_t)pc, id));
         tail->jmp_dirty = 1;
+        /* A lookup without the lock can return a block whose invalidation already cleared this slot. */
+        smp_mb();
+        if (atomic_read(&tb->cflags) & CF_INVALID) {
+            atomic_set(&e->key, 0);
+        }
     }
 
     *out = tb->tc.ptr;
     return true;
+}
+
+/* A fetch that a translation abandoned (brov_tb_fetch_abandon) runs here first, outside the translation lock, so its
+ * hooks and its fault run as they would inside translation. When the hooks allow a fetch from a page without EXEC,
+ * the translations until one completes take that page as allowed. */
+static inline void brov_tb_translate_begin(CPUState *cpu)
+{
+    CPUArchState *env = cpu->env_ptr;
+    struct uc_struct *uc = cpu->uc;
+    target_ulong addr;
+
+    if (unlikely(cpu->brov_run.fetch_retry)) {
+        addr = (target_ulong)cpu->brov_run.fetch_addr;
+        cpu->brov_run.fetch_retry = false;
+        switch (cpu->brov_run.fetch_size) {
+        case 1:
+            cpu_ldub_code(env, addr);
+            break;
+        case 2:
+            cpu_lduw_code(env, addr);
+            break;
+        case 4:
+            cpu_ldl_code(env, addr);
+            break;
+        default:
+            cpu_ldq_code(env, addr);
+            break;
+        }
+        cpu->brov_run.fetch_pass[(addr >> TARGET_PAGE_BITS) & 1] = (addr & TARGET_PAGE_MASK) | 1;
+    }
+    brov_tb_lock(uc);
+}
+
+static inline void brov_tb_translate_end(CPUState *cpu)
+{
+    cpu->brov_run.fetch_pass[0] = 0;
+    cpu->brov_run.fetch_pass[1] = 0;
+    brov_tb_unlock(cpu->uc);
+}
+
+/* Takes the translation lock to chain a jump. A jump already chained, or one whose block was invalidated, keeps a
+ * nonzero destination. On an aarch64 host the patch is one B or an ADRP and ADD pair, and another processor can fetch
+ * half of a changing pair, so with several processors only a B is patched. */
+static inline bool brov_tb_chain_begin(CPUState *cpu, TranslationBlock *tb, int n, TranslationBlock *next)
+{
+    if (atomic_read(&tb->jmp_dest[n]) != 0) {
+        return false;
+    }
+#if defined(__aarch64__)
+    if (cpu->uc->brov_cpu_count > 1) {
+        ptrdiff_t offset = (uintptr_t)next->tc.ptr - ((uintptr_t)tb->tc.ptr + tb->jmp_target_arg[n]);
+
+        if (offset != sextract64(offset, 0, 26)) {
+            return false;
+        }
+    }
+#else
+    (void)next;
+#endif
+    brov_tb_lock(cpu->uc);
+    return true;
+}
+
+static inline void brov_tb_remove(struct uc_struct *uc, TranslationBlock *tb)
+{
+    brov_tb_lock(uc);
+    tcg_tb_remove(uc->tcg_ctx, tb);
+    brov_tb_unlock(uc);
 }
 
 #endif /* EXEC_TB_LOOKUP_H */

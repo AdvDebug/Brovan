@@ -149,6 +149,80 @@ static inline void brov_fault_exit(CPUState *cpu, uintptr_t retaddr)
     }
 }
 
+/* A code fetch that would call a hook or fault cannot run under the translation lock. The block is abandoned and the
+ * fetch runs again outside the lock, in brov_tb_translate_begin. */
+static inline void brov_tb_fetch_abandon(CPUState *cpu, target_ulong addr, unsigned size)
+{
+    if (atomic_read(&cpu->uc->brov_tb_owner) == 0 || cpu->brov_run.nested_level == 0 || !brov_tb_held(cpu->uc)) {
+        return;
+    }
+    cpu->brov_run.fetch_addr = addr;
+    cpu->brov_run.fetch_size = size;
+    cpu->brov_run.fetch_retry = true;
+    brov_tb_release(cpu->uc);
+    cpu->exception_index = -1;
+    cpu_loop_exit(cpu);
+}
+
+/* True when the hooks already allowed a fetch from this page outside the lock. */
+static inline bool brov_tb_fetch_passed(CPUState *cpu, target_ulong addr, unsigned size, bool *handled)
+{
+    struct uc_struct *uc = cpu->uc;
+
+    (void)uc;
+    if (cpu->brov_run.fetch_pass[(addr >> TARGET_PAGE_BITS) & 1] == ((addr & TARGET_PAGE_MASK) | 1)) {
+        *handled = true;
+        return true;
+    }
+    brov_tb_fetch_abandon(cpu, addr, size);
+    return false;
+}
+
+/* notdirty_write invalidates before the store lands, so another processor can translate the old bytes in between and
+ * keep a block that no later store invalidates. With several processors notdirty_write notes the range, and the
+ * caller invalidates it again after its store (brov_code_store_done). The lock is taken first and the page checked
+ * under it, so a translation in progress links before the second invalidation and one that starts after it reads
+ * the new bytes. */
+static inline void brov_code_store_note(CPUState *cpu, ram_addr_t ram_addr, unsigned size)
+{
+    if (brov_engine_shared(cpu->uc)) {
+        cpu->brov_run.code_store_ram = ram_addr;
+        cpu->brov_run.code_store_size = size;
+        cpu->brov_run.code_store = true;
+    }
+}
+
+static inline void brov_code_store_done(CPUState *cpu)
+{
+    struct uc_struct *uc = cpu->uc;
+    ram_addr_t ram_addr;
+    unsigned size;
+    struct page_collection *pages;
+
+    if (likely(!cpu->brov_run.code_store)) {
+        return;
+    }
+    cpu->brov_run.code_store = false;
+    ram_addr = cpu->brov_run.code_store_ram;
+    size = cpu->brov_run.code_store_size;
+    pages = page_collection_lock(uc, ram_addr, ram_addr + size);
+    tb_invalidate_phys_page_fast(uc, pages, ram_addr, size, 0);
+    brov_pages_unlock(uc, pages);
+}
+
+/* A page that gets its first block resets every processor's write entries for it under each TLB's lock
+ * (brov_code_page_protect), so a promote checks the page under the same lock. */
+static inline void brov_tlb_set_dirty_checked(CPUState *cpu, vaddr mem_vaddr, CPUIOTLBEntry *iotlbentry)
+{
+    struct uc_struct *uc = cpu->uc;
+
+    brov_tlb_lock(cpu);
+    if (!uc->brov.page_has_tbs || !uc->brov.page_has_tbs(uc, mem_vaddr + iotlbentry->addr)) {
+        tlb_set_dirty(cpu, mem_vaddr);
+    }
+    brov_tlb_unlock(cpu);
+}
+
 /* Each uc_mem_map_ptr mapping is its own RAMBlock, and a block is filed under
  * the mapping it was fetched through. For ranges registered with
  * brov_mem_alias_add(), a store through one mapping must also invalidate the
@@ -215,7 +289,7 @@ static inline bool brov_alias_store(CPUState *cpu, vaddr mem_vaddr, unsigned siz
 
         pages = page_collection_lock(uc, ram_addr, ram_addr + size);
         tb_invalidate_phys_page_fast(uc, pages, ram_addr, size, retaddr);
-        page_collection_unlock(pages);
+        brov_pages_unlock(uc, pages);
 
         if (!uc->brov.page_has_tbs || uc->brov.page_has_tbs(uc, ram_addr)) {
             code_left = true;

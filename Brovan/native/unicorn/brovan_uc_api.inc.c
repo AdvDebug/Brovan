@@ -6,6 +6,7 @@
 #ifndef _WIN32
 #include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <sys/mman.h>
 #include <unistd.h>
 #ifndef MAP_FIXED_NOREPLACE
@@ -541,6 +542,152 @@ __thread brov_running_t brov_running;
 
 QEMU_BUILD_BUG_ON(BROV_MAX_NESTED != UC_MAX_NESTED_LEVEL);
 
+/* The translation lock, a leaf below the binding's locks. A zeroed SRWLOCK or pthread_mutex_t is unlocked, and uc
+ * comes zeroed. The owner may take it again, because invalidation runs inside translation paths. */
+#ifdef _WIN32
+typedef SRWLOCK brov_mutex_t;
+#define brov_mutex_lock(m) AcquireSRWLockExclusive(m)
+#define brov_mutex_unlock(m) ReleaseSRWLockExclusive(m)
+static uintptr_t brov_thread_self(void)
+{
+    return (uintptr_t)GetCurrentThreadId();
+}
+static __declspec(thread) unsigned brov_tb_held_here;
+#else
+typedef pthread_mutex_t brov_mutex_t;
+#define brov_mutex_lock(m) pthread_mutex_lock(m)
+#define brov_mutex_unlock(m) pthread_mutex_unlock(m)
+static uintptr_t brov_thread_self(void)
+{
+    return (uintptr_t)pthread_self();
+}
+static __thread unsigned brov_tb_held_here;
+#endif
+
+QEMU_BUILD_BUG_ON(sizeof(brov_mutex_t) > sizeof(((struct uc_struct *)0)->brov_tb_mutex));
+
+signed char brov_lock_checks = -1;
+
+void brov_tb_lock(struct uc_struct *uc)
+{
+    uintptr_t self = brov_thread_self();
+
+    if (atomic_read(&uc->brov_tb_owner) == self) {
+        uc->brov_tb_depth++;
+        return;
+    }
+    brov_mutex_lock((brov_mutex_t *)uc->brov_tb_mutex);
+    atomic_set(&uc->brov_tb_owner, self);
+    uc->brov_tb_depth = 1;
+    if (brov_lock_checks != 0) {
+        brov_tb_held_here++;
+    }
+}
+
+void brov_tb_unlock(struct uc_struct *uc)
+{
+    if (--uc->brov_tb_depth != 0) {
+        return;
+    }
+    atomic_set(&uc->brov_tb_owner, 0);
+    if (brov_lock_checks != 0) {
+        brov_tb_held_here--;
+    }
+    brov_mutex_unlock((brov_mutex_t *)uc->brov_tb_mutex);
+}
+
+bool brov_tb_held(struct uc_struct *uc)
+{
+    return atomic_read(&uc->brov_tb_owner) == brov_thread_self();
+}
+
+void brov_tb_release(struct uc_struct *uc)
+{
+    if (brov_tb_held(uc)) {
+        uc->brov_tb_depth = 1;
+        brov_tb_unlock(uc);
+    }
+}
+
+/* A fault inside translation that the abandon does not cover leaves through the loop's landing, which releases the
+ * lock. */
+void brov_tb_landing(CPUState *cpu)
+{
+    if (atomic_read(&cpu->uc->brov_tb_owner) != 0) {
+        brov_tb_release(cpu->uc);
+    }
+}
+
+static bool brov_lock_checks_on(void)
+{
+    if (brov_lock_checks < 0) {
+        const char *v = getenv("BROVAN_LOCK_ORDER");
+
+        brov_lock_checks = v != NULL && v[0] == '1';
+    }
+    return brov_lock_checks != 0;
+}
+
+void brov_tb_check(bool held)
+{
+    if (!brov_lock_checks_on()) {
+        return;
+    }
+    if (held != (brov_tb_held_here != 0)) {
+        fprintf(stderr, "[brov-lock] translation lock %s\n",
+                held ? "not held at a link, chain or invalidation" : "held at a hook call or a loop exit");
+        abort();
+    }
+}
+
+/* Inside a run, with other processors, a flush waits for the binding, which runs it with every processor held out of
+ * its run (brov_flush_run). Outside every run it runs at once, because the caller holds them out, which
+ * BROVAN_LOCK_ORDER=1 checks. */
+bool brov_tb_flush_deferred(struct uc_struct *uc)
+{
+    uint32_t i;
+
+    if (!brov_engine_shared(uc)) {
+        return false;
+    }
+    if (brov_running.uc != uc) {
+        if (brov_lock_checks_on()) {
+            for (i = 0; i < uc->brov_cpu_count; i++) {
+                if (atomic_read(&uc->brov_cpus[i]->brov_run.run_gen) != 0) {
+                    fprintf(stderr, "[brov-lock] block flush outside a run while processor %u runs\n", i);
+                    abort();
+                }
+            }
+        }
+        return false;
+    }
+    atomic_set(&uc->brov_flush_pending, 1);
+    brov_stop_cpu(brov_running.cpu);
+    return true;
+}
+
+UNICORN_EXPORT
+uc_err brov_flush_pending_ptr(uc_engine *uc, int **ptr)
+{
+    if (!uc || !ptr) {
+        return UC_ERR_ARG;
+    }
+    *ptr = &uc->brov_flush_pending;
+    return UC_ERR_OK;
+}
+
+UNICORN_EXPORT
+uc_err brov_flush_run(uc_engine *uc)
+{
+    if (!uc) {
+        return UC_ERR_ARG;
+    }
+    if (atomic_xchg(&uc->brov_flush_pending, 0) != 0) {
+        uc->tb_flush(uc);
+    }
+    return UC_ERR_OK;
+}
+
 /* Demand-zero memory, so the jump table in the tail becomes resident only as it fills. Every processor of one
  * engine has the same object size. */
 void *brov_cpu_alloc(struct uc_struct *uc, size_t size)
@@ -612,6 +759,9 @@ void brov_run_begin(CPUState *cpu)
     uint64_t gen = cpu->brov_run.start_gen;
     uint64_t stop;
 
+    if (atomic_read(&cpu->uc->brov_flush_pending) != 0) {
+        brov_stop_cpu(cpu);
+    }
     if (gen == 0) {
         return;
     }
@@ -629,7 +779,7 @@ static CPUState *brov_processor(uc_engine *uc, uint32_t id)
 }
 
 UNICORN_EXPORT
-uc_err brov_processor_create(uc_engine *uc, uint32_t limit, uint32_t *id)
+uc_err brov_processor_create(uc_engine *uc, uint32_t limit, uint32_t block_entries, uint32_t *id)
 {
     CPUState *cpu;
 
@@ -642,7 +792,7 @@ uc_err brov_processor_create(uc_engine *uc, uint32_t limit, uint32_t *id)
         uc->brov_cpu_count >= limit || uc->brov_cpu_count >= BROV_MAX_PROCESSORS) {
         return UC_ERR_RESOURCE;
     }
-    cpu = uc->brov.create_cpu(uc);
+    cpu = uc->brov.create_cpu(uc, block_entries);
     if (!cpu) {
         return UC_ERR_NOMEM;
     }
@@ -1176,50 +1326,56 @@ bool brov_jmp_enabled(struct uc_struct *uc)
     return uc && !uc->brov_jmp_off;
 }
 
-/* Ids start at 1, so a cleared entry never matches a real pc. */
-unsigned brov_flagkey(struct uc_struct *uc, uint32_t flags, uint32_t cf_mask)
+static unsigned brov_flagkey_find(struct uc_struct *uc, unsigned n, uint32_t flags, uint32_t cf_mask)
 {
     unsigned i;
 
-    for (i = 0; i < uc->brov_flagset_n; i++) {
+    for (i = 0; i < n; i++) {
         if (uc->brov_flagsets[i].flags == flags &&
             uc->brov_flagsets[i].cf_mask == cf_mask) {
             return i + 1;
         }
     }
-    if (uc->brov_flagset_n >= BROV_JMP_FLAGSETS) {
-        return 0;
+    return 0;
+}
+
+/* Ids start at 1, so a cleared entry never matches a real pc. Readers take no lock, so an entry is complete before
+ * the count that shows it. */
+unsigned brov_flagkey(struct uc_struct *uc, uint32_t flags, uint32_t cf_mask)
+{
+    unsigned id = brov_flagkey_find(uc, atomic_rcu_read(&uc->brov_flagset_n), flags, cf_mask);
+    unsigned n;
+
+    if (id != 0) {
+        return id;
     }
-    uc->brov_flagsets[uc->brov_flagset_n].flags = flags;
-    uc->brov_flagsets[uc->brov_flagset_n].cf_mask = cf_mask;
-    uc->brov_flagset_n++;
-    return uc->brov_flagset_n;
+    brov_tb_lock(uc);
+    n = uc->brov_flagset_n;
+    id = brov_flagkey_find(uc, n, flags, cf_mask);
+    if (id == 0 && n < BROV_JMP_FLAGSETS) {
+        uc->brov_flagsets[n].flags = flags;
+        uc->brov_flagsets[n].cf_mask = cf_mask;
+        atomic_rcu_set(&uc->brov_flagset_n, n + 1);
+        id = n + 1;
+    }
+    brov_tb_unlock(uc);
+    return id;
 }
 
 /* Unconditional and by index, in every processor's table. tb_phys_invalidate clears its jump cache slot only when
- * the slot still holds the block, but this table can hold it when the jump cache no longer does. */
+ * the slot still holds the block, but this table can hold it when the jump cache no longer does.
+ *
+ * Other processors read their tables while this runs, so only the key is cleared. A reader between its key and
+ * tc_ptr loads still jumps to the old block, whose code stays until a flush. The fence orders CF_INVALID before the
+ * clears, against the owner's recheck in brov_lookup_tb_ptr. */
 void brov_jmp_clear_pc(struct uc_struct *uc, uint64_t pc)
 {
     unsigned slot = brov_jmp_slot(pc);
     uint32_t i;
 
+    smp_mb();
     for (i = 0; i < uc->brov_cpu_count; i++) {
-        brov_proc_tail *tail = uc->brov_cpus[i]->brov_run.tail;
-
-        tail->jmp[slot].key = 0;
-        tail->jmp[slot].tc_ptr = NULL;
-    }
-}
-
-/* An unmap clears its pages one after another, so the first call clears the tables
- * and the rest find them clean. */
-void brov_jmp_clear_page(struct uc_struct *uc, uint64_t page_addr)
-{
-    uint32_t i;
-
-    (void)page_addr;
-    for (i = 0; i < uc->brov_cpu_count; i++) {
-        brov_jmp_clear_cpu(uc->brov_cpus[i]);
+        atomic_set(&uc->brov_cpus[i]->brov_run.tail->jmp[slot].key, 0);
     }
 }
 

@@ -1325,16 +1325,134 @@ static void brov_flush_cpu_impl(CPUState *cpu)
     tlb_flush(cpu);
 }
 
+/* With a second processor, lookups run without the lock, and a resize frees the old buckets under them, so the table
+ * takes its budget size and stops resizing. */
+static void brov_blocks_pin(struct uc_struct *uc, uint32_t entries)
+{
+    struct qht *ht = &uc->tcg_ctx->tb_ctx.htable;
+
+    if ((ht->mode & QHT_MODE_AUTO_RESIZE) == 0) {
+        return;
+    }
+    if (entries > CODE_GEN_HTABLE_SIZE) {
+        qht_resize(uc, ht, entries);
+    }
+    ht->mode &= ~QHT_MODE_AUTO_RESIZE;
+}
+
+static void brov_blocks_reset(struct uc_struct *uc)
+{
+    struct qht *ht = &uc->tcg_ctx->tb_ctx.htable;
+
+    if (ht->mode & QHT_MODE_AUTO_RESIZE) {
+        qht_reset_size(uc, ht, CODE_GEN_HTABLE_SIZE);
+    } else {
+        qht_reset(ht);
+    }
+}
+
+/* A pending flush resets the code buffer, so a processor that would translate ends its run. */
+static void brov_tb_pending_exit(CPUState *cpu)
+{
+    struct uc_struct *uc = cpu->uc;
+
+    if (likely(atomic_read(&uc->brov_flush_pending) == 0) || brov_running.uc != uc) {
+        return;
+    }
+    brov_stop_cpu(cpu);
+    brov_tb_release(uc);
+    cpu->exception_index = EXCP_INTERRUPT;
+    cpu_loop_exit(cpu);
+}
+
+/* A page that gets its first block makes every processor's write entries for it slow. Paging is off, so the guest
+ * page is the TLB page. */
+static void brov_code_page_protect(struct uc_struct *uc, TranslationBlock *tb, unsigned n)
+{
+    target_ulong page = n == 0 ? tb->pc : tb->pc + tb->size - 1;
+
+    brov_tlb_reset_dirty_all(uc, page & TARGET_PAGE_MASK, TARGET_PAGE_SIZE);
+}
+
+/* With one processor no other thread changes the block table during a run. A memory hook reaches this lookup on every
+ * access it fires on. */
+static TranslationBlock *brov_tb_lookup(struct uc_struct *uc, uintptr_t host_pc)
+{
+    TranslationBlock *tb;
+
+    if (!brov_engine_shared(uc)) {
+        return tcg_tb_lookup(uc->tcg_ctx, host_pc);
+    }
+    brov_tb_lock(uc);
+    tb = tcg_tb_lookup(uc->tcg_ctx, host_pc);
+    brov_tb_unlock(uc);
+    return tb;
+}
+
+static int brov_info_locked(struct uc_struct *uc, brov_cc_info_t *out)
+{
+    int ret;
+
+    brov_tb_lock(uc);
+    ret = brov_info_impl(uc, out);
+    brov_tb_unlock(uc);
+    return ret;
+}
+
+static int brov_audit_locked(struct uc_struct *uc, brov_audit_result_t *out)
+{
+    int ret;
+
+    brov_tb_lock(uc);
+    ret = brov_audit_impl(uc, out);
+    brov_tb_unlock(uc);
+    return ret;
+}
+
+static int brov_save_locked(struct uc_struct *uc, void **blob, size_t *len)
+{
+    int ret;
+
+    brov_tb_lock(uc);
+    ret = brov_save_impl(uc, blob, len);
+    brov_tb_unlock(uc);
+    return ret;
+}
+
+static int brov_load_locked(struct uc_struct *uc, const void *blob, size_t len)
+{
+    int ret;
+
+    brov_tb_lock(uc);
+    ret = brov_load_impl(uc, blob, len);
+    brov_tb_unlock(uc);
+    return ret;
+}
+
+static int brov_resolve_locked(struct uc_struct *uc, uint32_t *resolved, uint32_t *remaining)
+{
+    int ret;
+
+    brov_tb_lock(uc);
+    ret = brov_resolve_impl(uc, resolved, remaining);
+    brov_tb_unlock(uc);
+    return ret;
+}
+
 /* The CPU constructor registers the new processor and skips the engine-wide setup that processor 0 did. Its
  * UC_INIT state comes from the same reset and TLB fill as processor 0's. */
-static CPUState *brov_create_cpu_impl(struct uc_struct *uc)
+static CPUState *brov_create_cpu_impl(struct uc_struct *uc, uint32_t block_entries)
 {
 #if defined(TARGET_I386)
     uint32_t count = uc->brov_cpu_count;
     brov_running_t saved = brov_running;
-    X86CPU *created = cpu_x86_init(uc);
+    X86CPU *created;
     CPUState *cpu;
 
+    if (count == 1) {
+        brov_blocks_pin(uc, block_entries);
+    }
+    created = cpu_x86_init(uc);
     if (!created) {
         if (uc->brov_cpu_count > count) {
             uc->brov_cpu_count = count;
@@ -1353,6 +1471,7 @@ static CPUState *brov_create_cpu_impl(struct uc_struct *uc)
     return cpu;
 #else
     (void)uc;
+    (void)block_entries;
     return NULL;
 #endif
 }
@@ -1378,7 +1497,7 @@ static bool brov_page_has_tbs_impl(struct uc_struct *uc, uint64_t ram_addr)
 {
     PageDesc *p = page_find(uc, ram_addr >> TARGET_PAGE_BITS);
 
-    return p && p->first_tb;
+    return p && atomic_read(&p->first_tb);
 }
 
 static void brov_release_impl(struct uc_struct *uc)
@@ -1394,11 +1513,11 @@ static void brov_release_impl(struct uc_struct *uc)
 
 static void brov_install(struct uc_struct *uc)
 {
-    uc->brov.info = brov_info_impl;
-    uc->brov.audit = brov_audit_impl;
-    uc->brov.save = brov_save_impl;
-    uc->brov.load = brov_load_impl;
-    uc->brov.resolve = brov_resolve_impl;
+    uc->brov.info = brov_info_locked;
+    uc->brov.audit = brov_audit_locked;
+    uc->brov.save = brov_save_locked;
+    uc->brov.load = brov_load_locked;
+    uc->brov.resolve = brov_resolve_locked;
     uc->brov.reg_ptr = brov_reg_ptr_impl;
     uc->brov.set_budget = brov_set_budget_impl;
     uc->brov.budget_ptr = brov_budget_ptr_impl;
