@@ -98,8 +98,10 @@ static void brov_direct_site_end(TCGContext *s, const brov_direct_points *p, TCG
                                  TCGReg site_reg)
 {
     tcg_debug_assert(s->code_ptr == p->site + 1);
+#ifdef CONFIG_DEBUG_TCG
     tcg_debug_assert(brov_direct_site_probe((uintptr_t)p->site, (uintptr_t)s->code_gen_buffer,
                                             (uintptr_t)s->code_ptr) == (uintptr_t)p->outside);
+#endif
     if (site_reg != data_reg) {
         tcg_out_mov(s, type, data_reg, site_reg);
     }
