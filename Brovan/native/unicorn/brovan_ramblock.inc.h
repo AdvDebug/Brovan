@@ -131,3 +131,19 @@ static bool brov_find_ram_offset(struct uc_struct *uc, ram_addr_t size, ram_addr
     *result = offset;
     return true;
 }
+
+static void reclaim_ramblock(struct uc_struct *uc, RAMBlock *block);
+
+static void brov_reclaim_ramblock(void *p, void *arg)
+{
+    reclaim_ramblock(arg, p);
+}
+
+/* qemu_ram_free unlinks the block at once and reclaims it after the runs that may still hold its host pointer, the
+ * caller's own included, where QEMU calls call_rcu. */
+static void brov_retire_ramblock(struct uc_struct *uc, RAMBlock *block)
+{
+    size_t bytes = sizeof(*block) + ((block->flags & RAM_PREALLOC) ? 0 : (size_t)block->max_length);
+
+    brov_retire(uc, brov_reclaim_ramblock, block, uc, bytes, true);
+}

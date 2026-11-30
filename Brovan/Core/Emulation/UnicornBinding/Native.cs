@@ -107,7 +107,30 @@ namespace Brovan.Core.Emulation
         public static extern unsafe UCErrors brov_reg_write_batch(IntPtr uc, uint id, int* regs, void** vals, int count);
 
         [DllImport("unicorn", CallingConvention = CallingConvention.Cdecl)]
-        public static extern UCErrors brov_emu_start(IntPtr uc, uint id, ulong generation, ulong begin, ulong until, ulong timeout, UIntPtr count);
+        public static extern UCErrors brov_emu_start(IntPtr uc, uint id, ulong begin, ulong until, ulong timeout, UIntPtr count);
+
+        [DllImport("unicorn", CallingConvention = CallingConvention.Cdecl)]
+        public static extern UCErrors brov_run_seq_ptr(IntPtr uc, uint id, out IntPtr ptr);
+
+        [DllImport("unicorn", CallingConvention = CallingConvention.Cdecl)]
+        public static extern UCErrors brov_retire_state_ptr(IntPtr uc, out IntPtr ptr);
+
+        [DllImport("unicorn", CallingConvention = CallingConvention.Cdecl)]
+        public static extern UCErrors brov_retire_drain(IntPtr uc);
+
+        // brov_retire_state of brovan_uc.h.
+        [StructLayout(LayoutKind.Sequential)]
+        public struct BrovRetireState
+        {
+            public long Entries;
+            public long Bytes;
+            public ulong FreedAtOnce;
+            public ulong Deferred;
+            public ulong FreedLater;
+            public ulong OverLimit;
+            public ulong ViewCopies;
+            public ulong ViewCopyRefused;
+        }
 
         [DllImport("unicorn", CallingConvention = CallingConvention.Cdecl)]
         public static extern UCErrors brov_processor_stop(IntPtr uc, uint id, ulong generation);
@@ -157,6 +180,7 @@ namespace Brovan.Core.Emulation
             public ulong ReserveSize;
             public uint SlotCount;
             public uint Reserved;
+            public ulong RetireLimit;
         }
 
         [StructLayout(LayoutKind.Sequential)]

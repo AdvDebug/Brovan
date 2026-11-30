@@ -12,7 +12,7 @@
 #include <stdbool.h>
 #include <stdlib.h>
 
-#define BROV_ABI_VERSION 7u
+#define BROV_ABI_VERSION 8u
 #define BROV_BLOB_MAGIC 0x4356524Bu /* "KRVC" */
 
 /* The guest backing file exists only on a host whose TCG backend emits direct guest memory accesses. */
@@ -167,6 +167,7 @@ typedef struct brov_config_t {
     uint64_t reserve_size; /* 0: default */
     uint32_t slot_count;   /* 0: BROV_DEFAULT_SLOTS */
     uint32_t reserved;
+    uint64_t retire_limit; /* 0: none. Bytes the retire list holds before it ends the runs it waits for. */
 } brov_config_t;
 
 typedef struct brov_cc_info_t {
@@ -354,6 +355,7 @@ typedef struct brov_proc_tail {
     uint64_t atomic_steps[BROV_ATOMIC_REASONS];                                \
     uint64_t fetch_addr;                                                       \
     uint64_t fetch_pass[2];                                                    \
+    uint64_t run_seq;                                                          \
     uint64_t code_store_ram;                                                   \
     uint32_t code_store_size;                                                  \
     bool code_store;                                                           \
@@ -416,6 +418,21 @@ enum {
     BROV_ATOMIC_REASONS
 };
 
+/* Counts of the retire list (brovan_retire.inc.c) and of the view copies that feed it (brovan_flatview.inc.c). The
+ * binding reads them without the lock. */
+typedef struct brov_retire_state {
+    int64_t entries;
+    int64_t bytes;
+    uint64_t freed_at_once;
+    uint64_t deferred;
+    uint64_t freed_later;
+    uint64_t over_limit;
+    uint64_t view_copies;
+    uint64_t view_copy_refused;
+} brov_retire_state;
+
+typedef void (*brov_retire_fn)(void *p, void *arg);
+
 #define BROVAN_UC_FIELDS                                                       \
     uint32_t brov_last_reason;                                                 \
     uint32_t brov_budget_mode;                                                 \
@@ -438,6 +455,11 @@ enum {
     uintptr_t brov_tb_owner;                                                   \
     uint32_t brov_tb_depth;                                                    \
     int brov_flush_pending;                                                    \
+    int brov_flushing;                                                         \
+    struct brov_retired *brov_retired;                                         \
+    int brov_retire_lock;                                                      \
+    brov_retire_state brov_retire_counts;                                      \
+    struct FlatView *brov_view_copy;                                           \
     struct brov_ops brov;
 
 #define BROV_PIN_MAX 32
@@ -555,6 +577,11 @@ void brov_tb_release(struct uc_struct *uc);
 void brov_tb_landing(struct CPUState *cpu);
 void brov_tb_check(bool held);
 bool brov_tb_flush_deferred(struct uc_struct *uc);
+void brov_wait_runs_out(struct uc_struct *uc);
+void brov_retire(struct uc_struct *uc, brov_retire_fn fn, void *p, void *arg, size_t bytes, bool own_run);
+void brov_retire_close(struct uc_struct *uc);
+struct list;
+bool brov_list_retire(struct uc_struct *uc, struct list *list, void *data);
 
 /* More than one processor: the only case in which another host thread translates, invalidates or touches a TLB of the
  * engine during a run. */

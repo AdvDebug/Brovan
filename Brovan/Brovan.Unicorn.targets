@@ -31,6 +31,8 @@
     <UnicornPatchFile Include="$(UnicornPatchDir)brovan_parallel.inc.h" />
     <UnicornPatchFile Include="$(UnicornPatchDir)brovan_atomic.inc.h" />
     <UnicornPatchFile Include="$(UnicornPatchDir)brovan_processor.inc.h" />
+    <UnicornPatchFile Include="$(UnicornPatchDir)brovan_retire.inc.c" />
+    <UnicornPatchFile Include="$(UnicornPatchDir)brovan_dispatch.inc.c" />
     <UnicornPatchFile Include="$(UnicornPatchDir)brovan_notdirty.inc.h" />
     <UnicornPatchFile Include="$(UnicornPatchDir)brovan_flatview.inc.c" />
     <UnicornPatchFile Include="$(UnicornPatchDir)brovan_ramblock.inc.h" />

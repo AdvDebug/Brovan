@@ -158,6 +158,10 @@ namespace Brovan.Core.Settings
         // Blocks the Unicorn block table holds before it chains buckets. It stops resizing once a second processor exists.
         public static uint UnicornBlockEntries { get; private set; }
 
+        // Engine objects the Unicorn retire list holds for runs in progress, apart from PendingFreeBytes of guest
+        // backing. Past it the engine ends those runs.
+        public static ulong UnicornRetireBytes { get; private set; }
+
         // Host windows of one process. Windows has no limit, because a recreated window loses its activation state.
         public static int HostTopLevels { get; private set; }
 
@@ -231,6 +235,7 @@ namespace Brovan.Core.Settings
             WindowNarrowedPages = (uint)Pick(Off: 65536, Minimal: 65536, Medium: 32768, High: 16384, Aggressive: 16384);
             UnicornProcessors = (int)Pick(Off: 64, Minimal: 32, Medium: 16, High: 8, Aggressive: 4);
             UnicornBlockEntries = (uint)(CodeBufferBytes / 2048);
+            UnicornRetireBytes = PendingFreeBytes / 4;
             HostTopLevels = GeneralHelper.IsWindows ? int.MaxValue : (int)Pick(Off: 4096, Minimal: 2048, Medium: 512, High: 256, Aggressive: 128);
             AlpcRemoteConnections = (int)Pick(Off: 1024, Minimal: 768, Medium: 512, High: 256, Aggressive: 128);
             AlpcChannelRingBytes = (int)Kilobytes(Pick(Off: 1024, Minimal: 1024, Medium: 512, High: 256, Aggressive: 256));

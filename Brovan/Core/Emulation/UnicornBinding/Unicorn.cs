@@ -45,6 +45,7 @@ namespace Brovan.Core.Emulation
             public IntPtr[]? DirectRegisters;
             public byte[]? DirectRegisterState;
             public int* Budget;
+            public volatile long* RunSequence;
             public uint ArmedBudget;
             public uint SliceLimit;
             public long SliceStart;
@@ -119,12 +120,13 @@ namespace Brovan.Core.Emulation
         private bool _protectFailed;
         private bool _protectChanged;
         private unsafe int* _flushPending;
+        private unsafe BrovRetireState* _retireState;
 
         private readonly record struct HookEntry(IDisposable Owner, ulong Begin, ulong End, bool InTranslatedCode);
 
         private readonly Dictionary<IntPtr, HookEntry> _hooks = new Dictionary<IntPtr, HookEntry>();
         // A removed hook keeps its owner until the run that can still call it ends.
-        private readonly List<IDisposable> _retiredHooks = new List<IDisposable>();
+        private readonly List<(IDisposable Owner, QuiescenceSnapshot Runs)> _retiredHooks = new List<(IDisposable, QuiescenceSnapshot)>();
         // Thunks that a translated block may still call inline, kept until the engine closes.
         private readonly List<IDisposable> _strandedHooks = new List<IDisposable>();
         private readonly object _hooksLock = new object();
@@ -155,6 +157,7 @@ namespace Brovan.Core.Emulation
 
             if (_error != UCErrors.UC_ERR_OK)
                 throw new UnicornException($"Couldn't open a unicorn instance (error {_error})");
+            OpenRetireState();
 
             if (ParallelBlocks)
             {
@@ -181,7 +184,7 @@ namespace Brovan.Core.Emulation
                     Utils.LogError($"[Unicorn] The engine refused processor {i} ({Created}), so it runs {i}.");
                     break;
                 }
-                OpenProcessor(Id);
+                EnsureRunSequence(OpenProcessor(Id));
             }
         }
 
@@ -198,6 +201,7 @@ namespace Brovan.Core.Emulation
             _frees.UseHost(this);
             _stepStats = OpenStepStats();
             _uc = instance;
+            OpenRetireState();
         }
 
         private UnicornProcessor OpenProcessor(uint Id)
@@ -226,9 +230,48 @@ namespace Brovan.Core.Emulation
             if (Uc == IntPtr.Zero)
                 return;
 
-            long Sequence = Volatile.Read(ref Processor.EntrySequence);
+            long Sequence = ReadRunSequence((UnicornProcessor)Processor);
             if ((Sequence & 1) != 0)
                 brov_processor_stop(Uc, ((UnicornProcessor)Processor).Id, (ulong)Sequence);
+        }
+
+        // The engine's run sequence, odd for the whole brov_emu_start, hooks included, names a run for stops and frees.
+        // The gate's sequence serves shootdowns and holds. A processor that never ran reads 0.
+        private unsafe long ReadRunSequence(UnicornProcessor Processor)
+        {
+            long* Sequence = Processor.RunSequence;
+            return Sequence == null ? 0 : Volatile.Read(ref *Sequence);
+        }
+
+        // Processor 0 gets its CPU when the engine initializes, which waits for the first run so the setup calls come
+        // first. A processor made later has its CPU already.
+        private unsafe void EnsureRunSequence(UnicornProcessor Processor)
+        {
+            if (Processor.RunSequence == null && brov_run_seq_ptr(_uc, Processor.Id, out IntPtr Pointer) == UCErrors.UC_ERR_OK)
+                Processor.RunSequence = (long*)Pointer;
+        }
+
+        private unsafe void OpenRetireState()
+        {
+            if (brov_retire_state_ptr(_uc, out IntPtr State) == UCErrors.UC_ERR_OK)
+                _retireState = (BrovRetireState*)State;
+        }
+
+        // uc_close frees what these point to.
+        private unsafe void ForgetEnginePointers()
+        {
+            _retireState = null;
+            _flushPending = null;
+            foreach (GuestProcessor Processor in _pool.Snapshot)
+                ((UnicornProcessor)Processor).RunSequence = null;
+        }
+
+        // Under _mapsLock, which serializes the drains.
+        private unsafe void DrainEngineRetires()
+        {
+            BrovRetireState* State = _retireState;
+            if (State != null && Volatile.Read(ref State->Entries) != 0)
+                brov_retire_drain(_uc);
         }
 
         public void EvictProcessors()
@@ -265,7 +308,7 @@ namespace Brovan.Core.Emulation
             GuestProcessor[] Processors = _pool.Snapshot;
             long[] Seen = new long[Processors.Length];
             for (int i = 0; i < Processors.Length; i++)
-                Seen[i] = Volatile.Read(ref Processors[i].EntrySequence);
+                Seen[i] = ReadRunSequence((UnicornProcessor)Processors[i]);
             return new QuiescenceSnapshot(Processors, Seen);
         }
 
@@ -274,14 +317,21 @@ namespace Brovan.Core.Emulation
             GuestProcessor[] Processors = (GuestProcessor[])Snapshot.Source;
             for (int i = 0; i < Processors.Length; i++)
             {
-                if (!SequenceSnapshot.Passed(Snapshot.Seen[i], Volatile.Read(ref Processors[i].EntrySequence)))
+                if (!SequenceSnapshot.Passed(Snapshot.Seen[i], ReadRunSequence((UnicornProcessor)Processors[i])))
                     return false;
             }
             return true;
         }
 
-        // A wait in a hook would never see its own run end, so the run ends.
-        void IFreeQuiescence.RequestQuiescentWait() => StopRun();
+        // A wait in a hook would never see its own run end, so the run ends. With several processors every run the wait
+        // covers ends.
+        void IFreeQuiescence.RequestQuiescentWait()
+        {
+            if (_pool.Snapshot.Length > 1)
+                _pool.StopAll();
+            else
+                StopRun();
+        }
 
         private sealed class FreeSite : IBackingFreeSite<BackingBlock>
         {
@@ -1758,6 +1808,7 @@ namespace Brovan.Core.Emulation
             _emuLock.EnterWriteLock();
             try
             {
+                EnsureRunSequence(Processor);
                 while (!_gate.TryEnterGuest(Processor, false))
                 {
                     if (_gate.NeedsTlbFlush(Processor, out long Generation))
@@ -1769,8 +1820,7 @@ namespace Brovan.Core.Emulation
 
                 try
                 {
-                    _error = brov_emu_start(_uc, Processor.Id, (ulong)Processor.EntrySequence, start, end, timeout,
-                        new UIntPtr(count));
+                    _error = brov_emu_start(_uc, Processor.Id, start, end, timeout, new UIntPtr(count));
                 }
                 finally
                 {
@@ -1879,6 +1929,15 @@ namespace Brovan.Core.Emulation
                 ReportDirectWindowState(true);
             if (_stepStats != null)
                 RecordSteps(true);
+            if (DeferredFreeStats.Enabled)
+                ReportEngineRetires();
+        }
+
+        private unsafe void ReportEngineRetires()
+        {
+            BrovRetireState* State = _retireState;
+            if (State != null)
+                Utils.LogError($"[Unicorn] Engine frees: at once {State->FreedAtOnce}, deferred {State->Deferred}, freed later {State->FreedLater}, waiting {State->Entries} ({State->Bytes} bytes), over the limit {State->OverLimit}. View copies {State->ViewCopies}, refused {State->ViewCopyRefused}.");
         }
 
         private unsafe void RecordSteps(bool Final)
@@ -1915,16 +1974,20 @@ namespace Brovan.Core.Emulation
                 Utils.LogError($"[Unicorn] Direct memory window: views {Counts[0]}, narrowed {Counts[1]}, widened {Counts[2]}, site faults {Counts[3]}, patched sites {Counts[4]}.");
         }
 
-        private void CompleteFrees()
+        private unsafe void CompleteFrees()
         {
             if (Volatile.Read(ref _directWindowCloseReported) == 0)
                 ReportDirectWindowState(false);
 
-            if (!_frees.HasDeferred)
+            BrovRetireState* State = _retireState;
+            if (!_frees.HasDeferred && (State == null || Volatile.Read(ref State->Entries) == 0))
                 return;
 
             lock (_mapsLock)
+            {
                 _frees.CompletePassedIfAny();
+                DrainEngineRetires();
+            }
         }
 
         public bool StopEmulation()
@@ -1979,10 +2042,14 @@ namespace Brovan.Core.Emulation
                     return IntPtr.Zero;
                 }
 
+                // Other processors walk the hook lists inside their runs.
                 IntPtr Hook;
-                _error = Instruction is INSTHooks Kind
-                    ? uc_hook_add(_uc, out Hook, (int)Hooks.UC_HOOK_INSN, Callback, IntPtr.Zero, 1, 0, Kind)
-                    : uc_hook_add(_uc, out Hook, HookType, Callback, IntPtr.Zero, Begin, End);
+                using (HoldProcessorsOutOfGuest())
+                {
+                    _error = Instruction is INSTHooks Kind
+                        ? uc_hook_add(_uc, out Hook, (int)Hooks.UC_HOOK_INSN, Callback, IntPtr.Zero, 1, 0, Kind)
+                        : uc_hook_add(_uc, out Hook, HookType, Callback, IntPtr.Zero, Begin, End);
+                }
                 if (_error != UCErrors.UC_ERR_OK || Hook == IntPtr.Zero)
                 {
                     Owner.Dispose();
@@ -2010,7 +2077,8 @@ namespace Brovan.Core.Emulation
                     return false;
                 }
 
-                _error = uc_hook_del(_uc, Hook);
+                using (HoldProcessorsOutOfGuest())
+                    _error = uc_hook_del(_uc, Hook);
                 if (_error != UCErrors.UC_ERR_OK)
                     return false;
 
@@ -2029,10 +2097,12 @@ namespace Brovan.Core.Emulation
             }
             finally
             {
+                // A run in progress can still call the thunk, so it goes once those runs have ended.
+                QuiescenceSnapshot Runs = ((IFreeQuiescence)this).TakeQuiescence();
                 lock (_hooksLock)
                 {
                     if (Dropped)
-                        _retiredHooks.Add(Entry.Owner);
+                        _retiredHooks.Add((Entry.Owner, Runs));
                     else
                         _strandedHooks.Add(Entry.Owner);
                 }
@@ -2064,9 +2134,14 @@ namespace Brovan.Core.Emulation
 
             lock (_hooksLock)
             {
-                foreach (IDisposable Owner in _retiredHooks)
-                    Owner.Dispose();
-                _retiredHooks.Clear();
+                IFreeQuiescence Quiescence = this;
+                _retiredHooks.RemoveAll(Retired =>
+                {
+                    if (!Quiescence.HasPassed(Retired.Runs))
+                        return false;
+                    Retired.Owner.Dispose();
+                    return true;
+                });
             }
         }
 
@@ -2136,6 +2211,7 @@ namespace Brovan.Core.Emulation
                 ReserveSize = ReserveSize,
                 SlotCount = 0,
                 Reserved = 0,
+                RetireLimit = MemoryBudget.UnicornRetireBytes,
             };
 
             return brov_configure(ref Config) == UCErrors.UC_ERR_OK;
@@ -2232,7 +2308,10 @@ namespace Brovan.Core.Emulation
             if (DisposedCheck() || Destination == null)
                 return false;
 
-            _error = brov_cc_save(_uc, out IntPtr Blob, out UIntPtr Length);
+            IntPtr Blob;
+            UIntPtr Length;
+            lock (_mapsLock)
+                _error = brov_cc_save(_uc, out Blob, out Length);
             if (_error != UCErrors.UC_ERR_OK || Blob == IntPtr.Zero)
                 return false;
 
@@ -2266,7 +2345,8 @@ namespace Brovan.Core.Emulation
             if (DisposedCheck() || Blob == IntPtr.Zero || Length <= 0)
                 return false;
 
-            _error = brov_cc_load(_uc, Blob, (UIntPtr)Length);
+            lock (_mapsLock)
+                _error = brov_cc_load(_uc, Blob, (UIntPtr)Length);
             return _error == UCErrors.UC_ERR_OK;
         }
 
@@ -2282,7 +2362,9 @@ namespace Brovan.Core.Emulation
             if (DisposedCheck())
                 return false;
 
-            _error = brov_cc_resolve(_uc, out Resolved, out Remaining);
+            // The engine reads guest bytes through the map, and takes its translation lock inside this one.
+            lock (_mapsLock)
+                _error = brov_cc_resolve(_uc, out Resolved, out Remaining);
             return _error == UCErrors.UC_ERR_OK && Remaining != 0;
         }
 
@@ -2653,6 +2735,7 @@ namespace Brovan.Core.Emulation
 
                     lock (_mapsLock)
                     {
+                        ForgetEnginePointers();
                         try { uc_close(_uc); } catch { }
                         _uc = IntPtr.Zero;
 
@@ -2669,7 +2752,7 @@ namespace Brovan.Core.Emulation
                         foreach (HookEntry Entry in _hooks.Values)
                             Entry.Owner.Dispose();
                         _hooks.Clear();
-                        foreach (IDisposable Owner in _retiredHooks)
+                        foreach ((IDisposable Owner, QuiescenceSnapshot _) in _retiredHooks)
                             Owner.Dispose();
                         _retiredHooks.Clear();
                         foreach (IDisposable Owner in _strandedHooks)

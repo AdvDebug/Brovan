@@ -7,6 +7,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
+#include <sched.h>
 #include <sys/mman.h>
 #include <unistd.h>
 #ifndef MAP_FIXED_NOREPLACE
@@ -25,6 +26,7 @@ static struct {
     uint32_t slot_count;
     uint8_t *arena;
     size_t arena_used;
+    uint64_t retire_limit;
     bool active;
     bool cache_requested;
     bool strict_audit;
@@ -552,6 +554,7 @@ static uintptr_t brov_thread_self(void)
 {
     return (uintptr_t)GetCurrentThreadId();
 }
+#define brov_thread_yield() SwitchToThread()
 static __declspec(thread) unsigned brov_tb_held_here;
 #else
 typedef pthread_mutex_t brov_mutex_t;
@@ -561,6 +564,7 @@ static uintptr_t brov_thread_self(void)
 {
     return (uintptr_t)pthread_self();
 }
+#define brov_thread_yield() sched_yield()
 static __thread unsigned brov_tb_held_here;
 #endif
 
@@ -651,7 +655,7 @@ bool brov_tb_flush_deferred(struct uc_struct *uc)
         return false;
     }
     if (brov_running.uc != uc) {
-        if (brov_lock_checks_on()) {
+        if (brov_lock_checks_on() && atomic_read(&uc->brov_flush_pending) == 0) {
             for (i = 0; i < uc->brov_cpu_count; i++) {
                 if (atomic_read(&uc->brov_cpus[i]->brov_run.run_gen) != 0) {
                     fprintf(stderr, "[brov-lock] block flush outside a run while processor %u runs\n", i);
@@ -676,14 +680,19 @@ uc_err brov_flush_pending_ptr(uc_engine *uc, int **ptr)
     return UC_ERR_OK;
 }
 
+/* The flush frees every block, so it waits for every run in progress, and a run that starts meanwhile stops at its
+ * start (brov_run_begin) until the pending word clears. */
 UNICORN_EXPORT
 uc_err brov_flush_run(uc_engine *uc)
 {
     if (!uc) {
         return UC_ERR_ARG;
     }
-    if (atomic_xchg(&uc->brov_flush_pending, 0) != 0) {
+    if (atomic_read(&uc->brov_flush_pending) != 0 && atomic_xchg(&uc->brov_flushing, 1) == 0) {
+        brov_wait_runs_out(uc);
         uc->tb_flush(uc);
+        atomic_set(&uc->brov_flush_pending, 0);
+        atomic_set(&uc->brov_flushing, 0);
     }
     return UC_ERR_OK;
 }
@@ -706,9 +715,14 @@ void *brov_cpu_alloc(struct uc_struct *uc, size_t size)
     return p;
 }
 
+/* Processors are freed last first, and each one leaves the table, so a later retire, such as the flat views uc_close
+ * drops, reads no run of it. */
 void brov_cpu_free(struct uc_struct *uc, void *cpu)
 {
     if (cpu) {
+        if (uc->brov_cpu_count > 0 && uc->brov_cpus[uc->brov_cpu_count - 1] == cpu) {
+            uc->brov_cpus[--uc->brov_cpu_count] = NULL;
+        }
         brov_os_release(cpu, uc->brov_cpu_bytes);
     }
 }
@@ -844,11 +858,11 @@ uc_err brov_processor_stop(uc_engine *uc, uint32_t id, uint64_t generation)
 
 /* The timer thread of a timeout stops processor 0, so only processor 0 runs with one. */
 UNICORN_EXPORT
-uc_err brov_emu_start(uc_engine *uc, uint32_t id, uint64_t generation, uint64_t begin, uint64_t until,
-                      uint64_t timeout, size_t count)
+uc_err brov_emu_start(uc_engine *uc, uint32_t id, uint64_t begin, uint64_t until, uint64_t timeout, size_t count)
 {
     brov_running_t saved;
     CPUState *cpu;
+    uint64_t generation;
     uint64_t stop;
     uc_err err;
 
@@ -858,13 +872,14 @@ uc_err brov_emu_start(uc_engine *uc, uint32_t id, uint64_t generation, uint64_t 
     UC_INIT(uc);
     restore_jit_state(uc);
     cpu = brov_processor(uc, id);
-    if (!cpu || (id != 0 && timeout != 0)) {
+    if (!cpu || (id != 0 && timeout != 0) || cpu->brov_run.nested_level != 0) {
         return UC_ERR_ARG;
     }
 
     saved = brov_running;
     brov_running.uc = uc;
     brov_running.cpu = cpu;
+    generation = atomic_fetch_inc(&cpu->brov_run.run_seq) + 1;
     cpu->brov_run.start_gen = generation;
     err = uc_emu_start(uc, begin, until, timeout, count);
     cpu->brov_run.start_gen = 0;
@@ -873,8 +888,28 @@ uc_err brov_emu_start(uc_engine *uc, uint32_t id, uint64_t generation, uint64_t 
     if (stop != 0 && stop <= generation) {
         atomic_cmpxchg(&cpu->brov_run.stop_gen, stop, 0);
     }
+    atomic_inc(&cpu->brov_run.run_seq);
     brov_running = saved;
     return err;
+}
+
+/* Odd while the processor is inside brov_emu_start. It names the run for brov_processor_stop, and a free or a block
+ * flush waits for the runs it saw odd, because a run keeps engine pointers across its hooks. Valid until uc_close. */
+UNICORN_EXPORT
+uc_err brov_run_seq_ptr(uc_engine *uc, uint32_t id, uint64_t **ptr)
+{
+    CPUState *cpu;
+
+    if (!uc || !ptr) {
+        return UC_ERR_ARG;
+    }
+    UC_INIT(uc);
+    cpu = brov_processor(uc, id);
+    if (!cpu) {
+        return UC_ERR_ARG;
+    }
+    *ptr = &cpu->brov_run.run_seq;
+    return UC_ERR_OK;
 }
 
 UNICORN_EXPORT
@@ -1156,6 +1191,7 @@ uc_err brov_configure(const brov_config_t *cfg)
     g_brov.slot_count = slots;
     g_brov.arena = g_brov.base + BROV_SLOT_AREA_SIZE;
     g_brov.arena_used = 0;
+    g_brov.retire_limit = cfg->retire_limit;
     g_brov.cache_requested = (cfg->flags & BROV_CFG_ENABLE_CACHE) != 0;
     g_brov.strict_audit = (cfg->flags & BROV_CFG_STRICT_AUDIT) != 0;
     g_brov.active = true;

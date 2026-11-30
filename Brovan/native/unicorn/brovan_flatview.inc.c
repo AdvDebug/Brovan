@@ -9,9 +9,13 @@
  * view rooted below the system region - returns false and takes the general path,
  * which still re-renders.
  *
- * The commit listeners are not called on this path. The only one registered
+ * The commit listeners are not called on the in-place path. The only one registered
  * caches fv->dispatch, which this mutates in place rather than replacing, and does
  * a TLB flush that this issues itself before returning.
+ *
+ * Other processors read the view and its dispatch in place, so with several the
+ * insert goes into a copy. The commit takes the copy instead of a render
+ * (brov_take_view_copy), publishes it and retires the old view.
  *
  * brov_dispatch_compact keeps the one view this mutates out of the compactor: a
  * compacted radix tree cannot take an incremental insert. Every other dispatch,
@@ -145,6 +149,61 @@ static unsigned brov_range_pos(FlatView *fv, AddrRange r)
     return lo;
 }
 
+/* Unicorn's own in-place update rebuilds the live view's dispatch, which other processors read. */
+static bool brov_flatview_update(FlatView *fv, MemoryRegion *mr)
+{
+    return !brov_engine_shared(mr->uc) && flatview_update(fv, mr);
+}
+
+static FlatView *brov_take_view_copy(struct uc_struct *uc, MemoryRegion *root)
+{
+    FlatView *view = uc->brov_view_copy;
+
+    if (!view || view->root != root) {
+        return NULL;
+    }
+    uc->brov_view_copy = NULL;
+    g_hash_table_replace(uc->flat_views, root, view);
+    return view;
+}
+
+static bool brov_flatview_add_copy(MemoryRegion *mr, FlatView *fv, unsigned pos, FlatRange *fr)
+{
+    struct uc_struct *uc = mr->uc;
+    MemoryRegionSection mrs;
+    FlatView *view;
+
+    if (!fv->dispatch) {
+        atomic_inc(&uc->brov_retire_counts.view_copy_refused);
+        return false;
+    }
+    view = flatview_new(fv->root);
+    view->dispatch = brov_dispatch_copy(fv->dispatch, view);
+    if (!view->dispatch) {
+        g_free(view);
+        atomic_inc(&uc->brov_retire_counts.view_copy_refused);
+        return false;
+    }
+    view->nr_allocated = fv->nr + 1;
+    view->ranges = g_new(FlatRange, view->nr_allocated);
+    memcpy(view->ranges, fv->ranges, fv->nr * sizeof(FlatRange));
+    view->nr = fv->nr;
+    flatview_insert(view, pos, fr);
+    mrs = section_from_flat_range(&view->ranges[pos], view);
+    flatview_add_to_dispatch(uc, view, &mrs);
+
+    uc->brov_view_copy = view;
+    memory_region_transaction_commit(mr);
+    if (uc->brov_view_copy) {
+        uc->brov_view_copy = NULL;
+        flatview_destroy(view);
+        atomic_inc(&uc->brov_retire_counts.view_copy_refused);
+    } else {
+        atomic_inc(&uc->brov_retire_counts.view_copies);
+    }
+    return true;
+}
+
 static bool brov_flatview_add(MemoryRegion *mr)
 {
     struct uc_struct *uc;
@@ -176,6 +235,10 @@ static bool brov_flatview_add(MemoryRegion *mr)
     fr.addr = r;
     fr.readonly = mr->readonly;
 
+    if (brov_engine_shared(uc)) {
+        return brov_flatview_add_copy(mr, fv, pos, &fr);
+    }
+
     flatview_insert(fv, pos, &fr);
 
     mrs = section_from_flat_range(&fv->ranges[pos], fv);
@@ -187,6 +250,39 @@ static bool brov_flatview_add(MemoryRegion *mr)
 
     uc->memory_region_update_pending = false;
     return true;
+}
+
+static void brov_free_region(void *p, void *arg)
+{
+    (void)arg;
+    g_free(p);
+}
+
+/* A removed region waits for the runs that may still reach it, the caller's own included (brovan_retire.inc.c). Its
+ * destructor runs at once and unlinks the RAM block, which qemu_ram_free retires itself (brov_retire_ramblock). */
+static void brov_retire_region(struct uc_struct *uc, MemoryRegion *mr)
+{
+    mr->destructor(mr);
+    brov_retire(uc, brov_free_region, mr, NULL, sizeof(*mr), true);
+}
+
+static void brov_destroy_flatview(void *p, void *arg)
+{
+    (void)arg;
+    flatview_destroy(p);
+}
+
+/* A replaced view and its dispatch tree wait for the runs that may still translate through them. */
+static void brov_retire_flatview(FlatView *view)
+{
+    struct uc_struct *uc = view->root ? view->root->uc : NULL;
+
+    if (!uc) {
+        flatview_destroy(view);
+        return;
+    }
+    brov_retire(uc, brov_destroy_flatview, view, NULL, sizeof(*view) + view->nr_allocated * sizeof(FlatRange) +
+                (view->dispatch ? brov_dispatch_bytes(view->dispatch) : 0), false);
 }
 
 /* A readonly flip changes the range, the region and its dispatch section in place

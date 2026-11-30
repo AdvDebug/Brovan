@@ -707,3 +707,43 @@ replace-all|qemu/util/qht.c|    from->hashes[j] = 0;|    atomic_set(&from->hashe
 replace-all|qemu/util/qht.c|    from->pointers[j] = NULL;|    atomic_set(&from->pointers[j], NULL);
 replace-all|qemu/util/qht.c|        orig->hashes[pos] = 0;|        atomic_set(&orig->hashes[pos], 0);
 replace-all|qemu/util/qht.c|        orig->pointers[pos] = NULL;|        atomic_set(&orig->pointers[pos], NULL);
+
+# Frees under readers (brovan_retire.inc.c). A removed region, its RAM block and a replaced flat view wait for the runs
+# that may still reach them, and the current map and each processor's dispatch publish with release. qemu_ram_free
+# unlinks the block at once and retires its memory where QEMU calls call_rcu. memory_free empties the mapped block list
+# first, because the flat render of each removal walks it.
+copy|brovan_retire.inc.c|include/brovan_retire.inc.c
+append|uc.c|#include "brovan_retire.inc.c"
+insert-after|qemu/softmmu/memory.c|static bool brov_set_readonly_in_place(MemoryRegion *mr, bool readonly);|static void brov_retire_region(struct uc_struct *uc, MemoryRegion *mr);
+insert-after|qemu/softmmu/memory.c|static void brov_retire_region(struct uc_struct *uc, MemoryRegion *mr);|static void brov_retire_flatview(FlatView *view);
+replace-all|qemu/softmmu/memory.c|                mr->destructor(mr);|                brov_retire_region(uc, mr);
+replace-all|qemu/softmmu/memory.c|                g_free(mr);|                mr = NULL;
+replace-all|qemu/softmmu/memory.c|        flatview_destroy(view);|        brov_retire_flatview(view);
+replace-all|qemu/exec.c|    reclaim_ramblock(uc, block);|    brov_retire_ramblock(uc, block);
+copy|brovan_dispatch.inc.c|include/brovan_dispatch.inc.c
+append|qemu/exec.c|#include "brovan_dispatch.inc.c"
+insert-after|qemu/include/exec/memory-internal.h|void address_space_dispatch_free(AddressSpaceDispatch *d);|size_t brov_dispatch_bytes(const AddressSpaceDispatch *d);
+insert-after|qemu/include/exec/memory-internal.h|size_t brov_dispatch_bytes(const AddressSpaceDispatch *d);|AddressSpaceDispatch *brov_dispatch_copy(const AddressSpaceDispatch *d, FlatView *fv);
+insert-after|qemu/x86_64.h|#define address_space_dispatch_free address_space_dispatch_free_x86_64|#define brov_dispatch_bytes brov_dispatch_bytes_x86_64
+insert-after|qemu/x86_64.h|#define brov_dispatch_bytes brov_dispatch_bytes_x86_64|#define brov_dispatch_copy brov_dispatch_copy_x86_64
+insert-after|qemu/aarch64.h|#define address_space_dispatch_free address_space_dispatch_free_aarch64|#define brov_dispatch_bytes brov_dispatch_bytes_aarch64
+insert-after|qemu/aarch64.h|#define brov_dispatch_bytes brov_dispatch_bytes_aarch64|#define brov_dispatch_copy brov_dispatch_copy_aarch64
+# With several processors an insert goes into a copy of the view, which the commit takes in place of a render, and
+# Unicorn's own in-place update (flatview_update) is skipped, because it rebuilds the live view's dispatch.
+insert-after|qemu/softmmu/memory.c|static void brov_retire_flatview(FlatView *view);|static FlatView *brov_take_view_copy(struct uc_struct *uc, MemoryRegion *root);
+insert-after|qemu/softmmu/memory.c|static FlatView *brov_take_view_copy(struct uc_struct *uc, MemoryRegion *root);|static bool brov_flatview_update(FlatView *fv, MemoryRegion *mr);
+insert-before|qemu/softmmu/memory.c|view = flatview_new(mr);|    view = brov_take_view_copy(uc, mr); if (view) { return view; }
+replace-all|qemu/softmmu/memory.c|!flatview_update(fv, mr)|!brov_flatview_update(fv, mr)
+replace-all|qemu/softmmu/memory.c|    as->current_map = new_view;|    atomic_rcu_set(&as->current_map, new_view);
+insert-in-body|qemu/softmmu/memory.c|int memory_free(struct uc_struct *uc)|    uc->mapped_block_count = 0;
+replace-all|qemu/include/exec/memory.h|    return as->current_map;|    return atomic_rcu_read(&as->current_map);
+replace-all|qemu/exec.c|    AddressSpaceDispatch *d = cpu->cpu_ases[asidx].memory_dispatch;|    AddressSpaceDispatch *d = atomic_rcu_read(&cpu->cpu_ases[asidx].memory_dispatch);
+replace-all|qemu/exec.c|    AddressSpaceDispatch *d = cpuas->memory_dispatch;|    AddressSpaceDispatch *d = atomic_rcu_read(&cpuas->memory_dispatch);
+replace-all|qemu/exec.c|    cpuas->memory_dispatch = d;|    atomic_rcu_set(&cpuas->memory_dispatch, d);
+insert-before|uc.c|// Flush all translation buffers or we leak memory allocated by MMU|    brov_retire_close(uc);
+# Deleted hooks: the sweep at a run's start holds the translation lock, because two processors can start together, and
+# a removed list item waits for the runs that walk the list. The binding adds and deletes hooks with the processors
+# held out.
+insert-in-body|uc.c|static void clear_deleted_hooks(uc_engine *uc)|    brov_tb_lock(uc);
+insert-after|uc.c|list_clear(&uc->hooks_to_del);|    brov_tb_unlock(uc);
+replace-all|uc.c|            if (list_remove(&uc->hook[i], (void *)hook)) {|            if (brov_list_retire(uc, &uc->hook[i], (void *)hook)) {

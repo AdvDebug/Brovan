@@ -535,6 +535,8 @@ namespace Brovan.Core.Emulation
         private static readonly PeriodicStats Log = new PeriodicStats("BROVAN_DEFERRED_FREE_STATS", "Deferred host frees:", Describe);
         private static readonly StatsSlots Slots = new StatsSlots(TickIndex + 1);
 
+        internal static bool Enabled => Log.Enabled;
+
         internal static void Sealed(ulong Bytes)
         {
             if (!Log.Enabled)
