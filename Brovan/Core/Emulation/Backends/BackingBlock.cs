@@ -266,6 +266,11 @@ namespace Brovan.Core.Emulation
         {
             Seal();
             CompletePassedIfAny();
+            if (_deferredBytes > MemoryBudget.PendingFreeBytes)
+            {
+                DeferredFreeStats.OverBudget();
+                _host.RequestQuiescentWait();
+            }
         }
 
         private void Seal()
@@ -281,12 +286,6 @@ namespace Brovan.Core.Emulation
             Volatile.Write(ref _sealedCount, _sealed.Count);
             _deferredBytes += Open.Bytes;
             DeferredFreeStats.Sealed(Open.Bytes);
-
-            if (_deferredBytes > MemoryBudget.PendingFreeBytes)
-            {
-                DeferredFreeStats.OverBudget();
-                _host.RequestQuiescentWait();
-            }
         }
 
         public void CompletePassedIfAny()

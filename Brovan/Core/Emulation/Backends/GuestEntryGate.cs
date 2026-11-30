@@ -5,7 +5,7 @@ namespace Brovan.Core.Emulation
 {
     internal class GuestProcessor
     {
-        // Odd while the processor is in the guest. Only the gate writes it.
+        // Odd while the processor is in the guest. Its gate writes it, or the binding when it has no gate.
         public long EntrySequence;
         public long TlbGeneration;
         public bool TlbFlushPending;

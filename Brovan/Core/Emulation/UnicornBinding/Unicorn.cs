@@ -28,7 +28,7 @@ namespace Brovan.Core.Emulation
         }
     }
 
-    public class Unicorn : IDisposable, IWriteWatchBackend, IGuestEntryBackend
+    public class Unicorn : IDisposable, IWriteWatchBackend, IGuestEntryBackend, IFreeQuiescence
     {
         private IntPtr _uc;
         private Mode mode;
@@ -55,10 +55,11 @@ namespace Brovan.Core.Emulation
         // field, not the pool's per-thread selection.
         private UnicornProcessor CurrentProcessor => _soleProcessor;
 
-        private readonly List<IntPtr> _pendingFrees = new List<IntPtr>();
-        private readonly Dictionary<IntPtr, BackingBlock> _blocks = new Dictionary<IntPtr, BackingBlock>();
-        private readonly HostDiscardRuns _discardRuns = new HostDiscardRuns();
-        private ulong _pendingFreeBytes;
+        // The host blocks, under _mapsLock. A free waits for the end of the run that may still hold a pointer into it.
+        private readonly BackingTable<BackingBlock> _table = new BackingTable<BackingBlock>();
+        private readonly BackingFrees<BackingBlock> _frees;
+        // The thread that runs the engine, recorded only under BROVAN_LOCK_ORDER=1.
+        private int _runnerThread;
         private readonly List<MappedRegion> _unmapSurvivors = new List<MappedRegion>();
         // The mapped regions, sorted by address. Writers hold _mapsLock. Readers search with no lock through the
         // sequence.
@@ -71,8 +72,6 @@ namespace Brovan.Core.Emulation
         private readonly long _instanceId = Interlocked.Increment(ref _lastInstanceId);
         [ThreadStatic]
         private static RegionCache? t_regionCache;
-        private readonly List<IntPtr> _unmapReleasedBuffers = new List<IntPtr>();
-        private readonly HostDiscardRuns _unmapDiscards = new HostDiscardRuns();
 
         private sealed class MappedRegion
         {
@@ -134,6 +133,8 @@ namespace Brovan.Core.Emulation
             _watch = new WriteWatch(this);
             _pool = new ProcessorPool(this);
             _soleProcessor = OpenProcessor();
+            _frees = new BackingFrees<BackingBlock>(_table, new FreeSite(this));
+            _frees.UseHost(this);
             _error = uc_open(arch, mode, out _uc);
 
             // A full TCG code buffer flushes every translated block. The engine clamps this size to its maximum.
@@ -160,6 +161,8 @@ namespace Brovan.Core.Emulation
             _watch = new WriteWatch(this);
             _pool = new ProcessorPool(this);
             _soleProcessor = OpenProcessor();
+            _frees = new BackingFrees<BackingBlock>(_table, new FreeSite(this));
+            _frees.UseHost(this);
             _uc = instance;
         }
 
@@ -186,6 +189,58 @@ namespace Brovan.Core.Emulation
                 _pool.Stop(CurrentProcessor);
         }
 
+        // A run can hold a host pointer past the hook that freed its block: the store path keeps its TLB entry across
+        // the write hooks. So every free waits for the runs that were in progress, the freeing thread's own included.
+        bool IFreeQuiescence.DefersHostFrees => true;
+
+        // The run marks itself odd with a full fence before the engine reads the map, and a sealer fences before it reads
+        // the marks, so neither misses the other: the run sees the unmap, or the sealer waits for the run.
+        QuiescenceSnapshot IFreeQuiescence.TakeQuiescence()
+        {
+            Interlocked.MemoryBarrier();
+            GuestProcessor[] Processors = _pool.Snapshot;
+            long[] Seen = new long[Processors.Length];
+            for (int i = 0; i < Processors.Length; i++)
+                Seen[i] = Volatile.Read(ref Processors[i].EntrySequence);
+            return new QuiescenceSnapshot(Processors, Seen);
+        }
+
+        bool IFreeQuiescence.HasPassed(QuiescenceSnapshot Snapshot)
+        {
+            GuestProcessor[] Processors = (GuestProcessor[])Snapshot.Source;
+            for (int i = 0; i < Processors.Length; i++)
+            {
+                if (!SequenceSnapshot.Passed(Snapshot.Seen[i], Volatile.Read(ref Processors[i].EntrySequence)))
+                    return false;
+            }
+            return true;
+        }
+
+        // A wait in a hook would never see its own run end, so the run ends.
+        void IFreeQuiescence.RequestQuiescentWait() => StopRun();
+
+        private sealed class FreeSite : IBackingFreeSite<BackingBlock>
+        {
+            private readonly Unicorn _owner;
+
+            public FreeSite(Unicorn Owner) => _owner = Owner;
+
+            public bool IsBackingStillMapped(IntPtr Start, ulong Size) => _owner.IsHostRangeMapped(Start, Size);
+
+            public void ForgetBlock(IntPtr Base, BackingBlock Block)
+            {
+            }
+
+            public void FreeBlock(IntPtr Base, BackingBlock Block) => Unicorn.FreeBlock(Base, Block);
+
+            public void DiscardRun(HostDiscardRuns.Run Run, BackingBlock Block) => DiscardBacking(Run.Start, Run.Size);
+
+            // A block keeps the pages that left while it was pinned or aliased until it goes.
+            public void DiscardableAgain(BackingBlock Block)
+            {
+            }
+        }
+
         public UCErrors GetLastError()
         {
             return _error;
@@ -201,13 +256,10 @@ namespace Brovan.Core.Emulation
                 if (DisposedCheck())
                     return false;
 
-                IntPtr OwnerBuffer = FindBufferBase(hostPointer);
+                IntPtr OwnerBuffer = _table.Find(hostPointer);
                 bool Aliased = OwnerBuffer != IntPtr.Zero && IsBufferMapped(OwnerBuffer);
                 if (Aliased && !RegisterAliases(OwnerBuffer, address, size, hostPointer))
                     return false;
-
-                if (Aliased)
-                    _discardRuns.Remove(OwnerBuffer);
 
                 _error = uc_mem_map_ptr(_uc, address, new UIntPtr(size), protection, hostPointer);
                 if (_error != UCErrors.UC_ERR_OK)
@@ -253,6 +305,21 @@ namespace Brovan.Core.Emulation
             return false;
         }
 
+        private unsafe bool IsHostRangeMapped(IntPtr Start, ulong Size)
+        {
+            byte* From = (byte*)Start;
+            byte* To = From + Size;
+            for (int i = 0; i < _regionCount; i++)
+            {
+                MappedRegion Region = _regionItems[i]!;
+                byte* RegionStart = (byte*)Region.Ptr;
+                if (Region.Ptr != IntPtr.Zero && RegionStart < To && From < RegionStart + Region.Size)
+                    return true;
+            }
+
+            return false;
+        }
+
         public unsafe IntPtr AllocateSharedStorage(ulong size)
         {
             lock (_mapsLock)
@@ -267,7 +334,7 @@ namespace Brovan.Core.Emulation
                     return IntPtr.Zero;
                 }
 
-                _blocks[(IntPtr)ptr] = new BackingBlock { Size = size, Held = true };
+                _table.Add((IntPtr)ptr, new BackingBlock { Size = size, Held = true });
                 _error = UCErrors.UC_ERR_OK;
                 return (IntPtr)ptr;
             }
@@ -280,13 +347,13 @@ namespace Brovan.Core.Emulation
                 if (DisposedCheck())
                     return IntPtr.Zero;
 
-                if (hostPointer == IntPtr.Zero || owner == null || size == 0 || _blocks.ContainsKey(hostPointer) || FindBufferBase(hostPointer) != IntPtr.Zero)
+                if (hostPointer == IntPtr.Zero || owner == null || size == 0 || _table.Find(hostPointer) != IntPtr.Zero)
                 {
                     _error = UCErrors.UC_ERR_ARG;
                     return IntPtr.Zero;
                 }
 
-                _blocks[hostPointer] = new BackingBlock { Size = size, Owner = owner, Held = true };
+                _table.Add(hostPointer, new BackingBlock { Size = size, Owner = owner, Held = true });
                 _error = UCErrors.UC_ERR_OK;
                 return hostPointer;
             }
@@ -296,11 +363,10 @@ namespace Brovan.Core.Emulation
         {
             lock (_mapsLock)
             {
-                if (DisposedCheck() || !_blocks.TryGetValue(storage, out BackingBlock Block) || !Block.Held)
+                if (DisposedCheck())
                     return;
 
-                Block.Held = false;
-                FreeIfUnmapped(storage);
+                _frees.ReleaseHold(storage);
             }
         }
 
@@ -344,9 +410,6 @@ namespace Brovan.Core.Emulation
                 HostDiscard.Release(start, size);
         }
 
-        private bool IsDiscardable(IntPtr Buffer)
-            => _blocks.TryGetValue(Buffer, out BackingBlock Block) && Block.IsDiscardable;
-
         public IntPtr PinBacking(IntPtr hostPointer, ulong size)
         {
             lock (_mapsLock)
@@ -354,9 +417,8 @@ namespace Brovan.Core.Emulation
                 if (DisposedCheck())
                     return IntPtr.Zero;
 
-                IntPtr Buffer = FindBufferBase(hostPointer);
-                if (Buffer == IntPtr.Zero || size == 0 || !_blocks.TryGetValue(Buffer, out BackingBlock Block)
-                    || size > Block.Size - (ulong)(hostPointer.ToInt64() - Buffer.ToInt64()))
+                IntPtr Buffer = _table.FindRange(hostPointer, size, out BackingBlock Block);
+                if (Buffer == IntPtr.Zero)
                     return IntPtr.Zero;
 
                 Block.Pins++;
@@ -371,17 +433,8 @@ namespace Brovan.Core.Emulation
                 if (DisposedCheck())
                     return;
 
-                if (!_blocks.TryGetValue(pin, out BackingBlock Block) || Block.Pins == 0 || --Block.Pins > 0)
-                    return;
-
-                FreeIfUnmapped(pin);
+                _frees.Unpin(pin);
             }
-        }
-
-        private void ReleaseBacking(IntPtr buffer)
-        {
-            if (_blocks.Remove(buffer, out BackingBlock Block))
-                FreeBlock(buffer, Block);
         }
 
         private static unsafe void FreeBlock(IntPtr buffer, BackingBlock Block)
@@ -406,7 +459,7 @@ namespace Brovan.Core.Emulation
                     _error = uc_mem_map_ptr(_uc, address, new UIntPtr(size), protection, (IntPtr)ptr);
                     if (_error == UCErrors.UC_ERR_OK)
                     {
-                        _blocks[(IntPtr)ptr] = new BackingBlock { Size = size };
+                        _table.Add((IntPtr)ptr, new BackingBlock { Size = size });
                         InsertMappedRegion(new MappedRegion { Address = address, Size = size, Ptr = (IntPtr)ptr, BufferBase = (IntPtr)ptr });
                         return true;
                     }
@@ -443,39 +496,12 @@ namespace Brovan.Core.Emulation
             return false;
         }
 
-        private unsafe IntPtr FindBufferBase(IntPtr hostPointer)
-        {
-            byte* Target = (byte*)hostPointer;
-
-            for (int i = 0; i < _regionCount; i++)
-            {
-                MappedRegion Region = _regionItems[i]!;
-                if (Region.Ptr == IntPtr.Zero || Region.BufferBase == IntPtr.Zero)
-                    continue;
-
-                byte* Start = (byte*)Region.Ptr;
-                if (Target >= Start && Target < Start + Region.Size)
-                    return Region.BufferBase;
-            }
-
-            foreach (KeyValuePair<IntPtr, BackingBlock> Entry in _blocks)
-            {
-                byte* Start = (byte*)Entry.Key;
-                if (Entry.Value.Held && Target >= Start && Target < Start + Entry.Value.Size)
-                    return Entry.Key;
-            }
-
-            return IntPtr.Zero;
-        }
-
         private void TrimMappedRegions(ulong address, ulong size)
         {
             bool changed;
             bool aliased;
 
             _unmapSurvivors.Clear();
-            _unmapReleasedBuffers.Clear();
-            _unmapDiscards.Clear();
 
             // At most a head and a tail survive, so the window never grows the arrays.
             EnsureRegionCapacity(_regionCount + 2);
@@ -497,19 +523,7 @@ namespace Brovan.Core.Emulation
             if (aliased)
                 brov_mem_alias_remove(_uc, address, size);
 
-            for (int i = 0; i < _unmapReleasedBuffers.Count; i++)
-                FreeIfUnmapped(_unmapReleasedBuffers[i]);
-
-            // A buffer with no mapping left is freed whole instead.
-            for (int i = 0; i < _unmapDiscards.Count; i++)
-            {
-                HostDiscardRuns.Run Run = _unmapDiscards[i];
-                if (!IsBufferMapped(Run.Key))
-                    continue;
-
-                _discardRuns.Add(Run.Key, Run.Start, Run.Size);
-                AddPendingBytes(Run.Size);
-            }
+            _frees.Flush();
         }
 
         private unsafe bool TrimRegionIndex(ulong address, ulong end, out bool aliased)
@@ -531,8 +545,9 @@ namespace Brovan.Core.Emulation
                 changed = true;
                 aliased |= Region.Aliased;
 
-                if (Region.Ptr != IntPtr.Zero && Region.BufferBase != IntPtr.Zero && !Region.Aliased && IsDiscardable(Region.BufferBase))
-                    _unmapDiscards.Add(Region.BufferBase, (IntPtr)((byte*)Region.Ptr + (OverlapStart - Region.Address)), OverlapEnd - OverlapStart);
+                if (Region.Ptr != IntPtr.Zero && Region.BufferBase != IntPtr.Zero && !Region.Aliased
+                    && _table.TryGet(Region.BufferBase, out BackingBlock Block) && Block.IsDiscardable)
+                    _frees.Discards.Add(Region.BufferBase, (IntPtr)((byte*)Region.Ptr + (OverlapStart - Region.Address)), OverlapEnd - OverlapStart);
 
                 if (OverlapStart > Region.Address)
                 {
@@ -562,31 +577,14 @@ namespace Brovan.Core.Emulation
                     });
                 }
 
-                if (Region.BufferBase != IntPtr.Zero && !_unmapReleasedBuffers.Contains(Region.BufferBase))
-                    _unmapReleasedBuffers.Add(Region.BufferBase);
+                if (Region.BufferBase != IntPtr.Zero)
+                    _frees.Released(Region.BufferBase);
             }
 
             for (int i = 0; i < _unmapSurvivors.Count; i++)
                 InsertMappedRegion(_unmapSurvivors[i]);
 
             return changed;
-        }
-
-        private void FreeIfUnmapped(IntPtr Buffer)
-        {
-            if (!_blocks.TryGetValue(Buffer, out BackingBlock Block) || Block.IsHeldOrPinned || IsBufferMapped(Buffer))
-                return;
-
-            _pendingFrees.Add(Buffer);
-            AddPendingBytes(Block.Size);
-        }
-
-        // Frees and discards wait for the end of the slice, and the memory stays resident until then.
-        private void AddPendingBytes(ulong Bytes)
-        {
-            _pendingFreeBytes += Bytes;
-            if (_pendingFreeBytes >= MemoryBudget.PendingFreeBytes)
-                StopRun();
         }
 
         /// <param name="length">Number of bytes to write. A value of 0 writes the full byte array.</param>
@@ -1662,17 +1660,21 @@ namespace Brovan.Core.Emulation
             Processor.ArmedBudget = count;
             Processor.SliceLimit = count;
             Processor.SliceStart = System.Diagnostics.Stopwatch.GetTimestamp();
+            if (RankedLock.OrderChecked)
+                _runnerThread = Environment.CurrentManagedThreadId;
             _emuLock.EnterWriteLock();
             try
             {
+                Interlocked.Increment(ref Processor.EntrySequence);
                 _error = uc_emu_start(_uc, start, end, new UIntPtr(timeout), new UIntPtr(count));
                 return _error == UCErrors.UC_ERR_OK;
             }
             finally
             {
+                Volatile.Write(ref Processor.EntrySequence, Processor.EntrySequence + 1);
                 _emuLock.ExitWriteLock();
                 UpdateInstructionRate(Processor);
-                FlushPendingFrees();
+                CompleteFrees();
                 ReleaseRetiredHooks();
             }
         }
@@ -1736,31 +1738,16 @@ namespace Brovan.Core.Emulation
                 Utils.LogError($"[Unicorn] Direct memory window: views {Counts[0]}, narrowed {Counts[1]}, widened {Counts[2]}, site faults {Counts[3]}, patched sites {Counts[4]}.");
         }
 
-        private unsafe void FlushPendingFrees()
+        private void CompleteFrees()
         {
             if (Volatile.Read(ref _directWindowCloseReported) == 0)
                 ReportDirectWindowState(false);
 
+            if (!_frees.HasDeferred)
+                return;
+
             lock (_mapsLock)
-            {
-                if (_pendingFrees.Count == 0 && _discardRuns.Count == 0)
-                    return;
-
-                for (int i = 0; i < _pendingFrees.Count; i++)
-                    ReleaseBacking(_pendingFrees[i]);
-
-                _pendingFrees.Clear();
-
-                for (int i = 0; i < _discardRuns.Count; i++)
-                {
-                    HostDiscardRuns.Run Run = _discardRuns[i];
-                    if (IsDiscardable(Run.Key))
-                        DiscardBacking(Run.Start, Run.Size);
-                }
-
-                _discardRuns.Clear();
-                _pendingFreeBytes = 0;
-            }
+                _frees.CompletePassedIfAny();
         }
 
         public bool StopEmulation()
@@ -2233,6 +2220,9 @@ namespace Brovan.Core.Emulation
 
         private unsafe bool TryGetHostPointer(ulong address, int accessSize, bool write, out byte* ptr, out long offset)
         {
+            if (RankedLock.OrderChecked)
+                CheckPointerReader();
+
             if (!TryFindMappedRegion(address, out MappedRegion? found))
             {
                 ptr = null;
@@ -2411,7 +2401,18 @@ namespace Brovan.Core.Emulation
         {
             if (RankedLock.OrderChecked && !Monitor.IsEntered(_mapsLock))
                 RankedLock.FailOrder("A Unicorn region index edit runs without _mapsLock.");
+            if (RankedLock.OrderChecked && (Volatile.Read(ref _soleProcessor.EntrySequence) & 1) != 0
+                && Environment.CurrentManagedThreadId != _runnerThread)
+                RankedLock.FailOrder("A Unicorn map change runs on another thread during a run.");
             _regionSequence.Open();
+        }
+
+        // The thread that runs the engine keeps a host pointer without _mapsLock. Every other thread holds the lock.
+        private void CheckPointerReader()
+        {
+            int Runner = _runnerThread;
+            if (Runner != 0 && Environment.CurrentManagedThreadId != Runner && !Monitor.IsEntered(_mapsLock))
+                RankedLock.FailOrder("A Unicorn host pointer was taken without _mapsLock on a thread that does not run the engine.");
         }
 
         // The grown arrays hold the same entries, so readers need no window for them.
@@ -2459,12 +2460,10 @@ namespace Brovan.Core.Emulation
                         _uc = IntPtr.Zero;
 
                         ClearMappedRegions();
-                        foreach (KeyValuePair<IntPtr, BackingBlock> Entry in _blocks)
+                        foreach (KeyValuePair<IntPtr, BackingBlock> Entry in _table)
                             FreeBlock(Entry.Key, Entry.Value);
-                        _blocks.Clear();
-                        _pendingFrees.Clear();
-                        _discardRuns.Clear();
-                        _pendingFreeBytes = 0;
+                        _table.Clear();
+                        _frees.CompletePassed(true);
                     }
 
                     // Engine: uc_close frees every hook, so no callback runs from here on.
