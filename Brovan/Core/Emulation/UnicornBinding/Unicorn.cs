@@ -142,6 +142,8 @@ namespace Brovan.Core.Emulation
         // Thunks that a translated block may still call inline, kept until the engine closes.
         private readonly List<IDisposable> _strandedHooks = new List<IDisposable>();
         private readonly object _hooksLock = new object();
+        // Kick holds it, so the engine does not close under a stop.
+        private readonly object _closeLock = new object();
         private readonly RankedLock _mapsLock = new RankedLock("UnicornMaps", RankedLock.BackendMapsRank);
         private int _disposed;
         private int _disposing;
@@ -310,13 +312,15 @@ namespace Brovan.Core.Emulation
         // runs, as WHP drops one sent before its slice starts.
         void IGuestEntryBackend.Kick(GuestProcessor Processor)
         {
-            IntPtr Uc = _uc;
-            if (Uc == IntPtr.Zero)
-                return;
+            lock (_closeLock)
+            {
+                if (_uc == IntPtr.Zero)
+                    return;
 
-            long Sequence = ReadRunSequence((UnicornProcessor)Processor);
-            if ((Sequence & 1) != 0)
-                brov_processor_stop(Uc, ((UnicornProcessor)Processor).Id, (ulong)Sequence);
+                long Sequence = ReadRunSequence((UnicornProcessor)Processor);
+                if ((Sequence & 1) != 0)
+                    brov_processor_stop(_uc, ((UnicornProcessor)Processor).Id, (ulong)Sequence);
+            }
         }
 
         // The engine's run sequence, odd for the whole brov_emu_start, hooks included, names a run for stops and frees.
@@ -3048,9 +3052,12 @@ namespace Brovan.Core.Emulation
 
                     using (_mapsLock.EnterScope())
                     {
-                        ForgetEnginePointers();
-                        try { uc_close(_uc); } catch { }
-                        _uc = IntPtr.Zero;
+                        lock (_closeLock)
+                        {
+                            ForgetEnginePointers();
+                            try { uc_close(_uc); } catch { }
+                            _uc = IntPtr.Zero;
+                        }
 
                         ClearMappedRegions();
                         foreach (KeyValuePair<IntPtr, BackingBlock> Entry in _table)
