@@ -2430,13 +2430,14 @@ namespace Brovan.Core.Emulation
             lock (_hooksLock)
             {
                 IFreeQuiescence Quiescence = this;
-                _retiredHooks.RemoveAll(Retired =>
+                for (int i = _retiredHooks.Count - 1; i >= 0; i--)
                 {
-                    if (!Quiescence.HasPassed(Retired.Runs))
-                        return false;
-                    Retired.Owner.Dispose();
-                    return true;
-                });
+                    (IDisposable Owner, QuiescenceSnapshot Runs) = _retiredHooks[i];
+                    if (!Quiescence.HasPassed(Runs))
+                        continue;
+                    Owner.Dispose();
+                    _retiredHooks.RemoveAt(i);
+                }
             }
         }
 
