@@ -1737,7 +1737,8 @@ namespace Brovan.Core.Emulation
         private unsafe ref WhvRunVpExitContext RunVirtualProcessor(VirtualProcessor vp, bool releaseRunLock)
         {
             int hr;
-            vp.Running = true;
+            if (ProcessorPool.BeginRun(vp))
+                CancelRun(vp);
             while (!_gate.TryEnterGuest(vp, releaseRunLock))
             {
                 if (_gate.NeedsTlbFlush(vp, out long generation))

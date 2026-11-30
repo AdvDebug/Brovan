@@ -1470,11 +1470,11 @@ namespace Brovan.Core.Emulation
         private int RunProcessor(VirtualProcessor vp, bool releaseRunLock, out int errno)
         {
             int rc;
-            vp.Running = true;
+            bool stopped = ProcessorPool.BeginRun(vp);
             // A run that may not enter goes through KVM_RUN with immediate_exit, so KVM takes the dirty registers and
             // the loop sees an interrupted run, the same as a kick before entry.
             bool entered = _gate.TryEnterGuest(vp, releaseRunLock);
-            if (!entered)
+            if (!entered || stopped)
                 Volatile.Write(ref GetRunRef(vp).ImmediateExit, 1);
             try
             {

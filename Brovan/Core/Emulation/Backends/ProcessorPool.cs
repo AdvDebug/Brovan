@@ -51,7 +51,17 @@ namespace Brovan.Core.Emulation
         public void Stop(GuestProcessor processor)
         {
             processor.StopRequested = true;
+            Interlocked.MemoryBarrier();
             _backend.Kick(processor);
+        }
+
+        // A stopper writes StopRequested before it reads Running, and a runner writes Running before it reads
+        // StopRequested, so one of them sees the other. True means the run must end at once.
+        public static bool BeginRun(GuestProcessor processor)
+        {
+            processor.Running = true;
+            Interlocked.MemoryBarrier();
+            return processor.StopRequested;
         }
 
         public void StopAll()
