@@ -391,6 +391,7 @@ namespace Brovan.Core.Helpers
         private readonly int _interval;
         private readonly object _reportSync = new();
         private int _sinceReport;
+        private long _reportedAt = Environment.TickCount64;
 
         internal readonly bool Enabled;
 
@@ -418,6 +419,16 @@ namespace Brovan.Core.Helpers
                 Report();
         }
 
+        // For a client whose counted reports can stop while it runs, such as a guest that is stopped from outside and
+        // never reaches its final report. Any thread may call it.
+        internal void ReportAfter(long IntervalMs)
+        {
+            long Now = Environment.TickCount64;
+            long Last = Interlocked.Read(ref _reportedAt);
+            if (Now - Last >= IntervalMs && Interlocked.CompareExchange(ref _reportedAt, Now, Last) == Last)
+                Report();
+        }
+
         internal void Report()
         {
             if (!Monitor.TryEnter(_reportSync))
@@ -429,6 +440,7 @@ namespace Brovan.Core.Helpers
                 _describe(sb);
                 Utils.LogError(sb.ToString());
                 Utils.FlushLog();
+                Interlocked.Exchange(ref _reportedAt, Environment.TickCount64);
             }
             finally
             {

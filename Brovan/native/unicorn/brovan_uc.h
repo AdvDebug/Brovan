@@ -12,7 +12,7 @@
 #include <stdbool.h>
 #include <stdlib.h>
 
-#define BROV_ABI_VERSION 8u
+#define BROV_ABI_VERSION 9u
 #define BROV_BLOB_MAGIC 0x4356524Bu /* "KRVC" */
 
 /* The guest backing file exists only on a host whose TCG backend emits direct guest memory accesses. */
@@ -30,6 +30,7 @@ void brov_window_unview(struct uc_struct *uc, uint64_t guest, uint64_t size, voi
 void brov_window_protect(struct uc_struct *uc, uint64_t guest, uint64_t size, void *host, uint32_t perms);
 void brov_window_narrow(struct uc_struct *uc, uint64_t guest, void *host);
 void brov_window_widen(struct uc_struct *uc, uint64_t guest, void *host, uint32_t perms);
+void brov_window_drop_write(struct uc_struct *uc, uint64_t guest, uint64_t size, uintptr_t host);
 uint64_t brov_window_emit_mask(void);
 void brov_window_bind(struct uc_struct *uc);
 void brov_window_note_site(void);
@@ -286,6 +287,7 @@ struct brov_ops {
     struct CPUState *(*create_cpu)(struct uc_struct *uc, uint32_t block_entries);
     void (*release_cpu)(struct CPUState *cpu);
     void (*flush_cpu)(struct CPUState *cpu);
+    void (*reset_write)(struct uc_struct *uc, uint64_t guest, uint64_t size);
 };
 
 /* One jump cache entry. See brovan_tcg_budget.inc.h.
@@ -352,11 +354,12 @@ typedef struct brov_proc_tail {
     uint64_t start_gen;                                                        \
     uint64_t run_gen;                                                          \
     uint64_t stop_gen;                                                         \
-    uint64_t atomic_steps[BROV_ATOMIC_REASONS];                                \
+    uint64_t counts[BROV_PROC_COUNTS];                                         \
     uint64_t fetch_addr;                                                       \
     uint64_t fetch_pass[2];                                                    \
     uint64_t run_seq;                                                          \
     uint64_t code_store_ram;                                                   \
+    uintptr_t code_store_host;                                                 \
     uint32_t code_store_size;                                                  \
     bool code_store;                                                           \
     size_t emu_count;                                                          \
@@ -367,6 +370,9 @@ typedef struct brov_proc_tail {
     int tlb_lock;                                                              \
     uint32_t id;                                                               \
     uint32_t fetch_size;                                                       \
+    uint64_t map_seen;                                                         \
+    bool exclusive_held;                                                       \
+    int exclusive_waiting;                                                     \
     bool fetch_retry;                                                          \
     bool emulation_done;                                                       \
     bool stop_request;                                                         \
@@ -388,6 +394,8 @@ extern __thread brov_running_t brov_running;
 
 #define brov_cpu(u) ((u)->brov_cpu_count <= 1 || brov_running.uc != (u) ? (u)->cpu : brov_running.cpu)
 #define BROV_RUN(u) (&brov_cpu(u)->brov_run)
+/* The processor whose run the calling thread is inside, NULL on a thread outside every run. */
+#define brov_cpu_in_run(u) (brov_running.uc == (u) ? brov_running.cpu : NULL)
 
 /* See brovan_notdirty.inc.h. */
 typedef struct brov_alias_range {
@@ -395,6 +403,32 @@ typedef struct brov_alias_range {
     uint64_t size;
     uintptr_t host;
 } brov_alias_range;
+
+/* Processors walk the set without a lock, so a change publishes a new set and retires the old one. */
+typedef struct brov_alias_set {
+    uint32_t count;
+    brov_alias_range ranges[];
+} brov_alias_set;
+
+/* The mappings of [host, host + size): each call gives the part of the next range from *next on that covers it. The
+ * caller reads the set once (atomic_rcu_read) and walks that one. */
+static inline bool brov_alias_next(const brov_alias_set *set, uintptr_t host, uint64_t size, uint32_t *next,
+                                   brov_alias_range *part)
+{
+    while (set && *next < set->count) {
+        const brov_alias_range *alias = &set->ranges[(*next)++];
+        uintptr_t lo = host > alias->host ? host : alias->host;
+        uintptr_t hi = host + size < alias->host + alias->size ? host + size : alias->host + alias->size;
+
+        if (lo < hi) {
+            part->guest = alias->guest + (lo - alias->host);
+            part->size = hi - lo;
+            part->host = lo;
+            return true;
+        }
+    }
+    return false;
+}
 
 /* brovan_tcg_lookup.inc.h emits the same hash and key inline. The two must
  * agree or a block is taken for the wrong guest address. */
@@ -408,15 +442,25 @@ static inline uint64_t brov_jmp_key(uint64_t pc, unsigned id)
     return pc | ((uint64_t)id << BROV_JMP_ID_SHIFT);
 }
 
-/* Why an exclusive step ran. brov_parallel_stats gives the counts in this order. */
+/* One processor's counts, in the order brov_processor_counts gives them: why an exclusive step ran, then the events
+ * with several processors. */
 enum {
     BROV_ATOMIC_UNALIGNED,
     BROV_ATOMIC_PAGE,
     BROV_ATOMIC_HOOK,
     BROV_ATOMIC_NO_HOST64,
     BROV_ATOMIC_NO_HOST128,
-    BROV_ATOMIC_REASONS
+    BROV_SMP_MAP_SYNCS,
+    BROV_SMP_SECTIONS,
+    BROV_SMP_SECTIONS_REFUSED,
+    BROV_SMP_PENDING_EXITS,
+    BROV_SMP_CODE_ALIAS_STORES,
+    BROV_PROC_COUNTS
 };
+#define BROV_ATOMIC_REASONS BROV_SMP_MAP_SYNCS
+
+/* On the processor's own thread. */
+#define brov_proc_count(cpu, what) ((cpu)->brov_run.counts[(what)]++)
 
 /* Counts of the retire list (brovan_retire.inc.c) and of the view copies that feed it (brovan_flatview.inc.c). The
  * binding reads them without the lock. */
@@ -433,6 +477,10 @@ typedef struct brov_retire_state {
 
 typedef void (*brov_retire_fn)(void *p, void *arg);
 
+/* The binding's exclusive section (brov_set_exclusive). take returns false to refuse. Neither may throw. */
+typedef bool (*brov_exclusive_take_fn)(void *user, uint32_t id);
+typedef void (*brov_exclusive_give_fn)(void *user, uint32_t id);
+
 #define BROVAN_UC_FIELDS                                                       \
     uint32_t brov_last_reason;                                                 \
     uint32_t brov_budget_mode;                                                 \
@@ -443,9 +491,7 @@ typedef void (*brov_retire_fn)(void *p, void *arg);
     brov_flagset brov_flagsets[BROV_JMP_FLAGSETS];                             \
     unsigned brov_flagset_n;                                                   \
     unsigned char brov_jmp_off;                                                \
-    brov_alias_range *brov_aliases;                                            \
-    uint32_t brov_alias_count;                                                 \
-    uint32_t brov_alias_cap;                                                   \
+    brov_alias_set *brov_alias_set;                                            \
     bool brov_protect_batch;                                                   \
     bool brov_parallel;                                                        \
     struct CPUState *brov_cpus[BROV_MAX_PROCESSORS];                           \
@@ -460,6 +506,10 @@ typedef void (*brov_retire_fn)(void *p, void *arg);
     int brov_retire_lock;                                                      \
     brov_retire_state brov_retire_counts;                                      \
     struct FlatView *brov_view_copy;                                           \
+    uint64_t brov_map_version;                                                 \
+    brov_exclusive_take_fn brov_excl_take;                                     \
+    brov_exclusive_give_fn brov_excl_give;                                     \
+    void *brov_excl_user;                                                      \
     struct brov_ops brov;
 
 #define BROV_PIN_MAX 32
@@ -582,6 +632,8 @@ void brov_retire(struct uc_struct *uc, brov_retire_fn fn, void *p, void *arg, si
 void brov_retire_close(struct uc_struct *uc);
 struct list;
 bool brov_list_retire(struct uc_struct *uc, struct list *list, void *data);
+bool brov_alias_slow_stores(struct uc_struct *uc, uintptr_t host, uint64_t size);
+void brov_alias_slow_now(struct uc_struct *uc, uintptr_t host, uint64_t size);
 
 /* More than one processor: the only case in which another host thread translates, invalidates or touches a TLB of the
  * engine during a run. */

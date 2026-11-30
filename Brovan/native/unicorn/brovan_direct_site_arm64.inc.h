@@ -22,10 +22,22 @@ static uintptr_t brov_direct_site_probe(uintptr_t pc)
     return pc + 8;
 }
 
-static void brov_direct_site_patch(uintptr_t pc)
+#define BROV_A64_NOP 0xd503201fu
+
+/* Arm lets one core rewrite a nop into a b while another runs it, but not a load or a store (Arm ARM, concurrent
+ * modification and execution of instructions). So with parallel blocks a nop comes before the access, and the patch
+ * rewrites the nop. */
+static void brov_direct_site_patch(uintptr_t pc, uintptr_t code_lo)
 {
-    *(volatile uint32_t *)pc = 0x14000002u; /* b #8 */
-    __builtin___clear_cache((char *)pc, (char *)pc + 4);
+    uintptr_t at = pc;
+    uint32_t insn = 0x14000002u; /* b #8 */
+
+    if (pc - code_lo >= 4 && *(const uint32_t *)(pc - 4) == BROV_A64_NOP) {
+        at = pc - 4;
+        insn = 0x14000003u; /* b #12 */
+    }
+    *(volatile uint32_t *)at = insn;
+    __builtin___clear_cache((char *)at, (char *)at + 4);
 }
 
 static uintptr_t brov_direct_fault_pc(void *ctx)

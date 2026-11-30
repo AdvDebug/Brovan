@@ -142,6 +142,9 @@ namespace Brovan.Core.Emulation
         public static extern UCErrors brov_processor_create(IntPtr uc, uint limit, uint blockEntries, out uint id);
 
         [DllImport("unicorn", CallingConvention = CallingConvention.Cdecl)]
+        public static extern UCErrors brov_set_exclusive(IntPtr uc, IntPtr take, IntPtr give, IntPtr user);
+
+        [DllImport("unicorn", CallingConvention = CallingConvention.Cdecl)]
         public static extern UCErrors brov_flush_pending_ptr(IntPtr uc, out IntPtr pending);
 
         [DllImport("unicorn", CallingConvention = CallingConvention.Cdecl)]
@@ -270,7 +273,7 @@ namespace Brovan.Core.Emulation
         public static extern UCErrors brov_set_parallel(IntPtr uc, byte on);
 
         [DllImport("unicorn", CallingConvention = CallingConvention.Cdecl)]
-        public static extern unsafe UCErrors brov_parallel_stats(IntPtr uc, ulong* counts, uint count);
+        public static extern unsafe UCErrors brov_processor_counts(IntPtr uc, uint id, ulong* counts, uint count);
 
         [DllImport("unicorn", CallingConvention = CallingConvention.Cdecl)]
         public static extern UCErrors brov_budget_ptr(IntPtr uc, uint id, out IntPtr ptr);

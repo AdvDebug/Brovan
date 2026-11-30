@@ -115,7 +115,7 @@ insert-after|uc.c|uc->emu_count = count;|    brov_arm_budget(uc, count);
 insert-before|qemu/include/exec/exec-all.h|static inline bool uc_mem_hook_installed(struct uc_struct *uc, hwaddr paddr)|#include "brovan_mem_hooks.inc.h"
 insert-in-body|qemu/include/exec/exec-all.h|static inline bool uc_mem_hook_installed(struct uc_struct *uc, hwaddr paddr)|    return brov_mem_hook_needs_slow_path(uc, paddr);
 insert-after|qemu/accel/tcg/cputlb.c|#include <glib_compat.h>|#include "brovan_notdirty.inc.h"
-insert-in-body|qemu/accel/tcg/cputlb.c|static void notdirty_write(CPUState *cpu, vaddr mem_vaddr, unsigned size,|    if (!brov_alias_store(cpu, mem_vaddr, size, retaddr, tlbe) && brov_notdirty_promote(cpu, mem_vaddr, tlbe)) { brov_tlb_set_dirty_checked(cpu, mem_vaddr, iotlbentry); }
+insert-in-body|qemu/accel/tcg/cputlb.c|static void notdirty_write(CPUState *cpu, vaddr mem_vaddr, unsigned size,|    if (!brov_alias_store(cpu, mem_vaddr, size, retaddr, tlbe) && brov_notdirty_promote(cpu, mem_vaddr, tlbe)) { brov_tlb_set_dirty_checked(cpu, mem_vaddr, iotlbentry, tlbe); }
 
 # --- one host page mapped at several guest addresses shares its translated blocks
 insert-in-body|qemu/accel/tcg/cputlb.c|void tlb_protect_code(struct uc_struct *uc, ram_addr_t ram_addr)|    brov_alias_protect_code(uc, ram_addr);
@@ -596,14 +596,13 @@ replace-all|qemu/accel/tcg/cpu-exec-common.c|siglongjmp(cpu->uc->jmp_bufs[cpu->u
 replace-all|qemu/accel/tcg/tcg-runtime.c|uc->cpu|brov_cpu(uc)
 replace-all|qemu/accel/tcg/tcg-runtime.c|if (uc->nested_level == 1) {|if (BROV_RUN(uc)->nested_level == 1) {
 replace-all|qemu/accel/tcg/tcg-runtime.c|uc->skip_sync_pc_on_exit|BROV_RUN(uc)->skip_sync_pc_on_exit
-insert-in-body|qemu/accel/tcg/translate-all.c|static void uc_invalidate_tb(struct uc_struct *uc, uint64_t start_addr, size_t len)|    CPUState *brov_here = brov_cpu(uc);
-replace-all|qemu/accel/tcg/translate-all.c|sigsetjmp(uc->jmp_bufs[uc->nested_level - 1], 0)|sigsetjmp(brov_here->brov_run.jmp_bufs[brov_here->brov_run.nested_level - 1], 0)
-replace-all|qemu/accel/tcg/translate-all.c|uc->nested_level|brov_here->brov_run.nested_level
-replace-all|qemu/accel/tcg/translate-all.c|get_page_addr_code(uc->cpu->env_ptr, start_addr)|get_page_addr_code(brov_here->env_ptr, start_addr)
+insert-before|qemu/accel/tcg/translate-all.c|static void uc_invalidate_tb(struct uc_struct *uc, uint64_t start_addr, size_t len)|#if 0 /* brov: brov_invalidate_range finds the range through the view, not through processor 0's TLB */
+insert-before|qemu/accel/tcg/translate-all.c|static uc_err uc_gen_tb(struct uc_struct *uc, uint64_t addr, uc_tb *out_tb)|#endif /* brov: uc_invalidate_tb */
+replace-all|qemu/accel/tcg/translate-all.c|    uc->uc_invalidate_tb = uc_invalidate_tb;|    uc->uc_invalidate_tb = brov_invalidate_range;
 replace-all|qemu/accel/tcg/translate-all.c|    CPUState *cpu = uc->cpu;|    CPUState *cpu = brov_cpu(uc);
 insert-after|qemu/accel/tcg/translate-all.c|brov_jmp_clear_pc(uc, (uint64_t)tb->pc); /* brov: the jump cache may no longer hold this block */|    brov_tb_jmp_cache_drop_all(uc, h, tb);
 replace-all|qemu/accel/tcg/translate-all.c|    cpu_tb_jmp_cache_clear(cpu);|    brov_tb_jmp_cache_clear_all(cpu->uc);
-replace-all|qemu/accel/tcg/translate-all.c|    tlb_flush(uc->cpu);|    brov_tlb_flush_all(uc);
+replace-all|qemu/accel/tcg/translate-all.c|    tlb_flush(uc->cpu);|    brov_map_changed(uc);
 replace-all|qemu/accel/tcg/cputlb.c|uc->invalid_error|env_cpu(env)->brov_run.invalid_error
 replace-all|qemu/accel/tcg/cputlb.c|uc->invalid_addr|env_cpu(env)->brov_run.invalid_addr
 replace-all|qemu/accel/tcg/cputlb.c|uc->nested_level|env_cpu(env)->brov_run.nested_level
@@ -628,8 +627,8 @@ replace-all|qemu/unicorn_common.h|            uc->cpu->cc->tlb_fill = uc->cpu->c
 replace-all|qemu/target/i386/unicorn.c|X86_CPU(uc->cpu)|X86_CPU(brov_cpu(uc))
 replace-all|qemu/target/i386/unicorn.c|((CPUX86State *)uc->cpu->env_ptr)|((CPUX86State *)brov_cpu(uc)->env_ptr)
 replace-all|qemu/target/i386/unicorn.c|    CPUArchState *env = uc->cpu->env_ptr;|    CPUArchState *env = brov_cpu(uc)->env_ptr;
-replace-all|qemu/softmmu/memory.c|tlb_flush(uc->cpu);|brov_tlb_flush_all(uc);
-replace-all|qemu/softmmu/memory.c|tlb_flush_page(uc->cpu, addr);|brov_tlb_flush_page_all(uc, addr);
+replace-all|qemu/softmmu/memory.c|tlb_flush(uc->cpu);|brov_map_changed(uc);
+replace-all|qemu/softmmu/memory.c|tlb_flush_page(uc->cpu, addr);|brov_map_changed_page(uc, addr);
 replace-all|uc.c|uc->cpu->env_ptr|brov_cpu(uc)->env_ptr
 replace-all|uc.c|uc->quit_request|BROV_RUN(uc)->quit_request
 replace-all|uc.c|uc->skip_sync_pc_on_exit|BROV_RUN(uc)->skip_sync_pc_on_exit
@@ -658,7 +657,7 @@ replace-all|qemu/accel/tcg/translate-all.c|                tcg_tb_remove(tcg_ctx
 insert-in-body|qemu/accel/tcg/translate-all.c|page_collection_lock(struct uc_struct *uc, tb_page_addr_t start, tb_page_addr_t end)|    brov_tb_lock(uc);
 replace-all|qemu/accel/tcg/translate-all.c|page_collection_unlock(pages);|brov_pages_unlock(uc, pages);
 replace-all|qemu/accel/tcg/translate-all.c|    tb_invalidate_phys_range(uc, start, end);|    brov_tb_lock(uc); tb_invalidate_phys_range(uc, start, end); brov_tb_unlock(uc);
-replace-all|qemu/accel/tcg/cputlb.c|page_collection_unlock(pages);|brov_pages_unlock(cpu->uc, pages); brov_code_store_note(cpu, ram_addr, size);
+replace-all|qemu/accel/tcg/cputlb.c|page_collection_unlock(pages);|brov_pages_unlock(cpu->uc, pages); brov_code_store_note(cpu, ram_addr, (uintptr_t)mem_vaddr + tlbe->addend, size);
 replace-all|qemu/accel/tcg/translate-all.c|            mmap_lock();|            brov_tb_lock(uc);
 replace-all|qemu/accel/tcg/translate-all.c|            mmap_unlock();|            brov_tb_unlock(uc);
 insert-in-body|qemu/accel/tcg/translate-all.c|void tb_flush(CPUState *cpu)|    if (brov_tb_flush_deferred(cpu->uc)) { return; }
@@ -688,7 +687,7 @@ insert-after|qemu/accel/tcg/cputlb.c|CPUTLBEntry tmptlb, *tlb = &env_tlb(env)->f
 insert-after|qemu/accel/tcg/cputlb.c|tmpio = *io; *io = *vio; *vio = tmpio;|            brov_tlb_unlock(env_cpu(env));
 replace-all|qemu/accel/tcg/cputlb.c|        tlb_flush_one_mmuidx_locked(env, mmu_idx, now);|        brov_tlb_lock(cpu); tlb_flush_one_mmuidx_locked(env, mmu_idx, now); brov_tlb_unlock(cpu);
 replace-all|qemu/accel/tcg/cputlb.c|            tlb_flush_page_locked(env, mmu_idx, addr);|            brov_tlb_lock(cpu); tlb_flush_page_locked(env, mmu_idx, addr); brov_tlb_unlock(cpu);
-replace-all|qemu/accel/tcg/cputlb.c|        tlb_set_dirty(cpu, mem_vaddr);|        brov_tlb_set_dirty_checked(cpu, mem_vaddr, iotlbentry);
+replace-all|qemu/accel/tcg/cputlb.c|        tlb_set_dirty(cpu, mem_vaddr);|        brov_tlb_set_dirty_checked(cpu, mem_vaddr, iotlbentry, tlbe);
 replace-all|qemu/accel/tcg/cputlb.c|            store_memop(haddr, val, op);|            store_memop(haddr, val, op); brov_code_store_done(env_cpu(env));
 replace-all|qemu/accel/tcg/cputlb.c|store_memop(haddr, val, op ^ MO_BSWAP);|store_memop(haddr, val, op ^ MO_BSWAP); brov_code_store_done(env_cpu(env));
 replace-all|qemu/accel/tcg/cputlb.c|#define ATOMIC_MMU_CLEANUP|#define ATOMIC_MMU_CLEANUP brov_code_store_done(env_cpu(env))
@@ -747,3 +746,41 @@ insert-before|uc.c|// Flush all translation buffers or we leak memory allocated 
 insert-in-body|uc.c|static void clear_deleted_hooks(uc_engine *uc)|    brov_tb_lock(uc);
 insert-after|uc.c|list_clear(&uc->hooks_to_del);|    brov_tb_unlock(uc);
 replace-all|uc.c|            if (list_remove(&uc->hook[i], (void *)hook)) {|            if (brov_list_retire(uc, &uc->hook[i], (void *)hook)) {
+# Map changes on another processor's thread (brovan_processor.inc.h). A change bumps the map version and flushes only
+# the caller's own processor; the commit switches only the caller's own processor. Every other processor syncs on its
+# own thread at run entry, at a fill (before the TLB lock) and in the slow path's hit checks, because the fill installs
+# an entry for an unmapped page that a later map from another thread leaves in place. Readers outside a run translate
+# through the view. Memory snapshots are refused with several processors.
+insert-before|qemu/softmmu/memory.c|MEMORY_LISTENER_CALL_GLOBAL(mr->uc, commit, Forward);|        brov_map_bump(mr->uc);
+insert-before|qemu/exec.c|d = address_space_to_dispatch(cpuas->as);|    if (!brov_commit_reaches(cpuas->cpu, cpuas->memory_dispatch)) { return; }
+insert-after|qemu/exec.c|tlb_flush(cpuas->cpu);|    brov_map_seen(cpuas->cpu);
+insert-after|qemu/softmmu/cpus.c|brov_run_begin(cpu);|    brov_map_sync(cpu, false);
+insert-in-body|qemu/accel/tcg/cputlb.c|void tlb_set_page_with_attrs(CPUState *cpu, target_ulong vaddr,|    brov_map_sync(cpu, false);
+replace-all|qemu/accel/tcg/cputlb.c|if (!tlb_hit(env->uc, tlb_addr, addr)) {|if (brov_tlb_misses(env, tlb_addr, addr)) {
+replace-all|qemu/accel/tcg/cputlb.c|if (tlb_entry_is_empty(entry)) {|if (brov_tlb_entry_gone(env, entry)) {
+replace-all|qemu/accel/tcg/cputlb.c|if (unlikely(tlb_addr & TLB_DISCARD_WRITE)) {|if (unlikely(tlb_addr & TLB_DISCARD_WRITE) && brov_store_discards(mr, &tlb_addr)) {
+insert-after|qemu/accel/tcg/cputlb.c|mr = uc->memory_mapping(uc, paddr);|    brov_tlb_agree(env, mr, addr, size, access_type, mmu_idx, retaddr, &index, &entry, &tlb_addr);
+insert-before|qemu/accel/tcg/cputlb.c|if (!env_cpu(env)->brov_run.size_recur_mem) { // disabling write callback if in recursive call|    brov_tlb_agree(env, mr, addr, size, MMU_DATA_STORE, mmu_idx, retaddr, &index, &entry, &tlb_addr);
+insert-before|qemu/accel/tcg/cputlb.c|if (unlikely(!tlb_hit(uc, entry->addr_code, addr))) {|    if (brov_map_sync(env_cpu(env), false)) { index = tlb_index(env, mmu_idx, addr); entry = tlb_entry(env, mmu_idx, addr); }
+insert-in-body|uc.c|uc_err uc_context_save(uc_engine *uc, uc_context *context)|    if ((uc->context_content & UC_CTL_CONTEXT_MEMORY) != 0 && brov_engine_shared(uc)) { return UC_ERR_ARG; }
+insert-in-body|uc.c|uc_err uc_context_restore(uc_engine *uc, uc_context *context)|    if (brov_engine_shared(uc) && (uc->context_content & UC_CTL_CONTEXT_MEMORY) != 0) { return UC_ERR_ARG; }
+insert-after|qemu/include/exec/memory-internal.h|AddressSpaceDispatch *brov_dispatch_copy(const AddressSpaceDispatch *d, FlatView *fv);|MemoryRegionSection *brov_dispatch_section(AddressSpaceDispatch *d, hwaddr addr);
+insert-after|qemu/x86_64.h|#define brov_dispatch_copy brov_dispatch_copy_x86_64|#define brov_dispatch_section brov_dispatch_section_x86_64
+insert-after|qemu/x86_64.h|#define brov_dispatch_section brov_dispatch_section_x86_64|#define brov_view_ram_addr brov_view_ram_addr_x86_64
+insert-after|qemu/x86_64.h|#define brov_view_ram_addr brov_view_ram_addr_x86_64|#define brov_map_sync brov_map_sync_x86_64
+insert-after|qemu/aarch64.h|#define brov_dispatch_copy brov_dispatch_copy_aarch64|#define brov_dispatch_section brov_dispatch_section_aarch64
+insert-after|qemu/aarch64.h|#define brov_dispatch_section brov_dispatch_section_aarch64|#define brov_view_ram_addr brov_view_ram_addr_aarch64
+insert-after|qemu/aarch64.h|#define brov_view_ram_addr brov_view_ram_addr_aarch64|#define brov_map_sync brov_map_sync_aarch64
+# The exclusive step with several processors runs inside the binding's exclusive section (brovan_parallel.inc.h):
+# taken before the block is looked up, given after the block, at the landing and at run end.
+insert-before|qemu/accel/tcg/cpu-exec.c|tb = tb_find(cpu, last_tb, tb_exit, cflags);|            if (!brov_exclusive_take(cpu, cflags, &last_tb)) { continue; }
+insert-after|qemu/accel/tcg/cpu-exec.c|cpu_loop_exec_tb(cpu, tb, &last_tb, &tb_exit);|            brov_exclusive_give(cpu);
+insert-after|qemu/accel/tcg/cpu-exec.c|brov_tb_landing(cpu);|        brov_exclusive_give(cpu); /* brov: the block exited early */
+insert-before|qemu/accel/tcg/cpu-exec.c|cc->cpu_exec_exit(cpu);|    brov_exclusive_give(cpu); /* brov: the run ends */
+
+# A mapping that becomes executable makes the other mappings of its host pages take slow stores (brov_alias_slow_now,
+# brovan_uc_api.inc.c). These are the two places that give a host page in the alias set an executable mapping: a map
+# with EXEC and a protect that gives EXEC. memory_map and memory_region_init_ram give engine memory, which the binding
+# never registers as an alias, and the protect MMIO branch is never translated.
+insert-after|qemu/softmmu/memory.c|memory_region_add_subregion(uc->system_memory, begin, ram); brov_window_view(uc, begin, size, ptr, perms);|    if ((perms & UC_PROT_EXEC) != 0) { brov_alias_slow_now(uc, (uintptr_t)ptr, size); }
+insert-after|uc.c|uc->brov_protect_batch = true; uc->readonly_mem(mr, (perms & UC_PROT_WRITE) == 0); uc->brov_protect_batch = false;|            if ((perms & UC_PROT_EXEC) != 0 && mr->ram_block) { brov_alias_slow_now(uc, (uintptr_t)mr->ram_block->host, int128_get64(mr->size)); }

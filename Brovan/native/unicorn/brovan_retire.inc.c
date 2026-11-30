@@ -45,7 +45,7 @@ static uint32_t brov_runs_take(struct uc_struct *uc, brov_run_seen *seen, bool o
     for (i = 0; i < count; i++) {
         uint64_t seq;
 
-        if (uc->brov_cpus[i] == self) {
+        if (uc->brov_cpus[i] == self || brov_run_out(uc->brov_cpus[i])) {
             continue;
         }
         seq = atomic_read(&uc->brov_cpus[i]->brov_run.run_seq);
@@ -64,7 +64,8 @@ static bool brov_runs_passed(struct uc_struct *uc, const brov_run_seen *seen, ui
 
     for (i = 0; i < n; i++) {
         if (seen[i].id < uc->brov_cpu_count &&
-            atomic_read(&uc->brov_cpus[seen[i].id]->brov_run.run_seq) == seen[i].seq) {
+            atomic_read(&uc->brov_cpus[seen[i].id]->brov_run.run_seq) == seen[i].seq &&
+            !brov_run_out(uc->brov_cpus[seen[i].id])) {
             return false;
         }
     }

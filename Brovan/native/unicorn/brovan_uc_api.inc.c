@@ -419,10 +419,8 @@ void brov_release_uc(struct uc_struct *uc)
     uc->brov_ram_starts = NULL;
     uc->brov_ram_starts_cap = 0;
 
-    free(uc->brov_aliases);
-    uc->brov_aliases = NULL;
-    uc->brov_alias_count = 0;
-    uc->brov_alias_cap = 0;
+    free(uc->brov_alias_set);
+    uc->brov_alias_set = NULL;
 }
 
 void brov_free_uc(void *p)
@@ -516,23 +514,6 @@ uc_err brov_set_parallel(uc_engine *uc, bool on)
         }
     }
     uc->brov_parallel = on;
-    return UC_ERR_OK;
-}
-
-UNICORN_EXPORT
-uc_err brov_parallel_stats(uc_engine *uc, uint64_t *counts, uint32_t count)
-{
-    uint32_t i, p;
-
-    if (!uc || !counts || count != BROV_ATOMIC_REASONS) {
-        return UC_ERR_ARG;
-    }
-    for (i = 0; i < count; i++) {
-        counts[i] = 0;
-        for (p = 0; p < uc->brov_cpu_count; p++) {
-            counts[i] += uc->brov_cpus[p]->brov_run.atomic_steps[i];
-        }
-    }
     return UC_ERR_OK;
 }
 
@@ -644,9 +625,15 @@ void brov_tb_check(bool held)
     }
 }
 
+/* A processor waiting for the exclusive section holds nothing a run holds (brovan_parallel.inc.h). */
+static bool brov_run_out(CPUState *cpu)
+{
+    return atomic_read(&cpu->brov_run.exclusive_waiting) != 0;
+}
+
 /* Inside a run, with other processors, a flush waits for the binding, which runs it with every processor held out of
  * its run (brov_flush_run). Outside every run it runs at once, because the caller holds them out, which
- * BROVAN_LOCK_ORDER=1 checks. */
+ * BROVAN_LOCK_ORDER=1 checks. A processor waiting for the exclusive section counts as out. */
 bool brov_tb_flush_deferred(struct uc_struct *uc)
 {
     uint32_t i;
@@ -657,7 +644,7 @@ bool brov_tb_flush_deferred(struct uc_struct *uc)
     if (brov_running.uc != uc) {
         if (brov_lock_checks_on() && atomic_read(&uc->brov_flush_pending) == 0) {
             for (i = 0; i < uc->brov_cpu_count; i++) {
-                if (atomic_read(&uc->brov_cpus[i]->brov_run.run_gen) != 0) {
+                if (atomic_read(&uc->brov_cpus[i]->brov_run.run_gen) != 0 && !brov_run_out(uc->brov_cpus[i])) {
                     fprintf(stderr, "[brov-lock] block flush outside a run while processor %u runs\n", i);
                     abort();
                 }
@@ -774,6 +761,7 @@ void brov_run_begin(CPUState *cpu)
     uint64_t stop;
 
     if (atomic_read(&cpu->uc->brov_flush_pending) != 0) {
+        brov_proc_count(cpu, BROV_SMP_PENDING_EXITS);
         brov_stop_cpu(cpu);
     }
     if (gen == 0) {
@@ -792,6 +780,43 @@ static CPUState *brov_processor(uc_engine *uc, uint32_t id)
     return id < uc->brov_cpu_count ? uc->brov_cpus[id] : NULL;
 }
 
+/* One processor's counts (BROV_PROC_COUNTS, in their enum order). UC_ERR_ARG for an id that names no processor. */
+UNICORN_EXPORT
+uc_err brov_processor_counts(uc_engine *uc, uint32_t id, uint64_t *counts, uint32_t count)
+{
+    CPUState *cpu;
+    uint32_t i;
+
+    if (!uc || !counts || count != BROV_PROC_COUNTS) {
+        return UC_ERR_ARG;
+    }
+    cpu = brov_processor(uc, id);
+    if (!cpu) {
+        return UC_ERR_ARG;
+    }
+    for (i = 0; i < count; i++) {
+        counts[i] = cpu->brov_run.counts[i];
+    }
+    return UC_ERR_OK;
+}
+
+/* The section the exclusive step runs in with more than one processor (brovan_parallel.inc.h). Set before the second
+ * processor, which brov_processor_create refuses until it is set. */
+UNICORN_EXPORT
+uc_err brov_set_exclusive(uc_engine *uc, brov_exclusive_take_fn take, brov_exclusive_give_fn give, void *user)
+{
+    if (!uc || !take || !give) {
+        return UC_ERR_ARG;
+    }
+    if (uc->brov_cpu_count > 1) {
+        return UC_ERR_RESOURCE;
+    }
+    uc->brov_excl_take = take;
+    uc->brov_excl_give = give;
+    uc->brov_excl_user = user;
+    return UC_ERR_OK;
+}
+
 UNICORN_EXPORT
 uc_err brov_processor_create(uc_engine *uc, uint32_t limit, uint32_t block_entries, uint32_t *id)
 {
@@ -803,12 +828,21 @@ uc_err brov_processor_create(uc_engine *uc, uint32_t limit, uint32_t block_entri
     UC_INIT(uc);
     restore_jit_state(uc);
     if (!uc->brov_parallel || uc->arch != UC_ARCH_X86 || !uc->brov.create_cpu || !brov_budget_mode_wanted(uc) ||
-        uc->brov_cpu_count >= limit || uc->brov_cpu_count >= BROV_MAX_PROCESSORS) {
+        !uc->brov_excl_take || uc->brov_cpu_count >= limit || uc->brov_cpu_count >= BROV_MAX_PROCESSORS) {
         return UC_ERR_RESOURCE;
     }
     cpu = uc->brov.create_cpu(uc, block_entries);
     if (!cpu) {
         return UC_ERR_NOMEM;
+    }
+    /* Aliases added while the engine had one processor still take fast stores. */
+    if (uc->brov_cpu_count == 2) {
+        const brov_alias_set *set = uc->brov_alias_set;
+        uint32_t i;
+
+        for (i = 0; set && i < set->count; i++) {
+            brov_alias_slow_now(uc, set->ranges[i].host, set->ranges[i].size);
+        }
     }
     *id = cpu->brov_run.id;
     return UC_ERR_OK;
@@ -996,84 +1030,178 @@ uc_err brov_reg_write_batch(uc_engine *uc, uint32_t id, int const *regs, void *c
     return err;
 }
 
-static bool brov_alias_push(uc_engine *uc, uint64_t guest, uint64_t size, uintptr_t host)
+static size_t brov_alias_set_bytes(uint32_t count)
 {
-    if (uc->brov_alias_count == uc->brov_alias_cap) {
-        uint32_t cap = uc->brov_alias_cap ? uc->brov_alias_cap * 2 : 16;
-        brov_alias_range *grown = realloc(uc->brov_aliases, cap * sizeof(*grown));
-
-        if (!grown) {
-            return false;
-        }
-        uc->brov_aliases = grown;
-        uc->brov_alias_cap = cap;
-    }
-
-    uc->brov_aliases[uc->brov_alias_count].guest = guest;
-    uc->brov_aliases[uc->brov_alias_count].size = size;
-    uc->brov_aliases[uc->brov_alias_count].host = host;
-    uc->brov_alias_count++;
-    return true;
+    return offsetof(brov_alias_set, ranges) + (size_t)count * sizeof(brov_alias_range);
 }
 
+static void brov_free_alias_set(void *p, void *arg)
+{
+    (void)arg;
+    free(p);
+}
+
+static void brov_alias_publish(struct uc_struct *uc, brov_alias_set *set)
+{
+    brov_alias_set *old = uc->brov_alias_set;
+
+    atomic_rcu_set(&uc->brov_alias_set, set);
+    if (old) {
+        brov_retire(uc, brov_free_alias_set, old, NULL, brov_alias_set_bytes(old->count), false);
+    }
+}
+
+static void brov_alias_put(brov_alias_set *set, uint64_t guest, uint64_t size, uintptr_t host)
+{
+    set->ranges[set->count].guest = guest;
+    set->ranges[set->count].size = size;
+    set->ranges[set->count].host = host;
+    set->count++;
+}
+
+/* The caller serializes the changes. */
 UNICORN_EXPORT
 uc_err brov_mem_alias_add(uc_engine *uc, uint64_t address, uint64_t size, void *host)
 {
-    uint32_t i;
+    const brov_alias_set *old;
+    brov_alias_set *set;
+    uint32_t count, i;
 
     if (!uc || !host || size == 0 || address + size < address) {
         return UC_ERR_ARG;
     }
 
-    for (i = 0; i < uc->brov_alias_count; i++) {
-        const brov_alias_range *alias = &uc->brov_aliases[i];
+    old = uc->brov_alias_set;
+    count = old ? old->count : 0;
+    for (i = 0; i < count; i++) {
+        const brov_alias_range *alias = &old->ranges[i];
 
         if (alias->guest == address && alias->size == size && alias->host == (uintptr_t)host) {
             return UC_ERR_OK;
         }
     }
 
-    return brov_alias_push(uc, address, size, (uintptr_t)host) ? UC_ERR_OK : UC_ERR_NOMEM;
+    set = malloc(brov_alias_set_bytes(count + 1));
+    if (!set) {
+        return UC_ERR_NOMEM;
+    }
+    set->count = count;
+    if (count != 0) {
+        memcpy(set->ranges, old->ranges, (size_t)count * sizeof(brov_alias_range));
+    }
+    brov_alias_put(set, address, size, (uintptr_t)host);
+    brov_alias_publish(uc, set);
+    brov_alias_slow_now(uc, (uintptr_t)host, size);
+    return UC_ERR_OK;
 }
 
+/* The caller serializes the changes. */
 UNICORN_EXPORT
 uc_err brov_mem_alias_remove(uc_engine *uc, uint64_t address, uint64_t size)
 {
     uint64_t end = address + size;
-    uint32_t i = 0;
+    const brov_alias_set *old;
+    brov_alias_set *set;
+    bool changed = false;
+    uint32_t i;
 
     if (!uc || size == 0 || end < address) {
         return UC_ERR_ARG;
     }
+    old = uc->brov_alias_set;
+    if (!old) {
+        return UC_ERR_OK;
+    }
 
-    while (i < uc->brov_alias_count) {
-        brov_alias_range *alias = &uc->brov_aliases[i];
+    /* Mappings do not overlap, so one removal splits at most one range. */
+    set = malloc(brov_alias_set_bytes(old->count + 1));
+    if (!set) {
+        return UC_ERR_NOMEM;
+    }
+    set->count = 0;
+    for (i = 0; i < old->count; i++) {
+        const brov_alias_range *alias = &old->ranges[i];
         uint64_t alias_end = alias->guest + alias->size;
 
         if (alias_end <= address || alias->guest >= end) {
-            i++;
-        } else if (alias->guest < address && alias_end > end) {
-            uintptr_t tail_host = alias->host + (uintptr_t)(end - alias->guest);
-
-            alias->size = address - alias->guest;
-            if (!brov_alias_push(uc, end, alias_end - end, tail_host)) {
-                return UC_ERR_NOMEM;
-            }
-            i++;
-        } else if (alias->guest < address) {
-            alias->size = address - alias->guest;
-            i++;
-        } else if (alias_end > end) {
-            alias->host += (uintptr_t)(end - alias->guest);
-            alias->size = alias_end - end;
-            alias->guest = end;
-            i++;
-        } else {
-            uc->brov_aliases[i] = uc->brov_aliases[--uc->brov_alias_count];
+            brov_alias_put(set, alias->guest, alias->size, alias->host);
+            continue;
+        }
+        changed = true;
+        if (alias->guest < address) {
+            brov_alias_put(set, alias->guest, address - alias->guest, alias->host);
+        }
+        if (alias_end > end) {
+            brov_alias_put(set, end, alias_end - end, alias->host + (uintptr_t)(end - alias->guest));
         }
     }
 
+    if (changed) {
+        brov_alias_publish(uc, set);
+    } else {
+        free(set);
+    }
     return UC_ERR_OK;
+}
+
+/* True when a region of the guest range is executable. */
+static bool brov_guest_range_exec(struct uc_struct *uc, uint64_t guest, uint64_t size)
+{
+    uint64_t end = guest + size;
+
+    while (guest < end) {
+        MemoryRegion *mr = uc->memory_mapping(uc, guest);
+
+        if (mr && (mr->perms & UC_PROT_EXEC) != 0) {
+            return true;
+        }
+        guest = mr && mr->end > guest ? mr->end : (guest | 0xfffull) + 1;
+    }
+    return false;
+}
+
+/* With several processors a store into a page that a mapping executes takes the slow path, where the code store rule
+ * (brov_code_store_note) covers it, because a fast store can land while another processor translates the page through
+ * that mapping. Only an executable mapping is translated, so a page mapped twice without one keeps fast stores, in
+ * the TLB and in the direct window. */
+bool brov_alias_slow_stores(struct uc_struct *uc, uintptr_t host, uint64_t size)
+{
+    const brov_alias_set *set;
+    brov_alias_range part;
+    uint32_t next = 0;
+
+    if (!brov_engine_shared(uc)) {
+        return false;
+    }
+    set = atomic_rcu_read(&uc->brov_alias_set);
+    while (brov_alias_next(set, host, size, &next, &part)) {
+        if (brov_guest_range_exec(uc, part.guest, part.size)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* Called once host pages may have started to take slow stores: at an alias add, when a mapping of them becomes
+ * executable, and when the engine gets its second processor. Every processor's write entries and the direct window's
+ * write for every mapping of them go, so the next store through any of them reaches brov_alias_slow_stores. A promote
+ * either checks again after this and sees the new state, or comes before it and this makes it slow. */
+void brov_alias_slow_now(struct uc_struct *uc, uintptr_t host, uint64_t size)
+{
+    const brov_alias_set *set;
+    brov_alias_range part;
+    uint32_t next = 0;
+
+    if (!brov_alias_slow_stores(uc, host, size)) {
+        return;
+    }
+    set = atomic_rcu_read(&uc->brov_alias_set);
+    while (brov_alias_next(set, host, size, &next, &part)) {
+        if (uc->brov.reset_write) {
+            uc->brov.reset_write(uc, part.guest, part.size);
+        }
+        brov_window_drop_write(uc, part.guest, part.size, part.host);
+    }
 }
 
 /* brov_budget_mode is armed by the first uc_emu_start(). A cache load runs before that and asks here. */

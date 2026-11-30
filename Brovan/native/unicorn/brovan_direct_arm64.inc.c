@@ -2,6 +2,7 @@
  *
  *   [store wider than a byte]  and x2, addr, #0xfff; cmp x2, #(4096 - size); b.hi probe
  *   and x3, addr, #(W - 1); cmp x3, addr; b.ne probe
+ *   [parallel blocks] nop                      the patch point (brovan_direct_site_arm64.inc.h)
  *   one access with base x28 and offset x3     the site
  *   b done
  *   probe: the TLB access, whose slow path label returns to done
@@ -80,6 +81,9 @@ static void brov_direct_check(TCGContext *s, TCGReg addr_reg, unsigned size, boo
     tcg_out_cmp(s, 1, TCG_REG_X3, addr_reg, 0);
     p->outside = s->code_ptr;
     tcg_out_insn(s, 3202, B_C, TCG_COND_NE, 0);
+    if (s->uc->brov_parallel) {
+        tcg_out32(s, NOP);
+    }
     p->site = s->code_ptr;
     brov_window_note_site();
 }

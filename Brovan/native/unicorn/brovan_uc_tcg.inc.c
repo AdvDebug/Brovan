@@ -716,33 +716,40 @@ static int brov_save_impl(struct uc_struct *uc, void **blob_out, size_t *len_out
     return UC_ERR_OK;
 }
 
+/* uc->uc_invalidate_tb. A map change can come from a thread outside every run, where no processor's TLB is the
+ * caller's to read, so the range comes from the view. A range that no RAM backs wraps and is skipped. */
+static void brov_invalidate_range(struct uc_struct *uc, uint64_t start_addr, size_t len)
+{
+    tb_page_addr_t start = brov_view_ram_addr(uc, start_addr) & (target_ulong)(-1);
+    tb_page_addr_t end = (start + len) & (target_ulong)(-1);
+
+    if (start > end) {
+        return;
+    }
+    brov_tb_lock(uc);
+    tb_invalidate_phys_range(uc, start, end);
+    brov_tb_unlock(uc);
+}
+
 /* page_addr[] and hash hold ram-block offsets from the run that generated the
  * block. Nothing guarantees the guest lands in the same ram offsets this time,
  * and a block filed under a stale page would be missed by the invalidation that
- * self-modifying code relies on, so both are recomputed from the live mapping. */
+ * self-modifying code relies on, so both are recomputed from the live mapping. This runs outside every run, so it
+ * reads the view and no processor's TLB. */
 static bool brov_retarget_tb(struct uc_struct *uc, TranslationBlock *tb)
 {
-    CPUState *cpu = uc->cpu;
-    CPUArchState *env = (CPUArchState *)cpu->env_ptr;
     tb_page_addr_t phys_pc, phys_page2 = -1;
     target_ulong virt_page2;
     bool ok = false;
 
-    cpu->brov_run.nested_level++;
-    if (sigsetjmp(cpu->brov_run.jmp_bufs[cpu->brov_run.nested_level - 1], 0) != 0) {
-        cpu->brov_run.nested_level--;
-        return false;
-    }
-
-    phys_pc = get_page_addr_code(env, tb->pc);
+    phys_pc = brov_view_ram_addr(uc, tb->pc);
     if (phys_pc != (tb_page_addr_t)-1) {
         virt_page2 = (tb->pc + tb->size - 1) & TARGET_PAGE_MASK;
         if ((tb->pc & TARGET_PAGE_MASK) != virt_page2) {
-            phys_page2 = get_page_addr_code(env, virt_page2);
+            phys_page2 = brov_view_ram_addr(uc, virt_page2);
         }
         ok = phys_page2 != (tb_page_addr_t)-1 || (tb->pc & TARGET_PAGE_MASK) == virt_page2;
     }
-    cpu->brov_run.nested_level--;
 
     if (!ok) {
         return false;
@@ -1322,7 +1329,7 @@ static int32_t *brov_budget_ptr_impl(CPUState *cpu)
 
 static void brov_flush_cpu_impl(CPUState *cpu)
 {
-    tlb_flush(cpu);
+    brov_map_sync(cpu, true);
 }
 
 /* With a second processor, lookups run without the lock, and a resize frees the old buckets under them, so the table
@@ -1359,6 +1366,7 @@ static void brov_tb_pending_exit(CPUState *cpu)
     if (likely(atomic_read(&uc->brov_flush_pending) == 0) || brov_running.uc != uc) {
         return;
     }
+    brov_proc_count(cpu, BROV_SMP_PENDING_EXITS);
     brov_stop_cpu(cpu);
     brov_tb_release(uc);
     cpu->exception_index = EXCP_INTERRUPT;
@@ -1372,6 +1380,11 @@ static void brov_code_page_protect(struct uc_struct *uc, TranslationBlock *tb, u
     target_ulong page = n == 0 ? tb->pc : tb->pc + tb->size - 1;
 
     brov_tlb_reset_dirty_all(uc, page & TARGET_PAGE_MASK, TARGET_PAGE_SIZE);
+}
+
+static void brov_reset_write_impl(struct uc_struct *uc, uint64_t guest, uint64_t size)
+{
+    brov_tlb_reset_dirty_all(uc, (target_ulong)guest, (target_ulong)size);
 }
 
 /* With one processor no other thread changes the block table during a run. A memory hook reaches this lookup on every
@@ -1527,6 +1540,7 @@ static void brov_install(struct uc_struct *uc)
     uc->brov.create_cpu = brov_create_cpu_impl;
     uc->brov.release_cpu = brov_release_cpu_impl;
     uc->brov.flush_cpu = brov_flush_cpu_impl;
+    uc->brov.reset_write = brov_reset_write_impl;
 
     /* Starts on so that the first uc_emu_start() does not have to flush the
      * blocks a restored cache just installed. */

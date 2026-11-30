@@ -1,27 +1,54 @@
 /* Included into qemu/include/exec/exec-all.h after brovan_parallel.inc.h.
  *
- * Per-target helpers for the processors of one engine (uc->brov_cpus). A map, protect or flush change flushes
- * every processor from the thread that makes it. That is safe while one host thread runs the processors.
+ * Per-target helpers for the processors of one engine (uc->brov_cpus).
+ *
+ * A map change bumps uc->brov_map_version and flushes only the caller's own processor. Every other processor
+ * switches its dispatch and flushes its own TLB on its own thread when it sees the version move (brov_map_sync, in
+ * brovan_dispatch.inc.c): at run entry, at a TLB fill, on the slow path and on the code fetch path. With one
+ * processor nothing runs elsewhere, so the change flushes it from here, and it never sees the version move later.
  */
 #ifndef BROVAN_PROCESSOR_H
 #define BROVAN_PROCESSOR_H
 
-static inline void brov_tlb_flush_all(struct uc_struct *uc)
-{
-    uint32_t i;
+tb_page_addr_t brov_view_ram_addr(struct uc_struct *uc, hwaddr addr);
 
-    for (i = 0; i < uc->brov_cpu_count; i++) {
-        tlb_flush(uc->brov_cpus[i]);
+/* After the change is published. */
+static inline void brov_map_bump(struct uc_struct *uc)
+{
+    smp_wmb();
+    atomic_inc(&uc->brov_map_version);
+}
+
+static inline void brov_map_changed(struct uc_struct *uc)
+{
+    CPUState *own;
+
+    brov_map_bump(uc);
+    own = brov_engine_shared(uc) ? brov_cpu_in_run(uc) : uc->cpu;
+    if (own) {
+        brov_map_sync(own, true);
     }
 }
 
-static inline void brov_tlb_flush_page_all(struct uc_struct *uc, target_ulong addr)
+/* Every caller commits the change after this, and the commit bumps the version. */
+static inline void brov_map_changed_page(struct uc_struct *uc, target_ulong addr)
 {
-    uint32_t i;
+    CPUState *own = brov_engine_shared(uc) ? brov_cpu_in_run(uc) : uc->cpu;
 
-    for (i = 0; i < uc->brov_cpu_count; i++) {
-        tlb_flush_page(uc->brov_cpus[i], addr);
+    if (own) {
+        tlb_flush_page(own, addr);
     }
+}
+
+/* tcg_commit switches a processor only on its own thread, or before it first runs. */
+static inline bool brov_commit_reaches(CPUState *cpu, const void *dispatch)
+{
+    return !brov_engine_shared(cpu->uc) || !dispatch || cpu == brov_cpu_in_run(cpu->uc);
+}
+
+static inline void brov_map_seen(CPUState *cpu)
+{
+    cpu->brov_run.map_seen = atomic_rcu_read(&cpu->uc->brov_map_version);
 }
 
 /* Held by the owner while it fills, swaps, promotes or flushes its TLB, and by another processor's reset of its write

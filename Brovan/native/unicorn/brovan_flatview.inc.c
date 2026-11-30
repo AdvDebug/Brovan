@@ -246,7 +246,7 @@ static bool brov_flatview_add(MemoryRegion *mr)
 
     /* memory_region_add_subregion is public API, so do not rely on the caller: the
      * commit listener skipped here is what normally flushes the TLB. */
-    brov_tlb_flush_all(uc);
+    brov_map_changed(uc);
 
     uc->memory_region_update_pending = false;
     return true;
@@ -293,9 +293,7 @@ static bool brov_set_readonly_in_place(MemoryRegion *mr, bool readonly)
     FlatView *fv;
     MemoryRegionSection *section;
     AddrRange r;
-    hwaddr xlat, plen;
     unsigned pos;
-    int prot = 0;
     static int disabled = -1;
 
     if (disabled < 0) {
@@ -306,13 +304,12 @@ static bool brov_set_readonly_in_place(MemoryRegion *mr, bool readonly)
     }
 
     uc = mr->uc;
-    if (!uc->cpu || !uc->cpu->cpu_ases || (mr->addr & uc->target_page_align) != 0 ||
-        (int128_getlo(mr->size) & uc->target_page_align) != 0) {
+    if ((mr->addr & uc->target_page_align) != 0 || (int128_getlo(mr->size) & uc->target_page_align) != 0) {
         return false;
     }
 
     fv = brov_system_view(mr);
-    if (!fv) {
+    if (!fv || !fv->dispatch) {
         return false;
     }
 
@@ -323,9 +320,7 @@ static bool brov_set_readonly_in_place(MemoryRegion *mr, bool readonly)
         return false;
     }
 
-    plen = uc->target_page_size;
-    section = address_space_translate_for_iotlb(uc->cpu, 0, mr->addr, &xlat, &plen,
-                                                MEMTXATTRS_UNSPECIFIED, &prot);
+    section = brov_dispatch_section(fv->dispatch, mr->addr);
     if (section->mr != mr || section->offset_within_address_space != mr->addr ||
         section->offset_within_region != 0 || !int128_eq(section->size, mr->size)) {
         return false;
@@ -336,7 +331,7 @@ static bool brov_set_readonly_in_place(MemoryRegion *mr, bool readonly)
     section->readonly = readonly;
 
     if (!uc->brov_protect_batch) {
-        brov_tlb_flush_all(uc);
+        brov_map_changed(uc);
     }
     return true;
 }

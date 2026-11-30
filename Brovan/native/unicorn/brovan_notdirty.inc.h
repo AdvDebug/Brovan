@@ -33,7 +33,8 @@ static inline MemoryRegion *brov_notdirty_region(CPUState *cpu, vaddr mem_vaddr,
         return NULL;
     }
     /* notdirty_write() invalidates only in an executable region, so stores there keep the slow path. */
-    if (!mr->ram_block || (mr->perms & UC_PROT_EXEC) != 0) {
+    if (!mr->ram_block || (mr->perms & UC_PROT_EXEC) != 0 ||
+        brov_alias_slow_stores(cpu->uc, (uintptr_t)mem_vaddr + tlbe->addend, 1)) {
         return NULL;
     }
     return brov_mem_hook_needs_slow_path(cpu->uc, pa) ? NULL : mr;
@@ -179,18 +180,24 @@ static inline bool brov_tb_fetch_passed(CPUState *cpu, target_ulong addr, unsign
 }
 
 /* notdirty_write invalidates before the store lands, so another processor can translate the old bytes in between and
- * keep a block that no later store invalidates. With several processors notdirty_write notes the range, and the
- * caller invalidates it again after its store (brov_code_store_done). The lock is taken first and the page checked
- * under it, so a translation in progress links before the second invalidation and one that starts after it reads
- * the new bytes. */
-static inline void brov_code_store_note(CPUState *cpu, ram_addr_t ram_addr, unsigned size)
+ * keep a block that no later store invalidates. With several processors the store is noted, and the caller invalidates
+ * again after its store (brov_code_store_done): its own page when that is executable (ram_addr), and every mapping of
+ * the host page when another one is (brov_alias_store passes RAM_ADDR_INVALID). The lock is taken first and the page
+ * checked under it, so a translation in progress links before the second invalidation and one that starts after it
+ * reads the new bytes. */
+static inline void brov_code_store_note(CPUState *cpu, ram_addr_t ram_addr, uintptr_t host, unsigned size)
 {
     if (brov_engine_shared(cpu->uc)) {
-        cpu->brov_run.code_store_ram = ram_addr;
+        if (!cpu->brov_run.code_store || ram_addr != RAM_ADDR_INVALID) {
+            cpu->brov_run.code_store_ram = ram_addr;
+        }
+        cpu->brov_run.code_store_host = host;
         cpu->brov_run.code_store_size = size;
         cpu->brov_run.code_store = true;
     }
 }
+
+static uint32_t brov_alias_invalidate_after(struct uc_struct *uc, uintptr_t host, unsigned size);
 
 static inline void brov_code_store_done(CPUState *cpu)
 {
@@ -205,19 +212,27 @@ static inline void brov_code_store_done(CPUState *cpu)
     cpu->brov_run.code_store = false;
     ram_addr = cpu->brov_run.code_store_ram;
     size = cpu->brov_run.code_store_size;
-    pages = page_collection_lock(uc, ram_addr, ram_addr + size);
-    tb_invalidate_phys_page_fast(uc, pages, ram_addr, size, 0);
-    brov_pages_unlock(uc, pages);
+    if (ram_addr != RAM_ADDR_INVALID) {
+        pages = page_collection_lock(uc, ram_addr, ram_addr + size);
+        tb_invalidate_phys_page_fast(uc, pages, ram_addr, size, 0);
+        brov_pages_unlock(uc, pages);
+    }
+    if (brov_alias_invalidate_after(uc, cpu->brov_run.code_store_host, size) != 0) {
+        brov_proc_count(cpu, BROV_SMP_CODE_ALIAS_STORES);
+    }
 }
 
-/* A page that gets its first block resets every processor's write entries for it under each TLB's lock
- * (brov_code_page_protect), so a promote checks the page under the same lock. */
-static inline void brov_tlb_set_dirty_checked(CPUState *cpu, vaddr mem_vaddr, CPUIOTLBEntry *iotlbentry)
+/* A page that gets its first block, and a page that starts to take slow stores, resets every processor's write entries
+ * for it under each TLB's lock (brov_code_page_protect, brov_alias_slow_now), so a promote checks the page under the
+ * same lock. */
+static inline void brov_tlb_set_dirty_checked(CPUState *cpu, vaddr mem_vaddr, CPUIOTLBEntry *iotlbentry,
+                                              CPUTLBEntry *tlbe)
 {
     struct uc_struct *uc = cpu->uc;
 
     brov_tlb_lock(cpu);
-    if (!uc->brov.page_has_tbs || !uc->brov.page_has_tbs(uc, mem_vaddr + iotlbentry->addr)) {
+    if ((!uc->brov.page_has_tbs || !uc->brov.page_has_tbs(uc, mem_vaddr + iotlbentry->addr)) &&
+        !brov_alias_slow_stores(uc, (uintptr_t)mem_vaddr + tlbe->addend, 1)) {
         tlb_set_dirty(cpu, mem_vaddr);
     }
     brov_tlb_unlock(cpu);
@@ -231,24 +246,32 @@ static inline void brov_tlb_set_dirty_checked(CPUState *cpu, vaddr mem_vaddr, CP
 /* Paging is off, so the guest address is the TLB virtual address. */
 static inline void brov_alias_protect_code(struct uc_struct *uc, ram_addr_t ram_addr)
 {
+    const brov_alias_set *set = atomic_rcu_read(&uc->brov_alias_set);
+    brov_alias_range part;
+    uint32_t next = 0;
     uintptr_t host;
-    uint32_t i;
 
-    if (uc->brov_alias_count == 0) {
+    if (!set || set->count == 0) {
         return;
     }
 
     host = (uintptr_t)qemu_map_ram_ptr(uc, NULL, ram_addr & TARGET_PAGE_MASK);
-    for (i = 0; i < uc->brov_alias_count; i++) {
-        const brov_alias_range *alias = &uc->brov_aliases[i];
-
-        if (host - alias->host < alias->size) {
-            uint64_t guest = alias->guest + (host - alias->host);
-
-            brov_tlb_reset_dirty_all(uc, guest, TARGET_PAGE_SIZE);
-            brov_window_narrow(uc, guest, (void *)host);
-        }
+    while (brov_alias_next(set, host, TARGET_PAGE_SIZE, &next, &part)) {
+        brov_tlb_reset_dirty_all(uc, part.guest, TARGET_PAGE_SIZE);
+        brov_window_narrow(uc, part.guest, (void *)part.host);
     }
+}
+
+/* The RAM address of one mapping's part of a host range, or RAM_ADDR_INVALID. */
+static inline ram_addr_t brov_alias_part_ram(struct uc_struct *uc, const brov_alias_range *part, MemoryRegion **mr_out)
+{
+    MemoryRegion *mr = uc->memory_mapping(uc, part->guest);
+
+    *mr_out = mr;
+    if (!mr || !mr->ram_block) {
+        return RAM_ADDR_INVALID;
+    }
+    return memory_region_get_ram_addr(mr) + (part->guest - mr->addr);
 }
 
 /* True while any mapping of the host page still holds blocks. */
@@ -256,39 +279,34 @@ static inline bool brov_alias_store(CPUState *cpu, vaddr mem_vaddr, unsigned siz
                                     uintptr_t retaddr, CPUTLBEntry *tlbe)
 {
     struct uc_struct *uc = cpu->uc;
+    const brov_alias_set *set = atomic_rcu_read(&uc->brov_alias_set);
     bool code_left = false;
+    brov_alias_range part;
+    uint32_t next = 0;
     uintptr_t host;
-    uint32_t i;
 
-    if (uc->brov_alias_count == 0) {
+    if (!set || set->count == 0) {
         return false;
     }
 
     host = (uintptr_t)mem_vaddr + tlbe->addend;
-    for (i = 0; i < uc->brov_alias_count; i++) {
-        const brov_alias_range *alias = &uc->brov_aliases[i];
+    while (brov_alias_next(set, host, size, &next, &part)) {
         struct page_collection *pages;
         MemoryRegion *mr;
-        ram_addr_t ram_addr;
-        uint64_t guest;
+        ram_addr_t ram_addr = brov_alias_part_ram(uc, &part, &mr);
 
-        if (host - alias->host >= alias->size) {
+        if (ram_addr == RAM_ADDR_INVALID) {
             continue;
         }
-
-        guest = alias->guest + (host - alias->host);
-        mr = uc->memory_mapping(uc, guest);
-        if (!mr || !mr->ram_block) {
-            continue;
+        if ((mr->perms & UC_PROT_EXEC) != 0) {
+            brov_code_store_note(cpu, RAM_ADDR_INVALID, host, size);
         }
-
-        ram_addr = memory_region_get_ram_addr(mr) + (guest - mr->addr);
         if (uc->brov.page_has_tbs && !uc->brov.page_has_tbs(uc, ram_addr)) {
             continue;
         }
 
-        pages = page_collection_lock(uc, ram_addr, ram_addr + size);
-        tb_invalidate_phys_page_fast(uc, pages, ram_addr, size, retaddr);
+        pages = page_collection_lock(uc, ram_addr, ram_addr + part.size);
+        tb_invalidate_phys_page_fast(uc, pages, ram_addr, part.size, retaddr);
         brov_pages_unlock(uc, pages);
 
         if (!uc->brov.page_has_tbs || uc->brov.page_has_tbs(uc, ram_addr)) {
@@ -300,6 +318,82 @@ static inline bool brov_alias_store(CPUState *cpu, vaddr mem_vaddr, unsigned siz
         brov_window_check_refused(cpu, mem_vaddr, tlbe);
     }
     return code_left;
+}
+
+/* The second invalidation of a store into a page mapped twice (brov_code_store_note), over every mapping. The number
+ * of mappings it reached. */
+static uint32_t brov_alias_invalidate_after(struct uc_struct *uc, uintptr_t host, unsigned size)
+{
+    const brov_alias_set *set = atomic_rcu_read(&uc->brov_alias_set);
+    brov_alias_range part;
+    uint32_t next = 0, reached = 0;
+
+    while (brov_alias_next(set, host, size, &next, &part)) {
+        struct page_collection *pages;
+        MemoryRegion *mr;
+        ram_addr_t ram_addr = brov_alias_part_ram(uc, &part, &mr);
+
+        if (ram_addr == RAM_ADDR_INVALID) {
+            continue;
+        }
+        pages = page_collection_lock(uc, ram_addr, ram_addr + part.size);
+        tb_invalidate_phys_page_fast(uc, pages, ram_addr, part.size, 0);
+        brov_pages_unlock(uc, pages);
+        reached++;
+    }
+    return reached;
+}
+
+static inline bool tlb_entry_is_empty(const CPUTLBEntry *te);
+static void tlb_fill(CPUState *cpu, target_ulong addr, int size, MMUAccessType access_type, int mmu_idx,
+                     uintptr_t retaddr);
+
+/* The slow path's hit checks. A processor that has not seen the latest map change syncs first, which empties its
+ * TLB, so the access misses and refills from the current dispatch. An entry that another thread's map change made
+ * stale, such as one filled for a page that was not mapped yet, still hits, so no fill would see the change. */
+static inline bool brov_tlb_misses(CPUArchState *env, target_ulong tlb_addr, target_ulong addr)
+{
+    return brov_map_sync(env_cpu(env), false) || !tlb_hit(env->uc, tlb_addr, addr);
+}
+
+static inline bool brov_tlb_entry_gone(CPUArchState *env, CPUTLBEntry *entry)
+{
+    return brov_map_sync(env_cpu(env), false) || tlb_entry_is_empty(entry);
+}
+
+/* The region is RAM but the entry sends the access to the I/O path, as an entry filled for a page that was not mapped
+ * yet does when another thread maps it: memory_mapping reads the view the commit published before it moved the map
+ * version. The processor syncs to the current view and refills. */
+static inline void brov_tlb_agree(CPUArchState *env, MemoryRegion *mr, target_ulong addr, int size,
+                                  MMUAccessType access_type, uintptr_t mmu_idx, uintptr_t retaddr, uintptr_t *index,
+                                  CPUTLBEntry **entry, target_ulong *tlb_addr)
+{
+    if (!mr || !mr->ram || (*tlb_addr & TLB_MMIO) == 0) {
+        return;
+    }
+    brov_map_sync(env_cpu(env), true);
+    tlb_fill(env_cpu(env), addr, size, access_type, mmu_idx, retaddr);
+    *index = tlb_index(env, mmu_idx, addr);
+    *entry = tlb_entry(env, mmu_idx, addr);
+    if (access_type == MMU_DATA_STORE) {
+        *tlb_addr = tlb_addr_write(*entry);
+    } else {
+        *tlb_addr = access_type == MMU_INST_FETCH ? (*entry)->addr_code : (*entry)->addr_read;
+    }
+    *tlb_addr &= ~TLB_INVALID_MASK;
+}
+
+/* A write that its entry would discard, to a region whose permissions allow it. The protection hooks already went by
+ * those permissions, so the entry is from before a protect that added write on another thread, which sets the
+ * permissions before it flips the section. The write goes on through the entry's host address, as a write to a page
+ * that may hold code. */
+static inline bool brov_store_discards(const MemoryRegion *mr, target_ulong *tlb_addr)
+{
+    if (mr && mr->ram && (mr->perms & UC_PROT_WRITE) != 0) {
+        *tlb_addr = (*tlb_addr & ~(target_ulong)TLB_DISCARD_WRITE) | TLB_NOTDIRTY;
+        return false;
+    }
+    return true;
 }
 
 #endif

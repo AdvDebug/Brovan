@@ -175,6 +175,8 @@ namespace Brovan.Core.Emulation
 
             this.mode = mode;
 
+            if (ProofProcessors > 1)
+                SetExclusiveSection();
             for (int i = 1; i < ProofProcessors; i++)
             {
                 UCErrors Created = brov_processor_create(_uc, (uint)Math.Min(ProofProcessors, MemoryBudget.UnicornProcessors),
@@ -202,6 +204,24 @@ namespace Brovan.Core.Emulation
             _stepStats = OpenStepStats();
             _uc = instance;
             OpenRetireState();
+        }
+
+        // The exclusive step with several processors runs inside this section. One worker runs every processor, so no
+        // other processor is inside while one steps, and the take answers at once.
+        private unsafe void SetExclusiveSection()
+        {
+            UCErrors Error = brov_set_exclusive(_uc, (IntPtr)(delegate* unmanaged[Cdecl]<IntPtr, uint, byte>)&TakeExclusive,
+                (IntPtr)(delegate* unmanaged[Cdecl]<IntPtr, uint, void>)&GiveExclusive, IntPtr.Zero);
+            if (Error != UCErrors.UC_ERR_OK)
+                Utils.LogError($"[Unicorn] The engine refused the exclusive section ({Error}), so it runs one processor.");
+        }
+
+        [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })]
+        private static byte TakeExclusive(IntPtr User, uint Id) => 1;
+
+        [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })]
+        private static void GiveExclusive(IntPtr User, uint Id)
+        {
         }
 
         private UnicornProcessor OpenProcessor(uint Id)
@@ -1887,8 +1907,11 @@ namespace Brovan.Core.Emulation
 
         private const string StepStatsVariable = "BROVAN_UNICORN_SMP_STATS";
         private static readonly bool StepStatsEnabled = Environment.GetEnvironmentVariable(StepStatsVariable) == "1";
+        // brov_processor_counts: the reasons an exclusive step ran, then the events with several processors.
         private const int StepReasons = 5;
+        private const int ProcessorCounts = 10;
         private const ulong StepReportInterval = 256;
+        private const long StepReportMs = 10000;
         private static int _stepReadRefused;
         private PeriodicStats? _stepStats;
         private long _stepsReported;
@@ -1896,28 +1919,72 @@ namespace Brovan.Core.Emulation
         private PeriodicStats? OpenStepStats() =>
             StepStatsEnabled ? new PeriodicStats(StepStatsVariable, "[Unicorn] Exclusive steps:", DescribeSteps) : null;
 
-        private unsafe bool TryReadSteps(ulong* Counts)
+        private int CountAliasedRegions()
         {
-            UCErrors Error = brov_parallel_stats(_uc, Counts, StepReasons);
+            int Aliased = 0;
+            lock (_mapsLock)
+            {
+                for (int i = 0; i < _regionCount; i++)
+                {
+                    if (_regionItems[i]!.Aliased)
+                        Aliased++;
+                }
+            }
+            return Aliased;
+        }
+
+        private unsafe bool TryReadCounts(uint Id, ulong* Counts)
+        {
+            UCErrors Error = brov_processor_counts(_uc, Id, Counts, ProcessorCounts);
             if (Error == UCErrors.UC_ERR_OK)
                 return true;
 
             if (Interlocked.Exchange(ref _stepReadRefused, 1) == 0)
-                Utils.LogError($"[Unicorn] The engine refused the exclusive step counts ({Error}). Its reasons and the binding's differ.");
+                Utils.LogError($"[Unicorn] The engine refused the counts of processor {Id} ({Error}). Its counts and the binding's differ.");
             return false;
+        }
+
+        private unsafe bool TryReadSteps(ulong* Steps)
+        {
+            ulong* Counts = stackalloc ulong[ProcessorCounts];
+            for (int i = 0; i < StepReasons; i++)
+                Steps[i] = 0;
+            foreach (GuestProcessor Processor in _pool.Snapshot)
+            {
+                if (!TryReadCounts(((UnicornProcessor)Processor).Id, Counts))
+                    return false;
+                for (int i = 0; i < StepReasons; i++)
+                    Steps[i] += Counts[i];
+            }
+            return true;
         }
 
         private unsafe void DescribeSteps(StringBuilder Text)
         {
-            ulong* Counts = stackalloc ulong[StepReasons];
-            if (!TryReadSteps(Counts))
+            ulong* Steps = stackalloc ulong[StepReasons];
+            ulong* Counts = stackalloc ulong[ProcessorCounts];
+            if (!TryReadSteps(Steps))
                 return;
 
-            Text.Append(" unaligned ").Append(Counts[0])
-                .Append(", page ").Append(Counts[1])
-                .Append(", hook ").Append(Counts[2])
-                .Append(", no 64-bit host atomics ").Append(Counts[3])
-                .Append(", no 128-bit host compare and swap ").Append(Counts[4]).Append('.');
+            Text.Append(" unaligned ").Append(Steps[0])
+                .Append(", page ").Append(Steps[1])
+                .Append(", hook ").Append(Steps[2])
+                .Append(", no 64-bit host atomics ").Append(Steps[3])
+                .Append(", no 128-bit host compare and swap ").Append(Steps[4]).Append(". Processors:");
+            foreach (GuestProcessor Processor in _pool.Snapshot)
+            {
+                uint Id = ((UnicornProcessor)Processor).Id;
+                if (!TryReadCounts(Id, Counts))
+                    return;
+
+                Text.Append(" processor ").Append(Id)
+                    .Append(": map syncs ").Append(Counts[5])
+                    .Append(", exclusive sections ").Append(Counts[6])
+                    .Append(" (refused ").Append(Counts[7])
+                    .Append("), pending-flush exits ").Append(Counts[8])
+                    .Append(", stores into pages another mapping executes ").Append(Counts[9]).Append(';');
+            }
+            Text.Append(" regions mapped twice ").Append(CountAliasedRegions()).Append('.');
         }
 
         internal void ReportStats()
@@ -1955,6 +2022,10 @@ namespace Brovan.Core.Emulation
             {
                 Interlocked.Exchange(ref _stepsReported, (long)Total);
                 _stepStats!.Report();
+            }
+            else
+            {
+                _stepStats!.ReportAfter(StepReportMs);
             }
         }
 

@@ -21,7 +21,10 @@
 #define BROV_WINDOW_PATCH_AFTER 8
 #define BROV_WINDOW_SITE_PROBES 8
 
+/* After the reserve, the fields and the host mappings of the reservation change only under the lock. The lock is a
+ * leaf: its holder takes no other lock, and the fault handler only tries it. */
 static struct {
+    int lock;
     uint8_t *base;
     uint32_t mapping_budget;
     uint32_t since_recount;
@@ -46,6 +49,25 @@ static struct {
     uint64_t faults;
     uint64_t patches;
 } g_brov_window;
+
+static void brov_window_lock(void)
+{
+    while (atomic_xchg(&g_brov_window.lock, 1) != 0) {
+        while (atomic_read(&g_brov_window.lock) != 0) {
+        }
+    }
+}
+
+static bool brov_window_trylock(void)
+{
+    return atomic_read(&g_brov_window.lock) == 0 && atomic_xchg(&g_brov_window.lock, 1) == 0;
+}
+
+static void brov_window_unlock(void)
+{
+    smp_mb();
+    atomic_set(&g_brov_window.lock, 0);
+}
 
 static uint32_t brov_window_read_count(const char *path, bool lines)
 {
@@ -125,7 +147,7 @@ static bool brov_window_reserve(uint32_t mapping_budget, uint32_t sites, uint32_
 
 static bool brov_window_open(void)
 {
-    return g_brov_window.base && !g_brov_window.closed;
+    return g_brov_window.base && !atomic_read(&g_brov_window.closed);
 }
 
 static bool brov_window_covers(uint64_t guest, uint64_t size)
@@ -143,7 +165,7 @@ static void brov_window_close(const char *why)
     if (g_brov_window.closed) {
         return;
     }
-    g_brov_window.closed = true;
+    atomic_set(&g_brov_window.closed, true);
     g_brov_window.close_reason = why;
     if (mmap(g_brov_window.base, (size_t)BROV_WINDOW_SIZE, PROT_NONE,
              MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE, -1, 0) == MAP_FAILED) {
@@ -297,16 +319,20 @@ static void brov_window_unmark_slot(uint32_t i)
     }
 }
 
-/* True when the page may be narrower than its region allows. */
-static bool brov_window_take(uint64_t guest)
+/* True when the page may be narrower than its region allows and the window may give it write. A page that starts to
+ * take slow stores after the promotion's check loses write under the lock (brov_alias_slow_now), so the check runs
+ * again under it. */
+static bool brov_window_take(struct uc_struct *uc, uint64_t guest, uintptr_t host)
 {
     int64_t slot = brov_window_find(guest);
 
+    if ((slot < 0 && !brov_window_lost(guest)) || brov_alias_slow_stores(uc, host, 1)) {
+        return false;
+    }
     if (slot >= 0) {
         brov_window_unmark_slot((uint32_t)slot);
-        return true;
     }
-    return brov_window_lost(guest);
+    return true;
 }
 
 /* A view, an unview or a protection run sets every page of the range, so none of it stays lost. */
@@ -348,17 +374,16 @@ static void brov_window_narrow_page(struct uc_struct *uc, uint64_t guest, int pr
  * narrows the pages whose host page already holds blocks through another mapping. */
 static void brov_window_narrow_alias_code(struct uc_struct *uc, uint64_t guest, uint64_t size, const void *host)
 {
+    const brov_alias_set *set = atomic_rcu_read(&uc->brov_alias_set);
     uintptr_t start = (uintptr_t)host;
-    uint32_t i;
+    brov_alias_range part;
+    uint32_t next = 0;
 
-    for (i = 0; i < uc->brov_alias_count && brov_window_open(); i++) {
-        const brov_alias_range *alias = &uc->brov_aliases[i];
-        uintptr_t lo = MAX(start, alias->host);
-        uintptr_t hi = MIN(start + size, alias->host + alias->size);
-        uint64_t other = alias->guest + (lo - alias->host);
-        uint64_t other_end = other + (hi - lo);
+    while (brov_window_open() && brov_alias_next(set, start, size, &next, &part)) {
+        uint64_t other = part.guest;
+        uint64_t other_end = part.guest + part.size;
 
-        if (lo >= hi || alias->guest - guest == alias->host - start) {
+        if (part.guest - guest == part.host - start) {
             continue;
         }
         while (other < other_end) {
@@ -368,7 +393,7 @@ static void brov_window_narrow_alias_code(struct uc_struct *uc, uint64_t guest, 
             if (mr && mr->ram_block && (mr->perms & UC_PROT_EXEC) != 0) {
                 for (; other < stop; other += BROV_WINDOW_PAGE) {
                     if (uc->brov.page_has_tbs(uc, mr->ram_block->offset + (other - mr->addr))) {
-                        brov_window_narrow_page(uc, guest + (alias->host + (other - alias->guest) - start), PROT_READ,
+                        brov_window_narrow_page(uc, guest + (part.host + (other - part.guest) - start), PROT_READ,
                                                 "alias code page");
                     }
                 }
@@ -383,35 +408,46 @@ void brov_window_view(struct uc_struct *uc, uint64_t guest, uint64_t size, void 
     int prot = brov_window_prot(perms);
     uint64_t offset;
 
-    if (((guest | size) & (BROV_WINDOW_PAGE - 1)) != 0 || !brov_window_backs(guest, size, host)) {
+    if (((guest | size) & (BROV_WINDOW_PAGE - 1)) != 0) {
+        return;
+    }
+    if ((prot & PROT_WRITE) != 0 && brov_alias_slow_stores(uc, (uintptr_t)host, size)) {
+        prot = PROT_READ;
+    }
+    brov_window_lock();
+    if (!brov_window_backs(guest, size, host)) {
+        brov_window_unlock();
         return;
     }
     offset = (uint64_t)((const uint8_t *)host - g_brov_backing.home);
     if (mmap(g_brov_window.base + guest, (size_t)size, prot, MAP_SHARED | MAP_FIXED, g_brov_backing.fd,
              (off_t)offset) == MAP_FAILED) {
         brov_window_close("view");
+        brov_window_unlock();
         return;
     }
     brov_window_forget_lost(guest, size);
     g_brov_window.views++;
     brov_window_count(2);
-    if ((prot & PROT_WRITE) != 0 && uc->brov_alias_count != 0 && uc->brov.page_has_tbs) {
+    if ((prot & PROT_WRITE) != 0 && uc->brov_alias_set && uc->brov.page_has_tbs) {
         brov_window_narrow_alias_code(uc, guest, size, host);
     }
+    brov_window_unlock();
 }
 
 void brov_window_unview(struct uc_struct *uc, uint64_t guest, uint64_t size, void *host)
 {
     (void)uc;
-    if (!brov_window_backs(guest, size, host)) {
-        return;
+    brov_window_lock();
+    if (brov_window_backs(guest, size, host)) {
+        if (mmap(g_brov_window.base + guest, (size_t)size, PROT_NONE,
+                 MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE, -1, 0) == MAP_FAILED) {
+            brov_window_close("unview");
+        } else {
+            brov_window_forget_lost(guest, size);
+        }
     }
-    if (mmap(g_brov_window.base + guest, (size_t)size, PROT_NONE,
-             MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE, -1, 0) == MAP_FAILED) {
-        brov_window_close("unview");
-        return;
-    }
-    brov_window_forget_lost(guest, size);
+    brov_window_unlock();
 }
 
 /* A writable region is not executable, so only other mappings of its host pages can hold blocks. */
@@ -419,42 +455,71 @@ void brov_window_protect(struct uc_struct *uc, uint64_t guest, uint64_t size, vo
 {
     int prot = brov_window_prot(perms);
 
-    if (!brov_window_backs(guest, size, host)) {
-        return;
+    if ((prot & PROT_WRITE) != 0 && brov_alias_slow_stores(uc, (uintptr_t)host, size)) {
+        prot = PROT_READ;
     }
-    brov_window_set(guest, size, prot, "protect");
-    brov_window_forget_lost(guest, size);
-    if ((prot & PROT_WRITE) != 0 && uc->brov_alias_count != 0 && uc->brov.page_has_tbs) {
-        brov_window_narrow_alias_code(uc, guest, size, host);
+    brov_window_lock();
+    if (brov_window_backs(guest, size, host)) {
+        brov_window_set(guest, size, prot, "protect");
+        brov_window_forget_lost(guest, size);
+        if ((prot & PROT_WRITE) != 0 && uc->brov_alias_set && uc->brov.page_has_tbs) {
+            brov_window_narrow_alias_code(uc, guest, size, host);
+        }
     }
+    brov_window_unlock();
 }
 
-/* guest is another mapping of a host page that now holds translated code. */
+/* guest is another mapping of a host page that now holds translated code. With several processors such a page has no
+ * write already (brov_alias_slow_stores). */
 void brov_window_narrow(struct uc_struct *uc, uint64_t guest, void *host)
 {
     MemoryRegion *mr;
 
+    if (brov_alias_slow_stores(uc, (uintptr_t)host, 1)) {
+        return;
+    }
     guest &= ~(BROV_WINDOW_PAGE - 1);
-    if (!brov_window_backs(guest, BROV_WINDOW_PAGE, host)) {
-        return;
+    brov_window_lock();
+    if (brov_window_backs(guest, BROV_WINDOW_PAGE, host)) {
+        mr = uc->memory_mapping(uc, guest);
+        if (mr) {
+            brov_window_narrow_page(uc, guest, brov_window_prot(mr->perms) & PROT_READ, "alias code page");
+        }
     }
-    mr = uc->memory_mapping(uc, guest);
-    if (!mr) {
-        return;
-    }
-    brov_window_narrow_page(uc, guest, brov_window_prot(mr->perms) & PROT_READ, "alias code page");
+    brov_window_unlock();
 }
 
-/* A store was promoted onto the TLB fast path, so the page holds no translated code. */
+/* One mapping's part of host pages that take slow stores (brov_alias_slow_now) loses write, region by region. A part
+ * that is not mapped yet gets the rule from its view. */
+void brov_window_drop_write(struct uc_struct *uc, uint64_t guest, uint64_t size, uintptr_t host)
+{
+    uint64_t start = guest, end = guest + size;
+
+    brov_window_lock();
+    while (guest < end && brov_window_open()) {
+        MemoryRegion *mr = uc->memory_mapping(uc, guest);
+        uint64_t stop = mr && mr->end > guest ? MIN((uint64_t)mr->end, end) : (guest | (BROV_WINDOW_PAGE - 1)) + 1;
+        uint8_t *at = (uint8_t *)host + (guest - start);
+
+        if (mr && mr->ram_block && mr->ram_block->host + (guest - mr->addr) == at &&
+            brov_window_backs(guest, stop - guest, at)) {
+            brov_window_set(guest, stop - guest, brov_window_prot(mr->perms) & PROT_READ, "alias");
+        }
+        guest = stop;
+    }
+    brov_window_unlock();
+}
+
+/* A store was promoted onto the TLB fast path. */
 void brov_window_widen(struct uc_struct *uc, uint64_t guest, void *host, uint32_t perms)
 {
-    (void)uc;
     guest &= ~(BROV_WINDOW_PAGE - 1);
-    if (!brov_window_backs(guest, BROV_WINDOW_PAGE, host) || !brov_window_take(guest)) {
-        return;
+    brov_window_lock();
+    if (brov_window_backs(guest, BROV_WINDOW_PAGE, host) && brov_window_take(uc, guest, (uintptr_t)host)) {
+        brov_window_set(guest, BROV_WINDOW_PAGE, brov_window_prot(perms), "widen");
+        g_brov_window.widened++;
     }
-    brov_window_set(guest, BROV_WINDOW_PAGE, brov_window_prot(perms), "widen");
-    g_brov_window.widened++;
+    brov_window_unlock();
 }
 
 static int brov_window_check_mode = -1;
@@ -473,13 +538,21 @@ void brov_window_check_store(struct uc_struct *uc, uint64_t guest, void *host, u
     static uint32_t reported;
     uint64_t page = guest & ~(BROV_WINDOW_PAGE - 1);
     const uint8_t *host_page = (const uint8_t *)host - (guest - page);
+    bool narrow;
 
-    if (!brov_window_backs(page, BROV_WINDOW_PAGE, host_page) || brov_mem_hook_signature(uc) != 0 ||
-        (brov_window_prot(perms) & PROT_WRITE) == 0 ||
-        brov_window_find(page) >= 0 || brov_window_lost(page) || reported >= 16) {
+    if (brov_mem_hook_signature(uc) != 0 || (brov_window_prot(perms) & PROT_WRITE) == 0) {
         return;
     }
-    reported++;
+    brov_window_lock();
+    narrow = !brov_window_backs(page, BROV_WINDOW_PAGE, host_page) || brov_window_find(page) >= 0 ||
+             brov_window_lost(page) || reported >= 16;
+    if (!narrow) {
+        reported++;
+    }
+    brov_window_unlock();
+    if (narrow) {
+        return;
+    }
     fprintf(stderr, "[brovan] direct window check: guest page 0x%llx is writable in the window, but its stores need "
                     "the slow path\n", (unsigned long long)page);
 }
@@ -515,14 +588,16 @@ bool brov_window_reserved(void)
 /* A flush gives the code buffer to new blocks, which must not inherit the fault counts of old sites. */
 void brov_window_forget_sites(void)
 {
+    brov_window_lock();
     if (g_brov_window.site_pc) {
         memset(g_brov_window.site_pc, 0, ((size_t)g_brov_window.site_mask + 1) * sizeof(uintptr_t));
     }
+    brov_window_unlock();
 }
 
 /* A site that keeps faulting branches to its probe for good, because an access outside the file or to MMIO always
  * faults. Sites that share a home slot would keep resetting each other's count, so a site looks at a few slots. */
-static void brov_window_count_site(uintptr_t pc)
+static void brov_window_count_site(uintptr_t pc, uintptr_t code_lo)
 {
     uint32_t home = brov_window_hash((uint64_t)(pc >> 2), g_brov_window.site_mask);
     uint32_t i = UINT32_MAX, empty = UINT32_MAX, fewest = home, k;
@@ -548,7 +623,7 @@ static void brov_window_count_site(uintptr_t pc)
         g_brov_window.site_hits[i] = 0;
     }
     if (++g_brov_window.site_hits[i] >= BROV_WINDOW_PATCH_AFTER) {
-        brov_direct_site_patch(pc);
+        brov_direct_site_patch(pc, code_lo);
         g_brov_window.site_pc[i] = 0;
         g_brov_window.patches++;
     }
@@ -579,7 +654,10 @@ static void brov_window_on_fault(int sig, siginfo_t *si, void *ctx)
         addr < g_brov_window.base + BROV_WINDOW_SIZE + BROV_WINDOW_GUARD &&
         brov_reservation(&code_base, &code_size, NULL) &&
         brov_direct_site_at(pc, (uintptr_t)code_base, (uintptr_t)(code_base + code_size))) {
-        brov_window_count_site(pc);
+        if (brov_window_trylock()) {
+            brov_window_count_site(pc, (uintptr_t)code_base);
+            brov_window_unlock();
+        }
         brov_direct_set_fault_pc(ctx, brov_direct_site_probe(pc));
         return;
     }
@@ -594,8 +672,7 @@ void brov_window_bind(struct uc_struct *uc)
         return;
     }
     uc->brov.set_window_base(brov_cpu(uc), (uint64_t)(uintptr_t)g_brov_window.base);
-    if (g_brov_window.closed && !g_brov_window.flushed_after_close) {
-        g_brov_window.flushed_after_close = true;
+    if (atomic_read(&g_brov_window.closed) && !atomic_xchg(&g_brov_window.flushed_after_close, true)) {
         uc->tb_flush(uc);
     }
 }
@@ -619,7 +696,9 @@ uc_err brov_window_attach(void)
             sigaction(SIGBUS, NULL, &brov_window_prev_bus) != 0 || sigaction(SIGSEGV, &sa, NULL) != 0 ||
             sigaction(SIGBUS, &sa, NULL) != 0) {
             pthread_mutex_unlock(&g_brov_backing.lock);
+            brov_window_lock();
             brov_window_close("fault handler");
+            brov_window_unlock();
             return UC_ERR_RESOURCE;
         }
         brov_window_handler_installed = true;
@@ -634,12 +713,14 @@ uc_err brov_window_stats(uint64_t *counts, const char **close_reason)
     if (!counts || !close_reason || !g_brov_window.base) {
         return UC_ERR_RESOURCE;
     }
+    brov_window_lock();
     counts[0] = g_brov_window.views;
     counts[1] = g_brov_window.narrowed;
     counts[2] = g_brov_window.widened;
     counts[3] = g_brov_window.faults;
     counts[4] = g_brov_window.patches;
     *close_reason = g_brov_window.close_reason;
+    brov_window_unlock();
     return UC_ERR_OK;
 }
 
@@ -739,6 +820,14 @@ void brov_window_widen(struct uc_struct *uc, uint64_t guest, void *host, uint32_
     (void)guest;
     (void)host;
     (void)perms;
+}
+
+void brov_window_drop_write(struct uc_struct *uc, uint64_t guest, uint64_t size, uintptr_t host)
+{
+    (void)uc;
+    (void)guest;
+    (void)size;
+    (void)host;
 }
 
 #endif

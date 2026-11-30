@@ -32,7 +32,12 @@ static uint8_t *brov_rep_store_host(CPUX86State *env, target_ulong addr, size_t 
     if (!tlb_hit(env->uc, tlb_addr, addr) || (tlb_addr & TLB_FLAGS_MASK) != TLB_NOTDIRTY) {
         return NULL;
     }
-    return probe_access(env, addr, (int)bytes, MMU_DATA_STORE, mmu_idx, ra);
+    host = probe_access(env, addr, (int)bytes, MMU_DATA_STORE, mmu_idx, ra);
+    /* A store that needs its second invalidation after it lands (brov_code_store_note) goes through store_helper. */
+    if (env_cpu(env)->brov_run.code_store) {
+        return NULL;
+    }
+    return host;
 }
 
 static void brov_rep_charge(CPUX86State *env, size_t bytes)
