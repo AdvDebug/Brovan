@@ -15,8 +15,11 @@ namespace Brovan.Core.Emulation
         internal const int SchedulerRank = 12;
         internal const int BackendMappingRank = 13;
 
+        // A backend's own map lock, taken inside the backend mapping lock.
+        internal const int BackendMapsRank = 14;
+
         // A lock of this rank takes no other ranked lock while held.
-        internal const int LeafRank = 14;
+        internal const int LeafRank = 15;
 
         internal static readonly bool OrderChecked = Environment.GetEnvironmentVariable("BROVAN_LOCK_ORDER") == "1";
 

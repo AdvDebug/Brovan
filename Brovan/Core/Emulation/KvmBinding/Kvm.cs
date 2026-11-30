@@ -746,6 +746,11 @@ namespace Brovan.Core.Emulation
             KickProcessor((VirtualProcessor)processor);
         }
 
+        // KVM can flush only inside KVM_RUN. Its run flushes on entry (FlushGuestTlbOnEntry) and never calls EnterGuest.
+        void IGuestEntryBackend.FlushTlb(GuestProcessor processor)
+        {
+        }
+
         // KVM flushes the guest TLB on a CR4.PGE change, not on an unchanged CR3 write. No page is global.
         private static void FlushGuestTlbOnEntry(ref LinuxKvmRun run)
         {
@@ -4590,11 +4595,7 @@ namespace Brovan.Core.Emulation
             if (!_mappedPages.TryGetValue(CurrentVp.GdtPageGpa, out GuestPage gdtPage) || gdtPage.HostPage == IntPtr.Zero)
                 return;
 
-            byte* descriptor = (byte*)gdtPage.HostPage + (KvmConstants.UserFsSelector32 >> 3) * 8;
-            descriptor[2] = (byte)segmentBase;
-            descriptor[3] = (byte)(segmentBase >> 8);
-            descriptor[4] = (byte)(segmentBase >> 16);
-            descriptor[7] = (byte)(segmentBase >> 24);
+            SegmentDescriptor.WriteBase(new Span<byte>((byte*)gdtPage.HostPage + (KvmConstants.UserFsSelector32 >> 3) * 8, 8), segmentBase);
         }
 
         private bool TryReadSpecialRegister(Registers register, out ulong value)

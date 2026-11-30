@@ -372,17 +372,16 @@ namespace Brovan.Core.Emulation.Guests
                     Instance._emulator.WriteRegister(Registers.UC_X86_REG_SS, GdtDataSelector);
                 }
             }
-            else if (GuestGdt != 0)
-            {
-                Instance._emulator.WriteMemory(GuestGdt + GdtFsIndex * 8, MakeSegmentDescriptor(Teb, 0xFFF, GdtDataAccess, 0x4), 8);
-                Instance._emulator.WriteRegister(Registers.UC_X86_REG_CS, GdtCodeSelector);
-                Instance._emulator.WriteRegister(Registers.UC_X86_REG_SS, GdtDataSelector);
-                Instance._emulator.WriteRegister(Registers.UC_X86_REG_DS, GdtDataSelector);
-                Instance._emulator.WriteRegister(Registers.UC_X86_REG_ES, GdtDataSelector);
-                Instance._emulator.WriteRegister(Registers.UC_X86_REG_FS, GdtFsSelector);
-            }
             else
             {
+                if (GuestGdt != 0)
+                {
+                    Instance._emulator.WriteRegister(Registers.UC_X86_REG_CS, GdtCodeSelector);
+                    Instance._emulator.WriteRegister(Registers.UC_X86_REG_SS, GdtDataSelector);
+                    Instance._emulator.WriteRegister(Registers.UC_X86_REG_DS, GdtDataSelector);
+                    Instance._emulator.WriteRegister(Registers.UC_X86_REG_ES, GdtDataSelector);
+                    Instance._emulator.WriteRegister(Registers.UC_X86_REG_FS, GdtFsSelector);
+                }
                 Instance._emulator.WriteRegister(Registers.UC_X86_REG_FS_BASE, Teb);
             }
         }
@@ -2744,18 +2743,6 @@ namespace Brovan.Core.Emulation.Guests
             }
         }
 
-        private static ulong MakeSegmentDescriptor(ulong Base, uint Limit, byte Access, byte Granularity)
-        {
-            ulong Descriptor = Limit & 0xFFFFUL;
-            Descriptor |= (Base & 0xFFFFUL) << 16;
-            Descriptor |= ((Base >> 16) & 0xFFUL) << 32;
-            Descriptor |= (ulong)Access << 40;
-            Descriptor |= ((ulong)(Limit >> 16) & 0xFUL) << 48;
-            Descriptor |= (ulong)(Granularity & 0xF) << 52;
-            Descriptor |= ((Base >> 24) & 0xFFUL) << 56;
-            return Descriptor;
-        }
-
         /// <summary>
         /// Fills the segment selectors a freshly created thread starts with.
         /// </summary>
@@ -2795,18 +2782,33 @@ namespace Brovan.Core.Emulation.Guests
             if (LongMode && Instance.Settings.BackendKind != EmulationBackendKind.Unicorn)
                 return;
 
-            ulong Gdt = Instance.MapUniqueAddress(GdtSize, MemoryProtection.ReadWrite);
+            byte CodeGranularity = LongMode ? GdtGranularityLongMode : GdtGranularityDefault;
+            int Processors = Math.Max(1, Instance._emulator.ProcessorLimit);
+            ulong Gdt = Instance.MapUniqueAddress(GdtSize * (ulong)Processors, MemoryProtection.ReadWrite);
             if (Gdt == 0)
                 return;
 
-            byte CodeGranularity = LongMode ? GdtGranularityLongMode : GdtGranularityDefault;
+            for (int i = 0; i < Processors; i++)
+            {
+                ulong Copy = Gdt + (ulong)i * GdtSize;
+                Instance._emulator.WriteMemory(Copy + GdtCodeIndex * 8, SegmentDescriptor.Make(0, 0xFFFFF, GdtCodeAccess, CodeGranularity), 8);
+                Instance._emulator.WriteMemory(Copy + GdtDataIndex * 8, SegmentDescriptor.Make(0, 0xFFFFF, GdtDataAccess, GdtGranularityDefault), 8);
+                Instance._emulator.WriteMemory(Copy + GdtFsIndex * 8, SegmentDescriptor.Make(0, 0xFFF, GdtDataAccess, 0x4), 8);
 
-            Instance._emulator.WriteMemoryByte(Gdt, 0, GdtSize);
-            Instance._emulator.WriteMemory(Gdt + GdtCodeIndex * 8, MakeSegmentDescriptor(0, 0xFFFFF, GdtCodeAccess, CodeGranularity), 8);
-            Instance._emulator.WriteMemory(Gdt + GdtDataIndex * 8, MakeSegmentDescriptor(0, 0xFFFFF, GdtDataAccess, GdtGranularityDefault), 8);
+                if (Instance._emulator.WriteGdtr(i, Copy, GdtSize - 1))
+                    continue;
 
-            if (!Instance._emulator.WriteGdtr(Gdt, GdtSize - 1))
-                return;
+                // The processors before this one already point into the copies, so only a refusal at the first one
+                // leaves the guest without a GDT.
+                if (i == 0)
+                {
+                    Instance.UnmapMemoryRegion(Gdt);
+                    return;
+                }
+
+                Utils.LogError($"[WindowsGuest] Processor {i} refused its GDT ({Instance._emulator.GetLastError()}).");
+                break;
+            }
 
             GuestGdt = Gdt;
         }

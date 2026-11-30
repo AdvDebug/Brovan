@@ -40,6 +40,9 @@ namespace Brovan.Core.Emulation
     {
         // Ends the processor's run in progress.
         void Kick(GuestProcessor processor);
+
+        // On the processor's own thread, before it enters again.
+        void FlushTlb(GuestProcessor processor);
     }
 
     public sealed class ProcessorHold : IDisposable
@@ -110,6 +113,21 @@ namespace Brovan.Core.Emulation
             if (releaseRunLock)
                 _runLock!.Enter();
             return false;
+        }
+
+        public void EnterGuest(GuestProcessor processor, bool releaseRunLock)
+        {
+            while (!TryEnterGuest(processor, releaseRunLock))
+                FlushTlbIfNeeded(processor);
+        }
+
+        public void FlushTlbIfNeeded(GuestProcessor processor)
+        {
+            if (NeedsTlbFlush(processor, out long generation))
+            {
+                _backend.FlushTlb(processor);
+                TlbFlushed(processor, generation);
+            }
         }
 
         public void LeaveGuest(GuestProcessor processor, bool releaseRunLock)

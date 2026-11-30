@@ -114,7 +114,7 @@ namespace Brovan.Core.Emulation
             => Inner.ReadRegisterBatch(registers, values, count);
         public void SetSyscallReturnRegisters(ulong ReturnRip)
             => Inner.SetSyscallReturnRegisters(ReturnRip);
-        public bool WriteGdtr(ulong Base, uint Limit)
+        public bool WriteGdtr(int Processor, ulong Base, uint Limit)
             => false;
         public bool WriteRegisterByte(Registers register, byte value)
             => Inner.WriteRegisterByte(register, value);

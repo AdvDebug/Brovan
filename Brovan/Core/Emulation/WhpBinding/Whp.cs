@@ -955,6 +955,8 @@ namespace Brovan.Core.Emulation
                 CancelRun((VirtualProcessor)processor);
         }
 
+        void IGuestEntryBackend.FlushTlb(GuestProcessor processor) => FlushGuestTlb((VirtualProcessor)processor);
+
         // WHP has no single-page flush. A host CR3 write flushes the whole guest TLB of the processor.
         private unsafe void FlushGuestTlb(VirtualProcessor vp)
         {
@@ -1735,14 +1737,7 @@ namespace Brovan.Core.Emulation
             int hr;
             if (ProcessorPool.BeginRun(vp))
                 CancelRun(vp);
-            while (!_gate.TryEnterGuest(vp, releaseRunLock))
-            {
-                if (_gate.NeedsTlbFlush(vp, out long generation))
-                {
-                    FlushGuestTlb(vp);
-                    GuestEntryGate.TlbFlushed(vp, generation);
-                }
-            }
+            _gate.EnterGuest(vp, releaseRunLock);
 
             try
             {
@@ -2811,15 +2806,7 @@ namespace Brovan.Core.Emulation
         ulong IGuestPagingBackend.AllocateTablePage() => AllocateInternalPage(mapIntoGuest: false);
 
         private static unsafe void WriteDescriptor(byte* gdt, int index, ulong segmentBase, uint limit, byte access, byte flags)
-        {
-            ulong descriptor = (limit & 0xFFFFUL)
-                             | ((segmentBase & 0xFFFFFFUL) << 16)
-                             | ((ulong)access << 40)
-                             | ((ulong)((limit >> 16) & 0xF) << 48)
-                             | ((ulong)(flags & 0xF) << 52)
-                             | (((segmentBase >> 24) & 0xFFUL) << 56);
-            Unsafe.WriteUnaligned(gdt + index * 8, descriptor);
-        }
+            => Unsafe.WriteUnaligned(gdt + index * 8, SegmentDescriptor.Make(segmentBase, limit, access, flags));
 
         private void InitializeGdt()
         {
@@ -4770,11 +4757,7 @@ namespace Brovan.Core.Emulation
             if (vp.ReturnPending != PendingReturn.None && (vp.RegsDirty || vp.SegmentsDirty))
                 AbandonReturn(vp);
 
-            if (_gate.NeedsTlbFlush(vp, out long tlbGeneration))
-            {
-                FlushGuestTlb(vp);
-                GuestEntryGate.TlbFlushed(vp, tlbGeneration);
-            }
+            _gate.FlushTlbIfNeeded(vp);
 
             if (vp.RegsDirty || vp.SegmentsDirty)
             {
@@ -5062,11 +5045,7 @@ namespace Brovan.Core.Emulation
             using RankedLock.Scope mappingHold = _paging.LockMappings();
             if (!_mappedPages.TryGetValue(CurrentVp.GdtPageGpa, out GuestPage gdtPage) || gdtPage.HostPage == IntPtr.Zero) return;
 
-            byte* descriptor = (byte*)gdtPage.HostPage + index * 8;
-            descriptor[2] = (byte)segmentBase;
-            descriptor[3] = (byte)(segmentBase >> 8);
-            descriptor[4] = (byte)(segmentBase >> 16);
-            descriptor[7] = (byte)(segmentBase >> 24);
+            SegmentDescriptor.WriteBase(new Span<byte>((byte*)gdtPage.HostPage + index * 8, 8), segmentBase);
         }
 
         // Indexed by DebugRegisters.Index.

@@ -32,7 +32,8 @@ namespace Brovan.Core.Emulation
     {
         private IntPtr _uc;
         private Mode mode;
-        private UCErrors _error;
+        [ThreadStatic]
+        private static UCErrors t_error;
         private readonly ProcessorPool _pool;
         private readonly GuestEntryGate _gate;
 
@@ -50,15 +51,13 @@ namespace Brovan.Core.Emulation
             public uint SliceLimit;
             public long SliceStart;
             public double InstructionsPerMicrosecond = 200;
+            public uc_x86_mmr Gdtr;
         }
 
         // One host thread runs the engine's processors. A register access reads this, so it is a field, not the pool's
         // per-thread selection.
         private UnicornProcessor _current;
         private UnicornProcessor CurrentProcessor => _current;
-
-        private uc_x86_mmr _gdtr;
-        private bool _gdtrWritten;
 
         // BROVAN_UNICORN_PROCESSORS=N gives the engine N processors on its one host thread, and each guest thread keeps one.
         // The engine refuses them without BROVAN_PARALLEL_BLOCKS=1.
@@ -130,7 +129,7 @@ namespace Brovan.Core.Emulation
         // Thunks that a translated block may still call inline, kept until the engine closes.
         private readonly List<IDisposable> _strandedHooks = new List<IDisposable>();
         private readonly object _hooksLock = new object();
-        private readonly object _mapsLock = new object();
+        private readonly RankedLock _mapsLock = new RankedLock("UnicornMaps", RankedLock.BackendMapsRank);
         private readonly ReaderWriterLockSlim _emuLock = new ReaderWriterLockSlim();
         private int _disposed;
         private int _disposing;
@@ -150,13 +149,13 @@ namespace Brovan.Core.Emulation
             _frees = new BackingFrees<BackingBlock>(_table, new FreeSite(this));
             _frees.UseHost(this);
             _stepStats = OpenStepStats();
-            _error = uc_open(arch, mode, out _uc);
+            UCErrors Opened = uc_open(arch, mode, out _uc);
 
             // A full TCG code buffer flushes every translated block. The engine clamps this size to its maximum.
             SetTcgBufferSize(uint.MaxValue);
 
-            if (_error != UCErrors.UC_ERR_OK)
-                throw new UnicornException($"Couldn't open a unicorn instance (error {_error})");
+            if (Opened != UCErrors.UC_ERR_OK)
+                throw new UnicornException($"Couldn't open a unicorn instance (error {Opened})");
             OpenRetireState();
 
             if (ParallelBlocks)
@@ -227,9 +226,7 @@ namespace Brovan.Core.Emulation
         private UnicornProcessor OpenProcessor(uint Id)
         {
             UnicornProcessor Processor = new UnicornProcessor { Id = Id };
-            if (_gdtrWritten)
-                WriteGdtr(Processor);
-            lock (_mapsLock)
+            using (_mapsLock.EnterScope())
                 _pool.Add(Processor);
             return Processor;
         }
@@ -302,11 +299,13 @@ namespace Brovan.Core.Emulation
 
         public ProcessorHold HoldProcessorsOutOfGuest() => DisposedCheck() ? ProcessorHold.None : _gate.HoldProcessorsOutOfGuest();
 
-        private void FlushProcessorTlb(UnicornProcessor Processor)
+        public int ProcessorCount => _pool.Snapshot.Length;
+
+        void IGuestEntryBackend.FlushTlb(GuestProcessor Processor)
         {
-            UCErrors Error = brov_processor_flush(_uc, Processor.Id);
+            UCErrors Error = brov_processor_flush(_uc, ((UnicornProcessor)Processor).Id);
             if (Error != UCErrors.UC_ERR_OK)
-                Utils.LogError($"[Unicorn] The engine refused a TLB flush of processor {Processor.Id} ({Error}).");
+                Utils.LogError($"[Unicorn] The engine refused a TLB flush of processor {((UnicornProcessor)Processor).Id} ({Error}).");
         }
 
         // Never throws, so a hook thunk and the deferred free path can call it.
@@ -375,17 +374,32 @@ namespace Brovan.Core.Emulation
             }
         }
 
-        public UCErrors GetLastError()
+        // The calling thread's last failure. A run stores its result, and the map, unmap, protect, watch and storage calls
+        // reset it first. Other calls set it only on failure.
+        public UCErrors GetLastError() => t_error;
+
+        private static bool Succeeded(UCErrors Error)
         {
-            return _error;
+            if (Error == UCErrors.UC_ERR_OK)
+                return true;
+
+            t_error = Error;
+            return false;
+        }
+
+        private static void Record(UCErrors Error)
+        {
+            if (Error != UCErrors.UC_ERR_OK)
+                t_error = Error;
         }
 
         public bool MapMemoryShared(ulong address, ulong size, MemoryProtection protection, IntPtr hostPointer)
         {
+            t_error = UCErrors.UC_ERR_OK;
             if (hostPointer == IntPtr.Zero)
                 return false;
 
-            lock (_mapsLock)
+            using (_mapsLock.EnterScope())
             {
                 if (DisposedCheck())
                     return false;
@@ -395,8 +409,7 @@ namespace Brovan.Core.Emulation
                 if (Aliased && !RegisterAliases(OwnerBuffer, address, size, hostPointer))
                     return false;
 
-                _error = uc_mem_map_ptr(_uc, address, new UIntPtr(size), protection, hostPointer);
-                if (_error != UCErrors.UC_ERR_OK)
+                if (!Succeeded(uc_mem_map_ptr(_uc, address, new UIntPtr(size), protection, hostPointer)))
                 {
                     if (Aliased)
                         brov_mem_alias_remove(_uc, address, size);
@@ -417,15 +430,13 @@ namespace Brovan.Core.Emulation
                 if (Region.BufferBase != Buffer || Region.Aliased)
                     continue;
 
-                _error = brov_mem_alias_add(_uc, Region.Address, Region.Size, Region.Ptr);
-                if (_error != UCErrors.UC_ERR_OK)
+                if (!Succeeded(brov_mem_alias_add(_uc, Region.Address, Region.Size, Region.Ptr)))
                     return false;
 
                 Region.Aliased = true;
             }
 
-            _error = brov_mem_alias_add(_uc, Address, Size, HostPointer);
-            return _error == UCErrors.UC_ERR_OK;
+            return Succeeded(brov_mem_alias_add(_uc, Address, Size, HostPointer));
         }
 
         private bool IsBufferMapped(IntPtr Buffer)
@@ -456,7 +467,8 @@ namespace Brovan.Core.Emulation
 
         public unsafe IntPtr AllocateSharedStorage(ulong size)
         {
-            lock (_mapsLock)
+            t_error = UCErrors.UC_ERR_OK;
+            using (_mapsLock.EnterScope())
             {
                 if (DisposedCheck())
                     return IntPtr.Zero;
@@ -464,38 +476,37 @@ namespace Brovan.Core.Emulation
                 byte* ptr = AllocateBacking((nuint)size);
                 if (ptr == null)
                 {
-                    _error = UCErrors.UC_ERR_NOMEM;
+                    t_error = UCErrors.UC_ERR_NOMEM;
                     return IntPtr.Zero;
                 }
 
                 _table.Add((IntPtr)ptr, new BackingBlock { Size = size, Held = true });
-                _error = UCErrors.UC_ERR_OK;
                 return (IntPtr)ptr;
             }
         }
 
         public IntPtr AdoptSharedStorage(IntPtr hostPointer, ulong size, IDisposable owner)
         {
-            lock (_mapsLock)
+            t_error = UCErrors.UC_ERR_OK;
+            using (_mapsLock.EnterScope())
             {
                 if (DisposedCheck())
                     return IntPtr.Zero;
 
                 if (hostPointer == IntPtr.Zero || owner == null || size == 0 || _table.Find(hostPointer) != IntPtr.Zero)
                 {
-                    _error = UCErrors.UC_ERR_ARG;
+                    t_error = UCErrors.UC_ERR_ARG;
                     return IntPtr.Zero;
                 }
 
                 _table.Add(hostPointer, new BackingBlock { Size = size, Owner = owner, Held = true });
-                _error = UCErrors.UC_ERR_OK;
                 return hostPointer;
             }
         }
 
         public void ReleaseSharedStorage(IntPtr storage)
         {
-            lock (_mapsLock)
+            using (_mapsLock.EnterScope())
             {
                 if (DisposedCheck())
                     return;
@@ -546,7 +557,7 @@ namespace Brovan.Core.Emulation
 
         public IntPtr PinBacking(IntPtr hostPointer, ulong size)
         {
-            lock (_mapsLock)
+            using (_mapsLock.EnterScope())
             {
                 if (DisposedCheck())
                     return IntPtr.Zero;
@@ -562,7 +573,7 @@ namespace Brovan.Core.Emulation
 
         public void UnpinBacking(IntPtr pin)
         {
-            lock (_mapsLock)
+            using (_mapsLock.EnterScope())
             {
                 if (DisposedCheck())
                     return;
@@ -581,7 +592,8 @@ namespace Brovan.Core.Emulation
 
         public unsafe bool MapMemory(ulong address, ulong size, MemoryProtection protection)
         {
-            lock (_mapsLock)
+            t_error = UCErrors.UC_ERR_OK;
+            using (_mapsLock.EnterScope())
             {
                 if (DisposedCheck())
                     return false;
@@ -590,8 +602,7 @@ namespace Brovan.Core.Emulation
                 byte* ptr = AllocateBacking(nativeSize);
                 if (ptr != null)
                 {
-                    _error = uc_mem_map_ptr(_uc, address, new UIntPtr(size), protection, (IntPtr)ptr);
-                    if (_error == UCErrors.UC_ERR_OK)
+                    if (Succeeded(uc_mem_map_ptr(_uc, address, new UIntPtr(size), protection, (IntPtr)ptr)))
                     {
                         _table.Add((IntPtr)ptr, new BackingBlock { Size = size });
                         InsertMappedRegion(new MappedRegion { Address = address, Size = size, Ptr = (IntPtr)ptr, BufferBase = (IntPtr)ptr });
@@ -600,8 +611,8 @@ namespace Brovan.Core.Emulation
                     FreeBacking(ptr, nativeSize);
                 }
 
-                _error = uc_mem_map(_uc, address, new UIntPtr(size), protection);
-                if (_error == UCErrors.UC_ERR_OK)
+                t_error = UCErrors.UC_ERR_OK;
+                if (Succeeded(uc_mem_map(_uc, address, new UIntPtr(size), protection)))
                 {
                     InsertMappedRegion(new MappedRegion { Address = address, Size = size, Ptr = IntPtr.Zero, BufferBase = IntPtr.Zero });
                     return true;
@@ -612,13 +623,13 @@ namespace Brovan.Core.Emulation
 
         public unsafe bool UnmapMemory(ulong address, ulong size)
         {
-            lock (_mapsLock)
+            t_error = UCErrors.UC_ERR_OK;
+            using (_mapsLock.EnterScope())
             {
                 if (DisposedCheck())
                     return false;
 
-                _error = uc_mem_unmap(_uc, address, new UIntPtr(size));
-                if (_error == UCErrors.UC_ERR_OK)
+                if (Succeeded(uc_mem_unmap(_uc, address, new UIntPtr(size))))
                 {
                     FlushTlb();
                     _gate.ShootDownGuestTlbs();
@@ -737,7 +748,6 @@ namespace Brovan.Core.Emulation
 
             if (TryGetHostPointer(address, (int)writeLen, true, out byte* dst, out long offset))
             {
-                _error = UCErrors.UC_ERR_OK;
                 fixed (byte* src = value)
                     Unsafe.CopyBlockUnaligned(dst + offset, src, writeLen);
                 return true;
@@ -746,7 +756,7 @@ namespace Brovan.Core.Emulation
             if (DisposedCheck())
                 return false;
 
-            lock (_mapsLock)
+            using (_mapsLock.EnterScope())
             {
                 if (DisposedCheck())
                     return false;
@@ -759,8 +769,7 @@ namespace Brovan.Core.Emulation
                 {
                     handle = GCHandle.Alloc(value, GCHandleType.Pinned);
                     IntPtr ptr = handle.AddrOfPinnedObject();
-                    _error = uc_mem_write_ptr(_uc, address, ptr, new UIntPtr(writeLen));
-                    if (_error != UCErrors.UC_ERR_OK)
+                    if (!Succeeded(uc_mem_write_ptr(_uc, address, ptr, new UIntPtr(writeLen))))
                         return false;
                     if (_watch.HasWatchedPages) RecordHostAccess(address, writeLen, true);
                     return true;
@@ -793,7 +802,6 @@ namespace Brovan.Core.Emulation
 
             if (TryGetHostPointer(Address, Length, true, out byte* dst, out long dstOffset))
             {
-                _error = UCErrors.UC_ERR_OK;
                 fixed (byte* src = Value)
                     Unsafe.CopyBlockUnaligned(dst + dstOffset, src + Offset, (uint)Length);
                 return true;
@@ -802,7 +810,7 @@ namespace Brovan.Core.Emulation
             if (DisposedCheck())
                 return false;
 
-            lock (_mapsLock)
+            using (_mapsLock.EnterScope())
             {
                 if (_uc == IntPtr.Zero || DisposedCheck())
                     return false;
@@ -815,8 +823,7 @@ namespace Brovan.Core.Emulation
                     IntPtr BasePtr = Handle.AddrOfPinnedObject();
                     IntPtr Ptr = IntPtr.Add(BasePtr, Offset);
 
-                    _error = uc_mem_write_ptr(_uc, Address, Ptr, new UIntPtr((uint)Length));
-                    if (_error != UCErrors.UC_ERR_OK)
+                    if (!Succeeded(uc_mem_write_ptr(_uc, Address, Ptr, new UIntPtr((uint)Length))))
                         return false;
                     if (_watch.HasWatchedPages) RecordHostAccess(Address, (ulong)Length, true);
                     return true;
@@ -840,7 +847,6 @@ namespace Brovan.Core.Emulation
 
             if (TryGetHostPointer(address, (int)writeLen, true, out byte* dst, out long offset))
             {
-                _error = UCErrors.UC_ERR_OK;
                 fixed (byte* src = value)
                     Unsafe.CopyBlockUnaligned(dst + offset, src, writeLen);
                 return true;
@@ -849,7 +855,7 @@ namespace Brovan.Core.Emulation
             if (DisposedCheck())
                 return false;
 
-            lock (_mapsLock)
+            using (_mapsLock.EnterScope())
             {
                 if (DisposedCheck())
                     return false;
@@ -859,8 +865,7 @@ namespace Brovan.Core.Emulation
 
                 fixed (byte* ptr = value)
                 {
-                    _error = uc_mem_write_ptr(_uc, address, (IntPtr)ptr, new UIntPtr(writeLen));
-                    if (_error != UCErrors.UC_ERR_OK)
+                    if (!Succeeded(uc_mem_write_ptr(_uc, address, (IntPtr)ptr, new UIntPtr(writeLen))))
                         return false;
                     if (_watch.HasWatchedPages) RecordHostAccess(address, writeLen, true);
                     return true;
@@ -881,7 +886,6 @@ namespace Brovan.Core.Emulation
             if (TryGetHostPointer(Address, (int)WriteLen, true, out byte* Destination, out long Offset))
             {
                 byte* Target = Destination + Offset;
-                _error = UCErrors.UC_ERR_OK;
 
                 if (WriteLen == ValueBytes)
                 {
@@ -964,17 +968,16 @@ namespace Brovan.Core.Emulation
             byte[] value = new byte[length];
             if (TryGetHostPointer(address, (int)length, false, out byte* src, out long offset))
             {
-                _error = UCErrors.UC_ERR_OK;
                 if (length > 0)
                     Unsafe.CopyBlockUnaligned(ref value[0], ref Unsafe.AsRef<byte>(src + offset), (uint)length);
                 return value;
             }
-            lock (_mapsLock)
+            using (_mapsLock.EnterScope())
             {
                 if (DisposedCheck())
                     return Array.Empty<byte>();
                 if (_watch.HasUntouchedPages) RecordHostAccess(address, length, false);
-                _error = uc_mem_read(_uc, address, value, new UIntPtr(length));
+                Record(uc_mem_read(_uc, address, value, new UIntPtr(length)));
             }
             return value;
         }
@@ -988,17 +991,16 @@ namespace Brovan.Core.Emulation
             byte[] value = new byte[length];
             if (TryGetHostPointer(address, (int)length, false, out byte* src, out long offset))
             {
-                _error = UCErrors.UC_ERR_OK;
                 if (length > 0)
                     Unsafe.CopyBlockUnaligned(ref value[0], ref Unsafe.AsRef<byte>(src + offset), length);
                 return value;
             }
-            lock (_mapsLock)
+            using (_mapsLock.EnterScope())
             {
                 if (DisposedCheck())
                     return Array.Empty<byte>();
                 if (_watch.HasUntouchedPages) RecordHostAccess(address, length, false);
-                _error = uc_mem_read(_uc, address, value, length);
+                Record(uc_mem_read(_uc, address, value, length));
             }
             return value;
         }
@@ -1014,7 +1016,6 @@ namespace Brovan.Core.Emulation
 
             if (TryGetHostPointer(address, (int)ReadLen, false, out byte* src, out long offset))
             {
-                _error = UCErrors.UC_ERR_OK;
                 fixed (byte* dst = value)
                     Unsafe.CopyBlockUnaligned(dst, src + offset, ReadLen);
                 return true;
@@ -1023,7 +1024,7 @@ namespace Brovan.Core.Emulation
             if (DisposedCheck())
                 return false;
 
-            lock (_mapsLock)
+            using (_mapsLock.EnterScope())
             {
                 if (DisposedCheck())
                     return false;
@@ -1034,8 +1035,7 @@ namespace Brovan.Core.Emulation
                 fixed (byte* Ptr = value)
                 {
                     if (_watch.HasUntouchedPages) RecordHostAccess(address, ReadLen, false);
-                    _error = uc_mem_read_ptr(_uc, address, (IntPtr)Ptr, new UIntPtr(ReadLen));
-                    return _error == UCErrors.UC_ERR_OK;
+                    return Succeeded(uc_mem_read_ptr(_uc, address, (IntPtr)Ptr, new UIntPtr(ReadLen)));
                 }
             }
         }
@@ -1044,16 +1044,15 @@ namespace Brovan.Core.Emulation
         {
             if (TryGetHostPointer(address, sizeof(ulong), false, out byte* ptr, out long offset))
             {
-                _error = UCErrors.UC_ERR_OK;
                 return *(ulong*)(ptr + offset);
             }
             ulong value = 0;
-            lock (_mapsLock)
+            using (_mapsLock.EnterScope())
             {
                 if (DisposedCheck())
                     return 0;
                 if (_watch.HasUntouchedPages) RecordHostAccess(address, sizeof(ulong), false);
-                _error = uc_mem_read(_uc, address, out value, sizeof(ulong));
+                Record(uc_mem_read(_uc, address, out value, sizeof(ulong)));
             }
             return value;
         }
@@ -1062,16 +1061,15 @@ namespace Brovan.Core.Emulation
         {
             if (TryGetHostPointer(address, sizeof(uint), false, out byte* ptr, out long offset))
             {
-                _error = UCErrors.UC_ERR_OK;
                 return *(uint*)(ptr + offset);
             }
             uint value = 0;
-            lock (_mapsLock)
+            using (_mapsLock.EnterScope())
             {
                 if (DisposedCheck())
                     return 0;
                 if (_watch.HasUntouchedPages) RecordHostAccess(address, sizeof(uint), false);
-                _error = uc_mem_read(_uc, address, out value, sizeof(uint));
+                Record(uc_mem_read(_uc, address, out value, sizeof(uint)));
             }
             return value;
         }
@@ -1080,16 +1078,15 @@ namespace Brovan.Core.Emulation
         {
             if (TryGetHostPointer(address, sizeof(ushort), false, out byte* ptr, out long offset))
             {
-                _error = UCErrors.UC_ERR_OK;
                 return *(ushort*)(ptr + offset);
             }
             ushort value = 0;
-            lock (_mapsLock)
+            using (_mapsLock.EnterScope())
             {
                 if (DisposedCheck())
                     return 0;
                 if (_watch.HasUntouchedPages) RecordHostAccess(address, sizeof(ushort), false);
-                _error = uc_mem_read(_uc, address, out value, sizeof(ushort));
+                Record(uc_mem_read(_uc, address, out value, sizeof(ushort)));
             }
             return value;
         }
@@ -1105,21 +1102,21 @@ namespace Brovan.Core.Emulation
 
             if (TryGetHostPointer(address, length, false, out byte* src, out long offset))
             {
-                _error = UCErrors.UC_ERR_OK;
                 return DecodeMemoryString(new ReadOnlySpan<byte>(src + offset, length), encoding);
             }
 
             byte[] Buffer = ArrayPool<byte>.Shared.Rent(length);
             try
             {
-                lock (_mapsLock)
+                UCErrors Read;
+                using (_mapsLock.EnterScope())
                 {
                     if (DisposedCheck())
                         return null;
                     if (_watch.HasUntouchedPages) RecordHostAccess(address, (ulong)length, false);
-                    _error = uc_mem_read(_uc, address, Buffer, (uint)length);
+                    Read = uc_mem_read(_uc, address, Buffer, (uint)length);
                 }
-                if (_error != UCErrors.UC_ERR_OK)
+                if (!Succeeded(Read))
                     return string.Empty;
 
                 return DecodeMemoryString(new ReadOnlySpan<byte>(Buffer, 0, length), encoding);
@@ -1176,51 +1173,81 @@ namespace Brovan.Core.Emulation
             if (DisposedCheck())
                 return false;
 
-            if (mode == Mode.MODE_32)
-                Register = To32BitRegister(Register);
-
             UnicornProcessor Processor = CurrentProcessor;
+            if (mode == Mode.MODE_32)
+            {
+                Register = To32BitRegister(Register);
+                if (Register == (int)Registers.UC_X86_REG_FS_BASE)
+                    return WriteFsBase32(Processor, Value);
+            }
+
             ulong* Slot = DirectRegister(Processor, Register, DirectWritable);
             if (Slot != null)
             {
                 *Slot = Value;
-                _error = UCErrors.UC_ERR_OK;
                 return true;
             }
 
+            UCErrors Written;
             lock (Processor.RegisterLock)
             {
-                _error = brov_reg_write_raw(_uc, Processor.Id, Register, ref Value);
+                Written = brov_reg_write_raw(_uc, Processor.Id, Register, ref Value);
             }
 
-            return _error == UCErrors.UC_ERR_OK;
+            return Succeeded(Written);
         }
 
-        // The GDT is set up once for the process, so every processor gets it, and each new one from the template.
-        public bool WriteGdtr(ulong Base, uint Limit)
+        public bool WriteGdtr(int Index, ulong Base, uint Limit)
         {
             if (DisposedCheck())
                 return false;
 
-            _gdtr = new uc_x86_mmr { selector = 0, Base = Base, limit = Limit, flags = 0 };
-            _gdtrWritten = true;
             GuestProcessor[] Processors = _pool.Snapshot;
-            for (int i = 0; i < Processors.Length; i++)
+            if ((uint)Index >= (uint)Processors.Length)
             {
-                if (!WriteGdtr((UnicornProcessor)Processors[i]))
-                    return false;
+                t_error = UCErrors.UC_ERR_ARG;
+                return false;
             }
-            return true;
+
+            return WriteGdtr((UnicornProcessor)Processors[Index], new uc_x86_mmr { selector = 0, Base = Base, limit = Limit, flags = 0 });
         }
 
-        private bool WriteGdtr(UnicornProcessor Processor)
+        private bool WriteGdtr(UnicornProcessor Processor, uc_x86_mmr Gdtr)
         {
             lock (Processor.RegisterLock)
             {
-                _error = brov_reg_write_mmr(_uc, Processor.Id, Registers.UC_X86_REG_GDTR, ref _gdtr);
-                return _error == UCErrors.UC_ERR_OK;
+                if (!Succeeded(brov_reg_write_mmr(_uc, Processor.Id, Registers.UC_X86_REG_GDTR, ref Gdtr)))
+                    return false;
+
+                Processor.Gdtr = Gdtr;
+                return true;
             }
         }
+
+        // The engine has no FS_BASE write in 32-bit mode. The base goes into the descriptor that FS names in this
+        // processor's own GDT, and FS is loaded again.
+        private bool WriteFsBase32(UnicornProcessor Processor, ulong Base)
+        {
+            ulong Selector = ReadRegister((int)Registers.UC_X86_REG_FS);
+            ulong Offset = Selector & ~7UL;
+            if ((Selector & 4) != 0 || Offset == 0 || Offset + 8 > (ulong)Processor.Gdtr.limit + 1 ||
+                SharesDescriptor(Offset, Registers.UC_X86_REG_CS) || SharesDescriptor(Offset, Registers.UC_X86_REG_SS) ||
+                SharesDescriptor(Offset, Registers.UC_X86_REG_DS) || SharesDescriptor(Offset, Registers.UC_X86_REG_ES))
+            {
+                t_error = UCErrors.UC_ERR_ARG;
+                return false;
+            }
+
+            Span<byte> Descriptor = stackalloc byte[8];
+            ulong Address = Processor.Gdtr.Base + Offset;
+            if (!ReadMemory(Address, Descriptor))
+                return false;
+
+            SegmentDescriptor.WriteBase(Descriptor, Base);
+            return WriteMemory(Address, Descriptor) && WriteRegister((int)Registers.UC_X86_REG_FS, Selector);
+        }
+
+        private bool SharesDescriptor(ulong Offset, Registers Segment) => (ReadRegister((int)Segment) & ~7UL) == Offset;
 
         public bool WriteRegister32(Registers register, uint value) => WriteRegister32((int)register, value);
 
@@ -1228,32 +1255,28 @@ namespace Brovan.Core.Emulation
         {
             if (DisposedCheck())
                 return false;
-            _error = brov_reg_write_raw(_uc, CurrentProcessor.Id, Register, ref Value);
-            return _error == UCErrors.UC_ERR_OK;
+            return Succeeded(brov_reg_write_raw(_uc, CurrentProcessor.Id, Register, ref Value));
         }
 
         public bool WriteRegisterByte(Registers register, byte value)
         {
             if (DisposedCheck())
                 return false;
-            _error = brov_reg_write(_uc, CurrentProcessor.Id, register, ref value);
-            return _error == UCErrors.UC_ERR_OK;
+            return Succeeded(brov_reg_write(_uc, CurrentProcessor.Id, register, ref value));
         }
 
         public bool WriteRegisterByte(int Register, byte Value)
         {
             if (DisposedCheck())
                 return false;
-            _error = brov_reg_write_raw(_uc, CurrentProcessor.Id, Register, ref Value);
-            return _error == UCErrors.UC_ERR_OK;
+            return Succeeded(brov_reg_write_raw(_uc, CurrentProcessor.Id, Register, ref Value));
         }
 
         public bool WriteRegisterByte(Registers register, byte[] value)
         {
             if (DisposedCheck())
                 return false;
-            _error = brov_reg_write(_uc, CurrentProcessor.Id, register, value);
-            return _error == UCErrors.UC_ERR_OK;
+            return Succeeded(brov_reg_write(_uc, CurrentProcessor.Id, register, value));
         }
 
         public ulong ReadRegister(Registers register)
@@ -1272,17 +1295,21 @@ namespace Brovan.Core.Emulation
             if (mode == Mode.MODE_32)
                 Register = To32BitRegister(Register);
 
+            TryReadRegister(Register, out ulong Value);
+            return Value;
+        }
+
+        private unsafe bool TryReadRegister(int Register, out ulong Value)
+        {
             UnicornProcessor Processor = CurrentProcessor;
             ulong* Slot = DirectRegister(Processor, Register, DirectReadable);
             if (Slot != null)
             {
-                _error = UCErrors.UC_ERR_OK;
-                return *Slot;
+                Value = *Slot;
+                return true;
             }
 
-            ulong Value = 0;
-            _error = brov_reg_read_raw(_uc, Processor.Id, Register, out Value);
-            return Value;
+            return Succeeded(brov_reg_read_raw(_uc, Processor.Id, Register, out Value));
         }
 
         public uint ReadRegister32(Registers register)
@@ -1291,7 +1318,7 @@ namespace Brovan.Core.Emulation
                 return 0;
 
             uint value = 0;
-            _error = brov_reg_read(_uc, CurrentProcessor.Id, register, out value);
+            Record(brov_reg_read(_uc, CurrentProcessor.Id, register, out value));
             return value;
         }
 
@@ -1301,7 +1328,7 @@ namespace Brovan.Core.Emulation
                 return 0;
 
             uint Value = 0;
-            _error = brov_reg_read_raw(_uc, CurrentProcessor.Id, Register, out Value);
+            Record(brov_reg_read_raw(_uc, CurrentProcessor.Id, Register, out Value));
             return Value;
         }
 
@@ -1311,7 +1338,7 @@ namespace Brovan.Core.Emulation
                 return 0;
 
             byte value = 0;
-            _error = brov_reg_read(_uc, CurrentProcessor.Id, register, out value);
+            Record(brov_reg_read(_uc, CurrentProcessor.Id, register, out value));
             return value;
         }
 
@@ -1321,7 +1348,7 @@ namespace Brovan.Core.Emulation
                 return 0;
 
             byte Value = 0;
-            _error = brov_reg_read_raw(_uc, CurrentProcessor.Id, Register, out Value);
+            Record(brov_reg_read_raw(_uc, CurrentProcessor.Id, Register, out Value));
             return Value;
         }
 
@@ -1359,7 +1386,6 @@ namespace Brovan.Core.Emulation
 
                 if (NativeCount == 0)
                 {
-                    _error = UCErrors.UC_ERR_OK;
                     return true;
                 }
 
@@ -1368,8 +1394,7 @@ namespace Brovan.Core.Emulation
                     if (_uc == IntPtr.Zero)
                         return false;
 
-                    _error = brov_reg_read_batch(_uc, Processor.Id, NativeRegs, PtrArray, NativeCount);
-                    return _error == UCErrors.UC_ERR_OK;
+                    return Succeeded(brov_reg_read_batch(_uc, Processor.Id, NativeRegs, PtrArray, NativeCount));
                 }
             }
         }
@@ -1406,7 +1431,6 @@ namespace Brovan.Core.Emulation
 
                 if (NativeCount == 0)
                 {
-                    _error = UCErrors.UC_ERR_OK;
                     return true;
                 }
 
@@ -1415,8 +1439,7 @@ namespace Brovan.Core.Emulation
                     if (_uc == IntPtr.Zero)
                         return false;
 
-                    _error = brov_reg_write_batch(_uc, Processor.Id, NativeRegs, PtrArray, NativeCount);
-                    return _error == UCErrors.UC_ERR_OK;
+                    return Succeeded(brov_reg_write_batch(_uc, Processor.Id, NativeRegs, PtrArray, NativeCount));
                 }
             }
         }
@@ -1482,7 +1505,6 @@ namespace Brovan.Core.Emulation
                             Unsafe.CopyBlockUnaligned(&ValsPtr[i * 2], (void*)Slots[i], 16);
                     }
                 }
-                _error = UCErrors.UC_ERR_OK;
                 return true;
             }
 
@@ -1500,10 +1522,9 @@ namespace Brovan.Core.Emulation
                     for (int i = 0; i < XmmRegisterCount; i++)
                         PtrArray[i] = &ValsPtr[i * 2];
 
-                    _error = Write
+                    return Succeeded(Write
                         ? brov_reg_write_batch(_uc, Processor.Id, RegsPtr, PtrArray, XmmRegisterCount)
-                        : brov_reg_read_batch(_uc, Processor.Id, RegsPtr, PtrArray, XmmRegisterCount);
-                    return _error == UCErrors.UC_ERR_OK;
+                        : brov_reg_read_batch(_uc, Processor.Id, RegsPtr, PtrArray, XmmRegisterCount));
                 }
             }
         }
@@ -1541,9 +1562,8 @@ namespace Brovan.Core.Emulation
             if (Write)
                 return WriteRegister((int)Registers.UC_X86_REG_FPSW, StatusWord) && WriteRegister((int)Registers.UC_X86_REG_FPTAG, TagWord);
 
-            StatusWord = ReadRegister((int)Registers.UC_X86_REG_FPSW);
-            TagWord = ReadRegister((int)Registers.UC_X86_REG_FPTAG);
-            return _error == UCErrors.UC_ERR_OK;
+            return TryReadRegister((int)Registers.UC_X86_REG_FPSW, out StatusWord) &&
+                TryReadRegister((int)Registers.UC_X86_REG_FPTAG, out TagWord);
         }
 
         public CPUFlags GetCPUFlags()
@@ -1572,7 +1592,8 @@ namespace Brovan.Core.Emulation
 
         public bool SetMemoryProtection(ulong Address, ulong Size, MemoryProtection Protection)
         {
-            lock (_mapsLock)
+            t_error = UCErrors.UC_ERR_OK;
+            using (_mapsLock.EnterScope())
             {
                 if (DisposedCheck())
                     return false;
@@ -1580,8 +1601,7 @@ namespace Brovan.Core.Emulation
                 if (_watch.HasWatchedPages && Address < _watchHigh && Address + Size > _watchLow)
                     return ProtectWatchedRange(Address, Size, Protection);
 
-                _error = uc_mem_protect(_uc, Address, Size, Protection);
-                if (_error != UCErrors.UC_ERR_OK)
+                if (!Succeeded(uc_mem_protect(_uc, Address, Size, Protection)))
                     return false;
 
                 _gate.ShootDownGuestTlbs();
@@ -1623,8 +1643,7 @@ namespace Brovan.Core.Emulation
             if (Size == 0)
                 return true;
 
-            _error = uc_mem_protect(_uc, Address, Size, Protection);
-            if (_error != UCErrors.UC_ERR_OK)
+            if (!Succeeded(uc_mem_protect(_uc, Address, Size, Protection)))
                 return false;
 
             _protectChanged = true;
@@ -1672,7 +1691,8 @@ namespace Brovan.Core.Emulation
 
         public bool WatchWrites(ulong Address, ulong Size, MemoryProtection Protection)
         {
-            lock (_mapsLock)
+            t_error = UCErrors.UC_ERR_OK;
+            using (_mapsLock.EnterScope())
             {
                 if (DisposedCheck())
                     return false;
@@ -1683,13 +1703,13 @@ namespace Brovan.Core.Emulation
 
         public bool QueryWrites(ulong Address, ulong PageCount, Span<ulong> Written)
         {
-            lock (_mapsLock)
+            using (_mapsLock.EnterScope())
                 return SetWatchStatus(_watch.Query(Address, PageCount, Written));
         }
 
         public bool ResetWrites(ulong Address, ulong PageCount, ReadOnlySpan<ulong> Pages)
         {
-            lock (_mapsLock)
+            using (_mapsLock.EnterScope())
             {
                 if (DisposedCheck())
                     return false;
@@ -1701,9 +1721,9 @@ namespace Brovan.Core.Emulation
         private bool SetWatchStatus(WriteWatchStatus Status)
         {
             if (Status == WriteWatchStatus.InvalidArgument)
-                _error = UCErrors.UC_ERR_ARG;
+                t_error = UCErrors.UC_ERR_ARG;
             else if (Status == WriteWatchStatus.Unmapped)
-                _error = UCErrors.UC_ERR_NOMEM;
+                t_error = UCErrors.UC_ERR_NOMEM;
             return Status == WriteWatchStatus.Ok;
         }
 
@@ -1719,7 +1739,7 @@ namespace Brovan.Core.Emulation
                 _ => GuestPagePermission.Read,
             };
 
-            lock (_mapsLock)
+            using (_mapsLock.EnterScope())
             {
                 // A fault hook calls this, so it must not throw.
                 if (Disposing || _uc == IntPtr.Zero)
@@ -1736,7 +1756,7 @@ namespace Brovan.Core.Emulation
             if (Length == 0 || Address >= _watchHigh || Address + Length <= _watchLow)
                 return;
 
-            lock (_mapsLock)
+            using (_mapsLock.EnterScope())
                 _watch.RecordHostAccess(Address, Length, Write);
         }
 
@@ -1829,25 +1849,18 @@ namespace Brovan.Core.Emulation
             try
             {
                 EnsureRunSequence(Processor);
-                while (!_gate.TryEnterGuest(Processor, false))
-                {
-                    if (_gate.NeedsTlbFlush(Processor, out long Generation))
-                    {
-                        FlushProcessorTlb(Processor);
-                        GuestEntryGate.TlbFlushed(Processor, Generation);
-                    }
-                }
+                _gate.EnterGuest(Processor, false);
 
                 try
                 {
-                    _error = brov_emu_start(_uc, Processor.Id, start, end, timeout, new UIntPtr(count));
+                    t_error = brov_emu_start(_uc, Processor.Id, start, end, timeout, new UIntPtr(count));
                 }
                 finally
                 {
                     _gate.LeaveGuest(Processor, false);
                 }
                 RunPendingFlush();
-                return _error == UCErrors.UC_ERR_OK;
+                return t_error == UCErrors.UC_ERR_OK;
             }
             finally
             {
@@ -1922,7 +1935,7 @@ namespace Brovan.Core.Emulation
         private int CountAliasedRegions()
         {
             int Aliased = 0;
-            lock (_mapsLock)
+            using (_mapsLock.EnterScope())
             {
                 for (int i = 0; i < _regionCount; i++)
                 {
@@ -1998,6 +2011,7 @@ namespace Brovan.Core.Emulation
                 RecordSteps(true);
             if (DeferredFreeStats.Enabled)
                 ReportEngineRetires();
+            _mapsLock.Report();
         }
 
         private unsafe void ReportEngineRetires()
@@ -2054,7 +2068,7 @@ namespace Brovan.Core.Emulation
             if (!_frees.HasDeferred && (State == null || Volatile.Read(ref State->Entries) == 0))
                 return;
 
-            lock (_mapsLock)
+            using (_mapsLock.EnterScope())
             {
                 _frees.CompletePassedIfAny();
                 DrainEngineRetires();
@@ -2067,7 +2081,6 @@ namespace Brovan.Core.Emulation
                 return false;
 
             _pool.Stop(CurrentProcessor);
-            _error = UCErrors.UC_ERR_OK;
             return true;
         }
 
@@ -2090,6 +2103,7 @@ namespace Brovan.Core.Emulation
             if (NoHooks && !IsWhitelistedHookType(HookType))
             {
                 Owner.Dispose();
+                t_error = UCErrors.UC_ERR_HOOK;
                 return IntPtr.Zero;
             }
 
@@ -2109,19 +2123,22 @@ namespace Brovan.Core.Emulation
                         return IntPtr.Zero;
 
                     // Engine: uc_hook_add answers success for a type it keeps in no list, and frees the hook.
-                    _error = UCErrors.UC_ERR_ARG;
+                    t_error = UCErrors.UC_ERR_ARG;
                     return IntPtr.Zero;
                 }
 
                 // Other processors walk the hook lists inside their runs.
                 IntPtr Hook;
+                UCErrors Added;
                 using (HoldProcessorsOutOfGuest())
                 {
-                    _error = Instruction is INSTHooks Kind
+                    Added = Instruction is INSTHooks Kind
                         ? uc_hook_add(_uc, out Hook, (int)Hooks.UC_HOOK_INSN, Callback, IntPtr.Zero, 1, 0, Kind)
                         : uc_hook_add(_uc, out Hook, HookType, Callback, IntPtr.Zero, Begin, End);
                 }
-                if (_error != UCErrors.UC_ERR_OK || Hook == IntPtr.Zero)
+                if (Added == UCErrors.UC_ERR_OK && Hook == IntPtr.Zero)
+                    Added = UCErrors.UC_ERR_HOOK;
+                if (!Succeeded(Added))
                 {
                     Owner.Dispose();
                     return IntPtr.Zero;
@@ -2144,13 +2161,14 @@ namespace Brovan.Core.Emulation
 
                 if (!_hooks.TryGetValue(Hook, out Entry))
                 {
-                    _error = UCErrors.UC_ERR_HOOK;
+                    t_error = UCErrors.UC_ERR_HOOK;
                     return false;
                 }
 
+                UCErrors Deleted;
                 using (HoldProcessorsOutOfGuest())
-                    _error = uc_hook_del(_uc, Hook);
-                if (_error != UCErrors.UC_ERR_OK)
+                    Deleted = uc_hook_del(_uc, Hook);
+                if (!Succeeded(Deleted))
                     return false;
 
                 _hooks.Remove(Hook);
@@ -2164,7 +2182,7 @@ namespace Brovan.Core.Emulation
                 Dropped = !Entry.InTranslatedCode || Entry.Begin > Entry.End
                     || InvalidateCodeRange(Entry.Begin, Entry.End - Entry.Begin + 1);
                 if (!Dropped)
-                    Utils.LogError($"[Unicorn] Could not drop the cached blocks of removed hook 0x{Hook:X}: {_error}. Its thunk stays until the engine closes.");
+                    Utils.LogError($"[Unicorn] Could not drop the cached blocks of removed hook 0x{Hook:X}: {t_error}. Its thunk stays until the engine closes.");
             }
             finally
             {
@@ -2223,9 +2241,7 @@ namespace Brovan.Core.Emulation
 
             int control = UC_CTL_TLB_FLUSH | (0 << 26) | (UC_CTL_IO_WRITE << 30);
 
-            _error = uc_ctl0(_uc, control);
-
-            return _error == UCErrors.UC_ERR_OK;
+            return Succeeded(uc_ctl0(_uc, control));
         }
 
         // TCG keys block invalidation on ram_addr, so two mappings of the same host pages do not
@@ -2235,7 +2251,7 @@ namespace Brovan.Core.Emulation
             if (size == 0)
                 return true;
 
-            lock (_mapsLock)
+            using (_mapsLock.EnterScope())
             {
                 if (DisposedCheck())
                     return false;
@@ -2245,8 +2261,7 @@ namespace Brovan.Core.Emulation
 
                 int control = UC_CTL_TB_REMOVE_CACHE | (2 << 26) | (UC_CTL_IO_WRITE << 30);
 
-                _error = uc_ctl2_ulong(_uc, control, address, address + size);
-                return _error == UCErrors.UC_ERR_OK;
+                return Succeeded(uc_ctl2_ulong(_uc, control, address, address + size));
             }
         }
 
@@ -2260,8 +2275,7 @@ namespace Brovan.Core.Emulation
 
             int Control = UC_CTL_TCG_BUFFER_SIZE | (1 << 26) | (UC_CTL_IO_WRITE << 30);
 
-            _error = uc_ctl1_uint(_uc, Control, Size);
-            return _error == UCErrors.UC_ERR_OK;
+            return Succeeded(uc_ctl1_uint(_uc, Control, Size));
         }
 
         /// <summary>
@@ -2316,8 +2330,7 @@ namespace Brovan.Core.Emulation
             if (DisposedCheck())
                 return false;
 
-            _error = brov_tsc_configure(_uc, HostStart, HostFrequency, QpcFrequency, TscPerQpc, SkewCounts, 1);
-            return _error == UCErrors.UC_ERR_OK;
+            return Succeeded(brov_tsc_configure(_uc, HostStart, HostFrequency, QpcFrequency, TscPerQpc, SkewCounts, 1));
         }
 
         /// <summary>
@@ -2352,8 +2365,7 @@ namespace Brovan.Core.Emulation
             if (DisposedCheck())
                 return false;
 
-            _error = brov_cc_info(_uc, ref Info);
-            return _error == UCErrors.UC_ERR_OK;
+            return Succeeded(brov_cc_info(_uc, ref Info));
         }
 
         /// <summary>
@@ -2367,8 +2379,7 @@ namespace Brovan.Core.Emulation
             if (DisposedCheck())
                 return false;
 
-            _error = brov_cc_validate(_uc, ref Result);
-            return _error == UCErrors.UC_ERR_OK && Result.HitCount == 0;
+            return Succeeded(brov_cc_validate(_uc, ref Result)) && Result.HitCount == 0;
         }
 
         /// <summary>
@@ -2381,9 +2392,10 @@ namespace Brovan.Core.Emulation
 
             IntPtr Blob;
             UIntPtr Length;
-            lock (_mapsLock)
-                _error = brov_cc_save(_uc, out Blob, out Length);
-            if (_error != UCErrors.UC_ERR_OK || Blob == IntPtr.Zero)
+            UCErrors Saved;
+            using (_mapsLock.EnterScope())
+                Saved = brov_cc_save(_uc, out Blob, out Length);
+            if (!Succeeded(Saved) || Blob == IntPtr.Zero)
                 return false;
 
             try
@@ -2416,9 +2428,10 @@ namespace Brovan.Core.Emulation
             if (DisposedCheck() || Blob == IntPtr.Zero || Length <= 0)
                 return false;
 
-            lock (_mapsLock)
-                _error = brov_cc_load(_uc, Blob, (UIntPtr)Length);
-            return _error == UCErrors.UC_ERR_OK;
+            UCErrors Loaded;
+            using (_mapsLock.EnterScope())
+                Loaded = brov_cc_load(_uc, Blob, (UIntPtr)Length);
+            return Succeeded(Loaded);
         }
 
         /// <summary>
@@ -2434,9 +2447,10 @@ namespace Brovan.Core.Emulation
                 return false;
 
             // The engine reads guest bytes through the map, and takes its translation lock inside this one.
-            lock (_mapsLock)
-                _error = brov_cc_resolve(_uc, out Resolved, out Remaining);
-            return _error == UCErrors.UC_ERR_OK && Remaining != 0;
+            UCErrors Done;
+            using (_mapsLock.EnterScope())
+                Done = brov_cc_resolve(_uc, out Resolved, out Remaining);
+            return Succeeded(Done) && Remaining != 0;
         }
 
         public uint GetCodeCacheReason()
@@ -2742,7 +2756,7 @@ namespace Brovan.Core.Emulation
 
         private void OpenRegionWindow()
         {
-            if (RankedLock.OrderChecked && !Monitor.IsEntered(_mapsLock))
+            if (RankedLock.OrderChecked && !_mapsLock.IsHeld)
                 RankedLock.FailOrder("A Unicorn region index edit runs without _mapsLock.");
             if (RankedLock.OrderChecked && AnyProcessorInside() && Environment.CurrentManagedThreadId != _runnerThread)
                 RankedLock.FailOrder("A Unicorn map change runs on another thread during a run.");
@@ -2764,7 +2778,7 @@ namespace Brovan.Core.Emulation
         private void CheckPointerReader()
         {
             int Runner = _runnerThread;
-            if (Runner != 0 && Environment.CurrentManagedThreadId != Runner && !Monitor.IsEntered(_mapsLock))
+            if (Runner != 0 && Environment.CurrentManagedThreadId != Runner && !_mapsLock.IsHeld)
                 RankedLock.FailOrder("A Unicorn host pointer was taken without _mapsLock on a thread that does not run the engine.");
         }
 
@@ -2795,7 +2809,7 @@ namespace Brovan.Core.Emulation
 
                 if (_uc != IntPtr.Zero)
                 {
-                    lock (_mapsLock)
+                    using (_mapsLock.EnterScope())
                     {
                         for (int i = 0; i < _regionCount; i++)
                         {
@@ -2804,7 +2818,7 @@ namespace Brovan.Core.Emulation
                         }
                     }
 
-                    lock (_mapsLock)
+                    using (_mapsLock.EnterScope())
                     {
                         ForgetEnginePointers();
                         try { uc_close(_uc); } catch { }
@@ -2833,6 +2847,7 @@ namespace Brovan.Core.Emulation
                 }
 
                 _gate.Dispose();
+                _mapsLock.Dispose();
             }
             finally
             {

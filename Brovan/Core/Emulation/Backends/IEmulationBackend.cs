@@ -96,6 +96,28 @@ namespace Brovan.Core.Emulation
         public const ulong Smap = 1UL << 21;
     }
 
+    public static class SegmentDescriptor
+    {
+        public static ulong Make(ulong Base, uint Limit, byte Access, byte Flags)
+        {
+            return (Limit & 0xFFFFUL)
+                | ((Base & 0xFFFFFFUL) << 16)
+                | ((ulong)Access << 40)
+                | ((ulong)((Limit >> 16) & 0xF) << 48)
+                | ((ulong)(Flags & 0xF) << 52)
+                | (((Base >> 24) & 0xFFUL) << 56);
+        }
+
+        // A 32-bit segment load takes its base from bytes 2, 3, 4 and 7 of the descriptor.
+        public static void WriteBase(Span<byte> Descriptor, ulong Base)
+        {
+            Descriptor[2] = (byte)Base;
+            Descriptor[3] = (byte)(Base >> 8);
+            Descriptor[4] = (byte)(Base >> 16);
+            Descriptor[7] = (byte)(Base >> 24);
+        }
+    }
+
     public static class UserModeFlags
     {
         // Ring 3 never gets IOPL, VM, VIF, VIP or reserved bits, and some of them would fail the VM entry.
@@ -1397,7 +1419,8 @@ namespace Brovan.Core.Emulation
         bool WriteRegister32(Registers register, uint value);
         bool WriteRegister32(int register, uint value);
 
-        bool WriteGdtr(ulong Base, uint Limit);
+        // NT gives each processor its own GDT.
+        bool WriteGdtr(int Processor, ulong Base, uint Limit);
         bool WriteRegisterByte(Registers register, byte value);
         bool WriteRegisterByte(int register, byte value);
         bool WriteRegisterByte(Registers register, byte[] value);
