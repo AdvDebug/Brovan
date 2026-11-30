@@ -1,7 +1,5 @@
 using System.Collections;
 using System.Runtime.CompilerServices;
-using System.Text;
-using Brovan.Core.Helpers;
 
 namespace Brovan.Core.Emulation
 {
@@ -13,8 +11,8 @@ namespace Brovan.Core.Emulation
         internal readonly RegionList<MemoryRegion> Regions;
         internal readonly RegionList<FreedRange> Freed;
 
-        private long _sequence;
-        private int _windowDepth;
+        private static readonly ReadSequenceStats Reads = new("BROVAN_ADDRESS_SPACE_STATS", "Address space reads:");
+        private ReadSequence _sequence = new(Reads);
 
         // Every list access asserts, so the check costs one field read when the order check is off.
         private readonly bool _checked = RankedLock.OrderChecked;
@@ -42,14 +40,12 @@ namespace Brovan.Core.Emulation
                 _entered = !Owner.Lock.IsHeld;
                 if (_entered)
                     Owner.Lock.Enter();
-                if (Owner._windowDepth++ == 0)
-                    Interlocked.Increment(ref Owner._sequence);
+                Owner._sequence.Open();
             }
 
             public void Dispose()
             {
-                if (--_owner._windowDepth == 0)
-                    Volatile.Write(ref _owner._sequence, _owner._sequence + 1);
+                _owner._sequence.Close();
                 if (_entered)
                     _owner.Lock.Exit();
             }
@@ -61,7 +57,7 @@ namespace Brovan.Core.Emulation
                 return;
 
             Lock.AssertHeld(Where);
-            if (Lock.IsHeld && _windowDepth == 0)
+            if (Lock.IsHeld && !_sequence.IsOpen)
                 RankedLock.FailOrder($"{Where} changes the address space outside a window.");
         }
 
@@ -72,55 +68,10 @@ namespace Brovan.Core.Emulation
         }
 
         // The sequence a read starts from, once no window is open. The holder of the lock reads the lists as they stand.
-        internal long BeginRead()
-        {
-            long Sequence = Volatile.Read(ref _sequence);
-            if ((Sequence & 1) == 0 || Lock.IsHeld)
-                return Sequence;
-
-            Count(Waited);
-            SpinWait Spin = default;
-            while (((Sequence = Volatile.Read(ref _sequence)) & 1) != 0)
-                Spin.SpinOnce();
-            return Sequence;
-        }
+        internal long BeginRead() => _sequence.BeginRead();
 
         // A read whose sequence still stands saw no change; otherwise it reads again.
-        internal bool EndRead(long Sequence)
-        {
-            Volatile.ReadBarrier();
-            if (Volatile.Read(ref _sequence) == Sequence)
-                return true;
-
-            Count(Retried);
-            return false;
-        }
-
-        private const int Waited = 0;
-        private const int Retried = 1;
-        private const int Ticks = 2;
-        private static readonly PeriodicStats Stats = new("BROVAN_ADDRESS_SPACE_STATS", "Address space reads:", DescribeStats);
-        private static readonly StatsSlots Slots = new(Ticks + 1);
-
-        // Only the slow paths count: a read that met an open window, and one that read again.
-        private static void Count(int Index)
-        {
-            if (!Stats.Enabled)
-                return;
-
-            long[] S = Slots.Current.Values;
-            S[Index]++;
-            Stats.TickSlot(ref S[Ticks]);
-        }
-
-        private static void DescribeStats(StringBuilder Text) =>
-            Text.Append(" waited=").Append(Slots.Sum(Waited)).Append(" retried=").Append(Slots.Sum(Retried));
-
-        internal void ReportStats()
-        {
-            if (Stats.Enabled)
-                Stats.Report();
-        }
+        internal bool EndRead(long Sequence) => _sequence.EndRead(Sequence);
 
         internal void Clear()
         {

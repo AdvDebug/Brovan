@@ -34,16 +34,22 @@ namespace Brovan.Core.Emulation
         private IntPtr _uc;
         private Mode mode;
         private UCErrors _error;
-        private readonly List<MappedRegion> _mappedRegions = new List<MappedRegion>();
         private readonly List<IntPtr> _pendingFrees = new List<IntPtr>();
         private readonly Dictionary<IntPtr, BackingBlock> _blocks = new Dictionary<IntPtr, BackingBlock>();
         private readonly HostDiscardRuns _discardRuns = new HostDiscardRuns();
         private ulong _pendingFreeBytes;
         private readonly List<MappedRegion> _unmapSurvivors = new List<MappedRegion>();
-        private ulong[] _regionStarts = Array.Empty<ulong>();
-        private int _regionStartCount;
-        private bool _regionIndexValid;
-        private MappedRegion _regionCache;
+        // The mapped regions, sorted by address. Writers hold _mapsLock. Readers search with no lock through the
+        // sequence.
+        private ulong[] _regionStarts = new ulong[64];
+        private MappedRegion?[] _regionItems = new MappedRegion?[64];
+        private int _regionCount;
+        private static readonly ReadSequenceStats RegionReads = new("BROVAN_ADDRESS_SPACE_STATS", "Unicorn region reads:");
+        private ReadSequence _regionSequence = new(RegionReads);
+        private static long _lastInstanceId;
+        private readonly long _instanceId = Interlocked.Increment(ref _lastInstanceId);
+        [ThreadStatic]
+        private static RegionCache? t_regionCache;
         private readonly List<IntPtr> _unmapReleasedBuffers = new List<IntPtr>();
         private readonly HostDiscardRuns _unmapDiscards = new HostDiscardRuns();
         private List<IntPtr> HooksList = new List<IntPtr>();
@@ -55,6 +61,13 @@ namespace Brovan.Core.Emulation
             public IntPtr Ptr;
             public IntPtr BufferBase;
             public bool Aliased;
+        }
+
+        private sealed class RegionCache
+        {
+            public long OwnerId;
+            public long Sequence;
+            public MappedRegion? Region;
         }
 
         private struct WatchedPage
@@ -76,14 +89,12 @@ namespace Brovan.Core.Emulation
         private ulong _watchHigh;
         private int _untouchedPages;
 
-        private readonly object _memoryLock = new object();
         private readonly object _registerLock = new object();
         private readonly object _hooksLock = new object();
         private readonly object _mapsLock = new object();
         private readonly ReaderWriterLockSlim _emuLock = new ReaderWriterLockSlim();
         private int _disposed;
         private int _disposing;
-        private readonly ReaderWriterLockSlim _lock = new ReaderWriterLockSlim();
         public bool NoHooks;
 
         public bool Disposed => Volatile.Read(ref _disposed) == 1;
@@ -158,9 +169,9 @@ namespace Brovan.Core.Emulation
         // Unicorn tracks translated code per mapping, not per host page.
         private bool RegisterAliases(IntPtr Buffer, ulong Address, ulong Size, IntPtr HostPointer)
         {
-            for (int i = 0; i < _mappedRegions.Count; i++)
+            for (int i = 0; i < _regionCount; i++)
             {
-                MappedRegion Region = _mappedRegions[i];
+                MappedRegion Region = _regionItems[i]!;
                 if (Region.BufferBase != Buffer || Region.Aliased)
                     continue;
 
@@ -177,9 +188,9 @@ namespace Brovan.Core.Emulation
 
         private bool IsBufferMapped(IntPtr Buffer)
         {
-            for (int i = 0; i < _mappedRegions.Count; i++)
+            for (int i = 0; i < _regionCount; i++)
             {
-                if (_mappedRegions[i].BufferBase == Buffer)
+                if (_regionItems[i]!.BufferBase == Buffer)
                     return true;
             }
 
@@ -380,9 +391,9 @@ namespace Brovan.Core.Emulation
         {
             byte* Target = (byte*)hostPointer;
 
-            for (int i = 0; i < _mappedRegions.Count; i++)
+            for (int i = 0; i < _regionCount; i++)
             {
-                MappedRegion Region = _mappedRegions[i];
+                MappedRegion Region = _regionItems[i]!;
                 if (Region.Ptr == IntPtr.Zero || Region.BufferBase == IntPtr.Zero)
                     continue;
 
@@ -401,19 +412,58 @@ namespace Brovan.Core.Emulation
             return IntPtr.Zero;
         }
 
-        private unsafe void TrimMappedRegions(ulong address, ulong size)
+        private void TrimMappedRegions(ulong address, ulong size)
         {
-            ulong end = address + size;
-            bool changed = false;
-            bool aliased = false;
+            bool changed;
+            bool aliased;
 
             _unmapSurvivors.Clear();
             _unmapReleasedBuffers.Clear();
             _unmapDiscards.Clear();
 
-            for (int i = _mappedRegions.Count - 1; i >= 0; i--)
+            // At most a head and a tail survive, so the window never grows the arrays.
+            EnsureRegionCapacity(_regionCount + 2);
+
+            // One window for the group, so that a reader does not see a survivor as unmapped.
+            OpenRegionWindow();
+            try
             {
-                MappedRegion Region = _mappedRegions[i];
+                changed = TrimRegionIndex(address, address + size, out aliased);
+            }
+            finally
+            {
+                _regionSequence.Close();
+            }
+
+            if (!changed)
+                return;
+
+            if (aliased)
+                brov_mem_alias_remove(_uc, address, size);
+
+            for (int i = 0; i < _unmapReleasedBuffers.Count; i++)
+                FreeIfUnmapped(_unmapReleasedBuffers[i]);
+
+            // A buffer with no mapping left is freed whole instead.
+            for (int i = 0; i < _unmapDiscards.Count; i++)
+            {
+                HostDiscardRuns.Run Run = _unmapDiscards[i];
+                if (!IsBufferMapped(Run.Key))
+                    continue;
+
+                _discardRuns.Add(Run.Key, Run.Start, Run.Size);
+                AddPendingBytes(Run.Size);
+            }
+        }
+
+        private unsafe bool TrimRegionIndex(ulong address, ulong end, out bool aliased)
+        {
+            bool changed = false;
+            aliased = false;
+
+            for (int i = _regionCount - 1; i >= 0; i--)
+            {
+                MappedRegion Region = _regionItems[i]!;
                 ulong RegionEnd = Region.Address + Region.Size;
                 if (RegionEnd <= address || end <= Region.Address)
                     continue;
@@ -421,8 +471,7 @@ namespace Brovan.Core.Emulation
                 ulong OverlapStart = Region.Address > address ? Region.Address : address;
                 ulong OverlapEnd = RegionEnd < end ? RegionEnd : end;
 
-                _mappedRegions.RemoveAt(i);
-                InvalidateRegionIndex();
+                RemoveMappedRegion(i);
                 changed = true;
                 aliased |= Region.Aliased;
 
@@ -461,28 +510,10 @@ namespace Brovan.Core.Emulation
                     _unmapReleasedBuffers.Add(Region.BufferBase);
             }
 
-            if (!changed)
-                return;
-
-            if (aliased)
-                brov_mem_alias_remove(_uc, address, size);
-
             for (int i = 0; i < _unmapSurvivors.Count; i++)
                 InsertMappedRegion(_unmapSurvivors[i]);
 
-            for (int i = 0; i < _unmapReleasedBuffers.Count; i++)
-                FreeIfUnmapped(_unmapReleasedBuffers[i]);
-
-            // A buffer with no mapping left is freed whole instead.
-            for (int i = 0; i < _unmapDiscards.Count; i++)
-            {
-                HostDiscardRuns.Run Run = _unmapDiscards[i];
-                if (!IsBufferMapped(Run.Key))
-                    continue;
-
-                _discardRuns.Add(Run.Key, Run.Start, Run.Size);
-                AddPendingBytes(Run.Size);
-            }
+            return changed;
         }
 
         private void FreeIfUnmapped(IntPtr Buffer)
@@ -526,38 +557,30 @@ namespace Brovan.Core.Emulation
             if (DisposedCheck())
                 return false;
 
-            _lock.EnterReadLock();
-            try
+            lock (_mapsLock)
             {
-                lock (_memoryLock)
+                if (DisposedCheck())
+                    return false;
+
+                if (_uc == IntPtr.Zero)
+                    return false;
+
+                GCHandle handle = default;
+                try
                 {
-                    if (DisposedCheck())
+                    handle = GCHandle.Alloc(value, GCHandleType.Pinned);
+                    IntPtr ptr = handle.AddrOfPinnedObject();
+                    _error = uc_mem_write_ptr(_uc, address, ptr, new UIntPtr(writeLen));
+                    if (_error != UCErrors.UC_ERR_OK)
                         return false;
-
-                    if (_uc == IntPtr.Zero)
-                        return false;
-
-                    GCHandle handle = default;
-                    try
-                    {
-                        handle = GCHandle.Alloc(value, GCHandleType.Pinned);
-                        IntPtr ptr = handle.AddrOfPinnedObject();
-                        _error = uc_mem_write_ptr(_uc, address, ptr, new UIntPtr(writeLen));
-                        if (_error != UCErrors.UC_ERR_OK)
-                            return false;
-                        if (_watchedPages.Count != 0) RecordHostAccess(address, writeLen, true);
-                        return true;
-                    }
-                    finally
-                    {
-                        if (handle.IsAllocated)
-                            handle.Free();
-                    }
+                    if (_watchedPages.Count != 0) RecordHostAccess(address, writeLen, true);
+                    return true;
                 }
-            }
-            finally
-            {
-                _lock.ExitReadLock();
+                finally
+                {
+                    if (handle.IsAllocated)
+                        handle.Free();
+                }
             }
         }
 
@@ -590,38 +613,30 @@ namespace Brovan.Core.Emulation
             if (DisposedCheck())
                 return false;
 
-            _lock.EnterReadLock();
-            try
+            lock (_mapsLock)
             {
-                lock (_memoryLock)
+                if (_uc == IntPtr.Zero || DisposedCheck())
+                    return false;
+
+                GCHandle Handle = default;
+                try
                 {
-                    if (_uc == IntPtr.Zero || DisposedCheck())
+                    Handle = GCHandle.Alloc(Value, GCHandleType.Pinned);
+
+                    IntPtr BasePtr = Handle.AddrOfPinnedObject();
+                    IntPtr Ptr = IntPtr.Add(BasePtr, Offset);
+
+                    _error = uc_mem_write_ptr(_uc, Address, Ptr, new UIntPtr((uint)Length));
+                    if (_error != UCErrors.UC_ERR_OK)
                         return false;
-
-                    GCHandle Handle = default;
-                    try
-                    {
-                        Handle = GCHandle.Alloc(Value, GCHandleType.Pinned);
-
-                        IntPtr BasePtr = Handle.AddrOfPinnedObject();
-                        IntPtr Ptr = IntPtr.Add(BasePtr, Offset);
-
-                        _error = uc_mem_write_ptr(_uc, Address, Ptr, new UIntPtr((uint)Length));
-                        if (_error != UCErrors.UC_ERR_OK)
-                            return false;
-                        if (_watchedPages.Count != 0) RecordHostAccess(Address, (ulong)Length, true);
-                        return true;
-                    }
-                    finally
-                    {
-                        if (Handle.IsAllocated)
-                            Handle.Free();
-                    }
+                    if (_watchedPages.Count != 0) RecordHostAccess(Address, (ulong)Length, true);
+                    return true;
                 }
-            }
-            finally
-            {
-                _lock.ExitReadLock();
+                finally
+                {
+                    if (Handle.IsAllocated)
+                        Handle.Free();
+                }
             }
         }
 
@@ -645,30 +660,22 @@ namespace Brovan.Core.Emulation
             if (DisposedCheck())
                 return false;
 
-            _lock.EnterReadLock();
-            try
+            lock (_mapsLock)
             {
-                lock (_memoryLock)
+                if (DisposedCheck())
+                    return false;
+
+                if (_uc == IntPtr.Zero)
+                    return false;
+
+                fixed (byte* ptr = value)
                 {
-                    if (DisposedCheck())
+                    _error = uc_mem_write_ptr(_uc, address, (IntPtr)ptr, new UIntPtr(writeLen));
+                    if (_error != UCErrors.UC_ERR_OK)
                         return false;
-
-                    if (_uc == IntPtr.Zero)
-                        return false;
-
-                    fixed (byte* ptr = value)
-                    {
-                        _error = uc_mem_write_ptr(_uc, address, (IntPtr)ptr, new UIntPtr(writeLen));
-                        if (_error != UCErrors.UC_ERR_OK)
-                            return false;
-                        if (_watchedPages.Count != 0) RecordHostAccess(address, writeLen, true);
-                        return true;
-                    }
+                    if (_watchedPages.Count != 0) RecordHostAccess(address, writeLen, true);
+                    return true;
                 }
-            }
-            finally
-            {
-                _lock.ExitReadLock();
             }
         }
 
@@ -773,8 +780,13 @@ namespace Brovan.Core.Emulation
                     Unsafe.CopyBlockUnaligned(ref value[0], ref Unsafe.AsRef<byte>(src + offset), (uint)length);
                 return value;
             }
-            if (_untouchedPages != 0) RecordHostAccess(address, length, false);
-            _error = uc_mem_read(_uc, address, value, new UIntPtr(length));
+            lock (_mapsLock)
+            {
+                if (DisposedCheck())
+                    return Array.Empty<byte>();
+                if (_untouchedPages != 0) RecordHostAccess(address, length, false);
+                _error = uc_mem_read(_uc, address, value, new UIntPtr(length));
+            }
             return value;
         }
 
@@ -792,8 +804,13 @@ namespace Brovan.Core.Emulation
                     Unsafe.CopyBlockUnaligned(ref value[0], ref Unsafe.AsRef<byte>(src + offset), length);
                 return value;
             }
-            if (_untouchedPages != 0) RecordHostAccess(address, length, false);
-            _error = uc_mem_read(_uc, address, value, length);
+            lock (_mapsLock)
+            {
+                if (DisposedCheck())
+                    return Array.Empty<byte>();
+                if (_untouchedPages != 0) RecordHostAccess(address, length, false);
+                _error = uc_mem_read(_uc, address, value, length);
+            }
             return value;
         }
 
@@ -817,28 +834,20 @@ namespace Brovan.Core.Emulation
             if (DisposedCheck())
                 return false;
 
-            _lock.EnterReadLock();
-            try
+            lock (_mapsLock)
             {
-                lock (_memoryLock)
+                if (DisposedCheck())
+                    return false;
+
+                if (_uc == IntPtr.Zero)
+                    return false;
+
+                fixed (byte* Ptr = value)
                 {
-                    if (DisposedCheck())
-                        return false;
-
-                    if (_uc == IntPtr.Zero)
-                        return false;
-
-                    fixed (byte* Ptr = value)
-                    {
-                        if (_untouchedPages != 0) RecordHostAccess(address, ReadLen, false);
-                        _error = uc_mem_read_ptr(_uc, address, (IntPtr)Ptr, new UIntPtr(ReadLen));
-                        return _error == UCErrors.UC_ERR_OK;
-                    }
+                    if (_untouchedPages != 0) RecordHostAccess(address, ReadLen, false);
+                    _error = uc_mem_read_ptr(_uc, address, (IntPtr)Ptr, new UIntPtr(ReadLen));
+                    return _error == UCErrors.UC_ERR_OK;
                 }
-            }
-            finally
-            {
-                _lock.ExitReadLock();
             }
         }
 
@@ -849,11 +858,14 @@ namespace Brovan.Core.Emulation
                 _error = UCErrors.UC_ERR_OK;
                 return *(ulong*)(ptr + offset);
             }
-            if (DisposedCheck())
-                return 0;
             ulong value = 0;
-            if (_untouchedPages != 0) RecordHostAccess(address, sizeof(ulong), false);
-            _error = uc_mem_read(_uc, address, out value, sizeof(ulong));
+            lock (_mapsLock)
+            {
+                if (DisposedCheck())
+                    return 0;
+                if (_untouchedPages != 0) RecordHostAccess(address, sizeof(ulong), false);
+                _error = uc_mem_read(_uc, address, out value, sizeof(ulong));
+            }
             return value;
         }
 
@@ -864,11 +876,14 @@ namespace Brovan.Core.Emulation
                 _error = UCErrors.UC_ERR_OK;
                 return *(uint*)(ptr + offset);
             }
-            if (DisposedCheck())
-                return 0;
             uint value = 0;
-            if (_untouchedPages != 0) RecordHostAccess(address, sizeof(uint), false);
-            _error = uc_mem_read(_uc, address, out value, sizeof(uint));
+            lock (_mapsLock)
+            {
+                if (DisposedCheck())
+                    return 0;
+                if (_untouchedPages != 0) RecordHostAccess(address, sizeof(uint), false);
+                _error = uc_mem_read(_uc, address, out value, sizeof(uint));
+            }
             return value;
         }
 
@@ -879,11 +894,14 @@ namespace Brovan.Core.Emulation
                 _error = UCErrors.UC_ERR_OK;
                 return *(ushort*)(ptr + offset);
             }
-            if (DisposedCheck())
-                return 0;
             ushort value = 0;
-            if (_untouchedPages != 0) RecordHostAccess(address, sizeof(ushort), false);
-            _error = uc_mem_read(_uc, address, out value, sizeof(ushort));
+            lock (_mapsLock)
+            {
+                if (DisposedCheck())
+                    return 0;
+                if (_untouchedPages != 0) RecordHostAccess(address, sizeof(ushort), false);
+                _error = uc_mem_read(_uc, address, out value, sizeof(ushort));
+            }
             return value;
         }
 
@@ -905,8 +923,13 @@ namespace Brovan.Core.Emulation
             byte[] Buffer = ArrayPool<byte>.Shared.Rent(length);
             try
             {
-                if (_untouchedPages != 0) RecordHostAccess(address, (ulong)length, false);
-                _error = uc_mem_read(_uc, address, Buffer, (uint)length);
+                lock (_mapsLock)
+                {
+                    if (DisposedCheck())
+                        return null;
+                    if (_untouchedPages != 0) RecordHostAccess(address, (ulong)length, false);
+                    _error = uc_mem_read(_uc, address, Buffer, (uint)length);
+                }
                 if (_error != UCErrors.UC_ERR_OK)
                     return string.Empty;
 
@@ -1344,17 +1367,17 @@ namespace Brovan.Core.Emulation
 
         public bool SetMemoryProtection(ulong Address, ulong Size, MemoryProtection Protection)
         {
-            if (DisposedCheck())
-                return false;
-
-            if (_watchedPages.Count != 0 && Address < _watchHigh && Address + Size > _watchLow)
+            lock (_mapsLock)
             {
-                lock (_mapsLock)
-                    return ProtectWatchedRange(Address, Size, Protection);
-            }
+                if (DisposedCheck())
+                    return false;
 
-            _error = uc_mem_protect(_uc, Address, Size, Protection);
-            return _error == UCErrors.UC_ERR_OK;
+                if (_watchedPages.Count != 0 && Address < _watchHigh && Address + Size > _watchLow)
+                    return ProtectWatchedRange(Address, Size, Protection);
+
+                _error = uc_mem_protect(_uc, Address, Size, Protection);
+                return _error == UCErrors.UC_ERR_OK;
+            }
         }
 
         private bool ProtectWatchedRange(ulong Address, ulong Size, MemoryProtection Protection)
@@ -1532,6 +1555,10 @@ namespace Brovan.Core.Emulation
 
             lock (_mapsLock)
             {
+                // A fault hook calls this, so it must not throw.
+                if (Disposing || _uc == IntPtr.Zero)
+                    return false;
+
                 ulong Page = Address & ~(WatchPageSize - 1);
                 ref WatchedPage Watch = ref CollectionsMarshal.GetValueRefOrNullRef(_watchedPages, Page);
                 if (Unsafe.IsNullRef(ref Watch) || (Watch.Protection & Needed) == 0)
@@ -2078,7 +2105,7 @@ namespace Brovan.Core.Emulation
 
             while (remaining > 0)
             {
-                if (!TryFindMappedRegion(current, out MappedRegion found))
+                if (!TryFindMappedRegion(current, out MappedRegion? found))
                     return false;
 
                 ulong regionEnd = found.Address + found.Size;
@@ -2105,7 +2132,7 @@ namespace Brovan.Core.Emulation
 
         private unsafe bool TryGetHostPointer(ulong address, int accessSize, bool write, out byte* ptr, out long offset)
         {
-            if (!TryFindMappedRegion(address, out MappedRegion found))
+            if (!TryFindMappedRegion(address, out MappedRegion? found))
             {
                 ptr = null;
                 offset = 0;
@@ -2132,27 +2159,7 @@ namespace Brovan.Core.Emulation
             return true;
         }
 
-        private void InvalidateRegionIndex()
-        {
-            _regionCache = null;
-            Volatile.Write(ref _regionIndexValid, false);
-        }
-
-        private void RebuildRegionIndex()
-        {
-            int Count = _mappedRegions.Count;
-            if (_regionStarts.Length < Count)
-                _regionStarts = new ulong[Count < 16 ? 16 : Count * 2];
-
-            ulong[] Starts = _regionStarts;
-            for (int i = 0; i < Count; i++)
-                Starts[i] = _mappedRegions[i].Address;
-
-            _regionStartCount = Count;
-            Volatile.Write(ref _regionIndexValid, true);
-        }
-
-        private bool TryFindMappedRegion(ulong address, out MappedRegion found)
+        private bool TryFindMappedRegion(ulong address, [System.Diagnostics.CodeAnalysis.NotNullWhen(true)] out MappedRegion? found)
         {
             if (Volatile.Read(ref _disposing) != 0 || Volatile.Read(ref _disposed) != 0)
             {
@@ -2160,19 +2167,42 @@ namespace Brovan.Core.Emulation
                 return false;
             }
 
-            MappedRegion Cached = _regionCache;
-            if (Cached != null && address - Cached.Address < Cached.Size)
+            long Sequence = _regionSequence.BeginRead();
+            RegionCache? Cache = t_regionCache;
+            if (Cache != null && Cache.Sequence == Sequence && Cache.OwnerId == _instanceId
+                && Cache.Region is MappedRegion Cached && address - Cached.Address < Cached.Size)
             {
                 found = Cached;
                 return true;
             }
 
-            if (!Volatile.Read(ref _regionIndexValid))
-                RebuildRegionIndex();
+            while (true)
+            {
+                ulong[] Starts = Volatile.Read(ref _regionStarts);
+                MappedRegion?[] Items = Volatile.Read(ref _regionItems);
+                int Count = Math.Min(Volatile.Read(ref _regionCount), Math.Min(Starts.Length, Items.Length));
+                MappedRegion? Region = SearchRegions(Starts, Items, Count, address);
+                if (_regionSequence.EndRead(Sequence))
+                {
+                    // An odd sequence means this thread is inside its own window, and its edits do not move the count.
+                    if (Region != null && (Sequence & 1) == 0)
+                    {
+                        Cache ??= t_regionCache = new RegionCache();
+                        Cache.OwnerId = _instanceId;
+                        Cache.Sequence = Sequence;
+                        Cache.Region = Region;
+                    }
 
-            ulong[] Starts = _regionStarts;
-            int Count = _regionStartCount;
+                    found = Region;
+                    return Region != null;
+                }
 
+                Sequence = _regionSequence.BeginRead();
+            }
+        }
+
+        private static MappedRegion? SearchRegions(ulong[] Starts, MappedRegion?[] Items, int Count, ulong address)
+        {
             int left = 0;
             int right = Count - 1;
             int candidate = -1;
@@ -2192,22 +2222,10 @@ namespace Brovan.Core.Emulation
             }
 
             if (candidate < 0)
-            {
-                found = null;
-                return false;
-            }
+                return null;
 
-            MappedRegion Region = _mappedRegions[candidate];
-
-            if (address - Region.Address >= Region.Size)
-            {
-                found = null;
-                return false;
-            }
-
-            _regionCache = Region;
-            found = Region;
-            return true;
+            MappedRegion? Region = Items[candidate];
+            return Region != null && address - Region.Address < Region.Size ? Region : null;
         }
 
         private static bool IsRangeInRegion(ulong address, ulong size, ulong regionBase, ulong regionSize)
@@ -2228,20 +2246,87 @@ namespace Brovan.Core.Emulation
 
         private void InsertMappedRegion(MappedRegion Region)
         {
+            int Count = _regionCount;
             int Left = 0;
-            int Right = _mappedRegions.Count - 1;
+            int Right = Count - 1;
 
             while (Left <= Right)
             {
                 int Middle = Left + ((Right - Left) >> 1);
-                if (_mappedRegions[Middle].Address < Region.Address)
+                if (_regionStarts[Middle] < Region.Address)
                     Left = Middle + 1;
                 else
                     Right = Middle - 1;
             }
 
-            _mappedRegions.Insert(Left, Region);
-            InvalidateRegionIndex();
+            EnsureRegionCapacity(Count + 1);
+            OpenRegionWindow();
+            try
+            {
+                Array.Copy(_regionStarts, Left, _regionStarts, Left + 1, Count - Left);
+                Array.Copy(_regionItems, Left, _regionItems, Left + 1, Count - Left);
+                _regionStarts[Left] = Region.Address;
+                _regionItems[Left] = Region;
+                Volatile.Write(ref _regionCount, Count + 1);
+            }
+            finally
+            {
+                _regionSequence.Close();
+            }
+        }
+
+        private void RemoveMappedRegion(int Index)
+        {
+            OpenRegionWindow();
+            try
+            {
+                int Count = _regionCount - 1;
+                Array.Copy(_regionStarts, Index + 1, _regionStarts, Index, Count - Index);
+                Array.Copy(_regionItems, Index + 1, _regionItems, Index, Count - Index);
+                _regionItems[Count] = null;
+                Volatile.Write(ref _regionCount, Count);
+            }
+            finally
+            {
+                _regionSequence.Close();
+            }
+        }
+
+        private void ClearMappedRegions()
+        {
+            OpenRegionWindow();
+            try
+            {
+                Array.Clear(_regionItems);
+                Volatile.Write(ref _regionCount, 0);
+            }
+            finally
+            {
+                _regionSequence.Close();
+            }
+        }
+
+        private void OpenRegionWindow()
+        {
+            if (RankedLock.OrderChecked && !Monitor.IsEntered(_mapsLock))
+                RankedLock.FailOrder("A Unicorn region index edit runs without _mapsLock.");
+            _regionSequence.Open();
+        }
+
+        // The grown arrays hold the same entries, so readers need no window for them.
+        private void EnsureRegionCapacity(int Needed)
+        {
+            if (Needed <= _regionStarts.Length)
+                return;
+
+            int Count = _regionCount;
+            int Size = Math.Max(Needed, _regionStarts.Length * 2);
+            ulong[] Starts = new ulong[Size];
+            MappedRegion?[] Items = new MappedRegion?[Size];
+            Array.Copy(_regionStarts, Starts, Count);
+            Array.Copy(_regionItems, Items, Count);
+            Volatile.Write(ref _regionStarts, Starts);
+            Volatile.Write(ref _regionItems, Items);
         }
 
         public void Dispose()
@@ -2258,57 +2343,46 @@ namespace Brovan.Core.Emulation
                 }
                 catch { }
 
-                _lock.EnterWriteLock();
-                try
+                if (_uc != IntPtr.Zero)
                 {
-                    if (_uc != IntPtr.Zero)
+                    lock (_mapsLock)
                     {
-                        List<MappedRegion> mapsSnapshot;
-                        lock (_mapsLock)
+                        for (int i = 0; i < _regionCount; i++)
                         {
-                            mapsSnapshot = _mappedRegions.ToList();
-                        }
-
-                        foreach (var region in mapsSnapshot)
-                        {
+                            MappedRegion region = _regionItems[i]!;
                             try { uc_mem_unmap(_uc, region.Address, new UIntPtr(region.Size)); } catch { }
                         }
+                    }
 
-                        List<IntPtr> hooksSnapshot;
-                        lock (_hooksLock)
-                        {
-                            hooksSnapshot = HooksList.ToList();
-                        }
+                    List<IntPtr> hooksSnapshot;
+                    lock (_hooksLock)
+                    {
+                        hooksSnapshot = HooksList.ToList();
+                    }
 
-                        foreach (var hook in hooksSnapshot)
-                        {
-                            try { uc_hook_del(_uc, hook); } catch { }
-                            lock (_hooksLock) { HooksList.Remove(hook); }
-                        }
+                    foreach (var hook in hooksSnapshot)
+                    {
+                        try { uc_hook_del(_uc, hook); } catch { }
+                        lock (_hooksLock) { HooksList.Remove(hook); }
+                    }
 
-                        if (ReportDirectWindow)
-                            ReportDirectWindowState(true);
+                    if (ReportDirectWindow)
+                        ReportDirectWindowState(true);
 
+                    lock (_mapsLock)
+                    {
                         try { uc_close(_uc); } catch { }
                         _uc = IntPtr.Zero;
 
-                        lock (_mapsLock)
-                        {
-                            foreach (KeyValuePair<IntPtr, BackingBlock> Entry in _blocks)
-                                FreeBlock(Entry.Key, Entry.Value);
-                            _blocks.Clear();
-                            _mappedRegions.Clear();
-                            InvalidateRegionIndex();
-                            _pendingFrees.Clear();
-                            _discardRuns.Clear();
-                            _pendingFreeBytes = 0;
-                        }
-                        lock (_hooksLock) { HooksList.Clear(); }
+                        ClearMappedRegions();
+                        foreach (KeyValuePair<IntPtr, BackingBlock> Entry in _blocks)
+                            FreeBlock(Entry.Key, Entry.Value);
+                        _blocks.Clear();
+                        _pendingFrees.Clear();
+                        _discardRuns.Clear();
+                        _pendingFreeBytes = 0;
                     }
-                }
-                finally
-                {
-                    _lock.ExitWriteLock();
+                    lock (_hooksLock) { HooksList.Clear(); }
                 }
             }
             finally

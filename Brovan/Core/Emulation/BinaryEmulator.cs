@@ -4543,7 +4543,7 @@ namespace Brovan.Core.Emulation
             foreach (RankedLock Lock in _rankedLocks)
                 Lock.Report();
             AddressSpace.Lock.Report();
-            AddressSpace.ReportStats();
+            ReadSequenceStats.ReportAll();
         }
 
         public ulong AlignToPageSize(ulong Size)
