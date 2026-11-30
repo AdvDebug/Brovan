@@ -30,6 +30,8 @@
     <UnicornPatchFile Include="$(UnicornPatchDir)brovan_mem_hooks.inc.h" />
     <UnicornPatchFile Include="$(UnicornPatchDir)brovan_parallel.inc.h" />
     <UnicornPatchFile Include="$(UnicornPatchDir)brovan_atomic.inc.h" />
+    <UnicornPatchFile Include="$(UnicornPatchDir)brovan_order.inc.h" />
+    <UnicornPatchFile Include="$(UnicornPatchDir)brovan_order_arm64.inc.c" />
     <UnicornPatchFile Include="$(UnicornPatchDir)brovan_processor.inc.h" />
     <UnicornPatchFile Include="$(UnicornPatchDir)brovan_retire.inc.c" />
     <UnicornPatchFile Include="$(UnicornPatchDir)brovan_dispatch.inc.c" />

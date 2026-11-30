@@ -151,9 +151,10 @@ static uint32_t brov_blob_switches(void)
 
 static uint64_t brov_host_fingerprint(struct uc_struct *uc)
 {
-    uint64_t v[6];
+    uint64_t v[7];
     int n = 0;
 
+    v[n++] = uc->tcg_ctx->brov_host_order;
     v[n++] = sizeof(void *);
     v[n++] = uc->qemu_real_host_page_size;
     v[n++] = (uint64_t)TARGET_PAGE_SIZE;

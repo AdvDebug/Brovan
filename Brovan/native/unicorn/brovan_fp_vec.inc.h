@@ -787,9 +787,11 @@ static void brov_gen_vecmem(DisasContext *s, TCGOpcode opc, TCGv_vec reg)
 {
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
 
-    tcg_gen_req_mo(tcg_ctx, opc == INDEX_op_qemu_ld_v128 ? TCG_MO_LD_LD | TCG_MO_ST_LD : TCG_MO_LD_ST | TCG_MO_ST_ST);
+    brov_gen_order_before(tcg_ctx, NULL,
+                          opc == INDEX_op_qemu_ld_v128 ? TCG_MO_LD_LD | TCG_MO_ST_LD : TCG_MO_LD_ST | TCG_MO_ST_ST);
     tcg_gen_op4(tcg_ctx, opc, tcgv_vec_arg(tcg_ctx, reg), tcgv_i64_arg(tcg_ctx, s->A0),
                 offsetof(CPUX86State, xmm_t0), s->mem_index);
+    brov_gen_order_after(tcg_ctx);
     check_exit_request(tcg_ctx);
 }
 

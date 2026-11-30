@@ -2,19 +2,28 @@
 
 #include <ucontext.h>
 
-/* The only register-offset load or store with base x28 and offset x3, followed by a b. */
+static bool brov_direct_site_access(uint32_t insn)
+{
+    if ((insn & 0x3b200c00u) == 0x38200800u) {
+        return ((insn >> 5) & 31u) == 28u && ((insn >> 16) & 31u) == 3u;
+    }
+    if ((insn & 0x3ffffc00u) == 0x38bfc000u || (insn & 0x3ffffc00u) == 0x089ffc00u) {
+        return ((insn >> 5) & 31u) == 3u;
+    }
+    return false;
+}
+
+/* The only register-offset load or store with base x28 and offset x3, and the only LDAPR or STLR with base x3
+ * (brovan_order.inc.h), each followed by a b. */
 static bool brov_direct_site_at(uintptr_t pc, uintptr_t code_lo, uintptr_t code_hi)
 {
-    uint32_t insn;
     uint32_t next;
 
     if ((pc & 3) != 0 || pc < code_lo || code_hi - pc < 8) {
         return false;
     }
-    insn = *(const uint32_t *)pc;
     next = *(const uint32_t *)(pc + 4);
-    return (insn & 0x3b200c00u) == 0x38200800u && ((insn >> 5) & 31u) == 28u && ((insn >> 16) & 31u) == 3u &&
-           (next & 0xfc000000u) == 0x14000000u;
+    return brov_direct_site_access(*(const uint32_t *)pc) && (next & 0xfc000000u) == 0x14000000u;
 }
 
 static uintptr_t brov_direct_site_probe(uintptr_t pc)

@@ -480,6 +480,28 @@ replace-all|qemu/accel/tcg/cpu-exec.c|curr_cflags()|curr_cflags(cpu->uc)
 replace-all|qemu/accel/tcg/tcg-runtime.c|curr_cflags()|curr_cflags(cpu->uc)
 replace-all|qemu/accel/tcg/translate-all.c|curr_cflags()|curr_cflags(cpu->uc)
 
+# The guest memory order of parallel blocks (brovan_order.inc.h). Every guest memory op asks for its order through
+# brov_gen_order_before and brov_gen_order_after. On an aarch64 host with LRCPC (read in tcg_target_init) a plain
+# access becomes LDAPR or STLR, the TLB compare and the window check require natural alignment for it, a signed one
+# is extended after the paths join, and the slow path fences in load_helper and store_helper. load_helper's body is
+# renamed and a wrapper with its own parameter names keeps the name for the callers.
+copy|brovan_order.inc.h|include/brovan_order.inc.h
+copy|brovan_order_arm64.inc.c|include/brovan_order_arm64.inc.c
+insert-after|qemu/include/tcg/tcg-op.h|void tcg_gen_mb(TCGContext *tcg_ctx, TCGBar);|#include "brovan_order.inc.h"
+replace-all|qemu/tcg/tcg-op.c|tcg_gen_req_mo(tcg_ctx, TCG_MO_|brov_gen_order_before(tcg_ctx, &memop, TCG_MO_
+replace-all|qemu/tcg/tcg-op.c|    check_exit_request(tcg_ctx);|    brov_gen_order_after(tcg_ctx); check_exit_request(tcg_ctx);
+insert-before|qemu/tcg/aarch64/tcg-target.inc.c|#include "brovan_direct_arm64.inc.c"|#include "brovan_order_arm64.inc.c"
+replace-all|qemu/tcg/aarch64/tcg-target.inc.c|    unsigned a_bits = get_alignment_bits(opc);|    unsigned a_bits = (opc & BROV_MO_RCPC) != 0 ? (unsigned)(opc & MO_SIZE) : get_alignment_bits(opc);
+replace-all|qemu/tcg/aarch64/tcg-target.inc.c|    tcg_out_qemu_ld_direct(s, memop, ext, data_reg,|    brov_out_ld_access(s, memop, ext, data_reg,
+replace-all|qemu/tcg/aarch64/tcg-target.inc.c|    tcg_out_qemu_st_direct(s, memop, data_reg,|    brov_out_st_access(s, memop, data_reg,
+insert-after|qemu/tcg/aarch64/tcg-target.inc.c|s->code_ptr, label_ptr); brov_direct_done(s, brov_done);|    brov_out_ld_extend(s, memop, ext, data_reg);
+insert-in-body|qemu/tcg/aarch64/tcg-target.inc.c|static void tcg_target_init(TCGContext *s)|    s->brov_host_order = brov_order_probe();
+insert-after|qemu/accel/tcg/cputlb.c|#include "brovan_notdirty.inc.h"|#define BROV_ORDER_SLOW_PATH
+insert-after|qemu/accel/tcg/cputlb.c|#define BROV_ORDER_SLOW_PATH|#include "brovan_order.inc.h"
+replace-all|qemu/accel/tcg/cputlb.c|load_helper(CPUArchState *env, target_ulong addr, TCGMemOpIdx oi,|brov_load_helper_body(CPUArchState *env, target_ulong addr, TCGMemOpIdx oi,
+insert-before|qemu/accel/tcg/cputlb.c|static uint64_t full_ldub_mmu(CPUArchState *env, target_ulong addr,|static inline uint64_t load_helper(CPUArchState *brov_env, target_ulong brov_addr, TCGMemOpIdx brov_oi, uintptr_t brov_ra, MemOp brov_op, bool brov_code, FullLoadHelper *brov_full) { uint64_t brov_v = brov_load_helper_body(brov_env, brov_addr, brov_oi, brov_ra, brov_op, brov_code, brov_full); brov_order_slow_load(brov_env, brov_addr, brov_oi, brov_op, brov_code); return brov_v; }
+insert-in-body|qemu/accel/tcg/cputlb.c|store_helper(CPUArchState *env, target_ulong addr, uint64_t val,|    brov_order_slow_store(env, addr, oi, op);
+
 # The exclusive step. EXCP_ATOMIC makes the next block one instruction without CF_PARALLEL, inside the same run, and
 # a run that ends drops a step it did not take.
 insert-after|qemu/softmmu/cpus.c|r = cpu_exec(uc, cpu);|            brov_atomic_step_take(cpu, r);
@@ -515,7 +537,7 @@ replace-all|qemu/accel/tcg/translate-all.c|atomic_and((long *)&tb->jmp_dest[n],|
 insert-after|qemu/include/qemu/atomic128.h|#include "int128.h"|#include "atomic.h"
 replace-all|qemu/include/qemu/atomic128.h|    Int128 save = *ptr;|    Int128 save; uint64_t brov_lo, brov_hi; brov_msvc_cmpxchg16(ptr, int128_getlo(cmp), (uint64_t)int128_gethi(cmp), int128_getlo(new), (uint64_t)int128_gethi(new), &brov_lo, &brov_hi); save = int128_make128(brov_lo, (uint64_t)brov_hi); return save;
 
-# Brovan's own guest memory ops ask for the barrier the guest memory order needs, as tcg_gen_qemu_ld and st do.
+# Brovan's own guest memory ops ask for their order through brov_gen_order_before, as tcg_gen_qemu_ld and st do.
 replace-all|qemu/tcg/tcg-op.c|static void tcg_gen_req_mo(TCGContext *tcg_ctx, TCGBar type)|extern void tcg_gen_req_mo(TCGContext *tcg_ctx, TCGBar type)
 insert-after|qemu/include/tcg/tcg-op.h|void tcg_gen_mb(TCGContext *tcg_ctx, TCGBar);|void tcg_gen_req_mo(TCGContext *tcg_ctx, TCGBar type);
 insert-after|qemu/x86_64.h|#define tcg_gen_mb tcg_gen_mb_x86_64|#define tcg_gen_req_mo tcg_gen_req_mo_x86_64

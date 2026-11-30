@@ -64,7 +64,8 @@ void brov_window_check_store(struct uc_struct *uc, uint64_t guest, void *host, u
     X(NO_JMP_INLINE)                                                           \
     X(NO_JMP_STUB)                                                             \
     X(NO_JMP_FAST)                                                             \
-    X(NO_XMM_GLOBALS)
+    X(NO_XMM_GLOBALS)                                                          \
+    X(NO_LRCPC)
 
 #define BROV_SWITCH_ID(name) BROV_SWITCH_##name,
 #define BROV_SWITCH_ENV(name) "BROVAN_" #name,
@@ -447,7 +448,8 @@ static inline uint64_t brov_jmp_key(uint64_t pc, unsigned id)
 }
 
 /* One processor's counts, in the order brov_processor_counts gives them: why an exclusive step ran, then the events
- * with several processors. */
+ * with several processors, then the RCPC accesses translated and those that took the slow path unaligned
+ * (brovan_order.inc.h). */
 enum {
     BROV_ATOMIC_UNALIGNED,
     BROV_ATOMIC_PAGE,
@@ -459,6 +461,8 @@ enum {
     BROV_SMP_SECTIONS_REFUSED,
     BROV_SMP_PENDING_EXITS,
     BROV_SMP_CODE_ALIAS_STORES,
+    BROV_SMP_RCPC_ACCESSES,
+    BROV_SMP_RCPC_UNALIGNED,
     BROV_PROC_COUNTS
 };
 #define BROV_ATOMIC_REASONS BROV_SMP_MAP_SYNCS
@@ -533,6 +537,8 @@ typedef void (*brov_exclusive_give_fn)(void *user, uint32_t id);
     ((intptr_t)offsetof(ArchCPU, neg.brov_insn_budget) - (intptr_t)offsetof(ArchCPU, env))
 
 #define BROVAN_TCG_FIELDS                                                      \
+    uint8_t brov_host_order;                                                   \
+    uint8_t brov_order_after;                                                  \
     void **brov_slots;                                                         \
     uint32_t *brov_slot_map;                                                   \
     uint32_t brov_slot_count;                                                  \
