@@ -91,7 +91,9 @@ namespace Brovan.Core.Emulation
         [DllImport("unicorn", EntryPoint = "brov_reg_write", CallingConvention = CallingConvention.Cdecl)]
         public static extern UCErrors brov_reg_write_raw(IntPtr uc, uint id, int Reg, ref byte value);
 
+        // A register read only reads processor state, so it needs no GC transition.
         [DllImport("unicorn", EntryPoint = "brov_reg_read", CallingConvention = CallingConvention.Cdecl)]
+        [SuppressGCTransition]
         public static extern UCErrors brov_reg_read_raw(IntPtr uc, uint id, int Reg, out ulong value);
 
         [DllImport("unicorn", EntryPoint = "brov_reg_read", CallingConvention = CallingConvention.Cdecl)]
@@ -148,7 +150,7 @@ namespace Brovan.Core.Emulation
         public static extern UCErrors brov_flush_pending_ptr(IntPtr uc, out IntPtr pending);
 
         [DllImport("unicorn", CallingConvention = CallingConvention.Cdecl)]
-        public static extern UCErrors brov_flush_run(IntPtr uc);
+        public static extern UCErrors brov_flush_try(IntPtr uc, out int pending);
 
         [DllImport("unicorn", CallingConvention = CallingConvention.Cdecl)]
         public static extern UCErrors uc_hook_add(IntPtr uc, out IntPtr hh, Hooks type, IntPtr callback, IntPtr user_data, ulong begin, ulong end);

@@ -545,7 +545,7 @@ namespace Brovan
                     {
                         if (Patch.BlockHookHandle != IntPtr.Zero)
                         {
-                            Emulator._emulator.RemoveHook(Patch.BlockHookHandle);
+                            RemoveDebuggerHook(Patch.BlockHookHandle);
                             Patch.BlockHookHandle = IntPtr.Zero;
                         }
 
@@ -623,7 +623,7 @@ namespace Brovan
                 return;
 
             if (TempStepHookHandle != IntPtr.Zero)
-                Emulator._emulator.RemoveHook(TempStepHookHandle);
+                RemoveDebuggerHook(TempStepHookHandle);
 
             TempStepHookHandle = IntPtr.Zero;
             TempStepTarget = 0;

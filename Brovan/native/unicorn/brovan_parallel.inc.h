@@ -27,8 +27,9 @@ bool brov_map_sync(CPUState *cpu, bool force);
 /* With more than one processor the exclusive step runs inside the binding's exclusive section, taken before the block
  * is looked up. A processor waiting for the section holds no block and reads no map, so it counts as out of its run
  * for a flush, a retire and another taker (exclusive_waiting). Once it has the section it drops the block it came
- * from and syncs its map, because a flush or a removal may have run while it waited. A refused take ends the run, and
- * the lock op raises EXCP_ATOMIC again when its thread next runs. */
+ * from and syncs its map, because a flush or a removal may have run while it waited. A flush that counted it as out
+ * can still run when the take returns, so a take while a block flush is pending is given back. A refused take ends the
+ * run, and the lock op raises EXCP_ATOMIC again when its thread next runs. */
 static inline bool brov_exclusive_take(CPUState *cpu, uint32_t cflags, TranslationBlock **last_tb)
 {
     struct uc_struct *uc = cpu->uc;
@@ -43,6 +44,13 @@ static inline bool brov_exclusive_take(CPUState *cpu, uint32_t cflags, Translati
     taken = uc->brov_excl_take(uc->brov_excl_user, cpu->brov_run.id);
     smp_mb();
     atomic_set(&cpu->brov_run.exclusive_waiting, 0);
+    if (taken) {
+        smp_mb();
+        if (atomic_rcu_read(&uc->brov_flush_pending) != 0) {
+            uc->brov_excl_give(uc->brov_excl_user, cpu->brov_run.id);
+            taken = false;
+        }
+    }
     if (!taken) {
         brov_proc_count(cpu, BROV_SMP_SECTIONS_REFUSED);
         brov_stop_cpu(cpu);

@@ -371,6 +371,13 @@ namespace Brovan.Core.Emulation
         void EnteringGuest();
 
         void LeftGuest();
+
+        // A backend whose deferred frees wait for its runs calls this when one ends while frees wait.
+        void DeferredFreesMayHavePassed();
+
+        // Several scheduler workers run guest code at once, so a backend whose run contains its callbacks takes its
+        // concurrent paths.
+        bool RunsSeveralWorkers { get; }
     }
 
     public static class InternalPages
@@ -1495,6 +1502,16 @@ namespace Brovan.Core.Emulation
         {
         }
 
+        // Without residency each scheduler worker runs one processor, and this makes it the calling thread's own.
+        void SelectWorker(int worker)
+        {
+        }
+
+        // Without residency: ends the run in progress on the worker's processor.
+        void StopWorkerProcessor(int worker)
+        {
+        }
+
         void StopAllProcessors()
         {
         }
@@ -1509,9 +1526,13 @@ namespace Brovan.Core.Emulation
         bool HasDeferredFrees => false;
 
         /// <summary>
-        /// The caller holds no pointer into guest memory. True while what stays deferred is over its budget.
+        /// The caller holds no pointer into guest memory. True while the caller must wait again: what stays deferred
+        /// is over its budget, or blocks new runs. Never waits.
         /// </summary>
         bool CompleteDeferredFrees(bool all) => false;
+
+        // True on a thread whose processor is inside its run, as in a hook of a backend whose run contains its hooks.
+        bool IsInsideRun => false;
 
         IGuestKernel GuestKernel => null;
 
@@ -1530,14 +1551,17 @@ namespace Brovan.Core.Emulation
             return true;
         }
 
-        void SetSyscallReturnRegisters(ulong ReturnRip)
+        // Returns the RFLAGS that R11 takes, so the exit path reads it once.
+        ulong SetSyscallReturnRegisters(ulong ReturnRip)
         {
+            ulong Flags = ReadRegister(Registers.UC_X86_REG_RFLAGS);
             WriteRegister(Registers.UC_X86_REG_RCX, ReturnRip);
-            WriteRegister(Registers.UC_X86_REG_R11, ReadRegister(Registers.UC_X86_REG_RFLAGS));
+            WriteRegister(Registers.UC_X86_REG_R11, Flags);
             WriteRegister(Registers.UC_X86_REG_R8, ReadRegister(Registers.UC_X86_REG_RSP));
             WriteRegister(Registers.UC_X86_REG_RDX, 0UL);
             WriteRegister(Registers.UC_X86_REG_R9, 0UL);
             WriteRegister(Registers.UC_X86_REG_R10, 0UL);
+            return Flags;
         }
 
         CPUFlags GetCPUFlags();

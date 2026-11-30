@@ -287,7 +287,10 @@ struct brov_ops {
     struct CPUState *(*create_cpu)(struct uc_struct *uc, uint32_t block_entries);
     void (*release_cpu)(struct CPUState *cpu);
     void (*flush_cpu)(struct CPUState *cpu);
+    void (*sync_cpu)(struct CPUState *cpu);
     void (*reset_write)(struct uc_struct *uc, uint64_t guest, uint64_t size);
+    void (*commit_hold)(struct uc_struct *uc);
+    void (*commit_release)(struct uc_struct *uc);
 };
 
 /* One jump cache entry. See brovan_tcg_budget.inc.h.
@@ -376,6 +379,7 @@ typedef struct brov_proc_tail {
     bool fetch_retry;                                                          \
     bool emulation_done;                                                       \
     bool stop_request;                                                         \
+    bool stop_local;                                                           \
     bool quit_request;                                                         \
     bool skip_sync_pc_on_exit;
 
@@ -477,6 +481,12 @@ typedef struct brov_retire_state {
 
 typedef void (*brov_retire_fn)(void *p, void *arg);
 
+/* A processor inside a run, with its run sequence (brovan_retire.inc.c). */
+typedef struct brov_run_seen {
+    uint32_t id;
+    uint64_t seq;
+} brov_run_seen;
+
 /* The binding's exclusive section (brov_set_exclusive). take returns false to refuse. Neither may throw. */
 typedef bool (*brov_exclusive_take_fn)(void *user, uint32_t id);
 typedef void (*brov_exclusive_give_fn)(void *user, uint32_t id);
@@ -501,11 +511,15 @@ typedef void (*brov_exclusive_give_fn)(void *user, uint32_t id);
     uintptr_t brov_tb_owner;                                                   \
     uint32_t brov_tb_depth;                                                    \
     int brov_flush_pending;                                                    \
-    int brov_flushing;                                                         \
+    bool brov_flush_taken;                                                     \
+    uint32_t brov_flush_waits;                                                 \
+    brov_run_seen brov_flush_wait[BROV_MAX_PROCESSORS];                        \
     struct brov_retired *brov_retired;                                         \
     int brov_retire_lock;                                                      \
     brov_retire_state brov_retire_counts;                                      \
     struct FlatView *brov_view_copy;                                           \
+    uint32_t brov_commit_hold;                                                 \
+    GArray *brov_held_regions;                                                 \
     uint64_t brov_map_version;                                                 \
     brov_exclusive_take_fn brov_excl_take;                                     \
     brov_exclusive_give_fn brov_excl_give;                                     \
@@ -627,10 +641,11 @@ void brov_tb_release(struct uc_struct *uc);
 void brov_tb_landing(struct CPUState *cpu);
 void brov_tb_check(bool held);
 bool brov_tb_flush_deferred(struct uc_struct *uc);
-void brov_wait_runs_out(struct uc_struct *uc);
 void brov_retire(struct uc_struct *uc, brov_retire_fn fn, void *p, void *arg, size_t bytes, bool own_run);
 void brov_retire_close(struct uc_struct *uc);
 struct list;
+void *brov_list_append(struct list *list, void *data);
+void *brov_list_insert(struct list *list, void *data);
 bool brov_list_retire(struct uc_struct *uc, struct list *list, void *data);
 bool brov_alias_slow_stores(struct uc_struct *uc, uintptr_t host, uint64_t size);
 void brov_alias_slow_now(struct uc_struct *uc, uintptr_t host, uint64_t size);

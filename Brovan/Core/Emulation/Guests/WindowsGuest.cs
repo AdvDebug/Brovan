@@ -28,6 +28,12 @@ namespace Brovan.Core.Emulation.Guests
 
         public bool SupportsConcurrentSyscalls => true;
 
+        // The control-flow trace of the instruction hook walks the module list, and the KUSER hook without host
+        // pointers writes through the backend under KernelLock.
+        public bool InRunCallbacksAllowWorkers(BinaryEmulator Instance)
+            => !Instance.Debug && (Instance.Settings.Flags & LogFlags.General) == 0
+               && WinHelper?.KuserSharedData?.HasHostPointers != false;
+
         public ulong StackSize { get; private set; }
         private ulong StackCommit;
         private bool RandomizeThreadStacks = true;
@@ -806,12 +812,13 @@ namespace Brovan.Core.Emulation.Guests
 
         // NT returns from every x64 system call with rcx, rdx and r8 to r11 set as KiSystemServiceExit sets them.
         // A waiting thread keeps its arguments for the retry, and a handler that moved RIP set its own context.
-        private void SetSyscallExitRegisters(BinaryEmulator Instance, ulong SyscallRip, bool Waiting)
+        // Returns the flags it read, or null when it set nothing.
+        private ulong? SetSyscallExitRegisters(BinaryEmulator Instance, ulong SyscallRip, bool Waiting)
         {
             if (!Instance.IsX64Guest || Waiting || Instance.ReadRegister(Instance.IPRegister) != SyscallRip)
-                return;
+                return null;
 
-            Instance._emulator.SetSyscallReturnRegisters(SyscallRip + 2);
+            return Instance._emulator.SetSyscallReturnRegisters(SyscallRip + 2);
         }
 
         private static void SetSyscallExitContext(CpuContext Context)
@@ -1012,9 +1019,9 @@ namespace Brovan.Core.Emulation.Guests
                 if (!SuppressStatusWrite)
                     SetLastWinErrorRegister(Instance, Status);
 
-                SetSyscallExitRegisters(Instance, Rip, Waiting);
+                ulong? ExitFlags = SetSyscallExitRegisters(Instance, Rip, Waiting);
                 if (!Waiting)
-                    RaiseSysretSingleStep(Instance, Rip, Entry.Handler);
+                    RaiseSysretSingleStep(Instance, Rip, Entry.Handler, ExitFlags);
                 return true;
             }
             catch (Exception ex)
@@ -1036,12 +1043,12 @@ namespace Brovan.Core.Emulation.Guests
         }
 
         // NT returns from a system call with sysretq, which traps on TF before the next instruction runs.
-        private void RaiseSysretSingleStep(BinaryEmulator Instance, ulong SyscallRip, IWinSyscall Handler)
+        private void RaiseSysretSingleStep(BinaryEmulator Instance, ulong SyscallRip, IWinSyscall Handler, ulong? ExitFlags)
         {
             if (Instance.IsX86Guest)
                 return;
 
-            ulong EFlags = Instance.ReadRegister(Registers.UC_X86_REG_EFLAGS);
+            ulong EFlags = ExitFlags ?? Instance.ReadRegister(Registers.UC_X86_REG_EFLAGS);
             if ((EFlags & (ulong)CPUFlags.TF) == 0)
                 return;
 

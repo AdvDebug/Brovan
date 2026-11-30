@@ -58,7 +58,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                     Instance._emulator.StopEmulation();
                 else
                 {
-                    Instance._emulator.StopThread(Thread.ThreadId);
+                    Instance.StopThreadRun(Thread);
                     Instance.YieldSliceAfterWake(Thread);
                 }
             }

@@ -328,7 +328,7 @@ namespace Brovan
                         FuncMonReturnHook = FuncMonReturnHookHandler;
                     }
 
-                    IntPtr HookHandle = Emulator._emulator.AddCodeHook(ReturnAddress, ReturnAddress, FuncMonReturnHook);
+                    IntPtr HookHandle = AddDebuggerCodeHook(ReturnAddress, ReturnAddress, FuncMonReturnHook);
                     if (HookHandle != IntPtr.Zero)
                         FuncMonReturnHooks[ReturnAddress] = HookHandle;
                 }

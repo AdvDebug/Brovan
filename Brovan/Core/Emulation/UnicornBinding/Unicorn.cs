@@ -40,7 +40,7 @@ namespace Brovan.Core.Emulation
         private sealed unsafe class UnicornProcessor : GuestProcessor
         {
             public uint Id;
-            public readonly object RegisterLock = new object();
+            public readonly System.Threading.Lock RegisterLock = new();
             public IntPtr[]? XmmSlots;
             public IntPtr[]? X87Slots;
             public IntPtr[]? DirectRegisters;
@@ -52,17 +52,18 @@ namespace Brovan.Core.Emulation
             public long SliceStart;
             public double InstructionsPerMicrosecond = 200;
             public uc_x86_mmr Gdtr;
+            // On WholePass with several workers the run lets go of the run lock, and an exit takes it again.
+            public bool ReleasesRunLock;
         }
 
-        // One host thread runs the engine's processors. A register access reads this, so it is a field, not the pool's
-        // per-thread selection.
+        // With one worker, one host thread runs the engine's processors, and a register access reads this field. With a
+        // processor per worker (SelectWorker) each worker's thread names its own through the pool.
         private UnicornProcessor _current;
-        private UnicornProcessor CurrentProcessor => _current;
-
-        // BROVAN_UNICORN_PROCESSORS=N gives the engine N processors on its one host thread, and each guest thread keeps one.
-        // The engine refuses them without BROVAN_PARALLEL_BLOCKS=1.
-        private static readonly int ProofProcessors =
-            int.TryParse(Environment.GetEnvironmentVariable("BROVAN_UNICORN_PROCESSORS"), out int Count) ? Count : 1;
+        private bool _workerProcessors;
+        private UnicornProcessor CurrentProcessor => _workerProcessors ? (UnicornProcessor)_pool.Current : _current;
+        // The worker count changes only at a scheduler start, with no run in progress, so a run reads it once at its
+        // start and its hooks read this.
+        private bool _runSeveral;
 
         // The host blocks, under _mapsLock. A free waits for the end of the run that may still hold a pointer into it.
         private readonly BackingTable<BackingBlock> _table = new BackingTable<BackingBlock>();
@@ -120,8 +121,20 @@ namespace Brovan.Core.Emulation
         private bool _protectChanged;
         private unsafe int* _flushPending;
         private unsafe BrovRetireState* _retireState;
+        private readonly HostFreeQuiescence _hostFrees;
+        private IBackendHost? _host;
+        // The engine's user pointer for the exclusive section, freed after uc_close.
+        private GCHandle _self;
 
-        private readonly record struct HookEntry(IDisposable Owner, ulong Begin, ulong End, bool InTranslatedCode);
+        [ThreadStatic]
+        private static UnicornProcessor? t_running;
+
+        private readonly record struct HookEntry(IDisposable Owner, ulong Begin, ulong End, bool InTranslatedCode, bool Access);
+
+        private const Hooks AccessHookTypes =
+            Hooks.UC_HOOK_MEM_READ | Hooks.UC_HOOK_MEM_WRITE | Hooks.UC_HOOK_MEM_FETCH | Hooks.UC_HOOK_MEM_READ_AFTER;
+        // Under _hooksLock.
+        private int _accessHooks;
 
         private readonly Dictionary<IntPtr, HookEntry> _hooks = new Dictionary<IntPtr, HookEntry>();
         // A removed hook keeps its owner until the run that can still call it ends.
@@ -130,7 +143,6 @@ namespace Brovan.Core.Emulation
         private readonly List<IDisposable> _strandedHooks = new List<IDisposable>();
         private readonly object _hooksLock = new object();
         private readonly RankedLock _mapsLock = new RankedLock("UnicornMaps", RankedLock.BackendMapsRank);
-        private readonly ReaderWriterLockSlim _emuLock = new ReaderWriterLockSlim();
         private int _disposed;
         private int _disposing;
         public bool NoHooks;
@@ -140,14 +152,16 @@ namespace Brovan.Core.Emulation
 
         public static bool ThrowDisposed = true;
 
-        public Unicorn(Arch arch, Mode mode)
+        // Processors above one need parallel blocks, which the engine refuses once a block exists.
+        public Unicorn(Arch arch, Mode mode, int processors = 1)
         {
             _watch = new WriteWatch(this);
             _pool = new ProcessorPool(this);
-            _gate = new GuestEntryGate(this, _pool);
+            _gate = new GuestEntryGate(this, _pool, callbacksInsideRun: true);
             _current = OpenProcessor(0);
             _frees = new BackingFrees<BackingBlock>(_table, new FreeSite(this));
-            _frees.UseHost(this);
+            _hostFrees = new HostFreeQuiescence(this);
+            _frees.UseHost(_hostFrees);
             _stepStats = OpenStepStats();
             UCErrors Opened = uc_open(arch, mode, out _uc);
 
@@ -156,9 +170,10 @@ namespace Brovan.Core.Emulation
 
             if (Opened != UCErrors.UC_ERR_OK)
                 throw new UnicornException($"Couldn't open a unicorn instance (error {Opened})");
-            OpenRetireState();
+            OpenEnginePointers();
 
-            if (ParallelBlocks)
+            int Processors = Math.Clamp(processors, 1, MemoryBudget.UnicornProcessors);
+            if (ParallelBlocks || Processors > 1)
             {
                 UCErrors Parallel = brov_set_parallel(_uc, 1);
                 if (Parallel != UCErrors.UC_ERR_OK)
@@ -174,12 +189,11 @@ namespace Brovan.Core.Emulation
 
             this.mode = mode;
 
-            if (ProofProcessors > 1)
+            if (Processors > 1)
                 SetExclusiveSection();
-            for (int i = 1; i < ProofProcessors; i++)
+            for (int i = 1; i < Processors; i++)
             {
-                UCErrors Created = brov_processor_create(_uc, (uint)Math.Min(ProofProcessors, MemoryBudget.UnicornProcessors),
-                    MemoryBudget.UnicornBlockEntries, out uint Id);
+                UCErrors Created = brov_processor_create(_uc, (uint)Processors, MemoryBudget.UnicornBlockEntries, out uint Id);
                 if (Created != UCErrors.UC_ERR_OK)
                 {
                     Utils.LogError($"[Unicorn] The engine refused processor {i} ({Created}), so it runs {i}.");
@@ -196,31 +210,69 @@ namespace Brovan.Core.Emulation
 
             _watch = new WriteWatch(this);
             _pool = new ProcessorPool(this);
-            _gate = new GuestEntryGate(this, _pool);
+            _gate = new GuestEntryGate(this, _pool, callbacksInsideRun: true);
             _current = OpenProcessor(0);
             _frees = new BackingFrees<BackingBlock>(_table, new FreeSite(this));
-            _frees.UseHost(this);
+            _hostFrees = new HostFreeQuiescence(this);
+            _frees.UseHost(_hostFrees);
             _stepStats = OpenStepStats();
             _uc = instance;
-            OpenRetireState();
+            OpenEnginePointers();
         }
 
-        // The exclusive step with several processors runs inside this section. One worker runs every processor, so no
-        // other processor is inside while one steps, and the take answers at once.
+        public void UseHost(IBackendHost Host)
+        {
+            _gate.UseHost(Host);
+            _host = Host;
+        }
+
+        // The exclusive step with several processors runs inside this section (GuestEntryGate.TakeSection).
         private unsafe void SetExclusiveSection()
         {
+            _self = GCHandle.Alloc(this);
             UCErrors Error = brov_set_exclusive(_uc, (IntPtr)(delegate* unmanaged[Cdecl]<IntPtr, uint, byte>)&TakeExclusive,
-                (IntPtr)(delegate* unmanaged[Cdecl]<IntPtr, uint, void>)&GiveExclusive, IntPtr.Zero);
+                (IntPtr)(delegate* unmanaged[Cdecl]<IntPtr, uint, void>)&GiveExclusive, GCHandle.ToIntPtr(_self));
             if (Error != UCErrors.UC_ERR_OK)
                 Utils.LogError($"[Unicorn] The engine refused the exclusive section ({Error}), so it runs one processor.");
         }
 
+        // A refused take ends the run in the engine.
         [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })]
-        private static byte TakeExclusive(IntPtr User, uint Id) => 1;
+        private static byte TakeExclusive(IntPtr User, uint Id)
+        {
+            try
+            {
+                Unicorn Owner = (Unicorn)GCHandle.FromIntPtr(User).Target!;
+                return Owner.Disposing || Owner.ProcessorById(Id) is not UnicornProcessor Processor || !Owner._gate.TakeSection(Processor)
+                    ? (byte)0
+                    : (byte)1;
+            }
+            catch (Exception Ex)
+            {
+                Utils.LogError($"[Unicorn] The exclusive section take of processor {Id} failed: {Ex.Message}");
+                return 0;
+            }
+        }
 
         [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })]
         private static void GiveExclusive(IntPtr User, uint Id)
         {
+            try
+            {
+                Unicorn Owner = (Unicorn)GCHandle.FromIntPtr(User).Target!;
+                if (Owner.ProcessorById(Id) is UnicornProcessor Processor)
+                    Owner._gate.GiveSection(Processor);
+            }
+            catch (Exception Ex)
+            {
+                Utils.LogError($"[Unicorn] The exclusive section give of processor {Id} failed: {Ex.Message}");
+            }
+        }
+
+        private UnicornProcessor? ProcessorById(uint Id)
+        {
+            GuestProcessor[] Processors = _pool.Snapshot;
+            return Id < (uint)Processors.Length && ((UnicornProcessor)Processors[Id]).Id == Id ? (UnicornProcessor)Processors[Id] : null;
         }
 
         private UnicornProcessor OpenProcessor(uint Id)
@@ -231,9 +283,24 @@ namespace Brovan.Core.Emulation
             return Processor;
         }
 
+        public void SelectWorker(int Worker)
+        {
+            GuestProcessor[] Processors = _pool.Snapshot;
+            ProcessorPool.Select(Processors[(uint)Worker < (uint)Processors.Length ? Worker : 0]);
+            _workerProcessors = true;
+        }
+
+        public void StopWorkerProcessor(int Worker)
+        {
+            GuestProcessor[] Processors = _pool.Snapshot;
+            if ((uint)Worker < (uint)Processors.Length)
+                _pool.Stop(Processors[Worker]);
+        }
+
         // Core reselects the thread that ran last without loading its context, so each thread keeps one processor.
         internal void SelectThread(uint ThreadId)
         {
+            _workerProcessors = false;
             GuestProcessor[] Processors = _pool.Snapshot;
             if (Processors.Length > 1)
                 _current = (UnicornProcessor)Processors[(ThreadId + (ThreadId >> 2)) % (uint)Processors.Length];
@@ -268,10 +335,12 @@ namespace Brovan.Core.Emulation
                 Processor.RunSequence = (long*)Pointer;
         }
 
-        private unsafe void OpenRetireState()
+        private unsafe void OpenEnginePointers()
         {
             if (brov_retire_state_ptr(_uc, out IntPtr State) == UCErrors.UC_ERR_OK)
                 _retireState = (BrovRetireState*)State;
+            if (brov_flush_pending_ptr(_uc, out IntPtr Pending) == UCErrors.UC_ERR_OK)
+                _flushPending = (int*)Pending;
         }
 
         // uc_close frees what these point to.
@@ -350,6 +419,44 @@ namespace Brovan.Core.Emulation
                 _pool.StopAll();
             else
                 StopRun();
+        }
+
+        // Host memory also waits for the scheduler workers while the host defers its frees, because on Split a worker
+        // reads guest pages between its runs.
+        private sealed class HostFreeQuiescence : IFreeQuiescence
+        {
+            private readonly Unicorn _owner;
+
+            public HostFreeQuiescence(Unicorn Owner) => _owner = Owner;
+
+            private sealed record Composed(QuiescenceSnapshot Runs, QuiescenceSnapshot Workers);
+
+            private IFreeQuiescence Runs => _owner;
+
+            private IBackendHost? Workers => _owner._host is IBackendHost Host && Host.DefersHostFrees ? Host : null;
+
+            public bool DefersHostFrees => true;
+
+            public QuiescenceSnapshot TakeQuiescence()
+            {
+                QuiescenceSnapshot RunSnapshot = Runs.TakeQuiescence();
+                IBackendHost? Host = Workers;
+                return Host == null ? RunSnapshot : new QuiescenceSnapshot(new Composed(RunSnapshot, Host.TakeQuiescence()), Array.Empty<long>());
+            }
+
+            public bool HasPassed(QuiescenceSnapshot Snapshot)
+            {
+                if (Snapshot.Source is not Composed Both)
+                    return Runs.HasPassed(Snapshot);
+
+                return Runs.HasPassed(Both.Runs) && _owner._host!.HasPassed(Both.Workers);
+            }
+
+            public void RequestQuiescentWait()
+            {
+                Runs.RequestQuiescentWait();
+                Workers?.RequestQuiescentWait();
+            }
         }
 
         private sealed class FreeSite : IBackingFreeSite<BackingBlock>
@@ -1652,6 +1759,7 @@ namespace Brovan.Core.Emulation
 
         private void QueueProtect(ulong Address, ulong Size, MemoryProtection Protection)
         {
+            CheckProtectQueueHeld();
             if (Size == 0)
                 return;
 
@@ -1676,8 +1784,15 @@ namespace Brovan.Core.Emulation
             _protectEnd = 0;
         }
 
+        private void CheckProtectQueueHeld()
+        {
+            if (RankedLock.OrderChecked && !_mapsLock.IsHeld)
+                RankedLock.FailOrder("The Unicorn protect queue is used without _mapsLock.");
+        }
+
         private bool FlushProtectRuns()
         {
+            CheckProtectQueueHeld();
             FlushProtect();
             bool Applied = !_protectFailed;
             _protectFailed = false;
@@ -1845,27 +1960,37 @@ namespace Brovan.Core.Emulation
             Processor.SliceStart = System.Diagnostics.Stopwatch.GetTimestamp();
             if (RankedLock.OrderChecked)
                 _runnerThread = Environment.CurrentManagedThreadId;
-            _emuLock.EnterWriteLock();
+            // A stop from another worker can come before the run publishes its generation, so worker runs take the pool's
+            // run protocol. One worker skips it, because it costs on every syscall.
+            bool Protocol = _workerProcessors;
+            if (Protocol)
+                Processor.StopRequested = false;
+            _runSeveral = _gate.RunsSeveralWorkers;
+            Processor.ReleasesRunLock = _runSeveral && _gate.HoldsRunLock;
             try
             {
                 EnsureRunSequence(Processor);
-                _gate.EnterGuest(Processor, false);
+                _gate.EnterGuest(Processor, Processor.ReleasesRunLock);
+                t_running = Processor;
 
                 try
                 {
-                    t_error = brov_emu_start(_uc, Processor.Id, start, end, timeout, new UIntPtr(count));
+                    t_error = Protocol && ProcessorPool.BeginRun(Processor)
+                        ? UCErrors.UC_ERR_OK
+                        : brov_emu_start(_uc, Processor.Id, start, end, timeout, new UIntPtr(count));
                 }
                 finally
                 {
-                    _gate.LeaveGuest(Processor, false);
+                    if (Protocol)
+                        Processor.Running = false;
+                    t_running = null;
+                    _gate.LeaveGuest(Processor, Processor.ReleasesRunLock);
                 }
-                RunPendingFlush();
                 return t_error == UCErrors.UC_ERR_OK;
             }
             finally
             {
-                _emuLock.ExitWriteLock();
-                if (_stepStats != null)
+                if (_stepStats != null && (!_workerProcessors || Processor.Id == 0))
                     RecordSteps(false);
                 UpdateInstructionRate(Processor);
                 CompleteFrees();
@@ -2065,14 +2190,66 @@ namespace Brovan.Core.Emulation
                 ReportDirectWindowState(false);
 
             BrovRetireState* State = _retireState;
-            if (!_frees.HasDeferred && (State == null || Volatile.Read(ref State->Entries) == 0))
+            bool Deferred = HasDeferredFrees;
+            if (!Deferred && (State == null || Volatile.Read(ref State->Entries) == 0))
                 return;
 
+            bool Flushing;
             using (_mapsLock.EnterScope())
             {
+                Flushing = TryFlush();
                 _frees.CompletePassedIfAny();
                 DrainEngineRetires();
             }
+
+            // A run that starts while the flush waits ends at once, so this worker waits for it before its next pass.
+            if (Flushing)
+                _host?.RequestQuiescentWait();
+            if (Deferred)
+                _host?.DeferredFreesMayHavePassed();
+        }
+
+        internal bool RunsSeveralWorkers => _runSeveral;
+
+        // While several workers run, an exit calls into Core outside the guest, so a handler that evicts, holds or waits
+        // for another processor never waits for its own. The run stays open, so frees still wait for it.
+        internal GuestProcessor? LeaveForExit()
+        {
+            if (!_runSeveral || t_running is not UnicornProcessor Processor || !ReferenceEquals(Processor.Pool, _pool))
+                return null;
+
+            _gate.LeaveGuest(Processor, Processor.ReleasesRunLock);
+            return Processor;
+        }
+
+        internal void EnterAfterExit(GuestProcessor? Processor)
+        {
+            if (Processor is UnicornProcessor Left)
+                _gate.EnterGuest(Left, Left.ReleasesRunLock);
+        }
+
+        public bool HasDeferredFrees => FlushPending || _frees.HasDeferred;
+
+        public bool IsInsideRun => t_running is UnicornProcessor Running && ReferenceEquals(Running.Pool, _pool);
+
+        // What waits for the caller's own run cannot complete inside it.
+        public bool CompleteDeferredFrees(bool All)
+        {
+            if (Disposed || IsInsideRun)
+                return false;
+
+            bool Flushing;
+            bool OverBudget;
+            using (_mapsLock.EnterScope())
+            {
+                Flushing = TryFlush();
+                OverBudget = _frees.CompletePassed(All);
+                DrainEngineRetires();
+            }
+
+            if (OverBudget)
+                ((IFreeQuiescence)this).RequestQuiescentWait();
+            return Flushing || OverBudget;
         }
 
         public bool StopEmulation()
@@ -2127,15 +2304,10 @@ namespace Brovan.Core.Emulation
                     return IntPtr.Zero;
                 }
 
-                // Other processors walk the hook lists inside their runs.
                 IntPtr Hook;
-                UCErrors Added;
-                using (HoldProcessorsOutOfGuest())
-                {
-                    Added = Instruction is INSTHooks Kind
-                        ? uc_hook_add(_uc, out Hook, (int)Hooks.UC_HOOK_INSN, Callback, IntPtr.Zero, 1, 0, Kind)
-                        : uc_hook_add(_uc, out Hook, HookType, Callback, IntPtr.Zero, Begin, End);
-                }
+                UCErrors Added = Instruction is INSTHooks Kind
+                    ? uc_hook_add(_uc, out Hook, (int)Hooks.UC_HOOK_INSN, Callback, IntPtr.Zero, 1, 0, Kind)
+                    : uc_hook_add(_uc, out Hook, HookType, Callback, IntPtr.Zero, Begin, End);
                 if (Added == UCErrors.UC_ERR_OK && Hook == IntPtr.Zero)
                     Added = UCErrors.UC_ERR_HOOK;
                 if (!Succeeded(Added))
@@ -2145,7 +2317,13 @@ namespace Brovan.Core.Emulation
                 }
 
                 bool InTranslatedCode = (HookType & (Hooks.UC_HOOK_CODE | Hooks.UC_HOOK_BLOCK)) != 0;
-                _hooks.Add(Hook, new HookEntry(Owner, Begin, End, InTranslatedCode));
+                bool Access = Instruction == null && (HookType & AccessHookTypes) != 0;
+                _hooks.Add(Hook, new HookEntry(Owner, Begin, End, InTranslatedCode, Access));
+
+                // Blocks translated with no access hook take the inline fast path, and the next run start flushes them.
+                // The other processors end their runs for that.
+                if (Access && _accessHooks++ == 0)
+                    _gate.ShootDownGuestTlbs();
                 return Hook;
             }
         }
@@ -2165,13 +2343,12 @@ namespace Brovan.Core.Emulation
                     return false;
                 }
 
-                UCErrors Deleted;
-                using (HoldProcessorsOutOfGuest())
-                    Deleted = uc_hook_del(_uc, Hook);
-                if (!Succeeded(Deleted))
+                if (!Succeeded(uc_hook_del(_uc, Hook)))
                     return false;
 
                 _hooks.Remove(Hook);
+                if (Entry.Access)
+                    _accessHooks--;
             }
 
             bool Dropped = false;
@@ -2345,17 +2522,32 @@ namespace Brovan.Core.Emulation
             return Processor.Budget;
         }
 
-        // A flush asked for inside a run with other processors ends that run and waits here. It frees every block, so
-        // it runs with every processor out of its run.
-        private unsafe void RunPendingFlush()
+        // A block flush asked for inside a run with other processors is pending until the runs in progress have ended.
+        private unsafe bool FlushPending
         {
-            if (_flushPending == null && brov_flush_pending_ptr(_uc, out IntPtr Pointer) == UCErrors.UC_ERR_OK)
-                _flushPending = (int*)Pointer;
-            if (_flushPending == null || Volatile.Read(ref *_flushPending) == 0)
-                return;
+            get
+            {
+                int* Pending = _flushPending;
+                return Pending != null && Volatile.Read(ref *Pending) != 0;
+            }
+        }
 
-            using (_gate.HoldProcessorsOutOfGuest())
-                brov_flush_run(_uc);
+        // Under _mapsLock, which serializes the tries. True while the flush waits for the runs that the try stopped.
+        private bool TryFlush()
+        {
+            if (!FlushPending)
+                return false;
+
+            UCErrors Error = brov_flush_try(_uc, out int Pending);
+            if (Error != UCErrors.UC_ERR_OK)
+            {
+                Utils.LogError($"[Unicorn] The engine refused a pending block flush ({Error}).");
+                return true;
+            }
+
+            if (Pending != 0)
+                DeferredFreeStats.FlushWaited();
+            return Pending != 0;
         }
 
         internal bool GetCodeCacheInfo(out BrovCacheInfo Info)
@@ -2758,7 +2950,8 @@ namespace Brovan.Core.Emulation
         {
             if (RankedLock.OrderChecked && !_mapsLock.IsHeld)
                 RankedLock.FailOrder("A Unicorn region index edit runs without _mapsLock.");
-            if (RankedLock.OrderChecked && AnyProcessorInside() && Environment.CurrentManagedThreadId != _runnerThread)
+            if (RankedLock.OrderChecked && !_gate.RunsSeveralWorkers && AnyProcessorInside() &&
+                Environment.CurrentManagedThreadId != _runnerThread)
                 RankedLock.FailOrder("A Unicorn map change runs on another thread during a run.");
             _regionSequence.Open();
         }
@@ -2774,9 +2967,18 @@ namespace Brovan.Core.Emulation
             return false;
         }
 
-        // The thread that runs the engine keeps a host pointer without _mapsLock. Every other thread holds the lock.
+        // With one worker the thread that runs the engine keeps a host pointer without _mapsLock. With several, a thread
+        // inside its own run, a worker the deferred frees wait for, or a holder of the run lock does. Every other thread
+        // holds _mapsLock.
         private void CheckPointerReader()
         {
+            if (_gate.RunsSeveralWorkers)
+            {
+                if (!IsInsideRun && !_mapsLock.IsHeld && !_gate.HoldsRunLock && _host?.MayReadPagesWithoutLock != true)
+                    RankedLock.FailOrder("A Unicorn host pointer was taken outside its own run and without _mapsLock.");
+                return;
+            }
+
             int Runner = _runnerThread;
             if (Runner != 0 && Environment.CurrentManagedThreadId != Runner && !_mapsLock.IsHeld)
                 RankedLock.FailOrder("A Unicorn host pointer was taken without _mapsLock on a thread that does not run the engine.");
@@ -2848,6 +3050,8 @@ namespace Brovan.Core.Emulation
 
                 _gate.Dispose();
                 _mapsLock.Dispose();
+                if (_self.IsAllocated && _uc == IntPtr.Zero)
+                    _self.Free();
             }
             finally
             {

@@ -112,7 +112,6 @@ namespace Brovan.Core.Emulation
         private readonly List<EmulatedThread> WindowsWakeCandidates = new();
 
         public string LastFunc = string.Empty;
-        public ulong Instruction = 0;
 
         /// <summary>
         /// An indicator to start disassembling instructions. mostly used when debugging something.
@@ -3444,15 +3443,15 @@ namespace Brovan.Core.Emulation
 
         private void InstructionHandler(ulong Address, uint Size)
         {
-            Instruction++;
+            CountInstruction();
+
+            bool CftEnabled = this.Debug || (Settings.Flags & LogFlags.General) != 0;
+            if (!CftEnabled)
+                return;
 
             EmulatedThread Thread = CurrentThread;
             WinSysHelper Helper = WinHelper;
             if (Thread == null || Helper == null || Helper.WinModules.Count == 0)
-                return;
-
-            bool CftEnabled = this.Debug || (Settings.Flags & LogFlags.General) != 0;
-            if (!CftEnabled)
                 return;
 
             ulong PreviousRip = Thread.LastRIP;

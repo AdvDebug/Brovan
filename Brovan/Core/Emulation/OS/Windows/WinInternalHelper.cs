@@ -491,6 +491,12 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         private long LastUpdateTimestamp;
 
+        // The read hook runs inside the reading processor's run, so with host pointers to both pages it takes only this
+        // lock and touches no backend state. The pages are secured, so their backing never moves.
+        private readonly RankedLock ClockLock;
+        private IntPtr KuserPage;
+        private IntPtr SharedPagePointer;
+
         private ulong BaseInterruptTime;
 
         /// <summary>
@@ -565,6 +571,17 @@ namespace Brovan.Core.Emulation.OS.Windows
             _sharedPageSequence = _sharedPageSequence == uint.MaxValue ? 1 : _sharedPageSequence + 1;
 
             // The offset store lands before the sequence that publishes it.
+            if (SharedPagePointer != IntPtr.Zero)
+            {
+                unsafe
+                {
+                    byte* Page = (byte*)SharedPagePointer;
+                    *(ulong*)(Page + OffsetSharedPageOffset) = Offset;
+                    Volatile.Write(ref *(uint*)(Page + OffsetSharedPageSequence), _sharedPageSequence);
+                }
+                return;
+            }
+
             Emulator._emulator.WriteMemory(HypervisorSharedPage + OffsetSharedPageOffset, Offset, 8);
             Emulator._emulator.WriteMemory(HypervisorSharedPage + OffsetSharedPageSequence, _sharedPageSequence, 4);
         }
@@ -572,6 +589,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         public KuserSharedDataManager(BinaryEmulator Emulator)
         {
             this.Emulator = Emulator;
+            ClockLock = new RankedLock("KuserClock", RankedLock.LeafRank, Emulator);
             Initialize();
         }
 
@@ -605,7 +623,34 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             Emulator._emulator.WriteMemory(Emulator.KUSER_SHARED_DATA + (ulong)GetSystemCallOffset(), 0u, 4);
             InstallHypervisorSharedPage();
+            KuserPage = Emulator.GetHostPointer(Emulator.KUSER_SHARED_DATA, PageSize);
+            if (KuserPage != IntPtr.Zero && HypervisorSharedPage != 0)
+            {
+                SharedPagePointer = Emulator.GetHostPointer(HypervisorSharedPage, PageSize);
+                if (SharedPagePointer == IntPtr.Zero)
+                    KuserPage = IntPtr.Zero;
+            }
             UpdateDynamicFields(true);
+        }
+
+        // Without host pointers the refresh writes through the backend, which can take its map lock, so it keeps
+        // KernelLock.
+        internal bool HasHostPointers => KuserPage != IntPtr.Zero;
+
+        private void Refresh()
+        {
+            if (KuserPage == IntPtr.Zero)
+            {
+                using RankedLock.Scope KernelScope = Emulator.EnterKernelLockScope();
+                UpdateDynamicFields(false);
+                return;
+            }
+
+            if (Volatile.Read(ref LastUpdateTimestamp) == Emulator.EmulatedTickCount64)
+                return;
+
+            using RankedLock.Scope ClockScope = ClockLock.EnterScope();
+            UpdateDynamicFields(false);
         }
 
         private void InstallHypervisorSharedPage()
@@ -635,8 +680,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         private bool OnRead(BackendMemoryAccessType Type, ulong Address, uint Size, ulong Value)
         {
-            using RankedLock.Scope KernelScope = Emulator.EnterKernelLockScope();
-            UpdateDynamicFields(false);
+            Refresh();
             return true;
         }
 
@@ -645,11 +689,8 @@ namespace Brovan.Core.Emulation.OS.Windows
         /// </summary>
         public void RefreshIfUnhooked()
         {
-            if (RefreshedOnRead)
-                return;
-
-            using RankedLock.Scope KernelScope = Emulator.EnterKernelLockScope();
-            UpdateDynamicFields(false);
+            if (!RefreshedOnRead)
+                Refresh();
         }
 
         private void FillTimeFields(ulong Offset, Span<byte> Destination)
@@ -690,17 +731,33 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (!Force && Now == LastUpdateTimestamp)
                 return;
 
-            LastUpdateTimestamp = Now;
+            Volatile.Write(ref LastUpdateTimestamp, Now);
 
             ComputeDynamicFields(out ulong SystemTime, out ulong InterruptTime, out ulong TickCountQuad);
 
-            WriteKsystemTimeToMemory(OffsetSystemTime, SystemTime);
-            WriteKsystemTimeToMemory(OffsetInterruptTime, InterruptTime);
-            WriteKsystemTimeToMemory(OffsetTickCountQuad, TickCountQuad);
+            if (KuserPage != IntPtr.Zero)
+            {
+                unsafe
+                {
+                    Span<byte> Page = new Span<byte>((void*)KuserPage, (int)PageSize);
+                    WriteKsystemTimeToSpan(Page, OffsetSystemTime, SystemTime);
+                    WriteKsystemTimeToSpan(Page, OffsetInterruptTime, InterruptTime);
+                    WriteKsystemTimeToSpan(Page, OffsetTickCountQuad, TickCountQuad);
+                    BinaryPrimitives.WriteUInt32LittleEndian(Page.Slice(OffsetTickCountLowDeprecated, 4), (uint)TickCountQuad);
+                    BinaryPrimitives.WriteUInt32LittleEndian(Page.Slice(GetSystemCallOffset(), 4), 0u);
+                    BinaryPrimitives.WriteInt64LittleEndian(Page.Slice(OffsetQpcFrequency, 8), QpcFrequency);
+                }
+            }
+            else
+            {
+                WriteKsystemTimeToMemory(OffsetSystemTime, SystemTime);
+                WriteKsystemTimeToMemory(OffsetInterruptTime, InterruptTime);
+                WriteKsystemTimeToMemory(OffsetTickCountQuad, TickCountQuad);
 
-            Emulator._emulator.WriteMemory(Emulator.KUSER_SHARED_DATA + OffsetTickCountLowDeprecated, (uint)TickCountQuad, 4);
-            Emulator._emulator.WriteMemory(Emulator.KUSER_SHARED_DATA + (ulong)GetSystemCallOffset(), 0u, 4);
-            Emulator._emulator.WriteMemory(Emulator.KUSER_SHARED_DATA + (ulong)OffsetQpcFrequency, (ulong)QpcFrequency, 8);
+                Emulator._emulator.WriteMemory(Emulator.KUSER_SHARED_DATA + OffsetTickCountLowDeprecated, (uint)TickCountQuad, 4);
+                Emulator._emulator.WriteMemory(Emulator.KUSER_SHARED_DATA + (ulong)GetSystemCallOffset(), 0u, 4);
+                Emulator._emulator.WriteMemory(Emulator.KUSER_SHARED_DATA + (ulong)OffsetQpcFrequency, (ulong)QpcFrequency, 8);
+            }
             RefreshSharedPageOffset();
         }
 
@@ -709,9 +766,9 @@ namespace Brovan.Core.Emulation.OS.Windows
             uint Low = (uint)(Value & 0xFFFFFFFF);
             uint High = (uint)(Value >> 32);
 
-            // NT: a reader retries while High1Time differs from High2Time, so High2Time lands first.
+            // NT: a reader retries while High1Time differs from High2Time, so High2Time lands first and High1Time last.
             BitConverter.TryWriteBytes(Page.Slice(Offset + 8, 4), High);
-            BitConverter.TryWriteBytes(Page.Slice(Offset, 4), Low);
+            Volatile.Write(ref MemoryMarshal.AsRef<uint>(Page.Slice(Offset, 4)), Low);
             Volatile.Write(ref MemoryMarshal.AsRef<uint>(Page.Slice(Offset + 4, 4)), High);
         }
 
@@ -1059,15 +1116,17 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (!NeedsSyncFromSyscall())
                 return;
 
-            PollListHead();
+            if (PollDriven)
+                PollListHead();
             Drain();
         }
 
-        // Also read without KernelLock, by a syscall that does not take it.
+        // Also read without KernelLock, by a syscall that does not take it. With several workers the block hook only
+        // counts its edges, and SyncFromSyscall runs the pump under KernelLock.
         internal bool NeedsSyncFromSyscall()
         {
             if (!PollDriven)
-                return false;
+                return Emulator.RunsSeveralWorkers && (PendingSync || PendingRefreshHooks) && Volatile.Read(ref DelayEdges) == 0;
             if (PendingSync || PendingRefreshHooks)
                 return true;
 
@@ -1170,7 +1229,18 @@ namespace Brovan.Core.Emulation.OS.Windows
             return true;
         }
 
-        private void OnBlock(ulong address, uint size) => Drain();
+        private void OnBlock(ulong address, uint size)
+        {
+            if (!Emulator.RunsSeveralWorkers)
+            {
+                Drain();
+                return;
+            }
+
+            int Edges = Volatile.Read(ref DelayEdges);
+            if (Edges > 0 && (PendingSync || PendingRefreshHooks))
+                Volatile.Write(ref DelayEdges, Edges - 1);
+        }
 
         internal void Pump()
         {
@@ -1191,14 +1261,13 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (!PendingSync)
                 return;
 
+            // A list write on another processor during the snapshot sets the flag again.
+            PendingSync = false;
             if (!TrySnapshotAndApply())
             {
                 PendingSync = true;
                 DelayEdges = 2;
-                return;
             }
-
-            PendingSync = false;
         }
 
         private void RefreshLdrHooks()

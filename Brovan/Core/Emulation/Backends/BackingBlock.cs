@@ -530,7 +530,8 @@ namespace Brovan.Core.Emulation
         private const int CompletedIndex = 2;
         private const int WaitTicksIndex = 3;
         private const int OverBudgetIndex = 4;
-        private const int TickIndex = 5;
+        private const int FlushWaitIndex = 5;
+        private const int TickIndex = 6;
 
         private static readonly PeriodicStats Log = new PeriodicStats("BROVAN_DEFERRED_FREE_STATS", "Deferred host frees:", Describe);
         private static readonly StatsSlots Slots = new StatsSlots(TickIndex + 1);
@@ -564,6 +565,13 @@ namespace Brovan.Core.Emulation
                 Slots.Current.Values[OverBudgetIndex]++;
         }
 
+        // A block flush is a deferred free of translated code.
+        internal static void FlushWaited()
+        {
+            if (Log.Enabled)
+                Slots.Current.Values[FlushWaitIndex]++;
+        }
+
         private static void Describe(StringBuilder sb)
         {
             long Completed = Slots.Sum(CompletedIndex);
@@ -572,7 +580,8 @@ namespace Brovan.Core.Emulation
               .Append(" bytes=").Append(Slots.Sum(SealedBytesIndex))
               .Append(" completed=").Append(Completed)
               .Append(" meanWaitUs=").Append(WaitUs.ToString("F1"))
-              .Append(" overBudget=").Append(Slots.Sum(OverBudgetIndex));
+              .Append(" overBudget=").Append(Slots.Sum(OverBudgetIndex))
+              .Append(" flushWaits=").Append(Slots.Sum(FlushWaitIndex));
         }
     }
 }

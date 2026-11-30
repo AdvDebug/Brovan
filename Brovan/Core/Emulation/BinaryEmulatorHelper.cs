@@ -158,6 +158,9 @@ namespace Brovan.Core.Emulation
         void OnThreadTerminated(BinaryEmulator Instance, EmulatedThread Thread);
         // Checkable under the scheduler lock, but KernelLock sees more. The answer can change while the wait lasts.
         bool WaitPrefersKernelLock(BinaryEmulator Instance, EmulatedThread Thread) => false;
+
+        // False while a guest callback that runs inside its processor's run reads state that other workers change.
+        bool InRunCallbacksAllowWorkers(BinaryEmulator Instance) => true;
         // Runs under SchedulerLock alone, after the state is Terminated.
         void OnThreadEnded(BinaryEmulator Instance, EmulatedThread Thread) { }
         // Runs under SchedulerLock and reads only scheduler state.

@@ -170,6 +170,14 @@ namespace Brovan
         public static bool Debug { get => Session.Debug; set => Session.Debug = value; }
         public static bool IsQuickMode { get => Session.IsQuickMode; set => Session.IsQuickMode = value; }
 
+        public static IntPtr AddDebuggerCodeHook(ulong Begin, ulong End, CodeHookCallback Callback)
+            => Emulator.AddDebuggerCodeHook(Begin, End, Callback);
+
+        public static IntPtr AddDebuggerMemoryHook(ulong Begin, ulong End, BackendHookType Type, MemoryHookCallback Callback)
+            => Emulator.AddDebuggerMemoryHook(Begin, End, Type, Callback);
+
+        public static bool RemoveDebuggerHook(IntPtr Hook) => Emulator.RemoveDebuggerHook(Hook);
+
         public static CodeHookCallback InstructionHook { get => Hooks.InstructionHook; set => Hooks.InstructionHook = value; }
         public static CodeHookCallback BpHook { get => Hooks.BreakpointHook; set => Hooks.BreakpointHook = value; }
         public static CodeHookCallback StepHookDelegate { get => Hooks.StepHookDelegate; set => Hooks.StepHookDelegate = value; }

@@ -49,7 +49,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             }
             else
             {
-                Instance._emulator.StopThread(TargetThread.ThreadId);
+                Instance.StopThreadRun(TargetThread);
             }
 
             return NTSTATUS.STATUS_SUCCESS;

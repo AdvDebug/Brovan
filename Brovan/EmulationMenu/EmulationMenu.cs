@@ -441,7 +441,7 @@ namespace Brovan.EmulationMenu
             if (MemoryHook == null)
                 MemoryHook = GeneralMemoryHook;
 
-            GeneralMemoryHookHandle = Emulator._emulator.AddMemoryHook(1, 0, BackendHookType.MemoryRead | BackendHookType.MemoryWrite, MemoryHook);
+            GeneralMemoryHookHandle = AddDebuggerMemoryHook(1, 0, BackendHookType.MemoryRead | BackendHookType.MemoryWrite, MemoryHook);
             return GeneralMemoryHookHandle != IntPtr.Zero;
         }
 
@@ -454,7 +454,7 @@ namespace Brovan.EmulationMenu
 
             if ((Watchpoint.Type & MemoryWatchType.Read) != 0)
             {
-                Watchpoint.ReadHookHandle = Emulator._emulator.AddMemoryHook(Watchpoint.Address, EndAddress, BackendHookType.MemoryRead, WatchMemoryHook);
+                Watchpoint.ReadHookHandle = AddDebuggerMemoryHook(Watchpoint.Address, EndAddress, BackendHookType.MemoryRead, WatchMemoryHook);
                 if (Watchpoint.ReadHookHandle == IntPtr.Zero)
                 {
                     RemoveWatchpointHooks(Watchpoint);
@@ -464,7 +464,7 @@ namespace Brovan.EmulationMenu
 
             if ((Watchpoint.Type & MemoryWatchType.Write) != 0)
             {
-                Watchpoint.WriteHookHandle = Emulator._emulator.AddMemoryHook(Watchpoint.Address, EndAddress, BackendHookType.MemoryWrite, WatchMemoryHook);
+                Watchpoint.WriteHookHandle = AddDebuggerMemoryHook(Watchpoint.Address, EndAddress, BackendHookType.MemoryWrite, WatchMemoryHook);
                 if (Watchpoint.WriteHookHandle == IntPtr.Zero)
                 {
                     RemoveWatchpointHooks(Watchpoint);
@@ -474,7 +474,7 @@ namespace Brovan.EmulationMenu
 
             if ((Watchpoint.Type & MemoryWatchType.Fetch) != 0)
             {
-                Watchpoint.FetchHookHandle = Emulator._emulator.AddMemoryHook(Watchpoint.Address, EndAddress, BackendHookType.MemoryFetch, WatchMemoryHook);
+                Watchpoint.FetchHookHandle = AddDebuggerMemoryHook(Watchpoint.Address, EndAddress, BackendHookType.MemoryFetch, WatchMemoryHook);
                 if (Watchpoint.FetchHookHandle == IntPtr.Zero)
                 {
                     RemoveWatchpointHooks(Watchpoint);
@@ -489,19 +489,19 @@ namespace Brovan.EmulationMenu
         {
             if (Watchpoint.ReadHookHandle != IntPtr.Zero)
             {
-                Emulator._emulator.RemoveHook(Watchpoint.ReadHookHandle);
+                RemoveDebuggerHook(Watchpoint.ReadHookHandle);
                 Watchpoint.ReadHookHandle = IntPtr.Zero;
             }
 
             if (Watchpoint.WriteHookHandle != IntPtr.Zero)
             {
-                Emulator._emulator.RemoveHook(Watchpoint.WriteHookHandle);
+                RemoveDebuggerHook(Watchpoint.WriteHookHandle);
                 Watchpoint.WriteHookHandle = IntPtr.Zero;
             }
 
             if (Watchpoint.FetchHookHandle != IntPtr.Zero)
             {
-                Emulator._emulator.RemoveHook(Watchpoint.FetchHookHandle);
+                RemoveDebuggerHook(Watchpoint.FetchHookHandle);
                 Watchpoint.FetchHookHandle = IntPtr.Zero;
             }
         }
@@ -613,7 +613,7 @@ namespace Brovan.EmulationMenu
 
             if (InstrHookHandle == IntPtr.Zero)
             {
-                InstrHookHandle = Emulator._emulator.AddCodeHook(1, 0, InstructionHook);
+                InstrHookHandle = AddDebuggerCodeHook(1, 0, InstructionHook);
                 if (InstrHookHandle == IntPtr.Zero)
                     PrintHighlight($"[-] Failed to install instruction tracing hook. Last unicorn error: {Emulator.GetLastError()}", true);
             }
@@ -623,7 +623,7 @@ namespace Brovan.EmulationMenu
         {
             if (InstrHookHandle != IntPtr.Zero)
             {
-                Emulator._emulator.RemoveHook(InstrHookHandle);
+                RemoveDebuggerHook(InstrHookHandle);
                 InstrHookHandle = IntPtr.Zero;
             }
         }
@@ -638,7 +638,7 @@ namespace Brovan.EmulationMenu
                 BpHook = BreakpointHandler;
             }
 
-            BpHookHandle = Emulator._emulator.AddCodeHook(1, 0, BpHook);
+            BpHookHandle = AddDebuggerCodeHook(1, 0, BpHook);
             return BpHookHandle != IntPtr.Zero;
         }
 
@@ -647,7 +647,7 @@ namespace Brovan.EmulationMenu
             if (Breakpoints.Count != 0 || BpHookHandle == IntPtr.Zero)
                 return;
 
-            Emulator._emulator.RemoveHook(BpHookHandle);
+            RemoveDebuggerHook(BpHookHandle);
             BpHookHandle = IntPtr.Zero;
         }
 
@@ -806,7 +806,7 @@ namespace Brovan.EmulationMenu
                 Patched = GBytes
             };
 
-            Patch.BlockHookHandle = Emulator._emulator.AddCodeHook(GAddress, GEnd, GCodeHook);
+            Patch.BlockHookHandle = AddDebuggerCodeHook(GAddress, GEnd, GCodeHook);
             if (Patch.BlockHookHandle == IntPtr.Zero)
             {
                 PrintHighlight($"[-] Failed to install the Ghost patch block hook, Last unicorn error: {Emulator.GetLastError()}", true);
@@ -1002,7 +1002,7 @@ namespace Brovan.EmulationMenu
                 if (FuncMonReturnHooks.TryGetValue(Entry.Key, out IntPtr HookHandle))
                 {
                     if (HookHandle != IntPtr.Zero)
-                        Emulator._emulator.RemoveHook(HookHandle);
+                        RemoveDebuggerHook(HookHandle);
 
                     FuncMonReturnHooks.Remove(Entry.Key);
                 }
@@ -1059,12 +1059,12 @@ namespace Brovan.EmulationMenu
                 foreach (var entry in FuncMons.ToArray())
                 {
                     if (entry.Value.HookHandle != IntPtr.Zero)
-                        Emulator._emulator.RemoveHook(entry.Value.HookHandle);
+                        RemoveDebuggerHook(entry.Value.HookHandle);
                 }
                 foreach (var ReturnHook in FuncMonReturnHooks.Values.ToArray())
                 {
                     if (ReturnHook != IntPtr.Zero)
-                        Emulator._emulator.RemoveHook(ReturnHook);
+                        RemoveDebuggerHook(ReturnHook);
                 }
                 FuncMons.Clear();
                 FuncMonPendingReturns.Clear();
@@ -1088,7 +1088,7 @@ namespace Brovan.EmulationMenu
                 }
 
                 if (ExistingMonitor.HookHandle != IntPtr.Zero)
-                    Emulator._emulator.RemoveHook(ExistingMonitor.HookHandle);
+                    RemoveDebuggerHook(ExistingMonitor.HookHandle);
                 RemoveFuncMonPendingReturns(RemoveAddress);
                 FuncMons.Remove(RemoveAddress);
                 PrintHighlight($"[+] Removed funcmon hook at 0x{RemoveAddress:X}.", true);
@@ -1120,11 +1120,11 @@ namespace Brovan.EmulationMenu
 
             if (FuncMons.TryGetValue(FuncAddress, out var OldMonitor) && OldMonitor.HookHandle != IntPtr.Zero)
             {
-                Emulator._emulator.RemoveHook(OldMonitor.HookHandle);
+                RemoveDebuggerHook(OldMonitor.HookHandle);
                 RemoveFuncMonPendingReturns(FuncAddress);
             }
 
-            IntPtr EntryHook = Emulator._emulator.AddCodeHook(FuncAddress, FuncAddress, FuncMonEntryHook);
+            IntPtr EntryHook = AddDebuggerCodeHook(FuncAddress, FuncAddress, FuncMonEntryHook);
             if (EntryHook == IntPtr.Zero)
             {
                 PrintHighlight($"[-] Failed to install funcmon hook at 0x{FuncAddress:X}.", true);
@@ -1393,7 +1393,7 @@ namespace Brovan.EmulationMenu
                         TempStepTarget = Instruction.Address + Instruction.BytesLength;
                         if (TempStepHookHandle != IntPtr.Zero)
                         {
-                            Emulator._emulator.RemoveHook(TempStepHookHandle);
+                            RemoveDebuggerHook(TempStepHookHandle);
                             TempStepHookHandle = IntPtr.Zero;
                         }
 
@@ -1402,7 +1402,7 @@ namespace Brovan.EmulationMenu
                             StepHookDelegate = StepHandler;
                         }
 
-                        TempStepHookHandle = Emulator._emulator.AddCodeHook(1, 0, StepHookDelegate);
+                        TempStepHookHandle = AddDebuggerCodeHook(1, 0, StepHookDelegate);
                         if (TempStepHookHandle == IntPtr.Zero)
                         {
                             TempStepTarget = 0;
@@ -2013,7 +2013,7 @@ namespace Brovan.EmulationMenu
 
                             if (CallTraceHookHandle == IntPtr.Zero)
                             {
-                                CallTraceHookHandle = Emulator._emulator.AddCodeHook(1, 0, CallTraceHook);
+                                CallTraceHookHandle = AddDebuggerCodeHook(1, 0, CallTraceHook);
                                 if (CallTraceHookHandle == IntPtr.Zero)
                                 {
                                     PrintHighlight("[-] Failed to install calltrace hook.", true);
@@ -2031,7 +2031,7 @@ namespace Brovan.EmulationMenu
                             CallTraceEnabled = false;
                             if (CallTraceHookHandle != IntPtr.Zero && Emulator != null)
                             {
-                                Emulator._emulator.RemoveHook(CallTraceHookHandle);
+                                RemoveDebuggerHook(CallTraceHookHandle);
                                 CallTraceHookHandle = IntPtr.Zero;
                             }
                             PrintHighlight("[+] calltrace disabled.", true);
@@ -2120,7 +2120,7 @@ namespace Brovan.EmulationMenu
                             LdrpLogInternalAddress = 0;
                             if (LdrpLogHookHandle != IntPtr.Zero)
                             {
-                                Emulator._emulator.RemoveHook(LdrpLogHookHandle);
+                                RemoveDebuggerHook(LdrpLogHookHandle);
                                 LdrpLogHookHandle = IntPtr.Zero;
                             }
                             PrintHighlight("[+] ldrplog disabled.", true);
@@ -2149,11 +2149,11 @@ namespace Brovan.EmulationMenu
 
                         if (LdrpLogHookHandle != IntPtr.Zero)
                         {
-                            Emulator._emulator.RemoveHook(LdrpLogHookHandle);
+                            RemoveDebuggerHook(LdrpLogHookHandle);
                             LdrpLogHookHandle = IntPtr.Zero;
                         }
 
-                        LdrpLogHookHandle = Emulator._emulator.AddCodeHook(addr, addr, LdrpLogHook);
+                        LdrpLogHookHandle = AddDebuggerCodeHook(addr, addr, LdrpLogHook);
                         if (LdrpLogHookHandle == IntPtr.Zero)
                         {
                             PrintHighlight($"[-] Failed to install ldrplog hook at 0x{addr:X}.", true);

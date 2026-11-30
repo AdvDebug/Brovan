@@ -1150,8 +1150,10 @@ static int brov_resolve_impl(struct uc_struct *uc, uint32_t *resolved, uint32_t 
         s->brov_pending = NULL;
     }
 
+    /* The resolve runs between the runs of processor 0, on its thread. Another processor reads its jump caches inside
+     * its run, and with resolved blocks added and none freed it only misses them. */
     if (done) {
-        brov_tb_jmp_cache_clear_all(uc);
+        cpu_tb_jmp_cache_clear(uc->cpu);
     }
     if (resolved) {
         *resolved = (uint32_t)done;
@@ -1330,6 +1332,11 @@ static int32_t *brov_budget_ptr_impl(CPUState *cpu)
 static void brov_flush_cpu_impl(CPUState *cpu)
 {
     brov_map_sync(cpu, true);
+}
+
+static void brov_sync_cpu_impl(CPUState *cpu)
+{
+    brov_map_sync(cpu, false);
 }
 
 /* With a second processor, lookups run without the lock, and a resize frees the old buckets under them, so the table
@@ -1522,6 +1529,10 @@ static void brov_release_impl(struct uc_struct *uc)
     free(s->brov_pending);
     s->brov_pending = NULL;
     s->brov_pending_count = 0;
+    if (uc->brov_held_regions) {
+        g_array_free(uc->brov_held_regions, true);
+        uc->brov_held_regions = NULL;
+    }
 }
 
 static void brov_install(struct uc_struct *uc)
@@ -1540,6 +1551,7 @@ static void brov_install(struct uc_struct *uc)
     uc->brov.create_cpu = brov_create_cpu_impl;
     uc->brov.release_cpu = brov_release_cpu_impl;
     uc->brov.flush_cpu = brov_flush_cpu_impl;
+    uc->brov.sync_cpu = brov_sync_cpu_impl;
     uc->brov.reset_write = brov_reset_write_impl;
 
     /* Starts on so that the first uc_emu_start() does not have to flush the

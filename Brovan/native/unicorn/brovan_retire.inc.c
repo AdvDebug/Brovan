@@ -18,11 +18,6 @@
  * the drains under its map lock, because a hook item's free drops a plain reference count. Past
  * brov_config_t.retire_limit a retire ends the runs it waits for, and the next drain frees the objects. */
 
-typedef struct brov_run_seen {
-    uint32_t id;
-    uint64_t seq;
-} brov_run_seen;
-
 typedef struct brov_retired {
     struct brov_retired *next;
     brov_retire_fn fn;
@@ -72,15 +67,37 @@ static bool brov_runs_passed(struct uc_struct *uc, const brov_run_seen *seen, ui
     return true;
 }
 
-/* Waits until every processor that was inside a run has left it. The calling thread runs none of them. */
-void brov_wait_runs_out(struct uc_struct *uc)
+/* A pending block flush (brov_tb_flush_deferred) frees every block, so it waits for the runs in progress at its first
+ * try, which that try ends, and a run that starts meanwhile stops at its start (brov_run_begin). Never waits. *pending
+ * is 1 while the flush waits. Outside every run of this engine, and the binding serializes the calls, as it does the
+ * drains. */
+UNICORN_EXPORT
+uc_err brov_flush_try(uc_engine *uc, int *pending)
 {
-    brov_run_seen seen[BROV_MAX_PROCESSORS];
-    uint32_t n = brov_runs_take(uc, seen, true);
+    uint32_t i;
 
-    while (!brov_runs_passed(uc, seen, n)) {
-        brov_thread_yield();
+    if (!uc || !pending || brov_running.uc == uc) {
+        return UC_ERR_ARG;
     }
+    *pending = 0;
+    if (atomic_read(&uc->brov_flush_pending) == 0) {
+        return UC_ERR_OK;
+    }
+    if (!uc->brov_flush_taken) {
+        uc->brov_flush_waits = brov_runs_take(uc, uc->brov_flush_wait, true);
+        uc->brov_flush_taken = true;
+        for (i = 0; i < uc->brov_flush_waits; i++) {
+            brov_processor_stop(uc, uc->brov_flush_wait[i].id, uc->brov_flush_wait[i].seq);
+        }
+    }
+    if (!brov_runs_passed(uc, uc->brov_flush_wait, uc->brov_flush_waits)) {
+        *pending = 1;
+        return UC_ERR_OK;
+    }
+    uc->tb_flush(uc);
+    uc->brov_flush_taken = false;
+    atomic_rcu_set(&uc->brov_flush_pending, 0);
+    return UC_ERR_OK;
 }
 
 static void brov_retire_list_lock(struct uc_struct *uc)
@@ -211,6 +228,42 @@ static void brov_free_list_item(void *p, void *arg)
         list->delete_fn(item->data);
     }
     free(item);
+}
+
+/* list_append and list_insert for a hook list that other processors walk inside their runs: the item is whole before a
+ * release store links it. */
+void *brov_list_append(struct list *list, void *data)
+{
+    struct list_item *item = malloc(sizeof(struct list_item));
+
+    if (item == NULL) {
+        return NULL;
+    }
+    item->next = NULL;
+    item->data = data;
+    if (list->head == NULL) {
+        atomic_rcu_set(&list->head, item);
+    } else {
+        atomic_rcu_set(&list->tail->next, item);
+    }
+    list->tail = item;
+    return item;
+}
+
+void *brov_list_insert(struct list *list, void *data)
+{
+    struct list_item *item = malloc(sizeof(struct list_item));
+
+    if (item == NULL) {
+        return NULL;
+    }
+    item->data = data;
+    item->next = list->head;
+    if (list->tail == NULL) {
+        list->tail = item;
+    }
+    atomic_rcu_set(&list->head, item);
+    return item;
 }
 
 /* list_remove for a hook list that other processors walk inside their runs: a walker on the removed item still

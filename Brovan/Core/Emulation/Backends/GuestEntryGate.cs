@@ -65,22 +65,29 @@ namespace Brovan.Core.Emulation
     {
         private readonly IGuestEntryBackend _backend;
         private readonly ProcessorPool _pool;
+        // Every hold end pulses it, and each waiter checks its own condition again.
         private readonly object _holdSync = new();
-        private readonly ManualResetEventSlim _holdsEnded = new(true);
         private IBackendHost? _host;
         private RankedLock? _runLock;
         private long _tlbGeneration;
         private int _holds;
+        private GuestProcessor? _sectionOwner;
+        private volatile bool _disposed;
 
         // A run that calls hooks from inside, as on Unicorn, stays in the guest across them.
         [ThreadStatic]
         private static GuestProcessor? t_inside;
 
-        public GuestEntryGate(IGuestEntryBackend backend, ProcessorPool pool)
+        private readonly bool _callbacksInsideRun;
+
+        public GuestEntryGate(IGuestEntryBackend backend, ProcessorPool pool, bool callbacksInsideRun = false)
         {
             _backend = backend;
             _pool = pool;
+            _callbacksInsideRun = callbacksInsideRun;
         }
+
+        public bool RunsSeveralWorkers => _host != null && _host.RunsSeveralWorkers;
 
         public void UseHost(IBackendHost host)
         {
@@ -99,7 +106,7 @@ namespace Brovan.Core.Emulation
             // The mark goes up before the hold and TLB checks, and an evictor changes those before it reads the marks,
             // so neither misses the other.
             Interlocked.Increment(ref processor.EntrySequence);
-            if (Volatile.Read(ref _holds) == 0 && processor.TlbGeneration == Volatile.Read(ref _tlbGeneration))
+            if (MayEnter(processor) && processor.TlbGeneration == Volatile.Read(ref _tlbGeneration))
             {
                 _host?.EnteringGuest();
                 t_inside = processor;
@@ -107,12 +114,26 @@ namespace Brovan.Core.Emulation
             }
 
             Volatile.Write(ref processor.EntrySequence, processor.EntrySequence + 1);
-            while (Volatile.Read(ref _holds) != 0)
-                _holdsEnded.Wait();
+            if (!MayEnter(processor))
+            {
+                lock (_holdSync)
+                {
+                    while (!MayEnter(processor))
+                        Monitor.Wait(_holdSync);
+                }
+            }
 
             if (releaseRunLock)
                 _runLock!.Enter();
             return false;
+        }
+
+        // The owner of the exclusive section enters while its section is the only hold. Only the owner's own thread
+        // raises and ends its section, so the owner check cannot change under that thread.
+        private bool MayEnter(GuestProcessor processor)
+        {
+            int holds = Volatile.Read(ref _holds);
+            return holds == 0 || (holds == 1 && ReferenceEquals(Volatile.Read(ref _sectionOwner), processor)) || _disposed;
         }
 
         public void EnterGuest(GuestProcessor processor, bool releaseRunLock)
@@ -176,6 +197,8 @@ namespace Brovan.Core.Emulation
         // for the caller's own processor when it goes on.
         public void EvictProcessors()
         {
+            if (RankedLock.OrderChecked && _callbacksInsideRun && RunsSeveralWorkers)
+                RankedLock.CheckMayEvict(nameof(EvictProcessors));
             Interlocked.MemoryBarrier();
             GuestProcessor[] processors = _pool.Snapshot;
             GuestProcessor? own = OwnProcessor;
@@ -205,10 +228,7 @@ namespace Brovan.Core.Emulation
         public ProcessorHold HoldProcessorsOutOfGuest()
         {
             lock (_holdSync)
-            {
-                if (_holds++ == 0)
-                    _holdsEnded.Reset();
-            }
+                Volatile.Write(ref _holds, _holds + 1);
 
             EvictProcessors();
             return new ProcessorHold(this);
@@ -218,11 +238,57 @@ namespace Brovan.Core.Emulation
         {
             lock (_holdSync)
             {
-                if (--_holds == 0)
-                    _holdsEnded.Set();
+                Volatile.Write(ref _holds, _holds - 1);
+                Monitor.PulseAll(_holdSync);
             }
         }
 
-        public void Dispose() => _holdsEnded.Dispose();
+        // The exclusive section: a hold whose owner runs. The owner leaves the guest first, so a hold or a section
+        // that waits for it, and the taker that waits for them, do not wait on each other. A hold raised while the
+        // section is up evicts the owner as any other processor. False when the gate is disposed.
+        public bool TakeSection(GuestProcessor processor)
+        {
+            LeaveGuest(processor, false);
+            bool taken;
+            lock (_holdSync)
+            {
+                while (Volatile.Read(ref _holds) != 0 && !_disposed)
+                    Monitor.Wait(_holdSync);
+
+                taken = !_disposed;
+                if (taken)
+                {
+                    Volatile.Write(ref _sectionOwner, processor);
+                    Volatile.Write(ref _holds, 1);
+                }
+            }
+
+            if (taken)
+                EvictProcessors();
+            EnterGuest(processor, false);
+            return taken;
+        }
+
+        public void GiveSection(GuestProcessor processor)
+        {
+            lock (_holdSync)
+            {
+                if (!ReferenceEquals(_sectionOwner, processor))
+                    return;
+
+                Volatile.Write(ref _sectionOwner, null);
+                Volatile.Write(ref _holds, _holds - 1);
+                Monitor.PulseAll(_holdSync);
+            }
+        }
+
+        public void Dispose()
+        {
+            lock (_holdSync)
+            {
+                _disposed = true;
+                Monitor.PulseAll(_holdSync);
+            }
+        }
     }
 }

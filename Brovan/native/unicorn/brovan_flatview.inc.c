@@ -213,7 +213,7 @@ static bool brov_flatview_add(MemoryRegion *mr)
     MemoryRegionSection mrs;
     unsigned pos;
 
-    if (!mr || !mr->uc || !mr->uc->memory_region_update_pending) {
+    if (!mr || !mr->uc || !mr->uc->memory_region_update_pending || mr->uc->brov_commit_hold) {
         return false;
     }
 
@@ -259,11 +259,43 @@ static void brov_free_region(void *p, void *arg)
 }
 
 /* A removed region waits for the runs that may still reach it, the caller's own included (brovan_retire.inc.c). Its
- * destructor runs at once and unlinks the RAM block, which qemu_ram_free retires itself (brov_retire_ramblock). */
+ * destructor runs at once and unlinks the RAM block, which qemu_ram_free retires itself (brov_retire_ramblock). Under a
+ * commit hold the published view still has the region, so it retires after the view that drops it. */
 static void brov_retire_region(struct uc_struct *uc, MemoryRegion *mr)
 {
+    if (uc->brov_commit_hold) {
+        if (!uc->brov_held_regions) {
+            uc->brov_held_regions = g_array_new(false, false, sizeof(MemoryRegion *));
+        }
+        g_array_append_val(uc->brov_held_regions, mr);
+        return;
+    }
     mr->destructor(mr);
     brov_retire(uc, brov_free_region, mr, NULL, sizeof(*mr), true);
+}
+
+/* Other processors read the published view, so a change made of several commits, such as a split, holds them and
+ * publishes one view at the release. Unicorn's memory_region_transaction_begin takes no engine and does nothing, so
+ * the depth is per engine here. uc_common_init installs the pair with the other memory functions. */
+void brov_commit_hold(struct uc_struct *uc)
+{
+    uc->brov_commit_hold++;
+}
+
+void brov_commit_release(struct uc_struct *uc)
+{
+    guint i;
+
+    if (--uc->brov_commit_hold != 0) {
+        return;
+    }
+    memory_region_transaction_commit(uc->system_memory);
+    if (uc->brov_held_regions) {
+        for (i = 0; i < uc->brov_held_regions->len; i++) {
+            brov_retire_region(uc, g_array_index(uc->brov_held_regions, MemoryRegion *, i));
+        }
+        g_array_set_size(uc->brov_held_regions, 0);
+    }
 }
 
 static void brov_destroy_flatview(void *p, void *arg)
@@ -272,7 +304,9 @@ static void brov_destroy_flatview(void *p, void *arg)
     flatview_destroy(p);
 }
 
-/* A replaced view and its dispatch tree wait for the runs that may still translate through them. */
+/* A replaced view and its dispatch tree wait for the runs that may still translate through them. Another processor holds
+ * its dispatch in its own pointer until it syncs, so the version moves before the retire takes its runs: a run that the
+ * retire does not count sees the move at its start and leaves the old dispatch. */
 static void brov_retire_flatview(FlatView *view)
 {
     struct uc_struct *uc = view->root ? view->root->uc : NULL;
@@ -281,6 +315,7 @@ static void brov_retire_flatview(FlatView *view)
         flatview_destroy(view);
         return;
     }
+    brov_map_bump(uc);
     brov_retire(uc, brov_destroy_flatview, view, NULL, sizeof(*view) + view->nr_allocated * sizeof(FlatRange) +
                 (view->dispatch ? brov_dispatch_bytes(view->dispatch) : 0), false);
 }

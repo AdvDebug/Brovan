@@ -7,7 +7,6 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
-#include <sched.h>
 #include <sys/mman.h>
 #include <unistd.h>
 #ifndef MAP_FIXED_NOREPLACE
@@ -535,7 +534,6 @@ static uintptr_t brov_thread_self(void)
 {
     return (uintptr_t)GetCurrentThreadId();
 }
-#define brov_thread_yield() SwitchToThread()
 static __declspec(thread) unsigned brov_tb_held_here;
 #else
 typedef pthread_mutex_t brov_mutex_t;
@@ -545,7 +543,6 @@ static uintptr_t brov_thread_self(void)
 {
     return (uintptr_t)pthread_self();
 }
-#define brov_thread_yield() sched_yield()
 static __thread unsigned brov_tb_held_here;
 #endif
 
@@ -625,14 +622,81 @@ void brov_tb_check(bool held)
     }
 }
 
+/* The bodies are uc.c's own uc_hook_add and uc_hook_del, renamed by the manifest. */
+UNICORN_EXPORT
+uc_err uc_hook_add(uc_engine *uc, uc_hook *hh, int type, void *callback, void *user_data, uint64_t begin,
+                   uint64_t end, ...)
+{
+    va_list args;
+    uc_err err;
+
+    va_start(args, end);
+    brov_tb_lock(uc);
+    err = brov_hook_add_body(uc, hh, type, callback, user_data, begin, end, args);
+    brov_tb_unlock(uc);
+    va_end(args);
+    return err;
+}
+
+UNICORN_EXPORT
+uc_err uc_hook_del(uc_engine *uc, uc_hook hh)
+{
+    uc_err err;
+
+    brov_tb_lock(uc);
+    err = brov_hook_del_body(uc, hh);
+    brov_tb_unlock(uc);
+    return err;
+}
+
+/* A split unmaps the region and maps its pieces. Other processors read the published view, so the commits wait for the
+ * release, and the view has the region or its pieces, never neither. */
+static bool split_region(uc_engine *uc, MemoryRegion *mr, uint64_t address, uint64_t size, bool do_delete)
+{
+    bool ok;
+
+    uc->brov.commit_hold(uc);
+    ok = brov_split_region_body(uc, mr, address, size, do_delete);
+    uc->brov.commit_release(uc);
+    return ok;
+}
+
+static bool split_mmio_region(uc_engine *uc, MemoryRegion *mr, uint64_t address, uint64_t size, bool do_delete)
+{
+    bool ok;
+
+    uc->brov.commit_hold(uc);
+    ok = brov_split_mmio_body(uc, mr, address, size, do_delete);
+    uc->brov.commit_release(uc);
+    return ok;
+}
+
+/* The published view still has the region the split removed, so a piece that the engine allocated takes its bytes in
+ * its own block. */
+static uc_err brov_split_fill(uc_engine *uc, uint64_t address, const uint8_t *bytes, uint64_t size)
+{
+    int i = bsearch_mapped_blocks(uc, address);
+    MemoryRegion *mr;
+
+    if (i < 0 || (uint32_t)i >= uc->mapped_block_count) {
+        return UC_ERR_NOMEM;
+    }
+    mr = uc->mapped_blocks[i];
+    if (!mr->ram_block || address < mr->addr || size > mr->end - address) {
+        return UC_ERR_NOMEM;
+    }
+    memcpy((uint8_t *)mr->ram_block->host + (address - mr->addr), bytes, size);
+    return UC_ERR_OK;
+}
+
 /* A processor waiting for the exclusive section holds nothing a run holds (brovan_parallel.inc.h). */
 static bool brov_run_out(CPUState *cpu)
 {
     return atomic_read(&cpu->brov_run.exclusive_waiting) != 0;
 }
 
-/* Inside a run, with other processors, a flush waits for the binding, which runs it with every processor held out of
- * its run (brov_flush_run). Outside every run it runs at once, because the caller holds them out, which
+/* Inside a run, with other processors, a flush is pending until the binding completes it after the runs in progress
+ * have ended (brov_flush_try). Outside every run it runs at once, because the caller holds them out, which
  * BROVAN_LOCK_ORDER=1 checks. A processor waiting for the exclusive section counts as out. */
 bool brov_tb_flush_deferred(struct uc_struct *uc)
 {
@@ -664,23 +728,6 @@ uc_err brov_flush_pending_ptr(uc_engine *uc, int **ptr)
         return UC_ERR_ARG;
     }
     *ptr = &uc->brov_flush_pending;
-    return UC_ERR_OK;
-}
-
-/* The flush frees every block, so it waits for every run in progress, and a run that starts meanwhile stops at its
- * start (brov_run_begin) until the pending word clears. */
-UNICORN_EXPORT
-uc_err brov_flush_run(uc_engine *uc)
-{
-    if (!uc) {
-        return UC_ERR_ARG;
-    }
-    if (atomic_read(&uc->brov_flush_pending) != 0 && atomic_xchg(&uc->brov_flushing, 1) == 0) {
-        brov_wait_runs_out(uc);
-        uc->tb_flush(uc);
-        atomic_set(&uc->brov_flush_pending, 0);
-        atomic_set(&uc->brov_flushing, 0);
-    }
     return UC_ERR_OK;
 }
 
@@ -747,6 +794,9 @@ void brov_processors_release(struct uc_struct *uc)
 
 void brov_stop_cpu(CPUState *cpu)
 {
+    if (brov_running.cpu == cpu) {
+        cpu->brov_run.stop_local = true;
+    }
     cpu->brov_run.stop_request = true;
     if (!cpu->brov_run.emulation_done) {
         cpu_exit(cpu);
@@ -890,6 +940,22 @@ uc_err brov_processor_stop(uc_engine *uc, uint32_t id, uint64_t generation)
     return UC_ERR_OK;
 }
 
+/* A section counts as a run of its processor: the run sequence is odd, so a retire waits for it, and the engine finds
+ * the processor as the calling thread's. Returns the section's generation. */
+static uint64_t brov_section_begin(struct uc_struct *uc, CPUState *cpu, brov_running_t *saved)
+{
+    *saved = brov_running;
+    brov_running.uc = uc;
+    brov_running.cpu = cpu;
+    return atomic_fetch_inc(&cpu->brov_run.run_seq) + 1;
+}
+
+static void brov_section_end(CPUState *cpu, const brov_running_t *saved)
+{
+    atomic_inc(&cpu->brov_run.run_seq);
+    brov_running = *saved;
+}
+
 /* The timer thread of a timeout stops processor 0, so only processor 0 runs with one. */
 UNICORN_EXPORT
 uc_err brov_emu_start(uc_engine *uc, uint32_t id, uint64_t begin, uint64_t until, uint64_t timeout, size_t count)
@@ -910,11 +976,9 @@ uc_err brov_emu_start(uc_engine *uc, uint32_t id, uint64_t begin, uint64_t until
         return UC_ERR_ARG;
     }
 
-    saved = brov_running;
-    brov_running.uc = uc;
-    brov_running.cpu = cpu;
-    generation = atomic_fetch_inc(&cpu->brov_run.run_seq) + 1;
+    generation = brov_section_begin(uc, cpu, &saved);
     cpu->brov_run.start_gen = generation;
+    cpu->brov_run.stop_local = false;
     err = uc_emu_start(uc, begin, until, timeout, count);
     cpu->brov_run.start_gen = 0;
     atomic_set(&cpu->brov_run.run_gen, 0);
@@ -922,8 +986,7 @@ uc_err brov_emu_start(uc_engine *uc, uint32_t id, uint64_t begin, uint64_t until
     if (stop != 0 && stop <= generation) {
         atomic_cmpxchg(&cpu->brov_run.stop_gen, stop, 0);
     }
-    atomic_inc(&cpu->brov_run.run_seq);
-    brov_running = saved;
+    brov_section_end(cpu, &saved);
     return err;
 }
 
@@ -960,18 +1023,60 @@ uc_err brov_reg_read(uc_engine *uc, uint32_t id, int regid, void *value)
     return err;
 }
 
+/* A segment register load reads its descriptor through the processor's own TLB and view. Outside a run, with other
+ * processors, the load counts as a run of that processor: a retire waits for it, it syncs its map first, and the engine
+ * finds it as the calling thread's processor. */
+static bool brov_reg_loads_memory(struct uc_struct *uc, int regid)
+{
+    if (uc->arch != UC_ARCH_X86 || !brov_engine_shared(uc) || brov_running.uc == uc) {
+        return false;
+    }
+    switch (regid) {
+    case UC_X86_REG_CS:
+    case UC_X86_REG_SS:
+    case UC_X86_REG_DS:
+    case UC_X86_REG_ES:
+    case UC_X86_REG_FS:
+    case UC_X86_REG_GS:
+    case UC_X86_REG_LDTR:
+    case UC_X86_REG_TR:
+        return true;
+    default:
+        return false;
+    }
+}
+
+static void brov_access_begin(struct uc_struct *uc, CPUState *cpu, brov_running_t *saved)
+{
+    brov_section_begin(uc, cpu, saved);
+    uc->brov.sync_cpu(cpu);
+}
+
 /* A pc write ends the block, as uc_reg_write() does. */
 UNICORN_EXPORT
 uc_err brov_reg_write(uc_engine *uc, uint32_t id, int regid, const void *value)
 {
+    brov_running_t saved;
     CPUState *cpu;
     size_t size = (size_t)-1;
     int setpc = 0;
+    bool access;
     uc_err err;
 
     UC_INIT(uc);
     cpu = brov_processor(uc, id);
-    err = cpu ? uc->reg_write(cpu->env_ptr, uc->mode, regid, value, &size, &setpc) : UC_ERR_ARG;
+    if (!cpu) {
+        restore_jit_state(uc);
+        return UC_ERR_ARG;
+    }
+    access = brov_reg_loads_memory(uc, regid);
+    if (access) {
+        brov_access_begin(uc, cpu, &saved);
+    }
+    err = uc->reg_write(cpu->env_ptr, uc->mode, regid, value, &size, &setpc);
+    if (access) {
+        brov_section_end(cpu, &saved);
+    }
     if (err == UC_ERR_OK && setpc) {
         cpu->brov_run.quit_request = true;
         cpu->brov_run.skip_sync_pc_on_exit = true;
@@ -1006,9 +1111,11 @@ uc_err brov_reg_read_batch(uc_engine *uc, uint32_t id, int const *regs, void **v
 UNICORN_EXPORT
 uc_err brov_reg_write_batch(uc_engine *uc, uint32_t id, int const *regs, void *const *vals, int count)
 {
+    brov_running_t saved;
     CPUState *cpu;
     uc_err err = UC_ERR_OK;
     int setpc = 0;
+    bool access = false;
     int i;
 
     UC_INIT(uc);
@@ -1016,9 +1123,18 @@ uc_err brov_reg_write_batch(uc_engine *uc, uint32_t id, int const *regs, void *c
     if (!cpu) {
         err = UC_ERR_ARG;
     }
+    for (i = 0; err == UC_ERR_OK && i < count && !access; i++) {
+        access = brov_reg_loads_memory(uc, regs[i]);
+    }
+    if (access) {
+        brov_access_begin(uc, cpu, &saved);
+    }
     for (i = 0; err == UC_ERR_OK && i < count; i++) {
         size_t size = (size_t)-1;
         err = uc->reg_write(cpu->env_ptr, uc->mode, regs[i], vals[i], &size, &setpc);
+    }
+    if (access) {
+        brov_section_end(cpu, &saved);
     }
     if (err == UC_ERR_OK && setpc) {
         cpu->brov_run.quit_request = true;

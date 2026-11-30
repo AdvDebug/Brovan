@@ -59,6 +59,37 @@ namespace Brovan.Core.Emulation
         [ThreadStatic]
         private static HeldRecord? t_record;
 
+        // Set under BROVAN_LOCK_ORDER=1 around a callback that runs inside its processor's run while several workers
+        // run. Another processor can evict while such a callback holds a lock, so it takes only leaf locks.
+        [ThreadStatic]
+        private static bool t_insideRun;
+
+        internal static bool EnterInsideRun()
+        {
+            if (t_insideRun)
+                return false;
+            t_insideRun = true;
+            return true;
+        }
+
+        internal static void LeaveInsideRun() => t_insideRun = false;
+
+        // An evictor waits for every processor in the guest, and a callback inside a run is in the guest.
+        internal static void CheckMayEvict(string Where)
+        {
+            if (!OrderChecked)
+                return;
+            if (t_insideRun)
+                FailOrder($"{Where} runs in a callback inside its processor's run.");
+            if (t_record is not HeldRecord Record)
+                return;
+            for (int i = 0; i < Record.Count; i++)
+            {
+                if (Record.Locks[i]!.Rank == LeafRank)
+                    FailOrder($"{Where} runs while {Record.Locks[i]!.Name}, a leaf lock, is held.");
+            }
+        }
+
         private const int Acquires = 0;
         private const int WaitTicks = 1;
         private const int HoldTicks = 2;
@@ -334,6 +365,8 @@ namespace Brovan.Core.Emulation
 
         private void CheckOrder(HeldRecord Record)
         {
+            if (t_insideRun && Rank < LeafRank)
+                FailOrder($"{Name} (rank {Rank}) is taken in a callback inside its processor's run.");
             for (int i = 0; i < Record.Count; i++)
             {
                 RankedLock Other = Record.Locks[i]!;

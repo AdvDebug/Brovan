@@ -5092,9 +5092,9 @@ namespace Brovan.Core.Emulation
             vp.DebugRegisterCache.Note(registers, values);
         }
 
-        public void SetSyscallReturnRegisters(ulong ReturnRip)
+        public ulong SetSyscallReturnRegisters(ulong ReturnRip)
         {
-            if (DisposedCheck()) return;
+            if (DisposedCheck()) return 0;
 
             VirtualProcessor vp = CurrentVp;
             ref WhpRegisters regs = ref GetRegistersRef(vp);
@@ -5102,6 +5102,7 @@ namespace Brovan.Core.Emulation
             regs.R11 = regs.Rflags;
             SetSyscallReturnVolatiles(ref regs);
             vp.RegsDirty = true;
+            return regs.Rflags;
         }
 
         private static void SetSyscallReturnVolatiles(ref WhpRegisters regs)

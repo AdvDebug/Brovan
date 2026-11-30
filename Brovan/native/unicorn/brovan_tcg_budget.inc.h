@@ -18,6 +18,22 @@
 #ifndef BROVAN_TCG_BUDGET_H
 #define BROVAN_TCG_BUDGET_H
 
+/* The exit poll after a guest access restarts the instruction, which may already have stored, so a read-modify-write
+ * would run twice. With several processors only a stop from the processor's own thread exits there. A stop from another
+ * processor waits for the entry check of the next block, at an instruction boundary. */
+static inline bool brov_access_exit_now(CPUState *cpu)
+{
+    return !brov_engine_shared(cpu->uc) || cpu->brov_run.stop_local;
+}
+
+/* A block that exits at its entry check ran none of its instructions, but a code hook synced the PC only to the last
+ * instruction of the block before, which already ran. Unicorn keeps that PC, so the instruction would run again. With
+ * other processors, whose stops reach the entry check, the PC goes back to the block's start. */
+static inline bool brov_tb_exit_keeps_pc(struct uc_struct *uc)
+{
+    return HOOK_EXISTS(uc, UC_HOOK_CODE) && !brov_engine_shared(uc);
+}
+
 static inline void brov_budget_expired(CPUState *cpu)
 {
     CPUNegativeOffsetState *neg;

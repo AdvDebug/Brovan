@@ -8,13 +8,13 @@ namespace Brovan.Core.Emulation
     {
         public Unicorn Inner { get; }
 
-        public UnicornBackend(Arch arch, Mode mode, string guestImagePath = null, string hostImagePath = null)
+        public UnicornBackend(Arch arch, Mode mode, string guestImagePath = null, string hostImagePath = null, int processors = 1)
         {
             // Has to precede uc_open. the code cache reserves the address range that the
             // translation buffer and the uc struct are then carved out of.
             UnicornCodeCache.Configure(guestImagePath, hostImagePath);
 
-            Inner = new Unicorn(arch, mode);
+            Inner = new Unicorn(arch, mode, processors);
             Arch = arch;
             Mode = mode;
         }
@@ -160,9 +160,21 @@ namespace Brovan.Core.Emulation
 
         public void SelectThread(uint threadId) => Inner.SelectThread(threadId);
 
+        public void SelectWorker(int worker) => Inner.SelectWorker(worker);
+
+        public void StopWorkerProcessor(int worker) => Inner.StopWorkerProcessor(worker);
+
         public void EvictProcessors() => Inner.EvictProcessors();
 
         public ProcessorHold HoldProcessorsOutOfGuest() => Inner.HoldProcessorsOutOfGuest();
+
+        public void UseHost(IBackendHost host) => Inner.UseHost(host);
+
+        public bool HasDeferredFrees => Inner.HasDeferredFrees;
+
+        public bool CompleteDeferredFrees(bool all) => Inner.CompleteDeferredFrees(all);
+
+        public bool IsInsideRun => Inner.IsInsideRun;
 
         public IntPtr AddMemoryHook(ulong begin, ulong end, BackendHookType hookType, MemoryHookCallback callback)
         {
@@ -318,6 +330,12 @@ namespace Brovan.Core.Emulation
             Engine.StopRun();
         }
 
+        // A fault hook runs before its access, so it leaves the guest as an exit does. An access hook stays inside.
+        private static bool IsFault(BackendMemoryAccessType Kind) => Kind is BackendMemoryAccessType.ReadUnmapped
+            or BackendMemoryAccessType.WriteUnmapped or BackendMemoryAccessType.FetchUnmapped
+            or BackendMemoryAccessType.ReadProtected or BackendMemoryAccessType.WriteProtected
+            or BackendMemoryAccessType.FetchProtected;
+
         private delegate bool NativeMemoryDelegate(IntPtr uc, MemoryType type, ulong address, uint size, ulong value, IntPtr userData);
         private delegate void NativeCodeDelegate(IntPtr uc, ulong address, uint size, IntPtr userData);
         private delegate void NativeInterruptDelegate(IntPtr uc, uint interruptNumber);
@@ -334,16 +352,35 @@ namespace Brovan.Core.Emulation
             public MemoryThunk(Unicorn engine, MemoryHookCallback user)
             {
                 _user = user;
+                bool Checked = RankedLock.OrderChecked;
                 _thunk = (_, type, address, size, value, _) =>
                 {
+                    BackendMemoryAccessType Kind = TranslateMemoryType(type);
+                    bool Fault = IsFault(Kind);
+                    GuestProcessor? Left = Fault ? engine.LeaveForExit() : null;
+                    bool Inside = !Fault && Checked && engine.RunsSeveralWorkers && RankedLock.EnterInsideRun();
                     try
                     {
-                        return _user(TranslateMemoryType(type), address, size, value);
+                        bool Handled = _user(Kind, address, size, value);
+                        // The access uses the TLB entry it read before the hook and does not look it up again.
+                        if (Fault && Handled && engine.RunsSeveralWorkers)
+                        {
+                            FailHook(engine, new InvalidOperationException($"A fault hook answered handled at 0x{address:X} while several workers run."));
+                            return false;
+                        }
+                        return Handled;
                     }
                     catch (Exception Error)
                     {
                         FailHook(engine, Error);
                         return false;
+                    }
+                    finally
+                    {
+                        if (Inside)
+                            RankedLock.LeaveInsideRun();
+                        if (Left != null)
+                            engine.EnterAfterExit(Left);
                     }
                 };
                 _selfPin = GCHandle.Alloc(this);
@@ -362,8 +399,10 @@ namespace Brovan.Core.Emulation
             public CodeThunk(Unicorn engine, CodeHookCallback user)
             {
                 _user = user;
+                bool Checked = RankedLock.OrderChecked;
                 _thunk = (_, address, size, _) =>
                 {
+                    bool Inside = Checked && engine.RunsSeveralWorkers && RankedLock.EnterInsideRun();
                     try
                     {
                         _user(address, size);
@@ -371,6 +410,11 @@ namespace Brovan.Core.Emulation
                     catch (Exception Error)
                     {
                         FailHook(engine, Error);
+                    }
+                    finally
+                    {
+                        if (Inside)
+                            RankedLock.LeaveInsideRun();
                     }
                 };
                 _selfPin = GCHandle.Alloc(this);
@@ -391,6 +435,7 @@ namespace Brovan.Core.Emulation
                 _user = user;
                 _thunk = (_, intno) =>
                 {
+                    GuestProcessor? Left = engine.LeaveForExit();
                     try
                     {
                         _user(intno);
@@ -398,6 +443,11 @@ namespace Brovan.Core.Emulation
                     catch (Exception Error)
                     {
                         FailHook(engine, Error);
+                    }
+                    finally
+                    {
+                        if (Left != null)
+                            engine.EnterAfterExit(Left);
                     }
                 };
                 _selfPin = GCHandle.Alloc(this);
@@ -418,6 +468,7 @@ namespace Brovan.Core.Emulation
                 _user = user;
                 _thunk = (_, _) =>
                 {
+                    GuestProcessor? Left = engine.LeaveForExit();
                     try
                     {
                         _user();
@@ -425,6 +476,11 @@ namespace Brovan.Core.Emulation
                     catch (Exception Error)
                     {
                         FailHook(engine, Error);
+                    }
+                    finally
+                    {
+                        if (Left != null)
+                            engine.EnterAfterExit(Left);
                     }
                 };
                 _selfPin = GCHandle.Alloc(this);
@@ -445,6 +501,7 @@ namespace Brovan.Core.Emulation
                 _user = user;
                 _thunk = (_, _) =>
                 {
+                    GuestProcessor? Left = engine.LeaveForExit();
                     try
                     {
                         return _user();
@@ -453,6 +510,11 @@ namespace Brovan.Core.Emulation
                     {
                         FailHook(engine, Error);
                         return false;
+                    }
+                    finally
+                    {
+                        if (Left != null)
+                            engine.EnterAfterExit(Left);
                     }
                 };
                 _selfPin = GCHandle.Alloc(this);

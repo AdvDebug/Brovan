@@ -90,7 +90,7 @@ namespace Brovan
             Console.WriteLine("  --net-allow=<ip>  Allow a specific IPv4 or IPv6 address in addition to the selected policy.");
             Console.WriteLine("  --no-hooks        Run the emulator with no hooks. useful when you want maximum performance and want to see some program output.");
             Console.WriteLine("  --backend=<name>  Choose the emulation backend: unicorn (default), kvm (Linux), or whp (Windows Hypervisor Platform).");
-            Console.WriteLine("  --cores=<n>       Guest threads a hypervisor backend runs at once. Defaults to the host's logical processors minus one.");
+            Console.WriteLine("  --cores=<n>       Guest threads run at once. On a hypervisor backend it defaults to the host's logical processors minus one; Unicorn runs one unless it is given.");
             Console.WriteLine("  --no-smp          Run guest threads one at a time on a hypervisor backend, through the cooperative scheduler.");
             Console.WriteLine("  --no-guest-kernel Send every system call to the host, even those a hypervisor backend can serve inside the guest.");
             Console.WriteLine("  --cwd <dir>       Directory the emulated program starts in. Defaults to the directory of the binary.");

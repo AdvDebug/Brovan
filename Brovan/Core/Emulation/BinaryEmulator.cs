@@ -436,6 +436,73 @@ namespace Brovan.Core.Emulation
         private int ParkWaiters;
         private int DispatchedThreads;
         private int SmpWorkerCount;
+
+        // A hook that runs inside its processor's run takes its concurrent path only while this is true.
+        internal bool RunsSeveralWorkers => SmpEnabled && SmpWorkerCount > 1;
+
+        // A backend without residency runs one worker while a debugger hook exists, read at each scheduler start. The
+        // debugger adds hooks at its prompt, with the scheduler stopped, or from a hook of its own.
+        private readonly HashSet<IntPtr> _debuggerHooks = new();
+        private volatile int _debuggerHookCount;
+
+        public IntPtr AddDebuggerCodeHook(ulong Begin, ulong End, CodeHookCallback Callback)
+            => NoteDebuggerHook(_emulator.AddCodeHook(Begin, End, Callback));
+
+        public IntPtr AddDebuggerMemoryHook(ulong Begin, ulong End, BackendHookType Type, MemoryHookCallback Callback)
+            => NoteDebuggerHook(_emulator.AddMemoryHook(Begin, End, Type, Callback));
+
+        public bool RemoveDebuggerHook(IntPtr Hook)
+        {
+            bool Removed = _emulator.RemoveHook(Hook);
+            lock (_debuggerHooks)
+            {
+                if (_debuggerHooks.Remove(Hook))
+                    _debuggerHookCount = _debuggerHooks.Count;
+            }
+            return Removed;
+        }
+
+        private IntPtr NoteDebuggerHook(IntPtr Hook)
+        {
+            if (Hook == IntPtr.Zero)
+                return Hook;
+
+            lock (_debuggerHooks)
+            {
+                _debuggerHooks.Add(Hook);
+                _debuggerHookCount = _debuggerHooks.Count;
+            }
+            return Hook;
+        }
+
+        private ulong _instructions;
+
+        // Counted by the instruction hook, per worker while several run.
+        public ulong Instruction
+        {
+            get
+            {
+                ulong Sum = Volatile.Read(ref _instructions);
+                foreach (SchedulerWorker Worker in Volatile.Read(ref _runWorkers))
+                    Sum += Volatile.Read(ref Worker.Instructions);
+                return Sum;
+            }
+            set
+            {
+                _instructions = value;
+                foreach (SchedulerWorker Worker in Volatile.Read(ref _runWorkers))
+                    Worker.Instructions = 0;
+            }
+        }
+
+        internal void CountInstruction()
+        {
+            if (RunsSeveralWorkers && OwnWorker is SchedulerWorker Own)
+                Own.Instructions++;
+            else
+                _instructions++;
+        }
+
         private ulong _schedulerTotal;
         private uint _schedulerSlices;
         private ulong _schedulerPendingInstructions;
@@ -464,7 +531,7 @@ namespace Brovan.Core.Emulation
             }
 
             EnterQuiescentSpan();
-            if (_passWithoutBig && _emulator.HasDeferredFrees)
+            if (_emulator.HasDeferredFrees)
                 _emulator.CompleteDeferredFrees(false);
 
             using (SchedulerLock.EnterScope())
@@ -504,12 +571,18 @@ namespace Brovan.Core.Emulation
                 Volatile.Write(ref Own.Quiescence, Own.Quiescence + 1);
         }
 
-        // A worker entering a quiescent span stores its sequence and reads the waiter count with no fence, so the waiter
-        // registers, fences every processor and only then checks.
+        // A worker entering a quiescent span, or a backend run ending, stores its sequence and reads the waiter count with
+        // no fence, so the waiter registers, fences every processor and only then checks. What waits for the caller's own
+        // run cannot pass inside it, so there the wait stays due for the pass start.
         private void WaitForDeferredFrees(SchedulerWorker Self)
         {
+            if (_emulator.IsInsideRun)
+                return;
+
             Self.DeferredFreeWaitDue = false;
             Volatile.Write(ref _deferredFreeWaitDue, 0);
+            // On WholePass a run the wait covers can need KernelLock to end.
+            RankedLock.LeftLocks Left = RankedLock.TryLeaveAll(_rankedLocks);
             RankedLock.AssertNoneHeld(nameof(WaitForDeferredFrees));
             EnterQuiescentSpan();
             Interlocked.Increment(ref _deferredFreeWaiters);
@@ -529,6 +602,7 @@ namespace Brovan.Core.Emulation
             {
                 Interlocked.Decrement(ref _deferredFreeWaiters);
                 LeaveQuiescentSpan();
+                Left.Restore();
             }
         }
 
@@ -580,6 +654,14 @@ namespace Brovan.Core.Emulation
         void IBackendHost.EnteringGuest() => EnterQuiescentSpan();
 
         void IBackendHost.LeftGuest() => LeaveQuiescentSpan();
+
+        bool IBackendHost.RunsSeveralWorkers => RunsSeveralWorkers;
+
+        void IBackendHost.DeferredFreesMayHavePassed()
+        {
+            if (Volatile.Read(ref _deferredFreeWaiters) != 0)
+                _deferredFreesPassed.Set();
+        }
 
         // Set while the workers run on Split, where the pass and the slice run without KernelLock.
         private bool _passWithoutBig;
@@ -790,8 +872,12 @@ namespace Brovan.Core.Emulation
         {
             int Requested = Settings.SmpWorkers > 0 ? Settings.SmpWorkers : Math.Max(1, Environment.ProcessorCount - 1);
 
-            // One processor stays free, so a thread past the limit can always evict a parked one.
-            int Limit = _emulator.ProcessorLimit - 1;
+            // With residency one processor stays free, so a thread past the limit can always evict a parked one.
+            int Limit = _emulator.SupportsThreadResidency ? _emulator.ProcessorLimit - 1 : _emulator.ProcessorLimit;
+            // Without residency the hooks run inside their processor's run, and some read Core state that the workers
+            // change.
+            if (!_emulator.SupportsThreadResidency && (_debuggerHookCount != 0 || !Guest.InRunCallbacksAllowWorkers(this)))
+                Limit = 1;
             return Math.Max(1, Math.Min(Requested, Limit));
         }
 
@@ -808,6 +894,23 @@ namespace Brovan.Core.Emulation
                 return new ThreadClaim(false);
 
             return TryClaimThread(Thread, out ThreadClaim Claim) ? Claim : new ThreadClaim(false);
+        }
+
+        // Without residency a stop names the worker that dispatched the thread. A claimed thread runs no slice, so it gets
+        // no stop. The lookup and the stop are in one hold, so the worker cannot move on to another thread between them.
+        internal void StopThreadRun(EmulatedThread Thread)
+        {
+            if (!SmpEnabled || _emulator.SupportsThreadResidency)
+            {
+                _emulator.StopThread(Thread.ThreadId);
+                return;
+            }
+
+            using RankedLock.Scope SchedulerScope = SchedulerLock.EnterScope();
+            SchedulerWorker[] Workers = Volatile.Read(ref _runWorkers);
+            int Worker = Thread.HostWorker;
+            if ((uint)Worker < (uint)Workers.Length && ReferenceEquals(Workers[Worker].DispatchedThread, Thread))
+                _emulator.StopWorkerProcessor(Worker);
         }
 
         // Lets go of KernelLock while it waits, so the target's worker can hand it back.
@@ -834,7 +937,7 @@ namespace Brovan.Core.Emulation
                         return false;
 
                     // A slice clears a stop that came after its dispatch and before it started, so the stop goes again.
-                    _emulator.StopThread(Thread.ThreadId);
+                    StopThreadRun(Thread);
                     EnterQuiescentSpan();
                     SchedulerLock.WaitLeavingOthers(_rankedLocks, 1);
                     LeaveQuiescentSpan();
@@ -882,6 +985,18 @@ namespace Brovan.Core.Emulation
             EmulatedThread Current = CurrentThread;
             if (Current == null || Current.Context == null)
                 return;
+
+            // Without residency the thread's registers are in its saved context, not on processor 0.
+            if (!_emulator.SupportsThreadResidency)
+            {
+                _emulator.SelectWorker(0);
+                if (Current.State != EmulatedThreadState.Terminated)
+                {
+                    LoadContext(Current, true);
+                    CurrentContextSaved = true;
+                }
+                return;
+            }
 
             if (!_emulator.IsThreadResident(Current.ThreadId) && Current.State != EmulatedThreadState.Terminated && BindThreadProcessor(Current))
             {
@@ -1149,6 +1264,7 @@ namespace Brovan.Core.Emulation
             // read none. Only this worker writes it.
             public long Quiescence = 1;
             public bool DeferredFreeWaitDue;
+            public ulong Instructions;
 
             public readonly List<(EmulatedThread Thread, long Generation)> DeferredWaits = new();
 
@@ -1242,7 +1358,8 @@ namespace Brovan.Core.Emulation
             BackendMode = Binary.Architecture == BinaryArchitecture.x64 ? Mode.MODE_64 : Mode.MODE_32;
             GeneralHelper.IO.BeginGuest(Binary.FileFormat, Binary.Architecture);
             GuestImagePath = ResolveGuestImagePath(Binary);
-            _emulator = BackendFactory.Create(Settings.BackendKind, BackendArch, BackendMode, Settings.NoHooks, GuestImagePath, Binary.Location);
+            _emulator = BackendFactory.Create(Settings.BackendKind, BackendArch, BackendMode, Settings.NoHooks, GuestImagePath, Binary.Location,
+                RequestedProcessors(Settings));
             HandOverToBackend();
             _emulator.NoHooks = Settings.NoHooks;
             this.Settings = Settings;
@@ -1267,6 +1384,9 @@ namespace Brovan.Core.Emulation
             InitializeEmulationEnvironment(this.Settings);
             RefreshDispatchObservation();
         }
+
+        // A backend without residency makes a processor per worker only when --cores asks for several.
+        private static int RequestedProcessors(BinaryEmulatorSettings Settings) => Settings.Smp && Settings.SmpWorkers > 1 ? Settings.SmpWorkers : 1;
 
         // This emulator's ranked locks, in rank order.
         private RankedLock[] _rankedLocks = Array.Empty<RankedLock>();
@@ -1304,7 +1424,8 @@ namespace Brovan.Core.Emulation
             BackendMode = mode;
             GeneralHelper.IO.BeginGuest(Binary.FileFormat, Binary.Architecture);
             GuestImagePath = ResolveGuestImagePath(_binary, Guest);
-            _emulator = BackendFactory.Create(Settings.BackendKind, arch, mode, Settings.NoHooks, GuestImagePath, _binary.Location);
+            _emulator = BackendFactory.Create(Settings.BackendKind, arch, mode, Settings.NoHooks, GuestImagePath, _binary.Location,
+                RequestedProcessors(Settings));
             HandOverToBackend();
             this.Settings = Settings;
             Debug = Settings.Debug;
@@ -2899,7 +3020,8 @@ namespace Brovan.Core.Emulation
             CurrentThreadCache = next;
             bool Resident = WasResident ?? _emulator.IsThreadResident(next.ThreadId);
             bool FirstResidentLoad = BoundThisSwitch || (!Resident && BindThreadProcessor(next));
-            _emulator.SelectThread(next.ThreadId);
+            if (!SmpEnabled || _emulator.SupportsThreadResidency)
+                _emulator.SelectThread(next.ThreadId);
             LoadContext(next, FirstResidentLoad || !Resident);
         }
 
@@ -3120,7 +3242,7 @@ namespace Brovan.Core.Emulation
             }
             else
             {
-                _emulator.StopThread(Thread.ThreadId);
+                StopThreadRun(Thread);
             }
         }
 
@@ -3882,7 +4004,7 @@ namespace Brovan.Core.Emulation
             foreach (EmulatedThread Dispatched in Threads.Values)
                 Dispatched.HostWorker = -1;
 
-            SmpEnabled = Settings.Smp && _emulator.SupportsThreadResidency;
+            SmpEnabled = Settings.Smp && (_emulator.SupportsThreadResidency || _emulator.ProcessorLimit > 1);
             if (!SmpEnabled)
             {
                 WakeSignal.BeginServing();
@@ -3937,6 +4059,11 @@ namespace Brovan.Core.Emulation
 
                 _passWithoutBig = false;
                 _emulator.CompleteDeferredFrees(true);
+                foreach (SchedulerWorker Joined in Workers)
+                {
+                    _instructions += Joined.Instructions;
+                    Joined.Instructions = 0;
+                }
                 Volatile.Write(ref _runWorkers, Array.Empty<SchedulerWorker>());
                 SmpEnabled = false;
                 ReselectCurrentThread();
@@ -3947,6 +4074,8 @@ namespace Brovan.Core.Emulation
         private bool RunSchedulerWorker(SchedulerWorker Worker, Queue<int>[] ReadyQueues, HashSet<int> InQueue, int Levels, ulong MaxTotalInstructions, uint MaxSlices, long AgingThresholdSlices, long AgingThresholdBudget)
         {
             t_worker = Worker;
+            if (!_emulator.SupportsThreadResidency)
+                _emulator.SelectWorker(Worker.Index);
             WakeSignal.BeginServing();
             using (_passWithoutBig ? default : KernelLock.EnterScope())
             {
@@ -4007,7 +4136,8 @@ namespace Brovan.Core.Emulation
                 long PassEpoch = WakeSignal.Current;
                 long PassHostEpoch = WakeSignal.HostCurrent;
 
-                if ((SchedulerTick & 0x7) == 0)
+                // The resolve clears only the jump caches of the processor that worker 0 runs.
+                if ((SchedulerTick & 0x7) == 0 && Self.Index == 0)
                     _emulator.ResolveCodeCache();
 
                 long Mark;
@@ -4148,7 +4278,7 @@ namespace Brovan.Core.Emulation
                 // worker owns the thread nothing else binds or evicts it, so its residency is read once per dispatch.
                 bool BoundThisSwitch = false;
                 bool? ResidentAtDispatch = null;
-                if (SmpEnabled)
+                if (SmpEnabled && _emulator.SupportsThreadResidency)
                     ResidentAtDispatch = _emulator.IsThreadResident(ImmaBeEmulatedOOO.ThreadId);
                 if (ResidentAtDispatch == false)
                 {
@@ -4227,7 +4357,7 @@ namespace Brovan.Core.Emulation
                 NoteHold(HoldSite.Slice, Mark);
                 Mark = HoldMark();
                 ImmaBeEmulatedOOO.RunTicks += _wallClock.ElapsedTicks - SliceStart;
-                if (SmpEnabled)
+                if (SmpEnabled && _emulator.SupportsThreadResidency)
                     SaveContext(ImmaBeEmulatedOOO, true);
                 else
                     SaveContext(ImmaBeEmulatedOOO);

@@ -1075,9 +1075,9 @@ namespace Brovan.Core.Emulation
 
         public bool WriteRegister(int register, ulong value) => WriteRegister((Registers)register, value);
 
-        public void SetSyscallReturnRegisters(ulong ReturnRip)
+        public ulong SetSyscallReturnRegisters(ulong ReturnRip)
         {
-            if (DisposedCheck()) return;
+            if (DisposedCheck()) return 0;
 
             ref LinuxKvmRegisters regs = ref GetRegistersRef();
             NoteSyscallScratchWrite(GpRegisterName.Rcx, regs.Rcx, ReturnRip);
@@ -1086,6 +1086,7 @@ namespace Brovan.Core.Emulation
             regs.R11 = regs.Rflags;
             SetSyscallReturnVolatiles(ref regs);
             MarkRegistersDirty();
+            return regs.Rflags;
         }
 
         private static void SetSyscallReturnVolatiles(ref LinuxKvmRegisters regs)

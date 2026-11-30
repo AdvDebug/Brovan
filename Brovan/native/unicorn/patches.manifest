@@ -108,6 +108,8 @@ insert-before|qemu/accel/tcg/cpu-exec.c|insns_left = cpu_neg(cpu)->icount_decr.u
 # --- direct jumps link across pages while paging is off
 insert-after|qemu/accel/tcg/cpu-exec.c|#include "brovan_tcg_budget.inc.h"|#include "brovan_tb_flags.inc.h"
 replace-all|qemu/accel/tcg/cpu-exec.c|if (tb->page_addr[1] != -1) {|if (tb->page_addr[1] != -1 && !brov_tb_far_chain(tb->flags)) {
+# A block that exits at its entry check ran none of its instructions (brov_tb_exit_keeps_pc).
+replace-all|qemu/accel/tcg/cpu-exec.c|if (!HOOK_EXISTS(env->uc, UC_HOOK_CODE)) {|if (!brov_tb_exit_keeps_pc(env->uc)) {
 insert-in-body|qemu/target/i386/translate.c|static inline bool use_goto_tb(DisasContext *s, target_ulong pc)|    if (brov_tb_far_chain(s->flags)) { return true; }
 insert-after|uc.c|uc->emu_count = count;|    brov_arm_budget(uc, count);
 
@@ -596,6 +598,7 @@ replace-all|qemu/accel/tcg/cpu-exec-common.c|siglongjmp(cpu->uc->jmp_bufs[cpu->u
 replace-all|qemu/accel/tcg/tcg-runtime.c|uc->cpu|brov_cpu(uc)
 replace-all|qemu/accel/tcg/tcg-runtime.c|if (uc->nested_level == 1) {|if (BROV_RUN(uc)->nested_level == 1) {
 replace-all|qemu/accel/tcg/tcg-runtime.c|uc->skip_sync_pc_on_exit|BROV_RUN(uc)->skip_sync_pc_on_exit
+replace-all|qemu/accel/tcg/tcg-runtime.c|if (cpu_loop_exit_requested(brov_cpu(uc)) && !in_delay_slot) {|if (cpu_loop_exit_requested(brov_cpu(uc)) && !in_delay_slot && brov_access_exit_now(brov_cpu(uc))) {
 insert-before|qemu/accel/tcg/translate-all.c|static void uc_invalidate_tb(struct uc_struct *uc, uint64_t start_addr, size_t len)|#if 0 /* brov: brov_invalidate_range finds the range through the view, not through processor 0's TLB */
 insert-before|qemu/accel/tcg/translate-all.c|static uc_err uc_gen_tb(struct uc_struct *uc, uint64_t addr, uc_tb *out_tb)|#endif /* brov: uc_invalidate_tb */
 replace-all|qemu/accel/tcg/translate-all.c|    uc->uc_invalidate_tb = uc_invalidate_tb;|    uc->uc_invalidate_tb = brov_invalidate_range;
@@ -741,11 +744,42 @@ replace-all|qemu/exec.c|    AddressSpaceDispatch *d = cpuas->memory_dispatch;|  
 replace-all|qemu/exec.c|    cpuas->memory_dispatch = d;|    atomic_rcu_set(&cpuas->memory_dispatch, d);
 insert-before|uc.c|// Flush all translation buffers or we leak memory allocated by MMU|    brov_retire_close(uc);
 # Deleted hooks: the sweep at a run's start holds the translation lock, because two processors can start together, and
-# a removed list item waits for the runs that walk the list. The binding adds and deletes hooks with the processors
-# held out.
+# a removed list item waits for the runs that walk the list.
 insert-in-body|uc.c|static void clear_deleted_hooks(uc_engine *uc)|    brov_tb_lock(uc);
 insert-after|uc.c|list_clear(&uc->hooks_to_del);|    brov_tb_unlock(uc);
 replace-all|uc.c|            if (list_remove(&uc->hook[i], (void *)hook)) {|            if (brov_list_retire(uc, &uc->hook[i], (void *)hook)) {
+# Hook adds and deletes change what translation reads (the lists, their counts, a hook's hooked regions and the delete
+# list), so the bodies of uc_hook_add and uc_hook_del run under the translation lock (the wrappers in
+# brovan_uc_api.inc.c), and a list item is whole before it is linked, because other processors walk the lists inside
+# their runs. The binding takes no hold around them.
+replace-all|uc.c|    void *item = list_insert(l, (void *)h);|    void *item = brov_list_insert(l, (void *)h);
+replace-all|uc.c|    void *item = list_append(l, (void *)h);|    void *item = brov_list_append(l, (void *)h);
+replace-all|uc.c|uc_err uc_hook_add(uc_engine *uc, uc_hook *hh, int type, void *callback,|uc_err brov_hook_add_body(uc_engine *uc, uc_hook *hh, int type, void *callback,
+replace-all|uc.c|void *user_data, uint64_t begin, uint64_t end, ...)|void *user_data, uint64_t begin, uint64_t end, va_list brov_args)
+replace-all|uc.c|        va_start(valist, end);|        va_copy(valist, brov_args);
+replace-all|uc.c|uc_err uc_hook_del(uc_engine *uc, uc_hook hh)|uc_err brov_hook_del_body(uc_engine *uc, uc_hook hh)
+# A split unmaps a region and maps its pieces, each a commit, and other processors read the published view.
+# split_region and split_mmio_region are wrappers (brovan_uc_api.inc.c) that hold the commits around uc.c's own bodies,
+# renamed here, so one view replaces the region with its pieces. A region removed under the hold retires after that
+# view (brovan_flatview.inc.c), and a piece the engine allocated takes its bytes in its own block. The hold and its
+# release are memory.c functions, exported per target and installed by uc_common_init as the other memory functions.
+replace-all|uc.c|static bool split_mmio_region(struct uc_struct *uc, MemoryRegion *mr,|static bool brov_split_mmio_body(struct uc_struct *uc, MemoryRegion *mr,
+replace-all|uc.c|static bool split_region(struct uc_struct *uc, MemoryRegion *mr,|static bool brov_split_region_body(struct uc_struct *uc, MemoryRegion *mr,
+insert-before|uc.c|static bool brov_split_mmio_body(struct uc_struct *uc, MemoryRegion *mr,|static bool split_region(uc_engine *uc, MemoryRegion *mr, uint64_t address, uint64_t size, bool do_delete);
+insert-before|uc.c|static bool brov_split_mmio_body(struct uc_struct *uc, MemoryRegion *mr,|static bool split_mmio_region(uc_engine *uc, MemoryRegion *mr, uint64_t address, uint64_t size, bool do_delete);
+insert-before|uc.c|static bool brov_split_mmio_body(struct uc_struct *uc, MemoryRegion *mr,|static uc_err brov_split_fill(uc_engine *uc, uint64_t address, const uint8_t *bytes, uint64_t size);
+replace-all|uc.c|uc_mem_write(uc, begin, backup, l_size)|brov_split_fill(uc, begin, backup, l_size)
+replace-all|uc.c|uc_mem_write(uc, address, backup + l_size, m_size)|brov_split_fill(uc, address, backup + l_size, m_size)
+replace-all|uc.c|uc_mem_write(uc, chunk_end, backup + l_size + m_size, r_size)|brov_split_fill(uc, chunk_end, backup + l_size + m_size, r_size)
+insert-after|qemu/include/exec/memory.h|MemoryRegion *memory_map_ptr(struct uc_struct *uc, hwaddr begin, size_t size, uint32_t perms, void *ptr);|void brov_commit_hold(struct uc_struct *uc);
+insert-after|qemu/include/exec/memory.h|void brov_commit_hold(struct uc_struct *uc);|void brov_commit_release(struct uc_struct *uc);
+insert-after|qemu/x86_64.h|#define memory_map_ptr memory_map_ptr_x86_64|#define brov_commit_hold brov_commit_hold_x86_64
+insert-after|qemu/x86_64.h|#define brov_commit_hold brov_commit_hold_x86_64|#define brov_commit_release brov_commit_release_x86_64
+insert-after|qemu/aarch64.h|#define memory_map_ptr memory_map_ptr_aarch64|#define brov_commit_hold brov_commit_hold_aarch64
+insert-after|qemu/aarch64.h|#define brov_commit_hold brov_commit_hold_aarch64|#define brov_commit_release brov_commit_release_aarch64
+insert-after|qemu/unicorn_common.h|uc->memory_map_ptr = memory_map_ptr;|    uc->brov.commit_hold = brov_commit_hold;
+insert-after|qemu/unicorn_common.h|uc->brov.commit_hold = brov_commit_hold;|    uc->brov.commit_release = brov_commit_release;
+replace-all|qemu/softmmu/memory.c|    if (mr->uc->memory_region_update_pending) {|    if (mr->uc->memory_region_update_pending && !mr->uc->brov_commit_hold) {
 # Map changes on another processor's thread (brovan_processor.inc.h). A change bumps the map version and flushes only
 # the caller's own processor; the commit switches only the caller's own processor. Every other processor syncs on its
 # own thread at run entry, at a fill (before the TLB lock) and in the slow path's hit checks, because the fill installs

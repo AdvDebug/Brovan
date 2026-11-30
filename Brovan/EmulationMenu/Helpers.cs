@@ -1259,7 +1259,7 @@ namespace Brovan
         internal static void ClearTemporaryStepHook()
         {
             if (Emulator != null && TempStepHookHandle != IntPtr.Zero)
-                Emulator._emulator.RemoveHook(TempStepHookHandle);
+                RemoveDebuggerHook(TempStepHookHandle);
 
             TempStepHookHandle = IntPtr.Zero;
             TempStepTarget = 0;
