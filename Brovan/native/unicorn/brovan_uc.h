@@ -65,7 +65,8 @@ void brov_window_check_store(struct uc_struct *uc, uint64_t guest, void *host, u
     X(NO_JMP_STUB)                                                             \
     X(NO_JMP_FAST)                                                             \
     X(NO_XMM_GLOBALS)                                                          \
-    X(NO_LRCPC)
+    X(NO_LRCPC)                                                                \
+    X(NO_COLD_PROBE)
 
 #define BROV_SWITCH_ID(name) BROV_SWITCH_##name,
 #define BROV_SWITCH_ENV(name) "BROVAN_" #name,

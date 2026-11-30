@@ -6,8 +6,7 @@
 #define HWCAP_LRCPC (1 << 15)
 #endif
 
-#define BROV_A64_LDAPR 0x38bfc000u
-#define BROV_A64_STLR 0x089ffc00u
+#include "brovan_direct_site_arm64.inc.h"
 
 static void tcg_out_qemu_ld_direct(TCGContext *s, MemOp memop, TCGType ext, TCGReg data_r, TCGReg addr_r,
                                    TCGType otype, TCGReg off_r);

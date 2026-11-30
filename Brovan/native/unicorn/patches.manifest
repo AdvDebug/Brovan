@@ -463,12 +463,28 @@ replace-all|qemu/target/i386/helper.h|DEF_HELPER_FLAGS_3(xrstor, TCG_CALL_NO_WG,
 insert-after|uc.c|uc->emu_count = count;|    brov_window_bind(uc);
 insert-after|qemu/accel/tcg/translate-all.c|tcg_region_reset_all(cpu->uc->tcg_ctx);|    brov_window_forget_sites();
 insert-before|qemu/tcg/aarch64/tcg-target.inc.c|#include "brovan_vecmem.inc.c"|#include "brovan_direct_arm64.inc.c"
-replace-all|qemu/tcg/aarch64/tcg-target.inc.c|    tcg_out_tlb_read(s, addr_reg, memop, &label_ptr, mem_index, 1);|    tcg_insn_unit *brov_done = brov_direct_emit(s, memop, ext, data_reg, addr_reg, true); tcg_out_tlb_read(s, addr_reg, memop, &label_ptr, mem_index, 1);
-replace-all|qemu/tcg/aarch64/tcg-target.inc.c|    tcg_out_tlb_read(s, addr_reg, memop, &label_ptr, mem_index, 0);|    tcg_insn_unit *brov_done = brov_direct_emit(s, memop, TCG_TYPE_I64, data_reg, addr_reg, false); tcg_out_tlb_read(s, addr_reg, memop, &label_ptr, mem_index, 0);
-replace-all|qemu/tcg/aarch64/tcg-target.inc.c|                        s->code_ptr, label_ptr);|                        s->code_ptr, label_ptr); brov_direct_done(s, brov_done);
-replace-all|qemu/tcg/aarch64/tcg-target.inc.c|                        data_reg, addr_reg, s->code_ptr, label_ptr);|                        data_reg, addr_reg, s->code_ptr, label_ptr); brov_direct_done(s, brov_done);
+replace-all|qemu/tcg/aarch64/tcg-target.inc.c|    tcg_out_tlb_read(s, addr_reg, memop, &label_ptr, mem_index, 1);|    if (!brov_direct_emit(s, oi, ext, data_reg, addr_reg, true)) { tcg_out_tlb_read(s, addr_reg, memop, &label_ptr, mem_index, 1);
+replace-all|qemu/tcg/aarch64/tcg-target.inc.c|    tcg_out_tlb_read(s, addr_reg, memop, &label_ptr, mem_index, 0);|    if (!brov_direct_emit(s, oi, TCG_TYPE_I64, data_reg, addr_reg, false)) { tcg_out_tlb_read(s, addr_reg, memop, &label_ptr, mem_index, 0);
+replace-all|qemu/tcg/aarch64/tcg-target.inc.c|                        s->code_ptr, label_ptr);|                        s->code_ptr, label_ptr); }
+replace-all|qemu/tcg/aarch64/tcg-target.inc.c|                        data_reg, addr_reg, s->code_ptr, label_ptr);|                        data_reg, addr_reg, s->code_ptr, label_ptr); }
 insert-after|qemu/tcg/aarch64/tcg-target.inc.c|tcg_regset_set_reg(s->reserved_regs, TCG_VEC_TMP);|    brov_direct_reserve(s);
 insert-after|qemu/tcg/aarch64/tcg-target.inc.c|tcg_out_mov(s, TCG_TYPE_PTR, TCG_AREG0, tcg_target_call_iarg_regs[0]);|    brov_direct_prologue(s);
+# The TLB probe of a window site is part of its slow path label and is emitted at the block tail, before the slow
+# path (brov_probe_out). tcg-ldst.inc.c is shared with the x86-64 backend, which has no probe.
+insert-after|qemu/tcg/tcg-ldst.inc.c|uint32_t brov_env_held;|    tcg_insn_unit *brov_branch[2];
+insert-after|qemu/tcg/tcg-ldst.inc.c|l->brov_env_held = s->brov_pin_env_held;|    l->brov_branch[0] = l->brov_branch[1] = NULL;
+insert-before|qemu/tcg/tcg-ldst.inc.c|static int tcg_out_ldst_finalize(TCGContext *s)|#ifndef TCG_TARGET_HAS_brov_probe /* brov: probe default */
+insert-before|qemu/tcg/tcg-ldst.inc.c|static int tcg_out_ldst_finalize(TCGContext *s)|#define TCG_TARGET_HAS_brov_probe 0
+insert-before|qemu/tcg/tcg-ldst.inc.c|static int tcg_out_ldst_finalize(TCGContext *s)|#endif /* brov: probe default */
+insert-before|qemu/tcg/tcg-ldst.inc.c|static int tcg_out_ldst_finalize(TCGContext *s)|#if TCG_TARGET_HAS_brov_probe /* brov: probe declaration */
+insert-before|qemu/tcg/tcg-ldst.inc.c|static int tcg_out_ldst_finalize(TCGContext *s)|static bool brov_probe_out(TCGContext *s, TCGLabelQemuLdst *lb);
+insert-before|qemu/tcg/tcg-ldst.inc.c|static int tcg_out_ldst_finalize(TCGContext *s)|#endif /* brov: probe declaration */
+insert-after|qemu/tcg/tcg-ldst.inc.c|s->brov_pin_env_held = lb->brov_env_held;|#if TCG_TARGET_HAS_brov_probe /* brov: probe */
+insert-after|qemu/tcg/tcg-ldst.inc.c|#if TCG_TARGET_HAS_brov_probe /* brov: probe */|        if (lb->brov_branch[0] != NULL && !brov_probe_out(s, lb)) { return -2; }
+insert-after|qemu/tcg/tcg-ldst.inc.c|if (lb->brov_branch[0] != NULL && !brov_probe_out(s, lb)) { return -2; }|#endif /* brov: probe */
+insert-after|qemu/tcg/aarch64/tcg-target.h|#define TCG_TARGET_HAS_brov_vecmem      1|#define TCG_TARGET_HAS_brov_probe       1
+replace-all|qemu/tcg/aarch64/tcg-target.inc.c|static void add_qemu_ldst_label(TCGContext *s, bool is_ld, TCGMemOpIdx oi,|static TCGLabelQemuLdst *add_qemu_ldst_label(TCGContext *s, bool is_ld, TCGMemOpIdx oi,
+insert-after|qemu/tcg/aarch64/tcg-target.inc.c|label->label_ptr[0] = label_ptr;|    return label;
 
 # Parallel blocks (brovan_parallel.inc.h). curr_cflags gives CF_PARALLEL from the engine's flag, which
 # brov_set_parallel sets before the first block. Every caller passes its engine.
@@ -494,7 +510,7 @@ insert-before|qemu/tcg/aarch64/tcg-target.inc.c|#include "brovan_direct_arm64.in
 replace-all|qemu/tcg/aarch64/tcg-target.inc.c|    unsigned a_bits = get_alignment_bits(opc);|    unsigned a_bits = (opc & BROV_MO_RCPC) != 0 ? (unsigned)(opc & MO_SIZE) : get_alignment_bits(opc);
 replace-all|qemu/tcg/aarch64/tcg-target.inc.c|    tcg_out_qemu_ld_direct(s, memop, ext, data_reg,|    brov_out_ld_access(s, memop, ext, data_reg,
 replace-all|qemu/tcg/aarch64/tcg-target.inc.c|    tcg_out_qemu_st_direct(s, memop, data_reg,|    brov_out_st_access(s, memop, data_reg,
-insert-after|qemu/tcg/aarch64/tcg-target.inc.c|s->code_ptr, label_ptr); brov_direct_done(s, brov_done);|    brov_out_ld_extend(s, memop, ext, data_reg);
+insert-after|qemu/tcg/aarch64/tcg-target.inc.c|s->code_ptr, label_ptr); }|    brov_out_ld_extend(s, memop, ext, data_reg);
 insert-in-body|qemu/tcg/aarch64/tcg-target.inc.c|static void tcg_target_init(TCGContext *s)|    s->brov_host_order = brov_order_probe();
 insert-after|qemu/accel/tcg/cputlb.c|#include "brovan_notdirty.inc.h"|#define BROV_ORDER_SLOW_PATH
 insert-after|qemu/accel/tcg/cputlb.c|#define BROV_ORDER_SLOW_PATH|#include "brovan_order.inc.h"

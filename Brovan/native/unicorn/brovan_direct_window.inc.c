@@ -7,7 +7,18 @@
 #include <signal.h>
 
 #if defined(__aarch64__)
+#include <ucontext.h>
 #include "brovan_direct_site_arm64.inc.h"
+
+static uintptr_t brov_direct_fault_pc(void *ctx)
+{
+    return (uintptr_t)((ucontext_t *)ctx)->uc_mcontext.pc;
+}
+
+static void brov_direct_set_fault_pc(void *ctx, uintptr_t pc)
+{
+    ((ucontext_t *)ctx)->uc_mcontext.pc = pc;
+}
 #endif
 
 /* A change here changes BROV_ABI_VERSION, because a blob with another mask would run past the guard. */
@@ -597,7 +608,7 @@ void brov_window_forget_sites(void)
 
 /* A site that keeps faulting branches to its probe for good, because an access outside the file or to MMIO always
  * faults. Sites that share a home slot would keep resetting each other's count, so a site looks at a few slots. */
-static void brov_window_count_site(uintptr_t pc, uintptr_t code_lo)
+static void brov_window_count_site(uintptr_t pc, uintptr_t probe)
 {
     uint32_t home = brov_window_hash((uint64_t)(pc >> 2), g_brov_window.site_mask);
     uint32_t i = UINT32_MAX, empty = UINT32_MAX, fewest = home, k;
@@ -623,7 +634,7 @@ static void brov_window_count_site(uintptr_t pc, uintptr_t code_lo)
         g_brov_window.site_hits[i] = 0;
     }
     if (++g_brov_window.site_hits[i] >= BROV_WINDOW_PATCH_AFTER) {
-        brov_direct_site_patch(pc, code_lo);
+        brov_direct_site_patch(pc, probe);
         g_brov_window.site_pc[i] = 0;
         g_brov_window.patches++;
     }
@@ -649,16 +660,17 @@ static void brov_window_on_fault(int sig, siginfo_t *si, void *ctx)
     uint8_t *addr = (uint8_t *)si->si_addr;
     uint64_t code_base;
     uint64_t code_size;
+    uintptr_t probe;
 
     if (g_brov_window.base && addr >= g_brov_window.base &&
         addr < g_brov_window.base + BROV_WINDOW_SIZE + BROV_WINDOW_GUARD &&
         brov_reservation(&code_base, &code_size, NULL) &&
-        brov_direct_site_at(pc, (uintptr_t)code_base, (uintptr_t)(code_base + code_size))) {
+        (probe = brov_direct_site_probe(pc, (uintptr_t)code_base, (uintptr_t)(code_base + code_size))) != 0) {
         if (brov_window_trylock()) {
-            brov_window_count_site(pc, (uintptr_t)code_base);
+            brov_window_count_site(pc, probe);
             brov_window_unlock();
         }
-        brov_direct_set_fault_pc(ctx, brov_direct_site_probe(pc));
+        brov_direct_set_fault_pc(ctx, probe);
         return;
     }
     brov_window_chain(sig, si, ctx);

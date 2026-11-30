@@ -51,8 +51,8 @@ static bool brov_vecmem_is_ld(TCGOpcode opc, bool *is_ld)
     }
 }
 
-static void brov_vecmem_label(TCGContext *s, bool is_ld, uint32_t info, TCGReg vec,
-                              TCGReg addr, tcg_insn_unit *label_ptr)
+static TCGLabelQemuLdst *brov_vecmem_label(TCGContext *s, bool is_ld, uint32_t info, TCGReg vec,
+                                           TCGReg addr, tcg_insn_unit *label_ptr)
 {
     TCGLabelQemuLdst *label = new_ldst_label(s);
 
@@ -63,6 +63,7 @@ static void brov_vecmem_label(TCGContext *s, bool is_ld, uint32_t info, TCGReg v
     label->addrlo_reg = addr;
     label->raddr = s->code_ptr;
     label->label_ptr[0] = label_ptr;
+    return label;
 }
 
 #if defined(__aarch64__)
@@ -73,6 +74,14 @@ static void tcg_out_tlb_read(TCGContext *s, TCGReg addr_reg, MemOp opc,
 
 static const TCGTargetOpDef brov_vecmem_def = { .args_ct_str = { "w", "l" } };
 
+/* The TLB access of 16 bytes through the addend in x1. */
+static void brov_vecmem_tlb_access(TCGContext *s, bool is_ld, TCGReg vec, TCGReg addr, int mem_index,
+                                   tcg_insn_unit **label_ptr)
+{
+    tcg_out_tlb_read(s, addr, MO_LEQ | BROV_MO_V128, label_ptr, mem_index, is_ld);
+    tcg_out_ldst_r(s, is_ld ? I3312_LDRVQ : I3312_STRVQ, vec, TCG_REG_X1, TCG_TYPE_I64, addr);
+}
+
 static bool brov_vecmem_out(TCGContext *s, TCGOpcode opc, const TCGArg *args)
 {
     TCGReg vec = args[0];
@@ -80,7 +89,6 @@ static bool brov_vecmem_out(TCGContext *s, TCGOpcode opc, const TCGArg *args)
     intptr_t ofs = args[2];
     int mem_index = args[3];
     tcg_insn_unit *label_ptr;
-    tcg_insn_unit *done = NULL;
     brov_direct_points direct;
     bool is_ld;
 
@@ -93,14 +101,20 @@ static bool brov_vecmem_out(TCGContext *s, TCGOpcode opc, const TCGArg *args)
 
         brov_direct_check(s, addr, 16, is_ld, false, &direct);
         tcg_out_ldst_r(s, is_ld ? I3312_LDRVQ : I3312_STRVQ, site_reg, TCG_REG_X28, TCG_TYPE_I64, TCG_REG_X3);
-        done = brov_direct_site_end(s, &direct);
-        brov_direct_note_move(done, TCG_TYPE_V128, vec, site_reg);
+        brov_direct_site_end(s, &direct, TCG_TYPE_V128, vec, site_reg);
+        brov_probe_attach(s, brov_vecmem_label(s, is_ld, BROV_VECMEM_INFO(ofs, mem_index), vec, addr, NULL), &direct);
+        return true;
     }
-    tcg_out_tlb_read(s, addr, MO_LEQ | BROV_MO_V128, &label_ptr, mem_index, is_ld);
-    tcg_out_ldst_r(s, is_ld ? I3312_LDRVQ : I3312_STRVQ, vec, TCG_REG_X1, TCG_TYPE_I64, addr);
+    brov_vecmem_tlb_access(s, is_ld, vec, addr, mem_index, &label_ptr);
     brov_vecmem_label(s, is_ld, BROV_VECMEM_INFO(ofs, mem_index), vec, addr, label_ptr);
-    brov_direct_done(s, done);
     return true;
+}
+
+/* The probe of a 128-bit window site (brov_probe_body). */
+static inline void brov_vecmem_probe_access(TCGContext *s, TCGLabelQemuLdst *lb)
+{
+    brov_vecmem_tlb_access(s, lb->is_ld, lb->datalo_reg, lb->addrlo_reg, get_mmuidx(brov_vecmem_oi(lb->oi)),
+                           &lb->label_ptr[0]);
 }
 
 static bool brov_vecmem_slow_path(TCGContext *s, TCGLabelQemuLdst *lb)
