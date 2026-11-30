@@ -56,7 +56,7 @@ static void brov_gen_lookup_inline(DisasContext *s)
         return;
     }
 
-    cf_mask = curr_cflags() & ~CF_CLUSTER_MASK;
+    cf_mask = curr_cflags(uc) & ~CF_CLUSTER_MASK;
     cf_mask |= ((uint32_t)uc->cpu->cluster_index) << CF_CLUSTER_SHIFT;
     id = brov_flagkey(uc, s->base.tb->flags, cf_mask);
     if (id == 0) {

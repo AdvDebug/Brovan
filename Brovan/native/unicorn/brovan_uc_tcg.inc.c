@@ -681,7 +681,8 @@ static int brov_save_impl(struct uc_struct *uc, void **blob_out, size_t *len_out
     hdr.magic = BROV_BLOB_MAGIC;
     hdr.abi = BROV_ABI_VERSION;
     hdr.header_bytes = (uint32_t)sizeof(hdr);
-    hdr.flags = (uc->brov_budget_mode ? BROV_BLOB_FLAG_BUDGET : 0u) | (brov_window_code_has_sites() ? BROV_BLOB_FLAG_DIRECT : 0u) | brov_blob_switches();
+    hdr.flags = (uc->brov_budget_mode ? BROV_BLOB_FLAG_BUDGET : 0u) | (brov_window_code_has_sites() ? BROV_BLOB_FLAG_DIRECT : 0u) |
+                (uc->brov_parallel ? BROV_BLOB_FLAG_PARALLEL : 0u) | brov_blob_switches();
     hdr.layout_fingerprint = brov_layout_fingerprint();
     hdr.host_fingerprint = brov_host_fingerprint(uc);
     hdr.target_arch = (uint32_t)uc->arch;
@@ -894,6 +895,10 @@ static int brov_load_impl(struct uc_struct *uc, const void *blob, size_t len)
     }
     if ((hdr->flags & BROV_BLOB_SWITCH_MASK) != brov_blob_switches()) {
         reason = BROV_REASON_SWITCHES;
+        goto reject;
+    }
+    if (((hdr->flags & BROV_BLOB_FLAG_PARALLEL) != 0) != uc->brov_parallel) {
+        reason = BROV_REASON_PARALLEL;
         goto reject;
     }
     if (hdr->reservation_base != base || hdr->reservation_size != size ||

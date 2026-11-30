@@ -28,11 +28,13 @@ static void brov_gen_rep_fast(DisasContext *s, MemOp ot, bool has_source)
 
     shift = tcg_const_i32(tcg_ctx, ot);
     wide = tcg_const_i32(tcg_ctx, s->aflag == MO_64);
+    tcg_gen_req_mo(tcg_ctx, TCG_MO_ALL);
     if (has_source) {
         gen_helper_brov_rep_movs(tcg_ctx, tcg_ctx->cpu_env, shift, wide);
     } else {
         gen_helper_brov_rep_stos(tcg_ctx, tcg_ctx->cpu_env, shift, wide);
     }
+    tcg_gen_req_mo(tcg_ctx, TCG_MO_ALL);
     tcg_temp_free_i32(tcg_ctx, wide);
     tcg_temp_free_i32(tcg_ctx, shift);
 }

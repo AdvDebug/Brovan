@@ -87,7 +87,7 @@ static inline bool brov_lookup_tb_ptr(CPUArchState *env, void **out)
     cpu_get_tb_cpu_state(env, &pc, &cs_base, &flags);
     e = &uc->brov_jmp[brov_jmp_slot((uint64_t)pc)];
 
-    cf_mask = curr_cflags() & ~CF_CLUSTER_MASK;
+    cf_mask = curr_cflags(uc) & ~CF_CLUSTER_MASK;
     cf_mask |= ((uint32_t)cpu->cluster_index) << CF_CLUSTER_SHIFT;
     id = brov_flagkey(uc, flags, cf_mask);
 

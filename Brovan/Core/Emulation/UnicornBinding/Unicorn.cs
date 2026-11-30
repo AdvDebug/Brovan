@@ -135,6 +135,7 @@ namespace Brovan.Core.Emulation
             _soleProcessor = OpenProcessor();
             _frees = new BackingFrees<BackingBlock>(_table, new FreeSite(this));
             _frees.UseHost(this);
+            _stepStats = OpenStepStats();
             _error = uc_open(arch, mode, out _uc);
 
             // A full TCG code buffer flushes every translated block. The engine clamps this size to its maximum.
@@ -142,6 +143,13 @@ namespace Brovan.Core.Emulation
 
             if (_error != UCErrors.UC_ERR_OK)
                 throw new UnicornException($"Couldn't open a unicorn instance (error {_error})");
+
+            if (ParallelBlocks)
+            {
+                UCErrors Parallel = brov_set_parallel(_uc, 1);
+                if (Parallel != UCErrors.UC_ERR_OK)
+                    Utils.LogError($"[Unicorn] The engine refused parallel blocks ({Parallel}), so it translates without them.");
+            }
 
             if (!UsesBackingFile && brov_backing_open(MemoryBudget.GuestBackingFileBytes, MemoryBudget.WindowMappings,
                     MemoryBudget.WindowSites, MemoryBudget.WindowNarrowedPages) == UCErrors.UC_ERR_OK)
@@ -163,6 +171,7 @@ namespace Brovan.Core.Emulation
             _soleProcessor = OpenProcessor();
             _frees = new BackingFrees<BackingBlock>(_table, new FreeSite(this));
             _frees.UseHost(this);
+            _stepStats = OpenStepStats();
             _uc = instance;
         }
 
@@ -1673,6 +1682,8 @@ namespace Brovan.Core.Emulation
             {
                 Volatile.Write(ref Processor.EntrySequence, Processor.EntrySequence + 1);
                 _emuLock.ExitWriteLock();
+                if (_stepStats != null)
+                    RecordSteps(false);
                 UpdateInstructionRate(Processor);
                 CompleteFrees();
                 ReleaseRetiredHooks();
@@ -1721,6 +1732,72 @@ namespace Brovan.Core.Emulation
 
         private static readonly bool ReportDirectWindow = Environment.GetEnvironmentVariable("BROVAN_DIRECT_MEM_STATS") == "1";
         private static int _directWindowCloseReported;
+
+        private static readonly bool ParallelBlocks = Environment.GetEnvironmentVariable("BROVAN_PARALLEL_BLOCKS") == "1";
+
+        private const string StepStatsVariable = "BROVAN_UNICORN_SMP_STATS";
+        private static readonly bool StepStatsEnabled = Environment.GetEnvironmentVariable(StepStatsVariable) == "1";
+        private const int StepReasons = 5;
+        private const ulong StepReportInterval = 256;
+        private static int _stepReadRefused;
+        private PeriodicStats? _stepStats;
+        private long _stepsReported;
+
+        private PeriodicStats? OpenStepStats() =>
+            StepStatsEnabled ? new PeriodicStats(StepStatsVariable, "[Unicorn] Exclusive steps:", DescribeSteps) : null;
+
+        private unsafe bool TryReadSteps(ulong* Counts)
+        {
+            UCErrors Error = brov_parallel_stats(_uc, Counts, StepReasons);
+            if (Error == UCErrors.UC_ERR_OK)
+                return true;
+
+            if (Interlocked.Exchange(ref _stepReadRefused, 1) == 0)
+                Utils.LogError($"[Unicorn] The engine refused the exclusive step counts ({Error}). Its reasons and the binding's differ.");
+            return false;
+        }
+
+        private unsafe void DescribeSteps(StringBuilder Text)
+        {
+            ulong* Counts = stackalloc ulong[StepReasons];
+            if (!TryReadSteps(Counts))
+                return;
+
+            Text.Append(" unaligned ").Append(Counts[0])
+                .Append(", page ").Append(Counts[1])
+                .Append(", hook ").Append(Counts[2])
+                .Append(", no 64-bit host atomics ").Append(Counts[3])
+                .Append(", no 128-bit host compare and swap ").Append(Counts[4]).Append('.');
+        }
+
+        internal void ReportStats()
+        {
+            if (IsClosed)
+                return;
+
+            if (ReportDirectWindow)
+                ReportDirectWindowState(true);
+            if (_stepStats != null)
+                RecordSteps(true);
+        }
+
+        private unsafe void RecordSteps(bool Final)
+        {
+            ulong* Counts = stackalloc ulong[StepReasons];
+            if (!TryReadSteps(Counts))
+                return;
+
+            ulong Total = 0;
+            for (int i = 0; i < StepReasons; i++)
+                Total += Counts[i];
+
+            ulong Reported = (ulong)Interlocked.Read(ref _stepsReported);
+            if (Final || Total / StepReportInterval != Reported / StepReportInterval)
+            {
+                Interlocked.Exchange(ref _stepsReported, (long)Total);
+                _stepStats!.Report();
+            }
+        }
 
         private static unsafe void ReportDirectWindowState(bool Counters)
         {
@@ -2450,9 +2527,6 @@ namespace Brovan.Core.Emulation
                             try { uc_mem_unmap(_uc, region.Address, new UIntPtr(region.Size)); } catch { }
                         }
                     }
-
-                    if (ReportDirectWindow)
-                        ReportDirectWindowState(true);
 
                     lock (_mapsLock)
                     {

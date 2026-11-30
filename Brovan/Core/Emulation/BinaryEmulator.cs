@@ -4539,6 +4539,7 @@ namespace Brovan.Core.Emulation
             // The guest has stopped here. Dispose() is not a reliable hook: the menu's
             // "exit" command calls Environment.Exit.
             _emulator.PersistCodeCache();
+            _emulator.ReportStats();
             ReportGuestKernelStats();
             foreach (RankedLock Lock in _rankedLocks)
                 Lock.Report();

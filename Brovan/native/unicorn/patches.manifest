@@ -17,11 +17,17 @@
 # Anchors are deliberately single lines or whole-file appends: those survive
 # upstream edits to the surrounding code, hunk-based diffs do not.
 #
-# Two properties of the applier to write rules against:
+# Properties of the applier to write rules against:
 #   - '|' is the field separator, so no rule text may contain one.
 #   - the "already applied" test looks for the inserted line anywhere in the
 #     file, not next to the anchor, so an inserted line that also occurs
 #     elsewhere is silently skipped. Make inserted lines distinctive.
+#   - replace-all skips every line that already contains the replacement, so a
+#     replacement that is a substring of what it replaces (dropping a 'static'
+#     or a '// ') does nothing. Use another form, such as 'extern' or an insert.
+#   - an exported function of a per-target file (tcg-op.c and its siblings)
+#     needs a define in qemu/x86_64.h and qemu/aarch64.h, as the others there
+#     have, or the targets clash at link time.
 
 schema|1
 validated|2.1.4
@@ -458,3 +464,53 @@ replace-all|qemu/tcg/aarch64/tcg-target.inc.c|                        s->code_pt
 replace-all|qemu/tcg/aarch64/tcg-target.inc.c|                        data_reg, addr_reg, s->code_ptr, label_ptr);|                        data_reg, addr_reg, s->code_ptr, label_ptr); brov_direct_done(s, brov_done);
 insert-after|qemu/tcg/aarch64/tcg-target.inc.c|tcg_regset_set_reg(s->reserved_regs, TCG_VEC_TMP);|    brov_direct_reserve(s);
 insert-after|qemu/tcg/aarch64/tcg-target.inc.c|tcg_out_mov(s, TCG_TYPE_PTR, TCG_AREG0, tcg_target_call_iarg_regs[0]);|    brov_direct_prologue(s);
+
+# Parallel blocks (brovan_parallel.inc.h). curr_cflags gives CF_PARALLEL from the engine's flag, which
+# brov_set_parallel sets before the first block. Every caller passes its engine.
+copy|brovan_parallel.inc.h|include/brovan_parallel.inc.h
+replace-all|qemu/include/exec/exec-all.h|static inline uint32_t curr_cflags(void)|static inline uint32_t curr_cflags(struct uc_struct *uc)
+insert-in-body|qemu/include/exec/exec-all.h|static inline uint32_t curr_cflags(struct uc_struct *uc)|    return uc->brov_parallel ? CF_PARALLEL : 0;
+insert-after|qemu/include/exec/exec-all.h|#include "brovan_mem_hooks.inc.h"|#include "brovan_parallel.inc.h"
+replace-all|qemu/accel/tcg/cpu-exec.c|curr_cflags()|curr_cflags(cpu->uc)
+replace-all|qemu/accel/tcg/tcg-runtime.c|curr_cflags()|curr_cflags(cpu->uc)
+replace-all|qemu/accel/tcg/translate-all.c|curr_cflags()|curr_cflags(cpu->uc)
+
+# The exclusive step. EXCP_ATOMIC makes the next block one instruction without CF_PARALLEL, inside the same run, and
+# a run that ends drops a step it did not take.
+insert-after|qemu/softmmu/cpus.c|r = cpu_exec(uc, cpu);|            brov_atomic_step_take(cpu, r);
+insert-before|qemu/softmmu/cpus.c|uc->exit_request = 0;|    brov_atomic_step_drop(uc->cpu);
+
+# The atomic path takes the step where the load and store helpers would do more than access the host page: an
+# unaligned access, an unmapped, read-only or no-access page, and an address with a memory hook, whose write entry can
+# be fast. Each step counts its reason.
+insert-after|qemu/accel/tcg/cputlb.c|void *hostaddr;|    unsigned brov_reason = BROV_ATOMIC_PAGE;
+insert-before|qemu/accel/tcg/cputlb.c|hostaddr = (void *)((uintptr_t)addr + tlbe->addend);|    if (unlikely(tcg_uc_has_hookmem(env->uc->tcg_ctx) && brov_mem_hook_needs_slow_path(env->uc, tlbe->paddr + (addr & ~TARGET_PAGE_MASK)))) { brov_reason = BROV_ATOMIC_HOOK; goto stop_the_world; }
+insert-after|qemu/accel/tcg/cputlb.c|stop_the_world:|    brov_atomic_count(env_cpu(env), (addr & ((1 << s_bits) - 1)) ? BROV_ATOMIC_UNALIGNED : brov_reason);
+replace-all|qemu/accel/tcg/tcg-runtime.c|    cpu_loop_exit_atomic(env_cpu(env), GETPC());|    brov_atomic_count(env_cpu(env), BROV_ATOMIC_NO_HOST64); cpu_loop_exit_atomic(env_cpu(env), GETPC());
+replace-all|qemu/target/i386/mem_helper.c|    cpu_loop_exit_atomic(env_cpu(env), GETPC());|    brov_atomic_count(env_cpu(env), BROV_ATOMIC_NO_HOST64); cpu_loop_exit_atomic(env_cpu(env), GETPC());
+replace-all|qemu/target/i386/mem_helper.c|        cpu_loop_exit_atomic(env_cpu(env), ra);|        brov_atomic_count(env_cpu(env), BROV_ATOMIC_NO_HOST128); cpu_loop_exit_atomic(env_cpu(env), ra);
+
+# Host atomics. xchg goes through the atomic primitive for every size. The 64-bit configure probe uses the generic
+# builtins, which clang has too, so every clang build gets CONFIG_ATOMIC64, and MSVC defines it. The MSVC primitives
+# work at the operand's width (brovan_msvc_atomic.inc.h), so their callers have no 32-bit casts.
+replace-all|qemu/accel/tcg/atomic_template.h|    *haddr = val;|    ret = atomic_xchg__nocheck(haddr, val);
+replace-all|qemu/accel/tcg/atomic_template.h|    *haddr = BSWAP(val);|    ret = atomic_xchg__nocheck(haddr, BSWAP(val));
+replace-all|qemu/configure|  y = __atomic_load_8(&x, 0);|  y = __atomic_load_n(&x, __ATOMIC_RELAXED);
+replace-all|qemu/configure|  __atomic_store_8(&x, y, 0);|  __atomic_store_n(&x, y, __ATOMIC_RELAXED);
+replace-all|qemu/configure|  __atomic_compare_exchange_8(&x, &y, x, 0, 0, 0);|  __atomic_compare_exchange_n(&x, &y, x, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED);
+replace-all|qemu/configure|  __atomic_exchange_8(&x, y, 0);|  __atomic_exchange_n(&x, y, __ATOMIC_RELAXED);
+replace-all|qemu/configure|  __atomic_fetch_add_8(&x, y, 0);|  __atomic_fetch_add(&x, y, __ATOMIC_RELAXED);
+insert-after|msvc/config-host.h|// #define CONFIG_ATOMIC64 1|#define CONFIG_ATOMIC64 1
+copy|brovan_msvc_atomic.inc.h|include/brovan_msvc_atomic.inc.h
+insert-before|qemu/include/qemu/atomic.h|#else // GCC/clang|#include "brovan_msvc_atomic.inc.h"
+replace-all|qemu/accel/tcg/atomic_template.h|((long *)haddr,|(haddr,
+replace-all|qemu/accel/tcg/cpu-exec.c|atomic_cmpxchg((long *)&tb->jmp_dest[n],|atomic_cmpxchg(&tb->jmp_dest[n],
+replace-all|qemu/accel/tcg/translate-all.c|atomic_and((long *)&tb->jmp_dest[n],|atomic_and(&tb->jmp_dest[n],
+insert-after|qemu/include/qemu/atomic128.h|#include "int128.h"|#include "atomic.h"
+replace-all|qemu/include/qemu/atomic128.h|    Int128 save = *ptr;|    Int128 save; uint64_t brov_lo, brov_hi; brov_msvc_cmpxchg16(ptr, int128_getlo(cmp), (uint64_t)int128_gethi(cmp), int128_getlo(new), (uint64_t)int128_gethi(new), &brov_lo, &brov_hi); save = int128_make128(brov_lo, (uint64_t)brov_hi); return save;
+
+# Brovan's own guest memory ops ask for the barrier the guest memory order needs, as tcg_gen_qemu_ld and st do.
+replace-all|qemu/tcg/tcg-op.c|static void tcg_gen_req_mo(TCGContext *tcg_ctx, TCGBar type)|extern void tcg_gen_req_mo(TCGContext *tcg_ctx, TCGBar type)
+insert-after|qemu/include/tcg/tcg-op.h|void tcg_gen_mb(TCGContext *tcg_ctx, TCGBar);|void tcg_gen_req_mo(TCGContext *tcg_ctx, TCGBar type);
+insert-after|qemu/x86_64.h|#define tcg_gen_mb tcg_gen_mb_x86_64|#define tcg_gen_req_mo tcg_gen_req_mo_x86_64
+insert-after|qemu/aarch64.h|#define tcg_gen_mb tcg_gen_mb_aarch64|#define tcg_gen_req_mo tcg_gen_req_mo_aarch64

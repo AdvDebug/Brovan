@@ -46,6 +46,9 @@ void brov_window_check_store(struct uc_struct *uc, uint64_t guest, void *host, u
 /* Blocks translated with the direct memory window hold its mask and need the window to run. */
 #define BROV_BLOB_FLAG_DIRECT 0x2u
 
+/* Blocks translated with CF_PARALLEL. No lookup of an engine in the other mode finds one. */
+#define BROV_BLOB_FLAG_PARALLEL 0x4u
+
 /* One flag from this bit up for each brov_switch, so a blob loads only into a run with the same switches. */
 #define BROV_BLOB_SWITCH_SHIFT 8
 #define BROV_BLOB_SWITCH_MASK (0xffffffu << BROV_BLOB_SWITCH_SHIFT)
@@ -128,6 +131,7 @@ typedef enum brov_reason {
     BROV_REASON_BUDGET,
     BROV_REASON_DIRECT,
     BROV_REASON_SWITCHES,
+    BROV_REASON_PARALLEL,
     BROV_REASON_MAX
 } brov_reason;
 
@@ -335,6 +339,16 @@ static inline uint64_t brov_jmp_key(uint64_t pc, unsigned id)
     return pc | ((uint64_t)id << BROV_JMP_ID_SHIFT);
 }
 
+/* Why an exclusive step ran. brov_parallel_stats gives the counts in this order. */
+enum {
+    BROV_ATOMIC_UNALIGNED,
+    BROV_ATOMIC_PAGE,
+    BROV_ATOMIC_HOOK,
+    BROV_ATOMIC_NO_HOST64,
+    BROV_ATOMIC_NO_HOST128,
+    BROV_ATOMIC_REASONS
+};
+
 #define BROVAN_UC_FIELDS                                                       \
     uint32_t brov_last_reason;                                                 \
     uint32_t brov_budget_mode;                                                 \
@@ -353,6 +367,8 @@ static inline uint64_t brov_jmp_key(uint64_t pc, unsigned id)
     uint32_t brov_alias_count;                                                 \
     uint32_t brov_alias_cap;                                                   \
     bool brov_protect_batch;                                                   \
+    bool brov_parallel;                                                        \
+    uint64_t brov_atomic_steps[BROV_ATOMIC_REASONS];                           \
     struct brov_ops brov;
 
 #define BROV_PIN_MAX 32

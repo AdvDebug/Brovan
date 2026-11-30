@@ -499,6 +499,40 @@ uc_err brov_tsc_configure(uc_engine *uc, int64_t host_start, int64_t host_freq, 
     return UC_ERR_OK;
 }
 
+/* A block keeps the cflags it was translated with, so the mode is set before the first block or blob. */
+UNICORN_EXPORT
+uc_err brov_set_parallel(uc_engine *uc, bool on)
+{
+    brov_cc_info_t info;
+
+    if (!uc) {
+        return UC_ERR_ARG;
+    }
+    if (uc->init_done && uc->brov.info) {
+        memset(&info, 0, sizeof(info));
+        info.struct_size = sizeof(info);
+        if (uc->brov.info(uc, &info) != UC_ERR_OK || info.tb_count != 0) {
+            return UC_ERR_ARG;
+        }
+    }
+    uc->brov_parallel = on;
+    return UC_ERR_OK;
+}
+
+UNICORN_EXPORT
+uc_err brov_parallel_stats(uc_engine *uc, uint64_t *counts, uint32_t count)
+{
+    uint32_t i;
+
+    if (!uc || !counts || count != BROV_ATOMIC_REASONS) {
+        return UC_ERR_ARG;
+    }
+    for (i = 0; i < count; i++) {
+        counts[i] = uc->brov_atomic_steps[i];
+    }
+    return UC_ERR_OK;
+}
+
 static bool brov_alias_push(uc_engine *uc, uint64_t guest, uint64_t size, uintptr_t host)
 {
     if (uc->brov_alias_count == uc->brov_alias_cap) {

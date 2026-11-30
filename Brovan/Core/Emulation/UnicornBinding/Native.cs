@@ -231,6 +231,12 @@ namespace Brovan.Core.Emulation
         public static extern UCErrors brov_tsc_configure(IntPtr uc, long hostStart, long hostFrequency, long qpcFrequency, ulong tscPerQpc, long skewCounts, uint armed);
 
         [DllImport("unicorn", CallingConvention = CallingConvention.Cdecl)]
+        public static extern UCErrors brov_set_parallel(IntPtr uc, byte on);
+
+        [DllImport("unicorn", CallingConvention = CallingConvention.Cdecl)]
+        public static extern unsafe UCErrors brov_parallel_stats(IntPtr uc, ulong* counts, uint count);
+
+        [DllImport("unicorn", CallingConvention = CallingConvention.Cdecl)]
         public static extern UCErrors brov_budget_ptr(IntPtr uc, out IntPtr ptr);
 
         [DllImport("unicorn", CallingConvention = CallingConvention.Cdecl)]

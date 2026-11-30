@@ -1564,5 +1564,10 @@ namespace Brovan.Core.Emulation
         /// Persist translated guest code. Called with the guest stopped.
         /// </summary>
         void PersistCodeCache();
+
+        /// <summary>
+        /// Log the backend's counters that their own switches turned on. Called once with the guest stopped.
+        /// </summary>
+        void ReportStats() { }
     }
 }
