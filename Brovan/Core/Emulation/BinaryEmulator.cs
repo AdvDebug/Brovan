@@ -814,7 +814,6 @@ namespace Brovan.Core.Emulation
         private bool WaitForPark(EmulatedThread Thread)
         {
             SchedulerLock.AssertHeld(nameof(WaitForPark));
-            _emulator.StopThread(Thread.ThreadId);
 
             EmulatedThread Self = CurrentThread;
             if (Self != null)
@@ -834,6 +833,8 @@ namespace Brovan.Core.Emulation
                     if (System.Diagnostics.Stopwatch.GetTimestamp() >= Deadline)
                         return false;
 
+                    // A slice clears a stop that came after its dispatch and before it started, so the stop goes again.
+                    _emulator.StopThread(Thread.ThreadId);
                     EnterQuiescentSpan();
                     SchedulerLock.WaitLeavingOthers(_rankedLocks, 1);
                     LeaveQuiescentSpan();
