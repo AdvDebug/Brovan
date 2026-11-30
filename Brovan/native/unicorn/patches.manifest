@@ -514,3 +514,6 @@ replace-all|qemu/tcg/tcg-op.c|static void tcg_gen_req_mo(TCGContext *tcg_ctx, TC
 insert-after|qemu/include/tcg/tcg-op.h|void tcg_gen_mb(TCGContext *tcg_ctx, TCGBar);|void tcg_gen_req_mo(TCGContext *tcg_ctx, TCGBar type);
 insert-after|qemu/x86_64.h|#define tcg_gen_mb tcg_gen_mb_x86_64|#define tcg_gen_req_mo tcg_gen_req_mo_x86_64
 insert-after|qemu/aarch64.h|#define tcg_gen_mb tcg_gen_mb_aarch64|#define tcg_gen_req_mo tcg_gen_req_mo_aarch64
+
+# The lock neg loop ends with the old value in t0. gen_op_update_neg_cc needs the negated value, as the unlocked form gives.
+insert-after|qemu/target/i386/translate.c|tcg_gen_brcond_tl(tcg_ctx, TCG_COND_NE, t0, t2, label1);|                tcg_gen_neg_tl(tcg_ctx, t0, t0);
