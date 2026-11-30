@@ -166,12 +166,11 @@ namespace Brovan.Core.Emulation
             _frees.UseHost(_hostFrees);
             _stepStats = OpenStepStats();
             UCErrors Opened = uc_open(arch, mode, out _uc);
+            if (Opened != UCErrors.UC_ERR_OK)
+                throw new UnicornException($"Couldn't open a unicorn instance (error {Opened})");
 
             // A full TCG code buffer flushes every translated block. The engine clamps this size to its maximum.
             SetTcgBufferSize(uint.MaxValue);
-
-            if (Opened != UCErrors.UC_ERR_OK)
-                throw new UnicornException($"Couldn't open a unicorn instance (error {Opened})");
             OpenEnginePointers();
 
             int Processors = Math.Clamp(processors, 1, MemoryBudget.UnicornProcessors);
