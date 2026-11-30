@@ -9,6 +9,13 @@ namespace Brovan.Core.Emulation
         public long EntrySequence;
         public long TlbGeneration;
         public bool TlbFlushPending;
+
+        public ProcessorPool? Pool;
+        public volatile bool StopRequested;
+        public volatile bool Running;
+
+        // Bumped when the processor leaves a guest thread. A selection made before the bump is stale.
+        public long Binding;
     }
 
     internal static class SequenceSnapshot
@@ -31,10 +38,7 @@ namespace Brovan.Core.Emulation
 
     internal interface IGuestEntryBackend
     {
-        // A snapshot that the binding replaces when it adds a processor.
-        GuestProcessor[] Processors { get; }
-
-        // Ends the processor's run in progress, or its next run if it has not entered yet.
+        // Ends the processor's run in progress.
         void Kick(GuestProcessor processor);
     }
 
@@ -57,6 +61,7 @@ namespace Brovan.Core.Emulation
     internal sealed class GuestEntryGate : IDisposable
     {
         private readonly IGuestEntryBackend _backend;
+        private readonly ProcessorPool _pool;
         private readonly object _holdSync = new();
         private readonly ManualResetEventSlim _holdsEnded = new(true);
         private IBackendHost? _host;
@@ -64,7 +69,11 @@ namespace Brovan.Core.Emulation
         private long _tlbGeneration;
         private int _holds;
 
-        public GuestEntryGate(IGuestEntryBackend backend) => _backend = backend;
+        public GuestEntryGate(IGuestEntryBackend backend, ProcessorPool pool)
+        {
+            _backend = backend;
+            _pool = pool;
+        }
 
         public void UseHost(IBackendHost host)
         {
@@ -129,7 +138,7 @@ namespace Brovan.Core.Emulation
         public void EvictProcessors()
         {
             Interlocked.MemoryBarrier();
-            GuestProcessor[] processors = _backend.Processors;
+            GuestProcessor[] processors = _pool.Snapshot;
             Span<long> seen = processors.Length <= 256 ? stackalloc long[processors.Length] : new long[processors.Length];
             bool kicked = false;
             for (int i = 0; i < processors.Length; i++)

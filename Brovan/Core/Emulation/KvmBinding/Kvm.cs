@@ -99,7 +99,6 @@ namespace Brovan.Core.Emulation
 
         private sealed class VirtualProcessor : GuestProcessor
         {
-            public Kvm Owner;
             public int Index;
             public int Fd = -1;
             public IntPtr RunPtr;
@@ -137,16 +136,11 @@ namespace Brovan.Core.Emulation
 
             public readonly CachedDebugRegisters DebugRegisterCache = new();
 
-            public volatile bool StopRequested;
-            public volatile bool Running;
             public bool TlbFlushOnSyscallReturn;
             public int HostThreadId;
             public int HostTid;
             public bool SingleStepRequested;
             public long SliceDeadlineTimestamp;
-
-            // Bumped when the vCPU leaves a guest thread. A selection made before the bump is stale.
-            public long Binding;
         }
 
         // Trap page: sysretq at 8, CR3 reload and sysretq at 16, hlt at 32 for CSTAR. LSTAR goes to each processor's own
@@ -169,33 +163,12 @@ namespace Brovan.Core.Emulation
         private readonly ushort _userCodeSelector;
 
         // One vCPU per guest thread. A thread that cannot get one waits.
-        private readonly List<VirtualProcessor> _processors = new();
-        private VirtualProcessor[] _processorSnapshot = Array.Empty<VirtualProcessor>();
+        private readonly ProcessorPool _pool;
         private readonly Stack<VirtualProcessor> _idleProcessors = new();
         private readonly Dictionary<uint, VirtualProcessor> _threadProcessors = new();
         private int _processorLimit;
 
-        [ThreadStatic]
-        private static VirtualProcessor t_vp;
-        [ThreadStatic]
-        private static long t_vpBinding;
-
-        private VirtualProcessor CurrentVp
-        {
-            get
-            {
-                VirtualProcessor vp = t_vp;
-                return vp != null && ReferenceEquals(vp.Owner, this) && vp.Binding == t_vpBinding
-                    ? vp
-                    : Volatile.Read(ref _processorSnapshot)[0];
-            }
-        }
-
-        private static void SelectProcessor(VirtualProcessor vp)
-        {
-            t_vp = vp;
-            t_vpBinding = vp.Binding;
-        }
+        private VirtualProcessor CurrentVp => (VirtualProcessor)_pool.Current;
 
         private readonly GuestEntryGate _gate;
 
@@ -305,7 +278,8 @@ namespace Brovan.Core.Emulation
             if (arch != Arch.X86 || (mode != Mode.MODE_64 && mode != Mode.MODE_32))
                 throw new KvmException("KVM backend only supports x86 32-bit and x86-64 guests.");
 
-            _gate = new GuestEntryGate(this);
+            _pool = new ProcessorPool(this);
+            _gate = new GuestEntryGate(this, _pool);
             _paging = new GuestPaging(this, _gate, _mappedPages, KvmConstants.InternalPageTableBase);
             _frees = new BackingFrees<BackingAllocation>(_backings, new FreeSite(this), _paging);
             _guest64 = mode == Mode.MODE_64;
@@ -319,7 +293,7 @@ namespace Brovan.Core.Emulation
             InitializeGdt();
             InitializeSyscallTrapPage();
             InitializeExceptionHandling();
-            SelectProcessor(CreateProcessor(0));
+            ProcessorPool.Select(CreateProcessor(0));
             _timestampCounterFrequency = QueryTimestampCounterFrequency();
             RebuildMappings();
         }
@@ -767,10 +741,11 @@ namespace Brovan.Core.Emulation
 
         public ProcessorHold HoldProcessorsOutOfGuest() => DisposedCheck() ? ProcessorHold.None : _gate.HoldProcessorsOutOfGuest();
 
-        GuestProcessor[] IGuestEntryBackend.Processors => Volatile.Read(ref _processorSnapshot);
-
         void IGuestEntryBackend.Kick(GuestProcessor processor)
         {
+            if (!processor.Running)
+                return;
+
             EnsureKickSignal();
             KickProcessor((VirtualProcessor)processor);
         }
@@ -1555,23 +1530,14 @@ namespace Brovan.Core.Emulation
             using RankedLock.Scope mappingHold = _paging.LockMappings();
             if (!_threadProcessors.TryGetValue(threadId, out VirtualProcessor vp)) return;
 
-            vp.StopRequested = true;
-            if (vp.Running)
-                KickProcessor(vp);
+            _pool.Stop(vp);
         }
 
         public void StopAllProcessors()
         {
             if (Disposed || Disposing) return;
 
-            VirtualProcessor[] processors = Volatile.Read(ref _processorSnapshot);
-            for (int i = 0; i < processors.Length; i++)
-            {
-                VirtualProcessor vp = processors[i];
-                vp.StopRequested = true;
-                if (vp.Running)
-                    KickProcessor(vp);
-            }
+            _pool.StopAll();
         }
 
         private void EnsureMaintenanceThread()
@@ -1619,11 +1585,11 @@ namespace Brovan.Core.Emulation
             if (Disposed || Disposing)
                 return;
 
-            VirtualProcessor[] processors = Volatile.Read(ref _processorSnapshot);
+            GuestProcessor[] processors = _pool.Snapshot;
             long now = Stopwatch.GetTimestamp();
             for (int i = 0; i < processors.Length; i++)
             {
-                VirtualProcessor vp = processors[i];
+                VirtualProcessor vp = (VirtualProcessor)processors[i];
                 long deadline = Volatile.Read(ref vp.SliceDeadlineTimestamp);
                 if (deadline == 0 || now < deadline)
                     continue;
@@ -1868,9 +1834,9 @@ namespace Brovan.Core.Emulation
                 _maintenanceThread = null;
                 Maintenance?.Join();
 
-                for (int i = 0; i < _processors.Count; i++)
+                for (int i = 0; i < _pool.Count; i++)
                 {
-                    VirtualProcessor vp = _processors[i];
+                    VirtualProcessor vp = (VirtualProcessor)_pool[i];
                     if (vp.RunPtr != IntPtr.Zero)
                     {
                         KvmNative.munmap(vp.RunPtr, (UIntPtr)_runMmapSize);
@@ -1882,7 +1848,6 @@ namespace Brovan.Core.Emulation
                         vp.Fd = -1;
                     }
                 }
-                _processors.Clear();
                 _idleProcessors.Clear();
                 _threadProcessors.Clear();
 
@@ -2468,7 +2433,7 @@ namespace Brovan.Core.Emulation
                 throw new KvmException("mmap(KVM_RUN) failed", errno);
             }
 
-            VirtualProcessor vp = new VirtualProcessor { Owner = this, Index = index, Fd = fd, RunPtr = runPtr };
+            VirtualProcessor vp = new VirtualProcessor { Index = index, Fd = fd, RunPtr = runPtr };
 
             try
             {
@@ -2484,8 +2449,7 @@ namespace Brovan.Core.Emulation
                 throw;
             }
 
-            _processors.Add(vp);
-            Volatile.Write(ref _processorSnapshot, _processors.ToArray());
+            _pool.Add(vp);
             return vp;
         }
 
@@ -2721,16 +2685,16 @@ namespace Brovan.Core.Emulation
             }
             else
             {
-                if (_processors.Count >= _processorLimit)
+                if (_pool.Count >= _processorLimit)
                     return false;
 
                 try
                 {
-                    vp = CreateProcessor(_processors.Count);
+                    vp = CreateProcessor(_pool.Count);
                 }
                 catch (KvmException)
                 {
-                    _processorLimit = _processors.Count;
+                    _processorLimit = _pool.Count;
                     return false;
                 }
             }
@@ -2755,14 +2719,15 @@ namespace Brovan.Core.Emulation
 
         public void SelectThread(uint threadId)
         {
+            if (Disposed || Disposing) return;
             using RankedLock.Scope mappingHold = _paging.LockMappings();
-            VirtualProcessor vp = _threadProcessors.TryGetValue(threadId, out VirtualProcessor bound) ? bound : _processors[0];
+            VirtualProcessor vp = _threadProcessors.TryGetValue(threadId, out VirtualProcessor bound) ? bound : (VirtualProcessor)_pool[0];
             if (vp.ThreadId != threadId)
             {
                 LeaveSyscallStub(vp);
                 vp.ThreadId = threadId;
             }
-            SelectProcessor(vp);
+            ProcessorPool.Select(vp);
         }
 
         private void InitializeSyscallTrapPage()

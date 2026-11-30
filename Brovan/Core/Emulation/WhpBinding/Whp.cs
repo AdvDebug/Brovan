@@ -163,7 +163,6 @@ namespace Brovan.Core.Emulation
 
         private sealed class VirtualProcessor : GuestProcessor
         {
-            public Whp Owner;
             public uint Index;
             public readonly object RegisterLock = new();
             public byte[] XsaveImage;
@@ -203,46 +202,20 @@ namespace Brovan.Core.Emulation
 
             public readonly CachedDebugRegisters DebugRegisterCache = new();
 
-            public volatile bool StopRequested;
-            public volatile bool Running;
             public int HostThreadId;
             public bool SingleStepRequested;
             public long SliceDeadlineTimestamp;
             public long SliceGeneration;
             public long SliceExpiredGeneration;
-
-            // Bumped when the VP leaves a guest thread. A selection made before the bump is stale.
-            public long Binding;
         }
 
         // One VP per guest thread, so a thread switch moves no register state. A thread that cannot get one waits.
-        private readonly List<VirtualProcessor> _processors = new();
-        private VirtualProcessor[] _processorSnapshot = Array.Empty<VirtualProcessor>();
+        private readonly ProcessorPool _pool;
         private readonly Stack<VirtualProcessor> _idleProcessors = new();
         private readonly Dictionary<uint, VirtualProcessor> _threadProcessors = new();
         private uint _processorLimit;
 
-        [ThreadStatic]
-        private static VirtualProcessor t_vp;
-        [ThreadStatic]
-        private static long t_vpBinding;
-
-        private VirtualProcessor CurrentVp
-        {
-            get
-            {
-                VirtualProcessor vp = t_vp;
-                return vp != null && ReferenceEquals(vp.Owner, this) && vp.Binding == t_vpBinding
-                    ? vp
-                    : Volatile.Read(ref _processorSnapshot)[(int)SharedVpIndex];
-            }
-        }
-
-        private static void SelectProcessor(VirtualProcessor vp)
-        {
-            t_vp = vp;
-            t_vpBinding = vp.Binding;
-        }
+        private VirtualProcessor CurrentVp => (VirtualProcessor)_pool.Current;
 
         private readonly GuestEntryGate _gate;
 
@@ -537,7 +510,8 @@ namespace Brovan.Core.Emulation
             if (arch != Arch.X86 || (mode != Mode.MODE_64 && mode != Mode.MODE_32))
                 throw new WhpException("WHP backend only supports x86 32-bit and x86-64 guests.");
 
-            _gate = new GuestEntryGate(this);
+            _pool = new ProcessorPool(this);
+            _gate = new GuestEntryGate(this, _pool);
             _paging = new GuestPaging(this, _gate, _mappedPages, WhpConstants.InternalPageTableBase);
             _frees = new BackingFrees<BackingAllocation>(_backings, new FreeSite(this), _paging);
             _guest64 = mode == Mode.MODE_64;
@@ -553,7 +527,7 @@ namespace Brovan.Core.Emulation
             InitializeGdt();
             InitializeSyscallTrapPage();
             InitializeExceptionHandling();
-            SelectProcessor(CreateProcessor(SharedVpIndex));
+            ProcessorPool.Select(CreateProcessor(SharedVpIndex));
             RebuildMappings();
         }
 
@@ -978,9 +952,12 @@ namespace Brovan.Core.Emulation
 
         public ProcessorHold HoldProcessorsOutOfGuest() => DisposedCheck() ? ProcessorHold.None : _gate.HoldProcessorsOutOfGuest();
 
-        GuestProcessor[] IGuestEntryBackend.Processors => Volatile.Read(ref _processorSnapshot);
-
-        void IGuestEntryBackend.Kick(GuestProcessor processor) => CancelRun((VirtualProcessor)processor);
+        // A cancel sent between runs stays pending and ends the next run.
+        void IGuestEntryBackend.Kick(GuestProcessor processor)
+        {
+            if (processor.Running)
+                CancelRun((VirtualProcessor)processor);
+        }
 
         // WHP has no single-page flush. A host CR3 write flushes the whole guest TLB of the processor.
         private unsafe void FlushGuestTlb(VirtualProcessor vp)
@@ -1146,11 +1123,11 @@ namespace Brovan.Core.Emulation
             if (Disposed || Disposing)
                 return;
 
-            VirtualProcessor[] processors = Volatile.Read(ref _processorSnapshot);
+            GuestProcessor[] processors = _pool.Snapshot;
             long now = Stopwatch.GetTimestamp();
             for (int i = 0; i < processors.Length; i++)
             {
-                VirtualProcessor vp = processors[i];
+                VirtualProcessor vp = (VirtualProcessor)processors[i];
 
                 // Emulate arms the generation first, so reading it second keeps the pair consistent.
                 long deadline = Volatile.Read(ref vp.SliceDeadlineTimestamp);
@@ -1737,23 +1714,14 @@ namespace Brovan.Core.Emulation
             using RankedLock.Scope mappingHold = _paging.LockMappings();
             if (!_threadProcessors.TryGetValue(threadId, out VirtualProcessor vp)) return;
 
-            vp.StopRequested = true;
-            if (vp.Running)
-                CancelRun(vp);
+            _pool.Stop(vp);
         }
 
         public void StopAllProcessors()
         {
             if (Disposed || Disposing) return;
 
-            VirtualProcessor[] processors = Volatile.Read(ref _processorSnapshot);
-            for (int i = 0; i < processors.Length; i++)
-            {
-                VirtualProcessor vp = processors[i];
-                vp.StopRequested = true;
-                if (vp.Running)
-                    CancelRun(vp);
-            }
+            _pool.StopAll();
         }
 
         // A cancel is only for a run in progress on another thread. Issued from the VP's own thread between
@@ -2024,16 +1992,16 @@ namespace Brovan.Core.Emulation
                 {
                     if (_partition != IntPtr.Zero)
                     {
-                        for (int i = 0; i < _processors.Count; i++)
-                            WhpNative.WHvDeleteVirtualProcessor(_partition, _processors[i].Index);
+                        for (int i = 0; i < _pool.Count; i++)
+                            WhpNative.WHvDeleteVirtualProcessor(_partition, ((VirtualProcessor)_pool[i]).Index);
                         WhpNative.WHvDeletePartition(_partition);
                         _partition = IntPtr.Zero;
                     }
                 }
 
-                for (int i = 0; i < _processors.Count; i++)
+                for (int i = 0; i < _pool.Count; i++)
                 {
-                    VirtualProcessor vp = _processors[i];
+                    VirtualProcessor vp = (VirtualProcessor)_pool[i];
                     if (vp.ExitContextPtr != IntPtr.Zero)
                     {
                         Marshal.FreeHGlobal(vp.ExitContextPtr);
@@ -2583,7 +2551,6 @@ namespace Brovan.Core.Emulation
 
             VirtualProcessor vp = new VirtualProcessor
             {
-                Owner = this,
                 Index = index,
                 ExitContextPtr = Marshal.AllocHGlobal(sizeof(WhvRunVpExitContext)),
             };
@@ -2601,8 +2568,7 @@ namespace Brovan.Core.Emulation
                 throw;
             }
 
-            _processors.Add(vp);
-            Volatile.Write(ref _processorSnapshot, _processors.ToArray());
+            _pool.Add(vp);
             return vp;
         }
 
@@ -2685,16 +2651,16 @@ namespace Brovan.Core.Emulation
             }
             else
             {
-                if ((uint)_processors.Count >= _processorLimit)
+                if ((uint)_pool.Count >= _processorLimit)
                     return false;
 
                 try
                 {
-                    vp = CreateProcessor((uint)_processors.Count);
+                    vp = CreateProcessor((uint)_pool.Count);
                 }
                 catch (WhpException)
                 {
-                    _processorLimit = (uint)_processors.Count;
+                    _processorLimit = (uint)_pool.Count;
                     return false;
                 }
             }
@@ -2723,7 +2689,7 @@ namespace Brovan.Core.Emulation
         public void SelectThread(uint threadId)
         {
             using RankedLock.Scope mappingHold = _paging.LockMappings();
-            SelectProcessor(_threadProcessors.TryGetValue(threadId, out VirtualProcessor vp) ? vp : _processors[(int)SharedVpIndex]);
+            ProcessorPool.Select(_threadProcessors.TryGetValue(threadId, out VirtualProcessor vp) ? vp : _pool[(int)SharedVpIndex]);
         }
 
         private unsafe void InitializeVirtualProcessorState(VirtualProcessor vp)
@@ -2926,7 +2892,7 @@ namespace Brovan.Core.Emulation
         public unsafe void SetUserInterruptGates(Func<uint, bool> raisableFromUserMode)
         {
             SetUserGates(_exceptionIdtPageGpa, raisableFromUserMode);
-            foreach (VirtualProcessor vp in _processors)
+            foreach (VirtualProcessor vp in _pool.Snapshot)
             {
                 if (vp.IdtPageGpa != 0)
                     SetUserGates(vp.IdtPageGpa, raisableFromUserMode);
