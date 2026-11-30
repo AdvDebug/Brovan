@@ -1,6 +1,5 @@
 using System;
 using System.Collections.Generic;
-using System.Numerics;
 using System.Runtime.CompilerServices;
 using System.Text;
 using System.Threading;
@@ -14,14 +13,7 @@ namespace Brovan.Core.Emulation
         ulong AllocateTablePage();
     }
 
-    internal enum WriteWatchStatus
-    {
-        Ok,
-        InvalidArgument,
-        Unmapped,
-    }
-
-    internal sealed unsafe class GuestPaging
+    internal sealed unsafe class GuestPaging : IWriteWatchBackend
     {
         private const ulong PageSize = 0x1000;
         private const ulong PageMask = PageSize - 1;
@@ -34,8 +26,9 @@ namespace Brovan.Core.Emulation
         private RankedLock? _mappingLock;
         private RankedLock? _checkedLock;
         private IBackendHost? _host;
-        private int _watchedPages;
-        private int _untouchedPages;
+        private readonly WriteWatch _watch;
+        private ulong* _watchTable;
+        private ulong _watchTableRange = ulong.MaxValue;
 
         public GuestPaging(IGuestPagingBackend backend, GuestEntryGate gate, GuestPageMap pages, ulong internalBase)
         {
@@ -44,6 +37,7 @@ namespace Brovan.Core.Emulation
             _pages = pages;
             _parked = new GuestPageMap(pages.AddressLimit);
             _internalBase = internalBase;
+            _watch = new WriteWatch(this);
         }
 
         public void UseHost(IBackendHost host)
@@ -243,8 +237,8 @@ namespace Brovan.Core.Emulation
             AssertMappingsHeld(nameof(SetPage));
             if (_checkedLock != null && ParkedCount != 0 && _parked.ContainsKey(address))
                 RankedLock.FailOrder($"A page set at 0x{address:X} is still parked.");
-            if (_watchedPages != 0 && _pages.TryGetValue(address, out GuestPage replaced))
-                ForgetWatchedPage(replaced);
+            if (_watch.HasWatchedPages && _pages.TryGetValue(address, out GuestPage replaced))
+                _watch.Forget(replaced.Watch);
             _pages.Set(address, page);
         }
 
@@ -261,15 +255,14 @@ namespace Brovan.Core.Emulation
             if (!_pages.Remove(address, out GuestPage removed))
                 return false;
 
-            ForgetWatchedPage(removed);
+            _watch.Forget(removed.Watch);
             return true;
         }
 
         public void Clear()
         {
             _pages.Clear();
-            _watchedPages = 0;
-            _untouchedPages = 0;
+            _watch.Clear();
             _parked.Clear();
             ParkedCount = 0;
         }
@@ -350,14 +343,6 @@ namespace Brovan.Core.Emulation
             }
         }
 
-        private void ForgetWatchedPage(GuestPage page)
-        {
-            if (page.WriteWatched)
-                _watchedPages--;
-            if (page.Untouched)
-                _untouchedPages--;
-        }
-
         private static int Index(ulong address, int shift) => (int)((address >> shift) & 0x1FF);
 
         // Returns true when access was removed and every processor needs a flush.
@@ -374,7 +359,7 @@ namespace Brovan.Core.Emulation
                 (permissions & GuestPagePermission.Write) != 0, (permissions & GuestPagePermission.Execute) != 0, _internalBase);
 
             ulong old;
-            if (_watchedPages == 0)
+            if (!_watch.HasWatchedPages)
             {
                 old = slot;
                 Volatile.Write(ref slot, entry);
@@ -384,13 +369,13 @@ namespace Brovan.Core.Emulation
                 _pages.TryGetValue(pageBase, out GuestPage page);
 
                 // NT: an untouched page has no valid PTE until its first access.
-                if (page != null && page.Untouched)
+                if (page != null && page.Watch.Untouched)
                     entry = 0;
 
                 // Another processor can set the dirty bit until the swap.
                 old = Interlocked.Exchange(ref slot, entry);
-                if ((old & GuestPageEntries.Dirty) != 0 && page != null && page.WriteWatched)
-                    page.Written = true;
+                if ((old & GuestPageEntries.Dirty) != 0 && page != null && page.Watch.Watched)
+                    page.Watch.Written = true;
             }
 
             return GuestPageEntries.RemovesAccess(old, entry);
@@ -480,63 +465,27 @@ namespace Brovan.Core.Emulation
         public WriteWatchStatus WatchWrites(ulong address, ulong size)
         {
             AssertMappingsHeld(nameof(WatchWrites));
-            if ((address & PageMask) != 0 || (size & PageMask) != 0)
-                return WriteWatchStatus.InvalidArgument;
-            if (!IsRangeMapped(address, size))
-                return WriteWatchStatus.Unmapped;
-
-            ulong* table = null;
-            ulong tableRange = ulong.MaxValue;
-            for (ulong off = 0; off < size; off += PageSize)
-            {
-                ulong pageBase = address + off;
-                GuestPage page = _pages.Get(pageBase)!;
-                if (page.WriteWatched)
-                    continue;
-
-                page.WriteWatched = true;
-                page.Written = false;
-                page.Untouched = true;
-                _watchedPages++;
-                _untouchedPages++;
-
-                // x86 sets the accessed bit before it caches a translation.
-                ulong* entry = FindLeafEntry(pageBase, ref table, ref tableRange);
-                if (entry != null && (Interlocked.Exchange(ref *entry, 0) & GuestPageEntries.Accessed) != 0)
-                    TouchWatchedPage(pageBase, page);
-            }
-            return WriteWatchStatus.Ok;
-        }
-
-        // NT: the first access of a writable untouched page counts as a write.
-        private void TouchWatchedPage(ulong pageBase, GuestPage page)
-        {
-            page.Untouched = false;
-            _untouchedPages--;
-            if ((page.Permissions & GuestPagePermission.Write) != 0)
-                page.Written = true;
-            SetLeaf(pageBase, page.Permissions);
+            return _watch.Watch(address, size, GuestPagePermission.None);
         }
 
         public bool TryTouchWatchedPage(ulong errorCode, ulong faultAddress)
         {
-            if (Volatile.Read(ref _untouchedPages) == 0 || (errorCode & GuestPageEntries.FaultPresent) != 0)
+            if (!_watch.HasUntouchedPages || (errorCode & GuestPageEntries.FaultPresent) != 0)
                 return false;
 
             using RankedLock.Scope mappingHold = LockMappings();
             ulong pageBase = faultAddress & ~PageMask;
-            if (!_pages.TryGetValue(pageBase, out GuestPage page) || !page.Untouched || page.Permissions == GuestPagePermission.None ||
-                ((errorCode & GuestPageEntries.FaultWrite) != 0 && (page.Permissions & GuestPagePermission.Write) == 0))
+            if (!_pages.TryGetValue(pageBase, out GuestPage page) || !page.Watch.Untouched)
                 return false;
 
-            TouchWatchedPage(pageBase, page);
-            return true;
+            GuestPagePermission needed = (errorCode & GuestPageEntries.FaultWrite) != 0 ? GuestPagePermission.Write : GuestPagePermission.None;
+            return _watch.CompleteGuestAccess(pageBase, ref page.Watch, page.Permissions, needed);
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public void RecordHostAccess(ulong address, ulong length, bool write)
         {
-            if (write ? Volatile.Read(ref _watchedPages) != 0 : Volatile.Read(ref _untouchedPages) != 0)
+            if (_watch.RecordsHostAccess(write))
                 RecordWatchedAccess(address, length, write);
         }
 
@@ -546,83 +495,68 @@ namespace Brovan.Core.Emulation
                 return;
 
             using RankedLock.Scope mappingHold = LockMappings();
-            ulong end = address + length;
-            for (ulong pageBase = address & ~PageMask; pageBase < end; pageBase += PageSize)
-            {
-                if (!TryLookupPage(pageBase, out GuestPage page) || !page.WriteWatched)
-                    continue;
-
-                if (page.Untouched && page.Permissions != GuestPagePermission.None)
-                    TouchWatchedPage(pageBase, page);
-                if (write)
-                    page.Written = true;
-            }
+            _watch.RecordHostAccess(address, length, write);
         }
 
         public WriteWatchStatus QueryWrites(ulong address, ulong pageCount, Span<ulong> written)
         {
             AssertMappingsHeld(nameof(QueryWrites));
-            if ((address & PageMask) != 0 || pageCount > (ulong)written.Length * 64)
-                return WriteWatchStatus.InvalidArgument;
-
-            written.Slice(0, (int)((pageCount + 63) / 64)).Clear();
-
-            ulong* table = null;
-            ulong tableRange = ulong.MaxValue;
-            for (ulong index = 0; index < pageCount; index++)
-            {
-                ulong pageBase = address + (index << 12);
-                if (!_pages.TryGetValue(pageBase, out GuestPage page) || !page.WriteWatched)
-                    continue;
-
-                bool dirty = page.Written;
-                if (!dirty)
-                {
-                    ulong* entry = FindLeafEntry(pageBase, ref table, ref tableRange);
-                    dirty = entry != null && (Volatile.Read(ref *entry) & GuestPageEntries.Dirty) != 0;
-                }
-
-                if (dirty)
-                    written[(int)(index >> 6)] |= 1UL << (int)(index & 63);
-            }
-            return WriteWatchStatus.Ok;
+            return _watch.Query(address, pageCount, written);
         }
 
         public WriteWatchStatus ResetWrites(ulong address, ulong pageCount, ReadOnlySpan<ulong> pages)
         {
             AssertMappingsHeld(nameof(ResetWrites));
-            if ((address & PageMask) != 0 || pageCount > (ulong)pages.Length * 64)
-                return WriteWatchStatus.InvalidArgument;
+            return _watch.Reset(address, pageCount, pages);
+        }
 
-            ulong* table = null;
-            ulong tableRange = ulong.MaxValue;
-            bool cleared = false;
-            int words = (int)((pageCount + 63) / 64);
-
-            for (int word = 0; word < words; word++)
+        ref WatchState IWriteWatchBackend.FindWatch(ulong pageBase, out GuestPagePermission permission)
+        {
+            if (!_pages.TryGetValue(pageBase, out GuestPage page))
             {
-                for (ulong bits = pages[word]; bits != 0; bits &= bits - 1)
-                {
-                    ulong index = (ulong)word * 64 + (ulong)BitOperations.TrailingZeroCount(bits);
-                    if (index >= pageCount)
-                        break;
-
-                    ulong pageBase = address + (index << 12);
-                    if (!_pages.TryGetValue(pageBase, out GuestPage page) || !page.WriteWatched)
-                        continue;
-
-                    cleared |= page.Written;
-                    page.Written = false;
-                    ulong* entry = FindLeafEntry(pageBase, ref table, ref tableRange);
-                    if (entry != null && (Interlocked.And(ref *entry, ~GuestPageEntries.Dirty) & GuestPageEntries.Dirty) != 0)
-                        cleared = true;
-                }
+                permission = GuestPagePermission.None;
+                return ref Unsafe.NullRef<WatchState>();
             }
 
+            permission = page.Permissions;
+            return ref page.Watch;
+        }
+
+        ref WatchState IWriteWatchBackend.BeginWatch(ulong pageBase, GuestPagePermission permission, out GuestPagePermission pagePermission)
+            => ref ((IWriteWatchBackend)this).FindWatch(pageBase, out pagePermission);
+
+        // x86 sets the accessed bit before it caches a translation.
+        bool IWriteWatchBackend.Arm(ulong pageBase, GuestPagePermission permission)
+        {
+            ulong* entry = FindLeafEntry(pageBase, ref _watchTable, ref _watchTableRange);
+            return entry != null && (Interlocked.Exchange(ref *entry, 0) & GuestPageEntries.Accessed) != 0;
+        }
+
+        void IWriteWatchBackend.Reveal(ulong pageBase, GuestPagePermission permission, in WatchState state, bool byHost)
+            => SetLeaf(pageBase, permission);
+
+        bool IWriteWatchBackend.HasWriteMark(ulong pageBase)
+        {
+            ulong* entry = FindLeafEntry(pageBase, ref _watchTable, ref _watchTableRange);
+            return entry != null && (Volatile.Read(ref *entry) & GuestPageEntries.Dirty) != 0;
+        }
+
+        bool IWriteWatchBackend.ClearWriteMark(ulong pageBase, GuestPagePermission permission, in WatchState state, bool wasWritten)
+        {
+            ulong* entry = FindLeafEntry(pageBase, ref _watchTable, ref _watchTableRange);
+            bool dirty = entry != null && (Interlocked.And(ref *entry, ~GuestPageEntries.Dirty) & GuestPageEntries.Dirty) != 0;
+            return wasWritten || dirty;
+        }
+
+        bool IWriteWatchBackend.Finish(bool clearedMarks)
+        {
+            _watchTable = null;
+            _watchTableRange = ulong.MaxValue;
+
             // x86: a cached dirty translation writes without setting the bit again.
-            if (cleared)
+            if (clearedMarks)
                 _gate.ShootDownGuestTlbs();
-            return WriteWatchStatus.Ok;
+            return true;
         }
     }
 }

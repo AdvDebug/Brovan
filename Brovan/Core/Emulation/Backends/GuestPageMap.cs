@@ -26,9 +26,7 @@ namespace Brovan.Core.Emulation
         public bool WriteRetained { get; init; }
 
         // Only the watch state changes in place, so a reader without a lock sees one whole mapping.
-        public bool WriteWatched;
-        public bool Written;
-        public bool Untouched;
+        public WatchState Watch;
 
         public GuestPage WithPermissions(GuestPagePermission Permissions, bool WriteRetained) => new GuestPage
         {
@@ -37,10 +35,29 @@ namespace Brovan.Core.Emulation
             IsAlias = IsAlias,
             Permissions = Permissions,
             WriteRetained = WriteRetained,
-            WriteWatched = WriteWatched,
-            Written = Written,
-            Untouched = Untouched,
+            Watch = Watch,
         };
+    }
+
+    internal static class GuestPagePermissions
+    {
+        public static GuestPagePermission FromProtection(MemoryProtection protection)
+        {
+            GuestPagePermission perm = GuestPagePermission.None;
+            if ((protection & MemoryProtection.Read) != 0) perm |= GuestPagePermission.Read;
+            if ((protection & MemoryProtection.Write) != 0) perm |= GuestPagePermission.Write;
+            if ((protection & MemoryProtection.Execute) != 0) perm |= GuestPagePermission.Execute;
+            return perm;
+        }
+
+        public static MemoryProtection ToProtection(GuestPagePermission permission)
+        {
+            MemoryProtection protection = MemoryProtection.None;
+            if ((permission & GuestPagePermission.Read) != 0) protection |= MemoryProtection.Read;
+            if ((permission & GuestPagePermission.Write) != 0) protection |= MemoryProtection.Write;
+            if ((permission & GuestPagePermission.Execute) != 0) protection |= MemoryProtection.Execute;
+            return protection;
+        }
     }
 
     internal sealed class GuestPageMap

@@ -2,7 +2,6 @@
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
-using System.Numerics;
 using System.Reflection.Metadata.Ecma335;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
@@ -29,7 +28,7 @@ namespace Brovan.Core.Emulation
         }
     }
 
-    public class Unicorn : IDisposable
+    public class Unicorn : IDisposable, IWriteWatchBackend
     {
         private IntPtr _uc;
         private Mode mode;
@@ -72,22 +71,23 @@ namespace Brovan.Core.Emulation
 
         private struct WatchedPage
         {
-            public MemoryProtection Protection;
-            public bool Written;
-            public bool Untouched;
-
-            // NT: an untouched page has no valid PTE, and a clean page has no write bit.
-            public readonly MemoryProtection Effective =>
-                Untouched ? MemoryProtection.None : Written ? Protection : Protection & ~MemoryProtection.Write;
+            public WatchState State;
+            public GuestPagePermission Permission;
         }
 
         private const ulong WatchPageSize = 0x1000;
 
         // Paging is off, so a clean watched page is mapped without write and its first write faults.
         private readonly Dictionary<ulong, WatchedPage> _watchedPages = new Dictionary<ulong, WatchedPage>();
+        private readonly WriteWatch _watch;
         private ulong _watchLow = ulong.MaxValue;
         private ulong _watchHigh;
-        private int _untouchedPages;
+
+        // Protection changes are joined into runs, because the engine does not merge regions.
+        private ulong _protectStart;
+        private ulong _protectEnd;
+        private MemoryProtection _protectRun;
+        private bool _protectFailed;
 
         private readonly object _registerLock = new object();
         private readonly object _hooksLock = new object();
@@ -104,6 +104,7 @@ namespace Brovan.Core.Emulation
 
         public Unicorn(Arch arch, Mode mode)
         {
+            _watch = new WriteWatch(this);
             _error = uc_open(arch, mode, out _uc);
 
             // A full TCG code buffer flushes every translated block. The engine clamps this size to its maximum.
@@ -127,6 +128,7 @@ namespace Brovan.Core.Emulation
             if (instance == IntPtr.Zero)
                 throw new UnicornException("Invalid unicorn instance.");
 
+            _watch = new WriteWatch(this);
             _uc = instance;
         }
 
@@ -379,7 +381,7 @@ namespace Brovan.Core.Emulation
                 {
                     FlushTlb();
                     TrimMappedRegions(address, size);
-                    if (_watchedPages.Count != 0)
+                    if (_watch.HasWatchedPages)
                         ForgetWatchedPages(address, size);
                     return true;
                 }
@@ -573,7 +575,7 @@ namespace Brovan.Core.Emulation
                     _error = uc_mem_write_ptr(_uc, address, ptr, new UIntPtr(writeLen));
                     if (_error != UCErrors.UC_ERR_OK)
                         return false;
-                    if (_watchedPages.Count != 0) RecordHostAccess(address, writeLen, true);
+                    if (_watch.HasWatchedPages) RecordHostAccess(address, writeLen, true);
                     return true;
                 }
                 finally
@@ -629,7 +631,7 @@ namespace Brovan.Core.Emulation
                     _error = uc_mem_write_ptr(_uc, Address, Ptr, new UIntPtr((uint)Length));
                     if (_error != UCErrors.UC_ERR_OK)
                         return false;
-                    if (_watchedPages.Count != 0) RecordHostAccess(Address, (ulong)Length, true);
+                    if (_watch.HasWatchedPages) RecordHostAccess(Address, (ulong)Length, true);
                     return true;
                 }
                 finally
@@ -673,7 +675,7 @@ namespace Brovan.Core.Emulation
                     _error = uc_mem_write_ptr(_uc, address, (IntPtr)ptr, new UIntPtr(writeLen));
                     if (_error != UCErrors.UC_ERR_OK)
                         return false;
-                    if (_watchedPages.Count != 0) RecordHostAccess(address, writeLen, true);
+                    if (_watch.HasWatchedPages) RecordHostAccess(address, writeLen, true);
                     return true;
                 }
             }
@@ -784,7 +786,7 @@ namespace Brovan.Core.Emulation
             {
                 if (DisposedCheck())
                     return Array.Empty<byte>();
-                if (_untouchedPages != 0) RecordHostAccess(address, length, false);
+                if (_watch.HasUntouchedPages) RecordHostAccess(address, length, false);
                 _error = uc_mem_read(_uc, address, value, new UIntPtr(length));
             }
             return value;
@@ -808,7 +810,7 @@ namespace Brovan.Core.Emulation
             {
                 if (DisposedCheck())
                     return Array.Empty<byte>();
-                if (_untouchedPages != 0) RecordHostAccess(address, length, false);
+                if (_watch.HasUntouchedPages) RecordHostAccess(address, length, false);
                 _error = uc_mem_read(_uc, address, value, length);
             }
             return value;
@@ -844,7 +846,7 @@ namespace Brovan.Core.Emulation
 
                 fixed (byte* Ptr = value)
                 {
-                    if (_untouchedPages != 0) RecordHostAccess(address, ReadLen, false);
+                    if (_watch.HasUntouchedPages) RecordHostAccess(address, ReadLen, false);
                     _error = uc_mem_read_ptr(_uc, address, (IntPtr)Ptr, new UIntPtr(ReadLen));
                     return _error == UCErrors.UC_ERR_OK;
                 }
@@ -863,7 +865,7 @@ namespace Brovan.Core.Emulation
             {
                 if (DisposedCheck())
                     return 0;
-                if (_untouchedPages != 0) RecordHostAccess(address, sizeof(ulong), false);
+                if (_watch.HasUntouchedPages) RecordHostAccess(address, sizeof(ulong), false);
                 _error = uc_mem_read(_uc, address, out value, sizeof(ulong));
             }
             return value;
@@ -881,7 +883,7 @@ namespace Brovan.Core.Emulation
             {
                 if (DisposedCheck())
                     return 0;
-                if (_untouchedPages != 0) RecordHostAccess(address, sizeof(uint), false);
+                if (_watch.HasUntouchedPages) RecordHostAccess(address, sizeof(uint), false);
                 _error = uc_mem_read(_uc, address, out value, sizeof(uint));
             }
             return value;
@@ -899,7 +901,7 @@ namespace Brovan.Core.Emulation
             {
                 if (DisposedCheck())
                     return 0;
-                if (_untouchedPages != 0) RecordHostAccess(address, sizeof(ushort), false);
+                if (_watch.HasUntouchedPages) RecordHostAccess(address, sizeof(ushort), false);
                 _error = uc_mem_read(_uc, address, out value, sizeof(ushort));
             }
             return value;
@@ -927,7 +929,7 @@ namespace Brovan.Core.Emulation
                 {
                     if (DisposedCheck())
                         return null;
-                    if (_untouchedPages != 0) RecordHostAccess(address, (ulong)length, false);
+                    if (_watch.HasUntouchedPages) RecordHostAccess(address, (ulong)length, false);
                     _error = uc_mem_read(_uc, address, Buffer, (uint)length);
                 }
                 if (_error != UCErrors.UC_ERR_OK)
@@ -1372,7 +1374,7 @@ namespace Brovan.Core.Emulation
                 if (DisposedCheck())
                     return false;
 
-                if (_watchedPages.Count != 0 && Address < _watchHigh && Address + Size > _watchLow)
+                if (_watch.HasWatchedPages && Address < _watchHigh && Address + Size > _watchLow)
                     return ProtectWatchedRange(Address, Size, Protection);
 
                 _error = uc_mem_protect(_uc, Address, Size, Protection);
@@ -1383,32 +1385,31 @@ namespace Brovan.Core.Emulation
         private bool ProtectWatchedRange(ulong Address, ulong Size, MemoryProtection Protection)
         {
             ulong End = Address + Size;
-            ulong Last = Math.Min(End, _watchHigh);
-            ulong RunStart = Address;
-            MemoryProtection RunProtection = Protection;
+            ulong Low = Math.Max(Address, _watchLow);
+            ulong High = Math.Min(End, _watchHigh);
+            GuestPagePermission Permission = GuestPagePermissions.FromProtection(Protection);
 
-            for (ulong Page = Math.Max(Address, _watchLow); Page < Last; Page += WatchPageSize)
+            QueueProtect(Address, Low - Address, Protection);
+            for (ulong Page = Low; Page < High; Page += WatchPageSize)
             {
                 MemoryProtection Effective = Protection;
                 ref WatchedPage Watch = ref CollectionsMarshal.GetValueRefOrNullRef(_watchedPages, Page);
                 if (!Unsafe.IsNullRef(ref Watch))
                 {
-                    Watch.Protection = Protection;
-                    Effective = Watch.Effective;
+                    Watch.Permission = Permission;
+                    Effective = WatchedProtection(Watch.State, Permission);
                 }
-
-                if (Effective == RunProtection)
-                    continue;
-
-                if (!ProtectRun(RunStart, Page - RunStart, RunProtection))
-                    return false;
-
-                RunStart = Page;
-                RunProtection = Effective;
+                QueueProtect(Page, Math.Min(WatchPageSize, High - Page), Effective);
             }
+            QueueProtect(High, End - High, Protection);
 
-            return ProtectRun(RunStart, End - RunStart, RunProtection);
+            return FlushProtectRuns();
         }
+
+        // NT: an untouched page has no valid PTE, and a clean page has no write bit.
+        private static MemoryProtection WatchedProtection(in WatchState State, GuestPagePermission Permission)
+            => GuestPagePermissions.ToProtection(State.Untouched ? GuestPagePermission.None
+                : State.Written ? Permission : Permission & ~GuestPagePermission.Write);
 
         private bool ProtectRun(ulong Address, ulong Size, MemoryProtection Protection)
         {
@@ -1419,138 +1420,87 @@ namespace Brovan.Core.Emulation
             return _error == UCErrors.UC_ERR_OK;
         }
 
-        public bool WatchWrites(ulong Address, ulong Size, MemoryProtection Protection)
+        private void QueueProtect(ulong Address, ulong Size, MemoryProtection Protection)
         {
-            if ((Address & (WatchPageSize - 1)) != 0 || (Size & (WatchPageSize - 1)) != 0 || Size == 0)
+            if (Size == 0)
+                return;
+
+            if (Address == _protectEnd && Protection == _protectRun && _protectEnd != _protectStart)
             {
-                _error = UCErrors.UC_ERR_ARG;
-                return false;
+                _protectEnd += Size;
+                return;
             }
 
+            FlushProtect();
+            _protectStart = Address;
+            _protectEnd = Address + Size;
+            _protectRun = Protection;
+        }
+
+        // After a failure the rest is skipped, so the error stays the engine's first.
+        private void FlushProtect()
+        {
+            if (_protectEnd != _protectStart && !_protectFailed && !ProtectRun(_protectStart, _protectEnd - _protectStart, _protectRun))
+                _protectFailed = true;
+            _protectStart = 0;
+            _protectEnd = 0;
+        }
+
+        private bool FlushProtectRuns()
+        {
+            FlushProtect();
+            bool Applied = !_protectFailed;
+            _protectFailed = false;
+            return Applied;
+        }
+
+        public bool WatchWrites(ulong Address, ulong Size, MemoryProtection Protection)
+        {
             lock (_mapsLock)
             {
                 if (DisposedCheck())
                     return false;
 
-                if (!IsRangeMapped(Address, Size))
-                {
-                    _error = UCErrors.UC_ERR_NOMEM;
-                    return false;
-                }
-
-                ulong End = Address + Size;
-                ulong RunStart = End;
-                _watchLow = Math.Min(_watchLow, Address);
-                _watchHigh = Math.Max(_watchHigh, End);
-
-                for (ulong Page = Address; Page < End; Page += WatchPageSize)
-                {
-                    if (_watchedPages.TryAdd(Page, new WatchedPage { Protection = Protection, Untouched = true }))
-                    {
-                        _untouchedPages++;
-                        if (RunStart == End)
-                            RunStart = Page;
-                        continue;
-                    }
-
-                    if (RunStart != End && Protection != MemoryProtection.None && !ProtectRun(RunStart, Page - RunStart, MemoryProtection.None))
-                        return false;
-                    RunStart = End;
-                }
-
-                return RunStart == End || Protection == MemoryProtection.None || ProtectRun(RunStart, End - RunStart, MemoryProtection.None);
+                return SetWatchStatus(_watch.Watch(Address, Size, GuestPagePermissions.FromProtection(Protection)));
             }
         }
 
         public bool QueryWrites(ulong Address, ulong PageCount, Span<ulong> Written)
         {
-            if ((Address & (WatchPageSize - 1)) != 0 || PageCount > (ulong)Written.Length * 64)
-            {
-                _error = UCErrors.UC_ERR_ARG;
-                return false;
-            }
-
-            Written.Slice(0, (int)((PageCount + 63) / 64)).Clear();
-
             lock (_mapsLock)
-            {
-                if (_watchedPages.Count == 0)
-                    return true;
-
-                for (ulong Index = 0; Index < PageCount; Index++)
-                {
-                    if (_watchedPages.TryGetValue(Address + Index * WatchPageSize, out WatchedPage Watch) && Watch.Written)
-                        Written[(int)(Index >> 6)] |= 1UL << (int)(Index & 63);
-                }
-            }
-
-            return true;
+                return SetWatchStatus(_watch.Query(Address, PageCount, Written));
         }
 
         public bool ResetWrites(ulong Address, ulong PageCount, ReadOnlySpan<ulong> Pages)
         {
-            if ((Address & (WatchPageSize - 1)) != 0 || PageCount > (ulong)Pages.Length * 64)
-            {
-                _error = UCErrors.UC_ERR_ARG;
-                return false;
-            }
-
             lock (_mapsLock)
             {
                 if (DisposedCheck())
                     return false;
 
-                ulong RunStart = 0;
-                ulong RunEnd = 0;
-                MemoryProtection RunProtection = MemoryProtection.None;
-
-                int Words = (int)((PageCount + 63) / 64);
-                for (int Word = 0; Word < Words; Word++)
-                {
-                    for (ulong Bits = Pages[Word]; Bits != 0; Bits &= Bits - 1)
-                    {
-                        ulong Index = (ulong)Word * 64 + (ulong)BitOperations.TrailingZeroCount(Bits);
-                        if (Index >= PageCount)
-                            break;
-
-                        ulong Page = Address + Index * WatchPageSize;
-                        ref WatchedPage Watch = ref CollectionsMarshal.GetValueRefOrNullRef(_watchedPages, Page);
-                        if (Unsafe.IsNullRef(ref Watch) || !Watch.Written)
-                            continue;
-
-                        Watch.Written = false;
-                        if (Watch.Effective == Watch.Protection)
-                            continue;
-
-                        if (Page == RunEnd && Watch.Effective == RunProtection)
-                        {
-                            RunEnd += WatchPageSize;
-                            continue;
-                        }
-
-                        if (!ProtectRun(RunStart, RunEnd - RunStart, RunProtection))
-                            return false;
-
-                        RunStart = Page;
-                        RunEnd = Page + WatchPageSize;
-                        RunProtection = Watch.Effective;
-                    }
-                }
-
-                return ProtectRun(RunStart, RunEnd - RunStart, RunProtection);
+                return SetWatchStatus(_watch.Reset(Address, PageCount, Pages));
             }
+        }
+
+        private bool SetWatchStatus(WriteWatchStatus Status)
+        {
+            if (Status == WriteWatchStatus.InvalidArgument)
+                _error = UCErrors.UC_ERR_ARG;
+            else if (Status == WriteWatchStatus.Unmapped)
+                _error = UCErrors.UC_ERR_NOMEM;
+            return Status == WriteWatchStatus.Ok;
         }
 
         public bool TryCompleteWatchedAccess(ulong Address, BackendMemoryAccessType Type)
         {
-            if (_watchedPages.Count == 0)
+            if (!_watch.HasWatchedPages)
                 return false;
 
-            MemoryProtection Needed = Type switch
+            GuestPagePermission Needed = Type switch
             {
-                BackendMemoryAccessType.WriteProtected => MemoryProtection.Write,
-                BackendMemoryAccessType.FetchProtected => MemoryProtection.Execute,
-                _ => MemoryProtection.Read,
+                BackendMemoryAccessType.WriteProtected => GuestPagePermission.Write,
+                BackendMemoryAccessType.FetchProtected => GuestPagePermission.Execute,
+                _ => GuestPagePermission.Read,
             };
 
             lock (_mapsLock)
@@ -1561,50 +1511,17 @@ namespace Brovan.Core.Emulation
 
                 ulong Page = Address & ~(WatchPageSize - 1);
                 ref WatchedPage Watch = ref CollectionsMarshal.GetValueRefOrNullRef(_watchedPages, Page);
-                if (Unsafe.IsNullRef(ref Watch) || (Watch.Protection & Needed) == 0)
-                    return false;
-
-                TouchWatchedPage(ref Watch);
-                if (Needed == MemoryProtection.Write)
-                    Watch.Written = true;
-
-                return ProtectRun(Page, WatchPageSize, Watch.Effective);
+                return !Unsafe.IsNullRef(ref Watch) && _watch.CompleteGuestAccess(Page, ref Watch.State, Watch.Permission, Needed);
             }
         }
 
-        // NT: the first access of a writable untouched page counts as a write.
-        private void TouchWatchedPage(ref WatchedPage Watch)
-        {
-            if (!Watch.Untouched)
-                return;
-
-            Watch.Untouched = false;
-            _untouchedPages--;
-            if ((Watch.Protection & MemoryProtection.Write) != 0)
-                Watch.Written = true;
-        }
-
-        // Only the record changes. The page keeps faulting until the guest accesses it once.
         private void RecordHostAccess(ulong Address, ulong Length, bool Write)
         {
-            ulong End = Address + Length;
-            if (Length == 0 || Address >= _watchHigh || End <= _watchLow)
+            if (Length == 0 || Address >= _watchHigh || Address + Length <= _watchLow)
                 return;
 
             lock (_mapsLock)
-            {
-                for (ulong Page = Address & ~(WatchPageSize - 1); Page < End; Page += WatchPageSize)
-                {
-                    ref WatchedPage Watch = ref CollectionsMarshal.GetValueRefOrNullRef(_watchedPages, Page);
-                    if (Unsafe.IsNullRef(ref Watch))
-                        continue;
-
-                    if (Watch.Protection != MemoryProtection.None)
-                        TouchWatchedPage(ref Watch);
-                    if (Write)
-                        Watch.Written = true;
-                }
-            }
+                _watch.RecordHostAccess(Address, Length, Write);
         }
 
         private void ForgetWatchedPages(ulong Address, ulong Size)
@@ -1612,16 +1529,72 @@ namespace Brovan.Core.Emulation
             ulong End = Math.Min(Address + Size, _watchHigh);
             for (ulong Page = Math.Max(Address, _watchLow); Page < End; Page += WatchPageSize)
             {
-                if (_watchedPages.Remove(Page, out WatchedPage Removed) && Removed.Untouched)
-                    _untouchedPages--;
+                if (_watchedPages.Remove(Page, out WatchedPage Removed))
+                    _watch.Forget(Removed.State);
             }
 
-            if (_watchedPages.Count == 0)
+            if (!_watch.HasWatchedPages)
             {
                 _watchLow = ulong.MaxValue;
                 _watchHigh = 0;
             }
         }
+
+        ref WatchState IWriteWatchBackend.FindWatch(ulong PageBase, out GuestPagePermission Permission)
+        {
+            ref WatchedPage Watch = ref CollectionsMarshal.GetValueRefOrNullRef(_watchedPages, PageBase);
+            if (Unsafe.IsNullRef(ref Watch))
+            {
+                Permission = GuestPagePermission.None;
+                return ref Unsafe.NullRef<WatchState>();
+            }
+
+            Permission = Watch.Permission;
+            return ref Watch.State;
+        }
+
+        ref WatchState IWriteWatchBackend.BeginWatch(ulong PageBase, GuestPagePermission Permission, out GuestPagePermission PagePermission)
+        {
+            ref WatchedPage Watch = ref CollectionsMarshal.GetValueRefOrAddDefault(_watchedPages, PageBase, out bool Exists);
+            if (!Exists)
+            {
+                Watch.Permission = Permission;
+                _watchLow = Math.Min(_watchLow, PageBase);
+                _watchHigh = Math.Max(_watchHigh, PageBase + WatchPageSize);
+            }
+
+            PagePermission = Watch.Permission;
+            return ref Watch.State;
+        }
+
+        bool IWriteWatchBackend.Arm(ulong PageBase, GuestPagePermission Permission)
+        {
+            if (Permission != GuestPagePermission.None)
+                QueueProtect(PageBase, WatchPageSize, MemoryProtection.None);
+            return false;
+        }
+
+        // A host touch only records. The page keeps faulting until the guest accesses it once.
+        void IWriteWatchBackend.Reveal(ulong PageBase, GuestPagePermission Permission, in WatchState State, bool ByHost)
+        {
+            if (!ByHost)
+                QueueProtect(PageBase, WatchPageSize, WatchedProtection(State, Permission));
+        }
+
+        bool IWriteWatchBackend.HasWriteMark(ulong PageBase) => false;
+
+        bool IWriteWatchBackend.ClearWriteMark(ulong PageBase, GuestPagePermission Permission, in WatchState State, bool WasWritten)
+        {
+            if (!WasWritten)
+                return false;
+
+            MemoryProtection Clean = WatchedProtection(State, Permission);
+            if (Clean != GuestPagePermissions.ToProtection(Permission))
+                QueueProtect(PageBase, WatchPageSize, Clean);
+            return false;
+        }
+
+        bool IWriteWatchBackend.Finish(bool ClearedMarks) => FlushProtectRuns();
 
         /// <param name="timeout">Timeout in microseconds, or 0 for none.</param>
         /// <param name="count">Instruction count limit, or 0 for none.</param>
@@ -2155,7 +2128,7 @@ namespace Brovan.Core.Emulation
 
             ptr = (byte*)found.Ptr;
             offset = (long)(address - found.Address);
-            if (write ? _watchedPages.Count != 0 : _untouchedPages != 0) RecordHostAccess(address, (ulong)accessSize, write);
+            if (_watch.RecordsHostAccess(write)) RecordHostAccess(address, (ulong)accessSize, write);
             return true;
         }
 

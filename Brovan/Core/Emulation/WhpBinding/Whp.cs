@@ -579,7 +579,7 @@ namespace Brovan.Core.Emulation
                 return false;
             }
 
-            GuestPagePermission perm = TranslateProtection(protection);
+            GuestPagePermission perm = GuestPagePermissions.FromProtection(protection);
             long backingAddr = hostPointer.ToInt64();
             IntPtr backing = IntPtr.Zero;
             BackingAllocation allocation = null;
@@ -694,7 +694,7 @@ namespace Brovan.Core.Emulation
                 return false;
             }
 
-            GuestPagePermission perm = TranslateProtection(protection);
+            GuestPagePermission perm = GuestPagePermissions.FromProtection(protection);
 
             bool canBatch = true;
             for (ulong off = 0; off < size; off += WhpConstants.PageSize)
@@ -759,9 +759,7 @@ namespace Brovan.Core.Emulation
                     IsAlias = isAlias,
                     Permissions = perm,
                     WriteRetained = RetainsWriteWithoutAccess(perm, isAlias) || (revived && InstalledWritableAt(guest, host)),
-                    WriteWatched = current?.WriteWatched ?? false,
-                    Written = current?.Written ?? false,
-                    Untouched = current?.Untouched ?? false,
+                    Watch = current?.Watch ?? default,
                 };
                 if (current == null)
                     SetGuestPage(guest, page);
@@ -858,7 +856,7 @@ namespace Brovan.Core.Emulation
                 return false;
             }
 
-            GuestPagePermission perm = TranslateProtection(protection);
+            GuestPagePermission perm = GuestPagePermissions.FromProtection(protection);
             bool writable = (perm & GuestPagePermission.Write) != 0;
             bool accessRemoved = false;
             bool writeAdded = false;
@@ -2037,15 +2035,6 @@ namespace Brovan.Core.Emulation
         }
 
         ~Whp() { Dispose(); }
-
-        private static GuestPagePermission TranslateProtection(MemoryProtection protection)
-        {
-            GuestPagePermission perm = GuestPagePermission.None;
-            if ((protection & MemoryProtection.Read) != 0) perm |= GuestPagePermission.Read;
-            if ((protection & MemoryProtection.Write) != 0) perm |= GuestPagePermission.Write;
-            if ((protection & MemoryProtection.Execute) != 0) perm |= GuestPagePermission.Execute;
-            return perm;
-        }
 
         private static bool ExceptionHasErrorCode(uint vector)
         {
