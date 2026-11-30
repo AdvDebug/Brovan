@@ -26,8 +26,41 @@ namespace Brovan.Core.Emulation.OS.Windows
         private const int CopyChunkBytes = 1 << 20;
 
         private static readonly bool Disabled = Environment.GetEnvironmentVariable("BROVAN_NO_IMAGE_CACHE") == "1";
+        private static readonly bool CopyDisabled = Environment.GetEnvironmentVariable("BROVAN_NO_IMAGE_COPY") == "1";
+        private static readonly bool ReportCopies = Environment.GetEnvironmentVariable("BROVAN_DIRECT_MEM_STATS") == "1";
         private static string CacheDirectory;
         private static int FailureReported;
+        private static long CopiedImages;
+        private static long CopiedBytes;
+
+        /// <summary>
+        /// The image bytes one guest process copies instead of mapping from the cache (<see cref="MemoryBudget.ImageCopyBytes"/>).
+        /// Image maps of one process run on several workers at once.
+        /// </summary>
+        internal sealed class CopyAllowance
+        {
+            private long Taken;
+
+            public bool TryTake(ulong Bytes)
+            {
+                ulong Limit = MemoryBudget.ImageCopyBytes;
+                while (true)
+                {
+                    long Current = Volatile.Read(ref Taken);
+                    if (Bytes > Limit || (ulong)Current > Limit - Bytes)
+                        return false;
+
+                    if (Interlocked.CompareExchange(ref Taken, Current + (long)Bytes, Current) == Current)
+                        return true;
+                }
+            }
+
+            public void Return(ulong Bytes)
+            {
+                if (Bytes != 0)
+                    Interlocked.Add(ref Taken, -(long)Bytes);
+            }
+        }
 
         private sealed class PendingBuild
         {
@@ -89,8 +122,12 @@ namespace Brovan.Core.Emulation.OS.Windows
             }
         }
 
-        public static View TryOpen(BinaryFile Library, ulong ImageSize, List<BinaryEmulator.PeImageExtent> Extents)
+        // CopyTaken is the allowance taken when the backend reaches its own memory faster than a view of the cache file: the
+        // image is then copied although its cache file exists, and the caller gives the bytes back when the image goes.
+        public static View TryOpen(BinaryFile Library, ulong ImageSize, List<BinaryEmulator.PeImageExtent> Extents,
+            bool AdoptedStorageMissesFastPath, CopyAllowance Allowance, out ulong CopyTaken)
         {
+            CopyTaken = 0;
             if (Disabled || string.IsNullOrEmpty(Library.Location) || ImageSize < MinImageBytes || ImageSize > MaxImageBytes
                 || ImageSize > (ulong)MemoryBudget.ImageCacheDirectoryBytes / 4)
                 return null;
@@ -120,6 +157,12 @@ namespace Brovan.Core.Emulation.OS.Windows
                 if (DateTime.UtcNow - Info.LastWriteTimeUtc > RefreshAge)
                     Info.LastWriteTimeUtc = DateTime.UtcNow;
 
+                if (AdoptedStorageMissesFastPath && !CopyDisabled && Allowance.TryTake(ImageSize))
+                {
+                    CopyTaken = ImageSize;
+                    return null;
+                }
+
                 return Open(ImagePath, ImageSize);
             }
             catch (Exception Ex) when (Ex is IOException || Ex is UnauthorizedAccessException)
@@ -127,6 +170,15 @@ namespace Brovan.Core.Emulation.OS.Windows
                 ReportFailure(Library.Location, Ex);
                 return null;
             }
+        }
+
+        // Counts an image that TryOpen sent to the copy path for direct access, once it is loaded.
+        public static void NoteCopied(string Location, ulong ImageSize)
+        {
+            long Images = Interlocked.Increment(ref CopiedImages);
+            long Bytes = Interlocked.Add(ref CopiedBytes, (long)ImageSize);
+            if (ReportCopies)
+                Utils.LogError($"[ImageCache] {Location} copied for direct access: {Images} images, {Bytes >> 20} MB.");
         }
 
         private static void ReportFailure(string Location, Exception Ex)

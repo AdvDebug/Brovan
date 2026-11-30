@@ -611,6 +611,19 @@ namespace Brovan.Core.Emulation
             }
         }
 
+        // The direct window views only the backing file.
+        public unsafe bool AdoptedStorageMissesFastPath
+        {
+            get
+            {
+                if (!UsesBackingFile)
+                    return false;
+
+                ulong* Counts = stackalloc ulong[5];
+                return brov_window_stats(Counts, out IntPtr CloseReason) == UCErrors.UC_ERR_OK && CloseReason == IntPtr.Zero;
+            }
+        }
+
         public void ReleaseSharedStorage(IntPtr storage)
         {
             using (_mapsLock.EnterScope())

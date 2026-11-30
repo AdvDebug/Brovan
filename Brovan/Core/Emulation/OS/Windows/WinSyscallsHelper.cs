@@ -4004,6 +4004,8 @@ namespace Brovan.Core.Emulation.OS.Windows
         // lost a view, and the module list and loader tracker of an image.
         internal readonly record struct UnmapTail(WinSection? Section, WinImageView? Image);
 
+        internal readonly WinImageLayoutCache.CopyAllowance ImageCopyAllowance = new WinImageLayoutCache.CopyAllowance();
+
         // For a caller under KernelLock that unmaps a view it made. An image at the address is not such a view.
         public bool UnmapViewOfSection(ulong BaseAddress)
         {
@@ -4042,7 +4044,11 @@ namespace Brovan.Core.Emulation.OS.Windows
                 if (!Emulator.KernelLockCovered)
                     WindowsGuest.SyscallDomainStats.FellBack(WindowsGuest.SyscallDomainStats.Reason.ImageUnmap);
                 using (Emulator.EnterKernelLockScope())
+                {
+                    ImageCopyAllowance.Return(Tail.Image.Module.CopyAllowanceTaken);
+                    Tail.Image.Module.CopyAllowanceTaken = 0;
                     ForgetUnmappedImage(Tail.Image);
+                }
             }
         }
 

@@ -2159,7 +2159,15 @@ namespace Brovan.Core.Emulation
             bool IsFree(ulong Base) => Base != 0 && Base < UserEnd && ImageSize <= UserEnd - Base && !IsRegionMapped(Base, ImageSize);
 
             List<PeImageExtent> Extents = GetPeImageExtents(Library, ImageSize);
-            WinImageLayoutCache.View Layout = MapBySections ? null : WinImageLayoutCache.TryOpen(Library, ImageSize, Extents);
+            ulong CopyTaken = 0;
+            WinImageLayoutCache.View Layout = MapBySections ? null : WinImageLayoutCache.TryOpen(Library, ImageSize, Extents,
+                _emulator.AdoptedStorageMissesFastPath, WinHelper.ImageCopyAllowance, out CopyTaken);
+
+            WinModule Fail()
+            {
+                WinHelper.ImageCopyAllowance.Return(CopyTaken);
+                return null;
+            }
 
             WinModule Module = new WinModule();
             bool Fill = false;
@@ -2177,7 +2185,7 @@ namespace Brovan.Core.Emulation
                 if (BaseAddress == 0)
                 {
                     Layout?.Dispose();
-                    return null;
+                    return Fail();
                 }
 
                 if (MapBySections)
@@ -2190,14 +2198,14 @@ namespace Brovan.Core.Emulation
             }
 
             if (BaseAddress == 0)
-                return null;
+                return Fail();
 
             // The claimed range is this image's, so the fill reads the file with no address space lock held. NT shows no
             // image page before its content. The claim stays read-write because a no-access range costs a memslot rebuild on KVM.
             if (Fill && !WritePeImageHeadersAndSections(Library, BaseAddress, ImageSize, Module, Extents))
             {
                 UnmapMemoryRuns(BaseAddress, ImageSize, UnmapImage: true);
-                return null;
+                return Fail();
             }
 
             if (!string.IsNullOrEmpty(Library.Location))
@@ -2225,9 +2233,12 @@ namespace Brovan.Core.Emulation
             if (!MapBySections && !ApplyPeImageProtections(Library, Module))
             {
                 UnmapMemoryRuns(BaseAddress, ImageSize, UnmapImage: true);
-                return null;
+                return Fail();
             }
 
+            Module.CopyAllowanceTaken = CopyTaken;
+            if (CopyTaken != 0)
+                WinImageLayoutCache.NoteCopied(Library.Location, CopyTaken);
             Module.IsSectionView = !AddToModuleList;
             WinHelper.RegisterImageView(Module, ImageSectionId, CanonicalPath, GuestPath);
 

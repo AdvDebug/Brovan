@@ -192,6 +192,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         public string Path;
         public string CanonicalImagePath;
         public ulong ImageSectionId;
+        public ulong CopyAllowanceTaken;
         public bool IsSectionView;
         public bool Initialized;
         public Dictionary<ulong, string> Exports = new Dictionary<ulong, string>();

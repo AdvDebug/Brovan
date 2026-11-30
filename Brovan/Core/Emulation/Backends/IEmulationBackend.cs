@@ -1364,6 +1364,12 @@ namespace Brovan.Core.Emulation
         /// </summary>
         IntPtr AdoptSharedStorage(IntPtr hostPointer, ulong size, IDisposable owner);
 
+        /// <summary>
+        /// True when memory adopted through <see cref="AdoptSharedStorage"/> does not reach the backend's fast path, so
+        /// its own memory is faster for guest pages that could be either.
+        /// </summary>
+        bool AdoptedStorageMissesFastPath => false;
+
         void ReleaseSharedStorage(IntPtr storage);
 
         bool UnmapMemory(ulong address, ulong size);

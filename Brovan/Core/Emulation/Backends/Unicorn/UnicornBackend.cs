@@ -44,6 +44,8 @@ namespace Brovan.Core.Emulation
 
         public System.IntPtr AdoptSharedStorage(System.IntPtr hostPointer, ulong size, System.IDisposable owner)
             => Inner.AdoptSharedStorage(hostPointer, size, owner);
+
+        public bool AdoptedStorageMissesFastPath => Inner.AdoptedStorageMissesFastPath;
         public void ReleaseSharedStorage(System.IntPtr storage)
             => Inner.ReleaseSharedStorage(storage);
         public bool UnmapMemory(ulong address, ulong size)
