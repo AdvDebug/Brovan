@@ -51,7 +51,6 @@ namespace Brovan.Core.Emulation
         private static RegionCache? t_regionCache;
         private readonly List<IntPtr> _unmapReleasedBuffers = new List<IntPtr>();
         private readonly HostDiscardRuns _unmapDiscards = new HostDiscardRuns();
-        private List<IntPtr> HooksList = new List<IntPtr>();
 
         private sealed class MappedRegion
         {
@@ -90,6 +89,14 @@ namespace Brovan.Core.Emulation
         private bool _protectFailed;
 
         private readonly object _registerLock = new object();
+
+        private readonly record struct HookEntry(IDisposable Owner, ulong Begin, ulong End, bool InTranslatedCode);
+
+        private readonly Dictionary<IntPtr, HookEntry> _hooks = new Dictionary<IntPtr, HookEntry>();
+        // A removed hook keeps its owner until the run that can still call it ends.
+        private readonly List<IDisposable> _retiredHooks = new List<IDisposable>();
+        // Thunks that a translated block may still call inline, kept until the engine closes.
+        private readonly List<IDisposable> _strandedHooks = new List<IDisposable>();
         private readonly object _hooksLock = new object();
         private readonly object _mapsLock = new object();
         private readonly ReaderWriterLockSlim _emuLock = new ReaderWriterLockSlim();
@@ -1613,6 +1620,7 @@ namespace Brovan.Core.Emulation
             {
                 _emuLock.ExitWriteLock();
                 FlushPendingFrees();
+                ReleaseRetiredHooks();
             }
         }
 
@@ -1671,20 +1679,8 @@ namespace Brovan.Core.Emulation
             return _error == UCErrors.UC_ERR_OK;
         }
 
-        public bool AddHook(INSTHooks Instruction, IntPtr ReturnHook)
-        {
-            if (DisposedCheck())
-                return false;
-
-            IntPtr Hook = IntPtr.Zero;
-            _error = uc_hook_add(_uc, out Hook, (int)Emulation.Hooks.UC_HOOK_INSN, ReturnHook, IntPtr.Zero, 1, 0, Instruction);
-            if (_error == UCErrors.UC_ERR_OK)
-            {
-                HooksList.Add(Hook);
-                return true;
-            }
-            return false;
-        }
+        public IntPtr AddHook(INSTHooks Instruction, IntPtr Callback, IDisposable Owner)
+            => AddEngineHook(Hooks.UC_HOOK_INSN, 1, 0, Callback, Owner, Instruction);
 
         private const Hooks RequiredHookTypes =
             Hooks.UC_HOOK_MEM_READ_UNMAPPED | Hooks.UC_HOOK_MEM_WRITE_UNMAPPED | Hooks.UC_HOOK_MEM_FETCH_UNMAPPED |
@@ -1697,79 +1693,123 @@ namespace Brovan.Core.Emulation
         }
 
         /// <param name="End">A value below <paramref name="Begin"/> hooks all addresses.</param>
-        public bool AddHook(ulong Begin, ulong End, Hooks HookType, IntPtr ReturnHook)
+        public IntPtr AddHookWithHandle(ulong Begin, ulong End, Hooks HookType, IntPtr Callback, IDisposable Owner)
         {
-            if (NoHooks && !IsWhitelistedHookType(HookType)) return true;
-            if (DisposedCheck())
-                return false;
-
-            IntPtr Hook = IntPtr.Zero;
-            _error = uc_hook_add(_uc, out Hook, HookType, ReturnHook, IntPtr.Zero, Begin, End);
-            if (_error == UCErrors.UC_ERR_OK)
+            if (NoHooks && !IsWhitelistedHookType(HookType))
             {
-                HooksList.Add(Hook);
-                return true;
+                Owner.Dispose();
+                return IntPtr.Zero;
             }
-            return false;
+
+            return AddEngineHook(HookType, Begin, End, Callback, Owner, null);
         }
 
-        /// <param name="End">A value below <paramref name="Begin"/> hooks all addresses.</param>
-        public IntPtr AddHookWithHandle(ulong Begin, ulong End, Hooks HookType, IntPtr ReturnHook)
+        // The binding owns Owner from here on. It disposes it once the engine can no longer call the hook, or at once
+        // when the add fails.
+        private IntPtr AddEngineHook(Hooks HookType, ulong Begin, ulong End, IntPtr Callback, IDisposable Owner, INSTHooks? Instruction)
         {
-            if (NoHooks && !IsWhitelistedHookType(HookType)) return IntPtr.Zero;
-            if (DisposedCheck())
-                return IntPtr.Zero;
-
-            IntPtr Hook = IntPtr.Zero;
-            _error = uc_hook_add(_uc, out Hook, HookType, ReturnHook, IntPtr.Zero, Begin, End);
-            if (_error == UCErrors.UC_ERR_OK)
+            lock (_hooksLock)
             {
-                HooksList.Add(Hook);
+                if (IsClosed || HookType == 0)
+                {
+                    Owner.Dispose();
+                    if (DisposedCheck())
+                        return IntPtr.Zero;
+
+                    // Engine: uc_hook_add answers success for a type it keeps in no list, and frees the hook.
+                    _error = UCErrors.UC_ERR_ARG;
+                    return IntPtr.Zero;
+                }
+
+                IntPtr Hook;
+                _error = Instruction is INSTHooks Kind
+                    ? uc_hook_add(_uc, out Hook, (int)Hooks.UC_HOOK_INSN, Callback, IntPtr.Zero, 1, 0, Kind)
+                    : uc_hook_add(_uc, out Hook, HookType, Callback, IntPtr.Zero, Begin, End);
+                if (_error != UCErrors.UC_ERR_OK || Hook == IntPtr.Zero)
+                {
+                    Owner.Dispose();
+                    return IntPtr.Zero;
+                }
+
+                bool InTranslatedCode = (HookType & (Hooks.UC_HOOK_CODE | Hooks.UC_HOOK_BLOCK)) != 0;
+                _hooks.Add(Hook, new HookEntry(Owner, Begin, End, InTranslatedCode));
                 return Hook;
             }
-
-            return IntPtr.Zero;
         }
 
+        // Engine: uc_hook_del answers success for a handle it does not know.
         public bool RemoveHook(IntPtr Hook)
         {
-            if (DisposedCheck())
-                return false;
-
-            _error = uc_hook_del(_uc, Hook);
-            if (_error == UCErrors.UC_ERR_OK)
+            HookEntry Entry;
+            lock (_hooksLock)
             {
-                HooksList.Remove(Hook);
-                return true;
+                if (DisposedCheck())
+                    return false;
+
+                if (!_hooks.TryGetValue(Hook, out Entry))
+                {
+                    _error = UCErrors.UC_ERR_HOOK;
+                    return false;
+                }
+
+                _error = uc_hook_del(_uc, Hook);
+                if (_error != UCErrors.UC_ERR_OK)
+                    return false;
+
+                _hooks.Remove(Hook);
             }
-            return false;
+
+            bool Dropped = false;
+            try
+            {
+                // Engine: a block translated while only one code or block hook exists calls it inline with no delete
+                // check, and uc_hook_del drops only the blocks that start inside the hook's range.
+                Dropped = !Entry.InTranslatedCode || Entry.Begin > Entry.End
+                    || InvalidateCodeRange(Entry.Begin, Entry.End - Entry.Begin + 1);
+                if (!Dropped)
+                    Utils.LogError($"[Unicorn] Could not drop the cached blocks of removed hook 0x{Hook:X}: {_error}. Its thunk stays until the engine closes.");
+            }
+            finally
+            {
+                lock (_hooksLock)
+                {
+                    if (Dropped)
+                        _retiredHooks.Add(Entry.Owner);
+                    else
+                        _strandedHooks.Add(Entry.Owner);
+                }
+            }
+            return true;
         }
 
         public bool RemoveHooks()
         {
-            if (DisposedCheck())
-                return false;
-
-            bool SuccessAll = true;
-            IntPtr[] snapshot;
+            IntPtr[] Handles;
             lock (_hooksLock)
             {
-                snapshot = HooksList.ToArray();
+                if (DisposedCheck())
+                    return false;
+
+                Handles = _hooks.Keys.ToArray();
             }
 
-            foreach (IntPtr Hook in snapshot)
+            bool All = true;
+            foreach (IntPtr Hook in Handles)
+                All &= RemoveHook(Hook);
+            return All;
+        }
+
+        private void ReleaseRetiredHooks()
+        {
+            if (_retiredHooks.Count == 0)
+                return;
+
+            lock (_hooksLock)
             {
-                if (uc_hook_del(_uc, Hook) == UCErrors.UC_ERR_OK)
-                {
-                    lock (_hooksLock) { HooksList.Remove(Hook); }
-                }
-                else
-                {
-                    SuccessAll = false;
-                }
+                foreach (IDisposable Owner in _retiredHooks)
+                    Owner.Dispose();
+                _retiredHooks.Clear();
             }
-
-            return SuccessAll;
         }
 
         public bool FlushTlb()
@@ -2055,9 +2095,11 @@ namespace Brovan.Core.Emulation
             return (Known & Access) != 0 ? (ulong*)_directRegisters[Register] : null;
         }
 
+        private bool IsClosed => Disposed || Disposing || _uc == IntPtr.Zero;
+
         private bool DisposedCheck()
         {
-            if (Disposed || Disposing || _uc == IntPtr.Zero)
+            if (IsClosed)
             {
                 if (ThrowDisposed) throw new ObjectDisposedException(nameof(Unicorn));
                 return true;
@@ -2327,18 +2369,6 @@ namespace Brovan.Core.Emulation
                         }
                     }
 
-                    List<IntPtr> hooksSnapshot;
-                    lock (_hooksLock)
-                    {
-                        hooksSnapshot = HooksList.ToList();
-                    }
-
-                    foreach (var hook in hooksSnapshot)
-                    {
-                        try { uc_hook_del(_uc, hook); } catch { }
-                        lock (_hooksLock) { HooksList.Remove(hook); }
-                    }
-
                     if (ReportDirectWindow)
                         ReportDirectWindowState(true);
 
@@ -2355,7 +2385,20 @@ namespace Brovan.Core.Emulation
                         _discardRuns.Clear();
                         _pendingFreeBytes = 0;
                     }
-                    lock (_hooksLock) { HooksList.Clear(); }
+
+                    // Engine: uc_close frees every hook, so no callback runs from here on.
+                    lock (_hooksLock)
+                    {
+                        foreach (HookEntry Entry in _hooks.Values)
+                            Entry.Owner.Dispose();
+                        _hooks.Clear();
+                        foreach (IDisposable Owner in _retiredHooks)
+                            Owner.Dispose();
+                        _retiredHooks.Clear();
+                        foreach (IDisposable Owner in _strandedHooks)
+                            Owner.Dispose();
+                        _strandedHooks.Clear();
+                    }
                 }
             }
             finally

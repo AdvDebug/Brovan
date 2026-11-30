@@ -1,5 +1,4 @@
 ﻿using System;
-using System.Collections.Generic;
 using System.Runtime.InteropServices;
 using System.Diagnostics;
 using System.Text;
@@ -210,10 +209,7 @@ namespace Brovan.Core.Emulation
             if ((hookType & BackendHookType.MemoryProtected) != 0)
                 callback = CompleteWatchedAccesses(callback);
             var thunk = new MemoryThunk(callback);
-            IntPtr handle = Inner.AddHookWithHandle(begin, end, TranslateHookType(hookType), thunk.NativePtr);
-            if (handle == IntPtr.Zero) return IntPtr.Zero;
-            _liveThunks[handle] = thunk;
-            return handle;
+            return Inner.AddHookWithHandle(begin, end, TranslateHookType(hookType), thunk.NativePtr, thunk);
         }
 
         // Unicorn: a store the callback lets through reuses the stale TLB entry and is lost. Stop and run the
@@ -236,20 +232,14 @@ namespace Brovan.Core.Emulation
         {
             if (callback == null) return IntPtr.Zero;
             var thunk = new CodeThunk(callback);
-            IntPtr handle = Inner.AddHookWithHandle(begin, end, Hooks.UC_HOOK_CODE, thunk.NativePtr);
-            if (handle == IntPtr.Zero) return IntPtr.Zero;
-            _liveThunks[handle] = thunk;
-            return handle;
+            return Inner.AddHookWithHandle(begin, end, Hooks.UC_HOOK_CODE, thunk.NativePtr, thunk);
         }
 
         public IntPtr AddInterruptHook(InterruptHookCallback callback)
         {
             if (callback == null) return IntPtr.Zero;
             var thunk = new InterruptThunk(callback);
-            IntPtr handle = Inner.AddHookWithHandle(1, 0, Hooks.UC_HOOK_INTR, thunk.NativePtr);
-            if (handle == IntPtr.Zero) return IntPtr.Zero;
-            _liveThunks[handle] = thunk;
-            return handle;
+            return Inner.AddHookWithHandle(1, 0, Hooks.UC_HOOK_INTR, thunk.NativePtr, thunk);
         }
 
         public IntPtr AddInstructionHook(BackendInstructionHook instruction, InstructionHookCallback callback)
@@ -257,47 +247,20 @@ namespace Brovan.Core.Emulation
             if (callback == null) return IntPtr.Zero;
             var thunk = new InstructionThunk(callback);
             if (instruction == BackendInstructionHook.Invalid)
-            {
-                IntPtr handle = Inner.AddHookWithHandle(0, 1, Hooks.UC_HOOK_INSN_INVALID, thunk.NativePtr);
-                if (handle == IntPtr.Zero) return IntPtr.Zero;
-                _liveThunks[handle] = thunk;
-                return handle;
-            }
-            if (!Inner.AddHook(TranslateInstructionHook(instruction), thunk.NativePtr))
-                return IntPtr.Zero;
-            IntPtr key = thunk.NativePtr;
-            _liveThunks[key] = thunk;
-            return key;
+                return Inner.AddHookWithHandle(0, 1, Hooks.UC_HOOK_INSN_INVALID, thunk.NativePtr, thunk);
+            return Inner.AddHook(TranslateInstructionHook(instruction), thunk.NativePtr, thunk);
         }
 
         public IntPtr AddInstructionBoolHook(BackendInstructionHook instruction, InstructionBoolHookCallback callback)
         {
             if (callback == null) return IntPtr.Zero;
             var thunk = new InstructionBoolThunk(callback);
-            if (!Inner.AddHook(TranslateInstructionHook(instruction), thunk.NativePtr))
-                return IntPtr.Zero;
-            IntPtr key = thunk.NativePtr;
-            _liveThunks[key] = thunk;
-            return key;
+            return Inner.AddHook(TranslateInstructionHook(instruction), thunk.NativePtr, thunk);
         }
 
-        public bool RemoveHook(IntPtr hook)
-        {
-            if (_liveThunks.TryGetValue(hook, out var thunk))
-            {
-                _liveThunks.Remove(hook);
-                thunk.Dispose();
-            }
-            return Inner.RemoveHook(hook);
-        }
+        public bool RemoveHook(IntPtr hook) => Inner.RemoveHook(hook);
 
-        public bool RemoveHooks()
-        {
-            foreach (var thunk in _liveThunks.Values)
-                thunk.Dispose();
-            _liveThunks.Clear();
-            return Inner.RemoveHooks();
-        }
+        public bool RemoveHooks() => Inner.RemoveHooks();
 
         public bool IsRangeMapped(ulong address, ulong size)
             => Inner.IsRangeMapped(address, size);
@@ -316,9 +279,6 @@ namespace Brovan.Core.Emulation
 
         public void Dispose()
         {
-            foreach (var thunk in _liveThunks.Values)
-                thunk.Dispose();
-            _liveThunks.Clear();
             Inner?.Dispose();
         }
 
@@ -386,11 +346,6 @@ namespace Brovan.Core.Emulation
             _ => BackendMemoryAccessType.Read,
         };
 
-        private interface IHookThunk : IDisposable
-        {
-            IntPtr NativePtr { get; }
-        }
-
         // uc_emu_stop makes uc_emu_start return success, so a hook that threw has to fail the slice itself.
         [ThreadStatic]
         private static Exception HookFailure;
@@ -416,7 +371,7 @@ namespace Brovan.Core.Emulation
         private delegate void NativeInstructionDelegate(IntPtr uc, IntPtr userData);
         private delegate bool NativeInstructionBoolDelegate(IntPtr uc, IntPtr userData);
 
-        private sealed class MemoryThunk : IHookThunk
+        private sealed class MemoryThunk : IDisposable
         {
             private readonly MemoryHookCallback _user;
             private readonly NativeMemoryDelegate _thunk;
@@ -444,7 +399,7 @@ namespace Brovan.Core.Emulation
             public void Dispose() { if (_selfPin.IsAllocated) _selfPin.Free(); }
         }
 
-        private sealed class CodeThunk : IHookThunk
+        private sealed class CodeThunk : IDisposable
         {
             private readonly CodeHookCallback _user;
             private readonly NativeCodeDelegate _thunk;
@@ -471,7 +426,7 @@ namespace Brovan.Core.Emulation
             public void Dispose() { if (_selfPin.IsAllocated) _selfPin.Free(); }
         }
 
-        private sealed class InterruptThunk : IHookThunk
+        private sealed class InterruptThunk : IDisposable
         {
             private readonly InterruptHookCallback _user;
             private readonly NativeInterruptDelegate _thunk;
@@ -498,7 +453,7 @@ namespace Brovan.Core.Emulation
             public void Dispose() { if (_selfPin.IsAllocated) _selfPin.Free(); }
         }
 
-        private sealed class InstructionThunk : IHookThunk
+        private sealed class InstructionThunk : IDisposable
         {
             private readonly InstructionHookCallback _user;
             private readonly NativeInstructionDelegate _thunk;
@@ -525,7 +480,7 @@ namespace Brovan.Core.Emulation
             public void Dispose() { if (_selfPin.IsAllocated) _selfPin.Free(); }
         }
 
-        private sealed class InstructionBoolThunk : IHookThunk
+        private sealed class InstructionBoolThunk : IDisposable
         {
             private readonly InstructionBoolHookCallback _user;
             private readonly NativeInstructionBoolDelegate _thunk;
@@ -552,8 +507,6 @@ namespace Brovan.Core.Emulation
             }
             public void Dispose() { if (_selfPin.IsAllocated) _selfPin.Free(); }
         }
-
-        private readonly Dictionary<IntPtr, IHookThunk> _liveThunks = new();
 
         public void RestoreCodeCache() => UnicornCodeCache.TryLoad(Inner);
 
