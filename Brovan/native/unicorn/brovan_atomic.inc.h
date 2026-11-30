@@ -1,14 +1,55 @@
-/* Included at the end of the _MSC_VER branch of qemu/include/qemu/atomic.h.
- *
- * Each macro uses the interlocked intrinsic of the operand's width. A size other than 1, 2, 4 or 8 does not
- * compile. The intrinsics take the exchange value before the comparand. Each returns the old value, as the gcc
- * builtins the other branch uses.
- */
-#ifndef BROVAN_MSVC_ATOMIC_H
-#define BROVAN_MSVC_ATOMIC_H
+/* Included at the end of qemu/include/qemu/atomic.h, for every compiler. Unicorn defines the barriers empty. */
+#ifndef BROVAN_ATOMIC_H
+#define BROVAN_ATOMIC_H
+
+#undef barrier
+#undef smp_mb
+#undef smp_wmb
+#undef smp_rmb
+
+#ifndef _MSC_VER
+
+#define barrier() __asm__ __volatile__("" ::: "memory")
+#define smp_mb() __atomic_thread_fence(__ATOMIC_SEQ_CST)
+#if defined(__x86_64__) || defined(__i386__)
+#define smp_wmb() barrier()
+#define smp_rmb() barrier()
+#else
+#define smp_wmb() __atomic_thread_fence(__ATOMIC_RELEASE)
+#define smp_rmb() __atomic_thread_fence(__ATOMIC_ACQUIRE)
+#endif
+
+#ifndef atomic_rcu_read__nocheck
+#define atomic_rcu_read__nocheck(ptr, valptr) __atomic_load(ptr, valptr, __ATOMIC_ACQUIRE)
+#endif
+
+#else /* _MSC_VER */
+
+#ifndef _M_X64
+#error "The engine builds with MSVC for x86-64 hosts only."
+#endif
 
 #include <intrin.h>
 #include <stdint.h>
+
+#define barrier() _ReadWriteBarrier()
+#define smp_mb() __faststorefence()
+#define smp_wmb() _ReadWriteBarrier()
+#define smp_rmb() _ReadWriteBarrier()
+
+/* Under /volatile:ms, the x64 default, a volatile read acquires and a volatile write releases. */
+#undef atomic_read
+#undef atomic_set
+#undef atomic_rcu_read
+#undef atomic_rcu_set
+#define atomic_read(ptr) (*(volatile __typeof__(*(ptr)) *)(ptr))
+#define atomic_set(ptr, i) ((void)(*(volatile __typeof__(*(ptr)) *)(ptr) = (i)))
+#define atomic_rcu_read(ptr) atomic_read(ptr)
+#define atomic_rcu_set(ptr, i) atomic_set(ptr, i)
+
+/* Each macro below uses the interlocked intrinsic of the operand's width. A size other than 1, 2, 4 or 8 does not
+ * compile. The intrinsics take the exchange value before the comparand. Each returns the old value, as the gcc
+ * builtins do. */
 
 #define BROV_MSVC_SIZE(ptr)                                                                                   \
     (sizeof(char[(sizeof(*(ptr)) == 1 || sizeof(*(ptr)) == 2 || sizeof(*(ptr)) == 4 || sizeof(*(ptr)) == 8) ? 1 \
@@ -150,5 +191,7 @@ static __forceinline void brov_msvc_cmpxchg16(volatile void *p, uint64_t cmp_lo,
     *old_lo = (uint64_t)result[0];
     *old_hi = (uint64_t)result[1];
 }
+
+#endif /* _MSC_VER */
 
 #endif

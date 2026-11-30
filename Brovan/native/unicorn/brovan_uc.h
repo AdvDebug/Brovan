@@ -12,7 +12,7 @@
 #include <stdbool.h>
 #include <stdlib.h>
 
-#define BROV_ABI_VERSION 5u
+#define BROV_ABI_VERSION 6u
 #define BROV_BLOB_MAGIC 0x4356524Bu /* "KRVC" */
 
 /* The guest backing file exists only on a host whose TCG backend emits direct guest memory accesses. */
@@ -265,6 +265,8 @@ typedef struct brov_tsc_t {
 #define BROV_REG_READABLE 0x1u
 #define BROV_REG_WRITABLE 0x2u
 
+struct CPUState;
+
 /* Installed from inside the per-target translation unit, which is the only place
  * TCGContext and TranslationBlock are complete types. Mirrors how Unicorn wires
  * up uc->tb_flush / uc->uc_gen_tb. */
@@ -274,12 +276,15 @@ struct brov_ops {
     int (*save)(struct uc_struct *uc, void **blob, size_t *len);
     int (*load)(struct uc_struct *uc, const void *blob, size_t len);
     int (*resolve)(struct uc_struct *uc, uint32_t *resolved, uint32_t *remaining);
-    int (*reg_ptr)(struct uc_struct *uc, int regid, void **ptr, size_t *size, uint32_t *flags);
-    void (*set_budget)(struct uc_struct *uc, int32_t budget);
-    int32_t *(*budget_ptr)(struct uc_struct *uc);
+    int (*reg_ptr)(struct CPUState *cpu, int regid, void **ptr, size_t *size, uint32_t *flags);
+    void (*set_budget)(struct CPUState *cpu, int32_t budget);
+    int32_t *(*budget_ptr)(struct CPUState *cpu);
     bool (*page_has_tbs)(struct uc_struct *uc, uint64_t ram_addr);
-    void (*set_window_base)(struct uc_struct *uc, uint64_t base);
+    void (*set_window_base)(struct CPUState *cpu, uint64_t base);
     void (*release)(struct uc_struct *uc);
+    struct CPUState *(*create_cpu)(struct uc_struct *uc);
+    void (*release_cpu)(struct CPUState *cpu);
+    void (*flush_cpu)(struct CPUState *cpu);
 };
 
 /* One jump cache entry. See brovan_tcg_budget.inc.h.
@@ -289,9 +294,8 @@ struct brov_ops {
  * flag set above bit 48, which a guest pc never reaches, so one 64 bit compare
  * covers pc, flags and cflags together.
  *
- * The table address is baked into blocks that probe it and the code buffer
- * outlives the process through the jit cache, so the table comes from the same
- * pinned reservation as uc. */
+ * Each processor has its own table, in the tail after its CPU object, so a block
+ * reaches it at a fixed offset from env. */
 #define BROV_JMP_BITS 14
 #define BROV_JMP_SIZE (1u << BROV_JMP_BITS)
 #define BROV_JMP_MASK (BROV_JMP_SIZE - 1u)
@@ -319,6 +323,61 @@ typedef struct brov_lookup_state {
 } brov_lookup_state;
 
 #define BROV_LOOKUP_NO_FLAGS UINT64_MAX
+
+/* Demand-zero memory after each CPU object, at BROV_TAIL_OFFSET of the object size, so its table becomes resident
+ * only as it fills. */
+typedef struct brov_proc_tail {
+    brov_lookup_state lookup;
+    unsigned jmp_flush;
+    unsigned char jmp_dirty;
+    brov_jmp_entry jmp[BROV_JMP_SIZE];
+} brov_proc_tail;
+
+#define BROV_TAIL_ALIGN 4096u
+#define BROV_TAIL_OFFSET(size) (((size_t)(size) + BROV_TAIL_ALIGN - 1) & ~(size_t)(BROV_TAIL_ALIGN - 1))
+#define BROV_TAIL_ENV_OFF ((intptr_t)BROV_TAIL_OFFSET(sizeof(ArchCPU)) - (intptr_t)offsetof(ArchCPU, env))
+
+#define BROV_MAX_PROCESSORS 64u
+#define BROV_MAX_NESTED 64
+
+/* The run state of one processor, in its CPUState. Upstream Unicorn keeps these fields on uc under the same names. A
+ * generation names one run of the processor, so a stop for a run that has ended does not end a later one. */
+#define BROVAN_RUN_FIELDS                                                      \
+    sigjmp_buf jmp_bufs[BROV_MAX_NESTED];                                      \
+    uint64_t exits[BROV_MAX_NESTED];                                           \
+    uint64_t invalid_addr;                                                     \
+    struct TranslationBlock *last_tb;                                          \
+    struct brov_proc_tail *tail;                                               \
+    uint64_t start_gen;                                                        \
+    uint64_t run_gen;                                                          \
+    uint64_t stop_gen;                                                         \
+    uint64_t atomic_steps[BROV_ATOMIC_REASONS];                                \
+    size_t emu_count;                                                          \
+    size_t emu_counter;                                                        \
+    int invalid_error;                                                         \
+    int nested_level;                                                          \
+    int size_recur_mem;                                                        \
+    uint32_t id;                                                               \
+    bool emulation_done;                                                       \
+    bool stop_request;                                                         \
+    bool quit_request;                                                         \
+    bool skip_sync_pc_on_exit;
+
+/* The processor whose run the calling thread is inside. A thread outside every run gets processor 0. An engine
+ * with one processor reads no thread-local, because per instruction and per access helpers ask on the hook path. */
+typedef struct brov_running_t {
+    struct uc_struct *uc;
+    struct CPUState *cpu;
+} brov_running_t;
+
+#ifdef _MSC_VER
+extern __declspec(thread) brov_running_t brov_running;
+#else
+extern __thread brov_running_t brov_running;
+#endif
+
+#define brov_cpu(u) ((u)->brov_cpu_count <= 1 || brov_running.uc != (u) ? (u)->cpu : brov_running.cpu)
+#define BROV_RUN(u) (&brov_cpu(u)->brov_run)
 
 /* See brovan_notdirty.inc.h. */
 typedef struct brov_alias_range {
@@ -358,17 +417,15 @@ enum {
     brov_tsc_t brov_tsc;                                                       \
     brov_flagset brov_flagsets[BROV_JMP_FLAGSETS];                             \
     unsigned brov_flagset_n;                                                   \
-    brov_jmp_entry *brov_jmp;                                                  \
-    brov_lookup_state brov_lookup;                                             \
-    unsigned brov_jmp_flush;                                                   \
     unsigned char brov_jmp_off;                                                \
-    unsigned char brov_jmp_dirty;                                              \
     brov_alias_range *brov_aliases;                                            \
     uint32_t brov_alias_count;                                                 \
     uint32_t brov_alias_cap;                                                   \
     bool brov_protect_batch;                                                   \
     bool brov_parallel;                                                        \
-    uint64_t brov_atomic_steps[BROV_ATOMIC_REASONS];                           \
+    struct CPUState *brov_cpus[BROV_MAX_PROCESSORS];                           \
+    uint32_t brov_cpu_count;                                                   \
+    size_t brov_cpu_bytes;                                                     \
     struct brov_ops brov;
 
 #define BROV_PIN_MAX 32
@@ -479,8 +536,14 @@ uintptr_t brov_image_base(void);
 bool brov_image_range(uint64_t *lo, uint64_t *hi);
 void brov_jmp_clear_pc(struct uc_struct *uc, uint64_t pc);
 void brov_jmp_clear_page(struct uc_struct *uc, uint64_t page_addr);
-void brov_jmp_clear_all(struct uc_struct *uc);
-brov_jmp_entry *brov_jmp_ensure(struct uc_struct *uc);
+void brov_jmp_clear_cpu(struct CPUState *cpu);
+bool brov_jmp_enabled(struct uc_struct *uc);
+void *brov_cpu_alloc(struct uc_struct *uc, size_t size);
+void brov_cpu_free(struct uc_struct *uc, void *cpu);
+void brov_cpu_register(struct uc_struct *uc, struct CPUState *cpu);
+void brov_processors_release(struct uc_struct *uc);
+void brov_run_begin(struct CPUState *cpu);
+void brov_stop_cpu(struct CPUState *cpu);
 unsigned brov_flagkey(struct uc_struct *uc, uint32_t flags, uint32_t cf_mask);
 uint64_t brov_hash_bytes(const void *data, size_t len, uint64_t seed);
 bool brov_cache_requested(void);

@@ -3,7 +3,7 @@
  * Parallel blocks. While uc->brov_parallel is set, curr_cflags() gives CF_PARALLEL, so a lock op uses a host
  * atomic and a guest access gets the barriers the guest memory order asks for. A lock op that the host cannot do
  * atomically raises EXCP_ATOMIC, and the next block is that one instruction without CF_PARALLEL (the exclusive
- * step).
+ * step). With more than one processor such a block runs only inside an exclusive section.
  */
 #ifndef BROVAN_PARALLEL_H
 #define BROVAN_PARALLEL_H
@@ -11,7 +11,7 @@
 /* Every site that raises EXCP_ATOMIC counts its reason here. */
 static inline void brov_atomic_count(CPUState *cpu, unsigned reason)
 {
-    cpu->uc->brov_atomic_steps[reason]++;
+    cpu->brov_run.atomic_steps[reason]++;
 }
 
 static inline void brov_atomic_step_take(CPUState *cpu, int ret)

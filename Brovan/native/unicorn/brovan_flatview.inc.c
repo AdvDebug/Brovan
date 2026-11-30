@@ -183,9 +183,7 @@ static bool brov_flatview_add(MemoryRegion *mr)
 
     /* memory_region_add_subregion is public API, so do not rely on the caller: the
      * commit listener skipped here is what normally flushes the TLB. */
-    if (uc->cpu) {
-        tlb_flush(uc->cpu);
-    }
+    brov_tlb_flush_all(uc);
 
     uc->memory_region_update_pending = false;
     return true;
@@ -242,7 +240,7 @@ static bool brov_set_readonly_in_place(MemoryRegion *mr, bool readonly)
     section->readonly = readonly;
 
     if (!uc->brov_protect_batch) {
-        tlb_flush(uc->cpu);
+        brov_tlb_flush_all(uc);
     }
     return true;
 }

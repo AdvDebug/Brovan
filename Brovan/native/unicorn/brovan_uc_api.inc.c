@@ -420,9 +420,6 @@ void brov_release_uc(struct uc_struct *uc)
     uc->brov_aliases = NULL;
     uc->brov_alias_count = 0;
     uc->brov_alias_cap = 0;
-
-    /* The table is arena memory, not heap. */
-    uc->brov_jmp = NULL;
 }
 
 void brov_free_uc(void *p)
@@ -522,15 +519,296 @@ uc_err brov_set_parallel(uc_engine *uc, bool on)
 UNICORN_EXPORT
 uc_err brov_parallel_stats(uc_engine *uc, uint64_t *counts, uint32_t count)
 {
-    uint32_t i;
+    uint32_t i, p;
 
     if (!uc || !counts || count != BROV_ATOMIC_REASONS) {
         return UC_ERR_ARG;
     }
     for (i = 0; i < count; i++) {
-        counts[i] = uc->brov_atomic_steps[i];
+        counts[i] = 0;
+        for (p = 0; p < uc->brov_cpu_count; p++) {
+            counts[i] += uc->brov_cpus[p]->brov_run.atomic_steps[i];
+        }
     }
     return UC_ERR_OK;
+}
+
+#ifdef _MSC_VER
+__declspec(thread) brov_running_t brov_running;
+#else
+__thread brov_running_t brov_running;
+#endif
+
+QEMU_BUILD_BUG_ON(BROV_MAX_NESTED != UC_MAX_NESTED_LEVEL);
+
+/* Demand-zero memory, so the jump table in the tail becomes resident only as it fills. Every processor of one
+ * engine has the same object size. */
+void *brov_cpu_alloc(struct uc_struct *uc, size_t size)
+{
+    size_t bytes = BROV_TAIL_OFFSET(size) + sizeof(brov_proc_tail);
+    void *p = NULL;
+
+    if (!brov_os_reserve(NULL, bytes, &p)) {
+        return NULL;
+    }
+    if (!brov_os_commit_rw(p, bytes)) {
+        brov_os_release(p, bytes);
+        return NULL;
+    }
+    uc->brov_cpu_bytes = bytes;
+    return p;
+}
+
+void brov_cpu_free(struct uc_struct *uc, void *cpu)
+{
+    if (cpu) {
+        brov_os_release(cpu, uc->brov_cpu_bytes);
+    }
+}
+
+/* The CPU constructor calls this once its object is cleared. The first CPU is processor 0, and uc->cpu. */
+void brov_cpu_register(struct uc_struct *uc, CPUState *cpu)
+{
+    brov_proc_tail *tail = (brov_proc_tail *)((uint8_t *)cpu + uc->brov_cpu_bytes - sizeof(brov_proc_tail));
+
+    if (uc->cpu == NULL) {
+        uc->cpu = cpu;
+        if (brov_switch_set(BROV_SWITCH_NO_JMP_FAST)) {
+            uc->brov_jmp_off = 1;
+        }
+    }
+    tail->lookup.flags = BROV_LOOKUP_NO_FLAGS;
+    tail->lookup.key = 0;
+    tail->lookup.table = tail->jmp;
+    cpu->brov_run.tail = tail;
+    cpu->brov_run.id = uc->brov_cpu_count;
+    uc->brov_cpus[uc->brov_cpu_count++] = cpu;
+}
+
+/* uc_close releases processor 0 itself. */
+void brov_processors_release(struct uc_struct *uc)
+{
+    while (uc->brov_cpu_count > 1) {
+        CPUState *cpu = uc->brov_cpus[--uc->brov_cpu_count];
+
+        uc->brov_cpus[uc->brov_cpu_count] = NULL;
+        uc->brov.release_cpu(cpu);
+        brov_cpu_free(uc, cpu);
+    }
+}
+
+void brov_stop_cpu(CPUState *cpu)
+{
+    cpu->brov_run.stop_request = true;
+    if (!cpu->brov_run.emulation_done) {
+        cpu_exit(cpu);
+    }
+}
+
+/* Runs after the run's start has cleared the exit flags, so a stopper that sees this generation cannot have its
+ * exit cleared. */
+void brov_run_begin(CPUState *cpu)
+{
+    uint64_t gen = cpu->brov_run.start_gen;
+    uint64_t stop;
+
+    if (gen == 0) {
+        return;
+    }
+    atomic_set(&cpu->brov_run.run_gen, gen);
+    smp_mb();
+    stop = atomic_read(&cpu->brov_run.stop_gen);
+    if (stop != 0 && stop <= gen) {
+        brov_stop_cpu(cpu);
+    }
+}
+
+static CPUState *brov_processor(uc_engine *uc, uint32_t id)
+{
+    return id < uc->brov_cpu_count ? uc->brov_cpus[id] : NULL;
+}
+
+UNICORN_EXPORT
+uc_err brov_processor_create(uc_engine *uc, uint32_t limit, uint32_t *id)
+{
+    CPUState *cpu;
+
+    if (!uc || !id) {
+        return UC_ERR_ARG;
+    }
+    UC_INIT(uc);
+    restore_jit_state(uc);
+    if (!uc->brov_parallel || uc->arch != UC_ARCH_X86 || !uc->brov.create_cpu || !brov_budget_mode_wanted(uc) ||
+        uc->brov_cpu_count >= limit || uc->brov_cpu_count >= BROV_MAX_PROCESSORS) {
+        return UC_ERR_RESOURCE;
+    }
+    cpu = uc->brov.create_cpu(uc);
+    if (!cpu) {
+        return UC_ERR_NOMEM;
+    }
+    *id = cpu->brov_run.id;
+    return UC_ERR_OK;
+}
+
+/* On the processor's own thread, outside its run or from a hook of it. */
+UNICORN_EXPORT
+uc_err brov_processor_flush(uc_engine *uc, uint32_t id)
+{
+    CPUState *cpu;
+
+    if (!uc) {
+        return UC_ERR_ARG;
+    }
+    UC_INIT(uc);
+    restore_jit_state(uc);
+    cpu = brov_processor(uc, id);
+    if (!cpu) {
+        return UC_ERR_ARG;
+    }
+    uc->brov.flush_cpu(cpu);
+    return UC_ERR_OK;
+}
+
+/* Any thread. Ends the run with this generation, or the first later one. */
+UNICORN_EXPORT
+uc_err brov_processor_stop(uc_engine *uc, uint32_t id, uint64_t generation)
+{
+    CPUState *cpu;
+    uint64_t run;
+
+    if (!uc || generation == 0) {
+        return UC_ERR_ARG;
+    }
+    cpu = brov_processor(uc, id);
+    if (!cpu) {
+        return UC_ERR_ARG;
+    }
+    atomic_set(&cpu->brov_run.stop_gen, generation);
+    smp_mb();
+    run = atomic_read(&cpu->brov_run.run_gen);
+    if (run != 0 && generation <= run) {
+        brov_stop_cpu(cpu);
+    }
+    return UC_ERR_OK;
+}
+
+/* The timer thread of a timeout stops processor 0, so only processor 0 runs with one. */
+UNICORN_EXPORT
+uc_err brov_emu_start(uc_engine *uc, uint32_t id, uint64_t generation, uint64_t begin, uint64_t until,
+                      uint64_t timeout, size_t count)
+{
+    brov_running_t saved;
+    CPUState *cpu;
+    uint64_t stop;
+    uc_err err;
+
+    if (!uc) {
+        return UC_ERR_ARG;
+    }
+    UC_INIT(uc);
+    restore_jit_state(uc);
+    cpu = brov_processor(uc, id);
+    if (!cpu || (id != 0 && timeout != 0)) {
+        return UC_ERR_ARG;
+    }
+
+    saved = brov_running;
+    brov_running.uc = uc;
+    brov_running.cpu = cpu;
+    cpu->brov_run.start_gen = generation;
+    err = uc_emu_start(uc, begin, until, timeout, count);
+    cpu->brov_run.start_gen = 0;
+    atomic_set(&cpu->brov_run.run_gen, 0);
+    stop = atomic_read(&cpu->brov_run.stop_gen);
+    if (stop != 0 && stop <= generation) {
+        atomic_cmpxchg(&cpu->brov_run.stop_gen, stop, 0);
+    }
+    brov_running = saved;
+    return err;
+}
+
+UNICORN_EXPORT
+uc_err brov_reg_read(uc_engine *uc, uint32_t id, int regid, void *value)
+{
+    CPUState *cpu;
+    size_t size = (size_t)-1;
+    uc_err err;
+
+    UC_INIT(uc);
+    cpu = brov_processor(uc, id);
+    err = cpu ? uc->reg_read(cpu->env_ptr, uc->mode, regid, value, &size) : UC_ERR_ARG;
+    restore_jit_state(uc);
+    return err;
+}
+
+/* A pc write ends the block, as uc_reg_write() does. */
+UNICORN_EXPORT
+uc_err brov_reg_write(uc_engine *uc, uint32_t id, int regid, const void *value)
+{
+    CPUState *cpu;
+    size_t size = (size_t)-1;
+    int setpc = 0;
+    uc_err err;
+
+    UC_INIT(uc);
+    cpu = brov_processor(uc, id);
+    err = cpu ? uc->reg_write(cpu->env_ptr, uc->mode, regid, value, &size, &setpc) : UC_ERR_ARG;
+    if (err == UC_ERR_OK && setpc) {
+        cpu->brov_run.quit_request = true;
+        cpu->brov_run.skip_sync_pc_on_exit = true;
+        if (!cpu->brov_run.emulation_done) {
+            cpu_exit(cpu);
+        }
+    }
+    restore_jit_state(uc);
+    return err;
+}
+
+UNICORN_EXPORT
+uc_err brov_reg_read_batch(uc_engine *uc, uint32_t id, int const *regs, void **vals, int count)
+{
+    CPUState *cpu;
+    uc_err err = UC_ERR_OK;
+    int i;
+
+    UC_INIT(uc);
+    cpu = brov_processor(uc, id);
+    if (!cpu) {
+        err = UC_ERR_ARG;
+    }
+    for (i = 0; err == UC_ERR_OK && i < count; i++) {
+        size_t size = (size_t)-1;
+        err = uc->reg_read(cpu->env_ptr, uc->mode, regs[i], vals[i], &size);
+    }
+    restore_jit_state(uc);
+    return err;
+}
+
+UNICORN_EXPORT
+uc_err brov_reg_write_batch(uc_engine *uc, uint32_t id, int const *regs, void *const *vals, int count)
+{
+    CPUState *cpu;
+    uc_err err = UC_ERR_OK;
+    int setpc = 0;
+    int i;
+
+    UC_INIT(uc);
+    cpu = brov_processor(uc, id);
+    if (!cpu) {
+        err = UC_ERR_ARG;
+    }
+    for (i = 0; err == UC_ERR_OK && i < count; i++) {
+        size_t size = (size_t)-1;
+        err = uc->reg_write(cpu->env_ptr, uc->mode, regs[i], vals[i], &size, &setpc);
+    }
+    if (err == UC_ERR_OK && setpc) {
+        cpu->brov_run.quit_request = true;
+        if (!cpu->brov_run.emulation_done) {
+            cpu_exit(cpu);
+        }
+    }
+    restore_jit_state(uc);
+    return err;
 }
 
 static bool brov_alias_push(uc_engine *uc, uint64_t guest, uint64_t size, uintptr_t host)
@@ -674,8 +952,7 @@ void brov_arm_budget(struct uc_struct *uc, size_t count)
         uc->tb_flush(uc);
     }
 
-    uc->brov.set_budget(uc, count > 0 && count < (size_t)INT32_MAX ? (int32_t)count
-                                                                  : INT32_MAX);
+    uc->brov.set_budget(brov_cpu(uc), count > 0 && count < (size_t)INT32_MAX ? (int32_t)count : INT32_MAX);
 }
 
 UNICORN_EXPORT
@@ -857,8 +1134,9 @@ uc_err brov_cc_free(void *blob)
 }
 
 UNICORN_EXPORT
-uc_err brov_reg_ptr(uc_engine *uc, int regid, void **ptr, size_t *size, uint32_t *flags)
+uc_err brov_reg_ptr(uc_engine *uc, uint32_t id, int regid, void **ptr, size_t *size, uint32_t *flags)
 {
+    CPUState *cpu;
     uc_err err;
 
     if (!uc || !ptr || !size || !flags) {
@@ -866,7 +1144,9 @@ uc_err brov_reg_ptr(uc_engine *uc, int regid, void **ptr, size_t *size, uint32_t
     }
 
     UC_INIT(uc);
-    err = uc->brov.reg_ptr ? (uc_err)uc->brov.reg_ptr(uc, regid, ptr, size, flags) : UC_ERR_RESOURCE;
+    cpu = brov_processor(uc, id);
+    err = !cpu ? UC_ERR_ARG
+               : uc->brov.reg_ptr ? (uc_err)uc->brov.reg_ptr(cpu, regid, ptr, size, flags) : UC_ERR_RESOURCE;
     restore_jit_state(uc);
     return err;
 }
@@ -874,39 +1154,26 @@ uc_err brov_reg_ptr(uc_engine *uc, int regid, void **ptr, size_t *size, uint32_t
 /* The field never moves, because CPUState is allocated once. A host register can hold the budget while
  * translated code runs, so a write counts only from a callback of the running slice or between slices. */
 UNICORN_EXPORT
-uc_err brov_budget_ptr(uc_engine *uc, int32_t **ptr)
+uc_err brov_budget_ptr(uc_engine *uc, uint32_t id, int32_t **ptr)
 {
+    CPUState *cpu;
+
     if (!uc || !ptr || !uc->brov.budget_ptr) {
         return UC_ERR_ARG;
     }
     UC_INIT(uc);
-    *ptr = uc->brov.budget_ptr(uc);
     restore_jit_state(uc);
+    cpu = brov_processor(uc, id);
+    if (!cpu) {
+        return UC_ERR_ARG;
+    }
+    *ptr = uc->brov.budget_ptr(cpu);
     return UC_ERR_OK;
 }
 
-/* The table address is baked into blocks that probe it, so it is allocated
- * once and never moved. */
-brov_jmp_entry *brov_jmp_ensure(struct uc_struct *uc)
+bool brov_jmp_enabled(struct uc_struct *uc)
 {
-    if (!uc) {
-        return NULL;
-    }
-    if (uc->brov_jmp) {
-        return uc->brov_jmp;
-    }
-    if (brov_switch_set(BROV_SWITCH_NO_JMP_FAST) || uc->brov_jmp_off) {
-        uc->brov_jmp_off = 1;
-        return NULL;
-    }
-    uc->brov_jmp = (brov_jmp_entry *)brov_arena_alloc(BROV_JMP_SIZE * sizeof(brov_jmp_entry));
-    if (!uc->brov_jmp) {
-        uc->brov_jmp_off = 1;
-    }
-    uc->brov_lookup.flags = BROV_LOOKUP_NO_FLAGS;
-    uc->brov_lookup.key = 0;
-    uc->brov_lookup.table = uc->brov_jmp;
-    return uc->brov_jmp;
+    return uc && !uc->brov_jmp_off;
 }
 
 /* Ids start at 1, so a cleared entry never matches a real pc. */
@@ -929,32 +1196,40 @@ unsigned brov_flagkey(struct uc_struct *uc, uint32_t flags, uint32_t cf_mask)
     return uc->brov_flagset_n;
 }
 
-/* Unconditional and by index. tb_phys_invalidate clears its jump cache slot
- * only when the slot still holds the block, but this table can hold it when
- * the jump cache no longer does. */
+/* Unconditional and by index, in every processor's table. tb_phys_invalidate clears its jump cache slot only when
+ * the slot still holds the block, but this table can hold it when the jump cache no longer does. */
 void brov_jmp_clear_pc(struct uc_struct *uc, uint64_t pc)
 {
-    if (uc && uc->brov_jmp) {
-        unsigned slot = brov_jmp_slot(pc);
+    unsigned slot = brov_jmp_slot(pc);
+    uint32_t i;
 
-        uc->brov_jmp[slot].key = 0;
-        uc->brov_jmp[slot].tc_ptr = NULL;
+    for (i = 0; i < uc->brov_cpu_count; i++) {
+        brov_proc_tail *tail = uc->brov_cpus[i]->brov_run.tail;
+
+        tail->jmp[slot].key = 0;
+        tail->jmp[slot].tc_ptr = NULL;
     }
 }
 
-/* An unmap clears its pages one after another, so the first call clears the table
- * and the rest find it clean. */
+/* An unmap clears its pages one after another, so the first call clears the tables
+ * and the rest find them clean. */
 void brov_jmp_clear_page(struct uc_struct *uc, uint64_t page_addr)
 {
+    uint32_t i;
+
     (void)page_addr;
-    brov_jmp_clear_all(uc);
+    for (i = 0; i < uc->brov_cpu_count; i++) {
+        brov_jmp_clear_cpu(uc->brov_cpus[i]);
+    }
 }
 
-void brov_jmp_clear_all(struct uc_struct *uc)
+void brov_jmp_clear_cpu(CPUState *cpu)
 {
-    if (uc && uc->brov_jmp && uc->brov_jmp_dirty) {
-        memset(uc->brov_jmp, 0, BROV_JMP_SIZE * sizeof(brov_jmp_entry));
-        uc->brov_jmp_dirty = 0;
+    brov_proc_tail *tail = cpu->brov_run.tail;
+
+    if (tail && tail->jmp_dirty) {
+        memset(tail->jmp, 0, sizeof(tail->jmp));
+        tail->jmp_dirty = 0;
     }
 }
 

@@ -586,14 +586,14 @@ static void brov_window_on_fault(int sig, siginfo_t *si, void *ctx)
     brov_window_chain(sig, si, ctx);
 }
 
-/* Unicorn creates the CPU lazily, so the base is set at every uc_emu_start. A closed window stays reserved with no
- * access, and one flush stops the old sites from faulting. */
+/* Unicorn creates the CPU lazily, so the base is set at every uc_emu_start, for the processor that runs. A closed
+ * window stays reserved with no access, and one flush stops the old sites from faulting. */
 void brov_window_bind(struct uc_struct *uc)
 {
     if (!g_brov_window.base || !uc->brov.set_window_base) {
         return;
     }
-    uc->brov.set_window_base(uc, (uint64_t)(uintptr_t)g_brov_window.base);
+    uc->brov.set_window_base(brov_cpu(uc), (uint64_t)(uintptr_t)g_brov_window.base);
     if (g_brov_window.closed && !g_brov_window.flushed_after_close) {
         g_brov_window.flushed_after_close = true;
         uc->tb_flush(uc);

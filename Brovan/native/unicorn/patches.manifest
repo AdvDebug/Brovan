@@ -28,6 +28,9 @@
 #   - an exported function of a per-target file (tcg-op.c and its siblings)
 #     needs a define in qemu/x86_64.h and qemu/aarch64.h, as the others there
 #     have, or the targets clash at link time.
+#   - a rule that rewrites what an earlier rule wrote breaks the earlier rule on
+#     a second run over the same tree, which the Android build does. Change the
+#     earlier rule instead.
 
 schema|1
 validated|2.1.4
@@ -98,9 +101,9 @@ insert-after|qemu/include/exec/cpu-defs.h|IcountDecr icount_decr;|    int32_t br
 insert-after|qemu/include/exec/cpu-defs.h|int32_t brov_insn_budget;|    uint64_t brov_window_base;
 insert-after|qemu/accel/tcg/tcg-runtime.c|#include <uc_priv.h>|#include "brovan_tcg_budget.inc.h"
 insert-in-body|qemu/accel/tcg/tcg-runtime.c|void *HELPER(lookup_tb_ptr)(CPUArchState *env)|    { void *brov_p; if (brov_lookup_tb_ptr(env, &brov_p)) { return brov_p; } }
-insert-after|qemu/accel/tcg/tcg-runtime.c|void HELPER(check_exit_request)(void *p, uint32_t in_delay_slot) {|    brov_budget_expired((struct uc_struct *)p);
+insert-after|qemu/accel/tcg/tcg-runtime.c|void HELPER(check_exit_request)(void *p, uint32_t in_delay_slot) {|    brov_budget_expired(brov_cpu((struct uc_struct *)p));
 insert-after|qemu/accel/tcg/cpu-exec.c|#include "uc_priv.h"|#include "brovan_tcg_budget.inc.h"
-insert-before|qemu/accel/tcg/cpu-exec.c|insns_left = cpu_neg(cpu)->icount_decr.u32;|    brov_budget_expired(cpu->uc);
+insert-before|qemu/accel/tcg/cpu-exec.c|insns_left = cpu_neg(cpu)->icount_decr.u32;|    brov_budget_expired(cpu);
 
 # --- direct jumps link across pages while paging is off
 insert-after|qemu/accel/tcg/cpu-exec.c|#include "brovan_tcg_budget.inc.h"|#include "brovan_tb_flags.inc.h"
@@ -128,7 +131,7 @@ replace-all|uc.c|if (count > 0 && uc->count_hook == 0) {|if (count > 0 && uc->co
 
 # --- no exit poll after every guest memory access, faults leave the helper ---
 insert-in-body|qemu/accel/tcg/cputlb.c|void tlb_reset_dirty_by_vaddr(CPUState *cpu, target_ulong start1, target_ulong length)|    if (brov_tlb_reset_dirty_pages(cpu, start1, length)) { return; }
-replace-all|qemu/accel/tcg/cputlb.c|cpu_exit(uc->cpu);|brov_fault_exit(uc, retaddr);
+replace-all|qemu/accel/tcg/cputlb.c|cpu_exit(uc->cpu);|brov_fault_exit(env_cpu(env), retaddr);
 insert-in-body|qemu/tcg/tcg-op.c|void check_exit_request(TCGContext *tcg_ctx)|    if (brov_access_exit_check_elided(tcg_ctx->uc)) { return; }
 
 # --- a read of a region without UC_PROT_READ always reaches the perms check --
@@ -344,7 +347,7 @@ insert-before|qemu/target/i386/translate.c|static inline void gen_sto_env_A0(Dis
 insert-in-body|qemu/target/i386/translate.c|static inline void gen_sto_env_A0(DisasContext *s, int offset)|    if (brov_gen_sto(s, offset)) { return; }
 
 insert-before|qemu/include/hw/core/cpu.h|static inline void cpu_tb_jmp_cache_clear(CPUState *cpu)|#include "brovan_uc.h"
-insert-in-body|qemu/include/hw/core/cpu.h|static inline void cpu_tb_jmp_cache_clear(CPUState *cpu)|    brov_jmp_clear_all(cpu->uc);
+insert-in-body|qemu/include/hw/core/cpu.h|static inline void cpu_tb_jmp_cache_clear(CPUState *cpu)|    brov_jmp_clear_cpu(cpu);
 insert-after|qemu/accel/tcg/translate-all.c|h = tb_jmp_cache_hash_func(uc, tb->pc);|    brov_jmp_clear_pc(uc, (uint64_t)tb->pc); /* brov: the jump cache may no longer hold this block */
 insert-in-body|qemu/accel/tcg/translate-all.c|static void tb_jmp_cache_clear_page(CPUState *cpu, target_ulong page_addr)|    brov_jmp_clear_page(cpu->uc, (uint64_t)page_addr);
 insert-before|qemu/target/i386/translate.c|static void gen_eob(DisasContext *s);|#include "brovan_tcg_lookup.inc.h"
@@ -478,7 +481,7 @@ replace-all|qemu/accel/tcg/translate-all.c|curr_cflags()|curr_cflags(cpu->uc)
 # The exclusive step. EXCP_ATOMIC makes the next block one instruction without CF_PARALLEL, inside the same run, and
 # a run that ends drops a step it did not take.
 insert-after|qemu/softmmu/cpus.c|r = cpu_exec(uc, cpu);|            brov_atomic_step_take(cpu, r);
-insert-before|qemu/softmmu/cpus.c|uc->exit_request = 0;|    brov_atomic_step_drop(uc->cpu);
+insert-before|qemu/softmmu/cpus.c|uc->exit_request = 0;|    brov_atomic_step_drop(brov_cpu(uc));
 
 # The atomic path takes the step where the load and store helpers would do more than access the host page: an
 # unaligned access, an unmapped, read-only or no-access page, and an address with a memory hook, whose write entry can
@@ -492,7 +495,8 @@ replace-all|qemu/target/i386/mem_helper.c|        cpu_loop_exit_atomic(env_cpu(e
 
 # Host atomics. xchg goes through the atomic primitive for every size. The 64-bit configure probe uses the generic
 # builtins, which clang has too, so every clang build gets CONFIG_ATOMIC64, and MSVC defines it. The MSVC primitives
-# work at the operand's width (brovan_msvc_atomic.inc.h), so their callers have no 32-bit casts.
+# work at the operand's width (brovan_atomic.inc.h), so their callers have no 32-bit casts. The same header gives
+# every compiler real barriers.
 replace-all|qemu/accel/tcg/atomic_template.h|    *haddr = val;|    ret = atomic_xchg__nocheck(haddr, val);
 replace-all|qemu/accel/tcg/atomic_template.h|    *haddr = BSWAP(val);|    ret = atomic_xchg__nocheck(haddr, BSWAP(val));
 replace-all|qemu/configure|  y = __atomic_load_8(&x, 0);|  y = __atomic_load_n(&x, __ATOMIC_RELAXED);
@@ -501,8 +505,8 @@ replace-all|qemu/configure|  __atomic_compare_exchange_8(&x, &y, x, 0, 0, 0);|  
 replace-all|qemu/configure|  __atomic_exchange_8(&x, y, 0);|  __atomic_exchange_n(&x, y, __ATOMIC_RELAXED);
 replace-all|qemu/configure|  __atomic_fetch_add_8(&x, y, 0);|  __atomic_fetch_add(&x, y, __ATOMIC_RELAXED);
 insert-after|msvc/config-host.h|// #define CONFIG_ATOMIC64 1|#define CONFIG_ATOMIC64 1
-copy|brovan_msvc_atomic.inc.h|include/brovan_msvc_atomic.inc.h
-insert-before|qemu/include/qemu/atomic.h|#else // GCC/clang|#include "brovan_msvc_atomic.inc.h"
+copy|brovan_atomic.inc.h|include/brovan_atomic.inc.h
+insert-before|qemu/include/qemu/atomic.h|#endif /* QEMU_ATOMIC_H */|#include "brovan_atomic.inc.h"
 replace-all|qemu/accel/tcg/atomic_template.h|((long *)haddr,|(haddr,
 replace-all|qemu/accel/tcg/cpu-exec.c|atomic_cmpxchg((long *)&tb->jmp_dest[n],|atomic_cmpxchg(&tb->jmp_dest[n],
 replace-all|qemu/accel/tcg/translate-all.c|atomic_and((long *)&tb->jmp_dest[n],|atomic_and(&tb->jmp_dest[n],
@@ -517,3 +521,128 @@ insert-after|qemu/aarch64.h|#define tcg_gen_mb tcg_gen_mb_aarch64|#define tcg_ge
 
 # The lock neg loop ends with the old value in t0. gen_op_update_neg_cc needs the negated value, as the unlocked form gives.
 insert-after|qemu/target/i386/translate.c|tcg_gen_brcond_tl(tcg_ctx, TCG_COND_NE, t0, t2, label1);|                tcg_gen_neg_tl(tcg_ctx, t0, t0);
+
+# Processors (brovan_processor.inc.h). Each CPU object comes from demand-zero memory with a tail that holds its
+# jump table and lookup memo. Its constructor registers it in uc->brov_cpus, and only the first one sets uc->cpu and
+# does the engine-wide setup. The run state that Unicorn keeps on uc lives in each CPUState (brov_run). A site with
+# env or a CPU at hand uses that processor. A site with only uc uses the processor whose run the thread is inside
+# (brov_cpu, BROV_RUN). The fields on uc shrink to a char under another name, so a site left behind does not compile.
+copy|brovan_processor.inc.h|include/brovan_processor.inc.h
+insert-after|qemu/include/exec/exec-all.h|#include "brovan_parallel.inc.h"|#include "brovan_processor.inc.h"
+insert-before|qemu/include/hw/core/cpu.h|struct CPUState {|#include "brovan_uc.h" /* brov: CPUState holds the run state */
+insert-before|qemu/include/hw/core/cpu.h|struct uc_struct* uc;|    struct { BROVAN_RUN_FIELDS } brov_run;
+replace-all|include/uc_priv.h|size_t emu_count;|char brov_moved_emu_count;
+replace-all|include/uc_priv.h|size_t emu_counter;|char brov_moved_emu_counter;
+replace-all|include/uc_priv.h|int size_recur_mem;|char brov_moved_size_recur_mem;
+replace-all|include/uc_priv.h|bool stop_request;|char brov_moved_stop_request;
+replace-all|include/uc_priv.h|bool quit_request;|char brov_moved_quit_request;
+replace-all|include/uc_priv.h|bool emulation_done;|char brov_moved_emulation_done;
+replace-all|include/uc_priv.h|uint64_t invalid_addr;|char brov_moved_invalid_addr;
+replace-all|include/uc_priv.h|int invalid_error;|char brov_moved_invalid_error;
+replace-all|include/uc_priv.h|uint64_t exits[UC_MAX_NESTED_LEVEL];|char brov_moved_exits;
+replace-all|include/uc_priv.h|sigjmp_buf jmp_bufs[UC_MAX_NESTED_LEVEL];|char brov_moved_jmp_bufs;
+replace-all|include/uc_priv.h|int nested_level;|char brov_moved_nested_level;
+replace-all|include/uc_priv.h|struct TranslationBlock *last_tb;|char brov_moved_last_tb;
+replace-all|include/uc_priv.h|bool skip_sync_pc_on_exit;|char brov_moved_skip_sync_pc_on_exit;
+replace-all|include/uc_priv.h|uc->exits[uc->nested_level - 1] == addr|BROV_RUN(uc)->exits[BROV_RUN(uc)->nested_level - 1] == addr
+replace-all|include/uc_priv.h|    if (uc->emulation_done) {|    if (BROV_RUN(uc)->emulation_done) {
+replace-all|include/uc_priv.h|        cpu_exit(uc->cpu);|        cpu_exit(brov_cpu(uc));
+replace-all|include/uc_priv.h|    uc->stop_request = 0;|    BROV_RUN(uc)->stop_request = 0;
+replace-all|include/uc_priv.h|    uc->cpu->exit_request = 0;|    brov_cpu(uc)->exit_request = 0;
+replace-all|include/uc_priv.h|    uc->cpu->tcg_exit_req = 0;|    brov_cpu(uc)->tcg_exit_req = 0;
+replace-all|include/uc_priv.h|    uc->cpu->icount_decr_ptr->u16.high = 0;|    brov_cpu(uc)->icount_decr_ptr->u16.high = 0;
+replace-all|qemu/target/i386/cpu.c|    cpu = qemu_memalign(16, sizeof(*cpu));|    cpu = brov_cpu_alloc(uc, sizeof(*cpu));
+replace-all|qemu/target/i386/cpu.c|free(cpu);|brov_cpu_free(uc, cpu);
+replace-all|qemu/target/i386/cpu.c|    uc->cpu = (CPUState *)cpu;|    brov_cpu_register(uc, (CPUState *)cpu);
+replace-all|qemu/target/arm/cpu64.c|    cpu = qemu_memalign(16, sizeof(*cpu));|    cpu = brov_cpu_alloc(uc, sizeof(*cpu));
+replace-all|qemu/target/arm/cpu64.c|free(cpu);|brov_cpu_free(uc, cpu);
+replace-all|qemu/target/arm/cpu64.c|    uc->cpu = (CPUState *)cpu;|    brov_cpu_register(uc, (CPUState *)cpu);
+replace-all|qemu/target/arm/translate.c|dc->uc->invalid_error|BROV_RUN(dc->uc)->invalid_error
+replace-all|qemu/exec.c|    cc->tcg_initialize(cpu->uc);|    if (cpu->uc->cpu == cpu) cc->tcg_initialize(cpu->uc);
+replace-all|qemu/exec.c|uc->invalid_error|BROV_RUN(uc)->invalid_error
+replace-all|qemu/exec.c|uc->invalid_addr|BROV_RUN(uc)->invalid_addr
+replace-all|qemu/softmmu/cpus.c|    tcg_region_init(cpu->uc->tcg_ctx);|    if (cpu->uc->cpu == cpu) tcg_region_init(cpu->uc->tcg_ctx);
+replace-all|qemu/softmmu/cpus.c|    CPUState *cpu = uc->cpu;|    CPUState *cpu = brov_cpu(uc);
+replace-all|qemu/softmmu/cpus.c|            uc->quit_request = false;|            cpu->brov_run.quit_request = false;
+replace-all|qemu/softmmu/cpus.c|            uc->size_recur_mem = 0;|            cpu->brov_run.size_recur_mem = 0;
+replace-all|qemu/softmmu/cpus.c|if (uc->quit_request && !uc->stop_request) {|if (cpu->brov_run.quit_request && !cpu->brov_run.stop_request) {
+replace-all|qemu/softmmu/cpus.c|                uc->stop_request = false;|                cpu->brov_run.stop_request = false;
+replace-all|qemu/softmmu/cpus.c|} else if (uc->stop_request) {|} else if (cpu->brov_run.stop_request) {
+replace-all|qemu/softmmu/cpus.c|            if (uc->invalid_error) {|            if (cpu->brov_run.invalid_error) {
+replace-all|qemu/softmmu/cpus.c|    uc->cpu->exit_request = 0;|    brov_cpu(uc)->exit_request = 0;
+replace-all|qemu/softmmu/cpus.c|    uc->cpu->icount_decr_ptr->u16.high = 0;|    brov_cpu(uc)->icount_decr_ptr->u16.high = 0;
+replace-all|qemu/softmmu/cpus.c|    uc->cpu->tcg_exit_req = 0;|    brov_cpu(uc)->tcg_exit_req = 0;
+replace-all|qemu/softmmu/cpus.c|        uc->cpu->stop = false;|        brov_cpu(uc)->stop = false;
+replace-all|qemu/softmmu/cpus.c|        uc->cpu->stopped = true;|        brov_cpu(uc)->stopped = true;
+replace-all|qemu/softmmu/cpus.c|        cpu_exit(uc->cpu);|        cpu_exit(brov_cpu(uc));
+replace-all|qemu/softmmu/cpus.c|uc->exits[uc->nested_level - 1]|cpu->brov_run.exits[cpu->brov_run.nested_level - 1]
+insert-before|qemu/softmmu/cpus.c|/* static void qemu_tcg_cpu_loop(struct uc_struct *uc) */|    brov_run_begin(cpu);
+replace-all|qemu/hw/core/cpu.c|        uc->cpu->stop = false;|        brov_cpu(uc)->stop = false;
+replace-all|qemu/hw/core/cpu.c|        uc->cpu->stopped = true;|        brov_cpu(uc)->stopped = true;
+replace-all|qemu/hw/core/cpu.c|        cpu_exit(uc->cpu);|        cpu_exit(brov_cpu(uc));
+replace-all|qemu/accel/tcg/cpu-exec.c|cpu->uc->nested_level == 1|cpu->brov_run.nested_level == 1
+replace-all|qemu/accel/tcg/cpu-exec.c|switch (env->uc->invalid_error) {|switch (cpu->brov_run.invalid_error) {
+replace-all|qemu/accel/tcg/cpu-exec.c|if (!cpu->uc->quit_request) {|if (!cpu->brov_run.quit_request) {
+replace-all|qemu/accel/tcg/cpu-exec.c|        if (uc->last_tb) {|        if (cpu->brov_run.last_tb) {
+replace-all|qemu/accel/tcg/cpu-exec.c|UC_TB_COPY(&prev_tb, uc->last_tb);|UC_TB_COPY(&prev_tb, cpu->brov_run.last_tb);
+replace-all|qemu/accel/tcg/cpu-exec.c|            uc->invalid_error = UC_ERR_INSN_INVALID;|            cpu->brov_run.invalid_error = UC_ERR_INSN_INVALID;
+replace-all|qemu/accel/tcg/cpu-exec.c|            if (uc->invalid_error == UC_ERR_OK) {|            if (cpu->brov_run.invalid_error == UC_ERR_OK) {
+replace-all|qemu/accel/tcg/cpu-exec.c|                uc->invalid_error = UC_ERR_EXCEPTION;|                cpu->brov_run.invalid_error = UC_ERR_EXCEPTION;
+replace-all|qemu/accel/tcg/cpu-exec.c|    cpu->uc->last_tb = tb;|    cpu->brov_run.last_tb = tb;
+replace-all|qemu/accel/tcg/cpu-exec.c|sigsetjmp(uc->jmp_bufs[uc->nested_level - 1], 0)|sigsetjmp(cpu->brov_run.jmp_bufs[cpu->brov_run.nested_level - 1], 0)
+replace-all|qemu/accel/tcg/cpu-exec.c|    uc->cpu->tcg_exit_req = 0;|    cpu->tcg_exit_req = 0;
+replace-all|qemu/accel/tcg/cpu-exec-common.c|cpu->uc->nested_level == 1|cpu->brov_run.nested_level == 1
+replace-all|qemu/accel/tcg/cpu-exec-common.c|siglongjmp(cpu->uc->jmp_bufs[cpu->uc->nested_level - 1], 1);|siglongjmp(cpu->brov_run.jmp_bufs[cpu->brov_run.nested_level - 1], 1);
+replace-all|qemu/accel/tcg/tcg-runtime.c|uc->cpu|brov_cpu(uc)
+replace-all|qemu/accel/tcg/tcg-runtime.c|if (uc->nested_level == 1) {|if (BROV_RUN(uc)->nested_level == 1) {
+replace-all|qemu/accel/tcg/tcg-runtime.c|uc->skip_sync_pc_on_exit|BROV_RUN(uc)->skip_sync_pc_on_exit
+insert-in-body|qemu/accel/tcg/translate-all.c|static void uc_invalidate_tb(struct uc_struct *uc, uint64_t start_addr, size_t len)|    CPUState *brov_here = brov_cpu(uc);
+replace-all|qemu/accel/tcg/translate-all.c|sigsetjmp(uc->jmp_bufs[uc->nested_level - 1], 0)|sigsetjmp(brov_here->brov_run.jmp_bufs[brov_here->brov_run.nested_level - 1], 0)
+replace-all|qemu/accel/tcg/translate-all.c|uc->nested_level|brov_here->brov_run.nested_level
+replace-all|qemu/accel/tcg/translate-all.c|get_page_addr_code(uc->cpu->env_ptr, start_addr)|get_page_addr_code(brov_here->env_ptr, start_addr)
+replace-all|qemu/accel/tcg/translate-all.c|    CPUState *cpu = uc->cpu;|    CPUState *cpu = brov_cpu(uc);
+insert-after|qemu/accel/tcg/translate-all.c|brov_jmp_clear_pc(uc, (uint64_t)tb->pc); /* brov: the jump cache may no longer hold this block */|    brov_tb_jmp_cache_drop_all(uc, h, tb);
+replace-all|qemu/accel/tcg/translate-all.c|        tlb_reset_dirty_by_vaddr(cpu, pc & TARGET_PAGE_MASK,|        brov_tlb_reset_dirty_all(cpu->uc, pc & TARGET_PAGE_MASK,
+replace-all|qemu/accel/tcg/translate-all.c|    cpu_tb_jmp_cache_clear(cpu);|    brov_tb_jmp_cache_clear_all(cpu->uc);
+replace-all|qemu/accel/tcg/translate-all.c|    tlb_flush(uc->cpu);|    brov_tlb_flush_all(uc);
+replace-all|qemu/accel/tcg/cputlb.c|uc->invalid_error|env_cpu(env)->brov_run.invalid_error
+replace-all|qemu/accel/tcg/cputlb.c|uc->invalid_addr|env_cpu(env)->brov_run.invalid_addr
+replace-all|qemu/accel/tcg/cputlb.c|uc->nested_level|env_cpu(env)->brov_run.nested_level
+replace-all|qemu/accel/tcg/cputlb.c|uc->size_recur_mem|env_cpu(env)->brov_run.size_recur_mem
+replace-all|qemu/accel/tcg/cputlb.c|uc->skip_sync_pc_on_exit|env_cpu(env)->brov_run.skip_sync_pc_on_exit
+replace-all|qemu/accel/tcg/cputlb.c|uc->stop_request|env_cpu(env)->brov_run.stop_request
+replace-all|qemu/accel/tcg/cputlb.c|uc->cpu->stopped|env_cpu(env)->stopped
+replace-all|qemu/accel/tcg/cputlb.c|cpu_restore_state(uc->cpu, retaddr, false);|cpu_restore_state(env_cpu(env), retaddr, false);
+replace-all|qemu/accel/tcg/cputlb.c|cpu_loop_exit_restore(uc->cpu, retaddr);|cpu_loop_exit_restore(env_cpu(env), retaddr);
+replace-all|qemu/target/i386/misc_helper.c|env->uc->stop_request|env_cpu(env)->brov_run.stop_request
+replace-all|qemu/target/i386/misc_helper.c|uc->skip_sync_pc_on_exit|env_cpu(env)->brov_run.skip_sync_pc_on_exit
+replace-all|qemu/target/i386/seg_helper.c|env->uc->stop_request|env_cpu(env)->brov_run.stop_request
+replace-all|qemu/target/i386/seg_helper.c|uc->skip_sync_pc_on_exit|env_cpu(env)->brov_run.skip_sync_pc_on_exit
+replace-all|qemu/softmmu/ioport.c|uc->skip_sync_pc_on_exit|BROV_RUN(uc)->skip_sync_pc_on_exit
+replace-all|qemu/softmmu/ioport.c|cpu_restore_state(uc->cpu, retaddr, false);|cpu_restore_state(brov_cpu(uc), retaddr, false);
+replace-all|qemu/softmmu/unicorn_vtlb.c|cs->uc->invalid_error|cs->brov_run.invalid_error
+replace-all|qemu/softmmu/unicorn_vtlb.c|cs->uc->invalid_addr|cs->brov_run.invalid_addr
+replace-all|qemu/softmmu/unicorn_vtlb.c|cpu_exit(cs->uc->cpu);|cpu_exit(cs);
+replace-all|qemu/unicorn_common.h|uc->cpu->env_ptr|brov_cpu(uc)->env_ptr
+replace-all|qemu/unicorn_common.h|            uc->cpu->cc->tlb_fill = unicorn_fill_tlb;|            for (uint32_t brov_i = 0; brov_i < uc->brov_cpu_count; brov_i++) uc->brov_cpus[brov_i]->cc->tlb_fill = unicorn_fill_tlb;
+replace-all|qemu/unicorn_common.h|            uc->cpu->cc->tlb_fill = uc->cpu->cc->tlb_fill_cpu;|            for (uint32_t brov_i = 0; brov_i < uc->brov_cpu_count; brov_i++) uc->brov_cpus[brov_i]->cc->tlb_fill = uc->brov_cpus[brov_i]->cc->tlb_fill_cpu;
+replace-all|qemu/target/i386/unicorn.c|X86_CPU(uc->cpu)|X86_CPU(brov_cpu(uc))
+replace-all|qemu/target/i386/unicorn.c|((CPUX86State *)uc->cpu->env_ptr)|((CPUX86State *)brov_cpu(uc)->env_ptr)
+replace-all|qemu/target/i386/unicorn.c|    CPUArchState *env = uc->cpu->env_ptr;|    CPUArchState *env = brov_cpu(uc)->env_ptr;
+replace-all|qemu/softmmu/memory.c|tlb_flush(uc->cpu);|brov_tlb_flush_all(uc);
+replace-all|qemu/softmmu/memory.c|tlb_flush_page(uc->cpu, addr);|brov_tlb_flush_page_all(uc, addr);
+replace-all|uc.c|uc->cpu->env_ptr|brov_cpu(uc)->env_ptr
+replace-all|uc.c|uc->quit_request|BROV_RUN(uc)->quit_request
+replace-all|uc.c|uc->skip_sync_pc_on_exit|BROV_RUN(uc)->skip_sync_pc_on_exit
+replace-all|uc.c|uc->emu_counter > uc->emu_count)|BROV_RUN(uc)->emu_counter > BROV_RUN(uc)->emu_count)
+replace-all|uc.c|    uc->emu_counter++;|    BROV_RUN(uc)->emu_counter++;
+replace-all|uc.c|    uc->emu_counter = 0;|    BROV_RUN(uc)->emu_counter = 0;
+replace-all|uc.c|uc->emu_count = count;|BROV_RUN(uc)->emu_count = count;
+replace-all|uc.c|uc->exits[uc->nested_level - 1]|BROV_RUN(uc)->exits[BROV_RUN(uc)->nested_level - 1]
+replace-all|uc.c|uc->nested_level|BROV_RUN(uc)->nested_level
+replace-all|uc.c|uc->emulation_done|BROV_RUN(uc)->emulation_done
+replace-all|uc.c|uc->invalid_error|BROV_RUN(uc)->invalid_error
+replace-all|uc.c|uc->size_recur_mem|BROV_RUN(uc)->size_recur_mem
+replace-all|uc.c|uc->stop_request|BROV_RUN(uc)->stop_request
+replace-all|uc.c|    qemu_vfree(uc->cpu);|    brov_cpu_free(uc, uc->cpu);
+insert-before|uc.c|if (uc->release) {|    brov_processors_release(uc);

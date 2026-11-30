@@ -28,7 +28,6 @@ static void brov_gen_lookup_inline(DisasContext *s)
 {
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
     struct uc_struct *uc = s->uc;
-    brov_jmp_entry *table;
     TCGv_i64 pc, tmp, key;
     TCGv_ptr ent;
     TCGLabel *miss;
@@ -50,8 +49,7 @@ static void brov_gen_lookup_inline(DisasContext *s)
         return;
     }
 
-    table = brov_jmp_ensure(uc);
-    if (!table) {
+    if (!brov_jmp_enabled(uc)) {
         tcg_gen_lookup_and_goto_ptr(tcg_ctx);
         return;
     }
@@ -82,8 +80,9 @@ static void brov_gen_lookup_inline(DisasContext *s)
     tcg_gen_xor_i64(tcg_ctx, tmp, tmp, pc);
     tcg_gen_andi_i64(tcg_ctx, tmp, tmp, BROV_JMP_MASK);
     tcg_gen_shli_i64(tcg_ctx, tmp, tmp, BROV_JMP_ENTRY_SHIFT);
-    tcg_gen_addi_i64(tcg_ctx, tmp, tmp, (intptr_t)table);
+    tcg_gen_addi_i64(tcg_ctx, tmp, tmp, BROV_TAIL_ENV_OFF + (intptr_t)offsetof(brov_proc_tail, jmp));
     tcg_gen_trunc_i64_ptr(tcg_ctx, ent, tmp);
+    tcg_gen_add_ptr(tcg_ctx, ent, ent, tcg_ctx->cpu_env);
 
     tcg_gen_ld_i64(tcg_ctx, key, ent, offsetof(brov_jmp_entry, key));
     tcg_gen_ori_i64(tcg_ctx, tmp, pc, (uint64_t)id << BROV_JMP_ID_SHIFT);

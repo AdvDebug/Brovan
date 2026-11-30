@@ -141,11 +141,11 @@ static inline target_ulong brov_tlb_read_address(MemoryRegion *mr, target_ulong 
  * check_exit_request after an access, so exit_request alone would not stop it.
  * skip_sync_pc_on_exit is ignored here. An earlier PC write in the slice can
  * leave it set, and honouring it would keep a stale lazy eip. */
-static inline void brov_fault_exit(struct uc_struct *uc, uintptr_t retaddr)
+static inline void brov_fault_exit(CPUState *cpu, uintptr_t retaddr)
 {
-    cpu_exit(uc->cpu);
-    if (uc->nested_level > 0 && !uc->cpu->stopped) {
-        cpu_loop_exit_restore(uc->cpu, retaddr);
+    cpu_exit(cpu);
+    if (cpu->brov_run.nested_level > 0 && !cpu->stopped) {
+        cpu_loop_exit_restore(cpu, retaddr);
     }
 }
 
@@ -171,7 +171,7 @@ static inline void brov_alias_protect_code(struct uc_struct *uc, ram_addr_t ram_
         if (host - alias->host < alias->size) {
             uint64_t guest = alias->guest + (host - alias->host);
 
-            tlb_reset_dirty_by_vaddr(uc->cpu, guest, TARGET_PAGE_SIZE);
+            brov_tlb_reset_dirty_all(uc, guest, TARGET_PAGE_SIZE);
             brov_window_narrow(uc, guest, (void *)host);
         }
     }

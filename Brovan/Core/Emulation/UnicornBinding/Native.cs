@@ -50,25 +50,25 @@ namespace Brovan.Core.Emulation
         public static extern UCErrors uc_mem_read(IntPtr uc, ulong address, out ushort value, UIntPtr size);
 
         [DllImport("unicorn", CallingConvention = CallingConvention.Cdecl)]
-        public static extern UCErrors uc_reg_write(IntPtr uc, Registers Reg, ref ulong value);
+        public static extern UCErrors brov_reg_write(IntPtr uc, uint id, Registers Reg, ref ulong value);
 
         [DllImport("unicorn", CallingConvention = CallingConvention.Cdecl)]
-        public static extern UCErrors uc_reg_write(IntPtr uc, Registers Reg, byte[] value);
+        public static extern UCErrors brov_reg_write(IntPtr uc, uint id, Registers Reg, byte[] value);
 
         [DllImport("unicorn", CallingConvention = CallingConvention.Cdecl)]
-        public static extern UCErrors uc_reg_read(IntPtr uc, Registers Reg, out ulong value);
+        public static extern UCErrors brov_reg_read(IntPtr uc, uint id, Registers Reg, out ulong value);
 
         [DllImport("unicorn", CallingConvention = CallingConvention.Cdecl)]
-        public static extern UCErrors uc_reg_write(IntPtr uc, Registers Reg, ref uint value);
+        public static extern UCErrors brov_reg_write(IntPtr uc, uint id, Registers Reg, ref uint value);
 
         [DllImport("unicorn", CallingConvention = CallingConvention.Cdecl)]
-        public static extern UCErrors uc_reg_read(IntPtr uc, Registers Reg, out uint value);
+        public static extern UCErrors brov_reg_read(IntPtr uc, uint id, Registers Reg, out uint value);
 
         [DllImport("unicorn", CallingConvention = CallingConvention.Cdecl)]
-        public static extern UCErrors uc_reg_write(IntPtr uc, Registers Reg, ref byte value);
+        public static extern UCErrors brov_reg_write(IntPtr uc, uint id, Registers Reg, ref byte value);
 
         [DllImport("unicorn", CallingConvention = CallingConvention.Cdecl)]
-        public static extern UCErrors uc_reg_read(IntPtr uc, Registers Reg, out byte value);
+        public static extern UCErrors brov_reg_read(IntPtr uc, uint id, Registers Reg, out byte value);
 
         [StructLayout(LayoutKind.Sequential)]
         public struct uc_x86_mmr
@@ -79,38 +79,44 @@ namespace Brovan.Core.Emulation
             public uint flags;
         }
 
-        [DllImport("unicorn", EntryPoint = "uc_reg_write", CallingConvention = CallingConvention.Cdecl)]
-        public static extern UCErrors uc_reg_write_mmr(IntPtr uc, Registers Reg, ref uc_x86_mmr value);
+        [DllImport("unicorn", EntryPoint = "brov_reg_write", CallingConvention = CallingConvention.Cdecl)]
+        public static extern UCErrors brov_reg_write_mmr(IntPtr uc, uint id, Registers Reg, ref uc_x86_mmr value);
 
-        [DllImport("unicorn", EntryPoint = "uc_reg_write", CallingConvention = CallingConvention.Cdecl)]
-        public static extern UCErrors uc_reg_write_raw(IntPtr uc, int Reg, ref ulong value);
+        [DllImport("unicorn", EntryPoint = "brov_reg_write", CallingConvention = CallingConvention.Cdecl)]
+        public static extern UCErrors brov_reg_write_raw(IntPtr uc, uint id, int Reg, ref ulong value);
 
-        [DllImport("unicorn", EntryPoint = "uc_reg_write", CallingConvention = CallingConvention.Cdecl)]
-        public static extern UCErrors uc_reg_write_raw(IntPtr uc, int Reg, ref uint value);
+        [DllImport("unicorn", EntryPoint = "brov_reg_write", CallingConvention = CallingConvention.Cdecl)]
+        public static extern UCErrors brov_reg_write_raw(IntPtr uc, uint id, int Reg, ref uint value);
 
-        [DllImport("unicorn", EntryPoint = "uc_reg_write", CallingConvention = CallingConvention.Cdecl)]
-        public static extern UCErrors uc_reg_write_raw(IntPtr uc, int Reg, ref byte value);
+        [DllImport("unicorn", EntryPoint = "brov_reg_write", CallingConvention = CallingConvention.Cdecl)]
+        public static extern UCErrors brov_reg_write_raw(IntPtr uc, uint id, int Reg, ref byte value);
 
-        [DllImport("unicorn", EntryPoint = "uc_reg_read", CallingConvention = CallingConvention.Cdecl)]
-        public static extern UCErrors uc_reg_read_raw(IntPtr uc, int Reg, out ulong value);
+        [DllImport("unicorn", EntryPoint = "brov_reg_read", CallingConvention = CallingConvention.Cdecl)]
+        public static extern UCErrors brov_reg_read_raw(IntPtr uc, uint id, int Reg, out ulong value);
 
-        [DllImport("unicorn", EntryPoint = "uc_reg_read", CallingConvention = CallingConvention.Cdecl)]
-        public static extern UCErrors uc_reg_read_raw(IntPtr uc, int Reg, out uint value);
+        [DllImport("unicorn", EntryPoint = "brov_reg_read", CallingConvention = CallingConvention.Cdecl)]
+        public static extern UCErrors brov_reg_read_raw(IntPtr uc, uint id, int Reg, out uint value);
 
-        [DllImport("unicorn", EntryPoint = "uc_reg_read", CallingConvention = CallingConvention.Cdecl)]
-        public static extern UCErrors uc_reg_read_raw(IntPtr uc, int Reg, out byte value);
-
-        [DllImport("unicorn", CallingConvention = CallingConvention.Cdecl)]
-        public static extern unsafe UCErrors uc_reg_read_batch(IntPtr uc, int* regs, void** vals, int count);
+        [DllImport("unicorn", EntryPoint = "brov_reg_read", CallingConvention = CallingConvention.Cdecl)]
+        public static extern UCErrors brov_reg_read_raw(IntPtr uc, uint id, int Reg, out byte value);
 
         [DllImport("unicorn", CallingConvention = CallingConvention.Cdecl)]
-        public static extern unsafe UCErrors uc_reg_write_batch(IntPtr uc, int* regs, void** vals, int count);
+        public static extern unsafe UCErrors brov_reg_read_batch(IntPtr uc, uint id, int* regs, void** vals, int count);
 
         [DllImport("unicorn", CallingConvention = CallingConvention.Cdecl)]
-        public static extern UCErrors uc_emu_start(IntPtr uc, ulong begin, ulong until, UIntPtr timeout, UIntPtr count);
+        public static extern unsafe UCErrors brov_reg_write_batch(IntPtr uc, uint id, int* regs, void** vals, int count);
 
         [DllImport("unicorn", CallingConvention = CallingConvention.Cdecl)]
-        public static extern UCErrors uc_emu_stop(IntPtr uc);
+        public static extern UCErrors brov_emu_start(IntPtr uc, uint id, ulong generation, ulong begin, ulong until, ulong timeout, UIntPtr count);
+
+        [DllImport("unicorn", CallingConvention = CallingConvention.Cdecl)]
+        public static extern UCErrors brov_processor_stop(IntPtr uc, uint id, ulong generation);
+
+        [DllImport("unicorn", CallingConvention = CallingConvention.Cdecl)]
+        public static extern UCErrors brov_processor_flush(IntPtr uc, uint id);
+
+        [DllImport("unicorn", CallingConvention = CallingConvention.Cdecl)]
+        public static extern UCErrors brov_processor_create(IntPtr uc, uint limit, out uint id);
 
         [DllImport("unicorn", CallingConvention = CallingConvention.Cdecl)]
         public static extern UCErrors uc_hook_add(IntPtr uc, out IntPtr hh, Hooks type, IntPtr callback, IntPtr user_data, ulong begin, ulong end);
@@ -225,7 +231,7 @@ namespace Brovan.Core.Emulation
         public const uint BROV_REG_WRITABLE = 0x2;
 
         [DllImport("unicorn", CallingConvention = CallingConvention.Cdecl)]
-        public static extern UCErrors brov_reg_ptr(IntPtr uc, int regid, out IntPtr ptr, out UIntPtr size, out uint flags);
+        public static extern UCErrors brov_reg_ptr(IntPtr uc, uint id, int regid, out IntPtr ptr, out UIntPtr size, out uint flags);
 
         [DllImport("unicorn", CallingConvention = CallingConvention.Cdecl)]
         public static extern UCErrors brov_tsc_configure(IntPtr uc, long hostStart, long hostFrequency, long qpcFrequency, ulong tscPerQpc, long skewCounts, uint armed);
@@ -237,7 +243,7 @@ namespace Brovan.Core.Emulation
         public static extern unsafe UCErrors brov_parallel_stats(IntPtr uc, ulong* counts, uint count);
 
         [DllImport("unicorn", CallingConvention = CallingConvention.Cdecl)]
-        public static extern UCErrors brov_budget_ptr(IntPtr uc, out IntPtr ptr);
+        public static extern UCErrors brov_budget_ptr(IntPtr uc, uint id, out IntPtr ptr);
 
         [DllImport("unicorn", CallingConvention = CallingConvention.Cdecl)]
         public static extern UCErrors brov_backing_open(ulong size, uint windowMappings, uint windowSites, uint windowNarrowedPages);

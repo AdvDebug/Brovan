@@ -5,7 +5,7 @@ namespace Brovan.Core.Emulation
 {
     internal class GuestProcessor
     {
-        // Odd while the processor is in the guest. Its gate writes it, or the binding when it has no gate.
+        // Odd while the processor is in the guest. Its gate writes it.
         public long EntrySequence;
         public long TlbGeneration;
         public bool TlbFlushPending;
@@ -69,6 +69,10 @@ namespace Brovan.Core.Emulation
         private long _tlbGeneration;
         private int _holds;
 
+        // A run that calls hooks from inside, as on Unicorn, stays in the guest across them.
+        [ThreadStatic]
+        private static GuestProcessor? t_inside;
+
         public GuestEntryGate(IGuestEntryBackend backend, ProcessorPool pool)
         {
             _backend = backend;
@@ -95,6 +99,7 @@ namespace Brovan.Core.Emulation
             if (Volatile.Read(ref _holds) == 0 && processor.TlbGeneration == Volatile.Read(ref _tlbGeneration))
             {
                 _host?.EnteringGuest();
+                t_inside = processor;
                 return true;
             }
 
@@ -109,6 +114,7 @@ namespace Brovan.Core.Emulation
 
         public void LeaveGuest(GuestProcessor processor, bool releaseRunLock)
         {
+            t_inside = null;
             _host?.LeftGuest();
             Volatile.Write(ref processor.EntrySequence, processor.EntrySequence + 1);
             if (releaseRunLock)
@@ -127,23 +133,39 @@ namespace Brovan.Core.Emulation
             processor.TlbGeneration = generation;
         }
 
-        // NT flushes every processor before a protect that removes access returns.
+        // NT flushes every processor before a protect that removes access returns. A backend whose run contains its
+        // hooks flushes the caller's own processor where it changes the map.
         public void ShootDownGuestTlbs()
         {
-            Interlocked.Increment(ref _tlbGeneration);
+            long generation = Interlocked.Increment(ref _tlbGeneration);
+            GuestProcessor? own = OwnProcessor;
+            if (own != null)
+                TlbFlushed(own, generation);
             EvictProcessors();
         }
 
-        // What the caller made unreachable before the call stays unreachable for a processor that enters after it.
+        // The caller's own processor runs no guest code while the caller runs, and a hold ends before its run goes on.
+        private GuestProcessor? OwnProcessor
+        {
+            get
+            {
+                GuestProcessor? processor = t_inside;
+                return processor != null && ReferenceEquals(processor.Pool, _pool) ? processor : null;
+            }
+        }
+
+        // What the caller made unreachable before the call stays unreachable for a processor that enters after it, and
+        // for the caller's own processor when it goes on.
         public void EvictProcessors()
         {
             Interlocked.MemoryBarrier();
             GuestProcessor[] processors = _pool.Snapshot;
+            GuestProcessor? own = OwnProcessor;
             Span<long> seen = processors.Length <= 256 ? stackalloc long[processors.Length] : new long[processors.Length];
             bool kicked = false;
             for (int i = 0; i < processors.Length; i++)
             {
-                seen[i] = Volatile.Read(ref processors[i].EntrySequence);
+                seen[i] = ReferenceEquals(processors[i], own) ? 0 : Volatile.Read(ref processors[i].EntrySequence);
                 if ((seen[i] & 1) == 0)
                     continue;
 

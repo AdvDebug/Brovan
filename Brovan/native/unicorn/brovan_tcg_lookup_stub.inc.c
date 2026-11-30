@@ -39,12 +39,13 @@ static void brov_lookup_stub_emit(TCGContext *s)
     unsigned i;
 
     s->brov_lookup_stub = NULL;
-    if (brov_switch_set(BROV_SWITCH_NO_JMP_STUB) || !brov_jmp_ensure(uc)) {
+    if (brov_switch_set(BROV_SWITCH_NO_JMP_STUB) || !brov_jmp_enabled(uc)) {
         return;
     }
 
     s->brov_lookup_stub = s->code_ptr;
-    tcg_out_movi(s, TCG_TYPE_I64, TCG_REG_X4, (intptr_t)&uc->brov_lookup);
+    tcg_out_movi(s, TCG_TYPE_I64, TCG_REG_X4, BROV_TAIL_ENV_OFF + (intptr_t)offsetof(brov_proc_tail, lookup));
+    tcg_out_insn(s, 3502, ADD, TCG_TYPE_I64, TCG_REG_X4, TCG_REG_X4, TCG_AREG0);
     tcg_out_insn(s, 3314, LDP, TCG_REG_X5, TCG_REG_X6, TCG_REG_X4, 0, 1, 0);
     tcg_out_ld(s, TCG_TYPE_I64, TCG_REG_X1, TCG_AREG0, offsetof(CPUX86State, eip));
     tcg_out_ld(s, TCG_TYPE_I64, TCG_REG_X2, TCG_AREG0, offsetof(CPUX86State, segs[R_CS].base));

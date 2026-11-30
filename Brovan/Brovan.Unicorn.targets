@@ -29,7 +29,8 @@
     <UnicornPatchFile Include="$(UnicornPatchDir)brovan_tcg_lookup.inc.h" />
     <UnicornPatchFile Include="$(UnicornPatchDir)brovan_mem_hooks.inc.h" />
     <UnicornPatchFile Include="$(UnicornPatchDir)brovan_parallel.inc.h" />
-    <UnicornPatchFile Include="$(UnicornPatchDir)brovan_msvc_atomic.inc.h" />
+    <UnicornPatchFile Include="$(UnicornPatchDir)brovan_atomic.inc.h" />
+    <UnicornPatchFile Include="$(UnicornPatchDir)brovan_processor.inc.h" />
     <UnicornPatchFile Include="$(UnicornPatchDir)brovan_notdirty.inc.h" />
     <UnicornPatchFile Include="$(UnicornPatchDir)brovan_flatview.inc.c" />
     <UnicornPatchFile Include="$(UnicornPatchDir)brovan_ramblock.inc.h" />

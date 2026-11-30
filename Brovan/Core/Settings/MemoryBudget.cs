@@ -152,6 +152,9 @@ namespace Brovan.Core.Settings
         public static uint WindowSites { get; private set; }
         public static uint WindowNarrowedPages { get; private set; }
 
+        // Processors of one Unicorn engine. Each holds a CPU object, a 256 KiB jump table that fills on demand and its TLB.
+        public static int UnicornProcessors { get; private set; }
+
         // Host windows of one process. Windows has no limit, because a recreated window loses its activation state.
         public static int HostTopLevels { get; private set; }
 
@@ -223,6 +226,7 @@ namespace Brovan.Core.Settings
             WindowMappings = (uint)Pick(Off: 32768, Minimal: 32768, Medium: 24576, High: 16384, Aggressive: 16384);
             WindowSites = (uint)Pick(Off: 16384, Minimal: 16384, Medium: 8192, High: 4096, Aggressive: 4096);
             WindowNarrowedPages = (uint)Pick(Off: 65536, Minimal: 65536, Medium: 32768, High: 16384, Aggressive: 16384);
+            UnicornProcessors = (int)Pick(Off: 64, Minimal: 32, Medium: 16, High: 8, Aggressive: 4);
             HostTopLevels = GeneralHelper.IsWindows ? int.MaxValue : (int)Pick(Off: 4096, Minimal: 2048, Medium: 512, High: 256, Aggressive: 128);
             AlpcRemoteConnections = (int)Pick(Off: 1024, Minimal: 768, Medium: 512, High: 256, Aggressive: 128);
             AlpcChannelRingBytes = (int)Kilobytes(Pick(Off: 1024, Minimal: 1024, Medium: 512, High: 256, Aggressive: 256));

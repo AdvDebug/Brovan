@@ -312,7 +312,8 @@ static void brov_track_add(brov_track_set *set, size_t cap, const void *p, const
 static bool brov_build_track_set(struct uc_struct *uc, brov_track_set *set)
 {
     uint64_t anchor = (uint64_t)brov_image_base();
-    size_t cap = 64;
+    size_t cap = 64 + 2 * (size_t)uc->brov_cpu_count;
+    uint32_t p;
     int i;
 
     for (i = 0; i < UC_HOOK_MAX; i++) {
@@ -328,8 +329,10 @@ static bool brov_build_track_set(struct uc_struct *uc, brov_track_set *set)
         return false;
     }
 
-    brov_track_add(set, cap, uc->cpu, "CPUState");
-    brov_track_add(set, cap, uc->cpu ? uc->cpu->env_ptr : NULL, "CPUArchState");
+    for (p = 0; p < uc->brov_cpu_count; p++) {
+        brov_track_add(set, cap, uc->brov_cpus[p], "CPUState");
+        brov_track_add(set, cap, uc->brov_cpus[p]->env_ptr, "CPUArchState");
+    }
     brov_track_add(set, cap, uc->l1_map, "l1_map");
     brov_track_add(set, cap, uc->tcg_ctx->brov_slot_map, "slot_map");
 
@@ -719,14 +722,15 @@ static int brov_save_impl(struct uc_struct *uc, void **blob_out, size_t *len_out
  * self-modifying code relies on, so both are recomputed from the live mapping. */
 static bool brov_retarget_tb(struct uc_struct *uc, TranslationBlock *tb)
 {
-    CPUArchState *env = (CPUArchState *)uc->cpu->env_ptr;
+    CPUState *cpu = uc->cpu;
+    CPUArchState *env = (CPUArchState *)cpu->env_ptr;
     tb_page_addr_t phys_pc, phys_page2 = -1;
     target_ulong virt_page2;
     bool ok = false;
 
-    uc->nested_level++;
-    if (sigsetjmp(uc->jmp_bufs[uc->nested_level - 1], 0) != 0) {
-        uc->nested_level--;
+    cpu->brov_run.nested_level++;
+    if (sigsetjmp(cpu->brov_run.jmp_bufs[cpu->brov_run.nested_level - 1], 0) != 0) {
+        cpu->brov_run.nested_level--;
         return false;
     }
 
@@ -738,7 +742,7 @@ static bool brov_retarget_tb(struct uc_struct *uc, TranslationBlock *tb)
         }
         ok = phys_page2 != (tb_page_addr_t)-1 || (tb->pc & TARGET_PAGE_MASK) == virt_page2;
     }
-    uc->nested_level--;
+    cpu->brov_run.nested_level--;
 
     if (!ok) {
         return false;
@@ -1062,7 +1066,7 @@ static int brov_load_impl(struct uc_struct *uc, const void *blob, size_t len)
         }
     }
 
-    cpu_tb_jmp_cache_clear(uc->cpu);
+    brov_tb_jmp_cache_clear_all(uc);
     free(usable);
 
     s->brov_load_count++;
@@ -1140,7 +1144,7 @@ static int brov_resolve_impl(struct uc_struct *uc, uint32_t *resolved, uint32_t 
     }
 
     if (done) {
-        cpu_tb_jmp_cache_clear(uc->cpu);
+        brov_tb_jmp_cache_clear_all(uc);
     }
     if (resolved) {
         *resolved = (uint32_t)done;
@@ -1178,18 +1182,17 @@ static int brov_info_impl(struct uc_struct *uc, brov_cc_info_t *out)
     return UC_ERR_OK;
 }
 
-/* The pointers below stay valid for the lifetime of uc: Unicorn allocates
- * CPUState once and never moves it. */
+/* The pointers below stay valid for the lifetime of uc: each processor's CPUState is allocated once and never
+ * moves. */
 #if defined(TARGET_I386)
-static int brov_reg_ptr_impl(struct uc_struct *uc, int regid, void **ptr, size_t *size,
-                             uint32_t *flags)
+static int brov_reg_ptr_impl(CPUState *cpu, int regid, void **ptr, size_t *size, uint32_t *flags)
 {
     CPUX86State *env;
 
-    if (!uc->cpu || !uc->cpu->env_ptr) {
+    if (!cpu->env_ptr) {
         return UC_ERR_HANDLE;
     }
-    env = (CPUX86State *)uc->cpu->env_ptr;
+    env = (CPUX86State *)cpu->env_ptr;
     *flags = BROV_REG_READABLE | BROV_REG_WRITABLE;
 
     if (regid >= UC_X86_REG_XMM0 && regid <= UC_X86_REG_XMM31) {
@@ -1216,7 +1219,7 @@ static int brov_reg_ptr_impl(struct uc_struct *uc, int regid, void **ptr, size_t
     /* 16- and 32-bit modes reach the same storage through different rules -
      * reg_write() zero-extends EAX there but preserves the upper half in 64-bit
      * mode - so only the unambiguous 64-bit ids are handed out. */
-    if (!(uc->mode & UC_MODE_64)) {
+    if (!(cpu->uc->mode & UC_MODE_64)) {
         return UC_ERR_ARG;
     }
 
@@ -1260,15 +1263,14 @@ static int brov_reg_ptr_impl(struct uc_struct *uc, int regid, void **ptr, size_t
     return UC_ERR_OK;
 }
 #elif defined(TARGET_AARCH64)
-static int brov_reg_ptr_impl(struct uc_struct *uc, int regid, void **ptr, size_t *size,
-                             uint32_t *flags)
+static int brov_reg_ptr_impl(CPUState *cpu, int regid, void **ptr, size_t *size, uint32_t *flags)
 {
     CPUARMState *env;
 
-    if (!uc->cpu || !uc->cpu->env_ptr) {
+    if (!cpu->env_ptr) {
         return UC_ERR_HANDLE;
     }
-    env = (CPUARMState *)uc->cpu->env_ptr;
+    env = (CPUARMState *)cpu->env_ptr;
     *flags = BROV_REG_READABLE | BROV_REG_WRITABLE;
 
     if (regid >= UC_ARM64_REG_X0 && regid <= UC_ARM64_REG_X28) {
@@ -1292,10 +1294,9 @@ static int brov_reg_ptr_impl(struct uc_struct *uc, int regid, void **ptr, size_t
     return UC_ERR_OK;
 }
 #else
-static int brov_reg_ptr_impl(struct uc_struct *uc, int regid, void **ptr, size_t *size,
-                             uint32_t *flags)
+static int brov_reg_ptr_impl(CPUState *cpu, int regid, void **ptr, size_t *size, uint32_t *flags)
 {
-    (void)uc;
+    (void)cpu;
     (void)regid;
     (void)ptr;
     (void)size;
@@ -1304,19 +1305,73 @@ static int brov_reg_ptr_impl(struct uc_struct *uc, int regid, void **ptr, size_t
 }
 #endif
 
-static void brov_set_budget_impl(struct uc_struct *uc, int32_t budget)
+static void brov_set_budget_impl(CPUState *cpu, int32_t budget)
 {
-    cpu_neg(uc->cpu)->brov_insn_budget = budget;
+    cpu_neg(cpu)->brov_insn_budget = budget;
 }
 
-static void brov_set_window_base_impl(struct uc_struct *uc, uint64_t base)
+static void brov_set_window_base_impl(CPUState *cpu, uint64_t base)
 {
-    cpu_neg(uc->cpu)->brov_window_base = base;
+    cpu_neg(cpu)->brov_window_base = base;
 }
 
-static int32_t *brov_budget_ptr_impl(struct uc_struct *uc)
+static int32_t *brov_budget_ptr_impl(CPUState *cpu)
 {
-    return &cpu_neg(uc->cpu)->brov_insn_budget;
+    return &cpu_neg(cpu)->brov_insn_budget;
+}
+
+static void brov_flush_cpu_impl(CPUState *cpu)
+{
+    tlb_flush(cpu);
+}
+
+/* The CPU constructor registers the new processor and skips the engine-wide setup that processor 0 did. Its
+ * UC_INIT state comes from the same reset and TLB fill as processor 0's. */
+static CPUState *brov_create_cpu_impl(struct uc_struct *uc)
+{
+#if defined(TARGET_I386)
+    uint32_t count = uc->brov_cpu_count;
+    brov_running_t saved = brov_running;
+    X86CPU *created = cpu_x86_init(uc);
+    CPUState *cpu;
+
+    if (!created) {
+        if (uc->brov_cpu_count > count) {
+            uc->brov_cpu_count = count;
+            uc->brov_cpus[count] = NULL;
+        }
+        return NULL;
+    }
+    cpu = CPU(created);
+    cpu->cc->tlb_fill = uc->cpu->cc->tlb_fill;
+    if (uc->reg_reset) {
+        brov_running.uc = uc;
+        brov_running.cpu = cpu;
+        uc->reg_reset(uc);
+        brov_running = saved;
+    }
+    return cpu;
+#else
+    (void)uc;
+    return NULL;
+#endif
+}
+
+/* What uc_close and the target's release free for processor 0. */
+static void brov_release_cpu_impl(CPUState *cpu)
+{
+#if defined(TARGET_I386)
+    X86CPU *x86 = X86_CPU(cpu);
+    int i;
+
+    for (i = 0; i < NB_MMU_MODES; i++) {
+        g_free(x86->neg.tlb.d[i].iotlb);
+        g_free(x86->neg.tlb.f[i].table);
+    }
+    free(X86_CPU_GET_CLASS(x86)->model);
+#endif
+    g_free(cpu->cpu_ases);
+    g_free(cpu->thread);
 }
 
 static bool brov_page_has_tbs_impl(struct uc_struct *uc, uint64_t ram_addr)
@@ -1350,6 +1405,9 @@ static void brov_install(struct uc_struct *uc)
     uc->brov.page_has_tbs = brov_page_has_tbs_impl;
     uc->brov.set_window_base = brov_set_window_base_impl;
     uc->brov.release = brov_release_impl;
+    uc->brov.create_cpu = brov_create_cpu_impl;
+    uc->brov.release_cpu = brov_release_cpu_impl;
+    uc->brov.flush_cpu = brov_flush_cpu_impl;
 
     /* Starts on so that the first uc_emu_start() does not have to flush the
      * blocks a restored cache just installed. */

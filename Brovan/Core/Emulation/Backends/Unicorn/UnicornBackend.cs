@@ -158,6 +158,12 @@ namespace Brovan.Core.Emulation
 
         public bool StopEmulation() => Inner.StopEmulation();
 
+        public void SelectThread(uint threadId) => Inner.SelectThread(threadId);
+
+        public void EvictProcessors() => Inner.EvictProcessors();
+
+        public ProcessorHold HoldProcessorsOutOfGuest() => Inner.HoldProcessorsOutOfGuest();
+
         public IntPtr AddMemoryHook(ulong begin, ulong end, BackendHookType hookType, MemoryHookCallback callback)
         {
             if (callback == null) return IntPtr.Zero;

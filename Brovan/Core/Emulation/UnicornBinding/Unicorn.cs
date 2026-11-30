@@ -34,9 +34,11 @@ namespace Brovan.Core.Emulation
         private Mode mode;
         private UCErrors _error;
         private readonly ProcessorPool _pool;
+        private readonly GuestEntryGate _gate;
 
         private sealed unsafe class UnicornProcessor : GuestProcessor
         {
+            public uint Id;
             public readonly object RegisterLock = new object();
             public IntPtr[]? XmmSlots;
             public IntPtr[]? X87Slots;
@@ -49,11 +51,18 @@ namespace Brovan.Core.Emulation
             public double InstructionsPerMicrosecond = 200;
         }
 
-        private readonly UnicornProcessor _soleProcessor;
+        // One host thread runs the engine's processors. A register access reads this, so it is a field, not the pool's
+        // per-thread selection.
+        private UnicornProcessor _current;
+        private UnicornProcessor CurrentProcessor => _current;
 
-        // The engine runs one processor, so it is every thread's processor. A register access reads this, so it is a
-        // field, not the pool's per-thread selection.
-        private UnicornProcessor CurrentProcessor => _soleProcessor;
+        private uc_x86_mmr _gdtr;
+        private bool _gdtrWritten;
+
+        // BROVAN_UNICORN_PROCESSORS=N gives the engine N processors on its one host thread, and each guest thread keeps one.
+        // The engine refuses them without BROVAN_PARALLEL_BLOCKS=1.
+        private static readonly int ProofProcessors =
+            int.TryParse(Environment.GetEnvironmentVariable("BROVAN_UNICORN_PROCESSORS"), out int Count) ? Count : 1;
 
         // The host blocks, under _mapsLock. A free waits for the end of the run that may still hold a pointer into it.
         private readonly BackingTable<BackingBlock> _table = new BackingTable<BackingBlock>();
@@ -108,6 +117,7 @@ namespace Brovan.Core.Emulation
         private ulong _protectEnd;
         private MemoryProtection _protectRun;
         private bool _protectFailed;
+        private bool _protectChanged;
 
         private readonly record struct HookEntry(IDisposable Owner, ulong Begin, ulong End, bool InTranslatedCode);
 
@@ -132,7 +142,8 @@ namespace Brovan.Core.Emulation
         {
             _watch = new WriteWatch(this);
             _pool = new ProcessorPool(this);
-            _soleProcessor = OpenProcessor();
+            _gate = new GuestEntryGate(this, _pool);
+            _current = OpenProcessor(0);
             _frees = new BackingFrees<BackingBlock>(_table, new FreeSite(this));
             _frees.UseHost(this);
             _stepStats = OpenStepStats();
@@ -159,6 +170,17 @@ namespace Brovan.Core.Emulation
             }
 
             this.mode = mode;
+
+            for (int i = 1; i < ProofProcessors; i++)
+            {
+                UCErrors Created = brov_processor_create(_uc, (uint)Math.Min(ProofProcessors, MemoryBudget.UnicornProcessors), out uint Id);
+                if (Created != UCErrors.UC_ERR_OK)
+                {
+                    Utils.LogError($"[Unicorn] The engine refused processor {i} ({Created}), so it runs {i}.");
+                    break;
+                }
+                OpenProcessor(Id);
+            }
         }
 
         public Unicorn(IntPtr instance)
@@ -168,27 +190,58 @@ namespace Brovan.Core.Emulation
 
             _watch = new WriteWatch(this);
             _pool = new ProcessorPool(this);
-            _soleProcessor = OpenProcessor();
+            _gate = new GuestEntryGate(this, _pool);
+            _current = OpenProcessor(0);
             _frees = new BackingFrees<BackingBlock>(_table, new FreeSite(this));
             _frees.UseHost(this);
             _stepStats = OpenStepStats();
             _uc = instance;
         }
 
-        private UnicornProcessor OpenProcessor()
+        private UnicornProcessor OpenProcessor(uint Id)
         {
-            UnicornProcessor Processor = new UnicornProcessor();
+            UnicornProcessor Processor = new UnicornProcessor { Id = Id };
+            if (_gdtrWritten)
+                WriteGdtr(Processor);
             lock (_mapsLock)
                 _pool.Add(Processor);
             return Processor;
         }
 
-        // Engine: uc_emu_start clears a stop made before it enters, so a stop sent between runs is lost.
+        // Core reselects the thread that ran last without loading its context, so each thread keeps one processor.
+        internal void SelectThread(uint ThreadId)
+        {
+            GuestProcessor[] Processors = _pool.Snapshot;
+            if (Processors.Length > 1)
+                _current = (UnicornProcessor)Processors[(ThreadId + (ThreadId >> 2)) % (uint)Processors.Length];
+        }
+
+        // A stop ends the run the processor has entered, or the next one when it races that run's end. None is sent between
+        // runs, as WHP drops one sent before its slice starts.
         void IGuestEntryBackend.Kick(GuestProcessor Processor)
         {
             IntPtr Uc = _uc;
-            if (Uc != IntPtr.Zero)
-                uc_emu_stop(Uc);
+            if (Uc == IntPtr.Zero)
+                return;
+
+            long Sequence = Volatile.Read(ref Processor.EntrySequence);
+            if ((Sequence & 1) != 0)
+                brov_processor_stop(Uc, ((UnicornProcessor)Processor).Id, (ulong)Sequence);
+        }
+
+        public void EvictProcessors()
+        {
+            if (!DisposedCheck())
+                _gate.EvictProcessors();
+        }
+
+        public ProcessorHold HoldProcessorsOutOfGuest() => DisposedCheck() ? ProcessorHold.None : _gate.HoldProcessorsOutOfGuest();
+
+        private void FlushProcessorTlb(UnicornProcessor Processor)
+        {
+            UCErrors Error = brov_processor_flush(_uc, Processor.Id);
+            if (Error != UCErrors.UC_ERR_OK)
+                Utils.LogError($"[Unicorn] The engine refused a TLB flush of processor {Processor.Id} ({Error}).");
         }
 
         // Never throws, so a hook thunk and the deferred free path can call it.
@@ -496,6 +549,7 @@ namespace Brovan.Core.Emulation
                 if (_error == UCErrors.UC_ERR_OK)
                 {
                     FlushTlb();
+                    _gate.ShootDownGuestTlbs();
                     TrimMappedRegions(address, size);
                     if (_watch.HasWatchedPages)
                         ForgetWatchedPages(address, size);
@@ -1064,21 +1118,34 @@ namespace Brovan.Core.Emulation
 
             lock (Processor.RegisterLock)
             {
-                _error = uc_reg_write_raw(_uc, Register, ref Value);
+                _error = brov_reg_write_raw(_uc, Processor.Id, Register, ref Value);
             }
 
             return _error == UCErrors.UC_ERR_OK;
         }
 
+        // The GDT is set up once for the process, so every processor gets it, and each new one from the template.
         public bool WriteGdtr(ulong Base, uint Limit)
         {
             if (DisposedCheck())
                 return false;
 
-            uc_x86_mmr Value = new uc_x86_mmr { selector = 0, Base = Base, limit = Limit, flags = 0 };
-            lock (CurrentProcessor.RegisterLock)
+            _gdtr = new uc_x86_mmr { selector = 0, Base = Base, limit = Limit, flags = 0 };
+            _gdtrWritten = true;
+            GuestProcessor[] Processors = _pool.Snapshot;
+            for (int i = 0; i < Processors.Length; i++)
             {
-                _error = uc_reg_write_mmr(_uc, Registers.UC_X86_REG_GDTR, ref Value);
+                if (!WriteGdtr((UnicornProcessor)Processors[i]))
+                    return false;
+            }
+            return true;
+        }
+
+        private bool WriteGdtr(UnicornProcessor Processor)
+        {
+            lock (Processor.RegisterLock)
+            {
+                _error = brov_reg_write_mmr(_uc, Processor.Id, Registers.UC_X86_REG_GDTR, ref _gdtr);
                 return _error == UCErrors.UC_ERR_OK;
             }
         }
@@ -1089,7 +1156,7 @@ namespace Brovan.Core.Emulation
         {
             if (DisposedCheck())
                 return false;
-            _error = uc_reg_write_raw(_uc, Register, ref Value);
+            _error = brov_reg_write_raw(_uc, CurrentProcessor.Id, Register, ref Value);
             return _error == UCErrors.UC_ERR_OK;
         }
 
@@ -1097,7 +1164,7 @@ namespace Brovan.Core.Emulation
         {
             if (DisposedCheck())
                 return false;
-            _error = uc_reg_write(_uc, register, ref value);
+            _error = brov_reg_write(_uc, CurrentProcessor.Id, register, ref value);
             return _error == UCErrors.UC_ERR_OK;
         }
 
@@ -1105,7 +1172,7 @@ namespace Brovan.Core.Emulation
         {
             if (DisposedCheck())
                 return false;
-            _error = uc_reg_write_raw(_uc, Register, ref Value);
+            _error = brov_reg_write_raw(_uc, CurrentProcessor.Id, Register, ref Value);
             return _error == UCErrors.UC_ERR_OK;
         }
 
@@ -1113,7 +1180,7 @@ namespace Brovan.Core.Emulation
         {
             if (DisposedCheck())
                 return false;
-            _error = uc_reg_write(_uc, register, value);
+            _error = brov_reg_write(_uc, CurrentProcessor.Id, register, value);
             return _error == UCErrors.UC_ERR_OK;
         }
 
@@ -1133,7 +1200,8 @@ namespace Brovan.Core.Emulation
             if (mode == Mode.MODE_32)
                 Register = To32BitRegister(Register);
 
-            ulong* Slot = DirectRegister(CurrentProcessor, Register, DirectReadable);
+            UnicornProcessor Processor = CurrentProcessor;
+            ulong* Slot = DirectRegister(Processor, Register, DirectReadable);
             if (Slot != null)
             {
                 _error = UCErrors.UC_ERR_OK;
@@ -1141,7 +1209,7 @@ namespace Brovan.Core.Emulation
             }
 
             ulong Value = 0;
-            _error = uc_reg_read_raw(_uc, Register, out Value);
+            _error = brov_reg_read_raw(_uc, Processor.Id, Register, out Value);
             return Value;
         }
 
@@ -1151,7 +1219,7 @@ namespace Brovan.Core.Emulation
                 return 0;
 
             uint value = 0;
-            _error = uc_reg_read(_uc, register, out value);
+            _error = brov_reg_read(_uc, CurrentProcessor.Id, register, out value);
             return value;
         }
 
@@ -1161,7 +1229,7 @@ namespace Brovan.Core.Emulation
                 return 0;
 
             uint Value = 0;
-            _error = uc_reg_read_raw(_uc, Register, out Value);
+            _error = brov_reg_read_raw(_uc, CurrentProcessor.Id, Register, out Value);
             return Value;
         }
 
@@ -1171,7 +1239,7 @@ namespace Brovan.Core.Emulation
                 return 0;
 
             byte value = 0;
-            _error = uc_reg_read(_uc, register, out value);
+            _error = brov_reg_read(_uc, CurrentProcessor.Id, register, out value);
             return value;
         }
 
@@ -1181,7 +1249,7 @@ namespace Brovan.Core.Emulation
                 return 0;
 
             byte Value = 0;
-            _error = uc_reg_read_raw(_uc, Register, out Value);
+            _error = brov_reg_read_raw(_uc, CurrentProcessor.Id, Register, out Value);
             return Value;
         }
 
@@ -1228,7 +1296,7 @@ namespace Brovan.Core.Emulation
                     if (_uc == IntPtr.Zero)
                         return false;
 
-                    _error = uc_reg_read_batch(_uc, NativeRegs, PtrArray, NativeCount);
+                    _error = brov_reg_read_batch(_uc, Processor.Id, NativeRegs, PtrArray, NativeCount);
                     return _error == UCErrors.UC_ERR_OK;
                 }
             }
@@ -1275,7 +1343,7 @@ namespace Brovan.Core.Emulation
                     if (_uc == IntPtr.Zero)
                         return false;
 
-                    _error = uc_reg_write_batch(_uc, NativeRegs, PtrArray, NativeCount);
+                    _error = brov_reg_write_batch(_uc, Processor.Id, NativeRegs, PtrArray, NativeCount);
                     return _error == UCErrors.UC_ERR_OK;
                 }
             }
@@ -1298,7 +1366,7 @@ namespace Brovan.Core.Emulation
             return Regs;
         }
 
-        private IntPtr[] GetRegisterSlots(ref IntPtr[]? Cache, int FirstRegister, int Count, ulong Bytes)
+        private IntPtr[] GetRegisterSlots(uint Id, ref IntPtr[]? Cache, int FirstRegister, int Count, ulong Bytes)
         {
             IntPtr[]? Slots = Cache;
             if (Slots != null)
@@ -1307,7 +1375,7 @@ namespace Brovan.Core.Emulation
             Slots = new IntPtr[Count];
             for (int i = 0; i < Count; i++)
             {
-                if (brov_reg_ptr(_uc, FirstRegister + i, out IntPtr Pointer, out UIntPtr Size, out uint Flags) != UCErrors.UC_ERR_OK
+                if (brov_reg_ptr(_uc, Id, FirstRegister + i, out IntPtr Pointer, out UIntPtr Size, out uint Flags) != UCErrors.UC_ERR_OK
                     || Pointer == IntPtr.Zero || (ulong)Size != Bytes || (Flags & BROV_REG_WRITABLE) == 0)
                 {
                     Slots = Array.Empty<IntPtr>();
@@ -1329,7 +1397,7 @@ namespace Brovan.Core.Emulation
                 return false;
 
             UnicornProcessor Processor = CurrentProcessor;
-            IntPtr[] Slots = GetRegisterSlots(ref Processor.XmmSlots, (int)Registers.UC_X86_REG_XMM0, XmmRegisterCount, 16);
+            IntPtr[] Slots = GetRegisterSlots(Processor.Id, ref Processor.XmmSlots, (int)Registers.UC_X86_REG_XMM0, XmmRegisterCount, 16);
             if (Slots.Length == XmmRegisterCount)
             {
                 fixed (ulong* ValsPtr = Values)
@@ -1361,8 +1429,8 @@ namespace Brovan.Core.Emulation
                         PtrArray[i] = &ValsPtr[i * 2];
 
                     _error = Write
-                        ? uc_reg_write_batch(_uc, RegsPtr, PtrArray, XmmRegisterCount)
-                        : uc_reg_read_batch(_uc, RegsPtr, PtrArray, XmmRegisterCount);
+                        ? brov_reg_write_batch(_uc, Processor.Id, RegsPtr, PtrArray, XmmRegisterCount)
+                        : brov_reg_read_batch(_uc, Processor.Id, RegsPtr, PtrArray, XmmRegisterCount);
                     return _error == UCErrors.UC_ERR_OK;
                 }
             }
@@ -1378,7 +1446,8 @@ namespace Brovan.Core.Emulation
             if (DisposedCheck() || Values == null || Values.Length < X87RegisterCount * 2)
                 return false;
 
-            IntPtr[] Slots = GetRegisterSlots(ref CurrentProcessor.X87Slots, (int)Registers.UC_X86_REG_FP0, X87RegisterCount, 10);
+            UnicornProcessor Processor = CurrentProcessor;
+            IntPtr[] Slots = GetRegisterSlots(Processor.Id, ref Processor.X87Slots, (int)Registers.UC_X86_REG_FP0, X87RegisterCount, 10);
             if (Slots.Length != X87RegisterCount)
                 return false;
 
@@ -1440,7 +1509,11 @@ namespace Brovan.Core.Emulation
                     return ProtectWatchedRange(Address, Size, Protection);
 
                 _error = uc_mem_protect(_uc, Address, Size, Protection);
-                return _error == UCErrors.UC_ERR_OK;
+                if (_error != UCErrors.UC_ERR_OK)
+                    return false;
+
+                _gate.ShootDownGuestTlbs();
+                return true;
             }
         }
 
@@ -1479,7 +1552,11 @@ namespace Brovan.Core.Emulation
                 return true;
 
             _error = uc_mem_protect(_uc, Address, Size, Protection);
-            return _error == UCErrors.UC_ERR_OK;
+            if (_error != UCErrors.UC_ERR_OK)
+                return false;
+
+            _protectChanged = true;
+            return true;
         }
 
         private void QueueProtect(ulong Address, ulong Size, MemoryProtection Protection)
@@ -1513,6 +1590,11 @@ namespace Brovan.Core.Emulation
             FlushProtect();
             bool Applied = !_protectFailed;
             _protectFailed = false;
+            if (_protectChanged)
+            {
+                _protectChanged = false;
+                _gate.ShootDownGuestTlbs();
+            }
             return Applied;
         }
 
@@ -1674,13 +1756,28 @@ namespace Brovan.Core.Emulation
             _emuLock.EnterWriteLock();
             try
             {
-                Interlocked.Increment(ref Processor.EntrySequence);
-                _error = uc_emu_start(_uc, start, end, new UIntPtr(timeout), new UIntPtr(count));
-                return _error == UCErrors.UC_ERR_OK;
+                while (!_gate.TryEnterGuest(Processor, false))
+                {
+                    if (_gate.NeedsTlbFlush(Processor, out long Generation))
+                    {
+                        FlushProcessorTlb(Processor);
+                        GuestEntryGate.TlbFlushed(Processor, Generation);
+                    }
+                }
+
+                try
+                {
+                    _error = brov_emu_start(_uc, Processor.Id, (ulong)Processor.EntrySequence, start, end, timeout,
+                        new UIntPtr(count));
+                    return _error == UCErrors.UC_ERR_OK;
+                }
+                finally
+                {
+                    _gate.LeaveGuest(Processor, false);
+                }
             }
             finally
             {
-                Volatile.Write(ref Processor.EntrySequence, Processor.EntrySequence + 1);
                 _emuLock.ExitWriteLock();
                 if (_stepStats != null)
                     RecordSteps(false);
@@ -2080,7 +2177,7 @@ namespace Brovan.Core.Emulation
         /// </summary>
         private unsafe int* BudgetPointer(UnicornProcessor Processor)
         {
-            if (Processor.Budget == null && _uc != IntPtr.Zero && brov_budget_ptr(_uc, out IntPtr Pointer) == UCErrors.UC_ERR_OK)
+            if (Processor.Budget == null && _uc != IntPtr.Zero && brov_budget_ptr(_uc, Processor.Id, out IntPtr Pointer) == UCErrors.UC_ERR_OK)
                 Processor.Budget = (int*)Pointer;
             return Processor.Budget;
         }
@@ -2216,7 +2313,7 @@ namespace Brovan.Core.Emulation
                 return Known;
 
             byte Result = DirectProbed;
-            if (brov_reg_ptr(_uc, Register, out IntPtr Pointer, out UIntPtr Bytes, out uint Flags) == UCErrors.UC_ERR_OK
+            if (brov_reg_ptr(_uc, Processor.Id, Register, out IntPtr Pointer, out UIntPtr Bytes, out uint Flags) == UCErrors.UC_ERR_OK
                 && Pointer != IntPtr.Zero && (ulong)Bytes == sizeof(ulong))
             {
                 Pointers[Register] = Pointer;
@@ -2478,10 +2575,20 @@ namespace Brovan.Core.Emulation
         {
             if (RankedLock.OrderChecked && !Monitor.IsEntered(_mapsLock))
                 RankedLock.FailOrder("A Unicorn region index edit runs without _mapsLock.");
-            if (RankedLock.OrderChecked && (Volatile.Read(ref _soleProcessor.EntrySequence) & 1) != 0
-                && Environment.CurrentManagedThreadId != _runnerThread)
+            if (RankedLock.OrderChecked && AnyProcessorInside() && Environment.CurrentManagedThreadId != _runnerThread)
                 RankedLock.FailOrder("A Unicorn map change runs on another thread during a run.");
             _regionSequence.Open();
+        }
+
+        private bool AnyProcessorInside()
+        {
+            GuestProcessor[] Processors = _pool.Snapshot;
+            for (int i = 0; i < Processors.Length; i++)
+            {
+                if ((Volatile.Read(ref Processors[i].EntrySequence) & 1) != 0)
+                    return true;
+            }
+            return false;
         }
 
         // The thread that runs the engine keeps a host pointer without _mapsLock. Every other thread holds the lock.
@@ -2554,6 +2661,8 @@ namespace Brovan.Core.Emulation
                         _strandedHooks.Clear();
                     }
                 }
+
+                _gate.Dispose();
             }
             finally
             {
