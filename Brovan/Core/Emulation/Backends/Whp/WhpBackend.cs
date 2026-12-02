@@ -242,7 +242,7 @@ namespace Brovan.Core.Emulation
         // WHP runs guest code on the CPU directly, so there is no translated code to keep.
         public void RestoreCodeCache() { }
 
-        public void ResolveCodeCache() { }
+        public void MaintainCodeCache() { }
 
         public void PersistCodeCache() { }
     }

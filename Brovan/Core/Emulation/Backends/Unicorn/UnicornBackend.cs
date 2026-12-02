@@ -527,7 +527,7 @@ namespace Brovan.Core.Emulation
 
         public void RestoreCodeCache() => UnicornCodeCache.TryLoad(Inner);
 
-        public void ResolveCodeCache() => UnicornCodeCache.ResolvePending(Inner);
+        public void MaintainCodeCache() => UnicornCodeCache.Maintain(Inner);
 
         public void PersistCodeCache() => UnicornCodeCache.TrySave(Inner);
 

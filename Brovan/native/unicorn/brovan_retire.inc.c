@@ -100,6 +100,17 @@ uc_err brov_flush_try(uc_engine *uc, int *pending)
     return UC_ERR_OK;
 }
 
+/* A block flush asked for outside every run of this engine. brov_flush_try completes it like one a run asked for. */
+UNICORN_EXPORT
+uc_err brov_flush_request(uc_engine *uc)
+{
+    if (!uc || brov_running.uc == uc) {
+        return UC_ERR_ARG;
+    }
+    atomic_set(&uc->brov_flush_pending, 1);
+    return UC_ERR_OK;
+}
+
 static void brov_retire_list_lock(struct uc_struct *uc)
 {
     while (atomic_xchg(&uc->brov_retire_lock, 1) != 0) {

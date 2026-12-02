@@ -1608,10 +1608,11 @@ namespace Brovan.Core.Emulation
         void RestoreCodeCache();
 
         /// <summary>
-        /// Cheap periodic follow-up to <see cref="RestoreCodeCache"/>, called from the
-        /// scheduler while the guest runs. Returns once there is nothing left to do.
+        /// Cheap periodic upkeep of translated code, such as the restored blocks still pending
+        /// after <see cref="RestoreCodeCache"/>. Called from the scheduler on worker 0 between
+        /// its runs while the guest runs.
         /// </summary>
-        void ResolveCodeCache();
+        void MaintainCodeCache();
 
         /// <summary>
         /// Persist translated guest code. Called with the guest stopped.

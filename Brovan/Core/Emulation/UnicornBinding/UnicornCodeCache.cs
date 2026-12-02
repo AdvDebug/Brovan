@@ -11,8 +11,9 @@ using static Brovan.Core.Emulation.Native;
 namespace Brovan.Core.Emulation
 {
     /// <summary>
-    /// Persists Unicorn's TCG code cache between runs so a guest does not have to be
-    /// re-translated from scratch on every launch.
+    /// Owns what Unicorn's TCG code buffer holds: the cache persisted between runs so a guest
+    /// does not have to be re-translated from scratch on every launch, and the end of a code
+    /// generation, which drops the code of a translation burst once the guest has gone quiet.
     /// </summary>
     public static class UnicornCodeCache
     {
@@ -46,6 +47,24 @@ namespace Brovan.Core.Emulation
         private static int IdleResolves;
         private const int MaxIdleResolves = 8;
         private static ulong SavedUsedBytes = ulong.MaxValue;
+
+        // Worker 0 alone reads and writes the generation state, from the scheduler hook.
+        private const ulong GenerationMaxBytes = 64UL * 1024 * 1024;
+        private const ulong GenerationQuietBytes = 256 * 1024;
+        private const long GenerationQuietMs = 10_000;
+        private const long GenerationSampleMs = 1_000;
+        private static bool GenerationsOff = Environment.GetEnvironmentVariable("BROVAN_NO_CODE_GENERATIONS") == "1";
+        private static readonly PeriodicStats GenerationLog = new PeriodicStats("BROVAN_CODE_GENERATION_STATS", "Code generations:", DescribeGenerations);
+        private static long GenerationSampledAt;
+        private static ulong GenerationFlushCount = ulong.MaxValue;
+        private static ulong GenerationBase;
+        private static bool GenerationRequested;
+        private static bool GenerationSettling;
+        private static long QuietSince;
+        private static ulong QuietUsed;
+        private static long GenerationsEnded;
+        private static ulong GenerationBytesDropped;
+        private static ulong GenerationLiveBytes;
 
         public static bool Enabled { get; set; } = true;
 
@@ -223,12 +242,24 @@ namespace Brovan.Core.Emulation
         }
 
         /// <summary>
+        /// Code buffer upkeep, on worker 0 between its runs.
+        /// </summary>
+        public static void Maintain(Unicorn Engine)
+        {
+            if (Engine == null)
+                return;
+
+            ResolvePending(Engine);
+            EndGenerationAfterBurst(Engine);
+        }
+
+        /// <summary>
         /// Register restored blocks whose pages had not been mapped yet at load time.
         /// Cheap: their code is already in the buffer, this only verifies and files them.
         /// </summary>
-        public static void ResolvePending(Unicorn Engine)
+        private static void ResolvePending(Unicorn Engine)
         {
-            if (!PendingResolves || Engine == null)
+            if (!PendingResolves)
                 return;
 
             PendingResolves = Engine.ResolveCodeCache(out uint Resolved, out _);
@@ -239,6 +270,84 @@ namespace Brovan.Core.Emulation
             IdleResolves = Resolved == 0 ? IdleResolves + 1 : 0;
             if (IdleResolves >= MaxIdleResolves)
                 PendingResolves = false;
+        }
+
+        /// <summary>
+        /// Ends a code generation with one block flush once a burst of translation has gone quiet.
+        /// The code that still runs is then translated again close together, instead of spread over
+        /// the code of the burst.
+        /// </summary>
+        private static void EndGenerationAfterBurst(Unicorn Engine)
+        {
+            long Now = Environment.TickCount64;
+            long Since = Now - GenerationSampledAt;
+            if (GenerationsOff || Since < GenerationSampleMs)
+                return;
+
+            GenerationSampledAt = Now;
+            if (!Engine.GetCodeCacheInfo(out BrovCacheInfo Info))
+            {
+                GenerationsOff = true;
+                Utils.LogError("[jit-cache] the engine gave no code buffer state; code generations stay off for this run.");
+                return;
+            }
+
+            ulong Used = Info.CodeGenUsed;
+            bool Flushed = Info.FlushCount != GenerationFlushCount;
+            // Worker 0 did not sample for a while, so how quiet the guest was is not known.
+            if (Flushed || Since > 2 * GenerationSampleMs || Used >= QuietUsed + GenerationQuietBytes)
+            {
+                if (Flushed)
+                {
+                    // Only a flush at a quiet point is followed by the live set alone, up to the next quiet point.
+                    // A flush the engine decided can come in the middle of a burst.
+                    GenerationSettling = GenerationRequested;
+                    if (!GenerationRequested)
+                        GenerationBase = GenerationLiveBytes;
+                    GenerationRequested = false;
+                    GenerationFlushCount = Info.FlushCount;
+                }
+
+                QuietSince = Now;
+                QuietUsed = Used;
+                return;
+            }
+
+            if (Now - QuietSince < GenerationQuietMs)
+                return;
+
+            if (GenerationSettling)
+            {
+                GenerationSettling = false;
+                GenerationBase = Used;
+                GenerationLiveBytes = Used;
+                if (GenerationLog.Enabled)
+                    GenerationLog.Report();
+                return;
+            }
+
+            // At least as much new code as the live set, so one end never translates more than it drops.
+            ulong Burst = Math.Max(Math.Min(GenerationMaxBytes, Info.CodeGenBufferSize / 8), GenerationLiveBytes);
+            if (GenerationRequested || Used < GenerationBase + Burst)
+                return;
+
+            if (!Engine.RequestBlockFlush())
+            {
+                GenerationsOff = true;
+                Utils.LogError("[jit-cache] the engine refused a block flush; code generations stay off for this run.");
+                return;
+            }
+
+            GenerationRequested = true;
+            GenerationsEnded++;
+            GenerationBytesDropped += Used;
+            if (GenerationLog.Enabled)
+                GenerationLog.Report();
+        }
+
+        private static void DescribeGenerations(StringBuilder Text)
+        {
+            Text.Append(CultureInfo.InvariantCulture, $" {GenerationsEnded} ended, {GenerationBytesDropped / 1024} KB dropped, last live set {GenerationLiveBytes / 1024} KB.");
         }
 
         /// <summary>

@@ -2593,6 +2593,16 @@ namespace Brovan.Core.Emulation
             return Succeeded(brov_cc_info(_uc, ref Info));
         }
 
+        // Between runs only. The flush completes like one that a run asked for.
+        internal bool RequestBlockFlush()
+        {
+            if (DisposedCheck() || IsInsideRun || brov_flush_request(_uc) != UCErrors.UC_ERR_OK)
+                return false;
+
+            CompleteFrees();
+            return true;
+        }
+
         /// <summary>
         /// Run the relocation audit without saving. Reports any host pointer baked into
         /// generated code that a reload could not repoint.

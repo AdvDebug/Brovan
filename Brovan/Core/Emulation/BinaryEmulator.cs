@@ -4136,9 +4136,10 @@ namespace Brovan.Core.Emulation
                 long PassEpoch = WakeSignal.Current;
                 long PassHostEpoch = WakeSignal.HostCurrent;
 
-                // The resolve clears only the jump caches of the processor that worker 0 runs.
+                // Code cache upkeep belongs to worker 0, and its resolve clears only the jump caches of the processor
+                // that worker 0 runs.
                 if ((SchedulerTick & 0x7) == 0 && Self.Index == 0)
-                    _emulator.ResolveCodeCache();
+                    _emulator.MaintainCodeCache();
 
                 long Mark;
                 bool HostWorkFinished = false;
