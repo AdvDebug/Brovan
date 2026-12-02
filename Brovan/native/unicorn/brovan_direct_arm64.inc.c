@@ -62,6 +62,18 @@ static TCGReg brov_direct_load_reg(TCGContext *s, TCGType type, TCGReg data_reg,
     return type == TCG_TYPE_V128 ? TCG_VEC_TMP : TCG_REG_X2;
 }
 
+/* The output of a scalar load never shares its address register, so the site loads into it with no move. A pinned
+ * output gets a new register and a move after the op. */
+static const TCGTargetOpDef *brov_direct_op_def(TCGOpcode op)
+{
+    static const TCGTargetOpDef newreg_l = { .args_ct_str = { "&r", "l" } };
+
+    if ((op == INDEX_op_qemu_ld_i32 || op == INDEX_op_qemu_ld_i64) && !brov_switch_set(BROV_SWITCH_NO_LD_NEWREG)) {
+        return &newreg_l;
+    }
+    return NULL;
+}
+
 static void brov_direct_check(TCGContext *s, TCGReg addr_reg, unsigned size, bool is_ld, bool rcpc,
                               brov_direct_points *p)
 {
@@ -196,6 +208,12 @@ static bool brov_direct_emit(TCGContext *s, TCGMemOpIdx oi, TCGType ext, TCGReg 
 static void brov_direct_reserve(TCGContext *s)
 {
     (void)s;
+}
+
+static const TCGTargetOpDef *brov_direct_op_def(TCGOpcode op)
+{
+    (void)op;
+    return NULL;
 }
 
 static bool brov_direct_may_emit(TCGContext *s, MemOp memop)

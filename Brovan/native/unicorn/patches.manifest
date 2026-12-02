@@ -469,6 +469,7 @@ replace-all|qemu/tcg/aarch64/tcg-target.inc.c|                        s->code_pt
 replace-all|qemu/tcg/aarch64/tcg-target.inc.c|                        data_reg, addr_reg, s->code_ptr, label_ptr);|                        data_reg, addr_reg, s->code_ptr, label_ptr); }
 insert-after|qemu/tcg/aarch64/tcg-target.inc.c|tcg_regset_set_reg(s->reserved_regs, TCG_VEC_TMP);|    brov_direct_reserve(s);
 insert-after|qemu/tcg/aarch64/tcg-target.inc.c|tcg_out_mov(s, TCG_TYPE_PTR, TCG_AREG0, tcg_target_call_iarg_regs[0]);|    brov_direct_prologue(s);
+insert-in-body|qemu/tcg/aarch64/tcg-target.inc.c|static const TCGTargetOpDef *tcg_target_op_def(TCGOpcode op)|    if (brov_direct_op_def(op)) { return brov_direct_op_def(op); }
 # The TLB probe of a window site is part of its slow path label and is emitted at the block tail, before the slow
 # path (brov_probe_out). tcg-ldst.inc.c is shared with the x86-64 backend, which has no probe.
 insert-after|qemu/tcg/tcg-ldst.inc.c|uint32_t brov_env_held;|    tcg_insn_unit *brov_branch[2];
