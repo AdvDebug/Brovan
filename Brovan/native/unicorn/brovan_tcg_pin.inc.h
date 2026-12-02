@@ -74,6 +74,8 @@ static const brov_pin_slot brov_pin_slots[1];
 
 static void brov_pin_emit(TCGContext *s, bool load, uint32_t mask);
 static void brov_pin_emit_far(TCGContext *s, bool load, uint32_t mask);
+static void brov_pin_stubs_begin(TCGContext *s, const TranslationBlock *tb);
+static void brov_pin_stubs_renew(TCGContext *s);
 static TCGTemp *tcg_global_reg_new_internal(TCGContext *s, TCGType type, TCGReg reg, const char *name);
 static TCGReg tcg_reg_alloc(TCGContext *s, TCGRegSet required_regs, TCGRegSet allocated_regs,
                             TCGRegSet preferred_regs, bool rev);
@@ -394,6 +396,14 @@ static inline void brov_pin_env_end(TCGContext *s)
 }
 
 static inline void brov_pin_before_op(TCGContext *s, const TCGOp *op)
+{
+}
+
+static inline void brov_pin_stubs_begin(TCGContext *s, const TranslationBlock *tb)
+{
+}
+
+static inline void brov_pin_stubs_renew(TCGContext *s)
 {
 }
 

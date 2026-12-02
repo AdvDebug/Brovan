@@ -56,12 +56,14 @@ static bool brov_pin_stub_reachable(TCGContext *s)
     return true;
 }
 
-static void brov_pin_stubs_emit(TCGContext *s)
+/* BL reaches 128 MB. A block that ends this far past the current copy gets a new copy after its code, so every block
+ * up to the next copy stays in reach. */
+#define BROV_PIN_STUB_RENEW (64u << 20)
+#define BROV_PIN_STUB_ROOM 512
+
+static void brov_pin_stubs_put(TCGContext *s)
 {
-    memset(s->brov_pin_stub, 0, sizeof(s->brov_pin_stub));
-    if (s->brov_pin_count == 0 || !brov_pin_stub_reachable(s)) {
-        return;
-    }
+    s->brov_pin_flushes = s->tb_ctx.tb_flush_count;
     s->brov_pin_stub[0] = s->code_ptr;
     brov_pin_emit(s, false, s->brov_pin_all);
     tcg_out_insn(s, 3207, RET, TCG_REG_LR);
@@ -69,6 +71,38 @@ static void brov_pin_stubs_emit(TCGContext *s)
     s->brov_pin_stub[1] = s->code_ptr;
     brov_pin_emit(s, true, s->brov_pin_all);
     tcg_out_insn(s, 3207, RET, TCG_REG_LR);
+}
+
+static void brov_pin_stubs_emit(TCGContext *s)
+{
+    memset(s->brov_pin_stub, 0, sizeof(s->brov_pin_stub));
+    memset(s->brov_pin_home, 0, sizeof(s->brov_pin_home));
+    if (s->brov_pin_count == 0 || !brov_pin_stub_reachable(s)) {
+        return;
+    }
+    brov_pin_stubs_put(s);
+    memcpy(s->brov_pin_home, s->brov_pin_stub, sizeof(s->brov_pin_home));
+}
+
+/* A flush, a code cache load or a discarded translation gives the memory of a copy to new blocks. */
+static void brov_pin_stubs_begin(TCGContext *s, const TranslationBlock *tb)
+{
+    if (s->brov_pin_stub[0] != s->brov_pin_home[0] &&
+        ((const uint8_t *)s->brov_pin_stub[0] >= (const uint8_t *)tb ||
+         s->brov_pin_flushes != s->tb_ctx.tb_flush_count)) {
+        memcpy(s->brov_pin_stub, s->brov_pin_home, sizeof(s->brov_pin_stub));
+    }
+}
+
+/* A one-shot block leaves the block tree, so it never holds a copy that later blocks call. */
+static void brov_pin_stubs_renew(TCGContext *s)
+{
+    if (s->brov_pin_home[0] == NULL || (s->tb_cflags & CF_NOCACHE) != 0 ||
+        (size_t)((uint8_t *)s->code_ptr - (uint8_t *)s->brov_pin_stub[0]) < BROV_PIN_STUB_RENEW ||
+        (uint8_t *)s->code_ptr + BROV_PIN_STUB_ROOM > (uint8_t *)s->code_gen_highwater) {
+        return;
+    }
+    brov_pin_stubs_put(s);
 }
 
 /* Every guest memory op has its own slow path, so a slow path calls the shared copy. */

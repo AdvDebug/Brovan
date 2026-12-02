@@ -378,6 +378,8 @@ insert-before|qemu/tcg/tcg.c|tcg_target_init(s);|    s->brov_xmm_on = !brov_swit
 insert-after|qemu/tcg/aarch64/tcg-target.inc.c|tcg_regset_set_reg(s->reserved_regs, TCG_VEC_TMP);|    brov_pin_setup(s, brov_pin_host_regs, ARRAY_SIZE(brov_pin_host_regs));
 insert-before|qemu/tcg/aarch64/tcg-target.inc.c|tcg_out_insn(s, 3207, BR, tcg_target_call_iarg_regs[1]);|    brov_pin_emit(s, true, s->brov_pin_all);
 insert-after|qemu/tcg/aarch64/tcg-target.inc.c|tcg_out_insn(s, 3207, BR, tcg_target_call_iarg_regs[1]);|    brov_pin_stubs_emit(s);
+insert-after|qemu/tcg/tcg.c|s->code_ptr = tb->tc.ptr;|    brov_pin_stubs_begin(s, tb);
+insert-before|qemu/tcg/tcg.c|flush_icache_range((uintptr_t)s->code_buf, (uintptr_t)s->code_ptr);|    brov_pin_stubs_renew(s);
 insert-after|qemu/tcg/aarch64/tcg-target.inc.c|s->tb_ret_addr = s->code_ptr;|    brov_pin_emit(s, false, s->brov_pin_all);
 
 # --- x87 and SSE helpers that touch no global say so ---------------------------

@@ -563,6 +563,8 @@ typedef void (*brov_exclusive_give_fn)(void *user, uint32_t id);
     struct TCGOp *brov_budget_insns;                                           \
     void *brov_lookup_stub;                                                    \
     void *brov_pin_stub[2];                                                    \
+    void *brov_pin_home[2];                                                    \
+    unsigned brov_pin_flushes;                                                 \
     int32_t brov_pin_ofs[BROV_PIN_MAX];                                        \
     uint8_t brov_pin_reg[BROV_PIN_MAX];                                        \
     uint8_t brov_pin_type[BROV_PIN_MAX];                                       \
