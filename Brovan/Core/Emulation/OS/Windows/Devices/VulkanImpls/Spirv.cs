@@ -23,6 +23,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         public SpirvType? Element;
         public SpirvType[] Members = Array.Empty<SpirvType>();
         public List<uint[]>[] MemberDecorations = Array.Empty<List<uint[]>>();
+        public int Nodes = 1;
     }
 
     internal sealed class SpirvVariable
@@ -48,6 +49,11 @@ namespace Brovan.Core.Emulation.OS.Windows
     internal static unsafe class Spirv
     {
         public const uint Magic = 0x07230203;
+
+        // SPIR-V universal limits: struct nesting depth 255.
+        private const int MaxTypeDepth = 255;
+        // Bounds the pass-through rebuild, which visits a shared type once per path to it.
+        private const int MaxInterfaceTypeNodes = 4096;
 
         public const int OpSourceContinued = 2;
         public const int OpSource = 3;
@@ -380,6 +386,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             Dictionary<uint, SpirvType> built = new Dictionary<uint, SpirvType>();
             HashSet<uint> building = new HashSet<uint>();
+            int nodes = 0;
             foreach (uint id in interfaces)
             {
                 if (!variables.TryGetValue(id, out (uint Storage, uint PointerType) v) || v.Storage != StorageOutput)
@@ -389,6 +396,12 @@ namespace Brovan.Core.Emulation.OS.Windows
 
                 SpirvVariable variable = new SpirvVariable();
                 variable.Type = BuildType(words, typeAt, constants, specConstants, memberDecorations, built, building, words[at + 3], result);
+                nodes += variable.Type.Nodes;
+                if (nodes > MaxInterfaceTypeNodes)
+                {
+                    result.Unsupported = true;
+                    return result;
+                }
                 if (decorations.TryGetValue(id, out List<uint[]>? list))
                 {
                     foreach (uint[] d in list)
@@ -419,6 +432,12 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             SpirvType t = new SpirvType();
             built[id] = t;
+            if (building.Count >= MaxTypeDepth)
+            {
+                result.Unsupported = true;
+                return t;
+            }
+
             building.Add(id);
             if (!typeAt.TryGetValue(id, out int at))
             {
@@ -481,6 +500,13 @@ namespace Brovan.Core.Emulation.OS.Windows
             }
 
             if ((t.Kind == SpirvTypeKind.Float || t.Kind == SpirvTypeKind.Int) && t.Width != 32)
+                result.Unsupported = true;
+
+            long nodes = 1 + (t.Element?.Nodes ?? 0);
+            foreach (SpirvType member in t.Members)
+                nodes += member.Nodes;
+            t.Nodes = (int)Math.Min(nodes, MaxInterfaceTypeNodes + 1);
+            if (t.Nodes > MaxInterfaceTypeNodes)
                 result.Unsupported = true;
 
             building.Remove(id);
