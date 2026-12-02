@@ -9,6 +9,8 @@ namespace Brovan.Core.Emulation.OS.Windows
         private const uint MaxElems = 1u << 20;
         private const long MaxBytes = 256L << 20;
 
+        private static readonly int[] WireMinimum = WireMinimums();
+
         private static readonly int SamplerCreateInfoSid = Array.IndexOf(BrovVulkStructMeta.STypes, (uint)BrovVulkConstants.VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO);
         private static readonly int SamplerAddressModeU = BrovVulkLayout.MemberOffset["VkSamplerCreateInfo.addressModeU"];
         private static readonly int SamplerAddressModeV = BrovVulkLayout.MemberOffset["VkSamplerCreateInfo.addressModeV"];
@@ -64,6 +66,46 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (total > MaxBytes)
                 throw new InvalidOperationException($"BrovVulk generic: allocation {total} bytes exceeds cap.");
             return (int)total;
+        }
+
+        internal static int CheckedWireBytes(uint n, int elem, GenReader r, int wireElem)
+        {
+            if (wireElem > 0 && n > (uint)r.Remaining / (uint)wireElem)
+                throw new InvalidOperationException($"BrovVulk generic: array count {n} exceeds the payload.");
+            return CheckedBytes(n, elem);
+        }
+
+        internal static int CheckedStructArrayBytes(uint n, int sid, GenReader r)
+            => CheckedWireBytes(n, BrovVulkStructMeta.Sizes[sid], r, WireMinimum[sid]);
+
+        private static int[] WireMinimums()
+        {
+            int[] minimum = new int[BrovVulkStructMeta.Sizes.Length];
+            Array.Fill(minimum, -1);
+            for (int sid = 0; sid < minimum.Length; sid++)
+                WireMinimumOf(sid, minimum);
+            return minimum;
+        }
+
+        // Mirrors what RebuildAt reads for each member kind.
+        private static int WireMinimumOf(int sid, int[] minimum)
+        {
+            if (minimum[sid] >= 0)
+                return minimum[sid];
+
+            int bytes = 0;
+            foreach (BvkM d in BrovVulkStructMeta.Members[sid])
+            {
+                bytes += d.Kind switch
+                {
+                    BvkMK.Scalar => d.Size,
+                    BvkMK.StructValue => WireMinimumOf(d.Sub, minimum),
+                    BvkMK.Ignore or BvkMK.SelectArray => 0,
+                    _ => 4,
+                };
+            }
+
+            return minimum[sid] = bytes;
         }
 
         private static void VerifyArrayLen(IntPtr dst, in BvkM d, uint n)
@@ -129,7 +171,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                         if (n > 0)
                         {
                             int esz = BrovVulkStructMeta.Sizes[d.Sub];
-                            int bytes = CheckedBytes(n, esz);
+                            int bytes = CheckedStructArrayBytes(n, d.Sub, r);
                             IntPtr arr = st.Alloc(bytes);
                             for (uint k = 0; k < n; k++)
                                 RebuildAt(d.Sub, r, st, arr + (int)(k * (uint)esz));
@@ -144,7 +186,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                         VerifyArrayLen(dst, d, n);
                         if (n > 0)
                         {
-                            IntPtr arr = st.Alloc(CheckedBytes(n, 8));
+                            IntPtr arr = st.Alloc(CheckedWireBytes(n, 8, r, 4));
                             for (uint k = 0; k < n; k++)
                             {
                                 IntPtr h = st.Lookup(r.ReadU32(), d.HandleType);
@@ -165,7 +207,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                         VerifyArrayLen(dst, d, n);
                         if (n > 0)
                         {
-                            int bytes = CheckedBytes(n, d.Size);
+                            int bytes = CheckedWireBytes(n, d.Size, r, d.Size);
                             IntPtr arr = st.Alloc(bytes);
                             r.CopyInto(arr, (uint)bytes);
                             *(IntPtr*)fp = arr;
@@ -178,7 +220,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                         uint l = r.ReadU32();
                         if (l > 0)
                         {
-                            IntPtr s = st.Alloc(CheckedBytes(l, 1) + 1);
+                            IntPtr s = st.Alloc(CheckedWireBytes(l, 1, r, 1) + 1);
                             r.CopyInto(s, l);
                             *(IntPtr*)fp = s;
                         }
@@ -191,11 +233,11 @@ namespace Brovan.Core.Emulation.OS.Windows
                         VerifyArrayLen(dst, d, n);
                         if (n > 0)
                         {
-                            IntPtr arr = st.Alloc(CheckedBytes(n, 8));
+                            IntPtr arr = st.Alloc(CheckedWireBytes(n, 8, r, 4));
                             for (uint k = 0; k < n; k++)
                             {
                                 uint l = r.ReadU32();
-                                IntPtr s = st.Alloc(CheckedBytes(l, 1) + 1);
+                                IntPtr s = st.Alloc(CheckedWireBytes(l, 1, r, 1) + 1);
                                 if (l > 0) r.CopyInto(s, l);
                                 *(IntPtr*)(arr + (int)(k * 8)) = s;
                             }
@@ -212,7 +254,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                             throw new InvalidOperationException("BrovVulk generic: blob length mismatch.");
                         if (n > 0)
                         {
-                            IntPtr s = st.Alloc(CheckedBytes(n, 1));
+                            IntPtr s = st.Alloc(CheckedWireBytes(n, 1, r, 1));
                             r.CopyInto(s, n);
                             *(IntPtr*)fp = s;
                         }
@@ -230,14 +272,14 @@ namespace Brovan.Core.Emulation.OS.Windows
                             if (n > 0 && d.Sub >= 0)
                             {
                                 int esz = BrovVulkStructMeta.Sizes[d.Sub];
-                                IntPtr arr = st.Alloc(CheckedBytes(n, esz));
+                                IntPtr arr = st.Alloc(CheckedStructArrayBytes(n, d.Sub, r));
                                 for (uint k = 0; k < n; k++)
                                     RebuildAt(d.Sub, r, st, arr + (int)(k * (uint)esz));
                                 *(IntPtr*)fp = arr;
                             }
                             else if (n > 0)
                             {
-                                IntPtr arr = st.Alloc(CheckedBytes(n, 8));
+                                IntPtr arr = st.Alloc(CheckedWireBytes(n, 8, r, 4));
                                 for (uint k = 0; k < n; k++)
                                     *(IntPtr*)(arr + (int)(k * 8)) = st.Lookup(r.ReadU32(), d.HandleType);
                                 *(IntPtr*)fp = arr;

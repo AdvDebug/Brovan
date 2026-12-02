@@ -235,6 +235,9 @@ namespace Brovan.Core.Emulation.OS.Windows
                 uint Handle = 0;
                 if (Posted)
                 {
+                    if (!BrovVulkGenDispatch.MayPost.Contains(SubId))
+                        throw new InvalidOperationException($"BrovVulk posted: {CommandName(SubId)} is not a posted command.");
+
                     uint SubLen = Reader.ReadU32();
                     if (SubLen > (uint)Reader.Remaining)
                         throw new InvalidOperationException($"BrovVulk posted: sub-command length {SubLen} exceeds the batch.");

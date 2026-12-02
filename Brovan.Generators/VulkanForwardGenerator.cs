@@ -2161,7 +2161,7 @@ namespace Brovan.Generators
                     if (m.Structs.ContainsKey(p.Type))
                     {
                         int sid = StructId[p.Type];
-                        b.Append("                if (").Append(local).Append("n > 0) { int esz").Append(i).Append(" = BrovVulkStructMeta.Sizes[").Append(sid).Append("]; ").Append(local).Append(" = st.Alloc(BrovVulkGenStruct.CheckedBytes(").Append(local).Append("n, esz").Append(i).Append(")); for (uint k = 0; k < ").Append(local).Append("n; k++) BrovVulkGenStruct.RebuildAt(").Append(sid).Append(", r, st, ").Append(local).Append(" + (int)(k * (uint)esz").Append(i).Append(")); }\n");
+                        b.Append("                if (").Append(local).Append("n > 0) { int esz").Append(i).Append(" = BrovVulkStructMeta.Sizes[").Append(sid).Append("]; ").Append(local).Append(" = st.Alloc(BrovVulkGenStruct.CheckedStructArrayBytes(").Append(local).Append("n, ").Append(sid).Append(", r)); for (uint k = 0; k < ").Append(local).Append("n; k++) BrovVulkGenStruct.RebuildAt(").Append(sid).Append(", r, st, ").Append(local).Append(" + (int)(k * (uint)esz").Append(i).Append(")); }\n");
                     }
                     else if (m.Handles.ContainsKey(p.Type))
                     {
@@ -2169,18 +2169,18 @@ namespace Brovan.Generators
                         if (freeArr)
                         {
                             b.Append("                System.IntPtr ").Append(local).Append("ids = System.IntPtr.Zero;\n");
-                            b.Append("                if (").Append(local).Append("n > 0) { ").Append(local).Append(" = st.Alloc(BrovVulkGenStruct.CheckedBytes(").Append(local).Append("n, 8)); ").Append(local).Append("ids = st.Alloc(BrovVulkGenStruct.CheckedBytes(").Append(local).Append("n, 4)); for (uint k = 0; k < ").Append(local).Append("n; k++) { uint gid = r.ReadU32(); *(uint*)(").Append(local).Append("ids + (int)(k * 4)) = gid; *(System.IntPtr*)(").Append(local).Append(" + (int)(k * 8)) = st.Lookup(gid, \"").Append(p.Type).Append("\"); } }\n");
+                            b.Append("                if (").Append(local).Append("n > 0) { ").Append(local).Append(" = st.Alloc(BrovVulkGenStruct.CheckedWireBytes(").Append(local).Append("n, 8, r, 4)); ").Append(local).Append("ids =st.Alloc(BrovVulkGenStruct.CheckedBytes(").Append(local).Append("n, 4)); for (uint k = 0; k < ").Append(local).Append("n; k++) { uint gid = r.ReadU32(); *(uint*)(").Append(local).Append("ids + (int)(k * 4)) = gid; *(System.IntPtr*)(").Append(local).Append(" + (int)(k * 8)) = st.Lookup(gid, \"").Append(p.Type).Append("\"); } }\n");
                             post.Add("                for (uint k = 0; k < " + local + "n; k++) st.Forget(*(uint*)(" + local + "ids + (int)(k * 4)));");
                         }
                         else
                         {
-                            b.Append("                if (").Append(local).Append("n > 0) { ").Append(local).Append(" = st.Alloc(BrovVulkGenStruct.CheckedBytes(").Append(local).Append("n, 8)); for (uint k = 0; k < ").Append(local).Append("n; k++) *(System.IntPtr*)(").Append(local).Append(" + (int)(k * 8)) = st.").Append(p.OptionalElement ? "Lookup" : "LookupRequired").Append("(r.ReadU32(), \"").Append(p.Type).Append("\"); }\n");
+                            b.Append("                if (").Append(local).Append("n > 0) { ").Append(local).Append(" = st.Alloc(BrovVulkGenStruct.CheckedWireBytes(").Append(local).Append("n, 8, r, 4)); for (uint k = 0; k < ").Append(local).Append("n; k++) *(System.IntPtr*)(").Append(local).Append(" + (int)(k * 8)) = st.").Append(p.OptionalElement ? "Lookup" : "LookupRequired").Append("(r.ReadU32(), \"").Append(p.Type).Append("\"); }\n");
                         }
                     }
                     else
                     {
                         int w = ScalarWidth(m, p.Type);
-                        b.Append("                if (").Append(local).Append("n > 0) { int bytes").Append(i).Append(" = BrovVulkGenStruct.CheckedBytes(").Append(local).Append("n, ").Append(w).Append("); ").Append(local).Append(" = st.Alloc(bytes").Append(i).Append("); r.CopyInto(").Append(local).Append(", (uint)bytes").Append(i).Append("); }\n");
+                        b.Append("                if (").Append(local).Append("n > 0) { int bytes").Append(i).Append(" = BrovVulkGenStruct.CheckedWireBytes(").Append(local).Append("n, ").Append(w).Append(", r, ").Append(w).Append("); ").Append(local).Append(" = st.Alloc(bytes").Append(i).Append("); r.CopyInto(").Append(local).Append(", (uint)bytes").Append(i).Append("); }\n");
                     }
                     callArgs.Add(local);
                 }
@@ -2206,7 +2206,7 @@ namespace Brovan.Generators
                         check.Add("                if (rr >= 0) for (uint k = 0; k < " + local + "n; k++) if (System.Runtime.InteropServices.Marshal.ReadIntPtr(" + local + ", (int)k * 8) == System.IntPtr.Zero) { rr = -3; break; }");
                     if (GuestIds.Contains(c.Name))
                     {
-                        b.Append("                System.IntPtr ").Append(local).Append("ids = ").Append(local).Append("n > 0 ? st.Alloc(BrovVulkGenStruct.CheckedBytes(").Append(local).Append("n, 4)) : System.IntPtr.Zero;\n");
+                        b.Append("                System.IntPtr ").Append(local).Append("ids = ").Append(local).Append("n > 0 ? st.Alloc(BrovVulkGenStruct.CheckedWireBytes(").Append(local).Append("n, 4, r, 4)) : System.IntPtr.Zero;\n");
                         b.Append("                if (").Append(local).Append("n > 0) r.CopyInto(").Append(local).Append("ids, (uint)BrovVulkGenStruct.CheckedBytes(").Append(local).Append("n, 4));\n");
                         b.Append("                st.CheckGuestIds(").Append(local).Append("ids, ").Append(local).Append("n, \"").Append(p.Type).Append("\");\n");
                         post.Add("                if (rr >= 0) st.AddGuestIds(" + local + "ids, " + local + ", " + local + "n, \"" + p.Type + "\", " + ParentIdExpr(m, c, p.Type) + ");");
@@ -2252,7 +2252,7 @@ namespace Brovan.Generators
                     int lvIn = BlobLenIndex(m, c, p, i);
                     if (lvIn >= 0)
                         b.Append("                if (").Append(local).Append("n != (ulong)p").Append(lvIn).Append(") throw new System.InvalidOperationException(\"BrovVulk generic: blob length mismatch.\");\n");
-                    b.Append("                System.IntPtr ").Append(local).Append(" = ").Append(local).Append("n > 0 ? st.Alloc(BrovVulkGenStruct.CheckedBytes(").Append(local).Append("n, 1)) : System.IntPtr.Zero;\n");
+                    b.Append("                System.IntPtr ").Append(local).Append(" = ").Append(local).Append("n > 0 ? st.Alloc(BrovVulkGenStruct.CheckedWireBytes(").Append(local).Append("n, 1, r, 1)) : System.IntPtr.Zero;\n");
                     b.Append("                if (").Append(local).Append("n > 0) r.CopyInto(").Append(local).Append(", ").Append(local).Append("n);\n");
                     callArgs.Add(local);
                 }
@@ -4200,6 +4200,7 @@ namespace Brovan.Generators
             StringBuilder loseB = new StringBuilder();
             StringBuilder releaseB = new StringBuilder();
             StringBuilder guestIdB = new StringBuilder();
+            StringBuilder postB = new StringBuilder();
             StringBuilder procB = new StringBuilder();
             StringBuilder defB = new StringBuilder();
             defB.Append("LIBRARY vulkan-1\nEXPORTS\n");
@@ -4229,6 +4230,8 @@ namespace Brovan.Generators
                     releaseB.Append(i).Append("u, ");
                 if (GuestIds.Contains(c.Name))
                     guestIdB.Append(i).Append("u, ");
+                if (PostedCommands.Contains(c.Name) || GuestIds.Contains(c.Name))
+                    postB.Append(i).Append("u, ");
                 cb.Append(EmitGuestTrampoline(m, c)).Append("\n");
                 if (c.Name == "vkCreateWin32SurfaceKHR")
                     pb.Append("VKAPI_ATTR VkResult VKAPI_CALL vkCreateWin32SurfaceKHR(VkInstance instance, const VkWin32SurfaceCreateInfoKHR *pCreateInfo, const VkAllocationCallbacks *pAllocator, VkSurfaceKHR *pSurface);\n");
@@ -4254,6 +4257,7 @@ namespace Brovan.Generators
             db.Append("        internal static readonly System.Collections.Generic.HashSet<uint> MayLoseDevice = new System.Collections.Generic.HashSet<uint> { ").Append(loseB).AppendLine("};");
             db.Append("        internal static readonly System.Collections.Generic.HashSet<uint> ReleasesHandles = new System.Collections.Generic.HashSet<uint> { ").Append(releaseB).AppendLine("};");
             db.Append("        internal static readonly System.Collections.Generic.HashSet<uint> CreatesGuestIds = new System.Collections.Generic.HashSet<uint> { ").Append(guestIdB).AppendLine("};");
+            db.Append("        internal static readonly System.Collections.Generic.HashSet<uint> MayPost = new System.Collections.Generic.HashSet<uint> { ").Append(postB).AppendLine("};");
             db.AppendLine();
             db.AppendLine("        internal static void RunDeferredDestroy(uint id, System.IntPtr parent, System.IntPtr handle)");
             db.AppendLine("        {");
