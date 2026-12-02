@@ -28,9 +28,9 @@ static void brov_gen_lookup_inline(DisasContext *s)
 {
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
     struct uc_struct *uc = s->uc;
-    TCGv_i64 pc, tmp, key;
-    TCGv_ptr ent;
-    TCGLabel *miss;
+    TCGv_i64 pc, tmp, want;
+    TCGv_ptr ent, target;
+    TCGLabel *miss, *way1;
     uint32_t cf_mask;
     unsigned id;
 
@@ -63,11 +63,14 @@ static void brov_gen_lookup_inline(DisasContext *s)
     }
 
     miss = gen_new_label(tcg_ctx);
-    /* brcond is TCG_OPF_BB_END, so an ordinary temp is dead after a branch. */
-    pc = tcg_temp_local_new_i64(tcg_ctx);
-    tmp = tcg_temp_local_new_i64(tcg_ctx);
-    key = tcg_temp_local_new_i64(tcg_ctx);
+    way1 = gen_new_label(tcg_ctx);
+    /* brcond is TCG_OPF_BB_END, so an ordinary temp is dead after a branch. Only the key and the
+     * entry address cross one. */
+    want = tcg_temp_local_new_i64(tcg_ctx);
     ent = tcg_temp_local_new_ptr(tcg_ctx);
+    pc = tcg_temp_new_i64(tcg_ctx);
+    tmp = tcg_temp_new_i64(tcg_ctx);
+    target = tcg_temp_new_ptr(tcg_ctx);
 
     /* A non-flat code segment means eip is not the guest pc. */
     tcg_gen_ld_i64(tcg_ctx, tmp, tcg_ctx->cpu_env,
@@ -78,25 +81,30 @@ static void brov_gen_lookup_inline(DisasContext *s)
 
     tcg_gen_shri_i64(tcg_ctx, tmp, pc, BROV_JMP_HASH_SHIFT);
     tcg_gen_xor_i64(tcg_ctx, tmp, tmp, pc);
-    tcg_gen_andi_i64(tcg_ctx, tmp, tmp, BROV_JMP_MASK);
-    tcg_gen_shli_i64(tcg_ctx, tmp, tmp, BROV_JMP_ENTRY_SHIFT);
+    tcg_gen_andi_i64(tcg_ctx, tmp, tmp, BROV_JMP_SET_MASK);
+    tcg_gen_shli_i64(tcg_ctx, tmp, tmp, BROV_JMP_SET_SHIFT);
     tcg_gen_addi_i64(tcg_ctx, tmp, tmp, BROV_TAIL_ENV_OFF + (intptr_t)offsetof(brov_proc_tail, jmp));
     tcg_gen_trunc_i64_ptr(tcg_ctx, ent, tmp);
     tcg_gen_add_ptr(tcg_ctx, ent, ent, tcg_ctx->cpu_env);
+    tcg_gen_ori_i64(tcg_ctx, want, pc, (uint64_t)id << BROV_JMP_ID_SHIFT);
 
-    tcg_gen_ld_i64(tcg_ctx, key, ent, offsetof(brov_jmp_entry, key));
-    tcg_gen_ori_i64(tcg_ctx, tmp, pc, (uint64_t)id << BROV_JMP_ID_SHIFT);
-    tcg_gen_brcond_i64(tcg_ctx, TCG_COND_NE, key, tmp, miss);
+    tcg_gen_ld_i64(tcg_ctx, tmp, ent, offsetof(brov_jmp_entry, key));
+    tcg_gen_brcond_i64(tcg_ctx, TCG_COND_NE, tmp, want, way1);
+    tcg_gen_ld_ptr(tcg_ctx, target, ent, offsetof(brov_jmp_entry, tc_ptr));
+    tcg_gen_op1i(tcg_ctx, INDEX_op_goto_ptr, tcgv_ptr_arg(tcg_ctx, target));
 
-    tcg_gen_ld_i64(tcg_ctx, key, ent, offsetof(brov_jmp_entry, tc_ptr));
-    tcg_gen_trunc_i64_ptr(tcg_ctx, ent, key);
-    tcg_gen_op1i(tcg_ctx, INDEX_op_goto_ptr, tcgv_ptr_arg(tcg_ctx, ent));
+    gen_set_label(tcg_ctx, way1);
+    tcg_gen_ld_i64(tcg_ctx, tmp, ent, sizeof(brov_jmp_entry) + offsetof(brov_jmp_entry, key));
+    tcg_gen_brcond_i64(tcg_ctx, TCG_COND_NE, tmp, want, miss);
+    tcg_gen_ld_ptr(tcg_ctx, target, ent, sizeof(brov_jmp_entry) + offsetof(brov_jmp_entry, tc_ptr));
+    tcg_gen_op1i(tcg_ctx, INDEX_op_goto_ptr, tcgv_ptr_arg(tcg_ctx, target));
 
     gen_set_label(tcg_ctx, miss);
-    tcg_temp_free_ptr(tcg_ctx, ent);
-    tcg_temp_free_i64(tcg_ctx, key);
+    tcg_temp_free_ptr(tcg_ctx, target);
     tcg_temp_free_i64(tcg_ctx, tmp);
     tcg_temp_free_i64(tcg_ctx, pc);
+    tcg_temp_free_ptr(tcg_ctx, ent);
+    tcg_temp_free_i64(tcg_ctx, want);
 
     tcg_gen_lookup_and_goto_ptr(tcg_ctx);
 }

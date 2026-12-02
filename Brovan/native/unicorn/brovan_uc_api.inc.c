@@ -1642,20 +1642,26 @@ unsigned brov_flagkey(struct uc_struct *uc, uint32_t flags, uint32_t cf_mask)
     return id;
 }
 
-/* Unconditional and by index, in every processor's table. tb_phys_invalidate clears its jump cache slot only when
- * the slot still holds the block, but this table can hold it when the jump cache no longer does.
+QEMU_BUILD_BUG_ON(sizeof(brov_jmp_entry) != 1u << BROV_JMP_ENTRY_SHIFT);
+QEMU_BUILD_BUG_ON(offsetof(brov_proc_tail, jmp) % (BROV_JMP_WAYS << BROV_JMP_ENTRY_SHIFT) != 0);
+
+/* Unconditional and by set, both ways, in every processor's table. tb_phys_invalidate clears its jump cache slot only
+ * when the slot still holds the block, but this table can hold it when the jump cache no longer does.
  *
  * Other processors read their tables while this runs, so only the key is cleared. A reader between its key and
  * tc_ptr loads still jumps to the old block, whose code stays until a flush. The fence orders CF_INVALID before the
  * clears, against the owner's recheck in brov_lookup_tb_ptr. */
 void brov_jmp_clear_pc(struct uc_struct *uc, uint64_t pc)
 {
-    unsigned slot = brov_jmp_slot(pc);
+    unsigned set = brov_jmp_set(pc);
     uint32_t i;
+    unsigned w;
 
     smp_mb();
     for (i = 0; i < uc->brov_cpu_count; i++) {
-        atomic_set(&uc->brov_cpus[i]->brov_run.tail->jmp[slot].key, 0);
+        for (w = 0; w < BROV_JMP_WAYS; w++) {
+            atomic_set(&uc->brov_cpus[i]->brov_run.tail->jmp[set + w].key, 0);
+        }
     }
 }
 

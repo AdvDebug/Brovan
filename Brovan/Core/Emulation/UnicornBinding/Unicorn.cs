@@ -2072,10 +2072,11 @@ namespace Brovan.Core.Emulation
 
         private const string StepStatsVariable = "BROVAN_UNICORN_SMP_STATS";
         private static readonly bool StepStatsEnabled = Environment.GetEnvironmentVariable(StepStatsVariable) == "1";
-        // brov_processor_counts: the reasons an exclusive step ran, the events with several processors, then the RCPC
-        // accesses translated and those that took the slow path unaligned.
+        // brov_processor_counts: the reasons an exclusive step ran, the events with several processors, the RCPC
+        // accesses translated and those that took the slow path unaligned, then the lookup helper's jump table hits,
+        // its block lookups and its fills that replaced a live entry.
         private const int StepReasons = 5;
-        private const int ProcessorCounts = 12;
+        private const int ProcessorCounts = 15;
         private const ulong StepReportInterval = 256;
         private const long StepReportMs = 10000;
         private static int _stepReadRefused;
@@ -2150,7 +2151,10 @@ namespace Brovan.Core.Emulation
                     .Append("), pending-flush exits ").Append(Counts[8])
                     .Append(", stores into pages another mapping executes ").Append(Counts[9])
                     .Append(", RCPC accesses ").Append(Counts[10])
-                    .Append(" (unaligned through the slow path ").Append(Counts[11]).Append(");");
+                    .Append(" (unaligned through the slow path ").Append(Counts[11])
+                    .Append("), lookup helper: jump table hits ").Append(Counts[12])
+                    .Append(", block lookups ").Append(Counts[13])
+                    .Append(", fills that replaced a live entry ").Append(Counts[14]).Append(';');
             }
             Text.Append(" regions mapped twice ").Append(CountAliasedRegions()).Append('.');
         }

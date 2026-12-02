@@ -10,14 +10,14 @@ enum {
     BROV_STUB_CMP_X5_X16 = 0xeb1000bf,
     BROV_STUB_CMP_X5_X1 = 0xeb0100bf,
     BROV_STUB_EOR_X3_X1_LSR = 0xca414023,
-    BROV_STUB_ADD_X3_X7_LSL = 0x8b0310e3,
+    BROV_STUB_ADD_X3_X7_LSL = 0x8b0314e3,
     BROV_STUB_ORR_X1_X1_X6 = 0xaa060021,
     BROV_STUB_B_NE = 0x54000001,
     BROV_STUB_CBZ_X0 = 0xb4000000,
 };
 
 QEMU_BUILD_BUG_ON(BROV_JMP_HASH_SHIFT != 16);
-QEMU_BUILD_BUG_ON(BROV_JMP_ENTRY_SHIFT != 4);
+QEMU_BUILD_BUG_ON(BROV_JMP_ENTRY_SHIFT != 4 || BROV_JMP_WAYS != 2 || BROV_JMP_SET_SHIFT != 5);
 QEMU_BUILD_BUG_ON(offsetof(brov_jmp_entry, tc_ptr) != 0 || offsetof(brov_jmp_entry, key) != 8);
 QEMU_BUILD_BUG_ON(offsetof(brov_lookup_state, flags) != 0 || offsetof(brov_lookup_state, key) != 8 ||
                   offsetof(brov_lookup_state, table) != 16);
@@ -35,7 +35,8 @@ static void brov_lookup_stub_tail(TCGContext *s)
 static void brov_lookup_stub_emit(TCGContext *s)
 {
     struct uc_struct *uc = s->uc;
-    tcg_insn_unit *miss[3];
+    tcg_insn_unit *miss[4];
+    tcg_insn_unit *way1;
     unsigned i;
 
     s->brov_lookup_stub = NULL;
@@ -56,14 +57,23 @@ static void brov_lookup_stub_emit(TCGContext *s)
 
     tcg_out_ld(s, TCG_TYPE_I64, TCG_REG_X7, TCG_REG_X4, offsetof(brov_lookup_state, table));
     tcg_out32(s, BROV_STUB_EOR_X3_X1_LSR);
-    tcg_out_logicali(s, I3404_ANDI, TCG_TYPE_I64, TCG_REG_X3, TCG_REG_X3, BROV_JMP_MASK);
+    tcg_out_logicali(s, I3404_ANDI, TCG_TYPE_I64, TCG_REG_X3, TCG_REG_X3, BROV_JMP_SET_MASK);
     tcg_out32(s, BROV_STUB_ADD_X3_X7_LSL);
     tcg_out_insn(s, 3314, LDP, TCG_REG_X0, TCG_REG_X5, TCG_REG_X3, 0, 1, 0);
     tcg_out32(s, BROV_STUB_ORR_X1_X1_X6);
     tcg_out32(s, BROV_STUB_CMP_X5_X1);
-    miss[1] = s->code_ptr;
+    way1 = s->code_ptr;
     tcg_out32(s, BROV_STUB_B_NE);
+    miss[1] = s->code_ptr;
+    tcg_out32(s, BROV_STUB_CBZ_X0);
+    tcg_out_insn(s, 3207, RET, TCG_REG_LR);
+
+    reloc_pc19(way1, s->code_ptr);
+    tcg_out_insn(s, 3314, LDP, TCG_REG_X0, TCG_REG_X5, TCG_REG_X3, 16, 1, 0);
+    tcg_out32(s, BROV_STUB_CMP_X5_X1);
     miss[2] = s->code_ptr;
+    tcg_out32(s, BROV_STUB_B_NE);
+    miss[3] = s->code_ptr;
     tcg_out32(s, BROV_STUB_CBZ_X0);
     tcg_out_insn(s, 3207, RET, TCG_REG_LR);
 

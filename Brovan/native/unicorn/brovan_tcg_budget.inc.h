@@ -91,7 +91,7 @@ static inline bool brov_lookup_tb_ptr(CPUArchState *env, void **out)
     TranslationBlock *tb;
     target_ulong cs_base, pc;
     uint32_t flags, cf_mask;
-    unsigned id;
+    unsigned id, set;
 
     if (unlikely(uc->brov_jmp_off)) {
         return false;
@@ -103,7 +103,8 @@ static inline bool brov_lookup_tb_ptr(CPUArchState *env, void **out)
     }
 
     cpu_get_tb_cpu_state(env, &pc, &cs_base, &flags);
-    e = &tail->jmp[brov_jmp_slot((uint64_t)pc)];
+    set = brov_jmp_set((uint64_t)pc);
+    e = &tail->jmp[set];
 
     cf_mask = curr_cflags(uc) & ~CF_CLUSTER_MASK;
     cf_mask |= ((uint32_t)cpu->cluster_index) << CF_CLUSTER_SHIFT;
@@ -117,13 +118,20 @@ static inline bool brov_lookup_tb_ptr(CPUArchState *env, void **out)
 
     /* cs_base and the trace state are not in the key, so anything but a flat
      * code segment with tracing off takes the ordinary path. */
-    if (likely(id != 0 && e->tc_ptr != NULL &&
-               e->key == brov_jmp_key((uint64_t)pc, id) &&
-               cs_base == 0 && *cpu->trace_dstate == 0)) {
-        *out = (void *)e->tc_ptr;
-        return true;
+    if (likely(id != 0 && cs_base == 0 && *cpu->trace_dstate == 0)) {
+        uint64_t key = brov_jmp_key((uint64_t)pc, id);
+        unsigned w;
+
+        for (w = 0; w < BROV_JMP_WAYS; w++) {
+            if (e[w].tc_ptr != NULL && e[w].key == key) {
+                brov_proc_count(cpu, BROV_JMP_HELPER_HITS);
+                *out = (void *)e[w].tc_ptr;
+                return true;
+            }
+        }
     }
 
+    brov_proc_count(cpu, BROV_JMP_LOOKUPS);
     tb = tb_lookup__cpu_state(cpu, &pc, &cs_base, &flags, cf_mask);
     if (tb == NULL) {
         *out = uc->tcg_ctx->code_gen_epilogue;
@@ -131,6 +139,27 @@ static inline bool brov_lookup_tb_ptr(CPUArchState *env, void **out)
     }
 
     if (cs_base == 0 && *cpu->trace_dstate == 0 && id != 0) {
+        unsigned n = set / BROV_JMP_WAYS;
+        unsigned char *last = &tail->jmp_last[n >> 3];
+        unsigned char bit = (unsigned char)(1u << (n & 7));
+        unsigned way;
+
+        /* A full set loses the way that was not filled last, so two targets that share it both stay. An entry is
+         * only ever written in place, never moved, so the recheck below covers it. */
+        if (e[0].key == 0) {
+            way = 0;
+        } else if (e[1].key == 0) {
+            way = 1;
+        } else {
+            way = (*last & bit) ? 0 : 1;
+            brov_proc_count(cpu, BROV_JMP_EVICTS);
+        }
+        if (way) {
+            *last |= bit;
+        } else {
+            *last &= (unsigned char)~bit;
+        }
+        e += way;
         e->tc_ptr = tb->tc.ptr;
         atomic_set(&e->key, brov_jmp_key((uint64_t)pc, id));
         tail->jmp_dirty = 1;

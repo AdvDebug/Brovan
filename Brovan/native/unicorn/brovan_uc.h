@@ -307,11 +307,16 @@ struct brov_ops {
  * covers pc, flags and cflags together.
  *
  * Each processor has its own table, in the tail after its CPU object, so a block
- * reaches it at a fixed offset from env. */
-#define BROV_JMP_BITS 14
-#define BROV_JMP_SIZE (1u << BROV_JMP_BITS)
-#define BROV_JMP_MASK (BROV_JMP_SIZE - 1u)
+ * reaches it at a fixed offset from env.
+ *
+ * Two ways per set, side by side in one cache line, so two hot targets with the
+ * same hash do not evict each other. A probe tries way 0, then way 1. */
+#define BROV_JMP_SET_BITS 14
+#define BROV_JMP_WAYS 2u
+#define BROV_JMP_SIZE ((1u << BROV_JMP_SET_BITS) * BROV_JMP_WAYS)
+#define BROV_JMP_SET_MASK ((1u << BROV_JMP_SET_BITS) - 1u)
 #define BROV_JMP_ENTRY_SHIFT 4
+#define BROV_JMP_SET_SHIFT (BROV_JMP_ENTRY_SHIFT + 1)
 #define BROV_JMP_HASH_SHIFT 16
 #define BROV_JMP_ID_SHIFT 48
 #define BROV_JMP_FLAGSETS 64
@@ -343,6 +348,8 @@ typedef struct brov_proc_tail {
     unsigned jmp_flush;
     unsigned char jmp_dirty;
     brov_jmp_entry jmp[BROV_JMP_SIZE];
+    /* One bit per set, set when way 1 was filled last. Only the owner reads or writes it. */
+    unsigned char jmp_last[BROV_JMP_SIZE / BROV_JMP_WAYS / 8];
 } brov_proc_tail;
 
 #define BROV_TAIL_ALIGN 4096u
@@ -440,11 +447,11 @@ static inline bool brov_alias_next(const brov_alias_set *set, uintptr_t host, ui
     return false;
 }
 
-/* brovan_tcg_lookup.inc.h emits the same hash and key inline. The two must
- * agree or a block is taken for the wrong guest address. */
-static inline unsigned brov_jmp_slot(uint64_t pc)
+/* The index of way 0 of the set. brovan_tcg_lookup.inc.h and the lookup stub emit the
+ * same hash and key. They must agree or a block is taken for the wrong guest address. */
+static inline unsigned brov_jmp_set(uint64_t pc)
 {
-    return (unsigned)((pc ^ (pc >> BROV_JMP_HASH_SHIFT)) & BROV_JMP_MASK);
+    return (unsigned)((pc ^ (pc >> BROV_JMP_HASH_SHIFT)) & BROV_JMP_SET_MASK) * BROV_JMP_WAYS;
 }
 
 static inline uint64_t brov_jmp_key(uint64_t pc, unsigned id)
@@ -454,7 +461,8 @@ static inline uint64_t brov_jmp_key(uint64_t pc, unsigned id)
 
 /* One processor's counts, in the order brov_processor_counts gives them: why an exclusive step ran, then the events
  * with several processors, then the RCPC accesses translated and those that took the slow path unaligned
- * (brovan_order.inc.h). */
+ * (brovan_order.inc.h), then the lookup helper's answers from the jump table, its block lookups and its fills that
+ * replaced a live entry (brovan_tcg_budget.inc.h). */
 enum {
     BROV_ATOMIC_UNALIGNED,
     BROV_ATOMIC_PAGE,
@@ -468,6 +476,9 @@ enum {
     BROV_SMP_CODE_ALIAS_STORES,
     BROV_SMP_RCPC_ACCESSES,
     BROV_SMP_RCPC_UNALIGNED,
+    BROV_JMP_HELPER_HITS,
+    BROV_JMP_LOOKUPS,
+    BROV_JMP_EVICTS,
     BROV_PROC_COUNTS
 };
 #define BROV_ATOMIC_REASONS BROV_SMP_MAP_SYNCS
