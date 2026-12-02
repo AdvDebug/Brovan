@@ -259,8 +259,8 @@ namespace Brovan.Core.Emulation
                         if (PrintStats)
                             Utils.PrintHighlight(Describe(Before), true, false, true);
 
-                        // Start() and Dispose() can both land here; the audit is a full
-                        // scan of the buffer, so do not repeat it for nothing.
+                        // Start() and Dispose() can both land here; the audit scans the code
+                        // of every block, so do not repeat it for nothing.
                         if (Before.CodeGenUsed == SavedUsedBytes)
                             return;
 

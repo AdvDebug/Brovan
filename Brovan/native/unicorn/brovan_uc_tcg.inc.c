@@ -467,14 +467,116 @@ static bool brov_is_slot_value(struct uc_struct *uc, uint64_t v)
     return false;
 }
 
+static void brov_audit_at(struct uc_struct *uc, const brov_track_set *set, const uint8_t *code, size_t used, size_t i,
+                          bool dump, brov_audit_result_t *out)
+{
+    const char *name = NULL;
+    size_t lo, hi;
+    uint64_t v;
+
+    memcpy(&v, code + i, 8);
+    if (v < set->lo || v > set->hi) {
+        return;
+    }
+
+    lo = 0;
+    hi = set->count;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        if (set->items[mid].addr < v) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+
+    if (lo < set->count && set->items[lo].addr == v) {
+        name = set->items[lo].name;
+    } else if (v >= set->image_lo && v <= set->image_hi && !brov_is_slot_value(uc, v)) {
+        name = "unicorn image";
+    } else if (set->env_hi && v > set->env_lo && v < set->env_hi) {
+        name = "CPUArchState interior";
+    }
+
+    if (!name) {
+        return;
+    }
+    if (out->hit_count == 0) {
+        size_t n = strlen(name);
+        if (n >= sizeof(out->first_object)) {
+            n = sizeof(out->first_object) - 1;
+        }
+        memcpy(out->first_object, name, n);
+        out->first_offset = (uint64_t)i;
+        out->first_value = v;
+
+        /* On aarch64 a baked pointer sits in the aligned constant pool. The bytes around a hit
+         * tell a real one from a false one. */
+        size_t before = i > 16 ? 16 : i;
+        size_t span = used - (i - before);
+        if (span > sizeof(out->first_context)) {
+            span = sizeof(out->first_context);
+        }
+        memcpy(out->first_context, code + (i - before), span);
+        out->first_context_before = (uint32_t)before;
+        out->first_context_bytes = (uint32_t)span;
+    }
+    if (dump && out->hit_count < 32) {
+        size_t ctx = i > 8 ? i - 8 : 0;
+        int b;
+        fprintf(stderr, "[brov-audit] +0x%08zx %016llx (%s) image%+lld ctx:",
+                i, (unsigned long long)v, name,
+                (long long)(v - (uint64_t)brov_image_base()));
+        for (b = 0; b < 24 && ctx + b < used; b++) {
+            fprintf(stderr, "%s%02x", ctx + b == i ? " |" : " ", code[ctx + b]);
+        }
+        fprintf(stderr, "\n");
+    }
+    out->hit_count++;
+}
+
+typedef struct {
+    struct uc_struct *uc;
+    const brov_track_set *set;
+    const uint8_t *code;
+    size_t used;
+    bool dump;
+    brov_audit_result_t *out;
+} brov_audit_walk;
+
+/* Every block, kept or not: a block the save drops can still hold code that kept blocks call, such as a copy of the
+ * pin stubs. */
+static gboolean brov_audit_tb(gpointer key, gpointer value, gpointer data)
+{
+    brov_audit_walk *w = (brov_audit_walk *)data;
+    const TranslationBlock *tb = (const TranslationBlock *)value;
+    const uint8_t *ptr = (const uint8_t *)tb->tc.ptr;
+    size_t start, end, i;
+
+    (void)key;
+    if (ptr < w->code || ptr >= w->code + w->used) {
+        return FALSE;
+    }
+    start = (size_t)(ptr - w->code);
+    end = start + tb->tc.size;
+    if (end > w->used) {
+        end = w->used;
+    }
+    for (i = start; i + 8 <= end; i++) {
+        brov_audit_at(w->uc, w->set, w->code, w->used, i, w->dump, w->out);
+    }
+    return FALSE;
+}
+
+/* Only the code of each block. A block's header and its restore data hold no generated code, and a 32-bit field
+ * there read together with the bytes around it can look like a pointer. */
 static int brov_audit_impl(struct uc_struct *uc, brov_audit_result_t *out)
 {
     TCGContext *s = uc->tcg_ctx;
     const uint8_t *code = (const uint8_t *)s->code_gen_buffer;
     size_t used = (size_t)((uint8_t *)s->code_gen_ptr - (uint8_t *)s->code_gen_buffer);
     brov_track_set set;
-    size_t i;
-    bool dump = brov_dump();
+    brov_audit_walk walk;
 
     out->hit_count = 0;
     out->first_offset = 0;
@@ -490,71 +592,13 @@ static int brov_audit_impl(struct uc_struct *uc, brov_audit_result_t *out)
     if (!brov_build_track_set(uc, &set)) {
         return UC_ERR_NOMEM;
     }
-
-    for (i = 0; i + 8 <= used; i++) {
-        const char *name = NULL;
-        size_t lo, hi;
-        uint64_t v;
-
-        memcpy(&v, code + i, 8);
-        if (v < set.lo || v > set.hi) {
-            continue;
-        }
-
-        lo = 0;
-        hi = set.count;
-        while (lo < hi) {
-            size_t mid = lo + (hi - lo) / 2;
-            if (set.items[mid].addr < v) {
-                lo = mid + 1;
-            } else {
-                hi = mid;
-            }
-        }
-
-        if (lo < set.count && set.items[lo].addr == v) {
-            name = set.items[lo].name;
-        } else if (v >= set.image_lo && v <= set.image_hi && !brov_is_slot_value(uc, v)) {
-            name = "unicorn image";
-        } else if (set.env_hi && v > set.env_lo && v < set.env_hi) {
-            name = "CPUArchState interior";
-        }
-
-        if (name) {
-            if (out->hit_count == 0) {
-                size_t n = strlen(name);
-                if (n >= sizeof(out->first_object)) {
-                    n = sizeof(out->first_object) - 1;
-                }
-                memcpy(out->first_object, name, n);
-                out->first_offset = (uint64_t)i;
-                out->first_value = v;
-
-                /* On aarch64 a baked pointer sits in the aligned constant pool. The bytes around a hit
-                 * tell a real one from a false one. */
-                size_t before = i > 16 ? 16 : i;
-                size_t span = used - (i - before);
-                if (span > sizeof(out->first_context)) {
-                    span = sizeof(out->first_context);
-                }
-                memcpy(out->first_context, code + (i - before), span);
-                out->first_context_before = (uint32_t)before;
-                out->first_context_bytes = (uint32_t)span;
-            }
-            if (dump && out->hit_count < 32) {
-                size_t ctx = i > 8 ? i - 8 : 0;
-                int b;
-                fprintf(stderr, "[brov-audit] +0x%08zx %016llx (%s) image%+lld ctx:",
-                        i, (unsigned long long)v, name,
-                        (long long)(v - (uint64_t)brov_image_base()));
-                for (b = 0; b < 24 && ctx + b < used; b++) {
-                    fprintf(stderr, "%s%02x", ctx + b == i ? " |" : " ", code[ctx + b]);
-                }
-                fprintf(stderr, "\n");
-            }
-            out->hit_count++;
-        }
-    }
+    walk.uc = uc;
+    walk.set = &set;
+    walk.code = code;
+    walk.used = used;
+    walk.dump = brov_dump();
+    walk.out = out;
+    tcg_tb_foreach(s, brov_audit_tb, &walk);
 
     free(set.items);
     return UC_ERR_OK;
