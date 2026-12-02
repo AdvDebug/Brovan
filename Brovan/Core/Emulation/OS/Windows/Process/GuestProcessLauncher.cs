@@ -1,6 +1,7 @@
 ﻿using System.Buffers;
 using System.Buffers.Binary;
 using System.Diagnostics;
+using System.Net;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -766,6 +767,11 @@ namespace Brovan.Core.Emulation.OS.Windows
             else if (!string.IsNullOrEmpty(UnicornCodeCache.CacheDirectory))
                 Arguments.Add($"--jit-cache={UnicornCodeCache.CacheDirectory}");
 
+            NetworkAccessPolicy Policy = Instance.Settings.GetNetworkPolicy();
+            Arguments.Add($"--net={Policy.Mode.ToString().ToLowerInvariant()}");
+            foreach (IPAddress Allowed in Policy.Allowed)
+                Arguments.Add($"--net-allow={Allowed}");
+
             ForwardHostOptions(Arguments);
 
             Arguments.Add("-c");
@@ -781,21 +787,9 @@ namespace Brovan.Core.Emulation.OS.Windows
             {
                 string Argument = HostArguments[i];
 
-                if (Argument.StartsWith("--net=", StringComparison.OrdinalIgnoreCase) ||
-                    Argument.StartsWith("--net-allow=", StringComparison.OrdinalIgnoreCase) ||
-                    Argument.Equals("-q", StringComparison.OrdinalIgnoreCase) ||
+                if (Argument.Equals("-q", StringComparison.OrdinalIgnoreCase) ||
                     Argument.Equals("--quick", StringComparison.OrdinalIgnoreCase))
-                {
                     Arguments.Add(Argument);
-                    continue;
-                }
-
-                if ((Argument.Equals("--net", StringComparison.OrdinalIgnoreCase) ||
-                     Argument.Equals("--net-allow", StringComparison.OrdinalIgnoreCase)) && i + 1 < HostArguments.Length)
-                {
-                    Arguments.Add(Argument);
-                    Arguments.Add(HostArguments[++i]);
-                }
             }
         }
 
