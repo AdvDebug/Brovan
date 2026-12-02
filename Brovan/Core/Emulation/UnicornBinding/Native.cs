@@ -287,7 +287,7 @@ namespace Brovan.Core.Emulation
         public static extern UCErrors brov_window_attach();
 
         [DllImport("unicorn", CallingConvention = CallingConvention.Cdecl)]
-        public static extern unsafe UCErrors brov_window_stats(ulong* counts, out IntPtr closeReason);
+        public static extern unsafe UCErrors brov_window_stats(ulong* counts, uint count, out IntPtr closeReason);
 
         [DllImport("unicorn", CallingConvention = CallingConvention.Cdecl)]
         public static extern IntPtr brov_backing_alloc(ulong size);

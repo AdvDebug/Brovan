@@ -487,6 +487,24 @@ insert-after|qemu/tcg/aarch64/tcg-target.h|#define TCG_TARGET_HAS_brov_vecmem   
 replace-all|qemu/tcg/aarch64/tcg-target.inc.c|static void add_qemu_ldst_label(TCGContext *s, bool is_ld, TCGMemOpIdx oi,|static TCGLabelQemuLdst *add_qemu_ldst_label(TCGContext *s, bool is_ld, TCGMemOpIdx oi,
 insert-after|qemu/tcg/aarch64/tcg-target.inc.c|label->label_ptr[0] = label_ptr;|    return label;
 
+# Window checks shared by accesses at a constant offset from each other (brovan_tcg_winreuse.inc.h). After
+# reachable_code_pass the aarch64 backend takes the window state of the block (brov_direct_block_begin), then the pass
+# runs; a keeping op's label holds its pointer.
+copy|brovan_winreuse_opc.inc.h|include/brovan_winreuse_opc.inc.h
+insert-after|qemu/include/tcg/tcg-opc.h|#include "brovan_fp_vec_opc.inc.h"|#include "brovan_winreuse_opc.inc.h"
+copy|brovan_tcg_winreuse.inc.h|include/brovan_tcg_winreuse.inc.h
+insert-before|qemu/tcg/tcg.c|static void reachable_code_pass(TCGContext *s)|#include "brovan_tcg_winreuse.inc.h"
+insert-after|qemu/tcg/tcg.c|reachable_code_pass(s);|#if defined(__aarch64__) /* brov: direct block */
+insert-after|qemu/tcg/tcg.c|#if defined(__aarch64__) /* brov: direct block */|    brov_direct_block_begin(s);
+insert-after|qemu/tcg/tcg.c|brov_direct_block_begin(s);|#endif /* brov: direct block */
+insert-after|qemu/tcg/tcg.c|#endif /* brov: direct block */|    brov_winreuse_pass(s);
+insert-after|qemu/tcg/aarch64/tcg-target.h|#define TCG_TARGET_HAS_brov_probe       1|#define TCG_TARGET_HAS_brov_winreuse    1
+insert-after|qemu/tcg/tcg-ldst.inc.c|tcg_insn_unit *brov_branch[2];|    int brov_win_p;
+insert-after|qemu/tcg/tcg-ldst.inc.c|int brov_win_p;|    int32_t brov_win_adj;
+insert-after|qemu/tcg/tcg-ldst.inc.c|l->brov_branch[0] = l->brov_branch[1] = NULL;|    l->brov_win_p = -1;
+insert-in-body|qemu/tcg/aarch64/tcg-target.inc.c|static const TCGTargetOpDef *tcg_target_op_def(TCGOpcode op)|    if (brov_winreuse_op_def(op)) { return brov_winreuse_op_def(op); }
+insert-in-body|qemu/tcg/aarch64/tcg-target.inc.c|static void tcg_out_op(TCGContext *s, TCGOpcode opc,|    if (brov_winreuse_out(s, opc, args, const_args)) { return; }
+
 # Parallel blocks (brovan_parallel.inc.h). curr_cflags gives CF_PARALLEL from the engine's flag, which
 # brov_set_parallel sets before the first block. Every caller passes its engine.
 copy|brovan_parallel.inc.h|include/brovan_parallel.inc.h

@@ -622,8 +622,9 @@ namespace Brovan.Core.Emulation
                 if (!UsesBackingFile)
                     return false;
 
-                ulong* Counts = stackalloc ulong[5];
-                return brov_window_stats(Counts, out IntPtr CloseReason) == UCErrors.UC_ERR_OK && CloseReason == IntPtr.Zero;
+                ulong* Counts = stackalloc ulong[(int)DirectWindowStats];
+                return brov_window_stats(Counts, DirectWindowStats, out IntPtr CloseReason) == UCErrors.UC_ERR_OK &&
+                       CloseReason == IntPtr.Zero;
             }
         }
 
@@ -2197,20 +2198,22 @@ namespace Brovan.Core.Emulation
             }
         }
 
+        private const uint DirectWindowStats = 9;
+
         private static unsafe void ReportDirectWindowState(bool Counters)
         {
             if (!UsesBackingFile)
                 return;
 
-            ulong* Counts = stackalloc ulong[5];
-            if (brov_window_stats(Counts, out IntPtr CloseReason) != UCErrors.UC_ERR_OK)
+            ulong* Counts = stackalloc ulong[(int)DirectWindowStats];
+            if (brov_window_stats(Counts, DirectWindowStats, out IntPtr CloseReason) != UCErrors.UC_ERR_OK)
                 return;
 
             if (CloseReason != IntPtr.Zero && Interlocked.Exchange(ref _directWindowCloseReported, 1) == 0)
                 Utils.LogError($"[Unicorn] The direct memory window closed: {Marshal.PtrToStringAnsi(CloseReason)}. Guest memory goes through the TLB from here on.");
 
             if (Counters)
-                Utils.LogError($"[Unicorn] Direct memory window: views {Counts[0]}, narrowed {Counts[1]}, widened {Counts[2]}, site faults {Counts[3]}, patched sites {Counts[4]}.");
+                Utils.LogError($"[Unicorn] Direct memory window: views {Counts[0]}, narrowed {Counts[1]}, widened {Counts[2]}, site faults {Counts[3]}, patched sites {Counts[4]}, reuse groups {Counts[5]}, reused sites {Counts[6]}, accesses not reused {Counts[7]}, faults at reused sites {Counts[8]}.");
         }
 
         private unsafe void CompleteFrees()

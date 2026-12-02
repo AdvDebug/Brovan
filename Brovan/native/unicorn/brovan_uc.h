@@ -12,7 +12,7 @@
 #include <stdbool.h>
 #include <stdlib.h>
 
-#define BROV_ABI_VERSION 9u
+#define BROV_ABI_VERSION 10u
 #define BROV_BLOB_MAGIC 0x4356524Bu /* "KRVC" */
 
 /* The guest backing file exists only on a host whose TCG backend emits direct guest memory accesses. */
@@ -32,6 +32,7 @@ void brov_window_narrow(struct uc_struct *uc, uint64_t guest, void *host);
 void brov_window_widen(struct uc_struct *uc, uint64_t guest, void *host, uint32_t perms);
 void brov_window_drop_write(struct uc_struct *uc, uint64_t guest, uint64_t size, uintptr_t host);
 uint64_t brov_window_emit_mask(void);
+void brov_window_note_reuse(uint32_t groups, uint32_t sites, uint32_t refused);
 void brov_window_bind(struct uc_struct *uc);
 void brov_window_note_site(void);
 bool brov_window_code_has_sites(void);
@@ -67,7 +68,9 @@ void brov_window_check_store(struct uc_struct *uc, uint64_t guest, void *host, u
     X(NO_XMM_GLOBALS)                                                          \
     X(NO_LRCPC)                                                                \
     X(NO_COLD_PROBE)                                                           \
-    X(NO_LD_NEWREG)
+    X(NO_LD_NEWREG)                                                            \
+    X(NO_WIN_REUSE)                                                            \
+    X(DIRECT_MEM_CHECK)
 
 #define BROV_SWITCH_ID(name) BROV_SWITCH_##name,
 #define BROV_SWITCH_ENV(name) "BROVAN_" #name,
@@ -574,6 +577,7 @@ typedef void (*brov_exclusive_give_fn)(void *user, uint32_t id);
     TCGv_i32 brov_budget;                                                      \
     TCGRegSet brov_ldst_kept;                                                  \
     TCGRegSet brov_ldst_live;                                                  \
+    uint64_t brov_win_mask;                                                    \
     TCGv_vec brov_xmm[BROV_XMM_MAX];                                           \
     uint16_t brov_xmm_first;                                                   \
     uint8_t brov_xmm_count;                                                    \

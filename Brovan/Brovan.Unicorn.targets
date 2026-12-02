@@ -54,6 +54,8 @@
     <UnicornPatchFile Include="$(UnicornPatchDir)brovan_tcg_pin_arm64.inc.c" />
     <UnicornPatchFile Include="$(UnicornPatchDir)brovan_helper_flags.inc.h" />
     <UnicornPatchFile Include="$(UnicornPatchDir)brovan_tcg_ldst_keep.inc.h" />
+    <UnicornPatchFile Include="$(UnicornPatchDir)brovan_tcg_winreuse.inc.h" />
+    <UnicornPatchFile Include="$(UnicornPatchDir)brovan_winreuse_opc.inc.h" />
     <UnicornPatchFile Include="$(UnicornPatchDir)brovan_tcg_xmm.inc.h" />
     <UnicornPatchFile Include="$(UnicornPatchDir)brovan_setjmp_win64.asm" />
     <UnicornPatchFile Include="$(UnicornPatchDir)brovan_setjmp_win64.h" />

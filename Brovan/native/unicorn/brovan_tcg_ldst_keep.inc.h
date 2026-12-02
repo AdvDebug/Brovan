@@ -54,6 +54,14 @@ static TCGRegSet brov_ldst_keep_set(const TCGContext *s, TCGOpcode opc)
     case INDEX_op_qemu_st_i64:
     case INDEX_op_qemu_ld_v128:
     case INDEX_op_qemu_st_v128:
+    case INDEX_op_qemu_ld_keep_i32:
+    case INDEX_op_qemu_ld_keep_i64:
+    case INDEX_op_qemu_st_keep_i32:
+    case INDEX_op_qemu_st_keep_i64:
+    case INDEX_op_qemu_ld_reuse_i32:
+    case INDEX_op_qemu_ld_reuse_i64:
+    case INDEX_op_qemu_st_reuse_i32:
+    case INDEX_op_qemu_st_reuse_i64:
         return s->brov_ldst_kept;
     default:
         return 0;

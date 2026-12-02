@@ -21,11 +21,8 @@ static void brov_direct_set_fault_pc(void *ctx, uintptr_t pc)
 }
 #endif
 
-/* A change here changes BROV_ABI_VERSION, because a blob with another mask would run past the guard. */
-#define BROV_WINDOW_BITS 37
-#define BROV_WINDOW_SIZE (1ull << BROV_WINDOW_BITS)
-#define BROV_WINDOW_GUARD 0x10000ull
 #define BROV_WINDOW_PAGE 0x1000ull
+#define BROV_WINDOW_STATS 9
 
 #define BROV_WINDOW_RECOUNT 4096
 #define BROV_WINDOW_HOST_HEADROOM 8192
@@ -59,6 +56,10 @@ static struct {
     uint64_t widened;
     uint64_t faults;
     uint64_t patches;
+    uint64_t reuse_groups;
+    uint64_t reuse_sites;
+    uint64_t reuse_refused;
+    uint64_t reuse_faults;
 } g_brov_window;
 
 static void brov_window_lock(void)
@@ -114,7 +115,7 @@ static uint32_t brov_window_pow2(uint32_t n)
 static void brov_window_release(void)
 {
     if (g_brov_window.base) {
-        munmap(g_brov_window.base, (size_t)(BROV_WINDOW_SIZE + BROV_WINDOW_GUARD));
+        munmap(g_brov_window.base - BROV_WINDOW_GUARD, (size_t)(BROV_WINDOW_SIZE + 2 * BROV_WINDOW_GUARD));
         g_brov_window.base = NULL;
     }
     free(g_brov_window.narrowed_pages);
@@ -138,12 +139,12 @@ static bool brov_window_reserve(uint32_t mapping_budget, uint32_t sites, uint32_
             mapping_budget = host_limit - BROV_WINDOW_HOST_HEADROOM;
         }
     }
-    p = mmap(NULL, (size_t)(BROV_WINDOW_SIZE + BROV_WINDOW_GUARD), PROT_NONE,
+    p = mmap(NULL, (size_t)(BROV_WINDOW_SIZE + 2 * BROV_WINDOW_GUARD), PROT_NONE,
              MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
     if (p == MAP_FAILED) {
         return false;
     }
-    g_brov_window.base = (uint8_t *)p;
+    g_brov_window.base = (uint8_t *)p + BROV_WINDOW_GUARD;
     g_brov_window.mapping_budget = mapping_budget;
     g_brov_window.narrowed_mask = brov_window_pow2(narrowed_pages) - 1;
     g_brov_window.site_mask = brov_window_pow2(sites) - 1;
@@ -534,14 +535,9 @@ void brov_window_widen(struct uc_struct *uc, uint64_t guest, void *host, uint32_
     brov_window_unlock();
 }
 
-static int brov_window_check_mode = -1;
-
 bool brov_window_checking(void)
 {
-    if (brov_window_check_mode < 0) {
-        brov_window_check_mode = getenv("BROVAN_DIRECT_MEM_CHECK") != NULL;
-    }
-    return brov_window_check_mode != 0;
+    return brov_switch_set(BROV_SWITCH_DIRECT_MEM_CHECK);
 }
 
 /* A store that the TLB keeps off its fast path must not be writable in the window. */
@@ -615,6 +611,9 @@ static void brov_window_count_site(uintptr_t pc, uintptr_t probe)
     uint32_t i = UINT32_MAX, empty = UINT32_MAX, fewest = home, k;
 
     g_brov_window.faults++;
+    if (brov_direct_site_marker(*(const uint32_t *)(pc - 4))) {
+        g_brov_window.reuse_faults++;
+    }
     for (k = 0; k < BROV_WINDOW_SITE_PROBES; k++) {
         uint32_t j = (home + k) & g_brov_window.site_mask;
 
@@ -663,7 +662,7 @@ static void brov_window_on_fault(int sig, siginfo_t *si, void *ctx)
     uint64_t code_size;
     uintptr_t probe;
 
-    if (g_brov_window.base && addr >= g_brov_window.base &&
+    if (g_brov_window.base && addr >= g_brov_window.base - BROV_WINDOW_GUARD &&
         addr < g_brov_window.base + BROV_WINDOW_SIZE + BROV_WINDOW_GUARD &&
         brov_reservation(&code_base, &code_size, NULL) &&
         (probe = brov_direct_site_probe(pc, (uintptr_t)code_base, (uintptr_t)(code_base + code_size))) != 0) {
@@ -720,20 +719,40 @@ uc_err brov_window_attach(void)
     return UC_ERR_OK;
 }
 
-UNICORN_EXPORT
-uc_err brov_window_stats(uint64_t *counts, const char **close_reason)
+/* Only translation adds, and translation is serialized. */
+void brov_window_note_reuse(uint32_t groups, uint32_t sites, uint32_t refused)
 {
+    atomic_set(&g_brov_window.reuse_groups, g_brov_window.reuse_groups + groups);
+    atomic_set(&g_brov_window.reuse_sites, g_brov_window.reuse_sites + sites);
+    atomic_set(&g_brov_window.reuse_refused, g_brov_window.reuse_refused + refused);
+}
+
+/* Fills the first count of: views, narrowed, widened, faults, patches, reuse groups, reused sites, accesses the
+ * reuse pass refused, faults at reused sites. */
+UNICORN_EXPORT
+uc_err brov_window_stats(uint64_t *counts, uint32_t count, const char **close_reason)
+{
+    uint64_t all[BROV_WINDOW_STATS];
+    uint32_t i;
+
     if (!counts || !close_reason || !g_brov_window.base) {
         return UC_ERR_RESOURCE;
     }
     brov_window_lock();
-    counts[0] = g_brov_window.views;
-    counts[1] = g_brov_window.narrowed;
-    counts[2] = g_brov_window.widened;
-    counts[3] = g_brov_window.faults;
-    counts[4] = g_brov_window.patches;
+    all[0] = g_brov_window.views;
+    all[1] = g_brov_window.narrowed;
+    all[2] = g_brov_window.widened;
+    all[3] = g_brov_window.faults;
+    all[4] = g_brov_window.patches;
+    all[5] = atomic_read(&g_brov_window.reuse_groups);
+    all[6] = atomic_read(&g_brov_window.reuse_sites);
+    all[7] = atomic_read(&g_brov_window.reuse_refused);
+    all[8] = g_brov_window.reuse_faults;
     *close_reason = g_brov_window.close_reason;
     brov_window_unlock();
+    for (i = 0; i < count && i < BROV_WINDOW_STATS; i++) {
+        counts[i] = all[i];
+    }
     return UC_ERR_OK;
 }
 
@@ -786,10 +805,18 @@ uc_err brov_window_attach(void)
     return UC_ERR_RESOURCE;
 }
 
+void brov_window_note_reuse(uint32_t groups, uint32_t sites, uint32_t refused)
+{
+    (void)groups;
+    (void)sites;
+    (void)refused;
+}
+
 UNICORN_EXPORT
-uc_err brov_window_stats(uint64_t *counts, const char **close_reason)
+uc_err brov_window_stats(uint64_t *counts, uint32_t count, const char **close_reason)
 {
     (void)counts;
+    (void)count;
     (void)close_reason;
     return UC_ERR_RESOURCE;
 }
