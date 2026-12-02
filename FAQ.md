@@ -130,7 +130,7 @@ Each has its place. Qiling offers a Python API and many CPU architectures. Brova
 | **Reading files** | On a Windows host, a Windows program can read your files, because that is how it finds its own data and the system DLLs. Reads look in `VirtualFS` first. On Linux and Android hosts, a program sees only `VirtualFS`, the imported Windows files and its own folder, which are read-only. |
 | **Windows vs Linux programs** | Each gets its own virtual file system and cannot see the other one. |
 | **Registry** | Windows programs use Brovan's own copy of the registry, in the `WinReg` folder. Your real registry is never changed. |
-| **Network** | By default a program can only connect to your own computer. `--net=full` allows everything, `--net=none` blocks even local connections, and `--net-allow=<ip>` allows one more address. |
+| **Network** | By default a program can only connect to your own computer. `--net=full` allows everything, `--net=none` blocks even local connections, and `--net-allow=<ip>` allows one more address. Steam games get Steam only with `--net=full`, because Steam's own connections cannot be filtered. |
 | **Processes** | When a Windows program starts another program, that one runs in its own Brovan instance, in the same sandbox. Linux programs cannot start new processes yet. |
 | **Drivers** | Brovan does not load kernel drivers, so a program cannot install one. |
 | **Console** | Escape sequences that could take over your terminal are filtered. Normal colors and text styling still work. |

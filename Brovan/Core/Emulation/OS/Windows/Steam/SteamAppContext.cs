@@ -33,6 +33,13 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             Context.AppId = AppId;
 
+            // The host client reaches the network where the policy cannot see the destination.
+            if (Instance.Settings.GetNetworkPolicy().Mode != NetworkAccessMode.Full)
+            {
+                Instance.TriggerEventMessage($"[BrovSteam] app {AppId} runs without Steam, which needs --net=full.", LogFlags.Issues);
+                return Context;
+            }
+
             if (!NativeSteamClient.TryStart(AppId, out string Error))
             {
                 Instance.TriggerEventMessage($"[BrovSteam] app {AppId} runs without Steam, {Error}.", LogFlags.Issues);
