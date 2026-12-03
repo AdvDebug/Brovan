@@ -70,7 +70,8 @@ void brov_window_check_store(struct uc_struct *uc, uint64_t guest, void *host, u
     X(NO_COLD_PROBE)                                                           \
     X(NO_LD_NEWREG)                                                            \
     X(NO_WIN_REUSE)                                                            \
-    X(DIRECT_MEM_CHECK)
+    X(DIRECT_MEM_CHECK)                                                        \
+    X(NO_SHORT_EXIT_CHECK)
 
 #define BROV_SWITCH_ID(name) BROV_SWITCH_##name,
 #define BROV_SWITCH_ENV(name) "BROVAN_" #name,
@@ -571,6 +572,8 @@ typedef void (*brov_exclusive_give_fn)(void *user, uint32_t id);
     uint64_t brov_pending_count;                                               \
     uint64_t brov_pending_flush;                                               \
     struct TCGLabel *brov_exitreq_label;                                       \
+    bool brov_exitreq_wide;                                                    \
+    bool brov_exitreq_folded;                                                  \
     struct TCGOp *brov_budget_insns;                                           \
     void *brov_lookup_stub;                                                    \
     void *brov_pin_stub[2];                                                    \

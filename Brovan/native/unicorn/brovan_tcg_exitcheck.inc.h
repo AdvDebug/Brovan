@@ -61,6 +61,7 @@ static inline void brov_gen_exit_check_start(TCGContext *tcg_ctx, TCGv_ptr puc,
     TCGv_i32 count;
 
     tcg_ctx->brov_budget_insns = NULL;
+    tcg_ctx->brov_exitreq_folded = false;
 
     /* Targets with delay slots pass a runtime flag the trailing block cannot see
      * once its temp is freed; leave those on the unconditional helper call, which
@@ -101,7 +102,6 @@ static inline void brov_gen_exit_check_end(TCGContext *tcg_ctx, int num_insns)
     }
 
     gen_set_label(tcg_ctx, tcg_ctx->brov_exitreq_label);
-    tcg_ctx->brov_exitreq_label = NULL;
 }
 
 #endif

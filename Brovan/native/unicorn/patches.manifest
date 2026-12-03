@@ -93,6 +93,10 @@ append|qemu/accel/tcg/translate-all.c|#include "brovan_uc_tcg.inc.c"
 
 # --- per-block exit poll: load+branch on the fast path, helper on the slow one
 insert-before|qemu/include/exec/gen-icount.h|static inline void gen_tb_start(TCGContext *tcg_ctx, TranslationBlock *tb)|#include "brovan_tcg_exitcheck.inc.h"
+insert-before|qemu/accel/tcg/translate-all.c|buffer_overflow:|    tcg_ctx->brov_exitreq_wide = false;
+insert-after|qemu/accel/tcg/translate-all.c|case -2:|            if (tcg_ctx->brov_exitreq_folded) { tcg_ctx->brov_exitreq_wide = true; goto tb_overflow; }
+insert-before|qemu/tcg/aarch64/tcg-target.inc.c|case R_AARCH64_CONDBR19:|    case R_AARCH64_TSTBR14: { ptrdiff_t offset = (tcg_insn_unit *)value - code_ptr; if (offset != sextract64(offset, 0, 14)) { return false; } *code_ptr = deposit32(*code_ptr, 5, 14, offset); return true; }
+insert-in-body|qemu/tcg/aarch64/tcg-target.inc.c|static void tcg_out_brcond(TCGContext *s, TCGType ext, TCGCond c, TCGArg a,|    if (l == s->brov_exitreq_label && ext == TCG_TYPE_I32 && c == TCG_COND_LT && b_const && b == 0 && !l->has_value && !s->brov_exitreq_wide && !brov_switch_set(BROV_SWITCH_NO_SHORT_EXIT_CHECK)) { tcg_out_reloc(s, s->code_ptr, R_AARCH64_TSTBR14, l, 0); tcg_out32(s, 0x37000000u + (31u << 19) + a); s->brov_exitreq_folded = true; return; }
 replace-all|qemu/include/exec/gen-icount.h|gen_helper_check_exit_request(tcg_ctx, puc, tmp);|brov_gen_exit_check_start(tcg_ctx, puc, tmp);
 replace-all|qemu/include/exec/gen-icount.h|tcg_gen_exit_tb(tcg_ctx, tb, TB_EXIT_REQUESTED);|brov_gen_exit_check_end(tcg_ctx, num_insns); tcg_gen_exit_tb(tcg_ctx, tb, TB_EXIT_REQUESTED);
 
