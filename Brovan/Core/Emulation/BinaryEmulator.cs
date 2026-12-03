@@ -2429,7 +2429,7 @@ namespace Brovan.Core.Emulation
         {
             using RankedLock.Scope SchedulerScope = SchedulerLock.EnterScope();
             if (WokenThread != null && MlfqLevels > 0)
-                EnqueueMlfqThread(WokenThread, MlfqReadyQueues, MlfqQueuedThreads, MlfqLevels, MlfqSchedulerTick);
+                EnqueueMlfqThread(WokenThread, MlfqReadyQueues, MlfqQueuedThreads, MlfqLevels, MlfqSchedulerTick, WokeThread: true);
             else
                 SchedulerRefreshRequested = true;
 
@@ -3429,7 +3429,7 @@ namespace Brovan.Core.Emulation
             if (Thread.State == EmulatedThreadState.Waiting && Thread.WaitActive && Thread.WaitDeadline != -1 && Thread.WaitDeadline < EarliestDeadline)
                 EarliestDeadline = Thread.WaitDeadline;
 
-            EnqueueMlfqThread(Thread, ReadyQueues, InQueue, Levels, SchedulerTick);
+            EnqueueMlfqThread(Thread, ReadyQueues, InQueue, Levels, SchedulerTick, WokeThread: Changed);
             return Changed;
         }
 
@@ -3775,7 +3775,8 @@ namespace Brovan.Core.Emulation
             }
         }
 
-        private void EnqueueMlfqThread(EmulatedThread t, Queue<int>[] ReadyQueues, HashSet<int> InQueue, int Levels, long SchedulerTick)
+        private void EnqueueMlfqThread(EmulatedThread t, Queue<int>[] ReadyQueues, HashSet<int> InQueue, int Levels, long SchedulerTick,
+            bool WokeThread = false)
         {
             using RankedLock.Scope SchedulerScope = SchedulerLock.EnterScope();
             if (t == null)
@@ -3794,9 +3795,8 @@ namespace Brovan.Core.Emulation
 
             ReadyQueues[Level].Enqueue(Tid);
 
-            // Any worker still awake reaches the queue within a slice, and a pulse for the same thread costs
-            // more in lock contention than the wait it saves. Only a fully parked guest has nobody to reach it.
-            if (IdleWorkers != 0 && IdleWorkers == SmpWorkerCount)
+            if (IdleWorkers != 0 && (IdleWorkers == SmpWorkerCount
+                || (WokeThread && InQueue.Count == 1 && IdleWorkers == SmpWorkerCount - 1)))
                 WakeIdleWorker();
         }
 
