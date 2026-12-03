@@ -1,6 +1,5 @@
 /* BROV_MO_V128 makes the TLB probe check the last of the 16 bytes, so an access that crosses a page takes
- * the slow path. The slow path makes two 8 byte accesses, which is what hooks, faults and stores into code
- * expect. No host returns 128 bits in a register, so the value passes through env. */
+ * the slow path. No host returns 128 bits in a register, so the value passes through env. */
 
 #define BROV_VECMEM_IDX_BITS 8
 #define BROV_VECMEM_INFO(ofs, idx) (((uint32_t)(ofs) << BROV_VECMEM_IDX_BITS) | (uint32_t)(idx))
@@ -28,13 +27,22 @@ static void brov_vecmem_ld_helper(CPUArchState *env, target_ulong addr,
     slot[1] = high;
 }
 
+#ifdef TARGET_I386
+void brov_store128(CPUArchState *env, target_ulong addr, uint64_t low, uint64_t high,
+                   TCGMemOpIdx oi, uintptr_t retaddr);
+#endif
+
 static void brov_vecmem_st_helper(CPUArchState *env, target_ulong addr,
                                   uint32_t info, uintptr_t retaddr)
 {
     uint64_t *slot = brov_vecmem_slot(env, info);
 
+#ifdef TARGET_I386
+    brov_store128(env, addr, slot[0], slot[1], brov_vecmem_oi(info), retaddr);
+#else
     helper_le_stq_mmu(env, addr, slot[0], brov_vecmem_oi(info), retaddr);
     helper_le_stq_mmu(env, addr + 8, slot[1], brov_vecmem_oi(info), retaddr);
+#endif
 }
 
 static bool brov_vecmem_is_ld(TCGOpcode opc, bool *is_ld)

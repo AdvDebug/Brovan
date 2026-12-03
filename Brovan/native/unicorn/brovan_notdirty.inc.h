@@ -396,4 +396,55 @@ static inline bool brov_store_discards(const MemoryRegion *mr, target_ulong *tlb
     return true;
 }
 
+static inline void store_helper(CPUArchState *env, target_ulong addr, uint64_t val,
+                                TCGMemOpIdx oi, uintptr_t retaddr, MemOp op,
+                                bool check_only, bool notify);
+
+static inline bool brov_store_crosses_page(struct uc_struct *uc, target_ulong addr, size_t size)
+{
+    return ((addr ^ (addr + size - 1)) & TARGET_PAGE_MASK) != 0;
+}
+
+static inline bool brov_check_store_tail(CPUArchState *env, target_ulong addr, target_ulong page2, size_t size,
+                                         size_t size2, uint64_t val, TCGMemOpIdx oi, uintptr_t retaddr, MemOp op)
+{
+#ifdef TARGET_I386
+    if (brov_store_crosses_page(env->uc, addr, size)) {
+        unsigned byte = memop_big_endian(op) ? size2 - 1 : size - size2;
+        store_helper(env, page2, (uint8_t)(val >> (byte * 8)), oi, retaddr, MO_UB, true, false);
+        return env_cpu(env)->brov_run.invalid_error == UC_ERR_OK;
+    }
+#endif
+    return true;
+}
+
+#ifdef TARGET_I386
+void brov_store128(CPUArchState *env, target_ulong addr, uint64_t low, uint64_t high,
+                   TCGMemOpIdx oi, uintptr_t retaddr)
+{
+    CPUState *cpu = env_cpu(env);
+    bool split = brov_store_crosses_page(cpu->uc, addr, 16);
+
+    if (split) {
+        store_helper(env, addr, low, oi, retaddr, MO_LEQ, true, true);
+        if (cpu->brov_run.invalid_error != UC_ERR_OK) {
+            return;
+        }
+        store_helper(env, addr + 8, high, oi, retaddr, MO_LEQ, true, true);
+        if (cpu->brov_run.invalid_error != UC_ERR_OK) {
+            return;
+        }
+    }
+    store_helper(env, addr, low, oi, retaddr, MO_LEQ, false, !split);
+    if (cpu->brov_run.invalid_error == UC_ERR_OK) {
+        store_helper(env, addr + 8, high, oi, retaddr, MO_LEQ, false, !split);
+    }
+}
+
+void helper_brov_st128(CPUArchState *env, target_ulong addr, uint64_t low, uint64_t high, uint32_t mem_index)
+{
+    brov_store128(env, addr, low, high, make_memop_idx(MO_LEQ, mem_index), GETPC());
+}
+#endif
+
 #endif

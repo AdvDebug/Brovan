@@ -816,8 +816,24 @@ static bool brov_gen_sto(DisasContext *s, int offset)
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
     TCGv_vec t;
 
-    if (!brov_vecmem_ok()) {
+    if (!TCG_TARGET_HAS_brov_vecmem || !TCG_TARGET_HAS_v128) {
         return false;
+    }
+    if (brov_switch_set(BROV_SWITCH_NO_VECMEM)) {
+        TCGv_i64 low = tcg_temp_new_i64(tcg_ctx);
+        TCGv_i64 high = tcg_temp_new_i64(tcg_ctx);
+        TCGv_i32 mem_index = tcg_const_i32(tcg_ctx, s->mem_index);
+
+        tcg_gen_ld_i64(tcg_ctx, low, tcg_ctx->cpu_env, offset + offsetof(ZMMReg, ZMM_Q(0)));
+        tcg_gen_ld_i64(tcg_ctx, high, tcg_ctx->cpu_env, offset + offsetof(ZMMReg, ZMM_Q(1)));
+        brov_gen_order_before(tcg_ctx, NULL, TCG_MO_LD_ST | TCG_MO_ST_ST);
+        gen_helper_brov_st128(tcg_ctx, tcg_ctx->cpu_env, s->A0, low, high, mem_index);
+        brov_gen_order_after(tcg_ctx);
+        check_exit_request(tcg_ctx);
+        tcg_temp_free_i32(tcg_ctx, mem_index);
+        tcg_temp_free_i64(tcg_ctx, high);
+        tcg_temp_free_i64(tcg_ctx, low);
+        return true;
     }
 
     t = tcg_temp_new_vec(tcg_ctx, TCG_TYPE_V128);
