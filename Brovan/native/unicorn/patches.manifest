@@ -739,6 +739,8 @@ replace-all|qemu/accel/tcg/cpu-exec.c|    tcg_tb_remove(cpu->uc->tcg_ctx, tb);| 
 replace-all|qemu/accel/tcg/cpu-exec.c|    mmap_lock();|    brov_tb_lock(cpu->uc);
 replace-all|qemu/accel/tcg/cpu-exec.c|    mmap_unlock();|    brov_tb_unlock(cpu->uc);
 replace-all|qemu/accel/tcg/cpu-exec.c|        tb_add_jump(last_tb, tb_exit, tb);|        if (brov_tb_chain_begin(cpu, last_tb, tb_exit, tb)) { tb_add_jump(last_tb, tb_exit, tb); brov_tb_unlock(cpu->uc); }
+replace-all|qemu/tcg/aarch64/tcg-target.inc.c|ptrdiff_t offset = addr - jmp_addr;|ptrdiff_t offset = (ptrdiff_t)(addr - jmp_addr) >> 2;
+replace-all|qemu/tcg/aarch64/tcg-target.inc.c|(offset >> 2) & 0x3ffffff|offset & 0x3ffffff
 insert-after|qemu/accel/tcg/cpu-exec.c|assert_no_pages_locked();|        brov_tb_landing(cpu);
 insert-in-body|qemu/accel/tcg/cpu-exec-common.c|void cpu_loop_exit(CPUState *cpu)|    brov_tb_assert_unheld();
 replace-all|qemu/include/tcg/tcg-apple-jit.h|(void)uc;|(void)uc; brov_tb_assert_unheld();

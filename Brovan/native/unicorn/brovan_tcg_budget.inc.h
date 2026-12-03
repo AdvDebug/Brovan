@@ -222,7 +222,8 @@ static inline bool brov_tb_chain_begin(CPUState *cpu, TranslationBlock *tb, int 
     }
 #if defined(__aarch64__)
     if (brov_engine_shared(cpu->uc)) {
-        ptrdiff_t offset = (uintptr_t)next->tc.ptr - ((uintptr_t)tb->tc.ptr + tb->jmp_target_arg[n]);
+        uintptr_t jmp_addr = (uintptr_t)tb->tc.ptr + tb->jmp_target_arg[n];
+        ptrdiff_t offset = (ptrdiff_t)((uintptr_t)next->tc.ptr - jmp_addr) >> 2;
 
         if (offset != sextract64(offset, 0, 26)) {
             return false;
