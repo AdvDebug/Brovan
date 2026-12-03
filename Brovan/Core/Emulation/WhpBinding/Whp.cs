@@ -1558,8 +1558,13 @@ namespace Brovan.Core.Emulation
             _guestKernel?.Seal();
             VirtualProcessor vp = CurrentVp;
 
-            GetRegistersRef(vp).Rip = start;
-            vp.RegsDirty = true;
+            ref WhpRegisters regs = ref GetRegistersRef(vp);
+            if (regs.Rip != start || regs.Rflags != UserModeFlags.Clamp(regs.Rflags)
+                || vp.ReturnPending != PendingReturn.None)
+            {
+                regs.Rip = start;
+                vp.RegsDirty = true;
+            }
 
             FlushRegisterCache(vp);
             vp.StopRequested = false;
@@ -5126,13 +5131,17 @@ namespace Brovan.Core.Emulation
             {
                 VirtualProcessor vp = CurrentVp;
                 ref WhpRegisters regs = ref GetRegistersRef(vp);
+                bool changed = false;
                 for (int i = 0; i < count; i++)
                 {
                     GpRegisterAccess access = ClassifyGpRegister((Registers)registers[i]);
                     ref ulong target = ref GetGpRegisterPointer(ref regs, access.Name);
-                    target = WriteGpRegisterField(target, access, values[i]);
+                    ulong updated = WriteGpRegisterField(target, access, values[i]);
+                    changed |= target != updated;
+                    target = updated;
                 }
-                vp.RegsDirty = true;
+                vp.RegsDirty |= changed || regs.Rflags != UserModeFlags.Clamp(regs.Rflags)
+                    || vp.ReturnPending != PendingReturn.None;
                 _error = WhpErrors.Ok;
                 return true;
             }
