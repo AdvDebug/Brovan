@@ -605,13 +605,13 @@ void brov_window_forget_sites(void)
 
 /* A site that keeps faulting branches to its probe for good, because an access outside the file or to MMIO always
  * faults. Sites that share a home slot would keep resetting each other's count, so a site looks at a few slots. */
-static void brov_window_count_site(uintptr_t pc, uintptr_t probe)
+static void brov_window_count_site(uintptr_t pc, uintptr_t probe, bool reused)
 {
     uint32_t home = brov_window_hash((uint64_t)(pc >> 2), g_brov_window.site_mask);
     uint32_t i = UINT32_MAX, empty = UINT32_MAX, fewest = home, k;
 
     g_brov_window.faults++;
-    if (brov_direct_site_marker(*(const uint32_t *)(pc - 4))) {
+    if (reused) {
         g_brov_window.reuse_faults++;
     }
     for (k = 0; k < BROV_WINDOW_SITE_PROBES; k++) {
@@ -661,13 +661,15 @@ static void brov_window_on_fault(int sig, siginfo_t *si, void *ctx)
     uint64_t code_base;
     uint64_t code_size;
     uintptr_t probe;
+    bool reused;
 
     if (g_brov_window.base && addr >= g_brov_window.base - BROV_WINDOW_GUARD &&
         addr < g_brov_window.base + BROV_WINDOW_SIZE + BROV_WINDOW_GUARD &&
         brov_reservation(&code_base, &code_size, NULL) &&
-        (probe = brov_direct_site_probe(pc, (uintptr_t)code_base, (uintptr_t)(code_base + code_size))) != 0) {
+        (probe = brov_direct_site_probe(pc, (uintptr_t)code_base, (uintptr_t)(code_base + code_size), &reused)) > pc &&
+        probe < code_base + code_size) {
         if (brov_window_trylock()) {
-            brov_window_count_site(pc, probe);
+            brov_window_count_site(pc, probe, reused);
             brov_window_unlock();
         }
         brov_direct_set_fault_pc(ctx, probe);

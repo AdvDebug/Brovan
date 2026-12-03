@@ -142,7 +142,7 @@ static void brov_direct_site_end(TCGContext *s, const brov_direct_points *p, TCG
     tcg_debug_assert(s->code_ptr == p->site + 1);
 #ifdef CONFIG_DEBUG_TCG
     tcg_debug_assert(brov_direct_site_probe((uintptr_t)p->site, (uintptr_t)s->code_gen_buffer,
-                                            (uintptr_t)s->code_ptr) == (uintptr_t)p->outside);
+                                            (uintptr_t)s->code_ptr, NULL) == (uintptr_t)p->outside);
 #endif
     if (site_reg != data_reg) {
         tcg_out_mov(s, type, data_reg, site_reg);
@@ -411,24 +411,35 @@ static void brov_wr_reuse(TCGContext *s, bool is_ld, TCGType ext, TCGReg data, T
         }
         return;
     }
+    bool check = brov_switch_set(BROV_SWITCH_DIRECT_MEM_CHECK);
+    bool guard_marker = !is_ld && size > 1 && !check && !brov_switch_set(BROV_SWITCH_NO_REUSE_STORE_GUARD);
+
+    QEMU_BUILD_BUG_ON(TCG_REG_TMP != BROV_A64_REUSE_STORE_SCRATCH);
     p.cross = NULL;
     if (!is_ld && size > 1) {
-        tcg_out_logicali(s, I3404_ANDI, 1, TCG_REG_X2, addr, 0xfff);
-        tcg_out_cmp(s, 1, TCG_REG_X2, 4096 - size, 1);
+        TCGReg scratch = guard_marker ? TCG_REG_TMP : TCG_REG_X2;
+
+        tcg_out_logicali(s, I3404_ANDI, !guard_marker, scratch, addr, 0xfff);
+        tcg_out_cmp(s, !guard_marker, scratch, 4096 - size, 1);
         p.cross = s->code_ptr;
         tcg_out_insn(s, 3202, B_C, TCG_COND_GTU, 0);
     }
-    if (brov_switch_set(BROV_SWITCH_DIRECT_MEM_CHECK)) {
+    if (check) {
         brov_wr_out_check(s, addr, ptr, imm);
     }
-    p.outside = s->code_ptr;
-    tcg_out32(s, BROV_A64_CBNZ_XZR);
+    if (guard_marker) {
+        p.outside = p.cross;
+        p.cross = NULL;
+    } else {
+        p.outside = s->code_ptr;
+        tcg_out32(s, BROV_A64_CBNZ_XZR);
+    }
     p.site = s->code_ptr;
     brov_wr_out_access(s, is_ld ? brov_wr_ld_insn(memop, ext) : brov_wr_st_insn(memop), data, ptr, imm,
                        memop & MO_SIZE);
 #ifdef CONFIG_DEBUG_TCG
     tcg_debug_assert(brov_direct_site_probe((uintptr_t)p.site, (uintptr_t)s->code_gen_buffer,
-                                            (uintptr_t)s->code_ptr) == (uintptr_t)p.outside);
+                                            (uintptr_t)s->code_ptr, NULL) == (uintptr_t)p.outside);
 #endif
     lb = add_qemu_ldst_label(s, is_ld, oi, brov_wr_type(is_ld, ext, memop), data, addr, s->code_ptr, NULL);
     lb->brov_addr_disp = disp;

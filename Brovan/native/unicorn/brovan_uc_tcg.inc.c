@@ -146,6 +146,10 @@ static uint32_t brov_blob_switches(void)
             mask |= 1u << (BROV_BLOB_SWITCH_SHIFT + i);
         }
     }
+#if BROV_HOST_HAS_DIRECT_EMITTER && defined(TARGET_I386)
+    /* The store marker bit records the enabled format. */
+    mask ^= 1u << (BROV_BLOB_SWITCH_SHIFT + BROV_SWITCH_NO_REUSE_STORE_GUARD);
+#endif
     return mask;
 }
 
