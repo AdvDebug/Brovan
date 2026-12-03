@@ -2183,6 +2183,7 @@ namespace Brovan.Generators
                         {
                             b.Append("                System.IntPtr ").Append(local).Append("ids = System.IntPtr.Zero;\n");
                             b.Append("                if (").Append(local).Append("n > 0) { ").Append(local).Append(" = st.Alloc(BrovVulkGenStruct.CheckedWireBytes(").Append(local).Append("n, 8, r, 4)); ").Append(local).Append("ids =st.Alloc(BrovVulkGenStruct.CheckedBytes(").Append(local).Append("n, 4)); for (uint k = 0; k < ").Append(local).Append("n; k++) { uint gid = r.ReadU32(); *(uint*)(").Append(local).Append("ids + (int)(k * 4)) = gid; *(System.IntPtr*)(").Append(local).Append(" + (int)(k * 8)) = st.Lookup(gid, \"").Append(p.Type).Append("\"); } }\n");
+                            b.Append("                st.CheckFreed(").Append(local).Append("ids, ").Append(local).Append("n, \"").Append(p.Type).Append("\", ").Append(ParentIdExpr(m, c, p.Type)).Append(");\n");
                             post.Add("                for (uint k = 0; k < " + local + "n; k++) st.Forget(*(uint*)(" + local + "ids + (int)(k * 4)));");
                         }
                         else

@@ -842,6 +842,19 @@ namespace Brovan.Core.Emulation.OS.Windows
             }
         }
 
+        public unsafe void CheckFreed(IntPtr ids, uint count, string type, uint pool)
+        {
+            _guestIdScratch.Clear();
+            for (uint k = 0; k < count; k++)
+            {
+                uint id = ((uint*)ids)[k];
+                if (id == 0)
+                    continue;
+                if (!_guestIdScratch.Add(id) || (pool != 0 && _handles.TryGetValue(id, out HandleEntry e) && e.Parent != pool))
+                    throw new InvalidOperationException($"BrovVulk generic: {type} 0x{id:X} is freed twice or is not from this pool.");
+            }
+        }
+
         public unsafe void AddGuestIds(IntPtr ids, IntPtr ptrs, uint count, string type, uint parent)
         {
             for (uint k = 0; k < count; k++)
