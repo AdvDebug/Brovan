@@ -72,9 +72,6 @@ namespace Brovan.Core.Emulation.OS.Windows
             return (int)total;
         }
 
-        // A zero count with an array still asks for the array form of the call, so the array stays non-null.
-        internal static int OutputArrayBytes(uint n, int elem) => n == 0 ? 1 : CheckedBytes(n, elem);
-
         internal static int CheckedWireBytes(uint n, int elem, GenReader r, int wireElem)
         {
             if (wireElem > 0 && n > (uint)r.Remaining / (uint)wireElem)

@@ -2006,14 +2006,20 @@ namespace Brovan.Generators
                     b.Append("                if (").Append(local).Append("pr != 0 && (long)").Append(local).Append("c * ").Append(esz).Append(" > BrovVulkGenStruct.UnqueriedOutputBytes) { uint ")
                         .Append(local).Append("q = 0; ").Append(vkRes ? "if (" + query + " < 0) " + local + "q = 0; " : query + "; ").Append("if (").Append(local).Append("q < ").Append(local).Append("c) ")
                         .Append(local).Append("c = ").Append(local).Append("q; }\n");
+                    // Some drivers require a null array when the count is zero.
+                    b.Append("                bool ").Append(local).Append("z = ").Append(local).Append("pr != 0 && ").Append(local).Append("c == 0;\n");
                     if (vkRes && elemHandle)
                         b.Append(HostIdGuard(local + "pr != 0 ? " + local + "c : 0u"));
-                    b.Append("                System.IntPtr ").Append(local).Append("a = ").Append(local).Append("pr != 0 ? st.Alloc(BrovVulkGenStruct.OutputArrayBytes(").Append(local).Append("c, ").Append(esz).Append(")) : System.IntPtr.Zero;\n");
+                    b.Append("                System.IntPtr ").Append(local).Append("a = ").Append(local).Append("pr != 0 && !").Append(local).Append("z ? st.Alloc(BrovVulkGenStruct.CheckedBytes(").Append(local).Append("c, ").Append(esz).Append(")) : System.IntPtr.Zero;\n");
                     if (elemChain)
                         b.Append("                if (").Append(local).Append("pr != 0) for (uint k = 0; k < ").Append(local).Append("wc; k++) { uint ").Append(local).Append("s = r.ReadU32(); if (k < ").Append(local).Append("c) *(uint*)(").Append(local).Append("a + (int)(k * (uint)(").Append(esz).Append("))) = ").Append(local).Append("s; }\n");
                     shape.Add(elemChain && StructId.TryGetValue(a.Type, out int chainSid) ? "p:" + chainSid : "p");
                     callArgs.Add("(System.IntPtr)(&" + local + "c)");
                     callArgs.Add(local + "a");
+                    if (vkRes)
+                        check.Add("                if (" + local + "z) { if (rr >= 0 && " + local + "c != 0) rr = BrovVulkConstants.VK_INCOMPLETE; " + local + "c = 0; }");
+                    else
+                        post.Add("                if (" + local + "z) " + local + "c = 0;");
                     if (vkRes && elemHandle)
                         check.Add("                if (rr >= 0 && " + local + "pr != 0) for (uint k = 0; k < " + local + "c; k++) if (System.Runtime.InteropServices.Marshal.ReadIntPtr(" + local + "a, (int)k * 8) == System.IntPtr.Zero) { rr = -3; break; }");
                     post.Add("                w.WriteU32(" + local + "c);");
