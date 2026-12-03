@@ -25,6 +25,11 @@ jobs:
     # The fuzzing budget plus room for build, corpus restore and minimisation.
     timeout-minutes: 170
 
+    env:
+      # One input's limit under libFuzzer. A replay also starts .NET and brings up Vulkan, so the
+      # replays below allow three times as long.
+      FUZZ_TIMEOUT: 20
+
     strategy:
       fail-fast: false
       matrix:
@@ -129,11 +134,17 @@ jobs:
             -fork=$WORKERS -ignore_crashes=1 -ignore_timeouts=1 -ignore_ooms=1 \
             -max_len=${{ matrix.max_len }} \
             -rss_limit_mb=2048 \
-            -timeout=25 \
+            -timeout=$FUZZ_TIMEOUT \
             -print_final_stats=1 2>&1 | tee artifacts/fuzz-${{ matrix.target }}.log | grep -v -E '^#[0-9]+'
           # Read PIPESTATUS before another command resets it.
           echo "FUZZ_STATUS=${PIPESTATUS[0]}" >> "$GITHUB_ENV"
           tail -40 artifacts/fuzz-${{ matrix.target }}.log
+
+      - name: Replay the regression inputs
+        # After fuzzing, so a regression does not cost the night's run.
+        if: always()
+        timeout-minutes: 5
+        run: dotnet Brovan.Fuzz/bin/Release/net10.0/Brovan.Fuzz.dll regress ${{ matrix.target }}
 
       - name: Minimise the corpus
         # Keeps the cached corpus from growing without bound across nightly runs.
@@ -165,12 +176,12 @@ jobs:
           # Report only inputs that crash or hang on their own. The validation layer can crash on input the driver rejects.
           all=(crashes/*)
           for f in "${all[@]}"; do
-            timeout 60 dotnet "$OUT/Brovan.Fuzz.dll" replay ${{ matrix.target }} "$f" > /dev/null 2>&1
+            timeout $(( FUZZ_TIMEOUT * 3 )) dotnet "$OUT/Brovan.Fuzz.dll" replay ${{ matrix.target }} "$f" > /dev/null 2>&1
             rc=$?
             if [ $rc -lt 128 ] && [ $rc -ne 124 ]; then
               mv "$f" crashes-flaky/
             elif [ "${{ matrix.vulkan }}" = "true" ]; then
-              VK_LAYER_PATH=/nonexistent timeout 60 dotnet "$OUT/Brovan.Fuzz.dll" replay ${{ matrix.target }} "$f" > /dev/null 2>&1
+              VK_LAYER_PATH=/nonexistent timeout $(( FUZZ_TIMEOUT * 3 )) dotnet "$OUT/Brovan.Fuzz.dll" replay ${{ matrix.target }} "$f" > /dev/null 2>&1
               [ $? -eq 0 ] && mv "$f" crashes-layer/
             fi
           done
@@ -191,7 +202,7 @@ jobs:
             echo "--- first 256 bytes ---"
             od -A x -t x1z -v "$f" | head -16
             echo "--- replay ---"
-            timeout 60 dotnet "$OUT/Brovan.Fuzz.dll" replay ${{ matrix.target }} "$f" 2>&1 | head -40
+            timeout $(( FUZZ_TIMEOUT * 3 )) dotnet "$OUT/Brovan.Fuzz.dll" replay ${{ matrix.target }} "$f" 2>&1 | head -40
             RC=${PIPESTATUS[0]}
             # Death by signal leaves no managed stack, so gdb says where the fault landed. Inside
             # the host driver means the finding is what Brovan forwarded.

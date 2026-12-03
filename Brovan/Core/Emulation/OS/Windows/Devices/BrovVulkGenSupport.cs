@@ -902,6 +902,10 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         public uint IdOf(IntPtr ptr, string type) => ptr != IntPtr.Zero && _ids.TryGetValue((ptr, type), out uint id) ? id : 0;
 
+        public string? TypeOf(uint id) => _handles.TryGetValue(id, out HandleEntry e) ? e.Type : null;
+
+        public long AllocatedBytes { get; private set; }
+
         private readonly Dictionary<IntPtr, IntPtr> _displayPicks = new Dictionary<IntPtr, IntPtr>();
 
         // The one device of the physical device's instance that reports the display adapter LUID.
@@ -3991,7 +3995,11 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         public Dictionary<uint, MapEntry>.ValueCollection Mappings => _mappings.Values;
 
-        public IntPtr Alloc(int size) => CallArena.Alloc(size);
+        public IntPtr Alloc(int size)
+        {
+            AllocatedBytes += size;
+            return CallArena.Alloc(size);
+        }
 
         public void FreeCallAllocs()
         {

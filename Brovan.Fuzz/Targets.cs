@@ -165,63 +165,397 @@ internal static class SpirvTarget
 {
     private const int MaxModuleBytes = 1 << 20;
     private static readonly GuardedRegion Region = new(MaxModuleBytes);
+    private static readonly uint[] Generated = new uint[MaxModuleBytes / 4];
+    private static readonly Choices Pick = new();
+    private static readonly BrovVulkAddressSpace? Addresses = BrovVulkAddressSpace.TryCreate();
+    private static readonly HashSet<uint> UsedSets = new();
 
+    private static readonly uint[] StageOfModel =
+    {
+        (uint)BrovVulkConstants.VK_SHADER_STAGE_VERTEX_BIT, (uint)BrovVulkConstants.VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT,
+        (uint)BrovVulkConstants.VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT, (uint)BrovVulkConstants.VK_SHADER_STAGE_GEOMETRY_BIT,
+        (uint)BrovVulkConstants.VK_SHADER_STAGE_FRAGMENT_BIT, (uint)BrovVulkConstants.VK_SHADER_STAGE_COMPUTE_BIT,
+    };
+
+    // Byte 0: bit 0 generates the module from the rest of the input, bit 1 also runs SpirvBounds.
+    // Byte 1 picks the entry points.
     public static unsafe void Run(ReadOnlySpan<byte> data)
     {
-        if (data.Length < 5)
+        if (data.Length < 3)
             return;
 
-        byte mode = data[0];
-        ReadOnlySpan<byte> body = data[1..];
-        int words = Math.Min(body.Length, Region.Capacity) / 4;
-        if (words < 5)
-            return;
+        byte source = data[0];
+        byte mode = data[1];
+        ReadOnlySpan<byte> body = data[2..];
+        uint model = (uint)((mode >> 2) & 0x07) % (uint)StageOfModel.Length;
+        Pick.Reset(body);
 
-        uint* w = (uint*)Region.Place(body[..(words * 4)]);
+        uint* w;
+        int words;
+        if ((source & 1) != 0)
+        {
+            words = SpirvGenerator.Build(Pick, Generated, model);
+            w = (uint*)Region.Place(MemoryMarshal.AsBytes(Generated.AsSpan(0, words)));
+        }
+        else
+        {
+            words = Math.Min(body.Length, Region.Capacity) / 4;
+            if (words < 5)
+                return;
 
-        // Without the magic every parser returns at once, so keep most inputs carrying it.
-        if ((mode & 0x80) == 0)
-            w[0] = Spirv.Magic;
+            w = (uint*)Region.Place(body[..(words * 4)]);
+
+            // Without the magic every parser returns at once, so keep most inputs carrying it.
+            if ((mode & 0x80) == 0)
+                w[0] = Spirv.Magic;
+        }
 
         try
         {
-            switch (mode & 0x03)
+            Drive(w, words, mode, model);
+            if ((source & 2) != 0)
             {
-                case 0:
-                {
-                    SpirvRelocation where = new((mode & 0x04) != 0 ? 4 : -1,
-                                                (mode & 0x08) != 0 ? 8 : -1,
-                                                (mode & 0x10) != 0 ? 12 : -1);
-                    Spirv.Relocate(w, words, where, out _);
-                    break;
-                }
-                case 1:
-                {
-                    uint model = (uint)((mode >> 2) & 0x07);
-                    SpirvInterface? iface = Spirv.ParseInterface(w, words, model, null);
-                    if (iface != null)
-                        SpirvPassThrough.Build(iface, (mode & 0x20) != 0, (mode & 0x40) != 0, true, true);
-                    break;
-                }
-                case 2:
-                {
-                    int location = (mode >> 2) & 0x0F;
-                    int elements = 1 + ((mode >> 6) & 0x03);
-                    SpirvClipDiscard.Build(w, words, location, elements);
-                    break;
-                }
-                default:
-                {
-                    // A pipeline create relocates in place and then parses the result.
-                    Spirv.Relocate(w, words, new SpirvRelocation(4, 8, 12), out SpirvModuleInfo info);
-                    if (!info.Left)
-                        Spirv.ParseInterface(w, words, 0, null);
-                    break;
-                }
+                UsedSets.Clear();
+                SpirvBounds.Bound(w, words, "main"u8, StageOfModel[model], Layout, Addresses, UsedSets, out _);
             }
         }
         catch (Exception e) when (Oracle.Rejects(e))
         {
+        }
+    }
+
+    // Answers for any set and binding, so a module passes the layout check and reaches the rewrite.
+    private static bool Layout(uint set, uint binding, out long count, out int type)
+    {
+        count = Pick.Bool(90) ? 1 + Pick.Below(8) : Pick.Count();
+        type = Pick.Bool(95) ? Pick.Below(11) : BrovVulkConstants.VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK;
+        return Pick.Bool(95);
+    }
+
+    private static unsafe void Drive(uint* w, int words, byte mode, uint model)
+    {
+        switch (mode & 0x03)
+        {
+            case 0:
+            {
+                SpirvRelocation where = new((mode & 0x04) != 0 ? 4 : -1,
+                                            (mode & 0x08) != 0 ? 8 : -1,
+                                            (mode & 0x10) != 0 ? 12 : -1);
+                Spirv.Relocate(w, words, where, out _);
+                break;
+            }
+            case 1:
+            {
+                SpirvInterface? iface = Spirv.ParseInterface(w, words, model, null);
+                if (iface != null)
+                    SpirvPassThrough.Build(iface, (mode & 0x20) != 0, (mode & 0x40) != 0, true, true);
+                break;
+            }
+            case 2:
+            {
+                int location = (mode >> 2) & 0x0F;
+                int elements = 1 + ((mode >> 6) & 0x03);
+                SpirvClipDiscard.Build(w, words, location, elements);
+                break;
+            }
+            default:
+            {
+                // A pipeline create relocates in place and then parses the result.
+                Spirv.Relocate(w, words, new SpirvRelocation(4, 8, 12), out SpirvModuleInfo info);
+                if (!info.Left)
+                    Spirv.ParseInterface(w, words, 0, null);
+                break;
+            }
+        }
+    }
+}
+
+/// <summary>
+/// Builds a valid-shaped SPIR-V module from choices: capabilities, one entry point, a type graph that can
+/// repeat a wrap enough times to fill the module, decorated variables and a function that uses them.
+/// </summary>
+internal static class SpirvGenerator
+{
+    private const uint Version15 = 0x10500;
+    private const uint CapabilityTessellation = 3;
+    private const uint CapabilityFloat64 = 10;
+    private const uint ModeOriginUpperLeft = 7;
+    private const uint ModeLocalSize = 17;
+    private const uint StoragePushConstant = 9;
+    private const uint MemoryAccessAligned = 2;
+    private const int Reserve = 4096;
+
+    private static readonly uint[] Storages =
+    {
+        Spirv.StorageOutput, Spirv.StorageInput, Spirv.StorageUniform, Spirv.StorageStorageBuffer,
+        Spirv.StoragePhysicalStorageBuffer, Spirv.StorageFunction, StoragePushConstant, Spirv.StorageUniformConstant,
+    };
+
+    private static readonly uint[] BuiltIns =
+    {
+        Spirv.BuiltInPosition, Spirv.BuiltInPointSize, Spirv.BuiltInClipDistance, Spirv.BuiltInCullDistance,
+        Spirv.BuiltInLayer, Spirv.BuiltInViewportIndex,
+    };
+
+    private static readonly uint[] ExtraCapabilities =
+    {
+        Spirv.CapabilityClipDistance, Spirv.CapabilityCullDistance, Spirv.CapabilityInt64, CapabilityFloat64,
+        Spirv.CapabilityGeometryPointSize, Spirv.CapabilityMultiViewport, Spirv.CapabilityPhysicalStorageBufferAddresses,
+    };
+
+    private static readonly List<uint> Head = new(), Annotations = new(), Globals = new(), Body = new();
+    private static readonly List<uint> Types = new(), Interface = new(), Variables = new();
+    private static readonly Dictionary<uint, uint> PointeeOf = new();
+    private static uint _next;
+
+    private static uint Id() => _next++;
+
+    private static void Op(List<uint> to, int op, params uint[] operands)
+    {
+        to.Add((uint)(operands.Length + 1) << 16 | (uint)op);
+        to.AddRange(operands);
+    }
+
+    private static int Used => 5 + Head.Count + Annotations.Count + Globals.Count + Body.Count + 16;
+
+    public static int Build(Choices pick, uint[] output, uint model)
+    {
+        Head.Clear(); Annotations.Clear(); Globals.Clear(); Body.Clear();
+        Types.Clear(); Interface.Clear(); Variables.Clear(); PointeeOf.Clear();
+        _next = 1;
+        int capacity = output.Length;
+
+        bool psb = false;
+        Op(Head, Spirv.OpCapability, Spirv.CapabilityShader);
+        if (model == Spirv.ModelGeometry)
+            Op(Head, Spirv.OpCapability, Spirv.CapabilityGeometry);
+        if (model is Spirv.ModelTessellationControl or Spirv.ModelTessellationEvaluation)
+            Op(Head, Spirv.OpCapability, CapabilityTessellation);
+        foreach (uint capability in ExtraCapabilities)
+        {
+            if (!pick.Bool(25))
+                continue;
+            Op(Head, Spirv.OpCapability, capability);
+            psb |= capability == Spirv.CapabilityPhysicalStorageBufferAddresses;
+        }
+        Op(Head, Spirv.OpMemoryModel, psb ? Spirv.AddressingPhysicalStorageBuffer64 : 0, 1);
+
+        uint main = Id();
+        uint voidType = Id(), function = Id(), f32 = Id(), i32 = Id(), u32 = Id(), u64 = Id();
+        Op(Globals, Spirv.OpTypeVoid, voidType);
+        Op(Globals, Spirv.OpTypeFunction, function, voidType);
+        Op(Globals, Spirv.OpTypeFloat, f32, 32);
+        Op(Globals, Spirv.OpTypeInt, i32, 32, 1);
+        Op(Globals, Spirv.OpTypeInt, u32, 32, 0);
+        Types.Add(f32); Types.Add(i32); Types.Add(u32);
+        if (psb)
+            Op(Globals, Spirv.OpTypeInt, u64, 64, 0);
+
+        uint length = Constant(u32, pick.Bool(80) ? 1 + (uint)pick.Below(8) : pick.Count());
+        uint zero = Constant(u32, 0);
+
+        int typeOps = 1 + pick.Below(24);
+        for (int k = 0; k < typeOps && Used + Reserve < capacity; k++)
+            AddType(pick, length, capacity);
+
+        int variables = 1 + pick.Below(8);
+        for (int k = 0; k < variables; k++)
+            AddVariable(pick, model, psb, u64);
+
+        Op(Body, Spirv.OpFunction, voidType, main, 0, function);
+        Op(Body, Spirv.OpLabel, Id());
+        foreach (uint variable in Variables)
+        {
+            uint pointee = PointeeOf[variable];
+            if (pick.Bool(60))
+            {
+                uint loaded = Id();
+                Op(Body, Spirv.OpLoad, pointee, loaded, variable);
+                if (pick.Bool(50))
+                    Op(Body, Spirv.OpStore, variable, loaded);
+            }
+            if (pick.Bool(30))
+            {
+                uint member = pick.Pick(Types);
+                uint pointer = Pointer(pick.Pick(Storages), member);
+                Op(Body, Spirv.OpAccessChain, pointer, Id(), variable, zero);
+            }
+        }
+        if (psb && pick.Bool(70))
+        {
+            uint target = pick.Pick(Types);
+            uint pointer = Pointer(Spirv.StoragePhysicalStorageBuffer, target);
+            uint address = Id(), cast = Id();
+            Op(Globals, Spirv.OpConstant, u64, address, pick.U32(), pick.U32());
+            Op(Body, Spirv.OpConvertUToPtr, pointer, cast, address);
+            uint loaded = Id();
+            Op(Body, Spirv.OpLoad, target, loaded, cast, MemoryAccessAligned, 1u << pick.Below(5));
+            if (pick.Bool(50))
+                Op(Body, Spirv.OpStore, cast, loaded, MemoryAccessAligned, 1u << pick.Below(5));
+        }
+        Op(Body, Spirv.OpReturn);
+        Op(Body, Spirv.OpFunctionEnd);
+
+        List<uint> entry = new() { model, main, 0x6E69616D, 0 };
+        entry.AddRange(Interface);
+        Op(Head, Spirv.OpEntryPoint, entry.ToArray());
+        if (model == Spirv.ModelFragment)
+            Op(Head, Spirv.OpExecutionMode, main, ModeOriginUpperLeft);
+        if (model == Spirv.ModelGLCompute)
+            Op(Head, Spirv.OpExecutionMode, main, ModeLocalSize, 1, 1, 1);
+        if (model == Spirv.ModelTessellationEvaluation && pick.Bool(50))
+            Op(Head, Spirv.OpExecutionMode, main, pick.Bool(50) ? Spirv.ModeIsolines : Spirv.ModePointMode);
+
+        int at = 0;
+        void Emit(List<uint> words)
+        {
+            int n = Math.Min(words.Count, capacity - at);
+            words.CopyTo(0, output, at, n);
+            at += n;
+        }
+        output[at++] = Spirv.Magic;
+        output[at++] = Version15;
+        output[at++] = 0;
+        output[at++] = _next;
+        output[at++] = 0;
+        Emit(Head);
+        Emit(Annotations);
+        Emit(Globals);
+        Emit(Body);
+        return at;
+    }
+
+    private static uint Constant(uint type, uint value)
+    {
+        uint id = Id();
+        Op(Globals, Spirv.OpConstant, type, id, value);
+        return id;
+    }
+
+    private static uint Pointer(uint storage, uint pointee)
+    {
+        uint id = Id();
+        Op(Globals, Spirv.OpTypePointer, id, storage, pointee);
+        return id;
+    }
+
+    // Wraps lean on the newest type, so a few bytes can describe a long chain or a wide shared graph.
+    private static void AddType(Choices pick, uint length, int capacity)
+    {
+        uint newest = Types[^1];
+        switch (pick.Below(8))
+        {
+            case 0:
+            {
+                uint id = Id();
+                Op(Globals, Spirv.OpTypeVector, id, pick.Pick(Types.GetRange(0, 3)), 2 + (uint)pick.Below(3));
+                Types.Add(id);
+                break;
+            }
+            case 1:
+            {
+                uint column = Id(), id = Id();
+                Op(Globals, Spirv.OpTypeVector, column, Types[0], 2 + (uint)pick.Below(3));
+                Op(Globals, Spirv.OpTypeMatrix, id, column, 2 + (uint)pick.Below(3));
+                Types.Add(id);
+                break;
+            }
+            case 2:
+            {
+                uint id = Id();
+                Op(Globals, Spirv.OpTypeArray, id, pick.Bool(70) ? newest : pick.Pick(Types), length);
+                Types.Add(id);
+                break;
+            }
+            case 3:
+            {
+                uint id = Id();
+                Op(Globals, Spirv.OpTypeRuntimeArray, id, pick.Pick(Types));
+                Types.Add(id);
+                break;
+            }
+            case 4:
+            {
+                uint id = Id();
+                uint[] operands = new uint[2 + pick.Below(6)];
+                operands[0] = id;
+                for (int m = 1; m < operands.Length; m++)
+                    operands[m] = pick.Bool(50) ? newest : pick.Pick(Types);
+                Op(Globals, Spirv.OpTypeStruct, operands);
+                Decorate(pick, id, operands.Length - 1);
+                Types.Add(id);
+                break;
+            }
+            case 5:
+            {
+                // Each level holds the one below it twice, so the expanded tree doubles per level.
+                int levels = pick.Below(64);
+                for (int k = 0; k < levels && Used + Reserve < capacity; k++)
+                {
+                    uint id = Id();
+                    Op(Globals, Spirv.OpTypeStruct, id, Types[^1], Types[^1]);
+                    Types.Add(id);
+                }
+                break;
+            }
+            default:
+            {
+                bool asArray = pick.Bool(50);
+                int room = (capacity - Used - Reserve) / (asArray ? 4 : 3);
+                int levels = pick.Bool(50) ? pick.Below(64) : (int)(pick.U32() % (uint)Math.Max(1, room));
+                for (int k = 0; k < levels; k++)
+                {
+                    uint id = Id();
+                    if (asArray)
+                        Op(Globals, Spirv.OpTypeArray, id, Types[^1], length);
+                    else
+                        Op(Globals, Spirv.OpTypeStruct, id, Types[^1]);
+                    Types.Add(id);
+                }
+                break;
+            }
+        }
+    }
+
+    private static void Decorate(Choices pick, uint structType, int members)
+    {
+        if (pick.Bool(50))
+            Op(Annotations, Spirv.OpDecorate, structType, Spirv.DecorationBlock);
+        for (uint m = 0; m < members; m++)
+        {
+            if (pick.Bool(40))
+                Op(Annotations, Spirv.OpMemberDecorate, structType, m, Spirv.DecorationOffset, m * 16);
+            if (pick.Bool(25))
+                Op(Annotations, Spirv.OpMemberDecorate, structType, m, Spirv.DecorationBuiltIn, pick.Pick(BuiltIns));
+        }
+    }
+
+    private static void AddVariable(Choices pick, uint model, bool psb, uint u64)
+    {
+        uint storage = pick.Pick(Storages);
+        if (storage == Spirv.StoragePhysicalStorageBuffer && !psb)
+            storage = Spirv.StorageStorageBuffer;
+        uint pointee = pick.Bool(50) ? Types[^1] : pick.Pick(Types);
+        uint pointer = Pointer(storage, pointee);
+        uint variable = Id();
+        Op(Globals, Spirv.OpVariable, pointer, variable, storage);
+        PointeeOf[variable] = pointee;
+        Variables.Add(variable);
+
+        if (storage is Spirv.StorageInput or Spirv.StorageOutput)
+        {
+            Interface.Add(variable);
+            if (pick.Bool(30))
+                Op(Annotations, Spirv.OpDecorate, variable, Spirv.DecorationBuiltIn, pick.Pick(BuiltIns));
+            else
+                Op(Annotations, Spirv.OpDecorate, variable, Spirv.DecorationLocation, (uint)pick.Below(32));
+            if (pick.Bool(10))
+                Op(Annotations, Spirv.OpDecorate, variable, Spirv.DecorationXfbBuffer, (uint)pick.Below(4));
+        }
+        else if (storage is Spirv.StorageUniform or Spirv.StorageStorageBuffer or Spirv.StorageUniformConstant)
+        {
+            Op(Annotations, Spirv.OpDecorate, variable, Spirv.DecorationDescriptorSet, (uint)pick.Below(4));
+            Op(Annotations, Spirv.OpDecorate, variable, Spirv.DecorationBinding, (uint)pick.Below(8));
         }
     }
 }
@@ -311,6 +645,8 @@ internal static class IoctlTarget
             Keep(id, type);
         Bootstrap.Run();
         _mark = _device.GenState.NextHostId;
+        _madeSinceRecycle = 0;
+        _memorySinceRecycle = 0;
     }
 
     private static void Keep(uint id, string type)
@@ -352,48 +688,175 @@ internal static class IoctlTarget
         return id;
     }
 
+    // A first byte of 0 is followed by the knobs and one raw frame. That form never depends on the
+    // program's weights, so seed and regression files decode the same way across changes to them.
     public static void Run(ReadOnlySpan<byte> data)
     {
-        if (data.Length < 13 || _device == null || _guest == null)
+        if (data.Length < 2 || _device == null || _guest == null)
             return;
 
-        if (Interlocked.Increment(ref _iterations) % RecycleEvery == 0)
+        if (Interlocked.Increment(ref _iterations) % RecycleEvery == 0
+            || _madeSinceRecycle > MaxMadeBeforeRecycle || _memorySinceRecycle > MaxMemoryBeforeRecycle)
             Recycle();
 
-        // The first five bytes steer the harness. The rest is what the guest hands the ioctl.
-        byte knobs = data[0];
-        _guest.AllowShareBacking = (knobs & 1) != 0;
-        _guest.Flags = (knobs & 2) != 0 ? LogFlags.Issues : default;
-        _guest.ResetDirty((knobs >> 2) % FuzzGuest.WindowCount);
-        VulkanBootstrap.SetStandIns(_device.GenState,
-            (int)BinaryPrimitives.ReadUInt32LittleEndian(data.Slice(1, 4)));
+        _restore = Restore.None;
+        if (data[0] == 0)
+            RunFrame(data[1..]);
+        else
+            IoctlProgram.Run(data[1..]);
+        Settle();
+    }
 
+    private static void RunFrame(ReadOnlySpan<byte> data)
+    {
+        if (data.Length < 13)
+            return;
+
+        ApplyKnobs(data[0], BinaryPrimitives.ReadUInt32LittleEndian(data.Slice(1, 4)));
         ReadOnlySpan<byte> body = data[5..];
         if (body.Length > _input.Length)
             _input = new byte[Math.Max(body.Length, _input.Length * 2)];
         body.CopyTo(_input);
+        SendOp(_input, body.Length);
+    }
+
+    private static void ApplyKnobs(byte knobs, uint standIns)
+    {
+        _guest!.AllowShareBacking = (knobs & 1) != 0;
+        _guest.Flags = (knobs & 2) != 0 ? LogFlags.Issues : default;
+        _guest.ResetDirty((knobs >> 2) % FuzzGuest.WindowCount);
+        VulkanBootstrap.SetStandIns(_device!.GenState, (int)standIns);
+    }
+
+    private const uint MaxMadeBeforeRecycle = 20000;
+    private const ulong MaxMemoryBeforeRecycle = 256UL << 20;
+
+    private static Restore _restore;
+    private static uint _madeSinceRecycle;
+    private static ulong _memorySinceRecycle;
+
+    // Handles made by the running input. Settle forgets them, so they never join Made.
+    private static readonly List<(uint Id, string Type)> InputMade = new();
+    private static readonly List<uint> GuestIdsIssued = new();
+    private static uint _nextGuestId = BrovVulkGenDispatch.GuestIdBase;
+
+    // Every frame of an input passes here. The bootstrap and Settle use Send directly.
+    private static int SendOp(byte[] input, int length)
+    {
+        ReadOnlySpan<byte> frame = input.AsSpan(0, length);
+        if (length < 4)
+            return int.MinValue;
 
         // Vulkan requires devices to be destroyed before their instance.
-        uint command = BinaryPrimitives.ReadUInt32LittleEndian(body);
+        uint command = BinaryPrimitives.ReadUInt32LittleEndian(frame);
         uint bootstrapDevice = HandleOf("VkDevice");
-        if (bootstrapDevice != 0 && MayDestroyInstance(body, HandleOf("VkInstance")))
+        if (bootstrapDevice != 0 && MayDestroyInstance(frame, HandleOf("VkInstance")))
             Send(Frame(DestroyDeviceId, BitConverter.GetBytes(bootstrapDevice)), out _);
+
+        GenState st = _device!.GenState;
+        uint firstNew = st.NextHostId;
+        long allocatedBefore = st.AllocatedBytes;
 
         int result = int.MinValue;
         ReadOnlySpan<byte> written = default;
         try
         {
-            result = Send(_input, body.Length, out written);
+            result = Send(input, length, out written);
         }
         catch (Exception e) when (Oracle.Rejects(e))
         {
         }
 
+        AllocationGuard.Check(st.AllocatedBytes - allocatedBefore, length, command);
+
         uint known = command < (uint)BrovVulkApi.CommandCount || command >= BrovVulkGenDispatch.PostedBatchId ? command : uint.MaxValue;
         Feedback.Add(Feedback.CommandResult, known, (uint)result);
         Feedback.Add(Feedback.CommandOutput, known, Feedback.Bucket(written.Length));
 
-        Settle(command);
+        _restore |= command == BrovVulkDevice.BatchId || command == BrovVulkGenDispatch.PostedBatchId
+            ? Restore.Recording | Restore.Sync
+            : command < (uint)Restores.Length ? Restores[command] : Restore.None;
+
+        _madeSinceRecycle += st.NextHostId - firstNew;
+        for (uint id = firstNew; id < st.NextHostId; id++)
+        {
+            if (st.TypeOf(id) is string type)
+                InputMade.Add((id, type));
+        }
+        foreach (uint id in GuestIdsIssued)
+        {
+            if (st.TypeOf(id) is string type)
+                InputMade.Add((id, type));
+        }
+        GuestIdsIssued.Clear();
+        return result;
+    }
+
+    internal static int SendOp(byte[] frame) => SendOp(frame, frame.Length);
+
+    internal static void NoteDeviceMemory(ulong bytes) => _memorySinceRecycle += bytes;
+
+    internal static void PickKnobs(Choices pick) => ApplyKnobs(pick.Byte(), pick.U32());
+
+    internal static uint IssueGuestId()
+    {
+        uint id = _nextGuestId++;
+        GuestIdsIssued.Add(id);
+        return id;
+    }
+
+    // Mostly a live handle of the asked type, sometimes null, another type or a dead id.
+    internal static uint PickHandle(Choices pick, string type)
+    {
+        byte roll = pick.Byte();
+        if (roll < 8)
+            return 0;
+        if (roll < 16)
+        {
+            int any = pick.Below(Made.Count + InputMade.Count);
+            return any < Made.Count ? Made[any].Id : InputMade[any - Made.Count].Id;
+        }
+        if (roll < 24)
+            return _mark + (uint)pick.Below(64);
+
+        GenState st = _device!.GenState;
+        bool firstLive = FirstOfType.TryGetValue(type, out uint first) && st.TypeOf(first) == type;
+        int live = firstLive ? 1 : 0;
+        foreach ((uint id, string t) in InputMade)
+        {
+            if (t == type && st.TypeOf(id) == type)
+                live++;
+        }
+        if (live == 0)
+            return 0;
+
+        int chosen = pick.Below(live);
+        if (firstLive && chosen-- == 0)
+            return first;
+        foreach ((uint id, string t) in InputMade)
+        {
+            if (t == type && st.TypeOf(id) == type && chosen-- == 0)
+                return id;
+        }
+        return 0;
+    }
+
+    internal static string? PickLiveType(Choices pick)
+    {
+        int count = FirstOfType.Count + InputMade.Count;
+        if (count == 0)
+            return null;
+        int at = pick.Below(count);
+        string type = at >= FirstOfType.Count ? InputMade[at - FirstOfType.Count].Type : FirstOfType.Keys.ElementAt(at);
+        uint id = at >= FirstOfType.Count ? InputMade[at - FirstOfType.Count].Id : FirstOfType[type];
+        return _device!.GenState.TypeOf(id) == type ? type : null;
+    }
+
+    internal static (uint Id, string Type)? PickMade(Choices pick)
+    {
+        if (InputMade.Count == 0)
+            return null;
+        return InputMade[pick.Below(InputMade.Count)];
     }
 
     // Unframed batch commands can start at any byte. Framed commands include a length word.
@@ -411,8 +874,12 @@ internal static class IoctlTarget
     }
 
     // Each input must replay without earlier inputs.
-    private static void Settle(uint command)
+    private static void Settle()
     {
+        InputMade.Clear();
+        GuestIdsIssued.Clear();
+        _nextGuestId = BrovVulkGenDispatch.GuestIdBase;
+
         GenState st = _device!.GenState;
         st.Rewind(_mark);
 
@@ -431,17 +898,160 @@ internal static class IoctlTarget
             return;
         }
 
-        Restore restore = command == BrovVulkDevice.BatchId || command == BrovVulkGenDispatch.PostedBatchId
-            ? Restore.Recording | Restore.Sync
-            : command < (uint)Restores.Length ? Restores[command] : Restore.None;
-        if ((restore & Restore.Sync) != 0)
+        if ((_restore & Restore.Sync) != 0)
             Bootstrap.Resync();
-        if (restore != Restore.None)
+        if (_restore != Restore.None)
             Bootstrap.Record();
         Bootstrap.Unmap(st);
     }
 
     internal static IntPtr PtrOf(string type) => _device!.GenState.Lookup(HandleOf(type), type);
+}
+
+/// <summary>Decodes an ioctl input as up to 32 operations on the handles the input itself makes.</summary>
+internal static class IoctlProgram
+{
+    private const int MaxOps = 32;
+    private const int MaxBatch = 8;
+    private const int MaxRawBytes = 512;
+    private const int FrameHeaderBytes = 8;
+
+    private static readonly Choices Pick = new();
+
+    private static readonly int AllocateMemoryId = Grammar.CommandId("vkAllocateMemory");
+
+    private static readonly int[] Shaped = Enumerable.Range(0, Grammar.CommandCount)
+        .Where(id => BrovVulkWireShapes.Shapes[id] != null).ToArray();
+
+    private static readonly int[] Creators = Shaped.Where(id => Grammar.Creates(id) != null)
+        .Append(AllocateMemoryId).ToArray();
+
+    private static readonly int[] Postable = BrovVulkGenDispatch.MayPost.Select(id => (int)id).Order().ToArray();
+
+    private static readonly Dictionary<string, int[]> UsersOf = Shaped
+        .SelectMany(id => Grammar.ShapeOf(id).Where(t => t.StartsWith("h:", StringComparison.Ordinal)).Select(t => (Type: t[2..], Id: id)))
+        .GroupBy(u => u.Type).ToDictionary(g => g.Key, g => g.Select(u => u.Id).Distinct().ToArray());
+
+    // vkDestroyX ends an X. vkFreeX ends the type of its last handle argument (memory, command buffers, sets).
+    private static readonly Dictionary<string, int> DestroyOf = Shaped
+        .Select(id => (Id: id, Name: BrovVulkApi.CommandNames[id], Ended: Ended(id)))
+        .Where(c => c.Ended != null)
+        .GroupBy(c => c.Ended!).ToDictionary(g => g.Key, g => g.First().Id);
+
+    private static string? Ended(int id)
+    {
+        string name = BrovVulkApi.CommandNames[id];
+        if (name.StartsWith("vkDestroy", StringComparison.Ordinal))
+            return "Vk" + name["vkDestroy".Length..];
+        if (!name.StartsWith("vkFree", StringComparison.Ordinal))
+            return null;
+        string? last = null;
+        foreach (string token in Grammar.ShapeOf(id))
+        {
+            if (token.StartsWith("h:", StringComparison.Ordinal))
+                last = token[2..];
+            else if (token.StartsWith("a:h:", StringComparison.Ordinal))
+                last = token[4..];
+        }
+        return last;
+    }
+
+    public static void Run(ReadOnlySpan<byte> data)
+    {
+        Choices pick = Pick;
+        pick.Reset(data);
+        Picker picker = new(pick, type => IoctlTarget.PickHandle(pick, type), IoctlTarget.IssueGuestId);
+        IoctlTarget.PickKnobs(pick);
+
+        int ops = 1 + pick.Below(MaxOps);
+        for (int op = 0; op < ops && !pick.Exhausted; op++)
+        {
+            switch (pick.Below(16))
+            {
+                case < 9:
+                {
+                    int id = PickCommand(pick);
+                    IoctlTarget.SendOp(IoctlTarget.Frame((uint)id, Payload(id, pick, picker)));
+                    break;
+                }
+                case < 11:
+                    SendBatch(pick, picker, BrovVulkDevice.BatchId, pick.Below(MaxBatch - 1) + 2);
+                    break;
+                case < 13:
+                    SendBatch(pick, picker, BrovVulkGenDispatch.PostedBatchId, pick.Below(MaxBatch) + 1);
+                    break;
+                case 13:
+                    Destroy(pick);
+                    break;
+                default:
+                {
+                    uint id = pick.Bool(50) ? (uint)PickCommand(pick) : pick.U32();
+                    byte[] payload = new byte[pick.Below(MaxRawBytes)];
+                    pick.Fill(payload);
+                    IoctlTarget.SendOp(IoctlTarget.Frame(id, payload));
+                    break;
+                }
+            }
+        }
+    }
+
+    // Creates grow the handle pool, users of a live type chain on it, the rest keeps reach wide.
+    private static int PickCommand(Choices pick)
+    {
+        int roll = pick.Below(100);
+        if (roll < 35)
+            return pick.Pick(Creators);
+        if (roll < 80 && IoctlTarget.PickLiveType(pick) is string type && UsersOf.TryGetValue(type, out int[]? users))
+            return pick.Pick(users);
+        return pick.Pick(Shaped);
+    }
+
+    private static byte[] Payload(int id, Choices pick, Picker picker)
+    {
+        if (id != AllocateMemoryId)
+            return Grammar.Command(id, picker.Handle, pick: picker);
+
+        ulong size = pick.Bool(80) ? 1UL << pick.Below(21) : pick.Value(8);
+        IoctlTarget.NoteDeviceMemory(Math.Min(size, 1UL << 30));
+        return Bootstrap.AllocateMemoryPayload(picker.Handle("VkDevice"), size);
+    }
+
+    private static void SendBatch(Choices pick, Picker picker, uint batchId, int count)
+    {
+        bool posted = batchId == BrovVulkGenDispatch.PostedBatchId;
+        List<(int Id, byte[] Payload)> commands = new();
+        int bytes = FrameHeaderBytes + 4;
+        for (int k = 0; k < count; k++)
+        {
+            int id = posted ? pick.Pick(Postable) : PickCommand(pick);
+            byte[] payload = Payload(id, pick, picker);
+            int size = (posted ? 8 : 4) + payload.Length;
+            if (bytes + size > Grammar.MaxFrameBytes)
+                break;
+            bytes += size;
+            commands.Add((id, payload));
+        }
+
+        WireWriter w = new WireWriter().U32((uint)commands.Count);
+        foreach ((int id, byte[] payload) in commands)
+        {
+            w.U32((uint)id);
+            if (posted)
+                w.U32((uint)payload.Length);
+            w.Raw(payload);
+        }
+        IoctlTarget.SendOp(IoctlTarget.Frame(batchId, w.Done()));
+    }
+
+    private static void Destroy(Choices pick)
+    {
+        (uint Id, string Type)? made = IoctlTarget.PickMade(pick);
+        if (made == null || !DestroyOf.TryGetValue(made.Value.Type, out int id))
+            return;
+        (uint handle, string type) = made.Value;
+        Picker ending = new(pick, t => t == type ? handle : IoctlTarget.PickHandle(pick, t), IoctlTarget.IssueGuestId);
+        IoctlTarget.SendOp(IoctlTarget.Frame((uint)id, Grammar.Command(id, ending.Handle, pick: ending)));
+    }
 }
 
 internal static class Bootstrap
@@ -552,11 +1162,16 @@ internal static class Bootstrap
     }
 
     // Custom wire adds the guest bounce range after the allocation info.
-    private static uint AllocateMemory()
+    public static byte[] AllocateMemoryPayload(uint device, ulong size)
     {
         int sid = Grammar.StructOf(BrovVulkConstants.VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO);
-        byte[] info = Grammar.Struct(sid, new Dictionary<int, ulong> { [Off("VkMemoryAllocateInfo.allocationSize")] = MemoryBytes });
-        byte[] payload = new WireWriter().U32(IoctlTarget.HandleOf("VkDevice")).U32(1).Raw(info).U64(0).U64(0).Done();
+        byte[] info = Grammar.Struct(sid, new Dictionary<int, ulong> { [Off("VkMemoryAllocateInfo.allocationSize")] = size });
+        return new WireWriter().U32(device).U32(1).Raw(info).U64(0).U64(0).Done();
+    }
+
+    private static uint AllocateMemory()
+    {
+        byte[] payload = AllocateMemoryPayload(IoctlTarget.HandleOf("VkDevice"), MemoryBytes);
         uint memory = IoctlTarget.Create("VkDeviceMemory", "vkAllocateMemory",
                                          IoctlTarget.Frame((uint)Grammar.CommandId("vkAllocateMemory"), payload));
         if (memory != 0)

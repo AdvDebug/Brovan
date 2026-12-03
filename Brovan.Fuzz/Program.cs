@@ -10,16 +10,17 @@ namespace Brovan.Fuzz;
 internal delegate void FuzzBody(ReadOnlySpan<byte> data);
 
 // Keep this table safe to load before coverage is initialized.
-internal sealed record FuzzTarget(string Name, FuzzBody Run, Action? Prepare, Func<IEnumerable<byte[]>> Seeds, Func<string> Dictionary);
+internal sealed record FuzzTarget(string Name, FuzzBody Run, Action? Prepare, Func<IEnumerable<byte[]>> Seeds, Func<string> Dictionary,
+    Func<IEnumerable<(string Name, byte[] Data)>> Regressions);
 
 internal static class Program
 {
     private static readonly FuzzTarget[] Targets =
     {
-        new("struct", StructTarget.Run, null, Corpus.Struct, Grammar.Dictionary),
-        new("spirv", SpirvTarget.Run, null, Corpus.Spirv, Grammar.Dictionary),
-        new("ioctl", IoctlTarget.Run, IoctlTarget.Prepare, Corpus.Ioctl, Grammar.Dictionary),
-        new("binary", BinaryTarget.Run, null, BinaryTarget.Seeds, BinaryTarget.Dictionary),
+        new("struct", StructTarget.Run, null, Corpus.Struct, Grammar.Dictionary, Regressions.None),
+        new("spirv", SpirvTarget.Run, null, Corpus.Spirv, Grammar.Dictionary, Regressions.Spirv),
+        new("ioctl", IoctlTarget.Run, IoctlTarget.Prepare, Corpus.Ioctl, Grammar.Dictionary, Regressions.Ioctl),
+        new("binary", BinaryTarget.Run, null, BinaryTarget.Seeds, BinaryTarget.Dictionary, Regressions.None),
     };
 
     private static FuzzTarget Find(string name)
@@ -30,6 +31,12 @@ internal static class Program
                 return target;
         }
         throw new ArgumentException($"unknown target '{name}' ({string.Join(" | ", Targets.Select(t => t.Name))})");
+    }
+
+    internal static void Execute(FuzzTarget target, ReadOnlySpan<byte> data)
+    {
+        target.Run(data);
+        MemoryGuard.Check();
     }
 
     // Unlike Environment.Exit, this does not run managed shutdown.
@@ -61,8 +68,7 @@ internal static class Program
                     target.Prepare?.Invoke();
                     ready = true;
                 }
-                target.Run(d);
-                MemoryGuard.Check();
+                Execute(target, d);
             });
 
             HardExit(0);
@@ -101,25 +107,16 @@ internal static class Program
             {
                 FuzzTarget target = Find(args.Length > 1 ? args[1] : "struct");
                 string path = args[2];
-                VulkanBootstrap.EchoValidation = true;
-                target.Prepare?.Invoke();
-                FuzzBody body = target.Run;
-
-                // Unbuffered, so the name of the input that faults survives a native crash.
                 string[] files = Directory.Exists(path)
                     ? Directory.GetFiles(path).Order().ToArray()
                     : new[] { path };
+                return Replay(target, files.Select(f => (f, SelfDrive.ReadInput(f))));
+            }
 
-                using Stream err = Console.OpenStandardError();
-                foreach (string f in files)
-                {
-                    byte[] data = SelfDrive.ReadInput(f);
-                    err.Write(System.Text.Encoding.UTF8.GetBytes($"{f} ({data.Length} bytes)\n"));
-                    err.Flush();
-                    body(data);
-                }
-                Console.WriteLine($"{files.Length} input(s) returned without crashing");
-                return 0;
+            case "regress":
+            {
+                FuzzTarget target = Find(args.Length > 1 ? args[1] : "struct");
+                return Replay(target, target.Regressions());
             }
 
             case "audit":
@@ -130,6 +127,57 @@ internal static class Program
                 Console.Error.WriteLine($"unknown command '{args[0]}'");
                 return 2;
         }
+    }
+
+    private static int Replay(FuzzTarget target, IEnumerable<(string Name, byte[] Data)> inputs)
+    {
+        VulkanBootstrap.EchoValidation = true;
+        target.Prepare?.Invoke();
+
+        // Unbuffered, so the name of the input that faults survives a native crash.
+        using Stream err = Console.OpenStandardError();
+        int count = 0;
+        foreach ((string name, byte[] data) in inputs)
+        {
+            err.Write(System.Text.Encoding.UTF8.GetBytes($"{name} ({data.Length} bytes)\n"));
+            err.Flush();
+            Execute(target, data);
+            count++;
+        }
+        Console.WriteLine($"{count} input(s) returned without crashing");
+        return 0;
+    }
+}
+
+/// <summary>Inputs that once reached a bug, built here so the repository holds no input files.</summary>
+internal static class Regressions
+{
+    private const uint Declared = 1u << 20;
+
+    public static IEnumerable<(string, byte[])> None() => Array.Empty<(string, byte[])>();
+
+    public static IEnumerable<(string, byte[])> Ioctl()
+    {
+        IoctlTarget.Init();
+        uint device = IoctlTarget.HandleOf("VkDevice");
+
+        WireWriter posted = new WireWriter().U32(4);
+        uint update = (uint)Grammar.CommandId("vkUpdateDescriptorSets");
+        uint pipelines = (uint)Grammar.CommandId("vkCreateGraphicsPipelines");
+        for (int k = 0; k < 2; k++)
+            posted.U32(update).U32(12).U32(device).U32(Declared).U32(Declared);
+        for (int k = 0; k < 2; k++)
+            posted.U32(pipelines).U32(16).U32(device).U32(0).U32(Declared).U32(Declared);
+        yield return ("posted arrays without elements", Corpus.Frame(BrovVulkGenDispatch.PostedBatchId, 0, posted.Done()));
+    }
+
+    public static IEnumerable<(string, byte[])> Spirv()
+    {
+        byte[] module = SpirvSeeds.DeepOutputChain(87000);
+        byte[] input = new byte[2 + module.Length];
+        input[1] = 0x01;
+        module.CopyTo(input, 2);
+        yield return ("deep output struct chain", input);
     }
 }
 
@@ -171,9 +219,20 @@ internal static class Corpus
         foreach (byte mode in new byte[] { 0x00, 0x1C, 0x01, 0x02, 0x03, 0x83 })
             foreach (byte[] module in SpirvSeeds.All())
             {
-                byte[] input = new byte[1 + module.Length];
-                input[0] = mode;
-                module.CopyTo(input, 1);
+                byte[] input = new byte[2 + module.Length];
+                input[1] = mode;
+                module.CopyTo(input, 2);
+                yield return input;
+            }
+
+        Random rng = new(2);
+        foreach (byte source in new byte[] { 1, 3 })
+            foreach (byte mode in new byte[] { 0x00, 0x01, 0x05, 0x0D, 0x11, 0x02, 0x03 })
+            {
+                byte[] input = new byte[2 + 64 + rng.Next(192)];
+                rng.NextBytes(input);
+                input[0] = source;
+                input[1] = mode;
                 yield return input;
             }
     }
@@ -215,6 +274,22 @@ internal static class Corpus
         }
 
         yield return Frame(BrovVulkDevice.BatchId, 0, new WireWriter().U32(2).U32(0).U32(3).U32(1).U32(3).Done());
+
+        foreach (uint posted in BrovVulkGenDispatch.MayPost)
+        {
+            byte[] payload = Grammar.Command((int)posted, IoctlTarget.HandleOf);
+            yield return Frame(BrovVulkGenDispatch.PostedBatchId, 0,
+                new WireWriter().U32(1).U32(posted).U32((uint)payload.Length).Raw(payload).Done());
+        }
+
+        Random rng = new(1);
+        for (int k = 0; k < 64; k++)
+        {
+            byte[] program = new byte[64 + rng.Next(448)];
+            rng.NextBytes(program);
+            program[0] = 1;
+            yield return program;
+        }
     }
 
     private static readonly (string Type, uint StandIns)[] FirstHandles =
@@ -222,11 +297,11 @@ internal static class Corpus
         ("VkInstance", 0), ("VkPhysicalDevice", 0), ("VkDevice", 0), ("VkDevice", 0xFFFFFFFF), ("VkQueue", 0),
     };
 
-    /// <summary>[knobs][standIns][id][payloadLen][payload]</summary>
-    private static byte[] Frame(uint id, uint standIns, byte[] payload)
+    /// <summary>[0][knobs][standIns][id][payloadLen][payload]</summary>
+    internal static byte[] Frame(uint id, uint standIns, byte[] payload)
     {
         WireWriter w = new WireWriter();
-        w.Raw(stackalloc byte[] { 0 });
+        w.Raw(stackalloc byte[] { 0, 0 });
         w.U32(standIns).U32(id).U32((uint)payload.Length).Raw(payload);
         return w.Done();
     }
@@ -278,6 +353,37 @@ internal static class SpirvSeeds
         yield return Words(Spirv.Magic, Version10, 0, IdBound, 0);
     }
 
+    // A vertex shader whose output is a struct nested depth times around a float.
+    public static byte[] DeepOutputChain(int depth)
+    {
+        const uint Void = 1, Fn = 2, Float = 3, Main = 4, Label = 5, Out = 6, Ptr = 7, First = 8;
+        uint last = First + (uint)depth - 1;
+        List<uint> w = new(16 + 3 * depth)
+        {
+            Spirv.Magic, Version10, 0, last + 1, 0,
+            Head(2, Spirv.OpCapability), Spirv.CapabilityShader,
+            Head(3, Spirv.OpMemoryModel), 0, 1,
+            Head(6, Spirv.OpEntryPoint), Spirv.ModelVertex, Main, 0x6E69616D, 0, Out,
+            Head(4, Spirv.OpDecorate), Out, Spirv.DecorationLocation, 0,
+            Head(2, Spirv.OpTypeVoid), Void,
+            Head(3, Spirv.OpTypeFunction), Fn, Void,
+            Head(3, Spirv.OpTypeFloat), Float, 32,
+            Head(3, Spirv.OpTypeStruct), First, Float,
+        };
+        for (uint id = First + 1; id <= last; id++)
+            w.AddRange(new uint[] { Head(3, Spirv.OpTypeStruct), id, id - 1 });
+        w.AddRange(new uint[]
+        {
+            Head(4, Spirv.OpTypePointer), Ptr, Spirv.StorageOutput, last,
+            Head(4, Spirv.OpVariable), Ptr, Out, Spirv.StorageOutput,
+            Head(5, Spirv.OpFunction), Void, Main, 0, Fn,
+            Head(2, Spirv.OpLabel), Label,
+            Head(1, Spirv.OpReturn),
+            Head(1, Spirv.OpFunctionEnd),
+        });
+        return Words(w.ToArray());
+    }
+
     private static byte[] Words(params uint[] w)
     {
         byte[] b = new byte[w.Length * 4];
@@ -305,7 +411,6 @@ internal static class SelfDrive
         Utils.DiscardErrorLog = true;
         fuzzTarget.Prepare?.Invoke();
         string target = fuzzTarget.Name;
-        FuzzBody body = fuzzTarget.Run;
 
         string dir = Path.Combine(Path.GetTempPath(), $"brovfuzz-{target}-{seed}");
         Corpus.Write(fuzzTarget, dir);
@@ -338,7 +443,7 @@ internal static class SelfDrive
             Volatile.Write(ref _execStart, Environment.TickCount64);
             try
             {
-                body(scratch.AsSpan(0, len));
+                Program.Execute(fuzzTarget, scratch.AsSpan(0, len));
             }
             catch (Exception e)
             {
@@ -351,7 +456,6 @@ internal static class SelfDrive
             }
 
             Volatile.Write(ref _execStart, 0);
-            MemoryGuard.Check();
 
             if (++execs % 200000 == 0)
                 Console.WriteLine($"[{target}] {execs:N0} execs");
@@ -422,10 +526,7 @@ internal static class SelfDrive
                 {
                     // Counts and lengths are what the format gates on.
                     int at = rng.Next(Math.Max(1, len - 4));
-                    uint v = rng.Next(5) switch
-                    {
-                        0 => 0u, 1 => 1u, 2 => 0xFFFFFFFFu, 3 => 1u << 20, _ => (uint)rng.Next()
-                    };
+                    uint v = rng.Next(2) == 0 ? Choices.BoundaryU32[rng.Next(Choices.BoundaryU32.Length)] : (uint)rng.Next();
                     if (at + 4 <= len) BitConverter.TryWriteBytes(buf.AsSpan(at, 4), v);
                     break;
                 }
@@ -442,6 +543,19 @@ internal static class SelfDrive
             }
         }
         return len;
+    }
+}
+
+// An allocation over the floor that is also out of proportion to the input behind it is a finding.
+internal static class AllocationGuard
+{
+    private const long FloorBytes = 16L << 20;
+    private const long BytesPerInputByte = 4096;
+
+    public static void Check(long allocated, int inputBytes, uint command)
+    {
+        if (allocated > FloorBytes && allocated > inputBytes * BytesPerInputByte)
+            Oracle.Fail($"command {command} allocated {allocated} bytes for a {inputBytes} byte input");
     }
 }
 
