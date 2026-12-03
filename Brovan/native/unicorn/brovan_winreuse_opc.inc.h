@@ -16,6 +16,8 @@ DEF(qemu_st_keep_i64, 1, 2, 2, BROV_WINREUSE_FLAGS | TCG_OPF_64BIT)
 /* value; address, pointer */
 DEF(qemu_ld_reuse_i32, 1, 2, 2, BROV_WINREUSE_FLAGS)
 DEF(qemu_ld_reuse_i64, 1, 2, 2, BROV_WINREUSE_FLAGS | TCG_OPF_64BIT)
+DEF(qemu_ld_reuse_disp_i32, 1, 2, 3, BROV_WINREUSE_FLAGS)
+DEF(qemu_ld_reuse_disp_i64, 1, 2, 3, BROV_WINREUSE_FLAGS | TCG_OPF_64BIT)
 /* value, address, pointer */
 DEF(qemu_st_reuse_i32, 0, 3, 2, BROV_WINREUSE_FLAGS)
 DEF(qemu_st_reuse_i64, 0, 3, 2, BROV_WINREUSE_FLAGS | TCG_OPF_64BIT)

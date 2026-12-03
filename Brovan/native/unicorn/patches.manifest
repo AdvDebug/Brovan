@@ -507,7 +507,9 @@ insert-after|qemu/tcg/tcg.c|#endif /* brov: direct block */|    brov_winreuse_pa
 insert-after|qemu/tcg/aarch64/tcg-target.h|#define TCG_TARGET_HAS_brov_probe       1|#define TCG_TARGET_HAS_brov_winreuse    1
 insert-after|qemu/tcg/tcg-ldst.inc.c|tcg_insn_unit *brov_branch[2];|    int brov_win_p;
 insert-after|qemu/tcg/tcg-ldst.inc.c|int brov_win_p;|    int32_t brov_win_adj;
+insert-after|qemu/tcg/tcg-ldst.inc.c|int32_t brov_win_adj;|    int32_t brov_addr_disp;
 insert-after|qemu/tcg/tcg-ldst.inc.c|l->brov_branch[0] = l->brov_branch[1] = NULL;|    l->brov_win_p = -1;
+insert-after|qemu/tcg/tcg-ldst.inc.c|l->brov_win_p = -1;|    l->brov_addr_disp = 0;
 insert-in-body|qemu/tcg/aarch64/tcg-target.inc.c|static const TCGTargetOpDef *tcg_target_op_def(TCGOpcode op)|    if (brov_winreuse_op_def(op)) { return brov_winreuse_op_def(op); }
 insert-in-body|qemu/tcg/aarch64/tcg-target.inc.c|static void tcg_out_op(TCGContext *s, TCGOpcode opc,|    if (brov_winreuse_out(s, opc, args, const_args)) { return; }
 

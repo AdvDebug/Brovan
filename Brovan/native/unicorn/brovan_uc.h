@@ -71,7 +71,8 @@ void brov_window_check_store(struct uc_struct *uc, uint64_t guest, void *host, u
     X(NO_LD_NEWREG)                                                            \
     X(NO_WIN_REUSE)                                                            \
     X(DIRECT_MEM_CHECK)                                                        \
-    X(NO_SHORT_EXIT_CHECK)
+    X(NO_SHORT_EXIT_CHECK)                                                     \
+    X(NO_REUSE_ADDR_FOLD)
 
 #define BROV_SWITCH_ID(name) BROV_SWITCH_##name,
 #define BROV_SWITCH_ENV(name) "BROVAN_" #name,

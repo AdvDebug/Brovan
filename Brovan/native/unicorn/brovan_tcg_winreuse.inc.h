@@ -15,6 +15,7 @@
 #define BROV_WR_MEMBERS 256
 #define BROV_WR_REACH ((int64_t)(BROV_WINDOW_GUARD / 2))
 #define BROV_WR_CONST 1u
+#define BROV_WR_LOOKAHEAD 32
 
 typedef struct {
     uint32_t root;
@@ -23,7 +24,9 @@ typedef struct {
 
 typedef struct {
     TCGOp *op;
+    TCGOp *addr_add;
     int64_t delta;
+    int32_t disp;
     uint16_t group;
     uint8_t size;
 } brov_wr_member;
@@ -67,6 +70,55 @@ static bool brov_wr_encodable(int64_t imm, unsigned size)
     return imm >= 0 && ((imm % size == 0 && imm / size <= 0xfff) || imm < 256);
 }
 
+static bool brov_wr_fold_address(const TCGContext *s, const TCGOp *load, const TCGOp *add)
+{
+    TCGArg addr = load->args[1], base = add->args[1];
+    const TCGTemp *addr_temp = arg_temp(addr);
+    const TCGOp *op = load;
+    bool addr_dead = false, base_live = false;
+    int n, i;
+
+    if (add->args[0] != addr || addr == base || addr_temp->temp_global || addr_temp->temp_local ||
+        load->args[0] == addr || load->args[0] == base) {
+        return false;
+    }
+    for (n = 0; n < BROV_WR_LOOKAHEAD; n++) {
+        const TCGOpDef *def;
+
+        op = QTAILQ_NEXT(op, link);
+        if (op == NULL) {
+            return base_live;
+        }
+        if (op->opc == INDEX_op_call) {
+            return false;
+        }
+        def = &s->tcg_op_defs[op->opc];
+        for (i = def->nb_oargs; i < def->nb_oargs + def->nb_iargs; i++) {
+            if (!addr_dead && op->args[i] == addr) {
+                return false;
+            }
+            if (op->args[i] == base) {
+                base_live = true;
+            }
+        }
+        if (def->flags & TCG_OPF_BB_END) {
+            return base_live;
+        }
+        for (i = 0; i < def->nb_oargs; i++) {
+            if (!base_live && op->args[i] == base) {
+                return false;
+            }
+            if (op->args[i] == addr) {
+                addr_dead = true;
+            }
+        }
+        if (addr_dead && base_live) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static void brov_wr_rewrite(const brov_wr_group *g, uint16_t id, brov_wr_member *members, uint32_t nmembers,
                             TCGTemp *ptr)
 {
@@ -107,7 +159,15 @@ static void brov_wr_rewrite(const brov_wr_group *g, uint16_t id, brov_wr_member 
             continue;
         }
         if (is_ld) {
-            op->opc = op->opc == INDEX_op_qemu_ld_i64 ? INDEX_op_qemu_ld_reuse_i64 : INDEX_op_qemu_ld_reuse_i32;
+            bool wide = op->opc == INDEX_op_qemu_ld_i64;
+
+            if (m->addr_add != NULL) {
+                op->opc = wide ? INDEX_op_qemu_ld_reuse_disp_i64 : INDEX_op_qemu_ld_reuse_disp_i32;
+                op->args[1] = m->addr_add->args[1];
+                op->args[5] = (TCGArg)m->disp;
+            } else {
+                op->opc = wide ? INDEX_op_qemu_ld_reuse_i64 : INDEX_op_qemu_ld_reuse_i32;
+            }
         } else {
             op->opc = op->opc == INDEX_op_qemu_st_i64 ? INDEX_op_qemu_st_reuse_i64 : INDEX_op_qemu_st_reuse_i32;
         }
@@ -167,6 +227,11 @@ static void brov_wr_walk(TCGContext *s)
     uint32_t next = BROV_WR_CONST + 1, ngroups = 0, nmembers = 0, npool = 0, epoch = 0, tick = 0, i, j;
     uint32_t kept = 0, reused = 0, refused = 0;
     int nb_temps = s->nb_temps;
+    const bool fold_addr = !brov_switch_set(BROV_SWITCH_NO_REUSE_ADDR_FOLD) &&
+                           !brov_switch_set(BROV_SWITCH_NO_COLD_PROBE) &&
+                           !brov_switch_set(BROV_SWITCH_DIRECT_MEM_CHECK);
+    TCGOp *addr_add = NULL;
+    int32_t addr_disp = 0;
     TCGOp *op;
 
     vals = tcg_malloc(s, sizeof(*vals) * nb_temps);
@@ -181,10 +246,16 @@ static void brov_wr_walk(TCGContext *s)
         const TCGOpDef *def = &s->tcg_op_defs[opc];
         int nb_oargs = def->nb_oargs;
         int nb_iargs = def->nb_iargs;
+        TCGOp *prev_add;
         bool is_ld;
         int k;
 
         tick++;
+        if (opc == INDEX_op_insn_start) {
+            continue;
+        }
+        prev_add = addr_add;
+        addr_add = NULL;
         if (opc == INDEX_op_call) {
             int flags;
 
@@ -199,9 +270,6 @@ static void brov_wr_walk(TCGContext *s)
                     brov_wr_new_root(&vals[k], &next);
                 }
             }
-            continue;
-        }
-        if (opc == INDEX_op_insn_start) {
             continue;
         }
 
@@ -273,6 +341,11 @@ static void brov_wr_walk(TCGContext *s)
                 g->open = true;
             }
             members[nmembers].op = op;
+            members[nmembers].addr_add = NULL;
+            if (g->count != 0 && is_ld && prev_add != NULL && brov_wr_fold_address(s, op, prev_add)) {
+                members[nmembers].addr_add = prev_add;
+                members[nmembers].disp = addr_disp;
+            }
             members[nmembers].delta = delta;
             members[nmembers].group = (uint16_t)(g - groups);
             members[nmembers].size = (uint8_t)size;
@@ -297,8 +370,14 @@ static void brov_wr_walk(TCGContext *s)
             brov_wr_val *out = &vals[temp_idx(s, arg_temp(op->args[0]))];
 
             if (b.root == BROV_WR_CONST) {
+                uint64_t off = opc == INDEX_op_add_i64 ? b.off : 0 - b.off;
+
                 out->root = a.root;
-                out->off = opc == INDEX_op_add_i64 ? a.off + b.off : a.off - b.off;
+                out->off = a.off + off;
+                if (fold_addr && off != 0 && (int64_t)off >= -4095 && (int64_t)off <= 4095) {
+                    addr_add = op;
+                    addr_disp = (int32_t)off;
+                }
             } else if (a.root == BROV_WR_CONST && opc == INDEX_op_add_i64) {
                 out->root = b.root;
                 out->off = a.off + b.off;

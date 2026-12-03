@@ -24,6 +24,7 @@ typedef struct {
 static const TCGTargetOpDef brov_wr_ld_keep_def = { .args_ct_str = { "&l", "&l", "l" } };
 static const TCGTargetOpDef brov_wr_st_keep_def = { .args_ct_str = { "&l", "lZ", "l" } };
 static const TCGTargetOpDef brov_wr_ld_reuse_def = { .args_ct_str = { "&r", "l", "l" } };
+static const TCGTargetOpDef brov_wr_ld_reuse_disp_def = { .args_ct_str = { "&l", "l", "l" } };
 static const TCGTargetOpDef brov_wr_st_reuse_def = { .args_ct_str = { "lZ", "l", "l" } };
 
 static const TCGTargetOpDef *brov_winreuse_op_def(TCGOpcode op)
@@ -38,6 +39,9 @@ static const TCGTargetOpDef *brov_winreuse_op_def(TCGOpcode op)
     case INDEX_op_qemu_ld_reuse_i32:
     case INDEX_op_qemu_ld_reuse_i64:
         return &brov_wr_ld_reuse_def;
+    case INDEX_op_qemu_ld_reuse_disp_i32:
+    case INDEX_op_qemu_ld_reuse_disp_i64:
+        return &brov_wr_ld_reuse_disp_def;
     case INDEX_op_qemu_st_reuse_i32:
     case INDEX_op_qemu_st_reuse_i64:
         return &brov_wr_st_reuse_def;
@@ -199,6 +203,10 @@ static bool brov_probe_body(TCGContext *s, TCGLabelQemuLdst *lb)
     if (lb->type == TCG_TYPE_V128) {
         brov_vecmem_probe_access(s, lb);
         return true;
+    }
+    if (lb->brov_addr_disp) {
+        tcg_out_addsubi(s, 1, lb->datalo_reg, lb->addrlo_reg, lb->brov_addr_disp);
+        lb->addrlo_reg = lb->datalo_reg;
     }
     memop = get_memop(lb->oi);
     tcg_out_tlb_read(s, lb->addrlo_reg, memop, &lb->label_ptr[0], get_mmuidx(lb->oi), lb->is_ld);
@@ -384,14 +392,19 @@ static void brov_wr_out_access(TCGContext *s, AArch64Insn insn, TCGReg rd, TCGRe
 
 /* A reusing access: the marker that names its probe, then the access through the group's pointer. */
 static void brov_wr_reuse(TCGContext *s, bool is_ld, TCGType ext, TCGReg data, TCGReg addr, TCGReg ptr,
-                          TCGMemOpIdx oi, int64_t imm)
+                          TCGMemOpIdx oi, int64_t imm, int32_t disp)
 {
     MemOp memop = get_memop(oi);
     unsigned size = 1u << (memop & MO_SIZE);
     brov_direct_points p;
+    TCGLabelQemuLdst *lb;
 
     if (!brov_direct_may_emit(s, memop)) {
         if (is_ld) {
+            if (disp) {
+                tcg_out_addsubi(s, 1, data, addr, disp);
+                addr = data;
+            }
             tcg_out_qemu_ld(s, data, addr, oi, ext);
         } else {
             tcg_out_qemu_st(s, data, addr, oi);
@@ -417,8 +430,9 @@ static void brov_wr_reuse(TCGContext *s, bool is_ld, TCGType ext, TCGReg data, T
     tcg_debug_assert(brov_direct_site_probe((uintptr_t)p.site, (uintptr_t)s->code_gen_buffer,
                                             (uintptr_t)s->code_ptr) == (uintptr_t)p.outside);
 #endif
-    brov_probe_attach(s, add_qemu_ldst_label(s, is_ld, oi, brov_wr_type(is_ld, ext, memop), data, addr,
-                                             s->code_ptr, NULL), &p);
+    lb = add_qemu_ldst_label(s, is_ld, oi, brov_wr_type(is_ld, ext, memop), data, addr, s->code_ptr, NULL);
+    lb->brov_addr_disp = disp;
+    brov_probe_attach(s, lb, &p);
 }
 
 static bool brov_winreuse_out(TCGContext *s, TCGOpcode opc, const TCGArg *args, const int *const_args)
@@ -437,12 +451,17 @@ static bool brov_winreuse_out(TCGContext *s, TCGOpcode opc, const TCGArg *args, 
     case INDEX_op_qemu_ld_reuse_i32:
     case INDEX_op_qemu_ld_reuse_i64:
         brov_wr_reuse(s, true, opc == INDEX_op_qemu_ld_reuse_i64 ? TCG_TYPE_I64 : TCG_TYPE_I32, args[0], args[1],
-                      args[2], args[3], (int64_t)args[4]);
+                      args[2], args[3], (int64_t)args[4], 0);
+        return true;
+    case INDEX_op_qemu_ld_reuse_disp_i32:
+    case INDEX_op_qemu_ld_reuse_disp_i64:
+        brov_wr_reuse(s, true, opc == INDEX_op_qemu_ld_reuse_disp_i64 ? TCG_TYPE_I64 : TCG_TYPE_I32,
+                      args[0], args[1], args[2], args[3], (int64_t)args[4], (int32_t)args[5]);
         return true;
     case INDEX_op_qemu_st_reuse_i32:
     case INDEX_op_qemu_st_reuse_i64:
         brov_wr_reuse(s, false, TCG_TYPE_I64, const_args[0] ? TCG_REG_XZR : args[0], args[1], args[2], args[3],
-                      (int64_t)args[4]);
+                      (int64_t)args[4], 0);
         return true;
     default:
         return false;
