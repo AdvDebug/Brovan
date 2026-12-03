@@ -1999,11 +1999,18 @@ namespace Brovan.Generators
                     string esz = elemHandle ? "8" : elemStruct ? "BrovVulkLayout.StructSize[\"" + a.Type + "\"]" : ScalarWidth(m, a.Type).ToString();
                     b.Append("                uint ").Append(local).Append("c = r.ReadU32();\n");
                     b.Append("                uint ").Append(local).Append("pr = r.ReadU32();\n");
+                    if (elemChain)
+                        b.Append("                uint ").Append(local).Append("wc = ").Append(local).Append("c;\n");
+                    List<string> queryArgs = new List<string>(callArgs) { "(System.IntPtr)(&" + local + "q)", "System.IntPtr.Zero" };
+                    string query = HostCall(m, c, queryArgs);
+                    b.Append("                if (").Append(local).Append("pr != 0 && (long)").Append(local).Append("c * ").Append(esz).Append(" > BrovVulkGenStruct.UnqueriedOutputBytes) { uint ")
+                        .Append(local).Append("q = 0; ").Append(vkRes ? "if (" + query + " < 0) " + local + "q = 0; " : query + "; ").Append("if (").Append(local).Append("q < ").Append(local).Append("c) ")
+                        .Append(local).Append("c = ").Append(local).Append("q; }\n");
                     if (vkRes && elemHandle)
                         b.Append(HostIdGuard(local + "pr != 0 ? " + local + "c : 0u"));
-                    b.Append("                System.IntPtr ").Append(local).Append("a = ").Append(local).Append("pr != 0 ? st.Alloc(BrovVulkGenStruct.CheckedBytes(").Append(local).Append("c, ").Append(esz).Append(")) : System.IntPtr.Zero;\n");
+                    b.Append("                System.IntPtr ").Append(local).Append("a = ").Append(local).Append("pr != 0 ? st.Alloc(BrovVulkGenStruct.OutputArrayBytes(").Append(local).Append("c, ").Append(esz).Append(")) : System.IntPtr.Zero;\n");
                     if (elemChain)
-                        b.Append("                if (").Append(local).Append("pr != 0) for (uint k = 0; k < ").Append(local).Append("c; k++) *(uint*)(").Append(local).Append("a + (int)(k * (uint)(").Append(esz).Append("))) = r.ReadU32();\n");
+                        b.Append("                if (").Append(local).Append("pr != 0) for (uint k = 0; k < ").Append(local).Append("wc; k++) { uint ").Append(local).Append("s = r.ReadU32(); if (k < ").Append(local).Append("c) *(uint*)(").Append(local).Append("a + (int)(k * (uint)(").Append(esz).Append("))) = ").Append(local).Append("s; }\n");
                     shape.Add(elemChain && StructId.TryGetValue(a.Type, out int chainSid) ? "p:" + chainSid : "p");
                     callArgs.Add("(System.IntPtr)(&" + local + "c)");
                     callArgs.Add(local + "a");
@@ -2376,11 +2383,7 @@ namespace Brovan.Generators
                 head.Append("                st.BeginParkableCall();\n");
             head.Append(b);
             string hostGate = replaced ? null : PhysicalDeviceGate(m, c);
-            if (hostGate != null)
-                callArgs[0] = hostGate;
-            string call = HostReplaced.TryGetValue(c.Name, out string replacement)
-                ? replacement + "(st, inst, " + string.Join(", ", callArgs) + ")"
-                : "BrovVulkApi." + c.Name + "(" + string.Join(", ", callArgs) + ")";
+            string call = HostCall(m, c, callArgs);
             WireShapes[id] = string.Join(" ", shape);
             if (DeferredDestroyCall(m, c) != null)
             {
@@ -2856,6 +2859,15 @@ namespace Brovan.Generators
             uint coreVersion = core ? ApiVersion(version) : 0;
             return "BrovVulkGenExt.PhysicalDeviceCommand(p0, " + coreVersion + "u"
                 + string.Concat(providers.Select(e => ", \"" + e.Name + "\"")) + ")";
+        }
+
+        private static string HostCall(Model m, Command c, List<string> args)
+        {
+            if (HostReplaced.TryGetValue(c.Name, out string replacement))
+                return replacement + "(st, inst, " + string.Join(", ", args) + ")";
+            string gate = PhysicalDeviceGate(m, c);
+            IEnumerable<string> passed = gate == null ? args : args.Skip(1).Prepend(gate);
+            return "BrovVulkApi." + c.Name + "(" + string.Join(", ", passed) + ")";
         }
 
         private static string Arg(Command c, string name)

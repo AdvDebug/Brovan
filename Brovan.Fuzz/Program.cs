@@ -160,6 +160,7 @@ internal static class Regressions
     {
         IoctlTarget.Init();
         uint device = IoctlTarget.HandleOf("VkDevice");
+        uint physicalDevice = IoctlTarget.HandleOf("VkPhysicalDevice");
 
         WireWriter posted = new WireWriter().U32(4);
         uint update = (uint)Grammar.CommandId("vkUpdateDescriptorSets");
@@ -169,6 +170,11 @@ internal static class Regressions
         for (int k = 0; k < 2; k++)
             posted.U32(pipelines).U32(16).U32(device).U32(0).U32(Declared).U32(Declared);
         yield return ("posted arrays without elements", Corpus.Frame(BrovVulkGenDispatch.PostedBatchId, 0, posted.Done()));
+
+        WireWriter counts = new WireWriter().U32(2);
+        foreach (string name in new[] { "vkGetPhysicalDeviceQueueFamilyProperties", "vkGetPhysicalDeviceQueueFamilyProperties2" })
+            counts.U32((uint)Grammar.CommandId(name)).U32(physicalDevice).U32(Declared).U32(1);
+        yield return ("output counts past the driver count", Corpus.Frame(BrovVulkDevice.BatchId, 0, counts.Done()));
     }
 
     public static IEnumerable<(string, byte[])> Spirv()

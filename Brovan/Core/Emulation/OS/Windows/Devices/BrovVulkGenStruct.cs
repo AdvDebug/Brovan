@@ -9,6 +9,10 @@ namespace Brovan.Core.Emulation.OS.Windows
         private const uint MaxElems = 1u << 20;
         private const long MaxBytes = 256L << 20;
 
+        // Past this size a count-array output is sized by the driver's own count, because the driver never
+        // writes more elements than it has.
+        internal const int UnqueriedOutputBytes = 64 << 10;
+
         private static readonly int[] WireMinimum = WireMinimums();
 
         private static readonly int SamplerCreateInfoSid = Array.IndexOf(BrovVulkStructMeta.STypes, (uint)BrovVulkConstants.VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO);
@@ -67,6 +71,9 @@ namespace Brovan.Core.Emulation.OS.Windows
                 throw new InvalidOperationException($"BrovVulk generic: allocation {total} bytes exceeds cap.");
             return (int)total;
         }
+
+        // A zero count with an array still asks for the array form of the call, so the array stays non-null.
+        internal static int OutputArrayBytes(uint n, int elem) => n == 0 ? 1 : CheckedBytes(n, elem);
 
         internal static int CheckedWireBytes(uint n, int elem, GenReader r, int wireElem)
         {
