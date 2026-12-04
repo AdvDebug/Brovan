@@ -1882,7 +1882,6 @@ namespace Brovan.Generators
                     "                System.IntPtr vki = System.IntPtr.Zero;\n" +
                     "                int rr = (int)BrovVulkApi.vkCreateInstance(ci, System.IntPtr.Zero, (System.IntPtr)(&vki));\n" +
                     "                if (rr >= 0 && vki == System.IntPtr.Zero) rr = -3;\n" +
-                    "                if (rr >= 0) BrovVulkProc.HostInstance = vki;\n" +
                     "                w.WriteU32(rr >= 0 ? st.Register(vki, \"VkInstance\", 0u) : 0u);\n" +
                     "                return rr;\n            }\n";
             if (c.Name == "vkCreateWin32SurfaceKHR")
@@ -2847,7 +2846,7 @@ namespace Brovan.Generators
                 return false;
             string first = c.Params[0].Type;
             return c.Params[0].PtrDepth == 0
-                && (first == "VkDevice" || first == "VkQueue" || first == "VkCommandBuffer" || first == "VkPhysicalDevice");
+                && (first == "VkInstance" || first == "VkDevice" || first == "VkQueue" || first == "VkCommandBuffer" || first == "VkPhysicalDevice");
         }
 
         // Loader trampolines can reach null driver slots for unsupported device extensions.

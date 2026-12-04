@@ -127,8 +127,6 @@ namespace Brovan.Core.Emulation.OS.Windows
     {
         private static readonly Lazy<IntPtr> Library = new Lazy<IntPtr>(LoadLibrary, LazyThreadSafetyMode.ExecutionAndPublication);
 
-        internal static IntPtr HostInstance;
-
         internal static IntPtr HostLoader => Library.Value;
 
         private static readonly IntPtr[] Globals = new IntPtr[BrovVulkApi.CommandCount];
@@ -172,12 +170,10 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (Loader != IntPtr.Zero && NativeLibrary.TryGetExport(Loader, Name, out IntPtr Export) && Export != IntPtr.Zero)
                 return Export;
 
-            if (HostInstance != IntPtr.Zero)
-            {
-                IntPtr Proc = OwnedProc(HostInstance, false, Name, Aliases);
-                if (Proc != IntPtr.Zero)
-                    return Proc;
-            }
+            // Vulkan: a null instance resolves only the global commands. Every other command goes through its owner.
+            IntPtr Proc = OwnedProc(IntPtr.Zero, false, Name, Aliases);
+            if (Proc != IntPtr.Zero)
+                return Proc;
 
             throw new EntryPointNotFoundException("The host Vulkan loader has no entry point for " + Name + ".");
         }
