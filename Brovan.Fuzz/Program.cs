@@ -175,6 +175,26 @@ internal static class Regressions
         foreach (string name in new[] { "vkGetPhysicalDeviceQueueFamilyProperties", "vkGetPhysicalDeviceQueueFamilyProperties2" })
             counts.U32((uint)Grammar.CommandId(name)).U32(physicalDevice).U32(Declared).U32(1);
         yield return ("output counts past the driver count", Corpus.Frame(BrovVulkDevice.BatchId, 0, counts.Done()));
+
+        byte[] createPool = new WireWriter()
+            .U32((uint)Grammar.CommandId("vkCreateDescriptorPool")).U32(device).U32(1)
+            .U32((uint)BrovVulkConstants.VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO).U32(0)
+            .U32((uint)BrovVulkConstants.VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT).U32(64).U32(0).U32(0).Done();
+
+        WireWriter zero = new WireWriter().U32(2).Raw(createPool)
+            .U32((uint)Grammar.CommandId("vkGetPhysicalDeviceQueueFamilyProperties")).U32(physicalDevice).U32(0).U32(1);
+        yield return ("zero count with an array after other work", Corpus.Frame(BrovVulkDevice.BatchId, 0, zero.Done()));
+
+        uint pool = IoctlTarget.NextId;
+        uint set = BrovVulkGenDispatch.GuestIdBase;
+        WireWriter freed = new WireWriter().U32(3).Raw(createPool)
+            .U32((uint)Grammar.CommandId("vkAllocateDescriptorSets")).U32(device).U32(1)
+            .U32((uint)BrovVulkConstants.VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO).U32(0).U32(pool).U32(1).U32(1)
+            .U32(IoctlTarget.HandleOf("VkDescriptorSetLayout")).U32(1).U32(set)
+            .U32((uint)Grammar.CommandId("vkFreeDescriptorSets")).U32(device).U32(pool).U32(64).U32(64);
+        for (int k = 0; k < 64; k++)
+            freed.U32(set);
+        yield return ("one descriptor set freed many times", Corpus.Frame(BrovVulkDevice.BatchId, 0, freed.Done()));
     }
 
     public static IEnumerable<(string, byte[])> Spirv()
