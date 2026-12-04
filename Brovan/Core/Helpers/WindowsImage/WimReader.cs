@@ -75,6 +75,7 @@ namespace Brovan.Core.Helpers.WindowsImage
     {
         private const int HeaderSize = 208;
         private const int BlobEntrySize = 50;
+        private const int BlobEntriesPerRead = 1024;
         private const long SolidResourceMagic = 0x100000000L;
 
         private readonly ImageDataSource Source;
@@ -149,23 +150,23 @@ namespace Brovan.Core.Helpers.WindowsImage
             if (Table.UncompressedSize <= 0 || Table.UncompressedSize > int.MaxValue)
                 throw new InvalidDataException($"The blob table declares an unusable size of {Table.UncompressedSize} bytes.");
 
-            int Length = (int)Table.UncompressedSize;
-            byte[] Buffer = ArrayPool<byte>.Shared.Rent(Length);
+            int Count = (int)(Table.UncompressedSize / BlobEntrySize);
+            byte[] Buffer = ArrayPool<byte>.Shared.Rent(BlobEntriesPerRead * BlobEntrySize);
 
             try
             {
-                using (ImageDataSource Reader = OpenResource(Table))
-                    Reader.ReadExact(0, Buffer.AsSpan(0, Length));
-
-                ReadOnlySpan<byte> Entries = Buffer.AsSpan(0, Length);
-                int Count = Length / BlobEntrySize;
+                using ImageDataSource Reader = OpenResource(Table);
 
                 List<WimResource> SolidResources = new List<WimResource>();
                 List<WimBlob> SolidBlobs = new List<WimBlob>();
 
                 for (int i = 0; i < Count; i++)
                 {
-                    ReadOnlySpan<byte> Entry = Entries.Slice(i * BlobEntrySize, BlobEntrySize);
+                    int Slot = i % BlobEntriesPerRead;
+                    if (Slot == 0)
+                        Reader.ReadExact((long)i * BlobEntrySize, Buffer.AsSpan(0, Math.Min(BlobEntriesPerRead, Count - i) * BlobEntrySize));
+
+                    ReadOnlySpan<byte> Entry = Buffer.AsSpan(Slot * BlobEntrySize, BlobEntrySize);
                     WimResource Resource = ReadResourceHeader(Entry);
                     Sha1Hash Hash = new Sha1Hash(Entry.Slice(30, 20));
 
@@ -391,10 +392,17 @@ namespace Brovan.Core.Helpers.WindowsImage
             this.Resource = Resource;
             ChunkSize = Resource.ChunkSize;
 
-            int Count = (int)((Resource.UncompressedSize + ChunkSize - 1) / ChunkSize);
-            if (Count <= 0)
-                Count = 1;
+            if (Resource.Offset < 0 || Resource.UncompressedSize < 0)
+                throw new InvalidDataException($"A compressed resource declares offset {Resource.Offset} and size {Resource.UncompressedSize}.");
 
+            long Chunks = Resource.UncompressedSize == 0 ? 1 : ((Resource.UncompressedSize - 1) / ChunkSize) + 1;
+            long Entries = Resource.IsSolid ? Chunks : Chunks - 1;
+            long TableSpace = Source.Length - Resource.Offset - (Resource.IsSolid ? 16 : 0);
+
+            if (Chunks >= int.MaxValue / 8 || Entries > TableSpace / ChunkEntrySize)
+                throw new InvalidDataException($"A resource of {Resource.UncompressedSize} bytes in {ChunkSize} byte chunks has no room for its chunk table at {Resource.Offset}.");
+
+            int Count = (int)Chunks;
             ChunkOffsets = new long[Count + 1];
             DataStart = ReadChunkTable(Count);
 
@@ -409,6 +417,8 @@ namespace Brovan.Core.Helpers.WindowsImage
         public long ChunkCount => ChunkOffsets.LongLength - 1;
 
         public override long Length => Resource.UncompressedSize;
+
+        private int ChunkEntrySize => !Resource.IsSolid && Resource.UncompressedSize > uint.MaxValue ? 8 : 4;
 
         private long ReadChunkTable(int Count)
         {
@@ -438,7 +448,7 @@ namespace Brovan.Core.Helpers.WindowsImage
                 }
             }
 
-            int EntrySize = Resource.UncompressedSize > uint.MaxValue ? 8 : 4;
+            int EntrySize = ChunkEntrySize;
             int Entries = Count - 1;
             int Bytes = Entries * EntrySize;
 
