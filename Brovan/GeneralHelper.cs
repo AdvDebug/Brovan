@@ -4409,24 +4409,50 @@ namespace Brovan
                 }
             }
 
+            // VirtualFS fills its drive roots on first use, so a drive no one resolved yet counts through the root itself.
+            public static bool IsGuestWritable(string HostPath)
+            {
+                if (string.IsNullOrWhiteSpace(HostPath))
+                    return true;
+
+                string Normalized;
+                try
+                {
+                    Normalized = Path.GetFullPath(HostPath);
+                }
+                catch
+                {
+                    return true;
+                }
+
+                if (IsUnderRoot(Normalized, VirtualFileSystemRoot))
+                    return true;
+
+                lock (DriveMapLock)
+                {
+                    return IsUnderAnyRoot(Normalized, AllowedRoots);
+                }
+            }
+
             private static bool IsUnderAnyRoot(string Normalized, HashSet<string> Roots)
             {
-                StringComparison Comparison = IsWindows ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
-
                 foreach (string Root in Roots)
                 {
-                    if (string.IsNullOrWhiteSpace(Root))
-                        continue;
-
-                    string RootNorm = Root.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
-                    if (Normalized.StartsWith(RootNorm + Path.DirectorySeparatorChar, Comparison) ||
-                        string.Equals(Normalized, RootNorm, Comparison))
-                    {
+                    if (IsUnderRoot(Normalized, Root))
                         return true;
-                    }
                 }
 
                 return false;
+            }
+
+            private static bool IsUnderRoot(string Normalized, string Root)
+            {
+                if (string.IsNullOrWhiteSpace(Root))
+                    return false;
+
+                StringComparison Comparison = IsWindows ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+                string RootNorm = Root.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+                return Normalized.StartsWith(RootNorm + Path.DirectorySeparatorChar, Comparison) || string.Equals(Normalized, RootNorm, Comparison);
             }
 
             // Path.Combine discards the base if a component is rooted.

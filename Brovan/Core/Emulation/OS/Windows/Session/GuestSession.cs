@@ -140,6 +140,55 @@ namespace Brovan.Core.Emulation.OS.Windows
             }
         }
 
+        // A child that waits for a person during setup holds its startup, so its creator does not stop waiting for it.
+        internal static StartupHold HoldStartup()
+        {
+            uint Token = SpawnToken;
+            if (Token == 0)
+                return null;
+
+            try
+            {
+                System.IO.Directory.CreateDirectory(Directory);
+                File.WriteAllBytes(StartupHoldPath(Token), Array.Empty<byte>());
+                return new StartupHold(Token);
+            }
+            catch (Exception Error)
+            {
+                Utils.LogError($"[GuestSession] Cannot mark the startup as held: {Error.Message}");
+                return null;
+            }
+        }
+
+        internal static bool IsStartupHeld(uint SpawnToken) => SpawnToken != 0 && File.Exists(StartupHoldPath(SpawnToken));
+
+        // The child ends its own hold. A creator that gives up on the child ends it too.
+        internal static void EndStartupHold(uint SpawnToken)
+        {
+            if (SpawnToken == 0)
+                return;
+
+            try
+            {
+                File.Delete(StartupHoldPath(SpawnToken));
+            }
+            catch (Exception Error)
+            {
+                Utils.LogError($"[GuestSession] Cannot end the startup hold: {Error.Message}");
+            }
+        }
+
+        private static string StartupHoldPath(uint SpawnToken) => Path.Combine(Directory, $"hold-{SpawnToken:x8}");
+
+        internal sealed class StartupHold : IDisposable
+        {
+            private readonly uint SpawnToken;
+
+            internal StartupHold(uint SpawnToken) => this.SpawnToken = SpawnToken;
+
+            public void Dispose() => EndStartupHold(SpawnToken);
+        }
+
         internal static int OwnSlot => _ownSlot;
 
         internal static void Join(uint GuestProcessId, uint Architecture, string ImageName, Action<uint> OnTerminateRequested)

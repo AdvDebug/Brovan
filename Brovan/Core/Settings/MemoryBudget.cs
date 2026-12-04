@@ -127,6 +127,9 @@ namespace Brovan.Core.Settings
         // Host message boxes that wait to be shown.
         public static int HostMessageBoxes { get; private set; }
 
+        // Stored answers about Steam apps. The same in every profile, because an answer outlives the run that stored it.
+        public static int SteamApprovals => 256;
+
         // Host addresses that one guest network adapter reports.
         public static int GuestNetworkAddresses { get; private set; }
 

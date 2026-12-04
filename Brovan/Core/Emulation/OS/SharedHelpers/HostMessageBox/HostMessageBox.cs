@@ -62,6 +62,7 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
         public const uint IconQuestion = 0x20;
         public const uint IconWarning = 0x30;
         public const uint IconInformation = 0x40;
+        public const uint DefaultButton2 = 0x100;
         public const uint TopMost = 0x40000;
 
         private const uint TypeMask = 0xF;

@@ -357,6 +357,10 @@ namespace Brovan.Core.Emulation.OS.Windows
         private const int StartupTimeoutMilliseconds = 60000;
         internal const int StartupPollMilliseconds = 10;
 
+        // A startup hold keeps the creator waiting at most this long. The grace is the wait that is left when the hold ends.
+        private const int MaxStartupHoldMilliseconds = 10 * 60 * 1000;
+        private const int StartupHoldGraceMilliseconds = 30000;
+
         private const int HeaderBytes = 0x400;
         private const ushort DosSignature = 0x5A4D;
         private const uint NtSignature = 0x00004550;
@@ -457,6 +461,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         {
             Terminate(Started.HostProcess);
             DeleteRecord(Started.InheritPath);
+            GuestSession.EndStartupHold(Started.SpawnToken);
         }
 
         private static void DeleteRecord(string InheritPath)
@@ -686,12 +691,22 @@ namespace Brovan.Core.Emulation.OS.Windows
         internal static bool WaitForStartup(Process HostProcess, uint SpawnToken, long Deadline, CancellationToken Cancel, out uint ProcessId, out uint HostProcessId,
             out ulong PebAddress, out ulong StartupParameters, out uint MainThreadId)
         {
+            long HoldLimit = 0;
             while (true)
             {
                 if (GuestSession.TryResolveSpawn(SpawnToken, out ProcessId, out HostProcessId, out PebAddress, out StartupParameters, out MainThreadId))
                     return true;
 
-                if ((HostProcess != null && HostProcess.HasExited) || Environment.TickCount64 >= Deadline || Cancel.IsCancellationRequested)
+                long Now = Environment.TickCount64;
+                if (Deadline - Now < StartupHoldGraceMilliseconds && GuestSession.IsStartupHeld(SpawnToken))
+                {
+                    if (HoldLimit == 0)
+                        HoldLimit = Now + MaxStartupHoldMilliseconds;
+                    if (Now < HoldLimit)
+                        Deadline = Now + StartupHoldGraceMilliseconds;
+                }
+
+                if ((HostProcess != null && HostProcess.HasExited) || Now >= Deadline || Cancel.IsCancellationRequested)
                 {
                     ProcessId = 0;
                     HostProcessId = 0;

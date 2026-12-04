@@ -2,6 +2,9 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Runtime.InteropServices;
+using System.Text;
+using System.Text.RegularExpressions;
+using Brovan.Core.Helpers;
 
 namespace Brovan.Core.Emulation.OS.Windows
 {
@@ -68,6 +71,55 @@ namespace Brovan.Core.Emulation.OS.Windows
             yield return Path.Combine(Home, ".steam", "sdk64");
             yield return Path.Combine(Home, ".steam", "steam", "linux64");
             yield return Path.Combine(Home, ".local", "share", "Steam", "linux64");
+        }
+
+        private const int MaxLibraryListBytes = 1 << 20;
+
+        public static bool TryGetLibraries(out List<string> Libraries)
+        {
+            Libraries = null;
+            if (!TryLocate(out string ClientDirectory, out _))
+                return false;
+
+            string Root = SteamRoot(ClientDirectory);
+            Libraries = new List<string> { Root };
+
+            string ListPath = Path.Combine(Root, "steamapps", "libraryfolders.vdf");
+            if (!File.Exists(ListPath))
+                return true;
+
+            if (!GeneralHelper.IO.TryReadHostFile(ListPath, MaxLibraryListBytes, out byte[] Data))
+            {
+                Utils.LogError($"[BrovSteam] Cannot read {ListPath}, or it is larger than {MaxLibraryListBytes} bytes.");
+                return true;
+            }
+
+            foreach (Match Entry in Regex.Matches(Encoding.UTF8.GetString(Data), "\"path\"\\s+\"((?:[^\"\\\\]|\\\\.)*)\""))
+            {
+                string Library = Entry.Groups[1].Value.Replace("\\\\", "\\");
+                if (Library.Length != 0)
+                    Libraries.Add(Library);
+            }
+
+            return true;
+        }
+
+        // The client library sits in the root on Windows, in root/linux64 on Linux, and in ~/.steam/sdk64 beside ~/.steam/steam.
+        private static string SteamRoot(string ClientDirectory)
+        {
+            string Directory = ClientDirectory.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            string Name = Path.GetFileName(Directory);
+            string Parent = Path.GetDirectoryName(Directory);
+            if (GeneralHelper.IsWindows || string.IsNullOrEmpty(Parent))
+                return Directory;
+
+            if (Name == "linux64")
+                return Parent;
+
+            if (Name == "sdk64")
+                return Path.Combine(Parent, "steam");
+
+            return Directory;
         }
     }
 }
