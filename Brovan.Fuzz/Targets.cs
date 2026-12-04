@@ -1314,7 +1314,6 @@ internal static unsafe class VulkanBootstrap
 
             Instance = inst;
             PhysicalDevice = pds[0];
-            BrovVulkProc.HostInstance = inst;
         }
         catch
         {
@@ -1388,7 +1387,6 @@ internal static unsafe class VulkanBootstrap
     public static void Restart()
     {
         Instance = PhysicalDevice = Device = Queue = Surface = IntPtr.Zero;
-        BrovVulkProc.HostInstance = IntPtr.Zero;
         TryInitialise();
         ReopenDevice(false);
     }
