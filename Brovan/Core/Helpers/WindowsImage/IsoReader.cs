@@ -46,6 +46,9 @@ namespace Brovan.Core.Helpers.WindowsImage
             private const int TagFileEntry = 261;
             private const int TagExtendedFileEntry = 266;
 
+            // Holds the largest file identifier descriptor, 38 + 65535 + 255 bytes (ECMA-167 4/14.4).
+            private const int DirectoryWindowBytes = 128 << 10;
+
             private readonly uint PartitionStart;
             private readonly uint BlockSize;
             private readonly uint RootBlock;
@@ -214,23 +217,24 @@ namespace Brovan.Core.Helpers.WindowsImage
                 Block = 0;
 
                 long Length = Directory.InformationLength;
-                if (Length <= 0 || Length > int.MaxValue)
+                if (Length <= 0)
                     return false;
 
-                byte[] Data = ArrayPool<byte>.Shared.Rent((int)Length);
+                byte[] Data = ArrayPool<byte>.Shared.Rent(DirectoryWindowBytes);
 
                 try
                 {
-                    Span<byte> Content = Data.AsSpan(0, (int)Length);
-
-                    using (ImageDataSource Reader = OpenEntry(Source, Directory))
-                        Reader.ReadExact(0, Content);
-
+                    using ImageDataSource Reader = OpenEntry(Source, Directory);
+                    long Position = 0;
+                    int Filled = 0;
                     int Offset = 0;
 
-                    while (Offset + 38 <= Content.Length)
+                    while (true)
                     {
-                        ReadOnlySpan<byte> Descriptor = Content.Slice(Offset);
+                        if (!TryFillDirectoryWindow(Reader, Length, Data, ref Position, ref Filled, ref Offset, 38))
+                            return false;
+
+                        ReadOnlySpan<byte> Descriptor = Data.AsSpan(Offset, Filled - Offset);
 
                         if (BinaryPrimitives.ReadUInt16LittleEndian(Descriptor) != TagFileIdentifierDescriptor)
                             return false;
@@ -241,8 +245,10 @@ namespace Brovan.Core.Helpers.WindowsImage
                         int Total = 38 + ImplementationLength + NameLength;
                         int Padded = (Total + 3) & ~3;
 
-                        if (Offset + Total > Content.Length)
+                        if (!TryFillDirectoryWindow(Reader, Length, Data, ref Position, ref Filled, ref Offset, Total))
                             return false;
+
+                        Descriptor = Data.AsSpan(Offset, Total);
 
                         // ECMA-167 4/14.4.3. Skip deleted (bit 2) and parent (bit 3) entries.
                         if ((Characteristics & 0x0C) == 0 && NameLength > 0)
@@ -258,13 +264,36 @@ namespace Brovan.Core.Helpers.WindowsImage
 
                         Offset += Padded;
                     }
-
-                    return false;
                 }
                 finally
                 {
                     ArrayPool<byte>.Shared.Return(Data);
                 }
+            }
+
+            /// <summary>
+            /// Makes <paramref name="Needed"/> bytes from <paramref name="Offset"/> available in <paramref name="Data"/>,
+            /// which holds the directory from <paramref name="Position"/>. False when the directory ends first.
+            /// </summary>
+            private static bool TryFillDirectoryWindow(ImageDataSource Reader, long Length, byte[] Data, ref long Position, ref int Filled, ref int Offset, int Needed)
+            {
+                if (Position + Offset + Needed > Length)
+                    return false;
+
+                if (Offset + Needed <= Filled)
+                    return true;
+
+                int Kept = Math.Max(Filled - Offset, 0);
+                if (Kept > 0)
+                    Data.AsSpan(Offset, Kept).CopyTo(Data);
+
+                Position += Offset;
+                Offset = 0;
+
+                int Read = (int)Math.Min(DirectoryWindowBytes - Kept, Length - Position - Kept);
+                Reader.ReadExact(Position + Kept, Data.AsSpan(Kept, Read));
+                Filled = Kept + Read;
+                return true;
             }
 
             private static bool MatchesDString(ReadOnlySpan<byte> Raw, string Name)
