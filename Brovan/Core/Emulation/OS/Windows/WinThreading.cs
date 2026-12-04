@@ -146,6 +146,10 @@ namespace Brovan.Core.Emulation.OS.Windows
             SyncIoCancelled = false;
             SyncIoBetweenRetries = false;
         }
+
+        // A thread between two runs of a retried call is still in that call, and a retry park is never alertable.
+        internal bool InNonAlertableWait(EmulatedThread Thread) => (Thread.WaitActive && !WaitAlertable) || SyncIoBetweenRetries;
+
         public ulong WaitResumeRIP { get; set; }
         public ulong WaitReturnRIP { get; set; }
         public bool WaitAlertable { get; set; }

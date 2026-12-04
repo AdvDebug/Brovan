@@ -4503,6 +4503,10 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (ForceAlert || State.ApcAlertable)
                 return 0;
 
+            // NT: a user APC ends a user-mode wait only when it is alertable (KiSignalThreadForApc). A special one runs when the syscall returns.
+            if (State.InNonAlertableWait(Thread))
+                return -1;
+
             for (int i = 0; i < State.PendingUserApcs.Count; i++)
             {
                 WinPendingUserApc Apc = State.PendingUserApcs[i];

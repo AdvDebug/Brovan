@@ -39,7 +39,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             // A queued APC makes the target runnable through HasPendingGuestWork even when it stays Waiting.
             Instance.WakeSignal.Bump();
 
-            bool SpecialApc = Apc.IsSpecial;
+            bool SpecialApc = Apc.IsSpecial && !State.InNonAlertableWait(Thread);
             // A claimed wait is satisfied already. Its own status returns, and the APC waits for its worker's completion.
             bool AlertableWait = Thread.WaitActive && State.WaitAlertable && !Thread.WaitClaimed;
 
