@@ -1,5 +1,6 @@
 using System;
 using System.Buffers.Binary;
+using System.IO;
 
 namespace Brovan.Core.Helpers.WindowsImage
 {
@@ -36,6 +37,9 @@ namespace Brovan.Core.Helpers.WindowsImage
 
         public LzxDecompressor(int ChunkSize)
         {
+            if (ChunkSize > 1 << 21)
+                throw new InvalidDataException($"An LZX resource declares a chunk size of {ChunkSize}, larger than the 2 MB LZX window.");
+
             WindowOrder = 15;
             while ((1 << WindowOrder) < ChunkSize)
                 WindowOrder++;
