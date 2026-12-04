@@ -73,14 +73,12 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         public NTSTATUS Handle(BinaryEmulator Instance)
         {
-            ulong ProcessHandlePtr = Instance.WinHelper.GetArg(0);
-            ulong ThreadHandlePtr = Instance.WinHelper.GetArg(1);
-            ulong ProcessParameters = Instance.WinHelper.GetArg(8);
-            ulong CreateInfo = Instance.WinHelper.GetArg(9);
-            ulong AttributeList = Instance.WinHelper.GetArg(10);
+            Task<GuestProcessLauncher.PendingLaunch> Started = Instance.WinHelper.TakeRetriedHostWork<Task<GuestProcessLauncher.PendingLaunch>>();
+            if (Started != null)
+                return Finish(Instance, Started.Result);
 
-            bool Is64 = Instance._binary.Architecture == BinaryArchitecture.x64;
-            int PointerSize = Instance.WinHelper.PointerSize;
+            ulong ProcessParameters = Instance.WinHelper.GetArg(8);
+            ulong AttributeList = Instance.WinHelper.GetArg(10);
 
             if (ProcessParameters == 0 || !Instance.IsRegionMapped(ProcessParameters, 0x40))
                 return NTSTATUS.STATUS_INVALID_PARAMETER;
@@ -105,21 +103,43 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return TokenStatus;
 
             uint HardErrorMode = ReadErrorMode(Instance, AttributeList);
+            List<HeldHandle> Holds = new List<HeldHandle>();
             Func<uint, byte[], byte[]> InheritRecordFor = (ImageSubsystem, Identity) => ProcessInheritance.Build(
-                Instance, ProcessParameters, Environment, InheritHandles, HandleList, StdHandleState, StdHandleSubsystem, ImageSubsystem, Identity, HardErrorMode);
+                Instance, ProcessParameters, Environment, InheritHandles, HandleList, StdHandleState, StdHandleSubsystem, ImageSubsystem, Identity, HardErrorMode, Holds);
 
-            if (!GuestProcessLauncher.TryLaunch(Instance, ProcessParameters, ImageNameHint, StartSuspended, Launch.AssignPrimary(0), InheritRecordFor, out WinProcess Process, out SECTION_IMAGE_INFORMATION ImageInformation, out NTSTATUS Status))
+            if (!GuestProcessLauncher.TryBeginLaunch(Instance, ProcessParameters, ImageNameHint, StartSuspended, ProcessFlags, Launch.AssignPrimary(0), InheritRecordFor, Holds, out GuestProcessLauncher.PendingLaunch Pending, out NTSTATUS Status))
+                return Status;
+
+            if (Instance.WinHelper.TryRetrySyscallWhenDone(Pending.Startup))
+                return NTSTATUS.STATUS_PENDING;
+
+            Pending.ReleaseHolds();
+            GuestProcessLauncher.Abandon(Pending.Started);
+            return NTSTATUS.STATUS_UNSUCCESSFUL;
+        }
+
+        private static NTSTATUS Finish(BinaryEmulator Instance, GuestProcessLauncher.PendingLaunch Pending)
+        {
+            ulong ProcessHandlePtr = Instance.WinHelper.GetArg(0);
+            ulong ThreadHandlePtr = Instance.WinHelper.GetArg(1);
+            ulong CreateInfo = Instance.WinHelper.GetArg(9);
+            ulong AttributeList = Instance.WinHelper.GetArg(10);
+
+            bool Is64 = Instance._binary.Architecture == BinaryArchitecture.x64;
+            int PointerSize = Instance.WinHelper.PointerSize;
+
+            if (!GuestProcessLauncher.TryFinishLaunch(Instance, Pending, out WinProcess Process, out NTSTATUS Status))
                 return Status;
 
             WinRemoteThread Thread = new WinRemoteThread
             {
                 Process = Process.Remote,
                 ThreadId = Process.MainThreadId != 0 ? Process.MainThreadId : Process.PID,
-                SuspendCount = StartSuspended ? 1 : 0,
+                SuspendCount = Pending.StartSuspended ? 1 : 0,
             };
 
             Instance.WinHelper.WinProcesses.Add(Process);
-            InheritJob(Instance, Process, (uint)Instance.WinHelper.GetArg(6));
+            InheritJob(Instance, Process, Pending.ProcessFlags);
 
             ulong ProcessHandle = Instance.WinHelper.HandleManager.AddHandle(Process, AccessMask.GenericAll).Handle;
             ulong ThreadHandle = Instance.WinHelper.HandleManager.AddHandle(Thread, AccessMask.GenericAll).Handle;
@@ -133,7 +153,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             ulong ImageFileHandle = OpenImageFileForCreator(Instance, CreateInfo, Is64, Process);
             WriteCreateInfoSuccess(Instance, CreateInfo, Is64, ImageFileHandle, Process.Remote.PebAddress, Process.Remote.ProcessParameters);
             WriteClientIdAttribute(Instance, AttributeList, Process.PID, Thread.ThreadId);
-            WriteImageInformationAttribute(Instance, AttributeList, Is64, ImageInformation);
+            WriteImageInformationAttribute(Instance, AttributeList, Is64, Pending.Started.ImageInformation);
 
             return NTSTATUS.STATUS_SUCCESS;
         }
