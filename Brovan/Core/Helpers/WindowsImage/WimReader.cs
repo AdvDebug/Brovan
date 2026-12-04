@@ -78,6 +78,9 @@ namespace Brovan.Core.Helpers.WindowsImage
         private const int BlobEntriesPerRead = 1024;
         private const long SolidResourceMagic = 0x100000000L;
 
+        // wimgapi writes solid resources in 64 MB chunks, its largest.
+        private const int MaxChunkSize = 64 << 20;
+
         private readonly ImageDataSource Source;
         private readonly bool OwnsSource;
         private readonly Dictionary<Sha1Hash, WimBlob> BlobsByHash = new Dictionary<Sha1Hash, WimBlob>();
@@ -117,7 +120,7 @@ namespace Brovan.Core.Helpers.WindowsImage
 
             if (ChunkSize == 0)
                 ChunkSize = 32768;
-            else if (ChunkSize < 0)
+            else if ((uint)ChunkSize > MaxChunkSize)
                 throw new InvalidDataException($"The WIM declares a chunk size of {(uint)ChunkSize}.");
 
             ushort TotalParts = BinaryPrimitives.ReadUInt16LittleEndian(Header.Slice(42));
@@ -268,8 +271,8 @@ namespace Brovan.Core.Helpers.WindowsImage
             Resource.ChunkSize = (int)BinaryPrimitives.ReadUInt32LittleEndian(Header.Slice(8));
             Resource.Compression = (WimCompression)BinaryPrimitives.ReadUInt32LittleEndian(Header.Slice(12));
 
-            if (Resource.ChunkSize <= 0)
-                throw new InvalidDataException($"A solid resource declares a chunk size of {Resource.ChunkSize}.");
+            if (Resource.ChunkSize <= 0 || Resource.ChunkSize > MaxChunkSize)
+                throw new InvalidDataException($"A solid resource declares a chunk size of {(uint)Resource.ChunkSize}.");
 
             return Resource;
         }
