@@ -37,6 +37,7 @@ jobs:
           - { target: spirv, max_len: 8192, vulkan: false }
           - { target: ioctl, max_len: 8192, vulkan: true }
           - { target: binary, max_len: 65536, vulkan: false }
+          - { target: media, max_len: 65536, vulkan: false }
 
     steps:
       - name: Checkout

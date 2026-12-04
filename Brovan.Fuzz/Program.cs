@@ -21,6 +21,7 @@ internal static class Program
         new("spirv", SpirvTarget.Run, null, Corpus.Spirv, Grammar.Dictionary, Regressions.Spirv),
         new("ioctl", IoctlTarget.Run, IoctlTarget.Prepare, Corpus.Ioctl, Grammar.Dictionary, Regressions.Ioctl),
         new("binary", BinaryTarget.Run, null, BinaryTarget.Seeds, BinaryTarget.Dictionary, Regressions.None),
+        new("media", MediaTarget.Run, null, MediaTarget.Seeds, MediaTarget.Dictionary, Regressions.None),
     };
 
     private static FuzzTarget Find(string name)
