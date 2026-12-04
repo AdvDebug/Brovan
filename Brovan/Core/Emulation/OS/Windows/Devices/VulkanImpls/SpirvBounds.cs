@@ -818,6 +818,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             private readonly HashSet<uint> _nonSemantic;
             private readonly HashSet<uint> _psbPointerTypes = new HashSet<uint>();
             private readonly List<uint> _instruction = new List<uint>();
+            private readonly Dictionary<(uint Type, int Depth), (bool Known, ulong Bytes, uint Scalar)> _sizes = new Dictionary<(uint, int), (bool, ulong, uint)>();
             private uint _u64, _bool, _pointer, _functionType, _function;
             private bool _used;
 
@@ -1097,7 +1098,21 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return at + 1 + operands;
             }
 
+            // A struct can name one type in many members, so an unmemoised walk is exponential in the nesting depth.
             private bool TrySize(uint type, int depth, out ulong bytes, out uint scalar)
+            {
+                if (_sizes.TryGetValue((type, depth), out (bool Known, ulong Bytes, uint Scalar) size))
+                {
+                    bytes = size.Bytes;
+                    scalar = size.Scalar;
+                    return size.Known;
+                }
+                bool known = MeasureSize(type, depth, out bytes, out scalar);
+                _sizes[(type, depth)] = (known, bytes, scalar);
+                return known;
+            }
+
+            private bool MeasureSize(uint type, int depth, out ulong bytes, out uint scalar)
             {
                 bytes = 0;
                 scalar = 1;

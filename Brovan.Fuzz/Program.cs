@@ -204,6 +204,13 @@ internal static class Regressions
         input[1] = 0x01;
         module.CopyTo(input, 2);
         yield return ("deep output struct chain", input);
+
+        byte[] wide = SpirvSeeds.WideAddressedStruct(16, 8);
+        byte[] bounded = new byte[2 + wide.Length];
+        bounded[0] = 0x02;
+        bounded[1] = 0x80;
+        wide.CopyTo(bounded, 2);
+        yield return ("wide struct loaded through an address", bounded);
     }
 }
 
@@ -404,6 +411,54 @@ internal static class SpirvSeeds
             Head(4, Spirv.OpVariable), Ptr, Out, Spirv.StorageOutput,
             Head(5, Spirv.OpFunction), Void, Main, 0, Fn,
             Head(2, Spirv.OpLabel), Label,
+            Head(1, Spirv.OpReturn),
+            Head(1, Spirv.OpFunctionEnd),
+        });
+        return Words(w.ToArray());
+    }
+
+    // A vertex shader that loads, through a buffer address, a struct whose every member is the level below.
+    public static byte[] WideAddressedStruct(int levels, int width)
+    {
+        const uint Version15 = 0x10500, Glsl450 = 1, Aligned = 2;
+        const uint Void = 1, Fn = 2, U32 = 3, U64 = 4, Main = 5, Label = 6, Address = 7, Pointer = 8, Loaded = 9, Value = 10, First = 11;
+        uint top = First + (uint)levels - 1;
+        List<uint> w = new()
+        {
+            Spirv.Magic, Version15, 0, top + 1, 0,
+            Head(2, Spirv.OpCapability), Spirv.CapabilityShader,
+            Head(2, Spirv.OpCapability), Spirv.CapabilityInt64,
+            Head(2, Spirv.OpCapability), Spirv.CapabilityPhysicalStorageBufferAddresses,
+            Head(3, Spirv.OpMemoryModel), Spirv.AddressingPhysicalStorageBuffer64, Glsl450,
+            Head(5, Spirv.OpEntryPoint), Spirv.ModelVertex, Main, 0x6E69616D, 0,
+        };
+        for (uint id = First; id <= top; id++)
+        {
+            for (uint k = 0; k < (uint)width; k++)
+                w.AddRange(new uint[] { Head(5, Spirv.OpMemberDecorate), id, k, Spirv.DecorationOffset, 0 });
+        }
+        w.AddRange(new uint[]
+        {
+            Head(2, Spirv.OpTypeVoid), Void,
+            Head(3, Spirv.OpTypeFunction), Fn, Void,
+            Head(4, Spirv.OpTypeInt), U32, 32, 0,
+            Head(4, Spirv.OpTypeInt), U64, 64, 0,
+        });
+        for (uint id = First; id <= top; id++)
+        {
+            w.Add(Head(2 + (uint)width, Spirv.OpTypeStruct));
+            w.Add(id);
+            for (int k = 0; k < width; k++)
+                w.Add(id == First ? U32 : id - 1);
+        }
+        w.AddRange(new uint[]
+        {
+            Head(4, Spirv.OpTypePointer), Pointer, Spirv.StoragePhysicalStorageBuffer, top,
+            Head(5, Spirv.OpConstant), U64, Address, 0x1000, 0,
+            Head(5, Spirv.OpFunction), Void, Main, 0, Fn,
+            Head(2, Spirv.OpLabel), Label,
+            Head(4, Spirv.OpConvertUToPtr), Pointer, Loaded, Address,
+            Head(6, Spirv.OpLoad), top, Value, Loaded, Aligned, 16,
             Head(1, Spirv.OpReturn),
             Head(1, Spirv.OpFunctionEnd),
         });
