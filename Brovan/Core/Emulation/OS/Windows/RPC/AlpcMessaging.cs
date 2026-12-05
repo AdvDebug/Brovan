@@ -56,6 +56,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         internal AlpcRemotePeer Remote;
         internal readonly List<AlpcMessage> AwaitingReply = new List<AlpcMessage>();
         internal int DeliveredDatagrams;
+        internal int DeliveredRequests;
 
         internal AlpcSecurityContext Client;
         internal ulong ClientAuthenticationId;
@@ -485,6 +486,9 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (!Instance.WinHelper.TryReadTimeout(TimeoutPtr, out long? Timeout))
                 return NTSTATUS.STATUS_ACCESS_VIOLATION;
 
+            if (ConnectionPort.Disconnected)
+                return NTSTATUS.STATUS_PORT_DISCONNECTED;
+
             if (!ConnectionPort.IsRemote && IsFull(ConnectionPort.Queue))
                 return NTSTATUS.STATUS_INSUFFICIENT_RESOURCES;
 
@@ -591,6 +595,9 @@ namespace Brovan.Core.Emulation.OS.Windows
                 Utils.LogError($"[-] ALPC: Brovan's client cannot connect to \"{ConnectionPort.Name}\", which Brovan serves itself.");
                 return NTSTATUS.STATUS_NOT_SUPPORTED;
             }
+
+            if (ConnectionPort.Disconnected)
+                return NTSTATUS.STATUS_PORT_DISCONNECTED;
 
             if (!ConnectionPort.IsRemote && IsFull(ConnectionPort.Queue))
                 return NTSTATUS.STATUS_INSUFFICIENT_RESOURCES;
@@ -769,6 +776,16 @@ namespace Brovan.Core.Emulation.OS.Windows
             {
                 if (Entry.Value.Served == Client)
                     Port.SecurityContexts.Remove(Entry.Key);
+            }
+        }
+
+        // NT: a disconnect ends the client's waiting requests. Answers already queued stay receivable.
+        private static void EndWaitingAnswers(BinaryEmulator Instance, ServedClient Client)
+        {
+            for (int Index = DeferredAnswers.Count - 1; Index >= 0; Index--)
+            {
+                if (Index < DeferredAnswers.Count && DeferredAnswers[Index] is { Waits: true } Answer && Answer.Client == Client)
+                    AbandonDeferredAnswer(Instance, Answer, WakeSender: true, NTSTATUS.STATUS_MESSAGE_LOST);
             }
         }
 
@@ -1346,13 +1363,14 @@ namespace Brovan.Core.Emulation.OS.Windows
                 Wait.Complete(Instance, NtAlpcSendWaitReceivePort.WriteHandlerReply(Instance, Reply, Wait.MessagePtr, Wait.BufferLength, Wait.BufferLengthPtr, Wait.Narrow));
         }
 
-        internal static void AbandonDeferredAnswer(BinaryEmulator Instance, DeferredAnswer Answer, bool WakeSender)
+        internal static void AbandonDeferredAnswer(BinaryEmulator Instance, DeferredAnswer Answer, bool WakeSender,
+            NTSTATUS WakeStatus = NTSTATUS.STATUS_PORT_DISCONNECTED)
         {
             if (!EndDeferredAnswer(Answer))
                 return;
 
             if (WakeSender && Answer.Wait != null && Answer.Wait.IsLive)
-                Answer.Wait.Complete(Instance, NTSTATUS.STATUS_PORT_DISCONNECTED);
+                Answer.Wait.Complete(Instance, WakeStatus);
 
             Answer.Abandoned?.Invoke();
         }
@@ -1484,6 +1502,9 @@ namespace Brovan.Core.Emulation.OS.Windows
             NTSTATUS ReadStatus = TryReadAnswer(Instance, MessagePtr, Narrow, out uint MessageId, out Span<byte> Data);
             if (ReadStatus != NTSTATUS.STATUS_SUCCESS)
                 return ReadStatus;
+
+            if (Port.Disconnected)
+                return NTSTATUS.STATUS_PORT_DISCONNECTED;
 
             AlpcConnection Connection = Port.Connection;
             if (MessageId == 0 && Connection != null)
@@ -1777,6 +1798,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 if (Client.Disconnected)
                     return NTSTATUS.STATUS_PORT_DISCONNECTED;
                 Client.Disconnected = true;
+                EndWaitingAnswers(Instance, Client);
                 return NTSTATUS.STATUS_SUCCESS;
             }
 
@@ -1785,18 +1807,19 @@ namespace Brovan.Core.Emulation.OS.Windows
             Port.Disconnected = true;
 
             AlpcConnection Connection = Port.Connection;
-            if (Connection != null)
+            if (Connection != null && Port.IsClientEnd)
             {
-                if (Port.IsClientEnd && Connection.State == AlpcConnectionState.Connected)
+                if (Connection.State == AlpcConnectionState.Connected)
                     Connection.ClientDisconnected = true;
-                EndConnection(Instance, Connection, NTSTATUS.STATUS_PORT_DISCONNECTED);
+                EndConnection(Instance, Connection, NTSTATUS.STATUS_PORT_DISCONNECTED, NTSTATUS.STATUS_MESSAGE_LOST);
             }
-            else if (Port.ServerQueue is AlpcServerQueue Queue && Queue.Connections.Count != 0)
+            else if (Connection != null)
             {
-                foreach (AlpcConnection Open in Queue.Connections.ToArray())
-                    EndConnection(Instance, Open, NTSTATUS.STATUS_PORT_DISCONNECTED);
+                // NT: the client's waiting requests stay until the server end closes.
+                EndConnection(Instance, Connection, NTSTATUS.STATUS_PORT_DISCONNECTED, KeepReplies: true);
             }
 
+            // NT: a listening port's disconnect refuses new connects and leaves its connections alone.
             return NTSTATUS.STATUS_SUCCESS;
         }
 
@@ -1852,11 +1875,35 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (Connection.Remote != null && NotifyClient)
                 SendFrame(Connection, Frame.Signal(FrameServerClosed));
 
-            EndConnection(Instance, Connection, NTSTATUS.STATUS_PORT_DISCONNECTED);
+            EndConnection(Instance, Connection, NTSTATUS.STATUS_PORT_DISCONNECTED, NTSTATUS.STATUS_MESSAGE_LOST);
+            DropDelivered(Connection);
             if (Connection.Remote != null)
                 ReleasePeer(Connection);
             else if (NotifyClient)
                 Enqueue(Instance, Connection.ClientPort, ClosedMessage(Connection, ++Connection.NextClientSequence));
+        }
+
+        // NT: the requests the server end received close with it, so a later reply finds no message.
+        private static void DropDelivered(AlpcConnection Connection)
+        {
+            AlpcServerQueue Queue = Connection.ConnectionPort.ServerQueue;
+            int Delivered = Connection.DeliveredDatagrams + Connection.DeliveredRequests;
+            if (Queue == null || Delivered == 0)
+                return;
+
+            foreach (KeyValuePair<uint, AlpcMessage> Entry in Queue.Delivered)
+            {
+                if (Entry.Value.Connection != Connection || Entry.Value.Type == LpcConnectionRequest)
+                    continue;
+
+                Queue.Delivered.Remove(Entry.Key);
+                ReleaseContext(Entry.Value);
+                if (--Delivered == 0)
+                    break;
+            }
+
+            Connection.DeliveredDatagrams = 0;
+            Connection.DeliveredRequests = 0;
         }
 
         private static AlpcMessage ClosedMessage(AlpcConnection Connection, uint Sequence)
@@ -1873,10 +1920,14 @@ namespace Brovan.Core.Emulation.OS.Windows
         }
 
         private static void EndConnection(BinaryEmulator Instance, AlpcConnection Connection, NTSTATUS Status,
-            NTSTATUS ReplyStatus = NTSTATUS.STATUS_PORT_DISCONNECTED)
+            NTSTATUS ReplyStatus = NTSTATUS.STATUS_PORT_DISCONNECTED, bool KeepReplies = false)
         {
             if (Connection.State == AlpcConnectionState.Closed)
+            {
+                if (!KeepReplies && EndReplies(Connection, ReplyStatus))
+                    Instance.WakeSignal.Bump();
                 return;
+            }
 
             AlpcServerQueue Queue = Connection.ConnectionPort.ServerQueue;
             if (!Connection.ConnectionPort.IsRemote)
@@ -1898,7 +1949,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 Connection.DeliveredDatagrams = 0;
             }
 
-            if (EndWaits(Connection, Status, ReplyStatus))
+            if (EndWaits(Connection, Status, ReplyStatus, KeepReplies))
                 Instance.WakeSignal.Bump();
         }
 
@@ -1908,7 +1959,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         private static bool IsDatagram(AlpcMessage Message) => Message.Type == LpcRequest && !Message.WaitsForReply;
 
         // Host callbacks run after the state change, so a send from one of them fails as disconnected.
-        private static bool EndWaits(AlpcConnection Connection, NTSTATUS Status, NTSTATUS ReplyStatus)
+        private static bool EndWaits(AlpcConnection Connection, NTSTATUS Status, NTSTATUS ReplyStatus, bool KeepReplies = false)
         {
             bool WasConnecting = Connection.State == AlpcConnectionState.Connecting;
             Connection.State = AlpcConnectionState.Closed;
@@ -1917,16 +1968,38 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (WasConnecting && Connection.Host != null)
                 RunConnected(Connection.Host, Status);
 
-            for (int Index = 0; Index < Connection.AwaitingReply.Count; Index++)
+            if (!KeepReplies)
+                Woke |= EndReplies(Connection, ReplyStatus);
+            return Woke;
+        }
+
+        // A host callback can close the connection again, so the entries leave the list before any of them runs.
+        private static bool EndReplies(AlpcConnection Connection, NTSTATUS ReplyStatus)
+        {
+            int Count = Connection.AwaitingReply.Count;
+            if (Count == 0)
+                return false;
+
+            AlpcMessage[] Ended = ArrayPool<AlpcMessage>.Shared.Rent(Count);
+            Connection.AwaitingReply.CopyTo(Ended);
+            Connection.AwaitingReply.Clear();
+            bool Woke = false;
+            try
             {
-                AlpcMessage Waiting = Connection.AwaitingReply[Index];
-                if (Waiting.HostReply != null)
-                    RunHost(Waiting.HostReply, ReplyStatus, default);
-                else
-                    Woke |= FinishIfLive(Waiting.ReplyWait, ReplyStatus);
+                for (int Index = 0; Index < Count; Index++)
+                {
+                    AlpcMessage Waiting = Ended[Index];
+                    if (Waiting.HostReply != null)
+                        RunHost(Waiting.HostReply, ReplyStatus, default);
+                    else
+                        Woke |= FinishIfLive(Waiting.ReplyWait, ReplyStatus);
+                }
+            }
+            finally
+            {
+                ArrayPool<AlpcMessage>.Shared.Return(Ended, clearArray: true);
             }
 
-            Connection.AwaitingReply.Clear();
             return Woke;
         }
 
@@ -1971,11 +2044,13 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return NTSTATUS.STATUS_INVALID_MESSAGE;
             }
 
+            if (Request.Type == LpcRequest)
+                Request.Connection.DeliveredRequests--;
             ReleaseContext(Request);
 
-            // The end of the connection has already answered the client.
+            // NT: the client end's disconnect or close cancelled the request.
             if (!Request.Connection.AwaitingReply.Remove(Request))
-                return NTSTATUS.STATUS_SUCCESS;
+                return NTSTATUS.STATUS_REQUEST_CANCELED;
 
             AlpcWait Wait = Request.ReplyWait;
             if (Request.HostReply != null)
@@ -2201,6 +2276,8 @@ namespace Brovan.Core.Emulation.OS.Windows
                 Message.Data = Array.Empty<byte>();
                 if (IsDatagram(Message))
                     Message.Connection.DeliveredDatagrams++;
+                else if (Message.Type == LpcRequest)
+                    Message.Connection.DeliveredRequests++;
             }
 
             return NTSTATUS.STATUS_SUCCESS;

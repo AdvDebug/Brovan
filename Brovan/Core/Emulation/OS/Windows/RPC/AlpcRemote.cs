@@ -853,6 +853,12 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (!TryOpenConnect(ChannelId, ClientHolder, ClientSlot, out AlpcRemotePeer Peer, out Frame Connect))
                 return;
 
+            if (Port.Disconnected)
+            {
+                RefuseConnect(Peer, Connect, NTSTATUS.STATUS_PORT_DISCONNECTED);
+                return;
+            }
+
             if (RemoteConnections.Count >= MemoryBudget.AlpcRemoteConnections || IsFull(Port.Queue))
             {
                 RefuseConnect(Peer, Connect, NTSTATUS.STATUS_INSUFFICIENT_RESOURCES);
@@ -1033,7 +1039,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 // NT: a client learns that the server closed its end only when it sends next.
                 case FrameServerClosed:
                     Connection.ClientReachable = false;
-                    EndConnection(Instance, Connection, NTSTATUS.STATUS_PORT_DISCONNECTED);
+                    EndConnection(Instance, Connection, NTSTATUS.STATUS_PORT_DISCONNECTED, NTSTATUS.STATUS_MESSAGE_LOST);
                     ReleasePeer(Connection);
                     return;
 
