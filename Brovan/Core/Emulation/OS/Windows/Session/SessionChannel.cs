@@ -15,6 +15,10 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         internal long Length { get; }
 
+        internal ushort ReadUInt16(int Offset) => Volatile.Read(ref *(ushort*)(Base + Offset));
+
+        internal void WriteUInt16(int Offset, ushort Value) => Volatile.Write(ref *(ushort*)(Base + Offset), Value);
+
         internal uint ReadUInt32(int Offset) => Volatile.Read(ref *(uint*)(Base + Offset));
 
         internal ulong ReadUInt64(int Offset) => Volatile.Read(ref *(ulong*)(Base + Offset));
@@ -24,6 +28,13 @@ namespace Brovan.Core.Emulation.OS.Windows
         internal void WriteUInt64(int Offset, ulong Value) => Volatile.Write(ref *(ulong*)(Base + Offset), Value);
 
         internal ref ulong UInt64At(int Offset) => ref *(ulong*)(Base + Offset);
+
+        internal void ReadBytes(int Offset, Span<byte> Destination) => new ReadOnlySpan<byte>(Base + Offset, Destination.Length).CopyTo(Destination);
+
+        internal void WriteBytes(int Offset, ReadOnlySpan<byte> Source) => Source.CopyTo(new Span<byte>(Base + Offset, Source.Length));
+
+        // Windows keeps mapped views coherent with each other, not with ReadFile on the same file.
+        internal void Flush() => View.Flush();
 
         private SessionMapping(FileStream Stream, MemoryMappedFile Map, MemoryMappedViewAccessor View, byte* Base, long Length)
         {

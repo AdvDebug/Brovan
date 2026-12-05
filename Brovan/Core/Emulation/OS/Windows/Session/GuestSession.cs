@@ -26,7 +26,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         private const int HostProcessIdOffset = 0x04;
         private const int GuestProcessIdOffset = 0x08;
         private const int ArchitectureOffset = 0x0C;
-        private const int StartTimeOffset = 0x10;
+        private const int HolderOffset = 0x10;
         private const int ControlOffset = 0x18;
         private const int ControlExitCodeOffset = 0x1C;
         private const int ReadyOffset = 0x20;
@@ -38,13 +38,20 @@ namespace Brovan.Core.Emulation.OS.Windows
         private const int MainThreadIdOffset = 0x40;
         private const int ImageOffset = 0x44;
         private const int MaxImageBytes = SlotSize - ImageOffset - 2;
+        private const int FormatOffset = SlotSize - 2;
 
         private const uint SlotFree = 0;
         private const uint SlotLive = 1;
         private const uint SlotExited = 2;
 
+        // A slot with this format names its holder at HolderOffset.
+        private const ushort HolderFormat = 0x4852;
+
         private const uint ControlNone = 0;
         private const uint ControlTerminate = 1;
+
+        // The host ran Leave and no longer holds session resources, though its process can still be alive.
+        private const uint ControlLeft = 2;
 
         private const int LockTimeoutMilliseconds = 2000;
         private const int ControlPollMilliseconds = 150;
@@ -53,14 +60,13 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         private static string _sessionId;
         private static string _directory;
-        private static FileStream _stream;
-        private static MemoryMappedFile _map;
-        private static MemoryMappedViewAccessor _view;
+        private static SessionMapping _table;
         private static CrossProcessLock _lock;
         private static Thread _watcher;
         private static int _ownSlot = -1;
         private static bool _unavailable;
         private static bool _exitPublished;
+        private static bool _slotLostReported;
         private static uint _spawnToken;
         private static Action<uint> _terminateCallback;
 
@@ -202,13 +208,14 @@ namespace Brovan.Core.Emulation.OS.Windows
 
                 using (SessionLock Lock = Acquire())
                 {
-                    if (!Lock.Held)
+                    if (!Lock.Held || !TryRemapTableLocked())
                         return;
 
                     for (int Index = 0; Index < SlotCount; Index++)
                     {
+                        // An exited member keeps its slot until its host ends, because that host still serves the slot.
                         int Offset = SlotOffset(Index);
-                        if (_view.ReadUInt32(Offset + StateOffset) == SlotLive && IsHostAlive(_view.ReadUInt32(Offset + HostProcessIdOffset)))
+                        if (_table.ReadUInt32(Offset + StateOffset) != SlotFree && IsSlotHolderAlive(Offset))
                             continue;
 
                         GuestSessionMailbox.Reset(Index);
@@ -241,7 +248,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         {
             lock (Sync)
             {
-                if (_ownSlot < 0 || _view == null)
+                if (_ownSlot < 0 || _table == null)
                     return;
 
                 bool LastMember = false;
@@ -251,9 +258,15 @@ namespace Brovan.Core.Emulation.OS.Windows
                     if (Lock.Held)
                     {
                         // The slot outlives the process, since its creator reads the exit code from here.
-                        _view.Write(SlotOffset(_ownSlot) + StateOffset, _exitPublished ? SlotExited : SlotFree);
-                        _view.Flush();
-                        LastMember = CountLiveLocked() == 0;
+                        if (OwnsSlotLocked())
+                        {
+                            int Offset = SlotOffset(_ownSlot);
+                            _table.WriteUInt32(Offset + ControlOffset, ControlLeft);
+                            _table.WriteUInt32(Offset + StateOffset, _exitPublished ? SlotExited : SlotFree);
+                            _table.Flush();
+                        }
+
+                        LastMember = !HasOtherHolderLocked();
                     }
 
                     _ownSlot = -1;
@@ -275,19 +288,19 @@ namespace Brovan.Core.Emulation.OS.Windows
         {
             lock (Sync)
             {
-                if (_ownSlot < 0 || _view == null)
+                if (_ownSlot < 0 || _table == null)
                     return;
 
                 using SessionLock Lock = Acquire();
-                if (!Lock.Held)
+                if (!Lock.Held || !OwnsSlotLocked())
                     return;
 
                 int Offset = SlotOffset(_ownSlot);
-                _view.Write(Offset + PebAddressOffset, PebAddress);
-                _view.Write(Offset + ProcessParametersOffset, ProcessParameters);
-                _view.Write(Offset + MainThreadIdOffset, MainThreadId);
-                _view.Write(Offset + ReadyOffset, 1u);
-                _view.Flush();
+                _table.WriteUInt64(Offset + PebAddressOffset, PebAddress);
+                _table.WriteUInt64(Offset + ProcessParametersOffset, ProcessParameters);
+                _table.WriteUInt32(Offset + MainThreadIdOffset, MainThreadId);
+                _table.WriteUInt32(Offset + ReadyOffset, 1u);
+                _table.Flush();
             }
         }
 
@@ -295,18 +308,18 @@ namespace Brovan.Core.Emulation.OS.Windows
         {
             lock (Sync)
             {
-                if (_ownSlot < 0 || _view == null)
+                if (_ownSlot < 0 || _table == null)
                     return;
 
                 using SessionLock Lock = Acquire();
-                if (!Lock.Held)
+                if (!Lock.Held || !OwnsSlotLocked())
                     return;
 
                 // Not at process exit: the host can kill the emulator before it unwinds.
                 int Offset = SlotOffset(_ownSlot);
-                _view.Write(Offset + ExitCodeOffset, ExitCode);
-                _view.Write(Offset + StateOffset, SlotExited);
-                _view.Flush();
+                _table.WriteUInt32(Offset + ExitCodeOffset, ExitCode);
+                _table.WriteUInt32(Offset + StateOffset, SlotExited);
+                _table.Flush();
                 _exitPublished = true;
             }
         }
@@ -327,10 +340,10 @@ namespace Brovan.Core.Emulation.OS.Windows
                 for (int Index = 0; Index < SlotCount; Index++)
                 {
                     int Offset = SlotOffset(Index);
-                    if (_view.ReadUInt32(Offset + StateOffset) != SlotExited || _view.ReadUInt32(Offset + GuestProcessIdOffset) != GuestProcessId)
+                    if (_table.ReadUInt32(Offset + StateOffset) != SlotExited || _table.ReadUInt32(Offset + GuestProcessIdOffset) != GuestProcessId)
                         continue;
 
-                    ExitCode = _view.ReadUInt32(Offset + ExitCodeOffset);
+                    ExitCode = _table.ReadUInt32(Offset + ExitCodeOffset);
                     return true;
                 }
 
@@ -361,17 +374,17 @@ namespace Brovan.Core.Emulation.OS.Windows
                 for (int Index = 0; Index < SlotCount; Index++)
                 {
                     int Offset = SlotOffset(Index);
-                    if (_view.ReadUInt32(Offset + StateOffset) != SlotLive || _view.ReadUInt32(Offset + SpawnTokenOffset) != SpawnToken)
+                    if (_table.ReadUInt32(Offset + StateOffset) != SlotLive || _table.ReadUInt32(Offset + SpawnTokenOffset) != SpawnToken)
                         continue;
 
-                    if (_view.ReadUInt32(Offset + ReadyOffset) == 0)
+                    if (_table.ReadUInt32(Offset + ReadyOffset) == 0 || !IsSlotHolderAlive(Offset))
                         return false;
 
-                    GuestProcessId = _view.ReadUInt32(Offset + GuestProcessIdOffset);
-                    HostProcessId = _view.ReadUInt32(Offset + HostProcessIdOffset);
-                    PebAddress = _view.ReadUInt64(Offset + PebAddressOffset);
-                    ProcessParameters = _view.ReadUInt64(Offset + ProcessParametersOffset);
-                    MainThreadId = _view.ReadUInt32(Offset + MainThreadIdOffset);
+                    GuestProcessId = _table.ReadUInt32(Offset + GuestProcessIdOffset);
+                    HostProcessId = _table.ReadUInt32(Offset + HostProcessIdOffset);
+                    PebAddress = _table.ReadUInt64(Offset + PebAddressOffset);
+                    ProcessParameters = _table.ReadUInt64(Offset + ProcessParametersOffset);
+                    MainThreadId = _table.ReadUInt32(Offset + MainThreadIdOffset);
                     return PebAddress != 0;
                 }
 
@@ -406,25 +419,25 @@ namespace Brovan.Core.Emulation.OS.Windows
                     return false;
 
                 int Offset = SlotOffset(Slot);
-                HostProcessId = _view.ReadUInt32(Offset + HostProcessIdOffset);
+                HostProcessId = _table.ReadUInt32(Offset + HostProcessIdOffset);
                 if (HostProcessId == 0)
                     return false;
 
-                Architecture = _view.ReadUInt32(Offset + ArchitectureOffset);
-                MainThreadId = _view.ReadUInt32(Offset + MainThreadIdOffset);
+                Architecture = _table.ReadUInt32(Offset + ArchitectureOffset);
+                MainThreadId = _table.ReadUInt32(Offset + MainThreadIdOffset);
 
-                int NameLength = (int)Math.Min(_view.ReadUInt32(Offset + ImageLengthOffset), (uint)MaxImageBytes);
+                int NameLength = (int)Math.Min(_table.ReadUInt32(Offset + ImageLengthOffset), (uint)MaxImageBytes);
                 if (NameLength > 0)
                 {
                     byte[] Name = new byte[NameLength];
-                    _view.ReadArray(Offset + ImageOffset, Name, 0, NameLength);
+                    _table.ReadBytes(Offset + ImageOffset, Name.AsSpan(0, NameLength));
                     ImageName = Encoding.Unicode.GetString(Name);
                 }
 
-                if (_view.ReadUInt32(Offset + ReadyOffset) != 0)
+                if (_table.ReadUInt32(Offset + ReadyOffset) != 0)
                 {
-                    PebAddress = _view.ReadUInt64(Offset + PebAddressOffset);
-                    ProcessParameters = _view.ReadUInt64(Offset + ProcessParametersOffset);
+                    PebAddress = _table.ReadUInt64(Offset + PebAddressOffset);
+                    ProcessParameters = _table.ReadUInt64(Offset + ProcessParametersOffset);
                 }
 
                 return true;
@@ -459,8 +472,8 @@ namespace Brovan.Core.Emulation.OS.Windows
                 for (int Index = 0; Index < SlotCount; Index++)
                 {
                     int Offset = SlotOffset(Index);
-                    if (_view.ReadUInt32(Offset + StateOffset) == SlotLive && _view.ReadUInt32(Offset + HostProcessIdOffset) == HostProcessId)
-                        return IsHostAlive(HostProcessId);
+                    if (_table.ReadUInt32(Offset + StateOffset) == SlotLive && _table.ReadUInt32(Offset + HostProcessIdOffset) == HostProcessId)
+                        return IsSlotHolderVerified(Offset);
                 }
 
                 return false;
@@ -497,26 +510,26 @@ namespace Brovan.Core.Emulation.OS.Windows
                 for (int Index = 0; Index < SlotCount; Index++)
                 {
                     int Offset = SlotOffset(Index);
-                    if (_view.ReadUInt32(Offset + StateOffset) != SlotLive)
+                    if (_table.ReadUInt32(Offset + StateOffset) != SlotLive)
                         continue;
 
-                    if (!IsHostAlive(_view.ReadUInt32(Offset + HostProcessIdOffset)))
+                    if (!IsSlotHolderAlive(Offset))
                     {
-                        _view.Write(Offset + StateOffset, SlotFree);
+                        _table.WriteUInt32(Offset + StateOffset, SlotFree);
                         continue;
                     }
 
-                    int NameLength = (int)Math.Min(_view.ReadUInt32(Offset + ImageLengthOffset), (uint)MaxImageBytes);
+                    int NameLength = (int)Math.Min(_table.ReadUInt32(Offset + ImageLengthOffset), (uint)MaxImageBytes);
                     string ImageName = string.Empty;
 
                     if (NameLength > 0)
                     {
                         byte[] Name = new byte[NameLength];
-                        _view.ReadArray(Offset + ImageOffset, Name, 0, NameLength);
+                        _table.ReadBytes(Offset + ImageOffset, Name.AsSpan(0, NameLength));
                         ImageName = Encoding.Unicode.GetString(Name);
                     }
 
-                    Members.Add((_view.ReadUInt32(Offset + GuestProcessIdOffset), _view.ReadUInt32(Offset + MainThreadIdOffset), ImageName));
+                    Members.Add((_table.ReadUInt32(Offset + GuestProcessIdOffset), _table.ReadUInt32(Offset + MainThreadIdOffset), ImageName));
                 }
             }
         }
@@ -536,9 +549,9 @@ namespace Brovan.Core.Emulation.OS.Windows
                     return false;
 
                 int Offset = SlotOffset(Slot);
-                _view.Write(Offset + ControlExitCodeOffset, ExitCode);
-                _view.Write(Offset + ControlOffset, ControlTerminate);
-                _view.Flush();
+                _table.WriteUInt32(Offset + ControlExitCodeOffset, ExitCode);
+                _table.WriteUInt32(Offset + ControlOffset, ControlTerminate);
+                _table.Flush();
                 return true;
             }
         }
@@ -565,7 +578,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         private static bool TryOpen()
         {
-            if (_view != null)
+            if (_table != null)
                 return true;
 
             if (_unavailable)
@@ -583,18 +596,13 @@ namespace Brovan.Core.Emulation.OS.Windows
                     return false;
                 }
 
-                // CreateFromFile(path, ...) opens the file exclusively and locks every other member out.
-                _stream = new FileStream(
-                    Path.Combine(Directory, TableFileName),
-                    FileMode.OpenOrCreate,
-                    FileAccess.ReadWrite,
-                    FileShare.ReadWrite | FileShare.Delete);
-
-                if (_stream.Length < TableSize)
-                    _stream.SetLength(TableSize);
-
-                _map = MemoryMappedFile.CreateFromFile(_stream, null, TableSize, MemoryMappedFileAccess.ReadWrite, HandleInheritability.None, true);
-                _view = _map.CreateViewAccessor(0, TableSize);
+                if (!TryMapTable())
+                {
+                    _unavailable = true;
+                    _lock.Dispose();
+                    _lock = null;
+                    return false;
+                }
 
                 PurgeAbandonedSessions();
                 SessionNames.PurgeAbandoned(SessionNames.Pipes, GuestPipeChannel.PipeExtension, GuestPipeChannel.RemoveIfAbandoned);
@@ -606,16 +614,42 @@ namespace Brovan.Core.Emulation.OS.Windows
             {
                 Utils.LogError($"[GuestSession] Unavailable: {Ex.Message}");
                 _unavailable = true;
-                _view?.Dispose();
-                _map?.Dispose();
-                _stream?.Dispose();
+                DisposeTable();
                 _lock?.Dispose();
-                _view = null;
-                _map = null;
-                _stream = null;
                 _lock = null;
                 return false;
             }
+        }
+
+        private static bool TryMapTable()
+        {
+            System.IO.Directory.CreateDirectory(Directory);
+            _table = SessionMapping.OpenFile(Path.Combine(Directory, TableFileName), FileMode.OpenOrCreate, TableSize);
+            return _table != null;
+        }
+
+        private static void DisposeTable()
+        {
+            _table?.Dispose();
+            _table = null;
+        }
+
+        // The last member deletes the table under the lock, so a table mapped before the lock was held can be gone.
+        private static bool TryRemapTableLocked()
+        {
+            DisposeTable();
+            try
+            {
+                if (TryMapTable())
+                    return true;
+            }
+            catch (Exception Ex) when (Ex is IOException || Ex is UnauthorizedAccessException)
+            {
+                Utils.LogError($"[GuestSession] Cannot create {Directory}: {Ex.Message}");
+            }
+
+            _unavailable = true;
+            return false;
         }
 
         private static void Discard()
@@ -625,14 +659,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 GuestSessionMailbox.Close();
                 SessionPump.Close();
                 SessionIds.Close();
-
-                _view?.Dispose();
-                _map?.Dispose();
-                _stream?.Dispose();
-
-                _view = null;
-                _map = null;
-                _stream = null;
+                DisposeTable();
 
                 try
                 {
@@ -758,8 +785,9 @@ namespace Brovan.Core.Emulation.OS.Windows
                 for (int Index = 0; Index < SlotCount; Index++)
                 {
                     int Offset = Index * SlotSize;
-                    if (BitConverter.ToUInt32(Slots, Offset + StateOffset) == SlotLive &&
-                        IsHostAlive(BitConverter.ToUInt32(Slots, Offset + HostProcessIdOffset)))
+                    if (BitConverter.ToUInt32(Slots, Offset + StateOffset) != SlotFree && BitConverter.ToUInt32(Slots, Offset + ControlOffset) != ControlLeft &&
+                        IsSlotHolderAlive(BitConverter.ToUInt16(Slots, Offset + FormatOffset), BitConverter.ToUInt32(Slots, Offset + HostProcessIdOffset),
+                            BitConverter.ToUInt64(Slots, Offset + HolderOffset)))
                         return true;
                 }
 
@@ -787,19 +815,19 @@ namespace Brovan.Core.Emulation.OS.Windows
 
                 lock (Sync)
                 {
-                    if (_ownSlot < 0 || _view == null)
+                    if (_ownSlot < 0 || _table == null)
                         return;
 
                     using SessionLock Lock = Acquire();
-                    if (!Lock.Held)
+                    if (!Lock.Held || !OwnsSlotLocked())
                         continue;
 
                     int Offset = SlotOffset(_ownSlot);
-                    Request = _view.ReadUInt32(Offset + ControlOffset);
-                    ExitCode = _view.ReadUInt32(Offset + ControlExitCodeOffset);
+                    Request = _table.ReadUInt32(Offset + ControlOffset);
+                    ExitCode = _table.ReadUInt32(Offset + ControlExitCodeOffset);
 
                     if (Request != ControlNone)
-                        _view.Write(Offset + ControlOffset, ControlNone);
+                        _table.WriteUInt32(Offset + ControlOffset, ControlNone);
                 }
 
                 if (Request != ControlTerminate)
@@ -825,12 +853,12 @@ namespace Brovan.Core.Emulation.OS.Windows
             for (int Index = 0; Index < SlotCount; Index++)
             {
                 int Offset = SlotOffset(Index);
-                if (_view.ReadUInt32(Offset + StateOffset) != SlotLive || _view.ReadUInt32(Offset + GuestProcessIdOffset) != GuestProcessId)
+                if (_table.ReadUInt32(Offset + StateOffset) != SlotLive || _table.ReadUInt32(Offset + GuestProcessIdOffset) != GuestProcessId)
                     continue;
 
-                if (!IsHostAlive(_view.ReadUInt32(Offset + HostProcessIdOffset)))
+                if (!IsSlotHolderAlive(Offset))
                 {
-                    _view.Write(Offset + StateOffset, SlotFree);
+                    _table.WriteUInt32(Offset + StateOffset, SlotFree);
                     return false;
                 }
 
@@ -848,13 +876,13 @@ namespace Brovan.Core.Emulation.OS.Windows
             for (int Index = 0; Index < SlotCount; Index++)
             {
                 int Offset = SlotOffset(Index);
-                if (_view.ReadUInt32(Offset + StateOffset) != SlotLive)
+                if (_table.ReadUInt32(Offset + StateOffset) != SlotLive)
                     continue;
 
-                if (IsHostAlive(_view.ReadUInt32(Offset + HostProcessIdOffset)))
+                if (IsSlotHolderAlive(Offset))
                     Count++;
                 else
-                    _view.Write(Offset + StateOffset, SlotFree);
+                    _table.WriteUInt32(Offset + StateOffset, SlotFree);
             }
 
             return Count;
@@ -863,26 +891,67 @@ namespace Brovan.Core.Emulation.OS.Windows
         private static void ClaimSlot(int Offset, uint GuestProcessId, uint Architecture, string ImageName)
         {
             for (int Cursor = 0; Cursor < SlotSize; Cursor += 8)
-                _view.Write(Offset + Cursor, 0UL);
+                _table.WriteUInt64(Offset + Cursor, 0UL);
 
             byte[] Name = Encoding.Unicode.GetBytes(ImageName ?? string.Empty);
             int NameLength = Math.Min(Name.Length, MaxImageBytes);
 
-            _view.Write(Offset + HostProcessIdOffset, (uint)Environment.ProcessId);
-            _view.Write(Offset + GuestProcessIdOffset, GuestProcessId);
-            _view.Write(Offset + SpawnTokenOffset, SpawnToken);
-            _view.Write(Offset + ArchitectureOffset, Architecture);
-            _view.Write(Offset + StartTimeOffset, DateTime.UtcNow.Ticks);
-            _view.Write(Offset + ImageLengthOffset, (uint)NameLength);
+            _table.WriteUInt32(Offset + HostProcessIdOffset, (uint)Environment.ProcessId);
+            _table.WriteUInt32(Offset + GuestProcessIdOffset, GuestProcessId);
+            _table.WriteUInt32(Offset + SpawnTokenOffset, SpawnToken);
+            _table.WriteUInt32(Offset + ArchitectureOffset, Architecture);
+            _table.WriteUInt64(Offset + HolderOffset, OwnHolder);
+            _table.WriteUInt16(Offset + FormatOffset, HolderFormat);
+            _table.WriteUInt32(Offset + ImageLengthOffset, (uint)NameLength);
 
             if (NameLength > 0)
-                _view.WriteArray(Offset + ImageOffset, Name, 0, NameLength);
+                _table.WriteBytes(Offset + ImageOffset, Name.AsSpan(0, NameLength));
 
-            _view.Write(Offset + StateOffset, SlotLive);
-            _view.Flush();
+            _table.WriteUInt32(Offset + StateOffset, SlotLive);
+            _table.Flush();
         }
 
         private static int SlotOffset(int Slot) => Slot * SlotSize;
+
+        private static bool IsSlotHolderAlive(int Offset) => IsSlotHolderAlive(_table.ReadUInt16(Offset + FormatOffset),
+            _table.ReadUInt32(Offset + HostProcessIdOffset), _table.ReadUInt64(Offset + HolderOffset));
+
+        // A host resource is opened by process id only when the holder's start stamp proves that id is the member.
+        private static bool IsSlotHolderVerified(int Offset)
+        {
+            ulong Holder = _table.ReadUInt64(Offset + HolderOffset);
+            return _table.ReadUInt16(Offset + FormatOffset) == HolderFormat && (uint)Holder == _table.ReadUInt32(Offset + HostProcessIdOffset)
+                && (uint)(Holder >> 32) != 0 && IsHolderAlive(Holder);
+        }
+
+        // A slot whose holder was judged dead belongs to the next joiner, so the owner checks the slot before it writes.
+        private static bool OwnsSlotLocked()
+        {
+            if (_table.ReadUInt64(SlotOffset(_ownSlot) + HolderOffset) == OwnHolder)
+                return true;
+
+            if (!_slotLostReported)
+            {
+                _slotLostReported = true;
+                Utils.LogError($"[GuestSession] Slot {_ownSlot} now belongs to another process.");
+            }
+
+            return false;
+        }
+
+        // A member that published its exit keeps its slot until its host ends, and the session ends with the last of them.
+        private static bool HasOtherHolderLocked()
+        {
+            for (int Index = 0; Index < SlotCount; Index++)
+            {
+                int Offset = SlotOffset(Index);
+                if (_table.ReadUInt32(Offset + StateOffset) != SlotFree && _table.ReadUInt32(Offset + ControlOffset) != ControlLeft
+                    && _table.ReadUInt64(Offset + HolderOffset) != OwnHolder && IsSlotHolderAlive(Offset))
+                    return true;
+            }
+
+            return false;
+        }
 
         internal static bool IsHostAlive(uint HostProcessId)
         {
@@ -905,6 +974,11 @@ namespace Brovan.Core.Emulation.OS.Windows
             {
                 return false;
             }
+            catch (System.ComponentModel.Win32Exception)
+            {
+                // The process exists, but this user cannot query it.
+                return true;
+            }
         }
 
         private const int LivenessCacheMilliseconds = 100;
@@ -917,12 +991,19 @@ namespace Brovan.Core.Emulation.OS.Windows
         private static ulong CurrentHolder()
         {
             uint Self = (uint)Environment.ProcessId;
-            TryGetStartStamp(Self, out uint Stamp);
+            ReadStartStamp(Self, out uint Stamp);
             return ((ulong)Stamp << 32) | Self;
         }
 
+        private enum HostState
+        {
+            Gone,
+            Running,
+            Unknown,
+        }
+
         // On Linux Process.StartTime uses each process's own wall clock, so two processes disagree by milliseconds.
-        private static bool TryGetStartStamp(uint HostProcessId, out uint Stamp)
+        private static HostState ReadStartStamp(uint HostProcessId, out uint Stamp)
         {
             Stamp = 0;
 
@@ -930,38 +1011,90 @@ namespace Brovan.Core.Emulation.OS.Windows
             {
                 if (GeneralHelper.IsLinux)
                 {
+                    string Stat;
+                    try
+                    {
+                        Stat = File.ReadAllText($"/proc/{HostProcessId}/stat");
+                    }
+                    catch (Exception Error) when (Error is FileNotFoundException || Error is DirectoryNotFoundException)
+                    {
+                        return ProbeHiddenProcess(HostProcessId);
+                    }
+
                     // proc(5). The command name is in parentheses and may hold spaces, so fields count from the last ')'.
-                    string Stat = File.ReadAllText($"/proc/{HostProcessId}/stat");
                     int NameEnd = Stat.LastIndexOf(')');
                     if (NameEnd < 0 || NameEnd + 2 >= Stat.Length)
-                        return false;
+                        return HostState.Unknown;
 
                     string[] Fields = Stat.Substring(NameEnd + 2).Split(' ');
-                    if (Fields.Length < 20 || Fields[0] == "Z" || Fields[0] == "X" ||
+                    if (Fields.Length > 0 && (Fields[0] == "Z" || Fields[0] == "X"))
+                        return HostState.Gone;
+
+                    if (Fields.Length < 20 ||
                         !ulong.TryParse(Fields[19], System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out ulong StartTicks))
-                        return false;
+                        return HostState.Unknown;
 
                     Stamp = (uint)StartTicks;
-                    return true;
+                    return HostState.Running;
                 }
 
                 using System.Diagnostics.Process Existing = System.Diagnostics.Process.GetProcessById((int)HostProcessId);
                 if (Existing.HasExited)
-                    return false;
+                    return HostState.Gone;
 
                 Stamp = (uint)(Existing.StartTime.ToUniversalTime().Ticks / TimeSpan.TicksPerMillisecond);
-                return true;
+                return HostState.Running;
             }
-            catch (Exception Error) when (Error is IOException || Error is UnauthorizedAccessException || Error is ArgumentException ||
-                                          Error is InvalidOperationException || Error is System.ComponentModel.Win32Exception ||
-                                          Error is NotSupportedException)
+            catch (Exception Error) when (Error is FileNotFoundException || Error is DirectoryNotFoundException || Error is ArgumentException ||
+                                          Error is InvalidOperationException)
             {
-                return false;
+                return HostState.Gone;
+            }
+            catch (Exception Error) when (Error is IOException || Error is UnauthorizedAccessException ||
+                                          Error is System.ComponentModel.Win32Exception || Error is NotSupportedException)
+            {
+                return HostState.Unknown;
             }
         }
 
+        // proc(5): hidepid also hides a non-dumpable process of the same user. kill(2) with signal 0 is not hidden. ESRCH
+        // means no process, and EPERM another user's process, which is never a member. A security module can deny the
+        // probe with another error, which proves nothing.
+        private static HostState ProbeHiddenProcess(uint HostProcessId)
+        {
+            const int NoPermission = 1;
+            const int NoSuchProcess = 3;
+
+            if (HostProcessId == 0 || HostProcessId > int.MaxValue)
+                return HostState.Gone;
+
+            if (NativeUnixImports.Kill((int)HostProcessId, 0) == 0)
+                return HostState.Unknown;
+
+            int Error = Marshal.GetLastPInvokeError();
+            return Error == NoSuchProcess || Error == NoPermission ? HostState.Gone : HostState.Unknown;
+        }
+
         private static bool IsHolderAlive(ulong Holder)
-            => TryGetStartStamp((uint)Holder, out uint Stamp) && (((ulong)Stamp << 32) | (uint)Holder) == Holder;
+            => ReadStartStamp((uint)Holder, out uint Stamp) == HostState.Running && (((ulong)Stamp << 32) | (uint)Holder) == Holder;
+
+        // A slot is held only while its holder is confirmed alive or cannot be confirmed dead. A slot written without a
+        // holder, or a holder whose own start stamp was unreadable, is judged by its host process id.
+        private static bool IsSlotHolderAlive(ushort Format, uint HostProcessId, ulong Holder)
+        {
+            if (Format != HolderFormat)
+                return IsHostAlive(HostProcessId);
+
+            if (IsHolderAliveCached(Holder))
+                return true;
+
+            return ReadStartStamp((uint)Holder, out uint Stamp) switch
+            {
+                HostState.Running => (uint)(Holder >> 32) == 0 || Stamp == (uint)(Holder >> 32),
+                HostState.Gone => false,
+                _ => true,
+            };
+        }
 
         internal static bool IsHolderAliveCached(ulong Holder)
         {

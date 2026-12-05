@@ -196,6 +196,9 @@ namespace Brovan
         [DllImport("libc", EntryPoint = "flock", SetLastError = true)]
         public static extern int Flock(int Descriptor, int Operation);
 
+        [DllImport("libc", EntryPoint = "kill", SetLastError = true)]
+        public static extern int Kill(int ProcessId, int Signal);
+
         [StructLayout(LayoutKind.Sequential)]
         public struct PollFd
         {
