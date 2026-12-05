@@ -2374,6 +2374,28 @@ namespace Brovan
                 return true;
             }
 
+            // A mount this process made for itself stays.
+            public static bool AddWindowsMountMapping(string GuestDirectory, string HostRoot, string[] Excluded)
+            {
+                if (!EnsureWindowsMountMapping(GuestDirectory, HostRoot, Excluded, Replace: false))
+                    return false;
+
+                RefreshAllowedRoots();
+                return true;
+            }
+
+            public static List<(string GuestDirectory, string HostRoot, string[] Excluded)> SnapshotWindowsMountMappings()
+            {
+                lock (DriveMapLock)
+                {
+                    List<(string, string, string[])> Mounts = new List<(string, string, string[])>(WindowsMountMappings.Count);
+                    foreach (KeyValuePair<string, WindowsMount> Pair in WindowsMountMappings)
+                        Mounts.Add((Pair.Key, Pair.Value.HostRoot, Pair.Value.Excluded));
+
+                    return Mounts;
+                }
+            }
+
             public static void RemoveWindowsMountMapping(string GuestDirectory)
             {
                 string NormalizedGuestDirectory = CanonicalizeWindowsAbsolutePath(GuestDirectory);
@@ -3215,7 +3237,7 @@ namespace Brovan
                 }
             }
 
-            private static bool EnsureWindowsMountMapping(string GuestDirectory, string HostRoot, string[] Excluded = null)
+            private static bool EnsureWindowsMountMapping(string GuestDirectory, string HostRoot, string[] Excluded = null, bool Replace = true)
             {
                 string NormalizedGuestDirectory = CanonicalizeWindowsAbsolutePath(GuestDirectory);
 
@@ -3239,6 +3261,9 @@ namespace Brovan
 
                 lock (DriveMapLock)
                 {
+                    if (!Replace && WindowsMountMappings.ContainsKey(NormalizedGuestDirectory))
+                        return false;
+
                     WindowsMountMappings[NormalizedGuestDirectory] = new WindowsMount(NormalizedHostRoot, Excluded);
                 }
 

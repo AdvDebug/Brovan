@@ -25,8 +25,10 @@ namespace Brovan.Core.Emulation.OS.Windows
     internal static class ProcessInheritance
     {
         private const uint Magic = 0x48495642;
-        private const uint Version = 4;
+        private const uint Version = 5;
         private const int MaxEntries = 4096;
+        private const int MaxMounts = 256;
+        private const int MaxMountExclusions = 256;
         private const int MaxFileBytes = 4 << 20;
         private const int MaxEnvironmentBytes = 1 << 20;
 
@@ -222,6 +224,54 @@ namespace Brovan.Core.Emulation.OS.Windows
             Writer.Write(Identity.Length);
             Writer.Write(Identity);
             Writer.Write(HardErrorMode);
+            WriteMounts(Writer);
+        }
+
+        // The guest has one file namespace, so a child sees every directory its creator sees.
+        private static void WriteMounts(BinaryWriter Writer)
+        {
+            List<(string GuestDirectory, string HostRoot, string[] Excluded)> Mounts = GeneralHelper.IO.SnapshotWindowsMountMappings();
+            int Count = Math.Min(Mounts.Count, MaxMounts);
+            if (Count < Mounts.Count)
+                Utils.LogError($"[ProcessInheritance] Only {MaxMounts} of {Mounts.Count} mounted directories pass to the new process.");
+
+            Writer.Write(Count);
+            for (int i = 0; i < Count; i++)
+            {
+                (string GuestDirectory, string HostRoot, string[] Excluded) = Mounts[i];
+                Writer.Write(GuestDirectory);
+                Writer.Write(HostRoot);
+
+                int Exclusions = Excluded == null ? -1 : Math.Min(Excluded.Length, MaxMountExclusions);
+                Writer.Write(Exclusions);
+                for (int j = 0; j < Exclusions; j++)
+                    Writer.Write(Excluded[j]);
+            }
+        }
+
+        private static bool ApplyMounts(BinaryReader Reader)
+        {
+            int Count = Reader.ReadInt32();
+            if (Count < 0 || Count > MaxMounts)
+                return false;
+
+            for (int i = 0; i < Count; i++)
+            {
+                string GuestDirectory = Reader.ReadString();
+                string HostRoot = Reader.ReadString();
+
+                int Exclusions = Reader.ReadInt32();
+                if (Exclusions < -1 || Exclusions > MaxMountExclusions)
+                    return false;
+
+                string[] Excluded = Exclusions < 0 ? null : new string[Exclusions];
+                for (int j = 0; j < Exclusions; j++)
+                    Excluded[j] = Reader.ReadString();
+
+                GeneralHelper.IO.AddWindowsMountMapping(GuestDirectory, HostRoot, Excluded);
+            }
+
+            return true;
         }
 
         internal static bool IsLaunched => GuestSession.SpawnToken != 0;
@@ -301,6 +351,12 @@ namespace Brovan.Core.Emulation.OS.Windows
 
                 Identity = Form;
                 Helper.DefaultHardErrorMode = Reader.ReadUInt32();
+
+                if (!ApplyMounts(Reader))
+                {
+                    Utils.LogError("[ProcessInheritance] The mounted directories in the launch record are damaged.");
+                    return Arrived;
+                }
 
                 int Count = Reader.ReadInt32();
                 if (Count < 0 || Count > MaxEntries)
