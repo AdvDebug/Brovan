@@ -43,7 +43,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             // Windows does not replace a file that a reader holds open, so readers take the lock as well. A reader
             // that cannot get it reads all the same, because it changes nothing.
-            using (Mutex Lock = TryEnterLock(out bool Held))
+            using (CrossProcessLock Lock = TryEnterLock(out bool Held))
             {
                 try
                 {
@@ -52,7 +52,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 finally
                 {
                     if (Held)
-                        Lock.ReleaseMutex();
+                        Lock.Exit();
                 }
             }
 
@@ -72,10 +72,10 @@ namespace Brovan.Core.Emulation.OS.Windows
         // A null answer renews the stamp of the answer that is stored now, and adds none.
         private static void Update(string Folder, uint AppId, bool? Allowed)
         {
-            using Mutex Lock = TryEnterLock(out bool Held);
-            if (Lock != null && !Held)
+            using CrossProcessLock Lock = TryEnterLock(out bool Held);
+            if (!Held)
             {
-                Utils.LogError($"[BrovSteam] Another process holds {FileName}, so the answer for app {AppId} is not stored.");
+                Utils.LogError($"[BrovSteam] {FileName} cannot be locked, so the answer for app {AppId} is not stored.");
                 return;
             }
 
@@ -117,33 +117,15 @@ namespace Brovan.Core.Emulation.OS.Windows
             finally
             {
                 if (Held)
-                    Lock.ReleaseMutex();
+                    Lock.Exit();
             }
         }
 
-        // Null on a host without named mutexes, which still stores answers but cannot keep a second process out.
-        private static Mutex TryEnterLock(out bool Held)
+        // Null on a host that refuses the lock.
+        private static CrossProcessLock TryEnterLock(out bool Held)
         {
-            Held = false;
-            Mutex Lock;
-            try
-            {
-                Lock = new Mutex(false, LockName);
-            }
-            catch (Exception Error) when (Error is IOException or UnauthorizedAccessException or PlatformNotSupportedException or WaitHandleCannotBeOpenedException)
-            {
-                return null;
-            }
-
-            try
-            {
-                Held = Lock.WaitOne(LockWaitMilliseconds);
-            }
-            catch (AbandonedMutexException)
-            {
-                Held = true;
-            }
-
+            CrossProcessLock Lock = CrossProcessLock.Open(LockName, Path.GetDirectoryName(StorePath));
+            Held = Lock != null && Lock.Enter(LockWaitMilliseconds).IsAcquired();
             return Lock;
         }
 

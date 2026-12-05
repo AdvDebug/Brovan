@@ -187,6 +187,15 @@ namespace Brovan
         [DllImport("libc", EntryPoint = "stat", SetLastError = true, CharSet = CharSet.Ansi)]
         public static extern unsafe int Stat(string pathname, byte* statbuf);
 
+        [DllImport("libc", EntryPoint = "fstat", SetLastError = true)]
+        public static extern unsafe int Fstat(int Descriptor, byte* statbuf);
+
+        [DllImport("libc", EntryPoint = "open", SetLastError = true, CharSet = CharSet.Ansi)]
+        public static extern int Open(string pathname, int flags, int mode);
+
+        [DllImport("libc", EntryPoint = "flock", SetLastError = true)]
+        public static extern int Flock(int Descriptor, int Operation);
+
         [StructLayout(LayoutKind.Sequential)]
         public struct PollFd
         {
@@ -3899,6 +3908,50 @@ namespace Brovan
                 }
 
                 return false;
+            }
+
+            // Device and inode of an open descriptor, or of a path when Descriptor is negative. The device is major << 32
+            // | minor from either source, so a statx answer compares with a stat answer.
+            internal static unsafe bool TryGetUnixFileIdentity(int Descriptor, string HostPath, out ulong Device, out ulong Inode)
+            {
+                const int AtFdCwd = -100, AtEmptyPath = 0x1000;
+                const uint StatxIno = 0x100;
+
+                Device = 0;
+                Inode = 0;
+                byte* Buffer = stackalloc byte[256];
+                bool ByDescriptor = Descriptor >= 0;
+
+                if ((ByDescriptor ? TryStatx(Descriptor, string.Empty, AtEmptyPath, StatxIno, Buffer) : TryStatx(AtFdCwd, HostPath, 0, StatxIno, Buffer))
+                    && (*(uint*)Buffer & StatxIno) != 0)
+                {
+                    Device = ((ulong)*(uint*)(Buffer + 136) << 32) | *(uint*)(Buffer + 140);
+                    Inode = *(ulong*)(Buffer + 32);
+                    return true;
+                }
+
+                // x86_64 and arm64 place st_dev and st_ino at the same offsets.
+                Architecture Arch = RuntimeInformation.ProcessArchitecture;
+                if (Arch != Architecture.X64 && Arch != Architecture.Arm64)
+                    return false;
+
+                try
+                {
+                    if ((ByDescriptor ? NativeUnixImports.Fstat(Descriptor, Buffer) : NativeUnixImports.Stat(HostPath, Buffer)) != 0)
+                        return false;
+                }
+                catch (EntryPointNotFoundException)
+                {
+                    return false;
+                }
+
+                // glibc and bionic dev_t encoding.
+                ulong Encoded = *(ulong*)Buffer;
+                ulong Major = ((Encoded >> 8) & 0xFFF) | ((Encoded >> 32) & ~0xFFFUL);
+                ulong Minor = (Encoded & 0xFF) | ((Encoded >> 12) & ~0xFFUL);
+                Device = (Major << 32) | (Minor & 0xFFFFFFFF);
+                Inode = *(ulong*)(Buffer + 8);
+                return true;
             }
 
             public static unsafe bool TryGetHostFileStamp(string HostPath, out HostFileStamp Stamp)

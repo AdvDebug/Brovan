@@ -132,7 +132,8 @@ namespace Brovan.Core.Helpers
         internal SafeFileHandle Handle;
         internal RegistryHiveMap Map;
         internal long Length;
-        internal Mutex WriteLock;
+        internal CrossProcessLock WriteLock;
+        internal bool LockRequired;
 
         private uint SeenSequence;
         private uint SeenSecondSequence;
@@ -240,24 +241,20 @@ namespace Brovan.Core.Helpers
         private bool Mutate(string RelativePath, string Name, int Type, byte[] Data, MutationKind Kind, ref bool CreatedNew,
             Func<HiveUpdate, bool> Update = null, List<HiveChange> Changes = null)
         {
-            if (Writer == null)
+            if (Writer == null || (LockRequired && WriteLock == null))
                 return false;
 
             bool Held = false;
 
             try
             {
-                try
+                if (WriteLock != null)
                 {
-                    Held = WriteLock == null || WriteLock.WaitOne(LockTimeoutMilliseconds);
-                }
-                catch (AbandonedMutexException)
-                {
-                    Held = true;
+                    if (!WriteLock.Enter(LockTimeoutMilliseconds).IsAcquired())
+                        return false;
                 }
 
-                if (!Held)
-                    return false;
+                Held = true;
 
                 SyncFromDisk();
 
@@ -296,10 +293,8 @@ namespace Brovan.Core.Helpers
             }
             finally
             {
-                if (Held && WriteLock != null)
-                {
-                    try { WriteLock.ReleaseMutex(); } catch { }
-                }
+                if (Held)
+                    WriteLock?.Exit();
             }
         }
 
@@ -2936,42 +2931,35 @@ namespace Brovan.Core.Helpers
             if (!File.Exists(HivePath))
                 return null;
 
-            return OpenHive(HivePath, NtMountPoint, true, true, FileShare.ReadWrite);
+            return OpenHive(HivePath, NtMountPoint, true, true, FileShare.ReadWrite, LockDirectoryOf(RootPath));
         }
 
-        internal static bool NamedMutexIsCrossProcess => OperatingSystem.IsWindows() || RuntimeFeature.IsDynamicCodeSupported;
+        // The base directory, because the importer replaces the registry directory as a whole and tests whether it exists.
+        private static string LockDirectoryOf(string RegistryRoot) => Path.GetDirectoryName(Path.GetFullPath(RegistryRoot));
 
         internal static bool ReadBootHive(string HivePath, Func<RegistryHiveReader, bool> Read, Action<string> ReportIssue)
         {
             if (ResolveNtMountPoint(Path.GetFileName(HivePath)) == null)
                 return false;
 
-            Mutex Lock = null;
-            bool Held = false;
-            bool Complete = NamedMutexIsCrossProcess;
+            using CrossProcessLock Lock = CrossProcessLock.Open(HiveLockName(HivePath), LockDirectoryOf(Path.GetDirectoryName(Path.GetFullPath(HivePath))));
+            bool Complete = false;
+            if (Lock == null)
+            {
+                ReportIssue($"[Issues] Cannot lock registry hive {HivePath}.");
+            }
+            else
+            {
+                CrossProcessLockResult Entered = Lock.Enter(Hive.LockTimeoutMilliseconds);
+                if (!Entered.IsAcquired())
+                    return false;
+
+                // A writer that died holding the lock may have left a change half written.
+                Complete = Entered == CrossProcessLockResult.Held;
+            }
+
             try
             {
-                try
-                {
-                    Lock = new Mutex(false, HiveLockName(HivePath));
-                    Held = Lock.WaitOne(Hive.LockTimeoutMilliseconds);
-                    if (!Held)
-                        return false;
-                }
-                catch (AbandonedMutexException)
-                {
-                    Held = true;
-                    Complete = false;
-                }
-                catch (Exception Error) when (Error is NotSupportedException or IOException or UnauthorizedAccessException
-                    or WaitHandleCannotBeOpenedException)
-                {
-                    Complete = false;
-                    ReportIssue($"[Issues] Cannot lock registry hive {HivePath}: {Error.Message}");
-                    if (Lock != null)
-                        return false;
-                }
-
                 FileStream Stream;
                 try
                 {
@@ -3008,15 +2996,7 @@ namespace Brovan.Core.Helpers
             }
             finally
             {
-                try
-                {
-                    if (Held)
-                        Lock.ReleaseMutex();
-                }
-                finally
-                {
-                    Lock?.Dispose();
-                }
+                Lock?.Exit();
             }
         }
 
@@ -3025,7 +3005,7 @@ namespace Brovan.Core.Helpers
             if (!File.Exists(HivePath))
                 return null;
 
-            return OpenHive(HivePath, "\\Registry\\Offline", true, false, FileShare.None);
+            return OpenHive(HivePath, "\\Registry\\Offline", true, false, FileShare.None, null);
         }
 
         internal static bool IsAppHivePath(string NtPath)
@@ -3064,7 +3044,7 @@ namespace Brovan.Core.Helpers
             if (Full || AppHivesByMount.ContainsKey(MountName) || AppHivesByFile.ContainsKey(FileKey))
                 return false;
 
-            Hive Loaded = OpenHive(HostPath, MountName, !ReadOnly, false, FileShare.ReadWrite | FileShare.Delete);
+            Hive Loaded = OpenHive(HostPath, MountName, !ReadOnly, false, FileShare.ReadWrite | FileShare.Delete, LockDirectoryOf(RootPath));
             if (Loaded == null)
                 return false;
 
@@ -3103,7 +3083,8 @@ namespace Brovan.Core.Helpers
             BootHives = Array.Empty<Hive>();
         }
 
-        private static Hive OpenHive(string HivePath, string NtMountPoint, bool Writable, bool FallBackToRead, FileShare Share)
+        // A null LockDirectory is for a hive opened exclusively, which no other process can write.
+        private static Hive OpenHive(string HivePath, string NtMountPoint, bool Writable, bool FallBackToRead, FileShare Share, string LockDirectory)
         {
             FileStream Stream = null;
 
@@ -3137,15 +3118,10 @@ namespace Brovan.Core.Helpers
                     Loaded.Writer = new RegistryHiveWriter(Loaded.Handle);
                     Loaded.Writer.UseMap(Loaded.Map);
 
-                    // A host with no named mutex still loads the hive, it just cannot keep a second process out.
-                    try
-                    {
-                        Loaded.WriteLock = new Mutex(false, HiveLockName(HivePath));
-                    }
-                    catch (Exception)
-                    {
-                        Loaded.WriteLock = null;
-                    }
+                    // Without its lock the hive stays writable, so a write fails instead of landing in the volatile shadow.
+                    Loaded.LockRequired = LockDirectory != null;
+                    if (Loaded.LockRequired)
+                        Loaded.WriteLock = CrossProcessLock.Open(HiveLockName(HivePath), LockDirectory);
                 }
 
                 return Loaded;

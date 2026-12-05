@@ -56,7 +56,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         private static FileStream _stream;
         private static MemoryMappedFile _map;
         private static MemoryMappedViewAccessor _view;
-        private static Mutex _mutex;
+        private static CrossProcessLock _lock;
         private static Thread _watcher;
         private static int _ownSlot = -1;
         private static bool _unavailable;
@@ -245,8 +245,8 @@ namespace Brovan.Core.Emulation.OS.Windows
                     return;
 
                 bool LastMember = false;
-
-                using (SessionLock Lock = Acquire())
+                SessionLock Lock = Acquire();
+                try
                 {
                     if (Lock.Held)
                     {
@@ -255,12 +255,16 @@ namespace Brovan.Core.Emulation.OS.Windows
                         _view.Flush();
                         LastMember = CountLiveLocked() == 0;
                     }
+
+                    _ownSlot = -1;
+                    if (LastMember)
+                        Discard();
                 }
-
-                _ownSlot = -1;
-
-                if (LastMember)
-                    Discard();
+                finally
+                {
+                    if (!LastMember)
+                        Lock.Dispose();
+                }
             }
         }
 
@@ -541,22 +545,23 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         internal static SessionLock Acquire()
         {
-            if (_mutex == null)
+            CrossProcessLock Lock = Volatile.Read(ref _lock);
+            if (Lock == null || !Lock.Enter(LockTimeoutMilliseconds).IsAcquired())
                 return default;
 
-            try
+            // The last member discarded the session while this thread waited.
+            if (Volatile.Read(ref _lock) != Lock)
             {
-                return _mutex.WaitOne(LockTimeoutMilliseconds) ? new SessionLock(_mutex) : default;
-            }
-            catch (AbandonedMutexException)
-            {
-                return new SessionLock(_mutex);
-            }
-            catch (Exception)
-            {
+                Lock.Exit();
                 return default;
             }
+
+            return new SessionLock(Lock);
         }
+
+        private static string LockName(string Session) => "BrovanSession_" + Session;
+
+        private static string RootDirectory => Path.Combine(AppContext.BaseDirectory, DirectoryName);
 
         private static bool TryOpen()
         {
@@ -570,7 +575,13 @@ namespace Brovan.Core.Emulation.OS.Windows
             {
                 System.IO.Directory.CreateDirectory(Directory);
 
-                _mutex = new Mutex(false, "BrovanSession_" + SessionId);
+                // Beside the session's directory, which the last member deletes while it holds this lock.
+                _lock = CrossProcessLock.Open(LockName(SessionId), RootDirectory);
+                if (_lock == null)
+                {
+                    _unavailable = true;
+                    return false;
+                }
 
                 // CreateFromFile(path, ...) opens the file exclusively and locks every other member out.
                 _stream = new FileStream(
@@ -595,31 +606,47 @@ namespace Brovan.Core.Emulation.OS.Windows
             {
                 Utils.LogError($"[GuestSession] Unavailable: {Ex.Message}");
                 _unavailable = true;
+                _view?.Dispose();
+                _map?.Dispose();
+                _stream?.Dispose();
+                _lock?.Dispose();
                 _view = null;
+                _map = null;
+                _stream = null;
+                _lock = null;
                 return false;
             }
         }
 
         private static void Discard()
         {
-            GuestSessionMailbox.Close();
-            SessionPump.Close();
-            SessionIds.Close();
-
-            _view?.Dispose();
-            _map?.Dispose();
-            _stream?.Dispose();
-
-            _view = null;
-            _map = null;
-            _stream = null;
-
             try
             {
-                System.IO.Directory.Delete(Directory, true);
+                GuestSessionMailbox.Close();
+                SessionPump.Close();
+                SessionIds.Close();
+
+                _view?.Dispose();
+                _map?.Dispose();
+                _stream?.Dispose();
+
+                _view = null;
+                _map = null;
+                _stream = null;
+
+                try
+                {
+                    System.IO.Directory.Delete(Directory, true);
+                }
+                catch (Exception)
+                {
+                }
             }
-            catch (Exception)
+            finally
             {
+                using CrossProcessLock Lock = _lock;
+                Volatile.Write(ref _lock, null);
+                Lock.ExitAndDelete();
             }
         }
 
@@ -628,27 +655,61 @@ namespace Brovan.Core.Emulation.OS.Windows
         /// </summary>
         private static void PurgeAbandonedSessions()
         {
-            string Root = Path.Combine(AppContext.BaseDirectory, DirectoryName);
+            string Root = RootDirectory;
 
             try
             {
                 foreach (string Candidate in System.IO.Directory.GetDirectories(Root))
                 {
-                    if (string.Equals(Path.GetFileName(Candidate), SessionId, StringComparison.Ordinal) || HasLiveMember(Candidate))
-                        continue;
+                    string Session = Path.GetFileName(Candidate);
+                    if (!string.Equals(Session, SessionId, StringComparison.Ordinal))
+                        PurgeIfAbandoned(Root, Session, Candidate);
+                }
 
-                    try
-                    {
-                        System.IO.Directory.Delete(Candidate, true);
-                    }
-                    catch (Exception)
-                    {
-                    }
+                // A last member that ended between its directory delete and its lock file delete leaves the file alone.
+                foreach (string LockFile in System.IO.Directory.GetFiles(Root, LockName("*") + ".lock"))
+                {
+                    string Session = Path.GetFileNameWithoutExtension(LockFile).Substring(LockName(string.Empty).Length);
+                    string Candidate = Path.Combine(Root, Session);
+                    if (!string.Equals(Session, SessionId, StringComparison.Ordinal) && !System.IO.Directory.Exists(Candidate))
+                        PurgeIfAbandoned(Root, Session, Candidate);
                 }
             }
             catch (Exception)
             {
             }
+        }
+
+        // A session that a member holds right now is left for a later purge.
+        private static void PurgeIfAbandoned(string Root, string Session, string Candidate)
+        {
+            using CrossProcessLock Lock = CrossProcessLock.Open(LockName(Session), Root);
+            if (Lock == null)
+                return;
+
+            if (!Lock.Enter(0).IsAcquired())
+                return;
+
+            if (System.IO.Directory.Exists(Candidate) && HasLiveMember(Candidate))
+            {
+                Lock.Exit();
+                return;
+            }
+
+            try
+            {
+                System.IO.Directory.Delete(Candidate, true);
+            }
+            catch (DirectoryNotFoundException)
+            {
+            }
+            catch (Exception)
+            {
+                Lock.Exit();
+                return;
+            }
+
+            Lock.ExitAndDelete();
         }
 
         internal static bool HasLiveGuests(string BaseDirectory, out string Session)
@@ -1458,24 +1519,12 @@ namespace Brovan.Core.Emulation.OS.Windows
 
     internal readonly struct SessionLock : IDisposable
     {
-        private readonly Mutex Owner;
+        private readonly CrossProcessLock Owner;
 
-        internal SessionLock(Mutex Owner) => this.Owner = Owner;
+        internal SessionLock(CrossProcessLock Owner) => this.Owner = Owner;
 
         internal bool Held => Owner != null;
 
-        public void Dispose()
-        {
-            if (Owner == null)
-                return;
-
-            try
-            {
-                Owner.ReleaseMutex();
-            }
-            catch (Exception)
-            {
-            }
-        }
+        public void Dispose() => Owner?.Exit();
     }
 }
