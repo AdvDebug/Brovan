@@ -136,6 +136,9 @@ namespace Brovan.Core.Settings
         // Application hives one process holds loaded.
         public static int AppHives { get; private set; }
 
+        // Free cells one writable hive keeps for reuse.
+        public static int HiveFreeCells { get; private set; }
+
         public static int InstalledProducts { get; private set; }
 
         public static int InstalledHiveChecks { get; private set; }
@@ -236,6 +239,7 @@ namespace Brovan.Core.Settings
             CompositionTokenUpdates = (int)Pick(Off: 65536, Minimal: 49152, Medium: 32768, High: 16384, Aggressive: 8192);
             CompositorSurfaceBytes = Megabytes(Pick(Off: 512, Minimal: 384, Medium: 256, High: 128, Aggressive: 64));
             AppHives = (int)Pick(Off: 256, Minimal: 192, Medium: 128, High: 96, Aggressive: 64);
+            HiveFreeCells = (int)Pick(Off: 65536, Minimal: 49152, Medium: 32768, High: 16384, Aggressive: 8192);
             InstalledProducts = (int)Pick(Off: 1024, Minimal: 768, Medium: 512, High: 384, Aggressive: 256);
             InstalledHiveChecks = (int)Pick(Off: 65536, Minimal: 49152, Medium: 32768, High: 24576, Aggressive: 16384);
             StartMenuLinks = (int)Pick(Off: 2048, Minimal: 1536, Medium: 1024, High: 768, Aggressive: 512);

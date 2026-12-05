@@ -4,6 +4,7 @@ using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.IO;
 using System.IO.MemoryMappedFiles;
+using System.Numerics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -154,23 +155,39 @@ namespace Brovan.Core.Helpers
         }
 
         // NT leaves the two header sequence numbers apart while a write is in flight, so both have to match.
-        internal void SyncFromDisk()
+        internal void SyncFromDisk(bool WriteLockHeld = false)
         {
             uint First;
             uint Second;
+            bool Read;
 
             try
             {
-                if (!Reader.TryReadSequence(out First, out Second))
-                    return;
+                Read = Reader.TryReadSequence(out First, out Second);
             }
             catch
             {
-                return;
+                Read = false;
+                First = Second = 0;
             }
 
-            if (First == SeenSequence && Second == SeenSecondSequence)
+            if (!Read || (First == SeenSequence && Second == SeenSecondSequence))
+            {
+                // A reader without the lock can see the new sequence before the bins size that goes with it, so the
+                // writer reads its header again under the lock. A failure there fails the write.
+                if (WriteLockHeld && Writer != null)
+                {
+                    Writer.ReloadHeader();
+                    if (!Read || Writer.FileLength != Length)
+                    {
+                        Length = Writer.FileLength;
+                        Remap();
+                        Reader.Invalidate(Length);
+                    }
+                }
+
                 return;
+            }
 
             SeenSequence = First;
             SeenSecondSequence = Second;
@@ -256,7 +273,7 @@ namespace Brovan.Core.Helpers
 
                 Held = true;
 
-                SyncFromDisk();
+                SyncFromDisk(WriteLockHeld: true);
 
                 try
                 {
@@ -1723,6 +1740,8 @@ namespace Brovan.Core.Helpers
         private const int HbinHeaderSize = 0x20;
         private const int HbinAlignment = 0x1000;
         private const int HbinGrowth = 0x10000;
+        private const int FreeCellScanStep = 4 << 20;
+        private const int HbinSignature = 0x6E696268;
 
         private const int KeyHeaderSize = 0x4C;
         private const int ValueHeaderSize = 0x14;
@@ -1732,13 +1751,21 @@ namespace Brovan.Core.Helpers
         private const int ValueNameCompressed = 0x0001;
 
         private readonly SafeFileHandle Handle;
-        private readonly List<FreeCell> FreeCells = new List<FreeCell>();
+        // Free cells by size class, as NT keeps them. Class c holds sizes from 8 << c up to 16 << c.
+        private const int FreeCellClasses = 20;
+        private readonly List<FreeCell>[] FreeCells = new List<FreeCell>[FreeCellClasses];
+        private int FreeCellCount;
+        private int FreeCellsListed;
         private RegistryHiveMap Map;
 
         private long Length;
         private int BinsSize;
         private uint Sequence;
         private bool Dirty;
+
+        // The next bin the free cell scan reads, -1 after the last bin, or ScanDamaged.
+        private const long ScanDamaged = -2;
+        private long ScanCursor;
 
         private struct FreeCell
         {
@@ -1771,7 +1798,6 @@ namespace Brovan.Core.Helpers
             BinsSize = ReadI32(0x28);
             Length = RootOffset + (long)BinsSize;
             Sequence = ReadSequence();
-            FreeCells.Clear();
         }
 
         internal void CommitHeader()
@@ -1780,10 +1806,10 @@ namespace Brovan.Core.Helpers
                 return;
 
             Sequence++;
+            WriteI32(0x28, BinsSize);
             WriteI32(0x04, (int)Sequence);
             WriteI32(0x08, (int)Sequence);
             WriteI64(0x0C, DateTime.UtcNow.ToFileTimeUtc());
-            WriteI32(0x28, BinsSize);
 
             Span<byte> Head = stackalloc byte[0x1FC];
             ReadInto(0, Head);
@@ -1870,9 +1896,13 @@ namespace Brovan.Core.Helpers
 
             if (TryFindValue(KeyRel, Name, out _, out int ValueRel))
             {
-                ReleaseValueData(ValueRel);
+                // The old data is released only once nothing points at it, so a writer that dies here leaves no
+                // referenced cell marked free.
+                int OldSizeField = ReadI32(RootOffset + ValueRel + 0x08);
+                int OldDataRel = ReadI32(RootOffset + ValueRel + 0x0C);
                 WriteValueData(Data, out int SizeField, out int OffsetField, out byte[] Inline);
                 StoreValueFields(ValueRel, SizeField, OffsetField, Inline, Type);
+                ReleaseValueData(OldSizeField, OldDataRel);
             }
             else
             {
@@ -2079,7 +2109,7 @@ namespace Brovan.Core.Helpers
 
             ChildRel = CreateKeyCell(Name, ParentRel, Security);
 
-            if (!TryInsertSubKey(ParentRel, Name, ChildRel))
+            if (!TryInsertSubKey(ParentRel, Name, ChildRel, out int Detached))
             {
                 ReleaseCell(ChildRel);
                 ChildRel = 0;
@@ -2095,12 +2125,15 @@ namespace Brovan.Core.Helpers
                 WriteI32(ParentAbs + 0x38, NameBytes);
 
             WriteI64(ParentAbs + 0x08, DateTime.UtcNow.ToFileTimeUtc());
+            ReleaseCell(Detached);
             Dirty = true;
             return true;
         }
 
-        private bool TryInsertSubKey(int ParentRel, string Name, int ChildRel)
+        // Detached is a list the insert replaced, released by the caller once the parent is complete.
+        private bool TryInsertSubKey(int ParentRel, string Name, int ChildRel, out int Detached)
         {
+            Detached = 0;
             long ParentAbs = RootOffset + ParentRel;
             int ListRel = ReadI32(ParentAbs + 0x20);
 
@@ -2117,7 +2150,10 @@ namespace Brovan.Core.Helpers
             {
                 int Updated = InsertIntoLeaf(ListRel, Name, ChildRel);
                 if (Updated != ListRel)
+                {
                     WriteI32(ParentAbs + 0x20, Updated);
+                    Detached = ListRel;
+                }
 
                 return true;
             }
@@ -2145,7 +2181,10 @@ namespace Brovan.Core.Helpers
             int TargetList = ReadI32(EntriesAbs + (Target * 4));
             int Moved = InsertIntoLeaf(TargetList, Name, ChildRel);
             if (Moved != TargetList)
+            {
                 WriteI32(EntriesAbs + (Target * 4), Moved);
+                Detached = TargetList;
+            }
 
             return true;
         }
@@ -2184,7 +2223,6 @@ namespace Brovan.Core.Helpers
                 WriteI16(TargetAbs + 4, (short)Kind);
                 CopyEntries(ListAbs + 8, TargetAbs + 8, Position * EntrySize);
                 CopyEntries(ListAbs + 8 + (Position * EntrySize), TargetAbs + 8 + ((Position + 1) * EntrySize), (Count - Position) * EntrySize);
-                ReleaseCell(ListRel);
             }
             else
             {
@@ -2447,13 +2485,12 @@ namespace Brovan.Core.Helpers
         private void ReleaseValueData(int ValueRel)
         {
             long Abs = RootOffset + ValueRel;
-            int SizeField = ReadI32(Abs + 0x08);
+            ReleaseValueData(ReadI32(Abs + 0x08), ReadI32(Abs + 0x0C));
+        }
 
-            if ((SizeField & int.MinValue) != 0)
-                return;
-
-            int DataRel = ReadI32(Abs + 0x0C);
-            if (DataRel <= 0)
+        private void ReleaseValueData(int SizeField, int DataRel)
+        {
+            if ((SizeField & int.MinValue) != 0 || DataRel <= 0)
                 return;
 
             if ((SizeField & 0x7FFFFFFF) > MaxSegment && IsSignature(RootOffset + DataRel + 4, (byte)'d', (byte)'b'))
@@ -2596,9 +2633,9 @@ namespace Brovan.Core.Helpers
             {
                 int Grown = AllocateCell(GrownCapacity(Count + 1) * 4);
                 CopyEntries(RootOffset + ListRel + 4, RootOffset + Grown + 4, Count * 4);
+                WriteI32(Abs + 0x2C, Grown);
                 ReleaseCell(ListRel);
                 ListRel = Grown;
-                WriteI32(Abs + 0x2C, ListRel);
             }
 
             WriteI32(RootOffset + ListRel + 4 + (Count * 4), ValueRel);
@@ -2683,17 +2720,17 @@ namespace Brovan.Core.Helpers
         {
             int CellSize = (PayloadBytes + 4 + 7) & ~7;
 
-            for (int i = 0; i < FreeCells.Count; i++)
-            {
-                if (FreeCells[i].Size < CellSize)
-                    continue;
+            int Taken = TakeFreeCell(CellSize);
+            if (Taken < 0 && ScanFreeCells())
+                Taken = TakeFreeCell(CellSize);
 
-                FreeCell Cell = FreeCells[i];
-                FreeCells.RemoveAt(i);
-                return CarveCell(Cell.Offset, Cell.Size, CellSize);
-            }
+            if (Taken >= 0)
+                return Taken;
 
             int BinSize = Math.Max(HbinGrowth, ((HbinHeaderSize + CellSize + HbinAlignment - 1) / HbinAlignment) * HbinAlignment);
+            if ((long)BinsSize + BinSize > int.MaxValue)
+                throw new InvalidDataException("The hive has no room left for another bin.");
+
             int BinRel = BinsSize;
             long BinAbs = RootOffset + (long)BinRel;
 
@@ -2719,6 +2756,131 @@ namespace Brovan.Core.Helpers
             return CarveCell(BinRel + HbinHeaderSize, BinSize - HbinHeaderSize, CellSize);
         }
 
+        // Another process with the hive open may have taken or split a listed cell, so its header decides. A cell is
+        // never merged with its neighbour, so a listed offset stays the start of a cell.
+        private int TakeFreeCell(int CellSize)
+        {
+            for (int Class = FreeCellClass(CellSize); Class < FreeCellClasses; Class++)
+            {
+                List<FreeCell> Cells = FreeCells[Class];
+                if (Cells == null)
+                    continue;
+
+                for (int i = Cells.Count - 1; i >= 0; i--)
+                {
+                    FreeCell Cell = Cells[i];
+                    if (Cell.Size < CellSize)
+                        continue;
+
+                    RemoveFreeCell(Cells, i);
+                    int Size = ReadI32(RootOffset + Cell.Offset);
+                    if (Size < 8 || (Size & 7) != 0 || Size > Cell.Size || (long)Cell.Offset + Size > BinsSize)
+                        continue;
+
+                    if (Size < CellSize)
+                    {
+                        AddFreeCell(Cell.Offset, Size);
+                        continue;
+                    }
+
+                    return CarveCell(Cell.Offset, Size, CellSize);
+                }
+            }
+
+            return -1;
+        }
+
+        // NT builds its free lists by walking the bins. This walks at most one step of them per call, so a large hive
+        // does not stall the first write, and starts again once it has seen every bin, because other processes free
+        // cells too. Returns true when the walk listed a cell.
+        private bool ScanFreeCells()
+        {
+            if (ScanCursor == ScanDamaged)
+                return false;
+
+            if (ScanCursor < 0)
+            {
+                ScanCursor = 0;
+                Array.Clear(FreeCells);
+                FreeCellCount = 0;
+            }
+
+            int Before = FreeCellsListed;
+            long Limit = ScanCursor + FreeCellScanStep;
+            try
+            {
+                while (ScanCursor + HbinHeaderSize <= BinsSize && ScanCursor < Limit)
+                {
+                    long BinAbs = RootOffset + ScanCursor;
+                    int BinSize = ReadI32(BinAbs + 8);
+                    if (ReadI32(BinAbs) != HbinSignature || ReadI32(BinAbs + 4) != ScanCursor || BinSize < HbinAlignment ||
+                        (BinSize % HbinAlignment) != 0 || ScanCursor + BinSize > BinsSize)
+                    {
+                        ScanCursor = ScanDamaged;
+                        break;
+                    }
+
+                    long End = ScanCursor + BinSize;
+                    for (long Cell = ScanCursor + HbinHeaderSize; Cell + 4 <= End;)
+                    {
+                        int Size = ReadI32(RootOffset + Cell);
+                        long Extent = Math.Abs((long)Size);
+                        if (Extent < 8 || (Extent & 7) != 0 || Cell + Extent > End)
+                            break;
+
+                        if (Size > 0)
+                            AddFreeCell((int)Cell, Size);
+
+                        Cell += Extent;
+                    }
+
+                    ScanCursor = End;
+                }
+            }
+            catch (InvalidDataException)
+            {
+                // The header claims bins past the end of the file.
+                ScanCursor = ScanDamaged;
+            }
+
+            if (ScanCursor >= 0 && ScanCursor + HbinHeaderSize > BinsSize)
+                ScanCursor = -1;
+
+            return FreeCellsListed != Before;
+        }
+
+        private static int FreeCellClass(int Size) => Math.Min(BitOperations.Log2((uint)Size >> 3), FreeCellClasses - 1);
+
+        // A full set gives up its smallest class's last cell for a larger one, so the rest of a new bin always fits.
+        private void AddFreeCell(int Offset, int Size)
+        {
+            int Class = FreeCellClass(Size);
+            if (FreeCellCount >= Settings.MemoryBudget.HiveFreeCells)
+            {
+                int Smallest = 0;
+                while (Smallest < Class && (FreeCells[Smallest] == null || FreeCells[Smallest].Count == 0))
+                    Smallest++;
+
+                List<FreeCell> Victims = FreeCells[Smallest];
+                if (Victims == null || Victims.Count == 0 || (Smallest == Class && Victims[Victims.Count - 1].Size >= Size))
+                    return;
+
+                RemoveFreeCell(Victims, Victims.Count - 1);
+            }
+
+            (FreeCells[Class] ??= new List<FreeCell>()).Add(new FreeCell { Offset = Offset, Size = Size });
+            FreeCellCount++;
+            FreeCellsListed++;
+        }
+
+        private void RemoveFreeCell(List<FreeCell> Cells, int Index)
+        {
+            int Last = Cells.Count - 1;
+            Cells[Index] = Cells[Last];
+            Cells.RemoveAt(Last);
+            FreeCellCount--;
+        }
+
         private int CarveCell(int Offset, int Available, int CellSize)
         {
             int Leftover = Available - CellSize;
@@ -2726,7 +2888,7 @@ namespace Brovan.Core.Helpers
             if (Leftover >= 8)
             {
                 WriteI32(RootOffset + Offset + CellSize, Leftover);
-                FreeCells.Add(new FreeCell { Offset = Offset + CellSize, Size = Leftover });
+                AddFreeCell(Offset + CellSize, Leftover);
             }
             else
             {
@@ -2754,7 +2916,7 @@ namespace Brovan.Core.Helpers
             if (Size >= 6)
                 WriteI16(RootOffset + CellRel + 4, 0);
 
-            FreeCells.Add(new FreeCell { Offset = CellRel, Size = Size });
+            AddFreeCell(CellRel, Size);
             Dirty = true;
         }
 
