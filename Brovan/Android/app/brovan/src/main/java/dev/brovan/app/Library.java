@@ -32,6 +32,7 @@ import java.util.Set;
 import java.util.HashSet;
 import java.util.HashMap;
 import java.util.UUID;
+import java.util.function.BooleanSupplier;
 
 final class Library {
 
@@ -44,6 +45,7 @@ final class Library {
     private static final String KEY_DIRECTORY = "directory";
     static final String KEY_SOURCE = "source";
     private static final String KEY_INSTALLED_PATH = "installed_path";
+    private static final String KEY_INSTALLED_ID = "installed_id";
     static final String KEY_REMOVED = "installed_removed";
     static final String KEY_NO_TARGET = "installed_no_target";
     private static final String CATALOG_PREFIX = "catalog_";
@@ -126,46 +128,65 @@ final class Library {
         return "Installed".equals(values.getProperty(KEY_SOURCE));
     }
 
-    boolean reconcileInstalled(JSONObject catalog, long now) throws IOException, JSONException {
+    boolean reconcileInstalled(JSONObject catalog, long now, BooleanSupplier isCurrent) throws IOException, JSONException {
         JSONArray entries = catalog.getJSONArray("entries");
         boolean complete = catalog.getBoolean("complete");
-        return locked(() -> applyInstalled(entries, complete, now));
+        return locked(() -> isCurrent.getAsBoolean() && applyInstalled(entries, complete, now, isCurrent));
     }
 
     boolean installedConfirmationDue(long now) {
         return now >= installedConfirmation;
     }
 
-    private boolean applyInstalled(JSONArray entries, boolean complete, long now) throws IOException {
+    private boolean applyInstalled(JSONArray entries, boolean complete, long now, BooleanSupplier isCurrent) throws IOException {
         Map<String, Properties> installed = new HashMap<>();
+        Map<String, String> profilesByCatalogId = new HashMap<>();
         int active = 0;
         for (String id : profileIds()) {
             Properties values = read(record(id));
             if (installed(values)) {
                 installed.put(id, values);
+                String catalogId = values.getProperty(KEY_INSTALLED_ID);
+                if (catalogId != null) {
+                    profilesByCatalogId.put(catalogId, id);
+                }
                 if (!values.containsKey(KEY_REMOVED)) {
                     active++;
                 }
             }
         }
 
-        Set<String> seen = new HashSet<>();
+        Set<String> presentProfiles = new HashSet<>();
         List<Map.Entry<String, Properties>> updates = new ArrayList<>();
         try {
+            Set<String> seen = new HashSet<>();
             for (int index = 0; index < entries.length(); index++) {
                 JSONObject entry = entries.getJSONObject(index);
                 String view = entry.getString("view");
                 String key = entry.getString("key");
-                if (view.isEmpty() || key.isEmpty()) {
-                    throw new JSONException("An installed entry is missing its view or key.");
+                String identity = entry.getString("id");
+                if (view.isEmpty() || key.isEmpty() || identity.isEmpty()) {
+                    throw new JSONException("An installed entry is missing its identity.");
                 }
-                String identity = view + "\0" + key.toUpperCase(Locale.ROOT);
-                String id = UUID.nameUUIDFromBytes(identity.getBytes(StandardCharsets.UTF_8)).toString();
-                if (!seen.add(id)) {
+                if (!seen.add(identity)) {
                     throw new JSONException("Duplicate installed entry.");
                 }
+            }
+
+            for (int index = 0; index < entries.length(); index++) {
+                JSONObject entry = entries.getJSONObject(index);
+                String identity = entry.getString("id");
+                String id = profilesByCatalogId.get(identity);
+                boolean matched = id != null;
+                if (!matched) {
+                    id = installedProfileId(identity);
+                    if (installed.containsKey(id)) {
+                        id = UUID.randomUUID().toString();
+                    }
+                }
+                presentProfiles.add(id);
                 JSONArray targets = entry.getJSONArray("targets");
-                Properties previous = installed.get(id);
+                Properties previous = matched ? installed.get(id) : null;
                 boolean wasActive = previous != null && !previous.containsKey(KEY_REMOVED);
                 if (targets.length() == 0 && (!complete || !wasActive)) {
                     continue;
@@ -180,6 +201,7 @@ final class Library {
                 if (previous != null) {
                     next.putAll(previous);
                 }
+                next.setProperty(KEY_INSTALLED_ID, identity);
                 if (targets.length() == 0) {
                     next.setProperty(KEY_NO_TARGET, "true");
                     if (!next.equals(previous)) {
@@ -213,12 +235,15 @@ final class Library {
             throw new IOException("Brovan returned an invalid installed-program catalog.", failure);
         }
 
+        if (!isCurrent.getAsBoolean()) {
+            return false;
+        }
         boolean changed = !updates.isEmpty();
         for (Map.Entry<String, Properties> update : updates) {
             write(record(update.getKey()), update.getValue());
             installed.put(update.getKey(), update.getValue());
         }
-        installedMissing.keySet().removeAll(seen);
+        installedMissing.keySet().removeAll(presentProfiles);
 
         List<String> removed = new ArrayList<>();
         for (Map.Entry<String, Properties> entry : installed.entrySet()) {
@@ -226,7 +251,7 @@ final class Library {
             Properties values = entry.getValue();
             if (values.containsKey(KEY_REMOVED)) {
                 removed.add(id);
-            } else if (complete && !seen.contains(id)) {
+            } else if (complete && !presentProfiles.contains(id)) {
                 Long first = installedMissing.putIfAbsent(id, now);
                 if (first != null && now - first >= REMOVAL_DELAY_MS) {
                     values.setProperty(KEY_REMOVED, Long.toString(System.currentTimeMillis()));
@@ -250,6 +275,10 @@ final class Library {
             runRecord(id).delete();
         }
         return changed;
+    }
+
+    private static String installedProfileId(String identity) {
+        return UUID.nameUUIDFromBytes(identity.getBytes(StandardCharsets.UTF_8)).toString();
     }
 
     private static void applyCatalogValue(Properties values, String key, String value) {

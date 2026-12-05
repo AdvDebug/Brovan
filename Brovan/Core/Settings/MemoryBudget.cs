@@ -138,6 +138,8 @@ namespace Brovan.Core.Settings
 
         public static int InstalledProducts { get; private set; }
 
+        public static int InstalledHiveChecks { get; private set; }
+
         public static int StartMenuLinks { get; private set; }
 
         public static int SideBySideManifestBytes { get; private set; }
@@ -235,6 +237,7 @@ namespace Brovan.Core.Settings
             CompositorSurfaceBytes = Megabytes(Pick(Off: 512, Minimal: 384, Medium: 256, High: 128, Aggressive: 64));
             AppHives = (int)Pick(Off: 256, Minimal: 192, Medium: 128, High: 96, Aggressive: 64);
             InstalledProducts = (int)Pick(Off: 1024, Minimal: 768, Medium: 512, High: 384, Aggressive: 256);
+            InstalledHiveChecks = (int)Pick(Off: 65536, Minimal: 49152, Medium: 32768, High: 24576, Aggressive: 16384);
             StartMenuLinks = (int)Pick(Off: 2048, Minimal: 1536, Medium: 1024, High: 768, Aggressive: 512);
             HostMessageBoxes = (int)Pick(Off: 64, Minimal: 48, Medium: 32, High: 16, Aggressive: 8);
             GuestNetworkAddresses = (int)Pick(Off: 64, Minimal: 48, Medium: 32, High: 24, Aggressive: 16);
@@ -250,7 +253,7 @@ namespace Brovan.Core.Settings
             UnicornProcessors = (int)Pick(Off: 64, Minimal: 32, Medium: 16, High: 8, Aggressive: 4);
             UnicornBlockEntries = (uint)(CodeBufferBytes / 2048);
             UnicornRetireBytes = PendingFreeBytes / 4;
-            HostTopLevels = OperatingSystem.IsWindows() ? int.MaxValue : (int)Pick(Off: 4096, Minimal: 2048, Medium: 512, High: 256, Aggressive: 128);
+            HostTopLevels = GeneralHelper.IsWindows ? int.MaxValue : (int)Pick(Off: 4096, Minimal: 2048, Medium: 512, High: 256, Aggressive: 128);
             AlpcRemoteConnections = (int)Pick(Off: 1024, Minimal: 768, Medium: 512, High: 256, Aggressive: 128);
             AlpcChannelRingBytes = (int)Kilobytes(Pick(Off: 1024, Minimal: 1024, Medium: 512, High: 256, Aggressive: 256));
             ulong PhysicalMegabytes = Pick(Off: 8192, Minimal: 6144, Medium: 4096, High: 3072, Aggressive: 2048);

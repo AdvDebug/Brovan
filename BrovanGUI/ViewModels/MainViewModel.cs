@@ -83,7 +83,6 @@ namespace BrovanGUI.ViewModels
             Profiles = new ObservableCollection<ProfileViewModel>();
             Profiles.CollectionChanged += (_, Event) =>
             {
-                Raise(nameof(HasProfiles));
                 if (Event.NewItems != null)
                 {
                     foreach (ProfileViewModel Added in Event.NewItems)
@@ -123,13 +122,9 @@ namespace BrovanGUI.ViewModels
             BrovanExecutable = BrovanHost.Locate(Library.BrovanPath);
             Setup.Refresh();
 
-            foreach (ProfileViewModel Profile in Profiles)
-            {
-                if (Profile.Id == Library.SelectedProfile)
-                    Selected = Profile;
-            }
-
-            Selected ??= Profiles.Count != 0 ? Profiles[0] : null;
+            var Available = ProfilesForSelectedBase().ToList();
+            Selected = Available.Find(Profile => Profile.Id == Library.SelectedProfile) ?? Available.FirstOrDefault();
+            RefreshVisible();
             if (!Library.WelcomeDone && !Setup.IsInitialized)
                 Page = PageKind.Onboarding;
             else
@@ -142,7 +137,7 @@ namespace BrovanGUI.ViewModels
 
         private void LaunchNamed(string LaunchProfile)
         {
-            foreach (ProfileViewModel Profile in Profiles)
+            foreach (ProfileViewModel Profile in ProfilesForSelectedBase())
             {
                 if (string.Equals(Profile.Name, LaunchProfile, StringComparison.OrdinalIgnoreCase) || Profile.Id == LaunchProfile)
                 {
@@ -181,30 +176,36 @@ namespace BrovanGUI.ViewModels
             get => Selected;
             set
             {
-                if (value == null && Profiles.Count != 0)
+                if (value == null && HasProfiles)
                     return;
 
-                bool Changed = Set(ref Selected, value);
-                if (value != null)
-                {
-                    Library.SelectedProfile = value.Id;
-                    Save();
-                }
-
-                if (Changed)
-                    Raise(nameof(HasSelection));
-                Raise(nameof(CanSendInput));
-                Raise(nameof(InputPlaceholder));
-
+                SelectProfile(value);
                 CurrentPageKind = PageKind.Profile;
-                Raise(nameof(CurrentPage));
             }
         }
 
+        private void SelectProfile(ProfileViewModel? Profile)
+        {
+            bool Changed = Set(ref Selected, Profile, nameof(SelectedProfile));
+            Library.SelectedProfile = Profile?.Id ?? string.Empty;
+            Save();
+            if (Changed)
+                Raise(nameof(HasSelection));
+            Raise(nameof(CanSendInput));
+            Raise(nameof(InputPlaceholder));
+        }
+
+        private IEnumerable<ProfileViewModel> ProfilesForSelectedBase()
+        {
+            string? Base = System.IO.Path.GetDirectoryName(BrovanExecutable);
+            return Profiles.Where(Profile => !Profile.IsInstalled ||
+                Base != null && BaseComparer.Equals(Profile.Model.InstalledBase, Base));
+        }
+
         public bool HasSelection => Selected != null;
-        public bool HasProfiles => Profiles.Count != 0;
+        public bool HasProfiles => ProfilesForSelectedBase().Any();
         public bool HasVisibleProfiles => VisibleProfiles.Count != 0;
-        public bool ShowFilter => Profiles.Count > FilterThreshold || Opened || Filter.Length != 0;
+        public bool ShowFilter => Opened || Filter.Length != 0 || ProfilesForSelectedBase().Skip(FilterThreshold).Any();
         public bool HasFilter => Filter.Length != 0;
         public string SortTip => Library.SortByRecent ? "Sort: last launched" : "Sort: name";
         public RelayCommand ClearFilterCommand { get; }
@@ -244,7 +245,7 @@ namespace BrovanGUI.ViewModels
         private void RefreshVisible()
         {
             List<ProfileViewModel> Matching = new List<ProfileViewModel>();
-            foreach (ProfileViewModel Profile in Profiles)
+            foreach (ProfileViewModel Profile in ProfilesForSelectedBase())
             {
                 if (Filter.Length == 0 || Profile.Name.Contains(Filter, StringComparison.OrdinalIgnoreCase))
                     Matching.Add(Profile);
@@ -259,6 +260,7 @@ namespace BrovanGUI.ViewModels
             foreach (ProfileViewModel Profile in Matching)
                 VisibleProfiles.Add(Profile);
 
+            Raise(nameof(HasProfiles));
             Raise(nameof(HasVisibleProfiles));
             Raise(nameof(EmptyLibraryText));
             Raise(nameof(ShowFilter));
@@ -406,6 +408,13 @@ namespace BrovanGUI.ViewModels
             Library.BrovanPath = Path;
             Save();
             BrovanExecutable = BrovanHost.Locate(Path);
+            var Available = ProfilesForSelectedBase().ToList();
+            if (Selected == null || !Available.Contains(Selected))
+            {
+                SelectProfile(Available.FirstOrDefault());
+                Raise(nameof(CurrentPage));
+            }
+            RefreshVisible();
             Setup.Refresh();
             RequestInstalledCatalog();
             SchemaLoad = LoadSchema();
@@ -436,6 +445,7 @@ namespace BrovanGUI.ViewModels
                     CatalogFingerprint = null;
                     CatalogChanged = 0;
                     CatalogQueried = 0;
+                    CatalogRequested = true;
                     InstalledMissing.Clear();
                 }
 
@@ -455,19 +465,22 @@ namespace BrovanGUI.ViewModels
 
                 CatalogRequested = false;
                 CatalogChanged = 0;
-                CatalogQueried = Now;
                 string Json = await BrovanHost.QueryAsync(Executable, "--list-installed", Base);
                 if (BrovanExecutable != Executable || !CatalogVisible)
+                {
+                    CatalogRequested = true;
                     return;
+                }
                 InstalledCatalog Catalog = JsonSerializer.Deserialize(Json, LibraryJsonContext.Default.InstalledCatalog)
                     ?? throw new JsonException("Brovan returned an empty installed-program catalog.");
                 ApplyInstalledCatalog(Base, Catalog);
                 CatalogIncomplete = !Catalog.Complete;
+                CatalogQueried = Environment.TickCount64;
             }
             catch (Exception Error)
             {
-                CatalogIncomplete = false;
-                Debug.WriteLine(Error);
+                CatalogRequested = true;
+                ReportProblem("Could not refresh the installed-program catalog. " + Error.Message);
             }
             finally
             {
@@ -477,21 +490,25 @@ namespace BrovanGUI.ViewModels
 
         private void ApplyInstalledCatalog(string Base, InstalledCatalog Catalog)
         {
-            HashSet<(string View, string Key)> Seen = new();
+            HashSet<string> Seen = new(StringComparer.Ordinal);
+            if (Catalog.Entries == null)
+                throw new JsonException("Brovan returned an installed-program catalog without entries.");
             foreach (InstalledEntry Entry in Catalog.Entries)
             {
-                if (string.IsNullOrEmpty(Entry.View) || string.IsNullOrEmpty(Entry.Key) || Entry.Targets == null ||
-                    !Seen.Add((Entry.View, Entry.Key.ToUpperInvariant())))
+                if (Entry == null || string.IsNullOrEmpty(Entry.Id) || string.IsNullOrEmpty(Entry.View) ||
+                    string.IsNullOrEmpty(Entry.Key) || Entry.Targets == null || !Seen.Add(Entry.Id))
                     throw new JsonException("Brovan returned an invalid installed-program identity or target list.");
             }
 
-            int Active = Profiles.Count(Profile => Profile.IsInstalled);
-            Dictionary<(string View, string Key), ProfileViewModel> Existing = new();
-            foreach (ProfileViewModel Profile in Profiles)
+            int Active = 0;
+            Dictionary<string, ProfileViewModel> Existing = new(StringComparer.Ordinal);
+            foreach (ProfileViewModel Profile in ProfilesForSelectedBase())
             {
-                if (Profile.IsInstalled && BaseComparer.Equals(Profile.Model.InstalledBase, Base) &&
-                    Profile.Model.InstalledView is string View && Profile.Model.InstalledKey is string Key)
-                    Existing.TryAdd((View, Key.ToUpperInvariant()), Profile);
+                if (!Profile.IsInstalled)
+                    continue;
+                Active++;
+                if (Profile.Model.InstalledId is string Id)
+                    Existing.TryAdd(Id, Profile);
             }
 
             bool Changed = false;
@@ -500,8 +517,7 @@ namespace BrovanGUI.ViewModels
             {
                 foreach (InstalledEntry Entry in Catalog.Entries)
                 {
-                    var Identity = (Entry.View, Entry.Key.ToUpperInvariant());
-                    if (Existing.Remove(Identity, out ProfileViewModel? Present))
+                    if (Existing.Remove(Entry.Id, out ProfileViewModel? Present))
                     {
                         InstalledMissing.Remove(Present);
                         Changed |= Present.ApplyInstalledEntry(Entry, Catalog.Complete);
@@ -513,12 +529,13 @@ namespace BrovanGUI.ViewModels
                     Active++;
 
                     int Index = Library.RemovedInstalled.FindIndex(Model => BaseComparer.Equals(Model.InstalledBase, Base) &&
-                        Model.InstalledView == Entry.View && string.Equals(Model.InstalledKey, Entry.Key, StringComparison.OrdinalIgnoreCase));
+                        Model.InstalledId == Entry.Id);
                     Profile Model = Index < 0 ? new Profile() : Library.RemovedInstalled[Index];
                     if (Index >= 0)
                         Library.RemovedInstalled.RemoveAt(Index);
                     Model.Source = ProfileSource.Installed;
                     Model.InstalledBase = Base;
+                    Model.InstalledId = Entry.Id;
                     Model.InstalledView = Entry.View;
                     Model.InstalledKey = Entry.Key;
                     ProfileViewModel Added = new(Model, this);
@@ -558,17 +575,10 @@ namespace BrovanGUI.ViewModels
             if (!Changed)
                 return;
             RefreshVisible();
-            if (Selected?.IsDiscarded == true || (Selected == null && Page == PageKind.Profile))
-            {
-                if (Profiles.Count != 0)
-                    SelectedProfile = Profiles[0];
-                else
-                {
-                    SelectedProfile = null;
-                    Library.SelectedProfile = string.Empty;
-                    Raise(nameof(ListSelection));
-                }
-            }
+            if (Page == PageKind.Profile && (Selected == null || Selected.IsDiscarded))
+                SelectedProfile = ProfilesForSelectedBase().FirstOrDefault();
+            else if (Selected?.IsDiscarded == true)
+                SelectProfile(ProfilesForSelectedBase().FirstOrDefault());
             Save();
         }
 
@@ -688,14 +698,16 @@ namespace BrovanGUI.ViewModels
                 return;
 
             Stop(Profile);
-            int Index = Profiles.IndexOf(Profile);
+            var Available = ProfilesForSelectedBase().ToList();
+            int Index = Available.IndexOf(Profile);
+            Available.RemoveAt(Index);
             Profiles.Remove(Profile);
             Library.Profiles.Remove(Profile.Model);
             Profile.Discard();
             SaveNow();
 
             Selected = null;
-            SelectedProfile = Profiles.Count == 0 ? null : Profiles[Math.Min(Index, Profiles.Count - 1)];
+            SelectedProfile = Available.Count == 0 ? null : Available[Math.Min(Index, Available.Count - 1)];
             Raise(nameof(HasSelection));
             Raise(nameof(ListSelection));
             Raise(nameof(CurrentPage));

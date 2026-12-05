@@ -107,10 +107,12 @@ public class MainActivity extends AppCompatActivity {
             requestInstalled();
         }
     };
-    private volatile boolean started;
+    private boolean started;
+    private volatile Object installedVisibilityGeneration;
     private boolean installedBusy;
     private boolean installedRequested;
     private boolean installedIncomplete;
+    private boolean installedRenderPending;
     private String installedFingerprint;
     private long installedChanged;
     private long installedQueried;
@@ -253,6 +255,7 @@ public class MainActivity extends AppCompatActivity {
         }
         wake.start();
         started = true;
+        updateInstalledVisibility();
         ContextCompat.registerReceiver(this, guestChanges, new IntentFilter(TaskbarView.ACTION_CHANGED),
                 ContextCompat.RECEIVER_NOT_EXPORTED);
         installedHandler.postDelayed(installedPoll, 2000);
@@ -261,6 +264,7 @@ public class MainActivity extends AppCompatActivity {
     @Override
     protected void onStop() {
         started = false;
+        updateInstalledVisibility();
         installedHandler.removeCallbacks(installedPoll);
         unregisterReceiver(guestChanges);
         super.onStop();
@@ -439,6 +443,7 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private void selectTab(int position) {
+        updateInstalledVisibility();
         MenuItem item = navigation.getMenu().getItem(position);
         if (!item.isChecked()) {
             item.setChecked(true);
@@ -1086,8 +1091,24 @@ public class MainActivity extends AppCompatActivity {
         return started && adapter != null && pages != null && currentScreen() == R.id.nav_library;
     }
 
+    private void updateInstalledVisibility() {
+        if (!libraryVisible()) {
+            installedVisibilityGeneration = null;
+        } else if (installedVisibilityGeneration == null) {
+            installedVisibilityGeneration = new Object();
+        }
+    }
+
     private void sampleInstalled() {
-        if (!libraryVisible() || installedBusy) {
+        updateInstalledVisibility();
+        Object generation = installedVisibilityGeneration;
+        if (generation == null) {
+            return;
+        }
+        if (installedRenderPending) {
+            renderLibrary();
+        }
+        if (installedBusy) {
             return;
         }
         installedBusy = true;
@@ -1100,12 +1121,12 @@ public class MainActivity extends AppCompatActivity {
                 Log.w("Brovan", "Could not sample the installed-program catalog.", failure);
             }
             String result = fingerprint;
-            runOnUiThread(() -> installedSampled(base, result));
+            runOnUiThread(() -> installedSampled(base, result, generation));
         });
     }
 
-    private void installedSampled(String base, String fingerprint) {
-        if (!libraryVisible()) {
+    private void installedSampled(String base, String fingerprint, Object generation) {
+        if (installedVisibilityGeneration != generation) {
             installedBusy = false;
             return;
         }
@@ -1129,9 +1150,10 @@ public class MainActivity extends AppCompatActivity {
             boolean complete = false;
             try {
                 String json = BrovanNative.listInstalled(base);
-                if (json != null && started) {
+                if (json != null && installedVisibilityGeneration == generation) {
                     JSONObject catalog = new JSONObject(json);
-                    changed = library.reconcileInstalled(catalog, SystemClock.elapsedRealtime());
+                    changed = library.reconcileInstalled(catalog, SystemClock.elapsedRealtime(),
+                            () -> installedVisibilityGeneration == generation);
                     complete = catalog.getBoolean("complete");
                 }
             } catch (JSONException | IOException | LinkageError | RuntimeException failure) {
@@ -1141,8 +1163,13 @@ public class MainActivity extends AppCompatActivity {
             boolean incomplete = !complete;
             runOnUiThread(() -> {
                 installedBusy = false;
-                installedIncomplete = incomplete;
-                if (update && !isDestroyed()) {
+                if (installedVisibilityGeneration == generation) {
+                    installedIncomplete = incomplete;
+                } else {
+                    installedRequested = true;
+                }
+                installedRenderPending |= update;
+                if (installedRenderPending && libraryVisible() && !isDestroyed()) {
                     renderLibrary();
                 }
             });
@@ -1167,6 +1194,7 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private void renderLibrary() {
+        installedRenderPending = false;
         try {
             Set<Integer> active = activeGuestPids();
             if (active != null) {

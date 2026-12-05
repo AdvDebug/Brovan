@@ -12,6 +12,7 @@ namespace Brovan.Core.Helpers
     {
         public string View { get; init; }
         public string Key { get; init; }
+        public string Id => InstalledProgramIdentity.Create(View, Key);
         public string DisplayName { get; init; }
         public string DisplayIcon { get; init; }
         public string InstallLocation { get; init; }
@@ -44,8 +45,9 @@ namespace Brovan.Core.Helpers
             ("%SystemDrive%", @"C:"), ("%SystemRoot%", @"C:\Windows"), ("%windir%", @"C:\Windows"),
             ("%ProgramFiles%", @"C:\Program Files"), ("%ProgramFiles(x86)%", @"C:\Program Files (x86)"),
             ("%ProgramW6432%", @"C:\Program Files"), ("%ProgramData%", @"C:\ProgramData"),
-            ("%USERPROFILE%", @"C:\Users\User"), ("%APPDATA%", @"C:\Users\User\AppData\Roaming"),
-            ("%LOCALAPPDATA%", @"C:\Users\User\AppData\Local")
+            ("%USERPROFILE%", WindowsGuestIdentity.ProfilePath),
+            ("%APPDATA%", WindowsGuestIdentity.ProfilePath + @"\AppData\Roaming"),
+            ("%LOCALAPPDATA%", WindowsGuestIdentity.ProfilePath + @"\AppData\Local")
         };
         private const StringComparison GuestComparison = StringComparison.OrdinalIgnoreCase;
 
@@ -61,14 +63,15 @@ namespace Brovan.Core.Helpers
             List<InstalledProgram> Entries = new();
             int RemainingProducts = MemoryBudget.InstalledProducts;
             int RemainingText = (RemainingProducts + MemoryBudget.StartMenuLinks) * 512;
+            int RemainingHiveChecks = MemoryBudget.InstalledHiveChecks;
             int RemainingLookups = 65536;
             string Registry = Path.Combine(BaseDirectory, "WinReg");
             string MachineHive = Path.Combine(Registry, InstalledProgramsFingerprint.HiveNames[0]);
             string UserHive = Path.Combine(Registry, InstalledProgramsFingerprint.HiveNames[1]);
-            bool Complete = !File.Exists(MachineHive) || RegistryManager.ReadBootHive(MachineHive,
-                Reader => ReadHive(Reader, true, Entries, ref RemainingProducts, ref RemainingText), ReportIssue);
-            Complete &= !File.Exists(UserHive) || RegistryManager.ReadBootHive(UserHive,
-                Reader => ReadHive(Reader, false, Entries, ref RemainingProducts, ref RemainingText), ReportIssue);
+            bool Complete = RegistryManager.ReadBootHive(MachineHive,
+                Reader => ReadHive(Reader, true, Entries, ref RemainingProducts, ref RemainingText, ref RemainingHiveChecks), ReportIssue);
+            Complete &= RegistryManager.ReadBootHive(UserHive,
+                Reader => ReadHive(Reader, false, Entries, ref RemainingProducts, ref RemainingText, ref RemainingHiveChecks), ReportIssue);
 
             string Root = Path.Combine(BaseDirectory, "VirtualFS");
             List<(InstalledProgram Product, string Directory)> Products = new(Entries.Count);
@@ -165,25 +168,27 @@ namespace Brovan.Core.Helpers
             return new InstalledProgramCatalog(Complete && LinksComplete, Entries);
         }
 
-        private static bool ReadHive(RegistryHiveReader Reader, bool Machine, List<InstalledProgram> Entries, ref int Remaining, ref int RemainingText)
+        private static bool ReadHive(RegistryHiveReader Reader, bool Machine, List<InstalledProgram> Entries,
+            ref int Remaining, ref int RemainingText, ref int RemainingHiveChecks)
         {
             if (!Reader.TryGetStrictRoot(out HiveKey Root))
                 return false;
             if (!Machine)
             {
                 return Reader.TryGetStrictSubKey(Root, "Software", out HiveKey Software) &&
-                    ReadView(Reader, Software, "HKCU", Entries, ref Remaining, ref RemainingText);
+                    ReadView(Reader, Software, "HKCU", Entries, ref Remaining, ref RemainingText, ref RemainingHiveChecks);
             }
 
-            bool Complete = ReadView(Reader, Root, "HKLM", Entries, ref Remaining, ref RemainingText);
+            bool Complete = ReadView(Reader, Root, "HKLM", Entries, ref Remaining, ref RemainingText, ref RemainingHiveChecks);
             bool HasValidRoot = Reader.TryGetStrictSubKey(Root, "Wow6432Node", out HiveKey Wow);
             Complete &= HasValidRoot;
             if (HasValidRoot && Wow != null)
-                Complete &= ReadView(Reader, Wow, "HKLM32", Entries, ref Remaining, ref RemainingText);
+                Complete &= ReadView(Reader, Wow, "HKLM32", Entries, ref Remaining, ref RemainingText, ref RemainingHiveChecks);
             return Complete;
         }
 
-        private static bool ReadView(RegistryHiveReader Reader, HiveKey Key, string View, List<InstalledProgram> Entries, ref int Remaining, ref int RemainingText)
+        private static bool ReadView(RegistryHiveReader Reader, HiveKey Key, string View, List<InstalledProgram> Entries,
+            ref int Remaining, ref int RemainingText, ref int RemainingHiveChecks)
         {
             foreach (string Part in UninstallPath)
             {
@@ -199,7 +204,10 @@ namespace Brovan.Core.Helpers
             foreach (KeyValuePair<string, HiveKey> Product in Products)
             {
                 Remaining--;
-                Complete &= Reader.TryReadStrictStrings(Product.Value, Fields, out string[] Values);
+                Complete &= Reader.TryReadStrictStrings(Product.Value, Fields, ref RemainingHiveChecks, out string[] Values);
+                if (string.IsNullOrWhiteSpace(Values[0]))
+                    continue;
+
                 int Text = Product.Key.Length;
                 foreach (string Value in Values)
                     Text += Value?.Length ?? 0;

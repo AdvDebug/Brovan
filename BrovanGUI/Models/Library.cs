@@ -1,13 +1,14 @@
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using Brovan.Core.Helpers;
 
 namespace BrovanGUI.Models
 {
     public enum ProfileSource { Manual, Installed }
 
     public sealed record InstalledCatalog(bool Complete, InstalledEntry[] Entries);
-    public sealed record InstalledEntry(string View, string Key, string? DisplayName, string? IconPath,
+    public sealed record InstalledEntry(string Id, string View, string Key, string? DisplayName, string? IconPath,
         string? UninstallExecutable, string? UninstallArguments, bool MsiUninstall, InstalledTarget[] Targets);
     public sealed record InstalledTarget(string Name, string Executable, string Arguments, string? WorkingDirectory, string? IconPath);
 
@@ -23,6 +24,7 @@ namespace BrovanGUI.Models
         public List<RunRecord> Runs { get; set; } = new();
         public ProfileSource Source { get; set; }
         public string? InstalledBase { get; set; }
+        public string? InstalledId { get; set; }
         public string? InstalledView { get; set; }
         public string? InstalledKey { get; set; }
         public string? InstalledIcon { get; set; }

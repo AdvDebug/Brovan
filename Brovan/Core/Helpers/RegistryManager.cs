@@ -1126,7 +1126,7 @@ namespace Brovan.Core.Helpers
             return true;
         }
 
-        internal bool TryReadStrictStrings(HiveKey Key, string[] Requested, out string[] Values)
+        internal bool TryReadStrictStrings(HiveKey Key, string[] Requested, ref int RemainingChecks, out string[] Values)
         {
             const int MaxValues = 1024;
             const int MaxStringBytes = 8192;
@@ -1141,6 +1141,10 @@ namespace Brovan.Core.Helpers
             bool Complete = true;
             for (int Index = 0; Index < Key.ValueCount; Index++)
             {
+                if (RemainingChecks == 0)
+                    return false;
+                RemainingChecks--;
+
                 if (!TryStrictCell(ReadI32(List + Index * 4), Header.Length, out int Abs, out int CellSize))
                 {
                     Complete = false;
@@ -1158,25 +1162,30 @@ namespace Brovan.Core.Helpers
                     continue;
                 }
 
+                int Field = Array.FindIndex(Requested, RequestedName => RequestedName.Equals(Name, StringComparison.OrdinalIgnoreCase));
+                if (Field < 0)
+                    continue;
+
                 int RawSize = BinaryPrimitives.ReadInt32LittleEndian(Header[4..]);
                 int Bytes = RawSize & int.MaxValue;
-                int Data = Abs + 8;
-                int DataRelative = BinaryPrimitives.ReadInt32LittleEndian(Header[8..]);
-                if (RawSize < 0 ? Bytes > 4 : Bytes != 0 && !TryStrictValueData(DataRelative, Bytes, out Data))
+                int Type = BinaryPrimitives.ReadInt32LittleEndian(Header[0xC..]);
+                if (Type is not (1 or 2) || Bytes > MaxStringBytes || (Bytes & 1) != 0 || RawSize < 0 && Bytes > 4)
                 {
                     Complete = false;
                     continue;
                 }
 
-                int Field = Array.FindIndex(Requested, RequestedName => RequestedName.Equals(Name, StringComparison.OrdinalIgnoreCase));
-                if (Field < 0)
-                    continue;
-
-                int Type = BinaryPrimitives.ReadInt32LittleEndian(Header[0xC..]);
-                if (Type is not (1 or 2) || Bytes > MaxStringBytes || (Bytes & 1) != 0)
+                int Data = Abs + 8;
+                if (RawSize >= 0 && Bytes != 0)
                 {
-                    Complete = false;
-                    continue;
+                    if (RemainingChecks == 0)
+                        return false;
+                    RemainingChecks--;
+                    if (!TryStrictCell(BinaryPrimitives.ReadInt32LittleEndian(Header[8..]), Bytes, out Data, out _))
+                    {
+                        Complete = false;
+                        continue;
+                    }
                 }
 
                 byte[] Text = new byte[Bytes];
@@ -1188,36 +1197,6 @@ namespace Brovan.Core.Helpers
             }
 
             return Complete;
-        }
-
-        private bool TryStrictValueData(int Relative, int Bytes, out int Data)
-        {
-            if (Bytes <= MaxDataSegment)
-                return TryStrictCell(Relative, Bytes, out Data, out _);
-
-            const int MaxSegments = 256;
-            if (Bytes > MaxDataSegment * MaxSegments || !TryStrictCell(Relative, 8, out Data, out _))
-            {
-                Data = 0;
-                return false;
-            }
-
-            Span<byte> Header = stackalloc byte[8];
-            ReadSpan(Data, Header);
-            int Count = BinaryPrimitives.ReadUInt16LittleEndian(Header[2..]);
-            if (Header[0] != 'd' || Header[1] != 'b' || Count != (Bytes + MaxDataSegment - 1) / MaxDataSegment ||
-                !TryStrictCell(BinaryPrimitives.ReadInt32LittleEndian(Header[4..]), Count * 4, out int List, out _))
-                return false;
-
-            for (int Index = 0; Index < Count; Index++)
-            {
-                int Segment = Math.Min(Bytes, MaxDataSegment);
-                if (!TryStrictCell(ReadI32(List + Index * 4), Segment, out _, out _))
-                    return false;
-                Bytes -= Segment;
-            }
-
-            return true;
         }
 
         private bool TryReadStrictName(int Abs, int Available, int Bytes, bool Compressed, out string Name)
@@ -2960,15 +2939,16 @@ namespace Brovan.Core.Helpers
             return OpenHive(HivePath, NtMountPoint, true, true, FileShare.ReadWrite);
         }
 
+        internal static bool NamedMutexIsCrossProcess => OperatingSystem.IsWindows() || RuntimeFeature.IsDynamicCodeSupported;
+
         internal static bool ReadBootHive(string HivePath, Func<RegistryHiveReader, bool> Read, Action<string> ReportIssue)
         {
-            string Mount = ResolveNtMountPoint(Path.GetFileName(HivePath));
-            if (Mount == null)
+            if (ResolveNtMountPoint(Path.GetFileName(HivePath)) == null)
                 return false;
 
             Mutex Lock = null;
             bool Held = false;
-            bool Complete = true;
+            bool Complete = NamedMutexIsCrossProcess;
             try
             {
                 try
@@ -2992,20 +2972,36 @@ namespace Brovan.Core.Helpers
                         return false;
                 }
 
-                using Hive Loaded = OpenHive(HivePath, Mount, false, false, FileShare.ReadWrite | FileShare.Delete);
-                if (Loaded == null || Loaded.Length < RegistryHiveReader.MainRootOffset + 4)
-                    return false;
+                FileStream Stream;
+                try
+                {
+                    Stream = new FileStream(HivePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete,
+                        4096, FileOptions.RandomAccess);
+                }
+                catch (Exception Error) when (Error is FileNotFoundException or DirectoryNotFoundException)
+                {
+                    return Complete;
+                }
 
-                RegistryHiveReader Reader = Loaded.Reader;
-                if (!Reader.TryReadSequence(out uint First, out uint Second))
-                    return false;
+                using (Stream)
+                {
+                    long Length = Stream.Length;
+                    if (Length < RegistryHiveReader.MainRootOffset + 4)
+                        return false;
 
-                bool ReadComplete = Read(Reader);
-                return ReadComplete && Complete && Loaded.Map != null && First == Second &&
-                    Reader.TryReadSequence(out uint AfterFirst, out uint AfterSecond) &&
-                    First == AfterFirst && Second == AfterSecond && Loaded.Stream.Length == Loaded.Length;
+                    RegistryHiveReader Reader = new(Stream.SafeFileHandle, Length);
+                    using RegistryHiveMap Map = RegistryHiveMap.TryCreate(Stream, Length, false);
+                    Reader.UseMap(Map);
+                    if (!Reader.TryReadSequence(out uint First, out uint Second))
+                        return false;
+
+                    bool ReadComplete = Read(Reader);
+                    return ReadComplete && Complete && Map != null && First == Second &&
+                        Reader.TryReadSequence(out uint AfterFirst, out uint AfterSecond) &&
+                        First == AfterFirst && Second == AfterSecond && Stream.Length == Length;
+                }
             }
-            catch (Exception Error) when (Error is IOException or InvalidDataException or UnauthorizedAccessException)
+            catch (Exception Error) when (Error is InvalidDataException || InstalledProgramsFingerprint.IsFileError(Error))
             {
                 ReportIssue($"[Issues] Cannot read registry hive {HivePath}: {Error.Message}");
                 return false;
@@ -3267,7 +3263,7 @@ namespace Brovan.Core.Helpers
         {
             ulong Hash = 14695981039346656037UL;
 
-            foreach (char Character in HivePath.ToLowerInvariant())
+            foreach (char Character in Path.GetFullPath(HivePath).ToLowerInvariant())
             {
                 Hash ^= Character;
                 Hash *= 1099511628211UL;

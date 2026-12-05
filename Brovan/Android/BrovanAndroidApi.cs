@@ -511,7 +511,7 @@ namespace Brovan.Android
                 string BaseDirectory = Canonicalize(new string(Directory, 0, Length));
                 string Json = Catalog ? InstalledPrograms.CatalogJson(BaseDirectory, Message => AndroidLog.Write(AndroidNative.LogError, Message))
                     : InstalledPrograms.FingerprintJson(BaseDirectory);
-                return Marshal.StringToCoTaskMemUTF8(Json);
+                return Marshal.StringToCoTaskMemUni(Json);
             }
             catch (Exception Error)
             {

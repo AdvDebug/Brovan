@@ -4,6 +4,19 @@ using System.IO.MemoryMappedFiles;
 
 namespace Brovan.Core.Helpers
 {
+    internal static class InstalledProgramIdentity
+    {
+        internal static string Create(string View, string Key) =>
+            string.Create(View.Length + 1 + Key.Length, (View, Key), static (Id, Parts) =>
+            {
+                for (int Index = 0; Index < Parts.View.Length; Index++)
+                    Id[Index] = char.ToUpperInvariant(Parts.View[Index]);
+                Id[Parts.View.Length] = '\0';
+                for (int Index = 0; Index < Parts.Key.Length; Index++)
+                    Id[Parts.View.Length + 1 + Index] = char.ToUpperInvariant(Parts.Key[Index]);
+            });
+    }
+
     public static class InstalledProgramsFingerprint
     {
         private const int MaxDepth = 16;
@@ -15,7 +28,8 @@ namespace Brovan.Core.Helpers
         private static readonly string[][] StartMenus =
         {
             new[] { "VirtualFS", "C", "ProgramData", "Microsoft", "Windows", "Start Menu", "Programs" },
-            new[] { "VirtualFS", "C", "Users", "User", "AppData", "Roaming", "Microsoft", "Windows", "Start Menu", "Programs" }
+            ["VirtualFS", WindowsGuestIdentity.ProfilePath[..1], .. WindowsGuestIdentity.ProfilePath[3..].Split('\\'),
+                "AppData", "Roaming", "Microsoft", "Windows", "Start Menu", "Programs"]
         };
 
         public static string Read(string BaseDirectory)

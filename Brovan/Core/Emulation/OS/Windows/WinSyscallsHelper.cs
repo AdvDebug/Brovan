@@ -2777,8 +2777,8 @@ namespace Brovan.Core.Emulation.OS.Windows
             return RunningUser == Holder || (Holder == WinToken.FullHalf && RunningUser == WinToken.LimitedHalf);
         }
         public string CurrentUserSid => NtQueryInformationToken.InteractiveUserSidText;
-        public const string CurrentUserName = "User";
-        public const string CurrentUserProfile = @"C:\Users\" + CurrentUserName;
+        public const string CurrentUserName = WindowsGuestIdentity.UserName;
+        public const string CurrentUserProfile = WindowsGuestIdentity.ProfilePath;
 
         public List<WinProcess> WinProcesses = new List<WinProcess>();
         internal WinProcess ShellProcess { get; private set; }
