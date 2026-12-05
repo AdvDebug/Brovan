@@ -2423,7 +2423,6 @@ namespace Brovan.EmulationMenu
                     Smp = Settings.Smp,
                     SmpWorkers = Settings.Cores,
                     GuestKernel = Settings.GuestKernel,
-                    StartSuspended = GuestProcessLauncher.StartedSuspended()
                 };
 
                 if (UseWindowsBlobGuest)

@@ -2415,11 +2415,6 @@ namespace Brovan.Core.Emulation.OS.Windows
             return SessionMembers;
         }
 
-        private static uint ReadGuestParentProcessId()
-        {
-            return uint.TryParse(Environment.GetEnvironmentVariable("BROVAN_PARENT_PID"), out uint Parent) ? Parent : 0;
-        }
-
         private uint AdoptHostProcessId()
         {
             uint HostId = (uint)Environment.ProcessId;
@@ -3550,7 +3545,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             NamedObjectRoots = new[] { GlobalNamedObjects, SessionNamedObjects, SessionLinks, AppContainerNamedObjects };
 
             // Before any handle of this process, so every inherited one keeps its value.
-            ulong[] InheritedStd = ProcessInheritance.Apply(Emulator, this, out byte[] InheritedIdentity);
+            ulong[] InheritedStd = ProcessInheritance.Apply(Emulator, this, out byte[] InheritedIdentity, out uint GuestParent);
             KuserSharedData = new KuserSharedDataManager(Emulator);
             PID = AdoptHostProcessId();
             WinToken OwnToken = TakeLaunchToken(InheritedIdentity);
@@ -3560,7 +3555,6 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             // A guest spawned by another guest has a real parent in the session, and a check for
             // "who started me" has to see the creator rather than an invented shell.
-            uint GuestParent = ReadGuestParentProcessId();
             if (GuestParent != 0)
                 PIDs.Add(GuestParent);
 

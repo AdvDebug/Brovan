@@ -132,7 +132,8 @@ namespace Brovan.Core.Emulation.OS.Windows
         // NT duplicates requested standard handles whether they are inheritable or not (PspCopyAndFixupParameters).
         /// <param name="Holds">Receives a held handle for every object in the record, which keeps it alive until the child applied it.</param>
         internal static byte[] Build(BinaryEmulator Instance, ulong ProcessParameters, byte[] Environment, bool InheritHandles, List<ulong> HandleList,
-            uint StdHandleState, uint StdHandleSubsystem, uint ImageSubsystem, byte[] Identity, uint HardErrorMode, List<HeldHandle> Holds)
+            uint StdHandleState, uint StdHandleSubsystem, uint ImageSubsystem, byte[] Identity, uint HardErrorMode, bool StartSuspended, uint ParentProcessId,
+            List<HeldHandle> Holds)
         {
             HandleManager Handles = Instance.WinHelper.HandleManager;
             Dictionary<ulong, HandleEntry> Chosen = new Dictionary<ulong, HandleEntry>();
@@ -181,7 +182,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             using MemoryStream Buffer = new MemoryStream();
             using BinaryWriter Writer = new BinaryWriter(Buffer, Encoding.UTF8);
-            WriteRecordHeader(Writer, Std, Environment, Identity, HardErrorMode);
+            WriteRecordHeader(Writer, Std, Environment, Identity, HardErrorMode, StartSuspended, ParentProcessId);
 
             long CountPosition = Buffer.Position;
             Writer.Write(0);
@@ -201,16 +202,17 @@ namespace Brovan.Core.Emulation.OS.Windows
             return Buffer.ToArray();
         }
 
-        internal static byte[] BuildWithoutHandles(byte[] Identity)
+        internal static byte[] BuildWithoutHandles(byte[] Identity, bool StartSuspended, uint ParentProcessId)
         {
             using MemoryStream Buffer = new MemoryStream();
             using BinaryWriter Writer = new BinaryWriter(Buffer, Encoding.UTF8);
-            WriteRecordHeader(Writer, new ulong[3], null, Identity, WinSysHelper.InitialHardErrorMode);
+            WriteRecordHeader(Writer, new ulong[3], null, Identity, WinSysHelper.InitialHardErrorMode, StartSuspended, ParentProcessId);
             Writer.Write(0);
             return Buffer.ToArray();
         }
 
-        private static void WriteRecordHeader(BinaryWriter Writer, ulong[] Std, byte[] Environment, byte[] Identity, uint HardErrorMode)
+        private static void WriteRecordHeader(BinaryWriter Writer, ulong[] Std, byte[] Environment, byte[] Identity, uint HardErrorMode, bool StartSuspended,
+            uint ParentProcessId)
         {
             Writer.Write(Magic);
             Writer.Write(Version);
@@ -224,6 +226,8 @@ namespace Brovan.Core.Emulation.OS.Windows
             Writer.Write(Identity.Length);
             Writer.Write(Identity);
             Writer.Write(HardErrorMode);
+            Writer.Write(StartSuspended);
+            Writer.Write(ParentProcessId);
             WriteMounts(Writer);
         }
 
@@ -277,9 +281,10 @@ namespace Brovan.Core.Emulation.OS.Windows
         internal static bool IsLaunched => GuestSession.SpawnToken != 0;
 
         // Returns the standard handles that arrived, zero for each one this process makes itself.
-        internal static ulong[] Apply(BinaryEmulator Emulator, WinSysHelper Helper, out byte[] Identity)
+        internal static ulong[] Apply(BinaryEmulator Emulator, WinSysHelper Helper, out byte[] Identity, out uint ParentProcessId)
         {
             Identity = null;
+            ParentProcessId = 0;
             ulong[] Arrived = new ulong[3];
             if (!IsLaunched)
                 return Arrived;
@@ -351,6 +356,8 @@ namespace Brovan.Core.Emulation.OS.Windows
 
                 Identity = Form;
                 Helper.DefaultHardErrorMode = Reader.ReadUInt32();
+                Emulator.Settings.StartSuspended = Reader.ReadBoolean();
+                ParentProcessId = Reader.ReadUInt32();
 
                 if (!ApplyMounts(Reader))
                 {
@@ -390,8 +397,6 @@ namespace Brovan.Core.Emulation.OS.Windows
         internal static GuestHostLauncher HostLauncher;
 
         private const string SpawnDepthVariable = "BROVAN_GUEST_SPAWN_DEPTH";
-        private const string ParentProcessVariable = "BROVAN_PARENT_PID";
-        private const string StartSuspendedVariable = "BROVAN_START_SUSPENDED";
         private const string SessionVariable = "BROVAN_SESSION_ID";
         private const string SpawnTokenVariable = "BROVAN_SPAWN_TOKEN";
 
@@ -826,14 +831,6 @@ namespace Brovan.Core.Emulation.OS.Windows
             StartInfo.Environment[SpawnDepthVariable] = (Depth + 1).ToString();
             StartInfo.Environment[SessionVariable] = GuestSession.SessionId;
             StartInfo.Environment[SpawnTokenVariable] = SpawnToken.ToString();
-            StartInfo.Environment[ParentProcessVariable] = Request.ParentProcessId.ToString();
-
-            // The child inherits this emulator's environment, so a suspended process must clear the request
-            // again or every process it goes on to spawn starts held as well.
-            if (Request.StartSuspended)
-                StartInfo.Environment[StartSuspendedVariable] = "1";
-            else
-                StartInfo.Environment.Remove(StartSuspendedVariable);
 
             try
             {
@@ -996,14 +993,6 @@ namespace Brovan.Core.Emulation.OS.Windows
         private static int GetSpawnDepth()
         {
             return int.TryParse(Environment.GetEnvironmentVariable(SpawnDepthVariable), out int Depth) && Depth > 0 ? Depth : 0;
-        }
-
-        /// <summary>
-        /// Whether the creator asked for this process to hold its threads until it is resumed.
-        /// </summary>
-        internal static bool StartedSuspended()
-        {
-            return Environment.GetEnvironmentVariable(StartSuspendedVariable) == "1";
         }
 
         private static bool TryReserveLaunchSlot(out NTSTATUS Status)
