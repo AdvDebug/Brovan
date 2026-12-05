@@ -43,7 +43,8 @@ namespace Brovan.Core.Emulation.OS.Windows
             ParkedIoRequest Request = State.IoRequest;
             if (Thread.WaitActive && State.WaitKind == WindowsWaitKind.IoRequest)
             {
-                if (Request.Completed)
+                // NT: a wait with no file object, such as an ALPC request, is not an IRP, so it is not found.
+                if (Request.Completed || Request.File == null)
                     return false;
 
                 int ThreadId = (int)Thread.ThreadId;
