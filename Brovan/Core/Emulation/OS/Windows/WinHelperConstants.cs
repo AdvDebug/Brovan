@@ -88,6 +88,11 @@ namespace Brovan.Core.Emulation.OS.Windows
             Finish(Result);
             Instance.WakeSignal.Bump();
         }
+
+        // The deadline ended the request. Runs in the wake scan, under the scheduler lock, so it only notes work.
+        internal virtual void Expired()
+        {
+        }
     }
 
     public enum ConsoleObjectKind : byte

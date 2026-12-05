@@ -217,6 +217,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 BufferLengthPtr = BufferLengthPtr,
                 AttributesPtr = ReceiveAttributesPtr,
                 Narrow = Narrow,
+                Answer = Reply.Deferred,
             };
 
             Reply.Deferred.Wait = Wait;

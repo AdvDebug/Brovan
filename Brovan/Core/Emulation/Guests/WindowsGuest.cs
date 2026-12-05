@@ -415,6 +415,9 @@ namespace Brovan.Core.Emulation.Guests
             if (RemoteCalls.HasPending)
                 RemoteCalls.Service(Instance);
 
+            if (AlpcMessaging.HasExpiredAnswers)
+                AlpcMessaging.AbandonExpiredAnswers(Instance);
+
             if (WinHelper.PipeRequests.Count != 0)
                 WinHelper.PipeRequests.Poll(Instance);
 
@@ -430,7 +433,7 @@ namespace Brovan.Core.Emulation.Guests
         }
 
         public bool HostWorkDue(BinaryEmulator Instance)
-            => WinHelper == null || SessionPump.IsDue || RemoteCalls.HasPending || WinHelper.PipeRequests.Count != 0
+            => WinHelper == null || SessionPump.IsDue || RemoteCalls.HasPending || AlpcMessaging.HasExpiredAnswers || WinHelper.PipeRequests.Count != 0
                 || WinHelper.AfdRequests.IsDue(Instance.EmulatedTickCount64) || WinHelper.AfdConnects.HasFinished || WinHelper.DxgkProcess.NeedsService
                 || WinHelper.Composition.NeedsService || Instance.IsWindowsTimerDue
                 || OS.SharedHelpers.HostEventQueue.HasPending;

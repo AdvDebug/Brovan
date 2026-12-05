@@ -184,7 +184,15 @@ namespace Brovan.Core.Emulation.OS.Windows
         // The waiting call uses the x86 message header.
         internal bool Narrow;
 
+        internal DeferredAnswer Answer;
+
         internal override WinFile File => null;
+
+        internal override void Expired()
+        {
+            if (Answer != null)
+                AlpcMessaging.NoteExpiredAnswer();
+        }
 
         internal override string WaitLabel => Kind switch
         {
@@ -297,6 +305,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         private static uint NextCallbackId;
 
         private static readonly List<DeferredAnswer> DeferredAnswers = new List<DeferredAnswer>();
+        private static int ExpiredAnswers;
 
         internal static bool HasDeferredAnswers => DeferredAnswers.Count != 0;
 
@@ -1346,6 +1355,23 @@ namespace Brovan.Core.Emulation.OS.Windows
                 Answer.Wait.Complete(Instance, NTSTATUS.STATUS_PORT_DISCONNECTED);
 
             Answer.Abandoned?.Invoke();
+        }
+
+        internal static bool HasExpiredAnswers => Volatile.Read(ref ExpiredAnswers) != 0;
+
+        internal static void NoteExpiredAnswer() => Volatile.Write(ref ExpiredAnswers, 1);
+
+        // NT cancels the message of a synchronous send whose wait timed out, so the server's answer goes nowhere.
+        internal static void AbandonExpiredAnswers(BinaryEmulator Instance)
+        {
+            if (Interlocked.Exchange(ref ExpiredAnswers, 0) == 0)
+                return;
+
+            for (int Index = DeferredAnswers.Count - 1; Index >= 0; Index--)
+            {
+                if (Index < DeferredAnswers.Count && DeferredAnswers[Index] is { Waits: true, Wait.Completed: true } Answer)
+                    AbandonDeferredAnswer(Instance, Answer, WakeSender: false);
+            }
         }
 
         internal static void EndThreadAnswers(BinaryEmulator Instance, uint ThreadId)

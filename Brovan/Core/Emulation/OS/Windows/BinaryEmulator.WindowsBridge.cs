@@ -1132,6 +1132,7 @@ namespace Brovan.Core.Emulation
                             return false;
 
                         State.IoRequest.Finish(NTSTATUS.STATUS_TIMEOUT);
+                        State.IoRequest.Expired();
                     }
 
                     Thread.WaitSatisfiedIndex = 0;
