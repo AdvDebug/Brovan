@@ -121,7 +121,7 @@ namespace Brovan.Core.Helpers
 
     public class Hive : IDisposable
     {
-        private const int LockTimeoutMilliseconds = 5000;
+        internal const int LockTimeoutMilliseconds = 5000;
 
         internal string NtMountPoint;
         internal RegistryHiveReader Reader;
@@ -470,6 +470,7 @@ namespace Brovan.Core.Helpers
 
         private const int NameCompressedFlag = 0x0020;
         private const int ValueNameCompressedFlag = 0x0001;
+        private static readonly Encoding StrictUnicode = new UnicodeEncoding(false, false, true);
 
         private readonly SafeFileHandle Handle;
         private RegistryHiveMap Map;
@@ -1033,6 +1034,233 @@ namespace Brovan.Core.Helpers
                 return false;
 
             Data = ReadValueData(Raw);
+            return true;
+        }
+
+        internal bool TryGetStrictRoot(out HiveKey Key) => TryReadStrictKey(ReadI32(0x24), out Key, out _);
+
+        internal bool TryGetStrictSubKey(HiveKey Parent, string Name, out HiveKey Key)
+        {
+            bool Complete = TryGetStrictSubKeys(Parent, 16384, out Dictionary<string, HiveKey> Keys);
+            Keys.TryGetValue(Name, out Key);
+            return Complete;
+        }
+
+        internal bool TryGetStrictSubKeys(HiveKey Key, int Limit, out Dictionary<string, HiveKey> Keys)
+        {
+            Keys = new Dictionary<string, HiveKey>(StringComparer.OrdinalIgnoreCase);
+            if (Key.SubKeyCount == 0 && Key.SubKeyBlockOffset is 0 or -1)
+                return true;
+
+            int Remaining = 32768;
+            bool Complete = ReadStrictSubKeys(Key.SubKeyBlockOffset, Keys, Limit, 0, ref Remaining);
+            return Complete && Keys.Count == Key.SubKeyCount;
+        }
+
+        private bool ReadStrictSubKeys(int Relative, Dictionary<string, HiveKey> Keys, int Limit, int Depth, ref int Remaining)
+        {
+            if (Depth > 4 || !TryStrictCell(Relative, 4, out int Abs, out int Size))
+                return false;
+
+            Span<byte> Header = stackalloc byte[4];
+            ReadSpan(Abs, Header);
+            ushort Kind = BinaryPrimitives.ReadUInt16LittleEndian(Header);
+            int Count = BinaryPrimitives.ReadUInt16LittleEndian(Header[2..]);
+            int Width = Kind switch
+            {
+                ListFast or ListHashed => 8,
+                ListPlain or ListIndex => 4,
+                _ => 0
+            };
+            if (Width == 0 || Count > (Size - 4) / Width)
+                return false;
+
+            bool Complete = true;
+            for (int Index = 0; Index < Count; Index++)
+            {
+                if (Remaining == 0)
+                    return false;
+                Remaining--;
+                int Child = ReadI32(Abs + 4 + Index * Width);
+                if (Kind == ListIndex)
+                    Complete &= ReadStrictSubKeys(Child, Keys, Limit, Depth + 1, ref Remaining);
+                else if (Keys.Count == Limit)
+                    return false;
+                else
+                    Complete &= TryReadStrictKey(Child, out HiveKey Key, out string Name) && Keys.TryAdd(Name, Key);
+            }
+
+            return Complete;
+        }
+
+        private bool TryReadStrictKey(int Relative, out HiveKey Key, out string Name)
+        {
+            Key = null;
+            Name = null;
+            if (!TryStrictCell(Relative, 0x4C, out int Abs, out int Size))
+                return false;
+
+            Span<byte> Header = stackalloc byte[0x4C];
+            ReadSpan(Abs, Header);
+            int NameBytes = BinaryPrimitives.ReadUInt16LittleEndian(Header[0x48..]);
+            bool Compressed = (BinaryPrimitives.ReadUInt16LittleEndian(Header[2..]) & NameCompressedFlag) != 0;
+            if (Header[0] != 'n' || Header[1] != 'k' || NameBytes == 0 ||
+                !TryReadStrictName(Abs + Header.Length, Size - Header.Length, NameBytes, Compressed, out Name) ||
+                Name.Contains('\\'))
+                return false;
+
+            int SubKeyCount = BinaryPrimitives.ReadInt32LittleEndian(Header[0x14..]);
+            int ValueCount = BinaryPrimitives.ReadInt32LittleEndian(Header[0x24..]);
+            if (SubKeyCount < 0 || ValueCount < 0)
+                return false;
+
+            Key = new HiveKey
+            {
+                KeyBlockAbs = Abs - 4,
+                SubKeyCount = SubKeyCount,
+                SubKeyBlockOffset = BinaryPrimitives.ReadInt32LittleEndian(Header[0x1C..]),
+                ValueCount = ValueCount,
+                ValueOffsets = BinaryPrimitives.ReadInt32LittleEndian(Header[0x28..]),
+                Generation = Generation
+            };
+            return true;
+        }
+
+        internal bool TryReadStrictStrings(HiveKey Key, string[] Requested, out string[] Values)
+        {
+            const int MaxValues = 1024;
+            const int MaxStringBytes = 8192;
+            Values = new string[Requested.Length];
+            if (Key.ValueCount == 0)
+                return Key.ValueOffsets is 0 or -1;
+            if (Key.ValueCount > MaxValues || !TryStrictCell(Key.ValueOffsets, Key.ValueCount * 4, out int List, out _))
+                return false;
+
+            Span<byte> Header = stackalloc byte[0x14];
+            HashSet<string> Seen = new(StringComparer.OrdinalIgnoreCase);
+            bool Complete = true;
+            for (int Index = 0; Index < Key.ValueCount; Index++)
+            {
+                if (!TryStrictCell(ReadI32(List + Index * 4), Header.Length, out int Abs, out int CellSize))
+                {
+                    Complete = false;
+                    continue;
+                }
+
+                ReadSpan(Abs, Header);
+                int NameBytes = BinaryPrimitives.ReadUInt16LittleEndian(Header[2..]);
+                bool Compressed = (BinaryPrimitives.ReadUInt16LittleEndian(Header[0x10..]) & ValueNameCompressedFlag) != 0;
+                if (Header[0] != 'v' || Header[1] != 'k' ||
+                    !TryReadStrictName(Abs + Header.Length, CellSize - Header.Length, NameBytes, Compressed, out string Name) ||
+                    !Seen.Add(Name))
+                {
+                    Complete = false;
+                    continue;
+                }
+
+                int RawSize = BinaryPrimitives.ReadInt32LittleEndian(Header[4..]);
+                int Bytes = RawSize & int.MaxValue;
+                int Data = Abs + 8;
+                int DataRelative = BinaryPrimitives.ReadInt32LittleEndian(Header[8..]);
+                if (RawSize < 0 ? Bytes > 4 : Bytes != 0 && !TryStrictValueData(DataRelative, Bytes, out Data))
+                {
+                    Complete = false;
+                    continue;
+                }
+
+                int Field = Array.FindIndex(Requested, RequestedName => RequestedName.Equals(Name, StringComparison.OrdinalIgnoreCase));
+                if (Field < 0)
+                    continue;
+
+                int Type = BinaryPrimitives.ReadInt32LittleEndian(Header[0xC..]);
+                if (Type is not (1 or 2) || Bytes > MaxStringBytes || (Bytes & 1) != 0)
+                {
+                    Complete = false;
+                    continue;
+                }
+
+                byte[] Text = new byte[Bytes];
+                ReadSpan(Data, Text);
+                if (TryDecodeStrictString(Text, false, out string Value, TrimTerminator: true))
+                    Values[Field] = Value;
+                else
+                    Complete = false;
+            }
+
+            return Complete;
+        }
+
+        private bool TryStrictValueData(int Relative, int Bytes, out int Data)
+        {
+            if (Bytes <= MaxDataSegment)
+                return TryStrictCell(Relative, Bytes, out Data, out _);
+
+            const int MaxSegments = 256;
+            if (Bytes > MaxDataSegment * MaxSegments || !TryStrictCell(Relative, 8, out Data, out _))
+            {
+                Data = 0;
+                return false;
+            }
+
+            Span<byte> Header = stackalloc byte[8];
+            ReadSpan(Data, Header);
+            int Count = BinaryPrimitives.ReadUInt16LittleEndian(Header[2..]);
+            if (Header[0] != 'd' || Header[1] != 'b' || Count != (Bytes + MaxDataSegment - 1) / MaxDataSegment ||
+                !TryStrictCell(BinaryPrimitives.ReadInt32LittleEndian(Header[4..]), Count * 4, out int List, out _))
+                return false;
+
+            for (int Index = 0; Index < Count; Index++)
+            {
+                int Segment = Math.Min(Bytes, MaxDataSegment);
+                if (!TryStrictCell(ReadI32(List + Index * 4), Segment, out _, out _))
+                    return false;
+                Bytes -= Segment;
+            }
+
+            return true;
+        }
+
+        private bool TryReadStrictName(int Abs, int Available, int Bytes, bool Compressed, out string Name)
+        {
+            Name = null;
+            if (Bytes > 1024 || Bytes > Available || (!Compressed && (Bytes & 1) != 0))
+                return false;
+
+            Span<byte> Text = stackalloc byte[Bytes];
+            ReadSpan(Abs, Text);
+            return TryDecodeStrictString(Text, Compressed, out Name, TrimTerminator: false);
+        }
+
+        private static bool TryDecodeStrictString(ReadOnlySpan<byte> Text, bool Compressed, out string Value, bool TrimTerminator)
+        {
+            try
+            {
+                Value = (Compressed ? Encoding.Latin1 : StrictUnicode).GetString(Text);
+                if (TrimTerminator)
+                    Value = Value.TrimEnd('\0');
+                return !Value.Contains('\0');
+            }
+            catch (DecoderFallbackException)
+            {
+                Value = null;
+                return false;
+            }
+        }
+
+        private bool TryStrictCell(int Relative, int Minimum, out int Data, out int DataSize)
+        {
+            Data = 0;
+            DataSize = 0;
+            long Abs = (long)MainRootOffset + Relative;
+            if (Relative < 0x20 || (Relative & 7) != 0 || Abs > Math.Min(Length, int.MaxValue) - 4)
+                return false;
+
+            long Size = -(long)ReadI32((int)Abs);
+            if (Size < Minimum + 4L || (Size & 7) != 0 || Size > Math.Min(Length, int.MaxValue) - Abs)
+                return false;
+
+            Data = (int)Abs + 4;
+            DataSize = (int)Size - 4;
             return true;
         }
 
@@ -2732,6 +2960,70 @@ namespace Brovan.Core.Helpers
             return OpenHive(HivePath, NtMountPoint, true, true, FileShare.ReadWrite);
         }
 
+        internal static bool ReadBootHive(string HivePath, Func<RegistryHiveReader, bool> Read, Action<string> ReportIssue)
+        {
+            string Mount = ResolveNtMountPoint(Path.GetFileName(HivePath));
+            if (Mount == null)
+                return false;
+
+            Mutex Lock = null;
+            bool Held = false;
+            bool Complete = true;
+            try
+            {
+                try
+                {
+                    Lock = new Mutex(false, HiveLockName(HivePath));
+                    Held = Lock.WaitOne(Hive.LockTimeoutMilliseconds);
+                    if (!Held)
+                        return false;
+                }
+                catch (AbandonedMutexException)
+                {
+                    Held = true;
+                    Complete = false;
+                }
+                catch (Exception Error) when (Error is NotSupportedException or IOException or UnauthorizedAccessException
+                    or WaitHandleCannotBeOpenedException)
+                {
+                    Complete = false;
+                    ReportIssue($"[Issues] Cannot lock registry hive {HivePath}: {Error.Message}");
+                    if (Lock != null)
+                        return false;
+                }
+
+                using Hive Loaded = OpenHive(HivePath, Mount, false, false, FileShare.ReadWrite | FileShare.Delete);
+                if (Loaded == null || Loaded.Length < RegistryHiveReader.MainRootOffset + 4)
+                    return false;
+
+                RegistryHiveReader Reader = Loaded.Reader;
+                if (!Reader.TryReadSequence(out uint First, out uint Second))
+                    return false;
+
+                bool ReadComplete = Read(Reader);
+                return ReadComplete && Complete && Loaded.Map != null && First == Second &&
+                    Reader.TryReadSequence(out uint AfterFirst, out uint AfterSecond) &&
+                    First == AfterFirst && Second == AfterSecond && Loaded.Stream.Length == Loaded.Length;
+            }
+            catch (Exception Error) when (Error is IOException or InvalidDataException or UnauthorizedAccessException)
+            {
+                ReportIssue($"[Issues] Cannot read registry hive {HivePath}: {Error.Message}");
+                return false;
+            }
+            finally
+            {
+                try
+                {
+                    if (Held)
+                        Lock.ReleaseMutex();
+                }
+                finally
+                {
+                    Lock?.Dispose();
+                }
+            }
+        }
+
         internal static Hive OpenOffline(string HivePath)
         {
             if (!File.Exists(HivePath))
@@ -3080,7 +3372,7 @@ namespace Brovan.Core.Helpers
             return true;
         }
 
-        private string ResolveNtMountPoint(string HiveFileName)
+        private static string ResolveNtMountPoint(string HiveFileName)
         {
             string Name = Path.GetFileName(HiveFileName);
 

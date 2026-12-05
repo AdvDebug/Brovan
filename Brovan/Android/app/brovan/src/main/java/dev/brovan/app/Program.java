@@ -23,6 +23,8 @@ public final class Program {
         this.name = stored.equals(directory.getName()) ? Library.readableFolderName(stored) : stored;
     }
 
+    public boolean installed() { return "Installed".equals(values.getProperty(Library.KEY_SOURCE)); }
+    boolean hasLaunchTarget() { return !values.containsKey(Library.KEY_NO_TARGET) && !values.containsKey(Library.KEY_REMOVED); }
     public String id() { return id; }
     public File directory() { return directory; }
     public File executable() { return new File(directory, executableName()); }

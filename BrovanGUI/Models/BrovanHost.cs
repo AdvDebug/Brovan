@@ -320,6 +320,48 @@ namespace BrovanGUI.Models
             return Arguments;
         }
 
+        internal static async Task<string> QueryAsync(string Executable, string Option, params string[] Arguments)
+        {
+            ProcessStartInfo Info = new(Executable)
+            {
+                UseShellExecute = false,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                RedirectStandardInput = true,
+                CreateNoWindow = true,
+                WorkingDirectory = Path.GetDirectoryName(Executable),
+                StandardOutputEncoding = Encoding.UTF8,
+            };
+            Info.ArgumentList.Add(Option);
+            foreach (string Argument in Arguments)
+                Info.ArgumentList.Add(Argument);
+
+            using Process Child = Process.Start(Info) ?? throw new InvalidOperationException("Brovan did not start.");
+            Child.StandardInput.Close();
+
+            using CancellationTokenSource Deadline = new(TimeSpan.FromSeconds(20));
+            Task<string> Output = Child.StandardOutput.ReadToEndAsync(Deadline.Token);
+            Task<string> Errors = Child.StandardError.ReadToEndAsync(Deadline.Token);
+            try
+            {
+                await Task.WhenAll(Child.WaitForExitAsync(Deadline.Token), Output, Errors);
+            }
+            catch (OperationCanceledException)
+            {
+                try { Child.Kill(true); }
+                catch (Exception Error) when (Error is InvalidOperationException or System.ComponentModel.Win32Exception)
+                {
+                    Debug.WriteLine(Error.Message);
+                }
+                throw new InvalidOperationException("Brovan did not answer " + Option + " within 20 seconds. Update Brovan.");
+            }
+
+            if (Child.ExitCode != 0)
+                throw new InvalidOperationException("This Brovan build does not answer " + Option + ". Update Brovan.");
+
+            return (await Output).TrimStart('\uFEFF', ' ', '\t', '\r', '\n');
+        }
+
         // OnOutput gets the bytes as they arrive, partial lines included.
         public static Process Start(string Executable, IReadOnlyList<string> Arguments, Action<string> OnOutput, Action<int> OnExit)
         {

@@ -154,6 +154,9 @@ public class PlayerActivity extends AppCompatActivity
     static Intent intentFor(Context context, Program program, Settings settings) throws IOException {
         Library library = new Library(context);
         Program current = library.find(program.id());
+        if (current.installed() && (!current.hasLaunchTarget() || !current.executable().isFile())) {
+            throw new IOException("The installed program has no available launch shortcut.");
+        }
         ProgramSettings own = new ProgramSettings(library, current, settings);
         return new Intent(context, PlayerActivity.class)
                 .putExtra(ProgramSettings.EXTRA_PROFILE_ID, current.id())

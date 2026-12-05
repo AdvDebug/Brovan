@@ -5,6 +5,9 @@ import android.animation.AnimatorListenerAdapter;
 import android.animation.TimeInterpolator;
 import android.animation.ValueAnimator;
 import android.content.ActivityNotFoundException;
+import android.content.BroadcastReceiver;
+import android.content.Context;
+import android.content.IntentFilter;
 import android.app.ActivityManager;
 import android.content.ClipData;
 import android.content.ClipboardManager;
@@ -14,6 +17,10 @@ import android.content.res.ColorStateList;
 import android.content.res.Configuration;
 import android.net.Uri;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.os.SystemClock;
+import android.util.Log;
 import android.text.Editable;
 import android.text.SpannableString;
 import android.text.TextWatcher;
@@ -60,6 +67,9 @@ import com.google.android.material.progressindicator.CircularProgressIndicator;
 import com.google.android.material.progressindicator.LinearProgressIndicator;
 import com.google.android.material.snackbar.Snackbar;
 
+import org.json.JSONException;
+import org.json.JSONObject;
+
 import java.io.File;
 import java.io.IOException;
 import java.util.HashSet;
@@ -88,6 +98,22 @@ public class MainActivity extends AppCompatActivity {
     private static final int REQUEST_ISO = 3;
 
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
+    private final Handler installedHandler = new Handler(Looper.getMainLooper());
+    private final Runnable installedPoll = this::pollInstalled;
+    private Set<Integer> visibleGuestPids = Collections.emptySet();
+    private final BroadcastReceiver guestChanges = new BroadcastReceiver() {
+        @Override
+        public void onReceive(Context context, Intent intent) {
+            requestInstalled();
+        }
+    };
+    private volatile boolean started;
+    private boolean installedBusy;
+    private boolean installedRequested;
+    private boolean installedIncomplete;
+    private String installedFingerprint;
+    private long installedChanged;
+    private long installedQueried;
 
     private Library library;
     private Settings settings;
@@ -226,10 +252,17 @@ public class MainActivity extends AppCompatActivity {
             wake = new GuestSpawner.Wake(this);
         }
         wake.start();
+        started = true;
+        ContextCompat.registerReceiver(this, guestChanges, new IntentFilter(TaskbarView.ACTION_CHANGED),
+                ContextCompat.RECEIVER_NOT_EXPORTED);
+        installedHandler.postDelayed(installedPoll, 2000);
     }
 
     @Override
     protected void onStop() {
+        started = false;
+        installedHandler.removeCallbacks(installedPoll);
+        unregisterReceiver(guestChanges);
         super.onStop();
         wake.stop();
     }
@@ -413,6 +446,9 @@ public class MainActivity extends AppCompatActivity {
         showTitle();
 
         int tab = item.getItemId();
+        if (tab == R.id.nav_library) {
+            requestInstalled();
+        }
         if (tab == R.id.nav_files) {
             files.refresh();
         } else if (tab == R.id.nav_settings) {
@@ -1025,16 +1061,115 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private void refresh() {
-        try {
-            ActivityManager manager = getSystemService(ActivityManager.class);
-            List<ActivityManager.RunningAppProcessInfo> running = manager == null ? null : manager.getRunningAppProcesses();
-            if (running != null) {
-                Set<Integer> active = new HashSet<>();
-                for (ActivityManager.RunningAppProcessInfo process : running) {
-                    if ((getPackageName() + ":guest").equals(process.processName)) {
-                        active.add(process.pid);
-                    }
+        renderLibrary();
+        requestInstalled();
+    }
+
+    private void requestInstalled() {
+        installedRequested = true;
+        sampleInstalled();
+    }
+
+    private void pollInstalled() {
+        if (libraryVisible()) {
+            Set<Integer> active = activeGuestPids();
+            if (active != null) {
+                installedRequested |= !active.containsAll(visibleGuestPids);
+                visibleGuestPids = active;
+            }
+            sampleInstalled();
+        }
+        installedHandler.postDelayed(installedPoll, 2000);
+    }
+
+    private boolean libraryVisible() {
+        return started && adapter != null && pages != null && currentScreen() == R.id.nav_library;
+    }
+
+    private void sampleInstalled() {
+        if (!libraryVisible() || installedBusy) {
+            return;
+        }
+        installedBusy = true;
+        String base = getFilesDir().getAbsolutePath();
+        worker.execute(() -> {
+            String fingerprint = null;
+            try {
+                fingerprint = BrovanNative.installedFingerprint(base);
+            } catch (LinkageError | RuntimeException failure) {
+                Log.w("Brovan", "Could not sample the installed-program catalog.", failure);
+            }
+            String result = fingerprint;
+            runOnUiThread(() -> installedSampled(base, result));
+        });
+    }
+
+    private void installedSampled(String base, String fingerprint) {
+        if (!libraryVisible()) {
+            installedBusy = false;
+            return;
+        }
+
+        long now = SystemClock.elapsedRealtime();
+        if (installedFingerprint != null && !installedFingerprint.equals(fingerprint)) {
+            installedChanged = now;
+        }
+        installedFingerprint = fingerprint;
+        if (!installedRequested && !installedIncomplete && !library.installedConfirmationDue(now) && now - installedQueried < 60000
+                && (installedChanged == 0 || now - installedChanged < 2000)) {
+            installedBusy = false;
+            return;
+        }
+
+        installedRequested = false;
+        installedChanged = 0;
+        installedQueried = now;
+        worker.execute(() -> {
+            boolean changed = false;
+            boolean complete = false;
+            try {
+                String json = BrovanNative.listInstalled(base);
+                if (json != null && started) {
+                    JSONObject catalog = new JSONObject(json);
+                    changed = library.reconcileInstalled(catalog, SystemClock.elapsedRealtime());
+                    complete = catalog.getBoolean("complete");
                 }
+            } catch (JSONException | IOException | LinkageError | RuntimeException failure) {
+                Log.w("Brovan", "Could not refresh the installed-program catalog.", failure);
+            }
+            boolean update = changed;
+            boolean incomplete = !complete;
+            runOnUiThread(() -> {
+                installedBusy = false;
+                installedIncomplete = incomplete;
+                if (update && !isDestroyed()) {
+                    renderLibrary();
+                }
+            });
+        });
+    }
+
+    private Set<Integer> activeGuestPids() {
+        ActivityManager manager = getSystemService(ActivityManager.class);
+        List<ActivityManager.RunningAppProcessInfo> running = manager == null ? null : manager.getRunningAppProcesses();
+        if (running == null) {
+            return null;
+        }
+
+        String guestName = getPackageName() + ":guest";
+        Set<Integer> active = new HashSet<>();
+        for (ActivityManager.RunningAppProcessInfo process : running) {
+            if (guestName.equals(process.processName)) {
+                active.add(process.pid);
+            }
+        }
+        return active;
+    }
+
+    private void renderLibrary() {
+        try {
+            Set<Integer> active = activeGuestPids();
+            if (active != null) {
                 library.checkRuns(active);
             }
             List<Program> programs = library.list();
@@ -1174,12 +1309,17 @@ public class MainActivity extends AppCompatActivity {
         SpannableString remove = new SpannableString(getString(R.string.library_remove));
         remove.setSpan(new ForegroundColorSpan(getColor(R.color.log_error)), 0, remove.length(), 0);
         CharSequence settingsItem = primaryText(getString(R.string.program_settings));
-        CharSequence[] actions = failed
-                ? new CharSequence[]{settingsItem, primaryText(getString(R.string.program_last_run)), remove}
-                : new CharSequence[]{settingsItem, remove};
+        List<CharSequence> actions = new ArrayList<>();
+        actions.add(settingsItem);
+        if (failed) {
+            actions.add(primaryText(getString(R.string.program_last_run)));
+        }
+        if (!program.installed()) {
+            actions.add(remove);
+        }
         Theming.dialog(this)
                 .setTitle(program.name())
-                .setItems(actions, (dialog, index) -> {
+                .setItems(actions.toArray(new CharSequence[0]), (dialog, index) -> {
                     if (index == 0) {
                         openProfile(program);
                     } else if (failed && index == 1) {

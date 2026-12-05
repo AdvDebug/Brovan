@@ -242,6 +242,14 @@ public final class BrovanNative {
         return nativeInstallWindows(mediaDescriptor, acceptLicense ? 1 : 0, imageIndex);
     }
 
+    public static String listInstalled(String baseDirectory) {
+        return nativeListInstalled(baseDirectory);
+    }
+
+    public static String installedFingerprint(String baseDirectory) {
+        return nativeInstalledFingerprint(baseDirectory);
+    }
+
     /** Downloads only the Visual C++ runtimes, which {@link #installWindows} also does. */
     public static int installRuntimes(boolean acceptLicense) {
         return nativeInstallRuntimes(acceptLicense ? 1 : 0);
@@ -585,6 +593,8 @@ public final class BrovanNative {
     private static native int nativeInstallWindows(int mediaDescriptor, int acceptLicense, int imageIndex);
 
     private static native int nativeInstallRuntimes(int acceptLicense);
+    private static native String nativeListInstalled(String baseDirectory);
+    private static native String nativeInstalledFingerprint(String baseDirectory);
 
     private static native int nativeInstallDxvk(String version);
 

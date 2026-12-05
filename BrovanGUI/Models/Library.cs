@@ -4,6 +4,13 @@ using System.Text.Json.Serialization;
 
 namespace BrovanGUI.Models
 {
+    public enum ProfileSource { Manual, Installed }
+
+    public sealed record InstalledCatalog(bool Complete, InstalledEntry[] Entries);
+    public sealed record InstalledEntry(string View, string Key, string? DisplayName, string? IconPath,
+        string? UninstallExecutable, string? UninstallArguments, bool MsiUninstall, InstalledTarget[] Targets);
+    public sealed record InstalledTarget(string Name, string Executable, string Arguments, string? WorkingDirectory, string? IconPath);
+
     public sealed class Profile
     {
         public string Id { get; set; } = Guid.NewGuid().ToString("N");
@@ -14,6 +21,17 @@ namespace BrovanGUI.Models
         public Dictionary<string, string> Settings { get; set; } = new();
         public DateTime? LastLaunched { get; set; }
         public List<RunRecord> Runs { get; set; } = new();
+        public ProfileSource Source { get; set; }
+        public string? InstalledBase { get; set; }
+        public string? InstalledView { get; set; }
+        public string? InstalledKey { get; set; }
+        public string? InstalledIcon { get; set; }
+        public string? UninstallExecutable { get; set; }
+        public string? UninstallArguments { get; set; }
+        public bool MsiUninstall { get; set; }
+        public string CatalogName { get; set; } = string.Empty;
+        public string CatalogArguments { get; set; } = string.Empty;
+        public string CatalogWorkingDirectory { get; set; } = string.Empty;
     }
 
     public sealed class RunRecord
@@ -36,6 +54,7 @@ namespace BrovanGUI.Models
         public bool SortByRecent { get; set; }
         public Dictionary<string, string> Defaults { get; set; } = new();
         public List<Profile> Profiles { get; set; } = new();
+        public List<Profile> RemovedInstalled { get; set; } = new();
 
         // Set when the file could not be read and could not be copied aside. Overwriting it loses the only copy.
         [JsonIgnore]
@@ -44,6 +63,7 @@ namespace BrovanGUI.Models
 
     [JsonSourceGenerationOptions(WriteIndented = true, PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase, DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull)]
     [JsonSerializable(typeof(LibraryDocument))]
+    [JsonSerializable(typeof(InstalledCatalog))]
     internal sealed partial class LibraryJsonContext : JsonSerializerContext
     {
     }
@@ -52,6 +72,8 @@ namespace BrovanGUI.Models
     {
         public static string Directory { get; } = Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "Brovan", "GUI");
+
+        public const int MaxRemovedInstalled = 128;
 
         public static string FilePath { get; } = Path.Combine(Directory, "library.json");
 
@@ -104,7 +126,12 @@ namespace BrovanGUI.Models
             Document.Profiles ??= new();
             Document.Profiles.RemoveAll(Profile => Profile == null);
 
-            foreach (Profile Profile in Document.Profiles)
+            Document.RemovedInstalled ??= new();
+            Document.RemovedInstalled.RemoveAll(Profile => Profile == null || Profile.Source != ProfileSource.Installed);
+            if (Document.RemovedInstalled.Count > MaxRemovedInstalled)
+                Document.RemovedInstalled.RemoveRange(0, Document.RemovedInstalled.Count - MaxRemovedInstalled);
+
+            foreach (Profile Profile in Document.Profiles.Concat(Document.RemovedInstalled))
             {
                 if (string.IsNullOrEmpty(Profile.Id))
                     Profile.Id = Guid.NewGuid().ToString("N");

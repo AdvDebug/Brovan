@@ -3,6 +3,7 @@ using System.Runtime.InteropServices;
 using System.Text;
 using System.Net;
 using Brovan.Core.Emulation;
+using Brovan.Core.Helpers;
 using Brovan.Core.Helpers.WindowsImage;
 using Brovan.Core.Settings;
 using Brovan.Core;
@@ -84,6 +85,8 @@ namespace Brovan
             Console.WriteLine("Options:");
             Console.WriteLine("  -q, --quick       Run in quick mode (recommended for large binaries and smaller memory usage, always on for this build)");
             Console.WriteLine("  -h, --help        Show this help");
+            Console.WriteLine("  --list-installed <base>         Print the Windows guest's installed-program catalog as JSON.");
+            Console.WriteLine("  --installed-fingerprint <base>  Print the catalog fingerprint as JSON.");
             Console.WriteLine("  -s, --silent      Run the emulator in silent mode, which only shows std output coming from the emulated program.");
             Console.WriteLine("  -c, --command     Execute commands directly, seperated by ';'.");
             Console.WriteLine("  --net=<mode>      Set host networking policy: none, loopback (default), full");
@@ -319,6 +322,32 @@ namespace Brovan
             if (Array.IndexOf(args, "--settings-schema") >= 0)
             {
                 Console.Out.Write(SettingsStore.SchemaJson());
+                return;
+            }
+
+            if (args[0] is "--list-installed" or "--installed-fingerprint")
+            {
+                if (args.Length != 2 || string.IsNullOrWhiteSpace(args[1]))
+                {
+                    Console.Error.WriteLine($"Usage: Brovan {args[0]} <base>");
+                    Environment.ExitCode = 2;
+                    return;
+                }
+
+                try
+                {
+                    Console.Out.Write(args[0] == "--list-installed" ? InstalledPrograms.CatalogJson(args[1])
+                        : InstalledPrograms.FingerprintJson(args[1]));
+                }
+                catch (Exception Error) when (InstalledProgramsFingerprint.IsFileError(Error))
+                {
+                    Console.Error.WriteLine(Error.Message);
+                    Environment.ExitCode = 1;
+                }
+                finally
+                {
+                    FlushLog();
+                }
                 return;
             }
 

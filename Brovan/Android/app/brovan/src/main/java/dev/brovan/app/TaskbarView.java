@@ -34,7 +34,7 @@ import java.util.Set;
 
 public final class TaskbarView extends HorizontalScrollView {
 
-    private static final String ACTION_CHANGED = "dev.brovan.app.action.GUESTS_CHANGED";
+    static final String ACTION_CHANGED = "dev.brovan.app.action.GUESTS_CHANGED";
     private static final String ICON_DIRECTORY = "taskbar";
     private static final int ICON_EDGE = 96;
     private static final float CORNER_DP = 8f;

@@ -1,5 +1,7 @@
 using System.Collections.ObjectModel;
 using System.Diagnostics;
+using System.Text.Json;
+using Brovan.Core.Helpers;
 using Avalonia;
 using Avalonia.Styling;
 using Avalonia.Threading;
@@ -20,6 +22,18 @@ namespace BrovanGUI.ViewModels
     {
         private readonly Dictionary<ProfileViewModel, Process> Running = new Dictionary<ProfileViewModel, Process>();
         private readonly DispatcherTimer SaveTimer;
+        private const int MaxInstalledProfiles = 3072;
+        private readonly Dictionary<ProfileViewModel, long> InstalledMissing = new();
+        private string? CatalogBase;
+        private string? CatalogFingerprint;
+        private long CatalogChanged;
+        private long CatalogQueried;
+        private bool CatalogBusy;
+        private bool CatalogRequested;
+        private bool CatalogIncomplete;
+        private bool CatalogVisible;
+        private bool ApplyingCatalog;
+        private static readonly StringComparer BaseComparer = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
         private Process? Tool;
         private string? ToolTitle;
         private string? LastRun;
@@ -76,13 +90,14 @@ namespace BrovanGUI.ViewModels
                     {
                         Added.PropertyChanged += (_, Change) =>
                         {
-                            if (Change.PropertyName == nameof(ProfileViewModel.Name) && !Library.SortByRecent)
+                            if (!ApplyingCatalog && Change.PropertyName == nameof(ProfileViewModel.Name) && !Library.SortByRecent)
                                 RefreshVisible();
                         };
                     }
                 }
 
-                RefreshVisible();
+                if (!ApplyingCatalog)
+                    RefreshVisible();
             };
             SortByNameCommand = new RelayCommand(() => SetSort(false));
             ClearFilterCommand = new RelayCommand(() =>
@@ -392,8 +407,199 @@ namespace BrovanGUI.ViewModels
             Save();
             BrovanExecutable = BrovanHost.Locate(Path);
             Setup.Refresh();
+            RequestInstalledCatalog();
             SchemaLoad = LoadSchema();
             await SchemaLoad;
+        }
+
+        public void RequestInstalledCatalog()
+        {
+            CatalogRequested = true;
+            if (CatalogVisible)
+                _ = SampleInstalledCatalog(true);
+        }
+
+        public async Task SampleInstalledCatalog(bool Visible, bool Force = false)
+        {
+            CatalogVisible = Visible;
+            CatalogRequested |= Force;
+            if (!Visible || CatalogBusy || BrovanExecutable is not string Executable ||
+                System.IO.Path.GetDirectoryName(Executable) is not string Base)
+                return;
+
+            CatalogBusy = true;
+            try
+            {
+                if (!BaseComparer.Equals(CatalogBase, Base))
+                {
+                    CatalogBase = Base;
+                    CatalogFingerprint = null;
+                    CatalogChanged = 0;
+                    CatalogQueried = 0;
+                    InstalledMissing.Clear();
+                }
+
+                string Fingerprint = await Task.Run(() => InstalledProgramsFingerprint.Read(Base));
+                if (BrovanExecutable != Executable || !CatalogVisible)
+                    return;
+
+                long Now = Environment.TickCount64;
+                if (CatalogFingerprint != null && CatalogFingerprint != Fingerprint)
+                    CatalogChanged = Now;
+                CatalogFingerprint = Fingerprint;
+
+                bool ConfirmationDue = InstalledMissing.Any(Pair => !Pair.Key.IsRunning && Now - Pair.Value >= 10000);
+                if (!CatalogRequested && !CatalogIncomplete && !ConfirmationDue && Now - CatalogQueried < 60000 &&
+                    (CatalogChanged == 0 || Now - CatalogChanged < 2000))
+                    return;
+
+                CatalogRequested = false;
+                CatalogChanged = 0;
+                CatalogQueried = Now;
+                string Json = await BrovanHost.QueryAsync(Executable, "--list-installed", Base);
+                if (BrovanExecutable != Executable || !CatalogVisible)
+                    return;
+                InstalledCatalog Catalog = JsonSerializer.Deserialize(Json, LibraryJsonContext.Default.InstalledCatalog)
+                    ?? throw new JsonException("Brovan returned an empty installed-program catalog.");
+                ApplyInstalledCatalog(Base, Catalog);
+                CatalogIncomplete = !Catalog.Complete;
+            }
+            catch (Exception Error)
+            {
+                CatalogIncomplete = false;
+                Debug.WriteLine(Error);
+            }
+            finally
+            {
+                CatalogBusy = false;
+            }
+        }
+
+        private void ApplyInstalledCatalog(string Base, InstalledCatalog Catalog)
+        {
+            HashSet<(string View, string Key)> Seen = new();
+            foreach (InstalledEntry Entry in Catalog.Entries)
+            {
+                if (string.IsNullOrEmpty(Entry.View) || string.IsNullOrEmpty(Entry.Key) || Entry.Targets == null ||
+                    !Seen.Add((Entry.View, Entry.Key.ToUpperInvariant())))
+                    throw new JsonException("Brovan returned an invalid installed-program identity or target list.");
+            }
+
+            int Active = Profiles.Count(Profile => Profile.IsInstalled);
+            Dictionary<(string View, string Key), ProfileViewModel> Existing = new();
+            foreach (ProfileViewModel Profile in Profiles)
+            {
+                if (Profile.IsInstalled && BaseComparer.Equals(Profile.Model.InstalledBase, Base) &&
+                    Profile.Model.InstalledView is string View && Profile.Model.InstalledKey is string Key)
+                    Existing.TryAdd((View, Key.ToUpperInvariant()), Profile);
+            }
+
+            bool Changed = false;
+            ApplyingCatalog = true;
+            try
+            {
+                foreach (InstalledEntry Entry in Catalog.Entries)
+                {
+                    var Identity = (Entry.View, Entry.Key.ToUpperInvariant());
+                    if (Existing.Remove(Identity, out ProfileViewModel? Present))
+                    {
+                        InstalledMissing.Remove(Present);
+                        Changed |= Present.ApplyInstalledEntry(Entry, Catalog.Complete);
+                        continue;
+                    }
+
+                    if (Active >= MaxInstalledProfiles)
+                        continue;
+                    Active++;
+
+                    int Index = Library.RemovedInstalled.FindIndex(Model => BaseComparer.Equals(Model.InstalledBase, Base) &&
+                        Model.InstalledView == Entry.View && string.Equals(Model.InstalledKey, Entry.Key, StringComparison.OrdinalIgnoreCase));
+                    Profile Model = Index < 0 ? new Profile() : Library.RemovedInstalled[Index];
+                    if (Index >= 0)
+                        Library.RemovedInstalled.RemoveAt(Index);
+                    Model.Source = ProfileSource.Installed;
+                    Model.InstalledBase = Base;
+                    Model.InstalledView = Entry.View;
+                    Model.InstalledKey = Entry.Key;
+                    ProfileViewModel Added = new(Model, this);
+                    Added.ApplyInstalledEntry(Entry, Catalog.Complete);
+                    Added.Rebuild(Schema);
+                    Library.Profiles.Add(Model);
+                    Profiles.Add(Added);
+                    Changed = true;
+                }
+
+                if (Catalog.Complete)
+                {
+                    long Now = Environment.TickCount64;
+                    foreach (ProfileViewModel Profile in Existing.Values)
+                    {
+                        if (!InstalledMissing.TryGetValue(Profile, out long Since))
+                            InstalledMissing.Add(Profile, Now);
+                        else if (!Profile.IsRunning && Now - Since >= 10000)
+                        {
+                            InstalledMissing.Remove(Profile);
+                            Profiles.Remove(Profile);
+                            Library.Profiles.Remove(Profile.Model);
+                            Library.RemovedInstalled.Add(Profile.Model);
+                            if (Library.RemovedInstalled.Count > LibraryStore.MaxRemovedInstalled)
+                                Library.RemovedInstalled.RemoveAt(0);
+                            Profile.Discard();
+                            Changed = true;
+                        }
+                    }
+                }
+            }
+            finally
+            {
+                ApplyingCatalog = false;
+            }
+
+            if (!Changed)
+                return;
+            RefreshVisible();
+            if (Selected?.IsDiscarded == true || (Selected == null && Page == PageKind.Profile))
+            {
+                if (Profiles.Count != 0)
+                    SelectedProfile = Profiles[0];
+                else
+                {
+                    SelectedProfile = null;
+                    Library.SelectedProfile = string.Empty;
+                    Raise(nameof(ListSelection));
+                }
+            }
+            Save();
+        }
+
+        public void Uninstall(ProfileViewModel Profile)
+        {
+            if (Profile.Model.MsiUninstall)
+            {
+                ReportProblem("Windows Installer uninstall commands are not supported yet.");
+                return;
+            }
+
+            if (BrovanExecutable is not string Executable || System.IO.Path.GetDirectoryName(Executable) is not string Base ||
+                !BaseComparer.Equals(Profile.Model.InstalledBase, Base) || Profile.Model.UninstallExecutable is not string Image ||
+                !InstalledProgramsFingerprint.ContainsVirtualFile(Base, Image))
+            {
+                ReportProblem("The uninstaller is unavailable in this Brovan installation.");
+                return;
+            }
+
+            if (Profile.IsRunning || Tool != null)
+            {
+                ReportProblem("Wait for the current operation to finish before uninstalling.");
+                return;
+            }
+
+            Profile Command = new()
+            {
+                Executable = Image, Arguments = Profile.Model.UninstallArguments ?? string.Empty, Settings = Profile.Model.Settings
+            };
+            List<string> Arguments = BrovanHost.LaunchArguments(Command, Library.Defaults, Schema, Setup.HypervisorAvailable);
+            _ = RunTool("Uninstalling " + Profile.Name, Arguments);
         }
 
         private async Task LoadSchema()
@@ -478,7 +684,7 @@ namespace BrovanGUI.ViewModels
         private void RemoveSelected()
         {
             ProfileViewModel? Profile = Selected;
-            if (Profile == null)
+            if (Profile == null || Profile.IsInstalled)
                 return;
 
             Stop(Profile);
@@ -538,6 +744,13 @@ namespace BrovanGUI.ViewModels
                 return false;
             }
 
+            if (Profile.IsInstalled && (!BaseComparer.Equals(Profile.Model.InstalledBase, System.IO.Path.GetDirectoryName(BrovanExecutable)) ||
+                !InstalledProgramsFingerprint.ContainsVirtualFile(Profile.Model.InstalledBase!, Profile.Executable)))
+            {
+                ReportProblem("The installed program is unavailable in this Brovan installation.");
+                return false;
+            }
+
             if (Profile.ExecutableMissing)
             {
                 ReportProblem("The program file does not exist: " + Profile.Executable);
@@ -580,6 +793,7 @@ namespace BrovanGUI.ViewModels
                 bool Stopped = StoppedByUser.Remove(Profile);
                 Profile.IsRunning = false;
                 Profile.RecordRun(Code, Stopped);
+                RequestInstalledCatalog();
                 Profile.LastExitCode = Stopped ? 0 : Code;
                 LastRunFailed = !Stopped && Code != 0;
                 string At = " at " + DateTime.Now.ToString("HH:mm");
@@ -730,6 +944,7 @@ namespace BrovanGUI.ViewModels
                 ToolTitle = null;
                 Output.WriteLine(Code == 0 ? "[+] Done." : "[-] Failed with code " + Code + ".");
                 Done.TrySetResult(Code);
+                RequestInstalledCatalog();
             });
 
             if (Tool == null)

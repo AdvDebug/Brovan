@@ -4,6 +4,10 @@ import android.content.Context;
 import android.net.Uri;
 import android.util.AtomicFile;
 
+import org.json.JSONArray;
+import org.json.JSONException;
+import org.json.JSONObject;
+
 import androidx.documentfile.provider.DocumentFile;
 
 import java.io.File;
@@ -26,6 +30,7 @@ import java.util.Map;
 import java.util.Properties;
 import java.util.Set;
 import java.util.HashSet;
+import java.util.HashMap;
 import java.util.UUID;
 
 final class Library {
@@ -37,14 +42,26 @@ final class Library {
     static final String KEY_ARGUMENTS = "arguments";
     static final String KEY_WORKING_DIRECTORY = "working_directory";
     private static final String KEY_DIRECTORY = "directory";
+    static final String KEY_SOURCE = "source";
+    private static final String KEY_INSTALLED_PATH = "installed_path";
+    static final String KEY_REMOVED = "installed_removed";
+    static final String KEY_NO_TARGET = "installed_no_target";
+    private static final String CATALOG_PREFIX = "catalog_";
+    private static final int MAX_REMOVED_INSTALLED = 128;
+    private static final int MAX_INSTALLED = 3072;
+    private static final long REMOVAL_DELAY_MS = 10000;
     private static final int MIN_NAME_KEY = 3;
     private static final Object STORE_GATE = new Object();
 
     private final File root;
     private final File store;
+    private final File virtualRoot;
+    private final Map<String, Long> installedMissing = new HashMap<>();
+    private volatile long installedConfirmation = Long.MAX_VALUE;
 
     Library(Context context) {
         root = new File(context.getFilesDir(), ROOT);
+        virtualRoot = new File(context.getFilesDir(), "VirtualFS");
         store = context.getDir("launcher", Context.MODE_PRIVATE);
     }
 
@@ -52,7 +69,7 @@ final class Library {
         return locked(() -> {
             migrate();
             List<Program> programs = readPrograms();
-            programs.removeIf(program -> !program.directory().isDirectory());
+            programs.removeIf(program -> !program.installed() && !program.directory().isDirectory());
             programs.sort(Comparator.comparing(program -> program.name().toLowerCase(Locale.ROOT)));
             return programs;
         });
@@ -65,7 +82,10 @@ final class Library {
     private List<Program> readPrograms() throws IOException {
         List<Program> programs = new ArrayList<>();
         for (String id : profileIds()) {
-            programs.add(readProgram(id));
+            Properties values = read(record(id));
+            if (!values.containsKey(KEY_REMOVED)) {
+                programs.add(readProgram(id, values));
+            }
         }
         return programs;
     }
@@ -86,7 +106,15 @@ final class Library {
     }
 
     private Program readProgram(String id) throws IOException {
-        Properties values = read(record(id));
+        return readProgram(id, read(record(id)));
+    }
+
+    private Program readProgram(String id, Properties values) throws IOException {
+        if (installed(values)) {
+            File executable = child(virtualRoot, values.getProperty(KEY_INSTALLED_PATH, ""));
+            values.setProperty(KEY_EXECUTABLE, executable.getName());
+            return new Program(id, executable.getParentFile(), values, readRun(id).getProperty("failure", ""));
+        }
         String directory = values.getProperty(KEY_DIRECTORY);
         if (directory == null || values.getProperty(KEY_EXECUTABLE) == null) {
             throw new IOException("The program profile is incomplete.");
@@ -94,11 +122,149 @@ final class Library {
         return new Program(id, child(root, directory), values, readRun(id).getProperty("failure", ""));
     }
 
+    private static boolean installed(Properties values) {
+        return "Installed".equals(values.getProperty(KEY_SOURCE));
+    }
+
+    boolean reconcileInstalled(JSONObject catalog, long now) throws IOException, JSONException {
+        JSONArray entries = catalog.getJSONArray("entries");
+        boolean complete = catalog.getBoolean("complete");
+        return locked(() -> applyInstalled(entries, complete, now));
+    }
+
+    boolean installedConfirmationDue(long now) {
+        return now >= installedConfirmation;
+    }
+
+    private boolean applyInstalled(JSONArray entries, boolean complete, long now) throws IOException {
+        Map<String, Properties> installed = new HashMap<>();
+        int active = 0;
+        for (String id : profileIds()) {
+            Properties values = read(record(id));
+            if (installed(values)) {
+                installed.put(id, values);
+                if (!values.containsKey(KEY_REMOVED)) {
+                    active++;
+                }
+            }
+        }
+
+        Set<String> seen = new HashSet<>();
+        List<Map.Entry<String, Properties>> updates = new ArrayList<>();
+        try {
+            for (int index = 0; index < entries.length(); index++) {
+                JSONObject entry = entries.getJSONObject(index);
+                String view = entry.getString("view");
+                String key = entry.getString("key");
+                if (view.isEmpty() || key.isEmpty()) {
+                    throw new JSONException("An installed entry is missing its view or key.");
+                }
+                String identity = view + "\0" + key.toUpperCase(Locale.ROOT);
+                String id = UUID.nameUUIDFromBytes(identity.getBytes(StandardCharsets.UTF_8)).toString();
+                if (!seen.add(id)) {
+                    throw new JSONException("Duplicate installed entry.");
+                }
+                JSONArray targets = entry.getJSONArray("targets");
+                Properties previous = installed.get(id);
+                boolean wasActive = previous != null && !previous.containsKey(KEY_REMOVED);
+                if (targets.length() == 0 && (!complete || !wasActive)) {
+                    continue;
+                }
+                if (!wasActive && active >= MAX_INSTALLED) {
+                    continue;
+                }
+                if (!wasActive) {
+                    active++;
+                }
+                Properties next = new Properties();
+                if (previous != null) {
+                    next.putAll(previous);
+                }
+                if (targets.length() == 0) {
+                    next.setProperty(KEY_NO_TARGET, "true");
+                    if (!next.equals(previous)) {
+                        updates.add(new java.util.AbstractMap.SimpleImmutableEntry<>(id, next));
+                    }
+                    continue;
+                }
+                JSONObject target = targets.getJSONObject(0);
+                File image = new File(target.getString("executable"));
+                if (!image.isAbsolute()) {
+                    throw new JSONException("An installed executable path is relative.");
+                }
+                next.setProperty(KEY_SOURCE, "Installed");
+                next.setProperty(KEY_INSTALLED_PATH, relative(virtualRoot, image));
+                next.remove(KEY_REMOVED);
+                next.remove(KEY_NO_TARGET);
+                String title = entry.isNull("displayName") ? "" : entry.optString("displayName");
+                applyCatalogValue(next, KEY_NAME, title.trim().isEmpty() ? target.getString("name") : title);
+                applyCatalogValue(next, KEY_ARGUMENTS, target.getString("arguments"));
+                String working = target.isNull("workingDirectory") ? "" : target.optString("workingDirectory");
+                if (!working.isEmpty()) {
+                    String relative = relative(virtualRoot, new File(working));
+                    working = relative.charAt(0) + ":\\" + (relative.length() == 1 ? "" : relative.substring(2).replace('/', '\\'));
+                }
+                applyCatalogValue(next, KEY_WORKING_DIRECTORY, working);
+                if (!next.equals(previous)) {
+                    updates.add(new java.util.AbstractMap.SimpleImmutableEntry<>(id, next));
+                }
+            }
+        } catch (JSONException failure) {
+            throw new IOException("Brovan returned an invalid installed-program catalog.", failure);
+        }
+
+        boolean changed = !updates.isEmpty();
+        for (Map.Entry<String, Properties> update : updates) {
+            write(record(update.getKey()), update.getValue());
+            installed.put(update.getKey(), update.getValue());
+        }
+        installedMissing.keySet().removeAll(seen);
+
+        List<String> removed = new ArrayList<>();
+        for (Map.Entry<String, Properties> entry : installed.entrySet()) {
+            String id = entry.getKey();
+            Properties values = entry.getValue();
+            if (values.containsKey(KEY_REMOVED)) {
+                removed.add(id);
+            } else if (complete && !seen.contains(id)) {
+                Long first = installedMissing.putIfAbsent(id, now);
+                if (first != null && now - first >= REMOVAL_DELAY_MS) {
+                    values.setProperty(KEY_REMOVED, Long.toString(System.currentTimeMillis()));
+                    write(record(id), values);
+                    installedMissing.remove(id);
+                    removed.add(id);
+                    changed = true;
+                }
+            }
+        }
+        long nextConfirmation = Long.MAX_VALUE;
+        for (long since : installedMissing.values()) {
+            nextConfirmation = Math.min(nextConfirmation, since + REMOVAL_DELAY_MS);
+        }
+        installedConfirmation = nextConfirmation;
+
+        removed.sort(Comparator.comparing(id -> installed.get(id).getProperty(KEY_REMOVED)));
+        for (int index = 0; index < removed.size() - MAX_REMOVED_INSTALLED; index++) {
+            String id = removed.get(index);
+            record(id).delete();
+            runRecord(id).delete();
+        }
+        return changed;
+    }
+
+    private static void applyCatalogValue(Properties values, String key, String value) {
+        String catalogKey = CATALOG_PREFIX + key;
+        if (values.getProperty(key, "").equals(values.getProperty(catalogKey, ""))) {
+            values.setProperty(key, value);
+        }
+        values.setProperty(catalogKey, value);
+    }
+
     Program update(String id, Map<String, String> changes) throws IOException {
         return locked(() -> {
             Properties values = read(record(id));
             for (Map.Entry<String, String> change : changes.entrySet()) {
-                if (KEY_DIRECTORY.equals(change.getKey())) {
+                if (KEY_DIRECTORY.equals(change.getKey()) || (installed(values) && KEY_EXECUTABLE.equals(change.getKey()))) {
                     throw new IOException("The program directory cannot be changed here.");
                 }
                 if (change.getValue() == null) {
@@ -107,8 +273,8 @@ final class Library {
                     values.setProperty(change.getKey(), change.getValue());
                 }
             }
-            File directory = child(root, values.getProperty(KEY_DIRECTORY, ""));
-            File executable = child(directory, values.getProperty(KEY_EXECUTABLE, ""));
+            File executable = installed(values) ? child(virtualRoot, values.getProperty(KEY_INSTALLED_PATH, ""))
+                    : child(child(root, values.getProperty(KEY_DIRECTORY, "")), values.getProperty(KEY_EXECUTABLE, ""));
             if (!executable.isFile()) {
                 throw new IOException("Choose an executable in the program folder.");
             }
@@ -238,6 +404,9 @@ final class Library {
     }
 
     void remove(Program program) throws IOException {
+        if (program.installed()) {
+            throw new IOException("Installed programs are managed by the Windows guest.");
+        }
         delete(program.directory());
         if (program.directory().exists()) {
             throw new IOException("Some program files could not be deleted.");
@@ -252,7 +421,7 @@ final class Library {
     void filesRemoved(File target) throws IOException {
         locked(() -> {
             for (Program program : readPrograms()) {
-                if (within(program.directory(), target) && !program.directory().exists()) {
+                if (!program.installed() && within(program.directory(), target) && !program.directory().exists()) {
                     record(program.id()).delete();
                     runRecord(program.id()).delete();
                     new AtomicFile(new File(store, program.id() + ".legacy")).delete();
@@ -267,6 +436,9 @@ final class Library {
             for (String id : profileIds()) {
                 AtomicFile record = record(id);
                 Properties values = read(record);
+                if (installed(values)) {
+                    continue;
+                }
                 File directory = child(root, values.getProperty(KEY_DIRECTORY, ""));
                 File executable = child(directory, values.getProperty(KEY_EXECUTABLE, ""));
                 boolean changed = false;

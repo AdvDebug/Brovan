@@ -54,7 +54,20 @@ namespace BrovanGUI.Views
                 Sidebar.Width = Narrow ? 216 : 256;
             };
 
-            Opened += (_, _) => BrovanHost.EnterEfficiencyMode();
+            DispatcherTimer InstalledPoll = new() { Interval = TimeSpan.FromSeconds(2) };
+            InstalledPoll.Tick += (_, _) => _ = ViewModel.SampleInstalledCatalog(IsVisible && WindowState != WindowState.Minimized);
+            Opened += (_, _) =>
+            {
+                BrovanHost.EnterEfficiencyMode();
+                InstalledPoll.Start();
+                _ = ViewModel.SampleInstalledCatalog(true, true);
+            };
+            Activated += (_, _) => _ = ViewModel.SampleInstalledCatalog(IsVisible && WindowState != WindowState.Minimized, true);
+            Closed += (_, _) =>
+            {
+                InstalledPoll.Stop();
+                _ = ViewModel.SampleInstalledCatalog(false);
+            };
             Closing += (_, Event) =>
             {
                 if (!CloseConfirmed && Event.CloseReason == WindowCloseReason.WindowClosing && ViewModel.HasRunning)

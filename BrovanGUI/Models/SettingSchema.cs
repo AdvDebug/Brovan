@@ -1,4 +1,3 @@
-using System.Diagnostics;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
@@ -80,52 +79,10 @@ namespace BrovanGUI.Models
 
     public static class SettingSchema
     {
-        private static readonly TimeSpan Patience = TimeSpan.FromSeconds(20);
-
         public static async Task<SettingEntry[]> LoadAsync(string BrovanExecutable)
         {
-            ProcessStartInfo Info = new ProcessStartInfo(BrovanExecutable)
-            {
-                UseShellExecute = false,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-                RedirectStandardInput = true,
-                CreateNoWindow = true,
-                WorkingDirectory = Path.GetDirectoryName(BrovanExecutable),
-                StandardOutputEncoding = Encoding.UTF8,
-            };
-            Info.ArgumentList.Add("--settings-schema");
-
-            using Process Child = Process.Start(Info) ?? throw new InvalidOperationException("Brovan did not start.");
-
-            // A build that does not know the option runs its whole startup instead and can stop at a prompt.
-            Child.StandardInput.Close();
-            Task<string> Output = Child.StandardOutput.ReadToEndAsync();
-            Task<string> Errors = Child.StandardError.ReadToEndAsync();
-
-            using CancellationTokenSource Deadline = new CancellationTokenSource(Patience);
-            try
-            {
-                await Child.WaitForExitAsync(Deadline.Token);
-            }
-            catch (OperationCanceledException)
-            {
-                try
-                {
-                    Child.Kill(true);
-                }
-                catch (Exception)
-                {
-                }
-
-                throw new InvalidOperationException("Brovan did not answer --settings-schema within "
-                    + Patience.TotalSeconds + " seconds. Update Brovan.");
-            }
-
-            string Text = (await Output).TrimStart('\uFEFF', ' ', '\t', '\r', '\n');
-            await Errors;
-
-            if (Child.ExitCode != 0 || !Text.StartsWith('['))
+            string Text = await BrovanHost.QueryAsync(BrovanExecutable, "--settings-schema");
+            if (!Text.StartsWith('['))
                 throw new InvalidOperationException("This Brovan build does not answer --settings-schema. Update Brovan.");
 
             return JsonSerializer.Deserialize(Text, SchemaJsonContext.Default.SettingEntryArray) ?? Array.Empty<SettingEntry>();

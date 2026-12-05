@@ -20,6 +20,9 @@
 
 extern int brovan_init(const char *baseDirectory);
 extern int brovan_install_windows(int mediaDescriptor, int acceptLicense, int imageIndex);
+extern char *brovan_list_installed(const jchar *directory, int length);
+extern char *brovan_installed_fingerprint(const jchar *directory, int length);
+extern void brovan_free_installed_json(char *json);
 extern int brovan_install_runtimes(int acceptLicense);
 extern int brovan_install_dxvk(const char *version);
 extern void brovan_set_log_sink(void *sink);
@@ -656,6 +659,41 @@ JNIEXPORT jint JNICALL METHOD(Init)(JNIEnv *env, jclass clazz, jstring baseDirec
     }
 
     return status;
+}
+
+static jstring installed_json(JNIEnv *env, jstring directory, char *(*read_json)(const jchar *, int)) {
+    if (directory == NULL) {
+        return NULL;
+    }
+
+    jsize length = (*env)->GetStringLength(env, directory);
+    if (length == 0 || length > 4096) {
+        return NULL;
+    }
+    const jchar *path = (*env)->GetStringChars(env, directory, NULL);
+    if (path == NULL) {
+        return NULL;
+    }
+
+    char *json = read_json(path, length);
+    (*env)->ReleaseStringChars(env, directory, path);
+    if (json == NULL) {
+        return NULL;
+    }
+
+    jstring result = (*env)->NewStringUTF(env, json);
+    brovan_free_installed_json(json);
+    return result;
+}
+
+JNIEXPORT jstring JNICALL METHOD(ListInstalled)(JNIEnv *env, jclass clazz, jstring directory) {
+    (void)clazz;
+    return installed_json(env, directory, brovan_list_installed);
+}
+
+JNIEXPORT jstring JNICALL METHOD(InstalledFingerprint)(JNIEnv *env, jclass clazz, jstring directory) {
+    (void)clazz;
+    return installed_json(env, directory, brovan_installed_fingerprint);
 }
 
 JNIEXPORT jint JNICALL METHOD(InstallWindows)(JNIEnv *env, jclass clazz, jint mediaDescriptor,

@@ -1,6 +1,7 @@
 using Avalonia.Media.Imaging;
 using Avalonia.Threading;
 using BrovanGUI.Models;
+using Brovan.Core.Helpers;
 
 namespace BrovanGUI.ViewModels
 {
@@ -28,11 +29,8 @@ namespace BrovanGUI.ViewModels
                 Raise(nameof(RunsToggleText));
                 Raise(nameof(RecentRuns));
             });
-            Owner.Output.PropertyChanged += (_, Event) =>
-            {
-                if (Event.PropertyName == nameof(OutputViewModel.IsOpen))
-                    Raise(nameof(RecentRuns));
-            };
+            Owner.Output.PropertyChanged += OutputChanged;
+            UninstallCommand = new RelayCommand(() => Owner.Uninstall(this));
             BrowseExecutableCommand = new AsyncCommand(BrowseExecutable, Owner.ReportError);
             BrowseWorkingDirectoryCommand = new AsyncCommand(BrowseWorkingDirectory, Owner.ReportError);
             OpenFolderCommand = new RelayCommand(() =>
@@ -49,6 +47,9 @@ namespace BrovanGUI.ViewModels
         public AsyncCommand LaunchCommand { get; }
         public RelayCommand StopCommand { get; }
         public RelayCommand RemoveCommand => Owner.RemoveSelectedCommand;
+        public RelayCommand UninstallCommand { get; }
+        public bool IsInstalled => Model.Source == ProfileSource.Installed;
+        public bool CanUninstall => IsInstalled && (Model.MsiUninstall || Model.UninstallExecutable != null);
         public RelayCommand ShowOutputCommand { get; }
         public RelayCommand ToggleRunsCommand { get; }
         public AsyncCommand BrowseExecutableCommand { get; }
@@ -187,7 +188,7 @@ namespace BrovanGUI.ViewModels
                     return "Running";
 
                 if (ExecutableMissing)
-                    return "File missing";
+                    return IsInstalled && Executable.Length == 0 ? "No launch shortcut" : "File missing";
 
                 return LastExit is int Code && Code != 0 ? "Exited with code " + Code : "Ready";
             }
@@ -253,7 +254,7 @@ namespace BrovanGUI.ViewModels
             Raise(nameof(RecentRuns));
         }
         public bool StatusWarn => !Running && (ExecutableMissing || LastExit is int Code && Code != 0);
-        public bool CanLocate => ExecutableMissing && !Running;
+        public bool CanLocate => !IsInstalled && ExecutableMissing && !Running;
         public bool CanLaunch => !ExecutableMissing && !Running;
 
         private void RaiseStatus()
@@ -330,10 +331,73 @@ namespace BrovanGUI.ViewModels
             BackendWarning = Owner.BackendWarning(Model);
         }
 
+        internal bool ApplyInstalledEntry(InstalledEntry Entry, bool Complete)
+        {
+            InstalledTarget? Target = Entry.Targets.FirstOrDefault();
+            string NewName = string.IsNullOrWhiteSpace(Entry.DisplayName) ? Target?.Name ?? Entry.Key : Entry.DisplayName;
+            string NewPath = Target?.Executable ?? string.Empty;
+            string NewArguments = Target?.Arguments ?? string.Empty;
+            string NewDirectory = Target?.WorkingDirectory ?? string.Empty;
+            string? NewIcon = Target?.IconPath ?? Entry.IconPath;
+
+            bool Changed = false;
+            if (Complete || Entry.DisplayName != null || Target != null || Name.Length == 0)
+            {
+                if (Name == Model.CatalogName)
+                    Name = NewName;
+                Changed |= Model.CatalogName != NewName;
+                Model.CatalogName = NewName;
+            }
+            if (Complete || Target != null)
+            {
+                if (Arguments == Model.CatalogArguments)
+                    Arguments = NewArguments;
+                if (WorkingDirectory == Model.CatalogWorkingDirectory)
+                    WorkingDirectory = NewDirectory;
+                Changed |= Model.CatalogArguments != NewArguments || Model.CatalogWorkingDirectory != NewDirectory;
+                Model.CatalogArguments = NewArguments;
+                Model.CatalogWorkingDirectory = NewDirectory;
+
+                bool IconChanged = Model.InstalledIcon != NewIcon;
+                Model.InstalledIcon = NewIcon;
+                if (Executable != NewPath)
+                {
+                    Executable = NewPath;
+                    Changed = true;
+                }
+                else if (IconChanged)
+                    LoadIcon();
+                Changed |= IconChanged;
+            }
+
+            if (Complete || Entry.UninstallExecutable != null || Entry.MsiUninstall)
+            {
+                if (Model.UninstallExecutable != Entry.UninstallExecutable || Model.UninstallArguments != Entry.UninstallArguments ||
+                    Model.MsiUninstall != Entry.MsiUninstall)
+                {
+                    Model.UninstallExecutable = Entry.UninstallExecutable;
+                    Model.UninstallArguments = Entry.UninstallArguments;
+                    Model.MsiUninstall = Entry.MsiUninstall;
+                    Raise(nameof(CanUninstall));
+                    Changed = true;
+                }
+            }
+            return Changed;
+        }
+
+        private void OutputChanged(object? Sender, System.ComponentModel.PropertyChangedEventArgs Event)
+        {
+            if (Event.PropertyName == nameof(OutputViewModel.IsOpen))
+                Raise(nameof(RecentRuns));
+        }
+
+        private string IconPath => Model.InstalledIcon ?? Executable;
+
         private void LoadIcon()
         {
-            string Path = Executable;
-            if (Path.Length == 0 || !File.Exists(Path))
+            string Path = IconPath;
+            if (Path.Length == 0 || !File.Exists(Path) || (IsInstalled && (Model.InstalledBase == null ||
+                !InstalledProgramsFingerprint.ContainsVirtualFile(Model.InstalledBase, Path))))
             {
                 Icon = null;
                 return;
@@ -342,10 +406,10 @@ namespace BrovanGUI.ViewModels
             Task.Run(() =>
             {
                 Bitmap? Loaded = PeIcon.Load(Path);
-                bool Linux = BrovanHost.IsLinuxProgram(Path);
+                bool Linux = !IsInstalled && BrovanHost.IsLinuxProgram(Path);
                 Dispatcher.UIThread.Post(() =>
                 {
-                    if (Executable == Path && !IsDiscarded)
+                    if (IconPath == Path && !IsDiscarded)
                     {
                         Icon = Loaded;
                         LinuxProgram = Linux;
@@ -362,11 +426,15 @@ namespace BrovanGUI.ViewModels
         public void Discard()
         {
             IsDiscarded = true;
+            Owner.Output.PropertyChanged -= OutputChanged;
             Icon = null;
         }
 
         private async Task BrowseExecutable()
         {
+            if (IsInstalled)
+                return;
+
             string? Picked = await Owner.Dialogs.PickProgramAsync("Choose the program to run");
             if (Picked != null)
             {

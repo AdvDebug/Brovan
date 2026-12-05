@@ -492,6 +492,34 @@ namespace Brovan.Android
             ((delegate* unmanaged<int, void>)sink)(reason);
         }
 
+        [UnmanagedCallersOnly(EntryPoint = "brovan_list_installed")]
+        public static nint ListInstalled(char* Directory, int Length) => ReadInstalled(Directory, Length, true);
+
+        [UnmanagedCallersOnly(EntryPoint = "brovan_installed_fingerprint")]
+        public static nint InstalledFingerprint(char* Directory, int Length) => ReadInstalled(Directory, Length, false);
+
+        [UnmanagedCallersOnly(EntryPoint = "brovan_free_installed_json")]
+        public static void FreeInstalledJson(nint Json) => Marshal.FreeCoTaskMem(Json);
+
+        private static nint ReadInstalled(char* Directory, int Length, bool Catalog)
+        {
+            if (Directory == null || Length <= 0 || Length > 4096)
+                return 0;
+
+            try
+            {
+                string BaseDirectory = Canonicalize(new string(Directory, 0, Length));
+                string Json = Catalog ? InstalledPrograms.CatalogJson(BaseDirectory, Message => AndroidLog.Write(AndroidNative.LogError, Message))
+                    : InstalledPrograms.FingerprintJson(BaseDirectory);
+                return Marshal.StringToCoTaskMemUTF8(Json);
+            }
+            catch (Exception Error)
+            {
+                AndroidLog.Write(AndroidNative.LogError, $"[brovan installed programs] {Error.Message}");
+                return 0;
+            }
+        }
+
         [UnmanagedCallersOnly(EntryPoint = "brovan_install_windows")]
         public static int InstallWindows(int mediaDescriptor, int acceptLicense, int imageIndex)
         {

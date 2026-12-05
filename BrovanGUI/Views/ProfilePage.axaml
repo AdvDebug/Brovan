@@ -86,9 +86,11 @@
                                             <TextBlock Grid.Row="4" Grid.Column="1" Classes="key" Text="Ctrl+`" />
                                         </Grid>
                                         <Separator Margin="0,4" />
-                                        <TextBlock Text="Remove this program from the library? Its files stay where they are." FontSize="12"
+                                        <Button Classes="danger" Content="Uninstall" Command="{Binding UninstallCommand}"
+                                                IsVisible="{Binding CanUninstall}" HorizontalAlignment="Right" Margin="0,0,4,4" />
+                                        <TextBlock Text="Remove this program from the library? Its files stay where they are." FontSize="12" IsVisible="{Binding !IsInstalled}"
                                                    Foreground="{DynamicResource TextSecondary}" TextWrapping="Wrap" Margin="10,2,10,4" />
-                                        <Button Classes="danger" Content="Remove from library" HorizontalAlignment="Right" Margin="0,0,4,4" Click="RemoveClick" />
+                                        <Button Classes="danger" Content="Remove from library" HorizontalAlignment="Right" Margin="0,0,4,4" Click="RemoveClick" IsVisible="{Binding !IsInstalled}" />
                                     </StackPanel>
                                 </Flyout>
                             </Button.Flyout>
@@ -164,9 +166,9 @@
                         </views:SettingCard>
                         <views:SettingCard Header="Executable" Description="The Windows or Linux program Brovan runs.">
                             <Panel>
-                                <TextBox x:Name="ExecutableBox" Classes="form pathfield" Classes.missing="{Binding CanLocate}" Text="{Binding Executable}" ToolTip.Tip="{Binding Executable}">
+                                <TextBox x:Name="ExecutableBox" Classes="form pathfield" Classes.missing="{Binding CanLocate}" Text="{Binding Executable}" ToolTip.Tip="{Binding Executable}" IsReadOnly="{Binding IsInstalled}">
                                     <TextBox.InnerRightContent>
-                                        <Button Classes="iconbtn inner" Command="{Binding BrowseExecutableCommand}" ToolTip.Tip="Browse">
+                                        <Button Classes="iconbtn inner" Command="{Binding BrowseExecutableCommand}" ToolTip.Tip="Browse" IsVisible="{Binding !IsInstalled}">
                                             <Path Classes="icon muted" Width="15" Height="15" Data="{StaticResource IconFolder}" />
                                         </Button>
                                     </TextBox.InnerRightContent>
