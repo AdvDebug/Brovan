@@ -317,8 +317,8 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
 
             Process HostProcess = Started.HostProcess;
             SetServer((uint)(HostProcess?.Id ?? 0));
-            if (!GuestProcessLauncher.WaitForStartup(Started, Deadline, Token, out uint GuestProcessId, out uint HostProcessId,
-                    out _, out _, out _))
+            if (!GuestProcessLauncher.WaitForStartup(Started, Deadline, Token, false, out uint GuestProcessId, out uint HostProcessId,
+                    out _, out _, out _, out _, out _))
             {
                 if (Token.IsCancellationRequested)
                 {

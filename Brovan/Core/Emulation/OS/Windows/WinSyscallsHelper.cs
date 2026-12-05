@@ -5817,7 +5817,8 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (ProcessId == 0 || ProcessId == PID)
                 return null;
 
-            if (!GuestSession.TryResolveMember(ProcessId, out uint HostProcessId, out string ImageName, out ulong Peb, out ulong Parameters, out uint Architecture, out uint MainThreadId))
+            if (!GuestSession.TryResolveMember(ProcessId, out uint HostProcessId, out string ImageName, out ulong Peb, out ulong Parameters, out uint Architecture,
+                    out uint MainThreadId, out MemberIncarnation Member, out long Cell))
                 return null;
 
             // Zero until the member publishes startup.
@@ -5829,13 +5830,32 @@ namespace Brovan.Core.Emulation.OS.Windows
             {
                 Host = System.Diagnostics.Process.GetProcessById((int)HostProcessId);
             }
-            catch (ArgumentException)
+            catch (Exception Error) when (Error is ArgumentException || Error is InvalidOperationException)
             {
+                GuestSession.ReleaseCell(Cell);
                 return null;
             }
-            catch (InvalidOperationException)
+
+            // An open handle keeps a Windows process id from being reused, so the holder check below names this process.
+            // Elsewhere nothing pins the id, so the host is not kept.
+            bool Bound = GeneralHelper.IsWindows;
+            if (Bound)
             {
-                return null;
+                try
+                {
+                    _ = Host.Handle;
+                }
+                catch (Exception Error) when (Error is InvalidOperationException || Error is System.ComponentModel.Win32Exception)
+                {
+                    Bound = false;
+                }
+            }
+
+            // A host process found by id answers for the member only when its start matches the member's holder.
+            if (!Bound || !GuestSession.IsVerifiedHolder(HostProcessId, Member.Holder))
+            {
+                Host.Dispose();
+                Host = null;
             }
 
             WinProcess Sibling = new WinProcess
@@ -5849,7 +5869,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 Status = ProtectionStatus.None,
                 RunningUser = CurrentUser,
                 CreationTime = Emulator.GetEmulatedSystemTimeFileTimeUtc(),
-                Remote = RemoteGuestProcess.Adopt(ProcessId, Host, Emulator, Peb, Parameters),
+                Remote = RemoteGuestProcess.Adopt(ProcessId, Member, Cell, Host, Emulator, Peb, Parameters),
                 Adopted = true,
             };
 
@@ -5880,6 +5900,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 WinProcesses.RemoveAt(Index);
                 PIDs.Remove(Candidate.PID);
                 PIDs.Remove(Candidate.MainThreadId);
+                Candidate.Remote.ReleaseHost();
             }
         }
 

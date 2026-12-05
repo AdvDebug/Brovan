@@ -58,8 +58,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 Instance.TriggerEventMessage($"[{(ExitCode == 0 ? '+' : '!')}] Process asked to be terminated with exit code 0x{ExitCode:X}", LogFlags.Important);
 
             NtTerminateJobObject.CloseJobsOfExitingProcess(Instance);
-            Guests.WindowsGuest.PublishExit(ExitCode);
-            Utils.SetGuestExitCode(ExitCode);
+            Utils.SetGuestExitCode(Guests.WindowsGuest.PublishExit(ExitCode));
             TerminateThreads(Instance, ExitCode, false);
             Instance.WinHelper.HideDesktopWindow();
             Instance.StopEmulation();

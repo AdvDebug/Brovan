@@ -115,6 +115,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return NTSTATUS.STATUS_PENDING;
 
             Pending.ReleaseHolds();
+            Pending.Drop();
             GuestProcessLauncher.Abandon(Pending.Started);
             return NTSTATUS.STATUS_UNSUCCESSFUL;
         }

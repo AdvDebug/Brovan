@@ -341,6 +341,8 @@ namespace Brovan.Core.Emulation.Guests
                 WinHelper.DxgkProcess.ReleaseAll(Instance);
                 WinHelper.RegManager.Dispose();
             }
+
+            GuestSession.CloseCells();
         }
 
         public void OnThreadTerminated(BinaryEmulator Instance, EmulatedThread Thread)
@@ -2282,17 +2284,17 @@ namespace Brovan.Core.Emulation.Guests
                 ExitCode =>
                 {
                     Instance.TriggerEventMessage($"[!] Another process in the session asked this one to stop with exit code 0x{ExitCode:X}.", LogFlags.Important);
-                    PublishExit(ExitCode);
-                    Utils.SetGuestExitCode(ExitCode);
+                    Utils.SetGuestExitCode(PublishExit(ExitCode));
                     Instance.RequestTermination();
                 });
         }
 
-        internal static void PublishExit(uint ExitCode)
+        // Returns the exit code that stays, which the host process reports too.
+        internal static uint PublishExit(uint ExitCode)
         {
-            // The slot can pass to a new member once the exit is published, while this host process still runs.
+            // The RPCSS region is given up first, so a later member of the slot can take it.
             RpcssSessionTable.End();
-            GuestSession.PublishExit(ExitCode);
+            return GuestSession.PublishExit(ExitCode);
         }
 
         // The host starts the root process without package claims, so only the root builds a package token.

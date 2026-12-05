@@ -20,9 +20,12 @@ namespace Brovan.Core.Emulation.OS.Windows
         private readonly DateTime? HostStart;
         private readonly BinaryEmulator Owner;
 
-        private RemoteGuestProcess(uint ProcessId, Process Host, BinaryEmulator Owner, ulong PebAddress, ulong ProcessParameters)
+        private RemoteGuestProcess(uint ProcessId, in MemberIncarnation Incarnation, long Cell, Process Host, BinaryEmulator Owner, ulong PebAddress,
+            ulong ProcessParameters)
         {
             this.ProcessId = ProcessId;
+            this.Incarnation = Incarnation;
+            this.Cell = Cell;
             this.Host = Host;
             this.Owner = Owner;
             this.PebAddress = PebAddress;
@@ -49,6 +52,8 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         internal uint ProcessId { get; }
 
+        internal MemberIncarnation Incarnation { get; }
+
         internal ulong PebAddress { get; }
 
         internal ulong ProcessParameters { get; }
@@ -62,16 +67,24 @@ namespace Brovan.Core.Emulation.OS.Windows
         // The exit code is stored before this flag, so a reader that sees the flag sees the code with it.
         private volatile bool Exited;
 
+        private int Latching;
+
+        private readonly object HostSync = new();
+        private bool HostReleased;
+
+        private long Cell;
+
         private long NextProbeTick;
 
         /// <summary>
         /// Builds the handle to a guest process running in another emulator.
         /// </summary>
-        /// <param name="ProcessId">Guest process id, which is what the session slots are keyed on.</param>
-        /// <param name="Host">Host process of the emulator running it.</param>
-        internal static RemoteGuestProcess Adopt(uint ProcessId, Process Host, BinaryEmulator Owner, ulong PebAddress, ulong ProcessParameters)
+        /// <param name="Cell">Exit cell the handle takes over, or <see cref="GuestSession.NoCell"/>.</param>
+        /// <param name="Host">Host process of the emulator running it, only when it is known to be that member.</param>
+        internal static RemoteGuestProcess Adopt(uint ProcessId, in MemberIncarnation Incarnation, long Cell, Process Host, BinaryEmulator Owner, ulong PebAddress,
+            ulong ProcessParameters)
         {
-            RemoteGuestProcess Process = new RemoteGuestProcess(ProcessId, Host, Owner, PebAddress, ProcessParameters);
+            RemoteGuestProcess Process = new RemoteGuestProcess(ProcessId, Incarnation, Cell, Host, Owner, PebAddress, ProcessParameters);
 
             lock (Live)
                 Live.Add(Process);
@@ -109,12 +122,15 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             NextProbeTick = Now + ProbeIntervalMilliseconds;
 
-            if (GuestSession.TryFindLiveSlot(ProcessId, out _))
+            MemberEnd End = GuestSession.ReadEnd(Incarnation, Volatile.Read(ref Cell), out uint Code);
+            if (End == MemberEnd.Running || End == MemberEnd.Busy)
                 return false;
 
-            // A lookup that could not take the session lock finds no slot either.
-            if (!GuestSession.TryReadExit(ProcessId, out uint Code) && !TryReadHostExit(out Code))
+            if (End == MemberEnd.Ended && !TryReadHostExit(out Code))
                 return false;
+
+            if (Interlocked.Exchange(ref Latching, 1) != 0)
+                return Exited;
 
             ExitCode = Code;
             Exited = true;
@@ -124,26 +140,48 @@ namespace Brovan.Core.Emulation.OS.Windows
             lock (Live)
                 Live.Remove(this);
 
+            GuestSession.ReleaseCell(Interlocked.Exchange(ref Cell, GuestSession.NoCell));
             return true;
         }
 
+        // A query that started before the end was latched can still run, so the release waits for it.
+        internal void ReleaseHost()
+        {
+            lock (HostSync)
+            {
+                if (!Exited || HostReleased)
+                    return;
+
+                HostReleased = true;
+                Host?.Dispose();
+            }
+        }
+
+        // A host that ended without publishing a code ended abnormally, and success is not its answer.
         private bool TryReadHostExit(out uint Code)
         {
-            Code = 0;
-            if (Host == null)
-                return true;
+            Code = (uint)NTSTATUS.STATUS_UNSUCCESSFUL;
 
-            try
+            lock (HostSync)
             {
-                if (!Host.HasExited)
-                    return false;
+                if (Host == null || HostReleased)
+                    return true;
 
-                Code = unchecked((uint)Host.ExitCode);
-                return true;
-            }
-            catch (Exception Error) when (Error is InvalidOperationException || Error is NotSupportedException || Error is System.ComponentModel.Win32Exception)
-            {
-                return true;
+                try
+                {
+                    if (Host.HasExited)
+                    {
+                        Code = unchecked((uint)Host.ExitCode);
+                        return true;
+                    }
+
+                    // A host id that now names another process means the host ended.
+                    return HostStart != null && ReadStartTime(Host) != HostStart;
+                }
+                catch (Exception Error) when (Error is InvalidOperationException || Error is NotSupportedException || Error is System.ComponentModel.Win32Exception)
+                {
+                    return true;
+                }
             }
         }
 
@@ -264,21 +302,24 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (HasExited)
                 return NTSTATUS.STATUS_SUCCESS;
 
-            if (GuestSession.RequestTerminate(ProcessId, ExitCode))
+            if (GuestSession.RequestTerminate(Incarnation, ExitCode))
                 return NTSTATUS.STATUS_SUCCESS;
 
-            if (Host == null || HostStart == null || ReadStartTime(Host) != HostStart)
-                return NTSTATUS.STATUS_INVALID_CID;
+            lock (HostSync)
+            {
+                if (Host == null || HostReleased || HostStart == null || ReadStartTime(Host) != HostStart)
+                    return NTSTATUS.STATUS_INVALID_CID;
 
-            try
-            {
-                Host.Kill();
-                return NTSTATUS.STATUS_SUCCESS;
-            }
-            catch (Exception Ex)
-            {
-                Utils.LogError($"[RemoteGuestProcess] Failed to stop host process {ProcessId}: {Ex.Message}");
-                return NTSTATUS.STATUS_ACCESS_DENIED;
+                try
+                {
+                    Host.Kill();
+                    return NTSTATUS.STATUS_SUCCESS;
+                }
+                catch (Exception Ex)
+                {
+                    Utils.LogError($"[RemoteGuestProcess] Failed to stop host process {ProcessId}: {Ex.Message}");
+                    return NTSTATUS.STATUS_ACCESS_DENIED;
+                }
             }
         }
 
@@ -288,10 +329,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             OutputLength = 0;
             Result = 0;
 
-            if (!GuestSession.TryFindLiveSlot(ProcessId, out int Slot))
-                return NTSTATUS.STATUS_INVALID_CID;
-
-            MailboxOutcome Outcome = RemoteCalls.Send(Owner, this, Slot, Operation, Address, Argument, Input, Output, out NTSTATUS Status, out OutputLength,
+            MailboxOutcome Outcome = RemoteCalls.Send(Owner, this, Operation, Address, Argument, Input, Output, out NTSTATUS Status, out OutputLength,
                 out Result);
             return StatusOf(Outcome, Status);
         }

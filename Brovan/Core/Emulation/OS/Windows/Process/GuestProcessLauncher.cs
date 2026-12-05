@@ -400,7 +400,6 @@ namespace Brovan.Core.Emulation.OS.Windows
         private const string SessionVariable = "BROVAN_SESSION_ID";
         private const string SpawnTokenVariable = "BROVAN_SPAWN_TOKEN";
 
-        private static int _spawnCounter;
         private static int _startingLaunches;
         private const int MaxSpawnDepth = 8;
 
@@ -470,6 +469,9 @@ namespace Brovan.Core.Emulation.OS.Windows
             internal ulong PebAddress;
             internal ulong StartupParameters;
             internal uint MainThreadId;
+            internal MemberIncarnation Member;
+            private long Cell = GuestSession.NoCell;
+            private int Dropped;
 
             internal PendingLaunch(WinSysHelper Owner, in StartedProcess Started, string ImagePath, bool StartSuspended, uint ProcessFlags, List<HeldHandle> Holds)
             {
@@ -489,8 +491,29 @@ namespace Brovan.Core.Emulation.OS.Windows
                 GuestProcessLauncher.ReleaseHolds(Owner, Held);
             }
 
+            // The startup task stores the cell, and a launch dropped before or after that releases it once.
+            internal void StoreCell(long Opened)
+            {
+                Interlocked.Exchange(ref Cell, Opened);
+                if (Volatile.Read(ref Dropped) != 0)
+                    GuestSession.ReleaseCell(TakeCell());
+            }
+
+            internal long TakeCell() => Interlocked.Exchange(ref Cell, GuestSession.NoCell);
+
+            // Can run under SchedulerLock, so the release waits in the session queue.
+            internal void Drop()
+            {
+                Interlocked.Exchange(ref Dropped, 1);
+                GuestSession.QueueCellRelease(TakeCell());
+            }
+
             // NT finishes a create before the creating thread ends, so the child keeps running.
-            void IAbandonableWork.Abandon() => ReleaseHolds();
+            void IAbandonableWork.Abandon()
+            {
+                ReleaseHolds();
+                Drop();
+            }
         }
 
         internal static void ReleaseHolds(WinSysHelper Owner, List<HeldHandle> Holds)
@@ -549,8 +572,10 @@ namespace Brovan.Core.Emulation.OS.Windows
         {
             try
             {
-                Launch.Ready = WaitForStartup(Launch.Started, Environment.TickCount64 + StartupTimeoutMilliseconds, CancellationToken.None,
-                    out Launch.ProcessId, out _, out Launch.PebAddress, out Launch.StartupParameters, out Launch.MainThreadId);
+                Launch.Ready = WaitForStartup(Launch.Started, Environment.TickCount64 + StartupTimeoutMilliseconds, CancellationToken.None, true,
+                    out Launch.ProcessId, out _, out Launch.PebAddress, out Launch.StartupParameters, out Launch.MainThreadId, out Launch.Member,
+                    out long Cell);
+                Launch.StoreCell(Cell);
             }
             catch (Exception Error)
             {
@@ -595,7 +620,8 @@ namespace Brovan.Core.Emulation.OS.Windows
                 PrimaryToken = ChildToken,
                 MainThreadId = Launch.MainThreadId,
                 ImageInformation = ImageInformation,
-                Remote = RemoteGuestProcess.Adopt(Launch.ProcessId, Started.HostProcess, Instance, Launch.PebAddress, Launch.StartupParameters),
+                Remote = RemoteGuestProcess.Adopt(Launch.ProcessId, Launch.Member, Launch.TakeCell(), Started.HostProcess, Instance, Launch.PebAddress,
+                    Launch.StartupParameters),
             };
 
             Instance.WinHelper.ClaimProcessId(Launch.ProcessId);
@@ -722,8 +748,27 @@ namespace Brovan.Core.Emulation.OS.Windows
             try
             {
                 System.IO.Directory.CreateDirectory(GuestSession.Directory);
-                InheritPath = ProcessInheritance.PathFor(SpawnToken);
-                File.WriteAllBytes(InheritPath, InheritRecord);
+
+                // A token that names the record of a launch still starting is drawn again.
+                for (int Attempt = 0; ; Attempt++)
+                {
+                    string Candidate = ProcessInheritance.PathFor(SpawnToken);
+                    FileStream Record;
+                    try
+                    {
+                        Record = new FileStream(Candidate, FileMode.CreateNew, FileAccess.Write);
+                    }
+                    catch (IOException) when (Attempt < 3 && File.Exists(Candidate))
+                    {
+                        SpawnToken = NextSpawnToken();
+                        continue;
+                    }
+
+                    InheritPath = Candidate;
+                    using (Record)
+                        Record.Write(InheritRecord);
+                    break;
+                }
             }
             catch (Exception Error)
             {
@@ -845,24 +890,29 @@ namespace Brovan.Core.Emulation.OS.Windows
             return HostProcess != null;
         }
 
-        // Only has to be unique among the live members of one session.
+        // A creator also finds an exited child by its token, so no token may repeat, also in a session made again.
         private static uint NextSpawnToken()
         {
-            uint Token = unchecked((uint)((Environment.ProcessId << 8) + Interlocked.Increment(ref _spawnCounter)));
-            return Token == 0 ? 1u : Token;
+            uint Token;
+            do
+                Token = (uint)System.Security.Cryptography.RandomNumberGenerator.GetInt32(int.MinValue, int.MaxValue);
+            while (Token == 0);
+
+            return Token;
         }
 
         /// <summary>
         /// The child only owns a PEB and answers cross-process requests once its emulator booted, and the creating
         /// kernel32 uses both as soon as this returns. Windows hands back an address space that already exists.
         /// </summary>
-        internal static bool WaitForStartup(in StartedProcess Started, long Deadline, CancellationToken Cancel, out uint ProcessId, out uint HostProcessId,
-            out ulong PebAddress, out ulong StartupParameters, out uint MainThreadId)
+        /// <param name="OpenCell">Opens an exit cell for a caller that will hold the child as a process object.</param>
+        internal static bool WaitForStartup(in StartedProcess Started, long Deadline, CancellationToken Cancel, bool OpenCell, out uint ProcessId,
+            out uint HostProcessId, out ulong PebAddress, out ulong StartupParameters, out uint MainThreadId, out MemberIncarnation Member, out long Cell)
         {
             try
             {
-                return PollStartup(Started.HostProcess, Started.SpawnToken, Deadline, Cancel, out ProcessId, out HostProcessId, out PebAddress,
-                    out StartupParameters, out MainThreadId);
+                return PollStartup(Started.HostProcess, Started.SpawnToken, Deadline, Cancel, OpenCell, out ProcessId, out HostProcessId, out PebAddress,
+                    out StartupParameters, out MainThreadId, out Member, out Cell);
             }
             finally
             {
@@ -870,13 +920,14 @@ namespace Brovan.Core.Emulation.OS.Windows
             }
         }
 
-        private static bool PollStartup(Process HostProcess, uint SpawnToken, long Deadline, CancellationToken Cancel, out uint ProcessId, out uint HostProcessId,
-            out ulong PebAddress, out ulong StartupParameters, out uint MainThreadId)
+        private static bool PollStartup(Process HostProcess, uint SpawnToken, long Deadline, CancellationToken Cancel, bool OpenCell, out uint ProcessId,
+            out uint HostProcessId, out ulong PebAddress, out ulong StartupParameters, out uint MainThreadId, out MemberIncarnation Member, out long Cell)
         {
             long HoldLimit = 0;
             while (true)
             {
-                if (GuestSession.TryResolveSpawn(SpawnToken, out ProcessId, out HostProcessId, out PebAddress, out StartupParameters, out MainThreadId))
+                if (GuestSession.TryResolveSpawn(SpawnToken, OpenCell, out ProcessId, out HostProcessId, out PebAddress, out StartupParameters, out MainThreadId,
+                        out Member, out Cell))
                     return true;
 
                 long Now = Environment.TickCount64;
@@ -888,7 +939,13 @@ namespace Brovan.Core.Emulation.OS.Windows
                         Deadline = Now + StartupHoldGraceMilliseconds;
                 }
 
-                if ((HostProcess != null && HostProcess.HasExited) || Now >= Deadline || Cancel.IsCancellationRequested)
+                // A child can publish startup and exit between the lookup and this check, so an exited host gets one more.
+                bool HostExited = HostProcess != null && HostProcess.HasExited;
+                if (HostExited && GuestSession.TryResolveSpawn(SpawnToken, OpenCell, out ProcessId, out HostProcessId, out PebAddress, out StartupParameters,
+                        out MainThreadId, out Member, out Cell))
+                    return true;
+
+                if (HostExited || Now >= Deadline || Cancel.IsCancellationRequested)
                 {
                     ProcessId = 0;
                     HostProcessId = 0;

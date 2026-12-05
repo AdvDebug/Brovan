@@ -71,20 +71,22 @@ namespace Brovan.Core.Emulation.OS.Windows
             Busy,
             Unavailable,
             TooLarge,
+            TargetGone,
         }
 
-        internal static Claim TryPost(int Slot, SessionOperation Operation, ulong Address, ulong Argument, ReadOnlySpan<byte> Input, int OutputLength,
-            out uint Sequence)
+        internal static Claim TryPost(in MemberIncarnation Target, SessionOperation Operation, ulong Address, ulong Argument, ReadOnlySpan<byte> Input,
+            int OutputLength, out uint Sequence)
         {
             Sequence = 0;
             if (Input.Length > MaxPayloadBytes || OutputLength > MaxPayloadBytes)
                 return Claim.TooLarge;
 
-            return TryClaim(Slot, LaneOffset(TargetOffset(Slot), GuestSession.OwnSlot), Operation, Address, Argument, Input, OutputLength, out Sequence);
+            return TryClaim(Target, LaneOffset(TargetOffset(Target.Slot), GuestSession.OwnSlot), Operation, Address, Argument, Input, OutputLength,
+                out Sequence);
         }
 
         // True once the request ended, also when another sender took over the shared lane.
-        internal static bool TryTakeAnswer(int Slot, uint Sequence, Span<byte> Output, out MailboxOutcome Outcome, out NTSTATUS Status,
+        internal static bool TryTakeAnswer(in MemberIncarnation Target, uint Sequence, Span<byte> Output, out MailboxOutcome Outcome, out NTSTATUS Status,
             out int OutputLength, out ulong Result)
         {
             Outcome = MailboxOutcome.TimedOut;
@@ -99,22 +101,23 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return true;
             }
 
-            int Lane = LaneOffset(TargetOffset(Slot), GuestSession.OwnSlot);
+            int Lane = LaneOffset(TargetOffset(Target.Slot), GuestSession.OwnSlot);
             return Mapping.ReadUInt32(Lane + AnswerSequenceOffset) == Sequence &&
-                TrySettle(Lane, Sequence, MailboxOutcome.TimedOut, false, Output, out Outcome, out Status, out OutputLength, out Result);
+                TrySettle(Target, Lane, Sequence, MailboxOutcome.TimedOut, false, Output, out Outcome, out Status, out OutputLength, out Result);
         }
 
         // An answer that already arrived is still taken. Otherwise the target undoes what it made for the request.
-        internal static MailboxOutcome Abandon(int Slot, uint Sequence, MailboxOutcome Reason, Span<byte> Output, out NTSTATUS Status, out int OutputLength,
-            out ulong Result)
+        internal static MailboxOutcome Abandon(in MemberIncarnation Target, uint Sequence, MailboxOutcome Reason, Span<byte> Output, out NTSTATUS Status,
+            out int OutputLength, out ulong Result)
         {
-            TrySettle(LaneOffset(TargetOffset(Slot), GuestSession.OwnSlot), Sequence, Reason, true, Output, out MailboxOutcome Outcome, out Status,
-                out OutputLength, out Result);
+            TrySettle(Target, LaneOffset(TargetOffset(Target.Slot), GuestSession.OwnSlot), Sequence, Reason, true, Output, out MailboxOutcome Outcome,
+                out Status, out OutputLength, out Result);
             return Outcome;
         }
 
-        private static bool TrySettle(int Lane, uint Sequence, MailboxOutcome Abandoned, bool Final, Span<byte> Output, out MailboxOutcome Outcome,
-            out NTSTATUS Status, out int OutputLength, out ulong Result)
+        // Only under the lock, because a slot that passed on has its lanes reset, and only the lock shows who holds it.
+        private static bool TrySettle(in MemberIncarnation Target, int Lane, uint Sequence, MailboxOutcome Abandoned, bool Final, Span<byte> Output,
+            out MailboxOutcome Outcome, out NTSTATUS Status, out int OutputLength, out ulong Result)
         {
             Outcome = Abandoned;
             Status = NTSTATUS.STATUS_SUCCESS;
@@ -122,19 +125,24 @@ namespace Brovan.Core.Emulation.OS.Windows
             Result = 0;
 
             using SessionLock Lock = Final ? AcquireToSettle() : GuestSession.Acquire();
+            if (!Lock.Held)
+                return Final;
+
             SessionMapping? Mapping = _mapping;
             if (Mapping == null)
                 return true;
+
+            if (!GuestSession.HasIncarnationLocked(Target, false))
+            {
+                Outcome = MailboxOutcome.TargetGone;
+                return true;
+            }
 
             // Another sender took over the shared lane after this request sat unanswered for a full timeout.
             if (Mapping.ReadUInt32(Lane + RequestSequenceOffset) != Sequence)
                 return true;
 
-            // WriteAnswer publishes its sequence last, so an answer seen without the lock is complete.
             bool Answered = Mapping.ReadUInt32(Lane + AnswerSequenceOffset) == Sequence;
-            if (!Lock.Held && !Answered)
-                return Final;
-
             if (!Answered)
             {
                 Mapping.WriteUInt32(Lane + ReleasedSequenceOffset, Sequence);
@@ -152,13 +160,16 @@ namespace Brovan.Core.Emulation.OS.Windows
             return true;
         }
 
-        private static Claim TryClaim(int Slot, int Lane, SessionOperation Operation, ulong Address, ulong Argument, ReadOnlySpan<byte> Input,
-            int OutputLength, out uint Sequence)
+        private static Claim TryClaim(in MemberIncarnation Target, int Lane, SessionOperation Operation, ulong Address, ulong Argument,
+            ReadOnlySpan<byte> Input, int OutputLength, out uint Sequence)
         {
             Sequence = 0;
             using SessionLock Lock = GuestSession.Acquire();
             if (!Lock.Held || !TryOpen())
                 return Claim.Unavailable;
+
+            if (!GuestSession.HasIncarnationLocked(Target, true))
+                return Claim.TargetGone;
 
             SessionMapping Mapping = _mapping!;
             uint Last = Mapping.ReadUInt32(Lane + RequestSequenceOffset);
@@ -175,7 +186,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             Sequence = Last + 1;
             Mapping.WriteUInt32(Lane + RequestSequenceOffset, Sequence);
-            SessionPump.Ring(Slot);
+            SessionPump.Ring(Target.Slot);
             return Claim.Claimed;
         }
 
