@@ -2795,6 +2795,8 @@ namespace Brovan.Core.Emulation.OS.Windows
         internal RPC.Ports.BaseSrvNlsUserInfo NlsUserInfo;
         internal Warbird? Warbird;
         internal HandleManager HandleManager;
+        internal HostJobs HostJobs;
+        internal readonly RPC.Ports.ScmServices Services = new RPC.Ports.ScmServices();
         private static string WinRegPath = Path.Combine(AppContext.BaseDirectory, "WinReg");
         public RegistryManager RegManager = new RegistryManager(WinRegPath);
         /// <summary>
@@ -3514,6 +3516,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             HostUserTimeAtBoot = HostProcess.UserProcessorTime;
             HostKernelTimeAtBoot = HostProcess.PrivilegedProcessorTime;
             HandleManager = new HandleManager(Emulator);
+            HostJobs = new HostJobs(Emulator.WakeSignal);
             SyntheticVolumeGuid = Guid.NewGuid().ToString("D").ToLowerInvariant();
             SyntheticVolumeGuidSymbolicLink = $"\\??\\Volume{{{SyntheticVolumeGuid}}}";
             SyntheticVolumeWin32GuidPath = $"\\\\?\\Volume{{{SyntheticVolumeGuid}}}\\";

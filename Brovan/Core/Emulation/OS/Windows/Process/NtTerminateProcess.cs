@@ -61,6 +61,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             Utils.SetGuestExitCode(Guests.WindowsGuest.PublishExit(ExitCode));
             TerminateThreads(Instance, ExitCode, false);
             Instance.WinHelper.HideDesktopWindow();
+            Instance.MarkGuestEnded();
             Instance.StopEmulation();
         }
 

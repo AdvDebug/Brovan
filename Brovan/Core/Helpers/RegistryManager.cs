@@ -323,6 +323,12 @@ namespace Brovan.Core.Helpers
             return Reader.TryOpenPath(RelativePath, out RegistryHiveReader.HiveKey Key) && Reader.TryGetValue(Key, Name, out Value);
         }
 
+        internal bool TryGetValueLength(string RelativePath, string Name, out int Length)
+        {
+            Length = 0;
+            return Reader.TryOpenPath(RelativePath, out RegistryHiveReader.HiveKey Key) && Reader.TryGetValueLength(Key, Name, out Length);
+        }
+
         internal void RefreshAfterWrite(string RemovedPath)
         {
             Length = Writer.FileLength;
@@ -747,6 +753,21 @@ namespace Brovan.Core.Helpers
             }
 
             return false;
+        }
+
+        public bool TryGetValueLength(HiveKey Key, string Name, out int Length)
+        {
+            Length = 0;
+            if (!Refresh(Key))
+                return false;
+
+            HiveKey Local = Key;
+            EnsureValuesParsed(ref Local);
+            if (Local.Values == null || !Local.Values.TryGetValue(Name ?? string.Empty, out RawHiveValue Raw))
+                return false;
+
+            Length = Raw.DataLength;
+            return true;
         }
 
         public bool TryGetValue(HiveKey Key, string Name, out ValueNode Value)

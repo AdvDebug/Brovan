@@ -1237,8 +1237,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         internal static void ReleaseRemote(BinaryEmulator Instance)
         {
-            while (DeferredAnswers.Count != 0)
-                AbandonDeferredAnswer(Instance, DeferredAnswers[DeferredAnswers.Count - 1], WakeSender: false);
+            AbandonAllDeferredAnswers(Instance);
 
             foreach (WinPort Port in PublishedPorts.ToArray())
                 Withdraw(Port);

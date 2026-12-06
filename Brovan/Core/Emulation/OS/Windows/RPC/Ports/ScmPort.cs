@@ -6,8 +6,17 @@ using Brovan.Core.Settings;
 
 namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
 {
+    // The service database attachment of one emulator. Calls open it off KernelLock, the guest-end release disposes it.
+    internal sealed class ScmServices
+    {
+        internal readonly object Sync = new();
+        internal ScmDatabase Database;
+        internal bool Failed;
+        internal bool ReleaseRegistered;
+    }
+
     // The service control manager's ntsvcs endpoint. Reads are answered under KernelLock. A call that changes the
-    // service database runs off KernelLock under the SYSTEM hive lock (ScmDatabase) and is answered from the pass.
+    // service database is a host job (HostJobs) under the SYSTEM hive lock (ScmDatabase), answered from the pass.
     public static class ScmPortHandler
     {
         public const string PortName = "\\RPC Control\\ntsvcs";
@@ -133,10 +142,11 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
             internal int Record { get; init; }
             internal ulong Lifetime { get; init; }
 
+            // A context that is not host-served holds a cleanup slot, which pays for this release.
             internal override void Rundown(BinaryEmulator Instance)
             {
                 if (!HostServed)
-                    Queue(new ScmWork { Kind = WorkKind.Release, Record = Record, Lifetime = Lifetime }, Instance);
+                    StartRelease(Instance, Record, Lifetime);
             }
         }
 
@@ -164,8 +174,8 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
             internal ushort Machine;
         }
 
-        // A call that runs off KernelLock. The task fills the results, and Advance applies them under KernelLock.
-        private sealed class ScmWork
+        // A call that runs off KernelLock. RunAsync fills the results, and Complete answers under KernelLock.
+        private sealed class ScmWork : HostJob
         {
             internal WorkKind Kind;
             internal LrpcMessage Request;
@@ -176,6 +186,12 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
             internal ServiceConfig Config;
             internal byte[] DependencyBytes;
             internal Hive SystemHive;
+            internal ScmServices Services;
+            internal HostJobs Jobs;
+
+            // An Open or Create holds the cleanup slot that its service context, or its release, takes over.
+            internal bool HoldsCleanup;
+            internal bool SlotHanded;
 
             internal uint Error;
             internal int Record = -1;
@@ -184,24 +200,59 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
             internal byte[] Descriptor;
             internal readonly List<HiveChange> Changes = new List<HiveChange>();
             internal string MountPoint;
-            internal int Done;
+
+            internal override Task RunAsync(CancellationToken Token)
+            {
+                Run(this);
+                return Task.CompletedTask;
+            }
+
+            internal override void Complete(BinaryEmulator Instance)
+            {
+                try
+                {
+                    if (Changes.Count != 0 && MountPoint != null)
+                        Instance.WinHelper.NoteHiveChanges(MountPoint, Changes);
+
+                    if (Failure != null)
+                    {
+                        Utils.LogError($"[-] SCM: a service database call failed: {Failure.Message}");
+                        Error = ErrorNotEnoughMemory;
+                    }
+
+                    CompleteWork(this, Instance);
+                }
+                finally
+                {
+                    if (HoldsCleanup && !SlotHanded)
+                        HandOffSlot(this, Instance, Delivered: false);
+                }
+            }
+
+            // The guest has ended, so a reference this call took has no handle to go to.
+            internal override void Discard()
+            {
+                try
+                {
+                    if (Failure == null && Error == ErrorSuccess && Record >= 0 && Kind is WorkKind.Open or WorkKind.Create)
+                        Run(new ScmWork { Kind = WorkKind.Release, Record = Record, Lifetime = Lifetime, SystemHive = SystemHive, Services = Services });
+                }
+                finally
+                {
+                    if (HoldsCleanup)
+                        Jobs.ReturnCleanup();
+                }
+            }
         }
 
-        private static readonly List<ScmWork> Pending = new List<ScmWork>();
-        private static readonly object TaskSync = new();
-        private static readonly List<Task> Tasks = new List<Task>();
-        private static bool Closed;
-        private static int Finished;
+        // A self-relative descriptor: the header, two SIDs of at most 15 subauthorities and two ACLs, each sized by a USHORT.
+        private const int MaximumDescriptorBytes = 20 + 2 * 68 + 2 * ushort.MaxValue;
 
-        private static readonly object DatabaseSync = new();
-        private static ScmDatabase Database;
-        private static bool DatabaseFailed;
+        // The request, its strings decoded, the change list and, for an open, the descriptor.
+        private static long RetainedBytes(in LrpcMessage Message, WorkKind Kind)
+            => 3L * Message.StubData.Length + 4096 + (Kind == WorkKind.Open ? MaximumDescriptorBytes : 0);
 
-        private const int ShutdownWaitMilliseconds = 10000;
-
-        internal static bool HasFinishedWork => Volatile.Read(ref Finished) != 0;
-
-        internal static bool HasPendingWork => Pending.Count != 0;
+        private const int ReleaseLockAttempts = 3;
 
         // Other interfaces share this port, so anything not served here returns false.
         internal static bool TryHandle(WinPort Port, PortReply Served, in LrpcMessage Message, BinaryEmulator Instance, out byte[] Reply)
@@ -320,7 +371,18 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
                 return ReplyWithNewContext(Client, Message, new ServiceContext { Name = Known, Access = Granted, HostServed = true });
             }
 
-            return Defer(Served, Message, Instance, new ScmWork { Kind = WorkKind.Open, Client = Client, Caller = Caller, Desired = Desired, Config = new ServiceConfig { Name = Name } });
+            if (!Instance.WinHelper.HostJobs.TryReserveCleanup())
+                return BuildHandleReply(Message, default, ErrorNotEnoughMemory);
+
+            return Defer(Served, Message, Instance, new ScmWork
+            {
+                Kind = WorkKind.Open,
+                Client = Client,
+                Caller = Caller,
+                Desired = Desired,
+                Config = new ServiceConfig { Name = Name },
+                HoldsCleanup = true,
+            });
         }
 
         // The checks and their order follow ScCreateServiceRpc and ScCreateService.
@@ -378,12 +440,16 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
             if ((Desired & MaximumAllowed) != 0)
                 Desired = (Desired & ~MaximumAllowed & ~AccessSystemSecurity) | GenericAll;
 
+            if (!Instance.WinHelper.HostJobs.TryReserveCleanup())
+                return BuildCreateReply(Message, Config.TagRequested, 0, default, ErrorNotEnoughMemory);
+
             return Defer(Served, Message, Instance, new ScmWork
             {
                 Kind = WorkKind.Create,
                 Client = Client,
                 Desired = NtAccessCheck.ApplyGenericMapping(Desired, ServiceMapping.GenericRead, ServiceMapping.GenericWrite, ServiceMapping.GenericExecute, ServiceMapping.GenericAll),
                 Config = Config,
+                HoldsCleanup = true,
             });
         }
 
@@ -625,70 +691,69 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
             if (Closed is not ServiceContext { HostServed: false } Service)
                 return BuildHandleReply(Message, default, ErrorSuccess);
 
-            // A service waiting for deletion goes with its last handle, so the close answers after the release.
-            byte[] Fault = Defer(Served, Message, Instance, new ScmWork { Kind = WorkKind.Release, Client = Client, Record = Service.Record, Lifetime = Service.Lifetime });
-            if (Fault != null)
+            // A service waiting for deletion goes with its last handle, so the close answers after the release. The
+            // kept request must fit the cleanup slot.
+            ScmWork Release = new ScmWork { Kind = WorkKind.Release, Client = Client, Record = Service.Record, Lifetime = Service.Lifetime };
+            if (Message.StubData.Length > HostJobs.CleanupSlotBytes / 2 || Served.TakeDeferredAnswer() is not DeferredAnswer Answer)
+            {
                 Service.Rundown(Instance);
-            return Fault;
+                return BuildHandleReply(Message, default, ErrorSuccess);
+            }
+
+            Release.Answer = Answer;
+            return Start(Served, Message, Instance, Release, UsesReservation: true);
         }
 
         private static byte[] Defer(PortReply Served, in LrpcMessage Message, BinaryEmulator Instance, ScmWork Work)
         {
-            Work.Request = Message;
-            Work.SystemHive = FindSystemHive(Instance);
             Work.Answer = Served.TakeDeferredAnswer();
             if (Work.Answer == null)
             {
                 Utils.LogError($"[-] SCM: svcctl call {Message.ProcNumber} cannot wait for its answer here.");
+                if (Work.HoldsCleanup)
+                    Instance.WinHelper.HostJobs.ReturnCleanup();
                 return LrpcPacket.BuildFault(Message, LrpcPacket.RpcSServerUnavailable);
             }
 
-            if (!Queue(Work, Instance))
-            {
-                AlpcMessaging.AbandonDeferredAnswer(Instance, Work.Answer, WakeSender: false);
-                Served.Deferred = null;
-                return LrpcPacket.BuildFault(Message, LrpcPacket.RpcSServerUnavailable);
-            }
-
-            return null;
+            return Start(Served, Message, Instance, Work, UsesReservation: false);
         }
 
-        private static bool Queue(ScmWork Work, BinaryEmulator Instance)
+        private static byte[] Start(PortReply Served, in LrpcMessage Message, BinaryEmulator Instance, ScmWork Work, bool UsesReservation)
         {
-            Work.SystemHive ??= FindSystemHive(Instance);
-            WakeSignal Wake = Instance.WakeSignal;
-            lock (TaskSync)
+            Work.Request = Message;
+            Prepare(Instance, Work);
+            bool Started = UsesReservation ? Work.Jobs.TryStartCleanup(Work) : Work.Jobs.TryStart(Work, RetainedBytes(Message, Work.Kind));
+            if (Started)
+                return null;
+
+            if (Work.HoldsCleanup)
+                Instance.WinHelper.HostJobs.ReturnCleanup();
+            AlpcMessaging.AbandonDeferredAnswer(Instance, Work.Answer, WakeSender: false);
+            Served.Deferred = null;
+            return LrpcPacket.BuildFault(Message, LrpcPacket.RpcSServerUnavailable);
+        }
+
+        // Under KernelLock. The first call of this emulator registers the release that runs at guest end.
+        private static void Prepare(BinaryEmulator Instance, ScmWork Work)
+        {
+            ScmServices Services = Instance.WinHelper.Services;
+            Work.Services = Services;
+            Work.Jobs = Instance.WinHelper.HostJobs;
+            Work.SystemHive = FindSystemHive(Instance);
+            if (!Services.ReleaseRegistered)
             {
-                if (Closed)
-                    return false;
-
-                // A release gives back a reference, so it is always taken.
-                if (Work.Kind != WorkKind.Release && Pending.Count >= MemoryBudget.ScmPendingWork)
-                    return false;
-
-                Pending.Add(Work);
-                Tasks.RemoveAll(Each => Each.IsCompleted);
-                Tasks.Add(Task.Run(() =>
-                {
-                    try
-                    {
-                        Run(Work);
-                    }
-                    catch (Exception Error)
-                    {
-                        Utils.LogError($"[-] SCM: a service database call failed: {Error.Message}");
-                        Work.Error = ErrorNotEnoughMemory;
-                    }
-                    finally
-                    {
-                        Volatile.Write(ref Work.Done, 1);
-                        Interlocked.Increment(ref Finished);
-                        Wake.Bump();
-                    }
-                }));
+                Services.ReleaseRegistered = true;
+                Work.Jobs.RegisterRelease(() => ReleaseDatabase(Services));
             }
+        }
 
-            return true;
+        // Under KernelLock. The caller's cleanup slot pays for the job; a refused start leaves the reference to the
+        // guest-end release.
+        private static void StartRelease(BinaryEmulator Instance, int Record, ulong Lifetime)
+        {
+            ScmWork Release = new ScmWork { Kind = WorkKind.Release, Record = Record, Lifetime = Lifetime };
+            Prepare(Instance, Release);
+            Release.Jobs.TryStartCleanup(Release);
         }
 
         private static Hive FindSystemHive(BinaryEmulator Instance)
@@ -702,24 +767,24 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
             return null;
         }
 
-        private static ScmDatabase OpenDatabase(Hive SystemHive)
+        private static ScmDatabase OpenDatabase(ScmServices Attached, Hive SystemHive)
         {
-            lock (DatabaseSync)
+            lock (Attached.Sync)
             {
-                if (Database == null && !DatabaseFailed && SystemHive != null)
+                if (Attached.Database == null && !Attached.Failed && SystemHive != null)
                 {
-                    Database = ScmDatabase.Open(SystemHive, out bool LockTimedOut);
-                    DatabaseFailed = Database == null && !LockTimedOut;
+                    Attached.Database = ScmDatabase.Open(SystemHive, out bool LockTimedOut);
+                    Attached.Failed = Attached.Database == null && !LockTimedOut;
                 }
 
-                return Database;
+                return Attached.Database;
             }
         }
 
         // Off KernelLock, under the SYSTEM hive lock only.
         private static void Run(ScmWork Work)
         {
-            ScmDatabase Services = OpenDatabase(Work.SystemHive);
+            ScmDatabase Services = OpenDatabase(Work.Services, Work.SystemHive);
             if (Services == null)
             {
                 Work.Error = ErrorNotEnoughMemory;
@@ -727,7 +792,14 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
             }
 
             Work.MountPoint = Services.MountPoint;
-            if (!Services.Enter(Work.Changes))
+
+            // A release must not be lost to a busy hive, so it tries again before it gives up.
+            int Attempts = Work.Kind == WorkKind.Release ? ReleaseLockAttempts : 1;
+            bool Entered = false;
+            for (int Attempt = 0; Attempt < Attempts && !Entered; Attempt++)
+                Entered = Services.Enter(Work.Changes);
+
+            if (!Entered)
             {
                 Utils.LogError("[-] SCM: the SYSTEM hive lock is not available.");
                 Work.Error = ErrorNotEnoughMemory;
@@ -797,6 +869,14 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
                 Services.SetFlags(Record, Services.FlagsOf(Record) & ~ScmDatabase.FlagDeletePending);
             }
 
+            string SecurityKey = ScmDatabase.KeyPath(Name) + "\\Security";
+            if (Services.View.TryGetValueLength(SecurityKey, SecurityValue, out int DescriptorLength) && DescriptorLength > MaximumDescriptorBytes)
+                return ErrorNotEnoughMemory;
+
+            byte[] Descriptor = Services.View.TryGetValue(SecurityKey, SecurityValue, out ValueNode Security) && Security.Data != null
+                ? Security.Data
+                : DefaultServiceDescriptor;
+
             if (Record < 0)
                 Record = Services.ClaimRecord(Name, out _);
             if (Record < 0 || !Services.AddReference(Record))
@@ -804,9 +884,7 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
 
             Work.Record = Record;
             Work.Lifetime = Services.LifetimeOf(Record);
-            Work.Descriptor = Services.View.TryGetValue(ScmDatabase.KeyPath(Name) + "\\Security", SecurityValue, out ValueNode Security) && Security.Data != null
-                ? Security.Data
-                : DefaultServiceDescriptor;
+            Work.Descriptor = Descriptor;
             Work.Config.Name = Services.NameOf(Record);
             return ErrorSuccess;
         }
@@ -958,25 +1036,22 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
             return ErrorSuccess;
         }
 
-        // Under KernelLock, from the pass, after a task bumped WakeSignal.
-        internal static void Advance(BinaryEmulator Instance)
+        // Under KernelLock. The slot of an Open or Create goes to its delivered context, else it pays for the release of
+        // the reference the call took, else it goes back. Exactly once.
+        private static void HandOffSlot(ScmWork Work, BinaryEmulator Instance, bool Delivered)
         {
-            for (int Index = 0; Index < Pending.Count; Index++)
-            {
-                ScmWork Work = Pending[Index];
-                if (Volatile.Read(ref Work.Done) == 0)
-                    continue;
+            Work.SlotHanded = true;
+            if (Delivered)
+                return;
 
-                Pending.RemoveAt(Index--);
-                Interlocked.Decrement(ref Finished);
-                if (Work.Changes.Count != 0 && Work.MountPoint != null)
-                    Instance.WinHelper.NoteHiveChanges(Work.MountPoint, Work.Changes);
-
-                Complete(Work, Instance);
-            }
+            if (Work.Record >= 0)
+                StartRelease(Instance, Work.Record, Work.Lifetime);
+            else
+                Work.Jobs.ReturnCleanup();
         }
 
-        private static void Complete(ScmWork Work, BinaryEmulator Instance)
+        // Under KernelLock, from the pass.
+        private static void CompleteWork(ScmWork Work, BinaryEmulator Instance)
         {
             if (Work.Answer == null)
                 return;
@@ -995,26 +1070,33 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
                     Span<byte> Cookie = stackalloc byte[Ndr20Writer.ContextHandleSize];
                     Cookie.Clear();
                     ServiceContext Context = null;
-                    if (Error == ErrorSuccess)
+                    bool Delivered = false;
+                    try
                     {
-                        Context = new ServiceContext { Name = Work.Config.Name, Access = Granted, Record = Work.Record, Lifetime = Work.Lifetime };
-                        if (Work.Client.Handles <= 0 || !Work.Client.Contexts.TryAdd(Context, MemoryBudget.ScmClientContexts, Cookie))
+                        if (Error == ErrorSuccess)
                         {
-                            Context = null;
-                            Error = ErrorNotEnoughMemory;
+                            Context = new ServiceContext { Name = Work.Config.Name, Access = Granted, Record = Work.Record, Lifetime = Work.Lifetime };
+                            if (Work.Client.Handles <= 0 || !Work.Client.Contexts.TryAdd(Context, MemoryBudget.ScmClientContexts, Cookie))
+                            {
+                                Context = null;
+                                Error = ErrorNotEnoughMemory;
+                            }
                         }
+
+                        byte[] Reply = Work.Kind == WorkKind.Create
+                            ? BuildCreateReply(Message, Work.Config.TagRequested, Work.Tag, Cookie, Error)
+                            : BuildHandleReply(Message, Cookie, Error);
+
+                        Delivered = Work.Answer.Send(Instance, Reply);
+                    }
+                    finally
+                    {
+                        if (Context != null && !Delivered)
+                            Work.Client.Contexts.TryRemove(Cookie, out _);
+
+                        HandOffSlot(Work, Instance, Context != null && Delivered);
                     }
 
-                    byte[] Reply = Work.Kind == WorkKind.Create
-                        ? BuildCreateReply(Message, Work.Config.TagRequested, Work.Tag, Cookie, Error)
-                        : BuildHandleReply(Message, Cookie, Error);
-
-                    bool Delivered = Work.Answer.Send(Instance, Reply);
-                    if (Context != null && !Delivered)
-                        Work.Client.Contexts.TryRemove(Cookie, out _);
-
-                    if (Work.Record >= 0 && (Context == null || !Delivered))
-                        Queue(new ScmWork { Kind = WorkKind.Release, Record = Work.Record, Lifetime = Work.Lifetime }, Instance);
                     break;
                 }
 
@@ -1026,44 +1108,39 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
                     Work.Answer.Send(Instance, BuildTagReply(Message, Work.Config.TagRequested, Work.Tag, Work.Error));
                     break;
 
+                // NT closes the handle whatever happens to the service. A reference the release could not drop
+                // goes with the guest-end release.
                 default:
                     Work.Answer.Send(Instance, BuildHandleReply(Message, default, ErrorSuccess));
                     break;
             }
         }
 
-        // Before KernelLock is taken for teardown. Work still running ends, then this process's handles are given
-        // up, so a service it deleted goes with them.
-        internal static void Shutdown()
+        // At guest end, once every call has retired: this process's handles are given up, so a service it deleted goes
+        // with them. When the hive lock stays taken, its references stay until this host process ends.
+        private static void ReleaseDatabase(ScmServices Attached)
         {
-            Task[] Running;
-            lock (TaskSync)
-            {
-                Closed = true;
-                Running = Tasks.ToArray();
-                Tasks.Clear();
-            }
-
-            // A call still running keeps the table mapped. The references of this process then go when it is gone.
-            if (Running.Length != 0 && !Task.WaitAll(Running, ShutdownWaitMilliseconds))
-            {
-                Utils.LogError("[-] SCM: a service database call did not end at shutdown.");
-                return;
-            }
-
             ScmDatabase Services;
-            lock (DatabaseSync)
+            lock (Attached.Sync)
             {
-                Services = Database;
-                Database = null;
-                DatabaseFailed = true;
+                Services = Attached.Database;
+                Attached.Database = null;
+                Attached.Failed = true;
             }
 
             if (Services == null)
                 return;
 
             List<HiveChange> Changes = new List<HiveChange>();
-            if (Services.Enter(Changes))
+            bool Entered = false;
+            for (int Attempt = 0; Attempt < ReleaseLockAttempts && !Entered; Attempt++)
+                Entered = Services.Enter(Changes);
+
+            if (!Entered)
+            {
+                Utils.LogError("[-] SCM: the SYSTEM hive lock stayed taken, so this process keeps its service handles until it ends.");
+            }
+            else
             {
                 try
                 {

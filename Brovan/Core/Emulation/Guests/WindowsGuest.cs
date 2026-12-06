@@ -97,6 +97,9 @@ namespace Brovan.Core.Emulation.Guests
         private readonly WindowsBlobLaunchMode _blobLaunchMode;
         private SyscallDispatchTable<WinSyscallEntry> WinSyscallTable = SyscallDispatchTable<WinSyscallEntry>.Empty;
         private WinModule _ntdllModule;
+        private int _hostJobsEnded;
+        private bool _hostJobsDrained;
+        private const int HostJobDrainMilliseconds = 10000;
 
         private bool UsesDirectBlobStartup => IsBlob && _blobLaunchMode == WindowsBlobLaunchMode.Direct;
 
@@ -325,8 +328,10 @@ namespace Brovan.Core.Emulation.Guests
             OS.Windows.Win32k.Win32kDxgk.EndDisplayProbe();
             WinHelper.EndNetworkProbe();
             WinHelper.Composition.Compositor.End();
-            OS.Windows.RPC.Ports.RpcssLaunch.Shutdown();
-            OS.Windows.RPC.Ports.ScmPortHandler.Shutdown();
+
+            // A job still running may read the registry and the RPCSS table, so they stay until the process ends.
+            if (!EndHostJobs(Instance))
+                return;
 
             using (Instance.KernelLock.EnterScope())
             {
@@ -344,6 +349,39 @@ namespace Brovan.Core.Emulation.Guests
             }
 
             GuestSession.CloseCells();
+        }
+
+        public bool StaysEnded => true;
+
+        // Exit codes of paths that did not publish one are not recorded, so only the RPCSS region is given up here.
+        public void OnGuestEnded(BinaryEmulator Instance)
+        {
+            if (WinHelper == null)
+                return;
+
+            RpcssSessionTable.End();
+            EndHostJobs(Instance);
+        }
+
+        // Admission ends, every answer still owed is abandoned and every served context runs down while its cleanup
+        // can still start, then the jobs drain off KernelLock.
+        private bool EndHostJobs(BinaryEmulator Instance)
+        {
+            if (Interlocked.Exchange(ref _hostJobsEnded, 1) != 0)
+                return _hostJobsDrained;
+
+            using (Instance.KernelLock.EnterScope())
+            {
+                WinHelper.HostJobs.Close();
+                AlpcMessaging.EndServedClients(Instance);
+                OS.Windows.RPC.Ports.RpcssLaunch.ForgetAll();
+                WinHelper.HostJobs.Seal();
+            }
+
+            _hostJobsDrained = WinHelper.HostJobs.Drain(HostJobDrainMilliseconds);
+            if (!_hostJobsDrained)
+                Utils.LogError("[-] A host job did not end at guest end. Its result is given up when it ends.");
+            return _hostJobsDrained;
         }
 
         public void OnThreadTerminated(BinaryEmulator Instance, EmulatedThread Thread)
@@ -415,8 +453,8 @@ namespace Brovan.Core.Emulation.Guests
 
             SessionPump.Run(Instance);
 
-            if (OS.Windows.RPC.Ports.ScmPortHandler.HasFinishedWork)
-                OS.Windows.RPC.Ports.ScmPortHandler.Advance(Instance);
+            if (WinHelper.HostJobs.HasFinished)
+                WinHelper.HostJobs.Advance(Instance);
 
             if (RemoteCalls.HasPending)
                 RemoteCalls.Service(Instance);
@@ -439,7 +477,7 @@ namespace Brovan.Core.Emulation.Guests
         }
 
         public bool HostWorkDue(BinaryEmulator Instance)
-            => WinHelper == null || SessionPump.IsDue || OS.Windows.RPC.Ports.ScmPortHandler.HasFinishedWork || RemoteCalls.HasPending || AlpcMessaging.HasExpiredAnswers
+            => WinHelper == null || SessionPump.IsDue || WinHelper.HostJobs.HasFinished || RemoteCalls.HasPending || AlpcMessaging.HasExpiredAnswers
                 || WinHelper.PipeRequests.Count != 0
                 || WinHelper.AfdRequests.IsDue(Instance.EmulatedTickCount64) || WinHelper.AfdConnects.HasFinished || WinHelper.DxgkProcess.NeedsService
                 || WinHelper.Composition.NeedsService || Instance.IsWindowsTimerDue
@@ -447,7 +485,7 @@ namespace Brovan.Core.Emulation.Guests
 
         public bool AwaitsHostWork(BinaryEmulator Instance)
             => WinHelper != null && (Instance.HasActiveGetMessageWait() || Instance.HasPendingHostIo() || AlpcMessaging.HasRemoteWork || AlpcMessaging.HasDeferredAnswers
-                || RemoteCalls.HasPending || OS.Windows.RPC.Ports.ScmPortHandler.HasPendingWork
+                || RemoteCalls.HasPending || WinHelper.HostJobs.HasOutstanding
                 || WinHelper.Composition.Compositor.AwaitsHostWork);
 
         public void OnTerminationRequested(BinaryEmulator Instance)
@@ -457,6 +495,7 @@ namespace Brovan.Core.Emulation.Guests
 
             NtTerminateJobObject.CloseJobsOfExitingProcess(Instance);
             WinHelper.HideDesktopWindow();
+            Instance.MarkGuestEnded();
         }
 
         public void RefreshGuestClock(BinaryEmulator Instance) => WinHelper?.KuserSharedData?.RefreshIfUnhooked();
@@ -1177,6 +1216,7 @@ namespace Brovan.Core.Emulation.Guests
                             : (int)Registers.UC_X86_REG_RCX);
                         Instance.TriggerEventMessage($"[!] The Emulated Program asked to Fast-Fail at 0x{Instance.ReadRegister(Instance.IPRegister):X} with code {FailCode}.", LogFlags.General);
                     }
+                    Instance.MarkGuestEnded();
                     Instance.StopEmulation();
                     return true;
                 case 0x2C:

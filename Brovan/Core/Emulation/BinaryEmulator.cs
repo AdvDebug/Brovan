@@ -1190,6 +1190,8 @@ namespace Brovan.Core.Emulation
         internal int NextThreadId = 1;
         internal volatile bool EscapeScheduler;
         private int TerminationRequested;
+        private int GuestEnded;
+        private int GuestEndReported;
 
         internal int CurrentThreadId { get => Worker.CurrentThreadId; set => Worker.CurrentThreadId = value; }
         private bool SchedulerRefreshRequested { get => Worker.RefreshRequested; set => Worker.RefreshRequested = value; }
@@ -3937,6 +3939,36 @@ namespace Brovan.Core.Emulation
 
         public bool RunMlfqScheduler(uint BaseQuantumInstructions = 200000, int Levels = 4, ulong MaxTotalInstructions = 0, uint MaxSlices = 0, long AgingThresholdSlices = 50)
         {
+            if (HasEndedForGood)
+            {
+                TriggerDebugMessage("scheduler: the guest has ended");
+                return false;
+            }
+
+            if (Volatile.Read(ref GuestEndReported) != 0)
+            {
+                Volatile.Write(ref GuestEnded, 0);
+                Volatile.Write(ref GuestEndReported, 0);
+            }
+
+            try
+            {
+                return RunMlfqSchedulerUntilStop(BaseQuantumInstructions, Levels, MaxTotalInstructions, MaxSlices, AgingThresholdSlices);
+            }
+            catch
+            {
+                MarkGuestEnded();
+                throw;
+            }
+            finally
+            {
+                if (Volatile.Read(ref GuestEnded) != 0 && Interlocked.Exchange(ref GuestEndReported, 1) == 0)
+                    Guest?.OnGuestEnded(this);
+            }
+        }
+
+        private bool RunMlfqSchedulerUntilStop(uint BaseQuantumInstructions, int Levels, ulong MaxTotalInstructions, uint MaxSlices, long AgingThresholdSlices)
+        {
             _emulator.RestoreCodeCache();
             PublishTimestampCounterSource();
             TrimDeadThreadsFromOrder();
@@ -4040,22 +4072,30 @@ namespace Brovan.Core.Emulation
             Volatile.Write(ref _runWorkers, Workers);
 
             Thread[] Helpers = new Thread[WorkerCount];
-            Helpers[0] = StartSchedulerThread("BrovanSchedulerSweep", SweepLoop);
-            for (int i = 1; i < WorkerCount; i++)
-            {
-                SchedulerWorker Extra = Workers[i];
-                Helpers[i] = StartSchedulerThread($"BrovanScheduler-{i}",
-                    () => RunSchedulerWorker(Extra, ReadyQueues, InQueue, Levels, MaxTotalInstructions, MaxSlices, AgingThresholdSlices, AgingThresholdBudget));
-            }
-
             try
             {
+                try
+                {
+                    Helpers[0] = StartSchedulerThread("BrovanSchedulerSweep", SweepLoop);
+                    for (int i = 1; i < WorkerCount; i++)
+                    {
+                        SchedulerWorker Extra = Workers[i];
+                        Helpers[i] = StartSchedulerThread($"BrovanScheduler-{i}",
+                            () => RunSchedulerWorker(Extra, ReadyQueues, InQueue, Levels, MaxTotalInstructions, MaxSlices, AgingThresholdSlices, AgingThresholdBudget));
+                    }
+                }
+                catch
+                {
+                    SignalSchedulerExit();
+                    throw;
+                }
+
                 return RunSchedulerWorker(_mainWorker, ReadyQueues, InQueue, Levels, MaxTotalInstructions, MaxSlices, AgingThresholdSlices, AgingThresholdBudget);
             }
             finally
             {
                 for (int i = 0; i < Helpers.Length; i++)
-                    Helpers[i].Join();
+                    Helpers[i]?.Join();
 
                 _passWithoutBig = false;
                 _emulator.CompleteDeferredFrees(true);
@@ -4086,6 +4126,7 @@ namespace Brovan.Core.Emulation
                 catch (Exception ex) when (Worker.Index != 0)
                 {
                     Utils.LogError($"[Scheduler] Worker {Worker.Index} stopped on an unhandled {ex.GetType().Name}: {ex.Message}");
+                    MarkGuestEnded();
                     return false;
                 }
                 finally
@@ -4238,6 +4279,7 @@ namespace Brovan.Core.Emulation
                                 WaitMs = InQueue.Count != 0 ? 0 : IdleWaitSliceMs;
                             else if (!HasLiveMlfqThread())
                             {
+                                MarkGuestEnded();
                                 if (Debug)
                                     TriggerDebugMessage($"scheduler: finished no live threads total={_schedulerTotal} slices={_schedulerSlices}");
                             }
@@ -4507,6 +4549,8 @@ namespace Brovan.Core.Emulation
                     Self.CurrentThreadCache = null;
                 }
 
+                if ((TotalBudgetReached || SliceBudgetReached) && !HasLiveMlfqThread())
+                    MarkGuestEnded();
                 if (TotalBudgetReached)
                 {
                     if (Debug)
@@ -4812,7 +4856,7 @@ namespace Brovan.Core.Emulation
         /// <param name="Count">Instruction count limit, or 0 for none.</param>
         public bool StartEmulation(ulong StartAddress, ulong EndAddress, uint Timeout = 0, uint Count = 0, bool LogErrors = true)
         {
-            if (Disposed)
+            if (Disposed || HasEndedForGood)
                 return false;
 
             _emulator.RestoreCodeCache();
@@ -4832,6 +4876,10 @@ namespace Brovan.Core.Emulation
         {
             Interlocked.Exchange(ref TerminationRequested, 1);
         }
+
+        internal void MarkGuestEnded() => Volatile.Write(ref GuestEnded, 1);
+
+        internal bool HasEndedForGood => Volatile.Read(ref GuestEndReported) != 0 && Guest is { StaysEnded: true };
 
         public bool StopEmulation()
         {

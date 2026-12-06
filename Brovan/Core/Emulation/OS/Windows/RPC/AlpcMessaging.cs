@@ -744,6 +744,29 @@ namespace Brovan.Core.Emulation.OS.Windows
             Port.ServedClients[DuplicateKey] = Client;
         }
 
+        // At guest end, while cleanup jobs can still start: no answer owed is sent, and every context a handler port
+        // gave out runs down.
+        internal static void EndServedClients(BinaryEmulator Instance)
+        {
+            AbandonAllDeferredAnswers(Instance);
+
+            HashSet<WinPort> Seen = new HashSet<WinPort>();
+            foreach (KeyValuePair<ulong, IHandleObject> Entry in Instance.WinHelper.HandleManager.SnapshotHandles())
+            {
+                if (Entry.Value is not WinPort { ServedClients: not null } Port || !Seen.Add(Port))
+                    continue;
+
+                foreach (ServedClient Client in Port.ServedClients.Values)
+                    Client.Contexts.RunDown(Instance);
+            }
+        }
+
+        private static void AbandonAllDeferredAnswers(BinaryEmulator Instance)
+        {
+            while (DeferredAnswers.Count != 0)
+                AbandonDeferredAnswer(Instance, DeferredAnswers[DeferredAnswers.Count - 1], WakeSender: false);
+        }
+
         internal static void ReleaseServedClient(BinaryEmulator Instance, WinPort Port, ulong HandleKey)
         {
             if (Port.ServedClients == null || !Port.ServedClients.Remove(HandleKey, out ServedClient Client) || --Client.Handles > 0)

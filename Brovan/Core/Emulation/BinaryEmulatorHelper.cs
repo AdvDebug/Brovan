@@ -134,6 +134,13 @@ namespace Brovan.Core.Emulation
         // Runs at emulator dispose, after the backend has stopped and before it is disposed.
         void Shutdown(BinaryEmulator Instance) { }
 
+        // Runs once, with no lock held, when the scheduler returned after the guest ended (MarkGuestEnded), not
+        // after a debugger pause or a run limit.
+        void OnGuestEnded(BinaryEmulator Instance) { }
+
+        // True when an ended guest cannot run again, so the debugger's run after the end is refused.
+        bool StaysEnded => false;
+
         bool TryHandleSyscall(BinaryEmulator Instance);
         bool TryHandleInterrupt(BinaryEmulator Instance, uint InterruptNumber);
 

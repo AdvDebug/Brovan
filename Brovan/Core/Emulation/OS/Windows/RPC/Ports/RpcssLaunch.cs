@@ -15,7 +15,8 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
         Cancelled,
     }
 
-    internal sealed class RpcssLaunch
+    // A host job whose outcome is published through State and the doorbell, read by RpcssPortHandler.Advance.
+    internal sealed class RpcssLaunch : HostJob
     {
         // NT: rpcss waits this long for a server it started to register, and then ends it.
         internal const int ServerStartTimeoutMilliseconds = 120000;
@@ -46,16 +47,25 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
         private const string BrokerApplicationId = "runtimebroker07f4358a809ac99a64a67c1";
         private const ulong BrokerPackageClaims = 0x40;
 
-        private const int ShutdownWaitMilliseconds = 5000;
+        private const long LaunchBytes = 4096;
+
+        // The launch keeps its request: the strings, the emulator options and a fixed part for the rest.
+        private static long RetainedBytes(in LaunchRequest Request)
+        {
+            long Bytes = LaunchBytes + 2L * ((Request.ImagePath?.Length ?? 0) + (Request.CommandLine?.Length ?? 0) + (Request.CurrentDirectory?.Length ?? 0));
+            if (Request.EmulatorOptions != null)
+            {
+                foreach (string Option in Request.EmulatorOptions)
+                    Bytes += 2L * (Option?.Length ?? 0);
+            }
+
+            return Bytes;
+        }
 
         private const int ServerPollMilliseconds = GuestProcessLauncher.StartupPollMilliseconds;
 
         // Only touched under KernelLock.
         private static readonly List<RpcssLaunch> Running = new List<RpcssLaunch>();
-
-        private static readonly object WorkSync = new();
-        private static readonly List<Task> Works = new List<Task>();
-        private static readonly CancellationTokenSource Cancel = new CancellationTokenSource();
 
         internal RpcssPortHandler.LaunchKey Key { get; }
 
@@ -199,20 +209,25 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
             return Token.AssignPrimary(0);
         }
 
-        internal static RpcssLaunch Start(RpcssPortHandler.LaunchKey Key, in LaunchRequest Request)
+        internal static RpcssLaunch Start(BinaryEmulator Instance, RpcssPortHandler.LaunchKey Key, in LaunchRequest Request)
         {
             RpcssLaunch Launch = new RpcssLaunch(Key, Request, RpcssSessionTable.PendingLocation());
-            lock (WorkSync)
-            {
-                if (Cancel.IsCancellationRequested)
-                    return null;
-
-                Works.RemoveAll(Work => Work.IsCompleted);
-                Works.Add(Task.Factory.StartNew(Launch.Run, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default));
-            }
+            if (!Instance.WinHelper.HostJobs.TryStart(Launch, RetainedBytes(Request)))
+                return null;
 
             Running.Add(Launch);
             return Launch;
+        }
+
+        // Under KernelLock, at guest end: the activation consumer that prunes the list runs no more.
+        internal static void ForgetAll() => Running.Clear();
+
+        internal override bool LongRunning => true;
+
+        internal override Task RunAsync(CancellationToken Token)
+        {
+            Run(Token);
+            return Task.CompletedTask;
         }
 
         internal static void Advance()
@@ -225,21 +240,6 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
                 else if (RpcssPortHandler.IsServedInSession(Launch.Key))
                     Launch.Registered.TrySetResult();
             }
-        }
-
-        // A cancelled launch leaves its cell and its server to the session, because other processes may wait for it.
-        internal static void Shutdown()
-        {
-            Task[] Pending;
-            lock (WorkSync)
-            {
-                Cancel.Cancel();
-                Pending = Works.ToArray();
-                Works.Clear();
-            }
-
-            if (Pending.Length != 0 && !Task.WaitAll(Pending, ShutdownWaitMilliseconds))
-                Utils.LogError("[-] RPCSS: a server launch did not end at shutdown.");
         }
 
         internal uint FailureStatus()
@@ -263,11 +263,12 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
             Volatile.Write(ref State, (int)Reached);
         }
 
-        private void Run()
+        // A cancelled launch leaves its cell and its server to the session, because other processes may wait for it.
+        private void Run(CancellationToken Token)
         {
             try
             {
-                RunLaunch(Cancel.Token);
+                RunLaunch(Token);
             }
             catch (Exception Error)
             {

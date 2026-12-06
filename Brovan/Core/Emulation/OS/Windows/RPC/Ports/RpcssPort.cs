@@ -583,7 +583,7 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
 
                 LaunchRequest Launched = new LaunchRequest(Launchable.ImagePath, Launchable.CommandLine, LaunchDirectory, false, Token,
                     GuestProcessLauncher.EmulatorOptions(Instance), ScmProcessId);
-                Launch = RpcssLaunch.Start(Key, Launched);
+                Launch = RpcssLaunch.Start(Instance, Key, Launched);
                 if (Launch == null)
                 {
                     Finish(ClassNotRegisteredReply, 0);
