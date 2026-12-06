@@ -79,6 +79,7 @@ namespace Brovan.Core.Emulation.OS.Windows
     {
         internal int Handles = 1;
         internal readonly LrpcBindingTable Bindings = new LrpcBindingTable();
+        internal readonly LrpcContextTable Contexts = new LrpcContextTable();
         // Answers to requests whose sender does not wait.
         internal AlpcReceiveQueue? Queue;
         internal uint Sequence = 1;
@@ -121,7 +122,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         // Runs once when the answer ends without Send.
         internal Action Abandoned;
 
-        internal void Send(BinaryEmulator Instance, byte[] Reply) => AlpcMessaging.SendDeferredAnswer(Instance, this, Reply);
+        internal bool Send(BinaryEmulator Instance, byte[] Reply) => AlpcMessaging.SendDeferredAnswer(Instance, this, Reply);
     }
 
     // A server that Brovan runs, under KernelLock. It answers a client of this process in the client's syscall and a
@@ -754,6 +755,8 @@ namespace Brovan.Core.Emulation.OS.Windows
                     AbandonDeferredAnswer(Instance, DeferredAnswers[Index], WakeSender: true);
             }
 
+            Client.Contexts.RunDown(Instance);
+
             if (Client.Queue != null && EndReceivers(Client.Queue))
                 Instance.WakeSignal.Bump();
 
@@ -1346,21 +1349,25 @@ namespace Brovan.Core.Emulation.OS.Windows
             return Answer;
         }
 
-        internal static void SendDeferredAnswer(BinaryEmulator Instance, DeferredAnswer Answer, byte[] Reply)
+        // True when the reply reached the client: queued for it, or written into the waiting receive.
+        internal static bool SendDeferredAnswer(BinaryEmulator Instance, DeferredAnswer Answer, byte[] Reply)
         {
             if (!EndDeferredAnswer(Answer))
-                return;
+                return false;
 
             if (!Answer.Waits)
             {
-                if (Answer.Client.Handles > 0)
-                    QueueClientReply(Instance, Answer.Port, Answer.Client, Answer.Client.Queue, Answer.Facts, Reply);
-                return;
+                return Answer.Client.Handles > 0
+                    && QueueClientReply(Instance, Answer.Port, Answer.Client, Answer.Client.Queue, Answer.Facts, Reply) == NTSTATUS.STATUS_SUCCESS;
             }
 
             AlpcWait Wait = Answer.Wait;
-            if (Wait != null && Wait.IsLive)
-                Wait.Complete(Instance, NtAlpcSendWaitReceivePort.WriteHandlerReply(Instance, Reply, Wait.MessagePtr, Wait.BufferLength, Wait.BufferLengthPtr, Wait.Narrow));
+            if (Wait == null || !Wait.IsLive)
+                return false;
+
+            NTSTATUS Written = NtAlpcSendWaitReceivePort.WriteHandlerReply(Instance, Reply, Wait.MessagePtr, Wait.BufferLength, Wait.BufferLengthPtr, Wait.Narrow);
+            Wait.Complete(Instance, Written);
+            return Written == NTSTATUS.STATUS_SUCCESS;
         }
 
         internal static void AbandonDeferredAnswer(BinaryEmulator Instance, DeferredAnswer Answer, bool WakeSender,

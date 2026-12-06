@@ -1403,6 +1403,9 @@ namespace Brovan.Core.Emulation.OS.Windows
             };
         }
 
+        // True unless the holder is proven gone, as for a slot holder.
+        internal static bool MayHolderBeAlive(ulong Holder) => Holder != 0 && IsSlotHolderAlive(HolderFormat, (uint)Holder, Holder);
+
         internal static bool IsHolderAliveCached(ulong Holder)
         {
             if (Holder == 0)

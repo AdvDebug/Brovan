@@ -326,6 +326,7 @@ namespace Brovan.Core.Emulation.Guests
             WinHelper.EndNetworkProbe();
             WinHelper.Composition.Compositor.End();
             OS.Windows.RPC.Ports.RpcssLaunch.Shutdown();
+            OS.Windows.RPC.Ports.ScmPortHandler.Shutdown();
 
             using (Instance.KernelLock.EnterScope())
             {
@@ -414,6 +415,9 @@ namespace Brovan.Core.Emulation.Guests
 
             SessionPump.Run(Instance);
 
+            if (OS.Windows.RPC.Ports.ScmPortHandler.HasFinishedWork)
+                OS.Windows.RPC.Ports.ScmPortHandler.Advance(Instance);
+
             if (RemoteCalls.HasPending)
                 RemoteCalls.Service(Instance);
 
@@ -435,14 +439,15 @@ namespace Brovan.Core.Emulation.Guests
         }
 
         public bool HostWorkDue(BinaryEmulator Instance)
-            => WinHelper == null || SessionPump.IsDue || RemoteCalls.HasPending || AlpcMessaging.HasExpiredAnswers || WinHelper.PipeRequests.Count != 0
+            => WinHelper == null || SessionPump.IsDue || OS.Windows.RPC.Ports.ScmPortHandler.HasFinishedWork || RemoteCalls.HasPending || AlpcMessaging.HasExpiredAnswers
+                || WinHelper.PipeRequests.Count != 0
                 || WinHelper.AfdRequests.IsDue(Instance.EmulatedTickCount64) || WinHelper.AfdConnects.HasFinished || WinHelper.DxgkProcess.NeedsService
                 || WinHelper.Composition.NeedsService || Instance.IsWindowsTimerDue
                 || OS.SharedHelpers.HostEventQueue.HasPending;
 
         public bool AwaitsHostWork(BinaryEmulator Instance)
             => WinHelper != null && (Instance.HasActiveGetMessageWait() || Instance.HasPendingHostIo() || AlpcMessaging.HasRemoteWork || AlpcMessaging.HasDeferredAnswers
-                || RemoteCalls.HasPending
+                || RemoteCalls.HasPending || OS.Windows.RPC.Ports.ScmPortHandler.HasPendingWork
                 || WinHelper.Composition.Compositor.AwaitsHostWork);
 
         public void OnTerminationRequested(BinaryEmulator Instance)

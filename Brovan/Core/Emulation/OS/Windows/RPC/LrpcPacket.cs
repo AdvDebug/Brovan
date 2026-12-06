@@ -50,6 +50,65 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC
         }
     }
 
+    // A server object that an RPC context handle names. Rundown runs once, when the handle closes or its client goes.
+    internal abstract class LrpcContext
+    {
+        internal abstract void Rundown(BinaryEmulator Instance);
+    }
+
+    // The context handles one client holds. rpcrt4 refuses a handle its server does not know before the call runs.
+    internal sealed class LrpcContextTable
+    {
+        private Dictionary<Guid, LrpcContext> Contexts;
+
+        // The cookie is the NDR context handle, attributes then the uuid.
+        internal bool TryAdd(LrpcContext Context, int Limit, Span<byte> Cookie)
+        {
+            Contexts ??= new Dictionary<Guid, LrpcContext>();
+            if (Contexts.Count >= Limit)
+                return false;
+
+            Guid Uuid = Guid.NewGuid();
+            Contexts.Add(Uuid, Context);
+            Cookie.Slice(0, 4).Clear();
+            Uuid.TryWriteBytes(Cookie.Slice(4, 16));
+            return true;
+        }
+
+        internal bool TryGet(ReadOnlySpan<byte> Cookie, out LrpcContext Context)
+        {
+            Context = null;
+            return Contexts != null && TryReadUuid(Cookie, out Guid Uuid) && Contexts.TryGetValue(Uuid, out Context);
+        }
+
+        internal bool TryRemove(ReadOnlySpan<byte> Cookie, out LrpcContext Context)
+        {
+            Context = null;
+            return Contexts != null && TryReadUuid(Cookie, out Guid Uuid) && Contexts.Remove(Uuid, out Context);
+        }
+
+        internal void RunDown(BinaryEmulator Instance)
+        {
+            if (Contexts == null)
+                return;
+
+            Dictionary<Guid, LrpcContext> Ended = Contexts;
+            Contexts = null;
+            foreach (LrpcContext Context in Ended.Values)
+                Context.Rundown(Instance);
+        }
+
+        private static bool TryReadUuid(ReadOnlySpan<byte> Cookie, out Guid Uuid)
+        {
+            Uuid = Guid.Empty;
+            if (Cookie.Length != Ndr20Writer.ContextHandleSize || BinaryPrimitives.ReadUInt32LittleEndian(Cookie) != 0)
+                return false;
+
+            Uuid = new Guid(Cookie.Slice(4, 16));
+            return Uuid != Guid.Empty;
+        }
+    }
+
     internal static class LrpcBindings
     {
         // The checks and their order follow LRPC_SASSOCIATION::AddBinding in rpcrt4.

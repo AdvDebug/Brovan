@@ -11150,13 +11150,19 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             List<HiveChange> Changes = new List<HiveChange>();
             bool Updated = Hive.TryUpdate(Update, Changes);
+            NoteHiveChanges(Hive.NtMountPoint, Changes);
+            return Updated;
+        }
+
+        // Under KernelLock, for changes another view of the hive made, also when that update failed part way.
+        internal void NoteHiveChanges(string MountPoint, List<HiveChange> Changes)
+        {
             if (Changes.Count == 0)
-                return Updated;
+                return;
 
             RegistryGeneration++;
             foreach ((string RelativePath, uint Filter) in Changes)
-                CompleteRegistryNotifications(RelativePath == "\\" ? Hive.NtMountPoint : Hive.NtMountPoint + RelativePath, Filter);
-            return Updated;
+                CompleteRegistryNotifications(RelativePath == "\\" ? MountPoint : MountPoint + RelativePath, Filter);
         }
 
         public bool DeleteRegistryValue(string NtPath, string ValueName)

@@ -125,6 +125,8 @@ namespace Brovan.Core.Helpers
         internal const int LockTimeoutMilliseconds = 5000;
 
         internal string NtMountPoint;
+        internal string HostPath;
+        internal string LockDirectory;
         internal RegistryHiveReader Reader;
         internal RegistryHiveWriter Writer;
         internal AppHive App;
@@ -422,6 +424,30 @@ namespace Brovan.Core.Helpers
             Owner.RefreshAfterWrite(null);
             if (Deleted)
                 Changes.Add(new HiveChange(RelativePath, ValueChanged));
+            return Deleted;
+        }
+
+        public bool TryGetSubKeyNames(string RelativePath, out ICollection<string> Names)
+        {
+            Names = null;
+            if (!Owner.Reader.TryOpenPath(RelativePath, out RegistryHiveReader.HiveKey Key) || !Owner.Reader.TryGetSubKeyNames(ref Key, out Dictionary<string, int> Found))
+                return false;
+
+            Names = Found.Keys;
+            return true;
+        }
+
+        // NT: a key with subkeys is not deleted.
+        public bool TryDeleteKey(string RelativePath)
+        {
+            bool Deleted = Owner.Writer.TryDeleteKey(RelativePath);
+            Owner.RefreshAfterWrite(Deleted ? RelativePath : null);
+            if (Deleted)
+            {
+                int Split = RelativePath.TrimEnd('\\').LastIndexOf('\\');
+                Changes.Add(new HiveChange(Split <= 0 ? "\\" : RelativePath.Substring(0, Split), NameChanged));
+            }
+
             return Deleted;
         }
 
@@ -3096,6 +3122,15 @@ namespace Brovan.Core.Helpers
             return OpenHive(HivePath, NtMountPoint, true, true, FileShare.ReadWrite, LockDirectoryOf(RootPath));
         }
 
+        // A second view of a shared boot hive with the same lock, for a reader and writer that runs off the mounted view.
+        internal static Hive OpenSharedView(Hive Mounted)
+        {
+            if (Mounted?.HostPath == null || Mounted.LockDirectory == null || !Mounted.Writable)
+                return null;
+
+            return OpenHive(Mounted.HostPath, Mounted.NtMountPoint, true, false, FileShare.ReadWrite, Mounted.LockDirectory);
+        }
+
         // The base directory, because the importer replaces the registry directory as a whole and tests whether it exists.
         private static string LockDirectoryOf(string RegistryRoot) => Path.GetDirectoryName(Path.GetFullPath(RegistryRoot));
 
@@ -3265,6 +3300,8 @@ namespace Brovan.Core.Helpers
                 Hive Loaded = new Hive
                 {
                     NtMountPoint = NtMountPoint.TrimEnd('\\'),
+                    HostPath = HivePath,
+                    LockDirectory = LockDirectory,
                     Stream = Stream,
                     Handle = Stream.SafeFileHandle,
                     Length = Stream.Length

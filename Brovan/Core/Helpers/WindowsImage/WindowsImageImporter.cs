@@ -6,6 +6,7 @@ using System.Runtime.ExceptionServices;
 using System.Threading;
 using System.Threading.Tasks;
 using Brovan.Core;
+using Brovan.Core.Emulation.OS.Windows;
 using Brovan.Core.Emulation.OS.Windows.Win32k;
 using Microsoft.Win32.SafeHandles;
 using static Brovan.Core.Helpers.BinaryHelpers;
@@ -450,6 +451,9 @@ namespace Brovan.Core.Helpers.WindowsImage
             foreach (string Existing in System.IO.Directory.GetFiles(Live))
             {
                 string Name = Path.GetFileName(Existing);
+                if (Name.EndsWith(ScmDatabase.FileSuffix, StringComparison.OrdinalIgnoreCase) && Produced.Contains(Name[..^ScmDatabase.FileSuffix.Length]))
+                    continue;
+
                 if (Produced.Add(Name))
                     File.Copy(Existing, Path.Combine(Staging, Name));
             }

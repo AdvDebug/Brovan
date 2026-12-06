@@ -152,7 +152,7 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
             return true;
         }
 
-        private static string ExpandSystemVariables(string Text)
+        internal static string ExpandSystemVariables(string Text)
         {
             Dictionary<string, string> Machine = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             Guests.WindowsGuest.AddMachineEnvironment(Machine);

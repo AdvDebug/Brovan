@@ -94,6 +94,17 @@ namespace Brovan.Core.Settings
         // Replies with handles that the clients of one ALPC handler port keep at a time.
         public static int AlpcHandleBlobs { get; private set; }
 
+        // Manager and service handles that one client of the service control manager holds at a time.
+        public static int ScmClientContexts { get; private set; }
+
+        // Rows of the service database that every process of one SYSTEM hive shares. A table another build created is
+        // read with its own sizes, up to the Max values.
+        public static int ScmPendingWork { get; private set; }
+        public static int ScmServiceRecords { get; private set; }
+        public static int ScmServiceReferences { get; private set; }
+        public const int MaxScmServiceRecords = 4096;
+        public const int MaxScmServiceReferences = 16384;
+
         public static int DxgkHandles { get; private set; }
 
         public static int DxgkQueuedPackets { get; private set; }
@@ -226,6 +237,10 @@ namespace Brovan.Core.Settings
             HostObjects = (int)Pick(Off: 4096, Minimal: 4096, Medium: 2048, High: 1024, Aggressive: 512);
             RpcssRegistrations = (int)Pick(Off: 4096, Minimal: 4096, Medium: 2048, High: 1024, Aggressive: 512);
             AlpcHandleBlobs = (int)Pick(Off: 1024, Minimal: 1024, Medium: 512, High: 256, Aggressive: 128);
+            ScmClientContexts = (int)Pick(Off: 4096, Minimal: 4096, Medium: 2048, High: 1024, Aggressive: 512);
+            ScmPendingWork = (int)Pick(Off: 256, Minimal: 256, Medium: 128, High: 128, Aggressive: 64);
+            ScmServiceRecords = (int)Pick(Off: 1024, Minimal: 1024, Medium: 512, High: 512, Aggressive: 256);
+            ScmServiceReferences = (int)Pick(Off: 4096, Minimal: 4096, Medium: 2048, High: 2048, Aggressive: 1024);
             DxgkHandles = (int)Pick(Off: 65536, Minimal: 49152, Medium: 32768, High: 16384, Aggressive: 8192);
             DxgkQueuedPackets = (int)Pick(Off: 16384, Minimal: 12288, Medium: 8192, High: 4096, Aggressive: 2048);
             DxgkPendingPresents = (int)Pick(Off: 64, Minimal: 64, Medium: 48, High: 32, Aggressive: 16);

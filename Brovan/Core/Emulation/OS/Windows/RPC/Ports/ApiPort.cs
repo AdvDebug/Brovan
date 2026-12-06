@@ -235,14 +235,14 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
                 if (RpcssPortHandler.TryHandle(Port, Served, Message, Instance, out byte[] RpcssReply))
                     return RpcssReply;
 
+                if (ScmPortHandler.TryHandle(Port, Served, Message, Instance, out byte[] ScmReply))
+                    return ScmReply;
+
                 if (Message.Type == LrpcMessageType.Bind)
                     return LrpcPacket.BuildBindAccept(Message, out _);
 
                 if (Message.Type == LrpcMessageType.Request)
                 {
-                    if (ScmPortHandler.TryHandle(Port?.Name, Message.ProcNumber, Message.StubData, out byte[] ScmReply))
-                        return LrpcPacket.BuildResponse(Message, ScmReply);
-
                     if (LsaLookupPortHandler.TryHandle(Port?.Name, Message.ProcNumber, Message.StubData, Instance, out byte[] LsaReply))
                         return LrpcPacket.BuildResponse(Message, LsaReply);
 
