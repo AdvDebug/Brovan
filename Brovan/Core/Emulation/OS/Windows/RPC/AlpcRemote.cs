@@ -962,6 +962,14 @@ namespace Brovan.Core.Emulation.OS.Windows
                         return;
                     }
 
+                    if (Connection.AsyncConnect != null && Connection.State == AlpcConnectionState.Connecting)
+                    {
+                        Connection.State = AlpcConnectionState.Connected;
+                        Connection.ClientReachable = true;
+                        QueueConnectAnswer(Instance, Connection, LpcConnectionReply, Incoming.Data, Incoming.ProcessId, Incoming.ThreadId);
+                        return;
+                    }
+
                     AlpcWait Wait = Connection.ConnectWait;
                     if (Connection.State != AlpcConnectionState.Connecting || Wait == null || !Wait.IsLive)
                     {
@@ -980,6 +988,13 @@ namespace Brovan.Core.Emulation.OS.Windows
                 }
 
                 case FrameConnectRefused:
+                    if (Connection.AsyncConnect != null && Connection.State == AlpcConnectionState.Connecting)
+                    {
+                        if ((NTSTATUS)Incoming.Status == NTSTATUS.STATUS_PORT_CONNECTION_REFUSED)
+                            RefuseAsyncConnect(Instance, Connection);
+                        else
+                            CancelAsyncConnect(Instance, Connection);
+                    }
                     EndConnection(Instance, Connection, (NTSTATUS)Incoming.Status);
                     ReleasePeer(Connection);
                     return;
@@ -1182,6 +1197,8 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (Connection.Remote.IsClient)
             {
                 Connection.ClientReachable = false;
+                if (Connection.AsyncConnect != null && Connection.State == AlpcConnectionState.Connecting)
+                    CancelAsyncConnect(Instance, Connection);
                 EndConnection(Instance, Connection, NTSTATUS.STATUS_PORT_DISCONNECTED, NTSTATUS.STATUS_MESSAGE_LOST);
                 ReleasePeer(Connection);
             }

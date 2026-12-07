@@ -50,6 +50,9 @@ namespace Brovan.Core.Emulation.OS.Windows
         internal uint NextSequence;
         internal uint NextClientSequence;
         internal AlpcWait ConnectWait;
+        // Set for a connect without ALPC_MSGFLG_SYNC_REQUEST.
+        internal AlpcMessage AsyncConnect;
+        internal bool ConnectRefused;
         internal AlpcMessage PendingConnectReply;
         internal uint PendingReplyThread;
         internal AlpcHost Host;
@@ -518,8 +521,12 @@ namespace Brovan.Core.Emulation.OS.Windows
             };
 
             AlpcMessage Request = NewMessage(Instance, Connection, LpcConnectionRequest, Data);
+            bool Synchronous = (Flags & SyncRequestFlag) != 0;
             if (ConnectionPort.HostServer != null)
-                return ConnectHostServer(Instance, ConnectionPort.HostServer, Wait, Request, (Flags & SyncRequestFlag) != 0);
+                return ConnectHostServer(Instance, ConnectionPort.HostServer, Wait, Request, Synchronous);
+
+            if (!Synchronous)
+                return ConnectGuestAsync(Instance, ConnectionPort, Connection, Wait, Request, PortFlags);
 
             if (ConnectionPort.IsRemote)
                 return ConnectRemote(Instance, ConnectionPort, Connection, Wait, Request, PortFlags, Timeout);
@@ -528,6 +535,59 @@ namespace Brovan.Core.Emulation.OS.Windows
             Enqueue(Instance, ConnectionPort, Request);
             Instance.WinHelper.ParkForIoRequest(Wait, Instance.WinHelper.ParseRelativeDeadlineMs(Timeout));
             return NTSTATUS.STATUS_PENDING;
+        }
+
+        // NT returns at once. The accept queues the connection reply on the client port, and a refusal is a state of that port.
+        private static NTSTATUS ConnectGuestAsync(BinaryEmulator Instance, WinPort ConnectionPort, AlpcConnection Connection, AlpcWait Wait, AlpcMessage Request, uint PortFlags)
+        {
+            Connection.AsyncConnect = Request;
+            if (ConnectionPort.IsRemote)
+            {
+                NTSTATUS Status = ConnectRemote(Instance, ConnectionPort, Connection, null, Request, PortFlags, null);
+                if (Status != NTSTATUS.STATUS_SUCCESS)
+                    return Status;
+            }
+            else
+            {
+                Enqueue(Instance, ConnectionPort, Request);
+            }
+
+            return TryWritePortHandle(Instance, Wait, out _) ? NTSTATUS.STATUS_SUCCESS : NTSTATUS.STATUS_ACCESS_VIOLATION;
+        }
+
+        private static void QueueConnectAnswer(BinaryEmulator Instance, AlpcConnection Connection, ushort Type, ReadOnlySpan<byte> Data, ulong ProcessId, ulong ThreadId)
+        {
+            AlpcMessage Request = Connection.AsyncConnect;
+            Enqueue(Instance, Connection.ClientPort, new AlpcMessage
+            {
+                Type = Type,
+                Data = Data.ToArray(),
+                ProcessId = ProcessId,
+                ThreadId = ThreadId,
+                MessageId = Request.MessageId,
+                CallbackId = Request.CallbackId,
+                Sequence = ++Connection.NextClientSequence,
+                Connection = Connection,
+            });
+        }
+
+        // NT: a connect that the server port loses without an answer ends with LPC_CANCELED.
+        private static void CancelAsyncConnect(BinaryEmulator Instance, AlpcConnection Connection) =>
+            QueueConnectAnswer(Instance, Connection, LpcCanceled, default, Connection.AsyncConnect.ProcessId, Connection.AsyncConnect.ThreadId);
+
+        // NT posts a completion only to a completion port the client port has now, and every later receive fails.
+        private static void RefuseAsyncConnect(BinaryEmulator Instance, AlpcConnection Connection)
+        {
+            Connection.ConnectRefused = true;
+            AlpcReceiveQueue Queue = Connection.ClientPort.Queue;
+            Queue.CompletionPort?.Post(new WinIoCompletionEntry { KeyContext = Queue.CompletionKey, IoStatus = NTSTATUS.STATUS_SUCCESS });
+
+            bool Woke = false;
+            foreach (AlpcWait Receiver in Queue.Receivers)
+                Woke |= FinishIfLive(Receiver, NTSTATUS.STATUS_PORT_CONNECTION_REFUSED);
+            Queue.Receivers.Clear();
+            if (Woke)
+                Instance.WakeSignal.Bump();
         }
 
         private static NTSTATUS ConnectHostServer(BinaryEmulator Instance, AlpcHostServer Server, AlpcWait Wait, AlpcMessage Request, bool Synchronous)
@@ -1146,6 +1206,8 @@ namespace Brovan.Core.Emulation.OS.Windows
                 Queue.Delivered.Remove(MessageId);
                 if (Connection.Remote != null)
                     RefuseRemoteConnect(Connection, NTSTATUS.STATUS_PORT_CONNECTION_REFUSED);
+                else if (Connection.AsyncConnect != null && Connection.State == AlpcConnectionState.Connecting)
+                    RefuseAsyncConnect(Instance, Connection);
                 EndConnection(Instance, Connection, NTSTATUS.STATUS_PORT_CONNECTION_REFUSED);
                 ReleasePeer(Connection);
                 return NTSTATUS.STATUS_SUCCESS;
@@ -1155,7 +1217,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return NTSTATUS.STATUS_INVALID_PARAMETER;
 
             AlpcWait Wait = Connection.ConnectWait;
-            bool ClientWaits = Connection.Host != null || Connection.Remote != null
+            bool ClientWaits = Connection.Host != null || Connection.Remote != null || Connection.AsyncConnect != null
                 ? Connection.State == AlpcConnectionState.Connecting
                 : Wait != null && Wait.IsLive;
             if (!ClientWaits)
@@ -1187,6 +1249,8 @@ namespace Brovan.Core.Emulation.OS.Windows
             Connection.ConnectWait = null;
             if (Connection.Host != null)
                 RunConnected(Connection.Host, NTSTATUS.STATUS_SUCCESS);
+            else if (Connection.AsyncConnect != null)
+                QueueConnectAnswer(Instance, Connection, LpcConnectionReply, Data, Instance.WinHelper.PID, CurrentThreadId(Instance));
             else if (Connection.Remote == null)
                 Wait.Complete(Instance, CompleteConnect(Instance, Wait, Request, Data, Instance.WinHelper.PID, CurrentThreadId(Instance)));
 
@@ -1232,6 +1296,10 @@ namespace Brovan.Core.Emulation.OS.Windows
                     {
                         RefuseRemoteConnect(Ended, NTSTATUS.STATUS_MESSAGE_LOST);
                         ReleasePeer(Ended);
+                    }
+                    else if (Ended.AsyncConnect != null && Ended.State == AlpcConnectionState.Connecting)
+                    {
+                        CancelAsyncConnect(Instance, Ended);
                     }
 
                     DropConnectReply(Instance, Ended);
@@ -1280,10 +1348,13 @@ namespace Brovan.Core.Emulation.OS.Windows
             bool Narrow)
         {
             AlpcConnection Connection = ClientPort.Connection;
+            if (SendMessagePtr == 0 && ReceiveMessagePtr != 0 && Connection.ConnectRefused)
+                return NTSTATUS.STATUS_PORT_CONNECTION_REFUSED;
+
             if (SendMessagePtr == 0)
                 return ReceiveMessagePtr == 0 ? NTSTATUS.STATUS_SUCCESS : ReceivePort(Instance, ClientPort, ReceiveMessagePtr, BufferLengthPtr, ReceiveAttributesPtr, TimeoutPtr, Narrow);
 
-            if (Connection.PendingConnectReply != null)
+            if (Connection.PendingConnectReply != null || (Connection.AsyncConnect != null && Connection.State == AlpcConnectionState.Connecting))
                 return NTSTATUS.STATUS_LPC_REQUESTS_NOT_ALLOWED;
 
             if (Connection.State != AlpcConnectionState.Connected)
@@ -1912,7 +1983,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             bool NotifyServer = Connection.State == AlpcConnectionState.Connected || Connection.ClientDisconnected;
             DropConnectReply(Instance, Connection);
             Connection.ClientReachable = false;
-            if (Connection.Remote != null && NotifyServer)
+            if (Connection.Remote != null && (NotifyServer || (Connection.AsyncConnect != null && Connection.State == AlpcConnectionState.Connecting)))
                 SendFrame(Connection, Frame.Signal(FrameClientClosed));
 
             EndConnection(Instance, Connection, NTSTATUS.STATUS_PORT_DISCONNECTED);
@@ -1958,6 +2029,8 @@ namespace Brovan.Core.Emulation.OS.Windows
             Connection.ClientReachable = false;
             if (Connection.Remote != null && NotifyClient)
                 SendFrame(Connection, Frame.Signal(FrameServerClosed));
+            else if (Connection.Remote == null && Connection.AsyncConnect != null && Connection.State == AlpcConnectionState.Connecting)
+                CancelAsyncConnect(Instance, Connection);
 
             EndConnection(Instance, Connection, NTSTATUS.STATUS_PORT_DISCONNECTED, NTSTATUS.STATUS_MESSAGE_LOST);
             DropDelivered(Connection);
