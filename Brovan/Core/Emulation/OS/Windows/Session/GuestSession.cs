@@ -43,6 +43,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         private const int FormatOffset = SlotSize - 2;
 
         private const ushort CannotWakeBit = 1;
+        private const ushort BackgroundBit = 2;
 
         private const int MembershipEpochOffset = TableSize;
         private const int ClaimEpochsOffset = MembershipEpochOffset + 8;
@@ -109,6 +110,11 @@ namespace Brovan.Core.Emulation.OS.Windows
         private static uint _spawnToken;
         private static Action<uint> _terminateCallback;
         private static bool _cannotWakePublished;
+        private static bool _background;
+        private static volatile bool _watchOrdinaryMembers;
+
+        // Nothing clears it.
+        private static volatile bool _ordinaryMembersGone;
 
         private static SessionView _observed = new SessionView(0, 0, 0, 0);
         private static int _watcherDue;
@@ -241,13 +247,18 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         internal static int OwnSlot => _ownSlot;
 
-        internal static void Join(uint GuestProcessId, uint Architecture, string ImageName, Action<uint> OnTerminateRequested)
+        internal static bool OrdinaryMembersGone => _ordinaryMembersGone;
+
+        internal static void WatchOrdinaryMembers() => _watchOrdinaryMembers = true;
+
+        internal static void Join(uint GuestProcessId, uint Architecture, string ImageName, bool Background, Action<uint> OnTerminateRequested)
         {
             lock (Sync)
             {
                 if (_ownSlot >= 0 || !TryOpen())
                     return;
 
+                _background = Background;
                 SessionPump.Bind(LockName(SessionId));
                 _terminateCallback = OnTerminateRequested;
 
@@ -1337,6 +1348,8 @@ namespace Brovan.Core.Emulation.OS.Windows
                     SeenGeneration = Generation;
                     RemoteGuestProcess.PollLive(Everything || HostExit);
                     Retry |= AlpcMessaging.PollRemotePeers();
+                    if (_watchOrdinaryMembers && !_ordinaryMembersGone)
+                        Retry |= !TryCheckOrdinaryMembers();
                 }
 
                 if (Retry)
@@ -1400,7 +1413,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 int Offset = SlotOffset(_ownSlot);
                 if (PublishCannotWake)
                 {
-                    _table.WriteUInt16(Offset + WakeOffset, CannotWakeBit);
+                    _table.WriteUInt16(Offset + WakeOffset, (ushort)(_table.ReadUInt16(Offset + WakeOffset) | CannotWakeBit));
                     _cannotWakePublished = true;
                     AdvanceMembershipLocked();
                 }
@@ -1463,6 +1476,37 @@ namespace Brovan.Core.Emulation.OS.Windows
             return Count;
         }
 
+        private static bool TryCheckOrdinaryMembers()
+        {
+            if (!Monitor.TryEnter(Sync, RetryMilliseconds))
+                return false;
+
+            try
+            {
+                if (_ownSlot < 0 || _table == null)
+                    return true;
+
+                using SessionLock Lock = Acquire(RetryMilliseconds);
+                if (!Lock.Held)
+                    return false;
+
+                for (int Index = 0; Index < SlotCount; Index++)
+                {
+                    int Offset = SlotOffset(Index);
+                    if (_table.ReadUInt32(Offset + StateOffset) == SlotLive && (_table.ReadUInt16(Offset + WakeOffset) & BackgroundBit) == 0
+                        && IsSlotHolderAlive(Offset))
+                        return true;
+                }
+
+                _ordinaryMembersGone = true;
+                return true;
+            }
+            finally
+            {
+                Monitor.Exit(Sync);
+            }
+        }
+
         private static void MarkSlotDeadLocked(int Slot)
         {
             SettleCellsLocked(Slot);
@@ -1491,7 +1535,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (NameLength > 0)
                 _table.WriteBytes(Offset + ImageOffset, Name.AsSpan(0, NameLength));
 
-            _table.WriteUInt16(Offset + WakeOffset, CanRing ? (ushort)0 : CannotWakeBit);
+            _table.WriteUInt16(Offset + WakeOffset, (ushort)((CanRing ? 0 : CannotWakeBit) | (_background ? BackgroundBit : 0)));
             _cannotWakePublished = !CanRing;
 
             _table.WriteUInt64(ClaimEpochsOffset + Slot * 8, _table.ReadUInt64(MembershipEpochOffset) + 1);

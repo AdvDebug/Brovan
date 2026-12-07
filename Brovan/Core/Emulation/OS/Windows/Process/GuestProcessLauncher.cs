@@ -25,7 +25,7 @@ namespace Brovan.Core.Emulation.OS.Windows
     internal static class ProcessInheritance
     {
         private const uint Magic = 0x48495642;
-        private const uint Version = 6;
+        private const uint Version = 7;
         private const int MaxEntries = 4096;
         private const int MaxMounts = 256;
         private const int MaxMountExclusions = 256;
@@ -134,7 +134,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         /// <param name="Holds">Receives a held handle for every object in the record, which keeps it alive until the child applied it.</param>
         internal static byte[] Build(BinaryEmulator Instance, ulong ProcessParameters, byte[] Environment, bool InheritHandles, List<ulong> HandleList,
             uint StdHandleState, uint StdHandleSubsystem, uint ImageSubsystem, byte[] Identity, uint HardErrorMode, bool StartSuspended, uint ParentProcessId,
-            List<HeldHandle> Holds)
+            bool Background, List<HeldHandle> Holds)
         {
             HandleManager Handles = Instance.WinHelper.HandleManager;
             Dictionary<ulong, HandleEntry> Chosen = new Dictionary<ulong, HandleEntry>();
@@ -183,7 +183,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             using MemoryStream Buffer = new MemoryStream();
             using BinaryWriter Writer = new BinaryWriter(Buffer, Encoding.UTF8);
-            WriteRecordHeader(Writer, Std, Environment, Identity, HardErrorMode, StartSuspended, ParentProcessId, null);
+            WriteRecordHeader(Writer, Std, Environment, Identity, HardErrorMode, StartSuspended, ParentProcessId, Background, null);
 
             long CountPosition = Buffer.Position;
             Writer.Write(0);
@@ -207,13 +207,13 @@ namespace Brovan.Core.Emulation.OS.Windows
         {
             using MemoryStream Buffer = new MemoryStream();
             using BinaryWriter Writer = new BinaryWriter(Buffer, Encoding.UTF8);
-            WriteRecordHeader(Writer, new ulong[3], null, Identity, WinSysHelper.InitialHardErrorMode, StartSuspended, ParentProcessId, Service);
+            WriteRecordHeader(Writer, new ulong[3], null, Identity, WinSysHelper.InitialHardErrorMode, StartSuspended, ParentProcessId, Service != null, Service);
             Writer.Write(0);
             return Buffer.ToArray();
         }
 
         private static void WriteRecordHeader(BinaryWriter Writer, ulong[] Std, byte[] Environment, byte[] Identity, uint HardErrorMode, bool StartSuspended,
-            uint ParentProcessId, ServiceAttempt Service)
+            uint ParentProcessId, bool Background, ServiceAttempt Service)
         {
             Writer.Write(Magic);
             Writer.Write(Version);
@@ -229,6 +229,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             Writer.Write(HardErrorMode);
             Writer.Write(StartSuspended);
             Writer.Write(ParentProcessId);
+            Writer.Write(Background);
             WriteService(Writer, Service);
             WriteMounts(Writer);
         }
@@ -410,6 +411,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 Helper.DefaultHardErrorMode = Reader.ReadUInt32();
                 Emulator.Settings.StartSuspended = Reader.ReadBoolean();
                 ParentProcessId = Reader.ReadUInt32();
+                Helper.Background = Reader.ReadBoolean();
                 Helper.ServiceAttempt = ReadService(Reader);
 
                 if (!ApplyMounts(Reader))

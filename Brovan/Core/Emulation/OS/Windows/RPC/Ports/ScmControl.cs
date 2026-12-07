@@ -1,3 +1,5 @@
+using Brovan.Core.Helpers;
+
 namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
 {
     internal abstract class ServiceControlWaiter : ServiceWaiter
@@ -6,11 +8,28 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
         internal uint Accept;
         internal uint Reason;
 
+        // Nonzero when only this start attempt may take the control.
+        internal ulong OnlyAttempt;
+
         // The claim commit writes Sequence. The scheduler pass reads it.
         internal ulong Sequence;
         internal bool Claiming;
 
         internal abstract void Complete(BinaryEmulator Instance, uint Result, in ServiceResult Answer);
+    }
+
+    internal sealed class SessionStopWaiter : ServiceControlWaiter
+    {
+        internal string Name;
+
+        internal override void Complete(BinaryEmulator Instance, uint Result, in ServiceResult Answer)
+        {
+            if (Result is ScmRun.ErrorDependentServicesRunning or ScmRun.ErrorInvalidServiceControl or ScmRun.ErrorNotEnoughMemory
+                || (Result == ScmRun.ErrorCannotAcceptControl && Answer.Landed == 0))
+                Instance.WinHelper.Services.SessionStopSent = false;
+            else if (Result != ScmRun.ErrorSuccess && Result != ScmRun.ErrorServiceNotActive)
+                Utils.LogError($"[-] SCM: {Name} did not take the STOP sent at the end of its session: error {Result}.");
+        }
     }
 
     internal static partial class ScmRun
@@ -24,6 +43,7 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
 
         internal const uint ControlStop = 1;
         internal const uint ControlInterrogate = 4;
+        internal const uint AcceptStop = 0x1;
 
         // NT: the one STOP refusal that keeps the service alive. Don't ask why it is this number.
         private const uint StopKeptHandlerResult = 0x80000000;
@@ -66,6 +86,24 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
             Services.Controls.Add(Waiter);
             UpdatePending(Services);
             return true;
+        }
+
+        // Caller holds KernelLock.
+        private static bool SendSessionStop(BinaryEmulator Instance, ServiceAttempt Own)
+        {
+            if (!ScmPortHandler.HasWaiterRoom(Instance.WinHelper.Services))
+                return false;
+
+            SessionStopWaiter Waiter = new SessionStopWaiter
+            {
+                Record = Own.Record,
+                Lifetime = Own.Lifetime,
+                OnlyAttempt = Own.Attempt,
+                Code = ControlStop,
+                Accept = AcceptStop,
+                Name = Own.Name,
+            };
+            return Control(Instance, Waiter);
         }
 
         private static bool TryClaim(BinaryEmulator Instance, ServiceControlWaiter Waiter)
@@ -111,6 +149,9 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
             ReconcileDead(Database, Record);
             EndStaleExchange(Database, Record, Own: false);
             ServiceRun Run = Database.Current(Record).Run;
+            if (Waiter.OnlyAttempt != 0 && (Run.Attempt != Waiter.OnlyAttempt || Run.Phase == ServiceRunPhase.None))
+                return ErrorServiceNotActive;
+
             uint State = Run.Phase == ServiceRunPhase.None ? ServiceState.Stopped : Run.State;
             uint Refused = CheckControl(State, Run.ControlsAccepted, Waiter.Code, Waiter.Accept);
             if (Refused != ErrorSuccess)

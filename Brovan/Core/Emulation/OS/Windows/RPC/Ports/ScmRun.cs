@@ -871,6 +871,12 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
         internal static bool HandOff(BinaryEmulator Instance)
         {
             ServiceAttempt Service = Instance.WinHelper.ServiceAttempt;
+            if (GuestSession.OwnSlot < 0)
+            {
+                Utils.LogError($"[-] SCM: the process of service {Service.Name} has no session slot, so it cannot learn when its session ends.");
+                return false;
+            }
+
             ScmServices Services = Instance.WinHelper.Services;
             ScmDatabase Database = ScmPortHandler.OpenDatabase(Services, ScmPortHandler.FindSystemHive(Instance));
             List<HiveChange> Unused = new List<HiveChange>();
@@ -903,6 +909,7 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
             Services.Own = Service;
             UpdatePending(Services);
             ScmPortHandler.PrepareRelease(Instance);
+            GuestSession.WatchOrdinaryMembers();
             return true;
         }
 
@@ -1149,6 +1156,10 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
             ref ServiceRun Run = ref Entry.Run;
             if (Entry.Lifetime == Own.Lifetime && Run.Attempt == Own.Attempt && Run.Holder == GuestSession.OwnHolder)
             {
+                if (GuestSession.OrdinaryMembersGone && !Services.SessionStopSent && Run.Phase == ServiceRunPhase.Running && Run.Exchange.Sequence == 0
+                    && Run.State != ServiceState.StopPending && (Run.ControlsAccepted & AcceptStop) != 0)
+                    Services.SessionStopSent = SendSessionStop(Instance, Own);
+
                 if (Run.Phase == ServiceRunPhase.Running)
                 {
                     SettleChannel(Instance, Services, Run);

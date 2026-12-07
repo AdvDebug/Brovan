@@ -106,7 +106,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             List<HeldHandle> Holds = new List<HeldHandle>();
             Func<uint, byte[], byte[]> InheritRecordFor = (ImageSubsystem, Identity) => ProcessInheritance.Build(
                 Instance, ProcessParameters, Environment, InheritHandles, HandleList, StdHandleState, StdHandleSubsystem, ImageSubsystem, Identity, HardErrorMode,
-                StartSuspended, Instance.WinHelper.PID, Holds);
+                StartSuspended, Instance.WinHelper.PID, Instance.WinHelper.Background, Holds);
 
             if (!GuestProcessLauncher.TryBeginLaunch(Instance, ProcessParameters, ImageNameHint, StartSuspended, ProcessFlags, Launch.AssignPrimary(0), InheritRecordFor, Holds, out GuestProcessLauncher.PendingLaunch Pending, out NTSTATUS Status))
                 return Status;

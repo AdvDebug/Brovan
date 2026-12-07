@@ -2357,6 +2357,7 @@ namespace Brovan.Core.Emulation.Guests
                 Instance.WinHelper.PID,
                 (uint)Instance._binary.Architecture,
                 ImageName,
+                Instance.WinHelper.Background,
                 ExitCode =>
                 {
                     Instance.TriggerEventMessage($"[!] Another process in the session asked this one to stop with exit code 0x{ExitCode:X}.", LogFlags.Important);

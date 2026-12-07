@@ -35,6 +35,7 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
         internal bool Expiring;
         internal bool ExpiringExchange;
         internal bool Stopping;
+        internal bool SessionStopSent;
         internal bool Ending;
         internal bool ExitUndelivered;
         internal bool Ended;
@@ -690,7 +691,7 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
 
             Accept = Code switch
             {
-                ScmRun.ControlStop => 0x1,
+                ScmRun.ControlStop => ScmRun.AcceptStop,
                 2 or 3 => 0x2,
                 6 => 0x8,
                 7 or 8 or 9 or 10 => 0x10,
@@ -755,7 +756,7 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
             return LrpcPacket.BuildResponse(Message, Writer.Written);
         }
 
-        private static bool HasWaiterRoom(ScmServices Services)
+        internal static bool HasWaiterRoom(ScmServices Services)
         {
             if (Services.Starts.Count + Services.Controls.Count < MemoryBudget.ScmWaiters)
                 return true;

@@ -2799,6 +2799,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         internal readonly RPC.Ports.ScmServices Services = new RPC.Ports.ScmServices();
 
         internal ServiceAttempt ServiceAttempt;
+        internal bool Background;
         private static string WinRegPath = Path.Combine(AppContext.BaseDirectory, "WinReg");
         public RegistryManager RegManager = new RegistryManager(WinRegPath);
         /// <summary>
