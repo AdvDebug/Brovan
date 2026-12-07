@@ -25,12 +25,13 @@ namespace Brovan.Core.Emulation.OS.Windows
     internal static class ProcessInheritance
     {
         private const uint Magic = 0x48495642;
-        private const uint Version = 5;
+        private const uint Version = 6;
         private const int MaxEntries = 4096;
         private const int MaxMounts = 256;
         private const int MaxMountExclusions = 256;
         private const int MaxFileBytes = 4 << 20;
         private const int MaxEnvironmentBytes = 1 << 20;
+        private const int MaxServiceStrings = 1024;
 
         internal const uint StdHandleRequestDuplicate = 1;
         internal const uint StdHandleAlwaysDuplicate = 2;
@@ -182,7 +183,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             using MemoryStream Buffer = new MemoryStream();
             using BinaryWriter Writer = new BinaryWriter(Buffer, Encoding.UTF8);
-            WriteRecordHeader(Writer, Std, Environment, Identity, HardErrorMode, StartSuspended, ParentProcessId);
+            WriteRecordHeader(Writer, Std, Environment, Identity, HardErrorMode, StartSuspended, ParentProcessId, null);
 
             long CountPosition = Buffer.Position;
             Writer.Write(0);
@@ -202,17 +203,17 @@ namespace Brovan.Core.Emulation.OS.Windows
             return Buffer.ToArray();
         }
 
-        internal static byte[] BuildWithoutHandles(byte[] Identity, bool StartSuspended, uint ParentProcessId)
+        internal static byte[] BuildWithoutHandles(byte[] Identity, bool StartSuspended, uint ParentProcessId, ServiceAttempt Service = null)
         {
             using MemoryStream Buffer = new MemoryStream();
             using BinaryWriter Writer = new BinaryWriter(Buffer, Encoding.UTF8);
-            WriteRecordHeader(Writer, new ulong[3], null, Identity, WinSysHelper.InitialHardErrorMode, StartSuspended, ParentProcessId);
+            WriteRecordHeader(Writer, new ulong[3], null, Identity, WinSysHelper.InitialHardErrorMode, StartSuspended, ParentProcessId, Service);
             Writer.Write(0);
             return Buffer.ToArray();
         }
 
         private static void WriteRecordHeader(BinaryWriter Writer, ulong[] Std, byte[] Environment, byte[] Identity, uint HardErrorMode, bool StartSuspended,
-            uint ParentProcessId)
+            uint ParentProcessId, ServiceAttempt Service)
         {
             Writer.Write(Magic);
             Writer.Write(Version);
@@ -228,7 +229,58 @@ namespace Brovan.Core.Emulation.OS.Windows
             Writer.Write(HardErrorMode);
             Writer.Write(StartSuspended);
             Writer.Write(ParentProcessId);
+            WriteService(Writer, Service);
             WriteMounts(Writer);
+        }
+
+        private static void WriteService(BinaryWriter Writer, ServiceAttempt Service)
+        {
+            Writer.Write(Service != null);
+            if (Service == null)
+                return;
+
+            Writer.Write(Service.Record);
+            Writer.Write(Service.Lifetime);
+            Writer.Write(Service.Attempt);
+            Writer.Write(Service.Name);
+            WriteStrings(Writer, Service.Arguments);
+            WriteStrings(Writer, Service.Environment);
+        }
+
+        private static void WriteStrings(BinaryWriter Writer, string[] Values)
+        {
+            Writer.Write(Values.Length);
+            foreach (string Value in Values)
+                Writer.Write(Value);
+        }
+
+        private static ServiceAttempt ReadService(BinaryReader Reader)
+        {
+            if (!Reader.ReadBoolean())
+                return null;
+
+            int Record = Reader.ReadInt32();
+            ulong Lifetime = Reader.ReadUInt64();
+            ulong Attempt = Reader.ReadUInt64();
+            string Name = Reader.ReadString();
+            string[] Arguments = ReadStrings(Reader);
+            string[] Environment = ReadStrings(Reader);
+            if (Record < 0 || Lifetime == 0 || Attempt == 0 || Arguments == null || Environment == null)
+                throw new FormatException("The service attempt in the launch record is damaged.");
+
+            return new ServiceAttempt(Record, Lifetime, Attempt, Name, Arguments, Environment);
+        }
+
+        private static string[] ReadStrings(BinaryReader Reader)
+        {
+            int Count = Reader.ReadInt32();
+            if (Count < 0 || Count > MaxServiceStrings)
+                return null;
+
+            string[] Values = new string[Count];
+            for (int i = 0; i < Count; i++)
+                Values[i] = Reader.ReadString();
+            return Values;
         }
 
         // The guest has one file namespace, so a child sees every directory its creator sees.
@@ -358,6 +410,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 Helper.DefaultHardErrorMode = Reader.ReadUInt32();
                 Emulator.Settings.StartSuspended = Reader.ReadBoolean();
                 ParentProcessId = Reader.ReadUInt32();
+                Helper.ServiceAttempt = ReadService(Reader);
 
                 if (!ApplyMounts(Reader))
                 {
@@ -1210,6 +1263,64 @@ namespace Brovan.Core.Emulation.OS.Windows
         }
 
         internal static string Argv0(string CommandLine) => CommandLine.Substring(0, Argv0Length(CommandLine)).Trim('"');
+
+        private static readonly char[] CommandLineBreaks = { ' ', '\t' };
+
+        // NT: CreateProcess tries unquoted image prefixes at spaces or tabs and adds .exe if needed.
+        internal static string FindImage(string CommandLine)
+        {
+            string Line = CommandLine.TrimStart();
+            if (Line.StartsWith('"'))
+                return Argv0(Line);
+
+            int End = 0;
+            while (End < Line.Length)
+            {
+                int Break = Line.IndexOfAny(CommandLineBreaks, End + 1);
+                End = Break < 0 ? Line.Length : Break;
+                string Candidate = Line.Substring(0, End);
+                if (!GeneralHelper.IO.GetWindowsFileName(Candidate).Contains('.'))
+                    Candidate += ".exe";
+
+                string HostImage = GeneralHelper.IO.ResolveHostPath(Candidate, BinaryHelpers.BinaryFormat.PE);
+                if (!string.IsNullOrEmpty(HostImage) && File.Exists(HostImage))
+                    return Candidate;
+            }
+
+            return Argv0(Line);
+        }
+
+        private static readonly (NTSTATUS Status, uint Error, string Text)[] LaunchErrors =
+        {
+            (NTSTATUS.STATUS_OBJECT_NAME_NOT_FOUND, 2, "The system cannot find the file specified.\r\n"),
+            (NTSTATUS.STATUS_NOT_SUPPORTED, 50, "The request is not supported.\r\n"),
+            (NTSTATUS.STATUS_INVALID_PARAMETER, 87, "The parameter is incorrect.\r\n"),
+            (NTSTATUS.STATUS_OBJECT_PATH_SYNTAX_BAD, 161, "The specified path is invalid.\r\n"),
+            (NTSTATUS.STATUS_INVALID_IMAGE_FORMAT, 193, "%1 is not a valid Win32 application.\r\n"),
+            (NTSTATUS.STATUS_INSUFFICIENT_RESOURCES, 1450, "Insufficient system resources exist to complete the requested service.\r\n"),
+        };
+
+        internal static uint LaunchError(NTSTATUS Refused)
+        {
+            foreach ((NTSTATUS Status, uint Error, string _) in LaunchErrors)
+            {
+                if (Status == Refused)
+                    return Error;
+            }
+
+            return 0;
+        }
+
+        internal static string DescribeLaunchError(uint Error)
+        {
+            foreach ((NTSTATUS _, uint Listed, string Text) in LaunchErrors)
+            {
+                if (Listed == Error)
+                    return Text;
+            }
+
+            return string.Empty;
+        }
 
         private static int Argv0Length(string CommandLine)
         {

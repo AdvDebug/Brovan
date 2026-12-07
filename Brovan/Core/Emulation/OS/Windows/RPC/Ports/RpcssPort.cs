@@ -48,7 +48,7 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
 
         private const int ProxyDecodeInfoSize = 96;
         private const int PingPeriodSeconds = 120;
-        private const uint ScmProcessId = 0x3F8;
+        internal const uint ScmProcessId = 0x3F8;
 
         // Any rpcss thread id works, because a server reads only the process id of its caller.
         private const uint ScmThreadId = 0x400;

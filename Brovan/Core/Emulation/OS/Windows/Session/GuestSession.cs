@@ -324,16 +324,16 @@ namespace Brovan.Core.Emulation.OS.Windows
         /// <summary>
         /// Only published once this process can serve mailbox requests, since a creator acts on these immediately.
         /// </summary>
-        internal static void PublishStartup(ulong PebAddress, ulong ProcessParameters, uint MainThreadId)
+        internal static bool PublishStartup(ulong PebAddress, ulong ProcessParameters, uint MainThreadId)
         {
             lock (Sync)
             {
                 if (_ownSlot < 0 || _table == null)
-                    return;
+                    return true;
 
                 using SessionLock Lock = Acquire();
                 if (!Lock.Held || !OwnsSlotLocked())
-                    return;
+                    return false;
 
                 int Offset = SlotOffset(_ownSlot);
                 _table.WriteUInt64(Offset + PebAddressOffset, PebAddress);
@@ -341,6 +341,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 _table.WriteUInt32(Offset + MainThreadIdOffset, MainThreadId);
                 _table.WriteUInt32(Offset + ReadyOffset, 1u);
                 _table.Flush();
+                return true;
             }
         }
 

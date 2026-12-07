@@ -1,19 +1,98 @@
 using System.Buffers.Binary;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using System.Text;
 using Brovan.Core.Helpers;
 using Brovan.Core.Settings;
 
 namespace Brovan.Core.Emulation.OS.Windows
 {
-    // The service database of one SYSTEM hive, shared by every emulator process that writes that hive. The services
-    // are the hive's keys. The table beside the hive keeps what services.exe keeps in memory: which services are
-    // open, by whom, and which wait for deletion. Every use holds the hive's own lock, which every writer of the hive
-    // takes, so a service operation and its hive writes are one step for all processes. A holder of that lock never
-    // takes KernelLock.
+    internal enum ServiceRunPhase : uint
+    {
+        None = 0,
+        Launching = 1,
+        Spawned = 2,
+        Bound = 3,
+        Starting = 4,
+        Running = 5,
+    }
+
+    internal struct ServiceDeparture
+    {
+        internal ulong Attempt;
+        internal ulong Holder;
+        internal long Deadline;
+    }
+
+    [InlineArray(ServiceRun.DepartureCount)]
+    internal struct ServiceDepartures
+    {
+        private ServiceDeparture Element;
+    }
+
+    internal enum ServiceResultKind : uint
+    {
+        Free = 0,
+        Start = 1,
+    }
+
+    internal struct ServiceResult
+    {
+        internal ServiceResultKind Kind;
+        internal uint Landed;
+        internal uint Detached;
+        internal uint Value;
+        internal ulong Owner;
+        internal ulong Key;
+    }
+
+    [InlineArray(ServiceRun.ResultCount)]
+    internal struct ServiceResults
+    {
+        private ServiceResult Element;
+    }
+
+    internal struct ServiceRun
+    {
+        internal const int DepartureCount = 2;
+        internal const int ResultCount = 4;
+
+        internal uint ServiceType;
+        internal uint State;
+        internal uint ControlsAccepted;
+        internal uint Win32ExitCode;
+        internal uint ServiceSpecificExitCode;
+        internal uint CheckPoint;
+        internal uint WaitHint;
+        internal uint ServiceFlags;
+        internal ServiceRunPhase Phase;
+        internal ulong Attempt;
+        internal ulong Launcher;
+        internal ulong Holder;
+        internal uint ProcessId;
+        internal long Deadline;
+        internal ulong StartSequence;
+        internal ServiceDepartures Departing;
+        internal ServiceResults Results;
+    }
+
+    internal unsafe struct ServiceEntry
+    {
+        internal const int MaxNameChars = 256;
+
+        internal ulong Lifetime;
+        internal uint Flags;
+        internal ushort NameLength;
+        internal ushort Reserved;
+        internal fixed char Name[MaxNameChars];
+        internal ServiceRun Run;
+    }
+
+    // Shared by every process that writes this SYSTEM hive. Writers hold the hive lock and never take KernelLock.
     internal sealed unsafe class ScmDatabase : IDisposable
     {
         private const uint Magic = 0x43565342;
-        private const uint Version = 1;
+        private const uint Version = 2;
         private const ulong ReadyValue = 0x59444145524D4353;
 
         private const int MagicField = 0x00;
@@ -26,15 +105,15 @@ namespace Brovan.Core.Emulation.OS.Windows
         private const int JournalKindField = 0x20;
         private const int JournalRecordField = 0x24;
         private const int JournalLifetimeField = 0x28;
-        private const int ReadyField = 0x38;
-        private const int HeaderBytes = 0x40;
+        private const int ChangeCounterField = 0x30;
+        private const int SequenceCounterField = 0x38;
+        private const int ReadyField = 0x40;
+        private const int HeaderBytes = 0x80;
 
-        private const int RecordLifetimeField = 0x00;
-        private const int RecordFlagsField = 0x08;
-        private const int RecordNameLengthField = 0x0C;
-        private const int RecordNameField = 0x10;
-        private const int MaxNameChars = 256;
-        private const int RecordStride = 0x240;
+        private const int PublicationField = 0x00;
+        private const int FirstCopyField = 0x08;
+        private static readonly int CopyBytes = (sizeof(ServiceEntry) + 7) & ~7;
+        private static readonly int RecordStride = (FirstCopyField + 2 * CopyBytes + 63) & ~63;
 
         private const int ReferenceHolderField = 0x00;
         private const int ReferenceLifetimeField = 0x08;
@@ -42,10 +121,14 @@ namespace Brovan.Core.Emulation.OS.Windows
         private const int ReferenceCountField = 0x14;
         private const int ReferenceStride = 0x20;
 
+        private const int ReadAttempts = 64;
+
         internal const uint FlagDeletePending = 1;
 
-        // The file sits beside its hive and belongs to it. An import that replaces the hive drops it.
-        internal const string FileSuffix = ".services";
+        // Use a new file name for a layout change. Each member keeps its mapping for the life of the guest.
+        internal const string FileSuffix = ".scm";
+
+        internal const string RetiredFileSuffix = ".services";
 
         internal enum Operation : uint
         {
@@ -57,11 +140,15 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         private const string ServicesPath = "\\ControlSet001\\Services\\";
 
+        private static int BusyReadsLogged;
+
         private readonly SessionMapping Table;
         private readonly int RecordCapacity;
         private readonly int ReferenceCapacity;
         private readonly long RecordsOffset;
         private readonly long ReferencesOffset;
+
+        private readonly Dictionary<int, ServiceEntry> Working = new Dictionary<int, ServiceEntry>();
 
         // A private view of the hive, so this database reads and writes off the mounted view that syscalls use.
         internal Hive View { get; }
@@ -79,6 +166,10 @@ namespace Brovan.Core.Emulation.OS.Windows
         internal static string KeyPath(string Name) => ServicesPath + Name;
 
         internal string MountPoint => View.NtMountPoint;
+
+        internal int Capacity => RecordCapacity;
+
+        internal ulong ChangeCount => Volatile.Read(ref *(ulong*)(Table.Base + ChangeCounterField));
 
         // Off KernelLock. The file is created and sized only by a holder of the lock that finds it empty or unfinished.
         internal static ScmDatabase Open(Hive Mounted, out bool LockTimedOut)
@@ -158,7 +249,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 Records = (int)BinaryPrimitives.ReadUInt32LittleEndian(Header.Slice(RecordCapacityField));
                 References = (int)BinaryPrimitives.ReadUInt32LittleEndian(Header.Slice(ReferenceCapacityField));
                 if (BinaryPrimitives.ReadUInt32LittleEndian(Header.Slice(MagicField)) != Magic || BinaryPrimitives.ReadUInt32LittleEndian(Header.Slice(VersionField)) != Version
-                    || BinaryPrimitives.ReadUInt32LittleEndian(Header.Slice(RecordStrideField)) != RecordStride
+                    || BinaryPrimitives.ReadUInt32LittleEndian(Header.Slice(RecordStrideField)) != (uint)RecordStride
                     || BinaryPrimitives.ReadUInt32LittleEndian(Header.Slice(ReferenceStrideField)) != ReferenceStride
                     || Records <= 0 || Records > MemoryBudget.MaxScmServiceRecords || References <= 0 || References > MemoryBudget.MaxScmServiceReferences
                     || Length != FileBytes(Records, References))
@@ -195,29 +286,32 @@ namespace Brovan.Core.Emulation.OS.Windows
             Created.WriteUInt32(VersionField, Version);
             Created.WriteUInt32(RecordCapacityField, (uint)Records);
             Created.WriteUInt32(ReferenceCapacityField, (uint)References);
-            Created.WriteUInt32(RecordStrideField, RecordStride);
+            Created.WriteUInt32(RecordStrideField, (uint)RecordStride);
             Created.WriteUInt32(ReferenceStrideField, ReferenceStride);
             Created.WriteUInt64(ReadyField, ReadyValue);
             Created.Flush();
             return Created;
         }
 
-        // Takes the hive lock for one operation. An operation runs only while its process holds the lock, so a journal
-        // found here was left by one that died or failed, and is completed first. Changes gets its hive changes.
-        internal bool Enter(List<HiveChange> Changes)
+        // A journal found here belongs to a dead or failed operation and is recovered first.
+        internal bool Enter(List<HiveChange> Changes, bool ReadsHive = true)
         {
             if (!View.WriteLock.Enter(Hive.LockTimeoutMilliseconds).IsAcquired())
                 return false;
 
             try
             {
-                View.SyncFromDisk(WriteLockHeld: true);
+                Working.Clear();
+                bool Pending = Table.ReadUInt32(JournalKindField) != (uint)Operation.None;
+                if (ReadsHive || Pending)
+                    View.SyncFromDisk(WriteLockHeld: true);
                 RecoverJournal(Changes);
                 return true;
             }
             catch (Exception Error)
             {
                 Utils.LogError($"[-] SCM: the service database could not be read: {Error.Message}");
+                Working.Clear();
                 View.WriteLock.Exit();
                 return false;
             }
@@ -227,12 +321,101 @@ namespace Brovan.Core.Emulation.OS.Windows
         {
             try
             {
+                PublishWorking();
                 Table.Flush();
             }
             finally
             {
                 View.WriteLock.Exit();
             }
+        }
+
+        private byte* RecordAt(int Record) => Table.Base + RecordsOffset + (long)Record * RecordStride;
+
+        private byte* ReferenceAt(int Index) => Table.Base + ReferencesOffset + (long)Index * ReferenceStride;
+
+        private ServiceEntry* CopyAt(int Record, ulong Word) => (ServiceEntry*)(RecordAt(Record) + FirstCopyField + (long)(Word & 1) * CopyBytes);
+
+        internal List<int> ChangedDeletePending()
+        {
+            List<int> Marked = null;
+            foreach (KeyValuePair<int, ServiceEntry> Changed in Working)
+            {
+                if (Changed.Value.Lifetime != 0 && (Changed.Value.Flags & FlagDeletePending) != 0)
+                    (Marked ??= new List<int>()).Add(Changed.Key);
+            }
+            return Marked;
+        }
+
+        private void PublishWorking()
+        {
+            if (Working.Count == 0)
+                return;
+
+            foreach (KeyValuePair<int, ServiceEntry> Changed in Working)
+                Publish(Changed.Key, Changed.Value);
+            Working.Clear();
+            Interlocked.Increment(ref *(ulong*)(Table.Base + ChangeCounterField));
+        }
+
+        private void Publish(int Record, in ServiceEntry Value)
+        {
+            ref ulong Word = ref *(ulong*)(RecordAt(Record) + PublicationField);
+            ulong Current = Volatile.Read(ref Word);
+            ulong Next = (Current + 2) ^ 1;
+            *CopyAt(Record, Next) = Value;
+            Volatile.Write(ref Word, Next);
+        }
+
+        // Caller holds the hive lock.
+        internal ref readonly ServiceEntry Current(int Record)
+        {
+            ref ServiceEntry Changed = ref CollectionsMarshal.GetValueRefOrNullRef(Working, Record);
+            if (!Unsafe.IsNullRef(ref Changed))
+                return ref Changed;
+
+            return ref *CopyAt(Record, Volatile.Read(ref *(ulong*)(RecordAt(Record) + PublicationField)));
+        }
+
+        // Caller holds the hive lock. An Edit of another record can invalidate this reference.
+        internal ref ServiceEntry Edit(int Record)
+        {
+            ref ServiceEntry Changed = ref CollectionsMarshal.GetValueRefOrAddDefault(Working, Record, out bool Existed);
+            if (!Existed)
+                Changed = *CopyAt(Record, Volatile.Read(ref *(ulong*)(RecordAt(Record) + PublicationField)));
+            return ref Changed;
+        }
+
+        // Any thread can read without the hive lock.
+        internal bool TryRead(int Record, out ServiceEntry Copy)
+        {
+            Copy = default;
+            if ((uint)Record >= (uint)RecordCapacity)
+                return false;
+
+            ref ulong Word = ref *(ulong*)(RecordAt(Record) + PublicationField);
+            for (int Attempt = 0; Attempt < ReadAttempts; Attempt++)
+            {
+                ulong Before = Volatile.Read(ref Word);
+                Copy = *CopyAt(Record, Before);
+                Interlocked.MemoryBarrier();
+                if (Volatile.Read(ref Word) == Before)
+                    return true;
+            }
+
+            if (Interlocked.Exchange(ref BusyReadsLogged, 1) == 0)
+                Utils.LogError("[-] SCM: a service record kept changing during a read, so a call answered as a busy database.");
+            return false;
+        }
+
+        // Caller holds the hive lock. Starts and controls share this sequence.
+        internal ulong NextSequence()
+        {
+            ref ulong Counter = ref *(ulong*)(Table.Base + SequenceCounterField);
+            Counter++;
+            if (Counter == 0)
+                Counter = 1;
+            return Counter;
         }
 
         private void RecoverJournal(List<HiveChange> Changes)
@@ -271,51 +454,61 @@ namespace Brovan.Core.Emulation.OS.Windows
             EndOperation();
         }
 
+        // The journal may refer only to published records.
         internal void BeginOperation(Operation Kind, int Record, ulong Lifetime)
         {
+            PublishWorking();
             Table.WriteUInt32(JournalRecordField, (uint)Record);
             Table.WriteUInt64(JournalLifetimeField, Lifetime);
             Table.WriteUInt32(JournalKindField, (uint)Kind);
             Table.Flush();
         }
 
-        internal void EndOperation() => Table.WriteUInt32(JournalKindField, (uint)Operation.None);
-
-        private byte* RecordAt(int Record) => Table.Base + RecordsOffset + (long)Record * RecordStride;
-
-        private byte* ReferenceAt(int Index) => Table.Base + ReferencesOffset + (long)Index * ReferenceStride;
-
-        internal ulong LifetimeOf(int Record) => *(ulong*)(RecordAt(Record) + RecordLifetimeField);
-
-        internal uint FlagsOf(int Record) => *(uint*)(RecordAt(Record) + RecordFlagsField);
-
-        internal void SetFlags(int Record, uint Flags) => *(uint*)(RecordAt(Record) + RecordFlagsField) = Flags;
-
-        internal string NameOf(int Record) => new string(NameSpanOf(Record));
-
-        private ReadOnlySpan<char> NameSpanOf(int Record)
+        internal void EndOperation()
         {
-            byte* Entry = RecordAt(Record);
-            int Length = Math.Min((int)*(ushort*)(Entry + RecordNameLengthField), MaxNameChars);
-            return new ReadOnlySpan<char>(Entry + RecordNameField, Length);
+            PublishWorking();
+            Table.WriteUInt32(JournalKindField, (uint)Operation.None);
+        }
+
+        internal ulong LifetimeOf(int Record) => Current(Record).Lifetime;
+
+        internal uint FlagsOf(int Record) => Current(Record).Flags;
+
+        internal void SetFlags(int Record, uint Flags) => Edit(Record).Flags = Flags;
+
+        internal string NameOf(int Record) => NameOf(in Current(Record));
+
+        internal static string NameOf(in ServiceEntry Entry)
+        {
+            int Length = Math.Min((int)Entry.NameLength, ServiceEntry.MaxNameChars);
+            fixed (char* Name = Unsafe.AsRef(in Entry).Name)
+                return new string(Name, 0, Length);
         }
 
         internal int FindRecord(string Name)
         {
             for (int Record = 0; Record < RecordCapacity; Record++)
             {
-                if (LifetimeOf(Record) != 0 && NameSpanOf(Record).Equals(Name, StringComparison.OrdinalIgnoreCase))
+                ref readonly ServiceEntry Entry = ref Current(Record);
+                if (Entry.Lifetime != 0 && NameEquals(in Entry, Name))
                     return Record;
             }
 
             return -1;
         }
 
+        private static bool NameEquals(in ServiceEntry Entry, string Name)
+        {
+            int Length = Math.Min((int)Entry.NameLength, ServiceEntry.MaxNameChars);
+            fixed (char* Stored = Unsafe.AsRef(in Entry).Name)
+                return new ReadOnlySpan<char>(Stored, Length).Equals(Name, StringComparison.OrdinalIgnoreCase);
+        }
+
         // -1 when the table is full of records that are still in use.
         internal int ClaimRecord(string Name, out ulong Lifetime)
         {
             Lifetime = 0;
-            if (Name.Length > MaxNameChars)
+            if (Name.Length > ServiceEntry.MaxNameChars)
                 return -1;
 
             int Free = FindFreeRecord();
@@ -330,11 +523,14 @@ namespace Brovan.Core.Emulation.OS.Windows
             Lifetime = Table.ReadUInt64(LifetimeCounterField) + 1;
             Table.WriteUInt64(LifetimeCounterField, Lifetime);
 
-            byte* Entry = RecordAt(Free);
-            *(uint*)(Entry + RecordFlagsField) = 0;
-            *(ushort*)(Entry + RecordNameLengthField) = (ushort)Name.Length;
-            Name.AsSpan().CopyTo(new Span<char>(Entry + RecordNameField, MaxNameChars));
-            *(ulong*)(Entry + RecordLifetimeField) = Lifetime;
+            ref ServiceEntry Entry = ref Edit(Free);
+            Entry = default;
+            Entry.Lifetime = Lifetime;
+            Entry.NameLength = (ushort)Name.Length;
+            fixed (char* Stored = Entry.Name)
+                Name.AsSpan().CopyTo(new Span<char>(Stored, ServiceEntry.MaxNameChars));
+            Entry.Run.State = ServiceState.Stopped;
+            Entry.Run.Win32ExitCode = ServiceState.NeverStarted;
             return Free;
         }
 
@@ -360,17 +556,45 @@ namespace Brovan.Core.Emulation.OS.Windows
                     *(ulong*)(Entry + ReferenceHolderField) = 0;
             }
 
-            *(ulong*)(RecordAt(Record) + RecordLifetimeField) = 0;
+            Edit(Record) = default;
         }
 
-        // A record with no live reference and no pending delete has nothing services.exe would keep.
         private void ReclaimRecords()
         {
             for (int Record = 0; Record < RecordCapacity; Record++)
             {
-                if (LifetimeOf(Record) != 0 && (FlagsOf(Record) & FlagDeletePending) == 0 && !HasLiveReference(Record))
+                if (LifetimeOf(Record) != 0 && (FlagsOf(Record) & FlagDeletePending) == 0 && !IsInUse(Record))
                     FreeRecord(Record);
             }
+        }
+
+        internal bool IsInUse(int Record)
+        {
+            if (HasLiveReference(Record))
+                return true;
+
+            ref readonly ServiceRun Run = ref Current(Record).Run;
+            if (Run.Phase != ServiceRunPhase.None)
+            {
+                ulong Owner = Run.Holder != 0 ? Run.Holder : Run.Launcher;
+                if (Owner == 0 || GuestSession.MayHolderBeAlive(Owner))
+                    return true;
+            }
+
+            for (int Index = 0; Index < ServiceRun.DepartureCount; Index++)
+            {
+                if (GuestSession.MayHolderBeAlive(Run.Departing[Index].Holder))
+                    return true;
+            }
+
+            for (int Index = 0; Index < ServiceRun.ResultCount; Index++)
+            {
+                ref readonly ServiceResult Result = ref Run.Results[Index];
+                if (Result.Kind != ServiceResultKind.Free && Result.Detached == 0 && GuestSession.MayHolderBeAlive(Result.Owner))
+                    return true;
+            }
+
+            return false;
         }
 
         internal bool AddReference(int Record)
@@ -541,5 +765,14 @@ namespace Brovan.Core.Emulation.OS.Windows
             Table.Dispose();
             View.Dispose();
         }
+    }
+
+    internal static class ServiceState
+    {
+        internal const uint Stopped = 1;
+        internal const uint StartPending = 2;
+        internal const uint StopPending = 3;
+        internal const uint Running = 4;
+        internal const uint NeverStarted = 1077;
     }
 }

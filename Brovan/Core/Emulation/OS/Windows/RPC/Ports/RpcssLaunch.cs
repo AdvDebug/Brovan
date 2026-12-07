@@ -26,18 +26,7 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
         internal const uint CoEServerExecFailure = 0x80080005;
         private const string ServerExecFailureText = "Server execution failed\r\n";
 
-        // NT: rpcss answers a failed CreateProcess with HRESULT_FROM_WIN32 of its error and that error's message text.
-        private static readonly (NTSTATUS Status, uint Result, string Text)[] Failures =
-        {
-            (NTSTATUS.STATUS_OBJECT_NAME_NOT_FOUND, 0x80070002, "The system cannot find the file specified.\r\n"),
-            (NTSTATUS.STATUS_NOT_SUPPORTED, 0x80070032, "The request is not supported.\r\n"),
-            (NTSTATUS.STATUS_INVALID_PARAMETER, 0x80070057, "The parameter is incorrect.\r\n"),
-            (NTSTATUS.STATUS_OBJECT_PATH_SYNTAX_BAD, 0x800700A1, "The specified path is invalid.\r\n"),
-            (NTSTATUS.STATUS_INVALID_IMAGE_FORMAT, 0x800700C1, "%1 is not a valid Win32 application.\r\n"),
-            (NTSTATUS.STATUS_INSUFFICIENT_RESOURCES, 0x800705AA, "Insufficient system resources exist to complete the requested service.\r\n"),
-        };
-
-        private static readonly char[] CommandLineBreaks = { ' ', '\t' };
+        private const uint FacilityWin32 = 0x80070000;
 
         private const string MachineClasses = "\\Registry\\Machine\\Software\\Classes";
         private const string InteractiveUser = "Interactive User";
@@ -122,31 +111,6 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
 
             string ImagePath = string.IsNullOrWhiteSpace(Executable) ? null : Executable;
             return new LocalServer(ImagePath, CommandLine + " -Embedding", Interactive, (Flags & AppIdPerPackage) != 0);
-        }
-
-        // NT: CreateProcess without an application name tries each prefix of an unquoted command line that ends at a
-        // space or a tab, and adds .exe to one without an extension.
-        private static string FindImage(string CommandLine)
-        {
-            string Line = CommandLine.TrimStart();
-            if (Line.StartsWith('"'))
-                return GuestProcessLauncher.Argv0(Line);
-
-            int End = 0;
-            while (End < Line.Length)
-            {
-                int Break = Line.IndexOfAny(CommandLineBreaks, End + 1);
-                End = Break < 0 ? Line.Length : Break;
-                string Candidate = Line.Substring(0, End);
-                if (!GeneralHelper.IO.GetWindowsFileName(Candidate).Contains('.'))
-                    Candidate += ".exe";
-
-                string HostImage = GeneralHelper.IO.ResolveHostPath(Candidate, BinaryHelpers.BinaryFormat.PE);
-                if (!string.IsNullOrEmpty(HostImage) && File.Exists(HostImage))
-                    return Candidate;
-            }
-
-            return GuestProcessLauncher.Argv0(Line);
         }
 
         // NT: rpcss reads the value with RegGetValueW, which expands REG_EXPAND_SZ with rpcss's own environment.
@@ -309,7 +273,7 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
                 return;
             }
 
-            LaunchRequest Starting = Request.ImagePath != null ? Request : Request with { ImagePath = FindImage(Request.CommandLine) };
+            LaunchRequest Starting = Request.ImagePath != null ? Request : Request with { ImagePath = GuestProcessLauncher.FindImage(Request.CommandLine) };
             if (!GuestProcessLauncher.TryStart(Starting, (_, Identity) => ProcessInheritance.BuildWithoutHandles(Identity, Starting.StartSuspended, Starting.ParentProcessId), out Started, out NTSTATUS Refused))
             {
                 Fail(LaunchFailure(Refused));
@@ -524,15 +488,11 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
             Publish(LaunchOutcome.Failed, FailedStatus);
         }
 
+        // NT: rpcss returns HRESULT_FROM_WIN32 and the Win32 error text for a failed launch.
         private static uint LaunchFailure(NTSTATUS Refused)
         {
-            foreach ((NTSTATUS Status, uint Result, string _) Each in Failures)
-            {
-                if (Each.Status == Refused)
-                    return Each.Result;
-            }
-
-            return CoEServerExecFailure;
+            uint Error = GuestProcessLauncher.LaunchError(Refused);
+            return Error != 0 ? FacilityWin32 | Error : CoEServerExecFailure;
         }
 
         internal static string DescribeFailure(uint Result)
@@ -540,13 +500,7 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
             if (Result == CoEServerExecFailure)
                 return ServerExecFailureText;
 
-            foreach ((NTSTATUS _, uint Failed, string Text) in Failures)
-            {
-                if (Failed == Result)
-                    return Text;
-            }
-
-            return string.Empty;
+            return (Result & 0xFFFF0000) == FacilityWin32 ? GuestProcessLauncher.DescribeLaunchError(Result & 0xFFFF) : string.Empty;
         }
     }
 }

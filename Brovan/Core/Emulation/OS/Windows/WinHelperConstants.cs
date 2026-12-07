@@ -3457,6 +3457,9 @@ namespace Brovan.Core.Emulation.OS.Windows
         internal Dictionary<ulong, AlpcSecurityContext> SecurityContexts;
         internal ulong NextSecurityContext;
 
+        internal HashSet<uint> Reserves;
+        internal uint NextReserve;
+
         internal Dictionary<ulong, ServedClient> ServedClients;
 
         /// <summary>

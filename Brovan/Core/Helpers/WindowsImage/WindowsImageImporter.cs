@@ -451,13 +451,16 @@ namespace Brovan.Core.Helpers.WindowsImage
             foreach (string Existing in System.IO.Directory.GetFiles(Live))
             {
                 string Name = Path.GetFileName(Existing);
-                if (Name.EndsWith(ScmDatabase.FileSuffix, StringComparison.OrdinalIgnoreCase) && Produced.Contains(Name[..^ScmDatabase.FileSuffix.Length]))
+                if (IsSidecarOf(Name, ScmDatabase.FileSuffix, Produced) || IsSidecarOf(Name, ScmDatabase.RetiredFileSuffix, Produced))
                     continue;
 
                 if (Produced.Add(Name))
                     File.Copy(Existing, Path.Combine(Staging, Name));
             }
         }
+
+        private static bool IsSidecarOf(string Name, string Suffix, HashSet<string> Produced)
+            => Name.EndsWith(Suffix, StringComparison.OrdinalIgnoreCase) && Produced.Contains(Name[..^Suffix.Length]);
 
         private static (string Live, string Staging, string Aside) RegistryDirectories(string BaseDirectory)
         {

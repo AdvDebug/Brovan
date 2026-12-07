@@ -277,6 +277,9 @@ namespace Brovan.Core.Emulation.OS.Windows
         private const uint ReleaseMessageFlag = 0x10000;
         internal const uint SyncRequestFlag = 0x20000;
         private const int MaxSecurityContexts = 0x10000;
+        private const int MaxResourceReserves = 0x10000;
+        private const uint ReserveIdFlag = 0x80000000;
+        private const uint ReserveIdMask = 0x7FFFFFFF;
 
         // ALPC_SECURITY_ATTR holds Flags, the QoS pointer and the context handle, each in a pointer-sized slot.
         private const int SecurityQosField = 1;
@@ -973,6 +976,57 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return NTSTATUS.STATUS_INVALID_HANDLE;
 
             return DeleteContext(Context) ? NTSTATUS.STATUS_SUCCESS : NTSTATUS.STATUS_DELETE_PENDING;
+        }
+
+        // NT: AlpcpCreateReserve sets the high bit on the handle table entry ID.
+        internal static NTSTATUS CreateResourceReserve(BinaryEmulator Instance, ulong PortHandle, uint Flags, ulong MessageSize, ulong ReserveIdPtr)
+        {
+            if (Flags != 0)
+                return NTSTATUS.STATUS_INVALID_PARAMETER;
+
+            NTSTATUS Probed = Instance.WinHelper.ProbeForWrite(ReserveIdPtr, 4);
+            if (Probed != NTSTATUS.STATUS_SUCCESS)
+                return Probed;
+
+            NTSTATUS Status = Instance.WinHelper.ReferenceObjectByHandle(PortHandle, AccessMask.None, out WinPort Port, out _, out _);
+            if (Status != NTSTATUS.STATUS_SUCCESS)
+                return Status;
+
+            if (MessageSize > MaxDataLength)
+                return NTSTATUS.STATUS_BUFFER_OVERFLOW;
+            if (MessageSize < HeaderSize)
+                return NTSTATUS.STATUS_INVALID_PARAMETER;
+            if (Port.Disconnected)
+                return NTSTATUS.STATUS_PORT_DISCONNECTED;
+
+            Port.Reserves ??= new HashSet<uint>();
+            if (Port.Reserves.Count >= MaxResourceReserves)
+                return NTSTATUS.STATUS_INSUFFICIENT_RESOURCES;
+
+            uint Reserve;
+            do
+                Reserve = Port.NextReserve = (Port.NextReserve + 1) & ReserveIdMask;
+            while (Reserve == 0 || Port.Reserves.Contains(Reserve));
+
+            Span<byte> Id = stackalloc byte[4];
+            BinaryPrimitives.WriteUInt32LittleEndian(Id, Reserve | ReserveIdFlag);
+            if (!Instance.WriteMemory(ReserveIdPtr, Id))
+                return NTSTATUS.STATUS_ACCESS_VIOLATION;
+
+            Port.Reserves.Add(Reserve);
+            return NTSTATUS.STATUS_SUCCESS;
+        }
+
+        internal static NTSTATUS DeleteResourceReserve(BinaryEmulator Instance, ulong PortHandle, uint Flags, uint ReserveId)
+        {
+            if (Flags != 0 || (ReserveId & ReserveIdFlag) == 0)
+                return NTSTATUS.STATUS_INVALID_PARAMETER;
+
+            NTSTATUS Status = Instance.WinHelper.ReferenceObjectByHandle(PortHandle, AccessMask.None, out WinPort Port, out _, out _);
+            if (Status != NTSTATUS.STATUS_SUCCESS)
+                return Status;
+
+            return Port.Reserves != null && Port.Reserves.Remove(ReserveId & ReserveIdMask) ? NTSTATUS.STATUS_SUCCESS : NTSTATUS.STATUS_INVALID_HANDLE;
         }
 
         internal static NTSTATUS TryReadMessageIds(BinaryEmulator Instance, ulong MessagePtr, out uint MessageId, out uint CallbackId)

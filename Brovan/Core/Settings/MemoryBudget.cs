@@ -102,6 +102,8 @@ namespace Brovan.Core.Settings
         // Manager and service handles that one client of the service control manager holds at a time.
         public static int ScmClientContexts { get; private set; }
 
+        public static int ScmWaiters { get; private set; }
+
         // Rows of the service database that every process of one SYSTEM hive shares. A table another build created is
         // read with its own sizes, up to the Max values.
         public static int ScmServiceRecords { get; private set; }
@@ -242,6 +244,7 @@ namespace Brovan.Core.Settings
             RpcssRegistrations = (int)Pick(Off: 4096, Minimal: 4096, Medium: 2048, High: 1024, Aggressive: 512);
             AlpcHandleBlobs = (int)Pick(Off: 1024, Minimal: 1024, Medium: 512, High: 256, Aggressive: 128);
             ScmClientContexts = (int)Pick(Off: 4096, Minimal: 4096, Medium: 2048, High: 1024, Aggressive: 512);
+            ScmWaiters = (int)Pick(Off: 256, Minimal: 256, Medium: 128, High: 64, Aggressive: 32);
             HostJobs = (int)Pick(Off: 256, Minimal: 256, Medium: 128, High: 128, Aggressive: 64);
             HostJobCleanup = (int)Pick(Off: 4096, Minimal: 4096, Medium: 2048, High: 2048, Aggressive: 1024);
             HostJobBytes = (long)Megabytes(Pick(Off: 16, Minimal: 16, Medium: 8, High: 8, Aggressive: 4));

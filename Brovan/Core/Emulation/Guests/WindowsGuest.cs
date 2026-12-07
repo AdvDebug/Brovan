@@ -459,6 +459,9 @@ namespace Brovan.Core.Emulation.Guests
             if (RemoteCalls.HasPending)
                 RemoteCalls.Service(Instance);
 
+            if (OS.Windows.RPC.Ports.ScmRun.IsDue(WinHelper))
+                OS.Windows.RPC.Ports.ScmRun.Advance(Instance);
+
             if (AlpcMessaging.HasExpiredAnswers)
                 AlpcMessaging.AbandonExpiredAnswers(Instance);
 
@@ -478,14 +481,14 @@ namespace Brovan.Core.Emulation.Guests
 
         public bool HostWorkDue(BinaryEmulator Instance)
             => WinHelper == null || SessionPump.IsDue || WinHelper.HostJobs.HasFinished || RemoteCalls.HasPending || AlpcMessaging.HasExpiredAnswers
-                || WinHelper.PipeRequests.Count != 0
+                || OS.Windows.RPC.Ports.ScmRun.IsDue(WinHelper) || WinHelper.PipeRequests.Count != 0
                 || WinHelper.AfdRequests.IsDue(Instance.EmulatedTickCount64) || WinHelper.AfdConnects.HasFinished || WinHelper.DxgkProcess.NeedsService
                 || WinHelper.Composition.NeedsService || Instance.IsWindowsTimerDue
                 || OS.SharedHelpers.HostEventQueue.HasPending;
 
         public bool AwaitsHostWork(BinaryEmulator Instance)
             => WinHelper != null && (Instance.HasActiveGetMessageWait() || Instance.HasPendingHostIo() || AlpcMessaging.HasRemoteWork || AlpcMessaging.HasDeferredAnswers
-                || RemoteCalls.HasPending || WinHelper.HostJobs.HasOutstanding
+                || RemoteCalls.HasPending || WinHelper.HostJobs.HasOutstanding || OS.Windows.RPC.Ports.ScmRun.Waits(WinHelper)
                 || WinHelper.Composition.Compositor.AwaitsHostWork);
 
         public void OnTerminationRequested(BinaryEmulator Instance)
@@ -2279,6 +2282,9 @@ namespace Brovan.Core.Emulation.Guests
                 Env[Name] = HostVariable.Value as string ?? string.Empty;
             }
 
+            if (Instance.WinHelper?.ServiceAttempt is ServiceAttempt Service)
+                UseServiceEnvironment(Instance, Env, Service);
+
             StringBuilder Builder = new StringBuilder(1024);
             foreach (var kv in Env)
             {
@@ -2289,6 +2295,31 @@ namespace Brovan.Core.Emulation.Guests
             byte[] EnvBytes = Encoding.Unicode.GetBytes(Builder.ToString());
             size = (ulong)EnvBytes.Length;
             return EnvBytes;
+        }
+
+        private static readonly string[] InteractiveLogonVariables = { "HOMEDRIVE", "HOMEPATH", "LOGONSERVER", "OneDrive", "SESSIONNAME", "USERDOMAIN_ROAMINGPROFILE" };
+
+        // NT: LocalSystem services get the system profile and machine account, plus the service key's Environment.
+        private static void UseServiceEnvironment(BinaryEmulator Instance, Dictionary<string, string> Env, ServiceAttempt Service)
+        {
+            string Profile = $@"{WindowsVersionInfo.SystemRoot}\system32\config\systemprofile";
+            string Temp = $@"{WindowsVersionInfo.SystemRoot}\TEMP";
+            foreach (string Name in InteractiveLogonVariables)
+                Env.Remove(Name);
+
+            Env["USERNAME"] = OS.Windows.RPC.Ports.LsaLookupPortHandler.ReadComputerName(Instance) + "$";
+            Env["USERPROFILE"] = Profile;
+            Env["APPDATA"] = $@"{Profile}\AppData\Roaming";
+            Env["LOCALAPPDATA"] = $@"{Profile}\AppData\Local";
+            Env["TEMP"] = Temp;
+            Env["TMP"] = Temp;
+
+            foreach (string Pair in Service.Environment)
+            {
+                int Separator = Pair.IndexOf('=', 1);
+                if (Separator > 0)
+                    Env[Pair.Substring(0, Separator)] = Pair.Substring(Separator + 1);
+            }
         }
 
         internal static void AddMachineEnvironment(Dictionary<string, string> Env)
@@ -2600,7 +2631,22 @@ namespace Brovan.Core.Emulation.Guests
             WinHelper.LdrTracker = new PebLdrTracker(Instance, WinHelper);
             WinHelper.LdrTracker.Install();
 
-            GuestSession.PublishStartup(PEB, ProcessParams, WinHelper.InitialThreadId);
+            if (WinHelper.ServiceAttempt != null && !OS.Windows.RPC.Ports.ScmRun.HandOff(Instance))
+                throw new InvalidOperationException($"The start of service {WinHelper.ServiceAttempt.Name} that this process was made for has ended.");
+
+            bool Published = false;
+            try
+            {
+                Published = GuestSession.PublishStartup(PEB, ProcessParams, WinHelper.InitialThreadId);
+            }
+            finally
+            {
+                if (!Published && WinHelper.ServiceAttempt != null)
+                    OS.Windows.RPC.Ports.ScmRun.UndoHandOff(Instance);
+            }
+
+            if (!Published && WinHelper.ServiceAttempt != null)
+                throw new InvalidOperationException($"The startup of service {WinHelper.ServiceAttempt.Name} could not be published.");
         }
 
         private void InitializeNativePeb(BinaryEmulator Instance, WinModule MainModule)

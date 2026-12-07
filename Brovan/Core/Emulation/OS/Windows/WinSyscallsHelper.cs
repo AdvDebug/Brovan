@@ -2797,6 +2797,8 @@ namespace Brovan.Core.Emulation.OS.Windows
         internal HandleManager HandleManager;
         internal HostJobs HostJobs;
         internal readonly RPC.Ports.ScmServices Services = new RPC.Ports.ScmServices();
+
+        internal ServiceAttempt ServiceAttempt;
         private static string WinRegPath = Path.Combine(AppContext.BaseDirectory, "WinReg");
         public RegistryManager RegManager = new RegistryManager(WinRegPath);
         /// <summary>
