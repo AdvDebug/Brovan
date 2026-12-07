@@ -79,7 +79,8 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
         private static void Claimed(BinaryEmulator Instance, ServiceControlWaiter Waiter, uint Result)
         {
             Waiter.Claiming = false;
-            ulong Sequence = Volatile.Read(ref Waiter.Sequence);            if (Waiter.Ended)
+            ulong Sequence = Volatile.Read(ref Waiter.Sequence);
+            if (Waiter.Ended)
             {
                 ReleaseResult(Instance, Waiter, ServiceResultKind.Control, Sequence, Detach);
                 return;
@@ -261,7 +262,8 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
             if (Answer.Sequence != 0 && Answer.Sequence == Answer.StartSequence)
                 EndStart(Database, Own, Answer.Status, Answer.Arrived);
 
-            ref ServiceRun Run = ref Database.Edit(Own.Record).Run;            if (Answer.Answered != 0 && Run.Exchange.Sequence == Answer.Answered)
+            ref ServiceRun Run = ref Database.Edit(Own.Record).Run;
+            if (Answer.Answered != 0 && Run.Exchange.Sequence == Answer.Answered)
             {
                 if (Answer.Arrived >= Run.Exchange.Deadline)
                     EndExchange(Database, ref Run, ErrorRequestTimeout, 0);
@@ -370,7 +372,8 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
                     && ScmPortHandler.SendToPoll(Instance, Channel, Own.Name, Exchange.Code, Exchange.Sequence, Channel.HandlerTimeout, null, Exchange.Reason))
                 {
                     Channel.Delivered = Exchange.Sequence;
-                    Channel.DeliveredTicket = Exchange.Ticket;                    return;
+                    Channel.DeliveredTicket = Exchange.Ticket;
+                    return;
                 }
 
                 ulong Gone = Exchange.Ticket;
