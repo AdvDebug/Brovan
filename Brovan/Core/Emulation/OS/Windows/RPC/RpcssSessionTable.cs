@@ -218,7 +218,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                             continue;
 
                         uint Generation = BeginRead(Entry);
-                        if (TryCopyRegistrationEntry(Entry, out RpcssPortHandler.ClassRegistration Registration) && EndRead(Region, Entry, Generation, RegionHolder)
+                        if (TryCopyRegistrationEntry(Entry, RegionHolder, out RpcssPortHandler.ClassRegistration Registration) && EndRead(Region, Entry, Generation, RegionHolder)
                             && Registration.Key != 0 && Registration.Class == Class)
                         {
                             Found.Add(Registration);
@@ -547,7 +547,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             EndWrite(Entry, Writing);
         }
 
-        private static bool TryCopyRegistrationEntry(byte* Entry, out RpcssPortHandler.ClassRegistration Registration)
+        private static bool TryCopyRegistrationEntry(byte* Entry, ulong Holder, out RpcssPortHandler.ClassRegistration Registration)
         {
             Registration = default;
             uint SidLength = *(uint*)(Entry + SidLengthField);
@@ -557,7 +557,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             Registration = new RpcssPortHandler.ClassRegistration(*(uint*)(Entry + KeyField), *(Guid*)(Entry + ClassField), *(ulong*)(Entry + RegistrationOxidField),
                 *(Guid*)(Entry + IpidField), *(uint*)(Entry + FlagsField), *(uint*)(Entry + ProcessIdField),
-                new ReadOnlySpan<byte>(Entry + SidField, (int)SidLength).ToArray(), new string(new ReadOnlySpan<char>(Entry + PackageField, PackageLength)));
+                new ReadOnlySpan<byte>(Entry + SidField, (int)SidLength).ToArray(), new string(new ReadOnlySpan<char>(Entry + PackageField, PackageLength)), Holder);
             return true;
         }
 

@@ -26,8 +26,9 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
     {
         internal string[] Arguments;
 
-        // The launch job writes Attempt. The scheduler pass reads it.
+        // The launch job writes Attempt, or RunningAttempt with 1056. The scheduler pass reads them.
         internal ulong Attempt;
+        internal ulong RunningAttempt;
 
         internal abstract void Complete(BinaryEmulator Instance, uint Result);
     }
@@ -383,8 +384,12 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
                 return ErrorNotSupported;
 
             ReconcileDead(Database, Record);
-            if (Database.Current(Record).Run.State != ServiceState.Stopped || Database.Current(Record).Run.Phase != ServiceRunPhase.None)
+            ref readonly ServiceRun Current = ref Database.Current(Record).Run;
+            if (Current.State != ServiceState.Stopped || Current.Phase != ServiceRunPhase.None)
+            {
+                Volatile.Write(ref Waiter.RunningAttempt, Current.Attempt);
                 return ErrorAlreadyRunning;
+            }
 
             uint Refused = CheckServed(Database, Name);
             if (Refused != ErrorSuccess)

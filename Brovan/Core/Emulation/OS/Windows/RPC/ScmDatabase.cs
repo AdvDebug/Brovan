@@ -812,6 +812,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         internal const uint StartPending = 2;
         internal const uint StopPending = 3;
         internal const uint Running = 4;
+        internal const uint ContinuePending = 5;
         internal const uint NeverStarted = 1077;
     }
 }

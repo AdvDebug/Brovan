@@ -79,6 +79,7 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
 
         private const uint RegdbEClassNotReg = 0x80040154;
         private const uint CoEServerStopping = 0x80080008;
+        private const uint CoEWrongServerIdentity = 0x80004015;
 
         // _RegInput entries: CLSID, OXID, IPID, REGCLS flags and service id.
         private const int RegistrationEntrySize = 48;
@@ -149,7 +150,7 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
         private static readonly Dictionary<ulong, ServerOxid> ServerOxids = new Dictionary<ulong, ServerOxid>();
 
         internal readonly record struct ClassRegistration(uint Key, Guid Class, ulong Oxid, Guid Ipid, uint Flags, uint ProcessId, byte[] UserSid,
-            string PackageFullName);
+            string PackageFullName, ulong Holder);
 
         internal readonly struct LaunchKey
         {
@@ -323,12 +324,12 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
             if (Registrations.Count + Count > MemoryBudget.RpcssRegistrations)
             {
                 Utils.LogError($"[-] RPCSS: a process registers more than {MemoryBudget.RpcssRegistrations} class objects.");
-                Ndr20Writer Refused = new Ndr20Writer(12);
-                Refused.WriteUInt32(0);
-                Refused.WriteUInt32(OrOk);
-                Refused.WriteUInt32(Orpc.EOutOfMemory);
-                return Refused.ToArray();
+                return BuildRegistrationRefusal(Orpc.EOutOfMemory);
             }
+
+            // NT: ServerRegisterClsid answers any certification failure with CO_E_WRONG_SERVER_IDENTITY.
+            if (!CertifyServices(Entries, Count, Instance))
+                return BuildRegistrationRefusal(CoEWrongServerIdentity);
 
             WinToken Token = NtQueryInformationToken.EffectiveToken(Instance);
             byte[] UserSid = Token == null ? Array.Empty<byte>() : NtQueryInformationToken.UserSidOf(Token);
@@ -345,7 +346,7 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
                     NextRegistrationKey = 1;
 
                 ClassRegistration Registration = new ClassRegistration(NextRegistrationKey, new Guid(Entry.Slice(0, 16)), BinaryPrimitives.ReadUInt64LittleEndian(Entry.Slice(16)),
-                    new Guid(Entry.Slice(24, 16)), BinaryPrimitives.ReadUInt32LittleEndian(Entry.Slice(40)), Instance.WinHelper.PID, UserSid, Package);
+                    new Guid(Entry.Slice(24, 16)), BinaryPrimitives.ReadUInt32LittleEndian(Entry.Slice(40)), Instance.WinHelper.PID, UserSid, Package, GuestSession.OwnHolder);
                 Registrations[Registration.Key] = Registration;
 
                 if ((Registration.Flags & RegclsUseMask) == 0)
@@ -362,6 +363,39 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
             Writer.WriteUInt32(OrOk);
             Writer.WriteUInt32(Orpc.SOk);
             return Writer.ToArray();
+        }
+
+        private static byte[] BuildRegistrationRefusal(uint Result)
+        {
+            Ndr20Writer Refused = new Ndr20Writer(12);
+            Refused.WriteUInt32(0);
+            Refused.WriteUInt32(OrOk);
+            Refused.WriteUInt32(Result);
+            return Refused.ToArray();
+        }
+
+        // NT: CAppidData::CertifyServer. A LocalService class registers only from that service's live process.
+        private static bool CertifyServices(ReadOnlySpan<byte> Entries, uint Count, BinaryEmulator Instance)
+        {
+            for (int i = 0; i < Count; i++)
+            {
+                Guid Class = new Guid(Entries.Slice(i * RegistrationEntrySize, 16));
+                if (!RpcssLaunch.TryReadLocalService(Instance.WinHelper, Class, out string Service))
+                    continue;
+
+                if (Instance.WinHelper.OwnProcess?.GetPrimaryToken().IsAppContainer == true)
+                    return false;
+
+                ServiceAttempt Own = Instance.WinHelper.Services.Own;
+                if (Own == null || !string.Equals(Own.Name, Service, StringComparison.OrdinalIgnoreCase))
+                    return false;
+
+                if (ScmPortHandler.ReadRun(Instance, Own.Record, Own.Lifetime, out ServiceRun Run, out bool Known) != ScmRun.ErrorSuccess || !Known
+                    || Run.Attempt != Own.Attempt || Run.Phase == ServiceRunPhase.None || Run.State is ServiceState.Stopped or ServiceState.StopPending)
+                    return false;
+            }
+
+            return true;
         }
 
         // Newer builds send the package graph before _RegInput. The old form is only _RegInput, whose conformance
@@ -438,32 +472,39 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
 
         private static List<ClassRegistration> FindServers(in LaunchKey Key)
         {
+            LaunchKey Matched = Key;
+            return FindServers(Key.Class, Each => Serves(Each, Matched));
+        }
+
+        private static List<ClassRegistration> FindServers(Guid Class, Predicate<ClassRegistration> Serving)
+        {
             List<ClassRegistration> Servers = new List<ClassRegistration>();
             foreach (ClassRegistration Own in Registrations.Values)
             {
-                if (Serves(Own, Key))
+                if (Own.Class == Class && Serving(Own))
                     Servers.Add(Own);
             }
 
-            AddSessionServers(Key, Servers);
+            AddSessionServers(Class, Serving, Servers);
             return Servers;
         }
 
         // Reads only the session table, so a launch task may call it off KernelLock.
         internal static bool IsServedInSession(in LaunchKey Key)
         {
+            LaunchKey Matched = Key;
             List<ClassRegistration> Found = new List<ClassRegistration>();
-            AddSessionServers(Key, Found);
+            AddSessionServers(Key.Class, Each => Serves(Each, Matched), Found);
             return Found.Count != 0;
         }
 
-        private static void AddSessionServers(in LaunchKey Key, List<ClassRegistration> Servers)
+        private static void AddSessionServers(Guid Class, Predicate<ClassRegistration> Serving, List<ClassRegistration> Servers)
         {
             int First = Servers.Count;
-            RpcssSessionTable.FindRegistrations(Key.Class, Servers);
+            RpcssSessionTable.FindRegistrations(Class, Servers);
             for (int i = Servers.Count - 1; i >= First; i--)
             {
-                if (!Serves(Servers[i], Key))
+                if (!Serving(Servers[i]))
                     Servers.RemoveAt(i);
             }
         }
@@ -488,7 +529,7 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
             LocalServer Launchable = RpcssLaunch.TryReadServer(Instance.WinHelper, Class);
             bool PerPackage = Launchable?.PerPackage == true;
             LaunchKey Key = new LaunchKey(Class, PerPackage, Client.PackageFullName, NtQueryInformationToken.UserSidOf(Client));
-            List<ClassRegistration> Servers = FindServers(Key);
+            List<ClassRegistration> Servers = Launchable?.Service != null ? new List<ClassRegistration>() : FindServers(Key);
             if ((Servers.Count == 0 && Launchable == null) || !Orpc.TryRenewCallId(Request))
                 return null;
 
@@ -498,6 +539,31 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
             PendingActivation Activation = new PendingActivation(Instance, Message, Key, Client, Request, Servers, Launchable);
             Activation.TryNextServer();
             return Activation;
+        }
+
+        private enum ServiceStage
+        {
+            None,
+            Opening,
+            Stopping,
+            Starting,
+            Waiting,
+            Controlling,
+            Forwarding,
+        }
+
+        private sealed class ActivationStartWaiter : ServiceStartWaiter
+        {
+            internal PendingActivation Activation;
+
+            internal override void Complete(BinaryEmulator Instance, uint Result) => Activation.Started(this, Result);
+        }
+
+        private sealed class ActivationControlWaiter : ServiceControlWaiter
+        {
+            internal PendingActivation Activation;
+
+            internal override void Complete(BinaryEmulator Instance, uint Result, in ServiceResult Answer) => Activation.Interrogated(this, Result, Answer);
         }
 
         private sealed class PendingActivation
@@ -513,6 +579,12 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
             private readonly LocalServer Launchable;
             private List<ClassRegistration> Servers;
 
+            // NT: CServerTableEntry::WaitForService and WaitForServiceStopped.
+            private const int ServiceWaitRounds = 4;
+            private const int ServiceRoundMilliseconds = 30000;
+            private const int StopPolls = 120;
+            private const int StopPollMilliseconds = 2000;
+
             // A server that was gone or stopping is not tried again when the registrations are read again.
             private readonly HashSet<(uint ProcessId, uint Key)> Tried = new HashSet<(uint ProcessId, uint Key)>();
             private int Next;
@@ -521,8 +593,20 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
             private DeferredAnswer Answer;
             private RpcssLaunch Launch;
             private Timer Deadline;
-            private bool DeadlinePassed;
+            private int DeadlineGeneration;
+            private int PassedGeneration = -1;
             private bool Ended;
+
+            private ServiceStage Stage;
+            private int ServiceRecord = -1;
+            private ulong ServiceLifetime;
+            private bool HoldsService;
+            private ulong ServiceAttempt;
+            private bool ServiceStarted;
+            private int Polls;
+            private int Rounds;
+            private ActivationStartWaiter Starting;
+            private ActivationControlWaiter Controlling;
 
             internal byte[] Reply { get; private set; }
 
@@ -551,6 +635,9 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
                 while (!Ended && Next < Servers.Count)
                 {
                     Server = Servers[Next++];
+                    if (Launchable?.Service != null && !IsCurrentService(Server.Holder))
+                        continue;
+
                     Tried.Add((Server.ProcessId, Server.Key));
                     if (!TryGetServerOxid(Server.Oxid, out ServerOxid Exporter))
                         continue;
@@ -563,10 +650,23 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
                 if (Ended)
                     return;
 
-                if (Launchable != null && Launch == null)
+                if (Launchable?.Service != null)
+                {
+                    if (Stage == ServiceStage.None)
+                        OpenService();
+                    else if (!ServiceStarted)
+                        CheckStopping();
+                    else
+                        WaitForRegistration();
+                }
+                else if (Launchable != null && Launch == null)
+                {
                     StartLaunch();
+                }
                 else
+                {
                     Finish(ClassNotRegisteredReply, 0);
+                }
             }
 
             private void StartLaunch()
@@ -590,19 +690,41 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
                     return;
                 }
 
+                Wait(RpcssLaunch.ServerStartTimeoutMilliseconds);
+            }
+
+            // Generations only move forward, so a late timer cannot end a later wait or hide its end.
+            private void Wait(int Milliseconds)
+            {
+                Deadline?.Dispose();
+                int Generation = ++DeadlineGeneration;
                 int Slot = GuestSession.OwnSlot;
                 Deadline = new Timer(_ =>
                 {
-                    Volatile.Write(ref DeadlinePassed, true);
+                    int Seen;
+                    while ((Seen = Volatile.Read(ref PassedGeneration)) < Generation && Interlocked.CompareExchange(ref PassedGeneration, Generation, Seen) != Seen)
+                    {
+                    }
+
                     SessionPump.Ring(Slot);
-                }, null, RpcssLaunch.ServerStartTimeoutMilliseconds, Timeout.Infinite);
-                Launching.Add(this);
+                }, null, Milliseconds, Timeout.Infinite);
+
+                if (!Launching.Contains(this))
+                    Launching.Add(this);
             }
+
+            private bool DeadlinePassed => Volatile.Read(ref PassedGeneration) == DeadlineGeneration;
 
             internal void AdvanceLaunch()
             {
                 if (Ended)
                     return;
+
+                if (Launchable.Service != null)
+                {
+                    AdvanceService();
+                    return;
+                }
 
                 List<ClassRegistration> Found = FindServers(Key);
                 Found.RemoveAll(Each => Tried.Contains((Each.ProcessId, Each.Key)));
@@ -616,7 +738,7 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
                 }
 
                 uint Failure = Launch.FailureStatus();
-                if (Failure == 0 && !Volatile.Read(ref DeadlinePassed))
+                if (Failure == 0 && !DeadlinePassed)
                     return;
 
                 if (Failure == 0)
@@ -625,7 +747,257 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
                     Failure = RpcssLaunch.CoEServerExecFailure;
                 }
 
-                Finish(BuildActivationFailure(Failure, RpcssLaunch.DescribeFailure(Failure)), 0);
+                Fail(Failure);
+            }
+
+            private void Fail(uint Failure) => Finish(BuildActivationFailure(Failure, RpcssLaunch.DescribeFailure(Failure)), 0);
+
+            // NT: CServerTableEntry::StartServerAndWaitImpl for a service class.
+            private void OpenService()
+            {
+                if (GuestSession.OwnSlot < 0)
+                {
+                    Utils.LogError($"[-] RPCSS: the service of {Key.Class} cannot be started for this process.");
+                    Finish(ClassNotRegisteredReply, 0);
+                    return;
+                }
+
+                if (ScmPortHandler.IsHostServed(Launchable.Service))
+                {
+                    Utils.LogError($"[-] RPCSS: {Key.Class} names {Launchable.Service}, which Brovan serves itself and which registers no class.");
+                    Fail(RpcssLaunch.CoEServerExecFailure);
+                    return;
+                }
+
+                Stage = ServiceStage.Opening;
+                uint Error = ScmPortHandler.OpenForRpcss(Instance, Launchable.Service, Opened);
+                if (Error != ScmRun.ErrorSuccess)
+                    Fail(RpcssLaunch.FromWin32(Error));
+            }
+
+            private bool Opened(BinaryEmulator Done, uint Error, int Record, ulong Lifetime)
+            {
+                if (Ended)
+                    return false;
+
+                if (Error != ScmRun.ErrorSuccess)
+                {
+                    Fail(RpcssLaunch.FromWin32(Error));
+                    return false;
+                }
+
+                ServiceRecord = Record;
+                ServiceLifetime = Lifetime;
+                HoldsService = true;
+                if (ScmPortHandler.ReadRun(Instance, Record, Lifetime, out ServiceRun Run, out bool Known) == ScmRun.ErrorSuccess && Known
+                    && Run.Phase != ServiceRunPhase.None)
+                    ServiceAttempt = Run.Attempt;
+
+                // NT: a registered server of the running instance is used before any start.
+                List<ClassRegistration> Found = FindServiceServers();
+                if (Found.Count == 0)
+                {
+                    CheckStopping();
+                    return true;
+                }
+
+                Stage = ServiceStage.Forwarding;
+                Servers = Found;
+                Next = 0;
+                TryNextServer();
+                return true;
+            }
+
+            private void CheckStopping()
+            {
+                uint Error = ScmPortHandler.ReadState(Instance, Launchable.Service, ServiceRecord, ServiceLifetime, out uint State);
+                bool Read = Error == ScmRun.ErrorSuccess;
+                bool Go = Polls == 0 ? !Read || State != ServiceState.StopPending : Read && State is ServiceState.Stopped or ServiceState.Running;
+                if (Go)
+                {
+                    StartService();
+                    return;
+                }
+
+                if (++Polls > StopPolls)
+                {
+                    Utils.LogError($"[-] RPCSS: {Launchable.Service} did not stop in time to serve {Key.Class}.");
+                    Fail(RpcssLaunch.CoEServerExecFailure);
+                    return;
+                }
+
+                Stage = ServiceStage.Stopping;
+                Wait(StopPollMilliseconds);
+            }
+
+            private void StartService()
+            {
+                StopWaiting();
+                string[] Arguments = Launchable.ServiceArguments;
+                if (Arguments.Length > RpcssLaunch.MaximumServiceArguments)
+                {
+                    Fail(Orpc.EInvalidArg);
+                    return;
+                }
+
+                uint Refused = ScmPortHandler.CheckStart(Launchable.Service, Arguments);
+                if (Refused != ScmRun.ErrorSuccess)
+                {
+                    Fail(RpcssLaunch.FromWin32(Refused));
+                    return;
+                }
+
+                ActivationStartWaiter Waiter = new ActivationStartWaiter
+                {
+                    Record = ServiceRecord,
+                    Lifetime = ServiceLifetime,
+                    Arguments = Arguments,
+                    Activation = this,
+                };
+
+                Stage = ServiceStage.Starting;
+                Starting = Waiter;
+                if (!ScmPortHandler.HasWaiterRoom(Instance.WinHelper.Services) || !ScmRun.Start(Instance, Waiter))
+                {
+                    Starting = null;
+                    Fail(RpcssLaunch.CoEServerExecFailure);
+                }
+            }
+
+            // NT: a start that finds the service running counts as started.
+            internal void Started(ActivationStartWaiter Waiter, uint Result)
+            {
+                if (Starting != Waiter)
+                    return;
+
+                Starting = null;
+                if (Ended)
+                    return;
+
+                if (Result == ScmRun.ErrorAlreadyRunning)
+                {
+                    ServiceAttempt = Volatile.Read(ref Waiter.RunningAttempt);
+                }
+                else if (Result == ScmRun.ErrorSuccess)
+                {
+                    ServiceAttempt = Volatile.Read(ref Waiter.Attempt);
+                }
+                else
+                {
+                    Fail(RpcssLaunch.FromWin32(Result));
+                    return;
+                }
+
+                ServiceStarted = true;
+                WaitForRegistration();
+                AdvanceService();
+            }
+
+            private void WaitForRegistration()
+            {
+                Stage = ServiceStage.Waiting;
+                Wait(ServiceRoundMilliseconds);
+            }
+
+            private void AdvanceService()
+            {
+                if (Stage == ServiceStage.Stopping)
+                {
+                    if (DeadlinePassed)
+                        CheckStopping();
+                    return;
+                }
+
+                if (Stage != ServiceStage.Waiting)
+                    return;
+
+                List<ClassRegistration> Found = FindServiceServers();
+                if (Found.Count != 0)
+                {
+                    StopWaiting();
+                    Stage = ServiceStage.Forwarding;
+                    Servers = Found;
+                    Next = 0;
+                    TryNextServer();
+                    return;
+                }
+
+                if (DeadlinePassed)
+                {
+                    Rounds++;
+                    Interrogate();
+                }
+            }
+
+            // Only the current instance of the service serves its class, whatever user it runs as.
+            private List<ClassRegistration> FindServiceServers()
+            {
+                ulong Holder = CurrentServiceHolder();
+                if (Holder == 0)
+                    return new List<ClassRegistration>();
+
+                return FindServers(Key.Class, Each => (Each.Flags & RegclsUseMask) != 0 && Each.Holder == Holder && !Tried.Contains((Each.ProcessId, Each.Key)));
+            }
+
+            private bool IsCurrentService(ulong Holder) => Holder != 0 && Holder == CurrentServiceHolder();
+
+            private ulong CurrentServiceHolder()
+            {
+                if (ServiceAttempt == 0 || ScmPortHandler.ReadRun(Instance, ServiceRecord, ServiceLifetime, out ServiceRun Run, out bool Known) != ScmRun.ErrorSuccess
+                    || !Known || Run.Attempt != ServiceAttempt)
+                    return 0;
+
+                return Run.Holder;
+            }
+
+            private void Interrogate()
+            {
+                StopWaiting();
+                ActivationControlWaiter Waiter = new ActivationControlWaiter
+                {
+                    Record = ServiceRecord,
+                    Lifetime = ServiceLifetime,
+                    Code = ScmRun.ControlInterrogate,
+                    OnlyAttempt = ServiceAttempt,
+                    Activation = this,
+                };
+
+                Stage = ServiceStage.Controlling;
+                Controlling = Waiter;
+                if (!ScmPortHandler.HasWaiterRoom(Instance.WinHelper.Services) || !ScmRun.Control(Instance, Waiter))
+                {
+                    Controlling = null;
+                    Fail(RpcssLaunch.CoEServerExecFailure);
+                }
+            }
+
+            // NT: rpcss interrogates after each round. Its STOP has only GENERIC_READ access, so SCM refuses it.
+            internal void Interrogated(ActivationControlWaiter Waiter, uint Result, in ServiceResult Answer)
+            {
+                if (Controlling != Waiter)
+                    return;
+
+                Controlling = null;
+                if (Ended)
+                    return;
+
+                uint State = 0;
+                if (Result == ScmRun.ErrorSuccess && Answer.Landed != 0)
+                    State = Answer.Status.State;
+                else if (Result == ScmRun.ErrorSuccess)
+                    Result = ScmPortHandler.ReadState(Instance, Launchable.Service, ServiceRecord, ServiceLifetime, out State);
+
+                bool Waits = Result is ScmRun.ErrorCannotAcceptControl or ScmRun.ErrorServiceNotActive
+                    || (Result == ScmRun.ErrorSuccess && State is ServiceState.StartPending or ServiceState.Running or ServiceState.ContinuePending);
+                if (!Waits || Rounds >= ServiceWaitRounds)
+                {
+                    Utils.LogError($"[-] RPCSS: {Launchable.Service} registered no server of {Key.Class}: state {State}, error {Result}.");
+                    Fail(RpcssLaunch.CoEServerExecFailure);
+                    return;
+                }
+
+                WaitForRegistration();
+                AdvanceService();
             }
 
             // A callback of a closed connection still runs, after Close cleared Connection.
@@ -702,6 +1074,19 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
                 Ended = true;
                 StopWaiting();
                 Close();
+
+                if (Starting != null)
+                    ScmRun.Abandon(Instance, Starting);
+                if (Controlling != null)
+                    ScmRun.Abandon(Instance, Controlling);
+                Starting = null;
+                Controlling = null;
+
+                if (HoldsService)
+                {
+                    HoldsService = false;
+                    ScmPortHandler.StartRelease(Instance, ServiceRecord, ServiceLifetime);
+                }
             }
 
             private void StopWaiting()

@@ -326,6 +326,7 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
             internal Hive SystemHive;
             internal ScmServices Services;
             internal HostJobs Jobs;
+            internal Func<BinaryEmulator, uint, int, ulong, bool> Opened;
 
             // An Open or Create holds the cleanup slot that its service context, or its release, takes over.
             internal bool HoldsCleanup;
@@ -387,8 +388,8 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
         private const int MaximumDescriptorBytes = 20 + 2 * 68 + 2 * ushort.MaxValue;
 
         // The request, its strings decoded, the change list and, for an open, the descriptor.
-        private static long RetainedBytes(in LrpcMessage Message, WorkKind Kind)
-            => 3L * Message.StubData.Length + 4096 + (Kind == WorkKind.Open ? MaximumDescriptorBytes : 0);
+        private static long RetainedBytes(int RequestBytes, WorkKind Kind)
+            => 3L * RequestBytes + 4096 + (Kind == WorkKind.Open ? MaximumDescriptorBytes : 0);
 
         private const int ReleaseLockAttempts = 3;
 
@@ -525,14 +526,9 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
             if ((Service.Access & ServiceStart) == 0)
                 return BuildStatusReply(Message, ErrorAccessDenied);
 
-            if (Service.HostServed)
-                return BuildStatusReply(Message, ErrorServiceAlreadyRunning);
-
-            if (StartControlBytes(Service.Name, Arguments) > LrpcPacket.MaxResponseStubLength)
-            {
-                Utils.LogError($"[-] SCM: the start arguments of {Service.Name} do not fit one control message.");
-                return BuildStatusReply(Message, ErrorNotEnoughMemory);
-            }
+            uint Refused = CheckStart(Service.Name, Arguments);
+            if (Refused != ErrorSuccess)
+                return BuildStatusReply(Message, Refused);
 
             ScmServices Services = Instance.WinHelper.Services;
             if (!HasWaiterRoom(Services))
@@ -763,6 +759,20 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
 
             Utils.LogError($"[-] SCM: this process already waits for {MemoryBudget.ScmWaiters} service starts and controls.");
             return false;
+        }
+
+        internal static uint CheckStart(string Name, string[] Arguments)
+        {
+            if (FindHostServed(Name) >= 0)
+                return ErrorServiceAlreadyRunning;
+
+            if (StartControlBytes(Name, Arguments) > LrpcPacket.MaxResponseStubLength)
+            {
+                Utils.LogError($"[-] SCM: the start arguments of {Name} do not fit one control message.");
+                return ErrorNotEnoughMemory;
+            }
+
+            return ErrorSuccess;
         }
 
         private static long StartControlBytes(string Name, string[] Arguments)
@@ -1177,6 +1187,31 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
             });
         }
 
+        // Under KernelLock. rpcss opens as itself, so no caller access check. Opened returns true to keep the reference.
+        internal static uint OpenForRpcss(BinaryEmulator Instance, string Name, Func<BinaryEmulator, uint, int, ulong, bool> Opened)
+        {
+            if (!IsValidServiceName(Name))
+                return ErrorInvalidName;
+
+            if (!Instance.WinHelper.HostJobs.TryReserveCleanup())
+                return ErrorNotEnoughMemory;
+
+            ScmWork Work = new ScmWork
+            {
+                Kind = WorkKind.Open,
+                Config = new ServiceConfig { Name = Name },
+                HoldsCleanup = true,
+                Opened = Opened,
+            };
+
+            Prepare(Instance, Work);
+            if (Work.Jobs.TryStart(Work, RetainedBytes(2 * Name.Length, WorkKind.Open)))
+                return ErrorSuccess;
+
+            Work.Jobs.ReturnCleanup();
+            return ErrorNotEnoughMemory;
+        }
+
         // The checks and their order follow ScCreateServiceRpc and ScCreateService.
         private static byte[] CreateService(ServedClient Client, PortReply Served, in LrpcMessage Message, BinaryEmulator Instance, bool Wow)
         {
@@ -1304,8 +1339,20 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
         }
 
         private static uint ReadStatus(BinaryEmulator Instance, ServiceContext Service, Span<byte> Status)
+            => ReadStatus(Instance, Service.Name, Service.HostServed, Service.Record, Service.Lifetime, Status);
+
+        internal static uint ReadState(BinaryEmulator Instance, string Name, int Record, ulong Lifetime, out uint State)
         {
-            int HostIndex = Service.HostServed ? FindHostServed(Service.Name) : -1;
+            Span<byte> Status = stackalloc byte[(int)StatusProcessBytes];
+            Status.Clear();
+            uint Error = ReadStatus(Instance, Name, false, Record, Lifetime, Status);
+            State = BinaryPrimitives.ReadUInt32LittleEndian(Status.Slice(4));
+            return Error;
+        }
+
+        private static uint ReadStatus(BinaryEmulator Instance, string Name, bool HostServed, int Record, ulong Lifetime, Span<byte> Status)
+        {
+            int HostIndex = HostServed ? FindHostServed(Name) : -1;
             if (HostIndex >= 0)
             {
                 BinaryPrimitives.WriteUInt32LittleEndian(Status, HostServedServices[HostIndex].ServiceType);
@@ -1314,17 +1361,11 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
                 return ErrorSuccess;
             }
 
-            ScmDatabase Services;
-            lock (Instance.WinHelper.Services.Sync)
-                Services = Instance.WinHelper.Services.Database;
+            uint Error = ReadRun(Instance, Record, Lifetime, out ServiceRun Run, out bool Known);
+            if (Error != ErrorSuccess)
+                return Error;
 
-            ServiceEntry Entry = default;
-            if (Services != null && !Services.TryRead(Service.Record, out Entry))
-                return ErrorNotEnoughMemory;
-
-            ref readonly ServiceRun Run = ref Entry.Run;
-            bool Known = Services != null && Entry.Lifetime == Service.Lifetime;
-            uint Type = Known && Run.ServiceType != 0 ? Run.ServiceType : ReadServiceType(Instance, Service.Name);
+            uint Type = Known && Run.ServiceType != 0 ? Run.ServiceType : ReadServiceType(Instance, Name);
             BinaryPrimitives.WriteUInt32LittleEndian(Status, Type);
             if (!Known)
             {
@@ -1333,10 +1374,28 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
                 return ErrorSuccess;
             }
 
-            ScmRun.ProbeFromQuery(Instance, Service.Record, Service.Lifetime, Run);
+            ScmRun.ProbeFromQuery(Instance, Record, Lifetime, Run);
             ServiceStatusCopy Copy = ScmRun.CopyStatus(Run);
             Copy.ServiceType = Type;
             WriteStatus(Status, Copy);
+            return ErrorSuccess;
+        }
+
+        // Without the hive lock. Known is false when the record no longer belongs to this lifetime.
+        internal static uint ReadRun(BinaryEmulator Instance, int Record, ulong Lifetime, out ServiceRun Run, out bool Known)
+        {
+            ScmDatabase Services;
+            lock (Instance.WinHelper.Services.Sync)
+                Services = Instance.WinHelper.Services.Database;
+
+            Run = default;
+            Known = false;
+            ServiceEntry Entry = default;
+            if (Services != null && !Services.TryRead(Record, out Entry))
+                return ErrorNotEnoughMemory;
+
+            Run = Entry.Run;
+            Known = Services != null && Entry.Lifetime == Lifetime;
             return ErrorSuccess;
         }
 
@@ -1557,7 +1616,7 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
         {
             Work.Request = Message;
             Prepare(Instance, Work);
-            bool Started = UsesReservation ? Work.Jobs.TryStartCleanup(Work) : Work.Jobs.TryStart(Work, RetainedBytes(Message, Work.Kind));
+            bool Started = UsesReservation ? Work.Jobs.TryStartCleanup(Work) : Work.Jobs.TryStart(Work, RetainedBytes(Message.StubData.Length, Work.Kind));
             if (Started)
                 return null;
 
@@ -1591,7 +1650,7 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
 
         // Under KernelLock. The caller's cleanup slot pays for the job; a refused start leaves the reference to the
         // guest-end release.
-        private static void StartRelease(BinaryEmulator Instance, int Record, ulong Lifetime)
+        internal static void StartRelease(BinaryEmulator Instance, int Record, ulong Lifetime)
         {
             ScmWork Release = new ScmWork { Kind = WorkKind.Release, Record = Record, Lifetime = Lifetime };
             Prepare(Instance, Release);
@@ -1908,6 +1967,15 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
         // Under KernelLock, from the pass.
         private static void CompleteWork(ScmWork Work, BinaryEmulator Instance)
         {
+            if (Work.Opened != null)
+            {
+                bool Open = Work.Error == ErrorSuccess && Work.Record >= 0;
+                HandOffSlot(Work, Instance, Open);
+                if (!Work.Opened(Instance, Work.Error, Work.Record, Work.Lifetime) && Open)
+                    StartRelease(Instance, Work.Record, Work.Lifetime);
+                return;
+            }
+
             if (Work.Answer == null)
                 return;
 

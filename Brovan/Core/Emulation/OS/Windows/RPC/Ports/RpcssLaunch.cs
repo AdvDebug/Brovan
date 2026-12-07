@@ -4,7 +4,8 @@ using Brovan.Core.Helpers;
 
 namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
 {
-    internal sealed record LocalServer(string ImagePath, string CommandLine, bool RunsAsInteractiveUser, bool PerPackage);
+    internal sealed record LocalServer(string ImagePath, string CommandLine, bool RunsAsInteractiveUser, bool PerPackage, string Service = null,
+        string[] ServiceArguments = null);
 
     internal enum LaunchOutcome
     {
@@ -31,6 +32,8 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
         private const string MachineClasses = "\\Registry\\Machine\\Software\\Classes";
         private const string InteractiveUser = "Interactive User";
         private const uint AppIdPerPackage = 0x1000;
+        // NT: CClassData::PrivilegedLaunchService.
+        internal const int MaximumServiceArguments = 16;
 
         // NT: the application id and package claims kernel.appcore gives every per-app broker token.
         private const string BrokerApplicationId = "runtimebroker07f4358a809ac99a64a67c1";
@@ -78,20 +81,25 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
 
         internal static LocalServer TryReadServer(WinSysHelper Helper, Guid Class)
         {
-            string ClassKey = MachineClasses + "\\CLSID\\" + Class.ToString("B");
-            WinRegKey ServerKey = Helper.ResolveRegistryKey(ClassKey + "\\LocalServer32");
+            WinRegKey AppIdKey = ReadAppIdKey(Helper, Class);
+            if (TryReadLocalService(Helper, AppIdKey, out string Service))
+            {
+                TryReadString(Helper, AppIdKey, "ServiceParameters", out string Parameters);
+                return new LocalServer(null, null, false, false, Service, SplitServiceParameters(Parameters));
+            }
+
+            WinRegKey ServerKey = Helper.ResolveRegistryKey(MachineClasses + "\\CLSID\\" + Class.ToString("B") + "\\LocalServer32");
             if (!TryReadString(Helper, ServerKey, null, out string CommandLine) || string.IsNullOrWhiteSpace(CommandLine))
                 return null;
 
             TryReadString(Helper, ServerKey, "ServerExecutable", out string Executable);
             bool Interactive = false;
             uint Flags = 0;
-            if (TryReadString(Helper, Helper.ResolveRegistryKey(ClassKey), "AppID", out string AppIdText) && Guid.TryParse(AppIdText, out Guid AppId))
+            if (AppIdKey != null)
             {
-                WinRegKey AppIdKey = Helper.ResolveRegistryKey(MachineClasses + "\\AppID\\" + AppId.ToString("B"));
-                if (Helper.TryGetRegistryValue(AppIdKey, "LocalService", out _) || Helper.TryGetRegistryValue(AppIdKey, "DllSurrogate", out _))
+                if (Helper.TryGetRegistryValue(AppIdKey, "DllSurrogate", out _))
                 {
-                    Utils.LogError($"[-] RPCSS: {Class} is served by a service or a surrogate, which is not launched.");
+                    Utils.LogError($"[-] RPCSS: {Class} is served by a surrogate, which is not launched.");
                     return null;
                 }
 
@@ -111,6 +119,44 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
 
             string ImagePath = string.IsNullOrWhiteSpace(Executable) ? null : Executable;
             return new LocalServer(ImagePath, CommandLine + " -Embedding", Interactive, (Flags & AppIdPerPackage) != 0);
+        }
+
+        // NT: rpcss reads a class's AppID in its own 64-bit view, and LocalService before LocalServer32.
+        private static WinRegKey ReadAppIdKey(WinSysHelper Helper, Guid Class)
+        {
+            WinRegKey ClassKey = Helper.ResolveNativeRegistryKey(MachineClasses + "\\CLSID\\" + Class.ToString("B"));
+            return TryReadString(Helper, ClassKey, "AppID", out string AppIdText) && Guid.TryParse(AppIdText, out Guid AppId)
+                ? Helper.ResolveNativeRegistryKey(MachineClasses + "\\AppID\\" + AppId.ToString("B"))
+                : null;
+        }
+
+        internal static bool TryReadLocalService(WinSysHelper Helper, Guid Class, out string Service) => TryReadLocalService(Helper, ReadAppIdKey(Helper, Class), out Service);
+
+        private static bool TryReadLocalService(WinSysHelper Helper, WinRegKey AppIdKey, out string Service)
+        {
+            Service = null;
+            return AppIdKey != null && TryReadString(Helper, AppIdKey, "LocalService", out Service) && !string.IsNullOrWhiteSpace(Service);
+        }
+
+        private static string[] SplitServiceParameters(string Parameters)
+        {
+            List<string> Arguments = new List<string>();
+            int Position = 0;
+            int Length = Parameters?.Length ?? 0;
+            while (Arguments.Count <= MaximumServiceArguments)
+            {
+                while (Position < Length && (Parameters[Position] == ' ' || Parameters[Position] == '\t'))
+                    Position++;
+                if (Position == Length)
+                    break;
+
+                int Start = Position;
+                while (Position < Length && Parameters[Position] != ' ' && Parameters[Position] != '\t')
+                    Position++;
+                Arguments.Add(Parameters.Substring(Start, Position - Start));
+            }
+
+            return Arguments.ToArray();
         }
 
         // NT: rpcss reads the value with RegGetValueW, which expands REG_EXPAND_SZ with rpcss's own environment.
@@ -492,8 +538,10 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
         private static uint LaunchFailure(NTSTATUS Refused)
         {
             uint Error = GuestProcessLauncher.LaunchError(Refused);
-            return Error != 0 ? FacilityWin32 | Error : CoEServerExecFailure;
+            return Error != 0 ? FromWin32(Error) : CoEServerExecFailure;
         }
+
+        internal static uint FromWin32(uint Error) => FacilityWin32 | (Error & 0xFFFF);
 
         internal static string DescribeFailure(uint Result)
         {
