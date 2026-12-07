@@ -34,6 +34,21 @@ namespace Brovan.Core.Emulation.OS.Windows
     {
         Free = 0,
         Start = 1,
+        Control = 2,
+    }
+
+    // NT: SERVICE_STATUS_PROCESS field order.
+    internal struct ServiceStatusCopy
+    {
+        internal uint ServiceType;
+        internal uint State;
+        internal uint ControlsAccepted;
+        internal uint Win32ExitCode;
+        internal uint ServiceSpecificExitCode;
+        internal uint CheckPoint;
+        internal uint WaitHint;
+        internal uint ProcessId;
+        internal uint ServiceFlags;
     }
 
     internal struct ServiceResult
@@ -42,8 +57,24 @@ namespace Brovan.Core.Emulation.OS.Windows
         internal uint Landed;
         internal uint Detached;
         internal uint Value;
+        internal uint HandlerResult;
         internal ulong Owner;
         internal ulong Key;
+
+        internal ulong Removed;
+
+        // NT: ScControlService replies with the status at the time of the answer.
+        internal ServiceStatusCopy Status;
+    }
+
+    internal struct ServiceExchange
+    {
+        internal ulong Sequence;
+        internal ulong Ticket;
+        internal ulong Holder;
+        internal long Deadline;
+        internal uint Code;
+        internal uint Reason;
     }
 
     [InlineArray(ServiceRun.ResultCount)]
@@ -72,6 +103,14 @@ namespace Brovan.Core.Emulation.OS.Windows
         internal uint ProcessId;
         internal long Deadline;
         internal ulong StartSequence;
+
+        // The service process publishes poll tickets. A control claim takes one. LastTicket bars stale commits.
+        internal ulong PollTicket;
+        internal ulong LastTicket;
+        internal ServiceExchange Exchange;
+        internal uint ChannelOpen;
+
+        internal uint StopQueued;
         internal ServiceDepartures Departing;
         internal ServiceResults Results;
     }

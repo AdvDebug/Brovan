@@ -8,23 +8,26 @@ namespace Brovan.Core.Emulation.OS.Windows
 
 namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
 {
-    // A caller that waits for the outcome of one start attempt. Advance completes it under KernelLock.
-    internal abstract class ServiceStartWaiter
+    internal abstract class ServiceWaiter
     {
         internal int Record;
         internal ulong Lifetime;
-        internal string[] Arguments;
-
-        // Written by the launch job once the attempt is admitted, read by the pass.
-        internal ulong Attempt;
         internal bool Retry;
         internal bool Expiring;
 
-        // Set on the pass, read by the admission under the hive lock.
+        // The scheduler pass sets Ended. Admission and claim read it under the hive lock.
         internal bool Ended;
 
-        // A reserved host job slot that pays for releasing the result slot of the attempt.
+        // This reservation guarantees a host job slot for result cleanup.
         internal bool HoldsCleanup;
+    }
+
+    internal abstract class ServiceStartWaiter : ServiceWaiter
+    {
+        internal string[] Arguments;
+
+        // The launch job writes Attempt. The scheduler pass reads it.
+        internal ulong Attempt;
 
         internal abstract void Complete(BinaryEmulator Instance, uint Result);
     }
@@ -37,13 +40,14 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
         internal Func<ScmDatabase, uint> Body;
         internal Action<BinaryEmulator, uint> Then;
         internal uint Result = ScmRun.ErrorNotEnoughMemory;
+        internal bool ReadsHive;
         internal readonly List<HiveChange> Changes = new List<HiveChange>();
         internal string MountPoint;
 
         internal override Task RunAsync(CancellationToken Token)
         {
             ScmDatabase Database = ScmPortHandler.OpenDatabase(Services, SystemHive);
-            if (Database == null || !Database.Enter(Changes, ReadsHive: false))
+            if (Database == null || !Database.Enter(Changes, ReadsHive))
             {
                 Utils.LogError("[-] SCM: a service state change could not take the SYSTEM hive lock.");
                 return Task.CompletedTask;
@@ -140,7 +144,7 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
         }
     }
 
-    internal static class ScmRun
+    internal static partial class ScmRun
     {
         internal const uint ErrorSuccess = 0;
         internal const uint ErrorPathNotFound = 3;
@@ -177,7 +181,7 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
 
         internal sealed record Launch(ServiceAttempt Service, string ImagePath, string CommandLine, long Deadline);
 
-        private static long Now => Environment.TickCount64;
+        internal static long Now => Environment.TickCount64;
 
         // Called without KernelLock.
         internal static bool IsDue(WinSysHelper Helper)
@@ -195,7 +199,7 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
         private static void UpdatePending(ScmServices Services)
         {
             bool Instance = Services.Own != null && !Services.Ended;
-            Volatile.Write(ref Services.Pending, Services.Starts.Count + (Instance ? 1 : 0));
+            Volatile.Write(ref Services.Pending, Services.Starts.Count + Services.Controls.Count + Services.Unreleased.Count + (Instance ? 1 : 0));
         }
 
         // Caller holds KernelLock.
@@ -248,7 +252,7 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
             ulong Attempt = Volatile.Read(ref Waiter.Attempt);
             if (Waiter.Ended)
             {
-                ReleaseResult(Instance, Waiter, Attempt, Detach);
+                ReleaseResult(Instance, Waiter, ServiceResultKind.Start, Attempt, Detach);
                 return;
             }
 
@@ -269,18 +273,18 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
                 return;
 
             Waiter.Complete(Instance, Result);
-            ReleaseResult(Instance, Waiter, Attempt, FreeResult);
+            ReleaseResult(Instance, Waiter, ServiceResultKind.Start, Attempt, FreeResult);
         }
 
-        // The reserved slot pays for the commit that releases the result slot of the attempt, or goes back unused.
-        private static void ReleaseResult(BinaryEmulator Instance, ServiceStartWaiter Waiter, ulong Attempt, Func<ScmDatabase, int, ulong, ulong, uint> Release)
+        private static void ReleaseResult(BinaryEmulator Instance, ServiceWaiter Waiter, ServiceResultKind Kind, ulong Key,
+            Func<ScmDatabase, int, ulong, ServiceResultKind, ulong, uint> Release)
         {
             if (!Waiter.HoldsCleanup)
                 return;
 
             Waiter.HoldsCleanup = false;
             HostJobs Jobs = Instance.WinHelper.HostJobs;
-            if (Attempt == 0)
+            if (Key == 0)
             {
                 Jobs.ReturnCleanup();
                 return;
@@ -288,26 +292,45 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
 
             int Record = Waiter.Record;
             ulong Lifetime = Waiter.Lifetime;
+            Func<ScmDatabase, uint> Body = Database => Release(Database, Record, Lifetime, Kind, Key);
             ScmCommit Job = new ScmCommit
             {
                 Services = Instance.WinHelper.Services,
                 SystemHive = ScmPortHandler.FindSystemHive(Instance),
-                Body = Database => Release(Database, Record, Lifetime, Attempt),
+                Body = Body,
+                Then = (Done, Result) => KeepUnreleased(Done, Body, Result),
             };
 
             ScmPortHandler.PrepareRelease(Instance);
             if (!Jobs.TryStartCleanup(Job))
-                Utils.LogError("[-] SCM: the result of a service start could not be released.");
+            {
+                Utils.LogError("[-] SCM: the result slot of a service start or control could not be released.");
+                KeepUnreleased(Instance, Body, ErrorNotEnoughMemory);
+            }
         }
 
-        private static bool End(BinaryEmulator Instance, ServiceStartWaiter Waiter)
+        private static void KeepUnreleased(BinaryEmulator Instance, Func<ScmDatabase, uint> Body, uint Result)
+        {
+            if (Result == ErrorSuccess)
+                return;
+
+            ScmServices Services = Instance.WinHelper.Services;
+            Services.Unreleased.Add(Body);
+            UpdatePending(Services);
+            Volatile.Write(ref Services.DueAt, Now + RecheckMilliseconds);
+        }
+
+        private static bool End(BinaryEmulator Instance, ServiceWaiter Waiter)
         {
             if (Waiter.Ended)
                 return false;
 
             Volatile.Write(ref Waiter.Ended, true);
             ScmServices Services = Instance.WinHelper.Services;
-            Services.Starts.Remove(Waiter);
+            if (Waiter is ServiceStartWaiter Start)
+                Services.Starts.Remove(Start);
+            else
+                Services.Controls.Remove((ServiceControlWaiter)Waiter);
             UpdatePending(Services);
             return true;
         }
@@ -320,16 +343,16 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
 
             ulong Attempt = Volatile.Read(ref Waiter.Attempt);
             if (Attempt != 0 || Waiter.Retry)
-                ReleaseResult(Instance, Waiter, Attempt, Detach);
+                ReleaseResult(Instance, Waiter, ServiceResultKind.Start, Attempt, Detach);
         }
 
-        private static uint Detach(ScmDatabase Database, int Record, ulong Lifetime, ulong Attempt)
+        private static uint Detach(ScmDatabase Database, int Record, ulong Lifetime, ServiceResultKind Kind, ulong Key)
         {
             if (Database.LifetimeOf(Record) != Lifetime)
                 return ErrorSuccess;
 
             ref ServiceRun Run = ref Database.Edit(Record).Run;
-            ref ServiceResult Result = ref FindResult(ref Run, Attempt, out bool Found);
+            ref ServiceResult Result = ref FindResult(ref Run, Kind, Key, out bool Found);
             if (!Found)
                 return ErrorSuccess;
 
@@ -473,23 +496,28 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
 
         private static int FindFreeResult(ScmDatabase Database, int Record)
         {
-            for (int Index = 0; Index < ServiceRun.ResultCount; Index++)
+            for (int Pass = 0; Pass < 2; Pass++)
             {
-                if (Database.Current(Record).Run.Results[Index].Kind == ServiceResultKind.Free)
-                    return Index;
+                for (int Index = 0; Index < ServiceRun.ResultCount; Index++)
+                {
+                    if (Database.Current(Record).Run.Results[Index].Kind == ServiceResultKind.Free)
+                        return Index;
+                }
+
+                ReapResults(Database, Record);
             }
 
+            return -1;
+        }
+
+        private static void ReapResults(ScmDatabase Database, int Record)
+        {
             for (int Index = 0; Index < ServiceRun.ResultCount; Index++)
             {
                 ServiceResult Result = Database.Current(Record).Run.Results[Index];
                 if (Result.Landed != 0 && (Result.Detached != 0 || !GuestSession.MayHolderBeAlive(Result.Owner)))
-                {
                     Database.Edit(Record).Run.Results[Index] = default;
-                    return Index;
-                }
             }
-
-            return -1;
         }
 
         private static int FindFreeDeparture(ScmDatabase Database, int Record)
@@ -563,7 +591,7 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
         }
 
         // Caller holds KernelLock. Then runs on the scheduler pass.
-        internal static bool StartCommit(BinaryEmulator Instance, Func<ScmDatabase, uint> Body, Action<BinaryEmulator, uint> Then)
+        internal static bool StartCommit(BinaryEmulator Instance, Func<ScmDatabase, uint> Body, Action<BinaryEmulator, uint> Then, bool ReadsHive = false)
         {
             ScmCommit Job = new ScmCommit
             {
@@ -571,6 +599,7 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
                 SystemHive = ScmPortHandler.FindSystemHive(Instance),
                 Body = Body,
                 Then = Then,
+                ReadsHive = ReadsHive,
             };
 
             ScmPortHandler.PrepareRelease(Instance);
@@ -581,13 +610,13 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
             return false;
         }
 
-        private static bool IsOwn(ScmDatabase Database, ServiceAttempt Own, ServiceRunPhase Phase)
+        private static bool IsOwn(ScmDatabase Database, ServiceAttempt Own, ServiceRunPhase? Phase = null)
         {
             if (Database.LifetimeOf(Own.Record) != Own.Lifetime)
                 return false;
 
             ref readonly ServiceRun Run = ref Database.Current(Own.Record).Run;
-            return Run.Attempt == Own.Attempt && Run.Holder == GuestSession.OwnHolder && Run.Phase == Phase;
+            return Run.Attempt == Own.Attempt && Run.Holder == GuestSession.OwnHolder && (Phase == null || Run.Phase == Phase);
         }
 
         internal static uint OpenChannel(ScmDatabase Database, ServiceAttempt Own)
@@ -598,20 +627,23 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
             ref ServiceRun Run = ref Database.Edit(Own.Record).Run;
             Run.Phase = ServiceRunPhase.Bound;
             Run.Deadline = Now + ControlTimeout(Database);
+            Run.ChannelOpen = 1;
             return ErrorSuccess;
         }
 
-        // The start control goes to the dispatcher's first poll, with a sequence the status handle consumes.
-        internal static uint BeginStart(ScmDatabase Database, ServiceAttempt Own, ServiceChannel Channel)
+        // Publish the sequence on the channel only after sending control 0x51.
+        internal static uint BeginStart(ScmDatabase Database, ServiceAttempt Own, out ulong Sequence, out uint HandlerTimeout)
         {
+            Sequence = 0;
+            HandlerTimeout = 0;
             if (!IsOwn(Database, Own, ServiceRunPhase.Bound) || Now > Database.Current(Own.Record).Run.Deadline)
                 return ErrorRequestTimeout;
 
             ref ServiceRun Run = ref Database.Edit(Own.Record).Run;
             Run.Phase = ServiceRunPhase.Starting;
             Run.StartSequence = Database.NextSequence();
-            Channel.StartSequence = Run.StartSequence;
-            Channel.HandlerTimeout = (uint)ControlTimeout(Database);
+            Sequence = Run.StartSequence;
+            HandlerTimeout = (uint)ControlTimeout(Database);
             return ErrorSuccess;
         }
 
@@ -626,10 +658,9 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
             return ErrorSuccess;
         }
 
-        // The dispatcher's answer to the start control. One that comes after the deadline is left to Expire.
-        internal static uint EndStart(ScmDatabase Database, ServiceAttempt Own, uint DispatcherStatus)
+        internal static uint EndStart(ScmDatabase Database, ServiceAttempt Own, uint DispatcherStatus, long Arrived)
         {
-            if (!IsOwn(Database, Own, ServiceRunPhase.Starting) || Now > Database.Current(Own.Record).Run.Deadline)
+            if (!IsOwn(Database, Own, ServiceRunPhase.Starting) || Arrived >= Database.Current(Own.Record).Run.Deadline)
                 return ErrorSuccess;
 
             ref ServiceRun Run = ref Database.Edit(Own.Record).Run;
@@ -643,24 +674,28 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
 
         private static void BeginRunning(ScmDatabase Database, ref ServiceRun Run)
         {
-            if (Run.State == ServiceState.Stopped)
-                Depart(ref Run, ControlTimeout(Database));
-            else
-                Run.Phase = ServiceRunPhase.Running;
+            Run.Phase = ServiceRunPhase.Running;
+            if (Run.StopQueued != 0)
+                FinishStop(ref Run, ControlTimeout(Database));
+        }
+
+        private static void FinishStop(ref ServiceRun Run, int Timeout)
+        {
+            Run.StopQueued = 0;
+            Depart(ref Run, Timeout);
         }
 
         internal readonly record struct ReportedStatus(uint ServiceType, uint State, uint ControlsAccepted, uint Win32ExitCode, uint ServiceSpecificExitCode,
             uint CheckPoint, uint WaitHint);
 
-        // NT: CWin32ServiceRecord::SetStatus. STOPPED ends the instance, and its process gets 0x20. A start still waiting
-        // for the dispatcher's answer stays pending.
+        // NT: CWin32ServiceRecord::SetStatus. STOP_PENDING until the start or control ends, nothing after STOPPED.
         internal static uint SetStatus(ScmDatabase Database, ServiceAttempt Own, ReportedStatus Status)
         {
             if (Database.LifetimeOf(Own.Record) != Own.Lifetime)
                 return ErrorInvalidHandle;
 
             ref readonly ServiceRun Seen = ref Database.Current(Own.Record).Run;
-            if (Seen.Attempt != Own.Attempt || Seen.Holder != GuestSession.OwnHolder)
+            if (Seen.Attempt != Own.Attempt || Seen.Holder != GuestSession.OwnHolder || Seen.StopQueued != 0)
                 return ErrorSuccess;
 
             ref ServiceRun Run = ref Database.Edit(Own.Record).Run;
@@ -671,18 +706,26 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
             Run.ServiceSpecificExitCode = Status.ServiceSpecificExitCode;
             Run.CheckPoint = Status.CheckPoint;
             Run.WaitHint = Status.WaitHint;
-            if (Status.State == ServiceState.Stopped && Run.Phase != ServiceRunPhase.Starting)
-                Depart(ref Run, ControlTimeout(Database));
+            if (Status.State != ServiceState.Stopped)
+                return ErrorSuccess;
 
+            if (Run.Phase != ServiceRunPhase.Starting && Run.Phase != ServiceRunPhase.Running)
+            {
+                Depart(ref Run, ControlTimeout(Database));
+                return ErrorSuccess;
+            }
+
+            Run.State = ServiceState.StopPending;
+            Run.StopQueued = 1;
             return ErrorSuccess;
         }
 
-        private static ref ServiceResult FindResult(ref ServiceRun Run, ulong Attempt, out bool Found)
+        private static ref ServiceResult FindResult(ref ServiceRun Run, ServiceResultKind Kind, ulong Key, out bool Found)
         {
             for (int Index = 0; Index < ServiceRun.ResultCount; Index++)
             {
                 ref ServiceResult Result = ref Run.Results[Index];
-                if (Result.Kind == ServiceResultKind.Start && Result.Key == Attempt)
+                if (Result.Kind == Kind && Result.Key == Key)
                 {
                     Found = true;
                     return ref Result;
@@ -693,12 +736,13 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
             return ref Run.Results[0];
         }
 
-        // Lands the outcome of a start once. A detached slot frees as its result lands.
-        internal static void ResolveStart(ref ServiceRun Run, ulong Attempt, uint Result)
+        internal static void ResolveStart(ref ServiceRun Run, ulong Attempt, uint Result) => LandResult(ref Run, ServiceResultKind.Start, Attempt, Result, 0);
+
+        private static bool LandResult(ref ServiceRun Run, ServiceResultKind Kind, ulong Key, uint Result, uint HandlerResult)
         {
-            ref ServiceResult Slot = ref FindResult(ref Run, Attempt, out bool Found);
+            ref ServiceResult Slot = ref FindResult(ref Run, Kind, Key, out bool Found);
             if (!Found || Slot.Landed != 0)
-                return;
+                return false;
 
             if (Slot.Detached != 0)
             {
@@ -708,8 +752,25 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
             {
                 Slot.Landed = 1;
                 Slot.Value = Result;
+                Slot.HandlerResult = HandlerResult;
+                Slot.Status = CopyStatus(Run);
             }
+
+            return true;
         }
+
+        internal static ServiceStatusCopy CopyStatus(in ServiceRun Run) => new ServiceStatusCopy
+        {
+            ServiceType = Run.ServiceType,
+            State = Run.State,
+            ControlsAccepted = Run.ControlsAccepted,
+            Win32ExitCode = Run.Win32ExitCode,
+            ServiceSpecificExitCode = Run.ServiceSpecificExitCode,
+            CheckPoint = Run.CheckPoint,
+            WaitHint = Run.WaitHint,
+            ProcessId = Run.State != ServiceState.Stopped ? Run.ProcessId : 0,
+            ServiceFlags = Run.ServiceFlags,
+        };
 
         // NT: a start failure before channel open leaves the other START_PENDING fields intact.
         private static bool CancelLaunch(ScmDatabase Database, ServiceAttempt Service, uint Error, ServiceRunPhase Last)
@@ -734,16 +795,26 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
 
         private static void EndInstance(ref ServiceRun Run)
         {
+            if (Run.Exchange.Sequence != 0)
+            {
+                LandResult(ref Run, ServiceResultKind.Control, Run.Exchange.Sequence, ErrorProcessAborted, 0);
+                Run.Exchange = default;
+            }
+
             Run.Phase = ServiceRunPhase.None;
             Run.Launcher = 0;
             Run.Holder = 0;
             Run.ProcessId = 0;
             Run.Deadline = 0;
             Run.StartSequence = 0;
+            Run.PollTicket = 0;
+            Run.LastTicket = 0;
+            Run.ChannelOpen = 0;
+            Run.StopQueued = 0;
         }
 
-        // NT: a process that ends before its channel opens fails the start with 1053 (ScWaitForFirstResponse). One that
-        // ends later gets ScProcessCleanup, and a start control in flight gets 109.
+        // NT: death before channel open gives 1053 (ScWaitForFirstResponse).
+        // ScProcessCleanup gives 109 to a pending start or control and preserves a reported STOPPED status.
         private static void Died(ref ServiceRun Run)
         {
             if (Run.Phase <= ServiceRunPhase.Spawned)
@@ -756,7 +827,17 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
             if (Run.Phase != ServiceRunPhase.Running)
                 ResolveStart(ref Run, Run.Attempt, ErrorBrokenPipe);
 
-            if (Run.State != ServiceState.Stopped)
+            if (Run.Exchange.Sequence != 0)
+            {
+                LandResult(ref Run, ServiceResultKind.Control, Run.Exchange.Sequence, ErrorBrokenPipe, 0);
+                Run.Exchange = default;
+            }
+
+            if (Run.StopQueued != 0)
+            {
+                Run.State = ServiceState.Stopped;
+            }
+            else if (Run.State != ServiceState.Stopped)
             {
                 Run.State = ServiceState.Stopped;
                 Run.ControlsAccepted = 0;
@@ -842,7 +923,7 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
 
             try
             {
-                EndOwn(Database, Own);
+                EndOwn(Database, Own, null);
             }
             finally
             {
@@ -877,11 +958,14 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
             }
         }
 
-        // At guest end, off every lock, in the process of a service: the end NT records when that process ends.
-        internal static void EndOwn(ScmDatabase Database, ServiceAttempt Service)
+        // Commit any pending answer before recording the service's death.
+        internal static void EndOwn(ScmDatabase Database, ServiceAttempt Service, PollAnswer? Kept)
         {
             if (Database.LifetimeOf(Service.Record) != Service.Lifetime)
                 return;
+
+            if (Kept is PollAnswer Answer)
+                AnswerPoll(Database, Service, Answer with { Ticket = 0 });
 
             ref ServiceRun Run = ref Database.Edit(Service.Record).Run;
             if (Run.Attempt == Service.Attempt && Run.Holder == GuestSession.OwnHolder)
@@ -917,12 +1001,12 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
                 }
 
                 ulong Attempt = Volatile.Read(ref Waiter.Attempt);
-                if (Attempt == 0 || Database == null || !Database.TryRead(Waiter.Record, out ServiceEntry Entry) || Entry.Lifetime != Waiter.Lifetime)
+                if (Attempt == 0 || Database == null || !Database.TryRead(Waiter.Record, out ServiceEntry Entry))
                     continue;
 
                 ref ServiceRun Run = ref Entry.Run;
-                ref ServiceResult Result = ref FindResult(ref Run, Attempt, out bool Found);
-                if (!Found)
+                ref ServiceResult Result = ref FindResult(ref Run, ServiceResultKind.Start, Attempt, out bool Found);
+                if (!Found || Entry.Lifetime != Waiter.Lifetime)
                 {
                     Finish(Instance, Waiter, ErrorNotEnoughMemory, 0);
                     continue;
@@ -937,19 +1021,27 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
                 if (Run.Attempt != Attempt || Run.Phase == ServiceRunPhase.None)
                     continue;
 
-                if (Now >= Run.Deadline && !Waiter.Expiring)
+                if (Run.Phase < ServiceRunPhase.Bound && Now >= Run.Deadline && !Waiter.Expiring)
                 {
                     ServiceStartWaiter Late = Waiter;
-                    Late.Expiring = StartCommit(Instance, Commit => Expire(Commit, Late.Record, Late.Lifetime, Attempt), (_, _) => Late.Expiring = false);
+                    Late.Expiring = StartCommit(Instance, Commit => Expire(Commit, Late.Record, Late.Lifetime, Attempt, Own: false), (_, _) => Late.Expiring = false);
                 }
-                else if (!Waiter.Expiring)
+                else if (Run.Phase < ServiceRunPhase.Bound && !Waiter.Expiring)
                 {
                     Due = Math.Min(Due, Run.Deadline);
                 }
 
-                ProbeHolder(Instance, Services, Waiter.Record, Waiter.Lifetime, Attempt, Run.Holder != 0 ? Run.Holder : Run.Launcher);
+                ProbeHolder(Instance, Services, Waiter.Record, Waiter.Lifetime, Run.Holder != 0 ? Run.Holder : Run.Launcher);
             }
 
+            for (int Index = Services.Unreleased.Count - 1; Index >= 0; Index--)
+            {
+                Func<ScmDatabase, uint> Body = Services.Unreleased[Index];
+                if (StartCommit(Instance, Body, (Done, Result) => KeepUnreleased(Done, Body, Result)))
+                    Services.Unreleased.RemoveAt(Index);
+            }
+
+            Due = Math.Min(Due, AdvanceControls(Instance, Services, Database));
             if (Services.Own != null && !Services.Ended)
                 Due = Math.Min(Due, AdvanceOwn(Instance, Services, Database));
 
@@ -957,28 +1049,29 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
             Volatile.Write(ref Services.DueAt, Due);
         }
 
-        private static uint FreeResult(ScmDatabase Database, int Record, ulong Lifetime, ulong Attempt)
+        private static uint FreeResult(ScmDatabase Database, int Record, ulong Lifetime, ServiceResultKind Kind, ulong Key)
         {
             if (Database.LifetimeOf(Record) != Lifetime)
                 return ErrorSuccess;
 
             ref ServiceRun Run = ref Database.Edit(Record).Run;
-            ref ServiceResult Result = ref FindResult(ref Run, Attempt, out bool Found);
+            ref ServiceResult Result = ref FindResult(ref Run, Kind, Key, out bool Found);
             if (Found)
                 Result = default;
             return ErrorSuccess;
         }
 
-        // A deadline of the start that passed, before the channel opened or before the dispatcher's answer. A late
-        // answer is forgiven once the status handle opened.
-        private static uint Expire(ScmDatabase Database, int Record, ulong Lifetime, ulong Attempt)
+        // Once the child binds, only its process can time out the start.
+        // NT: opening the status handle lets the start succeed even if the dispatcher reply times out.
+        private static uint Expire(ScmDatabase Database, int Record, ulong Lifetime, ulong Attempt, bool Own)
         {
             if (Database.LifetimeOf(Record) != Lifetime)
                 return ErrorSuccess;
 
             ReconcileDead(Database, Record);
             ref ServiceRun Run = ref Database.Edit(Record).Run;
-            if (Run.Attempt != Attempt || Run.Phase == ServiceRunPhase.None || Run.Phase == ServiceRunPhase.Running || Now < Run.Deadline)
+            if (Run.Attempt != Attempt || Run.Phase == ServiceRunPhase.None || Run.Phase == ServiceRunPhase.Running
+                || (!Own && Run.Phase >= ServiceRunPhase.Bound) || Now < Run.Deadline)
                 return ErrorSuccess;
 
             if (Run.Phase == ServiceRunPhase.Starting && Run.StartSequence == 0)
@@ -1011,8 +1104,7 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
             StopInstance(ref Run);
         }
 
-        // At most once a second per holder: a probe off KernelLock, and the end of a dead instance committed for it.
-        private static void ProbeHolder(BinaryEmulator Instance, ScmServices Services, int Record, ulong Lifetime, ulong Attempt, ulong Holder)
+        private static void ProbeHolder(BinaryEmulator Instance, ScmServices Services, int Record, ulong Lifetime, ulong Holder)
         {
             if (Holder == 0 || Holder == GuestSession.OwnHolder)
                 return;
@@ -1036,12 +1128,8 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
             Services.ProbedAt[Holder] = Current + ProbeMilliseconds;
             StartCommit(Instance, Database =>
             {
-                if (Database.LifetimeOf(Record) != Lifetime)
-                    return ErrorSuccess;
-
-                ServiceRun Run = Database.Current(Record).Run;
-                if (Run.Attempt == Attempt && (Run.Holder == Holder || (Run.Holder == 0 && Run.Launcher == Holder)) && !GuestSession.MayHolderBeAlive(Holder))
-                    Died(ref Database.Edit(Record).Run);
+                if (Database.LifetimeOf(Record) == Lifetime)
+                    ReconcileDead(Database, Record);
                 return ErrorSuccess;
             }, null);
         }
@@ -1049,7 +1137,7 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
         internal static void ProbeFromQuery(BinaryEmulator Instance, int Record, ulong Lifetime, in ServiceRun Run)
         {
             if (Run.Phase != ServiceRunPhase.None)
-                ProbeHolder(Instance, Instance.WinHelper.Services, Record, Lifetime, Run.Attempt, Run.Holder != 0 ? Run.Holder : Run.Launcher);
+                ProbeHolder(Instance, Instance.WinHelper.Services, Record, Lifetime, Run.Holder != 0 ? Run.Holder : Run.Launcher);
         }
 
         private static long AdvanceOwn(BinaryEmulator Instance, ScmServices Services, ScmDatabase Database)
@@ -1062,10 +1150,16 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
             if (Entry.Lifetime == Own.Lifetime && Run.Attempt == Own.Attempt && Run.Holder == GuestSession.OwnHolder)
             {
                 if (Run.Phase == ServiceRunPhase.Running)
-                    return Now + RecheckMilliseconds;
+                {
+                    SettleChannel(Instance, Services, Run);
+                    if (Run.StopQueued != 0 && Run.Exchange.Sequence == 0 && !Services.Stopping)
+                        Services.Stopping = StartCommit(Instance, Commit => FinishQueuedStop(Commit, Own), (_, _) => Services.Stopping = false);
+                    return ExpireOwnExchange(Instance, Services, Run.Exchange);
+                }
 
-                if (Now >= Run.Deadline && !Services.Expiring)
-                    Services.Expiring = StartCommit(Instance, Commit => Expire(Commit, Own.Record, Own.Lifetime, Own.Attempt), (_, _) => Services.Expiring = false);
+                bool Answering = RetryClose(Instance, Services) || RetryPending(Instance, Services);
+                if (Now >= Run.Deadline && !Services.Expiring && !Answering)
+                    Services.Expiring = StartCommit(Instance, Commit => Expire(Commit, Own.Record, Own.Lifetime, Own.Attempt, Own: true), (_, _) => Services.Expiring = false);
 
                 return Now >= Run.Deadline ? Now + RecheckMilliseconds : Run.Deadline;
             }

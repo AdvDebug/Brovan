@@ -1,5 +1,6 @@
 using System;
 using System.Buffers.Binary;
+using System.Runtime.InteropServices;
 using System.Text;
 using Brovan.Core.Helpers;
 using Brovan.Core.Settings;
@@ -15,14 +16,25 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
         internal bool ReleaseRegistered;
 
         internal readonly List<ServiceStartWaiter> Starts = new List<ServiceStartWaiter>();
+        internal readonly List<ServiceControlWaiter> Controls = new List<ServiceControlWaiter>();
         internal readonly Dictionary<ulong, long> ProbedAt = new Dictionary<ulong, long>();
+
+        internal readonly List<Func<ScmDatabase, uint>> Unreleased = new List<Func<ScmDatabase, uint>>();
         internal int Pending;
         internal long DueAt;
         internal ulong SeenChange;
 
         internal ServiceAttempt Own;
         internal ServiceChannel Channel;
+        internal ulong LastTicket;
+        internal int ChannelCommits;
+
+        internal bool ClosePending;
+        internal long ClosedAt;
+        internal ScmRun.PollAnswer? ClosedAnswer;
         internal bool Expiring;
+        internal bool ExpiringExchange;
+        internal bool Stopping;
         internal bool Ending;
         internal bool ExitUndelivered;
         internal bool Ended;
@@ -33,9 +45,15 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
         internal DeferredAnswer Poll;
         internal LrpcMessage PollRequest;
         internal bool StartRequested;
-        internal bool StartAnswered;
         internal ulong StartSequence;
         internal uint HandlerTimeout;
+
+        internal ulong PollTicket;
+        internal ulong Delivered;
+        internal ulong DeliveredTicket;
+
+        internal ScmRun.PollAnswer? Pending;
+        internal bool PendingCommitting;
 
         internal override void Rundown(BinaryEmulator Instance) => ScmPortHandler.CloseChannel(Instance, this);
     }
@@ -51,7 +69,9 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
 
         // sechost's OpenSCManagerW sends opnum 64, not ROpenSCManagerW (15).
         private const uint ProcCloseServiceHandle = 0;
+        private const uint ProcControlService = 1;
         private const uint ProcDeleteService = 2;
+        private const uint ProcControlServiceExW = 51;
         private const uint ProcQueryServiceStatus = 6;
         private const uint ProcSetServiceStatus = 7;
         private const uint ProcChangeServiceConfigW = 11;
@@ -80,6 +100,16 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
         // MS-SCMR: SC_MAX_ARGUMENT_LENGTH includes the terminator.
         private const int MaximumArgumentLength = 1024;
 
+        // MS-SCMR: SC_MAX_COMMENT_LENGTH. RControlServiceExW takes fewer than 127 characters.
+        private const int MaximumCommentWireLength = 128;
+        private const int MaximumCommentLength = 127;
+
+        private const uint ControlTriggerEvent = 0x20;
+        private const uint FirstUserControl = 128;
+        private const uint LastUserControl = 255;
+        private const uint ControlLevelReason = 1;
+        private const uint RpcSInvalidTag = 1733;
+
         private const int MaximumServiceNameLength = 256;
         private const int MaximumPathLength = 32 * 1024;
         private const int MaximumDependSize = 4 * 1024;
@@ -97,6 +127,7 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
         private const uint ErrorInsufficientBuffer = 122;
         private const uint ErrorInvalidName = 123;
         private const uint ErrorInvalidLevel = 124;
+        private const uint ErrorCallNotImplemented = 120;
         private const uint ErrorPrivilegeNotHeld = 1314;
         private const uint ErrorInvalidSecurityDescriptor = 1338;
         private const uint ErrorInvalidServiceAccount = 1057;
@@ -121,6 +152,10 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
         private const uint ServiceChangeConfig = 0x0002;
         private const uint ServiceQueryStatus = 0x0004;
         private const uint ServiceStart = 0x0010;
+        private const uint ServiceStop = 0x0020;
+        private const uint ServicePauseContinue = 0x0040;
+        private const uint ServiceInterrogate = 0x0080;
+        private const uint ServiceUserDefinedControl = 0x0100;
         private const uint Delete = 0x00010000;
         private const uint AccessSystemSecurity = 0x01000000;
         private const uint MaximumAllowed = 0x02000000;
@@ -225,6 +260,31 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
             internal LrpcMessage Request;
 
             internal override void Complete(BinaryEmulator Instance, uint Result) => Answer.Send(Instance, BuildStatusReply(Request, Result));
+        }
+
+        private sealed class SvcctlControlWaiter : ServiceControlWaiter
+        {
+            internal DeferredAnswer Answer;
+            internal LrpcMessage Request;
+            internal ServiceContext Service;
+            internal byte[] StatusBefore;
+
+            // NT: ControlServiceEx returns a user control's handler result except for 0 and 120.
+            internal override void Complete(BinaryEmulator Instance, uint Result, in ServiceResult Landed)
+            {
+                if (Result == ErrorSuccess && Request.ProcNumber == ProcControlServiceExW && Code >= FirstUserControl && Landed.HandlerResult != 0
+                    && Landed.HandlerResult != ErrorCallNotImplemented)
+                    Result = Landed.HandlerResult;
+
+                Span<byte> Status = stackalloc byte[(int)StatusProcessBytes];
+                StatusBefore.CopyTo(Status);
+                if (Result == ErrorSuccess && Landed.Landed != 0)
+                    WriteStatus(Status, Landed.Status);
+                else if (Result == ErrorSuccess)
+                    ReadStatus(Instance, Service, Status);
+
+                Answer.Send(Instance, BuildControlServiceReply(Request, Status, Result));
+            }
         }
 
         private enum WorkKind
@@ -393,6 +453,10 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
                 case ProcStartServiceW:
                     return StartService(Client, Served, Message, Instance);
 
+                case ProcControlService:
+                case ProcControlServiceExW:
+                    return ControlService(Client, Served, Message, Instance);
+
                 case ProcOpenServiceStatusHandle:
                     return OpenStatusHandle(Client, Served, Message, Instance);
 
@@ -470,11 +534,8 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
             }
 
             ScmServices Services = Instance.WinHelper.Services;
-            if (Services.Starts.Count >= MemoryBudget.ScmWaiters)
-            {
-                Utils.LogError($"[-] SCM: this process already waits for {MemoryBudget.ScmWaiters} service starts.");
+            if (!HasWaiterRoom(Services))
                 return LrpcPacket.BuildFault(Message, LrpcPacket.RpcSServerUnavailable);
-            }
 
             DeferredAnswer Answer = Served.TakeDeferredAnswer();
             if (Answer == null)
@@ -500,6 +561,207 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
             AlpcMessaging.AbandonDeferredAnswer(Instance, Answer, WakeSender: false);
             Served.Deferred = null;
             return LrpcPacket.BuildFault(Message, LrpcPacket.RpcSServerUnavailable);
+        }
+
+        // NT: RControlService and RControlServiceExW use ScControlService checks.
+        // Failure replies carry the status before the control. Success replies carry the status after it.
+        private static byte[] ControlService(ServedClient Client, PortReply Served, in LrpcMessage Message, BinaryEmulator Instance)
+        {
+            bool Extended = Message.ProcNumber == ProcControlServiceExW;
+            Ndr20Reader Reader = new Ndr20Reader(Message.StubData);
+            if (!Reader.TryReadContextHandle(out ReadOnlySpan<byte> Cookie) || !Reader.TryReadUInt32(out uint Code))
+                return LrpcPacket.BuildFault(Message, LrpcPacket.RpcXBadStubData);
+
+            uint Reason = 0;
+            bool HasParameters = false;
+            bool HasComment = false;
+            int CommentLength = 0;
+            if (Extended)
+            {
+                if (!Reader.TryReadUInt32(out uint Level) || !Reader.TryReadUInt32(out uint Switch) || Switch != Level)
+                    return LrpcPacket.BuildFault(Message, LrpcPacket.RpcXBadStubData);
+                if (Level != ControlLevelReason)
+                    return LrpcPacket.BuildFault(Message, RpcSInvalidTag);
+                if (!Reader.TryReadUInt32(out uint Referent))
+                    return LrpcPacket.BuildFault(Message, LrpcPacket.RpcXBadStubData);
+
+                HasParameters = Referent != 0;
+                if (HasParameters)
+                {
+                    if (!Reader.TryReadUInt32(out Reason) || !Reader.TryReadUInt32(out uint CommentReferent))
+                        return LrpcPacket.BuildFault(Message, LrpcPacket.RpcXBadStubData);
+
+                    HasComment = CommentReferent != 0;
+                    if (HasComment)
+                    {
+                        if (!TryReadString(ref Reader, MaximumCommentWireLength, out string Comment))
+                            return LrpcPacket.BuildFault(Message, LrpcPacket.RpcXBadStubData);
+                        CommentLength = Comment.Length;
+                    }
+                }
+            }
+
+            if (!Client.Contexts.TryGet(Cookie, out LrpcContext Opened))
+                return LrpcPacket.BuildFault(Message, RpcXSsContextMismatch);
+
+            if (Extended && (!HasParameters || (Code == ScmRun.ControlStop && !IsValidStopReason(Reason))
+                || (HasComment && (Code != ScmRun.ControlStop || CommentLength >= MaximumCommentLength))))
+                return BuildControlServiceReply(Message, default, ErrorInvalidParameter);
+
+            Span<byte> Status = stackalloc byte[(int)StatusProcessBytes];
+            Status.Clear();
+            if (Opened is not ServiceContext Service)
+                return BuildControlServiceReply(Message, Status, ErrorInvalidHandle);
+            if (!TryGetControlAccess(Code, out uint Access, out uint Accept))
+                return BuildControlServiceReply(Message, Status, ErrorInvalidParameter);
+            if ((Service.Access & Access) != Access || (Code == ControlTriggerEvent && !IsSystemCaller(Instance)))
+                return BuildControlServiceReply(Message, Status, ErrorAccessDenied);
+
+            uint Error = ReadStatus(Instance, Service, Status);
+            uint Type = BinaryPrimitives.ReadUInt32LittleEndian(Status);
+            if (Error != ErrorSuccess || (Type & ScmRun.ServiceTypeUserService) != 0)
+            {
+                Status.Clear();
+                return BuildControlServiceReply(Message, Status, Error != ErrorSuccess ? Error : ScmRun.ErrorInvalidServiceControl);
+            }
+
+            Error = ScmRun.CheckControl(BinaryPrimitives.ReadUInt32LittleEndian(Status.Slice(4)), BinaryPrimitives.ReadUInt32LittleEndian(Status.Slice(8)), Code, Accept);
+            if (Error == ScmRun.AnsweredWithoutSend)
+                return BuildControlServiceReply(Message, Status, ErrorSuccess);
+            if (Error != ErrorSuccess)
+                return BuildControlServiceReply(Message, Status, Error);
+
+            if (Service.HostServed)
+            {
+                if (Code == ScmRun.ControlInterrogate)
+                    return BuildControlServiceReply(Message, Status, ErrorSuccess);
+
+                Utils.LogError($"[-] SCM: control {Code} of {Service.Name}, which Brovan serves itself, is not carried out.");
+                return BuildControlServiceReply(Message, Status, ScmRun.ErrorCannotAcceptControl);
+            }
+
+            ScmServices Services = Instance.WinHelper.Services;
+            if (!HasWaiterRoom(Services))
+                return LrpcPacket.BuildFault(Message, LrpcPacket.RpcSServerUnavailable);
+
+            DeferredAnswer Answer = Served.TakeDeferredAnswer();
+            if (Answer == null)
+            {
+                Utils.LogError("[-] SCM: a service control cannot wait for its answer here.");
+                return LrpcPacket.BuildFault(Message, LrpcPacket.RpcSServerUnavailable);
+            }
+
+            SvcctlControlWaiter Waiter = new SvcctlControlWaiter
+            {
+                Record = Service.Record,
+                Lifetime = Service.Lifetime,
+                Code = Code,
+                Accept = Accept,
+                Reason = Reason,
+                Answer = Answer,
+                Request = Message,
+                Service = Service,
+                StatusBefore = Status.ToArray(),
+            };
+
+            Answer.Abandoned = () => ScmRun.Abandon(Instance, Waiter);
+            if (ScmRun.Control(Instance, Waiter))
+                return null;
+
+            Answer.Abandoned = null;
+            AlpcMessaging.AbandonDeferredAnswer(Instance, Answer, WakeSender: false);
+            Served.Deferred = null;
+            return LrpcPacket.BuildFault(Message, LrpcPacket.RpcSServerUnavailable);
+        }
+
+        // NT: ScControlService access and accept bits.
+        private static bool TryGetControlAccess(uint Code, out uint Access, out uint Accept)
+        {
+            Accept = 0;
+            Access = Code switch
+            {
+                ScmRun.ControlInterrogate => ServiceInterrogate,
+                ScmRun.ControlStop => ServiceStop,
+                2 or 3 or 6 or 7 or 8 or 9 or 10 => ServicePauseContinue,
+                ControlTriggerEvent or 0x60 => ServiceStart,
+                >= FirstUserControl and <= LastUserControl => ServiceUserDefinedControl,
+                _ => 0,
+            };
+
+            Accept = Code switch
+            {
+                ScmRun.ControlStop => 0x1,
+                2 or 3 => 0x2,
+                6 => 0x8,
+                7 or 8 or 9 or 10 => 0x10,
+                ControlTriggerEvent => 0x400,
+                0x60 => 0x2000,
+                _ => 0,
+            };
+            return Access != 0;
+        }
+
+        // NT: ScStatusAccessCheck without a service.
+        private static bool IsSystemCaller(BinaryEmulator Instance)
+        {
+            WinToken Caller = NtQueryInformationToken.EffectiveToken(Instance);
+            if (Caller == null || (Caller.Type == TokenType.Impersonation && Caller.ImpersonationLevel < SecurityImpersonationLevel.SecurityImpersonation))
+                return false;
+
+            return NtQueryInformationToken.AuthenticationIdOf(Caller) == WinToken.SystemLogonId;
+        }
+
+        // NT: RControlServiceExW SERVICE_STOP_REASON check.
+        private static bool IsValidStopReason(uint Reason)
+        {
+            const uint Custom = 0x20000000;
+            uint Flag = Reason & 0xF0000000;
+            if (Reason == 0 || ((Flag - 0x10000000) & 0xCFFFFFFF) != 0 || Flag == 0x30000000)
+                return false;
+
+            uint Major = Reason & 0x00FF0000;
+            if ((Major - 1 > 0x6FFFE || Flag == Custom) && (Major < 0x400000 || Flag != Custom))
+                return false;
+
+            uint Minor = Reason & 0xFFFF;
+            return !((Minor - 1 > 0x17 || Flag == Custom) && (Minor < 0x100 || Flag != Custom));
+        }
+
+        // NT: RControlServiceExW returns a null union pointer when it refuses the parameters.
+        private static byte[] BuildControlServiceReply(in LrpcMessage Message, ReadOnlySpan<byte> Status, uint Error)
+        {
+            Ndr20Writer Writer = new Ndr20Writer(64);
+            if (Message.ProcNumber == ProcControlServiceExW)
+            {
+                Writer.WriteUInt32(ControlLevelReason);
+                if (Status.IsEmpty)
+                {
+                    Writer.WriteUInt32(0);
+                }
+                else
+                {
+                    Writer.WriteUniqueReferent();
+                    Writer.WriteBytes(Status.Slice(0, (int)StatusProcessBytes));
+                }
+            }
+            else
+            {
+                Span<byte> Zero = stackalloc byte[(int)StatusBytes];
+                Zero.Clear();
+                Writer.WriteBytes(Status.IsEmpty ? Zero : Status.Slice(0, (int)StatusBytes));
+            }
+
+            Writer.WriteUInt32(Error);
+            return LrpcPacket.BuildResponse(Message, Writer.Written);
+        }
+
+        private static bool HasWaiterRoom(ScmServices Services)
+        {
+            if (Services.Starts.Count + Services.Controls.Count < MemoryBudget.ScmWaiters)
+                return true;
+
+            Utils.LogError($"[-] SCM: this process already waits for {MemoryBudget.ScmWaiters} service starts and controls.");
+            return false;
         }
 
         private static long StartControlBytes(string Name, string[] Arguments)
@@ -651,14 +913,15 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
                 return LrpcPacket.BuildFault(Message, LrpcPacket.RpcXBadStubData);
 
             Reader.Align(8);
-            if (!Reader.TryReadUInt32(out uint DispatcherStatus) || !Reader.TrySkip(4) || !Reader.TryReadUInt64(out ulong Sequence))
+            if (!Reader.TryReadUInt32(out uint DispatcherStatus) || !Reader.TrySkip(4) || !Reader.TryReadUInt64(out ulong Sequence)
+                || !Reader.TryReadUInt32(out uint HandlerResult))
                 return LrpcPacket.BuildFault(Message, LrpcPacket.RpcXBadStubData);
 
             if (!Client.Contexts.TryGet(Cookie, out LrpcContext Opened))
                 return LrpcPacket.BuildFault(Message, RpcXSsContextMismatch);
 
             if (Opened is not ServiceChannel Channel)
-                return BuildControlReply(Message, null, 0, 0, 0, null, ErrorAccessDenied);
+                return BuildControlReply(Message, null, 0, 0, 0, null, 0, ErrorAccessDenied);
 
             DeferredAnswer Answer = Served.TakeDeferredAnswer();
             if (Answer == null)
@@ -667,21 +930,44 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
                 return LrpcPacket.BuildFault(Message, LrpcPacket.RpcSServerUnavailable);
             }
 
+            ScmServices Services = Instance.WinHelper.Services;
+            ServiceAttempt Own = Services.Own;
+            bool Parks = !Services.Ending && Own != null && Services.Channel == Channel;
+
+            ulong Delivered = Channel.Delivered;
+            bool Retired = Sequence != 0 && Sequence < Delivered;
+            if (!Retired)
+                Channel.Delivered = 0;
+            ulong StartSequence = Channel.StartSequence;
+            if (Sequence != 0 && Sequence == StartSequence)
+                Channel.StartSequence = 0;
+
+            ScmRun.PollAnswer Answered = new ScmRun.PollAnswer(Retired ? 0 : Delivered, Sequence, StartSequence, DispatcherStatus, HandlerResult,
+                ScmRun.Now, Parks ? ++Services.LastTicket : 0);
+
             // NT: a new poll replaces the parked poll.
             if (Channel.Poll != null)
                 AlpcMessaging.AbandonDeferredAnswer(Instance, Channel.Poll, WakeSender: false);
 
             Channel.Poll = Answer;
             Channel.PollRequest = Message;
+            Channel.PollTicket = Answered.Ticket;
             Answer.Abandoned = () =>
             {
-                if (Channel.Poll == Answer)
-                    Channel.Poll = null;
+                if (Channel.Poll != Answer)
+                    return;
+
+                Channel.Poll = null;
+                Channel.PollTicket = 0;
+                long Ended = ScmRun.Now;
+                if (Own != null && Answered.Ticket != 0)
+                    ScmRun.CommitChannel(Instance, Database => ScmRun.WithdrawPoll(Database, Own, Answered.Ticket, Closed: false, Ended), null);
             };
 
-            ScmServices Services = Instance.WinHelper.Services;
-            ServiceAttempt Own = Services.Own;
-            if (Services.Ending || Own == null || Services.Channel != Channel)
+            if (Own != null && (Answered.Ticket != 0 || Answered.Carries))
+                ScmRun.SettlePoll(Instance, Channel, Answered);
+
+            if (!Parks)
             {
                 if (!SendExit(Instance, Channel) && Services.Ending)
                 {
@@ -693,19 +979,17 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
 
             if (Sequence == 0 && !Channel.StartRequested)
             {
-                Channel.StartRequested = ScmRun.StartCommit(Instance, Database => ScmRun.BeginStart(Database, Own, Channel), (Done, Result) =>
+                ulong Prepared = 0;
+                uint HandlerTimeout = 0;
+                Channel.StartRequested = ScmRun.StartCommit(Instance, Database => ScmRun.BeginStart(Database, Own, out Prepared, out HandlerTimeout), (Done, Result) =>
                 {
-                    if (Result == ErrorSuccess && !Services.Ending && Channel.Poll is DeferredAnswer Poll)
+                    if (Result == ErrorSuccess && !Services.Ending && Channel.Poll != null)
                     {
-                        Channel.Poll = null;
-                        Poll.Send(Done, BuildControlReply(Channel.PollRequest, Own.Name, ControlStartOwnProcess, Channel.StartSequence, Channel.HandlerTimeout,
-                            Own.Arguments, ErrorSuccess));
+                        Channel.HandlerTimeout = HandlerTimeout;
+                        if (SendToPoll(Done, Channel, Own.Name, ControlStartOwnProcess, Prepared, HandlerTimeout, Own.Arguments, 0))
+                            Channel.StartSequence = Prepared;
                     }
                 });
-            }
-            else if (Sequence != 0 && Sequence == Channel.StartSequence && !Channel.StartAnswered)
-            {
-                Channel.StartAnswered = ScmRun.StartCommit(Instance, Database => ScmRun.EndStart(Database, Own, DispatcherStatus), null);
             }
 
             return null;
@@ -732,30 +1016,46 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
         internal static void CloseChannel(BinaryEmulator Instance, ServiceChannel Channel)
         {
             ScmServices Services = Instance.WinHelper.Services;
-            if (Services.Channel == Channel)
-                Services.Channel = null;
-
             if (Channel.Poll is DeferredAnswer Poll)
             {
                 Channel.Poll = null;
+                Channel.PollTicket = 0;
                 AlpcMessaging.AbandonDeferredAnswer(Instance, Poll, WakeSender: false);
             }
+
+            if (Services.Channel != Channel)
+                return;
+
+            Services.Channel = null;
+            if (Services.Own == null)
+                return;
+
+            Services.ClosePending = true;
+            Services.ClosedAt = ScmRun.Now;
+            Services.ClosedAnswer = Channel.Pending;
+            ScmRun.CloseRecord(Instance, Services);
+        }
+
+        internal static bool SendToPoll(BinaryEmulator Instance, ServiceChannel Channel, string Name, uint Control, ulong Sequence, uint HandlerTimeout,
+            string[] Arguments, uint Reason)
+        {
+            if (Channel.Poll is not DeferredAnswer Poll)
+                return false;
+
+            Channel.Poll = null;
+            Channel.PollTicket = 0;
+            return Poll.Send(Instance, BuildControlReply(Channel.PollRequest, Name, Control, Sequence, HandlerTimeout, Arguments, Reason, ErrorSuccess));
         }
 
         // NT: the dispatcher exits on control 0x20 with an empty service name.
         internal static bool SendExit(BinaryEmulator Instance) => SendExit(Instance, Instance.WinHelper.Services.Channel);
 
-        private static bool SendExit(BinaryEmulator Instance, ServiceChannel Channel)
-        {
-            if (Channel?.Poll is not DeferredAnswer Poll)
-                return true;
-
-            Channel.Poll = null;
-            return Poll.Send(Instance, BuildControlReply(Channel.PollRequest, string.Empty, ControlExit, 0, 0, null, ErrorSuccess));
-        }
+        private static bool SendExit(BinaryEmulator Instance, ServiceChannel Channel) =>
+            Channel?.Poll == null || SendToPoll(Instance, Channel, string.Empty, ControlExit, 0, 0, null, 0);
 
         // NT: RI_ScSendResponseReceiveControls returns SC_CONTROL_MESSAGE_OUT_PARAMS.
-        private static byte[] BuildControlReply(in LrpcMessage Message, string Name, uint Control, ulong Sequence, uint HandlerTimeout, string[] Arguments, uint Status)
+        private static byte[] BuildControlReply(in LrpcMessage Message, string Name, uint Control, ulong Sequence, uint HandlerTimeout, string[] Arguments,
+            uint Reason, uint Status)
         {
             Ndr20Writer Writer = new Ndr20Writer(256);
             Writer.WriteUniqueWideString(Name);
@@ -766,7 +1066,7 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
             Writer.WriteUInt32(0);
             Writer.WriteUInt32(0);
             Writer.WriteUInt32(HandlerTimeout);
-            Writer.WriteUInt32(0);
+            Writer.WriteUInt32(Reason);
             uint ArgumentKind = Arguments != null ? ArgumentsStart : ArgumentsNone;
             Writer.WriteUInt32(ArgumentKind);
             Writer.WriteUInt32(ArgumentKind);
@@ -1033,16 +1333,23 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
             }
 
             ScmRun.ProbeFromQuery(Instance, Service.Record, Service.Lifetime, Run);
-            BinaryPrimitives.WriteUInt32LittleEndian(Status.Slice(4), Run.State);
-            BinaryPrimitives.WriteUInt32LittleEndian(Status.Slice(8), Run.ControlsAccepted);
-            BinaryPrimitives.WriteUInt32LittleEndian(Status.Slice(12), Run.Win32ExitCode);
-            BinaryPrimitives.WriteUInt32LittleEndian(Status.Slice(16), Run.ServiceSpecificExitCode);
-            BinaryPrimitives.WriteUInt32LittleEndian(Status.Slice(20), Run.CheckPoint);
-            BinaryPrimitives.WriteUInt32LittleEndian(Status.Slice(24), Run.WaitHint);
-            if (Run.State != ServiceState.Stopped)
-                BinaryPrimitives.WriteUInt32LittleEndian(Status.Slice(28), Run.ProcessId);
-            BinaryPrimitives.WriteUInt32LittleEndian(Status.Slice(32), Run.ServiceFlags);
+            ServiceStatusCopy Copy = ScmRun.CopyStatus(Run);
+            Copy.ServiceType = Type;
+            WriteStatus(Status, Copy);
             return ErrorSuccess;
+        }
+
+        private static void WriteStatus(Span<byte> Status, in ServiceStatusCopy Value)
+        {
+            BinaryPrimitives.WriteUInt32LittleEndian(Status, Value.ServiceType);
+            BinaryPrimitives.WriteUInt32LittleEndian(Status.Slice(4), Value.State);
+            BinaryPrimitives.WriteUInt32LittleEndian(Status.Slice(8), Value.ControlsAccepted);
+            BinaryPrimitives.WriteUInt32LittleEndian(Status.Slice(12), Value.Win32ExitCode);
+            BinaryPrimitives.WriteUInt32LittleEndian(Status.Slice(16), Value.ServiceSpecificExitCode);
+            BinaryPrimitives.WriteUInt32LittleEndian(Status.Slice(20), Value.CheckPoint);
+            BinaryPrimitives.WriteUInt32LittleEndian(Status.Slice(24), Value.WaitHint);
+            BinaryPrimitives.WriteUInt32LittleEndian(Status.Slice(28), Value.ProcessId);
+            BinaryPrimitives.WriteUInt32LittleEndian(Status.Slice(32), Value.ServiceFlags);
         }
 
         // NT: RQueryServiceStatus and RQueryServiceStatusEx.
@@ -1693,7 +2000,7 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
                     HashSet<int> Records = new HashSet<int>();
                     if (Attached.Own != null)
                     {
-                        ScmRun.EndOwn(Services, Attached.Own);
+                        ScmRun.EndOwn(Services, Attached.Own, ScmRun.KeptAnswer(Attached));
                         Records.Add(Attached.Own.Record);
                     }
 
@@ -1905,13 +2212,18 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
             };
         }
 
+        // NDR: [string] includes a terminator. [range] bounds conformance.
         private static bool TryReadString(ref Ndr20Reader Reader, int MaximumChars, out string Value)
         {
             Value = null;
-            if (!Reader.TryReadConformantWideChars(out ReadOnlySpan<byte> Chars, out uint Offset) || Offset != 0 || Chars.Length / 2 > MaximumChars)
+            if (!Reader.TryReadUInt32(out uint MaxCount) || !Reader.TryReadUInt32(out uint Offset) || !Reader.TryReadUInt32(out uint ActualCount)
+                || MaxCount > (uint)MaximumChars || Offset != 0 || ActualCount == 0 || ActualCount > MaxCount
+                || !Reader.TryReadBytes((int)ActualCount * 2, out ReadOnlySpan<byte> Chars) || BinaryPrimitives.ReadUInt16LittleEndian(Chars.Slice(Chars.Length - 2)) != 0)
                 return false;
 
-            Value = Encoding.Unicode.GetString(Chars).TrimEnd('\0');
+            ReadOnlySpan<char> Text = MemoryMarshal.Cast<byte, char>(Chars);
+            int End = Text.IndexOf('\0');
+            Value = new string(Text.Slice(0, End));
             return true;
         }
 
