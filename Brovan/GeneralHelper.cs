@@ -45,6 +45,23 @@ namespace Brovan
         [DllImport("winmm.dll")]
         public static extern uint timeBeginPeriod(uint uPeriod);
 
+        public static readonly IntPtr CurrentProcess = new IntPtr(-1);
+        public const int ProcessPowerThrottling = 4;
+        public const uint PowerThrottlingCurrentVersion = 1;
+        public const uint PowerThrottlingIgnoreTimerResolution = 0x4;
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct PowerThrottlingState
+        {
+            public uint Version;
+            public uint ControlMask;
+            public uint StateMask;
+        }
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern bool SetProcessInformation(IntPtr hProcess, int ProcessInformationClass, ref PowerThrottlingState ProcessInformation,
+            uint ProcessInformationSize);
+
         [DllImport("kernel32.dll", SetLastError = true)]
         public static extern IntPtr VirtualAlloc(IntPtr lpAddress, UIntPtr dwSize, uint flAllocationType, uint flProtect);
 
@@ -223,7 +240,8 @@ namespace Brovan
         public static readonly bool IsWindows = RuntimeInformation.IsOSPlatform(OSPlatform.Windows);
 
         // Windows sleeps in units of the system timer, 15.6 ms by default, so a wait of a few milliseconds
-        // overshoots several times over. The request is per process on Windows 10 2004 and later.
+        // overshoots. The request is per process from Windows 10 2004.
+        // Windows 11 may ignore it without a visible window unless the process opts out of timer throttling.
         public static bool BeginHostTimerPeriod()
         {
             if (!IsWindows)
@@ -231,6 +249,16 @@ namespace Brovan
 
             try
             {
+                NativeWinImports.PowerThrottlingState Throttling = new NativeWinImports.PowerThrottlingState
+                {
+                    Version = NativeWinImports.PowerThrottlingCurrentVersion,
+                    ControlMask = NativeWinImports.PowerThrottlingIgnoreTimerResolution,
+                    StateMask = 0,
+                };
+                if (!NativeWinImports.SetProcessInformation(NativeWinImports.CurrentProcess, NativeWinImports.ProcessPowerThrottling, ref Throttling,
+                        (uint)Marshal.SizeOf<NativeWinImports.PowerThrottlingState>()))
+                    Utils.LogError($"[-] The host timer period may be ignored while no window is visible: error {Marshal.GetLastPInvokeError()}.");
+
                 return NativeWinImports.timeBeginPeriod(1) == 0;
             }
             catch
