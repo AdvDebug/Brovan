@@ -20,6 +20,9 @@ namespace Brovan.Core.Emulation.OS.Windows
         private const string DirectoryName = "Sessions";
         private const string TableFileName = "processes.bin";
 
+        // Builds that disagree on the session files never share a session.
+        private const string ProtocolSuffix = "-m2";
+
         private const int SlotSize = 256;
         private const int TableSize = SlotCount * SlotSize;
 
@@ -50,12 +53,22 @@ namespace Brovan.Core.Emulation.OS.Windows
         private const int CellsOffset = ClaimEpochsOffset + SlotCount * 8;
         private const int CellCount = SlotCount * 4;
         private const int CellSize = 32;
-        private const int FileSize = CellsOffset + CellCount * CellSize;
+        private const int FileSize = CellsOffset + CellCount * CellSize + SlotCount * FenceSize;
 
         private const int CellMemberOffset = 0x00;
         private const int CellHolderOffset = 0x08;
         private const int CellReaderOffset = 0x10;
         private const int CellWordOffset = 0x18;
+
+        private const int FencesOffset = CellsOffset + CellCount * CellSize;
+        private const int FenceSize = 32;
+        private const int FenceHolderOffset = 0x00;
+        private const int FenceEpochOffset = 0x08;
+        private const int FenceKindOffset = 0x10;
+        private const int FenceValidOffset = 0x14;
+        private const int MailboxEpochOffset = 0x18;
+        private const uint FenceRetired = 1;
+        private const uint FenceDead = 2;
 
         // A cell word holds the exit code in its high half, and the state and the allocation tag in its low half.
         private const uint CellFree = 0;
@@ -101,6 +114,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         private static bool _exitKnown;
         private static uint _exitCode;
         private static bool _terminating;
+        private static bool _retirePending;
         private static bool _slotLostReported;
         private static bool _unavailableReported;
         private static bool _cellsFullReported;
@@ -143,10 +157,13 @@ namespace Brovan.Core.Emulation.OS.Windows
             }
         }
 
+        // Names the session's files, lock and wake objects. Children inherit SessionId itself.
+        internal static string ScopedId => SessionId + ProtocolSuffix;
+
         /// <summary>
         /// Kept next to the emulator rather than in the temporary directory so the files are the user's to delete.
         /// </summary>
-        internal static string Directory => _directory ??= Path.Combine(AppContext.BaseDirectory, DirectoryName, SessionId);
+        internal static string Directory => _directory ??= Path.Combine(AppContext.BaseDirectory, DirectoryName, ScopedId);
 
         internal static string OpenDirectory
         {
@@ -259,7 +276,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                     return;
 
                 _background = Background;
-                SessionPump.Bind(LockName(SessionId));
+                SessionPump.Bind(LockName(ScopedId));
                 _terminateCallback = OnTerminateRequested;
 
                 using (SessionLock Lock = Acquire())
@@ -267,6 +284,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                     if (!Lock.Held || !TryRemapTableLocked())
                         return;
 
+                    FinishFencesLocked();
                     for (int Index = 0; Index < SlotCount; Index++)
                     {
                         // An exited member keeps its slot until its host ends, because that host still serves the slot.
@@ -274,11 +292,22 @@ namespace Brovan.Core.Emulation.OS.Windows
                         if (_table.ReadUInt32(Offset + StateOffset) != SlotFree && IsSlotHolderAlive(Offset))
                             continue;
 
+                        if (HasMailboxEpochLocked(Index))
+                            FenceLocked(IncarnationAt(Index), FenceDead);
+
+                        // A fence that could not move the lanes keeps the slot from passing on.
+                        if (HasFenceIntentLocked(Index))
+                            continue;
+
                         SettleCellsLocked(Index);
-                        GuestSessionMailbox.Reset(Index);
+
                         bool CanRing = SessionPump.Reset(Index) && CrossProcessWake.IsSupported;
                         ClaimSlot(Index, GuestProcessId, Architecture, ImageName, CanRing);
                         _ownSlot = Index;
+                        Volatile.Write(ref _ownIncarnation, new OwnMember(IncarnationAt(Index)));
+                        if (GuestSessionMailbox.TryOpenForMember())
+                            _table.WriteUInt64(FencesOffset + Index * FenceSize + MailboxEpochOffset, _table.ReadUInt64(ClaimEpochsOffset + Index * 8));
+
                         break;
                     }
                 }
@@ -320,6 +349,11 @@ namespace Brovan.Core.Emulation.OS.Windows
                         // The slot outlives the process, since its creator reads the exit code from here.
                         if (OwnsSlotLocked())
                         {
+                            // A request still in service keeps the mailbox, and a later Dead fence ends it.
+                            if (GuestSessionMailbox.StopAdmission() && HasMailboxEpochLocked(_ownSlot))
+                                FenceLocked(IncarnationAt(_ownSlot), FenceRetired);
+
+                            _retirePending = false;
                             int Offset = SlotOffset(_ownSlot);
                             if (!_exitPublished && _exitKnown)
                             {
@@ -346,6 +380,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                     }
 
                     _ownSlot = -1;
+                    Volatile.Write(ref _ownIncarnation, new OwnMember(new MemberIncarnation(-1, 0, 0)));
                     if (LastMember)
                         Discard();
                 }
@@ -403,6 +438,35 @@ namespace Brovan.Core.Emulation.OS.Windows
 
                 return _exitCode;
             }
+        }
+
+        // Ends mailbox service while the slot stays held. A miss is retried by the watcher and by Leave.
+        internal static void RetireMailbox()
+        {
+            GuestSessionMailbox.StopAdmission();
+            lock (Sync)
+            {
+                _retirePending = _ownSlot >= 0;
+                TryRetireMailboxLocked(RetryMilliseconds);
+                if (_retirePending)
+                    RequestWatcher(DueMembers);
+            }
+        }
+
+        // Under Sync.
+        private static void TryRetireMailboxLocked(int TimeoutMilliseconds)
+        {
+            if (!_retirePending || _ownSlot < 0 || _table == null || !GuestSessionMailbox.StopAdmission())
+                return;
+
+            using SessionLock Lock = Acquire(TimeoutMilliseconds);
+            if (!Lock.Held)
+                return;
+
+            if (OwnsSlotLocked() && HasMailboxEpochLocked(_ownSlot))
+                FenceLocked(IncarnationAt(_ownSlot), FenceRetired);
+
+            _retirePending = HasFenceIntentLocked(_ownSlot);
         }
 
         // Under Sync. A miss is retried by the watcher and by Leave.
@@ -1041,6 +1105,9 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         internal static SessionLock Acquire() => Acquire(LockTimeoutMilliseconds);
 
+        // Never waits, so a caller under KernelLock can use it.
+        internal static SessionLock TryAcquire() => Acquire(0);
+
         private static SessionLock Acquire(int TimeoutMilliseconds)
         {
             CrossProcessLock Lock = Volatile.Read(ref _lock);
@@ -1054,8 +1121,68 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return default;
             }
 
+            FinishFencesLocked();
             return new SessionLock(Lock);
         }
+
+        // The caller holds the session lock. True while the member can receive mailbox requests.
+        internal static bool HasMailboxLocked(in MemberIncarnation Member)
+            => HasIncarnationLocked(Member, false) && _table.ReadUInt64(FencesOffset + Member.Slot * FenceSize + MailboxEpochOffset) == Member.Epoch;
+
+        // Read without Sync, which the watcher can hold for a whole lock timeout.
+        internal static MemberIncarnation OwnIncarnation => Volatile.Read(ref _ownIncarnation).Member;
+
+        private sealed record OwnMember(MemberIncarnation Member);
+
+        private static OwnMember _ownIncarnation = new OwnMember(new MemberIncarnation(-1, 0, 0));
+
+        // The intent is written first, so any later lock holder finishes a fence whose publisher died.
+        private static void FenceLocked(in MemberIncarnation Member, uint Kind)
+        {
+            int Offset = FencesOffset + Member.Slot * FenceSize;
+            _table.WriteUInt64(Offset + FenceHolderOffset, Member.Holder);
+            _table.WriteUInt64(Offset + FenceEpochOffset, Member.Epoch);
+            _table.WriteUInt32(Offset + FenceKindOffset, Kind);
+            _table.WriteUInt32(Offset + FenceValidOffset, 1u);
+            FinishFenceLocked(Member.Slot);
+        }
+
+        private static void FinishFenceLocked(int Slot)
+        {
+            int Offset = FencesOffset + Slot * FenceSize;
+            ulong Epoch = _table.ReadUInt64(Offset + FenceEpochOffset);
+            if (_table.ReadUInt64(Offset + MailboxEpochOffset) == Epoch)
+                _table.WriteUInt64(Offset + MailboxEpochOffset, 0UL);
+
+            MemberIncarnation Member = new MemberIncarnation(Slot, _table.ReadUInt64(Offset + FenceHolderOffset), Epoch);
+            if (GuestSessionMailbox.ApplyFence(Member, _table.ReadUInt32(Offset + FenceKindOffset) == FenceDead))
+                _table.WriteUInt32(Offset + FenceValidOffset, 0u);
+        }
+
+        private static void FinishFencesLocked()
+        {
+            SessionMapping Table = Volatile.Read(ref _table);
+            if (Table == null || Table.Length < FileSize)
+                return;
+
+            try
+            {
+                for (int Slot = 0; Slot < SlotCount; Slot++)
+                {
+                    if (HasFenceIntentLocked(Slot))
+                        FinishFenceLocked(Slot);
+                }
+            }
+            catch (Exception Error)
+            {
+                Utils.LogError($"[GuestSession] Finishing a mailbox fence failed, so it stays for the next lock holder: {Error.Message}");
+            }
+        }
+
+        private static bool HasFenceIntentLocked(int Slot) => _table.ReadUInt32(FencesOffset + Slot * FenceSize + FenceValidOffset) != 0;
+
+        private static bool HasMailboxEpochLocked(int Slot)
+            => _table.ReadUInt64(FencesOffset + Slot * FenceSize + MailboxEpochOffset) == _table.ReadUInt64(ClaimEpochsOffset + Slot * 8);
 
         private static string LockName(string Session) => "BrovanSession_" + Session;
 
@@ -1076,7 +1203,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 System.IO.Directory.CreateDirectory(Directory);
 
                 // Beside the session's directory, which the last member deletes while it holds this lock.
-                Opened = CrossProcessLock.Open(LockName(SessionId), RootDirectory);
+                Opened = CrossProcessLock.Open(LockName(ScopedId), RootDirectory);
                 if (Opened == null || !TryMapTable())
                 {
                     _unavailable = true;
@@ -1178,7 +1305,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 foreach (string Candidate in System.IO.Directory.GetDirectories(Root))
                 {
                     string Session = Path.GetFileName(Candidate);
-                    if (!string.Equals(Session, SessionId, StringComparison.Ordinal))
+                    if (!string.Equals(Session, ScopedId, StringComparison.Ordinal))
                         PurgeIfAbandoned(Root, Session, Candidate);
                 }
 
@@ -1187,7 +1314,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 {
                     string Session = Path.GetFileNameWithoutExtension(LockFile).Substring(LockName(string.Empty).Length);
                     string Candidate = Path.Combine(Root, Session);
-                    if (!string.Equals(Session, SessionId, StringComparison.Ordinal) && !System.IO.Directory.Exists(Candidate))
+                    if (!string.Equals(Session, ScopedId, StringComparison.Ordinal) && !System.IO.Directory.Exists(Candidate))
                         PurgeIfAbandoned(Root, Session, Candidate);
                 }
             }
@@ -1386,8 +1513,9 @@ namespace Brovan.Core.Emulation.OS.Windows
 
                 DrainReleases();
                 TryCommitExitLocked(RetryMilliseconds);
+                TryRetireMailboxLocked(RetryMilliseconds);
                 Ending = _exitKnown || _terminating;
-                Retry |= _exitKnown && !_exitPublished;
+                Retry |= (_exitKnown && !_exitPublished) || _retirePending;
 
                 bool PublishCannotWake = SessionPump.RingFailed && !_cannotWakePublished;
                 if (!Everything && !CrashDue && !PublishCannotWake && View.Control == ControlNone)
@@ -1464,7 +1592,13 @@ namespace Brovan.Core.Emulation.OS.Windows
             for (int Index = 0; Index < SlotCount; Index++)
             {
                 int Offset = SlotOffset(Index);
-                if (_table.ReadUInt32(Offset + StateOffset) != SlotLive)
+                uint State = _table.ReadUInt32(Offset + StateOffset);
+
+                // An exited row keeps its exit code, so only its mailbox is fenced.
+                if (State == SlotExited && HasMailboxEpochLocked(Index) && !IsSlotHolderAlive(Offset))
+                    FenceLocked(IncarnationAt(Index), FenceDead);
+
+                if (State != SlotLive)
                     continue;
 
                 if (IsSlotHolderAlive(Offset))
@@ -1509,6 +1643,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         private static void MarkSlotDeadLocked(int Slot)
         {
+            FenceLocked(IncarnationAt(Slot), FenceDead);
             SettleCellsLocked(Slot);
             _table.WriteUInt32(SlotOffset(Slot) + StateOffset, SlotFree);
             SessionPump.ForgetSlot(Slot);
@@ -2049,7 +2184,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         private static string SectionDirectory => Path.Combine(GuestSession.Directory, SectionDirectoryName);
 
-        private static string MappingNamePrefix => $"Local\\brovan-{GuestSession.SessionId}-";
+        private static string MappingNamePrefix => $"Local\\brovan-{GuestSession.ScopedId}-";
 
         private static bool IsValidSize(ulong Size) => Size != 0 && Size <= (ulong)(long.MaxValue - HeaderBytes);
 

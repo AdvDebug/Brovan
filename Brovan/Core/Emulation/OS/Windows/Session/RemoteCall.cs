@@ -13,8 +13,13 @@ namespace Brovan.Core.Emulation.OS.Windows
         internal readonly byte[] Output;
 
         internal long Deadline;
-        internal uint Sequence;
+        internal ulong Sequence;
         internal bool Posted;
+
+        // Waits for an end while the target lives, and never gives the request up on the timer.
+        internal bool NoDeadline;
+
+        internal MailboxCertainty Certainty;
 
         protected RemoteCall(RemoteGuestProcess Target, SessionOperation Operation, ulong Address, ulong Argument, byte[] Input, int OutputBytes)
         {
@@ -91,7 +96,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             long Deadline = Environment.TickCount64 + GuestSessionMailbox.ResponseTimeoutMilliseconds;
             int Slot = Target.Incarnation.Slot;
             Backoff Wait = Backoff.Start(Slot);
-            uint Sequence;
+            ulong Sequence;
 
             while (true)
             {
@@ -115,7 +120,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                     Raced = true;
                 }
 
-                if (Late(Target, Deadline, Environment.TickCount64) is MailboxOutcome Reason)
+                if (Late(Target, Deadline, Environment.TickCount64, false) is MailboxOutcome Reason)
                     return Reason;
 
                 Wait.Pause(Seen, Raced, Deadline, FreeIn);
@@ -125,30 +130,34 @@ namespace Brovan.Core.Emulation.OS.Windows
             while (true)
             {
                 long Seen = SessionPump.Deliveries;
-                if (TryFinish(Target, Sequence, Deadline, Environment.TickCount64, Output, out MailboxOutcome Outcome, out Status, out OutputLength,
-                        out Result, out bool Answered))
+                if (TryFinish(Target, Sequence, Deadline, Environment.TickCount64, false, Output, out MailboxOutcome Outcome, out _, out Status,
+                        out OutputLength, out Result, out bool Answered))
                     return Outcome;
 
                 Wait.Pause(Seen, Answered, Deadline, int.MaxValue);
             }
         }
 
-        private static bool TryFinish(RemoteGuestProcess Target, uint Sequence, long Deadline, long Now, Span<byte> Output, out MailboxOutcome Outcome,
-            out NTSTATUS Status, out int OutputLength, out ulong Result, out bool Answered)
+        private static bool TryFinish(RemoteGuestProcess Target, ulong Sequence, long Deadline, long Now, bool NoDeadline, Span<byte> Output,
+            out MailboxOutcome Outcome, out MailboxCertainty Certainty, out NTSTATUS Status, out int OutputLength, out ulong Result, out bool Answered)
         {
-            if (GuestSessionMailbox.TryTakeAnswer(Target.Incarnation, Sequence, Output, out Outcome, out Status, out OutputLength, out Result,
+            if (GuestSessionMailbox.TryTakeAnswer(Target.Incarnation, Sequence, Output, out Outcome, out Certainty, out Status, out OutputLength, out Result,
                     out Answered))
                 return true;
 
-            if (Late(Target, Deadline, Now) is not MailboxOutcome Reason)
+            if (Late(Target, Deadline, Now, NoDeadline) is not MailboxOutcome Reason)
                 return false;
 
-            Outcome = GuestSessionMailbox.Abandon(Target.Incarnation, Sequence, Reason, Output, out Status, out OutputLength, out Result);
+            Outcome = GuestSessionMailbox.Abandon(Target.Incarnation, Sequence, Reason, Output, out Certainty, out Status, out OutputLength, out Result);
             return true;
         }
 
-        private static MailboxOutcome? Late(RemoteGuestProcess Target, long Deadline, long Now)
+        // A call without a deadline ends only by an answer or a fence on its lane.
+        private static MailboxOutcome? Late(RemoteGuestProcess Target, long Deadline, long Now, bool NoDeadline)
         {
+            if (NoDeadline)
+                return null;
+
             if (Target.HasExited)
                 return MailboxOutcome.TargetGone;
 
@@ -168,7 +177,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             for (int Index = 0; Index < Pending.Count; Index++)
             {
                 RemoteCall Call = Pending[Index];
-                if (Call.Target.Incarnation != Target.Incarnation || !Call.Posted)
+                if (Call.Target.Incarnation.Slot != Target.Incarnation.Slot || !Call.Posted)
                     continue;
 
                 if (Advance(Instance, Call, Index, Now))
@@ -198,16 +207,18 @@ namespace Brovan.Core.Emulation.OS.Windows
                 }
             }
 
-            return TryFinish(Call.Target, Call.Sequence, Call.Deadline, Now, Call.Output, out MailboxOutcome Outcome, out NTSTATUS Status,
-                    out int OutputLength, out ulong Result, out _)
-                && End(Instance, Call, Outcome, Status, Result, OutputLength);
+            if (!TryFinish(Call.Target, Call.Sequence, Call.Deadline, Now, Call.NoDeadline, Call.Output, out MailboxOutcome Outcome,
+                    out Call.Certainty, out NTSTATUS Status, out int OutputLength, out ulong Result, out _))
+                return false;
+
+            return End(Instance, Call, Outcome, Status, Result, OutputLength);
         }
 
         private static bool HasEarlierCall(RemoteGuestProcess Target, int Index)
         {
             for (int Earlier = 0; Earlier < Index; Earlier++)
             {
-                if (Pending[Earlier].Target.Incarnation == Target.Incarnation)
+                if (Pending[Earlier].Target.Incarnation.Slot == Target.Incarnation.Slot)
                     return true;
             }
 
@@ -215,10 +226,14 @@ namespace Brovan.Core.Emulation.OS.Windows
         }
 
         private static bool EndIfLate(BinaryEmulator Instance, RemoteCall Call, long Now)
-            => Late(Call.Target, Call.Deadline, Now) is MailboxOutcome Reason && End(Instance, Call, Reason);
+            => Late(Call.Target, Call.Deadline, Now, Call.NoDeadline) is MailboxOutcome Reason && End(Instance, Call, Reason);
 
+        // Every caller ends a call that was never posted.
         private static bool End(BinaryEmulator Instance, RemoteCall Call, MailboxOutcome Outcome)
-            => End(Instance, Call, Outcome, NTSTATUS.STATUS_SUCCESS, 0, 0);
+        {
+            Call.Certainty = MailboxCertainty.NotRun;
+            return End(Instance, Call, Outcome, NTSTATUS.STATUS_SUCCESS, 0, 0);
+        }
 
         private static bool End(BinaryEmulator Instance, RemoteCall Call, MailboxOutcome Outcome, NTSTATUS Status, ulong Result, int OutputLength)
         {
@@ -252,8 +267,8 @@ namespace Brovan.Core.Emulation.OS.Windows
                     continue;
                 }
 
-                MailboxOutcome Outcome = GuestSessionMailbox.Abandon(Call.Target.Incarnation, Call.Sequence, MailboxOutcome.Unavailable, Call.Output, out NTSTATUS Status,
-                    out int OutputLength, out ulong Result);
+                MailboxOutcome Outcome = GuestSessionMailbox.Abandon(Call.Target.Incarnation, Call.Sequence, MailboxOutcome.Unavailable, Call.Output,
+                    out Call.Certainty, out NTSTATUS Status, out int OutputLength, out ulong Result);
                 End(Instance, Call, Outcome, Status, Result, OutputLength);
             }
         }

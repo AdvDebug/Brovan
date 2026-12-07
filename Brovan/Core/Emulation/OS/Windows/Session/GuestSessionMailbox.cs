@@ -1,4 +1,3 @@
-using System.Diagnostics;
 using Brovan.Core.Helpers;
 
 namespace Brovan.Core.Emulation.OS.Windows
@@ -32,7 +31,7 @@ namespace Brovan.Core.Emulation.OS.Windows
     /// </summary>
     internal static class GuestSessionMailbox
     {
-        internal const int MaxPayloadBytes = LaneSize - LaneHeaderSize;
+        internal const int MaxPayloadBytes = LaneSize - MailboxLane.HeaderSize;
 
         private const string FileName = "mailboxes.bin";
 
@@ -42,31 +41,25 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         private const int TargetSize = LaneCount * LaneSize;
 
-        private const int RequestSequenceOffset = 0x00;
-        private const int AnswerSequenceOffset = 0x04;
-        private const int ReleasedSequenceOffset = 0x08;
-        private const int OperationOffset = 0x0C;
-        private const int AddressOffset = 0x10;
-        private const int ArgumentOffset = 0x18;
-        private const int LengthOffset = 0x20;
-        private const int StatusOffset = 0x24;
-        private const int ResultOffset = 0x28;
-        private const int AnswerLengthOffset = 0x30;
-        private const int AnswerTickOffset = 0x38;
-        private const int LaneHeaderSize = 0x40;
-
         internal const int ResponseTimeoutMilliseconds = 5000;
-        private const int SettleLockAttempts = 5;
 
         private static SessionMapping? _mapping;
+        private static SessionMapping? _detached;
+        private static int _leases;
         private static bool _unavailable;
+        private static volatile bool _admissionStopped;
 
-        // Lifetime guards the mapping against unmap during reads without the session lock.
+        // Guards the mapping and its leases. A lease keeps a detached mapping until its last access ends.
         private static readonly object Lifetime = new();
 
-        private static readonly uint[] _handledSequences = new uint[LaneCount];
         private static int _nextLane;
-        private static int _activeLane = -1;
+        private static int _activeSender = -1;
+        private static int _activeLane;
+        private static ulong _activeToken;
+        private static SessionMapping? _activeMapping;
+
+        // Requests between receive and their end. Retirement waits for none.
+        private static int _inService;
 
         internal enum Claim
         {
@@ -78,155 +71,135 @@ namespace Brovan.Core.Emulation.OS.Windows
         }
 
         internal static Claim TryPost(in MemberIncarnation Target, SessionOperation Operation, ulong Address, ulong Argument, ReadOnlySpan<byte> Input,
-            int OutputLength, out uint Sequence)
+            int OutputLength, out ulong Token)
         {
-            Sequence = 0;
+            Token = 0;
             if (Input.Length > MaxPayloadBytes || OutputLength > MaxPayloadBytes)
                 return Claim.TooLarge;
+            if (_admissionStopped)
+                return Claim.Unavailable;
 
-            return TryClaim(Target, LaneOffset(TargetOffset(Target.Slot), GuestSession.OwnSlot), Operation, Address, Argument, Input, OutputLength,
-                out Sequence);
+            using SessionLock Lock = GuestSession.TryAcquire();
+            if (!Lock.Held)
+                return Claim.Busy;
+            if (!TryOpen())
+                return Claim.Unavailable;
+
+            SessionMapping? Mapping = Lease();
+            if (Mapping == null)
+                return Claim.Unavailable;
+
+            try
+            {
+                if (!GuestSession.HasIncarnationLocked(Target, true))
+                    return Claim.TargetGone;
+                if (!GuestSession.HasMailboxLocked(Target))
+                    return Claim.Unavailable;
+
+                int Sender = GuestSession.OwnSlot;
+                int Lane = LaneOffset(TargetOffset(Target.Slot), Sender);
+                if (Sender < 0)
+                    MailboxLane.ReclaimStale(Mapping, Lane, ResponseTimeoutMilliseconds);
+
+                int Length = Operation == SessionOperation.ReadMemory ? OutputLength : Input.Length;
+                if (!MailboxLane.TryPost(Mapping, Lane, GuestSession.OwnIncarnation, Target, Operation, Address, Argument, Input, Length,
+                        PayloadSpan(Mapping, Lane), out Token))
+                    return Claim.Busy;
+            }
+            finally
+            {
+                Release();
+            }
+
+            SessionPump.Ring(Target.Slot);
+            return Claim.Claimed;
         }
 
-        // Answered with a false return means the session lock was busy.
-        internal static bool TryTakeAnswer(in MemberIncarnation Target, uint Sequence, Span<byte> Output, out MailboxOutcome Outcome, out NTSTATUS Status,
-            out int OutputLength, out ulong Result, out bool Answered)
+        // Answered with a false return means the request has not ended yet.
+        internal static bool TryTakeAnswer(in MemberIncarnation Target, ulong Token, Span<byte> Output, out MailboxOutcome Outcome,
+            out MailboxCertainty Certainty, out NTSTATUS Status, out int OutputLength, out ulong Result, out bool Answered)
         {
-            Outcome = MailboxOutcome.TimedOut;
+            Outcome = MailboxOutcome.Unavailable;
+            Certainty = MailboxCertainty.MayHaveRun;
             Status = NTSTATUS.STATUS_SUCCESS;
             OutputLength = 0;
             Result = 0;
             Answered = false;
 
-            int Lane = LaneOffset(TargetOffset(Target.Slot), GuestSession.OwnSlot);
-            lock (Lifetime)
-            {
-                SessionMapping? Mapping = _mapping;
-                if (Mapping == null)
-                {
-                    Outcome = MailboxOutcome.Unavailable;
-                    return true;
-                }
+            SessionMapping? Mapping = Lease();
+            if (Mapping == null)
+                return true;
 
-                Answered = Mapping.ReadUInt32(Lane + AnswerSequenceOffset) == Sequence;
+            try
+            {
+                int Lane = LaneOffset(TargetOffset(Target.Slot), GuestSession.OwnSlot);
+                MailboxLane.Take Ended = MailboxLane.TryTake(Mapping, Lane, Token, PayloadSpan(Mapping, Lane), Output, out Status, out OutputLength,
+                    out Result);
+                if (Ended == MailboxLane.Take.Pending)
+                    return false;
+
+                Answered = true;
+                Settle(Ended, MailboxOutcome.TargetGone, out Outcome, out Certainty);
+            }
+            finally
+            {
+                Release();
             }
 
-            return Answered && TrySettle(Target, Lane, Sequence, MailboxOutcome.TimedOut, false, Output, out Outcome, out Status, out OutputLength,
-                out Result);
+            SessionPump.PulseDeliveries();
+            return true;
         }
 
-        // The sender checks the lane without the session lock before trying to post.
+        // The sender checks the lane before trying to post. A lane its previous request still holds is never free.
         internal static int LaneFreeIn(in MemberIncarnation Target, int InputLength, int OutputLength)
         {
             if (InputLength > MaxPayloadBytes || OutputLength > MaxPayloadBytes)
                 return 0;
 
-            int Lane = LaneOffset(TargetOffset(Target.Slot), GuestSession.OwnSlot);
-            lock (Lifetime)
+            SessionMapping? Mapping = Lease();
+            if (Mapping == null)
+                return 0;
+
+            try
             {
-                SessionMapping? Mapping = _mapping;
-                return Mapping == null ? 0 : FreeIn(Mapping, Lane, Mapping.ReadUInt32(Lane + RequestSequenceOffset));
+                int Lane = LaneOffset(TargetOffset(Target.Slot), GuestSession.OwnSlot);
+                MailboxLane.State Current = MailboxLane.StateOf(MailboxLane.Claim(Mapping, Lane));
+                return Current == MailboxLane.State.Free || GuestSession.OwnSlot < 0 ? 0 : int.MaxValue;
+            }
+            finally
+            {
+                Release();
             }
         }
 
-        // An answer that already arrived is still taken. Otherwise the target undoes what it made for the request.
-        internal static MailboxOutcome Abandon(in MemberIncarnation Target, uint Sequence, MailboxOutcome Reason, Span<byte> Output, out NTSTATUS Status,
-            out int OutputLength, out ulong Result)
+        // An end that already arrived is still taken. Otherwise the target undoes what it made for the request.
+        internal static MailboxOutcome Abandon(in MemberIncarnation Target, ulong Token, MailboxOutcome Reason, Span<byte> Output, out MailboxCertainty Certainty,
+            out NTSTATUS Status, out int OutputLength, out ulong Result)
         {
-            TrySettle(Target, LaneOffset(TargetOffset(Target.Slot), GuestSession.OwnSlot), Sequence, Reason, true, Output, out MailboxOutcome Outcome,
-                out Status, out OutputLength, out Result);
-            return Outcome;
-        }
-
-        // Only under the lock, because a slot that passed on has its lanes reset, and only the lock shows who holds it.
-        private static bool TrySettle(in MemberIncarnation Target, int Lane, uint Sequence, MailboxOutcome Abandoned, bool Final, Span<byte> Output,
-            out MailboxOutcome Outcome, out NTSTATUS Status, out int OutputLength, out ulong Result)
-        {
-            Outcome = Abandoned;
+            Certainty = MailboxCertainty.MayHaveRun;
             Status = NTSTATUS.STATUS_SUCCESS;
             OutputLength = 0;
             Result = 0;
 
-            using SessionLock Lock = Final ? AcquireToSettle() : GuestSession.Acquire();
-            if (!Lock.Held)
-                return Final;
-
-            SessionMapping? Mapping = _mapping;
+            SessionMapping? Mapping = Lease();
             if (Mapping == null)
-                return true;
+                return Reason;
 
-            if (!GuestSession.HasIncarnationLocked(Target, false))
+            MailboxOutcome Outcome;
+            try
             {
-                Outcome = MailboxOutcome.TargetGone;
-                return true;
+                int Lane = LaneOffset(TargetOffset(Target.Slot), GuestSession.OwnSlot);
+                MailboxLane.Take Ended = MailboxLane.Abandon(Mapping, Lane, Token, PayloadSpan(Mapping, Lane), Output, out Status, out OutputLength,
+                    out Result);
+                Settle(Ended, Reason, out Outcome, out Certainty);
+            }
+            finally
+            {
+                Release();
             }
 
-            // Another sender took over the shared lane after this request sat unanswered for a full timeout.
-            if (Mapping.ReadUInt32(Lane + RequestSequenceOffset) != Sequence)
-                return true;
-
-            bool Answered = Mapping.ReadUInt32(Lane + AnswerSequenceOffset) == Sequence;
-            if (!Answered)
-            {
-                Mapping.WriteUInt32(Lane + ReleasedSequenceOffset, Sequence);
-                SessionPump.PulseDeliveries();
-                return true;
-            }
-
-            Result = Mapping.ReadUInt64(Lane + ResultOffset);
-            OutputLength = (int)Math.Min(Mapping.ReadUInt32(Lane + AnswerLengthOffset), (uint)Output.Length);
-            if (OutputLength > 0)
-                PayloadSpan(Mapping, Lane).Slice(0, OutputLength).CopyTo(Output);
-
-            Status = (NTSTATUS)Mapping.ReadUInt32(Lane + StatusOffset);
-            Mapping.WriteUInt32(Lane + ReleasedSequenceOffset, Sequence);
             SessionPump.PulseDeliveries();
-            Outcome = MailboxOutcome.Answered;
-            return true;
-        }
-
-        private static Claim TryClaim(in MemberIncarnation Target, int Lane, SessionOperation Operation, ulong Address, ulong Argument,
-            ReadOnlySpan<byte> Input, int OutputLength, out uint Sequence)
-        {
-            Sequence = 0;
-            using SessionLock Lock = GuestSession.Acquire();
-            if (!Lock.Held || !TryOpen())
-                return Claim.Unavailable;
-
-            if (!GuestSession.HasIncarnationLocked(Target, true))
-                return Claim.TargetGone;
-
-            SessionMapping Mapping = _mapping!;
-            uint Last = Mapping.ReadUInt32(Lane + RequestSequenceOffset);
-            if (!IsLaneFree(Mapping, Lane, Last))
-                return Claim.Busy;
-
-            Mapping.WriteUInt32(Lane + OperationOffset, (uint)Operation);
-            Mapping.WriteUInt64(Lane + AddressOffset, Address);
-            Mapping.WriteUInt64(Lane + ArgumentOffset, Argument);
-            Mapping.WriteUInt32(Lane + LengthOffset, (uint)(Operation == SessionOperation.ReadMemory ? OutputLength : Input.Length));
-
-            if (Input.Length > 0)
-                Input.CopyTo(PayloadSpan(Mapping, Lane));
-
-            Sequence = Last + 1;
-            Mapping.WriteUInt32(Lane + RequestSequenceOffset, Sequence);
-            SessionPump.Ring(Target.Slot);
-            return Claim.Claimed;
-        }
-
-        private static bool IsLaneFree(SessionMapping Mapping, int Lane, uint Last) => FreeIn(Mapping, Lane, Last) == 0;
-
-        // An answer nobody read for a whole timeout belongs to a sender that is gone.
-        private static int FreeIn(SessionMapping Mapping, int Lane, uint Last)
-        {
-            if (Mapping.ReadUInt32(Lane + AnswerSequenceOffset) != Last)
-                return int.MaxValue;
-            if (Mapping.ReadUInt32(Lane + ReleasedSequenceOffset) == Last)
-                return 0;
-
-            long Left = ResponseTimeoutMilliseconds - (Environment.TickCount64 - (long)Mapping.ReadUInt64(Lane + AnswerTickOffset));
-            return Left <= 0 ? 0 : (int)Math.Min(Left, int.MaxValue);
+            return Outcome;
         }
 
         /// <summary>
@@ -242,127 +215,118 @@ namespace Brovan.Core.Emulation.OS.Windows
             Length = 0;
             Payload = Span<byte>.Empty;
 
-            int Slot = GuestSession.OwnSlot;
-            if (Slot < 0 || _mapping == null)
+            MemberIncarnation Own = GuestSession.OwnIncarnation;
+            if (Own.Slot < 0 || _activeSender >= 0)
                 return false;
 
-            using SessionLock Lock = GuestSession.Acquire();
-            SessionMapping? Mapping = _mapping;
-            if (!Lock.Held || Mapping == null)
+            // Pairs with StopAdmission: either this sees the stop or retirement sees this request.
+            Interlocked.Increment(ref _inService);
+            SessionMapping? Mapping = _admissionStopped ? null : Lease();
+            if (Mapping == null)
             {
-                SessionPump.Rescan();
+                Interlocked.Decrement(ref _inService);
                 return false;
             }
 
-            int Target = TargetOffset(Slot);
+            int Target = TargetOffset(Own.Slot);
             for (int i = 0; i < LaneCount; i++)
             {
                 int Index = (_nextLane + i) % LaneCount;
                 int Lane = LaneOffset(Target, Index);
-                uint Sequence = Mapping.ReadUInt32(Lane + RequestSequenceOffset);
-                if (Sequence == _handledSequences[Index])
+                if (!MailboxLane.TryBegin(Mapping, Lane, Own, out ulong Token, out Operation, out Address, out Argument, out Length))
                     continue;
 
-                _handledSequences[Index] = Sequence;
-                if (Mapping.ReadUInt32(Lane + ReleasedSequenceOffset) == Sequence)
-                {
-                    WriteAnswer(Mapping, Lane, Sequence, 0, 0, 0);
-                    if (Index < GuestSession.SlotCount)
-                        SessionPump.Ring(Index);
-                    continue;
-                }
-
-                Operation = (SessionOperation)Mapping.ReadUInt32(Lane + OperationOffset);
-                Address = Mapping.ReadUInt64(Lane + AddressOffset);
-                Argument = Mapping.ReadUInt64(Lane + ArgumentOffset);
-                Length = (int)Math.Min(Mapping.ReadUInt32(Lane + LengthOffset), (uint)MaxPayloadBytes);
+                Length = Math.Min(Length, MaxPayloadBytes);
                 Payload = PayloadSpan(Mapping, Lane);
-
-                _activeLane = Index;
+                _activeSender = Index;
+                _activeLane = Lane;
+                _activeToken = Token;
+                _activeMapping = Mapping;
                 _nextLane = (Index + 1) % LaneCount;
                 return true;
             }
 
+            Release();
+            Interlocked.Decrement(ref _inService);
             return false;
         }
 
-        // False when the sender gave the request up, so the caller undoes what it made.
+        // False when the sender gave the request up. The caller then undoes what it made and calls EndAbandoned.
         internal static bool Complete(NTSTATUS Status, ulong Result, int Length)
         {
-            int Slot = GuestSession.OwnSlot;
-            if (Slot < 0 || _mapping == null || _activeLane < 0)
+            SessionMapping? Mapping = _activeMapping;
+            int Sender = _activeSender;
+            if (Mapping == null || Sender < 0)
                 return false;
 
-            using SessionLock Lock = AcquireToSettle();
-            SessionMapping? Mapping = _mapping;
-            if (!Lock.Held || Mapping == null)
+            if (!MailboxLane.Complete(Mapping, _activeLane, _activeToken, Status, Result, Math.Min(Length, MaxPayloadBytes)))
                 return false;
 
-            int Sender = _activeLane;
-            int Lane = LaneOffset(TargetOffset(Slot), Sender);
-            uint Sequence = _handledSequences[Sender];
-            _activeLane = -1;
-
-            if (Mapping.ReadUInt32(Lane + RequestSequenceOffset) != Sequence)
-                return false;
-
-            WriteAnswer(Mapping, Lane, Sequence, Status, Result, Length);
-            bool Taken = Mapping.ReadUInt32(Lane + ReleasedSequenceOffset) != Sequence;
-
+            EndActive();
             if (Sender < GuestSession.SlotCount)
                 SessionPump.Ring(Sender);
 
-            return Taken;
+            return true;
         }
 
-        // Without the lock the two sides of a request can disagree about its outcome.
-        private static SessionLock AcquireToSettle()
+        internal static void EndAbandoned()
         {
-            for (int Attempt = 0; Attempt < SettleLockAttempts; Attempt++)
-            {
-                SessionLock Lock = GuestSession.Acquire();
-                if (Lock.Held)
-                    return Lock;
-            }
-
-            Utils.LogError("[GuestSessionMailbox] The session lock stayed taken, so a request ends without a recorded outcome.");
-            return default;
-        }
-
-        private static void WriteAnswer(SessionMapping Mapping, int Lane, uint Sequence, NTSTATUS Status, ulong Result, int Length)
-        {
-            Mapping.WriteUInt32(Lane + AnswerLengthOffset, (uint)Math.Min(Length, MaxPayloadBytes));
-            Mapping.WriteUInt64(Lane + ResultOffset, Result);
-            Mapping.WriteUInt32(Lane + StatusOffset, (uint)Status);
-            Mapping.WriteUInt64(Lane + AnswerTickOffset, (ulong)Environment.TickCount64);
-            Mapping.WriteUInt32(Lane + AnswerSequenceOffset, Sequence);
-        }
-
-        /// <summary>
-        /// A reused slot keeps its previous owner's sequence numbers and unread answers. The caller holds the session lock.
-        /// </summary>
-        internal static unsafe void Reset(int Slot)
-        {
-            if (!TryOpen())
+            SessionMapping? Mapping = _activeMapping;
+            if (Mapping == null || _activeSender < 0)
                 return;
 
-            SessionMapping Mapping = _mapping!;
-            int Target = TargetOffset(Slot);
-            for (int Index = 0; Index < LaneCount; Index++)
-                new Span<byte>(Mapping.Base + LaneOffset(Target, Index), LaneHeaderSize).Clear();
+            MailboxLane.EndAbandoned(Mapping, _activeLane, _activeToken);
+            EndActive();
+        }
 
-            for (int Other = 0; Other < GuestSession.SlotCount; Other++)
+        private static void EndActive()
+        {
+            _activeSender = -1;
+            _activeMapping = null;
+            Release();
+            Interlocked.Decrement(ref _inService);
+        }
+
+        // Under the session lock. False when the lanes could not be reached, so the fence stays to be finished.
+        internal static bool ApplyFence(in MemberIncarnation Member, bool Dead)
+        {
+            if (!TryOpen())
+                return false;
+
+            SessionMapping? Mapping = Lease();
+            if (Mapping == null)
+                return false;
+
+            bool Moved = false;
+            try
             {
-                if (Other == Slot)
-                    continue;
+                int Target = TargetOffset(Member.Slot);
+                for (int Sender = 0; Sender < LaneCount; Sender++)
+                    Moved |= MailboxLane.FenceTarget(Mapping, LaneOffset(Target, Sender), Member, Dead);
 
-                int Lane = LaneOffset(TargetOffset(Other), Slot);
-                Mapping.WriteUInt32(Lane + ReleasedSequenceOffset, Mapping.ReadUInt32(Lane + RequestSequenceOffset));
+                for (int Other = 0; Other < GuestSession.SlotCount; Other++)
+                    Moved |= MailboxLane.FenceSender(Mapping, LaneOffset(TargetOffset(Other), Member.Slot), Member);
+            }
+            finally
+            {
+                Release();
             }
 
-            Array.Clear(_handledSequences);
-            _nextLane = 0;
-            _activeLane = -1;
+            if (Moved)
+                SessionPump.RingAll();
+
+            return true;
+        }
+
+        // The caller holds the session lock. A member can receive only once its mailbox is mapped.
+        internal static bool TryOpenForMember() => TryOpen();
+
+        // Stops receiving and posting. True when no request is in service, so the mailbox can retire.
+        internal static bool StopAdmission()
+        {
+            _admissionStopped = true;
+            Interlocked.MemoryBarrier();
+            return Volatile.Read(ref _inService) == 0;
         }
 
         internal static void Close()
@@ -371,37 +335,94 @@ namespace Brovan.Core.Emulation.OS.Windows
             {
                 SessionMapping? Mapping = _mapping;
                 _mapping = null;
-                Mapping?.Dispose();
+                if (Mapping == null)
+                    return;
+
+                if (_leases == 0)
+                    Mapping.Dispose();
+                else
+                    _detached = Mapping;
+            }
+        }
+
+        private static void Settle(MailboxLane.Take Ended, MailboxOutcome Reason, out MailboxOutcome Outcome, out MailboxCertainty Certainty)
+        {
+            switch (Ended)
+            {
+                case MailboxLane.Take.Ran:
+                    Outcome = MailboxOutcome.Answered;
+                    Certainty = MailboxCertainty.Ran;
+                    return;
+                case MailboxLane.Take.NotRun:
+                    Outcome = Reason;
+                    Certainty = MailboxCertainty.NotRun;
+                    return;
+                case MailboxLane.Take.Reclaimed:
+                    Outcome = MailboxOutcome.TimedOut;
+                    Certainty = MailboxCertainty.MayHaveRun;
+                    return;
+                default:
+                    Outcome = Reason;
+                    Certainty = MailboxCertainty.MayHaveRun;
+                    return;
+            }
+        }
+
+        private static SessionMapping? Lease()
+        {
+            lock (Lifetime)
+            {
+                if (_mapping == null)
+                    return null;
+
+                _leases++;
+                return _mapping;
+            }
+        }
+
+        private static void Release()
+        {
+            lock (Lifetime)
+            {
+                if (--_leases == 0 && _detached != null)
+                {
+                    _detached.Dispose();
+                    _detached = null;
+                }
             }
         }
 
         private static bool TryOpen()
         {
-            if (_mapping != null)
-                return true;
-
-            if (_unavailable)
-                return false;
-
-            try
+            lock (Lifetime)
             {
-                System.IO.Directory.CreateDirectory(GuestSession.Directory);
-            }
-            catch (Exception Error) when (Error is IOException || Error is UnauthorizedAccessException)
-            {
-                Utils.LogError($"[GuestSessionMailbox] Unavailable: {Error.Message}");
-                _unavailable = true;
-                return false;
-            }
+                if (_mapping != null)
+                    return true;
 
-            _mapping = SessionMapping.OpenFile(Path.Combine(GuestSession.Directory, FileName), FileMode.OpenOrCreate, (long)GuestSession.SlotCount * TargetSize);
-            if (_mapping == null)
-                _unavailable = true;
+                if (_unavailable || _detached != null)
+                    return false;
 
-            return _mapping != null;
+                try
+                {
+                    System.IO.Directory.CreateDirectory(GuestSession.Directory);
+                }
+                catch (Exception Error) when (Error is IOException || Error is UnauthorizedAccessException)
+                {
+                    Utils.LogError($"[GuestSessionMailbox] Unavailable: {Error.Message}");
+                    _unavailable = true;
+                    return false;
+                }
+
+                _mapping = SessionMapping.OpenFile(Path.Combine(GuestSession.Directory, FileName), FileMode.OpenOrCreate,
+                    (long)GuestSession.SlotCount * TargetSize);
+                if (_mapping == null)
+                    _unavailable = true;
+
+                return _mapping != null;
+            }
         }
 
-        private static unsafe Span<byte> PayloadSpan(SessionMapping Mapping, int Lane) => new(Mapping.Base + Lane + LaneHeaderSize, MaxPayloadBytes);
+        private static unsafe Span<byte> PayloadSpan(SessionMapping Mapping, int Lane) => new(Mapping.Base + Lane + MailboxLane.HeaderSize, MaxPayloadBytes);
 
         private static int TargetOffset(int Slot) => Slot * TargetSize;
 

@@ -30,16 +30,21 @@ namespace Brovan.Core.Emulation.OS.Windows
                     Status = NTSTATUS.STATUS_UNSUCCESSFUL;
                 }
 
-                if (GuestSessionMailbox.Complete(Status, Result, OutputLength) || Made.Kind == MadeKind.None)
+                if (GuestSessionMailbox.Complete(Status, Result, OutputLength))
                     continue;
 
                 try
                 {
-                    Undo(Instance, Made);
+                    if (Made.Kind != MadeKind.None)
+                        Undo(Instance, Made);
                 }
                 catch (Exception Ex)
                 {
                     Utils.LogError($"[RemoteProcessRequests] Undoing {Operation} failed: {Ex.Message}");
+                }
+                finally
+                {
+                    GuestSessionMailbox.EndAbandoned();
                 }
             }
         }

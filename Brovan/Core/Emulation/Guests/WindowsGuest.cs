@@ -361,6 +361,7 @@ namespace Brovan.Core.Emulation.Guests
 
             RpcssSessionTable.End();
             EndHostJobs(Instance);
+            GuestSession.RetireMailbox();
         }
 
         // Admission ends, every answer still owed is abandoned and every served context runs down while its cleanup
