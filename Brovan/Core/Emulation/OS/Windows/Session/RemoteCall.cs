@@ -89,38 +89,55 @@ namespace Brovan.Core.Emulation.OS.Windows
             Result = 0;
 
             long Deadline = Environment.TickCount64 + GuestSessionMailbox.ResponseTimeoutMilliseconds;
-            Backoff Wait = Backoff.Start();
+            int Slot = Target.Incarnation.Slot;
+            Backoff Wait = Backoff.Start(Slot);
             uint Sequence;
 
             while (true)
             {
+                long Seen = SessionPump.Deliveries;
+
                 // A parked call to the same target holds the lane, so its answer is taken first.
                 if (Instance != null)
                     ServiceTarget(Instance, Target);
 
-                GuestSessionMailbox.Claim Claimed = GuestSessionMailbox.TryPost(Target.Incarnation, Operation, Address, Argument, Input, Output.Length, out Sequence);
-                if (Claimed == GuestSessionMailbox.Claim.Claimed)
-                    break;
-                if (Claimed != GuestSessionMailbox.Claim.Busy)
-                    return Refusal(Claimed);
+                // Try the claim at the deadline to distinguish a departed target from a timeout.
+                int FreeIn = GuestSessionMailbox.LaneFreeIn(Target.Incarnation, Input.Length, Output.Length);
+                bool Raced = false;
+                if (FreeIn == 0 || Environment.TickCount64 >= Deadline)
+                {
+                    GuestSessionMailbox.Claim Claimed = GuestSessionMailbox.TryPost(Target.Incarnation, Operation, Address, Argument, Input, Output.Length,
+                        out Sequence);
+                    if (Claimed == GuestSessionMailbox.Claim.Claimed)
+                        break;
+                    if (Claimed != GuestSessionMailbox.Claim.Busy)
+                        return Refusal(Claimed);
+                    Raced = true;
+                }
+
                 if (Late(Target, Deadline, Environment.TickCount64) is MailboxOutcome Reason)
                     return Reason;
 
-                Wait.Pause();
+                Wait.Pause(Seen, Raced, Deadline, FreeIn);
             }
 
-            Wait = Backoff.Start();
-            MailboxOutcome Outcome;
-            while (!TryFinish(Target, Sequence, Deadline, Environment.TickCount64, Output, out Outcome, out Status, out OutputLength, out Result))
-                Wait.Pause();
+            Wait = Backoff.Start(Slot);
+            while (true)
+            {
+                long Seen = SessionPump.Deliveries;
+                if (TryFinish(Target, Sequence, Deadline, Environment.TickCount64, Output, out MailboxOutcome Outcome, out Status, out OutputLength,
+                        out Result, out bool Answered))
+                    return Outcome;
 
-            return Outcome;
+                Wait.Pause(Seen, Answered, Deadline, int.MaxValue);
+            }
         }
 
         private static bool TryFinish(RemoteGuestProcess Target, uint Sequence, long Deadline, long Now, Span<byte> Output, out MailboxOutcome Outcome,
-            out NTSTATUS Status, out int OutputLength, out ulong Result)
+            out NTSTATUS Status, out int OutputLength, out ulong Result, out bool Answered)
         {
-            if (GuestSessionMailbox.TryTakeAnswer(Target.Incarnation, Sequence, Output, out Outcome, out Status, out OutputLength, out Result))
+            if (GuestSessionMailbox.TryTakeAnswer(Target.Incarnation, Sequence, Output, out Outcome, out Status, out OutputLength, out Result,
+                    out Answered))
                 return true;
 
             if (Late(Target, Deadline, Now) is not MailboxOutcome Reason)
@@ -182,7 +199,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             }
 
             return TryFinish(Call.Target, Call.Sequence, Call.Deadline, Now, Call.Output, out MailboxOutcome Outcome, out NTSTATUS Status,
-                    out int OutputLength, out ulong Result)
+                    out int OutputLength, out ulong Result, out _)
                 && End(Instance, Call, Outcome, Status, Result, OutputLength);
         }
 
@@ -245,10 +262,11 @@ namespace Brovan.Core.Emulation.OS.Windows
         {
             private long _spinEnd;
             private SpinWait _spinner;
+            private int _slot;
 
-            public static Backoff Start() => new() { _spinEnd = Stopwatch.GetTimestamp() + SpinTicks };
+            public static Backoff Start(int Slot) => new() { _spinEnd = Stopwatch.GetTimestamp() + SpinTicks, _slot = Slot };
 
-            public void Pause()
+            public void Pause(long Seen, bool Contended, long Deadline, int CapMilliseconds)
             {
                 if (_spinEnd != 0 && Stopwatch.GetTimestamp() < _spinEnd)
                 {
@@ -257,7 +275,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 }
 
                 _spinEnd = 0;
-                Thread.Sleep(PollMilliseconds);
+                SessionPump.WaitForDelivery(Seen, _slot, Contended, Deadline, CapMilliseconds, PollMilliseconds, CancellationToken.None);
             }
         }
     }

@@ -61,6 +61,9 @@ namespace Brovan.Core.Emulation.OS.Windows
         private static SessionMapping? _mapping;
         private static bool _unavailable;
 
+        // Lifetime guards the mapping against unmap during reads without the session lock.
+        private static readonly object Lifetime = new();
+
         private static readonly uint[] _handledSequences = new uint[LaneCount];
         private static int _nextLane;
         private static int _activeLane = -1;
@@ -85,25 +88,45 @@ namespace Brovan.Core.Emulation.OS.Windows
                 out Sequence);
         }
 
-        // True once the request ended, also when another sender took over the shared lane.
+        // Answered with a false return means the session lock was busy.
         internal static bool TryTakeAnswer(in MemberIncarnation Target, uint Sequence, Span<byte> Output, out MailboxOutcome Outcome, out NTSTATUS Status,
-            out int OutputLength, out ulong Result)
+            out int OutputLength, out ulong Result, out bool Answered)
         {
             Outcome = MailboxOutcome.TimedOut;
             Status = NTSTATUS.STATUS_SUCCESS;
             OutputLength = 0;
             Result = 0;
-
-            SessionMapping? Mapping = _mapping;
-            if (Mapping == null)
-            {
-                Outcome = MailboxOutcome.Unavailable;
-                return true;
-            }
+            Answered = false;
 
             int Lane = LaneOffset(TargetOffset(Target.Slot), GuestSession.OwnSlot);
-            return Mapping.ReadUInt32(Lane + AnswerSequenceOffset) == Sequence &&
-                TrySettle(Target, Lane, Sequence, MailboxOutcome.TimedOut, false, Output, out Outcome, out Status, out OutputLength, out Result);
+            lock (Lifetime)
+            {
+                SessionMapping? Mapping = _mapping;
+                if (Mapping == null)
+                {
+                    Outcome = MailboxOutcome.Unavailable;
+                    return true;
+                }
+
+                Answered = Mapping.ReadUInt32(Lane + AnswerSequenceOffset) == Sequence;
+            }
+
+            return Answered && TrySettle(Target, Lane, Sequence, MailboxOutcome.TimedOut, false, Output, out Outcome, out Status, out OutputLength,
+                out Result);
+        }
+
+        // The sender checks the lane without the session lock before trying to post.
+        internal static int LaneFreeIn(in MemberIncarnation Target, int InputLength, int OutputLength)
+        {
+            if (InputLength > MaxPayloadBytes || OutputLength > MaxPayloadBytes)
+                return 0;
+
+            int Lane = LaneOffset(TargetOffset(Target.Slot), GuestSession.OwnSlot);
+            lock (Lifetime)
+            {
+                SessionMapping? Mapping = _mapping;
+                return Mapping == null ? 0 : FreeIn(Mapping, Lane, Mapping.ReadUInt32(Lane + RequestSequenceOffset));
+            }
         }
 
         // An answer that already arrived is still taken. Otherwise the target undoes what it made for the request.
@@ -146,6 +169,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (!Answered)
             {
                 Mapping.WriteUInt32(Lane + ReleasedSequenceOffset, Sequence);
+                SessionPump.PulseDeliveries();
                 return true;
             }
 
@@ -156,6 +180,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             Status = (NTSTATUS)Mapping.ReadUInt32(Lane + StatusOffset);
             Mapping.WriteUInt32(Lane + ReleasedSequenceOffset, Sequence);
+            SessionPump.PulseDeliveries();
             Outcome = MailboxOutcome.Answered;
             return true;
         }
@@ -190,11 +215,19 @@ namespace Brovan.Core.Emulation.OS.Windows
             return Claim.Claimed;
         }
 
+        private static bool IsLaneFree(SessionMapping Mapping, int Lane, uint Last) => FreeIn(Mapping, Lane, Last) == 0;
+
         // An answer nobody read for a whole timeout belongs to a sender that is gone.
-        private static bool IsLaneFree(SessionMapping Mapping, int Lane, uint Last)
-            => Mapping.ReadUInt32(Lane + AnswerSequenceOffset) == Last
-                && (Mapping.ReadUInt32(Lane + ReleasedSequenceOffset) == Last
-                    || Environment.TickCount64 - (long)Mapping.ReadUInt64(Lane + AnswerTickOffset) >= ResponseTimeoutMilliseconds);
+        private static int FreeIn(SessionMapping Mapping, int Lane, uint Last)
+        {
+            if (Mapping.ReadUInt32(Lane + AnswerSequenceOffset) != Last)
+                return int.MaxValue;
+            if (Mapping.ReadUInt32(Lane + ReleasedSequenceOffset) == Last)
+                return 0;
+
+            long Left = ResponseTimeoutMilliseconds - (Environment.TickCount64 - (long)Mapping.ReadUInt64(Lane + AnswerTickOffset));
+            return Left <= 0 ? 0 : (int)Math.Min(Left, int.MaxValue);
+        }
 
         /// <summary>
         /// <paramref name="Length"/> is how many bytes the sender wants back for
@@ -234,6 +267,8 @@ namespace Brovan.Core.Emulation.OS.Windows
                 if (Mapping.ReadUInt32(Lane + ReleasedSequenceOffset) == Sequence)
                 {
                     WriteAnswer(Mapping, Lane, Sequence, 0, 0, 0);
+                    if (Index < GuestSession.SlotCount)
+                        SessionPump.Ring(Index);
                     continue;
                 }
 
@@ -273,7 +308,8 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             WriteAnswer(Mapping, Lane, Sequence, Status, Result, Length);
             bool Taken = Mapping.ReadUInt32(Lane + ReleasedSequenceOffset) != Sequence;
-            if (Taken && Sender < GuestSession.SlotCount)
+
+            if (Sender < GuestSession.SlotCount)
                 SessionPump.Ring(Sender);
 
             return Taken;
@@ -331,9 +367,12 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         internal static void Close()
         {
-            SessionMapping? Mapping = _mapping;
-            _mapping = null;
-            Mapping?.Dispose();
+            lock (Lifetime)
+            {
+                SessionMapping? Mapping = _mapping;
+                _mapping = null;
+                Mapping?.Dispose();
+            }
         }
 
         private static bool TryOpen()

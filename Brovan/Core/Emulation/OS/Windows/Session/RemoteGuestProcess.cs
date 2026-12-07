@@ -75,6 +75,9 @@ namespace Brovan.Core.Emulation.OS.Windows
         private long Cell;
 
         private long NextProbeTick;
+        private long BusyUntilTick;
+        private ulong ProbedEpoch = ulong.MaxValue;
+        private long ProbedGeneration = -1;
 
         /// <summary>
         /// Builds the handle to a guest process running in another emulator.
@@ -85,15 +88,17 @@ namespace Brovan.Core.Emulation.OS.Windows
             ulong ProcessParameters)
         {
             RemoteGuestProcess Process = new RemoteGuestProcess(ProcessId, Incarnation, Cell, Host, Owner, PebAddress, ProcessParameters);
+            GuestSession.WatchHostExit(Host);
 
             lock (Live)
                 Live.Add(Process);
 
+            // Recheck exits that raced with registration.
+            GuestSession.WatchMembersAgain();
             return Process;
         }
 
-        // Nothing else reports an exit in another emulator, so this poll is the wake site for waiting threads.
-        internal static void PollLive()
+        internal static void PollLive(bool Force)
         {
             RemoteGuestProcess[] Snapshot;
 
@@ -106,24 +111,32 @@ namespace Brovan.Core.Emulation.OS.Windows
             }
 
             foreach (RemoteGuestProcess Process in Snapshot)
-                Process.Refresh();
+                Process.Refresh(Force);
         }
 
-        // A wait scan asks on every pass and the table costs a lock and a scan. The watcher poll turns a
-        // stale answer into a wake.
-        private bool Refresh()
+        private bool Refresh(bool Force = false)
         {
             if (Exited)
                 return true;
 
             long Now = Environment.TickCount64;
-            if (Now < NextProbeTick)
+            ulong Epoch = GuestSession.Observed.Epoch;
+            long Generation = GuestSession.HostExitGeneration;
+            if (!Force && (Now < BusyUntilTick || (Epoch == ProbedEpoch && Generation == ProbedGeneration && Now < NextProbeTick)))
                 return false;
 
-            NextProbeTick = Now + ProbeIntervalMilliseconds;
+            NextProbeTick = Now + (SessionPump.CanWait(SessionPump.AnySlot) ? SessionPump.BackstopMilliseconds : ProbeIntervalMilliseconds);
 
             MemberEnd End = GuestSession.ReadEnd(Incarnation, Volatile.Read(ref Cell), out uint Code);
-            if (End == MemberEnd.Running || End == MemberEnd.Busy)
+            if (End == MemberEnd.Busy)
+            {
+                BusyUntilTick = Now + ProbeIntervalMilliseconds;
+                return false;
+            }
+
+            ProbedEpoch = Epoch;
+            ProbedGeneration = Generation;
+            if (End == MemberEnd.Running)
                 return false;
 
             if (End == MemberEnd.Ended && !TryReadHostExit(out Code))
@@ -141,6 +154,8 @@ namespace Brovan.Core.Emulation.OS.Windows
                 Live.Remove(this);
 
             GuestSession.ReleaseCell(Interlocked.Exchange(ref Cell, GuestSession.NoCell));
+
+            SessionPump.PulseDeliveries();
             return true;
         }
 

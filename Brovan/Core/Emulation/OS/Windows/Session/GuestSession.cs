@@ -38,8 +38,11 @@ namespace Brovan.Core.Emulation.OS.Windows
         private const int SpawnTokenOffset = 0x3C;
         private const int MainThreadIdOffset = 0x40;
         private const int ImageOffset = 0x44;
-        private const int MaxImageBytes = SlotSize - ImageOffset - 2;
+        private const int MaxImageBytes = WakeOffset - ImageOffset;
+        private const int WakeOffset = FormatOffset - 2;
         private const int FormatOffset = SlotSize - 2;
+
+        private const ushort CannotWakeBit = 1;
 
         private const int MembershipEpochOffset = TableSize;
         private const int ClaimEpochsOffset = MembershipEpochOffset + 8;
@@ -79,6 +82,10 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         private const int LockTimeoutMilliseconds = 2000;
         private const int ControlPollMilliseconds = 150;
+        private const int RetryMilliseconds = 50;
+
+        private const int DueCrashCheck = 1;
+        private const int DueMembers = 2;
 
         private static readonly object Sync = new();
 
@@ -101,6 +108,11 @@ namespace Brovan.Core.Emulation.OS.Windows
         private static readonly ConcurrentQueue<long> PendingReleases = new();
         private static uint _spawnToken;
         private static Action<uint> _terminateCallback;
+        private static bool _cannotWakePublished;
+
+        private static SessionView _observed = new SessionView(0, 0, 0, 0);
+        private static int _watcherDue;
+        private static long _hostExitGeneration;
 
         /// <summary>
         /// A spawned emulator inherits this through the environment, which is what puts it in the same table.
@@ -236,6 +248,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 if (_ownSlot >= 0 || !TryOpen())
                     return;
 
+                SessionPump.Bind(LockName(SessionId));
                 _terminateCallback = OnTerminateRequested;
 
                 using (SessionLock Lock = Acquire())
@@ -252,8 +265,8 @@ namespace Brovan.Core.Emulation.OS.Windows
 
                         SettleCellsLocked(Index);
                         GuestSessionMailbox.Reset(Index);
-                        SessionPump.Reset(Index);
-                        ClaimSlot(Index, GuestProcessId, Architecture, ImageName);
+                        bool CanRing = SessionPump.Reset(Index) && CrossProcessWake.IsSupported;
+                        ClaimSlot(Index, GuestProcessId, Architecture, ImageName, CanRing);
                         _ownSlot = Index;
                         break;
                     }
@@ -274,6 +287,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 };
 
                 _watcher.Start();
+                SessionPump.StartListener();
             }
         }
 
@@ -281,6 +295,8 @@ namespace Brovan.Core.Emulation.OS.Windows
         {
             lock (Sync)
             {
+                // Join starts the listener under Sync. Stop it under the same lock.
+                bool ListenerStopped = SessionPump.StopListener();
                 if (_ownSlot < 0 || _table == null)
                     return;
 
@@ -300,13 +316,22 @@ namespace Brovan.Core.Emulation.OS.Windows
                                 _exitPublished = true;
                             }
 
-                            _table.WriteUInt32(Offset + ControlOffset, ControlLeft);
-                            _table.WriteUInt32(Offset + StateOffset, _exitPublished ? SlotExited : SlotFree);
+                            // If the listener fails to stop, keep the slot live until the host exits.
+                            if (ListenerStopped)
+                            {
+                                _table.WriteUInt32(Offset + ControlOffset, ControlLeft);
+                                _table.WriteUInt32(Offset + StateOffset, _exitPublished ? SlotExited : SlotFree);
+                            }
+                            else if (_exitPublished)
+                            {
+                                _table.WriteUInt32(Offset + StateOffset, SlotExited);
+                            }
+
                             AdvanceMembershipLocked();
                             _table.Flush();
                         }
 
-                        LastMember = !HasOtherHolderLocked();
+                        LastMember = ListenerStopped && !HasOtherHolderLocked();
                     }
 
                     _ownSlot = -1;
@@ -340,6 +365,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 _table.WriteUInt64(Offset + ProcessParametersOffset, ProcessParameters);
                 _table.WriteUInt32(Offset + MainThreadIdOffset, MainThreadId);
                 _table.WriteUInt32(Offset + ReadyOffset, 1u);
+                AdvanceMembershipLocked();
                 _table.Flush();
                 return true;
             }
@@ -360,17 +386,21 @@ namespace Brovan.Core.Emulation.OS.Windows
                 }
 
                 TryCommitExitLocked();
+
+                if (!_exitPublished && _ownSlot >= 0)
+                    SessionPump.PulseDeliveries();
+
                 return _exitCode;
             }
         }
 
         // Under Sync. A miss is retried by the watcher and by Leave.
-        private static void TryCommitExitLocked()
+        private static void TryCommitExitLocked(int TimeoutMilliseconds = LockTimeoutMilliseconds)
         {
             if (_exitPublished || !_exitKnown || _ownSlot < 0 || _table == null)
                 return;
 
-            using SessionLock Lock = Acquire();
+            using SessionLock Lock = Acquire(TimeoutMilliseconds);
             if (!Lock.Held || !OwnsSlotLocked())
                 return;
 
@@ -386,8 +416,8 @@ namespace Brovan.Core.Emulation.OS.Windows
         /// Finds the child that a creator started with <paramref name="SpawnToken"/>, also when it already exited.
         /// </summary>
         /// <param name="OpenCell">Opens an exit cell for the caller, which then owns it.</param>
-        internal static bool TryResolveSpawn(uint SpawnToken, bool OpenCell, out uint GuestProcessId, out uint HostProcessId, out ulong PebAddress,
-            out ulong ProcessParameters, out uint MainThreadId, out MemberIncarnation Member, out long Cell)
+        internal static SpawnLookup TryResolveSpawn(uint SpawnToken, bool OpenCell, out uint GuestProcessId, out uint HostProcessId, out ulong PebAddress,
+            out ulong ProcessParameters, out uint MainThreadId, out MemberIncarnation Member, out long Cell, out ulong Epoch)
         {
             GuestProcessId = 0;
             HostProcessId = 0;
@@ -396,20 +426,22 @@ namespace Brovan.Core.Emulation.OS.Windows
             MainThreadId = 0;
             Member = default;
             Cell = NoCell;
+            Epoch = 0;
 
             if (SpawnToken == 0)
-                return false;
+                return SpawnLookup.Absent;
 
             lock (Sync)
             {
                 if (!TryOpen())
-                    return false;
+                    return SpawnLookup.Absent;
 
                 DrainReleases();
                 using SessionLock Lock = Acquire();
                 if (!Lock.Held)
-                    return false;
+                    return SpawnLookup.Busy;
 
+                Epoch = _table.ReadUInt64(MembershipEpochOffset);
                 for (int Index = 0; Index < SlotCount; Index++)
                 {
                     int Offset = SlotOffset(Index);
@@ -418,11 +450,11 @@ namespace Brovan.Core.Emulation.OS.Windows
                         continue;
 
                     if (_table.ReadUInt32(Offset + ReadyOffset) == 0 || (State == SlotLive && !IsSlotHolderAlive(Offset)))
-                        return false;
+                        return SpawnLookup.Absent;
 
                     PebAddress = _table.ReadUInt64(Offset + PebAddressOffset);
                     if (PebAddress == 0)
-                        return false;
+                        return SpawnLookup.Absent;
 
                     GuestProcessId = _table.ReadUInt32(Offset + GuestProcessIdOffset);
                     HostProcessId = _table.ReadUInt32(Offset + HostProcessIdOffset);
@@ -432,10 +464,10 @@ namespace Brovan.Core.Emulation.OS.Windows
                     if (OpenCell)
                         Cell = TryOpenCellLocked(Member);
 
-                    return true;
+                    return SpawnLookup.Found;
                 }
 
-                return false;
+                return SpawnLookup.Absent;
             }
         }
 
@@ -616,6 +648,11 @@ namespace Brovan.Core.Emulation.OS.Windows
             _table.WriteUInt32(Offset + ControlExitCodeOffset, ExitCode);
             _table.WriteUInt32(Offset + ControlOffset, ControlTerminate);
             _table.Flush();
+
+            if (Slot == _ownSlot)
+                PublishViewLocked();
+
+            SessionPump.Ring(Slot);
         }
 
         internal static MemberEnd ReadEnd(in MemberIncarnation Member, long Cell, out uint ExitCode)
@@ -666,7 +703,12 @@ namespace Brovan.Core.Emulation.OS.Windows
                     return MemberEnd.Exited;
                 }
 
-                return IsSlotHolderAlive(Offset) ? MemberEnd.Running : MemberEnd.Ended;
+                if (IsSlotHolderAlive(Offset))
+                    return MemberEnd.Running;
+
+                // Only the watcher frees the slot. The wait scan just requests a check.
+                RequestWatcher(DueCrashCheck);
+                return MemberEnd.Ended;
             }
         }
 
@@ -695,8 +737,11 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         internal static void QueueCellRelease(long Cell)
         {
-            if (Cell != NoCell)
-                PendingReleases.Enqueue(Cell);
+            if (Cell == NoCell)
+                return;
+
+            PendingReleases.Enqueue(Cell);
+            SessionPump.PulseDeliveries();
         }
 
         // Opens no more cells, and the tokens still held elsewhere match nothing afterwards.
@@ -822,11 +867,148 @@ namespace Brovan.Core.Emulation.OS.Windows
             }
         }
 
-        private static ulong AdvanceMembershipLocked()
+        private static void AdvanceMembershipLocked()
         {
-            ulong Epoch = _table.ReadUInt64(MembershipEpochOffset) + 1;
-            _table.WriteUInt64(MembershipEpochOffset, Epoch);
-            return Epoch;
+            _table.WriteUInt64(MembershipEpochOffset, _table.ReadUInt64(MembershipEpochOffset) + 1);
+            PublishViewLocked();
+            SessionPump.RingAll();
+        }
+
+        internal static SessionView Observed => Volatile.Read(ref _observed);
+
+        internal static long HostExitGeneration => Interlocked.Read(ref _hostExitGeneration);
+
+        internal static bool CanWake(int Ringer)
+        {
+            ushort CannotWake = Volatile.Read(ref _observed).CannotWake;
+            if (Ringer == SessionPump.AnySlot)
+                return CannotWake == 0;
+
+            return (uint)Ringer < SlotCount && (CannotWake & (1 << Ringer)) == 0;
+        }
+
+        // The member published exit or left. Its host can still be alive.
+        internal static bool IsSlotEnding(int Slot) => (uint)Slot < SlotCount && (Volatile.Read(ref _observed).Ending & (1 << Slot)) != 0;
+
+        // Only the listener and its startup read here without the session lock. Join before Discard.
+        internal static bool Observe()
+        {
+            SessionMapping Table = Volatile.Read(ref _table);
+            return Table != null && PublishView(Table);
+        }
+
+        private static void PublishViewLocked(bool ClearsControl = false) => PublishView(_table, ClearsControl);
+
+        // Control writes leave the epoch intact. Within one epoch, only the watcher can clear a request.
+        private static bool PublishView(SessionMapping Table, bool ClearsControl = false)
+        {
+            ulong Epoch = Table.ReadUInt64(MembershipEpochOffset);
+            int Own = _ownSlot;
+            uint Control = Own >= 0 ? Table.ReadUInt32(SlotOffset(Own) + ControlOffset) : ControlNone;
+            int CannotWake = 0;
+            int Ending = 0;
+            for (int Index = 0; Index < SlotCount; Index++)
+            {
+                int Offset = SlotOffset(Index);
+                uint State = Table.ReadUInt32(Offset + StateOffset);
+                bool Left = Table.ReadUInt32(Offset + ControlOffset) == ControlLeft;
+                if (Left || State == SlotExited)
+                    Ending |= 1 << Index;
+                if (State != SlotFree && !Left && (Table.ReadUInt16(Offset + WakeOffset) & CannotWakeBit) != 0)
+                    CannotWake |= 1 << Index;
+            }
+
+            while (true)
+            {
+                SessionView Current = Volatile.Read(ref _observed);
+                if (Epoch < Current.Epoch)
+                    return false;
+
+                uint Published = Epoch == Current.Epoch && !ClearsControl && Control == ControlNone ? Current.Control : Control;
+                if (Epoch == Current.Epoch && Published == Current.Control && CannotWake == Current.CannotWake && Ending == Current.Ending)
+                    return false;
+
+                SessionView Next = new SessionView(Epoch, Published, (ushort)CannotWake, (ushort)Ending);
+                if (ReferenceEquals(Interlocked.CompareExchange(ref _observed, Next, Current), Current))
+                    return true;
+            }
+        }
+
+        private static void RequestWatcher(int Due)
+        {
+            Interlocked.Or(ref _watcherDue, Due);
+            SessionPump.PulseDeliveries();
+        }
+
+        internal static void WatchMembersAgain() => RequestWatcher(DueMembers);
+
+        internal static void WatchHostExit(System.Diagnostics.Process Host)
+        {
+            if (Host == null)
+                return;
+
+            try
+            {
+                if (Host.EnableRaisingEvents)
+                    return;
+
+                Host.Exited += OnHostExited;
+                Host.EnableRaisingEvents = true;
+            }
+            catch (Exception Error) when (Error is InvalidOperationException || Error is System.ComponentModel.Win32Exception || Error is NotSupportedException)
+            {
+                Utils.LogError($"[GuestSession] Cannot watch a host process for its exit, so its end is seen at the next probe: {Error.Message}");
+            }
+        }
+
+        // HasExited can invoke this under its caller's lock. Take only leaf locks.
+        private static void OnHostExited(object Sender, EventArgs Arguments)
+        {
+            Interlocked.Increment(ref _hostExitGeneration);
+            SessionPump.PulseDeliveries();
+        }
+
+        // A Windows process handle pins the PID. Other hosts cannot pin the PID this way.
+        internal static System.Diagnostics.Process PinVerifiedHost(System.Diagnostics.Process Host, uint HostProcessId, ulong Holder)
+        {
+            bool Bound = GeneralHelper.IsWindows;
+            if (Bound)
+            {
+                try
+                {
+                    _ = Host.Handle;
+                }
+                catch (Exception Error) when (Error is InvalidOperationException || Error is System.ComponentModel.Win32Exception)
+                {
+                    Bound = false;
+                }
+            }
+
+            if (Bound && IsVerifiedHolder(HostProcessId, Holder))
+                return Host;
+
+            Host.Dispose();
+            return null;
+        }
+
+        internal static System.Diagnostics.Process OpenWatchedHolder(ulong Holder)
+        {
+            if (!GeneralHelper.IsWindows || Holder == 0 || Holder == OwnHolder)
+                return null;
+
+            System.Diagnostics.Process Host;
+            try
+            {
+                Host = System.Diagnostics.Process.GetProcessById((int)(uint)Holder);
+            }
+            catch (Exception Error) when (Error is ArgumentException || Error is InvalidOperationException)
+            {
+                return null;
+            }
+
+            Host = PinVerifiedHost(Host, (uint)Holder, Holder);
+            WatchHostExit(Host);
+            return Host;
         }
 
         private static MemberIncarnation IncarnationAt(int Slot)
@@ -846,10 +1028,12 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         private static ulong MakeCellWord(uint State, uint Tag, uint Code) => ((ulong)Code << 32) | ((ulong)Tag << CellTagShift) | State;
 
-        internal static SessionLock Acquire()
+        internal static SessionLock Acquire() => Acquire(LockTimeoutMilliseconds);
+
+        private static SessionLock Acquire(int TimeoutMilliseconds)
         {
             CrossProcessLock Lock = Volatile.Read(ref _lock);
-            if (Lock == null || !Lock.Enter(LockTimeoutMilliseconds).IsAcquired())
+            if (Lock == null || !Lock.Enter(TimeoutMilliseconds).IsAcquired())
                 return default;
 
             // The last member discarded the session while this thread waited.
@@ -1096,52 +1280,144 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         private static void WatchControlRequests()
         {
-            // Named events and semaphores do not exist on Unix, only named mutexes, hence polling.
+            ulong SeenEpoch = Observed.Epoch;
+            long SeenGeneration = HostExitGeneration;
+            long NextFull = 0;
+            long NextCrashCheck = 0;
+            DeliveryWait Woke = DeliveryWait.Expired;
+
             while (true)
             {
-                Thread.Sleep(ControlPollMilliseconds);
+                if (_ownSlot < 0)
+                    return;
 
-                RemoteGuestProcess.PollLive();
-                AlpcMessaging.PollRemotePeers();
+                long Seen = SessionPump.Deliveries;
+                long Now = Environment.TickCount64;
+                SessionView View = Observed;
+                long Generation = HostExitGeneration;
+                int Due = Interlocked.Exchange(ref _watcherDue, 0);
+                bool Everything = Woke != DeliveryWait.Delivered || Now >= NextFull;
+                bool HostExit = Generation != SeenGeneration;
+                bool Retry = false;
+                if (Everything)
+                    NextFull = Now + SessionPump.BackstopMilliseconds;
 
-                uint Request;
-                uint ExitCode;
-                bool Ending;
-
-                lock (Sync)
+                bool CrashCheck = HostExit || (Due & DueCrashCheck) != 0 || Now >= NextCrashCheck;
+                bool OwnSlotDue = Everything || CrashCheck || View.Control != ControlNone || !PendingReleases.IsEmpty
+                    || (_exitKnown && !_exitPublished) || (SessionPump.RingFailed && !_cannotWakePublished);
+                uint Request = ControlNone;
+                uint ExitCode = 0;
+                bool Ending = false;
+                if (OwnSlotDue)
                 {
-                    if (_ownSlot < 0 || _table == null)
+                    if (!TryWatchOwnSlot(View, Due, Everything, ref CrashCheck, ref Retry, out Request, out ExitCode, out Ending))
                         return;
 
-                    DrainReleases();
-                    TryCommitExitLocked();
-                    Ending = _exitKnown || _terminating;
-
-                    using SessionLock Lock = Acquire();
-                    if (!Lock.Held || !OwnsSlotLocked())
-                        continue;
-
-                    int Offset = SlotOffset(_ownSlot);
-                    Request = _table.ReadUInt32(Offset + ControlOffset);
-                    ExitCode = _table.ReadUInt32(Offset + ControlExitCodeOffset);
-
-                    if (Request != ControlNone)
-                        _table.WriteUInt32(Offset + ControlOffset, ControlNone);
+                    if (CrashCheck)
+                        NextCrashCheck = Now + SessionPump.BackstopMilliseconds;
                 }
 
-                // NT: a terminate after the process began to exit does not change its exit status.
-                if (Request != ControlTerminate || Ending)
-                    continue;
-
-                _terminating = true;
-                try
+                // NT: termination leaves the exit status intact once exit starts.
+                if (Request == ControlTerminate && !Ending)
                 {
-                    _terminateCallback?.Invoke(ExitCode);
+                    _terminating = true;
+                    try
+                    {
+                        _terminateCallback?.Invoke(ExitCode);
+                    }
+                    catch (Exception Ex)
+                    {
+                        Utils.LogError($"[GuestSession] Terminate request failed: {Ex.Message}");
+                    }
                 }
-                catch (Exception Ex)
+
+                if (Everything || HostExit || View.Epoch != SeenEpoch || (Due & DueMembers) != 0)
                 {
-                    Utils.LogError($"[GuestSession] Terminate request failed: {Ex.Message}");
+                    SeenEpoch = View.Epoch;
+                    SeenGeneration = Generation;
+                    RemoteGuestProcess.PollLive(Everything || HostExit);
+                    Retry |= AlpcMessaging.PollRemotePeers();
                 }
+
+                if (Retry)
+                    NextFull = Math.Min(NextFull, Environment.TickCount64 + RetryMilliseconds);
+
+                long Left = Math.Max(NextFull - Environment.TickCount64, 0);
+                Woke = SessionPump.WaitForDelivery(Seen, SessionPump.AnySlot, false, NextFull, SessionPump.BackstopMilliseconds,
+                    (int)Math.Min(Left, ControlPollMilliseconds), CancellationToken.None);
+            }
+        }
+
+        // The watcher holds Sync and takes the session lock inside it.
+        private static bool TryWatchOwnSlot(SessionView View, int Due, bool Everything, ref bool CrashCheck, ref bool Retry, out uint Request,
+            out uint ExitCode, out bool Ending)
+        {
+            Request = ControlNone;
+            ExitCode = 0;
+            Ending = false;
+            bool CrashDue = CrashCheck;
+            CrashCheck = false;
+            int Missed = Due | (CrashDue ? DueCrashCheck : 0);
+
+            if (!Monitor.TryEnter(Sync, RetryMilliseconds))
+            {
+                Interlocked.Or(ref _watcherDue, Missed);
+                Retry = true;
+                return true;
+            }
+
+            try
+            {
+                if (_ownSlot < 0 || _table == null)
+                    return false;
+
+                DrainReleases();
+                TryCommitExitLocked(RetryMilliseconds);
+                Ending = _exitKnown || _terminating;
+                Retry |= _exitKnown && !_exitPublished;
+
+                bool PublishCannotWake = SessionPump.RingFailed && !_cannotWakePublished;
+                if (!Everything && !CrashDue && !PublishCannotWake && View.Control == ControlNone)
+                    return true;
+
+                using SessionLock Lock = Acquire(RetryMilliseconds);
+                if (!Lock.Held)
+                {
+                    Interlocked.Or(ref _watcherDue, Missed);
+                    Retry = true;
+                    return true;
+                }
+
+                if (!OwnsSlotLocked())
+                    return true;
+
+                if (CrashDue)
+                {
+                    CountLiveLocked();
+                    CrashCheck = true;
+                }
+
+                int Offset = SlotOffset(_ownSlot);
+                if (PublishCannotWake)
+                {
+                    _table.WriteUInt16(Offset + WakeOffset, CannotWakeBit);
+                    _cannotWakePublished = true;
+                    AdvanceMembershipLocked();
+                }
+
+                Request = _table.ReadUInt32(Offset + ControlOffset);
+                ExitCode = _table.ReadUInt32(Offset + ControlExitCodeOffset);
+                if (Request != ControlNone)
+                    _table.WriteUInt32(Offset + ControlOffset, ControlNone);
+
+                PublishViewLocked(ClearsControl: true);
+
+                _table.Flush();
+                return true;
+            }
+            finally
+            {
+                Monitor.Exit(Sync);
             }
         }
 
@@ -1191,10 +1467,11 @@ namespace Brovan.Core.Emulation.OS.Windows
         {
             SettleCellsLocked(Slot);
             _table.WriteUInt32(SlotOffset(Slot) + StateOffset, SlotFree);
+            SessionPump.ForgetSlot(Slot);
             AdvanceMembershipLocked();
         }
 
-        private static void ClaimSlot(int Slot, uint GuestProcessId, uint Architecture, string ImageName)
+        private static void ClaimSlot(int Slot, uint GuestProcessId, uint Architecture, string ImageName, bool CanRing)
         {
             int Offset = SlotOffset(Slot);
             for (int Cursor = 0; Cursor < SlotSize; Cursor += 8)
@@ -1214,8 +1491,12 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (NameLength > 0)
                 _table.WriteBytes(Offset + ImageOffset, Name.AsSpan(0, NameLength));
 
-            _table.WriteUInt64(ClaimEpochsOffset + Slot * 8, AdvanceMembershipLocked());
+            _table.WriteUInt16(Offset + WakeOffset, CanRing ? (ushort)0 : CannotWakeBit);
+            _cannotWakePublished = !CanRing;
+
+            _table.WriteUInt64(ClaimEpochsOffset + Slot * 8, _table.ReadUInt64(MembershipEpochOffset) + 1);
             _table.WriteUInt32(Offset + StateOffset, SlotLive);
+            AdvanceMembershipLocked();
             _table.Flush();
         }
 
@@ -1229,7 +1510,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             => _table.ReadUInt16(Offset + FormatOffset) == HolderFormat
                 && IsVerifiedHolder(_table.ReadUInt32(Offset + HostProcessIdOffset), _table.ReadUInt64(Offset + HolderOffset));
 
-        internal static bool IsVerifiedHolder(uint HostProcessId, ulong Holder)
+        private static bool IsVerifiedHolder(uint HostProcessId, ulong Holder)
             => (uint)Holder == HostProcessId && (uint)(Holder >> 32) != 0 && IsHolderAlive(Holder);
 
         // A slot whose holder was judged dead belongs to the next joiner, so the owner checks the slot before it writes.
@@ -1291,7 +1572,9 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         private const int LivenessCacheMilliseconds = 100;
         private const int LivenessCacheLimit = 64;
-        private static readonly Dictionary<ulong, long> AliveCheckedAt = new();
+
+        // A liveness result is valid only for the host-exit generation in which its probe started.
+        private static readonly Dictionary<ulong, (long CheckedAt, long Generation)> AliveCheckedAt = new();
 
         // A holder is a host process id and, in the high half, its start time, so a reused process id is another holder.
         internal static readonly ulong OwnHolder = CurrentHolder();
@@ -1419,9 +1702,11 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return false;
 
             long Now = Environment.TickCount64;
+            long Generation = HostExitGeneration;
             lock (AliveCheckedAt)
             {
-                if (AliveCheckedAt.TryGetValue(Holder, out long CheckedAt) && Now - CheckedAt < LivenessCacheMilliseconds)
+                if (AliveCheckedAt.TryGetValue(Holder, out (long CheckedAt, long Generation) Entry) && Now - Entry.CheckedAt < LivenessCacheMilliseconds
+                    && Entry.Generation == Generation)
                     return true;
             }
 
@@ -1438,10 +1723,10 @@ namespace Brovan.Core.Emulation.OS.Windows
                 if (AliveCheckedAt.Count >= LivenessCacheLimit)
                 {
                     List<ulong> Stale = new List<ulong>();
-                    foreach (KeyValuePair<ulong, long> Entry in AliveCheckedAt)
+                    foreach (KeyValuePair<ulong, (long CheckedAt, long Generation)> Item in AliveCheckedAt)
                     {
-                        if (Now - Entry.Value >= LivenessCacheMilliseconds)
-                            Stale.Add(Entry.Key);
+                        if (Now - Item.Value.CheckedAt >= LivenessCacheMilliseconds || Item.Value.Generation != Generation)
+                            Stale.Add(Item.Key);
                     }
 
                     foreach (ulong Key in Stale)
@@ -1449,7 +1734,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 }
 
                 if (AliveCheckedAt.Count < LivenessCacheLimit)
-                    AliveCheckedAt[Holder] = Now;
+                    AliveCheckedAt[Holder] = (Now, Generation);
             }
 
             return true;
@@ -1484,6 +1769,15 @@ namespace Brovan.Core.Emulation.OS.Windows
         // The session lock was not taken, or the session is unavailable. Ask again later.
         Busy,
     }
+
+    internal enum SpawnLookup
+    {
+        Found,
+        Absent,
+        Busy,
+    }
+
+    internal sealed record SessionView(ulong Epoch, uint Control, ushort CannotWake, ushort Ending);
 
     internal static unsafe class SessionHolders
     {

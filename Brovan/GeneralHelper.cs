@@ -216,6 +216,10 @@ namespace Brovan
         [DllImport("libc", EntryPoint = "kill", SetLastError = true)]
         public static extern int Kill(int ProcessId, int Signal);
 
+        // Only integer arguments are safe for this variadic call on SysV x86_64 and AAPCS64.
+        [DllImport("libc", EntryPoint = "syscall", SetLastError = true)]
+        public static extern long Syscall(long Number, long Argument1, long Argument2, long Argument3, long Argument4, long Argument5, long Argument6);
+
         [StructLayout(LayoutKind.Sequential)]
         public struct PollFd
         {

@@ -369,6 +369,9 @@ namespace Brovan.Core.Emulation.OS.Windows
         internal ulong PeerHolder;
         internal bool Released;
 
+        // The peer owns this pinned Windows process handle.
+        internal System.Diagnostics.Process Host;
+
         // Set by the session watcher, which does not hold KernelLock.
         internal volatile bool PeerEnded;
 
@@ -1190,9 +1193,14 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         private static void Track(AlpcConnection Connection)
         {
+            AlpcRemotePeer Peer = Connection.Remote;
+            Peer.Host = GuestSession.OpenWatchedHolder(Peer.PeerHolder);
             RemoteConnections.Add(Connection);
             lock (Watched)
-                Watched.Add(Connection.Remote);
+                Watched.Add(Peer);
+
+            // Recheck exits that raced with registration.
+            GuestSession.WatchMembersAgain();
         }
 
         private static void ReleasePeer(AlpcConnection Connection)
@@ -1206,25 +1214,34 @@ namespace Brovan.Core.Emulation.OS.Windows
             lock (Watched)
                 Watched.Remove(Peer);
             Peer.Channel.Release(Peer.IsClient);
+            Peer.Host?.Dispose();
+            Peer.Host = null;
         }
 
-        // Runs on the session watcher's host thread, so it only flags ended peers and the pump ends them.
-        internal static void PollRemotePeers()
+        // The session watcher marks PeerEnded. Only the pump releases ended peers here.
+        internal static bool PollRemotePeers()
         {
             lock (Watched)
             {
                 if (Watched.Count == 0)
-                    return;
+                    return false;
 
                 WatchedSnapshot.AddRange(Watched);
             }
 
             // A liveness probe can ask the host, so it runs outside the lock that guest syscalls take.
             bool Ended = false;
+            bool Ending = false;
             foreach (AlpcRemotePeer Peer in WatchedSnapshot)
             {
-                if (Peer.PeerEnded || GuestSession.IsHolderAliveCached(Peer.PeerHolder))
+                if (Peer.PeerEnded)
                     continue;
+
+                if (GuestSession.IsHolderAliveCached(Peer.PeerHolder))
+                {
+                    Ending |= GuestSession.IsSlotEnding(Peer.PeerSlot);
+                    continue;
+                }
 
                 Peer.PeerEnded = true;
                 Ended = true;
@@ -1233,6 +1250,8 @@ namespace Brovan.Core.Emulation.OS.Windows
             WatchedSnapshot.Clear();
             if (Ended)
                 SessionPump.Ring(GuestSession.OwnSlot);
+
+            return Ending;
         }
 
         internal static void ReleaseRemote(BinaryEmulator Instance)

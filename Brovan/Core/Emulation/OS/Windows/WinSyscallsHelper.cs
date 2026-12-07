@@ -5841,27 +5841,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return null;
             }
 
-            // An open handle keeps a Windows process id from being reused, so the holder check below names this process.
-            // Elsewhere nothing pins the id, so the host is not kept.
-            bool Bound = GeneralHelper.IsWindows;
-            if (Bound)
-            {
-                try
-                {
-                    _ = Host.Handle;
-                }
-                catch (Exception Error) when (Error is InvalidOperationException || Error is System.ComponentModel.Win32Exception)
-                {
-                    Bound = false;
-                }
-            }
-
-            // A host process found by id answers for the member only when its start matches the member's holder.
-            if (!Bound || !GuestSession.IsVerifiedHolder(HostProcessId, Member.Holder))
-            {
-                Host.Dispose();
-                Host = null;
-            }
+            Host = GuestSession.PinVerifiedHost(Host, HostProcessId, Member.Holder);
 
             WinProcess Sibling = new WinProcess
             {

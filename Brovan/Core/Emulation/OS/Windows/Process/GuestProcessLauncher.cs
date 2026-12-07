@@ -940,6 +940,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return false;
             }
 
+            GuestSession.WatchHostExit(HostProcess);
             return HostProcess != null;
         }
 
@@ -977,13 +978,35 @@ namespace Brovan.Core.Emulation.OS.Windows
             out uint HostProcessId, out ulong PebAddress, out ulong StartupParameters, out uint MainThreadId, out MemberIncarnation Member, out long Cell)
         {
             long HoldLimit = 0;
+            DeliveryWait Woke = DeliveryWait.Expired;
+            SpawnLookup Lookup = SpawnLookup.Absent;
+            ulong MissedEpoch = 0;
+            long NextLookup = 0;
+            ProcessId = 0;
+            HostProcessId = 0;
+            PebAddress = 0;
+            StartupParameters = 0;
+            MainThreadId = 0;
+            Member = default;
+            Cell = GuestSession.NoCell;
+
             while (true)
             {
-                if (GuestSession.TryResolveSpawn(SpawnToken, OpenCell, out ProcessId, out HostProcessId, out PebAddress, out StartupParameters, out MainThreadId,
-                        out Member, out Cell))
-                    return true;
+                long Seen = SessionPump.Deliveries;
 
                 long Now = Environment.TickCount64;
+                bool LookedUp = Woke != DeliveryWait.Delivered || Lookup == SpawnLookup.Busy || GuestSession.Observed.Epoch != MissedEpoch
+                    || Now >= NextLookup || Now >= Deadline;
+                if (LookedUp)
+                {
+                    NextLookup = Now + SessionPump.BackstopMilliseconds;
+                    Lookup = GuestSession.TryResolveSpawn(SpawnToken, OpenCell, out ProcessId, out HostProcessId, out PebAddress, out StartupParameters,
+                        out MainThreadId, out Member, out Cell, out MissedEpoch);
+                    if (Lookup == SpawnLookup.Found)
+                        return true;
+                }
+
+                Now = Environment.TickCount64;
                 if (Deadline - Now < StartupHoldGraceMilliseconds && GuestSession.IsStartupHeld(SpawnToken))
                 {
                     if (HoldLimit == 0)
@@ -995,8 +1018,14 @@ namespace Brovan.Core.Emulation.OS.Windows
                 // A child can publish startup and exit between the lookup and this check, so an exited host gets one more.
                 bool HostExited = HostProcess != null && HostProcess.HasExited;
                 if (HostExited && GuestSession.TryResolveSpawn(SpawnToken, OpenCell, out ProcessId, out HostProcessId, out PebAddress, out StartupParameters,
-                        out MainThreadId, out Member, out Cell))
+                        out MainThreadId, out Member, out Cell, out _) == SpawnLookup.Found)
                     return true;
+
+                if (!HostExited && !LookedUp && Now >= Deadline && !Cancel.IsCancellationRequested)
+                {
+                    Woke = DeliveryWait.Expired;
+                    continue;
+                }
 
                 if (HostExited || Now >= Deadline || Cancel.IsCancellationRequested)
                 {
@@ -1008,7 +1037,8 @@ namespace Brovan.Core.Emulation.OS.Windows
                     return false;
                 }
 
-                Cancel.WaitHandle.WaitOne(StartupPollMilliseconds);
+                Woke = SessionPump.WaitForDelivery(Seen, SessionPump.AnySlot, Lookup == SpawnLookup.Busy, Deadline, int.MaxValue, StartupPollMilliseconds,
+                    Cancel);
             }
         }
 
