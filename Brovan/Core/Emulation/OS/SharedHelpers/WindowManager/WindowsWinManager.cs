@@ -1408,8 +1408,10 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
             return _metricsDc;
         }
 
-        private sealed class WindowsWindow : ITopLevelWindow
+        private sealed class WindowsWindow : ITopLevelWindow, IBackingStoreTarget
         {
+            private static readonly GdiClipRect[] UnknownClip = new GdiClipRect[1];
+
             private readonly WindowsWinManager _manager;
             private readonly IntPtr _hwnd;
             private readonly ulong _guestWindow;
@@ -1429,6 +1431,8 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
             private RECT _cursorClip;
 
             private IntPtr _hdc;
+            private IntPtr _drawDc;
+            private DibSurface _store;
             private GdiClipRect[] _clip;
             private IntPtr _selectedPen;
             private IntPtr _selectedBrush;
@@ -1489,12 +1493,103 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
 
             private bool EchoesGuest => IsTopLevel && _manager._applyingGuestState != 0;
 
-            internal IntPtr EnsureDeviceContext()
+            public BackingStore Store { get; set; }
+
+            private IntPtr EnsureWindowDc()
             {
                 if (_hdc == IntPtr.Zero && !_disposed)
                     _hdc = GetDC(_hwnd);
 
                 return _hdc;
+            }
+
+            // The selection and clip caches belong to one DC.
+            internal IntPtr EnsureDeviceContext()
+            {
+                IntPtr target = _store.Dc != IntPtr.Zero ? _store.Dc : EnsureWindowDc();
+                if (target != _drawDc)
+                {
+                    _drawDc = target;
+                    _clip = UnknownClip;
+                    _selectedPen = IntPtr.Zero;
+                    _selectedBrush = IntPtr.Zero;
+                    _textStateApplied = false;
+                }
+
+                return target;
+            }
+
+            public bool TryGetStoreSize(out int width, out int height)
+            {
+                width = height = 0;
+                if (_disposed || IsIconic(_hwnd) || !GetClientRect(_hwnd, out RECT client))
+                    return false;
+
+                width = client.Right - client.Left;
+                height = client.Bottom - client.Top;
+                return true;
+            }
+
+            // New pixels get the class background, as the host erase would draw them.
+            public bool TryResizeStore(int width, int height)
+            {
+                if (_disposed)
+                    return false;
+
+                DibSurface next = default;
+                if (!next.Ensure(width, height))
+                    return false;
+
+                IntPtr previousBrush = SelectObject(next.Dc, GetSysColorBrush(COLOR_WINDOW));
+                PatBlt(next.Dc, 0, 0, width, height, PATCOPY);
+                SelectObject(next.Dc, previousBrush);
+
+                if (_store.Dc != IntPtr.Zero)
+                {
+                    BitBlt(next.Dc, 0, 0, Math.Min(_store.Width, width), Math.Min(_store.Height, height), _store.Dc, 0, 0, SRCCOPY);
+                    _store.Release();
+                }
+                else if (_hdc != IntPtr.Zero)
+                {
+                    SelectClipRgn(_hdc, IntPtr.Zero);
+                }
+
+                _store = next;
+                _drawDc = IntPtr.Zero;
+                return true;
+            }
+
+            public void ReleaseStore()
+            {
+                _store.Release();
+                _drawDc = IntPtr.Zero;
+            }
+
+            public void CopyToWindow(in GdiClipRect rect)
+            {
+                IntPtr hdc = EnsureWindowDc();
+                if (hdc == IntPtr.Zero || _store.Dc == IntPtr.Zero)
+                    return;
+
+                BitBlt(hdc, rect.Left, rect.Top, rect.Right - rect.Left, rect.Bottom - rect.Top, _store.Dc, rect.Left, rect.Top, SRCCOPY);
+            }
+
+            private void ServePaint()
+            {
+                IntPtr hdc = BeginPaint(_hwnd, out PAINTSTRUCT paint);
+                bool served = Store.TryServe(new GdiClipRect
+                {
+                    Left = paint.rcPaint.Left,
+                    Top = paint.rcPaint.Top,
+                    Right = paint.rcPaint.Right,
+                    Bottom = paint.rcPaint.Bottom,
+                });
+
+                if (hdc != IntPtr.Zero)
+                    EndPaint(_hwnd, ref paint);
+
+                if (!served)
+                    HostEventQueue.MarkRepaint(_guestWindow);
             }
 
             internal IntPtr EnsureTextDeviceContext()
@@ -1578,7 +1673,7 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                 if (pen == IntPtr.Zero || pen == _selectedPen)
                     return;
 
-                SelectObject(_hdc, pen);
+                SelectObject(_drawDc, pen);
                 _selectedPen = pen;
             }
 
@@ -1587,7 +1682,7 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                 if (brush == IntPtr.Zero || brush == _selectedBrush)
                     return;
 
-                SelectObject(_hdc, brush);
+                SelectObject(_drawDc, brush);
                 _selectedBrush = brush;
             }
 
@@ -2062,10 +2157,12 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                     return;
 
                 ReleaseCursorClip();
+                ReleaseStore();
                 _layered.Release();
                 _cursorClipped = false;
                 _disposed = true;
                 _hdc = IntPtr.Zero;
+                _drawDc = IntPtr.Zero;
                 _clip = null;
                 _selectedPen = IntPtr.Zero;
                 _selectedBrush = IntPtr.Zero;
@@ -2170,10 +2267,11 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
 
                         break;
 
+                    // With a store, the guest repaints the client from its own WM_SIZE.
                     case WM_SIZE:
                         TrackHostResize(unchecked((uint)(long)wParam), unchecked((ulong)(long)lParam));
                         ApplyCursorClip();
-                        if (!EchoesGuest && !_layeredByUpdate)
+                        if (!EchoesGuest && !_layeredByUpdate && Store == null)
                             HostEventQueue.MarkRepaint(_guestWindow);
                         break;
 
@@ -2183,14 +2281,22 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                             HostEventQueue.Enqueue(WM_MOVE, 0, unchecked((ulong)(long)lParam), _guestWindow);
                         break;
 
+                    case WM_PAINT when Store != null:
+                        ServePaint();
+                        return IntPtr.Zero;
+
+                    case WM_ERASEBKGND when Store != null:
+                        return new IntPtr(1);
+
                     // No WM_PAINT for an UpdateLayeredWindow surface. The host keeps it.
                     case WM_PAINT:
                     case WM_SHOWWINDOW:
-                        if (!_layeredByUpdate)
+                        if (!_layeredByUpdate && Store == null)
                             HostEventQueue.MarkRepaint(_guestWindow);
                         break;
 
                     case WM_DPICHANGED:
+                        Store?.Invalidate();
                         HostDisplayMetrics.Invalidate();
                         HostEventQueue.MarkDpiChanged(unchecked((uint)(long)wParam) & 0xFFFF);
                         HostEventQueue.MarkRepaint(_guestWindow);
@@ -2228,6 +2334,7 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                 {
                     _width = width;
                     _height = height;
+                    Store?.Resize(width, height);
                 }
 
                 if (!EchoesGuest)
@@ -2572,6 +2679,7 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
             int xSrc, int ySrc, int srcWidth, int srcHeight, uint blendFunction);
 
         private const uint SRCCOPY = 0x00CC0020;
+        private const uint PATCOPY = 0x00F00021;
 
         [DllImport("gdi32.dll", SetLastError = true)]
         private static extern bool DeleteDC(IntPtr hdc);
@@ -2708,6 +2816,29 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
 
         [DllImport("gdi32.dll")]
         private static extern int SelectClipRgn(IntPtr hdc, IntPtr region);
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr GetSysColorBrush(int index);
+
+        private const int COLOR_WINDOW = 5;
+
+        [StructLayout(LayoutKind.Sequential)]
+        private unsafe struct PAINTSTRUCT
+        {
+            public IntPtr hdc;
+            public int fErase;
+            public RECT rcPaint;
+            public int fRestore;
+            public int fIncUpdate;
+            public fixed byte rgbReserved[32];
+        }
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr BeginPaint(IntPtr hWnd, out PAINTSTRUCT paint);
+
+        [DllImport("user32.dll")]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool EndPaint(IntPtr hWnd, ref PAINTSTRUCT paint);
 
         [DllImport("gdi32.dll", SetLastError = true)]
         [return: MarshalAs(UnmanagedType.Bool)]

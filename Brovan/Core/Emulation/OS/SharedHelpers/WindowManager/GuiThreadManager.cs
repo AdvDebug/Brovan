@@ -180,10 +180,12 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
         private readonly SortedSet<TopLevelEntry> _evictable = new(Comparer<TopLevelEntry>.Create(static (Left, Right) =>
             Left.LastShown != Right.LastShown ? Left.LastShown.CompareTo(Right.LastShown) : Left.Window.CompareTo(Right.Window)));
         private readonly Dictionary<ulong, int> _ownedHosts = new();
+        private readonly BackingStorePool _stores;
 
         public GuiThreadManager(Func<IDisplayConnection> displayFactory)
         {
             _displayFactory = displayFactory ?? throw new ArgumentNullException(nameof(displayFactory));
+            _stores = new BackingStorePool(ReleaseHiddenStore);
             _guiThread = new Thread(GuiThreadMain)
             {
                 IsBackground = true,
@@ -590,7 +592,11 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
             {
                 IWindow window = ResolveWindow(primitive.Hwnd);
                 if (window != null && _gdiRender != null)
+                {
+                    BackingStore store = EnsureStore(window, primitive.Hwnd);
                     _gdiRender.ExecuteGdiPrimitive(window.NativeHandle, primitive);
+                    store?.Record(primitive);
+                }
             }
             finally
             {
@@ -635,6 +641,49 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
             }
 
             return true;
+        }
+
+        private BackingStore EnsureStore(IWindow window, ulong hwnd)
+        {
+            if (_topLevelHost == null || window is not IBackingStoreTarget target)
+                return null;
+
+            BackingStore store = target.Store;
+            if (store != null || !_stores.Enabled || _stores.Refusing || !window.Visible)
+                return store;
+
+            // An UpdateLayeredWindow surface keeps its pixels in the host window.
+            lock (_presentSync)
+            {
+                if (_topLevels.TryGetValue(hwnd, out TopLevelEntry entry) && entry.LayeredByUpdate)
+                    return null;
+            }
+
+            if (!target.TryGetStoreSize(out int width, out int height) || width <= 0 || height <= 0)
+                return null;
+
+            bool held = window is ITopLevelWindow host && _surfaceHolds.ContainsKey(host);
+            store = BackingStore.TryCreate(_stores, target, width, height, held);
+
+            // The window shows what was drawn before the store, which the store does not have.
+            if (store != null)
+                HostEventQueue.MarkRepaint(hwnd);
+
+            return store;
+        }
+
+        private bool ReleaseHiddenStore(IBackingStoreTarget keep)
+        {
+            foreach (TopLevelEntry entry in _evictable)
+            {
+                if (entry.Host is IBackingStoreTarget target && target != keep && target.Store is BackingStore store)
+                {
+                    store.Release();
+                    return true;
+                }
+            }
+
+            return false;
         }
 
         public bool TryTranslateKey(uint virtualKey, uint scanCode, ReadOnlySpan<byte> keyState, Span<char> output, out int count)
@@ -740,6 +789,9 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
         {
             WakeGuiThread();
         }
+
+        // Counters only. The GUI thread may still be counting.
+        public void ReportStats() => _stores.ReportStats();
 
         public void Dispose()
         {
@@ -857,6 +909,7 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                     worked |= ApplyPendingTopLevels();
                     worked |= DrainCommands();
                     worked |= DrawFrames();
+                    _stores.Flush();
 
                     _display.PumpEvents();
 
@@ -903,6 +956,7 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                     window = ResolveWindow(command.Hwnd);
                     if (window != null && _textRender != null)
                     {
+                        BackingStore store = EnsureStore(window, command.Hwnd);
                         _textRender.RenderText(
                             window.NativeHandle,
                             command.Hwnd,
@@ -919,6 +973,10 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                             command.BackColor,
                             command.OpaqueText,
                             command.Clip);
+
+                        store?.RecordText(_textMetrics, command.Font, command.Text, command.X, command.Y,
+                            new GdiClipRect { Left = command.RectLeft, Top = command.RectTop, Right = command.RectRight, Bottom = command.RectBottom },
+                            command.TextOptions, command.Clip);
                     }
 
                     return;
@@ -960,7 +1018,10 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                     ApplyPendingTopLevels();
                     ITopLevelWindow host = EnsureHostWindow(command.Hwnd, 0);
                     if (host != null && CollectionsMarshal.GetValueRefOrAddDefault(_surfaceHolds, host, out _)++ == 0)
+                    {
+                        (host as IBackingStoreTarget)?.Store?.BeginHold();
                         RunHostCall(host, static window => window.BeginPresentation());
+                    }
 
                     ((TaskCompletionSource<(ITopLevelWindow, IntPtr)>)command.Request).SetResult((host, host?.NativeHandle ?? IntPtr.Zero));
                     return;
@@ -1121,17 +1182,24 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                         || baseline.ClientWidth != frame.ClientWidth || baseline.ClientHeight != frame.ClientHeight)
                     {
                         host.SetClientBounds(frame.ClientX, frame.ClientY, frame.ClientWidth, frame.ClientHeight);
+                        ResizeStore(host);
                     }
                 }
 
                 if (baseline.Visible != frame.Visible)
                     host.SetShown(frame.Visible);
 
+                if (frame.Visible && (!baseline.Visible || baseline.ClientWidth != frame.ClientWidth || baseline.ClientHeight != frame.ClientHeight))
+                    _stores.AllowRetry();
+
                 if ((frame.ExStyle & Win32kHelper.WindowExStyleLayered) == 0)
                     entry.LayeredByUpdate = false;
 
                 foreach (LayeredUpdate update in layered)
                 {
+                    if (!entry.LayeredByUpdate)
+                        (host as IBackingStoreTarget)?.Store?.Release();
+
                     entry.LayeredByUpdate = true;
                     host.UpdateLayered(update);
                 }
@@ -1294,6 +1362,7 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
             // The host destroys owned windows with their owner, so it keeps no owner either.
             if (_surfaceHolds.ContainsKey(host))
             {
+                ReleaseStore(host);
                 _orphanedHosts.Add(host);
                 RunHostCall(host, static window =>
                 {
@@ -1303,6 +1372,20 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                 return;
             }
 
+            DisposeHost(host);
+        }
+
+        private static void ReleaseStore(ITopLevelWindow host) => (host as IBackingStoreTarget)?.Store?.Release();
+
+        private static void ResizeStore(ITopLevelWindow host)
+        {
+            if (host is IBackingStoreTarget target && target.Store is BackingStore store && target.TryGetStoreSize(out int width, out int height))
+                store.Resize(width, height);
+        }
+
+        private static void DisposeHost(ITopLevelWindow host)
+        {
+            ReleaseStore(host);
             RunHostCall(host, static window => window.Dispose());
         }
 
@@ -1313,9 +1396,10 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                 return;
 
             _surfaceHolds.Remove(host);
+            (host as IBackingStoreTarget)?.Store?.EndHold();
             RunHostCall(host, static window => window.EndPresentation());
             if (_orphanedHosts.Remove(host))
-                RunHostCall(host, static window => window.Dispose());
+                DisposeHost(host);
         }
 
         // A window made layered by an update keeps its pixels only in its host window, so it is never evicted.
@@ -1398,16 +1482,17 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
             try
             {
                 foreach (ITopLevelWindow host in _hostWindows.Values)
-                    RunHostCall(host, static topLevel => topLevel.Dispose());
+                    DisposeHost(host);
 
                 foreach (ITopLevelWindow host in _orphanedHosts)
-                    RunHostCall(host, static topLevel => topLevel.Dispose());
+                    DisposeHost(host);
 
                 _hostWindows.Clear();
                 _orphanedHosts.Clear();
                 _surfaceHolds.Clear();
                 _evictable.Clear();
                 _ownedHosts.Clear();
+                _stores.ReportStats();
 
                 window?.Dispose();
                 _display?.Dispose();

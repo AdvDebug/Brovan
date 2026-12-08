@@ -5043,7 +5043,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
             Win32kDpi.DrainHostDpiChange(Instance);
 
-            // The host surface holds no backing store, so a host repaint has erased every control with it.
+            // A host repaint the backing store could not serve has erased every control with it.
             bool Present = false;
             if (HostEventQueue.ConsumeRepaint())
             {
@@ -7001,7 +7001,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         private const uint RdwUncovered = RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN;
         private const uint RdwWholeWindow = RdwUncovered | RDW_FRAME;
 
-        private const int MaxUpdateRects = 32;
+        internal const int MaxUpdateRects = 32;
 
         internal static List<GdiClipRect> GetRedrawArea(BinaryEmulator Instance)
         {

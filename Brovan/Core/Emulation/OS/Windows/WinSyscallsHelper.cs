@@ -371,6 +371,8 @@ namespace Brovan.Core.Emulation.OS.Windows
             return Released;
         }
 
+        internal void ReportDisplayStats() => (DesktopDisplay as GuiThreadManager)?.ReportStats();
+
         // While the driver may still present to a host window, the display that owns it stays.
         internal void ReleaseHostResources()
         {

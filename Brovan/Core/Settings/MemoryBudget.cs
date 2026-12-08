@@ -201,6 +201,9 @@ namespace Brovan.Core.Settings
         // Host windows of one process. Windows has no limit, because a recreated window loses its activation state.
         public static int HostTopLevels { get; private set; }
 
+        // Host-side pixels of the top-level windows of one process.
+        public static ulong BackingStoreBytes { get; private set; }
+
         // ALPC connections of a process to ports of other processes in the session, and the bytes of each direction.
         public static int AlpcRemoteConnections { get; private set; }
         public static int AlpcChannelRingBytes { get; private set; }
@@ -286,6 +289,7 @@ namespace Brovan.Core.Settings
             UnicornBlockEntries = (uint)(CodeBufferBytes / 2048);
             UnicornRetireBytes = PendingFreeBytes / 4;
             HostTopLevels = GeneralHelper.IsWindows ? int.MaxValue : (int)Pick(Off: 4096, Minimal: 2048, Medium: 512, High: 256, Aggressive: 128);
+            BackingStoreBytes = Megabytes(Pick(Off: 1024, Minimal: 512, Medium: 256, High: 128, Aggressive: 64));
             AlpcRemoteConnections = (int)Pick(Off: 1024, Minimal: 768, Medium: 512, High: 256, Aggressive: 128);
             AlpcChannelRingBytes = (int)Kilobytes(Pick(Off: 1024, Minimal: 1024, Medium: 512, High: 256, Aggressive: 256));
             ulong PhysicalMegabytes = Pick(Off: 8192, Minimal: 6144, Medium: 4096, High: 3072, Aggressive: 2048);

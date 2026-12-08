@@ -4728,6 +4728,7 @@ namespace Brovan.Core.Emulation
                 Lock.Report();
             AddressSpace.Lock.Report();
             ReadSequenceStats.ReportAll();
+            WinHelper?.ReportDisplayStats();
         }
 
         public ulong AlignToPageSize(ulong Size)
