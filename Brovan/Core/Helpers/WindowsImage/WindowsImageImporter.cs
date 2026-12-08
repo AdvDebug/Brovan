@@ -35,7 +35,7 @@ namespace Brovan.Core.Helpers.WindowsImage
         // what an import writes raises CurrentLayout, and imports from OldestServedLayout on still load.
         private const string LayoutFileName = "layout";
         private const string OwnedListFileName = "owned";
-        private const int CurrentLayout = 2;
+        private const int CurrentLayout = 3;
         private const int OldestServedLayout = 1;
 
         private const string RegistryStagingDirectory = RegistryDirectory + ".staging";
@@ -52,9 +52,9 @@ namespace Brovan.Core.Helpers.WindowsImage
 
         private static readonly ImportRule[] Rules =
         {
-            new ImportRule(System32Path, Subdirectories.None, IsLibraryFile),
+            new ImportRule(System32Path, Subdirectories.None, IsSystemFile),
             new ImportRule(System32Path, Subdirectories.Language, static Name => HasExtension(Name, ".mui")),
-            new ImportRule(SysWow64Path, Subdirectories.None, IsLibraryFile),
+            new ImportRule(SysWow64Path, Subdirectories.None, IsSystemFile),
             new ImportRule(SysWow64Path, Subdirectories.Language, static Name => HasExtension(Name, ".mui")),
             new ImportRule("Windows/Globalization/Sorting", Subdirectories.None, static Name => HasExtension(Name, ".nls")),
             new ImportRule("Windows/SystemResources", Subdirectories.None, static Name => HasExtension(Name, ".mun")),
@@ -620,8 +620,8 @@ namespace Brovan.Core.Helpers.WindowsImage
         private static bool HasExtension(string Name, string Extension)
             => Name.EndsWith(Extension, StringComparison.OrdinalIgnoreCase);
 
-        private static bool IsLibraryFile(string Name)
-            => HasExtension(Name, ".dll") || HasExtension(Name, ".nls");
+        private static bool IsSystemFile(string Name)
+            => HasExtension(Name, ".dll") || HasExtension(Name, ".nls") || HasExtension(Name, ".exe") || HasExtension(Name, ".com");
 
         // A culture tag such as en-US, sr-Latn-RS or qps-ploc.
         private static bool IsLanguageDirectory(string Name)
