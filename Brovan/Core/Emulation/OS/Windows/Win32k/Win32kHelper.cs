@@ -1,6 +1,7 @@
 using System.Buffers;
 using System.Buffers.Binary;
 using System.Globalization;
+using System.Numerics;
 using System.Runtime.InteropServices;
 using System.Runtime.CompilerServices;
 using System.Text;
@@ -2251,15 +2252,23 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         internal const int BitmapInfoHeaderSize = 40;
         internal const uint BI_RGB = 0;
         internal const uint BI_BITFIELDS = 3;
+        internal const uint DIB_RGB_COLORS = 0;
+        private const int BitfieldMasksOffset = 0x28;
+        private const int MaxDibColors = 256;
 
         internal struct DibHeader
         {
+            public ulong Address;
             public int Width;
             public int Height;
             public ushort Planes;
             public ushort BitsPerPixel;
             public uint Compression;
             public uint HeaderSize;
+            public uint ColorsUsed;
+            public uint RedMask;
+            public uint GreenMask;
+            public uint BlueMask;
             public bool TopDown => Height < 0;
             public int Rows => Height < 0 ? -Height : Height;
         }
@@ -2283,6 +2292,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             if (!Instance.ReadMemory(Address, Buffer, (uint)ReadSize))
                 return false;
 
+            Header.Address = Address;
             Header.HeaderSize = HeaderSize;
 
             if (ReadSize == BitmapCoreHeaderSize)
@@ -2300,24 +2310,94 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             Header.Planes = BinaryPrimitives.ReadUInt16LittleEndian(Buffer.Slice(0x0C, 2));
             Header.BitsPerPixel = BinaryPrimitives.ReadUInt16LittleEndian(Buffer.Slice(0x0E, 2));
             Header.Compression = BinaryPrimitives.ReadUInt32LittleEndian(Buffer.Slice(0x10, 4));
+            Header.ColorsUsed = BinaryPrimitives.ReadUInt32LittleEndian(Buffer.Slice(0x20, 4));
+            if (Header.Compression != BI_BITFIELDS)
+                return true;
+
+            // NT: the three masks follow a BITMAPINFOHEADER, and a V4 or V5 header holds them at the same offset.
+            Span<byte> Masks = stackalloc byte[12];
+            if (!Instance.ReadMemory(Address + BitfieldMasksOffset, Masks, (uint)Masks.Length))
+                return false;
+
+            Header.RedMask = BinaryPrimitives.ReadUInt32LittleEndian(Masks.Slice(0, 4));
+            Header.GreenMask = BinaryPrimitives.ReadUInt32LittleEndian(Masks.Slice(4, 4));
+            Header.BlueMask = BinaryPrimitives.ReadUInt32LittleEndian(Masks.Slice(8, 4));
             return true;
         }
 
-        internal static bool TryReadDibBlock(BinaryEmulator Instance, ulong BitsAddress, in DibHeader Header,
+        // DIB_PAL_COLORS tables name entries of the DC palette, which Brovan does not model.
+        private static bool TryReadDibColors(BinaryEmulator Instance, in DibHeader Header, uint Usage, Span<uint> Colors, out int Count)
+        {
+            Count = 0;
+            if (Usage != DIB_RGB_COLORS)
+                return false;
+
+            int Max = 1 << Header.BitsPerPixel;
+            bool Core = Header.HeaderSize == BitmapCoreHeaderSize;
+            int Entries = Core || Header.ColorsUsed == 0 || Header.ColorsUsed > (uint)Max ? Max : (int)Header.ColorsUsed;
+            int EntrySize = Core ? 3 : 4;
+
+            Span<byte> Table = stackalloc byte[MaxDibColors * 4];
+            Table = Table.Slice(0, Entries * EntrySize);
+            if (!Instance.ReadMemory(Header.Address + Header.HeaderSize, Table, (uint)Table.Length))
+                return false;
+
+            for (int i = 0; i < Entries; i++)
+            {
+                int Offset = i * EntrySize;
+                Colors[i] = (uint)(Table[Offset] | (Table[Offset + 1] << 8) | (Table[Offset + 2] << 16));
+            }
+
+            Count = Entries;
+            return true;
+        }
+
+        private static uint ExpandMaskedChannel(uint Value, uint Mask)
+        {
+            if (Mask == 0)
+                return 0;
+
+            int Bits = BitOperations.PopCount(Mask);
+            uint Channel = (Value & Mask) >> BitOperations.TrailingZeroCount(Mask);
+            if (Bits >= 8)
+                return Channel >> (Bits - 8);
+
+            uint Result = 0;
+            for (int Shift = 8 - Bits; Shift > -Bits; Shift -= Bits)
+                Result |= Shift >= 0 ? Channel << Shift : Channel >> -Shift;
+
+            return Result & 0xFF;
+        }
+
+        internal static bool TryReadDibBlock(BinaryEmulator Instance, ulong BitsAddress, in DibHeader Header, uint Usage,
             int X, int Y, int Width, int Height, Span<uint> Destination)
         {
             if (BitsAddress == 0 || Header.Planes != 1 || Width <= 0 || Height <= 0)
                 return false;
 
-            if (Header.Compression != BI_RGB && Header.Compression != BI_BITFIELDS)
+            int Bpp = Header.BitsPerPixel;
+            bool Indexed = Bpp == 1 || Bpp == 4 || Bpp == 8;
+            bool Masked = Bpp == 16 || (Bpp == 32 && Header.Compression == BI_BITFIELDS);
+            if (!Indexed && Bpp != 16 && Bpp != 24 && Bpp != 32)
                 return false;
 
-            if (Header.BitsPerPixel != 32 && Header.BitsPerPixel != 24)
+            if (Header.Compression != BI_RGB && (Header.Compression != BI_BITFIELDS || !Masked))
                 return false;
+
+            Span<uint> Colors = stackalloc uint[MaxDibColors];
+            int ColorCount = 0;
+            if (Indexed && !TryReadDibColors(Instance, Header, Usage, Colors, out ColorCount))
+                return false;
+
+            uint RedMask = Header.Compression == BI_BITFIELDS ? Header.RedMask : (Bpp == 16 ? 0x7C00u : 0x00FF0000u);
+            uint GreenMask = Header.Compression == BI_BITFIELDS ? Header.GreenMask : (Bpp == 16 ? 0x03E0u : 0x0000FF00u);
+            uint BlueMask = Header.Compression == BI_BITFIELDS ? Header.BlueMask : (Bpp == 16 ? 0x001Fu : 0x000000FFu);
+            if (Bpp == 32 && RedMask == 0x00FF0000 && GreenMask == 0x0000FF00 && BlueMask == 0x000000FF)
+                Masked = false;
 
             int Rows = Header.Rows;
-            int BytesPerPixel = Header.BitsPerPixel / 8;
-            int Stride = GetBitmapStride(Header.Width, 1, Header.BitsPerPixel, true);
+            int BytesPerPixel = Bpp / 8;
+            int Stride = GetBitmapStride(Header.Width, 1, Bpp, true);
             if (Header.Width <= 0 || Rows <= 0 || Stride <= 0)
                 return false;
 
@@ -2352,10 +2432,25 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                             continue;
                         }
 
+                        if (Indexed)
+                        {
+                            int Bit = SourceColumn * Bpp;
+                            int Index = (Line[Bit >> 3] >> (8 - Bpp - (Bit & 7))) & ((1 << Bpp) - 1);
+                            Target[Column] = Index < ColorCount ? Colors[Index] : 0;
+                            continue;
+                        }
+
                         int Offset = SourceColumn * BytesPerPixel;
-                        Target[Column] = BytesPerPixel == 4
-                            ? BinaryPrimitives.ReadUInt32LittleEndian(Line.Slice(Offset, 4))
-                            : (uint)(Line[Offset] | (Line[Offset + 1] << 8) | (Line[Offset + 2] << 16));
+                        uint Raw = BytesPerPixel switch
+                        {
+                            4 => BinaryPrimitives.ReadUInt32LittleEndian(Line.Slice(Offset, 4)),
+                            3 => (uint)(Line[Offset] | (Line[Offset + 1] << 8) | (Line[Offset + 2] << 16)),
+                            _ => BinaryPrimitives.ReadUInt16LittleEndian(Line.Slice(Offset, 2)),
+                        };
+
+                        Target[Column] = Masked
+                            ? (ExpandMaskedChannel(Raw, RedMask) << 16) | (ExpandMaskedChannel(Raw, GreenMask) << 8) | ExpandMaskedChannel(Raw, BlueMask)
+                            : Raw;
                     }
                 }
 

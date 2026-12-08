@@ -19,6 +19,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             int SourceHeight = unchecked((int)Instance.WinHelper.GetArg(8));
             ulong BitsAddress = Instance.WinHelper.GetArg(9);
             ulong HeaderAddress = Instance.WinHelper.GetArg(10);
+            uint Usage = (uint)Instance.WinHelper.GetArg(11);
             uint Rop = (uint)Instance.WinHelper.GetArg(12);
 
             if (!Win32kHelper.IsBlitExtentValid(DestWidth, DestHeight) || !Win32kHelper.IsBlitExtentValid(SourceWidth, SourceHeight)
@@ -35,7 +36,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             try
             {
                 Span<uint> Block = Pixels.AsSpan(0, Count);
-                Rendered = Win32kHelper.TryReadDibBlock(Instance, BitsAddress, Header, SourceX, SourceY, SourceWidth, SourceHeight, Block)
+                Rendered = Win32kHelper.TryReadDibBlock(Instance, BitsAddress, Header, Usage, SourceX, SourceY, SourceWidth, SourceHeight, Block)
                     && Win32kHelper.BlitBlockToDc(Instance, Hdc, DestX, DestY, DestWidth, DestHeight, Block, SourceWidth, SourceHeight, Rop);
             }
             finally
