@@ -5,7 +5,8 @@ namespace Brovan.Core.Emulation.OS.Windows
 {
     internal abstract class RemoteCall : ParkedIoRequest
     {
-        internal readonly RemoteGuestProcess Target;
+        // Null while an ordered call has no home to go to yet.
+        internal RemoteGuestProcess? Target;
         internal readonly SessionOperation Operation;
         internal readonly ulong Address;
         internal readonly ulong Argument;
@@ -43,6 +44,20 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         // Runs under KernelLock when the call ends, also after its thread has ended.
         internal abstract NTSTATUS Ended(BinaryEmulator Instance, MailboxOutcome Outcome, NTSTATUS Status, ulong Result, ReadOnlySpan<byte> Answer);
+
+        // Ordered calls keep one order across targets, so a call sent again never passes a later one.
+        internal virtual bool Ordered => false;
+
+        internal virtual bool TryServeHere(BinaryEmulator Instance, out NTSTATUS Status, out ulong Result, out int OutputLength)
+        {
+            Status = NTSTATUS.STATUS_SUCCESS;
+            Result = 0;
+            OutputLength = 0;
+            return false;
+        }
+
+        // True when the call did not run and goes again, to the target this sets.
+        internal virtual bool TryRetarget(BinaryEmulator Instance, MailboxOutcome Outcome, NTSTATUS Status) => false;
     }
 
     internal static class RemoteCalls
@@ -73,18 +88,40 @@ namespace Brovan.Core.Emulation.OS.Windows
             return NTSTATUS.STATUS_PENDING;
         }
 
+        // Queues a call that no thread waits on. Its Ended runs when it ends.
+        internal static void Post(BinaryEmulator Instance, RemoteCall Call)
+        {
+            Call.Deadline = Environment.TickCount64 + GuestSessionMailbox.ResponseTimeoutMilliseconds;
+            Pending.Add(Call);
+            Service(Instance);
+        }
+
+        // An Ended that posts a call adds it behind the one ending, and the outer pass reaches it.
         internal static void Service(BinaryEmulator Instance)
         {
-            long Now = Environment.TickCount64;
-            for (int Index = 0; Index < Pending.Count;)
+            if (_servicing)
+                return;
+
+            _servicing = true;
+            try
             {
-                RemoteCall Call = Pending[Index];
-                if (Advance(Instance, Call, Index, Now))
-                    Pending.RemoveAt(Index);
-                else
-                    Index++;
+                long Now = Environment.TickCount64;
+                for (int Index = 0; Index < Pending.Count;)
+                {
+                    RemoteCall Call = Pending[Index];
+                    if (Advance(Instance, Call, Index, Now))
+                        Pending.RemoveAt(Index);
+                    else
+                        Index++;
+                }
+            }
+            finally
+            {
+                _servicing = false;
             }
         }
+
+        private static bool _servicing;
 
         internal static MailboxOutcome Send(BinaryEmulator? Instance, RemoteGuestProcess Target, SessionOperation Operation, ulong Address,
             ulong Argument, ReadOnlySpan<byte> Input, Span<byte> Output, out NTSTATUS Status, out int OutputLength, out ulong Result)
@@ -173,16 +210,27 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         private static void ServiceTarget(BinaryEmulator Instance, RemoteGuestProcess Target)
         {
-            long Now = Environment.TickCount64;
-            for (int Index = 0; Index < Pending.Count; Index++)
-            {
-                RemoteCall Call = Pending[Index];
-                if (Call.Target.Incarnation.Slot != Target.Incarnation.Slot || !Call.Posted)
-                    continue;
-
-                if (Advance(Instance, Call, Index, Now))
-                    Pending.RemoveAt(Index);
+            if (_servicing)
                 return;
+
+            _servicing = true;
+            try
+            {
+                long Now = Environment.TickCount64;
+                for (int Index = 0; Index < Pending.Count; Index++)
+                {
+                    RemoteCall Call = Pending[Index];
+                    if (Call.Target == null || Call.Target.Incarnation.Slot != Target.Incarnation.Slot || !Call.Posted)
+                        continue;
+
+                    if (Advance(Instance, Call, Index, Now))
+                        Pending.RemoveAt(Index);
+                    return;
+                }
+            }
+            finally
+            {
+                _servicing = false;
             }
         }
 
@@ -190,8 +238,17 @@ namespace Brovan.Core.Emulation.OS.Windows
         {
             if (!Call.Posted)
             {
-                if (HasEarlierCall(Call.Target, Index))
+                if (HasEarlierCall(Call, Index))
                     return EndIfLate(Instance, Call, Now);
+
+                if (Call.TryServeHere(Instance, out NTSTATUS Here, out ulong HereResult, out int HereLength))
+                {
+                    Call.Certainty = MailboxCertainty.Ran;
+                    return End(Instance, Call, MailboxOutcome.Answered, Here, HereResult, HereLength);
+                }
+
+                if (Call.Target == null)
+                    return false;
 
                 GuestSessionMailbox.Claim Claimed = GuestSessionMailbox.TryPost(Call.Target.Incarnation, Call.Operation, Call.Address, Call.Argument, Call.Input,
                     Call.Output.Length, out Call.Sequence);
@@ -203,7 +260,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                     case GuestSessionMailbox.Claim.Busy:
                         return EndIfLate(Instance, Call, Now);
                     default:
-                        return End(Instance, Call, Refusal(Claimed));
+                        return !Call.TryRetarget(Instance, Refusal(Claimed), NTSTATUS.STATUS_SUCCESS) && End(Instance, Call, Refusal(Claimed));
                 }
             }
 
@@ -211,14 +268,22 @@ namespace Brovan.Core.Emulation.OS.Windows
                     out Call.Certainty, out NTSTATUS Status, out int OutputLength, out ulong Result, out _))
                 return false;
 
+            bool NotServed = Call.Certainty == MailboxCertainty.NotRun || (Outcome == MailboxOutcome.Answered && Status == NTSTATUS.STATUS_RETRY);
+            if (NotServed && Call.TryRetarget(Instance, Outcome, Status))
+            {
+                Call.Posted = false;
+                return false;
+            }
+
             return End(Instance, Call, Outcome, Status, Result, OutputLength);
         }
 
-        private static bool HasEarlierCall(RemoteGuestProcess Target, int Index)
+        private static bool HasEarlierCall(RemoteCall Call, int Index)
         {
             for (int Earlier = 0; Earlier < Index; Earlier++)
             {
-                if (Pending[Earlier].Target.Incarnation.Slot == Target.Incarnation.Slot)
+                RemoteCall Other = Pending[Earlier];
+                if (Call.Ordered ? Other.Ordered : Other.Target != null && Call.Target != null && Other.Target.Incarnation.Slot == Call.Target.Incarnation.Slot)
                     return true;
             }
 

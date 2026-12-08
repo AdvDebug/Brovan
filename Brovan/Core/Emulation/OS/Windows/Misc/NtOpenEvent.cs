@@ -30,6 +30,9 @@ namespace Brovan.Core.Emulation.OS.Windows
             uint Attributes = Instance.WinHelper.ReadObjectAttributesFlags(ObjectAttributesPtr);
             if (!Instance.WinHelper.TryLookupNameForOpen(FullName, Attributes, out WinEvent? Ev, out NTSTATUS Status))
             {
+                if (Status == NTSTATUS.STATUS_OBJECT_NAME_NOT_FOUND && SharedObjectClient.Covers(Instance, FullName))
+                    return SharedObjectClient.CheckKind(Instance, FullName, Attributes, true, SharedObjectClient.NotFound);
+
                 if ((Instance.Settings.Flags & LogFlags.Syscall) != 0)
                     Instance.TriggerEventMessage($"[!] NtOpenEvent: no event named \"{FullName}\".", LogFlags.Syscall);
 

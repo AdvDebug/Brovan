@@ -66,6 +66,9 @@ namespace Brovan.Core.Settings
 
         public static int VulkanWaitThreads { get; private set; }
 
+        // Pending shared waits plus results not yet acknowledged, per member, in the shared-object home.
+        public static int SharedObjectWaitsPerSlot { get; private set; }
+
         // Host threads for parked Vulkan calls. A queued or running call holds a 1 MB arena.
         public static int VulkanHostCallThreads { get; private set; }
 
@@ -232,6 +235,7 @@ namespace Brovan.Core.Settings
             KernelReadViewBytes = (long)Megabytes(Pick(Off: 256, Minimal: 192, Medium: 128, High: 64, Aggressive: 32));
             KernelFileCells = (int)Pick(Off: 512, Minimal: 384, Medium: 256, High: 128, Aggressive: 64);
             VulkanWaitThreads = (int)Pick(Off: 8, Minimal: 8, Medium: 6, High: 4, Aggressive: 2);
+            SharedObjectWaitsPerSlot = (int)Pick(Off: 4096, Minimal: 4096, Medium: 2048, High: 1024, Aggressive: 512);
             VulkanHostCallThreads = (int)Pick(Off: 4, Minimal: 4, Medium: 3, High: 2, Aggressive: 1);
             VulkanHostCallQueue = (int)Pick(Off: 16, Minimal: 16, Medium: 8, High: 4, Aggressive: 2);
             VulkanRetiredReleases = (int)Pick(Off: 65536, Minimal: 32768, Medium: 16384, High: 8192, Aggressive: 4096);

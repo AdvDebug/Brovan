@@ -14,6 +14,20 @@ namespace Brovan.Core.Emulation.OS.Windows
         FreeMemory = 7,
         ProtectMemory = 8,
         ReceiveHandle = 9,
+
+        // Served by the shared-object home (SharedObjectHome).
+        ObjectCreateOrOpen = 10,
+        ObjectLookupKind = 11,
+        ObjectCommit = 12,
+        ObjectUnreserve = 13,
+        ObjectClose = 14,
+        ObjectRelease = 15,
+        ObjectQuery = 16,
+        ObjectTryWait = 17,
+        ObjectWait = 18,
+        ObjectCancel = 19,
+        ObjectCollect = 20,
+        ObjectThreadEnd = 21,
     }
 
     internal enum MailboxOutcome
@@ -207,8 +221,10 @@ namespace Brovan.Core.Emulation.OS.Windows
         /// <see cref="SessionOperation.ReadMemory"/>, and how many it sent otherwise.
         /// </summary>
         /// <param name="Payload">The lane's payload area. It holds the request, and the answer is written over it.</param>
-        internal static bool TryReceive(out SessionOperation Operation, out ulong Address, out ulong Argument, out int Length, out Span<byte> Payload)
+        internal static bool TryReceive(out MemberIncarnation Sender, out SessionOperation Operation, out ulong Address, out ulong Argument, out int Length,
+            out Span<byte> Payload)
         {
+            Sender = default;
             Operation = SessionOperation.None;
             Address = 0;
             Argument = 0;
@@ -233,7 +249,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             {
                 int Index = (_nextLane + i) % LaneCount;
                 int Lane = LaneOffset(Target, Index);
-                if (!MailboxLane.TryBegin(Mapping, Lane, Own, out ulong Token, out Operation, out Address, out Argument, out Length))
+                if (!MailboxLane.TryBegin(Mapping, Lane, Own, out ulong Token, out Sender, out Operation, out Address, out Argument, out Length))
                     continue;
 
                 Length = Math.Min(Length, MaxPayloadBytes);

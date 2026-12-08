@@ -435,6 +435,7 @@ namespace Brovan.Core.Emulation
         private int IdleWorkers;
         private int ParkWaiters;
         private int DispatchedThreads;
+        private int DeferredWaitChecks;
         private int SmpWorkerCount;
 
         // A hook that runs inside its processor's run takes its concurrent path only while this is true.
@@ -3441,6 +3442,7 @@ namespace Brovan.Core.Emulation
                 return false;
 
             Worker.DeferredWaits.Add((Thread, Thread.WaitGeneration));
+            DeferredWaitChecks++;
             return true;
         }
 
@@ -3468,10 +3470,10 @@ namespace Brovan.Core.Emulation
                 }
 
                 EarliestWaitDeadline = EarliestDeadline;
+                DeferredWaitChecks -= Self.DeferredWaits.Count;
+                Self.DeferredWaits.Clear();
                 NoteHold(HoldSite.DeferredWaitCheck, Mark);
             }
-
-            Self.DeferredWaits.Clear();
         }
 
         private bool UpdateMlfqWakeups(Queue<int>[] ReadyQueues, HashSet<int> InQueue, int Levels, long SchedulerTick)
@@ -4033,6 +4035,7 @@ namespace Brovan.Core.Emulation
             IdleWorkers = 0;
             ParkWaiters = 0;
             DispatchedThreads = 0;
+            DeferredWaitChecks = 0;
             foreach (EmulatedThread Dispatched in Threads.Values)
                 Dispatched.HostWorker = -1;
 
@@ -4274,8 +4277,10 @@ namespace Brovan.Core.Emulation
 
                             // A process created suspended has no runnable thread by design, and it still has to serve
                             // session requests until its creator resumes it. A slice on another worker can still make
-                            // threads runnable, and a thread made ready since the dispatch runs on the next pass.
-                            if ((StartSuspendedApplied && !StartSuspendedReleased) || DispatchedThreads != 0 || InQueue.Count != 0)
+                            // threads runnable, and a thread made ready since the dispatch runs on the next pass. A wait
+                            // check that a scan deferred to its worker can also make one ready.
+                            if ((StartSuspendedApplied && !StartSuspendedReleased) || DispatchedThreads != 0 || DeferredWaitChecks != 0
+                                || InQueue.Count != 0)
                                 WaitMs = InQueue.Count != 0 ? 0 : IdleWaitSliceMs;
                             else if (!HasLiveMlfqThread())
                             {
@@ -4283,6 +4288,9 @@ namespace Brovan.Core.Emulation
                                 if (Debug)
                                     TriggerDebugMessage($"scheduler: finished no live threads total={_schedulerTotal} slices={_schedulerSlices}");
                             }
+                            // A wait that another worker completed after the scan above is seen on the next pass.
+                            else if (WakeSignal.Current != LastScannedWakeEpoch)
+                                WaitMs = 0;
                             else if (TryGetNextWaitSleepMs(out int SleepMs, int.MaxValue))
                             {
                                 if (Debug)

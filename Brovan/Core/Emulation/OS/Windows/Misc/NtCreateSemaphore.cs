@@ -40,6 +40,15 @@ namespace Brovan.Core.Emulation.OS.Windows
                     return Status;
 
                 AccessMask Permissions = (AccessMask)(uint)DesiredAccess;
+                if (Existing == null && SharedObjectClient.Covers(Instance, Name))
+                {
+                    return SharedObjectClient.CheckKind(Instance, Name, Attributes, false, () =>
+                    {
+                        WinHandle Created = Instance.WinHelper.CreateSemaphoreHandle(Name, InitialCount, MaximumCount, Permissions);
+                        return Instance.WinHelper.WritePointer(SemaphoreHandlePtr, Created.Handle) ? NTSTATUS.STATUS_SUCCESS : NTSTATUS.STATUS_ACCESS_VIOLATION;
+                    });
+                }
+
                 WinHandle Handle = Existing != null
                     ? Instance.WinHelper.OpenObjectHandle(Existing, Permissions)
                     : Instance.WinHelper.CreateSemaphoreHandle(Name, InitialCount, MaximumCount, Permissions);

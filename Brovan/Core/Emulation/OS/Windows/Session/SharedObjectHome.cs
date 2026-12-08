@@ -1,0 +1,551 @@
+using System.Buffers.Binary;
+using System.Text;
+using Brovan.Core.Helpers;
+using Brovan.Core.Settings;
+
+namespace Brovan.Core.Emulation.OS.Windows
+{
+    /// <summary>
+    /// The one member that owns the session's shared named objects, and the word in objects.bin that names it.
+    /// Every request runs under the home's KernelLock, so the table needs no lock of its own.
+    /// </summary>
+    internal static class SharedObjectHome
+    {
+        private const string FileName = "objects.bin";
+
+        private const int StateOffset = 0x00;
+        private const int SlotOffset = 0x04;
+        private const int HolderOffset = 0x08;
+        private const int EpochOffset = 0x10;
+        private const int ProcessIdOffset = 0x18;
+        private const int GenerationOffset = 0x20;
+        private const int TableEpochOffset = 0x28;
+        private const ulong WritingBit = 1UL << 63;
+        private const int ResultWordsOffset = 0x40;
+        private const int HeaderSize = ResultWordsOffset + GuestSession.SlotCount * 8;
+
+        internal const uint StateNone = 0;
+        internal const uint StateServing = 1;
+        internal const uint StateHandover = 2;
+        internal const uint StateLost = 3;
+
+        private const int CreateHeaderBytes = 16;
+        private const int ResultBytes = 20;
+
+        private static readonly object Sync = new();
+        private static SessionMapping? _mapping;
+        private static bool _unavailable;
+        private static SharedObjectTable? _table;
+        private static long _nextExpiry = long.MaxValue;
+        private static long _nextSweep;
+        private static readonly HashSet<MemberIncarnation> _members = new();
+
+        private const string HandoverFileName = "objects.handover";
+        private const int SweepMilliseconds = 50;
+
+        internal static readonly bool Disabled = Environment.GetEnvironmentVariable("BROVAN_NO_SHARED_OBJECTS") == "1";
+
+        internal static bool IsHome => Volatile.Read(ref _table) != null;
+
+        internal static bool Serves(SessionOperation Operation) => Operation >= SessionOperation.ObjectCreateOrOpen && Operation <= SessionOperation.ObjectThreadEnd;
+
+        // Without the session lock. The generation read twice rejects a word that changed under the read.
+        internal static bool TryReadHome(out MemberIncarnation Home, out uint ProcessId, out uint State, out ulong Generation)
+        {
+            Home = default;
+            ProcessId = 0;
+            State = StateNone;
+            Generation = 0;
+            SessionMapping? Mapping = Open();
+            if (Mapping == null)
+                return false;
+
+            for (int Attempt = 0; Attempt < 4; Attempt++)
+            {
+                Generation = Mapping.ReadUInt64(GenerationOffset);
+                if ((Generation >> 63) != 0)
+                    continue;
+
+                State = Mapping.ReadUInt32(StateOffset);
+                Home = new MemberIncarnation((int)Mapping.ReadUInt32(SlotOffset), Mapping.ReadUInt64(HolderOffset), Mapping.ReadUInt64(EpochOffset));
+                ProcessId = Mapping.ReadUInt32(ProcessIdOffset);
+                Interlocked.MemoryBarrier();
+                if (Mapping.ReadUInt64(GenerationOffset) == Generation)
+                    return true;
+            }
+
+            return false;
+        }
+
+        /// <summary>
+        /// Makes this member the home when the session has none, or when the home has no mailbox any more.
+        /// The caller holds KernelLock. Never waits for the session lock.
+        /// </summary>
+        internal static bool TryClaim(BinaryEmulator Instance)
+        {
+            if (IsHome)
+                return true;
+
+            MemberIncarnation Own = GuestSession.OwnIncarnation;
+            SessionMapping? Mapping = Open();
+            if (Own.Slot < 0 || Mapping == null)
+                return false;
+
+            using SessionLock Lock = GuestSession.TryAcquire();
+            if (!Lock.Held || !GuestSession.HasMailboxLocked(Own))
+                return false;
+
+            uint State = Mapping.ReadUInt32(StateOffset);
+            MemberIncarnation Home = new MemberIncarnation((int)Mapping.ReadUInt32(SlotOffset), Mapping.ReadUInt64(HolderOffset), Mapping.ReadUInt64(EpochOffset));
+            if (State == StateServing && GuestSession.HasMailboxLocked(Home))
+                return false;
+
+            ulong Generation = (Mapping.ReadUInt64(GenerationOffset) & ~WritingBit) + 1;
+            SharedObjectTable? Table = State == StateHandover ? LoadHandover() : null;
+            if (Table == null && State != StateNone)
+                Utils.LogError("[SharedObjectHome] The previous home was lost. Its shared objects fail with STATUS_INVALID_HANDLE.");
+
+            Table ??= new SharedObjectTable(Clock, MemoryBudget.SharedObjectWaitsPerSlot, Generation);
+            SharedObjectTable Served = Table;
+            Table.ResultAdded = Member => PublishResult(Served, Member);
+
+            Mapping.WriteUInt64(GenerationOffset, Generation | WritingBit);
+            Mapping.WriteUInt32(SlotOffset, (uint)Own.Slot);
+            Mapping.WriteUInt64(HolderOffset, Own.Holder);
+            Mapping.WriteUInt64(EpochOffset, Own.Epoch);
+            Mapping.WriteUInt32(ProcessIdOffset, Instance.WinHelper.PID);
+            Mapping.WriteUInt64(TableEpochOffset, Table.Epoch);
+            Mapping.WriteUInt32(StateOffset, StateServing);
+            Mapping.WriteUInt64(GenerationOffset, Generation);
+            Volatile.Write(ref _nextExpiry, long.MinValue);
+            Volatile.Write(ref _table, Table);
+
+            // A ring the previous home sent may have gone before this member took the role.
+            _members.Clear();
+            Table.ListMembers(_members);
+            foreach (MemberIncarnation Member in _members)
+            {
+                if (Table.LastResult(Member) != 0)
+                    PublishResult(Table, Member);
+            }
+
+            SessionPump.RingAll();
+            return true;
+        }
+
+        private static readonly Func<long> Clock = static () => Environment.TickCount64;
+
+        private static string HandoverPath => Path.Combine(GuestSession.Directory, HandoverFileName);
+
+        private static SharedObjectTable? LoadHandover()
+        {
+            try
+            {
+                using FileStream Stream = new FileStream(HandoverPath, FileMode.Open, FileAccess.Read, FileShare.Read);
+                using BinaryReader Reader = new BinaryReader(Stream, Encoding.UTF8);
+                return SharedObjectTable.Load(Reader, Clock, MemoryBudget.SharedObjectWaitsPerSlot);
+            }
+            catch (Exception Error) when (Error is IOException || Error is UnauthorizedAccessException)
+            {
+                Utils.LogError($"[SharedObjectHome] Reading the handover failed: {Error.Message}");
+                return null;
+            }
+        }
+
+        /// <summary>
+        /// Gives the role to the next member that claims it. Runs when the guest ends, before the mailbox retires, so a
+        /// request still posted here ends NotRun and goes to the next home.
+        /// </summary>
+        internal static void HandOver(BinaryEmulator Instance)
+        {
+            SharedObjectTable? Table;
+            using (Instance.KernelLock.EnterScope())
+                Table = Interlocked.Exchange(ref _table, null);
+
+            SessionMapping? Mapping = Open();
+            if (Table == null || Mapping == null)
+                return;
+
+            Table.Sweep(GuestSession.OwnIncarnation);
+            using SessionLock Lock = GuestSession.Acquire();
+            if (!Lock.Held)
+            {
+                Utils.LogError("[SharedObjectHome] The session lock was not taken, so the shared objects were not handed over.");
+                return;
+            }
+
+            uint State = StateLost;
+            if (!Table.IsEmpty)
+            {
+                try
+                {
+                    using (FileStream Stream = new FileStream(HandoverPath, FileMode.Create, FileAccess.Write, FileShare.None))
+                    using (BinaryWriter Writer = new BinaryWriter(Stream, Encoding.UTF8))
+                        Table.Save(Writer);
+                    State = StateHandover;
+                }
+                catch (Exception Error) when (Error is IOException || Error is UnauthorizedAccessException)
+                {
+                    Utils.LogError($"[SharedObjectHome] Writing the handover failed: {Error.Message}");
+                }
+            }
+            else
+            {
+                State = StateNone;
+            }
+
+            ulong Generation = (Mapping.ReadUInt64(GenerationOffset) & ~WritingBit) + 1;
+            Mapping.WriteUInt64(GenerationOffset, Generation | WritingBit);
+            Mapping.WriteUInt32(StateOffset, State);
+            Mapping.WriteUInt64(GenerationOffset, Generation);
+            SessionPump.RingAll();
+        }
+
+        // The members whose mailbox ended lose their holds and waits, and what they own is abandoned.
+        internal static void SweepEnded()
+        {
+            Volatile.Write(ref _nextSweep, Environment.TickCount64 + SweepMilliseconds);
+            SharedObjectTable? Table = Volatile.Read(ref _table);
+            if (Table == null)
+                return;
+
+            _members.Clear();
+            Table.ListMembers(_members);
+            _members.Remove(GuestSession.OwnIncarnation);
+            if (_members.Count == 0)
+                return;
+
+            using SessionLock Lock = GuestSession.TryAcquire();
+            if (!Lock.Held)
+                return;
+
+            foreach (MemberIncarnation Member in _members)
+            {
+                if (!GuestSession.HasMailboxLocked(Member))
+                    Table.Sweep(Member);
+            }
+        }
+
+        internal static bool SweepDue => IsHome && Environment.TickCount64 >= Volatile.Read(ref _nextSweep);
+
+        internal static void Close()
+        {
+            lock (Sync)
+            {
+                _mapping?.Dispose();
+                _mapping = null;
+                _unavailable = true;
+            }
+        }
+
+        // Changes only when a home starts over without the previous table.
+        internal static ulong TableEpoch => Open()?.ReadUInt64(TableEpochOffset) ?? 0;
+
+        internal static ulong ResultWord(int Slot)
+        {
+            SessionMapping? Mapping = Open();
+            return Mapping == null || (uint)Slot >= GuestSession.SlotCount ? 0 : Mapping.ReadUInt64(ResultWordsOffset + Slot * 8);
+        }
+
+        /// <summary>
+        /// Runs one shared-object request for <paramref name="Sender"/>. STATUS_RETRY means this member is not the home,
+        /// so the request did not run and the sender sends it to the home it reads next.
+        /// </summary>
+        internal static NTSTATUS Serve(BinaryEmulator Instance, in MemberIncarnation Sender, SessionOperation Operation, ulong Address, ulong Argument,
+            ReadOnlySpan<byte> Input, Span<byte> Output, out ulong Result, out int OutputLength)
+        {
+            Result = 0;
+            OutputLength = 0;
+            SharedObjectTable? Table = Volatile.Read(ref _table);
+            if (Table == null || Sender.Slot < 0)
+                return NTSTATUS.STATUS_RETRY;
+
+            if (Input.Length < 8)
+                return NTSTATUS.STATUS_INVALID_PARAMETER;
+
+            SharedOwner Caller = new SharedOwner(Sender, BinaryPrimitives.ReadUInt32LittleEndian(Input), BinaryPrimitives.ReadUInt32LittleEndian(Input.Slice(4)));
+            ReadOnlySpan<byte> Body = Input.Slice(8);
+            int Id = (int)Address;
+            uint Generation = (uint)Argument;
+
+            switch (Operation)
+            {
+                case SessionOperation.ObjectCreateOrOpen:
+                {
+                    if (!TryReadName(Body, out SharedObjectKind Kind, out SharedDisposition Disposition, out bool IgnoreCase, out bool InitialOwner, out string Name,
+                            out string? Shadow))
+                        return NTSTATUS.STATUS_INVALID_PARAMETER;
+
+                    NTSTATUS Status = Table.CreateOrOpen(Caller, Kind, Name, IgnoreCase, Disposition, InitialOwner, out int Created, out uint CreatedGeneration,
+                        out ulong Reservation);
+                    if (Status == NTSTATUS.STATUS_OBJECT_NAME_NOT_FOUND && Shadow != null && Disposition == SharedDisposition.Open)
+                    {
+                        Status = Table.CreateOrOpen(Caller, Kind, Shadow, IgnoreCase, Disposition, InitialOwner, out Created, out CreatedGeneration, out Reservation);
+                        Result = 1;
+                    }
+
+                    if (Output.Length < 24)
+                        return NTSTATUS.STATUS_BUFFER_TOO_SMALL;
+
+                    BinaryPrimitives.WriteInt32LittleEndian(Output, Created);
+                    BinaryPrimitives.WriteUInt32LittleEndian(Output.Slice(4), CreatedGeneration);
+                    BinaryPrimitives.WriteUInt64LittleEndian(Output.Slice(8), Reservation);
+                    BinaryPrimitives.WriteUInt64LittleEndian(Output.Slice(16), Table.Epoch);
+                    OutputLength = 24;
+                    return Status;
+                }
+
+                case SessionOperation.ObjectLookupKind:
+                {
+                    if (!TryReadName(Body, out _, out _, out bool IgnoreCase, out _, out string Name, out string? Shadow))
+                        return NTSTATUS.STATUS_INVALID_PARAMETER;
+
+                    SharedObjectKind Found = Table.LookupKind(Name, IgnoreCase);
+                    if (Found == SharedObjectKind.None && Shadow != null)
+                        Found = Table.LookupKind(Shadow, IgnoreCase);
+
+                    Result = (ulong)Found;
+                    return NTSTATUS.STATUS_SUCCESS;
+                }
+
+                case SessionOperation.ObjectCommit:
+                    Table.Commit(Sender, Argument);
+                    return NTSTATUS.STATUS_SUCCESS;
+
+                case SessionOperation.ObjectUnreserve:
+                    Table.Unreserve(Sender, Argument);
+                    return NTSTATUS.STATUS_SUCCESS;
+
+                case SessionOperation.ObjectClose:
+                    return Table.Close(Sender, Id, Generation);
+
+                case SessionOperation.ObjectRelease:
+                {
+                    NTSTATUS Status = Table.Release(Caller, Id, Generation, out int Previous);
+                    Result = (ulong)(long)Previous;
+                    return Status;
+                }
+
+                case SessionOperation.ObjectQuery:
+                {
+                    NTSTATUS Status = Table.Query(Caller, Id, Generation, out SharedMutexState State);
+                    if (Status != NTSTATUS.STATUS_SUCCESS)
+                        return Status;
+                    if (Output.Length < 16)
+                        return NTSTATUS.STATUS_BUFFER_TOO_SMALL;
+
+                    BinaryPrimitives.WriteInt32LittleEndian(Output, State.CurrentCount);
+                    Output[4] = State.OwnedByCaller ? (byte)1 : (byte)0;
+                    Output[5] = State.Abandoned ? (byte)1 : (byte)0;
+                    BinaryPrimitives.WriteUInt32LittleEndian(Output.Slice(8), State.OwnerProcessId);
+                    BinaryPrimitives.WriteUInt32LittleEndian(Output.Slice(12), State.OwnerThreadId);
+                    OutputLength = 16;
+                    return NTSTATUS.STATUS_SUCCESS;
+                }
+
+                case SessionOperation.ObjectTryWait:
+                case SessionOperation.ObjectWait:
+                {
+                    if (!TryReadObjects(Body, out bool All, out ulong Sequence, out long Deadline, out (int Id, uint Generation)[] Objects))
+                        return NTSTATUS.STATUS_INVALID_PARAMETER;
+
+                    if (Operation == SessionOperation.ObjectTryWait)
+                        return Table.TryWait(Caller, Objects, All);
+
+                    NTSTATUS Status = Table.Wait(Caller, Sequence, Objects, All, Deadline);
+                    if (Status == NTSTATUS.STATUS_PENDING && Deadline < Volatile.Read(ref _nextExpiry))
+                        Volatile.Write(ref _nextExpiry, Deadline);
+                    if (Status == NTSTATUS.STATUS_PENDING)
+                        Result = Table.Epoch;
+                    return Status;
+                }
+
+                case SessionOperation.ObjectCancel:
+                {
+                    if (Table.Cancel(Sender, Argument, out SharedResult Won))
+                        return NTSTATUS.STATUS_CANCELLED;
+
+                    Result = (uint)Won.Status;
+                    return NTSTATUS.STATUS_SUCCESS;
+                }
+
+                case SessionOperation.ObjectCollect:
+                {
+                    List<SharedResult> Results = new List<SharedResult>();
+                    Table.Collect(Sender, Argument, Output.Length / ResultBytes, Results);
+                    for (int Index = 0; Index < Results.Count; Index++)
+                    {
+                        Span<byte> Slot = Output.Slice(Index * ResultBytes, ResultBytes);
+                        BinaryPrimitives.WriteUInt64LittleEndian(Slot, Results[Index].ResultSequence);
+                        BinaryPrimitives.WriteUInt64LittleEndian(Slot.Slice(8), Results[Index].WaitSequence);
+                        BinaryPrimitives.WriteUInt32LittleEndian(Slot.Slice(16), (uint)Results[Index].Status);
+                    }
+
+                    OutputLength = Results.Count * ResultBytes;
+                    Result = (ulong)Results.Count;
+                    return NTSTATUS.STATUS_SUCCESS;
+                }
+
+                case SessionOperation.ObjectThreadEnd:
+                    Table.ThreadEnd(Sender, Caller.ThreadId);
+                    return NTSTATUS.STATUS_SUCCESS;
+            }
+
+            return NTSTATUS.STATUS_NOT_SUPPORTED;
+        }
+
+        // Ends every pending wait whose deadline passed, and keeps the next deadline.
+        internal static void Expire() => Volatile.Write(ref _nextExpiry, Volatile.Read(ref _table)?.Expire() ?? long.MaxValue);
+
+        internal static bool ExpireDue => Environment.TickCount64 >= Volatile.Read(ref _nextExpiry);
+
+        // A member's mailbox ended, so its holds, waits and results go.
+        internal static void Sweep(in MemberIncarnation Member) => Volatile.Read(ref _table)?.Sweep(Member);
+
+        internal static int NameSize(string Name, string? Shadow) => CreateHeaderBytes + Name.Length * 2 + (Shadow?.Length ?? 0) * 2;
+
+        // The shadow name is the second place an open looks, as ObpLookupObjectName does.
+        internal static int EncodeName(Span<byte> Destination, SharedObjectKind Kind, SharedDisposition Disposition, bool IgnoreCase, bool InitialOwner, string Name,
+            string? Shadow)
+        {
+            int Needed = NameSize(Name, Shadow);
+            if (Destination.Length < Needed)
+                return -1;
+
+            Destination.Slice(0, CreateHeaderBytes).Clear();
+            Destination[0] = (byte)Kind;
+            Destination[1] = (byte)Disposition;
+            Destination[2] = (byte)((IgnoreCase ? 1 : 0) | (InitialOwner ? 2 : 0));
+            BinaryPrimitives.WriteInt32LittleEndian(Destination.Slice(4), Name.Length * 2);
+            BinaryPrimitives.WriteInt32LittleEndian(Destination.Slice(8), (Shadow?.Length ?? 0) * 2);
+            Encoding.Unicode.GetBytes(Name, Destination.Slice(CreateHeaderBytes));
+            if (Shadow != null)
+                Encoding.Unicode.GetBytes(Shadow, Destination.Slice(CreateHeaderBytes + Name.Length * 2));
+            return Needed;
+        }
+
+        internal static bool TryDecodeMutexState(ReadOnlySpan<byte> Source, out SharedMutexState State)
+        {
+            State = default;
+            if (Source.Length < 16)
+                return false;
+
+            State = new SharedMutexState(BinaryPrimitives.ReadInt32LittleEndian(Source), Source[4] != 0, Source[5] != 0,
+                BinaryPrimitives.ReadUInt32LittleEndian(Source.Slice(8)), BinaryPrimitives.ReadUInt32LittleEndian(Source.Slice(12)));
+            return true;
+        }
+
+        internal static int EncodeObjects(Span<byte> Destination, bool All, ulong Sequence, long Deadline, ReadOnlySpan<(int Id, uint Generation)> Objects)
+        {
+            int Needed = 24 + Objects.Length * 8;
+            if (Destination.Length < Needed)
+                return -1;
+
+            Destination[0] = All ? (byte)1 : (byte)0;
+            Destination.Slice(1, 3).Clear();
+            BinaryPrimitives.WriteInt32LittleEndian(Destination.Slice(4), Objects.Length);
+            BinaryPrimitives.WriteUInt64LittleEndian(Destination.Slice(8), Sequence);
+            BinaryPrimitives.WriteInt64LittleEndian(Destination.Slice(16), Deadline);
+            for (int Index = 0; Index < Objects.Length; Index++)
+            {
+                BinaryPrimitives.WriteInt32LittleEndian(Destination.Slice(24 + Index * 8), Objects[Index].Id);
+                BinaryPrimitives.WriteUInt32LittleEndian(Destination.Slice(28 + Index * 8), Objects[Index].Generation);
+            }
+
+            return Needed;
+        }
+
+        internal static void DecodeResult(ReadOnlySpan<byte> Source, out SharedResult Result)
+            => Result = new SharedResult(BinaryPrimitives.ReadUInt64LittleEndian(Source), BinaryPrimitives.ReadUInt64LittleEndian(Source.Slice(8)),
+                (NTSTATUS)BinaryPrimitives.ReadUInt32LittleEndian(Source.Slice(16)));
+
+        internal const int ResultSize = ResultBytes;
+
+        private static bool TryReadName(ReadOnlySpan<byte> Body, out SharedObjectKind Kind, out SharedDisposition Disposition, out bool IgnoreCase,
+            out bool InitialOwner, out string Name, out string? Shadow)
+        {
+            Kind = SharedObjectKind.None;
+            Disposition = SharedDisposition.Open;
+            IgnoreCase = false;
+            InitialOwner = false;
+            Name = string.Empty;
+            Shadow = null;
+            if (Body.Length < CreateHeaderBytes)
+                return false;
+
+            int Bytes = BinaryPrimitives.ReadInt32LittleEndian(Body.Slice(4));
+            int ShadowBytes = BinaryPrimitives.ReadInt32LittleEndian(Body.Slice(8));
+            if (Bytes <= 0 || (Bytes & 1) != 0 || Bytes > Body.Length - CreateHeaderBytes)
+                return false;
+            if (ShadowBytes < 0 || (ShadowBytes & 1) != 0 || ShadowBytes > Body.Length - CreateHeaderBytes - Bytes)
+                return false;
+
+            Kind = (SharedObjectKind)Body[0];
+            Disposition = (SharedDisposition)Body[1];
+            IgnoreCase = (Body[2] & 1) != 0;
+            InitialOwner = (Body[2] & 2) != 0;
+            Name = Encoding.Unicode.GetString(Body.Slice(CreateHeaderBytes, Bytes));
+            if (ShadowBytes != 0)
+                Shadow = Encoding.Unicode.GetString(Body.Slice(CreateHeaderBytes + Bytes, ShadowBytes));
+            return Kind == SharedObjectKind.Mutex && Disposition <= SharedDisposition.Open;
+        }
+
+        private static bool TryReadObjects(ReadOnlySpan<byte> Body, out bool All, out ulong Sequence, out long Deadline, out (int Id, uint Generation)[] Objects)
+        {
+            All = false;
+            Sequence = 0;
+            Deadline = 0;
+            Objects = Array.Empty<(int, uint)>();
+            if (Body.Length < 24)
+                return false;
+
+            int Count = BinaryPrimitives.ReadInt32LittleEndian(Body.Slice(4));
+            if (Count <= 0 || Count > 64 || Count > (Body.Length - 24) / 8)
+                return false;
+
+            All = Body[0] != 0;
+            Sequence = BinaryPrimitives.ReadUInt64LittleEndian(Body.Slice(8));
+            Deadline = BinaryPrimitives.ReadInt64LittleEndian(Body.Slice(16));
+            Objects = new (int, uint)[Count];
+            for (int Index = 0; Index < Count; Index++)
+                Objects[Index] = (BinaryPrimitives.ReadInt32LittleEndian(Body.Slice(24 + Index * 8)), BinaryPrimitives.ReadUInt32LittleEndian(Body.Slice(28 + Index * 8)));
+
+            return true;
+        }
+
+        // The home is the only writer of these words. A home that hands over publishes what its own sweep decided.
+        private static void PublishResult(SharedObjectTable Table, MemberIncarnation Member)
+        {
+            SessionMapping? Mapping = Open();
+            if (Mapping == null || (uint)Member.Slot >= GuestSession.SlotCount)
+                return;
+
+            Mapping.WriteUInt64(ResultWordsOffset + Member.Slot * 8, Table.LastResult(Member));
+            SessionPump.Ring(Member.Slot);
+        }
+
+        private static SessionMapping? Open()
+        {
+            lock (Sync)
+            {
+                if (_mapping != null || _unavailable)
+                    return _mapping;
+
+                try
+                {
+                    System.IO.Directory.CreateDirectory(GuestSession.Directory);
+                }
+                catch (Exception Error) when (Error is IOException || Error is UnauthorizedAccessException)
+                {
+                    Utils.LogError($"[SharedObjectHome] Unavailable: {Error.Message}");
+                    _unavailable = true;
+                    return null;
+                }
+
+                _mapping = SessionMapping.OpenFile(Path.Combine(GuestSession.Directory, FileName), FileMode.OpenOrCreate, HeaderSize);
+                _unavailable = _mapping == null;
+                return _mapping;
+            }
+        }
+    }
+}

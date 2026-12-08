@@ -47,7 +47,7 @@ namespace Brovan.Tests
 
         private ulong Begin()
         {
-            Assert.True(MailboxLane.TryBegin(_target, Lane, Target, out ulong Token, out SessionOperation Operation, out _, out _, out int Got));
+            Assert.True(MailboxLane.TryBegin(_target, Lane, Target, out ulong Token, out _, out SessionOperation Operation, out _, out _, out int Got));
             Assert.Equal(SessionOperation.WriteMemory, Operation);
             Assert.Equal(4, Got);
             return Token;
@@ -95,7 +95,7 @@ namespace Brovan.Tests
         {
             Post();
             MemberIncarnation Successor = new MemberIncarnation(Target.Slot, 0x3333, Target.Epoch + 1);
-            Assert.False(MailboxLane.TryBegin(_target, Lane, Successor, out _, out _, out _, out _, out _));
+            Assert.False(MailboxLane.TryBegin(_target, Lane, Successor, out _, out _, out _, out _, out _, out _));
         }
 
         [Fact]
@@ -103,7 +103,7 @@ namespace Brovan.Tests
         {
             ulong Token = Post();
             Assert.Equal(MailboxLane.Take.NotRun, MailboxLane.Abandon(_sender, Lane, Token, Payload(_sender), new byte[8], out _, out _, out _));
-            Assert.False(MailboxLane.TryBegin(_target, Lane, Target, out _, out _, out _, out _, out _));
+            Assert.False(MailboxLane.TryBegin(_target, Lane, Target, out _, out _, out _, out _, out _, out _));
             Assert.Equal(MailboxLane.State.Free, StateNow);
         }
 
@@ -260,7 +260,7 @@ namespace Brovan.Tests
             bool Began = false;
             RunPaused("fence-target", () => MailboxLane.FenceTarget(_sender, Lane, Target, true), () =>
             {
-                Began = MailboxLane.TryBegin(_target, Lane, Target, out _, out _, out _, out _, out _);
+                Began = MailboxLane.TryBegin(_target, Lane, Target, out _, out _, out _, out _, out _, out _);
             });
 
             // The fence saw Posted first. A begin that won makes the fence retry on Running.

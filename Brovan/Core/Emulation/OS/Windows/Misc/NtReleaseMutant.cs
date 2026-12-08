@@ -10,7 +10,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         {
             ulong MutantHandle = Instance.WinHelper.GetArg(0);
             WinMutex? Mutex = LookUpMutant(Instance, MutantHandle);
-            if (Mutex == null)
+            if (Mutex == null || Mutex is WinSharedMutex)
                 return WinSyscallDomain.KernelLock;
 
             Instance.WinHelper.SetResolvedObject(MutantHandle, Mutex);
@@ -45,6 +45,14 @@ namespace Brovan.Core.Emulation.OS.Windows
             WinMutex? Mutex = Instance.WinHelper.TakeResolvedObject<WinMutex>(MutantHandle) ?? LookUpMutant(Instance, MutantHandle);
             if (Mutex == null)
                 return NTSTATUS.STATUS_INVALID_HANDLE;
+
+            if (Mutex is WinSharedMutex Proxy)
+                return SharedObjectClient.Call(Instance, SessionOperation.ObjectRelease, Proxy, 0, (Instance, Call, Status, Result, _) =>
+                {
+                    if (Status == NTSTATUS.STATUS_SUCCESS && PreviousCountPtr != 0 && !Call.CallerGone)
+                        Instance._emulator.WriteMemory(PreviousCountPtr, (int)Result);
+                    return Status;
+                });
 
             uint CurrentThreadId = (uint)Instance.CurrentThreadId;
             int PreviousCount;

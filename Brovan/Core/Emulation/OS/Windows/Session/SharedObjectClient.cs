@@ -1,0 +1,643 @@
+using System.Buffers.Binary;
+using Brovan.Core.Helpers;
+
+namespace Brovan.Core.Emulation.OS.Windows
+{
+    /// <summary>
+    /// A mutex whose state the home keeps. It is never signalled locally, so every wait on it goes to the home.
+    /// </summary>
+    internal sealed class WinSharedMutex : WinMutex
+    {
+        internal int RecordId;
+        internal uint RecordGeneration;
+        internal ulong TableEpoch;
+
+        // The home that knew the record was lost, so the name no longer finds this proxy.
+        internal bool Stale;
+
+        internal override bool IsSignaledFor(BinaryEmulator Instance, EmulatedThread Thread) => false;
+
+        internal override bool TryAcquireFor(BinaryEmulator Instance, EmulatedThread Thread, out NTSTATUS Status)
+        {
+            Status = NTSTATUS.STATUS_SUCCESS;
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// One request to the home. Ordered, so a request sent again after NotRun never passes a later one.
+    /// </summary>
+    internal sealed class SharedObjectCall : RemoteCall
+    {
+        internal delegate NTSTATUS Completion(BinaryEmulator Instance, SharedObjectCall Call, NTSTATUS Status, ulong Result, ReadOnlySpan<byte> Answer);
+
+        private readonly Completion Done;
+
+        internal SharedObjectCall(SessionOperation Operation, ulong Address, ulong Argument, byte[] Input, int OutputBytes, Completion Done)
+            : base(null, Operation, Address, Argument, Input, OutputBytes)
+        {
+            this.Done = Done;
+            NoDeadline = true;
+        }
+
+        internal override string WaitLabel => "shared-object";
+
+        internal override bool Ordered => true;
+
+        // The thread that made the call has ended, so its outputs have no reader.
+        internal bool CallerGone => Thread != null && !IsLive;
+
+        internal override bool TryServeHere(BinaryEmulator Instance, out NTSTATUS Status, out ulong Result, out int OutputLength)
+        {
+            Status = NTSTATUS.STATUS_SUCCESS;
+            Result = 0;
+            OutputLength = 0;
+            if (Target == null && !SharedObjectClient.Resolve(Instance, this))
+                return false;
+
+            if (!SharedObjectHome.IsHome)
+                return false;
+
+            Status = SharedObjectHome.Serve(Instance, GuestSession.OwnIncarnation, Operation, Address, Argument, Input, Output, out Result, out OutputLength);
+            return Status != NTSTATUS.STATUS_RETRY;
+        }
+
+        internal override bool TryRetarget(BinaryEmulator Instance, MailboxOutcome Outcome, NTSTATUS Status)
+        {
+            if (Outcome == MailboxOutcome.TooLarge)
+                return false;
+
+            Target = null;
+            if (Outcome != MailboxOutcome.Answered)
+                SharedObjectHome.TryClaim(Instance);
+
+            SharedObjectClient.Resolve(Instance, this);
+            return true;
+        }
+
+        // A call that may have run on a home that crashed is never sent again.
+        internal override NTSTATUS Ended(BinaryEmulator Instance, MailboxOutcome Outcome, NTSTATUS Status, ulong Result, ReadOnlySpan<byte> Answer)
+            => Done(Instance, this, Outcome == MailboxOutcome.Answered ? Status : NTSTATUS.STATUS_INVALID_HANDLE, Result, Answer);
+    }
+
+    /// <summary>
+    /// A wait that the home decides. A collected result or a cancel answer completes it, so it parks as an I/O request.
+    /// </summary>
+    internal sealed class SharedWait : ParkedIoRequest
+    {
+        internal readonly ulong Sequence;
+        internal readonly bool Alertable;
+
+        // The table that queued the wait. Zero until the home answers.
+        internal ulong Epoch;
+
+        // Set under SchedulerLock when an APC reaches the alertable wait. The pump sends the cancel.
+        internal volatile bool CancelRequested;
+        internal bool CancelSent;
+
+        internal SharedWait(ulong Sequence, bool Alertable)
+        {
+            this.Sequence = Sequence;
+            this.Alertable = Alertable;
+        }
+
+        internal override WinFile File => null;
+
+        internal override string WaitLabel => "shared-object-wait";
+    }
+
+    internal static class SharedObjectClient
+    {
+        private const int CallerBytes = 8;
+        private const int OpenAnswerBytes = 24;
+        private const int CollectResults = 64;
+
+        // A lost ring costs at most this long.
+        private const int CheckMilliseconds = 50;
+
+        private static readonly Dictionary<ulong, SharedWait> Waits = new Dictionary<ulong, SharedWait>();
+        private static ulong _nextWaitSequence;
+        private static volatile int _waitCount;
+
+        // Results applied, and results the home knows were applied. The home frees results up to the second.
+        private static ulong _applied;
+        private static ulong _acknowledged;
+        private static bool _collecting;
+        private static ulong _seenWord;
+        private static volatile bool _used;
+        private static volatile bool _cancelDue;
+        private static long _nextCheck;
+        private static uint _checks;
+        private const uint ClaimEveryChecks = 20;
+        private static ulong _knownEpoch;
+        private static readonly Dictionary<WinSharedMutex, SharedObjectCall> Closing = new Dictionary<WinSharedMutex, SharedObjectCall>();
+        private static volatile bool _endsDue;
+        private static readonly List<EmulatedThread> EndedThreads = new List<EmulatedThread>();
+        private static RemoteGuestProcess? _homeTarget;
+
+        private static readonly SharedObjectCall.Completion Ignore = static (_, _, Status, _, _) => Status;
+
+        internal static readonly Func<NTSTATUS> NotFound = static () => NTSTATUS.STATUS_OBJECT_NAME_NOT_FOUND;
+
+        // One create or open per name at a time in this process, so a kind lookup and a mutex create never both win a name.
+        private static readonly Dictionary<string, TaskCompletionSource> PendingNames = new Dictionary<string, TaskCompletionSource>(StringComparer.OrdinalIgnoreCase);
+
+        // Names in these directories are the session's, as in NT, where every process sees one namespace.
+        internal static bool Covers(BinaryEmulator Instance, string? FullName)
+        {
+            if (string.IsNullOrEmpty(FullName) || SharedObjectHome.Disabled || GuestSession.OwnSlot < 0)
+                return false;
+
+            WinSysHelper Helper = Instance.WinHelper;
+            return IsUnder(FullName, Helper.GlobalNamedObjects.Path) || IsUnder(FullName, Helper.SessionNamedObjects.Path)
+                || IsUnder(FullName, Helper.AppContainerNamedObjects.Path);
+        }
+
+        private static bool IsUnder(string FullName, string Directory)
+            => FullName.Length > Directory.Length + 1 && FullName[Directory.Length] == '\\' && FullName.StartsWith(Directory, StringComparison.OrdinalIgnoreCase);
+
+        /// <summary>
+        /// Creates or opens a shared mutex. The answer installs the proxy and writes the handle. Parks the caller behind an
+        /// earlier create or open of the same name.
+        /// </summary>
+        internal static NTSTATUS CreateOrOpen(BinaryEmulator Instance, string FullName, uint Attributes, SharedDisposition Disposition, bool InitialOwner,
+            AccessMask Access, ulong HandlePtr)
+        {
+            if (TryWaitForName(Instance, FullName, out NTSTATUS Parked))
+                return Parked;
+
+            string? Shadow = Disposition == SharedDisposition.Open ? SharedShadow(Instance, FullName) : null;
+            if (!TryEncodeName(Instance, SharedObjectKind.Mutex, Disposition, Attributes, InitialOwner, FullName, ref Shadow, out byte[] Input))
+                return NTSTATUS.STATUS_INSUFFICIENT_RESOURCES;
+
+            // A thread that may own a shared mutex tells the home when it ends, also when the answer never arrives.
+            if (InitialOwner && Instance.CurrentThread != null)
+                WinEmulatedThread.GetState(Instance.CurrentThread).UsesSharedObjects = true;
+
+            BeginName(FullName);
+            return RemoteCalls.Start(Instance, new SharedObjectCall(SessionOperation.ObjectCreateOrOpen, 0, 0, Input, OpenAnswerBytes,
+                (Instance, Call, Status, Result, Answer) =>
+                {
+                    try
+                    {
+                        return Install(Instance, Call, Status, Result == 1 ? Shadow! : FullName, Access, HandlePtr, Answer);
+                    }
+                    finally
+                    {
+                        EndName(Instance, FullName);
+                    }
+                }));
+        }
+
+        /// <summary>
+        /// Runs a local create or open of another kind once the home says no shared mutex has the name.
+        /// <paramref name="Local"/> runs under the KernelLock hold that took the answer, before the name is free again.
+        /// </summary>
+        internal static NTSTATUS CheckKind(BinaryEmulator Instance, string FullName, uint Attributes, bool Open, Func<NTSTATUS> Local)
+        {
+            if (TryWaitForName(Instance, FullName, out NTSTATUS Parked))
+                return Parked;
+
+            string? Shadow = Open ? SharedShadow(Instance, FullName) : null;
+            if (!TryEncodeName(Instance, SharedObjectKind.Mutex, SharedDisposition.Open, Attributes, false, FullName, ref Shadow, out byte[] Input))
+                return NTSTATUS.STATUS_INSUFFICIENT_RESOURCES;
+
+            BeginName(FullName);
+            return RemoteCalls.Start(Instance, new SharedObjectCall(SessionOperation.ObjectLookupKind, 0, 0, Input, 0,
+                (Instance, Call, Status, Result, _) =>
+                {
+                    try
+                    {
+                        if (Status != NTSTATUS.STATUS_SUCCESS || Call.CallerGone)
+                            return Status;
+
+                        return (SharedObjectKind)Result == SharedObjectKind.Mutex ? NTSTATUS.STATUS_OBJECT_TYPE_MISMATCH : Local();
+                    }
+                    finally
+                    {
+                        EndName(Instance, FullName);
+                    }
+                }));
+        }
+
+        // One request about one record, which the caller parks on.
+        internal static NTSTATUS Call(BinaryEmulator Instance, SessionOperation Operation, WinSharedMutex Proxy, int OutputBytes, SharedObjectCall.Completion Done)
+            => RemoteCalls.Start(Instance, new SharedObjectCall(Operation, (uint)Proxy.RecordId, Proxy.RecordGeneration, Request(Instance, 0, out _), OutputBytes, Done));
+
+        // The last local handle closed. The proxy leaves this process, and the home drops its holder after every earlier request.
+        internal static void Closed(BinaryEmulator Instance, WinSharedMutex Proxy)
+        {
+            SharedObjectCall Call = new SharedObjectCall(SessionOperation.ObjectClose, (uint)Proxy.RecordId, Proxy.RecordGeneration,
+                Request(Instance, 0, out _), 0, (_, _, _, _, _) =>
+                {
+                    Closing.Remove(Proxy);
+                    return NTSTATUS.STATUS_SUCCESS;
+                });
+            Closing[Proxy] = Call;
+            RemoteCalls.Post(Instance, Call);
+        }
+
+        // NT: the name is gone when NtClose of the last handle returns, so the syscall parks until the home drops the holder.
+        internal static SharedObjectCall? TakeClose(WinSharedMutex Proxy) => Closing.Remove(Proxy, out SharedObjectCall? Call) ? Call : null;
+
+        // Runs under SchedulerLock, where a thread end is published. The pump tells the home under KernelLock.
+        internal static void QueueThreadEnd(EmulatedThread Thread, WindowsThreadState State)
+        {
+            if (!State.UsesSharedObjects)
+                return;
+
+            lock (EndedThreads)
+                EndedThreads.Add(Thread);
+            _endsDue = true;
+        }
+
+        private static void SendThreadEnds(BinaryEmulator Instance)
+        {
+            EmulatedThread[] Ended;
+            lock (EndedThreads)
+            {
+                _endsDue = false;
+                Ended = EndedThreads.ToArray();
+                EndedThreads.Clear();
+            }
+
+            foreach (EmulatedThread Thread in Ended)
+                ThreadEnded(Instance, Thread);
+        }
+
+        // A table that started over after its home was lost knows none of the earlier records or waits.
+        private static void DropStale(BinaryEmulator Instance, ulong Epoch)
+        {
+            _knownEpoch = Epoch;
+            List<ulong>? Lost = null;
+            foreach (SharedWait Wait in Waits.Values)
+            {
+                if (Wait.Epoch != 0 && Wait.Epoch != Epoch)
+                    (Lost ??= new List<ulong>()).Add(Wait.Sequence);
+            }
+
+            if (Lost != null)
+            {
+                foreach (ulong Sequence in Lost)
+                    Apply(Instance, Sequence, NTSTATUS.STATUS_INVALID_HANDLE);
+            }
+
+            foreach (WinMutex Mutex in Instance.WinHelper.WinMutexes)
+            {
+                if (Mutex is WinSharedMutex { Stale: false } Proxy && Proxy.TableEpoch != Epoch)
+                {
+                    Proxy.Stale = true;
+                    Instance.WinHelper.RemoveNamedObject(Proxy);
+                }
+            }
+        }
+
+        internal static int CountShared(WindowsThreadState State)
+        {
+            int Count = 0;
+            for (int Index = 0; Index < State.WaitObjectCount; Index++)
+            {
+                if (State.WaitObjects[Index].Object is WinSharedMutex)
+                    Count++;
+            }
+
+            return Count;
+        }
+
+        // A wait on shared objects only. The home applies the deadline, so the thread parks without one.
+        internal static NTSTATUS Wait(BinaryEmulator Instance, EmulatedThread Thread, WindowsThreadState State, bool WaitAll, bool Alertable, long? Timeout)
+        {
+            int Count = State.WaitObjectCount;
+            (int Id, uint Generation)[] Objects = new (int, uint)[Count];
+            for (int Index = 0; Index < Count; Index++)
+            {
+                WinSharedMutex Proxy = (WinSharedMutex)State.WaitObjects[Index].Object;
+                Objects[Index] = (Proxy.RecordId, Proxy.RecordGeneration);
+            }
+
+            State.ClearWaitObjects();
+            State.UsesSharedObjects = true;
+
+            long Deadline = Instance.WinHelper.ParseRelativeDeadlineMs(Timeout);
+            long Now = Instance.EmulatedTickCount64;
+            long HostDeadline = Deadline < 0 ? long.MaxValue : Environment.TickCount64 + Math.Max(0, Deadline - Now);
+            bool Polling = Deadline == Now;
+            ulong Sequence = Polling ? 0 : ++_nextWaitSequence;
+
+            byte[] Input = Request(Instance, 24 + Count * 8, out Span<byte> Body);
+            SharedObjectHome.EncodeObjects(Body, WaitAll, Sequence, HostDeadline, Objects);
+
+            if (Polling)
+                return RemoteCalls.Start(Instance, new SharedObjectCall(SessionOperation.ObjectTryWait, 0, 0, Input, 0, Ignore));
+
+            SharedWait Parked = new SharedWait(Sequence, Alertable);
+            Waits[Sequence] = Parked;
+            _waitCount = Waits.Count;
+            Instance.WinHelper.ParkForIoRequest(Parked);
+            RemoteCalls.Post(Instance, new SharedObjectCall(SessionOperation.ObjectWait, 0, Sequence, Input, 0, (Instance, _, Status, Result, _) =>
+            {
+                if (Status != NTSTATUS.STATUS_PENDING)
+                    Apply(Instance, Sequence, Status);
+                else if (Result != SharedObjectHome.TableEpoch)
+                    Apply(Instance, Sequence, NTSTATUS.STATUS_INVALID_HANDLE);
+                else if (Waits.TryGetValue(Sequence, out SharedWait? Queued))
+                    Queued.Epoch = Result;
+                return Status;
+            }));
+            return NTSTATUS.STATUS_PENDING;
+        }
+
+        // Runs under SchedulerLock. A queued APC ends an alertable shared wait only through the home's cancel answer.
+        internal static void RequestCancel(SharedWait Wait)
+        {
+            if (!Wait.Alertable || Wait.Completed)
+                return;
+
+            Wait.CancelRequested = true;
+            _cancelDue = true;
+        }
+
+        // The home cancels the thread's waits and abandons what it owns, after every earlier request of this process.
+        private static void ThreadEnded(BinaryEmulator Instance, EmulatedThread Thread)
+        {
+            List<ulong>? Ended = null;
+            foreach (KeyValuePair<ulong, SharedWait> Entry in Waits)
+            {
+                if (Entry.Value.Thread == Thread)
+                    (Ended ??= new List<ulong>()).Add(Entry.Key);
+            }
+
+            if (Ended != null)
+            {
+                foreach (ulong Sequence in Ended)
+                    Waits.Remove(Sequence);
+                _waitCount = Waits.Count;
+            }
+
+            byte[] Input = new byte[CallerBytes];
+            BinaryPrimitives.WriteUInt32LittleEndian(Input, Instance.WinHelper.PID);
+            BinaryPrimitives.WriteUInt32LittleEndian(Input.AsSpan(4), Thread.ThreadId);
+            RemoteCalls.Post(Instance, new SharedObjectCall(SessionOperation.ObjectThreadEnd, 0, 0, Input, 0, Ignore));
+        }
+
+        internal static bool HasWaits => _waitCount != 0;
+
+        internal static bool IsDue
+        {
+            get
+            {
+                if (!_used)
+                    return false;
+
+                if (_cancelDue || _endsDue || (_waitCount != 0 && Environment.TickCount64 >= Volatile.Read(ref _nextCheck)))
+                    return true;
+
+                ulong Epoch = SharedObjectHome.TableEpoch;
+                if (Epoch != 0 && Epoch != _knownEpoch)
+                    return true;
+
+                return !_collecting && (_applied > _acknowledged || SharedObjectHome.ResultWord(GuestSession.OwnSlot) != _seenWord);
+            }
+        }
+
+        // Runs under KernelLock. Sends the cancels APCs asked for, and one collect when results wait or need acknowledging.
+        internal static void Pump(BinaryEmulator Instance)
+        {
+            bool Ticked = _waitCount != 0 && Environment.TickCount64 >= Volatile.Read(ref _nextCheck);
+            Volatile.Write(ref _nextCheck, Environment.TickCount64 + CheckMilliseconds);
+
+            if (_endsDue)
+                SendThreadEnds(Instance);
+
+            ulong Epoch = SharedObjectHome.TableEpoch;
+            if (Epoch != 0 && Epoch != _knownEpoch)
+                DropStale(Instance, Epoch);
+
+            // Waits need a home to decide them. A home that ended without a word is found by the mailbox check in the claim.
+            if (_waitCount != 0 && !SharedObjectHome.IsHome
+                && (++_checks % ClaimEveryChecks == 0 || (SharedObjectHome.TryReadHome(out _, out _, out uint HomeState, out _) && HomeState != SharedObjectHome.StateServing)))
+                SharedObjectHome.TryClaim(Instance);
+
+            if (_cancelDue)
+            {
+                _cancelDue = false;
+                foreach (SharedWait Wait in Waits.Values)
+                {
+                    if (Wait.CancelRequested && !Wait.CancelSent)
+                        SendCancel(Instance, Wait);
+                }
+            }
+
+            // The word of a reused slot can hold another incarnation's sequence, so any change asks, and so does each tick of a wait.
+            ulong Word = SharedObjectHome.ResultWord(GuestSession.OwnSlot);
+            if (_collecting || (_applied <= _acknowledged && Word == _seenWord && !Ticked))
+                return;
+
+            _collecting = true;
+            _seenWord = Word;
+            ulong Sent = _applied;
+            RemoteCalls.Post(Instance, new SharedObjectCall(SessionOperation.ObjectCollect, 0, Sent, Request(Instance, 0, out _),
+                CollectResults * SharedObjectHome.ResultSize, (Instance, _, Status, _, Answer) =>
+                {
+                    _collecting = false;
+                    if (Status != NTSTATUS.STATUS_SUCCESS)
+                        return Status;
+
+                    _acknowledged = Math.Max(_acknowledged, Sent);
+                    for (int Offset = 0; Offset + SharedObjectHome.ResultSize <= Answer.Length; Offset += SharedObjectHome.ResultSize)
+                    {
+                        SharedObjectHome.DecodeResult(Answer.Slice(Offset), out SharedResult Result);
+                        if (Result.ResultSequence <= _applied)
+                            continue;
+
+                        _applied = Result.ResultSequence;
+                        Apply(Instance, Result.WaitSequence, Result.Status);
+                    }
+
+                    return Status;
+                }));
+        }
+
+        private static void SendCancel(BinaryEmulator Instance, SharedWait Wait)
+        {
+            Wait.CancelSent = true;
+            ulong Sequence = Wait.Sequence;
+            RemoteCalls.Post(Instance, new SharedObjectCall(SessionOperation.ObjectCancel, 0, Sequence, Request(Instance, 0, out _), 0,
+                (Instance, _, Status, Result, _) =>
+                {
+                    if (Status == NTSTATUS.STATUS_CANCELLED)
+                        Apply(Instance, Sequence, NTSTATUS.STATUS_USER_APC);
+                    else if (Status == NTSTATUS.STATUS_SUCCESS)
+                        Apply(Instance, Sequence, (NTSTATUS)(uint)Result);
+                    else
+                        Apply(Instance, Sequence, Status);
+                    return Status;
+                }));
+        }
+
+        // One wait gets one result. A wait that ends with STATUS_USER_APC leaves its APC queued for the dispatch that follows.
+        private static void Apply(BinaryEmulator Instance, ulong Sequence, NTSTATUS Status)
+        {
+            if (!Waits.Remove(Sequence, out SharedWait? Wait))
+                return;
+
+            _waitCount = Waits.Count;
+            if (Wait.IsLive)
+                Wait.Complete(Instance, Status);
+        }
+
+        private static NTSTATUS Install(BinaryEmulator Instance, SharedObjectCall Call, NTSTATUS Status, string Name, AccessMask Access, ulong HandlePtr,
+            ReadOnlySpan<byte> Answer)
+        {
+            if (Status != NTSTATUS.STATUS_SUCCESS && Status != NTSTATUS.STATUS_OBJECT_NAME_EXISTS)
+                return Status;
+
+            if (Answer.Length < OpenAnswerBytes)
+            {
+                Utils.LogError($"[SharedObjectClient] Open of {Name} answered {Answer.Length} bytes.");
+                return NTSTATUS.STATUS_UNSUCCESSFUL;
+            }
+
+            int Id = BinaryPrimitives.ReadInt32LittleEndian(Answer);
+            uint Generation = BinaryPrimitives.ReadUInt32LittleEndian(Answer.Slice(4));
+            ulong Reservation = BinaryPrimitives.ReadUInt64LittleEndian(Answer.Slice(8));
+            ulong Epoch = BinaryPrimitives.ReadUInt64LittleEndian(Answer.Slice(16));
+
+            // An answer the lost home gave before a new home started over names a record nobody keeps.
+            if (Epoch != SharedObjectHome.TableEpoch)
+                return NTSTATUS.STATUS_INVALID_HANDLE;
+
+            if (Call.CallerGone)
+            {
+                PostReservation(Instance, SessionOperation.ObjectUnreserve, Reservation);
+                return Status;
+            }
+
+            WinSharedMutex? Proxy = FindProxy(Instance, Id, Generation);
+            if (Proxy == null)
+            {
+                Proxy = new WinSharedMutex { Name = Name, RecordId = Id, RecordGeneration = Generation, TableEpoch = Epoch };
+                Instance.WinHelper.WinMutexes.Add(Proxy);
+                Instance.WinHelper.AddNamedObject(Proxy);
+            }
+
+            WinHandle Handle = Instance.WinHelper.OpenObjectHandle(Proxy, Access);
+            PostReservation(Instance, SessionOperation.ObjectCommit, Reservation);
+            if (Instance.WinHelper.WritePointer(HandlePtr, Handle.Handle))
+                return Status;
+
+            Instance.WinHelper.CloseHandle(Handle.Handle);
+            return NTSTATUS.STATUS_ACCESS_VIOLATION;
+        }
+
+        private static void PostReservation(BinaryEmulator Instance, SessionOperation Operation, ulong Reservation)
+            => RemoteCalls.Post(Instance, new SharedObjectCall(Operation, 0, Reservation, Request(Instance, 0, out _), 0, Ignore));
+
+        private static string? SharedShadow(BinaryEmulator Instance, string FullName)
+        {
+            string? Shadow = Instance.WinHelper.GetShadowObjectName(FullName);
+            return Covers(Instance, Shadow) ? Shadow : null;
+        }
+
+        private static bool TryEncodeName(BinaryEmulator Instance, SharedObjectKind Kind, SharedDisposition Disposition, uint Attributes, bool InitialOwner,
+            string FullName, ref string? Shadow, out byte[] Input)
+        {
+            int Limit = GuestSessionMailbox.MaxPayloadBytes - CallerBytes;
+            if (Shadow != null && SharedObjectHome.NameSize(FullName, Shadow) > Limit)
+                Shadow = null;
+
+            if (SharedObjectHome.NameSize(FullName, Shadow) > Limit)
+            {
+                Utils.LogError($"[SharedObjectClient] The name {FullName.Length} characters long does not fit one request.");
+                Input = Array.Empty<byte>();
+                return false;
+            }
+
+            bool IgnoreCase = (Attributes & WinSysHelper.OBJ_CASE_INSENSITIVE) != 0;
+            Input = Request(Instance, SharedObjectHome.NameSize(FullName, Shadow), out Span<byte> Body);
+            SharedObjectHome.EncodeName(Body, Kind, Disposition, IgnoreCase, InitialOwner, FullName, Shadow);
+            return true;
+        }
+
+        private static bool TryWaitForName(BinaryEmulator Instance, string FullName, out NTSTATUS Status)
+        {
+            Status = NTSTATUS.STATUS_SUCCESS;
+            if (!PendingNames.TryGetValue(FullName, out TaskCompletionSource? Earlier))
+                return false;
+
+            Status = Instance.WinHelper.TryRetrySyscallWhenDone(Earlier.Task) ? NTSTATUS.STATUS_PENDING : NTSTATUS.STATUS_UNSUCCESSFUL;
+            return true;
+        }
+
+        private static void BeginName(string FullName)
+            => PendingNames[FullName] = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        private static void EndName(BinaryEmulator Instance, string FullName)
+        {
+            if (!PendingNames.Remove(FullName, out TaskCompletionSource? Entry))
+                return;
+
+            Entry.TrySetResult();
+            Instance.WakeSignal.Bump();
+        }
+
+        // Sets the call's target to the home, or claims the role when the session has none.
+        internal static bool Resolve(BinaryEmulator Instance, SharedObjectCall Call)
+        {
+            if (SharedObjectHome.IsHome)
+            {
+                Call.Target = null;
+                return true;
+            }
+
+            // A word that stays unreadable has a writer that died while writing it. The claim takes the session lock first.
+            if (!SharedObjectHome.TryReadHome(out MemberIncarnation Home, out uint ProcessId, out uint State, out _))
+                return SharedObjectHome.TryClaim(Instance);
+
+            if (State != SharedObjectHome.StateServing || Home == GuestSession.OwnIncarnation)
+                return SharedObjectHome.TryClaim(Instance);
+
+            Call.Target = FindMember(Instance, ProcessId, Home);
+            return Call.Target != null;
+        }
+
+        // Every request goes behind the ends of threads that already ended, so the home abandons first, as NT does.
+        internal static byte[] Request(BinaryEmulator Instance, int BodyBytes, out Span<byte> Body)
+        {
+            _used = true;
+            if (_endsDue)
+                SendThreadEnds(Instance);
+            byte[] Input = new byte[CallerBytes + BodyBytes];
+            BinaryPrimitives.WriteUInt32LittleEndian(Input, Instance.WinHelper.PID);
+            BinaryPrimitives.WriteUInt32LittleEndian(Input.AsSpan(4), (uint)(Instance.CurrentThread?.ThreadId ?? 0));
+            Body = Input.AsSpan(CallerBytes);
+            return Input;
+        }
+
+        // The local proxy of a record, so a process holds each record through one object.
+        internal static WinSharedMutex? FindProxy(BinaryEmulator Instance, int Id, uint Generation)
+        {
+            foreach (WinMutex Mutex in Instance.WinHelper.WinMutexes)
+            {
+                if (Mutex is WinSharedMutex Proxy && Proxy.RecordId == Id && Proxy.RecordGeneration == Generation)
+                    return Proxy;
+            }
+
+            return null;
+        }
+
+        private static RemoteGuestProcess? FindMember(BinaryEmulator Instance, uint ProcessId, in MemberIncarnation Home)
+        {
+            foreach (WinProcess Process in Instance.WinHelper.WinProcesses)
+            {
+                if (Process.PID == ProcessId && Process.Remote != null && Process.Remote.Incarnation == Home)
+                    return Process.Remote;
+            }
+
+            // The mailbox needs only the incarnation, so the home is reached without the session lock.
+            if (_homeTarget == null || _homeTarget.Incarnation != Home)
+                _homeTarget = RemoteGuestProcess.Adopt(ProcessId, Home, GuestSession.NoCell, null, Instance, 0, 0);
+            return _homeTarget;
+        }
+    }
+}

@@ -71,6 +71,9 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         // NT enters LdrInitializeThunk when the thread first runs (PspInitializeThunkContext).
         public bool LoaderThunkPending { get; set; }
+
+        // Set before the request that can make the thread a shared mutex owner, so its end reaches the home.
+        public bool UsesSharedObjects { get; set; }
         public WinToken ImpersonationToken { get; set; }
         public ulong ExceptionFunc { get; set; }
         public bool ApcAlertable { get; set; }
@@ -199,7 +202,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         {
             for (int i = 0; i < WaitObjectCount; i++)
             {
-                if (WaitObjects[i].Waitable is null or WinIoCompletion or WinWorkerFactory)
+                if (WaitObjects[i].Waitable is null or WinIoCompletion or WinWorkerFactory or WinSharedMutex)
                     return true;
             }
 

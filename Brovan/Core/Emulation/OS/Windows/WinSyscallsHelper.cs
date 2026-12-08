@@ -3136,7 +3136,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 Parent.Add(LeafName, Object);
         }
 
-        private void RemoveNamedObject(IHandleObject Object)
+        internal void RemoveNamedObject(IHandleObject Object)
         {
             if (Object is WaitableHandleObject { IsNamed: false })
                 return;
@@ -12112,6 +12112,11 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             switch (Object)
             {
+                case WinSharedMutex Proxy:
+                    WinMutexes.Remove(Proxy);
+                    SharedObjectClient.Closed(Emulator, Proxy);
+                    break;
+
                 case WinMutex Mutex:
                     WinMutexes.Remove(Mutex);
                     break;

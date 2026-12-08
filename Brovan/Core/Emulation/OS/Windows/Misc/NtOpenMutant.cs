@@ -26,7 +26,12 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             uint Attributes = Instance.WinHelper.ReadObjectAttributesFlags(ObjectAttributesPtr);
             if (!Instance.WinHelper.TryLookupNameForOpen(FullName, Attributes, out WinMutex? Mutex, out NTSTATUS Status))
+            {
+                if (Status == NTSTATUS.STATUS_OBJECT_NAME_NOT_FOUND && SharedObjectClient.Covers(Instance, FullName))
+                    return SharedObjectClient.CreateOrOpen(Instance, FullName, Attributes, SharedDisposition.Open, false, (AccessMask)(uint)DesiredAccess, MutantHandlePtr);
+
                 return Status;
+            }
 
             WinHandle Handle = Instance.WinHelper.OpenObjectHandle(Mutex, (AccessMask)(uint)DesiredAccess);
 

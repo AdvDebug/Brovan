@@ -46,6 +46,9 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (AlertableWait)
                 State.ApcAlertable = true;
 
+            if (Thread.WaitActive && State.IoRequest is SharedWait Shared)
+                SharedObjectClient.RequestCancel(Shared);
+
             if ((SpecialApc || AlertableWait) && Thread.State == EmulatedThreadState.Waiting && !Thread.WaitClaimed)
             {
                 Instance.UnfileWait(Thread);

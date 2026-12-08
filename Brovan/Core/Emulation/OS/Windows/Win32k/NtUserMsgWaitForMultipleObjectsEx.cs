@@ -5,6 +5,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
     internal class NtUserMsgWaitForMultipleObjectsEx : IWinSyscall
     {
         private const uint INFINITE = 0xFFFFFFFF;
+        private const uint WaitFailed = 0xFFFFFFFF;
         private const uint MWMO_WAITALL = 0x0001;
         private const uint MWMO_ALERTABLE = 0x0002;
         private const uint MaximumWaitObjects = 64;
@@ -96,6 +97,13 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             State.ClearWaitObjects();
             for (int i = 0; i < Count; i++)
                 Instance.AddWaitObject(State, Instance.WinHelper.HandleManager.GetObjectByHandle(Instance.WinHelper.ReadPointer(HandlesPtr + (ulong)i * HandleSize)));
+
+            if (SharedObjectClient.CountShared(State) != 0)
+            {
+                Instance.RefuseMixedSharedWait(State);
+                Instance.SetLastWinError(Win32kHelper.ERROR_NOT_SUPPORTED);
+                return (NTSTATUS)WaitFailed;
+            }
 
             bool WaitAll = (Flags & MWMO_WAITALL) != 0;
             bool Alertable = (Flags & MWMO_ALERTABLE) != 0;

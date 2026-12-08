@@ -13,7 +13,7 @@ namespace Brovan.Core.Emulation.OS.Windows
     {
         internal static void Drain(BinaryEmulator Instance)
         {
-            while (GuestSessionMailbox.TryReceive(out SessionOperation Operation, out ulong Address, out ulong Argument, out int Length, out Span<byte> Payload))
+            while (GuestSessionMailbox.TryReceive(out MemberIncarnation Sender, out SessionOperation Operation, out ulong Address, out ulong Argument, out int Length, out Span<byte> Payload))
             {
                 NTSTATUS Status;
                 ulong Result = 0;
@@ -22,7 +22,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
                 try
                 {
-                    Status = Execute(Instance, Operation, Address, Argument, Length, Payload.Slice(0, Length), Payload, out Result, out OutputLength, out Made);
+                    Status = Execute(Instance, Sender, Operation, Address, Argument, Length, Payload.Slice(0, Length), Payload, out Result, out OutputLength, out Made);
                 }
                 catch (Exception Ex)
                 {
@@ -88,6 +88,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         /// <param name="Input">Shares memory with <paramref name="Output"/>. Read all of it before writing Output.</param>
         private static NTSTATUS Execute(
             BinaryEmulator Instance,
+            in MemberIncarnation Sender,
             SessionOperation Operation,
             ulong Address,
             ulong Argument,
@@ -257,6 +258,9 @@ namespace Brovan.Core.Emulation.OS.Windows
                     return NTSTATUS.STATUS_SUCCESS;
                 }
             }
+
+            if (SharedObjectHome.Serves(Operation))
+                return SharedObjectHome.Serve(Instance, Sender, Operation, Address, Argument, Input, Output, out Result, out OutputLength);
 
             return NTSTATUS.STATUS_NOT_SUPPORTED;
         }

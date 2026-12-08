@@ -91,11 +91,12 @@ namespace Brovan.Core.Emulation.OS.Windows
             return Move(Mapping, Lane, Word, Token, State.Posted);
         }
 
-        internal static bool TryBegin(SessionMapping Mapping, int Lane, in MemberIncarnation Own, out ulong Token, out SessionOperation Operation,
-            out ulong Address, out ulong Argument, out int Length)
+        internal static bool TryBegin(SessionMapping Mapping, int Lane, in MemberIncarnation Own, out ulong Token, out MemberIncarnation Sender,
+            out SessionOperation Operation, out ulong Address, out ulong Argument, out int Length)
         {
             ulong Word = Claim(Mapping, Lane);
             Token = TokenOf(Word);
+            Sender = default;
             Operation = SessionOperation.None;
             Address = 0;
             Argument = 0;
@@ -103,6 +104,8 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (StateOf(Word) != State.Posted || !IsMember(Mapping, Lane + TargetOffset, Own))
                 return false;
 
+            Sender = new MemberIncarnation((int)Mapping.ReadUInt32(Lane + SenderOffset + SlotField), Mapping.ReadUInt64(Lane + SenderOffset + HolderField),
+                Mapping.ReadUInt64(Lane + SenderOffset + EpochField));
             Operation = (SessionOperation)Mapping.ReadUInt32(Lane + OperationOffset);
             Length = (int)Mapping.ReadUInt32(Lane + LengthOffset);
             Address = Mapping.ReadUInt64(Lane + AddressOffset);

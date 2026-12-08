@@ -30,6 +30,12 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return Status;
 
             AccessMask Permissions = (AccessMask)(uint)DesiredAccess;
+            if (Existing == null && SharedObjectClient.Covers(Instance, Name))
+            {
+                SharedDisposition Disposition = (Attributes & WinSysHelper.OBJ_OPENIF) != 0 ? SharedDisposition.OpenIf : SharedDisposition.Create;
+                return SharedObjectClient.CreateOrOpen(Instance, Name!, Attributes, Disposition, InitialOwner, Permissions, MutantHandlePtr);
+            }
+
             WinHandle Handle;
             if (Existing != null)
             {

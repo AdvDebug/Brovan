@@ -328,6 +328,13 @@ namespace Brovan.Core.Emulation
                 return NTSTATUS.STATUS_USER_APC;
             }
 
+            int Shared = SharedObjectClient.CountShared(State);
+            if (Shared == State.WaitObjectCount && Shared != 0)
+                return SharedObjectClient.Wait(this, Thread, State, WaitAll, Alertable, Timeout);
+
+            if (Shared != 0)
+                return RefuseMixedSharedWait(State);
+
             if (TryTakeWaitObjects(Thread, State, WaitAll, out _, out NTSTATUS WaitStatus))
             {
                 State.ClearWaitObjects();
@@ -342,6 +349,15 @@ namespace Brovan.Core.Emulation
             }
 
             return WinHelper.ParkUntil(Thread, Deadline, Alertable, WindowsWaitKind.Objects, WaitAll);
+        }
+
+        // A shared mutex waits at its home, so one wait cannot also take local objects or message input.
+        internal NTSTATUS RefuseMixedSharedWait(WindowsThreadState State)
+        {
+            State.ClearWaitObjects();
+            if ((Settings.Flags & LogFlags.Issues) != 0)
+                TriggerEventMessage("[-] A wait mixes shared mutexes with other objects, which is not supported.", LogFlags.Issues);
+            return NTSTATUS.STATUS_NOT_SUPPORTED;
         }
 
         internal NTSTATUS ContinueObjectWait(EmulatedThread Thread, WindowsThreadState State)

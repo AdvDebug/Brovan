@@ -340,6 +340,7 @@ namespace Brovan.Core.Emulation.Guests
                 OS.Windows.RPC.Ports.AudioSrvPortHandler.StopStreams(Instance);
                 AlpcMessaging.ReleaseRemote(Instance);
                 RemoteCalls.Release(Instance);
+                SharedObjectHome.Close();
                 RpcssSessionTable.Close();
                 WinHelper.UnloadAppHives();
                 WinHelper.KernelFiles?.Dispose();
@@ -361,6 +362,7 @@ namespace Brovan.Core.Emulation.Guests
 
             RpcssSessionTable.End();
             EndHostJobs(Instance);
+            SharedObjectHome.HandOver(Instance);
             GuestSession.RetireMailbox();
         }
 
@@ -399,6 +401,7 @@ namespace Brovan.Core.Emulation.Guests
             if (Thread.WaitActive || State.WaitKind != WindowsWaitKind.None)
                 Instance.WinHelper?.ClearWaitState(Thread);
             State.EndObject?.SignalEnded();
+            SharedObjectClient.QueueThreadEnd(Thread, State);
         }
 
         public void OnThreadContextLoaded(BinaryEmulator Instance, EmulatedThread Thread)
@@ -452,10 +455,20 @@ namespace Brovan.Core.Emulation.Guests
             if (WinHelper == null)
                 return false;
 
+            // A home abandons for its own ended threads before it serves what other members sent.
+            if (SharedObjectClient.IsDue)
+                SharedObjectClient.Pump(Instance);
+
             SessionPump.Run(Instance);
 
             if (WinHelper.HostJobs.HasFinished)
                 WinHelper.HostJobs.Advance(Instance);
+
+            if (SharedObjectHome.ExpireDue)
+                SharedObjectHome.Expire();
+
+            if (SharedObjectHome.SweepDue)
+                SharedObjectHome.SweepEnded();
 
             if (RemoteCalls.HasPending)
                 RemoteCalls.Service(Instance);
@@ -482,6 +495,7 @@ namespace Brovan.Core.Emulation.Guests
 
         public bool HostWorkDue(BinaryEmulator Instance)
             => WinHelper == null || SessionPump.IsDue || WinHelper.HostJobs.HasFinished || RemoteCalls.HasPending || AlpcMessaging.HasExpiredAnswers
+                || SharedObjectHome.ExpireDue || SharedObjectHome.SweepDue || SharedObjectClient.IsDue
                 || OS.Windows.RPC.Ports.ScmRun.IsDue(WinHelper) || WinHelper.PipeRequests.Count != 0
                 || WinHelper.AfdRequests.IsDue(Instance.EmulatedTickCount64) || WinHelper.AfdConnects.HasFinished || WinHelper.DxgkProcess.NeedsService
                 || WinHelper.Composition.NeedsService || Instance.IsWindowsTimerDue
@@ -490,6 +504,7 @@ namespace Brovan.Core.Emulation.Guests
         public bool AwaitsHostWork(BinaryEmulator Instance)
             => WinHelper != null && (Instance.HasActiveGetMessageWait() || Instance.HasPendingHostIo() || AlpcMessaging.HasRemoteWork || AlpcMessaging.HasDeferredAnswers
                 || RemoteCalls.HasPending || WinHelper.HostJobs.HasOutstanding || OS.Windows.RPC.Ports.ScmRun.Waits(WinHelper)
+                || SharedObjectClient.HasWaits || SharedObjectHome.IsHome
                 || WinHelper.Composition.Compositor.AwaitsHostWork);
 
         public void OnTerminationRequested(BinaryEmulator Instance)
@@ -628,12 +643,17 @@ namespace Brovan.Core.Emulation.Guests
         private static void CompleteIoRequestWait(BinaryEmulator Instance, EmulatedThread Thread, WindowsThreadState State)
         {
             NTSTATUS Status = State.IoRequest.Status;
+            bool ApcEnded = Status == NTSTATUS.STATUS_USER_APC && State.IoRequest is SharedWait;
 
             ReturnFromWait(Instance, Thread, State, Status);
 
             WinSysHelper.EndWaitSet(Thread, State);
             State.WaitCompleted = false;
             State.WaitStatus = Status;
+
+            // A shared wait the home cancelled for an APC returns STATUS_USER_APC, and the APC runs next.
+            if (ApcEnded)
+                State.ApcAlertable = true;
         }
 
         private void CompleteIoCompletionWait(BinaryEmulator Instance, EmulatedThread Thread, WindowsThreadState State)
