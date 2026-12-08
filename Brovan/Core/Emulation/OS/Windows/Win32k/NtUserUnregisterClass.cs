@@ -10,11 +10,17 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             ulong InstanceHandle = Instance.WinHelper.GetArg(1);
             ulong ClassMenuNamePtr = Instance.WinHelper.GetArg(2);
 
-            bool Read = Instance.WinHelper.TryReadUnicodeString(ClassNamePtr, out string ClassName, out _);
-            bool Removed = Read && Instance.WinHelper.UnregisterWindowClass(InstanceHandle, ClassName);
+            WinWindowClass WindowClass = Win32kHelper.ResolveWindowClass(Instance, InstanceHandle, ClassNamePtr);
+            if (WindowClass == null)
+                return Win32kHelper.FailWithError(Instance, Win32kHelper.ERROR_CLASS_DOES_NOT_EXIST);
+
+            if (Instance.WinHelper.ClassHasWindows(WindowClass.Atom))
+                return Win32kHelper.FailWithError(Instance, Win32kHelper.ERROR_CLASS_HAS_WINDOWS);
+
+            Instance.WinHelper.UnregisterWindowClass(WindowClass);
 
             // user32 frees every pointer this returns, so it must be written even when the class had no menu name.
-            if (Removed && ClassMenuNamePtr != 0)
+            if (ClassMenuNamePtr != 0)
             {
                 uint PointerSize = (uint)Instance.WinHelper.PointerSize;
                 if (!Instance.IsRegionMapped(ClassMenuNamePtr, PointerSize * 3))
@@ -24,7 +30,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                     Instance.WinHelper.WritePointer(ClassMenuNamePtr + Index * PointerSize, 0);
             }
 
-            Instance.SetRawSyscallReturn(Removed ? 1u : 0u);
+            Instance.SetRawSyscallReturn(1);
             return NTSTATUS.STATUS_SUCCESS;
         }
     }

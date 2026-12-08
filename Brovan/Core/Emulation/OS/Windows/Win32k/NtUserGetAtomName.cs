@@ -14,12 +14,14 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             uint BufferOffset = (uint)Instance.WinHelper.PointerSize;
             uint StructSize = BufferOffset * 2;
 
-            if (StringPtr == 0 || !Instance.IsRegionMapped(StringPtr, StructSize) ||
-                !Instance.WinHelper.TryGetAtomName(Atom, out string Name))
+            if (StringPtr == 0 || !Instance.IsRegionMapped(StringPtr, StructSize))
             {
                 Instance.SetRawSyscallReturn(0);
                 return NTSTATUS.STATUS_SUCCESS;
             }
+
+            if (!Instance.WinHelper.TryGetAtomName(Atom, out string Name))
+                return Win32kHelper.FailWithError(Instance, Win32kHelper.ERROR_INVALID_HANDLE);
 
             ushort MaximumLength = (ushort)(Instance.ReadMemoryUInt(StringPtr) >> 16);
             ulong Buffer = Instance.WinHelper.ReadPointer(StringPtr + BufferOffset);

@@ -149,6 +149,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         internal const uint ERROR_INVALID_CURSOR_HANDLE = 1402;
         internal const uint ERROR_CALL_NOT_IMPLEMENTED = 120;
         internal const uint ERROR_INSUFFICIENT_BUFFER = 122;
+        internal const uint ERROR_INVALID_NAME = 123;
         internal const uint ERROR_NOACCESS = 998;
         internal const uint ERROR_INVALID_USER_BUFFER = 1784;
         internal const uint ERROR_INVALID_WINDOW_HANDLE = 1400;
@@ -156,6 +157,8 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         internal const uint ERROR_INCORRECT_SIZE = 1462;
         internal const uint ERROR_TLW_WITH_WSCHILD = 1406;
         internal const uint ERROR_CANNOT_FIND_WND_CLASS = 1407;
+        internal const uint ERROR_CLASS_DOES_NOT_EXIST = 1411;
+        internal const uint ERROR_CLASS_HAS_WINDOWS = 1412;
         internal const uint ERROR_INVALID_THREAD_ID = 1444;
         internal const uint ERROR_NO_SCROLLBARS = 1447;
         internal const uint ERROR_ALREADY_INITIALIZED = 1247;
@@ -4970,6 +4973,35 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 return null;
 
             return Instance.WinHelper.TryReadUnicodeString(Address, out string Value, out _) ? Value : null;
+        }
+
+        // NT: user32 passes an atom class as a UNICODE_STRING whose Buffer holds the atom itself.
+        internal static WinWindowClass ResolveWindowClass(BinaryEmulator Instance, ulong InstanceHandle, ulong ClassNamePtr)
+        {
+            if (!Instance.WinHelper.TryReadPointer(ClassNamePtr + (ulong)Instance.WinHelper.PointerSize, out ulong Buffer))
+                return null;
+
+            WinWindowClass WindowClass;
+            if (Buffer != 0 && Buffer <= 0xFFFF)
+            {
+                WindowClass = Instance.WinHelper.GetWindowClass((ushort)Buffer);
+            }
+            else
+            {
+                string Name = ReadUnicodeString(Instance, ClassNamePtr);
+                WindowClass = string.IsNullOrEmpty(Name) ? null : Instance.WinHelper.GetWindowClass(InstanceHandle, Name, string.Empty);
+            }
+
+            return WindowClass != null && ClassAnswersModule(WindowClass, InstanceHandle) ? WindowClass : null;
+        }
+
+        private const uint ClassStyleGlobal = 0x4000;
+
+        // NT: a private class answers only its module (bits 16 to 31 of the handle), a global class any module.
+        private static bool ClassAnswersModule(WinWindowClass WindowClass, ulong Module)
+        {
+            return Module == 0 || (WindowClass.Style & ClassStyleGlobal) != 0
+                || (ushort)(WindowClass.InstanceHandle >> 16) == (ushort)(Module >> 16);
         }
 
         /// <summary>

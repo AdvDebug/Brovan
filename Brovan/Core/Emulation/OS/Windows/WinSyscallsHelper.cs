@@ -8617,16 +8617,22 @@ namespace Brovan.Core.Emulation.OS.Windows
             return WindowsHooks.Remove(Hook);
         }
 
-        public bool UnregisterWindowClass(ulong InstanceHandle, string Name)
+        public void UnregisterWindowClass(WinWindowClass WindowClass)
         {
-            WinWindowClass WindowClass = GetWindowClass(InstanceHandle, Name, null);
-            if (WindowClass == null)
-                return false;
-
             WinWindowClassesByAtom.Remove(WindowClass.Atom);
             WinWindowClassAtomsByKey.Remove(BuildWindowClassKey(WindowClass.InstanceHandle, WindowClass.Name, WindowClass.Version));
             ReleaseCallProcs(WindowClass.Atom);
-            return true;
+        }
+
+        public bool ClassHasWindows(ushort Atom)
+        {
+            foreach (WinWindow Window in WinWindows.Values)
+            {
+                if (Window.ClassAtom == Atom)
+                    return true;
+            }
+
+            return false;
         }
 
         public ushort RegisterWindowMessageAtom(string Name)
@@ -8846,6 +8852,18 @@ namespace Brovan.Core.Emulation.OS.Windows
         public WinWindowClass GetWindowClass(ushort Atom)
         {
             return WinWindowClassesByAtom.TryGetValue(Atom, out WinWindowClass WindowClass) ? WindowClass : null;
+        }
+
+        // NT: hModuleWin, the module _GetClassInfoEx looks in for a NULL module.
+        public ulong GetUserModuleHandle()
+        {
+            foreach (WinModule Module in WinModules)
+            {
+                if (Module != null && string.Equals(Module.Name, "user32.dll", StringComparison.OrdinalIgnoreCase))
+                    return Module.MappedBase;
+            }
+
+            return 0;
         }
 
         private static string BuildWindowClassKey(ulong InstanceHandle, string Name, string Version)
