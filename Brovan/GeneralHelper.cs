@@ -2472,6 +2472,10 @@ namespace Brovan
                 if (IsWindowsRootedPath(HostImagePath))
                     return HostImagePath;
 
+                string Mounted = ToGuestMountedPath(HostImagePath);
+                if (Mounted != null)
+                    return Mounted;
+
                 string HostDirectory;
                 try
                 {
@@ -2510,6 +2514,11 @@ namespace Brovan
                 if (IsWindowsRootedPath(HostPath))
                     return HostPath;
 
+                return ToGuestMountedPath(HostPath);
+            }
+
+            private static string ToGuestMountedPath(string HostPath)
+            {
                 string Full;
                 try
                 {
@@ -2586,6 +2595,20 @@ namespace Brovan
                             return Pair.Key + ":\\" + Rest;
                     }
                 }
+
+                return IsWindows ? null : ToGuestLibraryPath(Full);
+            }
+
+            // Off a Windows host the libraries folder is C:\Windows\System32 and its SysWOW64 folder C:\Windows\SysWOW64.
+            private static string ToGuestLibraryPath(string FullHostPath)
+            {
+                string Rest = GuestPathUnderHostRoot(FullHostPath, WindowsLibsWow64Path);
+                if (Rest != null)
+                    return Rest.Length == 0 ? SysWow64WindowsPath : SysWow64WindowsPath + "\\" + Rest;
+
+                Rest = GuestPathUnderHostRoot(FullHostPath, WindowsLibsPath);
+                if (Rest != null)
+                    return Rest.Length == 0 ? System32WindowsPath : System32WindowsPath + "\\" + Rest;
 
                 return null;
             }
