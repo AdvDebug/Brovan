@@ -2859,6 +2859,15 @@ namespace Brovan.Core.Emulation.OS.Windows
             }
         }
 
+        // NT: a path on a drive letter that has no DOS device link fails with STATUS_OBJECT_PATH_NOT_FOUND.
+        internal bool IsMissingDrive(string GuestPath)
+        {
+            if (GuestPath.Length < 2 || GuestPath[1] != ':' || !char.IsAsciiLetter(GuestPath[0]))
+                return false;
+
+            return (DriveMap & (1u << (char.ToUpperInvariant(GuestPath[0]) - 'A'))) == 0;
+        }
+
         internal bool TryGetSystemFileVersion(string Name, out ushort Build, out ushort Revision)
         {
             Build = 0;

@@ -83,6 +83,12 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             if (TryGetDosVolumeDevicePath(Instance, Normalized, out string VolumeDevicePath))
             {
+                if (VolumeDevicePath == null)
+                {
+                    Instance.WinHelper.WriteIoStatusBlock(Instance, IoStatusBlockPtr, NTSTATUS.STATUS_OBJECT_NAME_NOT_FOUND, 0);
+                    return NTSTATUS.STATUS_OBJECT_NAME_NOT_FOUND;
+                }
+
                 if (TryOpenDevice(Instance, VolumeDevicePath, Ea, (uint)DesiredAccess, FileHandlePtr, IoStatusBlockPtr, CreateOptions: 0, Inherit: false, out NTSTATUS VolumeStatus))
                     return VolumeStatus;
 
@@ -102,6 +108,12 @@ namespace Brovan.Core.Emulation.OS.Windows
             {
                 Instance.WinHelper.WriteIoStatusBlock(Instance, IoStatusBlockPtr, NTSTATUS.STATUS_OBJECT_NAME_NOT_FOUND, 0);
                 return NTSTATUS.STATUS_OBJECT_NAME_NOT_FOUND;
+            }
+
+            if (Instance.WinHelper.IsMissingDrive(Path))
+            {
+                Instance.WinHelper.WriteIoStatusBlock(Instance, IoStatusBlockPtr, NTSTATUS.STATUS_OBJECT_PATH_NOT_FOUND, 0);
+                return NTSTATUS.STATUS_OBJECT_PATH_NOT_FOUND;
             }
 
             return CreateRegularHandle(Instance, FileHandlePtr, IoStatusBlockPtr, (AccessMask)(uint)DesiredAccess, Path, CreateDisposition, CreateOptions, ShareAccess, Inherit);
@@ -155,6 +167,12 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             if (TryGetDosVolumeDevicePath(Instance, Normalized, out string VolumeDevicePath))
             {
+                if (VolumeDevicePath == null)
+                {
+                    Instance.WinHelper.WriteIoStatusBlock(Instance, IoStatusBlockPtr, NTSTATUS.STATUS_OBJECT_NAME_NOT_FOUND, 0);
+                    return NTSTATUS.STATUS_OBJECT_NAME_NOT_FOUND;
+                }
+
                 if (TryOpenDevice(Instance, VolumeDevicePath, Ea, (uint)DesiredAccess, FileHandlePtr, IoStatusBlockPtr, CreateOptions: 0, Inherit: false, out NTSTATUS VolumeStatus))
                     return VolumeStatus;
 
@@ -174,6 +192,12 @@ namespace Brovan.Core.Emulation.OS.Windows
             {
                 Instance.WinHelper.WriteIoStatusBlock(Instance, IoStatusBlockPtr, NTSTATUS.STATUS_OBJECT_NAME_NOT_FOUND, 0);
                 return NTSTATUS.STATUS_OBJECT_NAME_NOT_FOUND;
+            }
+
+            if (Instance.WinHelper.IsMissingDrive(Path))
+            {
+                Instance.WinHelper.WriteIoStatusBlock(Instance, IoStatusBlockPtr, NTSTATUS.STATUS_OBJECT_PATH_NOT_FOUND, 0);
+                return NTSTATUS.STATUS_OBJECT_PATH_NOT_FOUND;
             }
 
             return CreateRegularHandle(Instance, FileHandlePtr, IoStatusBlockPtr, (AccessMask)DesiredAccess, Path, CreateDisposition, CreateOptions, ShareAccess, Inherit);
@@ -603,7 +627,8 @@ namespace Brovan.Core.Emulation.OS.Windows
             return true;
         }
 
-        private static bool TryGetDosVolumeDevicePath(BinaryEmulator Instance, string Path, out string DevicePath)
+        // DevicePath is null for a drive letter that does not exist.
+        internal static bool TryGetDosVolumeDevicePath(BinaryEmulator Instance, string Path, out string DevicePath)
         {
             DevicePath = null;
 
@@ -618,7 +643,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             if (Value.Length == 2 && char.IsLetter(Value[0]) && Value[1] == ':')
             {
-                DevicePath = "\\Device\\HarddiskVolume1";
+                DevicePath = Instance.WinHelper.IsMissingDrive(Value) ? null : "\\Device\\HarddiskVolume1";
                 return true;
             }
 

@@ -37,8 +37,11 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             string Normalized = NormalizeNtObjectPath(FullName);
 
-            if (TryGetDosVolumeDevicePath(Instance, Normalized, out string VolumeDevicePath))
+            if (NtCreateFile.TryGetDosVolumeDevicePath(Instance, Normalized, out string VolumeDevicePath))
             {
+                if (VolumeDevicePath == null)
+                    return NTSTATUS.STATUS_OBJECT_NAME_NOT_FOUND;
+
                 if (NtCreateFile.TryOpenDevice(Instance, VolumeDevicePath, Array.Empty<byte>(), (uint)DesiredAccess, FileHandlePtr, IoStatusBlockPtr, CreateOptions: 0, Inherit: false,
                     out NTSTATUS VolumeStatus))
                     return VolumeStatus;
@@ -57,6 +60,9 @@ namespace Brovan.Core.Emulation.OS.Windows
             string Path = ResolveNtPath(Instance, FullName, AttributesRoot);
             if (string.IsNullOrEmpty(Path))
                 return NTSTATUS.STATUS_OBJECT_NAME_NOT_FOUND;
+
+            if (Instance.WinHelper.IsMissingDrive(Path))
+                return NTSTATUS.STATUS_OBJECT_PATH_NOT_FOUND;
 
             NTSTATUS Status = OpenPath(Instance, Path, (AccessMask)(uint)DesiredAccess, ShareAccess, OpenOptions, Inherit, out ulong Handle);
             if (Status != NTSTATUS.STATUS_SUCCESS)
@@ -139,44 +145,6 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return NTSTATUS.STATUS_SHARING_VIOLATION;
 
             return NTSTATUS.STATUS_SUCCESS;
-        }
-
-        private static bool TryGetDosVolumeDevicePath(BinaryEmulator Instance, string Path, out string DevicePath)
-        {
-            DevicePath = null;
-
-            if (string.IsNullOrWhiteSpace(Path))
-                return false;
-
-            string Value = Path.Trim().TrimEnd('\0').Replace('/', '\\');
-            if (Value.StartsWith("\\\\?\\", StringComparison.OrdinalIgnoreCase) || Value.StartsWith("\\\\.\\", StringComparison.OrdinalIgnoreCase))
-                Value = Value.Substring(4);
-            if (Value.StartsWith("\\??\\", StringComparison.OrdinalIgnoreCase))
-                Value = Value.Substring(4);
-
-            if (Value.Length == 2 && char.IsLetter(Value[0]) && Value[1] == ':')
-            {
-                DevicePath = "\\Device\\HarddiskVolume1";
-                return true;
-            }
-
-            string VolumeGuidPath = Value.TrimStart('\\');
-            const string VolumePrefix = "Volume{";
-            if (VolumeGuidPath.StartsWith(VolumePrefix, StringComparison.OrdinalIgnoreCase))
-            {
-                int CloseBrace = VolumeGuidPath.IndexOf('}');
-                if (CloseBrace >= VolumePrefix.Length && VolumeGuidPath.Substring(CloseBrace + 1).Trim('\\').Length == 0)
-                {
-                    string GuidText = VolumeGuidPath.Substring(VolumePrefix.Length, CloseBrace - VolumePrefix.Length);
-                    if (GuidText.Equals(Instance.WinHelper.SyntheticVolumeGuid, StringComparison.OrdinalIgnoreCase))
-                    {
-                        DevicePath = "\\Device\\HarddiskVolume1";
-                        return true;
-                    }
-                }
-            }
-
-            return false;
         }
 
         private static string NormalizeNtObjectPath(string Path)
