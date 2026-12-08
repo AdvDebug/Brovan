@@ -1248,7 +1248,9 @@ namespace Brovan.Core.Emulation.OS.Windows
         DxgkSharedResourceHandle = 20,
         DxgkSharedSyncObjectHandle = 21,
         DxgkCompositionObjectHandle = 22,
-        CompositionObjectHandle = 23
+        CompositionObjectHandle = 23,
+        WindowStationHandle = 24,
+        DesktopHandle = 25
     }
 
     public sealed class WinToken : IHandleObject

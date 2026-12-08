@@ -5952,15 +5952,62 @@ namespace Brovan.Core.Emulation.OS.Windows
                 FreeUserHandleIndexes.Enqueue(Index);
         }
 
+        private WinWindowStation ProcessWindowStation;
+        private ulong ProcessWindowStationHandle;
         private ulong ThreadDesktopHandle;
+
+        private const string SubsystemsKey = "\\Registry\\Machine\\System\\CurrentControlSet\\Control\\Session Manager\\SubSystems";
+        private const string SharedSectionOption = "SharedSection=";
+        private static readonly uint[] DefaultSharedSection = { 1024, 20480, 768 };
+
+        // NT: win32k opens these at GUI connect, and the process keeps the handle values even after a close.
+        public ulong EnsureProcessWindowStationHandle()
+        {
+            if (ProcessWindowStationHandle == 0)
+            {
+                ProcessWindowStation ??= WinWindowStation.ForLogon(NtQueryInformationToken.AuthenticationIdOf(OwnProcess.GetPrimaryToken()), ReadSharedSection());
+                ProcessWindowStationHandle = HandleManager.AddHandle(ProcessWindowStation, WinWindowStation.AllAccess).Handle;
+            }
+
+            return ProcessWindowStationHandle;
+        }
 
         // user32 only tests this for zero, but a zero answer makes it fall back to a display DC of its own.
         public ulong EnsureThreadDesktopHandle()
         {
             if (ThreadDesktopHandle == 0)
-                ThreadDesktopHandle = AllocateUserHandle();
+            {
+                EnsureProcessWindowStationHandle();
+                ThreadDesktopHandle = HandleManager.AddHandle(ProcessWindowStation.DefaultDesktop, WinDesktop.AllAccess).Handle;
+            }
 
             return ThreadDesktopHandle;
+        }
+
+        // The desktop heap sizes in KB: the shared heap, an interactive desktop and a non-interactive desktop.
+        private uint[] ReadSharedSection()
+        {
+            if (!TryReadRegistryValue(SubsystemsKey, "Windows", out ValueNode Value) || Value.Data == null ||
+                (Value.Type != RegSz && Value.Type != RegExpandSz))
+                return DefaultSharedSection;
+
+            string Command = DecodeRegistryString(Value.Data);
+            int Start = Command.IndexOf(SharedSectionOption, StringComparison.OrdinalIgnoreCase);
+            if (Start < 0)
+                return DefaultSharedSection;
+
+            Start += SharedSectionOption.Length;
+            int End = Command.IndexOf(' ', Start);
+            string[] Sizes = Command.Substring(Start, (End < 0 ? Command.Length : End) - Start).Split(',');
+
+            uint[] Section = (uint[])DefaultSharedSection.Clone();
+            for (int i = 0; i < Section.Length && i < Sizes.Length; i++)
+            {
+                if (uint.TryParse(Sizes[i], out uint Size))
+                    Section[i] = Size;
+            }
+
+            return Section;
         }
 
         public bool EnsureUserMessageBitmask(out ulong Bitmask)

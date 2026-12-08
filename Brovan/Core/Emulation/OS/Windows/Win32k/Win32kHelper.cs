@@ -137,6 +137,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         internal const uint GdiError = ITextMetricsSupport.NoFontData;
 
         internal const uint ERROR_SUCCESS = 0;
+        internal const uint ERROR_INVALID_FUNCTION = 1;
         internal const uint ERROR_INVALID_HANDLE = 6;
         internal const uint ERROR_ACCESS_DENIED = 5;
         internal const uint ERROR_GEN_FAILURE = 31;

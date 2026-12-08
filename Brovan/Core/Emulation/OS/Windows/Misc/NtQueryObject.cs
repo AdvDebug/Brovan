@@ -246,6 +246,10 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return Referenced.TypeName;
             if (HandleObject is EmulatedThread)
                 return "Thread";
+            if (HandleObject is WinWindowStation)
+                return WinWindowStation.TypeName;
+            if (HandleObject is WinDesktop)
+                return WinDesktop.TypeName;
             if (HandleObject is WinIRTimer)
                 return "IRTimer";
             if (HandleObject is WinTimer)
@@ -283,6 +287,8 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             if (HandleObject is WinSymbolicLink Link)
                 return Link.FullName ?? string.Empty;
+            if (HandleObject is WinWindowStation || HandleObject is WinDesktop)
+                return HandleObject.ObjectId;
             if (HandleObject is WinObjectDirectory Directory)
                 return Directory.Path;
             if (HandleObject is WinFile File)

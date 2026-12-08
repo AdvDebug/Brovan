@@ -108,6 +108,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         internal static readonly byte[] LocalSystemSid = BuildSid(5, 18);
         internal static readonly byte[] LocalAccountSid = BuildSid(5, 113);
         internal static readonly byte[] LocalAccountAndAdministratorSid = BuildSid(5, 114);
+        internal static readonly byte[] InteractiveLogonSid = BuildSid(5, 5, 0, (uint)WinToken.InteractiveLogonId);
         internal static readonly byte[] AdministratorsSid = BuildSid(5, 32, 544);
         internal static readonly byte[] UsersSid = BuildSid(5, 32, 545);
         internal static readonly byte[] NtlmAuthenticationSid = BuildSid(5, 64, 10);
@@ -130,7 +131,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             new TokenGroup(AuthenticatedUsersSid, SeGroupStandard),
             new TokenGroup(ThisOrganizationSid, SeGroupStandard),
             new TokenGroup(LocalAccountSid, SeGroupStandard),
-            new TokenGroup(BuildSid(5, 5, 0, (uint)WinToken.InteractiveLogonId), SeGroupLogonId | SeGroupStandard),
+            new TokenGroup(InteractiveLogonSid, SeGroupLogonId | SeGroupStandard),
             new TokenGroup(LocalSid, SeGroupStandard),
             new TokenGroup(NtlmAuthenticationSid, SeGroupStandard),
         };
