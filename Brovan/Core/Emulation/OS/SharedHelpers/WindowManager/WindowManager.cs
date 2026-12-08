@@ -976,6 +976,16 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
 
         string GetRealizedFace(IntPtr font) => null;
 
+        // Fills a FONT_REALIZATION_INFO or FONT_REALIZATION_INFO2 whose first field gives its size, as win32k does.
+        bool GetRealizationInfo(IntPtr font, Span<byte> info) => false;
+
+        // The GCP_* and FLI_* bits win32k gives for the font, before gdi32 adds its own for the DC's charset.
+        bool GetFontLanguageInfo(IntPtr font, out uint info)
+        {
+            info = 0;
+            return false;
+        }
+
         bool GetOutlineTextMetrics(IntPtr font, out OutlineTextMetricsData metrics)
         {
             metrics = null;

@@ -1,3 +1,4 @@
+using Brovan.Core.Emulation.OS.SharedHelpers;
 using static Brovan.Core.Helpers.BinaryHelpers;
 
 namespace Brovan.Core.Emulation.OS.Windows.Win32k
@@ -27,7 +28,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
             ulong Attributes = Instance.WinHelper.GetDcAttributeAddress(Hdc);
             if (Attributes == 0 || !Win32kHelper.TryDescribeDc(Instance, Hdc, out bool MemoryDc, out int SaveDepth)
-                || !TryGetValue(Instance, Index, Attributes, MemoryDc, SaveDepth, out uint Value))
+                || !TryGetValue(Instance, Hdc, Index, Attributes, MemoryDc, SaveDepth, out uint Value))
             {
                 Instance.SetRawSyscallReturn(0);
                 return NTSTATUS.STATUS_SUCCESS;
@@ -37,7 +38,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             return NTSTATUS.STATUS_SUCCESS;
         }
 
-        private static bool TryGetValue(BinaryEmulator Instance, uint Index, ulong Attributes, bool MemoryDc, int SaveDepth, out uint Value)
+        private static bool TryGetValue(BinaryEmulator Instance, ulong Hdc, uint Index, ulong Attributes, bool MemoryDc, int SaveDepth, out uint Value)
         {
             switch (Index)
             {
@@ -63,9 +64,13 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                     Value = (uint)SaveDepth;
                     return true;
 
-                // No font kerning pairs are stored.
+                // Without realized-font facts the font is raster, which has no kerning and no glyph shaping.
                 case IndexFontLanguageInfo:
-                    Value = GcpError;
+                    if (!Instance.WinHelper.TryGetRealizedFonts(out _))
+                        Value = 0;
+                    else if (!Win32kHelper.TryGetRealizedFont(Instance, Hdc, out ITextMetricsSupport Text, out IntPtr Font)
+                        || !Text.GetFontLanguageInfo(Font, out Value))
+                        Value = GcpError;
                     return true;
 
                 case IndexMemoryDc:

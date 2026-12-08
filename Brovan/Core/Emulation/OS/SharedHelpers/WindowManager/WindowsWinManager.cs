@@ -1056,6 +1056,31 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
 
         public bool HasRealizedFontFacts => true;
 
+        public unsafe bool GetRealizationInfo(IntPtr font, Span<byte> info)
+        {
+            using MetricsFont selected = new MetricsFont(font);
+            if (selected.Dc == IntPtr.Zero)
+                return false;
+
+            fixed (byte* data = info)
+                return NtGdiGetRealizationInfo(selected.Dc, data) != 0;
+        }
+
+        public unsafe bool GetFontLanguageInfo(IntPtr font, out uint info)
+        {
+            info = 0;
+            using MetricsFont selected = new MetricsFont(font);
+            if (selected.Dc == IntPtr.Zero)
+                return false;
+
+            uint value;
+            if (NtGdiGetDCDword(selected.Dc, FontLanguageInfoIndex, &value) == 0)
+                return false;
+
+            info = value;
+            return true;
+        }
+
         public unsafe bool GetOutlineTextMetrics(IntPtr font, out OutlineTextMetricsData metrics)
         {
             metrics = null;
@@ -1203,6 +1228,10 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                 Monitor.Enter(MetricsLock);
                 Dc = EnsureMetricsDc();
                 _previous = Dc != IntPtr.Zero && font != IntPtr.Zero ? SelectObject(Dc, font) : IntPtr.Zero;
+
+                // A font that does not select would answer for the one already in the DC.
+                if (font != IntPtr.Zero && _previous == IntPtr.Zero)
+                    Dc = IntPtr.Zero;
             }
 
             public void Dispose()
@@ -2407,6 +2436,14 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
         // gdi32 does not pass every argument a guest can give, so these call the win32u syscalls directly.
         [DllImport("win32u.dll")]
         private static extern unsafe uint NtGdiGetOutlineTextMetricsInternalW(IntPtr hdc, uint cjotm, byte* potm, ulong* ptmd);
+
+        [DllImport("win32u.dll")]
+        private static extern unsafe int NtGdiGetRealizationInfo(IntPtr hdc, byte* info);
+
+        private const uint FontLanguageInfoIndex = 6;
+
+        [DllImport("win32u.dll")]
+        private static extern unsafe int NtGdiGetDCDword(IntPtr hdc, uint index, uint* value);
 
         [DllImport("win32u.dll")]
         private static extern unsafe int NtGdiGetCharWidthW(IntPtr hdc, uint first, uint count, ushort* chars, uint flags, uint* buffer);
