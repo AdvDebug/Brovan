@@ -1,6 +1,8 @@
 using System;
+using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.IO;
+using Brovan.Core.Emulation.OS.Windows;
 using System.Runtime.InteropServices;
 using System.Text;
 using static Brovan.Core.Emulation.OS.Windows.WinSysHelper;
@@ -11,9 +13,16 @@ namespace Brovan.Core.Helpers.WindowsImage
     {
         private const string CurrentVersionPath = "\\Microsoft\\Windows NT\\CurrentVersion";
 
+        public const string SecurityTemplateName = "defltbase.inf";
+        private const string PolicyAccountsPath = "\\Policy\\Accounts";
+        private const string PrivilegeRightsSection = "[Privilege Rights]";
+        private const int MaxTemplateBytes = 1 << 20;
+        private const int MaxTemplateAccounts = 256;
+        private const int MaxSidLength = 184;
+
         private readonly record struct Rewrite(string KeyPath, string OldName, string NewName, int Type, byte[] Data);
 
-        public static bool Run(string HiveDirectory, IReadOnlyList<string> HiveNames, Action<string> Report)
+        public static bool Run(string HiveDirectory, IReadOnlyList<string> HiveNames, string SecurityTemplate, Action<string> Report)
         {
             if (!TryReadSystemDrive(Path.Combine(HiveDirectory, "SOFTWARE"), out char Drive))
             {
@@ -30,7 +39,114 @@ namespace Brovan.Core.Helpers.WindowsImage
                 }
             }
 
-            return SetInstalledState(HiveDirectory, Report);
+            return SetInstalledState(HiveDirectory, Report)
+                && GrantDefaultPrivileges(Path.Combine(HiveDirectory, "SECURITY"), SecurityTemplate, Report);
+        }
+
+        // NT: setup grants the [Privilege Rights] of the default security template to the accounts under Policy\Accounts.
+        private static bool GrantDefaultPrivileges(string SecurityPath, string TemplatePath, Action<string> Report)
+        {
+            if (!TryReadPrivilegeRights(TemplatePath, out SortedDictionary<string, SortedSet<uint>> Grants))
+            {
+                Report($"[-] The image's {SecurityTemplateName} has no privilege rights to grant.");
+                return false;
+            }
+
+            return SetValues(SecurityPath, Report, "the default privileges", Update =>
+            {
+                foreach (KeyValuePair<string, SortedSet<uint>> Account in Grants)
+                {
+                    string KeyPath = PolicyAccountsPath + "\\" + Account.Key + "\\Privilgs";
+                    if (!Update.TryCreateKey(KeyPath) || !Update.TrySetValue(KeyPath, string.Empty, RegNone, BuildPrivilegeSet(Account.Value)))
+                        return false;
+                }
+
+                return true;
+            });
+        }
+
+        private static bool TryReadPrivilegeRights(string TemplatePath, out SortedDictionary<string, SortedSet<uint>> Grants)
+        {
+            Grants = new SortedDictionary<string, SortedSet<uint>>(StringComparer.OrdinalIgnoreCase);
+            string Text;
+            try
+            {
+                FileInfo Template = new FileInfo(TemplatePath);
+                if (!Template.Exists || Template.Length > MaxTemplateBytes)
+                    return false;
+                Text = File.ReadAllText(TemplatePath);
+            }
+            catch (Exception Error) when (Error is IOException || Error is UnauthorizedAccessException)
+            {
+                return false;
+            }
+
+            bool InSection = false;
+            foreach (string RawLine in Text.Split('\n'))
+            {
+                string Line = RawLine.Trim();
+                if (Line.StartsWith('['))
+                {
+                    InSection = Line.Equals(PrivilegeRightsSection, StringComparison.OrdinalIgnoreCase);
+                    continue;
+                }
+
+                int Assign = Line.IndexOf('=');
+                if (!InSection || Assign <= 0)
+                    continue;
+
+                uint Luid = PrivilegeMasks.LuidOf(Line.AsSpan(0, Assign).Trim());
+                if (Luid == 0)
+                    continue;
+
+                foreach (string Entry in Line.Substring(Assign + 1).Split(','))
+                {
+                    string Sid = Entry.Trim();
+                    if (!Sid.StartsWith("*S-1-", StringComparison.Ordinal) || !IsSidText(Sid.AsSpan(1)))
+                        continue;
+
+                    Sid = Sid.Substring(1);
+                    if (!Grants.TryGetValue(Sid, out SortedSet<uint> Privileges))
+                    {
+                        if (Grants.Count == MaxTemplateAccounts)
+                            return false;
+                        Grants[Sid] = Privileges = new SortedSet<uint>();
+                    }
+
+                    Privileges.Add(Luid);
+                }
+            }
+
+            return Grants.Count != 0;
+        }
+
+        private static bool IsSidText(ReadOnlySpan<char> Sid)
+        {
+            if (Sid.Length > MaxSidLength)
+                return false;
+
+            foreach (char Character in Sid.Slice(1))
+            {
+                if (!char.IsAsciiDigit(Character) && Character != '-')
+                    return false;
+            }
+
+            return true;
+        }
+
+        // PRIVILEGE_SET: a count, a control word of 0, then LUID_AND_ATTRIBUTES entries.
+        private static byte[] BuildPrivilegeSet(SortedSet<uint> Privileges)
+        {
+            byte[] Data = new byte[8 + Privileges.Count * 12];
+            BinaryPrimitives.WriteUInt32LittleEndian(Data, (uint)Privileges.Count);
+            int Offset = 8;
+            foreach (uint Luid in Privileges)
+            {
+                BinaryPrimitives.WriteUInt32LittleEndian(Data.AsSpan(Offset), Luid);
+                Offset += 12;
+            }
+
+            return Data;
         }
 
         private static bool TryReadSystemDrive(string SoftwarePath, out char Drive)
@@ -184,14 +300,14 @@ namespace Brovan.Core.Helpers.WindowsImage
             DateTimeOffset Now = DateTimeOffset.UtcNow;
             byte[] Zero = BitConverter.GetBytes(0u);
 
-            return SetValues(Path.Combine(HiveDirectory, "SYSTEM"), Report, Update =>
+            return SetValues(Path.Combine(HiveDirectory, "SYSTEM"), Report, "the installed state", Update =>
                 SetExisting(Update, Report, "\\Setup", "SystemSetupInProgress", RegDword, Zero)
                 && SetExisting(Update, Report, "\\Setup", "OOBEInProgress", RegDword, Zero)
                 && SetExisting(Update, Report, "\\Setup", "SetupPhase", RegDword, Zero)
                 && SetExisting(Update, Report, "\\Setup", "SetupType", RegDword, Zero)
                 && SetExisting(Update, Report, "\\Setup", "CmdLine", RegSz, Encoding.Unicode.GetBytes("\0"))
                 && SetExisting(Update, Report, "\\Setup\\Status\\SysprepStatus", "GeneralizationState", RegDword, BitConverter.GetBytes(7u)))
-            && SetValues(Path.Combine(HiveDirectory, "SOFTWARE"), Report, Update =>
+            && SetValues(Path.Combine(HiveDirectory, "SOFTWARE"), Report, "the installed state", Update =>
             {
                 byte[] Complete = Encoding.Unicode.GetBytes("IMAGE_STATE_COMPLETE\0");
                 return SetExisting(Update, Report, "\\Microsoft\\Windows\\CurrentVersion\\Setup\\State", "ImageState", RegSz, Complete)
@@ -202,7 +318,7 @@ namespace Brovan.Core.Helpers.WindowsImage
             });
         }
 
-        private static bool SetValues(string HivePath, Action<string> Report, Func<HiveUpdate, bool> Apply)
+        private static bool SetValues(string HivePath, Action<string> Report, string What, Func<HiveUpdate, bool> Apply)
         {
             using Hive Target = OpenForSetup(HivePath, Report);
             if (Target == null)
@@ -211,7 +327,7 @@ namespace Brovan.Core.Helpers.WindowsImage
             if (Target.TryUpdate(Apply, new List<HiveChange>()))
                 return true;
 
-            Report($"[-] Could not set the installed state in {Path.GetFileName(HivePath)}.");
+            Report($"[-] Could not set {What} in {Path.GetFileName(HivePath)}.");
             return false;
         }
 

@@ -61,6 +61,7 @@ namespace Brovan.Core.Helpers.WindowsImage
             new ImportRule("Windows/WinSxS", Subdirectories.Assembly, static Name => true),
             new ImportRule("Windows/WinSxS/Manifests", Subdirectories.None, IsAssemblyManifest),
             new ImportRule(WindowsPath, Subdirectories.None, static Name => string.Equals(Name, "WindowsShell.Manifest", StringComparison.OrdinalIgnoreCase)),
+            new ImportRule("Windows/inf", Subdirectories.None, static Name => string.Equals(Name, ImageSetupPass.SecurityTemplateName, StringComparison.OrdinalIgnoreCase)),
         };
         private const string DefaultUserHive = "Users/Default/NTUSER.DAT";
 
@@ -414,7 +415,8 @@ namespace Brovan.Core.Helpers.WindowsImage
             {
                 CarryUnproducedFiles(Live, Staging);
 
-                if (!ImageSetupPass.Run(Staging, ProducedHives, Report))
+                string Template = Path.Combine(BaseDirectory, SystemRootDirectory, "inf", ImageSetupPass.SecurityTemplateName);
+                if (!ImageSetupPass.Run(Staging, ProducedHives, Template, Report))
                     throw new IOException("The registry hives of the image could not be set up.");
             }
             catch
