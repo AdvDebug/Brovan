@@ -7368,7 +7368,10 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         }
 
         // NT: a top-level window has a DWM redirection surface unless it has WS_EX_NOREDIRECTIONBITMAP.
-        internal static bool IsRedirected(WinWindow TopLevel) => (TopLevel.ExStyle & WindowExStyleNoRedirectionBitmap) == 0;
+        internal static bool HasRedirectionBitmap(WinWindow TopLevel) => (TopLevel.ExStyle & WindowExStyleNoRedirectionBitmap) == 0;
+
+        // NT: DWM marks a top-level window redirected while it is shown, with or without a redirection bitmap.
+        internal static bool IsRedirected(WinWindow TopLevel) => TopLevel.Visible;
 
         internal static bool IsWindowShown(BinaryEmulator Instance, WinWindow Window)
         {

@@ -2,10 +2,11 @@ using System.Buffers.Binary;
 
 namespace Brovan.Core.Emulation.OS.Windows.Win32k
 {
-    // NT: the surface belongs to the top level. Classes 1 to 4 fail as for a window without one.
+    // NT: the surface belongs to the top level. Classes 1 to 3 are not implemented and fail as for a window without one.
     internal class NtUserHwndQueryRedirectionInfo : IWinSyscall
     {
         private const int ClassCount = 5;
+        private const int ClassLast = 3;
         private const int ClassDxSharedSurface = 0;
 
         // The class 0 buffer: 64-bit fields on both architectures.
@@ -34,12 +35,19 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 return Fail(Instance, NTSTATUS.STATUS_INVALID_INFO_CLASS);
 
             WinWindow TopLevel = Win32kHelper.GetTopLevelWindow(Instance, Window);
-            if (TopLevel == null || !Win32kHelper.IsRedirected(TopLevel) || Class != ClassDxSharedSurface)
+            if (TopLevel == null || !Win32kHelper.IsRedirected(TopLevel))
                 return Fail(Instance, NTSTATUS.STATUS_INVALID_PARAMETER);
 
             Span<byte> Size = stackalloc byte[sizeof(uint)];
             if (!Instance.ReadMemory(SizePtr, Size))
                 return Fail(Instance, NTSTATUS.STATUS_ACCESS_VIOLATION);
+
+            // NT: the first check is signed, this one refuses a negative class too.
+            if ((uint)Class > ClassLast)
+                return Fail(Instance, NTSTATUS.STATUS_INVALID_INFO_CLASS);
+
+            if (Class != ClassDxSharedSurface)
+                return Fail(Instance, NTSTATUS.STATUS_INVALID_PARAMETER);
 
             if (InfoPtr == 0)
                 return Fail(Instance, NTSTATUS.STATUS_INVALID_PARAMETER);
@@ -56,7 +64,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 return Fail(Instance, NTSTATUS.STATUS_INVALID_PARAMETER);
 
             DxgkProcess Process = Instance.WinHelper.DxgkProcess;
-            if (!Process.HasRedirectionLayouts(Instance))
+            if (!Win32kHelper.HasRedirectionBitmap(TopLevel) || !Process.HasRedirectionLayouts(Instance))
                 return Fail(Instance, NTSTATUS.STATUS_GRAPHICS_PRESENT_REDIRECTION_DISABLED);
 
             // NT asks the caller to try again until it moved the surface. Brovan's surface stays on Basic Render.

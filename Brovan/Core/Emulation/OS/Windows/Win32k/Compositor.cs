@@ -445,7 +445,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         {
             WinWindow Target = Instance.WinHelper.GetWindow(Hwnd);
             return Target != null && !Target.Destroyed && Instance.WinHelper.GuiManager != null &&
-                   Win32kHelper.GetTopLevelWindow(Instance, Target) is WinWindow TopLevel && !Win32kHelper.IsRedirected(TopLevel)
+                   Win32kHelper.GetTopLevelWindow(Instance, Target) is WinWindow TopLevel && !Win32kHelper.HasRedirectionBitmap(TopLevel)
                 ? Target
                 : null;
         }
