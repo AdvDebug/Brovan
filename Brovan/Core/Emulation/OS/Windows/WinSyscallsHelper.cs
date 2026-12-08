@@ -3445,6 +3445,8 @@ namespace Brovan.Core.Emulation.OS.Windows
         };
         internal const int DpiMetricVScrollWidth = 0;
         internal const int DpiMetricHScrollHeight = 1;
+        internal const int DpiMetricIconWidth = 5;
+        internal const int DpiMetricIconHeight = 6;
         internal const int DpiMetricVScrollArrow = 10;
         internal const int DpiMetricHScrollArrow = 11;
         internal const int DpiMetricCaptionWidth = 12;

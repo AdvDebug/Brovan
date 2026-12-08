@@ -3696,7 +3696,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             return true;
         }
 
-        private const uint PremultipliedSourceOver = 0x01FF0000;
+        internal const uint PremultipliedSourceOver = 0x01FF0000;
 
         // A rop that leaves each pixel either independent of the destination or equal to it is a mask.
         // The pixels become opaque or fully transparent, so the window blend gives the exact result.
