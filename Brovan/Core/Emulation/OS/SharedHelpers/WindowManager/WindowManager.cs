@@ -802,7 +802,8 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
 
     public interface ITextRenderSupport
     {
-        void RenderText(IntPtr windowHandle, ulong hwnd, IntPtr font, string text, int x, int y, int rectLeft, int rectTop, int rectRight, int rectBottom, uint options, GdiClipRect[] clip);
+        void RenderText(IntPtr windowHandle, ulong hwnd, IntPtr font, string text, int x, int y, int rectLeft, int rectTop, int rectRight, int rectBottom, uint options,
+            uint textColor, uint backColor, bool opaque, GdiClipRect[] clip);
     }
 
     public enum GdiPrimitiveKind

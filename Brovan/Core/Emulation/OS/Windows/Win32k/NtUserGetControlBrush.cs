@@ -27,7 +27,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
             Instance.SetLastWinError(0);
 
-            Instance.SetRawSyscallReturn(Instance.WinHelper.GetSystemColorBrush(Win32kHelper.DefaultControlColorIndex(Message)));
+            Instance.SetRawSyscallReturn(Win32kHelper.DefaultControlColor(Instance, Hdc, Message));
             return NTSTATUS.STATUS_SUCCESS;
         }
     }

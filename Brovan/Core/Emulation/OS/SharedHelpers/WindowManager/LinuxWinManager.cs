@@ -2338,34 +2338,39 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
             height = (uint)Math.Abs(primitive.Y2 - primitive.Y1);
         }
 
-        public void RenderText(IntPtr windowHandle, ulong hwnd, IntPtr font, string text, int x, int y, int rectLeft, int rectTop, int rectRight, int rectBottom, uint options, GdiClipRect[] clip)
+        public void RenderText(IntPtr windowHandle, ulong hwnd, IntPtr font, string text, int x, int y, int rectLeft, int rectTop, int rectRight, int rectBottom, uint options,
+            uint textColor, uint backColor, bool opaque, GdiClipRect[] clip)
         {
-            if (_xDisplay == IntPtr.Zero || windowHandle == IntPtr.Zero || string.IsNullOrEmpty(text))
+            if (_xDisplay == IntPtr.Zero || windowHandle == IntPtr.Zero)
                 return;
 
             IntPtr gc = EnsureGraphicsContext(windowHandle);
-            IntPtr fontStruct = ResolveFont(font);
-            if (gc == IntPtr.Zero || fontStruct == IntPtr.Zero)
+            if (gc == IntPtr.Zero)
                 return;
-
-            X11.XFontStruct metrics = ReadFont(fontStruct);
 
             ApplyClip(gc, clip);
             SetGraphicsFunction(gc, X11.GXcopy);
-            SetGraphicsForeground(gc, _blackPixel);
-            X11.XSetFont(_xDisplay, gc, metrics.Fid);
-
-            int textX = x;
-            int textY = y + metrics.Ascent;
-
-            if (rectRight > rectLeft && rectBottom > rectTop)
+            if ((options & ITextMetricsSupport.EtoOpaque) != 0 && rectRight > rectLeft && rectBottom > rectTop)
             {
-                int textWidth = X11.XTextWidth(fontStruct, text, text.Length);
-                textX = rectLeft + ((rectRight - rectLeft - textWidth) / 2);
-                textY = rectTop + ((rectBottom - rectTop - (metrics.Ascent + metrics.Descent)) / 2) + metrics.Ascent;
+                SetGraphicsForeground(gc, ResolvePixel(backColor));
+                X11.XFillRectangle(_xDisplay, windowHandle, gc, rectLeft, rectTop, (uint)(rectRight - rectLeft), (uint)(rectBottom - rectTop));
             }
 
-            X11.XDrawString(_xDisplay, windowHandle, gc, textX, textY, text, text.Length);
+            IntPtr fontStruct = string.IsNullOrEmpty(text) ? IntPtr.Zero : ResolveFont(font);
+            if (fontStruct == IntPtr.Zero)
+                return;
+
+            X11.XFontStruct metrics = ReadFont(fontStruct);
+            if (opaque)
+            {
+                SetGraphicsForeground(gc, ResolvePixel(backColor));
+                X11.XFillRectangle(_xDisplay, windowHandle, gc, x, y, (uint)Math.Max(0, X11.XTextWidth(fontStruct, text, text.Length)),
+                    (uint)Math.Max(0, metrics.Ascent + metrics.Descent));
+            }
+
+            SetGraphicsForeground(gc, ResolvePixel(textColor));
+            X11.XSetFont(_xDisplay, gc, metrics.Fid);
+            X11.XDrawString(_xDisplay, windowHandle, gc, x, y + metrics.Ascent, text, text.Length);
         }
 
         public unsafe bool RasterizeText(IntPtr font, string text, Span<uint> pixels, int width, int height,

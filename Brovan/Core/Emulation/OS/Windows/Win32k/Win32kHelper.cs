@@ -2021,7 +2021,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         }
 
         internal static void EnqueueWindowText(BinaryEmulator Instance, ulong Hwnd, ulong Hdc, string Text, int X, int Y, uint Options,
-            uint Align, in GdiClipRect Bounds)
+            uint Align, in GdiClipRect Bounds, uint TextColor, uint BackColor, bool Opaque)
         {
             IntPtr Font = ResolveDcFont(Instance, Hdc);
             if ((Align & (TaCenter | TaBaseline)) != 0 && !string.IsNullOrEmpty(Text))
@@ -2032,7 +2032,8 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 AlignBox(Align, Width, Height, Ascent, ref X, ref Y);
             }
 
-            Instance.WinHelper.EnqueueTextRender(Hwnd, Hdc, Font, Text, X, Y, Bounds.Left, Bounds.Top, Bounds.Right, Bounds.Bottom, Options);
+            Instance.WinHelper.EnqueueTextRender(Hwnd, Hdc, Font, Text, X, Y, Bounds.Left, Bounds.Top, Bounds.Right, Bounds.Bottom, Options,
+                TextColor, BackColor, Opaque);
         }
 
         private static void AlignBox(uint Align, int Width, int Height, int Ascent, ref int X, ref int Y)
@@ -2056,7 +2057,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         private const uint TaBaseline = 0x18;
 
         internal static bool TryRenderTextToDcBitmap(BinaryEmulator Instance, ulong Hdc, string Text, int X, int Y, uint Options, uint Align,
-            GdiClipRect? Rect)
+            GdiClipRect? Rect, uint TextColor, uint BackColor, bool Opaque)
         {
             Win32kState State = GetState(Instance);
             if (!State.DeviceContexts.TryGetValue(Hdc, out Win32kDeviceContext Dc) || Dc.Hwnd != 0 || Dc.SelectedBitmap == 0)
@@ -2065,7 +2066,6 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             if (!State.Bitmaps.TryGetValue(Dc.SelectedBitmap, out Win32kBitmap Bitmap) || !CanBlitBitmap(Bitmap))
                 return false;
 
-            Instance.WinHelper.ReadDcTextColors(Hdc, out uint TextColor, out uint BackColor, out bool Opaque);
             Instance.WinHelper.ReadDcOrigin(Hdc, out int OffsetX, out int OffsetY);
             X += OffsetX;
             Y += OffsetY;
@@ -7547,7 +7547,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
                 default:
                     if (Message >= WM_CTLCOLORMSGBOX && Message <= WM_CTLCOLORSTATIC)
-                        return Instance.WinHelper.GetSystemColorBrush(DefaultControlColorIndex(Message));
+                        return DefaultControlColor(Instance, WParam, Message);
 
                     return 0;
             }
@@ -7617,7 +7617,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         internal static ulong FinishFillWindow(BinaryEmulator Instance, WinFillWindow Fill, ulong Brush)
         {
             if (!TryGetPenBrush(Instance, Brush, out Win32kPenBrush Found) || Found.IsPen)
-                Brush = Instance.WinHelper.GetSystemColorBrush(DefaultControlColorIndex(Fill.Message));
+                Brush = DefaultControlColor(Instance, Fill.Hdc, Fill.Message);
 
             FillRectWithBrush(Instance, Fill.Hdc, Fill.Box, Brush);
             return 1;
@@ -7643,20 +7643,43 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         private const uint SystemColorCount = 31;
         private const uint PatCopy = 0x00F00021;
 
-        internal static int DefaultControlColorIndex(uint Message)
+        // NT: xxxRealDefWindowProc answers WM_CTLCOLOR* with a system brush and sets the DC colours that go with it.
+        internal static ulong DefaultControlColor(BinaryEmulator Instance, ulong Hdc, uint Message)
         {
+            int Back = COLOR_BTNFACE;
+            int Text = COLOR_WINDOWTEXT;
+            int Brush = COLOR_BTNFACE;
             switch (Message)
             {
                 case WM_CTLCOLOREDIT:
                 case WM_CTLCOLORLISTBOX:
-                    return COLOR_WINDOW;
+                    Back = Brush = COLOR_WINDOW;
+                    break;
+
+                case WM_CTLCOLORBTN:
+                    Text = COLOR_BTNTEXT;
+                    break;
 
                 case WM_CTLCOLORSCROLLBAR:
-                    return COLOR_SCROLLBAR;
+                    uint Highlight = Instance.WinHelper.GetSystemColor(COLOR_BTNHIGHLIGHT);
+                    Back = COLOR_BTNHIGHLIGHT;
+                    if (Highlight == Instance.WinHelper.GetSystemColor(COLOR_SCROLLBAR) && Highlight != Instance.WinHelper.GetSystemColor(COLOR_WINDOW))
+                    {
+                        Text = COLOR_BTNTEXT;
+                        Brush = COLOR_BTNHIGHLIGHT;
+                    }
+                    else
+                    {
+                        // NT answers with its 50% gray pattern brush here, which Brovan does not create.
+                        Text = COLOR_BTNFACE;
+                        Brush = COLOR_SCROLLBAR;
+                    }
 
-                default:
-                    return COLOR_BTNFACE;
+                    break;
             }
+
+            Instance.WinHelper.SetDcColors(Hdc, Instance.WinHelper.GetSystemColor(Text), Instance.WinHelper.GetSystemColor(Back));
+            return Instance.WinHelper.GetSystemColorBrush(Brush);
         }
 
         internal static bool RemoveFlagSet(uint Flags)
@@ -8074,6 +8097,8 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         private const int OemStateCheckedDisabled = 4;
 
         internal const int COLOR_WINDOWTEXT = 8;
+        internal const int COLOR_BTNTEXT = 18;
+        internal const int COLOR_BTNHIGHLIGHT = 20;
         internal const int COLOR_BTNSHADOW = 16;
         internal const int COLOR_GRAYTEXT = 17;
 

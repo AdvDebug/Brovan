@@ -6179,8 +6179,14 @@ namespace Brovan.Core.Emulation.OS.Windows
         internal const int DcAttrBreakExtraOffset = 0x11C;
         internal const int DcAttrBreakCountOffset = 0x120;
         private const uint MapModeText = 1;
+        private const int DcAttrDirtyOffset = 0x98;
+        private const int DcAttrBackgroundRealizedOffset = 0xB0;
         private const int DcAttrBackgroundColorOffset = 0xB4;
+        private const int DcAttrTextRealizedOffset = 0xB8;
         private const int DcAttrTextColorOffset = 0xBC;
+        private const uint DcAttrRealizedColorMask = 0x13FFFFFF;
+        private const uint DirtyBackgroundColor = 0xB;
+        private const uint DirtyTextColor = 0x7;
         private const int DcAttrBackgroundModeOffset = 0xE0;
         private const int DcAttrTextAlignOffset = 0x110;
         private const uint TransparentBackgroundMode = 1;
@@ -6381,6 +6387,28 @@ namespace Brovan.Core.Emulation.OS.Windows
             Opaque = Emulator.ReadMemoryUInt(DcAttr + DcAttrBackgroundModeOffset) != TransparentBackgroundMode;
         }
 
+        // NT: GreSetTextColor and GreSetBkColor. A change publishes the realized colour and marks the DC dirty.
+        public void SetDcColors(ulong Hdc, uint TextColor, uint BackColor)
+        {
+            ulong DcAttr = GetDcAttributeAddress(Hdc);
+            if (DcAttr == 0)
+                return;
+
+            SetDcColor(DcAttr, DcAttrTextColorOffset, DcAttrTextRealizedOffset, TextColor, DirtyTextColor);
+            SetDcColor(DcAttr, DcAttrBackgroundColorOffset, DcAttrBackgroundRealizedOffset, BackColor, DirtyBackgroundColor);
+        }
+
+        private void SetDcColor(ulong DcAttr, int ColorOffset, int RealizedOffset, uint Color, uint Dirty)
+        {
+            uint Previous = Emulator.ReadMemoryUInt(DcAttr + (ulong)ColorOffset);
+            Emulator._emulator.WriteMemory(DcAttr + (ulong)ColorOffset, Color, 4);
+            if (Color == Previous)
+                return;
+
+            Emulator._emulator.WriteMemory(DcAttr + (ulong)RealizedOffset, Color & DcAttrRealizedColorMask, 4);
+            Emulator._emulator.WriteMemory(DcAttr + DcAttrDirtyOffset, Emulator.ReadMemoryUInt(DcAttr + DcAttrDirtyOffset) | Dirty, 4);
+        }
+
         // DC_ATTR holds the alignment GDI applies, with TA_RIGHT already flipped for a right-to-left layout.
         public uint ReadDcTextAlign(ulong Hdc)
         {
@@ -6443,6 +6471,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         private const int GdiBatchDeleteObject = 8;
 
         private const uint GdiBatchNoRectFlag = 0x80000000u;
+        private const uint GdiBatchOpaqueMode = 2;
         private const int GdiBatchTextOutStringOffset = 0x54;
         private const int GdiBatchTextOutAlignOffset = 0x48;
 
@@ -6581,6 +6610,12 @@ namespace Brovan.Core.Emulation.OS.Windows
             string Text = new string(MemoryMarshal.Cast<byte, char>(Entry.Slice(GdiBatchTextOutStringOffset, (int)Count * 2)));
             uint Align = BinaryPrimitives.ReadUInt32LittleEndian(Entry.Slice(GdiBatchTextOutAlignOffset));
 
+            // NT: GrepBatchTextOut draws with the colours and background mode recorded with the call.
+            uint TextColor = BinaryPrimitives.ReadUInt32LittleEndian(Entry.Slice(0x04)) & 0x00FFFFFF;
+            uint BackColor = BinaryPrimitives.ReadUInt32LittleEndian(Entry.Slice(0x08)) & 0x00FFFFFF;
+            bool Opaque = BinaryPrimitives.ReadUInt32LittleEndian(Entry.Slice(0x0C)) == GdiBatchOpaqueMode;
+            Options &= ~GdiBatchNoRectFlag;
+
             GetBatchViewportShift(Hdc, RecordViewport, out int ShiftX, out int ShiftY);
             X = unchecked(X + ShiftX);
             Y = unchecked(Y + ShiftY);
@@ -6592,11 +6627,11 @@ namespace Brovan.Core.Emulation.OS.Windows
             ulong Hwnd = Win32kHelper.GetHwndFromDc(Emulator, Hdc);
             if (Hwnd == 0)
             {
-                Win32kHelper.TryRenderTextToDcBitmap(Emulator, Hdc, Text, X, Y, Options & ~GdiBatchNoRectFlag, Align, HasRect ? Rect : null);
+                Win32kHelper.TryRenderTextToDcBitmap(Emulator, Hdc, Text, X, Y, Options, Align, HasRect ? Rect : null, TextColor, BackColor, Opaque);
                 return;
             }
 
-            Win32kHelper.EnqueueWindowText(Emulator, Hwnd, Hdc, Text, X, Y, Options, Align, Rect);
+            Win32kHelper.EnqueueWindowText(Emulator, Hwnd, Hdc, Text, X, Y, Options, Align, Rect, TextColor, BackColor, Opaque);
         }
 
         private void RunGdiBatchTextOutRect(ulong Hdc, ReadOnlySpan<byte> Entry)
@@ -6607,7 +6642,8 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             GdiClipRect Rect = Win32kHelper.ReadGuestRect(Entry.Slice(0x0C));
             ulong RecordViewport = BinaryPrimitives.ReadUInt64LittleEndian(Entry.Slice(0x1C));
-            uint BackColor = BinaryPrimitives.ReadUInt32LittleEndian(Entry.Slice(0x24)) & 0x00FFFFFF;
+            // NT: GrepBatchTextOutRect fills with the colour at +0x04. ExtTextOutA leaves +0x24 unwritten.
+            uint BackColor = BinaryPrimitives.ReadUInt32LittleEndian(Entry.Slice(0x04)) & 0x00FFFFFF;
 
             GetBatchViewportShift(Hdc, RecordViewport, out int ShiftX, out int ShiftY);
             Win32kHelper.FillDcRect(Emulator, Hdc, Win32kHelper.ShiftRect(Rect, ShiftX, ShiftY), BackColor);
@@ -6858,7 +6894,8 @@ namespace Brovan.Core.Emulation.OS.Windows
             OffsetY += DeviceY;
         }
 
-        public void EnqueueTextRender(ulong Hwnd, ulong Hdc, IntPtr Font, string text, int x, int y, int rectLeft, int rectTop, int rectRight, int rectBottom, uint options)
+        public void EnqueueTextRender(ulong Hwnd, ulong Hdc, IntPtr Font, string text, int x, int y, int rectLeft, int rectTop, int rectRight, int rectBottom, uint options,
+            uint TextColor, uint BackColor, bool Opaque)
         {
             if (DesktopDisplay is not GuiThreadManager guiManager)
                 return;
@@ -6866,7 +6903,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             GetDcDrawTarget(Hwnd, Hdc, out int SurfaceX, out int SurfaceY, out ulong Root, out GdiClipRect[] Clip);
 
             guiManager.EnqueueTextRender(Root, Font, text, x + SurfaceX, y + SurfaceY,
-                rectLeft + SurfaceX, rectTop + SurfaceY, rectRight + SurfaceX, rectBottom + SurfaceY, options, Clip);
+                rectLeft + SurfaceX, rectTop + SurfaceY, rectRight + SurfaceX, rectBottom + SurfaceY, options, TextColor, BackColor, Opaque, Clip);
         }
 
         public void EnqueueGdiLine(ulong Hwnd, ulong Hdc, int X1, int Y1, int X2, int Y2, uint PenColor, int PenWidth)

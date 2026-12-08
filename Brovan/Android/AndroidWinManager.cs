@@ -188,9 +188,10 @@ namespace Brovan.Android
         }
 
         // Android draws with one system face, so a font handle selects nothing.
-        public void RenderText(IntPtr windowHandle, ulong hwnd, IntPtr font, string text, int x, int y, int rectLeft, int rectTop, int rectRight, int rectBottom, uint options, GdiClipRect[] clip)
+        public void RenderText(IntPtr windowHandle, ulong hwnd, IntPtr font, string text, int x, int y, int rectLeft, int rectTop, int rectRight, int rectBottom, uint options,
+            uint textColor, uint backColor, bool opaque, GdiClipRect[] clip)
         {
-            if (_disposed)
+            if (_disposed || string.IsNullOrEmpty(text))
                 return;
 
             if (!AndroidHost.TopLevelMode)

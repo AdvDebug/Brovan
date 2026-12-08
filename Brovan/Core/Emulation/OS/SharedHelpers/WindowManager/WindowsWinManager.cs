@@ -749,9 +749,10 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
             return style;
         }
 
-        public void RenderText(IntPtr windowHandle, ulong hwnd, IntPtr font, string text, int x, int y, int rectLeft, int rectTop, int rectRight, int rectBottom, uint options, GdiClipRect[] clip)
+        public void RenderText(IntPtr windowHandle, ulong hwnd, IntPtr font, string text, int x, int y, int rectLeft, int rectTop, int rectRight, int rectBottom, uint options,
+            uint textColor, uint backColor, bool opaque, GdiClipRect[] clip)
         {
-            if (string.IsNullOrEmpty(text) || !Windows.TryGetValue(windowHandle, out WindowsWindow? window))
+            if (!Windows.TryGetValue(windowHandle, out WindowsWindow? window))
                 return;
 
             IntPtr hdc = window.EnsureTextDeviceContext();
@@ -759,10 +760,16 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                 return;
 
             window.ApplyClip(hdc, clip);
+            int previousText = SetTextColor(hdc, unchecked((int)(textColor & 0x00FFFFFF)));
+            int previousBack = SetBkColor(hdc, unchecked((int)(backColor & 0x00FFFFFF)));
+            int previousMode = SetBkMode(hdc, opaque ? OPAQUE : TRANSPARENT);
 
             IntPtr previous = font != IntPtr.Zero ? SelectObject(hdc, font) : IntPtr.Zero;
             RECT rect = new RECT { Left = rectLeft, Top = rectTop, Right = rectRight, Bottom = rectBottom };
-            ExtTextOutW(hdc, x, y, options, ref rect, text, (uint)text.Length, IntPtr.Zero);
+            ExtTextOutW(hdc, x, y, options, ref rect, text ?? string.Empty, (uint)(text?.Length ?? 0), IntPtr.Zero);
+            SetTextColor(hdc, previousText);
+            SetBkColor(hdc, previousBack);
+            SetBkMode(hdc, previousMode);
 
             if (previous != IntPtr.Zero)
                 SelectObject(hdc, previous);

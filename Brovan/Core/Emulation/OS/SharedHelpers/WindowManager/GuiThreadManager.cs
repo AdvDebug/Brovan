@@ -32,6 +32,9 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
     {
         public GuiCommandKind Kind;
         public uint TextOptions;
+        public uint TextColor;
+        public uint BackColor;
+        public bool OpaqueText;
         public ulong Hwnd;
         public IntPtr Font;
         public int X;
@@ -486,9 +489,10 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
             update.Pixels = null;
         }
 
-        public void EnqueueTextRender(ulong hwnd, IntPtr font, string text, int x, int y, int rectLeft, int rectTop, int rectRight, int rectBottom, uint options, GdiClipRect[] clip)
+        public void EnqueueTextRender(ulong hwnd, IntPtr font, string text, int x, int y, int rectLeft, int rectTop, int rectRight, int rectBottom, uint options,
+            uint textColor, uint backColor, bool opaque, GdiClipRect[] clip)
         {
-            if (_disposed || string.IsNullOrEmpty(text))
+            if (_disposed || string.IsNullOrEmpty(text) && (options & ITextMetricsSupport.EtoOpaque) == 0)
                 return;
 
             Submit(new GuiCommand
@@ -504,6 +508,9 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                 RectRight = rectRight,
                 RectBottom = rectBottom,
                 TextOptions = options,
+                TextColor = textColor,
+                BackColor = backColor,
+                OpaqueText = opaque,
                 Clip = clip,
             });
         }
@@ -908,6 +915,9 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                             command.RectRight,
                             command.RectBottom,
                             command.TextOptions,
+                            command.TextColor,
+                            command.BackColor,
+                            command.OpaqueText,
                             command.Clip);
                     }
 
