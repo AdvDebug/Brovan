@@ -232,6 +232,24 @@ namespace Brovan.Core.Helpers
             }
         }
 
+        // A System32 program that VirtualFS lacks comes from the host System32 on Windows and from the imported WindowsLibs elsewhere.
+        public static string? FindSystemProgram(string BaseDirectory, string Name)
+        {
+            try
+            {
+                DirectoryInfo Directory = new(OperatingSystem.IsWindows() ? Environment.SystemDirectory : Path.Combine(BaseDirectory, "WindowsLibs"));
+                int Remaining = MaxEntries;
+                FileSystemInfo? Program = FindChild(Directory, Name, ref Remaining);
+                if (Program == null || (Program.Attributes & (FileAttributes.Directory | FileAttributes.ReparsePoint)) != 0)
+                    return null;
+                return Program.FullName;
+            }
+            catch (Exception Error) when (IsFileError(Error))
+            {
+                return null;
+            }
+        }
+
         internal static bool IsFileError(Exception Error) => Error is IOException or UnauthorizedAccessException
             or ArgumentException or NotSupportedException or System.Security.SecurityException;
 

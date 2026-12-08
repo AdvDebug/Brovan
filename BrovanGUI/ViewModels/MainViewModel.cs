@@ -109,6 +109,8 @@ namespace BrovanGUI.ViewModels
                 Profiles.Add(new ProfileViewModel(Model, this));
 
             AddProfileCommand = new AsyncCommand(AddProfile, ReportError);
+            InstallPackageCommand = new RelayCommand(InstallPendingPackage);
+            CancelPackageCommand = new RelayCommand(() => SetPendingPackage(null));
             RemoveSelectedCommand = new RelayCommand(RemoveSelected);
             ShowSetupCommand = new RelayCommand(ShowSetup);
             ShowSettingsCommand = new RelayCommand(() => CurrentPageKind = PageKind.Settings);
@@ -159,6 +161,8 @@ namespace BrovanGUI.ViewModels
         public WelcomeViewModel Welcome { get; }
         public OnboardingViewModel Onboarding { get; }
         public AsyncCommand AddProfileCommand { get; }
+        public RelayCommand InstallPackageCommand { get; }
+        public RelayCommand CancelPackageCommand { get; }
         public RelayCommand RemoveSelectedCommand { get; }
         public RelayCommand ShowSetupCommand { get; }
         public RelayCommand ShowSettingsCommand { get; }
@@ -584,15 +588,10 @@ namespace BrovanGUI.ViewModels
 
         public void Uninstall(ProfileViewModel Profile)
         {
-            if (Profile.Model.MsiUninstall)
-            {
-                ReportProblem("Windows Installer uninstall commands are not supported yet.");
-                return;
-            }
-
             if (BrovanExecutable is not string Executable || System.IO.Path.GetDirectoryName(Executable) is not string Base ||
                 !BaseComparer.Equals(Profile.Model.InstalledBase, Base) || Profile.Model.UninstallExecutable is not string Image ||
-                !InstalledProgramsFingerprint.ContainsVirtualFile(Base, Image))
+                !(Profile.Model.MsiUninstall ? IsWindowsInstallerRemoval(Base, Image, Profile.Model.UninstallArguments)
+                    : InstalledProgramsFingerprint.ContainsVirtualFile(Base, Image)))
             {
                 ReportProblem("The uninstaller is unavailable in this Brovan installation.");
                 return;
@@ -610,6 +609,21 @@ namespace BrovanGUI.ViewModels
             };
             List<string> Arguments = BrovanHost.LaunchArguments(Command, Library.Defaults, Schema, Setup.HypervisorAvailable);
             _ = RunTool("Uninstalling " + Profile.Name, Arguments);
+        }
+
+        // The guest's own msiexec removes the product named by its code, and nothing else runs.
+        private static bool IsWindowsInstallerRemoval(string Base, string Image, string? Arguments)
+        {
+            if (!string.Equals(System.IO.Path.GetFileName(Image), "msiexec.exe", StringComparison.OrdinalIgnoreCase) ||
+                Arguments == null || !Arguments.StartsWith("/x ", StringComparison.Ordinal) || !Guid.TryParseExact(Arguments[3..], "B", out _))
+                return false;
+
+            if (InstalledProgramsFingerprint.ContainsVirtualFile(Base, Image))
+                return true;
+
+            string? SystemProgram = InstalledProgramsFingerprint.FindSystemProgram(Base, "msiexec.exe");
+            return SystemProgram != null && string.Equals(System.IO.Path.GetFullPath(Image), SystemProgram,
+                OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal);
         }
 
         private async Task LoadSchema()
@@ -670,14 +684,75 @@ namespace BrovanGUI.ViewModels
 
         public void AddDroppedFile(string Path)
         {
-            if (BrovanHost.IsProgram(Path))
+            if (BrovanHost.IsProgram(Path) || IsInstallerPackage(Path))
                 AddProfileFromPath(Path);
             else
                 ReportProblem(System.IO.Path.GetFileName(Path) + " was not added. It is not a Windows or Linux program, or it could not be read.");
         }
 
+        // A Windows Installer package is not a program to keep. Its setup runs once, and what it installs joins the library.
+        private static bool IsInstallerPackage(string Path) =>
+            string.Equals(System.IO.Path.GetExtension(Path), ".msi", StringComparison.OrdinalIgnoreCase) && System.IO.File.Exists(Path);
+
+        private string? PendingPackage;
+
+        public bool PackagePromptVisible => PendingPackage != null;
+
+        public string PackagePromptTitle => PendingPackage == null ? string.Empty : "Install " + System.IO.Path.GetFileNameWithoutExtension(PendingPackage) + "?";
+
+        public string PackagePromptMessage => PendingPackage == null ? string.Empty :
+            System.IO.Path.GetFileName(PendingPackage) + " is a Windows Installer package. Brovan runs its setup now, and the program it installs appears in your library.";
+
+        private void SetPendingPackage(string? Path)
+        {
+            PendingPackage = Path;
+            Raise(nameof(PackagePromptVisible));
+            Raise(nameof(PackagePromptTitle));
+            Raise(nameof(PackagePromptMessage));
+        }
+
+        private void InstallPendingPackage()
+        {
+            string? Package = PendingPackage;
+            SetPendingPackage(null);
+            if (Package == null)
+                return;
+
+            string Name = System.IO.Path.GetFileNameWithoutExtension(Package);
+            if (BrovanExecutable == null)
+            {
+                ReportProblem("Brovan was not found. Open Setup and locate it first.");
+                ShowSetup();
+                return;
+            }
+
+            if (Tool != null)
+            {
+                ReportProblem("Wait for the current operation to finish before installing " + Name + ".");
+                return;
+            }
+
+            Setup.Refresh();
+            if (Setup.NeedsSystemFiles)
+            {
+                CurrentPageKind = PageKind.Setup;
+                ReportProblem(Name + " needs the Windows system files. Install them here, then add the package again.");
+                return;
+            }
+
+            Profile Command = new() { Executable = Package };
+            List<string> Arguments = BrovanHost.LaunchArguments(Command, Library.Defaults, Schema, Setup.HypervisorAvailable);
+            _ = RunTool("Installing " + Name, Arguments);
+        }
+
         public void AddProfileFromPath(string Path)
         {
+            if (IsInstallerPackage(Path))
+            {
+                SetPendingPackage(Path);
+                return;
+            }
+
             Profile Model = new Profile
             {
                 Name = BrovanHost.ProgramName(Path),

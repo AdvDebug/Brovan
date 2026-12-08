@@ -253,8 +253,9 @@ namespace Brovan.Core.Helpers
 
         private static bool OwnsUninstaller(List<(InstalledProgram Product, string Directory)> Products, InstalledProgram Entry)
         {
+            // msiexec belongs to the system, so it does not show that the product was installed in the guest.
             string Uninstaller = Entry.UninstallExecutable;
-            if (Uninstaller == null)
+            if (Uninstaller == null || Entry.MsiUninstall)
                 return false;
             if (string.IsNullOrWhiteSpace(Entry.InstallLocation))
                 return true;
@@ -324,7 +325,17 @@ namespace Brovan.Core.Helpers
             string Name = Image[(Image.AsSpan().LastIndexOfAny('\\', '/') + 1)..];
             Entry.MsiUninstall = Name.Equals("msiexec.exe", GuestComparison) || Name.Equals("msiexec", GuestComparison);
             if (Entry.MsiUninstall)
+            {
+                // Programs and Features removes a Windows Installer product by the product code its key is named after.
+                if (Guid.TryParseExact(Entry.Key, "B", out _))
+                {
+                    Entry.UninstallExecutable = ResolvePath(BaseDirectory, @"%SystemRoot%\System32\msiexec.exe", false, ref RemainingLookups)
+                        ?? InstalledProgramsFingerprint.FindSystemProgram(BaseDirectory, "msiexec.exe");
+                    if (Entry.UninstallExecutable != null)
+                        Entry.UninstallArguments = "/x " + Entry.Key;
+                }
                 return;
+            }
 
             if (!Path.GetExtension(Image).Equals(".exe", GuestComparison))
                 return;
