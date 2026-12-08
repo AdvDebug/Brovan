@@ -867,6 +867,10 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
         public int SourceWidth;
         public int SourceHeight;
 
+        // Blit only. Composites the pixels onto the window with this BLENDFUNCTION instead of copying them.
+        public bool Blend;
+        public uint BlendFunction;
+
         // Copy only. Read from the same surface as it was before the copy.
         public int SourceX;
         public int SourceY;
@@ -948,6 +952,36 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
         // A COLORREF is 0x00BBGGRR, a 32 bit DIB pixel is 0x00RRGGBB.
         public static uint FromColorRef(uint colorRef)
             => ((colorRef & 0x000000FF) << 16) | (colorRef & 0x0000FF00) | ((colorRef & 0x00FF0000) >> 16);
+
+        public const uint AlphaFormatSourceAlpha = 1;
+
+        // Composites one 0xAARRGGBB pixel with a BLENDFUNCTION, as AlphaBlend does.
+        public static uint Blend(uint function, uint source, uint destination)
+        {
+            uint constant = (function >> 16) & 0xFF;
+            if ((function >> 24 & AlphaFormatSourceAlpha) == 0)
+            {
+                uint result = 0;
+                for (int shift = 0; shift < 32; shift += 8)
+                    result |= Div255((source >> shift & 0xFF) * constant + (destination >> shift & 0xFF) * (255 - constant)) << shift;
+                return result;
+            }
+
+            uint scaled = constant == 255 ? source : Scale(source, constant);
+
+            // NT adds whole pixels, so unpremultiplied input can carry between channels.
+            return scaled + Scale(destination, 255 - (scaled >> 24));
+        }
+
+        private static uint Scale(uint pixel, uint factor)
+        {
+            uint result = 0;
+            for (int shift = 0; shift < 32; shift += 8)
+                result |= Div255((pixel >> shift & 0xFF) * factor) << shift;
+            return result;
+        }
+
+        private static uint Div255(uint value) => (value + 127) / 255;
     }
 
     public interface ITextMetricsSupport

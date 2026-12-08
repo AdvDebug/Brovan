@@ -3168,24 +3168,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         }
 
         internal const byte BlendOpSourceOver = 0;
-        internal const byte AlphaFormatSourceAlpha = 1;
-
-        internal static uint BlendPixel(uint Function, uint Source, uint Destination)
-        {
-            uint Constant = (Function >> 16) & 0xFF;
-            if ((Function >> 24 & AlphaFormatSourceAlpha) == 0)
-            {
-                uint Result = 0;
-                for (int Shift = 0; Shift < 32; Shift += 8)
-                    Result |= Div255((Source >> Shift & 0xFF) * Constant + (Destination >> Shift & 0xFF) * (255 - Constant)) << Shift;
-                return Result;
-            }
-
-            uint Scaled = Constant == 255 ? Source : ScalePixel(Source, Constant);
-
-            // NT adds whole pixels, so unpremultiplied input can carry between channels.
-            return Scaled + ScalePixel(Destination, 255 - (Scaled >> 24));
-        }
+        internal const byte AlphaFormatSourceAlpha = (byte)HostColor.AlphaFormatSourceAlpha;
 
         private static bool IsOpaqueBlend(uint Function, ReadOnlySpan<uint> Source)
         {
@@ -3202,19 +3185,6 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             }
 
             return true;
-        }
-
-        private static uint ScalePixel(uint Pixel, uint Factor)
-        {
-            uint Result = 0;
-            for (int Shift = 0; Shift < 32; Shift += 8)
-                Result |= Div255((Pixel >> Shift & 0xFF) * Factor) << Shift;
-            return Result;
-        }
-
-        private static uint Div255(uint Value)
-        {
-            return (Value + 127) / 255;
         }
 
         private static ulong BitmapRowAddress(in Win32kBitmap Bitmap, int Row)
@@ -3385,7 +3355,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                         int SourceColumn = Solid ? 0 : Unscaled ? Left + Column - X : (int)((long)(Left + Column - X) * SourceWidth / Width);
                         uint Pixel = SourceLine[SourceColumn];
                         if (Blending)
-                            Line[Column] = BlendPixel(Function, Pixel, Line[Column]);
+                            Line[Column] = HostColor.Blend(Function, Pixel, Line[Column]);
                         else
                             Line[Column] = Copy ? Pixel : ApplyRop(Index, PatternPixel, Pixel, ReadDestination ? Line[Column] : 0);
                     }
@@ -3431,18 +3401,13 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             if (Hwnd == 0)
                 return false;
 
-            // Window surfaces cannot be read back for blending.
-            if (Blend is uint Function && !IsOpaqueBlend(Function, Source.Slice(0, Count)))
-            {
-                if ((Instance.Settings.Flags & LogFlags.Issues) != 0)
-                    Instance.TriggerEventMessage("[!] GDI: alpha blending onto a window DC is not supported", LogFlags.Issues);
-                return false;
-            }
+            // The host composites a blend onto what the window shows.
+            uint? WindowBlend = Blend is uint Function && !IsOpaqueBlend(Function, Source.Slice(0, Count)) ? Function : null;
 
             uint[] Owned = CopyPixelsForGuiThread(Source, Count, out bool Pooled);
 
             // A window has no readable surface, so only a rop that ignores the destination can be resolved.
-            if (Rop != SrcCopyRop && !RopUsesDestination(Rop))
+            if (WindowBlend == null && Rop != SrcCopyRop && !RopUsesDestination(Rop))
             {
                 uint Index = (Rop >> 16) & 0xFF;
                 for (int i = 0; i < Count; i++)
@@ -3451,7 +3416,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 Rop = SrcCopyRop;
             }
 
-            Instance.WinHelper.EnqueueGdiBlit(Hwnd, Hdc, X, Y, X + Width, Y + Height, Owned, Pooled, SourceWidth, SourceHeight, Rop);
+            Instance.WinHelper.EnqueueGdiBlit(Hwnd, Hdc, X, Y, X + Width, Y + Height, Owned, Pooled, SourceWidth, SourceHeight, Rop, WindowBlend);
             return true;
         }
 

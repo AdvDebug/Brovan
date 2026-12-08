@@ -836,6 +836,12 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
             if (pixels.Length < primitive.SourceWidth * primitive.SourceHeight)
                 return;
 
+            if (primitive.Blend)
+            {
+                DrawBlend(hdc, primitive);
+                return;
+            }
+
             BITMAPINFOHEADER header = new BITMAPINFOHEADER
             {
                 biSize = (uint)sizeof(BITMAPINFOHEADER),
@@ -852,6 +858,20 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                 StretchDIBits(hdc, primitive.X1, primitive.Y1, primitive.X2 - primitive.X1, primitive.Y2 - primitive.Y1,
                     0, 0, primitive.SourceWidth, primitive.SourceHeight, bits, ref header, 0, primitive.Rop);
             }
+        }
+
+        // GUI thread only.
+        private static DibSurface _blendSource;
+
+        private static unsafe void DrawBlend(IntPtr hdc, in GdiPrimitive primitive)
+        {
+            int count = primitive.SourceWidth * primitive.SourceHeight;
+            if (!_blendSource.Ensure(primitive.SourceWidth, primitive.SourceHeight))
+                return;
+
+            primitive.Pixels.AsSpan(0, count).CopyTo(new Span<uint>((void*)_blendSource.Bits, count));
+            GdiAlphaBlend(hdc, primitive.X1, primitive.Y1, primitive.X2 - primitive.X1, primitive.Y2 - primitive.Y1,
+                _blendSource.Dc, 0, 0, primitive.SourceWidth, primitive.SourceHeight, primitive.BlendFunction);
         }
 
         private static unsafe void DrawPoly(IntPtr hdc, in GdiPrimitive primitive)
@@ -2538,6 +2558,11 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
         [DllImport("gdi32.dll", SetLastError = true)]
         [return: MarshalAs(UnmanagedType.Bool)]
         private static extern bool BitBlt(IntPtr hdc, int x, int y, int width, int height, IntPtr hdcSrc, int xSrc, int ySrc, uint rop);
+
+        [DllImport("gdi32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool GdiAlphaBlend(IntPtr hdcDest, int xDest, int yDest, int destWidth, int destHeight, IntPtr hdcSrc,
+            int xSrc, int ySrc, int srcWidth, int srcHeight, uint blendFunction);
 
         private const uint SRCCOPY = 0x00CC0020;
 

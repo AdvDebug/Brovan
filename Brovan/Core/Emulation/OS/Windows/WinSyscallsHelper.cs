@@ -6892,7 +6892,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         // The queue owns Pixels from here.
         public void EnqueueGdiBlit(ulong Hwnd, ulong Hdc, int Left, int Top, int Right, int Bottom, uint[] Pixels, bool Pooled,
-            int SourceWidth, int SourceHeight, uint Rop)
+            int SourceWidth, int SourceHeight, uint Rop, uint? BlendFunction = null)
         {
             if (DesktopDisplay is not GuiThreadManager guiManager)
             {
@@ -6901,7 +6901,10 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return;
             }
 
-            guiManager.EnqueueGdiPrimitive(CreateGdiBlit(Hwnd, Hdc, Left, Top, Right, Bottom, Pixels, Pooled, SourceWidth, SourceHeight, Rop));
+            GdiPrimitive Blit = CreateGdiBlit(Hwnd, Hdc, Left, Top, Right, Bottom, Pixels, Pooled, SourceWidth, SourceHeight, Rop);
+            Blit.Blend = BlendFunction.HasValue;
+            Blit.BlendFunction = BlendFunction.GetValueOrDefault();
+            guiManager.EnqueueGdiPrimitive(Blit);
         }
 
         internal GuiThreadManager GuiManager => DesktopDisplay as GuiThreadManager;

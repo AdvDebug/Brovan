@@ -291,13 +291,17 @@ namespace Brovan.Android
                 {
                     int sourceColumn = (int)((long)(x - left) * sourceWidth / width);
                     uint pixel = pixels[(sourceRow * sourceWidth) + sourceColumn];
-                    target.Pixels[row + x] = unchecked((int)(0xFF000000u
-                        | ((pixel & 0x00FF0000u) >> 16)
-                        | (pixel & 0x0000FF00u)
-                        | ((pixel & 0x000000FFu) << 16)));
+                    if (primitive.Blend)
+                        pixel = HostColor.Blend(primitive.BlendFunction, pixel, SwapRedBlue(unchecked((uint)target.Pixels[row + x])));
+
+                    target.Pixels[row + x] = unchecked((int)(0xFF000000u | SwapRedBlue(pixel)));
                 }
             }
         }
+
+        // The buffer holds 0xAABBGGRR and a DIB pixel is 0xAARRGGBB.
+        private static uint SwapRedBlue(uint pixel)
+            => (pixel & 0xFF00FF00u) | ((pixel & 0x00FF0000u) >> 16) | ((pixel & 0x000000FFu) << 16);
 
         // The source is read whole before any write, so an overlap reads no copied pixels.
         private static void CopyWithin(WindowBuffer target, in GdiPrimitive primitive)

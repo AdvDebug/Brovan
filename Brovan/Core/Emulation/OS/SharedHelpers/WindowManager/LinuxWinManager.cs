@@ -262,6 +262,10 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
             nuint planeMask, int format);
 
         [LibraryImport("libX11.so.6")]
+        public static partial int XGetGeometry(IntPtr display, IntPtr drawable, out IntPtr root, out int x, out int y,
+            out uint width, out uint height, out uint borderWidth, out uint depth);
+
+        [LibraryImport("libX11.so.6")]
         public static partial int XWarpPointer(IntPtr display, IntPtr sourceWindow, IntPtr destinationWindow,
             int sourceX, int sourceY, uint sourceWidth, uint sourceHeight, int destinationX, int destinationY);
 
@@ -2125,6 +2129,13 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                 }
             }
 
+            int putLeft = 0, putTop = 0, putWidth = width, putHeight = height;
+            if (primitive.Blend && !BlendWithWindow(windowHandle, primitive, data, width, height, out putLeft, out putTop, out putWidth, out putHeight))
+            {
+                NativeMemory.Free(data);
+                return;
+            }
+
             IntPtr image = X11.XCreateImage(_xDisplay, visual, depth, X11.ZPixmap, 0, data,
                 (uint)width, (uint)height, 32, 0);
 
@@ -2135,8 +2146,48 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
             }
 
             SetGraphicsFunction(gc, X11.GXcopy);
-            X11.XPutImage(_xDisplay, windowHandle, gc, image, 0, 0, primitive.X1, primitive.Y1, (uint)width, (uint)height);
+            X11.XPutImage(_xDisplay, windowHandle, gc, image, putLeft, putTop, primitive.X1 + putLeft, primitive.Y1 + putTop,
+                (uint)putWidth, (uint)putHeight);
             DestroyImage(image);
+        }
+
+        // Reads back the part of the window under the blit and composites the pixels onto it. Gives the part of the blit to put.
+        private unsafe bool BlendWithWindow(IntPtr windowHandle, in GdiPrimitive primitive, uint* data, int width, int height,
+            out int left, out int top, out int putWidth, out int putHeight)
+        {
+            left = top = putWidth = putHeight = 0;
+            if (X11.XGetGeometry(_xDisplay, windowHandle, out _, out _, out _, out uint windowWidth, out uint windowHeight, out _, out _) == 0)
+                return false;
+
+            left = Math.Max(0, -primitive.X1);
+            top = Math.Max(0, -primitive.Y1);
+            int right = (int)Math.Min(width, (long)windowWidth - primitive.X1);
+            int bottom = (int)Math.Min(height, (long)windowHeight - primitive.Y1);
+            putWidth = right - left;
+            putHeight = bottom - top;
+            if (putWidth <= 0 || putHeight <= 0)
+                return false;
+
+            IntPtr image = X11.XGetImage(_xDisplay, windowHandle, primitive.X1 + left, primitive.Y1 + top, (uint)putWidth, (uint)putHeight,
+                unchecked((nuint)~0UL), X11.ZPixmap);
+            if (image == IntPtr.Zero)
+                return false;
+
+            X11.XImage view = *(X11.XImage*)image;
+            bool read = view.Data != IntPtr.Zero && view.BitsPerPixel == 32 && view.BytesPerLine >= putWidth * sizeof(uint);
+            if (read)
+            {
+                for (int row = 0; row < putHeight; row++)
+                {
+                    uint* below = (uint*)((byte*)view.Data + (long)row * view.BytesPerLine);
+                    uint* line = data + (long)(top + row) * width + left;
+                    for (int column = 0; column < putWidth; column++)
+                        line[column] = HostColor.Blend(primitive.BlendFunction, line[column], below[column] | 0xFF000000u);
+                }
+            }
+
+            DestroyImage(image);
+            return read;
         }
 
         private unsafe void DrawPoly(IntPtr windowHandle, IntPtr gc, in GdiPrimitive primitive)
