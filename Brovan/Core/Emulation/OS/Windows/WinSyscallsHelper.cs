@@ -3453,6 +3453,10 @@ namespace Brovan.Core.Emulation.OS.Windows
         internal const int DpiMetricFrameHeight = 15;
         private const ulong UserServerInfoKeyStateGenerationOffset = 0x1B48;
         private const ulong UserServerInfoAsyncKeyStateGenerationOffset = 0x1B4C;
+        private const ulong UserServerInfoPreferencesOffset = 0x1B5C;
+
+        // NT: the UserPreferencesMask bits user32 tests for keyboard cues, UI effects and list animations.
+        private const uint UserServerInfoPreferenceBits = 0x8000002C;
         internal const int LogFontSize = 92;
         internal const int LogFontFaceNameOffset = 28;
         internal const int LogFontFaceNameChars = 32;
@@ -7198,6 +7202,8 @@ namespace Brovan.Core.Emulation.OS.Windows
             // and syscalls only while these counters differ from its cached copy.
             Emulator._emulator.WriteMemory(Address + UserServerInfoKeyStateGenerationOffset, uint.MaxValue, 4);
             Emulator._emulator.WriteMemory(Address + UserServerInfoAsyncKeyStateGenerationOffset, uint.MaxValue, 4);
+            Emulator._emulator.WriteMemory(Address + UserServerInfoPreferencesOffset,
+                (uint)Win32kHelper.GetUserPreferencesMask(Emulator) & UserServerInfoPreferenceBits, 4);
 
             UserServerInfoAddress = Address;
             PublishUserDisplayDpi();

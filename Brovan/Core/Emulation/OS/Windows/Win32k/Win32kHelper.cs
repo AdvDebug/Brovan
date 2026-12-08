@@ -165,6 +165,14 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
         internal const string KeyboardPreloadKey = @"\Keyboard Layout\Preload";
         internal const string KeyboardLayoutsKey = @"\Registry\Machine\SYSTEM\CurrentControlSet\Control\Keyboard Layouts";
+        private const string DesktopSettingsKey = @"\Control Panel\Desktop";
+        private const string UserPreferencesMaskValue = "UserPreferencesMask";
+
+        // NT: the session default that the user's UserPreferencesMask overlays (win32kbase Win32UserInitialize).
+        private const ulong DefaultUserPreferencesMask = 0x00000012_80033E9E;
+
+        // SPI_GETCLIENTAREAANIMATION (0x1042) reads bit (0x1042 - 0x1000) / 2.
+        private const ulong ClientAreaAnimationBit = 1UL << 33;
 
         internal const byte PenHandleType = 0x30;
         internal const byte BrushHandleType = 0x10;
@@ -381,6 +389,8 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
             public IReadOnlyList<uint> KeyboardLayouts;
             public uint KeyboardLayoutsGeneration;
+
+            public ulong? UserPreferencesMask;
 
             public bool MouseInPointer;
             public uint PointerFlags;
@@ -4545,6 +4555,25 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             }
 
             return Layouts;
+        }
+
+        // NT loads this once at logon: the leading bytes of the user's value over the session default.
+        internal static ulong GetUserPreferencesMask(BinaryEmulator Instance)
+        {
+            Win32kState State = GetState(Instance);
+            if (State.UserPreferencesMask is ulong Loaded)
+                return Loaded;
+
+            Span<byte> Mask = stackalloc byte[sizeof(ulong)];
+            BinaryPrimitives.WriteUInt64LittleEndian(Mask, DefaultUserPreferencesMask);
+            string DesktopKey = @"\Registry\User\" + Instance.WinHelper.CurrentUserSid + DesktopSettingsKey;
+            if (Instance.WinHelper.TryReadNativeRegistryValue(DesktopKey, UserPreferencesMaskValue, out ValueNode Value) && Value.Data != null)
+                Value.Data.AsSpan(0, Math.Min(Value.Data.Length, Mask.Length)).CopyTo(Mask);
+
+            // Brovan models a machine with client area animation off.
+            ulong Result = BinaryPrimitives.ReadUInt64LittleEndian(Mask) & ~ClientAreaAnimationBit;
+            State.UserPreferencesMask = Result;
+            return Result;
         }
 
         /// <summary>

@@ -18,7 +18,18 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         private const uint SpiGetWheelScrollLines = 0x0068;
         private const uint SpiGetWheelScrollChars = 0x006C;
         private const uint SpiGetMouseSpeed = 0x0070;
-        private const uint SpiGetClientAreaAnimation = 0x1042;
+        private const uint SpiFirstPreferenceBit = 0x1000;
+        private const uint SpiLastPreferenceBit = 0x1055;
+        private const uint SpiFirstPreferenceDword = 0x2000;
+        private const uint SpiLastPreferenceDword = 0x2039;
+        private const uint SpiGetActiveWindowTracking = 0x1000;
+        private const uint SpiGetKeyboardCues = 0x100A;
+        private const uint SpiGetActiveWndTrkZOrder = 0x100C;
+        private const uint SpiGetMouseSonar = 0x101C;
+        private const uint SpiGetMouseClickLock = 0x101E;
+        private const uint SpiGetBlockSendInputResets = 0x1026;
+        private const uint SpiGetUiEffects = 0x103E;
+        private const ulong UiEffectsBit = 1UL << (int)((SpiGetUiEffects - SpiFirstPreferenceBit) / 2);
         private const uint SpiGetFontSmoothingType = 0x200A;
         private const uint SpiGetFontSmoothingContrast = 0x200C;
         private const uint SpiGetFontSmoothingOrientation = 0x2012;
@@ -32,8 +43,6 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         private const uint DefaultMouseThreshold1 = 6;
         private const uint DefaultMouseThreshold2 = 10;
         private const uint DefaultMouseAcceleration = 1;
-        // Animations are off, so XAML starts no composition animations.
-        private const uint ClientAreaAnimation = 0;
         private const uint DefaultMessageDuration = 5;
         private const uint DefaultFontSmoothing = 1;
         private const uint FontSmoothingClearType = 2;
@@ -49,7 +58,12 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         public NTSTATUS Handle(BinaryEmulator Instance)
         {
             uint Action = Instance.WinHelper.GetArg32(0);
+            uint UiParam = Instance.WinHelper.GetArg32(1);
             ulong ParameterPtr = Instance.WinHelper.GetArg(2);
+
+            // NT: every preference getter but SPI_GETBLOCKSENDINPUTRESETS refuses a uiParam.
+            if (UiParam != 0 && IsPreferenceGetter(Action) && Action != SpiGetBlockSendInputResets)
+                return Win32kHelper.FailWithError(Instance, Win32kHelper.ERROR_INVALID_PARAMETER);
 
             switch (Action)
             {
@@ -93,7 +107,6 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 case SpiGetWheelScrollLines:
                 case SpiGetWheelScrollChars:
                 case SpiGetMouseSpeed:
-                case SpiGetClientAreaAnimation:
                 case SpiGetMessageDuration:
                 case SpiGetFontSmoothing:
                 case SpiGetFontSmoothingType:
@@ -106,7 +119,6 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                         SpiGetKeyboardDelay => DefaultKeyboardDelay,
                         SpiGetWheelScrollLines => DefaultWheelScrollLines,
                         SpiGetWheelScrollChars => DefaultWheelScrollChars,
-                        SpiGetClientAreaAnimation => ClientAreaAnimation,
                         SpiGetMessageDuration => DefaultMessageDuration,
                         SpiGetFontSmoothing => DefaultFontSmoothing,
                         SpiGetFontSmoothingType => FontSmoothingClearType,
@@ -117,6 +129,16 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
                     Span<uint> Single = stackalloc uint[1] { Value };
                     if (!TryWriteDwords(Instance, ParameterPtr, Single))
+                        break;
+
+                    Instance.SetRawSyscallReturn(1);
+                    return NTSTATUS.STATUS_SUCCESS;
+                }
+
+                case >= SpiFirstPreferenceBit and <= SpiLastPreferenceBit when (Action & 1) == 0 && Action != SpiGetBlockSendInputResets:
+                {
+                    Span<uint> Preference = stackalloc uint[1] { GetPreference(Win32kHelper.GetUserPreferencesMask(Instance), Action) ? 1u : 0u };
+                    if (!TryWriteDwords(Instance, ParameterPtr, Preference))
                         break;
 
                     Instance.SetRawSyscallReturn(1);
@@ -151,6 +173,27 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
             Instance.SetRawSyscallReturn(0);
             return NTSTATUS.STATUS_SUCCESS;
+        }
+
+        private static bool IsPreferenceGetter(uint Action)
+        {
+            return (Action & 1) == 0 && (Action - SpiFirstPreferenceBit <= SpiLastPreferenceBit - SpiFirstPreferenceBit
+                || Action - SpiFirstPreferenceDword <= SpiLastPreferenceDword - SpiFirstPreferenceDword);
+        }
+
+        private static bool GetPreference(ulong Mask, uint Action)
+        {
+            bool Bit = ((Mask >> (int)((Action - SpiFirstPreferenceBit) / 2)) & 1) != 0;
+            if (Action >= SpiGetUiEffects || (Mask & UiEffectsBit) != 0)
+                return Bit;
+
+            // NT: with UI effects off, keyboard cues show and only these four keep their bit.
+            return Action switch
+            {
+                SpiGetKeyboardCues => true,
+                SpiGetActiveWindowTracking or SpiGetActiveWndTrkZOrder or SpiGetMouseSonar or SpiGetMouseClickLock => Bit,
+                _ => false,
+            };
         }
 
         private static bool TryWriteDwords(BinaryEmulator Instance, ulong Address, ReadOnlySpan<uint> Values)
