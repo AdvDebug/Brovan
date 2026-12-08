@@ -397,7 +397,7 @@ namespace BrovanGUI.ViewModels
         {
             string Path = IconPath;
             if (Path.Length == 0 || !File.Exists(Path) || (IsInstalled && (Model.InstalledBase == null ||
-                !InstalledProgramsFingerprint.ContainsVirtualFile(Model.InstalledBase, Path))))
+                !InstalledProgramsFingerprint.ContainsGuestFile(Model.InstalledBase, Path))))
             {
                 Icon = null;
                 return;

@@ -14,7 +14,7 @@ namespace BrovanGUI.Views
 
         public Task<string?> PickProgramAsync(string Title)
         {
-            return PickFileAsync(Title, "*.exe", "*.elf", "*.bin", "*");
+            return PickFileAsync(Title, "*.exe", "*.msi", "*.elf", "*.bin", "*");
         }
 
         public async Task<string?> PickFileAsync(string Title, params string[] Patterns)

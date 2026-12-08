@@ -206,6 +206,32 @@ namespace Brovan.Core.Helpers
             }
         }
 
+        // On a Windows host the guest reads a path that VirtualFS lacks from the host, so an installed program can live there.
+        public static bool ContainsGuestFile(string BaseDirectory, string FilePath)
+        {
+            if (ContainsVirtualFile(BaseDirectory, FilePath))
+                return true;
+            if (!OperatingSystem.IsWindows() || string.IsNullOrEmpty(FilePath) || FilePath.Length < 4 || !char.IsAsciiLetter(FilePath[0]) ||
+                FilePath[1] != ':' || FilePath[2] != '\\')
+                return false;
+
+            try
+            {
+                string Root = Path.Combine(BaseDirectory, "VirtualFS");
+                if (!string.Equals(Path.GetFullPath(FilePath), FilePath, StringComparison.OrdinalIgnoreCase) ||
+                    !Path.GetRelativePath(Root, FilePath).StartsWith("..", StringComparison.Ordinal) ||
+                    Path.Exists(Path.Combine(Root, char.ToUpperInvariant(FilePath[0]).ToString(), FilePath[3..])))
+                    return false;
+
+                FileAttributes Attributes = File.GetAttributes(FilePath);
+                return (Attributes & (FileAttributes.Directory | FileAttributes.ReparsePoint)) == 0;
+            }
+            catch (Exception Error) when (IsFileError(Error))
+            {
+                return false;
+            }
+        }
+
         internal static bool IsFileError(Exception Error) => Error is IOException or UnauthorizedAccessException
             or ArgumentException or NotSupportedException or System.Security.SecurityException;
 

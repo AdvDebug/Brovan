@@ -757,7 +757,7 @@ namespace BrovanGUI.ViewModels
             }
 
             if (Profile.IsInstalled && (!BaseComparer.Equals(Profile.Model.InstalledBase, System.IO.Path.GetDirectoryName(BrovanExecutable)) ||
-                !InstalledProgramsFingerprint.ContainsVirtualFile(Profile.Model.InstalledBase!, Profile.Executable)))
+                !InstalledProgramsFingerprint.ContainsGuestFile(Profile.Model.InstalledBase!, Profile.Executable)))
             {
                 ReportProblem("The installed program is unavailable in this Brovan installation.");
                 return false;

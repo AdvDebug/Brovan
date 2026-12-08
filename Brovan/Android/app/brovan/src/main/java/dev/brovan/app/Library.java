@@ -781,8 +781,11 @@ final class Library {
             String relative = prefix.isEmpty() ? entry.getName() : prefix + "/" + entry.getName();
             if (entry.isDirectory()) {
                 collectExecutables(entry, relative, into);
-            } else if (entry.getName().toLowerCase(Locale.ROOT).endsWith(".exe")) {
-                into.add(relative);
+            } else {
+                String name = entry.getName().toLowerCase(Locale.ROOT);
+                if (name.endsWith(".exe") || name.endsWith(".msi")) {
+                    into.add(relative);
+                }
             }
         }
     }

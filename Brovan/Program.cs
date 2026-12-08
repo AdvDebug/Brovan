@@ -487,7 +487,8 @@ namespace Brovan
 
             SettingsStore.ApplyGlobals(Settings);
 
-            if (BinaryFile.GetBinaryFormat(FilePath) != BinaryFormat.ELF && !TryPrepareWindowsFiles())
+            BinaryFormat TargetFormat = BinaryFile.GetBinaryFormat(FilePath);
+            if (TargetFormat != BinaryFormat.ELF && !TryPrepareWindowsFiles())
                 return;
 
             string[] ProgramArguments = ProgramArgumentsList.ToArray();
@@ -495,8 +496,34 @@ namespace Brovan
             if (GuestCommandLine != null)
                 ProgramArguments = SplitCommandLine(GuestCommandLine);
 
+            if (TargetFormat == BinaryFormat.Unknown && !TryOpenDocument(ref FilePath, ref RawProgramArguments, ref ProgramArguments))
+                return;
+
             NativeLibraryResolver.Register();
             EmulationMenu.EmulationMenu.RunEmulator(FilePath, Settings, Command, RawProgramArguments, ProgramArguments, NetworkPolicy, WorkingDirectory);
+        }
+
+        // A file with no image format runs the command its type opens with in the guest, as a double click does. A file type
+        // with no such command keeps the raw blob path.
+        private static bool TryOpenDocument(ref string FilePath, ref string RawProgramArguments, ref string[] ProgramArguments)
+        {
+            string HostDocument = Path.GetFullPath(FilePath);
+            string GuestDocument = GeneralHelper.IO.MountWindowsProgramDirectory(HostDocument, WindowsGuestIdentity.ProfilePath);
+            ShellOpenResult Result = ShellOpenCommand.Resolve(AppContext.BaseDirectory, HostDocument, GuestDocument, RawProgramArguments,
+                out string ImageHostPath, out string CommandTail, out string Failure);
+            if (Result == ShellOpenResult.NotAssociated)
+                return true;
+
+            if (Result == ShellOpenResult.Failed)
+            {
+                PrintFatal("[-] " + Failure);
+                return false;
+            }
+
+            FilePath = ImageHostPath;
+            RawProgramArguments = CommandTail;
+            ProgramArguments = SplitCommandLine(CommandTail);
+            return true;
         }
 
         private static bool TryPrepareWindowsFiles()

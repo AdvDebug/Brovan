@@ -51,6 +51,13 @@ namespace Brovan.Core.Helpers
         };
         private const StringComparison GuestComparison = StringComparison.OrdinalIgnoreCase;
 
+        internal static string ExpandGuestVariables(string Text)
+        {
+            foreach (var Variable in GuestVariables)
+                Text = Text.Replace(Variable.Name, Variable.Path, GuestComparison);
+            return Text;
+        }
+
         public static string CatalogJson(string BaseDirectory, Action<string> ReportIssue = null) =>
             JsonSerializer.Serialize(Query(Path.GetFullPath(BaseDirectory), ReportIssue ?? Utils.LogError),
                 InstalledProgramsJsonContext.Default.InstalledProgramCatalog);
@@ -81,7 +88,8 @@ namespace Brovan.Core.Helpers
                 try
                 {
                     ReadUninstall(BaseDirectory, Entry, ref RemainingLookups);
-                    Directory = ResolvePath(BaseDirectory, Entry.InstallLocation?.Trim().Trim('"'), true, ref RemainingLookups);
+                    Directory = ResolvePath(BaseDirectory, Entry.InstallLocation?.Trim().Trim('"'), true, ref RemainingLookups,
+                        HostFallback: true);
                     Entry.IconPath = ResolvePath(BaseDirectory, IconFile(Entry.DisplayIcon), false, ref RemainingLookups);
                 }
                 catch (Exception Error) when (InstalledProgramsFingerprint.IsFileError(Error))
@@ -123,7 +131,7 @@ namespace Brovan.Core.Helpers
                     }
                     int Separator = Relative.LastIndexOf('\\');
                     string LinkDirectory = Relative[0] + @":\" + Relative[2..Separator];
-                    string Target = ResolvePath(BaseDirectory, Link.TargetPath, false, ref RemainingLookups, LinkDirectory);
+                    string Target = ResolvePath(BaseDirectory, Link.TargetPath, false, ref RemainingLookups, LinkDirectory, HostFallback: true);
                     if (Target == null || !Path.GetExtension(Target).Equals(".exe", GuestComparison))
                         return true;
 
@@ -134,8 +142,8 @@ namespace Brovan.Core.Helpers
                         return true;
 
                     string Name = Path.GetFileNameWithoutExtension(File.Name);
-                    string Working = ResolvePath(BaseDirectory, Link.WorkingDirectory, true, ref RemainingLookups, LinkDirectory);
-                    string Icon = ResolvePath(BaseDirectory, Link.IconLocation, false, ref RemainingLookups, LinkDirectory);
+                    string Working = ResolvePath(BaseDirectory, Link.WorkingDirectory, true, ref RemainingLookups, LinkDirectory, HostFallback: true);
+                    string Icon = ResolvePath(BaseDirectory, Link.IconLocation, false, ref RemainingLookups, LinkDirectory, HostFallback: true);
                     int Text = Name.Length + Target.Length + Link.Arguments.Length + (Working?.Length ?? 0) +
                         (Icon?.Length ?? 0) + Relative.Length;
                     if (Text > RemainingText)
@@ -329,7 +337,7 @@ namespace Brovan.Core.Helpers
         }
 
         private static string ResolvePath(string BaseDirectory, string GuestPath, bool Directory, ref int RemainingLookups,
-            string RelativeTo = null)
+            string RelativeTo = null, bool HostFallback = false)
         {
             if (string.IsNullOrWhiteSpace(GuestPath))
                 return null;
@@ -376,10 +384,27 @@ namespace Brovan.Core.Helpers
                 if (Current is not DirectoryInfo Parent)
                     return null;
                 Current = InstalledProgramsFingerprint.FindChild(Parent, Part, ref RemainingLookups);
-                if (Current == null || (Current.Attributes & FileAttributes.ReparsePoint) != 0)
+                if (Current == null)
+                    return HostFallback ? ResolveHostPath(Parts, Directory, ref RemainingLookups) : null;
+                if ((Current.Attributes & FileAttributes.ReparsePoint) != 0)
                     return null;
             }
             return Directory == (Current is DirectoryInfo) ? Current.FullName : null;
+        }
+
+        // On a Windows host the guest reads a path that VirtualFS lacks from the host, so an installer can leave a program
+        // there that the guest still runs.
+        private static string ResolveHostPath(List<string> Parts, bool Directory, ref int RemainingLookups)
+        {
+            if (!OperatingSystem.IsWindows() || RemainingLookups <= 0)
+                return null;
+            RemainingLookups--;
+
+            string HostPath = Parts[1] + @":\" + string.Join('\\', Parts.GetRange(2, Parts.Count - 2));
+            FileSystemInfo Entry = Directory ? new DirectoryInfo(HostPath) : new FileInfo(HostPath);
+            if (!Entry.Exists || (Entry.Attributes & FileAttributes.ReparsePoint) != 0)
+                return null;
+            return Entry.FullName;
         }
     }
 }
