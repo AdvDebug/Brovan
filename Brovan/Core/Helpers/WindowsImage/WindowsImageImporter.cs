@@ -35,7 +35,7 @@ namespace Brovan.Core.Helpers.WindowsImage
         // what an import writes raises CurrentLayout, and imports from OldestServedLayout on still load.
         private const string LayoutFileName = "layout";
         private const string OwnedListFileName = "owned";
-        private const int CurrentLayout = 3;
+        private const int CurrentLayout = 4;
         private const int OldestServedLayout = 1;
 
         private const string RegistryStagingDirectory = RegistryDirectory + ".staging";
@@ -72,6 +72,9 @@ namespace Brovan.Core.Helpers.WindowsImage
         private static readonly string[] VersionKeyFiles = { CompositionTableSet.KeyFile };
 
         private const int CopyBufferSize = 1 << 20;
+
+        private const int MaxEmptyDirectoryDepth = 16;
+        private const int MaxEmptyDirectories = 4096;
 
         private const string ApiSetSchemaName = "apisetschema.dll";
         private const string ApiSetSectionName = ".apiset";
@@ -249,9 +252,12 @@ namespace Brovan.Core.Helpers.WindowsImage
             Report($"[*] {Reader.Compression} image, {Reader.ImageCount} edition(s), reading edition {ImageIndex}.");
 
             List<PendingFile> Files = new List<PendingFile>();
+            List<string> EmptyDirectories = new List<string>();
 
             using (WimImage Contents = Reader.OpenImage(ImageIndex))
             {
+                CollectEmptyDirectories(Contents, EmptyDirectories);
+
                 foreach (ImportRule Rule in Rules)
                     CollectRule(Contents, Rule, Files, Report);
 
@@ -268,6 +274,9 @@ namespace Brovan.Core.Helpers.WindowsImage
             }
 
             ReplaceOwnedContent(BaseDirectory, OwnedDirectories(Files));
+
+            foreach (string ImagePath in EmptyDirectories)
+                System.IO.Directory.CreateDirectory(ResolveTarget(BaseDirectory, TargetOf(ImagePath)));
 
             Files.Sort(static (Left, Right) =>
             {
@@ -538,6 +547,60 @@ namespace Brovan.Core.Helpers.WindowsImage
             }
 
             throw new FileNotFoundException("The media contains neither sources/install.wim nor sources/install.esd.");
+        }
+
+        // The C:\Windows folders that hold no file in the image, such as Temp and Installer, are copied whole as empty folders.
+        private static void CollectEmptyDirectories(WimImage Contents, List<string> Into)
+        {
+            if (!Contents.TryFindFile(WindowsPath, out WimDirectoryEntry Windows) || !Windows.IsDirectory)
+                return;
+
+            List<WimDirectoryEntry> Entries = new List<WimDirectoryEntry>();
+            Contents.ListDirectory(Windows.SubdirectoryOffset, Entries);
+
+            List<string> Tree = new List<string>();
+            foreach (WimDirectoryEntry Entry in Entries)
+            {
+                if (!Entry.IsDirectory || Entry.IsReparsePoint || !IsPlainName(Entry.Name) || IsLibraryFolder(Entry.Name))
+                    continue;
+
+                Tree.Clear();
+                if (TryCollectEmptyTree(Contents, Entry, WindowsPath + "/" + Entry.Name, 0, Tree) && Into.Count + Tree.Count <= MaxEmptyDirectories)
+                    Into.AddRange(Tree);
+            }
+        }
+
+        private static bool TryCollectEmptyTree(WimImage Contents, in WimDirectoryEntry Directory, string ImagePath, int Depth, List<string> Into)
+        {
+            if (Depth > MaxEmptyDirectoryDepth || Into.Count >= MaxEmptyDirectories)
+                return false;
+
+            Into.Add(ImagePath);
+
+            List<WimDirectoryEntry> Entries = new List<WimDirectoryEntry>();
+            Contents.ListDirectory(Directory.SubdirectoryOffset, Entries);
+
+            foreach (WimDirectoryEntry Entry in Entries)
+            {
+                if (!Entry.IsDirectory || Entry.IsReparsePoint || !IsPlainName(Entry.Name))
+                    return false;
+
+                if (!TryCollectEmptyTree(Contents, Entry, ImagePath + "/" + Entry.Name, Depth + 1, Into))
+                    return false;
+            }
+
+            return true;
+        }
+
+        private static bool IsLibraryFolder(string Name)
+        {
+            foreach (string Folder in LibraryFolders)
+            {
+                if (string.Equals(Name, Folder, StringComparison.OrdinalIgnoreCase))
+                    return true;
+            }
+
+            return false;
         }
 
         private static void CollectRule(WimImage Contents, in ImportRule Rule, List<PendingFile> Files, Action<string> Report)
