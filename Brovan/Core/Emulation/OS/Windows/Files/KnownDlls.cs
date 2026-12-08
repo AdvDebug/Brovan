@@ -35,42 +35,26 @@ namespace Brovan.Core.Emulation.OS.Windows
             HashSet<string> Excluded = ReadStrings(WinHelper, SessionManagerKey, ExcludeValue);
             HashSet<string> Names = new(StringComparer.OrdinalIgnoreCase);
             HashSet<string> Seen = new(StringComparer.OrdinalIgnoreCase) { SystemDll };
-            Queue<string> Pending = new();
-            List<string> Imports = new();
-
-            foreach (string Listed in ReadListed(WinHelper))
-            {
-                if (Seen.Add(Listed))
-                    Pending.Enqueue(Listed);
-            }
+            List<string> Walked = new();
 
             // NT: ntdll.dll is in both directories, though smss never walks it as an import.
             if (TryResolveImage(Directory, SystemDll, out _))
                 Names.Add(SystemDll);
 
-            while (Pending.TryDequeue(out string Name))
-            {
-                if (Excluded.Count != 0 && (Excluded.Contains(Name) || Excluded.Contains(Path.GetFileNameWithoutExtension(Name))))
-                    continue;
-
-                if (!TryResolveImage(Directory, Name, out string HostPath))
-                    continue;
-
-                Names.Add(Name);
-                Imports.Clear();
-                if (!BinaryFile.TryReadImportNames(HostPath, Imports))
-                    continue;
-
-                foreach (string Import in Imports)
+            BinaryFile.WalkImportClosure(ReadListed(WinHelper),
+                (string Name, out string HostPath) =>
                 {
-                    string Module = Import;
-                    if (BinaryEmulator.TryResolveApiSetHost(Import, Name, out string Host))
-                        Module = Host;
+                    HostPath = null;
+                    if (Excluded.Count != 0 && (Excluded.Contains(Name) || Excluded.Contains(Path.GetFileNameWithoutExtension(Name))))
+                        return false;
 
-                    if (Module.Length != 0 && Seen.Add(Module))
-                        Pending.Enqueue(Module);
-                }
-            }
+                    return TryResolveImage(Directory, Name, out HostPath);
+                },
+                (Import, Importer) => BinaryEmulator.TryResolveApiSetHost(Import, Importer, out string Host) ? Host : Import,
+                Seen, Walked);
+
+            foreach (string Name in Walked)
+                Names.Add(Name);
 
             return Names;
         }

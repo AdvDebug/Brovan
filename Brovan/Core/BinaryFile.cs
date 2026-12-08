@@ -2341,7 +2341,51 @@ namespace Brovan.Core
         private const int ImportWindowBytes = 0x10000;
         private const int MaxImportNameBytes = 0x100;
 
-        public static bool TryReadImportNames(string FilePath, List<string> Names)
+        private const int ImportDirectoryIndex = 1;
+        private const int DelayImportDirectoryIndex = 13;
+
+        // IMAGE_DELAYLOAD_DESCRIPTOR; descriptors without the RVA bit (old linkers) hold VAs and are skipped.
+        private const int DelayDescriptorBytes = 32;
+        private const uint DelayRvaBased = 1;
+
+        public static bool TryReadImportNames(string FilePath, List<string> Names) => TryReadDirectoryNames(FilePath, Names, ImportDirectoryIndex);
+
+        public static bool TryReadDelayImportNames(string FilePath, List<string> Names) => TryReadDirectoryNames(FilePath, Names, DelayImportDirectoryIndex);
+
+        internal delegate bool ImportImageResolver(string Name, out string HostPath);
+
+        internal static void WalkImportClosure(IEnumerable<string> Roots, ImportImageResolver Resolve, Func<string, string, string> Rename,
+            HashSet<string> Seen, List<string> Walked, int Limit = int.MaxValue)
+        {
+            Queue<string> Pending = new();
+            List<string> Imports = new();
+
+            foreach (string Root in Roots)
+            {
+                if (Seen.Add(Root))
+                    Pending.Enqueue(Root);
+            }
+
+            while (Walked.Count < Limit && Pending.TryDequeue(out string Name))
+            {
+                if (!Resolve(Name, out string HostPath))
+                    continue;
+
+                Walked.Add(Name);
+                Imports.Clear();
+                if (!TryReadImportNames(HostPath, Imports))
+                    continue;
+
+                foreach (string Import in Imports)
+                {
+                    string Module = Rename?.Invoke(Import, Name) ?? Import;
+                    if (Module.Length != 0 && Seen.Add(Module))
+                        Pending.Enqueue(Module);
+                }
+            }
+        }
+
+        private static bool TryReadDirectoryNames(string FilePath, List<string> Names, int DirectoryIndex)
         {
             byte[] Window = null;
             try
@@ -2350,7 +2394,7 @@ namespace Brovan.Core
                 Span<byte> Header = stackalloc byte[ImportHeaderBytes];
                 Header = Header.Slice(0, RandomAccess.Read(Handle, Header, 0));
 
-                if (!TryFindImportDirectory(Header, out uint ImportRva, out ReadOnlySpan<byte> Sections))
+                if (!TryFindImportDirectory(Header, DirectoryIndex, out uint ImportRva, out ReadOnlySpan<byte> Sections))
                     return false;
 
                 if (ImportRva == 0)
@@ -2363,14 +2407,31 @@ namespace Brovan.Core
                 int WindowLength = RandomAccess.Read(Handle, Window.AsSpan(0, (int)Math.Min(WindowLimit, ImportWindowBytes)), WindowOffset);
                 Span<byte> NameBuffer = stackalloc byte[MaxImportNameBytes];
 
-                int DescriptorBytes = Unsafe.SizeOf<IMAGE_IMPORT_DESCRIPTOR>();
+                bool Delay = DirectoryIndex == DelayImportDirectoryIndex;
+                int DescriptorBytes = Delay ? DelayDescriptorBytes : Unsafe.SizeOf<IMAGE_IMPORT_DESCRIPTOR>();
                 for (int Offset = 0; Offset + DescriptorBytes <= WindowLength; Offset += DescriptorBytes)
                 {
-                    IMAGE_IMPORT_DESCRIPTOR Descriptor = MemoryMarshal.Read<IMAGE_IMPORT_DESCRIPTOR>(Window.AsSpan(Offset));
-                    if (Descriptor.Name == 0 && Descriptor.FirstThunk == 0 && Descriptor.OriginalFirstThunk == 0)
-                        break;
+                    uint NameRva;
+                    if (Delay)
+                    {
+                        uint Attributes = BinaryPrimitives.ReadUInt32LittleEndian(Window.AsSpan(Offset));
+                        NameRva = BinaryPrimitives.ReadUInt32LittleEndian(Window.AsSpan(Offset + 4));
+                        if (NameRva == 0)
+                            break;
 
-                    if (!TryRvaToRawOffset(Sections, Descriptor.Name, out long NameOffset, out _))
+                        if ((Attributes & DelayRvaBased) == 0)
+                            continue;
+                    }
+                    else
+                    {
+                        IMAGE_IMPORT_DESCRIPTOR Descriptor = MemoryMarshal.Read<IMAGE_IMPORT_DESCRIPTOR>(Window.AsSpan(Offset));
+                        if (Descriptor.Name == 0 && Descriptor.FirstThunk == 0 && Descriptor.OriginalFirstThunk == 0)
+                            break;
+
+                        NameRva = Descriptor.Name;
+                    }
+
+                    if (!TryRvaToRawOffset(Sections, NameRva, out long NameOffset, out _))
                         continue;
 
                     scoped ReadOnlySpan<byte> Name;
@@ -2401,15 +2462,15 @@ namespace Brovan.Core
             }
         }
 
-        private static bool TryFindImportDirectory(ReadOnlySpan<byte> Header, out uint ImportRva, out ReadOnlySpan<byte> Sections)
+        private static bool TryFindImportDirectory(ReadOnlySpan<byte> Header, int DirectoryIndex, out uint ImportRva, out ReadOnlySpan<byte> Sections)
         {
             const ushort DosSignature = 0x5A4D;
             const uint PeSignature = 0x00004550;
 
-            // The import directory is the second entry after NumberOfRvaAndSizes.
+            // The data directories follow NumberOfRvaAndSizes, 8 bytes each.
             const int RvaCountOffset64 = 108;
             const int RvaCountOffset32 = 92;
-            const int ImportDirectoryOffset = 4 + 8;
+            int ImportDirectoryOffset = 4 + 8 * DirectoryIndex;
 
             ImportRva = 0;
             Sections = default;
@@ -2437,7 +2498,7 @@ namespace Brovan.Core
             if (CountOffset < 0 || CountOffset + ImportDirectoryOffset + 8 > FileHeader.SizeOfOptionalHeader)
                 return false;
 
-            if (BinaryPrimitives.ReadUInt32LittleEndian(Header.Slice(Optional + CountOffset)) >= 2)
+            if (BinaryPrimitives.ReadUInt32LittleEndian(Header.Slice(Optional + CountOffset)) > (uint)DirectoryIndex)
                 ImportRva = BinaryPrimitives.ReadUInt32LittleEndian(Header.Slice(Optional + CountOffset + ImportDirectoryOffset));
 
             Sections = Header.Slice(SectionTable, SectionBytes);
