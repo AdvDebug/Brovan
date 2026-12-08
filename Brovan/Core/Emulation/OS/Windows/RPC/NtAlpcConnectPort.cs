@@ -50,13 +50,15 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (Port.IsServer || Port.IsRemote)
                 return AlpcMessaging.ConnectGuest(Instance, Port, PortHandlePtr, Instance.WinHelper.GetArg(3), (uint)Instance.WinHelper.GetArg(4), Instance.WinHelper.GetArg(6), Instance.WinHelper.GetArg(7), Instance.WinHelper.GetArg(10));
 
-            if (CsrssPortHandler.QueuesAnswers(Port) && ((uint)Instance.WinHelper.GetArg(4) & AlpcMessaging.SyncRequestFlag) == 0)
-                Brovan.Core.Helpers.Utils.LogError($"[-] ALPC: \"{Port.Name}\" gets an asynchronous connect, which Brovan's handler ports answer with no connection reply.");
-
             WinHandle Handle = Instance.WinHelper.OpenObjectHandle(Port, AccessMask.StandardRightsAll);
 
             if (!Instance.WinHelper.WritePointer(PortHandlePtr, Handle.Handle))
                 return NTSTATUS.STATUS_ACCESS_VIOLATION;
+
+            // NT: a connect without ALPC_MSGFLG_SYNC_REQUEST returns at once, and the connection reply arrives as a message.
+            if (CsrssPortHandler.QueuesAnswers(Port) && ((uint)Instance.WinHelper.GetArg(4) & AlpcMessaging.SyncRequestFlag) == 0
+                && Instance.WinHelper.HandleManager.TryGetHandle(Handle.Handle, out ulong HandleKey, out _))
+                AlpcMessaging.QueueHandlerConnectReply(Instance, Port, HandleKey);
 
             // Ensure the SharedSection is initialised so callers that read
             // PEB->ReadOnlySharedMemoryBase immediately after connecting succeed.

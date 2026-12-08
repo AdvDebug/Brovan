@@ -571,6 +571,21 @@ namespace Brovan.Core.Emulation.OS.Windows
             });
         }
 
+        // A handler port accepts every connect, so its connection reply carries no data.
+        internal static void QueueHandlerConnectReply(BinaryEmulator Instance, WinPort Port, ulong HandleKey)
+        {
+            ServedClient Client = ClientOfHandle(Port, HandleKey);
+            Enqueue(Instance, Client.Queue ??= new AlpcReceiveQueue(), null, new AlpcMessage
+            {
+                Type = LpcConnectionReply,
+                Data = Array.Empty<byte>(),
+                ProcessId = Instance.WinHelper.PID,
+                ThreadId = CurrentThreadId(Instance),
+                MessageId = TakeId(ref NextMessageId),
+                Sequence = ++Client.Sequence,
+            });
+        }
+
         // NT: a connect that the server port loses without an answer ends with LPC_CANCELED.
         private static void CancelAsyncConnect(BinaryEmulator Instance, AlpcConnection Connection) =>
             QueueConnectAnswer(Instance, Connection, LpcCanceled, default, Connection.AsyncConnect.ProcessId, Connection.AsyncConnect.ThreadId);
