@@ -27,8 +27,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 uint Size = Win32kHelper.GetBitmapBitsSize(Bitmap);
                 if (Win32kHelper.CopyBitmapBits(Instance, Bitmap, InitialBits, Size, true) != Size)
                 {
-                    Win32kHelper.RemoveBitmap(Instance, Handle);
-                    Instance.WinHelper.FreeGdiHandle(Handle);
+                    Win32kHelper.DeleteBitmap(Instance, Handle);
                     Instance.SetLastWinError(Win32kHelper.ERROR_INVALID_PARAMETER);
                     Instance.SetRawSyscallReturn(0);
                     return NTSTATUS.STATUS_SUCCESS;

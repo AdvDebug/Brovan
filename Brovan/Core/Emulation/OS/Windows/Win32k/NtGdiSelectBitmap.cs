@@ -9,6 +9,13 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             ulong Hdc = Instance.WinHelper.GetArg(0);
             ulong Bitmap = Instance.WinHelper.GetArg(1);
 
+            // NT refuses a bitmap another DC holds, or a deleted one, without setting the last error.
+            if (Win32kHelper.IsBitmapHeldElsewhere(Instance, Hdc, Bitmap))
+            {
+                Instance.SetRawSyscallReturn(0);
+                return NTSTATUS.STATUS_SUCCESS;
+            }
+
             if (!Win32kHelper.TryGetBitmap(Instance, Bitmap, out Win32kBitmap _) ||
                 !Win32kHelper.TrySelectDcBitmap(Instance, Hdc, Bitmap, out ulong Previous))
             {

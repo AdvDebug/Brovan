@@ -40,8 +40,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
             if (Initialise && !CopyRows(Instance, Bitmap, InitialBits, SourceWidth, SourceHeight, SourceBitsPerPixel))
             {
-                Win32kHelper.RemoveBitmap(Instance, Handle);
-                Instance.WinHelper.FreeGdiHandle(Handle);
+                Win32kHelper.DeleteBitmap(Instance, Handle);
                 return Fail(Instance);
             }
 

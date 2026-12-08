@@ -22,7 +22,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             if (!Win32kHelper.TryGetBitmap(Instance, Bitmap, out Win32kBitmap Surface) || !Surface.CallerOwnsBits)
                 return NTSTATUS.STATUS_INVALID_PARAMETER;
 
-            if (!Win32kHelper.ReleaseDeviceContext(Instance, Hdc) || !Win32kHelper.DeleteGdiObject(Instance, Bitmap))
+            if (!Win32kHelper.ReleaseDeviceContext(Instance, Hdc) || !Win32kHelper.DeleteBitmap(Instance, Bitmap))
                 return NTSTATUS.STATUS_INVALID_PARAMETER;
 
             return NTSTATUS.STATUS_SUCCESS;

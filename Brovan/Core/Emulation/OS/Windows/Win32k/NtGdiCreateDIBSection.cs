@@ -36,8 +36,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
             if (BitsPointerOut == 0 || !Instance.WinHelper.WritePointer(BitsPointerOut, Bitmap.BitsAddress))
             {
-                Win32kHelper.RemoveBitmap(Instance, Handle);
-                Instance.WinHelper.FreeGdiHandle(Handle);
+                Win32kHelper.DeleteBitmap(Instance, Handle);
                 return Fail(Instance);
             }
 

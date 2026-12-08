@@ -334,6 +334,9 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             public bool WorldTransformRefusalReported;
             public readonly Dictionary<ulong, Win32kPenBrush> PenBrushObjects = new();
             public readonly Dictionary<ulong, Win32kBitmap> Bitmaps = new();
+
+            // GDI objects that a DC or one of its saved states selects, and whether they are deleted.
+            public readonly Dictionary<ulong, GdiObjectUse> ObjectUses = new();
             public readonly Dictionary<ulong, GdiClipRect[]> RegionRects = new();
             public readonly Dictionary<ulong, Win32kFont> Fonts = new();
             public readonly Dictionary<string, IReadOnlyList<FontFamilyData>> FontFamilies = new();
@@ -496,6 +499,13 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             public FontDescription Description;
             public IntPtr HostFont;
             public byte[] EnumLogFont;
+        }
+
+        private sealed class GdiObjectUse
+        {
+            public int Uses;
+            public ulong OwnerDc;
+            public bool DeletePending;
         }
 
         private struct Win32kDcState
@@ -1010,11 +1020,62 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 return false;
 
             if (Dc.SavedStates != null)
-                ReturnSavedStates(Dc, 0);
+                ReturnSavedStates(Instance, Dc, 0);
 
+            DropObject(Instance, Dc.SelectedBitmap);
             Instance.WinHelper.FreeGdiHandle(Hdc);
             return true;
         }
+
+        private static void HoldObject(BinaryEmulator Instance, ulong Hdc, ulong Handle)
+        {
+            if (Handle == 0 || IsStockObject(Instance, Handle))
+                return;
+
+            Win32kState State = GetState(Instance);
+            if (!State.ObjectUses.TryGetValue(Handle, out GdiObjectUse Use))
+            {
+                Use = new GdiObjectUse();
+                State.ObjectUses[Handle] = Use;
+            }
+
+            Use.Uses++;
+            Use.OwnerDc = Hdc;
+        }
+
+        // NT frees a deleted object when its last DC or saved state lets go of it.
+        private static void DropObject(BinaryEmulator Instance, ulong Handle)
+        {
+            Win32kState State = GetState(Instance);
+            if (Handle == 0 || !State.ObjectUses.TryGetValue(Handle, out GdiObjectUse Use) || --Use.Uses != 0)
+                return;
+
+            State.ObjectUses.Remove(Handle);
+            if (Use.DeletePending)
+                FreeBitmap(Instance, Handle);
+        }
+
+        // NT: a bitmap that one DC or its saved states hold can't be selected into another, and a deleted one into none.
+        internal static bool IsBitmapHeldElsewhere(BinaryEmulator Instance, ulong Hdc, ulong Bitmap)
+        {
+            return GetState(Instance).ObjectUses.TryGetValue(Bitmap, out GdiObjectUse Use) && (Use.DeletePending || Use.OwnerDc != Hdc);
+        }
+
+        internal static bool DeleteBitmap(BinaryEmulator Instance, ulong Handle)
+        {
+            if (IsStockObject(Instance, Handle))
+                return true;
+
+            if (GetState(Instance).ObjectUses.TryGetValue(Handle, out GdiObjectUse Use))
+            {
+                Use.DeletePending = true;
+                return true;
+            }
+
+            return FreeBitmap(Instance, Handle);
+        }
+
+        private static bool FreeBitmap(BinaryEmulator Instance, ulong Handle) => RemoveBitmap(Instance, Handle) && Instance.WinHelper.FreeGdiHandle(Handle);
 
         internal static ulong GetHwndFromDc(BinaryEmulator Instance, ulong Hdc)
         {
@@ -1054,11 +1115,14 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             Previous = 0;
 
             Win32kState State = GetState(Instance);
-            if (!State.DeviceContexts.TryGetValue(Hdc, out Win32kDeviceContext Dc))
+            if (!State.DeviceContexts.TryGetValue(Hdc, out Win32kDeviceContext Dc) || IsBitmapHeldElsewhere(Instance, Hdc, Bitmap))
                 return false;
 
-            Previous = Dc.SelectedBitmap != 0 ? Dc.SelectedBitmap : EnsureStockBitmap(Instance);
+            ulong Old = Dc.SelectedBitmap;
+            Previous = Old != 0 ? Old : EnsureStockBitmap(Instance);
             Dc.SelectedBitmap = Bitmap;
+            HoldObject(Instance, Hdc, Bitmap);
+            DropObject(Instance, Old);
             PublishDcVisibleArea(Instance, Hdc);
             return true;
         }
@@ -2848,10 +2912,16 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             if (IsStockObject(Instance, Handle))
                 return true;
 
+            Win32kState State = GetState(Instance);
+            if (State.DeviceContexts.ContainsKey(Handle))
+                return ReleaseDeviceContext(Instance, Handle);
+
+            if (State.Bitmaps.ContainsKey(Handle))
+                return DeleteBitmap(Instance, Handle);
+
             RemovePenBrush(Instance, Handle);
-            RemoveBitmap(Instance, Handle);
             RemoveFont(Instance, Handle);
-            GetState(Instance).RegionRects.Remove(Handle);
+            State.RegionRects.Remove(Handle);
             return Instance.WinHelper.FreeGdiHandle(Handle);
         }
 
@@ -3069,16 +3139,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
         internal static ulong FindDcForBitmap(BinaryEmulator Instance, ulong BitmapHandle)
         {
-            if (BitmapHandle == 0)
-                return 0;
-
-            foreach (KeyValuePair<ulong, Win32kDeviceContext> Entry in GetState(Instance).DeviceContexts)
-            {
-                if (Entry.Value.SelectedBitmap == BitmapHandle)
-                    return Entry.Key;
-            }
-
-            return 0;
+            return BitmapHandle != 0 && GetState(Instance).ObjectUses.TryGetValue(BitmapHandle, out GdiObjectUse Use) ? Use.OwnerDc : 0;
         }
 
         internal const uint WorldTransformIdentity = 1;
@@ -3189,6 +3250,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             }
 
             Dc.SavedStates ??= new List<Win32kDcState>();
+            HoldObject(Instance, Hdc, Dc.SelectedBitmap);
             Dc.SavedStates.Add(new Win32kDcState
             {
                 Bitmap = Dc.SelectedBitmap, Font = Dc.SelectedFont, Clip = Dc.Clip, WorldDx = Dc.WorldDx, WorldDy = Dc.WorldDy, Attributes = Attributes,
@@ -3208,6 +3270,8 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 return false;
 
             Win32kDcState Saved = Dc.SavedStates[Target];
+            ulong Old = Dc.SelectedBitmap;
+            HoldObject(Instance, Hdc, Saved.Bitmap);
             Dc.SelectedBitmap = Saved.Bitmap;
             Dc.SelectedFont = Saved.Font;
             Dc.Clip = Saved.Clip;
@@ -3218,18 +3282,21 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             if (Saved.Attributes != null && AttributeBlock != 0)
                 Instance.WriteMemory(AttributeBlock, Saved.Attributes.AsSpan(0, DcAttributeSaveSize));
 
-            ReturnSavedStates(Dc, Target);
+            ReturnSavedStates(Instance, Dc, Target);
+            DropObject(Instance, Old);
 
             PublishDcVisibleArea(Instance, Hdc);
             return true;
         }
 
-        private static void ReturnSavedStates(Win32kDeviceContext Dc, int First)
+        private static void ReturnSavedStates(BinaryEmulator Instance, Win32kDeviceContext Dc, int First)
         {
             for (int i = First; i < Dc.SavedStates.Count; i++)
             {
                 if (Dc.SavedStates[i].Attributes != null)
                     ArrayPool<byte>.Shared.Return(Dc.SavedStates[i].Attributes);
+
+                DropObject(Instance, Dc.SavedStates[i].Bitmap);
             }
 
             Dc.SavedStates.RemoveRange(First, Dc.SavedStates.Count - First);
@@ -3806,7 +3873,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             return false;
         }
 
-        internal static bool RemoveBitmap(BinaryEmulator Instance, ulong Handle)
+        private static bool RemoveBitmap(BinaryEmulator Instance, ulong Handle)
         {
             Win32kState State = GetState(Instance);
             if (!State.Bitmaps.Remove(Handle, out Win32kBitmap Bitmap))
