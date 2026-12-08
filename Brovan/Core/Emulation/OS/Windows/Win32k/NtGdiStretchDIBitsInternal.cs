@@ -1,5 +1,4 @@
 using System;
-using System.Buffers;
 using static Brovan.Core.Helpers.BinaryHelpers;
 
 namespace Brovan.Core.Emulation.OS.Windows.Win32k
@@ -22,30 +21,48 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             uint Usage = (uint)Instance.WinHelper.GetArg(11);
             uint Rop = (uint)Instance.WinHelper.GetArg(12);
 
-            if (!Win32kHelper.IsBlitExtentValid(DestWidth, DestHeight) || !Win32kHelper.IsBlitExtentValid(SourceWidth, SourceHeight)
-                || !Win32kHelper.TryReadDibHeader(Instance, HeaderAddress, out Win32kHelper.DibHeader Header))
+            // NT: a rop that ignores the source is a PatBlt and reads no bits.
+            if (!Win32kHelper.RopUsesSource(Rop))
             {
-                Instance.SetLastWinError(Win32kHelper.ERROR_INVALID_PARAMETER);
-                Instance.SetRawSyscallReturn(0);
+                bool Filled = Win32kHelper.PatBltDc(Instance, Hdc, DestX, DestY, DestWidth, DestHeight, Rop, Instance.WinHelper.ReadDcSelectedBrush(Hdc));
+                Instance.SetRawSyscallReturn(Filled ? 1UL : 0UL);
                 return NTSTATUS.STATUS_SUCCESS;
             }
 
-            int Count = SourceWidth * SourceHeight;
-            uint[] Pixels = ArrayPool<uint>.Shared.Rent(Count);
-            bool Rendered;
-            try
+            if (!Win32kHelper.TryReadDibHeader(Instance, HeaderAddress, out Win32kHelper.DibHeader Header) || Header.Width <= 0 || Header.Rows <= 0)
+                return Win32kHelper.FailWithError(Instance, Win32kHelper.ERROR_INVALID_PARAMETER);
+
+            int Rows = Header.Rows;
+            bool Copy = Rop == Win32kHelper.SrcCopyRop;
+
+            // NT: an unscaled copy from the corner goes through SetDIBitsToDevice and answers what it answers.
+            if (Copy && DestWidth == SourceWidth && DestHeight == SourceHeight && SourceWidth > 0 && SourceHeight > 0 && SourceX == 0 && SourceY == 0)
             {
-                Span<uint> Block = Pixels.AsSpan(0, Count);
-                Rendered = Win32kHelper.TryReadDibBlock(Instance, BitsAddress, Header, Usage, SourceX, SourceY, SourceWidth, SourceHeight, Block)
-                    && Win32kHelper.BlitBlockToDc(Instance, Hdc, DestX, DestY, DestWidth, DestHeight, Block, SourceWidth, SourceHeight, Rop);
-            }
-            finally
-            {
-                ArrayPool<uint>.Shared.Return(Pixels);
+                uint Scans = (uint)Math.Min(SourceHeight, Rows);
+                if (!Win32kHelper.TrySetDibBitsToDevice(Instance, Hdc, DestX, DestY, DestWidth, DestHeight, 0, 0, 0, Scans, BitsAddress, Header, Usage))
+                    return Win32kHelper.FailWithError(Instance, Win32kHelper.ERROR_INVALID_PARAMETER);
+
+                Instance.SetRawSyscallReturn(Scans);
+                return NTSTATUS.STATUS_SUCCESS;
             }
 
-            Instance.SetLastWinError(Rendered ? Win32kHelper.ERROR_SUCCESS : Win32kHelper.ERROR_INVALID_PARAMETER);
-            Instance.SetRawSyscallReturn(Rendered ? (ulong)(uint)SourceHeight : 0UL);
+            // NT: a copy answers the row count and counts rows from the bottom. Any other rop answers biHeight and
+            // counts the rows of a top-down DIB from the top.
+            int Answer = Copy ? Rows : Header.Height;
+            if (DestWidth == 0 || DestHeight == 0)
+            {
+                Instance.SetRawSyscallReturn(unchecked((uint)(Copy ? SourceHeight : Answer)));
+                return NTSTATUS.STATUS_SUCCESS;
+            }
+
+            long SourceTop = !Copy && Header.TopDown ? SourceY : Win32kHelper.GetDibSourceTop(0, Rows, SourceY, SourceHeight);
+            if (!Win32kHelper.TryDrawDibRect(Instance, Hdc, BitsAddress, Header, Usage, Rows, DestX, DestY, DestWidth, DestHeight, SourceX, SourceTop,
+                SourceWidth, SourceHeight, Rop, out bool Drawn))
+            {
+                return Win32kHelper.FailWithError(Instance, Win32kHelper.ERROR_INVALID_PARAMETER);
+            }
+
+            Instance.SetRawSyscallReturn(unchecked((uint)(Drawn || !Copy ? Answer : 0)));
             return NTSTATUS.STATUS_SUCCESS;
         }
     }

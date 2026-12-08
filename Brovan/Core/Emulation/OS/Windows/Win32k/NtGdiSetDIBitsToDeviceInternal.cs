@@ -1,5 +1,3 @@
-using System;
-using System.Buffers;
 using static Brovan.Core.Helpers.BinaryHelpers;
 
 namespace Brovan.Core.Emulation.OS.Windows.Win32k
@@ -21,33 +19,17 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             ulong HeaderAddress = Instance.WinHelper.GetArg(10);
             uint Usage = (uint)Instance.WinHelper.GetArg(11);
 
-            if (!Win32kHelper.IsBlitExtentValid(Width, Height)
-                || !Win32kHelper.TryReadDibHeader(Instance, HeaderAddress, out Win32kHelper.DibHeader Header))
+            if (!Win32kHelper.TryReadDibHeader(Instance, HeaderAddress, out Win32kHelper.DibHeader Header) || Header.Width <= 0 || Header.Rows <= 0)
+                return Win32kHelper.FailWithError(Instance, Win32kHelper.ERROR_INVALID_PARAMETER);
+
+            // NT: an empty destination draws nothing and still answers Scans.
+            if (Scans != 0 && Width != 0 && Height != 0
+                && !Win32kHelper.TrySetDibBitsToDevice(Instance, Hdc, DestX, DestY, Width, Height, SourceX, SourceY, StartScan, Scans, BitsAddress, Header, Usage))
             {
-                Instance.SetLastWinError(Win32kHelper.ERROR_INVALID_PARAMETER);
-                Instance.SetRawSyscallReturn(0);
-                return NTSTATUS.STATUS_SUCCESS;
+                return Win32kHelper.FailWithError(Instance, Win32kHelper.ERROR_INVALID_PARAMETER);
             }
 
-            _ = StartScan;
-            _ = Scans;
-
-            int Count = Width * Height;
-            uint[] Pixels = ArrayPool<uint>.Shared.Rent(Count);
-            bool Rendered;
-            try
-            {
-                Span<uint> Block = Pixels.AsSpan(0, Count);
-                Rendered = Win32kHelper.TryReadDibBlock(Instance, BitsAddress, Header, Usage, SourceX, SourceY, Width, Height, Block)
-                    && Win32kHelper.BlitBlockToDc(Instance, Hdc, DestX, DestY, Width, Height, Block, Width, Height, Win32kHelper.SrcCopyRop);
-            }
-            finally
-            {
-                ArrayPool<uint>.Shared.Return(Pixels);
-            }
-
-            Instance.SetLastWinError(Rendered ? Win32kHelper.ERROR_SUCCESS : Win32kHelper.ERROR_INVALID_PARAMETER);
-            Instance.SetRawSyscallReturn(Rendered ? (ulong)(uint)Height : 0UL);
+            Instance.SetRawSyscallReturn(Scans);
             return NTSTATUS.STATUS_SUCCESS;
         }
     }

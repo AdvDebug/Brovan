@@ -2433,10 +2433,11 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             return Result & 0xFF;
         }
 
-        internal static bool TryReadDibBlock(BinaryEmulator Instance, ulong BitsAddress, in DibHeader Header, uint Usage,
+        // Reads a block that lies inside bits of BufferRows rows, with Y in rows from the top of those rows.
+        private static bool TryReadDibBlock(BinaryEmulator Instance, ulong BitsAddress, in DibHeader Header, uint Usage, long BufferRows,
             int X, int Y, int Width, int Height, Span<uint> Destination)
         {
-            if (BitsAddress == 0 || Header.Planes != 1 || Width <= 0 || Height <= 0)
+            if (BitsAddress == 0 || Header.Planes != 1 || Width < 0 || Height < 0)
                 return false;
 
             int Bpp = Header.BitsPerPixel;
@@ -2459,13 +2460,15 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             if (Bpp == 32 && RedMask == 0x00FF0000 && GreenMask == 0x0000FF00 && BlueMask == 0x000000FF)
                 Masked = false;
 
-            int Rows = Header.Rows;
             int BytesPerPixel = Bpp / 8;
             int Stride = GetBitmapStride(Header.Width, 1, Bpp, true);
-            if (Header.Width <= 0 || Rows <= 0 || Stride <= 0)
+            if (Header.Width <= 0 || Stride <= 0 || BufferRows <= 0 || (ulong)Stride * (ulong)BufferRows > uint.MaxValue)
                 return false;
 
-            if (!Instance.IsRegionMapped(BitsAddress, (ulong)((long)Stride * Rows)))
+            if (X < 0 || Y < 0 || (long)X + Width > Header.Width || (long)Y + Height > BufferRows)
+                return false;
+
+            if (!Instance.IsRegionMapped(BitsAddress, (ulong)Stride * (ulong)BufferRows))
                 return false;
 
             byte[] Rented = ArrayPool<byte>.Shared.Rent(Stride);
@@ -2476,26 +2479,13 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 for (int Row = 0; Row < Height; Row++)
                 {
                     Span<uint> Target = Destination.Slice(Row * Width, Width);
-                    int SourceRow = Y + Row;
-                    if ((uint)SourceRow >= (uint)Rows)
-                    {
-                        Target.Clear();
-                        continue;
-                    }
-
-                    int StoredRow = Header.TopDown ? SourceRow : Rows - 1 - SourceRow;
-                    if (!Instance.ReadMemory(BitsAddress + (ulong)((long)StoredRow * Stride), Line, (uint)Stride))
+                    long StoredRow = Header.TopDown ? Y + Row : BufferRows - 1 - (Y + Row);
+                    if (!Instance.ReadMemory(BitsAddress + (ulong)(StoredRow * Stride), Line, (uint)Stride))
                         return false;
 
                     for (int Column = 0; Column < Width; Column++)
                     {
                         int SourceColumn = X + Column;
-                        if ((uint)SourceColumn >= (uint)Header.Width)
-                        {
-                            Target[Column] = 0;
-                            continue;
-                        }
-
                         if (Indexed)
                         {
                             int Bit = SourceColumn * Bpp;
@@ -2524,6 +2514,62 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             {
                 ArrayPool<byte>.Shared.Return(Rented);
             }
+        }
+
+        // NT: DIB source rows count up from the bottom scan. The bits hold scans FirstScan to FirstScan + Scans - 1.
+        internal static long GetDibSourceTop(long FirstScan, long Scans, int SourceY, int SourceHeight)
+        {
+            return FirstScan + Scans - SourceY - SourceHeight;
+        }
+
+        // NT: only the part of the source inside the bits is drawn, to the same share of the destination. Drawn is
+        // false when no part of the source is inside.
+        internal static bool TryDrawDibRect(BinaryEmulator Instance, ulong Hdc, ulong BitsAddress, in DibHeader Header, uint Usage,
+            long BufferRows, int DestX, int DestY, int DestWidth, int DestHeight, int SourceX, long SourceTop, int SourceWidth,
+            int SourceHeight, uint Rop, out bool Drawn)
+        {
+            Drawn = false;
+            if (!IsBlitExtentValid(DestWidth, DestHeight) || !IsBlitExtentValid(SourceWidth, SourceHeight))
+                return false;
+
+            long Left = Math.Max(SourceX, 0L);
+            long Right = Math.Min((long)SourceX + SourceWidth, Header.Width);
+            long Top = Math.Max(SourceTop, 0L);
+            long Bottom = Math.Min(SourceTop + SourceHeight, BufferRows);
+            if (Right <= Left || Bottom <= Top)
+                return TryReadDibBlock(Instance, BitsAddress, Header, Usage, BufferRows, 0, 0, 0, 0, Span<uint>.Empty);
+
+            int BlockWidth = (int)(Right - Left);
+            int BlockHeight = (int)(Bottom - Top);
+            long DestLeft = DestX + (Left - SourceX) * DestWidth / SourceWidth;
+            long DestRight = DestX + (Right - SourceX) * DestWidth / SourceWidth;
+            long DestTop = DestY + (Top - SourceTop) * DestHeight / SourceHeight;
+            long DestBottom = DestY + (Bottom - SourceTop) * DestHeight / SourceHeight;
+
+            uint[] Pixels = ArrayPool<uint>.Shared.Rent(BlockWidth * BlockHeight);
+            try
+            {
+                Span<uint> Block = Pixels.AsSpan(0, BlockWidth * BlockHeight);
+                if (!TryReadDibBlock(Instance, BitsAddress, Header, Usage, BufferRows, (int)Left, (int)Top, BlockWidth, BlockHeight, Block))
+                    return false;
+
+                Drawn = true;
+                return DestRight <= DestLeft || DestBottom <= DestTop || DestRight > int.MaxValue || DestBottom > int.MaxValue
+                    || BlitBlockToDc(Instance, Hdc, (int)DestLeft, (int)DestTop, (int)(DestRight - DestLeft), (int)(DestBottom - DestTop),
+                        Block, BlockWidth, BlockHeight, Rop);
+            }
+            finally
+            {
+                ArrayPool<uint>.Shared.Return(Pixels);
+            }
+        }
+
+        internal static bool TrySetDibBitsToDevice(BinaryEmulator Instance, ulong Hdc, int DestX, int DestY, int Width, int Height,
+            int SourceX, int SourceY, uint StartScan, uint Scans, ulong BitsAddress, in DibHeader Header, uint Usage)
+        {
+            long SourceTop = GetDibSourceTop(StartScan, Scans, SourceY, Height);
+            return TryDrawDibRect(Instance, Hdc, BitsAddress, Header, Usage, Scans, DestX, DestY, Width, Height, SourceX, SourceTop,
+                Width, Height, SrcCopyRop, out _);
         }
 
         // Layout of the region object NtGdiCreateRectRgn builds.
