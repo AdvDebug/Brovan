@@ -2870,17 +2870,19 @@ namespace Brovan.Core.Emulation.OS.Windows
             return (DriveMap & (1u << (char.ToUpperInvariant(GuestPath[0]) - 'A'))) == 0;
         }
 
-        internal bool TryGetSystemFileVersion(string Name, out ushort Build, out ushort Revision)
+        // Windows' own file, never a VirtualFS copy such as DXVK's. Wow64 reads the SysWOW64 copy.
+        internal bool TryGetSystemFileVersion(string Name, out ushort Build, out ushort Revision, bool Wow64 = false)
         {
             Build = 0;
             Revision = 0;
-            string HostPath = ResolveSystemFile(Name);
+            string HostPath = GeneralHelper.IO.ResolveSystemCopy(WindowsVersionInfo.SystemRoot + (Wow64 ? @"\SysWOW64\" : @"\System32\") + Name);
             return HostPath != null && ImageResources.TryReadFileVersion(HostPath, out Build, out Revision);
         }
 
-        internal static string ResolveSystemFile(string Name)
+        internal static string ResolveSystemFile(string Name, bool Wow64 = false)
         {
-            return GeneralHelper.IO.ResolveHostPath(WindowsVersionInfo.SystemRoot + @"\System32\" + Name, BinaryFormat.PE, NativeSystemView: true);
+            return GeneralHelper.IO.ResolveHostPath(WindowsVersionInfo.SystemRoot + (Wow64 ? @"\SysWOW64\" : @"\System32\") + Name, BinaryFormat.PE,
+                NativeSystemView: true);
         }
 
         private const string FallbackMuiCulture = "en-US";
@@ -8891,6 +8893,9 @@ namespace Brovan.Core.Emulation.OS.Windows
                 LinkTopLevelWindow(Window);
             }
 
+            if (Win32kHelper.GetTopLevelWindow(Emulator, Window) != Window)
+                Win32k.ReferencedNtObject.Hold(Emulator, ref Window.RedirectionSurface, null);
+
             if (Window.Visible)
             {
                 Win32kHelper.InvalidateWholeWindow(Emulator, Window);
@@ -9858,6 +9863,8 @@ namespace Brovan.Core.Emulation.OS.Windows
             Window.Destroyed = true;
             Win32k.ReferencedNtObject.Hold(Emulator, ref Window.SwapChainSurface, null);
             Window.SwapChainReplaceable = false;
+            Win32k.ReferencedNtObject.Hold(Emulator, ref Window.RedirectionSurface, null);
+            Window.BltEvent = null;
             ClearUserWindowHandleEntry(Window);
             ForgetThreadWindowContext(Hwnd);
             Win32kQueuePort.ForgetWindow(Emulator, Window);

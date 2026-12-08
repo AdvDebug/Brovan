@@ -378,7 +378,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 if (Window.Raster is { IsCompleted: true })
                     Submit(Instance, Hwnd, Window);
 
-                if (Window.Slot != null && Window.Slot.Consumed >= Window.Serial)
+                if (Window.Slot != null && Window.Slot.HasConsumed(Window.Serial))
                     FrameDone(Instance, Window);
 
                 if (!Window.InFlight && Window.Dirty)
@@ -445,7 +445,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         {
             WinWindow Target = Instance.WinHelper.GetWindow(Hwnd);
             return Target != null && !Target.Destroyed && Instance.WinHelper.GuiManager != null &&
-                   Win32kHelper.GetTopLevelWindow(Instance, Target) is WinWindow TopLevel && (TopLevel.ExStyle & Win32kHelper.WindowExStyleNoRedirectionBitmap) != 0
+                   Win32kHelper.GetTopLevelWindow(Instance, Target) is WinWindow TopLevel && !Win32kHelper.IsRedirected(TopLevel)
                 ? Target
                 : null;
         }

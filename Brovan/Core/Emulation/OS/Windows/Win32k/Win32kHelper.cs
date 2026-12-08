@@ -150,7 +150,9 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         internal const uint ERROR_CALL_NOT_IMPLEMENTED = 120;
         internal const uint ERROR_INSUFFICIENT_BUFFER = 122;
         internal const uint ERROR_NOACCESS = 998;
+        internal const uint ERROR_INVALID_USER_BUFFER = 1784;
         internal const uint ERROR_INVALID_WINDOW_HANDLE = 1400;
+        internal const uint ERROR_NOT_ENOUGH_MEMORY = 8;
         internal const uint ERROR_INCORRECT_SIZE = 1462;
         internal const uint ERROR_TLW_WITH_WSCHILD = 1406;
         internal const uint ERROR_CANNOT_FIND_WND_CLASS = 1407;
@@ -1771,6 +1773,12 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 NTSTATUS.STATUS_ACCESS_DENIED => ERROR_ACCESS_DENIED,
                 NTSTATUS.STATUS_INVALID_PARAMETER => ERROR_INVALID_PARAMETER,
                 NTSTATUS.STATUS_NOT_FOUND => ERROR_NOT_FOUND,
+                NTSTATUS.STATUS_INVALID_INFO_CLASS => ERROR_INVALID_PARAMETER,
+                NTSTATUS.STATUS_INVALID_BUFFER_SIZE => ERROR_INVALID_USER_BUFFER,
+                NTSTATUS.STATUS_ACCESS_VIOLATION => ERROR_NOACCESS,
+                NTSTATUS.STATUS_NO_MEMORY => ERROR_NOT_ENOUGH_MEMORY,
+                // NT gives these their DXGI_ERROR form (RtlNtStatusToDosError).
+                NTSTATUS.STATUS_GRAPHICS_PRESENT_REDIRECTION_DISABLED or NTSTATUS.STATUS_GRAPHICS_TRY_AGAIN_LATER => 0xC0262000 | ((uint)Status & 0xFFF),
                 _ => ERROR_MR_MID_NOT_FOUND,
             });
         }
@@ -7202,6 +7210,9 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
             return Window;
         }
+
+        // NT: a top-level window has a DWM redirection surface unless it has WS_EX_NOREDIRECTIONBITMAP.
+        internal static bool IsRedirected(WinWindow TopLevel) => (TopLevel.ExStyle & WindowExStyleNoRedirectionBitmap) == 0;
 
         internal static bool IsWindowShown(BinaryEmulator Instance, WinWindow Window)
         {

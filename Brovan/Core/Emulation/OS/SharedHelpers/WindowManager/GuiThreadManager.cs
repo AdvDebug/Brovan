@@ -155,6 +155,8 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
             public long Consumed => Volatile.Read(ref _consumed);
 
             internal void Consume(long serial) => Volatile.Write(ref _consumed, Math.Max(_consumed, serial));
+
+            public bool HasConsumed(long serial) => serial <= Consumed;
         }
 
         private readonly Dictionary<ulong, FrameSlot> _frameSlots = new();

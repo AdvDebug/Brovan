@@ -1,5 +1,6 @@
 using System.Buffers.Binary;
 using System.Collections.Generic;
+using Brovan.Core.Helpers;
 using Brovan.Core.Settings;
 
 namespace Brovan.Core.Emulation.OS.Windows.Win32k
@@ -23,6 +24,14 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         protected override void Forget(BinaryEmulator Instance) => Instance.WinHelper.DxgkProcess.ForgetNtObject(this);
     }
 
+    // Presents that retire once the GUI thread consumed their frame.
+    internal interface IDxgkPendingPresents
+    {
+        bool HasPending { get; }
+
+        void RetireConsumed(BinaryEmulator Instance);
+    }
+
     // DXGPROCESS in dxgkrnl. A handle of the wrong type fails as an unknown handle.
     internal sealed class DxgkProcess
     {
@@ -41,18 +50,20 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         private readonly List<byte> Instances = new();
         private readonly Queue<int> FreeIndices = new();
         private readonly HashSet<DxgkNtObject> NtObjects = new();
-        private readonly HashSet<DxgkCompositionBuffer> PendingBuffers = new();
+        private readonly HashSet<IDxgkPendingPresents> PendingPresents = new();
 
         internal readonly DxgkFencePages FencePages = new();
         internal readonly DxgkGpu Gpu;
 
         internal ulong AllocatedBytes;
         private int FenceReferences;
+        private ulong SubRectBytes;
         internal uint PreferredNodeCounter;
         internal readonly byte[] DefaultHighPerformanceAdapter = new byte[PreferredAdapterSize];
         internal bool DefaultHighPerformanceAdapterSet;
         internal uint HybridQueryState1;
         internal uint HybridQueryState2;
+        private bool? RedirectionLayouts;
 
         internal DxgkProcess()
         {
@@ -151,29 +162,62 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 Object.Release(Instance);
         }
 
-        internal bool NeedsService => PendingBuffers.Count != 0 || Gpu.HasBlocked || Win32kDxgk.HasUnpublishedProbe;
+        internal bool NeedsService => PendingPresents.Count != 0 || Gpu.HasBlocked || Win32kDxgk.HasUnpublishedProbe;
 
-        // Buffers retire first, because a retire can free room for a present that holds up its context.
+        // Presents retire first, because a retire can free room for a present that holds up its context.
         // A HashSet allows Remove while it is enumerated.
         internal void Service(BinaryEmulator Instance)
         {
             if (Win32kDxgk.HasUnpublishedProbe)
                 Win32kDxgk.PublishProbeResult(Instance.WinHelper);
 
-            foreach (DxgkCompositionBuffer Buffer in PendingBuffers)
+            foreach (IDxgkPendingPresents Owner in PendingPresents)
             {
-                Buffer.RetireConsumed(Instance);
-                if (Buffer.Pending.Count == 0)
-                    PendingBuffers.Remove(Buffer);
+                Owner.RetireConsumed(Instance);
+                if (!Owner.HasPending)
+                    PendingPresents.Remove(Owner);
             }
 
             if (Gpu.HasBlocked)
                 Gpu.Run(Instance);
         }
 
-        internal void AddPendingBuffer(DxgkCompositionBuffer Buffer) => PendingBuffers.Add(Buffer);
+        // The redirection surface's open data holds only for the d3d11 and WARP versions Brovan.WinFacts checked.
+        internal bool HasRedirectionLayouts(BinaryEmulator Instance)
+        {
+            if (RedirectionLayouts is bool Known)
+                return Known;
 
-        internal void RemovePendingBuffer(DxgkCompositionBuffer Buffer) => PendingBuffers.Remove(Buffer);
+            BinaryHelpers.BinaryArchitecture Architecture = Instance.WinHelper.PointerSize == 4
+                ? BinaryHelpers.BinaryArchitecture.x86
+                : BinaryHelpers.BinaryArchitecture.x64;
+            Known = IsCovered(Instance, D3D11SharedResourceLayoutSet.KeyFile, Architecture, D3D11SharedResourceLayoutSet.Find)
+                    && IsCovered(Instance, WarpAllocationLayoutSet.KeyFile, Architecture, WarpAllocationLayoutSet.Find);
+            RedirectionLayouts = Known;
+            return Known;
+        }
+
+        private static bool IsCovered<T>(BinaryEmulator Instance, string KeyFile, BinaryHelpers.BinaryArchitecture Architecture,
+            Func<BinaryHelpers.BinaryArchitecture, ushort, ushort, T> Find) where T : class
+        {
+            bool Read = Instance.WinHelper.TryGetSystemFileVersion(KeyFile, out ushort Build, out ushort Revision,
+                Wow64: Architecture == BinaryHelpers.BinaryArchitecture.x86);
+            if (Read && Find(Architecture, Build, Revision) != null)
+                return true;
+
+            if ((Instance.Settings.Flags & LogFlags.Issues) != 0)
+            {
+                Instance.TriggerEventMessage(Read
+                    ? $"[!] DWM redirection surfaces need WinFacts {KeyFile} facts for {Build}.{Revision} {Architecture}, windowed BLT presents are not drawn"
+                    : $"[!] DWM redirection surfaces: {KeyFile} is not in the system files, windowed BLT presents are not drawn", LogFlags.Issues);
+            }
+
+            return false;
+        }
+
+        internal void AddPendingPresents(IDxgkPendingPresents Owner) => PendingPresents.Add(Owner);
+
+        internal void RemovePendingPresents(IDxgkPendingPresents Owner) => PendingPresents.Remove(Owner);
 
         internal void AddNtObject(DxgkNtObject Object) => NtObjects.Add(Object);
 
@@ -196,6 +240,17 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         }
 
         internal void ReleaseFenceReferences(int Count) => FenceReferences -= Count;
+
+        internal bool TryReserveSubRectBytes(ulong Bytes)
+        {
+            if (Bytes > MemoryBudget.DxgkSubRectBytes - SubRectBytes)
+                return false;
+
+            SubRectBytes += Bytes;
+            return true;
+        }
+
+        internal void ReleaseSubRectBytes(ulong Bytes) => SubRectBytes -= Bytes;
 
         private void Free(int Index)
         {

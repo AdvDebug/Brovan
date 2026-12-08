@@ -55,6 +55,52 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             Instance._emulator.ReleaseSharedStorage(Memory);
             Process.AllocatedBytes -= Size;
         }
+
+        // NT: WarpGetPixelBits gives 32 bits for these formats.
+        private static bool HasFourBytePixels(uint Format) => Format is >= 23 and <= 47 or 67 or >= 87 and <= 93;
+
+        // NT: WARPKMALLOCATION::Blt copies raw rows between allocations of one pixel size, at an offset, within each sub-rect.
+        internal static void WarpBlt(DxgkStorage Source, DxgkStorage Target, in DxgkDirtyRect SourceRect, DxgkDirtyRect[] SubRects, long OffsetX, long OffsetY,
+            in DxgkDirtyRect Clip)
+        {
+            if (!HasFourBytePixels(Source.Format) || !HasFourBytePixels(Target.Format)
+                || !DxgkComposition.HasRows(Source) || !DxgkComposition.HasRows(Target))
+                return;
+
+            DxgkDirtyRect Bounds = DxgkComposition.ClampRect(Source, SourceRect);
+            DxgkDirtyRect TargetClip = DxgkComposition.ClampRect(Target, Clip);
+            if (SubRects.Length == 0)
+            {
+                CopyOffset(Source, Target, Bounds, OffsetX, OffsetY, TargetClip);
+                return;
+            }
+
+            foreach (DxgkDirtyRect SubRect in SubRects)
+            {
+                DxgkDirtyRect Part = DxgkComposition.ClampRect(Source, SubRect);
+                CopyOffset(Source, Target, new DxgkDirtyRect(Math.Max(Part.Left, Bounds.Left), Math.Max(Part.Top, Bounds.Top),
+                    Math.Min(Part.Right, Bounds.Right), Math.Min(Part.Bottom, Bounds.Bottom)), OffsetX, OffsetY, TargetClip);
+            }
+        }
+
+        // The rectangle is clamped to the source, and the clip to the target.
+        private static unsafe void CopyOffset(DxgkStorage Source, DxgkStorage Target, in DxgkDirtyRect Rect, long OffsetX, long OffsetY,
+            in DxgkDirtyRect Clip)
+        {
+            long Left = Math.Max(Rect.Left + OffsetX, Clip.Left);
+            long Right = Math.Min(Rect.Right + OffsetX, Clip.Right);
+            long Top = Math.Max(Rect.Top + OffsetY, Clip.Top);
+            long Bottom = Math.Min(Rect.Bottom + OffsetY, Clip.Bottom);
+            if (Left >= Right || Top >= Bottom)
+                return;
+
+            long Bytes = (Right - Left) * 4;
+            byte* From = (byte*)Source.Memory;
+            byte* Into = (byte*)Target.Memory;
+            for (long Row = Top; Row < Bottom; Row++)
+                Buffer.MemoryCopy(From + (Row - OffsetY) * Source.Pitch + (Left - OffsetX) * 4, Into + Row * Target.Pitch + Left * 4, Bytes, Bytes);
+        }
+
     }
 
     // NT: an object ShareObjects returns keeps what it names until its last handle closes.

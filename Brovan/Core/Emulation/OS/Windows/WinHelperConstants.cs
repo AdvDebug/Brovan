@@ -382,8 +382,10 @@ namespace Brovan.Core.Emulation.OS.Windows
         STATUS_THREAD_ALREADY_IN_TASK = 0xC0000502,
         STATUS_ALREADY_INITIALIZED = 0xC0000510,
         STATUS_SXS_CANT_GEN_ACTCTX = 0xC0150002,
+        STATUS_GRAPHICS_PRESENT_REDIRECTION_DISABLED = 0xC01E000B,
         STATUS_GRAPHICS_PRESENT_INVALID_WINDOW = 0xC01E000F,
         STATUS_GRAPHICS_PRESENT_BUFFER_NOT_BOUND = 0xC01E0010,
+        STATUS_GRAPHICS_TRY_AGAIN_LATER = 0xC01E0104,
         STATUS_GRAPHICS_GPU_EXCEPTION_ON_DEVICE = 0xC01E0200,
         STATUS_WMI_GUID_NOT_FOUND = 0xC0000295,
         STATUS_NO_MORE_FILES = 0x80000006,
@@ -2648,6 +2650,13 @@ namespace Brovan.Core.Emulation.OS.Windows
         // Holds an object reference, so it changes only through ReferencedNtObject.Hold.
         internal Win32k.DxgkCompositionSurface SwapChainSurface;
         internal bool SwapChainReplaceable;
+
+        // Held on a top-level window, so it changes only through ReferencedNtObject.Hold.
+        internal Win32k.DxgkRedirectionSurface RedirectionSurface;
+
+        internal WinEvent BltEvent;
+        internal ulong BltEventId;
+
         public bool Minimized;
         public bool Maximized;
 

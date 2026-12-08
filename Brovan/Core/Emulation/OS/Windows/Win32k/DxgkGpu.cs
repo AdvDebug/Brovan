@@ -96,6 +96,73 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         internal void Drop() => Buffer.ReleasePresentLimit(PresentLimitReleases);
     }
 
+    // NT: a redirected BLT copies into the surface once the work before it on its context is done, then reaches DWM.
+    internal sealed class DxgkBltPresentPacket : DxgkPacket
+    {
+        // Held by the packet. Surface is null when the destination is not the window's surface, so nothing is drawn.
+        internal DxgkStorage Source;
+        internal DxgkStorage Destination;
+        internal DxgkRedirectionSurface Surface;
+
+        internal DxgkDirtyRect SourceRect;
+        internal DxgkDirtyRect[] SubRects = [];
+        internal ulong Window;
+
+        // The presenting window's client area inside its top level's window rect.
+        internal int ClientLeft;
+        internal int ClientTop;
+        internal int ClientWidth;
+        internal int ClientHeight;
+
+        internal WinEvent Event;
+        private bool Copied;
+
+        internal void Hold()
+        {
+            Source.AddReference();
+            Destination.AddReference();
+            Surface?.Reference();
+        }
+
+        internal void Release(BinaryEmulator Instance)
+        {
+            DxgkProcess Process = Instance.WinHelper.DxgkProcess;
+            DropSubRects(Process);
+            Source.Release(Instance, Process);
+            Destination.Release(Instance, Process);
+            Surface?.Unreference(Instance);
+        }
+
+        private void DropSubRects(DxgkProcess Process)
+        {
+            Process.ReleaseSubRectBytes((ulong)SubRects.Length * DxgkDirtyRect.Size);
+            SubRects = [];
+        }
+
+        internal override bool TryRun(BinaryEmulator Instance)
+        {
+            if (!Copied)
+            {
+                Copied = true;
+                DxgkStorage.WarpBlt(Source, Destination, SourceRect, SubRects, (long)ClientLeft - SourceRect.Left, (long)ClientTop - SourceRect.Top,
+                    new DxgkDirtyRect(ClientLeft, ClientTop, ClientLeft + ClientWidth, ClientTop + ClientHeight));
+                DropSubRects(Instance.WinHelper.DxgkProcess);
+            }
+
+            if (Surface == null)
+                Event?.SetState(true);
+            else if (!Surface.TryPresent(Instance, this))
+                return false;
+
+            Release(Instance);
+            return true;
+        }
+
+        internal override void Retire(BinaryEmulator Instance) => Release(Instance);
+
+        internal override void Discard(BinaryEmulator Instance) => Release(Instance);
+    }
+
     internal sealed class DxgkTokenPacket : DxgkPacket
     {
         internal DxgkCompositionToken Token;

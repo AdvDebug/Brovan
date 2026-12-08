@@ -18,6 +18,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         internal const int OffsetSampleDesc = 44;
         internal const int OffsetFlags = 88;
         internal const uint KindBuffer = 1;
+        internal const uint KindTexture2D = 3;
         internal const uint FlagsSingleRow = 0x410000;
         internal const uint FlagsPresentEvents = 0x11;
 

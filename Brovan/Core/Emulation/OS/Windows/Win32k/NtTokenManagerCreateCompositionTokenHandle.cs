@@ -97,8 +97,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 }
 
                 ReadOnlySpan<byte> Rect = Entry.Slice(OffsetRect);
-                Update.Rects.Add(new DxgkDirtyRect(BinaryPrimitives.ReadInt32LittleEndian(Rect), BinaryPrimitives.ReadInt32LittleEndian(Rect.Slice(4)),
-                    BinaryPrimitives.ReadInt32LittleEndian(Rect.Slice(8)), BinaryPrimitives.ReadInt32LittleEndian(Rect.Slice(12))));
+                Update.Rects.Add(DxgkDirtyRect.Read(Rect));
             }
 
             return Token.Updates.Count == Distinct ? NTSTATUS.STATUS_SUCCESS : NTSTATUS.STATUS_INVALID_PARAMETER;

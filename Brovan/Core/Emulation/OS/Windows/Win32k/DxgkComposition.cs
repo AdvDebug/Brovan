@@ -53,7 +53,14 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         }
     }
 
-    internal readonly record struct DxgkDirtyRect(int Left, int Top, int Right, int Bottom);
+    internal readonly record struct DxgkDirtyRect(int Left, int Top, int Right, int Bottom)
+    {
+        internal const int Size = 16;
+
+        internal static DxgkDirtyRect Read(ReadOnlySpan<byte> Rect)
+            => new(BinaryPrimitives.ReadInt32LittleEndian(Rect), BinaryPrimitives.ReadInt32LittleEndian(Rect.Slice(4)),
+                BinaryPrimitives.ReadInt32LittleEndian(Rect.Slice(8)), BinaryPrimitives.ReadInt32LittleEndian(Rect.Slice(12)));
+    }
 
     internal sealed class DxgkCompositionUpdate
     {
@@ -135,7 +142,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
     }
 
     // A swapchain bound to a surface, CFlipExBuffer in dxgkrnl.
-    internal sealed class DxgkCompositionBuffer
+    internal sealed class DxgkCompositionBuffer : IDxgkPendingPresents
     {
         // CSM_BUFFER_STATISTICS as dxgi reads it into DXGI_FRAME_STATISTICS.
         private const int OffsetPresentCount = 24;
@@ -163,12 +170,14 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         internal readonly byte[] Statistics = new byte[DxgkCompositionSurface.StatisticsSize];
         internal bool HasStatistics;
 
+        public bool HasPending => Pending.Count != 0;
+
         // Only the newest consumed present was drawn, because each frame replaces the undrawn one in its slot.
-        internal void RetireConsumed(BinaryEmulator Instance)
+        public void RetireConsumed(BinaryEmulator Instance)
         {
             DxgkPresentPacket Newest = null;
             int Released = 0;
-            while (Pending.TryPeek(out DxgkPresentPacket Present) && Present.Slot != null && Present.Serial <= Present.Slot.Consumed)
+            while (Pending.TryPeek(out DxgkPresentPacket Present) && Present.Slot != null && Present.Slot.HasConsumed(Present.Serial))
             {
                 Pending.Dequeue();
                 Released += Present.PresentLimitReleases;
@@ -215,7 +224,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
             FlipExFence?.Signal(Instance, ShownFenceValue);
             ReleasePresentLimit(Dropped);
-            Process.RemovePendingBuffer(this);
+            Process.RemovePendingPresents(this);
             foreach (DxgkStorage[] Realization in Realizations)
                 DxgkStorage.Release(Instance, Process, Realization);
         }
@@ -232,6 +241,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
     internal static class DxgkComposition
     {
         internal const uint TokenModelRedirectedFlip = 2;
+        internal const uint TokenModelRedirectedBlt = 3;
         internal const uint ScalingNone = 1;
         internal const uint TokenModelComposition = 7;
         internal const int OffsetTokenBindingId = 8;
@@ -260,13 +270,12 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
             // A present that is not drawn shows after the presents before it, which keeps the statistics in order.
             bool Undrawn = !Instance.WinHelper.Composition.Compositor.TryTakeBase(Instance, Present) &&
-                           !TryHandToWindow(Instance, Buffer.Realizations[Present.Index], Present);
-            if (Undrawn)
-                MarkUndrawn(Present);
+                           !TryHandToWindow(Instance, Buffer.Window, Buffer.Realizations[Present.Index], Buffer.Scaling, 0, 0, out Present.Slot,
+                               out Present.Serial);
 
             Buffer.Pending.Enqueue(Present);
             Buffer.NewestPresent = Present;
-            Instance.WinHelper.DxgkProcess.AddPendingBuffer(Buffer);
+            Instance.WinHelper.DxgkProcess.AddPendingPresents(Buffer);
             if (Undrawn)
                 Buffer.RetireConsumed(Instance);
 
@@ -275,7 +284,9 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
         internal static void HandBack(BinaryEmulator Instance, DxgkPresentPacket Present)
         {
-            if (Present.Buffer.Ended || !TryHandToWindow(Instance, Present.Buffer.Realizations[Present.Index], Present))
+            DxgkCompositionBuffer Buffer = Present.Buffer;
+            if (Buffer.Ended || !TryHandToWindow(Instance, Buffer.Window, Buffer.Realizations[Present.Index], Buffer.Scaling, 0, 0, out Present.Slot,
+                    out Present.Serial))
                 MarkUndrawn(Present);
         }
 
@@ -288,17 +299,23 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
         private static readonly GuiThreadManager.FrameSlot UndrawnSlot = new();
 
-        private static bool TryHandToWindow(BinaryEmulator Instance, DxgkStorage[] Realization, DxgkPresentPacket Present)
+        // The source origin is the client's origin in the storage. A frame not handed over gets a slot that counts as drawn.
+        internal static bool TryHandToWindow(BinaryEmulator Instance, ulong Window, DxgkStorage[] Realization, uint Scaling, int SourceLeft, int SourceTop,
+            out GuiThreadManager.FrameSlot Slot, out long Serial)
         {
-            ulong Window = Present.Buffer.Window;
-            return Realization.Length == 1 && Instance.WinHelper.GuiManager is GuiThreadManager Gui
-                && TryCreateFrame(Instance, Window, Realization[0], Present.Buffer.Scaling, out GdiPrimitive Frame)
-                && Gui.TrySubmitFrame(Window, Frame, out Present.Slot, out Present.Serial);
+            if (Realization.Length == 1 && Instance.WinHelper.GuiManager is GuiThreadManager Gui
+                && TryCreateFrame(Instance, Window, Realization[0], Scaling, SourceLeft, SourceTop, out GdiPrimitive Frame)
+                && Gui.TrySubmitFrame(Window, Frame, out Slot, out Serial))
+                return true;
+
+            Slot = UndrawnSlot;
+            Serial = 0;
+            return false;
         }
 
         internal static bool IsReadable(DxgkStorage Block) => IsPresentableFormat(Block.Format) && HasRows(Block);
 
-        private static bool HasRows(DxgkStorage Block)
+        internal static bool HasRows(DxgkStorage Block)
         {
             int Width = (int)Block.Width;
             int Height = (int)Block.Height;
@@ -314,17 +331,17 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         {
             DxgkDirtyRect Clamped = ClampRect(Block, Rect);
             if (Clamped.Left < Clamped.Right && Clamped.Top < Clamped.Bottom)
-                CopyRows(Block, Target, (int)Block.Width, Clamped, Opaque: Block.Format is FormatB8G8R8X8 or FormatB8G8R8X8Srgb);
+                CopyRows(Block, Target, (int)Block.Width, Clamped, 0, 0, Opaque: Block.Format is FormatB8G8R8X8 or FormatB8G8R8X8Srgb);
         }
 
-        private static unsafe void CopyRows(DxgkStorage Block, uint[] Target, int TargetWidth, in DxgkDirtyRect Rect, bool Opaque)
+        private static unsafe void CopyRows(DxgkStorage Block, uint[] Target, int TargetWidth, in DxgkDirtyRect Rect, int SourceLeft, int SourceTop, bool Opaque)
         {
             int Columns = Rect.Right - Rect.Left;
             bool SwapRedBlue = Block.Format is FormatR8G8B8A8 or FormatR8G8B8A8Srgb;
             byte* Source = (byte*)Block.Memory;
             for (int Row = Rect.Top; Row < Rect.Bottom; Row++)
             {
-                ReadOnlySpan<uint> Line = new(Source + (long)Row * Block.Pitch + Rect.Left * 4L, Columns);
+                ReadOnlySpan<uint> Line = new(Source + (long)(Row + SourceTop) * Block.Pitch + (Rect.Left + SourceLeft) * 4L, Columns);
                 Span<uint> Into = Target.AsSpan(Row * TargetWidth + Rect.Left, Columns);
                 if (SwapRedBlue)
                     CopySwappingRedBlue(Line, Into);
@@ -350,7 +367,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 Pixels[Index] |= 0xFF000000u;
         }
 
-        private static bool TryCreateFrame(BinaryEmulator Instance, ulong Hwnd, DxgkStorage Block, uint Scaling, out GdiPrimitive Frame)
+        private static bool TryCreateFrame(BinaryEmulator Instance, ulong Hwnd, DxgkStorage Block, uint Scaling, int SourceLeft, int SourceTop, out GdiPrimitive Frame)
         {
             Frame = default;
             WinWindow Window = Instance.WinHelper.GetWindow(Hwnd);
@@ -364,14 +381,17 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             {
                 uint[] Client = Win32kHelper.RentGuiPixels(ClientWidth * ClientHeight, out bool ClientPooled);
                 Client.AsSpan(0, ClientWidth * ClientHeight).Clear();
-                CopyRows(Block, Client, ClientWidth, new DxgkDirtyRect(0, 0, Math.Min(Width, ClientWidth), Math.Min(Height, ClientHeight)), Opaque: false);
+                SourceLeft = Math.Clamp(SourceLeft, 0, Width);
+                SourceTop = Math.Clamp(SourceTop, 0, Height);
+                CopyRows(Block, Client, ClientWidth, new DxgkDirtyRect(0, 0, Math.Min(Width - SourceLeft, ClientWidth), Math.Min(Height - SourceTop, ClientHeight)),
+                    SourceLeft, SourceTop, Opaque: false);
                 Frame = Instance.WinHelper.CreateGdiBlit(Hwnd, Hdc: 0, Left: 0, Top: 0, ClientWidth, ClientHeight, Client, ClientPooled, ClientWidth,
                     ClientHeight, Win32kHelper.SrcCopyRop);
                 return true;
             }
 
             uint[] Pixels = Win32kHelper.RentGuiPixels(Width * Height, out bool Pooled);
-            CopyRows(Block, Pixels, Width, new DxgkDirtyRect(0, 0, Width, Height), Opaque: false);
+            CopyRows(Block, Pixels, Width, new DxgkDirtyRect(0, 0, Width, Height), 0, 0, Opaque: false);
             Frame = Instance.WinHelper.CreateGdiBlit(Hwnd, Hdc: 0, Left: 0, Top: 0, ClientWidth, ClientHeight, Pixels, Pooled, Width, Height,
                 Win32kHelper.SrcCopyRop);
             return true;
