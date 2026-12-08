@@ -8040,29 +8040,111 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
         // The syscall in progress does not answer. The procedure's result becomes its return value.
         internal static bool InvokeWindowProc(BinaryEmulator Instance, ulong Hwnd, ulong WndProc, uint Message, ulong WParam, ulong LParam,
-            WinCallbackContinuation Continuation = null, ulong SyscallRetryRip = 0, ulong PaintRetryHwnd = 0, ulong? DeferredSyscallResult = null,
+            WinCallbackContinuation Continuation = null, ulong SyscallRetryRip = 0, ulong? DeferredSyscallResult = null,
             WinSentMessageReply ReceivedSend = null)
         {
             if (!TryBeginWindowProcCallback(Instance, WndProc, out ulong Callback, out ulong ArgumentBuffer))
                 return false;
 
             WriteWindowProcCallbackArguments(Instance, ArgumentBuffer, Hwnd, WndProc, Message, WParam, LParam);
-            return Instance.WinHelper.EnterUserCallback(Callback, WindowProcCallbackIndex, ArgumentBuffer, Continuation, SyscallRetryRip, PaintRetryHwnd,
+            return Instance.WinHelper.EnterUserCallback(Callback, WindowProcCallbackIndex, ArgumentBuffer, Continuation, SyscallRetryRip,
                 DeferredSyscallResult, ReceivedSend);
         }
 
-        // True once, for the syscall that the returning WM_PAINT callback is re-running.
-        internal static bool TakePaintRetry(BinaryEmulator Instance, ulong Hwnd)
+        // NT: xxxUpdateWindow2. A window paints before its children, top of the z-order first. A null window is the desktop.
+        // Windows of other threads paint from their own queue. True while a window procedure runs.
+        internal static bool UpdateWindow(BinaryEmulator Instance, WinWindow Window, bool Children, ulong Result, out ulong Value)
         {
-            if (Hwnd == 0)
+            Value = Result;
+            List<ulong> TopLevel = Instance.WinHelper.TopLevelWindows;
+            if (Window != null)
+            {
+                if (!HasOwnDirtyWindow(Instance, Window, Children, 0))
+                    return false;
+            }
+            else
+            {
+                bool Any = false;
+                for (int i = 0; Children && !Any && i < TopLevel.Count; i++)
+                {
+                    WinWindow Top = Instance.WinHelper.GetWindow(TopLevel[i]);
+                    Any = Top != null && HasOwnDirtyWindow(Instance, Top, true, 0);
+                }
+
+                if (!Any)
+                    return false;
+            }
+
+            WinUpdateWindow Update = new WinUpdateWindow { Result = Result };
+            if (Window != null)
+            {
+                CollectUpdateOrder(Instance, Window, Children, Update.Windows, 0);
+            }
+            else
+            {
+                for (int i = TopLevel.Count - 1; i >= 0; i--)
+                {
+                    WinWindow Top = Instance.WinHelper.GetWindow(TopLevel[i]);
+                    if (Top != null)
+                        CollectUpdateOrder(Instance, Top, true, Update.Windows, 0);
+                }
+            }
+
+            return ContinueUpdateWindow(Instance, Update, out Value);
+        }
+
+        private static bool HasOwnDirtyWindow(BinaryEmulator Instance, WinWindow Window, bool Children, int Depth)
+        {
+            if (Window.Dirty && !Window.Destroyed && IsOwnedByCurrentThread(Instance, Window))
+                return true;
+
+            if (!Children || Depth >= MaxWindowTreeDepth)
                 return false;
 
-            WindowsThreadState State = WinEmulatedThread.TryGetState(Instance.CurrentThread);
-            if (State == null || State.PendingPaintRetryHwnd != Hwnd)
-                return false;
+            foreach (ulong ChildHwnd in Window.Children)
+            {
+                WinWindow Child = Instance.WinHelper.GetWindow(ChildHwnd);
+                if (Child != null && HasOwnDirtyWindow(Instance, Child, true, Depth + 1))
+                    return true;
+            }
 
-            State.PendingPaintRetryHwnd = 0;
-            return true;
+            return false;
+        }
+
+        private static void CollectUpdateOrder(BinaryEmulator Instance, WinWindow Window, bool Children, List<ulong> Order, int Depth)
+        {
+            Order.Add(Window.Hwnd);
+            if (!Children || Depth >= MaxWindowTreeDepth)
+                return;
+
+            foreach (ulong ChildHwnd in Window.Children)
+            {
+                WinWindow Child = Instance.WinHelper.GetWindow(ChildHwnd);
+                if (Child != null)
+                    CollectUpdateOrder(Instance, Child, true, Order, Depth + 1);
+            }
+        }
+
+        internal static bool ContinueUpdateWindow(BinaryEmulator Instance, WinUpdateWindow Update, out ulong Value)
+        {
+            Value = Update.Result;
+            while (Update.Next < Update.Windows.Count)
+            {
+                WinWindow Window = Instance.WinHelper.GetWindow(Update.Windows[Update.Next++]);
+                if (Window == null || Window.Destroyed || !Window.Dirty || !IsOwnedByCurrentThread(Instance, Window)
+                    || !IsWindowShown(Instance, Window) || FindCompositedAncestor(Instance, Window) != null)
+                {
+                    continue;
+                }
+
+                Window.Dirty = false;
+                if (InvokeWindowProc(Instance, Window.Hwnd, Window.WndProc, WM_PAINT, 0, 0, Update))
+                    return true;
+
+                Window.Dirty = true;
+            }
+
+            return false;
         }
 
         internal static bool SendWindowCreateMessage(BinaryEmulator Instance, WinWindow Window, uint Message, WinWindowCreation Creation)

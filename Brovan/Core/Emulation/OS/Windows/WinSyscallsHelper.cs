@@ -5138,7 +5138,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         /// <param name="ArgumentBuffer">Must lie in a frame that <see cref="TryMapUserCallbackFrame"/> accepted.</param>
         internal bool EnterUserCallback(ulong Callback, uint CallbackIndex, ulong ArgumentBuffer, WinCallbackContinuation Continuation = null,
-            ulong SyscallRetryRip = 0, ulong PaintRetryHwnd = 0, ulong? DeferredSyscallResult = null, WinSentMessageReply ReceivedSend = null)
+            ulong SyscallRetryRip = 0, ulong? DeferredSyscallResult = null, WinSentMessageReply ReceivedSend = null)
         {
             EmulatedThread Thread = Emulator.CurrentThread;
             if (Thread == null || Callback == 0)
@@ -5157,7 +5157,6 @@ namespace Brovan.Core.Emulation.OS.Windows
             }
 
             WinUserCallbackFrame Frame = SaveUserCallbackFrame(Thread, CurrentSp, SyscallRetryRip);
-            Frame.PaintRetryHwnd = PaintRetryHwnd;
             Frame.Continuation = Continuation;
             Frame.DeferredSyscallResult = DeferredSyscallResult;
             Frame.ReceivedSend = ReceivedSend;
@@ -5593,7 +5592,6 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             if (Frame.SyscallRetryRip != 0)
             {
-                WinEmulatedThread.GetState(Thread).PendingPaintRetryHwnd = Frame.PaintRetryHwnd;
                 if (PointerSize == 8)
                 {
                     Emulator.WriteRegister(Registers.UC_X86_REG_RSP, Frame.SavedRsp);

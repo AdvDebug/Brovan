@@ -300,10 +300,6 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         public Stack<WinUserCallbackFrame> UserCallbackFrames { get; set; } = new();
 
-        // Set by a returning WM_PAINT callback, so the re-run of its syscall knows itself apart from a
-        // fresh call made inside the procedure.
-        public ulong PendingPaintRetryHwnd { get; set; }
-
         // Increment over the process class. 16 or -16 pins it to the class edge.
         public int PriorityIncrement { get; set; }
         public int PrioritySaturation { get; set; }
@@ -337,7 +333,6 @@ namespace Brovan.Core.Emulation.OS.Windows
         public ulong SavedRsp;
         public ulong SavedReturnAddress;
         public ulong SyscallRetryRip;
-        public ulong PaintRetryHwnd;
 
         public ulong SavedSyscallNumber;
         public ulong SavedArg0;
@@ -492,6 +487,18 @@ namespace Brovan.Core.Emulation.OS.Windows
         internal override bool Resume(BinaryEmulator Emulator, ref ulong Value)
         {
             return Emulator.WinHelper.ContinueWindowCreation(this, Value, out Value);
+        }
+    }
+
+    public sealed class WinUpdateWindow : WinCallbackContinuation
+    {
+        public readonly List<ulong> Windows = new();
+        public int Next;
+        public ulong Result;
+
+        internal override bool Resume(BinaryEmulator Emulator, ref ulong Value)
+        {
+            return Win32k.Win32kHelper.ContinueUpdateWindow(Emulator, this, out Value);
         }
     }
 
