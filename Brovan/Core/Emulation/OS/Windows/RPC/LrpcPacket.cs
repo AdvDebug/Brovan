@@ -181,6 +181,7 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC
         public const uint RpcSServerUnavailable = 1722;
         public const uint RpcSCallFailedDne = 1727;
         public const uint RpcSProtocolError = 1728;
+        public const uint RpcSInvalidBound = 1734;
         public const uint RpcSUnsupportedTransferSyntax = 1730;
         public const uint RpcSProcnumOutOfRange = 1745;
         public const uint RpcSCannotSupport = 1764;

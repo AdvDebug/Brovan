@@ -188,7 +188,7 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
         private const int AudioClientNotInitialized = unchecked((int)0x88890001);
         private const int AudioClientAlreadyInitialized = unchecked((int)0x88890002);
         private const int AudioClientUnsupportedFormat = unchecked((int)0x88890008);
-        private const uint RpcXInvalidBound = 1734;
+        private const uint RpcXInvalidBound = LrpcPacket.RpcSInvalidBound;
         private const uint MaxVolumeQueryChannels = 32;
         private const ushort AudioSessionStateInactive = 0;
         private const ushort AudioSessionStateActive = 1;

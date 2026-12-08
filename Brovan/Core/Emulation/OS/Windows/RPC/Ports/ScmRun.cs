@@ -164,6 +164,7 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
         internal const uint ErrorInvalidParameter = 87;
         private const uint ServiceSidTypeNone = 0;
         private const uint ServiceSidTypeUnrestricted = 1;
+        private const uint ServiceSidTypeRestricted = 3;
         internal const uint ErrorMarkedForDelete = 1072;
         internal const uint ErrorSequenceMismatch = 776;
 
@@ -436,7 +437,7 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
             Run.Results[Slot] = new ServiceResult { Kind = ServiceResultKind.Start, Owner = GuestSession.OwnHolder, Key = Attempt };
 
             ServiceAttempt Service = new ServiceAttempt(Record, Waiter.Lifetime, Attempt, Name, Waiter.Arguments, Environment);
-            Admitted = new Launch(Service, ImagePath, Expanded, Run.Deadline, Privileges, ReadDword(Database, Name, "ServiceSidType") == ServiceSidTypeUnrestricted);
+            Admitted = new Launch(Service, ImagePath, Expanded, Run.Deadline, Privileges, SidTypeOf(ReadDword(Database, Name, "ServiceSidType")) == ServiceSidTypeUnrestricted);
             return ErrorSuccess;
         }
 
@@ -475,6 +476,9 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
             return ErrorSuccess;
         }
 
+        // NT: services.exe keeps 0 for a stored value outside the defined ones (ScReadServiceSidType).
+        internal static uint SidTypeOf(uint Stored) => Stored is ServiceSidTypeUnrestricted or ServiceSidTypeRestricted ? Stored : ServiceSidTypeNone;
+
         private static WinToken ServiceToken(Launch Admitted) => new WinToken
         {
             Type = TokenType.Primary,
@@ -500,8 +504,7 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
                 return ErrorLogonFailed;
             }
 
-            uint SidType = ReadDword(Database, Name, "ServiceSidType");
-            if (SidType != ServiceSidTypeNone && SidType != ServiceSidTypeUnrestricted)
+            if (SidTypeOf(ReadDword(Database, Name, "ServiceSidType")) == ServiceSidTypeRestricted)
             {
                 Utils.LogError($"[-] SCM: {Name} asks for a restricted service SID, which is not given.");
                 return ErrorLogonFailed;

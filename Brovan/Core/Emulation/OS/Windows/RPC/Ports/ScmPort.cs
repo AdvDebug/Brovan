@@ -80,6 +80,8 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
         private const uint ProcOpenServiceW = 16;
         private const uint ProcQueryServiceConfigW = 17;
         private const uint ProcStartServiceW = 19;
+        private const uint ProcChangeServiceConfig2W = 37;
+        private const uint ProcQueryServiceConfig2W = 39;
         private const uint ProcQueryServiceStatusEx = 40;
         private const uint ProcOpenServiceStatusHandle = 54;
         private const uint ProcQueryServiceConfigInternal = 55;
@@ -129,6 +131,7 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
         private const uint ErrorInvalidName = 123;
         private const uint ErrorInvalidLevel = 124;
         private const uint ErrorCallNotImplemented = 120;
+        private const uint ErrorNoSuchPrivilege = 1313;
         private const uint ErrorPrivilegeNotHeld = 1314;
         private const uint ErrorInvalidSecurityDescriptor = 1338;
         private const uint ErrorInvalidServiceAccount = 1057;
@@ -163,6 +166,16 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
         private const uint GenericAll = 0x10000000;
 
         private const uint NoChange = 0xFFFFFFFF;
+
+        private const uint ConfigServiceSidInfo = 5;
+        private const uint ConfigRequiredPrivilegesInfo = 6;
+        private const uint ConfigRunLevelInfo = 10;
+        private const uint LastConfigLevel = 12;
+        private const int MaximumRequiredPrivilegesBytes = 4 * 1024;
+        private const uint ServiceTypeWin32 = 0x30;
+        private const uint ServiceTypeUserInstance = 0x80;
+        private const uint ServiceTypePackage = 0x400;
+
         private const uint StatusBytes = 28;
         private const uint StatusProcessBytes = 36;
 
@@ -294,6 +307,7 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
             Create,
             Delete,
             ChangeConfig,
+            ChangeConfig2,
             Release,
         }
 
@@ -323,6 +337,8 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
             internal uint Desired;
             internal ServiceConfig Config;
             internal byte[] DependencyBytes;
+            internal uint InfoLevel;
+            internal byte[] Info;
             internal Hive SystemHive;
             internal ScmServices Services;
             internal HostJobs Jobs;
@@ -438,6 +454,12 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
 
                 case ProcChangeServiceConfigW:
                     return ChangeServiceConfig(Client, Served, Message, Instance);
+
+                case ProcChangeServiceConfig2W:
+                    return ChangeServiceConfig2(Client, Served, Message, Instance);
+
+                case ProcQueryServiceConfig2W:
+                    return QueryServiceConfig2(Client, Message, Instance);
 
                 case ProcQueryServiceStatus:
                 case ProcQueryServiceStatusEx:
@@ -1338,6 +1360,64 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
             });
         }
 
+        // RChangeServiceConfig2W. SC_RPC_CONFIG_INFOW holds the level, then the union discriminant and a unique pointer to the arm.
+        private static byte[] ChangeServiceConfig2(ServedClient Client, PortReply Served, in LrpcMessage Message, BinaryEmulator Instance)
+        {
+            Ndr20Reader Reader = new Ndr20Reader(Message.StubData);
+            if (!Reader.TryReadContextHandle(out ReadOnlySpan<byte> Cookie) || !Reader.TryReadUInt32(out uint Level) || !Reader.TryReadUInt32(out uint Arm))
+                return LrpcPacket.BuildFault(Message, LrpcPacket.RpcXBadStubData);
+
+            if (Arm == 0 || Arm > LastConfigLevel)
+                return LrpcPacket.BuildFault(Message, RpcSInvalidTag);
+
+            if (Arm != Level || !Reader.TryReadUInt32(out uint Referent))
+                return LrpcPacket.BuildFault(Message, LrpcPacket.RpcXBadStubData);
+
+            if (Level != ConfigServiceSidInfo && Level != ConfigRequiredPrivilegesInfo)
+                return null;
+
+            byte[] Info = null;
+            if (Referent != 0 && Level == ConfigServiceSidInfo)
+            {
+                if (!Reader.TryReadBytes(sizeof(uint), out ReadOnlySpan<byte> SidType))
+                    return LrpcPacket.BuildFault(Message, LrpcPacket.RpcXBadStubData);
+                Info = SidType.ToArray();
+            }
+            else if (Referent != 0)
+            {
+                if (!Reader.TryReadUInt32(out uint Size) || !Reader.TryReadUInt32(out uint ListReferent))
+                    return LrpcPacket.BuildFault(Message, LrpcPacket.RpcXBadStubData);
+                if (Size > MaximumRequiredPrivilegesBytes)
+                    return LrpcPacket.BuildFault(Message, LrpcPacket.RpcSInvalidBound);
+
+                if (ListReferent != 0)
+                {
+                    if (!Reader.TryReadUInt32(out uint Count) || Count != Size || !Reader.TryReadBytes((int)Size, out ReadOnlySpan<byte> List))
+                        return LrpcPacket.BuildFault(Message, LrpcPacket.RpcXBadStubData);
+                    Info = List.ToArray();
+                }
+            }
+
+            if (!Client.Contexts.TryGet(Cookie, out LrpcContext Opened))
+                return LrpcPacket.BuildFault(Message, RpcXSsContextMismatch);
+
+            if (Opened is not ServiceContext Service)
+                return BuildStatusReply(Message, ErrorInvalidHandle);
+
+            if ((Service.Access & ServiceChangeConfig) == 0 || Service.HostServed)
+                return BuildStatusReply(Message, ErrorAccessDenied);
+
+            return Defer(Served, Message, Instance, new ScmWork
+            {
+                Kind = WorkKind.ChangeConfig2,
+                Client = Client,
+                Record = Service.Record,
+                Lifetime = Service.Lifetime,
+                InfoLevel = Level,
+                Info = Info,
+            });
+        }
+
         private static uint ReadStatus(BinaryEmulator Instance, ServiceContext Service, Span<byte> Status)
             => ReadStatus(Instance, Service.Name, Service.HostServed, Service.Record, Service.Lifetime, Status);
 
@@ -1524,6 +1604,69 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
             Writer.WriteUInt32(Error == ErrorSuccess || Error == ErrorInsufficientBuffer ? Needed : 0);
             Writer.WriteUInt32(Error);
             return LrpcPacket.BuildResponse(Message, Writer.Written);
+        }
+
+        // RQueryServiceConfig2W. The buffer holds the 32-bit layout with offsets, and sechost converts it.
+        private static byte[] QueryServiceConfig2(ServedClient Client, in LrpcMessage Message, BinaryEmulator Instance)
+        {
+            Ndr20Reader Reader = new Ndr20Reader(Message.StubData);
+            if (!Reader.TryReadContextHandle(out ReadOnlySpan<byte> Cookie) || !Reader.TryReadUInt32(out uint Level) || !Reader.TryReadUInt32(out uint BufferSize)
+                || BufferSize > MaximumStatusBuffer)
+                return LrpcPacket.BuildFault(Message, LrpcPacket.RpcXBadStubData);
+
+            if (Level != 0 && Level <= LastConfigLevel && Level != ConfigRunLevelInfo && Level != ConfigServiceSidInfo && Level != ConfigRequiredPrivilegesInfo)
+                return null;
+
+            if (!Client.Contexts.TryGet(Cookie, out LrpcContext Opened))
+                return LrpcPacket.BuildFault(Message, RpcXSsContextMismatch);
+
+            uint Error = Opened is not ServiceContext Service ? ErrorInvalidHandle : (Service.Access & ServiceQueryConfig) == 0 ? ErrorAccessDenied : ErrorSuccess;
+            uint Needed = 0;
+            Ndr20Writer Writer = new Ndr20Writer(16 + (int)BufferSize);
+            Writer.WriteUInt32(BufferSize);
+            Span<byte> Buffer = Writer.Take((int)BufferSize);
+            if (Error == ErrorSuccess)
+                Error = ReadConfig2(Instance, ServicesKey + ((ServiceContext)Opened).Name, Level, Buffer, out Needed);
+
+            Writer.AlignTo(4);
+            Writer.WriteUInt32(Needed);
+            Writer.WriteUInt32(Error);
+            return LrpcPacket.BuildResponse(Message, Writer.Written);
+        }
+
+        private static uint ReadConfig2(BinaryEmulator Instance, string Key, uint Level, Span<byte> Buffer, out uint Needed)
+        {
+            Needed = 0;
+            if (Level == ConfigServiceSidInfo)
+            {
+                Needed = sizeof(uint);
+                if (Buffer.Length < sizeof(uint))
+                    return ErrorInsufficientBuffer;
+
+                BinaryPrimitives.WriteUInt32LittleEndian(Buffer, ScmRun.SidTypeOf(ReadDword(Instance, Key, "ServiceSidType")));
+                return ErrorSuccess;
+            }
+
+            if (Level != ConfigRequiredPrivilegesInfo)
+                return ErrorInvalidLevel;
+
+            Needed = sizeof(uint);
+            byte[] List = null;
+            if (Instance.WinHelper.TryReadRegistryValue(Key, "RequiredPrivileges", out ValueNode Value))
+            {
+                List = Value.Data ?? Array.Empty<byte>();
+                uint Error = CheckPrivilegeList(List);
+                if (Error != ErrorSuccess)
+                    return Error;
+                Needed += (uint)List.Length;
+            }
+
+            if (Buffer.Length < Needed)
+                return ErrorInsufficientBuffer;
+
+            BinaryPrimitives.WriteUInt32LittleEndian(Buffer, List != null ? sizeof(uint) : 0u);
+            List?.CopyTo(Buffer.Slice(sizeof(uint)));
+            return ErrorSuccess;
         }
 
         private static void WriteReferent(ref Ndr20Writer Writer, bool Present)
@@ -1715,6 +1858,7 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
                     WorkKind.Create => RunCreate(Services, Work),
                     WorkKind.Delete => RunDelete(Services, Work),
                     WorkKind.ChangeConfig => RunChangeConfig(Services, Work),
+                    WorkKind.ChangeConfig2 => RunChangeConfig2(Services, Work),
                     _ => RunRelease(Services, Work),
                 };
             }
@@ -1933,6 +2077,53 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
             return Written ? ErrorSuccess : ErrorNotEnoughMemory;
         }
 
+        // The checks and their order follow RChangeServiceConfig2W and ScWritePrivileges.
+        private static uint RunChangeConfig2(ScmDatabase Services, ScmWork Work)
+        {
+            if (Services.LifetimeOf(Work.Record) != Work.Lifetime)
+                return ErrorInvalidHandle;
+
+            if ((Services.FlagsOf(Work.Record) & ScmDatabase.FlagDeletePending) != 0)
+                return ErrorServiceMarkedForDelete;
+
+            string Name = Services.NameOf(Work.Record);
+            uint Type = Services.TryGetValue(Name, "Type", out ValueNode TypeValue) && TypeValue.Data is { Length: >= 4 } ? BinaryPrimitives.ReadUInt32LittleEndian(TypeValue.Data) : 0;
+            if ((Type & (ServiceTypeUserInstance | ServiceTypePackage)) != 0)
+                return ErrorInvalidParameter;
+
+            byte[] Info = Work.Info;
+            if (Info == null)
+                return ErrorSuccess;
+
+            string Key = ScmDatabase.KeyPath(Name);
+            if (Work.InfoLevel == ConfigServiceSidInfo)
+            {
+                uint SidType = BinaryPrimitives.ReadUInt32LittleEndian(Info);
+                if ((SidType & ~3u) != 0 || SidType == 2 || (Type & ServiceTypeWin32) == 0)
+                    return ErrorInvalidParameter;
+
+                return Services.Update(Writer => Writer.TrySetValue(Key, "ServiceSidType", WinSysHelper.RegDword, Info), Work.Changes) ? ErrorSuccess : ErrorNotEnoughMemory;
+            }
+
+            if (Info.Length < sizeof(char))
+                return ErrorInvalidParameter;
+
+            if (BinaryPrimitives.ReadUInt16LittleEndian(Info) == 0)
+            {
+                bool Removed = Services.Update(Writer => !Writer.TryGetValue(Key, "RequiredPrivileges", out _) || Writer.TryDeleteValue(Key, "RequiredPrivileges"), Work.Changes);
+                return Removed ? ErrorSuccess : ErrorNotEnoughMemory;
+            }
+
+            uint Error = CheckPrivilegeList(Info);
+            if (Error != ErrorSuccess)
+                return Error;
+
+            if ((Type & ServiceTypeWin32) == 0)
+                return ErrorInvalidParameter;
+
+            return Services.Update(Writer => Writer.TrySetValue(Key, "RequiredPrivileges", WinSysHelper.RegMultiSz, Info), Work.Changes) ? ErrorSuccess : ErrorNotEnoughMemory;
+        }
+
         private static uint RunRelease(ScmDatabase Services, ScmWork Work)
         {
             if (Work.Record < 0 || Services.LifetimeOf(Work.Record) != Work.Lifetime)
@@ -2029,6 +2220,10 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
 
                 case WorkKind.ChangeConfig:
                     Work.Answer.Send(Instance, BuildTagReply(Message, Work.Config.TagRequested, Work.Tag, Work.Error));
+                    break;
+
+                case WorkKind.ChangeConfig2:
+                    Work.Answer.Send(Instance, BuildStatusReply(Message, Work.Error));
                     break;
 
                 // NT closes the handle whatever happens to the service. A reference the release could not drop
@@ -2194,6 +2389,27 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
         {
             string Text = Encoding.Unicode.GetString(Data, 0, Data.Length & ~1);
             return Text.Split('\0', StringSplitOptions.RemoveEmptyEntries);
+        }
+
+        // ScValidateMultiSZ, then every name before the first empty one is a privilege services.exe knows.
+        private static uint CheckPrivilegeList(ReadOnlySpan<byte> List)
+        {
+            if ((List.Length & 1) != 0 || List.Length < 2 * sizeof(char))
+                return ErrorInvalidParameter;
+
+            ReadOnlySpan<char> Text = MemoryMarshal.Cast<byte, char>(List);
+            if (Text[^1] != '\0' || Text[^2] != '\0')
+                return ErrorInvalidParameter;
+
+            while (Text[0] != '\0')
+            {
+                int End = Text.IndexOf('\0');
+                if (PrivilegeMasks.LuidOf(Text.Slice(0, End)) == 0)
+                    return ErrorNoSuchPrivilege;
+                Text = Text.Slice(End + 1);
+            }
+
+            return ErrorSuccess;
         }
 
         private static byte[] MultiStringBytes(List<string> Entries)
