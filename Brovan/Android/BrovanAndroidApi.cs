@@ -535,12 +535,11 @@ namespace Brovan.Android
             WindowsSetupOptions options = new WindowsSetupOptions
             {
                 MediaDescriptor = mediaDescriptor,
-                LicenseAccepted = true,
                 ImageIndex = imageIndex < 1 ? 1 : imageIndex,
             };
 
             bool installed = WindowsSetup.Install(AppContext.BaseDirectory, options,
-                message => AndroidLog.Write(AndroidNative.LogInfo, message), null, ReportInstallProgress);
+                message => AndroidLog.Write(AndroidNative.LogInfo, message), ReportInstallProgress);
 
             return installed ? StatusOk : StatusFailed;
         }
@@ -557,8 +556,8 @@ namespace Brovan.Android
             if (acceptLicense == 0)
                 return StatusInvalidArgument;
 
-            bool installed = WindowsSetup.InstallRuntimes(AppContext.BaseDirectory, true,
-                message => AndroidLog.Write(AndroidNative.LogInfo, message), null, ReportInstallProgress);
+            bool installed = WindowsSetup.InstallRuntimes(AppContext.BaseDirectory,
+                message => AndroidLog.Write(AndroidNative.LogInfo, message), ReportInstallProgress);
 
             return installed ? StatusOk : StatusFailed;
         }

@@ -20,7 +20,7 @@ namespace BrovanGUI.ViewModels
             BrowseBrovanCommand = new AsyncCommand(BrowseBrovan, Owner.ReportError);
             RefreshCommand = new RelayCommand(Reprobe);
             InstallFromIsoCommand = new AsyncCommand(InstallSystemFilesAsync, Owner.ReportError, () => CanInstallWindows);
-            InstallRuntimesCommand = new AsyncCommand(() => Run("Installing the Visual C++ runtimes", "--install-runtimes", "--accept-windows-license"), Owner.ReportError, () => CanInstallWindows);
+            InstallRuntimesCommand = new AsyncCommand(() => Run("Installing the Visual C++ runtimes", "--install-runtimes"), Owner.ReportError, () => CanInstallWindows);
             InstallDxvkCommand = new AsyncCommand(InstallDxvk, Owner.ReportError, () => CanRunTool);
             CopyRegistryCommand = new AsyncCommand(CopyRegistry, Owner.ReportError, () => CanRunTool && HostIsWindows);
             OpenFolderCommand = new RelayCommand(() =>
@@ -212,7 +212,7 @@ namespace BrovanGUI.ViewModels
             }
 
             return Picked != null
-                && await Run("Installing the Windows system files from " + Path.GetFileName(Picked), "--install-windows", "--accept-windows-license", "--windows-iso", Picked) == 0
+                && await Run("Installing the Windows system files from " + Path.GetFileName(Picked), "--install-windows", "--windows-iso", Picked) == 0
                 && State.SystemFiles;
         }
 

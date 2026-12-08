@@ -123,8 +123,6 @@ namespace Brovan
             Console.WriteLine("  --windows-iso <p> Use a local ISO/WIM/ESD or a direct URL instead of asking Microsoft for a link.");
             Console.WriteLine("  --windows-image <n>");
             Console.WriteLine("                    Edition index inside the installation image. Defaults to 1.");
-            Console.WriteLine("  --accept-windows-license");
-            Console.WriteLine("                    Skip the interactive prompt. Using the extracted files needs a Windows license.");
             Console.WriteLine("  --guest-cmdline <s>");
             Console.WriteLine("                    Command line for the emulated program, excluding argv[0], used instead of");
             Console.WriteLine("                    trailing arguments. Both options also accept \"base64:<value>\" so that");
@@ -272,8 +270,6 @@ namespace Brovan
                     DxvkRequested = true;
                     DxvkVersion = Arg.Substring("--install-dxvk=".Length);
                 }
-                else if (Arg == "--accept-windows-license")
-                    Options.LicenseAccepted = true;
                 else if (Arg == "--windows-iso" && i + 1 < args.Length)
                     Options.Media = args[++i];
                 else if (Arg.StartsWith("--windows-iso=", StringComparison.Ordinal))
@@ -290,22 +286,15 @@ namespace Brovan
             bool Installed = true;
 
             if (Requested)
-                Installed = WindowsSetup.Install(AppContext.BaseDirectory, Options, Message => PrintHighlight(Message), ConfirmWindowsLicense);
+                Installed = WindowsSetup.Install(AppContext.BaseDirectory, Options, Message => PrintHighlight(Message));
             else if (RuntimesOnly)
-                Installed = WindowsSetup.InstallRuntimes(AppContext.BaseDirectory, Options.LicenseAccepted, Message => PrintHighlight(Message), ConfirmWindowsLicense);
+                Installed = WindowsSetup.InstallRuntimes(AppContext.BaseDirectory, Message => PrintHighlight(Message));
 
             if (DxvkRequested && Installed)
                 Installed = DxvkImporter.Import(AppContext.BaseDirectory, DxvkVersion, Message => PrintHighlight(Message));
 
             Environment.Exit(Installed ? 0 : 1);
             return true;
-        }
-
-        private static bool ConfirmWindowsLicense()
-        {
-            Console.Write("Continue? [y/N] ");
-            string Answer = Console.ReadLine() ?? string.Empty;
-            return Answer.Trim().StartsWith("y", StringComparison.OrdinalIgnoreCase);
         }
 
         static void Main(string[] args)

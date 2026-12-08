@@ -11,7 +11,6 @@ namespace Brovan.Core.Helpers.WindowsImage
     {
         public string? Media;
         public int MediaDescriptor = -1;
-        public bool LicenseAccepted;
         public int ImageIndex = 1;
     }
 
@@ -26,21 +25,12 @@ namespace Brovan.Core.Helpers.WindowsImage
         private const string BrowserUserAgent =
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36";
 
-        public static bool InstallRuntimes(string BaseDirectory, bool LicenseAccepted, Action<string> Report, Func<bool>? Confirm, Action<long, long, long, long>? Progress = null)
+        public static bool InstallRuntimes(string BaseDirectory, Action<string> Report, Action<long, long, long, long>? Progress = null)
         {
             if (GuestsAreRunning(BaseDirectory, Report))
                 return false;
 
-            if (!LicenseAccepted)
-            {
-                Report(VisualCppRuntimeImporter.LicenseNotice);
-
-                if (Confirm == null || !Confirm())
-                {
-                    Report("[-] Aborted; nothing was downloaded.");
-                    return false;
-                }
-            }
+            Report(VisualCppRuntimeImporter.LicenseNotice);
 
             using HttpClient Client = CreateClient();
             return VisualCppRuntimeImporter.Import(BaseDirectory, Client, Report, Progress);
@@ -63,18 +53,9 @@ namespace Brovan.Core.Helpers.WindowsImage
             return Created;
         }
 
-        public static bool Install(string BaseDirectory, WindowsSetupOptions Options, Action<string> Report, Func<bool>? Confirm, Action<long, long, long, long>? Progress = null)
+        public static bool Install(string BaseDirectory, WindowsSetupOptions Options, Action<string> Report, Action<long, long, long, long>? Progress = null)
         {
-            if (!Options.LicenseAccepted)
-            {
-                Report(LicenseNotice);
-
-                if (Confirm == null || !Confirm())
-                {
-                    Report("[-] Aborted; nothing was installed.");
-                    return false;
-                }
-            }
+            Report(LicenseNotice);
 
             ImageDataSource? Media = null;
 
