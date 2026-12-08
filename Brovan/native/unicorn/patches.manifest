@@ -242,6 +242,10 @@ insert-after|qemu/target/i386/cpu.c|env->mxcsr = 0x1f80;|    brov_seed_inexact(&
 # --- MXCSR.FZ reaches the SSE status, not the x87 one -----------------------
 replace-all|qemu/target/i386/fpu_helper.c|set_flush_to_zero((mxcsr & SSE_FZ) ? 1 : 0, &env->fp_status);|set_flush_to_zero((mxcsr & SSE_FZ) ? 1 : 0, &env->sse_status);
 
+# --- PCMPxSTRx equal ordered counts a match cut off by the end of the register
+replace-all|qemu/target/i386/ops_sse.h|for (j = valids - validd; j >= 0; j--) {|for (j = valids == upper ? valids : valids - validd; j >= 0; j--) {
+replace-all|qemu/target/i386/ops_sse.h|v &= (pcmp_val(s, ctrl, i + j) == pcmp_val(d, ctrl, i));|if (i + j <= valids) v &= (pcmp_val(s, ctrl, i + j) == pcmp_val(d, ctrl, i));
+
 # --- a new region is inserted into the live flat view, not re-rendered ------
 insert-after|qemu/softmmu/memory.c|#include "uc_priv.h"|static bool brov_flatview_add(MemoryRegion *mr);
 insert-after|qemu/softmmu/memory.c|static bool brov_flatview_add(MemoryRegion *mr);|static void brov_dispatch_compact(FlatView *fv);
