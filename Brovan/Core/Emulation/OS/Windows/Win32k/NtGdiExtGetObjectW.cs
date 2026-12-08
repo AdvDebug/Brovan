@@ -101,12 +101,14 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         {
             BinaryPrimitives.WriteInt32LittleEndian(Buffer.Slice(0x04, 4), Bitmap.Width);
             BinaryPrimitives.WriteInt32LittleEndian(Buffer.Slice(0x08, 4), Bitmap.Height);
-            BinaryPrimitives.WriteInt32LittleEndian(Buffer.Slice(0x0C, 4), Bitmap.Stride);
+            // NT derives bmWidthBytes from the width. A surface over caller bits is a DIB, so it is DWORD aligned.
+            BinaryPrimitives.WriteInt32LittleEndian(Buffer.Slice(0x0C, 4),
+                Win32kHelper.GetBitmapStride(Bitmap.Width, Bitmap.Planes, Bitmap.BitsPerPixel, Bitmap.DibSection || Bitmap.CallerOwnsBits));
             BinaryPrimitives.WriteUInt16LittleEndian(Buffer.Slice(0x10, 2), Bitmap.Planes);
             BinaryPrimitives.WriteUInt16LittleEndian(Buffer.Slice(0x12, 2), Bitmap.BitsPerPixel);
 
-            // Only a DIB section hands its pixels to the caller; a device-dependent bitmap reports no bits.
-            if (Bitmap.DibSection)
+            // A device-dependent bitmap reports no bits.
+            if (Bitmap.DibSection || Bitmap.CallerOwnsBits)
             {
                 if (Wide)
                     BinaryPrimitives.WriteUInt64LittleEndian(Buffer.Slice(0x18, 8), Bitmap.BitsAddress);

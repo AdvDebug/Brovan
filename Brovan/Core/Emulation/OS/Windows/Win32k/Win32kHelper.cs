@@ -101,6 +101,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         public ulong ViewBase;
         public ulong SectionHandle;
         public uint SectionOffset;
+        public bool CallerOwnsBits;
     }
 
     internal readonly ref struct CallBuffer
@@ -1996,7 +1997,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             return true;
         }
 
-        // The bitmap owns its bits from here on, and RemoveBitmap releases them.
+        // The bitmap owns its bits from here on, and RemoveBitmap releases them, unless CallerOwnsBits.
         internal static ulong AddBitmap(BinaryEmulator Instance, in Win32kBitmap Bitmap, bool Stock = false)
         {
             ulong Handle = Instance.WinHelper.AllocateGdiHandle(BitmapHandleType, Stock);
@@ -3697,7 +3698,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
             if (Bitmap.ViewBase != 0)
                 Instance.WinHelper.UnmapViewOfSection(Bitmap.ViewBase);
-            else
+            else if (!Bitmap.CallerOwnsBits)
                 Instance.UnmapMemoryRegion(Bitmap.BitsAddress);
 
             return true;
