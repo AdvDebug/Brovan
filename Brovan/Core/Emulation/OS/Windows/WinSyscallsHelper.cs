@@ -3266,6 +3266,9 @@ namespace Brovan.Core.Emulation.OS.Windows
         public List<WinRegistryNotification> RegistryNotifications = new List<WinRegistryNotification>();
         internal readonly AfdDevice.HostConnects AfdConnects = new AfdDevice.HostConnects();
         internal readonly AfdDevice.PendingRequests AfdRequests = new AfdDevice.PendingRequests();
+
+        // Worker factories that got a packet while they have bindings, for the pass to serve.
+        internal readonly System.Collections.Concurrent.ConcurrentQueue<WinWorkerFactory> WorkerFactoryArrivals = new System.Collections.Concurrent.ConcurrentQueue<WinWorkerFactory>();
         internal readonly PipeRequestQueue PipeRequests = new PipeRequestQueue();
         private Mmcss MmcssState;
         internal Mmcss Mmcss => MmcssState ??= new Mmcss(this);

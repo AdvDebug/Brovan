@@ -485,18 +485,20 @@ namespace Brovan.Core.Emulation.Guests
             if (WinHelper.AfdRequests.HasWork)
                 WinHelper.AfdRequests.Service(Instance);
 
+            bool WorkersStarted = !WinHelper.WorkerFactoryArrivals.IsEmpty && WorkerFactoryHelper.ServiceArrivals(Instance, WinHelper.WorkerFactoryArrivals);
+
             // A thread that polls drains host input in its own syscall, where raw input and activation name that thread.
             if (OS.SharedHelpers.HostEventQueue.HasPending && Instance.HasActiveGetMessageWait())
                 Win32kHelper.DrainHostEvents(Instance);
 
             bool ConnectsFinished = WinHelper.AfdConnects.HasFinished;
-            return Instance.RefreshWindowsTimersAndWakeWaiters() || ConnectsFinished;
+            return Instance.RefreshWindowsTimersAndWakeWaiters() || ConnectsFinished || WorkersStarted;
         }
 
         public bool HostWorkDue(BinaryEmulator Instance)
             => WinHelper == null || SessionPump.IsDue || WinHelper.HostJobs.HasFinished || RemoteCalls.HasPending || AlpcMessaging.HasExpiredAnswers
                 || SharedObjectHome.ExpireDue || SharedObjectHome.SweepDue || SharedObjectClient.IsDue
-                || OS.Windows.RPC.Ports.ScmRun.IsDue(WinHelper) || WinHelper.PipeRequests.Count != 0
+                || OS.Windows.RPC.Ports.ScmRun.IsDue(WinHelper) || WinHelper.PipeRequests.Count != 0 || !WinHelper.WorkerFactoryArrivals.IsEmpty
                 || WinHelper.AfdRequests.IsDue(Instance.EmulatedTickCount64) || WinHelper.AfdConnects.HasFinished || WinHelper.DxgkProcess.NeedsService
                 || WinHelper.Composition.NeedsService || Instance.IsWindowsTimerDue
                 || OS.SharedHelpers.HostEventQueue.HasPending;

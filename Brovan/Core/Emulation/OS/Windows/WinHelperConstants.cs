@@ -2736,11 +2736,14 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         public int PendingCount => Queued.Count;
 
+        internal WinWorkerFactory Factory;
+
         public void Post(WinIoCompletionEntry Entry)
         {
             using RankedLock.Scope StateScope = EnterStateScope();
             Queued.Enqueue(Entry);
             Signal();
+            Factory?.NoteArrival();
         }
 
         public WinIoCompletionEntry Take()
@@ -2833,6 +2836,19 @@ namespace Brovan.Core.Emulation.OS.Windows
         private bool ShutdownState;
         private uint PendingReleases;
 
+        // Owned by the process's WinSyscallsHelper. A post can come from a host thread, so it only queues the factory.
+        internal System.Collections.Concurrent.ConcurrentQueue<WinWorkerFactory> Arrivals;
+        private int ArrivalQueued;
+
+        // NT: a factory with bindings starts a worker for a packet that no worker waits for (ExpWorkerFactoryCheckCreate).
+        internal void NoteArrival()
+        {
+            if (System.Threading.Volatile.Read(ref BindingCount) != 0 && Arrivals != null && System.Threading.Interlocked.Exchange(ref ArrivalQueued, 1) == 0)
+                Arrivals.Enqueue(this);
+        }
+
+        internal bool TakeArrival() => System.Threading.Interlocked.Exchange(ref ArrivalQueued, 0) != 0;
+
         // A shut-down factory satisfies every wait on it immediately.
         public bool Shutdown
         {
@@ -2891,6 +2907,8 @@ namespace Brovan.Core.Emulation.OS.Windows
             Factory.PendingReleaseCount = 0;
             Factory.ReleasePending = false;
             Factory.WorkerThreads.Clear();
+            if (Factory.Completion.Factory == Factory)
+                Factory.Completion.Factory = null;
         }
 
         internal static uint GetThreadLimit(WinWorkerFactory Factory)
@@ -2997,6 +3015,22 @@ namespace Brovan.Core.Emulation.OS.Windows
             }
 
             EnqueueReleaseCompletion(Factory);
+        }
+
+        // Under KernelLock, from the pass.
+        internal static bool ServiceArrivals(BinaryEmulator Instance, System.Collections.Concurrent.ConcurrentQueue<WinWorkerFactory> Arrivals)
+        {
+            bool Served = false;
+            while (Arrivals.TryDequeue(out WinWorkerFactory Factory))
+            {
+                if (!Factory.TakeArrival())
+                    continue;
+
+                EnsureWorkerThreads(Instance, Factory);
+                Served = true;
+            }
+
+            return Served;
         }
 
         internal static void EnsureWorkerThreads(BinaryEmulator Instance, WinWorkerFactory Factory)

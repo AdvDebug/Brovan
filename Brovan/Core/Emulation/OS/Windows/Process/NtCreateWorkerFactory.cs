@@ -42,8 +42,10 @@ namespace Brovan.Core.Emulation.OS.Windows
                 MaxThreadCount = MaxThreadCount,
                 StackReserve = StackReserve,
                 StackCommit = StackCommit,
-                ThreadMaximum = MaxThreadCount
+                ThreadMaximum = MaxThreadCount,
+                Arrivals = Instance.WinHelper.WorkerFactoryArrivals,
             };
+            Completion.Factory ??= Factory;
 
             WinHandle Handle = Instance.WinHelper.HandleManager.AddHandle(Factory, (AccessMask)DesiredAccess);
 
