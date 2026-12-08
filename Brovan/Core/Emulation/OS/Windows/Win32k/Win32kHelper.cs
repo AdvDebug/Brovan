@@ -174,6 +174,9 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         // ENUMLOGFONTEXDVW through the design vector's axis count.
         internal const int StoredEnumLogFontSize = 0x164;
 
+        private const int UseDefault = unchecked((int)0x80000000);
+        private const int UseDefault16 = 0x8000;
+
         internal const uint WindowStylePopup = 0x80000000;
         internal const uint WindowStyleChild = 0x40000000;
         internal const uint WindowStyleMinimize = 0x20000000;
@@ -6769,6 +6772,81 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
             uint Frame = Style & WindowStyleCaption;
             return (Style & WindowStyleThickFrame) != 0 || Frame == WindowStyleDlgFrame || (Frame == WindowStyleCaption && Version4);
+        }
+
+        private static bool IsUseDefault(int Value) => Value == UseDefault || Value == UseDefault16;
+
+        // NT xxxCreateWindowEx and SetTiledRect. Overlapped windows cascade over 3/4 of the work area, others get 0.
+        internal static void ResolveDefaultPlacement(BinaryEmulator Instance, uint Style, ref int X, ref int Y, ref int Cx, ref int Cy)
+        {
+            bool DefaultPosition = IsUseDefault(X);
+            bool DefaultSize = IsUseDefault(Cx);
+
+            if ((Style & (WindowStyleChild | WindowStylePopup)) != 0)
+            {
+                if (DefaultPosition)
+                    X = Y = 0;
+                if (DefaultSize)
+                    Cx = Cy = 0;
+                return;
+            }
+
+            Win32kDpi.GetWorkArea(Instance, out int Left, out int Top, out int Right, out int Bottom);
+
+            // NT: the arrange setting is ARW_BOTTOMLEFT | ARW_HIDE, so the minimized row is kept free at the bottom.
+            Bottom -= WinSysHelper.MinimizedHeight(HostDisplayMetrics.SystemDpi);
+
+            uint Dpi = Win32kDpi.GetEffectiveDpi(Instance);
+            int StepX = WinSysHelper.ScaleDpiMetric(WinSysHelper.DpiMetricCaptionWidth, Dpi)
+                + WinSysHelper.ScaleDpiMetric(WinSysHelper.DpiMetricFrameWidth, Dpi);
+            int StepY = WinSysHelper.ScaleDpiMetric(WinSysHelper.DpiMetricCaptionHeight, Dpi)
+                + WinSysHelper.ScaleDpiMetric(WinSysHelper.DpiMetricFrameHeight, Dpi);
+
+            int Width = Right - Left;
+            int Height = Bottom - Top;
+            int Tile = ++Instance.WinHelper.TiledWindowCount;
+            int OffsetX = StepX * Tile;
+            int OffsetY = StepY * Tile;
+            if (OffsetX > Width / 4 || OffsetY > Height / 4)
+            {
+                Instance.WinHelper.TiledWindowCount = 0;
+                OffsetX = StepX;
+                OffsetY = StepY;
+            }
+
+            int TileLeft = Left + OffsetX;
+            int TileTop = Top + OffsetY;
+            int TileRight = TileLeft + (3 * Width + 2) / 4;
+            int TileBottom = TileTop + (3 * Height + 2) / 4;
+
+            if (DefaultPosition)
+            {
+                X = TileLeft;
+                Y = TileTop;
+            }
+            else if (Instance.WinHelper.TiledWindowCount != 0)
+            {
+                Instance.WinHelper.TiledWindowCount--;
+            }
+
+            if (DefaultSize)
+            {
+                Cx = TileRight - X;
+                Cy = TileBottom - Y;
+                return;
+            }
+
+            if (!DefaultPosition)
+                return;
+
+            int MonitorRight = Win32kDpi.GetScreenWidth(Instance);
+            int MonitorBottom = Win32kDpi.GetScreenHeight(Instance);
+            int Over = X + Cx - MonitorRight;
+            if (Over > 0)
+                X = Math.Max(X - Over, 0);
+            Over = Y + Cy - MonitorBottom;
+            if (Over > 0)
+                Y = Math.Max(Y - Over, 0);
         }
 
         /// <summary>

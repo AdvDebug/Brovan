@@ -14,16 +14,8 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             ulong ClassVersionPtr = Instance.WinHelper.GetArg(2);
             ulong WindowNamePtr = Instance.WinHelper.GetArg(3);
             ulong StyleArg = Instance.WinHelper.GetArg(4);
-            const int UseDefaultPosition = unchecked((int)0x80000000);
-
             int x = unchecked((int)Instance.WinHelper.GetArg(5));
             int y = unchecked((int)Instance.WinHelper.GetArg(6));
-
-            if (x == UseDefaultPosition)
-                x = 0;
-
-            if (y == UseDefaultPosition)
-                y = 0;
             int width = unchecked((int)Instance.WinHelper.GetArg(7));
             int height = unchecked((int)Instance.WinHelper.GetArg(8));
             ulong ParentHwnd = Instance.WinHelper.GetArg(9);
@@ -92,6 +84,14 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 ? ExStyle | Win32kHelper.WindowExStyleWindowEdge
                 : ExStyle & ~Win32kHelper.WindowExStyleWindowEdge;
 
+            Win32kHelper.ResolveDefaultPlacement(Instance, Style, ref x, ref y, ref width, ref height);
+
+            // NT ConstrainWindowSIZERECT.
+            x = Math.Clamp(x, short.MinValue, short.MaxValue);
+            y = Math.Clamp(y, short.MinValue, short.MaxValue);
+            width = Math.Clamp(width, 0, ushort.MaxValue);
+            height = Math.Clamp(height, 0, ushort.MaxValue);
+
             WinWindow window = new WinWindow
             {
                 Hwnd = hwnd,
@@ -103,8 +103,8 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 ExStyle = ExStyle,
                 X = x,
                 Y = y,
-                Width = (uint)Math.Max(width, 0),
-                Height = (uint)Math.Max(height, 0),
+                Width = (uint)width,
+                Height = (uint)height,
                 ParentHwnd = ParentHwnd,
                 OwnerHwnd = OwnerHwnd,
                 MenuHandle = MenuHandle,

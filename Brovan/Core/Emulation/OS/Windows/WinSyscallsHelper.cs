@@ -3445,6 +3445,10 @@ namespace Brovan.Core.Emulation.OS.Windows
         internal const int DpiMetricHScrollHeight = 1;
         internal const int DpiMetricVScrollArrow = 10;
         internal const int DpiMetricHScrollArrow = 11;
+        internal const int DpiMetricCaptionWidth = 12;
+        internal const int DpiMetricCaptionHeight = 13;
+        internal const int DpiMetricFrameWidth = 14;
+        internal const int DpiMetricFrameHeight = 15;
         private const ulong UserServerInfoKeyStateGenerationOffset = 0x1B48;
         private const ulong UserServerInfoAsyncKeyStateGenerationOffset = 0x1B4C;
         internal const int LogFontSize = 92;
@@ -3531,6 +3535,9 @@ namespace Brovan.Core.Emulation.OS.Windows
         private ulong UserDesktopInfoAddress;
         private ulong UserDesktopOwnerAddress;
         private ulong UserPrimaryMonitorAddress;
+
+        // NT keeps this per monitor (tagMONITOR +0x4A) for the whole session.
+        internal ushort TiledWindowCount;
         private const uint DpiChangeRectSize = 0x10;
         private ulong DpiChangeRectAddress;
         private ulong UserSharedInfoMirrorAddress;
@@ -7333,7 +7340,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 BinaryPrimitives.WriteInt32LittleEndian(Metrics.Slice(Index * 4), Value);
 
             int CxMinimized = ScaleMetric(MinimizedWidth96, SystemDpi) + MinimizedExtra;
-            int CyMinimized = ScaleDpiMetric(13, SystemDpi) + MinimizedExtra;
+            int CyMinimized = MinimizedHeight(SystemDpi);
             BinaryPrimitives.WriteInt32LittleEndian(Metrics.Slice(SmCxMinimized * 4), CxMinimized);
             BinaryPrimitives.WriteInt32LittleEndian(Metrics.Slice(SmCyMinimized * 4), CyMinimized);
             BinaryPrimitives.WriteInt32LittleEndian(Metrics.Slice(SmCxMinSpacing * 4), CxMinimized);
@@ -7351,6 +7358,8 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             Emulator._emulator.WriteMemory(ServerInfo + UserServerInfoDpiMetricsOffset, Cache);
         }
+
+        internal static int MinimizedHeight(uint Dpi) => ScaleDpiMetric(DpiMetricCaptionHeight, Dpi) + MinimizedExtra;
 
         // NT: win32k ScaleSystemMetricForDPIWithoutCache.
         internal static int ScaleDpiMetric(int Slot, uint Dpi)
