@@ -2695,7 +2695,9 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         public WinScrollBarInfo HorizontalScroll = WinScrollBarInfo.Default;
         public WinScrollBarInfo VerticalScroll = WinScrollBarInfo.Default;
-
+        // NT: the window has a pSBInfo. ESB_DISABLE_* bits, horizontal in bits 0-1 and vertical in bits 2-3.
+        public bool HasScrollInfo;
+        public uint ScrollDisableFlags;
 
         public string ObjectId => $"HWND_{Hwnd:X}";
         public HandleType ObjectType => HandleType.Window;
@@ -2708,7 +2710,6 @@ namespace Brovan.Core.Emulation.OS.Windows
         public int Maximum;
         public uint Page;
         public int Position;
-        public int TrackPosition;
 
         public static WinScrollBarInfo Default => new WinScrollBarInfo { Maximum = 100 };
     }

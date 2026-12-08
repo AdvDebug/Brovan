@@ -503,6 +503,13 @@ namespace Brovan.Core.Emulation.OS.Windows
         public bool Changed;
         internal List<Win32k.Win32kHelper.Win32kDeferredWindowPos> Batch;
         public int Next;
+        public ulong Result = 1;
+        // NT keeps rcClient until the frame is recalculated, so a style change compares against the client it had before.
+        public bool HasOldClient;
+        public int OldClientX;
+        public int OldClientY;
+        public int OldClientWidth;
+        public int OldClientHeight;
 
         internal override bool Resume(BinaryEmulator Emulator, ref ulong Value)
         {

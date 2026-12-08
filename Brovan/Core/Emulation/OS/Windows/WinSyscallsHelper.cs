@@ -3439,6 +3439,10 @@ namespace Brovan.Core.Emulation.OS.Windows
         {
             17, 17, 23, 17, 17, 32, 32, 32, 32, 20, 17, 17, 22, 22, 4, 4, 136, 39, 75, 75, 16, 16, 23, 22, 22, 19, 19, 15, 15, 4,
         };
+        internal const int DpiMetricVScrollWidth = 0;
+        internal const int DpiMetricHScrollHeight = 1;
+        internal const int DpiMetricVScrollArrow = 10;
+        internal const int DpiMetricHScrollArrow = 11;
         private const ulong UserServerInfoKeyStateGenerationOffset = 0x1B48;
         private const ulong UserServerInfoAsyncKeyStateGenerationOffset = 0x1B4C;
         internal const int LogFontSize = 92;
@@ -7349,7 +7353,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         }
 
         // NT: win32k ScaleSystemMetricForDPIWithoutCache.
-        private static int ScaleDpiMetric(int Slot, uint Dpi)
+        internal static int ScaleDpiMetric(int Slot, uint Dpi)
         {
             switch (Slot)
             {
@@ -8093,7 +8097,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         private ulong EnsureUserWindowObject(WinWindow Window)
         {
-            ulong TotalSize = UserWindowObjectSize + WindowExtraByteCount(Window);
+            ulong TotalSize = UserWindowObjectSize + WindowExtraByteCount(Window) + UserScrollInfoSize;
 
             if (Window.ClientWindowAddress != 0 && Emulator.IsRegionMapped(Window.ClientWindowAddress, TotalSize))
             {
@@ -8325,8 +8329,38 @@ namespace Brovan.Core.Emulation.OS.Windows
             Emulator._emulator.WriteMemory(Window.ClientWindowAddress + (ulong)UserWindowActivationContextOffset, Window.ActivationContext, 8);
 
             PublishWindowPaintState(Window);
+            PublishScrollInfo(Window);
 
             Win32kDpi.ApplyWindowContext(Emulator, Window.ClientWindowAddress);
+        }
+
+        private const int UserWindowScrollInfoOffset = 0x90;
+        private const ulong UserScrollInfoSize = 40;
+
+        // NT: pSBInfo is a desktop heap SBINFO. user32 answers GetScrollInfo, GetScrollPos and GetScrollRange from it.
+        public void PublishScrollInfo(WinWindow Window)
+        {
+            if (Window == null || Window.ClientWindowAddress == 0)
+                return;
+
+            ulong Address = Window.HasScrollInfo ? Window.ClientWindowAddress + UserWindowObjectSize + WindowExtraByteCount(Window) : 0;
+            Emulator._emulator.WriteMemory(Window.ClientWindowAddress + UserWindowScrollInfoOffset, Address, 8);
+            if (Address == 0)
+                return;
+
+            Span<byte> Info = stackalloc byte[36];
+            BinaryPrimitives.WriteUInt32LittleEndian(Info, Window.ScrollDisableFlags);
+            WriteScrollData(Info.Slice(4), Window.HorizontalScroll);
+            WriteScrollData(Info.Slice(20), Window.VerticalScroll);
+            Emulator._emulator.WriteMemory(Address, Info);
+        }
+
+        private static void WriteScrollData(Span<byte> Data, in WinScrollBarInfo Bar)
+        {
+            BinaryPrimitives.WriteInt32LittleEndian(Data, Bar.Minimum);
+            BinaryPrimitives.WriteInt32LittleEndian(Data.Slice(4), Bar.Maximum);
+            BinaryPrimitives.WriteUInt32LittleEndian(Data.Slice(8), Bar.Page);
+            BinaryPrimitives.WriteInt32LittleEndian(Data.Slice(12), Bar.Position);
         }
 
         private const int UserWindowRectOffset = 0x58;

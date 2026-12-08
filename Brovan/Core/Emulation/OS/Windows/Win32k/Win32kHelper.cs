@@ -154,6 +154,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         internal const uint ERROR_TLW_WITH_WSCHILD = 1406;
         internal const uint ERROR_CANNOT_FIND_WND_CLASS = 1407;
         internal const uint ERROR_INVALID_THREAD_ID = 1444;
+        internal const uint ERROR_NO_SCROLLBARS = 1447;
         internal const uint ERROR_ALREADY_INITIALIZED = 1247;
         internal const uint ERROR_NOT_SUPPORTED = 50;
 
@@ -185,7 +186,11 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         internal const uint WindowStyleDlgFrame = 0x00400000;
         internal const uint WindowStyleCaption = WindowStyleBorder | WindowStyleDlgFrame;
         internal const uint WindowStyleThickFrame = 0x00040000;
+        internal const uint WindowStyleVScroll = 0x00200000;
+        internal const uint WindowStyleHScroll = 0x00100000;
         internal const uint WindowExStyleDlgModalFrame = 0x00000001;
+        internal const uint WindowExStyleLeftScrollBar = 0x00004000;
+        internal const uint WindowExStyleLayoutRtl = 0x00400000;
         internal const uint WindowExStyleTopmost = 0x00000008;
         internal const uint WindowExStyleTransparent = 0x00000020;
         internal const uint WindowExStyleToolWindow = 0x00000080;
@@ -630,7 +635,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
         internal static bool ContinueWindowPos(BinaryEmulator Instance, WinWindowPosChange Change, out ulong Result)
         {
-            Result = 1;
+            Result = Change.Result;
             WinWindow Window = Change.Changed ? null : Instance.WinHelper.GetWindow(Change.Position.Hwnd);
             if (Window != null && !Window.Destroyed)
             {
@@ -675,6 +680,13 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             uint OldExStyle = Window.ExStyle;
             int OldZOrder = Instance.WinHelper.GetZOrderIndex(Window);
             GetClientRect(Instance, Window, out int OldClientX, out int OldClientY, out int OldClientWidth, out int OldClientHeight);
+            if (Change.HasOldClient)
+            {
+                OldClientX = Change.OldClientX;
+                OldClientY = Change.OldClientY;
+                OldClientWidth = Change.OldClientWidth;
+                OldClientHeight = Change.OldClientHeight;
+            }
 
             ApplyWindowPos(Instance, Change.Position);
 
@@ -5892,6 +5904,37 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         // Follows AdjustWindowRectEx. No menu is ever drawn, so a menu bar adds no height.
         internal static void GetFrameInsets(BinaryEmulator Instance, WinWindow Window, out int Left, out int Top, out int Right, out int Bottom)
         {
+            GetBorderInsets(Instance, Window, out Left, out Top, out Right, out Bottom);
+            GetScrollBarSizes(Instance, Window, Left, Top, Right, Bottom, out int Vertical, out int Horizontal);
+            if (IsLeftScrollBar(Window))
+                Left += Vertical;
+            else
+                Right += Vertical;
+
+            Bottom += Horizontal;
+        }
+
+        // Window rect space. An empty rect is a bar that is not there.
+        private static void GetScrollBarRects(BinaryEmulator Instance, WinWindow Window, out GdiClipRect Vertical, out GdiClipRect Horizontal)
+        {
+            GetBorderInsets(Instance, Window, out int Left, out int Top, out int Right, out int Bottom);
+            GetScrollBarSizes(Instance, Window, Left, Top, Right, Bottom, out int BarWidth, out int BarHeight);
+
+            int ClientRight = (int)Window.Width - Right;
+            int ClientBottom = (int)Window.Height - Bottom - BarHeight;
+            bool OnLeft = IsLeftScrollBar(Window);
+            int BarsLeft = OnLeft ? Left + BarWidth : Left;
+            int BarsRight = OnLeft ? ClientRight : ClientRight - BarWidth;
+
+            Vertical = BarWidth == 0 ? default : OnLeft
+                ? new GdiClipRect { Left = Left, Top = Top, Right = Left + BarWidth, Bottom = ClientBottom }
+                : new GdiClipRect { Left = ClientRight - BarWidth, Top = Top, Right = ClientRight, Bottom = ClientBottom };
+            Horizontal = BarHeight == 0 ? default
+                : new GdiClipRect { Left = BarsLeft, Top = ClientBottom, Right = BarsRight, Bottom = ClientBottom + BarHeight };
+        }
+
+        private static void GetBorderInsets(BinaryEmulator Instance, WinWindow Window, out int Left, out int Top, out int Right, out int Bottom)
+        {
             uint Style = Window.Style;
             uint ExStyle = Window.ExStyle;
             uint Dpi = Win32kDpi.GetEffectiveDpi(Instance);
@@ -5918,6 +5961,36 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
             if (HasCaption(Style))
                 Top += WinSysHelper.ScaleMetric((ExStyle & WindowExStyleToolWindow) != 0 ? FrameSmallCaption : FrameCaption, Dpi);
+        }
+
+        // NT: xxxCalcClientRect. A bar takes its room only when the client is larger than the bar. Top level frames are the
+        // host's, so their bars are a gap.
+        private static void GetScrollBarSizes(BinaryEmulator Instance, WinWindow Window, int Left, int Top, int Right, int Bottom,
+            out int Vertical, out int Horizontal)
+        {
+            Vertical = 0;
+            Horizontal = 0;
+            if ((Window.Style & (WindowStyleHScroll | WindowStyleVScroll)) == 0 || (Window.Style & WindowStyleChild) == 0)
+                return;
+
+            int Width = (int)Window.Width - Left - Right;
+            int Height = (int)Window.Height - Top - Bottom;
+            if (Width <= 0 || Height <= 0)
+                return;
+
+            uint Dpi = Win32kDpi.GetEffectiveDpi(Instance);
+            int BarHeight = WinSysHelper.ScaleDpiMetric(WinSysHelper.DpiMetricHScrollHeight, Dpi);
+            if ((Window.Style & WindowStyleHScroll) != 0 && Height > BarHeight)
+                Horizontal = BarHeight;
+
+            int BarWidth = WinSysHelper.ScaleDpiMetric(WinSysHelper.DpiMetricVScrollWidth, Dpi);
+            if ((Window.Style & WindowStyleVScroll) != 0 && Width >= BarWidth)
+                Vertical = BarWidth;
+        }
+
+        private static bool IsLeftScrollBar(WinWindow Window)
+        {
+            return ((Window.ExStyle & WindowExStyleLeftScrollBar) != 0) != ((Window.ExStyle & WindowExStyleLayoutRtl) != 0);
         }
 
         // NT: xxxDrawWindowFrame for a child, outside in, over the insets GetFrameInsets gives. Top level frames are the host's.
@@ -5971,6 +6044,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                     DrawFrameLine(Instance, Hdc, ref Rect, COLOR_BTNFACE, COLOR_BTNFACE);
             }
 
+            DrawScrollBars(Instance, Window, Hdc);
             ReleaseDeviceContext(Instance, Hdc);
         }
 
@@ -5989,6 +6063,482 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             PatBltDcColor(Instance, Hdc, Rect.Left, Rect.Bottom - 1, Width, 1, PatCopy, Far);
             PatBltDcColor(Instance, Hdc, Rect.Right - 1, Rect.Top, 1, Height, PatCopy, Far);
             Rect = new GdiClipRect { Left = Rect.Left + 1, Top = Rect.Top + 1, Right = Rect.Right - 1, Bottom = Rect.Bottom - 1 };
+        }
+
+        internal const int SbHorizontal = 0;
+        internal const int SbVertical = 1;
+        internal const int SbControl = 2;
+        internal const int SbBoth = 3;
+        internal const uint SifRange = 0x0001;
+        internal const uint SifPage = 0x0002;
+        internal const uint SifPos = 0x0004;
+        internal const uint SifDisableNoScroll = 0x0008;
+        internal const uint SifTrackPos = 0x0010;
+        internal const uint SifReturnPrevious = 0x1000;
+        internal const int ScrollInfoSize = 28;
+        private const uint EsbDisableUp = 1;
+        private const uint EsbDisableDown = 2;
+        private const uint EsbDisableBoth = 3;
+
+        // SCROLLINFO. cbSize is not read by the kernel.
+        internal struct Win32kScrollInfo
+        {
+            public uint Mask;
+            public int Minimum;
+            public int Maximum;
+            public uint Page;
+            public int Position;
+            public int TrackPosition;
+
+            internal static Win32kScrollInfo Read(ReadOnlySpan<byte> Data)
+            {
+                return new Win32kScrollInfo
+                {
+                    Mask = BinaryPrimitives.ReadUInt32LittleEndian(Data.Slice(4)),
+                    Minimum = BinaryPrimitives.ReadInt32LittleEndian(Data.Slice(8)),
+                    Maximum = BinaryPrimitives.ReadInt32LittleEndian(Data.Slice(12)),
+                    Page = BinaryPrimitives.ReadUInt32LittleEndian(Data.Slice(16)),
+                    Position = BinaryPrimitives.ReadInt32LittleEndian(Data.Slice(20)),
+                    TrackPosition = BinaryPrimitives.ReadInt32LittleEndian(Data.Slice(24)),
+                };
+            }
+
+            internal void WriteFields(Span<byte> Data)
+            {
+                BinaryPrimitives.WriteInt32LittleEndian(Data.Slice(8), Minimum);
+                BinaryPrimitives.WriteInt32LittleEndian(Data.Slice(12), Maximum);
+                BinaryPrimitives.WriteUInt32LittleEndian(Data.Slice(16), Page);
+                BinaryPrimitives.WriteInt32LittleEndian(Data.Slice(20), Position);
+                BinaryPrimitives.WriteInt32LittleEndian(Data.Slice(24), TrackPosition);
+            }
+        }
+
+        // NT: InitPwSB. A new SBINFO has a range of 0 to 100 on both bars.
+        internal static void InitScrollInfo(BinaryEmulator Instance, WinWindow Window)
+        {
+            if (Window.HasScrollInfo)
+                return;
+
+            ResetScrollInfo(Window);
+            Window.HasScrollInfo = true;
+            Instance.WinHelper.PublishScrollInfo(Window);
+        }
+
+        private static void ResetScrollInfo(WinWindow Window)
+        {
+            Window.HasScrollInfo = false;
+            Window.HorizontalScroll = WinScrollBarInfo.Default;
+            Window.VerticalScroll = WinScrollBarInfo.Default;
+            Window.ScrollDisableFlags = 0;
+        }
+
+        // NT: SBSetParms. The request is clamped in place. True when the bar changed or the new range is empty.
+        private static bool SetScrollParameters(ref WinScrollBarInfo Bar, ref Win32kScrollInfo Info, ref bool Visible, out int Result)
+        {
+            Result = (Info.Mask & SifReturnPrevious) != 0 ? Bar.Position : 0;
+            bool Changed = false;
+
+            if ((Info.Mask & SifRange) != 0)
+            {
+                Changed = Info.Minimum == Info.Maximum;
+                if (Info.Minimum > Info.Maximum)
+                    Info.Maximum = Info.Minimum;
+
+                if (Bar.Minimum != Info.Minimum || Bar.Maximum != Info.Maximum)
+                {
+                    Bar.Minimum = Info.Minimum;
+                    Bar.Maximum = Info.Maximum;
+                    if ((Info.Mask & SifPage) == 0)
+                    {
+                        Info.Mask |= SifPage;
+                        Info.Page = Bar.Page;
+                    }
+
+                    if ((Info.Mask & SifPos) == 0)
+                    {
+                        Info.Mask |= SifPos;
+                        Info.Position = Bar.Position;
+                    }
+
+                    Changed = true;
+                }
+            }
+
+            if ((Info.Mask & SifPage) != 0)
+            {
+                uint Span = unchecked((uint)((long)Bar.Maximum - Bar.Minimum + 1));
+                if (Info.Page > Span)
+                    Info.Page = Span;
+
+                if (Bar.Page != Info.Page)
+                {
+                    Bar.Page = Info.Page;
+                    if ((Info.Mask & SifPos) == 0)
+                    {
+                        Info.Mask |= SifPos;
+                        Info.Position = Bar.Position;
+                    }
+
+                    Changed = true;
+                }
+            }
+
+            if ((Info.Mask & SifPos) != 0)
+            {
+                int Highest = unchecked(Bar.Maximum - (Bar.Page != 0 ? (int)(Bar.Page - 1) : 0));
+                if (Info.Position < Bar.Minimum)
+                    Info.Position = Bar.Minimum;
+                else if (Info.Position > Highest)
+                    Info.Position = Highest;
+
+                if (Bar.Position != Info.Position)
+                {
+                    Bar.Position = Info.Position;
+                    Changed = true;
+                }
+            }
+
+            if ((Info.Mask & SifReturnPrevious) == 0)
+                Result = Bar.Position;
+
+            if ((Info.Mask & SifRange) != 0)
+                Visible = Bar.Minimum != Bar.Maximum && Bar.Page <= unchecked((uint)(Bar.Maximum - Bar.Minimum));
+            else if ((Info.Mask & SifPage) != 0)
+                Visible = Bar.Page <= unchecked((uint)(Bar.Maximum - Bar.Minimum));
+
+            return Changed;
+        }
+
+        // NT: xxxSetScrollBar. Result is the position, or 0 with ERROR_NO_SCROLLBARS. True while a window procedure runs for
+        // the frame change.
+        internal static bool SetScrollBar(BinaryEmulator Instance, WinWindow Window, int Bar, ref Win32kScrollInfo Info, bool Redraw, out ulong Result)
+        {
+            bool Vertical = Bar != SbHorizontal;
+            uint StyleBit = Vertical ? WindowStyleVScroll : WindowStyleHScroll;
+            bool Present = (Window.Style & StyleBit) != 0;
+            Result = 0;
+            if ((Info.Mask & SifRange) == 0 && !Present && !Window.HasScrollInfo)
+            {
+                Instance.SetLastWinError(ERROR_NO_SCROLLBARS);
+                return false;
+            }
+
+            Redraw = Redraw && IsWindowShown(Instance, Window);
+            bool Created = !Window.HasScrollInfo;
+            if (Created)
+                InitScrollInfo(Instance, Window);
+
+            bool Visible = Present;
+            int Position;
+            bool Changed = Vertical
+                ? SetScrollParameters(ref Window.VerticalScroll, ref Info, ref Visible, out Position)
+                : SetScrollParameters(ref Window.HorizontalScroll, ref Info, ref Visible, out Position);
+            Result = unchecked((ulong)(long)Position);
+
+            if (!Changed && !Created)
+            {
+                if (Present && Redraw)
+                    RedrawScrollBar(Instance, Window, Vertical);
+
+                return false;
+            }
+
+            GetClientRect(Instance, Window, out int OldClientX, out int OldClientY, out int OldClientWidth, out int OldClientHeight);
+            Window.Style = Visible ? Window.Style | StyleBit : Window.Style & ~StyleBit;
+            if (!Visible && (Window.Style & (WindowStyleHScroll | WindowStyleVScroll)) == 0
+                && Window.HorizontalScroll.Minimum == Window.HorizontalScroll.Maximum
+                && Window.VerticalScroll.Minimum == Window.VerticalScroll.Maximum)
+            {
+                ResetScrollInfo(Window);
+            }
+
+            bool KeepsBar = (Info.Mask & SifDisableNoScroll) != 0;
+            if (KeepsBar && Present)
+                Window.Style |= StyleBit;
+
+            Instance.WinHelper.MaterializeUserWindow(Window);
+            if (KeepsBar && Present)
+                EnableScrollArrows(Instance, Window, Bar, Visible ? 0 : EsbDisableBoth);
+            else if (!KeepsBar && Visible != Present)
+                return SendFrameChanged(Instance, Window, OldClientX, OldClientY, OldClientWidth, OldClientHeight, Result);
+
+            if (Visible && Redraw)
+                RedrawScrollBar(Instance, Window, Vertical);
+
+            return false;
+        }
+
+        // NT: xxxShowScrollBar for SB_HORZ, SB_VERT and SB_BOTH. True while a window procedure runs for the frame change.
+        internal static bool ShowScrollBar(BinaryEmulator Instance, WinWindow Window, int Bar, bool Show)
+        {
+            uint Bits = Bar == SbHorizontal ? WindowStyleHScroll : Bar == SbVertical ? WindowStyleVScroll : WindowStyleHScroll | WindowStyleVScroll;
+            GetClientRect(Instance, Window, out int OldClientX, out int OldClientY, out int OldClientWidth, out int OldClientHeight);
+            bool Changed;
+            if (Show)
+            {
+                Changed = (Window.Style & Bits) != Bits;
+                Window.Style |= Bits;
+                InitScrollInfo(Instance, Window);
+            }
+            else
+            {
+                Changed = (Window.Style & Bits) != 0;
+                Window.Style &= ~Bits;
+            }
+
+            if (!Changed)
+                return false;
+
+            Instance.WinHelper.MaterializeUserWindow(Window);
+            return SendFrameChanged(Instance, Window, OldClientX, OldClientY, OldClientWidth, OldClientHeight, 1);
+        }
+
+        private static bool SendFrameChanged(BinaryEmulator Instance, WinWindow Window, int OldClientX, int OldClientY, int OldClientWidth,
+            int OldClientHeight, ulong Result)
+        {
+            WinWindowPosChange Change = new WinWindowPosChange
+            {
+                Position = new Win32kDeferredWindowPos
+                {
+                    Hwnd = Window.Hwnd,
+                    X = Window.X,
+                    Y = Window.Y,
+                    Width = (int)Window.Width,
+                    Height = (int)Window.Height,
+                    Flags = SwpNoSize | SwpNoMove | SwpNoZOrder | SwpNoActivate | SwpFrameChanged,
+                },
+                Result = Result,
+                HasOldClient = true,
+                OldClientX = OldClientX,
+                OldClientY = OldClientY,
+                OldClientWidth = OldClientWidth,
+                OldClientHeight = OldClientHeight,
+            };
+
+            return SendWindowPos(Instance, Window, Change);
+        }
+
+        // NT: xxxEnableWndSBArrows. A zero flag enables both arrows of the bar. True when a flag changed.
+        internal static bool EnableScrollArrows(BinaryEmulator Instance, WinWindow Window, int Bar, uint Flags)
+        {
+            if (!Window.HasScrollInfo)
+            {
+                if (Flags == 0)
+                    return false;
+
+                InitScrollInfo(Instance, Window);
+            }
+
+            bool Changed = false;
+            uint Old = Window.ScrollDisableFlags;
+            if (Bar == SbHorizontal || Bar == SbBoth)
+            {
+                uint New = Flags != 0 ? Old | Flags : Old & ~EsbDisableBoth;
+                Window.ScrollDisableFlags = New;
+                if (New != Old)
+                {
+                    Changed = true;
+                    Old = New;
+                    Instance.WinHelper.PublishScrollInfo(Window);
+                    RedrawScrollBar(Instance, Window, false);
+                }
+            }
+
+            if (Bar == SbVertical || Bar == SbBoth)
+            {
+                uint New = Flags != 0 ? (Flags << 2) | Old : Old & ~(EsbDisableBoth << 2);
+                Window.ScrollDisableFlags = New;
+                if (New != Old)
+                {
+                    Changed = true;
+                    Instance.WinHelper.PublishScrollInfo(Window);
+                    RedrawScrollBar(Instance, Window, true);
+                }
+            }
+
+            return Changed;
+        }
+
+        // NT: the scroll bar calls refuse these two windows and set no error.
+        internal static bool IsDesktopOrMessageWindow(WinWindow Window)
+        {
+            int Fnid = Window.Fnid & 0x2FFF;
+            return Fnid == FnidDesktop || Fnid == FnidMessageWnd;
+        }
+
+        // NT: SBGetParms. user32 passes the vertical data only for SB_VERT. TRUE when the mask asks for anything this answers.
+        internal static bool GetScrollParameters(WinWindow Window, int Bar, ref Win32kScrollInfo Info)
+        {
+            WinScrollBarInfo Data = Bar == SbVertical ? Window.VerticalScroll : Window.HorizontalScroll;
+            if ((Info.Mask & SifRange) != 0)
+            {
+                Info.Minimum = Data.Minimum;
+                Info.Maximum = Data.Maximum;
+            }
+
+            if ((Info.Mask & SifPage) != 0)
+                Info.Page = Data.Page;
+
+            if ((Info.Mask & SifPos) != 0)
+                Info.Position = Data.Position;
+
+            // No thumb is ever tracked, so the track position is the position.
+            if ((Info.Mask & SifTrackPos) != 0)
+                Info.TrackPosition = Data.Position;
+
+            return (Info.Mask & (SifRange | SifPage | SifPos | SifTrackPos)) != 0;
+        }
+
+        private static void RedrawScrollBar(BinaryEmulator Instance, WinWindow Window, bool Vertical)
+        {
+            if (Window.Minimized || !IsWindowShown(Instance, Window))
+                return;
+
+            GetScrollBarRects(Instance, Window, out GdiClipRect VerticalRect, out GdiClipRect HorizontalRect);
+            GdiClipRect Rect = Vertical ? VerticalRect : HorizontalRect;
+            if (IsEmpty(Rect))
+                return;
+
+            ulong Hdc = CreateDeviceContext(Instance, Window.Hwnd, true, false);
+            if (Hdc == 0)
+                return;
+
+            DrawScrollBar(Instance, Window, Hdc, Rect, Vertical);
+            ReleaseDeviceContext(Instance, Hdc);
+        }
+
+        // NT: xxxDrawWindowFrame draws each bar and fills the size box where they meet.
+        private static void DrawScrollBars(BinaryEmulator Instance, WinWindow Window, ulong Hdc)
+        {
+            GetScrollBarRects(Instance, Window, out GdiClipRect Vertical, out GdiClipRect Horizontal);
+            if (!IsEmpty(Vertical))
+                DrawScrollBar(Instance, Window, Hdc, Vertical, true);
+
+            if (!IsEmpty(Horizontal))
+                DrawScrollBar(Instance, Window, Hdc, Horizontal, false);
+
+            if (!IsEmpty(Vertical) && !IsEmpty(Horizontal))
+            {
+                PatBltDcColor(Instance, Hdc, Vertical.Left, Horizontal.Top, Vertical.Right - Vertical.Left, Horizontal.Bottom - Horizontal.Top,
+                    PatCopy, Instance.WinHelper.GetSystemColor(COLOR_BTNFACE));
+            }
+        }
+
+        // NT: CalcSBStuff2 and xxxDrawSB2 with the classic look. The groove takes the WM_CTLCOLORSCROLLBAR brush of DefWindowProc.
+        private static void DrawScrollBar(BinaryEmulator Instance, WinWindow Window, ulong Hdc, in GdiClipRect Rect, bool Vertical)
+        {
+            int Start = Vertical ? Rect.Top : Rect.Left;
+            int End = Vertical ? Rect.Bottom : Rect.Right;
+            int CrossStart = Vertical ? Rect.Left : Rect.Top;
+            int CrossEnd = Vertical ? Rect.Right : Rect.Bottom;
+            int Half = (End - Start) / 2;
+            if (Half <= 0 || CrossEnd <= CrossStart)
+                return;
+
+            uint Dpi = Win32kDpi.GetEffectiveDpi(Instance);
+            int ArrowMetric = WinSysHelper.ScaleDpiMetric(Vertical ? WinSysHelper.DpiMetricVScrollArrow : WinSysHelper.DpiMetricHScrollArrow, Dpi);
+            int Arrow = Math.Min(Half, ArrowMetric);
+            int UpArrow = Start + Arrow;
+            int DownArrow = End - Arrow;
+            uint Disabled = (Vertical ? Window.ScrollDisableFlags >> 2 : Window.ScrollDisableFlags) & EsbDisableBoth;
+
+            DrawScrollArrow(Instance, Hdc, AxisRect(Vertical, Start, UpArrow, CrossStart, CrossEnd), Vertical, false, (Disabled & EsbDisableUp) != 0);
+            DrawScrollArrow(Instance, Hdc, AxisRect(Vertical, DownArrow, End, CrossStart, CrossEnd), Vertical, true, (Disabled & EsbDisableDown) != 0);
+
+            WinScrollBarInfo Bar = Vertical ? Window.VerticalScroll : Window.HorizontalScroll;
+            long Range = (long)Bar.Maximum - Bar.Minimum + 1;
+            long Thumb = ArrowMetric;
+            if (Bar.Page != 0 && Range != 0)
+                Thumb = Math.Max(MulDiv(DownArrow - UpArrow, Bar.Page, Range), ArrowMetric / 2);
+
+            long Track = DownArrow - UpArrow - Thumb;
+            long Steps = Range - Math.Max(Bar.Page, 1u);
+            long ThumbStart = Steps != 0 ? UpArrow + MulDiv(Track, (long)Bar.Position - Bar.Minimum, Steps) : UpArrow - 1;
+            long ThumbEnd = ThumbStart + Thumb;
+
+            ulong Brush = DefaultControlColor(Instance, Hdc, WM_CTLCOLORSCROLLBAR);
+            if (Disabled == EsbDisableBoth || DownArrow - UpArrow < Thumb || ThumbStart < UpArrow || ThumbEnd > DownArrow)
+            {
+                FillRectWithBrush(Instance, Hdc, AxisRect(Vertical, UpArrow, DownArrow, CrossStart, CrossEnd), Brush);
+                return;
+            }
+
+            if (UpArrow < ThumbStart)
+                FillRectWithBrush(Instance, Hdc, AxisRect(Vertical, UpArrow, (int)ThumbStart, CrossStart, CrossEnd), Brush);
+
+            if (ThumbEnd < DownArrow)
+                FillRectWithBrush(Instance, Hdc, AxisRect(Vertical, (int)ThumbEnd, DownArrow, CrossStart, CrossEnd), Brush);
+
+            GdiClipRect Button = AxisRect(Vertical, (int)ThumbStart, (int)ThumbEnd, CrossStart, CrossEnd);
+            DrawRaisedButton(Instance, Hdc, ref Button);
+        }
+
+        private static GdiClipRect AxisRect(bool Vertical, int Start, int End, int CrossStart, int CrossEnd)
+        {
+            return Vertical
+                ? new GdiClipRect { Left = CrossStart, Top = Start, Right = CrossEnd, Bottom = End }
+                : new GdiClipRect { Left = Start, Top = CrossStart, Right = End, Bottom = CrossEnd };
+        }
+
+        // NT: EngMulDiv, which rounds half away from zero.
+        private static long MulDiv(long Value, long Numerator, long Denominator)
+        {
+            if (Denominator == 0)
+                return -1;
+
+            Int128 Product = (Int128)Value * Numerator;
+            Int128 Divisor = Int128.Abs(Denominator);
+            Int128 Quotient = (Int128.Abs(Product) + Divisor / 2) / Divisor;
+            if ((Product < 0) != (Denominator < 0))
+                Quotient = -Quotient;
+
+            return (long)Int128.Clamp(Quotient, int.MinValue, int.MaxValue);
+        }
+
+        // NT: DrawEdge with EDGE_RAISED, BF_RECT and BF_MIDDLE.
+        private static void DrawRaisedButton(BinaryEmulator Instance, ulong Hdc, ref GdiClipRect Rect)
+        {
+            DrawFrameLine(Instance, Hdc, ref Rect, COLOR_3DLIGHT, COLOR_3DDKSHADOW);
+            DrawFrameLine(Instance, Hdc, ref Rect, COLOR_BTNHIGHLIGHT, COLOR_BTNSHADOW);
+            if (Rect.Right > Rect.Left && Rect.Bottom > Rect.Top)
+            {
+                PatBltDcColor(Instance, Hdc, Rect.Left, Rect.Top, Rect.Right - Rect.Left, Rect.Bottom - Rect.Top, PatCopy,
+                    Instance.WinHelper.GetSystemColor(COLOR_BTNFACE));
+            }
+        }
+
+        // NT: DrawFrameControl with DFC_SCROLL. The Marlett arrow is drawn as a triangle, and an inactive one is etched.
+        private static void DrawScrollArrow(BinaryEmulator Instance, ulong Hdc, GdiClipRect Rect, bool Vertical, bool Far, bool Inactive)
+        {
+            int Size = Math.Min(Rect.Right - Rect.Left, Rect.Bottom - Rect.Top);
+            int CenterX = Rect.Left + (Rect.Right - Rect.Left) / 2;
+            int CenterY = Rect.Top + (Rect.Bottom - Rect.Top) / 2;
+            DrawRaisedButton(Instance, Hdc, ref Rect);
+            if (Size <= 0)
+                return;
+
+            int Height = Math.Max((Size + 1) / 4, 1);
+            if (Inactive)
+            {
+                DrawArrowGlyph(Instance, Hdc, CenterX + 1, CenterY + 1, Height, Vertical, Far, Instance.WinHelper.GetSystemColor(COLOR_BTNHIGHLIGHT));
+                DrawArrowGlyph(Instance, Hdc, CenterX, CenterY, Height, Vertical, Far, Instance.WinHelper.GetSystemColor(COLOR_BTNSHADOW));
+                return;
+            }
+
+            DrawArrowGlyph(Instance, Hdc, CenterX, CenterY, Height, Vertical, Far, Instance.WinHelper.GetSystemColor(COLOR_BTNTEXT));
+        }
+
+        private static void DrawArrowGlyph(BinaryEmulator Instance, ulong Hdc, int CenterX, int CenterY, int Height, bool Vertical, bool Far, uint Color)
+        {
+            int First = (Vertical ? CenterY : CenterX) - Height / 2;
+            for (int i = 0; i < Height; i++)
+            {
+                int Half = Far ? Height - 1 - i : i;
+                if (Vertical)
+                    PatBltDcColor(Instance, Hdc, CenterX - Half, First + i, 2 * Half + 1, 1, PatCopy, Color);
+                else
+                    PatBltDcColor(Instance, Hdc, First + i, CenterY - Half, 1, 2 * Half + 1, PatCopy, Color);
+            }
         }
 
         // Left and Top are in the window rect's space, not the Win32 client origin.
@@ -7695,6 +8245,9 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
                 // DefWindowProc accepts the window. Answering zero here would refuse every creation.
                 case WM_NCCREATE:
+                    if ((Window.Style & (WindowStyleHScroll | WindowStyleVScroll)) != 0)
+                        InitScrollInfo(Instance, Window);
+
                     return 1;
 
                 case WM_PAINT:
