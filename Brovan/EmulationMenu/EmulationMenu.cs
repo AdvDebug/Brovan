@@ -778,7 +778,7 @@ namespace Brovan.EmulationMenu
                 return;
             }
 
-            if (GBytes.Length > uint.MaxValue || !TryGetInclusiveEnd(GAddress, (ulong)GBytes.Length, out ulong GEnd))
+            if (!TryGetInclusiveEnd(GAddress, (ulong)GBytes.Length, out ulong GEnd))
             {
                 PrintHighlight("[-] Ghost patch range overflows the address space.", true);
                 return;

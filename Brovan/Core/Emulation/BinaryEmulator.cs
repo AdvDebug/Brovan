@@ -1051,22 +1051,11 @@ namespace Brovan.Core.Emulation
         private readonly long EmulatedSystemTimeBaseFileTimeUtc = DateTime.UtcNow.ToFileTimeUtc();
 
         private readonly System.Diagnostics.Stopwatch _wallClock = System.Diagnostics.Stopwatch.StartNew();
-        private long _emulatedTimeSkewMilliseconds;
 
         /// <summary>
         /// Current guest tick count in milliseconds.
         /// </summary>
-        internal long EmulatedTickCount64
-        {
-            get
-            {
-                long elapsed = _wallClock.ElapsedMilliseconds;
-                long skew = Volatile.Read(ref _emulatedTimeSkewMilliseconds);
-                if (elapsed > long.MaxValue - skew)
-                    return long.MaxValue;
-                return elapsed + skew;
-            }
-        }
+        internal long EmulatedTickCount64 => _wallClock.ElapsedMilliseconds;
 
         internal long GetEmulatedSystemTimeFileTimeUtc()
         {
@@ -1111,10 +1100,7 @@ namespace Brovan.Core.Emulation
                 ? HostTicks
                 : HostTicks / HostFrequency * QpcFrequency + HostTicks % HostFrequency * QpcFrequency / HostFrequency;
 
-            long Skew = Volatile.Read(ref _emulatedTimeSkewMilliseconds);
-            long SkewCounts = Skew > long.MaxValue / (QpcFrequency / 1000) ? long.MaxValue : Skew * (QpcFrequency / 1000);
-
-            return unchecked((ulong)(Elapsed > long.MaxValue - SkewCounts ? long.MaxValue : Elapsed + SkewCounts));
+            return (ulong)Elapsed;
         }
 
         // Only a hook-free run takes it. With hooks on, the RDTSC handler has to see every execution.
@@ -1125,8 +1111,7 @@ namespace Brovan.Core.Emulation
 
             const long QpcFrequency = OS.Windows.KuserSharedDataManager.QpcFrequency;
             long HostStart = System.Diagnostics.Stopwatch.GetTimestamp() - _wallClock.ElapsedTicks;
-            long SkewCounts = Volatile.Read(ref _emulatedTimeSkewMilliseconds) * (QpcFrequency / 1000);
-            _emulator.ConfigureEmulatedTimestampCounter(HostStart, System.Diagnostics.Stopwatch.Frequency, QpcFrequency, TscTicksPerQpcTick, SkewCounts);
+            _emulator.ConfigureEmulatedTimestampCounter(HostStart, System.Diagnostics.Stopwatch.Frequency, QpcFrequency, TscTicksPerQpcTick, skewCounts: 0);
         }
 
         public event MessageHandler OnMessage;
