@@ -325,6 +325,15 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
         public static partial int XSetFunction(IntPtr display, IntPtr gc, int function);
 
         [LibraryImport("libX11.so.6")]
+        public static partial int XSetGraphicsExposures(IntPtr display, IntPtr gc, int graphicsExposures);
+
+        [LibraryImport("libX11.so.6")]
+        public static partial int XSetWindowBackground(IntPtr display, IntPtr window, nuint pixel);
+
+        [LibraryImport("libX11.so.6")]
+        public static partial int XSetWindowBackgroundPixmap(IntPtr display, IntPtr window, IntPtr pixmap);
+
+        [LibraryImport("libX11.so.6")]
         public static partial int XSetLineAttributes(IntPtr display, IntPtr gc, uint lineWidth, int lineStyle, int capStyle, int joinStyle);
 
         [LibraryImport("libX11.so.6")]
@@ -482,6 +491,18 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
         {
             [FieldOffset(0)] public int Type;
             [FieldOffset(32)] public IntPtr Window;
+        }
+
+        // XGraphicsExposeEvent has the same rectangle at the same offsets.
+        [StructLayout(LayoutKind.Explicit)]
+        public struct XExposeEvent
+        {
+            [FieldOffset(0)] public int Type;
+            [FieldOffset(32)] public IntPtr Window;
+            [FieldOffset(40)] public int X;
+            [FieldOffset(44)] public int Y;
+            [FieldOffset(48)] public int Width;
+            [FieldOffset(52)] public int Height;
         }
 
         [StructLayout(LayoutKind.Explicit)]
@@ -706,6 +727,7 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
         private int _wakeFd = -1;
         private IntPtr _colormap;
         private IntPtr _gc;
+        private IntPtr _storeGc;
         private GdiClipRect[] _gcClip;
         private IntPtr _fontStruct;
         private IntPtr _rasterPixmap;
@@ -721,6 +743,7 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
         private uint _gcLineWidth;
         private nuint _gcForeground;
         private bool _gcStateKnown;
+        private bool _gcExposures = true;
 
         private IntPtr _wmProtocols;
         private IntPtr _wmDeleteWindow;
@@ -1154,6 +1177,21 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
             EnqueuePointer(pressed ? down : up, keys | (xbutton << 16), button.X, button.Y, button.XRoot, button.YRoot, window);
         }
 
+        private static void ServeExpose(BackingStore store, ref X11.XEvent nativeEvent, ulong guest)
+        {
+            ref X11.XExposeEvent expose = ref Unsafe.As<X11.XEvent, X11.XExposeEvent>(ref nativeEvent);
+            GdiClipRect exposed = new GdiClipRect
+            {
+                Left = expose.X,
+                Top = expose.Y,
+                Right = expose.X + expose.Width,
+                Bottom = expose.Y + expose.Height,
+            };
+
+            if (store?.TryServe(exposed) != true)
+                HostEventQueue.MarkRepaint(guest);
+        }
+
         private bool TryTranslateTopLevelEvent(ref X11.XEvent nativeEvent)
         {
             if (_topLevels.Count == 0)
@@ -1188,12 +1226,13 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
 
                 case X11.Expose:
                 case X11.GraphicsExpose:
-                    HostEventQueue.MarkRepaint(guest);
+                    ServeExpose(topLevel.Store, ref nativeEvent, guest);
                     return true;
 
                 case X11.ConfigureNotify:
                     {
                         ref X11.XConfigureEvent configure = ref Unsafe.As<X11.XEvent, X11.XConfigureEvent>(ref nativeEvent);
+                        topLevel.Store?.Resize(configure.Width, configure.Height);
 
                         // Only our own requests move an override-redirect window.
                         if (topLevel.OverrideRedirect)
@@ -1710,6 +1749,12 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                     _gcClip = null;
                 }
 
+                if (_storeGc != IntPtr.Zero)
+                {
+                    X11.XFreeGC(_xDisplay, _storeGc);
+                    _storeGc = IntPtr.Zero;
+                }
+
                 ReleaseRasterSurface();
                 _pixelCache.Clear();
                 X11.XCloseDisplay(_xDisplay);
@@ -1906,6 +1951,117 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
             return _windows.TryGetValue(handle, out window);
         }
 
+        // A host window with a backing store draws into its pixmap.
+        private IntPtr ResolveDrawable(IntPtr windowHandle)
+        {
+            return _topLevels.TryGetValue(windowHandle, out LinuxTopLevel? topLevel) && topLevel != null
+                ? topLevel.Drawable
+                : windowHandle;
+        }
+
+        // No clip and no GraphicsExpose. Copies between a store pixmap and its window, and fills a new pixmap.
+        private IntPtr EnsureStoreGraphicsContext()
+        {
+            if (_storeGc != IntPtr.Zero)
+                return _storeGc;
+
+            _storeGc = X11.XCreateGC(_xDisplay, X11.XRootWindow(_xDisplay, _screen), 0, IntPtr.Zero);
+            if (_storeGc != IntPtr.Zero)
+                X11.XSetGraphicsExposures(_xDisplay, _storeGc, 0);
+
+            return _storeGc;
+        }
+
+        // X11: a drawable side is at most 32767.
+        private const int MaxStoreExtent = short.MaxValue;
+
+        // Xlib reports a failed XCreatePixmap only to its error handler.
+        internal IntPtr TryResizeStore(IntPtr store, int oldWidth, int oldHeight, int width, int height)
+        {
+            IntPtr gc = EnsureStoreGraphicsContext();
+            if (gc == IntPtr.Zero || width > MaxStoreExtent || height > MaxStoreExtent)
+                return IntPtr.Zero;
+
+            uint depth = (uint)X11.XDefaultDepth(_xDisplay, _screen);
+            IntPtr created = X11.XCreatePixmap(_xDisplay, X11.XRootWindow(_xDisplay, _screen), (uint)width, (uint)height, depth);
+            if (created == IntPtr.Zero || X11.XGetGeometry(_xDisplay, created, out _, out _, out _, out _, out _, out _, out _) == 0)
+                return IntPtr.Zero;
+
+            X11.XSetForeground(_xDisplay, gc, _whitePixel);
+            X11.XFillRectangle(_xDisplay, created, gc, 0, 0, (uint)width, (uint)height);
+            if (store != IntPtr.Zero)
+            {
+                X11.XCopyArea(_xDisplay, store, created, gc, 0, 0, (uint)Math.Min(oldWidth, width), (uint)Math.Min(oldHeight, height), 0, 0);
+                X11.XFreePixmap(_xDisplay, store);
+            }
+
+            return created;
+        }
+
+        internal void FreeStore(IntPtr store)
+        {
+            if (store != IntPtr.Zero && _xDisplay != IntPtr.Zero)
+                X11.XFreePixmap(_xDisplay, store);
+        }
+
+        // With no background the server does not clear an exposed area before the store fills it.
+        internal void SetStoreBackground(IntPtr window, bool stored)
+        {
+            if (_xDisplay == IntPtr.Zero || window == IntPtr.Zero)
+                return;
+
+            if (stored)
+                X11.XSetWindowBackgroundPixmap(_xDisplay, window, IntPtr.Zero);
+            else
+                X11.XSetWindowBackground(_xDisplay, window, _whitePixel);
+        }
+
+        // Use in place through the owner's field.
+        private struct XStore
+        {
+            public IntPtr Pixmap { get; private set; }
+
+            private int _width;
+            private int _height;
+
+            public bool TryResize(LinuxWinManager manager, IntPtr window, int width, int height)
+            {
+                IntPtr resized = manager.TryResizeStore(Pixmap, _width, _height, width, height);
+                if (resized == IntPtr.Zero)
+                    return false;
+
+                if (Pixmap == IntPtr.Zero)
+                    manager.SetStoreBackground(window, true);
+
+                Pixmap = resized;
+                _width = width;
+                _height = height;
+                return true;
+            }
+
+            public void Release(LinuxWinManager manager, IntPtr window)
+            {
+                if (Pixmap == IntPtr.Zero)
+                    return;
+
+                manager.FreeStore(Pixmap);
+                manager.SetStoreBackground(window, false);
+                this = default;
+            }
+
+            public readonly void CopyTo(LinuxWinManager manager, IntPtr window, in GdiClipRect rect) => manager.CopyStore(Pixmap, window, rect);
+        }
+
+        internal void CopyStore(IntPtr store, IntPtr window, in GdiClipRect rect)
+        {
+            IntPtr gc = EnsureStoreGraphicsContext();
+            if (gc == IntPtr.Zero || store == IntPtr.Zero || rect.Right <= rect.Left || rect.Bottom <= rect.Top)
+                return;
+
+            X11.XCopyArea(_xDisplay, store, window, gc, rect.Left, rect.Top, (uint)(rect.Right - rect.Left), (uint)(rect.Bottom - rect.Top),
+                rect.Left, rect.Top);
+        }
+
         private IntPtr EnsureGraphicsContext(IntPtr drawable)
         {
             if (_gc != IntPtr.Zero)
@@ -1913,6 +2069,7 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
 
             _gc = X11.XCreateGC(_xDisplay, drawable, 0, IntPtr.Zero);
             _gcClip = null;
+            _gcExposures = true;
             if (_gc == IntPtr.Zero)
                 return _gc;
 
@@ -1969,6 +2126,15 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                 if (rented != null)
                     ArrayPool<X11.XRectangle>.Shared.Return(rented);
             }
+        }
+
+        private void SetGraphicsExposures(IntPtr gc, bool exposures)
+        {
+            if (_gcExposures == exposures)
+                return;
+
+            X11.XSetGraphicsExposures(_xDisplay, gc, exposures ? 1 : 0);
+            _gcExposures = exposures;
         }
 
         private void SetGraphicsFunction(IntPtr gc, int function)
@@ -2033,7 +2199,8 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
             if (_xDisplay == IntPtr.Zero || windowHandle == IntPtr.Zero)
                 return;
 
-            IntPtr gc = EnsureGraphicsContext(windowHandle);
+            IntPtr drawable = ResolveDrawable(windowHandle);
+            IntPtr gc = EnsureGraphicsContext(drawable);
             if (gc == IntPtr.Zero)
                 return;
 
@@ -2045,19 +2212,19 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
             {
                 case GdiPrimitiveKind.Line:
                     SetGraphicsForeground(gc, ResolvePixel(primitive.Pen.ColorRef));
-                    X11.XDrawLine(_xDisplay, windowHandle, gc, primitive.X1, primitive.Y1, primitive.X2, primitive.Y2);
+                    X11.XDrawLine(_xDisplay, drawable, gc, primitive.X1, primitive.Y1, primitive.X2, primitive.Y2);
                     break;
 
                 case GdiPrimitiveKind.FillRect:
-                    FillRect(windowHandle, gc, primitive);
+                    FillRect(drawable, gc, primitive);
                     break;
 
                 case GdiPrimitiveKind.Rectangle:
-                    FillAndOutline(windowHandle, gc, primitive, rounded: false);
+                    FillAndOutline(drawable, gc, primitive, rounded: false);
                     break;
 
                 case GdiPrimitiveKind.RoundRect:
-                    FillAndOutline(windowHandle, gc, primitive, rounded: true);
+                    FillAndOutline(drawable, gc, primitive, rounded: true);
                     break;
 
                 case GdiPrimitiveKind.Ellipse:
@@ -2066,13 +2233,13 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                         if (primitive.HasBrush)
                         {
                             SetGraphicsForeground(gc, ResolvePixel(primitive.Brush.ColorRef));
-                            X11.XFillArc(_xDisplay, windowHandle, gc, x, y, width, height, 0, 360 * 64);
+                            X11.XFillArc(_xDisplay, drawable, gc, x, y, width, height, 0, 360 * 64);
                         }
 
                         if (primitive.HasPen)
                         {
                             SetGraphicsForeground(gc, ResolvePixel(primitive.Pen.ColorRef));
-                            X11.XDrawArc(_xDisplay, windowHandle, gc, x, y, width, height, 0, 360 * 64);
+                            X11.XDrawArc(_xDisplay, drawable, gc, x, y, width, height, 0, 360 * 64);
                         }
 
                         break;
@@ -2080,17 +2247,22 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
 
                 case GdiPrimitiveKind.Polygon:
                 case GdiPrimitiveKind.Polyline:
-                    DrawPoly(windowHandle, gc, primitive);
+                    DrawPoly(drawable, gc, primitive);
                     break;
 
                 case GdiPrimitiveKind.Blit:
-                    DrawBlit(windowHandle, gc, primitive);
+                    DrawBlit(drawable, gc, primitive);
                     break;
 
+                // A copy inside a store pixmap needs no GraphicsExpose, which would name the pixmap.
                 case GdiPrimitiveKind.Copy:
                     if (primitive.X2 > primitive.X1 && primitive.Y2 > primitive.Y1)
-                        X11.XCopyArea(_xDisplay, windowHandle, windowHandle, gc, primitive.SourceX, primitive.SourceY,
+                    {
+                        SetGraphicsExposures(gc, drawable == windowHandle);
+                        X11.XCopyArea(_xDisplay, drawable, drawable, gc, primitive.SourceX, primitive.SourceY,
                             (uint)(primitive.X2 - primitive.X1), (uint)(primitive.Y2 - primitive.Y1), primitive.X1, primitive.Y1);
+                    }
+
                     break;
             }
         }
@@ -2344,7 +2516,8 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
             if (_xDisplay == IntPtr.Zero || windowHandle == IntPtr.Zero)
                 return;
 
-            IntPtr gc = EnsureGraphicsContext(windowHandle);
+            IntPtr drawable = ResolveDrawable(windowHandle);
+            IntPtr gc = EnsureGraphicsContext(drawable);
             if (gc == IntPtr.Zero)
                 return;
 
@@ -2353,7 +2526,7 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
             if ((options & ITextMetricsSupport.EtoOpaque) != 0 && rectRight > rectLeft && rectBottom > rectTop)
             {
                 SetGraphicsForeground(gc, ResolvePixel(backColor));
-                X11.XFillRectangle(_xDisplay, windowHandle, gc, rectLeft, rectTop, (uint)(rectRight - rectLeft), (uint)(rectBottom - rectTop));
+                X11.XFillRectangle(_xDisplay, drawable, gc, rectLeft, rectTop, (uint)(rectRight - rectLeft), (uint)(rectBottom - rectTop));
             }
 
             IntPtr fontStruct = string.IsNullOrEmpty(text) ? IntPtr.Zero : ResolveFont(font);
@@ -2364,13 +2537,13 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
             if (opaque)
             {
                 SetGraphicsForeground(gc, ResolvePixel(backColor));
-                X11.XFillRectangle(_xDisplay, windowHandle, gc, x, y, (uint)Math.Max(0, X11.XTextWidth(fontStruct, text, text.Length)),
+                X11.XFillRectangle(_xDisplay, drawable, gc, x, y, (uint)Math.Max(0, X11.XTextWidth(fontStruct, text, text.Length)),
                     (uint)Math.Max(0, metrics.Ascent + metrics.Descent));
             }
 
             SetGraphicsForeground(gc, ResolvePixel(textColor));
             X11.XSetFont(_xDisplay, gc, metrics.Fid);
-            X11.XDrawString(_xDisplay, windowHandle, gc, x, y + metrics.Ascent, text, text.Length);
+            X11.XDrawString(_xDisplay, drawable, gc, x, y + metrics.Ascent, text, text.Length);
         }
 
         public unsafe bool RasterizeText(IntPtr font, string text, Span<uint> pixels, int width, int height,
@@ -2629,7 +2802,7 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
             return true;
         }
 
-        private sealed class LinuxTopLevel : ITopLevelWindow
+        private sealed class LinuxTopLevel : ITopLevelWindow, IBackingStoreTarget
         {
             private readonly LinuxWinManager _manager;
             private readonly IntPtr _display;
@@ -2648,6 +2821,7 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
             private int _configuredWidth;
             private int _configuredHeight;
             private bool _cursorClipped;
+            private XStore _store;
 
             internal readonly ulong Guest;
             internal readonly bool OverrideRedirect;
@@ -2665,6 +2839,23 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
             }
 
             internal bool Maximized => _maximized;
+
+            internal IntPtr Drawable => _store.Pixmap != IntPtr.Zero ? _store.Pixmap : _window;
+
+            public BackingStore Store { get; set; }
+
+            public bool TryGetStoreSize(out int width, out int height)
+            {
+                width = _width;
+                height = _height;
+                return _window != IntPtr.Zero && !_hidden;
+            }
+
+            public bool TryResizeStore(int width, int height) => _window != IntPtr.Zero && _store.TryResize(_manager, _window, width, height);
+
+            public void ReleaseStore() => _store.Release(_manager, _window);
+
+            public void CopyToWindow(in GdiClipRect rect) => _store.CopyTo(_manager, _window, rect);
 
             public string Title
             {
@@ -2855,6 +3046,7 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                 if (_cursorClipped)
                     _manager.ConfinePointer(_window, false);
 
+                ReleaseStore();
                 _manager.ForgetTopLevel(_window);
                 X11.XDestroyWindow(_display, _window);
                 X11.XFlush(_display);
