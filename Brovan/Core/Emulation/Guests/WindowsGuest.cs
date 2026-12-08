@@ -2111,6 +2111,10 @@ namespace Brovan.Core.Emulation.Guests
 
         internal EmulatedThread CreateEmulatedThread(BinaryEmulator Instance, ulong StartAddress, string Name, ulong Parameter, ulong? StackSizeOverride, int BasePriority, uint CreateFlags, bool InitialThread, ulong StackCommitOverride = 0)
         {
+            // NT: PspInsertThread refuses a new thread once the process is terminating.
+            if (!InitialThread && Instance.WinHelper?.OwnProcess?.Exiting == true)
+                return null;
+
             ResolveLdrInitializeThunk(Instance);
             ResolveRtlUserThreadStart(Instance);
 

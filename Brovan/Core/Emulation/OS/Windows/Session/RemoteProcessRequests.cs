@@ -225,6 +225,9 @@ namespace Brovan.Core.Emulation.OS.Windows
                     if (Address == 0 || !Instance.IsRegionMapped(Address, 1))
                         return NTSTATUS.STATUS_INVALID_PARAMETER;
 
+                    if (Instance.WinHelper?.OwnProcess?.Exiting == true)
+                        return NTSTATUS.STATUS_PROCESS_IS_TERMINATING;
+
                     EmulatedThread Thread = Instance.Guest is WindowsGuest Guest
                         ? Guest.CreateEmulatedThread(Instance, Address, null, Argument, null, 8, 0, false)
                         : Instance.CreateEmulatedThread(Address, null, Argument, null);

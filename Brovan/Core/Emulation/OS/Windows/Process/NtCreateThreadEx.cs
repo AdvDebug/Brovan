@@ -126,6 +126,9 @@ namespace Brovan.Core.Emulation.OS.Windows
                 }
             }
 
+            if (Instance.WinHelper.OwnProcess.Exiting)
+                return NTSTATUS.STATUS_PROCESS_IS_TERMINATING;
+
             WindowsGuest Guest = Instance.Guest as WindowsGuest;
             ulong? StackOverride = CommitSize != 0 ? CommitSize : null;
             if (Guest != null)
