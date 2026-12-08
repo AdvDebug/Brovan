@@ -11,6 +11,8 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         private const uint SpiGetScreenSaveActive = 0x0010;
         private const uint SpiSetScreenSaveActive = 0x0011;
         private const uint SpiGetKeyboardDelay = 0x0016;
+        private const uint SpiGetNonClientMetrics = 0x0029;
+        private const uint NonClientMetricsSizeWithoutPadding = 500;
         private const uint SpiGetWorkArea = 0x0030;
         private const uint SpiGetHighContrast = 0x0042;
         private const uint SpiGetScreenReader = 0x0046;
@@ -151,6 +153,35 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                     if (ParameterPtr == 0 || !Instance.WinHelper.TryReadPointer(ParameterPtr + HighContrastSchemeOffset, out ulong SchemePtr)
                         || SchemePtr == 0 || !Instance.WinHelper.WriteZeroMemory(SchemePtr, HighContrastSchemeBytes)
                         || !TryWriteDwords(Instance, ParameterPtr + HighContrastFlagsOffset, Flags))
+                    {
+                        Instance.SetLastWinError(Win32kHelper.ERROR_NOACCESS);
+                        break;
+                    }
+
+                    Instance.SetRawSyscallReturn(1);
+                    return NTSTATUS.STATUS_SUCCESS;
+                }
+
+                case SpiGetNonClientMetrics:
+                {
+                    // NT: user32 passes cbSize, and the size before iPaddedBorderWidth is still accepted.
+                    uint Size = Instance.WinHelper.GetArg32(1);
+                    if (Size != WinSysHelper.NonClientMetricsSize && Size != NonClientMetricsSizeWithoutPadding)
+                    {
+                        Instance.SetLastWinError(Win32kHelper.ERROR_INVALID_PARAMETER);
+                        break;
+                    }
+
+                    Span<byte> Metrics = stackalloc byte[WinSysHelper.NonClientMetricsSize];
+                    Metrics.Clear();
+                    if (ParameterPtr == 0 || !Instance.ReadMemory(ParameterPtr, Metrics.Slice(0, sizeof(uint))))
+                    {
+                        Instance.SetLastWinError(Win32kHelper.ERROR_NOACCESS);
+                        break;
+                    }
+
+                    Instance.WinHelper.WriteNonClientMetrics(Metrics, Win32kDpi.GetEffectiveDpi(Instance));
+                    if (!Instance.WriteMemory(ParameterPtr, Metrics.Slice(0, (int)Size)))
                     {
                         Instance.SetLastWinError(Win32kHelper.ERROR_NOACCESS);
                         break;
