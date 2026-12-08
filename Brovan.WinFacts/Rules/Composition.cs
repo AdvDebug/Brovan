@@ -200,7 +200,7 @@ namespace Brovan.WinFacts.Rules
 
         protected override string UnknownVersion => "null";
 
-        protected override (ushort Build, ushort Revision)[] RunVersions { get; } = { (26100, 1), (26100, 9711) };
+        protected override (PeMachine Machine, ushort Build, ushort Revision)[] RunVersions { get; } = { (PeMachine.x64, 26100, 1), (PeMachine.x64, 26100, 9711) };
 
         internal override string Extract(VersionInputs Inputs)
         {

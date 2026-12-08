@@ -33,21 +33,22 @@ namespace Brovan.WinFacts
                 if (Options.Group != null && Group.Name != Options.Group)
                     continue;
 
-                List<FileBuild> Builds = Winbindex.Read(Client, Group.KeyFile).Where(Build => Options.Versions?.Contains(Build.Version) != false).ToList();
+                List<FileBuild> Builds = Winbindex.Read(Client, Group.KeyFile)
+                    .Where(Build => Group.Machines.Contains(Build.Machine) && Options.Versions?.Contains(Build.Version) != false).ToList();
 
                 List<VersionResult> Results = new(Builds.Count);
                 foreach (FileBuild Build in Builds)
                 {
                     VersionResult Result = Extract(Group, Server, Build, Options.Cache);
                     Results.Add(Result);
-                    Console.Error.WriteLine($"{Group.Name} {Build.Version}: {Result.Error ?? "ok"}");
+                    Console.Error.WriteLine($"{Group.Name} {Group.Describe(Build.Version, Build.Machine)}: {Result.Error ?? "ok"}");
                 }
 
                 Results = SettleDuplicates(Results);
                 if (Options.Versions != null && !Options.Write)
                 {
                     foreach (VersionResult Result in Results)
-                        Console.WriteLine($"{Result.Version}: {Result.Error ?? Result.Facts}");
+                        Console.WriteLine($"{Group.Describe(Result.Version, Result.Machine)}: {Result.Error ?? Result.Facts}");
 
                     continue;
                 }
@@ -84,7 +85,7 @@ namespace Brovan.WinFacts
             if (Binary == null)
             {
                 Available = false;
-                Result = new VersionResult(Build.Build, Build.Revision, null, "not on the symbol server");
+                Result = new VersionResult(Build.Build, Build.Revision, Build.Machine, null, "not on the symbol server");
             }
             else
             {
@@ -93,6 +94,9 @@ namespace Brovan.WinFacts
                 try
                 {
                     PeImage Image = PeImage.Open(Binary);
+                    if (Image.Machine != Build.Machine)
+                        throw new FactException("the index and the image header name different machines");
+
                     Version = Image.FileVersion() ?? throw new FactException("no version resource");
                     IByteSource Pdb = Image.PdbName == null ? null : Server.OpenPdb(Image.PdbName, Image.PdbGuid, Image.PdbAge);
                     if (Pdb == null)
@@ -103,11 +107,11 @@ namespace Brovan.WinFacts
 
                     PdbPublics Publics = PdbPublics.Open(Pdb, Image);
                     string Facts = Group.Extract(new VersionInputs(Version.Build, Version.Revision, Image, Publics));
-                    Result = new VersionResult(Version.Build, Version.Revision, Facts, null);
+                    Result = new VersionResult(Version.Build, Version.Revision, Build.Machine, Facts, null);
                 }
                 catch (Exception Error) when (Error is FactException or InvalidDataException)
                 {
-                    Result = new VersionResult(Version.Build, Version.Revision, null, Error.Message);
+                    Result = new VersionResult(Version.Build, Version.Revision, Build.Machine, null, Error.Message);
                 }
             }
 
@@ -124,7 +128,7 @@ namespace Brovan.WinFacts
         private static List<VersionResult> SettleDuplicates(List<VersionResult> Results)
         {
             List<VersionResult> Settled = new();
-            foreach (IGrouping<string, VersionResult> Same in Results.GroupBy(Result => Result.Version))
+            foreach (IGrouping<(PeMachine, string), VersionResult> Same in Results.GroupBy(Result => (Result.Machine, Result.Version)))
             {
                 List<VersionResult> Copies = Same.ToList();
                 if (Copies.All(Copy => Copy.Facts == Copies[0].Facts && Copy.Error == Copies[0].Error))
@@ -146,7 +150,7 @@ namespace Brovan.WinFacts
             {
                 Report.Append('\n');
                 foreach (VersionResult Result in Left)
-                    Report.Append($"- {Result.Version}: {Result.Error}\n");
+                    Report.Append($"- {Group.Describe(Result.Version, Result.Machine)}: {Result.Error}\n");
             }
 
             Report.Append('\n');

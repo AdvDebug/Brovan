@@ -1,9 +1,10 @@
 using System.IO.Compression;
 using System.Text.Json;
+using Brovan.WinFacts.Readers;
 
 namespace Brovan.WinFacts.Sources
 {
-    internal sealed record FileBuild(string FileName, ushort Build, ushort Revision, uint Timestamp, uint VirtualSize)
+    internal sealed record FileBuild(string FileName, ushort Build, ushort Revision, uint Timestamp, uint VirtualSize, PeMachine Machine)
     {
         internal string Version => $"{Build}.{Revision}";
     }
@@ -11,7 +12,6 @@ namespace Brovan.WinFacts.Sources
     internal static class Winbindex
     {
         private const string IndexUrl = "https://winbindex.m417z.com/data/by_filename_compressed/{0}.json.gz";
-        private const ushort MachineAmd64 = 0x8664;
 
         internal static IReadOnlyList<FileBuild> Read(HttpClient Client, string FileName)
         {
@@ -27,15 +27,15 @@ namespace Brovan.WinFacts.Sources
                     || !Info.TryGetProperty("machineType", out JsonElement Machine))
                     continue;
 
-                if (!TryParseVersion(VersionText.GetString(), out ushort Build, out ushort Revision) || Machine.GetInt32() != MachineAmd64
+                if (!TryParseVersion(VersionText.GetString(), out ushort Build, out ushort Revision)
                     || !Entry.Value.TryGetProperty("windowsVersions", out JsonElement Releases))
                     continue;
 
                 if (Releases.EnumerateObject().Any(Release => Release.Name.StartsWith("11-", StringComparison.Ordinal) && Release.Value.EnumerateObject().Any()))
-                    Builds.Add(new FileBuild(FileName, Build, Revision, Timestamp.GetUInt32(), Size.GetUInt32()));
+                    Builds.Add(new FileBuild(FileName, Build, Revision, Timestamp.GetUInt32(), Size.GetUInt32(), (PeMachine)Machine.GetUInt16()));
             }
 
-            Builds.Sort((A, B) => (A.Build, A.Revision).CompareTo((B.Build, B.Revision)));
+            Builds.Sort((A, B) => (A.Build, A.Revision, A.Machine).CompareTo((B.Build, B.Revision, B.Machine)));
             return Builds;
         }
 

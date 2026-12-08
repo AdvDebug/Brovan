@@ -5,6 +5,13 @@ using Brovan.WinFacts.Sources;
 
 namespace Brovan.WinFacts.Readers
 {
+    // The names are the guest architectures a generated Find takes.
+    internal enum PeMachine : ushort
+    {
+        x86 = 0x14C,
+        x64 = 0x8664,
+    }
+
     internal readonly record struct PeSection(string Name, uint VirtualAddress, uint VirtualSize, uint RawOffset, uint RawSize, uint Characteristics)
     {
         private const uint Writable = 0x80000000;
@@ -27,6 +34,7 @@ namespace Brovan.WinFacts.Readers
         private readonly IByteSource Source;
 
         internal bool Is64 { get; }
+        internal PeMachine Machine { get; }
         internal ulong ImageBase { get; }
         internal uint SizeOfImage { get; }
         internal IReadOnlyList<PeSection> Sections { get; }
@@ -37,9 +45,10 @@ namespace Brovan.WinFacts.Readers
 
         private readonly (uint Rva, uint Size)[] Directories;
 
-        private PeImage(IByteSource Source, bool Is64, ulong ImageBase, uint SizeOfImage, uint SizeOfHeaders, List<PeSection> Sections, (uint, uint)[] Directories)
+        private PeImage(IByteSource Source, PeMachine Machine, bool Is64, ulong ImageBase, uint SizeOfImage, uint SizeOfHeaders, List<PeSection> Sections, (uint, uint)[] Directories)
         {
             this.Source = Source;
+            this.Machine = Machine;
             this.Is64 = Is64;
             this.ImageBase = ImageBase;
             this.SizeOfImage = SizeOfImage;
@@ -96,7 +105,7 @@ namespace Brovan.WinFacts.Readers
                     BinaryPrimitives.ReadUInt32LittleEndian(Entry.Slice(16)), BinaryPrimitives.ReadUInt32LittleEndian(Entry.Slice(36))));
             }
 
-            PeImage Image = new(Source, Is64, ImageBase, SizeOfImage, SizeOfHeaders, Sections, Directories);
+            PeImage Image = new(Source, (PeMachine)BinaryPrimitives.ReadUInt16LittleEndian(Nt.AsSpan(4)), Is64, ImageBase, SizeOfImage, SizeOfHeaders, Sections, Directories);
             Image.ReadCodeView();
             return Image;
         }

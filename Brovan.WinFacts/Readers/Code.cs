@@ -71,7 +71,7 @@ namespace Brovan.WinFacts.Readers
 
                     if (Flow == FlowControl.IndirectBranch)
                     {
-                        if (Instruction.Op0Kind == OpKind.Register && Function.TryReadTable(Image, Instruction, out JumpTable Table))
+                        if (Instruction.Op0Kind is OpKind.Register or OpKind.Memory && Function.TryReadTable(Image, Instruction, out JumpTable Table))
                         {
                             Function.Tables.Add(Table);
                             Function.Next[Instruction.IP] = Table.Targets.Distinct().ToArray();
@@ -137,6 +137,89 @@ namespace Brovan.WinFacts.Readers
             return null;
         }
 
+        internal List<(ulong Ip, int Offset, int Bytes)> ReadsThrough(ulong Start, Register Base, bool Is64)
+        {
+            InstructionInfoFactory Info = new();
+            List<(ulong, int, int)> Reads = new();
+            foreach ((ulong Ip, HashSet<Register> Holding) in Aliases(Start, Base, Is64))
+            {
+                foreach (UsedMemory Memory in Info.GetInfo(ByAddress[Ip]).GetUsedMemory())
+                {
+                    if (Memory.Access is OpAccess.Read or OpAccess.ReadWrite or OpAccess.CondRead or OpAccess.ReadCondWrite &&
+                        Holding.Contains(Memory.Base.GetFullRegister()) && Memory.Index == Register.None)
+                        Reads.Add((Ip, (int)Memory.Displacement, Memory.MemorySize.GetSize()));
+                }
+            }
+
+            return Reads;
+        }
+
+        // The registers that hold Value's value at Start, per instruction, on any path until they are written. The value also
+        // moves through frame slots addressed by the frame pointer, which 32-bit code spills registers to.
+        internal Dictionary<ulong, HashSet<Register>> Aliases(ulong Start, Register Value, bool Is64)
+        {
+            Register[] Volatile = Is64 ? VolatileRegisters64 : VolatileRegisters32;
+            InstructionInfoFactory Info = new();
+            Dictionary<ulong, HashSet<Register>> Holding = new();
+            HashSet<(ulong, string)> Seen = new();
+            Stack<(ulong Ip, HashSet<Register> Aliases, HashSet<long> Slots)> Pending = new();
+            Pending.Push((Start, new HashSet<Register> { Value.GetFullRegister() }, new HashSet<long>()));
+            while (Pending.Count > 0)
+            {
+                (ulong Ip, HashSet<Register> Aliases, HashSet<long> Slots) = Pending.Pop();
+                if (Aliases.Count + Slots.Count == 0 || !ByAddress.TryGetValue(Ip, out Instruction Instruction)
+                    || !Seen.Add((Ip, string.Join(",", Aliases.Order()) + "|" + string.Join(",", Slots.Order()))))
+                    continue;
+
+                if (!Holding.TryGetValue(Ip, out HashSet<Register> Here))
+                    Holding[Ip] = Here = new HashSet<Register>();
+
+                Here.UnionWith(Aliases);
+                InstructionInfo Used = Info.GetInfo(Instruction);
+                HashSet<Register> After = new(Aliases);
+                HashSet<long> SlotsAfter = new(Slots);
+                bool Move = Instruction.Mnemonic == Mnemonic.Mov;
+                bool FromAlias = Move && Instruction.Op1Kind == OpKind.Register && Instruction.Op1Register.GetSize() >= 4 &&
+                    Aliases.Contains(Instruction.Op1Register.GetFullRegister());
+                bool FromSlot = Move && Instruction.Op1Kind == OpKind.Memory && IsFrameSlot(Instruction) && Slots.Contains((long)Instruction.MemoryDisplacement64);
+                if (Move && Instruction.Op0Kind == OpKind.Memory && IsFrameSlot(Instruction))
+                {
+                    if (FromAlias)
+                        SlotsAfter.Add((long)Instruction.MemoryDisplacement64);
+                    else
+                        SlotsAfter.Remove((long)Instruction.MemoryDisplacement64);
+                }
+
+                foreach (UsedRegister Register in Used.GetUsedRegisters())
+                {
+                    if (Register.Access is OpAccess.Write or OpAccess.ReadWrite or OpAccess.CondWrite or OpAccess.ReadCondWrite)
+                        After.Remove(Register.Register.GetFullRegister());
+                }
+
+                if (Move && Instruction.Op0Kind == OpKind.Register && Instruction.Op0Register.GetSize() >= 4 &&
+                    (FromSlot || FromAlias && Instruction.Op0Register.GetSize() == Instruction.Op1Register.GetSize()))
+                    After.Add(Instruction.Op0Register.GetFullRegister());
+
+                if (Instruction.FlowControl is FlowControl.Call or FlowControl.IndirectCall)
+                    After.ExceptWith(Volatile);
+
+                foreach (ulong Successor in Next[Ip])
+                    Pending.Push((Successor, After, SlotsAfter));
+            }
+
+            return Holding;
+        }
+
+        private static bool IsFrameSlot(in Instruction Instruction)
+            => Instruction.MemoryBase is Register.EBP or Register.RBP && Instruction.MemoryIndex == Register.None;
+
+        private static readonly Register[] VolatileRegisters64 =
+            { Register.RAX, Register.RCX, Register.RDX, Register.R8, Register.R9, Register.R10, Register.R11 };
+
+        private static readonly Register[] VolatileRegisters32 = { Register.RAX, Register.RCX, Register.RDX };
+
+        internal HashSet<ulong> Reachable(ulong From) => Reach(From, null);
+
         private HashSet<ulong> Reach(ulong From, ulong? Excluded)
         {
             HashSet<ulong> Seen = new();
@@ -156,14 +239,59 @@ namespace Brovan.WinFacts.Readers
         }
 
         // MSVC x64: cmp idx, n / ja default / lea base, [__ImageBase] / mov r32, [base + idx*4 + table] / add r, base / jmp r.
+        // MSVC x86: cmp idx, n / ja default / jmp [idx*4 + table], whose entries are addresses.
         private bool TryReadTable(PeImage Image, in Instruction Jump, out JumpTable Table)
         {
             Table = null;
             int Index = ByAddress.IndexOfKey(Jump.IP);
+            bool Absolute = Jump.Op0Kind == OpKind.Memory;
+            Register Case;
+            uint TableRva;
+            if (Absolute)
+            {
+                if (Image.Is64 || Jump.MemoryBase != Register.None || Jump.MemoryIndexScale != 4 || Jump.MemoryDisplacement32 < Image.ImageBase)
+                    return false;
+
+                Case = Jump.MemoryIndex;
+                TableRva = (uint)(Jump.MemoryDisplacement32 - Image.ImageBase);
+            }
+            else if (!TryReadTableLoad(Jump, Index, out Case, out TableRva))
+            {
+                return false;
+            }
+
+            uint? Count = null;
+            for (int i = Index - 1; i >= Math.Max(0, Index - 12); i--)
+            {
+                Instruction Previous = ByAddress.Values[i];
+                if (Previous.Mnemonic == Mnemonic.Cmp && Previous.Op0Kind == OpKind.Register &&
+                    Previous.Op0Register.GetFullRegister() == Case.GetFullRegister() && Previous.Op1Kind.IsImmediate())
+                {
+                    Count = (uint)Previous.GetImmediate(1) + 1;
+                    break;
+                }
+            }
+
+            if (Count is not uint Entries || Entries > MaxTableEntries)
+                return false;
+
+            List<ulong> Targets = new((int)Entries);
+            for (uint i = 0; i < Entries; i++)
+            {
+                uint Entry = Image.ReadUInt32(TableRva + i * 4);
+                Targets.Add(Absolute ? Entry : Image.ImageBase + Entry);
+            }
+
+            Table = new JumpTable(Jump.IP, Case, Targets);
+            return true;
+        }
+
+        private bool TryReadTableLoad(in Instruction Jump, int Index, out Register Case, out uint TableRva)
+        {
             Register Target = Jump.Op0Register;
             Register Base = Register.None;
-            Register Case = Register.None;
-            uint TableRva = 0;
+            Case = Register.None;
+            TableRva = 0;
             for (int i = Index - 1; i >= Math.Max(0, Index - 8); i--)
             {
                 Instruction Previous = ByAddress.Values[i];
@@ -184,30 +312,7 @@ namespace Brovan.WinFacts.Readers
                 }
             }
 
-            if (Case == Register.None)
-                return false;
-
-            uint? Count = null;
-            for (int i = Index - 1; i >= Math.Max(0, Index - 12); i--)
-            {
-                Instruction Previous = ByAddress.Values[i];
-                if (Previous.Mnemonic == Mnemonic.Cmp && Previous.Op0Kind == OpKind.Register &&
-                    Previous.Op0Register.GetFullRegister() == Case.GetFullRegister() && Previous.Op1Kind.IsImmediate())
-                {
-                    Count = (uint)Previous.GetImmediate(1) + 1;
-                    break;
-                }
-            }
-
-            if (Count is not uint Entries || Entries > MaxTableEntries)
-                return false;
-
-            List<ulong> Targets = new((int)Entries);
-            for (uint i = 0; i < Entries; i++)
-                Targets.Add(Image.ImageBase + Image.ReadUInt32(TableRva + i * 4));
-
-            Table = new JumpTable(Jump.IP, Case, Targets);
-            return true;
+            return Case != Register.None;
         }
     }
 

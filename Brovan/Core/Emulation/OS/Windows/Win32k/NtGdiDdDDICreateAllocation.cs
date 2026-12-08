@@ -30,17 +30,6 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         private const uint FlagZeroed = 0x4000;
 
         // The checks follow WarpKMCreateAllocation and WARPKMALLOCATION::Initialize.
-        private const int WarpAllocationSize = 96;
-        private const int OffsetWarpWidth = 4;
-        private const int OffsetWarpHeight = 8;
-        private const int OffsetWarpDepth = 12;
-        private const int OffsetWarpFormat = 16;
-        private const int OffsetWarpPitch = 20;
-        private const int OffsetWarpBytes = 24;
-        private const int OffsetWarpFlags = 88;
-        private const uint WarpKindBuffer = 1;
-        private const uint WarpFlagsSingleRow = 0x410000;
-        private const uint WarpFlagsPresentEvents = 0x11;
         private const uint MaxWidth = 0x800000;
         private const uint MaxHeight = 0x800000;
         private const uint MaxDepth = 0x800;
@@ -95,16 +84,16 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             if (WinSysHelper.ReadPointerField(Info.Slice(OffsetSystemMem), 0, (uint)PointerSize) != 0 || BinaryPrimitives.ReadUInt32LittleEndian(Info.Slice(OffsetInfoFlags)) != 0)
                 return Instance.WinUnimplemented;
 
-            Span<byte> Warp = stackalloc byte[WarpAllocationSize];
-            if (BinaryPrimitives.ReadUInt32LittleEndian(Info.Slice(OffsetPrivateSize)) != WarpAllocationSize
+            Span<byte> Warp = stackalloc byte[WarpAllocationLayout.Size];
+            if (BinaryPrimitives.ReadUInt32LittleEndian(Info.Slice(OffsetPrivateSize)) != WarpAllocationLayout.Size
                 || !Instance.ReadMemory(WinSysHelper.ReadPointerField(Info.Slice(OffsetPrivate), 0, (uint)PointerSize), Warp))
                 return NTSTATUS.STATUS_INVALID_PARAMETER;
 
-            uint WarpFlags = BinaryPrimitives.ReadUInt32LittleEndian(Warp.Slice(OffsetWarpFlags));
-            if ((WarpFlags & WarpFlagsPresentEvents) != 0)
+            uint WarpFlags = BinaryPrimitives.ReadUInt32LittleEndian(Warp.Slice(WarpAllocationLayout.OffsetFlags));
+            if ((WarpFlags & WarpAllocationLayout.FlagsPresentEvents) != 0)
                 return Instance.WinUnimplemented;
 
-            uint WarpBytes = BinaryPrimitives.ReadUInt32LittleEndian(Warp.Slice(OffsetWarpBytes));
+            uint WarpBytes = BinaryPrimitives.ReadUInt32LittleEndian(Warp.Slice(WarpAllocationLayout.OffsetBytes));
             if (WarpBytes == 0 || !IsValidShape(Warp, WarpFlags))
                 return NTSTATUS.STATUS_INVALID_PARAMETER;
 
@@ -125,10 +114,10 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             if (!DxgkStorage.TryCreate(Instance, Process, Instance.AlignToPageSize(WarpBytes), out DxgkStorage Storage))
                 return NTSTATUS.STATUS_NO_MEMORY;
 
-            Storage.Width = BinaryPrimitives.ReadUInt32LittleEndian(Warp.Slice(OffsetWarpWidth));
-            Storage.Height = BinaryPrimitives.ReadUInt32LittleEndian(Warp.Slice(OffsetWarpHeight));
-            Storage.Format = BinaryPrimitives.ReadUInt32LittleEndian(Warp.Slice(OffsetWarpFormat));
-            Storage.Pitch = BinaryPrimitives.ReadUInt32LittleEndian(Warp.Slice(OffsetWarpPitch));
+            Storage.Width = BinaryPrimitives.ReadUInt32LittleEndian(Warp.Slice(WarpAllocationLayout.OffsetWidth));
+            Storage.Height = BinaryPrimitives.ReadUInt32LittleEndian(Warp.Slice(WarpAllocationLayout.OffsetHeight));
+            Storage.Format = BinaryPrimitives.ReadUInt32LittleEndian(Warp.Slice(WarpAllocationLayout.OffsetFormat));
+            Storage.Pitch = BinaryPrimitives.ReadUInt32LittleEndian(Warp.Slice(WarpAllocationLayout.OffsetPitch));
 
             DxgkResource Resource = null;
             if (CreateResource)
@@ -181,10 +170,10 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         private static bool IsValidShape(ReadOnlySpan<byte> Warp, uint WarpFlags)
         {
             uint Kind = BinaryPrimitives.ReadUInt32LittleEndian(Warp);
-            uint Width = BinaryPrimitives.ReadUInt32LittleEndian(Warp.Slice(OffsetWarpWidth));
-            uint Height = BinaryPrimitives.ReadUInt32LittleEndian(Warp.Slice(OffsetWarpHeight));
-            uint Depth = BinaryPrimitives.ReadUInt32LittleEndian(Warp.Slice(OffsetWarpDepth));
-            return Kind == WarpKindBuffer || (WarpFlags & WarpFlagsSingleRow) != 0
+            uint Width = BinaryPrimitives.ReadUInt32LittleEndian(Warp.Slice(WarpAllocationLayout.OffsetWidth));
+            uint Height = BinaryPrimitives.ReadUInt32LittleEndian(Warp.Slice(WarpAllocationLayout.OffsetHeight));
+            uint Depth = BinaryPrimitives.ReadUInt32LittleEndian(Warp.Slice(WarpAllocationLayout.OffsetDepth));
+            return Kind == WarpAllocationLayout.KindBuffer || (WarpFlags & WarpAllocationLayout.FlagsSingleRow) != 0
                 ? Height == 1 && Depth == 1
                 : Width - 1 < MaxWidth && Height - 1 < MaxHeight && Depth - 1 < MaxDepth;
         }
