@@ -2169,26 +2169,44 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             IntersectClip(Target, Bounds);
         }
 
-        internal static bool CopyBitmapBitsIn(BinaryEmulator Instance, in Win32kBitmap Bitmap, ulong SourceAddress)
+        // NT: CreateBitmap, GetBitmapBits and SetBitmapBits move WORD aligned scanlines, top row first.
+        internal static uint GetBitmapBitsSize(in Win32kBitmap Bitmap)
         {
-            if (SourceAddress == 0 || !Instance.IsRegionMapped(SourceAddress, Bitmap.BitsSize))
-                return false;
+            return (uint)GetBitmapStride(Bitmap.Width, Bitmap.Planes, Bitmap.BitsPerPixel, false) * (uint)Bitmap.Height;
+        }
 
-            Span<byte> Chunk = Instance.WinHelper.Shared.GetSpan(BitmapCopyChunkBytes);
-            for (uint Copied = 0; Copied < Bitmap.BitsSize;)
+        internal static uint CopyBitmapBits(BinaryEmulator Instance, in Win32kBitmap Bitmap, ulong Buffer, uint Count, bool IntoBitmap)
+        {
+            uint RowBytes = (uint)GetBitmapStride(Bitmap.Width, Bitmap.Planes, Bitmap.BitsPerPixel, false);
+            uint Size = Math.Min(Count, GetBitmapBitsSize(Bitmap));
+            if (Buffer == 0 || Size == 0)
+                return 0;
+
+            Span<byte> Chunk = Instance.WinHelper.Shared.GetSpan(Math.Min(BitmapCopyChunkBytes, Size));
+            uint Done = 0;
+            for (int Row = 0; Done < Size; Row++)
             {
-                int Size = (int)Math.Min(BitmapCopyChunkBytes, Bitmap.BitsSize - Copied);
-                Span<byte> Slice = Chunk.Slice(0, Size);
-                if (!Instance.ReadMemory(SourceAddress + Copied, Slice, (uint)Size))
-                    return false;
+                ulong RowAddress = BitmapRowAddress(Bitmap, Row);
+                uint RowSize = Math.Min(RowBytes, Size - Done);
+                for (uint Offset = 0; Offset < RowSize;)
+                {
+                    int Part = (int)Math.Min(BitmapCopyChunkBytes, RowSize - Offset);
+                    Span<byte> Slice = Chunk.Slice(0, Part);
+                    ulong Guest = Buffer + Done + Offset;
+                    ulong Bits = RowAddress + Offset;
+                    if (!Instance.ReadMemory(IntoBitmap ? Guest : Bits, Slice, (uint)Part))
+                        return 0;
 
-                if (!Instance.WriteMemory(Bitmap.BitsAddress + Copied, Slice))
-                    return false;
+                    if (!Instance.WriteMemory(IntoBitmap ? Bits : Guest, Slice))
+                        return 0;
 
-                Copied += (uint)Size;
+                    Offset += (uint)Part;
+                }
+
+                Done += RowSize;
             }
 
-            return true;
+            return Size;
         }
 
         internal const int BitmapCoreHeaderSize = 12;
