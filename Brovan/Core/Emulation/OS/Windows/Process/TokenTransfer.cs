@@ -7,7 +7,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 {
     internal static class TokenTransfer
     {
-        private const ushort Version = 1;
+        private const ushort Version = 2;
 
         internal const int MaxFormBytes = 0x10000;
         private const int MaxCapabilities = 256;
@@ -19,7 +19,10 @@ namespace Brovan.Core.Emulation.OS.Windows
         private const byte RestrictedFlag = 0x2;
 
         // Null for a form the reader would refuse, so a writer never sends one.
-        internal static byte[] Write(WinToken Token)
+        internal static byte[] Write(WinToken Token) => Write(Token, Token.Revision);
+
+        // Revision is the one the caller read, so the form and the caller agree on it.
+        internal static byte[] Write(WinToken Token, TokenRevision Revision)
         {
             Writer Out = new Writer();
             Out.UInt16(Version);
@@ -29,9 +32,27 @@ namespace Brovan.Core.Emulation.OS.Windows
             Out.Byte((byte)((Token.EffectiveOnly ? EffectiveOnlyFlag : 0) | (Token.IsRestricted ? RestrictedFlag : 0)));
             Out.UInt32(Token.SessionId);
             Out.UInt64(Token.TokenId);
-            Out.UInt64(Token.ModifiedId);
+            Out.UInt64(Revision.ModifiedId);
+            Out.UInt64(Revision.Masks.Present);
+            Out.UInt64(Revision.Masks.Enabled);
+            Out.UInt64(Revision.Masks.EnabledByDefault);
             Out.UInt32(Token.AppContainerNumber);
+
+            GroupOverlay Groups = Revision.Groups;
+            Out.Byte((byte)(Groups != null ? 1 : 0));
+            if (Groups != null)
+            {
+                Out.Byte((byte)Groups.Count);
+                for (int Entry = 0; Entry < Groups.Count; Entry++)
+                {
+                    Out.Byte(Groups.IndexAt(Entry));
+                    Out.UInt32(Groups.AttributesAt(Entry));
+                }
+            }
+
             Out.Bytes(Token.IsAppContainer ? Token.AppContainerSid.AsSpan() : default);
+            Out.Bytes(Token.ServiceLogon?.ServiceSid);
+            Out.Bytes(Token.ServiceLogon?.LogonSid);
 
             Out.UInt16((ushort)Token.CapabilitySids.Length);
             foreach (ImmutableArray<byte> Capability in Token.CapabilitySids)
@@ -61,7 +82,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         }
 
         // Form must be a private host copy, never memory that another process can still write.
-        internal static bool TryRead(ReadOnlySpan<byte> Form, ulong OwningProcessId, out WinToken Token)
+        internal static bool TryRead(ReadOnlySpan<byte> Form, ulong OwningProcessId, out WinToken Token, bool LaunchSnapshot = false)
         {
             Token = null;
             if (Form.Length > MaxFormBytes)
@@ -73,6 +94,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             if (!In.Byte(out byte UserValue) || !In.Byte(out byte TypeValue) || !In.Byte(out byte LevelValue) || !In.Byte(out byte Flags)
                 || !In.UInt32(out uint SessionId) || !In.UInt64(out ulong TokenId) || !In.UInt64(out ulong ModifiedId)
+                || !In.UInt64(out ulong Present) || !In.UInt64(out ulong Enabled) || !In.UInt64(out ulong EnabledByDefault)
                 || !In.UInt32(out uint AppContainerNumber))
                 return false;
 
@@ -90,10 +112,47 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (TokenId < SessionIds.FirstLuid || ModifiedId < SessionIds.FirstLuid)
                 return false;
 
+            PrivilegeMasks Privileges = new PrivilegeMasks(Present, Enabled, EnabledByDefault);
+            if (!Privileges.IsValid)
+                return false;
+
+            Span<byte> GroupIndexes = stackalloc byte[GroupOverlay.MaxGroups];
+            Span<uint> GroupAttributes = stackalloc uint[GroupOverlay.MaxGroups];
+            int GroupCount = -1;
+            if (!In.Byte(out byte HasGroups) || HasGroups > 1)
+                return false;
+            if (HasGroups == 1)
+            {
+                if (!In.Byte(out byte Count) || Count > GroupOverlay.MaxGroups)
+                    return false;
+                for (int Entry = 0; Entry < Count; Entry++)
+                {
+                    if (!In.Byte(out GroupIndexes[Entry]) || !In.UInt32(out GroupAttributes[Entry]))
+                        return false;
+                }
+                GroupCount = Count;
+            }
+
             if (!In.Bytes(out ReadOnlySpan<byte> AppContainer))
                 return false;
             if (AppContainer.IsEmpty ? AppContainerNumber != 0 : !NtQueryInformationToken.IsValidSid(AppContainer))
                 return false;
+
+            // Only a SYSTEM token has a service logon, with both SIDs in the shape ServiceLogon.For gives, and no AppContainer.
+            if (!In.Bytes(out ReadOnlySpan<byte> ServiceSid) || !In.Bytes(out ReadOnlySpan<byte> LogonSid) || ServiceSid.IsEmpty != LogonSid.IsEmpty)
+                return false;
+            if (!ServiceSid.IsEmpty && (User != User.System || !AppContainer.IsEmpty || !IsNtSid(ServiceSid, 6, 80) || !IsNtSid(LogonSid, 3, 5)))
+                return false;
+
+            ServiceLogon Logon = ServiceSid.IsEmpty ? null : new ServiceLogon(ServiceSid.ToArray(), LogonSid.ToArray());
+            TokenGroup[] BaseGroups = NtQueryInformationToken.BaseGroupsOf(User, !AppContainer.IsEmpty, Logon);
+            GroupOverlay Groups = null;
+            if (GroupCount >= 0)
+            {
+                if (!GroupOverlay.IsReachable(BaseGroups, GroupIndexes.Slice(0, GroupCount), GroupAttributes.Slice(0, GroupCount)))
+                    return false;
+                Groups = GroupOverlay.Create(BaseGroups, GroupIndexes.Slice(0, GroupCount), GroupAttributes.Slice(0, GroupCount));
+            }
 
             if (!In.UInt16(out ushort CapabilityCount) || CapabilityCount > MaxCapabilities)
                 return false;
@@ -164,9 +223,18 @@ namespace Brovan.Core.Emulation.OS.Windows
                 AppContainerNumber = AppContainerNumber,
                 CapabilitySids = Capabilities.MoveToImmutable(),
                 SecurityAttributes = Attributes.MoveToImmutable(),
+                InitialPrivileges = Privileges,
+                InitialGroups = Groups,
+                IsLaunchSnapshot = LaunchSnapshot,
+                ServiceLogon = Logon,
             };
             return true;
         }
+
+        // S-1-5-First-..., with Count sub-authorities.
+        private static bool IsNtSid(ReadOnlySpan<byte> Sid, int Count, uint First)
+            => NtQueryInformationToken.IsValidSid(Sid) && Sid[1] == Count && Sid.Slice(2, 6).SequenceEqual(stackalloc byte[] { 0, 0, 0, 0, 0, 5 })
+                && BinaryPrimitives.ReadUInt32LittleEndian(Sid.Slice(8, 4)) == First;
 
         private sealed class Writer
         {

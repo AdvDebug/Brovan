@@ -25,7 +25,7 @@ namespace Brovan.Core.Emulation.OS.Windows
     internal static class ProcessInheritance
     {
         private const uint Magic = 0x48495642;
-        private const uint Version = 7;
+        private const uint Version = 8;
         private const int MaxEntries = 4096;
         private const int MaxMounts = 256;
         private const int MaxMountExclusions = 256;
@@ -217,6 +217,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         {
             Writer.Write(Magic);
             Writer.Write(Version);
+            LogonPrivileges.Session.Write(Writer);
             Writer.Write(Std[0]);
             Writer.Write(Std[1]);
             Writer.Write(Std[2]);
@@ -380,6 +381,14 @@ namespace Brovan.Core.Emulation.OS.Windows
                     return Arrived;
                 }
 
+                // Before the token, which a child takes only with the logon privileges of its session.
+                if (!LogonPrivileges.TryRead(Reader, out LogonPrivileges Logon))
+                {
+                    Utils.LogError("[ProcessInheritance] The logon privileges in the launch record are damaged.");
+                    return Arrived;
+                }
+
+                LogonPrivileges.SetSession(Logon);
                 for (int i = 0; i < 3; i++)
                     Std[i] = Reader.ReadUInt64();
 
@@ -501,6 +510,9 @@ namespace Brovan.Core.Emulation.OS.Windows
             NTSTATUS Status = Instance.WinHelper.ReferenceObjectByHandle(TokenHandle, AccessMask.TokenAssignPrimary, out WinToken Named);
             if (Status != NTSTATUS.STATUS_SUCCESS)
                 return Status;
+
+            if (Named.IsLaunchSnapshot)
+                return WinToken.RefuseSnapshot("a process launch");
 
             WinToken Creator = Instance.WinHelper.OwnProcess.GetPrimaryToken();
             if (NtQueryInformationToken.AuthenticationIdOf(Named) != NtQueryInformationToken.AuthenticationIdOf(Creator))
@@ -661,7 +673,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             SECTION_IMAGE_INFORMATION ImageInformation = Started.ImageInformation;
 
             // The creator keeps the token it gave, under the identity the child reports for it.
-            TokenTransfer.TryRead(Started.Identity, Launch.ProcessId, out WinToken ChildToken);
+            TokenTransfer.TryRead(Started.Identity, Launch.ProcessId, out WinToken ChildToken, LaunchSnapshot: true);
 
             Process = new WinProcess
             {

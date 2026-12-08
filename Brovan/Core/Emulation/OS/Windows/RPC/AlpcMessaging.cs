@@ -1160,9 +1160,8 @@ namespace Brovan.Core.Emulation.OS.Windows
                 if (Message.SecurityContext == null && !Connection.AllowImpersonation)
                     return NTSTATUS.STATUS_ACCESS_DENIED;
 
-                // A message carries a sender token only on a connection with dynamic tracking.
                 Context = Message.SecurityContext ?? Connection.Client;
-                ClientToken = Message.SecurityContext?.Token ?? Message.SenderToken ?? Connection.Client.Token;
+                ClientToken = MessageToken(Message, Connection);
             }
 
             SecurityImpersonationLevel Level = Context.Qos.Level;
@@ -2441,6 +2440,11 @@ namespace Brovan.Core.Emulation.OS.Windows
         }
 
         // NT: a connection request carries only the token attribute. A client port has no port context.
+        // NT: AlpcpExposeTokenAttribute and impersonation take the message's security context token, else the sender token
+        // that dynamic tracking carries, else the token the connection captured.
+        private static WinToken MessageToken(AlpcMessage Message, AlpcConnection Connection)
+            => Message.SecurityContext?.Token ?? Message.SenderToken ?? Connection.Client.Token;
+
         private static bool WriteReceivedAttributes(BinaryEmulator Instance, AlpcMessage Message, ulong AttributesPtr, bool ToServer)
         {
             if (!Instance.WinHelper.TryReadUInt32(AttributesPtr, out uint Allocated))
@@ -2476,10 +2480,12 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             if ((Allocated & TokenAttribute) != 0 && ToServer)
             {
+                WinToken Token = MessageToken(Message, Message.Connection);
                 Buffer.Clear();
-                BinaryPrimitives.WriteUInt64LittleEndian(Buffer.Slice(0x00), Message.Connection.TokenId);
-                BinaryPrimitives.WriteUInt64LittleEndian(Buffer.Slice(0x08), Message.Connection.ClientAuthenticationId);
-                BinaryPrimitives.WriteUInt64LittleEndian(Buffer.Slice(0x10), Message.Connection.Client.Token?.ModifiedId ?? 0);
+                BinaryPrimitives.WriteUInt64LittleEndian(Buffer.Slice(0x00), Token?.TokenId ?? Message.Connection.TokenId);
+                BinaryPrimitives.WriteUInt64LittleEndian(Buffer.Slice(0x08),
+                    Token != null ? NtQueryInformationToken.AuthenticationIdOf(Token) : Message.Connection.ClientAuthenticationId);
+                BinaryPrimitives.WriteUInt64LittleEndian(Buffer.Slice(0x10), Token?.Revision.ModifiedId ?? 0);
                 if (!Instance.WriteMemory(AttributesPtr + AttributeOffset(Instance, Allocated, TokenAttribute), Buffer.Slice(0, 0x18)))
                     return false;
                 Valid |= TokenAttribute;

@@ -21,7 +21,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             bool Is64 = Instance.WinHelper.PointerSize == 8;
             uint NameSize = UnicodeStringSize(Is64);
 
-            NTSTATUS Status = NtQueryInformationToken.ResolveToken(Instance, TokenHandle, out WinToken Token);
+            NTSTATUS Status = NtQueryInformationToken.ResolveToken(Instance, TokenHandle, AccessMask.TokenQuery, out WinToken Token);
             if (Status != NTSTATUS.STATUS_SUCCESS)
                 return Status;
 

@@ -383,8 +383,13 @@ namespace Brovan.Core.Emulation.OS.Windows
         internal uint ConnectCallbackId;
         internal bool ClientAcceptsRequests;
 
-        // The last token sent or read, so a token travels only when its TokenId or ModifiedId changed.
+        // The last token read from the other end.
         internal WinToken Token;
+
+        // The last token sent, so a token travels again only when its TokenId or its revision changed. A privilege removal
+        // keeps the ModifiedId, so the revision object is compared, not the ModifiedId.
+        internal ulong SentTokenId;
+        internal TokenRevision SentRevision;
 
         internal SessionRing Outbound => IsClient ? Channel.ToServer : Channel.ToClient;
 
@@ -656,6 +661,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             byte[] Identity = null;
             uint Qos = 0;
             WinToken Sender = null;
+            TokenRevision SentRevision = null;
             if (Message.SecurityContext != null)
             {
                 Identity = TokenTransfer.Write(Message.SecurityContext.Token);
@@ -664,11 +670,13 @@ namespace Brovan.Core.Emulation.OS.Windows
                 if (Message.SecurityContext.Qos.EffectiveOnly)
                     Qos |= QosEffectiveOnly;
             }
-            else if (Message.SenderToken is WinToken Token && (Token.TokenId != Peer.Token?.TokenId || Token.ModifiedId != Peer.Token.ModifiedId))
+            else if (Message.SenderToken is WinToken Token && Token.Revision is TokenRevision Revision
+                && (Token.TokenId != Peer.SentTokenId || Revision != Peer.SentRevision))
             {
-                Identity = TokenTransfer.Write(Token);
+                Identity = TokenTransfer.Write(Token, Revision);
                 Flags |= FrameSenderToken;
                 Sender = Token;
+                SentRevision = Revision;
             }
 
             ReleaseContext(Message);
@@ -681,7 +689,10 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return NTSTATUS.STATUS_INSUFFICIENT_RESOURCES;
 
             if (Sender != null)
-                Peer.Token = Sender;
+            {
+                Peer.SentTokenId = Sender.TokenId;
+                Peer.SentRevision = SentRevision;
+            }
 
             SessionPump.Ring(Peer.PeerSlot);
             if (!WaitsForReply)

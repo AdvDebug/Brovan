@@ -2540,7 +2540,17 @@ namespace Brovan.Core.Emulation.OS.Windows
         {
             // The first program runs elevated, as with Run as administrator. This grants no host rights.
             if (!ProcessInheritance.IsLaunched)
+            {
+                LogonPrivileges Logon = LogonPrivileges.ReadPolicy(Path.Combine(WinRegPath, "SECURITY"));
+                if (Logon == null)
+                {
+                    Utils.LogError("[Privileges] No logon can be made without the privilege policy, so the program does not start.");
+                    System.Environment.Exit(unchecked((int)NTSTATUS.STATUS_REGISTRY_CORRUPT));
+                }
+
+                LogonPrivileges.SetSession(Logon);
                 return WinToken.CreatePrimary(WinToken.FullHalf, PID);
+            }
 
             if (Identity != null && TokenTransfer.TryRead(Identity, PID, out WinToken Token))
                 return Token;
@@ -3614,7 +3624,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 new WinProcess{ PID = FirefoxParent, PPID = ShellPID, Name = "firefox.exe", Arch = BinaryArchitecture.x64, Critical = false, Path = "C:\\Program Files\\Mozilla Firefox\\firefox.exe", RunningUser = User.Standard, Status = ProtectionStatus.None},
                 new WinProcess{ PID = GenerateRandomPID(), PPID = FirefoxParent, Name = "crashhelper.exe", Arch = BinaryArchitecture.x64, Critical = false, Path = "C:\\Program Files\\Mozilla Firefox\\crashhelper.exe", RunningUser = User.Standard, Status = ProtectionStatus.None},
                 new WinProcess{ PID = WininitPID, PPID = GenerateRandomPID(), Name = "wininit.exe", Path = "C:\\Windows\\System32\\wininit.exe", Status = ProtectionStatus.LightTCB, RunningUser = User.System, Critical = true, Arch = BinaryArchitecture.x64 },
-                new WinProcess{ PID = ServicesPID, PPID = WininitPID, Name = "services.exe", Path = "C:\\Windows\\System32\\services.exe", Status = ProtectionStatus.LightTCB, RunningUser = User.System, Critical = true, Arch = BinaryArchitecture.x64 },
+                new WinProcess{ PID = ServicesPID, PPID = WininitPID, Name = "services.exe", Path = "C:\\Windows\\System32\\services.exe", Status = ProtectionStatus.LightTCB, RunningUser = User.System, SeedPrivileges = LogonPrivileges.ServicesProcess, Critical = true, Arch = BinaryArchitecture.x64 },
                 new WinProcess{ PID = WinlogonPID, PPID = GenerateRandomPID(), Name = "winlogon.exe", Path = "C:\\Windows\\System32\\winlogon.exe", Status = ProtectionStatus.None, RunningUser = User.System, Critical = false, Arch = BinaryArchitecture.x64 },
                 new WinProcess{ PID = GenerateRandomPID(), PPID = WinlogonPID, Name = "dwm.exe", Path = "C:\\Windows\\System32\\dwm.exe", Status = ProtectionStatus.None, RunningUser = User.WindowManager, Critical = false, Arch = BinaryArchitecture.x64 },
                 new WinProcess{ PID = GenerateRandomPID(), PPID = WinlogonPID, Name = "fontdrvhost.exe", Path = "C:\\Windows\\System32\\fontdrvhost.exe", Status = ProtectionStatus.None, RunningUser = User.FontManager, Critical = false, Arch = BinaryArchitecture.x64 },

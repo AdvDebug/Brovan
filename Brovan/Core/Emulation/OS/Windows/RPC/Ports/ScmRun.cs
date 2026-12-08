@@ -160,6 +160,10 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
         internal const uint ErrorProcessAborted = 1067;
         internal const uint ErrorDependencyFail = 1068;
         internal const uint ErrorLogonFailed = 1069;
+        internal const uint ErrorIncompatibleServicePrivilege = 1297;
+        internal const uint ErrorInvalidParameter = 87;
+        private const uint ServiceSidTypeNone = 0;
+        private const uint ServiceSidTypeUnrestricted = 1;
         internal const uint ErrorMarkedForDelete = 1072;
         internal const uint ErrorSequenceMismatch = 776;
 
@@ -180,7 +184,7 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
         private const string LocalSystem = "LocalSystem";
         private const string SystemDirectory = "\\system32";
 
-        internal sealed record Launch(ServiceAttempt Service, string ImagePath, string CommandLine, long Deadline);
+        internal sealed record Launch(ServiceAttempt Service, string ImagePath, string CommandLine, long Deadline, PrivilegeMasks Privileges, bool HasServiceSid);
 
         internal static long Now => Environment.TickCount64;
 
@@ -395,6 +399,10 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
             if (Refused != ErrorSuccess)
                 return Refused;
 
+            Refused = PrivilegesOf(Database, Name, out PrivilegeMasks Privileges);
+            if (Refused != ErrorSuccess)
+                return Refused;
+
             int Slot = FindFreeResult(Database, Record);
             int Departure = FindFreeDeparture(Database, Record);
             if (Slot < 0 || Departure < 0)
@@ -428,9 +436,53 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
             Run.Results[Slot] = new ServiceResult { Kind = ServiceResultKind.Start, Owner = GuestSession.OwnHolder, Key = Attempt };
 
             ServiceAttempt Service = new ServiceAttempt(Record, Waiter.Lifetime, Attempt, Name, Waiter.Arguments, Environment);
-            Admitted = new Launch(Service, ImagePath, Expanded, Run.Deadline);
+            Admitted = new Launch(Service, ImagePath, Expanded, Run.Deadline, Privileges, ReadDword(Database, Name, "ServiceSidType") == ServiceSidTypeUnrestricted);
             return ErrorSuccess;
         }
+
+        // NT: services.exe checks each listed privilege against the service token and stops at a name it does not know
+        // (ScCheckPrivilegesInToken). It then removes every privilege not listed, except SeChangeNotify (ScRemovePrivileges).
+        private static uint PrivilegesOf(ScmDatabase Database, string Name, out PrivilegeMasks Privileges)
+        {
+            Privileges = LogonPrivileges.ServicesProcess;
+            if (!TryReadMultiString(Database, Name, "RequiredPrivileges", out string[] Required))
+                return ErrorSuccess;
+
+            if (Required.Length == 0)
+                return ErrorInvalidParameter;
+
+            ulong Keep = PrivilegeMasks.Bit(PrivilegeMasks.ChangeNotify);
+            bool Checking = true;
+            foreach (string Listed in Required)
+            {
+                uint Luid = PrivilegeMasks.LuidOf(Listed);
+                if (Luid == 0)
+                {
+                    Checking = false;
+                    continue;
+                }
+
+                if (Checking && (Privileges.Present & PrivilegeMasks.Bit(Luid)) == 0)
+                {
+                    Utils.LogError($"[-] SCM: {Name} requires {Listed}, which its token does not hold.");
+                    return ErrorIncompatibleServicePrivilege;
+                }
+
+                Keep |= PrivilegeMasks.Bit(Luid);
+            }
+
+            Privileges = Privileges.Keep(Keep);
+            return ErrorSuccess;
+        }
+
+        private static WinToken ServiceToken(Launch Admitted) => new WinToken
+        {
+            Type = TokenType.Primary,
+            User = User.System,
+            SessionId = WinToken.InteractiveSessionId,
+            InitialPrivileges = Admitted.Privileges,
+            ServiceLogon = Admitted.HasServiceSid ? ServiceLogon.For(Admitted.Service.Name) : null,
+        };
 
         private static uint CheckServed(ScmDatabase Database, string Name)
         {
@@ -448,9 +500,10 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
                 return ErrorLogonFailed;
             }
 
-            if (ReadDword(Database, Name, "ServiceSidType") != 0)
+            uint SidType = ReadDword(Database, Name, "ServiceSidType");
+            if (SidType != ServiceSidTypeNone && SidType != ServiceSidTypeUnrestricted)
             {
-                Utils.LogError($"[-] SCM: {Name} asks for a service SID, which is not given.");
+                Utils.LogError($"[-] SCM: {Name} asks for a restricted service SID, which is not given.");
                 return ErrorLogonFailed;
             }
 
@@ -548,7 +601,7 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
         {
             ServiceAttempt Service = Admitted.Service;
             LaunchRequest Request = new LaunchRequest(Admitted.ImagePath, Admitted.CommandLine, WindowsVersionInfo.SystemRoot + SystemDirectory, false,
-                WinToken.CreatePrimary(User.System, 0), EmulatorOptions, RpcssPortHandler.ScmProcessId);
+                ServiceToken(Admitted), EmulatorOptions, RpcssPortHandler.ScmProcessId);
 
             if (!GuestProcessLauncher.TryStart(Request, (_, Identity) => ProcessInheritance.BuildWithoutHandles(Identity, false, RpcssPortHandler.ScmProcessId, Service),
                     out StartedProcess Started, out NTSTATUS Refused))

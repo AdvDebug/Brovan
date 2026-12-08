@@ -34,6 +34,9 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (Status != NTSTATUS.STATUS_SUCCESS)
                 return Status;
 
+            if (SourceToken.IsLaunchSnapshot)
+                return WinToken.RefuseSnapshot("NtDuplicateToken");
+
             // NT gives a copy without a QoS the level of its source, and a primary source counts as anonymous.
             TokenType NewType = RequestedTokenType == TokenPrimary ? TokenType.Primary : TokenType.Impersonation;
             bool SourceImpersonates = SourceToken.Type == TokenType.Impersonation;

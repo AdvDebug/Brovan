@@ -270,6 +270,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         STATUS_INVALID_VIEW_SIZE = 0xC000001F,
         STATUS_INVALID_FILE_FOR_SECTION = 0xC0000020,
         STATUS_ACCESS_DENIED = 0xC0000022,
+        STATUS_REGISTRY_CORRUPT = 0xC000014C,
         STATUS_BUFFER_TOO_SMALL = 0xC0000023,
         STATUS_OBJECT_TYPE_MISMATCH = 0xC0000024,
         STATUS_NONCONTINUABLE_EXCEPTION = 0xC0000025,
@@ -306,6 +307,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         STATUS_PRIVILEGE_NOT_HELD = 0xC0000061,
         STATUS_UNKNOWN_REVISION = 0xC0000058,
         STATUS_NO_IMPERSONATION_TOKEN = 0xC000005C,
+        STATUS_CANT_DISABLE_MANDATORY = 0xC000005D,
         STATUS_NO_SUCH_LOGON_SESSION = 0xC000005F,
         STATUS_NONE_MAPPED = 0xC0000073,
         STATUS_INVALID_ACL = 0xC0000077,
@@ -349,6 +351,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         STATUS_FLOAT_OVERFLOW = 0xC0000091,
         STATUS_FLOAT_STACK_CHECK = 0xC0000092,
         STATUS_FLOAT_UNDERFLOW = 0xC0000093,
+        STATUS_CANT_ENABLE_DENY_ONLY = 0xC00002B3,
         STATUS_FLOAT_MULTIPLE_TRAPS = 0xC00002B5,
         STATUS_ASSERTION_FAILURE = 0xC0000420,
         STATUS_MEMORY_NOT_ALLOCATED = 0xC00000A0,
@@ -1269,7 +1272,20 @@ namespace Brovan.Core.Emulation.OS.Windows
         public ulong OwningProcessId { get; init; }
         public ulong OwningThreadId { get; init; }
         public ulong TokenId { get; private init; }
-        public ulong ModifiedId { get; private init; }
+        public ulong ModifiedId => Revision.ModifiedId;
+
+        private TokenRevision State;
+
+        internal TokenRevision Revision { get => Volatile.Read(ref State); private init => State = value; }
+
+        internal PrivilegeMasks InitialPrivileges { init => State = State.WithMasks(value, State.ModifiedId); }
+
+        internal GroupOverlay InitialGroups { init => State = State.WithGroups(value, State.ModifiedId); }
+
+        // The creator's copy of a child's primary token. NT shares one object, so this copy only answers queries.
+        internal bool IsLaunchSnapshot { get; init; }
+
+        internal ServiceLogon ServiceLogon { get; init; }
         public ImmutableArray<byte> AppContainerSid { get; init; }
         public uint AppContainerNumber { get; init; }
         public ImmutableArray<ImmutableArray<byte>> CapabilitySids { get; init; } = ImmutableArray<ImmutableArray<byte>>.Empty;
@@ -1320,19 +1336,29 @@ namespace Brovan.Core.Emulation.OS.Windows
         public WinToken()
         {
             TokenId = NtAllocateLocallyUniqueId.Allocate();
-            ModifiedId = TokenId;
+            State = new TokenRevision(default, TokenId);
         }
 
         internal WinToken(ulong TokenId, ulong ModifiedId)
         {
             this.TokenId = TokenId;
-            this.ModifiedId = ModifiedId;
+            State = new TokenRevision(default, ModifiedId);
         }
+
+        // A change made through the creator's copy would never reach the child, so the copy refuses to be used as a token.
+        internal static NTSTATUS RefuseSnapshot(string Use)
+        {
+            Utils.LogError($"[Issues] {Use} used the creator's copy of a child's token, which Brovan does not keep current. It is refused.");
+            return NTSTATUS.STATUS_ACCESS_DENIED;
+        }
+
+        // Callers hold KernelLock and build Next from the revision they read under it.
+        internal void Publish(TokenRevision Next) => Volatile.Write(ref State, Next);
 
         // NT gives a copy a new TokenId and keeps the ModifiedId.
         private WinToken(WinToken Source) : this()
         {
-            ModifiedId = Source.ModifiedId;
+            State = Source.Revision;
             Type = Source.Type;
             User = Source.User;
             SessionId = Source.SessionId;
@@ -1345,21 +1371,36 @@ namespace Brovan.Core.Emulation.OS.Windows
             AppContainerNumber = Source.AppContainerNumber;
             CapabilitySids = Source.CapabilitySids;
             SecurityAttributes = Source.SecurityAttributes;
+            ServiceLogon = Source.ServiceLogon;
         }
 
+        // NT: an EffectiveOnly copy keeps only the enabled privileges and groups (SepMakeTokenEffectiveOnly).
         public WinToken Duplicate(TokenType NewType, SecurityImpersonationLevel NewLevel, bool NewEffectiveOnly)
-            => new WinToken(this) { Type = NewType, ImpersonationLevel = NewLevel, EffectiveOnly = NewEffectiveOnly };
+        {
+            WinToken Copy = new WinToken(this) { Type = NewType, ImpersonationLevel = NewLevel, EffectiveOnly = NewEffectiveOnly };
+            if (NewEffectiveOnly)
+            {
+                TokenRevision Read = Copy.State;
+                GroupOverlay Groups = GroupOverlay.EffectiveOnly(Read.Groups, NtQueryInformationToken.BaseGroupsOf(Copy));
+                Copy.State = new TokenRevision(Read.Masks.EffectiveOnly(), Read.ModifiedId, Groups);
+            }
+            return Copy;
+        }
 
         // NT returns the linked token at identification level, with no package identity.
         internal WinToken OtherHalf()
-            => new WinToken
+        {
+            User Other = User == FullHalf ? LimitedHalf : FullHalf;
+            return new WinToken
             {
-                User = User == FullHalf ? LimitedHalf : FullHalf,
+                User = Other,
                 SessionId = SessionId,
                 Type = TokenType.Impersonation,
                 ImpersonationLevel = SecurityImpersonationLevel.SecurityIdentification,
                 EffectiveOnly = false,
+                InitialPrivileges = LogonPrivileges.Session.For(Other),
             };
+        }
 
         // NT filters the attributes this way for each new process token (AuthzBasepDuplicateSecurityAttributes).
         public WinToken AssignPrimary(ulong ProcessId)
@@ -1386,24 +1427,33 @@ namespace Brovan.Core.Emulation.OS.Windows
             };
         }
 
-        public static WinToken CreatePrimary(User User, ulong ProcessId) => new WinToken
+        public static WinToken CreatePrimary(User User, ulong ProcessId) => CreatePrimary(User, ProcessId, LogonPrivileges.Session.For(User));
+
+        internal static WinToken CreatePrimary(User User, ulong ProcessId, PrivilegeMasks Privileges) => new WinToken
         {
             Type = TokenType.Primary,
             User = User,
             SessionId = InteractiveSessionId,
             OwningProcessId = ProcessId,
+            InitialPrivileges = Privileges,
         };
 
+        // NT: NtCreateLowBoxToken keeps two privileges, and every new package token gets its own ModifiedId.
         public WinToken WithPackageIdentity(ImmutableArray<WinTokenSecurityAttribute> Attributes, ImmutableArray<byte> AppContainer, uint Number,
             ImmutableArray<ImmutableArray<byte>> Capabilities)
-            => new WinToken(this)
+        {
+            TokenRevision Read = Revision;
+            GroupOverlay Groups = Read.Groups?.Rebase(NtQueryInformationToken.BaseGroupsOf(User, !AppContainer.IsDefaultOrEmpty, ServiceLogon));
+            return new WinToken(this)
             {
-                ModifiedId = NtAllocateLocallyUniqueId.Allocate(),
+                Revision = new TokenRevision(AppContainer.IsDefaultOrEmpty ? Read.Masks : Read.Masks.Keep(PrivilegeMasks.AppContainerKeep),
+                    NtAllocateLocallyUniqueId.Allocate(), Groups),
                 SecurityAttributes = Attributes,
                 AppContainerSid = AppContainer,
                 AppContainerNumber = AppContainer.IsDefaultOrEmpty ? 0 : Number,
                 CapabilitySids = AppContainer.IsDefaultOrEmpty ? ImmutableArray<ImmutableArray<byte>>.Empty : Capabilities,
             };
+        }
     }
 
     public sealed class WinTokenSecurityAttribute
@@ -1682,6 +1732,9 @@ namespace Brovan.Core.Emulation.OS.Windows
         private User SeedUser;
         public User RunningUser { get => PrimaryToken?.User ?? SeedUser; init => SeedUser = value; }
 
+        // A process whose token differs from the logon of its user, as services.exe's does.
+        internal PrivilegeMasks? SeedPrivileges { private get; init; }
+
         public bool Critical;
         public long CreationTime;
         public long ExitTime { get; private set; }
@@ -1709,7 +1762,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         public BinaryArchitecture Arch;
         public WinToken PrimaryToken;
 
-        public WinToken GetPrimaryToken() => PrimaryToken ??= WinToken.CreatePrimary(SeedUser, PID);
+        public WinToken GetPrimaryToken() => PrimaryToken ??= WinToken.CreatePrimary(SeedUser, PID, SeedPrivileges ?? LogonPrivileges.Session.For(SeedUser));
         public ulong InstrumentationCallback;
         public WinJob Job;
 

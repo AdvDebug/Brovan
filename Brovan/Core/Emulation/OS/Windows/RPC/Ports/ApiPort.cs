@@ -246,6 +246,9 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
                     if (LsaLookupPortHandler.TryHandle(Port?.Name, Message.ProcNumber, Message.StubData, Instance, out byte[] LsaReply))
                         return LrpcPacket.BuildResponse(Message, LsaReply);
 
+                    if (LsarpcPortHandler.TryHandle(Port?.Name, Message.ProcNumber, Message.StubData, out byte[] PolicyReply))
+                        return LrpcPacket.BuildResponse(Message, PolicyReply);
+
                     if ((Instance.Settings.Flags & LogFlags.General) != 0)
                         Instance.TriggerEventMessage($"[!] No server for proc {Message.ProcNumber} on \"{Port?.Name}\"; faulting.", LogFlags.General);
 
