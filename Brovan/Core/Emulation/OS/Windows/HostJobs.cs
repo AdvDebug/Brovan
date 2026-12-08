@@ -3,7 +3,7 @@ using Brovan.Core.Settings;
 
 namespace Brovan.Core.Emulation.OS.Windows
 {
-    // Host work submitted under KernelLock. It runs off the lock and is finished on the scheduler pass.
+    // Host work submitted under KernelLock. It runs off the lock, and a result it has is finished on the scheduler pass.
     internal abstract class HostJob
     {
         private const int Running = 0;

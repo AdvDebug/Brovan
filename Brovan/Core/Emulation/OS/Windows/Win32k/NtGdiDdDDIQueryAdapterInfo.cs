@@ -95,6 +95,9 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             if (Type == QueryRegistry)
                 return QueryDriverRegistry(Instance, Adapter, DataPtr, Size);
 
+            if (Type == UmDriverName && Adapter.Kind == DxgkAdapterKind.Display)
+                Direct3DRuntimeChoice.NoteHardwareAsked(Instance.WinHelper);
+
             if (Size == 0 || Size > DriverDescriptionSize)
                 return NTSTATUS.STATUS_INVALID_PARAMETER;
 

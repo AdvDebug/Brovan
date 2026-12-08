@@ -33,6 +33,13 @@ namespace Brovan.Core.Settings
         All = Windows | Linux | Android,
     }
 
+    public enum Direct3DRuntime
+    {
+        Auto,
+        Dxvk,
+        Windows,
+    }
+
     [AttributeUsage(AttributeTargets.Property)]
     public sealed class SettingAttribute : Attribute
     {
@@ -137,6 +144,10 @@ namespace Brovan.Core.Settings
         [Setting("graphics.relax-vulkan", SettingCategory.Graphics,
             Help = "Report core Vulkan features the GPU lacks as supported. Some games start only with this, but may draw wrongly.")]
         public bool RelaxVulkan { get; set; }
+
+        [Setting("graphics.d3d", SettingCategory.Graphics,
+            Help = "Where Direct3D 8 to 11 comes from when DXVK is installed. Auto picks per program: Windows for programs that use Direct2D or DirectComposition, DXVK otherwise. Windows draws Direct3D in software.")]
+        public Direct3DRuntime Direct3D { get; set; }
 
         [Setting("graphics.render-scale", SettingCategory.Graphics, Cli = "--render-scale", Min = 0.25, Max = 1.0,
             Platforms = SettingPlatforms.Android,

@@ -4992,6 +4992,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             Module.ImageSectionId = ImageSectionId;
             WinImageView View = new WinImageView(Module.MappedBase, Module.SizeOfImage, ImageSectionId, CanonicalPath, GuestPath, Module);
             TrackSectionRange(View.Base, View.Size, SectionRangeKind.Image, Image: View);
+            Direct3DRuntimeChoice.NoteImageMapped(this, GuestPath);
         }
 
         public void AddModule(WinModule Module, bool TriggerMessage)

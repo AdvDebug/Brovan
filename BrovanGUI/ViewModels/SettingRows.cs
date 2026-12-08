@@ -460,6 +460,7 @@ namespace BrovanGUI.ViewModels
                 case "jit.stats": return "Print code cache statistics";
                 case "graphics.relax-vulkan": return "Relaxed Vulkan features";
                 case "graphics.render-scale": return "Render scale";
+                case "graphics.d3d": return "Direct3D";
                 case "platform.low-memory": return "Low memory mode";
                 case "net.mode": return "Network access";
                 case "net.allow": return "Allowed addresses";
@@ -478,6 +479,7 @@ namespace BrovanGUI.ViewModels
                 case ("backend.kind", "unicorn"): return "Unicorn (software)";
                 case ("backend.kind", "whp"): return "Windows Hypervisor";
                 case ("backend.kind", "kvm"): return "KVM hypervisor";
+                case ("graphics.d3d", "dxvk"): return "DXVK";
                 case ("net.mode", "none"): return "Blocked";
                 case ("net.mode", "loopback"): return "This computer only";
                 case ("net.mode", "full"): return "Full access";

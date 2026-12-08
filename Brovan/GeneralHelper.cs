@@ -10,6 +10,7 @@ using System.Linq;
 using System.Runtime.InteropServices;
 using System.Security.Principal;
 using System.Text;
+using System.Threading;
 using System.Threading.Tasks;
 using Brovan.Core.Emulation;
 using Brovan.Core.Emulation.OS.SharedHelpers;
@@ -1551,13 +1552,63 @@ namespace Brovan
                 set => t_wow64FileRedirect = value ? (byte)1 : (byte)2;
             }
 
-            // System32 and SysWOW64 file names this process never reads from VirtualFS.
-            public static HashSet<string> SystemCopyNames;
+            internal static SystemCopyChoice SystemCopies;
+
+            // Made once per process, at start or at the first guest open of one of its names.
+            internal sealed class SystemCopyChoice
+            {
+                private const int Undecided = 0;
+                private const int VirtualCopies = 1;
+                private const int SystemFiles = 2;
+
+                private readonly HashSet<string> Names;
+                private readonly Func<bool> DecideSystem;
+                private readonly Action<bool> Decided;
+                private int State;
+
+                // Decided runs once, in the thread whose freeze won.
+                internal SystemCopyChoice(HashSet<string> Names, Func<bool> DecideSystem, Action<bool> Decided)
+                {
+                    this.Names = Names;
+                    this.DecideSystem = DecideSystem;
+                    this.Decided = Decided;
+                }
+
+                internal bool? UsesSystemCopies => Volatile.Read(ref State) switch
+                {
+                    VirtualCopies => false,
+                    SystemFiles => true,
+                    _ => null,
+                };
+
+                internal bool TryDecide(bool UseSystem) =>
+                    Interlocked.CompareExchange(ref State, UseSystem ? SystemFiles : VirtualCopies, Undecided) == Undecided;
+
+                internal bool ReadsSystemCopy(ReadOnlySpan<char> Name, bool Freeze)
+                {
+                    if (!Names.GetAlternateLookup<ReadOnlySpan<char>>().Contains(Name))
+                        return false;
+
+                    int Now = Volatile.Read(ref State);
+                    if (Now == Undecided)
+                    {
+                        if (!Freeze)
+                            return false;
+
+                        bool UseSystem = DecideSystem();
+                        if (TryDecide(UseSystem))
+                            Decided(UseSystem);
+                        Now = Volatile.Read(ref State);
+                    }
+
+                    return Now == SystemFiles;
+                }
+            }
 
             public static void BeginGuest(BinaryFormat Format, BinaryArchitecture Architecture)
             {
                 Wow64FileRedirectDefault = Format == BinaryFormat.PE && Architecture == BinaryArchitecture.x86;
-                SystemCopyNames = null;
+                SystemCopies = null;
 
                 if (Format == BinaryFormat.PE && !IsWindows)
                     UseImportedSystemRoot();
@@ -2650,7 +2701,8 @@ namespace Brovan
             /// <remarks>
             /// This method shouldn't be called when resolving for writes, for resolving writes use <see cref="ResolveVirtualHostPath"/> instead.
             /// </remarks>
-            public static string ResolveHostPath(string EmulatedPath, BinaryFormat Format, bool CreateDirectories = false, bool PreserveFinalLink = false, bool NativeSystemView = false)
+            public static string ResolveHostPath(string EmulatedPath, BinaryFormat Format, bool CreateDirectories = false, bool PreserveFinalLink = false, bool NativeSystemView = false,
+                bool FreezeSystemCopy = false)
             {
                 if (string.IsNullOrWhiteSpace(EmulatedPath))
                     return null;
@@ -2705,13 +2757,19 @@ namespace Brovan
                 if (!NativeSystemView)
                     WinPath = ApplyWow64FileRedirect(WinPath);
 
-                string VirtualPath = ReadsSystemCopy(WinPath) ? null : ResolveVirtualHostPathInternal(WinPath, CreateDirectories, PreserveFinalLink);
+                string VirtualPath = ReadsSystemCopy(WinPath, FreezeSystemCopy) ? null : ResolveVirtualHostPathInternal(WinPath, CreateDirectories, PreserveFinalLink);
                 if (!string.IsNullOrEmpty(VirtualPath))
                 {
                     if (CreateDirectories || HostPathExists(VirtualPath))
                         return VirtualPath;
                 }
 
+                string Outside = ResolveOutsideVirtualFS(WinPath, CreateDirectories, PreserveFinalLink);
+                return Outside != null || IsWindows ? Outside : VirtualPath;
+            }
+
+            private static string ResolveOutsideVirtualFS(string WinPath, bool CreateDirectories, bool PreserveFinalLink)
+            {
                 string MountedPath = ResolveWindowsMountReadPath(WinPath, PreserveFinalLink);
                 if (!string.IsNullOrEmpty(MountedPath) && HostPathExists(MountedPath))
                     return MountedPath;
@@ -2731,14 +2789,12 @@ namespace Brovan
                 }
 
                 string WindowsLibMapped = TryResolveFromWindowsLibs(WinPath);
-                if (!string.IsNullOrEmpty(WindowsLibMapped))
-                    return WindowsLibMapped;
-
-                return VirtualPath;
+                return string.IsNullOrEmpty(WindowsLibMapped) ? null : WindowsLibMapped;
             }
 
             /// <returns>returns the resolved virtual path, or null if the path cannot be mapped into the sandbox.</returns>
-            public static string ResolveVirtualHostPath(string EmulatedPath, BinaryFormat Format, bool CreateDirectories = false, bool NativeSystemView = false)
+            public static string ResolveVirtualHostPath(string EmulatedPath, BinaryFormat Format, bool CreateDirectories = false, bool NativeSystemView = false,
+                bool FreezeSystemCopy = false)
             {
                 if (string.IsNullOrWhiteSpace(EmulatedPath))
                     return null;
@@ -2759,7 +2815,7 @@ namespace Brovan
 
                 if (!NativeSystemView)
                     WinPath = ApplyWow64FileRedirect(WinPath);
-                return ReadsSystemCopy(WinPath) ? null : ResolveVirtualHostPathInternal(WinPath, CreateDirectories);
+                return ReadsSystemCopy(WinPath, FreezeSystemCopy) ? null : ResolveVirtualHostPathInternal(WinPath, CreateDirectories);
             }
 
             private static string NormalizeWindowsEmulatedPath(string Raw)
@@ -2849,21 +2905,29 @@ namespace Brovan
                 return CanonicalizeWindowsAbsolutePath(WinPath);
             }
 
-            private static bool ReadsSystemCopy(string WinPath)
+            // Windows' own copy of a System32 or SysWOW64 path, apart from VirtualFS.
+            internal static string ResolveSystemCopy(string WinPath) =>
+                NormalizeWindowsEmulatedPath(WinPath) is string Canonical ? ResolveOutsideVirtualFS(Canonical, false, false) : null;
+
+            internal static bool SystemCopyExists(string WinPath) =>
+                ResolveSystemCopy(WinPath) is string HostPath && HostPathExists(HostPath);
+
+            private static bool ReadsSystemCopy(string WinPath, bool Freeze)
             {
-                HashSet<string> Names = SystemCopyNames;
-                if (Names == null)
+                SystemCopyChoice Choice = SystemCopies;
+                if (Choice == null)
                     return false;
 
                 int Separator = WinPath.LastIndexOf('\\');
                 if (Separator <= 0)
                     return false;
 
-                ReadOnlySpan<char> Parent = WinPath.AsSpan(0, Separator);
-                return (Parent.Equals(System32WindowsPath, StringComparison.OrdinalIgnoreCase) ||
-                        Parent.Equals(SysWow64WindowsPath, StringComparison.OrdinalIgnoreCase))
-                    && Names.GetAlternateLookup<ReadOnlySpan<char>>().Contains(WinPath.AsSpan(Separator + 1));
+                return IsSystemDirectory(WinPath.AsSpan(0, Separator)) && Choice.ReadsSystemCopy(WinPath.AsSpan(Separator + 1), Freeze);
             }
+
+            internal static bool IsSystemDirectory(ReadOnlySpan<char> Folder) =>
+                Folder.Equals(System32WindowsPath, StringComparison.OrdinalIgnoreCase) ||
+                Folder.Equals(SysWow64WindowsPath, StringComparison.OrdinalIgnoreCase);
 
             /// <summary>
             /// Applies WOW64 file-system redirection to a canonical absolute Windows path.

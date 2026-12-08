@@ -1113,6 +1113,9 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (!Instance.Settings.GuestKernel)
                 Arguments.Add("--no-guest-kernel");
 
+            if (Direct3DRuntimeChoice.Requested != Direct3DRuntime.Auto)
+                Arguments.Add($"--set=graphics.d3d={Direct3DRuntimeChoice.Requested.ToString().ToLowerInvariant()}");
+
             if (!UnicornCodeCache.Enabled)
                 Arguments.Add("--no-jit-cache");
             else if (!string.IsNullOrEmpty(UnicornCodeCache.CacheDirectory))

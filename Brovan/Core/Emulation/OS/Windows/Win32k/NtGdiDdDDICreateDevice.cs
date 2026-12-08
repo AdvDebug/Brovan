@@ -30,7 +30,10 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 return NTSTATUS.STATUS_NO_MEMORY;
 
             if (Instance.WinHelper.WriteUInt32(ArgumentsPtr + (ulong)OffsetDevice, Handle))
+            {
+                Direct3DRuntimeChoice.NoteWarpDevice(Instance.WinHelper);
                 return NTSTATUS.STATUS_SUCCESS;
+            }
 
             Process.Destroy(Instance, Device);
             return NTSTATUS.STATUS_INVALID_PARAMETER;

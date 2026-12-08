@@ -150,6 +150,12 @@ namespace Brovan.Core.Settings
         // Stored answers about Steam apps. The same in every profile, because an answer outlives the run that stored it.
         public static int SteamApprovals => 256;
 
+        // Learned Direct3D picks. The same in every profile, because a record outlives the run that stored it.
+        public static int Direct3DPicks => 256;
+
+        // Images of a program's own folder read at start to find what it imports.
+        public static int ImportWalkImages => 64;
+
         // Host addresses that one guest network adapter reports.
         public static int GuestNetworkAddresses { get; private set; }
 

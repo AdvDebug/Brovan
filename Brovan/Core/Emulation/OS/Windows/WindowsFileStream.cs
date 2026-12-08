@@ -468,8 +468,8 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return new WindowsFileStream(GuestPath, Cached.Read, Cached.Write);
 
             int Version = Volatile.Read(ref VfsProbeVersion);
-            string ReadHostPath = GeneralHelper.IO.ResolveHostPath(GuestPath, BinaryFormat.PE, false, false, NativeSystemView);
-            string WriteHostPath = GeneralHelper.IO.ResolveVirtualHostPath(GuestPath, BinaryFormat.PE, CreateWriteDirectories);
+            string ReadHostPath = GeneralHelper.IO.ResolveHostPath(GuestPath, BinaryFormat.PE, false, false, NativeSystemView, FreezeSystemCopy: true);
+            string WriteHostPath = GeneralHelper.IO.ResolveVirtualHostPath(GuestPath, BinaryFormat.PE, CreateWriteDirectories, FreezeSystemCopy: true);
             if (Cacheable && ReadHostPath != null && WriteHostPath != null)
                 Cache.Add(GuestPath, (ReadHostPath, WriteHostPath), ref VfsProbeVersion, Version);
 

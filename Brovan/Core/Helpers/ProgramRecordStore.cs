@@ -80,15 +80,15 @@ namespace Brovan.Core.Helpers
 
             Record = Entries[Index].Record;
             if (Now() - Entries[Index].Used > RefreshMilliseconds)
-                Update(Key, null);
+                Change(Key, Stored => null);
 
             return true;
         }
 
-        internal void Store(T Record) => Update(Record, Record);
+        internal void Store(T Record) => Change(Record, Stored => Record);
 
-        // A null record only renews the stored record's stamp.
-        private void Update(T Key, T? Record)
+        // Apply runs under the lock; a null result only renews the stored record's stamp.
+        internal void Change(T Key, Func<T?, T?> Apply)
         {
             using CrossProcessLock Lock = TryEnterLock(out bool Held);
             if (!Held)
@@ -106,7 +106,7 @@ namespace Brovan.Core.Helpers
                 }
 
                 int Index = Find(Entries, Key);
-                if (Record is T Value)
+                if (Apply(Index >= 0 ? Entries[Index].Record : null) is T Value)
                 {
                     if (Index >= 0)
                         Entries.RemoveAt(Index);

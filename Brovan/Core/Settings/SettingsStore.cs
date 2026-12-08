@@ -118,6 +118,7 @@ namespace Brovan.Core.Settings
             UnicornCodeCache.Enabled = Settings.JitCache;
             UnicornCodeCache.PrintStats = Settings.JitCacheStats;
             VulkanStandIns.Relax = Settings.RelaxVulkan;
+            Direct3DRuntimeChoice.Requested = Settings.Direct3D;
 
             // Win32 and X11 report one extent the swapchain has to match, so only Android can present smaller.
             BrovVulkWsi.RenderScale = AndroidHost.IsActive ? Settings.RenderScale : 1f;

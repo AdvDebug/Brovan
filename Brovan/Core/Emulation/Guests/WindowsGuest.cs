@@ -364,6 +364,7 @@ namespace Brovan.Core.Emulation.Guests
             EndHostJobs(Instance);
             SharedObjectHome.HandOver(Instance);
             GuestSession.RetireMailbox();
+            Direct3DRuntimeChoice.OnGuestEnded();
         }
 
         // Admission ends, every answer still owed is abandoned and every served context runs down while its cleanup
@@ -2431,21 +2432,7 @@ namespace Brovan.Core.Emulation.Guests
                 WinHelper.CreateAppContainerNamedObjects(NtQueryInformationToken.FormatSid(Identity.AppContainerSid));
 
             AppxPackageModel.PublishRegistration(Instance, WinHelper, Identity);
-            UseSystemGraphicsLibraries();
             return Identity;
-        }
-
-        private static void UseSystemGraphicsLibraries()
-        {
-            HashSet<string> DxvkNames = DxvkImporter.ReadInstalledNames(AppContext.BaseDirectory);
-            if (DxvkNames == null)
-            {
-                if (DxvkImporter.IsInstalled(AppContext.BaseDirectory))
-                    Utils.LogError("[-] AppX: DXVK is installed without dxvk.files, so its DLLs in VirtualFS System32 still load in this packaged process. Run --install-dxvk to write the list.");
-                return;
-            }
-
-            GeneralHelper.IO.SystemCopyNames = DxvkNames;
         }
 
         private static string ResolveStartupDirectory(BinaryEmulator Instance, string ImagePath)
@@ -2483,7 +2470,10 @@ namespace Brovan.Core.Emulation.Guests
             JoinGuestSession(Instance, MainModule);
 
             if (IsPeImage)
+            {
                 PackageIdentity = CreatePackageIdentity(Instance);
+                Direct3DRuntimeChoice.Begin(Instance, PackageIdentity != null);
+            }
 
             ulong PageSize = 0x2000;
             PEB = Instance.MapUniqueAddress(PageSize, MemoryProtection.ReadWrite);

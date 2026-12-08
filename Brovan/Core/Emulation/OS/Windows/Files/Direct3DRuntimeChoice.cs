@@ -1,0 +1,577 @@
+using System;
+using System.Collections.Generic;
+using System.ComponentModel;
+using System.Diagnostics;
+using System.Text.Json;
+using System.Threading;
+using System.Threading.Tasks;
+using Brovan.Core.Helpers;
+using Brovan.Core.Helpers.WindowsImage;
+using Brovan.Core.Settings;
+
+namespace Brovan.Core.Emulation.OS.Windows
+{
+    // NT: d2d1 and dcomp accept only a device from Windows' own d3d11.
+    internal static class Direct3DRuntimeChoice
+    {
+        private const string Direct2D = "d2d1.dll";
+        private static readonly string[] Markers = { Direct2D, "dcomp.dll" };
+        private const int ConfirmingLaunches = 2;
+        private const long RecordJobBytes = 4096;
+
+        private enum Source
+        {
+            None,
+            Setting,
+            Incomplete,
+            Learned,
+            Packaged,
+            Imports,
+            FirstLoad,
+        }
+
+        private enum Conflict : byte
+        {
+            None,
+            DxvkWrong,
+            WindowsWrong,
+        }
+
+        private enum Pick : byte
+        {
+            None,
+            Dxvk,
+            Windows,
+        }
+
+        private struct PickRecord
+        {
+            public string Path;
+            public ushort Machine;
+            public uint Stamp;
+            public uint ImageSize;
+            public Pick Pick;
+            public Pick Candidate;
+            public int Count;
+            public bool DxvkWrong;
+            public bool WindowsWrong;
+            public Conflict Pending;
+            public int Owner;
+            public long OwnerStart;
+
+            public readonly bool Mixed => DxvkWrong && WindowsWrong;
+        }
+
+        private sealed class Launch
+        {
+            internal readonly PickRecord Program;
+            internal readonly bool Recordable;
+            internal readonly int OwnerId;
+            internal readonly long OwnerStart;
+            internal int MarkerMapped;
+            internal string MarkerName;
+            internal int DecidedBy;
+            internal int Raised;
+            internal int RaisedWritten;
+            internal int HardwareAsked;
+            internal int WarpDevice;
+            internal int PendingWritten;
+            internal int Ended;
+            internal bool HadCandidate;
+
+            internal Launch(PickRecord Program, bool Recordable)
+            {
+                this.Program = Program;
+                this.Recordable = Recordable;
+                using Process Self = Process.GetCurrentProcess();
+                OwnerId = Self.Id;
+                OwnerStart = StartTicks(Self);
+            }
+
+            internal bool Counted
+            {
+                get
+                {
+                    Source By = (Source)Volatile.Read(ref DecidedBy);
+                    return Recordable && (By == Source.Learned || By == Source.Imports || By == Source.FirstLoad);
+                }
+            }
+
+            internal bool Owns(PickRecord Record) => Record.Owner == OwnerId && Record.OwnerStart == OwnerStart;
+        }
+
+        private static readonly ProgramRecordStore<PickRecord> Records = new ProgramRecordStore<PickRecord>(
+            "d3d-picks.json", "BrovanDirect3DPicks", MemoryBudget.Direct3DPicks, "Direct3D",
+            ReadRecord, WriteRecord, SameProgram, Item => Item.Path, Item => $"the Direct3D record of {Item.Path}");
+
+        internal static Direct3DRuntime Requested;
+
+        private static Launch Current;
+
+        internal static void Begin(BinaryEmulator Instance, bool Packaged)
+        {
+            Volatile.Write(ref Current, null);
+
+            HashSet<string> Names = DxvkImporter.ReadInstalledNames(AppContext.BaseDirectory);
+            if (Names == null)
+            {
+                if (DxvkImporter.IsInstalled(AppContext.BaseDirectory))
+                    Utils.LogError("[-] DXVK is installed without dxvk.files, so its DLLs in VirtualFS System32 load in every process. Run --install-dxvk to write the list.");
+                return;
+            }
+
+            PickRecord Program = new PickRecord
+            {
+                Path = Instance._binary.Location,
+                Machine = Instance._binary.PE.FileHeader.Machine,
+                Stamp = Instance._binary.PE.FileHeader.TimeDateStamp,
+                ImageSize = (uint)Instance._binary.PE.SizeOfImage,
+            };
+            Launch Run = new Launch(Program, !IsSystemImage(Instance.GuestImagePath));
+            Volatile.Write(ref Current, Run);
+
+            GeneralHelper.IO.SystemCopyChoice Choice = new GeneralHelper.IO.SystemCopyChoice(Names, () => DecideAtFirstLoad(Run), UseSystem =>
+                Report(UseSystem, Run.MarkerName != null ? $"first load, {Run.MarkerName} mapped" : "first load"));
+
+            string Missing = FindMissingDxvkName(Names, Instance.IsX86Guest);
+            if (Missing != null && Requested == Direct3DRuntime.Dxvk)
+                Utils.PrintHighlight($"[*] Direct3D: DXVK incomplete: {Missing} missing; DXVK as graphics.d3d asks.");
+
+            if (Requested != Direct3DRuntime.Auto)
+                Decide(Run, Choice, Requested == Direct3DRuntime.Windows, Source.Setting, "graphics.d3d");
+            else if (Missing != null)
+                Decide(Run, Choice, true, Source.Incomplete, $"DXVK incomplete: {Missing} missing");
+            else if (TryGetLearned(Run, out bool LearnedWindows))
+                Decide(Run, Choice, LearnedWindows, Source.Learned, "learned");
+            else if (Packaged)
+                Decide(Run, Choice, true, Source.Packaged, "packaged");
+            else if (TryFindImportedMarker(Instance._binary.Location, Instance.GuestImagePath, out string Marker))
+                Decide(Run, Choice, true, Source.Imports, $"imports {Marker}");
+
+            WindowsFileStream.InvalidateGuestPathCache();
+            GeneralHelper.IO.SystemCopies = Choice;
+        }
+
+        internal static void NoteImageMapped(WinSysHelper WinHelper, string GuestPath)
+        {
+            Launch Run = Volatile.Read(ref Current);
+            GeneralHelper.IO.SystemCopyChoice Choice = GeneralHelper.IO.SystemCopies;
+            if (Run == null || Choice == null || string.IsNullOrEmpty(GuestPath))
+                return;
+
+            string Name = GeneralHelper.IO.GetWindowsFileName(GuestPath);
+            foreach (string Marker in Markers)
+            {
+                if (!string.Equals(Name, Marker, StringComparison.OrdinalIgnoreCase))
+                    continue;
+
+                if (Interlocked.CompareExchange(ref Run.MarkerMapped, 1, 0) == 0)
+                    Run.MarkerName = Marker;
+
+                if (Marker == Direct2D && Choice.UsesSystemCopies == false)
+                    Raise(Run, WinHelper, Conflict.DxvkWrong, "d2d1.dll mapped on DXVK");
+                return;
+            }
+        }
+
+        // A launch on the wrong runtime is often killed, so the first hardware ask is stored at once as pending.
+        internal static void NoteHardwareAsked(WinSysHelper WinHelper)
+        {
+            Launch Run = Volatile.Read(ref Current);
+            if (Run == null || Volatile.Read(ref Run.MarkerMapped) != 0)
+                return;
+
+            Volatile.Write(ref Run.HardwareAsked, 1);
+            if (GeneralHelper.IO.SystemCopies?.UsesSystemCopies != true || !Run.Counted || Volatile.Read(ref Run.WarpDevice) != 0 ||
+                Interlocked.CompareExchange(ref Run.PendingWritten, 1, 0) != 0)
+                return;
+
+            if (!WinHelper.HostJobs.TryStart(new PendingJob(Run, true), RecordJobBytes))
+                Volatile.Write(ref Run.PendingWritten, 0);
+        }
+
+        internal static void NoteWarpDevice(WinSysHelper WinHelper)
+        {
+            Launch Run = Volatile.Read(ref Current);
+            if (Run == null || Interlocked.Exchange(ref Run.WarpDevice, 1) != 0)
+                return;
+
+            // A refused job leaves the pending to the guest end.
+            if (Volatile.Read(ref Run.PendingWritten) != 0)
+                WinHelper.HostJobs.TryStart(new PendingJob(Run, false), RecordJobBytes);
+        }
+
+        // With no lock held, after the guest ended.
+        internal static void OnGuestEnded()
+        {
+            Launch Run = Volatile.Read(ref Current);
+            GeneralHelper.IO.SystemCopyChoice Choice = GeneralHelper.IO.SystemCopies;
+            if (Run == null || Choice?.UsesSystemCopies is not bool UsesSystem)
+                return;
+
+            Volatile.Write(ref Run.Ended, 1);
+            if (UsesSystem && Volatile.Read(ref Run.HardwareAsked) != 0 && Volatile.Read(ref Run.WarpDevice) == 0)
+                Raise(Run, null, Conflict.WindowsWrong, "Windows' runtime found no hardware and made no WARP device");
+
+            if (!Run.Counted)
+                return;
+
+            Conflict Kind = (Conflict)Volatile.Read(ref Run.Raised);
+            if (Kind != Conflict.None)
+            {
+                if (Interlocked.Exchange(ref Run.RaisedWritten, 1) == 0)
+                    Records.Change(Run.Program, Stored => Apply(Run, Stored, Kind, false));
+            }
+            else if (Run.HadCandidate || Volatile.Read(ref Run.PendingWritten) != 0)
+            {
+                Records.Change(Run.Program, Stored => Clear(Run, Stored));
+            }
+        }
+
+        private static void Raise(Launch Run, WinSysHelper WinHelper, Conflict Kind, string Why)
+        {
+            if (!Run.Counted)
+            {
+                if (Interlocked.CompareExchange(ref Run.Raised, (int)Kind, (int)Conflict.None) == (int)Conflict.None)
+                {
+                    Utils.PrintHighlight($"[*] Direct3D: {Why}; the pick is not learned for this process.");
+                    Volatile.Write(ref Run.RaisedWritten, 1);
+                }
+                return;
+            }
+
+            if (Interlocked.CompareExchange(ref Run.Raised, (int)Kind, (int)Conflict.None) != (int)Conflict.None)
+                return;
+
+            Utils.PrintHighlight($"[*] Direct3D: {Why}.");
+            if (WinHelper == null)
+                return;
+
+            Volatile.Write(ref Run.RaisedWritten, 1);
+            if (!WinHelper.HostJobs.TryStart(new RecordJob(Run, Kind), RecordJobBytes))
+                Volatile.Write(ref Run.RaisedWritten, 0);
+        }
+
+        private sealed class RecordJob : HostJob
+        {
+            private readonly Launch Run;
+            private readonly Conflict Kind;
+
+            internal RecordJob(Launch Run, Conflict Kind)
+            {
+                this.Run = Run;
+                this.Kind = Kind;
+            }
+
+            internal override Task RunAsync(CancellationToken Token)
+            {
+                Records.Change(Run.Program, Stored => Apply(Run, Stored, Kind, false));
+                return Task.CompletedTask;
+            }
+        }
+
+        private sealed class PendingJob : HostJob
+        {
+            private readonly Launch Run;
+            private readonly bool Set;
+
+            internal PendingJob(Launch Run, bool Set)
+            {
+                this.Run = Run;
+                this.Set = Set;
+            }
+
+            internal override Task RunAsync(CancellationToken Token)
+            {
+                Records.Change(Run.Program, Stored => Set ? MarkPending(Run, Stored) : ClearPending(Run, Stored));
+                return Task.CompletedTask;
+            }
+        }
+
+        private static PickRecord? MarkPending(Launch Run, PickRecord? Stored)
+        {
+            if (Volatile.Read(ref Run.Ended) != 0 || Volatile.Read(ref Run.WarpDevice) != 0)
+                return null;
+
+            PickRecord Record = Stored is PickRecord Found && SameImage(Run, Found) ? Found : Run.Program;
+            Record.Pending = Conflict.WindowsWrong;
+            Record.Owner = Run.OwnerId;
+            Record.OwnerStart = Run.OwnerStart;
+            return Record;
+        }
+
+        private static PickRecord? ClearPending(Launch Run, PickRecord? Stored)
+        {
+            if (Stored is not PickRecord Found || !SameImage(Run, Found) || Found.Pending == Conflict.None || !Run.Owns(Found))
+                return null;
+
+            return WithoutPending(Found);
+        }
+
+        private static PickRecord WithoutPending(PickRecord Record)
+        {
+            Record.Pending = Conflict.None;
+            Record.Owner = 0;
+            Record.OwnerStart = 0;
+            return Record;
+        }
+
+        private static PickRecord? Apply(Launch Run, PickRecord? Stored, Conflict Kind, bool LeftBehind)
+        {
+            PickRecord Record = Stored is PickRecord Found && SameImage(Run, Found) ? Found : Run.Program;
+            bool DropsPending = Record.Pending != Conflict.None && (LeftBehind || Run.Owns(Record));
+            if (DropsPending)
+                Record = WithoutPending(Record);
+
+            if (Record.Mixed)
+            {
+                Utils.PrintHighlight("[*] Direct3D: this program needs both runtimes, so the next launch picks as if nothing were learned.");
+                return DropsPending ? Record : null;
+            }
+
+            Pick Target = Kind == Conflict.DxvkWrong ? Pick.Windows : Pick.Dxvk;
+            Record.Count = Record.Candidate == Target ? Record.Count + 1 : 1;
+            Record.Candidate = Target;
+            if (Record.Count >= ConfirmingLaunches)
+            {
+                Record.Pick = Target;
+                Record.Candidate = Pick.None;
+                Record.Count = 0;
+                if (Kind == Conflict.DxvkWrong)
+                    Record.DxvkWrong = true;
+                else
+                    Record.WindowsWrong = true;
+            }
+
+            string Next = Target == Pick.Windows ? "Windows" : "DXVK";
+            Utils.PrintHighlight(Record.Mixed
+                ? "[*] Direct3D: this program needs both runtimes; nothing more is learned for it."
+                : Record.Candidate == Pick.None
+                    ? $"[*] Direct3D: the next launch picks {Next}."
+                    : $"[*] Direct3D: {Next} is a candidate for the next launch ({Record.Count} of {ConfirmingLaunches}).");
+            return Record;
+        }
+
+        private static PickRecord? Clear(Launch Run, PickRecord? Stored)
+        {
+            if (Stored is not PickRecord Found || !SameImage(Run, Found))
+                return null;
+
+            bool OwnPending = Found.Pending != Conflict.None && Run.Owns(Found);
+            if (Found.Candidate == Pick.None && !OwnPending)
+                return null;
+
+            Found.Candidate = Pick.None;
+            Found.Count = 0;
+            return OwnPending ? WithoutPending(Found) : Found;
+        }
+
+        private static bool TryGetLearned(Launch Run, out bool UseWindows)
+        {
+            UseWindows = false;
+            if (!Run.Recordable || !Records.TryGet(Run.Program, out PickRecord Stored) || !SameImage(Run, Stored))
+                return false;
+
+            if (Stored.Pending != Conflict.None && !OwnerAlive(Stored))
+            {
+                PickRecord? After = Stored;
+                Records.Change(Run.Program, Now =>
+                {
+                    After = Now;
+                    if (Now is not PickRecord Found || !SameImage(Run, Found) || Found.Pending == Conflict.None || OwnerAlive(Found))
+                        return null;
+
+                    PickRecord? Promoted = Apply(Run, Found, Found.Pending, true);
+                    if (Promoted != null)
+                        After = Promoted;
+                    return Promoted;
+                });
+
+                if (After is not PickRecord Final || !SameImage(Run, Final))
+                    return false;
+                Stored = Final;
+            }
+
+            Run.HadCandidate = Stored.Candidate != Pick.None;
+            if (Stored.Mixed || Stored.Pick == Pick.None)
+                return false;
+
+            UseWindows = Stored.Pick == Pick.Windows;
+            return true;
+        }
+
+        private static bool OwnerAlive(PickRecord Record)
+        {
+            if (Record.Owner <= 0)
+                return false;
+
+            try
+            {
+                using Process Owner = Process.GetProcessById(Record.Owner);
+                return StartTicks(Owner) == Record.OwnerStart;
+            }
+            catch (ArgumentException)
+            {
+                return false;
+            }
+            catch (InvalidOperationException)
+            {
+                return false;
+            }
+            catch (Exception Error) when (Error is Win32Exception or NotSupportedException)
+            {
+                Utils.LogError($"[-] Direct3D: cannot tell whether process {Record.Owner} still runs, so its pending conflict waits: {Error.Message}");
+                return true;
+            }
+        }
+
+        private static long StartTicks(Process Target) => Target.StartTime.ToUniversalTime().Ticks;
+
+        private static bool SameImage(Launch Run, PickRecord Stored) =>
+            Stored.Machine == Run.Program.Machine && Stored.Stamp == Run.Program.Stamp && Stored.ImageSize == Run.Program.ImageSize;
+
+        private static bool SameProgram(PickRecord Left, PickRecord Right) =>
+            string.Equals(Left.Path, Right.Path, GeneralHelper.IsWindows ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal);
+
+        // One path hosts unrelated programs there, such as dllhost and rundll32.
+        private static bool IsSystemImage(string GuestPath) =>
+            GeneralHelper.IO.IsSystemDirectory(GeneralHelper.IO.GetWindowsDirectoryName(GuestPath ?? string.Empty));
+
+        private static bool ReadRecord(JsonElement Item, out PickRecord Record)
+        {
+            Record = default;
+            if (!Item.TryGetProperty("path", out JsonElement Path) || Path.ValueKind != JsonValueKind.String ||
+                !TryGetNumber(Item, "machine", out uint Machine) || Machine > ushort.MaxValue ||
+                !TryGetNumber(Item, "stamp", out uint Stamp) || !TryGetNumber(Item, "size", out uint ImageSize) ||
+                !TryGetNumber(Item, "pick", out uint PickValue) || PickValue > (uint)Pick.Windows ||
+                !TryGetNumber(Item, "candidate", out uint Candidate) || Candidate > (uint)Pick.Windows ||
+                !TryGetNumber(Item, "count", out uint Count) || Count > ConfirmingLaunches ||
+                !TryGetBool(Item, "dxvkWrong", out bool DxvkWrong) || !TryGetBool(Item, "windowsWrong", out bool WindowsWrong) ||
+                !TryGetNumber(Item, "pending", out uint Pending) || Pending > (uint)Conflict.WindowsWrong ||
+                !TryGetNumber(Item, "owner", out uint Owner) || Owner > int.MaxValue ||
+                !Item.TryGetProperty("ownerStart", out JsonElement Start) || Start.ValueKind != JsonValueKind.Number || !Start.TryGetInt64(out long OwnerStart))
+                return false;
+
+            Record = new PickRecord
+            {
+                Path = Path.GetString(),
+                Machine = (ushort)Machine,
+                Stamp = Stamp,
+                ImageSize = ImageSize,
+                Pick = (Pick)PickValue,
+                Candidate = (Pick)Candidate,
+                Count = (int)Count,
+                DxvkWrong = DxvkWrong,
+                WindowsWrong = WindowsWrong,
+                Pending = (Conflict)Pending,
+                Owner = (int)Owner,
+                OwnerStart = OwnerStart,
+            };
+            return true;
+        }
+
+        private static bool TryGetNumber(JsonElement Item, string Name, out uint Value)
+        {
+            Value = 0;
+            return Item.TryGetProperty(Name, out JsonElement Element) && Element.ValueKind == JsonValueKind.Number && Element.TryGetUInt32(out Value);
+        }
+
+        private static bool TryGetBool(JsonElement Item, string Name, out bool Value)
+        {
+            Value = false;
+            if (!Item.TryGetProperty(Name, out JsonElement Element) || (Element.ValueKind != JsonValueKind.True && Element.ValueKind != JsonValueKind.False))
+                return false;
+
+            Value = Element.GetBoolean();
+            return true;
+        }
+
+        private static void WriteRecord(Utf8JsonWriter Writer, PickRecord Item)
+        {
+            Writer.WriteString("path", Item.Path);
+            Writer.WriteNumber("machine", Item.Machine);
+            Writer.WriteNumber("stamp", Item.Stamp);
+            Writer.WriteNumber("size", Item.ImageSize);
+            Writer.WriteNumber("pick", (byte)Item.Pick);
+            Writer.WriteNumber("candidate", (byte)Item.Candidate);
+            Writer.WriteNumber("count", Item.Count);
+            Writer.WriteBoolean("dxvkWrong", Item.DxvkWrong);
+            Writer.WriteBoolean("windowsWrong", Item.WindowsWrong);
+            Writer.WriteNumber("pending", (byte)Item.Pending);
+            Writer.WriteNumber("owner", Item.Owner);
+            Writer.WriteNumber("ownerStart", Item.OwnerStart);
+        }
+
+        private static bool DecideAtFirstLoad(Launch Run)
+        {
+            Volatile.Write(ref Run.DecidedBy, (int)Source.FirstLoad);
+            return Volatile.Read(ref Run.MarkerMapped) != 0;
+        }
+
+        private static void Decide(Launch Run, GeneralHelper.IO.SystemCopyChoice Choice, bool UseSystem, Source By, string Reason)
+        {
+            Volatile.Write(ref Run.DecidedBy, (int)By);
+            if (Choice.TryDecide(UseSystem))
+                Report(UseSystem, Reason);
+        }
+
+        private static void Report(bool UseSystem, string Reason) =>
+            Utils.PrintHighlight($"[*] Direct3D: {(UseSystem ? "Windows" : "DXVK")} ({Reason})");
+
+        // A name with a Windows copy and no DXVK copy would mix the two runtimes in one process.
+        private static string FindMissingDxvkName(HashSet<string> Names, bool Wow64)
+        {
+            string Folder = Wow64 ? @"C:\Windows\SysWOW64\" : @"C:\Windows\System32\";
+            foreach (string Name in Names)
+            {
+                string WinPath = Folder + Name;
+                string Dxvk = GeneralHelper.IO.ResolveVirtualHostPath(WinPath, BinaryHelpers.BinaryFormat.PE, NativeSystemView: true);
+                if (Dxvk != null && GeneralHelper.IO.HostPathExists(Dxvk))
+                    continue;
+
+                if (GeneralHelper.IO.SystemCopyExists(WinPath))
+                    return Name;
+            }
+
+            return null;
+        }
+
+        // System DLLs are not walked: several delay-load d2d1 or dcomp for work that is not drawing.
+        private static bool TryFindImportedMarker(string ImageHostPath, string ImageGuestPath, out string Marker)
+        {
+            Marker = null;
+            string Folder = GeneralHelper.IO.GetWindowsDirectoryName(ImageGuestPath);
+            if (string.IsNullOrEmpty(Folder))
+                return false;
+
+            List<string> Roots = new();
+            if (!BinaryFile.TryReadImportNames(ImageHostPath, Roots))
+                return false;
+            BinaryFile.TryReadDelayImportNames(ImageHostPath, Roots);
+
+            bool WalkFolder = !GeneralHelper.IO.IsSystemDirectory(Folder);
+            HashSet<string> Seen = new(StringComparer.OrdinalIgnoreCase);
+            BinaryFile.WalkImportClosure(Roots,
+                (string Name, out string HostPath) =>
+                {
+                    HostPath = null;
+                    if (!WalkFolder || Name.AsSpan().IndexOfAny("\\/:\0") >= 0)
+                        return false;
+                    HostPath = GeneralHelper.IO.ResolveHostPath(Folder.TrimEnd('\\') + "\\" + Name, BinaryHelpers.BinaryFormat.PE);
+                    return HostPath != null && GeneralHelper.IO.HostPathExists(HostPath);
+                },
+                null, Seen, new List<string>(), MemoryBudget.ImportWalkImages);
+
+            foreach (string Name in Markers)
+            {
+                if (Seen.Contains(Name))
+                {
+                    Marker = Name;
+                    return true;
+                }
+            }
+
+            return false;
+        }
+    }
+}
