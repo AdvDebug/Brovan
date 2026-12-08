@@ -14,27 +14,15 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             if (Window == null)
                 return Win32kHelper.FailWithError(Instance, Win32kHelper.ERROR_INVALID_WINDOW_HANDLE);
 
-            ulong Hdc = Win32kHelper.BeginPaint(Instance, Window, PaintStructPtr, out bool SendErase, out uint Error);
-            if (Hdc == 0)
+            if (PaintStructPtr == 0)
             {
-                if (Error != 0)
-                    return Win32kHelper.FailWithError(Instance, Error);
-
                 Instance.SetRawSyscallReturn(0);
                 return NTSTATUS.STATUS_SUCCESS;
             }
 
-            Instance.SetLastWinError(0);
-
-            if (SendErase)
-            {
-                WinPaintBegin Paint = new WinPaintBegin { Hwnd = Hwnd, Hdc = Hdc, PaintStruct = PaintStructPtr };
-                if (Win32kHelper.SendEraseBackground(Instance, Window, Paint))
-                    return NTSTATUS.STATUS_SUCCESS;
-
-                Window.BackgroundUnerased = true;
-                Win32kHelper.WritePaintErase(Instance, PaintStructPtr, true);
-            }
+            WinPaintBegin Paint = new WinPaintBegin { Hwnd = Hwnd, PaintStruct = PaintStructPtr };
+            if (Win32kHelper.ContinuePaint(Instance, Paint, 0, out ulong Hdc))
+                return NTSTATUS.STATUS_SUCCESS;
 
             Instance.SetRawSyscallReturn(Hdc);
             return NTSTATUS.STATUS_SUCCESS;

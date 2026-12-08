@@ -219,6 +219,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         internal const uint WM_GETTEXT = 0x000D;
         internal const uint WM_GETTEXTLENGTH = 0x000E;
         internal const uint WM_NCHITTEST = 0x0084;
+        internal const uint WM_NCPAINT = 0x0085;
         internal const uint WM_CTLCOLORMSGBOX = 0x0132;
         internal const uint WM_CTLCOLOREDIT = 0x0133;
         internal const uint WM_CTLCOLORLISTBOX = 0x0134;
@@ -2498,6 +2499,11 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         [ThreadStatic]
         private static List<GdiClipRect> XorScratch;
 
+        internal static bool IsWindowDc(BinaryEmulator Instance, ulong Hdc)
+        {
+            return Hdc != 0 && GetState(Instance).DeviceContexts.TryGetValue(Hdc, out Win32kDeviceContext Dc) && Dc.WindowDc && Dc.Hwnd != 0;
+        }
+
         private static void GetDcDeviceExtent(BinaryEmulator Instance, Win32kDeviceContext Dc, out GdiClipRect Extent)
         {
             Extent = default;
@@ -2505,8 +2511,15 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             if (Dc.Hwnd != 0)
             {
                 WinWindow Window = Instance.WinHelper.GetWindow(Dc.Hwnd);
-                if (Window != null)
+                if (Window != null && Dc.WindowDc)
+                {
+                    Extent.Right = (int)Window.Width;
+                    Extent.Bottom = (int)Window.Height;
+                }
+                else if (Window != null)
+                {
                     GetClientSize(Instance, Window, out Extent.Right, out Extent.Bottom);
+                }
 
                 return;
             }
@@ -2532,7 +2545,26 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             if (Extent.Right <= Extent.Left || Extent.Bottom <= Extent.Top)
                 return;
 
-            AddClientVisibleArea(Instance, Dc.Hwnd, Dc.Hwnd != 0 ? Instance.WinHelper.GetWindowClip(Dc.Hwnd) : null, Extent, Rects);
+            if (Dc.Hwnd != 0 && Dc.WindowDc)
+            {
+                GdiClipRect[] Frame = Instance.WinHelper.GetWindowFrameClip(Dc.Hwnd);
+                if (Frame == null)
+                {
+                    Rects.Add(Extent);
+                }
+                else
+                {
+                    Instance.WinHelper.GetWindowSurfaceOrigin(Dc.Hwnd, out int WindowX, out int WindowY, out _);
+                    foreach (GdiClipRect Rect in Frame)
+                        Rects.Add(ShiftRect(Rect, -(long)WindowX, -(long)WindowY));
+
+                    IntersectClip(Rects, Extent);
+                }
+            }
+            else
+            {
+                AddClientVisibleArea(Instance, Dc.Hwnd, Dc.Hwnd != 0 ? Instance.WinHelper.GetWindowClip(Dc.Hwnd) : null, Extent, Rects);
+            }
 
             if (Dc.PaintArea != null)
                 IntersectRegion(Instance, Rects, Dc.PaintArea);
@@ -4757,53 +4789,117 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             return Hdc;
         }
 
-        // NT: xxxDWP_Paint, BeginPaint then EndPaint. True when WM_ERASEBKGND went to the window procedure first.
-        private static bool DefaultPaint(BinaryEmulator Instance, WinWindow Window)
+        // NT: xxxBeginPaint sends WM_NCPAINT, then WM_ERASEBKGND, then WM_NCPAINT to each child that owes only its
+        // frame (xxxSendChildNCPaint). The kernel's own paint (xxxDWP_Paint) ends with EndPaint and answers zero.
+        // True when a window procedure was entered.
+        internal static bool ContinuePaint(BinaryEmulator Instance, WinPaintBegin Paint, ulong Answer, out ulong Result)
         {
-            ulong Hdc = BeginPaint(Instance, Window, 0, out bool SendErase, out _);
-            if (Hdc == 0)
-                return false;
-
-            if (SendErase)
+            if (Paint.Step == WinPaintStep.Erase)
             {
-                WinDefaultPaint Paint = new WinDefaultPaint { Hwnd = Window.Hwnd, Hdc = Hdc };
-                if (IsOwnedByCurrentThread(Instance, Window)
-                    && InvokeWindowProc(Instance, Window.Hwnd, Window.WndProc, WM_ERASEBKGND, Hdc, 0, Paint))
-                    return true;
-
-                Window.BackgroundUnerased = true;
+                RecordPaintErase(Instance, Paint, Answer != 0);
+                Paint.Step = WinPaintStep.Children;
             }
 
-            ReleaseDeviceContext(Instance, Hdc);
+            WinWindow Window = Instance.WinHelper.GetWindow(Paint.Hwnd);
+            if (Paint.Step == WinPaintStep.Start)
+            {
+                Paint.Step = WinPaintStep.NonClient;
+                if (Window != null && Window.SendNcPaint && SendNcPaint(Instance, Window, Paint))
+                {
+                    Result = 0;
+                    return true;
+                }
+            }
+
+            if (Paint.Step == WinPaintStep.NonClient)
+            {
+                bool SendErase = false;
+                Paint.Hdc = Window == null ? 0 : BeginPaint(Instance, Window, Paint.PaintStruct, out SendErase, out Paint.Error);
+                if (Paint.Hdc == 0)
+                    return FinishPaint(Instance, Paint, out Result);
+
+                Paint.Step = WinPaintStep.Erase;
+                if (SendErase && IsOwnedByCurrentThread(Instance, Window)
+                    && InvokeWindowProc(Instance, Window.Hwnd, Window.WndProc, WM_ERASEBKGND, Paint.Hdc, 0, Paint))
+                {
+                    Result = 0;
+                    return true;
+                }
+
+                if (SendErase)
+                    RecordPaintErase(Instance, Paint, false);
+
+                Paint.Step = WinPaintStep.Children;
+            }
+
+            if (Window != null && Paint.Children == null)
+            {
+                foreach (ulong ChildHwnd in Window.Children)
+                {
+                    WinWindow Child = Instance.WinHelper.GetWindow(ChildHwnd);
+                    if (Child != null && Child.SendNcPaint && !Child.PaintPending)
+                    {
+                        Paint.Children = new List<ulong>(Window.Children);
+                        break;
+                    }
+                }
+            }
+
+            while (Paint.Children != null && Paint.NextChild < Paint.Children.Count)
+            {
+                WinWindow Child = Instance.WinHelper.GetWindow(Paint.Children[Paint.NextChild++]);
+                if (Child != null && Child.SendNcPaint && !Child.PaintPending && SendNcPaint(Instance, Child, Paint))
+                {
+                    Result = 0;
+                    return true;
+                }
+            }
+
+            return FinishPaint(Instance, Paint, out Result);
+        }
+
+        // NT: xxxSendNCPaint. The flag clears even when the procedure cannot be called.
+        private static bool SendNcPaint(BinaryEmulator Instance, WinWindow Window, WinPaintBegin Paint)
+        {
+            Window.SendNcPaint = false;
+            return IsOwnedByCurrentThread(Instance, Window)
+                && InvokeWindowProc(Instance, Window.Hwnd, Window.WndProc, WM_NCPAINT, NcPaintWholeFrame, 0, Paint);
+        }
+
+        // NT: a zero WM_ERASEBKGND answer leaves the erase to the paint, and PAINTSTRUCT.fErase says so.
+        private static void RecordPaintErase(BinaryEmulator Instance, WinPaintBegin Paint, bool Erased)
+        {
+            WinWindow Window = Instance.WinHelper.GetWindow(Paint.Hwnd);
+            if (Window != null)
+                Window.BackgroundUnerased = !Erased;
+
+            if (Paint.PaintStruct != 0)
+                WritePaintErase(Instance, Paint.PaintStruct, !Erased);
+        }
+
+        private static bool FinishPaint(BinaryEmulator Instance, WinPaintBegin Paint, out ulong Result)
+        {
+            Result = 0;
+            if (Paint.PaintStruct == 0)
+            {
+                ReleaseDeviceContext(Instance, Paint.Hdc);
+                return false;
+            }
+
+            if (Paint.Hdc == 0)
+            {
+                if (Paint.Error != 0)
+                    Instance.SetLastWinError(Paint.Error);
+
+                return false;
+            }
+
+            Instance.SetLastWinError(0);
+            Result = Paint.Hdc;
             return false;
         }
 
-        internal static ulong FinishDefaultPaint(BinaryEmulator Instance, WinDefaultPaint Paint, ulong Erased)
-        {
-            WinWindow Window = Instance.WinHelper.GetWindow(Paint.Hwnd);
-            if (Window != null)
-                Window.BackgroundUnerased = Erased == 0;
-
-            ReleaseDeviceContext(Instance, Paint.Hdc);
-            return 0;
-        }
-
-        // NT: a zero answer leaves the erase to the paint, and PAINTSTRUCT.fErase says so.
-        internal static bool SendEraseBackground(BinaryEmulator Instance, WinWindow Window, WinPaintBegin Paint)
-        {
-            return IsOwnedByCurrentThread(Instance, Window)
-                && InvokeWindowProc(Instance, Window.Hwnd, Window.WndProc, WM_ERASEBKGND, Paint.Hdc, 0, Paint);
-        }
-
-        internal static ulong FinishBeginPaint(BinaryEmulator Instance, WinPaintBegin Paint, ulong Erased)
-        {
-            WinWindow Window = Instance.WinHelper.GetWindow(Paint.Hwnd);
-            if (Window != null)
-                Window.BackgroundUnerased = Erased == 0;
-
-            WritePaintErase(Instance, Paint.PaintStruct, Erased == 0);
-            return Paint.Hdc;
-        }
+        private const ulong NcPaintWholeFrame = 1;
 
         internal static void WritePaintErase(BinaryEmulator Instance, ulong PaintStructPtr, bool Erase)
         {
@@ -5677,7 +5773,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 if (Child == null || !Child.Visible || (Child.Style & WindowStyleDisabled) != 0)
                     continue;
 
-                Instance.WinHelper.GetSurfaceOrigin(Child.Hwnd, out int ChildX, out int ChildY);
+                Instance.WinHelper.GetWindowSurfaceOrigin(Child.Hwnd, out int ChildX, out int ChildY, out _);
                 if (X < ChildX || Y < ChildY || X >= ChildX + (int)Child.Width || Y >= ChildY + (int)Child.Height)
                     continue;
 
@@ -5822,6 +5918,77 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
             if (HasCaption(Style))
                 Top += WinSysHelper.ScaleMetric((ExStyle & WindowExStyleToolWindow) != 0 ? FrameSmallCaption : FrameCaption, Dpi);
+        }
+
+        // NT: xxxDrawWindowFrame for a child, outside in, over the insets GetFrameInsets gives. Top level frames are the host's.
+        private static void DrawChildFrame(BinaryEmulator Instance, WinWindow Window)
+        {
+            if ((Window.Style & WindowStyleChild) == 0 || !Window.Visible || Window.Minimized)
+                return;
+
+            uint Style = Window.Style;
+            uint ExStyle = Window.ExStyle;
+            uint Dpi = Win32kDpi.GetEffectiveDpi(Instance);
+            ulong Hdc = CreateDeviceContext(Instance, Window.Hwnd, true, false);
+            if (Hdc == 0)
+                return;
+
+            GdiClipRect Rect = new GdiClipRect { Right = (int)Window.Width, Bottom = (int)Window.Height };
+            if ((ExStyle & (WindowExStyleStaticEdge | WindowExStyleDlgModalFrame)) == WindowExStyleStaticEdge)
+            {
+                DrawFrameLine(Instance, Hdc, ref Rect, COLOR_BTNSHADOW, COLOR_BTNHIGHLIGHT);
+            }
+            else if ((ExStyle & WindowExStyleDlgModalFrame) != 0 || (Style & (WindowStyleThickFrame | WindowStyleDlgFrame)) != 0)
+            {
+                DrawFrameLine(Instance, Hdc, ref Rect, COLOR_3DLIGHT, COLOR_3DDKSHADOW);
+                DrawFrameLine(Instance, Hdc, ref Rect, COLOR_BTNHIGHLIGHT, COLOR_BTNSHADOW);
+            }
+
+            if ((Style & WindowStyleThickFrame) != 0)
+            {
+                int Sizing = WinSysHelper.ScaleMetric(FrameSizeBorder, Dpi) + WinSysHelper.ScaleMetric(FramePaddedBorder, Dpi)
+                    - WinSysHelper.ScaleMetric(FrameFixedBorder, Dpi);
+                for (int i = 0; i < Sizing; i++)
+                    DrawFrameLine(Instance, Hdc, ref Rect, COLOR_ACTIVEBORDER, COLOR_ACTIVEBORDER);
+            }
+
+            if ((Style & (WindowStyleBorder | WindowStyleDlgFrame)) != 0 || (ExStyle & WindowExStyleDlgModalFrame) != 0)
+            {
+                int Color = (Style & (WindowStyleBorder | WindowStyleDlgFrame)) == WindowStyleBorder && (ExStyle & WindowExStyleDlgModalFrame) == 0
+                    ? COLOR_WINDOWFRAME
+                    : COLOR_BTNFACE;
+                DrawFrameLine(Instance, Hdc, ref Rect, Color, Color);
+            }
+
+            if ((ExStyle & WindowExStyleClientEdge) != 0)
+            {
+                int Edge = WinSysHelper.ScaleMetric(FrameEdge, Dpi);
+                DrawFrameLine(Instance, Hdc, ref Rect, COLOR_BTNSHADOW, COLOR_BTNHIGHLIGHT);
+                if (Edge > 1)
+                    DrawFrameLine(Instance, Hdc, ref Rect, COLOR_3DDKSHADOW, COLOR_3DLIGHT);
+
+                for (int i = 2; i < Edge; i++)
+                    DrawFrameLine(Instance, Hdc, ref Rect, COLOR_BTNFACE, COLOR_BTNFACE);
+            }
+
+            ReleaseDeviceContext(Instance, Hdc);
+        }
+
+        // NT: one pixel of DrawEdge with BF_RECT. The bottom and right lines go last, so they own the far corners.
+        private static void DrawFrameLine(BinaryEmulator Instance, ulong Hdc, ref GdiClipRect Rect, int TopLeft, int BottomRight)
+        {
+            int Width = Rect.Right - Rect.Left;
+            int Height = Rect.Bottom - Rect.Top;
+            if (Width <= 0 || Height <= 0)
+                return;
+
+            uint Near = Instance.WinHelper.GetSystemColor(TopLeft);
+            uint Far = Instance.WinHelper.GetSystemColor(BottomRight);
+            PatBltDcColor(Instance, Hdc, Rect.Left, Rect.Top, Width, 1, PatCopy, Near);
+            PatBltDcColor(Instance, Hdc, Rect.Left, Rect.Top, 1, Height, PatCopy, Near);
+            PatBltDcColor(Instance, Hdc, Rect.Left, Rect.Bottom - 1, Width, 1, PatCopy, Far);
+            PatBltDcColor(Instance, Hdc, Rect.Right - 1, Rect.Top, 1, Height, PatCopy, Far);
+            Rect = new GdiClipRect { Left = Rect.Left + 1, Top = Rect.Top + 1, Right = Rect.Right - 1, Bottom = Rect.Bottom - 1 };
         }
 
         // Left and Top are in the window rect's space, not the Win32 client origin.
@@ -6269,6 +6436,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         internal const uint RDW_ALLCHILDREN = 0x0080;
         internal const uint RDW_UPDATENOW = 0x0100;
         internal const uint RDW_FRAME = 0x0400;
+        internal const uint RDW_NOFRAME = 0x0800;
 
         // NT: NtUserRedrawWindow refuses these.
         internal const uint RDW_RESERVED = 0xFFFFF000;
@@ -6605,6 +6773,9 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 if ((Flags & RDW_ERASE) != 0)
                     Window.SendEraseBackground = true;
 
+                if ((Flags & RDW_FRAME) != 0)
+                    Window.SendNcPaint = true;
+
                 AddUpdateRegion(Instance, Window, Area, ClientRect);
                 return;
             }
@@ -6614,6 +6785,9 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
             if ((Flags & RDW_NOERASE) != 0)
                 Window.SendEraseBackground = false;
+
+            if ((Flags & RDW_NOFRAME) != 0)
+                Window.SendNcPaint = false;
 
             if (!Window.PaintPending)
                 return;
@@ -7524,7 +7698,11 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                     return 1;
 
                 case WM_PAINT:
-                    Deferred = DefaultPaint(Instance, Window);
+                    Deferred = ContinuePaint(Instance, new WinPaintBegin { Hwnd = Window.Hwnd }, 0, out _);
+                    return 0;
+
+                case WM_NCPAINT:
+                    DrawChildFrame(Instance, Window);
                     return 0;
 
                 case WM_ERASEBKGND:
@@ -8096,9 +8274,13 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         private const int OemStateCheckedPushed = 3;
         private const int OemStateCheckedDisabled = 4;
 
+        internal const int COLOR_WINDOWFRAME = 6;
         internal const int COLOR_WINDOWTEXT = 8;
+        internal const int COLOR_ACTIVEBORDER = 10;
         internal const int COLOR_BTNTEXT = 18;
         internal const int COLOR_BTNHIGHLIGHT = 20;
+        internal const int COLOR_3DDKSHADOW = 21;
+        internal const int COLOR_3DLIGHT = 22;
         internal const int COLOR_BTNSHADOW = 16;
         internal const int COLOR_GRAYTEXT = 17;
 

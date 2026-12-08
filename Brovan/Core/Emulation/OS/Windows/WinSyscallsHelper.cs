@@ -6733,6 +6733,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             GetSurfaceOrigin(Hwnd, out OffsetX, out OffsetY, out _);
         }
 
+        // The client origin. The surface is the client area of the top level window.
         public void GetSurfaceOrigin(ulong Hwnd, out int OffsetX, out int OffsetY, out ulong Root)
         {
             OffsetX = 0;
@@ -6744,11 +6745,24 @@ namespace Brovan.Core.Emulation.OS.Windows
                 if (!WinWindows.TryGetValue(Hwnd, out WinWindow Window) || Window.ParentHwnd == 0)
                     return;
 
-                OffsetX += Window.X;
-                OffsetY += Window.Y;
+                Win32kHelper.GetFrameInsets(Emulator, Window, out int InsetLeft, out int InsetTop, out _, out _);
+                OffsetX += Window.X + InsetLeft;
+                OffsetY += Window.Y + InsetTop;
                 Hwnd = Window.ParentHwnd;
                 Root = Hwnd;
             }
+        }
+
+        // The window rect origin, on the surface of the top level window.
+        public void GetWindowSurfaceOrigin(ulong Hwnd, out int OffsetX, out int OffsetY, out ulong Root)
+        {
+            GetSurfaceOrigin(Hwnd, out OffsetX, out OffsetY, out Root);
+            if (!WinWindows.TryGetValue(Hwnd, out WinWindow Window))
+                return;
+
+            Win32kHelper.GetFrameInsets(Emulator, Window, out int InsetLeft, out int InsetTop, out _, out _);
+            OffsetX -= InsetLeft;
+            OffsetY -= InsetTop;
         }
 
         private int WindowLayoutGeneration;
@@ -6791,7 +6805,13 @@ namespace Brovan.Core.Emulation.OS.Windows
             return (Window.Style & Win32kHelper.WindowStyleClipChildren) == 0 ? GetWindowClip(Hwnd) : ComputeWindowClip(Window, false);
         }
 
-        private GdiClipRect[] ComputeWindowClip(WinWindow Window, bool ClipChildren)
+        // As a window DC sees it: the whole window rect, frame included.
+        public GdiClipRect[] GetWindowFrameClip(ulong Hwnd)
+        {
+            return WinWindows.TryGetValue(Hwnd, out WinWindow Window) ? ComputeWindowClip(Window, true, Frame: true) : null;
+        }
+
+        private GdiClipRect[] ComputeWindowClip(WinWindow Window, bool ClipChildren, bool Frame = false)
         {
             if (!Window.Visible)
                 return Array.Empty<GdiClipRect>();
@@ -6813,11 +6833,21 @@ namespace Brovan.Core.Emulation.OS.Windows
             else
             {
                 GetSurfaceOrigin(Window.Hwnd, out OriginX, out OriginY);
-                Rects.Add(new GdiClipRect { Left = OriginX, Top = OriginY, Right = OriginX + (int)Window.Width, Bottom = OriginY + (int)Window.Height });
+                Win32kHelper.GetFrameInsets(Emulator, Window, out int InsetLeft, out int InsetTop, out _, out _);
+                if (Frame)
+                {
+                    Rects.Add(Win32kHelper.MakeRect(OriginX - InsetLeft, OriginY - InsetTop, Window.Width, Window.Height));
+                }
+                else
+                {
+                    Win32kHelper.GetClientRect(Emulator, Window, out _, out _, out int ClientWidth, out int ClientHeight);
+                    Rects.Add(new GdiClipRect { Left = OriginX, Top = OriginY, Right = OriginX + ClientWidth, Bottom = OriginY + ClientHeight });
+                }
 
+                // Current is walked by window rect origin. A child's X is in its parent's client space.
                 WinWindow Current = Window;
-                int CurrentX = OriginX;
-                int CurrentY = OriginY;
+                int CurrentX = OriginX - InsetLeft;
+                int CurrentY = OriginY - InsetTop;
                 for (int Depth = 0; Depth < MaxWindowAncestorDepth && Rects.Count != 0; Depth++)
                 {
                     if (!WinWindows.TryGetValue(Current.ParentHwnd, out WinWindow Parent))
@@ -6852,9 +6882,10 @@ namespace Brovan.Core.Emulation.OS.Windows
                     if (Parent.ParentHwnd == 0)
                         break;
 
+                    Win32kHelper.GetFrameInsets(Emulator, Parent, out int ParentInsetLeft, out int ParentInsetTop, out _, out _);
                     Current = Parent;
-                    CurrentX = ParentX;
-                    CurrentY = ParentY;
+                    CurrentX = ParentX - ParentInsetLeft;
+                    CurrentY = ParentY - ParentInsetTop;
                 }
             }
 
@@ -6880,10 +6911,21 @@ namespace Brovan.Core.Emulation.OS.Windows
         // Surface coordinates.
         private void GetDcDrawTarget(ulong Hwnd, ulong Hdc, out int OffsetX, out int OffsetY, out ulong Root, out GdiClipRect[] Clip)
         {
-            GetSurfaceOrigin(Hwnd, out int SurfaceX, out int SurfaceY, out Root);
+            int SurfaceX;
+            int SurfaceY;
+            if (Win32kHelper.IsWindowDc(Emulator, Hdc))
+            {
+                GetWindowSurfaceOrigin(Hwnd, out SurfaceX, out SurfaceY, out Root);
+                Clip = GetWindowFrameClip(Hwnd);
+            }
+            else
+            {
+                GetSurfaceOrigin(Hwnd, out SurfaceX, out SurfaceY, out Root);
+                Clip = GetWindowClip(Hwnd);
+            }
+
             OffsetX = SurfaceX;
             OffsetY = SurfaceY;
-            Clip = GetWindowClip(Hwnd);
 
             if (Hdc == 0)
                 return;

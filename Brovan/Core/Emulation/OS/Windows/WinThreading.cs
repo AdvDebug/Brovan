@@ -446,28 +446,28 @@ namespace Brovan.Core.Emulation.OS.Windows
         }
     }
 
+    public enum WinPaintStep
+    {
+        Start,
+        NonClient,
+        Erase,
+        Children,
+    }
+
+    // One BeginPaint in progress. A PaintStruct of zero is the kernel's own paint, which ends with EndPaint.
     public sealed class WinPaintBegin : WinCallbackContinuation
     {
         public ulong Hwnd;
         public ulong Hdc;
         public ulong PaintStruct;
+        public WinPaintStep Step;
+        public uint Error;
+        public List<ulong> Children;
+        public int NextChild;
 
         internal override bool Resume(BinaryEmulator Emulator, ref ulong Value)
         {
-            Value = Win32k.Win32kHelper.FinishBeginPaint(Emulator, this, Value);
-            return false;
-        }
-    }
-
-    public sealed class WinDefaultPaint : WinCallbackContinuation
-    {
-        public ulong Hwnd;
-        public ulong Hdc;
-
-        internal override bool Resume(BinaryEmulator Emulator, ref ulong Value)
-        {
-            Value = Win32k.Win32kHelper.FinishDefaultPaint(Emulator, this, Value);
-            return false;
+            return Win32k.Win32kHelper.ContinuePaint(Emulator, this, Value, out Value);
         }
     }
 

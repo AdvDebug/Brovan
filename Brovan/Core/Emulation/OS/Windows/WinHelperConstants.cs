@@ -2630,7 +2630,8 @@ namespace Brovan.Core.Emulation.OS.Windows
         // Disjoint rectangles in client coordinates.
         public List<GdiClipRect> UpdateRegion;
 
-        // NT: WFSENDERASEBKGND, WFERASEBKGND and WFUPDATEDIRTY.
+        // NT: WFSENDNCPAINT, WFSENDERASEBKGND, WFERASEBKGND and WFUPDATEDIRTY.
+        public bool SendNcPaint;
         public bool SendEraseBackground;
         public bool BackgroundUnerased;
         public bool UpdateDirty;
