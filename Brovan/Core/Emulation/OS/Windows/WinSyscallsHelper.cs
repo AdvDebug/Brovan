@@ -6258,6 +6258,28 @@ namespace Brovan.Core.Emulation.OS.Windows
             return DcAttr == 0 ? 0 : Emulator.ReadMemoryULong(DcAttr + DcAttrSelectedPenOffset);
         }
 
+        private const int DcAttrLayoutOffset = 0x6C;
+        private const uint LayoutMirrorBits = 0x7;
+
+        // NT: DC::dwSetLayout. Drawing is never mirrored here, so a change of the mirror bits is refused.
+        public bool TrySetDcLayout(ulong Hdc, uint Layout, out uint Previous)
+        {
+            Previous = 0;
+            ulong DcAttr = GetDcAttributeAddress(Hdc);
+            if (DcAttr == 0)
+                return false;
+
+            Previous = Emulator.ReadMemoryUInt(DcAttr + DcAttrLayoutOffset);
+            if (((Previous ^ Layout) & LayoutMirrorBits) != 0)
+            {
+                Utils.LogError($"[-] win32k: SetLayout 0x{Layout:X} on DC 0x{Hdc:X} asks for mirrored drawing, which Brovan does not do.");
+                return false;
+            }
+
+            Emulator._emulator.WriteMemory(DcAttr + DcAttrLayoutOffset, Layout, 4);
+            return true;
+        }
+
         private const int DcAttrVisibleTypeOffset = 0x74;
 
         public void WriteDcVisibleArea(ulong Hdc, int Type, in GdiClipRect Bounds)
@@ -8307,7 +8329,40 @@ namespace Brovan.Core.Emulation.OS.Windows
             Window.ClientClassAddress = Address;
             Emulator._emulator.WriteMemory(Address + 0x00, Window.ClassAtom, 2);
             Emulator._emulator.WriteMemory(Address + 0x04, (ushort)0, 2);
+            PublishUserClass(Window);
             return Window.ClientClassAddress;
+        }
+
+        // user32!_GetClassData answers GetClassLongPtr from these offsets of the client class object.
+        private const ulong UserClassAtomOffset = 0x02;
+        private const ulong UserClassStyleOffset = 0x08;
+        private const ulong UserClassSmallIconOffset = 0x38;
+        private const ulong UserClassModuleOffset = 0x40;
+        private const ulong UserClassBackgroundOffset = 0x48;
+        private const ulong UserClassWindowExtraOffset = 0x50;
+
+        public void PublishUserClass(ushort Atom)
+        {
+            foreach (WinWindow Window in WinWindows.Values)
+            {
+                if (Window.ClassAtom == Atom)
+                    PublishUserClass(Window);
+            }
+        }
+
+        private void PublishUserClass(WinWindow Window)
+        {
+            ulong Address = Window.ClientClassAddress;
+            WinWindowClass Class = Window.ClassAtom == 0 ? null : GetWindowClass(Window.ClassAtom);
+            if (Address == 0 || Class == null)
+                return;
+
+            Emulator._emulator.WriteMemory(Address + UserClassAtomOffset, Class.Atom, 2);
+            Emulator._emulator.WriteMemory(Address + UserClassStyleOffset, Class.Style, 4);
+            Emulator._emulator.WriteMemory(Address + UserClassSmallIconOffset, Class.SmallIconHandle, 8);
+            Emulator._emulator.WriteMemory(Address + UserClassModuleOffset, Class.InstanceHandle, 8);
+            Emulator._emulator.WriteMemory(Address + UserClassBackgroundOffset, Class.BackgroundBrush, 8);
+            Emulator._emulator.WriteMemory(Address + UserClassWindowExtraOffset, (uint)Class.WindowExtraBytes, 4);
         }
 
         private ulong EnsureUserWindowText(WinWindow Window)

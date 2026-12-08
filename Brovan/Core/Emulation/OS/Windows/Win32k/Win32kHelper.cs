@@ -2062,7 +2062,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             if (!State.DeviceContexts.TryGetValue(Hdc, out Win32kDeviceContext Dc) || Dc.Hwnd != 0 || Dc.SelectedBitmap == 0)
                 return false;
 
-            if (!State.Bitmaps.TryGetValue(Dc.SelectedBitmap, out Win32kBitmap Bitmap) || Bitmap.BitsPerPixel != 32 || !CanBlitBitmap(Bitmap))
+            if (!State.Bitmaps.TryGetValue(Dc.SelectedBitmap, out Win32kBitmap Bitmap) || !CanBlitBitmap(Bitmap))
                 return false;
 
             Instance.WinHelper.ReadDcTextColors(Hdc, out uint TextColor, out uint BackColor, out bool Opaque);
@@ -3111,18 +3111,19 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             Win32kState State = GetState(Instance);
             Bitmap = default;
 
-            if (!State.DeviceContexts.TryGetValue(Hdc, out Win32kDeviceContext Dc))
+            // NT: a window DC draws to the window. The stock bitmap it carries is not its surface.
+            if (!State.DeviceContexts.TryGetValue(Hdc, out Win32kDeviceContext Dc) || Dc.Hwnd != 0)
                 return false;
 
-            ulong Handle = Dc.Display && Dc.Hwnd == 0 ? EnsureDisplaySurfaceBitmap(Instance, State) : Dc.SelectedBitmap;
+            ulong Handle = Dc.Display ? EnsureDisplaySurfaceBitmap(Instance, State) : Dc.SelectedBitmap;
             return Handle != 0 && State.Bitmaps.TryGetValue(Handle, out Bitmap);
         }
 
-        // Packed colour only. Lower depths need a colour table the blit does not carry.
+        // Packed colour and monochrome DDBs. A DIB section of a lower depth draws through a colour table the blit does not carry.
         internal static bool CanBlitBitmap(in Win32kBitmap Bitmap)
         {
             return Bitmap.Planes == 1
-                && (Bitmap.BitsPerPixel == 32 || Bitmap.BitsPerPixel == 24)
+                && (Bitmap.BitsPerPixel == 32 || Bitmap.BitsPerPixel == 24 || (Bitmap.BitsPerPixel == 1 && !Bitmap.DibSection))
                 && Bitmap.BitsAddress != 0
                 && Bitmap.Width > 0
                 && Bitmap.Height > 0;
@@ -3193,8 +3194,89 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             return Bitmap.BitsAddress + (ulong)((long)Line * Bitmap.Stride);
         }
 
+        // NT: a monochrome DDB bit is white when set. The leftmost pixel is the high bit.
+        private static bool TryReadMonoRow(BinaryEmulator Instance, in Win32kBitmap Bitmap, int Row, int X, int Width, Span<uint> Destination)
+        {
+            int FirstByte = X >> 3;
+            int Bytes = ((X + Width - 1) >> 3) - FirstByte + 1;
+            Span<byte> Line = MemoryMarshal.AsBytes(Destination.Slice(0, Width));
+            if (!Instance.ReadMemory(BitmapRowAddress(Bitmap, Row) + (ulong)FirstByte, Line, (uint)Bytes))
+                return false;
+
+            // Widen in place from the end. A pixel's byte always lies before the slot it widens into.
+            for (int Column = Width - 1; Column >= 0; Column--)
+            {
+                int Bit = X + Column;
+                bool White = (Line[(Bit >> 3) - FirstByte] & (0x80 >> (Bit & 7))) != 0;
+                Destination[Column] = White ? MonoWhite : 0;
+            }
+
+            return true;
+        }
+
+        private static bool TryWriteMonoRow(BinaryEmulator Instance, in Win32kBitmap Bitmap, int Row, int X, int Width, ReadOnlySpan<uint> Source, Span<byte> Packed)
+        {
+            int FirstByte = X >> 3;
+            int Bytes = ((X + Width - 1) >> 3) - FirstByte + 1;
+            ulong Address = BitmapRowAddress(Bitmap, Row) + (ulong)FirstByte;
+            Span<byte> Line = Packed.Slice(0, Bytes);
+            if (!Instance.ReadMemory(Address, Line, (uint)Bytes))
+                return false;
+
+            for (int Column = 0; Column < Width; Column++)
+            {
+                int Bit = X + Column;
+                byte Mask = (byte)(0x80 >> (Bit & 7));
+                if (ToMono(Source[Column]) != 0)
+                    Line[(Bit >> 3) - FirstByte] |= Mask;
+                else
+                    Line[(Bit >> 3) - FirstByte] &= (byte)~Mask;
+            }
+
+            return Instance.WriteMemory(Address, Line);
+        }
+
+        // NT realizes a colour on a monochrome surface as the nearer of black and white.
+        private static uint ToMono(uint Pixel)
+        {
+            uint Sum = (Pixel & 0xFF) + ((Pixel >> 8) & 0xFF) + ((Pixel >> 16) & 0xFF);
+            return Sum > 382 ? MonoWhite : 0;
+        }
+
+        private const uint MonoWhite = 0x00FFFFFF;
+
+        private static bool IsMonoBitmap(in Win32kBitmap Bitmap) => Bitmap.BitsPerPixel == 1;
+
+        // NT: a monochrome source takes the destination's text colour for black and its background colour for white.
+        // A colour source written to a monochrome destination is white where it matches the source background colour.
+        internal static void TranslateBlitSource(BinaryEmulator Instance, ulong SourceDc, ulong DestDc, Span<uint> Block)
+        {
+            bool SourceMono = TryGetDcBitmap(Instance, SourceDc, out Win32kBitmap Source) && IsMonoBitmap(Source);
+            bool DestMono = TryGetDcBitmap(Instance, DestDc, out Win32kBitmap Dest) && IsMonoBitmap(Dest);
+            if (SourceMono == DestMono)
+                return;
+
+            if (SourceMono)
+            {
+                Instance.WinHelper.ReadDcTextColors(DestDc, out uint TextColor, out uint BackColor, out _);
+                uint Black = HostColor.FromColorRef(TextColor);
+                uint White = HostColor.FromColorRef(BackColor);
+                for (int i = 0; i < Block.Length; i++)
+                    Block[i] = Block[i] == 0 ? Black : White;
+                return;
+            }
+
+            Instance.WinHelper.ReadDcTextColors(SourceDc, out _, out uint SourceBack, out _);
+            uint Key = HostColor.FromColorRef(SourceBack);
+            for (int i = 0; i < Block.Length; i++)
+                Block[i] = (Block[i] & 0x00FFFFFF) == Key ? MonoWhite : 0;
+        }
+
         private static bool TryReadBitmapRow(BinaryEmulator Instance, in Win32kBitmap Bitmap, int Row, int X, int Width, Span<uint> Destination)
         {
+            if (IsMonoBitmap(Bitmap))
+                return TryReadMonoRow(Instance, Bitmap, Row, X, Width, Destination);
+
             int BytesPerPixel = Bitmap.BitsPerPixel / 8;
             int Bytes = Width * BytesPerPixel;
             ulong Address = BitmapRowAddress(Bitmap, Row) + (ulong)(X * BytesPerPixel);
@@ -3218,6 +3300,9 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
         private static bool TryWriteBitmapRow(BinaryEmulator Instance, in Win32kBitmap Bitmap, int Row, int X, int Width, ReadOnlySpan<uint> Source, Span<byte> Packed)
         {
+            if (IsMonoBitmap(Bitmap))
+                return TryWriteMonoRow(Instance, Bitmap, Row, X, Width, Source, Packed);
+
             int BytesPerPixel = Bitmap.BitsPerPixel / 8;
             int Bytes = Width * BytesPerPixel;
             ulong Address = BitmapRowAddress(Bitmap, Row) + (ulong)(X * BytesPerPixel);
@@ -3324,8 +3409,12 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             bool Solid = SourceWidth == 1 && SourceHeight == 1;
             bool Unscaled = SourceWidth == Width;
 
+            if (IsMonoBitmap(Bitmap))
+                PatternPixel = ToMono(PatternPixel);
+
             uint[] Rented = ArrayPool<uint>.Shared.Rent(Span);
-            byte[] Packed = Bitmap.BitsPerPixel == 24 ? ArrayPool<byte>.Shared.Rent(Span * 3) : null;
+            byte[] Packed = Bitmap.BitsPerPixel == 24 ? ArrayPool<byte>.Shared.Rent(Span * 3)
+                : IsMonoBitmap(Bitmap) ? ArrayPool<byte>.Shared.Rent((Span >> 3) + 2) : null;
             try
             {
                 System.Span<uint> Line = Rented.AsSpan(0, Span);
@@ -3415,8 +3504,38 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
                 Rop = SrcCopyRop;
             }
+            else if (WindowBlend == null && Rop != SrcCopyRop && TryResolveMaskRop(Rop, PatternPixel, Owned.AsSpan(0, Count)))
+            {
+                Rop = SrcCopyRop;
+                WindowBlend = PremultipliedSourceOver;
+            }
 
             Instance.WinHelper.EnqueueGdiBlit(Hwnd, Hdc, X, Y, X + Width, Y + Height, Owned, Pooled, SourceWidth, SourceHeight, Rop, WindowBlend);
+            return true;
+        }
+
+        private const uint PremultipliedSourceOver = 0x01FF0000;
+
+        // A rop that leaves each pixel either independent of the destination or equal to it is a mask.
+        // The pixels become opaque or fully transparent, so the window blend gives the exact result.
+        private static bool TryResolveMaskRop(uint Rop, uint PatternPixel, Span<uint> Pixels)
+        {
+            uint Index = (Rop >> 16) & 0xFF;
+            foreach (uint Pixel in Pixels)
+            {
+                uint OverBlack = ApplyRop(Index, PatternPixel, Pixel, 0) & MonoWhite;
+                uint OverWhite = ApplyRop(Index, PatternPixel, Pixel, MonoWhite) & MonoWhite;
+                if (OverBlack != OverWhite && (OverBlack != 0 || OverWhite != MonoWhite))
+                    return false;
+            }
+
+            for (int i = 0; i < Pixels.Length; i++)
+            {
+                uint OverBlack = ApplyRop(Index, PatternPixel, Pixels[i], 0) & MonoWhite;
+                uint OverWhite = ApplyRop(Index, PatternPixel, Pixels[i], MonoWhite) & MonoWhite;
+                Pixels[i] = OverBlack == OverWhite ? OverBlack | 0xFF000000 : 0;
+            }
+
             return true;
         }
 
@@ -3458,6 +3577,43 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             Instance.WinHelper.ReadDcOrigin(Hdc, out int OffsetX, out int OffsetY);
             return TryReadBitmapBlock(Instance, Source, X + OffsetX, Y + OffsetY, Width, Height, Destination);
         }
+
+        // NT: NtGdiGetPixel. CLR_INVALID for a point outside the surface or the clip. A window surface is not read back here.
+        internal static uint GetDcPixel(BinaryEmulator Instance, ulong Hdc, int X, int Y)
+        {
+            if (!TryGetDcBitmap(Instance, Hdc, out Win32kBitmap Source))
+                return ColorInvalid;
+
+            Instance.WinHelper.ReadDcOrigin(Hdc, out int OffsetX, out int OffsetY);
+            int DeviceX = X + OffsetX;
+            int DeviceY = Y + OffsetY;
+            if ((uint)DeviceX >= (uint)Source.Width || (uint)DeviceY >= (uint)Source.Height)
+                return ColorInvalid;
+
+            if (TryGetDcClip(Instance, Hdc, out GdiClipRect[] Clip) && Clip != null)
+            {
+                bool Inside = false;
+                foreach (GdiClipRect Rect in Clip)
+                {
+                    if (DeviceX >= Rect.Left && DeviceX < Rect.Right && DeviceY >= Rect.Top && DeviceY < Rect.Bottom)
+                    {
+                        Inside = true;
+                        break;
+                    }
+                }
+
+                if (!Inside)
+                    return ColorInvalid;
+            }
+
+            Span<uint> Pixel = stackalloc uint[1];
+            if (!TryReadBitmapBlock(Instance, Source, DeviceX, DeviceY, 1, 1, Pixel))
+                return ColorInvalid;
+
+            return HostColor.FromColorRef(Pixel[0]) & 0x00FFFFFF;
+        }
+
+        private const uint ColorInvalid = 0xFFFFFFFF;
 
         internal static bool TryGetBitmap(BinaryEmulator Instance, ulong Handle, out Win32kBitmap Bitmap)
         {
@@ -4547,6 +4703,71 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             BinaryPrimitives.WriteInt32LittleEndian(Buffer.Slice(RectOffset - 4, 4), Erase ? 1 : 0);
             WriteGuestRect(Buffer.Slice(RectOffset), Area);
             return Instance.WriteMemory(PaintStructPtr, Buffer.Slice(0, Size));
+        }
+
+        // NT: xxxBeginPaint. A PaintStructPtr of zero is the kernel's own paint, which has no PAINTSTRUCT.
+        internal static ulong BeginPaint(BinaryEmulator Instance, WinWindow Window, ulong PaintStructPtr, out bool SendErase, out uint Error)
+        {
+            SendErase = false;
+            Error = 0;
+
+            ulong Hdc = CreateDeviceContext(Instance, Window.Hwnd, false, true);
+            if (Hdc == 0)
+                return 0;
+
+            List<GdiClipRect> PaintArea = GetPaintArea(Instance, Window, out GdiClipRect Bounds);
+
+            bool Owed = Window.PaintPending;
+            bool Erase = Window.SendEraseBackground;
+            if (Erase)
+            {
+                Window.SendEraseBackground = false;
+                Window.BackgroundUnerased = false;
+            }
+
+            if (PaintStructPtr != 0 && !WritePaintStruct(Instance, PaintStructPtr, Hdc, Bounds, Window.BackgroundUnerased))
+            {
+                ReleaseDeviceContext(Instance, Hdc);
+                Error = ERROR_INVALID_PARAMETER;
+                return 0;
+            }
+
+            Window.UpdateDirty = false;
+            SetDcPaintArea(Instance, Hdc, PaintArea);
+            ClearUpdateArea(Instance, Window);
+            SendErase = Erase && Owed && !Window.Minimized && PaintArea.Count != 0;
+            return Hdc;
+        }
+
+        // NT: xxxDWP_Paint, BeginPaint then EndPaint. True when WM_ERASEBKGND went to the window procedure first.
+        private static bool DefaultPaint(BinaryEmulator Instance, WinWindow Window)
+        {
+            ulong Hdc = BeginPaint(Instance, Window, 0, out bool SendErase, out _);
+            if (Hdc == 0)
+                return false;
+
+            if (SendErase)
+            {
+                WinDefaultPaint Paint = new WinDefaultPaint { Hwnd = Window.Hwnd, Hdc = Hdc };
+                if (IsOwnedByCurrentThread(Instance, Window)
+                    && InvokeWindowProc(Instance, Window.Hwnd, Window.WndProc, WM_ERASEBKGND, Hdc, 0, Paint))
+                    return true;
+
+                Window.BackgroundUnerased = true;
+            }
+
+            ReleaseDeviceContext(Instance, Hdc);
+            return false;
+        }
+
+        internal static ulong FinishDefaultPaint(BinaryEmulator Instance, WinDefaultPaint Paint, ulong Erased)
+        {
+            WinWindow Window = Instance.WinHelper.GetWindow(Paint.Hwnd);
+            if (Window != null)
+                Window.BackgroundUnerased = Erased == 0;
+
+            ReleaseDeviceContext(Instance, Paint.Hdc);
+            return 0;
         }
 
         // NT: a zero answer leaves the erase to the paint, and PAINTSTRUCT.fErase says so.
@@ -7284,6 +7505,10 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 case WM_NCCREATE:
                     return 1;
 
+                case WM_PAINT:
+                    Deferred = DefaultPaint(Instance, Window);
+                    return 0;
+
                 case WM_ERASEBKGND:
                     return EraseWindowBackground(Instance, Window, WParam) ? 1ul : 0ul;
 
@@ -7332,24 +7557,71 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             if (Background == 0)
                 return false;
 
-            // A class can name a system colour instead of a brush, as the colour index plus one.
-            uint Color;
+            // NT: xxxDWP_EraseBkgnd. A colour index plus one is the system brush, so the fill never asks for a control colour.
             if (Background <= SystemColorCount)
-                Color = Instance.WinHelper.GetSystemColor((int)Background - 1);
-            else
-            {
-                Win32kPenBrush Brush = ResolveDcPenBrush(Instance, Hdc, Background, false);
-                if (DrawsNothing(Brush, PatCopy))
-                    return true;
+                Background = Instance.WinHelper.GetSystemColorBrush((int)Background - 1);
 
-                Color = Brush.ColorRef;
-            }
-
-            GetClientSize(Instance, Window, out int ClientWidth, out int ClientHeight);
-            Instance.WinHelper.EnqueueGdiFillRect(Window.Hwnd, Hdc, 0, 0, ClientWidth, ClientHeight, Color, PatCopy);
+            BeginFillWindow(Instance, Window, Window, Hdc, Background);
             return true;
         }
 
+        // NT: xxxFillWindow fills the clip box of the DC. A brush below CTLCOLOR_MAX is a WM_CTLCOLOR* question to the brush window.
+        internal static bool BeginFillWindow(BinaryEmulator Instance, WinWindow BrushWindow, WinWindow Paint, ulong Hdc, ulong Brush)
+        {
+            if (GetDcClipBox(Instance, Hdc, out GdiClipRect Box) == RegionNull)
+                return false;
+
+            if ((GetWindowClassStyle(Instance, Paint) & ClassStyleParentDc) != 0)
+            {
+                GetClientSize(Instance, Paint, out int ClientWidth, out int ClientHeight);
+                Box = Intersect(Box, new GdiClipRect { Right = ClientWidth, Bottom = ClientHeight });
+                if (IsEmpty(Box))
+                    return false;
+            }
+
+            if (Brush >= ControlColorTypeCount)
+            {
+                FillRectWithBrush(Instance, Hdc, Box, Brush);
+                return false;
+            }
+
+            uint Message = WM_CTLCOLORMSGBOX + (uint)Brush;
+            WinFillWindow Fill = new WinFillWindow { Hdc = Hdc, Box = Box, Message = Message };
+            if (IsOwnedByCurrentThread(Instance, BrushWindow)
+                && InvokeWindowProc(Instance, BrushWindow.Hwnd, BrushWindow.WndProc, Message, Hdc, Paint.Hwnd, Fill))
+                return true;
+
+            FinishFillWindow(Instance, Fill, 0);
+            return false;
+        }
+
+        // NT: an answer that is not a brush falls back to the DefWindowProc brush.
+        internal static ulong FinishFillWindow(BinaryEmulator Instance, WinFillWindow Fill, ulong Brush)
+        {
+            if (!TryGetPenBrush(Instance, Brush, out Win32kPenBrush Found) || Found.IsPen)
+                Brush = Instance.WinHelper.GetSystemColorBrush(DefaultControlColorIndex(Fill.Message));
+
+            FillRectWithBrush(Instance, Fill.Hdc, Fill.Box, Brush);
+            return 1;
+        }
+
+        // NT: FillRect takes a system colour index plus one in place of a brush.
+        private static void FillRectWithBrush(BinaryEmulator Instance, ulong Hdc, in GdiClipRect Rect, ulong Brush)
+        {
+            if (Brush - 1 < SystemColorCount)
+                Brush = Instance.WinHelper.GetSystemColorBrush((int)Brush - 1);
+
+            PatBltDc(Instance, Hdc, Rect.Left, Rect.Top, Rect.Right - Rect.Left, Rect.Bottom - Rect.Top, PatCopy, Brush);
+        }
+
+        private static uint GetWindowClassStyle(BinaryEmulator Instance, WinWindow Window)
+        {
+            WinWindowClass Class = Window.ClassAtom == 0 ? null : Instance.WinHelper.GetWindowClass(Window.ClassAtom);
+            return Class?.Style ?? 0;
+        }
+
+        private const uint ClassStyleParentDc = 0x0080;
+        private const ulong ControlColorTypeCount = 7;
         private const uint SystemColorCount = 31;
         private const uint PatCopy = 0x00F00021;
 

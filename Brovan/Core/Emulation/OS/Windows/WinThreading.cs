@@ -459,6 +459,31 @@ namespace Brovan.Core.Emulation.OS.Windows
         }
     }
 
+    public sealed class WinDefaultPaint : WinCallbackContinuation
+    {
+        public ulong Hwnd;
+        public ulong Hdc;
+
+        internal override bool Resume(BinaryEmulator Emulator, ref ulong Value)
+        {
+            Value = Win32k.Win32kHelper.FinishDefaultPaint(Emulator, this, Value);
+            return false;
+        }
+    }
+
+    public sealed class WinFillWindow : WinCallbackContinuation
+    {
+        public ulong Hdc;
+        public GdiClipRect Box;
+        public uint Message;
+
+        internal override bool Resume(BinaryEmulator Emulator, ref ulong Value)
+        {
+            Value = Win32k.Win32kHelper.FinishFillWindow(Emulator, this, Value);
+            return false;
+        }
+    }
+
     public sealed class WinWindowCreation : WinCallbackContinuation
     {
         public ulong Hwnd;

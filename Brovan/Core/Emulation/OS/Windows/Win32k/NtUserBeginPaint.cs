@@ -1,4 +1,3 @@
-using Brovan.Core.Emulation.OS.SharedHelpers;
 using static Brovan.Core.Helpers.BinaryHelpers;
 
 namespace Brovan.Core.Emulation.OS.Windows.Win32k
@@ -15,35 +14,19 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             if (Window == null)
                 return Win32kHelper.FailWithError(Instance, Win32kHelper.ERROR_INVALID_WINDOW_HANDLE);
 
-            ulong Hdc = Win32kHelper.CreateDeviceContext(Instance, Hwnd, false, true);
+            ulong Hdc = Win32kHelper.BeginPaint(Instance, Window, PaintStructPtr, out bool SendErase, out uint Error);
             if (Hdc == 0)
             {
+                if (Error != 0)
+                    return Win32kHelper.FailWithError(Instance, Error);
+
                 Instance.SetRawSyscallReturn(0);
                 return NTSTATUS.STATUS_SUCCESS;
             }
 
-            List<GdiClipRect> PaintArea = Win32kHelper.GetPaintArea(Instance, Window, out GdiClipRect Bounds);
-
-            bool Owed = Window.PaintPending;
-            bool Erase = Window.SendEraseBackground;
-            if (Erase)
-            {
-                Window.SendEraseBackground = false;
-                Window.BackgroundUnerased = false;
-            }
-
-            if (!Win32kHelper.WritePaintStruct(Instance, PaintStructPtr, Hdc, Bounds, Window.BackgroundUnerased))
-            {
-                Win32kHelper.ReleaseDeviceContext(Instance, Hdc);
-                return Win32kHelper.FailWithError(Instance, Win32kHelper.ERROR_INVALID_PARAMETER);
-            }
-
-            Window.UpdateDirty = false;
-            Win32kHelper.SetDcPaintArea(Instance, Hdc, PaintArea);
-            Win32kHelper.ClearUpdateArea(Instance, Window);
             Instance.SetLastWinError(0);
 
-            if (Erase && Owed && !Window.Minimized && PaintArea.Count != 0)
+            if (SendErase)
             {
                 WinPaintBegin Paint = new WinPaintBegin { Hwnd = Hwnd, Hdc = Hdc, PaintStruct = PaintStructPtr };
                 if (Win32kHelper.SendEraseBackground(Instance, Window, Paint))

@@ -77,6 +77,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                     return NTSTATUS.STATUS_SUCCESS;
             }
 
+            Instance.WinHelper.PublishUserClass(Class.Atom);
             Instance.SetLastWinError(Win32kHelper.ERROR_SUCCESS);
             Instance.SetRawSyscallReturn(Previous);
             return NTSTATUS.STATUS_SUCCESS;

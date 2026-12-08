@@ -43,6 +43,10 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
                     Block.Clear();
                 }
+                else
+                {
+                    Win32kHelper.TranslateBlitSource(Instance, SourceDc, DestDc, Block);
+                }
 
                 Rendered = Win32kHelper.BlitBlockToDc(Instance, DestDc, X, Y, Width, Height, Block, Width, Height, Rop);
             }
