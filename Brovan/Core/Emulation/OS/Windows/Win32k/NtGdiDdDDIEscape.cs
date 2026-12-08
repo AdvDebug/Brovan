@@ -14,11 +14,13 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         private const uint CodePreferredNode = 1;
         private const uint CodeVersion = 3;
         private const uint CodeRegisterContextPage = 7;
+        private const uint CodeAllocationFlags = 13;
 
         private const int RegisterDevicePageSize = 56;
         private const int PreferredNodeSize = 16;
         private const int VersionSize = 8;
         private const int RegisterContextPageSize = 48;
+        private const int AllocationFlagsSize = 8;
 
         // NT keeps the 64-bit fields of the private data 64-bit for a 32-bit caller (WarpKMEscape).
         private const int OffsetPage = 16;
@@ -67,6 +69,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 CodePreferredNode => PreferredNodeSize,
                 CodeVersion => VersionSize,
                 CodeRegisterContextPage => RegisterContextPageSize,
+                CodeAllocationFlags => AllocationFlagsSize,
                 _ => 0,
             };
 
@@ -82,6 +85,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 CodeRegisterDevicePage => RegisterDevicePage(Instance, Device, Private),
                 CodePreferredNode => PreferredNode(Instance, Process, Private),
                 CodeVersion => Version(Private),
+                CodeAllocationFlags => AllocationFlags(Process, Device, Private),
                 _ => RegisterContextPage(Instance, Context, Private),
             };
 
@@ -130,6 +134,16 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             return NTSTATUS.STATUS_SUCCESS;
         }
 
+        // NT: bit 0 marks a read-only open (WarpKMOpenAllocation). Brovan opens no allocation read-only.
+        private static NTSTATUS AllocationFlags(DxgkProcess Process, DxgkDevice Device, Span<byte> Private)
+        {
+            if (Device == null || !Process.TryGet(BinaryPrimitives.ReadUInt32LittleEndian(Private.Slice(4)), Device, out DxgkAllocation _))
+                return NTSTATUS.STATUS_INVALID_PARAMETER;
+
+            BinaryPrimitives.WriteUInt32LittleEndian(Private.Slice(4), 0);
+            return NTSTATUS.STATUS_SUCCESS;
+        }
+
         private static NTSTATUS ProbePage(BinaryEmulator Instance, ReadOnlySpan<byte> Private)
         {
             if (BinaryPrimitives.ReadUInt32LittleEndian(Private.Slice(OffsetPageSize)) != RequiredPageSize)
@@ -138,6 +152,6 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             return Instance.WinHelper.ProbeForWrite(BinaryPrimitives.ReadUInt64LittleEndian(Private.Slice(OffsetPage)), RequiredPageSize);
         }
 
-        private static bool IsUnmodeledCode(uint Code) => Code is 4 or 5 or 6 or 13 or 14 or 15 or 0xD0D0D001;
+        private static bool IsUnmodeledCode(uint Code) => Code is 4 or 5 or 6 or 14 or 15 or 0xD0D0D001;
     }
 }

@@ -25,6 +25,14 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             return NTSTATUS.STATUS_ACCESS_VIOLATION;
         }
 
+        // An object no handle names: the creator holds its one reference, and the last Unreference releases it.
+        internal void InsertHeld(BinaryEmulator Instance)
+        {
+            Register(Instance);
+            HandlesClosed = true;
+            References = 1;
+        }
+
         internal void Reference() => References++;
 
         internal static void Hold<T>(BinaryEmulator Instance, ref T Slot, T Value) where T : ReferencedNtObject

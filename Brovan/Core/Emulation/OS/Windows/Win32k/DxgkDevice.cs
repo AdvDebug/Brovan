@@ -93,9 +93,13 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         internal bool NtSecuritySharing;
         internal readonly List<DxgkAllocation> Allocations = new();
 
+        // The shared object this resource created or opened by global handle.
+        internal DxgkSharedResource SharedFrom;
+
         internal override void Release(BinaryEmulator Instance, DxgkProcess Process)
         {
             Device.Resources.Remove(this);
+            ReferencedNtObject.Hold(Instance, ref SharedFrom, null);
             foreach (DxgkAllocation Allocation in Allocations)
             {
                 Allocation.Resource = null;

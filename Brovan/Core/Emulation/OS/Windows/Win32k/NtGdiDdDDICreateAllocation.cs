@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using Brovan.Core.Settings;
 
 namespace Brovan.Core.Emulation.OS.Windows.Win32k
 {
@@ -69,8 +70,9 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 || ((Flags & FlagCreateShared) != 0 && (Flags & FlagCreateResource) == 0))
                 return NTSTATUS.STATUS_INVALID_PARAMETER;
 
-            // A resource's runtime data is dropped, because Brovan does not open resources by handle.
+            // Runtime data is kept only for a resource shared by global handle, the one kind Brovan opens.
             bool CreateResource = (Flags & FlagCreateResource) != 0;
+            bool GlobalShare = (Flags & (FlagCreateShared | FlagNtSecuritySharing)) == FlagCreateShared;
             if (BinaryPrimitives.ReadUInt32LittleEndian(Arguments.Slice(OffsetResource)) != 0 || (Flags & ~SupportedFlags) != 0
                 || (!CreateResource && WinSysHelper.ReadPointerField(Arguments.Slice(OffsetRuntimeData), 0, (uint)PointerSize) != 0))
                 return Instance.WinUnimplemented;
@@ -105,6 +107,20 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             uint WarpBytes = BinaryPrimitives.ReadUInt32LittleEndian(Warp.Slice(OffsetWarpBytes));
             if (WarpBytes == 0 || !IsValidShape(Warp, WarpFlags))
                 return NTSTATUS.STATUS_INVALID_PARAMETER;
+
+            byte[] RuntimeData = [];
+            ulong RuntimePtr = WinSysHelper.ReadPointerField(Arguments.Slice(OffsetRuntimeData), 0, (uint)PointerSize);
+            uint RuntimeSize = BinaryPrimitives.ReadUInt32LittleEndian(Arguments.Slice(OffsetRuntimeData + PointerSize));
+            if (GlobalShare && RuntimePtr != 0 && RuntimeSize != 0)
+            {
+                // NT copies it into pool memory of the size the caller gives.
+                if (RuntimeSize > MemoryBudget.PooledIoBytes)
+                    return NTSTATUS.STATUS_NO_MEMORY;
+
+                RuntimeData = new byte[RuntimeSize];
+                if (!Instance.ReadMemory(RuntimePtr, RuntimeData))
+                    return NTSTATUS.STATUS_ACCESS_VIOLATION;
+            }
 
             if (!DxgkStorage.TryCreate(Instance, Process, Instance.AlignToPageSize(WarpBytes), out DxgkStorage Storage))
                 return NTSTATUS.STATUS_NO_MEMORY;
@@ -145,9 +161,16 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             Device.Allocations.Add(Allocation);
             Resource?.Allocations.Add(Allocation);
 
+            // The creating resource holds the one reference the shared resource starts with.
+            if (GlobalShare && !DxgkSharedResource.TryCreate(Instance, Process, Device.Adapter, [Storage], RuntimeData, [Warp.ToArray()], out Resource.SharedFrom))
+            {
+                Process.Destroy(Instance, Resource);
+                return NTSTATUS.STATUS_NO_MEMORY;
+            }
+
             if (Instance.WinHelper.WriteUInt32(InfoPtr, Handle) && Instance.WinHelper.WriteUInt64(InfoPtr + (ulong)OffsetGpuAddress, 0)
                 && Instance.WinHelper.WriteUInt32(ArgumentsPtr + OffsetResource, Resource?.Handle ?? 0)
-                && Instance.WinHelper.WriteUInt32(ArgumentsPtr + OffsetGlobalShare, 0)
+                && Instance.WinHelper.WriteUInt32(ArgumentsPtr + OffsetGlobalShare, Resource?.SharedFrom?.GlobalName.Handle ?? 0)
                 && (!Wide || Instance.WinHelper.WriteUInt32(ArgumentsPtr + (ulong)OffsetFlags, Flags | FlagZeroed)))
                 return NTSTATUS.STATUS_SUCCESS;
 
