@@ -358,6 +358,92 @@ namespace Brovan.Core.Helpers.WindowsImage
         public static string SecurityTemplatePath(string BaseDirectory)
             => Path.Combine(BaseDirectory, SystemRootDirectory, "inf", ImageSetupPass.SecurityTemplateName);
 
+        public static bool TryUpgradePrivileges(string BaseDirectory)
+        {
+            const string NoPolicy = "[Privileges] The SECURITY hive has no privilege policy";
+            string Template = SecurityTemplatePath(BaseDirectory);
+            SortedDictionary<string, SortedSet<uint>> Grants;
+            string Source;
+            if (File.Exists(Template))
+            {
+                if (!ImageSetupPass.TryReadPrivilegeRights(Template, out Grants))
+                {
+                    Utils.LogError($"{NoPolicy}, and {Template} has no privilege rights to grant. Import Windows again.");
+                    return false;
+                }
+
+                Source = Template;
+            }
+            else
+            {
+                string Ntdll = Path.Combine(BaseDirectory, LibrariesDirectory, DefaultPrivilegeRights.KeyFile);
+                if (!ImageResources.TryReadFileVersion(Ntdll, out ushort Build, out ushort Revision))
+                {
+                    Utils.LogError($"{NoPolicy}, the import has no security template, and the version of {Ntdll} cannot be read. Import Windows again.");
+                    return false;
+                }
+
+                DefaultPrivilegeRights Defaults = DefaultPrivilegeRights.Find(Build, Revision);
+                if (Defaults == null || !ImageSetupPass.TryParsePrivilegeRights(Defaults.Text, out Grants))
+                {
+                    Utils.LogError($"{NoPolicy}, the import has no security template, and Brovan has no default privileges for Windows {Build}.{Revision}. Import Windows again.");
+                    return false;
+                }
+
+                Source = $"the defaults of Windows {Build}.{Revision}";
+            }
+
+            bool Granted = false;
+            bool Damaged = false;
+            bool Updated = RegistryManager.UpdateBootHive(Path.Combine(BaseDirectory, RegistryDirectory, "SECURITY"), Update =>
+            {
+                if (Update.StartedUnfinished)
+                    RepairPolicyCounts(Update);
+
+                if (!Update.TryFindKey(LogonPrivileges.PolicyAccountsPath, out bool Found))
+                {
+                    Damaged = true;
+                    return false;
+                }
+
+                // An unfinished grant can leave Accounts present with only some privileges.
+                if (Found && !Update.StartedUnfinished)
+                    return true;
+
+                Granted = true;
+                return ImageSetupPass.GrantPrivileges(Update, Grants);
+            });
+
+            if (Damaged)
+            {
+                Utils.LogError($"{NoPolicy}, and the path to {LogonPrivileges.PolicyAccountsPath} in it is damaged, so nothing was written. Import Windows again.");
+                return false;
+            }
+
+            if (!Updated)
+            {
+                Utils.LogError($"{NoPolicy}, and the default privileges could not be written into it.");
+                return false;
+            }
+
+            if (Granted)
+                Utils.LogError($"[Privileges] Granted the default privileges from {Source} to {Grants.Count} accounts in the SECURITY hive.");
+
+            return true;
+        }
+
+        private static void RepairPolicyCounts(HiveUpdate Update)
+        {
+            Update.TryRepairSubKeyCount("\\");
+            Update.TryRepairSubKeyCount(LogonPrivileges.PolicyPath);
+            Update.TryRepairSubKeyCount(LogonPrivileges.PolicyAccountsPath);
+            if (!Update.TryGetSubKeyNames(LogonPrivileges.PolicyAccountsPath, out ICollection<string> Names))
+                return;
+
+            foreach (string Account in new List<string>(Names))
+                Update.TryRepairSubKeyCount(LogonPrivileges.PolicyAccountsPath + "\\" + Account);
+        }
+
         private static string TargetOf(string ImagePath)
         {
             if (IsUnder(ImagePath, System32Path))

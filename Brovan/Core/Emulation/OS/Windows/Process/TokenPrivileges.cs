@@ -231,7 +231,8 @@ namespace Brovan.Core.Emulation.OS.Windows
     // guest's SECURITY hive once, and every child gets them in its launch record.
     internal sealed class LogonPrivileges
     {
-        internal const string PolicyAccountsPath = "Policy\\Accounts";
+        internal const string PolicyPath = "Policy";
+        internal const string PolicyAccountsPath = PolicyPath + "\\Accounts";
         internal const string PrivilegesKey = "Privilgs";
         private const int MaxAccounts = 4096;
         private const int PrivilegeSetHeader = 8;
@@ -291,67 +292,104 @@ namespace Brovan.Core.Emulation.OS.Windows
             return new PrivilegeMasks(On | Off, On, On);
         }
 
-        // A broken hive or policy gives null and logs why. An account without a Privilgs key grants nothing.
-        internal static LogonPrivileges ReadPolicy(string HivePath)
+        // NT: an account without a Privilgs key grants nothing.
+        internal static LogonPrivileges ReadPolicy(string HivePath, out bool Missing, out bool Unfinished)
         {
+            Missing = false;
+            Unfinished = false;
             if (!File.Exists(HivePath))
-            {
-                Utils.LogError($"[Privileges] The SECURITY hive {HivePath} is missing, so no logon can get its privileges.");
-                return null;
-            }
+                return HiveMissing(HivePath);
 
             for (int Attempt = 0; Attempt < ReadAttempts; Attempt++)
             {
                 Dictionary<string, ulong> Grants = new Dictionary<string, ulong>(StringComparer.OrdinalIgnoreCase);
                 string Problem = null;
-                bool Consistent = RegistryManager.ReadBootHive(HivePath, Reader => ReadAccounts(Reader, Grants, out Problem), Utils.LogError);
+                bool Absent = false;
+                bool Read = false;
+                bool Apart = false;
+                bool Consistent = RegistryManager.ReadBootHive(HivePath, Reader =>
+                {
+                    Read = true;
+                    Apart = Reader.HoldsUnfinishedWrite();
+                    return ReadAccounts(Reader, Grants, out Problem, out Absent);
+                }, Utils.LogError);
+                if (Apart)
+                {
+                    Unfinished = true;
+                    Utils.LogError($"[Privileges] The SECURITY hive {HivePath} holds a change that did not finish.");
+                    return null;
+                }
+
                 if (Problem != null)
                 {
                     Utils.LogError($"[Privileges] The privilege policy in {HivePath} is damaged: {Problem}");
                     return null;
                 }
 
-                if (Consistent)
-                    return Build(Grants);
+                if (!Consistent)
+                    continue;
+
+                if (!Read)
+                    return HiveMissing(HivePath);
+
+                Missing = Absent;
+                return Absent ? null : Build(Grants);
             }
 
-            Utils.LogError($"[Privileges] The SECURITY hive {HivePath} changed during every read.");
+            Utils.LogError($"[Privileges] The SECURITY hive {HivePath} gave no consistent read in {ReadAttempts} attempts.");
             return null;
         }
 
-        private static bool ReadAccounts(RegistryHiveReader Reader, Dictionary<string, ulong> Grants, out string Problem)
+        private static LogonPrivileges HiveMissing(string HivePath)
+        {
+            Utils.LogError($"[Privileges] The SECURITY hive {HivePath} is missing, so no logon can get its privileges.");
+            return null;
+        }
+
+        private static bool ReadAccounts(RegistryHiveReader Reader, Dictionary<string, ulong> Grants, out string Problem, out bool Missing)
         {
             Problem = null;
-            if (!Reader.TryOpenPath(PolicyAccountsPath, out RegistryHiveReader.HiveKey Accounts) || !Reader.TryGetSubKeyNames(ref Accounts, out Dictionary<string, int> Names))
+            Missing = false;
+            if (!Reader.TryOpenStrictPath(PolicyAccountsPath, out RegistryHiveReader.HiveKey Accounts))
             {
-                Problem = $"{PolicyAccountsPath} cannot be opened";
+                Problem = $"the path to {PolicyAccountsPath} cannot be read";
                 return false;
             }
 
-            if (Names.Count > MaxAccounts)
+            Missing = Accounts == null;
+            if (Missing)
+                return true;
+
+            if (Accounts.SubKeyCount > MaxAccounts)
             {
-                Problem = $"{Names.Count} accounts, more than {MaxAccounts}";
+                Problem = $"{Accounts.SubKeyCount} accounts, more than {MaxAccounts}";
                 return false;
             }
 
-            foreach (string Name in Names.Keys)
+            if (!Reader.TryGetStrictSubKeys(Accounts, MaxAccounts, out Dictionary<string, RegistryHiveReader.HiveKey> Names))
             {
-                if (!Reader.TryGetSubKey(Accounts, Name, out RegistryHiveReader.HiveKey Account))
+                Problem = $"{PolicyAccountsPath} cannot be listed";
+                return false;
+            }
+
+            foreach (KeyValuePair<string, RegistryHiveReader.HiveKey> Account in Names)
+            {
+                if (!Reader.TryGetStrictSubKey(Account.Value, PrivilegesKey, out RegistryHiveReader.HiveKey Privileges))
                 {
-                    Problem = $"account {Name} cannot be opened";
+                    Problem = $"account {Account.Key} cannot be read";
                     return false;
                 }
 
-                if (!Reader.TryGetSubKey(Account, PrivilegesKey, out RegistryHiveReader.HiveKey Privileges))
+                if (Privileges == null)
                     continue;
 
                 if (!Reader.TryReadValueData(Privileges, string.Empty, out byte[] Data) || !TryParsePrivilegeSet(Data, out ulong Granted))
                 {
-                    Problem = $"the privileges of {Name} do not parse";
+                    Problem = $"the privileges of {Account.Key} do not parse";
                     return false;
                 }
 
-                Grants[Name] = Granted;
+                Grants[Account.Key] = Granted;
             }
 
             return true;

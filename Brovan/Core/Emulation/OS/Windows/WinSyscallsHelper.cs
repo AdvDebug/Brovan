@@ -2,6 +2,7 @@ using static Brovan.Core.Helpers.BinaryHelpers;
 using System.Reflection.PortableExecutable;
 using System.Runtime.InteropServices;
 using Brovan.Core.Helpers;
+using Brovan.Core.Helpers.WindowsImage;
 using System.Text;
 using System.Buffers;
 using System.Buffers.Binary;
@@ -2543,7 +2544,11 @@ namespace Brovan.Core.Emulation.OS.Windows
             // The first program runs elevated, as with Run as administrator. This grants no host rights.
             if (!ProcessInheritance.IsLaunched)
             {
-                LogonPrivileges Logon = LogonPrivileges.ReadPolicy(Path.Combine(WinRegPath, "SECURITY"));
+                string SecurityHive = Path.Combine(WinRegPath, "SECURITY");
+                LogonPrivileges Logon = LogonPrivileges.ReadPolicy(SecurityHive, out bool Missing, out bool Unfinished);
+                if (Logon == null && (Missing || Unfinished) && WindowsImageImporter.TryUpgradePrivileges(AppContext.BaseDirectory))
+                    Logon = LogonPrivileges.ReadPolicy(SecurityHive, out _, out _);
+
                 if (Logon == null)
                 {
                     Utils.LogError("[Privileges] No logon can be made without the privilege policy, so the program does not start.");
@@ -2812,7 +2817,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         internal ServiceAttempt ServiceAttempt;
         internal bool Background;
-        private static string WinRegPath = Path.Combine(AppContext.BaseDirectory, "WinReg");
+        private static string WinRegPath = Path.Combine(AppContext.BaseDirectory, WindowsImageImporter.RegistryDirectory);
         public RegistryManager RegManager = new RegistryManager(WinRegPath);
         /// <summary>
         /// Bumped by every registry change, so a reader can cache what it derived from the registry and notice

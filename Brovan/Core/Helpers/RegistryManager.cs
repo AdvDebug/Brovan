@@ -277,31 +277,36 @@ namespace Brovan.Core.Helpers
 
                 SyncFromDisk(WriteLockHeld: true);
 
+                bool Finished = false;
                 try
                 {
                     switch (Kind)
                     {
                         case MutationKind.CreateKey:
-                            return Writer.TryCreateKey(RelativePath, out CreatedNew);
+                            Finished = Writer.TryCreateKey(RelativePath, out CreatedNew);
+                            break;
                         case MutationKind.DeleteKey:
-                            return Writer.TryDeleteKey(RelativePath);
+                            Finished = Writer.TryDeleteKey(RelativePath);
+                            break;
                         case MutationKind.SetValue:
-                            return Writer.TrySetValue(RelativePath, Name, Type, Data);
+                            Finished = Writer.TrySetValue(RelativePath, Name, Type, Data);
+                            break;
                         case MutationKind.DeleteValue:
-                            return Writer.TryDeleteValue(RelativePath, Name);
+                            Finished = Writer.TryDeleteValue(RelativePath, Name);
+                            break;
                         case MutationKind.Update:
-                            return Update(new HiveUpdate(this, Changes));
-                        default:
-                            return false;
+                            Finished = Update(new HiveUpdate(this, Changes));
+                            break;
                     }
+
+                    return Finished;
                 }
                 finally
                 {
-                    // Cells are written before they are linked, so a half done change still has to be published.
-                    Writer.CommitHeader();
+                    // Writes are in place, so a failed mutation still needs an unfinished header.
+                    Writer.CommitHeader(Finished);
 
-                    SeenSequence = Writer.CurrentSequence;
-                    SeenSecondSequence = Writer.CurrentSequence;
+                    NoteCurrentSequence();
                     RefreshAfterWrite(Kind == MutationKind.DeleteKey ? RelativePath : null);
                 }
             }
@@ -411,7 +416,11 @@ namespace Brovan.Core.Helpers
         {
             this.Owner = Owner;
             this.Changes = Changes;
+            StartedUnfinished = Owner.Reader.HoldsUnfinishedWrite();
         }
+
+        // The header state is captured under the hive lock before the update can write.
+        public bool StartedUnfinished { get; }
 
         public bool TryGetValue(string RelativePath, string Name, out ValueNode Value) => Owner.TryGetValue(RelativePath, Name, out Value);
 
@@ -431,6 +440,21 @@ namespace Brovan.Core.Helpers
             if (Deleted)
                 Changes.Add(new HiveChange(RelativePath, ValueChanged));
             return Deleted;
+        }
+
+        // An absent key returns true with Found set to false.
+        public bool TryFindKey(string RelativePath, out bool Found)
+        {
+            bool Readable = Owner.Reader.TryOpenStrictPath(RelativePath, out RegistryHiveReader.HiveKey Key);
+            Found = Readable && Key != null;
+            return Readable;
+        }
+
+        public bool TryRepairSubKeyCount(string RelativePath)
+        {
+            bool Repaired = Owner.Writer.TryRepairSubKeyCount(RelativePath);
+            Owner.RefreshAfterWrite(null);
+            return Repaired;
         }
 
         public bool TryGetSubKeyNames(string RelativePath, out ICollection<string> Names)
@@ -627,6 +651,34 @@ namespace Brovan.Core.Helpers
             First = (uint)ReadI32(0x04);
             Second = (uint)ReadI32(0x08);
             return true;
+        }
+
+        internal const int HeaderChecksumOffset = 0x1FC;
+
+        // regf stores checksum values 0 and 0xFFFFFFFF as 1 and 0xFFFFFFFE.
+        internal static uint HeaderChecksum(ReadOnlySpan<byte> Header)
+        {
+            uint Checksum = 0;
+            for (int Offset = 0; Offset < HeaderChecksumOffset; Offset += 4)
+                Checksum ^= BinaryPrimitives.ReadUInt32LittleEndian(Header.Slice(Offset, 4));
+
+            if (Checksum == 0)
+                return 1;
+            return Checksum == uint.MaxValue ? uint.MaxValue - 1 : Checksum;
+        }
+
+        internal bool HoldsUnfinishedWrite()
+        {
+            if (!TryReadSequence(out uint First, out uint Second))
+                return false;
+            if (First != Second)
+                return true;
+            if (Length < HeaderChecksumOffset + 4)
+                return false;
+
+            Span<byte> Header = stackalloc byte[HeaderChecksumOffset + 4];
+            ReadSpan(0, Header);
+            return HeaderChecksum(Header) != BinaryPrimitives.ReadUInt32LittleEndian(Header.Slice(HeaderChecksumOffset));
         }
 
         internal void UseMap(RegistryHiveMap Mapping)
@@ -1097,6 +1149,23 @@ namespace Brovan.Core.Helpers
         }
 
         internal bool TryGetStrictRoot(out HiveKey Key) => TryReadStrictKey(ReadI32(0x24), out Key, out _);
+
+        // Unreadable paths return false. Absent paths return true with a null Key.
+        internal bool TryOpenStrictPath(string RelativePath, out HiveKey Key)
+        {
+            if (!TryGetStrictRoot(out Key))
+                return false;
+
+            foreach (string Part in RelativePath.Split('\\', StringSplitOptions.RemoveEmptyEntries))
+            {
+                if (!TryGetStrictSubKey(Key, Part, out Key))
+                    return false;
+                if (Key == null)
+                    return true;
+            }
+
+            return true;
+        }
 
         internal bool TryGetStrictSubKey(HiveKey Parent, string Name, out HiveKey Key)
         {
@@ -1833,8 +1902,6 @@ namespace Brovan.Core.Helpers
 
         internal long FileLength => Length;
 
-        internal uint CurrentSequence => Sequence;
-
         internal uint ReadSequence()
         {
             return (uint)ReadI32(0x04);
@@ -1845,33 +1912,43 @@ namespace Brovan.Core.Helpers
             BinsSize = ReadI32(0x28);
             Length = RootOffset + (long)BinsSize;
             Sequence = ReadSequence();
+            Dirty = false;
         }
 
-        internal void CommitHeader()
+        internal void CommitHeader(bool Finished)
         {
             if (!Dirty)
                 return;
 
-            Sequence++;
+            // NT writes one sector. Here the secondary sequence must follow the matching checksum.
             WriteI32(0x28, BinsSize);
-            WriteI32(0x04, (int)Sequence);
-            WriteI32(0x08, (int)Sequence);
             WriteI64(0x0C, DateTime.UtcNow.ToFileTimeUtc());
+            uint Second = Finished ? Sequence + 1 : (uint)ReadI32(0x08);
+            WriteChecksum(Second);
+            if (Finished)
+            {
+                WriteI32(0x08, (int)Second);
+                Sequence = Second;
+            }
 
-            Span<byte> Head = stackalloc byte[0x1FC];
-            ReadInto(0, Head);
-
-            uint Checksum = 0;
-            for (int i = 0; i < Head.Length; i += 4)
-                Checksum ^= BinaryPrimitives.ReadUInt32LittleEndian(Head.Slice(i, 4));
-
-            if (Checksum == 0)
-                Checksum = 1;
-            else if (Checksum == uint.MaxValue)
-                Checksum = uint.MaxValue - 1;
-
-            WriteI32(0x1FC, (int)Checksum);
             Dirty = false;
+        }
+
+        // NT advances the primary sequence before writing and the secondary only at commit.
+        private void BeginWrite()
+        {
+            Dirty = true;
+            WriteI32(0x04, (int)(Sequence + 1));
+            WriteChecksum((uint)ReadI32(0x08));
+        }
+
+        // The secondary sequence may still be pending on disk.
+        private void WriteChecksum(uint Second)
+        {
+            Span<byte> Head = stackalloc byte[RegistryHiveReader.HeaderChecksumOffset];
+            ReadInto(0, Head);
+            BinaryPrimitives.WriteUInt32LittleEndian(Head.Slice(0x08), Second);
+            WriteI32(RegistryHiveReader.HeaderChecksumOffset, (int)RegistryHiveReader.HeaderChecksum(Head));
         }
 
         public bool TryCreateKey(string RelativePath, out bool CreatedNew)
@@ -1929,7 +2006,6 @@ namespace Brovan.Core.Helpers
 
             WriteI32(RootOffset + Parent + 0x18, Math.Max(0, ReadI32(RootOffset + Parent + 0x18) - 1));
             WriteI64(RootOffset + Parent + 0x08, DateTime.UtcNow.ToFileTimeUtc());
-            Dirty = true;
             return true;
         }
 
@@ -1970,7 +2046,6 @@ namespace Brovan.Core.Helpers
                 WriteI32(KeyAbs + 0x44, Data.Length);
 
             WriteI64(KeyAbs + 0x08, DateTime.UtcNow.ToFileTimeUtc());
-            Dirty = true;
             return true;
         }
 
@@ -2002,7 +2077,6 @@ namespace Brovan.Core.Helpers
             ReleaseCell(ValueRel);
 
             WriteI64(KeyAbs + 0x08, DateTime.UtcNow.ToFileTimeUtc());
-            Dirty = true;
             return true;
         }
 
@@ -2020,6 +2094,43 @@ namespace Brovan.Core.Helpers
             RelativePath = RegistryHiveReader.RewriteControlSet(RelativePath);
 
             return RelativePath.Trim('\\').Split('\\', StringSplitOptions.RemoveEmptyEntries);
+        }
+
+        // An interrupted write can link a subkey before updating the parent's count.
+        public bool TryRepairSubKeyCount(string RelativePath)
+        {
+            if (!TryFindKey(RelativePath, out int KeyRel) || !TryCountListed(ReadI32(RootOffset + KeyRel + 0x20), 0, out int Listed))
+                return false;
+
+            if (ReadI32(RootOffset + KeyRel + 0x18) != Listed)
+                WriteI32(RootOffset + KeyRel + 0x18, Listed);
+            return true;
+        }
+
+        private bool TryCountListed(int ListRel, int Depth, out int Listed)
+        {
+            Listed = 0;
+            if (ListRel <= 0)
+                return Depth == 0;
+
+            if (Depth > 4 || !TryReadListHeader(RootOffset + ListRel, out ushort Kind, out int Count, out int EntrySize))
+                return false;
+
+            if (Kind != RegistryHiveReader.ListIndex)
+            {
+                Listed = Count;
+                return true;
+            }
+
+            long EntriesAbs = RootOffset + ListRel + 8;
+            for (int i = 0; i < Count; i++)
+            {
+                if (!TryCountListed(ReadI32(EntriesAbs + (i * EntrySize)), Depth + 1, out int Child))
+                    return false;
+                Listed += Child;
+            }
+
+            return true;
         }
 
         private bool TryFindKey(string RelativePath, out int KeyRel)
@@ -2173,7 +2284,6 @@ namespace Brovan.Core.Helpers
 
             WriteI64(ParentAbs + 0x08, DateTime.UtcNow.ToFileTimeUtc());
             ReleaseCell(Detached);
-            Dirty = true;
             return true;
         }
 
@@ -2798,7 +2908,10 @@ namespace Brovan.Core.Helpers
 
             BinsSize += BinSize;
             Length = RootOffset + (long)BinsSize;
-            Dirty = true;
+
+            // Publish bin growth before linking cells so they remain in bounds after an interrupted write.
+            WriteI32(0x28, BinsSize);
+            WriteChecksum((uint)ReadI32(0x08));
 
             return CarveCell(BinRel + HbinHeaderSize, BinSize - HbinHeaderSize, CellSize);
         }
@@ -2943,7 +3056,6 @@ namespace Brovan.Core.Helpers
             }
 
             WriteI32(RootOffset + Offset, -CellSize);
-            Dirty = true;
             return Offset;
         }
 
@@ -2964,7 +3076,6 @@ namespace Brovan.Core.Helpers
                 WriteI16(RootOffset + CellRel + 4, 0);
 
             AddFreeCell(CellRel, Size);
-            Dirty = true;
         }
 
         private void CopyEntries(long From, long To, int Bytes)
@@ -3065,6 +3176,9 @@ namespace Brovan.Core.Helpers
 
         private void WriteBytes(long Offset, ReadOnlySpan<byte> Data)
         {
+            if (!Dirty)
+                BeginWrite();
+
             if (Map != null && Map.Covers(Offset, Data.Length))
             {
                 Map.Write(Offset, Data);
@@ -3203,8 +3317,13 @@ namespace Brovan.Core.Helpers
                     if (!Reader.TryReadSequence(out uint First, out uint Second))
                         return false;
 
+                    // With the hive locked, an unfinished header marks a past write. Entries can still be read.
+                    bool Unfinished = Reader.HoldsUnfinishedWrite();
+                    if (Complete && Unfinished)
+                        ReportIssue($"[Issues] Registry hive {HivePath} holds a write that did not finish.");
+
                     bool ReadComplete = Read(Reader);
-                    return ReadComplete && Complete && Map != null && First == Second &&
+                    return ReadComplete && Complete && Map != null && !Unfinished &&
                         Reader.TryReadSequence(out uint AfterFirst, out uint AfterSecond) &&
                         First == AfterFirst && Second == AfterSecond && Stream.Length == Length;
                 }
@@ -3218,6 +3337,17 @@ namespace Brovan.Core.Helpers
             {
                 Lock?.Exit();
             }
+        }
+
+        // Uses the same lock as a mounted hive.
+        internal static bool UpdateBootHive(string HivePath, Func<HiveUpdate, bool> Update)
+        {
+            string NtMountPoint = ResolveNtMountPoint(Path.GetFileName(HivePath));
+            if (NtMountPoint == null || !File.Exists(HivePath))
+                return false;
+
+            using Hive Target = OpenHive(HivePath, NtMountPoint, true, false, FileShare.ReadWrite, BootHiveLockDirectory(HivePath));
+            return Target != null && Target.TryUpdate(Update, new List<HiveChange>());
         }
 
         internal static Hive OpenOffline(string HivePath)
@@ -3444,16 +3574,8 @@ namespace Brovan.Core.Helpers
             int FreeCell = SecurityCell + SecuritySize;
             BinaryPrimitives.WriteInt32LittleEndian(Bin.Slice(FreeCell), BinSize - FreeCell);
 
-            uint Checksum = 0;
-            for (int i = 0; i < 0x1FC; i += 4)
-                Checksum ^= BinaryPrimitives.ReadUInt32LittleEndian(Header.Slice(i, 4));
-
-            if (Checksum == 0)
-                Checksum = 1;
-            else if (Checksum == uint.MaxValue)
-                Checksum = uint.MaxValue - 1;
-
-            BinaryPrimitives.WriteUInt32LittleEndian(Header.Slice(0x1FC), Checksum);
+            BinaryPrimitives.WriteUInt32LittleEndian(Header.Slice(RegistryHiveReader.HeaderChecksumOffset),
+                RegistryHiveReader.HeaderChecksum(Header));
             return Hive;
         }
 
