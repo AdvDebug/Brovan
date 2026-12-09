@@ -22,16 +22,18 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             if (!Process.TryGet(BinaryPrimitives.ReadUInt32LittleEndian(Arguments), out DxgkAdapter Adapter))
                 return NTSTATUS.STATUS_INVALID_PARAMETER;
 
-            if (Adapter.Kind != DxgkAdapterKind.BasicRender || (BinaryPrimitives.ReadUInt32LittleEndian(Arguments.Slice(OffsetFlags)) & FlagLegacyMode) != 0)
+            if ((BinaryPrimitives.ReadUInt32LittleEndian(Arguments.Slice(OffsetFlags)) & FlagLegacyMode) != 0)
                 return Instance.WinUnimplemented;
 
-            DxgkDevice Device = new() { Adapter = Adapter };
+            // NT: a display-only adapter makes its devices on its paired render adapter, Basic Render.
+            DxgkDevice Device = new() { Adapter = Win32kDxgk.BasicRender };
             if (!Process.TryAdd(Device, out uint Handle))
                 return NTSTATUS.STATUS_NO_MEMORY;
 
             if (Instance.WinHelper.WriteUInt32(ArgumentsPtr + (ulong)OffsetDevice, Handle))
             {
-                Direct3DRuntimeChoice.NoteWarpDevice(Instance.WinHelper);
+                if (Adapter.Kind == DxgkAdapterKind.BasicRender)
+                    Direct3DRuntimeChoice.NoteWarpDevice(Instance.WinHelper);
                 return NTSTATUS.STATUS_SUCCESS;
             }
 
