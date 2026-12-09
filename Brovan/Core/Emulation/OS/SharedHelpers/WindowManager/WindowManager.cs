@@ -1180,12 +1180,21 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
         public int ClientY;
         public int ClientWidth;
         public int ClientHeight;
+        public int GuestInsetLeft;
+        public int GuestInsetTop;
+        public int GuestInsetRight;
+        public int GuestInsetBottom;
         public uint Style;
         public uint ExStyle;
         public bool Visible;
         public bool Enabled;
         public WindowState State;
         public DpiAwareness DpiAwareness;
+
+        public readonly int ContentX => ClientX - GuestInsetLeft;
+        public readonly int ContentY => ClientY - GuestInsetTop;
+        public readonly int ContentWidth => ClientWidth + GuestInsetLeft + GuestInsetRight;
+        public readonly int ContentHeight => ClientHeight + GuestInsetTop + GuestInsetBottom;
 
         public bool LayeredByAttributes;
         public uint LayeredFlags;
@@ -1201,6 +1210,10 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                 && ClientY == other.ClientY
                 && ClientWidth == other.ClientWidth
                 && ClientHeight == other.ClientHeight
+                && GuestInsetLeft == other.GuestInsetLeft
+                && GuestInsetTop == other.GuestInsetTop
+                && GuestInsetRight == other.GuestInsetRight
+                && GuestInsetBottom == other.GuestInsetBottom
                 && Style == other.Style
                 && ExStyle == other.ExStyle
                 && Visible == other.Visible

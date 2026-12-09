@@ -1315,8 +1315,8 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
             // A popup without a caption is a menu, tooltip or dropdown, which no window manager places or decorates.
             bool overrideRedirect = (frame.Style & Win32kHelper.WindowStylePopup) != 0 && !Win32kHelper.HasCaption(frame.Style);
 
-            IntPtr handle = X11.XCreateSimpleWindow(_xDisplay, X11.XRootWindow(_xDisplay, _screen), frame.ClientX, frame.ClientY,
-                (uint)Math.Max(frame.ClientWidth, 1), (uint)Math.Max(frame.ClientHeight, 1), 0, _blackPixel, _whitePixel);
+            IntPtr handle = X11.XCreateSimpleWindow(_xDisplay, X11.XRootWindow(_xDisplay, _screen), frame.ContentX, frame.ContentY,
+                (uint)Math.Max(frame.ContentWidth, 1), (uint)Math.Max(frame.ContentHeight, 1), 0, _blackPixel, _whitePixel);
             if (handle == IntPtr.Zero)
                 return false;
 
@@ -1337,7 +1337,7 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
             }
 
             created.Title = frame.Title;
-            created.SetClientBounds(frame.ClientX, frame.ClientY, frame.ClientWidth, frame.ClientHeight);
+            created.SetClientBounds(frame.ContentX, frame.ContentY, frame.ContentWidth, frame.ContentHeight);
             window = created;
             return true;
         }
@@ -2832,8 +2832,8 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                 _display = display;
                 _window = window;
                 _style = frame.Style;
-                _width = Math.Max(frame.ClientWidth, 1);
-                _height = Math.Max(frame.ClientHeight, 1);
+                _width = Math.Max(frame.ContentWidth, 1);
+                _height = Math.Max(frame.ContentHeight, 1);
                 Guest = frame.Window;
                 OverrideRedirect = overrideRedirect;
             }

@@ -335,7 +335,7 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
 
             uint style = HostStyle(frame.Style);
             uint exStyle = HostExStyle(frame.Style, frame.ExStyle);
-            RECT outer = ClientToOuter(style, exStyle, frame.ClientX, frame.ClientY, frame.ClientWidth, frame.ClientHeight, FrameDpi(IntPtr.Zero));
+            RECT outer = ClientToOuter(style, exStyle, frame.ContentX, frame.ContentY, frame.ContentWidth, frame.ContentHeight, FrameDpi(IntPtr.Zero));
 
             IntPtr hwnd = CreateWindowExW(
                 unchecked((int)exStyle),
@@ -369,7 +369,7 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
             if (!frame.Enabled)
                 EnableWindow(hwnd, false);
 
-            window.SetClientBounds(frame.ClientX, frame.ClientY, frame.ClientWidth, frame.ClientHeight);
+            window.SetClientBounds(frame.ContentX, frame.ContentY, frame.ContentWidth, frame.ContentHeight);
             created = window;
             return true;
         }
@@ -1470,16 +1470,16 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                 _hwnd = hwnd;
                 _guestWindow = frame.Window;
                 _title = FormatTitle(frame.Title);
-                _width = Math.Max(frame.ClientWidth, 0);
-                _height = Math.Max(frame.ClientHeight, 0);
+                _width = Math.Max(frame.ContentWidth, 0);
+                _height = Math.Max(frame.ContentHeight, 0);
                 _state = WindowState.Normal;
                 _decorated = (style & WS_CAPTION) == WS_CAPTION;
                 _resizable = (style & WS_THICKFRAME) != 0;
                 _style = style;
                 _exStyle = exStyle;
                 _desktopChild = IsDesktopChild(frame.Style);
-                _boundsX = frame.ClientX;
-                _boundsY = frame.ClientY;
+                _boundsX = frame.ContentX;
+                _boundsY = frame.ContentY;
                 _boundsWidth = _width;
                 _boundsHeight = _height;
             }

@@ -63,6 +63,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 Name = ClassName,
                 Version = ClassVersion,
                 MenuName = MenuName,
+                ClientMenuName = ReadClientMenuName(Instance, ClassMenuNamePtr, WndClass.lpszMenuName),
                 InstanceHandle = WndClass.hInstance,
                 WndProc = WndClass.lpfnWndProc,
                 Style = WndClass.style,
@@ -110,13 +111,16 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             return ReadNullTerminatedUnicodeString(Instance, Pointer);
         }
 
+        // CLSMENUNAME holds 64-bit name fields on x86 too, then the UNICODE_STRING pointer.
+        private const ulong ClientUnicodeMenuNameOffset = 8;
+        private const ulong MenuNameStringOffset = 16;
+
         private static string ReadMenuName(BinaryEmulator Instance, ulong ClassMenuNamePtr, ulong WndClassMenuNamePtr)
         {
-            uint PointerSize = (uint)Instance.WinHelper.PointerSize;
-            if (ClassMenuNamePtr != 0 && Instance.IsRegionMapped(ClassMenuNamePtr, PointerSize * 3))
+            if (ClassMenuNamePtr != 0 && Instance.IsRegionMapped(ClassMenuNamePtr, MenuNameStringOffset + (ulong)Instance.WinHelper.PointerSize))
             {
-                ulong ClientUnicodeMenuName = Instance.WinHelper.ReadPointer(ClassMenuNamePtr + PointerSize);
-                ulong MenuNameString = Instance.WinHelper.ReadPointer(ClassMenuNamePtr + PointerSize * 2);
+                ulong ClientUnicodeMenuName = Instance.ReadMemoryULong(ClassMenuNamePtr + ClientUnicodeMenuNameOffset);
+                ulong MenuNameString = Instance.WinHelper.ReadPointer(ClassMenuNamePtr + MenuNameStringOffset);
 
                 string Name = Win32kHelper.ReadUnicodeString(Instance, MenuNameString);
                 if (!string.IsNullOrEmpty(Name))
@@ -134,6 +138,15 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 return $"#ATOM_{WndClassMenuNamePtr:X}";
 
             return ReadNullTerminatedUnicodeString(Instance, WndClassMenuNamePtr);
+        }
+
+        // NT keeps the client's Unicode menu name, a pointer or a resource ID, for xxxClientLoadMenu.
+        private static ulong ReadClientMenuName(BinaryEmulator Instance, ulong ClassMenuNamePtr, ulong WndClassMenuNamePtr)
+        {
+            if (ClassMenuNamePtr != 0 && Instance.WinHelper.TryReadUInt64(ClassMenuNamePtr + ClientUnicodeMenuNameOffset, out ulong Name))
+                return Name;
+
+            return WndClassMenuNamePtr;
         }
 
         private static string ReadNullTerminatedUnicodeString(BinaryEmulator Instance, ulong Address)

@@ -1,0 +1,1419 @@
+using System.Buffers.Binary;
+using System.Runtime.CompilerServices;
+using System.Text;
+using Brovan.Core.Emulation.OS.SharedHelpers;
+using Brovan.Core.Helpers;
+
+namespace Brovan.Core.Emulation.OS.Windows.Win32k
+{
+    internal sealed class WinMenuItem
+    {
+        public uint Type;
+        public uint State;
+        public uint Id;
+        public WinMenu SubMenu;
+        public ulong CheckedBitmap;
+        public ulong UncheckedBitmap;
+        public ulong ItemData;
+        public ulong ItemBitmap;
+        public string Text;
+        public ulong TextAddress;
+        public int X;
+        public int Y;
+        public int Width;
+        public int Height;
+    }
+
+    internal sealed class WinMenu
+    {
+        public ulong Handle;
+        public uint Flags;
+        public ulong MenuData;
+        public ulong Background;
+        public uint ContextHelpId;
+        public uint MaxHeight;
+        public ulong Notify;
+        public readonly List<WinMenuItem> Items = new();
+        public readonly List<WinMenu> Parents = new();
+        public int Locks;
+        public bool Destroyed;
+        public bool Freed;
+        public ulong ObjectAddress;
+        public ulong Block;
+        public uint BlockBytes;
+        public uint ItemCapacity;
+        public uint StringUsed;
+        public int Width;
+        public int Height;
+        public ulong Walk;
+        public int WalkDepth;
+        public int WalkBudget;
+
+        public ushort Index => (ushort)Handle;
+    }
+
+    internal readonly struct MenuItemInfo
+    {
+        public readonly uint Mask;
+        public readonly uint Type;
+        public readonly uint State;
+        public readonly uint Id;
+        public readonly ulong SubMenu;
+        public readonly ulong CheckedBitmap;
+        public readonly ulong UncheckedBitmap;
+        public readonly ulong ItemData;
+        public readonly ulong ItemBitmap;
+
+        public MenuItemInfo(uint Mask, uint Type, uint State, uint Id, ulong SubMenu, ulong CheckedBitmap, ulong UncheckedBitmap,
+            ulong ItemData, ulong ItemBitmap)
+        {
+            this.Mask = Mask;
+            this.Type = Type;
+            this.State = State;
+            this.Id = Id;
+            this.SubMenu = SubMenu;
+            this.CheckedBitmap = CheckedBitmap;
+            this.UncheckedBitmap = UncheckedBitmap;
+            this.ItemData = ItemData;
+            this.ItemBitmap = ItemBitmap;
+        }
+    }
+
+    // NT classic kernel menus: tagMENU and its tagITEM array live in the desktop heap, and user32 reads them there.
+    internal static class Win32kMenu
+    {
+        internal const uint MiimState = 0x0001;
+        private const uint MiimId = 0x0002;
+        private const uint MiimSubMenu = 0x0004;
+        private const uint MiimCheckMarks = 0x0008;
+        private const uint MiimData = 0x0020;
+        private const uint MiimString = 0x0040;
+        private const uint MiimBitmap = 0x0080;
+        private const uint MiimFType = 0x0100;
+
+        private const uint MftBitmap = 0x0004;
+        private const uint MftBreak = 0x0060;
+        private const uint MftOwnerDraw = 0x0100;
+        private const uint MftSeparator = 0x0800;
+        private const uint MftRightOrder = 0x2000;
+        private const uint MftRightJustify = 0x4000;
+        private const uint MfsDefault = 0x1000;
+        internal const uint MfsChecked = 0x0008;
+        internal const uint MfsDisabledGrayed = 0x0003;
+        private const uint MfByPosition = 0x0400;
+        private const uint ItemFlagsInvalid = 0xFFFF0000;
+
+        private const ulong HbmMenuSystem = 1;
+        private const ulong HbmMenuMbarMinimizeD = 7;
+        private const ulong HbmMenuPopupClose = 8;
+        private const ulong HbmMenuPopupRestore = 9;
+        private const ulong HbmMenuPopupMaximize = 10;
+        private const ulong HbmMenuPopupMinimize = 11;
+
+        private const uint ScMinimize = 0xF020;
+        private const uint ScMaximize = 0xF030;
+        private const uint ScClose = 0xF060;
+        private const uint ScRestore = 0xF120;
+        private const uint ScTaskList = 0xF130;
+
+        internal const uint MenuFlagPopup = 0x0001;
+        internal const uint MenuFlagRightToLeft = 0x0020;
+        private const uint MenuFlagSystem = 0x0100;
+        private const uint MenuFlagHasDefault = 0x0400;
+        private const uint MenuStyleMask = 0xFC000000;
+
+        private const uint ItemTypeKept = 0xFFFC949B;
+        private const uint ItemStateSystemBitmap = 0x20000000;
+
+        // NT: SetLPITEMInfoNoRedraw refuses a submenu tree deeper than this.
+        private const int MaxMenuDepth = 25;
+
+        private const ulong MenuObjectSize = 0x40;
+        private const uint ItemSize = 0x70;
+        private const uint MinBlockBytes = 0x1000;
+        private const ulong MaxBlockBytes = uint.MaxValue & ~(ulong)(MinBlockBytes - 1);
+
+        private const int MenuHandleOffset = 0x00;
+        private const int MenuSelfOffset = 0x08;
+        private const int MenuDataOffset = 0x10;
+        private const int MenuBackgroundOffset = 0x18;
+        private const int MenuItemsOffset = 0x20;
+        private const int MenuFlagsOffset = 0x28;
+        private const int MenuCountOffset = 0x2C;
+        private const int MenuHelpIdOffset = 0x30;
+        private const int MenuMaxHeightOffset = 0x34;
+
+        private const int ItemTypeOffset = 0x00;
+        private const int ItemStateOffset = 0x04;
+        private const int ItemIdOffset = 0x08;
+        private const int ItemSubMenuOffset = 0x10;
+        private const int ItemCheckedOffset = 0x18;
+        private const int ItemUncheckedOffset = 0x20;
+        private const int ItemTextOffset = 0x28;
+        private const int ItemTextLengthOffset = 0x30;
+        private const int ItemDataOffset = 0x38;
+        private const int ItemXOffset = 0x40;
+        private const int ItemYOffset = 0x44;
+        private const int ItemWidthOffset = 0x48;
+        private const int ItemHeightOffset = 0x4C;
+        private const int ItemBitmapOffset = 0x60;
+        private const int ItemUnderlineOffset = 0x68;
+
+        private sealed class MenuState
+        {
+            public readonly Dictionary<ushort, WinMenu> Menus = new();
+            public ulong Pool;
+            public readonly List<(ulong Address, uint Bytes)> SpareBlocks = new();
+            public ulong HeapCharged;
+            public ulong Walks;
+        }
+
+        private static readonly ConditionalWeakTable<BinaryEmulator, MenuState> States = new();
+
+        private static MenuState GetState(BinaryEmulator Instance) => States.GetValue(Instance, static _ => new MenuState());
+
+        private static WinMenu Get(BinaryEmulator Instance, ulong Handle)
+        {
+            if (!Instance.WinHelper.TryGetUserHandleIndex(Handle, WinSysHelper.UserHandleTypeMenu, out ushort Index))
+                return null;
+
+            return GetState(Instance).Menus.TryGetValue(Index, out WinMenu Menu) ? Menu : null;
+        }
+
+        // NT: ValidateHmenu.
+        internal static WinMenu Validate(BinaryEmulator Instance, ulong Handle)
+        {
+            WinMenu Menu = Get(Instance, Handle);
+            if (Menu == null)
+                Instance.SetLastWinError(Win32kHelper.ERROR_INVALID_MENU_HANDLE);
+            return Menu;
+        }
+
+        internal static WinMenu Create(BinaryEmulator Instance, bool Popup)
+        {
+            MenuState State = GetState(Instance);
+            if (State.Pool == 0)
+            {
+                State.Pool = Instance.MapUniqueAddress(Instance.WinHelper.UserHandleCapacity * MenuObjectSize, MemoryProtection.ReadWrite);
+                if (State.Pool == 0)
+                    return null;
+            }
+
+            ulong Handle = Instance.WinHelper.ReserveUserHandle(WinSysHelper.UserHandleTypeMenu);
+            if (Handle == 0)
+                return null;
+
+            WinMenu Menu = new WinMenu
+            {
+                Handle = Handle,
+                Flags = Popup ? MenuFlagPopup : 0,
+                ObjectAddress = State.Pool + (ulong)(ushort)Handle * MenuObjectSize,
+            };
+
+            if (!PublishHeader(Instance, Menu) || !Instance.WinHelper.PublishUserHandle(Handle, Menu.ObjectAddress, 0))
+            {
+                Instance.WinHelper.WriteZeroMemory(Menu.ObjectAddress, (uint)MenuObjectSize);
+                Instance.WinHelper.ReleaseUserHandle(Handle);
+                return null;
+            }
+
+            State.Menus[Menu.Index] = Menu;
+            return Menu;
+        }
+
+        private static void Lock(WinMenu Menu)
+        {
+            Menu.Locks++;
+        }
+
+        // NT: HMAssignmentUnlock. True while the menu still exists.
+        private static bool Unlock(BinaryEmulator Instance, WinMenu Menu)
+        {
+            if (--Menu.Locks > 0 || !Menu.Destroyed)
+                return !Menu.Freed;
+
+            Free(Instance, Menu);
+            return false;
+        }
+
+        // NT: _DestroyMenu. Submenus go with it, even those that other menus still hold.
+        internal static void Destroy(BinaryEmulator Instance, WinMenu Menu)
+        {
+            if (Menu == null || Menu.Destroyed)
+                return;
+
+            Menu.Destroyed = true;
+            Instance.WinHelper.MarkUserHandleDestroyed(Menu.Handle);
+            if (Menu.Locks == 0)
+                Free(Instance, Menu);
+        }
+
+        private static void Free(BinaryEmulator Instance, WinMenu Menu)
+        {
+            if (Menu.Freed)
+                return;
+
+            Menu.Freed = true;
+            List<WinMenuItem> Items = Menu.Items;
+            for (int i = 0; i < Items.Count; i++)
+                ReleaseSubMenu(Instance, Menu, Items[i], true);
+
+            Items.Clear();
+            MenuState State = GetState(Instance);
+            RetireBlock(Instance, State, Menu);
+            Instance.WinHelper.WriteZeroMemory(Menu.ObjectAddress, (uint)MenuObjectSize);
+            State.Menus.Remove(Menu.Index);
+            Instance.WinHelper.ReleaseUserHandle(Menu.Handle);
+        }
+
+        // NT: MNFreeItem.
+        private static void ReleaseSubMenu(BinaryEmulator Instance, WinMenu Menu, WinMenuItem Item, bool DestroySubMenu)
+        {
+            WinMenu SubMenu = Item.SubMenu;
+            if (SubMenu == null)
+                return;
+
+            Item.SubMenu = null;
+            SubMenu.Parents.Remove(Menu);
+            if (Unlock(Instance, SubMenu) && DestroySubMenu)
+                Destroy(Instance, SubMenu);
+        }
+
+        // A walk visits each menu once, because one menu can be the submenu of many items.
+        private static ulong BeginWalk(BinaryEmulator Instance) => ++GetState(Instance).Walks;
+
+        // NT: MNLookUpItem. By command it searches submenus and prefers an item that opens no submenu.
+        private static bool TryLookUp(BinaryEmulator Instance, WinMenu Menu, uint Item, bool ByPosition, out WinMenu Owner, out int Index)
+        {
+            Owner = null;
+            Index = -1;
+            if (Menu == null || Menu.Items.Count == 0 || Item == uint.MaxValue)
+                return false;
+
+            if (ByPosition)
+            {
+                if (Item >= (uint)Menu.Items.Count)
+                    return false;
+
+                Owner = Menu;
+                Index = (int)Item;
+                return true;
+            }
+
+            return LookUpCommand(Menu, Item, BeginWalk(Instance), 0, out Owner, out Index);
+        }
+
+        private static bool LookUpCommand(WinMenu Menu, uint Id, ulong Walk, int Depth, out WinMenu Owner, out int Index)
+        {
+            Owner = null;
+            Index = -1;
+            if (Depth > MaxMenuDepth || Menu.Walk == Walk)
+                return false;
+
+            Menu.Walk = Walk;
+            WinMenu PopupOwner = null;
+            int PopupIndex = -1;
+            for (int i = 0; i < Menu.Items.Count; i++)
+            {
+                WinMenuItem Item = Menu.Items[i];
+                if (Item.SubMenu != null)
+                {
+                    if (Item.Id == Id)
+                    {
+                        PopupOwner = Menu;
+                        PopupIndex = i;
+                    }
+
+                    if (LookUpCommand(Item.SubMenu, Id, Walk, Depth + 1, out Owner, out Index))
+                        return true;
+                }
+                else if (Item.Id == Id)
+                {
+                    Owner = Menu;
+                    Index = i;
+                    return true;
+                }
+            }
+
+            Owner = PopupOwner;
+            Index = PopupIndex;
+            return PopupOwner != null;
+        }
+
+        // NT: xxxInsertMenuItem.
+        internal static bool Insert(BinaryEmulator Instance, WinMenu Menu, uint Item, bool ByPosition, in MenuItemInfo Info, string Text)
+        {
+            int Position = -1;
+            if (Item != uint.MaxValue && TryLookUp(Instance, Menu, Item, ByPosition, out WinMenu Owner, out int Found))
+            {
+                Menu = Owner;
+                Position = Found;
+            }
+
+            Position = SkipMdiButtons(Menu, Position, Info);
+            if (Position < 0)
+                Position = Menu.Items.Count;
+
+            if (!Reserve(Instance, Menu, Menu.Items.Count + 1, (Info.Mask & MiimString) != 0 ? Text : null))
+                return false;
+
+            WinMenuItem NewItem = new WinMenuItem();
+            Menu.Items.Insert(Position, NewItem);
+            if (!SetItemInfo(Instance, Menu, NewItem, Info, Text))
+            {
+                ReleaseSubMenu(Instance, Menu, NewItem, true);
+                Menu.Items.RemoveAt(Position);
+                Publish(Instance, Menu);
+                return false;
+            }
+
+            if ((Menu.Flags & MenuFlagRightToLeft) != 0 || ((NewItem.Type & MftRightOrder) != 0 && (NewItem.Type & MftBitmap) == 0))
+                NewItem.Type |= MftRightOrder | MftRightJustify;
+
+            return Publish(Instance, Menu);
+        }
+
+        // NT: a menu bar keeps the MDI child's system icon first and its window buttons last.
+        private static int SkipMdiButtons(WinMenu Menu, int Position, in MenuItemInfo Info)
+        {
+            List<WinMenuItem> Items = Menu.Items;
+            if ((Menu.Flags & MenuFlagPopup) != 0 || Items.Count == 0 || ((Info.Mask & MiimBitmap) != 0 && IsBarButtonBitmap(Info.ItemBitmap)))
+                return Position;
+
+            if (Position == 0)
+                return Items[0].ItemBitmap == HbmMenuSystem ? 1 : 0;
+
+            int Index = Position < 0 ? Items.Count : Position;
+            int Result = Position;
+            for (int i = Index - 1; i > 0; i--)
+            {
+                ulong Bitmap = Items[i].ItemBitmap;
+                if (Bitmap == 0 || Bitmap >= HbmMenuMbarMinimizeD)
+                    break;
+                Result = i;
+            }
+
+            return Result;
+        }
+
+        private static bool IsBarButtonBitmap(ulong Bitmap) => Bitmap - HbmMenuSystem <= HbmMenuMbarMinimizeD - HbmMenuSystem;
+
+        // NT: xxxSetMenuItemInfo.
+        internal static bool SetInfo(BinaryEmulator Instance, WinMenu Menu, uint Item, bool ByPosition, in MenuItemInfo Info, string Text)
+        {
+            if (!TryLookUp(Instance, Menu, Item, ByPosition, out WinMenu Owner, out int Index))
+            {
+                if (ByPosition || Item != ScTaskList)
+                {
+                    Instance.SetLastWinError(Win32kHelper.ERROR_MENU_ITEM_NOT_FOUND);
+                    return false;
+                }
+
+                return true;
+            }
+
+            if ((Info.Mask & MiimString) != 0 && !Reserve(Instance, Owner, Owner.Items.Count, Text))
+                return false;
+
+            bool Result = SetItemInfo(Instance, Owner, Owner.Items[Index], Info, Text);
+            return Publish(Instance, Owner) && Result;
+        }
+
+        // NT: SetLPITEMInfoNoRedraw.
+        private static bool SetItemInfo(BinaryEmulator Instance, WinMenu Menu, WinMenuItem Item, in MenuItemInfo Info, string Text)
+        {
+            uint Mask = Info.Mask;
+            if ((Mask & MiimFType) != 0)
+            {
+                Item.Type = (Item.Type & ItemTypeKept) | Info.Type;
+                if ((Info.Type & MftSeparator) != 0)
+                    Item.State |= MfsDisabledGrayed;
+            }
+
+            if ((Mask & MiimString) != 0)
+            {
+                Item.Text = Text;
+                Item.TextAddress = 0;
+            }
+
+            if ((Mask & MiimBitmap) != 0)
+            {
+                Item.ItemBitmap = Info.ItemBitmap;
+                if (Info.ItemBitmap - HbmMenuSystem <= HbmMenuPopupMinimize - HbmMenuSystem)
+                    Item.State |= ItemStateSystemBitmap;
+                else
+                    Item.State &= ~ItemStateSystemBitmap;
+            }
+
+            if ((Mask & MiimId) != 0)
+                Item.Id = Info.Id;
+
+            if ((Mask & MiimData) != 0)
+                Item.ItemData = Info.ItemData;
+
+            if ((Mask & MiimState) != 0)
+            {
+                Item.State = (Item.State & ~(MfsDisabledGrayed | MfsChecked)) | Info.State;
+                if ((Item.Type & MftSeparator) != 0)
+                    Item.State |= MfsDisabledGrayed;
+
+                if ((Info.State & MfsDefault) != 0)
+                {
+                    if ((Menu.Flags & MenuFlagHasDefault) != 0)
+                    {
+                        Instance.SetLastWinError(Win32kHelper.ERROR_INVALID_PARAMETER);
+                        return false;
+                    }
+
+                    Menu.Flags |= MenuFlagHasDefault;
+                }
+            }
+
+            if ((Mask & MiimCheckMarks) != 0)
+            {
+                Item.CheckedBitmap = Info.CheckedBitmap;
+                Item.UncheckedBitmap = Info.UncheckedBitmap;
+            }
+
+            if ((Mask & MiimSubMenu) != 0 && !SetSubMenu(Instance, Menu, Item, Info.SubMenu))
+                return false;
+
+            if ((Item.Type & (MftSeparator | MftOwnerDraw)) == 0 && Item.Text == null && Item.ItemBitmap == 0)
+            {
+                Item.Type = MftSeparator;
+                Item.State |= MfsDisabledGrayed;
+            }
+
+            return true;
+        }
+
+        private static bool SetSubMenu(BinaryEmulator Instance, WinMenu Menu, WinMenuItem Item, ulong Handle)
+        {
+            WinMenu SubMenu = Handle != 0 ? Validate(Instance, Handle) : null;
+            if (SubMenu == Item.SubMenu)
+                return true;
+
+            // NT: the new submenu is held while the old one is destroyed, which can destroy the new one with it.
+            if (SubMenu != null)
+                Lock(SubMenu);
+
+            if (Item.SubMenu != null)
+            {
+                Destroy(Instance, Item.SubMenu);
+                ReleaseSubMenu(Instance, Menu, Item, false);
+            }
+
+            if (SubMenu == null)
+                return true;
+
+            bool Linked = LinkSubMenu(Instance, Menu, Item, SubMenu);
+            Unlock(Instance, SubMenu);
+            return Linked;
+        }
+
+        private static bool LinkSubMenu(BinaryEmulator Instance, WinMenu Menu, WinMenuItem Item, WinMenu SubMenu)
+        {
+            bool Created = false;
+            if (SubMenu == Menu)
+            {
+                SubMenu = Create(Instance, false);
+                if (SubMenu == null)
+                    return false;
+                Created = true;
+            }
+
+            Item.SubMenu = SubMenu;
+            Lock(SubMenu);
+            SubMenu.Flags |= MenuFlagPopup;
+            int Depth = GetDepth(SubMenu, MaxMenuDepth, BeginWalk(Instance));
+            if (Depth + GetAncestors(Menu, MaxMenuDepth, BeginWalk(Instance)) < MaxMenuDepth)
+            {
+                SubMenu.Parents.Add(Menu);
+                PublishHeader(Instance, SubMenu);
+                return true;
+            }
+
+            SubMenu.Flags &= ~MenuFlagPopup;
+            PublishHeader(Instance, SubMenu);
+            Item.SubMenu = null;
+            Unlock(Instance, SubMenu);
+            if (Created)
+                Destroy(Instance, SubMenu);
+            return false;
+        }
+
+        // NT: GetMenuDepth. A loop in the tree runs out of budget and reads as too deep.
+        private static int GetDepth(WinMenu Menu, int Budget, ulong Walk)
+        {
+            if (Budget == 0)
+                return MaxMenuDepth;
+
+            if (TryGetWalkDepth(Menu, Budget, Walk, out int Known))
+                return Known;
+
+            int Deepest = 0;
+            foreach (WinMenuItem Item in Menu.Items)
+            {
+                if (Item.SubMenu != null)
+                {
+                    Deepest = Math.Max(Deepest, GetDepth(Item.SubMenu, Budget - 1, Walk));
+                    if (Deepest >= MaxMenuDepth)
+                        break;
+                }
+            }
+
+            return SetWalkDepth(Menu, Budget, Walk, Deepest);
+        }
+
+        // NT: GetMenuAncestors.
+        private static int GetAncestors(WinMenu Menu, int Budget, ulong Walk)
+        {
+            if (Budget == 0)
+                return MaxMenuDepth;
+
+            if (TryGetWalkDepth(Menu, Budget, Walk, out int Known))
+                return Known;
+
+            int Highest = 0;
+            foreach (WinMenu Parent in Menu.Parents)
+            {
+                Highest = Math.Max(Highest, GetAncestors(Parent, Budget - 1, Walk));
+                if (Highest >= MaxMenuDepth)
+                    break;
+            }
+
+            return SetWalkDepth(Menu, Budget, Walk, Highest);
+        }
+
+        // A depth under the limit is exact. One at the limit holds only for a budget no larger than the one it came from.
+        private static bool TryGetWalkDepth(WinMenu Menu, int Budget, ulong Walk, out int Depth)
+        {
+            Depth = Menu.WalkDepth <= Budget ? Menu.WalkDepth : MaxMenuDepth;
+            return Menu.Walk == Walk && (Menu.WalkDepth < MaxMenuDepth || Menu.WalkBudget >= Budget);
+        }
+
+        private static int SetWalkDepth(WinMenu Menu, int Budget, ulong Walk, int Below)
+        {
+            Menu.Walk = Walk;
+            Menu.WalkBudget = Budget;
+            Menu.WalkDepth = Below >= MaxMenuDepth ? MaxMenuDepth : Below + 1;
+            return Menu.WalkDepth;
+        }
+
+        // NT: xxxRemoveDeleteMenuHelper. Delete destroys the submenu, remove only lets go of it.
+        internal static bool RemoveItem(BinaryEmulator Instance, ulong Handle, uint Item, uint Flags, bool Delete)
+        {
+            if (!AreItemFlagsValid(Instance, Flags))
+                return false;
+
+            WinMenu Menu = Validate(Instance, Handle);
+            return Menu != null && RemoveItem(Instance, Menu, Item, Flags, Delete);
+        }
+
+        private static bool RemoveItem(BinaryEmulator Instance, WinMenu Menu, uint Item, uint Flags, bool Delete)
+        {
+            bool ByPosition = (Flags & MfByPosition) != 0;
+            if (!TryLookUp(Instance, Menu, Item, ByPosition, out WinMenu Owner, out int Index))
+            {
+                if (Item < 0xFFFFF000 || ByPosition || !TryLookUp(Instance, Menu, (ushort)Item, false, out Owner, out Index))
+                    return false;
+            }
+
+            WinMenuItem Removed = Owner.Items[Index];
+            if ((Removed.State & MfsDefault) != 0)
+                Owner.Flags &= ~MenuFlagHasDefault;
+
+            ReleaseSubMenu(Instance, Owner, Removed, Delete);
+            Owner.Items.RemoveAt(Index);
+            Publish(Instance, Owner);
+            return true;
+        }
+
+        private static bool AreItemFlagsValid(BinaryEmulator Instance, uint Flags)
+        {
+            if ((Flags & ItemFlagsInvalid) == 0)
+                return true;
+
+            Instance.SetLastWinError(Win32kHelper.ERROR_INVALID_FLAGS);
+            return false;
+        }
+
+        // NtUserEnableMenuItem and NtUserCheckMenuItem set the state bits in Mask and answer their previous value, or -1.
+        internal static uint ChangeItemState(BinaryEmulator Instance, ulong Handle, uint Item, uint Flags, uint Mask)
+        {
+            if (!AreItemFlagsValid(Instance, Flags))
+                return uint.MaxValue;
+
+            WinMenu Menu = Validate(Instance, Handle);
+            if (Menu == null || !TryLookUp(Instance, Menu, Item, (Flags & MfByPosition) != 0, out WinMenu Owner, out int Index))
+                return uint.MaxValue;
+
+            WinMenuItem Target = Owner.Items[Index];
+            uint Previous = Target.State & Mask;
+            Target.State = (Target.State & ~Mask) | (Flags & Mask);
+            PublishItem(Instance, Owner, Index);
+            return Previous;
+        }
+
+        // NT: _SetMenuDefaultItem. Clearing the default leaves the menu's default flag set.
+        internal static bool SetDefaultItem(BinaryEmulator Instance, WinMenu Menu, uint Item, bool ByPosition)
+        {
+            int Chosen = -1;
+            if (Item != uint.MaxValue)
+            {
+                if (!TryLookUp(Instance, Menu, Item, ByPosition, out WinMenu Owner, out Chosen) || Owner != Menu
+                    || (Menu.Items[Chosen].Type & MftSeparator) != 0)
+                    return false;
+            }
+
+            for (int i = 0; i < Menu.Items.Count; i++)
+            {
+                if (i != Chosen)
+                    Menu.Items[i].State &= ~MfsDefault;
+            }
+
+            if (Chosen >= 0 && (Menu.Items[Chosen].State & MfsDefault) == 0)
+            {
+                Menu.Items[Chosen].State |= MfsDefault;
+                Menu.Flags |= MenuFlagHasDefault;
+            }
+
+            return Publish(Instance, Menu);
+        }
+
+        private const uint MimMaxHeight = 0x01;
+        private const uint MimBackground = 0x02;
+        private const uint MimHelpId = 0x04;
+        private const uint MimMenuData = 0x08;
+        private const uint MimStyle = 0x10;
+        private const uint MimApplyToSubMenus = 0x80000000;
+
+        // NT: xxxSetMenuInfo.
+        internal static void SetMenuInfo(BinaryEmulator Instance, WinMenu Menu, uint Mask, uint Style, uint MaxHeight, ulong Background,
+            uint HelpId, ulong MenuData)
+        {
+            SetMenuInfo(Instance, Menu, Mask, Style, MaxHeight, Background, HelpId, MenuData, BeginWalk(Instance), 0);
+        }
+
+        private static void SetMenuInfo(BinaryEmulator Instance, WinMenu Menu, uint Mask, uint Style, uint MaxHeight, ulong Background,
+            uint HelpId, ulong MenuData, ulong Walk, int Depth)
+        {
+            if (Menu.Walk == Walk)
+                return;
+
+            Menu.Walk = Walk;
+            if ((Mask & MimStyle) != 0)
+                Menu.Flags = (Menu.Flags & ~MenuStyleMask) | (Style & MenuStyleMask);
+            if ((Mask & MimMaxHeight) != 0)
+                Menu.MaxHeight = MaxHeight;
+            if ((Mask & MimBackground) != 0)
+                Menu.Background = Background;
+            if ((Mask & MimHelpId) != 0)
+                Menu.ContextHelpId = HelpId;
+            if ((Mask & MimMenuData) != 0)
+                Menu.MenuData = MenuData;
+
+            if ((Mask & MimApplyToSubMenus) != 0 && Depth < MaxMenuDepth)
+            {
+                foreach (WinMenuItem Item in Menu.Items)
+                {
+                    if (Item.SubMenu != null)
+                        SetMenuInfo(Instance, Item.SubMenu, Mask, Style, MaxHeight, Background, HelpId, MenuData, Walk, Depth + 1);
+                }
+            }
+
+            PublishHeader(Instance, Menu);
+        }
+
+        internal static void SetFlags(BinaryEmulator Instance, WinMenu Menu, uint Set)
+        {
+            Menu.Flags |= Set;
+            PublishHeader(Instance, Menu);
+        }
+
+        internal static void SetContextHelpId(BinaryEmulator Instance, WinMenu Menu, uint HelpId)
+        {
+            Menu.ContextHelpId = HelpId;
+            PublishHeader(Instance, Menu);
+        }
+
+        // NT: LockWndMenuWorker. The window holds its bar menu and its system menu.
+        internal static void LockWindowMenu(BinaryEmulator Instance, WinWindow Window, WinMenu Menu, bool System)
+        {
+            WinMenu Old = System ? Window.SystemMenu : Window.BarMenu;
+            if (Old == Menu)
+                return;
+
+            if (Menu != null)
+            {
+                Lock(Menu);
+                Menu.Notify = Window.Hwnd;
+            }
+
+            if (System)
+                Window.SystemMenu = Menu;
+            else
+                Window.BarMenu = Menu;
+
+            if (Old != null)
+                ReleaseWindowMenu(Instance, Window, Old);
+
+            Instance.WinHelper.MaterializeUserWindow(Window);
+        }
+
+        // True while the menu still exists.
+        private static bool ReleaseWindowMenu(BinaryEmulator Instance, WinWindow Window, WinMenu Menu)
+        {
+            if (Menu.Notify == Window.Hwnd)
+                Menu.Notify = 0;
+            return Unlock(Instance, Menu);
+        }
+
+        // NT: xxxSetWindowData for GWLP_ID on a window that is not a child. No frame change, and 0 for a bad menu.
+        internal static ulong ExchangeWindowMenu(BinaryEmulator Instance, WinWindow Window, ulong Handle)
+        {
+            ulong Previous = Window.BarMenu?.Handle ?? 0;
+            WinMenu Menu = null;
+            if (Handle != 0)
+            {
+                Menu = Validate(Instance, Handle);
+                if (Menu == null)
+                    return 0;
+            }
+
+            LockWindowMenu(Instance, Window, Menu, System: false);
+            return Previous;
+        }
+
+        // NT: FreeWindow_Phase3 lets go of both menus and destroys them.
+        internal static void ReleaseWindowMenus(BinaryEmulator Instance, WinWindow Window)
+        {
+            WinMenu Bar = Window.BarMenu;
+            WinMenu System = Window.SystemMenu;
+            Window.BarMenu = null;
+            Window.SystemMenu = null;
+            if (Bar != null && ReleaseWindowMenu(Instance, Window, Bar))
+                Destroy(Instance, Bar);
+
+            if (System != null && ReleaseWindowMenu(Instance, Window, System))
+                Destroy(Instance, System);
+        }
+
+        internal static WinMenu GetBar(WinWindow Window) => Win32kHelper.IsChild(Window) ? null : Window.BarMenu;
+
+        // The client area gives up this much to the bar, its bottom line included, as the last frame calculation found.
+        internal static int GetBarHeight(WinWindow Window) => GetBar(Window) == null ? 0 : Window.MenuBarHeight;
+
+        // NT: xxxCalcMenuBar runs while the frame is computed, so a changed item alone does not move the client area.
+        internal static void UpdateBar(BinaryEmulator Instance, WinWindow Window)
+        {
+            if (!Window.MenuBarStale)
+                return;
+
+            Window.MenuBarStale = false;
+            WinMenu Menu = GetBar(Window);
+            Window.MenuBarHeight = Menu == null || Menu.Freed ? 0 : ComputeBar(Instance, Window, Menu) + 1;
+        }
+
+        // NT: xxxMNRecomputeBarIfNeeded.
+        private static void RecomputeBarIfNeeded(BinaryEmulator Instance, WinWindow Window, WinMenu Menu)
+        {
+            if (Menu.Notify != Window.Hwnd || Menu.Width == 0 || Menu.Height == 0)
+                ComputeBar(Instance, Window, Menu);
+        }
+
+        // NT: xxxMenuBarCompute. A row ends where the next item and its padding would pass the bar. Item rectangles are
+        // relative to the window.
+        private static int ComputeBar(BinaryEmulator Instance, WinWindow Window, WinMenu Menu)
+        {
+            Win32kHelper.GetHostFrameInsets(Instance, Window, out int Left, out int Top, out int Right, out _);
+            return ComputeBar(Instance, Window, Menu, Left, Top, Math.Max((int)Window.Width - Left - Right, 0));
+        }
+
+        private static int ComputeBar(BinaryEmulator Instance, WinWindow Window, WinMenu Menu, int Left, int Top, int BarWidth)
+        {
+            int RowHeight = WinSysHelper.ScaleDpiMetric(WinSysHelper.DpiMetricMenuHeight, Win32kDpi.GetEffectiveDpi(Instance));
+            IntPtr Font = Instance.WinHelper.EnsureDefaultTextFont();
+            Instance.WinHelper.TryGetDefaultCharDimensions(out int Padding, out _);
+
+            int X = Left;
+            int Y = Top;
+            List<WinMenuItem> Items = Menu.Items;
+            for (int i = 0; i < Items.Count; i++)
+            {
+                WinMenuItem Item = Items[i];
+                int Width = MeasureBarItem(Instance, Font, Item, RowHeight, Padding);
+                if (i > 0 && ((Item.Type & MftBreak) != 0 || X + Width + Padding > Left + BarWidth))
+                {
+                    X = Left;
+                    Y += RowHeight;
+                }
+
+                Item.X = X;
+                Item.Y = Y;
+                Item.Width = Width;
+                Item.Height = (Item.Type & MftSeparator) != 0 ? RowHeight / 2 : RowHeight;
+                X += Width;
+            }
+
+            Menu.Notify = Window.Hwnd;
+            for (int i = 0; i < Items.Count; i++)
+            {
+                if (!PublishItem(Instance, Menu, i))
+                    break;
+            }
+
+            Menu.Width = BarWidth;
+            Menu.Height = Y - Top + RowHeight;
+            return Menu.Height;
+        }
+
+        private static int MeasureBarItem(BinaryEmulator Instance, IntPtr Font, WinMenuItem Item, int RowHeight, int Padding)
+        {
+            if ((Item.Type & MftSeparator) != 0)
+                return 0;
+
+            if (Item.Text == null || (Item.Type & (MftOwnerDraw | MftBitmap)) != 0)
+                return RowHeight;
+
+            Instance.WinHelper.MeasureText(Font, GetBarText(Item.Text), out int Width, out _);
+            return Width + 2 * Padding;
+        }
+
+        private static string GetBarText(string Text)
+        {
+            int Tab = Text.IndexOf('\t');
+            if (Tab >= 0)
+                Text = Text.Substring(0, Tab);
+
+            if (Text.IndexOf('&') < 0)
+                return Text;
+
+            StringBuilder Builder = new StringBuilder(Text.Length);
+            for (int i = 0; i < Text.Length; i++)
+            {
+                if (Text[i] == '&' && ++i >= Text.Length)
+                    break;
+                Builder.Append(Text[i]);
+            }
+
+            return Builder.ToString();
+        }
+
+        // NT: xxxMenuBarDraw. Returns the height the frame gave the bar.
+        internal static int DrawBar(BinaryEmulator Instance, WinWindow Window, ulong Hdc, GdiClipRect Rect)
+        {
+            int Area = GetBarHeight(Window);
+            WinMenu Menu = Window.BarMenu;
+            if (Area == 0 || Menu == null || Menu.Freed)
+                return Area;
+
+            RecomputeBarIfNeeded(Instance, Window, Menu);
+            int Width = Math.Min(Menu.Width, Rect.Right - Rect.Left);
+            int Bottom = Rect.Top + Area;
+            int BarHeight = Math.Min(Menu.Height, Area);
+            if (Width <= 0)
+                return Area;
+
+            uint Background = Instance.WinHelper.GetSystemColor(Win32kHelper.COLOR_MENUBAR);
+            Win32kHelper.PatBltDcColor(Instance, Hdc, Rect.Left, Rect.Top, Width, BarHeight, Win32kHelper.PatCopy, Background);
+            if (Menu.Height < Area)
+            {
+                int Line = (Window.ExStyle & (Win32kHelper.WindowExStyleWindowEdge | Win32kHelper.WindowExStyleClientEdge)) == 0
+                    ? Win32kHelper.COLOR_WINDOWFRAME
+                    : Win32kHelper.COLOR_BTNFACE;
+                Win32kHelper.PatBltDcColor(Instance, Hdc, Rect.Left, Rect.Top + Menu.Height, Width, 1, Win32kHelper.PatCopy,
+                    Instance.WinHelper.GetSystemColor(Line));
+            }
+
+            IntPtr Font = Instance.WinHelper.EnsureDefaultTextFont();
+            foreach (WinMenuItem Item in Menu.Items)
+            {
+                if (Item.Text == null || (Item.Type & (MftSeparator | MftOwnerDraw | MftBitmap)) != 0 || Item.Y >= Bottom)
+                    continue;
+
+                string Text = GetBarText(Item.Text);
+                if (Text.Length == 0 || !Instance.WinHelper.MeasureText(Font, Text, out int TextWidth, out int TextHeight))
+                    continue;
+
+                GdiClipRect Bounds = new GdiClipRect
+                {
+                    Left = Item.X,
+                    Top = Item.Y,
+                    Right = Math.Min(Item.X + Item.Width, Rect.Left + Width),
+                    Bottom = Math.Min(Item.Y + Item.Height, Bottom),
+                };
+                int Color = (Item.State & MfsDisabledGrayed) != 0 ? Win32kHelper.COLOR_GRAYTEXT : Win32kHelper.COLOR_MENUTEXT;
+                Instance.WinHelper.EnqueueTextRender(Window.Hwnd, Hdc, Font, Text, Item.X + (Item.Width - TextWidth) / 2,
+                    Item.Y + (Item.Height - TextHeight) / 2, Bounds.Left, Bounds.Top, Bounds.Right, Bounds.Bottom, ITextMetricsSupport.EtoClipped,
+                    Instance.WinHelper.GetSystemColor(Color), 0, false);
+            }
+
+            return Area;
+        }
+
+        // NT: xxxGetMenuItemRect. Screen coordinates. Popup items are placed on the window's client area.
+        internal static bool GetItemRect(BinaryEmulator Instance, WinWindow Window, WinMenu Menu, uint Index, out GdiClipRect Rect)
+        {
+            Rect = default;
+            if (Index >= (uint)Menu.Items.Count || Window == null)
+                return false;
+
+            Win32kHelper.GetScreenRects(Instance, Window, out GdiClipRect WindowRect, out GdiClipRect ClientRect);
+            bool RightToLeft = (Window.ExStyle & Win32kHelper.WindowExStyleLayoutRtl) != 0;
+            GdiClipRect Origin = WindowRect;
+            if ((Menu.Flags & MenuFlagPopup) != 0)
+                Origin = ClientRect;
+            else
+                RecomputeBarIfNeeded(Instance, Window, Menu);
+
+            WinMenuItem Item = Menu.Items[(int)Index];
+            int Left = RightToLeft ? Origin.Right - (Item.X + Item.Width) : Origin.Left + Item.X;
+            int Top = Origin.Top + Item.Y;
+            Rect = new GdiClipRect { Left = Left, Top = Top, Right = Left + Item.Width, Bottom = Top + Item.Height };
+            return true;
+        }
+
+        // NT: MNItemHitTest. -1 for no item, -3 above a popup's items and -4 below them.
+        internal static int HitTest(BinaryEmulator Instance, WinWindow Window, WinMenu Menu, int ScreenX, int ScreenY)
+        {
+            if (Menu.Items.Count == 0)
+                return -1;
+
+            Win32kHelper.GetScreenRects(Instance, Window, out GdiClipRect WindowRect, out GdiClipRect ClientRect);
+            bool RightToLeft = (Window.ExStyle & Win32kHelper.WindowExStyleLayoutRtl) != 0;
+            int X;
+            int Y;
+            if ((Menu.Flags & MenuFlagPopup) == 0)
+            {
+                RecomputeBarIfNeeded(Instance, Window, Menu);
+                X = RightToLeft ? WindowRect.Right - ScreenX : ScreenX - WindowRect.Left;
+                Y = ScreenY - WindowRect.Top;
+            }
+            else
+            {
+                if (ScreenX >= WindowRect.Right - 3 || ScreenX < WindowRect.Left + 3 || ScreenY < WindowRect.Top + 3 || ScreenY >= WindowRect.Bottom - 3)
+                    return -1;
+
+                X = RightToLeft ? ClientRect.Right - ScreenX : ScreenX - ClientRect.Left;
+                Y = ScreenY - ClientRect.Top;
+                if (Y < 0)
+                    return -3;
+                if (Y >= Menu.Height)
+                    return -4;
+            }
+
+            List<WinMenuItem> Items = Menu.Items;
+            for (int i = 0; i < Items.Count; i++)
+            {
+                WinMenuItem Item = Items[i];
+                if (X >= Item.X && X < Item.X + Item.Width && Y >= Item.Y && Y < Item.Y + Item.Height)
+                    return i;
+            }
+
+            return -1;
+        }
+
+        // NT: xxxGetMenuBarInfo for OBJID_MENU. The rectangle stays empty until the bar was computed.
+        internal static bool GetBarInfo(BinaryEmulator Instance, WinWindow Window, uint Index, out ulong Handle, out GdiClipRect Rect)
+        {
+            Handle = 0;
+            Rect = default;
+            WinMenu Menu = GetBar(Window);
+            if (Menu == null || Menu.Freed || Index > (uint)Menu.Items.Count)
+                return false;
+
+            Handle = Menu.Handle;
+            if (Menu.Width == 0 || Menu.Height == 0)
+                return true;
+
+            Win32kHelper.GetScreenRects(Instance, Window, out GdiClipRect WindowRect, out _);
+            bool RightToLeft = (Window.ExStyle & Win32kHelper.WindowExStyleLayoutRtl) != 0;
+            int Left;
+            int Top;
+            int Width;
+            int Height;
+            if (Index != 0)
+            {
+                WinMenuItem Item = Menu.Items[(int)Index - 1];
+                Left = RightToLeft ? WindowRect.Right - Item.X - Item.Width : WindowRect.Left + Item.X;
+                Top = WindowRect.Top + Item.Y;
+                Width = Item.Width;
+                Height = Item.Height;
+            }
+            else
+            {
+                Win32kHelper.GetHostFrameInsets(Instance, Window, out int Border, out int FrameTop, out _, out _);
+                Left = RightToLeft ? WindowRect.Right - Border - Menu.Width : WindowRect.Left + Border;
+                Top = WindowRect.Top + FrameTop;
+                Width = Menu.Width;
+                Height = Menu.Height;
+            }
+
+            Rect = new GdiClipRect { Left = Left, Top = Top, Right = Left + Width, Bottom = Top + Height };
+            return true;
+        }
+
+        // NT: xxxCalcMenuBar. The height of the bar laid out at the given window offsets.
+        internal static int CalcBar(BinaryEmulator Instance, WinWindow Window, int Left, int Top, int BarWidth)
+        {
+            WinMenu Menu = GetBar(Window);
+            if (Menu == null || Menu.Freed)
+                return 0;
+
+            return ComputeBar(Instance, Window, Menu, Left, Top, BarWidth);
+        }
+
+        private const uint ClientLoadMenuCallbackIndex = 76;
+        private const ulong CallbackArgumentReserve = 0x100;
+        private const int LoadMenuMessageSize64 = 0x40;
+        private const int LoadMenuMessageSize32 = 0x24;
+        private const uint SystemMenuResource = 16;
+        private const uint MnsCheckOrBitmap = 0x04000000;
+
+        internal static bool HasSystemMenuStyle(WinWindow Window) => (Window.Style & Win32kHelper.WindowStyleSysMenu) != 0;
+
+        // NT: xxxSetSystemMenu.
+        internal static void ReplaceSystemMenu(BinaryEmulator Instance, WinWindow Window, WinMenu Menu)
+        {
+            WinMenu Old = Window.SystemMenu;
+            LockWindowMenu(Instance, Window, Menu, System: true);
+            if (Old != null && Old != Menu && !Old.Freed)
+                Destroy(Instance, Old);
+        }
+
+        // NT: xxxGetSystemMenu. The window holds a menu bar whose first popup is the system menu. True while user32
+        // loads it.
+        internal static bool GetSystemMenu(BinaryEmulator Instance, WinWindow Window, bool Revert, out ulong Result)
+        {
+            Result = 0;
+            WinMenu System = Window.SystemMenu;
+            if (Revert)
+            {
+                if (System != null)
+                {
+                    Window.SystemMenu = null;
+                    if (ReleaseWindowMenu(Instance, Window, System))
+                        Destroy(Instance, System);
+                    Instance.WinHelper.MaterializeUserWindow(Window);
+                }
+            }
+            else if (System == null && HasSystemMenuStyle(Window))
+            {
+                return BeginClientLoadMenu(Instance, 0, SystemMenuResource, new SystemMenuLoad(Window.Hwnd));
+            }
+
+            Result = SystemSubMenu(Instance, Window);
+            return false;
+        }
+
+        private static ulong SystemSubMenu(BinaryEmulator Instance, WinWindow Window)
+        {
+            WinMenu System = Window.SystemMenu;
+            if (System == null || System.Items.Count == 0 || System.Items[0].SubMenu == null)
+                return 0;
+
+            WinMenu SubMenu = System.Items[0].SubMenu;
+            SubMenu.Flags |= MenuFlagSystem;
+            SubMenu.Notify = Window.Hwnd;
+            PublishHeader(Instance, SubMenu);
+            return SubMenu.Handle;
+        }
+
+        // NT: xxxCreateWindowEx loads the class menu of a window that got none. The window starts without one when
+        // the load fails.
+        internal static bool BeginLoadClassMenu(BinaryEmulator Instance, WinWindowClass Class, WinWindowCreation Creation)
+        {
+            if (Class.ClientMenuName == 0 || !BeginClientLoadMenu(Instance, Class.InstanceHandle, Class.ClientMenuName, Creation))
+                return false;
+
+            Creation.Step = WinWindowCreationStep.LoadMenu;
+            return true;
+        }
+
+        internal static void FinishLoadClassMenu(BinaryEmulator Instance, WinWindow Window, ulong Loaded)
+        {
+            WinMenu Menu = Get(Instance, Loaded);
+            if (Menu != null && !Window.Destroyed && !Win32kHelper.IsChild(Window))
+            {
+                Window.MenuBarStale = true;
+                LockWindowMenu(Instance, Window, Menu, System: false);
+            }
+        }
+
+        // NT: xxxClientLoadMenu. user32 calls LoadMenuW on the module, or on itself for a NULL module, and returns the menu.
+        private static bool BeginClientLoadMenu(BinaryEmulator Instance, ulong Module, ulong Name, WinCallbackContinuation Continuation)
+        {
+            if (!Win32kHelper.TryBeginUserCallback(Instance, ClientLoadMenuCallbackIndex, CallbackArgumentReserve, out ulong Callback, out ulong Message))
+                return false;
+
+            bool Is64 = Instance.WinHelper.PointerSize == 8;
+            int Size = Is64 ? LoadMenuMessageSize64 : LoadMenuMessageSize32;
+            Span<byte> Data = stackalloc byte[LoadMenuMessageSize64];
+            Data = Data.Slice(0, Size);
+            Data.Clear();
+            BinaryPrimitives.WriteUInt32LittleEndian(Data, (uint)Size);
+            if (Is64)
+            {
+                BinaryPrimitives.WriteUInt64LittleEndian(Data.Slice(0x28), Module);
+                BinaryPrimitives.WriteUInt64LittleEndian(Data.Slice(0x38), Name);
+            }
+            else
+            {
+                BinaryPrimitives.WriteUInt32LittleEndian(Data.Slice(0x18), (uint)Module);
+                BinaryPrimitives.WriteUInt32LittleEndian(Data.Slice(0x20), (uint)Name);
+            }
+
+            if (!Instance._emulator.WriteMemory(Message, Data))
+                return false;
+
+            return Instance.WinHelper.EnterUserCallback(Callback, ClientLoadMenuCallbackIndex, Message, Continuation);
+        }
+
+        private static ulong FinishLoadSystemMenu(BinaryEmulator Instance, ulong Hwnd, ulong Loaded)
+        {
+            WinMenu Menu = Get(Instance, Loaded);
+            if (Menu == null)
+                return 0;
+
+            SetMenuInfo(Instance, Menu, MimStyle | MimApplyToSubMenus, MnsCheckOrBitmap, 0, 0, 0, 0);
+            SetSystemBitmap(Instance, Menu, ScClose, HbmMenuPopupClose);
+            SetSystemBitmap(Instance, Menu, ScMinimize, HbmMenuPopupMinimize);
+            SetSystemBitmap(Instance, Menu, ScMaximize, HbmMenuPopupMaximize);
+            SetSystemBitmap(Instance, Menu, ScRestore, HbmMenuPopupRestore);
+
+            WinWindow Window = Instance.WinHelper.GetWindow(Hwnd);
+            if (Window == null || Window.Destroyed)
+            {
+                Destroy(Instance, Menu);
+                return 0;
+            }
+
+            ReplaceSystemMenu(Instance, Window, Menu);
+            return SystemSubMenu(Instance, Window);
+        }
+
+        private static void SetSystemBitmap(BinaryEmulator Instance, WinMenu Menu, uint Command, ulong Bitmap)
+        {
+            MenuItemInfo Info = new MenuItemInfo(MiimBitmap, 0, 0, 0, 0, 0, 0, 0, Bitmap);
+            SetInfo(Instance, Menu, Command, false, Info, null);
+        }
+
+        internal static ulong GetClientAddress(WinMenu Menu) => Menu == null || Menu.Freed ? 0 : Menu.ObjectAddress;
+
+        private static bool PublishHeader(BinaryEmulator Instance, WinMenu Menu)
+        {
+            if (Menu.Freed)
+                return false;
+
+            Span<byte> Data = stackalloc byte[(int)MenuObjectSize];
+            Data.Clear();
+            BinaryPrimitives.WriteUInt64LittleEndian(Data.Slice(MenuHandleOffset), Menu.Handle);
+            BinaryPrimitives.WriteUInt64LittleEndian(Data.Slice(MenuSelfOffset), Menu.ObjectAddress);
+            BinaryPrimitives.WriteUInt64LittleEndian(Data.Slice(MenuDataOffset), Menu.MenuData);
+            BinaryPrimitives.WriteUInt64LittleEndian(Data.Slice(MenuBackgroundOffset), Menu.Background);
+            BinaryPrimitives.WriteUInt64LittleEndian(Data.Slice(MenuItemsOffset), Menu.Items.Count == 0 ? 0 : Menu.Block);
+            BinaryPrimitives.WriteUInt32LittleEndian(Data.Slice(MenuFlagsOffset), Menu.Flags);
+            BinaryPrimitives.WriteUInt32LittleEndian(Data.Slice(MenuCountOffset), (uint)Menu.Items.Count);
+            BinaryPrimitives.WriteUInt32LittleEndian(Data.Slice(MenuHelpIdOffset), Menu.ContextHelpId);
+            BinaryPrimitives.WriteUInt32LittleEndian(Data.Slice(MenuMaxHeightOffset), Menu.MaxHeight);
+            return Instance._emulator.WriteMemory(Menu.ObjectAddress, Data);
+        }
+
+        private static bool PublishItem(BinaryEmulator Instance, WinMenu Menu, int Index)
+        {
+            WinMenuItem Item = Menu.Items[Index];
+            if (Menu.Block == 0 || (uint)Index >= Menu.ItemCapacity)
+                return Publish(Instance, Menu);
+
+            Span<byte> Data = stackalloc byte[(int)ItemSize];
+            Data.Clear();
+            BinaryPrimitives.WriteUInt32LittleEndian(Data.Slice(ItemTypeOffset), Item.Type);
+            BinaryPrimitives.WriteUInt32LittleEndian(Data.Slice(ItemStateOffset), Item.State);
+            BinaryPrimitives.WriteUInt32LittleEndian(Data.Slice(ItemIdOffset), Item.Id);
+            BinaryPrimitives.WriteUInt64LittleEndian(Data.Slice(ItemSubMenuOffset), GetClientAddress(Item.SubMenu));
+            BinaryPrimitives.WriteUInt64LittleEndian(Data.Slice(ItemCheckedOffset), Item.CheckedBitmap);
+            BinaryPrimitives.WriteUInt64LittleEndian(Data.Slice(ItemUncheckedOffset), Item.UncheckedBitmap);
+            BinaryPrimitives.WriteUInt64LittleEndian(Data.Slice(ItemTextOffset), Item.Text == null ? 0 : Item.TextAddress);
+            BinaryPrimitives.WriteUInt32LittleEndian(Data.Slice(ItemTextLengthOffset), (uint)(Item.Text?.Length ?? 0));
+            BinaryPrimitives.WriteUInt64LittleEndian(Data.Slice(ItemDataOffset), Item.ItemData);
+            BinaryPrimitives.WriteInt32LittleEndian(Data.Slice(ItemXOffset), Item.X);
+            BinaryPrimitives.WriteInt32LittleEndian(Data.Slice(ItemYOffset), Item.Y);
+            BinaryPrimitives.WriteInt32LittleEndian(Data.Slice(ItemWidthOffset), Item.Width);
+            BinaryPrimitives.WriteInt32LittleEndian(Data.Slice(ItemHeightOffset), Item.Height);
+            BinaryPrimitives.WriteUInt64LittleEndian(Data.Slice(ItemBitmapOffset), Item.ItemBitmap);
+            BinaryPrimitives.WriteInt32LittleEndian(Data.Slice(ItemUnderlineOffset), -1);
+            return Instance._emulator.WriteMemory(Menu.Block + (ulong)Index * ItemSize, Data);
+        }
+
+        private static bool Publish(BinaryEmulator Instance, WinMenu Menu)
+        {
+            if (Menu.Freed)
+                return false;
+
+            Menu.Width = 0;
+            Menu.Height = 0;
+            List<WinMenuItem> Items = Menu.Items;
+            if (Items.Count == 0)
+                return PublishHeader(Instance, Menu);
+
+            ulong NewText = 0;
+            foreach (WinMenuItem Item in Items)
+            {
+                if (Item.Text != null && Item.TextAddress == 0)
+                    NewText += TextBytes(Item.Text);
+            }
+
+            if (!Fits(Menu, Items.Count, NewText))
+            {
+                if (!MoveToNewBlock(Instance, Menu, Items.Count, 0))
+                    return false;
+            }
+            else
+            {
+                foreach (WinMenuItem Item in Items)
+                {
+                    if (Item.Text != null && Item.TextAddress == 0 && !WriteText(Instance, Menu, Item))
+                        return false;
+                }
+            }
+
+            for (int i = 0; i < Items.Count; i++)
+            {
+                if (!PublishItem(Instance, Menu, i))
+                    return false;
+            }
+
+            return PublishHeader(Instance, Menu);
+        }
+
+        // NT allocates before it changes a menu, so a desktop heap that cannot hold the change leaves the menu as it was.
+        private static bool Reserve(BinaryEmulator Instance, WinMenu Menu, int Count, string Text)
+        {
+            ulong Extra = Text == null ? 0 : TextBytes(Text);
+            return Fits(Menu, Count, Extra) || MoveToNewBlock(Instance, Menu, Count, Extra);
+        }
+
+        private static bool Fits(WinMenu Menu, int Count, ulong NewText) =>
+            Menu.Block != 0 && (uint)Count <= Menu.ItemCapacity
+            && Menu.StringUsed + NewText <= Menu.BlockBytes - Menu.ItemCapacity * (ulong)ItemSize;
+
+        private static uint TextBytes(string Text) => ((uint)Text.Length * 2 + 2 + 7) & ~7u;
+
+        private static bool WriteText(BinaryEmulator Instance, WinMenu Menu, WinMenuItem Item)
+        {
+            ulong Address = Menu.Block + Menu.ItemCapacity * ItemSize + Menu.StringUsed;
+            int Bytes = Item.Text.Length * 2;
+            Span<byte> Span = Instance.WinHelper.Shared.GetSpan((uint)Bytes + 2).Slice(0, Bytes + 2);
+            Encoding.Unicode.GetBytes(Item.Text, Span);
+            Span[Bytes] = 0;
+            Span[Bytes + 1] = 0;
+            if (!Instance._emulator.WriteMemory(Address, Span))
+                return false;
+
+            Item.TextAddress = Address;
+            Menu.StringUsed += TextBytes(Item.Text);
+            return true;
+        }
+
+        // NT: a failed DesktopAlloc leaves the last error as it was.
+        private static bool MoveToNewBlock(BinaryEmulator Instance, WinMenu Menu, int Count, ulong ExtraText)
+        {
+            uint Capacity = Math.Max(8u, (uint)Count * 2);
+            ulong Strings = ExtraText;
+            foreach (WinMenuItem Item in Menu.Items)
+            {
+                if (Item.Text != null)
+                    Strings += TextBytes(Item.Text);
+            }
+
+            // Every live block is charged to the desktop heap, so all menus together stay inside it.
+            MenuState State = GetState(Instance);
+            ulong Needed = Capacity * (ulong)ItemSize + Strings * 2;
+            ulong Available = Instance.WinHelper.DesktopHeapBytes - Math.Min(State.HeapCharged - Menu.BlockBytes, Instance.WinHelper.DesktopHeapBytes);
+            if (Needed > Math.Min(Available, MaxBlockBytes))
+                return false;
+
+            uint Bytes = (uint)Math.Max(MinBlockBytes, (Needed + MinBlockBytes - 1) & ~(ulong)(MinBlockBytes - 1));
+            ulong Block = TakeSpareBlock(State, Bytes, out uint BlockBytes);
+            if (Block == 0)
+            {
+                Block = Instance.MapUniqueAddress(Bytes, MemoryProtection.ReadWrite);
+                BlockBytes = Bytes;
+                if (Block == 0)
+                    return false;
+            }
+
+            RetireBlock(Instance, State, Menu);
+            Menu.Block = Block;
+            Menu.BlockBytes = BlockBytes;
+            State.HeapCharged += BlockBytes;
+            Menu.ItemCapacity = Capacity;
+            Menu.StringUsed = 0;
+            foreach (WinMenuItem Item in Menu.Items)
+            {
+                Item.TextAddress = 0;
+                if (Item.Text != null && !WriteText(Instance, Menu, Item))
+                    return false;
+            }
+
+            return true;
+        }
+
+        private static ulong TakeSpareBlock(MenuState State, uint Bytes, out uint BlockBytes)
+        {
+            List<(ulong Address, uint Bytes)> Spares = State.SpareBlocks;
+            for (int i = 0; i < Spares.Count; i++)
+            {
+                if (Spares[i].Bytes >= Bytes)
+                {
+                    (ulong Address, uint Size) = Spares[i];
+                    Spares.RemoveAt(i);
+                    BlockBytes = Size;
+                    return Address;
+                }
+            }
+
+            BlockBytes = 0;
+            return 0;
+        }
+
+        // A user32 reader can still hold the old rgItems. The block stays mapped and serves the next menu, as freed
+        // desktop heap does, until it is the oldest spare past the budget.
+        private static void RetireBlock(BinaryEmulator Instance, MenuState State, WinMenu Menu)
+        {
+            if (Menu.Block == 0)
+                return;
+
+            List<(ulong Address, uint Bytes)> Spares = State.SpareBlocks;
+            if (Spares.Count >= Settings.MemoryBudget.UserMenuSpareBlocks)
+            {
+                Instance.UnmapMemoryRegion(Spares[0].Address);
+                Spares.RemoveAt(0);
+            }
+
+            Spares.Add((Menu.Block, Menu.BlockBytes));
+            State.HeapCharged -= Menu.BlockBytes;
+            Menu.Block = 0;
+            Menu.BlockBytes = 0;
+            Menu.ItemCapacity = 0;
+            Menu.StringUsed = 0;
+        }
+
+        private sealed class SystemMenuLoad : WinCallbackContinuation
+        {
+            private readonly ulong Hwnd;
+
+            internal SystemMenuLoad(ulong Hwnd)
+            {
+                this.Hwnd = Hwnd;
+            }
+
+            internal override bool Resume(BinaryEmulator Emulator, ref ulong Value)
+            {
+                Value = FinishLoadSystemMenu(Emulator, Hwnd, Value);
+                return false;
+            }
+        }
+    }
+}

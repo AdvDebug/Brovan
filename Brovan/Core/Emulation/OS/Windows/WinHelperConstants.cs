@@ -2602,6 +2602,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         public string Name;
         public string Version;
         public string MenuName;
+        public ulong ClientMenuName;
         public ulong InstanceHandle;
         public ulong WndProc;
         public uint Style;
@@ -2616,7 +2617,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         public bool Ansi;
     }
 
-    public readonly record struct WinWindowLayout(int X, int Y, uint Width, uint Height, uint Style, uint ExStyle, bool Visible, ulong ParentHwnd);
+    public readonly record struct WinWindowLayout(int X, int Y, uint Width, uint Height, uint Style, uint ExStyle, bool Visible, ulong ParentHwnd, int MenuBarHeight);
 
     public class WinWindow : IHandleObject
     {
@@ -2673,6 +2674,10 @@ namespace Brovan.Core.Emulation.OS.Windows
         public ulong OwnerHwnd;
         public ulong InstanceHandle;
         public ulong MenuHandle;
+        internal Win32k.WinMenu BarMenu;
+        internal Win32k.WinMenu SystemMenu;
+        internal int MenuBarHeight;
+        internal bool MenuBarStale = true;
         public ulong CreateParam;
         public ulong UserData;
         public ulong ClientWindowAddress;

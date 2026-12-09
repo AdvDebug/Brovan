@@ -52,6 +52,12 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                     break;
 
                 case GWL_ID:
+                    if (!Win32kHelper.IsChild(Window))
+                    {
+                        Previous = (uint)Win32kMenu.ExchangeWindowMenu(Instance, Window, NewValue);
+                        break;
+                    }
+
                     Previous = (uint)Window.MenuHandle;
                     Window.MenuHandle = NewValue;
                     break;

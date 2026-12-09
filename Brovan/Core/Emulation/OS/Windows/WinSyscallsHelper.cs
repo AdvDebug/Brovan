@@ -3333,6 +3333,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         private readonly uint UserHandleEntryCount = (uint)Settings.MemoryBudget.UserHandles;
         private readonly byte[] UserHandleTypes = new byte[Settings.MemoryBudget.UserHandles];
         private readonly ushort[] UserHandleUniqs = new ushort[Settings.MemoryBudget.UserHandles];
+        private readonly bool[] UserHandleDestroyed = new bool[Settings.MemoryBudget.UserHandles];
         private const uint UserHandleEntrySize = 0x20;
         private const ulong UserWindowObjectSize = 0x200;
         private const ulong UserClassObjectSize = 0x100;
@@ -3455,6 +3456,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         internal const int DpiMetricCaptionHeight = 13;
         internal const int DpiMetricFrameWidth = 14;
         internal const int DpiMetricFrameHeight = 15;
+        internal const int DpiMetricMenuHeight = 26;
         private const ulong UserServerInfoKeyStateGenerationOffset = 0x1B48;
         private const ulong UserServerInfoAsyncKeyStateGenerationOffset = 0x1B4C;
         private const ulong UserServerInfoPreferencesOffset = 0x1B5C;
@@ -3535,6 +3537,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         private const uint DefaultDisplayFrequency = 60;
         private uint PrimaryDisplayFrequency;
         internal const byte UserHandleTypeWindow = 1;
+        internal const byte UserHandleTypeMenu = 2;
         internal const byte UserHandleTypeCursor = 3;
         private const byte UserHandleTypeCallProc = 7;
         private const byte UserHandleTypeMonitor = 0xC;
@@ -5681,6 +5684,13 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             Result = Creation.Hwnd;
 
+            if (Creation.Step == WinWindowCreationStep.LoadMenu)
+            {
+                Win32kMenu.FinishLoadClassMenu(Emulator, Window, Answer);
+                Creation.Step = WinWindowCreationStep.NonClientCreate;
+                return Win32kHelper.SendWindowCreateMessage(Emulator, Window, Win32kHelper.WM_NCCREATE, Creation);
+            }
+
             if (Creation.Step == WinWindowCreationStep.Move)
                 return false;
 
@@ -5959,6 +5969,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             UserHandleTypes[Index] = Type;
             UserHandleUniqs[Index] = Uniq;
+            UserHandleDestroyed[Index] = false;
             return ((ulong)Uniq << 16) | Index;
         }
 
@@ -5975,6 +5986,19 @@ namespace Brovan.Core.Emulation.OS.Windows
             return WriteUserHandleEntry(HandleTable + (ulong)Index * EntrySize, Index, Object, ThreadInfo);
         }
 
+        // NT: HMMarkObjectDestroy. The entry stays until the object is freed, and user32 refuses it from now on.
+        public void MarkUserHandleDestroyed(ulong Handle)
+        {
+            ushort Index = (ushort)Handle;
+            if (Index == 0 || Index >= UserHandleEntryCount || UserHandleTypes[Index] == 0)
+                return;
+
+            UserHandleDestroyed[Index] = true;
+            if (UserHandleTableAddress != 0)
+                Emulator._emulator.WriteMemory(UserHandleTableAddress + (ulong)Index * UserHandleEntrySize + UserHandleEntryFlagsOffset,
+                    UserHandleFlagDestroy, 1);
+        }
+
         internal void ReleaseUserHandle(ulong Handle)
         {
             ushort Index = (ushort)(Handle & 0xFFFF);
@@ -5982,11 +6006,27 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return;
 
             UserHandleTypes[Index] = 0;
+            UserHandleDestroyed[Index] = false;
             if (UserHandleTableAddress != 0 && Emulator.IsRegionMapped(UserHandleTableAddress + (ulong)Index * UserHandleEntrySize, UserHandleEntrySize))
                 WriteZeroMemory(UserHandleTableAddress + (ulong)Index * UserHandleEntrySize, UserHandleEntrySize);
 
             FreeUserHandleIndexes.Enqueue(Index);
         }
+
+        // NT: user32 also takes 0x7FFF as any uniq.
+        public bool TryGetUserHandleIndex(ulong Handle, byte ExpectedType, out ushort Index)
+        {
+            Index = (ushort)Handle;
+            if (Index == 0 || Index >= UserHandleEntryCount || UserHandleTypes[Index] != ExpectedType || UserHandleDestroyed[Index])
+                return false;
+
+            ushort Uniq = (ushort)((Handle >> 16) & 0x7FFF);
+            return Uniq == UserHandleUniqs[Index] || Uniq == 0x7FFF;
+        }
+
+        internal uint UserHandleCapacity => UserHandleEntryCount;
+
+        internal ulong DesktopHeapBytes => (ulong)(ProcessWindowStation?.DefaultDesktop.HeapKilobytes ?? DefaultSharedSection[1]) * 1024;
 
         private WinWindowStation ProcessWindowStation;
         private ulong ProcessWindowStationHandle;
@@ -6794,13 +6834,13 @@ namespace Brovan.Core.Emulation.OS.Windows
             return Win32kHelper.GetHwndFromDc(Emulator, Hdc);
         }
 
-        // Surface of the top level ancestor, in its client coordinates.
         public void GetSurfaceOrigin(ulong Hwnd, out int OffsetX, out int OffsetY)
         {
             GetSurfaceOrigin(Hwnd, out OffsetX, out OffsetY, out _);
         }
 
-        // The client origin. The surface is the client area of the top level window.
+        // The client origin on the surface, which is what the host shows for the top level window: its client area and
+        // the frame the guest draws (Win32kHelper.GetContentInsets).
         public void GetSurfaceOrigin(ulong Hwnd, out int OffsetX, out int OffsetY, out ulong Root)
         {
             OffsetX = 0;
@@ -6809,8 +6849,16 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             for (int Depth = 0; Depth < MaxWindowAncestorDepth; Depth++)
             {
-                if (!WinWindows.TryGetValue(Hwnd, out WinWindow Window) || Window.ParentHwnd == 0)
+                if (!WinWindows.TryGetValue(Hwnd, out WinWindow Window))
                     return;
+
+                if (Window.ParentHwnd == 0)
+                {
+                    Win32kHelper.GetContentInsets(Emulator, Window, out int GuestLeft, out int GuestTop, out _, out _);
+                    OffsetX += GuestLeft;
+                    OffsetY += GuestTop;
+                    return;
+                }
 
                 Win32kHelper.GetFrameInsets(Emulator, Window, out int InsetLeft, out int InsetTop, out _, out _);
                 OffsetX += Window.X + InsetLeft;
@@ -6891,11 +6939,17 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             if (Window.ParentHwnd == 0)
             {
-                if (!ClipChildren)
+                Win32kHelper.GetContentInsets(Emulator, Window, out int GuestLeft, out int GuestTop, out int GuestRight, out int GuestBottom);
+                bool Plain = (GuestLeft | GuestTop | GuestRight | GuestBottom) == 0;
+                if (!ClipChildren && (Plain || Frame))
                     return null;
 
                 Win32kHelper.GetClientRect(Emulator, Window, out _, out _, out int ClientWidth, out int ClientHeight);
-                Rects.Add(new GdiClipRect { Right = ClientWidth, Bottom = ClientHeight });
+                OriginX = GuestLeft;
+                OriginY = GuestTop;
+                Rects.Add(Frame
+                    ? new GdiClipRect { Right = GuestLeft + ClientWidth + GuestRight, Bottom = GuestTop + ClientHeight + GuestBottom }
+                    : new GdiClipRect { Left = GuestLeft, Top = GuestTop, Right = GuestLeft + ClientWidth, Bottom = GuestTop + ClientHeight });
             }
             else
             {
@@ -6927,10 +6981,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                     int ParentY = CurrentY - Current.Y;
                     Win32kHelper.GetClientRect(Emulator, Parent, out _, out _, out int ParentWidth, out int ParentHeight);
                     if (Parent.ParentHwnd == 0)
-                    {
-                        ParentX = 0;
-                        ParentY = 0;
-                    }
+                        Win32kHelper.GetContentInsets(Emulator, Parent, out ParentX, out ParentY, out _, out _);
 
                     Win32kHelper.IntersectClip(Rects, new GdiClipRect { Left = ParentX, Top = ParentY, Right = ParentX + ParentWidth, Bottom = ParentY + ParentHeight });
 
@@ -7382,9 +7433,12 @@ namespace Brovan.Core.Emulation.OS.Windows
             ulong Generation = UserServerInfoAddress + UserServerInfoProcessDpiGenerationOffset;
             Emulator._emulator.WriteMemory(Generation, (ushort)(Emulator._emulator.ReadMemoryUShort(Generation) + 1), 2);
 
+            foreach (WinWindow Window in WinWindows.Values)
+                Window.MenuBarStale = true;
+
             DeleteHostFont(DefaultTextFont);
             DefaultTextFont = IntPtr.Zero;
-            DefaultTextFontResolved = false;
+            DefaultCharWidth = 0;
             Win32kHelper.PublishGuiStockFont(Emulator);
         }
 
@@ -7491,16 +7545,15 @@ namespace Brovan.Core.Emulation.OS.Windows
         }
 
         private IntPtr DefaultTextFont;
-        private bool DefaultTextFontResolved;
 
         // Must stay the message font published in SERVERINFO, or the dialog units a guest converts with will
         // not match the text Brovan draws.
         public IntPtr EnsureDefaultTextFont()
         {
-            if (DefaultTextFontResolved)
+            if (DefaultTextFont != IntPtr.Zero)
                 return DefaultTextFont;
 
-            DefaultTextFontResolved = true;
+            EnsureDesktopDisplay();
             DefaultTextFont = CreateHostFont(new FontDescription(
                 -GetMessageFontPixels(Win32kDpi.GetEffectiveDpi(Emulator)),
                 0, MessageFontWeight, false, false, false, MessageFontCharSet, 0, MessageFontFace, OutPrecision: 0,
@@ -8045,16 +8098,14 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (Window == null || Window.Hwnd == 0)
                 return false;
 
+            Win32kMenu.UpdateBar(Emulator, Window);
             WinWindowLayout Layout = new WinWindowLayout(Window.X, Window.Y, Window.Width, Window.Height, Window.Style, Window.ExStyle,
-                Window.Visible, Window.ParentHwnd);
+                Window.Visible, Window.ParentHwnd, Window.MenuBarHeight);
             if (Layout != Window.PublishedLayout)
             {
                 Window.PublishedLayout = Layout;
                 WindowLayoutGeneration++;
             }
-
-            if (!EnsureUserSharedInfo(out _, out ulong HandleTable, out uint EntrySize))
-                return false;
 
             ushort Index = (ushort)(Window.Hwnd & 0xFFFF);
             if (Index == 0 || Index >= UserHandleEntryCount)
@@ -8077,6 +8128,9 @@ namespace Brovan.Core.Emulation.OS.Windows
             return PublishUserHandle(Window.Hwnd, ClientWindow, ThreadInfo);
         }
 
+        private const int UserHandleEntryFlagsOffset = 0x19;
+        private const byte UserHandleFlagDestroy = 1;
+
         private bool WriteUserHandleEntry(ulong Entry, ushort Index, ulong Object, ulong ThreadInfo)
         {
             Span<byte> Data = stackalloc byte[(int)UserHandleEntrySize];
@@ -8084,6 +8138,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             WriteU64(Data, 0x08, ThreadInfo);
             WriteU64(Data, 0x10, UserDesktopOwnerAddress);
             Data[0x18] = UserHandleTypes[Index];
+            Data[UserHandleEntryFlagsOffset] = UserHandleDestroyed[Index] ? UserHandleFlagDestroy : (byte)0;
             WriteU16(Data, 0x1A, UserHandleUniqs[Index]);
             return Emulator._emulator.WriteMemory(Entry, Data);
         }
@@ -8357,6 +8412,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             Emulator._emulator.WriteMemory(Window.ClientWindowAddress + (ulong)UserWindowOwnerOffset, OwnerObject, 8);
             Emulator._emulator.WriteMemory(Window.ClientWindowAddress + (ulong)UserWindowBandOffset, UserWindowBandDesktop, 4);
             Emulator._emulator.WriteMemory(Window.ClientWindowAddress + (ulong)UserWindowIdOffset, (uint)Window.MenuHandle, 4);
+            Emulator._emulator.WriteMemory(Window.ClientWindowAddress + UserWindowMenuOffset, Win32kMenu.GetClientAddress(Window.BarMenu), 8);
             Emulator._emulator.WriteMemory(Window.ClientWindowAddress + (ulong)UserWindowThreadIdOffset, Window.OwnerThreadId, 4);
             Emulator._emulator.WriteMemory(Window.ClientWindowAddress + (ulong)UserWindowProcessIdOffset, PID, 4);
 
@@ -8389,6 +8445,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         }
 
         private const int UserWindowScrollInfoOffset = 0x90;
+        private const ulong UserWindowMenuOffset = 0x98;
         private const ulong UserScrollInfoSize = 40;
 
         // NT: pSBInfo is a desktop heap SBINFO. user32 answers GetScrollInfo, GetScrollPos and GetScrollRange from it.
@@ -8709,6 +8766,25 @@ namespace Brovan.Core.Emulation.OS.Windows
             return ReservedSystemClassNames.TryGetValue(Atom, out Name);
         }
 
+        private int DefaultCharWidth;
+        private int DefaultCharHeight;
+
+        // NT: GetCharDimensions of the system font, the rounded half of the average width of the Latin letters. False
+        // while the host font cannot be measured.
+        internal bool TryGetDefaultCharDimensions(out int Width, out int Height)
+        {
+            if (DefaultCharWidth == 0 && MeasureText(EnsureDefaultTextFont(), CharDimensionSample, out int SampleWidth, out int SampleHeight)
+                && SampleHeight > 0 && (SampleWidth / 26 + 1) / 2 > 0)
+            {
+                DefaultCharWidth = (SampleWidth / 26 + 1) / 2;
+                DefaultCharHeight = SampleHeight;
+            }
+
+            Width = DefaultCharWidth;
+            Height = DefaultCharHeight;
+            return Width > 0;
+        }
+
         // The character dimensions user32 converts dialog units with, so they have to describe the font
         // Brovan draws with. False while the host font cannot be measured, leaving it for a later try.
         public bool PublishDpiServerInfo()
@@ -8717,11 +8793,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (ServerInfo == 0)
                 return false;
 
-            if (!MeasureText(EnsureDefaultTextFont(), CharDimensionSample, out int SampleWidth, out int SampleHeight) || SampleWidth <= 0 || SampleHeight <= 0)
-                return false;
-
-            int CharWidth = ((SampleWidth / 26) + 1) / 2;
-            if (CharWidth <= 0)
+            if (!TryGetDefaultCharDimensions(out int CharWidth, out int SampleHeight))
                 return false;
 
             // An edit control takes its font description from here, and reads a zeroed one as no height.
@@ -9281,7 +9353,10 @@ namespace Brovan.Core.Emulation.OS.Windows
         public void WarpHostCursor(ulong Hwnd, int ClientX, int ClientY)
         {
             if (DesktopDisplay is GuiThreadManager GuiManager)
-                GuiManager.EnqueueWarpCursor(Hwnd, ClientX, ClientY);
+            {
+                Win32kHelper.GetContentInsets(Emulator, GetWindow(Hwnd), out int Left, out int Top, out _, out _);
+                GuiManager.EnqueueWarpCursor(Hwnd, ClientX + Left, ClientY + Top);
+            }
         }
 
         public void RequestHostActivation(ulong Hwnd)
@@ -9299,7 +9374,10 @@ namespace Brovan.Core.Emulation.OS.Windows
         public void SetHostCursorClip(ulong Hwnd, bool Enabled, int ClientLeft, int ClientTop, int ClientRight, int ClientBottom)
         {
             if (DesktopDisplay is GuiThreadManager GuiManager)
-                GuiManager.EnqueueSetCursorClip(Hwnd, Enabled, ClientLeft, ClientTop, ClientRight, ClientBottom);
+            {
+                Win32kHelper.GetContentInsets(Emulator, GetWindow(Hwnd), out int Left, out int Top, out _, out _);
+                GuiManager.EnqueueSetCursorClip(Hwnd, Enabled, ClientLeft + Left, ClientTop + Top, ClientRight + Left, ClientBottom + Top);
+            }
         }
 
         public void SetHostCursorVisible(bool Visible)
@@ -9394,12 +9472,13 @@ namespace Brovan.Core.Emulation.OS.Windows
 
                 if (Window != null)
                 {
-                    // The host frame carries its own decoration, so it is given the client size.
+                    // The host frame carries its own decoration, so it is given the client size and the frame the guest draws.
                     Win32kHelper.GetClientSize(Emulator, Window, out int ClientWidth, out int ClientHeight);
+                    Win32kHelper.GetContentInsets(Emulator, Window, out int GuestLeft, out int GuestTop, out int GuestRight, out int GuestBottom);
 
                     title = string.IsNullOrWhiteSpace(Window.Title) ? DesktopWindowTitle : Window.Title;
-                    width = Math.Max(ClientWidth, 1);
-                    height = Math.Max(ClientHeight, 1);
+                    width = Math.Max(ClientWidth + GuestLeft + GuestRight, 1);
+                    height = Math.Max(ClientHeight + GuestTop + GuestBottom, 1);
                     visible = IsShownOnHost(Window) && !Window.Destroyed;
                     state = Window.Minimized ? WindowState.Minimized : Window.Maximized ? WindowState.Maximized : WindowState.Normal;
                 }
@@ -9491,6 +9570,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         private void BuildTopLevelFrame(WinWindow Window, out TopLevelFrame Frame)
         {
             Win32kHelper.GetClientRect(Emulator, Window, out int ClientLeft, out int ClientTop, out int ClientWidth, out int ClientHeight);
+            Win32kHelper.GetContentInsets(Emulator, Window, out int GuestLeft, out int GuestTop, out int GuestRight, out int GuestBottom);
 
             Frame = new TopLevelFrame
             {
@@ -9501,8 +9581,12 @@ namespace Brovan.Core.Emulation.OS.Windows
                 ClientY = ClientTop,
                 ClientWidth = ClientWidth,
                 ClientHeight = ClientHeight,
+                GuestInsetLeft = GuestLeft,
+                GuestInsetTop = GuestTop,
+                GuestInsetRight = GuestRight,
+                GuestInsetBottom = GuestBottom,
                 Style = Window.Style & ~FrameStateStyles,
-                ExStyle = Window.ExStyle,
+                ExStyle = Window.ExStyle & ~Win32kHelper.WindowExStyleClientEdge,
 
                 // A host frame would still show around a window with no area.
                 Visible = IsShownOnHost(Window) && Window.Width != 0 && Window.Height != 0,
@@ -9921,6 +10005,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 ForegroundWindow = 0;
 
             Window.Destroyed = true;
+            Win32kMenu.ReleaseWindowMenus(Emulator, Window);
             Win32k.ReferencedNtObject.Hold(Emulator, ref Window.SwapChainSurface, null);
             Window.SwapChainReplaceable = false;
             Win32k.ReferencedNtObject.Hold(Emulator, ref Window.RedirectionSurface, null);

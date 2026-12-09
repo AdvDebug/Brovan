@@ -1174,16 +1174,20 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                     record.ClientY = baseline.ClientY;
                     record.ClientWidth = baseline.ClientWidth;
                     record.ClientHeight = baseline.ClientHeight;
+                    record.GuestInsetLeft = baseline.GuestInsetLeft;
+                    record.GuestInsetTop = baseline.GuestInsetTop;
+                    record.GuestInsetRight = baseline.GuestInsetRight;
+                    record.GuestInsetBottom = baseline.GuestInsetBottom;
                 }
                 else
                 {
                     if (baseline.State != frame.State)
                         host.State = frame.State;
 
-                    if (frameChanged || baseline.ClientX != frame.ClientX || baseline.ClientY != frame.ClientY
-                        || baseline.ClientWidth != frame.ClientWidth || baseline.ClientHeight != frame.ClientHeight)
+                    if (frameChanged || baseline.ContentX != frame.ContentX || baseline.ContentY != frame.ContentY
+                        || baseline.ContentWidth != frame.ContentWidth || baseline.ContentHeight != frame.ContentHeight)
                     {
-                        host.SetClientBounds(frame.ClientX, frame.ClientY, frame.ClientWidth, frame.ClientHeight);
+                        host.SetClientBounds(frame.ContentX, frame.ContentY, frame.ContentWidth, frame.ContentHeight);
                         ResizeStore(host);
                     }
                 }
@@ -1191,7 +1195,7 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                 if (baseline.Visible != frame.Visible)
                     host.SetShown(frame.Visible);
 
-                if (frame.Visible && (!baseline.Visible || baseline.ClientWidth != frame.ClientWidth || baseline.ClientHeight != frame.ClientHeight))
+                if (frame.Visible && (!baseline.Visible || baseline.ContentWidth != frame.ContentWidth || baseline.ContentHeight != frame.ContentHeight))
                     _stores.AllowRetry();
 
                 if ((frame.ExStyle & Win32kHelper.WindowExStyleLayered) == 0)

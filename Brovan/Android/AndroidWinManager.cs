@@ -416,10 +416,10 @@ namespace Brovan.Android
                 _exStyle = frame.ExStyle;
                 _title = frame.Title ?? string.Empty;
                 _state = WindowState.Normal;
-                _requestedX = frame.ClientX;
-                _requestedY = frame.ClientY;
-                _requestedWidth = frame.ClientWidth;
-                _requestedHeight = frame.ClientHeight;
+                _requestedX = frame.ContentX;
+                _requestedY = frame.ContentY;
+                _requestedWidth = frame.ContentWidth;
+                _requestedHeight = frame.ContentHeight;
             }
 
             // A phone has no window manager, so an unowned window with a caption fills the screen.

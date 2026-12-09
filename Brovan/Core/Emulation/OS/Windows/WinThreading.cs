@@ -563,6 +563,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         Create,
         Size,
         Move,
+        LoadMenu,
     }
 
     public static class WinEmulatedThread

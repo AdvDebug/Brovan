@@ -36,6 +36,18 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             if (Child && ParentHwnd == 0)
                 return Win32kHelper.FailWithError(Instance, Win32kHelper.ERROR_TLW_WITH_WSCHILD);
 
+            // Without WS_CHILD the argument is a menu for the bar.
+            WinMenu BarMenu = null;
+            if (!Child && MenuHandle != 0)
+            {
+                BarMenu = Win32kMenu.Validate(Instance, MenuHandle);
+                if (BarMenu == null)
+                {
+                    Instance.SetRawSyscallReturn(0);
+                    return NTSTATUS.STATUS_SUCCESS;
+                }
+            }
+
             // ClassVersionPtr holds the class identity, even for unversioned classes.
             WinWindowClass WindowClass = null;
             if (ClassVersionPtr != 0 && ClassVersionPtr <= 0xFFFF)
@@ -107,7 +119,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 Height = (uint)height,
                 ParentHwnd = ParentHwnd,
                 OwnerHwnd = OwnerHwnd,
-                MenuHandle = MenuHandle,
+                MenuHandle = Child ? MenuHandle : 0,
                 InstanceHandle = InstanceHandle,
                 CreateParam = CreateParam,
                 OwnerThreadId = Instance.CurrentThread?.ThreadId ?? 0,
@@ -118,9 +130,17 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             };
 
             Instance.WinHelper.RegisterWindow(window);
+            if (BarMenu != null)
+            {
+                window.MenuBarStale = true;
+                Win32kMenu.LockWindowMenu(Instance, window, BarMenu, System: false);
+            }
             Instance.SetLastWinError(0);
 
             WinWindowCreation Creation = new WinWindowCreation { Hwnd = hwnd };
+            if (!Child && BarMenu == null && Win32kMenu.BeginLoadClassMenu(Instance, WindowClass, Creation))
+                return NTSTATUS.STATUS_SUCCESS;
+
             if (Win32kHelper.SendWindowCreateMessage(Instance, window, Win32kHelper.WM_NCCREATE, Creation))
                 return NTSTATUS.STATUS_SUCCESS;
 
