@@ -1,13 +1,10 @@
 ﻿<Project>
   <PropertyGroup>
     <UnicornTag>2.1.4</UnicornTag>
+    <UnicornSourceName>unicorn</UnicornSourceName>
     <UnicornCacheDir>$([MSBuild]::NormalizeDirectory($(MSBuildProjectDirectory), '.cache', 'unicorn'))</UnicornCacheDir>
     <UnicornPatchDir>$([MSBuild]::NormalizeDirectory($(MSBuildProjectDirectory), 'native', 'unicorn'))</UnicornPatchDir>
-    <UnicornTarball>$(UnicornCacheDir)unicorn-$(UnicornTag).tar.gz</UnicornTarball>
     <UnicornTarballUrl>https://github.com/unicorn-engine/unicorn/archive/refs/tags/$(UnicornTag).tar.gz</UnicornTarballUrl>
-
-    <_UnicornCacheNorm>$([MSBuild]::NormalizePath($(UnicornCacheDir)).TrimEnd('\').TrimEnd('/'))</_UnicornCacheNorm>
-    <_UnicornTarballNorm>$([MSBuild]::NormalizePath($(UnicornTarball)))</_UnicornTarballNorm>
 
     <UnicornLibName Condition="$([MSBuild]::IsOSPlatform('Windows'))">unicorn.dll</UnicornLibName>
     <UnicornLibName Condition="$([MSBuild]::IsOSPlatform('Linux'))">libunicorn.so</UnicornLibName>
@@ -59,6 +56,18 @@
     <UnicornPatchFile Include="$(UnicornPatchDir)brovan_tcg_xmm.inc.h" />
     <UnicornPatchFile Include="$(UnicornPatchDir)brovan_setjmp_win64.asm" />
     <UnicornPatchFile Include="$(UnicornPatchDir)brovan_setjmp_win64.h" />
+  </ItemGroup>
+
+  <!-- The patch set keys the extraction: editing a patch has to produce a fresh tree, because re-running the patcher over
+       an already-patched tree would leave the previous edit behind. -->
+  <ItemGroup>
+    <NativeSource Include="$(UnicornSourceName)">
+      <Tag>$(UnicornTag)</Tag>
+      <Url>$(UnicornTarballUrl)</Url>
+      <Sha256>ea8863f095a0136388694e5a6063afd9bb7650e30243dd6251af59c5ce5601f4</Sha256>
+      <CacheDir>$(UnicornCacheDir)</CacheDir>
+    </NativeSource>
+    <NativeSourceKeyFile Include="@(UnicornPatchFile)" Source="$(UnicornSourceName)" />
   </ItemGroup>
 
   <UsingTask TaskName="ApplyUnicornPatches" TaskFactory="RoslynCodeTaskFactory" AssemblyFile="$(MSBuildToolsPath)\Microsoft.Build.Tasks.Core.dll">
@@ -228,27 +237,17 @@ Log.LogMessage(MessageImportance.High,
     </Task>
   </UsingTask>
 
-  <!-- The patch set is part of the cache key: editing a patch has to produce a
-       fresh extraction, because re-running the patcher over an already-patched
-       tree would leave the previous edit behind. -->
-  <Target Name="PrepareUnicorn">
+  <Target Name="PrepareUnicorn" DependsOnTargets="ResolveNativeSources">
     <Error Condition="'$(GuestMemHost)' == 'true' And '$(BuildGuestMem)' != 'true'"
            Text="[Brovan.Unicorn] An aarch64 Linux libunicorn needs libbrovanmem, so BuildGuestMem cannot be off on this host." />
-    <GetFileHash Files="@(UnicornPatchFile)" Algorithm="SHA256">
-      <Output TaskParameter="Items" ItemName="_UnicornPatchHashed" />
-    </GetFileHash>
-
     <PropertyGroup>
-      <_UnicornPatchHashes>@(_UnicornPatchHashed->'%(FileHash)')</_UnicornPatchHashes>
-      <_UnicornPatchKeyRaw>$([MSBuild]::StableStringHash($(_UnicornPatchHashes)))</_UnicornPatchKeyRaw>
-      <UnicornPatchKey>$(_UnicornPatchKeyRaw.Replace('-', 'n'))</UnicornPatchKey>
+      <UnicornPatchKey>@(NativeSourceResolved->WithMetadataValue('Identity', '$(UnicornSourceName)')->'%(Key)')</UnicornPatchKey>
 
       <!-- Left alone when the caller supplied one, so a cross-build (build-apk.sh)
            can keep its own output tree instead of sharing the host's CMake cache. -->
-      <UnicornSrcDir Condition="'$(UnicornSrcDir)' == ''">$(UnicornCacheDir)unicorn-$(UnicornTag)-$(UnicornPatchKey)</UnicornSrcDir>
       <UnicornBuildDir Condition="'$(UnicornBuildDir)' == ''">$(UnicornCacheDir)build-$(UnicornTag)-$(UnicornPatchKey)</UnicornBuildDir>
 
-      <_UnicornSrcNorm>$([MSBuild]::NormalizePath($(UnicornSrcDir)).TrimEnd('\').TrimEnd('/'))</_UnicornSrcNorm>
+      <_UnicornSrcNorm>@(NativeSourceResolved->WithMetadataValue('Identity', '$(UnicornSourceName)')->'%(SourceDir)')</_UnicornSrcNorm>
       <_UnicornBuildNorm>$([MSBuild]::NormalizePath($(UnicornBuildDir)).TrimEnd('\').TrimEnd('/'))</_UnicornBuildNorm>
       <_UnicornPatchNorm>$([MSBuild]::NormalizePath($(UnicornPatchDir)).TrimEnd('\').TrimEnd('/'))</_UnicornPatchNorm>
       <UnicornPatchStamp>$(_UnicornSrcNorm)/.brovan-patched</UnicornPatchStamp>
@@ -264,23 +263,13 @@ Log.LogMessage(MessageImportance.High,
     <Message Text="UNICORN_PATCH_KEY=$(UnicornPatchKey)" Importance="high" />
   </Target>
 
-  <Target Name="DownloadUnicornTarball" DependsOnTargets="PrepareUnicorn" Condition="!Exists('$(_UnicornTarballNorm)')">
-    <MakeDir Directories="$(UnicornCacheDir)" />
-    <Message Text="[Brovan.Unicorn] Downloading unicorn-engine/unicorn @ $(UnicornTag) ..." Importance="high" />
-    <DownloadFile SourceUrl="$(UnicornTarballUrl)" DestinationFolder="$(UnicornCacheDir)" DestinationFileName="unicorn-$(UnicornTag).tar.gz" />
-  </Target>
-
-  <Target Name="ExtractUnicornSource" DependsOnTargets="PrepareUnicorn;DownloadUnicornTarball" Condition="!Exists('$(_UnicornSrcNorm)/CMakeLists.txt')">
-    <Message Text="[Brovan.Unicorn] Extracting..." Importance="high" />
-    <RemoveDir Directories="$(_UnicornSrcNorm)" />
-    <MakeDir Directories="$(_UnicornSrcNorm)" />
-    <Exec Command="tar -xzf &quot;$(_UnicornTarballNorm)&quot; --strip-components=1 -C &quot;$(_UnicornSrcNorm)&quot;" CustomErrorRegularExpression="error" />
-  </Target>
-
-  <Target Name="PatchUnicornSource" DependsOnTargets="PrepareUnicorn;ExtractUnicornSource" Condition="!Exists('$(UnicornPatchStamp)')">
-    <Message Text="[Brovan.Unicorn] Applying Brovan patches..." Importance="high" />
-    <ApplyUnicornPatches SourceDir="$(_UnicornSrcNorm)" PatchDir="$(_UnicornPatchNorm)" />
+  <!-- Patches under the tree's lock, so another build sees either an unpatched tree it waits for or the stamp. -->
+  <Target Name="PatchUnicornSource" DependsOnTargets="PrepareUnicorn;FetchNativeSources" Condition="!Exists('$(UnicornPatchStamp)')">
+    <LockNativeSource LockFile="$(_UnicornSrcNorm).lock" />
+    <Message Text="[Brovan.Unicorn] Applying Brovan patches..." Importance="high" Condition="!Exists('$(UnicornPatchStamp)')" />
+    <ApplyUnicornPatches SourceDir="$(_UnicornSrcNorm)" PatchDir="$(_UnicornPatchNorm)" Condition="!Exists('$(UnicornPatchStamp)')" />
     <WriteLinesToFile File="$(UnicornPatchStamp)" Lines="$(UnicornPatchKey)" Overwrite="true" WriteOnlyWhenDifferent="true" />
+    <UnlockNativeSource LockFile="$(_UnicornSrcNorm).lock" />
   </Target>
 
   <Target Name="BuildUnicorn" DependsOnTargets="PrepareUnicorn;PatchUnicornSource;BuildGuestMem" Inputs="$(UnicornPatchStamp)" Outputs="$(UnicornArtifact)">
@@ -288,25 +277,31 @@ Log.LogMessage(MessageImportance.High,
     <PropertyGroup>
       <_UnicornGuestMemArgs Condition="'$(BuildGuestMem)' == 'true'">-DBROVAN_GUESTMEM_LIB=&quot;$(GuestMemArtifact)&quot; -DCMAKE_SHARED_LINKER_FLAGS=-Wl,-z,now -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON '-DCMAKE_INSTALL_RPATH=$ORIGIN'</_UnicornGuestMemArgs>
     </PropertyGroup>
+    <LockNativeSource LockFile="$(_UnicornSrcNorm).lock" />
     <Message Text="[Brovan.Unicorn] Configuring CMake (archs: x86, aarch64)..." Importance="high" />
     <MakeDir Directories="$(UnicornBuildDir)" />
     <Exec Command="cmake -S &quot;$(_UnicornSrcNorm)&quot; -B &quot;$(_UnicornBuildNorm)&quot; -DCMAKE_BUILD_TYPE=Release -DUNICORN_ARCH=&quot;x86;aarch64&quot; -DBUILD_SHARED_LIBS=ON -DUNICORN_LEGACY_STATIC_ARCHIVE=OFF -DUNICORN_FUZZ=OFF -DUNICORN_LOGGING=OFF -DUNICORN_BUILD_TESTS=OFF -DCMAKE_INTERPROCEDURAL_OPTIMIZATION=ON $(_UnicornGuestMemArgs)" CustomErrorRegularExpression="error" />
     <Message Text="[Brovan.Unicorn] Building..." Importance="high" />
     <Exec Command="cmake --build &quot;$(_UnicornBuildNorm)&quot; --config Release --parallel" CustomErrorRegularExpression="error" />
     <Message Text="[Brovan.Unicorn] Built $(UnicornLibName) -> $(UnicornArtifact)" Importance="high" />
+    <UnlockNativeSource LockFile="$(_UnicornSrcNorm).lock" />
   </Target>
 
   <Target Name="EnsureUnicornArtifact" DependsOnTargets="PrepareUnicorn;BuildUnicorn" />
 
   <Target Name="CopyUnicornToBuildOutput" AfterTargets="Build" DependsOnTargets="PrepareUnicorn;EnsureUnicornArtifact"
           Condition="'$(SkipUnicornNative)' != 'true'">
+    <LockNativeSource LockFile="$(_UnicornSrcNorm).lock" />
     <Copy SourceFiles="$(UnicornArtifact)" DestinationFolder="$(TargetDir)" SkipUnchangedFiles="true" />
+    <UnlockNativeSource LockFile="$(_UnicornSrcNorm).lock" />
     <Message Text="[Brovan.Unicorn] Copied $(UnicornLibName) -> $(TargetDir)" Importance="high" />
   </Target>
 
   <Target Name="CopyUnicornToPublishOutput" AfterTargets="Publish" DependsOnTargets="PrepareUnicorn;EnsureUnicornArtifact"
           Condition="'$(SkipUnicornNative)' != 'true'">
+    <LockNativeSource LockFile="$(_UnicornSrcNorm).lock" />
     <Copy SourceFiles="$(UnicornArtifact)" DestinationFolder="$(PublishDir)" SkipUnchangedFiles="true" />
+    <UnlockNativeSource LockFile="$(_UnicornSrcNorm).lock" />
     <Message Text="[Brovan.Unicorn] Copied $(UnicornLibName) -> $(PublishDir)" Importance="high" />
   </Target>
 

@@ -1,0 +1,148 @@
+<Project>
+  <!-- A target runs once per build, so each client registers a NativeSource item and one pass serves them all. -->
+
+  <!-- One build at a time prepares a source tree. The lock is a file opened without sharing, held until
+       UnlockNativeSource or the end of the build, and taking it again in the same build does nothing. -->
+  <UsingTask TaskName="LockNativeSource" TaskFactory="RoslynCodeTaskFactory" AssemblyFile="$(MSBuildToolsPath)\Microsoft.Build.Tasks.Core.dll">
+    <ParameterGroup>
+      <LockFile ParameterType="System.String" Required="true" />
+    </ParameterGroup>
+    <Task>
+      <Code Type="Fragment" Language="cs"><![CDATA[
+string key = "Brovan.NativeSource.Lock:" + System.IO.Path.GetFullPath(LockFile);
+if (BuildEngine4.GetRegisteredTaskObject(key, RegisteredTaskObjectLifetime.Build) == null)
+{
+    DateTime deadline = DateTime.UtcNow.AddMinutes(30);
+    bool reported = false;
+    FileStream held = null;
+    while (held == null && !Log.HasLoggedErrors)
+    {
+        try
+        {
+            held = new FileStream(LockFile, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+        }
+        catch (IOException)
+        {
+            if (DateTime.UtcNow > deadline)
+            {
+                Log.LogError("[Brovan.NativeSource] Another build held " + LockFile + " for 30 minutes.");
+            }
+            else
+            {
+                if (!reported)
+                {
+                    Log.LogMessage(MessageImportance.High, "[Brovan.NativeSource] Waiting for another build that prepares the same source tree...");
+                    reported = true;
+                }
+                System.Threading.Thread.Sleep(500);
+            }
+        }
+    }
+    if (held != null)
+        BuildEngine4.RegisterTaskObject(key, held, RegisteredTaskObjectLifetime.Build, false);
+}
+]]></Code>
+    </Task>
+  </UsingTask>
+
+  <UsingTask TaskName="UnlockNativeSource" TaskFactory="RoslynCodeTaskFactory" AssemblyFile="$(MSBuildToolsPath)\Microsoft.Build.Tasks.Core.dll">
+    <ParameterGroup>
+      <LockFile ParameterType="System.String" Required="true" />
+    </ParameterGroup>
+    <Task>
+      <Code Type="Fragment" Language="cs"><![CDATA[
+string key = "Brovan.NativeSource.Lock:" + System.IO.Path.GetFullPath(LockFile);
+(BuildEngine4.UnregisterTaskObject(key, RegisteredTaskObjectLifetime.Build) as IDisposable)?.Dispose();
+]]></Code>
+    </Task>
+  </UsingTask>
+
+  <Target Name="ResolveNativeSources" Outputs="%(NativeSource.Identity)">
+    <PropertyGroup>
+      <_NativeSourceName>%(NativeSource.Identity)</_NativeSourceName>
+      <_NativeSourceTag>%(NativeSource.Tag)</_NativeSourceTag>
+      <_NativeSourceCache>%(NativeSource.CacheDir)</_NativeSourceCache>
+    </PropertyGroup>
+    <ItemGroup>
+      <_NativeSourceKeyFile Remove="@(_NativeSourceKeyFile)" />
+      <_NativeSourceKeyFile Include="@(NativeSourceKeyFile->WithMetadataValue('Source', '$(_NativeSourceName)'))" />
+      <_NativeSourceHashed Remove="@(_NativeSourceHashed)" />
+    </ItemGroup>
+    <GetFileHash Files="@(_NativeSourceKeyFile)" Algorithm="SHA256">
+      <Output TaskParameter="Items" ItemName="_NativeSourceHashed" />
+    </GetFileHash>
+    <PropertyGroup>
+      <_NativeSourceHashes>@(_NativeSourceHashed->'%(FileHash)')</_NativeSourceHashes>
+      <_NativeSourceKeyRaw>$([MSBuild]::StableStringHash($(_NativeSourceHashes)))</_NativeSourceKeyRaw>
+      <_NativeSourceKey>$(_NativeSourceKeyRaw.Replace('-', 'n'))</_NativeSourceKey>
+    </PropertyGroup>
+    <ItemGroup>
+      <NativeSourceResolved Include="$(_NativeSourceName)">
+        <Key>$(_NativeSourceKey)</Key>
+        <SourceDir>$([MSBuild]::NormalizePath($(_NativeSourceCache)$(_NativeSourceName)-$(_NativeSourceTag)-$(_NativeSourceKey)).TrimEnd('\').TrimEnd('/'))</SourceDir>
+        <Tarball>$([MSBuild]::NormalizePath($(_NativeSourceCache)$(_NativeSourceName)-$(_NativeSourceTag).tar.gz))</Tarball>
+        <CacheDir>$(_NativeSourceCache)</CacheDir>
+        <Tag>$(_NativeSourceTag)</Tag>
+        <Url>%(NativeSource.Url)</Url>
+        <Sha256>%(NativeSource.Sha256)</Sha256>
+      </NativeSourceResolved>
+    </ItemGroup>
+  </Target>
+
+  <!-- A tree counts as extracted only once its stamp is written, and a tarball only once its download completed and
+       its SHA-256 matches the client's pin. A client step that changes the tree takes the lock again and checks its
+       own stamp under it. -->
+  <Target Name="FetchNativeSources" DependsOnTargets="ResolveNativeSources" Outputs="%(NativeSourceResolved.Identity)">
+    <Error Text="[Brovan.NativeSource] %(NativeSourceResolved.Identity) has no Sha256 for its tarball." Condition="'%(NativeSourceResolved.Sha256)' == ''" />
+    <PropertyGroup>
+      <_NativeSourceName>%(NativeSourceResolved.Identity)</_NativeSourceName>
+      <_NativeSourceDir>%(NativeSourceResolved.SourceDir)</_NativeSourceDir>
+      <_NativeSourceTarball>%(NativeSourceResolved.Tarball)</_NativeSourceTarball>
+      <_NativeSourceCache>%(NativeSourceResolved.CacheDir)</_NativeSourceCache>
+      <_NativeSourceTag>%(NativeSourceResolved.Tag)</_NativeSourceTag>
+      <_NativeSourceUrl>%(NativeSourceResolved.Url)</_NativeSourceUrl>
+      <_NativeSourceSha256>%(NativeSourceResolved.Sha256)</_NativeSourceSha256>
+      <_NativeSourceStamp>$(_NativeSourceDir)/.brovan-extracted</_NativeSourceStamp>
+      <_NativeSourceLock>$(_NativeSourceDir).lock</_NativeSourceLock>
+      <_NativeSourceCachedHash />
+      <_NativeSourceFetchedHash />
+      <_NativeSourceTar>tar</_NativeSourceTar>
+      <_NativeSourceTar Condition="$([MSBuild]::IsOSPlatform('Windows'))">$(SystemRoot)\System32\tar.exe</_NativeSourceTar>
+    </PropertyGroup>
+    <MakeDir Directories="$(_NativeSourceCache)" Condition="!Exists('$(_NativeSourceStamp)')" />
+    <LockNativeSource LockFile="$(_NativeSourceLock)" Condition="!Exists('$(_NativeSourceStamp)')" />
+    <PropertyGroup>
+      <_NativeSourceMissing>false</_NativeSourceMissing>
+      <_NativeSourceMissing Condition="!Exists('$(_NativeSourceStamp)')">true</_NativeSourceMissing>
+    </PropertyGroup>
+
+    <GetFileHash Files="$(_NativeSourceTarball)" Algorithm="SHA256" Condition="'$(_NativeSourceMissing)' == 'true' And Exists('$(_NativeSourceTarball)')">
+      <Output TaskParameter="Hash" PropertyName="_NativeSourceCachedHash" />
+    </GetFileHash>
+    <Message Text="[Brovan.NativeSource] The cached $(_NativeSourceName) @ $(_NativeSourceTag) tarball does not match its SHA-256, so it is fetched again." Importance="high"
+             Condition="'$(_NativeSourceCachedHash)' != '' And '$(_NativeSourceCachedHash)' != '$(_NativeSourceSha256)'" />
+    <Delete Files="$(_NativeSourceTarball)" Condition="'$(_NativeSourceCachedHash)' != '' And '$(_NativeSourceCachedHash)' != '$(_NativeSourceSha256)'" />
+    <PropertyGroup>
+      <_NativeSourceDownload>false</_NativeSourceDownload>
+      <_NativeSourceDownload Condition="'$(_NativeSourceMissing)' == 'true' And !Exists('$(_NativeSourceTarball)')">true</_NativeSourceDownload>
+    </PropertyGroup>
+    <Message Text="[Brovan.NativeSource] Downloading $(_NativeSourceName) @ $(_NativeSourceTag) ..." Importance="high"
+             Condition="'$(_NativeSourceDownload)' == 'true'" />
+    <DownloadFile SourceUrl="$(_NativeSourceUrl)" DestinationFolder="$(_NativeSourceCache)" DestinationFileName="$(_NativeSourceName)-$(_NativeSourceTag).tar.gz.part"
+                  SkipUnchangedFiles="false" Condition="'$(_NativeSourceDownload)' == 'true'" />
+    <GetFileHash Files="$(_NativeSourceTarball).part" Algorithm="SHA256" Condition="'$(_NativeSourceDownload)' == 'true'">
+      <Output TaskParameter="Hash" PropertyName="_NativeSourceFetchedHash" />
+    </GetFileHash>
+    <Delete Files="$(_NativeSourceTarball).part" Condition="'$(_NativeSourceDownload)' == 'true' And '$(_NativeSourceFetchedHash)' != '$(_NativeSourceSha256)'" />
+    <Error Text="[Brovan.NativeSource] The downloaded $(_NativeSourceName) @ $(_NativeSourceTag) tarball has SHA-256 $(_NativeSourceFetchedHash), not $(_NativeSourceSha256)."
+           Condition="'$(_NativeSourceDownload)' == 'true' And '$(_NativeSourceFetchedHash)' != '$(_NativeSourceSha256)'" />
+    <Move SourceFiles="$(_NativeSourceTarball).part" DestinationFiles="$(_NativeSourceTarball)" Condition="'$(_NativeSourceDownload)' == 'true'" />
+    <Message Text="[Brovan.NativeSource] Extracting $(_NativeSourceName)..." Importance="high" Condition="'$(_NativeSourceMissing)' == 'true'" />
+    <RemoveDir Directories="$(_NativeSourceDir)" Condition="'$(_NativeSourceMissing)' == 'true'" />
+    <MakeDir Directories="$(_NativeSourceDir)" Condition="'$(_NativeSourceMissing)' == 'true'" />
+    <Exec Command="&quot;$(_NativeSourceTar)&quot; -xzf &quot;$(_NativeSourceTarball)&quot; --strip-components=1 -C &quot;$(_NativeSourceDir)&quot;" CustomErrorRegularExpression="error"
+          Condition="'$(_NativeSourceMissing)' == 'true'" />
+    <WriteLinesToFile File="$(_NativeSourceStamp)" Lines="$(_NativeSourceTag)" Overwrite="true" Condition="'$(_NativeSourceMissing)' == 'true'" />
+    <UnlockNativeSource LockFile="$(_NativeSourceLock)" Condition="'$(_NativeSourceMissing)' == 'true'" />
+  </Target>
+</Project>
