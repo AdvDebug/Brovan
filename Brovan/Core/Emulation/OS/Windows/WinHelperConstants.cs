@@ -2679,7 +2679,6 @@ namespace Brovan.Core.Emulation.OS.Windows
         public ulong ClientClassAddress;
         public ulong ClientTextAddress;
         public uint ClientTextBytes;
-        public ulong UserHandleEntryAddress;
         public bool PendingWindowPosChanged;
         public uint PendingWindowPosFlags;
 

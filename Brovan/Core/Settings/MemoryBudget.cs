@@ -116,6 +116,9 @@ namespace Brovan.Core.Settings
 
         public static int DxgkHandles { get; private set; }
 
+        // USER handle table entries of one process. NT's default quota (USERProcessHandleQuota) is 10000.
+        public static int UserHandles { get; private set; }
+
         public static int DxgkQueuedPackets { get; private set; }
 
         // Presents of one swapchain that the GUI thread has not drawn yet.
@@ -267,6 +270,7 @@ namespace Brovan.Core.Settings
             ScmServiceRecords = (int)Pick(Off: 1024, Minimal: 1024, Medium: 512, High: 512, Aggressive: 256);
             ScmServiceReferences = (int)Pick(Off: 4096, Minimal: 4096, Medium: 2048, High: 2048, Aggressive: 1024);
             DxgkHandles = (int)Pick(Off: 65536, Minimal: 49152, Medium: 32768, High: 16384, Aggressive: 8192);
+            UserHandles = (int)Pick(Off: 10000, Minimal: 10000, Medium: 8192, High: 4096, Aggressive: 2048);
             DxgkQueuedPackets = (int)Pick(Off: 16384, Minimal: 12288, Medium: 8192, High: 4096, Aggressive: 2048);
             DxgkPendingPresents = (int)Pick(Off: 64, Minimal: 64, Medium: 48, High: 32, Aggressive: 16);
             DxgkSubRectBytes = Megabytes(Pick(Off: 16, Minimal: 12, Medium: 8, High: 4, Aggressive: 2));

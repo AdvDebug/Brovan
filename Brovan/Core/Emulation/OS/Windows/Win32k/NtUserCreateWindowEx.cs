@@ -59,7 +59,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 return Win32kHelper.FailWithError(Instance, Win32kHelper.ERROR_CANNOT_FIND_WND_CLASS);
 
             string title = Win32kHelper.ReadLargeString(Instance, WindowNamePtr) ?? string.Empty;
-            ulong hwnd = Instance.WinHelper.AllocateUserHandle();
+            ulong hwnd = Instance.WinHelper.ReserveUserHandle(WinSysHelper.UserHandleTypeWindow);
 
             uint ExStyle = (uint)exStyleArg;
 

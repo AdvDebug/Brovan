@@ -7246,7 +7246,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         {
             Win32kState State = GetState(Instance);
             if (State.StockCursor == 0)
-                State.StockCursor = Instance.WinHelper.AllocateUserHandle();
+                State.StockCursor = Instance.WinHelper.ReserveUserHandle(WinSysHelper.UserHandleTypeCursor);
 
             return State.StockCursor;
         }

@@ -1558,7 +1558,6 @@ namespace Brovan.Core.Emulation.OS.Windows
                 ClientClassAddress = 0,
                 ClientTextAddress = 0,
                 ClientTextBytes = 0,
-                UserHandleEntryAddress = 0,
                 WndProc = 0,
                 Dirty = false,
             };

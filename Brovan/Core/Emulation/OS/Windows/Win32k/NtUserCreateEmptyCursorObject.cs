@@ -6,7 +6,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
     {
         public NTSTATUS Handle(BinaryEmulator Instance)
         {
-            ulong Handle = Instance.WinHelper.AllocateUserHandle();
+            ulong Handle = Instance.WinHelper.ReserveUserHandle(WinSysHelper.UserHandleTypeCursor);
 
             // The object exists before SetCursorIconDataEx fills it in, so DestroyCursor has to find it.
             if (Handle != 0)
