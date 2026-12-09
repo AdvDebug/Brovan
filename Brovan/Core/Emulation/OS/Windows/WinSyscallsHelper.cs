@@ -6126,18 +6126,14 @@ namespace Brovan.Core.Emulation.OS.Windows
                     BinaryPrimitives.WriteUInt64LittleEndian(Zeroed.Slice(DcAttrSelectedBrushOffset), Win32kHelper.GetStockObject(Emulator, Win32kHelper.WhiteBrushIndex));
                     BinaryPrimitives.WriteUInt64LittleEndian(Zeroed.Slice(DcAttrSelectedPenOffset), Win32kHelper.GetStockObject(Emulator, Win32kHelper.BlackPenIndex));
                     BinaryPrimitives.WriteUInt64LittleEndian(Zeroed.Slice(DcAttrSelectedFontOffset), Win32kHelper.GetDefaultDcFont(Emulator));
-                    BinaryPrimitives.WriteUInt32LittleEndian(Zeroed.Slice(DcAttrDcBrushRealizedColorOffset), DefaultDcBrushColor);
-                    BinaryPrimitives.WriteUInt32LittleEndian(Zeroed.Slice(DcAttrDcBrushColorOffset), DefaultDcBrushColor);
-                    Emulator._emulator.WriteMemory(DcAttr, Zeroed);
 
-                    Emulator._emulator.WriteMemory(DcAttr + DcAttrMapModeOffset, MapModeText, 4);
-                    Emulator._emulator.WriteMemory(DcAttr + DcAttrGraphicsModeOffset, GraphicsModeCompatible, 4);
+                    ReadOnlySpan<uint> Defaults = DefaultDcAttributes;
+                    for (int i = 0; i < Defaults.Length; i += 2)
+                        BinaryPrimitives.WriteUInt32LittleEndian(Zeroed.Slice((int)Defaults[i]), Defaults[i + 1]);
 
                     // Mark matrices stale so gdi32 calls NtGdiTransformPoints.
-                    Emulator._emulator.WriteMemory(DcAttr + DcAttrXformFlagsOffset, XformFlagsWorldIdentity | XformFlagsWorldChanged, 4);
-                    Emulator._emulator.WriteMemory(DcAttr + 0x140, 1, 4);
-                    Emulator._emulator.WriteMemory(DcAttr + 0x14C, 1, 4);
-                    Emulator._emulator.WriteMemory(DcAttr + 0x150, 1, 4);
+                    BinaryPrimitives.WriteUInt32LittleEndian(Zeroed.Slice(DcAttrXformFlagsOffset), XformFlagsWorldIdentity | XformFlagsWorldChanged);
+                    Emulator._emulator.WriteMemory(DcAttr, Zeroed);
 
                     ulong Encrypted = EncryptGdiPointer(DcAttr);
                     Emulator._emulator.WriteMemory(Entry + 0x10, Encrypted, 8);
@@ -6217,6 +6213,41 @@ namespace Brovan.Core.Emulation.OS.Windows
         private const int DcAttrDcPenColorOffset = 0xCC;
         private const int DcAttrSelectedFontOffset = 0x128;
         private const uint DefaultDcBrushColor = 0x00FFFFFF;
+        private const uint DefaultBackgroundColor = 0x00FFFFFF;
+        private const int DcAttrModeBytesOffset = 0xD4;
+        private const uint DefaultModeBytes = 0x0101020D;
+        private const uint OpaqueBackgroundMode = 2;
+        private const int DcAttrFillModeOffset = 0xE4;
+        private const uint FillModeAlternate = 1;
+        private const int DcAttrStretchModeOffset = 0xE8;
+        private const uint StretchModeBlackOnWhite = 1;
+        private const int DcAttrWindowExtXOffset = 0x13C;
+        private const int DcAttrWindowExtYOffset = 0x140;
+        private const int DcAttrViewportExtXOffset = 0x14C;
+        private const int DcAttrViewportExtYOffset = 0x150;
+
+        // NT: InitializeDefaultDCAttributes below 0x160, the part DC::RestoreAttributes copies to the user block. Offset, value.
+        private static ReadOnlySpan<uint> DefaultDcAttributes =>
+        [
+            DcAttrMapModeOffset, MapModeText,
+            0x88, 1,
+            DcAttrBackgroundRealizedOffset, DefaultBackgroundColor,
+            DcAttrBackgroundColorOffset, DefaultBackgroundColor,
+            DcAttrDcBrushRealizedColorOffset, DefaultDcBrushColor,
+            DcAttrDcBrushColorOffset, DefaultDcBrushColor,
+            DcAttrGraphicsModeOffset, GraphicsModeCompatible,
+            DcAttrModeBytesOffset, DefaultModeBytes,
+            DcAttrBackgroundModeOffset, OpaqueBackgroundMode,
+            DcAttrFillModeOffset, FillModeAlternate,
+            DcAttrStretchModeOffset, StretchModeBlackOnWhite,
+            0x100, 0xFFFFFFFF,
+            0x104, 0xFFFFFFFF,
+            DcAttrWindowExtXOffset, 1,
+            DcAttrWindowExtYOffset, 1,
+            DcAttrViewportExtXOffset, 1,
+            DcAttrViewportExtYOffset, 1,
+        ];
+
         private const int DcAttrWindowOrgXOffset = 0x134;
         private const int DcAttrWindowOrgYOffset = 0x138;
         private const int DcAttrViewportOrgXOffset = 0x144;
