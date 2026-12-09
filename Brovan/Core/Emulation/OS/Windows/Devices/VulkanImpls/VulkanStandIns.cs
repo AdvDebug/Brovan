@@ -187,6 +187,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         internal static readonly int IdPropertiesSize = BrovVulkLayout.StructSize["VkPhysicalDeviceIDProperties"];
         internal static readonly int IdDeviceUuid = BrovVulkLayout.MemberOffset["VkPhysicalDeviceIDProperties.deviceUUID"];
+        private static readonly int IdDriverUuid = BrovVulkLayout.MemberOffset["VkPhysicalDeviceIDProperties.driverUUID"];
         internal static readonly int IdDeviceLuid = BrovVulkLayout.MemberOffset["VkPhysicalDeviceIDProperties.deviceLUID"];
         private static readonly int IdDeviceNodeMask = BrovVulkLayout.MemberOffset["VkPhysicalDeviceIDProperties.deviceNodeMask"];
         internal static readonly int IdDeviceLuidValid = BrovVulkLayout.MemberOffset["VkPhysicalDeviceIDProperties.deviceLUIDValid"];
@@ -229,6 +230,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             gaps.MaxInlineUniformBlockSize = *(uint*)(inlineBlocks + BrovVulkLayout.MemberOffset["VkPhysicalDeviceInlineUniformBlockProperties.maxInlineUniformBlockSize"]);
             gaps.MaxTransformFeedbackBuffers = *(uint*)(feedback + BrovVulkLayout.MemberOffset["VkPhysicalDeviceTransformFeedbackPropertiesEXT.maxTransformFeedbackBuffers"]);
             gaps.DeviceUuid = new ReadOnlySpan<byte>(id + IdDeviceUuid, UuidSize).ToArray();
+            gaps.DriverUuid = new ReadOnlySpan<byte>(id + IdDriverUuid, UuidSize).ToArray();
         }
         private static readonly int ImageFormatPropertiesSize = BrovVulkLayout.StructSize["VkImageFormatProperties"];
         private static readonly int ImageFormatMaxWidth = BrovVulkLayout.MemberOffset["VkImageFormatProperties.maxExtent"] + BrovVulkLayout.MemberOffset["VkExtent3D.width"];
@@ -304,6 +306,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             public uint ApiVersion;
             public int DeviceType;
             public byte[]? DeviceUuid;
+            public byte[]? DriverUuid;
             public string[] Missing = Array.Empty<string>();
             public Dictionary<string, uint> HostExtensions = new Dictionary<string, uint>(StringComparer.Ordinal);
             public SpirvRelocation Relocation = new SpirvRelocation(-1, -1, -1);
@@ -442,6 +445,8 @@ namespace Brovan.Core.Emulation.OS.Windows
             DeviceGaps gaps = Gaps(physicalDevice);
             if (name == LoadStoreOpNoneKhr || name == LoadStoreOpNoneExt)
                 return true;
+            if (name == ExternalMemoryWin32.GuestExtension)
+                return ExternalMemoryWin32.Advertises(gaps.HostExtensions);
 
             foreach ((int bit, string candidate, _) in Extensions)
             {
@@ -1046,6 +1051,9 @@ namespace Brovan.Core.Emulation.OS.Windows
                     : LoadStoreOpNoneKhrName;
             }
 
+            if (text == ExternalMemoryWin32.GuestExtension)
+                return ExternalMemoryWin32.HostExtensionName(name);
+
             foreach ((int bit, string candidate, _) in Extensions)
             {
                 if (string.Equals(candidate, text, StringComparison.Ordinal))
@@ -1139,6 +1147,8 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (info == IntPtr.Zero)
                 return 0;
 
+            ExternalMemoryWin32.ImageFormatInfo(info);
+
             int format = *(int*)(info + VkOffsets.ImageFormatInfoFormat);
             if (Maintenance5.IsNewFormat(format))
                 return (Gaps(physicalDevice).ImplementedBits & Maintenance5Bit) != 0 ? ErrorFormatNotSupported : 0;
@@ -1147,6 +1157,24 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return 0;
 
             return TextureCompressionBC.ImageFormatProperties2(st, gaps, info);
+        }
+
+        internal static void ImageFormatProperties2Out(IntPtr properties)
+        {
+            if (properties != IntPtr.Zero)
+                ExternalMemoryWin32.ImageFormatProperties(properties);
+        }
+
+        internal static void ExternalBufferInfo(IntPtr info)
+        {
+            if (info != IntPtr.Zero)
+                ExternalMemoryWin32.BufferInfo(info);
+        }
+
+        internal static void ExternalBufferProperties(IntPtr properties)
+        {
+            if (properties != IntPtr.Zero)
+                ExternalMemoryWin32.BufferProperties(properties);
         }
 
         internal static void QueueFamilyProperties(IntPtr physicalDevice, uint count, IntPtr properties, int stride, int flagsOffset)
@@ -1459,7 +1487,12 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         internal static int CreateImage(GenState st, IntPtr device, IntPtr createInfo)
         {
-            if (createInfo == IntPtr.Zero || (st.DeviceStandIns(device) & TextureCompressionBcBit) == 0)
+            if (createInfo == IntPtr.Zero)
+                return 0;
+
+            if (st.HasWin32Memory(device))
+                ExternalMemoryWin32.CreateImage(createInfo);
+            if ((st.DeviceStandIns(device) & TextureCompressionBcBit) == 0)
                 return 0;
 
             return TextureCompressionBC.CreateImage(st, device, createInfo);
@@ -1486,6 +1519,8 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (createInfo == IntPtr.Zero)
                 return;
 
+            if (st.HasWin32Memory(device))
+                ExternalMemoryWin32.CreateBuffer(createInfo);
             int bits = st.DeviceStandIns(device);
             if ((bits & Maintenance5Bit) != 0)
                 Maintenance5.FoldBufferUsage(createInfo);

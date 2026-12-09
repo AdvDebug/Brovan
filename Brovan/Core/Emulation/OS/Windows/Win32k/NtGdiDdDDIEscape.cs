@@ -9,6 +9,10 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         private const int OffsetPrivate = 16;
 
         private const uint EscapeDriverPrivate = 0;
+        private const uint EscapeUpdateResourceWine = 0x80000000;
+
+        // sizeof(d3dkmt_d3d12_desc)
+        private const uint MaxWineRuntimeData = 0x108;
 
         private const uint CodeRegisterDevicePage = 0;
         private const uint CodePreferredNode = 1;
@@ -41,11 +45,19 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 return NTSTATUS.STATUS_INVALID_PARAMETER;
 
             DxgkProcess Process = Instance.WinHelper.DxgkProcess;
-            if (!Process.TryGet(BinaryPrimitives.ReadUInt32LittleEndian(Arguments), out DxgkAdapter Adapter))
-                return NTSTATUS.STATUS_INVALID_PARAMETER;
-
+            uint AdapterHandle = BinaryPrimitives.ReadUInt32LittleEndian(Arguments);
             uint DeviceHandle = BinaryPrimitives.ReadUInt32LittleEndian(Arguments.Slice(OffsetDevice));
             uint ContextHandle = BinaryPrimitives.ReadUInt32LittleEndian(Arguments.Slice(OffsetContext));
+            ulong PrivatePtr = WinSysHelper.ReadPointerField(Arguments.Slice(OffsetPrivate), 0, (uint)PointerSize);
+            uint PrivateSize = BinaryPrimitives.ReadUInt32LittleEndian(Arguments.Slice(OffsetPrivateSize));
+
+            // NT requires an adapter. This escape accepts adapter zero to store runtime data.
+            if (AdapterHandle == 0 && BinaryPrimitives.ReadUInt32LittleEndian(Arguments.Slice(OffsetType)) == EscapeUpdateResourceWine)
+                return UpdateSharedRuntimeData(Instance, Process, ContextHandle, PrivatePtr, PrivateSize);
+
+            if (!Process.TryGet(AdapterHandle, out DxgkAdapter Adapter))
+                return NTSTATUS.STATUS_INVALID_PARAMETER;
+
             DxgkDevice Device = null;
             DxgkContext Context = null;
             if ((DeviceHandle != 0 && (!Process.TryGet(DeviceHandle, out Device) || Device.Adapter != Adapter))
@@ -54,9 +66,6 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
             if (Adapter.Kind != DxgkAdapterKind.BasicRender || BinaryPrimitives.ReadUInt32LittleEndian(Arguments.Slice(OffsetType)) != EscapeDriverPrivate)
                 return Instance.WinUnimplemented;
-
-            ulong PrivatePtr = WinSysHelper.ReadPointerField(Arguments.Slice(OffsetPrivate), 0, (uint)PointerSize);
-            uint PrivateSize = BinaryPrimitives.ReadUInt32LittleEndian(Arguments.Slice(OffsetPrivateSize));
 
             Span<byte> Private = stackalloc byte[RegisterDevicePageSize];
             if (PrivateSize < sizeof(uint) || !Instance.ReadMemory(PrivatePtr, Private.Slice(0, sizeof(uint))))
@@ -93,6 +102,20 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 return NTSTATUS.STATUS_INVALID_PARAMETER;
 
             return Status;
+        }
+
+        // The d3dkmt_object_update context carries a local resource handle for the GPU share.
+        private static NTSTATUS UpdateSharedRuntimeData(BinaryEmulator Instance, DxgkProcess Process, uint ResourceHandle, ulong DataPtr, uint DataSize)
+        {
+            if (!Process.TryGet(ResourceHandle, out DxgkResource Resource) || Resource.SharedFrom is not { IsGpuShare: true } Shared
+                || DataSize == 0 || DataSize > MaxWineRuntimeData)
+                return NTSTATUS.STATUS_INVALID_PARAMETER;
+
+            byte[] Data = new byte[DataSize];
+            if (!Instance.ReadMemory(DataPtr, Data))
+                return NTSTATUS.STATUS_ACCESS_VIOLATION;
+
+            return Shared.TryReplaceRuntimeData(Process, Data) ? NTSTATUS.STATUS_SUCCESS : NTSTATUS.STATUS_NO_MEMORY;
         }
 
         private static NTSTATUS RegisterDevicePage(BinaryEmulator Instance, DxgkDevice Device, Span<byte> Private)

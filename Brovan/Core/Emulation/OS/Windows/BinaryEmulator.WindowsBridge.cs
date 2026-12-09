@@ -59,14 +59,31 @@ namespace Brovan.Core.Emulation
 
         IntPtr IGuestMemory.HostXcbConnection() => WinHelper.HostXcbConnection();
 
-        // DXGI_SHARED_RESOURCE_READ | DXGI_SHARED_RESOURCE_WRITE, as NT maps them for a section.
-        private const AccessMask SharedGpuMemoryAccess = AccessMask.StandardRightsRequired | AccessMask.SectionQuery | AccessMask.SectionMapWrite | AccessMask.SectionMapRead;
+        bool IGuestMemory.TryShareGpuMemory(SafeHandle Host, object Source, out uint GlobalHandle, out object Hold)
+        {
+            GlobalHandle = 0;
+            Hold = null;
+            if (!DxgkSharedResource.TryCreateGpuShare(this, WinHelper.DxgkProcess, Host, Source, out DxgkSharedResource Resource))
+                return false;
 
-        ulong IGuestMemory.AddSharedGpuMemoryHandle(SafeHandle Host) =>
-            WinHelper.OpenObjectHandle(new WinSharedGpuMemory(Host), SharedGpuMemoryAccess).Handle;
+            GlobalHandle = Resource.GlobalName.GlobalHandle;
+            Hold = Resource;
+            return true;
+        }
 
-        SafeHandle? IGuestMemory.FindSharedGpuMemoryHandle(ulong GuestHandle) =>
-            WinHelper.HandleManager.GetObjectByHandle<WinSharedGpuMemory>(GuestHandle)?.Host;
+        ulong IGuestMemory.OpenGpuShareHandle(object Hold, uint Access) =>
+            ((DxgkSharedResource)Hold).OpenHandle(this, DxgkSharedResource.MapAccess(Access));
+
+        object? IGuestMemory.ReferenceGpuShare(ulong GuestValue, bool NtHandle, out SafeHandle? Host, out object? Source, out uint GlobalHandle)
+        {
+            DxgkSharedResource Resource = DxgkSharedResource.ReferenceGpuShare(this, GuestValue, NtHandle);
+            Host = Resource?.Storage[0].HostShare;
+            Source = Resource?.HostSource;
+            GlobalHandle = Resource?.GlobalName?.GlobalHandle ?? 0;
+            return Resource;
+        }
+
+        void IGuestMemory.ReleaseGpuShare(object Hold) => ((DxgkSharedResource)Hold).Unreference(this);
 
         internal ulong TEB => WindowsGuest?.GetCurrentTeb(this) ?? 0;
 

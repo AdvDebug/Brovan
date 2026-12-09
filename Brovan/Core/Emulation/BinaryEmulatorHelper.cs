@@ -225,10 +225,17 @@ namespace Brovan.Core.Emulation
 
         IntPtr HostXcbConnection();
 
-        // Takes ownership of Host. The last guest handle closes it.
-        ulong AddSharedGpuMemoryHandle(SafeHandle Host);
+        // Takes ownership of Host. Source describes the exported memory and stays with the share for its importers.
+        // Hold is one reference to the D3DKMT share until ReleaseGpuShare.
+        bool TryShareGpuMemory(SafeHandle Host, object Source, out uint GlobalHandle, out object Hold);
 
-        SafeHandle? FindSharedGpuMemoryHandle(ulong GuestHandle);
+        // A new NT handle to the share, with a DXGI shared resource access mask.
+        ulong OpenGpuShareHandle(object Hold, uint Access);
+
+        // One more reference to the live GPU share that a D3DKMT global handle or an NT handle names, or null.
+        object? ReferenceGpuShare(ulong GuestValue, bool NtHandle, out SafeHandle? Host, out object? Source, out uint GlobalHandle);
+
+        void ReleaseGpuShare(object Hold);
     }
 
     [Flags]

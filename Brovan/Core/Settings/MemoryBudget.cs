@@ -133,6 +133,9 @@ namespace Brovan.Core.Settings
         // Fence references held by D3DKMT waits and queued signals, and the fence count of one call.
         public static int DxgkFenceReferences { get; private set; }
 
+        // GPU memory shares of one process, each holding one host handle or fd.
+        public static int HostGpuShares { get; private set; }
+
         // DirectComposition channels of one process, the batch page of one channel, and all batch pages of one process.
         public static int CompositionChannels { get; private set; }
 
@@ -279,6 +282,7 @@ namespace Brovan.Core.Settings
             DxgkPendingPresents = (int)Pick(Off: 64, Minimal: 64, Medium: 48, High: 32, Aggressive: 16);
             DxgkSubRectBytes = Megabytes(Pick(Off: 16, Minimal: 12, Medium: 8, High: 4, Aggressive: 2));
             DxgkFenceReferences = (int)Pick(Off: 8192, Minimal: 6144, Medium: 4096, High: 3072, Aggressive: 2048);
+            HostGpuShares = (int)Pick(Off: 4096, Minimal: 3072, Medium: 2048, High: 1024, Aggressive: 512);
             CompositionChannels = (int)Pick(Off: 1024, Minimal: 768, Medium: 512, High: 256, Aggressive: 128);
             CompositionBatchBytes = (uint)Kilobytes(Pick(Off: 1024, Minimal: 1024, Medium: 512, High: 256, Aggressive: 128));
             CompositionBatchTotalBytes = Megabytes(Pick(Off: 64, Minimal: 48, Medium: 32, High: 16, Aggressive: 8));

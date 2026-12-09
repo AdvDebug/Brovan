@@ -9,14 +9,17 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         private const int OffsetResource = 4;
         private const int OffsetList = 8;
 
-        public NTSTATUS Handle(BinaryEmulator Instance)
+        public NTSTATUS Handle(BinaryEmulator Instance) => Destroy(Instance);
+
+        // D3DKMT_DESTROYALLOCATION2 adds trailing flags to the common layout.
+        internal static NTSTATUS Destroy(BinaryEmulator Instance)
         {
             ulong ArgumentsPtr = Instance.WinHelper.GetArg(0);
             int PointerSize = Instance.WinHelper.PointerSize;
             int OffsetCount = OffsetList + PointerSize;
 
             Span<byte> Arguments = stackalloc byte[24];
-            Arguments = Arguments.Slice(0, OffsetCount + 8);
+            Arguments = Arguments.Slice(0, OffsetCount + 4);
             if (ArgumentsPtr == 0 || !Instance.ReadMemory(ArgumentsPtr, Arguments))
                 return NTSTATUS.STATUS_INVALID_PARAMETER;
 

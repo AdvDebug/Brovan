@@ -240,7 +240,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return "Event";
             if (HandleObject is WinSemaphore)
                 return "Semaphore";
-            if (HandleObject is WinSection || HandleObject is WinSharedGpuMemory)
+            if (HandleObject is WinSection)
                 return "Section";
             if (HandleObject is ReferencedNtObject Referenced)
                 return Referenced.TypeName;

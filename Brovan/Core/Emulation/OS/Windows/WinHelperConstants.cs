@@ -1245,7 +1245,6 @@ namespace Brovan.Core.Emulation.OS.Windows
         SemaphoreHandle = 15,
         JobHandle = 16,
         DirectoryHandle = 17,
-        SharedGpuMemoryHandle = 18,
         ReserveHandle = 19,
         DxgkSharedResourceHandle = 20,
         DxgkSharedSyncObjectHandle = 21,
@@ -3180,23 +3179,6 @@ namespace Brovan.Core.Emulation.OS.Windows
         public string ObjectId => $"ETW_{ProviderGuid:N}_{RegistrationIndex}";
 
         public HandleType ObjectType => HandleType.EtwRegistrationHandle;
-    }
-
-    // Device memory that the host Vulkan driver exported as an NT handle.
-    public sealed class WinSharedGpuMemory : IHandleObject
-    {
-        public readonly SafeHandle Host;
-        private readonly string Id;
-
-        public WinSharedGpuMemory(SafeHandle Host)
-        {
-            this.Host = Host;
-            Id = $"SharedGpuMemory_{Host.DangerousGetHandle():X}";
-        }
-
-        public string ObjectId => Id;
-
-        public HandleType ObjectType => HandleType.SharedGpuMemoryHandle;
     }
 
     public class WinTimer : WaitableHandleObject

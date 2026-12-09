@@ -24,9 +24,12 @@ namespace Brovan.Core.Emulation.OS.Windows
         private const int StPhysicalDeviceProperties2 = 1000059001;
         private const uint HandleTypeHostAllocation = 0x80;
 
-        private const string ExternalMemoryWin32Name = "VK_KHR_external_memory_win32";
-        private const uint HandleTypeOpaqueWin32 = (uint)BrovVulkConstants.VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT;
-        private const uint HandleTypeOpaqueWin32Kmt = (uint)BrovVulkConstants.VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_KMT_BIT;
+        private const string ExternalMemoryWin32Name = ExternalMemoryWin32.GuestExtension;
+        private const uint HandleTypeOpaqueWin32 = ExternalMemoryWin32.OpaqueWin32;
+        private const uint HandleTypeOpaqueWin32Kmt = ExternalMemoryWin32.OpaqueWin32Kmt;
+
+        // DXGI_SHARED_RESOURCE_READ | DXGI_SHARED_RESOURCE_WRITE
+        private const uint SharedResourceReadWrite = 0x80000001;
 
         private static readonly int ExportHandleTypes = BrovVulkLayout.MemberOffset["VkExportMemoryAllocateInfo.handleTypes"];
         private static readonly int ImportHandleType = BrovVulkLayout.MemberOffset["VkImportMemoryWin32HandleInfoKHR.handleType"];
@@ -92,8 +95,8 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             RestrictToAdvertised(st, ci, "VkDeviceCreateInfo", AdvertisedDeviceExtensions, pd);
 
-            int standIns = VulkanStandIns.StripDeviceFeatures(st, pd, ci);
             bool win32Memory = EnablesExtension(ci, ExternalMemoryWin32Name);
+            int standIns = VulkanStandIns.StripDeviceFeatures(st, pd, ci);
 
             bool importCapable = DeviceSupportsHostImport(pd, st);
             if (importCapable)
@@ -128,7 +131,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             st.SetDevicePhysical(device, pd);
             st.SetDeviceStandIns(device, standIns);
             if (win32Memory)
-                st.EnableWin32Memory(device);
+                st.EnableWin32Memory(device, ExternalMemoryWin32.LoadDevice(device));
 
             if (importCapable)
             {
@@ -227,7 +230,8 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (!st.HasHostIds(1))
                 return BrovVulkConstants.VK_ERROR_OUT_OF_HOST_MEMORY;
 
-            int translated = TranslateExternalMemory(st, inst, device, ai, out bool external, out uint exportTypes, out SafeHandle? shared);
+            int translated = TranslateExternalMemory(st, inst, device, ai, requested, memoryTypeIndex, out bool external, out uint exportTypes,
+                out SafeHandle? shared, out SafeFileHandle? importedFd, out object? shareHold, out uint shareHandle);
             if (translated < 0)
                 return translated;
 
@@ -308,15 +312,28 @@ namespace Brovan.Core.Emulation.OS.Windows
                         shared!.DangerousRelease();
                 }
 
+                // A driver that imports a fd owns it.
+                if (rr >= 0)
+                    importedFd?.SetHandleAsInvalid();
+                importedFd?.Dispose();
+
                 if (rr >= 0 && memory == IntPtr.Zero)
                     rr = VkErrorInitializationFailed;
             }
             if (rr < 0)
+            {
+                if (shareHold != null)
+                    inst.ReleaseGpuShare(shareHold);
                 return rr;
+            }
 
             uint id = st.Register(memory, "VkDeviceMemory", deviceId);
             st.SetMemorySize(id, requested);
-            st.SetExportTypes(id, exportTypes);
+            if (exportTypes != 0)
+                st.SetExport(id, ExportedMemory.Of(st, device, exportTypes, requested, memoryTypeIndex));
+            // NT: memory opened from a share keeps the share alive.
+            if (shareHold != null)
+                st.KeepGpuShare(id, inst, shareHold, shareHandle);
             if (imported != 0)
             {
                 st.MarkImported(id, inst, pin);
@@ -326,18 +343,24 @@ namespace Brovan.Core.Emulation.OS.Windows
             return rr;
         }
 
-        private static int TranslateExternalMemory(GenState st, IGuestMemory inst, IntPtr device, IntPtr allocateInfo, out bool external, out uint exportTypes, out SafeHandle? shared)
+        private static int TranslateExternalMemory(GenState st, IGuestMemory inst, IntPtr device, IntPtr allocateInfo, ulong size, uint memoryTypeIndex,
+            out bool external, out uint exportTypes, out SafeHandle? shared, out SafeFileHandle? importedFd, out object? shareHold, out uint shareHandle)
         {
             external = false;
             exportTypes = 0;
             shared = null;
-            bool importSeen = false;
+            importedFd = null;
+            shareHold = null;
+            shareHandle = 0;
+            IntPtr import = IntPtr.Zero;
             for (IntPtr node = *(IntPtr*)(allocateInfo + VkOffsets.NodePNext); node != IntPtr.Zero; node = *(IntPtr*)(node + VkOffsets.NodePNext))
             {
                 int sType = *(int*)node;
                 if (sType == BrovVulkConstants.VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO)
                 {
-                    exportTypes |= *(uint*)(node + ExportHandleTypes);
+                    uint types = *(uint*)(node + ExportHandleTypes);
+                    exportTypes |= types;
+                    *(uint*)(node + ExportHandleTypes) = ExternalMemoryWin32.ToHost(types);
                     external = true;
                     continue;
                 }
@@ -345,29 +368,33 @@ namespace Brovan.Core.Emulation.OS.Windows
                 if (sType != BrovVulkConstants.VK_STRUCTURE_TYPE_IMPORT_MEMORY_WIN32_HANDLE_INFO_KHR)
                     continue;
 
-                uint type = *(uint*)(node + ImportHandleType);
-                ulong guestHandle = *(ulong*)(node + ImportHandle);
-                IntPtr host;
-                if (importSeen || !st.HasWin32Memory(device) || *(IntPtr*)(node + ImportName) != IntPtr.Zero)
+                if (import != IntPtr.Zero || !st.HasWin32Memory(device) || *(IntPtr*)(node + ImportName) != IntPtr.Zero)
                     return BrovVulkConstants.VK_ERROR_INVALID_EXTERNAL_HANDLE;
-                importSeen = true;
-
-                if (type == HandleTypeOpaqueWin32)
-                {
-                    shared = inst.FindSharedGpuMemoryHandle(guestHandle);
-                    if (shared == null)
-                        return BrovVulkConstants.VK_ERROR_INVALID_EXTERNAL_HANDLE;
-                    host = shared.DangerousGetHandle();
-                }
-                else if (type != HandleTypeOpaqueWin32Kmt || guestHandle > uint.MaxValue || !st.TryGetKmtHostShare((uint)guestHandle, out host))
-                {
-                    return BrovVulkConstants.VK_ERROR_INVALID_EXTERNAL_HANDLE;
-                }
-
-                *(IntPtr*)(node + ImportHandle) = host;
-                external = true;
+                import = node;
             }
 
+            if (import == IntPtr.Zero)
+                return BrovVulkConstants.VK_SUCCESS;
+
+            uint type = *(uint*)(import + ImportHandleType);
+            if (type != HandleTypeOpaqueWin32 && type != HandleTypeOpaqueWin32Kmt)
+                return BrovVulkConstants.VK_ERROR_INVALID_EXTERNAL_HANDLE;
+
+            object? hold = inst.ReferenceGpuShare(*(ulong*)(import + ImportHandle), type == HandleTypeOpaqueWin32, out shared, out object? source,
+                out shareHandle);
+            if (hold == null)
+                return BrovVulkConstants.VK_ERROR_INVALID_EXTERNAL_HANDLE;
+
+            if (source is not ExportedMemory made || !made.Accepts(st, device, size, memoryTypeIndex)
+                || !ExternalMemoryWin32.TryWriteHostImport(import, shared!, out importedFd))
+            {
+                inst.ReleaseGpuShare(hold);
+                shared = null;
+                return BrovVulkConstants.VK_ERROR_INVALID_EXTERNAL_HANDLE;
+            }
+
+            shareHold = hold;
+            external = true;
             return BrovVulkConstants.VK_SUCCESS;
         }
 
@@ -378,30 +405,29 @@ namespace Brovan.Core.Emulation.OS.Windows
             uint id = st.IdOf(memory, "VkDeviceMemory");
 
             // The Windows driver answers success and a null handle for memory not exported with the type.
-            if (id == 0 || !st.HasWin32Memory(device) || (type != HandleTypeOpaqueWin32 && type != HandleTypeOpaqueWin32Kmt) || (st.ExportTypes(id) & type) == 0)
+            ExportedMemory? export = id != 0 ? st.Export(id) : null;
+            if (export == null || !st.HasWin32Memory(device) || (type != HandleTypeOpaqueWin32 && type != HandleTypeOpaqueWin32Kmt) || (export.HandleTypes & type) == 0)
                 return BrovVulkConstants.VK_SUCCESS;
 
-            if (type == HandleTypeOpaqueWin32Kmt && st.TryGetKmtToken(id, out uint token))
+            // One D3DKMT share names the memory for both types: its global handle is the KMT handle, and each NT export
+            // opens a new handle to it.
+            if (!st.TryGetGpuShare(id, out object? hold, out uint globalHandle))
             {
-                *(IntPtr*)handle = (IntPtr)token;
-                return BrovVulkConstants.VK_SUCCESS;
-            }
+                int rr = ExternalMemoryWin32.ExportHost(st.MemoryFdExport(device), device, memory, out SafeFileHandle? host);
+                if (rr < 0)
+                    return rr;
 
-            IntPtr host = IntPtr.Zero;
-            int rr = (int)BrovVulkApi.vkGetMemoryWin32HandleKHR(device, info, (IntPtr)(&host));
-            if (rr < 0 || host == IntPtr.Zero)
-                return rr;
-
-            if (type == HandleTypeOpaqueWin32Kmt)
-            {
-                if (!st.TryAddKmtShare(id, host, out token))
+                if (!inst.TryShareGpuMemory(host!, export, out globalHandle, out hold))
                     return BrovVulkConstants.VK_ERROR_TOO_MANY_OBJECTS;
-                *(IntPtr*)handle = (IntPtr)token;
-                return rr;
+                st.KeepGpuShare(id, inst, hold, globalHandle);
             }
 
-            *(IntPtr*)handle = (IntPtr)(long)inst.AddSharedGpuMemoryHandle(new SafeFileHandle(host, ownsHandle: true));
-            return rr;
+            ulong guest = type == HandleTypeOpaqueWin32Kmt ? globalHandle : inst.OpenGpuShareHandle(hold!, SharedResourceReadWrite);
+            if (guest == 0)
+                return BrovVulkConstants.VK_ERROR_TOO_MANY_OBJECTS;
+
+            *(IntPtr*)handle = (IntPtr)(long)guest;
+            return BrovVulkConstants.VK_SUCCESS;
         }
 
         // The spec rejects the opaque handle types here, and the guest has no D3D resources of its own.

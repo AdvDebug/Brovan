@@ -33,6 +33,19 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             References = 1;
         }
 
+        // NT ObOpenObjectByPointer gives a referenced object an independent handle lifetime.
+        internal ulong OpenHandle(BinaryEmulator Instance, AccessMask Access)
+        {
+            if (Released)
+                return 0;
+
+            Name ??= $"{TypeName}_{Instance.WinHelper.GenerateAnonymousObjectId()}";
+            HandlesClosed = false;
+            return Instance.WinHelper.OpenObjectHandle(this, Access).Handle;
+        }
+
+        internal bool IsReleased => Released;
+
         internal void Reference() => References++;
 
         internal static void Hold<T>(BinaryEmulator Instance, ref T Slot, T Value) where T : ReferencedNtObject

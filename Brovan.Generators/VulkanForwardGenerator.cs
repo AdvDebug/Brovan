@@ -2918,7 +2918,12 @@ namespace Brovan.Generators
                     return true;
                 case "vkGetPhysicalDeviceImageFormatProperties2":
                     b.Append("                int early = VulkanStandIns.ImageFormatProperties2(st, p0, p1);\n");
+                    post.Insert(0, "                if (rr >= 0) VulkanStandIns.ImageFormatProperties2Out(p2);");
                     return true;
+                case "vkGetPhysicalDeviceExternalBufferProperties":
+                    b.Append("                VulkanStandIns.ExternalBufferInfo(p1);\n");
+                    post.Insert(0, "                VulkanStandIns.ExternalBufferProperties(p2);");
+                    return false;
                 case "vkGetPhysicalDeviceQueueFamilyProperties":
                     post.Insert(0, "                VulkanStandIns.QueueFamilyProperties(p0, p1c, p1a, BrovVulkLayout.StructSize[\"VkQueueFamilyProperties\"], BrovVulkLayout.MemberOffset[\"VkQueueFamilyProperties.queueFlags\"]);");
                     return false;

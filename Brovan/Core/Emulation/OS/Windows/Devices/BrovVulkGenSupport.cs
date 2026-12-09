@@ -514,6 +514,16 @@ namespace Brovan.Core.Emulation.OS.Windows
         }
 
         private readonly Dictionary<IntPtr, SurfaceHold> _surfaceHolds = new();
+
+        // The D3DKMT share that names device memory for the guest.
+        private sealed class GpuShare
+        {
+            public IGuestMemory Owner = null!;
+            public object Hold = null!;
+            public uint GlobalHandle;
+        }
+
+        private readonly Dictionary<uint, GpuShare> _gpuShares = new();
         private readonly Dictionary<IntPtr, SurfaceHold> _swapchainHolds = new();
         private readonly Dictionary<uint, ulong> _memorySizes = new Dictionary<uint, ulong>();
         private readonly Dictionary<IntPtr, DeviceImport> _deviceImports = new Dictionary<IntPtr, DeviceImport>();
@@ -756,12 +766,9 @@ namespace Brovan.Core.Emulation.OS.Windows
         {
             "VkPipelineLayout", "VkDescriptorSetLayout", "VkShaderModule", "VkPipelineCache",
         };
-        private readonly HashSet<IntPtr> _win32MemoryDevices = new HashSet<IntPtr>();
-        private readonly Dictionary<uint, uint> _exportTypes = new Dictionary<uint, uint>();
-        private readonly Dictionary<uint, uint> _kmtTokenOfMemory = new Dictionary<uint, uint>();
-        private readonly Dictionary<uint, IntPtr> _kmtHostShares = new Dictionary<uint, IntPtr>();
-        private readonly Stack<uint> _freeKmtSlots = new Stack<uint>();
-        private uint _nextKmtSlot;
+        // Devices with VK_KHR_external_memory_win32 enabled, and the host's vkGetMemoryFdKHR on a fd host.
+        private readonly Dictionary<IntPtr, IntPtr> _win32MemoryDevices = new Dictionary<IntPtr, IntPtr>();
+        private readonly Dictionary<uint, ExportedMemory> _exports = new Dictionary<uint, ExportedMemory>();
         private uint _next = 1;
         private readonly HashSet<uint> _lostDevices = new HashSet<uint>();
         private readonly Dictionary<uint, IntPtr> _ownerKeys = new Dictionary<uint, IntPtr>();
@@ -773,11 +780,6 @@ namespace Brovan.Core.Emulation.OS.Windows
         private IntPtr _callDevice;
 
         private static readonly int MaxChainDepth = Array.FindAll(BrovVulkStructMeta.PNext, Allowed => Allowed).Length;
-
-        // NT D3DKMT global share handles have this form.
-        private const uint KmtTokenBase = 0x40000002;
-        private const int KmtTokenShift = 6;
-        private const uint MaxKmtSlots = 1u << 24;
 
         public readonly BrovVulkWsi Wsi = new BrovVulkWsi();
         public readonly VulkanStandInState StandIns = new VulkanStandInState();
@@ -1110,13 +1112,10 @@ namespace Brovan.Core.Emulation.OS.Windows
                 if (_importedMem.Remove(next, out IntPtr pin) && !Retire.TryDeferUnpin(next, _importMemory!, pin, owner, ownerType))
                     _importMemory!.UnpinBacking(pin);
                 _memorySizes.Remove(next);
-                if (_exportTypes.Count != 0)
-                    _exportTypes.Remove(next);
-                if (_kmtTokenOfMemory.Count != 0 && _kmtTokenOfMemory.Remove(next, out uint token))
-                {
-                    _kmtHostShares.Remove(token);
-                    _freeKmtSlots.Push((token - KmtTokenBase) >> KmtTokenShift);
-                }
+                if (_exports.Count != 0)
+                    _exports.Remove(next);
+                if (_gpuShares.Count != 0 && _gpuShares.Remove(next, out GpuShare? share))
+                    share.Owner.ReleaseGpuShare(share.Hold);
 
                 if (_children.Remove(next, out HashSet<uint>? children))
                 {
@@ -3886,39 +3885,26 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         public bool IsImportedMemory(uint id) => _importedMem.ContainsKey(id);
 
-        public void EnableWin32Memory(IntPtr device) => _win32MemoryDevices.Add(device);
+        public void EnableWin32Memory(IntPtr device, IntPtr getMemoryFd) => _win32MemoryDevices[device] = getMemoryFd;
 
-        public bool HasWin32Memory(IntPtr device) => _win32MemoryDevices.Contains(device);
+        public bool HasWin32Memory(IntPtr device) => _win32MemoryDevices.ContainsKey(device);
 
-        public void SetExportTypes(uint id, uint handleTypes)
+        public IntPtr MemoryFdExport(IntPtr device) => _win32MemoryDevices.TryGetValue(device, out IntPtr getMemoryFd) ? getMemoryFd : IntPtr.Zero;
+
+        public void SetExport(uint id, ExportedMemory export) => _exports[id] = export;
+
+        public ExportedMemory? Export(uint id) => _exports.TryGetValue(id, out ExportedMemory? export) ? export : null;
+
+        public bool TryGetGpuShare(uint id, out object? hold, out uint globalHandle)
         {
-            if (handleTypes != 0)
-                _exportTypes[id] = handleTypes;
+            bool found = _gpuShares.TryGetValue(id, out GpuShare? share);
+            hold = share?.Hold;
+            globalHandle = share?.GlobalHandle ?? 0;
+            return found;
         }
 
-        public uint ExportTypes(uint id) => _exportTypes.TryGetValue(id, out uint types) ? types : 0;
-
-        public bool TryGetKmtToken(uint id, out uint token) => _kmtTokenOfMemory.TryGetValue(id, out token);
-
-        // Host share handles can name objects in other processes.
-        public bool TryAddKmtShare(uint id, IntPtr hostShare, out uint token)
-        {
-            token = 0;
-            uint slot;
-            if (_freeKmtSlots.Count != 0)
-                slot = _freeKmtSlots.Pop();
-            else if (_nextKmtSlot < MaxKmtSlots)
-                slot = _nextKmtSlot++;
-            else
-                return false;
-
-            token = KmtTokenBase + (slot << KmtTokenShift);
-            _kmtTokenOfMemory[id] = token;
-            _kmtHostShares[token] = hostShare;
-            return true;
-        }
-
-        public bool TryGetKmtHostShare(uint token, out IntPtr hostShare) => _kmtHostShares.TryGetValue(token, out hostShare);
+        public void KeepGpuShare(uint id, IGuestMemory owner, object hold, uint globalHandle) =>
+            _gpuShares[id] = new GpuShare { Owner = owner, Hold = hold, GlobalHandle = globalHandle };
 
         public void SetDeviceImport(IntPtr device, DeviceImport import) => _deviceImports[device] = import;
 
@@ -4275,6 +4261,8 @@ namespace Brovan.Core.Emulation.OS.Windows
                 ReleaseSurfaceHold(hold);
             _surfaceHolds.Clear();
             _swapchainHolds.Clear();
+            // DxgkProcess.ReleaseAll releases the shares under KernelLock, which this path does not hold.
+            _gpuShares.Clear();
             return true;
         }
 

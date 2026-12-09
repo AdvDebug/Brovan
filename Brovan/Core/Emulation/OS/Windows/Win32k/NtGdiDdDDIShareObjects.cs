@@ -51,6 +51,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
                 DxgkStorage.AddReferences(Storage);
                 Shared = new DxgkSharedResource { Storage = Storage };
+                DesiredAccess = DxgkSharedResource.MapAccess((uint)DesiredAccess);
             }
             else if (Process.TryGet(First, out DxgkFence Fence) && Count == 1 && Fence.NtSecuritySharing)
             {

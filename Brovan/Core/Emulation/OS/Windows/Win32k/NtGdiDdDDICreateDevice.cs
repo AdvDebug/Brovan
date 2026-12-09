@@ -25,8 +25,8 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             if ((BinaryPrimitives.ReadUInt32LittleEndian(Arguments.Slice(OffsetFlags)) & FlagLegacyMode) != 0)
                 return Instance.WinUnimplemented;
 
-            // NT: a display-only adapter makes its devices on its paired render adapter, Basic Render.
-            DxgkDevice Device = new() { Adapter = Win32kDxgk.BasicRender };
+            // NT pairs a display-only adapter with Basic Render for device creation.
+            DxgkDevice Device = new() { Adapter = Win32kDxgk.BasicRender, OpenedThrough = Adapter };
             if (!Process.TryAdd(Device, out uint Handle))
                 return NTSTATUS.STATUS_NO_MEMORY;
 

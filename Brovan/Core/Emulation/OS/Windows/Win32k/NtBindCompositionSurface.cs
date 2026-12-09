@@ -118,6 +118,9 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 if (Status != NTSTATUS.STATUS_SUCCESS)
                     return Status;
 
+                if (Shared.IsGpuShare)
+                    return NTSTATUS.STATUS_INVALID_PARAMETER;
+
                 Realizations[Index] = Shared.Storage;
             }
 

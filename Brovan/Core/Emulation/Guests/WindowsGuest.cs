@@ -328,6 +328,7 @@ namespace Brovan.Core.Emulation.Guests
             OS.Windows.Win32k.Win32kDxgk.EndDisplayProbe();
             WinHelper.EndNetworkProbe();
             WinHelper.Composition.Compositor.End();
+            CloseGpuShares(Instance);
 
             // A job still running may read the registry and the RPCSS table, so they stay until the process ends.
             if (!EndHostJobs(Instance))
@@ -362,9 +363,16 @@ namespace Brovan.Core.Emulation.Guests
 
             RpcssSessionTable.End();
             EndHostJobs(Instance);
+            CloseGpuShares(Instance);
             SharedObjectHome.HandOver(Instance);
             GuestSession.RetireMailbox();
             Direct3DRuntimeChoice.OnGuestEnded();
+        }
+
+        private void CloseGpuShares(BinaryEmulator Instance)
+        {
+            using (Instance.KernelLock.EnterScope())
+                WinHelper.DxgkProcess.CloseHostGpuShares();
         }
 
         // Admission ends, every answer still owed is abandoned and every served context runs down while its cleanup

@@ -23,7 +23,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             DxgkProcess Process = Instance.WinHelper.DxgkProcess;
             if (!Process.TryGet(BinaryPrimitives.ReadUInt32LittleEndian(Arguments), out DxgkDevice Device)
                 || !Process.TryGet(BinaryPrimitives.ReadUInt32LittleEndian(Arguments.Slice(OffsetAllocation)), Device, out DxgkAllocation Allocation)
-                || Allocation.LockCount == uint.MaxValue)
+                || Allocation.LockCount == uint.MaxValue || !Allocation.Storage.HasHostMemory)
                 return NTSTATUS.STATUS_INVALID_PARAMETER;
 
             if (BinaryPrimitives.ReadUInt32LittleEndian(Arguments.Slice(OffsetNumPages)) != 0)

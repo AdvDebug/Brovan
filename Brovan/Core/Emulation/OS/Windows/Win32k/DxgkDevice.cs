@@ -6,6 +6,9 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
     {
         internal DxgkAdapter Adapter;
 
+        // NT keeps the display adapter a paired device was created through.
+        internal DxgkAdapter OpenedThrough;
+
         internal readonly List<DxgkContext> Contexts = new();
         internal readonly List<DxgkPagingQueue> PagingQueues = new();
         internal readonly HashSet<DxgkResource> Resources = new();

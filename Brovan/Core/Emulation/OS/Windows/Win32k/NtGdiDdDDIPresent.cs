@@ -147,7 +147,8 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             if (Window == null)
                 Status = NTSTATUS.STATUS_GRAPHICS_PRESENT_INVALID_WINDOW;
             else if (!Process.TryGet(BinaryPrimitives.ReadUInt32LittleEndian(Arguments.Slice(OffsetHandles)), Device, out Source)
-                     || !Process.TryGet(BinaryPrimitives.ReadUInt32LittleEndian(Arguments.Slice(OffsetHandles + 4)), Device, out Destination))
+                     || !Process.TryGet(BinaryPrimitives.ReadUInt32LittleEndian(Arguments.Slice(OffsetHandles + 4)), Device, out Destination)
+                     || !Source.Storage.HasHostMemory || !Destination.Storage.HasHostMemory)
                 Status = NTSTATUS.STATUS_INVALID_PARAMETER;
 
             if (Status != NTSTATUS.STATUS_SUCCESS)

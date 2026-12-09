@@ -39,12 +39,19 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         private const uint IndexMask = 0xFFFFFF;
         private const int InstanceShift = 30;
 
+        // SpareShift starts the unused index bits below InstanceShift.
+        private const int MaxIndices = 1 << 16;
+        internal const int SpareShift = IndexShift + 16;
+        internal const int SpareBits = InstanceShift - SpareShift;
+
         // NT reuses the oldest freed index once more than this many are free, and cycles instances 1, 2, 3 (HMGRTABLE).
         private const int MinFreeEntries = 128;
 
         internal const ulong StoragePageSize = 0x1000;
 
         internal const int PreferredAdapterSize = 16;
+
+        private static int Capacity => Math.Min(MemoryBudget.DxgkHandles, MaxIndices);
 
         private readonly List<object> Values = new();
         private readonly List<byte> Instances = new();
@@ -57,6 +64,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
         internal ulong AllocatedBytes;
         private int FenceReferences;
+        private readonly HashSet<DxgkStorage> HostGpuShares = new();
         private ulong SubRectBytes;
         internal uint PreferredNodeCounter;
         internal readonly byte[] DefaultHighPerformanceAdapter = new byte[PreferredAdapterSize];
@@ -73,12 +81,12 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         internal bool TryAdd(object Value, out uint Handle)
         {
             int Index;
-            if (FreeIndices.Count > MinFreeEntries || (FreeIndices.Count != 0 && Values.Count >= MemoryBudget.DxgkHandles))
+            if (FreeIndices.Count > MinFreeEntries || (FreeIndices.Count != 0 && Values.Count >= Capacity))
             {
                 Index = FreeIndices.Dequeue();
                 Values[Index] = Value;
             }
-            else if (Values.Count < MemoryBudget.DxgkHandles)
+            else if (Values.Count < Capacity)
             {
                 Index = Values.Count;
                 Values.Add(Value);
@@ -240,6 +248,17 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         }
 
         internal void ReleaseFenceReferences(int Count) => FenceReferences -= Count;
+
+        internal bool TryAddHostGpuShare(DxgkStorage Storage) => HostGpuShares.Count < MemoryBudget.HostGpuShares && HostGpuShares.Add(Storage);
+
+        internal void RemoveHostGpuShare(DxgkStorage Storage) => HostGpuShares.Remove(Storage);
+
+        // Guest exit closes the host handles even if shares still have references.
+        internal void CloseHostGpuShares()
+        {
+            foreach (DxgkStorage Storage in HostGpuShares)
+                Storage.HostShare.Dispose();
+        }
 
         internal bool TryReserveSubRectBytes(ulong Bytes)
         {

@@ -12541,10 +12541,6 @@ namespace Brovan.Core.Emulation.OS.Windows
                     ForgetThreadIfUnreferenced(Thread);
                     break;
 
-                case WinSharedGpuMemory SharedGpuMemory:
-                    SharedGpuMemory.Host.Dispose();
-                    break;
-
                 // NT: ExpCloseWorkerFactory shuts the factory down at its last handle, which ends the workers' waits.
                 case WinWorkerFactory Factory:
                     WorkerFactoryHelper.Shutdown(Factory);
