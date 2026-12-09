@@ -97,7 +97,19 @@ UNICORN_ARTIFACT="$UNICORN_BUILD/libunicorn.so"
 # Unicorn has to be cross-built before the publish: Brovan.Unicorn.targets copies whatever sits at
 # UnicornArtifact into the publish output, and if that path is empty it configures a host-arch build there
 # instead, poisoning the CMake cache for the arm64 configure that follows.
-echo "==> [1/5] Cross-building Unicorn for arm64-v8a"
+# libunicorn links the guest memory library, so it is built first. Both ship side by side in jniLibs.
+GUESTMEM_BUILD="$REPO_ROOT/Brovan/.cache/guestmem/build-android-arm64"
+GUESTMEM_ARTIFACT="$GUESTMEM_BUILD/libbrovanmem.so"
+echo "==> [1/5] Cross-building the guest memory library and Unicorn for arm64-v8a"
+"$CMAKE" -S "$REPO_ROOT/Brovan/native/guestmem" -B "$GUESTMEM_BUILD" \
+    -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake" \
+    -DANDROID_ABI=arm64-v8a \
+    -DANDROID_PLATFORM="android-$API_LEVEL" \
+    -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_SHARED_LINKER_FLAGS="-Wl,-z,max-page-size=16384"
+"$CMAKE" --build "$GUESTMEM_BUILD" --parallel
+cp "$GUESTMEM_ARTIFACT" "$JNI_LIBS/libbrovanmem.so"
+
 if [ ! -f "$UNICORN_ARTIFACT" ]; then
     "$CMAKE" -S "$UNICORN_SRC" -B "$UNICORN_BUILD" \
         -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake" \
@@ -110,7 +122,8 @@ if [ ! -f "$UNICORN_ARTIFACT" ]; then
         -DUNICORN_LEGACY_STATIC_ARCHIVE=OFF \
         -DUNICORN_FUZZ=OFF \
         -DUNICORN_LOGGING=OFF \
-        -DUNICORN_BUILD_TESTS=OFF
+        -DUNICORN_BUILD_TESTS=OFF \
+        -DBROVAN_GUESTMEM_LIB="$GUESTMEM_ARTIFACT"
     "$CMAKE" --build "$UNICORN_BUILD" --parallel
 fi
 cp "$UNICORN_ARTIFACT" "$JNI_LIBS/libunicorn.so"

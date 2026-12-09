@@ -15,7 +15,7 @@
 #define BROV_ABI_VERSION 10u
 #define BROV_BLOB_MAGIC 0x4356524Bu /* "KRVC" */
 
-/* The guest backing file exists only on a host whose TCG backend emits direct guest memory accesses. */
+/* Unicorn links libbrovanmem for TCG hosts with a direct emitter. */
 #ifndef BROV_HOST_HAS_DIRECT_EMITTER
 #if defined(__aarch64__) && defined(__linux__)
 #define BROV_HOST_HAS_DIRECT_EMITTER 1

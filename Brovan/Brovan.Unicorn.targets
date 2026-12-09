@@ -17,7 +17,7 @@
     <UnicornPatchFile Include="$(UnicornPatchDir)patches.manifest" />
     <UnicornPatchFile Include="$(UnicornPatchDir)brovan_uc.h" />
     <UnicornPatchFile Include="$(UnicornPatchDir)brovan_uc_api.inc.c" />
-    <UnicornPatchFile Include="$(UnicornPatchDir)brovan_backing_file.inc.c" />
+    <UnicornPatchFile Include="$(UnicornPatchDir)../guestmem/brovmem.h" />
     <UnicornPatchFile Include="$(UnicornPatchDir)brovan_direct_window.inc.c" />
     <UnicornPatchFile Include="$(UnicornPatchDir)brovan_direct_arm64.inc.c" />
     <UnicornPatchFile Include="$(UnicornPatchDir)brovan_direct_site_arm64.inc.h" />
@@ -232,6 +232,8 @@ Log.LogMessage(MessageImportance.High,
        fresh extraction, because re-running the patcher over an already-patched
        tree would leave the previous edit behind. -->
   <Target Name="PrepareUnicorn">
+    <Error Condition="'$(GuestMemHost)' == 'true' And '$(BuildGuestMem)' != 'true'"
+           Text="[Brovan.Unicorn] An aarch64 Linux libunicorn needs libbrovanmem, so BuildGuestMem cannot be off on this host." />
     <GetFileHash Files="@(UnicornPatchFile)" Algorithm="SHA256">
       <Output TaskParameter="Items" ItemName="_UnicornPatchHashed" />
     </GetFileHash>
@@ -281,10 +283,14 @@ Log.LogMessage(MessageImportance.High,
     <WriteLinesToFile File="$(UnicornPatchStamp)" Lines="$(UnicornPatchKey)" Overwrite="true" WriteOnlyWhenDifferent="true" />
   </Target>
 
-  <Target Name="BuildUnicorn" DependsOnTargets="PrepareUnicorn;PatchUnicornSource" Inputs="$(UnicornPatchStamp)" Outputs="$(UnicornArtifact)">
+  <Target Name="BuildUnicorn" DependsOnTargets="PrepareUnicorn;PatchUnicornSource;BuildGuestMem" Inputs="$(UnicornPatchStamp)" Outputs="$(UnicornArtifact)">
+    <!-- libunicorn finds libbrovanmem only next to itself, so it and the runtime load the same copy. -->
+    <PropertyGroup>
+      <_UnicornGuestMemArgs Condition="'$(BuildGuestMem)' == 'true'">-DBROVAN_GUESTMEM_LIB=&quot;$(GuestMemArtifact)&quot; -DCMAKE_SHARED_LINKER_FLAGS=-Wl,-z,now -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON '-DCMAKE_INSTALL_RPATH=$ORIGIN'</_UnicornGuestMemArgs>
+    </PropertyGroup>
     <Message Text="[Brovan.Unicorn] Configuring CMake (archs: x86, aarch64)..." Importance="high" />
     <MakeDir Directories="$(UnicornBuildDir)" />
-    <Exec Command="cmake -S &quot;$(_UnicornSrcNorm)&quot; -B &quot;$(_UnicornBuildNorm)&quot; -DCMAKE_BUILD_TYPE=Release -DUNICORN_ARCH=&quot;x86;aarch64&quot; -DBUILD_SHARED_LIBS=ON -DUNICORN_LEGACY_STATIC_ARCHIVE=OFF -DUNICORN_FUZZ=OFF -DUNICORN_LOGGING=OFF -DUNICORN_BUILD_TESTS=OFF -DCMAKE_INTERPROCEDURAL_OPTIMIZATION=ON" CustomErrorRegularExpression="error" />
+    <Exec Command="cmake -S &quot;$(_UnicornSrcNorm)&quot; -B &quot;$(_UnicornBuildNorm)&quot; -DCMAKE_BUILD_TYPE=Release -DUNICORN_ARCH=&quot;x86;aarch64&quot; -DBUILD_SHARED_LIBS=ON -DUNICORN_LEGACY_STATIC_ARCHIVE=OFF -DUNICORN_FUZZ=OFF -DUNICORN_LOGGING=OFF -DUNICORN_BUILD_TESTS=OFF -DCMAKE_INTERPROCEDURAL_OPTIMIZATION=ON $(_UnicornGuestMemArgs)" CustomErrorRegularExpression="error" />
     <Message Text="[Brovan.Unicorn] Building..." Importance="high" />
     <Exec Command="cmake --build &quot;$(_UnicornBuildNorm)&quot; --config Release --parallel" CustomErrorRegularExpression="error" />
     <Message Text="[Brovan.Unicorn] Built $(UnicornLibName) -> $(UnicornArtifact)" Importance="high" />

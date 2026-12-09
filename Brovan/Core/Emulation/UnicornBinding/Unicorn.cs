@@ -181,11 +181,10 @@ namespace Brovan.Core.Emulation
                     Utils.LogError($"[Unicorn] The engine refused parallel blocks ({Parallel}), so it translates without them.");
             }
 
-            if (!UsesBackingFile && brov_backing_open(MemoryBudget.GuestBackingFileBytes, MemoryBudget.WindowMappings,
-                    MemoryBudget.WindowSites, MemoryBudget.WindowNarrowedPages) == UCErrors.UC_ERR_OK)
+            if (!UsesBackingFile && !NoDirectMemory && GuestMemory.Open(MemoryBudget.GuestBackingFileBytes, MemoryBudget.WindowMappings))
             {
                 UsesBackingFile = true;
-                brov_window_attach();
+                brov_window_attach(MemoryBudget.WindowSites, MemoryBudget.WindowNarrowedPages);
             }
 
             this.mode = mode;
@@ -647,7 +646,7 @@ namespace Brovan.Core.Emulation
         {
             if (UsesBackingFile)
             {
-                IntPtr FromFile = brov_backing_alloc(size);
+                IntPtr FromFile = GuestMemory.Alloc(size);
                 if (FromFile != IntPtr.Zero)
                     return (byte*)FromFile;
 
@@ -664,7 +663,7 @@ namespace Brovan.Core.Emulation
 
         private static unsafe void FreeBacking(byte* pointer, nuint size)
         {
-            if (UsesBackingFile && brov_backing_free((IntPtr)pointer, size))
+            if (UsesBackingFile && GuestMemory.Free((IntPtr)pointer, size))
                 return;
 
             if (GeneralHelper.IsWindows)
@@ -675,7 +674,7 @@ namespace Brovan.Core.Emulation
 
         private static void DiscardBacking(IntPtr start, ulong size)
         {
-            if (!UsesBackingFile || !brov_backing_discard(start, size))
+            if (!UsesBackingFile || !GuestMemory.Discard(start, size))
                 HostDiscard.Release(start, size);
         }
 
@@ -2056,6 +2055,7 @@ namespace Brovan.Core.Emulation
         }
 
         private static readonly bool ReportDirectWindow = Environment.GetEnvironmentVariable("BROVAN_DIRECT_MEM_STATS") == "1";
+        private static readonly bool NoDirectMemory = Environment.GetEnvironmentVariable("BROVAN_NO_DIRECT_MEM") != null;
         private static int _directWindowCloseReported;
 
         private static readonly bool ParallelBlocks = Environment.GetEnvironmentVariable("BROVAN_PARALLEL_BLOCKS") == "1";

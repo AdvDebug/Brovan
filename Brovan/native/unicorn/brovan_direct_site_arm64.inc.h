@@ -14,12 +14,9 @@
 #ifndef BROVAN_DIRECT_SITE_ARM64_H
 #define BROVAN_DIRECT_SITE_ARM64_H
 
-/* A change here changes BROV_ABI_VERSION, because a blob with another mask or guard would run past the reservation.
- * A guard lies on each side of the window, and a reused access lands at most half a guard outside it. */
-#define BROV_WINDOW_BITS 37
-#define BROV_WINDOW_SIZE (1ull << BROV_WINDOW_BITS)
-#define BROV_WINDOW_GUARD 0x10000ull
-#define BROV_WINDOW_POISON (BROV_WINDOW_SIZE + BROV_WINDOW_GUARD / 2)
+/* A reused access lands at most half a guard outside the window. */
+#include "brovmem.h"
+#define BROV_WINDOW_POISON (BROVMEM_WINDOW_SIZE + BROVMEM_WINDOW_GUARD / 2)
 
 #define BROV_A64_NOP 0xd503201fu
 #define BROV_A64_ADD_X3_X28_X3 0x8b030383u

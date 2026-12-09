@@ -13,7 +13,7 @@
 #define BROV_WR_OPEN 4
 #define BROV_WR_GROUPS 32
 #define BROV_WR_MEMBERS 256
-#define BROV_WR_REACH ((int64_t)(BROV_WINDOW_GUARD / 2))
+#define BROV_WR_REACH ((int64_t)(BROVMEM_WINDOW_GUARD / 2))
 #define BROV_WR_CONST 1u
 #define BROV_WR_LOOKAHEAD 32
 

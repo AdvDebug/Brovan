@@ -44,6 +44,7 @@
                           GlobalPropertiesToRemove="PlatformTarget;RuntimeIdentifier;SelfContained;PublishAot;NativeLib;PublishAotUsingRuntimePack" />
     </ItemGroup>
 
+    <Import Project="$(ProjectDir)Brovan.GuestMem.targets" />
     <Import Project="$(ProjectDir)Brovan.Unicorn.targets" />
 
 </Project>

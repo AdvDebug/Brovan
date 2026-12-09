@@ -1,0 +1,41 @@
+<Project>
+  <!-- build-apk.sh cross-compiles the Android copy of this AArch64 Linux library. -->
+  <PropertyGroup>
+    <GuestMemSourceDir>$([MSBuild]::NormalizeDirectory($(MSBuildProjectDirectory), 'native', 'guestmem'))</GuestMemSourceDir>
+    <GuestMemCacheDir>$([MSBuild]::NormalizeDirectory($(MSBuildProjectDirectory), '.cache', 'guestmem'))</GuestMemCacheDir>
+    <GuestMemHost Condition="$([MSBuild]::IsOSPlatform('Linux')) And '$([System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture)' == 'Arm64'">true</GuestMemHost>
+    <BuildGuestMem Condition="'$(BuildGuestMem)' == ''">$(GuestMemHost)</BuildGuestMem>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <GuestMemSourceFile Include="$(GuestMemSourceDir)brovmem.c;$(GuestMemSourceDir)brovmem.h;$(GuestMemSourceDir)brovmem.map;$(GuestMemSourceDir)CMakeLists.txt" />
+  </ItemGroup>
+
+  <Target Name="PrepareGuestMem" Condition="'$(BuildGuestMem)' == 'true'">
+    <GetFileHash Files="@(GuestMemSourceFile)" Algorithm="SHA256">
+      <Output TaskParameter="Items" ItemName="_GuestMemHashed" />
+    </GetFileHash>
+    <PropertyGroup>
+      <_GuestMemKeyRaw>$([MSBuild]::StableStringHash(@(_GuestMemHashed->'%(FileHash)')))</_GuestMemKeyRaw>
+      <GuestMemBuildDir Condition="'$(GuestMemBuildDir)' == ''">$(GuestMemCacheDir)build-$(_GuestMemKeyRaw.Replace('-', 'n'))</GuestMemBuildDir>
+      <GuestMemArtifact Condition="'$(GuestMemArtifact)' == ''">$(GuestMemBuildDir)/libbrovanmem.so</GuestMemArtifact>
+    </PropertyGroup>
+  </Target>
+
+  <Target Name="BuildGuestMem" DependsOnTargets="PrepareGuestMem" Condition="'$(BuildGuestMem)' == 'true'"
+          Inputs="@(GuestMemSourceFile)" Outputs="$(GuestMemArtifact)">
+    <MakeDir Directories="$(GuestMemBuildDir)" />
+    <Exec Command="cmake -S &quot;$(GuestMemSourceDir.TrimEnd('/'))&quot; -B &quot;$(GuestMemBuildDir)&quot; -DCMAKE_BUILD_TYPE=Release" CustomErrorRegularExpression="error" />
+    <Exec Command="cmake --build &quot;$(GuestMemBuildDir)&quot; --config Release --parallel" CustomErrorRegularExpression="error" />
+  </Target>
+
+  <Target Name="CopyGuestMemToBuildOutput" AfterTargets="Build" DependsOnTargets="BuildGuestMem"
+          Condition="'$(BuildGuestMem)' == 'true'">
+    <Copy SourceFiles="$(GuestMemArtifact)" DestinationFolder="$(TargetDir)" SkipUnchangedFiles="true" />
+  </Target>
+
+  <Target Name="CopyGuestMemToPublishOutput" AfterTargets="Publish" DependsOnTargets="BuildGuestMem"
+          Condition="'$(BuildGuestMem)' == 'true'">
+    <Copy SourceFiles="$(GuestMemArtifact)" DestinationFolder="$(PublishDir)" SkipUnchangedFiles="true" />
+  </Target>
+</Project>

@@ -160,7 +160,7 @@ static void brov_wr_out_addi(TCGContext *s, TCGReg rd, TCGReg rn, int64_t v)
 {
     int64_t high, low;
 
-    if (v < -(int64_t)(BROV_WINDOW_GUARD / 2) || v > (int64_t)(BROV_WINDOW_GUARD / 2)) {
+    if (v < -(int64_t)(BROVMEM_WINDOW_GUARD / 2) || v > (int64_t)(BROVMEM_WINDOW_GUARD / 2)) {
         tcg_abort();
     }
     high = v >= 0 ? (v & ~(int64_t)0xfff) : -((-v) & ~(int64_t)0xfff);

@@ -37,7 +37,9 @@ validated|2.1.4
 
 copy|brovan_uc.h|include/brovan_uc.h
 copy|brovan_uc_api.inc.c|include/brovan_uc_api.inc.c
-copy|brovan_backing_file.inc.c|include/brovan_backing_file.inc.c
+# All hosts need the window layout. BROVAN_GUESTMEM_LIB is set only where libbrovanmem is built.
+copy|../guestmem/brovmem.h|include/brovmem.h
+append|CMakeLists.txt|target_link_libraries(unicorn PRIVATE ${BROVAN_GUESTMEM_LIB})
 copy|brovan_direct_window.inc.c|include/brovan_direct_window.inc.c
 copy|brovan_direct_arm64.inc.c|include/brovan_direct_arm64.inc.c
 copy|brovan_direct_site_arm64.inc.h|include/brovan_direct_site_arm64.inc.h
@@ -79,7 +81,6 @@ replace-all|uc.c|g_free(uc->tcg_ctx);|brov_free_arena(uc->tcg_ctx);
 insert-before|uc.c|memset(uc, 0, sizeof(*uc));|    brov_release_uc(uc);
 insert-before|qemu/unicorn_common.h|/* clean up tcg_ctx->code_gen_buffer. */|    if (s->uc->brov.release) { s->uc->brov.release(s->uc); }
 append|uc.c|#include "brovan_uc_api.inc.c"
-append|uc.c|#include "brovan_backing_file.inc.c"
 append|uc.c|#include "brovan_direct_window.inc.c"
 
 # --- code buffer, slot table, ops install -----------------------------------
