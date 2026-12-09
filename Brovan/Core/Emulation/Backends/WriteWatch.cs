@@ -1,6 +1,8 @@
 using System;
+using System.Collections.Generic;
 using System.Numerics;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using System.Threading;
 
 namespace Brovan.Core.Emulation
@@ -249,5 +251,235 @@ namespace Brovan.Core.Emulation
             _watchedPages = 0;
             _untouchedPages = 0;
         }
+    }
+
+    // A binding that sees the guest's accesses to a watched page only as protection faults.
+    internal interface IProtectionWatchBinding
+    {
+        bool IsRangeMapped(ulong address, ulong size);
+
+        // One run of protection. False leaves the binding's error set.
+        bool ApplyProtection(ulong address, ulong size, MemoryProtection protection);
+
+        // Every processor must see the protection that changed since the last call.
+        void ProtectionChanged();
+
+        bool HoldsMappingLock { get; }
+    }
+
+    // Write watch through page protection, one per binding. Protection changes are joined into runs until Finish, to
+    // apply each call in as few protection changes as it can. Every call holds the binding's mapping lock, except
+    // Overlaps.
+    internal sealed class ProtectionWriteWatch : IWriteWatchBackend
+    {
+        private const ulong PageSize = 0x1000;
+
+        private struct WatchedPage
+        {
+            public WatchState State;
+            public GuestPagePermission Permission;
+        }
+
+        private readonly IProtectionWatchBinding _binding;
+        private readonly Dictionary<ulong, WatchedPage> _pages = new Dictionary<ulong, WatchedPage>();
+        private ulong _low = ulong.MaxValue;
+        private ulong _high;
+
+        private ulong _runStart;
+        private ulong _runEnd;
+        private MemoryProtection _runProtection;
+        private bool _runFailed;
+        private bool _changed;
+
+        public ProtectionWriteWatch(IProtectionWatchBinding binding)
+        {
+            _binding = binding;
+            Watch = new WriteWatch(this);
+        }
+
+        public WriteWatch Watch { get; }
+
+        // A stale answer only misses a host access that races a Watch or Forget call, which NT does not order either.
+        public bool Overlaps(ulong address, ulong size) => address < _high && address + size > _low;
+
+        // The binding's protect call. Each watched page in the range gets the guest's new permission less what its
+        // watch state takes away.
+        public bool Protect(ulong address, ulong size, MemoryProtection protection)
+        {
+            if (!Watch.HasWatchedPages || !Overlaps(address, size))
+            {
+                Queue(address, size, protection);
+                return FlushRuns();
+            }
+
+            ulong end = address + size;
+            ulong low = Math.Max(address, _low);
+            ulong high = Math.Min(end, _high);
+            GuestPagePermission permission = GuestPagePermissions.FromProtection(protection);
+
+            Queue(address, low - address, protection);
+            for (ulong page = low; page < high; page += PageSize)
+            {
+                MemoryProtection effective = protection;
+                ref WatchedPage watch = ref CollectionsMarshal.GetValueRefOrNullRef(_pages, page);
+                if (!Unsafe.IsNullRef(ref watch))
+                {
+                    watch.Permission = permission;
+                    effective = WatchedProtection(watch.State, permission);
+                }
+                Queue(page, Math.Min(PageSize, high - page), effective);
+            }
+            Queue(high, end - high, protection);
+
+            return FlushRuns();
+        }
+
+        // A protection fault on a watched page that the guest may access completes the watch and gives the page back.
+        public bool TryCompleteAccess(ulong address, BackendMemoryAccessType type)
+        {
+            GuestPagePermission needed = type switch
+            {
+                BackendMemoryAccessType.WriteProtected => GuestPagePermission.Write,
+                BackendMemoryAccessType.FetchProtected => GuestPagePermission.Execute,
+                _ => GuestPagePermission.Read,
+            };
+
+            CheckHeld();
+            ulong page = address & ~(PageSize - 1);
+            ref WatchedPage watch = ref CollectionsMarshal.GetValueRefOrNullRef(_pages, page);
+            return !Unsafe.IsNullRef(ref watch) && Watch.CompleteGuestAccess(page, ref watch.State, watch.Permission, needed);
+        }
+
+        public void Forget(ulong address, ulong size)
+        {
+            CheckHeld();
+            ulong end = Math.Min(address + size, _high);
+            for (ulong page = Math.Max(address, _low); page < end; page += PageSize)
+            {
+                if (_pages.Remove(page, out WatchedPage removed))
+                    Watch.Forget(removed.State);
+            }
+
+            if (!Watch.HasWatchedPages)
+            {
+                _low = ulong.MaxValue;
+                _high = 0;
+            }
+        }
+
+        // NT: an untouched page has no valid PTE, and a clean page has no write bit.
+        private static MemoryProtection WatchedProtection(in WatchState state, GuestPagePermission permission)
+            => GuestPagePermissions.ToProtection(state.Untouched ? GuestPagePermission.None
+                : state.Written ? permission : permission & ~GuestPagePermission.Write);
+
+        private void Queue(ulong address, ulong size, MemoryProtection protection)
+        {
+            CheckHeld();
+            if (size == 0)
+                return;
+
+            if (address == _runEnd && protection == _runProtection && _runEnd != _runStart)
+            {
+                _runEnd += size;
+                return;
+            }
+
+            FlushRun();
+            _runStart = address;
+            _runEnd = address + size;
+            _runProtection = protection;
+        }
+
+        // After a failure the rest is skipped, so the error stays the binding's first.
+        private void FlushRun()
+        {
+            if (_runEnd != _runStart && !_runFailed)
+            {
+                if (_binding.ApplyProtection(_runStart, _runEnd - _runStart, _runProtection))
+                    _changed = true;
+                else
+                    _runFailed = true;
+            }
+            _runStart = 0;
+            _runEnd = 0;
+        }
+
+        private bool FlushRuns()
+        {
+            CheckHeld();
+            FlushRun();
+            bool applied = !_runFailed;
+            _runFailed = false;
+            if (_changed)
+            {
+                _changed = false;
+                _binding.ProtectionChanged();
+            }
+            return applied;
+        }
+
+        private void CheckHeld()
+        {
+            if (RankedLock.OrderChecked && !_binding.HoldsMappingLock)
+                RankedLock.FailOrder("A protection write watch is used without its binding's mapping lock.");
+        }
+
+        bool IWriteWatchBackend.IsRangeMapped(ulong address, ulong size) => _binding.IsRangeMapped(address, size);
+
+        ref WatchState IWriteWatchBackend.FindWatch(ulong pageBase, out GuestPagePermission permission)
+        {
+            ref WatchedPage watch = ref CollectionsMarshal.GetValueRefOrNullRef(_pages, pageBase);
+            if (Unsafe.IsNullRef(ref watch))
+            {
+                permission = GuestPagePermission.None;
+                return ref Unsafe.NullRef<WatchState>();
+            }
+
+            permission = watch.Permission;
+            return ref watch.State;
+        }
+
+        ref WatchState IWriteWatchBackend.BeginWatch(ulong pageBase, GuestPagePermission permission, out GuestPagePermission pagePermission)
+        {
+            ref WatchedPage watch = ref CollectionsMarshal.GetValueRefOrAddDefault(_pages, pageBase, out bool exists);
+            if (!exists)
+            {
+                watch.Permission = permission;
+                _low = Math.Min(_low, pageBase);
+                _high = Math.Max(_high, pageBase + PageSize);
+            }
+
+            pagePermission = watch.Permission;
+            return ref watch.State;
+        }
+
+        bool IWriteWatchBackend.Arm(ulong pageBase, GuestPagePermission permission)
+        {
+            if (permission != GuestPagePermission.None)
+                Queue(pageBase, PageSize, MemoryProtection.None);
+            return false;
+        }
+
+        // A host touch only records. The page keeps faulting until the guest accesses it once.
+        void IWriteWatchBackend.Reveal(ulong pageBase, GuestPagePermission permission, in WatchState state, bool byHost)
+        {
+            if (!byHost)
+                Queue(pageBase, PageSize, WatchedProtection(state, permission));
+        }
+
+        bool IWriteWatchBackend.HasWriteMark(ulong pageBase) => false;
+
+        bool IWriteWatchBackend.ClearWriteMark(ulong pageBase, GuestPagePermission permission, in WatchState state, bool wasWritten)
+        {
+            if (!wasWritten)
+                return false;
+
+            MemoryProtection clean = WatchedProtection(state, permission);
+            if (clean != GuestPagePermissions.ToProtection(permission))
+                Queue(pageBase, PageSize, clean);
+            return false;
+        }
+
+        bool IWriteWatchBackend.Finish(bool clearedMarks) => FlushRuns();
     }
 }
