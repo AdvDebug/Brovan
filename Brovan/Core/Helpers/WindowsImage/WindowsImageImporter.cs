@@ -355,6 +355,9 @@ namespace Brovan.Core.Helpers.WindowsImage
             return Root;
         }
 
+        public static string SecurityTemplatePath(string BaseDirectory)
+            => Path.Combine(BaseDirectory, SystemRootDirectory, "inf", ImageSetupPass.SecurityTemplateName);
+
         private static string TargetOf(string ImagePath)
         {
             if (IsUnder(ImagePath, System32Path))
@@ -424,8 +427,7 @@ namespace Brovan.Core.Helpers.WindowsImage
             {
                 CarryUnproducedFiles(Live, Staging);
 
-                string Template = Path.Combine(BaseDirectory, SystemRootDirectory, "inf", ImageSetupPass.SecurityTemplateName);
-                if (!ImageSetupPass.Run(Staging, ProducedHives, Template, Report))
+                if (!ImageSetupPass.Run(Staging, ProducedHives, SecurityTemplatePath(BaseDirectory), Report))
                     throw new IOException("The registry hives of the image could not be set up.");
             }
             catch

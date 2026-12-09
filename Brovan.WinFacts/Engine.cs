@@ -53,11 +53,7 @@ namespace Brovan.WinFacts
                     continue;
                 }
 
-                string Output = Path.Combine(Options.Root, Group.OutputPath);
-                string Text = Group.Emit(Results);
-                if (!File.Exists(Output) || File.ReadAllText(Output) != Text)
-                    File.WriteAllText(Output, Text, new UTF8Encoding(false));
-
+                Group.WriteTo(Options.Root, Results);
                 AppendReport(Report, Group, Results);
             }
 

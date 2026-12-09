@@ -14,7 +14,6 @@ namespace Brovan.Core.Helpers.WindowsImage
         private const string CurrentVersionPath = "\\Microsoft\\Windows NT\\CurrentVersion";
 
         public const string SecurityTemplateName = "defltbase.inf";
-        private const string PolicyAccountsPath = "\\Policy\\Accounts";
         private const string PrivilegeRightsSection = "[Privilege Rights]";
         private const int MaxTemplateBytes = 1 << 20;
         private const int MaxTemplateAccounts = 256;
@@ -52,22 +51,24 @@ namespace Brovan.Core.Helpers.WindowsImage
                 return false;
             }
 
-            return SetValues(SecurityPath, Report, "the default privileges", Update =>
-            {
-                foreach (KeyValuePair<string, SortedSet<uint>> Account in Grants)
-                {
-                    string KeyPath = PolicyAccountsPath + "\\" + Account.Key + "\\Privilgs";
-                    if (!Update.TryCreateKey(KeyPath) || !Update.TrySetValue(KeyPath, string.Empty, RegNone, BuildPrivilegeSet(Account.Value)))
-                        return false;
-                }
-
-                return true;
-            });
+            return SetValues(SecurityPath, Report, "the default privileges", Update => GrantPrivileges(Update, Grants));
         }
 
-        private static bool TryReadPrivilegeRights(string TemplatePath, out SortedDictionary<string, SortedSet<uint>> Grants)
+        internal static bool GrantPrivileges(HiveUpdate Update, SortedDictionary<string, SortedSet<uint>> Grants)
         {
-            Grants = new SortedDictionary<string, SortedSet<uint>>(StringComparer.OrdinalIgnoreCase);
+            foreach (KeyValuePair<string, SortedSet<uint>> Account in Grants)
+            {
+                string KeyPath = LogonPrivileges.PolicyAccountsPath + "\\" + Account.Key + "\\" + LogonPrivileges.PrivilegesKey;
+                if (!Update.TryCreateKey(KeyPath) || !Update.TrySetValue(KeyPath, string.Empty, RegNone, BuildPrivilegeSet(Account.Value)))
+                    return false;
+            }
+
+            return true;
+        }
+
+        internal static bool TryReadPrivilegeRights(string TemplatePath, out SortedDictionary<string, SortedSet<uint>> Grants)
+        {
+            Grants = null;
             string Text;
             try
             {
@@ -81,10 +82,16 @@ namespace Brovan.Core.Helpers.WindowsImage
                 return false;
             }
 
+            return TryParsePrivilegeRights(Text, out Grants);
+        }
+
+        internal static bool TryParsePrivilegeRights(string Text, out SortedDictionary<string, SortedSet<uint>> Grants)
+        {
+            Grants = new SortedDictionary<string, SortedSet<uint>>(StringComparer.OrdinalIgnoreCase);
             bool InSection = false;
             foreach (string RawLine in Text.Split('\n'))
             {
-                string Line = RawLine.Trim();
+                string Line = WithoutInfComment(RawLine).Trim();
                 if (Line.StartsWith('['))
                 {
                     InSection = Line.Equals(PrivilegeRightsSection, StringComparison.OrdinalIgnoreCase);
@@ -95,17 +102,17 @@ namespace Brovan.Core.Helpers.WindowsImage
                 if (!InSection || Assign <= 0)
                     continue;
 
-                uint Luid = PrivilegeMasks.LuidOf(Line.AsSpan(0, Assign).Trim());
+                List<string> Key = InfFields(Line.AsSpan(0, Assign));
+                uint Luid = Key.Count == 1 ? PrivilegeMasks.LuidOf(Key[0]) : 0;
                 if (Luid == 0)
                     continue;
 
-                foreach (string Entry in Line.Substring(Assign + 1).Split(','))
+                foreach (string Entry in InfFields(Line.AsSpan(Assign + 1)))
                 {
-                    string Sid = Entry.Trim();
-                    if (!Sid.StartsWith("*S-1-", StringComparison.Ordinal) || !IsSidText(Sid.AsSpan(1)))
+                    if (!Entry.StartsWith("*S-1-", StringComparison.Ordinal) || !IsSidText(Entry.AsSpan(1)))
                         continue;
 
-                    Sid = Sid.Substring(1);
+                    string Sid = Entry.Substring(1);
                     if (!Grants.TryGetValue(Sid, out SortedSet<uint> Privileges))
                     {
                         if (Grants.Count == MaxTemplateAccounts)
@@ -118,6 +125,57 @@ namespace Brovan.Core.Helpers.WindowsImage
             }
 
             return Grants.Count != 0;
+        }
+
+        // INF: a semicolon outside double quotes starts a comment.
+        private static string WithoutInfComment(string Line)
+        {
+            bool Quoted = false;
+            for (int Index = 0; Index < Line.Length; Index++)
+            {
+                if (Line[Index] == '"')
+                    Quoted = !Quoted;
+                else if (Line[Index] == ';' && !Quoted)
+                    return Line.Substring(0, Index);
+            }
+
+            return Line;
+        }
+
+        // INF: commas outside double quotes split fields, and two double quotes inside a quoted string stand for one.
+        private static List<string> InfFields(ReadOnlySpan<char> Text)
+        {
+            List<string> Fields = new List<string>();
+            StringBuilder Field = new StringBuilder();
+            bool Quoted = false;
+            for (int Index = 0; Index < Text.Length; Index++)
+            {
+                char Character = Text[Index];
+                if (Character == '"')
+                {
+                    if (Quoted && Index + 1 < Text.Length && Text[Index + 1] == '"')
+                    {
+                        Field.Append('"');
+                        Index++;
+                    }
+                    else
+                    {
+                        Quoted = !Quoted;
+                    }
+                }
+                else if (Character == ',' && !Quoted)
+                {
+                    Fields.Add(Field.ToString().Trim());
+                    Field.Clear();
+                }
+                else
+                {
+                    Field.Append(Character);
+                }
+            }
+
+            Fields.Add(Field.ToString().Trim());
+            return Fields;
         }
 
         private static bool IsSidText(ReadOnlySpan<char> Sid)

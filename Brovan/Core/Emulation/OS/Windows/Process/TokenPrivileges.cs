@@ -231,8 +231,8 @@ namespace Brovan.Core.Emulation.OS.Windows
     // guest's SECURITY hive once, and every child gets them in its launch record.
     internal sealed class LogonPrivileges
     {
-        private const string PolicyAccountsPath = "Policy\\Accounts";
-        private const string PrivilegesKey = "Privilgs";
+        internal const string PolicyAccountsPath = "Policy\\Accounts";
+        internal const string PrivilegesKey = "Privilgs";
         private const int MaxAccounts = 4096;
         private const int PrivilegeSetHeader = 8;
         private const int PrivilegeEntrySize = 12;

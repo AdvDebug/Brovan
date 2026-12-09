@@ -3155,12 +3155,14 @@ namespace Brovan.Core.Helpers
         // The base directory, because the importer replaces the registry directory as a whole and tests whether it exists.
         private static string LockDirectoryOf(string RegistryRoot) => Path.GetDirectoryName(Path.GetFullPath(RegistryRoot));
 
+        private static string BootHiveLockDirectory(string HivePath) => LockDirectoryOf(Path.GetDirectoryName(Path.GetFullPath(HivePath)));
+
         internal static bool ReadBootHive(string HivePath, Func<RegistryHiveReader, bool> Read, Action<string> ReportIssue)
         {
             if (ResolveNtMountPoint(Path.GetFileName(HivePath)) == null)
                 return false;
 
-            using CrossProcessLock Lock = CrossProcessLock.Open(HiveLockName(HivePath), LockDirectoryOf(Path.GetDirectoryName(Path.GetFullPath(HivePath))));
+            using CrossProcessLock Lock = CrossProcessLock.Open(HiveLockName(HivePath), BootHiveLockDirectory(HivePath));
             bool Complete = false;
             if (Lock == null)
             {
