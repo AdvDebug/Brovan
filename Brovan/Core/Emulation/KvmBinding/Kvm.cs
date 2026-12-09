@@ -141,7 +141,6 @@ namespace Brovan.Core.Emulation
             public int HostThreadId;
             public int HostTid;
             public bool SingleStepRequested;
-            public long SliceDeadlineTimestamp;
         }
 
         // Trap page: sysretq at 8, CR3 reload and sysretq at 16, hlt at 32 for CSTAR. LSTAR goes to each processor's own
@@ -173,9 +172,8 @@ namespace Brovan.Core.Emulation
 
         private readonly GuestEntryGate _gate;
 
-        // KVM cannot end a run after a set instruction count, so a slice is bounded by wall clock.
-        private const int BoundedSliceMilliseconds = 10;
-        private Thread _maintenanceThread;
+        // KVM cannot end a run after a set instruction count.
+        private readonly SliceDeadlines _deadlines;
 
         // A vCPU in guest mode leaves only for a signal.
         private static int _kickSignal;
@@ -281,6 +279,7 @@ namespace Brovan.Core.Emulation
 
             _pool = new ProcessorPool(this);
             _gate = new GuestEntryGate(this, _pool);
+            _deadlines = new SliceDeadlines(_pool, processor => KickProcessor((VirtualProcessor)processor), "KvmSliceDeadlines");
             _paging = new GuestPaging(this, _gate, _mappedPages, KvmConstants.InternalPageTableBase);
             FreeSite freeSite = new FreeSite(this);
             _frees = new BackingFrees<BackingAllocation>(_backings, freeSite);
@@ -1317,12 +1316,12 @@ namespace Brovan.Core.Emulation
                 Volatile.Write(ref vp.HostTid, KvmNative.gettid());
             }
 
+            long sliceGeneration = SliceDeadlines.BeginSlice(vp);
             bool bounded = count != 0;
             if (bounded)
             {
-                EnsureMaintenanceThread();
-                Volatile.Write(ref vp.SliceDeadlineTimestamp,
-                    Stopwatch.GetTimestamp() + (Stopwatch.Frequency * BoundedSliceMilliseconds) / 1000);
+                EnsureKickSignal();
+                _deadlines.Arm(vp);
             }
 
             if (vp.SingleStepRequested)
@@ -1337,8 +1336,7 @@ namespace Brovan.Core.Emulation
             {
                 while (true)
                 {
-                    // Zero means the deadline was consumed, by the timer or by a kick.
-                    bool sliceOver = vp.StopRequested || (bounded && Volatile.Read(ref vp.SliceDeadlineTimestamp) == 0);
+                    bool sliceOver = vp.StopRequested || (bounded && SliceDeadlines.HasExpired(vp, sliceGeneration));
                     if (sliceOver && !vp.MmioCompletionPending)
                         break;
 
@@ -1430,7 +1428,7 @@ namespace Brovan.Core.Emulation
                             _error = KvmErrors.Ok;
                             return true;
                         case KvmConstants.ExitIntr:
-                            ClearImmediateExit(vp, ref run, bounded);
+                            ClearImmediateExit(vp, ref run, bounded, sliceGeneration);
                             if (TryFinishInterruptedKernelCall(vp, ref run, out bool kickResumed))
                             {
                                 if (kickResumed) continue;
@@ -1459,7 +1457,7 @@ namespace Brovan.Core.Emulation
             }
             finally
             {
-                Volatile.Write(ref vp.SliceDeadlineTimestamp, 0);
+                SliceDeadlines.Disarm(vp);
 
                 if (vp.SingleStepRequested)
                 {
@@ -1493,14 +1491,14 @@ namespace Brovan.Core.Emulation
         }
 
         // KVM never clears immediate_exit, and leaving it set makes every later KVM_RUN return -EINTR.
-        private static void ClearImmediateExit(VirtualProcessor vp, ref LinuxKvmRun run, bool bounded)
+        private static void ClearImmediateExit(VirtualProcessor vp, ref LinuxKvmRun run, bool bounded, long sliceGeneration)
         {
             if (vp.StopRequested) return;
-            if (bounded && Volatile.Read(ref vp.SliceDeadlineTimestamp) == 0) return;
+            if (bounded && SliceDeadlines.HasExpired(vp, sliceGeneration)) return;
 
             run.ImmediateExit = 0;
             Interlocked.MemoryBarrier();
-            if (bounded && Volatile.Read(ref vp.SliceDeadlineTimestamp) == 0)
+            if (bounded && SliceDeadlines.HasExpired(vp, sliceGeneration))
                 run.ImmediateExit = 1;
         }
 
@@ -1542,66 +1540,7 @@ namespace Brovan.Core.Emulation
             _pool.StopAll();
         }
 
-        private void EnsureMaintenanceThread()
-        {
-            if (Volatile.Read(ref _maintenanceThread) != null)
-                return;
-
-            EnsureKickSignal();
-            Thread maintenance = new Thread(MaintenanceLoop)
-            {
-                IsBackground = true,
-                Name = "KvmMaintenance"
-            };
-            if (Interlocked.CompareExchange(ref _maintenanceThread, maintenance, null) == null)
-                maintenance.Start();
-        }
-
-        private void MaintenanceLoop()
-        {
-            while (!Disposed && !Disposing)
-            {
-                EnforceSliceDeadlines();
-                Thread.Sleep(1);
-            }
-        }
-
-        public bool TryLimitSlice(int microseconds)
-        {
-            VirtualProcessor vp = CurrentVp;
-            long limit = Stopwatch.GetTimestamp() + (Stopwatch.Frequency * microseconds) / 1_000_000;
-            while (true)
-            {
-                long deadline = Volatile.Read(ref vp.SliceDeadlineTimestamp);
-                if (deadline == 0)
-                    return false;
-                if (limit >= deadline)
-                    return true;
-                if (Interlocked.CompareExchange(ref vp.SliceDeadlineTimestamp, limit, deadline) == deadline)
-                    return true;
-            }
-        }
-
-        private void EnforceSliceDeadlines()
-        {
-            if (Disposed || Disposing)
-                return;
-
-            GuestProcessor[] processors = _pool.Snapshot;
-            long now = Stopwatch.GetTimestamp();
-            for (int i = 0; i < processors.Length; i++)
-            {
-                VirtualProcessor vp = (VirtualProcessor)processors[i];
-                long deadline = Volatile.Read(ref vp.SliceDeadlineTimestamp);
-                if (deadline == 0 || now < deadline)
-                    continue;
-
-                if (Interlocked.CompareExchange(ref vp.SliceDeadlineTimestamp, 0, deadline) != deadline)
-                    continue;
-
-                KickProcessor(vp);
-            }
-        }
+        public bool TryLimitSlice(int microseconds) => _deadlines.TryLimit(CurrentVp, microseconds);
 
         // immediate_exit stops a run that has not entered the guest yet, the signal stops one that has.
         private void KickProcessor(VirtualProcessor vp)
@@ -1830,11 +1769,8 @@ namespace Brovan.Core.Emulation
             {
                 RemoveHooks();
 
-                // The maintenance thread reads run pages and fds of every processor, so it has to be gone
-                // before they are released.
-                Thread Maintenance = _maintenanceThread;
-                _maintenanceThread = null;
-                Maintenance?.Join();
+                // An expiry writes the run page of a processor, so it ends before the pages are released.
+                _deadlines.Dispose();
 
                 for (int i = 0; i < _pool.Count; i++)
                 {

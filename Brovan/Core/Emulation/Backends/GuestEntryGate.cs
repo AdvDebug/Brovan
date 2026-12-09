@@ -16,6 +16,10 @@ namespace Brovan.Core.Emulation
 
         // Bumped when the processor leaves a guest thread. A selection made before the bump is stale.
         public long Binding;
+
+        public long SliceDeadlineTimestamp;
+        public long SliceGeneration;
+        public long SliceExpiredGeneration;
     }
 
     internal static class SequenceSnapshot

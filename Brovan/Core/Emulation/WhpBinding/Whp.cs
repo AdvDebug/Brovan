@@ -205,9 +205,6 @@ namespace Brovan.Core.Emulation
 
             public int HostThreadId;
             public bool SingleStepRequested;
-            public long SliceDeadlineTimestamp;
-            public long SliceGeneration;
-            public long SliceExpiredGeneration;
         }
 
         // One VP per guest thread, so a thread switch moves no register state. A thread that cannot get one waits.
@@ -235,9 +232,8 @@ namespace Brovan.Core.Emulation
         private readonly object _partitionLock = new();
         private Thread _maintenanceThread;
 
-        // WHP cannot end a run after a set number of instructions, so a slice that makes no VM exit is
-        // bounded by wall clock instead. Without it one guest loop never returns to the scheduler.
-        private const int BoundedSliceMilliseconds = 10;
+        // WHP cannot end a run after a set number of instructions.
+        private readonly SliceDeadlines _deadlines;
 
         // The next slice clears the trap flag, so an armed completion cannot carry over.
         private const int CompletionGraceMilliseconds = 10;
@@ -513,6 +509,7 @@ namespace Brovan.Core.Emulation
 
             _pool = new ProcessorPool(this);
             _gate = new GuestEntryGate(this, _pool);
+            _deadlines = new SliceDeadlines(_pool, processor => CancelRun((VirtualProcessor)processor), "WhpSliceDeadlines");
             _paging = new GuestPaging(this, _gate, _mappedPages, WhpConstants.InternalPageTableBase);
             FreeSite freeSite = new FreeSite(this);
             _frees = new BackingFrees<BackingAllocation>(_backings, freeSite);
@@ -1060,7 +1057,7 @@ namespace Brovan.Core.Emulation
             }
         }
 
-        // Slice deadlines are enforced from a 1 ms sleep loop, which the default 15.6 ms system timer
+        // MMIO regions are refreshed from a 1 ms sleep loop, which the default 15.6 ms system timer
         // would stretch to 16 ms; the request is per process and released with the partition.
         private const uint MaintenanceTimerPeriodMs = 1;
 
@@ -1094,53 +1091,11 @@ namespace Brovan.Core.Emulation
                         RefreshMmioRegion(_mmioRegions[i]);
                 }
 
-                EnforceSliceDeadlines();
-
                 Thread.Sleep(1);
             }
         }
 
-        public bool TryLimitSlice(int microseconds)
-        {
-            VirtualProcessor vp = CurrentVp;
-            long limit = Stopwatch.GetTimestamp() + (Stopwatch.Frequency * microseconds) / 1_000_000;
-            while (true)
-            {
-                long deadline = Volatile.Read(ref vp.SliceDeadlineTimestamp);
-                if (deadline == 0)
-                    return false;
-                if (limit >= deadline)
-                    return true;
-                if (Interlocked.CompareExchange(ref vp.SliceDeadlineTimestamp, limit, deadline) == deadline)
-                    return true;
-            }
-        }
-
-        private void EnforceSliceDeadlines()
-        {
-            if (Disposed || Disposing)
-                return;
-
-            GuestProcessor[] processors = _pool.Snapshot;
-            long now = Stopwatch.GetTimestamp();
-            for (int i = 0; i < processors.Length; i++)
-            {
-                VirtualProcessor vp = (VirtualProcessor)processors[i];
-
-                // Emulate arms the generation first, so reading it second keeps the pair consistent.
-                long deadline = Volatile.Read(ref vp.SliceDeadlineTimestamp);
-                long generation = Volatile.Read(ref vp.SliceGeneration);
-                if (deadline == 0 || now < deadline)
-                    continue;
-
-                if (Interlocked.CompareExchange(ref vp.SliceDeadlineTimestamp, 0, deadline) != deadline)
-                    continue;
-
-                // Naming the slice that ran out keeps a late cancel from ending the one that replaced it.
-                Volatile.Write(ref vp.SliceExpiredGeneration, generation);
-                CancelRun(vp);
-            }
-        }
+        public bool TryLimitSlice(int microseconds) => _deadlines.TryLimit(CurrentVp, microseconds);
 
         private void CancelRun(VirtualProcessor vp)
         {
@@ -1571,14 +1526,10 @@ namespace Brovan.Core.Emulation
             vp.HostThreadId = Environment.CurrentManagedThreadId;
             vp.SingleStepRequested = count == 1;
 
-            long SliceGeneration = Interlocked.Increment(ref vp.SliceGeneration);
+            long SliceGeneration = SliceDeadlines.BeginSlice(vp);
 
             if (count != 0)
-            {
-                EnsureMaintenanceThread();
-                Volatile.Write(ref vp.SliceDeadlineTimestamp,
-                    Stopwatch.GetTimestamp() + (Stopwatch.Frequency * BoundedSliceMilliseconds) / 1000);
-            }
+                _deadlines.Arm(vp);
 
             if (vp.SingleStepRequested)
             {
@@ -1596,7 +1547,7 @@ namespace Brovan.Core.Emulation
 
                 while (true)
                 {
-                    if (vp.StopRequested || Volatile.Read(ref vp.SliceExpiredGeneration) == SliceGeneration)
+                    if (vp.StopRequested || SliceDeadlines.HasExpired(vp, SliceGeneration))
                     {
                         if (!vp.CompletionActive)
                         {
@@ -1652,7 +1603,7 @@ namespace Brovan.Core.Emulation
                                 if (HandleHltExit(vp, vp.Regs.Rip, Spilled: false)) continue;
                                 return _error == WhpErrors.Ok;
                             }
-                            if (Volatile.Read(ref vp.SliceExpiredGeneration) == SliceGeneration && !vp.CompletionActive)
+                            if (SliceDeadlines.HasExpired(vp, SliceGeneration) && !vp.CompletionActive)
                             {
                                 _error = WhpErrors.Ok;
                                 return true;
@@ -1680,7 +1631,7 @@ namespace Brovan.Core.Emulation
             }
             finally
             {
-                Volatile.Write(ref vp.SliceDeadlineTimestamp, 0);
+                SliceDeadlines.Disarm(vp);
 
                 if (vp.ReturnPending != PendingReturn.None)
                     AbandonReturn(vp);
@@ -1972,6 +1923,9 @@ namespace Brovan.Core.Emulation
         public void Dispose()
         {
             if (Interlocked.Exchange(ref _disposing, 1) == 1) return;
+
+            // An expiry cancels through the partition lock and the partition, so it ends before either goes.
+            _deadlines.Dispose();
 
             lock (_mmioLock)
             {
