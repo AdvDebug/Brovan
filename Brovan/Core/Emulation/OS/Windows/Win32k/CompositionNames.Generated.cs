@@ -3,8 +3,8 @@
 //
 // Set22000_258: 46 versions, extracted, not run
 // Set22621_169: 33 versions, extracted, not run
-// Set26100_8972: 5 versions, extracted, not run
-// Set28000_2605: 2 versions, extracted, not run
+// Set26100_8972: 6 versions, extracted, not run
+// Set28000_2605: 3 versions, extracted, not run
 //
 // Left out:
 //   28000.1896: no public PDB
@@ -162,12 +162,14 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             (26100, 9549) => Set26100_8972,
             (26100, 9818) => Set26100_8972,
             (26100, 10068) => Set26100_8972,
+            (26100, 10248) => Set26100_8972,
             (28000, 1761) => Set22000_258,
             (28000, 1830) => Set22000_258,
             (28000, 2179) => Set22000_258,
             (28000, 2525) => Set22000_258,
             (28000, 2605) => Set28000_2605,
             (28000, 3086) => Set28000_2605,
+            (28000, 3365) => Set28000_2605,
             _ => null,
         };
     }
