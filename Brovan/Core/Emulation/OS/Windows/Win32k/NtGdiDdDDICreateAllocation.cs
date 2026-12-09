@@ -159,7 +159,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
             if (Instance.WinHelper.WriteUInt32(InfoPtr, Handle) && Instance.WinHelper.WriteUInt64(InfoPtr + (ulong)OffsetGpuAddress, 0)
                 && Instance.WinHelper.WriteUInt32(ArgumentsPtr + OffsetResource, Resource?.Handle ?? 0)
-                && Instance.WinHelper.WriteUInt32(ArgumentsPtr + OffsetGlobalShare, Resource?.SharedFrom?.GlobalName.Handle ?? 0)
+                && Instance.WinHelper.WriteUInt32(ArgumentsPtr + OffsetGlobalShare, Resource?.SharedFrom?.GlobalName.GlobalHandle ?? 0)
                 && (!Wide || Instance.WinHelper.WriteUInt32(ArgumentsPtr + (ulong)OffsetFlags, Flags | FlagZeroed)))
                 return NTSTATUS.STATUS_SUCCESS;
 

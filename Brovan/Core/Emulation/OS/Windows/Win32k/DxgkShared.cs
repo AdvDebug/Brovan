@@ -286,7 +286,12 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
     // A D3DKMT global share handle. It names its resource and does not hold it.
     internal sealed class DxgkGlobalShare : DxgkObject
     {
+        // NT: a global share handle has 2 in its low six bits, and lookups ignore those bits.
+        private const uint GlobalHandleTag = 2;
+
         internal DxgkSharedResource Resource;
+
+        internal uint GlobalHandle => Handle | GlobalHandleTag;
 
         internal override void Release(BinaryEmulator Instance, DxgkProcess Process) => Resource.GlobalName = null;
     }

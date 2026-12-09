@@ -47,7 +47,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
         internal override string TypeName => "DxgkRedirectionSurface";
 
-        internal uint GlobalHandle => Resource.GlobalName?.Handle ?? 0;
+        internal uint GlobalHandle => Resource.GlobalName?.GlobalHandle ?? 0;
 
         // NT gives a surface id here.
         internal ulong UpdateId => GlobalHandle;
