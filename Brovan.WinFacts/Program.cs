@@ -11,6 +11,7 @@ namespace Brovan.WinFacts
             "  Brovan.WinFacts update --unicorn <library> [--root <repository>] [--group <name>] [--versions <build.revision,...>]\n" +
             "                         [--store <symbol store>] [--cache <directory>] [--report <file>] [--write subset]\n" +
             "  Brovan.WinFacts groups\n" +
+            "  Brovan.WinFacts privileges [--root <repository>] <defltbase.inf> <ntdll.dll> [<defltbase.inf> <ntdll.dll> ...]\n" +
             "  Brovan.WinFacts dis <image> <pdb> <symbol prefix>\n" +
             "  Brovan.WinFacts probe <image> <pdb> [symbol prefix ...]";
 
@@ -25,6 +26,8 @@ namespace Brovan.WinFacts
                         Console.WriteLine($"{Group.Name} {Group.OutputPath}");
 
                     return 0;
+                case "privileges":
+                    return Privileges(Args);
                 case "dis" when Args.Length == 4:
                     return Disassemble(Args);
                 case "probe" when Args.Length >= 3:
@@ -60,6 +63,19 @@ namespace Brovan.WinFacts
             bool Write = Options.GetValueOrDefault("write") == "subset";
             return Engine.Update(new UpdateOptions(Options.GetValueOrDefault("group"), Options.GetValueOrDefault("root", "."),
                 Options.GetValueOrDefault("store"), Options.GetValueOrDefault("cache"), Options.GetValueOrDefault("report"), Versions, Write));
+        }
+
+        private static int Privileges(string[] Args)
+        {
+            bool HasRoot = Args.Length > 2 && Args[1] == "--root";
+            string[] Files = Args[(HasRoot ? 3 : 1)..];
+            if (Files.Length == 0 || Files.Length % 2 != 0)
+            {
+                Console.Error.WriteLine(Usage);
+                return 2;
+            }
+
+            return Rules.PrivilegeRightsTable.Write(HasRoot ? Args[2] : ".", Files);
         }
 
         private static int Probe(string[] Args)

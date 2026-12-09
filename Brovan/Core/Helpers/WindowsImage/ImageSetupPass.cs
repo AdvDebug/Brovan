@@ -91,12 +91,13 @@ namespace Brovan.Core.Helpers.WindowsImage
             bool InSection = false;
             foreach (string RawLine in Text.Split('\n'))
             {
-                string Line = WithoutInfComment(RawLine).Trim();
-                if (Line.StartsWith('['))
+                if (InfSyntax.TryGetSection(RawLine, out string Section))
                 {
-                    InSection = Line.Equals(PrivilegeRightsSection, StringComparison.OrdinalIgnoreCase);
+                    InSection = Section.Equals(PrivilegeRightsSection, StringComparison.OrdinalIgnoreCase);
                     continue;
                 }
+
+                string Line = InfSyntax.WithoutComment(RawLine).Trim();
 
                 int Assign = Line.IndexOf('=');
                 if (!InSection || Assign <= 0)
@@ -125,21 +126,6 @@ namespace Brovan.Core.Helpers.WindowsImage
             }
 
             return Grants.Count != 0;
-        }
-
-        // INF: a semicolon outside double quotes starts a comment.
-        private static string WithoutInfComment(string Line)
-        {
-            bool Quoted = false;
-            for (int Index = 0; Index < Line.Length; Index++)
-            {
-                if (Line[Index] == '"')
-                    Quoted = !Quoted;
-                else if (Line[Index] == ';' && !Quoted)
-                    return Line.Substring(0, Index);
-            }
-
-            return Line;
         }
 
         // INF: commas outside double quotes split fields, and two double quotes inside a quoted string stand for one.
