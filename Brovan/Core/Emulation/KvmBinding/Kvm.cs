@@ -179,12 +179,8 @@ namespace Brovan.Core.Emulation
         private static int _kickSignal;
         private static PosixSignalRegistration _kickRegistration;
 
-        private readonly List<MemoryHookEntry> _memoryHooks = new();
+        private readonly HookTable _hooks = new();
         private readonly List<MmioRegion> _mmioRegions = new();
-        private InstructionHookEntry _syscallHook;
-        private readonly List<InstructionHookEntry> _instructionHooks = new();
-        private readonly List<InterruptHookEntry> _interruptHooks = new();
-        private readonly List<IntPtr> _liveHookHandles = new();
 
         private bool _hasCpuIdHook;
         private bool _hasInvalidHook;
@@ -228,32 +224,12 @@ namespace Brovan.Core.Emulation
             public ulong End;
         }
 
-        private sealed class MemoryHookEntry
-        {
-            public ulong Begin;
-            public ulong End;
-            public BackendHookType Type;
-            public MemoryHookCallback Callback;
-        }
-
         private sealed class MmioRegion
         {
             public ulong Address;
             public ulong Size;
             public MmioReadCallback ReadCallback;
             public MmioWriteCallback WriteCallback;
-        }
-
-        private sealed class InstructionHookEntry
-        {
-            public BackendInstructionHook Type;
-            public InstructionHookCallback Callback;
-            public InstructionBoolHookCallback BoolCallback;
-        }
-
-        private sealed class InterruptHookEntry
-        {
-            public InterruptHookCallback Callback;
         }
 
         private enum GpRegisterName
@@ -1569,53 +1545,22 @@ namespace Brovan.Core.Emulation
             }
         }
 
-        private const BackendHookType FaultMemoryHookTypes =
-            BackendHookType.MemoryUnmapped | BackendHookType.MemoryProtected;
-
-        private const BackendHookType TrappedMemoryHookTypes =
-            BackendHookType.MemoryRead | BackendHookType.MemoryWrite | BackendHookType.MemoryReadAfter;
-
-        private const BackendHookType SupportedMemoryHookTypes =
-            FaultMemoryHookTypes | TrappedMemoryHookTypes;
-
-        private static bool IsUnboundedRange(ulong begin, ulong end) => end == 0 || end < begin;
-
-        // Hooks change only while no worker runs a slice, so the exits read the hook lists without a lock.
         public IntPtr AddMemoryHook(ulong begin, ulong end, BackendHookType hookType, MemoryHookCallback callback)
         {
             if (callback == null) return IntPtr.Zero;
             if (DisposedCheck()) return IntPtr.Zero;
-            if (NoHooks && (hookType & FaultMemoryHookTypes) == 0)
+
+            IntPtr hook = _hooks.AddMemory(begin, end, hookType, callback, NoHooks, out HookAddResult result);
+            if (result != HookAddResult.Added)
             {
-                _error = KvmErrors.Ok;
+                _error = result == HookAddResult.Ignored ? KvmErrors.Ok : KvmErrors.HookError;
                 return IntPtr.Zero;
             }
 
-            if ((hookType & ~SupportedMemoryHookTypes) != 0)
-            {
-                _error = KvmErrors.HookError;
-                return IntPtr.Zero;
-            }
-
-            if ((hookType & TrappedMemoryHookTypes) != 0 && IsUnboundedRange(begin, end))
-            {
-                _error = KvmErrors.HookError;
-                return IntPtr.Zero;
-            }
-
-            MemoryHookEntry entry = new MemoryHookEntry
-            {
-                Begin = begin,
-                End = end,
-                Type = hookType,
-                Callback = callback
-            };
-            _memoryHooks.Add(entry);
-
-            if ((hookType & TrappedMemoryHookTypes) != 0)
+            if ((hookType & HookTable.TrappedMemoryTypes) != 0)
                 RefreshTrappedPages();
 
-            return PinHookEntry(entry);
+            return hook;
         }
 
         private void RefreshTrappedPages()
@@ -1623,13 +1568,14 @@ namespace Brovan.Core.Emulation
             using RankedLock.Scope mappingHold = _paging.LockMappings();
             _trappedPages.Clear();
 
-            for (int i = 0; i < _memoryHooks.Count; i++)
+            IReadOnlyList<MemoryHookEntry> hooks = _hooks.Memory;
+            for (int i = 0; i < hooks.Count; i++)
             {
-                MemoryHookEntry entry = _memoryHooks[i];
-                if ((entry.Type & TrappedMemoryHookTypes) == 0) continue;
-                if (IsUnboundedRange(entry.Begin, entry.End)) continue;
+                MemoryHookEntry entry = hooks[i];
+                if ((entry.Type & HookTable.TrappedMemoryTypes) == 0) continue;
+                if (HookTable.IsUnboundedRange(entry.Begin, entry.End)) continue;
 
-                bool writeOnly = (entry.Type & TrappedMemoryHookTypes) == BackendHookType.MemoryWrite;
+                bool writeOnly = (entry.Type & HookTable.TrappedMemoryTypes) == BackendHookType.MemoryWrite;
                 ulong first = entry.Begin & ~KvmConstants.PageMask;
                 ulong last = entry.End & ~KvmConstants.PageMask;
                 for (ulong page = first; page <= last; page += KvmConstants.PageSize)
@@ -1643,9 +1589,8 @@ namespace Brovan.Core.Emulation
         public IntPtr AddCodeHook(ulong begin, ulong end, CodeHookCallback callback)
         {
             if (DisposedCheck()) return IntPtr.Zero;
-            if (NoHooks) { _error = KvmErrors.Ok; return IntPtr.Zero; }
 
-            _error = KvmErrors.HookError;
+            _error = HookTable.AddCode(NoHooks) == HookAddResult.Ignored ? KvmErrors.Ok : KvmErrors.HookError;
             return IntPtr.Zero;
         }
 
@@ -1654,9 +1599,7 @@ namespace Brovan.Core.Emulation
             if (callback == null) return IntPtr.Zero;
             if (DisposedCheck()) return IntPtr.Zero;
 
-            InterruptHookEntry entry = new InterruptHookEntry { Callback = callback };
-            _interruptHooks.Add(entry);
-            return PinHookEntry(entry);
+            return _hooks.AddInterrupt(callback);
         }
 
         public IntPtr AddInstructionHook(BackendInstructionHook instruction, InstructionHookCallback callback)
@@ -1664,18 +1607,10 @@ namespace Brovan.Core.Emulation
             if (callback == null) return IntPtr.Zero;
             if (DisposedCheck()) return IntPtr.Zero;
 
-            InstructionHookEntry entry = new InstructionHookEntry { Type = instruction, Callback = callback };
-            if (instruction == BackendInstructionHook.Syscall)
-            {
-                if (_syscallHook != null) UnpinHookEntry(_syscallHook);
-                _syscallHook = entry;
-            }
-            else
-            {
-                _instructionHooks.Add(entry);
+            IntPtr hook = _hooks.AddInstruction(instruction, callback);
+            if (instruction != BackendInstructionHook.Syscall)
                 RefreshInstructionHookFlags();
-            }
-            return PinHookEntry(entry);
+            return hook;
         }
 
         public IntPtr AddInstructionBoolHook(BackendInstructionHook instruction, InstructionBoolHookCallback callback)
@@ -1683,54 +1618,31 @@ namespace Brovan.Core.Emulation
             if (callback == null) return IntPtr.Zero;
             if (DisposedCheck()) return IntPtr.Zero;
 
-            InstructionHookEntry entry = new InstructionHookEntry { Type = instruction, BoolCallback = callback };
-            _instructionHooks.Add(entry);
+            IntPtr hook = _hooks.AddInstructionBool(instruction, callback);
             RefreshInstructionHookFlags();
-            return PinHookEntry(entry);
+            return hook;
         }
 
         public bool RemoveHook(IntPtr hook)
         {
-            for (int i = 0; i < _liveHookHandles.Count; i++)
+            if (!_hooks.Remove(hook, out object removed))
             {
-                if (_liveHookHandles[i] != hook) continue;
-
-                GCHandle handle = GCHandle.FromIntPtr(hook);
-                object target = handle.Target;
-                handle.Free();
-                _liveHookHandles.RemoveAt(i);
-
-                switch (target)
-                {
-                    case MemoryHookEntry mem:
-                        _memoryHooks.Remove(mem);
-                        if ((mem.Type & TrappedMemoryHookTypes) != 0) RefreshTrappedPages();
-                        break;
-                    case InterruptHookEntry intr: _interruptHooks.Remove(intr); break;
-                    case InstructionHookEntry ins:
-                        _instructionHooks.Remove(ins);
-                        if (ReferenceEquals(_syscallHook, ins)) _syscallHook = null;
-                        RefreshInstructionHookFlags();
-                        break;
-                }
-
-                _error = KvmErrors.Ok;
-                return true;
+                _error = KvmErrors.HookError;
+                return false;
             }
 
-            _error = KvmErrors.HookError;
-            return false;
+            if (removed is MemoryHookEntry memory && (memory.Type & HookTable.TrappedMemoryTypes) != 0)
+                RefreshTrappedPages();
+            else if (removed is InstructionHookEntry)
+                RefreshInstructionHookFlags();
+
+            _error = KvmErrors.Ok;
+            return true;
         }
 
         public bool RemoveHooks()
         {
-            foreach (IntPtr ptr in _liveHookHandles)
-                GCHandle.FromIntPtr(ptr).Free();
-            _liveHookHandles.Clear();
-            _memoryHooks.Clear();
-            _instructionHooks.Clear();
-            _interruptHooks.Clear();
-            _syscallHook = null;
+            _hooks.Clear();
             RefreshInstructionHookFlags();
 
             if (_trappedPages.Count > 0 && !Disposing)
@@ -2230,28 +2142,6 @@ namespace Brovan.Core.Emulation
 
         private static unsafe ref LinuxKvmRun GetRunRef(VirtualProcessor vp)
             => ref Unsafe.AsRef<LinuxKvmRun>((void*)vp.RunPtr);
-
-        private IntPtr PinHookEntry(object entry)
-        {
-            GCHandle handle = GCHandle.Alloc(entry, GCHandleType.Normal);
-            IntPtr ptr = (IntPtr)GCHandle.ToIntPtr(handle);
-            _liveHookHandles.Add(ptr);
-            return ptr;
-        }
-
-        private void UnpinHookEntry(object entry)
-        {
-            for (int i = 0; i < _liveHookHandles.Count; i++)
-            {
-                GCHandle h = GCHandle.FromIntPtr(_liveHookHandles[i]);
-                if (ReferenceEquals(h.Target, entry))
-                {
-                    h.Free();
-                    _liveHookHandles.RemoveAt(i);
-                    return;
-                }
-            }
-        }
 
         private void EnsurePlatformSupport()
         {
@@ -3485,18 +3375,8 @@ namespace Brovan.Core.Emulation
 
         private void RefreshInstructionHookFlags()
         {
-            _hasCpuIdHook = false;
-            _hasInvalidHook = false;
-
-            for (int i = 0; i < _instructionHooks.Count; i++)
-            {
-                switch (_instructionHooks[i].Type)
-                {
-                    case BackendInstructionHook.CpuId: _hasCpuIdHook = true; break;
-                    case BackendInstructionHook.Invalid: _hasInvalidHook = true; break;
-                }
-            }
-
+            _hasCpuIdHook = _hooks.HasInstructionHook(BackendInstructionHook.CpuId);
+            _hasInvalidHook = _hooks.HasInstructionHook(BackendInstructionHook.Invalid);
             _scanPreRunInstructions = _hasCpuIdHook || _hasInvalidHook;
         }
 
@@ -3510,27 +3390,7 @@ namespace Brovan.Core.Emulation
         private bool HandleInstructionHook(BackendInstructionHook type, ulong instructionSize)
         {
             ulong rip = ReadRegister(Registers.UC_X86_REG_RIP);
-            bool handled = false;
-            bool skip = false;
-
-            for (int i = 0; i < _instructionHooks.Count; i++)
-            {
-                InstructionHookEntry entry = _instructionHooks[i];
-                if (entry.Type != type) continue;
-
-                handled = true;
-                if (entry.Callback != null)
-                {
-                    entry.Callback();
-                    skip = true;
-                }
-                else if (entry.BoolCallback != null)
-                {
-                    if (entry.BoolCallback()) skip = true;
-                }
-            }
-
-            if (handled && skip)
+            if (_hooks.InvokeInstruction(type))
             {
                 if (ReadRegister(Registers.UC_X86_REG_RIP) == rip)
                     AdvanceRip(instructionSize);
@@ -3539,27 +3399,13 @@ namespace Brovan.Core.Emulation
             return false;
         }
 
-        private bool HandleInvalidInstructionHook()
-        {
-            bool consumed = false;
-
-            for (int i = 0; i < _instructionHooks.Count; i++)
-            {
-                InstructionHookEntry entry = _instructionHooks[i];
-                if (entry.Type != BackendInstructionHook.Invalid) continue;
-
-                if (entry.Callback != null) { entry.Callback(); consumed = true; }
-                else if (entry.BoolCallback != null) { if (entry.BoolCallback()) consumed = true; }
-            }
-
-            return consumed;
-        }
+        private bool HandleInvalidInstructionHook() => _hooks.InvokeInstruction(BackendInstructionHook.Invalid);
 
         private bool HandleHltExit(VirtualProcessor vp)
         {
             ulong rip = ReadRegister(Registers.UC_X86_REG_RIP);
 
-            if (_guest64 && _syscallHook != null && rip == vp.SyscallStubGpa + _guestKernel.Layout.ResumeOffset)
+            if (_guest64 && _hooks.Syscall != null && rip == vp.SyscallStubGpa + _guestKernel.Layout.ResumeOffset)
             {
                 if (HandleSyscallTrap()) return true;
                 _error = KvmErrors.Ok;
@@ -3667,22 +3513,7 @@ namespace Brovan.Core.Emulation
                 ? (isWrite != 0 ? BackendMemoryAccessType.WriteProtected : BackendMemoryAccessType.ReadProtected)
                 : (isWrite != 0 ? BackendMemoryAccessType.WriteUnmapped : BackendMemoryAccessType.ReadUnmapped);
 
-            bool hookRan = false;
-            bool handled = false;
-            for (int i = 0; i < _memoryHooks.Count; i++)
-            {
-                MemoryHookEntry entry = _memoryHooks[i];
-                if ((entry.Type & required) == 0) continue;
-                if (entry.End == 0 || entry.End < entry.Begin || (entry.Begin <= physAddr && entry.End >= physAddr))
-                {
-                    hookRan = true;
-                    if (entry.Callback(type, physAddr, len, isWrite != 0 ? mmio.Data : 0))
-                    {
-                        handled = true;
-                        break;
-                    }
-                }
-            }
+            bool handled = _hooks.InvokeFault(required, type, physAddr, len, isWrite != 0 ? mmio.Data : 0, out bool hookRan);
 
             // A guard page hook makes the page accessible and returns false. KVM does not retry, so the
             // access is applied here.
@@ -3725,26 +3556,12 @@ namespace Brovan.Core.Emulation
             BackendHookType required = isWrite ? BackendHookType.MemoryWrite : BackendHookType.MemoryRead;
             BackendMemoryAccessType type = isWrite ? BackendMemoryAccessType.Write : BackendMemoryAccessType.Read;
 
-            for (int i = 0; i < _memoryHooks.Count; i++)
-            {
-                MemoryHookEntry entry = _memoryHooks[i];
-                if ((entry.Type & required) == 0) continue;
-                if (entry.Begin > physAddr || entry.End < physAddr) continue;
-                entry.Callback(type, physAddr, len, isWrite ? mmio.Data : 0);
-            }
+            _hooks.InvokeAccess(required, type, physAddr, len, isWrite ? mmio.Data : 0);
 
             CompleteMmioAccess(ref mmio);
 
             if (!isWrite)
-            {
-                for (int i = 0; i < _memoryHooks.Count; i++)
-                {
-                    MemoryHookEntry entry = _memoryHooks[i];
-                    if ((entry.Type & BackendHookType.MemoryReadAfter) == 0) continue;
-                    if (entry.Begin > physAddr || entry.End < physAddr) continue;
-                    entry.Callback(BackendMemoryAccessType.ReadAfter, physAddr, len, mmio.Data);
-                }
-            }
+                _hooks.InvokeAccess(BackendHookType.MemoryReadAfter, BackendMemoryAccessType.ReadAfter, physAddr, len, mmio.Data);
 
             return true;
         }
@@ -3799,17 +3616,8 @@ namespace Brovan.Core.Emulation
                 else
                     type = mapped ? BackendMemoryAccessType.ReadProtected : BackendMemoryAccessType.ReadUnmapped;
 
-                bool hookRan = false;
-                for (int i = 0; i < _memoryHooks.Count; i++)
-                {
-                    MemoryHookEntry entry = _memoryHooks[i];
-                    if ((entry.Type & (BackendHookType.MemoryUnmapped | BackendHookType.MemoryProtected)) == 0) continue;
-                    if (entry.End == 0 || entry.End < entry.Begin || (entry.Begin <= faultAddress && entry.End >= faultAddress))
-                    {
-                        hookRan = true;
-                        if (entry.Callback(type, faultAddress, 1, 0)) return true;
-                    }
-                }
+                if (_hooks.InvokeFault(HookTable.FaultMemoryTypes, type, faultAddress, 1, 0, out bool hookRan))
+                    return true;
 
                 // A guard page hook makes the page accessible and returns false. Retry the access.
                 if (hookRan && IsPageAccessible(faultPage, write))
@@ -3822,11 +3630,7 @@ namespace Brovan.Core.Emulation
             }
 
             CurrentVp.InterruptErrorCode = errorCode;
-            bool handled = false;
-            for (int i = 0; i < _interruptHooks.Count; i++)
-                handled |= _interruptHooks[i].Callback(exception);
-
-            return handled || (_interruptHooks.Count != 0 && exception >= KvmConstants.FirstSoftwareInterruptVector);
+            return _hooks.InvokeInterrupt(exception);
         }
 
         public uint InterruptErrorCode => CurrentVp.InterruptErrorCode;
@@ -4015,15 +3819,13 @@ namespace Brovan.Core.Emulation
         {
             uint exception = run.Exit.Debug.Exception;
             CurrentVp.InterruptErrorCode = 0;
-            for (int i = 0; i < _interruptHooks.Count; i++)
-                _interruptHooks[i].Callback(exception);
-
-            return _interruptHooks.Count != 0;
+            _hooks.InvokeInterrupt(exception);
+            return _hooks.HasInterruptHooks;
         }
 
         private bool HandleSyscallTrap()
         {
-            if (_syscallHook == null) return false;
+            if (_hooks.Syscall == null) return false;
 
             ref LinuxKvmRegisters regs = ref GetRegistersRef();
 
@@ -4038,8 +3840,7 @@ namespace Brovan.Core.Emulation
             MarkRegistersDirty();
             ReturnThroughSyscallTrapPage(CurrentVp);
 
-            if (_syscallHook.Callback != null) _syscallHook.Callback();
-            else if (_syscallHook.BoolCallback != null) _syscallHook.BoolCallback();
+            _hooks.InvokeSyscall();
 
             regs = ref GetRegistersRef();
             if (regs.Rip == preSyscallRip)

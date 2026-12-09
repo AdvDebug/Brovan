@@ -166,7 +166,6 @@ namespace Brovan.Core.Emulation
         public const ushort GdtLimit = 0x6F;
 
         public const int ExceptionVectorCount = 256;
-        public const uint FirstSoftwareInterruptVector = 32;
         public const ulong ExceptionStubStride = 8;
     }
 }
