@@ -2390,7 +2390,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         }
 
         // DIB_PAL_COLORS tables name entries of the DC palette, which Brovan does not model.
-        private static bool TryReadDibColors(BinaryEmulator Instance, in DibHeader Header, uint Usage, Span<uint> Colors, out int Count)
+        internal static bool TryReadDibColors(BinaryEmulator Instance, in DibHeader Header, uint Usage, Span<uint> Colors, out int Count)
         {
             Count = 0;
             if (Usage != DIB_RGB_COLORS)
@@ -2528,6 +2528,15 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             long BufferRows, int DestX, int DestY, int DestWidth, int DestHeight, int SourceX, long SourceTop, int SourceWidth,
             int SourceHeight, uint Rop, out bool Drawn)
         {
+            return TryDrawDibRect(Instance, Hdc, default, BitsAddress, Header, Usage, BufferRows, DestX, DestY, DestWidth, DestHeight,
+                SourceX, SourceTop, SourceWidth, SourceHeight, Rop, out Drawn);
+        }
+
+        // A Target with bits is drawn into directly, with no DC.
+        private static bool TryDrawDibRect(BinaryEmulator Instance, ulong Hdc, in Win32kBitmap Target, ulong BitsAddress, in DibHeader Header,
+            uint Usage, long BufferRows, int DestX, int DestY, int DestWidth, int DestHeight, int SourceX, long SourceTop, int SourceWidth,
+            int SourceHeight, uint Rop, out bool Drawn)
+        {
             Drawn = false;
             if (!IsBlitExtentValid(DestWidth, DestHeight) || !IsBlitExtentValid(SourceWidth, SourceHeight))
                 return false;
@@ -2554,9 +2563,16 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                     return false;
 
                 Drawn = true;
-                return DestRight <= DestLeft || DestBottom <= DestTop || DestRight > int.MaxValue || DestBottom > int.MaxValue
-                    || BlitBlockToDc(Instance, Hdc, (int)DestLeft, (int)DestTop, (int)(DestRight - DestLeft), (int)(DestBottom - DestTop),
-                        Block, BlockWidth, BlockHeight, Rop);
+                if (DestRight <= DestLeft || DestBottom <= DestTop || DestRight > int.MaxValue || DestBottom > int.MaxValue)
+                    return true;
+
+                int X = (int)DestLeft;
+                int Y = (int)DestTop;
+                int Width = (int)(DestRight - DestLeft);
+                int Height = (int)(DestBottom - DestTop);
+                return Target.BitsAddress != 0
+                    ? TryBlitBlockIntoBitmap(Instance, Target, X, Y, Width, Height, Block, BlockWidth, BlockHeight, Rop, 0)
+                    : BlitBlockToDc(Instance, Hdc, X, Y, Width, Height, Block, BlockWidth, BlockHeight, Rop);
             }
             finally
             {
@@ -2570,6 +2586,15 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             long SourceTop = GetDibSourceTop(StartScan, Scans, SourceY, Height);
             return TryDrawDibRect(Instance, Hdc, BitsAddress, Header, Usage, Scans, DestX, DestY, Width, Height, SourceX, SourceTop,
                 Width, Height, SrcCopyRop, out _);
+        }
+
+        // NT: GrepSetDIBits draws the whole DIB at the top left of the bitmap.
+        internal static bool TrySetDibBitsToBitmap(BinaryEmulator Instance, in Win32kBitmap Bitmap, uint StartScan, uint Scans,
+            ulong BitsAddress, in DibHeader Header, uint Usage)
+        {
+            long SourceTop = GetDibSourceTop(StartScan, Scans, 0, Header.Rows);
+            return Bitmap.BitsAddress != 0 && TryDrawDibRect(Instance, 0, Bitmap, BitsAddress, Header, Usage, Scans, 0, 0, Header.Width,
+                Header.Rows, 0, SourceTop, Header.Width, Header.Rows, SrcCopyRop, out _);
         }
 
         // Layout of the region object NtGdiCreateRectRgn builds.
