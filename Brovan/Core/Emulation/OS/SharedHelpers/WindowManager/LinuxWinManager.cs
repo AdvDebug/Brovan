@@ -1302,6 +1302,8 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
         // No compositor is assumed, so the guest draws layered windows opaque.
         public bool SupportsLayered => false;
 
+        public bool SupportsClientSurfaces => true;
+
         public void UseTopLevels()
         {
         }
@@ -2002,6 +2004,25 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
         {
             if (store != IntPtr.Zero && _xDisplay != IntPtr.Zero)
                 X11.XFreePixmap(_xDisplay, store);
+        }
+
+        // Created with no input selected, so its events go to the parent.
+        private IntPtr CreateSurfaceWindow(IntPtr parent, int x, int y, int width, int height)
+        {
+            if (_xDisplay == IntPtr.Zero || parent == IntPtr.Zero)
+                return IntPtr.Zero;
+
+            IntPtr window = X11.XCreateSimpleWindow(_xDisplay, parent, x, y, (uint)Math.Max(width, 1), (uint)Math.Max(height, 1), 0,
+                _blackPixel, _blackPixel);
+            if (window == IntPtr.Zero)
+                return IntPtr.Zero;
+
+            X11.XSetWindowBackgroundPixmap(_xDisplay, window, IntPtr.Zero);
+            X11.XMapWindow(_xDisplay, window);
+
+            // The swapchain names the window on another connection.
+            X11.XFlush(_xDisplay);
+            return window;
         }
 
         // With no background the server does not clear an exposed area before the store fills it.
@@ -2913,6 +2934,55 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
 
             public void EndPresentation()
             {
+            }
+
+            public bool TryCreateClientSurface(int x, int y, int width, int height, out IPresentationSurface surface)
+            {
+                surface = null;
+                if (_window == IntPtr.Zero)
+                    return false;
+
+                IntPtr child = _manager.CreateSurfaceWindow(_window, x, y, width, height);
+                if (child == IntPtr.Zero)
+                    return false;
+
+                surface = new ClientSurface(this, child);
+                return true;
+            }
+
+            private sealed class ClientSurface : IPresentationSurface
+            {
+                private readonly LinuxTopLevel _parent;
+                private IntPtr _window;
+
+                internal ClientSurface(LinuxTopLevel parent, IntPtr window)
+                {
+                    _parent = parent;
+                    _window = window;
+                }
+
+                public ITopLevelWindow Parent => _parent;
+
+                public IntPtr NativeHandle => _window;
+
+                public void SetBounds(int x, int y, int width, int height)
+                {
+                    if (_window == IntPtr.Zero)
+                        return;
+
+                    X11.XMoveResizeWindow(_parent._display, _window, x, y, (uint)Math.Max(width, 1), (uint)Math.Max(height, 1));
+                    X11.XFlush(_parent._display);
+                }
+
+                public void Dispose()
+                {
+                    if (_window == IntPtr.Zero)
+                        return;
+
+                    X11.XDestroyWindow(_parent._display, _window);
+                    X11.XFlush(_parent._display);
+                    _window = IntPtr.Zero;
+                }
             }
 
             public void SetFrame(uint style, uint exStyle)

@@ -14,6 +14,8 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
 
         private static readonly WindowProcDelegate WindowProcHandler = WindowProc;
         private static readonly IntPtr WindowProcPointer = Marshal.GetFunctionPointerForDelegate(WindowProcHandler);
+        private static readonly WindowProcDelegate SurfaceProcHandler = SurfaceProc;
+        private static readonly IntPtr SurfaceProcPointer = Marshal.GetFunctionPointerForDelegate(SurfaceProcHandler);
 
         private static readonly object MetricsLock = new();
         private static IntPtr _metricsDc = IntPtr.Zero;
@@ -101,6 +103,7 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
         private readonly IntPtr _instanceHandle;
         private readonly uint _threadId;
         private readonly string _className;
+        private readonly string _surfaceClassName;
 
         /// <summary>
         /// Never disposed: a guest thread can submit work while the GUI thread is tearing the display down, and
@@ -135,6 +138,8 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
         private const int GWLP_HWNDPARENT = -8;
 
         private const uint WM_DESTROY = 0x0002;
+        private const uint WM_NCHITTEST = 0x0084;
+        private const int HTTRANSPARENT = -1;
         private const uint WM_CLOSE = 0x0010;
         private const uint WM_ERASEBKGND = 0x0014;
         private const uint WM_SIZE = 0x0005;
@@ -195,6 +200,7 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
         private const uint WS_MAXIMIZE = 0x01000000;
         private const uint WS_DISABLED = 0x08000000;
         private const uint WS_CLIPSIBLINGS = 0x04000000;
+        private const uint WS_CLIPCHILDREN = 0x02000000;
 
         private const uint WS_EX_DLGMODALFRAME = 0x00000001;
         private const uint WS_EX_TOPMOST = 0x00000008;
@@ -206,6 +212,7 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
         private const uint WS_EX_APPWINDOW = 0x00040000;
         private const uint WS_EX_LAYERED = 0x00080000;
         private const uint WS_EX_NOACTIVATE = 0x08000000;
+        private const uint WS_EX_NOPARENTNOTIFY = 0x00000004;
 
         private const uint GuestFrameStyles = WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX;
         private const uint GuestFrameExStyles = WS_EX_DLGMODALFRAME | WS_EX_TOPMOST | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW
@@ -265,6 +272,7 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
             _instanceHandle = GetModuleHandleW(null);
             _threadId = GetCurrentThreadId();
             _className = $"BrovanWindow_{Guid.NewGuid():N}";
+            _surfaceClassName = $"BrovanSurface_{Guid.NewGuid():N}";
             RegisterWindowClass();
         }
 
@@ -320,6 +328,8 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
         public bool TopLevelsAvailable => true;
 
         public bool SupportsLayered => true;
+
+        public bool SupportsClientSurfaces => true;
 
         public void UseTopLevels()
         {
@@ -403,7 +413,7 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
 
         private static uint HostStyle(uint guestStyle)
         {
-            uint style = (guestStyle & GuestFrameStyles) | WS_CLIPSIBLINGS;
+            uint style = (guestStyle & GuestFrameStyles) | WS_CLIPSIBLINGS | WS_CLIPCHILDREN;
             return IsDesktopChild(guestStyle) ? style | WS_POPUP : style;
         }
 
@@ -495,6 +505,30 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
 
             if (RegisterClassExW(ref wndClass) == 0)
                 throw new InvalidOperationException("RegisterClassExW failed.");
+
+            WNDCLASSEXW surfaceClass = new()
+            {
+                cbSize = (uint)Marshal.SizeOf<WNDCLASSEXW>(),
+                lpfnWndProc = SurfaceProcPointer,
+                hInstance = _instanceHandle,
+                lpszClassName = _surfaceClassName,
+            };
+
+            if (RegisterClassExW(ref surfaceClass) == 0)
+                throw new InvalidOperationException("RegisterClassExW failed.");
+        }
+
+        private static IntPtr SurfaceProc(IntPtr hwnd, uint msg, IntPtr wParam, IntPtr lParam) =>
+            msg == WM_NCHITTEST ? HTTRANSPARENT : DefWindowProcW(hwnd, msg, wParam, lParam);
+
+        private IntPtr CreateSurfaceWindow(IntPtr parent, DpiAwareness awareness, int x, int y, int width, int height)
+        {
+            if (_disposed)
+                return IntPtr.Zero;
+
+            ApplyDpiAwareness(awareness);
+            return CreateWindowExW(unchecked((int)WS_EX_NOPARENTNOTIFY), _surfaceClassName, null, WS_CHILD | WS_CLIPSIBLINGS | WS_VISIBLE,
+                x, y, Math.Max(width, 0), Math.Max(height, 0), parent, IntPtr.Zero, _instanceHandle, IntPtr.Zero);
         }
 
         private static WindowOptions Normalize(WindowOptions options)
@@ -1415,6 +1449,7 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
             private readonly WindowsWinManager _manager;
             private readonly IntPtr _hwnd;
             private readonly ulong _guestWindow;
+            private readonly DpiAwareness _dpiAwareness;
             private bool _disposed;
             private string _title;
             private int _width;
@@ -1469,6 +1504,7 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                 _manager = manager;
                 _hwnd = hwnd;
                 _guestWindow = frame.Window;
+                _dpiAwareness = frame.DpiAwareness;
                 _title = FormatTitle(frame.Title);
                 _width = Math.Max(frame.ContentWidth, 0);
                 _height = Math.Max(frame.ContentHeight, 0);
@@ -2143,6 +2179,51 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
 
             public void EndPresentation()
             {
+            }
+
+            public bool TryCreateClientSurface(int x, int y, int width, int height, out IPresentationSurface surface)
+            {
+                surface = null;
+                if (_disposed)
+                    return false;
+
+                IntPtr child = _manager.CreateSurfaceWindow(_hwnd, _dpiAwareness, x, y, width, height);
+                if (child == IntPtr.Zero)
+                    return false;
+
+                surface = new ClientSurface(this, child);
+                return true;
+            }
+
+            private sealed class ClientSurface : IPresentationSurface
+            {
+                private readonly WindowsWindow _parent;
+                private IntPtr _hwnd;
+
+                internal ClientSurface(WindowsWindow parent, IntPtr hwnd)
+                {
+                    _parent = parent;
+                    _hwnd = hwnd;
+                }
+
+                public ITopLevelWindow Parent => _parent;
+
+                public IntPtr NativeHandle => _hwnd;
+
+                public void SetBounds(int x, int y, int width, int height)
+                {
+                    if (_hwnd != IntPtr.Zero)
+                        SetWindowPos(_hwnd, IntPtr.Zero, x, y, Math.Max(width, 0), Math.Max(height, 0), SWP_NOZORDER | SWP_NOACTIVATE);
+                }
+
+                public void Dispose()
+                {
+                    if (_hwnd == IntPtr.Zero)
+                        return;
+
+                    DestroyWindowNative(_hwnd);
+                    _hwnd = IntPtr.Zero;
+                }
             }
 
             public void Show() => Visible = true;

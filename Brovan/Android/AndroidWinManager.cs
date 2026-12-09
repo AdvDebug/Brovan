@@ -89,6 +89,8 @@ namespace Brovan.Android
 
         public bool SupportsLayered => true;
 
+        public bool SupportsClientSurfaces => false;
+
         public void UseTopLevels()
         {
             AndroidHost.TopLevelMode = true;
@@ -546,6 +548,12 @@ namespace Brovan.Android
                 Buffer.Dirty = true;
                 if (_layered != null)
                     _layered.Dirty = true;
+            }
+
+            public bool TryCreateClientSurface(int x, int y, int width, int height, out IPresentationSurface surface)
+            {
+                surface = null;
+                return false;
             }
 
             private void RenewLayer()

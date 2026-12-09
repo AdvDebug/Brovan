@@ -1310,6 +1310,19 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
         void BeginPresentation();
 
         void EndPresentation();
+
+        // A child of this window at a rectangle of its client area, owned by the caller.
+        bool TryCreateClientSurface(int x, int y, int width, int height, out IPresentationSurface surface);
+    }
+
+    // A swapchain presents to NativeHandle. The surface takes no input, so its parent gets the mouse and keeps the focus.
+    public interface IPresentationSurface : IDisposable
+    {
+        ITopLevelWindow Parent { get; }
+
+        IntPtr NativeHandle { get; }
+
+        void SetBounds(int x, int y, int width, int height);
     }
 
     public interface ITopLevelWindowHost
@@ -1317,6 +1330,8 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
         bool TopLevelsAvailable { get; }
 
         bool SupportsLayered { get; }
+
+        bool SupportsClientSurfaces { get; }
 
         void UseTopLevels();
 
