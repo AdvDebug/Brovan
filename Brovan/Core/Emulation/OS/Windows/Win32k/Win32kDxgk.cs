@@ -137,7 +137,9 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         private const string DisplayVideoSubKey = DisplayVideoRoot + @"\Video";
 
         private const int ProbeShutdownWaitMilliseconds = 2000;
-        private static Task<AdapterIdentity> DisplayProbe;
+        private readonly record struct ProbeResult(AdapterIdentity Identity, uint DxgiVendorId);
+
+        private static Task<ProbeResult> DisplayProbe;
         private static int ProbeEnded;
 
         internal static readonly GuestGpuDriver[] GuestDrivers =
@@ -238,8 +240,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         private static void PublishDriverValues(WinSysHelper WinHelper, string DriverKey, GuestGpuDriver Driver, string Directory, string Suffix)
         {
             string GuestPath = WindowsVersionInfo.SystemRoot + "\\" + Directory + "\\" + Driver.FileName;
-            string HostPath = GeneralHelper.IO.ResolveVirtualHostPath(GuestPath, BinaryFormat.PE, NativeSystemView: true);
-            if (HostPath == null || !GeneralHelper.IO.HostPathExists(HostPath))
+            if (!GeneralHelper.IO.VirtualCopyExists(GuestPath))
                 return;
 
             string Terminator = Driver.PathType == WinSysHelper.RegMultiSz ? "\0\0" : "\0";
@@ -253,17 +254,17 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         {
             if (HostDisplayGpu.Disabled)
             {
-                PublishDisplayIdentity(WinHelper, AdapterIdentity.Synthetic);
+                PublishDisplayIdentity(WinHelper, AdapterIdentity.Synthetic, 0);
                 return;
             }
 
             if (HostDisplayGpu.TryReadSessionRecord(out AdapterIdentity Recorded))
             {
-                PublishDisplayIdentity(WinHelper, Recorded);
+                PublishDisplayIdentity(WinHelper, Recorded, Recorded.VendorId);
                 return;
             }
 
-            Task<AdapterIdentity> Probe = Task.Factory.StartNew(RunProbe, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+            Task<ProbeResult> Probe = Task.Factory.StartNew(RunProbe, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
             Volatile.Write(ref DisplayProbe, Probe);
             Probe.ContinueWith(_ =>
             {
@@ -272,12 +273,13 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             }, TaskContinuationOptions.ExecuteSynchronously);
         }
 
-        private static AdapterIdentity RunProbe()
+        private static ProbeResult RunProbe()
         {
             AdapterIdentity Found = null;
+            uint DeviceVendorId = 0;
             try
             {
-                Found = HostDisplayGpu.Probe(out string Reason);
+                Found = HostDisplayGpu.Probe(out string Reason, out DeviceVendorId);
                 if (Found == null)
                     Utils.LogError($"[Win32kDxgk] The display adapter keeps the synthetic identity: {Reason}");
             }
@@ -288,7 +290,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
             if (Found != null && Volatile.Read(ref ProbeEnded) == 0)
                 HostDisplayGpu.WriteSessionRecord(Found);
-            return Found;
+            return new ProbeResult(Found, DeviceVendorId);
         }
 
         internal static void EndDisplayProbe()
@@ -301,9 +303,9 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
         internal static void PublishProbeResult(WinSysHelper WinHelper)
         {
-            Task<AdapterIdentity> Probe = Volatile.Read(ref DisplayProbe);
-            AdapterIdentity Found = Probe is { IsCompletedSuccessfully: true } ? Probe.Result : null;
-            PublishDisplayIdentity(WinHelper, Found ?? AdapterIdentity.Synthetic);
+            Task<ProbeResult> Probe = Volatile.Read(ref DisplayProbe);
+            ProbeResult Result = Probe is { IsCompletedSuccessfully: true } ? Probe.Result : default;
+            PublishDisplayIdentity(WinHelper, Result.Identity ?? AdapterIdentity.Synthetic, Result.DxgiVendorId);
         }
 
         // Call it before any output or callback, because a parked call starts again from the top.
@@ -314,7 +316,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             if (Identity != null)
                 return true;
 
-            Task<AdapterIdentity> Probe = Volatile.Read(ref DisplayProbe);
+            Task<ProbeResult> Probe = Volatile.Read(ref DisplayProbe);
             if (Probe == null || Probe.IsCompleted)
             {
                 PublishProbeResult(Instance.WinHelper);
@@ -332,12 +334,13 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             return true;
         }
 
-        private static void PublishDisplayIdentity(WinSysHelper WinHelper, AdapterIdentity Identity)
+        private static void PublishDisplayIdentity(WinSysHelper WinHelper, AdapterIdentity Identity, uint DxgiVendorId)
         {
             if (!Display.TryPublishIdentity(Identity))
                 return;
 
             WriteVideoKeys(WinHelper, Identity);
+            GuestMediaTransforms.Publish(WinHelper, DxgiVendorId);
             if (!string.IsNullOrEmpty(Identity.DriverVersion) && TryGetDriverKey(WinHelper, Display, out string DriverKey))
                 SetString(WinHelper, DriverKey, "DriverVersion", Identity.DriverVersion);
             WinHelper.DeviceNodes.TryAdd(WinHelper, BuildDisplayNode(WinHelper.DeviceNodes.Root, Identity));

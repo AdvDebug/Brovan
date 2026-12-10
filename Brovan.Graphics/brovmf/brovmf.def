@@ -1,0 +1,4 @@
+LIBRARY brovmf
+EXPORTS
+    DllGetClassObject PRIVATE
+    DllCanUnloadNow PRIVATE

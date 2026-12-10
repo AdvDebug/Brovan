@@ -130,6 +130,30 @@ jobs:
           cp -f "$shim/vulkan-1.dll" "$vfs/System32/vulkan-1.dll"
           cp -f "$shim/x86/vulkan-1.dll" "$vfs/SysWOW64/vulkan-1.dll"
 
+      - name: Build the H264 decoder MFT (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./Brovan.Graphics/brovmf/build.bat
+
+      - name: Build the H264 decoder MFT (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: sh Brovan.Graphics/brovmf/build.sh
+
+      - name: Stage the H264 decoder MFT into the published VirtualFS
+        shell: bash
+        run: |
+          mft="Brovan.Graphics/brovmf/bin"
+          vfs="artifacts/publish/${{ matrix.rid }}/VirtualFS/C/Windows"
+
+          for dll in "$mft/brovmf.dll" "$mft/x86/brovmf.dll"; do
+            [ -f "$dll" ] || { echo "error: the MFT build produced no $dll" >&2; exit 1; }
+          done
+
+          mkdir -p "$vfs/System32" "$vfs/SysWOW64"
+          cp -f "$mft/brovmf.dll" "$vfs/System32/brovmf.dll"
+          cp -f "$mft/x86/brovmf.dll" "$vfs/SysWOW64/brovmf.dll"
+
       - name: Download the guest GPU drivers
         uses: actions/download-artifact@v6
         continue-on-error: true

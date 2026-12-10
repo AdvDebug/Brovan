@@ -97,8 +97,10 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             return Best;
         }
 
-        internal static AdapterIdentity Probe(out string Reason)
+        // Guest DXGI reports the Vulkan vendor ID even when it is outside the PCI range.
+        internal static AdapterIdentity Probe(out string Reason, out uint DeviceVendorId)
         {
+            DeviceVendorId = 0;
             IntPtr Loader = BrovVulkProc.HostLoader;
             if (Loader == IntPtr.Zero || !NativeLibrary.TryGetExport(Loader, "vkGetInstanceProcAddr", out IntPtr GetProc) || GetProc == IntPtr.Zero)
             {
@@ -136,7 +138,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 }
 
                 Destroy = (delegate* unmanaged<IntPtr, void*, void>)Proc(Gipa, Instance, "vkDestroyInstance\0"u8);
-                return ProbeInstance(Gipa, Instance, out Reason);
+                return ProbeInstance(Gipa, Instance, out Reason, out DeviceVendorId);
             }
             finally
             {
@@ -224,8 +226,10 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 return Gipa(Instance, Pointer);
         }
 
-        private static AdapterIdentity ProbeInstance(delegate* unmanaged<IntPtr, byte*, IntPtr> Gipa, IntPtr Instance, out string Reason)
+        private static AdapterIdentity ProbeInstance(delegate* unmanaged<IntPtr, byte*, IntPtr> Gipa, IntPtr Instance, out string Reason,
+            out uint DeviceVendorId)
         {
+            DeviceVendorId = 0;
             delegate* unmanaged<IntPtr, uint*, IntPtr*, int> Enumerate = (delegate* unmanaged<IntPtr, uint*, IntPtr*, int>)Proc(Gipa, Instance, "vkEnumeratePhysicalDevices\0"u8);
             delegate* unmanaged<IntPtr, byte*, void> Properties2 = (delegate* unmanaged<IntPtr, byte*, void>)Proc(Gipa, Instance, "vkGetPhysicalDeviceProperties2\0"u8);
             delegate* unmanaged<IntPtr, byte*, uint*, byte*, int> Extensions = (delegate* unmanaged<IntPtr, byte*, uint*, byte*, int>)Proc(Gipa, Instance, "vkEnumerateDeviceExtensionProperties\0"u8);
@@ -289,6 +293,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             byte* Core = Properties + Properties2Properties;
             uint VendorId = *(uint*)(Core + PropertiesVendorId);
             uint DeviceId = *(uint*)(Core + PropertiesDeviceId);
+            DeviceVendorId = VendorId;
             if (VendorId > MaxPciId || DeviceId > MaxPciId)
             {
                 Reason = $"vendor 0x{VendorId:X} device 0x{DeviceId:X} is not a PCI id";

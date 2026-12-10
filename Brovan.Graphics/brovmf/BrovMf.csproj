@@ -1,0 +1,35 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+    <PropertyGroup>
+        <TargetFramework>net10.0</TargetFramework>
+        <IncludeBuildOutput>false</IncludeBuildOutput>
+        <GenerateAssemblyInfo>false</GenerateAssemblyInfo>
+        <Nullable>disable</Nullable>
+        <ProduceReferenceAssembly>false</ProduceReferenceAssembly>
+        <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+    </PropertyGroup>
+
+    <ItemGroup>
+        <Compile Include="BrovMf.marker.cs" />
+    </ItemGroup>
+
+    <ItemGroup>
+        <ProjectReference Include="..\..\Brovan\Brovan.csproj" ReferenceOutputAssembly="false" />
+    </ItemGroup>
+
+    <ItemGroup>
+        <None Include="brovmf.cpp" />
+        <None Include="brovmf.def" />
+        <None Include="build.bat" />
+        <None Include="build.sh" />
+    </ItemGroup>
+
+    <Target Name="BuildBrovMfWindows" AfterTargets="Build" Condition="$([MSBuild]::IsOSPlatform('Windows'))">
+        <Exec Command="&quot;$(MSBuildProjectDirectory)\build.bat&quot;" />
+    </Target>
+
+    <Target Name="BuildBrovMfUnix" AfterTargets="Build" Condition="!$([MSBuild]::IsOSPlatform('Windows'))">
+        <Exec Command="sh &quot;$(MSBuildProjectDirectory)/build.sh&quot;" />
+    </Target>
+
+</Project>

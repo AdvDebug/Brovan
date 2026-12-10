@@ -11367,6 +11367,8 @@ namespace Brovan.Core.Emulation.OS.Windows
             return true;
         }
 
+        internal bool IsX86Guest => Emulator.IsX86Guest;
+
         public bool CreateRegistryKeyPath(string NtPath, bool Volatile, out bool CreatedNew)
         {
             return CreateRegistryKeyPath(NtPath, Volatile, Emulator.IsX86Guest, out CreatedNew);

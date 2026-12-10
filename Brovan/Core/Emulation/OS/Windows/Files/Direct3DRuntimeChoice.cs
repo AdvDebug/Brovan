@@ -525,8 +525,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             foreach (string Name in Names)
             {
                 string WinPath = Folder + Name;
-                string Dxvk = GeneralHelper.IO.ResolveVirtualHostPath(WinPath, BinaryHelpers.BinaryFormat.PE, NativeSystemView: true);
-                if (Dxvk != null && GeneralHelper.IO.HostPathExists(Dxvk))
+                if (GeneralHelper.IO.VirtualCopyExists(WinPath))
                     continue;
 
                 if (GeneralHelper.IO.SystemCopyExists(WinPath))

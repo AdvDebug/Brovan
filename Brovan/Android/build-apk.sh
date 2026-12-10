@@ -185,6 +185,12 @@ cp -f "$SHIM_DIR/bin/vulkan-1.dll" "$GUEST_ASSETS/System32/vulkan-1.dll"
 [ -f "$SHIM_DIR/bin/x86/vulkan-1.dll" ] && cp -f "$SHIM_DIR/bin/x86/vulkan-1.dll" "$GUEST_ASSETS/SysWOW64/vulkan-1.dll"
 echo "    packaged vulkan-1.dll into the APK assets"
 
+MFT_DIR="$REPO_ROOT/Brovan.Graphics/brovmf"
+sh "$MFT_DIR/build.sh"
+cp -f "$MFT_DIR/bin/brovmf.dll" "$GUEST_ASSETS/System32/brovmf.dll"
+cp -f "$MFT_DIR/bin/x86/brovmf.dll" "$GUEST_ASSETS/SysWOW64/brovmf.dll"
+echo "    packaged brovmf.dll into the APK assets"
+
 GUEST_DRIVERS="$REPO_ROOT/Brovan.Graphics/guest-drivers/bin"
 if [ -d "$GUEST_DRIVERS" ]; then
     cp -Rf "$GUEST_DRIVERS/." "$GUEST_ASSETS/"

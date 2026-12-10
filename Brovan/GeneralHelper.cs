@@ -2912,6 +2912,10 @@ namespace Brovan
             internal static bool SystemCopyExists(string WinPath) =>
                 ResolveSystemCopy(WinPath) is string HostPath && HostPathExists(HostPath);
 
+            // Prefer VirtualFS and use the system directory view named by the guest path.
+            internal static bool VirtualCopyExists(string WinPath) =>
+                ResolveVirtualHostPath(WinPath, BinaryFormat.PE, NativeSystemView: true) is string HostPath && HostPathExists(HostPath);
+
             private static bool ReadsSystemCopy(string WinPath, bool Freeze)
             {
                 SystemCopyChoice Choice = SystemCopies;
