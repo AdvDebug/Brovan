@@ -58,8 +58,7 @@
     <UnicornPatchFile Include="$(UnicornPatchDir)brovan_setjmp_win64.h" />
   </ItemGroup>
 
-  <!-- The patch set keys the extraction: editing a patch has to produce a fresh tree, because re-running the patcher over
-       an already-patched tree would leave the previous edit behind. -->
+  <!-- Patches need a fresh source tree, so the patch set is part of the extraction key. -->
   <ItemGroup>
     <NativeSource Include="$(UnicornSourceName)">
       <Tag>$(UnicornTag)</Tag>
@@ -257,13 +256,6 @@ Log.LogMessage(MessageImportance.High,
     </PropertyGroup>
   </Target>
 
-  <!-- Lets build-apk.sh discover the patched source tree instead of guessing its name. -->
-  <Target Name="PrintUnicornPaths" DependsOnTargets="PrepareUnicorn">
-    <Message Text="UNICORN_SRC=$(_UnicornSrcNorm)" Importance="high" />
-    <Message Text="UNICORN_PATCH_KEY=$(UnicornPatchKey)" Importance="high" />
-  </Target>
-
-  <!-- Patches under the tree's lock, so another build sees either an unpatched tree it waits for or the stamp. -->
   <Target Name="PatchUnicornSource" DependsOnTargets="PrepareUnicorn;FetchNativeSources" Condition="!Exists('$(UnicornPatchStamp)')">
     <LockNativeSource LockFile="$(_UnicornSrcNorm).lock" />
     <Message Text="[Brovan.Unicorn] Applying Brovan patches..." Importance="high" Condition="!Exists('$(UnicornPatchStamp)')" />
@@ -273,7 +265,7 @@ Log.LogMessage(MessageImportance.High,
   </Target>
 
   <Target Name="BuildUnicorn" DependsOnTargets="PrepareUnicorn;PatchUnicornSource;BuildGuestMem" Inputs="$(UnicornPatchStamp)" Outputs="$(UnicornArtifact)">
-    <!-- libunicorn finds libbrovanmem only next to itself, so it and the runtime load the same copy. -->
+    <!-- RPATH keeps libunicorn and the runtime on the same libbrovanmem copy. -->
     <PropertyGroup>
       <_UnicornGuestMemArgs Condition="'$(BuildGuestMem)' == 'true'">-DBROVAN_GUESTMEM_LIB=&quot;$(GuestMemArtifact)&quot; -DCMAKE_SHARED_LINKER_FLAGS=-Wl,-z,now -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON '-DCMAKE_INSTALL_RPATH=$ORIGIN'</_UnicornGuestMemArgs>
     </PropertyGroup>

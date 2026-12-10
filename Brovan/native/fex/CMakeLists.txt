@@ -8,8 +8,11 @@ if(NOT FEX_SOURCE_DIR OR NOT FEX_BUILD_DIR)
     message(FATAL_ERROR "FEX_SOURCE_DIR and FEX_BUILD_DIR must be set")
 endif()
 
-# The shim marks code pages in the libbrovanmem window, so it links that library.
-add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/../guestmem ${CMAKE_CURRENT_BINARY_DIR}/guestmem)
+set(BROVAN_GUESTMEM_LIB "" CACHE FILEPATH "libbrovanmem.so to link")
+if(NOT BROVAN_GUESTMEM_LIB)
+    add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/../guestmem ${CMAKE_CURRENT_BINARY_DIR}/guestmem)
+    set(BROVAN_GUESTMEM_LIB brovanmem)
+endif()
 
 add_library(brovanfex SHARED brovfex.cpp)
 set_target_properties(brovanfex PROPERTIES
@@ -28,7 +31,7 @@ target_include_directories(brovanfex PRIVATE
     ${FEX_SOURCE_DIR}/External/unordered_dense/include
 )
 target_link_libraries(brovanfex PRIVATE
-    brovanmem
+    ${BROVAN_GUESTMEM_LIB}
     ${FEX_BUILD_DIR}/FEXCore/Source/libFEXCore.a
     ${FEX_BUILD_DIR}/FEXCore/Source/libFEXCore_Base.a
     ${FEX_BUILD_DIR}/FEXCore/Source/libJemallocDummy.a

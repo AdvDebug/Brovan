@@ -1,0 +1,42 @@
+<Project>
+  <!-- GitHub archives omit submodules, so FEXCore's submodule pins are nested sources. -->
+  <PropertyGroup>
+    <FexCacheDir>$([MSBuild]::NormalizeDirectory($(MSBuildProjectDirectory), '.cache', 'fex'))</FexCacheDir>
+    <FexNativeDir>$([MSBuild]::NormalizeDirectory($(MSBuildProjectDirectory), 'native', 'fex'))</FexNativeDir>
+  </PropertyGroup>
+
+  <ItemGroup Condition="'$(BuildFex)' == 'true'">
+    <NativeSource Include="fex">
+      <Tag>3902551cf6bb</Tag>
+      <Url>https://github.com/AdvDebug/FEX/archive/3902551cf6bbdc92c4eb8369e0923089125b9360.tar.gz</Url>
+      <Sha256>ffc6e0d52db6920ce5b9b53e41565494432959f38e0784a71bbfbafc62a5ae52</Sha256>
+      <License>LICENSE</License>
+      <CacheDir>$(FexCacheDir)</CacheDir>
+    </NativeSource>
+    <NativeSource Include="fex.fmt">
+      <Within>fex</Within>
+      <Path>External/fmt</Path>
+      <Tag>c07e2aa4b130</Tag>
+      <Url>https://github.com/fmtlib/fmt/archive/c07e2aa4b130b4fd359a1c6455a5201b17af01fa.tar.gz</Url>
+      <Sha256>e0099a9035521b29523915fae2e5f1b38229df896191e4a046f7b0d55a45c7d2</Sha256>
+      <License>LICENSE</License>
+    </NativeSource>
+    <NativeSource Include="fex.unordered_dense">
+      <Within>fex</Within>
+      <Path>External/unordered_dense</Path>
+      <Tag>3234af2c0354</Tag>
+      <Url>https://github.com/martinus/unordered_dense/archive/3234af2c03549bc85656bfd3a86993bf1cd8aef1.tar.gz</Url>
+      <Sha256>aa68d77ef88475db710bf647017f5ccb13ceec6f55f3defa37e995b043eb990b</Sha256>
+      <License>LICENSE</License>
+    </NativeSource>
+    <NativeSource Include="fex.xxhash">
+      <Within>fex</Within>
+      <Path>External/xxhash</Path>
+      <Tag>e626a72bc232</Tag>
+      <Url>https://github.com/Cyan4973/xxHash/archive/e626a72bc2321cd320e953a0ccf1584cad60f363.tar.gz</Url>
+      <Sha256>34e71c085636fbc1726482996d92719d0a16e6a6097970ecf2990a27b3821162</Sha256>
+      <License>LICENSE</License>
+    </NativeSource>
+    <NativeSourceKeyFile Include="$(FexNativeDir)fexcore-android.cmake" Source="fex" />
+  </ItemGroup>
+</Project>

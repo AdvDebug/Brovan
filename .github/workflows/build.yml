@@ -248,14 +248,16 @@ jobs:
         with:
           gradle-version: '8.7'
 
-      # The NDK version has to match ndkVersion in Brovan/Android/app/brovan/build.gradle; the runner image
-      # preinstalls a newer one that build-apk.sh would otherwise pick.
-      - name: Install the Android NDK and CMake
+      # The NDK version has to match ndkVersion in Brovan/Android/app/brovan/build.gradle. The FEX backend is built
+      # with the NDK that Brovan/native/fex/fexcore-android.cmake names, and a release APK must carry it.
+      - name: Install the Android NDKs and CMake
         run: |
           SDKMANAGER="$ANDROID_SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
           yes | "$SDKMANAGER" --licenses > /dev/null 2>&1 || true
-          "$SDKMANAGER" "ndk;26.3.11579264" "cmake;3.22.1" "platforms;android-34" "build-tools;34.0.0"
+          FEX_NDK_REVISION="$(sed -n 's/^set(BROVAN_FEX_NDK_REVISION "\([^"]*\)".*/\1/p' Brovan/native/fex/fexcore-android.cmake)"
+          "$SDKMANAGER" "ndk;26.3.11579264" "ndk;$FEX_NDK_REVISION" "cmake;3.22.1" "platforms;android-34" "build-tools;34.0.0"
           echo "ANDROID_NDK_HOME=$ANDROID_SDK_ROOT/ndk/26.3.11579264" >> "$GITHUB_ENV"
+          echo "BROVAN_REQUIRE_FEX=1" >> "$GITHUB_ENV"
 
       - name: Cache OpenSSL
         uses: actions/cache@v4
@@ -271,6 +273,12 @@ jobs:
         with:
           path: Brovan/.cache/unicorn
           key: brovan-unicorn-android-arm64-${{ hashFiles('Brovan/Brovan.Unicorn.targets') }}
+
+      - name: Cache FEX
+        uses: actions/cache@v4
+        with:
+          path: Brovan/.cache/fex
+          key: brovan-fex-android-arm64-${{ hashFiles('Brovan/Brovan.Fex.targets', 'Brovan/native/fex/fexcore-android.cmake') }}
 
       # Without the secret the release APK is signed with the runner's own debug key, which changes per run.
       - name: Restore the release keystore

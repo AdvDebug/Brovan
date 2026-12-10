@@ -47,5 +47,6 @@
     <Import Project="$(ProjectDir)Brovan.NativeSource.targets" />
     <Import Project="$(ProjectDir)Brovan.GuestMem.targets" />
     <Import Project="$(ProjectDir)Brovan.Unicorn.targets" />
+    <Import Project="$(ProjectDir)Brovan.Fex.targets" />
 
 </Project>

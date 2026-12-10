@@ -4,6 +4,8 @@
 #
 # Expects a .NET 10 SDK, a JDK 17, Gradle 8.7+, and an Android
 # SDK with NDK 26. Point the variables below at them if they are not already on PATH.
+# The FEX CPU backend also needs the NDK that Brovan/native/fex/fexcore-android.cmake names (FEX_NDK) and
+# Python 3.9. Without them the APK has no FEX backend, and BROVAN_REQUIRE_FEX=1 makes that an error.
 set -euo pipefail
 
 ANDROID_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -45,8 +47,10 @@ fi
 
 # The trailing `|| true` keeps pipefail from ending the script here when the SDK is not installed at all:
 # these have to report "no toolchain" through missing() below, not abort.
+# The app's NDK is the one build.gradle names, not the newest installed, because the FEX NDK can sit beside it.
 NDK="${ANDROID_NDK_HOME:-}"
-[ -n "$NDK" ] || NDK="$(ls -d "$ANDROID_SDK_ROOT"/ndk/* 2>/dev/null | sort -V | tail -1 || true)"
+APP_NDK_VERSION="$(sed -n "s/^ *ndkVersion *'\([^']*\)'.*/\1/p" "$GRADLE_PROJECT/brovan/build.gradle" || true)"
+[ -n "$NDK" ] || NDK="$ANDROID_SDK_ROOT/ndk/$APP_NDK_VERSION"
 CMAKE="${CMAKE:-}"
 [ -n "$CMAKE" ] || CMAKE="$(ls -d "$ANDROID_SDK_ROOT"/cmake/*/bin/cmake 2>/dev/null | sort -V | tail -1 || true)"
 [ -x "${CMAKE:-}" ] || CMAKE="$(command -v cmake || true)"
@@ -62,10 +66,13 @@ esac
 API_LEVEL="${API_LEVEL:-26}"
 PUBLISH_DIR="${BROVAN_PUBLISH_DIR:-/tmp/brovan-android-publish}"
 APK_OUTPUT="${BROVAN_APK_OUTPUT:-$REPO_ROOT/artifacts/android/brovan-arm64-v8a.apk}"
-# Resolved from Brovan.Unicorn.targets rather than hardcoded: the source tree is named
-# after a hash of Brovan/native/unicorn, so editing a patch moves it.
+# Resolved by Brovan.NativeSource.targets rather than hardcoded: a source tree is named
+# after a hash of its key files, so editing a Unicorn patch or a FEX option moves it.
 UNICORN_SRC=""
-UNICORN_PATCH_KEY=""
+UNICORN_KEY=""
+FEX_SRC=""
+FEX_KEY=""
+FEX_TAG=""
 
 # Exit code 3 means "this host has no Android toolchain", which Brovan.Android/Brovan.Android.csproj treats
 # as a skip rather than a build failure. Anything else is a real failure.
@@ -85,13 +92,13 @@ mkdir -p "$JNI_LIBS"
 
 echo "==> Fetching and patching the Unicorn source through Brovan.Unicorn.targets"
 "$DOTNET" msbuild "$PROJECT" -t:PatchUnicornSource -nologo -v:minimal
-eval "$("$DOTNET" msbuild "$PROJECT" -t:PrintUnicornPaths -nologo -v:minimal \
-    | sed -n 's/^ *\(UNICORN_SRC=\|UNICORN_PATCH_KEY=\)/\1/p')"
+eval "$("$DOTNET" msbuild "$PROJECT" -t:PrintNativeSources -nologo -v:minimal \
+    | sed -n 's/^ *\(UNICORN_SRC=\|UNICORN_KEY=\)/\1/p')"
 [ -f "$UNICORN_SRC/CMakeLists.txt" ] || { echo "Unicorn source missing at '$UNICORN_SRC'" >&2; exit 1; }
 
 # Keyed on the patch set like the host build, and kept separate from it: sharing one
 # CMake cache between the Windows and WSL views of the same path breaks the configure.
-UNICORN_BUILD="$REPO_ROOT/Brovan/.cache/unicorn/build-android-arm64-$UNICORN_PATCH_KEY"
+UNICORN_BUILD="$REPO_ROOT/Brovan/.cache/unicorn/build-android-arm64-$UNICORN_KEY"
 UNICORN_ARTIFACT="$UNICORN_BUILD/libunicorn.so"
 
 # Unicorn has to be cross-built before the publish: Brovan.Unicorn.targets copies whatever sits at
@@ -100,7 +107,7 @@ UNICORN_ARTIFACT="$UNICORN_BUILD/libunicorn.so"
 # libunicorn links the guest memory library, so it is built first. Both ship side by side in jniLibs.
 GUESTMEM_BUILD="$REPO_ROOT/Brovan/.cache/guestmem/build-android-arm64"
 GUESTMEM_ARTIFACT="$GUESTMEM_BUILD/libbrovanmem.so"
-echo "==> [1/5] Cross-building the guest memory library and Unicorn for arm64-v8a"
+echo "==> [1/5] Cross-building the guest memory library, Unicorn and FEX for arm64-v8a"
 "$CMAKE" -S "$REPO_ROOT/Brovan/native/guestmem" -B "$GUESTMEM_BUILD" \
     -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake" \
     -DANDROID_ABI=arm64-v8a \
@@ -127,6 +134,58 @@ if [ ! -f "$UNICORN_ARTIFACT" ]; then
     "$CMAKE" --build "$UNICORN_BUILD" --parallel
 fi
 cp "$UNICORN_ARTIFACT" "$JNI_LIBS/libunicorn.so"
+
+# FEX and its shim are built with the NDK that the option file names, beside the app's NDK. Without it the APK
+# has no FEX backend and the app runs Unicorn.
+FEX_OPTIONS="$REPO_ROOT/Brovan/native/fex/fexcore-android.cmake"
+FEX_NDK_REVISION="$(sed -n 's/^set(BROVAN_FEX_NDK_REVISION "\([^"]*\)".*/\1/p' "$FEX_OPTIONS")"
+FEX_NDK="${FEX_NDK:-$ANDROID_SDK_ROOT/ndk/$FEX_NDK_REVISION}"
+FEX_SKIP=""
+SHIPPED_SOURCES=""
+if ! grep -qx "Pkg.Revision = $FEX_NDK_REVISION" "$FEX_NDK/source.properties" 2>/dev/null; then
+    FEX_SKIP="NDK $FEX_NDK_REVISION is not at $FEX_NDK (set FEX_NDK)"
+elif ! python3 -c 'import sys; sys.exit(sys.version_info < (3, 9))' 2>/dev/null; then
+    FEX_SKIP="the FEX configure needs Python 3.9 or newer"
+fi
+if [ -n "$FEX_SKIP" ]; then
+    [ "${BROVAN_REQUIRE_FEX:-0}" != 1 ] || { echo "BROVAN_REQUIRE_FEX is set, but $FEX_SKIP" >&2; exit 1; }
+    echo "    skipping the FEX backend: $FEX_SKIP"
+    rm -f "$JNI_LIBS/libbrovanfex.so"
+else
+    SHIPPED_SOURCES="$SHIPPED_SOURCES -p:BuildFex=true"
+    "$DOTNET" msbuild "$PROJECT" -t:FetchNativeSources -p:BuildFex=true -nologo -v:minimal
+    eval "$("$DOTNET" msbuild "$PROJECT" -t:PrintNativeSources -p:BuildFex=true -nologo -v:minimal \
+        | sed -n 's/^ *\(FEX_SRC=\|FEX_KEY=\|FEX_TAG=\)/\1/p')"
+    [ -f "$FEX_SRC/External/fmt/CMakeLists.txt" ] || { echo "FEX source missing at '$FEX_SRC'" >&2; exit 1; }
+
+    # FEX names its version from git, which here would find the repository around the cache.
+    FEX_TOOLCHAIN="$FEX_NDK/build/cmake/android.toolchain.cmake"
+    FEX_BUILD="$REPO_ROOT/Brovan/.cache/fex/build-android-arm64-$FEX_KEY"
+    "$CMAKE" -S "$FEX_SRC" -B "$FEX_BUILD" -C "$FEX_OPTIONS" \
+        -DCMAKE_TOOLCHAIN_FILE="$FEX_TOOLCHAIN" \
+        -DANDROID_ABI=arm64-v8a \
+        -DANDROID_PLATFORM="android-$API_LEVEL" \
+        -DOVERRIDE_VERSION="FEX-$FEX_TAG" \
+        -DOVERRIDE_HASH="$FEX_TAG"
+    "$CMAKE" --build "$FEX_BUILD" --parallel --target FEXCore FEXCore_Base JemallocDummy
+
+    FEX_SHIM_BUILD="$REPO_ROOT/Brovan/.cache/fex/shim-android-arm64"
+    "$CMAKE" -S "$REPO_ROOT/Brovan/native/fex" -B "$FEX_SHIM_BUILD" \
+        -DCMAKE_TOOLCHAIN_FILE="$FEX_TOOLCHAIN" \
+        -DANDROID_ABI=arm64-v8a \
+        -DANDROID_PLATFORM="android-$API_LEVEL" \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DCMAKE_SHARED_LINKER_FLAGS="-Wl,-z,max-page-size=16384" \
+        -DFEX_SOURCE_DIR="$FEX_SRC" \
+        -DFEX_BUILD_DIR="$FEX_BUILD" \
+        -DBROVAN_GUESTMEM_LIB="$GUESTMEM_ARTIFACT"
+    "$CMAKE" --build "$FEX_SHIM_BUILD" --parallel
+
+    FEX_BIN="$FEX_NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
+    FEX_EXTRA="$("$FEX_BIN/llvm-nm" -D --defined-only "$FEX_SHIM_BUILD/libbrovanfex.so" | awk '{print $3}' | grep -v '^brov_fex_' || true)"
+    [ -z "$FEX_EXTRA" ] || { echo "libbrovanfex.so exports more than brov_fex_*: $FEX_EXTRA" >&2; exit 1; }
+    "$FEX_BIN/llvm-strip" --strip-unneeded -o "$JNI_LIBS/libbrovanfex.so" "$FEX_SHIM_BUILD/libbrovanfex.so"
+fi
 
 # .NET's crypto shim aborts the process the moment any OpenSSL-backed primitive is touched
 # ("No usable version of libssl was found"), and Android exposes no libssl to apps. Its probe list includes
@@ -170,9 +229,14 @@ PRODUCED="$(find "$PUBLISH_DIR" -maxdepth 1 -name 'Brovan.so' -o -maxdepth 1 -na
 cp "$PRODUCED" "$JNI_LIBS/libBrovan.so"
 file "$JNI_LIBS/libBrovan.so"
 
-# libunicorn.so is GPL-2.0, so the license text the publish wrote has to ship inside the APK with it.
+# libunicorn.so is GPL-2.0, so the license text the publish wrote has to ship inside the APK with it. The
+# other native libraries add the notices of the sources they were built from.
 mkdir -p "$GRADLE_PROJECT/brovan/src/main/assets"
 cp "$PUBLISH_DIR/LICENSE.txt" "$GRADLE_PROJECT/brovan/src/main/assets/LICENSE.txt"
+NATIVE_NOTICES="$PUBLISH_DIR/native-notices.txt"
+"$DOTNET" msbuild "$PROJECT" -t:WriteNativeSourceNotices $SHIPPED_SOURCES -p:NativeSourceNoticeFile="$NATIVE_NOTICES" \
+    -nologo -v:minimal
+[ ! -s "$NATIVE_NOTICES" ] || { echo; cat "$NATIVE_NOTICES"; } >> "$GRADLE_PROJECT/brovan/src/main/assets/LICENSE.txt"
 
 # The Vulkan shim is a guest PE, not a host library, so it ships as an asset and the app
 # drops it into the guest's System32 on launch. Its C sources come from the Roslyn
