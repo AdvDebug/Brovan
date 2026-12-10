@@ -152,6 +152,8 @@ namespace Brovan.Core.Emulation
 
         private bool Skipped => _gate != null && !_gate.SmpEnabled;
 
+        internal bool IsHeldOrSkipped => Skipped || IsHeld;
+
         internal bool CountsHolds => _callNames != null && _slots != null;
 
         // A gated lock is taken only through EnterScope, which remembers whether it took the monitor.
