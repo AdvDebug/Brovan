@@ -1,4 +1,5 @@
 ﻿using System.IO;
+using Microsoft.Win32.SafeHandles;
 using System.Runtime.CompilerServices;
 using System.Runtime.Intrinsics.X86;
 using System.Text;
@@ -1518,6 +1519,13 @@ namespace Brovan.Core.Emulation
         /// where it would free the memory. On failure the caller keeps the memory.
         /// </summary>
         IntPtr AdoptSharedStorage(IntPtr hostPointer, ulong size, IDisposable owner);
+
+        /// <summary>
+        /// <see cref="AdoptSharedStorage(IntPtr, ulong, IDisposable)"/> with the file that holds the storage at
+        /// <paramref name="fileOffset"/>, for a backend whose window maps files: the guest then sees the file itself.
+        /// </summary>
+        IntPtr AdoptSharedStorage(IntPtr hostPointer, ulong size, IDisposable owner, SafeFileHandle file, ulong fileOffset)
+            => AdoptSharedStorage(hostPointer, size, owner);
 
         /// <summary>
         /// True when memory adopted through <see cref="AdoptSharedStorage"/> does not reach the backend's fast path, so

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(brovanfex CXX)
+project(brovanfex C CXX)
 
 # FEX's CMake reads CMAKE_SOURCE_DIR, so FEXCore is built on its own (BUILD_FEXCORE_ONLY) and linked from its build tree.
 set(FEX_SOURCE_DIR "" CACHE PATH "FEX source tree")
@@ -7,6 +7,9 @@ set(FEX_BUILD_DIR "" CACHE PATH "FEXCore build tree")
 if(NOT FEX_SOURCE_DIR OR NOT FEX_BUILD_DIR)
     message(FATAL_ERROR "FEX_SOURCE_DIR and FEX_BUILD_DIR must be set")
 endif()
+
+# The shim marks code pages in the libbrovanmem window, so it links that library.
+add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/../guestmem ${CMAKE_CURRENT_BINARY_DIR}/guestmem)
 
 add_library(brovanfex SHARED brovfex.cpp)
 set_target_properties(brovanfex PROPERTIES
@@ -17,6 +20,7 @@ set_target_properties(brovanfex PROPERTIES
 target_compile_definitions(brovanfex PRIVATE ARCHITECTURE_arm64=1)
 target_compile_options(brovanfex PRIVATE -O2 -Wall -fno-exceptions)
 target_include_directories(brovanfex PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/../guestmem
     ${FEX_SOURCE_DIR}/FEXCore/include
     ${FEX_BUILD_DIR}/include
     ${FEX_SOURCE_DIR}/External/fmt/include
@@ -24,6 +28,7 @@ target_include_directories(brovanfex PRIVATE
     ${FEX_SOURCE_DIR}/External/unordered_dense/include
 )
 target_link_libraries(brovanfex PRIVATE
+    brovanmem
     ${FEX_BUILD_DIR}/FEXCore/Source/libFEXCore.a
     ${FEX_BUILD_DIR}/FEXCore/Source/libFEXCore_Base.a
     ${FEX_BUILD_DIR}/FEXCore/Source/libJemallocDummy.a

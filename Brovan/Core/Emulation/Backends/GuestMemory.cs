@@ -4,8 +4,7 @@ using System.Threading;
 
 namespace Brovan.Core.Emulation
 {
-    // The guest memory file and direct window of libbrovanmem, one per process. Only an aarch64 Linux host has the
-    // library; elsewhere Open fails and the backend keeps its own host memory.
+    // One window per process. Backends supply their own backing when libbrovanmem is unavailable.
     internal static class GuestMemory
     {
         private const string Library = "libbrovanmem.so";
@@ -17,6 +16,7 @@ namespace Brovan.Core.Emulation
         public const int Failed = 1;
         public const int OverBudget = 2;
         public const int Stuck = 3;
+        public const int Full = 4;
 
         private static readonly bool Available =
             GeneralHelper.IsLinux && NativeLibrary.TryLoad(Library, typeof(GuestMemory).Assembly, null, out _);
@@ -25,7 +25,7 @@ namespace Brovan.Core.Emulation
 
         private static int s_windowDriver;
 
-        // One backend in a process maps guest memory into the window. Its claim lasts until it releases it.
+        // One backend per process can own the window.
         public static bool TryClaimWindow() => Interlocked.CompareExchange(ref s_windowDriver, 1, 0) == 0;
 
         public static void ReleaseWindow() => Volatile.Write(ref s_windowDriver, 0);
@@ -40,8 +40,31 @@ namespace Brovan.Core.Emulation
 
         public static string? CloseReason => Available ? Marshal.PtrToStringUTF8(brovmem_close_reason()) : $"{Library} is not loadable";
 
-        // Each call takes the window lock for its own work. prot is the host protection of the view. A view that is not
-        // made leaves the range with no access, or returns Stuck.
+        public static bool WindowOpen => Available && brovmem_window_open();
+
+        public static bool TrackViews(bool on) => Available ? brovmem_track_views(on) : !on;
+
+        public static bool Adopt(SafeHandle file, ulong fileOffset, ulong size, IntPtr host)
+        {
+            bool added = false;
+            try
+            {
+                file.DangerousAddRef(ref added);
+                return brovmem_adopt((int)file.DangerousGetHandle(), fileOffset, size, host) == Ok;
+            }
+            finally
+            {
+                if (added)
+                    file.DangerousRelease();
+            }
+        }
+
+        public static bool ReleaseAdopted(IntPtr host, ulong size) => brovmem_release_adopted(host, size);
+
+        // One bit per window page, set while its backing holds code. Read without the window lock, after a barrier.
+        public static IntPtr CodeMap => brovmem_code_map();
+
+        // These calls take the window lock. A failed map leaves the range inaccessible unless it returns Stuck.
         public static int MapView(ulong guest, ulong size, IntPtr host, int prot) => brovmem_lock_map_view(guest, size, host, prot);
 
         public static int UnmapView(ulong guest, ulong size) => brovmem_lock_unmap_view(guest, size);
@@ -68,6 +91,23 @@ namespace Brovan.Core.Emulation
         [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
         private static extern IntPtr brovmem_close_reason();
 
+        [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
+        [return: MarshalAs(UnmanagedType.I1)]
+        private static extern bool brovmem_window_open();
+
+        [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
+        [return: MarshalAs(UnmanagedType.I1)]
+        private static extern bool brovmem_track_views([MarshalAs(UnmanagedType.I1)] bool on);
+
+        [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
+        private static extern int brovmem_adopt(int fd, ulong offset, ulong size, IntPtr host);
+
+        [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
+        [return: MarshalAs(UnmanagedType.I1)]
+        private static extern bool brovmem_release_adopted(IntPtr host, ulong size);
+
+        [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
+        private static extern IntPtr brovmem_code_map();
 
         [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
         private static extern int brovmem_lock_map_view(ulong guest, ulong size, IntPtr host, int prot);

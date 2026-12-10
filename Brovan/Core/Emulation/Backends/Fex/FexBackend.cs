@@ -36,6 +36,8 @@ namespace Brovan.Core.Emulation
             => Inner.MapMemoryShared(address, size, protection, hostPointer);
         public IntPtr AllocateSharedStorage(ulong size) => Inner.AllocateSharedStorage(size);
         public IntPtr AdoptSharedStorage(IntPtr hostPointer, ulong size, IDisposable owner) => Inner.AdoptSharedStorage(hostPointer, size, owner);
+        public IntPtr AdoptSharedStorage(IntPtr hostPointer, ulong size, IDisposable owner, Microsoft.Win32.SafeHandles.SafeFileHandle file, ulong fileOffset)
+            => Inner.AdoptSharedStorage(hostPointer, size, owner, file, fileOffset);
         public bool AdoptedStorageMissesFastPath => Inner.AdoptedStorageMissesFastPath;
         public void ReleaseSharedStorage(IntPtr storage) => Inner.ReleaseSharedStorage(storage);
         public bool UnmapMemory(ulong address, ulong size) => Inner.UnmapMemory(address, size);

@@ -2174,6 +2174,10 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         internal IntPtr Pointer => (IntPtr)(Base + HeaderBytes);
 
+        internal Microsoft.Win32.SafeHandles.SafeFileHandle BackingFile => Mapping?.BackingFile;
+
+        internal ulong FileOffset => (ulong)HeaderBytes;
+
         private GuestSharedMemory(string Location, SessionMapping Mapping, bool InSessionFile)
         {
             this.Location = Location;

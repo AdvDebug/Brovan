@@ -15,6 +15,8 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         internal long Length { get; }
 
+        internal Microsoft.Win32.SafeHandles.SafeFileHandle BackingFile => Stream?.SafeFileHandle;
+
         internal ushort ReadUInt16(int Offset) => Volatile.Read(ref *(ushort*)(Base + Offset));
 
         internal void WriteUInt16(int Offset, ushort Value) => Volatile.Write(ref *(ushort*)(Base + Offset), Value);

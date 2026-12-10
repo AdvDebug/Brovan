@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
+using Microsoft.Win32.SafeHandles;
 using Brovan.Core.Helpers;
 using Brovan.Core.Settings;
 
@@ -24,6 +25,9 @@ namespace Brovan.Core.Emulation
         public uint InterruptErrorCode;
         public ulong Dr6;
         public bool SingleStepRequested;
+        // A store that faulted on a code mark and may change its own block runs again alone.
+        public bool SmcStepPending;
+        public ulong SmcRetryAddress = ulong.MaxValue;
     }
 
     // FEXCore through libbrovanfex. Guest memory is the libbrovanmem window, every exit ends the run, and Core's hooks
@@ -56,6 +60,8 @@ namespace Brovan.Core.Emulation
         // The processor of a run with one, which needs no per-thread lookup.
         private readonly FexProcessor? _only;
         private readonly ulong[] _gates = new ulong[4];
+        // libbrovanmem's code map, which stays mapped for the life of the process.
+        private readonly ulong* _codeMap;
         private IntPtr _context;
         // A view that could not be revoked: the window no longer follows the page records, so the backend refuses all
         // further work and keeps every backing the window may still show.
@@ -121,6 +127,8 @@ namespace Brovan.Core.Emulation
                     throw new FexException(reason);
                 if (!GuestMemory.Open(MemoryBudget.GuestBackingFileBytes, MemoryBudget.WindowMappings) || GuestMemory.WindowBase == IntPtr.Zero)
                     throw new FexException($"the guest memory window is not open ({GuestMemory.CloseReason ?? "no reservation"})");
+                if (!GuestMemory.TrackViews(true) || (_codeMap = (ulong*)GuestMemory.CodeMap) == null)
+                    throw new FexException("the guest memory window cannot record its views");
 
                 _protectionWatch = new ProtectionWriteWatch(this);
                 _watch = _protectionWatch.Watch;
@@ -179,7 +187,8 @@ namespace Brovan.Core.Emulation
             }
             catch
             {
-                GuestMemory.ReleaseWindow();
+                if (GuestMemory.TrackViews(false))
+                    GuestMemory.ReleaseWindow();
                 throw;
             }
         }
@@ -202,6 +211,8 @@ namespace Brovan.Core.Emulation
 
         private bool WindowCheck()
         {
+            if (!_windowLost && !GuestMemory.WindowOpen)
+                WindowClosed();
             if (!_windowLost)
                 return DisposedCheck();
             t_error = BackendError.InternalError;
@@ -214,6 +225,14 @@ namespace Brovan.Core.Emulation
             Utils.LogError($"[FEX] The window view at 0x{address:X}+0x{size:X} could not be revoked, so FEX stops.");
             StopAllProcessors();
             return Fail(BackendError.InternalError);
+        }
+
+        // The library closed the window, as when write could not be taken from a code page.
+        private void WindowClosed()
+        {
+            _windowLost = true;
+            Utils.LogError($"[FEX] The guest memory window closed ({GuestMemory.CloseReason}), so FEX stops.");
+            StopAllProcessors();
         }
 
         private FexProcessor CurrentProcessor => _only ?? (FexProcessor)_pool.Current;
@@ -311,7 +330,11 @@ namespace Brovan.Core.Emulation
             public void FreeBlock(IntPtr baseAddress, BackingBlock block)
             {
                 if (block.Owner != null)
+                {
+                    if (block.HasSource && !GuestMemory.ReleaseAdopted(baseAddress, block.Size))
+                        Utils.LogError($"[FEX] The guest memory window did not know adopted storage at 0x{(ulong)baseAddress:X}.");
                     block.Owner.Dispose();
+                }
                 else if (!GuestMemory.Free(baseAddress, block.Size))
                     Utils.LogError($"[FEX] The guest memory file did not take back 0x{block.Size:X} bytes at 0x{(ulong)baseAddress:X}.");
             }
@@ -427,7 +450,7 @@ namespace Brovan.Core.Emulation
             if (status == GuestMemory.Stuck)
                 return LoseWindow(address, size);
             if (status != GuestMemory.Ok)
-                return Fail(status == GuestMemory.OverBudget ? BackendError.OutOfMemory : BackendError.InvalidArgument);
+                return Fail(status is GuestMemory.OverBudget or GuestMemory.Full ? BackendError.OutOfMemory : BackendError.InvalidArgument);
 
             if (IsExecutable(protection) && FexNative.brov_fex_set_executable(_context, address, size, 1) != FexNative.Ok)
             {
@@ -438,7 +461,8 @@ namespace Brovan.Core.Emulation
             return true;
         }
 
-        // Shared storage the window can view: the guest memory file. Other host memory has no window view.
+        // Shared storage the window can view: the guest memory file and adopted storage with its file. Other host memory
+        // has no window view.
         public bool MapMemoryShared(ulong address, ulong size, MemoryProtection protection, IntPtr hostPointer)
         {
             t_error = BackendError.None;
@@ -449,7 +473,7 @@ namespace Brovan.Core.Emulation
                 return Fail(BackendError.InvalidArgument);
 
             IntPtr owner = _backings.FindRange(hostPointer, size, out BackingBlock block);
-            if (owner == IntPtr.Zero || block.Owner != null)
+            if (owner == IntPtr.Zero || (block.Owner != null && !block.HasSource))
                 return Fail(BackendError.InvalidArgument);
 
             // Referenced before the replaced pages go, so the last reference cannot drop on the way. The old pages are
@@ -506,8 +530,13 @@ namespace Brovan.Core.Emulation
             return host;
         }
 
-        // Adopted memory is no file range the window can view, so the guest gets a copy of it.
-        public IntPtr AdoptSharedStorage(IntPtr hostPointer, ulong size, IDisposable owner)
+        // Adopted memory without its file is no file range the window can view, so the guest gets a copy of it.
+        public IntPtr AdoptSharedStorage(IntPtr hostPointer, ulong size, IDisposable owner) => Adopt(hostPointer, size, owner, null, 0);
+
+        public IntPtr AdoptSharedStorage(IntPtr hostPointer, ulong size, IDisposable owner, SafeFileHandle file, ulong fileOffset)
+            => Adopt(hostPointer, size, owner, file, fileOffset);
+
+        private IntPtr Adopt(IntPtr hostPointer, ulong size, IDisposable owner, SafeFileHandle? file, ulong fileOffset)
         {
             t_error = BackendError.None;
             using RankedLock.Scope hold = _pages.LockMappings();
@@ -520,7 +549,10 @@ namespace Brovan.Core.Emulation
                 return IntPtr.Zero;
             }
 
-            _backings.Add(hostPointer, new BackingBlock { Size = size, Held = true, Owner = owner });
+            bool viewable = file != null && !file.IsInvalid && GuestMemory.Adopt(file, fileOffset, size, hostPointer);
+            if (file != null && !viewable)
+                Utils.LogError($"[FEX] The window cannot view adopted storage at 0x{(ulong)hostPointer:X}, so the guest gets a copy of it.");
+            _backings.Add(hostPointer, new BackingBlock { Size = size, Held = true, Owner = owner, HasSource = viewable });
             return hostPointer;
         }
 
@@ -736,7 +768,44 @@ namespace Brovan.Core.Emulation
             uint count = length == 0 || length > (uint)value.Length ? (uint)value.Length : length;
             if (count == 0 || Disposed)
                 return false;
-            return _pages.TryWritePages(address, value.Slice(0, (int)count)) || Fail(BackendError.MemoryWriteUnmapped);
+            if (!_pages.TryWritePages(address, value.Slice(0, (int)count)))
+                return Fail(BackendError.MemoryWriteUnmapped);
+            return HostWritten(address, count);
+        }
+
+        // A host write reaches the backing, not the window, so it finds no code mark by faulting. The barrier puts the
+        // write before the read of the code map.
+        private bool HostWritten(ulong address, ulong size)
+        {
+            Interlocked.MemoryBarrier();
+            if (!HoldsCode(address, size))
+                return true;
+
+            int status;
+            uint changed;
+            using (_pages.LockMappings())
+                status = FexNative.brov_fex_host_written(_context, address, size, out changed);
+            if (status == FexNative.Failed)
+            {
+                WindowClosed();
+                return Fail(BackendError.InternalError);
+            }
+            if (status != FexNative.Ok)
+                return Fail(BackendError.InvalidArgument);
+            if (changed != 0)
+                SmcStats.HostWrite(changed);
+            return true;
+        }
+
+        private bool HoldsCode(ulong address, ulong size)
+        {
+            ulong last = (address + size - 1) / PageSize;
+            for (ulong page = address / PageSize; page <= last; page++)
+            {
+                if (((Volatile.Read(ref _codeMap[page / 64]) >> (int)(page % 64)) & 1) != 0)
+                    return true;
+            }
+            return false;
         }
 
         public bool WriteMemory(ulong address, byte[] value, uint length = 0)
@@ -1158,6 +1227,7 @@ namespace Brovan.Core.Emulation
             bool bounded = count != 0;
             bool releaseRunLock = _gate.HoldsRunLock;
             bool guestTrap = false;
+            bool smcStep = false;
             try
             {
                 if (processor.SingleStepRequested && !ArmStep(processor, out guestTrap))
@@ -1170,8 +1240,35 @@ namespace Brovan.Core.Emulation
                     if (processor.StopRequested || (bounded && SliceDeadlines.HasExpired(processor, sliceGeneration)))
                         break;
 
-                    if (!RunProcessor(processor, releaseRunLock, out FexNative.Exit exit))
+                    // TF is the step's only for the length of this run, so the guest's own TF is what every exit shows.
+                    if (processor.SmcStepPending)
+                    {
+                        processor.SmcStepPending = false;
+                        if (!processor.SingleStepRequested)
+                        {
+                            if (!ArmStep(processor, out bool ownTrap))
+                                return Fail(BackendError.InternalError);
+                            smcStep = !ownTrap;
+                        }
+                    }
+
+                    bool stepped = smcStep;
+                    bool ran = RunProcessor(processor, releaseRunLock, out FexNative.Exit exit);
+                    if (smcStep)
+                    {
+                        smcStep = false;
+                        if (!SetTrapFlag(processor, false))
+                            return Fail(BackendError.InternalError);
+                    }
+                    if (!ran)
                         return Fail(BackendError.InternalError);
+                    if (exit.Kind != FexNative.ExitAccess)
+                        processor.SmcRetryAddress = ulong.MaxValue;
+                    if (stepped && exit.Kind == FexNative.ExitException && exit.Vector == 1)
+                    {
+                        SmcStats.Step();
+                        continue;
+                    }
 
                     switch (exit.Kind)
                     {
@@ -1208,7 +1305,7 @@ namespace Brovan.Core.Emulation
                                 continue;
                             return false;
                         case FexNative.ExitAccess:
-                            if (HandleAccess(in exit))
+                            if (HandleAccess(processor, in exit))
                                 continue;
                             return false;
                         default:
@@ -1228,6 +1325,9 @@ namespace Brovan.Core.Emulation
                     if (!guestTrap)
                         SetTrapFlag(processor, false);
                 }
+                if (smcStep)
+                    SetTrapFlag(processor, false);
+                processor.SmcStepPending = false;
             }
         }
 
@@ -1310,12 +1410,86 @@ namespace Brovan.Core.Emulation
             return Fail(BackendError.Exception);
         }
 
-        private bool HandleAccess(in FexNative.Exit exit)
+        private bool HandleAccess(FexProcessor processor, in FexNative.Exit exit)
         {
+            if (!GuestMemory.WindowOpen)
+            {
+                WindowClosed();
+                return Fail(BackendError.InternalError);
+            }
+
             bool write = exit.Access == FexNative.AccessWrite;
+            if (write && exit.Address < GuestLimit && SmcWrite(processor, in exit))
+                return true;
+            if (_windowLost)
+                return Fail(BackendError.InternalError);
             if (HandleFault(exit.Address, false, write))
                 return true;
             return Fail(write ? BackendError.MemoryWriteProtected : BackendError.MemoryReadProtected);
+        }
+
+        // A write to a page whose view asks for write faulted only because its backing holds code. Another processor may
+        // have cleared that mark first, which earns one retry at the same address.
+        private bool SmcWrite(FexProcessor processor, in FexNative.Exit exit)
+        {
+            int code;
+            using (_pages.LockMappings())
+                code = FexNative.brov_fex_smc(_context, exit.Address);
+
+            if (code == FexNative.SmcFailed)
+            {
+                WindowClosed();
+                return false;
+            }
+            bool retry = code == FexNative.SmcCleared || (code == FexNative.SmcAlready && processor.SmcRetryAddress != exit.Address);
+            if (code == FexNative.SmcAlready && !retry)
+                SmcStats.Repeat();
+            processor.SmcRetryAddress = code == FexNative.SmcAlready && retry ? exit.Address : ulong.MaxValue;
+            if (!retry)
+                return false;
+
+            SmcStats.Cleared(code == FexNative.SmcCleared);
+            if ((exit.Flags & FexNative.ExitMayHitBlock) != 0)
+                processor.SmcStepPending = true;
+            return true;
+        }
+
+        // BROVAN_FEX_SMC_STATS=1 counts the writes that changed code pages.
+        private static class SmcStats
+        {
+            private const int ClearedIndex = 0;
+            private const int ClearedElsewhereIndex = 1;
+            private const int PassedOnIndex = 2;
+            private const int StepIndex = 3;
+            private const int HostPagesIndex = 4;
+            private const int TickIndex = 5;
+
+            private static readonly PeriodicStats Log = new PeriodicStats("BROVAN_FEX_SMC_STATS", "FEX SMC:", Describe);
+            private static readonly StatsSlots Slots = new StatsSlots(TickIndex + 1);
+
+            public static void Cleared(bool cleared) => Count(cleared ? ClearedIndex : ClearedElsewhereIndex, 1);
+
+            public static void Repeat() => Count(PassedOnIndex, 1);
+
+            public static void Step() => Count(StepIndex, 1);
+
+            public static void HostWrite(uint pages) => Count(HostPagesIndex, pages);
+
+            private static void Count(int index, long amount)
+            {
+                if (!Log.Enabled)
+                    return;
+                long[] values = Slots.Current.Values;
+                values[index] += amount;
+                Log.TickSlot(ref values[TickIndex]);
+            }
+
+            private static void Describe(StringBuilder sb)
+                => sb.Append(" cleared=").Append(Slots.Sum(ClearedIndex))
+                    .Append(" clearedElsewhere=").Append(Slots.Sum(ClearedElsewhereIndex))
+                    .Append(" passedOn=").Append(Slots.Sum(PassedOnIndex))
+                    .Append(" steps=").Append(Slots.Sum(StepIndex))
+                    .Append(" hostWrittenCodePages=").Append(Slots.Sum(HostPagesIndex));
         }
 
         private bool HandleFault(ulong address, bool fetch, bool write)
@@ -1375,18 +1549,19 @@ namespace Brovan.Core.Emulation
                 _frees.CompletePassed(true);
                 foreach (KeyValuePair<IntPtr, BackingBlock> entry in _backings)
                 {
-                    if (cleared || entry.Value.Owner != null)
+                    if (cleared || (entry.Value.Owner != null && !entry.Value.HasSource))
                         new FreeSite().FreeBlock(entry.Key, entry.Value);
                 }
                 _backings.Clear();
                 _hooks.Clear();
             }
 
-            // A window that may still show views keeps the claim and the file backing it shows, so no other backend reuses
-            // them. Adopted storage is never in the window.
-            // A teardown that threw keeps them too.
-            if (cleared)
+            // A window that may still show views keeps the claim, the file backing it shows and the adopted storage it views,
+            // so no other backend reuses them. A teardown that threw keeps them too.
+            if (cleared && GuestMemory.TrackViews(false))
                 GuestMemory.ReleaseWindow();
+            else if (cleared)
+                Utils.LogError("[FEX] The guest memory window still records views, so it stays out of use.");
             else
                 Utils.LogError("[FEX] The guest memory window could not be cleared, so it stays out of use.");
         }

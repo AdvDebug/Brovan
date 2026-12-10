@@ -12138,7 +12138,9 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (Memory == null)
                 return IntPtr.Zero;
 
-            IntPtr Storage = Emulator._emulator.AdoptSharedStorage(Memory.Pointer, Size, Memory);
+            IntPtr Storage = Memory.BackingFile != null
+                ? Emulator._emulator.AdoptSharedStorage(Memory.Pointer, Size, Memory, Memory.BackingFile, Memory.FileOffset)
+                : Emulator._emulator.AdoptSharedStorage(Memory.Pointer, Size, Memory);
             if (Storage == IntPtr.Zero)
                 Memory.Dispose();
 

@@ -3,7 +3,7 @@
 
 #include <stdint.h>
 
-#define BROV_FEX_ABI_VERSION 2u
+#define BROV_FEX_ABI_VERSION 3u
 
 enum {
     BROV_FEX_OK = 0,
@@ -11,7 +11,7 @@ enum {
     BROV_FEX_INVALID = 2
 };
 
-/* Guest registers. The 16 general registers come in x86 encoding order. */
+/* General registers are in x86 encoding order. */
 enum {
     BROV_FEX_REG_RAX = 0,
     BROV_FEX_REG_RCX,
@@ -79,13 +79,12 @@ enum {
     BROV_FEX_EXIT_NONE = 0,
     /* SYSCALL. rip is the instruction, next_rip the one after it. */
     BROV_FEX_EXIT_SYSCALL = 1,
-    /* An exception FEX raised: vector and error_code. rip is the instruction, or the one after it for the traps
-     * (#BP, INT1 and a TF single step) as x86 reports them. address is the fetch address for #PF and has no meaning
-     * otherwise. */
+    /* rip points to the faulting instruction, or the next one for #BP, INT1 and TF traps. */
+    /* address is valid only for a fetch #PF. */
     BROV_FEX_EXIT_EXCEPTION = 2,
-    /* INT n through an open gate: vector n. next_rip is the instruction after it. */
+    /* INT n through an open gate: vector is n and next_rip follows the instruction. */
     BROV_FEX_EXIT_INTERRUPT = 3,
-    /* A guest data access that faulted: address and access. */
+    /* A guest data access that faulted: address, access and flags. */
     BROV_FEX_EXIT_ACCESS = 4,
     BROV_FEX_EXIT_STOPPED = 5
 };
@@ -93,6 +92,20 @@ enum {
 enum {
     BROV_FEX_ACCESS_READ = 0,
     BROV_FEX_ACCESS_WRITE = 1
+};
+
+enum {
+    /* Retry the write alone because it may change the current block. */
+    BROV_FEX_EXIT_MAY_HIT_BLOCK = 1
+};
+
+enum {
+    BROV_FEX_SMC_NONE = 0,
+    BROV_FEX_SMC_CLEARED = 1,
+    /* The page asks for write and holds no mark: another thread cleared it first. */
+    BROV_FEX_SMC_ALREADY = 2,
+    /* Write could not be given back, and the window is closed. */
+    BROV_FEX_SMC_FAILED = 3
 };
 
 struct brov_fex_exit {
@@ -103,7 +116,7 @@ struct brov_fex_exit {
     uint64_t next_rip;
     uint64_t address;
     uint32_t access;
-    uint32_t reserved;
+    uint32_t flags;
 };
 
 struct brov_fex_context;
@@ -115,7 +128,7 @@ extern "C" {
 
 uint32_t brov_fex_abi_version(void);
 
-/* One context per guest process. Writes a reason into error on failure. */
+/* One context per guest process. */
 struct brov_fex_context *brov_fex_context_create(const struct brov_fex_config *config, char *error, uint32_t error_size);
 /* No processor of the context may exist. */
 void brov_fex_context_destroy(struct brov_fex_context *context);
@@ -129,10 +142,14 @@ int brov_fex_set_interrupt_gates(struct brov_fex_context *context, const uint64_
 int brov_fex_set_cycle_counter(struct brov_fex_context *context, int64_t host_start, int64_t host_frequency,
                                int64_t qpc_frequency, uint64_t tsc_per_qpc, int64_t skew_counts);
 
-/* Marks a guest range as one the processors may fetch code from, or not. Removing it drops the translated code. */
+/* Revoking execute also drops translated code. */
 int brov_fex_set_executable(struct brov_fex_context *context, uint64_t guest, uint64_t size, int executable);
-/* Drops the translated code of a guest range. */
 int brov_fex_invalidate(struct brov_fex_context *context, uint64_t guest, uint64_t size);
+/* Under the caller's mapping lock, invalidate every view of the code page and clear the mark. */
+int brov_fex_smc(struct brov_fex_context *context, uint64_t guest);
+/* After a host write, invalidate code through all aliases under the caller's mapping lock. */
+/* changed counts affected pages. BROV_FEX_FAILED means the window closed. */
+int brov_fex_host_written(struct brov_fex_context *context, uint64_t guest, uint64_t size, uint32_t *changed);
 
 struct brov_fex_processor *brov_fex_processor_create(struct brov_fex_context *context);
 /* The processor may not be in a run. */
@@ -140,8 +157,8 @@ void brov_fex_processor_destroy(struct brov_fex_processor *processor);
 
 int brov_fex_read_registers(struct brov_fex_processor *processor, const uint32_t *ids, uint64_t *values, uint32_t count);
 int brov_fex_write_registers(struct brov_fex_processor *processor, const uint32_t *ids, const uint64_t *values, uint32_t count);
-/* The processor's 16 general registers, in register id order, and RIP. The pointers stay valid until the processor is
- * destroyed, and the values are read and written only while the processor is not in a run. */
+/* 16 general registers in register ID order and RIP. Pointers are valid until processor destruction. */
+/* Access the slots only between runs. */
 int brov_fex_gp_state(struct brov_fex_processor *processor, uint64_t **gregs, uint64_t **rip);
 /* 16 XMM registers, low quadword first. */
 int brov_fex_read_xmm(struct brov_fex_processor *processor, uint64_t values[32]);
@@ -150,9 +167,8 @@ int brov_fex_write_xmm(struct brov_fex_processor *processor, const uint64_t valu
 int brov_fex_read_x87(struct brov_fex_processor *processor, uint64_t values[16]);
 int brov_fex_write_x87(struct brov_fex_processor *processor, const uint64_t values[16]);
 
-/* Runs the processor on the calling thread until it exits, and describes the exit. */
 int brov_fex_run(struct brov_fex_processor *processor, struct brov_fex_exit *exit);
-/* Ends the processor's run at its next block. Any thread may call it. A stop between runs ends the next run. */
+/* Any thread may call this. Stops take effect at the next block, including across runs. */
 int brov_fex_stop(struct brov_fex_processor *processor);
 
 #ifdef __cplusplus

@@ -20,6 +20,8 @@ namespace Brovan.Core.Emulation
         public int Pins;
         public bool Held;
         public IDisposable Owner;
+        // True when the adopted file is registered with the window.
+        public bool HasSource;
 
         public bool IsHeldOrPinned => Held || Pins > 0;
 
@@ -121,7 +123,6 @@ namespace Brovan.Core.Emulation
         void PageLeft(T Block, IntPtr HostPage);
     }
 
-    // A binding whose page records park pages (GuestPaging).
     internal interface IPageParkingSite<T> : IPageBackingSite<T> where T : BackingBlock
     {
         void MarkPageDirty(ulong Guest);
@@ -368,7 +369,6 @@ namespace Brovan.Core.Emulation
         private readonly GuestPaging? _paging;
         private readonly LinkedList<BackingBlock> _parkedBlocks = new();
 
-        // Pages leave without parking.
         public PageBackings(BackingTable<T> Table, BackingFrees<T> Frees, IPageBackingSite<T> Site)
         {
             _table = Table;

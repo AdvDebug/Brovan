@@ -8,7 +8,7 @@ namespace Brovan.Core.Emulation
     {
         private const string Library = "libbrovanfex.so";
 
-        public const uint AbiVersion = 2;
+        public const uint AbiVersion = 3;
 
         public const int Ok = 0;
         public const int Failed = 1;
@@ -25,6 +25,13 @@ namespace Brovan.Core.Emulation
 
         public const uint AccessRead = 0;
         public const uint AccessWrite = 1;
+
+        public const uint ExitMayHitBlock = 1;
+
+        public const int SmcNone = 0;
+        public const int SmcCleared = 1;
+        public const int SmcAlready = 2;
+        public const int SmcFailed = 3;
 
         public enum Register : uint
         {
@@ -68,7 +75,7 @@ namespace Brovan.Core.Emulation
             public ulong NextRip;
             public ulong Address;
             public uint Access;
-            public uint Reserved;
+            public uint Flags;
         }
 
         [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
@@ -95,6 +102,12 @@ namespace Brovan.Core.Emulation
 
         [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
         public static extern int brov_fex_invalidate(IntPtr context, ulong guest, ulong size);
+
+        [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
+        public static extern int brov_fex_smc(IntPtr context, ulong guest);
+
+        [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
+        public static extern int brov_fex_host_written(IntPtr context, ulong guest, ulong size, out uint changed);
 
         [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
         public static extern IntPtr brov_fex_processor_create(IntPtr context);

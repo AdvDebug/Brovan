@@ -1,4 +1,5 @@
 #include "brovfex.h"
+#include "brovmem.h"
 
 #include <FEXCore/Config/Config.h>
 #include <FEXCore/Core/CPUID.h>
@@ -22,6 +23,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <iterator>
 #include <map>
 #include <mutex>
 #include <setjmp.h>
@@ -68,10 +70,9 @@ struct Processor {
   FEXCore::UncheckedLongJump::JumpBuf Jump {};
   brov_fex_exit Exit {};
   std::atomic<bool> StopRequest {};
-  // The host thread of the run in progress, 0 between runs.
+  // Zero between runs.
   std::atomic<pid_t> RunThread {};
-  // The host thread while FEX's alignment handler does a guest access for this processor, with the context of the
-  // instruction it emulates and the host range it accesses, so a fault there inside the handler ends the run.
+  // Capture guest access bounds and context so a fault in FEX's alignment handler can end the run.
   std::atomic<pid_t> UnalignedThread {};
   ucontext_t* UnalignedContext {};
   uintptr_t UnalignedStart {};
@@ -162,10 +163,10 @@ FEXCore::HostFeatures ReadHostFeatures() {
   F.SupportsI8MM = !!(Hw2 & HWCAP2_I8MM);
   F.SupportsBF16 = !!(Hw2 & HWCAP2_BF16);
   F.Supports3DNow = 1;
-  // No AVX, as the guest's CPUID table has none. XSAVE then saves no YMM state.
+  // Match the guest CPUID table so XSAVE omits YMM state.
   F.SupportsAVXInst = 0;
   F.SupportsAES256 = F.SupportsAES;
-  // SVE stays off. The guest window refuses SVE256, and FEX's SVE128 paths assume a 128-bit vector length.
+  // The window rejects SVE256, and FEX's SVE128 paths require 128-bit vectors.
   uint64_t Ctr;
   asm volatile("mrs %0, ctr_el0" : "=r"(Ctr));
   F.DCacheLineLog2 = (Ctr >> 16) & 0xF;
@@ -215,6 +216,20 @@ struct Context final : public FEXCore::HLE::SyscallHandler {
       Fex->InvalidateThreadCachedCodeRange(P->Thread, Start, Length);
     }
   }
+
+  // Called while a compile holds the code invalidation mutex.
+  void MarkGuestExecutableRange(InternalThreadState*, uint64_t Start, uint64_t Length) override {
+    brovmem_lock();
+    const int Status = brovmem_mark_code(Start, Length);
+    brovmem_unlock();
+    if (Status != BROVMEM_OK) {
+      // A writable code page could leave stale translations.
+      LogMan::Msg::EFmt("Write could not be taken from code at 0x{:x}", Start);
+      brovmem_close_window("write could not be taken from a code page");
+    }
+  }
+
+  int HandleSmc(uint64_t Guest, bool GuestWrite);
 };
 
 Processor* FromFrame(CpuStateFrame* Frame) {
@@ -396,14 +411,13 @@ bool HandleInterruptPage(Processor* P, ucontext_t* Uc) {
   auto* Page = P->Thread->InterruptFaultPage;
   constexpr size_t PageSize = sizeof(P->Thread->InterruptFaultPage);
   if (!P->Ctx->Fex->IsAddressInCodeBuffer(P->Thread, Mc.pc)) {
-    // FEXCore's dispatcher and C++ code also store to the page, with one `str zr` or `str q0`. That store is skipped
-    // while a stop is pending, so the next block entry still faults.
+    // Skip dispatcher and C++ stores while stopping so the next JIT block still faults.
     if (P->StopRequest.load()) {
       Mc.pc += 4;
       return true;
     }
     mprotect(Page, PageSize, PROT_READ | PROT_WRITE);
-    // A stop that came in between found the page read-only and set nothing else.
+    // A stop that races mprotect may have found the page already read-only.
     if (P->StopRequest.load()) {
       mprotect(Page, PageSize, PROT_READ);
     }
@@ -417,8 +431,7 @@ bool HandleInterruptPage(Processor* P, ucontext_t* Uc) {
   return true;
 }
 
-// The bytes that FEX's alignment handler reads and writes in place for a misaligned atomic read-modify-write, or 0 for
-// the acquire loads and release stores it backpatches and runs again. ARM encodings, checked in the handler's order.
+// FEX backpatches ordered loads and stores and emulates misaligned atomic RMW in place.
 uint32_t InPlaceAccessBytes(uint32_t Instr) {
   const uint32_t PairBytes = 8u << ((Instr >> 30) & 1);
   const uint32_t Bytes = 1u << (Instr >> 30);
@@ -444,8 +457,7 @@ uint32_t InPlaceAccessBytes(uint32_t Instr) {
   return 0;
 }
 
-// An x86 locked access writes all of its bytes or none. The handler writes the halves of a split access one after the
-// other, so both pages are checked for write first, with a store of the byte's own value.
+// Probe both pages before a split locked access so x86 faults leave both halves unchanged.
 void ProbeWrite(uintptr_t Address) {
   uint32_t Value;
   uint32_t Failed;
@@ -463,8 +475,7 @@ bool InWindow(Processor* P, uintptr_t Address) {
   return !Bits || (Address >= Base - WindowAlignment && Address < Base + (uint64_t(1) << Bits) + WindowAlignment);
 }
 
-// A guest access that FEX's alignment handler made faulted. The run ends at the instruction the handler emulates, as a
-// data fault there would, and the handler does not finish. Its frames hold no lock while StrictInProcessSplitLocks is off.
+// With StrictInProcessSplitLocks off, the alignment handler holds no locks when its access faults.
 bool EndUnalignedAccess(Processor* P, uintptr_t Address, ucontext_t* Uc) {
   // The handler reaches the aligned words around the access.
   if (Address < (P->UnalignedStart & ~uintptr_t(15)) || Address >= P->UnalignedEnd + 16 || !InWindow(P, Address)) {
@@ -474,8 +485,9 @@ bool EndUnalignedAccess(Processor* P, uintptr_t Address, ucontext_t* Uc) {
   P->Exit.kind = BROV_FEX_EXIT_ACCESS;
   P->Exit.address = uint64_t(Address - P->Frame->GuestMemoryBase);
   P->Exit.access = FaultWasWrite(Uc) ? BROV_FEX_ACCESS_WRITE : BROV_FEX_ACCESS_READ;
+  P->Exit.flags = BROV_FEX_EXIT_MAY_HIT_BLOCK;
   EndRunFromSignal(P, P->UnalignedContext);
-  // The jump leaves this handler's OnSignal, which would have counted it out.
+  // siglongjmp bypasses the in-flight decrement in OnSignal.
   g_handlers_in_flight.fetch_sub(1, std::memory_order_seq_cst);
   siglongjmp(P->UnalignedReturn, 1);
 }
@@ -501,7 +513,7 @@ bool HandleSignal(int Signal, siginfo_t* Info, ucontext_t* Uc) {
       const uintptr_t Guard = P->Thread->JITGuardPage;
       if (Guard && Address >= Guard && Address < Guard + FEXCore::Utils::FEX_PAGE_SIZE &&
           P->RunThread.load(std::memory_order_relaxed) == gettid()) {
-        // The block outgrew the compiler's buffer, and the compile starts again with a larger one.
+        // FEX retries a JIT buffer overflow with a larger buffer.
         auto* Fp = FindFpsimd(Uc);
         if (!Fp) {
           return false;
@@ -570,13 +582,17 @@ bool HandleSignal(int Signal, siginfo_t* Info, ucontext_t* Uc) {
     return true;
   }
 
-  // With the range check on, a guest access stays inside the window and its guards. Without it, any address is one.
   if (!InWindow(P, Address)) {
     return false;
   }
   P->Exit.kind = BROV_FEX_EXIT_ACCESS;
   P->Exit.address = uint64_t(Address - P->Frame->GuestMemoryBase);
   P->Exit.access = FaultWasWrite(Uc) ? BROV_FEX_ACCESS_WRITE : BROV_FEX_ACCESS_READ;
+  const uint64_t Page = P->Exit.address & ~uint64_t(FEXCore::Utils::FEX_PAGE_SIZE - 1);
+  if (P->Exit.access == BROV_FEX_ACCESS_WRITE && !P->Ctx->Fex->IsCurrentBlockSingleInst(P->Thread) &&
+      P->Ctx->Fex->IsAddressInCurrentBlock(P->Thread, Page, FEXCore::Utils::FEX_PAGE_SIZE)) {
+    P->Exit.flags = BROV_FEX_EXIT_MAY_HIT_BLOCK;
+  }
   EndRunFromSignal(P, Uc);
   return true;
 }
@@ -770,7 +786,7 @@ BROV_FEX_EXPORT brov_fex_context* brov_fex_context_create(const brov_fex_config*
   using namespace FEXCore::Config;
   SetOption(CONFIG_IS64BIT_MODE, 1);
   SetOption(CONFIG_TSOENABLED, (Config->flags & BROV_FEX_CONFIG_TSO) ? 1 : 0);
-  SetOption(CONFIG_SMCCHECKS, CONFIG_SMC_NONE);
+  SetOption(CONFIG_SMCCHECKS, CONFIG_SMC_MTRACK);
   SetOption(CONFIG_GUESTMEMORYWINDOW, 1);
   SetOption(CONFIG_GUESTMEMORYBASE, Config->window_base);
   SetOption(CONFIG_GUESTADDRESSBITS, Config->address_bits);
@@ -780,7 +796,7 @@ BROV_FEX_EXPORT brov_fex_context* brov_fex_context_create(const brov_fex_config*
   SetOption(CONFIG_FRAMECPUID, 1);
   // The guest model has RDRAND on every host, and a host without FEAT_RNG serves it from getrandom.
   SetOption(CONFIG_SOFTWARERNG, 1);
-  // An exception handler reads the guest state from before the faulting instruction.
+  // x86 faults expose the register state before the faulting instruction.
   SetOption(CONFIG_PRECISEFAULTSTATE, 1);
   if (Config->guest_tsc_hz) {
     SetOption(CONFIG_CYCLECOUNTERMULTIPLIER, uint64_t((static_cast<unsigned __int128>(Config->guest_tsc_hz) << CycleCounterShift) / Frequency));
@@ -925,6 +941,89 @@ BROV_FEX_EXPORT int brov_fex_invalidate(brov_fex_context* Handle, uint64_t Guest
   }
   std::unique_lock Lock(C->Fex->GetCodeInvalidationMutex());
   C->InvalidateLocked(Guest, Size);
+  return BROV_FEX_OK;
+}
+
+namespace {
+struct SmcViews {
+  uint64_t Pages[16];
+  uint32_t Count = 0;
+  std::vector<uint64_t> More;
+};
+
+void AddSmcView(void* List, uint64_t Page) {
+  auto* Views = static_cast<SmcViews*>(List);
+  if (Views->Count < std::size(Views->Pages)) {
+    Views->Pages[Views->Count++] = Page;
+  } else {
+    Views->More.push_back(Page);
+  }
+}
+
+int SmcState(int State) {
+  return State == BROVMEM_CODE_CLEAR ? BROV_FEX_SMC_ALREADY : BROV_FEX_SMC_NONE;
+}
+} // namespace
+
+// Lock order: caller's mapping lock, code invalidation mutex, window lock.
+int Context::HandleSmc(uint64_t Guest, bool GuestWrite) {
+  brovmem_lock();
+  int State = brovmem_code_views(Guest, GuestWrite, nullptr, nullptr);
+  brovmem_unlock();
+  if (State != BROVMEM_CODE_MARKED) {
+    return SmcState(State);
+  }
+  SmcViews Views;
+  std::unique_lock Lock(Fex->GetCodeInvalidationMutex());
+  brovmem_lock();
+  State = brovmem_code_views(Guest, GuestWrite, AddSmcView, &Views);
+  brovmem_unlock();
+  if (State != BROVMEM_CODE_MARKED) {
+    return SmcState(State);
+  }
+  // Invalidate every translation before restoring write access.
+  for (uint32_t i = 0; i < Views.Count; i++) {
+    InvalidateLocked(Views.Pages[i], FEXCore::Utils::FEX_PAGE_SIZE);
+  }
+  for (uint64_t Page : Views.More) {
+    InvalidateLocked(Page, FEXCore::Utils::FEX_PAGE_SIZE);
+  }
+  brovmem_lock();
+  const int Cleared = brovmem_clear_code(Guest);
+  brovmem_unlock();
+  if (Cleared != BROVMEM_OK) {
+    LogMan::Msg::EFmt("Write could not be given back to code at 0x{:x}", Guest);
+    brovmem_close_window("write could not be given back to a code page");
+    return BROV_FEX_SMC_FAILED;
+  }
+  return BROV_FEX_SMC_CLEARED;
+}
+
+BROV_FEX_EXPORT int brov_fex_smc(brov_fex_context* Handle, uint64_t Guest) {
+  auto* C = reinterpret_cast<Context*>(Handle);
+  if (!C) {
+    return BROV_FEX_SMC_NONE;
+  }
+  return C->HandleSmc(Guest, true);
+}
+
+BROV_FEX_EXPORT int brov_fex_host_written(brov_fex_context* Handle, uint64_t Guest, uint64_t Size, uint32_t* Changed) {
+  auto* C = reinterpret_cast<Context*>(Handle);
+  if (!C || !Changed || !Size || Guest + Size < Guest) {
+    return BROV_FEX_INVALID;
+  }
+  *Changed = 0;
+  const uint64_t Mask = FEXCore::Utils::FEX_PAGE_SIZE - 1;
+  for (uint64_t Page = Guest & ~Mask; Page < Guest + Size; Page += FEXCore::Utils::FEX_PAGE_SIZE) {
+    if (!brovmem_holds_code(Page, FEXCore::Utils::FEX_PAGE_SIZE)) {
+      continue;
+    }
+    const int State = C->HandleSmc(Page, false);
+    if (State == BROV_FEX_SMC_FAILED) {
+      return BROV_FEX_FAILED;
+    }
+    *Changed += State == BROV_FEX_SMC_CLEARED;
+  }
   return BROV_FEX_OK;
 }
 
@@ -1111,7 +1210,7 @@ BROV_FEX_EXPORT int brov_fex_run(brov_fex_processor* Handle, brov_fex_exit* Exit
     return BROV_FEX_INVALID;
   }
   P->Exit = {};
-  // The JIT changes FPCR only at LDMXCSR, so the guest's MXCSR is loaded here and the host's comes back after.
+  // FEX updates FPCR at LDMXCSR, so each run must load the guest's rounding mode.
   const uint64_t HostFpcr = ReadFpcr();
   WriteFpcr(GuestFpcr(HostFpcr, P->Frame->State.mxcsr));
   P->RunThread.store(gettid(), std::memory_order_relaxed);
