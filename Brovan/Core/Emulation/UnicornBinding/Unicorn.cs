@@ -28,7 +28,7 @@ namespace Brovan.Core.Emulation
         }
     }
 
-    public class Unicorn : IDisposable, IProtectionWatchBinding, IGuestEntryBackend, IFreeQuiescence
+    public class Unicorn : IDisposable, IPageProtectionBinding, IGuestEntryBackend, IFreeQuiescence
     {
         private IntPtr _uc;
         private Mode mode;
@@ -100,7 +100,7 @@ namespace Brovan.Core.Emulation
         }
 
         // Paging is off, so the watch works through protection.
-        private readonly ProtectionWriteWatch _protectionWatch;
+        private readonly PageProtection _protection;
         private readonly WriteWatch _watch;
         private unsafe int* _flushPending;
         private unsafe BrovRetireState* _retireState;
@@ -140,8 +140,8 @@ namespace Brovan.Core.Emulation
         // Processors above one need parallel blocks, which the engine refuses once a block exists.
         public Unicorn(Arch arch, Mode mode, int processors = 1)
         {
-            _protectionWatch = new ProtectionWriteWatch(this);
-            _watch = _protectionWatch.Watch;
+            _protection = new PageProtection(this);
+            _watch = _protection.Watch;
             _pool = new ProcessorPool(this);
             _gate = new GuestEntryGate(this, _pool, callbacksInsideRun: true);
             _current = OpenProcessor(0);
@@ -200,8 +200,8 @@ namespace Brovan.Core.Emulation
             if (instance == IntPtr.Zero)
                 throw new UnicornException("Invalid unicorn instance.");
 
-            _protectionWatch = new ProtectionWriteWatch(this);
-            _watch = _protectionWatch.Watch;
+            _protection = new PageProtection(this);
+            _watch = _protection.Watch;
             _pool = new ProcessorPool(this);
             _gate = new GuestEntryGate(this, _pool, callbacksInsideRun: true);
             _current = OpenProcessor(0);
@@ -750,8 +750,8 @@ namespace Brovan.Core.Emulation
                     FlushTlb();
                     _gate.ShootDownGuestTlbs();
                     TrimMappedRegions(address, size);
-                    if (_watch.HasWatchedPages)
-                        _protectionWatch.Forget(address, size);
+                    if (_protection.HasPages)
+                        _protection.Forget(address, size);
                     return true;
                 }
             }
@@ -885,9 +885,11 @@ namespace Brovan.Core.Emulation
                 {
                     handle = GCHandle.Alloc(value, GCHandleType.Pinned);
                     IntPtr ptr = handle.AddrOfPinnedObject();
+                    MirrorBeforeHostAccess(address, writeLen);
                     if (!Succeeded(uc_mem_write_ptr(_uc, address, ptr, new UIntPtr(writeLen))))
                         return false;
                     if (_watch.HasWatchedPages) RecordHostAccess(address, writeLen, true);
+                    MirrorAfterHostWrite(address, writeLen);
                     return true;
                 }
                 finally
@@ -939,9 +941,11 @@ namespace Brovan.Core.Emulation
                     IntPtr BasePtr = Handle.AddrOfPinnedObject();
                     IntPtr Ptr = IntPtr.Add(BasePtr, Offset);
 
+                    MirrorBeforeHostAccess(Address, (ulong)Length);
                     if (!Succeeded(uc_mem_write_ptr(_uc, Address, Ptr, new UIntPtr((uint)Length))))
                         return false;
                     if (_watch.HasWatchedPages) RecordHostAccess(Address, (ulong)Length, true);
+                    MirrorAfterHostWrite(Address, (ulong)Length);
                     return true;
                 }
                 finally
@@ -981,9 +985,11 @@ namespace Brovan.Core.Emulation
 
                 fixed (byte* ptr = value)
                 {
+                    MirrorBeforeHostAccess(address, writeLen);
                     if (!Succeeded(uc_mem_write_ptr(_uc, address, (IntPtr)ptr, new UIntPtr(writeLen))))
                         return false;
                     if (_watch.HasWatchedPages) RecordHostAccess(address, writeLen, true);
+                    MirrorAfterHostWrite(address, writeLen);
                     return true;
                 }
             }
@@ -1093,6 +1099,7 @@ namespace Brovan.Core.Emulation
                 if (DisposedCheck())
                     return Array.Empty<byte>();
                 if (_watch.HasUntouchedPages) RecordHostAccess(address, length, false);
+                MirrorBeforeHostAccess(address, length);
                 Record(uc_mem_read(_uc, address, value, new UIntPtr(length)));
             }
             return value;
@@ -1116,6 +1123,7 @@ namespace Brovan.Core.Emulation
                 if (DisposedCheck())
                     return Array.Empty<byte>();
                 if (_watch.HasUntouchedPages) RecordHostAccess(address, length, false);
+                MirrorBeforeHostAccess(address, length);
                 Record(uc_mem_read(_uc, address, value, length));
             }
             return value;
@@ -1151,6 +1159,7 @@ namespace Brovan.Core.Emulation
                 fixed (byte* Ptr = value)
                 {
                     if (_watch.HasUntouchedPages) RecordHostAccess(address, ReadLen, false);
+                    MirrorBeforeHostAccess(address, ReadLen);
                     return Succeeded(uc_mem_read_ptr(_uc, address, (IntPtr)Ptr, new UIntPtr(ReadLen)));
                 }
             }
@@ -1168,6 +1177,7 @@ namespace Brovan.Core.Emulation
                 if (DisposedCheck())
                     return 0;
                 if (_watch.HasUntouchedPages) RecordHostAccess(address, sizeof(ulong), false);
+                MirrorBeforeHostAccess(address, sizeof(ulong));
                 Record(uc_mem_read(_uc, address, out value, sizeof(ulong)));
             }
             return value;
@@ -1185,6 +1195,7 @@ namespace Brovan.Core.Emulation
                 if (DisposedCheck())
                     return 0;
                 if (_watch.HasUntouchedPages) RecordHostAccess(address, sizeof(uint), false);
+                MirrorBeforeHostAccess(address, sizeof(uint));
                 Record(uc_mem_read(_uc, address, out value, sizeof(uint)));
             }
             return value;
@@ -1202,6 +1213,7 @@ namespace Brovan.Core.Emulation
                 if (DisposedCheck())
                     return 0;
                 if (_watch.HasUntouchedPages) RecordHostAccess(address, sizeof(ushort), false);
+                MirrorBeforeHostAccess(address, sizeof(ushort));
                 Record(uc_mem_read(_uc, address, out value, sizeof(ushort)));
             }
             return value;
@@ -1230,6 +1242,7 @@ namespace Brovan.Core.Emulation
                     if (DisposedCheck())
                         return null;
                     if (_watch.HasUntouchedPages) RecordHostAccess(address, (ulong)length, false);
+                    MirrorBeforeHostAccess(address, (ulong)length);
                     Read = uc_mem_read(_uc, address, Buffer, (uint)length);
                 }
                 if (!Succeeded(Read))
@@ -1714,7 +1727,7 @@ namespace Brovan.Core.Emulation
                 if (DisposedCheck())
                     return false;
 
-                return _protectionWatch.Protect(Address, Size, Protection);
+                return _protection.Protect(Address, Size, Protection);
             }
         }
 
@@ -1758,7 +1771,7 @@ namespace Brovan.Core.Emulation
 
         public bool TryCompleteWatchedAccess(ulong Address, BackendMemoryAccessType Type)
         {
-            if (!_watch.HasWatchedPages)
+            if (!_protection.HasPages)
                 return false;
 
             using (_mapsLock.EnterScope())
@@ -1767,25 +1780,69 @@ namespace Brovan.Core.Emulation
                 if (Disposing || _uc == IntPtr.Zero)
                     return false;
 
-                return _protectionWatch.TryCompleteAccess(Address, Type);
+                return _protection.TryCompleteAccess(Address, Type);
             }
         }
 
         private void RecordHostAccess(ulong Address, ulong Length, bool Write)
         {
-            if (Length == 0 || !_protectionWatch.Overlaps(Address, Length))
+            if (Length == 0 || !_protection.Overlaps(Address, Length))
                 return;
 
             using (_mapsLock.EnterScope())
                 _watch.RecordHostAccess(Address, Length, Write);
         }
 
-        bool IProtectionWatchBinding.ApplyProtection(ulong address, ulong size, MemoryProtection protection)
+        bool IPageProtectionBinding.ApplyProtection(ulong address, ulong size, MemoryProtection protection)
             => Succeeded(uc_mem_protect(_uc, address, size, protection));
 
-        void IProtectionWatchBinding.ProtectionChanged() => _gate.ShootDownGuestTlbs();
+        void IPageProtectionBinding.ProtectionChanged() => _gate.ShootDownGuestTlbs();
 
-        bool IProtectionWatchBinding.HoldsMappingLock => _mapsLock.IsHeld;
+        bool IPageProtectionBinding.HoldsMappingLock => _mapsLock.IsHeld;
+
+        IntPtr IPageProtectionBinding.HostPage(ulong pageBase)
+            => TryFindMappedRegion(pageBase, out MappedRegion? region) && region.Ptr != IntPtr.Zero
+                ? region.Ptr + (nint)(pageBase - region.Address)
+                : IntPtr.Zero;
+
+        // The caller holds _mapsLock.
+        private void MirrorBeforeHostAccess(ulong address, ulong length)
+        {
+            if (_protection.Mirrors.HasRanges)
+                _protection.Mirrors.BeforeHostAccess(address, length);
+        }
+
+        private void MirrorAfterHostWrite(ulong address, ulong length)
+        {
+            if (_protection.Mirrors.HasRanges)
+                _protection.Mirrors.AfterHostWrite(address, length);
+        }
+
+        public bool MirrorHostMemory(ulong address, ulong size, IntPtr hostPointer, MemoryProtection protection, out ulong token)
+        {
+            token = 0;
+            t_error = UCErrors.UC_ERR_OK;
+            using (_mapsLock.EnterScope())
+                return !DisposedCheck() && _protection.Mirrors.Mirror(address, size, hostPointer, GuestPagePermissions.FromProtection(protection), out token);
+        }
+
+        public bool FlushMirror(ulong address, ulong token)
+        {
+            using (_mapsLock.EnterScope())
+                return !DisposedCheck() && _protection.Mirrors.Flush(address, token);
+        }
+
+        public bool InvalidateMirror(ulong address, ulong token)
+        {
+            using (_mapsLock.EnterScope())
+                return !DisposedCheck() && _protection.Mirrors.Invalidate(address, token);
+        }
+
+        public bool UnmirrorHostMemory(ulong address, ulong token)
+        {
+            using (_mapsLock.EnterScope())
+                return !DisposedCheck() && _protection.Mirrors.Unmirror(address, token);
+        }
 
         /// <param name="timeout">Timeout in microseconds, or 0 for none.</param>
         /// <param name="count">Instruction count limit, or 0 for none.</param>
@@ -2643,7 +2700,7 @@ namespace Brovan.Core.Emulation
             if (RankedLock.OrderChecked)
                 CheckPointerReader();
 
-            if (!TryFindMappedRegion(address, out MappedRegion? found))
+            if (!TryFindMappedRegion(address, out MappedRegion? found) || _protection.Mirrors.Covers(address, (ulong)accessSize))
             {
                 ptr = null;
                 offset = 0;

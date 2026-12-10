@@ -4733,6 +4733,7 @@ namespace Brovan.Core.Emulation
             _emulator.PersistCodeCache();
             _emulator.ReportStats();
             ReportGuestKernelStats();
+            PageMirror.ReportStats();
             foreach (RankedLock Lock in _rankedLocks)
                 Lock.Report();
             AddressSpace.Lock.Report();

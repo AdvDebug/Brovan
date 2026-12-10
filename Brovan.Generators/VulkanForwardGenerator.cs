@@ -661,6 +661,20 @@ namespace Brovan.Generators
             ["vkFreeDescriptorSets"] = "BrovVulkRetire.FreeDescriptorSets",
         };
 
+        // Every VK_EVENT_SET counts because the device can reset and set the event between queries.
+        // The guest driver resolves KHR aliases to these core commands.
+        private static readonly Dictionary<string, string> HostSyncCalls = new Dictionary<string, string>
+        {
+            ["vkWaitForFences"] = "if (rr == 0) BrovVulkGenMemory.FencesWaited(st, inst, p0, p1, p2);",
+            ["vkGetFenceStatus"] = "if (rr == 0) BrovVulkGenMemory.FenceSignalled(st, inst, p1);",
+            ["vkResetFences"] = "if (rr == 0) BrovVulkGenMemory.FencesReset(st, p1, p2);",
+            ["vkWaitSemaphores"] = "if (rr == 0) BrovVulkGenMemory.SemaphoresWaited(st, inst, p0, p1);",
+            ["vkGetSemaphoreCounterValue"] = "if (rr == 0) BrovVulkGenMemory.SemaphoreValue(st, inst, p0, p1);",
+            ["vkQueueWaitIdle"] = "if (rr == 0) BrovVulkGenMemory.WorkFinished(st, inst);",
+            ["vkDeviceWaitIdle"] = "if (rr == 0) BrovVulkGenMemory.WorkFinished(st, inst);",
+            ["vkGetEventStatus"] = "if (rr == BrovVulkConstants.VK_EVENT_SET) BrovVulkGenMemory.WorkFinished(st, inst);",
+        };
+
         // The guest does not wait for a reply to these. It sends them in one batch before its next ioctl.
         private static readonly HashSet<string> PostedCommands = new HashSet<string>
         {
@@ -2368,6 +2382,9 @@ namespace Brovan.Generators
 
             if (c.Name == "vkGetSemaphoreCounterValue")
                 b.Append("                st.CheckTimeline(p1);\n");
+
+            if (HostSyncCalls.TryGetValue(c.Name, out string sync))
+                post.Add("                " + sync);
 
             if (c.Name == "vkSignalSemaphore")
                 b.Append("                st.CheckTimeline(*(System.IntPtr*)(p1 + BrovVulkLayout.MemberOffset[\"VkSemaphoreSignalInfo.semaphore\"]));\n");

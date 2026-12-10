@@ -1,12 +1,9 @@
 using System;
 using System.Collections.Generic;
 using System.Runtime.CompilerServices;
-using Brovan.Core.Helpers;
 
 namespace Brovan.Core.Emulation
 {
-    // One record per guest page, and the rules for reading the host pages they name without the mapping lock. The
-    // binding gives the write watch that host accesses go to.
     internal unsafe class GuestPageRecords
     {
         protected const ulong PageSize = 0x1000;
@@ -18,6 +15,7 @@ namespace Brovan.Core.Emulation
         private RankedLock? _mappingLock;
         protected RankedLock? _checkedLock;
         private IBackendHost? _host;
+        private PageMirror? _mirror;
 
         public GuestPageRecords(GuestPageMap pages, ulong guestLimit, WriteWatch watch)
         {
@@ -26,7 +24,7 @@ namespace Brovan.Core.Emulation
             _watch = watch;
         }
 
-        // A binding that is its own watch backend keeps the watch state in the records.
+        // Derived bindings using this constructor must implement IWriteWatchBackend.
         protected GuestPageRecords(GuestPageMap pages, ulong guestLimit)
         {
             _pages = pages;
@@ -36,10 +34,12 @@ namespace Brovan.Core.Emulation
 
         public bool HoldsMappings => _checkedLock == null || _checkedLock.IsHeldOrSkipped;
 
+        // Host copies of mirrored pages hold the mapping lock.
+        public void UseMirror(PageMirror mirror) => _mirror = mirror;
+
         public void UseHost(IBackendHost host) => UseHost(host, host.MappingLock);
 
-        // mappingLock guards the records. It is the host's mapping lock, or the binding's own lock where host threads
-        // other than the workers change mappings while the host's lock is skipped.
+        // A binding supplies its own lock when host threads can change mappings without the host's mapping lock.
         public void UseHost(IBackendHost host, RankedLock mappingLock)
         {
             _host = host;
@@ -59,6 +59,13 @@ namespace Brovan.Core.Emulation
             bool locked = false;
             try
             {
+                if (_mirror != null && _mirror.Covers(address, (ulong)buffer.Length))
+                {
+                    copyHold = LockMappings();
+                    locked = true;
+                    _mirror.BeforeHostAccess(address, (ulong)buffer.Length);
+                }
+
                 ulong current = address;
                 int offset = 0;
                 int remaining = buffer.Length;
@@ -72,7 +79,7 @@ namespace Brovan.Core.Emulation
                     ulong pageOffset = current - pageBase;
                     int chunk = (int)Math.Min((ulong)remaining, PageSize - pageOffset);
                     Unsafe.CopyBlockUnaligned(
-                        ref Unsafe.AsRef<byte>(ref buffer[offset]),
+                        ref buffer[offset],
                         ref Unsafe.AsRef<byte>((void*)(page.HostPage + (int)pageOffset)),
                         (uint)chunk);
 
@@ -94,8 +101,17 @@ namespace Brovan.Core.Emulation
 
             RankedLock.Scope copyHold = default;
             bool locked = false;
+            bool mirrored = false;
             try
             {
+                if (_mirror != null && _mirror.Covers(address, (ulong)buffer.Length))
+                {
+                    copyHold = LockMappings();
+                    locked = true;
+                    mirrored = true;
+                    _mirror.BeforeHostAccess(address, (ulong)buffer.Length);
+                }
+
                 ulong current = address;
                 int offset = 0;
                 int remaining = buffer.Length;
@@ -117,6 +133,9 @@ namespace Brovan.Core.Emulation
                     offset += chunk;
                     remaining -= chunk;
                 }
+
+                if (mirrored)
+                    _mirror!.AfterHostWrite(address, (ulong)buffer.Length);
             }
             finally
             {
@@ -134,7 +153,8 @@ namespace Brovan.Core.Emulation
             if (accessSize <= 0 || !InternalPages.IsGuestRange(address, (ulong)accessSize, _guestLimit)) return false;
 
             ulong pageBase = address & ~PageMask;
-            if (NeedsLockToRead || !TryLookupPage(pageBase, out GuestPage page) || !MayCopyPage(page))
+            if (NeedsLockToRead || !TryLookupPage(pageBase, out GuestPage page) || !MayCopyPage(page)
+                || (_mirror != null && _mirror.Covers(address, (ulong)accessSize)))
                 return false;
 
             if (!_pages.ContinuesHostRun(pageBase, page, address + (ulong)accessSize))
@@ -148,13 +168,11 @@ namespace Brovan.Core.Emulation
 
         public RankedLock.Scope LockMappings() => _mappingLock != null ? _mappingLock.EnterScope() : default;
 
-        // Where host frees are deferred, only a worker outside its quiescent spans reads the page records without the
-        // mapping lock, and the frees wait for it. Every free holds that lock.
+        // Deferred frees hold the mapping lock and wait for non-quiescent workers.
         private bool NeedsLockToRead
             => _host != null && _host.DefersHostFrees && !_host.MayReadPagesWithoutLock && !_mappingLock!.IsHeld;
 
-        // Another owner frees foreign memory as soon as the unmap returns, and the unmap swaps the record under the
-        // mapping lock, so such a page is copied under it.
+        // The owner can free foreign backing as soon as unmap returns, so hold the mapping lock.
         private bool MayCopyPage(GuestPage page)
             => page.OwnedBacking != IntPtr.Zero || _host == null || !_host.DefersHostFrees || _mappingLock!.IsHeld;
 
@@ -204,7 +222,7 @@ namespace Brovan.Core.Emulation
             return true;
         }
 
-        // Present with the access, page by page. A caller that passes its trapped set holds the mapping lock.
+        // A caller that supplies trapped pages holds the mapping lock.
         public bool IsRangeAccessible(ulong address, ulong size, bool write, Dictionary<ulong, bool>? trapped = null)
         {
             if (size == 0)
@@ -237,7 +255,7 @@ namespace Brovan.Core.Emulation
             _pages.Set(address, page);
         }
 
-        // The watch state moves with the changed copy, so the watch counts stay.
+        // Replacement preserves the watch state and its counts.
         public void ReplacePage(ulong address, GuestPage page)
         {
             AssertMappingsHeld(nameof(ReplacePage));

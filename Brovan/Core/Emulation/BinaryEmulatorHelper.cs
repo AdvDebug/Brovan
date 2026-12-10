@@ -212,6 +212,20 @@ namespace Brovan.Core.Emulation
         // Contents are lost.
         bool RestoreRegionBacking(ulong BaseAddress, ulong Size);
 
+        // The range must be committed private memory. False leaves it unchanged.
+        bool MirrorHostMemory(ulong Address, ulong Size, IntPtr HostPointer, out ulong Token)
+        {
+            Token = 0;
+            return false;
+        }
+
+        // False when the mirror is gone, so the caller copies instead.
+        bool FlushMirror(ulong Address, ulong Token) => false;
+
+        bool InvalidateMirror(ulong Address, ulong Token) => false;
+
+        bool UnmirrorHostMemory(ulong Address, ulong Token) => false;
+
         LogFlags GuestLogFlags { get; }
 
         void TriggerEventMessage(string Message, LogFlags Flags);
@@ -225,14 +239,13 @@ namespace Brovan.Core.Emulation
 
         IntPtr HostXcbConnection();
 
-        // Takes ownership of Host. Source describes the exported memory and stays with the share for its importers.
-        // Hold is one reference to the D3DKMT share until ReleaseGpuShare.
+        // Takes ownership of Host and retains Source for imports. Release Hold with ReleaseGpuShare.
         bool TryShareGpuMemory(SafeHandle Host, object Source, out uint GlobalHandle, out object Hold);
 
-        // A new NT handle to the share, with a DXGI shared resource access mask.
+        // Access uses DXGI shared resource flags.
         ulong OpenGpuShareHandle(object Hold, uint Access);
 
-        // One more reference to the live GPU share that a D3DKMT global handle or an NT handle names, or null.
+        // Release a non-null reference with ReleaseGpuShare.
         object? ReferenceGpuShare(ulong GuestValue, bool NtHandle, out SafeHandle? Host, out object? Source, out uint GlobalHandle);
 
         void ReleaseGpuShare(object Hold);

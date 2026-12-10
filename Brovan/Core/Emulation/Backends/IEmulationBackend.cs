@@ -70,9 +70,7 @@ namespace Brovan.Core.Emulation
 
     public enum CpuIdSource
     {
-        // Core answers CPUID through the instruction hook.
         CoreHook,
-        // The processor answers CPUID itself.
         Processor,
         // Core gives the backend its table before the first run (ConfigureCpuIdTable).
         Table,
@@ -1520,10 +1518,7 @@ namespace Brovan.Core.Emulation
         /// </summary>
         IntPtr AdoptSharedStorage(IntPtr hostPointer, ulong size, IDisposable owner);
 
-        /// <summary>
-        /// <see cref="AdoptSharedStorage(IntPtr, ulong, IDisposable)"/> with the file that holds the storage at
-        /// <paramref name="fileOffset"/>, for a backend whose window maps files: the guest then sees the file itself.
-        /// </summary>
+        // The file lets a window-based backend map the adopted storage directly.
         IntPtr AdoptSharedStorage(IntPtr hostPointer, ulong size, IDisposable owner, SafeFileHandle file, ulong fileOffset)
             => AdoptSharedStorage(hostPointer, size, owner);
 
@@ -1568,6 +1563,22 @@ namespace Brovan.Core.Emulation
         /// or a quiescent wait. A worker that runs deferred frees counts itself among the workers they wait for.
         /// </summary>
         IntPtr GetHostPointer(ulong address, ulong size) => IntPtr.Zero;
+
+        // False leaves the range unchanged. The token identifies this mirror for later calls.
+        bool MirrorHostMemory(ulong address, ulong size, IntPtr hostPointer, MemoryProtection protection, out ulong token)
+        {
+            token = 0;
+            return false;
+        }
+
+        // False lets the caller fall back to copying.
+        bool FlushMirror(ulong address, ulong token) => false;
+
+        // The guest refreshes each page on its next access.
+        bool InvalidateMirror(ulong address, ulong token) => false;
+
+        // The caller may release the host pointer after this returns.
+        bool UnmirrorHostMemory(ulong address, ulong token) => false;
 
         IntPtr PinBacking(IntPtr hostPointer, ulong size) => IntPtr.Zero;
 

@@ -312,7 +312,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                         shared!.DangerousRelease();
                 }
 
-                // A driver that imports a fd owns it.
+                // Vulkan takes ownership of the fd on successful import.
                 if (rr >= 0)
                     importedFd?.SetHandleAsInvalid();
                 importedFd?.Dispose();
@@ -329,6 +329,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             uint id = st.Register(memory, "VkDeviceMemory", deviceId);
             st.SetMemorySize(id, requested);
+            st.SetMemoryCoherent(device, id, memoryTypeIndex);
             if (exportTypes != 0)
                 st.SetExport(id, ExportedMemory.Of(st, device, exportTypes, requested, memoryTypeIndex));
             // NT: memory opened from a share keeps the share alive.
@@ -409,8 +410,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (export == null || !st.HasWin32Memory(device) || (type != HandleTypeOpaqueWin32 && type != HandleTypeOpaqueWin32Kmt) || (export.HandleTypes & type) == 0)
                 return BrovVulkConstants.VK_SUCCESS;
 
-            // One D3DKMT share names the memory for both types: its global handle is the KMT handle, and each NT export
-            // opens a new handle to it.
+            // One D3DKMT share backs both KMT and NT handles.
             if (!st.TryGetGpuShare(id, out object? hold, out uint globalHandle))
             {
                 int rr = ExternalMemoryWin32.ExportHost(st.MemoryFdExport(device), device, memory, out SafeFileHandle? host);
@@ -464,6 +464,8 @@ namespace Brovan.Core.Emulation.OS.Windows
                     Utils.LogError($"[BrovVulk] guest range 0x{e.GuestVa:X}+0x{e.Size:X} could not be re-backed before vkFreeMemory, the memory is kept.");
                     return 0;
                 }
+                if (e.Mirrored)
+                    inst.UnmirrorHostMemory(e.GuestVa, e.MirrorToken);
                 BrovVulkApi.vkUnmapMemory(device, memory);
                 st.RemoveMapping(memId);
             }
@@ -499,15 +501,18 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return VkErrorMemoryMapFailed;
             }
             bool shared = false;
+            bool mirrored = false;
+            ulong token = 0;
             if (!imported)
             {
                 shared = inst.RebackRegionWithHostMemory(guestVa, size, hostPtr);
-                ImportStats.Record(shared ? ImportOutcome.MappingShared : ImportOutcome.MappingCopied, size);
-                if (!shared)
+                mirrored = !shared && inst.MirrorHostMemory(guestVa, size, hostPtr, out token);
+                ImportStats.Record(shared ? ImportOutcome.MappingShared : mirrored ? ImportOutcome.MappingMirrored : ImportOutcome.MappingCopied, size);
+                if (!shared && !mirrored)
                     CopyHostToGuest(inst, hostPtr, guestVa, size);
             }
 
-            st.AddMapping(memId, hostPtr, guestVa, offset, size, imported, shared);
+            st.AddMapping(memId, hostPtr, guestVa, offset, size, imported, shared, mirrored ? token : 0);
             return rr;
         }
 
@@ -530,6 +535,9 @@ namespace Brovan.Core.Emulation.OS.Windows
                     return 0;
                 }
             }
+            else if (e.Mirrored && inst.UnmirrorHostMemory(e.GuestVa, e.MirrorToken))
+            {
+            }
             else if (!e.Imported && inst.IsRegionMapped(e.GuestVa, e.Size))
             {
                 CopyGuestToHost(inst, e.GuestVa, e.HostPtr, e.Size);
@@ -550,16 +558,101 @@ namespace Brovan.Core.Emulation.OS.Windows
         {
             int copied = 0;
             ulong bytes = 0;
+            List<uint>? lost = null;
             foreach (GenState.MapEntry e in st.Mappings)
-                if (e.NeedsCopy && inst.IsRegionMapped(e.GuestVa, e.Size))
+            {
+                if (e.Mirrored && inst.FlushMirror(e.GuestVa, e.MirrorToken))
+                    continue;
+                if (e.Mirrored)
+                    (lost ??= new List<uint>()).Add(e.Id);
+                if (!e.Imported && !e.Shared && inst.IsRegionMapped(e.GuestVa, e.Size))
                 {
                     CopyGuestToHost(inst, e.GuestVa, e.HostPtr, e.Size);
                     copied++;
                     bytes += e.Size;
                 }
+            }
 
+            if (lost != null)
+                StopMirroring(st, inst, lost);
             ImportStats.RecordSync(copied, bytes);
         }
+
+        private static void StopMirroring(GenState st, IGuestMemory inst, List<uint> ids)
+        {
+            foreach (uint id in ids)
+            {
+                if (st.TryGetMapping(id, out GenState.MapEntry e) && e.Mirrored)
+                    inst.UnmirrorHostMemory(e.GuestVa, e.MirrorToken);
+                st.CopyMapping(id);
+            }
+        }
+
+        // Non-coherent memory waits for vkInvalidateMappedMemoryRanges.
+        internal static void WorkFinished(GenState st, IGuestMemory inst)
+        {
+            List<uint>? lost = null;
+            foreach (GenState.MapEntry e in st.Mappings)
+            {
+                if (e.Mirrored && e.Coherent && !inst.InvalidateMirror(e.GuestVa, e.MirrorToken))
+                    (lost ??= new List<uint>()).Add(e.Id);
+            }
+
+            if (lost != null)
+                StopMirroring(st, inst, lost);
+        }
+
+        internal static void FencesWaited(GenState st, IGuestMemory inst, IntPtr device, uint count, IntPtr fences)
+        {
+            bool newer = false;
+            for (uint k = 0; k < count; k++)
+            {
+                IntPtr fence = ((IntPtr*)fences)[k];
+                if (fence != IntPtr.Zero && BrovVulkApi.vkGetFenceStatus(device, fence) == 0)
+                    newer |= st.FenceSignalled(fence);
+            }
+            if (newer)
+                WorkFinished(st, inst);
+        }
+
+        internal static void FenceSignalled(GenState st, IGuestMemory inst, IntPtr fence)
+        {
+            if (st.FenceSignalled(fence))
+                WorkFinished(st, inst);
+        }
+
+        internal static void FencesReset(GenState st, uint count, IntPtr fences)
+        {
+            for (uint k = 0; k < count; k++)
+                st.FenceReset(((IntPtr*)fences)[k]);
+        }
+
+        internal static void SemaphoresWaited(GenState st, IGuestMemory inst, IntPtr device, IntPtr waitInfo)
+        {
+            uint count = *(uint*)(waitInfo + SemaphoreWaitCount);
+            IntPtr semaphores = *(IntPtr*)(waitInfo + SemaphoreWaitSemaphores);
+            bool newer = false;
+            for (uint k = 0; k < count && semaphores != IntPtr.Zero; k++)
+                newer |= TimelineAdvanced(st, device, ((IntPtr*)semaphores)[k]);
+            if (newer)
+                WorkFinished(st, inst);
+        }
+
+        internal static void SemaphoreValue(GenState st, IGuestMemory inst, IntPtr device, IntPtr semaphore)
+        {
+            if (TimelineAdvanced(st, device, semaphore))
+                WorkFinished(st, inst);
+        }
+
+        private static bool TimelineAdvanced(GenState st, IntPtr device, IntPtr semaphore)
+        {
+            ulong value = 0;
+            return semaphore != IntPtr.Zero && BrovVulkApi.vkGetSemaphoreCounterValue(device, semaphore, (IntPtr)(&value)) == 0
+                && st.TimelineAdvanced(semaphore, value);
+        }
+
+        private static readonly int SemaphoreWaitCount = BrovVulkLayout.MemberOffset["VkSemaphoreWaitInfo.semaphoreCount"];
+        private static readonly int SemaphoreWaitSemaphores = BrovVulkLayout.MemberOffset["VkSemaphoreWaitInfo.pSemaphores"];
 
         internal static void ReleaseMappings(GenState st, IGuestMemory inst, uint owner)
         {
@@ -571,6 +664,8 @@ namespace Brovan.Core.Emulation.OS.Windows
             {
                 if (e.Shared && !inst.RestoreRegionBacking(e.GuestVa, e.Size) && inst.IsRegionMapped(e.GuestVa, e.Size))
                     Utils.LogError($"[BrovVulk] guest range 0x{e.GuestVa:X}+0x{e.Size:X} could not be re-backed, it still aliases driver memory.");
+                if (e.Mirrored)
+                    inst.UnmirrorHostMemory(e.GuestVa, e.MirrorToken);
             }
         }
 
@@ -604,6 +699,17 @@ namespace Brovan.Core.Emulation.OS.Windows
                 ulong* sp = (ulong*)((byte*)spans + k * 24);
                 sp[0] = (ulong)(long)e.HostPtr + rel;
                 sp[1] = e.GuestVa + rel;
+                if (e.Mirrored && (invalidate ? inst.InvalidateMirror(e.GuestVa, e.MirrorToken) : inst.FlushMirror(e.GuestVa, e.MirrorToken)))
+                {
+                    sp[2] = 0;
+                    continue;
+                }
+                if (e.Mirrored)
+                {
+                    inst.UnmirrorHostMemory(e.GuestVa, e.MirrorToken);
+                    st.CopyMapping(memId);
+                    e = e.Copied();
+                }
                 sp[2] = e.NeedsCopy ? len : 0;
                 if (!invalidate && e.NeedsCopy && len > 0)
                 {
@@ -672,6 +778,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             DeviceProcAddrMissing,
             DeviceAlignmentUnusable,
             MappingShared,
+            MappingMirrored,
             MappingCopied,
             ExternalMemory,
         }

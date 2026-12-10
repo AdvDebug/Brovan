@@ -40,6 +40,11 @@ namespace Brovan.Core.Emulation
 
         public bool MapMemoryShared(ulong address, ulong size, MemoryProtection protection, System.IntPtr hostPointer)
             => Inner.MapMemoryShared(address, size, ToHostProtection(protection), hostPointer);
+        public bool MirrorHostMemory(ulong address, ulong size, System.IntPtr hostPointer, MemoryProtection protection, out ulong token)
+            => Inner.MirrorHostMemory(address, size, hostPointer, ToHostProtection(protection), out token);
+        public bool FlushMirror(ulong address, ulong token) => Inner.FlushMirror(address, token);
+        public bool InvalidateMirror(ulong address, ulong token) => Inner.InvalidateMirror(address, token);
+        public bool UnmirrorHostMemory(ulong address, ulong token) => Inner.UnmirrorHostMemory(address, token);
         public System.IntPtr AllocateSharedStorage(ulong size)
             => Inner.AllocateSharedStorage(size);
 

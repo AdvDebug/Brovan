@@ -19,20 +19,19 @@ namespace Brovan.Core.Emulation
     internal sealed unsafe class FexProcessor : GuestProcessor
     {
         public IntPtr Handle;
-        // The shim's general registers and RIP, read and written in place between runs.
+        // Direct access to the shim's register slots is valid only between runs.
         public ulong* Gregs;
         public ulong* Rip;
         public uint InterruptErrorCode;
         public ulong Dr6;
         public bool SingleStepRequested;
-        // A store that faulted on a code mark and may change its own block runs again alone.
+        // Retry the store alone if it can change its own translated block.
         public bool SmcStepPending;
         public ulong SmcRetryAddress = ulong.MaxValue;
     }
 
-    // FEXCore through libbrovanfex. Guest memory is the libbrovanmem window, every exit ends the run, and Core's hooks
-    // run after it, as on WHP and KVM.
-    public sealed unsafe class Fex : IGuestEntryBackend, IProtectionWatchBinding, IDisposable
+    // Core's hooks run after FEX exits, as on WHP and KVM.
+    public sealed unsafe class Fex : IGuestEntryBackend, IPageProtectionBinding, IDisposable
     {
         private const ulong PageSize = 0x1000;
         private const ulong PageMask = PageSize - 1;
@@ -43,8 +42,7 @@ namespace Brovan.Core.Emulation
         // NT keeps the last 64 KB below the top of the user address space unmapped.
         public const ulong GuestLimit = (1UL << GuestMemory.WindowBits) - GuestMemory.WindowGuard;
 
-        // Host threads other than the workers change mappings too, and a FEX run has no thread residency, so the
-        // mapping lock of the host may be skipped while this one never is.
+        // Host threads can change mappings while the host's mapping lock is skipped.
         private readonly RankedLock _mapsLock = new RankedLock("FexMaps", RankedLock.BackendMapsRank);
         private readonly ProcessorPool _pool;
         private readonly GuestEntryGate _gate;
@@ -52,22 +50,20 @@ namespace Brovan.Core.Emulation
         private readonly HookTable _hooks = new();
         private readonly GuestPageMap _pageMap = new(1UL << GuestMemory.WindowBits);
         private readonly GuestPageRecords _pages;
-        private readonly ProtectionWriteWatch _protectionWatch;
+        private readonly PageProtection _protection;
         private readonly WriteWatch _watch;
         private readonly BackingTable<BackingBlock> _backings = new();
         private readonly BackingFrees<BackingBlock> _frees;
         private readonly PageBackings<BackingBlock> _pageBackings;
-        // The processor of a run with one, which needs no per-thread lookup.
         private readonly FexProcessor? _only;
         private readonly ulong[] _gates = new ulong[4];
         // libbrovanmem's code map, which stays mapped for the life of the process.
         private readonly ulong* _codeMap;
         private IntPtr _context;
-        // A view that could not be revoked: the window no longer follows the page records, so the backend refuses all
-        // further work and keeps every backing the window may still show.
+        // An irrevocable view stops the backend and keeps any backing it may still show.
         private volatile bool _windowLost;
         private int _disposed;
-        // Stop holds it, so a processor is not destroyed under a stop.
+        // Stop holds this lock to keep the processor alive.
         private readonly object _closeLock = new();
 
         // Hooks run after a run ends, so a per-instruction or per-access hook has nowhere to run.
@@ -80,7 +76,7 @@ namespace Brovan.Core.Emulation
 
         public static bool HostRunsFex => GeneralHelper.IsLinux && RuntimeInformation.ProcessArchitecture == Architecture.Arm64;
 
-        // One processor unless the user asks for more, because more than one turns TSO on, which costs every access.
+        // More than one processor enables TSO, which costs every memory access.
         public const int AutomaticProcessors = 1;
 
         public static bool IsAvailable(out string reason)
@@ -130,9 +126,10 @@ namespace Brovan.Core.Emulation
                 if (!GuestMemory.TrackViews(true) || (_codeMap = (ulong*)GuestMemory.CodeMap) == null)
                     throw new FexException("the guest memory window cannot record its views");
 
-                _protectionWatch = new ProtectionWriteWatch(this);
-                _watch = _protectionWatch.Watch;
+                _protection = new PageProtection(this);
+                _watch = _protection.Watch;
                 _pages = new GuestPageRecords(_pageMap, GuestLimit, _watch);
+                _pages.UseMirror(_protection.Mirrors);
                 _pool = new ProcessorPool(this);
                 _gate = new GuestEntryGate(this, _pool);
                 FreeSite site = new FreeSite();
@@ -227,7 +224,6 @@ namespace Brovan.Core.Emulation
             return Fail(BackendError.InternalError);
         }
 
-        // The library closed the window, as when write could not be taken from a code page.
         private void WindowClosed()
         {
             _windowLost = true;
@@ -280,7 +276,6 @@ namespace Brovan.Core.Emulation
 
         public ProcessorHold HoldProcessorsOutOfGuest() => Disposed ? ProcessorHold.None : _gate.HoldProcessorsOutOfGuest();
 
-        // A stop between runs is dropped, as on the other backends.
         void IGuestEntryBackend.Kick(GuestProcessor processor)
         {
             if (processor.Running)
@@ -292,7 +287,7 @@ namespace Brovan.Core.Emulation
         {
         }
 
-        // A stop that lands between two runs ends the next one, which the run tells from its own by its slice generation.
+        // The slice generation distinguishes a stop carried over from the previous run.
         private void StopProcessor(FexProcessor processor)
         {
             lock (_closeLock)
@@ -315,7 +310,6 @@ namespace Brovan.Core.Emulation
 
         private sealed class FreeSite : IBackingFreeSite<BackingBlock>, IPageBackingSite<BackingBlock>
         {
-            // A page keeps no state of its own outside the window view.
             public void PageLeft(BackingBlock block, IntPtr hostPage)
             {
             }
@@ -366,8 +360,7 @@ namespace Brovan.Core.Emulation
         private static bool IsExecutable(MemoryProtection protection)
             => (protection & MemoryProtection.Execute) != 0;
 
-        // The window view takes the protection and the executable map follows it, so a processor never fetches from a
-        // page that its decoder cannot read. Removing execute drops the translated code before the view changes.
+        // Drop translated code before revoking execute. Allow fetch only after the window is readable.
         private bool ApplyView(ulong address, ulong size, MemoryProtection protection)
         {
             bool executable = IsExecutable(protection);
@@ -395,7 +388,6 @@ namespace Brovan.Core.Emulation
             if (!IsGuestPageRange(address, size))
                 return Fail(BackendError.InvalidArgument);
 
-            // Pages that are mapped already keep their contents and take the new protection.
             ulong end = address + size;
             ulong start = address;
             while (start < end)
@@ -436,8 +428,7 @@ namespace Brovan.Core.Emulation
             return true;
         }
 
-        // New contents at a guest range drop the code translated from the old before the view changes. A failed view
-        // leaves the range with no access.
+        // Drop translated code before replacing the view. A failed replacement leaves it inaccessible.
         private bool MapView(ulong address, ulong size, IntPtr host, MemoryProtection protection, out bool viewChanged)
         {
             viewChanged = false;
@@ -461,8 +452,7 @@ namespace Brovan.Core.Emulation
             return true;
         }
 
-        // Shared storage the window can view: the guest memory file and adopted storage with its file. Other host memory
-        // has no window view.
+        // The window can map only the guest file or an adopted backing file.
         public bool MapMemoryShared(ulong address, ulong size, MemoryProtection protection, IntPtr hostPointer)
         {
             t_error = BackendError.None;
@@ -476,8 +466,7 @@ namespace Brovan.Core.Emulation
             if (owner == IntPtr.Zero || (block.Owner != null && !block.HasSource))
                 return Fail(BackendError.InvalidArgument);
 
-            // Referenced before the replaced pages go, so the last reference cannot drop on the way. The old pages are
-            // released only once no view shows them.
+            // Hold the replacement before releasing any references to the same backing.
             block.AliasPages += (int)(size / PageSize);
             bool mapped = MapView(address, size, hostPointer, protection, out bool viewChanged);
             if (_windowLost)
@@ -530,7 +519,7 @@ namespace Brovan.Core.Emulation
             return host;
         }
 
-        // Adopted memory without its file is no file range the window can view, so the guest gets a copy of it.
+        // The window cannot map adopted storage without a backing file.
         public IntPtr AdoptSharedStorage(IntPtr hostPointer, ulong size, IDisposable owner) => Adopt(hostPointer, size, owner, null, 0);
 
         public IntPtr AdoptSharedStorage(IntPtr hostPointer, ulong size, IDisposable owner, SafeFileHandle file, ulong fileOffset)
@@ -620,8 +609,8 @@ namespace Brovan.Core.Emulation
                 _pageBackings.ReleasePage(guest, page, false);
             }
 
-            if (_watch.HasWatchedPages)
-                _protectionWatch.Forget(address, size);
+            if (_protection.HasPages)
+                _protection.Forget(address, size);
         }
 
         public bool SetMemoryProtection(ulong address, ulong size, MemoryProtection protection)
@@ -636,8 +625,7 @@ namespace Brovan.Core.Emulation
             return ProtectMapped(address & ~PageMask, ((address + size + PageMask) & ~PageMask) - (address & ~PageMask), protection);
         }
 
-        // The page records still hold the protection from before a failed change, so each run of equal protection gets it
-        // back, with the executable map and the write watch.
+        // Page records retain the original permissions if a window change fails.
         private bool RestoreProtection(ulong address, ulong size)
         {
             ulong end = address + size;
@@ -655,7 +643,7 @@ namespace Brovan.Core.Emulation
                        next.Permissions == first.Permissions)
                     runEnd += PageSize;
 
-                if (!_protectionWatch.Protect(start, runEnd - start, GuestPagePermissions.ToProtection(first.Permissions)))
+                if (!_protection.Protect(start, runEnd - start, GuestPagePermissions.ToProtection(first.Permissions)))
                     return false;
                 start = runEnd;
             }
@@ -664,7 +652,6 @@ namespace Brovan.Core.Emulation
 
         private bool ProtectMapped(ulong address, ulong size, MemoryProtection protection)
         {
-            // Runs of unmapped pages inside the range stay no access in the window.
             ulong start = address;
             ulong end = address + size;
             while (start < end)
@@ -679,7 +666,7 @@ namespace Brovan.Core.Emulation
                 while (runEnd < end && _pages.TryLookupPage(runEnd, out _))
                     runEnd += PageSize;
 
-                if (!_protectionWatch.Protect(start, runEnd - start, protection))
+                if (!_protection.Protect(start, runEnd - start, protection))
                 {
                     BackendError error = t_error;
                     if (!RestoreProtection(address, runEnd - address))
@@ -699,16 +686,45 @@ namespace Brovan.Core.Emulation
             return true;
         }
 
-        bool IProtectionWatchBinding.IsRangeMapped(ulong address, ulong size) => _pages.IsRangeMapped(address, size);
+        bool IPageProtectionBinding.IsRangeMapped(ulong address, ulong size) => _pages.IsRangeMapped(address, size);
 
-        bool IProtectionWatchBinding.ApplyProtection(ulong address, ulong size, MemoryProtection protection)
+        bool IPageProtectionBinding.ApplyProtection(ulong address, ulong size, MemoryProtection protection)
             => ApplyView(address, size, protection);
 
-        void IProtectionWatchBinding.ProtectionChanged()
+        void IPageProtectionBinding.ProtectionChanged()
         {
         }
 
-        bool IProtectionWatchBinding.HoldsMappingLock => _pages.HoldsMappings;
+        bool IPageProtectionBinding.HoldsMappingLock => _pages.HoldsMappings;
+
+        IntPtr IPageProtectionBinding.HostPage(ulong pageBase)
+            => _pages.TryLookupPage(pageBase, out GuestPage page) ? page.HostPage : IntPtr.Zero;
+
+        public bool MirrorHostMemory(ulong address, ulong size, IntPtr hostPointer, MemoryProtection protection, out ulong token)
+        {
+            token = 0;
+            t_error = BackendError.None;
+            using RankedLock.Scope hold = _pages.LockMappings();
+            return !WindowCheck() && _protection.Mirrors.Mirror(address, size, hostPointer, GuestPagePermissions.FromProtection(protection), out token);
+        }
+
+        public bool FlushMirror(ulong address, ulong token)
+        {
+            using RankedLock.Scope hold = _pages.LockMappings();
+            return !WindowCheck() && _protection.Mirrors.Flush(address, token);
+        }
+
+        public bool InvalidateMirror(ulong address, ulong token)
+        {
+            using RankedLock.Scope hold = _pages.LockMappings();
+            return !WindowCheck() && _protection.Mirrors.Invalidate(address, token);
+        }
+
+        public bool UnmirrorHostMemory(ulong address, ulong token)
+        {
+            using RankedLock.Scope hold = _pages.LockMappings();
+            return !WindowCheck() && _protection.Mirrors.Unmirror(address, token);
+        }
 
         public bool WatchWrites(ulong address, ulong size, MemoryProtection protection)
         {
@@ -754,7 +770,6 @@ namespace Brovan.Core.Emulation
                 : IntPtr.Zero;
         }
 
-        // A host write reaches the file page, so it also reaches every window view of it.
         public bool ReadMemory(ulong address, Span<byte> value, uint length = 0)
         {
             uint count = length == 0 || length > (uint)value.Length ? (uint)value.Length : length;
@@ -773,8 +788,7 @@ namespace Brovan.Core.Emulation
             return HostWritten(address, count);
         }
 
-        // A host write reaches the backing, not the window, so it finds no code mark by faulting. The barrier puts the
-        // write before the read of the code map.
+        // Host writes bypass window protections. Publish the write before reading the code map.
         private bool HostWritten(ulong address, ulong size)
         {
             Interlocked.MemoryBarrier();
@@ -1026,7 +1040,8 @@ namespace Brovan.Core.Emulation
             if (!access.IsValid)
                 return WriteRegister(register, value);
 
-            return TryReadRegister(GpFull(access.Name), out ulong full) && WriteRegister(GpFull(access.Name), access.WriteByte(full, value));
+            Registers fullRegister = GpFull(access.Name);
+            return TryReadRegister(fullRegister, out ulong full) && WriteRegister(fullRegister, access.WriteByte(full, value));
         }
 
         public bool WriteRegisterByte(int register, byte value) => WriteRegisterByte((Registers)register, value);
@@ -1240,7 +1255,7 @@ namespace Brovan.Core.Emulation
                     if (processor.StopRequested || (bounded && SliceDeadlines.HasExpired(processor, sliceGeneration)))
                         break;
 
-                    // TF is the step's only for the length of this run, so the guest's own TF is what every exit shows.
+                    // Restore the guest's TF on exit from the store retry.
                     if (processor.SmcStepPending)
                     {
                         processor.SmcStepPending = false;
@@ -1288,7 +1303,7 @@ namespace Brovan.Core.Emulation
                             if (processor.SingleStepRequested && exit.Vector == 1)
                             {
                                 processor.SingleStepRequested = false;
-                                // With the guest's own TF set the trap is the guest's: it gets the exception, and the step ends there.
+                                // A debugger step still delivers #DB when the guest set TF.
                                 if (guestTrap)
                                 {
                                     if (!HandleException(processor, in exit))
@@ -1375,8 +1390,7 @@ namespace Brovan.Core.Emulation
             }
         }
 
-        // The hook sees the state before the instruction, as the hardware backends give it: RIP on the instruction,
-        // RCX back from R10 and RFLAGS from R11. A RIP the hook leaves alone moves past the instruction.
+        // The hook sees the pre-SYSCALL state, as on hardware backends.
         private bool HandleSyscall(FexProcessor processor, in FexNative.Exit exit)
         {
             if (_hooks.Syscall == null)
@@ -1428,8 +1442,7 @@ namespace Brovan.Core.Emulation
             return Fail(write ? BackendError.MemoryWriteProtected : BackendError.MemoryReadProtected);
         }
 
-        // A write to a page whose view asks for write faulted only because its backing holds code. Another processor may
-        // have cleared that mark first, which earns one retry at the same address.
+        // Retry once at the same address if another processor cleared the code mark first.
         private bool SmcWrite(FexProcessor processor, in FexNative.Exit exit)
         {
             int code;
@@ -1454,7 +1467,6 @@ namespace Brovan.Core.Emulation
             return true;
         }
 
-        // BROVAN_FEX_SMC_STATS=1 counts the writes that changed code pages.
         private static class SmcStats
         {
             private const int ClearedIndex = 0;
@@ -1502,10 +1514,10 @@ namespace Brovan.Core.Emulation
                     ? mapped ? BackendMemoryAccessType.WriteProtected : BackendMemoryAccessType.WriteUnmapped
                     : mapped ? BackendMemoryAccessType.ReadProtected : BackendMemoryAccessType.ReadUnmapped;
 
-            if (mapped && _watch.HasWatchedPages)
+            if (mapped && _protection.HasPages)
             {
                 using RankedLock.Scope hold = _pages.LockMappings();
-                if (_protectionWatch.TryCompleteAccess(address, type))
+                if (_protection.TryCompleteAccess(address, type))
                     return true;
             }
 
@@ -1556,8 +1568,7 @@ namespace Brovan.Core.Emulation
                 _hooks.Clear();
             }
 
-            // A window that may still show views keeps the claim, the file backing it shows and the adopted storage it views,
-            // so no other backend reuses them. A teardown that threw keeps them too.
+            // Keep the claim and any mapped backing if teardown cannot revoke every view.
             if (cleared && GuestMemory.TrackViews(false))
                 GuestMemory.ReleaseWindow();
             else if (cleared)

@@ -247,6 +247,9 @@ namespace Brovan.Core.Emulation.OS.Windows
         private static readonly int FormatPropertiesOptimal = BrovVulkLayout.MemberOffset["VkFormatProperties.optimalTilingFeatures"];
         private static readonly int MemoryPropertiesSize = BrovVulkLayout.StructSize["VkPhysicalDeviceMemoryProperties"];
         private static readonly int MemoryPropertiesTypeCount = BrovVulkLayout.MemberOffset["VkPhysicalDeviceMemoryProperties.memoryTypeCount"];
+        private static readonly int MemoryPropertiesTypes = BrovVulkLayout.MemberOffset["VkPhysicalDeviceMemoryProperties.memoryTypes"];
+        private static readonly int MemoryTypeSize = BrovVulkLayout.StructSize["VkMemoryType"];
+        private static readonly int MemoryTypePropertyFlags = BrovVulkLayout.MemberOffset["VkMemoryType.propertyFlags"];
         private static readonly int CommandPoolQueueFamily = BrovVulkLayout.MemberOffset["VkCommandPoolCreateInfo.queueFamilyIndex"];
         private static readonly int CommandBufferAllocatePool = BrovVulkLayout.MemberOffset["VkCommandBufferAllocateInfo.commandPool"];
 
@@ -328,6 +331,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             public uint MaxVertexInputAttributes;
             public uint MaxTransformFeedbackBuffers;
             public uint MemoryTypeCount;
+            public uint[] MemoryTypeFlags = Array.Empty<uint>();
             public bool R8Storage;
             public bool Rg8Storage;
             public bool Etc2Transcode;
@@ -494,6 +498,9 @@ namespace Brovan.Core.Emulation.OS.Windows
             new Span<byte>(memory, MemoryPropertiesSize).Clear();
             BrovVulkApi.vkGetPhysicalDeviceMemoryProperties(physicalDevice, (IntPtr)memory);
             gaps.MemoryTypeCount = Math.Min(*(uint*)(memory + MemoryPropertiesTypeCount), BrovVulkConstants.VK_MAX_MEMORY_TYPES);
+            gaps.MemoryTypeFlags = new uint[gaps.MemoryTypeCount];
+            for (int type = 0; type < gaps.MemoryTypeFlags.Length; type++)
+                gaps.MemoryTypeFlags[type] = *(uint*)(memory + MemoryPropertiesTypes + type * MemoryTypeSize + MemoryTypePropertyFlags);
 
             if ((gaps.ImplementedBits & RelocationBits) != 0)
             {

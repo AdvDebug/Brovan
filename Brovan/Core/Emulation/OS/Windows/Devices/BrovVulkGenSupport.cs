@@ -464,18 +464,29 @@ namespace Brovan.Core.Emulation.OS.Windows
             public readonly ulong Size;
             public readonly bool Imported;
             public readonly bool Shared;
+            public readonly bool Coherent;
+            public readonly uint Id;
 
-            public MapEntry(IntPtr hostPtr, ulong guestVa, ulong mapOffset, ulong size, bool imported, bool shared)
+            public readonly ulong MirrorToken;
+
+            public MapEntry(uint id, IntPtr hostPtr, ulong guestVa, ulong mapOffset, ulong size, bool imported, bool shared, ulong mirrorToken, bool coherent)
             {
+                Id = id;
                 HostPtr = hostPtr;
                 GuestVa = guestVa;
                 MapOffset = mapOffset;
                 Size = size;
                 Imported = imported;
                 Shared = shared;
+                MirrorToken = mirrorToken;
+                Coherent = coherent;
             }
 
-            public bool NeedsCopy => !Imported && !Shared;
+            public bool Mirrored => MirrorToken != 0;
+
+            public bool NeedsCopy => !Imported && !Shared && !Mirrored;
+
+            public MapEntry Copied() => new MapEntry(Id, HostPtr, GuestVa, MapOffset, Size, Imported, Shared, 0, Coherent);
         }
 
         public readonly struct DeviceImport
@@ -515,7 +526,6 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         private readonly Dictionary<IntPtr, SurfaceHold> _surfaceHolds = new();
 
-        // The D3DKMT share that names device memory for the guest.
         private sealed class GpuShare
         {
             public IGuestMemory Owner = null!;
@@ -526,6 +536,8 @@ namespace Brovan.Core.Emulation.OS.Windows
         private readonly Dictionary<uint, GpuShare> _gpuShares = new();
         private readonly Dictionary<IntPtr, SurfaceHold> _swapchainHolds = new();
         private readonly Dictionary<uint, ulong> _memorySizes = new Dictionary<uint, ulong>();
+        private readonly HashSet<uint> _coherentMemory = new HashSet<uint>();
+        private const uint MemoryPropertyHostCoherent = 0x4;
         private readonly Dictionary<IntPtr, DeviceImport> _deviceImports = new Dictionary<IntPtr, DeviceImport>();
         private readonly Dictionary<IntPtr, IntPtr> _devicePhysical = new Dictionary<IntPtr, IntPtr>();
         private readonly Dictionary<IntPtr, int> _deviceStandIns = new Dictionary<IntPtr, int>();
@@ -729,7 +741,9 @@ namespace Brovan.Core.Emulation.OS.Windows
         private readonly Dictionary<IntPtr, uint> _shaderGroupHandleSizes = new Dictionary<IntPtr, uint>();
         private readonly Dictionary<IntPtr, (uint Count, uint Values)> _queryPools = new Dictionary<IntPtr, (uint, uint)>();
         private const uint MaxQueries = 1u << 20;
-        private readonly HashSet<IntPtr> _timelines = new HashSet<IntPtr>();
+        // The counter value the guest last saw, per timeline semaphore.
+        private readonly Dictionary<IntPtr, ulong> _timelines = new Dictionary<IntPtr, ulong>();
+        private readonly HashSet<IntPtr> _signalledFences = new HashSet<IntPtr>();
         private readonly Dictionary<IntPtr, RenderPassShape> _renderPasses = new Dictionary<IntPtr, RenderPassShape>();
         private readonly Dictionary<IntPtr, FramebufferExtent> _framebuffers = new Dictionary<IntPtr, FramebufferExtent>();
         private readonly Dictionary<IntPtr, (uint Width, uint Height, uint Layers)> _views = new Dictionary<IntPtr, (uint, uint, uint)>();
@@ -766,7 +780,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         {
             "VkPipelineLayout", "VkDescriptorSetLayout", "VkShaderModule", "VkPipelineCache",
         };
-        // Devices with VK_KHR_external_memory_win32 enabled, and the host's vkGetMemoryFdKHR on a fd host.
+        // Devices with Win32 memory enabled map to vkGetMemoryFdKHR when available.
         private readonly Dictionary<IntPtr, IntPtr> _win32MemoryDevices = new Dictionary<IntPtr, IntPtr>();
         private readonly Dictionary<uint, ExportedMemory> _exports = new Dictionary<uint, ExportedMemory>();
         private uint _next = 1;
@@ -1041,6 +1055,9 @@ namespace Brovan.Core.Emulation.OS.Windows
                         case "VkSemaphore":
                             _timelines.Remove(e.Ptr);
                             break;
+                        case "VkFence":
+                            _signalledFences.Remove(e.Ptr);
+                            break;
                         case "VkImage":
                             _images.Remove(e.Ptr);
                             break;
@@ -1112,6 +1129,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 if (_importedMem.Remove(next, out IntPtr pin) && !Retire.TryDeferUnpin(next, _importMemory!, pin, owner, ownerType))
                     _importMemory!.UnpinBacking(pin);
                 _memorySizes.Remove(next);
+                _coherentMemory.Remove(next);
                 if (_exports.Count != 0)
                     _exports.Remove(next);
                 if (_gpuShares.Count != 0 && _gpuShares.Remove(next, out GpuShare? share))
@@ -1872,12 +1890,12 @@ namespace Brovan.Core.Emulation.OS.Windows
         {
             byte* type = FindNode(info, BrovVulkConstants.VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO);
             if (semaphore != IntPtr.Zero && type != null && *(int*)(type + SemaphoreTypeType) == BrovVulkConstants.VK_SEMAPHORE_TYPE_TIMELINE)
-                _timelines.Add(semaphore);
+                _timelines.TryAdd(semaphore, 0);
         }
 
         public void CheckTimeline(IntPtr semaphore)
         {
-            if (!_timelines.Contains(semaphore))
+            if (!_timelines.ContainsKey(semaphore))
                 throw new InvalidOperationException("BrovVulk generic: the semaphore is not a timeline semaphore.");
         }
 
@@ -3930,8 +3948,36 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         public ulong BufferSize(IntPtr buffer) => _bufferSizes.TryGetValue(buffer, out ulong size) ? size : 0;
 
-        public void AddMapping(uint id, IntPtr hostPtr, ulong guestVa, ulong mapOffset, ulong size, bool imported, bool shared) =>
-            _mappings[id] = new MapEntry(hostPtr, guestVa, mapOffset, size, imported, shared);
+        public void AddMapping(uint id, IntPtr hostPtr, ulong guestVa, ulong mapOffset, ulong size, bool imported, bool shared, ulong mirrorToken) =>
+            _mappings[id] = new MapEntry(id, hostPtr, guestVa, mapOffset, size, imported, shared, mirrorToken, _coherentMemory.Contains(id));
+
+        public void CopyMapping(uint id)
+        {
+            if (_mappings.TryGetValue(id, out MapEntry entry))
+                _mappings[id] = entry.Copied();
+        }
+
+        public void SetMemoryCoherent(IntPtr device, uint id, uint memoryTypeIndex)
+        {
+            uint[]? flags = DeviceGapsOf(device)?.MemoryTypeFlags;
+            if (flags != null && memoryTypeIndex < flags.Length && (flags[memoryTypeIndex] & MemoryPropertyHostCoherent) != 0)
+                _coherentMemory.Add(id);
+        }
+
+        // Each fence counts as finished work once per reset.
+        public bool FenceSignalled(IntPtr fence) => _signalledFences.Add(fence);
+
+        public void FenceReset(IntPtr fence) => _signalledFences.Remove(fence);
+
+        // A timeline value the guest has not seen before counts as finished work.
+        public bool TimelineAdvanced(IntPtr semaphore, ulong value)
+        {
+            ref ulong seen = ref CollectionsMarshal.GetValueRefOrNullRef(_timelines, semaphore);
+            if (System.Runtime.CompilerServices.Unsafe.IsNullRef(ref seen) || value <= seen)
+                return false;
+            seen = value;
+            return true;
+        }
 
         public bool TryGetMapping(uint id, out MapEntry entry) => _mappings.TryGetValue(id, out entry);
 

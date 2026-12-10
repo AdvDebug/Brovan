@@ -2591,6 +2591,41 @@ namespace Brovan.Core.Emulation
             return true;
         }
 
+        // A mirror requires uniform protection and a single view of its backing.
+        public bool MirrorHostMemory(ulong Address, ulong Size, IntPtr HostPointer, out ulong Token)
+        {
+            Token = 0;
+            using RankedLock.Scope AddressHold = AddressSpace.Hold();
+            if (HostPointer == IntPtr.Zero || Size == 0 || Address + Size < Address)
+                return false;
+
+            if (!TryFindMemoryRegion(Address, out MemoryRegion Region) || !Region.IsCommitted
+                || (Region.Flags & AllocationType.Image) != 0 || Region.SpecialProtections != default
+                || GetRangeEnd(Address, Size) > GetRangeEnd(Region.BaseAddress, Region.Size)
+                || WinHelper == null || WinHelper.IsSectionViewAddress(Address))
+                return false;
+
+            return _emulator.MirrorHostMemory(Address, Size, HostPointer, Region.Protections, out Token);
+        }
+
+        public bool FlushMirror(ulong Address, ulong Token)
+        {
+            using RankedLock.Scope AddressHold = AddressSpace.Hold();
+            return _emulator.FlushMirror(Address, Token);
+        }
+
+        public bool InvalidateMirror(ulong Address, ulong Token)
+        {
+            using RankedLock.Scope AddressHold = AddressSpace.Hold();
+            return _emulator.InvalidateMirror(Address, Token);
+        }
+
+        public bool UnmirrorHostMemory(ulong Address, ulong Token)
+        {
+            using RankedLock.Scope AddressHold = AddressSpace.Hold();
+            return _emulator.UnmirrorHostMemory(Address, Token);
+        }
+
         /// <summary>
         /// Puts caller-owned host pages behind a committed guest range. The region records stay as they are.
         /// </summary>
