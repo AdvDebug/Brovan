@@ -22,4 +22,13 @@
     <LinkerArg Include="-Wl,-z,max-page-size=16384" />
   </ItemGroup>
 
+  <!-- Bionic supports inline ELF TLS from API 29. ILC disables it for bionic by default. -->
+  <Target Name="BrovanInlineThreadStatics" AfterTargets="WriteIlcRspFileForCompilation" BeforeTargets="IlcCompile"
+          Condition="'$(RuntimeIdentifier)' == 'linux-bionic-arm64'">
+    <ItemGroup>
+      <IlcArg Remove="--noinlinetls" />
+    </ItemGroup>
+    <WriteLinesToFile File="%(ManagedBinary.IlcRspFile)" Lines="@(IlcArg)" Overwrite="true" WriteOnlyWhenDifferent="true" />
+  </Target>
+
 </Project>

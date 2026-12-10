@@ -4,8 +4,7 @@
 #
 # Expects a .NET 10 SDK, a JDK 17, Gradle 8.7+, and an Android
 # SDK with NDK 26. Point the variables below at them if they are not already on PATH.
-# The FEX CPU backend also needs the NDK that Brovan/native/fex/fexcore-android.cmake names (FEX_NDK) and
-# Python 3.9. Without them the APK has no FEX backend, and BROVAN_REQUIRE_FEX=1 makes that an error.
+# FEX needs Python 3.9+ and the NDK pinned in Brovan/native/fex/fexcore-android.cmake.
 set -euo pipefail
 
 ANDROID_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -47,7 +46,7 @@ fi
 
 # The trailing `|| true` keeps pipefail from ending the script here when the SDK is not installed at all:
 # these have to report "no toolchain" through missing() below, not abort.
-# The app's NDK is the one build.gradle names, not the newest installed, because the FEX NDK can sit beside it.
+# Use the NDK from build.gradle because the FEX NDK can be installed alongside it.
 NDK="${ANDROID_NDK_HOME:-}"
 APP_NDK_VERSION="$(sed -n "s/^ *ndkVersion *'\([^']*\)'.*/\1/p" "$GRADLE_PROJECT/brovan/build.gradle" || true)"
 [ -n "$NDK" ] || NDK="$ANDROID_SDK_ROOT/ndk/$APP_NDK_VERSION"
@@ -63,11 +62,10 @@ case "$APK_BUILD_TYPE" in
     release) GRADLE_TASK=assembleRelease ;;
     *) echo "BROVAN_APK_BUILD_TYPE must be debug or release, not $APK_BUILD_TYPE" >&2; exit 1 ;;
 esac
-API_LEVEL="${API_LEVEL:-26}"
+API_LEVEL="${API_LEVEL:-29}"
 PUBLISH_DIR="${BROVAN_PUBLISH_DIR:-/tmp/brovan-android-publish}"
 APK_OUTPUT="${BROVAN_APK_OUTPUT:-$REPO_ROOT/artifacts/android/brovan-arm64-v8a.apk}"
-# Resolved by Brovan.NativeSource.targets rather than hardcoded: a source tree is named
-# after a hash of its key files, so editing a Unicorn patch or a FEX option moves it.
+# Native source paths include a hash of the Unicorn patches or FEX options.
 UNICORN_SRC=""
 UNICORN_KEY=""
 FEX_SRC=""
@@ -104,7 +102,7 @@ UNICORN_ARTIFACT="$UNICORN_BUILD/libunicorn.so"
 # Unicorn has to be cross-built before the publish: Brovan.Unicorn.targets copies whatever sits at
 # UnicornArtifact into the publish output, and if that path is empty it configures a host-arch build there
 # instead, poisoning the CMake cache for the arm64 configure that follows.
-# libunicorn links the guest memory library, so it is built first. Both ship side by side in jniLibs.
+# libunicorn needs libbrovanmem beside it in jniLibs.
 GUESTMEM_BUILD="$REPO_ROOT/Brovan/.cache/guestmem/build-android-arm64"
 GUESTMEM_ARTIFACT="$GUESTMEM_BUILD/libbrovanmem.so"
 echo "==> [1/5] Cross-building the guest memory library, Unicorn and FEX for arm64-v8a"
@@ -135,8 +133,6 @@ if [ ! -f "$UNICORN_ARTIFACT" ]; then
 fi
 cp "$UNICORN_ARTIFACT" "$JNI_LIBS/libunicorn.so"
 
-# FEX and its shim are built with the NDK that the option file names, beside the app's NDK. Without it the APK
-# has no FEX backend and the app runs Unicorn.
 FEX_OPTIONS="$REPO_ROOT/Brovan/native/fex/fexcore-android.cmake"
 FEX_NDK_REVISION="$(sed -n 's/^set(BROVAN_FEX_NDK_REVISION "\([^"]*\)".*/\1/p' "$FEX_OPTIONS")"
 FEX_NDK="${FEX_NDK:-$ANDROID_SDK_ROOT/ndk/$FEX_NDK_REVISION}"
@@ -158,7 +154,7 @@ else
         | sed -n 's/^ *\(FEX_SRC=\|FEX_KEY=\|FEX_TAG=\)/\1/p')"
     [ -f "$FEX_SRC/External/fmt/CMakeLists.txt" ] || { echo "FEX source missing at '$FEX_SRC'" >&2; exit 1; }
 
-    # FEX names its version from git, which here would find the repository around the cache.
+    # Override FEX's git-based version so it cannot pick up Brovan's revision.
     FEX_TOOLCHAIN="$FEX_NDK/build/cmake/android.toolchain.cmake"
     FEX_BUILD="$REPO_ROOT/Brovan/.cache/fex/build-android-arm64-$FEX_KEY"
     "$CMAKE" -S "$FEX_SRC" -B "$FEX_BUILD" -C "$FEX_OPTIONS" \
@@ -229,8 +225,7 @@ PRODUCED="$(find "$PUBLISH_DIR" -maxdepth 1 -name 'Brovan.so' -o -maxdepth 1 -na
 cp "$PRODUCED" "$JNI_LIBS/libBrovan.so"
 file "$JNI_LIBS/libBrovan.so"
 
-# libunicorn.so is GPL-2.0, so the license text the publish wrote has to ship inside the APK with it. The
-# other native libraries add the notices of the sources they were built from.
+# The APK carries libunicorn's GPL-2.0 text and the other native source notices.
 mkdir -p "$GRADLE_PROJECT/brovan/src/main/assets"
 cp "$PUBLISH_DIR/LICENSE.txt" "$GRADLE_PROJECT/brovan/src/main/assets/LICENSE.txt"
 NATIVE_NOTICES="$PUBLISH_DIR/native-notices.txt"

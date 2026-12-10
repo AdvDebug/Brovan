@@ -9,7 +9,7 @@ set -euo pipefail
 TOOLS="${BROVAN_TOOLCHAIN:-$HOME/brovan-toolchain}"
 VERSION="${OPENSSL_VERSION:-3.5.4}"
 OUT="${OPENSSL_BUILD:-$TOOLS/openssl-$VERSION}"
-API_LEVEL="${API_LEVEL:-26}"
+API_LEVEL="${API_LEVEL:-29}"
 SRC="$TOOLS/src/openssl-$VERSION"
 
 export ANDROID_SDK_ROOT="${ANDROID_SDK_ROOT:-$TOOLS/android-sdk}"
