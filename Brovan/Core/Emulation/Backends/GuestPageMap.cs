@@ -87,6 +87,7 @@ namespace Brovan.Core.Emulation
         private readonly int _topShift;
         private Node _root;
         private IBackendHost? _checkHost;
+        private RankedLock? _checkLock;
 
         public GuestPageMap(ulong addressLimit)
         {
@@ -101,7 +102,11 @@ namespace Brovan.Core.Emulation
 
         public ulong AddressLimit => _pageLimit << PageShift;
 
-        public void CheckReaders(IBackendHost host) => _checkHost = host;
+        public void CheckReaders(IBackendHost host, RankedLock mappingLock)
+        {
+            _checkHost = host;
+            _checkLock = mappingLock;
+        }
 
         // Get takes no lock. The writers run under the mapping lock and publish each slot last.
         public GuestPage? Get(ulong address)
@@ -109,9 +114,9 @@ namespace Brovan.Core.Emulation
             if (_checkHost != null)
             {
                 if (!_checkHost.DefersHostFrees)
-                    RankedLock.AssertOneHeld(_checkHost.RunLock, _checkHost.MappingLock, "A guest page lookup");
+                    RankedLock.AssertOneHeld(_checkHost.RunLock, _checkLock!, "A guest page lookup");
                 else if (!_checkHost.MayReadPagesWithoutLock)
-                    _checkHost.MappingLock.AssertHeld("A guest page lookup");
+                    _checkLock!.AssertHeld("A guest page lookup");
             }
 
             ulong number = address >> PageShift;

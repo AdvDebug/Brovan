@@ -2100,7 +2100,7 @@ namespace Brovan.Core.Emulation
             return _frees.CompletePassed(all);
         }
 
-        private sealed class FreeSite : IBackingFreeSite<BackingAllocation>, IPageBackingSite<BackingAllocation>
+        private sealed class FreeSite : IBackingFreeSite<BackingAllocation>, IPageParkingSite<BackingAllocation>
         {
             private readonly Whp _owner;
 

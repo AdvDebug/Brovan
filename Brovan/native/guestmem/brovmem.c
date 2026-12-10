@@ -87,7 +87,9 @@ static uint32_t brovmem_read_count(const char *path, bool lines)
 static uint8_t *brovmem_reserve(uint32_t mapping_budget)
 {
     uint32_t host_limit = brovmem_read_count("/proc/sys/vm/max_map_count", false);
-    void *p;
+    const uint64_t reserved = BROVMEM_WINDOW_SIZE + 2 * BROVMEM_WINDOW_GUARD;
+    uint8_t *p;
+    uint8_t *start;
 
     if (host_limit != 0) {
         if (host_limit <= BROVMEM_HOST_HEADROOM) {
@@ -97,13 +99,20 @@ static uint8_t *brovmem_reserve(uint32_t mapping_budget)
             mapping_budget = host_limit - BROVMEM_HOST_HEADROOM;
         }
     }
-    p = mmap(NULL, (size_t)(BROVMEM_WINDOW_SIZE + 2 * BROVMEM_WINDOW_GUARD), PROT_NONE,
-             MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    /* The base is aligned to the guard size, so one more guard of slack is reserved and trimmed. */
+    p = mmap(NULL, (size_t)(reserved + BROVMEM_WINDOW_GUARD), PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
     if (p == MAP_FAILED) {
         return NULL;
     }
+    start = (uint8_t *)(((uintptr_t)p + BROVMEM_WINDOW_GUARD - 1) & ~(uintptr_t)(BROVMEM_WINDOW_GUARD - 1));
+    if (start > p) {
+        munmap(p, (size_t)(start - p));
+    }
+    if (p + BROVMEM_WINDOW_GUARD > start) {
+        munmap(start + reserved, (size_t)(p + BROVMEM_WINDOW_GUARD - start));
+    }
     g_window.mapping_budget = mapping_budget;
-    return (uint8_t *)p + BROVMEM_WINDOW_GUARD;
+    return start + BROVMEM_WINDOW_GUARD;
 }
 
 static void brovmem_release(uint8_t *base)
@@ -393,6 +402,39 @@ BROVMEM_EXPORT int brovmem_protect(uint64_t guest, uint64_t size, int prot)
         return BROVMEM_FAILED;
     }
     return brovmem_count(2);
+}
+
+BROVMEM_EXPORT int brovmem_lock_map_view(uint64_t guest, uint64_t size, const void *host, int prot)
+{
+    int status;
+
+    brovmem_lock();
+    status = brovmem_map_view(guest, size, host, prot);
+    if (status != BROVMEM_OK && brovmem_unmap_view(guest, size) != BROVMEM_OK) {
+        status = BROVMEM_STUCK;
+    }
+    brovmem_unlock();
+    return status;
+}
+
+BROVMEM_EXPORT int brovmem_lock_unmap_view(uint64_t guest, uint64_t size)
+{
+    int status;
+
+    brovmem_lock();
+    status = brovmem_unmap_view(guest, size);
+    brovmem_unlock();
+    return status;
+}
+
+BROVMEM_EXPORT int brovmem_lock_protect(uint64_t guest, uint64_t size, int prot)
+{
+    int status;
+
+    brovmem_lock();
+    status = brovmem_protect(guest, size, prot);
+    brovmem_unlock();
+    return status;
 }
 
 /* A closed window stays reserved with no access, so a stale view cannot be reached through it. */

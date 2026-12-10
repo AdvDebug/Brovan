@@ -105,8 +105,12 @@ namespace Brovan.Core.Settings
     public sealed partial class BrovanSettings
     {
         [Setting("backend.kind", SettingCategory.Backend, Cli = "--backend",
-            Help = "Hypervisor runs programs at near native speed. Unicorn works in software on any computer.")]
+            Help = "Hypervisor runs programs at near native speed. Unicorn works in software on any computer. FEX translates x86 code on an Arm host.")]
         public EmulationBackendKind Backend { get; set; } = EmulationBackendKind.Unicorn;
+
+        [Setting("backend.contain", SettingCategory.Backend, CliNegated = "--no-contain",
+            Help = "Keep a FEX program inside its own memory. Off is faster, and the program can then reach all of Brovan's memory.")]
+        public bool Contain { get; set; } = true;
 
         [Setting("backend.smp", SettingCategory.Backend, CliNegated = "--no-smp",
             Help = "Run several guest threads at the same time.")]
@@ -117,7 +121,7 @@ namespace Brovan.Core.Settings
         public bool GuestKernel { get; set; } = true;
 
         [Setting("backend.cores", SettingCategory.Backend, Cli = "--cores", Min = 0, Max = 4096,
-            Help = "How many guest threads run at once. Automatic uses all but one of this computer's processors, or one with Unicorn on a host or for a guest that is not x86.")]
+            Help = "How many guest threads run at once. Automatic uses all but one of this computer's processors, or one with Unicorn on a host or for a guest that is not x86, and one with FEX.")]
         public int Cores { get; set; }
 
         [Setting("backend.hooks", SettingCategory.Backend, CliNegated = "--no-hooks",

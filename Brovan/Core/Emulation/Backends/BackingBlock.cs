@@ -119,7 +119,11 @@ namespace Brovan.Core.Emulation
     {
         // A live page of the block left: the binding's own per-page state, such as a window slot.
         void PageLeft(T Block, IntPtr HostPage);
+    }
 
+    // A binding whose page records park pages (GuestPaging).
+    internal interface IPageParkingSite<T> : IPageBackingSite<T> where T : BackingBlock
+    {
         void MarkPageDirty(ulong Guest);
 
         void RebuildMappings();
@@ -360,14 +364,22 @@ namespace Brovan.Core.Emulation
         private readonly BackingTable<T> _table;
         private readonly BackingFrees<T> _frees;
         private readonly IPageBackingSite<T> _site;
-        private readonly GuestPaging _paging;
+        private readonly IPageParkingSite<T>? _parkingSite;
+        private readonly GuestPaging? _paging;
         private readonly LinkedList<BackingBlock> _parkedBlocks = new();
 
-        public PageBackings(BackingTable<T> Table, BackingFrees<T> Frees, IPageBackingSite<T> Site, GuestPaging Paging)
+        // Pages leave without parking.
+        public PageBackings(BackingTable<T> Table, BackingFrees<T> Frees, IPageBackingSite<T> Site)
         {
             _table = Table;
             _frees = Frees;
             _site = Site;
+        }
+
+        public PageBackings(BackingTable<T> Table, BackingFrees<T> Frees, IPageParkingSite<T> Site, GuestPaging Paging)
+            : this(Table, Frees, Site)
+        {
+            _parkingSite = Site;
             _paging = Paging;
         }
 
@@ -396,7 +408,7 @@ namespace Brovan.Core.Emulation
                 if (Park)
                 {
                     Block.ParkedPages++;
-                    _paging.Park(Guest, Page);
+                    _paging!.Park(Guest, Page);
                 }
                 if (Block.LivePages == 0 && Block.ParkedPages != 0)
                     KeepParked(Block);
@@ -420,20 +432,20 @@ namespace Brovan.Core.Emulation
             bool Dropped = false;
             ulong End = Address + Size;
             ulong Cursor = Address;
-            while (_paging.TryTakeParked(Cursor, End, Address, HostBase, out ulong Guest, out GuestPage Parked, out bool Same))
+            while (_paging!.TryTakeParked(Cursor, End, Address, HostBase, out ulong Guest, out GuestPage Parked, out bool Same))
             {
                 ReleaseParked(Parked);
                 Revived |= Same;
                 if (!Same)
                 {
                     Dropped = true;
-                    _site.MarkPageDirty(Guest);
+                    _parkingSite!.MarkPageDirty(Guest);
                 }
                 Cursor = Guest + PageSize;
             }
 
             if (Dropped)
-                _site.RebuildMappings();
+                _parkingSite!.RebuildMappings();
             return Revived;
         }
 
@@ -441,11 +453,11 @@ namespace Brovan.Core.Emulation
         public void DropParked(ulong Start, ulong End, bool MarkDirty)
         {
             ulong Cursor = Start;
-            while (_paging.TryTakeParked(Cursor, End, Start, IntPtr.Zero, out ulong Guest, out GuestPage Parked, out _))
+            while (_paging!.TryTakeParked(Cursor, End, Start, IntPtr.Zero, out ulong Guest, out GuestPage Parked, out _))
             {
                 ReleaseParked(Parked);
                 if (MarkDirty)
-                    _site.MarkPageDirty(Guest);
+                    _parkingSite!.MarkPageDirty(Guest);
                 Cursor = Guest + PageSize;
             }
         }
@@ -455,7 +467,7 @@ namespace Brovan.Core.Emulation
         {
             Base = IntPtr.Zero;
             Host = IntPtr.Zero;
-            if (!_paging.TryGetNextParked(Address, Address + PageSize, out _, out GuestPage First)
+            if (!_paging!.TryGetNextParked(Address, Address + PageSize, out _, out GuestPage First)
                 || !_table.TryGet(First.OwnedBacking, out T Block)
                 || Block.GuestBase == 0
                 || !Block.IsDiscardable
@@ -466,7 +478,7 @@ namespace Brovan.Core.Emulation
             IntPtr Start = new IntPtr(First.OwnedBacking.ToInt64() + (long)(Address - Block.GuestBase));
             for (ulong Offset = 0; Offset < Size; Offset += PageSize)
             {
-                if (!_paging.IsParkedAt(Address + Offset, new IntPtr(Start.ToInt64() + (long)Offset)))
+                if (!_paging!.IsParkedAt(Address + Offset, new IntPtr(Start.ToInt64() + (long)Offset)))
                     return false;
             }
 

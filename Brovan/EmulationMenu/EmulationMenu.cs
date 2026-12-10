@@ -2420,6 +2420,7 @@ namespace Brovan.EmulationMenu
                     ProgramArguments = ProgramArguments ?? Array.Empty<string>(),
                     NoHooks = !Settings.Hooks,
                     BackendKind = Settings.Backend,
+                    Contain = Settings.Contain,
                     Smp = Settings.Smp,
                     SmpWorkers = Settings.Cores,
                     GuestKernel = Settings.GuestKernel,

@@ -13,6 +13,7 @@ namespace Brovan.Core.Emulation
         Unicorn = 0,
         Kvm = 1,
         Whp = 2,
+        Fex = 3,
     }
 
     public enum BackendError
@@ -72,6 +73,17 @@ namespace Brovan.Core.Emulation
         CoreHook,
         // The processor answers CPUID itself.
         Processor,
+        // Core gives the backend its table before the first run (ConfigureCpuIdTable).
+        Table,
+    }
+
+    // A leaf that is not in the table answers zeros.
+    public readonly record struct CpuIdLeaf(uint Leaf, uint SubLeaf, bool UsesSubLeaf, uint Eax, uint Ebx, uint Ecx, uint Edx);
+
+    public static class GuestTimestampCounter
+    {
+        public const ulong CyclesPerMillisecond = 3_000_000UL;
+        public const ulong CyclesPerSecond = CyclesPerMillisecond * 1000;
     }
 
     public enum BackendInstructionHook
@@ -1473,6 +1485,8 @@ namespace Brovan.Core.Emulation
         bool TimestampCounterIsEmulated { get; }
 
         CpuIdSource CpuIdSource { get; }
+
+        bool ConfigureCpuIdTable(ReadOnlySpan<CpuIdLeaf> leaves) => false;
 
         /// <summary>
         /// Rate of the counter RDTSC reads when the backend runs it on the real CPU, or zero when the

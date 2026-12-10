@@ -92,8 +92,9 @@ namespace Brovan
             Console.WriteLine("  --net=<mode>      Set host networking policy: none, loopback (default), full");
             Console.WriteLine("  --net-allow=<ip>  Allow a specific IPv4 or IPv6 address in addition to the selected policy.");
             Console.WriteLine("  --no-hooks        Run the emulator with no hooks. useful when you want maximum performance and want to see some program output.");
-            Console.WriteLine("  --backend=<name>  Choose the emulation backend: unicorn (default), kvm (Linux), or whp (Windows Hypervisor Platform).");
-            Console.WriteLine("  --cores=<n>       Guest threads run at once. Defaults to the host's logical processors minus one, except Unicorn on a non-x86 host or with a non-x86 guest, which runs one unless it is given.");
+            Console.WriteLine("  --backend=<name>  Choose the emulation backend: unicorn (default), kvm (Linux), whp (Windows Hypervisor Platform), or fex (aarch64 Linux and Android).");
+            Console.WriteLine("  --no-contain      Let a FEX program reach memory outside its own. Faster, and the program can then read and write all of Brovan's memory.");
+            Console.WriteLine("  --cores=<n>       Guest threads run at once. Defaults to the host's logical processors minus one, except Unicorn on a non-x86 host or with a non-x86 guest, and FEX, which run one unless it is given.");
             Console.WriteLine("  --no-smp          Run guest threads one at a time, through the cooperative scheduler.");
             Console.WriteLine("  --no-guest-kernel Send every system call to the host, even those a hypervisor backend can serve inside the guest.");
             Console.WriteLine("  --cwd <dir>       Directory the emulated program starts in. Defaults to the directory of the binary.");
@@ -376,6 +377,12 @@ namespace Brovan
             if (Settings.Backend == EmulationBackendKind.Kvm && !IsLinux)
             {
                 PrintFatal("[-] backend.kind: kvm runs only on Linux");
+                return;
+            }
+
+            if (Settings.Backend == EmulationBackendKind.Fex && !Fex.HostRunsFex)
+            {
+                PrintFatal("[-] backend.kind: fex runs only on an aarch64 Linux or Android host");
                 return;
             }
 

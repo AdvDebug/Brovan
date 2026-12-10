@@ -215,6 +215,9 @@ namespace Brovan.Core.Emulation
 
         public EmulationBackendKind BackendKind;
 
+        /// <summary>Keeps every guest access of a FEX guest inside its memory window.</summary>
+        public bool Contain;
+
         /// <summary>Runs guest threads on several host threads at once. Hypervisor backends only.</summary>
         public bool Smp;
 
@@ -240,6 +243,7 @@ namespace Brovan.Core.Emulation
             NetworkPolicy = null;
             Debug = false;
             BackendKind = EmulationBackendKind.Unicorn;
+            Contain = true;
             Smp = true;
             GuestKernel = true;
 #pragma warning restore
@@ -1043,10 +1047,8 @@ namespace Brovan.Core.Emulation
                 KernelLock.NoteSite((int)Site, HoldSiteNames[(int)Site], Mark);
         }
 
-        private const ulong TscCyclesPerMillisecond = 3_000_000UL;
-
         internal const ulong TscTicksPerQpcTick =
-            TscCyclesPerMillisecond / (ulong)(OS.Windows.KuserSharedDataManager.QpcFrequency / 1000);
+            GuestTimestampCounter.CyclesPerMillisecond / (ulong)(OS.Windows.KuserSharedDataManager.QpcFrequency / 1000);
 
         private readonly long EmulatedSystemTimeBaseFileTimeUtc = DateTime.UtcNow.ToFileTimeUtc();
 
@@ -1346,8 +1348,8 @@ namespace Brovan.Core.Emulation
             BackendMode = Binary.Architecture == BinaryArchitecture.x64 ? Mode.MODE_64 : Mode.MODE_32;
             GeneralHelper.IO.BeginGuest(Binary.FileFormat, Binary.Architecture);
             GuestImagePath = ResolveGuestImagePath(Binary);
-            _emulator = BackendFactory.Create(Settings.BackendKind, BackendArch, BackendMode, Settings.NoHooks, GuestImagePath, Binary.Location,
-                RequestedProcessors(Settings));
+            _emulator = BackendFactory.Create(ref Settings.BackendKind, BackendArch, BackendMode, ref Settings.NoHooks, GuestImagePath, Binary.Location,
+                RequestedProcessors(Settings), Settings.Contain);
             HandOverToBackend();
             _emulator.NoHooks = Settings.NoHooks;
             this.Settings = Settings;
@@ -1412,8 +1414,8 @@ namespace Brovan.Core.Emulation
             BackendMode = mode;
             GeneralHelper.IO.BeginGuest(Binary.FileFormat, Binary.Architecture);
             GuestImagePath = ResolveGuestImagePath(_binary, Guest);
-            _emulator = BackendFactory.Create(Settings.BackendKind, arch, mode, Settings.NoHooks, GuestImagePath, _binary.Location,
-                RequestedProcessors(Settings));
+            _emulator = BackendFactory.Create(ref Settings.BackendKind, arch, mode, ref Settings.NoHooks, GuestImagePath, _binary.Location,
+                RequestedProcessors(Settings), Settings.Contain);
             HandOverToBackend();
             this.Settings = Settings;
             Debug = Settings.Debug;
@@ -2567,12 +2569,27 @@ namespace Brovan.Core.Emulation
 
         private static (uint Eax, uint Ebx, uint Ecx, uint Edx) ReadProcessorLeaf(uint Leaf, uint SubLeaf, bool LongMode)
         {
-            bool HasSubLeaves = Leaf == CacheLeaf || Leaf == StructuredFeatureLeaf;
-            ProcessorLeaves.TryGetValue(ProcessorLeafKey(Leaf, HasSubLeaves ? SubLeaf : 0), out var Values);
+            ProcessorLeaves.TryGetValue(ProcessorLeafKey(Leaf, HasSubLeaves(Leaf) ? SubLeaf : 0), out var Values);
             if (Leaf == ExtendedFeatureLeaf && !LongMode)
                 Values.Edx &= ~LongModeBit;
 
             return Values;
+        }
+
+        private static bool HasSubLeaves(uint Leaf) => Leaf == CacheLeaf || Leaf == StructuredFeatureLeaf;
+
+        private static CpuIdLeaf[] BuildCpuIdTable(bool LongMode)
+        {
+            CpuIdLeaf[] Table = new CpuIdLeaf[ProcessorLeaves.Count];
+            int Index = 0;
+            foreach (ulong Key in ProcessorLeaves.Keys)
+            {
+                uint Leaf = (uint)(Key >> 32);
+                uint SubLeaf = (uint)Key;
+                var (Eax, Ebx, Ecx, Edx) = ReadProcessorLeaf(Leaf, SubLeaf, LongMode);
+                Table[Index++] = new CpuIdLeaf(Leaf, SubLeaf, HasSubLeaves(Leaf), Eax, Ebx, Ecx, Edx);
+            }
+            return Table;
         }
 
         private bool CPUID_Handler()
@@ -4630,9 +4647,17 @@ namespace Brovan.Core.Emulation
                 if (_emulator.AddInstructionHook(BackendInstructionHook.Syscall, Syscall) == IntPtr.Zero)
                     Utils.LogError($"Couldn't add the syscall hook: {_emulator.GetLastError()}.");
 
-                CPUID = CPUID_Handler;
-                if (_emulator.AddInstructionBoolHook(BackendInstructionHook.CpuId, CPUID) == IntPtr.Zero)
-                    Utils.LogError($"Couldn't add the CPUID hook: {_emulator.GetLastError()}.");
+                if (_emulator.CpuIdSource == CpuIdSource.Table)
+                {
+                    if (!_emulator.ConfigureCpuIdTable(BuildCpuIdTable(_binary.Architecture == BinaryArchitecture.x64)))
+                        Utils.LogError($"Couldn't give the backend its CPUID table: {_emulator.GetLastError()}.");
+                }
+                else
+                {
+                    CPUID = CPUID_Handler;
+                    if (_emulator.AddInstructionBoolHook(BackendInstructionHook.CpuId, CPUID) == IntPtr.Zero)
+                        Utils.LogError($"Couldn't add the CPUID hook: {_emulator.GetLastError()}.");
+                }
 
                 RDTSC = RDTSC_Handler;
                 if (_emulator.AddInstructionBoolHook(BackendInstructionHook.Rdtsc, RDTSC) == IntPtr.Zero)

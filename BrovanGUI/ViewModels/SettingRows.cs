@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Runtime.InteropServices;
 using BrovanGUI.Models;
 
 namespace BrovanGUI.ViewModels
@@ -497,6 +498,7 @@ namespace BrovanGUI.ViewModels
             {
                 "whp" => OperatingSystem.IsWindows() && HypervisorAvailable,
                 "kvm" => OperatingSystem.IsLinux() && HypervisorAvailable,
+                "fex" => OperatingSystem.IsLinux() && RuntimeInformation.ProcessArchitecture == Architecture.Arm64,
                 _ => true,
             };
         }

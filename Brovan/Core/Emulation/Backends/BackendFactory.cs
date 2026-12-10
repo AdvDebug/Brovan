@@ -1,11 +1,30 @@
+using Brovan.Core.Helpers;
+
 namespace Brovan.Core.Emulation
 {
     public static class BackendFactory
     {
         // A backend without residency makes its processors here, one per scheduler worker. Zero processors is the
-        // automatic count for the backend.
-        public static IEmulationBackend Create(EmulationBackendKind kind, Arch arch, Mode mode, bool noHooks, string guestImagePath = null, string hostImagePath = null, int processors = 1)
+        // automatic count for the backend. A FEX backend that cannot start falls back to Unicorn. kind names the backend
+        // made, and noHooks is true on FEX, whose hooks run only between runs.
+        public static IEmulationBackend Create(ref EmulationBackendKind kind, Arch arch, Mode mode, ref bool noHooks, string guestImagePath = null,
+            string hostImagePath = null, int processors = 1, bool contain = true)
         {
+            if (kind == EmulationBackendKind.Fex)
+            {
+                try
+                {
+                    FexBackend fex = new FexBackend(arch, mode, processors > 0 ? processors : Fex.AutomaticProcessors, contain);
+                    noHooks = true;
+                    return fex;
+                }
+                catch (FexException Ex)
+                {
+                    Utils.LogError($"[FEX] {Ex.Message}, so the program runs on Unicorn.");
+                    kind = EmulationBackendKind.Unicorn;
+                }
+            }
+
             IEmulationBackend backend = kind switch
             {
                 EmulationBackendKind.Unicorn => new UnicornBackend(arch, mode, guestImagePath, hostImagePath,

@@ -209,6 +209,9 @@ namespace Brovan.Core.Settings
         // Processors of one Unicorn engine. Each holds a CPU object, a 256 KiB jump table that fills on demand and its TLB.
         public static int UnicornProcessors { get; private set; }
 
+        // Processors of one FEX context. Each holds its thread state, a 4 MB call-ret stack and its lookup caches.
+        public static int FexProcessors { get; private set; }
+
         // Blocks the Unicorn block table holds before it chains buckets. It stops resizing once a second processor exists.
         public static uint UnicornBlockEntries { get; private set; }
 
@@ -308,6 +311,7 @@ namespace Brovan.Core.Settings
             WindowSites = (uint)Pick(Off: 16384, Minimal: 16384, Medium: 8192, High: 4096, Aggressive: 4096);
             WindowNarrowedPages = (uint)Pick(Off: 65536, Minimal: 65536, Medium: 32768, High: 16384, Aggressive: 16384);
             UnicornProcessors = (int)Pick(Off: 64, Minimal: 32, Medium: 16, High: 8, Aggressive: 4);
+            FexProcessors = (int)Pick(Off: 64, Minimal: 32, Medium: 16, High: 8, Aggressive: 4);
             UnicornBlockEntries = (uint)(CodeBufferBytes / 2048);
             UnicornRetireBytes = PendingFreeBytes / 4;
             HostTopLevels = GeneralHelper.IsWindows ? int.MaxValue : (int)Pick(Off: 4096, Minimal: 2048, Medium: 512, High: 256, Aggressive: 128);

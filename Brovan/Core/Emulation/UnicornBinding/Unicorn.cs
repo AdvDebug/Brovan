@@ -165,10 +165,18 @@ namespace Brovan.Core.Emulation
                     Utils.LogError($"[Unicorn] The engine refused parallel blocks ({Parallel}), so it translates without them.");
             }
 
-            if (!UsesBackingFile && !NoDirectMemory && GuestMemory.Open(MemoryBudget.GuestBackingFileBytes, MemoryBudget.WindowMappings))
+            // The window stays attached, and claimed, for the rest of the process.
+            if (!UsesBackingFile && !NoDirectMemory && GuestMemory.TryClaimWindow())
             {
-                UsesBackingFile = true;
-                brov_window_attach(MemoryBudget.WindowSites, MemoryBudget.WindowNarrowedPages);
+                if (GuestMemory.Open(MemoryBudget.GuestBackingFileBytes, MemoryBudget.WindowMappings))
+                {
+                    UsesBackingFile = true;
+                    brov_window_attach(MemoryBudget.WindowSites, MemoryBudget.WindowNarrowedPages);
+                }
+                else
+                {
+                    GuestMemory.ReleaseWindow();
+                }
             }
 
             this.mode = mode;

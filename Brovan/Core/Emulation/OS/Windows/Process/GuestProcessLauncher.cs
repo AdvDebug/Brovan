@@ -1091,6 +1091,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             {
                 EmulationBackendKind.Whp => "whp",
                 EmulationBackendKind.Kvm => "kvm",
+                EmulationBackendKind.Fex => "fex",
                 _ => "unicorn",
             };
 
@@ -1112,6 +1113,9 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             if (!Instance.Settings.GuestKernel)
                 Arguments.Add("--no-guest-kernel");
+
+            if (!Instance.Settings.Contain)
+                Arguments.Add("--no-contain");
 
             if (Direct3DRuntimeChoice.Requested != Direct3DRuntime.Auto)
                 Arguments.Add($"--set=graphics.d3d={Direct3DRuntimeChoice.Requested.ToString().ToLowerInvariant()}");

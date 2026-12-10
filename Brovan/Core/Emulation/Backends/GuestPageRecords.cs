@@ -36,15 +36,19 @@ namespace Brovan.Core.Emulation
 
         public bool HoldsMappings => _checkedLock == null || _checkedLock.IsHeldOrSkipped;
 
-        public void UseHost(IBackendHost host)
+        public void UseHost(IBackendHost host) => UseHost(host, host.MappingLock);
+
+        // mappingLock guards the records. It is the host's mapping lock, or the binding's own lock where host threads
+        // other than the workers change mappings while the host's lock is skipped.
+        public void UseHost(IBackendHost host, RankedLock mappingLock)
         {
             _host = host;
-            _mappingLock = host.MappingLock;
+            _mappingLock = mappingLock;
             if (!RankedLock.OrderChecked)
                 return;
 
-            _checkedLock = host.MappingLock;
-            _pages.CheckReaders(host);
+            _checkedLock = mappingLock;
+            _pages.CheckReaders(host, mappingLock);
         }
 
         public bool TryReadPages(ulong address, Span<byte> buffer)

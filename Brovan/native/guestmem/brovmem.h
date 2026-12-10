@@ -19,7 +19,9 @@ enum {
     BROVMEM_OK = 0,
     BROVMEM_FAILED = 1,
     /* The call did its work, and the process now holds more host mappings than the budget allows. */
-    BROVMEM_OVER_BUDGET = 2
+    BROVMEM_OVER_BUDGET = 2,
+    /* The view was not made, and the range could not be returned to no access, so it may still show a view. */
+    BROVMEM_STUCK = 3
 };
 
 #ifdef __cplusplus
@@ -40,7 +42,7 @@ void brovmem_lock(void);
 bool brovmem_trylock(void);
 void brovmem_unlock(void);
 
-/* Need no lock, and are safe in a signal handler. */
+/* Need no lock, and are safe in a signal handler. The window base is aligned to BROVMEM_WINDOW_GUARD. */
 uint8_t *brovmem_window_base(void);
 bool brovmem_window_open(void);
 const char *brovmem_close_reason(void);
@@ -52,6 +54,12 @@ int brovmem_map_view(uint64_t guest, uint64_t size, const void *host, int prot);
 int brovmem_unmap_view(uint64_t guest, uint64_t size);
 int brovmem_protect(uint64_t guest, uint64_t size, int prot);
 void brovmem_close_window(const char *why);
+
+/* As above, for a caller that does not hold the lock: they take it themselves. A view that cannot be made, or that
+ * goes over the budget, leaves the range with no access, or returns BROVMEM_STUCK. */
+int brovmem_lock_map_view(uint64_t guest, uint64_t size, const void *host, int prot);
+int brovmem_lock_unmap_view(uint64_t guest, uint64_t size);
+int brovmem_lock_protect(uint64_t guest, uint64_t size, int prot);
 
 #ifdef __cplusplus
 }
