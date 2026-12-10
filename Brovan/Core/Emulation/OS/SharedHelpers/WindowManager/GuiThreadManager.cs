@@ -1026,16 +1026,21 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                     ApplyPendingTopLevels();
                     ITopLevelWindow host = EnsureHostWindow(command.Hwnd, 0);
                     object hold = host;
-                    IntPtr handle = host?.NativeHandle ?? IntPtr.Zero;
+                    IntPtr handle = IntPtr.Zero;
                     if (host != null)
                     {
                         if (CollectionsMarshal.GetValueRefOrAddDefault(_surfaceHolds, host, out _)++ == 0)
                             BeginHold(command.Hwnd, host);
 
+                        // BeginPresentation can replace the host's native window.
                         if (_clientSurfaces.TryGetValue(host, out IPresentationSurface surface))
                         {
                             hold = surface;
                             handle = surface.NativeHandle;
+                        }
+                        else
+                        {
+                            handle = host.NativeHandle;
                         }
                     }
 
