@@ -443,22 +443,6 @@ namespace Brovan.Core.Emulation
             public ulong Rip, Rflags;
         }
 
-        private enum GpRegisterName
-        {
-            Rax, Rbx, Rcx, Rdx, Rsi, Rdi, Rbp, Rsp, Rip,
-            R8, R9, R10, R11, R12, R13, R14, R15, Rflags
-        }
-
-        private struct GpRegisterAccess
-        {
-            public GpRegisterName Name;
-            public byte Offset;
-            public byte Width;
-            public bool ZeroExtend32;
-
-            public readonly bool IsValid => Width != 0;
-        }
-
         private static readonly uint[] GpRegNames =
         {
             (uint)WhvRegisterName.Rax, (uint)WhvRegisterName.Rbx, (uint)WhvRegisterName.Rcx, (uint)WhvRegisterName.Rdx,
@@ -1381,7 +1365,7 @@ namespace Brovan.Core.Emulation
                 return true;
             }
 
-            GpRegisterAccess access = ClassifyGpRegister(register);
+            GpRegisterAccess access = GpRegisterAccess.Classify(register);
             if (!access.IsValid)
             {
                 _error = WhpErrors.InvalidArgument;
@@ -1389,7 +1373,7 @@ namespace Brovan.Core.Emulation
             }
 
             ref ulong target = ref GetGpRegisterPointer(ref GetRegistersRef(), access.Name);
-            target = WriteGpRegisterField(target, access, value);
+            target = access.Write(target, value);
             CurrentVp.RegsDirty = true;
             _error = WhpErrors.Ok;
             return true;
@@ -1401,11 +1385,11 @@ namespace Brovan.Core.Emulation
         {
             if (DisposedCheck()) return false;
 
-            GpRegisterAccess access = ClassifyGpRegister(register);
+            GpRegisterAccess access = GpRegisterAccess.Classify(register);
             if (!access.IsValid) { _error = WhpErrors.InvalidArgument; return false; }
 
             ref ulong target = ref GetGpRegisterPointer(ref GetRegistersRef(), access.Name);
-            target = access.ZeroExtend32 ? value : WriteGpRegisterField(target, access, value);
+            target = access.ZeroExtend32 ? value : access.Write(target, value);
             CurrentVp.RegsDirty = true;
             _error = WhpErrors.Ok;
             return true;
@@ -1417,12 +1401,11 @@ namespace Brovan.Core.Emulation
         {
             if (DisposedCheck()) return false;
 
-            GpRegisterAccess access = ClassifyGpRegister(register);
+            GpRegisterAccess access = GpRegisterAccess.Classify(register);
             if (!access.IsValid) { _error = WhpErrors.InvalidArgument; return false; }
 
             ref ulong target = ref GetGpRegisterPointer(ref GetRegistersRef(), access.Name);
-            int shift = access.Offset * 8;
-            target = (target & ~(0xFFUL << shift)) | ((ulong)value << shift);
+            target = access.WriteByte(target, value);
             CurrentVp.RegsDirty = true;
             _error = WhpErrors.Ok;
             return true;
@@ -1436,15 +1419,6 @@ namespace Brovan.Core.Emulation
             return WriteRegisterByte(register, value[0]);
         }
 
-        private static ulong WriteGpRegisterField(ulong current, GpRegisterAccess access, ulong value)
-        {
-            if (access.ZeroExtend32) return (uint)value;
-            if (access.Width >= sizeof(ulong)) return value;
-            int shift = access.Offset * 8;
-            ulong mask = ((1UL << (access.Width * 8)) - 1) << shift;
-            return (current & ~mask) | ((value << shift) & mask);
-        }
-
         public ulong ReadRegister(Registers register)
         {
             if (DisposedCheck()) return 0;
@@ -1455,20 +1429,12 @@ namespace Brovan.Core.Emulation
                 return specialValue;
             }
 
-            GpRegisterAccess access = ClassifyGpRegister(register);
+            GpRegisterAccess access = GpRegisterAccess.Classify(register);
             if (!access.IsValid) { _error = WhpErrors.InvalidArgument; return 0; }
 
             ulong value = GetGpRegisterPointer(ref GetRegistersRef(), access.Name);
             _error = WhpErrors.Ok;
-            return ReadGpRegisterField(value, access);
-        }
-
-        private static ulong ReadGpRegisterField(ulong current, GpRegisterAccess access)
-        {
-            int shiftBits = access.Offset * 8;
-            int widthBits = access.Width * 8;
-            if (widthBits >= sizeof(ulong) * 8) return current >> shiftBits;
-            return (current >> shiftBits) & ((1UL << widthBits) - 1);
+            return access.Read(value);
         }
 
         public ulong ReadRegister(int register) => ReadRegister((Registers)register);
@@ -4914,16 +4880,16 @@ namespace Brovan.Core.Emulation
                 return false;
             }
 
-            if (IsGpBatch(registers, count))
+            if (GpRegisterAccess.IsBatch(registers, count))
             {
                 VirtualProcessor vp = CurrentVp;
                 ref WhpRegisters regs = ref GetRegistersRef(vp);
                 bool changed = false;
                 for (int i = 0; i < count; i++)
                 {
-                    GpRegisterAccess access = ClassifyGpRegister((Registers)registers[i]);
+                    GpRegisterAccess access = GpRegisterAccess.Classify((Registers)registers[i]);
                     ref ulong target = ref GetGpRegisterPointer(ref regs, access.Name);
-                    ulong updated = WriteGpRegisterField(target, access, values[i]);
+                    ulong updated = access.Write(target, values[i]);
                     changed |= target != updated;
                     target = updated;
                 }
@@ -4957,13 +4923,13 @@ namespace Brovan.Core.Emulation
                 return false;
             }
 
-            if (IsGpBatch(registers, count))
+            if (GpRegisterAccess.IsBatch(registers, count))
             {
                 ref WhpRegisters regs = ref GetRegistersRef();
                 for (int i = 0; i < count; i++)
                 {
-                    GpRegisterAccess access = ClassifyGpRegister((Registers)registers[i]);
-                    values[i] = ReadGpRegisterField(GetGpRegisterPointer(ref regs, access.Name), access);
+                    GpRegisterAccess access = GpRegisterAccess.Classify((Registers)registers[i]);
+                    values[i] = access.Read(GetGpRegisterPointer(ref regs, access.Name));
                 }
                 _error = WhpErrors.Ok;
                 return true;
@@ -4994,98 +4960,6 @@ namespace Brovan.Core.Emulation
                 values[i] = aligned[i].Low;
             _error = WhpErrors.Ok;
             return true;
-        }
-
-        private static bool IsGpBatch(int[] registers, int count)
-        {
-            for (int i = 0; i < count; i++)
-            {
-                if (!ClassifyGpRegister((Registers)registers[i]).IsValid)
-                    return false;
-            }
-            return true;
-        }
-
-        private static GpRegisterAccess ClassifyGpRegister(Registers register)
-        {
-            switch (register)
-            {
-                case Registers.UC_X86_REG_AL: return new GpRegisterAccess { Name = GpRegisterName.Rax, Offset = 0, Width = sizeof(byte) };
-                case Registers.UC_X86_REG_AH: return new GpRegisterAccess { Name = GpRegisterName.Rax, Offset = 1, Width = sizeof(byte) };
-                case Registers.UC_X86_REG_AX: return new GpRegisterAccess { Name = GpRegisterName.Rax, Offset = 0, Width = sizeof(ushort) };
-                case Registers.UC_X86_REG_EAX: return new GpRegisterAccess { Name = GpRegisterName.Rax, Offset = 0, Width = sizeof(uint), ZeroExtend32 = true };
-                case Registers.UC_X86_REG_RAX: return new GpRegisterAccess { Name = GpRegisterName.Rax, Offset = 0, Width = sizeof(ulong) };
-                case Registers.UC_X86_REG_BL: return new GpRegisterAccess { Name = GpRegisterName.Rbx, Offset = 0, Width = sizeof(byte) };
-                case Registers.UC_X86_REG_BH: return new GpRegisterAccess { Name = GpRegisterName.Rbx, Offset = 1, Width = sizeof(byte) };
-                case Registers.UC_X86_REG_BX: return new GpRegisterAccess { Name = GpRegisterName.Rbx, Offset = 0, Width = sizeof(ushort) };
-                case Registers.UC_X86_REG_EBX: return new GpRegisterAccess { Name = GpRegisterName.Rbx, Offset = 0, Width = sizeof(uint), ZeroExtend32 = true };
-                case Registers.UC_X86_REG_RBX: return new GpRegisterAccess { Name = GpRegisterName.Rbx, Offset = 0, Width = sizeof(ulong) };
-                case Registers.UC_X86_REG_CL: return new GpRegisterAccess { Name = GpRegisterName.Rcx, Offset = 0, Width = sizeof(byte) };
-                case Registers.UC_X86_REG_CH: return new GpRegisterAccess { Name = GpRegisterName.Rcx, Offset = 1, Width = sizeof(byte) };
-                case Registers.UC_X86_REG_CX: return new GpRegisterAccess { Name = GpRegisterName.Rcx, Offset = 0, Width = sizeof(ushort) };
-                case Registers.UC_X86_REG_ECX: return new GpRegisterAccess { Name = GpRegisterName.Rcx, Offset = 0, Width = sizeof(uint), ZeroExtend32 = true };
-                case Registers.UC_X86_REG_RCX: return new GpRegisterAccess { Name = GpRegisterName.Rcx, Offset = 0, Width = sizeof(ulong) };
-                case Registers.UC_X86_REG_DL: return new GpRegisterAccess { Name = GpRegisterName.Rdx, Offset = 0, Width = sizeof(byte) };
-                case Registers.UC_X86_REG_DH: return new GpRegisterAccess { Name = GpRegisterName.Rdx, Offset = 1, Width = sizeof(byte) };
-                case Registers.UC_X86_REG_DX: return new GpRegisterAccess { Name = GpRegisterName.Rdx, Offset = 0, Width = sizeof(ushort) };
-                case Registers.UC_X86_REG_EDX: return new GpRegisterAccess { Name = GpRegisterName.Rdx, Offset = 0, Width = sizeof(uint), ZeroExtend32 = true };
-                case Registers.UC_X86_REG_RDX: return new GpRegisterAccess { Name = GpRegisterName.Rdx, Offset = 0, Width = sizeof(ulong) };
-                case Registers.UC_X86_REG_SIL: return new GpRegisterAccess { Name = GpRegisterName.Rsi, Offset = 0, Width = sizeof(byte) };
-                case Registers.UC_X86_REG_SI: return new GpRegisterAccess { Name = GpRegisterName.Rsi, Offset = 0, Width = sizeof(ushort) };
-                case Registers.UC_X86_REG_ESI: return new GpRegisterAccess { Name = GpRegisterName.Rsi, Offset = 0, Width = sizeof(uint), ZeroExtend32 = true };
-                case Registers.UC_X86_REG_RSI: return new GpRegisterAccess { Name = GpRegisterName.Rsi, Offset = 0, Width = sizeof(ulong) };
-                case Registers.UC_X86_REG_DIL: return new GpRegisterAccess { Name = GpRegisterName.Rdi, Offset = 0, Width = sizeof(byte) };
-                case Registers.UC_X86_REG_DI: return new GpRegisterAccess { Name = GpRegisterName.Rdi, Offset = 0, Width = sizeof(ushort) };
-                case Registers.UC_X86_REG_EDI: return new GpRegisterAccess { Name = GpRegisterName.Rdi, Offset = 0, Width = sizeof(uint), ZeroExtend32 = true };
-                case Registers.UC_X86_REG_RDI: return new GpRegisterAccess { Name = GpRegisterName.Rdi, Offset = 0, Width = sizeof(ulong) };
-                case Registers.UC_X86_REG_BPL: return new GpRegisterAccess { Name = GpRegisterName.Rbp, Offset = 0, Width = sizeof(byte) };
-                case Registers.UC_X86_REG_BP: return new GpRegisterAccess { Name = GpRegisterName.Rbp, Offset = 0, Width = sizeof(ushort) };
-                case Registers.UC_X86_REG_EBP: return new GpRegisterAccess { Name = GpRegisterName.Rbp, Offset = 0, Width = sizeof(uint), ZeroExtend32 = true };
-                case Registers.UC_X86_REG_RBP: return new GpRegisterAccess { Name = GpRegisterName.Rbp, Offset = 0, Width = sizeof(ulong) };
-                case Registers.UC_X86_REG_SPL: return new GpRegisterAccess { Name = GpRegisterName.Rsp, Offset = 0, Width = sizeof(byte) };
-                case Registers.UC_X86_REG_SP: return new GpRegisterAccess { Name = GpRegisterName.Rsp, Offset = 0, Width = sizeof(ushort) };
-                case Registers.UC_X86_REG_ESP: return new GpRegisterAccess { Name = GpRegisterName.Rsp, Offset = 0, Width = sizeof(uint), ZeroExtend32 = true };
-                case Registers.UC_X86_REG_RSP: return new GpRegisterAccess { Name = GpRegisterName.Rsp, Offset = 0, Width = sizeof(ulong) };
-                case Registers.UC_X86_REG_IP: return new GpRegisterAccess { Name = GpRegisterName.Rip, Offset = 0, Width = sizeof(ushort) };
-                case Registers.UC_X86_REG_EIP: return new GpRegisterAccess { Name = GpRegisterName.Rip, Offset = 0, Width = sizeof(uint), ZeroExtend32 = true };
-                case Registers.UC_X86_REG_RIP: return new GpRegisterAccess { Name = GpRegisterName.Rip, Offset = 0, Width = sizeof(ulong) };
-                case Registers.UC_X86_REG_R8B: return new GpRegisterAccess { Name = GpRegisterName.R8, Offset = 0, Width = sizeof(byte) };
-                case Registers.UC_X86_REG_R8W: return new GpRegisterAccess { Name = GpRegisterName.R8, Offset = 0, Width = sizeof(ushort) };
-                case Registers.UC_X86_REG_R8D: return new GpRegisterAccess { Name = GpRegisterName.R8, Offset = 0, Width = sizeof(uint), ZeroExtend32 = true };
-                case Registers.UC_X86_REG_R8: return new GpRegisterAccess { Name = GpRegisterName.R8, Offset = 0, Width = sizeof(ulong) };
-                case Registers.UC_X86_REG_R9B: return new GpRegisterAccess { Name = GpRegisterName.R9, Offset = 0, Width = sizeof(byte) };
-                case Registers.UC_X86_REG_R9W: return new GpRegisterAccess { Name = GpRegisterName.R9, Offset = 0, Width = sizeof(ushort) };
-                case Registers.UC_X86_REG_R9D: return new GpRegisterAccess { Name = GpRegisterName.R9, Offset = 0, Width = sizeof(uint), ZeroExtend32 = true };
-                case Registers.UC_X86_REG_R9: return new GpRegisterAccess { Name = GpRegisterName.R9, Offset = 0, Width = sizeof(ulong) };
-                case Registers.UC_X86_REG_R10B: return new GpRegisterAccess { Name = GpRegisterName.R10, Offset = 0, Width = sizeof(byte) };
-                case Registers.UC_X86_REG_R10W: return new GpRegisterAccess { Name = GpRegisterName.R10, Offset = 0, Width = sizeof(ushort) };
-                case Registers.UC_X86_REG_R10D: return new GpRegisterAccess { Name = GpRegisterName.R10, Offset = 0, Width = sizeof(uint), ZeroExtend32 = true };
-                case Registers.UC_X86_REG_R10: return new GpRegisterAccess { Name = GpRegisterName.R10, Offset = 0, Width = sizeof(ulong) };
-                case Registers.UC_X86_REG_R11B: return new GpRegisterAccess { Name = GpRegisterName.R11, Offset = 0, Width = sizeof(byte) };
-                case Registers.UC_X86_REG_R11W: return new GpRegisterAccess { Name = GpRegisterName.R11, Offset = 0, Width = sizeof(ushort) };
-                case Registers.UC_X86_REG_R11D: return new GpRegisterAccess { Name = GpRegisterName.R11, Offset = 0, Width = sizeof(uint), ZeroExtend32 = true };
-                case Registers.UC_X86_REG_R11: return new GpRegisterAccess { Name = GpRegisterName.R11, Offset = 0, Width = sizeof(ulong) };
-                case Registers.UC_X86_REG_R12B: return new GpRegisterAccess { Name = GpRegisterName.R12, Offset = 0, Width = sizeof(byte) };
-                case Registers.UC_X86_REG_R12W: return new GpRegisterAccess { Name = GpRegisterName.R12, Offset = 0, Width = sizeof(ushort) };
-                case Registers.UC_X86_REG_R12D: return new GpRegisterAccess { Name = GpRegisterName.R12, Offset = 0, Width = sizeof(uint), ZeroExtend32 = true };
-                case Registers.UC_X86_REG_R12: return new GpRegisterAccess { Name = GpRegisterName.R12, Offset = 0, Width = sizeof(ulong) };
-                case Registers.UC_X86_REG_R13B: return new GpRegisterAccess { Name = GpRegisterName.R13, Offset = 0, Width = sizeof(byte) };
-                case Registers.UC_X86_REG_R13W: return new GpRegisterAccess { Name = GpRegisterName.R13, Offset = 0, Width = sizeof(ushort) };
-                case Registers.UC_X86_REG_R13D: return new GpRegisterAccess { Name = GpRegisterName.R13, Offset = 0, Width = sizeof(uint), ZeroExtend32 = true };
-                case Registers.UC_X86_REG_R13: return new GpRegisterAccess { Name = GpRegisterName.R13, Offset = 0, Width = sizeof(ulong) };
-                case Registers.UC_X86_REG_R14B: return new GpRegisterAccess { Name = GpRegisterName.R14, Offset = 0, Width = sizeof(byte) };
-                case Registers.UC_X86_REG_R14W: return new GpRegisterAccess { Name = GpRegisterName.R14, Offset = 0, Width = sizeof(ushort) };
-                case Registers.UC_X86_REG_R14D: return new GpRegisterAccess { Name = GpRegisterName.R14, Offset = 0, Width = sizeof(uint), ZeroExtend32 = true };
-                case Registers.UC_X86_REG_R14: return new GpRegisterAccess { Name = GpRegisterName.R14, Offset = 0, Width = sizeof(ulong) };
-                case Registers.UC_X86_REG_R15B: return new GpRegisterAccess { Name = GpRegisterName.R15, Offset = 0, Width = sizeof(byte) };
-                case Registers.UC_X86_REG_R15W: return new GpRegisterAccess { Name = GpRegisterName.R15, Offset = 0, Width = sizeof(ushort) };
-                case Registers.UC_X86_REG_R15D: return new GpRegisterAccess { Name = GpRegisterName.R15, Offset = 0, Width = sizeof(uint), ZeroExtend32 = true };
-                case Registers.UC_X86_REG_R15: return new GpRegisterAccess { Name = GpRegisterName.R15, Offset = 0, Width = sizeof(ulong) };
-                case Registers.UC_X86_REG_FLAGS:
-                case Registers.UC_X86_REG_EFLAGS:
-                case Registers.UC_X86_REG_RFLAGS: return new GpRegisterAccess { Name = GpRegisterName.Rflags, Offset = 0, Width = sizeof(ulong) };
-                default: return default;
-            }
         }
 
         private unsafe bool TryGetHostPointer(ulong address, int accessSize, bool write, out byte* ptr, out long offset)
