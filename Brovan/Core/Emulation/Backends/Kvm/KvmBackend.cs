@@ -27,6 +27,7 @@ namespace Brovan.Core.Emulation
         public ulong MaxMappableAddress => KvmConstants.InternalPageTableBase - 1;
 
         public bool TimestampCounterIsEmulated => false;
+        public CpuIdSource CpuIdSource => CpuIdSource.Processor;
         public ulong TimestampCounterFrequency => Inner.TimestampCounterFrequency;
         public bool TryReadTimestampCounter(out ulong value) => Inner.TryReadTimestampCounter(out value);
 

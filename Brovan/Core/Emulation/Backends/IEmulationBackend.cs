@@ -66,6 +66,14 @@ namespace Brovan.Core.Emulation
         ReadAfter,
     }
 
+    public enum CpuIdSource
+    {
+        // Core answers CPUID through the instruction hook.
+        CoreHook,
+        // The processor answers CPUID itself.
+        Processor,
+    }
+
     public enum BackendInstructionHook
     {
         CpuId,
@@ -1463,6 +1471,8 @@ namespace Brovan.Core.Emulation
         /// computes from that clock. A backend that runs the instruction on the real CPU returns the host TSC.
         /// </summary>
         bool TimestampCounterIsEmulated { get; }
+
+        CpuIdSource CpuIdSource { get; }
 
         /// <summary>
         /// Rate of the counter RDTSC reads when the backend runs it on the real CPU, or zero when the

@@ -2900,9 +2900,6 @@ namespace Brovan.Core.Emulation.Guests
                 return;
 
             bool LongMode = Instance._binary.Architecture == BinaryArchitecture.x64;
-            if (LongMode && Instance.Settings.BackendKind != EmulationBackendKind.Unicorn)
-                return;
-
             byte CodeGranularity = LongMode ? GdtGranularityLongMode : GdtGranularityDefault;
             int Processors = Math.Max(1, Instance._emulator.ProcessorLimit);
             ulong Gdt = Instance.MapUniqueAddress(GdtSize * (ulong)Processors, MemoryProtection.ReadWrite);

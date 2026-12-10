@@ -29,6 +29,7 @@ namespace Brovan.Core.Emulation
         public ulong MaxMappableAddress => ulong.MaxValue;
 
         public bool TimestampCounterIsEmulated => true;
+        public CpuIdSource CpuIdSource => CpuIdSource.CoreHook;
 
         // x86 has no execute-only pages.
         private MemoryProtection ToHostProtection(MemoryProtection protection)

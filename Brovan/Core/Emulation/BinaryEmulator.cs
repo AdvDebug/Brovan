@@ -2577,8 +2577,7 @@ namespace Brovan.Core.Emulation
 
         private bool CPUID_Handler()
         {
-            // A hypervisor backend runs CPUID on the processor.
-            if (Settings.BackendKind != EmulationBackendKind.Unicorn)
+            if (_emulator.CpuIdSource != CpuIdSource.CoreHook)
                 return false;
 
             bool Is64BitGuest = _binary.Architecture == BinaryArchitecture.x64;
