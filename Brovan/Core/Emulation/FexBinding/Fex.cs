@@ -1157,9 +1157,10 @@ namespace Brovan.Core.Emulation
             long sliceGeneration = SliceDeadlines.BeginSlice(processor);
             bool bounded = count != 0;
             bool releaseRunLock = _gate.HoldsRunLock;
+            bool guestTrap = false;
             try
             {
-                if (processor.SingleStepRequested && !SetTrapFlag(processor, true))
+                if (processor.SingleStepRequested && !ArmStep(processor, out guestTrap))
                     return Fail(BackendError.InternalError);
                 if (bounded)
                     _deadlines.Arm(processor);
@@ -1190,7 +1191,16 @@ namespace Brovan.Core.Emulation
                             if (processor.SingleStepRequested && exit.Vector == 1)
                             {
                                 processor.SingleStepRequested = false;
-                                SetTrapFlag(processor, false);
+                                // With the guest's own TF set the trap is the guest's: it gets the exception, and the step ends there.
+                                if (guestTrap)
+                                {
+                                    if (!HandleException(processor, in exit))
+                                        return false;
+                                }
+                                else
+                                {
+                                    SetTrapFlag(processor, false);
+                                }
                                 t_error = BackendError.None;
                                 return true;
                             }
@@ -1215,9 +1225,19 @@ namespace Brovan.Core.Emulation
                 if (processor.SingleStepRequested)
                 {
                     processor.SingleStepRequested = false;
-                    SetTrapFlag(processor, false);
+                    if (!guestTrap)
+                        SetTrapFlag(processor, false);
                 }
             }
+        }
+
+        private static bool ArmStep(FexProcessor processor, out bool guestTrap)
+        {
+            guestTrap = false;
+            if (!ReadShim(processor, (uint)FexNative.Register.Rflags, out ulong flags))
+                return false;
+            guestTrap = (flags & TrapFlag) != 0;
+            return guestTrap || WriteShim(processor, (uint)FexNative.Register.Rflags, flags | TrapFlag);
         }
 
         private static bool SetTrapFlag(FexProcessor processor, bool set)

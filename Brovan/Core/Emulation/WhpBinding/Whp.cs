@@ -205,6 +205,7 @@ namespace Brovan.Core.Emulation
 
             public int HostThreadId;
             public bool SingleStepRequested;
+            public bool GuestTrapFlag;
         }
 
         // One VP per guest thread, so a thread switch moves no register state. A thread that cannot get one waits.
@@ -1389,7 +1390,7 @@ namespace Brovan.Core.Emulation
             if (!access.IsValid) { _error = WhpErrors.InvalidArgument; return false; }
 
             ref ulong target = ref GetGpRegisterPointer(ref GetRegistersRef(), access.Name);
-            target = access.ZeroExtend32 ? value : access.Write(target, value);
+            target = access.Write(target, value);
             CurrentVp.RegsDirty = true;
             _error = WhpErrors.Ok;
             return true;
@@ -1475,7 +1476,9 @@ namespace Brovan.Core.Emulation
 
             if (vp.SingleStepRequested)
             {
-                GetRegistersRef(vp).Rflags |= 0x100UL;
+                ref WhpRegisters stepRegs = ref GetRegistersRef(vp);
+                vp.GuestTrapFlag = (stepRegs.Rflags & 0x100UL) != 0;
+                stepRegs.Rflags |= 0x100UL;
                 vp.RegsDirty = true;
                 FlushRegisterCache(vp);
             }
@@ -1581,7 +1584,8 @@ namespace Brovan.Core.Emulation
                 if (vp.SingleStepRequested)
                 {
                     vp.SingleStepRequested = false;
-                    ClearTrapFlag(vp);
+                    if (!vp.GuestTrapFlag)
+                        ClearTrapFlag(vp);
                 }
                 FlushRegisterCache(vp);
             }
@@ -1798,7 +1802,7 @@ namespace Brovan.Core.Emulation
         {
             if (Interlocked.Exchange(ref _disposing, 1) == 1) return;
 
-            // An expiry cancels through the partition lock and the partition, so it ends before either goes.
+            // CancelRun takes _partitionLock and needs a live partition.
             _deadlines.Dispose();
 
             lock (_mmioLock)
@@ -3572,10 +3576,15 @@ namespace Brovan.Core.Emulation
                 if (vp.SingleStepRequested && vector == 1)
                 {
                     vp.SingleStepRequested = false;
-                    ReadExceptionFrame(vp, rip, out _, out _);
-                    ClearTrapFlag(vp);
-                    _error = WhpErrors.Ok;
-                    return false;
+                    if (!vp.GuestTrapFlag)
+                    {
+                        ReadExceptionFrame(vp, rip, out _, out _);
+                        ClearTrapFlag(vp);
+                        _error = WhpErrors.Ok;
+                        return false;
+                    }
+                    // A debugger step still delivers #DB when the guest set TF.
+                    vp.StopRequested = true;
                 }
 
                 bool fromUserMode = ReadExceptionFrame(vp, rip, out uint faultVector, out ulong errorCode, returnInPlace: true);

@@ -141,6 +141,7 @@ namespace Brovan.Core.Emulation
             public int HostThreadId;
             public int HostTid;
             public bool SingleStepRequested;
+            public bool GuestTrapFlag;
         }
 
         // Trap page: sysretq at 8, CR3 reload and sysretq at 16, hlt at 32 for CSTAR. LSTAR goes to each processor's own
@@ -1161,7 +1162,7 @@ namespace Brovan.Core.Emulation
             if (!access.IsValid) { _error = KvmErrors.InvalidArgument; return false; }
 
             ref ulong target = ref GetGpRegisterPointer(ref GetRegistersRef(), access.Name);
-            ulong updated = access.ZeroExtend32 ? value : access.Write(target, value);
+            ulong updated = access.Write(target, value);
             NoteSyscallScratchWrite(access.Name, target, updated);
             target = updated;
             MarkRegistersDirty();
@@ -1258,6 +1259,7 @@ namespace Brovan.Core.Emulation
 
             if (vp.SingleStepRequested)
             {
+                vp.GuestTrapFlag = (run.Regs.Rflags & 0x100UL) != 0;
                 run.Regs.Rflags |= 0x100UL;
                 MarkRegistersDirty();
             }
@@ -1394,7 +1396,8 @@ namespace Brovan.Core.Emulation
                 if (vp.SingleStepRequested)
                 {
                     vp.SingleStepRequested = false;
-                    ClearTrapFlag();
+                    if (!vp.GuestTrapFlag)
+                        ClearTrapFlag();
                 }
             }
         }
@@ -1637,7 +1640,7 @@ namespace Brovan.Core.Emulation
             {
                 RemoveHooks();
 
-                // An expiry writes the run page of a processor, so it ends before the pages are released.
+                // Deadline expiry can write to the run pages.
                 _deadlines.Dispose();
 
                 for (int i = 0; i < _pool.Count; i++)
@@ -3379,10 +3382,15 @@ namespace Brovan.Core.Emulation
                     (uint)((rip - 1 - _exceptionStubPageGpa) / KvmConstants.ExceptionStubStride) == 1)
                 {
                     vp.SingleStepRequested = false;
-                    RestoreExceptionFrame(rip);
-                    ClearTrapFlag();
-                    _error = KvmErrors.Ok;
-                    return false;
+                    if (!vp.GuestTrapFlag)
+                    {
+                        RestoreExceptionFrame(rip);
+                        ClearTrapFlag();
+                        _error = KvmErrors.Ok;
+                        return false;
+                    }
+                    // A debugger step still delivers #DB when the guest set TF.
+                    vp.StopRequested = true;
                 }
 
                 return HandleExceptionTrap(rip);
