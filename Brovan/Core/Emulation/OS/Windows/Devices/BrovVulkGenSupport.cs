@@ -2,6 +2,7 @@ using System;
 using System.Buffers.Binary;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Threading;
 using Brovan.Core.Helpers;
@@ -25,14 +26,17 @@ namespace Brovan.Core.Emulation.OS.Windows
             _pos = 0;
         }
 
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         private ReadOnlySpan<byte> Take(int n)
         {
             if (n < 0 || (long)_pos + n > _len)
-                throw new IndexOutOfRangeException("BrovVulk generic reader overrun.");
+                ThrowOverrun();
             ReadOnlySpan<byte> s = _data.AsSpan(_base + _pos, n);
             _pos += n;
             return s;
         }
+
+        private static void ThrowOverrun() => throw new IndexOutOfRangeException("BrovVulk generic reader overrun.");
 
         public int Remaining => _len - _pos;
 
@@ -49,6 +53,17 @@ namespace Brovan.Core.Emulation.OS.Windows
             ReadOnlySpan<byte> s = Take((int)n);
             s.CopyTo(new Span<byte>((void*)dst, (int)n));
         }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public void CopyScalar(IntPtr dst, int n)
+        {
+            if (n == 4)
+                BinaryPrimitives.WriteUInt32LittleEndian(new Span<byte>((void*)dst, 4), ReadU32());
+            else if (n == 8)
+                BinaryPrimitives.WriteUInt64LittleEndian(new Span<byte>((void*)dst, 8), ReadU64());
+            else
+                CopyInto(dst, (uint)n);
+        }
     }
 
     internal sealed unsafe class GenBuf
@@ -58,10 +73,16 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         public void Reset() => _len = 0;
 
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         private void Ensure(int extra)
         {
-            if (_len + extra <= _data.Length)
-                return;
+            if (_len + extra > _data.Length)
+                Grow(extra);
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private void Grow(int extra)
+        {
             int newCap = Math.Max(_data.Length * 2, _len + extra);
             Array.Resize(ref _data, newCap);
         }
@@ -748,6 +769,8 @@ namespace Brovan.Core.Emulation.OS.Windows
         private readonly Dictionary<IntPtr, FramebufferExtent> _framebuffers = new Dictionary<IntPtr, FramebufferExtent>();
         private readonly Dictionary<IntPtr, (uint Width, uint Height, uint Layers)> _views = new Dictionary<IntPtr, (uint, uint, uint)>();
         private readonly Dictionary<IntPtr, Recording> _recordings = new Dictionary<IntPtr, Recording>();
+        private IntPtr _lastRecordingBuffer;
+        private Recording? _lastRecording;
         private readonly HashSet<IntPtr> _submitScratch = new HashSet<IntPtr>();
         private readonly List<IntPtr> _submitPath = new List<IntPtr>();
         private ulong _recordingGeneration;
@@ -1072,6 +1095,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                             _framebuffers.Remove(e.Ptr);
                             break;
                         case "VkCommandBuffer":
+                            _lastRecording = null;
                             if (_recordings.Remove(e.Ptr, out Recording? freed))
                                 ClearBound(freed);
                             break;
@@ -1093,6 +1117,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                             break;
                         case "VkDevice":
                             _devicePhysical.Remove(e.Ptr);
+                            _gapsOfDevice = null;
                             _shaderGroupHandleSizes.Remove(e.Ptr);
                             _deviceImports.Remove(e.Ptr);
                             _deviceStandIns.Remove(e.Ptr);
@@ -2164,6 +2189,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             bool secondary = *(int*)(info + AllocateLevel) == BrovVulkConstants.VK_COMMAND_BUFFER_LEVEL_SECONDARY;
             bool cpu = (DeviceStandIns(device) & VulkanStandIns.HostCpuDeviceBit) != 0;
             IntPtr pool = *(IntPtr*)(info + AllocatePool);
+            _lastRecording = null;
             for (uint k = 0; k < count; k++)
             {
                 IntPtr buffer = ((IntPtr*)buffers)[k];
@@ -2171,14 +2197,34 @@ namespace Brovan.Core.Emulation.OS.Windows
             }
         }
 
-        private VulkanStandIns.DeviceGaps? DeviceGapsOf(IntPtr device) =>
-            _devicePhysical.TryGetValue(device, out IntPtr physical) ? VulkanStandIns.Gaps(physical) : null;
+        private IntPtr _gapsDevice;
+        private VulkanStandIns.DeviceGaps? _gapsOfDevice;
+
+        private VulkanStandIns.DeviceGaps? DeviceGapsOf(IntPtr device)
+        {
+            if (device == _gapsDevice && _gapsOfDevice != null)
+                return _gapsOfDevice;
+            if (!_devicePhysical.TryGetValue(device, out IntPtr physical))
+                return null;
+            VulkanStandIns.DeviceGaps gaps = VulkanStandIns.Gaps(physical);
+            _gapsDevice = device;
+            _gapsOfDevice = gaps;
+            return gaps;
+        }
 
         internal bool TryGetRecording(IntPtr commandBuffer, [System.Diagnostics.CodeAnalysis.NotNullWhen(true)] out Recording? rec) =>
             _recordings.TryGetValue(commandBuffer, out rec);
 
-        private Recording RecordingOf(IntPtr commandBuffer) =>
-            _recordings.TryGetValue(commandBuffer, out Recording? rec) ? rec : throw new InvalidOperationException("BrovVulk generic: a command buffer this layer did not allocate.");
+        private Recording RecordingOf(IntPtr commandBuffer)
+        {
+            if (commandBuffer == _lastRecordingBuffer && _lastRecording != null)
+                return _lastRecording;
+            if (!_recordings.TryGetValue(commandBuffer, out Recording? rec))
+                throw new InvalidOperationException("BrovVulk generic: a command buffer this layer did not allocate.");
+            _lastRecordingBuffer = commandBuffer;
+            _lastRecording = rec;
+            return rec;
+        }
 
         private Recording OpenRecording(IntPtr commandBuffer)
         {
@@ -3931,7 +3977,10 @@ namespace Brovan.Core.Emulation.OS.Windows
         public void SetDevicePhysical(IntPtr device, IntPtr physicalDevice)
         {
             if (device != IntPtr.Zero && physicalDevice != IntPtr.Zero)
+            {
                 _devicePhysical[device] = physicalDevice;
+                _gapsOfDevice = null;
+            }
         }
 
         public bool TryGetDevicePhysical(IntPtr device, out IntPtr physicalDevice) => _devicePhysical.TryGetValue(device, out physicalDevice);

@@ -150,7 +150,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 switch (d.Kind)
                 {
                     case BvkMK.Scalar:
-                        r.CopyInto(fp, (uint)d.Size);
+                        r.CopyScalar(fp, d.Size);
                         break;
                     case BvkMK.Handle:
                         *(IntPtr*)fp = d.Optional

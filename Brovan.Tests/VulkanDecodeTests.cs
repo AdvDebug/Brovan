@@ -1,0 +1,350 @@
+using System.Runtime.InteropServices;
+using Brovan.Core.Emulation.OS.Windows;
+using Xunit;
+
+namespace Brovan.Tests
+{
+    public sealed unsafe class VulkanDecodeTests
+    {
+        private const string NotAllocated = "BrovVulk generic: a command buffer this layer did not allocate.";
+        private const string NotRecording = "BrovVulk generic: a command for a command buffer that is not recording.";
+
+        private static void AddId(GenState St, uint Id, IntPtr Ptr, string Type, uint Parent) =>
+            St.AddGuestIds((IntPtr)(&Id), (IntPtr)(&Ptr), 1, Type, Parent);
+
+        private static void Allocate(GenState St, IntPtr Buffer)
+        {
+            byte* PrimaryWithoutPool = stackalloc byte[64];
+            new Span<byte>(PrimaryWithoutPool, 64).Clear();
+            St.AddRecordings((IntPtr)0x10, (IntPtr)PrimaryWithoutPool, (IntPtr)(&Buffer), 1);
+        }
+
+        private static string Command(GenState St, IntPtr Buffer)
+        {
+            try
+            {
+                St.BeginCommand(Buffer);
+                return null;
+            }
+            catch (InvalidOperationException Ex)
+            {
+                return Ex.Message;
+            }
+            finally
+            {
+                St.FreeCallAllocs();
+            }
+        }
+
+        [Fact]
+        public void CommandFollowsItsOwnRecording()
+        {
+            using GenState St = new GenState();
+            IntPtr A = (IntPtr)0x1000, B = (IntPtr)0x2000;
+            Assert.Equal(NotAllocated, Command(St, A));
+            Allocate(St, A);
+            Allocate(St, B);
+            Assert.Equal(NotRecording, Command(St, A));
+            St.BeginRecording(A, IntPtr.Zero, true);
+            Assert.Null(Command(St, A));
+            Assert.Null(Command(St, A));
+            Assert.Equal(NotRecording, Command(St, B));
+            St.BeginRecording(B, IntPtr.Zero, true);
+            Assert.Null(Command(St, B));
+            Assert.Null(Command(St, A));
+            St.EndRecording(A);
+            Assert.Equal(NotRecording, Command(St, A));
+            Assert.Null(Command(St, B));
+        }
+
+        [Fact]
+        public void ReallocatedBufferStartsOver()
+        {
+            using GenState St = new GenState();
+            IntPtr A = (IntPtr)0x1000;
+            Allocate(St, A);
+            St.BeginRecording(A, IntPtr.Zero, true);
+            Assert.Null(Command(St, A));
+            Allocate(St, A);
+            Assert.Equal(NotRecording, Command(St, A));
+        }
+
+        [Fact]
+        public void ForgottenBufferHasNoRecording()
+        {
+            using GenState St = new GenState();
+            IntPtr A = (IntPtr)0x1000;
+            uint Id = BrovVulkGenDispatch.GuestIdBase + 1;
+            AddId(St, Id, A, "VkCommandBuffer", 0);
+            Allocate(St, A);
+            St.BeginRecording(A, IntPtr.Zero, true);
+            Assert.Null(Command(St, A));
+            St.Forget(Id);
+            Assert.Equal(NotAllocated, Command(St, A));
+        }
+
+        [Fact]
+        public void RandomRecordingsMatchAModel()
+        {
+            using GenState St = new GenState();
+            Random Rng = new Random(20240);
+            const int Buffers = 6;
+            const int Absent = 0, Initial = 1, Recording = 2, Executable = 3;
+            int[] Model = new int[Buffers];
+            for (int Step = 0; Step < 40000; Step++)
+            {
+                int k = Rng.Next(Buffers);
+                IntPtr Buffer = (IntPtr)(0x1000 * (k + 1));
+                uint Id = BrovVulkGenDispatch.GuestIdBase + 1 + (uint)k;
+                switch (Rng.Next(12))
+                {
+                    case 0:
+                        if (Model[k] == Absent)
+                            AddId(St, Id, Buffer, "VkCommandBuffer", 0);
+                        Allocate(St, Buffer);
+                        Model[k] = Initial;
+                        break;
+                    case 1:
+                        if (Model[k] != Absent)
+                        {
+                            St.Forget(Id);
+                            Model[k] = Absent;
+                        }
+                        break;
+                    case 2:
+                        if (Model[k] != Absent)
+                        {
+                            St.BeginRecording(Buffer, IntPtr.Zero, true);
+                            Model[k] = Recording;
+                        }
+                        break;
+                    case 3:
+                        if (Model[k] == Recording)
+                        {
+                            St.EndRecording(Buffer);
+                            Model[k] = Executable;
+                        }
+                        break;
+                    case 4:
+                        St.ResetRecording(Buffer);
+                        if (Model[k] != Absent)
+                            Model[k] = Initial;
+                        break;
+                    default:
+                        string Expected = Model[k] == Absent ? NotAllocated : Model[k] == Recording ? null : NotRecording;
+                        Assert.Equal(Expected, Command(St, Buffer));
+                        break;
+                }
+            }
+        }
+
+        private static void SeedGaps(IntPtr Physical, uint PushConstantBytes)
+        {
+            const System.Reflection.BindingFlags PrivateStatic = System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static;
+            object Table = typeof(VulkanStandIns).GetField("GapsByDevice", PrivateStatic).GetValue(null);
+            Dictionary<IntPtr, VulkanStandIns.DeviceGaps> Gaps = (Dictionary<IntPtr, VulkanStandIns.DeviceGaps>)Table;
+            lock (typeof(VulkanStandIns).GetField("Lock", PrivateStatic).GetValue(null))
+                Gaps[Physical] = new VulkanStandIns.DeviceGaps { MaxPushConstantsSize = PushConstantBytes };
+        }
+
+        private static bool PushConstantsFit(GenState St, uint HandleId, uint Offset, uint Size)
+        {
+            try
+            {
+                St.Lookup(HandleId, "VkPipelineLayout");
+                St.CheckPushConstants(Offset, Size);
+                return true;
+            }
+            catch (InvalidOperationException)
+            {
+                return false;
+            }
+            finally
+            {
+                St.FreeCallAllocs();
+            }
+        }
+
+        [Fact]
+        public void LimitsFollowTheDeviceOfTheCall()
+        {
+            IntPtr PhysicalA = (IntPtr)0x7E570A00, PhysicalB = (IntPtr)0x7E570B00;
+            SeedGaps(PhysicalA, 128);
+            SeedGaps(PhysicalB, 64);
+
+            using GenState St = new GenState();
+            uint Base = BrovVulkGenDispatch.GuestIdBase;
+            uint Device1 = Base + 1, Layout1 = Base + 2, Device2 = Base + 3, Layout2 = Base + 4;
+            IntPtr DevicePtr1 = (IntPtr)0x5000, DevicePtr2 = (IntPtr)0x6000;
+            AddId(St, Device1, DevicePtr1, "VkDevice", 0);
+            AddId(St, Layout1, (IntPtr)0x5100, "VkPipelineLayout", Device1);
+            AddId(St, Device2, DevicePtr2, "VkDevice", 0);
+            AddId(St, Layout2, (IntPtr)0x6100, "VkPipelineLayout", Device2);
+
+            Assert.False(PushConstantsFit(St, Layout1, 0, 1));
+            Assert.True(PushConstantsFit(St, Layout1, 0, 0));
+
+            St.SetDevicePhysical(DevicePtr1, PhysicalA);
+            St.SetDevicePhysical(DevicePtr2, PhysicalB);
+            for (int Round = 0; Round < 3; Round++)
+            {
+                Assert.True(PushConstantsFit(St, Layout1, 0, 128));
+                Assert.True(PushConstantsFit(St, Layout1, 64, 64));
+                Assert.False(PushConstantsFit(St, Layout1, 1, 128));
+                Assert.False(PushConstantsFit(St, Layout1, 129, 0));
+                Assert.True(PushConstantsFit(St, Layout2, 0, 64));
+                Assert.False(PushConstantsFit(St, Layout2, 0, 65));
+            }
+
+            St.SetDevicePhysical(DevicePtr1, PhysicalB);
+            Assert.False(PushConstantsFit(St, Layout1, 0, 128));
+            Assert.True(PushConstantsFit(St, Layout1, 0, 64));
+
+            St.Forget(Device1);
+            AddId(St, Device1, DevicePtr1, "VkDevice", 0);
+            AddId(St, Layout1, (IntPtr)0x5100, "VkPipelineLayout", Device1);
+            Assert.False(PushConstantsFit(St, Layout1, 0, 1));
+            Assert.True(PushConstantsFit(St, Layout2, 0, 64));
+            St.SetDevicePhysical(DevicePtr1, PhysicalA);
+            Assert.True(PushConstantsFit(St, Layout1, 0, 128));
+        }
+
+        private static bool IsPlain(int Sid, int Depth = 0)
+        {
+            // A sampler's border color is rewritten after the decode.
+            if (Depth > 8 || BrovVulkStructMeta.STypes[Sid] == (uint)BrovVulkConstants.VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO)
+                return false;
+            foreach (BvkM Member in BrovVulkStructMeta.Members[Sid])
+            {
+                switch (Member.Kind)
+                {
+                    case BvkMK.Scalar:
+                    case BvkMK.PNext:
+                    case BvkMK.Ignore:
+                        break;
+                    case BvkMK.StructValue:
+                        if (!IsPlain(Member.Sub, Depth + 1))
+                            return false;
+                        break;
+                    default:
+                        return false;
+                }
+            }
+            return true;
+        }
+
+        private static void BuildWire(int Sid, Random Rng, List<byte> Wire)
+        {
+            foreach (BvkM Member in BrovVulkStructMeta.Members[Sid])
+            {
+                if (Member.Kind == BvkMK.Scalar)
+                {
+                    for (int k = 0; k < Member.Size; k++)
+                        Wire.Add((byte)Rng.Next(256));
+                }
+                else if (Member.Kind == BvkMK.PNext)
+                {
+                    Wire.AddRange(new byte[4]);
+                }
+                else if (Member.Kind == BvkMK.StructValue)
+                {
+                    BuildWire(Member.Sub, Rng, Wire);
+                }
+            }
+        }
+
+        private static bool Expect(int Sid, byte[] Wire, int Length, ref int Pos, Span<byte> Image)
+        {
+            foreach (BvkM Member in BrovVulkStructMeta.Members[Sid])
+            {
+                if (Member.Kind == BvkMK.Scalar)
+                {
+                    if (Member.Size > Length - Pos)
+                        return false;
+                    Wire.AsSpan(Pos, Member.Size).CopyTo(Image.Slice(Member.Offset));
+                    Pos += Member.Size;
+                }
+                else if (Member.Kind == BvkMK.PNext)
+                {
+                    if (4 > Length - Pos)
+                        return false;
+                    Pos += 4;
+                    Image.Slice(Member.Offset, 8).Clear();
+                }
+                else if (Member.Kind == BvkMK.StructValue)
+                {
+                    if (!Expect(Member.Sub, Wire, Length, ref Pos, Image.Slice(Member.Offset)))
+                        return false;
+                }
+            }
+            return true;
+        }
+
+        [Fact]
+        public void PlainStructsDecodeByteForByte()
+        {
+            using GenState St = new GenState();
+            GenReader Reader = new GenReader();
+            Random Rng = new Random(4242);
+            int Compared = 0, Cut = 0, Structs = 0;
+            List<byte> Bytes = new List<byte>();
+            for (int Sid = 0; Sid < BrovVulkStructMeta.Members.Length; Sid++)
+            {
+                if (!IsPlain(Sid))
+                    continue;
+                Structs++;
+                int Size = BrovVulkStructMeta.Sizes[Sid];
+                byte[] Actual = new byte[Size + 16], Wanted = new byte[Size + 16];
+                for (int Round = 0; Round < 12; Round++)
+                {
+                    Bytes.Clear();
+                    BuildWire(Sid, Rng, Bytes);
+                    int Lead = Rng.Next(4);
+                    byte[] Wire = new byte[Lead + Bytes.Count];
+                    Bytes.CopyTo(Wire, Lead);
+                    int Length = Round < 6 ? Bytes.Count : Rng.Next(Bytes.Count + 1);
+                    Actual.AsSpan().Fill(0xCC);
+                    Wanted.AsSpan().Fill(0xCC);
+                    int Pos = 0;
+                    bool Whole = Expect(Sid, Bytes.ToArray(), Length, ref Pos, Wanted.AsSpan(8));
+                    Reader.Reset(Wire, Lead, Length);
+                    bool Overran = false;
+                    try
+                    {
+                        fixed (byte* Into = Actual)
+                            BrovVulkGenStruct.RebuildAt(Sid, Reader, St, (IntPtr)(Into + 8));
+                    }
+                    catch (IndexOutOfRangeException)
+                    {
+                        Overran = true;
+                    }
+                    catch (InvalidOperationException)
+                    {
+                        // A struct's own value checks refused the random values.
+                        continue;
+                    }
+                    finally
+                    {
+                        St.FreeCallAllocs();
+                    }
+
+                    Assert.Equal(!Whole, Overran);
+                    Assert.True(Wanted.AsSpan().SequenceEqual(Actual), $"struct {Sid} with {Length} of {Bytes.Count} wire bytes, first difference at {Wanted.AsSpan().CommonPrefixLength(Actual) - 8}");
+                    if (Whole)
+                    {
+                        Assert.Equal(Length - Pos, Reader.Remaining);
+                        Compared++;
+                    }
+                    else
+                    {
+                        Cut++;
+                    }
+                }
+            }
+
+            Assert.True(Structs > 100, $"only {Structs} plain structs");
+            Assert.True(Compared > Structs * 5, $"only {Compared} whole decodes of {Structs} structs");
+            Assert.True(Cut > Structs, $"only {Cut} cut decodes of {Structs} structs");
+        }
+    }
+}
