@@ -4974,14 +4974,13 @@ namespace Brovan.Core.Emulation
         private unsafe bool TryGetHostPointer(ulong address, int accessSize, bool write, out byte* ptr, out long offset)
             => _paging.TryGetHostPointer(address, accessSize, write, out ptr, out offset);
 
-        private bool DisposedCheck()
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private bool DisposedCheck() => (Disposed || Disposing) && Closed();
+
+        private static bool Closed()
         {
-            if (Disposed || Disposing)
-            {
-                if (ThrowDisposed) throw new ObjectDisposedException(nameof(Whp));
-                return true;
-            }
-            return false;
+            if (ThrowDisposed) throw new ObjectDisposedException(nameof(Whp));
+            return true;
         }
     }
 }

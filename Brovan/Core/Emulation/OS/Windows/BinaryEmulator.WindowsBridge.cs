@@ -1523,55 +1523,6 @@ namespace Brovan.Core.Emulation
             return HelperFunctions.TakeParsedImage(Path) ?? new BinaryFile(Path, true);
         }
 
-        private static bool CanMergeProtectedWinRegions(MemoryRegion Left, MemoryRegion Right)
-        {
-            return GetRangeEnd(Left.BaseAddress, Left.Size) == Right.BaseAddress &&
-                   Left.AllocationBase == Right.AllocationBase &&
-                   Left.AllocationProtect == Right.AllocationProtect &&
-                   Left.Protect == Right.Protect &&
-                   Left.IsReserved == Right.IsReserved &&
-                   Left.IsCommitted == Right.IsCommitted &&
-                   Left.IsReset == Right.IsReset &&
-                   Left.IsSecured == Right.IsSecured &&
-                   Left.IsNoChange == Right.IsNoChange &&
-                   Left.IsWriteWatch == Right.IsWriteWatch &&
-                   Left.IsPlaceholder == Right.IsPlaceholder &&
-                   Left.FromPlaceholder == Right.FromPlaceholder &&
-                   Left.Protections == Right.Protections &&
-                   Left.InitialProtections == Right.InitialProtections &&
-                   Left.SpecialProtections == Right.SpecialProtections &&
-                   Left.Flags == Right.Flags;
-        }
-
-        /// <summary>
-        /// Collapses adjacent regions carrying identical attributes inside <paramref name="First"/>..
-        /// <paramref name="Last"/> and returns the index of the last entry that survived. Slots between
-        /// the returned index and <paramref name="Last"/> are stale and belong to the caller to drop.
-        /// </summary>
-        private static int MergeWinRegionWindow(Span<MemoryRegion> Regions, int First, int Last)
-        {
-            int Write = First;
-            for (int Read = First + 1; Read <= Last; Read++)
-            {
-                MemoryRegion Current = Regions[Write];
-                MemoryRegion Next = Regions[Read];
-
-                if (CanMergeProtectedWinRegions(Current, Next))
-                {
-                    Current.Size += Next.Size;
-                    Current.RequestedSize = Current.Size;
-                    Regions[Write] = Current;
-                    continue;
-                }
-
-                Write++;
-                if (Write != Read)
-                    Regions[Write] = Next;
-            }
-
-            return Write;
-        }
-
         private static bool HasGuardProtection(SpecialProtections Protections)
         {
             return (Protections & SpecialProtections.Guard) != 0;
@@ -1756,8 +1707,7 @@ namespace Brovan.Core.Emulation
 
             using (AddressSpace.Change())
             {
-                _memory.RemoveRange(First, Last - First);
-                _memory.InsertRange(First, Replacement);
+                _memory.ReplaceRange(First, Last - First, Replacement);
                 MergeAllWinRegions();
             }
             return true;
@@ -1834,7 +1784,7 @@ namespace Brovan.Core.Emulation
             if (Last <= First)
                 return;
 
-            int Kept = MergeWinRegionWindow(_memory.AsSpan(), First, Last);
+            int Kept = RegionMerge.MergeWindow(_memory.AsSpan(), First, Last);
             if (Kept < Last)
                 _memory.RemoveRange(Kept + 1, Last - Kept);
         }
@@ -2256,14 +2206,7 @@ namespace Brovan.Core.Emulation
             Module.EntryPoint = Module.MappedBase + Library.EntryPoint;
             Module.Architecture = Library.Architecture;
 
-            foreach (BinaryFunction Export in Library.ExportFunctions)
-            {
-                if (!Module.Exports.TryGetValue(Export.Address, out _))
-                    Module.Exports.Add(Export.Address, Export.FunctionName);
-
-                if (!string.IsNullOrEmpty(Export.FunctionName))
-                    Module.ExportsByName[Export.FunctionName] = Export.Address;
-            }
+            ModuleExports.Fill(Library.ExportFunctions, Module.Exports, Module.ExportsByName);
 
             ApplyPERelocations(Module, Library, ImageBase);
             if (!MapBySections && !ApplyPeImageProtections(Library, Module))
@@ -3192,8 +3135,7 @@ namespace Brovan.Core.Emulation
 
             using (AddressSpace.Change())
             {
-                _memory.RemoveRange(First, Last - First);
-                _memory.InsertRange(First, Replacement);
+                _memory.ReplaceRange(First, Last - First, Replacement);
                 MergeAllWinRegions();
             }
             return true;
@@ -3725,6 +3667,57 @@ namespace Brovan.Core.Emulation
 
             Value = MemoryMarshal.Cast<byte, char>(Map.Slice((int)Offset, (int)Length));
             return true;
+        }
+    }
+
+    internal static class RegionMerge
+    {
+        public static bool CanMerge(in MemoryRegion Left, in MemoryRegion Right)
+        {
+            return BinaryEmulator.GetRangeEnd(Left.BaseAddress, Left.Size) == Right.BaseAddress &&
+                   Left.AllocationBase == Right.AllocationBase &&
+                   Left.AllocationProtect == Right.AllocationProtect &&
+                   Left.Protect == Right.Protect &&
+                   Left.IsReserved == Right.IsReserved &&
+                   Left.IsCommitted == Right.IsCommitted &&
+                   Left.IsReset == Right.IsReset &&
+                   Left.IsSecured == Right.IsSecured &&
+                   Left.IsNoChange == Right.IsNoChange &&
+                   Left.IsWriteWatch == Right.IsWriteWatch &&
+                   Left.IsPlaceholder == Right.IsPlaceholder &&
+                   Left.FromPlaceholder == Right.FromPlaceholder &&
+                   Left.Protections == Right.Protections &&
+                   Left.InitialProtections == Right.InitialProtections &&
+                   Left.SpecialProtections == Right.SpecialProtections &&
+                   Left.Flags == Right.Flags;
+        }
+
+        /// <summary>
+        /// Collapses adjacent regions carrying identical attributes inside <paramref name="First"/>..
+        /// <paramref name="Last"/> and returns the index of the last entry that survived. Slots between
+        /// the returned index and <paramref name="Last"/> are stale and belong to the caller to drop.
+        /// </summary>
+        public static int MergeWindow(Span<MemoryRegion> Regions, int First, int Last)
+        {
+            int Write = First;
+            for (int Read = First + 1; Read <= Last; Read++)
+            {
+                ref MemoryRegion Current = ref Regions[Write];
+                ref readonly MemoryRegion Next = ref Regions[Read];
+
+                if (CanMerge(in Current, in Next))
+                {
+                    Current.Size += Next.Size;
+                    Current.RequestedSize = Current.Size;
+                    continue;
+                }
+
+                Write++;
+                if (Write != Read)
+                    Regions[Write] = Next;
+            }
+
+            return Write;
         }
     }
 }

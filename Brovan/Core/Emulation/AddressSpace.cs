@@ -158,6 +158,22 @@ namespace Brovan.Core.Emulation
             _count += Added;
         }
 
+        public void ReplaceRange(int Index, int Count, List<T> Items)
+        {
+            if (Index < 0 || Count < 0 || Index > _count - Count)
+                ThrowIndex();
+            _owner.AssertChanging("A region list removal");
+            int Added = Items.Count;
+            int Kept = _count - Count;
+            EnsureCapacity(Kept + Added);
+            if (Added != Count)
+                Array.Copy(_items, Index + Count, _items, Index + Added, Kept - Index);
+            Items.CopyTo(_items, Index);
+            if (Added < Count)
+                Array.Clear(_items, Kept + Added, Count - Added);
+            _count = Kept + Added;
+        }
+
         public void RemoveAt(int Index) => RemoveRange(Index, 1);
 
         public void RemoveRange(int Index, int Count)

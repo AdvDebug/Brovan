@@ -5,6 +5,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Reflection.PortableExecutable;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Text;
 using Brovan.Core.Emulation.OS.Windows;
@@ -1003,39 +1004,8 @@ namespace Brovan.Core.Emulation.Guests
                 if (Instance.Syscalls.HasRules)
                     Instance.Syscalls.TryMatchRule(Syscall, HandlerName, out Rule);
 
-                if (Rule != null)
-                {
-                    int MaxArgs = Rule.ArgsCount;
-                    ulong[] Args = Array.Empty<ulong>();
-                    if (MaxArgs > 0)
-                    {
-                        if (CaptureSyscallHistory && MaxArgs <= HistoryArgs.Length)
-                        {
-                            Args = new ulong[MaxArgs];
-                            Array.Copy(HistoryArgs, Args, MaxArgs);
-                        }
-                        else
-                        {
-                            Args = ReadWindowsSyscallArguments(Instance, MaxArgs);
-                        }
-                    }
-
-                    SyscallContext Ctx = Instance.Syscalls.HandleSyscall(Syscall, HandlerName, Args, Rule);
-                    if (Ctx.Handled)
-                    {
-                        if (!Instance.SuppressSyscallStatusWrite)
-                        {
-                            SetLastWinErrorRegister(Instance, (NTSTATUS)Ctx.ReturnValue);
-                            Instance.SuppressSyscallStatusWrite = false;
-                        }
-
-                        if (CaptureSyscallHistory)
-                            Instance.Syscalls.RecordSyscall(GuestOsKind.Windows, Abi, Syscall, HandlerName, Ctx.Args, Ctx.ReturnValue, Rip, IsImplemented, true);
-                        if ((Instance.Settings.Flags & LogFlags.General) != 0)
-                            Instance.TriggerEventMessage($"[SYSCALL MANAGER] Syscall 0x{Syscall:X} handled, returned 0x{Ctx.ReturnValue:X}.", LogFlags.General);
-                        return true;
-                    }
-                }
+                if (Rule != null && TryRunSyscallRule(Instance, Rule, Syscall, HandlerName, Abi, Rip, CaptureSyscallHistory, HistoryArgs, IsImplemented))
+                    return true;
 
                 NTSTATUS Status;
                 bool Waiting;
@@ -1073,7 +1043,7 @@ namespace Brovan.Core.Emulation.Guests
                     else
                     {
                         if ((Instance.Settings.Flags & LogFlags.General) != 0)
-                            Instance.TriggerEventMessage($"[+] Syscall {HandlerName} (0x{Syscall:X}) executed, returned {Status}.", LogFlags.General);
+                            LogSyscallExecuted(Instance, HandlerName, Syscall, Status);
                     }
 
                     if (CaptureSyscallHistory)
@@ -1090,7 +1060,7 @@ namespace Brovan.Core.Emulation.Guests
                     else
                     {
                         if ((Instance.Settings.Flags & LogFlags.General) != 0)
-                            Instance.TriggerEventMessage($"[!] Syscall 0x{Syscall:X} not implemented. returned {Status}.", LogFlags.General);
+                            LogSyscallNotImplemented(Instance, Syscall, Status);
                     }
 
                     if (CaptureSyscallHistory)
@@ -1110,13 +1080,7 @@ namespace Brovan.Core.Emulation.Guests
             }
             catch (Exception ex)
             {
-                Utils.LogError($"[-] [TryHandleWinSyscall] ERROR: {ex.Message}\nStackTrace:\n\n{ex.StackTrace}");
-                if ((Instance.Settings.Flags & LogFlags.Issues) != 0)
-                    Instance.TriggerEventMessage($"[-] Error while handling a Windows Syscall: {ex.Message}", LogFlags.Issues);
-
-                // Leaving the return register untouched reads as STATUS_SUCCESS to the caller
-                Instance.SuppressSyscallStatusWrite = false;
-                SetLastWinErrorRegister(Instance, NTSTATUS.STATUS_UNSUCCESSFUL);
+                EndFailedSyscall(Instance, ex);
                 return true;
             }
             finally
@@ -1124,6 +1088,62 @@ namespace Brovan.Core.Emulation.Guests
                 if (Begun)
                     Instance.WinHelper.EndSyscall();
             }
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private bool TryRunSyscallRule(BinaryEmulator Instance, SyscallRule Rule, uint Syscall, string HandlerName, SyscallAbi Abi, ulong Rip,
+            bool CaptureSyscallHistory, ulong[] HistoryArgs, bool IsImplemented)
+        {
+            int MaxArgs = Rule.ArgsCount;
+            ulong[] Args = Array.Empty<ulong>();
+            if (MaxArgs > 0)
+            {
+                if (CaptureSyscallHistory && MaxArgs <= HistoryArgs.Length)
+                {
+                    Args = new ulong[MaxArgs];
+                    Array.Copy(HistoryArgs, Args, MaxArgs);
+                }
+                else
+                {
+                    Args = ReadWindowsSyscallArguments(Instance, MaxArgs);
+                }
+            }
+
+            SyscallContext Ctx = Instance.Syscalls.HandleSyscall(Syscall, HandlerName, Args, Rule);
+            if (!Ctx.Handled)
+                return false;
+
+            if (!Instance.SuppressSyscallStatusWrite)
+            {
+                SetLastWinErrorRegister(Instance, (NTSTATUS)Ctx.ReturnValue);
+                Instance.SuppressSyscallStatusWrite = false;
+            }
+
+            if (CaptureSyscallHistory)
+                Instance.Syscalls.RecordSyscall(GuestOsKind.Windows, Abi, Syscall, HandlerName, Ctx.Args, Ctx.ReturnValue, Rip, IsImplemented, true);
+            if ((Instance.Settings.Flags & LogFlags.General) != 0)
+                Instance.TriggerEventMessage($"[SYSCALL MANAGER] Syscall 0x{Syscall:X} handled, returned 0x{Ctx.ReturnValue:X}.", LogFlags.General);
+            return true;
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private static void LogSyscallExecuted(BinaryEmulator Instance, string HandlerName, uint Syscall, NTSTATUS Status)
+            => Instance.TriggerEventMessage($"[+] Syscall {HandlerName} (0x{Syscall:X}) executed, returned {Status}.", LogFlags.General);
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private static void LogSyscallNotImplemented(BinaryEmulator Instance, uint Syscall, NTSTATUS Status)
+            => Instance.TriggerEventMessage($"[!] Syscall 0x{Syscall:X} not implemented. returned {Status}.", LogFlags.General);
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private void EndFailedSyscall(BinaryEmulator Instance, Exception ex)
+        {
+            Utils.LogError($"[-] [TryHandleWinSyscall] ERROR: {ex.Message}\nStackTrace:\n\n{ex.StackTrace}");
+            if ((Instance.Settings.Flags & LogFlags.Issues) != 0)
+                Instance.TriggerEventMessage($"[-] Error while handling a Windows Syscall: {ex.Message}", LogFlags.Issues);
+
+            // Leaving the return register untouched reads as STATUS_SUCCESS to the caller
+            Instance.SuppressSyscallStatusWrite = false;
+            SetLastWinErrorRegister(Instance, NTSTATUS.STATUS_UNSUCCESSFUL);
         }
 
         // NT returns from a system call with sysretq, which traps on TF before the next instruction runs.

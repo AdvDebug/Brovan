@@ -1593,7 +1593,7 @@ namespace Brovan.Core.Emulation
         internal void AddMemoryRegion(MemoryRegion Region)
         {
             using AddressSpace.Window Changing = AddressSpace.Change();
-            int idx = _memory.BinarySearch(Region, _memoryRegionBaseComparer);
+            int idx = RegionSearch.ByBase(_memory.AsSpan(), Region.BaseAddress);
             if (idx < 0) idx = ~idx;
             _memory.Insert(idx, Region);
         }
@@ -1601,17 +1601,18 @@ namespace Brovan.Core.Emulation
         internal bool RemoveMemoryRegion(MemoryRegion Region)
         {
             using AddressSpace.Window Changing = AddressSpace.Change();
-            int Index = _memory.BinarySearch(Region, _memoryRegionBaseComparer);
+            ReadOnlySpan<MemoryRegion> Regions = _memory.AsSpan();
+            int Index = RegionSearch.ByBase(Regions, Region.BaseAddress);
             if (Index < 0)
                 return false;
 
             int First = Index;
-            while (First > 0 && _memory[First - 1].BaseAddress == Region.BaseAddress)
+            while (First > 0 && Regions[First - 1].BaseAddress == Region.BaseAddress)
                 First--;
 
-            for (int i = First; i < _memory.Count && _memory[i].BaseAddress == Region.BaseAddress; i++)
+            for (int i = First; i < Regions.Length && Regions[i].BaseAddress == Region.BaseAddress; i++)
             {
-                if (!_memory[i].Equals(Region))
+                if (!Regions[i].Equals(Region))
                     continue;
 
                 _memory.RemoveAt(i);
@@ -1753,25 +1754,13 @@ namespace Brovan.Core.Emulation
         internal bool TryFindMemoryRegionByBase(ulong BaseAddress, out int Index, out MemoryRegion Region)
         {
             AddressSpace.AssertLocked(nameof(TryFindMemoryRegionByBase));
-            int Left = 0;
-            int Right = _memory.Count - 1;
-
-            while (Left <= Right)
+            ReadOnlySpan<MemoryRegion> Regions = _memory.AsSpan();
+            int Found = RegionSearch.ByBase(Regions, BaseAddress);
+            if (Found >= 0)
             {
-                int Middle = Left + ((Right - Left) >> 1);
-                MemoryRegion Candidate = _memory[Middle];
-
-                if (Candidate.BaseAddress == BaseAddress)
-                {
-                    Index = Middle;
-                    Region = Candidate;
-                    return true;
-                }
-
-                if (Candidate.BaseAddress < BaseAddress)
-                    Left = Middle + 1;
-                else
-                    Right = Middle - 1;
+                Index = Found;
+                Region = Regions[Found];
+                return true;
             }
 
             Index = -1;
@@ -1998,7 +1987,7 @@ namespace Brovan.Core.Emulation
             return Candidate;
         }
 
-        private static ulong GetRangeEnd(ulong Address, ulong Size)
+        internal static ulong GetRangeEnd(ulong Address, ulong Size)
         {
             return Address > ulong.MaxValue - Size ? ulong.MaxValue : Address + Size;
         }
@@ -5120,9 +5109,33 @@ namespace Brovan.Core.Emulation
                 AddressSpace.Lock.Dispose();
                 _emulator = null;
                 _binary = null;
+                Win32kStateCache = null;
                 Disposed = true;
                 GC.SuppressFinalize(this);
             }
+        }
+    }
+
+    internal static class RegionSearch
+    {
+        public static int ByBase(ReadOnlySpan<MemoryRegion> Regions, ulong BaseAddress)
+        {
+            int Low = 0;
+            int High = Regions.Length - 1;
+            while (Low <= High)
+            {
+                int Middle = Low + ((High - Low) >> 1);
+                ulong Base = Regions[Middle].BaseAddress;
+                if (Base == BaseAddress)
+                    return Middle;
+
+                if (Base < BaseAddress)
+                    Low = Middle + 1;
+                else
+                    High = Middle - 1;
+            }
+
+            return ~Low;
         }
     }
 }

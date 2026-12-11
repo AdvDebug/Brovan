@@ -2018,7 +2018,21 @@ namespace Brovan.Core.Emulation.OS.Windows
             }
         }
 
-        public string ObjectId => $"FILE_{OpenId}";
+        private string ObjectIdText;
+
+        public string ObjectId
+        {
+            get
+            {
+                string Id = OpenId;
+                string Text = ObjectIdText;
+                if (Text != null && Id != null && Text.Length == Id.Length + 5 && Text.AsSpan(5).SequenceEqual(Id))
+                    return Text;
+
+                return ObjectIdText = $"FILE_{Id}";
+            }
+        }
+
         public HandleType ObjectType => HandleType.FileHandle;
     }
 

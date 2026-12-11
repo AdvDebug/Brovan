@@ -267,7 +267,7 @@ namespace Brovan.Core.Emulation
         Image = 1 << 3,
     }
 
-    public struct MemoryRegion
+    public struct MemoryRegion : IEquatable<MemoryRegion>
     {
         /// <summary>
         /// The base address of the memory region.
@@ -327,6 +327,34 @@ namespace Brovan.Core.Emulation
         /// Indicates the start and end of the poisoned memory. will only be set if the page size is not aligned.
         /// </summary>
         public ValueTuple<ulong, ulong> PoisonedMemory;
+
+        public readonly bool Equals(MemoryRegion Other)
+        {
+            return BaseAddress == Other.BaseAddress
+                && Size == Other.Size
+                && RequestedSize == Other.RequestedSize
+                && AllocationBase == Other.AllocationBase
+                && AllocationProtect == Other.AllocationProtect
+                && Protect == Other.Protect
+                && IsReserved == Other.IsReserved
+                && IsCommitted == Other.IsCommitted
+                && IsReset == Other.IsReset
+                && IsSecured == Other.IsSecured
+                && IsNoChange == Other.IsNoChange
+                && IsWriteWatch == Other.IsWriteWatch
+                && IsPlaceholder == Other.IsPlaceholder
+                && FromPlaceholder == Other.FromPlaceholder
+                && InitialProtections == Other.InitialProtections
+                && Protections == Other.Protections
+                && SpecialProtections == Other.SpecialProtections
+                && Flags == Other.Flags
+                && PoisonedMemory.Item1 == Other.PoisonedMemory.Item1
+                && PoisonedMemory.Item2 == Other.PoisonedMemory.Item2;
+        }
+
+        public override readonly bool Equals(object? Obj) => Obj is MemoryRegion Other && Equals(Other);
+
+        public override readonly int GetHashCode() => HashCode.Combine(BaseAddress, Size, AllocationBase, Protect, Flags);
     }
 
     public readonly struct FreedRange

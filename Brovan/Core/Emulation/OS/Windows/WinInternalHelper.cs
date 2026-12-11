@@ -171,13 +171,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             HandleTable[handle] = new HandleEntry { Object = obj, Permissions = Permissions, Flags = Flags };
 
-            if (!ObjectIdToHandles.TryGetValue(obj.ObjectId, out List<ulong> Handles))
-            {
-                Handles = new List<ulong>();
-                ObjectIdToHandles[obj.ObjectId] = Handles;
-            }
-
-            Handles.Add(handle);
+            HandleIndex.Add(ObjectIdToHandles, obj.ObjectId, handle);
 
             return winHandle;
         }
@@ -380,14 +374,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         private bool RemoveLocked(ulong Key, IHandleObject Object)
         {
             HandleTable.Remove(Key);
-            if (ObjectIdToHandles.TryGetValue(Object.ObjectId, out List<ulong> Handles))
-            {
-                Handles.Remove(Key);
-                if (Handles.Count == 0)
-                    ObjectIdToHandles.Remove(Object.ObjectId);
-            }
-
-            return !HasHandleToObjectLocked(Object);
+            return HandleIndex.Remove(ObjectIdToHandles, HandleTable, Object, Object.ObjectId, Key);
         }
 
         public List<KeyValuePair<ulong, IHandleObject>> SnapshotHandles()
@@ -1565,6 +1552,63 @@ namespace Brovan.Core.Emulation.OS.Windows
             Instance.WinHelper.WinWindows[HwndMessage] = Window;
             Window.CountPaintCandidateIn(Instance.WinHelper.PaintCandidates);
             return Window;
+        }
+    }
+
+    internal static class HandleIndex
+    {
+        public static void Add(Dictionary<string, List<ulong>> Index, string ObjectId, ulong Handle)
+        {
+            ref List<ulong> Handles = ref CollectionsMarshal.GetValueRefOrAddDefault(Index, ObjectId, out _);
+            Handles ??= new List<ulong>();
+            Handles.Add(Handle);
+        }
+
+        // True when no handle left in Table names Object.
+        public static bool Remove(Dictionary<string, List<ulong>> Index, Dictionary<ulong, HandleEntry> Table, IHandleObject Object, string ObjectId, ulong Key)
+        {
+            if (!Index.TryGetValue(ObjectId, out List<ulong> Handles))
+                return true;
+
+            Handles.Remove(Key);
+            if (Handles.Count == 0)
+            {
+                Index.Remove(ObjectId);
+                return true;
+            }
+
+            for (int i = 0; i < Handles.Count; i++)
+            {
+                if (Table.TryGetValue(Handles[i], out HandleEntry Entry) && ReferenceEquals(Entry.Object, Object))
+                    return false;
+            }
+
+            return true;
+        }
+    }
+
+    internal static class ModuleExports
+    {
+        public static void Fill(BinaryFunction[] Table, Dictionary<ulong, string> Exports, Dictionary<string, ulong> ExportsByName)
+        {
+            ReadOnlySpan<BinaryFunction> Functions = Table.AsSpan(0, Table.Length);
+            int Named = 0;
+            foreach (ref readonly BinaryFunction Export in Functions)
+            {
+                if (!string.IsNullOrEmpty(Export.FunctionName))
+                    Named++;
+            }
+
+            Exports.EnsureCapacity(Exports.Count + Functions.Length);
+            ExportsByName.EnsureCapacity(ExportsByName.Count + Named);
+
+            foreach (ref readonly BinaryFunction Export in Functions)
+            {
+                Exports.TryAdd(Export.Address, Export.FunctionName);
+
+                if (!string.IsNullOrEmpty(Export.FunctionName))
+                    ExportsByName[Export.FunctionName] = Export.Address;
+            }
         }
     }
 }

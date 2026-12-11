@@ -2647,14 +2647,13 @@ namespace Brovan.Core.Emulation
 
         private bool IsClosed => Disposed || Disposing || _uc == IntPtr.Zero;
 
-        private bool DisposedCheck()
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private bool DisposedCheck() => IsClosed && Closed();
+
+        private static bool Closed()
         {
-            if (IsClosed)
-            {
-                if (ThrowDisposed) throw new ObjectDisposedException(nameof(Unicorn));
-                return true;
-            }
-            return false;
+            if (ThrowDisposed) throw new ObjectDisposedException(nameof(Unicorn));
+            return true;
         }
 
         public bool IsRangeMapped(ulong address, ulong size)

@@ -200,11 +200,14 @@ namespace Brovan.Core.Emulation.OS
         internal delegate bool ParseStructAddrDelegate<T>(BinaryEmulator Emulator, ulong Address, out T Value);
         internal delegate bool ParseStructBytesDelegate<T>(BinaryEmulator Emulator, byte[] Raw, out T Value);
 
-        private static readonly Dictionary<Type, Delegate> DirectWrite = new();
-        private static readonly Dictionary<Type, Delegate> DirectParseAddr = new();
-        private static readonly Dictionary<Type, Delegate> DirectParseBytes = new();
-        private static readonly Dictionary<Type, Delegate> DirectSizeBool = new();
-        private static readonly Dictionary<Type, Delegate> DirectSizeEmulator = new();
+        private static class Direct<T> where T : struct
+        {
+            public static Func<BinaryEmulator, ulong, T, WriteStructResult> Write;
+            public static ParseStructAddrDelegate<T> ParseAddr;
+            public static ParseStructBytesDelegate<T> ParseBytes;
+            public static Func<bool, int> SizeBool;
+            public static Func<BinaryEmulator, int> SizeEmulator;
+        }
 
         internal static void RegisterDirect<T>(
             Func<BinaryEmulator, ulong, T, WriteStructResult> Write,
@@ -213,17 +216,17 @@ namespace Brovan.Core.Emulation.OS
             Func<bool, int> SizeBool,
             Func<BinaryEmulator, int> SizeEmulator) where T : struct
         {
-            DirectWrite[typeof(T)] = Write;
-            DirectParseAddr[typeof(T)] = ParseAddr;
-            DirectParseBytes[typeof(T)] = ParseBytes;
-            DirectSizeBool[typeof(T)] = SizeBool;
-            DirectSizeEmulator[typeof(T)] = SizeEmulator;
+            Direct<T>.Write = Write;
+            Direct<T>.ParseAddr = ParseAddr;
+            Direct<T>.ParseBytes = ParseBytes;
+            Direct<T>.SizeBool = SizeBool;
+            Direct<T>.SizeEmulator = SizeEmulator;
         }
 
         public static uint GetStructSize<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicFields | DynamicallyAccessedMemberTypes.NonPublicFields)] T>(BinaryEmulator Emulator) where T : struct
         {
-            if (DirectSizeEmulator.TryGetValue(typeof(T), out Delegate Fast))
-                return (uint)((Func<BinaryEmulator, int>)Fast)(Emulator);
+            if (Direct<T>.SizeEmulator is Func<BinaryEmulator, int> Fast)
+                return (uint)Fast(Emulator);
 
             bool Is64 = Emulator._binary.Architecture == BinaryArchitecture.x64;
             return (uint)GetStructSize(typeof(T), Is64);
@@ -231,8 +234,8 @@ namespace Brovan.Core.Emulation.OS
 
         public static int GetStructSize<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicFields | DynamicallyAccessedMemberTypes.NonPublicFields)] T>(bool Is64) where T : struct
         {
-            if (DirectSizeBool.TryGetValue(typeof(T), out Delegate Fast))
-                return ((Func<bool, int>)Fast)(Is64);
+            if (Direct<T>.SizeBool is Func<bool, int> Fast)
+                return Fast(Is64);
 
             return GetStructSize(typeof(T), Is64);
         }
@@ -251,8 +254,8 @@ namespace Brovan.Core.Emulation.OS
 
         public static WriteStructResult WriteStruct<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicFields | DynamicallyAccessedMemberTypes.NonPublicFields)] T>(BinaryEmulator Emulator, ulong Address, T Value) where T : struct
         {
-            if (DirectWrite.TryGetValue(typeof(T), out Delegate Fast))
-                return ((Func<BinaryEmulator, ulong, T, WriteStructResult>)Fast)(Emulator, Address, Value);
+            if (Direct<T>.Write is Func<BinaryEmulator, ulong, T, WriteStructResult> Fast)
+                return Fast(Emulator, Address, Value);
 
             if (Address == 0)
                 return WriteStructResult.Fail(WriteStructError.NullDestination, $"Destination address is NULL for {typeof(T).Name}");
@@ -305,8 +308,8 @@ namespace Brovan.Core.Emulation.OS
 
         public static bool ParseStruct<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicFields | DynamicallyAccessedMemberTypes.NonPublicFields)] T>(BinaryEmulator Emulator, ulong Address, out T Value) where T : struct
         {
-            if (DirectParseAddr.TryGetValue(typeof(T), out Delegate Fast))
-                return ((ParseStructAddrDelegate<T>)Fast)(Emulator, Address, out Value);
+            if (Direct<T>.ParseAddr is ParseStructAddrDelegate<T> Fast)
+                return Fast(Emulator, Address, out Value);
 
             Value = default;
             if (Address == 0) return false;
@@ -350,8 +353,8 @@ namespace Brovan.Core.Emulation.OS
         /// </remarks>
         public static bool ParseStruct<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicFields | DynamicallyAccessedMemberTypes.NonPublicFields)] T>(BinaryEmulator Emulator, byte[] Data, out T Value) where T : struct
         {
-            if (DirectParseBytes.TryGetValue(typeof(T), out Delegate Fast))
-                return ((ParseStructBytesDelegate<T>)Fast)(Emulator, Data, out Value);
+            if (Direct<T>.ParseBytes is ParseStructBytesDelegate<T> Fast)
+                return Fast(Emulator, Data, out Value);
 
             Value = default;
 

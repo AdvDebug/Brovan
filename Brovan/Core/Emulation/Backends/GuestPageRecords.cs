@@ -157,7 +157,8 @@ namespace Brovan.Core.Emulation
                 || (_mirror != null && _mirror.Covers(address, (ulong)accessSize)))
                 return false;
 
-            if (!_pages.ContinuesHostRun(pageBase, page, address + (ulong)accessSize))
+            ulong end = address + (ulong)accessSize;
+            if (end > pageBase + PageSize && !_pages.ContinuesHostRun(pageBase, page, end))
                 return false;
 
             ptr = (byte*)page.HostPage;
