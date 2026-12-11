@@ -8,6 +8,8 @@ using System.Text;
 using Brovan.Core.Emulation.OS.SharedHelpers;
 using Brovan.Core.Helpers;
 using Brovan.Core.Settings;
+using System.Runtime.Intrinsics;
+using System.Runtime.Intrinsics.X86;
 using static Brovan.Core.Helpers.BinaryHelpers;
 
 namespace Brovan.Core.Emulation.OS.Windows.Win32k
@@ -574,7 +576,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         private static Win32kState FindState(BinaryEmulator Instance)
         {
             Win32kState State = States.GetValue(Instance, static _ => new Win32kState());
-            Instance.Win32kStateCache = State;
+            Volatile.Write(ref Instance.Win32kStateCache, State);
             return State;
         }
 
@@ -2437,23 +2439,6 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             return true;
         }
 
-        private static uint ExpandMaskedChannel(uint Value, uint Mask)
-        {
-            if (Mask == 0)
-                return 0;
-
-            int Bits = BitOperations.PopCount(Mask);
-            uint Channel = (Value & Mask) >> BitOperations.TrailingZeroCount(Mask);
-            if (Bits >= 8)
-                return Channel >> (Bits - 8);
-
-            uint Result = 0;
-            for (int Shift = 8 - Bits; Shift > -Bits; Shift -= Bits)
-                Result |= Shift >= 0 ? Channel << Shift : Channel >> -Shift;
-
-            return Result & 0xFF;
-        }
-
         // Reads a block that lies inside bits of BufferRows rows, with Y in rows from the top of those rows.
         private static bool TryReadDibBlock(BinaryEmulator Instance, ulong BitsAddress, in DibHeader Header, uint Usage, long BufferRows,
             int X, int Y, int Width, int Height, Span<uint> Destination)
@@ -2492,40 +2477,51 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             if (!Instance.IsRegionMapped(BitsAddress, (ulong)Stride * (ulong)BufferRows))
                 return false;
 
-            byte[] Rented = ArrayPool<byte>.Shared.Rent(Stride);
+            if (Width == 0 || Height == 0)
+                return true;
+
+            int FirstByte = Indexed ? (X * Bpp) >> 3 : X * BytesPerPixel;
+            int ByteCount = Indexed ? (((X + Width) * Bpp + 7) >> 3) - FirstByte : Width * BytesPerPixel;
+
+            // A 32 bpp row with the usual masks is already the pixels.
+            if (Bpp == 32 && !Masked && BitConverter.IsLittleEndian)
+            {
+                for (int Row = 0; Row < Height; Row++)
+                {
+                    long StoredRow = Header.TopDown ? Y + Row : BufferRows - 1 - (Y + Row);
+                    Span<byte> Target = MemoryMarshal.AsBytes(Destination.Slice(Row * Width, Width));
+                    if (!Instance.ReadMemory(BitsAddress + (ulong)(StoredRow * Stride) + (ulong)FirstByte, Target, (uint)ByteCount))
+                        return false;
+                }
+
+                return true;
+            }
+
+            if (Indexed)
+                Colors.Slice(ColorCount).Clear();
+
+            byte[] Rented = ArrayPool<byte>.Shared.Rent(ByteCount);
             try
             {
-                Span<byte> Line = Rented.AsSpan(0, Stride);
+                Span<byte> Line = Rented.AsSpan(0, ByteCount);
 
                 for (int Row = 0; Row < Height; Row++)
                 {
                     Span<uint> Target = Destination.Slice(Row * Width, Width);
                     long StoredRow = Header.TopDown ? Y + Row : BufferRows - 1 - (Y + Row);
-                    if (!Instance.ReadMemory(BitsAddress + (ulong)(StoredRow * Stride), Line, (uint)Stride))
+                    if (!Instance.ReadMemory(BitsAddress + (ulong)(StoredRow * Stride) + (ulong)FirstByte, Line, (uint)ByteCount))
                         return false;
 
-                    for (int Column = 0; Column < Width; Column++)
+                    if (Indexed)
+                        DibRows.WidenIndexed(Line, (X * Bpp) & 7, Bpp, Target, Colors);
+                    else if (Masked)
+                        DibRows.WidenMasked(Line, BytesPerPixel, Target, RedMask, GreenMask, BlueMask);
+                    else if (BytesPerPixel == 3)
+                        DibRows.Widen24(Line, Target);
+                    else
                     {
-                        int SourceColumn = X + Column;
-                        if (Indexed)
-                        {
-                            int Bit = SourceColumn * Bpp;
-                            int Index = (Line[Bit >> 3] >> (8 - Bpp - (Bit & 7))) & ((1 << Bpp) - 1);
-                            Target[Column] = Index < ColorCount ? Colors[Index] : 0;
-                            continue;
-                        }
-
-                        int Offset = SourceColumn * BytesPerPixel;
-                        uint Raw = BytesPerPixel switch
-                        {
-                            4 => BinaryPrimitives.ReadUInt32LittleEndian(Line.Slice(Offset, 4)),
-                            3 => (uint)(Line[Offset] | (Line[Offset + 1] << 8) | (Line[Offset + 2] << 16)),
-                            _ => BinaryPrimitives.ReadUInt16LittleEndian(Line.Slice(Offset, 2)),
-                        };
-
-                        Target[Column] = Masked
-                            ? (ExpandMaskedChannel(Raw, RedMask) << 16) | (ExpandMaskedChannel(Raw, GreenMask) << 8) | ExpandMaskedChannel(Raw, BlueMask)
-                            : Raw;
+                        for (int Column = 0; Column < Width; Column++)
+                            Target[Column] = BinaryPrimitives.ReadUInt32LittleEndian(Line.Slice(Column * 4, 4));
                     }
                 }
 
@@ -2576,7 +2572,12 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             long DestTop = DestY + (Top - SourceTop) * DestHeight / SourceHeight;
             long DestBottom = DestY + (Bottom - SourceTop) * DestHeight / SourceHeight;
 
-            uint[] Pixels = ArrayPool<uint>.Shared.Rent(BlockWidth * BlockHeight);
+            bool ForWindow = false;
+            bool Pooled = true;
+            uint[] Pixels = Target.BitsAddress != 0
+                ? ArrayPool<uint>.Shared.Rent(BlockWidth * BlockHeight)
+                : RentWindowBlock(Instance, Hdc, BlockWidth * BlockHeight, out ForWindow, out Pooled);
+            bool Handed = false;
             try
             {
                 Span<uint> Block = Pixels.AsSpan(0, BlockWidth * BlockHeight);
@@ -2591,13 +2592,19 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 int Y = (int)DestTop;
                 int Width = (int)(DestRight - DestLeft);
                 int Height = (int)(DestBottom - DestTop);
-                return Target.BitsAddress != 0
-                    ? TryBlitBlockIntoBitmap(Instance, Target, X, Y, Width, Height, Block, BlockWidth, BlockHeight, Rop, 0)
-                    : BlitBlockToDc(Instance, Hdc, X, Y, Width, Height, Block, BlockWidth, BlockHeight, Rop);
+                if (Target.BitsAddress != 0)
+                    return TryBlitBlockIntoBitmap(Instance, Target, X, Y, Width, Height, Block, BlockWidth, BlockHeight, Rop, 0);
+
+                if (!ForWindow)
+                    return BlitBlockToDc(Instance, Hdc, X, Y, Width, Height, Block, BlockWidth, BlockHeight, Rop);
+
+                Handed = true;
+                return BlitOwnedBlockToDc(Instance, Hdc, X, Y, Width, Height, Pixels, Pooled, BlockWidth, BlockHeight, Rop);
             }
             finally
             {
-                ArrayPool<uint>.Shared.Return(Pixels);
+                if (!Handed && Pooled)
+                    ArrayPool<uint>.Shared.Return(Pixels);
             }
         }
 
@@ -3523,13 +3530,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             if ((Function >> 24 & AlphaFormatSourceAlpha) == 0)
                 return true;
 
-            foreach (uint Pixel in Source)
-            {
-                if (Pixel >> 24 != 255)
-                    return false;
-            }
-
-            return true;
+            return !Source.ContainsAnyInRange(0u, 0xFF000000u - 1);
         }
 
         private static ulong BitmapRowAddress(in Win32kBitmap Bitmap, int Row)
@@ -3543,20 +3544,26 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         {
             int FirstByte = X >> 3;
             int Bytes = ((X + Width - 1) >> 3) - FirstByte + 1;
-            Span<byte> Line = MemoryMarshal.AsBytes(Destination.Slice(0, Width));
-            if (!Instance.ReadMemory(BitmapRowAddress(Bitmap, Row) + (ulong)FirstByte, Line, (uint)Bytes))
-                return false;
-
-            // Widen in place from the end. A pixel's byte always lies before the slot it widens into.
-            for (int Column = Width - 1; Column >= 0; Column--)
+            byte[] Rented = Bytes > MonoRowStackBytes ? ArrayPool<byte>.Shared.Rent(Bytes) : null;
+            Span<byte> Line = Rented != null ? Rented.AsSpan(0, Bytes) : stackalloc byte[MonoRowStackBytes].Slice(0, Bytes);
+            try
             {
-                int Bit = X + Column;
-                bool White = (Line[(Bit >> 3) - FirstByte] & (0x80 >> (Bit & 7))) != 0;
-                Destination[Column] = White ? MonoWhite : 0;
-            }
+                if (!Instance.ReadMemory(BitmapRowAddress(Bitmap, Row) + (ulong)FirstByte, Line, (uint)Bytes))
+                    return false;
 
-            return true;
+                DibRows.WidenIndexed(Line, X & 7, 1, Destination.Slice(0, Width), MonoColors);
+                return true;
+            }
+            finally
+            {
+                if (Rented != null)
+                    ArrayPool<byte>.Shared.Return(Rented);
+            }
         }
+
+        private const int MonoRowStackBytes = 512;
+
+        private static ReadOnlySpan<uint> MonoColors => [0, MonoWhite];
 
         private static bool TryWriteMonoRow(BinaryEmulator Instance, in Win32kBitmap Bitmap, int Row, int X, int Width, ReadOnlySpan<uint> Source, Span<byte> Packed)
         {
@@ -3567,16 +3574,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             if (!Instance.ReadMemory(Address, Line, (uint)Bytes))
                 return false;
 
-            for (int Column = 0; Column < Width; Column++)
-            {
-                int Bit = X + Column;
-                byte Mask = (byte)(0x80 >> (Bit & 7));
-                if (ToMono(Source[Column]) != 0)
-                    Line[(Bit >> 3) - FirstByte] |= Mask;
-                else
-                    Line[(Bit >> 3) - FirstByte] &= (byte)~Mask;
-            }
-
+            ShapeRows.PackMono(Source.Slice(0, Width), X & 7, Line);
             return Instance.WriteMemory(Address, Line);
         }
 
@@ -3584,9 +3582,10 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         private static uint ToMono(uint Pixel)
         {
             uint Sum = (Pixel & 0xFF) + ((Pixel >> 8) & 0xFF) + ((Pixel >> 16) & 0xFF);
-            return Sum > 382 ? MonoWhite : 0;
+            return Sum > MonoThreshold ? MonoWhite : 0;
         }
 
+        internal const int MonoThreshold = 382;
         private const uint MonoWhite = 0x00FFFFFF;
 
         private static bool IsMonoBitmap(in Win32kBitmap Bitmap) => Bitmap.BitsPerPixel == 1;
@@ -3605,15 +3604,13 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 Instance.WinHelper.ReadDcTextColors(DestDc, out uint TextColor, out uint BackColor, out _);
                 uint Black = HostColor.FromColorRef(TextColor);
                 uint White = HostColor.FromColorRef(BackColor);
-                for (int i = 0; i < Block.Length; i++)
-                    Block[i] = Block[i] == 0 ? Black : White;
+                BlitRows.SelectZero(Block, Black, White);
                 return;
             }
 
             Instance.WinHelper.ReadDcTextColors(SourceDc, out _, out uint SourceBack, out _);
             uint Key = HostColor.FromColorRef(SourceBack);
-            for (int i = 0; i < Block.Length; i++)
-                Block[i] = (Block[i] & 0x00FFFFFF) == Key ? MonoWhite : 0;
+            BlitRows.SelectKey(Block, Key, MonoWhite);
         }
 
         private static bool TryReadBitmapRow(BinaryEmulator Instance, in Win32kBitmap Bitmap, int Row, int X, int Width, Span<uint> Destination)
@@ -3626,19 +3623,15 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             ulong Address = BitmapRowAddress(Bitmap, Row) + (ulong)(X * BytesPerPixel);
 
             Span<byte> Line = MemoryMarshal.AsBytes(Destination.Slice(0, Width));
-            if (!Instance.ReadMemory(Address, Line, (uint)Bytes))
+            if (BytesPerPixel == 4)
+                return Instance.ReadMemory(Address, Line, (uint)Bytes);
+
+            // The packed bytes go at the end of Destination and widen forward from its start.
+            Span<byte> Packed = Line.Slice(Width, Bytes);
+            if (!Instance.ReadMemory(Address, Packed, (uint)Bytes))
                 return false;
 
-            if (BytesPerPixel == 4)
-                return true;
-
-            // Widen in place from the end. The packed bytes overlap the front of Destination.
-            for (int Column = Width - 1; Column >= 0; Column--)
-            {
-                int Offset = Column * 3;
-                Destination[Column] = (uint)(Line[Offset] | (Line[Offset + 1] << 8) | (Line[Offset + 2] << 16));
-            }
-
+            DibRows.Widen24(Packed, Destination.Slice(0, Width));
             return true;
         }
 
@@ -3655,15 +3648,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 return Instance.WriteMemory(Address, MemoryMarshal.AsBytes(Source.Slice(0, Width)));
 
             Span<byte> Line = Packed.Slice(0, Bytes);
-            for (int Column = 0; Column < Width; Column++)
-            {
-                uint Pixel = Source[Column];
-                int Offset = Column * 3;
-                Line[Offset] = (byte)Pixel;
-                Line[Offset + 1] = (byte)(Pixel >> 8);
-                Line[Offset + 2] = (byte)(Pixel >> 16);
-            }
-
+            DibRows.Narrow24(Source.Slice(0, Width), Line);
             return Instance.WriteMemory(Address, Line);
         }
 
@@ -3757,6 +3742,8 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 PatternPixel = ToMono(PatternPixel);
 
             uint[] Rented = ArrayPool<uint>.Shared.Rent(Span);
+            uint[] RentedSource = null;
+            int[] RentedMap = null;
             byte[] Packed = Bitmap.BitsPerPixel == 24 ? ArrayPool<byte>.Shared.Rent(Span * 3)
                 : IsMonoBitmap(Bitmap) ? ArrayPool<byte>.Shared.Rent((Span >> 3) + 2) : null;
             try
@@ -3766,6 +3753,20 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 if (Solid && !ReadDestination)
                 {
                     Line.Fill(Copy ? Source[0] : ApplyRop(Index, PatternPixel, Source[0], 0));
+
+                    if (Bitmap.BitsPerPixel == 24)
+                    {
+                        System.Span<byte> Bytes = Packed.AsSpan(0, Span * 3);
+                        DibRows.Narrow24(Line, Bytes);
+                        for (int Row = Top; Row < Bottom; Row++)
+                        {
+                            if (!Instance.WriteMemory(BitmapRowAddress(Bitmap, Row) + (ulong)(Left * 3), Bytes))
+                                return false;
+                        }
+
+                        return true;
+                    }
+
                     for (int Row = Top; Row < Bottom; Row++)
                     {
                         if (!TryWriteBitmapRow(Instance, Bitmap, Row, Left, Span, Line, Packed))
@@ -3775,22 +3776,65 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                     return true;
                 }
 
+                System.Span<uint> Gathered = default;
+                System.Span<int> Map = default;
+                if (Solid || !Unscaled)
+                {
+                    RentedSource = ArrayPool<uint>.Shared.Rent(Span);
+                    Gathered = RentedSource.AsSpan(0, Span);
+                    if (Solid)
+                    {
+                        Gathered.Fill(Source[0]);
+                    }
+                    else
+                    {
+                        RentedMap = ArrayPool<int>.Shared.Rent(Span);
+                        Map = RentedMap.AsSpan(0, Span);
+                        BlitRows.FillColumnMap(Map, Left - X, Width, SourceWidth);
+                    }
+                }
+
+                int GatheredRow = -1;
                 for (int Row = Top; Row < Bottom; Row++)
                 {
-                    int SourceRow = Solid ? 0 : (int)((long)(Row - Y) * SourceHeight / Height);
-                    ReadOnlySpan<uint> SourceLine = Source.Slice(SourceRow * SourceWidth, SourceWidth);
+                    ReadOnlySpan<uint> Pixels = Gathered;
+                    if (!Solid)
+                    {
+                        int SourceRow = (int)((long)(Row - Y) * SourceHeight / Height);
+                        ReadOnlySpan<uint> SourceLine = Source.Slice(SourceRow * SourceWidth, SourceWidth);
+                        if (Unscaled)
+                        {
+                            Pixels = SourceLine.Slice(Left - X, Span);
+                        }
+                        else if (SourceRow != GatheredRow)
+                        {
+                            BlitRows.Gather(SourceLine, Map, Gathered);
+                            GatheredRow = SourceRow;
+                        }
+                    }
+
+                    if (Copy)
+                    {
+                        if (!TryWriteBitmapRow(Instance, Bitmap, Row, Left, Span, Pixels, Packed))
+                            return false;
+
+                        continue;
+                    }
 
                     if (ReadDestination && !TryReadBitmapRow(Instance, Bitmap, Row, Left, Span, Line))
                         return false;
 
-                    for (int Column = 0; Column < Span; Column++)
+                    if (Blending)
                     {
-                        int SourceColumn = Solid ? 0 : Unscaled ? Left + Column - X : (int)((long)(Left + Column - X) * SourceWidth / Width);
-                        uint Pixel = SourceLine[SourceColumn];
-                        if (Blending)
-                            Line[Column] = HostColor.Blend(Function, Pixel, Line[Column]);
-                        else
-                            Line[Column] = Copy ? Pixel : ApplyRop(Index, PatternPixel, Pixel, ReadDestination ? Line[Column] : 0);
+                        HostColor.BlendRow(Function, Pixels, Line, Line);
+                    }
+                    else if (ReadDestination)
+                    {
+                        BlitRows.ApplyRop(Index, PatternPixel, Pixels, Line);
+                    }
+                    else
+                    {
+                        BlitRows.ApplyRopOverBlack(Index, PatternPixel, Pixels, Line);
                     }
 
                     if (!TryWriteBitmapRow(Instance, Bitmap, Row, Left, Span, Line, Packed))
@@ -3802,6 +3846,10 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             finally
             {
                 ArrayPool<uint>.Shared.Return(Rented);
+                if (RentedSource != null)
+                    ArrayPool<uint>.Shared.Return(RentedSource);
+                if (RentedMap != null)
+                    ArrayPool<int>.Shared.Return(RentedMap);
                 if (Packed != null)
                     ArrayPool<byte>.Shared.Return(Packed);
             }
@@ -3810,6 +3858,43 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         internal static bool BlitBlockToDc(BinaryEmulator Instance, ulong Hdc, int X, int Y, int Width, int Height,
             ReadOnlySpan<uint> Source, int SourceWidth, int SourceHeight, uint Rop, uint? Blend = null)
         {
+            return BlitBlockToDc(Instance, Hdc, X, Y, Width, Height, Source, null, false, SourceWidth, SourceHeight, Rop, Blend, out _);
+        }
+
+        // Takes ownership of Owned, which comes from RentGuiPixels.
+        internal static bool BlitOwnedBlockToDc(BinaryEmulator Instance, ulong Hdc, int X, int Y, int Width, int Height,
+            uint[] Owned, bool Pooled, int SourceWidth, int SourceHeight, uint Rop, uint? Blend = null)
+        {
+            bool Taken = false;
+            try
+            {
+                return BlitBlockToDc(Instance, Hdc, X, Y, Width, Height, Owned, Owned, Pooled, SourceWidth, SourceHeight, Rop, Blend, out Taken);
+            }
+            finally
+            {
+                if (!Taken && Pooled)
+                    ArrayPool<uint>.Shared.Return(Owned);
+            }
+        }
+
+        // TryGetDcBitmap is not asked, because it makes the display surface of a screen DC.
+        internal static bool DrawsToWindow(BinaryEmulator Instance, ulong Hdc)
+        {
+            return GetHwndFromDc(Instance, Hdc) != 0;
+        }
+
+        internal static uint[] RentWindowBlock(BinaryEmulator Instance, ulong Hdc, int Count, out bool ForWindow, out bool Pooled)
+        {
+            ForWindow = DrawsToWindow(Instance, Hdc);
+            Pooled = true;
+            return ForWindow ? RentGuiPixels(Count, out Pooled) : ArrayPool<uint>.Shared.Rent(Count);
+        }
+
+        // With Owned set, Source is its pixels. Taken says the window's queue has them.
+        private static bool BlitBlockToDc(BinaryEmulator Instance, ulong Hdc, int X, int Y, int Width, int Height,
+            ReadOnlySpan<uint> Source, uint[] Owned, bool Pooled, int SourceWidth, int SourceHeight, uint Rop, uint? Blend, out bool Taken)
+        {
+            Taken = false;
             if (Width <= 0 || Height <= 0 || SourceWidth <= 0 || SourceHeight <= 0)
                 return false;
 
@@ -3837,15 +3922,13 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             // The host composites a blend onto what the window shows.
             uint? WindowBlend = Blend is uint Function && !IsOpaqueBlend(Function, Source.Slice(0, Count)) ? Function : null;
 
-            uint[] Owned = CopyPixelsForGuiThread(Source, Count, out bool Pooled);
+            Owned ??= CopyPixelsForGuiThread(Source, Count, out Pooled);
 
             // A window has no readable surface, so only a rop that ignores the destination can be resolved.
             if (WindowBlend == null && Rop != SrcCopyRop && !RopUsesDestination(Rop))
             {
-                uint Index = (Rop >> 16) & 0xFF;
-                for (int i = 0; i < Count; i++)
-                    Owned[i] = ApplyRop(Index, PatternPixel, Owned[i], 0);
-
+                System.Span<uint> Pixels = Owned.AsSpan(0, Count);
+                BlitRows.ApplyRopOverBlack((Rop >> 16) & 0xFF, PatternPixel, Pixels, Pixels);
                 Rop = SrcCopyRop;
             }
             else if (WindowBlend == null && Rop != SrcCopyRop && TryResolveMaskRop(Rop, PatternPixel, Owned.AsSpan(0, Count)))
@@ -3854,6 +3937,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 WindowBlend = PremultipliedSourceOver;
             }
 
+            Taken = true;
             Instance.WinHelper.EnqueueGdiBlit(Hwnd, Hdc, X, Y, X + Width, Y + Height, Owned, Pooled, SourceWidth, SourceHeight, Rop, WindowBlend);
             return true;
         }
@@ -3862,26 +3946,8 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
         // A rop that leaves each pixel either independent of the destination or equal to it is a mask.
         // The pixels become opaque or fully transparent, so the window blend gives the exact result.
-        private static bool TryResolveMaskRop(uint Rop, uint PatternPixel, Span<uint> Pixels)
-        {
-            uint Index = (Rop >> 16) & 0xFF;
-            foreach (uint Pixel in Pixels)
-            {
-                uint OverBlack = ApplyRop(Index, PatternPixel, Pixel, 0) & MonoWhite;
-                uint OverWhite = ApplyRop(Index, PatternPixel, Pixel, MonoWhite) & MonoWhite;
-                if (OverBlack != OverWhite && (OverBlack != 0 || OverWhite != MonoWhite))
-                    return false;
-            }
-
-            for (int i = 0; i < Pixels.Length; i++)
-            {
-                uint OverBlack = ApplyRop(Index, PatternPixel, Pixels[i], 0) & MonoWhite;
-                uint OverWhite = ApplyRop(Index, PatternPixel, Pixels[i], MonoWhite) & MonoWhite;
-                Pixels[i] = OverBlack == OverWhite ? OverBlack | 0xFF000000 : 0;
-            }
-
-            return true;
-        }
+        private static bool TryResolveMaskRop(uint Rop, uint PatternPixel, Span<uint> Pixels) =>
+            BlitRows.TryResolveMask((Rop >> 16) & 0xFF, PatternPixel, Pixels);
 
         // The GUI thread drains the queue later, so it gets pixels of its own.
         private static uint[] CopyPixelsForGuiThread(ReadOnlySpan<uint> Source, int Count, out bool Pooled)
@@ -9577,6 +9643,832 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             Instance.WinHelper.EnqueueGdiLine(Hwnd, Hdc, X + 3, Y + 6, X + 5, Y + 9, Mark, 2);
             Instance.WinHelper.EnqueueGdiLine(Hwnd, Hdc, X + 5, Y + 9, X + 10, Y + 3, Mark, 2);
             return true;
+        }
+    }
+
+    internal static class BlitRows
+    {
+        internal static void ApplyRop(uint Index, uint Pattern, ReadOnlySpan<uint> Source, Span<uint> Row)
+        {
+            int Count = Row.Length;
+            if (Source.Length < Count)
+                throw new ArgumentException("The source row is shorter than the destination row.", nameof(Source));
+
+            uint Neither = RopTerm(Index, Pattern, 0);
+            uint DestinationOnly = RopTerm(Index, Pattern, 1);
+            uint SourceOnly = RopTerm(Index, Pattern, 2);
+            uint Both = RopTerm(Index, Pattern, 3);
+
+            int Column = 0;
+
+            if (Vector128.IsHardwareAccelerated)
+            {
+                Vector128<uint> NeitherWide = Vector128.Create(Neither);
+                Vector128<uint> DestinationWide = Vector128.Create(DestinationOnly);
+                Vector128<uint> SourceWide = Vector128.Create(SourceOnly);
+                Vector128<uint> BothWide = Vector128.Create(Both);
+
+                for (; Column <= Count - Vector128<uint>.Count; Column += Vector128<uint>.Count)
+                {
+                    Vector128<uint> SourcePixels = Vector128.Create(Source.Slice(Column));
+                    Vector128<uint> DestinationPixels = Vector128.Create(Row.Slice(Column));
+                    Vector128<uint> WithoutSource = Vector128.ConditionalSelect(DestinationPixels, DestinationWide, NeitherWide);
+                    Vector128<uint> WithSource = Vector128.ConditionalSelect(DestinationPixels, BothWide, SourceWide);
+                    Vector128.ConditionalSelect(SourcePixels, WithSource, WithoutSource).CopyTo(Row.Slice(Column));
+                }
+            }
+
+            for (; Column < Count; Column++)
+            {
+                uint SourcePixel = Source[Column];
+                uint DestinationPixel = Row[Column];
+                uint WithoutSource = (DestinationPixel & DestinationOnly) | (~DestinationPixel & Neither);
+                uint WithSource = (DestinationPixel & Both) | (~DestinationPixel & SourceOnly);
+                Row[Column] = (SourcePixel & WithSource) | (~SourcePixel & WithoutSource);
+            }
+        }
+
+        internal static void ApplyRopOverBlack(uint Index, uint Pattern, ReadOnlySpan<uint> Source, Span<uint> Row)
+        {
+            int Count = Row.Length;
+            if (Source.Length < Count)
+                throw new ArgumentException("The source row is shorter than the destination row.", nameof(Source));
+
+            uint Neither = RopTerm(Index, Pattern, 0);
+            uint SourceOnly = RopTerm(Index, Pattern, 2);
+
+            int Column = 0;
+
+            if (Vector128.IsHardwareAccelerated)
+            {
+                Vector128<uint> NeitherWide = Vector128.Create(Neither);
+                Vector128<uint> SourceWide = Vector128.Create(SourceOnly);
+                for (; Column <= Count - Vector128<uint>.Count; Column += Vector128<uint>.Count)
+                {
+                    Vector128<uint> SourcePixels = Vector128.Create(Source.Slice(Column));
+                    Vector128.ConditionalSelect(SourcePixels, SourceWide, NeitherWide).CopyTo(Row.Slice(Column));
+                }
+            }
+
+            for (; Column < Count; Column++)
+            {
+                uint SourcePixel = Source[Column];
+                Row[Column] = (SourcePixel & SourceOnly) | (~SourcePixel & Neither);
+            }
+        }
+
+        // Two passes: Pixels must stay unchanged when the result is false.
+        internal static bool TryResolveMask(uint Index, uint Pattern, Span<uint> Pixels)
+        {
+            const uint Colour = 0x00FFFFFF;
+            uint Neither = RopTerm(Index, Pattern, 0);
+            uint DestinationOnly = RopTerm(Index, Pattern, 1);
+            uint SourceOnly = RopTerm(Index, Pattern, 2);
+            uint Both = RopTerm(Index, Pattern, 3);
+
+            int Count = Pixels.Length;
+            int Column = 0;
+
+            if (Vector128.IsHardwareAccelerated)
+            {
+                Vector128<uint> NeitherWide = Vector128.Create(Neither);
+                Vector128<uint> DestinationWide = Vector128.Create(DestinationOnly);
+                Vector128<uint> SourceWide = Vector128.Create(SourceOnly);
+                Vector128<uint> BothWide = Vector128.Create(Both);
+                Vector128<uint> ColourWide = Vector128.Create(Colour);
+
+                for (; Column <= Count - Vector128<uint>.Count; Column += Vector128<uint>.Count)
+                {
+                    Vector128<uint> Pixel = Vector128.Create(Pixels.Slice(Column));
+                    Vector128<uint> OverBlack = Vector128.ConditionalSelect(Pixel, SourceWide, NeitherWide) & ColourWide;
+                    Vector128<uint> OverWhite = Vector128.ConditionalSelect(Pixel, BothWide, DestinationWide) & ColourWide;
+                    Vector128<uint> Keeps = Vector128.Equals(OverBlack, Vector128<uint>.Zero) & Vector128.Equals(OverWhite, ColourWide);
+                    if ((Vector128.Equals(OverBlack, OverWhite) | Keeps) != Vector128<uint>.AllBitsSet)
+                        return false;
+                }
+            }
+
+            for (; Column < Count; Column++)
+            {
+                uint Pixel = Pixels[Column];
+                uint OverBlack = ((Pixel & SourceOnly) | (~Pixel & Neither)) & Colour;
+                uint OverWhite = ((Pixel & Both) | (~Pixel & DestinationOnly)) & Colour;
+                if (OverBlack != OverWhite && (OverBlack != 0 || OverWhite != Colour))
+                    return false;
+            }
+
+            Column = 0;
+            if (Vector128.IsHardwareAccelerated)
+            {
+                Vector128<uint> NeitherWide = Vector128.Create(Neither);
+                Vector128<uint> DestinationWide = Vector128.Create(DestinationOnly);
+                Vector128<uint> SourceWide = Vector128.Create(SourceOnly);
+                Vector128<uint> BothWide = Vector128.Create(Both);
+                Vector128<uint> ColourWide = Vector128.Create(Colour);
+                Vector128<uint> Opaque = Vector128.Create(0xFF000000u);
+
+                for (; Column <= Count - Vector128<uint>.Count; Column += Vector128<uint>.Count)
+                {
+                    Vector128<uint> Pixel = Vector128.Create(Pixels.Slice(Column));
+                    Vector128<uint> OverBlack = Vector128.ConditionalSelect(Pixel, SourceWide, NeitherWide) & ColourWide;
+                    Vector128<uint> OverWhite = Vector128.ConditionalSelect(Pixel, BothWide, DestinationWide) & ColourWide;
+                    (Vector128.Equals(OverBlack, OverWhite) & (OverBlack | Opaque)).CopyTo(Pixels.Slice(Column));
+                }
+            }
+
+            for (; Column < Count; Column++)
+            {
+                uint Pixel = Pixels[Column];
+                uint OverBlack = ((Pixel & SourceOnly) | (~Pixel & Neither)) & Colour;
+                uint OverWhite = ((Pixel & Both) | (~Pixel & DestinationOnly)) & Colour;
+                Pixels[Column] = OverBlack == OverWhite ? OverBlack | 0xFF000000 : 0;
+            }
+
+            return true;
+        }
+
+        // ROP3 index bit Pattern << 2 | Source << 1 | Destination holds the result for those inputs.
+        internal static uint RopTerm(uint Index, uint Pattern, int Case)
+        {
+            uint WithPattern = (Index >> (4 + Case) & 1) != 0 ? Pattern : 0;
+            uint WithoutPattern = (Index >> Case & 1) != 0 ? ~Pattern : 0;
+            return WithPattern | WithoutPattern;
+        }
+
+        internal static void FillColumnMap(Span<int> Map, int First, int Width, int SourceWidth)
+        {
+            for (int Column = 0; Column < Map.Length; Column++)
+                Map[Column] = (int)((long)(First + Column) * SourceWidth / Width);
+        }
+
+        internal static void Gather(ReadOnlySpan<uint> SourceLine, ReadOnlySpan<int> Map, Span<uint> Row)
+        {
+            for (int Column = 0; Column < Row.Length; Column++)
+                Row[Column] = SourceLine[Map[Column]];
+        }
+
+        internal static void CopyAsOpaque(ReadOnlySpan<uint> Source, Span<uint> Row)
+        {
+            int Count = Row.Length;
+            if (Source.Length < Count)
+                throw new ArgumentException("The source row is shorter than the destination row.", nameof(Source));
+
+            int Column = 0;
+
+            if (Vector128.IsHardwareAccelerated)
+            {
+                Vector128<uint> Opaque = Vector128.Create(0xFF000000u);
+                for (; Column <= Count - Vector128<uint>.Count; Column += Vector128<uint>.Count)
+                    (Vector128.Create(Source.Slice(Column)) | Opaque).CopyTo(Row.Slice(Column));
+            }
+
+            for (; Column < Count; Column++)
+                Row[Column] = Source[Column] | 0xFF000000u;
+        }
+
+        internal static void CopyAsOpaqueAbgr(ReadOnlySpan<uint> Source, Span<int> Row)
+        {
+            int Count = Row.Length;
+            if (Source.Length < Count)
+                throw new ArgumentException("The source row is shorter than the destination row.", nameof(Source));
+
+            Span<uint> Target = MemoryMarshal.Cast<int, uint>(Row);
+            int Column = 0;
+
+            if (Vector128.IsHardwareAccelerated)
+            {
+                Vector128<uint> Green = Vector128.Create(0x0000FF00u);
+                Vector128<uint> Low = Vector128.Create(0x000000FFu);
+                Vector128<uint> Opaque = Vector128.Create(0xFF000000u);
+                for (; Column <= Count - Vector128<uint>.Count; Column += Vector128<uint>.Count)
+                {
+                    Vector128<uint> Pixels = Vector128.Create(Source.Slice(Column));
+                    Vector128<uint> Swapped = (Pixels & Green) | ((Pixels >> 16) & Low) | ((Pixels & Low) << 16) | Opaque;
+                    Swapped.CopyTo(Target.Slice(Column));
+                }
+            }
+
+            for (; Column < Count; Column++)
+            {
+                uint Pixel = Source[Column];
+                Target[Column] = (Pixel & 0x0000FF00u) | ((Pixel >> 16) & 0xFF) | ((Pixel & 0xFF) << 16) | 0xFF000000u;
+            }
+        }
+
+        internal static void SelectZero(Span<uint> Pixels, uint Zero, uint Other)
+        {
+            int Index = 0;
+            if (Vector128.IsHardwareAccelerated)
+            {
+                Vector128<uint> Zeros = Vector128.Create(Zero);
+                Vector128<uint> Others = Vector128.Create(Other);
+                for (; Index <= Pixels.Length - Vector128<uint>.Count; Index += Vector128<uint>.Count)
+                {
+                    Vector128<uint> Value = Vector128.Create(Pixels.Slice(Index));
+                    Vector128.ConditionalSelect(Vector128.Equals(Value, Vector128<uint>.Zero), Zeros, Others).CopyTo(Pixels.Slice(Index));
+                }
+            }
+
+            for (; Index < Pixels.Length; Index++)
+                Pixels[Index] = Pixels[Index] == 0 ? Zero : Other;
+        }
+
+        internal static void SelectKey(Span<uint> Pixels, uint Key, uint Match)
+        {
+            int Index = 0;
+            if (Vector128.IsHardwareAccelerated)
+            {
+                Vector128<uint> Keys = Vector128.Create(Key);
+                Vector128<uint> Colour = Vector128.Create(0x00FFFFFFu);
+                Vector128<uint> Matches = Vector128.Create(Match);
+                for (; Index <= Pixels.Length - Vector128<uint>.Count; Index += Vector128<uint>.Count)
+                {
+                    Vector128<uint> Value = Vector128.Create(Pixels.Slice(Index));
+                    (Vector128.Equals(Value & Colour, Keys) & Matches).CopyTo(Pixels.Slice(Index));
+                }
+            }
+
+            for (; Index < Pixels.Length; Index++)
+                Pixels[Index] = (Pixels[Index] & 0x00FFFFFF) == Key ? Match : 0;
+        }
+    }
+
+    internal static class DibRows
+    {
+        private const int PixelsSpannedBy16Bytes = (16 + 2) / 3;
+
+        internal static uint ExpandMaskedChannel(uint Value, uint Mask)
+        {
+            if (Mask == 0)
+                return 0;
+
+            int Bits = BitOperations.PopCount(Mask);
+            uint Channel = (Value & Mask) >> BitOperations.TrailingZeroCount(Mask);
+            if (Bits >= 8)
+                return Channel >> (Bits - 8);
+
+            uint Result = 0;
+            for (int Shift = 8 - Bits; Shift > -Bits; Shift -= Bits)
+                Result |= Shift >= 0 ? Channel << Shift : Channel >> -Shift;
+
+            return Result & 0xFF;
+        }
+
+        // Packed may be the tail of Target's own bytes.
+        internal static void Widen24(ReadOnlySpan<byte> Packed, Span<uint> Target)
+        {
+            int Count = Target.Length;
+            if (Packed.Length < (long)Count * 3)
+                throw new ArgumentException("The packed row is shorter than its pixels.", nameof(Packed));
+
+            int Column = 0;
+
+            if (Ssse3.IsSupported)
+            {
+                Vector128<byte> Order = Vector128.Create((byte)0, 1, 2, 3, 3, 4, 5, 6, 6, 7, 8, 9, 9, 10, 11, 12);
+                Vector128<uint> Colour = Vector128.Create(0x00FFFFFFu);
+                for (; Column <= Count - PixelsSpannedBy16Bytes; Column += Vector128<uint>.Count)
+                {
+                    Vector128<byte> Bytes = Vector128.Create(Packed.Slice(Column * 3));
+                    (Ssse3.Shuffle(Bytes, Order).AsUInt32() & Colour).CopyTo(Target.Slice(Column));
+                }
+            }
+
+            for (; Column < Count - 1; Column++)
+                Target[Column] = BinaryPrimitives.ReadUInt32LittleEndian(Packed.Slice(Column * 3, 4)) & 0x00FFFFFF;
+
+            for (; Column < Count; Column++)
+            {
+                ReadOnlySpan<byte> Pixel = Packed.Slice(Column * 3, 3);
+                Target[Column] = (uint)(Pixel[0] | (Pixel[1] << 8) | (Pixel[2] << 16));
+            }
+        }
+
+        internal static void Narrow24(ReadOnlySpan<uint> Pixels, Span<byte> Packed)
+        {
+            int Count = Pixels.Length;
+            if (Packed.Length < (long)Count * 3)
+                throw new ArgumentException("The packed row is shorter than its pixels.", nameof(Packed));
+
+            int Column = 0;
+
+            if (Ssse3.IsSupported)
+            {
+                // Each store also writes four bytes that the next pixels overwrite.
+                Vector128<byte> Order = Vector128.Create((byte)0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, 0x80, 0x80, 0x80, 0x80);
+                for (; Column <= Count - PixelsSpannedBy16Bytes; Column += Vector128<uint>.Count)
+                    Ssse3.Shuffle(Vector128.Create(Pixels.Slice(Column)).AsByte(), Order).CopyTo(Packed.Slice(Column * 3));
+            }
+
+            for (; Column < Count; Column++)
+            {
+                uint Pixel = Pixels[Column];
+                Span<byte> Into = Packed.Slice(Column * 3, 3);
+                Into[0] = (byte)Pixel;
+                Into[1] = (byte)(Pixel >> 8);
+                Into[2] = (byte)(Pixel >> 16);
+            }
+        }
+
+        internal static void WidenMasked(ReadOnlySpan<byte> Line, int BytesPerPixel, Span<uint> Target, uint RedMask, uint GreenMask, uint BlueMask)
+        {
+            int Count = Target.Length;
+            if (Line.Length < (long)Count * BytesPerPixel)
+                throw new ArgumentException("The row is shorter than its pixels.", nameof(Line));
+
+            int First = MaskedRows.Widen(Line, BytesPerPixel, Target, RedMask, GreenMask, BlueMask);
+            if (First > 0)
+            {
+                for (int Column = First; Column < Count; Column++)
+                {
+                    uint Raw = BytesPerPixel == 4
+                        ? BinaryPrimitives.ReadUInt32LittleEndian(Line.Slice(Column * 4, 4))
+                        : BinaryPrimitives.ReadUInt16LittleEndian(Line.Slice(Column * 2, 2));
+                    Target[Column] = (ExpandMaskedChannel(Raw, RedMask) << 16) | (ExpandMaskedChannel(Raw, GreenMask) << 8)
+                        | ExpandMaskedChannel(Raw, BlueMask);
+                }
+
+                return;
+            }
+
+            Span<byte> Tables = stackalloc byte[3 * ChannelTableSize];
+            Span<byte> Red = Tables.Slice(0, ChannelTableSize);
+            Span<byte> Green = Tables.Slice(ChannelTableSize, ChannelTableSize);
+            Span<byte> Blue = Tables.Slice(2 * ChannelTableSize, ChannelTableSize);
+            if (!TryBuildChannelTable(RedMask, Red, out int RedShift)
+                || !TryBuildChannelTable(GreenMask, Green, out int GreenShift)
+                || !TryBuildChannelTable(BlueMask, Blue, out int BlueShift))
+            {
+                for (int Column = 0; Column < Count; Column++)
+                {
+                    uint Raw = BytesPerPixel == 4
+                        ? BinaryPrimitives.ReadUInt32LittleEndian(Line.Slice(Column * 4, 4))
+                        : BinaryPrimitives.ReadUInt16LittleEndian(Line.Slice(Column * 2, 2));
+                    Target[Column] = (ExpandMaskedChannel(Raw, RedMask) << 16) | (ExpandMaskedChannel(Raw, GreenMask) << 8)
+                        | ExpandMaskedChannel(Raw, BlueMask);
+                }
+
+                return;
+            }
+
+            if (BytesPerPixel == 4)
+            {
+                for (int Column = 0; Column < Count; Column++)
+                {
+                    uint Raw = BinaryPrimitives.ReadUInt32LittleEndian(Line.Slice(Column * 4, 4));
+                    Target[Column] = ((uint)Red[(int)((Raw & RedMask) >> RedShift)] << 16)
+                        | ((uint)Green[(int)((Raw & GreenMask) >> GreenShift)] << 8)
+                        | Blue[(int)((Raw & BlueMask) >> BlueShift)];
+                }
+
+                return;
+            }
+
+            for (int Column = 0; Column < Count; Column++)
+            {
+                uint Raw = BinaryPrimitives.ReadUInt16LittleEndian(Line.Slice(Column * 2, 2));
+                Target[Column] = ((uint)Red[(int)((Raw & RedMask) >> RedShift)] << 16)
+                    | ((uint)Green[(int)((Raw & GreenMask) >> GreenShift)] << 8)
+                    | Blue[(int)((Raw & BlueMask) >> BlueShift)];
+            }
+        }
+
+        private const int ChannelTableSize = 256;
+
+        private static bool TryBuildChannelTable(uint Mask, Span<byte> Table, out int Shift)
+        {
+            Shift = 0;
+            if (Mask == 0)
+            {
+                Table.Clear();
+                return true;
+            }
+
+            Shift = BitOperations.TrailingZeroCount(Mask);
+            uint Largest = Mask >> Shift;
+            if (Largest >= ChannelTableSize || (Largest & (Largest + 1)) != 0)
+                return false;
+
+            for (uint Channel = 0; Channel <= Largest; Channel++)
+                Table[(int)Channel] = (byte)ExpandMaskedChannel(Channel << Shift, Mask);
+
+            return true;
+        }
+
+        internal static void WidenIndexed(ReadOnlySpan<byte> Line, int FirstBit, int Bpp, Span<uint> Target, ReadOnlySpan<uint> Colors)
+        {
+            int Count = Target.Length;
+            if (Colors.Length < 1 << Bpp || Line.Length < (FirstBit + (long)Count * Bpp + 7) >> 3)
+                throw new ArgumentException("The row or its colour table is too short.", nameof(Line));
+
+            if (Bpp == 8)
+            {
+                ReadOnlySpan<byte> Source = Line.Slice(FirstBit >> 3, Count);
+                for (int Column = 0; Column < Count; Column++)
+                    Target[Column] = Colors[Source[Column]];
+
+                return;
+            }
+
+            if (Bpp == 1)
+            {
+                WidenBits(Line, FirstBit, Target, Colors[0], Colors[1]);
+                return;
+            }
+
+            int IndexMask = (1 << Bpp) - 1;
+            for (int Column = 0; Column < Count; Column++)
+            {
+                int Bit = FirstBit + Column * Bpp;
+                int Index = (Line[Bit >> 3] >> (8 - Bpp - (Bit & 7))) & IndexMask;
+                Target[Column] = Colors[Index];
+            }
+        }
+
+        private static void WidenBits(ReadOnlySpan<byte> Line, int FirstBit, Span<uint> Target, uint Clear, uint Set)
+        {
+            int Count = Target.Length;
+            int Bit = FirstBit;
+            int Column = 0;
+            for (; Column < Count && (Bit & 7) != 0; Column++, Bit++)
+                Target[Column] = (Line[Bit >> 3] & (0x80 >> (Bit & 7))) != 0 ? Set : Clear;
+
+            if (Vector128.IsHardwareAccelerated)
+            {
+                Vector128<uint> High = Vector128.Create(0x80u, 0x40u, 0x20u, 0x10u);
+                Vector128<uint> Low = Vector128.Create(0x08u, 0x04u, 0x02u, 0x01u);
+                Vector128<uint> Sets = Vector128.Create(Set);
+                Vector128<uint> Clears = Vector128.Create(Clear);
+                for (; Column <= Count - 8; Column += 8, Bit += 8)
+                {
+                    Vector128<uint> Value = Vector128.Create((uint)Line[Bit >> 3]);
+                    Vector128.ConditionalSelect(Vector128.Equals(Value & High, High), Sets, Clears).CopyTo(Target.Slice(Column));
+                    Vector128.ConditionalSelect(Vector128.Equals(Value & Low, Low), Sets, Clears).CopyTo(Target.Slice(Column + 4));
+                }
+            }
+
+            for (; Column < Count; Column++, Bit++)
+                Target[Column] = (Line[Bit >> 3] & (0x80 >> (Bit & 7))) != 0 ? Set : Clear;
+        }
+    }
+
+    internal static class MaskedRows
+    {
+        private readonly struct Channel
+        {
+            public readonly uint Field;
+            public readonly int Shift;
+            public readonly ushort Factor;
+            public readonly int Drop;
+
+            public Channel(uint Field, int Shift, ushort Factor, int Drop)
+            {
+                this.Field = Field;
+                this.Shift = Shift;
+                this.Factor = Factor;
+                this.Drop = Drop;
+            }
+        }
+
+        private static bool TryPlan(uint Mask, int PixelBits, out Channel Plan)
+        {
+            Plan = default;
+            if (Mask == 0)
+                return true;
+
+            int Shift = BitOperations.TrailingZeroCount(Mask);
+            uint Largest = Mask >> Shift;
+            if ((Largest & unchecked(Largest + 1)) != 0)
+                return false;
+
+            int Bits = BitOperations.PopCount(Largest);
+            if (Bits > 8)
+            {
+                Shift += Bits - 8;
+                if (Shift < PixelBits)
+                    Plan = new Channel(PixelBits == 16 ? Mask & 0xFFFF : Mask, Shift, 1, 0);
+
+                return true;
+            }
+
+            if (Shift >= PixelBits)
+                return true;
+
+            int Copies = (8 + Bits - 1) / Bits;
+            uint Factor = 0;
+            for (int Copy = 0; Copy < Copies; Copy++)
+                Factor |= 1u << (Copy * Bits);
+
+            Plan = new Channel(PixelBits == 16 ? Mask & 0xFFFF : Mask, Shift, (ushort)Factor, Copies * Bits - 8);
+            return true;
+        }
+
+        // Count is below the lane width, where the SSE2 shift by Held and >>> agree.
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static Vector128<ushort> Right(Vector128<ushort> Value, int Count, Vector128<ushort> Held)
+            => Sse2.IsSupported ? Sse2.ShiftRightLogical(Value, Held) : Value >>> Count;
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static Vector128<uint> Right(Vector128<uint> Value, int Count, Vector128<uint> Held)
+            => Sse2.IsSupported ? Sse2.ShiftRightLogical(Value, Held) : Value >>> Count;
+
+        private static bool IsWholeByte(uint Mask) => Mask == 0 || Mask == 0xFF || Mask == 0xFF00 || Mask == 0xFF0000 || Mask == 0xFF000000;
+
+        // pshufb writes zero for an index with bit 7 set.
+        private static uint ByteOf(uint Mask) => Mask == 0 ? 0x80u : (uint)BitOperations.TrailingZeroCount(Mask) >> 3;
+
+        private static int Reorder(ReadOnlySpan<byte> Line, Span<uint> Target, Vector128<byte> Order)
+        {
+            int Index = 0;
+            for (; Index <= Target.Length - 4; Index += 4)
+                Ssse3.Shuffle(Vector128.Create(Line.Slice(Index * 4)), Order).AsUInt32().CopyTo(Target.Slice(Index));
+
+            return Index;
+        }
+
+        internal static int Widen(ReadOnlySpan<byte> Line, int BytesPerPixel, Span<uint> Target, uint RedMask, uint GreenMask, uint BlueMask)
+        {
+            int Count = Target.Length;
+            if (!Vector128.IsHardwareAccelerated || !BitConverter.IsLittleEndian || (BytesPerPixel != 2 && BytesPerPixel != 4)
+                || Line.Length < (long)Count * BytesPerPixel)
+                return 0;
+
+            int PixelBits = BytesPerPixel * 8;
+            if (!TryPlan(RedMask, PixelBits, out Channel Red) || !TryPlan(GreenMask, PixelBits, out Channel Green)
+                || !TryPlan(BlueMask, PixelBits, out Channel Blue))
+                return 0;
+
+            Vector128<ushort> RedFactor = Vector128.Create(Red.Factor);
+            Vector128<ushort> GreenFactor = Vector128.Create(Green.Factor);
+            Vector128<ushort> BlueFactor = Vector128.Create(Blue.Factor);
+
+            Vector128<ushort> RedShift = Vector128.CreateScalar((ulong)Red.Shift).AsUInt16();
+            Vector128<ushort> GreenShift = Vector128.CreateScalar((ulong)Green.Shift).AsUInt16();
+            Vector128<ushort> BlueShift = Vector128.CreateScalar((ulong)Blue.Shift).AsUInt16();
+            Vector128<ushort> RedDrop = Vector128.CreateScalar((ulong)Red.Drop).AsUInt16();
+            Vector128<ushort> GreenDrop = Vector128.CreateScalar((ulong)Green.Drop).AsUInt16();
+            Vector128<ushort> BlueDrop = Vector128.CreateScalar((ulong)Blue.Drop).AsUInt16();
+            int Index = 0;
+
+            if (BytesPerPixel == 2)
+            {
+                Vector128<ushort> RedField = Vector128.Create((ushort)Red.Field);
+                Vector128<ushort> GreenField = Vector128.Create((ushort)Green.Field);
+                Vector128<ushort> BlueField = Vector128.Create((ushort)Blue.Field);
+                for (; Index <= Count - 8; Index += 8)
+                {
+                    Vector128<ushort> Raw = Vector128.Create(Line.Slice(Index * 2)).AsUInt16();
+                    Vector128<ushort> R = Right(Right(Raw & RedField, Red.Shift, RedShift) * RedFactor, Red.Drop, RedDrop);
+                    Vector128<ushort> G = Right(Right(Raw & GreenField, Green.Shift, GreenShift) * GreenFactor, Green.Drop, GreenDrop);
+                    Vector128<ushort> B = Right(Right(Raw & BlueField, Blue.Shift, BlueShift) * BlueFactor, Blue.Drop, BlueDrop);
+                    Vector128<ushort> Pair = B | (G << 8);
+                    (Vector128.WidenLower(Pair) | (Vector128.WidenLower(R) << 16)).CopyTo(Target.Slice(Index));
+                    (Vector128.WidenUpper(Pair) | (Vector128.WidenUpper(R) << 16)).CopyTo(Target.Slice(Index + 4));
+                }
+
+                return Index;
+            }
+
+            if (Ssse3.IsSupported && IsWholeByte(RedMask) && IsWholeByte(GreenMask) && IsWholeByte(BlueMask))
+            {
+                uint Pick = ByteOf(BlueMask) | ByteOf(GreenMask) << 8 | ByteOf(RedMask) << 16 | 0x80000000;
+                Vector128<byte> Order = (Vector128.Create(Pick) + Vector128.Create(0u, 0x00040404, 0x00080808, 0x000C0C0C)).AsByte();
+                return Reorder(Line, Target, Order);
+            }
+
+            Vector128<uint> RedWide = Vector128.Create(Red.Field);
+            Vector128<uint> GreenWide = Vector128.Create(Green.Field);
+            Vector128<uint> BlueWide = Vector128.Create(Blue.Field);
+            for (; Index <= Count - 4; Index += 4)
+            {
+                Vector128<uint> Raw = Vector128.Create(Line.Slice(Index * 4)).AsUInt32();
+                Vector128<uint> R = Right(Right(Raw & RedWide, Red.Shift, RedShift.AsUInt32()).AsUInt16() * RedFactor, Red.Drop, RedDrop).AsUInt32();
+                Vector128<uint> G = Right(Right(Raw & GreenWide, Green.Shift, GreenShift.AsUInt32()).AsUInt16() * GreenFactor, Green.Drop, GreenDrop).AsUInt32();
+                Vector128<uint> B = Right(Right(Raw & BlueWide, Blue.Shift, BlueShift.AsUInt32()).AsUInt16() * BlueFactor, Blue.Drop, BlueDrop).AsUInt32();
+                (B | (G << 8) | (R << 16)).CopyTo(Target.Slice(Index));
+            }
+
+            return Index;
+        }
+    }
+
+    internal static class ShapeRows
+    {
+        private const uint Opaque = 0xFF000000;
+
+        internal static void ApplyMaskedRop(uint Foreground, uint Background, uint Pattern, ReadOnlySpan<uint> Mask,
+            ReadOnlySpan<uint> Destination, Span<uint> Row)
+        {
+            int Count = Row.Length;
+            if (Mask.Length < Count || Destination.Length < Count)
+                throw new ArgumentException("The mask or the destination is shorter than the row.");
+
+            uint SetNeither = BlitRows.RopTerm(Foreground, Pattern, 0);
+            uint SetDestination = BlitRows.RopTerm(Foreground, Pattern, 1);
+            uint SetSource = BlitRows.RopTerm(Foreground, Pattern, 2);
+            uint SetBoth = BlitRows.RopTerm(Foreground, Pattern, 3);
+            uint ClearNeither = BlitRows.RopTerm(Background, Pattern, 0);
+            uint ClearDestination = BlitRows.RopTerm(Background, Pattern, 1);
+            uint ClearSource = BlitRows.RopTerm(Background, Pattern, 2);
+            uint ClearBoth = BlitRows.RopTerm(Background, Pattern, 3);
+
+            int Column = 0;
+
+            if (Vector128.IsHardwareAccelerated)
+            {
+                Vector128<uint> SetNeitherWide = Vector128.Create(SetNeither);
+                Vector128<uint> SetDestinationWide = Vector128.Create(SetDestination);
+                Vector128<uint> SetSourceWide = Vector128.Create(SetSource);
+                Vector128<uint> SetBothWide = Vector128.Create(SetBoth);
+                Vector128<uint> ClearNeitherWide = Vector128.Create(ClearNeither);
+                Vector128<uint> ClearDestinationWide = Vector128.Create(ClearDestination);
+                Vector128<uint> ClearSourceWide = Vector128.Create(ClearSource);
+                Vector128<uint> ClearBothWide = Vector128.Create(ClearBoth);
+
+                for (; Column <= Count - Vector128<uint>.Count; Column += Vector128<uint>.Count)
+                {
+                    Span<uint> Pixels = Row.Slice(Column, Vector128<uint>.Count);
+                    Vector128<uint> Unset = Vector128.Equals(Vector128.Create(Mask.Slice(Column, Vector128<uint>.Count)), Vector128<uint>.Zero);
+                    Vector128<uint> Neither = Vector128.ConditionalSelect(Unset, ClearNeitherWide, SetNeitherWide);
+                    Vector128<uint> DestinationOnly = Vector128.ConditionalSelect(Unset, ClearDestinationWide, SetDestinationWide);
+                    Vector128<uint> SourceOnly = Vector128.ConditionalSelect(Unset, ClearSourceWide, SetSourceWide);
+                    Vector128<uint> Both = Vector128.ConditionalSelect(Unset, ClearBothWide, SetBothWide);
+
+                    Vector128<uint> SourcePixels = Vector128.Create<uint>(Pixels);
+                    Vector128<uint> DestinationPixels = Vector128.Create(Destination.Slice(Column, Vector128<uint>.Count));
+                    Vector128<uint> WithoutSource = Vector128.ConditionalSelect(DestinationPixels, DestinationOnly, Neither);
+                    Vector128<uint> WithSource = Vector128.ConditionalSelect(DestinationPixels, Both, SourceOnly);
+                    Vector128.ConditionalSelect(SourcePixels, WithSource, WithoutSource).CopyTo(Pixels);
+                }
+            }
+
+            for (; Column < Count; Column++)
+            {
+                bool Set = Mask[Column] != 0;
+                uint SourcePixel = Row[Column];
+                uint DestinationPixel = Destination[Column];
+                uint WithoutSource = (DestinationPixel & (Set ? SetDestination : ClearDestination)) | (~DestinationPixel & (Set ? SetNeither : ClearNeither));
+                uint WithSource = (DestinationPixel & (Set ? SetBoth : ClearBoth)) | (~DestinationPixel & (Set ? SetSource : ClearSource));
+                Row[Column] = (SourcePixel & WithSource) | (~SourcePixel & WithoutSource);
+            }
+        }
+
+        // A pixel whose rop keeps the destination becomes transparent, and every other pixel opaque.
+        internal static void ApplyMaskedRopOverBlack(uint Foreground, uint Background, uint Pattern, ReadOnlySpan<uint> Mask, Span<uint> Row)
+        {
+            int Count = Row.Length;
+            if (Mask.Length < Count)
+                throw new ArgumentException("The mask is shorter than the row.", nameof(Mask));
+
+            uint SetNeither = BlitRows.RopTerm(Foreground, Pattern, 0);
+            uint SetSource = BlitRows.RopTerm(Foreground, Pattern, 2);
+            uint SetAlpha = Foreground == NtGdiMaskBlt.DestinationOnly ? 0 : Opaque;
+            uint ClearNeither = BlitRows.RopTerm(Background, Pattern, 0);
+            uint ClearSource = BlitRows.RopTerm(Background, Pattern, 2);
+            uint ClearAlpha = Background == NtGdiMaskBlt.DestinationOnly ? 0 : Opaque;
+
+            int Column = 0;
+
+            if (Vector128.IsHardwareAccelerated)
+            {
+                Vector128<uint> SetNeitherWide = Vector128.Create(SetNeither);
+                Vector128<uint> SetSourceWide = Vector128.Create(SetSource);
+                Vector128<uint> SetAlphaWide = Vector128.Create(SetAlpha);
+                Vector128<uint> ClearNeitherWide = Vector128.Create(ClearNeither);
+                Vector128<uint> ClearSourceWide = Vector128.Create(ClearSource);
+                Vector128<uint> ClearAlphaWide = Vector128.Create(ClearAlpha);
+
+                for (; Column <= Count - Vector128<uint>.Count; Column += Vector128<uint>.Count)
+                {
+                    Span<uint> Pixels = Row.Slice(Column, Vector128<uint>.Count);
+                    Vector128<uint> Unset = Vector128.Equals(Vector128.Create(Mask.Slice(Column, Vector128<uint>.Count)), Vector128<uint>.Zero);
+                    Vector128<uint> Neither = Vector128.ConditionalSelect(Unset, ClearNeitherWide, SetNeitherWide);
+                    Vector128<uint> SourceOnly = Vector128.ConditionalSelect(Unset, ClearSourceWide, SetSourceWide);
+                    Vector128<uint> Alpha = Vector128.ConditionalSelect(Unset, ClearAlphaWide, SetAlphaWide);
+
+                    Vector128<uint> SourcePixels = Vector128.Create<uint>(Pixels);
+                    (Vector128.ConditionalSelect(SourcePixels, SourceOnly, Neither) | Alpha).CopyTo(Pixels);
+                }
+            }
+
+            for (; Column < Count; Column++)
+            {
+                bool Set = Mask[Column] != 0;
+                uint SourcePixel = Row[Column];
+                uint Colour = (SourcePixel & (Set ? SetSource : ClearSource)) | (~SourcePixel & (Set ? SetNeither : ClearNeither));
+                Row[Column] = Colour | (Set ? SetAlpha : ClearAlpha);
+            }
+        }
+
+        internal static void Premultiply(Span<uint> Pixels)
+        {
+            int Count = Pixels.Length;
+            int Index = 0;
+
+            if (Vector128.IsHardwareAccelerated)
+            {
+                Vector128<uint> RedBlue = Vector128.Create(0x00FF00FFu);
+                Vector128<uint> Channel = Vector128.Create(0xFFu);
+                Vector128<uint> AlphaOnly = Vector128.Create(Opaque);
+                Vector128<ushort> One = Vector128<ushort>.One;
+
+                for (; Index <= Count - Vector128<uint>.Count; Index += Vector128<uint>.Count)
+                {
+                    Span<uint> Four = Pixels.Slice(Index, Vector128<uint>.Count);
+                    Vector128<uint> Pixel = Vector128.Create<uint>(Four);
+                    Vector128<uint> Alpha = Pixel >> 24;
+                    Vector128<ushort> Scale = (Alpha | (Alpha << 16)).AsUInt16();
+
+                    // P / 255 is (P + 1 + (P >> 8)) >> 8 for a product P of two bytes.
+                    Vector128<ushort> Outer = (Pixel & RedBlue).AsUInt16() * Scale;
+                    Outer = (Outer + One + (Outer >> 8)) >> 8;
+                    Vector128<ushort> Green = ((Pixel >> 8) & Channel).AsUInt16() * Scale;
+                    Green = (Green + One + (Green >> 8)) >> 8;
+                    ((Pixel & AlphaOnly) | Outer.AsUInt32() | (Green.AsUInt32() << 8)).CopyTo(Four);
+                }
+            }
+
+            for (; Index < Count; Index++)
+            {
+                uint Pixel = Pixels[Index];
+                uint A = Pixel >> 24;
+                uint R = ((Pixel >> 16) & 0xFF) * A / 255;
+                uint G = ((Pixel >> 8) & 0xFF) * A / 255;
+                uint B = (Pixel & 0xFF) * A / 255;
+                Pixels[Index] = (A << 24) | (R << 16) | (G << 8) | B;
+            }
+        }
+
+        internal static void Swap(Span<uint> Upper, Span<uint> Lower)
+        {
+            int Count = Upper.Length;
+            if (Lower.Length != Count)
+                throw new ArgumentException("The rows differ in length.", nameof(Lower));
+
+            int Column = 0;
+
+            if (Vector128.IsHardwareAccelerated)
+            {
+                for (; Column <= Count - Vector128<uint>.Count; Column += Vector128<uint>.Count)
+                {
+                    Span<uint> First = Upper.Slice(Column, Vector128<uint>.Count);
+                    Span<uint> Second = Lower.Slice(Column, Vector128<uint>.Count);
+                    Vector128<uint> Held = Vector128.Create<uint>(First);
+                    Vector128.Create<uint>(Second).CopyTo(First);
+                    Held.CopyTo(Second);
+                }
+            }
+
+            for (; Column < Count; Column++)
+                (Upper[Column], Lower[Column]) = (Lower[Column], Upper[Column]);
+        }
+
+        internal static void PackMono(ReadOnlySpan<uint> Source, int BitOffset, Span<byte> Line)
+        {
+            int Count = Source.Length;
+            if ((uint)BitOffset > 7 || (Count != 0 && Line.Length < (BitOffset + (long)Count + 7) >> 3))
+                throw new ArgumentException("The packed row is shorter than its pixels.", nameof(Line));
+
+            int Column = 0;
+            int Bit = BitOffset;
+
+            for (; Column < Count && (Bit & 7) != 0; Column++, Bit++)
+                PackMonoBit(Source[Column], ref Line[Bit >> 3], Bit & 7);
+
+            if (Vector128.IsHardwareAccelerated)
+            {
+                Vector128<uint> Channel = Vector128.Create(0xFFu);
+                Vector128<int> Threshold = Vector128.Create(Win32kHelper.MonoThreshold);
+
+                for (; Column <= Count - 8; Column += 8, Bit += 8)
+                {
+                    Vector128<uint> Left = Vector128.Create(Source.Slice(Column, 4));
+                    Vector128<uint> Right = Vector128.Create(Source.Slice(Column + 4, 4));
+                    Vector128<uint> LeftSum = (Left & Channel) + ((Left >> 8) & Channel) + ((Left >> 16) & Channel);
+                    Vector128<uint> RightSum = (Right & Channel) + ((Right >> 8) & Channel) + ((Right >> 16) & Channel);
+
+                    // The compare puts the leftmost pixel in the lowest bit, and the row wants it in the highest.
+                    uint High = Vector128.GreaterThan(LeftSum.AsInt32(), Threshold).ExtractMostSignificantBits();
+                    uint Low = Vector128.GreaterThan(RightSum.AsInt32(), Threshold).ExtractMostSignificantBits();
+                    Line[Bit >> 3] = (byte)((ReversedNibbles[(int)High] << 4) | ReversedNibbles[(int)Low]);
+                }
+            }
+
+            for (; Column < Count; Column++, Bit++)
+                PackMonoBit(Source[Column], ref Line[Bit >> 3], Bit & 7);
+        }
+
+        private static ReadOnlySpan<byte> ReversedNibbles => [0, 8, 4, 12, 2, 10, 6, 14, 1, 9, 5, 13, 3, 11, 7, 15];
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static void PackMonoBit(uint Pixel, ref byte Into, int Bit)
+        {
+            uint Sum = (Pixel & 0xFF) + ((Pixel >> 8) & 0xFF) + ((Pixel >> 16) & 0xFF);
+            byte Mask = (byte)(0x80 >> Bit);
+            if (Sum > Win32kHelper.MonoThreshold)
+                Into |= Mask;
+            else
+                Into &= (byte)~Mask;
         }
     }
 }

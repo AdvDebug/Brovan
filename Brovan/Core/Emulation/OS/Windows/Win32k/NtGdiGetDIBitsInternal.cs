@@ -1,6 +1,7 @@
 using System;
 using System.Buffers;
 using System.Buffers.Binary;
+using System.Runtime.InteropServices;
 using static Brovan.Core.Helpers.BinaryHelpers;
 
 namespace Brovan.Core.Emulation.OS.Windows.Win32k
@@ -73,21 +74,14 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
                 Span<byte> Line = LineBuffer.AsSpan(0, Stride);
 
+                Line.Clear();
                 for (int Row = 0; Row < Rows; Row++)
                 {
-                    Line.Clear();
                     ReadOnlySpan<uint> Source = Block.Slice(Row * Width, Width);
-
-                    for (int Column = 0; Column < Width; Column++)
-                    {
-                        uint Pixel = Source[Column];
-                        int Offset = Column * BytesPerPixel;
-                        Line[Offset] = (byte)Pixel;
-                        Line[Offset + 1] = (byte)(Pixel >> 8);
-                        Line[Offset + 2] = (byte)(Pixel >> 16);
-                        if (BytesPerPixel == 4)
-                            Line[Offset + 3] = (byte)(Pixel >> 24);
-                    }
+                    if (BytesPerPixel == 4)
+                        MemoryMarshal.AsBytes(Source).CopyTo(Line);
+                    else
+                        DibRows.Narrow24(Source, Line);
 
                     // The caller's rows follow its own header, bottom-up by default.
                     int TargetRow = Header.TopDown ? Row : Rows - 1 - Row;

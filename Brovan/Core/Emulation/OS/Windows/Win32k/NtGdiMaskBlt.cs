@@ -7,7 +7,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
     // NT: win32kfull GrepMaskBlt. A set mask bit takes the foreground rop, a clear bit the background rop.
     internal class NtGdiMaskBlt : IWinSyscall
     {
-        private const uint DestinationOnly = 0xAA;
+        internal const uint DestinationOnly = 0xAA;
 
         public NTSTATUS Handle(BinaryEmulator Instance)
         {
@@ -93,27 +93,14 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 Span<uint> Destination = Rented.AsSpan(0, Count);
                 if (Win32kHelper.TryReadDcBlock(Instance, DestDc, X, Y, Width, Height, Destination))
                 {
-                    for (int i = 0; i < Count; i++)
-                        Source[i] = Win32kHelper.ApplyRop(MaskBlock[i] != 0 ? Foreground : Background, Pattern, Source[i], Destination[i]);
-
+                    ShapeRows.ApplyMaskedRop(Foreground, Background, Pattern, MaskBlock, Destination, Source);
                     return Win32kHelper.BlitBlockToDc(Instance, DestDc, X, Y, Width, Height, Source, Width, Height, Win32kHelper.SrcCopyRop);
                 }
 
-                for (int i = 0; i < Count; i++)
-                {
-                    uint Index = MaskBlock[i] != 0 ? Foreground : Background;
-                    if (Index == DestinationOnly)
-                    {
-                        Source[i] = 0;
-                        continue;
-                    }
+                if ((ReadsDestination(Foreground) && MaskBlock.ContainsAnyExcept(0u)) || (ReadsDestination(Background) && MaskBlock.Contains(0u)))
+                    return false;
 
-                    if (Win32kHelper.RopUsesDestination(Index << 16))
-                        return false;
-
-                    Source[i] = (Win32kHelper.ApplyRop(Index, Pattern, Source[i], 0) & 0x00FFFFFF) | 0xFF000000;
-                }
-
+                ShapeRows.ApplyMaskedRopOverBlack(Foreground, Background, Pattern, MaskBlock, Source);
                 return Win32kHelper.BlitBlockToDc(Instance, DestDc, X, Y, Width, Height, Source, Width, Height, Win32kHelper.SrcCopyRop,
                     Win32kHelper.PremultipliedSourceOver);
             }
@@ -122,5 +109,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 ArrayPool<uint>.Shared.Return(Rented);
             }
         }
+
+        private static bool ReadsDestination(uint Index) => Index != DestinationOnly && Win32kHelper.RopUsesDestination(Index << 16);
     }
 }

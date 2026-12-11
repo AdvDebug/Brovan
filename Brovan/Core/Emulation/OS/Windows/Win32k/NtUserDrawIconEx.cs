@@ -89,29 +89,10 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         // NT: ProcessAlphaBitmap keeps a premultiplied copy only when some pixel has alpha.
         private static bool PremultiplyIfAlpha(Span<uint> Pixels)
         {
-            bool Found = false;
-            foreach (uint Pixel in Pixels)
-            {
-                if ((Pixel >> 24) != 0)
-                {
-                    Found = true;
-                    break;
-                }
-            }
-
-            if (!Found)
+            if (!Pixels.ContainsAnyInRange(0x01000000u, 0xFFFFFFFFu))
                 return false;
 
-            for (int i = 0; i < Pixels.Length; i++)
-            {
-                uint Pixel = Pixels[i];
-                uint A = Pixel >> 24;
-                uint R = ((Pixel >> 16) & 0xFF) * A / 255;
-                uint G = ((Pixel >> 8) & 0xFF) * A / 255;
-                uint B = (Pixel & 0xFF) * A / 255;
-                Pixels[i] = (A << 24) | (R << 16) | (G << 8) | B;
-            }
-
+            ShapeRows.Premultiply(Pixels);
             return true;
         }
 

@@ -380,11 +380,19 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             if (Scaling == ScalingNone && Win32kHelper.IsBlitExtentValid(ClientWidth, ClientHeight))
             {
                 uint[] Client = Win32kHelper.RentGuiPixels(ClientWidth * ClientHeight, out bool ClientPooled);
-                Client.AsSpan(0, ClientWidth * ClientHeight).Clear();
                 SourceLeft = Math.Clamp(SourceLeft, 0, Width);
                 SourceTop = Math.Clamp(SourceTop, 0, Height);
-                CopyRows(Block, Client, ClientWidth, new DxgkDirtyRect(0, 0, Math.Min(Width - SourceLeft, ClientWidth), Math.Min(Height - SourceTop, ClientHeight)),
-                    SourceLeft, SourceTop, Opaque: false);
+                int Columns = Math.Min(Width - SourceLeft, ClientWidth);
+                int Rows = Math.Min(Height - SourceTop, ClientHeight);
+
+                if (Columns < ClientWidth)
+                {
+                    for (int Row = 0; Row < Rows; Row++)
+                        Client.AsSpan(Row * ClientWidth + Columns, ClientWidth - Columns).Clear();
+                }
+
+                Client.AsSpan(Rows * ClientWidth, (ClientHeight - Rows) * ClientWidth).Clear();
+                CopyRows(Block, Client, ClientWidth, new DxgkDirtyRect(0, 0, Columns, Rows), SourceLeft, SourceTop, Opaque: false);
                 Frame = Instance.WinHelper.CreateGdiBlit(Hwnd, Hdc: 0, Left: 0, Top: 0, ClientWidth, ClientHeight, Client, ClientPooled, ClientWidth,
                     ClientHeight, Win32kHelper.SrcCopyRop);
                 return true;

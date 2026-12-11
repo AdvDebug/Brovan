@@ -26,7 +26,8 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             }
 
             int Count = Width * Height;
-            uint[] Pixels = ArrayPool<uint>.Shared.Rent(Count);
+            uint[] Pixels = Win32kHelper.RentWindowBlock(Instance, DestDc, Count, out bool ForWindow, out bool Pooled);
+            bool Handed = false;
             bool Rendered;
             try
             {
@@ -48,11 +49,20 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                     Win32kHelper.TranslateBlitSource(Instance, SourceDc, DestDc, Block);
                 }
 
-                Rendered = Win32kHelper.BlitBlockToDc(Instance, DestDc, X, Y, Width, Height, Block, Width, Height, Rop);
+                if (ForWindow)
+                {
+                    Handed = true;
+                    Rendered = Win32kHelper.BlitOwnedBlockToDc(Instance, DestDc, X, Y, Width, Height, Pixels, Pooled, Width, Height, Rop);
+                }
+                else
+                {
+                    Rendered = Win32kHelper.BlitBlockToDc(Instance, DestDc, X, Y, Width, Height, Block, Width, Height, Rop);
+                }
             }
             finally
             {
-                ArrayPool<uint>.Shared.Return(Pixels);
+                if (!Handed && Pooled)
+                    ArrayPool<uint>.Shared.Return(Pixels);
             }
 
             Instance.SetLastWinError(Rendered ? Win32kHelper.ERROR_SUCCESS : Win32kHelper.ERROR_INVALID_HANDLE);

@@ -53,6 +53,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
             int Count = SourceWidth * SourceHeight;
             uint[] Pixels = Win32kHelper.RentGuiPixels(Count, out bool Pooled);
+            bool Handed = false;
             bool Rendered;
             try
             {
@@ -60,11 +61,20 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 if (!Win32kHelper.TryReadBitmapBlock(Instance, Source, (int)Left, (int)Top, SourceWidth, SourceHeight, Block))
                     return Win32kHelper.FailWithError(Instance, Win32kHelper.ERROR_INVALID_HANDLE);
 
-                Rendered = Win32kHelper.BlitBlockToDc(Instance, DestDc, X, Y, Width, Height, Block, SourceWidth, SourceHeight, Win32kHelper.SrcCopyRop, Function);
+                if (Win32kHelper.DrawsToWindow(Instance, DestDc))
+                {
+                    Handed = true;
+                    Rendered = Win32kHelper.BlitOwnedBlockToDc(Instance, DestDc, X, Y, Width, Height, Pixels, Pooled, SourceWidth, SourceHeight,
+                        Win32kHelper.SrcCopyRop, Function);
+                }
+                else
+                {
+                    Rendered = Win32kHelper.BlitBlockToDc(Instance, DestDc, X, Y, Width, Height, Block, SourceWidth, SourceHeight, Win32kHelper.SrcCopyRop, Function);
+                }
             }
             finally
             {
-                if (Pooled)
+                if (!Handed && Pooled)
                     ArrayPool<uint>.Shared.Return(Pixels);
             }
 

@@ -2310,17 +2310,24 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
             nuint bytes = (nuint)((long)width * height * sizeof(uint));
             uint* data = (uint*)NativeMemory.Alloc(bytes);
 
+            int[] map = width == sourceWidth ? null : ArrayPool<int>.Shared.Rent(width);
+            if (map != null)
+                BlitRows.FillColumnMap(map.AsSpan(0, width), 0, width, sourceWidth);
+
             for (int row = 0; row < height; row++)
             {
                 int sourceRow = height == sourceHeight ? row : (int)((long)row * sourceHeight / height);
-                uint* target = data + (long)row * width;
+                ReadOnlySpan<uint> sourceLine = pixels.AsSpan(sourceRow * sourceWidth, sourceWidth);
+                Span<uint> target = new Span<uint>(data + (long)row * width, width);
 
-                for (int column = 0; column < width; column++)
-                {
-                    int sourceColumn = width == sourceWidth ? column : (int)((long)column * sourceWidth / width);
-                    target[column] = pixels[sourceRow * sourceWidth + sourceColumn];
-                }
+                if (map == null)
+                    sourceLine.CopyTo(target);
+                else
+                    BlitRows.Gather(sourceLine, map.AsSpan(0, width), target);
             }
+
+            if (map != null)
+                ArrayPool<int>.Shared.Return(map);
 
             int putLeft = 0, putTop = 0, putWidth = width, putHeight = height;
             if (primitive.Blend && !BlendWithWindow(windowHandle, primitive, data, width, height, out putLeft, out putTop, out putWidth, out putHeight))
@@ -2372,10 +2379,10 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
             {
                 for (int row = 0; row < putHeight; row++)
                 {
-                    uint* below = (uint*)((byte*)view.Data + (long)row * view.BytesPerLine);
-                    uint* line = data + (long)(top + row) * width + left;
-                    for (int column = 0; column < putWidth; column++)
-                        line[column] = HostColor.Blend(primitive.BlendFunction, line[column], below[column] | 0xFF000000u);
+                    Span<uint> below = new Span<uint>((byte*)view.Data + (long)row * view.BytesPerLine, putWidth);
+                    Span<uint> line = new Span<uint>(data + (long)(top + row) * width + left, putWidth);
+                    BlitRows.CopyAsOpaque(below, below);
+                    HostColor.BlendRow(primitive.BlendFunction, line, below, line);
                 }
             }
 

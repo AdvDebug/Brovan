@@ -1,6 +1,9 @@
 using System;
 using System.Buffers;
 using System.Collections.Generic;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using System.Runtime.Intrinsics;
 
 namespace Brovan.Core.Emulation.OS.Windows.Win32k
 {
@@ -115,10 +118,27 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             // DWM's blend of a half opaque sprite fits an alpha that drops its fraction.
             uint Weight = (uint)(Alpha * 255f);
             uint Rest = 255 - Weight;
+            Vector128<ushort> Rests = Vector128.Create((ushort)Rest);
+            Vector128<ushort> BlueRed = Vector128.Create(Blue * Weight | Red * Weight << 16).AsUInt16();
+            Vector128<ushort> GreenOnly = Vector128.Create(Green * Weight).AsUInt16();
+            Vector128<ushort> GreenLane = Vector128.Create(0xFFu).AsUInt16();
             for (int Row = Top; Row < Bottom; Row++)
             {
                 Span<uint> Line = Pixels.AsSpan(Row * Width + Left, Right - Left);
-                for (int Index = 0; Index < Line.Length; Index++)
+                int Index = 0;
+                if (Vector128.IsHardwareAccelerated)
+                {
+                    ref uint To = ref MemoryMarshal.GetReference(Line);
+                    for (; Index <= Line.Length - Vector128<uint>.Count; Index += Vector128<uint>.Count)
+                    {
+                        Vector128<uint> Under = Vector128.LoadUnsafe(ref To, (nuint)Index);
+                        Vector128<ushort> Low = Div255(BlueRed + LowChannels(Under) * Rests);
+                        Vector128<ushort> High = Div255(GreenOnly + (HighChannels(Under) & GreenLane) * Rests);
+                        ((Low | High << 8).AsUInt32() | Vector128.Create(Black)).StoreUnsafe(ref To, (nuint)Index);
+                    }
+                }
+
+                for (; Index < Line.Length; Index++)
                 {
                     uint Pixel = Line[Index];
                     uint R = (Red * Weight + (Pixel >> 16 & 0xFF) * Rest + 127) / 255;
@@ -154,31 +174,66 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             float ScaleX = (SourceRight - SourceLeft) / DestinationWidth;
             float ScaleY = (SourceBottom - SourceTop) / DestinationHeight;
             uint Weight = (uint)(Opacity * 255f);
+            bool Opaque = Texture.Opaque;
             TexelPair[] Samples = ArrayPool<TexelPair>.Shared.Rent(Columns);
+            ulong[] Sums = null;
+            uint[] Sampled = null;
+            int FirstHeld = -1;
+            int SecondHeld = -1;
             try
             {
+                bool Run = true;
                 for (int Index = 0; Index < Columns; Index++)
-                    Samples[Index] = Sample(SourceLeft + (Left + Index + 0.5f - Texture.Left) * ScaleX - 0.5f, SourceLeft, SourceRight);
+                {
+                    TexelPair X = Sample(SourceLeft + (Left + Index + 0.5f - Texture.Left) * ScaleX - 0.5f, SourceLeft, SourceRight);
+                    Samples[Index] = X;
+                    Run &= X.Weight == 0 && X.Near == Samples[0].Near + Index;
+                }
 
                 for (int Row = Top; Row < Bottom; Row++)
                 {
                     TexelPair Y = Sample(SourceTop + (Row + 0.5f - Texture.Top) * ScaleY - 0.5f, SourceTop, SourceBottom);
                     Span<uint> Line = Pixels.AsSpan(Row * Width + Left, Columns);
                     ReadOnlySpan<uint> Upper = Surface.Pixels.AsSpan(Y.Near * Surface.Width, Surface.Width);
-                    ReadOnlySpan<uint> Lower = Surface.Pixels.AsSpan(Y.Far * Surface.Width, Surface.Width);
-                    for (int Index = 0; Index < Line.Length; Index++)
+                    if (Run && Y.Weight == 0)
                     {
-                        TexelPair X = Samples[Index];
-                        uint Texel = X.Weight == 0 && Y.Weight == 0
-                            ? Upper[X.Near]
-                            : Bilinear(Upper[X.Near], Upper[X.Far], Lower[X.Near], Lower[X.Far], X.Weight, Y.Weight);
-                        Line[Index] = Texture.Opaque ? Black | Texel : Over(Texel, Line[Index], Weight);
+                        ReadOnlySpan<uint> Texels = Upper.Slice(Samples[0].Near, Columns);
+                        if (Opaque)
+                        {
+                            BlitRows.CopyAsOpaque(Texels, Line);
+                        }
+                        else
+                        {
+                            OverRow(Texels, Line, Weight);
+                        }
+
+                        continue;
+                    }
+
+                    Sums ??= ArrayPool<ulong>.Shared.Rent(Columns * 2);
+                    Sampled ??= ArrayPool<uint>.Shared.Rent(Columns);
+                    ReadOnlySpan<TexelPair> Across = Samples.AsSpan(0, Columns);
+                    int Near = HeldRow(Surface, Across, Sums, ref FirstHeld, ref SecondHeld, Y.Near, Y.Far);
+                    int Far = Y.Weight == 0 ? Near : HeldRow(Surface, Across, Sums, ref FirstHeld, ref SecondHeld, Y.Far, Y.Near);
+                    Span<uint> Mixed = Opaque ? Line : Sampled.AsSpan(0, Columns);
+                    WeighRows(Sums.AsSpan(Near * Columns, Columns), Sums.AsSpan(Far * Columns, Columns), Y.Weight, Mixed);
+                    if (Opaque)
+                    {
+                        BlitRows.CopyAsOpaque(Mixed, Line);
+                    }
+                    else
+                    {
+                        OverRow(Mixed, Line, Weight);
                     }
                 }
             }
             finally
             {
                 ArrayPool<TexelPair>.Shared.Return(Samples);
+                if (Sums != null)
+                    ArrayPool<ulong>.Shared.Return(Sums);
+                if (Sampled != null)
+                    ArrayPool<uint>.Shared.Return(Sampled);
             }
         }
 
@@ -191,19 +246,140 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 Math.Clamp((int)((Position - Floor) * 256f + 0.5f), 0, 256));
         }
 
-        private static uint Bilinear(uint TopLeft, uint TopRight, uint BottomLeft, uint BottomRight, int Wx, int Wy)
-            => Lerp(TopLeft, TopRight, BottomLeft, BottomRight, 24, Wx, Wy) << 24 | Lerp(TopLeft, TopRight, BottomLeft, BottomRight, 16, Wx, Wy) << 16
-               | Lerp(TopLeft, TopRight, BottomLeft, BottomRight, 8, Wx, Wy) << 8 | Lerp(TopLeft, TopRight, BottomLeft, BottomRight, 0, Wx, Wy);
-
-        private static uint Lerp(uint TopLeft, uint TopRight, uint BottomLeft, uint BottomRight, int Shift, int Wx, int Wy)
+        private static int HeldRow(CompositorSurfaceCopy Surface, ReadOnlySpan<TexelPair> Across, ulong[] Sums, ref int FirstHeld, ref int SecondHeld,
+            int SourceRow, int Keep)
         {
-            int Upper = (int)(TopLeft >> Shift & 0xFF) * (256 - Wx) + (int)(TopRight >> Shift & 0xFF) * Wx;
-            int Lower = (int)(BottomLeft >> Shift & 0xFF) * (256 - Wx) + (int)(BottomRight >> Shift & 0xFF) * Wx;
-            return (uint)((Upper * (256 - Wy) + Lower * Wy + 32768) >> 16);
+            if (FirstHeld == SourceRow)
+                return 0;
+
+            if (SecondHeld == SourceRow)
+                return 1;
+
+            int Half = FirstHeld == Keep ? 1 : 0;
+            SampleRow(Surface.Pixels.AsSpan(SourceRow * Surface.Width, Surface.Width), Across, Sums.AsSpan(Half * Across.Length, Across.Length));
+            if (Half == 0)
+                FirstHeld = SourceRow;
+            else
+                SecondHeld = SourceRow;
+
+            return Half;
+        }
+
+        private static void SampleRow(ReadOnlySpan<uint> Texels, ReadOnlySpan<TexelPair> Across, Span<ulong> Sums)
+        {
+            for (int Index = 0; Index < Sums.Length; Index++)
+            {
+                TexelPair X = Across[Index];
+                Sums[Index] = Spread(Texels[X.Near]) * (ulong)(256 - X.Weight) + Spread(Texels[X.Far]) * (ulong)X.Weight;
+            }
+        }
+
+        private static ulong Spread(uint Value)
+        {
+            ulong Wide = (Value | (ulong)Value << 16) & 0x0000FFFF0000FFFF;
+            return (Wide | Wide << 8) & 0x00FF00FF00FF00FF;
+        }
+
+        // Weighs a sampled row against the one below it and rounds each channel to a byte.
+        private static void WeighRows(ReadOnlySpan<ulong> Upper, ReadOnlySpan<ulong> Lower, int Weight, Span<uint> Texels)
+        {
+            const ulong Pair = 0x0000FFFF0000FFFF;
+            const ulong Bytes = 0x000000FF000000FF;
+            const ulong Round = 0x0000800000008000;
+
+            uint Near = (uint)(256 - Weight);
+            uint Far = (uint)Weight;
+            int Count = Texels.Length;
+            ref ulong Up = ref MemoryMarshal.GetReference(Upper.Slice(0, Count));
+            ref ulong Down = ref MemoryMarshal.GetReference(Lower.Slice(0, Count));
+            ref uint To = ref MemoryMarshal.GetReference(Texels);
+            int Index = 0;
+
+            if (Vector128.IsHardwareAccelerated && BitConverter.IsLittleEndian)
+            {
+                Vector128<uint> NearWeight = Vector128.Create(Near);
+                Vector128<uint> FarWeight = Vector128.Create(Far);
+                Vector128<uint> Half = Vector128.Create(32768u);
+                for (; Index <= Count - 2; Index += 2)
+                {
+                    (Vector128<uint> UpLow, Vector128<uint> UpHigh) = Vector128.Widen(Vector128.LoadUnsafe(ref Up, (nuint)Index).AsUInt16());
+                    (Vector128<uint> DownLow, Vector128<uint> DownHigh) = Vector128.Widen(Vector128.LoadUnsafe(ref Down, (nuint)Index).AsUInt16());
+                    Vector128<uint> Low = (UpLow * NearWeight + DownLow * FarWeight + Half) >>> 16;
+                    Vector128<uint> High = (UpHigh * NearWeight + DownHigh * FarWeight + Half) >>> 16;
+                    Vector128<ushort> Words = Vector128.Narrow(Low, High);
+                    Unsafe.WriteUnaligned(ref Unsafe.As<uint, byte>(ref Unsafe.Add(ref To, Index)), Vector128.Narrow(Words, Words).AsUInt64().ToScalar());
+                }
+            }
+
+            for (; Index < Count; Index++)
+            {
+                ulong Above = Unsafe.Add(ref Up, Index);
+                ulong Below = Unsafe.Add(ref Down, Index);
+                ulong BlueRed = ((Above & Pair) * Near + (Below & Pair) * Far + Round) >> 16 & Bytes;
+                ulong GreenAlpha = ((Above >> 16 & Pair) * Near + (Below >> 16 & Pair) * Far + Round) >> 16 & Bytes;
+                Unsafe.Add(ref To, Index) = (uint)BlueRed | (uint)(BlueRed >> 16) | (uint)GreenAlpha << 8 | (uint)(GreenAlpha >> 8);
+            }
+        }
+
+        private static void OverRow(ReadOnlySpan<uint> Texels, Span<uint> Line, uint Weight)
+        {
+            int Index = 0;
+            if (Vector128.IsHardwareAccelerated)
+            {
+                ref uint From = ref MemoryMarshal.GetReference(Texels);
+                ref uint To = ref MemoryMarshal.GetReference(Line);
+                Vector128<ushort> Weights = Vector128.Create((ushort)Weight);
+                Vector128<ushort> Full = Vector128.Create((ushort)255);
+                Vector128<uint> Opaque = Vector128.Create(Black);
+                for (; Index <= Line.Length - Vector128<uint>.Count; Index += Vector128<uint>.Count)
+                {
+                    Vector128<uint> Texel = Vector128.LoadUnsafe(ref From, (nuint)Index);
+                    Vector128<uint> Under = Vector128.LoadUnsafe(ref To, (nuint)Index);
+                    if (Weight == 255 && Vector128.GreaterThanOrEqualAll(Texel, Opaque))
+                    {
+                        Texel.StoreUnsafe(ref To, (nuint)Index);
+                        continue;
+                    }
+
+                    Vector128<ushort> Low = LowChannels(Texel);
+                    Vector128<ushort> High = HighChannels(Texel);
+                    if (Weight != 255)
+                    {
+                        Low = Div255(Low * Weights);
+                        High = Div255(High * Weights);
+                    }
+
+                    Vector128<uint> Alpha = High.AsUInt32() >>> 16;
+                    Vector128<ushort> Rest = Full - (Alpha | Alpha << 16).AsUInt16();
+                    Low = Vector128.Min(Low + Div255(LowChannels(Under) * Rest), Full);
+                    High = Vector128.Min(High + Div255(HighChannels(Under) * Rest), Full);
+                    ((Low | High << 8).AsUInt32() | Opaque).StoreUnsafe(ref To, (nuint)Index);
+                }
+            }
+
+            for (; Index < Line.Length; Index++)
+                Line[Index] = Over(Texels[Index], Line[Index], Weight);
+        }
+
+        private static Vector128<ushort> LowChannels(Vector128<uint> Pixels) => Pixels.AsUInt16() & Vector128.Create((ushort)0xFF);
+
+        private static Vector128<ushort> HighChannels(Vector128<uint> Pixels) => (Pixels >>> 8).AsUInt16() & Vector128.Create((ushort)0xFF);
+
+        // (Value + 127) / 255 for a value up to 255 * 255.
+        private static Vector128<ushort> Div255(Vector128<ushort> Value)
+        {
+            Vector128<ushort> Rounded = Value + Vector128.Create((ushort)127);
+            return (Rounded + Vector128<ushort>.One + (Rounded >>> 8)) >>> 8;
         }
 
         private static uint Over(uint Texel, uint Pixel, uint Weight)
         {
+            if (Texel >= Black && Weight == 255)
+                return Texel;
+
+            if (Texel == 0)
+                return Black | Pixel;
+
             uint Alpha = ((Texel >> 24) * Weight + 127) / 255;
             uint Rest = 255 - Alpha;
             uint R = Math.Min(((Texel >> 16 & 0xFF) * Weight + 127) / 255 + ((Pixel >> 16 & 0xFF) * Rest + 127) / 255, 255);

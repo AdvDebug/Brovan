@@ -35,7 +35,8 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             }
 
             int Count = SourceWidth * SourceHeight;
-            uint[] Pixels = ArrayPool<uint>.Shared.Rent(Count);
+            uint[] Pixels = Win32kHelper.RentWindowBlock(Instance, DestDc, Count, out bool ForWindow, out bool Pooled);
+            bool Handed = false;
             bool Rendered;
             try
             {
@@ -58,11 +59,20 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 }
 
                 Mirror(Block, SourceWidth, SourceHeight, MirrorX, MirrorY);
-                Rendered = Win32kHelper.BlitBlockToDc(Instance, DestDc, X, Y, Width, Height, Block, SourceWidth, SourceHeight, Rop);
+                if (ForWindow)
+                {
+                    Handed = true;
+                    Rendered = Win32kHelper.BlitOwnedBlockToDc(Instance, DestDc, X, Y, Width, Height, Pixels, Pooled, SourceWidth, SourceHeight, Rop);
+                }
+                else
+                {
+                    Rendered = Win32kHelper.BlitBlockToDc(Instance, DestDc, X, Y, Width, Height, Block, SourceWidth, SourceHeight, Rop);
+                }
             }
             finally
             {
-                ArrayPool<uint>.Shared.Return(Pixels);
+                if (!Handed && Pooled)
+                    ArrayPool<uint>.Shared.Return(Pixels);
             }
 
             Instance.SetLastWinError(Rendered ? Win32kHelper.ERROR_SUCCESS : Win32kHelper.ERROR_INVALID_HANDLE);
@@ -99,12 +109,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             if (MirrorY)
             {
                 for (int Top = 0, Bottom = Height - 1; Top < Bottom; Top++, Bottom--)
-                {
-                    Span<uint> Upper = Block.Slice(Top * Width, Width);
-                    Span<uint> Lower = Block.Slice(Bottom * Width, Width);
-                    for (int i = 0; i < Width; i++)
-                        (Upper[i], Lower[i]) = (Lower[i], Upper[i]);
-                }
+                    ShapeRows.Swap(Block.Slice(Top * Width, Width), Block.Slice(Bottom * Width, Width));
             }
         }
     }

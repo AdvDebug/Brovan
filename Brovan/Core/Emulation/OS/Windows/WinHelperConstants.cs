@@ -2029,7 +2029,9 @@ namespace Brovan.Core.Emulation.OS.Windows
                 if (Text != null && Id != null && Text.Length == Id.Length + 5 && Text.AsSpan(5).SequenceEqual(Id))
                     return Text;
 
-                return ObjectIdText = $"FILE_{Id}";
+                Text = $"FILE_{Id}";
+                Volatile.Write(ref ObjectIdText, Text);
+                return Text;
             }
         }
 
@@ -2663,10 +2665,10 @@ namespace Brovan.Core.Emulation.OS.Windows
         {
             private int Value;
 
-            internal int Count => System.Threading.Volatile.Read(ref Value);
+            internal int Count => Volatile.Read(ref Value);
             internal bool Any => Count != 0;
-            internal void Add() => System.Threading.Interlocked.Increment(ref Value);
-            internal void Remove() => System.Threading.Interlocked.Decrement(ref Value);
+            internal void Add() => Interlocked.Increment(ref Value);
+            internal void Remove() => Interlocked.Decrement(ref Value);
         }
 
         private PaintCandidateCount PaintCandidates;

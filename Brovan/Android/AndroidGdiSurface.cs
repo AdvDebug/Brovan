@@ -1,6 +1,7 @@
 using System;
 using System.Buffers;
 using System.Collections.Generic;
+using System.Runtime.InteropServices;
 using Brovan.Core.Emulation.OS.SharedHelpers;
 using Brovan.Core.Emulation.OS.Windows.Win32k;
 using Brovan.Core.Settings;
@@ -282,20 +283,56 @@ namespace Brovan.Android
             int clippedRight = Math.Min(right, target.ClipRight);
             int clippedBottom = Math.Min(bottom, target.ClipBottom);
 
-            for (int y = clippedTop; y < clippedBottom; y++)
+            int span = clippedRight - clippedLeft;
+            if (span <= 0 || clippedBottom <= clippedTop)
+                return;
+
+            bool unscaled = sourceWidth == width;
+            bool blend = primitive.Blend;
+            uint[] gathered = unscaled ? null : ArrayPool<uint>.Shared.Rent(span);
+            uint[] under = blend ? ArrayPool<uint>.Shared.Rent(span) : null;
+            int[] map = unscaled ? null : ArrayPool<int>.Shared.Rent(span);
+            try
             {
-                int sourceRow = (int)((long)(y - top) * sourceHeight / height);
-                int row = y * target.Width;
+                if (!unscaled)
+                    BlitRows.FillColumnMap(map.AsSpan(0, span), clippedLeft - left, width, sourceWidth);
 
-                for (int x = clippedLeft; x < clippedRight; x++)
+                for (int y = clippedTop; y < clippedBottom; y++)
                 {
-                    int sourceColumn = (int)((long)(x - left) * sourceWidth / width);
-                    uint pixel = pixels[(sourceRow * sourceWidth) + sourceColumn];
-                    if (primitive.Blend)
-                        pixel = HostColor.Blend(primitive.BlendFunction, pixel, SwapRedBlue(unchecked((uint)target.Pixels[row + x])));
+                    int sourceRow = (int)((long)(y - top) * sourceHeight / height);
+                    ReadOnlySpan<uint> sourceLine = pixels.AsSpan(sourceRow * sourceWidth, sourceWidth);
+                    ReadOnlySpan<uint> line;
+                    if (unscaled)
+                    {
+                        line = sourceLine.Slice(clippedLeft - left, span);
+                    }
+                    else
+                    {
+                        BlitRows.Gather(sourceLine, map.AsSpan(0, span), gathered.AsSpan(0, span));
+                        line = gathered.AsSpan(0, span);
+                    }
 
-                    target.Pixels[row + x] = unchecked((int)(0xFF000000u | SwapRedBlue(pixel)));
+                    Span<int> targetLine = target.Pixels.AsSpan(y * target.Width + clippedLeft, span);
+                    if (!blend)
+                    {
+                        BlitRows.CopyAsOpaqueAbgr(line, targetLine);
+                        continue;
+                    }
+
+                    Span<uint> below = under.AsSpan(0, span);
+                    BlitRows.CopyAsOpaqueAbgr(MemoryMarshal.Cast<int, uint>(targetLine), MemoryMarshal.Cast<uint, int>(below));
+                    HostColor.BlendRow(primitive.BlendFunction, line, below, below);
+                    BlitRows.CopyAsOpaqueAbgr(below, targetLine);
                 }
+            }
+            finally
+            {
+                if (gathered != null)
+                    ArrayPool<uint>.Shared.Return(gathered);
+                if (under != null)
+                    ArrayPool<uint>.Shared.Return(under);
+                if (map != null)
+                    ArrayPool<int>.Shared.Return(map);
             }
         }
 
@@ -450,12 +487,13 @@ namespace Brovan.Android
             right = Math.Min(right, target.ClipRight);
             bottom = Math.Min(bottom, target.ClipBottom);
 
+            if (left >= right)
+                return;
+
+            int span = right - left;
+
             for (int y = top; y < bottom; y++)
-            {
-                int row = y * target.Width;
-                for (int x = left; x < right; x++)
-                    target.Pixels[row + x] = color;
-            }
+                target.Pixels.AsSpan((y * target.Width) + left, span).Fill(color);
         }
 
         private static void StrokeRectangle(WindowBuffer target, int left, int top, int right, int bottom, int color, int thickness)

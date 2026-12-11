@@ -2,6 +2,7 @@ using System;
 using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.Runtime.InteropServices;
+using System.Runtime.Intrinsics;
 using System.Threading;
 
 namespace Brovan.Core.Emulation.OS.SharedHelpers
@@ -982,6 +983,63 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
             return result;
         }
 
+        public static void BlendRow(uint function, ReadOnlySpan<uint> source, ReadOnlySpan<uint> destination, Span<uint> result)
+        {
+            int count = result.Length;
+            if (source.Length < count || destination.Length < count)
+                throw new ArgumentException("A blended row is shorter than its result.", nameof(result));
+
+            int column = 0;
+            if (Vector128.IsHardwareAccelerated)
+            {
+                ref uint from = ref MemoryMarshal.GetReference(source);
+                ref uint under = ref MemoryMarshal.GetReference(destination);
+                ref uint to = ref MemoryMarshal.GetReference(result);
+                uint constant = (function >> 16) & 0xFF;
+                bool sourceAlpha = (function >> 24 & AlphaFormatSourceAlpha) != 0;
+                Vector128<ushort> weight = Vector128.Create((ushort)constant);
+                Vector128<ushort> rest = Vector128.Create((ushort)(255 - constant));
+                Vector128<uint> full = Vector128.Create(255u);
+                for (; column <= count - Vector128<uint>.Count; column += Vector128<uint>.Count)
+                {
+                    Vector128<uint> pixels = Vector128.LoadUnsafe(ref from, (nuint)column);
+                    Vector128<uint> below = Vector128.LoadUnsafe(ref under, (nuint)column);
+                    Vector128<uint> blended;
+                    if (!sourceAlpha)
+                    {
+                        Vector128<ushort> low = Div255(Low(pixels) * weight + Low(below) * rest);
+                        Vector128<ushort> high = Div255(High(pixels) * weight + High(below) * rest);
+                        blended = (low | high << 8).AsUInt32();
+                    }
+                    else
+                    {
+                        Vector128<uint> scaled = constant == 255 ? pixels : Scale(pixels, weight);
+                        Vector128<uint> left = full - (scaled >>> 24);
+                        blended = scaled + Scale(below, (left | left << 16).AsUInt16());
+                    }
+
+                    blended.StoreUnsafe(ref to, (nuint)column);
+                }
+            }
+
+            for (; column < count; column++)
+                result[column] = Blend(function, source[column], destination[column]);
+        }
+
+        private static Vector128<ushort> Low(Vector128<uint> pixels) => pixels.AsUInt16() & Vector128.Create((ushort)0xFF);
+
+        private static Vector128<ushort> High(Vector128<uint> pixels) => (pixels >>> 8).AsUInt16() & Vector128.Create((ushort)0xFF);
+
+        private static Vector128<uint> Scale(Vector128<uint> pixels, Vector128<ushort> factor)
+            => (Div255(Low(pixels) * factor) | Div255(High(pixels) * factor) << 8).AsUInt32();
+
+        // (value + 127) / 255 for a value up to 255 * 255.
+        private static Vector128<ushort> Div255(Vector128<ushort> value)
+        {
+            Vector128<ushort> rounded = value + Vector128.Create((ushort)127);
+            return (rounded + Vector128<ushort>.One + (rounded >>> 8)) >>> 8;
+        }
+
         private static uint Div255(uint value) => (value + 127) / 255;
     }
 
@@ -1279,11 +1337,41 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
             {
                 ReadOnlySpan<uint> source = update.Pixels.AsSpan((row - update.DirtyTop) * update.DirtyWidth + left - update.DirtyLeft, right - left);
                 Span<uint> destination = target.Slice(row * update.Width + left, right - left);
-                for (int i = 0; i < source.Length; i++)
+                ApplyRow(source, destination, keyed, keyRgb, opaque);
+            }
+        }
+
+        internal static void ApplyRow(ReadOnlySpan<uint> source, Span<uint> destination, bool keyed, uint keyRgb, uint opaque)
+        {
+            if (!keyed && opaque == 0)
+            {
+                source.CopyTo(destination);
+                return;
+            }
+
+            int i = 0;
+            if (Vector128.IsHardwareAccelerated)
+            {
+                ref uint from = ref MemoryMarshal.GetReference(source);
+                ref uint to = ref MemoryMarshal.GetReference(destination);
+                Vector128<uint> key = Vector128.Create(keyRgb);
+                Vector128<uint> colour = Vector128.Create(0x00FFFFFFu);
+                Vector128<uint> bits = Vector128.Create(opaque);
+                for (; i <= source.Length - Vector128<uint>.Count; i += Vector128<uint>.Count)
                 {
-                    uint pixel = source[i];
-                    destination[i] = keyed && (pixel & 0x00FFFFFF) == keyRgb ? 0 : pixel | opaque;
+                    Vector128<uint> pixels = Vector128.LoadUnsafe(ref from, (nuint)i);
+                    Vector128<uint> result = pixels | bits;
+                    if (keyed)
+                        result = Vector128.AndNot(result, Vector128.Equals(pixels & colour, key));
+
+                    result.StoreUnsafe(ref to, (nuint)i);
                 }
+            }
+
+            for (; i < source.Length; i++)
+            {
+                uint pixel = source[i];
+                destination[i] = keyed && (pixel & 0x00FFFFFF) == keyRgb ? 0 : pixel | opaque;
             }
         }
     }

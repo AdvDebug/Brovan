@@ -168,17 +168,17 @@ namespace Brovan.Tests
             Assert.Equal(0, Counter.Count);
         }
 
-        private static void OldDropTimersOfGoneWindows(List<Win32kTimer> Timers, Dictionary<ulong, WinWindow> Windows)
+        private static void TwoPassDropTimersOfGoneWindows(List<Win32kTimer> Timers, Dictionary<ulong, WinWindow> Windows)
         {
             for (int i = Timers.Count - 1; i >= 0; i--)
             {
                 ulong Hwnd = Timers[i].Hwnd;
-                if (Hwnd != 0 && OldGetWindow(Windows, Hwnd) == null)
+                if (Hwnd != 0 && TwoPassGetWindow(Windows, Hwnd) == null)
                     Timers.RemoveAt(i);
             }
         }
 
-        private static WinWindow OldGetWindow(Dictionary<ulong, WinWindow> Windows, ulong Hwnd)
+        private static WinWindow TwoPassGetWindow(Dictionary<ulong, WinWindow> Windows, ulong Hwnd)
         {
             if (Hwnd == 0)
                 return null;
@@ -186,25 +186,25 @@ namespace Brovan.Tests
             return Windows.TryGetValue(Hwnd, out WinWindow Window) ? Window : null;
         }
 
-        private static bool OldOwnedByThread(Dictionary<ulong, WinWindow> Windows, ulong Hwnd, uint ThreadId)
+        private static bool TwoPassOwnedByThread(Dictionary<ulong, WinWindow> Windows, ulong Hwnd, uint ThreadId)
         {
             if (Hwnd == 0 || ThreadId == 0)
                 return true;
 
-            WinWindow Window = OldGetWindow(Windows, Hwnd);
+            WinWindow Window = TwoPassGetWindow(Windows, Hwnd);
             return Window == null || Win32kHelper.OwnedByThread(Window, ThreadId);
         }
 
-        private static bool OldTimerOwnedByThread(Dictionary<ulong, WinWindow> Windows, Win32kTimer Timer, uint ThreadId)
+        private static bool TwoPassTimerOwnedByThread(Dictionary<ulong, WinWindow> Windows, Win32kTimer Timer, uint ThreadId)
         {
             return Timer.Hwnd != 0
-                ? OldOwnedByThread(Windows, Timer.Hwnd, ThreadId)
+                ? TwoPassOwnedByThread(Windows, Timer.Hwnd, ThreadId)
                 : ThreadId == 0 || Timer.ThreadId == 0 || Timer.ThreadId == ThreadId;
         }
 
-        private static Win32kTimer OldFindDueTimer(List<Win32kTimer> Timers, Dictionary<ulong, WinWindow> Windows, ulong HwndFilter, uint ThreadId, long Now)
+        private static Win32kTimer TwoPassFindDueTimer(List<Win32kTimer> Timers, Dictionary<ulong, WinWindow> Windows, ulong HwndFilter, uint ThreadId, long Now)
         {
-            OldDropTimersOfGoneWindows(Timers, Windows);
+            TwoPassDropTimersOfGoneWindows(Timers, Windows);
             Win32kTimer Earliest = null;
 
             foreach (Win32kTimer Timer in Timers)
@@ -212,7 +212,7 @@ namespace Brovan.Tests
                 if (HwndFilter != 0 && Timer.Hwnd != HwndFilter)
                     continue;
 
-                if (!OldTimerOwnedByThread(Windows, Timer, ThreadId))
+                if (!TwoPassTimerOwnedByThread(Windows, Timer, ThreadId))
                     continue;
 
                 if (Timer.Due > Now)
@@ -225,9 +225,9 @@ namespace Brovan.Tests
             return Earliest;
         }
 
-        private static long OldGetNextTimerDue(List<Win32kTimer> Timers, Dictionary<ulong, WinWindow> Windows, ulong HwndFilter, uint ThreadId)
+        private static long TwoPassGetNextTimerDue(List<Win32kTimer> Timers, Dictionary<ulong, WinWindow> Windows, ulong HwndFilter, uint ThreadId)
         {
-            OldDropTimersOfGoneWindows(Timers, Windows);
+            TwoPassDropTimersOfGoneWindows(Timers, Windows);
 
             long Earliest = -1;
             foreach (Win32kTimer Timer in Timers)
@@ -235,7 +235,7 @@ namespace Brovan.Tests
                 if (HwndFilter != 0 && Timer.Hwnd != HwndFilter)
                     continue;
 
-                if (!OldTimerOwnedByThread(Windows, Timer, ThreadId))
+                if (!TwoPassTimerOwnedByThread(Windows, Timer, ThreadId))
                     continue;
 
                 if (Earliest == -1 || Timer.Due < Earliest)
@@ -315,18 +315,19 @@ namespace Brovan.Tests
                 uint ThreadId = (uint)Rng.Next(0, 4);
                 long Now = Rng.Next(-2, 45);
 
-                List<Win32kTimer> Old = new List<Win32kTimer>(Shape);
-                List<Win32kTimer> New = new List<Win32kTimer>(Shape);
-                Assert.Same(OldFindDueTimer(Old, Windows, HwndFilter, ThreadId, Now), Win32kHelper.FindDueTimer(New, Windows, HwndFilter, ThreadId, Now));
-                Assert.Equal(Old, New);
+                List<Win32kTimer> Reference = new List<Win32kTimer>(Shape);
+                List<Win32kTimer> OnePass = new List<Win32kTimer>(Shape);
+                Assert.Same(TwoPassFindDueTimer(Reference, Windows, HwndFilter, ThreadId, Now), Win32kHelper.FindDueTimer(OnePass, Windows, HwndFilter, ThreadId, Now));
+                Assert.Equal(Reference, OnePass);
 
-                Old = new List<Win32kTimer>(Shape);
-                New = new List<Win32kTimer>(Shape);
-                Assert.Equal(OldGetNextTimerDue(Old, Windows, HwndFilter, ThreadId), Win32kHelper.GetNextTimerDue(New, Windows, HwndFilter, ThreadId));
-                Assert.Equal(Old, New);
+                Reference = new List<Win32kTimer>(Shape);
+                OnePass = new List<Win32kTimer>(Shape);
+                Assert.Equal(TwoPassGetNextTimerDue(Reference, Windows, HwndFilter, ThreadId), Win32kHelper.GetNextTimerDue(OnePass, Windows, HwndFilter, ThreadId));
+                Assert.Equal(Reference, OnePass);
             }
         }
 
+        // DrainHostEvents returns early when HasPending is false.
         [Fact]
         public void HasPendingCoversEverythingADrainTakes()
         {
