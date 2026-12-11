@@ -63,7 +63,7 @@ Yes. Windows programs need the real Windows system files, and Brovan does not in
 
 ### Is it safe to run programs I do not trust?
 
-Programs cannot change your files or reach the internet unless you allow it, but on a Windows host they can still **read** your files. Brovan itself is mostly written in memory-safe C#. [The sandbox answer](#how-does-brovan-sandbox-programs) below has the details.
+Programs cannot change your files or reach the internet unless you allow it, but on a Windows host they can still **read** your files. Brovan itself is mostly written in memory-safe C#. On Android, a program you set to **Fast, unprotected** is outside the sandbox, so use that only for programs you trust. [The sandbox answer](#how-does-brovan-sandbox-programs) below has the details.
 
 ### Where are my saves?
 
@@ -93,7 +93,7 @@ flowchart LR
     B --> G["GPU: Vulkan (BrovVulk)"]
 ```
 
-Brovan implements the NT kernel and win32k system calls, and the services that programs talk to, such as CSRSS, RPCSS, the console, audio and the Steam client. The program's own code runs on Unicorn, which emulates the CPU on any host and supports every analysis feature, or on the real CPU through Windows Hypervisor Platform or KVM, which is much faster but leaves some analysis features out.
+Brovan implements the NT kernel and win32k system calls, and the services that programs talk to, such as CSRSS, RPCSS, the console, audio and the Steam client. The program's own code runs on Unicorn, which emulates the CPU on any host and supports every analysis feature, or on the real CPU through Windows Hypervisor Platform or KVM, which is much faster but leaves some analysis features out. On Android, FEX can also translate the program's x86 code to Arm, which is much faster than Unicorn there.
 
 ### How does Brovan compare to other tools?
 
@@ -133,8 +133,9 @@ Each has its place. Qiling offers a Python API and many CPU architectures. Brova
 | **Network** | By default a program can only connect to your own computer. `--net=full` allows everything, `--net=none` blocks even local connections, and `--net-allow=<ip>` allows one more address. Steam games get Steam only with `--net=full`, because Steam's own connections cannot be filtered. |
 | **Processes** | When a Windows program starts another program, that one runs in its own Brovan instance, in the same sandbox. Linux programs cannot start new processes yet. |
 | **Drivers** | Brovan does not load kernel drivers, so a program cannot install one. |
+| **CPU engine** | Unicorn, WHP and KVM keep the program's code away from Brovan's own memory. On Android, FEX does the same by default (**Fast, protected**). **Fast, unprotected** is faster, but the program can then read and change everything Brovan holds, including your other programs and their saved data, and it can go online whatever the network setting says. It is set for one program at a time, Brovan asks before turning it on, and your other apps stay out of its reach. |
 | **Console** | Escape sequences that could take over your terminal are filtered. Normal colors and text styling still work. |
-| **Memory safety** | Brovan's kernel, its services and the host side of the Vulkan bridge are written in C#. The .NET runtime checks every array index, cast and object reference, so buffer overflows and use-after-free bugs, the kind that often break sandboxes written in C or C++, are very unlikely there. A small share of the code works with memory directly for speed, as does the CPU emulator, Unicorn, which is written in C. The Vulkan bridge and the file parsers are also fuzz-tested every night. |
+| **Memory safety** | Brovan's kernel, its services and the host side of the Vulkan bridge are written in C#. The .NET runtime checks every array index, cast and object reference, so buffer overflows and use-after-free bugs, the kind that often break sandboxes written in C or C++, are very unlikely there. A small share of the code works with memory directly for speed, as do the CPU engines, Unicorn in C and FEX in C++. The Vulkan bridge and the file parsers are also fuzz-tested every night. |
 
 > [!TIP]
 > Studying real malware? Analysts usually add a second layer to any sandbox, such as a virtual machine or a spare PC. That is standard practice, and it works with Brovan too.

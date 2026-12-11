@@ -33,7 +33,7 @@ Brovan runs Windows programs and games in a sandbox, on Windows, Linux and Andro
 <table>
   <tr>
     <td width="33%" valign="top"><b>Play</b><br/>Windows games on your own GPU, even on Android.<br/><a href="#get-started">Get started</a></td>
-    <td width="33%" valign="top"><b>Try safely</b><br/>Programs cannot change your files or go online unless you let them.<br/><a href="FAQ.md#how-does-brovan-sandbox-programs">How the sandbox works</a></td>
+    <td width="33%" valign="top"><b>Try safely</b><br/>Programs cannot change your files or go online unless you let them, or you turn off their protection on Android.<br/><a href="FAQ.md#how-does-brovan-sandbox-programs">How the sandbox works</a></td>
     <td width="33%" valign="top"><b>Analyze</b><br/>See every system call and API call, and stop or change any of them.<br/><a href="#for-researchers">For researchers</a></td>
   </tr>
 </table>
@@ -79,7 +79,7 @@ Brovan works at the system call level. The real Windows DLLs run inside the gues
 - **Control:** rules that allow, deny or rewrite system calls, and ghost patches the program cannot see
 - **Network:** traffic capture to PCAP, with loopback-only access by default
 - **Inputs:** 64-bit and 32-bit PE, 64-bit ELF, memory dumps and raw shellcode
-- **Backends:** Unicorn on any host, with the full analysis toolset, or WHP on Windows and KVM on Linux for speed
+- **Backends:** Unicorn on any host, with the full analysis toolset, WHP on Windows and KVM on Linux for speed, and FEX on Android, which translates the program's x86 code to Arm
 
 <p align="center"><img src="docs/images/debugger.png" alt="Brovan stopped at a breakpoint on NtCreateFile" width="100%" /><br/><sub>A breakpoint on <code>ntdll!NtCreateFile</code>, with the disassembly at that address</sub></p>
 
@@ -95,6 +95,7 @@ Bug reports, fixes and new system calls are all welcome. [CONTRIBUTING.md](CONTR
 
 - [Iced](https://github.com/icedland/iced) for disassembly and assembly.
 - [Unicorn Engine](https://github.com/unicorn-engine/unicorn) for the core emulator.
+- [FEX](https://github.com/FEX-Emu/FEX) for the fast CPU engine on Android.
 - [DXVK](https://github.com/doitsujin/dxvk) for Direct3D on top of Vulkan.
 - [Mesa](https://www.mesa3d.org) for Zink, which gives Windows programs OpenGL.
 - [clvk](https://github.com/kpet/clvk) and [clspv](https://github.com/google/clspv) for OpenCL, built with [LLVM](https://github.com/llvm/llvm-project), [SPIRV-Tools](https://github.com/KhronosGroup/SPIRV-Tools) and [SPIRV-LLVM-Translator](https://github.com/KhronosGroup/SPIRV-LLVM-Translator).
