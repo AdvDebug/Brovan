@@ -984,6 +984,7 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
             return result;
         }
 
+        // The result can be the source or the destination row.
         public static void BlendRow(uint function, ReadOnlySpan<uint> source, ReadOnlySpan<uint> destination, Span<uint> result)
         {
             int count = result.Length;
@@ -993,9 +994,6 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
             int column = 0;
             if (Vector128.IsHardwareAccelerated)
             {
-                ref uint from = ref MemoryMarshal.GetReference(source);
-                ref uint under = ref MemoryMarshal.GetReference(destination);
-                ref uint to = ref MemoryMarshal.GetReference(result);
                 uint constant = (function >> 16) & 0xFF;
                 bool sourceAlpha = (function >> 24 & AlphaFormatSourceAlpha) != 0;
                 Vector128<ushort> weight = Vector128.Create((ushort)constant);
@@ -1003,8 +1001,8 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                 Vector128<uint> full = Vector128.Create(255u);
                 for (; column <= count - Vector128<uint>.Count; column += Vector128<uint>.Count)
                 {
-                    Vector128<uint> pixels = Vector128.LoadUnsafe(ref from, (nuint)column);
-                    Vector128<uint> below = Vector128.LoadUnsafe(ref under, (nuint)column);
+                    Vector128<uint> pixels = Vector128.Create(source.Slice(column, Vector128<uint>.Count));
+                    Vector128<uint> below = Vector128.Create(destination.Slice(column, Vector128<uint>.Count));
                     Vector128<uint> blended;
                     if (!sourceAlpha)
                     {
@@ -1019,7 +1017,7 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                         blended = scaled + Scale(below, (left | left << 16).AsUInt16());
                     }
 
-                    blended.StoreUnsafe(ref to, (nuint)column);
+                    blended.CopyTo(result.Slice(column, Vector128<uint>.Count));
                 }
             }
 
@@ -1354,19 +1352,17 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
             int i = 0;
             if (Vector128.IsHardwareAccelerated)
             {
-                ref uint from = ref MemoryMarshal.GetReference(source);
-                ref uint to = ref MemoryMarshal.GetReference(destination);
                 Vector128<uint> key = Vector128.Create(keyRgb);
                 Vector128<uint> colour = Vector128.Create(0x00FFFFFFu);
                 Vector128<uint> bits = Vector128.Create(opaque);
                 for (; i <= source.Length - Vector128<uint>.Count; i += Vector128<uint>.Count)
                 {
-                    Vector128<uint> pixels = Vector128.LoadUnsafe(ref from, (nuint)i);
+                    Vector128<uint> pixels = Vector128.Create(source.Slice(i, Vector128<uint>.Count));
                     Vector128<uint> result = pixels | bits;
                     if (keyed)
                         result = Vector128.AndNot(result, Vector128.Equals(pixels & colour, key));
 
-                    result.StoreUnsafe(ref to, (nuint)i);
+                    result.CopyTo(destination.Slice(i, Vector128<uint>.Count));
                 }
             }
 

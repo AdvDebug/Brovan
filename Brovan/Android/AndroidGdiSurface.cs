@@ -283,15 +283,17 @@ namespace Brovan.Android
             int clippedRight = Math.Min(right, target.ClipRight);
             int clippedBottom = Math.Min(bottom, target.ClipBottom);
 
-            int span = clippedRight - clippedLeft;
-            if (span <= 0 || clippedBottom <= clippedTop)
+            // The difference can wrap when the clip is empty.
+            if (clippedLeft >= clippedRight || clippedTop >= clippedBottom)
                 return;
 
+            int span = clippedRight - clippedLeft;
             bool unscaled = sourceWidth == width;
             bool blend = primitive.Blend;
-            uint[] gathered = unscaled ? null : ArrayPool<uint>.Shared.Rent(span);
-            uint[] under = blend ? ArrayPool<uint>.Shared.Rent(span) : null;
-            int[] map = unscaled ? null : ArrayPool<int>.Shared.Rent(span);
+            bool pooled = (ulong)span * sizeof(uint) <= MemoryBudget.PooledIoBytes;
+            uint[] gathered = unscaled ? null : pooled ? ArrayPool<uint>.Shared.Rent(span) : new uint[span];
+            uint[] under = !blend ? null : pooled ? ArrayPool<uint>.Shared.Rent(span) : new uint[span];
+            int[] map = unscaled ? null : pooled ? ArrayPool<int>.Shared.Rent(span) : new int[span];
             try
             {
                 if (!unscaled)
@@ -319,6 +321,7 @@ namespace Brovan.Android
                         continue;
                     }
 
+                    // No color channel of a blend reads the alpha under it.
                     Span<uint> below = under.AsSpan(0, span);
                     BlitRows.CopyAsOpaqueAbgr(MemoryMarshal.Cast<int, uint>(targetLine), MemoryMarshal.Cast<uint, int>(below));
                     HostColor.BlendRow(primitive.BlendFunction, line, below, below);
@@ -327,12 +330,15 @@ namespace Brovan.Android
             }
             finally
             {
-                if (gathered != null)
-                    ArrayPool<uint>.Shared.Return(gathered);
-                if (under != null)
-                    ArrayPool<uint>.Shared.Return(under);
-                if (map != null)
-                    ArrayPool<int>.Shared.Return(map);
+                if (pooled)
+                {
+                    if (gathered != null)
+                        ArrayPool<uint>.Shared.Return(gathered);
+                    if (under != null)
+                        ArrayPool<uint>.Shared.Return(under);
+                    if (map != null)
+                        ArrayPool<int>.Shared.Return(map);
+                }
             }
         }
 
@@ -487,11 +493,11 @@ namespace Brovan.Android
             right = Math.Min(right, target.ClipRight);
             bottom = Math.Min(bottom, target.ClipBottom);
 
+            // The difference can wrap when the clip is empty.
             if (left >= right)
                 return;
 
             int span = right - left;
-
             for (int y = top; y < bottom; y++)
                 target.Pixels.AsSpan((y * target.Width) + left, span).Fill(color);
         }

@@ -7,6 +7,8 @@ using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
 using Brovan.Core.Emulation.OS.Windows.Win32k;
+using Brovan.Core.Settings;
+using System.Runtime.Intrinsics;
 
 namespace Brovan.Core.Emulation.OS.SharedHelpers
 {
@@ -730,6 +732,8 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
         private IntPtr _storeGc;
         private GdiClipRect[] _gcClip;
         private IntPtr _fontStruct;
+        private readonly TextMaskCache _textMasks = new TextMaskCache();
+        private readonly HostFontPool _fontPool = new HostFontPool();
         private IntPtr _rasterPixmap;
         private IntPtr _rasterGc;
         private int _rasterWidth;
@@ -1757,6 +1761,10 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                     _storeGc = IntPtr.Zero;
                 }
 
+                while (_fontPool.TryTakeUnused(out IntPtr unused))
+                    X11.XFreeFont(_xDisplay, unused);
+
+                _textMasks.Clear();
                 ReleaseRasterSurface();
                 _pixelCache.Clear();
                 X11.XCloseDisplay(_xDisplay);
@@ -2306,28 +2314,53 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
             if (visual == IntPtr.Zero)
                 return;
 
+            if (width == sourceWidth && height == sourceHeight && !primitive.Blend)
+            {
+                fixed (uint* own = pixels)
+                {
+                    IntPtr direct = X11.XCreateImage(_xDisplay, visual, depth, X11.ZPixmap, 0, own, (uint)width, (uint)height, 32, 0);
+                    if (direct == IntPtr.Zero)
+                        return;
+
+                    SetGraphicsFunction(gc, X11.GXcopy);
+                    X11.XPutImage(_xDisplay, windowHandle, gc, direct, 0, 0, primitive.X1, primitive.Y1, (uint)width, (uint)height);
+
+                    // XDestroyImage frees Data.
+                    ((X11.XImage*)direct)->Data = IntPtr.Zero;
+                    DestroyImage(direct);
+                }
+
+                return;
+            }
+
             // XPutImage does not scale.
             nuint bytes = (nuint)((long)width * height * sizeof(uint));
             uint* data = (uint*)NativeMemory.Alloc(bytes);
 
-            int[] map = width == sourceWidth ? null : ArrayPool<int>.Shared.Rent(width);
-            if (map != null)
-                BlitRows.FillColumnMap(map.AsSpan(0, width), 0, width, sourceWidth);
-
-            for (int row = 0; row < height; row++)
+            bool pooled = (ulong)width * sizeof(int) <= MemoryBudget.PooledIoBytes;
+            int[] map = width == sourceWidth ? null : pooled ? ArrayPool<int>.Shared.Rent(width) : new int[width];
+            try
             {
-                int sourceRow = height == sourceHeight ? row : (int)((long)row * sourceHeight / height);
-                ReadOnlySpan<uint> sourceLine = pixels.AsSpan(sourceRow * sourceWidth, sourceWidth);
-                Span<uint> target = new Span<uint>(data + (long)row * width, width);
+                if (map != null)
+                    BlitRows.FillColumnMap(map.AsSpan(0, width), 0, width, sourceWidth);
 
-                if (map == null)
-                    sourceLine.CopyTo(target);
-                else
-                    BlitRows.Gather(sourceLine, map.AsSpan(0, width), target);
+                for (int row = 0; row < height; row++)
+                {
+                    int sourceRow = height == sourceHeight ? row : (int)((long)row * sourceHeight / height);
+                    ReadOnlySpan<uint> sourceLine = pixels.AsSpan(sourceRow * sourceWidth, sourceWidth);
+                    Span<uint> target = new Span<uint>(data + (long)row * width, width);
+
+                    if (map == null)
+                        sourceLine.CopyTo(target);
+                    else
+                        BlitRows.Gather(sourceLine, map.AsSpan(0, width), target);
+                }
             }
-
-            if (map != null)
-                ArrayPool<int>.Shared.Return(map);
+            finally
+            {
+                if (map != null && pooled)
+                    ArrayPool<int>.Shared.Return(map);
+            }
 
             int putLeft = 0, putTop = 0, putWidth = width, putHeight = height;
             if (primitive.Blend && !BlendWithWindow(windowHandle, primitive, data, width, height, out putLeft, out putTop, out putWidth, out putHeight))
@@ -2582,7 +2615,21 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                 return false;
 
             IntPtr fontStruct = ResolveFont(font);
-            if (fontStruct == IntPtr.Zero || !EnsureRasterSurface(width, height, out IntPtr pixmap, out IntPtr gc))
+            if (fontStruct == IntPtr.Zero)
+                return false;
+
+            uint foreground = HostColor.FromColorRef(textColor);
+            uint background = HostColor.FromColorRef(backColor);
+
+            if (_textMasks.TryGet(fontStruct, text, width, height, x, y, out uint[] mask))
+            {
+                for (int row = 0; row < height; row++)
+                    TextRows.Cover(mask.AsSpan(row * width, width), pixels.Slice(row * width, width), foreground, background, opaque);
+
+                return true;
+            }
+
+            if (!EnsureRasterSurface(width, height, out IntPtr pixmap, out IntPtr gc))
                 return false;
 
             X11.XFontStruct metrics = ReadFont(fontStruct);
@@ -2610,14 +2657,23 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
             }
 
             // The image is a coverage mask, not colour.
-            uint foreground = HostColor.FromColorRef(textColor);
-            uint background = HostColor.FromColorRef(backColor);
             int bytesPerPixel = Math.Max(1, view.BitsPerPixel / 8);
+            mask = bytesPerPixel == sizeof(uint) && TextMaskCache.Fits(count, text.Length) ? new uint[count] : null;
 
             for (int row = 0; row < height; row++)
             {
                 byte* line = (byte*)view.Data + (long)row * view.BytesPerLine;
                 Span<uint> target = pixels.Slice(row * width, width);
+
+                if (bytesPerPixel == sizeof(uint))
+                {
+                    ReadOnlySpan<uint> coverage = new ReadOnlySpan<uint>(line, width);
+                    TextRows.Cover(coverage, target, foreground, background, opaque);
+                    if (mask != null)
+                        coverage.CopyTo(mask.AsSpan(row * width, width));
+
+                    continue;
+                }
 
                 for (int column = 0; column < width; column++)
                 {
@@ -2634,6 +2690,9 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
             }
 
             DestroyImage(image);
+            if (mask != null)
+                _textMasks.Add(fontStruct, text, width, height, x, y, mask);
+
             return true;
         }
 
@@ -2648,6 +2707,8 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
 
         private bool EnsureRasterSurface(int width, int height, out IntPtr pixmap, out IntPtr gc)
         {
+            width = RoundRasterSide(width, 256);
+            height = RoundRasterSide(height, 32);
             if (_rasterPixmap != IntPtr.Zero && _rasterWidth == width && _rasterHeight == height)
             {
                 pixmap = _rasterPixmap;
@@ -2680,6 +2741,12 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
             pixmap = created;
             gc = createdGc;
             return true;
+        }
+
+        // X.Org refuses a pixmap side over 32767.
+        private static int RoundRasterSide(int side, int step)
+        {
+            return side > short.MaxValue - step ? side : (side + step - 1) & -step;
         }
 
         private void ReleaseRasterSurface()
@@ -2735,17 +2802,31 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                 ? $"-*-{family}-{weight}-{slant}-normal--{pixels}-*-*-*-*-*-iso10646-1"
                 : $"-*-{family}-{weight}-{slant}-normal--*-*-*-*-*-*-iso10646-1";
 
+            // Pooled under the first pattern, also when the fallback loaded.
+            if (_fontPool.TryAcquire(pattern, out IntPtr pooled))
+                return pooled;
+
             IntPtr loaded = X11.XLoadQueryFont(_xDisplay, pattern);
             if (loaded == IntPtr.Zero)
                 loaded = X11.XLoadQueryFont(_xDisplay, $"-*-*-{weight}-{slant}-normal--{pixels}-*-*-*-*-*-*-*");
+
+            if (loaded != IntPtr.Zero)
+                _fontPool.Add(pattern, loaded);
 
             return loaded;
         }
 
         public void DeleteFont(IntPtr font)
         {
-            if (_xDisplay != IntPtr.Zero && font != IntPtr.Zero && font != _fontStruct)
-                X11.XFreeFont(_xDisplay, font);
+            if (_xDisplay == IntPtr.Zero || font == IntPtr.Zero || font == _fontStruct)
+                return;
+
+            IntPtr freed = _fontPool.Release(font);
+            if (freed != IntPtr.Zero)
+            {
+                _textMasks.RemoveFont(freed);
+                X11.XFreeFont(_xDisplay, freed);
+            }
         }
 
         // An XLFD name carries the family in its second field, one name per size and style.
@@ -3340,6 +3421,40 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
             {
                 if (_disposed)
                     throw new ObjectDisposedException(nameof(LinuxWindow));
+            }
+        }
+    }
+
+    internal static class TextRows
+    {
+        internal static void Cover(ReadOnlySpan<uint> coverage, Span<uint> target, uint foreground, uint background, bool opaque)
+        {
+            int count = target.Length;
+            if (coverage.Length < count)
+                throw new ArgumentException("The coverage row is shorter than the target row.", nameof(coverage));
+
+            int column = 0;
+
+            if (Vector128.IsHardwareAccelerated)
+            {
+                Vector128<uint> foregroundWide = Vector128.Create(foreground);
+                Vector128<uint> backgroundWide = Vector128.Create(background);
+
+                for (; column <= count - Vector128<uint>.Count; column += Vector128<uint>.Count)
+                {
+                    Span<uint> block = target.Slice(column, Vector128<uint>.Count);
+                    Vector128<uint> clear = Vector128.Equals(Vector128.Create(coverage.Slice(column, Vector128<uint>.Count)), Vector128<uint>.Zero);
+                    Vector128<uint> kept = opaque ? backgroundWide : Vector128.Create((ReadOnlySpan<uint>)block);
+                    Vector128.ConditionalSelect(clear, kept, foregroundWide).CopyTo(block);
+                }
+            }
+
+            for (; column < count; column++)
+            {
+                if (coverage[column] != 0)
+                    target[column] = foreground;
+                else if (opaque)
+                    target[column] = background;
             }
         }
     }

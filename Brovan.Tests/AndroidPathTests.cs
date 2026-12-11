@@ -116,5 +116,34 @@ namespace Brovan.Tests
                 Assert.True(Target.Dirty);
             }
         }
+
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public void ABlitPastAnEmptyClipDrawsNothing(bool Blend)
+        {
+            AndroidGdiSurface.WindowBuffer Target = new();
+            Target.Resize(8, 2);
+            int[] Expected = (int[])Target.Pixels.Clone();
+
+            GdiPrimitive Primitive = new()
+            {
+                Kind = GdiPrimitiveKind.Blit,
+                X1 = int.MaxValue - 4,
+                Y1 = 0,
+                X2 = int.MaxValue,
+                Y2 = 1,
+                Pixels = [0xFF112233u, 0xFF445566u, 0xFF778899u, 0xFFAABBCCu],
+                SourceWidth = 4,
+                SourceHeight = 1,
+                Blend = Blend,
+                BlendFunction = 0x00800000,
+                Clip = [new GdiClipRect { Left = int.MinValue, Top = 0, Right = int.MinValue + 1, Bottom = 2 }],
+            };
+
+            AndroidGdiSurface.Execute(Target, Primitive);
+
+            Assert.Equal(Expected, Target.Pixels);
+        }
     }
 }
