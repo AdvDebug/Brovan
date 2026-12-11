@@ -67,6 +67,8 @@ public final class BrovanNative {
 
         /** The guest wrote text to its console for the first time. */
         void onConsoleWritten();
+
+        void onEngineFallback(boolean program32Bit);
     }
 
     public interface MessageListener {
@@ -119,6 +121,8 @@ public final class BrovanNative {
     private static final int PLAYER_SCREEN_CHANGED = 2;
     private static final int PLAYER_WINDOW_SHOWN = 3;
     private static final int PLAYER_CONSOLE_WRITTEN = 4;
+    private static final int PLAYER_ENGINE_FALLBACK = 5;
+    private static final int PLAYER_ENGINE_32BIT = 6;
 
     /** Progress of {@link #installWindows}. Reported from a worker thread, not the main thread. */
     public interface InstallListener {
@@ -159,6 +163,8 @@ public final class BrovanNative {
     private static volatile boolean consoleAttached;
     private static volatile boolean windowShown;
     private static volatile boolean consoleWritten;
+    private static volatile boolean engineFallback;
+    private static volatile boolean engine32Bit;
 
     static {
         // .NET's crypto shim dlopens libssl.so, and Android provides none. Loading our bundled pair up front
@@ -204,6 +210,9 @@ public final class BrovanNative {
         }
         if (consoleWritten) {
             value.onConsoleWritten();
+        }
+        if (engineFallback) {
+            value.onEngineFallback(engine32Bit);
         }
     }
 
@@ -474,6 +483,13 @@ public final class BrovanNative {
             case PLAYER_CONSOLE_WRITTEN:
                 consoleWritten = true;
                 break;
+            case PLAYER_ENGINE_32BIT:
+                engine32Bit = true;
+                engineFallback = true;
+                break;
+            case PLAYER_ENGINE_FALLBACK:
+                engineFallback = true;
+                break;
             default:
                 break;
         }
@@ -495,6 +511,10 @@ public final class BrovanNative {
                 break;
             case PLAYER_CONSOLE_WRITTEN:
                 current.onConsoleWritten();
+                break;
+            case PLAYER_ENGINE_FALLBACK:
+            case PLAYER_ENGINE_32BIT:
+                current.onEngineFallback(event == PLAYER_ENGINE_32BIT);
                 break;
             default:
                 break;

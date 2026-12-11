@@ -46,6 +46,8 @@ final class ProgramAdapter extends RecyclerView.Adapter<ProgramAdapter.Holder> {
         void onLaunch(Program program);
 
         void onActions(Program program);
+
+        boolean unprotected(Program program);
     }
 
     enum Style {
@@ -231,9 +233,10 @@ final class ProgramAdapter extends RecyclerView.Adapter<ProgramAdapter.Holder> {
         holder.name.setText(program.name());
         holder.name.setTextSize(style.nameSize);
         boolean failed = !program.lastFailure().isEmpty();
-        holder.detail.setVisibility(failed ? View.VISIBLE : View.GONE);
-        if (failed) {
-            holder.detail.setText(R.string.program_last_run_failed);
+        boolean unprotected = listener.unprotected(program);
+        holder.detail.setVisibility(failed || unprotected ? View.VISIBLE : View.GONE);
+        if (failed || unprotected) {
+            holder.detail.setText(failed ? R.string.program_last_run_failed : R.string.program_protection_off);
             holder.detail.setTextColor(palette.get(Palette.Role.WARNING));
         }
         if (holder.actions != null) {

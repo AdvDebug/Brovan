@@ -5,8 +5,7 @@ namespace Brovan.Core.Emulation
     public static class BackendFactory
     {
         // A backend without residency makes its processors here, one per scheduler worker. Zero processors is the
-        // automatic count for the backend. A FEX backend that cannot start falls back to Unicorn. kind names the backend
-        // made, and noHooks is true on FEX, whose hooks run only between runs.
+        // automatic count for the backend. FEX forces noHooks because its hooks run between runs.
         public static IEmulationBackend Create(ref EmulationBackendKind kind, Arch arch, Mode mode, ref bool noHooks, string guestImagePath = null,
             string hostImagePath = null, int processors = 1, bool contain = true)
         {
@@ -21,6 +20,8 @@ namespace Brovan.Core.Emulation
                 catch (FexException Ex)
                 {
                     Utils.LogError($"[FEX] {Ex.Message}, so the program runs on Unicorn.");
+                    Android.AndroidHost.NotifyPlayer(arch == Arch.X86 && mode == Mode.MODE_32
+                        ? Android.AndroidHost.PlayerEngine32Bit : Android.AndroidHost.PlayerEngineFallback);
                     kind = EmulationBackendKind.Unicorn;
                 }
             }

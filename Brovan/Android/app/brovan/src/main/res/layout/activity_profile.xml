@@ -135,6 +135,12 @@
                         android:visibility="gone" />
                     </LinearLayout>
                     <LinearLayout style="@style/SettingsChoiceRow.Group">
+                        <TextView style="@style/SettingsChoiceLabel" android:text="@string/settings_engine" />
+                        <TextView android:id="@+id/profile_engine" style="@style/SettingsChoiceValue" />
+                        <TextView android:id="@+id/profile_engine_summary" style="@style/SettingsRowSummary"
+                            android:text="@string/settings_engine_summary" />
+                    </LinearLayout>
+                    <LinearLayout style="@style/SettingsChoiceRow.Group">
                         <TextView style="@style/SettingsChoiceLabel" android:text="@string/settings_jit_cache" />
                         <TextView android:id="@+id/profile_jit" style="@style/SettingsChoiceValue" />
                         <TextView style="@style/SettingsRowSummary" android:text="@string/settings_jit_cache_summary" />

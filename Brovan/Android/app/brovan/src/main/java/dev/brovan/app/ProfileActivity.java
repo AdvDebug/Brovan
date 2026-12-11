@@ -165,6 +165,7 @@ public class ProfileActivity extends AppCompatActivity {
         choice(R.id.profile_memory, "low_memory", getResources().getStringArray(R.array.low_memory_levels),
                 defaults.lowMemory(), own.lowMemory());
         choice(R.id.profile_cores, "cores", Settings.coreLabels(), defaults.cores(), own.cores());
+        bindEngine(own);
         toggle(R.id.profile_jit, "jit_cache", defaults.jitCache(), own.jitCache());
         toggle(R.id.profile_vulkan, "relax_vulkan", defaults.relaxVulkan(), own.relaxVulkan());
         toggle(R.id.profile_sustained, "sustained", defaults.sustainedPerformance(), own.sustainedPerformance());
@@ -189,6 +190,54 @@ public class ProfileActivity extends AppCompatActivity {
         value.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
         ((View) value.getParent()).setFocusable(true);
         ((View) value.getParent()).setOnClickListener(listener);
+    }
+
+    private void bindEngine(ProgramSettings own) {
+        TextView value = findViewById(R.id.profile_engine);
+        TextView summary = findViewById(R.id.profile_engine_summary);
+        View row = (View) value.getParent();
+        value.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        if (own.developerMode()) {
+            value.setText(R.string.settings_engine_developer);
+            summary.setText(R.string.settings_engine_developer_summary);
+            row.setOnClickListener(null);
+            row.setClickable(false);
+            row.setFocusable(false);
+            return;
+        }
+
+        String[] labels = getResources().getStringArray(R.array.engine_choices);
+        String inherited = getString(R.string.program_default_value, labels[defaults.engine()]);
+        boolean overridden = currentValues().containsKey("engine");
+        int current = own.engine();
+        value.setText(overridden ? labels[current] : inherited);
+        summary.setText(R.string.settings_engine_summary);
+        CharSequence[] options = new CharSequence[labels.length + 1];
+        options[0] = inherited;
+        System.arraycopy(labels, 0, options, 1, labels.length);
+        row.setFocusable(true);
+        row.setOnClickListener(view -> Theming.rowDialog(value)
+                .setSingleChoiceItems(options, overridden ? current + 1 : 0, (dialog, index) -> {
+                    dialog.dismiss();
+                    String choice = index == 0 ? null : Integer.toString(index - 1);
+                    if (index - 1 == Settings.ENGINE_FAST_UNPROTECTED && !own.unprotected()) {
+                        confirmUnprotected(() -> {
+                            changes.put("engine", choice);
+                            bindOptions();
+                        });
+                        return;
+                    }
+                    changes.put("engine", choice);
+                    bindOptions();
+                }).setNegativeButton(android.R.string.cancel, null).show());
+    }
+
+    private void confirmUnprotected(Runnable onConfirm) {
+        Theming.dialog(this).setTitle(R.string.engine_unprotect_title)
+                .setMessage(R.string.engine_unprotect_text)
+                .setNegativeButton(android.R.string.cancel, null)
+                .setPositiveButton(R.string.engine_unprotect_confirm, (dialog, which) -> onConfirm.run())
+                .show();
     }
 
     private void toggle(int id, String key, boolean fallback, boolean current) {
@@ -247,6 +296,11 @@ public class ProfileActivity extends AppCompatActivity {
         }
         if (!executable.getText().toString().equals(baseline.getString(Library.KEY_EXECUTABLE))) {
             updates.put(Library.KEY_EXECUTABLE, executable.getText().toString().trim());
+            // Each executable needs its own protection opt-out confirmation.
+            String unprotected = Integer.toString(Settings.ENGINE_FAST_UNPROTECTED);
+            if (!unprotected.equals(changes.get("engine")) && unprotected.equals(program.values().getProperty("engine"))) {
+                updates.put("engine", null);
+            }
         }
         if (!arguments.getText().toString().equals(baseline.getString(Library.KEY_ARGUMENTS))) {
             updates.put(Library.KEY_ARGUMENTS, arguments.getText().toString());

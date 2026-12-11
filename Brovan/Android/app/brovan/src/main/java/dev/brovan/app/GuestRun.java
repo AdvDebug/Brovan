@@ -31,6 +31,7 @@ final class GuestRun implements BrovanNative.Listener, BrovanNative.PlayerListen
     private boolean started;
     private boolean shown;
     private boolean attached;
+    private boolean engineNoticed;
     private volatile boolean exited;
     private volatile int exitReason;
     private int startStatus = BrovanNative.STATUS_OK;
@@ -252,6 +253,19 @@ final class GuestRun implements BrovanNative.Listener, BrovanNative.PlayerListen
     @Override
     public void onConsoleWritten() {
         ui.post(this::reveal);
+    }
+
+    @Override
+    public void onEngineFallback(boolean program32Bit) {
+    }
+
+    // Main thread only. The notice is shared across activities for this launch.
+    boolean takeEngineNotice() {
+        if (engineNoticed) {
+            return false;
+        }
+        engineNoticed = true;
+        return true;
     }
 
     @Override

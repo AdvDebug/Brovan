@@ -97,6 +97,8 @@ public class PlayerActivity extends AppCompatActivity
     private static final long KEY_HOLD_MS = 70;
     private static final long MENU_TIP_DELAY_MS = 1500;
     private static final long MENU_TIP_SHOW_MS = 5000;
+    private static final long ENGINE_NOTICE_MS = 5000;
+    private static final long ENGINE_NOTICE_SLIDE_MS = 200;
     private static final float MENU_FRACTION = 0.45f;
     private static final float MENU_LIMIT = 0.92f;
     private static final int MENU_MIN_DP = 320;
@@ -118,6 +120,8 @@ public class PlayerActivity extends AppCompatActivity
     private boolean programEnded;
     private boolean keyboardPending;
     private TextView menuTip;
+    private TextView engineNotice;
+    private final Runnable engineNoticeTimeout = this::hideEngineNotice;
     private View closing;
     private int surfaceSoftInputMode;
     private final Rect visibleFrame = new Rect();
@@ -272,6 +276,7 @@ public class PlayerActivity extends AppCompatActivity
                 run.settings().getIntExtra(EXTRA_POINTER, 0)]);
         PointerState.setSpeed(ProgramSettings.snapSpeed(run.settings().getFloatExtra(EXTRA_POINTER_SPEED, 1f)));
         menuTip = findViewById(R.id.menu_tip);
+        engineNotice = findViewById(R.id.engine_notice);
         closing = findViewById(R.id.closing);
         status = findViewById(R.id.status);
         log = findViewById(R.id.log);
@@ -792,6 +797,49 @@ public class PlayerActivity extends AppCompatActivity
 
     @Override
     public void onConsoleWritten() {
+    }
+
+    @Override
+    public void onEngineFallback(boolean program32Bit) {
+        runOnUiThread(() -> {
+            if (isFinishing() || !run.takeEngineNotice()) {
+                return;
+            }
+            showEngineNotice(program32Bit);
+        });
+    }
+
+    private void showEngineNotice(boolean program32Bit) {
+        engineNotice.setText(program32Bit ? R.string.engine_fallback_32bit : R.string.engine_fallback);
+        android.graphics.drawable.Drawable icon = ContextCompat.getDrawable(this, R.drawable.ic_row_cpu);
+        if (icon != null) {
+            int size = Math.round(16 * getResources().getDisplayMetrics().density);
+            icon = icon.mutate();
+            icon.setTint(Theming.color(this, Palette.Role.ACCENT));
+            icon.setBounds(0, 0, size, size);
+            engineNotice.setCompoundDrawablesRelative(icon, null, null, null);
+        }
+        engineNotice.setOnClickListener(view -> hideEngineNotice());
+        engineNotice.setVisibility(View.VISIBLE);
+        engineNotice.post(() -> {
+            engineNotice.setTranslationY(engineNoticeHidden());
+            engineNotice.animate().translationY(0f).setDuration(ENGINE_NOTICE_SLIDE_MS).start();
+        });
+        engineNotice.postDelayed(engineNoticeTimeout, ENGINE_NOTICE_MS);
+    }
+
+    private float engineNoticeHidden() {
+        return -(engineNotice.getBottom() + ((View) engineNotice.getParent()).getTop());
+    }
+
+    private void hideEngineNotice() {
+        if (engineNotice.getVisibility() != View.VISIBLE) {
+            return;
+        }
+        engineNotice.removeCallbacks(engineNoticeTimeout);
+        engineNotice.setOnClickListener(null);
+        engineNotice.animate().translationY(engineNoticeHidden()).setDuration(ENGINE_NOTICE_SLIDE_MS)
+                .withEndAction(() -> engineNotice.setVisibility(View.GONE)).start();
     }
 
     private void showConsole() {

@@ -20,6 +20,15 @@ final class Settings {
     /** Must match the platform.low-memory values the emulator accepts. */
     static final String[] LOW_MEMORY_LEVELS = {"off", "minimal", "medium", "high", "aggressive"};
 
+    // Only program overrides may select the unprotected engine.
+    static final int ENGINE_FAST = 0;
+    static final int ENGINE_FAST_UNPROTECTED = 1;
+    static final int ENGINE_COMPATIBLE = 2;
+    static final int ENGINE_COUNT = 3;
+
+    // Ordered to match R.array.engine_defaults.
+    static final int[] DEFAULT_ENGINES = {ENGINE_FAST, ENGINE_COMPATIBLE};
+
     /** One choice per processor, from one core up. */
     static final int CORE_CHOICES = Runtime.getRuntime().availableProcessors();
 
@@ -31,6 +40,7 @@ final class Settings {
     private static final String KEY_RELAX_VULKAN = "relax_vulkan";
     private static final String KEY_LOW_MEMORY = "low_memory";
     private static final String KEY_CORES = "cores";
+    private static final String KEY_ENGINE = "engine";
     private static final String KEY_RENDER_SCALE = "render_scale";
     private static final String KEY_DISPLAY_SCALE = "display_scale";
     private static final String KEY_SUSTAINED = "sustained";
@@ -118,6 +128,15 @@ final class Settings {
 
     void setCores(int value) {
         preferences.edit().putInt(KEY_CORES, clampIndex(value, CORE_CHOICES)).apply();
+    }
+
+    int engine() {
+        int value = preferences.getInt(KEY_ENGINE, ENGINE_FAST);
+        return value == ENGINE_COMPATIBLE ? ENGINE_COMPATIBLE : ENGINE_FAST;
+    }
+
+    void setEngine(int value) {
+        preferences.edit().putInt(KEY_ENGINE, value == ENGINE_FAST ? ENGINE_FAST : ENGINE_COMPATIBLE).apply();
     }
 
     static String[] coreLabels() {

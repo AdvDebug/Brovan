@@ -19,7 +19,7 @@ final class ProgramSettings {
 
     static final String[] OVERRIDE_KEYS = {
             "controls", "pointer", "pointer_speed", "layout", "network", "jit_cache",
-            "relax_vulkan", "low_memory", "cores", "render_scale", "display_scale", "sustained", "developer"
+            "relax_vulkan", "low_memory", "cores", "render_scale", "display_scale", "sustained", "developer", "engine"
     };
 
     private final Library library;
@@ -110,6 +110,13 @@ final class ProgramSettings {
     boolean sustainedPerformance() { return bool("sustained", defaults.sustainedPerformance()); }
     boolean developerMode() { return bool("developer", defaults.developerMode()); }
 
+    // Developer mode needs the debugger, which only the compatible engine has.
+    int engine() {
+        return developerMode() ? Settings.ENGINE_COMPATIBLE : integer("engine", defaults.engine(), Settings.ENGINE_COUNT);
+    }
+
+    boolean unprotected() { return engine() == Settings.ENGINE_FAST_UNPROTECTED; }
+
     String emulatorSettings() {
         JSONObject result = new JSONObject();
         try {
@@ -121,6 +128,8 @@ final class ProgramSettings {
             result.put("backend.cores", cores() + 1);
             result.put("log.silent", !developerMode());
             result.put("backend.hooks", developerMode());
+            result.put("backend.kind", engine() == Settings.ENGINE_COMPATIBLE ? "unicorn" : "fex");
+            result.put("backend.contain", !unprotected());
         } catch (JSONException failure) {
             throw new IllegalStateException("Could not build launch settings.", failure);
         }

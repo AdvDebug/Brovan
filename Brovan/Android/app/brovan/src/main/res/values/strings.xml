@@ -19,6 +19,7 @@
     <string name="program_stopped">The program stopped unexpectedly.</string>
     <string name="program_last_run">Last run</string>
     <string name="program_last_run_failed">Last run failed</string>
+    <string name="program_protection_off">Memory protection off</string>
     <string name="setting_on">On</string>
     <string name="setting_off">Off</string>
 
@@ -109,6 +110,15 @@
     <string name="settings_low_memory">Low memory mode</string>
     <string name="settings_low_memory_summary">Uses smaller caches and reports less memory. Programs may run slower.</string>
     <string name="settings_cores">Processor cores</string>
+    <string name="settings_engine">CPU engine</string>
+    <string name="settings_engine_summary">Compatible runs with the debugger</string>
+    <string name="settings_engine_developer">Compatible (for Developer mode)</string>
+    <string name="settings_engine_developer_summary">Developer mode needs the debugger</string>
+    <string name="engine_unprotect_title">Turn off memory protection?</string>
+    <string name="engine_unprotect_text">This program may run faster, but it will be able to read and change everything Brovan holds on this phone: your other programs, their saved data and Brovan\'s own files. It can also use the internet when Network access says it cannot. Your other apps stay out of its reach.\n\nTurn this off only for a program you trust.</string>
+    <string name="engine_unprotect_confirm">Turn off</string>
+    <string name="engine_fallback">Running with Compatible · Fast engine could not start</string>
+    <string name="engine_fallback_32bit">Running with Compatible · 32-bit</string>
     <string name="settings_cores_summary">More cores help programs that run many threads at once and slow down the rest.</string>
     <string name="settings_render_scale">Render scale</string>
     <string name="settings_display_scale">Display scale</string>
@@ -381,5 +391,14 @@
         <item>Medium</item>
         <item>High</item>
         <item>Aggressive</item>
+    </string-array>
+    <string-array name="engine_defaults">
+        <item>Fast, protected</item>
+        <item>Compatible</item>
+    </string-array>
+    <string-array name="engine_choices">
+        <item>Fast, protected</item>
+        <item>Fast, unprotected</item>
+        <item>Compatible</item>
     </string-array>
 </resources>

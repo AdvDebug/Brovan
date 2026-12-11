@@ -710,6 +710,11 @@ public class MainActivity extends AppCompatActivity {
             public void onActions(Program program) {
                 showProgramActions(program);
             }
+
+            @Override
+            public boolean unprotected(Program program) {
+                return new ProgramSettings(library, program, settings).unprotected();
+            }
         });
         programList.setAdapter(adapter);
         RowDivider.showHeaderEdge(programList, view.findViewById(R.id.header_edge));
@@ -1416,6 +1421,9 @@ public class MainActivity extends AppCompatActivity {
         choice(view, R.id.low_memory, getResources().getStringArray(R.array.low_memory_levels), settings.lowMemory(),
                 settings::setLowMemory);
         choice(view, R.id.cores, Settings.coreLabels(), settings.cores(), settings::setCores);
+        choice(view, R.id.engine, getResources().getStringArray(R.array.engine_defaults),
+                settings.engine() == Settings.ENGINE_FAST ? 0 : 1,
+                index -> settings.setEngine(Settings.DEFAULT_ENGINES[index]));
         view.findViewById(R.id.edit_controls).setOnClickListener(button ->
                 startActivity(new Intent(this, ControlsActivity.class)));
         bindSwitch(view, R.id.jit_cache, settings.jitCache(), settings::setJitCache);
