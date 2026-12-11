@@ -1,6 +1,7 @@
 using System;
 using System.Buffers.Binary;
 using System.Collections.Generic;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Runtime.Intrinsics;
 using System.Threading;
@@ -1007,8 +1008,8 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                     Vector128<uint> blended;
                     if (!sourceAlpha)
                     {
-                        Vector128<ushort> low = Div255(Low(pixels) * weight + Low(below) * rest);
-                        Vector128<ushort> high = Div255(High(pixels) * weight + High(below) * rest);
+                        Vector128<ushort> low = Div255(LowBytes(pixels) * weight + LowBytes(below) * rest);
+                        Vector128<ushort> high = Div255(HighBytes(pixels) * weight + HighBytes(below) * rest);
                         blended = (low | high << 8).AsUInt32();
                     }
                     else
@@ -1026,15 +1027,16 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                 result[column] = Blend(function, source[column], destination[column]);
         }
 
-        private static Vector128<ushort> Low(Vector128<uint> pixels) => pixels.AsUInt16() & Vector128.Create((ushort)0xFF);
+        internal static Vector128<ushort> LowBytes(Vector128<uint> pixels) => pixels.AsUInt16() & Vector128.Create((ushort)0xFF);
 
-        private static Vector128<ushort> High(Vector128<uint> pixels) => (pixels >>> 8).AsUInt16() & Vector128.Create((ushort)0xFF);
+        internal static Vector128<ushort> HighBytes(Vector128<uint> pixels) => (pixels >>> 8).AsUInt16() & Vector128.Create((ushort)0xFF);
 
         private static Vector128<uint> Scale(Vector128<uint> pixels, Vector128<ushort> factor)
-            => (Div255(Low(pixels) * factor) | Div255(High(pixels) * factor) << 8).AsUInt32();
+            => (Div255(LowBytes(pixels) * factor) | Div255(HighBytes(pixels) * factor) << 8).AsUInt32();
 
         // (value + 127) / 255 for a value up to 255 * 255.
-        private static Vector128<ushort> Div255(Vector128<ushort> value)
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal static Vector128<ushort> Div255(Vector128<ushort> value)
         {
             Vector128<ushort> rounded = value + Vector128.Create((ushort)127);
             return (rounded + Vector128<ushort>.One + (rounded >>> 8)) >>> 8;

@@ -345,10 +345,12 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 Span<uint> Into = Target.AsSpan(Row * TargetWidth + Rect.Left, Columns);
                 if (SwapRedBlue)
                     CopySwappingRedBlue(Line, Into);
+                else if (Opaque)
+                    BlitRows.CopyAsOpaque(Line, Into);
                 else
                     Line.CopyTo(Into);
 
-                if (Opaque)
+                if (Opaque && SwapRedBlue)
                     SetOpaque(Into);
             }
         }
@@ -384,7 +386,6 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 SourceTop = Math.Clamp(SourceTop, 0, Height);
                 int Columns = Math.Min(Width - SourceLeft, ClientWidth);
                 int Rows = Math.Min(Height - SourceTop, ClientHeight);
-
                 if (Columns < ClientWidth)
                 {
                     for (int Row = 0; Row < Rows; Row++)
