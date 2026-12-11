@@ -20,8 +20,7 @@ namespace Brovan.Core.Emulation
                 catch (FexException Ex)
                 {
                     Utils.LogError($"[FEX] {Ex.Message}, so the program runs on Unicorn.");
-                    Android.AndroidHost.NotifyPlayer(arch == Arch.X86 && mode == Mode.MODE_32
-                        ? Android.AndroidHost.PlayerEngine32Bit : Android.AndroidHost.PlayerEngineFallback);
+                    Android.AndroidHost.NotifyPlayer(Android.AndroidHost.PlayerEngineFallback);
                     kind = EmulationBackendKind.Unicorn;
                 }
             }

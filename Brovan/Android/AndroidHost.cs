@@ -15,7 +15,6 @@ namespace Brovan.Android
         public const int PlayerWindowShown = 3;
         public const int PlayerConsoleWritten = 4;
         public const int PlayerEngineFallback = 5;
-        public const int PlayerEngine32Bit = 6;
 
         private static IntPtr _playerSink;
         private static IntPtr _messageSink;

@@ -800,17 +800,17 @@ public class PlayerActivity extends AppCompatActivity
     }
 
     @Override
-    public void onEngineFallback(boolean program32Bit) {
+    public void onEngineFallback() {
         runOnUiThread(() -> {
             if (isFinishing() || !run.takeEngineNotice()) {
                 return;
             }
-            showEngineNotice(program32Bit);
+            showEngineNotice();
         });
     }
 
-    private void showEngineNotice(boolean program32Bit) {
-        engineNotice.setText(program32Bit ? R.string.engine_fallback_32bit : R.string.engine_fallback);
+    private void showEngineNotice() {
+        engineNotice.setText(R.string.engine_fallback);
         android.graphics.drawable.Drawable icon = ContextCompat.getDrawable(this, R.drawable.ic_row_cpu);
         if (icon != null) {
             int size = Math.round(16 * getResources().getDisplayMetrics().density);

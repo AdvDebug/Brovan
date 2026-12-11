@@ -113,8 +113,8 @@ namespace Brovan.Core.Emulation
 
         public Fex(Arch arch, Mode mode, int processors, bool contain, ulong guestCyclesPerSecond)
         {
-            if (arch != Arch.X86 || mode != Mode.MODE_64)
-                throw new FexException("FEX runs only an x86-64 guest");
+            if (arch != Arch.X86 || (mode != Mode.MODE_64 && mode != Mode.MODE_32))
+                throw new FexException("FEX runs only an x86 or x86-64 guest");
             if (!GuestMemory.TryClaimWindow())
                 throw new FexException(WindowClaimedReason);
             try
@@ -146,6 +146,7 @@ namespace Brovan.Core.Emulation
                     AddressBits = contain ? (uint)GuestMemory.WindowBits : 0,
                     ProcessorId = 0,
                     GuestTscHz = guestCyclesPerSecond,
+                    GuestBits = mode == Mode.MODE_64 ? 64u : 32u,
                 };
                 byte[] error = new byte[256];
                 _context = FexNative.brov_fex_context_create(in config, error, (uint)error.Length);

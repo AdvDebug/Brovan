@@ -8,7 +8,7 @@ namespace Brovan.Core.Emulation
     {
         private const string Library = "libbrovanfex.so";
 
-        public const uint AbiVersion = 3;
+        public const uint AbiVersion = 4;
 
         public const int Ok = 0;
         public const int Failed = 1;
@@ -53,6 +53,8 @@ namespace Brovan.Core.Emulation
             public uint AddressBits;
             public uint ProcessorId;
             public ulong GuestTscHz;
+            public uint GuestBits;
+            public uint Reserved;
         }
 
         [StructLayout(LayoutKind.Sequential)]

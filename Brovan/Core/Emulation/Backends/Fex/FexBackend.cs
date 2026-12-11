@@ -80,7 +80,7 @@ namespace Brovan.Core.Emulation
         public bool WriteRegisterBatch(int[] registers, ulong[] values, int count) => Inner.WriteRegisterBatch(registers, values, count);
         public bool ReadRegisterBatch(int[] registers, ulong[] values, int count) => Inner.ReadRegisterBatch(registers, values, count);
 
-        // FEX gives a long mode guest its own descriptor table.
+        // FEX keeps its own descriptor table with NT's user selectors.
         public bool WriteGdtr(int Processor, ulong Base, uint Limit) => false;
 
         public bool WriteRegisterByte(Registers register, byte value) => Inner.WriteRegisterByte(register, value);

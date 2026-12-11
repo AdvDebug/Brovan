@@ -256,7 +256,7 @@ final class GuestRun implements BrovanNative.Listener, BrovanNative.PlayerListen
     }
 
     @Override
-    public void onEngineFallback(boolean program32Bit) {
+    public void onEngineFallback() {
     }
 
     // Main thread only. The notice is shared across activities for this launch.

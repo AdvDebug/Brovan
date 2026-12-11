@@ -3,7 +3,7 @@
 
 #include <stdint.h>
 
-#define BROV_FEX_ABI_VERSION 3u
+#define BROV_FEX_ABI_VERSION 4u
 
 enum {
     BROV_FEX_OK = 0,
@@ -65,6 +65,9 @@ struct brov_fex_config {
     uint32_t processor_id;
     /* The guest cycle counter rate. 0 leaves the host counter untransformed. */
     uint64_t guest_tsc_hz;
+    /* 64 for an x86-64 guest, 32 for an x86 guest. FEX has one mode per process. */
+    uint32_t guest_bits;
+    uint32_t reserved;
 };
 
 struct brov_fex_cpuid_leaf {

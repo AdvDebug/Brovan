@@ -142,7 +142,7 @@ uint64_t CounterFrequency() {
   return Value;
 }
 
-FEXCore::HostFeatures ReadHostFeatures() {
+FEXCore::HostFeatures ReadHostFeatures(bool Is64) {
   FEXCore::HostFeatures F {};
   const unsigned long Hw = getauxval(AT_HWCAP);
   const unsigned long Hw2 = getauxval(AT_HWCAP2);
@@ -171,7 +171,7 @@ FEXCore::HostFeatures ReadHostFeatures() {
   asm volatile("mrs %0, ctr_el0" : "=r"(Ctr));
   F.DCacheLineLog2 = (Ctr >> 16) & 0xF;
   F.ProcessFeatures.HostType = FEXCore::HostFeatures::HostTypeEnum::Unknown;
-  F.ProcessFeatures.Is64BitMode = 1;
+  F.ProcessFeatures.Is64BitMode = Is64;
   F.ProcessPID = getpid();
   return F;
 }
@@ -181,6 +181,7 @@ struct Context final : public FEXCore::HLE::SyscallHandler {
   FEXCore::SignalDelegator Signals;
   FEXCore::SignalDelegatorConfig SignalConfig {};
   FEXCore::ArchHelpers::Arm64::UnalignedHandlerType Unaligned {};
+  bool Is64 {true};
   uint32_t AddressBits {};
   uint32_t ProcessorId {};
   uint64_t GuestTscHz {};
@@ -632,16 +633,39 @@ void SetOption(FEXCore::Config::ConfigOption Option, uint64_t Value) {
   FEXCore::Config::Set(Option, std::to_string(Value));
 }
 
-void InitGdt(CPUState::gdt_segment* Gdt) {
-  auto& Code64 = Gdt[6];
-  Code64.Limit0 = 0xFFFF;
-  Code64.Type = 0xB;
-  Code64.S = 1;
-  Code64.DPL = 3;
-  Code64.P = 1;
-  Code64.L = 1;
-  Code64.G = 1;
-  auto& Data = Gdt[5];
+// NT's user selectors: 0x33 for 64-bit code, 0x23 for 32-bit code, 0x2B for data and 0x53 for the 32-bit TEB. FEX
+// decodes a block by the L bit of CS, so a 32-bit table has no 64-bit code descriptor.
+constexpr uint32_t Code32Slot = 4;
+constexpr uint32_t DataSlot = 5;
+constexpr uint32_t Code64Slot = 6;
+constexpr uint32_t TebSlot = 10;
+
+constexpr uint16_t UserSelector(uint32_t Slot) {
+  return uint16_t(Slot << 3 | 3);
+}
+
+void InitGdt(CPUState::gdt_segment* Gdt, bool Is64) {
+  auto& Code = Gdt[Is64 ? Code64Slot : Code32Slot];
+  Code.Limit0 = 0xFFFF;
+  Code.Type = 0xB;
+  Code.S = 1;
+  Code.DPL = 3;
+  Code.P = 1;
+  Code.G = 1;
+  if (Is64) {
+    Code.L = 1;
+  } else {
+    Code.Limit1 = 0xF;
+    Code.D = 1;
+    auto& Teb = Gdt[TebSlot];
+    Teb.Limit0 = 0xFFF;
+    Teb.Type = 0x3;
+    Teb.S = 1;
+    Teb.DPL = 3;
+    Teb.P = 1;
+    Teb.D = 1;
+  }
+  auto& Data = Gdt[DataSlot];
   Data.Limit0 = 0xFFFF;
   Data.Type = 0x3;
   Data.S = 1;
@@ -729,7 +753,16 @@ bool WriteRegister(Processor* P, uint32_t Id, uint64_t Value) {
   switch (Id) {
   case BROV_FEX_REG_RIP: S.rip = Value; return true;
   case BROV_FEX_REG_RFLAGS: P->Ctx->Fex->SetFlagsFromCompactedEFLAGS(P->Thread, uint32_t(Value)); return true;
-  case BROV_FEX_REG_FS_BASE: S.fs_cached = Value; return true;
+  case BROV_FEX_REG_FS_BASE:
+    S.fs_cached = Value;
+    // A 32-bit guest that reloads FS takes the base from the descriptor, so the TEB slot follows the base.
+    if (!P->Ctx->Is64) {
+      auto& Teb = P->Gdt[TebSlot];
+      Teb.Base0 = uint16_t(Value);
+      Teb.Base1 = uint8_t(Value >> 16);
+      Teb.Base2 = uint8_t(Value >> 24);
+    }
+    return true;
   case BROV_FEX_REG_GS_BASE: S.gs_cached = Value; return true;
   case BROV_FEX_REG_MXCSR: S.mxcsr = uint32_t(Value); return true;
   case BROV_FEX_REG_FPCW: S.FCW = uint16_t(Value); return true;
@@ -771,6 +804,11 @@ BROV_FEX_EXPORT brov_fex_context* brov_fex_context_create(const brov_fex_config*
     SetError(Error, ErrorSize, "address bits above 63");
     return nullptr;
   }
+  if (Config->guest_bits != 32 && Config->guest_bits != 64) {
+    SetError(Error, ErrorSize, "guest bits must be 32 or 64");
+    return nullptr;
+  }
+  const bool Is64 = Config->guest_bits == 64;
   const uint64_t Frequency = CounterFrequency();
   if (Config->guest_tsc_hz && (Frequency == 0 || Config->guest_tsc_hz / Frequency >= (uint64_t(1) << (64 - CycleCounterShift)))) {
     SetError(Error, ErrorSize, "guest cycle counter rate out of range");
@@ -784,7 +822,7 @@ BROV_FEX_EXPORT brov_fex_context* brov_fex_context_create(const brov_fex_config*
   }
 
   using namespace FEXCore::Config;
-  SetOption(CONFIG_IS64BIT_MODE, 1);
+  SetOption(CONFIG_IS64BIT_MODE, Is64 ? 1 : 0);
   SetOption(CONFIG_TSOENABLED, (Config->flags & BROV_FEX_CONFIG_TSO) ? 1 : 0);
   SetOption(CONFIG_SMCCHECKS, CONFIG_SMC_MTRACK);
   SetOption(CONFIG_GUESTMEMORYWINDOW, 1);
@@ -807,12 +845,13 @@ BROV_FEX_EXPORT brov_fex_context* brov_fex_context_create(const brov_fex_config*
   SetOption(CONFIG_CYCLECOUNTEROFFSET, 0);
 
   auto* C = new Context();
+  C->Is64 = Is64;
   C->AddressBits = Config->address_bits;
   C->ProcessorId = Config->processor_id;
   C->GuestTscHz = Config->guest_tsc_hz;
   C->Unaligned = (Config->flags & BROV_FEX_CONFIG_TSO) ? FEXCore::ArchHelpers::Arm64::UnalignedHandlerType::HalfBarrier :
                                                          FEXCore::ArchHelpers::Arm64::UnalignedHandlerType::NonAtomic;
-  C->Fex = FEXCore::Context::Context::CreateNewContext(ReadHostFeatures());
+  C->Fex = FEXCore::Context::Context::CreateNewContext(ReadHostFeatures(Is64));
   C->Fex->SetSignalDelegator(&C->Signals);
   C->Fex->SetSyscallHandler(C);
   if (!C->Fex->InitCore()) {
@@ -1047,7 +1086,7 @@ BROV_FEX_EXPORT brov_fex_processor* brov_fex_processor_create(brov_fex_context* 
     return nullptr;
   }
   P->CallRetMapping = static_cast<uint8_t*>(Mapping);
-  InitGdt(P->Gdt);
+  InitGdt(P->Gdt, C->Is64);
 
   P->Thread = C->Fex->CreateThread(nullptr);
   P->Thread->FrontendPtr = P;
@@ -1064,12 +1103,12 @@ BROV_FEX_EXPORT brov_fex_processor* brov_fex_processor_create(brov_fex_context* 
   S.segment_arrays[1] = P->Gdt;
   S.mxcsr = 0x1F80;
   S.FCW = 0x27F;
-  S.cs_idx = 0x33;
-  S.ss_idx = 0x2B;
-  S.ds_idx = 0x2B;
-  S.es_idx = 0x2B;
-  S.gs_idx = 0x2B;
-  S.fs_idx = 0x53;
+  S.cs_idx = UserSelector(C->Is64 ? Code64Slot : Code32Slot);
+  S.ss_idx = UserSelector(DataSlot);
+  S.ds_idx = UserSelector(DataSlot);
+  S.es_idx = UserSelector(DataSlot);
+  S.gs_idx = UserSelector(DataSlot);
+  S.fs_idx = UserSelector(TebSlot);
 
   P->Frame = Frame;
 
@@ -1161,7 +1200,8 @@ BROV_FEX_EXPORT int brov_fex_read_xmm(brov_fex_processor* Handle, uint64_t Value
   if (!P || !Values) {
     return BROV_FEX_INVALID;
   }
-  __uint128_t Xmm[16];
+  // A 32-bit guest has 8 XMM registers, and FEX fills only those.
+  __uint128_t Xmm[16] {};
   P->Ctx->Fex->ReconstructXMMRegisters(P->Thread, Xmm, nullptr);
   memcpy(Values, Xmm, sizeof(Xmm));
   return BROV_FEX_OK;
