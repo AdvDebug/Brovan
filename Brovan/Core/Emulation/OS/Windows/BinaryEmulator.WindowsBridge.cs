@@ -13,6 +13,8 @@ namespace Brovan.Core.Emulation
 {
     public partial class BinaryEmulator
     {
+        internal object Win32kStateCache;
+
         public static readonly string ApiSetMapPath = Path.Combine(AppContext.BaseDirectory, "apisetmap.bin");
 
         private static readonly Lazy<byte[]> LazyApiSetMapBlob = new(() =>

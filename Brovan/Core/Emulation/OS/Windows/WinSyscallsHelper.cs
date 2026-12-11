@@ -3325,6 +3325,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         public ulong EtwNotificationEventHandle;
         internal PebLdrTracker LdrTracker;
         public readonly Dictionary<ulong, WinWindow> WinWindows = new();
+        internal readonly WinWindow.PaintCandidateCount PaintCandidates = new();
         private const int MaxDestroyedWindows = 64;
         private readonly Dictionary<ulong, WinWindow> DestroyedWindows = new();
         private readonly Queue<ulong> DestroyedWindowOrder = new();
@@ -9735,6 +9736,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         {
             MaterializeUserWindow(Window);
             WinWindows[Window.Hwnd] = Window;
+            Window.CountPaintCandidateIn(PaintCandidates);
 
             if (Window.ParentHwnd != 0 && WinWindows.TryGetValue(Window.ParentHwnd, out WinWindow Parent))
             {

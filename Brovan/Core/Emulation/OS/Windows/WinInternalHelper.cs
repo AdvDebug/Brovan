@@ -1563,6 +1563,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             };
 
             Instance.WinHelper.WinWindows[HwndMessage] = Window;
+            Window.CountPaintCandidateIn(Instance.WinHelper.PaintCandidates);
             return Window;
         }
     }

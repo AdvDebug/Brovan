@@ -477,7 +477,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             public uint BitsPerPixel;
         }
 
-        private sealed class Win32kTimer
+        internal sealed class Win32kTimer
         {
             public ulong Hwnd;
             public ulong Id;
@@ -565,7 +565,17 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
         private static Win32kState GetState(BinaryEmulator Instance)
         {
-            return States.GetValue(Instance, static _ => new Win32kState());
+            if (Instance?.Win32kStateCache is Win32kState Cached)
+                return Cached;
+
+            return FindState(Instance);
+        }
+
+        private static Win32kState FindState(BinaryEmulator Instance)
+        {
+            Win32kState State = States.GetValue(Instance, static _ => new Win32kState());
+            Instance.Win32kStateCache = State;
+            return State;
         }
 
         internal const uint SwpNoSize = 0x0001;
@@ -2734,10 +2744,13 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                     return true;
 
                 case RgnAnd:
-                    foreach (GdiClipRect First in A)
+                    foreach (ref readonly GdiClipRect First in A)
                     {
-                        foreach (GdiClipRect Second in B)
+                        foreach (ref readonly GdiClipRect Second in B)
                         {
+                            if (First.Left >= Second.Right || First.Right <= Second.Left || First.Top >= Second.Bottom || First.Bottom <= Second.Top)
+                                continue;
+
                             GdiClipRect Rect = Intersect(First, Second);
                             if (!IsEmpty(Rect))
                                 Result.Add(Rect);
@@ -4448,20 +4461,27 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             if (!MessageInFilter(WM_TIMER, MinMessage, MaxMessage))
                 return -1;
 
-            Win32kState State = GetState(Instance);
-            DropTimersOfGoneWindows(Instance, State);
+            return GetNextTimerDue(GetState(Instance).Timers, Instance.WinHelper.WinWindows, HwndFilter, ThreadId);
+        }
 
+        internal static long GetNextTimerDue(List<Win32kTimer> Timers, Dictionary<ulong, WinWindow> Windows, ulong HwndFilter, uint ThreadId)
+        {
             long Earliest = -1;
-            foreach (Win32kTimer Timer in State.Timers)
+            for (int i = 0; i < Timers.Count;)
             {
+                Win32kTimer Timer = Timers[i];
+                WinWindow Window = null;
+                if (Timer.Hwnd != 0 && (!Windows.TryGetValue(Timer.Hwnd, out Window) || Window == null))
+                {
+                    Timers.RemoveAt(i);
+                    continue;
+                }
+
+                i++;
                 if (HwndFilter != 0 && Timer.Hwnd != HwndFilter)
                     continue;
 
-                bool Owned = Timer.Hwnd != 0
-                    ? OwnedByThread(Instance, Timer.Hwnd, ThreadId)
-                    : ThreadId == 0 || Timer.ThreadId == 0 || Timer.ThreadId == ThreadId;
-
-                if (!Owned)
+                if (!TimerOwnedByThread(Timer, Window, ThreadId))
                     continue;
 
                 if (Earliest == -1 || Timer.Due < Earliest)
@@ -4469,6 +4489,13 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             }
 
             return Earliest;
+        }
+
+        private static bool TimerOwnedByThread(Win32kTimer Timer, WinWindow Window, uint ThreadId)
+        {
+            return Window != null
+                ? OwnedByThread(Window, ThreadId)
+                : ThreadId == 0 || Timer.ThreadId == 0 || Timer.ThreadId == ThreadId;
         }
 
         // A timer that is already due counts as a ready message, so only a later one sets the deadline.
@@ -4504,35 +4531,35 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             Instance.WakeSignal.Bump();
         }
 
-        private static void DropTimersOfGoneWindows(BinaryEmulator Instance, Win32kState State)
-        {
-            for (int i = State.Timers.Count - 1; i >= 0; i--)
-            {
-                ulong Hwnd = State.Timers[i].Hwnd;
-                if (Hwnd != 0 && Instance.WinHelper.GetWindow(Hwnd) == null)
-                    State.Timers.RemoveAt(i);
-            }
-        }
-
         private static Win32kTimer FindDueTimer(BinaryEmulator Instance, Win32kState State, ulong HwndFilter, uint ThreadId)
         {
             if (State.Timers.Count == 0)
                 return null;
 
-            DropTimersOfGoneWindows(Instance, State);
+            return FindDueTimer(State.Timers, Instance.WinHelper.WinWindows, HwndFilter, ThreadId, Instance.EmulatedTickCount64);
+        }
 
-            long Now = Instance.EmulatedTickCount64;
+        internal static Win32kTimer FindDueTimer(List<Win32kTimer> Timers, Dictionary<ulong, WinWindow> Windows, ulong HwndFilter, uint ThreadId, long Now)
+        {
             Win32kTimer Earliest = null;
-
-            foreach (Win32kTimer Timer in State.Timers)
+            for (int i = 0; i < Timers.Count;)
             {
+                Win32kTimer Timer = Timers[i];
+                WinWindow Window = null;
+                if (Timer.Hwnd != 0 && (!Windows.TryGetValue(Timer.Hwnd, out Window) || Window == null))
+                {
+                    Timers.RemoveAt(i);
+                    continue;
+                }
+
+                i++;
+                if (Timer.Due > Now)
+                    continue;
+
                 if (HwndFilter != 0 && Timer.Hwnd != HwndFilter)
                     continue;
 
-                if (!TimerOwnedByThread(Instance, Timer, ThreadId))
-                    continue;
-
-                if (Timer.Due > Now)
+                if (!TimerOwnedByThread(Timer, Window, ThreadId))
                     continue;
 
                 if (Earliest == null || Timer.Due < Earliest.Due)
@@ -4676,6 +4703,9 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         // win32kfull!xxxDoPaint. Only the first dirty window found is painted, and only when the filter accepts it.
         private static WinWindow FindDirtyWindow(BinaryEmulator Instance, ulong HwndFilter, uint ThreadId)
         {
+            if (!Instance.WinHelper.PaintCandidates.Any)
+                return null;
+
             ulong Locked = GetState(Instance).UpdateLockWindow;
             WinWindow Found = FindDirtyWindowAmong(Instance, Instance.WinHelper.TopLevelWindows, true, ThreadId, Locked, 0);
 
@@ -5345,6 +5375,9 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
         internal static void DrainHostEvents(BinaryEmulator Instance)
         {
+            if (!HostEventQueue.HasPending)
+                return;
+
             // Nothing can be delivered before the guest makes a window visible, and the host queue must survive
             // until then: consuming the repaint flag (or draining input) here would discard the only events a
             // thread parked in MsgWaitForMultipleObjectsEx can ever be woken by.
@@ -9248,6 +9281,14 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         private static void RemoveMessageAt(Win32kState State, int Index)
         {
             Queue<Win32kMessage> Queue = State.MessageQueue;
+            State.QueuedWakeBitsValid = false;
+
+            if (Index == 0)
+            {
+                Queue.Dequeue();
+                return;
+            }
+
             int Count = Queue.Count;
             for (int i = 0; i < Count; i++)
             {
@@ -9255,8 +9296,6 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 if (i != Index)
                     Queue.Enqueue(Message);
             }
-
-            State.QueuedWakeBitsValid = false;
         }
 
         private static string ReadWindowTextPointer(BinaryEmulator Instance, ulong Address, bool Ansi)

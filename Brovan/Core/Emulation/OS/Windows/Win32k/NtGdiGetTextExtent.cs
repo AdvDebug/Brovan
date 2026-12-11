@@ -1,4 +1,5 @@
-﻿using static Brovan.Core.Helpers.BinaryHelpers;
+﻿using System.Runtime.InteropServices;
+using static Brovan.Core.Helpers.BinaryHelpers;
 
 namespace Brovan.Core.Emulation.OS.Windows.Win32k
 {
@@ -42,10 +43,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                     Span<byte> Raw = Instance.WinHelper.Shared.GetSpan((ulong)ByteCount);
                     if (Instance.ReadMemory(StringPtr, Raw.Slice(0, ByteCount), (uint)ByteCount))
                     {
-                        char[] Chars = new char[Count];
-                        for (int i = 0; i < Count; i++)
-                            Chars[i] = (char)(Raw[i * 2] | (Raw[i * 2 + 1] << 8));
-                        string Text = new string(Chars);
+                        string Text = new string(MemoryMarshal.Cast<byte, char>(Raw.Slice(0, ByteCount)));
 
                         if (Instance.WinHelper.MeasureText(Font, Text, out int MeasuredWidth, out int MeasuredHeight))
                         {

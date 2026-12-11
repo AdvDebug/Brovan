@@ -2644,8 +2644,69 @@ namespace Brovan.Core.Emulation.OS.Windows
         public string Title;
         public string ClassName;
 
-        public bool Visible;
-        public bool Destroyed;
+        // The visible, live, dirty windows of one emulator.
+        internal sealed class PaintCandidateCount
+        {
+            private int Value;
+
+            internal int Count => System.Threading.Volatile.Read(ref Value);
+            internal bool Any => Count != 0;
+            internal void Add() => System.Threading.Interlocked.Increment(ref Value);
+            internal void Remove() => System.Threading.Interlocked.Decrement(ref Value);
+        }
+
+        private PaintCandidateCount PaintCandidates;
+
+        private bool VisibleValue;
+        private bool DestroyedValue;
+        private bool DirtyValue = true;
+
+        private bool IsPaintCandidate => DirtyValue && VisibleValue && !DestroyedValue;
+
+        internal void CountPaintCandidateIn(PaintCandidateCount Counter)
+        {
+            if (PaintCandidates != null)
+                return;
+
+            PaintCandidates = Counter;
+            if (IsPaintCandidate)
+                Counter.Add();
+        }
+
+        private void NotePaintCandidate(bool Was)
+        {
+            PaintCandidateCount Counter = PaintCandidates;
+            bool Is = IsPaintCandidate;
+            if (Counter == null || Is == Was)
+                return;
+
+            if (Is)
+                Counter.Add();
+            else
+                Counter.Remove();
+        }
+
+        public bool Visible
+        {
+            get => VisibleValue;
+            set
+            {
+                bool Was = IsPaintCandidate;
+                VisibleValue = value;
+                NotePaintCandidate(Was);
+            }
+        }
+
+        public bool Destroyed
+        {
+            get => DestroyedValue;
+            set
+            {
+                bool Was = IsPaintCandidate;
+                DestroyedValue = value;
+                NotePaintCandidate(Was);
+            }
+        }
 
         // Holds an object reference, so it changes only through ReferencedNtObject.Hold.
         internal Win32k.DxgkCompositionSurface SwapChainSurface;
@@ -2703,7 +2764,16 @@ namespace Brovan.Core.Emulation.OS.Windows
         public int WindowExtraBytes;
         public bool IsDialog;
         public ulong DialogPointer;
-        public bool Dirty = true;
+        public bool Dirty
+        {
+            get => DirtyValue;
+            set
+            {
+                bool Was = IsPaintCandidate;
+                DirtyValue = value;
+                NotePaintCandidate(Was);
+            }
+        }
 
         public WinScrollBarInfo HorizontalScroll = WinScrollBarInfo.Default;
         public WinScrollBarInfo VerticalScroll = WinScrollBarInfo.Default;
