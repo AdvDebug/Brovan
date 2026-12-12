@@ -24,6 +24,7 @@ public final class Program {
     }
 
     public boolean installed() { return "Installed".equals(values.getProperty(Library.KEY_SOURCE)); }
+    public boolean linked() { return Library.SOURCE_LINKED.equals(values.getProperty(Library.KEY_SOURCE)); }
     boolean hasLaunchTarget() { return !values.containsKey(Library.KEY_NO_TARGET) && !values.containsKey(Library.KEY_REMOVED); }
     public String id() { return id; }
     public File directory() { return directory; }

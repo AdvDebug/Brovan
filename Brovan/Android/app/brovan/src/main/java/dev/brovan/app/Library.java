@@ -1,7 +1,15 @@
 package dev.brovan.app;
 
+import android.content.ContentResolver;
 import android.content.Context;
+import android.database.Cursor;
 import android.net.Uri;
+import android.os.Build;
+import android.os.Environment;
+import android.os.storage.StorageManager;
+import android.os.storage.StorageVolume;
+import android.provider.DocumentsContract;
+import android.text.format.Formatter;
 import android.util.AtomicFile;
 
 import org.json.JSONArray;
@@ -46,6 +54,10 @@ final class Library {
     static final String KEY_SOURCE = "source";
     private static final String KEY_INSTALLED_PATH = "installed_path";
     private static final String KEY_INSTALLED_ID = "installed_id";
+    private static final String KEY_LINKED_PATH = "linked_path";
+    static final String SOURCE_LINKED = "Linked";
+    private static final int MAX_TREE_DEPTH = 64;
+    private static final int COPY_BUFFER = 256 * 1024;
     static final String KEY_REMOVED = "installed_removed";
     static final String KEY_NO_TARGET = "installed_no_target";
     private static final String CATALOG_PREFIX = "catalog_";
@@ -71,7 +83,7 @@ final class Library {
         return locked(() -> {
             migrate();
             List<Program> programs = readPrograms();
-            programs.removeIf(program -> !program.installed() && !program.directory().isDirectory());
+            programs.removeIf(program -> !program.installed() && !program.linked() && !program.directory().isDirectory());
             programs.sort(Comparator.comparing(program -> program.name().toLowerCase(Locale.ROOT)));
             return programs;
         });
@@ -117,6 +129,12 @@ final class Library {
             values.setProperty(KEY_EXECUTABLE, executable.getName());
             return new Program(id, executable.getParentFile(), values, readRun(id).getProperty("failure", ""));
         }
+        if (linked(values)) {
+            if (values.getProperty(KEY_EXECUTABLE) == null) {
+                throw new IOException("The program profile is incomplete.");
+            }
+            return new Program(id, linkedDirectory(values), values, readRun(id).getProperty("failure", ""));
+        }
         String directory = values.getProperty(KEY_DIRECTORY);
         if (directory == null || values.getProperty(KEY_EXECUTABLE) == null) {
             throw new IOException("The program profile is incomplete.");
@@ -126,6 +144,22 @@ final class Library {
 
     private static boolean installed(Properties values) {
         return "Installed".equals(values.getProperty(KEY_SOURCE));
+    }
+
+    private static boolean linked(Properties values) {
+        return SOURCE_LINKED.equals(values.getProperty(KEY_SOURCE));
+    }
+
+    private static File linkedDirectory(Properties values) throws IOException {
+        File directory = new File(values.getProperty(KEY_LINKED_PATH, ""));
+        if (!directory.isAbsolute()) {
+            throw new IOException("The program profile is incomplete.");
+        }
+        return directory;
+    }
+
+    private File programDirectory(Properties values) throws IOException {
+        return linked(values) ? linkedDirectory(values) : child(root, values.getProperty(KEY_DIRECTORY, ""));
     }
 
     boolean reconcileInstalled(JSONObject catalog, long now, BooleanSupplier isCurrent) throws IOException, JSONException {
@@ -293,7 +327,9 @@ final class Library {
         return locked(() -> {
             Properties values = read(record(id));
             for (Map.Entry<String, String> change : changes.entrySet()) {
-                if (KEY_DIRECTORY.equals(change.getKey()) || (installed(values) && KEY_EXECUTABLE.equals(change.getKey()))) {
+                if (KEY_DIRECTORY.equals(change.getKey()) || KEY_LINKED_PATH.equals(change.getKey())
+                        || KEY_SOURCE.equals(change.getKey())
+                        || (installed(values) && KEY_EXECUTABLE.equals(change.getKey()))) {
                     throw new IOException("The program directory cannot be changed here.");
                 }
                 if (change.getValue() == null) {
@@ -303,7 +339,7 @@ final class Library {
                 }
             }
             File executable = installed(values) ? child(virtualRoot, values.getProperty(KEY_INSTALLED_PATH, ""))
-                    : child(child(root, values.getProperty(KEY_DIRECTORY, "")), values.getProperty(KEY_EXECUTABLE, ""));
+                    : child(programDirectory(values), values.getProperty(KEY_EXECUTABLE, ""));
             if (!executable.isFile()) {
                 throw new IOException("Choose an executable in the program folder.");
             }
@@ -383,19 +419,56 @@ final class Library {
         }
     }
 
-    /** Copies a whole folder, then reports the executables it contains so the caller can pick the entry. */
-    ImportResult importFolder(Context context, Uri treeUri) throws IOException {
+    static boolean hasStorageAccess(Context context) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            return Environment.isExternalStorageManager();
+        }
+        return context.checkSelfPermission(android.Manifest.permission.READ_EXTERNAL_STORAGE)
+                == android.content.pm.PackageManager.PERMISSION_GRANTED;
+    }
+
+    ImportResult importFolder(Context context, Uri treeUri, boolean inPlace, ImportProgress progress) throws IOException {
         DocumentFile source = DocumentFile.fromTreeUri(context, treeUri);
         if (source == null || !source.isDirectory()) {
             throw new IOException("That is not a folder.");
         }
 
+        if (inPlace) {
+            File shared = sharedStoragePath(context, treeUri.getAuthority(), DocumentsContract.getTreeDocumentId(treeUri));
+            if (shared == null || !shared.isDirectory() || shared.list() == null) {
+                throw new IOException(context.getString(R.string.import_in_place_unavailable));
+            }
+            return new ImportResult(shared, findExecutables(shared), true, false);
+        }
+
+        List<TreeEntry> entries = new ArrayList<>();
+        long total = scanTree(context.getContentResolver(), treeUri, DocumentsContract.getTreeDocumentId(treeUri),
+                "", 0, entries, progress);
+        checkSpace(context, total);
+
         File destination = allocate(source.getName());
-        copyTree(context, source, destination);
-        return new ImportResult(destination, findExecutables(destination));
+        boolean complete = false;
+        try {
+            createDirectory(destination);
+            Copier copier = new Copier(progress, total);
+            for (TreeEntry item : entries) {
+                File target = child(destination, item.path);
+                if (item.uri == null) {
+                    createDirectory(target);
+                } else {
+                    copier.copy(context, item.uri, target);
+                }
+            }
+            complete = true;
+        } finally {
+            if (!complete) {
+                delete(destination);
+            }
+        }
+        return new ImportResult(destination, findExecutables(destination), false, false);
     }
 
-    ImportResult importExecutable(Context context, Uri fileUri) throws IOException {
+    ImportResult importExecutable(Context context, Uri fileUri, boolean inPlace, ImportProgress progress) throws IOException {
         DocumentFile source = DocumentFile.fromSingleUri(context, fileUri);
         if (source == null || !source.isFile()) {
             throw new IOException("That is not a file.");
@@ -406,26 +479,52 @@ final class Library {
             throw new IOException("That file has no name.");
         }
 
-        File destination = allocate(stripExtension(fileName));
-        if (!destination.mkdirs() && !destination.isDirectory()) {
-            throw new IOException("Could not create " + destination);
+        if (inPlace) {
+            File shared = sharedStoragePath(context, fileUri.getAuthority(), DocumentsContract.getDocumentId(fileUri));
+            File folder = shared == null ? null : shared.getParentFile();
+            if (folder == null || !shared.isFile()) {
+                throw new IOException(context.getString(R.string.import_in_place_unavailable));
+            }
+            List<String> executable = new ArrayList<>();
+            executable.add(shared.getName());
+            return new ImportResult(folder, executable, true, true);
         }
 
-        copyFile(context, source.getUri(), entry(destination, fileName));
-        return new ImportResult(destination, findExecutables(destination));
+        long size = Math.max(0, source.length());
+        checkSpace(context, size);
+
+        File destination = allocate(stripExtension(fileName));
+        boolean complete = false;
+        try {
+            createDirectory(destination);
+            new Copier(progress, size).copy(context, source.getUri(), entry(destination, fileName));
+            complete = true;
+        } finally {
+            if (!complete) {
+                delete(destination);
+            }
+        }
+        return new ImportResult(destination, findExecutables(destination), false, true);
     }
 
-    Program commit(File directory, String executableRelativePath) throws IOException {
+    Program commit(ImportResult result, String executableRelativePath) throws IOException {
         return locked(() -> {
             migrate();
-            if (!child(root, directory.getName()).equals(directory.getCanonicalFile())
+            File directory = result.directory;
+            if ((!result.linked && !child(root, directory.getName()).equals(directory.getCanonicalFile()))
                     || !child(directory, executableRelativePath).isFile()) {
                 throw new IOException("The imported program is not in the library.");
             }
             String id = UUID.randomUUID().toString();
             Properties values = new Properties();
-            values.setProperty(KEY_DIRECTORY, directory.getName());
-            values.setProperty(KEY_NAME, displayName(directory, executableRelativePath));
+            if (result.linked) {
+                values.setProperty(KEY_SOURCE, SOURCE_LINKED);
+                values.setProperty(KEY_LINKED_PATH, directory.getCanonicalPath());
+            } else {
+                values.setProperty(KEY_DIRECTORY, directory.getName());
+            }
+            String fallback = result.singleFile ? stripExtension(new File(executableRelativePath).getName()) : directory.getName();
+            values.setProperty(KEY_NAME, displayName(directory, executableRelativePath, fallback));
             values.setProperty(KEY_EXECUTABLE, executableRelativePath);
             write(record(id), values);
             return readProgram(id);
@@ -436,6 +535,13 @@ final class Library {
         if (program.installed()) {
             throw new IOException("Installed programs are managed by the Windows guest.");
         }
+        if (program.linked()) {
+            locked(() -> {
+                deleteRecords(program.id());
+                return null;
+            });
+            return;
+        }
         delete(program.directory());
         if (program.directory().exists()) {
             throw new IOException("Some program files could not be deleted.");
@@ -443,21 +549,27 @@ final class Library {
         filesRemoved(program.directory());
     }
 
-    void discard(File directory) {
-        delete(directory);
+    void discard(ImportResult result) {
+        if (!result.linked) {
+            delete(result.directory);
+        }
     }
 
     void filesRemoved(File target) throws IOException {
         locked(() -> {
             for (Program program : readPrograms()) {
                 if (!program.installed() && within(program.directory(), target) && !program.directory().exists()) {
-                    record(program.id()).delete();
-                    runRecord(program.id()).delete();
-                    new AtomicFile(new File(store, program.id() + ".legacy")).delete();
+                    deleteRecords(program.id());
                 }
             }
             return null;
         });
+    }
+
+    private void deleteRecords(String id) throws IOException {
+        record(id).delete();
+        runRecord(id).delete();
+        new AtomicFile(new File(store, id + ".legacy")).delete();
     }
 
     void renamed(File source, File destination) throws IOException {
@@ -465,7 +577,7 @@ final class Library {
             for (String id : profileIds()) {
                 AtomicFile record = record(id);
                 Properties values = read(record);
-                if (installed(values)) {
+                if (installed(values) || linked(values)) {
                     continue;
                 }
                 File directory = child(root, values.getProperty(KEY_DIRECTORY, ""));
@@ -517,10 +629,15 @@ final class Library {
     }
 
     private static File entry(File directory, String name) throws IOException {
-        if (name.indexOf('/') >= 0 || name.indexOf('\0') >= 0) {
+        checkPlainName(name);
+        return child(directory, name);
+    }
+
+    private static void checkPlainName(String name) throws IOException {
+        if (name.isEmpty() || name.equals(".") || name.equals("..")
+                || name.indexOf('/') >= 0 || name.indexOf('\0') >= 0) {
             throw new IOException("The name " + name + " is not a plain file name.");
         }
-        return child(directory, name);
     }
 
     private static boolean within(File file, File parent) throws IOException {
@@ -729,50 +846,163 @@ final class Library {
         return candidate;
     }
 
-    private static void copyTree(Context context, DocumentFile source, File destination) throws IOException {
-        if (!destination.mkdirs() && !destination.isDirectory()) {
-            throw new IOException("Could not create " + destination);
-        }
-
-        for (DocumentFile child : source.listFiles()) {
-            String name = child.getName();
-            if (name == null) {
-                continue;
-            }
-
-            File target = entry(destination, name);
-            if (child.isDirectory()) {
-                copyTree(context, child, target);
-            } else {
-                copyFile(context, child.getUri(), target);
-            }
+    private static void createDirectory(File directory) throws IOException {
+        if (!directory.mkdirs() && !directory.isDirectory()) {
+            throw new IOException("Could not create " + directory);
         }
     }
 
-    static void copyFile(Context context, Uri source, File destination) throws IOException {
-        try (InputStream input = context.getContentResolver().openInputStream(source);
-             OutputStream output = new FileOutputStream(destination)) {
-            if (input == null) {
-                throw new IOException("Could not read " + source);
-            }
+    private static void checkSpace(Context context, long bytes) throws IOException {
+        long free = context.getFilesDir().getUsableSpace();
+        if (bytes > free) {
+            throw new IOException("Not enough storage. The program needs " + Formatter.formatShortFileSize(context, bytes)
+                    + " and " + Formatter.formatShortFileSize(context, free) + " is free.");
+        }
+    }
 
-            byte[] buffer = new byte[64 * 1024];
-            int read;
-            while ((read = input.read(buffer)) > 0) {
-                output.write(buffer, 0, read);
+    private static final String EXTERNAL_STORAGE_AUTHORITY = "com.android.externalstorage.documents";
+    private static final String DOWNLOADS_AUTHORITY = "com.android.providers.downloads.documents";
+
+    private static File sharedStoragePath(Context context, String authority, String document) throws IOException {
+        File path = null;
+        if (EXTERNAL_STORAGE_AUTHORITY.equals(authority)) {
+            int colon = document.indexOf(':');
+            File volume = colon < 0 ? null : storageVolume(context, document.substring(0, colon));
+            if (volume != null) {
+                String relative = document.substring(colon + 1);
+                path = relative.isEmpty() ? volume : new File(volume, relative);
+            }
+        } else if (DOWNLOADS_AUTHORITY.equals(authority) && document.startsWith("raw:")) {
+            path = new File(document.substring(4));
+        }
+        return path == null || !path.isAbsolute() ? null : path.getCanonicalFile();
+    }
+
+    private static File storageVolume(Context context, String id) {
+        if ("primary".equalsIgnoreCase(id)) {
+            return Environment.getExternalStorageDirectory();
+        }
+        StorageManager storage = context.getSystemService(StorageManager.class);
+        if (storage == null) {
+            return null;
+        }
+        for (StorageVolume volume : storage.getStorageVolumes()) {
+            if (id.equalsIgnoreCase(volume.getUuid())) {
+                return Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
+                        ? volume.getDirectory() : new File("/storage", volume.getUuid());
+            }
+        }
+        return null;
+    }
+
+    private static long scanTree(ContentResolver resolver, Uri treeUri, String documentId, String prefix, int depth,
+                                 List<TreeEntry> into, ImportProgress progress) throws IOException {
+        if (depth > MAX_TREE_DEPTH) {
+            throw new IOException("The folder is nested too deeply.");
+        }
+        if (!progress.proceed(0, -1)) {
+            throw new ImportCancelled();
+        }
+        Uri children = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, documentId);
+        String[] columns = {DocumentsContract.Document.COLUMN_DOCUMENT_ID, DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+                DocumentsContract.Document.COLUMN_MIME_TYPE, DocumentsContract.Document.COLUMN_SIZE};
+        long total = 0;
+        List<String[]> folders = new ArrayList<>();
+        try (Cursor cursor = resolver.query(children, columns, null, null, null)) {
+            if (cursor == null) {
+                throw new IOException("Could not read the folder.");
+            }
+            while (cursor.moveToNext()) {
+                String id = cursor.getString(0);
+                String name = cursor.getString(1);
+                if (id == null || name == null) {
+                    continue;
+                }
+                checkPlainName(name);
+                String path = prefix.isEmpty() ? name : prefix + "/" + name;
+                if (DocumentsContract.Document.MIME_TYPE_DIR.equals(cursor.getString(2))) {
+                    into.add(new TreeEntry(path, null));
+                    folders.add(new String[]{id, path});
+                } else {
+                    into.add(new TreeEntry(path, DocumentsContract.buildDocumentUriUsingTree(treeUri, id)));
+                    total += cursor.isNull(3) ? 0 : Math.max(0, cursor.getLong(3));
+                }
+            }
+        }
+        for (String[] folder : folders) {
+            total += scanTree(resolver, treeUri, folder[0], folder[1], depth + 1, into, progress);
+        }
+        return total;
+    }
+
+    static void copyFile(Context context, Uri source, File destination) throws IOException {
+        new Copier((done, total) -> true, 0).copy(context, source, destination);
+    }
+
+    interface ImportProgress {
+        boolean proceed(long done, long total);
+    }
+
+    static final class ImportCancelled extends IOException {
+        ImportCancelled() {
+            super("The import was cancelled.");
+        }
+    }
+
+    private static final class TreeEntry {
+        final String path;
+        final Uri uri;
+
+        TreeEntry(String path, Uri uri) {
+            this.path = path;
+            this.uri = uri;
+        }
+    }
+
+    private static final class Copier {
+        private final ImportProgress progress;
+        private final long total;
+        private final byte[] buffer = new byte[COPY_BUFFER];
+        private long done;
+
+        Copier(ImportProgress progress, long total) {
+            this.progress = progress;
+            this.total = total;
+        }
+
+        void copy(Context context, Uri source, File destination) throws IOException {
+            try (InputStream input = context.getContentResolver().openInputStream(source);
+                 OutputStream output = new FileOutputStream(destination)) {
+                if (input == null) {
+                    throw new IOException("Could not read " + source);
+                }
+
+                int read;
+                while ((read = input.read(buffer)) > 0) {
+                    output.write(buffer, 0, read);
+                    done += read;
+                    report();
+                }
+            }
+            report();
+        }
+
+        private void report() throws ImportCancelled {
+            if (!progress.proceed(done, Math.max(total, done))) {
+                throw new ImportCancelled();
             }
         }
     }
 
     static List<String> findExecutables(File directory) {
         List<String> executables = new ArrayList<>();
-        collectExecutables(directory, "", executables);
+        collectExecutables(directory, "", 0, executables);
         executables.sort(Comparator.naturalOrder());
         return executables;
     }
 
-    private static void collectExecutables(File directory, String prefix, List<String> into) {
-        File[] entries = directory.listFiles();
+    private static void collectExecutables(File directory, String prefix, int depth, List<String> into) {
+        File[] entries = depth > MAX_TREE_DEPTH ? null : directory.listFiles();
         if (entries == null) {
             return;
         }
@@ -780,7 +1010,7 @@ final class Library {
         for (File entry : entries) {
             String relative = prefix.isEmpty() ? entry.getName() : prefix + "/" + entry.getName();
             if (entry.isDirectory()) {
-                collectExecutables(entry, relative, into);
+                collectExecutables(entry, relative, depth + 1, into);
             } else {
                 String name = entry.getName().toLowerCase(Locale.ROOT);
                 if (name.endsWith(".exe") || name.endsWith(".msi")) {
@@ -799,7 +1029,7 @@ final class Library {
     }
 
     // A launcher can carry its engine's name, so a resource name is used only when it matches the folder or file name.
-    private static String displayName(File directory, String executableRelativePath) throws IOException {
+    private static String displayName(File directory, String executableRelativePath, String fallback) throws IOException {
         String folder = nameKey(directory.getName());
         String file = nameKey(stripExtension(new File(executableRelativePath).getName()));
         String chosen = null;
@@ -812,7 +1042,7 @@ final class Library {
             }
         }
 
-        return chosen != null ? chosen : readableFolderName(directory.getName());
+        return chosen != null ? chosen : readableFolderName(fallback);
     }
 
     // Release folders use dots or underscores for spaces and end in a version, as in Name.Of.Game.v1.0.5.
@@ -882,10 +1112,14 @@ final class Library {
     static final class ImportResult {
         final File directory;
         final List<String> executables;
+        final boolean linked;
+        final boolean singleFile;
 
-        ImportResult(File directory, List<String> executables) {
+        ImportResult(File directory, List<String> executables, boolean linked, boolean singleFile) {
             this.directory = directory;
             this.executables = executables;
+            this.linked = linked;
+            this.singleFile = singleFile;
         }
     }
 }

@@ -26,7 +26,6 @@ import com.google.android.material.button.MaterialButton;
 import com.google.android.material.progressindicator.LinearProgressIndicator;
 import com.google.android.material.snackbar.Snackbar;
 
-import java.io.File;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
@@ -39,8 +38,6 @@ import dev.brovan.BrovanNative;
 public class SetupActivity extends AppCompatActivity {
 
     private static final int REQUEST_ISO = 1;
-    private static final int REQUEST_FOLDER = 2;
-    private static final int REQUEST_FILE = 3;
 
     private static final int[] PAGES = {
             R.layout.setup_page_welcome,
@@ -63,6 +60,7 @@ public class SetupActivity extends AppCompatActivity {
     private final List<View> steps = new ArrayList<>();
 
     private Library library;
+    private ProgramImport programImport;
     private Settings settings;
     private Palette palette;
     private ViewGroup host;
@@ -77,7 +75,6 @@ public class SetupActivity extends AppCompatActivity {
 
     private MaterialButton stepAction;
     private TextView programState;
-    private LinearProgressIndicator programProgress;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -91,6 +88,7 @@ public class SetupActivity extends AppCompatActivity {
         Theming.apply(this, Palette.defaults(), palette);
 
         library = new Library(this);
+        programImport = new ProgramImport(this, library, worker, importHost);
 
         int accent = palette.get(Palette.Role.ACCENT);
         int text = palette.get(Palette.Role.TEXT_PRIMARY);
@@ -157,7 +155,6 @@ public class SetupActivity extends AppCompatActivity {
         index = target;
         stepAction = null;
         programState = null;
-        programProgress = null;
 
         View incoming = LayoutInflater.from(this).inflate(PAGES[index], host, false);
         boolean done = bind(incoming);
@@ -281,15 +278,9 @@ public class SetupActivity extends AppCompatActivity {
 
     private boolean bindProgram(View target) {
         programState = target.findViewById(R.id.program_state);
-        programProgress = target.findViewById(R.id.program_progress);
         stepAction = target.findViewById(R.id.program_folder);
 
-        stepAction.setOnClickListener(button ->
-                pick(new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE), REQUEST_FOLDER));
-        target.findViewById(R.id.program_file).setOnClickListener(button ->
-                pick(new Intent(Intent.ACTION_OPEN_DOCUMENT)
-                        .addCategory(Intent.CATEGORY_OPENABLE)
-                        .setType("*/*"), REQUEST_FILE));
+        stepAction.setOnClickListener(button -> programImport.show());
 
         return showProgramState(programState);
     }
@@ -369,82 +360,47 @@ public class SetupActivity extends AppCompatActivity {
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
 
+        if (programImport.onActivityResult(requestCode, resultCode, data)) {
+            return;
+        }
+
         if (resultCode != RESULT_OK || data == null || data.getData() == null) {
             return;
         }
 
-        Uri uri = data.getData();
-
         if (requestCode == REQUEST_ISO) {
-            installWindows(uri);
-            return;
-        }
-
-        if (requestCode == REQUEST_FOLDER || requestCode == REQUEST_FILE) {
-            importProgram(uri, requestCode == REQUEST_FOLDER);
+            installWindows(data.getData());
         }
     }
 
-    private void importProgram(Uri uri, boolean folder) {
-        TextView state = programState;
-        LinearProgressIndicator bar = programProgress;
-        if (state == null || bar == null) {
-            return;
+    @Override
+    public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        programImport.onRequestPermissionsResult(requestCode);
+    }
+
+    private final ProgramImport.Host importHost = new ProgramImport.Host() {
+        @Override
+        public void importStarted() {
+            busy(true);
         }
 
-        busy(true);
-        reveal(bar);
-
-        worker.execute(() -> {
-            try {
-                Library.ImportResult result = folder
-                        ? library.importFolder(this, uri)
-                        : library.importExecutable(this, uri);
-
-                runOnUiThread(() -> {
-                    bar.setVisibility(View.GONE);
-                    busy(false);
-                    finishImport(result, state);
-                });
-            } catch (Exception failure) {
-                runOnUiThread(() -> {
-                    bar.setVisibility(View.GONE);
-                    busy(false);
-                    snack(getString(R.string.setup_import_failed, failure.getMessage()));
-                });
+        @Override
+        public void importFinished(Program program) {
+            busy(false);
+            TextView state = programState;
+            if (state != null) {
+                refreshEmphasis(showProgramState(state));
+                pulse(state);
             }
-        });
-    }
-
-    private void finishImport(Library.ImportResult result, TextView state) {
-        if (result.executables.isEmpty()) {
-            library.discard(result.directory);
-            snack(getString(R.string.setup_no_executable));
-            return;
         }
 
-        if (result.executables.size() == 1) {
-            commit(result.directory, result.executables.get(0), state);
-            return;
+        @Override
+        public void importFailed(String message) {
+            busy(false);
+            snack(message);
         }
-
-        CharSequence[] options = result.executables.toArray(new CharSequence[0]);
-        Theming.dialog(this)
-                .setTitle(R.string.library_pick_executable)
-                .setItems(options, (dialog, choice) -> commit(result.directory, result.executables.get(choice), state))
-                .setOnCancelListener(dialog -> library.discard(result.directory))
-                .show();
-    }
-
-    private void commit(File directory, String executable, TextView state) {
-        try {
-            library.commit(directory, executable);
-            refreshEmphasis(showProgramState(state));
-            pulse(state);
-        } catch (Exception failure) {
-            snack(getString(R.string.setup_import_failed, failure.getMessage()));
-        }
-    }
+    };
 
     private void startWork(MaterialButton action, LinearProgressIndicator bar, TextView detail, int messageId) {
         busy(true);

@@ -34,15 +34,6 @@
         <com.google.android.material.button.MaterialButton
             android:id="@+id/program_folder"
             style="@style/SetupAction"
-            android:text="@string/library_add_folder" />
-
-        <com.google.android.material.button.MaterialButton
-            android:id="@+id/program_file"
-            style="@style/SetupLink"
-            android:text="@string/library_add_file" />
-
-        <com.google.android.material.progressindicator.LinearProgressIndicator
-            android:id="@+id/program_progress"
-            style="@style/SetupProgress" />
+            android:text="@string/library_add_title" />
     </LinearLayout>
 </ScrollView>

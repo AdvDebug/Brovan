@@ -63,7 +63,6 @@ import com.google.android.material.button.MaterialButton;
 import com.google.android.material.card.MaterialCardView;
 import com.google.android.material.materialswitch.MaterialSwitch;
 import com.google.android.material.navigation.NavigationBarView;
-import com.google.android.material.progressindicator.CircularProgressIndicator;
 import com.google.android.material.progressindicator.LinearProgressIndicator;
 import com.google.android.material.snackbar.Snackbar;
 
@@ -93,8 +92,6 @@ public class MainActivity extends AppCompatActivity {
     private static final TimeInterpolator SUB_PAGE_EASE = new PathInterpolator(0.2f, 0f, 0f, 1f);
     private static final float PARALLAX = 0.25f;
 
-    private static final int REQUEST_FOLDER = 1;
-    private static final int REQUEST_FILE = 2;
     private static final int REQUEST_ISO = 3;
 
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
@@ -118,6 +115,7 @@ public class MainActivity extends AppCompatActivity {
     private long installedQueried;
 
     private Library library;
+    private ProgramImport programImport;
     private Settings settings;
     private Palette palette;
     private View[] roleSwatches;
@@ -133,7 +131,6 @@ public class MainActivity extends AppCompatActivity {
     private TextView libraryCount;
     private ImageButton libraryLayout;
     private View emptyState;
-    private CircularProgressIndicator progress;
     private Uri selectedIso;
     private TextView isoLabel;
     private View isoImport;
@@ -172,6 +169,21 @@ public class MainActivity extends AppCompatActivity {
         Theming.apply(this, Palette.defaults(), palette);
 
         library = new Library(this);
+        programImport = new ProgramImport(this, library, worker, new ProgramImport.Host() {
+            @Override
+            public void importStarted() {
+            }
+
+            @Override
+            public void importFinished(Program program) {
+                refresh();
+            }
+
+            @Override
+            public void importFailed(String message) {
+                snack(message);
+            }
+        });
 
         // Refreshes the guest-side files bundled in the APK, so an app update cannot leave
         // a stale Vulkan shim behind for the new emulator to load.
@@ -692,7 +704,6 @@ public class MainActivity extends AppCompatActivity {
         emptyState = view.findViewById(R.id.empty);
         emptyTitle = view.findViewById(R.id.empty_title);
         emptyBody = view.findViewById(R.id.empty_body);
-        progress = view.findViewById(R.id.progress);
         libraryCount = view.findViewById(R.id.list_count);
         libraryLayout = view.findViewById(R.id.library_layout);
         libraryLayout.setVisibility(View.VISIBLE);
@@ -722,7 +733,7 @@ public class MainActivity extends AppCompatActivity {
                 () -> adapter.style().rows() ? 16 + adapter.style().artDp() + 16 : -1));
         applyLibraryStyle(ProgramAdapter.Style.of(settings.libraryStyle()));
 
-        view.findViewById(R.id.list_add).setOnClickListener(this::showAddOptions);
+        view.findViewById(R.id.list_add).setOnClickListener(button -> programImport.show());
         bindSearch(view);
         return view;
     }
@@ -1228,24 +1239,6 @@ public class MainActivity extends AppCompatActivity {
         emptyBody.setText(nothingImported ? R.string.library_empty_body : R.string.library_search_empty_body);
     }
 
-    private void showAddOptions(View anchor) {
-        Theming.dialog(this)
-                .setTitle(R.string.library_add_title)
-                .setItems(new CharSequence[]{
-                        getString(R.string.library_add_folder),
-                        getString(R.string.library_add_file)}, (dialog, index) -> {
-                    if (index == 0) {
-                        pick(new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE), REQUEST_FOLDER);
-                    } else {
-                        Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT)
-                                .addCategory(Intent.CATEGORY_OPENABLE)
-                                .setType("*/*");
-                        pick(intent, REQUEST_FILE);
-                    }
-                })
-                .show();
-    }
-
     private void pick(Intent intent, int requestCode) {
         try {
             startActivityForResult(intent, requestCode);
@@ -1265,6 +1258,10 @@ public class MainActivity extends AppCompatActivity {
             return;
         }
 
+        if (programImport.onActivityResult(requestCode, resultCode, data)) {
+            return;
+        }
+
         if (resultCode != RESULT_OK || data == null || data.getData() == null) {
             return;
         }
@@ -1276,60 +1273,13 @@ public class MainActivity extends AppCompatActivity {
             isoLabel.setVisibility(View.VISIBLE);
             isoLabel.setText(getString(R.string.windows_chosen, uri.getLastPathSegment()));
             isoImport.setVisibility(View.VISIBLE);
-            return;
         }
-        boolean folder = requestCode == REQUEST_FOLDER;
-        if (!folder && requestCode != REQUEST_FILE) {
-            return;
-        }
-
-        progress.setVisibility(View.VISIBLE);
-        worker.execute(() -> {
-            try {
-                Library.ImportResult result = folder
-                        ? library.importFolder(this, uri)
-                        : library.importExecutable(this, uri);
-
-                runOnUiThread(() -> {
-                    progress.setVisibility(View.GONE);
-                    finishImport(result);
-                });
-            } catch (Exception failure) {
-                runOnUiThread(() -> {
-                    progress.setVisibility(View.GONE);
-                    snack(getString(R.string.setup_import_failed, failure.getMessage()));
-                });
-            }
-        });
     }
 
-    private void finishImport(Library.ImportResult result) {
-        if (result.executables.isEmpty()) {
-            library.discard(result.directory);
-            snack(getString(R.string.setup_no_executable));
-            return;
-        }
-
-        if (result.executables.size() == 1) {
-            commit(result.directory, result.executables.get(0));
-            return;
-        }
-
-        CharSequence[] options = result.executables.toArray(new CharSequence[0]);
-        Theming.dialog(this)
-                .setTitle(R.string.library_pick_executable)
-                .setItems(options, (dialog, index) -> commit(result.directory, result.executables.get(index)))
-                .setOnCancelListener(dialog -> library.discard(result.directory))
-                .show();
-    }
-
-    private void commit(File directory, String executable) {
-        try {
-            library.commit(directory, executable);
-            refresh();
-        } catch (Exception failure) {
-            snack(getString(R.string.library_save_failed, failure.getMessage()));
-        }
+    @Override
+    public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        programImport.onRequestPermissionsResult(requestCode);
     }
 
     private void openProfile(Program program) {
@@ -1374,7 +1324,7 @@ public class MainActivity extends AppCompatActivity {
     private void confirmRemove(Program program) {
         AlertDialog confirm = Theming.dialog(this)
                 .setTitle(getString(R.string.library_remove_title, program.name()))
-                .setMessage(R.string.library_remove_body)
+                .setMessage(program.linked() ? R.string.library_remove_linked_body : R.string.library_remove_body)
                 .setNegativeButton(android.R.string.cancel, null)
                 .setPositiveButton(R.string.library_remove, (dialog, which) -> remove(program))
                 .show();

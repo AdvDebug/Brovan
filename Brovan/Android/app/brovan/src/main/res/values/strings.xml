@@ -80,8 +80,6 @@
         <item quantity="one">%d program</item>
         <item quantity="other">%d programs</item>
     </plurals>
-    <string name="library_add_folder">Add folder</string>
-    <string name="library_add_file">Add single .exe</string>
     <string name="library_remove">Remove</string>
     <string name="library_pick_executable">Choose the program to launch</string>
     <string name="library_search">Search programs</string>
@@ -346,6 +344,20 @@
     <string name="library_remove_title">Remove %1$s?</string>
     <string name="library_remove_body">This deletes the program and its files from Brovan\'s storage. It cannot be undone.</string>
     <string name="library_save_failed">Could not save: %1$s</string>
+    <string name="library_remove_linked_body">Brovan forgets this program. Its files stay where they are.</string>
+    <string name="library_linked_missing">Brovan cannot read this program\'s folder. Check that its storage is connected and that All files access is on.</string>
+    <string name="import_folder">Folder</string>
+    <string name="import_file">Single .exe</string>
+    <string name="import_copy">Copy into Brovan</string>
+    <string name="import_copy_off">Off: runs from where it is, no extra storage.</string>
+    <string name="import_copy_on">On: makes a full copy that uses storage.</string>
+    <string name="import_access_prompt">Turn on All files access for Brovan, then come back.</string>
+    <string name="import_access_off">All files access is off. Turn it on, or switch on Copy into Brovan.</string>
+    <string name="import_in_place_unavailable">This location cannot be run in place. Pick it from the phone storage or SD card, or switch on Copy into Brovan.</string>
+    <string name="import_title">Adding program</string>
+    <string name="import_reading">Reading the folder…</string>
+    <string name="import_progress">%1$s of %2$s · %3$s/s</string>
+    <string name="import_cancelled">Import cancelled.</string>
     <string name="program_use_default">Use default</string>
     <string name="player_keyboard">Keyboard</string>
     <string name="player_escape_short">Esc</string>

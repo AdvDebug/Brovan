@@ -26,6 +26,7 @@
         <item name="materialAlertDialogTheme">@style/ThemeOverlay.Brovan.Dialog</item>
         <item name="extendedFloatingActionButtonStyle">@style/Widget.Brovan.Fab</item>
         <item name="sideSheetDialogTheme">@style/ThemeOverlay.Brovan.SideSheet</item>
+        <item name="bottomSheetDialogTheme">@style/ThemeOverlay.Brovan.BottomSheet</item>
         <item name="elevationOverlayEnabled">false</item>
     </style>
 
@@ -99,6 +100,15 @@
 
     <style name="Widget.Brovan.SideSheet" parent="Widget.Material3.SideSheet.Modal">
         <item name="backgroundTint">@color/background</item>
+    </style>
+
+    <style name="ThemeOverlay.Brovan.BottomSheet" parent="ThemeOverlay.Material3.BottomSheetDialog">
+        <item name="android:backgroundDimAmount">0.6</item>
+        <item name="bottomSheetStyle">@style/Widget.Brovan.BottomSheet</item>
+    </style>
+
+    <style name="Widget.Brovan.BottomSheet" parent="Widget.Material3.BottomSheet.Modal">
+        <item name="backgroundTint">@android:color/transparent</item>
     </style>
 
     <style name="Widget.Brovan.SheetAction" parent="Widget.Material3.Button.TextButton">
