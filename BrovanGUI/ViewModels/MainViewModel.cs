@@ -874,12 +874,15 @@ namespace BrovanGUI.ViewModels
         private void Start(ProfileViewModel Profile)
         {
             List<string> Arguments = BrovanHost.LaunchArguments(Profile.Model, Library.Defaults, Schema, Setup.HypervisorAvailable);
-            Process? Child = StartBrovan(BrovanExecutable!, Arguments, BackendWarning(Profile.Model), Code =>
+            string Executable = BrovanExecutable!;
+            string Session = Brovan.Core.Helpers.SessionIdentity.NewId();
+            Process? Child = StartBrovan(Executable, Arguments, BackendWarning(Profile.Model), Code =>
             {
                 Running.Remove(Profile);
                 bool Stopped = StoppedByUser.Remove(Profile);
                 Profile.IsRunning = false;
-                Profile.RecordRun(Code, Stopped);
+                RunRecord Run = Profile.RecordRun(Code, Stopped, Session);
+                _ = DescribeRun(Profile, Run, Executable);
                 RequestInstalledCatalog();
                 Profile.LastExitCode = Stopped ? 0 : Code;
                 LastRunFailed = !Stopped && Code != 0;
@@ -891,7 +894,7 @@ namespace BrovanGUI.ViewModels
 
                 if (Running.Count == 0)
                     OutputViewModel.ReleaseMemory();
-            });
+            }, Session);
 
             if (Child == null)
                 return;
@@ -906,7 +909,70 @@ namespace BrovanGUI.ViewModels
         }
 
         // Exited runs on the UI thread.
-        private Process? StartBrovan(string Executable, IReadOnlyList<string> Arguments, string Warning, Action<int> Exited)
+        private async Task DescribeRun(ProfileViewModel Profile, RunRecord Run, string Executable)
+        {
+            try
+            {
+                string Json = await BrovanHost.QueryAsync(Executable, "--list-runs");
+                List<RunListing>? Runs = JsonSerializer.Deserialize(Json, LibraryJsonContext.Default.ListRunListing);
+                RunListing? Found = Runs?.Find(Listing => Listing.Session == Run.Session);
+                if (Found == null)
+                {
+                    Run.Session = null;
+                    Profile.RunDescribed();
+                    return;
+                }
+
+                Run.Outcome = Found.Outcome?.Summary ?? "Ended before Brovan recorded why";
+                Profile.RunDescribed();
+                Save();
+            }
+            catch (Exception Error)
+            {
+                ReportProblem("Could not read how the run ended. " + Error.Message);
+            }
+        }
+
+        private string? RunsDirectory => BrovanExecutable == null ? null
+            : System.IO.Path.Combine(System.IO.Path.GetDirectoryName(BrovanExecutable)!, "logs", "runs");
+
+        public void OpenRunLog(string Session)
+        {
+            string? Directory = RunsDirectory;
+            if (Directory == null)
+                return;
+
+            string Folder = System.IO.Path.Combine(Directory, System.IO.Path.GetFileName(Session));
+            if (System.IO.Directory.Exists(Folder))
+                BrovanHost.OpenExternal(Folder);
+            else
+                ReportProblem("The logs of this run were removed to stay within the log budget.");
+        }
+
+        public async Task ExportRunReport(string Session)
+        {
+            if (BrovanExecutable == null)
+                return;
+
+            string Downloads = System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads");
+            string Folder = System.IO.Directory.Exists(Downloads) ? Downloads : System.IO.Path.GetDirectoryName(BrovanExecutable)!;
+            string Zip = System.IO.Path.Combine(Folder, "brovan-report-" + System.IO.Path.GetFileName(Session) + ".zip");
+            try
+            {
+                await BrovanHost.QueryAsync(BrovanExecutable, "--export-report", Session, Zip);
+            }
+            catch (InvalidOperationException)
+            {
+                ReportProblem("Brovan could not write the report to " + Folder + ".");
+                return;
+            }
+
+            Output.WriteLine("[*] Report saved to " + Zip);
+            BrovanHost.OpenExternal(Folder);
+        }
+
+        private Process? StartBrovan(string Executable, IReadOnlyList<string> Arguments, string Warning, Action<int> Exited,
+            string? Session = null)
         {
             Output.WriteLine(string.Empty);
             Output.WriteLine("> " + BrovanHost.CommandLine(Executable, Arguments));
@@ -919,7 +985,7 @@ namespace BrovanGUI.ViewModels
                 {
                     Exited(Code);
                     UpdateStatus();
-                }));
+                }), Session);
             }
             catch (Exception Error)
             {

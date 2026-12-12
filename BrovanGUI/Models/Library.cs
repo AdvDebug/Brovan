@@ -42,6 +42,8 @@ namespace BrovanGUI.Models
         public double Seconds { get; set; }
         public int ExitCode { get; set; }
         public bool Stopped { get; set; }
+        public string? Session { get; set; }
+        public string? Outcome { get; set; }
     }
 
     public sealed class LibraryDocument
@@ -63,9 +65,22 @@ namespace BrovanGUI.Models
         public bool SavingDisabled { get; set; }
     }
 
+    public sealed class RunListing
+    {
+        public string? Session { get; set; }
+        public RunListingOutcome? Outcome { get; set; }
+    }
+
+    public sealed class RunListingOutcome
+    {
+        public string? Summary { get; set; }
+        public bool Clean { get; set; }
+    }
+
     [JsonSourceGenerationOptions(WriteIndented = true, PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase, DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull)]
     [JsonSerializable(typeof(LibraryDocument))]
     [JsonSerializable(typeof(InstalledCatalog))]
+    [JsonSerializable(typeof(List<RunListing>))]
     internal sealed partial class LibraryJsonContext : JsonSerializerContext
     {
     }

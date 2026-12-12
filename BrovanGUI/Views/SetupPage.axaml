@@ -37,7 +37,7 @@
                                     <Button.Flyout>
                                         <MenuFlyout Placement="BottomEdgeAlignedRight">
                                             <MenuItem Header="Open Brovan's folder" Command="{Binding OpenFolderCommand}" IsEnabled="{Binding BrovanFound}" />
-                                            <MenuItem Header="Open the error log" Command="{Binding OpenLogCommand}" IsEnabled="{Binding LogExists}" />
+                                            <MenuItem Header="Open the logs folder" Command="{Binding OpenLogCommand}" IsEnabled="{Binding LogExists}" />
                                         </MenuFlyout>
                                     </Button.Flyout>
                                     <Path Classes="icon fill" Width="14" Height="4" Data="{StaticResource IconMore}" HorizontalAlignment="Center" />

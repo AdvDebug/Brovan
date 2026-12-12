@@ -356,6 +356,45 @@ namespace Brovan.Core.Emulation.Guests
 
         public bool StaysEnded => true;
 
+        public string DescribeGuest(BinaryEmulator Instance)
+        {
+            if (Instance.WinHelper == null || !Instance.WinHelper.TryGetSystemFileVersion("ntdll.dll", out ushort Build, out ushort Revision))
+                return "Windows, build unknown";
+
+            return "Windows 10.0." + Build + "." + Revision + (GeneralHelper.IsWindows ? " (host)" : " (imported)");
+        }
+
+        public GuestEndDescription DescribeEnd(BinaryEmulator Instance, uint Status)
+        {
+            NTSTATUS Code = (NTSTATUS)Status;
+            string Name = Enum.IsDefined(Code) ? Code.ToString() : null;
+            string Phrase = Code switch
+            {
+                NTSTATUS.STATUS_SUCCESS => "The program closed",
+                NTSTATUS.STATUS_ACCESS_VIOLATION => "The program crashed (access violation)",
+                NTSTATUS.STATUS_STACK_OVERFLOW => "The program crashed (stack overflow)",
+                NTSTATUS.STATUS_ILLEGAL_INSTRUCTION => "The program crashed (illegal instruction)",
+                NTSTATUS.STATUS_PRIVILEGED_INSTRUCTION => "The program crashed (privileged instruction)",
+                NTSTATUS.STATUS_INTEGER_DIVIDE_BY_ZERO => "The program crashed (divide by zero)",
+                NTSTATUS.STATUS_HEAP_CORRUPTION => "The program crashed (heap corruption)",
+                NTSTATUS.STATUS_STACK_BUFFER_OVERRUN => "The program stopped itself after a fatal error",
+                NTSTATUS.STATUS_DLL_NOT_FOUND => "A DLL the program needs is missing",
+                NTSTATUS.STATUS_ENTRYPOINT_NOT_FOUND or NTSTATUS.STATUS_ORDINAL_NOT_FOUND => "A DLL lacks a function the program needs",
+                NTSTATUS.STATUS_DLL_INIT_FAILED => "A DLL the program needs failed to start",
+                NTSTATUS.STATUS_INVALID_IMAGE_FORMAT => "A program file is damaged or built for another system",
+                NTSTATUS.STATUS_NO_MEMORY => "The program ran out of memory",
+                NTSTATUS.STATUS_CONTROL_C_EXIT => "The program was interrupted",
+                _ => null,
+            };
+
+            string Module = null;
+            WinSysHelper Helper = Instance.WinHelper;
+            if (Helper != null && Status != 0 && (uint)Helper.LastFault.Status == Status && Helper.LastFault.Address != 0)
+                Module = Instance.DescribeAddress(Helper.LastFault.Address);
+
+            return new GuestEndDescription(Name, Phrase, Module);
+        }
+
         // Exit codes of paths that did not publish one are not recorded, so only the RPCSS region is given up here.
         public void OnGuestEnded(BinaryEmulator Instance)
         {

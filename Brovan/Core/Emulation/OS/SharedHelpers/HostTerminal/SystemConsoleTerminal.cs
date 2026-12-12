@@ -431,7 +431,7 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                     if (IsForcedExit(Key))
                     {
                         Console.ResetColor();
-                        Environment.Exit(0);
+                        Exit(0, Brovan.Core.Helpers.RunEndKind.Closed, "Ended from the console with a forced-exit key.");
                     }
 
                     GeneralHelper.HostConsoleInput.PostKeyPress((ushort)Key.Key, Key.KeyChar, StateOf(Key.Modifiers));

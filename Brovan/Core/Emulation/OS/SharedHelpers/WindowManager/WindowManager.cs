@@ -69,7 +69,7 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
         public static void RequestClose()
         {
             if (Interlocked.Exchange(ref _closeRequested, 1) != 0)
-                Environment.Exit(0);
+                Brovan.Core.Helpers.Utils.Exit(0, Brovan.Core.Helpers.RunEndKind.Closed, "Closed a second time before the program answered.");
 
             Enqueue(WM_CLOSE, 0, 0);
         }
@@ -84,7 +84,7 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
             }
 
             if ((ulong)Interlocked.Exchange(ref _unansweredClose, (long)window) == window)
-                Environment.Exit(0);
+                Brovan.Core.Helpers.Utils.Exit(0, Brovan.Core.Helpers.RunEndKind.Closed, "Closed a second time while the program stopped answering.");
 
             Enqueue(WM_CLOSE, 0, 0, window);
         }

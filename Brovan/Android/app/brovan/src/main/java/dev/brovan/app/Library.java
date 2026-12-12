@@ -57,6 +57,8 @@ final class Library {
     private static final String KEY_LINKED_PATH = "linked_path";
     static final String SOURCE_LINKED = "Linked";
     private static final int MAX_TREE_DEPTH = 64;
+    static final String KEY_SESSIONS = "sessions";
+    private static final int MAX_SESSIONS = 10;
     private static final int COPY_BUFFER = 256 * 1024;
     static final String KEY_REMOVED = "installed_removed";
     static final String KEY_NO_TARGET = "installed_no_target";
@@ -127,19 +129,19 @@ final class Library {
         if (installed(values)) {
             File executable = child(virtualRoot, values.getProperty(KEY_INSTALLED_PATH, ""));
             values.setProperty(KEY_EXECUTABLE, executable.getName());
-            return new Program(id, executable.getParentFile(), values, readRun(id).getProperty("failure", ""));
+            return new Program(id, executable.getParentFile(), values, readRun(id));
         }
         if (linked(values)) {
             if (values.getProperty(KEY_EXECUTABLE) == null) {
                 throw new IOException("The program profile is incomplete.");
             }
-            return new Program(id, linkedDirectory(values), values, readRun(id).getProperty("failure", ""));
+            return new Program(id, linkedDirectory(values), values, readRun(id));
         }
         String directory = values.getProperty(KEY_DIRECTORY);
         if (directory == null || values.getProperty(KEY_EXECUTABLE) == null) {
             throw new IOException("The program profile is incomplete.");
         }
-        return new Program(id, child(root, directory), values, readRun(id).getProperty("failure", ""));
+        return new Program(id, child(root, directory), values, readRun(id));
     }
 
     private static boolean installed(Properties values) {
@@ -662,8 +664,31 @@ final class Library {
             run.setProperty("pid", Integer.toString(pid));
             run.setProperty("started", Long.toString(System.currentTimeMillis()));
             run.setProperty("running", "true");
+            run.setProperty(KEY_SESSIONS, readRun(id).getProperty(KEY_SESSIONS, ""));
             write(runRecord(id), run);
             return token;
+        });
+    }
+
+    void recordSession(String id, String token, String session) throws IOException {
+        if (session == null || session.isEmpty() || session.indexOf(',') >= 0) {
+            return;
+        }
+        locked(() -> {
+            Properties run = readRun(id);
+            if (!token.equals(run.getProperty("token"))) {
+                return null;
+            }
+            List<String> sessions = new ArrayList<>();
+            sessions.add(session);
+            for (String earlier : run.getProperty(KEY_SESSIONS, "").split(",")) {
+                if (!earlier.isEmpty() && !earlier.equals(session) && sessions.size() < MAX_SESSIONS) {
+                    sessions.add(earlier);
+                }
+            }
+            run.setProperty(KEY_SESSIONS, String.join(",", sessions));
+            write(runRecord(id), run);
+            return null;
         });
     }
 

@@ -366,6 +366,13 @@ public class PlayerActivity extends AppCompatActivity
         }
 
         int result = run.start();
+        if (runToken != null) {
+            try {
+                library.recordSession(programId, runToken, BrovanNative.sessionId());
+            } catch (IOException failure) {
+                showSaveFailure(failure);
+            }
+        }
         if (result != BrovanNative.STATUS_OK) {
             fail(describe(result));
         }
@@ -1222,12 +1229,7 @@ public class PlayerActivity extends AppCompatActivity
     }
 
     private static String describe(int status) {
-        switch (status) {
-            case BrovanNative.STATUS_MISSING_WINDOWS_LIBS: return "Windows system files are missing.";
-            case BrovanNative.STATUS_MISSING_REGISTRY: return "The registry files are missing.";
-            case BrovanNative.STATUS_BINARY_NOT_FOUND: return "The program file is gone.";
-            case BrovanNative.STATUS_ALREADY_RUNNING: return "Another program is already running.";
-            default: return "The program could not be started (" + status + ").";
-        }
+        String text = BrovanNative.startFailureText(status);
+        return text != null ? text : "The program could not be started (" + status + ").";
     }
 }

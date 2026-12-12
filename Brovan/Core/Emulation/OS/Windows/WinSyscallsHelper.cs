@@ -2551,8 +2551,8 @@ namespace Brovan.Core.Emulation.OS.Windows
 
                 if (Logon == null)
                 {
-                    Utils.LogError("[Privileges] No logon can be made without the privilege policy, so the program does not start.");
-                    System.Environment.Exit(unchecked((int)NTSTATUS.STATUS_REGISTRY_CORRUPT));
+                    Utils.Exit(unchecked((int)NTSTATUS.STATUS_REGISTRY_CORRUPT), RunEndKind.Fatal,
+                        "[Privileges] No logon can be made without the privilege policy, so the program does not start.");
                 }
 
                 LogonPrivileges.SetSession(Logon);
@@ -2562,8 +2562,8 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (Identity != null && TokenTransfer.TryRead(Identity, PID, out WinToken Token))
                 return Token;
 
-            Utils.LogError("[ProcessInheritance] This process was launched without a token it can take, so it does not start.");
-            System.Environment.Exit(unchecked((int)NTSTATUS.STATUS_ACCESS_DENIED));
+            Utils.Exit(unchecked((int)NTSTATUS.STATUS_ACCESS_DENIED), RunEndKind.Fatal,
+                "[ProcessInheritance] This process was launched without a token it can take, so it does not start.");
             return null;
         }
 
@@ -2808,6 +2808,8 @@ namespace Brovan.Core.Emulation.OS.Windows
         private readonly Dictionary<string, List<WinFile>> OpenFilesByPath = new Dictionary<string, List<WinFile>>(StringComparer.OrdinalIgnoreCase);
         public List<WinMutex> WinMutexes = new List<WinMutex>();
         public List<WinModule> WinModules = new List<WinModule>();
+
+        internal (NTSTATUS Status, ulong Address) LastFault;
         internal KuserSharedDataManager KuserSharedData;
         internal RPC.Ports.BaseSrvNlsUserInfo NlsUserInfo;
         internal Warbird? Warbird;
@@ -4427,6 +4429,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             WriteUInt32(Record, 0x04, ExceptionInformation?.Flags ?? 0);
             WriteUInt32(Record, 0x08, (uint)(ExceptionInformation?.NestedRecord ?? 0));
             WriteUInt32(Record, 0x0C, (uint)(ExceptionInformation?.ExceptionAddress ?? InitialEip));
+            LastFault = (Exception, ExceptionInformation?.ExceptionAddress ?? InitialEip);
 
             ulong[] Parameters = ExceptionInformation?.Parameters ?? Array.Empty<ulong>();
             uint NumberParameters = (uint)Math.Min(Parameters.Length, ExceptionInformation.MaximumParameters);
@@ -4501,6 +4504,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             WriteUInt32(Record, 0x04, ExceptionInformation?.Flags ?? 0u);
             WriteUInt64(Record, 0x08, ExceptionInformation?.NestedRecord ?? 0);
             WriteUInt64(Record, 0x10, ExceptionInformation?.ExceptionAddress ?? InitialRip);
+            LastFault = (Exception, ExceptionInformation?.ExceptionAddress ?? InitialRip);
 
             // Generic ExceptionInformation vector (0..15 QWORDs)
             ulong[] Parameters = ExceptionInformation?.Parameters ?? Array.Empty<ulong>();

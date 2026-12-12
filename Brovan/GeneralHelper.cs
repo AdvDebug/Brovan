@@ -1537,6 +1537,42 @@ namespace Brovan
 
             private readonly record struct WindowsMount(string HostRoot, string[] Excluded);
 
+            internal readonly record struct TrimEntry(string Path, long Bytes, DateTime WrittenUtc);
+
+            internal static void TrimToBudget(List<TrimEntry> Entries, long Budget, TimeSpan Grace, Func<TrimEntry, bool> Delete)
+            {
+                long Total = 0;
+                foreach (TrimEntry Entry in Entries)
+                    Total += Entry.Bytes;
+
+                if (Total <= Budget)
+                    return;
+
+                Entries.Sort((a, b) => a.WrittenUtc.CompareTo(b.WrittenUtc));
+                DateTime Newest = DateTime.UtcNow - Grace;
+                foreach (TrimEntry Entry in Entries)
+                {
+                    if (Total <= Budget)
+                        break;
+
+                    if (Entry.WrittenUtc > Newest)
+                        continue;
+
+                    if (Delete(Entry))
+                        Total -= Entry.Bytes;
+                }
+            }
+
+            internal static List<TrimEntry> FilesToTrim(string Directory, string Pattern)
+            {
+                FileInfo[] Files = new DirectoryInfo(Directory).GetFiles(Pattern);
+                List<TrimEntry> Entries = new List<TrimEntry>(Files.Length);
+                foreach (FileInfo File in Files)
+                    Entries.Add(new TrimEntry(File.FullName, File.Length, File.LastWriteTimeUtc));
+
+                return Entries;
+            }
+
             public static string VirtualFileSystemRoot = Path.Combine(AppContext.BaseDirectory, "VirtualFS");
             public static string LinuxVirtualFileSystemRoot = Path.Combine(VirtualFileSystemRoot, "Linux");
             public static string LinuxCurrentDirectory = "/";

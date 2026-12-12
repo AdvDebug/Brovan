@@ -235,16 +235,17 @@ namespace BrovanGUI.ViewModels
 
                 int Limit = ShowingAllRuns ? AllRuns : ShownRuns;
                 for (int i = 0; i < Model.Runs.Count && Rows.Count < Limit; i++)
-                    Rows.Add(new RunRow(Model.Runs[i], i == 0 && LastRunFailed ? Output : null));
+                    Rows.Add(new RunRow(Model.Runs[i], i == 0 && LastRunFailed ? Output : null, Owner));
 
                 return Rows;
             }
         }
 
-        public void RecordRun(int Code, bool Stopped)
+        public RunRecord RecordRun(int Code, bool Stopped, string? Session)
         {
             DateTime Started = Model.LastLaunched ?? DateTime.Now;
-            Model.Runs.Insert(0, new RunRecord { Started = Started, Seconds = (DateTime.Now - Started).TotalSeconds, ExitCode = Code, Stopped = Stopped });
+            RunRecord Run = new RunRecord { Started = Started, Seconds = (DateTime.Now - Started).TotalSeconds, ExitCode = Code, Stopped = Stopped, Session = Session };
+            Model.Runs.Insert(0, Run);
             if (Model.Runs.Count > KeptRuns)
                 Model.Runs.RemoveRange(KeptRuns, Model.Runs.Count - KeptRuns);
 
@@ -252,7 +253,10 @@ namespace BrovanGUI.ViewModels
             Raise(nameof(HasMoreRuns));
             Raise(nameof(RunsToggleText));
             Raise(nameof(RecentRuns));
+            return Run;
         }
+
+        public void RunDescribed() => Raise(nameof(RecentRuns));
         public bool StatusWarn => !Running && (ExecutableMissing || LastExit is int Code && Code != 0);
         public bool CanLocate => !IsInstalled && ExecutableMissing && !Running;
         public bool CanLaunch => !ExecutableMissing && !Running;
@@ -454,12 +458,18 @@ namespace BrovanGUI.ViewModels
 
     public sealed class RunRow
     {
-        public RunRow(RunRecord Run, RelayCommand? ShowOutput)
+        public RunRow(RunRecord Run, RelayCommand? ShowOutput, MainViewModel Owner)
         {
             Stopped = Run.Stopped;
             Failed = !Stopped && Run.ExitCode != 0;
             Finished = !Stopped && !Failed;
-            Result = Stopped ? "Stopped" : Failed ? "Exited with code " + Run.ExitCode : string.Empty;
+            Result = Stopped ? "Stopped" : Failed ? (string.IsNullOrEmpty(Run.Outcome) ? "Exited with code " + Run.ExitCode : Run.Outcome) : string.Empty;
+            if (!string.IsNullOrEmpty(Run.Session))
+            {
+                string Session = Run.Session;
+                OpenLogCommand = new RelayCommand(() => Owner.OpenRunLog(Session));
+                ExportReportCommand = new AsyncCommand(() => Owner.ExportRunReport(Session), Owner.ReportError);
+            }
             When = Run.Started.Date == DateTime.Today ? "Today at " + Run.Started.ToString("HH:mm")
                 : Run.Started.Date == DateTime.Today.AddDays(-1) ? "Yesterday at " + Run.Started.ToString("HH:mm")
                 : Run.Started.ToString("MMM d, HH:mm");
@@ -503,6 +513,9 @@ namespace BrovanGUI.ViewModels
         public string? Tip { get; }
         public RelayCommand? ShowOutputCommand { get; }
         public bool CanShowOutput => ShowOutputCommand != null;
+        public RelayCommand? OpenLogCommand { get; }
+        public AsyncCommand? ExportReportCommand { get; }
+        public bool HasLog => OpenLogCommand != null;
     }
 
     public sealed class WelcomeViewModel

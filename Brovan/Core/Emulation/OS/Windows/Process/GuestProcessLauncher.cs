@@ -461,8 +461,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         internal static GuestHostLauncher HostLauncher;
 
         private const string SpawnDepthVariable = "BROVAN_GUEST_SPAWN_DEPTH";
-        private const string SessionVariable = "BROVAN_SESSION_ID";
-        private const string SpawnTokenVariable = "BROVAN_SPAWN_TOKEN";
+                private const string SpawnTokenVariable = "BROVAN_SPAWN_TOKEN";
 
         private static int _startingLaunches;
         private const int MaxSpawnDepth = 8;
@@ -941,7 +940,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             StartInfo.ArgumentList.Add(HostImage);
             StartInfo.Environment[SpawnDepthVariable] = (Depth + 1).ToString();
-            StartInfo.Environment[SessionVariable] = GuestSession.SessionId;
+            StartInfo.Environment[SessionIdentity.Variable] = GuestSession.SessionId;
             StartInfo.Environment[SpawnTokenVariable] = SpawnToken.ToString();
 
             try

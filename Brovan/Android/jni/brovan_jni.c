@@ -23,6 +23,12 @@ extern int brovan_install_windows(int mediaDescriptor, int acceptLicense, int im
 extern jchar *brovan_list_installed(const jchar *directory, int length);
 extern jchar *brovan_installed_fingerprint(const jchar *directory, int length);
 extern void brovan_free_installed_json(jchar *json);
+extern int brovan_session_id(char *buffer, int capacity);
+extern int brovan_start_failure_text(int status, char *buffer, int capacity);
+extern int brovan_build(char *buffer, int capacity);
+extern jchar *brovan_list_runs(const char *baseDirectory);
+extern int brovan_export_report(const char *baseDirectory, const char *session, const char *zipPath,
+                                const char *deviceFacts);
 extern int brovan_install_runtimes(int acceptLicense);
 extern int brovan_install_dxvk(const char *version);
 extern void brovan_set_log_sink(void *sink);
@@ -698,6 +704,86 @@ JNIEXPORT jstring JNICALL METHOD(ListInstalled)(JNIEnv *env, jclass clazz, jstri
 JNIEXPORT jstring JNICALL METHOD(InstalledFingerprint)(JNIEnv *env, jclass clazz, jstring directory) {
     (void)clazz;
     return installed_json(env, directory, brovan_installed_fingerprint);
+}
+
+JNIEXPORT jstring JNICALL METHOD(SessionId)(JNIEnv *env, jclass clazz) {
+    (void)clazz;
+    char buffer[128];
+    if (brovan_session_id(buffer, sizeof(buffer)) < 0 || buffer[0] == 0) {
+        return NULL;
+    }
+    return (*env)->NewStringUTF(env, buffer);
+}
+
+JNIEXPORT jstring JNICALL METHOD(StartFailureText)(JNIEnv *env, jclass clazz, jint status) {
+    (void)clazz;
+    char buffer[512];
+    if (brovan_start_failure_text(status, buffer, sizeof(buffer)) < 0 || buffer[0] == 0) {
+        return NULL;
+    }
+    return (*env)->NewStringUTF(env, buffer);
+}
+
+JNIEXPORT jstring JNICALL METHOD(Build)(JNIEnv *env, jclass clazz) {
+    (void)clazz;
+    char buffer[128];
+    if (brovan_build(buffer, sizeof(buffer)) < 0 || buffer[0] == 0) {
+        return NULL;
+    }
+    return (*env)->NewStringUTF(env, buffer);
+}
+
+JNIEXPORT jstring JNICALL METHOD(ListRuns)(JNIEnv *env, jclass clazz, jstring baseDirectory) {
+    (void)clazz;
+    if (baseDirectory == NULL) {
+        return NULL;
+    }
+    const char *base = (*env)->GetStringUTFChars(env, baseDirectory, NULL);
+    if (base == NULL) {
+        return NULL;
+    }
+    jchar *json = brovan_list_runs(base);
+    (*env)->ReleaseStringUTFChars(env, baseDirectory, base);
+    if (json == NULL) {
+        return NULL;
+    }
+
+    jsize count = 0;
+    while (json[count] != 0) {
+        count++;
+    }
+    jstring result = (*env)->NewString(env, json, count);
+    brovan_free_installed_json(json);
+    return result;
+}
+
+JNIEXPORT jint JNICALL METHOD(ExportReport)(JNIEnv *env, jclass clazz, jstring baseDirectory, jstring session,
+                                            jstring zipPath, jstring deviceFacts) {
+    (void)clazz;
+    if (baseDirectory == NULL || session == NULL || zipPath == NULL) {
+        return -3;
+    }
+
+    const char *baseText = (*env)->GetStringUTFChars(env, baseDirectory, NULL);
+    const char *sessionText = (*env)->GetStringUTFChars(env, session, NULL);
+    const char *zipText = (*env)->GetStringUTFChars(env, zipPath, NULL);
+    const char *factsText = deviceFacts == NULL ? NULL : (*env)->GetStringUTFChars(env, deviceFacts, NULL);
+    int status = baseText != NULL && sessionText != NULL && zipText != NULL
+            ? brovan_export_report(baseText, sessionText, zipText, factsText)
+            : -3;
+    if (factsText != NULL) {
+        (*env)->ReleaseStringUTFChars(env, deviceFacts, factsText);
+    }
+    if (zipText != NULL) {
+        (*env)->ReleaseStringUTFChars(env, zipPath, zipText);
+    }
+    if (sessionText != NULL) {
+        (*env)->ReleaseStringUTFChars(env, session, sessionText);
+    }
+    if (baseText != NULL) {
+        (*env)->ReleaseStringUTFChars(env, baseDirectory, baseText);
+    }
+    return status;
 }
 
 JNIEXPORT jint JNICALL METHOD(InstallWindows)(JNIEnv *env, jclass clazz, jint mediaDescriptor,

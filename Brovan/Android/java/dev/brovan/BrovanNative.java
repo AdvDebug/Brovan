@@ -257,6 +257,26 @@ public final class BrovanNative {
         return nativeInstalledFingerprint(baseDirectory);
     }
 
+    public static String startFailureText(int status) {
+        return nativeStartFailureText(status);
+    }
+
+    public static String build() {
+        return nativeBuild();
+    }
+
+    public static String sessionId() {
+        return nativeSessionId();
+    }
+
+    public static String listRuns(String baseDirectory) {
+        return nativeListRuns(baseDirectory);
+    }
+
+    public static int exportReport(String baseDirectory, String session, String zipPath, String deviceFacts) {
+        return nativeExportReport(baseDirectory, session, zipPath, deviceFacts);
+    }
+
     /** Downloads only the Visual C++ runtimes, which {@link #installWindows} also does. */
     public static int installRuntimes(boolean acceptLicense) {
         return nativeInstallRuntimes(acceptLicense ? 1 : 0);
@@ -661,4 +681,14 @@ public final class BrovanNative {
     private static native void nativeDebugPause();
 
     private static native String nativeDebugQuery(String request);
+
+    private static native String nativeSessionId();
+
+    private static native String nativeStartFailureText(int status);
+
+    private static native String nativeBuild();
+
+    private static native String nativeListRuns(String baseDirectory);
+
+    private static native int nativeExportReport(String baseDirectory, String session, String zipPath, String deviceFacts);
 }

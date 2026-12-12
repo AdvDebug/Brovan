@@ -114,7 +114,7 @@ namespace Brovan.Android
                 if (string.IsNullOrWhiteSpace(session))
                     return;
 
-                Environment.SetEnvironmentVariable("BROVAN_SESSION_ID", session);
+                Environment.SetEnvironmentVariable(SessionIdentity.Variable, session);
                 Environment.SetEnvironmentVariable("BROVAN_GUEST_SPAWN_DEPTH", depth.ToString());
                 GuestSession.SpawnToken = spawnToken;
             }, nameof(JoinSession));
@@ -191,10 +191,12 @@ namespace Brovan.Android
 
             try
             {
+                DiagnosticLog.BeginRun();
                 string path = Marshal.PtrToStringUTF8((IntPtr)binaryPath);
                 int validation = ValidateEnvironment(path);
                 if (validation != StatusOk)
                 {
+                    DiagnosticLog.Ended(RunEndKind.Fatal, unchecked((uint)validation), StartFailureText(validation));
                     Volatile.Write(ref _running, 0);
                     return validation;
                 }
@@ -213,11 +215,16 @@ namespace Brovan.Android
                 }, problems);
 
                 foreach (string problem in problems)
+                {
                     AndroidLog.Write(AndroidNative.LogError, $"[brovan_start] {problem}");
+                    Utils.LogError("[brovan_start] " + problem);
+                }
 
                 if (!SettingsStore.TryBuildNetworkPolicy(settings, out NetworkAccessPolicy policy))
                 {
-                    AndroidLog.Write(AndroidNative.LogError, "[brovan_start] net.allow holds an address that is not an IPv4 or IPv6 address");
+                    const string Problem = "net.allow holds an address that is not an IPv4 or IPv6 address";
+                    AndroidLog.Write(AndroidNative.LogError, "[brovan_start] " + Problem);
+                    DiagnosticLog.Ended(RunEndKind.Fatal, unchecked((uint)StatusFailed), Problem);
                     Volatile.Write(ref _running, 0);
                     return StatusFailed;
                 }
@@ -240,9 +247,41 @@ namespace Brovan.Android
             catch (Exception exception)
             {
                 AndroidLog.Write(AndroidNative.LogError, $"[brovan_start] {exception}");
+                DiagnosticLog.HostException(exception);
                 Volatile.Write(ref _running, 0);
                 return StatusFailed;
             }
+        }
+
+        private static string StartFailureText(int status) => status switch
+        {
+            StatusMissingWindowsLibs => "Windows system files are missing. Import Windows in the setup.",
+            StatusMissingRegistry => "The Windows registry files are missing. Import Windows again.",
+            StatusApiSetMapFailed => "The API set map could not be built from the Windows files.",
+            StatusBinaryNotFound => "The program file is gone.",
+            StatusInvalidArgument => "No program file was given.",
+            StatusAlreadyRunning => "Another program is already running.",
+            StatusNotInitialized => "Brovan could not set up its files.",
+            StatusFailed => "The program could not be started. Its log has the reason.",
+            _ => "The program could not be started (" + status + ").",
+        };
+
+        [UnmanagedCallersOnly(EntryPoint = "brovan_start_failure_text")]
+        public static int StartFailure(int status, byte* buffer, int capacity)
+        {
+            if (buffer == null || capacity <= 0)
+                return StatusInvalidArgument;
+
+            return WriteUtf8Records(StartFailureText(status), buffer, capacity);
+        }
+
+        [UnmanagedCallersOnly(EntryPoint = "brovan_build")]
+        public static int BuildText(byte* buffer, int capacity)
+        {
+            if (buffer == null || capacity <= 0)
+                return StatusInvalidArgument;
+
+            return WriteUtf8Records(DiagnosticLog.BuildDisplay, buffer, capacity);
         }
 
         [UnmanagedCallersOnly(EntryPoint = "brovan_is_running")]
@@ -253,8 +292,6 @@ namespace Brovan.Android
         {
             Guard(() =>
             {
-                // Utils.LogError flushes only after a number of writes and at process exit. An app process
-                // does not exit, so error_log.log can stay empty after a failure.
                 Utils.FlushLog();
                 CommandReader.Instance.Post(Marshal.PtrToStringUTF8((IntPtr)command));
             }, nameof(SendCommand));
@@ -474,12 +511,62 @@ namespace Brovan.Android
             {
                 reason = 1;
                 AndroidLog.Write(AndroidNative.LogError, $"[brovan] Guest terminated with an exception: {exception}");
+                DiagnosticLog.HostException(exception);
             }
             finally
             {
                 Utils.FlushLog();
                 Volatile.Write(ref _running, 0);
-                NotifyExit(reason);
+                NotifyExit(reason != 0 || !DiagnosticLog.EndedCleanly ? 1 : 0);
+            }
+        }
+
+        [UnmanagedCallersOnly(EntryPoint = "brovan_session_id")]
+        public static int SessionId(byte* buffer, int capacity)
+        {
+            if (buffer == null || capacity <= 0)
+                return StatusInvalidArgument;
+
+            string session = SessionIdentity.Current ?? string.Empty;
+            return WriteUtf8Records(session, buffer, capacity);
+        }
+
+        [UnmanagedCallersOnly(EntryPoint = "brovan_list_runs")]
+        public static nint ListRuns(byte* baseDirectory)
+        {
+            if (baseDirectory == null)
+                return 0;
+
+            try
+            {
+                return Marshal.StringToCoTaskMemUni(DiagnosticLog.ListRunsJson(Canonicalize(Marshal.PtrToStringUTF8((IntPtr)baseDirectory))));
+            }
+            catch (Exception Error)
+            {
+                AndroidLog.Write(AndroidNative.LogError, $"[brovan list runs] {Error.Message}");
+                return 0;
+            }
+        }
+
+        [UnmanagedCallersOnly(EntryPoint = "brovan_export_report")]
+        public static int ExportReport(byte* baseDirectory, byte* session, byte* zipPath, byte* deviceFacts)
+        {
+            if (baseDirectory == null || session == null || zipPath == null)
+                return StatusInvalidArgument;
+
+            try
+            {
+                if (DiagnosticLog.TryExportReport(Canonicalize(Marshal.PtrToStringUTF8((IntPtr)baseDirectory)), Marshal.PtrToStringUTF8((IntPtr)session), Marshal.PtrToStringUTF8((IntPtr)zipPath),
+                        deviceFacts == null ? null : Marshal.PtrToStringUTF8((IntPtr)deviceFacts), out string problem))
+                    return StatusOk;
+
+                AndroidLog.Write(AndroidNative.LogError, $"[brovan export report] {problem}");
+                return StatusFailed;
+            }
+            catch (Exception Error)
+            {
+                AndroidLog.Write(AndroidNative.LogError, $"[brovan export report] {Error.Message}");
+                return StatusFailed;
             }
         }
 
@@ -523,6 +610,7 @@ namespace Brovan.Android
         [UnmanagedCallersOnly(EntryPoint = "brovan_install_windows")]
         public static int InstallWindows(int mediaDescriptor, int acceptLicense, int imageIndex)
         {
+            DiagnosticLog.BeginTool("install");
             if (Volatile.Read(ref _initialized) == 0)
                 return StatusNotInitialized;
 
@@ -547,6 +635,7 @@ namespace Brovan.Android
         [UnmanagedCallersOnly(EntryPoint = "brovan_install_runtimes")]
         public static int InstallRuntimes(int acceptLicense)
         {
+            DiagnosticLog.BeginTool("install");
             if (Volatile.Read(ref _initialized) == 0)
                 return StatusNotInitialized;
 
@@ -565,6 +654,7 @@ namespace Brovan.Android
         [UnmanagedCallersOnly(EntryPoint = "brovan_install_dxvk")]
         public static int InstallDxvk(byte* version)
         {
+            DiagnosticLog.BeginTool("install");
             if (Volatile.Read(ref _initialized) == 0)
                 return StatusNotInitialized;
 

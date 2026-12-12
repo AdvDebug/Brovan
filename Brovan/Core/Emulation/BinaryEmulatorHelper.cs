@@ -138,6 +138,10 @@ namespace Brovan.Core.Emulation
         // after a debugger pause or a run limit.
         void OnGuestEnded(BinaryEmulator Instance) { }
 
+        GuestEndDescription DescribeEnd(BinaryEmulator Instance, uint Status) => default;
+
+        string DescribeGuest(BinaryEmulator Instance) => null;
+
         // True when an ended guest cannot run again, so the debugger's run after the end is refused.
         bool StaysEnded => false;
 
@@ -1917,8 +1921,7 @@ namespace Brovan.Core.Emulation
                 IntPtr NtdllModule = NativeWinImports.GetModuleHandleA("ntdll.dll");
                 if (NtdllModule == IntPtr.Zero)
                 {
-                    Utils.LogError("[WinSyscallBuilder] ntdll.dll was not found inside the process..?");
-                    Environment.Exit(0);
+                    Utils.Exit(0, RunEndKind.Fatal, "[WinSyscallBuilder] ntdll.dll was not found inside the process.");
                 }
 
                 IntPtr Win32uModule = NativeWinImports.GetModuleHandleA("win32u.dll");

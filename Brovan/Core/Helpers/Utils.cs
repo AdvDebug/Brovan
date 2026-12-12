@@ -32,16 +32,9 @@ namespace Brovan.Core.Helpers
 
     internal class Utils
     {
-        private const int LogFlushInterval = 64;
-
-        private static readonly object LogLock = new object();
-        private static readonly string LogPath = Path.Combine(AppContext.BaseDirectory, "error_log.log");
         private static readonly string UserProfile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile) ?? string.Empty;
 
         private static readonly Regex WindowsUserDirRegex = new Regex(@"[A-Z]:\\Users\\[^\\]+", RegexOptions.IgnoreCase | RegexOptions.Compiled);
-        private static StreamWriter? _logWriter;
-        private static int _logWriteCount;
-        private static bool _logShutdownHooked;
         private static bool? _outputRedirected;
 
         private static bool OutputRedirected => _outputRedirected ??= Console.IsOutputRedirected;
@@ -71,51 +64,6 @@ namespace Brovan.Core.Helpers
         }
 
         /// <summary>
-        /// Open (or reuse) the process-lifetime log writer.
-        /// </summary>
-        private static StreamWriter? EnsureLogWriter()
-        {
-            if (_logWriter != null)
-                return _logWriter;
-
-            try
-            {
-                FileStream fs = new FileStream(LogPath, FileMode.Append, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete, bufferSize: 4096, options: FileOptions.SequentialScan);
-
-                _logWriter = new StreamWriter(fs, new UTF8Encoding(false), bufferSize: 4096) { AutoFlush = false };
-            }
-            catch
-            {
-                _logWriter = null;
-            }
-
-            if (!_logShutdownHooked)
-            {
-                _logShutdownHooked = true;
-                try
-                {
-                    AppDomain.CurrentDomain.ProcessExit += static (_, _) =>
-                    {
-                        try
-                        {
-                            lock (LogLock)
-                            {
-                                _logWriter?.Flush();
-                                _logWriter?.Dispose();
-                                _logWriter = null;
-                            }
-                        }
-                        catch{}
-                    };
-                }
-                catch{}
-            }
-
-            return _logWriter;
-        }
-
-        /// <summary>
-        /// Log errors inside Brovan.
         /// </summary>
         /// <param name="Error">Error to log.</param>
         public static void LogError(string Error)
@@ -123,41 +71,13 @@ namespace Brovan.Core.Helpers
             if (DiscardErrorLog || string.IsNullOrWhiteSpace(Error))
                 return;
 
-            string Timestamp = DateTime.UtcNow.ToString("yyyy-MM-dd HH:mm:ss");
-            string SanitizedError = SanitizeError(Error);
-
-            lock (LogLock)
-            {
-                StreamWriter? w = EnsureLogWriter();
-                if (w == null)
-                    return;
-
-                w.Write('[');
-                w.Write(Timestamp);
-                w.Write("] ERROR: ");
-                w.Write(SanitizedError);
-                w.WriteLine();
-
-                _logWriteCount++;
-                if (_logWriteCount >= LogFlushInterval)
-                {
-                    _logWriteCount = 0;
-                    try { w.Flush(); } catch{};
-                }
-            }
+            DiagnosticLog.Error(SanitizeError(Error));
         }
 
         /// <summary>
         /// Force the buffered log to disk.
         /// </summary>
-        public static void FlushLog()
-        {
-            lock (LogLock)
-            {
-                _logWriteCount = 0;
-                try { _logWriter?.Flush(); } catch{}
-            }
-        }
+        public static void FlushLog() => DiagnosticLog.Flush();
 
         /// <summary>
         /// Prepare the console for virtual terminal processing and Unicode output.
@@ -319,12 +239,27 @@ namespace Brovan.Core.Helpers
         public static void PrintFatal(string Message)
         {
             PrintHighlight(Message, ColorPrefixOnly: true, IgnoreSilent: true);
+            DiagnosticLog.Fatal(SanitizeError(Message ?? string.Empty));
+            string LogFile = DiagnosticLog.CurrentFile;
+            if (LogFile != null && Interlocked.Exchange(ref _logPathShown, 1) == 0)
+                PrintHighlight("[*] Log: " + LogFile, ColorPrefixOnly: true, IgnoreSilent: true);
             Environment.ExitCode = 1;
+        }
+
+        private static int _logPathShown;
+
+        public static void Exit(int Code, RunEndKind Kind, string Reason)
+        {
+            DiagnosticLog.Ended(Kind, unchecked((uint)Code), Reason);
+            DiagnosticLog.Flush();
+            Environment.Exit(Code);
         }
 
         // A Linux host keeps only the low byte of an exit status, so a failure must not read as 0 there.
         public static void SetGuestExitCode(uint Code)
         {
+            DiagnosticLog.GuestExited(Code);
+
             if (!GeneralHelper.IsWindows && Code > 0xFF)
                 Code = Math.Max(Code & 0xFF, 1u);
 

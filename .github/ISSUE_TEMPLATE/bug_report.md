@@ -14,7 +14,8 @@ assignees: AdvDebug
 A clear and short description of the bug.
 
 ## Environment
-- **Brovan version:**
+- **Brovan version:** (the build line on the About page, or `Brovan --version`)
+- **Windows build:** (shown in the run report)
 - **OS:**
 - **Architecture / CPU:**
 - **Relevant emulator settings:**
@@ -41,7 +42,7 @@ What happened instead.
 Include anything that makes the issue easier to reproduce:
 - Sample binary
 - Config file
-- Logs
+- The run report zip (Share report on Android, Report in the desktop run history, or `Brovan --export-report`)
 - Screenshots
 - Output / trace / disassembly snippet
 

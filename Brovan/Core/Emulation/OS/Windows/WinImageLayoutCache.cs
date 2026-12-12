@@ -331,28 +331,8 @@ namespace Brovan.Core.Emulation.OS.Windows
                     TryDelete(Temp);
             }
 
-            FileInfo[] Images = Info.GetFiles("*.img");
-            long Budget = MemoryBudget.ImageCacheDirectoryBytes;
-            long Total = 0;
-            foreach (FileInfo Image in Images)
-                Total += Image.Length;
-
-            if (Total <= Budget)
-                return;
-
-            Array.Sort(Images, (a, b) => a.LastWriteTimeUtc.CompareTo(b.LastWriteTimeUtc));
-            foreach (FileInfo Image in Images)
-            {
-                if (Total <= Budget)
-                    break;
-
-                if (Image.LastWriteTimeUtc > Grace)
-                    continue;
-
-                long Size = Image.Length;
-                if (TryDelete(Image))
-                    Total -= Size;
-            }
+            GeneralHelper.IO.TrimToBudget(GeneralHelper.IO.FilesToTrim(Directory, "*.img"), MemoryBudget.ImageCacheDirectoryBytes,
+                TimeSpan.FromSeconds(TrimGraceSeconds), static Image => TryDelete(new FileInfo(Image.Path)));
         }
 
         private static bool TryDelete(FileInfo File)

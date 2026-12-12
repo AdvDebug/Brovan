@@ -8,7 +8,6 @@ using System.Runtime.CompilerServices;
 [assembly: AssemblyConfiguration("Release")]
 [assembly: AssemblyCopyright("Copyright (c) 2026 AdvDebug. Licensed under the MIT License.")]
 [assembly: AssemblyFileVersion("1.0.0.0")]
-[assembly: AssemblyInformationalVersion("1.0.0")]
 [assembly: AssemblyProduct("Brovan")]
 [assembly: AssemblyTitle("Brovan Emulator")]
 [assembly: AssemblyVersion("1.0.0.0")]

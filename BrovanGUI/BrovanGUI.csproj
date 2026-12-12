@@ -23,6 +23,7 @@
         <AvaloniaResource Include="Assets\brovan.ico" />
         <Compile Include="../Brovan/Core/Helpers/InstalledProgramsFingerprint.cs" Link="Models/InstalledProgramsFingerprint.cs" />
         <Compile Include="../Brovan/Core/Helpers/WindowsGuestIdentity.cs" Link="Models/WindowsGuestIdentity.cs" />
+        <Compile Include="../Brovan/Core/Helpers/SessionIdentity.cs" Link="Models/SessionIdentity.cs" />
     </ItemGroup>
 
     <ItemGroup>
@@ -31,5 +32,7 @@
         <PackageReference Include="Avalonia.Themes.Fluent" Version="$(AvaloniaVersion)" />
         <PackageReference Include="Avalonia.Fonts.Inter" Version="$(AvaloniaVersion)" />
     </ItemGroup>
+
+    <Import Project="..\Brovan\Brovan.BuildIdentity.targets" />
 
 </Project>

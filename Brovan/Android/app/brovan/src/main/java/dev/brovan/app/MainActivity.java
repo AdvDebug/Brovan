@@ -1288,7 +1288,7 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private void showProgramActions(Program program) {
-        boolean failed = !program.lastFailure().isEmpty();
+        boolean failed = !program.lastFailure().isEmpty() || !program.sessions().isEmpty();
         SpannableString remove = new SpannableString(getString(R.string.library_remove));
         remove.setSpan(new ForegroundColorSpan(getColor(R.color.log_error)), 0, remove.length(), 0);
         CharSequence settingsItem = primaryText(getString(R.string.program_settings));
@@ -1306,9 +1306,7 @@ public class MainActivity extends AppCompatActivity {
                     if (index == 0) {
                         openProfile(program);
                     } else if (failed && index == 1) {
-                        Theming.dialog(this).setTitle(R.string.program_last_run)
-                                .setMessage(program.lastFailure())
-                                .setPositiveButton(android.R.string.ok, null).show();
+                        new RunsSheet(this, worker, program).show();
                     } else {
                         confirmRemove(program);
                     }
@@ -1629,6 +1627,8 @@ public class MainActivity extends AppCompatActivity {
 
     private View createAbout() {
         View view = LayoutInflater.from(this).inflate(R.layout.screen_about, content, false);
+        String build = BrovanNative.build();
+        ((TextView) view.findViewById(R.id.about_build)).setText(getString(R.string.about_build, build != null ? build : "?"));
 
         ((TextView) view.findViewById(R.id.about_github_link)).setText(displayLink(R.string.about_github));
         ((TextView) view.findViewById(R.id.about_linkedin_link)).setText(displayLink(R.string.about_linkedin));

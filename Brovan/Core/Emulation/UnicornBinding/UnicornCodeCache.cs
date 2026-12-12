@@ -542,41 +542,22 @@ namespace Brovan.Core.Emulation
             }
         }
 
+        // The grace window covers another Brovan that is mid-load on a blob it just wrote.
         private static void TrimCacheDirectory(string Directory)
         {
-            DirectoryInfo Info = new DirectoryInfo(Directory);
-            FileInfo[] Blobs = Info.GetFiles("*.bjc");
-            long Budget = MemoryBudget.CodeCacheDirectoryBytes;
-            long Total = 0;
-
-            foreach (FileInfo Blob in Blobs)
-                Total += Blob.Length;
-
-            if (Total <= Budget)
-                return;
-
-            Array.Sort(Blobs, (a, b) => a.LastWriteTimeUtc.CompareTo(b.LastWriteTimeUtc));
-            DateTime Grace = DateTime.UtcNow.AddSeconds(-TrimGraceSeconds);
-
-            foreach (FileInfo Blob in Blobs)
-            {
-                if (Total <= Budget)
-                    break;
-
-                // Another Brovan may be mid-load on a blob it just wrote.
-                if (Blob.LastWriteTimeUtc > Grace)
-                    continue;
-
-                try
+            GeneralHelper.IO.TrimToBudget(GeneralHelper.IO.FilesToTrim(Directory, "*.bjc"), MemoryBudget.CodeCacheDirectoryBytes,
+                TimeSpan.FromSeconds(TrimGraceSeconds), static Blob =>
                 {
-                    long Size = Blob.Length;
-                    Blob.Delete();
-                    Total -= Size;
-                }
-                catch (IOException)
-                {
-                }
-            }
+                    try
+                    {
+                        File.Delete(Blob.Path);
+                        return true;
+                    }
+                    catch (IOException)
+                    {
+                        return false;
+                    }
+                });
         }
 
         private static string ComputeKey(string GuestImagePath, string HostImagePath)

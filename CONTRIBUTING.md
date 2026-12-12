@@ -62,7 +62,7 @@ Use the [bug report template](https://github.com/AdvDebug/Brovan/issues/new?temp
 - the program, what you were trying to do, and what happened instead
 - the steps to reproduce it
 - your OS and the backend you used
-- `error_log.log` from the folder next to Brovan if it crashed, and a screenshot if it helps
+- the report of the run: Share report under Last run on Android, Report in the run history of the desktop launcher, or `Brovan --export-report <session> report.zip` (`Brovan --list-runs` lists the sessions), and a screenshot if it helps
 
 ## Questions
 

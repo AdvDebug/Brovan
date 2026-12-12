@@ -363,7 +363,8 @@ namespace BrovanGUI.Models
         }
 
         // OnOutput gets the bytes as they arrive, partial lines included.
-        public static Process Start(string Executable, IReadOnlyList<string> Arguments, Action<string> OnOutput, Action<int> OnExit)
+        public static Process Start(string Executable, IReadOnlyList<string> Arguments, Action<string> OnOutput, Action<int> OnExit,
+            string? Session = null)
         {
             ProcessStartInfo Info = new ProcessStartInfo(Executable)
             {
@@ -376,6 +377,9 @@ namespace BrovanGUI.Models
                 StandardOutputEncoding = Encoding.UTF8,
                 StandardErrorEncoding = Encoding.UTF8,
             };
+
+            if (Session != null)
+                Info.Environment[Brovan.Core.Helpers.SessionIdentity.Variable] = Session;
 
             foreach (string Argument in Arguments)
                 Info.ArgumentList.Add(Argument);

@@ -31,7 +31,7 @@ namespace BrovanGUI.ViewModels
             OpenLogCommand = new RelayCommand(() =>
             {
                 if (State.Directory != null)
-                    BrovanHost.OpenExternal(Path.Combine(State.Directory, "error_log.log"));
+                    BrovanHost.OpenExternal(Path.Combine(State.Directory, "logs"));
             });
         }
 
@@ -88,7 +88,7 @@ namespace BrovanGUI.ViewModels
             ? State.DxvkVersion + " installed \u00b7 Direct3D 8 to 11 through Vulkan"
             : "Not installed. Most Windows games draw with Direct3D and need it.";
 
-        public bool LogExists => State.Directory != null && File.Exists(Path.Combine(State.Directory, "error_log.log"));
+        public bool LogExists => State.Directory != null && Directory.Exists(Path.Combine(State.Directory, "logs"));
 
         public bool LicenseAccepted
         {

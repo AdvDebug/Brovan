@@ -1,0 +1,40 @@
+<Project>
+
+    <Target Name="BrovanBuildIdentity" BeforeTargets="GetAssemblyVersion;GenerateAssemblyInfo;CoreCompile">
+        <Exec Command="git -c safe.directory=* rev-list --count HEAD" WorkingDirectory="$(MSBuildProjectDirectory)" ConsoleToMSBuild="true"
+              IgnoreExitCode="true" EchoOff="true" StandardOutputImportance="low" StandardErrorImportance="low">
+            <Output TaskParameter="ConsoleOutput" PropertyName="_BrovanBuildCount" />
+            <Output TaskParameter="ExitCode" PropertyName="_BrovanBuildCountExit" />
+        </Exec>
+        <Exec Command="git -c safe.directory=* rev-parse --short=7 HEAD" WorkingDirectory="$(MSBuildProjectDirectory)" ConsoleToMSBuild="true"
+              IgnoreExitCode="true" EchoOff="true" StandardOutputImportance="low" StandardErrorImportance="low">
+            <Output TaskParameter="ConsoleOutput" PropertyName="_BrovanBuildCommit" />
+            <Output TaskParameter="ExitCode" PropertyName="_BrovanBuildCommitExit" />
+        </Exec>
+        <Exec Command="git -c safe.directory=* status --porcelain --untracked-files=no" WorkingDirectory="$(MSBuildProjectDirectory)"
+              ConsoleToMSBuild="true" IgnoreExitCode="true" EchoOff="true" StandardOutputImportance="low"
+              StandardErrorImportance="low">
+            <Output TaskParameter="ConsoleOutput" PropertyName="_BrovanBuildChanges" />
+            <Output TaskParameter="ExitCode" PropertyName="_BrovanBuildChangesExit" />
+        </Exec>
+
+        <PropertyGroup>
+            <_BrovanBuildCount Condition="'$(_BrovanBuildCountExit)' != '0'">0</_BrovanBuildCount>
+            <_BrovanBuildCommit Condition="'$(_BrovanBuildCommitExit)' != '0'">unknown</_BrovanBuildCommit>
+            <BrovanBuildIdentity>$(_BrovanBuildCount)+$(_BrovanBuildCommit)</BrovanBuildIdentity>
+            <BrovanBuildIdentity Condition="'$(_BrovanBuildChangesExit)' == '0' and '$(_BrovanBuildChanges)' != ''">$(BrovanBuildIdentity)-dirty</BrovanBuildIdentity>
+            <InformationalVersion>$(BrovanBuildIdentity)</InformationalVersion>
+            <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
+            <_BrovanBuildIdentityFile>$(IntermediateOutputPath)BrovanBuildIdentity.g.cs</_BrovanBuildIdentityFile>
+        </PropertyGroup>
+
+        <WriteLinesToFile Condition="'$(GenerateAssemblyInfo)' != 'true'" File="$(_BrovanBuildIdentityFile)"
+                          Lines="[assembly: System.Reflection.AssemblyInformationalVersion(&quot;$(BrovanBuildIdentity)&quot;)]"
+                          Overwrite="true" WriteOnlyWhenDifferent="true" />
+        <ItemGroup Condition="'$(GenerateAssemblyInfo)' != 'true'">
+            <Compile Include="$(_BrovanBuildIdentityFile)" />
+            <FileWrites Include="$(_BrovanBuildIdentityFile)" />
+        </ItemGroup>
+    </Target>
+
+</Project>

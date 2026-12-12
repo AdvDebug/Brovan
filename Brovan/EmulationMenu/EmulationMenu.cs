@@ -1,5 +1,6 @@
 using System.Text;
 using Brovan.Core;
+using Brovan.Core.Helpers;
 using static Brovan.Core.Helpers.Utils;
 using static Brovan.Core.Helpers.BinaryHelpers;
 using Brovan.Analysis;
@@ -1163,7 +1164,7 @@ namespace Brovan.EmulationMenu
             Console.ResetColor();
             Console.ForegroundColor = ConsoleColor.White;
             Console.BackgroundColor = ConsoleColor.Black;
-            Environment.Exit(Code);
+            Exit(Code, RunEndKind.Closed, "Ended from the Brovan console.");
         }
 
         [RequiresUnreferencedCode("Uses reflection to enumerate types and invoke methods.")]
@@ -2194,7 +2195,7 @@ namespace Brovan.EmulationMenu
                 if (Option == -1)
                 {
                     PrintHighlight("[-] Invalid option.", true);
-                    Environment.Exit(-1);
+                    Exit(-1, RunEndKind.Fatal, "The launch menu got an invalid answer.");
                 }
 
                 PendingUnknownLaunchMode = (UnknownBinaryLaunchMode)Option;
@@ -2206,7 +2207,7 @@ namespace Brovan.EmulationMenu
                     if (WindowsCpuOption == -1)
                     {
                         PrintHighlight("[-] Invalid option.", true);
-                        Environment.Exit(-1);
+                        Exit(-1, RunEndKind.Fatal, "The launch menu got an invalid answer.");
                     }
 
                     PendingGenericArch = Core.Emulation.Arch.X86;
@@ -2219,7 +2220,7 @@ namespace Brovan.EmulationMenu
                     if (WindowsStartupOption == -1)
                     {
                         PrintHighlight("[-] Invalid option.", true);
-                        Environment.Exit(-1);
+                        Exit(-1, RunEndKind.Fatal, "The launch menu got an invalid answer.");
                     }
 
                     PendingWindowsBlobLaunchMode = WindowsStartupOption == 1 ? WindowsBlobLaunchMode.Ntdll : WindowsBlobLaunchMode.Direct;
@@ -2241,7 +2242,7 @@ namespace Brovan.EmulationMenu
                     if (LinuxCpuOption == -1)
                     {
                         PrintHighlight("[-] Invalid option.", true);
-                        Environment.Exit(-1);
+                        Exit(-1, RunEndKind.Fatal, "The launch menu got an invalid answer.");
                     }
 
                     PendingGenericArch = Core.Emulation.Arch.X86;
@@ -2262,7 +2263,7 @@ namespace Brovan.EmulationMenu
                 if (CpuOption == -1)
                 {
                     PrintHighlight("[-] Invalid option.", true);
-                    Environment.Exit(-1);
+                    Exit(-1, RunEndKind.Fatal, "The launch menu got an invalid answer.");
                 }
 
                 switch (CpuOption)
@@ -2322,7 +2323,7 @@ namespace Brovan.EmulationMenu
                     if (Response != "y" && Response != "yes")
                     {
                         Binary.Dispose();
-                        Environment.Exit(-1);
+                        Exit(-1, RunEndKind.Closed, "The launch was declined at the corrupted-binary prompt.");
                     }
                 }
 
@@ -2354,6 +2355,7 @@ namespace Brovan.EmulationMenu
             bool Quick = Settings.Quick;
             bool Silent = Settings.Silent;
             SilentMode = Silent;
+            DiagnosticLog.BeginRun();
 
             EnsureCancelKeyPressRegistered();
 
@@ -2465,6 +2467,8 @@ namespace Brovan.EmulationMenu
                     Emulator = new BinaryEmulator(Binary, EmulatorSettings);
                 }
                 Emulator.Syscalls.OnInteractive += HandleSyscallInteractive;
+                DiagnosticLog.AttachGuest(Emulator, Path.GetFileName(FilePath), Binary.Architecture.ToString(),
+                    Emulator.Settings.BackendKind.ToString());
                 Binary.DisposeBinaryData();
                 MemoryHook = GeneralMemoryHook;
                 GCodeHook = GLookupHook;
@@ -2642,7 +2646,7 @@ namespace Brovan.EmulationMenu
             }
             catch (Exception ex)
             {
-                LogError($"[EmulationMenu] Error in the emulation menu: {ex.Message}\n Stack trace:\n{ex.StackTrace}");
+                DiagnosticLog.HostException(ex);
                 PrintFatal($"[-] Error in the emulation menu: {ex.Message}");
             }
         }

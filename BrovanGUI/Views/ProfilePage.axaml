@@ -146,6 +146,12 @@
                                             <Button Classes="link" Command="{Binding ShowOutputCommand}" IsVisible="{Binding CanShowOutput}" VerticalAlignment="Center">
                                                 <TextBlock Text="View output &#8594;" FontSize="13" Foreground="{DynamicResource AccentText}" />
                                             </Button>
+                                            <Button Classes="link" Command="{Binding OpenLogCommand}" IsVisible="{Binding HasLog}" VerticalAlignment="Center">
+                                                <TextBlock Text="Log" FontSize="13" Foreground="{DynamicResource AccentText}" />
+                                            </Button>
+                                            <Button Classes="link" Command="{Binding ExportReportCommand}" IsVisible="{Binding HasLog}" VerticalAlignment="Center">
+                                                <TextBlock Text="Report" FontSize="13" Foreground="{DynamicResource AccentText}" />
+                                            </Button>
                                             <TextBlock Text="{Binding Result}" FontSize="13" Classes.failtext="{Binding Failed}" Classes.brandtext="{Binding Live}" Foreground="{DynamicResource TextSecondary}"
                                                        VerticalAlignment="Center" />
                                         </StackPanel>

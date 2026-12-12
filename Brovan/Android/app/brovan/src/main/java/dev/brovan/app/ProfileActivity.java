@@ -147,7 +147,7 @@ public class ProfileActivity extends AppCompatActivity {
 
     private ProgramSettings effective() {
         return new ProgramSettings(library,
-                new Program(program.id(), program.directory(), currentValues(), program.lastFailure()), defaults);
+                new Program(program.id(), program.directory(), currentValues(), program.run()), defaults);
     }
 
     private void bindOptions() {

@@ -15,7 +15,6 @@ namespace Brovan.Core.Emulation.OS.Windows
     {
         internal const int SlotCount = 16;
 
-        private const string SessionVariable = "BROVAN_SESSION_ID";
         private const string SpawnTokenVariable = "BROVAN_SPAWN_TOKEN";
         private const string DirectoryName = "Sessions";
         private const string TableFileName = "processes.bin";
@@ -103,7 +102,6 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         private static readonly object Sync = new();
 
-        private static string _sessionId;
         private static string _directory;
         private static SessionMapping _table;
         private static CrossProcessLock _lock;
@@ -137,25 +135,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         /// <summary>
         /// A spawned emulator inherits this through the environment, which is what puts it in the same table.
         /// </summary>
-        internal static string SessionId
-        {
-            get
-            {
-                lock (Sync)
-                {
-                    if (_sessionId != null)
-                        return _sessionId;
-
-                    string Inherited = Environment.GetEnvironmentVariable(SessionVariable);
-                    if (!string.IsNullOrWhiteSpace(Inherited))
-                        return _sessionId = Sanitize(Inherited);
-
-                    _sessionId = Environment.ProcessId.ToString("X") + "-" + DateTime.UtcNow.Ticks.ToString("X");
-                    Environment.SetEnvironmentVariable(SessionVariable, _sessionId);
-                    return _sessionId;
-                }
-            }
-        }
+        internal static string SessionId => SessionIdentity.Id;
 
         // Names the session's files, lock and wake objects. Children inherit SessionId itself.
         internal static string ScopedId => SessionId + ProtocolSuffix;
@@ -1917,18 +1897,6 @@ namespace Brovan.Core.Emulation.OS.Windows
             }
 
             return true;
-        }
-
-        private static string Sanitize(string Value)
-        {
-            StringBuilder Builder = new StringBuilder(Value.Length);
-            foreach (char Character in Value)
-            {
-                if (char.IsAsciiLetterOrDigit(Character) || Character == '-' || Character == '_')
-                    Builder.Append(Character);
-            }
-
-            return Builder.Length == 0 ? "default" : Builder.ToString();
         }
     }
 

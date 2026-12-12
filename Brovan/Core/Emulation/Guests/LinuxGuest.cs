@@ -208,6 +208,30 @@ namespace Brovan.Core.Emulation.Guests
 
         public GuestOsKind Os => GuestOsKind.Linux;
 
+        public string DescribeGuest(BinaryEmulator Instance) => "Linux";
+
+        // A process ended by a signal exits with 128 plus the signal number.
+        public GuestEndDescription DescribeEnd(BinaryEmulator Instance, uint Status)
+        {
+            if (Status == 0)
+                return new GuestEndDescription("exit 0", "The program closed", null);
+
+            if (Status <= 128 || Status > 128 + 64)
+                return new GuestEndDescription("exit " + Status, null, null);
+
+            uint Signal = Status - 128;
+            string Phrase = Signal switch
+            {
+                4 => "The program crashed (illegal instruction)",
+                6 => "The program aborted",
+                7 => "The program crashed (bus error)",
+                8 => "The program crashed (arithmetic error)",
+                11 => "The program crashed (segmentation fault)",
+                _ => null,
+            };
+            return new GuestEndDescription("signal " + Signal, Phrase, null);
+        }
+
         public bool SupportsConcurrentSyscalls => false;
 
         private BlobData _blob;

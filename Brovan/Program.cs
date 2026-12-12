@@ -287,6 +287,8 @@ namespace Brovan
             if (!Requested && !RuntimesOnly && !DxvkRequested)
                 return false;
 
+            DiagnosticLog.BeginTool("install");
+
             bool Installed = true;
 
             if (Requested)
@@ -318,8 +320,41 @@ namespace Brovan
                 return;
             }
 
+            if (args[0] == "--version")
+            {
+                Console.Out.WriteLine(DiagnosticLog.BuildDisplay);
+                return;
+            }
+
+            if (args[0] is "--list-runs" or "--export-report")
+            {
+                DiagnosticLog.BeginTool(args[0]);
+                if (args[0] == "--list-runs")
+                {
+                    Console.Out.Write(DiagnosticLog.ListRunsJson(AppContext.BaseDirectory));
+                    return;
+                }
+
+                if (args.Length < 3 || args.Length > 4)
+                {
+                    Console.Error.WriteLine("Usage: Brovan --export-report <session> <zip> [device facts file]");
+                    Environment.ExitCode = 2;
+                    return;
+                }
+
+                string Facts = args.Length == 4 && File.Exists(args[3]) ? File.ReadAllText(args[3]) : null;
+                if (!DiagnosticLog.TryExportReport(AppContext.BaseDirectory, args[1], args[2], Facts, out string Problem))
+                {
+                    Console.Error.WriteLine(Problem);
+                    Environment.ExitCode = 1;
+                }
+
+                return;
+            }
+
             if (args[0] is "--list-installed" or "--installed-fingerprint")
             {
+                DiagnosticLog.BeginTool(args[0]);
                 if (args.Length != 2 || string.IsNullOrWhiteSpace(args[1]))
                 {
                     Console.Error.WriteLine($"Usage: Brovan {args[0]} <base>");
@@ -388,8 +423,7 @@ namespace Brovan
 
             AppDomain.CurrentDomain.UnhandledException += (sender, e) =>
             {
-                Exception ex = (Exception)e.ExceptionObject;
-                LogError($"[Global Unhandled Exception]: {ex.Message}\nStack Trace:\n\n{ex.StackTrace}");
+                DiagnosticLog.HostException((Exception)e.ExceptionObject);
             };
 
             // Add a handler specifically for linux since .NET doesn't seem to show any stack traces on linux
@@ -398,6 +432,7 @@ namespace Brovan
                 LinuxNativeCrashHandler.Install((sig, fault, rip, modulepath, modulebase, symbolname, symboladdr, siCode, trapNo, err) =>
                 {
                     LogError($"[Native Unhandled Linux Exception]: Signal={(sig == 11 ? LinuxSignal.SIGSEGV : LinuxSignal.None)}({sig}), Reason={(sig == 11 ? LinuxNativeCrashHandler.GetSegvReason(siCode) : "N/A")}, Access={(sig == 11 ? LinuxNativeCrashHandler.GetPageFaultAccess(trapNo, err) : "N/A")}, Fault=0x{fault:X}, RIP=0x{rip:X}, Module={(modulepath != IntPtr.Zero ? Marshal.PtrToStringUTF8(modulepath) : "unknown")}, Base=0x{modulebase:X}, ModuleOff=0x{(modulebase != 0 && rip >= modulebase ? rip - modulebase : 0):X}, Symbol={(symbolname != IntPtr.Zero ? Marshal.PtrToStringUTF8(symbolname) : "unknown")}, SymbolOff=0x{(symboladdr != 0 && rip >= symboladdr ? rip - symboladdr : 0):X}");
+                    DiagnosticLog.Ended(RunEndKind.HostException, (uint)sig, $"Brovan crashed with signal {sig} in {(modulepath != IntPtr.Zero ? Path.GetFileName(Marshal.PtrToStringUTF8(modulepath)) : "an unknown module")}.");
                     PrintHighlight("[-] Unhandled Native Exception has occured. More information can be found in the logs file.", true);
                 }, LinuxSignal.FatalException);
             }
@@ -406,6 +441,7 @@ namespace Brovan
 
             if (IsRegistryDumpWorker(args))
             {
+                DiagnosticLog.BeginTool("registry-dump");
                 string RegDir = GetRegistryDumpDirFromArgs(args);
                 bool Ok = DumpReg(RegDir);
                 Environment.Exit(Ok ? 0 : 1);
@@ -471,6 +507,8 @@ namespace Brovan
                 ShowHelp();
                 return;
             }
+
+            DiagnosticLog.BeginRun();
 
             if (!File.Exists(FilePath))
             {
