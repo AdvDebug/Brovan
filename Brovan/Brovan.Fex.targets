@@ -7,9 +7,9 @@
 
   <ItemGroup Condition="'$(BuildFex)' == 'true'">
     <NativeSource Include="fex">
-      <Tag>0a9a19a3b860</Tag>
-      <Url>https://github.com/AdvDebug/FEX/archive/0a9a19a3b86065c0ef8f22358d676bae0db64ef0.tar.gz</Url>
-      <Sha256>8a33187278afaf42a121937e3da8d1417168fdf2d673802660dfd63dbaba3d67</Sha256>
+      <Tag>be0f20a9c53c</Tag>
+      <Url>https://github.com/AdvDebug/FEX/archive/be0f20a9c53c1ae4d16afb6ef5daaec5d201012f.tar.gz</Url>
+      <Sha256>d06967e923e2641ed586b0642b300c28f965e1efbf3759f8ff2ab5f835c013d7</Sha256>
       <License>LICENSE</License>
       <CacheDir>$(FexCacheDir)</CacheDir>
     </NativeSource>
