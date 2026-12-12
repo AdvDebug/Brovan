@@ -257,10 +257,10 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         private static NTSTATUS ReadPipe(BinaryEmulator Instance, WinFile FileObj, ulong EventHandle, ulong ApcRoutine, ulong ApcContext, ulong IoStatusBlockPtr, ulong BufferPtr, uint Length)
         {
-            PipeRequest Request = Instance.WinHelper.PipeRequests.Create(Instance, PipeRequestKind.Read, FileObj, EventHandle, ApcRoutine, ApcContext, IoStatusBlockPtr);
+            PipeRequest Request = PipeIo.Create(Instance, PipeRequestKind.Read, FileObj, EventHandle, ApcRoutine, ApcContext, IoStatusBlockPtr);
             Request.Buffer = BufferPtr;
             Request.Length = (int)Math.Min(Length, (uint)GuestNamedPipe.MaxMessageBytes);
-            return Instance.WinHelper.PipeRequests.Submit(Instance, Request);
+            return Instance.WinHelper.PendingIo.Submit(Instance, Request);
         }
 
         // NT: a zero-byte read still waits for data. A failure leaves the IO_STATUS_BLOCK alone and the event reset.

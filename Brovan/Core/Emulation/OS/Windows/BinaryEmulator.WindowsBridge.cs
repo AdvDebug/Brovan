@@ -1312,7 +1312,7 @@ namespace Brovan.Core.Emulation
         }
 
         internal bool HasPendingHostIo() => WinHelper != null &&
-            (WinHelper.AfdConnects.InFlight != 0 || WinHelper.AfdRequests.HasPending || WinHelper.PipeRequests.Count != 0 || HasHostWorkWait() ||
+            (WinHelper.AfdConnects.InFlight != 0 || WinHelper.AfdRequests.HasPending || WinHelper.PendingIo.Count != 0 || HasHostWorkWait() ||
              GeneralHelper.HostConsoleInput.Active);
 
         // These waits are never filed.

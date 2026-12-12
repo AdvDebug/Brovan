@@ -1,0 +1,183 @@
+using System.Collections.Generic;
+
+namespace Brovan.Core.Emulation.OS.Windows
+{
+    internal abstract class PendingIoRequest : ParkedIoRequest
+    {
+        internal WinPendingIo Io;
+        internal ulong Information;
+
+        internal override WinFile File => Io.File;
+
+        internal abstract bool TryProgress(BinaryEmulator Instance);
+
+        internal virtual bool TryEndWithoutWaiting() => false;
+
+        // NT queues some requests behind earlier ones of the same kind.
+        internal virtual void Claim(ulong Stamp)
+        {
+        }
+
+        internal virtual bool IsClaimed(ulong Stamp) => false;
+
+        // NT gives a request that failed without pending no APC and no completion packet, unless this is true.
+        internal virtual bool ReportsFailureWithoutPending => false;
+
+        protected virtual void Ended()
+        {
+        }
+
+        protected virtual void Finishing()
+        {
+        }
+
+        internal void End(NTSTATUS Result, ulong Bytes)
+        {
+            Finish(Result);
+            Information = Bytes;
+            Ended();
+        }
+
+        internal static WinPendingIo CreateIo(BinaryEmulator Instance, WinFile File, ulong EventHandle, ulong ApcRoutine, ulong ApcContext, ulong IoStatusBlock)
+        {
+            WinEvent Event = EventHandle == 0 ? null : Instance.WinHelper.GetEventByHandle(EventHandle, AccessMask.GiveTemp);
+            return new WinPendingIo(File, Instance.CurrentThreadId, Event, ApcRoutine, ApcContext, IoStatusBlock);
+        }
+
+        internal void Report(BinaryEmulator Instance, bool Pended)
+        {
+            Finishing();
+
+            bool Failed = ((uint)Status >> 30) == 3;
+            if (!Pended && Failed && !ReportsFailureWithoutPending)
+                return;
+
+            Instance.WinHelper.CompletePendingIo(in Io, Status, Information, Pended || !Failed, Pended);
+
+            if (Pended)
+                Instance.WakeSignal.Bump();
+        }
+    }
+
+    // The scheduler polls these, because data from another process does not wake this one.
+    internal sealed class PendingIoQueue
+    {
+        private readonly List<PendingIoRequest> Pending = new List<PendingIoRequest>();
+        private ulong Pass;
+
+        internal int Count => Pending.Count;
+
+        // NT waits inside the call on a synchronous file, so the calling thread parks until the request ends.
+        internal NTSTATUS Submit(BinaryEmulator Instance, PendingIoRequest Request)
+        {
+            ulong Stamp = ++Pass;
+            for (int i = 0; i < Pending.Count; i++)
+                Pending[i].Claim(Stamp);
+
+            bool Queued = Request.IsClaimed(Stamp);
+            if (!Queued && Request.TryProgress(Instance))
+            {
+                Request.Report(Instance, false);
+                return Request.Status;
+            }
+
+            if (Request.TryEndWithoutWaiting())
+            {
+                Request.Report(Instance, false);
+                return Request.Status;
+            }
+
+            Pending.Add(Request);
+
+            if (Request.File.Synchronous)
+                Instance.WinHelper.ParkForIoRequest(Request);
+
+            return NTSTATUS.STATUS_PENDING;
+        }
+
+        internal void Poll(BinaryEmulator Instance)
+        {
+            if (Pending.Count == 0)
+                return;
+
+            ulong Stamp = ++Pass;
+            for (int i = 0; i < Pending.Count; i++)
+            {
+                PendingIoRequest Request = Pending[i];
+
+                if (!Instance.WinHelper.IsPendingIoLive(in Request.Io))
+                {
+                    Pending.RemoveAt(i--);
+                    Request.End(NTSTATUS.STATUS_CANCELLED, 0);
+                    Request.Report(Instance, true);
+                    continue;
+                }
+
+                if (Request.IsClaimed(Stamp))
+                    continue;
+
+                if (!Request.TryProgress(Instance))
+                {
+                    Request.Claim(Stamp);
+                    continue;
+                }
+
+                Pending.RemoveAt(i--);
+                Request.Report(Instance, true);
+            }
+        }
+
+        // A zero IoStatusBlock matches every request on the file, and a negative thread id matches every thread.
+        internal int Cancel(BinaryEmulator Instance, WinFile File, ulong IoStatusBlock, int ThreadId)
+        {
+            int Cancelled = 0;
+            for (int i = 0; i < Pending.Count; i++)
+            {
+                PendingIoRequest Request = Pending[i];
+                if (!ReferenceEquals(Request.File, File))
+                    continue;
+
+                if (IoStatusBlock != 0 && Request.Io.IoStatusBlock != IoStatusBlock)
+                    continue;
+
+                if (ThreadId >= 0 && Request.Io.ThreadId != ThreadId)
+                    continue;
+
+                Pending.RemoveAt(i--);
+                Request.End(NTSTATUS.STATUS_CANCELLED, 0);
+                Request.Report(Instance, true);
+                Cancelled++;
+            }
+
+            return Cancelled;
+        }
+
+        internal void CancelThread(BinaryEmulator Instance, int ThreadId)
+        {
+            for (int i = 0; i < Pending.Count; i++)
+            {
+                PendingIoRequest Request = Pending[i];
+                if (Request.Io.ThreadId != ThreadId || WinSysHelper.CompletesToPort(in Request.Io))
+                    continue;
+
+                Pending.RemoveAt(i--);
+                Request.End(NTSTATUS.STATUS_CANCELLED, 0);
+                Request.Report(Instance, true);
+            }
+        }
+
+        internal void CompleteFile(BinaryEmulator Instance, WinFile File, NTSTATUS Status)
+        {
+            for (int i = 0; i < Pending.Count; i++)
+            {
+                PendingIoRequest Request = Pending[i];
+                if (!ReferenceEquals(Request.File, File))
+                    continue;
+
+                Pending.RemoveAt(i--);
+                Request.End(Status, 0);
+                Request.Report(Instance, true);
+            }
+        }
+    }
+}

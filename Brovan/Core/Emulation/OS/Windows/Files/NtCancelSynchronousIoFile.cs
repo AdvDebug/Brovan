@@ -48,7 +48,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                     return false;
 
                 int ThreadId = (int)Thread.ThreadId;
-                int Cancelled = Instance.WinHelper.PipeRequests.Cancel(Instance, Request.File, IoRequestToCancel, ThreadId) +
+                int Cancelled = Instance.WinHelper.PendingIo.Cancel(Instance, Request.File, IoRequestToCancel, ThreadId) +
                     Instance.WinHelper.AfdRequests.Cancel(Instance, Request.File, IoRequestToCancel, ThreadId);
                 return Cancelled != 0;
             }

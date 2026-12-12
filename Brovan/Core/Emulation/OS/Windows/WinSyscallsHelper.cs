@@ -674,7 +674,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             ClearWaitState(Thread);
 
             // NT cancels thread I/O while its IO_STATUS_BLOCKs are still mapped.
-            PipeRequests.CancelThread(Emulator, (int)Thread.ThreadId);
+            PendingIo.CancelThread(Emulator, (int)Thread.ThreadId);
             AfdRequests.CancelThread(Emulator, (int)Thread.ThreadId);
             Win32kHelper.DetachThreadInput(Emulator, Thread.ThreadId);
 
@@ -3300,7 +3300,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         // Worker factories that got a packet while they have bindings, for the pass to serve.
         internal readonly System.Collections.Concurrent.ConcurrentQueue<WinWorkerFactory> WorkerFactoryArrivals = new System.Collections.Concurrent.ConcurrentQueue<WinWorkerFactory>();
-        internal readonly PipeRequestQueue PipeRequests = new PipeRequestQueue();
+        internal readonly PendingIoQueue PendingIo = new PendingIoQueue();
         private Mmcss MmcssState;
         internal Mmcss Mmcss => MmcssState ??= new Mmcss(this);
         internal KernelFileTable KernelFiles;

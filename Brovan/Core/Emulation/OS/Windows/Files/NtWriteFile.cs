@@ -170,9 +170,9 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (Length > (MessagePipe ? (uint)GuestNamedPipe.MaxMessageBytes : int.MaxValue))
                 return NTSTATUS.STATUS_INVALID_PARAMETER;
 
-            PipeRequest Request = Instance.WinHelper.PipeRequests.Create(Instance, PipeRequestKind.Write, FileObj, EventHandle, ApcRoutine, ApcContext, IoStatusBlockPtr);
+            PipeRequest Request = PipeIo.Create(Instance, PipeRequestKind.Write, FileObj, EventHandle, ApcRoutine, ApcContext, IoStatusBlockPtr);
             bool Readable = MessagePipe
-                ? PipeRequestQueue.TryTakeData(Instance, Request, BufferPtr, (int)Length)
+                ? PipeIo.TryTakeData(Instance, Request, BufferPtr, (int)Length)
                 : Length == 0 || Instance.IsMemoryRangeMapped(BufferPtr, Length);
 
             if (!Readable)
@@ -184,7 +184,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 Request.DataLength = (int)Length;
             }
 
-            return Instance.WinHelper.PipeRequests.Submit(Instance, Request);
+            return Instance.WinHelper.PendingIo.Submit(Instance, Request);
         }
 
         private static NTSTATUS HandleStdOut(BinaryEmulator Instance, ulong IoStatusBlockPtr, ulong BufferPtr, uint Length, bool ToConsole, bool StandardError)

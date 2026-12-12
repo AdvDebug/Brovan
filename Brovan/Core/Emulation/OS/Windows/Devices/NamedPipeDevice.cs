@@ -301,7 +301,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (Channel == null || !Channel.IsServer)
                 return NTSTATUS.STATUS_INVALID_DEVICE_REQUEST;
 
-            Instance?.WinHelper?.PipeRequests.CompleteFile(Instance, File, NTSTATUS.STATUS_PIPE_DISCONNECTED);
+            Instance?.WinHelper?.PendingIo.CompleteFile(Instance, File, NTSTATUS.STATUS_PIPE_DISCONNECTED);
             Channel.Disconnect();
             return NTSTATUS.STATUS_SUCCESS;
         }
@@ -434,7 +434,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         public void Closed(BinaryEmulator Instance, WinFile File)
         {
-            Instance.WinHelper.PipeRequests.CompleteFile(Instance, File, NTSTATUS.STATUS_PIPE_BROKEN);
+            Instance.WinHelper.PendingIo.CompleteFile(Instance, File, NTSTATUS.STATUS_PIPE_BROKEN);
             Dispose();
             File.Pipe = null;
         }
@@ -453,10 +453,9 @@ namespace Brovan.Core.Emulation.OS.Windows
         Transceive
     }
 
-    internal sealed class PipeRequest : ParkedIoRequest
+    internal sealed class PipeRequest : PendingIoRequest
     {
         internal PipeRequestKind Kind;
-        internal WinPendingIo Io;
         internal GuestNamedPipe Pipe;
         internal uint Token;
         internal ulong Buffer;
@@ -469,185 +468,77 @@ namespace Brovan.Core.Emulation.OS.Windows
         internal bool PieceStarted;
         internal bool HoldsReadLock;
         internal bool HoldsWriteLock;
-        internal ulong Information;
-
-        internal override WinFile File => Io.File;
 
         internal override string WaitLabel => $"pipe-io {Kind}";
 
         internal bool UsesInbound => Kind == PipeRequestKind.Read || (Kind == PipeRequestKind.Transceive && WriteDone);
 
         internal bool UsesOutbound => Kind == PipeRequestKind.Write || (Kind == PipeRequestKind.Transceive && !WriteDone);
-    }
 
-    // The scheduler polls these, because data from another process does not wake this one.
-    internal sealed class PipeRequestQueue
-    {
-        private readonly List<PipeRequest> Pending = new List<PipeRequest>();
-        private uint NextToken;
-        private ulong Pass;
+        internal override bool TryProgress(BinaryEmulator Instance) => PipeIo.TryProgress(Instance, this);
 
-        internal int Count => Pending.Count;
-
-        private uint TakeToken()
+        internal override bool TryEndWithoutWaiting()
         {
-            NextToken++;
-            if (NextToken == 0)
-                NextToken = 1;
-            return NextToken;
+            if (Pipe.BlockingMode)
+                return false;
+
+            End(Kind == PipeRequestKind.Write ? NTSTATUS.STATUS_SUCCESS :
+                Kind == PipeRequestKind.Listen ? NTSTATUS.STATUS_PIPE_LISTENING :
+                Offset != 0 ? NTSTATUS.STATUS_BUFFER_OVERFLOW : NTSTATUS.STATUS_PIPE_EMPTY, (ulong)Offset);
+            return true;
         }
 
-        internal PipeRequest Create(BinaryEmulator Instance, PipeRequestKind Kind, WinFile File, ulong EventHandle, ulong ApcRoutine, ulong ApcContext, ulong IoStatusBlock)
+        // NT queues the requests on one end and direction in order.
+        internal override void Claim(ulong Stamp)
         {
-            WinEvent Event = EventHandle == 0 ? null : Instance.WinHelper.GetEventByHandle(EventHandle, AccessMask.GiveTemp);
+            if (UsesInbound)
+                Pipe.InboundClaim = Stamp;
 
+            if (UsesOutbound)
+                Pipe.OutboundClaim = Stamp;
+        }
+
+        internal override bool IsClaimed(ulong Stamp) =>
+            (UsesInbound && Pipe.InboundClaim == Stamp) || (UsesOutbound && Pipe.OutboundClaim == Stamp);
+
+        // NT: a transceive that fails still writes the IO_STATUS_BLOCK and the event.
+        internal override bool ReportsFailureWithoutPending => Kind == PipeRequestKind.Transceive;
+
+        protected override void Ended() => PipeIo.ReleaseLocks(this);
+
+        protected override void Finishing() => PipeIo.ReleaseData(this);
+    }
+
+    internal static class PipeIo
+    {
+        private static int NextToken;
+
+        private static uint TakeToken()
+        {
+            uint Token;
+            do
+            {
+                Token = (uint)Interlocked.Increment(ref NextToken);
+            }
+            while (Token == 0);
+
+            return Token;
+        }
+
+        internal static PipeRequest Create(BinaryEmulator Instance, PipeRequestKind Kind, WinFile File, ulong EventHandle, ulong ApcRoutine, ulong ApcContext, ulong IoStatusBlock)
+        {
             return new PipeRequest
             {
                 Kind = Kind,
-                Io = new WinPendingIo(File, Instance.CurrentThreadId, Event, ApcRoutine, ApcContext, IoStatusBlock),
+                Io = PendingIoRequest.CreateIo(Instance, File, EventHandle, ApcRoutine, ApcContext, IoStatusBlock),
                 Pipe = File.Pipe,
                 Token = TakeToken(),
             };
         }
 
-        // NT waits inside the call on a synchronous file, so the calling thread parks until the request ends.
-        internal NTSTATUS Submit(BinaryEmulator Instance, PipeRequest Request)
-        {
-            ulong Stamp = ++Pass;
-            for (int i = 0; i < Pending.Count; i++)
-                Claim(Pending[i], Stamp);
+        private static void End(PipeRequest Request, NTSTATUS Status, ulong Information) => Request.End(Status, Information);
 
-            bool Queued = IsClaimed(Request, Stamp);
-            if (!Queued && TryProgress(Instance, Request))
-            {
-                Finish(Instance, Request, false);
-                return Request.Status;
-            }
-
-            if (!Request.Pipe.BlockingMode)
-            {
-                // Part of a message larger than the ring is already in the buffer.
-                End(Request, Request.Kind == PipeRequestKind.Write ? NTSTATUS.STATUS_SUCCESS :
-                    Request.Kind == PipeRequestKind.Listen ? NTSTATUS.STATUS_PIPE_LISTENING :
-                    Request.Offset != 0 ? NTSTATUS.STATUS_BUFFER_OVERFLOW : NTSTATUS.STATUS_PIPE_EMPTY, (ulong)Request.Offset);
-                Finish(Instance, Request, false);
-                return Request.Status;
-            }
-
-            Pending.Add(Request);
-
-            if (Request.File.Synchronous)
-                Instance.WinHelper.ParkForIoRequest(Request);
-
-            return NTSTATUS.STATUS_PENDING;
-        }
-
-        internal void Poll(BinaryEmulator Instance)
-        {
-            if (Pending.Count == 0)
-                return;
-
-            ulong Stamp = ++Pass;
-            for (int i = 0; i < Pending.Count; i++)
-            {
-                PipeRequest Request = Pending[i];
-
-                if (!Instance.WinHelper.IsPendingIoLive(in Request.Io))
-                {
-                    Pending.RemoveAt(i--);
-                    End(Request, NTSTATUS.STATUS_CANCELLED, 0);
-                    Finish(Instance, Request, true);
-                    continue;
-                }
-
-                if (IsClaimed(Request, Stamp))
-                    continue;
-
-                if (!TryProgress(Instance, Request))
-                {
-                    Claim(Request, Stamp);
-                    continue;
-                }
-
-                Pending.RemoveAt(i--);
-                Finish(Instance, Request, true);
-            }
-        }
-
-        // NT queues the requests on one end and direction in order.
-        private static void Claim(PipeRequest Request, ulong Stamp)
-        {
-            if (Request.UsesInbound)
-                Request.Pipe.InboundClaim = Stamp;
-
-            if (Request.UsesOutbound)
-                Request.Pipe.OutboundClaim = Stamp;
-        }
-
-        private static bool IsClaimed(PipeRequest Request, ulong Stamp) =>
-            (Request.UsesInbound && Request.Pipe.InboundClaim == Stamp) || (Request.UsesOutbound && Request.Pipe.OutboundClaim == Stamp);
-
-        // A zero IoStatusBlock matches every request on the file, and a negative thread id matches every thread.
-        internal int Cancel(BinaryEmulator Instance, WinFile File, ulong IoStatusBlock, int ThreadId)
-        {
-            int Cancelled = 0;
-            for (int i = 0; i < Pending.Count; i++)
-            {
-                PipeRequest Request = Pending[i];
-                if (!ReferenceEquals(Request.File, File))
-                    continue;
-
-                if (IoStatusBlock != 0 && Request.Io.IoStatusBlock != IoStatusBlock)
-                    continue;
-
-                if (ThreadId >= 0 && Request.Io.ThreadId != ThreadId)
-                    continue;
-
-                Pending.RemoveAt(i--);
-                End(Request, NTSTATUS.STATUS_CANCELLED, 0);
-                Finish(Instance, Request, true);
-                Cancelled++;
-            }
-
-            return Cancelled;
-        }
-
-        internal void CancelThread(BinaryEmulator Instance, int ThreadId)
-        {
-            for (int i = 0; i < Pending.Count; i++)
-            {
-                PipeRequest Request = Pending[i];
-                if (Request.Io.ThreadId != ThreadId || WinSysHelper.CompletesToPort(in Request.Io))
-                    continue;
-
-                Pending.RemoveAt(i--);
-                End(Request, NTSTATUS.STATUS_CANCELLED, 0);
-                Finish(Instance, Request, true);
-            }
-        }
-
-        internal void CompleteFile(BinaryEmulator Instance, WinFile File, NTSTATUS Status)
-        {
-            for (int i = 0; i < Pending.Count; i++)
-            {
-                PipeRequest Request = Pending[i];
-                if (!ReferenceEquals(Request.File, File))
-                    continue;
-
-                Pending.RemoveAt(i--);
-                End(Request, Status, 0);
-                Finish(Instance, Request, true);
-            }
-        }
-
-        private static void End(PipeRequest Request, NTSTATUS Status, ulong Information)
-        {
-            Request.Finish(Status);
-            Request.Information = Information;
-            ReleaseLocks(Request);
-        }
-
-        private static void ReleaseLocks(PipeRequest Request)
+        internal static void ReleaseLocks(PipeRequest Request)
         {
             GuestPipeChannel Channel = Request.Pipe?.Channel;
             if (Channel == null)
@@ -666,7 +557,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             }
         }
 
-        private static void ReleaseData(PipeRequest Request)
+        internal static void ReleaseData(PipeRequest Request)
         {
             if (Request.Data != null && Request.DataPooled)
                 ArrayPool<byte>.Shared.Return(Request.Data);
@@ -692,23 +583,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             return false;
         }
 
-        // NT gives a request that failed without pending no APC and no completion packet. Only a transceive still
-        // writes the IO_STATUS_BLOCK and the event.
-        private static void Finish(BinaryEmulator Instance, PipeRequest Request, bool Pended)
-        {
-            ReleaseData(Request);
-
-            bool Failed = ((uint)Request.Status >> 30) == 3;
-            if (!Pended && Failed && Request.Kind != PipeRequestKind.Transceive)
-                return;
-
-            Instance.WinHelper.CompletePendingIo(in Request.Io, Request.Status, Request.Information, Pended || !Failed, Pended);
-
-            if (Pended)
-                Instance.WakeSignal.Bump();
-        }
-
-        private static bool TryProgress(BinaryEmulator Instance, PipeRequest Request)
+        internal static bool TryProgress(BinaryEmulator Instance, PipeRequest Request)
         {
             switch (Request.Kind)
             {

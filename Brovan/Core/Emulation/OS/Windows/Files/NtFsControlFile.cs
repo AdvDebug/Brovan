@@ -31,7 +31,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (Listen && Pipe.IsServer && Pipe.Channel.Connected)
                 return Pipe.Channel.PeerClosed ? NTSTATUS.STATUS_PIPE_CLOSING : NTSTATUS.STATUS_PIPE_CONNECTED;
 
-            PipeRequest Request = Instance.WinHelper.PipeRequests.Create(Instance, Listen ? PipeRequestKind.Listen : PipeRequestKind.Transceive, File, EventHandle, ApcRoutine, ApcContext, IoStatusBlockPtr);
+            PipeRequest Request = PipeIo.Create(Instance, Listen ? PipeRequestKind.Listen : PipeRequestKind.Transceive, File, EventHandle, ApcRoutine, ApcContext, IoStatusBlockPtr);
 
             if (!Listen)
             {
@@ -42,14 +42,14 @@ namespace Brovan.Core.Emulation.OS.Windows
                 if (InputBufferLength > GuestNamedPipe.MaxMessageBytes)
                     return FailTransceive(Instance, Request, NTSTATUS.STATUS_INVALID_PARAMETER);
 
-                if (!PipeRequestQueue.TryTakeData(Instance, Request, InputBufferPtr, (int)InputBufferLength))
+                if (!PipeIo.TryTakeData(Instance, Request, InputBufferPtr, (int)InputBufferLength))
                     return FailTransceive(Instance, Request, NTSTATUS.STATUS_ACCESS_VIOLATION);
 
                 Request.Buffer = OutputBufferPtr;
                 Request.Length = (int)Math.Min(OutputBufferLength, (uint)GuestNamedPipe.MaxMessageBytes);
             }
 
-            return Instance.WinHelper.PipeRequests.Submit(Instance, Request);
+            return Instance.WinHelper.PendingIo.Submit(Instance, Request);
         }
 
         // NT: a failed transceive still writes the IO_STATUS_BLOCK and the event.
