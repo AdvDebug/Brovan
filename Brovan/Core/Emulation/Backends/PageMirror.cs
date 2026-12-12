@@ -16,6 +16,7 @@ namespace Brovan.Core.Emulation
         public readonly ulong Token;
         public readonly List<ulong> Written = new List<ulong>();
         public ulong Epoch = 1;
+        public bool HasCurrentPages;
 
         public MirrorRange(ulong start, ulong end, IntPtr host, ulong token)
         {
@@ -168,18 +169,27 @@ namespace Brovan.Core.Emulation
             return false;
         }
 
-        // The host side may have changed. Pages the guest wrote go first, then every page waits for its next touch.
+        // The host side may have changed. Every page waits for its next touch, and the bytes the guest wrote go to the host.
         public bool Invalidate(ulong start, ulong token)
         {
             MirrorRange? range = Find(start, token);
             if (range == null)
                 return false;
+            if (!range.HasCurrentPages && range.Written.Count == 0)
+            {
+                Stats.Count(ref Stats.SkippedInvalidations, 1);
+                return true;
+            }
 
-            bool flushed = FlushRange(range);
+            // The hide also revokes write, so a racing guest store waits for the mapping lock while the diff is sent.
             range.Epoch++;
+            range.HasCurrentPages = false;
             _backend.Hide(range.FirstPage, range.PageEnd - range.FirstPage);
             Stats.Count(ref Stats.Invalidations, 1);
-            if (_backend.Finish() && flushed)
+            bool hidden = _backend.Finish();
+            TakeTwins(range, false);
+            SendTaken(range);
+            if (hidden)
                 return true;
 
             Lose(range);
@@ -223,6 +233,7 @@ namespace Brovan.Core.Emulation
             {
                 CopyIn(range, pageBase);
                 page.Epoch = range.Epoch;
+                range.HasCurrentPages = true;
                 Stats.Count(ref Stats.GuestCopies, 1);
             }
 
@@ -268,6 +279,7 @@ namespace Brovan.Core.Emulation
 
                     CopyIn(range, page);
                     state.Epoch = range.Epoch;
+                    range.HasCurrentPages = true;
                     Stats.Count(ref Stats.HostCopies, 1);
                 }
             }
@@ -296,21 +308,32 @@ namespace Brovan.Core.Emulation
 
         private bool FlushRange(MirrorRange range)
         {
-            List<ulong> written = range.Written;
-            if (written.Count == 0)
+            if (range.Written.Count == 0)
                 return true;
 
             // Revoke write before diffing so a racing guest store waits for the mapping lock.
+            TakeTwins(range, true);
+            bool applied = _backend.Finish();
+            SendTaken(range);
+            return applied;
+        }
+
+        private void TakeTwins(MirrorRange range, bool reveal)
+        {
             _sending.Clear();
-            foreach (ulong page in written)
+            foreach (ulong page in range.Written)
             {
                 ref MirrorPage state = ref _backend.FindMirror(page);
                 _sending.Add(state.Twin!);
                 state.Twin = null;
-                _backend.Reveal(page);
+                if (reveal)
+                    _backend.Reveal(page);
             }
-            bool applied = _backend.Finish();
+        }
 
+        private void SendTaken(MirrorRange range)
+        {
+            List<ulong> written = range.Written;
             long bytes = 0;
             for (int index = 0; index < written.Count; index++)
             {
@@ -321,7 +344,6 @@ namespace Brovan.Core.Emulation
             Stats.Count(ref Stats.FlushedBytes, bytes);
             written.Clear();
             _sending.Clear();
-            return applied;
         }
 
         // Copy only changed bytes to preserve host writes elsewhere on the page.
@@ -476,6 +498,7 @@ namespace Brovan.Core.Emulation
             public static long FlushedBytes;
             public static long Invalidations;
             public static long EarlyFlushes;
+            public static long SkippedInvalidations;
 
             private static readonly PeriodicStats Log = new PeriodicStats("BROVAN_PAGE_MIRROR_STATS", "Page mirror:", Describe);
 
@@ -502,7 +525,8 @@ namespace Brovan.Core.Emulation
                     .Append(" flushedPages=").Append(Interlocked.Read(ref FlushedPages))
                     .Append(" flushedBytes=").Append(Interlocked.Read(ref FlushedBytes))
                     .Append(" invalidations=").Append(Interlocked.Read(ref Invalidations))
-                    .Append(" earlyFlushes=").Append(Interlocked.Read(ref EarlyFlushes));
+                    .Append(" earlyFlushes=").Append(Interlocked.Read(ref EarlyFlushes))
+                    .Append(" skippedInvalidations=").Append(Interlocked.Read(ref SkippedInvalidations));
         }
     }
 }
