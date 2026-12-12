@@ -1434,6 +1434,7 @@ public class MainActivity extends AppCompatActivity {
         bindSwitch(view, R.id.relax_vulkan, settings.relaxVulkan(), settings::setRelaxVulkan);
         bindSwitch(view, R.id.rumble, settings.rumble(), settings::setRumble);
         bindSwitch(view, R.id.sustained, settings.sustainedPerformance(), settings::setSustainedPerformance);
+        bindSwitch(view, R.id.show_fps, settings.showFps(), settings::setShowFps);
         bindSwitch(view, R.id.developer, settings.developerMode(), settings::setDeveloperMode);
         view.findViewById(R.id.nav_theme).setOnClickListener(row -> openSubPage(R.id.nav_theme, true));
         view.findViewById(R.id.nav_about).setOnClickListener(row -> openSubPage(R.id.nav_about, true));

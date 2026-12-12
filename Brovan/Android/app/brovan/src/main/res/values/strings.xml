@@ -108,6 +108,9 @@
     <string name="settings_relax_vulkan_summary">May enable unsupported GPU features</string>
     <string name="settings_sustained">Sustained performance</string>
     <string name="settings_sustained_summary">Steadier speed during long runs</string>
+    <string name="settings_show_fps">Show FPS</string>
+    <string name="settings_show_fps_summary">Frame rate and recent frame times in the top left corner</string>
+    <string name="player_show_fps_summary">For this program</string>
     <string name="settings_low_memory">Low memory mode</string>
     <string name="settings_low_memory_summary">Uses smaller caches and reports less memory. Programs may run slower.</string>
     <string name="settings_cores">Processor cores</string>

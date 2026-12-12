@@ -28,6 +28,14 @@
             layout="@layout/view_control_editor"
             android:visibility="gone" />
 
+        <dev.brovan.app.FpsBadgeView
+            android:id="@+id/fps_badge"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_gravity="top|start"
+            android:layout_margin="8dp"
+            android:importantForAccessibility="no" />
+
         <!-- Keep the SurfaceView visible so later guest windows can use its surface. -->
         <LinearLayout
             android:id="@+id/terminal_panel"

@@ -65,6 +65,11 @@ final class GuestRun implements BrovanNative.Listener, BrovanNative.PlayerListen
         publishSettings();
     }
 
+    void put(String key, boolean value) {
+        settings.putExtra(key, value);
+        publishSettings();
+    }
+
     void put(String key, float value) {
         settings.putExtra(key, value);
         publishSettings();

@@ -405,6 +405,11 @@ public final class BrovanNative {
         return nativeTerminalSnapshot(buffer, scrollBack);
     }
 
+    // summary is FPS, mean frame time in ms and the slow-frame gap. Gaps are in microseconds, oldest first.
+    public static int frameRead(float[] summary, int[] gaps) {
+        return nativeFrameRead(summary, gaps);
+    }
+
     /** Marks the guest window dirty so it repaints. */
     public static void requestRepaint() {
         nativeRequestRepaint();
@@ -713,6 +718,8 @@ public final class BrovanNative {
     private static native void nativeTerminalResize(int columns, int rows);
 
     private static native int nativeTerminalSnapshot(int[] buffer, int scrollBack);
+
+    private static native int nativeFrameRead(float[] summary, int[] gaps);
 
     private static native void nativeRequestRepaint();
 

@@ -1399,6 +1399,11 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
 
         // A child of this window at a rectangle of its client area, owned by the caller.
         bool TryCreateClientSurface(int x, int y, int width, int height, out IPresentationSurface surface);
+
+        // Premultiplied BGRA at x and y of the content rect, above any presentation surface.
+        void ShowOverlay(int x, int y, ReadOnlySpan<uint> pixels, int width, int height);
+
+        void HideOverlay();
     }
 
     // A swapchain presents to NativeHandle. The surface takes no input, so its parent gets the mouse and keeps the focus.
@@ -1419,6 +1424,8 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
 
         bool SupportsClientSurfaces { get; }
 
+        bool SupportsOverlay { get; }
+
         void UseTopLevels();
 
         bool TryCreateTopLevel(in TopLevelFrame frame, ITopLevelWindow owner, out ITopLevelWindow window);
@@ -1428,7 +1435,7 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
 
     public static class WindowManagerFactory
     {
-        public static IDisplayConnection Create()
+        public static IDisplayConnection Create(FrameStats frames)
         {
             Func<IDisplayConnection> factory;
 
@@ -1441,7 +1448,7 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
             else
                 throw new PlatformNotSupportedException("No supported window backend is available for this platform.");
 
-            return new GuiThreadManager(factory);
+            return new GuiThreadManager(factory, frames);
         }
     }
 }

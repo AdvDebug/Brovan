@@ -169,6 +169,7 @@ public class ProfileActivity extends AppCompatActivity {
         toggle(R.id.profile_jit, "jit_cache", defaults.jitCache(), own.jitCache());
         toggle(R.id.profile_vulkan, "relax_vulkan", defaults.relaxVulkan(), own.relaxVulkan());
         toggle(R.id.profile_sustained, "sustained", defaults.sustainedPerformance(), own.sustainedPerformance());
+        toggle(R.id.profile_show_fps, "show_fps", defaults.showFps(), own.showFps());
         toggle(R.id.profile_developer, "developer", defaults.developerMode(), own.developerMode());
     }
 

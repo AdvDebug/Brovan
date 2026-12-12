@@ -19,7 +19,8 @@ final class ProgramSettings {
 
     static final String[] OVERRIDE_KEYS = {
             "controls", "pointer", "pointer_speed", "layout", "network", "jit_cache",
-            "relax_vulkan", "low_memory", "cores", "render_scale", "display_scale", "sustained", "developer", "engine"
+            "relax_vulkan", "low_memory", "cores", "render_scale", "display_scale", "sustained", "developer", "engine",
+            "show_fps"
     };
 
     private final Library library;
@@ -109,6 +110,11 @@ final class ProgramSettings {
     boolean relaxVulkan() { return bool("relax_vulkan", defaults.relaxVulkan()); }
     boolean sustainedPerformance() { return bool("sustained", defaults.sustainedPerformance()); }
     boolean developerMode() { return bool("developer", defaults.developerMode()); }
+    boolean showFps() { return bool("show_fps", defaults.showFps()); }
+
+    void setShowFps(boolean value) throws IOException {
+        write("show_fps", Boolean.toString(value));
+    }
 
     // Developer mode needs the debugger, which only the compatible engine has.
     int engine() {

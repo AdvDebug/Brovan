@@ -68,6 +68,7 @@ extern void brovan_set_layer_sinks(void *create, void *apply, void *release);
 extern void brovan_terminal_key(int down, int virtualKey, int character, int controlKeyState);
 extern void brovan_terminal_resize(int columns, int rows);
 extern int brovan_terminal_snapshot(int *buffer, int capacity, int scrollBack);
+extern int brovan_frame_read(float *summary, unsigned int *gaps, int capacity);
 
 static JavaVM *g_vm;
 static jclass g_callbacks;
@@ -1045,6 +1046,29 @@ JNIEXPORT jint JNICALL METHOD(TerminalSnapshot)(JNIEnv *env, jclass clazz, jintA
     int written = brovan_terminal_snapshot(scratch, length, scrollBack);
     if (written > 0) {
         (*env)->SetIntArrayRegion(env, buffer, 0, written, (const jint *)scratch);
+    }
+
+    return written;
+}
+
+JNIEXPORT jint JNICALL METHOD(FrameRead)(JNIEnv *env, jclass clazz, jfloatArray summary, jintArray gaps) {
+    (void)clazz;
+
+    unsigned int scratch[256];
+    float values[3] = { 0, 0, 0 };
+    jsize length = gaps == NULL ? 0 : (*env)->GetArrayLength(env, gaps);
+    if (summary == NULL || (*env)->GetArrayLength(env, summary) < 3 || length <= 0) {
+        return -3;
+    }
+
+    if (length > (jsize)(sizeof(scratch) / sizeof(scratch[0]))) {
+        length = (jsize)(sizeof(scratch) / sizeof(scratch[0]));
+    }
+
+    int written = brovan_frame_read(values, scratch, (int)length);
+    (*env)->SetFloatArrayRegion(env, summary, 0, 3, values);
+    if (written > 0) {
+        (*env)->SetIntArrayRegion(env, gaps, 0, written, (const jint *)scratch);
     }
 
     return written;

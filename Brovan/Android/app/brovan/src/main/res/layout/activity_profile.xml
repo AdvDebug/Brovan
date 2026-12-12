@@ -156,6 +156,11 @@
                         <TextView style="@style/SettingsRowSummary" android:text="@string/settings_sustained_summary" />
                     </LinearLayout>
                     <LinearLayout style="@style/SettingsChoiceRow.Group">
+                        <TextView style="@style/SettingsChoiceLabel" android:text="@string/settings_show_fps" />
+                        <TextView android:id="@+id/profile_show_fps" style="@style/SettingsChoiceValue" />
+                        <TextView style="@style/SettingsRowSummary" android:text="@string/settings_show_fps_summary" />
+                    </LinearLayout>
+                    <LinearLayout style="@style/SettingsChoiceRow.Group">
                         <TextView style="@style/SettingsChoiceLabel" android:text="@string/settings_developer" />
                         <TextView android:id="@+id/profile_developer" style="@style/SettingsChoiceValue" />
                         <TextView style="@style/SettingsRowSummary" android:text="@string/settings_developer_summary" />

@@ -312,6 +312,7 @@ namespace Brovan.Core.Emulation
         private int MlfqLevels;
         internal readonly WakeSignal WakeSignal = CreateWakeSignal();
         internal readonly HostGamepads Gamepads;
+        internal readonly FrameStats Frames = new();
         private long LastScannedWakeEpoch = -1;
 
         // HostEventQueue is process wide already, and it has to reach the signal from the GUI thread.

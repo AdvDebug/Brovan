@@ -91,6 +91,8 @@ namespace Brovan.Android
 
         public bool SupportsClientSurfaces => false;
 
+        public bool SupportsOverlay => false;
+
         public void UseTopLevels()
         {
             AndroidHost.TopLevelMode = true;
@@ -554,6 +556,14 @@ namespace Brovan.Android
             {
                 surface = null;
                 return false;
+            }
+
+            public void ShowOverlay(int x, int y, ReadOnlySpan<uint> pixels, int width, int height)
+            {
+            }
+
+            public void HideOverlay()
+            {
             }
 
             private void RenewLayer()

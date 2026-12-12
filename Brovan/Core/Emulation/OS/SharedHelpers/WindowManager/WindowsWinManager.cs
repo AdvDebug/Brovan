@@ -236,6 +236,7 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
         private const uint ULW_ALPHA = 0x00000002;
         private const uint ULW_OPAQUE = 0x00000004;
         private const byte AC_SRC_OVER = 0x00;
+        private const byte AC_SRC_ALPHA = 0x01;
 
         private const uint PM_REMOVE = 0x0001;
 
@@ -330,6 +331,8 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
         public bool SupportsLayered => true;
 
         public bool SupportsClientSurfaces => true;
+
+        public bool SupportsOverlay => true;
 
         public void UseTopLevels()
         {
@@ -529,6 +532,16 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
             ApplyDpiAwareness(awareness);
             return CreateWindowExW(unchecked((int)WS_EX_NOPARENTNOTIFY), _surfaceClassName, null, WS_CHILD | WS_CLIPSIBLINGS | WS_VISIBLE,
                 x, y, Math.Max(width, 0), Math.Max(height, 0), parent, IntPtr.Zero, _instanceHandle, IntPtr.Zero);
+        }
+
+        private IntPtr CreateOverlayWindow(IntPtr owner, DpiAwareness awareness)
+        {
+            if (_disposed)
+                return IntPtr.Zero;
+
+            ApplyDpiAwareness(awareness);
+            return CreateWindowExW(unchecked((int)(WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW)),
+                _surfaceClassName, null, WS_POPUP, 0, 0, 0, 0, owner, IntPtr.Zero, _instanceHandle, IntPtr.Zero);
         }
 
         private static WindowOptions Normalize(WindowOptions options)
@@ -1483,6 +1496,11 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
 
             private DibSurface _layered;
 
+            private IntPtr _overlay;
+            private DibSurface _overlayPixels;
+            private int _overlayX;
+            private int _overlayY;
+
             internal WindowsWindow(WindowsWinManager manager, IntPtr hwnd, WindowOptions options)
             {
                 _manager = manager;
@@ -2024,6 +2042,7 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                 using (new GuestApplyScope(_manager))
                     ShowWindow(_hwnd, command);
 
+                PlaceOverlay();
                 if (!_visible)
                     return;
 
@@ -2195,6 +2214,63 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                 return true;
             }
 
+            public unsafe void ShowOverlay(int x, int y, ReadOnlySpan<uint> pixels, int width, int height)
+            {
+                if (_disposed || width <= 0 || height <= 0 || pixels.Length < width * height)
+                    return;
+
+                if (_overlay == IntPtr.Zero)
+                {
+                    _overlay = _manager.CreateOverlayWindow(_hwnd, _dpiAwareness);
+                    if (_overlay == IntPtr.Zero)
+                        return;
+                }
+
+                if (!_overlayPixels.Ensure(width, height))
+                    return;
+
+                pixels[..(width * height)].CopyTo(new Span<uint>((void*)_overlayPixels.Bits, width * height));
+                _overlayX = x;
+                _overlayY = y;
+                PlaceOverlay();
+            }
+
+            public void HideOverlay()
+            {
+                if (_overlay != IntPtr.Zero)
+                {
+                    DestroyWindowNative(_overlay);
+                    _overlay = IntPtr.Zero;
+                }
+
+                _overlayPixels.Release();
+            }
+
+            private unsafe void PlaceOverlay()
+            {
+                if (_overlay == IntPtr.Zero || _overlayPixels.Dc == IntPtr.Zero)
+                    return;
+
+                POINT destination = new POINT { X = _overlayX, Y = _overlayY };
+                if (!_visible || IsIconic(_hwnd) || !ClientToScreen(_hwnd, ref destination))
+                {
+                    ShowWindow(_overlay, SW_HIDE);
+                    return;
+                }
+
+                SIZE size = new SIZE { cx = _overlayPixels.Width, cy = _overlayPixels.Height };
+                POINT source = new POINT { X = 0, Y = 0 };
+                BLENDFUNCTION blend = new BLENDFUNCTION
+                {
+                    BlendOp = AC_SRC_OVER,
+                    SourceConstantAlpha = 0xFF,
+                    AlphaFormat = AC_SRC_ALPHA,
+                };
+
+                UpdateLayeredWindow(_overlay, IntPtr.Zero, &destination, &size, _overlayPixels.Dc, &source, 0, &blend, ULW_ALPHA);
+                ShowWindow(_overlay, SW_SHOWNA);
+            }
+
             private sealed class ClientSurface : IPresentationSurface
             {
                 private readonly WindowsWindow _parent;
@@ -2239,6 +2315,7 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
 
                 ReleaseCursorClip();
                 ReleaseStore();
+                HideOverlay();
                 _layered.Release();
                 _cursorClipped = false;
                 _disposed = true;
@@ -2352,12 +2429,14 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                     case WM_SIZE:
                         TrackHostResize(unchecked((uint)(long)wParam), unchecked((ulong)(long)lParam));
                         ApplyCursorClip();
+                        PlaceOverlay();
                         if (!EchoesGuest && !_layeredByUpdate && Store == null)
                             HostEventQueue.MarkRepaint(_guestWindow);
                         break;
 
                     case WM_MOVE:
                         ApplyCursorClip();
+                        PlaceOverlay();
                         if (!EchoesGuest)
                             HostEventQueue.Enqueue(WM_MOVE, 0, unchecked((ulong)(long)lParam), _guestWindow);
                         break;

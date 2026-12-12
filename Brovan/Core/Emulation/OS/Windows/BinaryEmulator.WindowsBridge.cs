@@ -53,6 +53,8 @@ namespace Brovan.Core.Emulation
 
         OS.SharedHelpers.DpiAwareness IGuestMemory.GuestDpiAwareness => Win32kDpi.GetHostAwareness(this);
 
+        FrameStats IGuestMemory.Frames => Frames;
+
         bool IGuestMemory.ReadMemory(ulong Address, Span<byte> Destination) => ReadMemory(Address, Destination);
 
         IntPtr IGuestMemory.EnsureHostWindowHandle(ulong GuestHwnd, out object Hold) => WinHelper.EnsureHostWindowHandle(GuestHwnd, out Hold);

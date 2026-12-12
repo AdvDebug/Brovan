@@ -78,6 +78,16 @@
                 android:layout_height="wrap_content" android:layout_marginStart="8dp"
                 android:text="@string/display_scale_auto" android:visibility="gone" />
         </LinearLayout>
+        <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content"
+            android:layout_marginTop="12dp" android:orientation="horizontal" android:gravity="center_vertical">
+            <LinearLayout android:layout_width="0dp" android:layout_height="wrap_content"
+                android:layout_weight="1" android:orientation="vertical">
+                <TextView style="@style/SettingsRowTitle" android:text="@string/settings_show_fps" />
+                <TextView style="@style/SettingsRowSummary" android:text="@string/player_show_fps_summary" />
+            </LinearLayout>
+            <com.google.android.material.materialswitch.MaterialSwitch android:id="@+id/show_fps"
+                style="@style/SettingsSwitch" android:contentDescription="@string/settings_show_fps" />
+        </LinearLayout>
         <TextView style="@style/SettingsSummary" android:text="@string/player_menu_hint" />
 
         <TextView style="@style/SectionLabel" android:text="@string/player_more" />

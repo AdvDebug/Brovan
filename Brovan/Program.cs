@@ -111,6 +111,8 @@ namespace Brovan
             Console.WriteLine("  --render-scale <f>");
             Console.WriteLine("                    Fraction of the window the program renders at, from 0.25 to 1. Below 1 its");
             Console.WriteLine("                    render targets get smaller and the display scales the result back up. Android only.");
+            Console.WriteLine("  --show-fps        Show the frame rate, the frame time and a graph of recent frames in the top left");
+            Console.WriteLine("                    corner of the window the program presents to.");
             Console.WriteLine("  --set graphics.d3d=<auto|dxvk|windows>");
             Console.WriteLine("                    Where Direct3D 8 to 11 comes from when DXVK is installed. Auto picks per program:");
             Console.WriteLine("                    Windows for programs that use Direct2D or DirectComposition, DXVK otherwise.");

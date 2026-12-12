@@ -30,6 +30,7 @@ namespace Brovan.Core.Settings
         Windows = 1,
         Linux = 2,
         Android = 4,
+        Desktop = Windows | Linux,
         All = Windows | Linux | Android,
     }
 
@@ -157,6 +158,11 @@ namespace Brovan.Core.Settings
             Platforms = SettingPlatforms.Android,
             Help = "Fraction of the window the guest renders at. Below 1 every render target the program sizes from the surface gets smaller and the display scales the result back up.")]
         public float RenderScale { get; set; } = 1f;
+
+        [Setting("graphics.show-fps", SettingCategory.Graphics, Cli = "--show-fps",
+            Platforms = SettingPlatforms.Desktop,
+            Help = "Show the frame rate, the frame time and a graph of recent frames in the top left corner of a game's window.")]
+        public bool ShowFps { get; set; }
 
         [Setting("platform.low-memory", SettingCategory.Platform, Cli = "--low-memory",
             Help = "Use less memory at some cost in speed. Higher levels save more.")]

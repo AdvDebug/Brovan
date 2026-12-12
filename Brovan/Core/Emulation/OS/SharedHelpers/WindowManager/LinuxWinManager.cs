@@ -1308,6 +1308,8 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
 
         public bool SupportsClientSurfaces => true;
 
+        public bool SupportsOverlay => true;
+
         public void UseTopLevels()
         {
         }
@@ -1967,6 +1969,32 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
             return _topLevels.TryGetValue(windowHandle, out LinuxTopLevel? topLevel) && topLevel != null
                 ? topLevel.Drawable
                 : windowHandle;
+        }
+
+        // X11: a new subwindow lands above its siblings.
+        private unsafe void PutOverlay(IntPtr window, int x, int y, ReadOnlySpan<uint> pixels, int width, int height)
+        {
+            IntPtr visual = X11.XDefaultVisual(_xDisplay, _screen);
+            IntPtr gc = EnsureStoreGraphicsContext();
+            if (visual == IntPtr.Zero || gc == IntPtr.Zero)
+                return;
+
+            X11.XMoveResizeWindow(_xDisplay, window, x, y, (uint)width, (uint)height);
+            X11.XRaiseWindow(_xDisplay, window);
+
+            fixed (uint* data = pixels)
+            {
+                IntPtr image = X11.XCreateImage(_xDisplay, visual, (uint)X11.XDefaultDepth(_xDisplay, _screen), X11.ZPixmap, 0, data,
+                    (uint)width, (uint)height, 32, 0);
+                if (image == IntPtr.Zero)
+                    return;
+
+                X11.XPutImage(_xDisplay, window, gc, image, 0, 0, 0, 0, (uint)width, (uint)height);
+                ((X11.XImage*)image)->Data = IntPtr.Zero;
+                DestroyImage(image);
+            }
+
+            X11.XFlush(_xDisplay);
         }
 
         // No clip and no GraphicsExpose. Copies between a store pixmap and its window, and fills a new pixmap.
@@ -2931,6 +2959,7 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
             private int _configuredHeight;
             private bool _cursorClipped;
             private XStore _store;
+            private IntPtr _overlay;
 
             internal readonly ulong Guest;
             internal readonly bool OverrideRedirect;
@@ -3036,6 +3065,31 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
 
                 surface = new ClientSurface(this, child);
                 return true;
+            }
+
+            public void ShowOverlay(int x, int y, ReadOnlySpan<uint> pixels, int width, int height)
+            {
+                if (_window == IntPtr.Zero || width <= 0 || height <= 0 || pixels.Length < width * height)
+                    return;
+
+                if (_overlay == IntPtr.Zero)
+                {
+                    _overlay = _manager.CreateSurfaceWindow(_window, x, y, width, height);
+                    if (_overlay == IntPtr.Zero)
+                        return;
+                }
+
+                _manager.PutOverlay(_overlay, x, y, pixels, width, height);
+            }
+
+            public void HideOverlay()
+            {
+                if (_overlay == IntPtr.Zero)
+                    return;
+
+                X11.XDestroyWindow(_display, _overlay);
+                X11.XFlush(_display);
+                _overlay = IntPtr.Zero;
             }
 
             private sealed class ClientSurface : IPresentationSurface
@@ -3205,6 +3259,7 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                     _manager.ConfinePointer(_window, false);
 
                 ReleaseStore();
+                HideOverlay();
                 _manager.ForgetTopLevel(_window);
                 X11.XDestroyWindow(_display, _window);
                 X11.XFlush(_display);

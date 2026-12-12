@@ -9681,7 +9681,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             try
             {
-                DesktopDisplay = WindowManagerFactory.Create();
+                DesktopDisplay = WindowManagerFactory.Create(Emulator.Frames);
                 HostEventQueue.Reset();
             }
             catch

@@ -2,6 +2,7 @@
 using System.Buffers;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Threading;
@@ -189,10 +190,21 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
             Left.LastShown != Right.LastShown ? Left.LastShown.CompareTo(Right.LastShown) : Left.Window.CompareTo(Right.Window)));
         private readonly Dictionary<ulong, int> _ownedHosts = new();
         private readonly BackingStorePool _stores;
+        private readonly FrameStats _frames;
+        internal static bool ShowFrameBadge { get; set; }
 
-        public GuiThreadManager(Func<IDisplayConnection> displayFactory)
+        // GUI thread only.
+        private bool _overlaySupported;
+        private readonly FrameBadge _badge = new();
+        private ITopLevelWindow _badgeHost;
+        private ITopLevelWindow _heldHost;
+        private ulong _drawnWindow;
+        private long _nextBadgeTicks;
+
+        public GuiThreadManager(Func<IDisplayConnection> displayFactory, FrameStats frames)
         {
             _displayFactory = displayFactory ?? throw new ArgumentNullException(nameof(displayFactory));
+            _frames = frames;
             _stores = new BackingStorePool(ReleaseHiddenStore);
             _guiThread = new Thread(GuiThreadMain)
             {
@@ -559,6 +571,7 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                 serial = ++slot.Submitted;
             }
 
+            _frames?.NotePresent();
             WakeGuiThread();
             return true;
         }
@@ -633,7 +646,10 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
             try
             {
                 foreach (ref readonly (FrameSlot Slot, GdiPrimitive Frame, long Serial) entry in drawing)
+                {
                     DrawPrimitive(in entry.Frame);
+                    _drawnWindow = entry.Frame.Hwnd;
+                }
             }
             finally
             {
@@ -648,6 +664,72 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
             }
 
             return true;
+        }
+
+        private int UpdateFrameBadge()
+        {
+            const int RefreshMilliseconds = 250;
+            const int Margin = 8;
+
+            FrameStats frames = _frames;
+            if (!_overlaySupported || !ShowFrameBadge || frames == null)
+                return WaitWatchdogMilliseconds;
+
+            long now = Stopwatch.GetTimestamp();
+            if (now < _nextBadgeTicks)
+                return (int)Math.Clamp((_nextBadgeTicks - now) * 1000 / Stopwatch.Frequency, 1, RefreshMilliseconds);
+
+            _nextBadgeTicks = now + Stopwatch.Frequency * RefreshMilliseconds / 1000;
+
+            ulong window = _drawnWindow;
+            if (_heldHost != null)
+            {
+                foreach (KeyValuePair<ulong, ITopLevelWindow> mapped in _hostWindows)
+                {
+                    if (mapped.Value == _heldHost)
+                    {
+                        window = mapped.Key;
+                        break;
+                    }
+                }
+            }
+
+            ITopLevelWindow host = null;
+            int x = Margin;
+            int y = Margin;
+            if (window != 0 && _hostWindows.TryGetValue(window, out host))
+            {
+                lock (_presentSync)
+                {
+                    if (_topLevels.TryGetValue(window, out TopLevelEntry entry) && entry.Applied is TopLevelFrame applied)
+                    {
+                        x += applied.GuestInsetLeft;
+                        y += applied.GuestInsetTop;
+                    }
+                }
+            }
+
+            if (host != _badgeHost)
+            {
+                if (_badgeHost != null)
+                    RunHostCall(_badgeHost, static previous => previous.HideOverlay());
+                _badgeHost = host;
+            }
+
+            if (host == null)
+                return RefreshMilliseconds;
+
+            _badge.Render(frames, Math.Max(1, (int)((HostDisplayMetrics.SystemDpi + 48) / 96)));
+            try
+            {
+                host.ShowOverlay(x, y, _badge.Pixels, _badge.Width, _badge.Height);
+            }
+            catch (Exception ex)
+            {
+                Utils.LogError($"[GuiThreadManager] Frame badge failed: {ex.Message}");
+            }
+
+            return RefreshMilliseconds;
         }
 
         private BackingStore EnsureStore(IWindow window, ulong hwnd)
@@ -897,6 +979,7 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                     _topLevelHost = topLevelHost;
                     _layeredSupported = topLevelHost.SupportsLayered;
                     _clientSurfacesSupported = topLevelHost.SupportsClientSurfaces;
+                    _overlaySupported = topLevelHost.SupportsOverlay;
                     topLevelHost.UseTopLevels();
                 }
             }
@@ -918,6 +1001,7 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                     worked |= DrainCommands();
                     worked |= DrawFrames();
                     _stores.Flush();
+                    int wait = UpdateFrameBadge();
 
                     _display.PumpEvents();
 
@@ -926,7 +1010,7 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
 
                     Interlocked.Exchange(ref _parked, 1);
                     if (!HasWork())
-                        _display.WaitForEvents(WaitWatchdogMilliseconds);
+                        _display.WaitForEvents(wait);
 
                     Interlocked.Exchange(ref _parked, 0);
                 }
@@ -1031,6 +1115,7 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                     {
                         if (CollectionsMarshal.GetValueRefOrAddDefault(_surfaceHolds, host, out _)++ == 0)
                             BeginHold(command.Hwnd, host);
+                        _heldHost = host;
 
                         // BeginPresentation can replace the host's native window.
                         if (_clientSurfaces.TryGetValue(host, out IPresentationSurface surface))
@@ -1364,6 +1449,11 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
 
             entry.Host = null;
             _evictable.Remove(entry);
+            if (host == _badgeHost)
+            {
+                _badgeHost = null;
+                RunHostCall(host, static window => window.HideOverlay());
+            }
             if (_hostWindows.TryGetValue(entry.Window, out ITopLevelWindow mapped) && mapped == host)
                 _hostWindows.Remove(entry.Window);
 
@@ -1480,6 +1570,13 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                 return;
 
             _surfaceHolds.Remove(host);
+            if (_heldHost == host)
+            {
+                _heldHost = null;
+                foreach (ITopLevelWindow other in _surfaceHolds.Keys)
+                    _heldHost = other;
+            }
+
             if (_clientSurfaces.Remove(host, out IPresentationSurface surface))
             {
                 RunHostCall(surface, static held => held.Dispose());
@@ -1570,6 +1667,7 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
         private void ExecuteShutdown(TaskCompletionSource<bool> completion, IWindow window)
         {
             _running = false;
+            _badgeHost = null;
 
             try
             {

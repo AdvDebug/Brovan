@@ -44,6 +44,7 @@ import androidx.core.view.WindowInsetsControllerCompat;
 import androidx.lifecycle.Lifecycle;
 
 import com.google.android.material.dialog.MaterialAlertDialogBuilder;
+import com.google.android.material.materialswitch.MaterialSwitch;
 import com.google.android.material.sidesheet.SideSheetDialog;
 import com.google.android.material.slider.Slider;
 
@@ -81,6 +82,7 @@ public class PlayerActivity extends AppCompatActivity
     static final String EXTRA_DEVELOPER = "developer";
     private static final String EXTRA_CONTROLS = "controls";
     private static final String EXTRA_SUSTAINED = "sustained";
+    private static final String EXTRA_SHOW_FPS = "show_fps";
     private static final String EXTRA_LAYOUT = "layout";
     private static final String EXTRA_POINTER = "pointer";
     static final String EXTRA_ARGUMENTS = "arguments";
@@ -126,6 +128,7 @@ public class PlayerActivity extends AppCompatActivity
     private boolean programEnded;
     private boolean keyboardPending;
     private TextView menuTip;
+    private FpsBadgeView fpsBadge;
     private TextView engineNotice;
     private final Runnable engineNoticeTimeout = this::hideEngineNotice;
     private View closing;
@@ -184,6 +187,7 @@ public class PlayerActivity extends AppCompatActivity
                 .putExtra(EXTRA_DEVELOPER, own.developerMode())
                 .putExtra(EXTRA_CONTROLS, own.controlScheme())
                 .putExtra(EXTRA_SUSTAINED, own.sustainedPerformance())
+                .putExtra(EXTRA_SHOW_FPS, own.showFps())
                 .putExtra(EXTRA_LAYOUT, own.controlLayout())
                 .putExtra(EXTRA_POINTER, own.pointerMode())
                 .putExtra(EXTRA_POINTER_SPEED, own.pointerSpeed())
@@ -291,6 +295,7 @@ public class PlayerActivity extends AppCompatActivity
                 run.settings().getIntExtra(EXTRA_POINTER, 0)]);
         PointerState.setSpeed(ProgramSettings.snapSpeed(run.settings().getFloatExtra(EXTRA_POINTER_SPEED, 1f)));
         menuTip = findViewById(R.id.menu_tip);
+        fpsBadge = findViewById(R.id.fps_badge);
         engineNotice = findViewById(R.id.engine_notice);
         closing = findViewById(R.id.closing);
         status = findViewById(R.id.status);
@@ -516,6 +521,22 @@ public class PlayerActivity extends AppCompatActivity
         });
 
         bindDisplayScale(view);
+
+        MaterialSwitch showFps = view.findViewById(R.id.show_fps);
+        showFps.setChecked(run.settings().getBooleanExtra(EXTRA_SHOW_FPS, false));
+        showFps.setOnCheckedChangeListener((button, checked) -> {
+            run.put(EXTRA_SHOW_FPS, checked);
+            if (checked) {
+                fpsBadge.start();
+            } else {
+                fpsBadge.stop();
+            }
+            try {
+                program.setShowFps(checked);
+            } catch (IOException failure) {
+                showSaveFailure(failure);
+            }
+        });
 
         view.findViewById(R.id.keyboard).setOnClickListener(button -> {
             dismissMenu();
@@ -911,8 +932,17 @@ public class PlayerActivity extends AppCompatActivity
     }
 
     @Override
+    protected void onResume() {
+        super.onResume();
+        if (run.settings().getBooleanExtra(EXTRA_SHOW_FPS, false)) {
+            fpsBadge.start();
+        }
+    }
+
+    @Override
     protected void onPause() {
         super.onPause();
+        fpsBadge.stop();
         controls.releaseAll();
         if (gamepads != null) {
             gamepads.releaseAll();

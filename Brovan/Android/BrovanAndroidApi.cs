@@ -287,6 +287,28 @@ namespace Brovan.Android
         [UnmanagedCallersOnly(EntryPoint = "brovan_is_running")]
         public static int IsRunning() => Volatile.Read(ref _running);
 
+        [UnmanagedCallersOnly(EntryPoint = "brovan_frame_read")]
+        public static int FrameRead(float* summary, uint* gaps, int capacity)
+        {
+            if (summary == null || gaps == null || capacity < 0)
+                return StatusInvalidArgument;
+
+            BinaryEmulator emulator = Variables.Emulator;
+            if (emulator == null)
+            {
+                summary[0] = 0;
+                summary[1] = 0;
+                summary[2] = uint.MaxValue;
+                return 0;
+            }
+
+            int written = emulator.Frames.Snapshot(new Span<uint>(gaps, capacity), out FrameSummary frames);
+            summary[0] = frames.FramesPerSecond;
+            summary[1] = frames.FrameTimeMs;
+            summary[2] = frames.SlowGapUs;
+            return written;
+        }
+
         [UnmanagedCallersOnly(EntryPoint = "brovan_send_command")]
         public static void SendCommand(byte* command)
         {

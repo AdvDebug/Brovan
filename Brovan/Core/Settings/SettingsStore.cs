@@ -3,6 +3,7 @@ using System.Text;
 using System.Text.Json;
 using Brovan.Android;
 using Brovan.Core.Emulation;
+using Brovan.Core.Emulation.OS.SharedHelpers;
 using Brovan.Core.Emulation.OS.Windows;
 using Brovan.Core.Helpers;
 
@@ -119,6 +120,7 @@ namespace Brovan.Core.Settings
             UnicornCodeCache.PrintStats = Settings.JitCacheStats;
             VulkanStandIns.Relax = Settings.RelaxVulkan;
             Direct3DRuntimeChoice.Requested = Settings.Direct3D;
+            GuiThreadManager.ShowFrameBadge = Settings.ShowFps && !AndroidHost.IsActive;
 
             // Win32 and X11 report one extent the swapchain has to match, so only Android can present smaller.
             BrovVulkWsi.RenderScale = AndroidHost.IsActive ? Settings.RenderScale : 1f;

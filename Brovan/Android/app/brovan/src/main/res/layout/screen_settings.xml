@@ -122,6 +122,15 @@
                         style="@style/SettingsSwitch" android:contentDescription="@string/settings_sustained" />
                 </LinearLayout>
                 <LinearLayout style="@style/SettingsSwitchRow">
+                    <ImageView style="@style/SettingsRowIcon" android:src="@drawable/ic_row_fps" />
+                    <LinearLayout style="@style/SettingsSwitchText">
+                        <TextView style="@style/SettingsRowTitle" android:text="@string/settings_show_fps" />
+                        <TextView style="@style/SettingsRowSummary" android:text="@string/settings_show_fps_summary" />
+                    </LinearLayout>
+                    <com.google.android.material.materialswitch.MaterialSwitch android:id="@+id/show_fps"
+                        style="@style/SettingsSwitch" android:contentDescription="@string/settings_show_fps" />
+                </LinearLayout>
+                <LinearLayout style="@style/SettingsSwitchRow">
                     <ImageView style="@style/SettingsRowIcon" android:src="@drawable/ic_row_code" />
                     <LinearLayout style="@style/SettingsSwitchText">
                         <TextView style="@style/SettingsRowTitle" android:text="@string/settings_developer" />

@@ -236,6 +236,8 @@ namespace Brovan.Core.Emulation
 
         OS.SharedHelpers.DpiAwareness GuestDpiAwareness { get; }
 
+        FrameStats Frames { get; }
+
         // The hold keeps the host window for a guest surface until ReleaseHostWindowHold.
         IntPtr EnsureHostWindowHandle(ulong GuestHwnd, out object Hold);
 

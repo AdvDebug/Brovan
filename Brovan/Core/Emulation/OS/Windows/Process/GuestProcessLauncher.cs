@@ -1116,6 +1116,9 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (!Instance.Settings.Contain)
                 Arguments.Add("--no-contain");
 
+            if (SharedHelpers.GuiThreadManager.ShowFrameBadge)
+                Arguments.Add("--show-fps");
+
             if (Direct3DRuntimeChoice.Requested != Direct3DRuntime.Auto)
                 Arguments.Add($"--set=graphics.d3d={Direct3DRuntimeChoice.Requested.ToString().ToLowerInvariant()}");
 
