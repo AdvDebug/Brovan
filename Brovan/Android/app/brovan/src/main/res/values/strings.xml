@@ -151,6 +151,13 @@
     <string name="controls_add_mouse">Mouse click button</string>
     <string name="controls_add_switcher">Slot switcher</string>
     <string name="controls_add_wheel">Scroll wheel</string>
+    <string name="controls_add_pad_button">Controller button</string>
+    <string name="controls_add_pad_stick">Controller stick or D-pad</string>
+    <string name="controls_pad">Controller: %1$s</string>
+    <string name="controls_pad_none">Keyboard keys</string>
+    <string name="controls_pick_pad">Stands for</string>
+    <string name="settings_rumble">Vibrate with game rumble</string>
+    <string name="settings_rumble_summary">The phone vibrates when a game rumbles the on-screen gamepad</string>
     <string name="controls_pick_key">Assign a key</string>
     <string name="controls_key">Key: %1$s</string>
     <string name="controls_up">Up: %1$s</string>
@@ -397,6 +404,7 @@
         <item>D-pad (arrows)</item>
         <item>Mouse touchpad</item>
         <item>Custom layout</item>
+        <item>Gamepad (Xbox)</item>
     </string-array>
     <string-array name="pointer_modes">
         <item>Drag with the button held</item>

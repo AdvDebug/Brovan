@@ -44,6 +44,7 @@ final class Settings {
     private static final String KEY_RENDER_SCALE = "render_scale";
     private static final String KEY_DISPLAY_SCALE = "display_scale";
     private static final String KEY_SUSTAINED = "sustained";
+    private static final String KEY_RUMBLE = "rumble";
     private static final String KEY_SETUP_DISMISSED = "setup_dismissed";
     private static final String KEY_CONTROL_LAYOUT = "control_layout";
     private static final String KEY_POINTER = "pointer";
@@ -208,6 +209,14 @@ final class Settings {
 
     void setSustainedPerformance(boolean value) {
         preferences.edit().putBoolean(KEY_SUSTAINED, value).apply();
+    }
+
+    boolean rumble() {
+        return preferences.getBoolean(KEY_RUMBLE, true);
+    }
+
+    void setRumble(boolean value) {
+        preferences.edit().putBoolean(KEY_RUMBLE, value).apply();
     }
 
     /** The custom control arrangement, as written by the editor. Empty until the user saves one. */

@@ -62,12 +62,32 @@ public final class ControlLayout {
                 layout.add(ControlItem.mouse(BrovanNative.BUTTON_RIGHT, "R", 66).at(true, 348, true, 165));
                 break;
 
+            case GAMEPAD:
+                addGamepad(layout);
+                break;
+
             case NONE:
             default:
                 break;
         }
 
         return layout;
+    }
+
+    private static void addGamepad(ControlLayout layout) {
+        layout.add(ControlItem.padButton(PadInput.LEFT_TRIGGER, 58).at(false, 60, false, 40));
+        layout.add(ControlItem.padButton(PadInput.LEFT_BUMPER, 58).at(false, 60, false, 105));
+        layout.add(ControlItem.padButton(PadInput.RIGHT_TRIGGER, 58).at(true, 60, false, 40));
+        layout.add(ControlItem.padButton(PadInput.RIGHT_BUMPER, 58).at(true, 60, false, 105));
+        layout.add(ControlItem.padButton(PadInput.VIEW, 48).at(false, 300, false, 40));
+        layout.add(ControlItem.padButton(PadInput.MENU, 48).at(true, 300, false, 40));
+        layout.add(ControlItem.padStick(PadInput.LEFT_STICK, 170).at(false, 150, true, 162));
+        layout.add(ControlItem.padStick(PadInput.DPAD, 130).at(false, 300, true, 82));
+        layout.add(ControlItem.padStick(PadInput.RIGHT_STICK, 130).at(true, 285, true, 82));
+        layout.add(ControlItem.padButton(PadInput.Y, 58).at(true, 115, true, 237));
+        layout.add(ControlItem.padButton(PadInput.X, 58).at(true, 170, true, 182));
+        layout.add(ControlItem.padButton(PadInput.B, 58).at(true, 60, true, 182));
+        layout.add(ControlItem.padButton(PadInput.A, 58).at(true, 115, true, 127));
     }
 
     private static void addActions(ControlLayout layout) {

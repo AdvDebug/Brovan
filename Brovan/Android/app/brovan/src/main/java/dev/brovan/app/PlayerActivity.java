@@ -10,10 +10,14 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.PowerManager;
+import android.os.Vibrator;
+import android.os.VibratorManager;
+import android.os.Build;
 import android.util.DisplayMetrics;
 import android.view.Gravity;
 import android.view.KeyEvent;
 import android.view.LayoutInflater;
+import android.view.MotionEvent;
 import android.text.Spannable;
 import android.text.SpannableString;
 import android.text.SpannableStringBuilder;
@@ -60,6 +64,8 @@ import dev.brovan.TerminalKeysView;
 import dev.brovan.TerminalView;
 import dev.brovan.input.ControlLayout;
 import dev.brovan.input.ControlOverlay;
+import dev.brovan.input.GamepadInput;
+import dev.brovan.input.PadEmitter;
 import dev.brovan.input.PointerState;
 
 /**
@@ -129,6 +135,8 @@ public class PlayerActivity extends AppCompatActivity
     private SideSheetDialog menu;
     private ControlOverlay controls;
     private ControlEditor controlEditor;
+    private GamepadInput gamepads;
+    private boolean rumbleOnPhone;
     private TaskbarView taskbar;
     private GuestRun run;
     private GuestSpawner.Wake wake;
@@ -274,6 +282,10 @@ public class PlayerActivity extends AppCompatActivity
         controls.setCustomLayout(ControlLayout.fromJson(run.settings().getStringExtra(EXTRA_LAYOUT)));
         int scheme = run.settings().getIntExtra(EXTRA_CONTROLS, 0);
         controls.apply(ControlOverlay.Scheme.values()[scheme]);
+        rumbleOnPhone = new Settings(this).rumble();
+        BrovanNative.setRumbleListener(this::rumble);
+        gamepads = new GamepadInput(this, controls::setPhysicalPads);
+        gamepads.start();
 
         surface.setPointerMode(BrovanSurfaceView.PointerMode.values()[
                 run.settings().getIntExtra(EXTRA_POINTER, 0)]);
@@ -902,6 +914,9 @@ public class PlayerActivity extends AppCompatActivity
     protected void onPause() {
         super.onPause();
         controls.releaseAll();
+        if (gamepads != null) {
+            gamepads.releaseAll();
+        }
     }
 
     @Override
@@ -1210,9 +1225,43 @@ public class PlayerActivity extends AppCompatActivity
     }
 
     @Override
+    public boolean dispatchKeyEvent(KeyEvent event) {
+        return (gamepads != null && gamepads.onKey(event)) || super.dispatchKeyEvent(event);
+    }
+
+    @Override
+    public boolean dispatchGenericMotionEvent(MotionEvent event) {
+        return (gamepads != null && gamepads.onMotion(event)) || super.dispatchGenericMotionEvent(event);
+    }
+
+    private void rumble(int gamepad, int lowMotor, int highMotor) {
+        if (gamepad != PadEmitter.TOUCH_PAD) {
+            if (gamepads != null) {
+                gamepads.rumble(gamepad, lowMotor, highMotor);
+            }
+            return;
+        }
+
+        if (!rumbleOnPhone) {
+            return;
+        }
+
+        Vibrator phone = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
+                ? getSystemService(VibratorManager.class).getDefaultVibrator()
+                : getSystemService(Vibrator.class);
+        GamepadInput.vibrate(phone, Math.max(lowMotor, highMotor));
+    }
+
+    @Override
     protected void onDestroy() {
         super.onDestroy();
         ui.removeCallbacksAndMessages(null);
+        BrovanNative.setRumbleListener(null);
+        rumble(PadEmitter.TOUCH_PAD, 0, 0);
+        if (gamepads != null) {
+            gamepads.stop();
+            gamepads = null;
+        }
 
         if (messageDialog != null) {
             messageDialog.dismiss();

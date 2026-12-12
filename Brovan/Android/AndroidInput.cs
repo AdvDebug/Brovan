@@ -103,6 +103,7 @@ namespace Brovan.Android
         {
             _focused = focused;
             HostEventQueue.Enqueue(focused ? WM_SETFOCUS : WM_KILLFOCUS, 0, 0);
+            AndroidGamepads.Focus(focused);
         }
 
         public static void ReplayFocus()

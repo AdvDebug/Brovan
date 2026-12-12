@@ -52,6 +52,11 @@ extern void brovan_inject_mouse_travel(int deltaX, int deltaY);
 extern void brovan_inject_scroll(int delta, int x, int y, int buttons);
 extern void brovan_inject_key(int down, int virtualKey, int scanCode);
 extern void brovan_inject_focus(int focused);
+extern void brovan_gamepad_connect(int id);
+extern void brovan_gamepad_disconnect(int id);
+extern void brovan_gamepad_state(int id, int buttons, int leftTrigger, int rightTrigger, int leftX, int leftY,
+                                 int rightX, int rightY);
+extern void brovan_set_rumble_sink(void *sink);
 extern int brovan_get_window_title(char *buffer, int capacity);
 extern int brovan_list_windows(char *buffer, int capacity);
 extern void brovan_select_window(unsigned long long hwnd);
@@ -74,6 +79,7 @@ static jmethodID g_onTextBitmap;
 static jmethodID g_onSpawn;
 static jmethodID g_onPlayer;
 static jmethodID g_onMessageBox;
+static jmethodID g_onRumble;
 static jclass g_layers;
 static jmethodID g_layerCreate;
 static jmethodID g_layerApply;
@@ -225,6 +231,27 @@ static int on_spawn(const char *image, const char *arguments, const char *workin
 
     detach(attachment);
     return accepted == JNI_TRUE ? 1 : 0;
+}
+
+/* Runs on a guest thread. */
+static void on_rumble(int id, int lowMotor, int highMotor) {
+    if (g_callbacks == NULL || g_onRumble == NULL) {
+        return;
+    }
+
+    Attachment attachment = attach();
+    JNIEnv *env = attachment.env;
+    if (env == NULL) {
+        return;
+    }
+
+    (*env)->CallStaticVoidMethod(env, g_callbacks, g_onRumble, (jint)id, (jint)lowMotor, (jint)highMotor);
+    if ((*env)->ExceptionCheck(env)) {
+        (*env)->ExceptionDescribe(env);
+        (*env)->ExceptionClear(env);
+    }
+
+    detach(attachment);
 }
 
 /* Attached threads carry pending exceptions into later JNI calls. */
@@ -637,6 +664,7 @@ JNIEXPORT jint JNICALL METHOD(Init)(JNIEnv *env, jclass clazz, jstring baseDirec
         g_onPlayer = (*env)->GetStaticMethodID(env, clazz, "onNativePlayer", "(I)V");
         g_onMessageBox = (*env)->GetStaticMethodID(env, clazz, "onNativeMessageBox",
                                                    "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;[IIII)I");
+        g_onRumble = (*env)->GetStaticMethodID(env, clazz, "onNativeRumble", "(III)V");
         (*env)->ExceptionClear(env);
     }
 
@@ -658,6 +686,7 @@ JNIEXPORT jint JNICALL METHOD(Init)(JNIEnv *env, jclass clazz, jstring baseDirec
         brovan_set_spawn_sink((void *)&on_spawn);
         brovan_set_player_sink((void *)&on_player);
         brovan_set_message_sink((void *)&on_message_box);
+        brovan_set_rumble_sink((void *)&on_rumble);
         register_layers(env);
         trap_sigill();
     } else {
@@ -957,6 +986,25 @@ JNIEXPORT void JNICALL METHOD(InjectFocus)(JNIEnv *env, jclass clazz, jint focus
     (void)env;
     (void)clazz;
     brovan_inject_focus(focused);
+}
+
+JNIEXPORT void JNICALL METHOD(GamepadConnect)(JNIEnv *env, jclass clazz, jint id) {
+    (void)env;
+    (void)clazz;
+    brovan_gamepad_connect(id);
+}
+
+JNIEXPORT void JNICALL METHOD(GamepadDisconnect)(JNIEnv *env, jclass clazz, jint id) {
+    (void)env;
+    (void)clazz;
+    brovan_gamepad_disconnect(id);
+}
+
+JNIEXPORT void JNICALL METHOD(GamepadState)(JNIEnv *env, jclass clazz, jint id, jint buttons, jint leftTrigger,
+                                            jint rightTrigger, jint leftX, jint leftY, jint rightX, jint rightY) {
+    (void)env;
+    (void)clazz;
+    brovan_gamepad_state(id, buttons, leftTrigger, rightTrigger, leftX, leftY, rightX, rightY);
 }
 
 JNIEXPORT void JNICALL METHOD(TerminalKey)(JNIEnv *env, jclass clazz, jint down, jint virtualKey, jint character,

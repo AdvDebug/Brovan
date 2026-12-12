@@ -357,6 +357,34 @@ namespace Brovan.Android
             Guard(() => AndroidInput.Focus(focused != 0), nameof(InjectFocus));
         }
 
+        [UnmanagedCallersOnly(EntryPoint = "brovan_gamepad_connect")]
+        public static void GamepadConnect(int id) => Guard(() => AndroidGamepads.Connect(id), nameof(GamepadConnect));
+
+        [UnmanagedCallersOnly(EntryPoint = "brovan_gamepad_disconnect")]
+        public static void GamepadDisconnect(int id) => Guard(() => AndroidGamepads.Disconnect(id), nameof(GamepadDisconnect));
+
+        [UnmanagedCallersOnly(EntryPoint = "brovan_gamepad_state")]
+        public static void GamepadPublish(int id, int buttons, int leftTrigger, int rightTrigger, int leftX, int leftY, int rightX, int rightY)
+        {
+            GamepadState State = new GamepadState((ushort)buttons, ClampByte(leftTrigger), ClampByte(rightTrigger),
+                ClampAxis(leftX), ClampAxis(leftY), ClampAxis(rightX), ClampAxis(rightY));
+            try
+            {
+                AndroidGamepads.Publish(id, State);
+            }
+            catch (Exception exception)
+            {
+                AndroidLog.Write(AndroidNative.LogError, $"[brovan_{nameof(GamepadPublish)}] {exception}");
+            }
+        }
+
+        private static byte ClampByte(int value) => (byte)Math.Clamp(value, byte.MinValue, byte.MaxValue);
+
+        private static short ClampAxis(int value) => (short)Math.Clamp(value, short.MinValue, short.MaxValue);
+
+        [UnmanagedCallersOnly(EntryPoint = "brovan_set_rumble_sink")]
+        public static void SetRumbleSink(IntPtr sink) => AndroidGamepads.SetRumbleSink(sink);
+
         [UnmanagedCallersOnly(EntryPoint = "brovan_set_player_sink")]
         public static void SetPlayerSink(IntPtr sink) => AndroidHost.SetPlayerSink(sink);
 

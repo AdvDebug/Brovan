@@ -5,6 +5,8 @@ import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.Paint;
 import android.graphics.Typeface;
+import android.os.Handler;
+import android.os.Looper;
 import android.view.Surface;
 
 import java.util.ArrayList;
@@ -124,6 +126,11 @@ public final class BrovanNative {
     private static final int PLAYER_ENGINE_FALLBACK = 5;
 
     /** Progress of {@link #installWindows}. Reported from a worker thread, not the main thread. */
+    /** Called on the main thread. */
+    public interface RumbleListener {
+        void onRumble(int gamepad, int lowMotor, int highMotor);
+    }
+
     public interface InstallListener {
         void onInstallProgress(long filesDone, long filesTotal, long bytesDone, long bytesTotal);
     }
@@ -158,6 +165,8 @@ public final class BrovanNative {
     private static volatile SpawnHandler spawnHandler;
     private static volatile PlayerListener playerListener;
     private static volatile MessageListener messageListener;
+    private static volatile RumbleListener rumbleListener;
+    private static final Handler MAIN = new Handler(Looper.getMainLooper());
     private static volatile MessageRequest openMessage;
     private static volatile boolean consoleAttached;
     private static volatile boolean windowShown;
@@ -187,6 +196,10 @@ public final class BrovanNative {
 
     public static void setInstallListener(InstallListener value) {
         installListener = value;
+    }
+
+    public static void setRumbleListener(RumbleListener value) {
+        rumbleListener = value;
     }
 
     public static void setSpawnHandler(SpawnHandler value) {
@@ -365,6 +378,19 @@ public final class BrovanNative {
         nativeInjectFocus(focused ? 1 : 0);
     }
 
+    public static void gamepadConnect(int gamepad) {
+        nativeGamepadConnect(gamepad);
+    }
+
+    public static void gamepadDisconnect(int gamepad) {
+        nativeGamepadDisconnect(gamepad);
+    }
+
+    public static void gamepadState(int gamepad, int buttons, int leftTrigger, int rightTrigger, int leftX, int leftY,
+                                    int rightX, int rightY) {
+        nativeGamepadState(gamepad, buttons, leftTrigger, rightTrigger, leftX, leftY, rightX, rightY);
+    }
+
     // A zero VK asks the emulator to map the character.
     public static void terminalKey(boolean down, int virtualKey, int character, int controlKeyState) {
         nativeTerminalKey(down ? 1 : 0, virtualKey, character, controlKeyState);
@@ -487,6 +513,17 @@ public final class BrovanNative {
         } finally {
             openMessage = null;
         }
+    }
+
+    /** Called on a guest thread, which must not wait for a vibrator. */
+    @SuppressWarnings("unused")
+    private static void onNativeRumble(int gamepad, int lowMotor, int highMotor) {
+        MAIN.post(() -> {
+            RumbleListener current = rumbleListener;
+            if (current != null) {
+                current.onRumble(gamepad, lowMotor, highMotor);
+            }
+        });
     }
 
     @SuppressWarnings("unused")
@@ -622,6 +659,13 @@ public final class BrovanNative {
     }
 
     private static native int nativeInit(String baseDirectory);
+
+    private static native void nativeGamepadConnect(int gamepad);
+
+    private static native void nativeGamepadDisconnect(int gamepad);
+
+    private static native void nativeGamepadState(int gamepad, int buttons, int leftTrigger, int rightTrigger, int leftX,
+                                                  int leftY, int rightX, int rightY);
 
     private static native int nativeInstallWindows(int mediaDescriptor, int acceptLicense, int imageIndex);
 

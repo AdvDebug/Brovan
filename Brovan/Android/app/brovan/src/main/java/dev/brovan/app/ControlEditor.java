@@ -12,6 +12,8 @@ import androidx.appcompat.app.AppCompatActivity;
 import com.google.android.material.button.MaterialButton;
 import com.google.android.material.slider.Slider;
 
+import java.util.ArrayList;
+import java.util.List;
 import java.util.function.ObjIntConsumer;
 import java.util.function.ToIntFunction;
 
@@ -19,6 +21,7 @@ import dev.brovan.BrovanNative;
 import dev.brovan.input.ControlItem;
 import dev.brovan.input.ControlLayout;
 import dev.brovan.input.ControlOverlay;
+import dev.brovan.input.PadInput;
 import dev.brovan.input.VirtualKey;
 
 final class ControlEditor implements ControlOverlay.EditListener {
@@ -209,6 +212,11 @@ final class ControlEditor implements ControlOverlay.EditListener {
 
         switch (selected.kind) {
             case BUTTON:
+                addPadButton(selected);
+                if (selected.pad != null) {
+                    break;
+                }
+
                 addKeyButton(R.string.controls_key, selected.key, key -> {
                     selected.key = key;
                     refresh();
@@ -217,6 +225,11 @@ final class ControlEditor implements ControlOverlay.EditListener {
 
             case JOYSTICK:
             case DPAD:
+                addPadButton(selected);
+                if (selected.pad != null) {
+                    break;
+                }
+
                 addKeyButton(R.string.controls_up, selected.up, key -> {
                     selected.up = key;
                     refresh();
@@ -315,6 +328,34 @@ final class ControlEditor implements ControlOverlay.EditListener {
         addChoice(activity.getString(labelId, current.label()), view -> pickKey(choice));
     }
 
+    private void addPadButton(ControlItem selected) {
+        String current = selected.pad != null ? selected.pad.label() : activity.getString(R.string.controls_pad_none);
+        addChoice(activity.getString(R.string.controls_pad, current), view -> pickPad(selected));
+    }
+
+    private void pickPad(ControlItem selected) {
+        List<PadInput> choices = new ArrayList<>();
+        for (PadInput input : PadInput.values()) {
+            if (ControlItem.fitsKind(selected.kind, input) != null) {
+                choices.add(input);
+            }
+        }
+
+        CharSequence[] labels = new CharSequence[choices.size() + 1];
+        labels[0] = activity.getString(R.string.controls_pad_none);
+        for (int i = 0; i < choices.size(); i++) {
+            labels[i + 1] = choices.get(i).label();
+        }
+
+        Theming.dialog(activity)
+                .setTitle(R.string.controls_pick_pad)
+                .setItems(labels, (dialog, index) -> {
+                    selected.pad = index == 0 ? null : choices.get(index - 1);
+                    refresh();
+                })
+                .show();
+    }
+
     private void addMouseButton(ControlItem selected) {
         boolean right = selected.mouseButton == BrovanNative.BUTTON_RIGHT;
 
@@ -378,7 +419,9 @@ final class ControlEditor implements ControlOverlay.EditListener {
                 activity.getString(R.string.controls_add_touchpad),
                 activity.getString(R.string.controls_add_mouse),
                 activity.getString(R.string.controls_add_switcher),
-                activity.getString(R.string.controls_add_wheel)};
+                activity.getString(R.string.controls_add_wheel),
+                activity.getString(R.string.controls_add_pad_button),
+                activity.getString(R.string.controls_add_pad_stick)};
 
         Theming.dialog(activity)
                 .setTitle(R.string.controls_add)
@@ -416,6 +459,14 @@ final class ControlEditor implements ControlOverlay.EditListener {
                 item = ControlItem.switcher(0, false, 150);
                 break;
 
+            case 7:
+                item = ControlItem.padButton(PadInput.A, 58);
+                break;
+
+            case 8:
+                item = ControlItem.padStick(PadInput.LEFT_STICK, 150);
+                break;
+
             default:
                 item = ControlItem.button(VirtualKey.SPACE, 70);
                 break;
@@ -441,7 +492,7 @@ final class ControlEditor implements ControlOverlay.EditListener {
 
     private void showPresets() {
         ControlOverlay.Scheme[] schemes = {ControlOverlay.Scheme.WASD, ControlOverlay.Scheme.ARROWS,
-                ControlOverlay.Scheme.DPAD, ControlOverlay.Scheme.TOUCHPAD};
+                ControlOverlay.Scheme.DPAD, ControlOverlay.Scheme.TOUCHPAD, ControlOverlay.Scheme.GAMEPAD};
         String[] names = activity.getResources().getStringArray(R.array.control_schemes);
         CharSequence[] labels = new CharSequence[schemes.length];
         for (int i = 0; i < schemes.length; i++) {

@@ -27,7 +27,8 @@ public class ControlOverlay extends FrameLayout {
         ARROWS,
         DPAD,
         TOUCHPAD,
-        CUSTOM
+        CUSTOM,
+        GAMEPAD
     }
 
     public interface EditListener {
@@ -41,6 +42,7 @@ public class ControlOverlay extends FrameLayout {
             VirtualKey.DIGIT_6, VirtualKey.DIGIT_7, VirtualKey.DIGIT_8, VirtualKey.DIGIT_9, VirtualKey.DIGIT_0};
 
     private final KeyEmitter keys = new KeyEmitter();
+    private final PadEmitter pads = new PadEmitter();
     private final Paint selectionPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint gridPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
 
@@ -51,6 +53,7 @@ public class ControlOverlay extends FrameLayout {
     private ControlLayout custom;
 
     private boolean editing;
+    private boolean physicalPads;
     private EditListener editListener;
     private ControlItem selected;
     private float grabX;
@@ -107,6 +110,7 @@ public class ControlOverlay extends FrameLayout {
 
     public void render(ControlLayout value) {
         keys.releaseAll();
+        pads.releaseAll();
         removeControls();
         layout = value;
         selected = null;
@@ -115,10 +119,49 @@ public class ControlOverlay extends FrameLayout {
             ControlView view = create(item, new ControlPainter(getContext(), accent, onAccent));
             view.setStyle(item);
             view.setTag(item);
+            view.setVisibility(item.pad != null && physicalPads && !editing ? GONE : VISIBLE);
             addView(view, new LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT));
         }
 
         requestLayout();
+        updateTouchPad();
+    }
+
+    public void setPhysicalPads(boolean present) {
+        physicalPads = present;
+        pads.releaseAll();
+        for (int i = 0; i < getChildCount(); i++) {
+            View child = getChildAt(i);
+            if (child.getTag() instanceof ControlItem && ((ControlItem) child.getTag()).pad != null) {
+                child.setVisibility(present && !editing ? GONE : VISIBLE);
+            }
+        }
+
+        updateTouchPad();
+    }
+
+    private void updateTouchPad() {
+        boolean wanted = !editing && !physicalPads && isAttachedToWindow();
+        if (wanted) {
+            wanted = false;
+            for (ControlItem item : layout.items()) {
+                wanted |= item.pad != null;
+            }
+        }
+
+        pads.setConnected(wanted);
+    }
+
+    @Override
+    protected void onAttachedToWindow() {
+        super.onAttachedToWindow();
+        updateTouchPad();
+    }
+
+    @Override
+    protected void onDetachedFromWindow() {
+        pads.setConnected(false);
+        super.onDetachedFromWindow();
     }
 
     public void restyle() {
@@ -141,12 +184,14 @@ public class ControlOverlay extends FrameLayout {
 
     public void releaseAll() {
         keys.releaseAll();
+        pads.releaseAll();
     }
 
     public void setEditing(boolean value, EditListener listener) {
         editing = value;
         editListener = listener;
         keys.releaseAll();
+        setPhysicalPads(physicalPads);
         invalidate();
     }
 
@@ -183,6 +228,11 @@ public class ControlOverlay extends FrameLayout {
 
             default: {
                 ActionButtonView view = new ActionButtonView(getContext(), painter, item.caption());
+                if (item.pad != null) {
+                    view.setListener(down -> pads.press(item, item.pad, down));
+                    return view;
+                }
+
                 view.setListener(down -> {
                     if (down) {
                         keys.press(item, item.key);
@@ -199,10 +249,20 @@ public class ControlOverlay extends FrameLayout {
         JoystickView view = new JoystickView(getContext(), painter);
         view.setKeys(item.up, item.down, item.left, item.right);
         view.setCross(item.kind == ControlItem.Kind.DPAD);
+        view.setLegends(item.pad == null);
         view.setListener(new JoystickView.Listener() {
             @Override
             public void onDirections(Set<VirtualKey> directions) {
-                keys.apply(item, directions);
+                if (item.pad == null) {
+                    keys.apply(item, directions);
+                }
+            }
+
+            @Override
+            public void onMoved(float x, float y) {
+                if (item.pad != null) {
+                    pads.stick(item, item.pad, x, y);
+                }
             }
         });
         return view;

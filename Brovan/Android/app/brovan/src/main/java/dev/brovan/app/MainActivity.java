@@ -1376,6 +1376,7 @@ public class MainActivity extends AppCompatActivity {
                 startActivity(new Intent(this, ControlsActivity.class)));
         bindSwitch(view, R.id.jit_cache, settings.jitCache(), settings::setJitCache);
         bindSwitch(view, R.id.relax_vulkan, settings.relaxVulkan(), settings::setRelaxVulkan);
+        bindSwitch(view, R.id.rumble, settings.rumble(), settings::setRumble);
         bindSwitch(view, R.id.sustained, settings.sustainedPerformance(), settings::setSustainedPerformance);
         bindSwitch(view, R.id.developer, settings.developerMode(), settings::setDeveloperMode);
         view.findViewById(R.id.nav_theme).setOnClickListener(row -> openSubPage(R.id.nav_theme, true));

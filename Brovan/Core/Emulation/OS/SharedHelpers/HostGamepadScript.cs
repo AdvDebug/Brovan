@@ -7,9 +7,6 @@ using Brovan.Core.Helpers;
 
 namespace Brovan.Core.Emulation.OS.SharedHelpers
 {
-    // A pad that plays a file, for tests on hosts without one. BROVAN_GAMEPAD_SCRIPT names the file.
-    // Each line is "<ms> connect", "<ms> disconnect" or "<ms> <buttons> <lt> <rt> <lx> <ly> <rx> <ry>", with times
-    // from the start of the run in increasing order. '#' starts a comment.
     internal sealed class HostGamepadScript : IHostGamepadSource
     {
         private const string Variable = "BROVAN_GAMEPAD_SCRIPT";
@@ -30,6 +27,8 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
         private readonly ManualResetEventSlim Stopping = new ManualResetEventSlim(false);
         private Thread Player;
         private int Slot = -1;
+        private int Played;
+        private long Start;
 
         private HostGamepadScript(HostGamepads Pads, Step[] Steps)
         {
@@ -53,6 +52,10 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
             if (!Pads.TryAddSource(Script))
                 return;
 
+            Script.Start = Environment.TickCount64;
+            while (Script.Played < Steps.Length && Steps[Script.Played].Milliseconds == 0)
+                Script.Apply(Steps[Script.Played++]);
+
             Script.Player = new Thread(Script.Play) { IsBackground = true, Name = "Brovan gamepad script" };
             Script.Player.Start();
         }
@@ -64,33 +67,42 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                 Player.Join();
         }
 
+        public void MotorsChanged(int Slot, ushort LowMotor, ushort HighMotor)
+        {
+        }
+
         private void Play()
         {
-            long Start = Environment.TickCount64;
-            foreach (Step Next in Steps)
+            for (; Played < Steps.Length; Played++)
             {
+                Step Next = Steps[Played];
                 long Wait = Start + Next.Milliseconds - Environment.TickCount64;
                 if (Wait > 0 && Stopping.Wait(TimeSpan.FromMilliseconds(Wait)))
                     return;
                 if (Stopping.IsSet)
                     return;
 
-                switch (Next.Action)
-                {
-                    case Action.Connect:
-                        if (Slot < 0 && !Pads.TryClaim(this, out Slot))
-                            Slot = -1;
-                        break;
-                    case Action.Disconnect:
-                        if (Slot >= 0)
-                            Pads.Release(this, Slot);
+                Apply(Next);
+            }
+        }
+
+        private void Apply(Step Next)
+        {
+            switch (Next.Action)
+            {
+                case Action.Connect:
+                    if (Slot < 0 && !Pads.TryClaim(this, out Slot))
                         Slot = -1;
-                        break;
-                    default:
-                        if (Slot >= 0)
-                            Pads.Publish(this, Slot, Next.State);
-                        break;
-                }
+                    break;
+                case Action.Disconnect:
+                    if (Slot >= 0)
+                        Pads.Release(this, Slot);
+                    Slot = -1;
+                    break;
+                default:
+                    if (Slot >= 0)
+                        Pads.Publish(this, Slot, Next.State);
+                    break;
             }
         }
 

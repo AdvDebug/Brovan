@@ -322,13 +322,6 @@ namespace Brovan.Core.Emulation
             return Signal;
         }
 
-        private static HostGamepads CreateGamepads(WakeSignal Signal)
-        {
-            HostGamepads Pads = new HostGamepads(Signal);
-            HostGamepadScript.StartFromEnvironment(Pads);
-            return Pads;
-        }
-
         private long MlfqSchedulerTick;
         private long EarliestWaitDeadline = long.MaxValue;
         private long LastFullWakeupScanTick;
@@ -1352,7 +1345,7 @@ namespace Brovan.Core.Emulation
                 throw new BadImageFormatException("Unsupported binary architecture.");
 
             BindMainWorker();
-            Gamepads = CreateGamepads(WakeSignal);
+            Gamepads = new HostGamepads(WakeSignal);
             _binary = Binary;
             BackendArch = Arch.X86;
             BackendMode = Binary.Architecture == BinaryArchitecture.x64 ? Mode.MODE_64 : Mode.MODE_32;
@@ -1419,7 +1412,7 @@ namespace Brovan.Core.Emulation
                 throw new NullReferenceException(nameof(Binary));
 
             BindMainWorker();
-            Gamepads = CreateGamepads(WakeSignal);
+            Gamepads = new HostGamepads(WakeSignal);
             _binary = Binary;
             BackendArch = arch;
             BackendMode = mode;

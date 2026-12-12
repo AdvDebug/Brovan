@@ -17,6 +17,9 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
     {
         // Runs once, with no lock held.
         void Stop();
+
+        // Runs on a guest thread with no table lock held. Must not block.
+        void MotorsChanged(int Slot, ushort LowMotor, ushort HighMotor);
     }
 
     internal sealed class HostGamepads : IDisposable
@@ -38,12 +41,37 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
         private readonly WakeSignal Wake;
         private long LastClaim;
         private long Membership;
+        private bool Started;
         private bool Stopped;
 
         internal HostGamepads(WakeSignal Wake)
         {
             this.Wake = Wake;
             Slots = new Slot[Math.Max(1, MemoryBudget.HostGamepads)];
+        }
+
+        // Starts the sources at the first guest reader. A source makes its first claims before it returns, so this reader
+        // already sees the pads that were present.
+        internal void EnsureStarted()
+        {
+            lock (Sync)
+            {
+                if (Started || Stopped)
+                    return;
+
+                Started = true;
+            }
+
+            try
+            {
+                HostGamepadScript.StartFromEnvironment(this);
+                if (Android.AndroidHost.IsActive)
+                    Android.AndroidGamepads.Attach(this);
+            }
+            catch (Exception Error)
+            {
+                Utils.LogError($"[Gamepads] A source did not start: {Error.Message}");
+            }
         }
 
         internal int Capacity => Slots.Length;
@@ -152,20 +180,31 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
 
         internal bool TrySetOutputs(int Index, long Claim, byte? Indicator, ushort? LowMotor, ushort? HighMotor)
         {
+            IHostGamepadSource Owner;
+            Slot Changed;
             lock (Sync)
             {
                 if (!IsClaim(Index, Claim))
                     return false;
 
                 ref Slot Current = ref Slots[Index];
+                Slot Before = Current;
                 if (Indicator is byte NewIndicator)
                     Current.Indicator = NewIndicator;
                 if (LowMotor is ushort Low)
                     Current.LowMotor = Low;
                 if (HighMotor is ushort High)
                     Current.HighMotor = High;
-                return true;
+
+                if (Current.LowMotor == Before.LowMotor && Current.HighMotor == Before.HighMotor)
+                    return true;
+
+                Owner = Current.Owner;
+                Changed = Current;
             }
+
+            Owner.MotorsChanged(Index, Changed.LowMotor, Changed.HighMotor);
+            return true;
         }
 
         private bool IsClaim(int Index, long Claim) => (uint)Index < (uint)Slots.Length && Claim != 0 && Slots[Index].Claim == Claim;

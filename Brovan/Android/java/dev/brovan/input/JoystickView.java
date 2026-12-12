@@ -17,6 +17,9 @@ public class JoystickView extends ControlView {
 
     public interface Listener {
         void onDirections(Set<VirtualKey> directions);
+
+        default void onMoved(float x, float y) {
+        }
     }
 
     private static final float DEAD_ZONE = 0.28f;
@@ -41,6 +44,7 @@ public class JoystickView extends ControlView {
     private float knobY;
     private boolean active;
     private boolean cross;
+    private boolean legends = true;
     private int pointerId = MotionEvent.INVALID_POINTER_ID;
 
     public JoystickView(Context context, ControlPainter painter) {
@@ -66,6 +70,11 @@ public class JoystickView extends ControlView {
         fitLegends();
     }
 
+    public void setLegends(boolean value) {
+        legends = value;
+        invalidate();
+    }
+
     /** Draws as a four-way cross instead of a stick; the touch handling is the same either way. */
     public void setCross(boolean value) {
         cross = value;
@@ -89,7 +98,9 @@ public class JoystickView extends ControlView {
 
         painter.body(canvas, painter.circle(centreX, centreY, radius), false, true);
         painter.deadZone(canvas, centreX, centreY, radius * DEAD_ZONE);
-        drawLegends(canvas, centreX, centreY, radius);
+        if (legends) {
+            drawLegends(canvas, centreX, centreY, radius);
+        }
 
         float knob = radius * KNOB;
         float travel = radius - knob * KNOB_OVERHANG;
@@ -224,6 +235,9 @@ public class JoystickView extends ControlView {
         knobX = 0f;
         knobY = 0f;
         emit(EnumSet.noneOf(VirtualKey.class));
+        if (listener != null) {
+            listener.onMoved(0f, 0f);
+        }
         invalidate();
     }
 
@@ -254,6 +268,9 @@ public class JoystickView extends ControlView {
         }
 
         emit(directions);
+        if (listener != null) {
+            listener.onMoved(dx, dy);
+        }
         invalidate();
     }
 

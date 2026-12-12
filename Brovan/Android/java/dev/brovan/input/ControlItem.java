@@ -38,6 +38,7 @@ public final class ControlItem {
     public VirtualKey left;
     public VirtualKey right;
     public int mouseButton;
+    public PadInput pad;
     public int slots;
     public boolean horizontal;
     public String label;
@@ -97,6 +98,20 @@ public final class ControlItem {
         return item;
     }
 
+    public static ControlItem padButton(PadInput pad, int size) {
+        ControlItem item = button(VirtualKey.SPACE, size);
+        item.pad = pad;
+        return item;
+    }
+
+    public static ControlItem padStick(PadInput pad, int size) {
+        ControlItem item = pad == PadInput.DPAD
+                ? stick(Kind.DPAD, VirtualKey.UP, VirtualKey.DOWN, VirtualKey.LEFT, VirtualKey.RIGHT, size)
+                : stick(Kind.JOYSTICK, VirtualKey.W, VirtualKey.S, VirtualKey.A, VirtualKey.D, size);
+        item.pad = pad;
+        return item;
+    }
+
     public static ControlItem touchpad(int size) {
         ControlItem item = new ControlItem();
         item.kind = Kind.TOUCHPAD;
@@ -134,6 +149,7 @@ public final class ControlItem {
         item.left = left;
         item.right = right;
         item.mouseButton = mouseButton;
+        item.pad = pad;
         item.slots = slots;
         item.horizontal = horizontal;
         item.label = label;
@@ -153,6 +169,10 @@ public final class ControlItem {
 
     /** What the control shows on screen, and what the editor lists it as. */
     public String caption() {
+        if (pad != null && (kind == Kind.BUTTON || kind == Kind.JOYSTICK || kind == Kind.DPAD)) {
+            return pad.label();
+        }
+
         switch (kind) {
             case BUTTON:
                 return label != null ? label : key.shortLabel();
@@ -204,6 +224,10 @@ public final class ControlItem {
             json.put("label", label);
         }
 
+        if (pad != null) {
+            json.put("pad", pad.name());
+        }
+
         return json;
     }
 
@@ -233,6 +257,7 @@ public final class ControlItem {
         item.down = VirtualKey.byName(json.optString("down", null), VirtualKey.S);
         item.left = VirtualKey.byName(json.optString("left", null), VirtualKey.A);
         item.right = VirtualKey.byName(json.optString("right", null), VirtualKey.D);
+        item.pad = fitsKind(item.kind, PadInput.byName(json.optString("pad", null)));
         // A button shows the key it sends. A label stored for a button is an older default.
         item.label = item.kind == Kind.BUTTON ? null : json.optString("label", null);
         if (json.has("colour")) {
@@ -247,6 +272,23 @@ public final class ControlItem {
         item.opacity = clampOpacity((float) json.optDouble("opacity", 1.0));
 
         return item;
+    }
+
+    public static PadInput fitsKind(Kind kind, PadInput pad) {
+        if (pad == null) {
+            return null;
+        }
+
+        switch (kind) {
+            case BUTTON:
+                return pad.isButton() ? pad : null;
+            case JOYSTICK:
+                return pad.isStick() ? pad : null;
+            case DPAD:
+                return pad == PadInput.DPAD ? pad : null;
+            default:
+                return null;
+        }
     }
 
     private static float fraction(float value) {

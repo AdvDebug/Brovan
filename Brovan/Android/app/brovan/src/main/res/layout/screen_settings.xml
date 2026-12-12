@@ -49,6 +49,15 @@
                         <TextView style="@style/SettingsRowSummary" android:text="@string/settings_control_layout_summary" />
                     </LinearLayout>
                 </LinearLayout>
+                <LinearLayout style="@style/SettingsSwitchRow">
+                    <ImageView style="@style/SettingsRowIcon" android:src="@drawable/ic_row_gamepad" />
+                    <LinearLayout style="@style/SettingsSwitchText">
+                        <TextView style="@style/SettingsRowTitle" android:text="@string/settings_rumble" />
+                        <TextView style="@style/SettingsRowSummary" android:text="@string/settings_rumble_summary" />
+                    </LinearLayout>
+                    <com.google.android.material.materialswitch.MaterialSwitch android:id="@+id/rumble"
+                        style="@style/SettingsSwitch" android:contentDescription="@string/settings_rumble" />
+                </LinearLayout>
             </LinearLayout>
 
         <TextView style="@style/SectionLabel.Icons" android:text="@string/settings_advanced" />
