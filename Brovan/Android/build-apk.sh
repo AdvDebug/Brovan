@@ -68,6 +68,7 @@ APK_OUTPUT="${BROVAN_APK_OUTPUT:-$REPO_ROOT/artifacts/android/brovan-arm64-v8a.a
 # Native source paths include a hash of the Unicorn patches or FEX options.
 UNICORN_SRC=""
 UNICORN_KEY=""
+UNICORN_TAG=""
 FEX_SRC=""
 FEX_KEY=""
 FEX_TAG=""
@@ -91,12 +92,12 @@ mkdir -p "$JNI_LIBS"
 echo "==> Fetching and patching the Unicorn source through Brovan.Unicorn.targets"
 "$DOTNET" msbuild "$PROJECT" -t:PatchUnicornSource -nologo -v:minimal
 eval "$("$DOTNET" msbuild "$PROJECT" -t:PrintNativeSources -nologo -v:minimal \
-    | sed -n 's/^ *\(UNICORN_SRC=\|UNICORN_KEY=\)/\1/p')"
+    | sed -n 's/^ *\(UNICORN_SRC=\|UNICORN_KEY=\|UNICORN_TAG=\)/\1/p')"
 [ -f "$UNICORN_SRC/CMakeLists.txt" ] || { echo "Unicorn source missing at '$UNICORN_SRC'" >&2; exit 1; }
 
 # Keyed on the patch set like the host build, and kept separate from it: sharing one
 # CMake cache between the Windows and WSL views of the same path breaks the configure.
-UNICORN_BUILD="$REPO_ROOT/Brovan/.cache/unicorn/build-android-arm64-$UNICORN_KEY"
+UNICORN_BUILD="$REPO_ROOT/Brovan/.cache/unicorn/build-android-arm64-$UNICORN_TAG-$UNICORN_KEY"
 UNICORN_ARTIFACT="$UNICORN_BUILD/libunicorn.so"
 
 # Unicorn has to be cross-built before the publish: Brovan.Unicorn.targets copies whatever sits at
@@ -156,7 +157,7 @@ else
 
     # Override FEX's git-based version so it cannot pick up Brovan's revision.
     FEX_TOOLCHAIN="$FEX_NDK/build/cmake/android.toolchain.cmake"
-    FEX_BUILD="$REPO_ROOT/Brovan/.cache/fex/build-android-arm64-$FEX_KEY"
+    FEX_BUILD="$REPO_ROOT/Brovan/.cache/fex/build-android-arm64-$FEX_TAG-$FEX_KEY"
     "$CMAKE" -S "$FEX_SRC" -B "$FEX_BUILD" -C "$FEX_OPTIONS" \
         -DCMAKE_TOOLCHAIN_FILE="$FEX_TOOLCHAIN" \
         -DANDROID_ABI=arm64-v8a \
