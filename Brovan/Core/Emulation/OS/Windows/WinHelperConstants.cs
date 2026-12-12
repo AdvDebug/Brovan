@@ -1570,6 +1570,12 @@ namespace Brovan.Core.Emulation.OS.Windows
         void Closed(BinaryEmulator Instance, WinFile File);
     }
 
+    // NtReadFile calls it under KernelLock, before its zero length and generic device answers.
+    public interface IWinDeviceRead
+    {
+        NTSTATUS Read(BinaryEmulator Instance, WinFile File, ulong EventHandle, ulong ApcRoutine, ulong ApcContext, ulong IoStatusBlock, ulong Buffer, uint Length);
+    }
+
     public interface IHandleObject
     {
         string ObjectId { get; }

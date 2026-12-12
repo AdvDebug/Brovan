@@ -33,6 +33,8 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
             internal byte Indicator;
             internal ushort LowMotor;
             internal ushort HighMotor;
+            internal ulong Sequence;
+            internal ulong HistoryFloor;
         }
 
         private readonly object StartSync = new object();
@@ -42,6 +44,12 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
         private readonly WakeSignal Wake;
         private long LastClaim;
         private long Membership;
+        private long Generation;
+        // NT queues at most 512 HID reports for one reader.
+        private const int HistoryStates = 512;
+
+        private GamepadState[] History;
+        private int HistoryLength;
         private bool Started;
         private bool Stopped;
 
@@ -90,6 +98,58 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
 
         internal long MembershipGeneration => Volatile.Read(ref Membership);
 
+        internal long StateGeneration => Volatile.Read(ref Generation);
+
+        internal void KeepHistory()
+        {
+            lock (Sync)
+            {
+                if (History != null)
+                    return;
+
+                HistoryLength = HistoryStates;
+                History = new GamepadState[Slots.Length * HistoryLength];
+                for (int Index = 0; Index < Slots.Length; Index++)
+                    Slots[Index].HistoryFloor = Slots[Index].Sequence;
+            }
+        }
+
+        internal bool TryGetSequence(int Index, long Claim, out ulong Sequence)
+        {
+            lock (Sync)
+            {
+                Sequence = 0;
+                if (!IsClaim(Index, Claim))
+                    return false;
+
+                Sequence = Slots[Index].Sequence;
+                return true;
+            }
+        }
+
+        // NT drops the oldest report of a full queue.
+        internal bool TryReadHistory(int Index, long Claim, int Keep, ref ulong Sequence, Span<GamepadState> Into, out int Count)
+        {
+            lock (Sync)
+            {
+                Count = 0;
+                if (!IsClaim(Index, Claim) || History == null)
+                    return IsClaim(Index, Claim);
+
+                ref Slot Current = ref Slots[Index];
+                ulong Kept = (ulong)Math.Clamp(Keep, 1, HistoryLength);
+                ulong Oldest = Math.Max(Current.HistoryFloor, Current.Sequence > Kept ? Current.Sequence - Kept : 0);
+                ulong Next = Math.Max(Sequence, Oldest) + 1;
+                while (Next <= Current.Sequence && Count < Into.Length)
+                {
+                    Into[Count++] = History[Index * HistoryLength + (int)(Next % (ulong)HistoryLength)];
+                    Sequence = Next++;
+                }
+
+                return true;
+            }
+        }
+
         internal bool TryAddSource(IHostGamepadSource Source)
         {
             lock (Sync)
@@ -117,10 +177,13 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
 
                     ref Slot Free = ref Slots[Candidate];
                     uint Packet = Free.Packet + 1;
+                    ulong Sequence = Free.Sequence;
                     Free = default;
                     Free.Owner = Source;
                     Free.Claim = ++LastClaim;
                     Free.Packet = Packet;
+                    Free.Sequence = Sequence;
+                    Free.HistoryFloor = Sequence;
                     Index = Candidate;
                     break;
                 }
@@ -129,6 +192,7 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                     return false;
 
                 Interlocked.Increment(ref Membership);
+                Interlocked.Increment(ref Generation);
             }
 
             Wake?.Bump();
@@ -142,8 +206,14 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                 if (!IsOwner(Source, Index) || Slots[Index].State == State)
                     return;
 
-                Slots[Index].State = State;
-                Slots[Index].Packet++;
+                ref Slot Current = ref Slots[Index];
+                Current.State = State;
+                Current.Packet++;
+                Current.Sequence++;
+                if (History != null)
+                    History[Index * HistoryLength + (int)(Current.Sequence % (ulong)HistoryLength)] = State;
+
+                Interlocked.Increment(ref Generation);
             }
 
             Wake?.Bump();
@@ -156,10 +226,9 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                 if (!IsOwner(Source, Index))
                     return;
 
-                uint Packet = Slots[Index].Packet + 1;
-                Slots[Index] = default;
-                Slots[Index].Packet = Packet;
+                ResetSlot(Index);
                 Interlocked.Increment(ref Membership);
+                Interlocked.Increment(ref Generation);
             }
 
             Wake?.Bump();
@@ -219,6 +288,15 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
             return true;
         }
 
+        private void ResetSlot(int Index)
+        {
+            uint Packet = Slots[Index].Packet + 1;
+            ulong Sequence = Slots[Index].Sequence;
+            Slots[Index] = default;
+            Slots[Index].Packet = Packet;
+            Slots[Index].Sequence = Sequence;
+        }
+
         private bool IsClaim(int Index, long Claim) => (uint)Index < (uint)Slots.Length && Claim != 0 && Slots[Index].Claim == Claim;
 
         private bool IsOwner(IHostGamepadSource Source, int Index) =>
@@ -236,13 +314,10 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                 Stopping = Sources.ToArray();
                 Sources.Clear();
                 for (int Index = 0; Index < Slots.Length; Index++)
-                {
-                    uint Packet = Slots[Index].Packet + 1;
-                    Slots[Index] = default;
-                    Slots[Index].Packet = Packet;
-                }
+                    ResetSlot(Index);
 
                 Interlocked.Increment(ref Membership);
+                Interlocked.Increment(ref Generation);
             }
 
             foreach (IHostGamepadSource Source in Stopping)

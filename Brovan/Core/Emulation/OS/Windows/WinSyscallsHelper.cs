@@ -2859,7 +2859,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         internal readonly KnownDlls KnownDlls = new();
         internal readonly DxgkProcess DxgkProcess = new();
         internal readonly DeviceNodes DeviceNodes = new();
-        internal readonly GamepadNodes GamepadNodes = new();
+        internal readonly GamepadNodes GamepadNodes;
         internal readonly CompositionProcess Composition = new();
         private GuestNetworkInterfaces NetworkInterfaces;
         private readonly WinObjectDirectory[] NamedObjectRoots;
@@ -3583,6 +3583,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         public WinSysHelper(BinaryEmulator Emulator)
         {
             this.Emulator = Emulator;
+            GamepadNodes = new GamepadNodes(Emulator.Gamepads);
             HostProcess = System.Diagnostics.Process.GetCurrentProcess();
             HostUserTimeAtBoot = HostProcess.UserProcessorTime;
             HostKernelTimeAtBoot = HostProcess.PrivilegedProcessorTime;

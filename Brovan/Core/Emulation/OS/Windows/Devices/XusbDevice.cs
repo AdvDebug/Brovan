@@ -59,16 +59,11 @@ namespace Brovan.Core.Emulation.OS.Windows
         {
             InternalPath = null;
             Handler = null;
-            if (!Instance.WinHelper.DeviceNodes.TryFindInterface(DevicePath, out DeviceInterface Interface) || !Interface.Enabled
-                || !GamepadNodes.TryGetSlot(Interface.Node, out int Slot))
+            if (!GamepadNodes.TryOpenPad(Instance, DevicePath, InterfaceClass, out int Slot, out long Claim, out string Link))
                 return NTSTATUS.STATUS_OBJECT_NAME_NOT_FOUND;
 
-            GamepadReading Reading = Instance.Gamepads.Read(Slot);
-            if (!Reading.Connected)
-                return NTSTATUS.STATUS_OBJECT_NAME_NOT_FOUND;
-
-            InternalPath = "\\??\\" + Interface.Link;
-            Handler = new PadHandle(Slot, Reading.Claim).Handle;
+            InternalPath = "\\??\\" + Link;
+            Handler = new PadHandle(Slot, Claim).Handle;
             return NTSTATUS.STATUS_SUCCESS;
         }
 

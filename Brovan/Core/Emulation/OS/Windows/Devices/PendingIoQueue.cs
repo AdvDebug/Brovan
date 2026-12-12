@@ -1,7 +1,15 @@
+using System;
 using System.Collections.Generic;
+using System.Threading;
 
 namespace Brovan.Core.Emulation.OS.Windows
 {
+    // Generation is read without KernelLock.
+    internal interface IPendingIoSource
+    {
+        long Generation { get; }
+    }
+
     internal abstract class PendingIoRequest : ParkedIoRequest
     {
         internal WinPendingIo Io;
@@ -10,6 +18,8 @@ namespace Brovan.Core.Emulation.OS.Windows
         internal override WinFile File => Io.File;
 
         internal abstract bool TryProgress(BinaryEmulator Instance);
+
+        internal virtual IPendingIoSource WaitsOn => null;
 
         internal virtual bool TryEndWithoutWaiting() => false;
 
@@ -62,14 +72,93 @@ namespace Brovan.Core.Emulation.OS.Windows
     // The scheduler polls these, because data from another process does not wake this one.
     internal sealed class PendingIoQueue
     {
+        private sealed class Watch
+        {
+            internal IPendingIoSource Source;
+            internal long Seen;
+            internal int Waiting;
+            internal bool Moved;
+        }
+
         private readonly List<PendingIoRequest> Pending = new List<PendingIoRequest>();
+        private Watch[] Watches = Array.Empty<Watch>();
+        private int EveryPass;
         private ulong Pass;
 
         internal int Count => Pending.Count;
 
+        // Read without KernelLock.
+        internal bool IsDue
+        {
+            get
+            {
+                if (Volatile.Read(ref EveryPass) != 0)
+                    return true;
+
+                foreach (Watch Watched in Volatile.Read(ref Watches))
+                {
+                    if (Volatile.Read(ref Watched.Waiting) != 0 && Watched.Source.Generation != Volatile.Read(ref Watched.Seen))
+                        return true;
+                }
+
+                return false;
+            }
+        }
+
+        // Before is the generation from before the first try, so a change since then is not lost.
+        private void Add(PendingIoRequest Request, long Before)
+        {
+            Pending.Add(Request);
+            IPendingIoSource Source = Request.WaitsOn;
+            if (Source == null)
+            {
+                Volatile.Write(ref EveryPass, EveryPass + 1);
+                return;
+            }
+
+            Watch Watched = FindWatch(Source);
+            if (Watched == null)
+            {
+                Watched = new Watch { Source = Source, Seen = Before };
+                Watch[] Grown = new Watch[Watches.Length + 1];
+                Watches.CopyTo(Grown, 0);
+                Grown[^1] = Watched;
+                Volatile.Write(ref Watches, Grown);
+            }
+
+            else if (Before < Watched.Seen)
+            {
+                Volatile.Write(ref Watched.Seen, Before);
+            }
+
+            Volatile.Write(ref Watched.Waiting, Watched.Waiting + 1);
+        }
+
+        private void RemoveAt(int Index)
+        {
+            IPendingIoSource Source = Pending[Index].WaitsOn;
+            Pending.RemoveAt(Index);
+            if (Source == null)
+                Volatile.Write(ref EveryPass, EveryPass - 1);
+            else if (FindWatch(Source) is Watch Watched)
+                Volatile.Write(ref Watched.Waiting, Watched.Waiting - 1);
+        }
+
+        private Watch FindWatch(IPendingIoSource Source)
+        {
+            foreach (Watch Watched in Watches)
+            {
+                if (ReferenceEquals(Watched.Source, Source))
+                    return Watched;
+            }
+
+            return null;
+        }
+
         // NT waits inside the call on a synchronous file, so the calling thread parks until the request ends.
         internal NTSTATUS Submit(BinaryEmulator Instance, PendingIoRequest Request)
         {
+            long Before = Request.WaitsOn?.Generation ?? 0;
             ulong Stamp = ++Pass;
             for (int i = 0; i < Pending.Count; i++)
                 Pending[i].Claim(Stamp);
@@ -87,7 +176,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return Request.Status;
             }
 
-            Pending.Add(Request);
+            Add(Request, Before);
 
             if (Request.File.Synchronous)
                 Instance.WinHelper.ParkForIoRequest(Request);
@@ -100,6 +189,13 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (Pending.Count == 0)
                 return;
 
+            foreach (Watch Watched in Watches)
+            {
+                long Generation = Watched.Source.Generation;
+                Watched.Moved = Generation != Watched.Seen;
+                Volatile.Write(ref Watched.Seen, Generation);
+            }
+
             ulong Stamp = ++Pass;
             for (int i = 0; i < Pending.Count; i++)
             {
@@ -107,11 +203,14 @@ namespace Brovan.Core.Emulation.OS.Windows
 
                 if (!Instance.WinHelper.IsPendingIoLive(in Request.Io))
                 {
-                    Pending.RemoveAt(i--);
+                    RemoveAt(i--);
                     Request.End(NTSTATUS.STATUS_CANCELLED, 0);
                     Request.Report(Instance, true);
                     continue;
                 }
+
+                if (Request.WaitsOn is IPendingIoSource Source && FindWatch(Source) is { Moved: false })
+                    continue;
 
                 if (Request.IsClaimed(Stamp))
                     continue;
@@ -122,7 +221,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                     continue;
                 }
 
-                Pending.RemoveAt(i--);
+                RemoveAt(i--);
                 Request.Report(Instance, true);
             }
         }
@@ -143,7 +242,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 if (ThreadId >= 0 && Request.Io.ThreadId != ThreadId)
                     continue;
 
-                Pending.RemoveAt(i--);
+                RemoveAt(i--);
                 Request.End(NTSTATUS.STATUS_CANCELLED, 0);
                 Request.Report(Instance, true);
                 Cancelled++;
@@ -160,7 +259,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 if (Request.Io.ThreadId != ThreadId || WinSysHelper.CompletesToPort(in Request.Io))
                     continue;
 
-                Pending.RemoveAt(i--);
+                RemoveAt(i--);
                 Request.End(NTSTATUS.STATUS_CANCELLED, 0);
                 Request.Report(Instance, true);
             }
@@ -174,7 +273,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 if (!ReferenceEquals(Request.File, File))
                     continue;
 
-                Pending.RemoveAt(i--);
+                RemoveAt(i--);
                 Request.End(Status, 0);
                 Request.Report(Instance, true);
             }

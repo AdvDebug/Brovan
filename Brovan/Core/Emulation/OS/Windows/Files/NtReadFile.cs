@@ -62,6 +62,9 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (FileObj.Pipe != null)
                 return ReadPipe(Instance, FileObj, EventHandle, ApcRoutine, ApcContext, IoStatusBlockPtr, BufferPtr, Length);
 
+            if (FileObj.Handler?.Target is IWinDeviceRead DeviceRead)
+                return DeviceRead.Read(Instance, FileObj, EventHandle, ApcRoutine, ApcContext, IoStatusBlockPtr, BufferPtr, Length);
+
             if (FileObj.HostStream == HostStreamKind.Input)
                 return ReadHostStream(Instance, FileObj, EventHandle, ApcRoutine, ApcContext, IoStatusBlockPtr, BufferPtr, Length);
 
