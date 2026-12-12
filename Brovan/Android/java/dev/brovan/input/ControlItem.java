@@ -1,5 +1,6 @@
 package dev.brovan.input;
 
+import dev.brovan.BrovanNative;
 import org.json.JSONException;
 import org.json.JSONObject;
 
@@ -16,6 +17,9 @@ public final class ControlItem {
 
     /** A switcher steps along the digit row, so ten is as many slots as one can bind. */
     public static final int MAX_SLOTS = 10;
+    public static final int MIN_SIZE = 40;
+    public static final int MAX_SIZE = 280;
+    private static final float MAX_OFFSET_DP = 4096f;
 
     public enum Kind {
         BUTTON,
@@ -241,15 +245,16 @@ public final class ControlItem {
         }
 
         if (json.has("dx") && json.has("dy")) {
-            item.at(json.optBoolean("end", false), (float) json.optDouble("dx", 0.0),
-                    json.optBoolean("bottom", false), (float) json.optDouble("dy", 0.0));
+            item.at(json.optBoolean("end", false), offset(json.optDouble("dx", 0.0)),
+                    json.optBoolean("bottom", false), offset(json.optDouble("dy", 0.0)));
         } else {
             // "x" and "y" alone are fractions of the screen; they are read on the reference screen.
-            item.anchorAt((float) json.optDouble("x", 0.5) * REFERENCE_WIDTH_DP,
-                    (float) json.optDouble("y", 0.5) * REFERENCE_HEIGHT_DP, REFERENCE_WIDTH_DP, REFERENCE_HEIGHT_DP);
+            item.anchorAt(fraction(finite(json.optDouble("x", 0.5), 0.5f)) * REFERENCE_WIDTH_DP,
+                    fraction(finite(json.optDouble("y", 0.5), 0.5f)) * REFERENCE_HEIGHT_DP, REFERENCE_WIDTH_DP, REFERENCE_HEIGHT_DP);
         }
-        item.size = json.optInt("size", 70);
-        item.mouseButton = json.optInt("mouseButton", 0);
+        item.size = Math.max(MIN_SIZE, Math.min(MAX_SIZE, json.optInt("size", 70)));
+        int button = json.optInt("mouseButton", BrovanNative.BUTTON_LEFT);
+        item.mouseButton = button == BrovanNative.BUTTON_MIDDLE || button == BrovanNative.BUTTON_RIGHT ? button : BrovanNative.BUTTON_LEFT;
         item.slots = Math.max(0, Math.min(MAX_SLOTS, json.optInt("slots", 0)));
         item.horizontal = json.optBoolean("horizontal", false);
         item.key = VirtualKey.byName(json.optString("key", null), VirtualKey.SPACE);
@@ -269,7 +274,7 @@ public final class ControlItem {
         }
         item.strokeColor = json.optInt("stroke", DEFAULT_COLOR);
         item.labelColor = json.optInt("text", DEFAULT_COLOR);
-        item.opacity = clampOpacity((float) json.optDouble("opacity", 1.0));
+        item.opacity = clampOpacity(finite(json.optDouble("opacity", 1.0), 1f));
 
         return item;
     }
@@ -293,6 +298,14 @@ public final class ControlItem {
 
     private static float fraction(float value) {
         return Math.max(0.02f, Math.min(0.98f, value));
+    }
+
+    private static float finite(double value, float fallback) {
+        return Double.isFinite(value) ? (float) value : fallback;
+    }
+
+    private static float offset(double value) {
+        return Math.max(0f, Math.min(MAX_OFFSET_DP, finite(value, 0f)));
     }
 
     private static float clampOpacity(float value) {

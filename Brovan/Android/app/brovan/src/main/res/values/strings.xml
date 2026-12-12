@@ -18,6 +18,9 @@
     <string name="program_save_failed">Could not save app settings: %1$s</string>
     <string name="program_stopped">The program stopped unexpectedly.</string>
     <string name="program_last_run">Last run</string>
+    <string name="program_add_to_home">Add to home screen</string>
+    <string name="shortcut_unsupported">Your home screen doesn\'t support shortcuts</string>
+    <string name="shortcut_program_gone">This game is no longer in your library</string>
     <string name="program_last_run_failed">Last run failed</string>
     <string name="program_protection_off">Memory protection off</string>
     <string name="setting_on">On</string>
@@ -143,7 +146,14 @@
     <string name="controls_save">Save</string>
     <string name="controls_done">Done</string>
     <string name="controls_preset">Preset</string>
-    <string name="controls_preset_title">Start from a built-in layout</string>
+    <string name="controls_preset_title">Start from a layout</string>
+    <string name="controls_import">Import from file</string>
+    <string name="controls_export">Export to file</string>
+    <string name="controls_imported">Layout imported</string>
+    <string name="controls_import_failed">That file isn\'t a Brovan control layout</string>
+    <string name="controls_exported">Layout exported</string>
+    <string name="controls_export_failed">Couldn\'t save the layout</string>
+    <string name="controls_full">A layout holds up to %1$d controls</string>
     <string name="controls_add_button">Key button</string>
     <string name="controls_add_joystick">Joystick</string>
     <string name="controls_add_dpad">D-pad</string>

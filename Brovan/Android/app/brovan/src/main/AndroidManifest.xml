@@ -25,6 +25,14 @@
             </intent-filter>
         </activity>
 
+        <!-- Pinned shortcuts start here, so they never clear a running player's task. -->
+        <activity
+            android:name=".ShortcutActivity"
+            android:exported="false"
+            android:noHistory="true"
+            android:excludeFromRecents="true"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar" />
+
         <activity
             android:name=".SetupActivity"
             android:exported="false" />

@@ -13,8 +13,15 @@ import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Intent;
 import android.content.pm.ActivityInfo;
+import android.content.pm.ShortcutInfo;
+import android.content.pm.ShortcutManager;
 import android.content.res.ColorStateList;
 import android.content.res.Configuration;
+import android.graphics.Bitmap;
+import android.graphics.Canvas;
+import android.graphics.Paint;
+import android.graphics.Rect;
+import android.graphics.drawable.Icon;
 import android.net.Uri;
 import android.os.Bundle;
 import android.os.Handler;
@@ -86,6 +93,7 @@ import dev.brovan.BrovanNative;
 public class MainActivity extends AppCompatActivity {
 
     private static final String STATE_SCREEN = "screen";
+    private static final String SHORTCUT_PREFIX = "program-";
     private static final long TAB_MOTION_MS = 300;
     private static final TimeInterpolator TAB_EASE = new FastOutSlowInInterpolator();
     private static final long SUB_PAGE_MOTION_MS = 350;
@@ -1291,26 +1299,70 @@ public class MainActivity extends AppCompatActivity {
         boolean failed = !program.lastFailure().isEmpty() || !program.sessions().isEmpty();
         SpannableString remove = new SpannableString(getString(R.string.library_remove));
         remove.setSpan(new ForegroundColorSpan(getColor(R.color.log_error)), 0, remove.length(), 0);
-        CharSequence settingsItem = primaryText(getString(R.string.program_settings));
         List<CharSequence> actions = new ArrayList<>();
-        actions.add(settingsItem);
+        List<Runnable> handlers = new ArrayList<>();
+        actions.add(primaryText(getString(R.string.program_settings)));
+        handlers.add(() -> openProfile(program));
+        actions.add(primaryText(getString(R.string.program_add_to_home)));
+        handlers.add(() -> pinShortcut(program));
         if (failed) {
             actions.add(primaryText(getString(R.string.program_last_run)));
+            handlers.add(() -> new RunsSheet(this, worker, program).show());
         }
         if (!program.installed()) {
             actions.add(remove);
+            handlers.add(() -> confirmRemove(program));
         }
         Theming.dialog(this)
                 .setTitle(program.name())
-                .setItems(actions.toArray(new CharSequence[0]), (dialog, index) -> {
-                    if (index == 0) {
-                        openProfile(program);
-                    } else if (failed && index == 1) {
-                        new RunsSheet(this, worker, program).show();
-                    } else {
-                        confirmRemove(program);
-                    }
-                }).show();
+                .setItems(actions.toArray(new CharSequence[0]), (dialog, index) -> handlers.get(index).run())
+                .show();
+    }
+
+    private static String shortcutId(Program program) {
+        return SHORTCUT_PREFIX + program.id();
+    }
+
+    private void pinShortcut(Program program) {
+        ShortcutManager shortcuts = getSystemService(ShortcutManager.class);
+        if (shortcuts == null || !shortcuts.isRequestPinShortcutSupported()) {
+            snack(getString(R.string.shortcut_unsupported));
+            return;
+        }
+
+        worker.execute(() -> {
+            Bitmap art = ExeIcon.extract(program.executable());
+            runOnUiThread(() -> {
+                if (isDestroyed()) {
+                    return;
+                }
+
+                ShortcutInfo info = new ShortcutInfo.Builder(this, shortcutId(program))
+                        .setShortLabel(program.name())
+                        .setLongLabel(program.name())
+                        .setIcon(art == null ? Icon.createWithResource(this, R.mipmap.ic_launcher) : shortcutIcon(art))
+                        .setIntent(ShortcutActivity.intentFor(this, program))
+                        .build();
+                try {
+                    shortcuts.requestPinShortcut(info, null);
+                } catch (IllegalStateException | IllegalArgumentException refused) {
+                    snack(getString(R.string.shortcut_unsupported));
+                }
+            });
+        });
+    }
+
+    // An adaptive icon shows only its middle two thirds.
+    private Icon shortcutIcon(Bitmap art) {
+        int size = 216;
+        int inner = size * 2 / 3;
+        Bitmap tile = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888);
+        Canvas canvas = new Canvas(tile);
+        canvas.drawColor(palette.get(Palette.Role.SURFACE));
+        int left = (size - inner) / 2;
+        canvas.drawBitmap(art, null, new Rect(left, left, left + inner, left + inner),
+                new Paint(Paint.FILTER_BITMAP_FLAG));
+        return Icon.createWithAdaptiveBitmap(tile);
     }
 
     private CharSequence primaryText(String text) {
@@ -1333,6 +1385,10 @@ public class MainActivity extends AppCompatActivity {
         worker.execute(() -> {
             try {
                 library.remove(program);
+                ShortcutManager shortcuts = getSystemService(ShortcutManager.class);
+                if (shortcuts != null) {
+                    shortcuts.disableShortcuts(Collections.singletonList(shortcutId(program)), getString(R.string.shortcut_program_gone));
+                }
                 runOnUiThread(() -> {
                     if (!isDestroyed()) {
                         refresh();

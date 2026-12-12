@@ -1,19 +1,30 @@
 package dev.brovan.app;
 
 import android.graphics.Point;
+import android.net.Uri;
 import android.view.View;
 import android.view.ViewGroup;
 import android.widget.TextView;
 import android.widget.Toast;
 
 import androidx.activity.OnBackPressedCallback;
+import androidx.activity.result.ActivityResultCallback;
+import androidx.activity.result.ActivityResultLauncher;
+import androidx.activity.result.contract.ActivityResultContract;
+import androidx.activity.result.contract.ActivityResultContracts;
 import androidx.appcompat.app.AppCompatActivity;
 
 import com.google.android.material.button.MaterialButton;
 import com.google.android.material.slider.Slider;
 
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.ObjIntConsumer;
 import java.util.function.ToIntFunction;
 
@@ -25,6 +36,14 @@ import dev.brovan.input.PadInput;
 import dev.brovan.input.VirtualKey;
 
 final class ControlEditor implements ControlOverlay.EditListener {
+    private static final String LAYOUT_FILE_TYPE = "application/json";
+    private static final String[] LAYOUT_FILE_TYPES = {LAYOUT_FILE_TYPE, "text/plain", "application/octet-stream"};
+    private static final String LAYOUT_FILE_NAME = "brovan-controls.json";
+    private static final int MAX_LAYOUT_FILE_BYTES = 256 * 1024;
+
+    private int filePicks;
+
+    private int edits;
 
     interface Host {
         void onSave(ControlLayout layout);
@@ -72,6 +91,8 @@ final class ControlEditor implements ControlOverlay.EditListener {
         hint = root.findViewById(R.id.controls_hint);
         keyRow = root.findViewById(R.id.controls_keys);
         size = root.findViewById(R.id.controls_size);
+        size.setValueFrom(ControlItem.MIN_SIZE);
+        size.setValueTo(ControlItem.MAX_SIZE);
         opacity = root.findViewById(R.id.controls_opacity);
         fillSwatch = root.findViewById(R.id.controls_colour_fill);
         strokeSwatch = root.findViewById(R.id.controls_colour_stroke);
@@ -121,6 +142,7 @@ final class ControlEditor implements ControlOverlay.EditListener {
     }
 
     void start(ControlLayout value) {
+        edits++;
         layout = value.copy();
         root.setVisibility(View.VISIBLE);
         panel.setVisibility(View.INVISIBLE);
@@ -132,6 +154,7 @@ final class ControlEditor implements ControlOverlay.EditListener {
     }
 
     void stop() {
+        edits++;
         back.setEnabled(false);
         overlay.setEditing(false, null);
         root.setVisibility(View.GONE);
@@ -474,7 +497,11 @@ final class ControlEditor implements ControlOverlay.EditListener {
 
         item.anchorAt(overlay.widthDp() / 2f, overlay.heightDp() / 2f, overlay.widthDp(), overlay.heightDp());
 
-        layout.add(item);
+        if (!layout.add(item)) {
+            Toast.makeText(activity, activity.getString(R.string.controls_full, ControlLayout.MAX_ITEMS), Toast.LENGTH_SHORT).show();
+            return;
+        }
+
         overlay.render(layout);
         select(item);
     }
@@ -494,19 +521,103 @@ final class ControlEditor implements ControlOverlay.EditListener {
         ControlOverlay.Scheme[] schemes = {ControlOverlay.Scheme.WASD, ControlOverlay.Scheme.ARROWS,
                 ControlOverlay.Scheme.DPAD, ControlOverlay.Scheme.TOUCHPAD, ControlOverlay.Scheme.GAMEPAD};
         String[] names = activity.getResources().getStringArray(R.array.control_schemes);
-        CharSequence[] labels = new CharSequence[schemes.length];
+        CharSequence[] labels = new CharSequence[schemes.length + 2];
         for (int i = 0; i < schemes.length; i++) {
             labels[i] = names[schemes[i].ordinal()];
         }
+        labels[schemes.length] = activity.getString(R.string.controls_import);
+        labels[schemes.length + 1] = activity.getString(R.string.controls_export);
 
         Theming.dialog(activity)
                 .setTitle(R.string.controls_preset_title)
                 .setItems(labels, (dialog, index) -> {
-                    layout = ControlLayout.forScheme(schemes[index]);
-                    overlay.render(layout);
-                    select(null);
+                    if (index == schemes.length) {
+                        pickFile(new ActivityResultContracts.OpenDocument(), LAYOUT_FILE_TYPES, this::importLayout);
+                    } else if (index == schemes.length + 1) {
+                        pickFile(new ActivityResultContracts.CreateDocument(LAYOUT_FILE_TYPE), LAYOUT_FILE_NAME,
+                                this::exportLayout);
+                    } else {
+                        layout = ControlLayout.forScheme(schemes[index]);
+                        overlay.render(layout);
+                        select(null);
+                    }
                 })
                 .show();
+    }
+
+    // The editor lives in two activities that do not route results to it.
+    private <I, O> void pickFile(ActivityResultContract<I, O> contract, I input, ActivityResultCallback<O> picked) {
+        AtomicReference<ActivityResultLauncher<I>> launcher = new AtomicReference<>();
+        launcher.set(activity.getActivityResultRegistry().register("controls_file_" + (++filePicks), contract, result -> {
+            launcher.get().unregister();
+            if (result != null) {
+                picked.onActivityResult(result);
+            }
+        }));
+        launcher.get().launch(input);
+    }
+
+    private void importLayout(Uri uri) {
+        int edit = edits;
+        new Thread(() -> {
+            String json = readLayoutFile(uri);
+            activity.runOnUiThread(() -> {
+                if (edit != edits || activity.isDestroyed()) {
+                    return;
+                }
+
+                ControlLayout imported = json == null ? null : ControlLayout.fromJson(json);
+                if (imported == null || imported.items().isEmpty()) {
+                    Toast.makeText(activity, R.string.controls_import_failed, Toast.LENGTH_LONG).show();
+                    return;
+                }
+
+                layout = imported;
+                overlay.render(layout);
+                select(null);
+                Toast.makeText(activity, R.string.controls_imported, Toast.LENGTH_SHORT).show();
+            });
+        }, "controls-import").start();
+    }
+
+    private void exportLayout(Uri uri) {
+        String json = layout.toJson();
+        new Thread(() -> {
+            boolean written;
+            try (OutputStream out = activity.getContentResolver().openOutputStream(uri, "wt")) {
+                written = out != null;
+                if (written) {
+                    out.write(json.getBytes(StandardCharsets.UTF_8));
+                }
+            } catch (IOException | SecurityException failure) {
+                written = false;
+            }
+
+            boolean done = written;
+            activity.runOnUiThread(() -> Toast.makeText(activity,
+                    done ? R.string.controls_exported : R.string.controls_export_failed, Toast.LENGTH_SHORT).show());
+        }, "controls-export").start();
+    }
+
+    private String readLayoutFile(Uri uri) {
+        try (InputStream in = activity.getContentResolver().openInputStream(uri)) {
+            if (in == null) {
+                return null;
+            }
+
+            ByteArrayOutputStream data = new ByteArrayOutputStream();
+            byte[] chunk = new byte[8192];
+            int read;
+            while ((read = in.read(chunk)) > 0) {
+                if (data.size() + read > MAX_LAYOUT_FILE_BYTES) {
+                    return null;
+                }
+                data.write(chunk, 0, read);
+            }
+            return data.toString(StandardCharsets.UTF_8.name());
+        } catch (IOException | SecurityException failure) {
+            return null;
+        }
     }
 
     private void refresh() {

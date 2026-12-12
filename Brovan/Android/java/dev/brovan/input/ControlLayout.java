@@ -12,14 +12,21 @@ import dev.brovan.BrovanNative;
 /** An arrangement of controls: what the built-in schemes produce, and what the editor saves. */
 public final class ControlLayout {
 
+    public static final int MAX_ITEMS = 100;
+
     private final List<ControlItem> items = new ArrayList<>();
 
     public List<ControlItem> items() {
         return items;
     }
 
-    public void add(ControlItem item) {
+    public boolean add(ControlItem item) {
+        if (items.size() >= MAX_ITEMS) {
+            return false;
+        }
+
         items.add(item);
+        return true;
     }
 
     public void remove(ControlItem item) {
@@ -127,8 +134,8 @@ public final class ControlLayout {
                 }
 
                 ControlItem item = ControlItem.fromJson(entry);
-                if (item != null) {
-                    layout.add(item);
+                if (item != null && !layout.add(item)) {
+                    break;
                 }
             }
         } catch (JSONException broken) {
