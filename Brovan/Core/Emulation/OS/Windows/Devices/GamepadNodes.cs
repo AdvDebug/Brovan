@@ -17,7 +17,12 @@ namespace Brovan.Core.Emulation.OS.Windows
         internal void Reconcile(BinaryEmulator Instance)
         {
             HostGamepads Pads = Instance.Gamepads;
-            Pads.EnsureStarted();
+            if (Pads.NeedsStart)
+            {
+                using (Instance.WinHelper.LeaveKernelLock())
+                    Pads.EnsureStarted();
+            }
+
             long Membership = Pads.MembershipGeneration;
             if (SyncedMembership == Membership)
                 return;

@@ -35,6 +35,7 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
             internal ushort HighMotor;
         }
 
+        private readonly object StartSync = new object();
         private readonly object Sync = new object();
         private readonly Slot[] Slots;
         private readonly List<IHostGamepadSource> Sources = new List<IHostGamepadSource>();
@@ -50,27 +51,38 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
             Slots = new Slot[Math.Max(1, MemoryBudget.HostGamepads)];
         }
 
-        // Starts the sources at the first guest reader. A source makes its first claims before it returns, so this reader
-        // already sees the pads that were present.
+        internal bool NeedsStart => !Volatile.Read(ref Started);
+
         internal void EnsureStarted()
         {
-            lock (Sync)
+            lock (StartSync)
             {
-                if (Started || Stopped)
-                    return;
+                lock (Sync)
+                {
+                    if (Started)
+                        return;
 
-                Started = true;
-            }
+                    if (Stopped)
+                    {
+                        Started = true;
+                        return;
+                    }
+                }
 
-            try
-            {
-                HostGamepadScript.StartFromEnvironment(this);
-                if (Android.AndroidHost.IsActive)
-                    Android.AndroidGamepads.Attach(this);
-            }
-            catch (Exception Error)
-            {
-                Utils.LogError($"[Gamepads] A source did not start: {Error.Message}");
+                try
+                {
+                    HostGamepadScript.StartFromEnvironment(this);
+                    if (Android.AndroidHost.IsActive)
+                        Android.AndroidGamepads.Attach(this);
+                    else if (OperatingSystem.IsWindows())
+                        HostXInputGamepads.Start(this);
+                }
+                catch (Exception Error)
+                {
+                    Utils.LogError($"[Gamepads] A source did not start: {Error.Message}");
+                }
+
+                Volatile.Write(ref Started, true);
             }
         }
 
