@@ -56,6 +56,8 @@ namespace Brovan.Core.Settings
 
         public static int ConsoleInputRecords { get; private set; }
 
+        public static int HostGamepads { get; private set; }
+
         public static int TerminalScrollbackLines { get; private set; }
 
         public static int HostStreamInputBytes { get; private set; }
@@ -264,6 +266,7 @@ namespace Brovan.Core.Settings
             HostDirectoryIndexNames = (int)Pick(Off: 32768, Minimal: 24576, Medium: 16384, High: 8192, Aggressive: 4096);
             SandboxPathCacheEntries = (int)Pick(Off: 32768, Minimal: 24576, Medium: 16384, High: 8192, Aggressive: 4096);
             ConsoleInputRecords = (int)Pick(Off: 262144, Minimal: 131072, Medium: 65536, High: 32768, Aggressive: 16384);
+            HostGamepads = (int)Pick(Off: 16, Minimal: 16, Medium: 8, High: 8, Aggressive: 4);
             TerminalScrollbackLines = (int)Pick(Off: 2000, Minimal: 1500, Medium: 1000, High: 500, Aggressive: 200);
             HostStreamInputBytes = (int)Kilobytes(Pick(Off: 64, Minimal: 64, Medium: 32, High: 16, Aggressive: 8));
             KernelReadFiles = (int)Pick(Off: 64, Minimal: 48, Medium: 32, High: 16, Aggressive: 8);

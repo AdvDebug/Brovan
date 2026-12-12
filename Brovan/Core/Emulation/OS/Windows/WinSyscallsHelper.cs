@@ -161,9 +161,19 @@ namespace Brovan.Core.Emulation.OS.Windows
             string DevicePath = TranslatePipeAlias(NormalizeDevicePath(Path, SyntheticVolumeGuid));
             if (!DeviceRegistry.Value.TryGetValue(DevicePath, out IWinDevice Device))
             {
-                // Each pipe is a separate object under one device, so the registry cannot hold the name.
-                if (!GuestNamedPipe.IsPipePath(DevicePath) || !DeviceRegistry.Value.TryGetValue(GuestNamedPipe.DeviceName, out Device))
-                    return false;
+                // These names are per object, so the registry cannot hold them.
+                if (GuestNamedPipe.IsPipePath(DevicePath))
+                {
+                    if (!DeviceRegistry.Value.TryGetValue(GuestNamedPipe.DeviceName, out Device))
+                        return false;
+                }
+                else
+                {
+                    DeviceNodes.SyncSources(Emulator);
+                    if (!DeviceNodes.TryFindInterface(DevicePath, out DeviceInterface Interface) || !Interface.Enabled
+                        || !DeviceRegistry.Value.TryGetValue(Interface.DeviceName, out Device))
+                        return false;
+                }
             }
 
             if (CheckAccess && Device.SecurityDescriptor is byte[] Descriptor)
@@ -2849,6 +2859,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         internal readonly KnownDlls KnownDlls = new();
         internal readonly DxgkProcess DxgkProcess = new();
         internal readonly DeviceNodes DeviceNodes = new();
+        internal readonly GamepadNodes GamepadNodes = new();
         internal readonly CompositionProcess Composition = new();
         private GuestNetworkInterfaces NetworkInterfaces;
         private readonly WinObjectDirectory[] NamedObjectRoots;

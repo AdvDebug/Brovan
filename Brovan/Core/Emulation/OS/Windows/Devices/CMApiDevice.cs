@@ -32,13 +32,11 @@ namespace Brovan.Core.Emulation.OS.Windows
         private const int HeaderObjectType = 8;
         private const int PropertyKeySize = 20;
 
-        // Two WCHARs. CM_Get_Device_Interface_ListW refuses anything shorter and asks again.
-        private const int EmptyInterfaceListBytes = 4;
-
         private const int MaxStringBytes = 0xFFFF;
         private const int MaxDeviceIdLength = 200;
 
         private const uint ObjectDevice = 1;
+        private const uint ObjectInterface = 4;
         private const uint LocateNormal = 1;
         private const uint LocatePhantom = 2;
         private const uint RelationParent = 1;
@@ -57,6 +55,9 @@ namespace Brovan.Core.Emulation.OS.Windows
         private const uint ListFilterBus = 0x20;
         private const uint ListFilterTransport = 0x40;
         private const uint ListFilterClass = 0x80;
+
+        private const uint InterfaceListPresent = 0x10000;
+        private const int InterfaceListClass = 8;
 
         private const uint MaxRegistryProperty = 0x25;
         private const uint RegistryUnused0 = 0x04;
@@ -91,6 +92,8 @@ namespace Brovan.Core.Emulation.OS.Windows
         private static readonly Layout ObjectX86 = new(28, 0x0C, 0x10, 0x18);
         private static readonly Layout ListX64 = new(24, 0x08, 0x10, 0x14);
         private static readonly Layout ListX86 = new(20, 0x08, 0x0C, 0x10);
+        private static readonly Layout InterfaceListX64 = new(40, 0x18, 0x20, 0x24);
+        private static readonly Layout InterfaceListX86 = new(36, 0x18, 0x1C, 0x20);
         private static readonly Layout RegistryX64 = new(56, 0x10, 0x18, 0x34, CallerBuffer: 0x28);
         private static readonly Layout RegistryX86 = new(40, 0x0C, 0x10, 0x24, CallerBuffer: 0x1C);
         private static readonly Layout PropertyX64 = new(72, 0x10, 0x18, 0x44, CallerBuffer: 0x38);
@@ -105,6 +108,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 IoctlLocateDevNode => (ObjectX64, ObjectX86, BasicReplySize),
                 IoctlGetDeviceStatus or IoctlGetRelatedDevice => (ObjectX64, ObjectX86, StatusReplySize),
                 IoctlGetDeviceIdList => (ListX64, ListX86, StatusReplySize),
+                IoctlGetDeviceInterfaceList => (InterfaceListX64, InterfaceListX86, BufferReplySize),
                 IoctlGetRegistryProperty => (RegistryX64, RegistryX86, StatusReplySize),
                 IoctlGetObjectProperty => (PropertyX64, PropertyX86, StatusReplySize),
                 IoctlOpenDeviceKey => (KeyX64, KeyX86, HandleReplySize),
@@ -119,7 +123,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         {
             uint PointerSize = (uint)Instance.WinHelper.PointerSize;
             if (!TryDescribe(IOCTL, PointerSize == 8, out Layout Request, out int ReplySize))
-                return Unmodelled(IOCTL, ref Data);
+                return Unmodelled(ref Data);
 
             if (!DeviceNodes.TryWaitForSources(Instance, out NTSTATUS Parked))
                 return Refuse(ref Data, Parked);
@@ -142,6 +146,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 IoctlGetDeviceStatus => Status(ref Data, Nodes, Input, Request, Name),
                 IoctlGetRelatedDevice => Related(ref Data, Nodes, Input, Request, Name),
                 IoctlGetDeviceIdList => IdList(ref Data, Nodes, Input, Name),
+                IoctlGetDeviceInterfaceList => InterfaceList(ref Data, Nodes, Input, Name),
                 IoctlGetRegistryProperty => RegistryProperty(ref Data, Nodes, Input, Request, PointerSize, Name),
                 IoctlGetObjectProperty => ObjectProperty(ref Data, Nodes, Input, Request, PointerSize, Name),
                 _ => OpenKey(ref Data, Instance, Nodes, Input, Request, Name),
@@ -446,7 +451,6 @@ namespace Brovan.Core.Emulation.OS.Windows
             return Buffer(ref Data, (uint)RegType, Value);
         }
 
-        // Only device objects are modelled (PnpGetObjectPropertyWorker).
         private static NTSTATUS ObjectProperty(ref DeviceData Data, DeviceNodes Nodes, ReadOnlySpan<byte> Input, Layout Request, uint PointerSize,
             string Id)
         {
@@ -456,16 +460,49 @@ namespace Brovan.Core.Emulation.OS.Windows
                 || HasCallerBuffer(Input, Request, PointerSize) || !KnownType)
                 return BufferFailure(ref Data, NTSTATUS.STATUS_INVALID_PARAMETER);
 
+            DevicePropertyKey Key = new DevicePropertyKey(new Guid(Input.Slice(Request.Fields, 16)), Field(Input, Request.Fields + 16));
+            DeviceProperty Property;
+            if (Type == ObjectInterface)
+            {
+                if (!Nodes.TryFindInterface(Id, out DeviceInterface Interface))
+                    return BufferFailure(ref Data, NTSTATUS.STATUS_OBJECT_NAME_NOT_FOUND);
+                if (!DeviceNodes.TryGetInterfaceProperty(Interface, Key, out Property))
+                    return BufferFailure(ref Data, NTSTATUS.STATUS_NOT_FOUND);
+
+                return Buffer(ref Data, Property.Type, Property.Data);
+            }
+
             if (Type != ObjectDevice)
                 return BufferFailure(ref Data, NTSTATUS.STATUS_OBJECT_NAME_NOT_FOUND);
             if (!Nodes.TryFind(Id, out DeviceNode Node))
                 return BufferFailure(ref Data, NTSTATUS.STATUS_NO_SUCH_DEVICE);
 
-            DevicePropertyKey Key = new DevicePropertyKey(new Guid(Input.Slice(Request.Fields, 16)), Field(Input, Request.Fields + 16));
-            if (!Node.Properties.TryGetValue(Key, out DeviceProperty Property))
+            if (!Node.Properties.TryGetValue(Key, out Property))
                 return BufferFailure(ref Data, NTSTATUS.STATUS_NOT_FOUND);
 
             return Buffer(ref Data, Property.Type, Property.Data);
+        }
+
+        // The checks follow PiCMGetDeviceInterfaceList. A user caller gets \\?\ names.
+        private static NTSTATUS InterfaceList(ref DeviceData Data, DeviceNodes Nodes, ReadOnlySpan<byte> Input, string Instance)
+        {
+            uint Flags = Field(Input, HeaderFlags);
+            if ((Flags & ~InterfaceListPresent) != 0)
+                return BufferFailure(ref Data, NTSTATUS.STATUS_INVALID_PARAMETER);
+
+            Guid Class = new Guid(Input.Slice(InterfaceListClass, 16));
+            bool PresentOnly = (Flags & InterfaceListPresent) != 0;
+            StringBuilder List = new StringBuilder();
+            foreach (DeviceInterface Interface in Nodes.AllInterfaces)
+            {
+                if (Interface.ClassGuid != Class || (PresentOnly && !Interface.Enabled)
+                    || (!string.IsNullOrEmpty(Instance) && !Interface.Node.InstanceId.Equals(Instance, StringComparison.OrdinalIgnoreCase)))
+                    continue;
+
+                List.Append(@"\\?\").Append(Interface.Link).Append('\0');
+            }
+
+            return BufferText(ref Data, 0, List.ToString());
         }
 
         private static NTSTATUS OpenKey(ref DeviceData Data, BinaryEmulator Instance, DeviceNodes Nodes, ReadOnlySpan<byte> Input, Layout Request, string Id)
@@ -513,25 +550,13 @@ namespace Brovan.Core.Emulation.OS.Windows
             return NTSTATUS.STATUS_SUCCESS;
         }
 
-        private static NTSTATUS Unmodelled(uint IOCTL, ref DeviceData Data)
+        private static NTSTATUS Unmodelled(ref DeviceData Data)
         {
             if (Data.OutputLength < BufferReplySize)
                 return Refuse(ref Data, NTSTATUS.STATUS_BUFFER_TOO_SMALL);
 
             Span<byte> Reply = Claim(ref Data, BufferReplySize);
-
-            // cfgmgr32 reads a missing class as an empty interface list only after the sizing call asks for room for
-            // its terminator. Otherwise the caller loops forever.
-            if (IOCTL == IoctlGetDeviceInterfaceList && Data.OutputLength < BufferReplySize + EmptyInterfaceListBytes)
-            {
-                BinaryPrimitives.WriteUInt32LittleEndian(Reply.Slice(ReplyStatusOffset, 4), (uint)NTSTATUS.STATUS_BUFFER_TOO_SMALL);
-                BinaryPrimitives.WriteUInt32LittleEndian(Reply.Slice(ReplyLengthOffset, 4), EmptyInterfaceListBytes);
-            }
-            else
-            {
-                BinaryPrimitives.WriteUInt32LittleEndian(Reply.Slice(ReplyStatusOffset, 4), (uint)NTSTATUS.STATUS_OBJECT_NAME_NOT_FOUND);
-            }
-
+            BinaryPrimitives.WriteUInt32LittleEndian(Reply.Slice(ReplyStatusOffset, 4), (uint)NTSTATUS.STATUS_OBJECT_NAME_NOT_FOUND);
             return NTSTATUS.STATUS_SUCCESS;
         }
     }

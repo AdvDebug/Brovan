@@ -40,12 +40,25 @@ namespace Brovan.Core.Emulation.OS.Windows
         }
     }
 
+    // A registered interface outlives its node and is enabled only while its node is in the tree.
+    internal sealed class DeviceInterface
+    {
+        internal DeviceNode Node;
+        internal Guid ClassGuid { get; init; }
+        internal string Link { get; init; }
+        internal string DeviceName { get; init; }
+        internal bool Enabled;
+        internal WinSymbolicLink LinkObject;
+        internal readonly Dictionary<DevicePropertyKey, DeviceProperty> Properties = new Dictionary<DevicePropertyKey, DeviceProperty>();
+    }
+
     // Only Brovan code adds nodes, under KernelLock, once the device a node describes exists.
     internal sealed class DeviceNodes
     {
         internal const string RootId = @"HTREE\ROOT\0";
         internal const string ControlSet = @"\Registry\Machine\System\CurrentControlSet\";
 
+        internal const uint TypeBoolean = 0x11;
         internal const uint TypeUInt32 = 0x7;
         internal const uint TypeUInt64 = 0x9;
         internal const uint TypeGuid = 0xD;
@@ -71,6 +84,10 @@ namespace Brovan.Core.Emulation.OS.Windows
         internal static readonly Guid DriverCategory = new Guid("a8b865dd-2e3d-4094-ad97-e593a70c75d6");
         internal static readonly DevicePropertyKey DriverVersion = new(DriverCategory, 3);
         internal static readonly DevicePropertyKey DriverProvider = new(DriverCategory, 9);
+        internal static readonly DevicePropertyKey InstanceId = new(new Guid("78c34fc8-104a-4aca-9ea4-524d52996e57"), 256);
+        internal static readonly Guid InterfaceCategory = new Guid("026e516e-b814-414b-83cd-856d6fef4822");
+        internal static readonly DevicePropertyKey InterfaceEnabled = new(InterfaceCategory, 3);
+        internal static readonly DevicePropertyKey InterfaceClassGuid = new(InterfaceCategory, 4);
 
         // NT reads these CM_DRP codes from Enum\<id> values, but BUSNUMBER from the live devnode (CmGetDeviceRegPropWorker).
         private static readonly (uint Code, DevicePropertyKey Key, int RegType, string ValueName)[] RegistryProperties =
@@ -89,10 +106,14 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         private readonly Dictionary<string, DeviceNode> ById = new Dictionary<string, DeviceNode>(StringComparer.OrdinalIgnoreCase);
         private readonly List<DeviceNode> Ordered = new List<DeviceNode>();
+        private readonly Dictionary<string, DeviceInterface> InterfacesByLink = new Dictionary<string, DeviceInterface>(StringComparer.OrdinalIgnoreCase);
+        private readonly List<DeviceInterface> Interfaces = new List<DeviceInterface>();
 
         internal DeviceNode Root { get; }
 
         internal IReadOnlyList<DeviceNode> All => Ordered;
+
+        internal IReadOnlyList<DeviceInterface> AllInterfaces => Interfaces;
 
         internal DeviceNodes()
         {
@@ -107,9 +128,17 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         internal bool TryFind(string InstanceId, out DeviceNode Node) => ById.TryGetValue(InstanceId, out Node);
 
-        // CfgMgr32 requests wait for the display adapter, the one device that publishes after process start.
-        internal static bool TryWaitForSources(BinaryEmulator Instance, out NTSTATUS Parked) =>
-            Win32k.Win32kDxgk.TryGetIdentity(Instance, Win32k.Win32kDxgk.Display, out _, out Parked);
+        // The display adapter is the one device that publishes after process start.
+        internal static bool TryWaitForSources(BinaryEmulator Instance, out NTSTATUS Parked)
+        {
+            if (!Win32k.Win32kDxgk.TryGetIdentity(Instance, Win32k.Win32kDxgk.Display, out _, out Parked))
+                return false;
+
+            SyncSources(Instance);
+            return true;
+        }
+
+        internal static void SyncSources(BinaryEmulator Instance) => Instance.WinHelper.GamepadNodes.Reconcile(Instance);
 
         internal static bool TryMapRegistryProperty(uint Code, out DevicePropertyKey Key, out int RegType)
         {
@@ -137,6 +166,84 @@ namespace Brovan.Core.Emulation.OS.Windows
             Ordered.Add(Node);
             Node.Parent.Children.Add(Node);
             WriteEnumKey(WinHelper, Node);
+            return true;
+        }
+
+        // NT keeps the Enum key of a device that left, so a phantom locate still finds it.
+        internal bool TryRemove(WinSysHelper WinHelper, DeviceNode Node)
+        {
+            if (Node == Root || Node.Children.Count != 0 || !ById.TryGetValue(Node.InstanceId, out DeviceNode Present) || !ReferenceEquals(Present, Node))
+                return false;
+
+            ById.Remove(Node.InstanceId);
+            Ordered.Remove(Node);
+            Node.Parent.Children.Remove(Node);
+            foreach (DeviceInterface Interface in Interfaces)
+            {
+                if (ReferenceEquals(Interface.Node, Node))
+                    SetEnabled(WinHelper, Interface, false);
+            }
+
+            return true;
+        }
+
+        // The link is the instance ID with '#' for '\', then the class (IoRegisterDeviceInterface).
+        internal static string InterfaceLink(string InstanceId, Guid Class) => InstanceId.Replace('\\', '#') + "#" + Class.ToString("B");
+
+        // Registers the interface again when the node comes back, and enables it while the node is in the tree.
+        internal DeviceInterface RegisterInterface(WinSysHelper WinHelper, DeviceNode Node, Guid Class, string DeviceName)
+        {
+            string Link = InterfaceLink(Node.InstanceId, Class);
+            if (!InterfacesByLink.TryGetValue(Link, out DeviceInterface Interface))
+            {
+                Interface = new DeviceInterface { ClassGuid = Class, Link = Link, DeviceName = DeviceName };
+                Interface.Properties[InstanceId] = new DeviceProperty(TypeString, Encoding.Unicode.GetBytes(Node.InstanceId + "\0"));
+                Interface.Properties[InterfaceClassGuid] = new DeviceProperty(TypeGuid, Class.ToByteArray());
+                InterfacesByLink.Add(Link, Interface);
+                Interfaces.Add(Interface);
+            }
+
+            Interface.Node = Node;
+            SetEnabled(WinHelper, Interface, ById.TryGetValue(Node.InstanceId, out DeviceNode Present) && ReferenceEquals(Present, Node));
+            return Interface;
+        }
+
+        private static void SetEnabled(WinSysHelper WinHelper, DeviceInterface Interface, bool Enabled)
+        {
+            if (Interface.Enabled == Enabled)
+                return;
+
+            Interface.Enabled = Enabled;
+            if (Enabled)
+            {
+                Interface.LinkObject = WinHelper.GlobalDosDevices.AddLink(Interface.Link, Interface.DeviceName);
+            }
+            else if (Interface.LinkObject != null)
+            {
+                WinHelper.GlobalDosDevices.Remove(Interface.Link, Interface.LinkObject);
+                Interface.LinkObject = null;
+            }
+        }
+
+        internal bool TryFindInterface(string Path, out DeviceInterface Interface)
+        {
+            Interface = null;
+            if (string.IsNullOrEmpty(Path))
+                return false;
+
+            ReadOnlySpan<char> Name = Path.AsSpan();
+            if (Name.StartsWith(@"\\?\", StringComparison.Ordinal) || Name.StartsWith(@"\??\", StringComparison.Ordinal))
+                Name = Name.Slice(4);
+
+            return InterfacesByLink.TryGetValue(Name.ToString(), out Interface);
+        }
+
+        internal static bool TryGetInterfaceProperty(DeviceInterface Interface, DevicePropertyKey Key, out DeviceProperty Property)
+        {
+            if (Key != InterfaceEnabled)
+                return Interface.Properties.TryGetValue(Key, out Property);
+
+            Property = new DeviceProperty(TypeBoolean, new[] { Interface.Enabled ? (byte)0xFF : (byte)0 });
             return true;
         }
 

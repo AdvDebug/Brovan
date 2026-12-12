@@ -6,6 +6,7 @@ using System.Net;
 using static Brovan.Core.Helpers.BinaryHelpers;
 using Brovan.Core.Helpers;
 using Brovan.Core.Emulation.Guests;
+using Brovan.Core.Emulation.OS.SharedHelpers;
 using System.Security.Cryptography;
 using static Brovan.Core.Emulation.BinaryEmulator;
 using System.Buffers.Binary;
@@ -310,6 +311,7 @@ namespace Brovan.Core.Emulation
         private readonly int[] MlfqLevelSkips = new int[32];
         private int MlfqLevels;
         internal readonly WakeSignal WakeSignal = CreateWakeSignal();
+        internal readonly HostGamepads Gamepads;
         private long LastScannedWakeEpoch = -1;
 
         // HostEventQueue is process wide already, and it has to reach the signal from the GUI thread.
@@ -318,6 +320,13 @@ namespace Brovan.Core.Emulation
             WakeSignal Signal = new WakeSignal();
             OS.SharedHelpers.HostEventQueue.WakeSignal = Signal;
             return Signal;
+        }
+
+        private static HostGamepads CreateGamepads(WakeSignal Signal)
+        {
+            HostGamepads Pads = new HostGamepads(Signal);
+            HostGamepadScript.StartFromEnvironment(Pads);
+            return Pads;
         }
 
         private long MlfqSchedulerTick;
@@ -1343,6 +1352,7 @@ namespace Brovan.Core.Emulation
                 throw new BadImageFormatException("Unsupported binary architecture.");
 
             BindMainWorker();
+            Gamepads = CreateGamepads(WakeSignal);
             _binary = Binary;
             BackendArch = Arch.X86;
             BackendMode = Binary.Architecture == BinaryArchitecture.x64 ? Mode.MODE_64 : Mode.MODE_32;
@@ -1409,6 +1419,7 @@ namespace Brovan.Core.Emulation
                 throw new NullReferenceException(nameof(Binary));
 
             BindMainWorker();
+            Gamepads = CreateGamepads(WakeSignal);
             _binary = Binary;
             BackendArch = arch;
             BackendMode = mode;
@@ -3955,7 +3966,11 @@ namespace Brovan.Core.Emulation
             finally
             {
                 if (Volatile.Read(ref GuestEnded) != 0 && Interlocked.Exchange(ref GuestEndReported, 1) == 0)
+                {
                     Guest?.OnGuestEnded(this);
+                    if (HasEndedForGood)
+                        Gamepads?.StopSources();
+                }
             }
         }
 
@@ -5074,6 +5089,7 @@ namespace Brovan.Core.Emulation
             if (!Disposed)
             {
                 WinHelper?.AfdRequests.Dispose();
+                Gamepads?.Dispose();
                 if (WinHelper != null)
                     OS.Windows.WinSysHelper.EndBrovVulkParks();
 
