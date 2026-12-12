@@ -39,6 +39,7 @@ namespace Brovan.Core.Helpers
     internal static partial class DiagnosticLog
     {
         private const int MaxFactLines = 64;
+        private const int MaxCrashBytes = 64 * 1024;
 
         internal static string ListRunsJson(string BaseDirectory) =>
             JsonSerializer.Serialize(ListRuns(BaseDirectory), DiagnosticLogJsonContext.Default.ListRunRecord);
@@ -106,6 +107,14 @@ namespace Brovan.Core.Helpers
             return Run;
         }
 
+        private static string ReadBounded(string Path, int MaxBytes)
+        {
+            using FileStream Stream = new FileStream(Path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            byte[] Bytes = new byte[(int)Math.Min(Stream.Length, MaxBytes)];
+            Stream.ReadExactly(Bytes);
+            return Encoding.UTF8.GetString(Bytes);
+        }
+
         private static Dictionary<string, string> ReadFacts(string Path)
         {
             Dictionary<string, string> Facts = new Dictionary<string, string>(StringComparer.Ordinal);
@@ -159,6 +168,12 @@ namespace Brovan.Core.Helpers
                 if (!string.IsNullOrEmpty(DeviceFacts))
                     Summary.Append(DeviceFacts.Replace("\r", string.Empty)).Append('\n');
 
+                foreach (string Crash in Directory.GetFiles(SessionDirectory, "*" + CrashExtension))
+                {
+                    Summary.Append("\ncrash (process ").Append(Path.GetFileNameWithoutExtension(Crash)).Append("):\n");
+                    Summary.Append(ReadBounded(Crash, MaxCrashBytes));
+                }
+
                 string Temporary = ZipPath + ".part";
                 string Output = Path.GetFullPath(ZipPath);
                 string[] Sources = Directory.GetFiles(SessionDirectory);
@@ -171,7 +186,8 @@ namespace Brovan.Core.Helpers
 
                     foreach (string File in Sources)
                     {
-                        if (string.Equals(Path.GetFullPath(File), Output, StringComparison.OrdinalIgnoreCase))
+                        if (File.EndsWith(InfoExtension, StringComparison.Ordinal) || File.EndsWith(CrashExtension, StringComparison.Ordinal)
+                            || string.Equals(Path.GetFullPath(File), Output, StringComparison.OrdinalIgnoreCase))
                             continue;
 
                         ZipArchiveEntry Entry = Zip.CreateEntry(Path.GetFileName(File), CompressionLevel.Optimal);

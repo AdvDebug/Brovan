@@ -3346,6 +3346,8 @@ namespace Brovan.Core.Emulation
             return 0;
         }
 
+        private const ulong MaxExportNameOffset = 0x40;
+
         private static string ResolveFunctionName(ulong Address, WinModule Module)
         {
             if (Module.Exports == null || Module.Exports.Count == 0)
@@ -3368,7 +3370,11 @@ namespace Brovan.Core.Emulation
             if (BestName == null)
                 return null;
 
+            // Private functions sit between exports, so a far nearest export names some other function.
             ulong Offset = Rva - BestMatch;
+            if (Offset > MaxExportNameOffset)
+                return null;
+
             return Offset == 0 ? BestName : $"{BestName}+0x{Offset:X}";
         }
 

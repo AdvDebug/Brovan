@@ -24,6 +24,11 @@ namespace Brovan.Core.Emulation.OS.Windows
         private const int ScanChunkSlots = 64;
         private const int RegisterCount = 16;
         private const int StackPointerIndex = 4;
+        private const int FramePointerIndex = 5;
+        private const byte CallRelative = 0xE8;
+        private const byte CallIndirect = 0xFF;
+        private const int CallIndirectReg = 2;
+        private const int MaxCallLength = 7;
 
         private const int OpPushNonvol = 0;
         private const int OpAllocLarge = 1;
@@ -80,6 +85,10 @@ namespace Brovan.Core.Emulation.OS.Windows
                     Ip = CallerIp;
                     Frames.Add(new StackFrameRecord(Ip, Registers[StackPointerIndex], true));
                 }
+            }
+            else if (Stack.TryWalkFrameChain(Registers[StackPointerIndex], Registers[FramePointerIndex], MaxFrames, Frames))
+            {
+                return;
             }
 
             Stack.Scan(Registers[StackPointerIndex], MaxFrames, Frames);
@@ -207,7 +216,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                         ulong Value = PointerSize == 8
                             ? BinaryPrimitives.ReadUInt64LittleEndian(Bytes.Slice(Index * 8))
                             : BinaryPrimitives.ReadUInt32LittleEndian(Bytes.Slice(Index * 4));
-                        if (IsReturnAddress(Value))
+                        if (IsCallReturn(Value))
                             Frames.Add(new StackFrameRecord(Value, Address + (ulong)((Index + 1) * PointerSize), false));
                     }
                 }
@@ -226,6 +235,56 @@ namespace Brovan.Core.Emulation.OS.Windows
                 Image = new MappedImage(Emulator, Found.MappedBase);
                 DirectoryRead = false;
                 return true;
+            }
+
+            // 32-bit code has no unwind data. A leaf's caller is at ESP, then the EBP chain while it climbs.
+            internal bool TryWalkFrameChain(ulong Sp, ulong FramePointer, int MaxFrames, List<StackFrameRecord> Frames)
+            {
+                if (Frames.Count < MaxFrames && TryReadStackSlot(Sp, out ulong Top) && IsCallReturn(Top))
+                    Frames.Add(new StackFrameRecord(Top, Sp + 4, false));
+
+                bool Chained = false;
+                ulong Lowest = Sp;
+                while (Frames.Count < MaxFrames && FramePointer != 0 && FramePointer >= Lowest
+                    && TryReadStackSlot(FramePointer + 4, out ulong Return) && IsCallReturn(Return)
+                    && TryReadStackSlot(FramePointer, out ulong Saved))
+                {
+                    if (Frames[^1].Ip != Return)
+                        Frames.Add(new StackFrameRecord(Return, FramePointer + 8, true));
+                    Chained = true;
+                    Lowest = FramePointer + 8;
+                    FramePointer = Saved;
+                }
+
+                return Chained;
+            }
+
+            private bool IsCallReturn(ulong Address) => IsReturnAddress(Address) && FollowsCall(Address);
+
+            // A return address follows a call: E8 rel32, or FF /2 of two to seven bytes.
+            private readonly bool FollowsCall(ulong Address)
+            {
+                Span<byte> Before = stackalloc byte[MaxCallLength];
+                if (Address < MaxCallLength || !Emulator._emulator.ReadMemory(Address - MaxCallLength, Before))
+                    return false;
+
+                if (Before[MaxCallLength - 5] == CallRelative)
+                    return true;
+
+                for (int Length = 2; Length <= MaxCallLength; Length++)
+                {
+                    int At = MaxCallLength - Length;
+                    if (Before[At] == CallIndirect && ((Before[At + 1] >> 3) & 7) == CallIndirectReg)
+                        return true;
+                }
+
+                return false;
+            }
+
+            private readonly bool TryReadStackSlot(ulong Address, out ulong Value)
+            {
+                Value = 0;
+                return Address >= Low && Address <= High - 4 && Helper.TryReadPointer(Address, out Value);
             }
 
             private bool IsReturnAddress(ulong Address)

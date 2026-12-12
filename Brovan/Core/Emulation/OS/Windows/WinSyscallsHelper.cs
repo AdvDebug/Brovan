@@ -2819,7 +2819,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         public List<WinMutex> WinMutexes = new List<WinMutex>();
         public List<WinModule> WinModules = new List<WinModule>();
 
-        internal (NTSTATUS Status, ulong Address) LastFault;
+        private ulong FaultSequence;
         internal KuserSharedDataManager KuserSharedData;
         internal RPC.Ports.BaseSrvNlsUserInfo NlsUserInfo;
         internal Warbird? Warbird;
@@ -4407,6 +4407,37 @@ namespace Brovan.Core.Emulation.OS.Windows
                 || (Emulator.TryFindMemoryRegion(Page, out MemoryRegion Region) && Region.IsReserved && !Region.IsCommitted
                     && Emulator.CommitMemory(Page, PageSize, PAGE_READWRITE));
 
+        // Only an error-severity status is a crash.
+        private void RecordFault(NTSTATUS Exception, ulong Address, ulong[] Parameters)
+        {
+            if (((uint)Exception >> 30) != 3)
+                return;
+
+            WindowsThreadState State = WinEmulatedThread.GetState(Emulator.CurrentThread);
+            if (State == null)
+                return;
+
+            State.Fault ??= new GuestFault();
+            State.Fault.Record(Emulator, Exception, Address, Parameters, ++FaultSequence);
+        }
+
+        internal GuestFault FindFault(uint Status)
+        {
+            GuestFault Own = WinEmulatedThread.TryGetState(Emulator.CurrentThread)?.Fault;
+            if (Own != null && Own.Matches(Status))
+                return Own;
+
+            GuestFault Newest = null;
+            foreach (EmulatedThread Thread in Emulator.Threads.Values)
+            {
+                GuestFault Fault = WinEmulatedThread.TryGetState(Thread)?.Fault;
+                if (Fault != null && Fault.Matches(Status) && (Newest == null || Fault.Sequence > Newest.Sequence))
+                    Newest = Fault;
+            }
+
+            return Newest;
+        }
+
         private bool DispatchExceptionX86(ulong DispatcherAddress, NTSTATUS Exception, ExceptionInformation ExceptionInformation)
         {
             const uint ExceptionRecordSize = ExceptionInformation.RecordSize32;
@@ -4441,9 +4472,9 @@ namespace Brovan.Core.Emulation.OS.Windows
             WriteUInt32(Record, 0x04, ExceptionInformation?.Flags ?? 0);
             WriteUInt32(Record, 0x08, (uint)(ExceptionInformation?.NestedRecord ?? 0));
             WriteUInt32(Record, 0x0C, (uint)(ExceptionInformation?.ExceptionAddress ?? InitialEip));
-            LastFault = (Exception, ExceptionInformation?.ExceptionAddress ?? InitialEip);
 
             ulong[] Parameters = ExceptionInformation?.Parameters ?? Array.Empty<ulong>();
+            RecordFault(Exception, ExceptionInformation?.ExceptionAddress ?? InitialEip, Parameters);
             uint NumberParameters = (uint)Math.Min(Parameters.Length, ExceptionInformation.MaximumParameters);
             WriteUInt32(Record, 0x10, NumberParameters);
             for (int i = 0; i < (int)NumberParameters; i++)
@@ -4516,10 +4547,10 @@ namespace Brovan.Core.Emulation.OS.Windows
             WriteUInt32(Record, 0x04, ExceptionInformation?.Flags ?? 0u);
             WriteUInt64(Record, 0x08, ExceptionInformation?.NestedRecord ?? 0);
             WriteUInt64(Record, 0x10, ExceptionInformation?.ExceptionAddress ?? InitialRip);
-            LastFault = (Exception, ExceptionInformation?.ExceptionAddress ?? InitialRip);
 
             // Generic ExceptionInformation vector (0..15 QWORDs)
             ulong[] Parameters = ExceptionInformation?.Parameters ?? Array.Empty<ulong>();
+            RecordFault(Exception, ExceptionInformation?.ExceptionAddress ?? InitialRip, Parameters);
             int Count = Math.Min(Parameters.Length, ExceptionInformation.MaximumParameters);
 
             WriteUInt32(Record, 0x18, (uint)Count); // NumberParameters

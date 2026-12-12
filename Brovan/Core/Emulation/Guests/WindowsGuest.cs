@@ -388,11 +388,16 @@ namespace Brovan.Core.Emulation.Guests
             };
 
             string Module = null;
+            string Details = null;
             WinSysHelper Helper = Instance.WinHelper;
-            if (Helper != null && Status != 0 && (uint)Helper.LastFault.Status == Status && Helper.LastFault.Address != 0)
-                Module = Instance.DescribeAddress(Helper.LastFault.Address);
+            GuestFault Fault = Helper?.FindFault(Status);
+            if (Fault != null)
+            {
+                Module = Instance.DescribeAddress(Fault.FaultAddress);
+                Details = Fault.Describe(Instance);
+            }
 
-            return new GuestEndDescription(Name, Phrase, Module);
+            return new GuestEndDescription(Name, Phrase, Module, Details);
         }
 
         // Exit codes of paths that did not publish one are not recorded, so only the RPCSS region is given up here.

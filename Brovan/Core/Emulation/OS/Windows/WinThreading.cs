@@ -76,6 +76,8 @@ namespace Brovan.Core.Emulation.OS.Windows
         public bool UsesSharedObjects { get; set; }
         public WinToken ImpersonationToken { get; set; }
         public ulong ExceptionFunc { get; set; }
+
+        internal GuestFault Fault { get; set; }
         public bool ApcAlertable { get; set; }
         public List<WinPendingUserApc> PendingUserApcs { get; set; } = new();
         public ulong ApcFunc { get; set; }

@@ -16,7 +16,7 @@ namespace Brovan.Core.Helpers
         Closed,
     }
 
-    public readonly record struct GuestEndDescription(string Name, string Phrase, string Module);
+    public readonly record struct GuestEndDescription(string Name, string Phrase, string Module, string Details = null);
 
     internal static partial class DiagnosticLog
     {
@@ -24,6 +24,7 @@ namespace Brovan.Core.Helpers
         internal const string RunsDirectoryName = "runs";
         internal const string ToolsDirectoryName = "tools";
         internal const string InfoExtension = ".info";
+        internal const string CrashExtension = ".crash";
         private const string LegacyLogName = "error_log.log";
         private static readonly TimeSpan TrimGrace = TimeSpan.FromMinutes(10);
 
@@ -218,6 +219,7 @@ namespace Brovan.Core.Helpers
                 Facts["summary"] = Summary;
                 Facts["clean"] = Clean ? "true" : "false";
                 WriteFacts();
+                WriteCrash(Description.Details);
             }
         }
 
@@ -226,6 +228,22 @@ namespace Brovan.Core.Helpers
         {
             if (!string.IsNullOrEmpty(Value))
                 Facts[Key] = OneLine(Value);
+        }
+
+        // The caller holds Sync.
+        private static void WriteCrash(string Details)
+        {
+            if (string.IsNullOrEmpty(Details) || _basePath == null || !_run)
+                return;
+
+            try
+            {
+                File.WriteAllText(_basePath + CrashExtension, Details, new UTF8Encoding(false));
+            }
+            catch (Exception Error) when (Error is IOException or UnauthorizedAccessException)
+            {
+                WriteLine(Stamp("ERROR", "[DiagnosticLog] The crash description could not be written: " + Error.Message));
+            }
         }
 
         // The caller holds Sync.
