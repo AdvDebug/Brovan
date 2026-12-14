@@ -1,5 +1,7 @@
 using System;
+using System.Buffers;
 using System.Collections.Generic;
+using Brovan.Core.Settings;
 
 namespace Brovan.Stores
 {
@@ -30,6 +32,19 @@ namespace Brovan.Stores
         public DateTimeOffset AccessExpires;
         public string RefreshToken;
         public DateTimeOffset RefreshExpires;
+    }
+
+    // Arrays above MemoryBudget.PooledIoBytes stay out of the shared pool, which could keep them for the whole process.
+    internal static class StoreBuffers
+    {
+        public static byte[] Rent(int length) =>
+            (uint)length <= MemoryBudget.PooledIoBytes ? ArrayPool<byte>.Shared.Rent(length) : new byte[length];
+
+        public static void Return(byte[] buffer)
+        {
+            if ((uint)buffer.Length <= MemoryBudget.PooledIoBytes)
+                ArrayPool<byte>.Shared.Return(buffer);
+        }
     }
 
     internal sealed record StoreGame(string Namespace, string CatalogItemId, string AppName, string Title, string Cover);

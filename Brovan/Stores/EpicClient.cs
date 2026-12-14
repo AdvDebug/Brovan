@@ -1,9 +1,12 @@
 using System;
+using System.Buffers;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Net;
 using System.Net.Http;
 using System.Net.Http.Headers;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Threading;
@@ -23,6 +26,7 @@ namespace Brovan.Stores
         private const string AccountHost = "https://account-public-service-prod03.ol.epicgames.com";
         private const string LibraryHost = "https://library-service.live.use1a.on.epicgames.com";
         private const string CatalogHost = "https://catalog-public-service-prod06.ol.epicgames.com";
+        private const string LauncherHost = "https://launcher-public-service-prod06.ol.epicgames.com";
 
         private const int MaxLibraryPages = 50;
         private const int MaxCatalogLookups = 100;
@@ -132,6 +136,70 @@ namespace Brovan.Stores
             cache.Fetched = DateTimeOffset.UtcNow;
             cache.Save(cachePath);
             return cache.Games();
+        }
+
+        public EpicBuild PrepareInstall(StoreSession session, string space, string item, string app, CancellationToken cancel)
+        {
+            string url = $"{LauncherHost}/launcher/api/public/assets/v2/platform/Windows/namespace/{Uri.EscapeDataString(space)}" +
+                $"/catalogItem/{Uri.EscapeDataString(item)}/app/{Uri.EscapeDataString(app)}/label/Live";
+            using HttpRequestMessage request = Authed(HttpMethod.Get, url, session);
+            (string build, List<EpicMirror> mirrors) = ParseBuild(Read(request, StoreFailure.Unauthorized));
+
+            StoreException last = null;
+            foreach (EpicMirror mirror in mirrors)
+            {
+                byte[] manifest = EpicChunkSource.DownloadManifest(mirror, cancel);
+                if (manifest == null)
+                    continue;
+                try
+                {
+                    return new EpicBuild(build, EpicManifest.Parse(manifest, build), SHA1.HashData(manifest), mirrors);
+                }
+                catch (StoreException damaged)
+                {
+                    last = damaged;
+                }
+            }
+            throw last ?? new StoreException(StoreFailure.Network, "No Epic mirror served the game's file list.");
+        }
+
+        internal static (string Build, List<EpicMirror> Mirrors) ParseBuild(string body)
+        {
+            try
+            {
+                using JsonDocument document = JsonDocument.Parse(body);
+                JsonElement element = document.RootElement.GetProperty("elements")[0];
+                string build = Text(element, "buildVersion") ?? "";
+                List<EpicMirror> plain = new();
+                List<EpicMirror> signed = new();
+                foreach (JsonElement manifest in element.GetProperty("manifests").EnumerateArray())
+                {
+                    string uri = Text(manifest, "uri");
+                    if (uri == null || !uri.StartsWith("https://", StringComparison.Ordinal))
+                        continue;
+                    StringBuilder query = new();
+                    if (manifest.TryGetProperty("queryParams", out JsonElement parameters) && parameters.ValueKind == JsonValueKind.Array)
+                    {
+                        foreach (JsonElement parameter in parameters.EnumerateArray())
+                        {
+                            query.Append(query.Length == 0 ? '?' : '&')
+                                .Append(Uri.EscapeDataString(Text(parameter, "name") ?? "")).Append('=')
+                                .Append(Uri.EscapeDataString(Text(parameter, "value") ?? ""));
+                        }
+                    }
+                    EpicMirror mirror = new(uri, uri[..(uri.LastIndexOf('/') + 1)], query.ToString());
+                    (query.Length == 0 ? plain : signed).Add(mirror);
+                }
+                plain.AddRange(signed);
+                if (plain.Count == 0)
+                    throw new StoreException(StoreFailure.Failed, "Epic offered no download for this game.");
+                return (build, plain);
+            }
+            catch (Exception failure) when (failure is JsonException or KeyNotFoundException or InvalidOperationException
+                                               or IndexOutOfRangeException)
+            {
+                throw new StoreException(StoreFailure.Failed, "Epic sent a build description Brovan cannot read.");
+            }
         }
 
         public void Forget(string cacheDirectory)
@@ -407,6 +475,250 @@ namespace Brovan.Stores
                     file.Flush(true);
                 }
                 File.Move(temporary, path, true);
+            }
+        }
+    }
+
+    // The query signs the manifest request only; chunk requests go to the same base without it.
+    internal sealed record EpicMirror(string Manifest, string ChunkBase, string Query);
+
+    internal sealed record EpicBuild(string Version, InstallPlan Plan, byte[] PlanDigest, List<EpicMirror> Mirrors);
+
+    // One HTTP/1.1 connection per download: on lossy links a single multiplexed connection is far slower than several.
+    internal sealed class EpicChunkSource : IChunkSource
+    {
+        private const int MaxStoredChunk = InstallPlan.MaxChunkSize + 4096;
+        private const int MaxManifestBytes = 256 << 20;
+        private const int UnknownLengthStart = 1 << 20;
+        private static readonly TimeSpan TransferTimeout = TimeSpan.FromSeconds(60);
+
+        private static readonly HttpClient Cdn = new(new SocketsHttpHandler
+        {
+            AutomaticDecompression = DecompressionMethods.None,
+            AllowAutoRedirect = false,
+            ConnectTimeout = TimeSpan.FromSeconds(15),
+            MaxConnectionsPerServer = 32,
+            PooledConnectionLifetime = TimeSpan.FromMinutes(10),
+        })
+        {
+            DefaultRequestVersion = HttpVersion.Version11,
+            DefaultVersionPolicy = HttpVersionPolicy.RequestVersionExact,
+            Timeout = Timeout.InfiniteTimeSpan,
+        };
+
+        private sealed class MirrorSpeed
+        {
+            public double BytesPerSecond;
+            public int Samples;
+            public int Probing;
+            public int Failures;
+        }
+
+        private readonly EpicMirror[] _mirrors;
+        private readonly MirrorSpeed[] _speed;
+
+        public EpicChunkSource(List<EpicMirror> mirrors)
+        {
+            _mirrors = mirrors.ToArray();
+            _speed = new MirrorSpeed[_mirrors.Length];
+            for (int i = 0; i < _speed.Length; i++)
+                _speed[i] = new MirrorSpeed();
+        }
+
+        internal static byte[] DownloadManifest(EpicMirror mirror, CancellationToken cancel)
+        {
+            try
+            {
+                (byte[] buffer, int length) = DownloadAsync(mirror.Manifest + mirror.Query, MaxManifestBytes, cancel)
+                    .GetAwaiter().GetResult();
+                if (length == buffer.Length)
+                    return buffer;
+                try
+                {
+                    return buffer.AsSpan(0, length).ToArray();
+                }
+                finally
+                {
+                    StoreBuffers.Return(buffer);
+                }
+            }
+            catch (Exception failure) when (failure is HttpRequestException or IOException or TimeoutException or StoreException)
+            {
+                return null;
+            }
+        }
+
+        public async Task<int> FetchAsync(PlannedChunk chunk, Memory<byte> destination, CancellationToken cancel)
+        {
+            Exception last = null;
+            int first = PickMirror();
+            for (int i = 0; i < _mirrors.Length; i++)
+            {
+                int index = (first + i) % _mirrors.Length;
+                long started = Stopwatch.GetTimestamp();
+                byte[] stored = null;
+                try
+                {
+                    (stored, int length) = await DownloadAsync(_mirrors[index].ChunkBase + chunk.Location, MaxStoredChunk, cancel)
+                        .ConfigureAwait(false);
+                    int size = EpicManifest.DecodeChunk(stored.AsSpan(0, length), chunk, destination.Span);
+                    if (!InstallPlan.Matches(chunk, destination.Span[..size]))
+                        throw new StoreException(StoreFailure.Failed, "A piece of the game failed its check.");
+                    Record(index, length, Stopwatch.GetElapsedTime(started).TotalSeconds, false);
+                    return length;
+                }
+                catch (Exception failure) when (!cancel.IsCancellationRequested
+                                                && failure is HttpRequestException or IOException or TimeoutException
+                                                    or StoreException)
+                {
+                    last = failure;
+                    Record(index, 0, 0, true);
+                }
+                finally
+                {
+                    if (stored != null)
+                        StoreBuffers.Return(stored);
+                }
+            }
+            throw new StoreException(last is StoreException { Kind: StoreFailure.Failed } ? StoreFailure.Failed : StoreFailure.Network,
+                "No Epic mirror served a good piece of the game (" + last?.Message + ").");
+        }
+
+        private int PickMirror()
+        {
+            lock (_speed)
+            {
+                int best = -1;
+                double bestScore = -1;
+                int fewestProbes = 0;
+                for (int i = 0; i < _speed.Length; i++)
+                {
+                    MirrorSpeed speed = _speed[i];
+                    if (speed.Samples == 0 && speed.Failures == 0 && speed.Probing == 0)
+                    {
+                        speed.Probing++;
+                        return i;
+                    }
+                    double score = speed.Samples == 0 ? 0 : speed.BytesPerSecond / (1 + speed.Failures);
+                    if (score > bestScore)
+                    {
+                        best = i;
+                        bestScore = score;
+                    }
+                    if (_speed[i].Probing < _speed[fewestProbes].Probing)
+                        fewestProbes = i;
+                }
+                if (bestScore > 0)
+                    return best;
+                _speed[fewestProbes].Probing++;
+                return fewestProbes;
+            }
+        }
+
+        private void Record(int mirror, int bytes, double seconds, bool failed)
+        {
+            lock (_speed)
+            {
+                MirrorSpeed speed = _speed[mirror];
+                if (speed.Probing > 0)
+                    speed.Probing--;
+                if (failed)
+                {
+                    speed.Failures++;
+                    return;
+                }
+                double rate = bytes / Math.Max(seconds, 0.001);
+                speed.BytesPerSecond = speed.Samples == 0 ? rate : speed.BytesPerSecond * 0.8 + rate * 0.2;
+                speed.Samples++;
+                if (speed.Failures > 0 && speed.Samples % 8 == 0)
+                    speed.Failures--;
+            }
+        }
+
+        // HttpClient's own timeout stops at the headers, so the body gets an idle deadline that every read renews.
+        private static async Task<(byte[] Buffer, int Length)> DownloadAsync(string url, int limit, CancellationToken cancel)
+        {
+            using CancellationTokenSource idle = CancellationTokenSource.CreateLinkedTokenSource(cancel);
+            idle.CancelAfter(TransferTimeout);
+            try
+            {
+                using HttpResponseMessage response = await Cdn.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, idle.Token)
+                    .ConfigureAwait(false);
+                if (!response.IsSuccessStatusCode)
+                    throw new StoreException(StoreFailure.Network, $"HTTP {(int)response.StatusCode}");
+                long? declared = response.Content.Headers.ContentLength;
+                if (declared > limit)
+                    throw new StoreException(StoreFailure.Failed, "A download is larger than allowed.");
+
+                await using Stream body = await response.Content.ReadAsStreamAsync(idle.Token).ConfigureAwait(false);
+                return declared is > 0
+                    ? await ReadExactAsync(body, (int)declared.Value, idle).ConfigureAwait(false)
+                    : await ReadUnknownLengthAsync(body, limit, idle).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (!cancel.IsCancellationRequested)
+            {
+                throw new TimeoutException("A download stalled.");
+            }
+        }
+
+        private static async Task<(byte[] Buffer, int Length)> ReadExactAsync(Stream body, int length, CancellationTokenSource idle)
+        {
+            byte[] buffer = StoreBuffers.Rent(length);
+            try
+            {
+                for (int done = 0; done < length;)
+                {
+                    idle.CancelAfter(TransferTimeout);
+                    int read = await body.ReadAsync(buffer.AsMemory(done, length - done), idle.Token).ConfigureAwait(false);
+                    if (read == 0)
+                        throw new EndOfStreamException();
+                    done += read;
+                }
+                return (buffer, length);
+            }
+            catch
+            {
+                StoreBuffers.Return(buffer);
+                throw;
+            }
+        }
+
+        private static async Task<(byte[] Buffer, int Length)> ReadUnknownLengthAsync(Stream body, int limit, CancellationTokenSource idle)
+        {
+            CancellationToken cancel = idle.Token;
+            int capacity = Math.Min(UnknownLengthStart, limit);
+            byte[] buffer = StoreBuffers.Rent(capacity);
+            int length = 0;
+            try
+            {
+                while (true)
+                {
+                    if (length == capacity)
+                    {
+                        if (capacity == limit)
+                        {
+                            byte[] probe = new byte[1];
+                            if (await body.ReadAsync(probe, cancel).ConfigureAwait(false) != 0)
+                                throw new StoreException(StoreFailure.Failed, "A download is larger than allowed.");
+                            return (buffer, length);
+                        }
+                        capacity = (int)Math.Min((long)capacity * 2, limit);
+                        byte[] larger = StoreBuffers.Rent(capacity);
+                        buffer.AsSpan(0, length).CopyTo(larger);
+                        StoreBuffers.Return(buffer);
+                        buffer = larger;
+                    }
+                    idle.CancelAfter(TransferTimeout);
+                    int read = await body.ReadAsync(buffer.AsMemory(length, capacity - length), cancel).ConfigureAwait(false);
+                    if (read == 0)
+                        return (buffer, length);
+                    length += read;
+                }
+            }
+            catch
+            {
+                StoreBuffers.Return(buffer);
+                throw;
             }
         }
     }
