@@ -31,6 +31,8 @@ public final class Program {
     public boolean linked() { return Library.SOURCE_LINKED.equals(values.getProperty(Library.KEY_SOURCE)); }
     boolean hasLaunchTarget() { return !values.containsKey(Library.KEY_NO_TARGET) && !values.containsKey(Library.KEY_REMOVED); }
     public String id() { return id; }
+    String store() { return values.getProperty(Library.KEY_STORE, ""); }
+    String storeApp() { return values.getProperty(Library.KEY_STORE_APP, ""); }
     public File directory() { return directory; }
     public File executable() { return new File(directory, executableName()); }
     public String name() { return name; }

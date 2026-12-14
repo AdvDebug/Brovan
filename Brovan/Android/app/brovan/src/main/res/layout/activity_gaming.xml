@@ -50,6 +50,14 @@
             android:textColor="@color/text_secondary"
             android:textSize="13sp" />
 
+        <TextView
+            android:id="@+id/gaming_downloads"
+            style="@style/GamingTab"
+            android:layout_marginStart="12dp"
+            android:drawableStart="@drawable/ic_download_small"
+            android:drawablePadding="6dp"
+            android:visibility="gone" />
+
         <EditText
             android:id="@+id/gaming_search"
             android:layout_width="0dp"

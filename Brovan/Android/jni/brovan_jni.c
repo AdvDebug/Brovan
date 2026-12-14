@@ -556,6 +556,10 @@ JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void *reserved) {
    go through the real setenv: .NET's Environment.SetEnvironmentVariable does not touch the native environment on
    Unix, so OpenSSL would never see it. */
 static void use_system_certificates(void) {
+    if (getenv("SSL_CERT_DIR") != NULL) {
+        return;
+    }
+
     static const char *const directories[] = {
         "/apex/com.android.conscrypt/cacerts",
         "/system/etc/security/cacerts",

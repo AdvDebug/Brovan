@@ -138,29 +138,45 @@ namespace Brovan.Stores
             return cache.Games();
         }
 
-        public EpicBuild PrepareInstall(StoreSession session, string space, string item, string app, CancellationToken cancel)
+        public PreparedInstall PrepareInstall(StoreSession session, StoreGame game, CancellationToken cancel)
         {
-            string url = $"{LauncherHost}/launcher/api/public/assets/v2/platform/Windows/namespace/{Uri.EscapeDataString(space)}" +
-                $"/catalogItem/{Uri.EscapeDataString(item)}/app/{Uri.EscapeDataString(app)}/label/Live";
+            string url = $"{LauncherHost}/launcher/api/public/assets/v2/platform/Windows/namespace/{Uri.EscapeDataString(game.Namespace)}" +
+                $"/catalogItem/{Uri.EscapeDataString(game.CatalogItemId)}/app/{Uri.EscapeDataString(game.AppName)}/label/Live";
             using HttpRequestMessage request = Authed(HttpMethod.Get, url, session);
-            (string build, List<EpicMirror> mirrors) = ParseBuild(Read(request, StoreFailure.Unauthorized));
+            (string build, List<EpicMirror> mirrors) = ParseBuild(Read(request, StoreFailure.Unauthorized, gameRequest: true));
 
             StoreException last = null;
+            bool transient = false;
             foreach (EpicMirror mirror in mirrors)
             {
-                byte[] manifest = EpicChunkSource.DownloadManifest(mirror, cancel);
-                if (manifest == null)
-                    continue;
+                byte[] manifest;
                 try
                 {
-                    return new EpicBuild(build, EpicManifest.Parse(manifest, build), SHA1.HashData(manifest), mirrors);
+                    manifest = EpicChunkSource.DownloadManifest(mirror, cancel);
+                }
+                catch (StoreException refused) when (refused.Kind == StoreFailure.Failed)
+                {
+                    last = refused;
+                    continue;
+                }
+                if (manifest == null)
+                {
+                    transient = true;
+                    continue;
+                }
+                try
+                {
+                    return new PreparedInstall(build, EpicManifest.Parse(manifest, build), SHA1.HashData(manifest),
+                        new EpicChunkSource(mirrors));
                 }
                 catch (StoreException damaged)
                 {
                     last = damaged;
                 }
             }
-            throw last ?? new StoreException(StoreFailure.Network, "No Epic mirror served the game's file list.");
+            throw transient || last == null
+                ? new StoreException(StoreFailure.Network, "No Epic mirror served the game's file list.")
+                : last;
         }
 
         internal static (string Build, List<EpicMirror> Mirrors) ParseBuild(string body)
@@ -247,7 +263,8 @@ namespace Brovan.Stores
             }
         }
 
-        private string Read(HttpRequestMessage request, StoreFailure rejected)
+        // A game's own endpoints answer 400 or 403 for that game alone; only a 401 there says the account is gone.
+        private string Read(HttpRequestMessage request, StoreFailure rejected, bool gameRequest = false)
         {
             using HttpResponseMessage response = Send(request);
             if (response.Content.Headers.ContentLength > MaxResponseBytes)
@@ -267,7 +284,7 @@ namespace Brovan.Stores
                 return body;
 
             int status = (int)response.StatusCode;
-            if (status == 400 || status == 401 || status == 403)
+            if (status == 401 || !gameRequest && (status == 400 || status == 403))
                 throw new StoreException(rejected, $"Epic refused the request ({status} {ErrorCode(body)}).");
             throw new StoreException(status >= 500 ? StoreFailure.Network : StoreFailure.Failed,
                 $"Epic answered {status} {ErrorCode(body)}.");
@@ -482,8 +499,6 @@ namespace Brovan.Stores
     // The query signs the manifest request only; chunk requests go to the same base without it.
     internal sealed record EpicMirror(string Manifest, string ChunkBase, string Query);
 
-    internal sealed record EpicBuild(string Version, InstallPlan Plan, byte[] PlanDigest, List<EpicMirror> Mirrors);
-
     // One HTTP/1.1 connection per download: on lossy links a single multiplexed connection is far slower than several.
     internal sealed class EpicChunkSource : IChunkSource
     {
@@ -542,7 +557,8 @@ namespace Brovan.Stores
                     StoreBuffers.Return(buffer);
                 }
             }
-            catch (Exception failure) when (failure is HttpRequestException or IOException or TimeoutException or StoreException)
+            catch (Exception failure) when (failure is HttpRequestException or IOException or TimeoutException
+                                                || failure is StoreException { Kind: StoreFailure.Network })
             {
                 return null;
             }
@@ -645,7 +661,11 @@ namespace Brovan.Stores
                 using HttpResponseMessage response = await Cdn.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, idle.Token)
                     .ConfigureAwait(false);
                 if (!response.IsSuccessStatusCode)
-                    throw new StoreException(StoreFailure.Network, $"HTTP {(int)response.StatusCode}");
+                {
+                    int code = (int)response.StatusCode;
+                    bool transient = code >= 500 || code == 408 || code == 429;
+                    throw new StoreException(transient ? StoreFailure.Network : StoreFailure.Failed, $"HTTP {code}");
+                }
                 long? declared = response.Content.Headers.ContentLength;
                 if (declared > limit)
                     throw new StoreException(StoreFailure.Failed, "A download is larger than allowed.");

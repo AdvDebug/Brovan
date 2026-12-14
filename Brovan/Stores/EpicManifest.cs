@@ -98,7 +98,7 @@ namespace Brovan.Stores
             uint chunkListSize = reader.ReadUInt32();
             long chunkListEnd = SectionEnd(reader, start, chunkListSize);
             reader.ReadByte();
-            int chunkCount = ReadCount(reader, InstallPlan.MaxChunks, 16 + 8 + 20 + 1 + 4, chunkListEnd);
+            int chunkCount = ReadCount(reader, InstallPlan.MaxChunks, 16 + 8 + 20 + 1 + 4 + 8, chunkListEnd);
             string[] guids = new string[chunkCount];
             for (int i = 0; i < chunkCount; i++)
                 guids[i] = GuidText(reader.ReadBytes(16));
@@ -112,6 +112,9 @@ namespace Brovan.Stores
             uint[] windows = new uint[chunkCount];
             for (int i = 0; i < chunkCount; i++)
                 windows[i] = reader.ReadUInt32();
+            long[] stored = new long[chunkCount];
+            for (int i = 0; i < chunkCount; i++)
+                stored[i] = reader.ReadInt64();
             Skip(reader, start, chunkListSize);
 
             List<PlannedChunk> chunks = new(chunkCount);
@@ -120,7 +123,8 @@ namespace Brovan.Stores
             {
                 if (windows[i] == 0 || windows[i] > InstallPlan.MaxChunkSize || !index.TryAdd(guids[i], i))
                     throw Bad("chunk list");
-                chunks.Add(new PlannedChunk(guids[i], shas[i], (int)windows[i], Location(featureLevel, groups[i], rolling[i], guids[i])));
+                chunks.Add(new PlannedChunk(guids[i], shas[i], (int)windows[i], Location(featureLevel, groups[i], rolling[i], guids[i]),
+                    StoredSize(stored[i])));
             }
 
             start = reader.BaseStream.Position;
@@ -190,6 +194,10 @@ namespace Brovan.Stores
                     throw new StoreException(StoreFailure.Failed, "The game's file list has no SHA-1 for its pieces, which Brovan needs.");
                 Dictionary<string, string> shas = Strings(shaList);
                 Dictionary<string, string> groups = Strings(root.GetProperty("DataGroupList"));
+                Dictionary<string, string> storedSizes = root.TryGetProperty("ChunkFilesizeList", out JsonElement sizeList)
+                                                         && sizeList.ValueKind == JsonValueKind.Object
+                    ? Strings(sizeList)
+                    : new Dictionary<string, string>();
 
                 List<PlannedChunk> chunks = new();
                 Dictionary<string, int> index = new(StringComparer.OrdinalIgnoreCase);
@@ -200,8 +208,9 @@ namespace Brovan.Stores
                         || !shas.TryGetValue(guid, out string sha) || !groups.TryGetValue(guid, out string group))
                         throw Bad("chunk list");
                     ulong rolling = Blob(entry.Value.GetString(), 8);
+                    long storedSize = storedSizes.TryGetValue(guid, out string sizeText) ? StoredSize((long)Math.Min(Blob(sizeText, 8), long.MaxValue)) : 0;
                     chunks.Add(new PlannedChunk(guid, Convert.FromHexString(sha), JsonWindowSize,
-                        Location(featureLevel, (int)Blob(group, 1), rolling, guid)));
+                        Location(featureLevel, (int)Blob(group, 1), rolling, guid), storedSize));
                 }
 
                 List<PlannedFile> files = new();
@@ -366,6 +375,9 @@ namespace Brovan.Stores
                 throw new EndOfStreamException();
             return data;
         }
+
+        // A stored size only estimates the download; one out of range counts as unknown.
+        private static long StoredSize(long size) => size is > 0 and <= InstallPlan.MaxChunkSize + 4096L ? size : 0;
 
         private static int ReadCount(BinaryReader reader, int limit, int minimumElementBytes, long sectionEnd)
         {

@@ -1,6 +1,7 @@
 using System;
 using System.Buffers;
 using System.Collections.Generic;
+using System.Threading;
 using Brovan.Core.Settings;
 
 namespace Brovan.Stores
@@ -47,6 +48,8 @@ namespace Brovan.Stores
         }
     }
 
+    internal sealed record PreparedInstall(string Version, InstallPlan Plan, byte[] PlanDigest, IChunkSource Source);
+
     internal sealed record StoreGame(string Namespace, string CatalogItemId, string AppName, string Title, string Cover);
 
     /// <summary>One account-backed game store. Sessions and their persistence belong to <see cref="StoreAccounts"/>.</summary>
@@ -63,6 +66,8 @@ namespace Brovan.Stores
         List<StoreGame> Library(StoreSession session, string cacheDirectory, bool force);
 
         void SignOut(StoreSession session);
+
+        PreparedInstall PrepareInstall(StoreSession session, StoreGame game, CancellationToken cancel);
 
         void Forget(string cacheDirectory);
     }

@@ -41,6 +41,15 @@
                 android:src="@drawable/ic_play"
                 android:visibility="invisible"
                 app:tint="@color/on_accent" />
+
+            <ProgressBar
+                android:id="@+id/progress"
+                style="?android:attr/progressBarStyleHorizontal"
+                android:layout_width="match_parent"
+                android:layout_height="4dp"
+                android:layout_gravity="bottom"
+                android:max="1000"
+                android:visibility="gone" />
         </FrameLayout>
 
         <TextView

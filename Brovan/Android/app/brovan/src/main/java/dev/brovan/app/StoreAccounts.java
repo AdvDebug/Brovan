@@ -1,6 +1,7 @@
 package dev.brovan.app;
 
 import android.app.Activity;
+import android.content.Context;
 import android.security.keystore.KeyGenParameterSpec;
 import android.security.keystore.KeyProperties;
 import android.util.AtomicFile;
@@ -38,16 +39,30 @@ final class StoreAccounts {
     private static final String KEY_ALIAS = "brovan_store_accounts";
     private static final int TAG_BITS = 128;
 
+    // Calls that read or rotate an account record run one at a time across the launcher and the download job.
+    private static final Object RECORD_GATE = new Object();
+    // AtomicFile is not safe for a read during a write: a read can delete the write's pending file. Held only for
+    // the file operation itself, never across a store call.
+    private static final Object FILE_GATE = new Object();
+
+    private final Context context;
     private final Activity activity;
     private final ExecutorService worker;
 
     StoreAccounts(Activity activity, ExecutorService worker) {
+        this.context = activity;
         this.activity = activity;
         this.worker = worker;
     }
 
+    StoreAccounts(Context context) {
+        this.context = context.getApplicationContext();
+        this.activity = null;
+        this.worker = null;
+    }
+
     File directory() {
-        return new File(activity.getNoBackupFilesDir(), "stores");
+        return new File(context.getNoBackupFilesDir(), "stores");
     }
 
     String accountName(String store) {
@@ -79,8 +94,10 @@ final class StoreAccounts {
 
     void signOut(String store, Runnable done) {
         worker.execute(() -> {
-            execute(store, "signOut", null);
-            accountFile(store).delete();
+            synchronized (RECORD_GATE) {
+                executeLocked(store, "signOut", null);
+                deleteRecord(store);
+            }
             activity.runOnUiThread(() -> {
                 if (!activity.isDestroyed()) {
                     done.run();
@@ -89,7 +106,29 @@ final class StoreAccounts {
         });
     }
 
+    JSONObject callNow(String store, String op, JSONObject extra) {
+        return execute(store, op, extra);
+    }
+
+    static JSONObject callWithoutAccount(String op, JSONObject extra) {
+        try {
+            JSONObject request = extra == null ? new JSONObject() : new JSONObject(extra.toString());
+            request.put("op", op);
+            request.put("store", EPIC);
+            String text = BrovanNative.storeCall(request.toString());
+            return text == null ? failure("failed", "No reply") : new JSONObject(text);
+        } catch (JSONException failure) {
+            return failure("failed", failure.getClass().getSimpleName());
+        }
+    }
+
     private JSONObject execute(String store, String op, JSONObject extra) {
+        synchronized (RECORD_GATE) {
+            return executeLocked(store, op, extra);
+        }
+    }
+
+    private JSONObject executeLocked(String store, String op, JSONObject extra) {
         try {
             JSONObject request = extra == null ? new JSONObject() : new JSONObject(extra.toString());
             request.put("op", op);
@@ -104,14 +143,22 @@ final class StoreAccounts {
             JSONObject reply = text == null ? failure("failed", "No reply") : new JSONObject(text);
             String rotated = reply.optString("record", "");
             if (!rotated.isEmpty()) {
-                saveRecord(store, rotated);
                 reply.remove("record");
+                try {
+                    saveRecord(store, rotated);
+                } catch (IOException | GeneralSecurityException unsaved) {
+                    Log.w(TAG, "store account record not saved: " + unsaved.getClass().getSimpleName());
+                    // A refreshed sign-in that is not saved is refreshed again next time; a new one is lost.
+                    if ("signIn".equals(op)) {
+                        return failure("failed", unsaved.getClass().getSimpleName());
+                    }
+                }
             }
             if ("signedOut".equals(reply.optString("error")) && record != null) {
-                accountFile(store).delete();
+                deleteRecord(store);
             }
             return reply;
-        } catch (JSONException | IOException | GeneralSecurityException failure) {
+        } catch (JSONException failure) {
             Log.e(TAG, "store call failed: " + failure.getClass().getSimpleName());
             return failure("failed", failure.getClass().getSimpleName());
         }
@@ -134,11 +181,19 @@ final class StoreAccounts {
 
     private String record(String store) {
         AtomicFile file = accountFile(store);
-        if (!file.getBaseFile().exists()) {
-            return null;
+        byte[] sealed;
+        synchronized (FILE_GATE) {
+            if (!file.getBaseFile().exists()) {
+                return null;
+            }
+            try {
+                sealed = file.readFully();
+            } catch (IOException unreadable) {
+                Log.w(TAG, "store account record unreadable: " + unreadable.getClass().getSimpleName());
+                return null;
+            }
         }
         try {
-            byte[] sealed = file.readFully();
             int ivLength = sealed.length > 0 ? sealed[0] : 0;
             if (ivLength <= 0 || sealed.length <= 1 + ivLength) {
                 throw new GeneralSecurityException("short record");
@@ -152,8 +207,14 @@ final class StoreAccounts {
         } catch (IOException | GeneralSecurityException unreadable) {
             // A record the Keystore key cannot open, such as one restored onto another device, is a signed-out account.
             Log.w(TAG, "store account record unreadable: " + unreadable.getClass().getSimpleName());
-            file.delete();
+            deleteRecord(store);
             return null;
+        }
+    }
+
+    private void deleteRecord(String store) {
+        synchronized (FILE_GATE) {
+            accountFile(store).delete();
         }
     }
 
@@ -170,15 +231,17 @@ final class StoreAccounts {
             throw new IOException("Could not create " + folder);
         }
         AtomicFile file = accountFile(store);
-        FileOutputStream out = file.startWrite();
-        try {
-            out.write(iv.length);
-            out.write(iv);
-            out.write(sealed);
-            file.finishWrite(out);
-        } catch (IOException failure) {
-            file.failWrite(out);
-            throw failure;
+        synchronized (FILE_GATE) {
+            FileOutputStream out = file.startWrite();
+            try {
+                out.write(iv.length);
+                out.write(iv);
+                out.write(sealed);
+                file.finishWrite(out);
+            } catch (IOException failure) {
+                file.failWrite(out);
+                throw failure;
+            }
         }
     }
 

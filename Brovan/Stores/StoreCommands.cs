@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Text;
 using System.Text.Json;
+using System.Threading;
 
 namespace Brovan.Stores
 {
@@ -17,38 +18,61 @@ namespace Brovan.Stores
             ["epic"] = new EpicClient(),
         };
 
-        // Serializes every store call; StoreAccounts and each client keep unlocked per-process state.
+        // Serializes every store call but download status and stop; StoreAccounts and each client keep unlocked
+        // per-process state.
         private static readonly object Gate = new();
 
         public static string Execute(string requestJson)
         {
-            lock (Gate)
+            JsonDocument document;
+            try
             {
-                try
-                {
-                    using JsonDocument document = JsonDocument.Parse(requestJson);
-                    JsonElement request = document.RootElement;
-                    string op = Text(request, "op");
-                    if (!Clients.TryGetValue(Text(request, "store") ?? "", out IStoreClient client))
-                        return Failure(StoreFailure.Failed, "Unknown store.");
+                document = JsonDocument.Parse(requestJson);
+            }
+            catch (JsonException)
+            {
+                return Failure(StoreFailure.Failed, nameof(JsonException));
+            }
+            using (document)
+            {
+                JsonElement request = document.RootElement;
+                string op = Text(request, "op");
+                // Status and stop never wait behind a sign-in, library or prepare call, which can take a minute on a bad
+                // link.
+                if (op == "installStatus")
+                    return InstallStatus();
+                if (op == "installStop")
+                    return InstallStop(request);
+                lock (Gate)
+                    return ExecuteLocked(op, request);
+            }
+        }
 
-                    return op switch
-                    {
-                        "signInUrl" => Reply(writer => writer.WriteString("url", client.SignInUrl)),
-                        "signIn" => SignIn(client, request),
-                        "library" => Library(client, request),
-                        "signOut" => SignOut(client, request),
-                        _ => Failure(StoreFailure.Failed, "Unknown store request."),
-                    };
-                }
-                catch (StoreException failure)
+        private static string ExecuteLocked(string op, JsonElement request)
+        {
+            try
+            {
+                if (!Clients.TryGetValue(Text(request, "store") ?? "", out IStoreClient client))
+                    return Failure(StoreFailure.Failed, "Unknown store.");
+
+                return op switch
                 {
-                    return Failure(failure.Kind, failure.Message);
-                }
-                catch (Exception failure) when (failure is JsonException or IOException or UnauthorizedAccessException)
-                {
-                    return Failure(StoreFailure.Failed, failure.GetType().Name);
-                }
+                    "signInUrl" => Reply(writer => writer.WriteString("url", client.SignInUrl)),
+                    "signIn" => SignIn(client, request),
+                    "library" => Library(client, request),
+                    "signOut" => SignOut(client, request),
+                    "prepare" => Prepare(client, request),
+                    "install" => Install(client, request),
+                    _ => Failure(StoreFailure.Failed, "Unknown store request."),
+                };
+            }
+            catch (StoreException failure)
+            {
+                return Failure(failure.Kind, failure.Message);
+            }
+            catch (Exception failure) when (failure is JsonException or IOException or UnauthorizedAccessException)
+            {
+                return Failure(StoreFailure.Failed, failure.GetType().Name);
             }
         }
 
@@ -59,6 +83,7 @@ namespace Brovan.Stores
                 return Failure(StoreFailure.BadCode, "That is not a sign-in code.");
 
             StoreSession session = StoreAccounts.SignIn(client, code);
+            StoreDownloads.ForgetPrepared();
             return Reply(writer =>
             {
                 WriteAccount(writer, session);
@@ -109,10 +134,112 @@ namespace Brovan.Stores
 
         private static string SignOut(IStoreClient client, JsonElement request)
         {
+            StoreDownloads.ForgetPrepared();
             StoreAccounts.SignOut(client, Text(request, "record"));
             string directory = Text(request, "dir");
             if (!string.IsNullOrEmpty(directory))
                 client.Forget(directory);
+            return Reply(_ => { });
+        }
+
+        private static StoreGame ReadGame(JsonElement request)
+        {
+            if (!request.TryGetProperty("game", out JsonElement game) || game.ValueKind != JsonValueKind.Object)
+                throw new StoreException(StoreFailure.Failed, "No game in the request.");
+            string space = Text(game, "namespace");
+            string item = Text(game, "item");
+            string app = Text(game, "app");
+            if (string.IsNullOrEmpty(space) || string.IsNullOrEmpty(item) || string.IsNullOrEmpty(app))
+                throw new StoreException(StoreFailure.Failed, "The game in the request is incomplete.");
+            return new StoreGame(space, item, app, Text(game, "title") ?? app, "");
+        }
+
+        private static string DownloadKey(IStoreClient client, StoreGame game) => client.Id + ":" + game.AppName;
+
+        private static PreparedInstall PrepareFresh(IStoreClient client, JsonElement request, StoreGame game, out StoreSession session,
+            out bool changed)
+        {
+            session = StoreAccounts.Resume(client, Text(request, "record"), false, out changed);
+            return client.PrepareInstall(session, game, CancellationToken.None);
+        }
+
+        private static string Prepare(IStoreClient client, JsonElement request)
+        {
+            StoreGame game = ReadGame(request);
+            PreparedInstall install = PrepareFresh(client, request, game, out StoreSession session, out bool changed);
+            if (string.IsNullOrEmpty(install.Plan.LaunchExe))
+                return Failure(StoreFailure.Failed, "Epic lists no program to start for this game.");
+            StoreDownloads.Remember(DownloadKey(client, game), install);
+            return Reply(writer =>
+            {
+                if (changed)
+                    writer.WriteString("record", StoreAccounts.WriteRecord(session));
+                writer.WriteString("version", install.Version);
+                writer.WriteNumber("installBytes", install.Plan.InstallSize);
+                writer.WriteNumber("downloadBytes", install.Plan.DownloadSize);
+                writer.WriteNumber("files", install.Plan.Files.Count);
+                writer.WriteString("launchExe", install.Plan.LaunchExe);
+            });
+        }
+
+        private static string Install(IStoreClient client, JsonElement request)
+        {
+            StoreGame game = ReadGame(request);
+            string root = Text(request, "root");
+            if (string.IsNullOrEmpty(root) || !Path.IsPathFullyQualified(root))
+                return Failure(StoreFailure.Failed, "No install folder.");
+
+            string requestId = Text(request, "request");
+            if (string.IsNullOrEmpty(requestId))
+                return Failure(StoreFailure.Failed, "No download request.");
+            string key = DownloadKey(client, game) + "#" + requestId;
+            PreparedInstall install = StoreDownloads.Take(DownloadKey(client, game));
+            StoreSession session = null;
+            bool changed = false;
+            if (install == null)
+                install = PrepareFresh(client, request, game, out session, out changed);
+            if (string.IsNullOrEmpty(install.Plan.LaunchExe))
+                return Failure(StoreFailure.Failed, "Epic lists no program to start for this game.");
+            int downloads = request.TryGetProperty("downloads", out JsonElement count) && count.TryGetInt32(out int value) ? value : 8;
+            if (!StoreDownloads.Start(key, install, root, downloads))
+                return Failure(StoreFailure.Failed, "Another game is downloading.");
+            return Reply(writer =>
+            {
+                if (changed)
+                    writer.WriteString("record", StoreAccounts.WriteRecord(session));
+                writer.WriteString("key", key);
+            });
+        }
+
+        private static string InstallStatus()
+        {
+            DownloadStatus status = StoreDownloads.Status();
+            return Reply(writer =>
+            {
+                writer.WriteString("key", status.Key ?? "");
+                writer.WriteString("state", status.State switch
+                {
+                    DownloadState.Running => "running",
+                    DownloadState.Done => "done",
+                    DownloadState.Stopped => "stopped",
+                    DownloadState.Failed => "failed",
+                    _ => "idle",
+                });
+                writer.WriteNumber("applied", status.Applied);
+                writer.WriteNumber("total", status.Total);
+                writer.WriteNumber("downloaded", status.Downloaded);
+                writer.WriteString("launchExe", status.LaunchExe ?? "");
+                if (status.State == DownloadState.Failed)
+                {
+                    writer.WriteString("error", status.Failure == StoreFailure.Network ? "network" : "failed");
+                    writer.WriteString("message", status.Message ?? "");
+                }
+            });
+        }
+
+        private static string InstallStop(JsonElement request)
+        {
+            StoreDownloads.Stop(Text(request, "key"));
             return Reply(_ => { });
         }
 

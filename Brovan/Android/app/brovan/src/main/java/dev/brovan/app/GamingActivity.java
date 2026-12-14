@@ -26,8 +26,11 @@ import org.json.JSONObject;
 import java.io.File;
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -66,6 +69,20 @@ public class GamingActivity extends AppCompatActivity implements InputManager.In
     private int tab = TAB_ALL;
     private boolean epicLoading;
     private boolean epicLoaded;
+    private TextView downloadsChip;
+    private final Map<String, Program> epicInstalled = new HashMap<>();
+    private final Set<String> epicFinished = new HashSet<>();
+    private final StoreDownloads.Listener downloadsChanged = new StoreDownloads.Listener() {
+        @Override
+        public void queueChanged() {
+            runOnUiThread(GamingActivity.this::showDownloads);
+        }
+
+        @Override
+        public void progress(StoreDownloads.Entry entry) {
+            runOnUiThread(() -> epicAdapter.progress(entry));
+        }
+    };
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -122,8 +139,9 @@ public class GamingActivity extends AppCompatActivity implements InputManager.In
             tabs[i].setOnClickListener(chip -> selectTab(index));
         }
         accounts = new StoreAccounts(this, worker);
-        epicAdapter = new StoreGameAdapter(new File(getCacheDir(), "covers"), palette,
-                game -> snack(getString(R.string.epic_install_next)));
+        epicAdapter = new StoreGameAdapter(new File(getCacheDir(), "covers"), palette, this::openEpicGame);
+        downloadsChip = findViewById(R.id.gaming_downloads);
+        downloadsChip.setOnClickListener(chip -> startActivity(new Intent(this, DownloadsActivity.class)));
 
         adapter = new ProgramAdapter(new File(getCacheDir(), "icons"),
                 GuestAssets.systemResource(this, "imageres.dll.mun"), palette, new ProgramAdapter.Listener() {
@@ -183,6 +201,9 @@ public class GamingActivity extends AppCompatActivity implements InputManager.In
         showHints();
         focusPlaced = false;
         render();
+        StoreDownloads.addListener(downloadsChanged);
+        StoreDownloads.resumePending(this);
+        showDownloads();
         if (tab == TAB_EPIC) {
             loadEpic(false);
         }
@@ -200,6 +221,7 @@ public class GamingActivity extends AppCompatActivity implements InputManager.In
         if (inputs != null) {
             inputs.unregisterInputDeviceListener(this);
         }
+        StoreDownloads.removeListener(downloadsChanged);
     }
 
     @Override
@@ -293,9 +315,13 @@ public class GamingActivity extends AppCompatActivity implements InputManager.In
                 library.checkRuns(this, active);
             }
             List<Program> shown = new ArrayList<>();
+            epicInstalled.clear();
             for (Program program : library.list()) {
                 if (!program.installed()) {
                     shown.add(program);
+                }
+                if (StoreAccounts.EPIC.equals(program.store())) {
+                    epicInstalled.put(program.storeApp(), program);
                 }
             }
             shown.sort((a, b) -> a.name().toLowerCase(Locale.ROOT).compareTo(b.name().toLowerCase(Locale.ROOT)));
@@ -308,6 +334,52 @@ public class GamingActivity extends AppCompatActivity implements InputManager.In
         } catch (IOException failure) {
             snack(failure.getMessage());
         }
+    }
+
+    private void showDownloads() {
+        if (isDestroyed()) {
+            return;
+        }
+        Map<String, StoreDownloads.Entry> epic = new HashMap<>();
+        Set<String> ids = new HashSet<>();
+        int active = 0;
+        boolean newlyDone = false;
+        for (StoreDownloads.Entry entry : StoreDownloads.entries(this)) {
+            ids.add(entry.id);
+            if (StoreDownloads.CANCELED.equals(entry.state)) {
+                continue;
+            }
+            if (StoreAccounts.EPIC.equals(entry.store)) {
+                epic.put(entry.app, entry);
+            }
+            if (StoreDownloads.DONE.equals(entry.state)) {
+                newlyDone |= StoreAccounts.EPIC.equals(entry.store) && epicFinished.add(entry.id);
+            } else {
+                active++;
+            }
+        }
+        epicFinished.retainAll(ids);
+        if (newlyDone) {
+            render();
+        }
+        downloadsChip.setVisibility(epic.isEmpty() && active == 0 ? View.GONE : View.VISIBLE);
+        downloadsChip.setText(active == 0 ? getString(R.string.downloads_title) : getString(R.string.downloads_chip, active));
+        epicAdapter.states(epic, new HashSet<>(epicInstalled.keySet()));
+    }
+
+    private void openEpicGame(StoreGameAdapter.Game game) {
+        Program installed = epicInstalled.get(game.app);
+        if (installed != null) {
+            launch(installed);
+            return;
+        }
+        StoreDownloads.Entry entry = StoreDownloads.find(this, StoreAccounts.EPIC, game.app);
+        if (entry != null && (entry.runnable() || StoreDownloads.PAUSED.equals(entry.state)
+                || StoreDownloads.FINISHING.equals(entry.state))) {
+            startActivity(new Intent(this, DownloadsActivity.class));
+            return;
+        }
+        InstallSheet.show(this, accounts, worker, library, game, epicAdapter.cover(game), this::showDownloads);
     }
 
     private void showEmptyState() {

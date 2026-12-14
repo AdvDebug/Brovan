@@ -119,6 +119,45 @@ namespace Brovan.Tests
         private static readonly byte[] Digest = SHA1.HashData(Encoding.ASCII.GetBytes("plan"));
 
         [Fact]
+        public async Task BackgroundInstallReportsItsProgressAndEnd()
+        {
+            (InstallPlan plan, byte[][] data, Dictionary<string, byte[]> expected) = MakePlan();
+            PreparedInstall install = new("1", plan, Digest, new FakeSource(data));
+            Assert.True(StoreDownloads.Start("test:game", install, _root, 2));
+            DownloadStatus status = StoreDownloads.Status();
+            for (int wait = 0; status.State == DownloadState.Running && wait < 1000; wait++)
+            {
+                await Task.Delay(10);
+                status = StoreDownloads.Status();
+            }
+            Assert.Equal(DownloadState.Done, status.State);
+            Assert.Equal("test:game", status.Key);
+            Assert.Equal(status.Total, status.Applied);
+            AssertInstalled(expected);
+        }
+
+        private sealed class BrokenSource : IChunkSource
+        {
+            public Task<int> FetchAsync(PlannedChunk chunk, Memory<byte> destination, CancellationToken cancel) =>
+                throw new InvalidOperationException("broken source");
+        }
+
+        [Fact]
+        public async Task BackgroundInstallThatThrowsEndsAsFailed()
+        {
+            (InstallPlan plan, _, _) = MakePlan();
+            Assert.True(StoreDownloads.Start("test:broken", new PreparedInstall("1", plan, Digest, new BrokenSource()), _root, 2));
+            DownloadStatus status = StoreDownloads.Status();
+            for (int wait = 0; status.State == DownloadState.Running && wait < 1000; wait++)
+            {
+                await Task.Delay(10);
+                status = StoreDownloads.Status();
+            }
+            Assert.Equal(DownloadState.Failed, status.State);
+            Assert.Contains("broken source", status.Message);
+        }
+
+        [Fact]
         public async Task InstallsEveryFileAndPublishes()
         {
             (InstallPlan plan, byte[][] data, Dictionary<string, byte[]> expected) = MakePlan();

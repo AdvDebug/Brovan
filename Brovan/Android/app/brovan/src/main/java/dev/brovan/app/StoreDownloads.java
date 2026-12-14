@@ -1,0 +1,734 @@
+package dev.brovan.app;
+
+import android.app.Notification;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
+import android.app.PendingIntent;
+import android.app.job.JobInfo;
+import android.app.job.JobScheduler;
+import android.content.ComponentName;
+import android.content.Context;
+import android.content.Intent;
+import android.net.NetworkCapabilities;
+import android.net.NetworkRequest;
+import android.os.Build;
+import android.util.AtomicFile;
+import android.util.Log;
+
+import org.json.JSONArray;
+import org.json.JSONException;
+import org.json.JSONObject;
+
+import java.io.File;
+import java.io.FileNotFoundException;
+import java.io.FileOutputStream;
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.UUID;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.function.Predicate;
+
+/**
+ * The store download queue. One game downloads at a time, in queue order. The queue file is the only state that
+ * outlives the process; the install itself resumes from its own journal. Each request has an id, so a late pause,
+ * cancel or cleanup for an earlier request of the same game cannot touch a newer one.
+ */
+final class StoreDownloads {
+
+    static final String QUEUED = "queued";
+    static final String RUNNING = "running";
+    static final String PAUSED = "paused";
+    static final String FAILED = "failed";
+    static final String CANCELED = "canceled";
+    static final String FINISHING = "finishing";
+    static final String DONE = "done";
+
+    static final int NOTIFICATION_PROGRESS = 7101;
+    static final int JOB_ID = 7101;
+    static final String EXTRA_ID = "id";
+
+    interface Listener {
+        void queueChanged();
+
+        void progress(Entry entry);
+    }
+
+    private static final String TAG = "BrovanDownloads";
+    private static final String CHANNEL = "downloads";
+    private static final int MAX_FINISHED = 20;
+    private static final long MINIMUM_CHUNK_BYTES = 8L << 20;
+    private static final Object GATE = new Object();
+    private static final CopyOnWriteArrayList<Listener> LISTENERS = new CopyOnWriteArrayList<>();
+    private static final ExecutorService SIDE = Executors.newSingleThreadExecutor();
+    private static List<Entry> cache;
+    private static Object runnerOwner;
+    private static long progressShown;
+    private static final long PROGRESS_REPEAT_MS = 2000;
+    private static volatile boolean saveFailing;
+    private static volatile boolean channelReady;
+
+    static final class Entry {
+        String id;
+        String store;
+        String app;
+        String space;
+        String item;
+        String title;
+        String cover;
+        boolean wifiOnly;
+        String state = QUEUED;
+        long applied;
+        long total;
+        long downloadBytes;
+        long downloaded;
+        String message = "";
+
+        boolean runnable() {
+            return QUEUED.equals(state) || RUNNING.equals(state);
+        }
+
+        String key() {
+            return store + ":" + app + "#" + id;
+        }
+
+        JSONObject game() throws JSONException {
+            JSONObject game = new JSONObject();
+            game.put("namespace", space);
+            game.put("item", item);
+            game.put("app", app);
+            game.put("title", title);
+            return game;
+        }
+
+        Entry copy() {
+            Entry copy = new Entry();
+            copy.id = id;
+            copy.store = store;
+            copy.app = app;
+            copy.space = space;
+            copy.item = item;
+            copy.title = title;
+            copy.cover = cover;
+            copy.wifiOnly = wifiOnly;
+            copy.state = state;
+            copy.applied = applied;
+            copy.total = total;
+            copy.downloadBytes = downloadBytes;
+            copy.downloaded = downloaded;
+            copy.message = message;
+            return copy;
+        }
+
+        private JSONObject toJson() throws JSONException {
+            JSONObject json = new JSONObject();
+            json.put("id", id);
+            json.put("store", store);
+            json.put("app", app);
+            json.put("namespace", space);
+            json.put("item", item);
+            json.put("title", title);
+            json.put("cover", cover);
+            json.put("wifiOnly", wifiOnly);
+            json.put("state", state);
+            json.put("applied", applied);
+            json.put("total", total);
+            json.put("downloadBytes", downloadBytes);
+            json.put("message", message);
+            return json;
+        }
+
+        private static Entry fromJson(JSONObject json) {
+            Entry entry = new Entry();
+            entry.id = json.optString("id");
+            entry.store = json.optString("store");
+            entry.app = json.optString("app");
+            entry.space = json.optString("namespace");
+            entry.item = json.optString("item");
+            entry.title = json.optString("title");
+            entry.cover = json.optString("cover");
+            entry.wifiOnly = json.optBoolean("wifiOnly");
+            entry.state = json.optString("state", QUEUED);
+            entry.applied = json.optLong("applied");
+            entry.total = json.optLong("total");
+            entry.downloadBytes = json.optLong("downloadBytes");
+            entry.message = json.optString("message");
+            return entry;
+        }
+    }
+
+    private StoreDownloads() {
+    }
+
+    static void addListener(Listener listener) {
+        LISTENERS.add(listener);
+    }
+
+    static void removeListener(Listener listener) {
+        LISTENERS.remove(listener);
+    }
+
+    static List<Entry> entries(Context context) {
+        synchronized (GATE) {
+            List<Entry> copies = new ArrayList<>();
+            for (Entry entry : load(context)) {
+                copies.add(entry.copy());
+            }
+            return copies;
+        }
+    }
+
+    static Entry find(Context context, String store, String app) {
+        synchronized (GATE) {
+            for (Entry entry : load(context)) {
+                if (entry.store.equals(store) && entry.app.equals(app) && !CANCELED.equals(entry.state)) {
+                    return entry.copy();
+                }
+            }
+            return null;
+        }
+    }
+
+    static String state(Context context, String id) {
+        synchronized (GATE) {
+            Entry entry = byId(load(context), id);
+            return entry == null ? null : entry.state;
+        }
+    }
+
+    /**
+     * Adds a game, or restarts its paused or failed request so the files already downloaded are kept. Returns false
+     * when the queue could not be saved. Call from a visible screen: Android schedules a user-initiated transfer job
+     * only then.
+     */
+    static boolean enqueue(Context context, Entry added) {
+        boolean schedule;
+        synchronized (GATE) {
+            List<Entry> entries = load(context);
+            Entry previous = null;
+            for (Entry entry : entries) {
+                if (entry.store.equals(added.store) && entry.app.equals(added.app) && !CANCELED.equals(entry.state)) {
+                    previous = entry;
+                }
+            }
+            if (previous != null && (previous.runnable() || FINISHING.equals(previous.state))) {
+                return true;
+            }
+            Entry entry = added.copy();
+            entry.id = previous != null && !DONE.equals(previous.state) ? previous.id : UUID.randomUUID().toString();
+            entry.state = QUEUED;
+            entry.message = "";
+            if (previous != null) {
+                entries.remove(previous);
+            }
+            entries.add(entry);
+            if (!save(context, entries)) {
+                return false;
+            }
+            schedule = runnerOwner == null;
+        }
+        queueChanged();
+        if (schedule) {
+            start(context);
+        }
+        return true;
+    }
+
+    static void pause(Context context, String id) {
+        Entry entry = transition(context, id, PAUSED);
+        if (entry != null) {
+            SIDE.execute(() -> stopInstall(entry));
+        }
+    }
+
+    static void resume(Context context, String id) {
+        boolean schedule;
+        synchronized (GATE) {
+            List<Entry> entries = load(context);
+            Entry entry = byId(entries, id);
+            if (entry == null || !(PAUSED.equals(entry.state) || FAILED.equals(entry.state))) {
+                return;
+            }
+            entry.state = QUEUED;
+            entry.message = "";
+            if (!save(context, entries)) {
+                return;
+            }
+            schedule = runnerOwner == null;
+        }
+        queueChanged();
+        if (schedule) {
+            start(context);
+        }
+    }
+
+    /** The partly installed files go once the install has stopped writing them: by the running job, or here. */
+    static void cancel(Context context, String id) {
+        Entry entry = transition(context, id, CANCELED);
+        if (entry == null) {
+            return;
+        }
+        Context appContext = context.getApplicationContext();
+        SIDE.execute(() -> {
+            stopInstall(entry);
+            StoreDownloadRunner.discardCanceled(appContext);
+        });
+    }
+
+    static void clearFinished(Context context, String id) {
+        boolean removed;
+        synchronized (GATE) {
+            List<Entry> entries = load(context);
+            Entry entry = byId(entries, id);
+            removed = entry != null && (DONE.equals(entry.state) || FAILED.equals(entry.state)) && entries.remove(entry)
+                    && save(context, entries);
+        }
+        if (removed) {
+            queueChanged();
+        }
+    }
+
+    /** Restarts a queue that a reboot or a killed process left behind. Called when a launcher screen opens. */
+    static void resumePending(Context context) {
+        boolean runnable = false;
+        boolean canceled = false;
+        synchronized (GATE) {
+            if (runnerOwner != null) {
+                return;
+            }
+            for (Entry entry : load(context)) {
+                runnable |= entry.runnable() || FINISHING.equals(entry.state);
+                canceled |= CANCELED.equals(entry.state);
+            }
+        }
+        if (runnable) {
+            start(context);
+        } else if (canceled) {
+            Context appContext = context.getApplicationContext();
+            SIDE.execute(() -> StoreDownloadRunner.discardCanceled(appContext));
+        }
+    }
+
+    /** Starts a runner for games that a cleanup kept waiting; never schedules cleanup again by itself. */
+    static void startIfRunnable(Context context) {
+        synchronized (GATE) {
+            if (runnerOwner != null) {
+                return;
+            }
+            boolean runnable = false;
+            for (Entry entry : load(context)) {
+                runnable |= entry.runnable() || FINISHING.equals(entry.state);
+            }
+            if (!runnable) {
+                return;
+            }
+        }
+        start(context);
+    }
+
+    private static void start(Context context) {
+        Context app = context.getApplicationContext();
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            long bytes = 0;
+            boolean wifiOnly = true;
+            for (Entry entry : entries(app)) {
+                if (entry.runnable()) {
+                    bytes += Math.max(0, entry.downloadBytes);
+                    wifiOnly &= entry.wifiOnly;
+                }
+            }
+            // Wi-Fi is required of the job only when every waiting game asks for it; a mixed queue runs on any
+            // connection and the runner applies each game's own rule.
+            NetworkRequest.Builder network = new NetworkRequest.Builder()
+                    .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                    .addCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED);
+            if (wifiOnly) {
+                network.addTransportType(NetworkCapabilities.TRANSPORT_WIFI);
+            }
+            JobInfo.Builder job = new JobInfo.Builder(JOB_ID, new ComponentName(app, StoreDownloadJob.class))
+                    .setUserInitiated(true)
+                    .setPersisted(true)
+                    .setRequiredNetwork(network.build());
+            if (bytes > 0) {
+                job.setEstimatedNetworkBytes(bytes, 0).setMinimumNetworkChunkBytes(Math.min(MINIMUM_CHUNK_BYTES, bytes));
+            }
+            try {
+                if (app.getSystemService(JobScheduler.class).schedule(job.build()) == JobScheduler.RESULT_SUCCESS) {
+                    return;
+                }
+            } catch (RuntimeException refused) {
+                Log.w(TAG, "download job refused: " + refused.getClass().getSimpleName());
+            }
+        }
+        try {
+            app.startForegroundService(new Intent(app, StoreDownloadService.class));
+        } catch (RuntimeException refused) {
+            Log.w(TAG, "download service refused: " + refused.getClass().getSimpleName());
+        }
+    }
+
+    static void stopInstall(Entry entry) {
+        try {
+            JSONObject request = new JSONObject();
+            request.put("key", entry.key());
+            StoreAccounts.callWithoutAccount("installStop", request);
+        } catch (JSONException ignored) {
+        }
+    }
+
+    /** Claims the queue for one runner: a token for the release calls, or null while another runner owns it. */
+    static Object claimRunner() {
+        synchronized (GATE) {
+            if (runnerOwner != null) {
+                return null;
+            }
+            runnerOwner = new Object();
+            return runnerOwner;
+        }
+    }
+
+    /**
+     * Gives the queue up when nothing in it can run, in the same step that checks it, so a game queued meanwhile
+     * either is seen here or schedules a new runner.
+     */
+    static boolean releaseRunnerIfIdle(Context context, Object owner) {
+        synchronized (GATE) {
+            for (Entry entry : load(context)) {
+                if (entry.runnable() || CANCELED.equals(entry.state)) {
+                    return false;
+                }
+            }
+            if (runnerOwner == owner) {
+                runnerOwner = null;
+            }
+            return true;
+        }
+    }
+
+    static void releaseRunner(Object owner) {
+        synchronized (GATE) {
+            if (runnerOwner == owner) {
+                runnerOwner = null;
+            }
+        }
+    }
+
+    /** True after a failed queue write until a write succeeds; a runner stops its pass instead of looping. */
+    static boolean saveFailing() {
+        return saveFailing;
+    }
+
+    static void clearSaveFailure() {
+        saveFailing = false;
+    }
+
+    /**
+     * A game left in FINISHING by a killed process: done when its library record already points at this request's
+     * folder, otherwise back in the queue. Called by the runner that owns the queue.
+     */
+    static void recoverFinishing(Context context, Library library) {
+        for (Entry entry : entries(context)) {
+            if (!FINISHING.equals(entry.state)) {
+                continue;
+            }
+            boolean published;
+            try {
+                Program installed = library.findStoreGame(entry.store, entry.app);
+                published = installed != null && installed.directory().getCanonicalFile().equals(
+                        library.storeDirectory(entry.store, entry.app, entry.id).getCanonicalFile());
+            } catch (IOException unknown) {
+                continue;
+            }
+            synchronized (GATE) {
+                List<Entry> entries = load(context);
+                Entry stored = byId(entries, entry.id);
+                if (stored != null && FINISHING.equals(stored.state)) {
+                    stored.state = published ? DONE : QUEUED;
+                    save(context, entries);
+                }
+            }
+        }
+        queueChanged();
+    }
+
+    /** Removing an installed store game also removes its finished download. */
+    static void forgetGame(Context context, String store, String app) {
+        boolean removed;
+        synchronized (GATE) {
+            List<Entry> entries = load(context);
+            removed = entries.removeIf(entry -> entry.store.equals(store) && entry.app.equals(app)
+                    && DONE.equals(entry.state)) && save(context, entries);
+        }
+        if (removed) {
+            queueChanged();
+        }
+    }
+
+    /** The first runnable game that may start now under its network rule and retry time; null when none can. */
+    static Entry next(Context context, boolean online, boolean wifi, Predicate<String> ready) {
+        synchronized (GATE) {
+            if (!online) {
+                return null;
+            }
+            for (Entry entry : load(context)) {
+                if (entry.runnable() && (wifi || !entry.wifiOnly) && ready.test(entry.id)) {
+                    return entry.copy();
+                }
+            }
+            return null;
+        }
+    }
+
+    static Entry nextCanceled(Context context) {
+        synchronized (GATE) {
+            for (Entry entry : load(context)) {
+                if (CANCELED.equals(entry.state)) {
+                    return entry.copy();
+                }
+            }
+            return null;
+        }
+    }
+
+    /** Moves a runnable request to another runnable or end state; false when the user paused or canceled it. */
+    static boolean advance(Context context, Entry runner, String state, String message) {
+        synchronized (GATE) {
+            List<Entry> entries = load(context);
+            Entry entry = byId(entries, runner.id);
+            boolean finishing = entry != null && FINISHING.equals(entry.state);
+            boolean allowed = entry != null && (entry.runnable() || finishing && (DONE.equals(state) || FAILED.equals(state)));
+            if (!allowed) {
+                return false;
+            }
+            entry.state = state;
+            entry.message = message;
+            entry.applied = runner.applied;
+            entry.total = runner.total;
+            if (DONE.equals(state)) {
+                trimFinished(entries);
+            }
+            if (!save(context, entries)) {
+                return false;
+            }
+        }
+        queueChanged();
+        return true;
+    }
+
+    /** Progress lives in memory while the job runs; the queue file is written only on state changes. */
+    static void progress(Entry runner) {
+        Entry shown;
+        synchronized (GATE) {
+            Entry entry = cache == null ? null : byId(cache, runner.id);
+            long now = android.os.SystemClock.elapsedRealtime();
+            boolean unchanged = entry != null && entry.applied == runner.applied && entry.downloaded == runner.downloaded
+                    && entry.total == runner.total;
+            if (entry == null || unchanged && now - progressShown < PROGRESS_REPEAT_MS) {
+                return;
+            }
+            progressShown = now;
+            entry.applied = runner.applied;
+            entry.total = runner.total;
+            entry.downloaded = runner.downloaded;
+            shown = entry.copy();
+        }
+        for (Listener listener : LISTENERS) {
+            listener.progress(shown);
+        }
+    }
+
+    static void remove(Context context, String id) {
+        boolean removed;
+        synchronized (GATE) {
+            List<Entry> entries = load(context);
+            Entry entry = byId(entries, id);
+            removed = entry != null && entries.remove(entry) && save(context, entries);
+        }
+        if (removed) {
+            queueChanged();
+        }
+    }
+
+    // Pause and cancel do not apply while the finished game is being added to the library, nor afterwards.
+    private static Entry transition(Context context, String id, String state) {
+        Entry changed;
+        synchronized (GATE) {
+            List<Entry> entries = load(context);
+            Entry entry = byId(entries, id);
+            boolean allowed = entry != null && !DONE.equals(entry.state) && !FINISHING.equals(entry.state)
+                    && !CANCELED.equals(entry.state) && (CANCELED.equals(state) || entry.runnable());
+            if (!allowed) {
+                return null;
+            }
+            entry.state = state;
+            entry.message = "";
+            if (!save(context, entries)) {
+                return null;
+            }
+            changed = entry.copy();
+        }
+        queueChanged();
+        return changed;
+    }
+
+    // Called with GATE held.
+    private static Entry byId(List<Entry> entries, String id) {
+        for (Entry entry : entries) {
+            if (entry.id.equals(id)) {
+                return entry;
+            }
+        }
+        return null;
+    }
+
+    private static void trimFinished(List<Entry> entries) {
+        int finished = 0;
+        for (int i = entries.size() - 1; i >= 0; i--) {
+            if (DONE.equals(entries.get(i).state) && ++finished > MAX_FINISHED) {
+                entries.remove(i);
+            }
+        }
+    }
+
+    private static void queueChanged() {
+        for (Listener listener : LISTENERS) {
+            listener.queueChanged();
+        }
+    }
+
+    private static AtomicFile file(Context context) {
+        return new AtomicFile(new File(new File(context.getNoBackupFilesDir(), "stores"), "downloads.json"));
+    }
+
+    // Called with GATE held.
+    private static List<Entry> load(Context context) {
+        if (cache != null) {
+            return cache;
+        }
+        List<Entry> entries = new ArrayList<>();
+        try {
+            JSONArray array = new JSONArray(new String(file(context).readFully(), StandardCharsets.UTF_8));
+            for (int i = 0; i < array.length(); i++) {
+                JSONObject json = array.optJSONObject(i);
+                if (json != null && !json.optString("store").isEmpty() && !json.optString("app").isEmpty()) {
+                    Entry entry = Entry.fromJson(json);
+                    if (entry.id.isEmpty()) {
+                        entry.id = UUID.randomUUID().toString();
+                    }
+                    entries.add(entry);
+                }
+            }
+        } catch (FileNotFoundException none) {
+            // An empty queue.
+        } catch (IOException | JSONException damaged) {
+            Log.w(TAG, "download queue unreadable: " + damaged.getClass().getSimpleName());
+        }
+        cache = entries;
+        return entries;
+    }
+
+    // Called with GATE held. On failure the memory copy is dropped, so it never claims a state the file lacks.
+    private static boolean save(Context context, List<Entry> entries) {
+        AtomicFile file = file(context);
+        File folder = file.getBaseFile().getParentFile();
+        FileOutputStream out = null;
+        try {
+            if (!folder.isDirectory() && !folder.mkdirs()) {
+                throw new IOException("Could not create " + folder);
+            }
+            JSONArray array = new JSONArray();
+            for (Entry entry : entries) {
+                array.put(entry.toJson());
+            }
+            out = file.startWrite();
+            out.write(array.toString().getBytes(StandardCharsets.UTF_8));
+            file.finishWrite(out);
+            saveFailing = false;
+            return true;
+        } catch (IOException | JSONException failure) {
+            if (out != null) {
+                file.failWrite(out);
+            }
+            cache = null;
+            saveFailing = true;
+            Log.e(TAG, "download queue not saved: " + failure.getClass().getSimpleName());
+            return false;
+        }
+    }
+
+    static Notification.Builder progressBuilder(Context context) {
+        channel(context);
+        return new Notification.Builder(context, CHANNEL)
+                .setSmallIcon(android.R.drawable.stat_sys_download)
+                .setOngoing(true)
+                .setOnlyAlertOnce(true)
+                .setCategory(Notification.CATEGORY_PROGRESS)
+                .setContentIntent(openLauncher(context))
+                .setContentTitle(context.getString(R.string.download_starting));
+    }
+
+    static PendingIntent pauseIntent(Context context, Entry entry) {
+        Intent pause = new Intent(context, StoreDownloadReceiver.class).putExtra(EXTRA_ID, entry.id);
+        return PendingIntent.getBroadcast(context, entry.id.hashCode(), pause,
+                PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
+    }
+
+    static void notifyReady(Context context, Entry entry) {
+        channel(context);
+        Notification ready = new Notification.Builder(context, CHANNEL)
+                .setSmallIcon(android.R.drawable.stat_sys_download_done)
+                .setContentTitle(context.getString(R.string.download_ready, entry.title))
+                .setAutoCancel(true)
+                .setContentIntent(openLauncher(context))
+                .build();
+        notify(context, resultId(entry), ready);
+    }
+
+    static void notifyFailed(Context context, Entry entry) {
+        channel(context);
+        Notification failed = new Notification.Builder(context, CHANNEL)
+                .setSmallIcon(android.R.drawable.stat_notify_error)
+                .setContentTitle(context.getString(R.string.download_failed, entry.title))
+                .setContentText(entry.message)
+                .setAutoCancel(true)
+                .setContentIntent(openLauncher(context))
+                .build();
+        notify(context, resultId(entry), failed);
+    }
+
+    static void notify(Context context, int id, Notification notification) {
+        try {
+            context.getSystemService(NotificationManager.class).notify(id, notification);
+        } catch (SecurityException hidden) {
+            Log.w(TAG, "notification not shown: permission missing");
+        }
+    }
+
+    private static int resultId(Entry entry) {
+        return NOTIFICATION_PROGRESS + 1 + (entry.id.hashCode() & 0xFFFF);
+    }
+
+    private static PendingIntent openLauncher(Context context) {
+        Intent open = context.getPackageManager().getLaunchIntentForPackage(context.getPackageName());
+        if (open == null) {
+            open = new Intent(context, MainActivity.class);
+        }
+        open.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED);
+        return PendingIntent.getActivity(context, 0, open, PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
+    }
+
+    private static void channel(Context context) {
+        if (channelReady) {
+            return;
+        }
+        NotificationManager manager = context.getSystemService(NotificationManager.class);
+        if (manager.getNotificationChannel(CHANNEL) == null) {
+            manager.createNotificationChannel(new NotificationChannel(CHANNEL, context.getString(R.string.download_channel),
+                    NotificationManager.IMPORTANCE_LOW));
+        }
+        channelReady = true;
+    }
+}

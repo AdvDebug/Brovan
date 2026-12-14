@@ -5,7 +5,7 @@ using System.Security.Cryptography;
 
 namespace Brovan.Stores
 {
-    internal sealed record PlannedChunk(string Key, byte[] Sha1, int Size, string Location);
+    internal sealed record PlannedChunk(string Key, byte[] Sha1, int Size, string Location, long StoredSize = 0);
 
     internal readonly record struct PlannedPart(int Chunk, int ChunkOffset, int Size, long FileOffset);
 
@@ -33,6 +33,17 @@ namespace Brovan.Stores
         public List<PlannedChunk> Chunks { get; }
 
         public List<PlannedFile> Files { get; }
+
+        public long DownloadSize
+        {
+            get
+            {
+                long total = 0;
+                foreach (PlannedChunk chunk in Chunks)
+                    total += chunk.StoredSize > 0 ? chunk.StoredSize : chunk.Size;
+                return total;
+            }
+        }
 
         public long InstallSize
         {

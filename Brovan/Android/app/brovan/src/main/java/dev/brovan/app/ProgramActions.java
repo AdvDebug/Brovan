@@ -20,7 +20,6 @@ import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.ExecutorService;
 
-/** The menu a program's long press opens, shared by both launcher homes. */
 final class ProgramActions {
 
     interface Host {
@@ -198,6 +197,9 @@ final class ProgramActions {
         worker.execute(() -> {
             try {
                 library.remove(program);
+                if (!program.store().isEmpty()) {
+                    StoreDownloads.forgetGame(activity, program.store(), program.storeApp());
+                }
                 ShortcutManager shortcuts = activity.getSystemService(ShortcutManager.class);
                 if (shortcuts != null) {
                     shortcuts.disableShortcuts(Collections.singletonList(shortcutId(program)),

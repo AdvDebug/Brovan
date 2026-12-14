@@ -67,7 +67,7 @@ namespace Brovan.Stores
         private Exception _workerFailure;
         private volatile bool _commitNow;
         private long _appliedBytes;
-        private long _neededBytes;
+        private long _totalBytes;
         private long _downloadedBytes;
 
         private StoreInstaller(InstallPlan plan, IChunkSource source, string root, InstallOptions options)
@@ -131,7 +131,11 @@ namespace Brovan.Stores
         {
             ReconcileFiles();
             if (_journal.Published)
+            {
+                CountProgress();
+                ReportProgress();
                 return;
+            }
 
             for (int pass = 0; ; pass++)
             {
@@ -276,8 +280,6 @@ namespace Brovan.Stores
         private List<int> PreparePass()
         {
             bool[] needed = new bool[_plan.Chunks.Count];
-            long neededBytes = 0;
-            long appliedBytes = 0;
             for (int f = 0; f < _plan.Files.Count; f++)
             {
                 _remaining[f] = 0;
@@ -287,15 +289,11 @@ namespace Brovan.Stores
                 {
                     if (!_journal.Applied[part.Chunk])
                         _remaining[f]++;
-                    if (!needed[part.Chunk])
-                    {
-                        needed[part.Chunk] = true;
-                        neededBytes += _plan.Chunks[part.Chunk].Size;
-                        if (_journal.Applied[part.Chunk])
-                            appliedBytes += _plan.Chunks[part.Chunk].Size;
-                    }
+                    needed[part.Chunk] = true;
                 }
             }
+
+            CountProgress();
 
             List<int> pending = new();
             for (int c = 0; c < needed.Length; c++)
@@ -303,8 +301,6 @@ namespace Brovan.Stores
                 if (needed[c] && !_journal.Applied[c])
                     pending.Add(c);
             }
-            _neededBytes = neededBytes;
-            _appliedBytes = appliedBytes;
             ReportProgress();
             return pending;
         }
@@ -550,8 +546,31 @@ namespace Brovan.Stores
             }
         }
 
+        // Progress covers every chunk the game uses, so it never moves backwards when a resumed install skips
+        // verified files.
+        private void CountProgress()
+        {
+            bool[] used = new bool[_plan.Chunks.Count];
+            long total = 0;
+            long applied = 0;
+            foreach (PlannedFile file in _plan.Files)
+            {
+                foreach (PlannedPart part in file.Parts)
+                {
+                    if (used[part.Chunk])
+                        continue;
+                    used[part.Chunk] = true;
+                    total += _plan.Chunks[part.Chunk].Size;
+                    if (_journal.Applied[part.Chunk])
+                        applied += _plan.Chunks[part.Chunk].Size;
+                }
+            }
+            _totalBytes = total;
+            _appliedBytes = applied;
+        }
+
         private void ReportProgress() =>
-            _options.Progress?.Invoke(_appliedBytes, _neededBytes, Interlocked.Read(ref _downloadedBytes));
+            _options.Progress?.Invoke(_appliedBytes, _totalBytes, Interlocked.Read(ref _downloadedBytes));
 
         // Lock order: an entry's Gate before _open. Eviction only closes clean handles, so no flush runs under _open.
         private sealed class FileHandles : IDisposable

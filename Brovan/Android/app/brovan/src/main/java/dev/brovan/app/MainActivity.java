@@ -269,6 +269,7 @@ public class MainActivity extends AppCompatActivity {
     protected void onResume() {
         super.onResume();
         refresh();
+        StoreDownloads.resumePending(this);
         if (files != null) {
             files.refresh();
         }

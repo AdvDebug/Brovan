@@ -58,6 +58,8 @@ final class Library {
     private static final String KEY_INSTALLED_ID = "installed_id";
     private static final String KEY_LINKED_PATH = "linked_path";
     static final String SOURCE_LINKED = "Linked";
+    static final String KEY_STORE = "store";
+    static final String KEY_STORE_APP = "store_app";
     private static final int MAX_TREE_DEPTH = 64;
     static final String KEY_SESSIONS = "sessions";
     private static final int MAX_SESSIONS = 10;
@@ -530,6 +532,47 @@ final class Library {
             String fallback = result.singleFile ? stripExtension(new File(executableRelativePath).getName()) : directory.getName();
             values.setProperty(KEY_NAME, displayName(directory, executableRelativePath, fallback));
             values.setProperty(KEY_EXECUTABLE, executableRelativePath);
+            write(record(id), values);
+            return readProgram(id);
+        });
+    }
+
+    // Imported folder names never contain '+', so a store game's folder cannot be an imported program's.
+    File storeDirectory(String store, String app, String request) {
+        return new File(root, store + "+" + sanitize(app) + "+" + request.substring(0, Math.min(8, request.length())));
+    }
+
+    Program findStoreGame(String store, String app) throws IOException {
+        for (Program program : list()) {
+            if (store.equals(program.store()) && app.equals(program.storeApp())) {
+                return program;
+            }
+        }
+        return null;
+    }
+
+    Program commitStoreGame(File directory, String executableRelativePath, String title, String store, String app)
+            throws IOException {
+        return locked(() -> {
+            migrate();
+            if (!child(root, directory.getName()).equals(directory.getCanonicalFile())
+                    || !child(directory, executableRelativePath).isFile()) {
+                throw new IOException("The installed game is not in the library.");
+            }
+            String id = null;
+            for (Program existing : readPrograms()) {
+                if (store.equals(existing.store()) && app.equals(existing.storeApp())) {
+                    id = existing.id();
+                    break;
+                }
+            }
+            Properties values = id == null ? new Properties() : read(record(id));
+            values.setProperty(KEY_DIRECTORY, directory.getName());
+            values.setProperty(KEY_NAME, title);
+            values.setProperty(KEY_EXECUTABLE, executableRelativePath);
+            values.setProperty(KEY_STORE, store);
+            values.setProperty(KEY_STORE_APP, app);
+            id = id == null ? UUID.randomUUID().toString() : id;
             write(record(id), values);
             return readProgram(id);
         });
