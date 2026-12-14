@@ -111,6 +111,7 @@ public class MainActivity extends AppCompatActivity {
 
     private Library library;
     private ProgramActions actions;
+    private StoreAccounts accounts;
     private ProgramImport programImport;
     private Settings settings;
     private Palette palette;
@@ -173,6 +174,7 @@ public class MainActivity extends AppCompatActivity {
         Theming.apply(this, Palette.defaults(), palette);
 
         library = new Library(this);
+        accounts = new StoreAccounts(this, worker);
         actions = new ProgramActions(this, library, worker, palette, new ProgramActions.Host() {
             @Override
             public void message(String text) {
@@ -1325,6 +1327,10 @@ public class MainActivity extends AppCompatActivity {
         bindSwitch(view, R.id.developer, settings.developerMode(), settings::setDeveloperMode);
         choice(view, R.id.mode, getResources().getStringArray(R.array.launcher_modes), settings.gamingMode() ? 1 : 0,
                 index -> switchMode(index == 1 ? Settings.MODE_GAMING : Settings.MODE_POWER));
+        TextView epicSummary = view.findViewById(R.id.account_epic_summary);
+        epicSummary.setText(EpicSignIn.summary(this, accounts));
+        view.findViewById(R.id.account_epic).setOnClickListener(row -> EpicSignIn.accountRow(this, accounts,
+                () -> epicSummary.setText(EpicSignIn.summary(this, accounts))));
         view.findViewById(R.id.nav_theme).setOnClickListener(row -> openSubPage(R.id.nav_theme, true));
         view.findViewById(R.id.nav_about).setOnClickListener(row -> openSubPage(R.id.nav_about, true));
         bindRuntimes(view);

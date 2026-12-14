@@ -19,6 +19,8 @@ import com.google.android.material.card.MaterialCardView;
 import com.google.android.material.materialswitch.MaterialSwitch;
 import com.google.android.material.snackbar.Snackbar;
 
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.function.Consumer;
 import java.util.function.IntConsumer;
 
@@ -27,7 +29,10 @@ public class GamingSettingsActivity extends AppCompatActivity {
 
     private static final String STATE_SECTION = "section";
 
+    private final ExecutorService worker = Executors.newSingleThreadExecutor();
+
     private Settings settings;
+    private StoreAccounts accounts;
     private Palette palette;
     private FrameLayout pane;
     private TextView[] nav;
@@ -43,11 +48,13 @@ public class GamingSettingsActivity extends AppCompatActivity {
         setContentView(R.layout.activity_gaming_settings);
         Theming.apply(this, Palette.defaults(), palette);
 
+        accounts = new StoreAccounts(this, worker);
         pane = findViewById(R.id.gs_pane);
         nav = new TextView[]{
                 findViewById(R.id.gs_controls),
                 findViewById(R.id.gs_performance),
                 findViewById(R.id.gs_look),
+                findViewById(R.id.gs_accounts),
                 findViewById(R.id.gs_about)};
         for (int i = 0; i < nav.length; i++) {
             int index = i;
@@ -64,6 +71,12 @@ public class GamingSettingsActivity extends AppCompatActivity {
 
         show(savedInstanceState == null ? 0 : savedInstanceState.getInt(STATE_SECTION));
         nav[section].requestFocus();
+    }
+
+    @Override
+    protected void onDestroy() {
+        super.onDestroy();
+        worker.shutdownNow();
     }
 
     @Override
@@ -88,6 +101,9 @@ public class GamingSettingsActivity extends AppCompatActivity {
                 break;
             case 2:
                 showLook();
+                break;
+            case 3:
+                showAccounts();
                 break;
             default:
                 showAbout();
@@ -150,6 +166,18 @@ public class GamingSettingsActivity extends AppCompatActivity {
             });
             chips.addView(chip);
         }
+    }
+
+    private void showAccounts() {
+        LinearLayout list = list();
+        View epic = addRow(list, palette, getString(R.string.account_epic), EpicSignIn.summary(this, accounts));
+        epic.setOnClickListener(row -> EpicSignIn.accountRow(this, accounts, () -> show(section)));
+        TextView note = new TextView(this);
+        note.setText(R.string.epic_unofficial);
+        note.setTextColor(palette.get(Palette.Role.TEXT_SECONDARY));
+        note.setTextSize(12);
+        note.setPadding(dp(14), dp(8), dp(14), 0);
+        list.addView(note);
     }
 
     private void showAbout() {

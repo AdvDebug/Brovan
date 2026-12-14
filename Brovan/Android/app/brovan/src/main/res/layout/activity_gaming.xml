@@ -32,6 +32,17 @@
             android:textSize="20sp" />
 
         <TextView
+            android:id="@+id/gaming_tab_all"
+            style="@style/GamingTab"
+            android:layout_marginStart="16dp"
+            android:text="@string/gaming_tab_all" />
+
+        <TextView
+            android:id="@+id/gaming_tab_epic"
+            style="@style/GamingTab"
+            android:text="@string/gaming_tab_epic" />
+
+        <TextView
             android:id="@+id/gaming_count"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
@@ -137,6 +148,17 @@
                 android:layout_marginTop="20dp"
                 android:text="@string/gaming_empty_action"
                 app:icon="@drawable/ic_add" />
+
+            <TextView
+                android:id="@+id/gaming_empty_note"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="14dp"
+                android:gravity="center"
+                android:text="@string/epic_unofficial"
+                android:textColor="@color/text_secondary"
+                android:textSize="12sp"
+                android:visibility="gone" />
         </LinearLayout>
     </FrameLayout>
 
@@ -156,6 +178,8 @@
         <TextView style="@style/GamingHint" android:text="@string/gaming_hint_options" />
         <TextView style="@style/GamingKey" android:text="@string/gaming_key_y" />
         <TextView style="@style/GamingHint" android:text="@string/gaming_hint_search" />
+        <TextView style="@style/GamingKey.Wide" android:text="@string/gaming_key_bumpers" />
+        <TextView style="@style/GamingHint" android:text="@string/gaming_hint_tabs" />
         <TextView style="@style/GamingKey" android:text="@string/gaming_key_b" />
         <TextView style="@style/GamingHint" android:text="@string/gaming_hint_back" />
 

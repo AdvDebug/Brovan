@@ -31,6 +31,7 @@ extern int brovan_export_report(const char *baseDirectory, const char *session, 
                                 const char *deviceFacts);
 extern int brovan_install_runtimes(int acceptLicense);
 extern int brovan_install_dxvk(const char *version);
+extern jchar *brovan_store_call(const char *request);
 extern void brovan_set_log_sink(void *sink);
 extern void brovan_set_exit_sink(void *sink);
 extern void brovan_set_install_progress_sink(void *sink);
@@ -774,6 +775,31 @@ JNIEXPORT jstring JNICALL METHOD(ListRuns)(JNIEnv *env, jclass clazz, jstring ba
     }
     jchar *json = brovan_list_runs(base);
     (*env)->ReleaseStringUTFChars(env, baseDirectory, base);
+    if (json == NULL) {
+        return NULL;
+    }
+
+    jsize count = 0;
+    while (json[count] != 0) {
+        count++;
+    }
+    jstring result = (*env)->NewString(env, json, count);
+    brovan_free_installed_json(json);
+    return result;
+}
+
+JNIEXPORT jstring JNICALL METHOD(StoreCall)(JNIEnv *env, jclass clazz, jstring request) {
+    (void)clazz;
+    if (request == NULL) {
+        return NULL;
+    }
+    const char *text = (*env)->GetStringUTFChars(env, request, NULL);
+    if (text == NULL) {
+        return NULL;
+    }
+    use_system_certificates();
+    jchar *json = brovan_store_call(text);
+    (*env)->ReleaseStringUTFChars(env, request, text);
     if (json == NULL) {
         return NULL;
     }

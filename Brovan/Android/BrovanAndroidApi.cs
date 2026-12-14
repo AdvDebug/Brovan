@@ -12,6 +12,7 @@ using Brovan.Core.Emulation.OS.Windows.Win32k;
 using Brovan.Core.Helpers;
 using Brovan.Core.Helpers.WindowsImage;
 using Brovan.Core.Settings;
+using Brovan.Stores;
 
 namespace Brovan.Android
 {
@@ -594,6 +595,23 @@ namespace Brovan.Android
             catch (Exception Error)
             {
                 AndroidLog.Write(AndroidNative.LogError, $"[brovan list runs] {Error.Message}");
+                return 0;
+            }
+        }
+
+        [UnmanagedCallersOnly(EntryPoint = "brovan_store_call")]
+        public static nint StoreCall(byte* request)
+        {
+            if (request == null)
+                return 0;
+
+            try
+            {
+                return Marshal.StringToCoTaskMemUni(StoreCommands.Execute(Marshal.PtrToStringUTF8((IntPtr)request)));
+            }
+            catch (Exception Error)
+            {
+                AndroidLog.Write(AndroidNative.LogError, $"[brovan store call] {Error.GetType().Name}");
                 return 0;
             }
         }

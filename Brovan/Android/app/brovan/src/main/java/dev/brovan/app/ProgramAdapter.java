@@ -310,14 +310,18 @@ final class ProgramAdapter extends RecyclerView.Adapter<ProgramAdapter.Holder> {
     }
 
     private void showFocus(Holder holder, boolean focused) {
-        if (holder.itemView instanceof MaterialCardView) {
-            MaterialCardView card = (MaterialCardView) holder.itemView;
+        showConsoleFocus(holder.itemView, holder.play, palette, focused);
+    }
+
+    static void showConsoleFocus(View item, View play, Palette palette, boolean focused) {
+        if (item instanceof MaterialCardView) {
+            MaterialCardView card = (MaterialCardView) item;
             card.setStrokeColor(palette.get(Palette.Role.ACCENT));
             card.setStrokeWidth(focused ? Math.round(2 * card.getResources().getDisplayMetrics().density) : 0);
         }
-        if (holder.play != null) {
-            holder.play.setBackgroundTintList(ColorStateList.valueOf(palette.get(Palette.Role.ACCENT)));
-            holder.play.setVisibility(focused ? View.VISIBLE : View.INVISIBLE);
+        if (play != null) {
+            play.setBackgroundTintList(ColorStateList.valueOf(palette.get(Palette.Role.ACCENT)));
+            play.setVisibility(focused ? View.VISIBLE : View.INVISIBLE);
         }
     }
 

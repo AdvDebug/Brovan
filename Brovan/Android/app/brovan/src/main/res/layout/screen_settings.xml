@@ -150,6 +150,14 @@
                         <TextView android:id="@+id/mode" style="@style/SettingsChoiceValue" />
                     </LinearLayout>
                 </LinearLayout>
+                <LinearLayout android:id="@+id/account_epic" style="@style/SettingsSwitchRow"
+                    android:minHeight="56dp">
+                    <ImageView style="@style/SettingsRowIcon" android:src="@drawable/ic_row_network" />
+                    <LinearLayout style="@style/SettingsSwitchText">
+                        <TextView style="@style/SettingsRowTitle" android:text="@string/account_epic" />
+                        <TextView android:id="@+id/account_epic_summary" style="@style/SettingsRowSummary" />
+                    </LinearLayout>
+                </LinearLayout>
                 <LinearLayout android:id="@+id/nav_theme" style="@style/SettingsSwitchRow"
                     android:minHeight="56dp">
                     <ImageView style="@style/SettingsRowIcon" android:src="@drawable/ic_row_palette" />

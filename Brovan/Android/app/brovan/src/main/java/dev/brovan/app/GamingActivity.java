@@ -1,6 +1,7 @@
 package dev.brovan.app;
 
 import android.content.Intent;
+import android.graphics.drawable.GradientDrawable;
 import android.hardware.input.InputManager;
 import android.os.Bundle;
 import android.text.Editable;
@@ -13,10 +14,14 @@ import android.widget.EditText;
 import android.widget.TextView;
 
 import androidx.appcompat.app.AppCompatActivity;
+import androidx.core.graphics.ColorUtils;
 import androidx.recyclerview.widget.GridLayoutManager;
 import androidx.recyclerview.widget.RecyclerView;
 
 import com.google.android.material.snackbar.Snackbar;
+
+import org.json.JSONException;
+import org.json.JSONObject;
 
 import java.io.File;
 import java.io.IOException;
@@ -31,6 +36,9 @@ import java.util.concurrent.Executors;
 public class GamingActivity extends AppCompatActivity implements InputManager.InputDeviceListener {
 
     private static final int CARD_DP = 160;
+    private static final int TAB_ALL = 0;
+    private static final int TAB_EPIC = 1;
+    private static final String STATE_TAB = "tab";
 
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
 
@@ -51,6 +59,13 @@ public class GamingActivity extends AppCompatActivity implements InputManager.In
     private View hints;
     private InputManager inputs;
     private boolean focusPlaced;
+    private StoreAccounts accounts;
+    private StoreGameAdapter epicAdapter;
+    private TextView[] tabs;
+    private TextView emptyNote;
+    private int tab = TAB_ALL;
+    private boolean epicLoading;
+    private boolean epicLoaded;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -100,6 +115,15 @@ public class GamingActivity extends AppCompatActivity implements InputManager.In
         hints = findViewById(R.id.gaming_hints);
         search = findViewById(R.id.gaming_search);
         games = findViewById(R.id.gaming_games);
+        emptyNote = findViewById(R.id.gaming_empty_note);
+        tabs = new TextView[]{findViewById(R.id.gaming_tab_all), findViewById(R.id.gaming_tab_epic)};
+        for (int i = 0; i < tabs.length; i++) {
+            int index = i;
+            tabs[i].setOnClickListener(chip -> selectTab(index));
+        }
+        accounts = new StoreAccounts(this, worker);
+        epicAdapter = new StoreGameAdapter(new File(getCacheDir(), "covers"), palette,
+                game -> snack(getString(R.string.epic_install_next)));
 
         adapter = new ProgramAdapter(new File(getCacheDir(), "icons"),
                 GuestAssets.systemResource(this, "imageres.dll.mun"), palette, new ProgramAdapter.Listener() {
@@ -124,12 +148,22 @@ public class GamingActivity extends AppCompatActivity implements InputManager.In
         games.setAdapter(adapter);
 
         findViewById(R.id.gaming_add).setOnClickListener(button -> programImport.show());
-        emptyAdd.setOnClickListener(button -> programImport.show());
+        emptyAdd.setOnClickListener(button -> {
+            if (tab == TAB_EPIC) {
+                EpicSignIn.show(this, accounts, () -> {
+                    epicLoaded = false;
+                    loadEpic(true);
+                });
+            } else {
+                programImport.show();
+            }
+        });
         findViewById(R.id.gaming_menu).setOnClickListener(button -> showMenu());
         findViewById(R.id.gaming_search_toggle).setOnClickListener(button -> toggleSearch());
         bindSearch();
 
         inputs = getSystemService(InputManager.class);
+        selectTab(savedInstanceState == null ? TAB_ALL : savedInstanceState.getInt(STATE_TAB, TAB_ALL));
 
         if (savedInstanceState == null && !WindowsInstall.filesPresent(this) && !settings.setupDismissed()) {
             startActivity(new Intent(this, SetupActivity.class));
@@ -149,6 +183,15 @@ public class GamingActivity extends AppCompatActivity implements InputManager.In
         showHints();
         focusPlaced = false;
         render();
+        if (tab == TAB_EPIC) {
+            loadEpic(false);
+        }
+    }
+
+    @Override
+    protected void onSaveInstanceState(Bundle outState) {
+        super.onSaveInstanceState(outState);
+        outState.putInt(STATE_TAB, tab);
     }
 
     @Override
@@ -163,6 +206,9 @@ public class GamingActivity extends AppCompatActivity implements InputManager.In
     protected void onDestroy() {
         super.onDestroy();
         worker.shutdownNow();
+        if (epicAdapter != null) {
+            epicAdapter.shutdown();
+        }
     }
 
     @Override
@@ -209,6 +255,12 @@ public class GamingActivity extends AppCompatActivity implements InputManager.In
                 }
                 return true;
             }
+            case KeyEvent.KEYCODE_BUTTON_L1:
+            case KeyEvent.KEYCODE_BUTTON_R1:
+                if (event.getRepeatCount() == 0) {
+                    selectTab(keyCode == KeyEvent.KEYCODE_BUTTON_L1 ? Math.max(TAB_ALL, tab - 1) : Math.min(TAB_EPIC, tab + 1));
+                }
+                return true;
             case KeyEvent.KEYCODE_BUTTON_Y:
                 if (event.getRepeatCount() == 0) {
                     toggleSearch();
@@ -248,9 +300,8 @@ public class GamingActivity extends AppCompatActivity implements InputManager.In
             }
             shown.sort((a, b) -> a.name().toLowerCase(Locale.ROOT).compareTo(b.name().toLowerCase(Locale.ROOT)));
             adapter.submit(shown);
-            count.setText(shown.isEmpty() ? "" : Integer.toString(shown.size()));
             showEmptyState();
-            if (!focusPlaced) {
+            if (tab == TAB_ALL && !focusPlaced) {
                 focusLastPlayed(shown);
             }
             actions.offerLowMemory(shown);
@@ -260,15 +311,93 @@ public class GamingActivity extends AppCompatActivity implements InputManager.In
     }
 
     private void showEmptyState() {
-        boolean none = adapter.getItemCount() == 0;
+        int shown = tab == TAB_EPIC ? epicAdapter.getItemCount() : adapter.getItemCount();
+        count.setText(shown == 0 ? "" : Integer.toString(shown));
+        boolean none = shown == 0;
         empty.setVisibility(none ? View.VISIBLE : View.GONE);
+        emptyNote.setVisibility(View.GONE);
         if (!none) {
+            return;
+        }
+        if (tab == TAB_EPIC) {
+            showEpicEmpty();
             return;
         }
         boolean nothingAdded = adapter.isLibraryEmpty();
         emptyTitle.setText(nothingAdded ? R.string.gaming_empty_title : R.string.library_search_empty_title);
         emptyBody.setText(nothingAdded ? R.string.gaming_empty_body : R.string.library_search_empty_body);
+        ((TextView) emptyAdd).setText(R.string.gaming_empty_action);
         emptyAdd.setVisibility(nothingAdded ? View.VISIBLE : View.GONE);
+    }
+
+    private void showEpicEmpty() {
+        boolean signedIn = accounts.signedIn(StoreAccounts.EPIC);
+        emptyAdd.setVisibility(signedIn ? View.GONE : View.VISIBLE);
+        emptyBody.setVisibility(View.VISIBLE);
+        if (!signedIn) {
+            emptyTitle.setText(R.string.epic_title);
+            emptyBody.setText(R.string.epic_body);
+            ((TextView) emptyAdd).setText(R.string.epic_sign_in);
+            emptyNote.setVisibility(View.VISIBLE);
+        } else if (epicLoading && epicAdapter.isEmpty()) {
+            emptyTitle.setText(R.string.epic_loading);
+            emptyBody.setVisibility(View.GONE);
+        } else if (epicAdapter.isEmpty()) {
+            emptyTitle.setText(R.string.epic_empty);
+            emptyBody.setVisibility(View.GONE);
+        } else {
+            emptyTitle.setText(R.string.library_search_empty_title);
+            emptyBody.setText(R.string.library_search_empty_body);
+        }
+    }
+
+    private void selectTab(int index) {
+        tab = index;
+        for (int i = 0; i < tabs.length; i++) {
+            boolean selected = i == tab;
+            tabs[i].setTextColor(palette.get(selected ? Palette.Role.ACCENT : Palette.Role.TEXT_SECONDARY));
+            GradientDrawable pill = new GradientDrawable();
+            pill.setCornerRadius(16 * getResources().getDisplayMetrics().density);
+            pill.setColor(selected ? ColorUtils.setAlphaComponent(palette.get(Palette.Role.ACCENT), 0x2E) : 0);
+            tabs[i].setBackground(pill);
+        }
+        emptyBody.setVisibility(View.VISIBLE);
+        games.setAdapter(tab == TAB_EPIC ? epicAdapter : adapter);
+        showEmptyState();
+        if (tab == TAB_EPIC && !epicLoaded) {
+            loadEpic(false);
+        }
+    }
+
+    private void loadEpic(boolean force) {
+        if (!accounts.signedIn(StoreAccounts.EPIC) || epicLoading) {
+            if (!accounts.signedIn(StoreAccounts.EPIC)) {
+                epicAdapter.submit(new ArrayList<>());
+                showEmptyState();
+            }
+            return;
+        }
+        epicLoading = true;
+        showEmptyState();
+        JSONObject request = new JSONObject();
+        try {
+            request.put("force", force);
+        } catch (JSONException impossible) {
+            return;
+        }
+        accounts.call(StoreAccounts.EPIC, "library", request, reply -> {
+            epicLoading = false;
+            if (reply.optBoolean("ok")) {
+                epicLoaded = true;
+                epicAdapter.submit(StoreGameAdapter.parse(reply));
+            } else if ("signedOut".equals(reply.optString("error"))) {
+                epicAdapter.submit(new ArrayList<>());
+                snack(getString(R.string.epic_signed_out_again));
+            } else {
+                snack(EpicSignIn.message(this, reply));
+            }
+            showEmptyState();
+        });
     }
 
     private void focusLastPlayed(List<Program> shown) {
@@ -297,7 +426,7 @@ public class GamingActivity extends AppCompatActivity implements InputManager.In
 
     private Program focusedProgram() {
         View focused = getCurrentFocus();
-        if (focused == null) {
+        if (focused == null || tab != TAB_ALL) {
             return null;
         }
         View card = games.findContainingItemView(focused);
@@ -320,6 +449,7 @@ public class GamingActivity extends AppCompatActivity implements InputManager.In
             @Override
             public void afterTextChanged(Editable text) {
                 adapter.search(text.toString());
+                epicAdapter.search(text.toString());
                 showEmptyState();
             }
         });

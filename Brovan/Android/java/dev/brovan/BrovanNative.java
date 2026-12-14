@@ -286,6 +286,11 @@ public final class BrovanNative {
         return nativeListRuns(baseDirectory);
     }
 
+    /** Blocks on the network: call it off the main thread. */
+    public static String storeCall(String request) {
+        return nativeStoreCall(request);
+    }
+
     public static int exportReport(String baseDirectory, String session, String zipPath, String deviceFacts) {
         return nativeExportReport(baseDirectory, session, zipPath, deviceFacts);
     }
@@ -740,6 +745,7 @@ public final class BrovanNative {
     private static native String nativeBuild();
 
     private static native String nativeListRuns(String baseDirectory);
+    private static native String nativeStoreCall(String request);
 
     private static native int nativeExportReport(String baseDirectory, String session, String zipPath, String deviceFacts);
 }

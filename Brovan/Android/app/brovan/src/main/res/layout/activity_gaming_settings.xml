@@ -61,6 +61,12 @@
             android:text="@string/gaming_settings_look" />
 
         <TextView
+            android:id="@+id/gs_accounts"
+            style="@style/GamingNav"
+            android:drawableStart="@drawable/ic_row_network"
+            android:text="@string/gaming_settings_accounts" />
+
+        <TextView
             android:id="@+id/gs_about"
             style="@style/GamingNav"
             android:drawableStart="@drawable/ic_row_info"
