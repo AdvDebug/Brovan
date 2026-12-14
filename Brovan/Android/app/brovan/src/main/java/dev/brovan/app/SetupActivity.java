@@ -23,6 +23,7 @@ import androidx.core.content.ContextCompat;
 import androidx.core.graphics.ColorUtils;
 
 import com.google.android.material.button.MaterialButton;
+import com.google.android.material.card.MaterialCardView;
 import com.google.android.material.progressindicator.LinearProgressIndicator;
 import com.google.android.material.snackbar.Snackbar;
 
@@ -41,6 +42,7 @@ public class SetupActivity extends AppCompatActivity {
 
     private static final int[] PAGES = {
             R.layout.setup_page_welcome,
+            R.layout.setup_page_mode,
             R.layout.setup_page_windows,
             R.layout.setup_page_runtimes,
             R.layout.setup_page_program,
@@ -144,7 +146,36 @@ public class SetupActivity extends AppCompatActivity {
 
     private void done() {
         settings.setSetupDismissed(true);
+        Class<?> home = settings.gamingMode() ? GamingActivity.class : MainActivity.class;
+        startActivity(new Intent(this, home).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TASK));
         finish();
+    }
+
+    private void bindMode(View target) {
+        MaterialCardView gaming = target.findViewById(R.id.mode_gaming);
+        MaterialCardView power = target.findViewById(R.id.mode_power);
+        if (settings.mode() == Settings.MODE_UNSET) {
+            settings.setMode(Settings.MODE_GAMING);
+        }
+        Runnable mark = () -> {
+            boolean chosen = settings.gamingMode();
+            markChoice(gaming, chosen);
+            markChoice(power, !chosen);
+        };
+        gaming.setOnClickListener(card -> {
+            settings.setMode(Settings.MODE_GAMING);
+            mark.run();
+        });
+        power.setOnClickListener(card -> {
+            settings.setMode(Settings.MODE_POWER);
+            mark.run();
+        });
+        mark.run();
+    }
+
+    private void markChoice(MaterialCardView card, boolean chosen) {
+        card.setStrokeColor(palette.get(chosen ? Palette.Role.ACCENT : Palette.Role.OUTLINE));
+        card.setStrokeWidth(dp(chosen ? 2 : 1));
     }
 
     private void go(int target, boolean forward) {
@@ -180,10 +211,13 @@ public class SetupActivity extends AppCompatActivity {
             case 0:
                 return true;
             case 1:
-                return bindWindows(target);
+                bindMode(target);
+                return true;
             case 2:
-                return bindRuntimes(target);
+                return bindWindows(target);
             case 3:
+                return bindRuntimes(target);
+            case 4:
                 return bindProgram(target);
             default:
                 bindReady(target);

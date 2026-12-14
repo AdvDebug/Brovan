@@ -13,6 +13,7 @@ import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
 import android.os.Handler;
 import android.os.Looper;
+import android.text.format.DateUtils;
 import android.util.LruCache;
 import android.view.LayoutInflater;
 import android.view.View;
@@ -22,6 +23,8 @@ import android.widget.TextView;
 
 import androidx.annotation.NonNull;
 import androidx.recyclerview.widget.RecyclerView;
+
+import com.google.android.material.card.MaterialCardView;
 
 import java.io.File;
 import java.io.FileOutputStream;
@@ -55,7 +58,8 @@ final class ProgramAdapter extends RecyclerView.Adapter<ProgramAdapter.Holder> {
         COMPACT(1, R.string.library_style_compact, R.drawable.ic_style_compact, R.layout.item_app, 112, 48, 14f, 0f),
         LIST(2, R.string.library_style_list, R.drawable.ic_style_list, R.layout.item_app_row, 0, 56, 16f, 0f),
         CAROUSEL(4, R.string.library_style_carousel, R.drawable.ic_style_carousel, R.layout.item_app_hero, 0, 0, 26f, 1f),
-        SHELF(5, R.string.library_style_shelf, R.drawable.ic_style_shelf, R.layout.item_app_tile, 0, 0, 16f, 0.52f);
+        SHELF(5, R.string.library_style_shelf, R.drawable.ic_style_shelf, R.layout.item_app_tile, 0, 0, 16f, 0.52f),
+        CONSOLE(6, R.string.library_style_grid, R.drawable.ic_style_grid, R.layout.item_app_console, 132, 0, 13f, 0f);
 
         // Saved values stay stable across releases; a value with no style opens as List.
         private final int saved;
@@ -110,6 +114,10 @@ final class ProgramAdapter extends RecyclerView.Adapter<ProgramAdapter.Holder> {
 
         int saved() {
             return saved;
+        }
+
+        boolean pickable() {
+            return this != CONSOLE;
         }
 
         static Style of(int saved) {
@@ -184,6 +192,19 @@ final class ProgramAdapter extends RecyclerView.Adapter<ProgramAdapter.Holder> {
         applyQuery();
     }
 
+    Program at(int position) {
+        return position >= 0 && position < visible.size() ? visible.get(position) : null;
+    }
+
+    int positionOf(String id) {
+        for (int i = 0; i < visible.size(); i++) {
+            if (visible.get(i).id().equals(id)) {
+                return i;
+            }
+        }
+        return RecyclerView.NO_POSITION;
+    }
+
     boolean isLibraryEmpty() {
         return all.isEmpty();
     }
@@ -234,10 +255,19 @@ final class ProgramAdapter extends RecyclerView.Adapter<ProgramAdapter.Holder> {
         holder.name.setTextSize(style.nameSize);
         boolean failed = !program.lastFailure().isEmpty();
         boolean unprotected = listener.unprotected(program);
-        holder.detail.setVisibility(failed || unprotected ? View.VISIBLE : View.GONE);
+        long started = style == Style.CONSOLE ? program.lastStarted() : 0;
+        holder.detail.setVisibility(failed || unprotected || started > 0 ? View.VISIBLE : View.GONE);
         if (failed || unprotected) {
             holder.detail.setText(failed ? R.string.program_last_run_failed : R.string.program_protection_off);
             holder.detail.setTextColor(palette.get(Palette.Role.WARNING));
+        } else if (started > 0) {
+            holder.detail.setText(holder.detail.getContext().getString(R.string.gaming_played,
+                    DateUtils.getRelativeTimeSpanString(started, System.currentTimeMillis(), DateUtils.MINUTE_IN_MILLIS)));
+            holder.detail.setTextColor(palette.get(Palette.Role.TEXT_SECONDARY));
+        }
+        if (style == Style.CONSOLE) {
+            showFocus(holder, holder.itemView.hasFocus());
+            holder.itemView.setOnFocusChangeListener((view, focused) -> showFocus(holder, focused));
         }
         if (holder.actions != null) {
             holder.actions.setOnClickListener(view -> listener.onActions(program));
@@ -277,6 +307,18 @@ final class ProgramAdapter extends RecyclerView.Adapter<ProgramAdapter.Holder> {
     @Override
     public int getItemCount() {
         return visible.size();
+    }
+
+    private void showFocus(Holder holder, boolean focused) {
+        if (holder.itemView instanceof MaterialCardView) {
+            MaterialCardView card = (MaterialCardView) holder.itemView;
+            card.setStrokeColor(palette.get(Palette.Role.ACCENT));
+            card.setStrokeWidth(focused ? Math.round(2 * card.getResources().getDisplayMetrics().density) : 0);
+        }
+        if (holder.play != null) {
+            holder.play.setBackgroundTintList(ColorStateList.valueOf(palette.get(Palette.Role.ACCENT)));
+            holder.play.setVisibility(focused ? View.VISIBLE : View.INVISIBLE);
+        }
     }
 
     private void frameIcon(Holder holder) {

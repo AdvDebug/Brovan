@@ -39,6 +39,16 @@ public final class Program {
     public String workingDirectory() { return values.getProperty(Library.KEY_WORKING_DIRECTORY, ""); }
     public String lastFailure() { return run.getProperty("failure", ""); }
 
+    boolean lowMemoryExit() { return Boolean.parseBoolean(run.getProperty(Library.KEY_LOW_MEMORY_EXIT)); }
+
+    long lastStarted() {
+        try {
+            return Long.parseLong(run.getProperty("started", "0"));
+        } catch (NumberFormatException damaged) {
+            return 0;
+        }
+    }
+
     public List<String> sessions() {
         String stored = run.getProperty(Library.KEY_SESSIONS, "");
         if (stored.isEmpty()) {

@@ -1,0 +1,91 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto"
+    android:id="@+id/gs_root"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:background="@color/background"
+    android:fitsSystemWindows="true"
+    android:orientation="horizontal">
+
+    <LinearLayout
+        android:layout_width="230dp"
+        android:layout_height="match_parent"
+        android:orientation="vertical"
+        android:paddingStart="12dp"
+        android:paddingTop="10dp"
+        android:paddingEnd="12dp"
+        android:paddingBottom="12dp">
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="48dp"
+            android:gravity="center_vertical"
+            android:orientation="horizontal">
+
+            <ImageButton
+                android:id="@+id/gs_back"
+                android:layout_width="44dp"
+                android:layout_height="44dp"
+                android:background="@drawable/bg_icon_press"
+                android:contentDescription="@string/setup_back"
+                android:padding="10dp"
+                android:src="@drawable/ic_back"
+                app:tint="@color/text_primary" />
+
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginStart="6dp"
+                android:text="@string/gaming_menu_settings"
+                android:textColor="@color/text_primary"
+                android:textSize="18sp" />
+        </LinearLayout>
+
+        <TextView
+            android:id="@+id/gs_controls"
+            style="@style/GamingNav"
+            android:drawableStart="@drawable/ic_row_gamepad"
+            android:text="@string/player_controls" />
+
+        <TextView
+            android:id="@+id/gs_performance"
+            style="@style/GamingNav"
+            android:drawableStart="@drawable/ic_row_speed"
+            android:text="@string/gaming_settings_performance" />
+
+        <TextView
+            android:id="@+id/gs_look"
+            style="@style/GamingNav"
+            android:drawableStart="@drawable/ic_row_palette"
+            android:text="@string/gaming_settings_look" />
+
+        <TextView
+            android:id="@+id/gs_about"
+            style="@style/GamingNav"
+            android:drawableStart="@drawable/ic_row_info"
+            android:text="@string/nav_about" />
+
+        <Space
+            android:layout_width="match_parent"
+            android:layout_height="0dp"
+            android:layout_weight="1" />
+
+        <TextView
+            android:id="@+id/gs_power"
+            style="@style/GamingNav"
+            android:drawableStart="@drawable/ic_row_display"
+            android:text="@string/gaming_menu_power" />
+    </LinearLayout>
+
+    <View
+        android:layout_width="1dp"
+        android:layout_height="match_parent"
+        android:background="@color/outline" />
+
+    <FrameLayout
+        android:id="@+id/gs_pane"
+        android:layout_width="0dp"
+        android:layout_height="match_parent"
+        android:layout_weight="1" />
+</LinearLayout>

@@ -38,6 +38,21 @@
             android:exported="false" />
 
         <activity
+            android:name=".GamingActivity"
+            android:exported="false"
+            android:screenOrientation="userLandscape" />
+
+        <activity
+            android:name=".GamingSettingsActivity"
+            android:exported="false"
+            android:screenOrientation="userLandscape" />
+
+        <activity
+            android:name=".GameOptionsActivity"
+            android:exported="false"
+            android:screenOrientation="userLandscape" />
+
+        <activity
             android:name=".ProfileActivity"
             android:exported="false" />
 

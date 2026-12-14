@@ -4,6 +4,7 @@ import android.content.Context;
 import android.content.SharedPreferences;
 
 import dev.brovan.BrovanSurfaceView;
+import dev.brovan.input.ControlOverlay;
 
 /** User-visible run options. */
 final class Settings {
@@ -53,6 +54,11 @@ final class Settings {
     private static final String KEY_POINTER_SPEED = "pointer_speed";
     private static final String KEY_LIBRARY_STYLE = "library_style";
     private static final String KEY_MENU_TIPS_LEFT = "menu_tips_left";
+    private static final String KEY_MODE = "launcher_mode";
+
+    static final int MODE_UNSET = -1;
+    static final int MODE_POWER = 0;
+    static final int MODE_GAMING = 1;
     private static final int MENU_TIPS = 3;
 
     private final SharedPreferences preferences;
@@ -62,7 +68,7 @@ final class Settings {
     }
 
     int network() {
-        return preferences.getInt(KEY_NETWORK, 1);
+        return preferences.getInt(KEY_NETWORK, gamingMode() ? 2 : 1);
     }
 
     void setNetwork(int value) {
@@ -78,7 +84,8 @@ final class Settings {
     }
 
     int controlScheme() {
-        return preferences.getInt(KEY_CONTROLS, 0);
+        int unset = gamingMode() ? ControlOverlay.Scheme.GAMEPAD.ordinal() : ControlOverlay.Scheme.NONE.ordinal();
+        return preferences.getInt(KEY_CONTROLS, unset);
     }
 
     void setControlScheme(int value) {
@@ -298,5 +305,18 @@ final class Settings {
 
     void setSetupDismissed(boolean value) {
         preferences.edit().putBoolean(KEY_SETUP_DISMISSED, value).apply();
+    }
+
+    int mode() {
+        int value = preferences.getInt(KEY_MODE, MODE_UNSET);
+        return value == MODE_POWER || value == MODE_GAMING ? value : MODE_UNSET;
+    }
+
+    boolean gamingMode() {
+        return mode() == MODE_GAMING;
+    }
+
+    void setMode(int value) {
+        preferences.edit().putInt(KEY_MODE, value == MODE_GAMING ? MODE_GAMING : MODE_POWER).apply();
     }
 }

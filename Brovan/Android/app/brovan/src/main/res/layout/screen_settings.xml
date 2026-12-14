@@ -143,6 +143,13 @@
 
         <TextView style="@style/SectionLabel.Icons" android:text="@string/settings_app" />
             <LinearLayout style="@style/SettingsGroupBody">
+                <LinearLayout style="@style/SettingsIconRow">
+                    <ImageView style="@style/SettingsRowIcon" android:src="@drawable/ic_row_gamepad" />
+                    <LinearLayout style="@style/SettingsIconRowText">
+                        <TextView style="@style/SettingsChoiceLabel" android:text="@string/settings_mode" />
+                        <TextView android:id="@+id/mode" style="@style/SettingsChoiceValue" />
+                    </LinearLayout>
+                </LinearLayout>
                 <LinearLayout android:id="@+id/nav_theme" style="@style/SettingsSwitchRow"
                     android:minHeight="56dp">
                     <ImageView style="@style/SettingsRowIcon" android:src="@drawable/ic_row_palette" />

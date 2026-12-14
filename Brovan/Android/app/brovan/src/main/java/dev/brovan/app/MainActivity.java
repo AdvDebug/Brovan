@@ -8,20 +8,10 @@ import android.content.ActivityNotFoundException;
 import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.IntentFilter;
-import android.app.ActivityManager;
-import android.content.ClipData;
-import android.content.ClipboardManager;
 import android.content.Intent;
 import android.content.pm.ActivityInfo;
-import android.content.pm.ShortcutInfo;
-import android.content.pm.ShortcutManager;
 import android.content.res.ColorStateList;
 import android.content.res.Configuration;
-import android.graphics.Bitmap;
-import android.graphics.Canvas;
-import android.graphics.Paint;
-import android.graphics.Rect;
-import android.graphics.drawable.Icon;
 import android.net.Uri;
 import android.os.Bundle;
 import android.os.Handler;
@@ -29,9 +19,7 @@ import android.os.Looper;
 import android.os.SystemClock;
 import android.util.Log;
 import android.text.Editable;
-import android.text.SpannableString;
 import android.text.TextWatcher;
-import android.text.style.ForegroundColorSpan;
 import android.view.Gravity;
 import android.view.LayoutInflater;
 import android.view.Menu;
@@ -93,7 +81,6 @@ import dev.brovan.BrovanNative;
 public class MainActivity extends AppCompatActivity {
 
     private static final String STATE_SCREEN = "screen";
-    private static final String SHORTCUT_PREFIX = "program-";
     private static final long TAB_MOTION_MS = 300;
     private static final TimeInterpolator TAB_EASE = new FastOutSlowInInterpolator();
     private static final long SUB_PAGE_MOTION_MS = 350;
@@ -123,6 +110,7 @@ public class MainActivity extends AppCompatActivity {
     private long installedQueried;
 
     private Library library;
+    private ProgramActions actions;
     private ProgramImport programImport;
     private Settings settings;
     private Palette palette;
@@ -173,10 +161,29 @@ public class MainActivity extends AppCompatActivity {
         Theming.install(this, palette);
 
         super.onCreate(savedInstanceState);
+        if (settings.mode() == Settings.MODE_UNSET && (settings.setupDismissed() || WindowsInstall.filesPresent(this))) {
+            settings.setMode(Settings.MODE_POWER);
+        }
+        if (settings.gamingMode()) {
+            startActivity(new Intent(this, GamingActivity.class));
+            finish();
+            return;
+        }
         setContentView(R.layout.activity_main);
         Theming.apply(this, Palette.defaults(), palette);
 
         library = new Library(this);
+        actions = new ProgramActions(this, library, worker, palette, new ProgramActions.Host() {
+            @Override
+            public void message(String text) {
+                snack(text);
+            }
+
+            @Override
+            public void libraryChanged() {
+                refresh();
+            }
+        });
         programImport = new ProgramImport(this, library, worker, new ProgramImport.Host() {
             @Override
             public void importStarted() {
@@ -727,7 +734,7 @@ public class MainActivity extends AppCompatActivity {
 
             @Override
             public void onActions(Program program) {
-                showProgramActions(program);
+                actions.show(program);
             }
 
             @Override
@@ -771,7 +778,13 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private void showStyles() {
-        ProgramAdapter.Style[] styles = ProgramAdapter.Style.values();
+        List<ProgramAdapter.Style> pickable = new ArrayList<>();
+        for (ProgramAdapter.Style style : ProgramAdapter.Style.values()) {
+            if (style.pickable()) {
+                pickable.add(style);
+            }
+        }
+        ProgramAdapter.Style[] styles = pickable.toArray(new ProgramAdapter.Style[0]);
 
         GridLayout grid = new GridLayout(this);
         grid.setColumnCount(2);
@@ -1101,7 +1114,7 @@ public class MainActivity extends AppCompatActivity {
 
     private void pollInstalled() {
         if (libraryVisible()) {
-            Set<Integer> active = activeGuestPids();
+            Set<Integer> active = Library.activeGuestPids(this);
             if (active != null) {
                 installedRequested |= !active.containsAll(visibleGuestPids);
                 visibleGuestPids = active;
@@ -1200,32 +1213,16 @@ public class MainActivity extends AppCompatActivity {
         });
     }
 
-    private Set<Integer> activeGuestPids() {
-        ActivityManager manager = getSystemService(ActivityManager.class);
-        List<ActivityManager.RunningAppProcessInfo> running = manager == null ? null : manager.getRunningAppProcesses();
-        if (running == null) {
-            return null;
-        }
-
-        String guestName = getPackageName() + ":guest";
-        Set<Integer> active = new HashSet<>();
-        for (ActivityManager.RunningAppProcessInfo process : running) {
-            if (guestName.equals(process.processName)) {
-                active.add(process.pid);
-            }
-        }
-        return active;
-    }
-
     private void renderLibrary() {
         installedRenderPending = false;
         try {
-            Set<Integer> active = activeGuestPids();
+            Set<Integer> active = Library.activeGuestPids(this);
             if (active != null) {
-                library.checkRuns(active);
+                library.checkRuns(this, active);
             }
             List<Program> programs = library.list();
             adapter.submit(programs);
+            actions.offerLowMemory(programs);
             libraryCount.setText(getResources().getQuantityString(R.plurals.library_count, programs.size(),
                     programs.size()));
             showEmptyState();
@@ -1290,116 +1287,6 @@ public class MainActivity extends AppCompatActivity {
         programImport.onRequestPermissionsResult(requestCode);
     }
 
-    private void openProfile(Program program) {
-        startActivity(new Intent(this, ProfileActivity.class)
-                .putExtra(ProgramSettings.EXTRA_PROFILE_ID, program.id()));
-    }
-
-    private void showProgramActions(Program program) {
-        boolean failed = !program.lastFailure().isEmpty() || !program.sessions().isEmpty();
-        SpannableString remove = new SpannableString(getString(R.string.library_remove));
-        remove.setSpan(new ForegroundColorSpan(getColor(R.color.log_error)), 0, remove.length(), 0);
-        List<CharSequence> actions = new ArrayList<>();
-        List<Runnable> handlers = new ArrayList<>();
-        actions.add(primaryText(getString(R.string.program_settings)));
-        handlers.add(() -> openProfile(program));
-        actions.add(primaryText(getString(R.string.program_add_to_home)));
-        handlers.add(() -> pinShortcut(program));
-        if (failed) {
-            actions.add(primaryText(getString(R.string.program_last_run)));
-            handlers.add(() -> new RunsSheet(this, worker, program).show());
-        }
-        if (!program.installed()) {
-            actions.add(remove);
-            handlers.add(() -> confirmRemove(program));
-        }
-        Theming.dialog(this)
-                .setTitle(program.name())
-                .setItems(actions.toArray(new CharSequence[0]), (dialog, index) -> handlers.get(index).run())
-                .show();
-    }
-
-    private static String shortcutId(Program program) {
-        return SHORTCUT_PREFIX + program.id();
-    }
-
-    private void pinShortcut(Program program) {
-        ShortcutManager shortcuts = getSystemService(ShortcutManager.class);
-        if (shortcuts == null || !shortcuts.isRequestPinShortcutSupported()) {
-            snack(getString(R.string.shortcut_unsupported));
-            return;
-        }
-
-        worker.execute(() -> {
-            Bitmap art = ExeIcon.extract(program.executable());
-            runOnUiThread(() -> {
-                if (isDestroyed()) {
-                    return;
-                }
-
-                ShortcutInfo info = new ShortcutInfo.Builder(this, shortcutId(program))
-                        .setShortLabel(program.name())
-                        .setLongLabel(program.name())
-                        .setIcon(art == null ? Icon.createWithResource(this, R.mipmap.ic_launcher) : shortcutIcon(art))
-                        .setIntent(ShortcutActivity.intentFor(this, program))
-                        .build();
-                try {
-                    shortcuts.requestPinShortcut(info, null);
-                } catch (IllegalStateException | IllegalArgumentException refused) {
-                    snack(getString(R.string.shortcut_unsupported));
-                }
-            });
-        });
-    }
-
-    // An adaptive icon shows only its middle two thirds.
-    private Icon shortcutIcon(Bitmap art) {
-        int size = 216;
-        int inner = size * 2 / 3;
-        Bitmap tile = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888);
-        Canvas canvas = new Canvas(tile);
-        canvas.drawColor(palette.get(Palette.Role.SURFACE));
-        int left = (size - inner) / 2;
-        canvas.drawBitmap(art, null, new Rect(left, left, left + inner, left + inner),
-                new Paint(Paint.FILTER_BITMAP_FLAG));
-        return Icon.createWithAdaptiveBitmap(tile);
-    }
-
-    private CharSequence primaryText(String text) {
-        SpannableString item = new SpannableString(text);
-        item.setSpan(new ForegroundColorSpan(palette.get(Palette.Role.TEXT_PRIMARY)), 0, item.length(), 0);
-        return item;
-    }
-
-    private void confirmRemove(Program program) {
-        AlertDialog confirm = Theming.dialog(this)
-                .setTitle(getString(R.string.library_remove_title, program.name()))
-                .setMessage(program.linked() ? R.string.library_remove_linked_body : R.string.library_remove_body)
-                .setNegativeButton(android.R.string.cancel, null)
-                .setPositiveButton(R.string.library_remove, (dialog, which) -> remove(program))
-                .show();
-        confirm.getButton(AlertDialog.BUTTON_POSITIVE).setTextColor(getColor(R.color.log_error));
-    }
-
-    private void remove(Program program) {
-        worker.execute(() -> {
-            try {
-                library.remove(program);
-                ShortcutManager shortcuts = getSystemService(ShortcutManager.class);
-                if (shortcuts != null) {
-                    shortcuts.disableShortcuts(Collections.singletonList(shortcutId(program)), getString(R.string.shortcut_program_gone));
-                }
-                runOnUiThread(() -> {
-                    if (!isDestroyed()) {
-                        refresh();
-                    }
-                });
-            } catch (IOException failure) {
-                runOnUiThread(() -> snack(failure.getMessage()));
-            }
-        });
-    }
-
     private void launch(Program program) {
         try {
             Intent player = PlayerActivity.intentFor(this, program, settings);
@@ -1436,10 +1323,23 @@ public class MainActivity extends AppCompatActivity {
         bindSwitch(view, R.id.sustained, settings.sustainedPerformance(), settings::setSustainedPerformance);
         bindSwitch(view, R.id.show_fps, settings.showFps(), settings::setShowFps);
         bindSwitch(view, R.id.developer, settings.developerMode(), settings::setDeveloperMode);
+        choice(view, R.id.mode, getResources().getStringArray(R.array.launcher_modes), settings.gamingMode() ? 1 : 0,
+                index -> switchMode(index == 1 ? Settings.MODE_GAMING : Settings.MODE_POWER));
         view.findViewById(R.id.nav_theme).setOnClickListener(row -> openSubPage(R.id.nav_theme, true));
         view.findViewById(R.id.nav_about).setOnClickListener(row -> openSubPage(R.id.nav_about, true));
         bindRuntimes(view);
         return view;
+    }
+
+    private void switchMode(int mode) {
+        if ((mode == Settings.MODE_GAMING) == settings.gamingMode()) {
+            settings.setMode(mode);
+            return;
+        }
+        settings.setMode(mode);
+        Class<?> home = mode == Settings.MODE_GAMING ? GamingActivity.class : MainActivity.class;
+        startActivity(new Intent(this, home).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TASK));
+        finish();
     }
 
     private void bindSwitch(View view, int id, boolean checked, Consumer<Boolean> onChange) {
@@ -1685,43 +1585,8 @@ public class MainActivity extends AppCompatActivity {
 
     private View createAbout() {
         View view = LayoutInflater.from(this).inflate(R.layout.screen_about, content, false);
-        String build = BrovanNative.build();
-        ((TextView) view.findViewById(R.id.about_build)).setText(getString(R.string.about_build, build != null ? build : "?"));
-
-        ((TextView) view.findViewById(R.id.about_github_link)).setText(displayLink(R.string.about_github));
-        ((TextView) view.findViewById(R.id.about_linkedin_link)).setText(displayLink(R.string.about_linkedin));
-
-        view.findViewById(R.id.report_issue).setOnClickListener(row -> openLink(R.string.about_issues));
-        view.findViewById(R.id.open_github).setOnClickListener(button -> openLink(R.string.about_github));
-        view.findViewById(R.id.open_linkedin).setOnClickListener(button -> openLink(R.string.about_linkedin));
-        view.findViewById(R.id.open_discord).setOnClickListener(button -> copyDiscord());
-
+        AboutPage.bind(this, view, this::snack);
         return view;
-    }
-
-    private String displayLink(int urlId) {
-        return getString(urlId).replaceFirst("^https://(www\\.)?", "");
-    }
-
-    private void openLink(int urlId) {
-        String url = getString(urlId);
-
-        try {
-            startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url)));
-        } catch (ActivityNotFoundException missing) {
-            snack(url);
-        }
-    }
-
-    private void copyDiscord() {
-        String name = getString(R.string.about_discord);
-        ClipboardManager clipboard = (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
-
-        if (clipboard != null) {
-            clipboard.setPrimaryClip(ClipData.newPlainText(getString(R.string.about_open_discord), name));
-        }
-
-        snack(getString(R.string.about_discord_copied, name));
     }
 
     private void snack(String message) {

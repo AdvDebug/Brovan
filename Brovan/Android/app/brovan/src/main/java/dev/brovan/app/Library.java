@@ -1,5 +1,7 @@
 package dev.brovan.app;
 
+import android.app.ActivityManager;
+import android.app.ApplicationExitInfo;
 import android.content.ContentResolver;
 import android.content.Context;
 import android.database.Cursor;
@@ -705,7 +707,39 @@ final class Library {
         });
     }
 
-    void checkRuns(Set<Integer> activePids) throws IOException {
+    static final String KEY_LOW_MEMORY_EXIT = "low_memory_exit";
+
+    static ApplicationExitInfo exitInfo(Context context, int pid, long since) {
+        ActivityManager manager = context.getSystemService(ActivityManager.class);
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R || pid == 0 || manager == null) {
+            return null;
+        }
+        for (ApplicationExitInfo info : manager.getHistoricalProcessExitReasons(null, 0, 32)) {
+            if (info.getPid() == pid && info.getTimestamp() >= since) {
+                return info;
+            }
+        }
+        return null;
+    }
+
+    static Set<Integer> activeGuestPids(Context context) {
+        ActivityManager manager = context.getSystemService(ActivityManager.class);
+        List<ActivityManager.RunningAppProcessInfo> running = manager == null ? null : manager.getRunningAppProcesses();
+        if (running == null) {
+            return null;
+        }
+
+        String guestName = context.getPackageName() + ":guest";
+        Set<Integer> active = new HashSet<>();
+        for (ActivityManager.RunningAppProcessInfo process : running) {
+            if (guestName.equals(process.processName)) {
+                active.add(process.pid);
+            }
+        }
+        return active;
+    }
+
+    void checkRuns(Context context, Set<Integer> activePids) throws IOException {
         locked(() -> {
             for (Program program : readPrograms()) {
                 Properties run = readRun(program.id());
@@ -721,11 +755,34 @@ final class Library {
                 if (!activePids.contains(pid)) {
                     run.setProperty("running", "false");
                     run.setProperty("failure", "The program stopped without reporting an exit.");
+                    ApplicationExitInfo exit = exitInfo(context, pid, parseLong(run.getProperty("started")));
+                    if (exit != null && exit.getReason() == ApplicationExitInfo.REASON_LOW_MEMORY
+                            && exit.getImportance() <= ActivityManager.RunningAppProcessInfo.IMPORTANCE_VISIBLE) {
+                        run.setProperty(KEY_LOW_MEMORY_EXIT, "true");
+                    }
                     write(runRecord(program.id()), run);
                 }
             }
             return null;
         });
+    }
+
+    void clearLowMemoryExit(String id) throws IOException {
+        locked(() -> {
+            Properties run = readRun(id);
+            if (run.remove(KEY_LOW_MEMORY_EXIT) != null) {
+                write(runRecord(id), run);
+            }
+            return null;
+        });
+    }
+
+    private static long parseLong(String value) {
+        try {
+            return value == null ? 0 : Long.parseLong(value);
+        } catch (NumberFormatException damaged) {
+            return 0;
+        }
     }
 
     private Properties readRun(String id) throws IOException {

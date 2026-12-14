@@ -1,7 +1,6 @@
 package dev.brovan.app;
 
 import android.app.Activity;
-import android.app.ActivityManager;
 import android.app.ApplicationExitInfo;
 import android.content.Intent;
 import android.content.pm.PackageManager;
@@ -181,19 +180,8 @@ final class RunsSheet {
     }
 
     private String androidExitReason(JSONObject run) {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
-            return null;
-        }
-        int pid = run.optInt("rootPid");
-        long started = startedMillis(run);
-        ActivityManager manager = activity.getSystemService(ActivityManager.class);
-        if (pid == 0 || manager == null) {
-            return null;
-        }
-        for (ApplicationExitInfo info : manager.getHistoricalProcessExitReasons(null, 0, 32)) {
-            if (info.getPid() != pid || info.getTimestamp() < started) {
-                continue;
-            }
+        ApplicationExitInfo info = Library.exitInfo(activity, run.optInt("rootPid"), startedMillis(run));
+        if (info != null) {
             switch (info.getReason()) {
                 case ApplicationExitInfo.REASON_LOW_MEMORY:
                     return activity.getString(R.string.runs_exit_low_memory);
