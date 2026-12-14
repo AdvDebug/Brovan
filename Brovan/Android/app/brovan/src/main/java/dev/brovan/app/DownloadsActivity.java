@@ -246,11 +246,8 @@ public final class DownloadsActivity extends AppCompatActivity {
                     StoreDownloads.clearFinished(this, entry.id);
                     return;
                 }
-                try {
-                    startActivity(PlayerActivity.intentFor(this, found, settings));
-                } catch (IOException failure) {
-                    Theming.dialog(this).setMessage(failure.getMessage()).setPositiveButton(android.R.string.ok, null).show();
-                }
+                StoreLaunch.start(this, found, settings, this::startActivity, message ->
+                        Theming.dialog(this).setMessage(message).setPositiveButton(android.R.string.ok, null).show());
             });
         });
     }

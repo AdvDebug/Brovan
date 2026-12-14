@@ -328,9 +328,11 @@ public final class BrovanNative {
         nativeClearSurface();
     }
 
+    /** {@code programRoot} is the folder the whole program lives in, or null to mount only the image's folder. */
     public static int start(String binaryPath, String guestCommandLine, String workingDirectory,
-                            String debuggerCommands, String settingsJson) {
-        return nativeStart(binaryPath, guestCommandLine, workingDirectory, debuggerCommands, settingsJson);
+                            String debuggerCommands, String settingsJson, String programRoot) {
+        return nativeStart(binaryPath, guestCommandLine, workingDirectory, debuggerCommands, settingsJson,
+                programRoot);
     }
 
     /** Routes the emulator's own trace into logcat. Must be called before {@link #start}. */
@@ -694,7 +696,7 @@ public final class BrovanNative {
     private static native boolean nativeTopLevelsEnabled();
 
     private static native int nativeStart(String binaryPath, String guestCommandLine, String workingDirectory,
-                                          String debuggerCommands, String settingsJson);
+                                          String debuggerCommands, String settingsJson, String programRoot);
 
     private static native void nativeJoinSession(String sessionId, int spawnToken, int depth);
 

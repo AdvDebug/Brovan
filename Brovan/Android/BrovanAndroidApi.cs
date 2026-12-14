@@ -182,7 +182,8 @@ namespace Brovan.Android
         }
 
         [UnmanagedCallersOnly(EntryPoint = "brovan_start")]
-        public static int Start(byte* binaryPath, byte* guestCommandLine, byte* workingDirectory, byte* commands, byte* settingsJson)
+        public static int Start(byte* binaryPath, byte* guestCommandLine, byte* workingDirectory, byte* commands, byte* settingsJson,
+            byte* programRoot)
         {
             if (Volatile.Read(ref _initialized) == 0)
                 return StatusNotInitialized;
@@ -231,6 +232,11 @@ namespace Brovan.Android
                 }
 
                 SettingsStore.ApplyGlobals(settings);
+
+                string root = programRoot == null ? null : Marshal.PtrToStringUTF8((IntPtr)programRoot);
+                if (!string.IsNullOrEmpty(root)
+                    && !GeneralHelper.IO.MountWindowsProgramRoot(path, root, WindowsGuestIdentity.ProfilePath))
+                    AndroidLog.Write(AndroidNative.LogError, "[brovan_start] The program folder could not be mounted whole.");
 
                 Thread guestThread = new Thread(() =>
                 {

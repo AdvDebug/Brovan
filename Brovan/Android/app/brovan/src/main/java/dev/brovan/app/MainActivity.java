@@ -1291,13 +1291,10 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private void launch(Program program) {
-        try {
-            Intent player = PlayerActivity.intentFor(this, program, settings);
+        StoreLaunch.start(this, program, settings, player -> {
             holdOrientation();
             startActivity(player);
-        } catch (IOException failure) {
-            snack(failure.getMessage());
-        }
+        }, this::snack);
     }
 
     private View createSettings() {

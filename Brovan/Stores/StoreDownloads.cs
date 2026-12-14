@@ -15,7 +15,7 @@ namespace Brovan.Stores
     }
 
     internal sealed record DownloadStatus(string Key, DownloadState State, long Applied, long Total, long Downloaded,
-        string LaunchExe, StoreFailure Failure, string Message);
+        string LaunchExe, string LaunchCommand, StoreFailure Failure, string Message);
 
     /// <summary>
     /// The one install that runs at a time in this process. Starting and stopping go through <see cref="StoreCommands"/>;
@@ -33,6 +33,7 @@ namespace Brovan.Stores
         {
             public string Key;
             public string LaunchExe;
+            public string LaunchCommand;
             public CancellationTokenSource Cancel;
             public long Applied;
             public long Total;
@@ -92,6 +93,7 @@ namespace Brovan.Stores
                 {
                     Key = key,
                     LaunchExe = install.Plan.LaunchExe,
+                    LaunchCommand = install.Plan.LaunchCommand,
                     Cancel = new CancellationTokenSource(),
                     State = DownloadState.Running,
                 };
@@ -161,9 +163,10 @@ namespace Brovan.Stores
             {
                 Job job = _current;
                 if (job == null)
-                    return new DownloadStatus(null, DownloadState.Idle, 0, 0, 0, null, StoreFailure.Failed, null);
+                    return new DownloadStatus(null, DownloadState.Idle, 0, 0, 0, null, null, StoreFailure.Failed, null);
                 return new DownloadStatus(job.Key, job.State, Volatile.Read(ref job.Applied), Volatile.Read(ref job.Total),
-                    Volatile.Read(ref job.Downloaded), job.LaunchExe, job.Failure, job.Message);
+                    Volatile.Read(ref job.Downloaded), job.LaunchExe, job.LaunchCommand, job.Failure,
+                    job.Message);
             }
         }
     }

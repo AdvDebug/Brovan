@@ -19,6 +19,7 @@ import java.security.KeyStore;
 import java.util.Arrays;
 import java.util.concurrent.ExecutorService;
 import java.util.function.Consumer;
+import java.util.function.Supplier;
 
 import javax.crypto.Cipher;
 import javax.crypto.KeyGenerator;
@@ -39,7 +40,7 @@ final class StoreAccounts {
     private static final String KEY_ALIAS = "brovan_store_accounts";
     private static final int TAG_BITS = 128;
 
-    // Calls that read or rotate an account record run one at a time across the launcher and the download job.
+    // Calls that can rotate an account record run one at a time across the launcher and the download job.
     private static final Object RECORD_GATE = new Object();
     // AtomicFile is not safe for a read during a write: a read can delete the write's pending file. Held only for
     // the file operation itself, never across a store call.
@@ -82,8 +83,16 @@ final class StoreAccounts {
     }
 
     void call(String store, String op, JSONObject extra, Consumer<JSONObject> onReply) {
+        post(() -> execute(store, op, extra), onReply);
+    }
+
+    void callCached(String store, String op, JSONObject extra, Consumer<JSONObject> onReply) {
+        post(() -> callCached(store, op, extra), onReply);
+    }
+
+    private void post(Supplier<JSONObject> work, Consumer<JSONObject> onReply) {
         worker.execute(() -> {
-            JSONObject reply = execute(store, op, extra);
+            JSONObject reply = work.get();
             activity.runOnUiThread(() -> {
                 if (!activity.isDestroyed()) {
                     onReply.accept(reply);
@@ -108,6 +117,25 @@ final class StoreAccounts {
 
     JSONObject callNow(String store, String op, JSONObject extra) {
         return execute(store, op, extra);
+    }
+
+    // Needs no RECORD_GATE: the store side never refreshes the sign-in for these calls.
+    JSONObject callCached(String store, String op, JSONObject extra) {
+        try {
+            String record = record(store);
+            if (record == null) {
+                return failure("signedOut", "No account");
+            }
+            JSONObject request = extra == null ? new JSONObject() : new JSONObject(extra.toString());
+            request.put("op", op);
+            request.put("store", store);
+            request.put("dir", directory().getAbsolutePath());
+            request.put("record", record);
+            String text = BrovanNative.storeCall(request.toString());
+            return text == null ? failure("failed", "No reply") : new JSONObject(text);
+        } catch (JSONException failure) {
+            return failure("failed", failure.getClass().getSimpleName());
+        }
     }
 
     static JSONObject callWithoutAccount(String op, JSONObject extra) {
@@ -207,8 +235,21 @@ final class StoreAccounts {
         } catch (IOException | GeneralSecurityException unreadable) {
             // A record the Keystore key cannot open, such as one restored onto another device, is a signed-out account.
             Log.w(TAG, "store account record unreadable: " + unreadable.getClass().getSimpleName());
-            deleteRecord(store);
+            deleteRecordIfUnchanged(store, sealed);
             return null;
+        }
+    }
+
+    private void deleteRecordIfUnchanged(String store, byte[] sealed) {
+        synchronized (FILE_GATE) {
+            AtomicFile file = accountFile(store);
+            try {
+                if (Arrays.equals(file.readFully(), sealed)) {
+                    file.delete();
+                }
+            } catch (IOException gone) {
+                Log.w(TAG, "store account record already gone: " + gone.getClass().getSimpleName());
+            }
         }
     }
 

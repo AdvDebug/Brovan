@@ -29,13 +29,11 @@ public final class ShortcutActivity extends Activity {
 
         if (program == null) {
             Toast.makeText(this, R.string.shortcut_program_gone, Toast.LENGTH_LONG).show();
-        } else {
-            try {
-                startActivity(PlayerActivity.intentFor(this, program, new Settings(this)));
-            } catch (IOException failure) {
-                Toast.makeText(this, failure.getMessage(), Toast.LENGTH_LONG).show();
-            }
+            finish();
+            return;
         }
+        StoreLaunch.start(this, program, new Settings(this), this::startActivity,
+                message -> Toast.makeText(this, message, Toast.LENGTH_LONG).show());
         finish();
     }
 }

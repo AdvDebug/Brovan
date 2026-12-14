@@ -18,10 +18,14 @@ namespace Brovan.Stores
         public const int MaxChunks = 1 << 22;
         public const int MaxParts = 1 << 24;
 
-        public InstallPlan(string build, string launchExe, List<PlannedChunk> chunks, List<PlannedFile> files)
+        public const int MaxLaunchCommand = 4096;
+
+        public InstallPlan(string build, string launchExe, List<PlannedChunk> chunks, List<PlannedFile> files,
+            string launchCommand = "")
         {
             Build = build;
             LaunchExe = launchExe;
+            LaunchCommand = launchCommand ?? "";
             Chunks = chunks;
             Files = files;
         }
@@ -29,6 +33,8 @@ namespace Brovan.Stores
         public string Build { get; }
 
         public string LaunchExe { get; }
+
+        public string LaunchCommand { get; }
 
         public List<PlannedChunk> Chunks { get; }
 
@@ -60,6 +66,8 @@ namespace Brovan.Stores
         {
             if (Chunks.Count > MaxChunks || Files.Count > MaxFiles)
                 throw new StoreException(StoreFailure.Failed, "The game's file list is too large.");
+            if (LaunchCommand.Length > MaxLaunchCommand || LaunchCommand.Any(char.IsControl))
+                throw new StoreException(StoreFailure.Failed, "The game's launch arguments are invalid.");
 
             foreach (PlannedChunk chunk in Chunks)
             {

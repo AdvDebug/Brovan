@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using System.Threading;
 
 namespace Brovan.Stores
@@ -18,8 +19,8 @@ namespace Brovan.Stores
             ["epic"] = new EpicClient(),
         };
 
-        // Serializes every store call but download status and stop; StoreAccounts and each client keep unlocked
-        // per-process state.
+        // Serializes every store call that can refresh a sign-in or write the library cache. Download status and stop,
+        // and the cached library and launch reads, run outside it.
         private static readonly object Gate = new();
 
         public static string Execute(string requestJson)
@@ -43,12 +44,33 @@ namespace Brovan.Stores
                     return InstallStatus();
                 if (op == "installStop")
                     return InstallStop(request);
+                if (op == "launchCached")
+                    return LaunchCached(request);
+                if (op == "libraryCached")
+                    return CachedLibrary(request);
                 lock (Gate)
                     return ExecuteLocked(op, request);
             }
         }
 
         private static string ExecuteLocked(string op, JsonElement request)
+        {
+            StoreAccounts.TakeRotated();
+            string reply = Dispatch(op, request);
+            StoreSession rotated = StoreAccounts.TakeRotated();
+            return rotated == null ? reply : WithRecord(reply, rotated);
+        }
+
+        // A sign-in that the call created or refreshed replaces the saved one, also when the call then failed, because
+        // the store may have retired the old refresh token.
+        private static string WithRecord(string reply, StoreSession session)
+        {
+            JsonObject node = JsonNode.Parse(reply).AsObject();
+            node["record"] = StoreAccounts.WriteRecord(session);
+            return node.ToJsonString();
+        }
+
+        private static string Dispatch(string op, JsonElement request)
         {
             try
             {
@@ -60,9 +82,11 @@ namespace Brovan.Stores
                     "signInUrl" => Reply(writer => writer.WriteString("url", client.SignInUrl)),
                     "signIn" => SignIn(client, request),
                     "library" => Library(client, request),
+                    "libraryResolve" => ResolveLibrary(client, request),
                     "signOut" => SignOut(client, request),
                     "prepare" => Prepare(client, request),
                     "install" => Install(client, request),
+                    "launch" => Launch(client, request),
                     _ => Failure(StoreFailure.Failed, "Unknown store request."),
                 };
             }
@@ -70,7 +94,9 @@ namespace Brovan.Stores
             {
                 return Failure(failure.Kind, failure.Message);
             }
-            catch (Exception failure) when (failure is JsonException or IOException or UnauthorizedAccessException)
+            catch (Exception failure) when (failure is JsonException or IOException or UnauthorizedAccessException
+                                               or InvalidOperationException or KeyNotFoundException or FormatException
+                                               or AggregateException)
             {
                 return Failure(StoreFailure.Failed, failure.GetType().Name);
             }
@@ -84,52 +110,150 @@ namespace Brovan.Stores
 
             StoreSession session = StoreAccounts.SignIn(client, code);
             StoreDownloads.ForgetPrepared();
-            return Reply(writer =>
-            {
-                WriteAccount(writer, session);
-                writer.WriteString("record", StoreAccounts.WriteRecord(session));
-            });
+            return Reply(writer => WriteAccount(writer, session));
         }
 
         private static string Library(IStoreClient client, JsonElement request)
         {
-            string record = Text(request, "record");
             string directory = Text(request, "dir");
+            if (string.IsNullOrEmpty(directory))
+                return Failure(StoreFailure.Failed, "No cache directory.");
             bool force = request.TryGetProperty("force", out JsonElement forced) && forced.ValueKind == JsonValueKind.True;
+
+            return LibraryReply(WithSession(client, Text(request, "record"), session => client.Library(session, directory, force)));
+        }
+
+        private static string ResolveLibrary(IStoreClient client, JsonElement request)
+        {
+            string directory = Text(request, "dir");
             if (string.IsNullOrEmpty(directory))
                 return Failure(StoreFailure.Failed, "No cache directory.");
 
-            StoreSession session = StoreAccounts.Resume(client, record, false, out bool changed);
-            List<StoreGame> games;
+            return LibraryReply(WithSession(client, Text(request, "record"), session => client.ResolveLibrary(session, directory)));
+        }
+
+        private static string CachedLibrary(JsonElement request)
+        {
+            if (!Clients.TryGetValue(Text(request, "store") ?? "", out IStoreClient client))
+                return Failure(StoreFailure.Failed, "Unknown store.");
+            string directory = Text(request, "dir");
+            if (string.IsNullOrEmpty(directory))
+                return Failure(StoreFailure.Failed, "No cache directory.");
+            string account = StoreAccounts.AccountOf(Text(request, "record"));
+            if (account == null)
+                return Failure(StoreFailure.SignedOut, "No account is signed in.");
+
+            return LibraryReply(client.CachedLibrary(account, directory));
+        }
+
+        private static string LibraryReply(StoreLibrary library) => Reply(writer =>
+        {
+            writer.WriteNumber("unresolved", library.Unresolved);
+            writer.WriteNumber("heldBack", library.HeldBack);
+            writer.WriteStartArray("games");
+            foreach (StoreGame game in library.Games)
+            {
+                writer.WriteStartObject();
+                writer.WriteString("namespace", game.Namespace);
+                writer.WriteString("item", game.CatalogItemId);
+                writer.WriteString("app", game.AppName);
+                writer.WriteString("title", game.Title);
+                writer.WriteString("cover", game.Cover);
+                writer.WriteEndObject();
+            }
+            writer.WriteEndArray();
+        });
+
+        private static string Launch(IStoreClient client, JsonElement request)
+        {
+            if (!ReadLaunch(request, out string app, out string space, out string locale))
+                return Failure(StoreFailure.Failed, "No game.");
+
+            bool refresh = request.TryGetProperty("refresh", out JsonElement asked) && asked.ValueKind == JsonValueKind.True;
+            return LaunchReply(WithSession(client, Text(request, "record"),
+                session => client.LaunchArguments(session, app, space, locale), refresh));
+        }
+
+        private static string LaunchCached(JsonElement request)
+        {
             try
             {
-                games = client.Library(session, directory, force);
+                if (!Clients.TryGetValue(Text(request, "store") ?? "", out IStoreClient client))
+                    return Failure(StoreFailure.Failed, "Unknown store.");
+                if (!ReadLaunch(request, out string app, out string space, out string locale))
+                    return Failure(StoreFailure.Failed, "No game.");
+
+                StoreSession session = StoreAccounts.Live(client, Text(request, "record"));
+                return session == null ? NeedsRefresh(false) : LaunchReply(client.LaunchArguments(session, app, space, locale));
             }
             catch (StoreException failure) when (failure.Kind == StoreFailure.Unauthorized)
             {
-                session = StoreAccounts.Resume(client, record, true, out _);
-                changed = true;
-                games = client.Library(session, directory, force);
+                return NeedsRefresh(true);
             }
-
-            return Reply(writer =>
+            catch (StoreException failure)
             {
-                WriteAccount(writer, session);
-                if (changed)
-                    writer.WriteString("record", StoreAccounts.WriteRecord(session));
-                writer.WriteStartArray("games");
-                foreach (StoreGame game in games)
+                return Failure(failure.Kind, failure.Message);
+            }
+            catch (Exception failure) when (failure is JsonException or IOException)
+            {
+                return Failure(StoreFailure.Failed, failure.GetType().Name);
+            }
+        }
+
+        private static bool ReadLaunch(JsonElement request, out string app, out string space, out string locale)
+        {
+            app = Text(request, "app");
+            space = Text(request, "namespace");
+            locale = Text(request, "locale");
+            if (!IsLocale(locale))
+                locale = "en-US";
+            return !string.IsNullOrEmpty(app);
+        }
+
+        private static string LaunchReply(LaunchArguments arguments) => Reply(writer =>
+        {
+            writer.WriteString("arguments", arguments.Arguments);
+            writer.WriteNumber("expires", arguments.ExpiresInSeconds);
+        });
+
+        private static string NeedsRefresh(bool rejected)
+        {
+            using MemoryStream buffer = new();
+            using (Utf8JsonWriter writer = new(buffer))
+            {
+                writer.WriteStartObject();
+                writer.WriteBoolean("ok", false);
+                writer.WriteString("error", "refresh");
+                writer.WriteBoolean("rejected", rejected);
+                writer.WriteEndObject();
+            }
+            return Encoding.UTF8.GetString(buffer.GetBuffer(), 0, (int)buffer.Length);
+        }
+
+        // A refresh that succeeded proves the account. A service that refuses a fresh session fails the call; only a
+        // refused refresh signs the account out.
+        private static T WithSession<T>(IStoreClient client, string record, Func<StoreSession, T> call, bool refresh = false)
+        {
+            StoreSession session = StoreAccounts.Resume(client, record, refresh, out bool refreshed);
+            if (!refreshed)
+            {
+                try
                 {
-                    writer.WriteStartObject();
-                    writer.WriteString("namespace", game.Namespace);
-                    writer.WriteString("item", game.CatalogItemId);
-                    writer.WriteString("app", game.AppName);
-                    writer.WriteString("title", game.Title);
-                    writer.WriteString("cover", game.Cover);
-                    writer.WriteEndObject();
+                    return call(session);
                 }
-                writer.WriteEndArray();
-            });
+                catch (StoreException failure) when (failure.Kind == StoreFailure.Unauthorized)
+                {
+                    session = StoreAccounts.Resume(client, record, true, out _);
+                }
+            }
+            try
+            {
+                return call(session);
+            }
+            catch (StoreException failure) when (failure.Kind == StoreFailure.Unauthorized)
+            {
+                throw new StoreException(StoreFailure.Failed, failure.Message);
+            }
         }
 
         private static string SignOut(IStoreClient client, JsonElement request)
@@ -156,24 +280,18 @@ namespace Brovan.Stores
 
         private static string DownloadKey(IStoreClient client, StoreGame game) => client.Id + ":" + game.AppName;
 
-        private static PreparedInstall PrepareFresh(IStoreClient client, JsonElement request, StoreGame game, out StoreSession session,
-            out bool changed)
-        {
-            session = StoreAccounts.Resume(client, Text(request, "record"), false, out changed);
-            return client.PrepareInstall(session, game, CancellationToken.None);
-        }
+        private static PreparedInstall PrepareFresh(IStoreClient client, JsonElement request, StoreGame game) =>
+            WithSession(client, Text(request, "record"), session => client.PrepareInstall(session, game, CancellationToken.None));
 
         private static string Prepare(IStoreClient client, JsonElement request)
         {
             StoreGame game = ReadGame(request);
-            PreparedInstall install = PrepareFresh(client, request, game, out StoreSession session, out bool changed);
+            PreparedInstall install = PrepareFresh(client, request, game);
             if (string.IsNullOrEmpty(install.Plan.LaunchExe))
                 return Failure(StoreFailure.Failed, "Epic lists no program to start for this game.");
             StoreDownloads.Remember(DownloadKey(client, game), install);
             return Reply(writer =>
             {
-                if (changed)
-                    writer.WriteString("record", StoreAccounts.WriteRecord(session));
                 writer.WriteString("version", install.Version);
                 writer.WriteNumber("installBytes", install.Plan.InstallSize);
                 writer.WriteNumber("downloadBytes", install.Plan.DownloadSize);
@@ -193,22 +311,13 @@ namespace Brovan.Stores
             if (string.IsNullOrEmpty(requestId))
                 return Failure(StoreFailure.Failed, "No download request.");
             string key = DownloadKey(client, game) + "#" + requestId;
-            PreparedInstall install = StoreDownloads.Take(DownloadKey(client, game));
-            StoreSession session = null;
-            bool changed = false;
-            if (install == null)
-                install = PrepareFresh(client, request, game, out session, out changed);
+            PreparedInstall install = StoreDownloads.Take(DownloadKey(client, game)) ?? PrepareFresh(client, request, game);
             if (string.IsNullOrEmpty(install.Plan.LaunchExe))
                 return Failure(StoreFailure.Failed, "Epic lists no program to start for this game.");
             int downloads = request.TryGetProperty("downloads", out JsonElement count) && count.TryGetInt32(out int value) ? value : 8;
             if (!StoreDownloads.Start(key, install, root, downloads))
                 return Failure(StoreFailure.Failed, "Another game is downloading.");
-            return Reply(writer =>
-            {
-                if (changed)
-                    writer.WriteString("record", StoreAccounts.WriteRecord(session));
-                writer.WriteString("key", key);
-            });
+            return Reply(writer => writer.WriteString("key", key));
         }
 
         private static string InstallStatus()
@@ -229,6 +338,7 @@ namespace Brovan.Stores
                 writer.WriteNumber("total", status.Total);
                 writer.WriteNumber("downloaded", status.Downloaded);
                 writer.WriteString("launchExe", status.LaunchExe ?? "");
+                writer.WriteString("launchCommand", status.LaunchCommand ?? "");
                 if (status.State == DownloadState.Failed)
                 {
                     writer.WriteString("error", status.Failure == StoreFailure.Network ? "network" : "failed");
@@ -282,6 +392,18 @@ namespace Brovan.Stores
                 writer.WriteEndObject();
             }
             return Encoding.UTF8.GetString(buffer.ToArray());
+        }
+
+        private static bool IsLocale(string text)
+        {
+            if (string.IsNullOrEmpty(text) || text.Length > 35)
+                return false;
+            foreach (char character in text)
+            {
+                if (!char.IsAsciiLetterOrDigit(character) && character != '-')
+                    return false;
+            }
+            return true;
         }
 
         private static bool IsHex(string text)

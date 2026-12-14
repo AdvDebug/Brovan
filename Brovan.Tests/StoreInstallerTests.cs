@@ -417,6 +417,7 @@ namespace Brovan.Tests
 
             byte[] manifest = BinaryManifest(guid, chunkData, "Game.exe", fileBytes, 100);
             InstallPlan plan = EpicManifest.Parse(manifest, "b");
+            Assert.Equal("-nosplash", plan.LaunchCommand);
             PlannedChunk planned = Assert.Single(plan.Chunks);
             Assert.Equal(guidText, planned.Key);
             Assert.Equal(chunkData.Length, planned.Size);
@@ -476,6 +477,7 @@ namespace Brovan.Tests
                 WriteString(w, "App");
                 WriteString(w, "1.0");
                 WriteString(w, name);
+                WriteString(w, "-nosplash");
             }));
             body.Write(Section(w =>
             {

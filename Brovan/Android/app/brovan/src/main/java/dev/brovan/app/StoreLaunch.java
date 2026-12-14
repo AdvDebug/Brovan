@@ -1,0 +1,225 @@
+package dev.brovan.app;
+
+import android.app.Activity;
+import android.content.Context;
+import android.content.Intent;
+import android.net.ConnectivityManager;
+import android.net.NetworkCapabilities;
+import android.os.Binder;
+import android.os.Bundle;
+import android.os.IBinder;
+import android.os.Parcel;
+import android.os.Process;
+import android.os.RemoteException;
+import android.os.SystemClock;
+import android.util.Log;
+import android.widget.Toast;
+
+import org.json.JSONException;
+import org.json.JSONObject;
+
+import java.io.IOException;
+import java.util.Locale;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Consumer;
+
+final class StoreLaunch {
+
+    private static final String TAG = "BrovanStores";
+    // The sign-in never goes into the player's intent, saved state, a child process or a log. A Binder hands it over.
+    private static final String EXTRA_SIGN_IN = "store_sign_in";
+    private static final int TAKE = IBinder.FIRST_CALL_TRANSACTION;
+    private static final long DEFAULT_LIFETIME_S = 300;
+    private static final long SIGN_IN_WAIT_MS = 2000;
+    private static final ExecutorService WORKER = Executors.newCachedThreadPool(
+            task -> new Thread(task, "store-launch"));
+
+    private StoreLaunch() {
+    }
+
+    static void start(Activity activity, Program program, Settings settings, Consumer<Intent> ready,
+                      Consumer<String> failed) {
+        Intent player;
+        try {
+            player = PlayerActivity.intentFor(activity, program, settings);
+        } catch (IOException failure) {
+            failed.accept(failure.getMessage());
+            return;
+        }
+        if (StoreAccounts.EPIC.equals(program.store())) {
+            if (!fullNetwork(player)) {
+                Toast.makeText(activity, R.string.store_launch_no_network, Toast.LENGTH_LONG).show();
+            } else if (!online(activity)) {
+                Toast.makeText(activity, R.string.store_launch_offline, Toast.LENGTH_LONG).show();
+            } else {
+                SignIn signIn = new SignIn();
+                Bundle extras = new Bundle();
+                extras.putBinder(EXTRA_SIGN_IN, signIn);
+                player.putExtras(extras);
+                StoreAccounts accounts = new StoreAccounts(activity.getApplicationContext());
+                String app = program.storeApp();
+                String space = program.storeNamespace();
+                WORKER.execute(() -> fetch(accounts, app, space, signIn));
+            }
+        }
+        ready.accept(player);
+    }
+
+    static IBinder detach(Intent settings) {
+        Bundle extras = settings.getExtras();
+        IBinder binder = extras == null ? null : extras.getBinder(EXTRA_SIGN_IN);
+        settings.removeExtra(EXTRA_SIGN_IN);
+        return binder;
+    }
+
+    static final class Pending {
+        private final Future<String> task;
+        private final long deadline;
+
+        private Pending(Future<String> task, long deadline) {
+            this.task = task;
+            this.deadline = deadline;
+        }
+    }
+
+    static Pending takeLater(IBinder binder) {
+        if (binder == null) {
+            return null;
+        }
+        FutureTask<String> task = new FutureTask<>(() -> take(binder));
+        new Thread(task, "store-sign-in").start();
+        return new Pending(task, SystemClock.uptimeMillis() + SIGN_IN_WAIT_MS);
+    }
+
+    static String result(Pending pending) {
+        if (pending == null) {
+            return null;
+        }
+        try {
+            return pending.task.get(Math.max(0, pending.deadline - SystemClock.uptimeMillis()), TimeUnit.MILLISECONDS);
+        } catch (ExecutionException | TimeoutException failed) {
+            Log.w(TAG, "store sign-in not available: " + failed.getClass().getSimpleName());
+            return null;
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            return null;
+        }
+    }
+
+    private static String take(IBinder binder) {
+        if (binder == null) {
+            return null;
+        }
+        Parcel data = Parcel.obtain();
+        Parcel reply = Parcel.obtain();
+        try {
+            binder.transact(TAKE, data, reply, 0);
+            return reply.readString();
+        } catch (RemoteException | RuntimeException gone) {
+            Log.w(TAG, "store sign-in not available: " + gone.getClass().getSimpleName());
+            return null;
+        } finally {
+            data.recycle();
+            reply.recycle();
+        }
+    }
+
+    private static boolean fullNetwork(Intent player) {
+        try {
+            String own = player.getStringExtra(PlayerActivity.EXTRA_SETTINGS);
+            return own != null && "full".equals(new JSONObject(own).optString("net.mode"));
+        } catch (JSONException unreadable) {
+            return false;
+        }
+    }
+
+    private static boolean online(Context context) {
+        ConnectivityManager connectivity = context.getSystemService(ConnectivityManager.class);
+        NetworkCapabilities capabilities = connectivity == null ? null
+                : connectivity.getNetworkCapabilities(connectivity.getActiveNetwork());
+        return capabilities != null && capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED);
+    }
+
+    private static void fetch(StoreAccounts accounts, String app, String space, SignIn signIn) {
+        JSONObject request = new JSONObject();
+        try {
+            request.put("app", app);
+            request.put("namespace", space);
+            request.put("locale", Locale.getDefault().toLanguageTag());
+        } catch (JSONException failure) {
+            signIn.complete(null, 0);
+            return;
+        }
+        long asked = SystemClock.elapsedRealtime();
+        JSONObject reply = accounts.callCached(StoreAccounts.EPIC, "launchCached", request);
+        if ("refresh".equals(reply.optString("error"))) {
+            try {
+                request.put("refresh", reply.optBoolean("rejected"));
+            } catch (JSONException impossible) {
+                signIn.complete(null, 0);
+                return;
+            }
+            reply = accounts.callNow(StoreAccounts.EPIC, "launch", request);
+        }
+        String arguments = reply.optBoolean("ok") ? reply.optString("arguments", "") : "";
+        if (arguments.isEmpty()) {
+            Log.w(TAG, "store sign-in for launch failed: " + reply.optString("error"));
+            signIn.complete(null, 0);
+            return;
+        }
+        long lifetime = Math.min(DEFAULT_LIFETIME_S, reply.optLong("expires", DEFAULT_LIFETIME_S));
+        signIn.complete(arguments, asked + lifetime * 1000);
+    }
+
+    private static final class SignIn extends Binder {
+        private final CountDownLatch done = new CountDownLatch(1);
+        private final AtomicBoolean claimed = new AtomicBoolean();
+        private boolean consumed;
+        private String arguments;
+        private long expires;
+
+        void complete(String value, long expiresAt) {
+            synchronized (this) {
+                if (!consumed) {
+                    arguments = value;
+                    expires = expiresAt;
+                }
+            }
+            done.countDown();
+        }
+
+        @Override
+        protected boolean onTransact(int code, Parcel data, Parcel reply, int flags) throws RemoteException {
+            if (code != TAKE) {
+                return super.onTransact(code, data, reply, flags);
+            }
+            String result = null;
+            if (Binder.getCallingUid() == Process.myUid() && claimed.compareAndSet(false, true)) {
+                try {
+                    done.await(SIGN_IN_WAIT_MS, TimeUnit.MILLISECONDS);
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                }
+                synchronized (this) {
+                    consumed = true;
+                    if (arguments != null && SystemClock.elapsedRealtime() < expires) {
+                        result = arguments;
+                    }
+                    arguments = null;
+                }
+            }
+            if (reply != null) {
+                reply.writeString(result);
+            }
+            return true;
+        }
+    }
+}

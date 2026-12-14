@@ -79,7 +79,7 @@ public class ProfileActivity extends AppCompatActivity {
         pointerSpeedDefault = findViewById(R.id.profile_pointer_speed_default);
         name.setText(program.name());
         executable.setText(program.executableName());
-        executable.setEnabled(!program.installed());
+        executable.setEnabled(!program.installed() && program.store().isEmpty());
         arguments.setText(program.arguments());
         workingDirectory.setText(program.workingDirectory());
         speed = state != null && state.containsKey(STATE_SPEED)
@@ -278,7 +278,7 @@ public class ProfileActivity extends AppCompatActivity {
     }
 
     private void pickExecutable() {
-        if (program.installed()) {
+        if (program.installed() || !program.store().isEmpty()) {
             return;
         }
         String[] choices = Library.findExecutables(program.directory()).toArray(new String[0]);

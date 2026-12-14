@@ -9,6 +9,7 @@ import android.os.Looper;
 import android.util.DisplayMetrics;
 import android.util.Log;
 import android.view.Display;
+import android.widget.Toast;
 
 import dev.brovan.BrovanNative;
 import dev.brovan.BrovanSurfaceView;
@@ -38,11 +39,13 @@ final class GuestRun implements BrovanNative.Listener, BrovanNative.PlayerListen
 
     // The spawn handler runs on an emulator thread, so it reads a copy the main thread replaces.
     private volatile Bundle spawnSettings;
+    private StoreLaunch.Pending signIn;
 
     private GuestRun(Context context, Intent settings, int slot) {
         this.context = context;
         this.settings = settings;
         this.slot = slot;
+        signIn = StoreLaunch.takeLater(StoreLaunch.detach(settings));
         publishSettings();
     }
 
@@ -127,12 +130,23 @@ final class GuestRun implements BrovanNative.Listener, BrovanNative.PlayerListen
                 ? settings.getStringExtra(PlayerActivity.EXTRA_DIRECTORY)
                 : guestDirectory;
 
+        String arguments = settings.getStringExtra(PlayerActivity.EXTRA_ARGUMENTS);
+        String storeArguments = StoreLaunch.result(signIn);
+        if (signIn != null && storeArguments == null) {
+            Toast.makeText(context, R.string.store_launch_offline, Toast.LENGTH_LONG).show();
+        }
+        signIn = null;
+        if (storeArguments != null) {
+            arguments = arguments == null || arguments.isEmpty() ? storeArguments : arguments + " " + storeArguments;
+        }
+        // A spawned process resolves its image before its inherited mounts apply, so it mounts the program folder too.
         startStatus = BrovanNative.start(
                 settings.getStringExtra(PlayerActivity.EXTRA_EXECUTABLE),
-                settings.getStringExtra(PlayerActivity.EXTRA_ARGUMENTS),
+                arguments,
                 directory,
                 null,
-                settings.getStringExtra(PlayerActivity.EXTRA_SETTINGS));
+                settings.getStringExtra(PlayerActivity.EXTRA_SETTINGS),
+                settings.getStringExtra(PlayerActivity.EXTRA_PROGRAM_ROOT));
         return startStatus;
     }
 

@@ -92,6 +92,7 @@ namespace Brovan.Stores
             ReadString(reader);
             ReadString(reader);
             string launchExe = ReadString(reader);
+            string launchCommand = ReadString(reader);
             Skip(reader, start, metaSize);
 
             start = reader.BaseStream.Position;
@@ -176,7 +177,7 @@ namespace Brovan.Stores
                 files.Add(new PlannedFile(InstallPlan.NormalizePath(names[i]), offset, fileShas[i], parts));
             }
 
-            InstallPlan plan = new(build, InstallPlan.NormalizePath(launchExe), chunks, files);
+            InstallPlan plan = new(build, InstallPlan.NormalizePath(launchExe), chunks, files, launchCommand);
             plan.Validate();
             return plan;
         }
@@ -189,6 +190,8 @@ namespace Brovan.Stores
                 JsonElement root = document.RootElement;
                 int featureLevel = (int)Blob(root.GetProperty("ManifestFileVersion").GetString(), 4);
                 string launchExe = root.TryGetProperty("LaunchExeString", out JsonElement launch) ? launch.GetString() ?? "" : "";
+                string launchCommand = root.TryGetProperty("LaunchCommand", out JsonElement command)
+                    && command.ValueKind == JsonValueKind.String ? command.GetString() ?? "" : "";
 
                 if (!root.TryGetProperty("ChunkShaList", out JsonElement shaList) || shaList.ValueKind != JsonValueKind.Object)
                     throw new StoreException(StoreFailure.Failed, "The game's file list has no SHA-1 for its pieces, which Brovan needs.");
@@ -239,7 +242,7 @@ namespace Brovan.Stores
                     files.Add(new PlannedFile(InstallPlan.NormalizePath(name), offset, fileSha, parts.ToArray()));
                 }
 
-                InstallPlan plan = new(build, InstallPlan.NormalizePath(launchExe), chunks, files);
+                InstallPlan plan = new(build, InstallPlan.NormalizePath(launchExe), chunks, files, launchCommand);
                 plan.Validate();
                 return plan;
             }

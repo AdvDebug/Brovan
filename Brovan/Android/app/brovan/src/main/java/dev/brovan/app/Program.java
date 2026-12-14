@@ -33,6 +33,8 @@ public final class Program {
     public String id() { return id; }
     String store() { return values.getProperty(Library.KEY_STORE, ""); }
     String storeApp() { return values.getProperty(Library.KEY_STORE_APP, ""); }
+    String storeArguments() { return values.getProperty(Library.KEY_STORE_ARGUMENTS, ""); }
+    String storeNamespace() { return values.getProperty(Library.KEY_STORE_NAMESPACE, ""); }
     public File directory() { return directory; }
     public File executable() { return new File(directory, executableName()); }
     public String name() { return name; }

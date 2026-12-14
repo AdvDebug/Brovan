@@ -237,7 +237,7 @@ final class StoreDownloadRunner {
                 case "done":
                     retryAt.remove(entry.id);
                     failures.remove(entry.id);
-                    finish(entry, root, status.optString("launchExe"));
+                    finish(entry, root, status.optString("launchExe"), status.optString("launchCommand"));
                     return;
                 case "stopped":
                     StoreDownloads.advance(context, entry, StoreDownloads.QUEUED, network.allows(entry)
@@ -264,12 +264,12 @@ final class StoreDownloadRunner {
     }
 
     // The library record is written only while the request is still wanted; pause and cancel wait for it.
-    private void finish(StoreDownloads.Entry entry, File root, String launchExe) {
+    private void finish(StoreDownloads.Entry entry, File root, String launchExe, String launchCommand) {
         if (!StoreDownloads.advance(context, entry, StoreDownloads.FINISHING, "")) {
             return;
         }
         try {
-            library.commitStoreGame(root, launchExe, entry.title, entry.store, entry.app);
+            library.commitStoreGame(root, launchExe, launchCommand, entry.title, entry.store, entry.app, entry.space);
         } catch (IOException failure) {
             Log.e(TAG, "installed game not added: " + failure.getClass().getSimpleName());
             entry.message = context.getString(R.string.download_no_launch);

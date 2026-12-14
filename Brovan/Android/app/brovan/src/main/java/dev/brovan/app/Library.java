@@ -60,6 +60,8 @@ final class Library {
     static final String SOURCE_LINKED = "Linked";
     static final String KEY_STORE = "store";
     static final String KEY_STORE_APP = "store_app";
+    static final String KEY_STORE_ARGUMENTS = "store_arguments";
+    static final String KEY_STORE_NAMESPACE = "store_namespace";
     private static final int MAX_TREE_DEPTH = 64;
     static final String KEY_SESSIONS = "sessions";
     private static final int MAX_SESSIONS = 10;
@@ -338,6 +340,10 @@ final class Library {
                         || (installed(values) && KEY_EXECUTABLE.equals(change.getKey()))) {
                     throw new IOException("The program directory cannot be changed here.");
                 }
+                if (!values.getProperty(KEY_STORE, "").isEmpty() && (KEY_EXECUTABLE.equals(change.getKey())
+                        || change.getKey().startsWith(KEY_STORE))) {
+                    throw new IOException("A store game's program is set by its store.");
+                }
                 if (change.getValue() == null) {
                     values.remove(change.getKey());
                 } else {
@@ -551,8 +557,8 @@ final class Library {
         return null;
     }
 
-    Program commitStoreGame(File directory, String executableRelativePath, String title, String store, String app)
-            throws IOException {
+    Program commitStoreGame(File directory, String executableRelativePath, String storeArguments, String title,
+                            String store, String app, String space) throws IOException {
         return locked(() -> {
             migrate();
             if (!child(root, directory.getName()).equals(directory.getCanonicalFile())
@@ -572,6 +578,8 @@ final class Library {
             values.setProperty(KEY_EXECUTABLE, executableRelativePath);
             values.setProperty(KEY_STORE, store);
             values.setProperty(KEY_STORE_APP, app);
+            values.setProperty(KEY_STORE_ARGUMENTS, storeArguments);
+            values.setProperty(KEY_STORE_NAMESPACE, space);
             id = id == null ? UUID.randomUUID().toString() : id;
             write(record(id), values);
             return readProgram(id);

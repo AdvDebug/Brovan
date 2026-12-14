@@ -1,25 +1,36 @@
 using System;
 using System.Collections.Generic;
+using System.Collections.Concurrent;
 using System.IO;
 using System.Text;
 using System.Text.Json;
 
 namespace Brovan.Stores
 {
-    /// <summary>
-    /// Store sessions for this process. Access tokens stay in memory. The host keeps the account record, which holds
-    /// the refresh token, in its own protected storage and hands it back on every call.
-    /// </summary>
+    // The host stores the refresh token. Access tokens stay in memory.
     internal static class StoreAccounts
     {
         private static readonly TimeSpan RefreshMargin = TimeSpan.FromMinutes(5);
-        private static readonly Dictionary<string, StoreSession> Sessions = new();
+        // Written only under StoreCommands.Gate; read without it by Live.
+        private static readonly ConcurrentDictionary<string, StoreSession> Sessions = new();
 
-        public static StoreSession SignIn(IStoreClient client, string code)
+        // Set and taken only under StoreCommands.Gate.
+        private static StoreSession _rotated;
+
+        public static StoreSession TakeRotated()
+        {
+            StoreSession rotated = _rotated;
+            _rotated = null;
+            return rotated;
+        }
+
+        public static string AccountOf(string record) => ReadRecord(record)?.AccountId;
+
+        public static void SignIn(IStoreClient client, string code)
         {
             StoreSession session = client.SignIn(code);
             Sessions[client.Id] = session;
-            return session;
+            _rotated = session;
         }
 
         public static StoreSession Resume(IStoreClient client, string record, bool forceRefresh, out bool changed)
@@ -29,39 +40,52 @@ namespace Brovan.Stores
             if (saved == null)
                 throw new StoreException(StoreFailure.SignedOut, "No account is signed in.");
 
-            if (!forceRefresh && Sessions.TryGetValue(client.Id, out StoreSession live) && live.AccountId == saved.AccountId
-                && live.AccessExpires - RefreshMargin > DateTimeOffset.UtcNow)
-            {
+            if (!forceRefresh && LiveFor(client, saved) is { } live)
                 return live;
-            }
 
-            if (saved.RefreshExpires <= DateTimeOffset.UtcNow)
+            // The live session holds the newest refresh token; the record may still hold one the store has retired.
+            StoreSession source = Sessions.TryGetValue(client.Id, out StoreSession current) && current.AccountId == saved.AccountId
+                ? current
+                : saved;
+            if (source.RefreshExpires <= DateTimeOffset.UtcNow)
             {
-                Sessions.Remove(client.Id);
+                Sessions.TryRemove(client.Id, out _);
                 throw new StoreException(StoreFailure.SignedOut, "The sign-in has expired.");
             }
 
             StoreSession refreshed;
             try
             {
-                refreshed = client.Refresh(saved);
+                refreshed = client.Refresh(source);
             }
             catch (StoreException failure) when (failure.Kind == StoreFailure.SignedOut)
             {
-                Sessions.Remove(client.Id);
+                Sessions.TryRemove(client.Id, out _);
                 throw;
             }
 
             Sessions[client.Id] = refreshed;
+            _rotated = refreshed;
             changed = true;
             return refreshed;
         }
 
+        public static StoreSession Live(IStoreClient client, string record)
+        {
+            StoreSession saved = ReadRecord(record);
+            return saved == null ? null : LiveFor(client, saved);
+        }
+
+        private static StoreSession LiveFor(IStoreClient client, StoreSession saved) =>
+            Sessions.TryGetValue(client.Id, out StoreSession live) && live.AccountId == saved.AccountId
+                && live.AccessExpires - RefreshMargin > DateTimeOffset.UtcNow
+                ? live
+                : null;
+
         public static void SignOut(IStoreClient client, string record)
         {
             StoreSession saved = ReadRecord(record);
-            Sessions.TryGetValue(client.Id, out StoreSession live);
-            Sessions.Remove(client.Id);
+            Sessions.TryRemove(client.Id, out StoreSession live);
             if (live != null && saved != null && live.AccountId == saved.AccountId)
                 client.SignOut(live);
         }

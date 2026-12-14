@@ -23,7 +23,11 @@ namespace Brovan.Stores
         }
 
         public StoreFailure Kind { get; }
+
+        public int Status { get; init; }
     }
+
+    internal sealed record LaunchArguments(string Arguments, int ExpiresInSeconds);
 
     internal sealed class StoreSession
     {
@@ -52,6 +56,8 @@ namespace Brovan.Stores
 
     internal sealed record StoreGame(string Namespace, string CatalogItemId, string AppName, string Title, string Cover);
 
+    internal sealed record StoreLibrary(List<StoreGame> Games, int Unresolved, int HeldBack);
+
     /// <summary>One account-backed game store. Sessions and their persistence belong to <see cref="StoreAccounts"/>.</summary>
     internal interface IStoreClient
     {
@@ -63,11 +69,17 @@ namespace Brovan.Stores
 
         StoreSession Refresh(StoreSession session);
 
-        List<StoreGame> Library(StoreSession session, string cacheDirectory, bool force);
+        StoreLibrary CachedLibrary(string accountId, string cacheDirectory);
+
+        StoreLibrary Library(StoreSession session, string cacheDirectory, bool force);
+
+        StoreLibrary ResolveLibrary(StoreSession session, string cacheDirectory);
 
         void SignOut(StoreSession session);
 
         PreparedInstall PrepareInstall(StoreSession session, StoreGame game, CancellationToken cancel);
+
+        LaunchArguments LaunchArguments(StoreSession session, string app, string space, string locale);
 
         void Forget(string cacheDirectory);
     }

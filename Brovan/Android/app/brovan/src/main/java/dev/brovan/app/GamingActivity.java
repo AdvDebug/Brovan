@@ -41,6 +41,7 @@ public class GamingActivity extends AppCompatActivity implements InputManager.In
     private static final int CARD_DP = 160;
     private static final int TAB_ALL = 0;
     private static final int TAB_EPIC = 1;
+    private static final int MAX_EPIC_BATCHES = 250;
     private static final String STATE_TAB = "tab";
 
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
@@ -68,6 +69,10 @@ public class GamingActivity extends AppCompatActivity implements InputManager.In
     private TextView emptyNote;
     private int tab = TAB_ALL;
     private boolean epicLoading;
+    private boolean epicRefreshPending;
+    private boolean epicIncomplete;
+    private int epicBatches;
+    private boolean resumed;
     private boolean epicLoaded;
     private TextView downloadsChip;
     private final Map<String, Program> epicInstalled = new HashMap<>();
@@ -136,7 +141,7 @@ public class GamingActivity extends AppCompatActivity implements InputManager.In
         tabs = new TextView[]{findViewById(R.id.gaming_tab_all), findViewById(R.id.gaming_tab_epic)};
         for (int i = 0; i < tabs.length; i++) {
             int index = i;
-            tabs[i].setOnClickListener(chip -> selectTab(index));
+            tabs[i].setOnClickListener(chip -> selectTab(index, true));
         }
         accounts = new StoreAccounts(this, worker);
         epicAdapter = new StoreGameAdapter(new File(getCacheDir(), "covers"), palette, this::openEpicGame);
@@ -181,7 +186,7 @@ public class GamingActivity extends AppCompatActivity implements InputManager.In
         bindSearch();
 
         inputs = getSystemService(InputManager.class);
-        selectTab(savedInstanceState == null ? TAB_ALL : savedInstanceState.getInt(STATE_TAB, TAB_ALL));
+        selectTab(savedInstanceState == null ? TAB_ALL : savedInstanceState.getInt(STATE_TAB, TAB_ALL), false);
 
         if (savedInstanceState == null && !WindowsInstall.filesPresent(this) && !settings.setupDismissed()) {
             startActivity(new Intent(this, SetupActivity.class));
@@ -191,6 +196,7 @@ public class GamingActivity extends AppCompatActivity implements InputManager.In
     @Override
     protected void onResume() {
         super.onResume();
+        resumed = true;
         if (!settings.palette().sameAs(palette)) {
             recreate();
             return;
@@ -218,6 +224,7 @@ public class GamingActivity extends AppCompatActivity implements InputManager.In
     @Override
     protected void onPause() {
         super.onPause();
+        resumed = false;
         if (inputs != null) {
             inputs.unregisterInputDeviceListener(this);
         }
@@ -280,7 +287,7 @@ public class GamingActivity extends AppCompatActivity implements InputManager.In
             case KeyEvent.KEYCODE_BUTTON_L1:
             case KeyEvent.KEYCODE_BUTTON_R1:
                 if (event.getRepeatCount() == 0) {
-                    selectTab(keyCode == KeyEvent.KEYCODE_BUTTON_L1 ? Math.max(TAB_ALL, tab - 1) : Math.min(TAB_EPIC, tab + 1));
+                    selectTab(keyCode == KeyEvent.KEYCODE_BUTTON_L1 ? Math.max(TAB_ALL, tab - 1) : Math.min(TAB_EPIC, tab + 1), true);
                 }
                 return true;
             case KeyEvent.KEYCODE_BUTTON_Y:
@@ -414,6 +421,9 @@ public class GamingActivity extends AppCompatActivity implements InputManager.In
         } else if (epicLoading && epicAdapter.isEmpty()) {
             emptyTitle.setText(R.string.epic_loading);
             emptyBody.setVisibility(View.GONE);
+        } else if (epicAdapter.isEmpty() && epicIncomplete) {
+            emptyTitle.setText(R.string.epic_incomplete);
+            emptyBody.setVisibility(View.GONE);
         } else if (epicAdapter.isEmpty()) {
             emptyTitle.setText(R.string.epic_empty);
             emptyBody.setVisibility(View.GONE);
@@ -423,7 +433,7 @@ public class GamingActivity extends AppCompatActivity implements InputManager.In
         }
     }
 
-    private void selectTab(int index) {
+    private void selectTab(int index, boolean byUser) {
         tab = index;
         for (int i = 0; i < tabs.length; i++) {
             boolean selected = i == tab;
@@ -436,40 +446,67 @@ public class GamingActivity extends AppCompatActivity implements InputManager.In
         emptyBody.setVisibility(View.VISIBLE);
         games.setAdapter(tab == TAB_EPIC ? epicAdapter : adapter);
         showEmptyState();
-        if (tab == TAB_EPIC && !epicLoaded) {
-            loadEpic(false);
+        if (tab == TAB_EPIC && (byUser || !epicLoaded)) {
+            loadEpic(byUser);
         }
     }
 
     private void loadEpic(boolean force) {
-        if (!accounts.signedIn(StoreAccounts.EPIC) || epicLoading) {
-            if (!accounts.signedIn(StoreAccounts.EPIC)) {
-                epicAdapter.submit(new ArrayList<>());
-                showEmptyState();
-            }
+        if (!accounts.signedIn(StoreAccounts.EPIC)) {
+            epicAdapter.submit(new ArrayList<>());
+            showEmptyState();
+            return;
+        }
+        if (epicLoading) {
+            epicRefreshPending |= force;
             return;
         }
         epicLoading = true;
-        showEmptyState();
+        epicBatches = 0;
         JSONObject request = new JSONObject();
         try {
             request.put("force", force);
         } catch (JSONException impossible) {
+            epicLoading = false;
             return;
         }
-        accounts.call(StoreAccounts.EPIC, "library", request, reply -> {
-            epicLoading = false;
-            if (reply.optBoolean("ok")) {
-                epicLoaded = true;
-                epicAdapter.submit(StoreGameAdapter.parse(reply));
-            } else if ("signedOut".equals(reply.optString("error"))) {
-                epicAdapter.submit(new ArrayList<>());
-                snack(getString(R.string.epic_signed_out_again));
-            } else {
-                snack(EpicSignIn.message(this, reply));
+        if (epicAdapter.isEmpty()) {
+            accounts.callCached(StoreAccounts.EPIC, "libraryCached", null, reply -> {
+                List<StoreGameAdapter.Game> saved = StoreGameAdapter.parse(reply);
+                if (reply.optBoolean("ok") && !saved.isEmpty() && epicAdapter.isEmpty()) {
+                    epicAdapter.submit(saved);
+                }
+                showEmptyState();
+            });
+        }
+        showEmptyState();
+        accounts.call(StoreAccounts.EPIC, "library", request, this::showEpicLibrary);
+    }
+
+    private void showEpicLibrary(JSONObject reply) {
+        epicIncomplete = !reply.optBoolean("ok") ? !"signedOut".equals(reply.optString("error"))
+                : reply.optInt("heldBack") > 0;
+        if (reply.optBoolean("ok")) {
+            epicLoaded = true;
+            epicAdapter.submit(StoreGameAdapter.parse(reply));
+            if (reply.optInt("unresolved") > 0 && resumed && tab == TAB_EPIC && !epicRefreshPending
+                    && ++epicBatches <= MAX_EPIC_BATCHES) {
+                showEmptyState();
+                accounts.call(StoreAccounts.EPIC, "libraryResolve", null, this::showEpicLibrary);
+                return;
             }
-            showEmptyState();
-        });
+        } else if ("signedOut".equals(reply.optString("error"))) {
+            epicAdapter.submit(new ArrayList<>());
+            snack(getString(R.string.epic_signed_out_again));
+        } else if (epicAdapter.isEmpty()) {
+            snack(EpicSignIn.message(this, reply));
+        }
+        epicLoading = false;
+        showEmptyState();
+        if (epicRefreshPending) {
+            epicRefreshPending = false;
+            loadEpic(true);
+        }
     }
 
     private void focusLastPlayed(List<Program> shown) {
@@ -554,11 +591,7 @@ public class GamingActivity extends AppCompatActivity implements InputManager.In
     }
 
     private void launch(Program program) {
-        try {
-            startActivity(PlayerActivity.intentFor(this, program, settings));
-        } catch (IOException failure) {
-            snack(failure.getMessage());
-        }
+        StoreLaunch.start(this, program, settings, this::startActivity, this::snack);
     }
 
     private void showHints() {

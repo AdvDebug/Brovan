@@ -42,7 +42,7 @@ extern void brovan_set_surface(void *nativeWindow, int width, int height, int de
 extern void brovan_clear_surface(void);
 extern int brovan_top_levels_enabled(void);
 extern int brovan_start(const char *binaryPath, const char *guestCommandLine, const char *workingDirectory,
-                        const char *commands, const char *settingsJson);
+                        const char *commands, const char *settingsJson, const char *programRoot);
 extern int brovan_is_running(void);
 extern void brovan_send_command(const char *command);
 extern void brovan_request_close(void);
@@ -702,6 +702,20 @@ JNIEXPORT jint JNICALL METHOD(Init)(JNIEnv *env, jclass clazz, jstring baseDirec
     return status;
 }
 
+static jstring take_json(JNIEnv *env, jchar *json) {
+    if (json == NULL) {
+        return NULL;
+    }
+
+    jsize count = 0;
+    while (json[count] != 0) {
+        count++;
+    }
+    jstring result = (*env)->NewString(env, json, count);
+    brovan_free_installed_json(json);
+    return result;
+}
+
 static jstring installed_json(JNIEnv *env, jstring directory, jchar *(*read_json)(const jchar *, int)) {
     if (directory == NULL) {
         return NULL;
@@ -718,17 +732,7 @@ static jstring installed_json(JNIEnv *env, jstring directory, jchar *(*read_json
 
     jchar *json = read_json(path, length);
     (*env)->ReleaseStringChars(env, directory, path);
-    if (json == NULL) {
-        return NULL;
-    }
-
-    jsize count = 0;
-    while (json[count] != 0) {
-        count++;
-    }
-    jstring result = (*env)->NewString(env, json, count);
-    brovan_free_installed_json(json);
-    return result;
+    return take_json(env, json);
 }
 
 JNIEXPORT jstring JNICALL METHOD(ListInstalled)(JNIEnv *env, jclass clazz, jstring directory) {
@@ -779,17 +783,7 @@ JNIEXPORT jstring JNICALL METHOD(ListRuns)(JNIEnv *env, jclass clazz, jstring ba
     }
     jchar *json = brovan_list_runs(base);
     (*env)->ReleaseStringUTFChars(env, baseDirectory, base);
-    if (json == NULL) {
-        return NULL;
-    }
-
-    jsize count = 0;
-    while (json[count] != 0) {
-        count++;
-    }
-    jstring result = (*env)->NewString(env, json, count);
-    brovan_free_installed_json(json);
-    return result;
+    return take_json(env, json);
 }
 
 JNIEXPORT jstring JNICALL METHOD(StoreCall)(JNIEnv *env, jclass clazz, jstring request) {
@@ -804,17 +798,7 @@ JNIEXPORT jstring JNICALL METHOD(StoreCall)(JNIEnv *env, jclass clazz, jstring r
     use_system_certificates();
     jchar *json = brovan_store_call(text);
     (*env)->ReleaseStringUTFChars(env, request, text);
-    if (json == NULL) {
-        return NULL;
-    }
-
-    jsize count = 0;
-    while (json[count] != 0) {
-        count++;
-    }
-    jstring result = (*env)->NewString(env, json, count);
-    brovan_free_installed_json(json);
-    return result;
+    return take_json(env, json);
 }
 
 JNIEXPORT jint JNICALL METHOD(ExportReport)(JNIEnv *env, jclass clazz, jstring baseDirectory, jstring session,
@@ -912,7 +896,8 @@ JNIEXPORT jboolean JNICALL METHOD(TopLevelsEnabled)(JNIEnv *env, jclass clazz) {
 }
 
 JNIEXPORT jint JNICALL METHOD(Start)(JNIEnv *env, jclass clazz, jstring binaryPath, jstring guestCommandLine,
-                                     jstring workingDirectory, jstring commands, jstring settingsJson) {
+                                     jstring workingDirectory, jstring commands, jstring settingsJson,
+                                     jstring programRoot) {
     (void)clazz;
 
     const char *path = borrow(env, binaryPath);
@@ -920,14 +905,16 @@ JNIEXPORT jint JNICALL METHOD(Start)(JNIEnv *env, jclass clazz, jstring binaryPa
     const char *cwd = borrow(env, workingDirectory);
     const char *debuggerCommands = borrow(env, commands);
     const char *settings = borrow(env, settingsJson);
+    const char *root = borrow(env, programRoot);
 
-    int status = path != NULL ? brovan_start(path, cmdline, cwd, debuggerCommands, settings) : -3;
+    int status = path != NULL ? brovan_start(path, cmdline, cwd, debuggerCommands, settings, root) : -3;
 
     release(env, binaryPath, path);
     release(env, guestCommandLine, cmdline);
     release(env, workingDirectory, cwd);
     release(env, commands, debuggerCommands);
     release(env, settingsJson, settings);
+    release(env, programRoot, root);
 
     return status;
 }

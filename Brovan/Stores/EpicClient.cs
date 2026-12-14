@@ -2,6 +2,7 @@ using System;
 using System.Buffers;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Globalization;
 using System.IO;
 using System.Net;
 using System.Net.Http;
@@ -29,14 +30,23 @@ namespace Brovan.Stores
         private const string LauncherHost = "https://launcher-public-service-prod06.ol.epicgames.com";
 
         private const int MaxLibraryPages = 50;
-        private const int MaxCatalogLookups = 100;
+        private const int CatalogBatch = 8;
+        private const int CatalogLookupsInFlight = 3;
         private const int MaxResponseBytes = 8 << 20;
-        private static readonly TimeSpan RequestGap = TimeSpan.FromMilliseconds(300);
+        private static readonly TimeSpan RequestGap = TimeSpan.FromMilliseconds(100);
         private static readonly TimeSpan LibraryFreshness = TimeSpan.FromMinutes(10);
+        private static readonly TimeSpan ForcedRefreshGap = TimeSpan.FromSeconds(30);
         private const string CacheFile = "epic-library.json";
+        private const int CacheVersion = 2;
+        private static readonly CatalogEntry NotAGame = new("", "", false);
+        private static readonly TimeSpan LookupRetry = TimeSpan.FromSeconds(30);
+        private static readonly TimeSpan MaxLookupRetry = TimeSpan.FromHours(1);
 
         private static readonly HttpClient Http = CreateHttp();
-        private DateTime _lastRequest;
+        private readonly object _pace = new();
+        private DateTime _nextRequest;
+        // Used only under StoreCommands.Gate.
+        private readonly Dictionary<string, (int Failures, DateTimeOffset RetryAt)> _heldBack = new(StringComparer.Ordinal);
 
         public string Id => "epic";
 
@@ -77,6 +87,51 @@ namespace Brovan.Stores
             }, StoreFailure.SignedOut);
         }
 
+        public LaunchArguments LaunchArguments(StoreSession session, string app, string space, string locale)
+        {
+            using HttpRequestMessage request = Authed(HttpMethod.Get, AccountHost + "/account/api/oauth/exchange", session);
+            return BuildLaunchArguments(Read(request, StoreFailure.Unauthorized), session, app, space, locale);
+        }
+
+        // Epic documents these in its Auth Web APIs reference and -EpicPortal in the Unreal Engine command-line
+        // reference. The sandbox id is the game's namespace (Epic, Protocol Activation).
+        internal static LaunchArguments BuildLaunchArguments(string exchangeReply, StoreSession session, string app, string space,
+            string locale)
+        {
+            string code;
+            int expires = 0;
+            using (JsonDocument reply = JsonDocument.Parse(exchangeReply))
+            {
+                JsonElement root = reply.RootElement;
+                if (root.ValueKind != JsonValueKind.Object)
+                    throw new StoreException(StoreFailure.Failed, "Epic sent no sign-in for the game.");
+                code = root.TryGetProperty("code", out JsonElement value) && value.ValueKind == JsonValueKind.String
+                    ? value.GetString()
+                    : null;
+                if (root.TryGetProperty("expiresInSeconds", out JsonElement lifetime) && lifetime.ValueKind == JsonValueKind.Number)
+                    lifetime.TryGetInt32(out expires);
+            }
+            if (string.IsNullOrEmpty(code) || code.Length > 256 || !code.All(char.IsAsciiLetterOrDigit))
+                throw new StoreException(StoreFailure.Failed, "Epic sent no sign-in for the game.");
+
+            if (expires <= 0)
+                throw new StoreException(StoreFailure.Failed, "Epic's sign-in for the game has already expired.");
+
+            string arguments = string.Join(' ',
+                "-AUTH_LOGIN=unused",
+                "-AUTH_PASSWORD=" + code,
+                "-AUTH_TYPE=exchangecode",
+                "-epicapp=" + GeneralHelper.QuoteCommandLineArg(app),
+                "-epicenv=Prod",
+                "-EpicPortal",
+                "-epicusername=" + GeneralHelper.QuoteCommandLineArg(session.DisplayName ?? ""),
+                "-epicuserid=" + GeneralHelper.QuoteCommandLineArg(session.AccountId ?? ""),
+                "-epiclocale=" + locale);
+            if (!string.IsNullOrEmpty(space) && space.Length <= 64 && space.All(char.IsAsciiLetterOrDigit))
+                arguments += " -epicsandboxid=" + space;
+            return new LaunchArguments(arguments, expires);
+        }
+
         public void SignOut(StoreSession session)
         {
             try
@@ -90,12 +145,15 @@ namespace Brovan.Stores
             }
         }
 
-        public List<StoreGame> Library(StoreSession session, string cacheDirectory, bool force)
+        public StoreLibrary CachedLibrary(string accountId, string cacheDirectory) =>
+            LibraryCache.Load(Path.Combine(cacheDirectory, CacheFile), accountId).State(null);
+
+        public StoreLibrary Library(StoreSession session, string cacheDirectory, bool force)
         {
             string cachePath = Path.Combine(cacheDirectory, CacheFile);
             LibraryCache cache = LibraryCache.Load(cachePath, session.AccountId);
-            if (!force && cache.Fetched + LibraryFreshness > DateTimeOffset.UtcNow)
-                return cache.Games();
+            if (cache.Fetched + (force ? ForcedRefreshGap : LibraryFreshness) > DateTimeOffset.UtcNow)
+                return cache.State(HeldBack());
 
             List<OwnedItem> owned = new();
             string cursor = null;
@@ -110,32 +168,108 @@ namespace Brovan.Stores
                     break;
             }
 
-            int lookups = 0;
-            foreach (OwnedItem item in owned)
-            {
-                if (cache.Catalog.ContainsKey(item.CatalogItemId) || lookups >= MaxCatalogLookups)
-                    continue;
-
-                lookups++;
-                string url = $"{CatalogHost}/catalog/api/shared/namespace/{Uri.EscapeDataString(item.Namespace)}/bulk/items" +
-                    $"?id={Uri.EscapeDataString(item.CatalogItemId)}&includeDLCDetails=true&includeMainGameDetails=true&country=US&locale=en";
-                using HttpRequestMessage request = Authed(HttpMethod.Get, url, session);
-                CatalogEntry entry;
-                try
-                {
-                    entry = ParseCatalog(Read(request, StoreFailure.Failed), item.CatalogItemId);
-                }
-                catch (StoreException failure) when (failure.Kind == StoreFailure.Failed)
-                {
-                    entry = null;
-                }
-                cache.Catalog[item.CatalogItemId] = entry ?? new CatalogEntry("", "", false);
-            }
-
             cache.Owned = owned;
             cache.Fetched = DateTimeOffset.UtcNow;
             cache.Save(cachePath);
-            return cache.Games();
+            return cache.State(HeldBack());
+        }
+
+        public StoreLibrary ResolveLibrary(StoreSession session, string cacheDirectory)
+        {
+            string cachePath = Path.Combine(cacheDirectory, CacheFile);
+            LibraryCache cache = LibraryCache.Load(cachePath, session.AccountId);
+            HashSet<string> heldBack = HeldBack();
+            List<OwnedItem> batch = PickLookups(cache.Owned, cache.Catalog, heldBack, CatalogBatch);
+            if (batch.Count == 0)
+                return cache.State(heldBack);
+
+            Lookup[] results = new Lookup[batch.Count];
+            Parallel.For(0, batch.Count, new ParallelOptions { MaxDegreeOfParallelism = CatalogLookupsInFlight },
+                i => results[i] = LookUp(session, batch[i]));
+
+            bool settled = false;
+            bool unauthorized = false;
+            StoreException network = null;
+            DateTimeOffset now = DateTimeOffset.UtcNow;
+            for (int i = 0; i < batch.Count; i++)
+            {
+                string item = batch[i].CatalogItemId;
+                if (results[i].Entry != null)
+                {
+                    cache.Catalog[item] = results[i].Entry;
+                    _heldBack.Remove(item);
+                    settled = true;
+                    continue;
+                }
+                if (results[i].Failure.Kind == StoreFailure.Unauthorized)
+                {
+                    unauthorized = true;
+                    continue;
+                }
+                if (results[i].Failure.Kind == StoreFailure.Network)
+                    network ??= results[i].Failure;
+                int failures = _heldBack.TryGetValue(item, out var held) ? held.Failures + 1 : 1;
+                TimeSpan delay = TimeSpan.FromTicks(Math.Min(MaxLookupRetry.Ticks, LookupRetry.Ticks << Math.Min(failures - 1, 16)));
+                _heldBack[item] = (failures, now + delay);
+            }
+
+            if (settled)
+                cache.Save(cachePath);
+            if (unauthorized)
+                throw new StoreException(StoreFailure.Unauthorized, "Epic refused the session.");
+            if (!settled && network != null)
+                throw network;
+            return cache.State(HeldBack());
+        }
+
+        private HashSet<string> HeldBack()
+        {
+            HashSet<string> held = new(StringComparer.Ordinal);
+            DateTimeOffset now = DateTimeOffset.UtcNow;
+            foreach (KeyValuePair<string, (int Failures, DateTimeOffset RetryAt)> entry in _heldBack)
+            {
+                if (entry.Value.RetryAt > now)
+                    held.Add(entry.Key);
+            }
+            return held;
+        }
+
+        internal static List<OwnedItem> PickLookups(List<OwnedItem> owned, Dictionary<string, CatalogEntry> catalog,
+            HashSet<string> heldBack, int max)
+        {
+            List<OwnedItem> waiting = new();
+            HashSet<string> seen = new(StringComparer.Ordinal);
+            foreach (OwnedItem item in owned)
+            {
+                if (!catalog.ContainsKey(item.CatalogItemId) && !heldBack.Contains(item.CatalogItemId) && seen.Add(item.CatalogItemId))
+                    waiting.Add(item);
+            }
+            waiting.Sort((a, b) => b.Acquired.CompareTo(a.Acquired));
+            if (waiting.Count > max)
+                waiting.RemoveRange(max, waiting.Count - max);
+            return waiting;
+        }
+
+        private readonly record struct Lookup(CatalogEntry Entry, StoreException Failure);
+
+        private Lookup LookUp(StoreSession session, OwnedItem item)
+        {
+            string url = $"{CatalogHost}/catalog/api/shared/namespace/{Uri.EscapeDataString(item.Namespace)}/bulk/items" +
+                $"?id={Uri.EscapeDataString(item.CatalogItemId)}&includeMainGameDetails=true&country=US&locale=en";
+            using HttpRequestMessage request = Authed(HttpMethod.Get, url, session);
+            try
+            {
+                CatalogEntry entry = ParseCatalog(Read(request, StoreFailure.Unauthorized, gameRequest: true), item.CatalogItemId);
+                return new Lookup(entry ?? NotAGame, null);
+            }
+            catch (StoreException failure) when (failure.Status is 400 or 403 or 404)
+            {
+                return new Lookup(NotAGame, null);
+            }
+            catch (StoreException failure)
+            {
+                return new Lookup(null, failure);
+            }
         }
 
         public PreparedInstall PrepareInstall(StoreSession session, StoreGame game, CancellationToken cancel)
@@ -220,6 +354,7 @@ namespace Brovan.Stores
 
         public void Forget(string cacheDirectory)
         {
+            _heldBack.Clear();
             string path = Path.Combine(cacheDirectory, CacheFile);
             if (File.Exists(path))
                 File.Delete(path);
@@ -245,7 +380,14 @@ namespace Brovan.Stores
 
         private HttpResponseMessage Send(HttpRequestMessage request)
         {
-            TimeSpan wait = _lastRequest + RequestGap - DateTime.UtcNow;
+            TimeSpan wait;
+            lock (_pace)
+            {
+                DateTime now = DateTime.UtcNow;
+                DateTime start = _nextRequest > now ? _nextRequest : now;
+                _nextRequest = start + RequestGap;
+                wait = start - now;
+            }
             if (wait > TimeSpan.Zero)
                 Thread.Sleep(wait);
 
@@ -256,10 +398,6 @@ namespace Brovan.Stores
             catch (Exception failure) when (failure is HttpRequestException or TaskCanceledException or OperationCanceledException)
             {
                 throw new StoreException(StoreFailure.Network, "Epic could not be reached.");
-            }
-            finally
-            {
-                _lastRequest = DateTime.UtcNow;
             }
         }
 
@@ -285,9 +423,9 @@ namespace Brovan.Stores
 
             int status = (int)response.StatusCode;
             if (status == 401 || !gameRequest && (status == 400 || status == 403))
-                throw new StoreException(rejected, $"Epic refused the request ({status} {ErrorCode(body)}).");
-            throw new StoreException(status >= 500 ? StoreFailure.Network : StoreFailure.Failed,
-                $"Epic answered {status} {ErrorCode(body)}.");
+                throw new StoreException(rejected, $"Epic refused the request ({status} {ErrorCode(body)}).") { Status = status };
+            throw new StoreException(status >= 500 || status == 408 || status == 429 ? StoreFailure.Network : StoreFailure.Failed,
+                $"Epic answered {status} {ErrorCode(body)}.") { Status = status };
         }
 
         private static string ErrorCode(string body)
@@ -295,7 +433,7 @@ namespace Brovan.Stores
             try
             {
                 using JsonDocument document = JsonDocument.Parse(body);
-                return document.RootElement.TryGetProperty("errorCode", out JsonElement code) ? code.GetString() : "";
+                return document.RootElement.ValueKind == JsonValueKind.Object ? Text(document.RootElement, "errorCode") ?? "" : "";
             }
             catch (JsonException)
             {
@@ -309,7 +447,7 @@ namespace Brovan.Stores
             {
                 using JsonDocument document = JsonDocument.Parse(body);
                 JsonElement root = document.RootElement;
-                return new StoreSession
+                StoreSession session = new()
                 {
                     AccountId = root.GetProperty("account_id").GetString(),
                     DisplayName = root.TryGetProperty("displayName", out JsonElement name) ? name.GetString() : "",
@@ -318,6 +456,10 @@ namespace Brovan.Stores
                     RefreshToken = root.GetProperty("refresh_token").GetString(),
                     RefreshExpires = now.AddSeconds(root.GetProperty("refresh_expires").GetInt32()),
                 };
+                if (string.IsNullOrEmpty(session.AccountId) || string.IsNullOrEmpty(session.AccessToken)
+                    || string.IsNullOrEmpty(session.RefreshToken))
+                    throw new StoreException(StoreFailure.Failed, "Epic sent a sign-in reply Brovan cannot read.");
+                return session;
             }
             catch (Exception failure) when (failure is JsonException or KeyNotFoundException or InvalidOperationException)
             {
@@ -338,7 +480,11 @@ namespace Brovan.Stores
                     string item = Text(record, "catalogItemId");
                     if (string.IsNullOrEmpty(app) || string.IsNullOrEmpty(space) || string.IsNullOrEmpty(item) || space == "ue")
                         continue;
-                    owned.Add(new OwnedItem(space, item, app));
+                    long acquired = DateTimeOffset.TryParse(Text(record, "acquisitionDate"), CultureInfo.InvariantCulture,
+                        DateTimeStyles.AssumeUniversal, out DateTimeOffset stamp)
+                        ? stamp.ToUnixTimeMilliseconds()
+                        : 0;
+                    owned.Add(new OwnedItem(space, item, app, acquired));
                 }
 
                 return root.TryGetProperty("responseMetadata", out JsonElement meta)
@@ -361,25 +507,32 @@ namespace Brovan.Stores
                     return null;
 
                 bool addOn = entry.TryGetProperty("mainGameItem", out JsonElement main) && main.ValueKind == JsonValueKind.Object;
-                bool windows = true;
-                if (entry.TryGetProperty("releaseInfo", out JsonElement releases) && releases.ValueKind == JsonValueKind.Array
-                    && releases.GetArrayLength() > 0)
+                bool declared = false;
+                bool windows = false;
+                if (entry.TryGetProperty("releaseInfo", out JsonElement releases) && releases.ValueKind == JsonValueKind.Array)
                 {
-                    windows = false;
                     foreach (JsonElement release in releases.EnumerateArray())
                     {
-                        if (!release.TryGetProperty("platform", out JsonElement platforms) || platforms.ValueKind != JsonValueKind.Array)
+                        if (!release.TryGetProperty("platform", out JsonElement platforms))
                             continue;
+                        if (platforms.ValueKind != JsonValueKind.Array)
+                            throw new StoreException(StoreFailure.Failed, "Epic sent a catalog entry Brovan cannot read.");
                         foreach (JsonElement platform in platforms.EnumerateArray())
+                        {
+                            if (platform.ValueKind != JsonValueKind.String)
+                                continue;
+                            declared = true;
                             windows |= platform.GetString() == "Windows";
+                        }
                     }
                 }
+                windows |= !declared;
 
                 return new CatalogEntry(Text(entry, "title") ?? "", PickCover(entry), !addOn && windows);
             }
             catch (Exception failure) when (failure is JsonException or InvalidOperationException)
             {
-                return null;
+                throw new StoreException(StoreFailure.Failed, "Epic sent a catalog entry Brovan cannot read.");
             }
         }
 
@@ -407,7 +560,13 @@ namespace Brovan.Stores
         private static string Text(JsonElement element, string name) =>
             element.TryGetProperty(name, out JsonElement value) && value.ValueKind == JsonValueKind.String ? value.GetString() : null;
 
-        internal sealed record OwnedItem(string Namespace, string CatalogItemId, string AppName);
+        internal sealed record OwnedItem(string Namespace, string CatalogItemId, string AppName, long Acquired);
+
+        // Epic's image service scales on request. Full key art runs to megabytes; a card needs a few tens of KB.
+        internal static string CardCover(string url) =>
+            url.StartsWith("https://cdn1.epicgames.com/", StringComparison.Ordinal) && url.IndexOf('?') < 0
+                ? url + "?w=640&resize=1&quality=medium"
+                : url;
 
         internal sealed record CatalogEntry(string Title, string Cover, bool Game);
 
@@ -418,17 +577,26 @@ namespace Brovan.Stores
             public List<OwnedItem> Owned = new();
             public Dictionary<string, CatalogEntry> Catalog = new();
 
-            public List<StoreGame> Games()
+            public StoreLibrary State(HashSet<string> heldBack)
             {
                 List<StoreGame> games = new();
+                HashSet<string> waiting = new(StringComparer.Ordinal);
+                HashSet<string> held = new(StringComparer.Ordinal);
                 foreach (OwnedItem item in Owned)
                 {
-                    if (Catalog.TryGetValue(item.CatalogItemId, out CatalogEntry entry) && entry.Game)
+                    if (!Catalog.TryGetValue(item.CatalogItemId, out CatalogEntry entry))
+                    {
+                        if (heldBack != null && heldBack.Contains(item.CatalogItemId))
+                            held.Add(item.CatalogItemId);
+                        else
+                            waiting.Add(item.CatalogItemId);
+                    }
+                    else if (entry.Game)
                         games.Add(new StoreGame(item.Namespace, item.CatalogItemId, item.AppName,
-                            entry.Title.Length > 0 ? entry.Title : item.AppName, entry.Cover));
+                            entry.Title.Length > 0 ? entry.Title : item.AppName, CardCover(entry.Cover)));
                 }
                 games.Sort((a, b) => string.Compare(a.Title, b.Title, StringComparison.CurrentCultureIgnoreCase));
-                return games;
+                return new StoreLibrary(games, waiting.Count, held.Count);
             }
 
             public static LibraryCache Load(string path, string account)
@@ -443,10 +611,17 @@ namespace Brovan.Stores
 
                     cache.Fetched = DateTimeOffset.FromUnixTimeMilliseconds(root.GetProperty("fetched").GetInt64());
                     foreach (JsonElement item in root.GetProperty("owned").EnumerateArray())
-                        cache.Owned.Add(new OwnedItem(Text(item, "ns"), Text(item, "item"), Text(item, "app")));
+                        cache.Owned.Add(new OwnedItem(Text(item, "ns"), Text(item, "item"), Text(item, "app"),
+                            item.TryGetProperty("acquired", out JsonElement acquired) && acquired.TryGetInt64(out long stamp) ? stamp : 0));
+                    // Below CacheVersion an empty non-game entry can stand for a failed lookup.
+                    bool legacy = !root.TryGetProperty("version", out JsonElement version) || version.GetInt32() < CacheVersion;
                     foreach (JsonProperty entry in root.GetProperty("catalog").EnumerateObject())
-                        cache.Catalog[entry.Name] = new CatalogEntry(Text(entry.Value, "title") ?? "", Text(entry.Value, "cover") ?? "",
+                    {
+                        CatalogEntry known = new(Text(entry.Value, "title") ?? "", Text(entry.Value, "cover") ?? "",
                             entry.Value.GetProperty("game").GetBoolean());
+                        if (!legacy || known.Game || known.Title.Length > 0)
+                            cache.Catalog[entry.Name] = known;
+                    }
                 }
                 catch (Exception failure) when (failure is IOException or JsonException or KeyNotFoundException
                                                    or InvalidOperationException or ArgumentOutOfRangeException)
@@ -465,6 +640,7 @@ namespace Brovan.Stores
                     using (Utf8JsonWriter writer = new(file))
                     {
                         writer.WriteStartObject();
+                        writer.WriteNumber("version", CacheVersion);
                         writer.WriteString("account", Account);
                         writer.WriteNumber("fetched", Fetched.ToUnixTimeMilliseconds());
                         writer.WriteStartArray("owned");
@@ -474,6 +650,7 @@ namespace Brovan.Stores
                             writer.WriteString("ns", item.Namespace);
                             writer.WriteString("item", item.CatalogItemId);
                             writer.WriteString("app", item.AppName);
+                            writer.WriteNumber("acquired", item.Acquired);
                             writer.WriteEndObject();
                         }
                         writer.WriteEndArray();

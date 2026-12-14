@@ -2573,19 +2573,50 @@ namespace Brovan
                     return HostImagePath;
                 }
 
+                string GuestDirectory = MountHostDirectory(HostDirectory, GuestParentDirectory);
+                return GuestDirectory == null ? HostImagePath : GuestDirectory + "\\" + Path.GetFileName(HostImagePath);
+            }
+
+            public static bool MountWindowsProgramRoot(string HostImagePath, string HostRoot, string GuestParentDirectory)
+            {
+                if (string.IsNullOrWhiteSpace(HostImagePath) || string.IsNullOrWhiteSpace(HostRoot)
+                    || ToGuestDrivePath(HostImagePath) != null || IsWindowsRootedPath(HostImagePath))
+                    return false;
+
+                string Root;
+                string Image;
+                try
+                {
+                    Root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(HostRoot));
+                    Image = Path.GetFullPath(HostImagePath);
+                }
+                catch (Exception Failure) when (Failure is ArgumentException or IOException or NotSupportedException
+                    or System.Security.SecurityException)
+                {
+                    return false;
+                }
+
+                if (!Directory.Exists(Root) || !Image.StartsWith(Root + Path.DirectorySeparatorChar, StringComparison.Ordinal))
+                    return false;
+
+                return MountHostDirectory(Root, GuestParentDirectory) != null;
+            }
+
+            private static string MountHostDirectory(string HostDirectory, string GuestParentDirectory)
+            {
                 if (string.IsNullOrEmpty(HostDirectory))
-                    return HostImagePath;
+                    return null;
 
                 string Leaf = SanitizeWindowsPathComponent(Path.GetFileName(HostDirectory));
                 string GuestDirectory = CanonicalizeWindowsAbsolutePath(GuestParentDirectory);
                 if (string.IsNullOrEmpty(GuestDirectory))
-                    return HostImagePath;
+                    return null;
 
                 GuestDirectory = CanonicalizeWindowsAbsolutePath(GuestDirectory.TrimEnd('\\') + "\\" + Leaf);
                 if (string.IsNullOrEmpty(GuestDirectory) || !SetWindowsMountMapping(GuestDirectory, HostDirectory))
-                    return HostImagePath;
+                    return null;
 
-                return GuestDirectory + "\\" + Path.GetFileName(HostImagePath);
+                return GuestDirectory;
             }
 
             /// <returns>returns the emulated windows path, or null when the host path is not mounted.</returns>

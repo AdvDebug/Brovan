@@ -91,6 +91,7 @@ public class PlayerActivity extends AppCompatActivity
     static final String EXTRA_DISPLAY_SCALE = "display_scale";
     static final String EXTRA_GUEST_DIRECTORY = "guest_directory";
     static final String EXTRA_SESSION = "session";
+    static final String EXTRA_PROGRAM_ROOT = "program_root";
     static final String EXTRA_TOKEN = "token";
     static final String EXTRA_DEPTH = "depth";
 
@@ -181,8 +182,10 @@ public class PlayerActivity extends AppCompatActivity
                 .putExtra(EXTRA_DIRECTORY, current.directory().getAbsolutePath())
                 .putExtra(EXTRA_EXECUTABLE, current.executable().getAbsolutePath())
                 .putExtra(EXTRA_NAME, current.name())
-                .putExtra(EXTRA_ARGUMENTS, current.arguments())
+                .putExtra(EXTRA_ARGUMENTS, current.storeArguments().isEmpty() ? current.arguments()
+                        : (current.storeArguments() + " " + current.arguments()).trim())
                 .putExtra(EXTRA_GUEST_DIRECTORY, current.startDirectory())
+                .putExtra(EXTRA_PROGRAM_ROOT, current.store().isEmpty() ? null : current.directory().getAbsolutePath())
                 .putExtra(EXTRA_SETTINGS, own.emulatorSettings())
                 .putExtra(EXTRA_DEVELOPER, own.developerMode())
                 .putExtra(EXTRA_CONTROLS, own.controlScheme())

@@ -486,6 +486,7 @@
     <string name="epic_unofficial">Brovan is not an official Epic Games app.</string>
     <string name="epic_loading">Loading your Epic games…</string>
     <string name="epic_empty">No Windows games in this Epic account yet.</string>
+    <string name="epic_incomplete">Epic did not answer for your games. Brovan tries again when you open this tab.</string>
     <string name="epic_not_installed">Not installed</string>
     <string name="epic_sign_in_title">Sign in with Epic</string>
     <string name="epic_sign_in_steps">1. Open Epic\'s website and sign in there.\n2. Epic then shows a short text with \"authorizationCode\". Copy all of it, or only the code.\n3. Paste it below.</string>
@@ -525,6 +526,8 @@
     <string name="install_wifi_only">Wi-Fi only</string>
     <string name="install_note">Stored inside Brovan. Uninstalling Brovan removes the game. Not tested with Brovan yet.</string>
     <string name="downloads_finishing">Adding to your library…</string>
+    <string name="store_launch_no_network">This game\'s network is off in its settings, so it starts without signing in to Epic.</string>
+    <string name="store_launch_offline">Epic could not be reached, so the game starts without signing in.</string>
     <string name="downloads_not_saved">Brovan could not save the download list. Check that the phone has free space.</string>
     <string name="download_starting">Preparing downloads…</string>
     <string name="download_title">Downloading %1$s</string>
