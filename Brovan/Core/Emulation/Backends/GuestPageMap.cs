@@ -22,7 +22,14 @@ namespace Brovan.Core.Emulation
         public IntPtr HostPage { get; init; }
         public IntPtr OwnedBacking { get; init; }
         public bool IsAlias { get; init; }
-        public GuestPagePermission Permissions { get; init; }
+        private readonly byte _permissions;
+
+        public GuestPagePermission Permissions
+        {
+            get => (GuestPagePermission)_permissions;
+            init => _permissions = (byte)value;
+        }
+
         public bool WriteRetained { get; init; }
 
         // Only the watch state changes in place, so a reader without a lock sees one whole mapping.

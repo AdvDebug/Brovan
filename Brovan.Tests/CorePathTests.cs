@@ -316,5 +316,24 @@ namespace Brovan.Tests
             Map.Set(Page + 0x1000, new GuestPage { HostPage = (IntPtr)0x13000, OwnedBacking = (IntPtr)0x10000 });
             Assert.False(Map.ContinuesHostRun(Page, First, Page + 0x1001));
         }
+
+        [Fact]
+        public void GuestPageKeepsEveryPermissionThroughAChange()
+        {
+            for (GuestPagePermission Permission = GuestPagePermission.None; Permission <= GuestPagePermission.All; Permission++)
+            {
+                GuestPage Page = new GuestPage { HostPage = (IntPtr)0x10000, Permissions = Permission, IsAlias = true };
+                Page.Watch.Written = true;
+                Assert.Equal(Permission, Page.Permissions);
+
+                GuestPage Changed = Page.WithPermissions(GuestPagePermission.All & ~Permission, true);
+                Assert.Equal(GuestPagePermission.All & ~Permission, Changed.Permissions);
+                Assert.Equal(Page.HostPage, Changed.HostPage);
+                Assert.True(Changed.IsAlias);
+                Assert.True(Changed.WriteRetained);
+                Assert.True(Changed.Watch.Written);
+                Assert.Equal(Permission, Page.Permissions);
+            }
+        }
     }
 }
