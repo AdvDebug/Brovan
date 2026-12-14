@@ -4349,15 +4349,18 @@ namespace Brovan.Core.Emulation
 
         private unsafe bool LoadXmmRegisters(VirtualProcessor vp)
         {
+            byte* Raw = stackalloc byte[VectorRegisterCount * sizeof(WhvRegisterValue) + 15];
+            WhvRegisterValue* Vals = AlignRegisterValue(Raw);
             lock (vp.RegisterLock)
             {
                 fixed (uint* Names = VectorRegNames)
-                fixed (WhvRegisterValue* Vals = vp.Xmm)
                 {
                     int Hr = WhpNative.WHvGetVirtualProcessorRegisters(_partition, vp.Index, Names, VectorRegisterCount, Vals);
                     if (WhpNative.Failed(Hr))
                         return false;
                 }
+
+                new ReadOnlySpan<WhvRegisterValue>(Vals, VectorRegisterCount).CopyTo(vp.Xmm);
             }
 
             vp.XmmValid = true;
@@ -4366,10 +4369,12 @@ namespace Brovan.Core.Emulation
 
         private unsafe void StoreXmmRegisters(VirtualProcessor vp)
         {
+            byte* Raw = stackalloc byte[VectorRegisterCount * sizeof(WhvRegisterValue) + 15];
+            WhvRegisterValue* Vals = AlignRegisterValue(Raw);
             lock (vp.RegisterLock)
             {
+                vp.Xmm.AsSpan(0, VectorRegisterCount).CopyTo(new Span<WhvRegisterValue>(Vals, VectorRegisterCount));
                 fixed (uint* Names = VectorRegNames)
-                fixed (WhvRegisterValue* Vals = vp.Xmm)
                 {
                     int Hr = WhpNative.WHvSetVirtualProcessorRegisters(_partition, vp.Index, Names, VectorRegisterCount, Vals);
                     if (WhpNative.Failed(Hr))
