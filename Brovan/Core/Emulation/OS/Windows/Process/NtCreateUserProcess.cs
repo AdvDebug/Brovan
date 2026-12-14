@@ -1,6 +1,9 @@
+using System.Buffers;
 using System.Buffers.Binary;
+using System.Runtime.InteropServices;
 using System.Text;
 using Brovan.Core.Helpers;
+using Brovan.Core.Settings;
 using static Brovan.Core.Helpers.BinaryHelpers;
 
 namespace Brovan.Core.Emulation.OS.Windows
@@ -23,34 +26,117 @@ namespace Brovan.Core.Emulation.OS.Windows
         private const ulong PsAttributeStdHandleInfo = 10 | 0x20000;
         private const ulong PsAttributeHandleList = 11 | 0x20000;
         private const ulong PsAttributeErrorMode = 9 | 0x20000;
+        private const ulong PsAttributeParentProcess = 0 | 0x20000 | 0x40000;
 
         private const uint ProcessCreateFlagsInheritHandles = 0x4;
-        private const int MaxHandleListEntries = 1024;
 
-        private const int MaxAttributes = 32;
+        // NT: an attribute number may appear once, checked in a 64-bit mask, so a longer list always fails.
+        private const int MaxAttributes = 64;
 
-        private static List<ulong> ReadHandleListAttribute(BinaryEmulator Instance, ulong AttributeList)
+        private readonly record struct CreateAttribute(ulong Attribute, ulong Size, ulong ValuePointer);
+
+        internal sealed record CreatorOutputs(ObjectHandleFlags ProcessHandleFlags, ObjectHandleFlags ThreadHandleFlags, ulong ClientId, ulong ImageInformation);
+
+        // NT (PspBuildCreateProcessContext): the whole list is copied, and a pseudo handle in it fails the create.
+        private static NTSTATUS ReadHandleListAttribute(BinaryEmulator Instance, CreateAttribute[] Attributes, out ArraySegment<ulong> Handles)
         {
-            if (!TryFindAttribute(Instance, AttributeList, PsAttributeHandleList, out ulong ValuePointer, out ulong Size))
-                return null;
+            Handles = default;
+            if (!TryFindAttribute(Attributes, PsAttributeHandleList, out ulong ValuePointer, out ulong Size))
+                return NTSTATUS.STATUS_SUCCESS;
 
-            uint PointerSize = (uint)Instance.WinHelper.PointerSize;
-            ulong Count = Size / PointerSize;
-            List<ulong> Handles = new List<ulong>((int)Math.Min(Count, MaxHandleListEntries));
-            if (ValuePointer == 0 || Count > MaxHandleListEntries)
-                return Handles;
+            int PointerSize = Instance.WinHelper.PointerSize;
+            ulong Count = Size / (ulong)PointerSize;
+            if (Size == 0 || Size % (ulong)PointerSize != 0 || Count > uint.MaxValue)
+                return NTSTATUS.STATUS_INVALID_PARAMETER;
 
-            for (ulong i = 0; i < Count; i++)
-                Handles.Add(Instance.WinHelper.ReadPointer(ValuePointer + i * PointerSize));
+            if (Count > MemoryBudget.PooledIoBytes / sizeof(ulong))
+                return NTSTATUS.STATUS_INSUFFICIENT_RESOURCES;
 
-            return Handles;
+            if (!Instance.IsAccessible(ValuePointer, Size, false))
+                return NTSTATUS.STATUS_ACCESS_VIOLATION;
+
+            ulong[] Rented = ArrayPool<ulong>.Shared.Rent((int)Count);
+            bool Kept = false;
+            try
+            {
+                Span<ulong> Entries = Rented.AsSpan(0, (int)Count);
+                Span<byte> Raw = MemoryMarshal.AsBytes(Entries).Slice(0, (int)Size);
+                if (!Instance.ReadMemory(ValuePointer, Raw))
+                    return NTSTATUS.STATUS_ACCESS_VIOLATION;
+
+                // Widened from the last entry, so no entry is overwritten before it is read.
+                if (PointerSize == 4)
+                {
+                    for (int i = Entries.Length - 1; i >= 0; i--)
+                        Entries[i] = BinaryPrimitives.ReadUInt32LittleEndian(Raw.Slice(i * 4));
+                }
+
+                foreach (ulong Listed in Entries)
+                {
+                    if ((int)(uint)Listed < 0)
+                        return NTSTATUS.STATUS_INVALID_PARAMETER;
+                }
+
+                Handles = new ArraySegment<ulong>(Rented, 0, (int)Count);
+                Kept = true;
+                return NTSTATUS.STATUS_SUCCESS;
+            }
+            finally
+            {
+                if (!Kept)
+                    ArrayPool<ulong>.Shared.Return(Rented);
+            }
+        }
+
+        // Brovan does not model inheriting from the handle table of another parent.
+        private static NTSTATUS CheckListParent(BinaryEmulator Instance, CreateAttribute[] Attributes)
+        {
+            if (!TryFindAttribute(Attributes, PsAttributeParentProcess, out ulong ParentHandle, out _) || HandleManager.IsCurrentProcessPseudoHandle(ParentHandle))
+                return NTSTATUS.STATUS_SUCCESS;
+
+            NTSTATUS Status = Instance.WinHelper.ResolveProcessHandle(ParentHandle, AccessMask.ProcessCreateProcess, out WinProcess Parent);
+            if (Status != NTSTATUS.STATUS_SUCCESS || Parent.PID == Instance.WinHelper.PID)
+                return Status;
+
+            Instance.TriggerEventMessage("[-] NtCreateUserProcess: a handle list for a child of another parent is not supported.", LogFlags.Issues);
+            return NTSTATUS.STATUS_NOT_SUPPORTED;
+        }
+
+        // NT probes an output attribute for write when it captures the list.
+        private static NTSTATUS FindOutputAttribute(BinaryEmulator Instance, CreateAttribute[] Attributes, ulong Attribute, uint Needed, out ulong ValuePointer)
+        {
+            if (!TryFindAttribute(Attributes, Attribute, out ValuePointer, out ulong Size) || ValuePointer == 0 || Size < Needed)
+            {
+                ValuePointer = 0;
+                return NTSTATUS.STATUS_SUCCESS;
+            }
+
+            return Instance.IsAccessible(ValuePointer, Needed, true) ? NTSTATUS.STATUS_SUCCESS : NTSTATUS.STATUS_ACCESS_VIOLATION;
+        }
+
+        // NT reads only the Attributes field of these object attributes.
+        private static NTSTATUS ReadHandleFlagsField(BinaryEmulator Instance, ulong ObjectAttributesPtr, out ObjectHandleFlags Flags)
+        {
+            Flags = ObjectHandleFlags.None;
+            if (ObjectAttributesPtr == 0)
+                return NTSTATUS.STATUS_SUCCESS;
+
+            if ((ObjectAttributesPtr & 3) != 0)
+                return NTSTATUS.STATUS_DATATYPE_MISALIGNMENT;
+
+            ulong Field = ObjectAttributesPtr + (Instance.WinHelper.PointerSize == 8 ? 0x18UL : 0x0CUL);
+            if (!Instance.IsAccessible(Field, 4, false) || !Instance.WinHelper.TryReadUInt32(Field, out uint Attributes))
+                return NTSTATUS.STATUS_ACCESS_VIOLATION;
+
+            Flags = WinSysHelper.NewHandleFlagsOf(Attributes);
+            return NTSTATUS.STATUS_SUCCESS;
         }
 
         // NT: the child takes the creator's mode unless CREATE_DEFAULT_ERROR_MODE passes one.
-        private static uint ReadErrorMode(BinaryEmulator Instance, ulong AttributeList)
+        private static uint ReadErrorMode(BinaryEmulator Instance, CreateAttribute[] Attributes)
         {
             Span<byte> Value = stackalloc byte[4];
-            if (!TryFindAttribute(Instance, AttributeList, PsAttributeErrorMode, out ulong ValuePointer, out ulong Size) || Size < 4
+            if (!TryFindAttribute(Attributes, PsAttributeErrorMode, out ulong ValuePointer, out ulong Size) || Size < 4
                 || !Instance.ReadMemory(ValuePointer, Value))
                 return Instance.WinHelper.DefaultHardErrorMode;
 
@@ -58,10 +144,10 @@ namespace Brovan.Core.Emulation.OS.Windows
         }
 
         // PS_STD_HANDLE_INFO. The state is the low two bits of its first ULONG, the subsystem the second ULONG.
-        private static uint ReadStdHandleState(BinaryEmulator Instance, ulong AttributeList, out uint Subsystem)
+        private static uint ReadStdHandleState(BinaryEmulator Instance, CreateAttribute[] Attributes, out uint Subsystem)
         {
             Subsystem = 0;
-            if (!TryFindAttribute(Instance, AttributeList, PsAttributeStdHandleInfo, out ulong ValuePointer, out ulong Size))
+            if (!TryFindAttribute(Attributes, PsAttributeStdHandleInfo, out ulong ValuePointer, out ulong Size))
                 return 0;
 
             if (ValuePointer == 0 || Size < 8)
@@ -83,41 +169,84 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (ProcessParameters == 0 || !Instance.IsRegionMapped(ProcessParameters, 0x40))
                 return NTSTATUS.STATUS_INVALID_PARAMETER;
 
-            string ImageNameHint = ReadImageNameAttribute(Instance, AttributeList);
+            NTSTATUS CaptureStatus = ReadHandleFlagsField(Instance, Instance.WinHelper.GetArg(4), out ObjectHandleFlags ProcessHandleFlags);
+            if (CaptureStatus != NTSTATUS.STATUS_SUCCESS)
+                return CaptureStatus;
+
+            CaptureStatus = ReadHandleFlagsField(Instance, Instance.WinHelper.GetArg(5), out ObjectHandleFlags ThreadHandleFlags);
+            if (CaptureStatus != NTSTATUS.STATUS_SUCCESS)
+                return CaptureStatus;
+
+            CaptureStatus = CaptureAttributes(Instance, AttributeList, out CreateAttribute[] Attributes);
+            if (CaptureStatus != NTSTATUS.STATUS_SUCCESS)
+                return CaptureStatus;
+
+            bool Is64 = Instance._binary.Architecture == BinaryArchitecture.x64;
+            CaptureStatus = FindOutputAttribute(Instance, Attributes, PsAttributeClientId, (uint)Instance.WinHelper.PointerSize * 2, out ulong ClientIdOutput);
+            if (CaptureStatus != NTSTATUS.STATUS_SUCCESS)
+                return CaptureStatus;
+
+            CaptureStatus = FindOutputAttribute(Instance, Attributes, PsAttributeImageInfo, SECTION_IMAGE_INFORMATION.SizeOf(Is64), out ulong ImageInformationOutput);
+            if (CaptureStatus != NTSTATUS.STATUS_SUCCESS)
+                return CaptureStatus;
+
+            string ImageNameHint = ReadImageNameAttribute(Instance, Attributes);
 
             // THREAD_CREATE_FLAGS_CREATE_SUSPENDED, the creator wants to act on the process before it runs.
             bool StartSuspended = (Instance.WinHelper.GetArg(7) & 1) != 0;
 
             uint ProcessFlags = (uint)Instance.WinHelper.GetArg(6);
             bool InheritHandles = (ProcessFlags & ProcessCreateFlagsInheritHandles) != 0;
-            List<ulong> HandleList = ReadHandleListAttribute(Instance, AttributeList);
-            uint StdHandleState = ReadStdHandleState(Instance, AttributeList, out uint StdHandleSubsystem);
+            NTSTATUS ListStatus = ReadHandleListAttribute(Instance, Attributes, out ArraySegment<ulong> HandleList);
+            if (ListStatus != NTSTATUS.STATUS_SUCCESS)
+                return ListStatus;
 
-            NTSTATUS EnvironmentStatus = ProcessInheritance.ReadEnvironment(Instance, ProcessParameters, out byte[] Environment);
-            if (EnvironmentStatus != NTSTATUS.STATUS_SUCCESS)
-                return EnvironmentStatus;
+            try
+            {
+                if (HandleList.Array != null && !InheritHandles)
+                    return NTSTATUS.STATUS_INVALID_PARAMETER;
 
-            ulong TokenHandle = TryFindAttribute(Instance, AttributeList, PsAttributeToken, out ulong NamedToken, out _) ? NamedToken : 0;
-            NTSTATUS TokenStatus = GuestProcessLauncher.ResolveLaunchToken(Instance, TokenHandle, Instance.WinHelper.OwnProcess, out WinToken Launch);
-            if (TokenStatus != NTSTATUS.STATUS_SUCCESS)
-                return TokenStatus;
+                if (HandleList.Array != null)
+                {
+                    NTSTATUS ParentStatus = CheckListParent(Instance, Attributes);
+                    if (ParentStatus != NTSTATUS.STATUS_SUCCESS)
+                        return ParentStatus;
+                }
 
-            uint HardErrorMode = ReadErrorMode(Instance, AttributeList);
-            List<HeldHandle> Holds = new List<HeldHandle>();
-            Func<uint, byte[], byte[]> InheritRecordFor = (ImageSubsystem, Identity) => ProcessInheritance.Build(
-                Instance, ProcessParameters, Environment, InheritHandles, HandleList, StdHandleState, StdHandleSubsystem, ImageSubsystem, Identity, HardErrorMode,
-                StartSuspended, Instance.WinHelper.PID, Instance.WinHelper.Background, Holds);
+                uint StdHandleState = ReadStdHandleState(Instance, Attributes, out uint StdHandleSubsystem);
 
-            if (!GuestProcessLauncher.TryBeginLaunch(Instance, ProcessParameters, ImageNameHint, StartSuspended, ProcessFlags, Launch.AssignPrimary(0), InheritRecordFor, Holds, out GuestProcessLauncher.PendingLaunch Pending, out NTSTATUS Status))
-                return Status;
+                NTSTATUS EnvironmentStatus = ProcessInheritance.ReadEnvironment(Instance, ProcessParameters, out byte[] Environment);
+                if (EnvironmentStatus != NTSTATUS.STATUS_SUCCESS)
+                    return EnvironmentStatus;
 
-            if (Instance.WinHelper.TryRetrySyscallWhenDone(Pending.Startup))
-                return NTSTATUS.STATUS_PENDING;
+                ulong TokenHandle = TryFindAttribute(Attributes, PsAttributeToken, out ulong NamedToken, out _) ? NamedToken : 0;
+                NTSTATUS TokenStatus = GuestProcessLauncher.ResolveLaunchToken(Instance, TokenHandle, Instance.WinHelper.OwnProcess, out WinToken Launch);
+                if (TokenStatus != NTSTATUS.STATUS_SUCCESS)
+                    return TokenStatus;
 
-            Pending.ReleaseHolds();
-            Pending.Drop();
-            GuestProcessLauncher.Abandon(Pending.Started);
-            return NTSTATUS.STATUS_UNSUCCESSFUL;
+                uint HardErrorMode = ReadErrorMode(Instance, Attributes);
+                List<HeldHandle> Holds = new List<HeldHandle>();
+                GuestProcessLauncher.InheritRecordBuilder InheritRecordFor = (uint ImageSubsystem, byte[] Identity, out NTSTATUS Refusal) => ProcessInheritance.Build(
+                    Instance, ProcessParameters, Environment, InheritHandles, HandleList, StdHandleState, StdHandleSubsystem, ImageSubsystem, Identity, HardErrorMode,
+                    StartSuspended, Instance.WinHelper.PID, Instance.WinHelper.Background, Holds, out Refusal);
+
+                if (!GuestProcessLauncher.TryBeginLaunch(Instance, ProcessParameters, ImageNameHint, StartSuspended, ProcessFlags, Launch.AssignPrimary(0), InheritRecordFor, Holds, out GuestProcessLauncher.PendingLaunch Pending, out NTSTATUS Status))
+                    return Status;
+
+                Pending.Outputs = new CreatorOutputs(ProcessHandleFlags, ThreadHandleFlags, ClientIdOutput, ImageInformationOutput);
+                if (Instance.WinHelper.TryRetrySyscallWhenDone(Pending.Startup))
+                    return NTSTATUS.STATUS_PENDING;
+
+                Pending.ReleaseHolds();
+                Pending.Drop();
+                GuestProcessLauncher.Abandon(Pending.Started);
+                return NTSTATUS.STATUS_UNSUCCESSFUL;
+            }
+            finally
+            {
+                if (HandleList.Array != null)
+                    ArrayPool<ulong>.Shared.Return(HandleList.Array);
+            }
         }
 
         private static NTSTATUS Finish(BinaryEmulator Instance, GuestProcessLauncher.PendingLaunch Pending)
@@ -125,7 +254,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             ulong ProcessHandlePtr = Instance.WinHelper.GetArg(0);
             ulong ThreadHandlePtr = Instance.WinHelper.GetArg(1);
             ulong CreateInfo = Instance.WinHelper.GetArg(9);
-            ulong AttributeList = Instance.WinHelper.GetArg(10);
+            CreatorOutputs Outputs = Pending.Outputs;
 
             bool Is64 = Instance._binary.Architecture == BinaryArchitecture.x64;
             int PointerSize = Instance.WinHelper.PointerSize;
@@ -143,8 +272,8 @@ namespace Brovan.Core.Emulation.OS.Windows
             Instance.WinHelper.WinProcesses.Add(Process);
             InheritJob(Instance, Process, Pending.ProcessFlags);
 
-            ulong ProcessHandle = Instance.WinHelper.HandleManager.AddHandle(Process, AccessMask.GenericAll).Handle;
-            ulong ThreadHandle = Instance.WinHelper.HandleManager.AddHandle(Thread, AccessMask.GenericAll).Handle;
+            ulong ProcessHandle = Instance.WinHelper.HandleManager.AddHandle(Process, AccessMask.GenericAll, Outputs.ProcessHandleFlags).Handle;
+            ulong ThreadHandle = Instance.WinHelper.HandleManager.AddHandle(Thread, AccessMask.GenericAll, Outputs.ThreadHandleFlags).Handle;
 
             if (ProcessHandlePtr != 0 && Instance.IsRegionMapped(ProcessHandlePtr, (ulong)PointerSize))
                 Instance.WinHelper.WritePointer(ProcessHandlePtr, ProcessHandle);
@@ -154,8 +283,18 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             ulong ImageFileHandle = OpenImageFileForCreator(Instance, CreateInfo, Is64, Process);
             WriteCreateInfoSuccess(Instance, CreateInfo, Is64, ImageFileHandle, Process.Remote.PebAddress, Process.Remote.ProcessParameters);
-            WriteClientIdAttribute(Instance, AttributeList, Process.PID, Thread.ThreadId);
-            WriteImageInformationAttribute(Instance, AttributeList, Is64, Pending.Started.ImageInformation);
+            if (Outputs.ClientId != 0)
+            {
+                Instance.WinHelper.WritePointer(Outputs.ClientId, Process.PID);
+                Instance.WinHelper.WritePointer(Outputs.ClientId + (ulong)PointerSize, Thread.ThreadId);
+            }
+
+            if (Outputs.ImageInformation != 0)
+            {
+                Span<byte> Buffer = Instance.WinHelper.Shared.GetSpan(SECTION_IMAGE_INFORMATION.SizeOf(Is64));
+                Pending.Started.ImageInformation.WriteTo(Buffer, Is64);
+                Instance.WriteMemory(Outputs.ImageInformation, Buffer);
+            }
 
             return NTSTATUS.STATUS_SUCCESS;
         }
@@ -246,37 +385,9 @@ namespace Brovan.Core.Emulation.OS.Windows
             Instance.WriteMemory(CreateInfo + StateOffset, Buffer);
         }
 
-        private static void WriteImageInformationAttribute(BinaryEmulator Instance, ulong AttributeList, bool Is64, SECTION_IMAGE_INFORMATION ImageInformation)
+        private static string ReadImageNameAttribute(BinaryEmulator Instance, CreateAttribute[] Attributes)
         {
-            if (!TryFindAttribute(Instance, AttributeList, PsAttributeImageInfo, out ulong ValuePointer, out ulong Size))
-                return;
-
-            uint StructSize = SECTION_IMAGE_INFORMATION.SizeOf(Is64);
-            if (ValuePointer == 0 || Size < StructSize || !Instance.IsRegionMapped(ValuePointer, StructSize))
-                return;
-
-            Span<byte> Buffer = Instance.WinHelper.Shared.GetSpan(StructSize);
-            ImageInformation.WriteTo(Buffer, Is64);
-
-            Instance.WriteMemory(ValuePointer, Buffer);
-        }
-
-        private static void WriteClientIdAttribute(BinaryEmulator Instance, ulong AttributeList, uint ProcessId, uint ThreadId)
-        {
-            if (!TryFindAttribute(Instance, AttributeList, PsAttributeClientId, out ulong ValuePointer, out ulong Size))
-                return;
-
-            int PointerSize = Instance.WinHelper.PointerSize;
-            if (ValuePointer == 0 || Size < (ulong)(PointerSize * 2) || !Instance.IsRegionMapped(ValuePointer, Size))
-                return;
-
-            Instance.WinHelper.WritePointer(ValuePointer, ProcessId);
-            Instance.WinHelper.WritePointer(ValuePointer + (ulong)PointerSize, ThreadId);
-        }
-
-        private static string ReadImageNameAttribute(BinaryEmulator Instance, ulong AttributeList)
-        {
-            if (!TryFindAttribute(Instance, AttributeList, PsAttributeImageName, out ulong ValuePointer, out ulong Size))
+            if (!TryFindAttribute(Attributes, PsAttributeImageName, out ulong ValuePointer, out ulong Size))
                 return null;
 
             if (ValuePointer == 0 || Size == 0 || Size > 0x8000 || !Instance.IsRegionMapped(ValuePointer, Size))
@@ -285,37 +396,56 @@ namespace Brovan.Core.Emulation.OS.Windows
             return Instance._emulator.ReadMemoryString(ValuePointer, (int)Size, Encoding.Unicode)?.TrimEnd('\0');
         }
 
-        private static bool TryFindAttribute(BinaryEmulator Instance, ulong AttributeList, ulong Attribute, out ulong ValuePointer, out ulong Size)
+        // NT (PspBuildCreateProcessContext): the list holds at least one whole entry.
+        private static NTSTATUS CaptureAttributes(BinaryEmulator Instance, ulong AttributeList, out CreateAttribute[] Attributes)
         {
-            ValuePointer = 0;
-            Size = 0;
+            Attributes = Array.Empty<CreateAttribute>();
+            if (AttributeList == 0)
+                return NTSTATUS.STATUS_SUCCESS;
 
             int PointerSize = Instance.WinHelper.PointerSize;
             int EntrySize = PointerSize * 4;
+            if (!Instance.IsAccessible(AttributeList, (ulong)PointerSize, false) || !Instance.WinHelper.TryReadPointer(AttributeList, out ulong TotalLength))
+                return NTSTATUS.STATUS_ACCESS_VIOLATION;
 
-            if (AttributeList == 0 || !Instance.IsRegionMapped(AttributeList, (ulong)PointerSize))
-                return false;
-
-            ulong TotalLength = Instance.WinHelper.ReadPointer(AttributeList);
-            if (TotalLength <= (uint)PointerSize)
-                return false;
+            if (TotalLength < (ulong)(PointerSize + EntrySize) || (TotalLength - (ulong)PointerSize) % (ulong)EntrySize != 0)
+                return NTSTATUS.STATUS_INVALID_PARAMETER;
 
             ulong Count = (TotalLength - (ulong)PointerSize) / (ulong)EntrySize;
-            if (Count == 0 || Count > MaxAttributes || !Instance.IsRegionMapped(AttributeList, TotalLength))
-                return false;
+            if (Count > MaxAttributes)
+                return NTSTATUS.STATUS_INVALID_PARAMETER;
 
-            for (ulong i = 0; i < Count; i++)
+            Span<byte> Raw = stackalloc byte[MaxAttributes * 32];
+            Raw = Raw.Slice(0, (int)Count * EntrySize);
+            if (!Instance.IsAccessible(AttributeList + (ulong)PointerSize, (ulong)Raw.Length, false) || !Instance.ReadMemory(AttributeList + (ulong)PointerSize, Raw))
+                return NTSTATUS.STATUS_ACCESS_VIOLATION;
+
+            Attributes = new CreateAttribute[Count];
+            for (int i = 0; i < (int)Count; i++)
             {
-                ulong Entry = AttributeList + (ulong)PointerSize + i * (ulong)EntrySize;
-                ulong EntryAttribute = Instance.WinHelper.ReadPointer(Entry);
-                if (EntryAttribute != Attribute)
+                Span<byte> Entry = Raw.Slice(i * EntrySize, EntrySize);
+                Attributes[i] = PointerSize == 8
+                    ? new CreateAttribute(BinaryPrimitives.ReadUInt64LittleEndian(Entry), BinaryPrimitives.ReadUInt64LittleEndian(Entry.Slice(8)), BinaryPrimitives.ReadUInt64LittleEndian(Entry.Slice(16)))
+                    : new CreateAttribute(BinaryPrimitives.ReadUInt32LittleEndian(Entry), BinaryPrimitives.ReadUInt32LittleEndian(Entry.Slice(4)), BinaryPrimitives.ReadUInt32LittleEndian(Entry.Slice(8)));
+            }
+
+            return NTSTATUS.STATUS_SUCCESS;
+        }
+
+        private static bool TryFindAttribute(CreateAttribute[] Attributes, ulong Attribute, out ulong ValuePointer, out ulong Size)
+        {
+            foreach (CreateAttribute Entry in Attributes)
+            {
+                if (Entry.Attribute != Attribute)
                     continue;
 
-                Size = Instance.WinHelper.ReadPointer(Entry + (ulong)PointerSize);
-                ValuePointer = Instance.WinHelper.ReadPointer(Entry + (ulong)(PointerSize * 2));
+                Size = Entry.Size;
+                ValuePointer = Entry.ValuePointer;
                 return true;
             }
 
+            ValuePointer = 0;
+            Size = 0;
             return false;
         }
     }

@@ -24,10 +24,10 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (FileHandlePtr == 0 || ObjectAttributes == 0 || IoStatusBlockPtr == 0)
                 return NTSTATUS.STATUS_ACCESS_VIOLATION;
 
-            if (!Instance.WinHelper.TryReadObjectAttributesName(ObjectAttributes, out ulong AttributesRoot, out string ObjectName, out string FullName, out NTSTATUS ObjectNameStatus))
+            if (!Instance.WinHelper.TryReadObjectAttributesName(ObjectAttributes, out ulong AttributesRoot, out uint Attributes, out string ObjectName, out string FullName, out NTSTATUS ObjectNameStatus))
                 return ObjectNameStatus;
 
-            bool Inherit = (Instance.WinHelper.ReadObjectAttributesFlags(ObjectAttributes) & WinSysHelper.OBJ_INHERIT) != 0;
+            bool Inherit = (Attributes & WinSysHelper.OBJ_INHERIT) != 0;
 
             if (NtCreateFile.TryOpenPipeRelative(Instance, FileHandlePtr, IoStatusBlockPtr, (AccessMask)(uint)DesiredAccess, AttributesRoot, ObjectName, OpenOptions, Inherit, out NTSTATUS PipeStatus))
                 return PipeStatus;
@@ -42,11 +42,11 @@ namespace Brovan.Core.Emulation.OS.Windows
                 if (VolumeDevicePath == null)
                     return NTSTATUS.STATUS_OBJECT_NAME_NOT_FOUND;
 
-                if (NtCreateFile.TryOpenDevice(Instance, VolumeDevicePath, Array.Empty<byte>(), (uint)DesiredAccess, FileHandlePtr, IoStatusBlockPtr, CreateOptions: 0, Inherit: false,
+                if (NtCreateFile.TryOpenDevice(Instance, VolumeDevicePath, Array.Empty<byte>(), (uint)DesiredAccess, FileHandlePtr, IoStatusBlockPtr, CreateOptions: 0, Inherit,
                     out NTSTATUS VolumeStatus))
                     return VolumeStatus;
 
-                return NtCreateFile.CreateDeviceHandle(Instance, FileHandlePtr, IoStatusBlockPtr, (AccessMask)(uint)DesiredAccess, VolumeDevicePath, null);
+                return NtCreateFile.CreateDeviceHandle(Instance, FileHandlePtr, IoStatusBlockPtr, (AccessMask)(uint)DesiredAccess, VolumeDevicePath, null, Inherit: Inherit);
             }
 
             if (!NtCreateFile.IsRootRelativeName(FullName, AttributesRoot) &&

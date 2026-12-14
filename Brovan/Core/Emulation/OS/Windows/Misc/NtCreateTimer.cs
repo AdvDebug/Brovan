@@ -34,14 +34,12 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return Status;
 
             AccessMask Permissions = (AccessMask)(uint)DesiredAccess;
+            ObjectHandleFlags Flags = WinSysHelper.NewHandleFlagsOf(Attributes);
             WinHandle Handle = Existing != null
-                ? Instance.WinHelper.OpenObjectHandle(Existing, Permissions)
-                : Instance.WinHelper.CreateTimerHandle(Name, (TIMER_TYPE)TimerType, Permissions);
+                ? Instance.WinHelper.OpenObjectHandle(Existing, Permissions, Flags)
+                : Instance.WinHelper.CreateTimerHandle(Name, (TIMER_TYPE)TimerType, Permissions, Flags);
 
-            if (!Instance.WinHelper.WritePointer(TimerHandlePtr, Handle.Handle))
-                return NTSTATUS.STATUS_ACCESS_VIOLATION;
-
-            return Status;
+            return Instance.WinHelper.PublishNewHandle(TimerHandlePtr, Handle.Handle, Status);
         }
     }
 

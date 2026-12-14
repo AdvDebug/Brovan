@@ -39,11 +39,8 @@ namespace Brovan.Core.Emulation.OS.Windows
                     Instance.WinHelper.AddNamedObject(IoCompletion);
             }
 
-            WinHandle Handle = Instance.WinHelper.OpenObjectHandle(IoCompletion, Permissions);
-            if (!Instance.WinHelper.WritePointer(IoCompletionHandlePtr, Handle.Handle))
-                return NTSTATUS.STATUS_ACCESS_VIOLATION;
-
-            return Status;
+            WinHandle Handle = Instance.WinHelper.OpenObjectHandle(IoCompletion, Permissions, WinSysHelper.NewHandleFlagsOf(Attributes));
+            return Instance.WinHelper.PublishNewHandle(IoCompletionHandlePtr, Handle.Handle, Status);
         }
     }
 }

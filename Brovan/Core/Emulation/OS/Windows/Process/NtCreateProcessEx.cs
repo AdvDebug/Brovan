@@ -103,8 +103,9 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (DesiredAccess == 0)
                 return NTSTATUS.STATUS_INVALID_PARAMETER;
 
-            if (ObjectAttributesPtr != 0 && !Instance.IsRegionMapped(ObjectAttributesPtr, 1))
-                return NTSTATUS.STATUS_ACCESS_VIOLATION;
+            NTSTATUS FlagsStatus = Instance.WinHelper.ReadNewHandleFlags(ObjectAttributesPtr, out ObjectHandleFlags HandleFlags);
+            if (FlagsStatus != NTSTATUS.STATUS_SUCCESS)
+                return FlagsStatus;
 
             if (Reserved != 0)
                 return NTSTATUS.STATUS_INVALID_PARAMETER;
@@ -157,7 +158,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             Instance.WinHelper.WinProcesses.Add(CreatedProcess);
 
             AccessMask GrantedAccess = (AccessMask)DesiredAccess;
-            WinHandle NewHandle = Instance.WinHelper.OpenProcessHandle(NewPID, GrantedAccess);
+            WinHandle NewHandle = Instance.WinHelper.OpenProcessHandle(NewPID, GrantedAccess, HandleFlags);
             if (NewHandle.Handle == 0)
             {
                 Instance.WinHelper.WinProcesses.RemoveAll(Process => Process.PID == NewPID);

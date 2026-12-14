@@ -14,6 +14,10 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (ThreadHandlePtr == 0 || ClientIdPtr == 0)
                 return NTSTATUS.STATUS_ACCESS_VIOLATION;
 
+            NTSTATUS FlagsStatus = Instance.WinHelper.ReadNewHandleFlags(Instance.WinHelper.GetArg(2), out ObjectHandleFlags HandleFlags);
+            if (FlagsStatus != NTSTATUS.STATUS_SUCCESS)
+                return FlagsStatus;
+
             ulong Pid = Instance.WinHelper.ReadPointer(ClientIdPtr);
             ulong Tid = Instance.WinHelper.ReadPointer(ClientIdPtr + (ulong)Instance.WinHelper.PointerSize);
 
@@ -24,15 +28,9 @@ namespace Brovan.Core.Emulation.OS.Windows
                 Thread.State == EmulatedThreadState.Terminated)
                 return NTSTATUS.STATUS_INVALID_CID;
 
-            WinHandle Handle = Instance.WinHelper.HandleManager.AddHandle(Thread, (AccessMask)DesiredAccess);
+            WinHandle Handle = Instance.WinHelper.HandleManager.AddHandle(Thread, (AccessMask)DesiredAccess, HandleFlags);
 
-            if (!Instance.WinHelper.WritePointer(ThreadHandlePtr, Handle.Handle))
-            {
-                Instance.WinHelper.CloseHandle(Handle.Handle);
-                return NTSTATUS.STATUS_ACCESS_VIOLATION;
-            }
-
-            return NTSTATUS.STATUS_SUCCESS;
+            return Instance.WinHelper.PublishNewHandle(ThreadHandlePtr, Handle.Handle);
         }
     }
 }

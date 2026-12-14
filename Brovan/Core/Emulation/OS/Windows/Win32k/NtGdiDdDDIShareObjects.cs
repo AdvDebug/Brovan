@@ -28,7 +28,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             if (AttributesPtr == 0 || First == 0)
                 return NTSTATUS.STATUS_INVALID_PARAMETER;
 
-            NTSTATUS NameStatus = Instance.WinHelper.ReadCreateObjectName(AttributesPtr, out string Name, out _);
+            NTSTATUS NameStatus = Instance.WinHelper.ReadCreateObjectName(AttributesPtr, out string Name, out uint Attributes);
             if (NameStatus != NTSTATUS.STATUS_SUCCESS)
                 return NameStatus;
 
@@ -62,7 +62,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 return NTSTATUS.STATUS_INVALID_PARAMETER;
             }
 
-            return Shared.Insert(Instance, DesiredAccess, SharedHandlePtr);
+            return Shared.Insert(Instance, DesiredAccess, SharedHandlePtr, WinSysHelper.NewHandleFlagsOf(Attributes));
         }
     }
 }

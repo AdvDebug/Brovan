@@ -55,14 +55,14 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (!Instance.IsRegionMapped(IoStatusBlockPtr, (uint)(Instance.WinHelper.PointerSize * 2)))
                 return NTSTATUS.STATUS_ACCESS_VIOLATION;
 
-            if (!Instance.WinHelper.TryReadObjectAttributesName(ObjectAttributesPtr, out ulong AttributesRoot, out string ObjectName, out string FullName, out NTSTATUS ObjectNameStatus))
+            if (!Instance.WinHelper.TryReadObjectAttributesName(ObjectAttributesPtr, out ulong AttributesRoot, out uint Attributes, out string ObjectName, out string FullName, out NTSTATUS ObjectNameStatus))
                 return ObjectNameStatus;
 
             string RawPath = FullName;
             ulong RootDirectoryHandle = AttributesRoot;
 
 
-            bool Inherit = (Instance.WinHelper.ReadObjectAttributesFlags(ObjectAttributesPtr) & WinSysHelper.OBJ_INHERIT) != 0;
+            bool Inherit = (Attributes & WinSysHelper.OBJ_INHERIT) != 0;
 
             if (IsConsoleRelativeObject(ObjectName, RootDirectoryHandle, Instance) || IsConsolePath(RawPath))
             {
@@ -89,10 +89,10 @@ namespace Brovan.Core.Emulation.OS.Windows
                     return NTSTATUS.STATUS_OBJECT_NAME_NOT_FOUND;
                 }
 
-                if (TryOpenDevice(Instance, VolumeDevicePath, Ea, (uint)DesiredAccess, FileHandlePtr, IoStatusBlockPtr, CreateOptions: 0, Inherit: false, out NTSTATUS VolumeStatus))
+                if (TryOpenDevice(Instance, VolumeDevicePath, Ea, (uint)DesiredAccess, FileHandlePtr, IoStatusBlockPtr, CreateOptions: 0, Inherit, out NTSTATUS VolumeStatus))
                     return VolumeStatus;
 
-                return CreateDeviceHandle(Instance, FileHandlePtr, IoStatusBlockPtr, (AccessMask)(uint)DesiredAccess, VolumeDevicePath, null);
+                return CreateDeviceHandle(Instance, FileHandlePtr, IoStatusBlockPtr, (AccessMask)(uint)DesiredAccess, VolumeDevicePath, null, Inherit: Inherit);
             }
 
             if (!IsRootRelativeName(RawPath, RootDirectoryHandle) &&
@@ -140,13 +140,13 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (!Instance.IsRegionMapped(IoStatusBlockPtr, 8))
                 return NTSTATUS.STATUS_ACCESS_VIOLATION;
 
-            if (!Instance.WinHelper.TryReadObjectAttributesName32(ObjectAttributesPtr, out uint RootDirectoryHandle, out _, out string ObjectName, out string FullName, out NTSTATUS ObjectNameStatus))
+            if (!Instance.WinHelper.TryReadObjectAttributesName32(ObjectAttributesPtr, out uint RootDirectoryHandle, out _, out uint Attributes, out string ObjectName, out string FullName, out NTSTATUS ObjectNameStatus))
                 return ObjectNameStatus;
 
             string RawPath = FullName;
 
 
-            bool Inherit = (Instance.WinHelper.ReadObjectAttributesFlags(ObjectAttributesPtr) & WinSysHelper.OBJ_INHERIT) != 0;
+            bool Inherit = (Attributes & WinSysHelper.OBJ_INHERIT) != 0;
 
             if (IsConsoleRelativeObject(ObjectName, RootDirectoryHandle, Instance) || IsConsolePath(RawPath))
             {
@@ -173,10 +173,10 @@ namespace Brovan.Core.Emulation.OS.Windows
                     return NTSTATUS.STATUS_OBJECT_NAME_NOT_FOUND;
                 }
 
-                if (TryOpenDevice(Instance, VolumeDevicePath, Ea, (uint)DesiredAccess, FileHandlePtr, IoStatusBlockPtr, CreateOptions: 0, Inherit: false, out NTSTATUS VolumeStatus))
+                if (TryOpenDevice(Instance, VolumeDevicePath, Ea, (uint)DesiredAccess, FileHandlePtr, IoStatusBlockPtr, CreateOptions: 0, Inherit, out NTSTATUS VolumeStatus))
                     return VolumeStatus;
 
-                return CreateDeviceHandle(Instance, FileHandlePtr, IoStatusBlockPtr, (AccessMask)DesiredAccess, VolumeDevicePath, null);
+                return CreateDeviceHandle(Instance, FileHandlePtr, IoStatusBlockPtr, (AccessMask)DesiredAccess, VolumeDevicePath, null, Inherit: Inherit);
             }
 
             if (!IsRootRelativeName(RawPath, RootDirectoryHandle) &&

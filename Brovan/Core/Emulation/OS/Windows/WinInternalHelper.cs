@@ -125,6 +125,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         public static long ToSignedHandle(ulong Handle) => Handle <= uint.MaxValue ? (int)(uint)Handle : (long)Handle;
 
         private ulong NextHandle = 0x40;
+        private ulong HandleExtent = 0x400;
         private readonly Dictionary<ulong, HandleEntry> HandleTable = new();
         private readonly Dictionary<string, List<ulong>> ObjectIdToHandles = new();
         private readonly BinaryEmulator Emulator;
@@ -170,6 +171,8 @@ namespace Brovan.Core.Emulation.OS.Windows
             };
 
             HandleTable[handle] = new HandleEntry { Object = obj, Permissions = Permissions, Flags = Flags };
+            if (handle >= HandleExtent)
+                HandleExtent = (handle | 0x3FF) + 1;
 
             HandleIndex.Add(ObjectIdToHandles, obj.ObjectId, handle);
 
@@ -383,6 +386,16 @@ namespace Brovan.Core.Emulation.OS.Windows
             var Result = new List<KeyValuePair<ulong, IHandleObject>>(HandleTable.Count);
             foreach (var kv in HandleTable) Result.Add(new KeyValuePair<ulong, IHandleObject>(kv.Key, kv.Value.Object));
             return Result;
+        }
+
+        // NT grows a handle table by pages of 256 entries and never shrinks it.
+        internal ulong Extent
+        {
+            get
+            {
+                using RankedLock.Scope TableScope = TableLock.EnterScope();
+                return HandleExtent;
+            }
         }
 
         public int Count

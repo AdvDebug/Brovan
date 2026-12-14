@@ -181,6 +181,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         internal AlpcWaitKind Kind;
         internal WinPort Port;
         internal ulong PortHandlePtr;
+        internal ObjectHandleFlags PortHandleFlags;
         internal ulong MessagePtr;
         internal ulong BufferLength;
         internal ulong BufferLengthPtr;
@@ -471,7 +472,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             return NTSTATUS.STATUS_SUCCESS;
         }
 
-        internal static NTSTATUS ConnectGuest(BinaryEmulator Instance, WinPort ConnectionPort, ulong PortHandlePtr, ulong PortAttributesPtr, uint Flags, ulong MessagePtr, ulong BufferLengthPtr, ulong TimeoutPtr)
+        internal static NTSTATUS ConnectGuest(BinaryEmulator Instance, WinPort ConnectionPort, ulong PortHandlePtr, ObjectHandleFlags PortHandleFlags, ulong PortAttributesPtr, uint Flags, ulong MessagePtr, ulong BufferLengthPtr, ulong TimeoutPtr)
         {
             NTSTATUS CaptureStatus = CaptureConnectingClient(Instance, PortAttributesPtr, out AlpcSecurityContext Client, out bool AllowImpersonation, out uint PortFlags);
             if (CaptureStatus != NTSTATUS.STATUS_SUCCESS)
@@ -514,6 +515,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 Kind = AlpcWaitKind.Connect,
                 Port = Connection.ClientPort,
                 PortHandlePtr = PortHandlePtr,
+                PortHandleFlags = PortHandleFlags,
                 MessagePtr = MessagePtr,
                 BufferLength = BufferLength,
                 BufferLengthPtr = BufferLengthPtr,
@@ -1197,7 +1199,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             return NTSTATUS.STATUS_SUCCESS;
         }
 
-        internal static NTSTATUS Accept(BinaryEmulator Instance, WinPort ConnectionPort, ulong PortHandlePtr, uint Flags, ulong PortAttributesPtr, ulong PortContext, ulong MessagePtr, bool AcceptConnection)
+        internal static NTSTATUS Accept(BinaryEmulator Instance, WinPort ConnectionPort, ulong PortHandlePtr, ObjectHandleFlags PortHandleFlags, uint Flags, ulong PortAttributesPtr, ulong PortContext, ulong MessagePtr, bool AcceptConnection)
         {
             if (MessagePtr == 0)
                 return NTSTATUS.STATUS_INVALID_PARAMETER;
@@ -1242,7 +1244,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return NTSTATUS.STATUS_PORT_DISCONNECTED;
             }
 
-            WinHandle Handle = Instance.WinHelper.OpenObjectHandle(new WinPort { Connection = Connection, WaitSemaphore = WaitSemaphoreFor(PortFlags) }, AccessMask.StandardRightsAll);
+            WinHandle Handle = Instance.WinHelper.OpenObjectHandle(new WinPort { Connection = Connection, WaitSemaphore = WaitSemaphoreFor(PortFlags) }, AccessMask.StandardRightsAll, PortHandleFlags);
             if (!Instance.WinHelper.WritePointer(PortHandlePtr, Handle.Handle))
             {
                 Instance.WinHelper.CloseHandle(Handle.Handle);
@@ -2274,7 +2276,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         private static bool TryWritePortHandle(BinaryEmulator Instance, AlpcWait Wait, out WinHandle Handle)
         {
-            Handle = Instance.WinHelper.OpenObjectHandle(Wait.Port, AccessMask.StandardRightsAll);
+            Handle = Instance.WinHelper.OpenObjectHandle(Wait.Port, AccessMask.StandardRightsAll, Wait.PortHandleFlags);
             if (Instance.WinHelper.WritePointer(Wait.PortHandlePtr, Handle.Handle))
                 return true;
 

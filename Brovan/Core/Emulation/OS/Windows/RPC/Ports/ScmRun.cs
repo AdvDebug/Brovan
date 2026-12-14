@@ -606,8 +606,13 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
             LaunchRequest Request = new LaunchRequest(Admitted.ImagePath, Admitted.CommandLine, WindowsVersionInfo.SystemRoot + SystemDirectory, false,
                 ServiceToken(Admitted), EmulatorOptions, RpcssPortHandler.ScmProcessId);
 
-            if (!GuestProcessLauncher.TryStart(Request, (_, Identity) => ProcessInheritance.BuildWithoutHandles(Identity, false, RpcssPortHandler.ScmProcessId, Service),
-                    out StartedProcess Started, out NTSTATUS Refused))
+            GuestProcessLauncher.InheritRecordBuilder InheritRecordFor = (uint _, byte[] Identity, out NTSTATUS Refusal) =>
+            {
+                Refusal = NTSTATUS.STATUS_SUCCESS;
+                return ProcessInheritance.BuildWithoutHandles(Identity, false, RpcssPortHandler.ScmProcessId, Service);
+            };
+
+            if (!GuestProcessLauncher.TryStart(Request, InheritRecordFor, out StartedProcess Started, out NTSTATUS Refused))
             {
                 uint Error = GuestProcessLauncher.LaunchError(Refused);
                 Commit(Services, SystemHive, Changes, Database => CancelLaunch(Database, Service, Error != 0 ? Error : ErrorProcessStartFailed, ServiceRunPhase.Spawned));

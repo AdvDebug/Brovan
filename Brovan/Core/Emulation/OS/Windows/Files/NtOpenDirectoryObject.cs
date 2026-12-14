@@ -18,7 +18,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (!Instance.IsRegionMapped(DirectoryHandlePtr, (uint)Instance.WinHelper.PointerSize))
                 return NTSTATUS.STATUS_ACCESS_VIOLATION;
 
-            if (!Instance.WinHelper.TryReadObjectAttributesName(ObjectAttributesPtr, out ulong AttributesRoot, out string ObjectName, out string FullName, out NTSTATUS ObjectNameStatus))
+            if (!Instance.WinHelper.TryReadObjectAttributesName(ObjectAttributesPtr, out ulong AttributesRoot, out uint Attributes, out string ObjectName, out string FullName, out NTSTATUS ObjectNameStatus))
                 return ObjectNameStatus;
 
             if (string.IsNullOrEmpty(ObjectName) && AttributesRoot == 0)
@@ -29,7 +29,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 case WinSysHelper.ObjectDirectoryLookup.Failed:
                     return LookupStatus;
                 case WinSysHelper.ObjectDirectoryLookup.Found:
-                    return OpenModelledDirectory(Instance, DirectoryHandlePtr, DesiredAccess, Found);
+                    return OpenModelledDirectory(Instance, DirectoryHandlePtr, DesiredAccess, WinSysHelper.NewHandleFlagsOf(Attributes), Found);
             }
 
             if (!Instance.WinHelper.TryGetKnownObjectDirectoryHandle(FullName, out ulong OutHandle))
@@ -48,7 +48,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             return NTSTATUS.STATUS_SUCCESS;
         }
 
-        private static NTSTATUS OpenModelledDirectory(BinaryEmulator Instance, ulong DirectoryHandlePtr, AccessMask DesiredAccess, IHandleObject Found)
+        private static NTSTATUS OpenModelledDirectory(BinaryEmulator Instance, ulong DirectoryHandlePtr, AccessMask DesiredAccess, ObjectHandleFlags Flags, IHandleObject Found)
         {
             if (Found is not WinObjectDirectory Directory)
                 return NTSTATUS.STATUS_OBJECT_TYPE_MISMATCH;
@@ -56,7 +56,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (!WinSysHelper.TryGrantObjectAccess(DesiredAccess, WinSysHelper.ObjectAccessKind.Directory, Instance.WinHelper.GetGrantableAccess(Directory), out AccessMask Granted))
                 return NTSTATUS.STATUS_ACCESS_DENIED;
 
-            WinHandle Handle = Instance.WinHelper.OpenObjectHandle(Directory, Granted);
+            WinHandle Handle = Instance.WinHelper.OpenObjectHandle(Directory, Granted, Flags);
             if (!Instance.WinHelper.WritePointer(DirectoryHandlePtr, Handle.Handle))
             {
                 Instance.WinHelper.CloseHandle(Handle.Handle);

@@ -13,16 +13,11 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
         internal abstract string TypeName { get; }
 
-        internal NTSTATUS Insert(BinaryEmulator Instance, AccessMask Access, ulong HandlePtr)
+        internal NTSTATUS Insert(BinaryEmulator Instance, AccessMask Access, ulong HandlePtr, ObjectHandleFlags Flags = ObjectHandleFlags.None)
         {
             Name = $"{TypeName}_{Instance.WinHelper.GenerateAnonymousObjectId()}";
             Register(Instance);
-            WinHandle Handle = Instance.WinHelper.OpenObjectHandle(this, Access);
-            if (Instance.WinHelper.WritePointer(HandlePtr, Handle.Handle))
-                return NTSTATUS.STATUS_SUCCESS;
-
-            Instance.WinHelper.CloseHandle(Handle.Handle);
-            return NTSTATUS.STATUS_ACCESS_VIOLATION;
+            return Instance.WinHelper.PublishNewHandle(HandlePtr, Instance.WinHelper.OpenObjectHandle(this, Access, Flags).Handle);
         }
 
         // An object no handle names: the creator holds its one reference, and the last Unreference releases it.

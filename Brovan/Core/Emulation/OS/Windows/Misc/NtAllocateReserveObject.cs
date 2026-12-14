@@ -15,20 +15,18 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (Type > (uint)ReserveType.IoCompletion)
                 return NTSTATUS.STATUS_INVALID_PARAMETER;
 
+            NTSTATUS FlagsStatus = Instance.WinHelper.ReadNewHandleFlags(Instance.WinHelper.GetArg(1), out ObjectHandleFlags HandleFlags);
+            if (FlagsStatus != NTSTATUS.STATUS_SUCCESS)
+                return FlagsStatus;
+
             WinReserveObject Reserve = new WinReserveObject
             {
                 Name = Instance.WinHelper.GenerateAnonymousObjectName(Type == (uint)ReserveType.IoCompletion ? "IoCompletionReserve_" : "UserApcReserve_"),
                 Type = (ReserveType)Type,
             };
 
-            WinHandle Handle = Instance.WinHelper.OpenObjectHandle(Reserve, AccessMask.StandardRightsAll);
-            if (!Instance.WinHelper.WritePointer(ReserveHandlePtr, Handle.Handle))
-            {
-                Instance.WinHelper.CloseHandle(Handle.Handle);
-                return NTSTATUS.STATUS_ACCESS_VIOLATION;
-            }
-
-            return NTSTATUS.STATUS_SUCCESS;
+            WinHandle Handle = Instance.WinHelper.OpenObjectHandle(Reserve, AccessMask.StandardRightsAll, HandleFlags);
+            return Instance.WinHelper.PublishNewHandle(ReserveHandlePtr, Handle.Handle);
         }
     }
 }

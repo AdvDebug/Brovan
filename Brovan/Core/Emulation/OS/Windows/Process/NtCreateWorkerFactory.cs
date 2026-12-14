@@ -23,6 +23,10 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (!Instance.IsRegionMapped(WorkerFactoryHandlePtr, (uint)Instance.WinHelper.PointerSize))
                 return NTSTATUS.STATUS_ACCESS_VIOLATION;
 
+            NTSTATUS FlagsStatus = Instance.WinHelper.ReadNewHandleFlags(ObjectAttributesPtr, out ObjectHandleFlags HandleFlags);
+            if (FlagsStatus != NTSTATUS.STATUS_SUCCESS)
+                return FlagsStatus;
+
             WinIoCompletion Completion = Instance.WinHelper.HandleManager.GetObjectByHandle<WinIoCompletion>(IoCompletionHandle);
             if (Completion == null)
                 return NTSTATUS.STATUS_INVALID_HANDLE;
@@ -47,12 +51,9 @@ namespace Brovan.Core.Emulation.OS.Windows
             };
             Completion.Factory ??= Factory;
 
-            WinHandle Handle = Instance.WinHelper.HandleManager.AddHandle(Factory, (AccessMask)DesiredAccess);
+            WinHandle Handle = Instance.WinHelper.HandleManager.AddHandle(Factory, (AccessMask)DesiredAccess, HandleFlags);
 
-            if (!Instance.WinHelper.WritePointer(WorkerFactoryHandlePtr, Handle.Handle))
-                return NTSTATUS.STATUS_ACCESS_VIOLATION;
-
-            return NTSTATUS.STATUS_SUCCESS;
+            return Instance.WinHelper.PublishNewHandle(WorkerFactoryHandlePtr, Handle.Handle);
         }
     }
 }

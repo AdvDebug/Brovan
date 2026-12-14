@@ -6,56 +6,28 @@ namespace Brovan.Core.Emulation.OS.Windows
     {
         public NTSTATUS Handle(BinaryEmulator Instance)
         {
-            if (Instance._binary.Architecture == BinaryArchitecture.x64)
-            {
-                ulong WaitCompletionPacketHandlePtr = Instance.WinHelper.GetArg(0);
-                ulong DesiredAccess = (uint)Instance.WinHelper.GetArg(1);
-                ulong ObjectAttributes = Instance.WinHelper.GetArg(2);
+            ulong WaitCompletionPacketHandlePtr = Instance.WinHelper.GetArg(0);
+            AccessMask DesiredAccess = (AccessMask)(uint)Instance.WinHelper.GetArg(1);
+            ulong ObjectAttributesPtr = Instance.WinHelper.GetArg(2);
 
-                if (WaitCompletionPacketHandlePtr == 0)
-                    return NTSTATUS.STATUS_INVALID_PARAMETER;
-
-                if (!Instance.IsRegionMapped(WaitCompletionPacketHandlePtr, (uint)Instance.WinHelper.PointerSize))
-                    return NTSTATUS.STATUS_ACCESS_VIOLATION;
-
-                _ = ObjectAttributes;
-
-                WinWaitCompletionPacket Packet = new WinWaitCompletionPacket
-                {
-                    Name = Instance.WinHelper.GenerateAnonymousObjectName("WaitCompletionPacket_")
-                };
-
-                WinHandle Handle = Instance.WinHelper.HandleManager.AddHandle(Packet, (AccessMask)DesiredAccess);
-
-                if (!Instance.WinHelper.WritePointer(WaitCompletionPacketHandlePtr, Handle.Handle))
-                    return NTSTATUS.STATUS_ACCESS_VIOLATION;
-
-                return NTSTATUS.STATUS_SUCCESS;
-            }
-
-            uint WaitCompletionPacketHandlePtr32 = (uint)Instance.WinHelper.GetArg(0);
-            uint DesiredAccess32 = (uint)Instance.WinHelper.GetArg(1);
-            uint ObjectAttributes32 = (uint)Instance.WinHelper.GetArg(2);
-
-            if (WaitCompletionPacketHandlePtr32 == 0)
+            if (WaitCompletionPacketHandlePtr == 0)
                 return NTSTATUS.STATUS_INVALID_PARAMETER;
 
-            if (!Instance.IsRegionMapped(WaitCompletionPacketHandlePtr32, 4))
+            if (!Instance.IsRegionMapped(WaitCompletionPacketHandlePtr, (uint)Instance.WinHelper.PointerSize))
                 return NTSTATUS.STATUS_ACCESS_VIOLATION;
 
-            _ = ObjectAttributes32;
+            NTSTATUS FlagsStatus = Instance.WinHelper.ReadNewHandleFlags(ObjectAttributesPtr, out ObjectHandleFlags HandleFlags);
+            if (FlagsStatus != NTSTATUS.STATUS_SUCCESS)
+                return FlagsStatus;
 
-            WinWaitCompletionPacket Packet32 = new WinWaitCompletionPacket
+            WinWaitCompletionPacket Packet = new WinWaitCompletionPacket
             {
                 Name = Instance.WinHelper.GenerateAnonymousObjectName("WaitCompletionPacket_")
             };
 
-            WinHandle Handle32 = Instance.WinHelper.HandleManager.AddHandle(Packet32, (AccessMask)DesiredAccess32);
+            WinHandle Handle = Instance.WinHelper.HandleManager.AddHandle(Packet, DesiredAccess, HandleFlags);
 
-            if (!Instance._emulator.WriteMemory(WaitCompletionPacketHandlePtr32, (uint)Handle32.Handle))
-                return NTSTATUS.STATUS_ACCESS_VIOLATION;
-
-            return NTSTATUS.STATUS_SUCCESS;
+            return Instance.WinHelper.PublishNewHandle(WaitCompletionPacketHandlePtr, Handle.Handle);
         }
     }
 }

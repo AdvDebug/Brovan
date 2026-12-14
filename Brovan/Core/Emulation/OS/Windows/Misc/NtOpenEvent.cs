@@ -21,13 +21,12 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (!Instance.IsRegionMapped(EventHandlePtr, (uint)Instance.WinHelper.PointerSize))
                 return NTSTATUS.STATUS_ACCESS_VIOLATION;
 
-            if (!Instance.WinHelper.TryReadObjectAttributesName(ObjectAttributesPtr, out _, out _, out string FullName, out NTSTATUS ObjectNameStatus))
+            if (!Instance.WinHelper.TryReadObjectAttributesName(ObjectAttributesPtr, out _, out uint Attributes, out _, out string FullName, out NTSTATUS ObjectNameStatus))
                 return ObjectNameStatus;
 
             if (string.IsNullOrEmpty(FullName))
                 return NTSTATUS.STATUS_OBJECT_NAME_INVALID;
 
-            uint Attributes = Instance.WinHelper.ReadObjectAttributesFlags(ObjectAttributesPtr);
             if (!Instance.WinHelper.TryLookupNameForOpen(FullName, Attributes, out WinEvent? Ev, out NTSTATUS Status))
             {
                 if (Status == NTSTATUS.STATUS_OBJECT_NAME_NOT_FOUND && SharedObjectClient.Covers(Instance, FullName))
@@ -39,12 +38,9 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return Status;
             }
 
-            WinHandle Handle = Instance.WinHelper.OpenObjectHandle(Ev, (AccessMask)(uint)DesiredAccess);
+            WinHandle Handle = Instance.WinHelper.OpenObjectHandle(Ev, (AccessMask)(uint)DesiredAccess, WinSysHelper.NewHandleFlagsOf(Attributes));
 
-            if (!Instance.WinHelper.WritePointer(EventHandlePtr, Handle.Handle))
-                return NTSTATUS.STATUS_ACCESS_VIOLATION;
-
-            return NTSTATUS.STATUS_SUCCESS;
+            return Instance.WinHelper.PublishNewHandle(EventHandlePtr, Handle.Handle);
         }
     }
 }

@@ -44,13 +44,17 @@ namespace Brovan.Core.Emulation.OS.Windows
             return Port == null || Port.Fallback ? AlpcMessaging.FindSessionPort(Instance, PortName) ?? Port : Port;
         }
 
-        // NtAlpcConnectPort and NtAlpcConnectPortEx share the arguments in slots 3, 4, 6, 7 and 10.
+        // NtAlpcConnectPort and NtAlpcConnectPortEx share the arguments in slots 2, 3, 4, 6, 7 and 10.
         internal static NTSTATUS Connect(BinaryEmulator Instance, ulong PortHandlePtr, WinPort Port)
         {
-            if (Port.IsServer || Port.IsRemote)
-                return AlpcMessaging.ConnectGuest(Instance, Port, PortHandlePtr, Instance.WinHelper.GetArg(3), (uint)Instance.WinHelper.GetArg(4), Instance.WinHelper.GetArg(6), Instance.WinHelper.GetArg(7), Instance.WinHelper.GetArg(10));
+            NTSTATUS FlagsStatus = Instance.WinHelper.ReadNewHandleFlags(Instance.WinHelper.GetArg(2), out ObjectHandleFlags Flags);
+            if (FlagsStatus != NTSTATUS.STATUS_SUCCESS)
+                return FlagsStatus;
 
-            WinHandle Handle = Instance.WinHelper.OpenObjectHandle(Port, AccessMask.StandardRightsAll);
+            if (Port.IsServer || Port.IsRemote)
+                return AlpcMessaging.ConnectGuest(Instance, Port, PortHandlePtr, Flags, Instance.WinHelper.GetArg(3), (uint)Instance.WinHelper.GetArg(4), Instance.WinHelper.GetArg(6), Instance.WinHelper.GetArg(7), Instance.WinHelper.GetArg(10));
+
+            WinHandle Handle = Instance.WinHelper.OpenObjectHandle(Port, AccessMask.StandardRightsAll, Flags);
 
             if (!Instance.WinHelper.WritePointer(PortHandlePtr, Handle.Handle))
                 return NTSTATUS.STATUS_ACCESS_VIOLATION;

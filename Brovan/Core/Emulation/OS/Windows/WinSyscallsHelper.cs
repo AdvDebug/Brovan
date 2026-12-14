@@ -1049,15 +1049,19 @@ namespace Brovan.Core.Emulation.OS.Windows
         }
 
         public bool TryReadObjectAttributesName(ulong ObjectAttributesPtr, out ulong RootDirectory, out string Name, out string FullName, out NTSTATUS Status)
+            => TryReadObjectAttributesName(ObjectAttributesPtr, out RootDirectory, out _, out Name, out FullName, out Status);
+
+        public bool TryReadObjectAttributesName(ulong ObjectAttributesPtr, out ulong RootDirectory, out uint Attributes, out string Name, out string FullName, out NTSTATUS Status)
         {
             if (PointerSize == 8)
             {
-                bool Ok64 = TryReadObjectAttributesName64(ObjectAttributesPtr, out OBJECT_ATTRIBUTES64 Attributes, out Name, out FullName, out Status);
-                RootDirectory = Attributes.RootDirectory;
+                bool Ok64 = TryReadObjectAttributesName64(ObjectAttributesPtr, out OBJECT_ATTRIBUTES64 Captured, out Name, out FullName, out Status);
+                RootDirectory = Captured.RootDirectory;
+                Attributes = Captured.Attributes;
                 return Ok64;
             }
 
-            bool Ok32 = TryReadObjectAttributesName32((uint)ObjectAttributesPtr, out uint Root32, out _, out Name, out FullName, out Status);
+            bool Ok32 = TryReadObjectAttributesName32((uint)ObjectAttributesPtr, out uint Root32, out _, out Attributes, out Name, out FullName, out Status);
             RootDirectory = Root32;
             return Ok32;
         }
@@ -1144,6 +1148,26 @@ namespace Brovan.Core.Emulation.OS.Windows
             return Flags;
         }
 
+        // NT: only OBJ_INHERIT from object attributes or a user-mode HandleAttributes reaches the new handle.
+        internal static ObjectHandleFlags NewHandleFlagsOf(uint Attributes) =>
+            (Attributes & OBJ_INHERIT) != 0 ? ObjectHandleFlags.Inherit : ObjectHandleFlags.None;
+
+        internal NTSTATUS ReadNewHandleFlags(ulong ObjectAttributesPtr, out ObjectHandleFlags Flags)
+        {
+            NTSTATUS Status = ReadObjectAttributes(ObjectAttributesPtr, out _, out _, out _, out uint Attributes);
+            Flags = NewHandleFlagsOf(Attributes);
+            return Status;
+        }
+
+        internal NTSTATUS PublishNewHandle(ulong HandlePtr, ulong Handle, NTSTATUS Success = NTSTATUS.STATUS_SUCCESS)
+        {
+            if (Emulator.IsAccessible(HandlePtr, (ulong)PointerSize, true) && WritePointer(HandlePtr, Handle))
+                return Success;
+
+            CloseHandle(Handle);
+            return NTSTATUS.STATUS_ACCESS_VIOLATION;
+        }
+
         public NTSTATUS ReadObjectAttributes(ulong ObjectAttributesPtr, out uint Length, out ulong RootDirectory, out ulong ObjectName, out uint Attributes)
         {
             Length = 0;
@@ -1159,7 +1183,8 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return NTSTATUS.STATUS_DATATYPE_MISALIGNMENT;
 
             Span<byte> Raw = stackalloc byte[0x30];
-            if (!Emulator.ReadMemory(ObjectAttributesPtr, Raw.Slice(0, Is64 ? 0x30 : 0x18)))
+            Raw = Raw.Slice(0, Is64 ? 0x30 : 0x18);
+            if (!Emulator.IsAccessible(ObjectAttributesPtr, (ulong)Raw.Length, false) || !Emulator.ReadMemory(ObjectAttributesPtr, Raw))
                 return NTSTATUS.STATUS_ACCESS_VIOLATION;
 
             Length = BinaryPrimitives.ReadUInt32LittleEndian(Raw);
@@ -1241,11 +1266,6 @@ namespace Brovan.Core.Emulation.OS.Windows
                 FullName = ResolveObjectNameWithRootDirectory(RootDirectory, Name) ?? Name;
 
             return NTSTATUS.STATUS_SUCCESS;
-        }
-
-        public uint ReadObjectAttributesFlags(ulong ObjectAttributesPtr)
-        {
-            return ObjectAttributesPtr == 0 ? 0 : Emulator._emulator.ReadMemoryUInt(ObjectAttributesPtr + (PointerSize == 8 ? 0x18UL : 0x0CUL));
         }
 
         public ulong ReadPointer(ulong Address) => ReadPointer(Address, (uint)PointerSize);
@@ -1467,10 +1487,11 @@ namespace Brovan.Core.Emulation.OS.Windows
             return true;
         }
 
-        public bool TryReadObjectAttributesName32(uint ObjectAttributesPtr, out uint RootDirectory, out uint ObjectName, out string Name, out string FullName, out NTSTATUS Status)
+        public bool TryReadObjectAttributesName32(uint ObjectAttributesPtr, out uint RootDirectory, out uint ObjectName, out uint Attributes, out string Name, out string FullName, out NTSTATUS Status)
         {
             RootDirectory = 0;
             ObjectName = 0;
+            Attributes = 0;
             Name = string.Empty;
             FullName = string.Empty;
             Status = NTSTATUS.STATUS_SUCCESS;
@@ -1490,6 +1511,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             RootDirectory = BinaryPrimitives.ReadUInt32LittleEndian(Raw.Slice(0x04));
             ObjectName = BinaryPrimitives.ReadUInt32LittleEndian(Raw.Slice(0x08));
+            Attributes = BinaryPrimitives.ReadUInt32LittleEndian(Raw.Slice(0x0C));
 
             if (ObjectName == 0)
             {
@@ -1911,11 +1933,12 @@ namespace Brovan.Core.Emulation.OS.Windows
         /// Resolves a registry OBJECT_ATTRIBUTES value to a full NT registry path.
         /// </summary>
         public bool TryResolveRegistryObjectPath(ulong ObjectAttributesPtr, NTSTATUS MemoryFailureStatus, NTSTATUS EmptyPathStatus, NTSTATUS InvalidRootStatus,
-            out string KeyPath, out string ParentPath, out NTSTATUS Status)
+            out string KeyPath, out string ParentPath, out NTSTATUS Status, out uint ObjectAttributes)
         {
             KeyPath = string.Empty;
             ParentPath = null;
             Status = NTSTATUS.STATUS_SUCCESS;
+            ObjectAttributes = 0;
 
             if (ObjectAttributesPtr == 0)
             {
@@ -1936,6 +1959,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
                 RootDirectory = Attributes.RootDirectory;
                 ObjectNamePtr = Attributes.ObjectName;
+                ObjectAttributes = Attributes.Attributes;
             }
             else
             {
@@ -1948,6 +1972,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
                 RootDirectory = BinaryPrimitives.ReadUInt32LittleEndian(Raw.Slice(0x04));
                 ObjectNamePtr = BinaryPrimitives.ReadUInt32LittleEndian(Raw.Slice(0x08));
+                ObjectAttributes = BinaryPrimitives.ReadUInt32LittleEndian(Raw.Slice(0x0C));
             }
 
             if (ObjectNamePtr == 0)
@@ -2697,9 +2722,9 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         internal void AddConsoleStandardHandles()
         {
-            STD_IN ??= HandleManager.AddHandle(CreateStandardHandleFile(HostStreamKind.Input), AccessMask.FileReadData);
-            STD_OUT ??= HandleManager.AddHandle(CreateStandardHandleFile(HostStreamKind.Output), AccessMask.FileWriteData);
-            STD_ERR ??= HandleManager.AddHandle(CreateStandardHandleFile(HostStreamKind.Error), AccessMask.FileWriteData);
+            STD_IN ??= HandleManager.AddHandle(CreateStandardHandleFile(HostStreamKind.Input), AccessMask.FileReadData, ObjectHandleFlags.Inherit);
+            STD_OUT ??= HandleManager.AddHandle(CreateStandardHandleFile(HostStreamKind.Output), AccessMask.FileWriteData, ObjectHandleFlags.Inherit);
+            STD_ERR ??= HandleManager.AddHandle(CreateStandardHandleFile(HostStreamKind.Error), AccessMask.FileWriteData, ObjectHandleFlags.Inherit);
         }
 
         internal static WinFile CreateConsoleObject(ConsoleObjectKind Kind)
@@ -5885,13 +5910,13 @@ namespace Brovan.Core.Emulation.OS.Windows
             return Access;
         }
 
-        public WinHandle OpenProcessHandle(uint PID, AccessMask Permissions)
+        public WinHandle OpenProcessHandle(uint PID, AccessMask Permissions, ObjectHandleFlags Flags = ObjectHandleFlags.None)
         {
             WinProcess Process = WinProcesses.FirstOrDefault(p => p.PID == PID);
             if (Process == null)
                 return new WinHandle();
 
-            return HandleManager.AddHandle(Process, ProcessOpenRights(Permissions));
+            return HandleManager.AddHandle(Process, ProcessOpenRights(Permissions), Flags);
         }
 
         public WinProcess? GetProcessByHandle(ulong Handle, AccessMask Purpose)
@@ -10366,14 +10391,14 @@ namespace Brovan.Core.Emulation.OS.Windows
             return KeyPtr == 0 || TryReadUInt32(KeyPtr, out Key) ? NTSTATUS.STATUS_SUCCESS : NTSTATUS.STATUS_ACCESS_VIOLATION;
         }
 
-        public WinHandle CreateMutexHandle(string? Name, AccessMask Permissions)
+        public WinHandle CreateMutexHandle(string? Name, AccessMask Permissions, ObjectHandleFlags Flags = ObjectHandleFlags.None)
         {
             WinMutex Mutex = new WinMutex { Name = string.IsNullOrEmpty(Name) ? GenerateAnonymousObjectName("Mutant_") : Name, Signaled = true };
             WinMutexes.Add(Mutex);
             if (!string.IsNullOrEmpty(Name))
                 AddNamedObject(Mutex);
 
-            return OpenObjectHandle(Mutex, Permissions);
+            return OpenObjectHandle(Mutex, Permissions, Flags);
         }
 
         public WinMutex? GetMutexByHandle(ulong Handle, AccessMask Purpose)
@@ -11757,7 +11782,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             return OpenRegistryKey(NtPath, Permissions, Emulator.IsX86Guest);
         }
 
-        internal WinHandle OpenRegistryKey(string NtPath, AccessMask Permissions, bool Wow64View)
+        internal WinHandle OpenRegistryKey(string NtPath, AccessMask Permissions, bool Wow64View, ObjectHandleFlags Flags = ObjectHandleFlags.None)
         {
             WinRegKey RegKey = ResolveRegistryKey(NtPath, Wow64View);
             if (RegKey == null)
@@ -11765,7 +11790,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             // A key open grants every right it asks for, with the generic rights mapped to key rights.
             TryGrantObjectAccess(Permissions, ObjectAccessKind.Key, AccessMask.KeyAllAccess, out AccessMask Granted);
-            WinHandle Handle = HandleManager.AddHandle(RegKey, Granted);
+            WinHandle Handle = HandleManager.AddHandle(RegKey, Granted, Flags);
 
             RegKey.AppHive = RegKey.Hive?.App;
             if (RegKey.AppHive != null)
@@ -11906,16 +11931,16 @@ namespace Brovan.Core.Emulation.OS.Windows
             RegistryGeneration++;
         }
 
-        public WinHandle CreateEventHandle(string? Name, uint EventType, bool InitialState, AccessMask Permissions)
+        public WinHandle CreateEventHandle(string? Name, uint EventType, bool InitialState, AccessMask Permissions, ObjectHandleFlags Flags = ObjectHandleFlags.None)
         {
             WinEvent Ev = new WinEvent { Name = string.IsNullOrEmpty(Name) ? GenerateAnonymousObjectName("Event_") : Name, Signaled = InitialState, EventType = EventType };
             if (!string.IsNullOrEmpty(Name))
                 AddNamedObject(Ev);
 
-            return OpenObjectHandle(Ev, Permissions);
+            return OpenObjectHandle(Ev, Permissions, Flags);
         }
 
-        public WinHandle CreateTimerHandle(string? Name, TIMER_TYPE TimerType, AccessMask Permissions)
+        public WinHandle CreateTimerHandle(string? Name, TIMER_TYPE TimerType, AccessMask Permissions, ObjectHandleFlags Flags = ObjectHandleFlags.None)
         {
             WinTimer Timer = new WinTimer
             {
@@ -11928,7 +11953,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (!string.IsNullOrEmpty(Name))
                 AddNamedObject(Timer);
 
-            return OpenObjectHandle(Timer, Permissions);
+            return OpenObjectHandle(Timer, Permissions, Flags);
         }
 
         public WinHandle CreateIRTimerHandle(uint Attributes, AccessMask Permissions)
@@ -11953,13 +11978,13 @@ namespace Brovan.Core.Emulation.OS.Windows
             return ReferenceObjectByHandle(Handle, Purpose, out WinEvent Event) == NTSTATUS.STATUS_SUCCESS ? Event : null;
         }
 
-        public WinHandle CreateJobHandle(string? Name, AccessMask Permissions)
+        public WinHandle CreateJobHandle(string? Name, AccessMask Permissions, ObjectHandleFlags Flags = ObjectHandleFlags.None)
         {
             WinJob Job = new WinJob { Name = string.IsNullOrEmpty(Name) ? GenerateAnonymousObjectName("Job_") : Name };
             if (!string.IsNullOrEmpty(Name))
                 AddNamedObject(Job);
 
-            return OpenObjectHandle(Job, Permissions);
+            return OpenObjectHandle(Job, Permissions, Flags);
         }
 
         public WinJob? GetJobByHandle(ulong Handle, AccessMask Purpose)
@@ -12141,7 +12166,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             return Process.Remote != null ? !Process.Remote.HasExited : Process.ExitTime == 0;
         }
 
-        public WinHandle CreateSemaphoreHandle(string? Name, int InitialCount, int MaximumCount, AccessMask Permissions)
+        public WinHandle CreateSemaphoreHandle(string? Name, int InitialCount, int MaximumCount, AccessMask Permissions, ObjectHandleFlags Flags = ObjectHandleFlags.None)
         {
             WinSemaphore Semaphore = new WinSemaphore
             {
@@ -12153,7 +12178,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (!string.IsNullOrEmpty(Name))
                 AddNamedObject(Semaphore);
 
-            return OpenObjectHandle(Semaphore, Permissions);
+            return OpenObjectHandle(Semaphore, Permissions, Flags);
         }
 
         public WinSemaphore? GetSemaphoreByHandle(ulong Handle, AccessMask Purpose)

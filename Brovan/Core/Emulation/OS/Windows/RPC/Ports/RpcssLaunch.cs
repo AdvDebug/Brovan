@@ -320,7 +320,13 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
             }
 
             LaunchRequest Starting = Request.ImagePath != null ? Request : Request with { ImagePath = GuestProcessLauncher.FindImage(Request.CommandLine) };
-            if (!GuestProcessLauncher.TryStart(Starting, (_, Identity) => ProcessInheritance.BuildWithoutHandles(Identity, Starting.StartSuspended, Starting.ParentProcessId), out Started, out NTSTATUS Refused))
+            GuestProcessLauncher.InheritRecordBuilder InheritRecordFor = (uint _, byte[] Identity, out NTSTATUS Refusal) =>
+            {
+                Refusal = NTSTATUS.STATUS_SUCCESS;
+                return ProcessInheritance.BuildWithoutHandles(Identity, Starting.StartSuspended, Starting.ParentProcessId);
+            };
+
+            if (!GuestProcessLauncher.TryStart(Starting, InheritRecordFor, out Started, out NTSTATUS Refused))
             {
                 Fail(LaunchFailure(Refused));
                 return;

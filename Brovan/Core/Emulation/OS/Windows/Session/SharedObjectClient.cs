@@ -174,13 +174,14 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (InitialOwner && Instance.CurrentThread != null)
                 WinEmulatedThread.GetState(Instance.CurrentThread).UsesSharedObjects = true;
 
+            ObjectHandleFlags Flags = WinSysHelper.NewHandleFlagsOf(Attributes);
             BeginName(FullName);
             return RemoteCalls.Start(Instance, new SharedObjectCall(SessionOperation.ObjectCreateOrOpen, 0, 0, Input, OpenAnswerBytes,
                 (Instance, Call, Status, Result, Answer) =>
                 {
                     try
                     {
-                        return Install(Instance, Call, Status, Result == 1 ? Shadow! : FullName, Access, HandlePtr, Answer);
+                        return Install(Instance, Call, Status, Result == 1 ? Shadow! : FullName, Access, Flags, HandlePtr, Answer);
                     }
                     finally
                     {
@@ -486,7 +487,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 Wait.Complete(Instance, Status);
         }
 
-        private static NTSTATUS Install(BinaryEmulator Instance, SharedObjectCall Call, NTSTATUS Status, string Name, AccessMask Access, ulong HandlePtr,
+        private static NTSTATUS Install(BinaryEmulator Instance, SharedObjectCall Call, NTSTATUS Status, string Name, AccessMask Access, ObjectHandleFlags Flags, ulong HandlePtr,
             ReadOnlySpan<byte> Answer)
         {
             if (Status != NTSTATUS.STATUS_SUCCESS && Status != NTSTATUS.STATUS_OBJECT_NAME_EXISTS)
@@ -521,7 +522,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 Instance.WinHelper.AddNamedObject(Proxy);
             }
 
-            WinHandle Handle = Instance.WinHelper.OpenObjectHandle(Proxy, Access);
+            WinHandle Handle = Instance.WinHelper.OpenObjectHandle(Proxy, Access, Flags);
             PostReservation(Instance, SessionOperation.ObjectCommit, Reservation);
             if (Instance.WinHelper.WritePointer(HandlePtr, Handle.Handle))
                 return Status;

@@ -35,23 +35,21 @@ namespace Brovan.Core.Emulation.OS.Windows
                     return Status;
 
                 AccessMask Permissions = (AccessMask)(uint)DesiredAccess;
+                ObjectHandleFlags Flags = WinSysHelper.NewHandleFlagsOf(Attributes);
                 if (Existing == null && SharedObjectClient.Covers(Instance, Name))
                 {
                     return SharedObjectClient.CheckKind(Instance, Name, Attributes, false, () =>
                     {
-                        WinHandle Created = Instance.WinHelper.CreateEventHandle(Name, EventType, InitialState, Permissions);
-                        return Instance.WinHelper.WritePointer(EventHandlePtr, Created.Handle) ? NTSTATUS.STATUS_SUCCESS : NTSTATUS.STATUS_ACCESS_VIOLATION;
+                        WinHandle Created = Instance.WinHelper.CreateEventHandle(Name, EventType, InitialState, Permissions, Flags);
+                        return Instance.WinHelper.PublishNewHandle(EventHandlePtr, Created.Handle);
                     });
                 }
 
                 WinHandle Handle = Existing != null
-                    ? Instance.WinHelper.OpenObjectHandle(Existing, Permissions)
-                    : Instance.WinHelper.CreateEventHandle(Name, EventType, InitialState, Permissions);
+                    ? Instance.WinHelper.OpenObjectHandle(Existing, Permissions, Flags)
+                    : Instance.WinHelper.CreateEventHandle(Name, EventType, InitialState, Permissions, Flags);
 
-                if (!Instance.WinHelper.WritePointer(EventHandlePtr, Handle.Handle))
-                    return NTSTATUS.STATUS_ACCESS_VIOLATION;
-
-                return Status;
+                return Instance.WinHelper.PublishNewHandle(EventHandlePtr, Handle.Handle, Status);
             }
         }
     }

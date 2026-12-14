@@ -85,6 +85,10 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (!Instance.IsRegionMapped(ThreadHandlePtr, (uint)Instance.WinHelper.PointerSize))
                 return NTSTATUS.STATUS_ACCESS_VIOLATION;
 
+            NTSTATUS FlagsStatus = Instance.WinHelper.ReadNewHandleFlags(Instance.WinHelper.GetArg(2), out ObjectHandleFlags HandleFlags);
+            if (FlagsStatus != NTSTATUS.STATUS_SUCCESS)
+                return FlagsStatus;
+
             if (StartRoutine == 0)
                 return NTSTATUS.STATUS_INVALID_PARAMETER;
 
@@ -116,7 +120,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                         ThreadId = RemoteThreadId,
                     };
 
-                    WinHandle RemoteHandle = Instance.WinHelper.HandleManager.AddHandle(Remote, (AccessMask)(uint)DesiredAccess);
+                    WinHandle RemoteHandle = Instance.WinHelper.HandleManager.AddHandle(Remote, (AccessMask)(uint)DesiredAccess, HandleFlags);
 
                     if (!Instance.WinHelper.WritePointer(ThreadHandlePtr, RemoteHandle.Handle))
                         return NTSTATUS.STATUS_ACCESS_VIOLATION;
@@ -151,7 +155,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 Instance.WinHelper.ApplyThreadBasePriority(NewThread);
 
             AccessMask Permissions = (AccessMask)(uint)DesiredAccess;
-            WinHandle Handle = Instance.WinHelper.HandleManager.AddHandle(NewThread, Permissions);
+            WinHandle Handle = Instance.WinHelper.HandleManager.AddHandle(NewThread, Permissions, HandleFlags);
 
             if (!Instance.WinHelper.WritePointer(ThreadHandlePtr, Handle.Handle))
                 return NTSTATUS.STATUS_ACCESS_VIOLATION;

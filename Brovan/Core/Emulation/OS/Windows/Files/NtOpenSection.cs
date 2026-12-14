@@ -22,7 +22,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (!Instance.IsRegionMapped(SectionHandlePtr, (uint)Instance.WinHelper.PointerSize))
                 return NTSTATUS.STATUS_ACCESS_VIOLATION;
 
-            if (!Instance.WinHelper.TryReadObjectAttributesName(ObjectAttributesPtr, out ulong AttributesRoot, out string Name, out string FullName, out NTSTATUS ObjectNameStatus))
+            if (!Instance.WinHelper.TryReadObjectAttributesName(ObjectAttributesPtr, out ulong AttributesRoot, out uint OpenAttributes, out string Name, out string FullName, out NTSTATUS ObjectNameStatus))
                 return ObjectNameStatus;
 
             if (string.IsNullOrEmpty(Name))
@@ -50,7 +50,6 @@ namespace Brovan.Core.Emulation.OS.Windows
                 SectionPageProtection = PAGE_EXECUTE_READ;
             }
 
-            uint OpenAttributes = Instance.WinHelper.ReadObjectAttributesFlags(ObjectAttributesPtr);
             bool Inherit = (OpenAttributes & WinSysHelper.OBJ_INHERIT) != 0;
 
             if (!Instance.WinHelper.TryLookupNameForOpen(FullName, OpenAttributes, out WinSection? Existing, out NTSTATUS Lookup) &&

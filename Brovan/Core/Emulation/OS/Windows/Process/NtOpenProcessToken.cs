@@ -6,10 +6,10 @@ namespace Brovan.Core.Emulation.OS.Windows
     {
         public NTSTATUS Handle(BinaryEmulator Instance)
         {
-            return Open(Instance, 2);
+            return Open(Instance, 0, 2);
         }
 
-        internal static NTSTATUS Open(BinaryEmulator Instance, int TokenHandleArgIndex)
+        internal static NTSTATUS Open(BinaryEmulator Instance, uint HandleAttributes, int TokenHandleArgIndex)
         {
             ulong ProcessHandle = Instance.WinHelper.GetArg(0);
             AccessMask DesiredAccess = (AccessMask)(uint)Instance.WinHelper.GetArg(1);
@@ -25,7 +25,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (DesiredAccess == AccessMask.None || !Instance.WinHelper.OwnsAccountOf(TargetProcess.RunningUser))
                 return NTSTATUS.STATUS_ACCESS_DENIED;
 
-            WinHandle Handle = Instance.WinHelper.HandleManager.AddHandle(TargetProcess.GetPrimaryToken(), MapDesiredTokenAccess(DesiredAccess));
+            WinHandle Handle = Instance.WinHelper.HandleManager.AddHandle(TargetProcess.GetPrimaryToken(), MapDesiredTokenAccess(DesiredAccess), WinSysHelper.NewHandleFlagsOf(HandleAttributes));
             if (!Instance.WinHelper.WritePointer(TokenHandlePtr, Handle.Handle))
             {
                 Instance.WinHelper.CloseHandle(Handle.Handle);

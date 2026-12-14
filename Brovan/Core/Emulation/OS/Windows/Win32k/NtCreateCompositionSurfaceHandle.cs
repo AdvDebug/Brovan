@@ -8,7 +8,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             AccessMask DesiredAccess = (AccessMask)(uint)Instance.WinHelper.GetArg(1);
             ulong HandlePtr = Instance.WinHelper.GetArg(2);
 
-            NTSTATUS Status = Instance.WinHelper.ReadCreateObjectName(AttributesPtr, out string Name, out _);
+            NTSTATUS Status = Instance.WinHelper.ReadCreateObjectName(AttributesPtr, out string Name, out uint Attributes);
             if (Status != NTSTATUS.STATUS_SUCCESS)
                 return Status;
 
@@ -18,7 +18,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             if (HandlePtr == 0)
                 return NTSTATUS.STATUS_INVALID_PARAMETER;
 
-            return new DxgkCompositionSurface().Insert(Instance, DesiredAccess, HandlePtr);
+            return new DxgkCompositionSurface().Insert(Instance, DesiredAccess, HandlePtr, WinSysHelper.NewHandleFlagsOf(Attributes));
         }
     }
 }

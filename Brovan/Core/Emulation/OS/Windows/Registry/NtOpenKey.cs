@@ -23,7 +23,8 @@ namespace Brovan.Core.Emulation.OS.Windows
                 NTSTATUS.STATUS_INVALID_HANDLE,
                 out string KeyPath,
                 out string ParentPath,
-                out NTSTATUS Status))
+                out NTSTATUS Status,
+                out uint Attributes))
             {
                 return Status;
             }
@@ -31,7 +32,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             if ((Instance.Settings.Flags & LogFlags.Syscall) != 0)
                 Instance.TriggerEventMessage($"[+] NtOpenKey Running with the KeyPath: {KeyPath}", LogFlags.Syscall);
 
-            WinHandle Handle = Instance.WinHelper.OpenRegistryKey(KeyPath, DesiredAccess, Instance.WinHelper.OpensInWow64View(DesiredAccess, ParentPath));
+            WinHandle Handle = Instance.WinHelper.OpenRegistryKey(KeyPath, DesiredAccess, Instance.WinHelper.OpensInWow64View(DesiredAccess, ParentPath), WinSysHelper.NewHandleFlagsOf(Attributes));
             if (Handle != null && Handle.Handle != 0)
             {
                 if (!Instance.WinHelper.WritePointer(HandlePtr, Handle.Handle))

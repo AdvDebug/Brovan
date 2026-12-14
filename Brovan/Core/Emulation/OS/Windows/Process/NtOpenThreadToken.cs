@@ -34,7 +34,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (CallerToken != null && CallerToken.ImpersonationLevel < SecurityImpersonationLevel.SecurityImpersonation)
                 return NTSTATUS.STATUS_BAD_IMPERSONATION_LEVEL;
 
-            ObjectHandleFlags Flags = (HandleAttributes & WinSysHelper.OBJ_INHERIT) != 0 ? ObjectHandleFlags.Inherit : ObjectHandleFlags.None;
+            ObjectHandleFlags Flags = WinSysHelper.NewHandleFlagsOf(HandleAttributes);
             WinHandle Handle = Helper.HandleManager.AddHandle(Token, MapDesiredTokenAccess((AccessMask)DesiredAccess) | AccessMask.TokenDuplicate, Flags);
 
             if (!Helper.WritePointer(TokenHandlePtr, Handle.Handle))

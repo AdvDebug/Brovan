@@ -19,7 +19,16 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (!ConnectionPort.IsServer)
                 return NTSTATUS.STATUS_INVALID_PORT_HANDLE;
 
-            return AlpcMessaging.Accept(Instance, ConnectionPort, PortHandlePtr, Flags, PortAttributesPtr, PortContext, ConnectionRequestPtr, AcceptConnection);
+            // NT reads the object attributes only to create the port of an accepted connection.
+            ObjectHandleFlags HandleFlags = ObjectHandleFlags.None;
+            if (AcceptConnection)
+            {
+                NTSTATUS FlagsStatus = Instance.WinHelper.ReadNewHandleFlags(Instance.WinHelper.GetArg(3), out HandleFlags);
+                if (FlagsStatus != NTSTATUS.STATUS_SUCCESS)
+                    return FlagsStatus;
+            }
+
+            return AlpcMessaging.Accept(Instance, ConnectionPort, PortHandlePtr, HandleFlags, Flags, PortAttributesPtr, PortContext, ConnectionRequestPtr, AcceptConnection);
         }
     }
 }

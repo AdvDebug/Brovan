@@ -31,7 +31,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                     return NTSTATUS.STATUS_ACCESS_VIOLATION;
             }
 
-            if (!Instance.WinHelper.TryResolveRegistryObjectPath(ObjectAttributesPtr, NTSTATUS.STATUS_ACCESS_VIOLATION, NTSTATUS.STATUS_INVALID_PARAMETER, NTSTATUS.STATUS_INVALID_PARAMETER, out string KeyPath, out string ParentPath, out NTSTATUS Status))
+            if (!Instance.WinHelper.TryResolveRegistryObjectPath(ObjectAttributesPtr, NTSTATUS.STATUS_ACCESS_VIOLATION, NTSTATUS.STATUS_INVALID_PARAMETER, NTSTATUS.STATUS_INVALID_PARAMETER, out string KeyPath, out string ParentPath, out NTSTATUS Status, out uint Attributes))
             {
                 return Status;
             }
@@ -53,7 +53,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return NTSTATUS.STATUS_OBJECT_PATH_NOT_FOUND;
             }
 
-            WinHandle Handle = Instance.WinHelper.OpenRegistryKey(KeyPath, DesiredAccess, Wow64View);
+            WinHandle Handle = Instance.WinHelper.OpenRegistryKey(KeyPath, DesiredAccess, Wow64View, WinSysHelper.NewHandleFlagsOf(Attributes));
             if (Handle == null || Handle.Handle == 0)
                 return NTSTATUS.STATUS_OBJECT_NAME_NOT_FOUND;
 

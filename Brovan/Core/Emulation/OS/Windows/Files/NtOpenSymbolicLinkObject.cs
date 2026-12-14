@@ -18,7 +18,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (!Instance.IsRegionMapped(LinkHandlePtr, (uint)Instance.WinHelper.PointerSize))
                 return NTSTATUS.STATUS_ACCESS_VIOLATION;
 
-            if (!Instance.WinHelper.TryReadObjectAttributesName(ObjectAttributesPtr, out ulong AttributesRoot, out string Name, out string FullName, out NTSTATUS ObjectNameStatus))
+            if (!Instance.WinHelper.TryReadObjectAttributesName(ObjectAttributesPtr, out ulong AttributesRoot, out uint Attributes, out string Name, out string FullName, out NTSTATUS ObjectNameStatus))
                 return ObjectNameStatus;
 
             if (string.IsNullOrEmpty(Name) && AttributesRoot == 0)
@@ -55,7 +55,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (!WinSysHelper.TryGrantObjectAccess(DesiredAccess, WinSysHelper.ObjectAccessKind.SymbolicLink, Grantable, out AccessMask Granted))
                 return NTSTATUS.STATUS_ACCESS_DENIED;
 
-            WinHandle Handle = Instance.WinHelper.OpenObjectHandle(LinkObj, Granted);
+            WinHandle Handle = Instance.WinHelper.OpenObjectHandle(LinkObj, Granted, WinSysHelper.NewHandleFlagsOf(Attributes));
             if (!Instance.WinHelper.WritePointer(LinkHandlePtr, Handle.Handle))
             {
                 Instance.WinHelper.CloseHandle(Handle.Handle);

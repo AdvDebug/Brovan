@@ -34,10 +34,10 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (CreateDisposition != FILE_CREATE && CreateDisposition != FILE_OPEN_IF)
                 return NTSTATUS.STATUS_INVALID_PARAMETER;
 
-            if (!Instance.WinHelper.TryReadObjectAttributesName(ObjectAttributesPtr, out ulong RootDirectory, out string Name, out string FullName, out NTSTATUS ObjectNameStatus))
+            if (!Instance.WinHelper.TryReadObjectAttributesName(ObjectAttributesPtr, out ulong RootDirectory, out uint Attributes, out string Name, out string FullName, out NTSTATUS ObjectNameStatus))
                 return ObjectNameStatus;
 
-            bool Inherit = (Instance.WinHelper.ReadObjectAttributesFlags(ObjectAttributesPtr) & WinSysHelper.OBJ_INHERIT) != 0;
+            bool Inherit = (Attributes & WinSysHelper.OBJ_INHERIT) != 0;
 
             string GuestPath;
             GuestNamedPipe Related = RootDirectory == 0 ? null : Instance.WinHelper.HandleManager.GetObjectByHandle<WinFile>(RootDirectory)?.Pipe;

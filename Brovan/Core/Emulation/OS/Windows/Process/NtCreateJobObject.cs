@@ -23,14 +23,12 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (!Instance.WinHelper.TryLookupNameForCreate(Name, Attributes, out WinJob? Existing, out Status))
                 return Status;
 
+            ObjectHandleFlags Flags = WinSysHelper.NewHandleFlagsOf(Attributes);
             WinHandle Handle = Existing != null
-                ? Instance.WinHelper.OpenObjectHandle(Existing, Permissions)
-                : Instance.WinHelper.CreateJobHandle(Name, Permissions);
+                ? Instance.WinHelper.OpenObjectHandle(Existing, Permissions, Flags)
+                : Instance.WinHelper.CreateJobHandle(Name, Permissions, Flags);
 
-            if (!Instance.WinHelper.WritePointer(JobHandlePtr, Handle.Handle))
-                return NTSTATUS.STATUS_ACCESS_VIOLATION;
-
-            return Status;
+            return Instance.WinHelper.PublishNewHandle(JobHandlePtr, Handle.Handle, Status);
         }
     }
 }

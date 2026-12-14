@@ -16,9 +16,10 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return NTSTATUS.STATUS_ACCESS_VIOLATION;
 
             string PortName = string.Empty;
+            uint Attributes = 0;
             if (ObjectAttributesPtr != 0)
             {
-                if (!Instance.WinHelper.TryReadObjectAttributesName(ObjectAttributesPtr, out _, out _, out string FullName, out NTSTATUS Status))
+                if (!Instance.WinHelper.TryReadObjectAttributesName(ObjectAttributesPtr, out _, out Attributes, out _, out string FullName, out NTSTATUS Status))
                     return Status;
 
                 PortName = FullName ?? string.Empty;
@@ -41,12 +42,9 @@ namespace Brovan.Core.Emulation.OS.Windows
                 Instance.WinHelper.WinPorts.Add(Created);
             }
 
-            WinHandle Handle = Instance.WinHelper.OpenObjectHandle(Created, AccessMask.StandardRightsAll);
+            WinHandle Handle = Instance.WinHelper.OpenObjectHandle(Created, AccessMask.StandardRightsAll, WinSysHelper.NewHandleFlagsOf(Attributes));
 
-            if (!Instance.WinHelper.WritePointer(PortHandlePtr, Handle.Handle))
-                return NTSTATUS.STATUS_ACCESS_VIOLATION;
-
-            return NTSTATUS.STATUS_SUCCESS;
+            return Instance.WinHelper.PublishNewHandle(PortHandlePtr, Handle.Handle);
         }
     }
 }

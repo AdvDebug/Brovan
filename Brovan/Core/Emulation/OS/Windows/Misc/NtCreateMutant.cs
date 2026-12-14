@@ -39,19 +39,16 @@ namespace Brovan.Core.Emulation.OS.Windows
             WinHandle Handle;
             if (Existing != null)
             {
-                Handle = Instance.WinHelper.OpenObjectHandle(Existing, Permissions);
+                Handle = Instance.WinHelper.OpenObjectHandle(Existing, Permissions, WinSysHelper.NewHandleFlagsOf(Attributes));
             }
             else
             {
-                Handle = Instance.WinHelper.CreateMutexHandle(Name, Permissions);
+                Handle = Instance.WinHelper.CreateMutexHandle(Name, Permissions, WinSysHelper.NewHandleFlagsOf(Attributes));
                 if (InitialOwner)
                     TakeInitialOwnership(Instance, Handle.Handle);
             }
 
-            if (!Instance.WinHelper.WritePointer(MutantHandlePtr, Handle.Handle))
-                return NTSTATUS.STATUS_ACCESS_VIOLATION;
-
-            return Status;
+            return Instance.WinHelper.PublishNewHandle(MutantHandlePtr, Handle.Handle, Status);
         }
 
         private static void TakeInitialOwnership(BinaryEmulator Instance, ulong Handle)
