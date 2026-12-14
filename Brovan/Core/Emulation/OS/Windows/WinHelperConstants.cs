@@ -1798,7 +1798,11 @@ namespace Brovan.Core.Emulation.OS.Windows
         /// </summary>
         public bool Adopted;
 
-        public string ObjectId => PID.ToString();
+        private static long NextObjectSerial;
+        private readonly string Serial = $"PROCESS_{Interlocked.Increment(ref NextObjectSerial):X}";
+
+        // Not the PID, which another process can reuse.
+        public string ObjectId => Serial;
         public HandleType ObjectType => HandleType.ProcessHandle;
     }
 
@@ -1810,6 +1814,11 @@ namespace Brovan.Core.Emulation.OS.Windows
         public RemoteGuestProcess Process;
         public uint ThreadId;
         public int SuspendCount;
+
+        /// <summary>
+        /// Set for the thread that the creator of <see cref="Process"/> received with the new process.
+        /// </summary>
+        public bool Initial;
 
         public string ObjectId => $"REMOTETHREAD_{ThreadId}";
         public HandleType ObjectType => HandleType.ThreadHandle;
@@ -3671,7 +3680,18 @@ namespace Brovan.Core.Emulation.OS.Windows
     {
         public string Name;
         public bool IsTerminated;
-        public List<uint> ProcessIds = new List<uint>();
+        public readonly List<WinProcess> Members = new List<WinProcess>();
+
+        internal void AddMember(WinProcess Process)
+        {
+            for (int Index = 0; Index < Members.Count; Index++)
+            {
+                if (ReferenceEquals(Members[Index], Process))
+                    return;
+            }
+
+            Members.Add(Process);
+        }
 
         public ulong PerProcessUserTimeLimit;
         public ulong PerJobUserTimeLimit;

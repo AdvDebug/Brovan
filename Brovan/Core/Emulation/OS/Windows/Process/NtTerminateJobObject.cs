@@ -1,4 +1,3 @@
-using System.Linq;
 using static Brovan.Core.Helpers.BinaryHelpers;
 
 namespace Brovan.Core.Emulation.OS.Windows
@@ -41,12 +40,8 @@ namespace Brovan.Core.Emulation.OS.Windows
             long ExitTime = Instance.GetEmulatedSystemTimeFileTimeUtc();
             bool CurrentProcessInJob = false;
 
-            foreach (uint ProcessId in Job.ProcessIds)
+            foreach (WinProcess Process in Job.Members)
             {
-                WinProcess Process = Instance.WinHelper.WinProcesses.FirstOrDefault(P => P.PID == ProcessId);
-                if (Process == null)
-                    continue;
-
                 if (Instance.WinHelper.IsOwnProcess(Process))
                 {
                     CurrentProcessInJob = true;

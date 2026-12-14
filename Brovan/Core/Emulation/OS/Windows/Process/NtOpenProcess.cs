@@ -1,6 +1,5 @@
 using System;
 using System.Collections.Generic;
-using System.Linq;
 using System.Text;
 using System.Threading.Tasks;
 using static Brovan.Core.Helpers.BinaryHelpers;
@@ -39,9 +38,18 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             bool Own = TargetPid == Instance.WinHelper.PID;
 
-            WinProcess TargetProcess = Own ? Instance.WinHelper.OwnProcess : Instance.WinHelper.GetProcessList().FirstOrDefault(p => p.PID == TargetPid);
-            if (!Own)
+            WinProcess TargetProcess;
+            if (Own)
+            {
+                TargetProcess = Instance.WinHelper.OwnProcess;
+            }
+            else
+            {
+                TargetProcess = WinSysHelper.FindProcessById(Instance.WinHelper.GetProcessList(), TargetPid, out WinProcess Ended);
                 TargetProcess ??= Instance.WinHelper.TryAdoptSessionProcess(TargetPid);
+                TargetProcess ??= Ended;
+            }
+
             if (TargetProcess == null)
                 return NTSTATUS.STATUS_INVALID_CID;
 

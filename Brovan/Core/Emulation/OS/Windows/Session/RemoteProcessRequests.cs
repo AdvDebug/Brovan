@@ -257,6 +257,9 @@ namespace Brovan.Core.Emulation.OS.Windows
 
                 case SessionOperation.ResumeProcess:
                 {
+                    if (Instance.WinHelper == null || Address != Instance.WinHelper.InitialThreadId)
+                        return NTSTATUS.STATUS_NOT_SUPPORTED;
+
                     Instance.ResumeSuspendedStart();
                     return NTSTATUS.STATUS_SUCCESS;
                 }

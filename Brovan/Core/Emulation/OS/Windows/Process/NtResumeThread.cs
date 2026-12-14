@@ -24,7 +24,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 if (Remote == null)
                     return NTSTATUS.STATUS_INVALID_HANDLE;
 
-                uint Previous = Remote.Process == null || Remote.Process.HasExited ? 0u : (uint)Remote.SuspendCount;
+                uint Previous = Remote.Initial && Remote.Process != null && !Remote.Process.HasExited ? (uint)Remote.SuspendCount : 0u;
 
                 if (PreviousSuspendCountPtr != 0 && !Instance.IsRegionMapped(PreviousSuspendCountPtr, 4))
                     return NTSTATUS.STATUS_ACCESS_VIOLATION;
@@ -32,7 +32,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 // Only the create-suspended hold is known on this side.
                 if (Previous == 1)
                 {
-                    NTSTATUS ResumeStatus = Remote.Process.Resume();
+                    NTSTATUS ResumeStatus = Remote.Process.ResumeInitialThread(Remote.ThreadId);
                     if (ResumeStatus != NTSTATUS.STATUS_SUCCESS)
                         return ResumeStatus;
                 }

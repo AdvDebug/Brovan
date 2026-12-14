@@ -20,7 +20,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         private const string TableFileName = "processes.bin";
 
         // Builds that disagree on the session files never share a session.
-        private const string ProtocolSuffix = "-m3";
+        private const string ProtocolSuffix = "-m4";
 
         private const int SlotSize = 256;
         private const int TableSize = SlotCount * SlotSize;
@@ -665,22 +665,6 @@ namespace Brovan.Core.Emulation.OS.Windows
         /// <summary>
         /// Left in the target's slot for its owner to act on, the only orderly way to stop a guest elsewhere.
         /// </summary>
-        internal static bool RequestTerminate(uint GuestProcessId, uint ExitCode)
-        {
-            lock (Sync)
-            {
-                if (!TryOpen())
-                    return false;
-
-                using SessionLock Lock = Acquire();
-                if (!Lock.Held || !TryFindLiveSlotLocked(GuestProcessId, out int Slot))
-                    return false;
-
-                WriteTerminateLocked(Slot, ExitCode);
-                return true;
-            }
-        }
-
         internal static bool RequestTerminate(in MemberIncarnation Member, uint ExitCode)
         {
             lock (Sync)

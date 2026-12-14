@@ -5970,15 +5970,6 @@ namespace Brovan.Core.Emulation.OS.Windows
             return Access;
         }
 
-        public WinHandle OpenProcessHandle(uint PID, AccessMask Permissions, ObjectHandleFlags Flags = ObjectHandleFlags.None)
-        {
-            WinProcess Process = WinProcesses.FirstOrDefault(p => p.PID == PID);
-            if (Process == null)
-                return new WinHandle();
-
-            return OpenProcessHandle(Process, Permissions, Flags);
-        }
-
         public WinHandle OpenProcessHandle(WinProcess Process, AccessMask Permissions, ObjectHandleFlags Flags = ObjectHandleFlags.None)
             => HandleManager.AddHandle(Process, ProcessOpenRights(Permissions), Flags);
 
@@ -5989,17 +5980,60 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         public bool ValidProcessHandle(ulong Handle)
         {
-            if (HandleExists(Handle, HandleType.ProcessHandle))
+            if (!HandleExists(Handle, HandleType.ProcessHandle))
+                return false;
+
+            return IsRegisteredProcess(WinProcesses, HandleManager.GetObjectByHandle<WinProcess>(Handle));
+        }
+
+        internal static bool IsRegisteredProcess(List<WinProcess> Processes, WinProcess Process)
+        {
+            if (Process == null)
+                return false;
+
+            for (int Index = 0; Index < Processes.Count; Index++)
             {
-                WinProcess Target = HandleManager.GetObjectByHandle<WinProcess>(Handle);
-                if (Target != null)
-                {
-                    if (WinProcesses.FirstOrDefault(p => p.PID == Target.PID) != null)
-                    {
-                        return true;
-                    }
-                }
+                if (ReferenceEquals(Processes[Index], Process))
+                    return true;
             }
+
+            return false;
+        }
+
+        /// <summary>
+        /// The proxy of an ended process does not hide a live process that has the same ID.
+        /// </summary>
+        /// <param name="Ended">The newest proxy with the ID whose process has ended, when no other entry has the ID.</param>
+        internal static WinProcess FindProcessById(List<WinProcess> Processes, uint ProcessId, out WinProcess Ended)
+        {
+            Ended = null;
+
+            for (int Index = 0; Index < Processes.Count; Index++)
+            {
+                WinProcess Candidate = Processes[Index];
+                if (Candidate.PID != ProcessId)
+                    continue;
+
+                if (Candidate.Remote == null || !Candidate.Remote.HasExited)
+                {
+                    Ended = null;
+                    return Candidate;
+                }
+
+                Ended = Candidate;
+            }
+
+            return null;
+        }
+
+        internal static bool IsProcessIdRegistered(List<WinProcess> Processes, uint Id)
+        {
+            for (int Index = 0; Index < Processes.Count; Index++)
+            {
+                if (Processes[Index].PID == Id || Processes[Index].MainThreadId == Id)
+                    return true;
+            }
+
             return false;
         }
 
@@ -6070,12 +6104,17 @@ namespace Brovan.Core.Emulation.OS.Windows
                     continue;
 
                 // NT keeps an exited process queryable while a handle is open.
-                if (HandleManager.CountHandlesByObjectId(Candidate.ObjectId) != 0)
+                if (HandleManager.HasHandleToObject(Candidate))
                     continue;
 
                 WinProcesses.RemoveAt(Index);
-                PIDs.Remove(Candidate.PID);
-                PIDs.Remove(Candidate.MainThreadId);
+
+                // A newer process can reuse the IDs.
+                if (!IsProcessIdRegistered(WinProcesses, Candidate.PID))
+                    PIDs.Remove(Candidate.PID);
+                if (!IsProcessIdRegistered(WinProcesses, Candidate.MainThreadId))
+                    PIDs.Remove(Candidate.MainThreadId);
+
                 Candidate.Remote.ReleaseHost();
             }
         }
@@ -12101,9 +12140,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return NTSTATUS.STATUS_ACCESS_DENIED;
 
             Process.Job = Job;
-
-            if (!Job.ProcessIds.Contains(Process.PID))
-                Job.ProcessIds.Add(Process.PID);
+            Job.AddMember(Process);
 
             return NTSTATUS.STATUS_SUCCESS;
         }

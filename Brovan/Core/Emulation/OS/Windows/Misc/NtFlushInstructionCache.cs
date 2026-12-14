@@ -11,10 +11,17 @@ namespace Brovan.Core.Emulation.OS.Windows
             ulong BaseAddress = Instance.WinHelper.GetArg(1);
             ulong Length = (uint)Instance.WinHelper.GetArg(2);
 
-            if (!HandleManager.IsCurrentProcessPseudoHandle(ProcessHandle) && !Instance.WinHelper.ValidProcessHandle(ProcessHandle))
-                return NTSTATUS.STATUS_INVALID_HANDLE;
+            bool Own = HandleManager.IsCurrentProcessPseudoHandle(ProcessHandle);
+            if (!Own)
+            {
+                if (!Instance.WinHelper.ValidProcessHandle(ProcessHandle))
+                    return NTSTATUS.STATUS_INVALID_HANDLE;
 
-            if (Length != 0)
+                Own = Instance.WinHelper.IsOwnProcess(Instance.WinHelper.HandleManager.GetObjectByHandle<WinProcess>(ProcessHandle));
+            }
+
+            // Another process runs in another emulator, so its code is not in this one.
+            if (Own && Length != 0)
                 Instance._emulator.InvalidateCodeRange(BaseAddress, Length);
 
             if ((Instance.Settings.Flags & LogFlags.Syscall) != 0)

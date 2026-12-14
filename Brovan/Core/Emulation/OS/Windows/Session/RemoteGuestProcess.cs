@@ -304,9 +304,10 @@ namespace Brovan.Core.Emulation.OS.Windows
         /// <summary>
         /// Releases a process that was created suspended, so its creator can inject before any guest code runs.
         /// </summary>
-        internal NTSTATUS Resume()
+        /// <param name="ThreadId">The process refuses any thread but its initial one.</param>
+        internal NTSTATUS ResumeInitialThread(uint ThreadId)
         {
-            return Call(SessionOperation.ResumeProcess, 0, 0, ReadOnlySpan<byte>.Empty, Span<byte>.Empty, out _, out _);
+            return Call(SessionOperation.ResumeProcess, ThreadId, 0, ReadOnlySpan<byte>.Empty, Span<byte>.Empty, out _, out _);
         }
 
         /// <summary>

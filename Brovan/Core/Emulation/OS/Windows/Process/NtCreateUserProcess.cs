@@ -267,6 +267,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 Process = Process.Remote,
                 ThreadId = Process.MainThreadId != 0 ? Process.MainThreadId : Process.PID,
                 SuspendCount = Pending.StartSuspended ? 1 : 0,
+                Initial = true,
             };
 
             Instance.WinHelper.WinProcesses.Add(Process);
@@ -315,8 +316,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return;
 
             Child.Job = Job;
-            if (!Job.ProcessIds.Contains(Child.PID))
-                Job.ProcessIds.Add(Child.PID);
+            Job.AddMember(Child);
         }
 
         // NT: with WriteOutputOnExit the creator gets a handle to the image file.

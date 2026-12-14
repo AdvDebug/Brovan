@@ -185,13 +185,9 @@ namespace Brovan.Core.Emulation.OS.Windows
             uint TotalProcesses = 0;
             uint ActiveProcesses = 0;
 
-            foreach (uint ProcessId in Job.ProcessIds)
+            foreach (WinProcess Process in Job.Members)
             {
                 TotalProcesses++;
-                WinProcess Process = Instance.WinHelper.WinProcesses.FirstOrDefault(P => P.PID == ProcessId);
-                if (Process == null)
-                    continue;
-
                 Instance.WinHelper.UpdateProcessTimes(Process);
                 TotalUserTime += (ulong)Process.UserTime;
                 TotalKernelTime += (ulong)Process.KernelTime;
@@ -260,9 +256,9 @@ namespace Brovan.Core.Emulation.OS.Windows
             uint PtrSize = (uint)Instance.WinHelper.PointerSize;
 
             uint Live = 0;
-            foreach (uint ProcessId in Job.ProcessIds)
+            foreach (WinProcess Process in Job.Members)
             {
-                if (IsMemberAlive(Instance, ProcessId))
+                if (WinSysHelper.IsProcessAlive(Process))
                     Live++;
             }
 
@@ -279,18 +275,18 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             int Offset = 0x08;
             uint Written = 0;
-            foreach (uint ProcessId in Job.ProcessIds)
+            foreach (WinProcess Process in Job.Members)
             {
                 if (Written == Fit)
                     break;
 
-                if (!IsMemberAlive(Instance, ProcessId))
+                if (!WinSysHelper.IsProcessAlive(Process))
                     continue;
 
                 if (PtrSize == 8)
-                    BinaryPrimitives.WriteUInt64LittleEndian(Buffer.Slice(Offset, 8), ProcessId);
+                    BinaryPrimitives.WriteUInt64LittleEndian(Buffer.Slice(Offset, 8), Process.PID);
                 else
-                    BinaryPrimitives.WriteUInt32LittleEndian(Buffer.Slice(Offset, 4), ProcessId);
+                    BinaryPrimitives.WriteUInt32LittleEndian(Buffer.Slice(Offset, 4), Process.PID);
 
                 Offset += (int)PtrSize;
                 Written++;
@@ -300,11 +296,6 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return NTSTATUS.STATUS_ACCESS_VIOLATION;
 
             return Overflow ? NTSTATUS.STATUS_BUFFER_OVERFLOW : NTSTATUS.STATUS_SUCCESS;
-        }
-
-        private static bool IsMemberAlive(BinaryEmulator Instance, uint ProcessId)
-        {
-            return WinSysHelper.IsProcessAlive(Instance.WinHelper.WinProcesses.FirstOrDefault(p => p.PID == ProcessId));
         }
 
         private static NTSTATUS WriteExtendedLimitInformation(BinaryEmulator Instance, WinJob Job, ulong Address)

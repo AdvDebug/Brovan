@@ -31,8 +31,15 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (Completion == null)
                 return NTSTATUS.STATUS_INVALID_HANDLE;
 
-            if (!HandleManager.IsCurrentProcessPseudoHandle(WorkerProcessHandle) && !Instance.WinHelper.ValidProcessHandle(WorkerProcessHandle))
-                return NTSTATUS.STATUS_INVALID_HANDLE;
+            if (!HandleManager.IsCurrentProcessPseudoHandle(WorkerProcessHandle))
+            {
+                if (!Instance.WinHelper.ValidProcessHandle(WorkerProcessHandle))
+                    return NTSTATUS.STATUS_INVALID_HANDLE;
+
+                // NT accepts only the calling process here.
+                if (!Instance.WinHelper.IsOwnProcess(Instance.WinHelper.HandleManager.GetObjectByHandle<WinProcess>(WorkerProcessHandle)))
+                    return NTSTATUS.STATUS_INVALID_PARAMETER;
+            }
 
             uint Id = Instance.WinHelper.GenerateAnonymousObjectId();
             WinWorkerFactory Factory = new WinWorkerFactory

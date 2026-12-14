@@ -161,14 +161,14 @@ namespace Brovan.Core.Emulation.OS.Windows
             WinHandle NewHandle = Instance.WinHelper.OpenProcessHandle(CreatedProcess, GrantedAccess, HandleFlags);
             if (NewHandle.Handle == 0)
             {
-                Instance.WinHelper.WinProcesses.RemoveAll(Process => Process.PID == NewPID);
+                Instance.WinHelper.WinProcesses.Remove(CreatedProcess);
                 return NTSTATUS.STATUS_NO_MEMORY;
             }
 
             if (!Instance._emulator.WriteMemory(ProcessHandlePtr, Is64 ? NewHandle.Handle : (uint)NewHandle.Handle, HandleSize))
             {
                 Instance.WinHelper.CloseHandle(NewHandle.Handle);
-                Instance.WinHelper.WinProcesses.RemoveAll(Process => Process.PID == NewPID);
+                Instance.WinHelper.WinProcesses.Remove(CreatedProcess);
                 return NTSTATUS.STATUS_ACCESS_VIOLATION;
             }
 
