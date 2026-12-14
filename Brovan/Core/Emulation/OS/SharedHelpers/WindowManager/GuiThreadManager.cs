@@ -153,6 +153,8 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
             internal GdiPrimitive Frame;
             internal bool HasFrame;
             internal long Submitted;
+            internal bool Drawing;
+            internal bool Released;
             private long _consumed;
 
             public long Consumed => Volatile.Read(ref _consumed);
@@ -587,17 +589,29 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                 if (!_frameSlots.Remove(window, out FrameSlot slot))
                     return;
 
-                slot.Consume(long.MaxValue);
                 if (slot.HasFrame)
-                {
-                    ReturnPixels(slot.Frame);
-                    slot.HasFrame = false;
-                    slot.Frame = default;
                     _pendingFrameSlots.Remove(slot);
-                }
+
+                Release(slot);
             }
 
             HostEventQueue.WakeSignal?.Bump();
+        }
+
+        // Under _presentSync. A slot whose frame is being drawn counts as consumed only once that draw ended.
+        private static void Release(FrameSlot slot)
+        {
+            if (slot.HasFrame)
+            {
+                ReturnPixels(slot.Frame);
+                slot.HasFrame = false;
+                slot.Frame = default;
+            }
+
+            if (slot.Drawing)
+                slot.Released = true;
+            else
+                slot.Consume(long.MaxValue);
         }
 
         private static void ReturnPixels(in GdiPrimitive primitive)
@@ -637,6 +651,7 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                     _drawingFrames.Add((slot, slot.Frame, slot.Submitted));
                     slot.HasFrame = false;
                     slot.Frame = default;
+                    slot.Drawing = true;
                 }
 
                 _pendingFrameSlots.Clear();
@@ -656,7 +671,10 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                 lock (_presentSync)
                 {
                     foreach (ref readonly (FrameSlot Slot, GdiPrimitive Frame, long Serial) entry in drawing)
-                        entry.Slot.Consume(entry.Serial);
+                    {
+                        entry.Slot.Drawing = false;
+                        entry.Slot.Consume(entry.Slot.Released ? long.MaxValue : entry.Serial);
+                    }
                 }
 
                 _drawingFrames.Clear();
@@ -910,11 +928,8 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
 
             lock (_presentSync)
             {
-                foreach (FrameSlot slot in _pendingFrameSlots)
-                    ReturnPixels(slot.Frame);
-
                 foreach (FrameSlot slot in _frameSlots.Values)
-                    slot.Consume(long.MaxValue);
+                    Release(slot);
 
                 _pendingFrameSlots.Clear();
                 _frameSlots.Clear();
