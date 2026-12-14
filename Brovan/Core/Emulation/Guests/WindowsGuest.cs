@@ -333,6 +333,12 @@ namespace Brovan.Core.Emulation.Guests
             WinHelper.Composition.Compositor.End();
             CloseGpuShares(Instance);
 
+            using (Instance.SchedulerLock.EnterScope())
+            {
+                foreach (EmulatedThread Thread in Instance.Threads.Values)
+                    WinEmulatedThread.TryGetState(Thread)?.DropIoEvent();
+            }
+
             // A job still running may read the registry and the RPCSS table, so they stay until the process ends.
             bool JobsEnded = EndHostJobs(Instance);
             CloseSectionFiles(Instance);
@@ -485,9 +491,13 @@ namespace Brovan.Core.Emulation.Guests
 
             if (Thread.WaitActive || State.WaitKind != WindowsWaitKind.None)
                 Instance.WinHelper?.ClearWaitState(Thread);
+            State.DropIoEvent();
             State.EndObject?.SignalEnded();
             SharedObjectClient.QueueThreadEnd(Thread, State);
         }
+
+        public void OnDebuggerRegistersWritten(BinaryEmulator Instance, EmulatedThread Thread) =>
+            WinEmulatedThread.TryGetState(Thread)?.DropIoEvent();
 
         public void OnThreadContextLoaded(BinaryEmulator Instance, EmulatedThread Thread)
         {
@@ -704,6 +714,7 @@ namespace Brovan.Core.Emulation.Guests
             {
                 State.PipeWaitHandle = 0;
                 State.PipeWaitDeadline = -1;
+                State.DropIoEvent();
             }
 
             // A rerun after host work or sync I/O continues the same request.
@@ -939,12 +950,30 @@ namespace Brovan.Core.Emulation.Guests
             return false;
         }
 
+        private static void ResumeIoEvent(BinaryEmulator Instance, WindowsThreadState State, uint Syscall, ulong Rip, ref bool Begun)
+        {
+            WinSysHelper Helper = Instance.WinHelper;
+            if (!State.TryTakeIoEvent(Rip, Syscall, Helper.ReadStackPointer(), out WinEvent Event))
+                return;
+
+            if (!Begun)
+            {
+                Helper.BeginSyscall();
+                Begun = true;
+            }
+
+            Helper.ResumeIoEvent(Event);
+        }
+
         // Any other syscall means the thread left the I/O.
-        private bool TryEndCancelledRetry(BinaryEmulator Instance, uint Syscall, ulong Rip)
+        private bool TryEndCancelledRetry(BinaryEmulator Instance, uint Syscall, ulong Rip, ref bool Begun)
         {
             WindowsThreadState State = WinEmulatedThread.TryGetState(Instance.CurrentThread);
             if (State == null)
                 return false;
+
+            if (State.KeepsIoEvent)
+                ResumeIoEvent(Instance, State, Syscall, Rip, ref Begun);
 
             bool SameCall = State.SyncIoBetweenRetries && State.SyncIoRip == Rip && State.SyncIoSyscall == Syscall;
             bool Cancelled = SameCall && State.SyncIoCancelled;
@@ -1066,7 +1095,7 @@ namespace Brovan.Core.Emulation.Guests
                 string HandlerName = Entry.Name;
                 bool IsImplemented = Entry.Handler != null;
 
-                if (TryEndCancelledRetry(Instance, Syscall, Rip))
+                if (TryEndCancelledRetry(Instance, Syscall, Rip, ref Begun))
                 {
                     Instance.Settings.SyscallNotificationCallback?.Invoke(Instance.ReadRegister(Instance.IPRegister), Syscall, HandlerName, (ulong)(uint)NTSTATUS.STATUS_CANCELLED);
                     if (CaptureSyscallHistory)

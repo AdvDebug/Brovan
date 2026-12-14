@@ -24,7 +24,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             ulong BufferPtr = Helper.GetArg(5);
             uint Length = (uint)Helper.GetArg(6);
 
-            if (!Helper.TryResolveFileRequest(FileHandle, EventHandle, IoStatusBlockPtr, out WinFile File, out AccessMask Granted, out WinEvent? Event))
+            if (!Helper.TryResolveFileRequest(FileHandle, IoStatusBlockPtr, out WinFile File, out AccessMask Granted))
                 return WinSyscallDomain.KernelLock;
 
             if (!(Write ? File.AllowsWrite(Granted) : WinFile.AllowsRead(Granted)) || !Helper.IsAccessibleUserRange(BufferPtr, Length, !Write))
@@ -37,6 +37,20 @@ namespace Brovan.Core.Emulation.OS.Windows
             {
                 WindowsGuest.SyscallDomainStats.FileFellBack(WindowsGuest.SyscallDomainStats.FileReason.Change);
                 return WinSyscallDomain.KernelLock;
+            }
+
+            WinEvent? Event = null;
+            if (EventHandle != 0)
+            {
+                NTSTATUS Status = Helper.ReferenceObjectByHandle(EventHandle, AccessMask.GiveTemp, out Event);
+                if (Status != NTSTATUS.STATUS_SUCCESS)
+                {
+                    Helper.SetFailedIoEvent(EventHandle, Status);
+                    if (Write)
+                        File.Fcb.EndUnlockedChange();
+                    WindowsGuest.SyscallDomainStats.FileFellBack(WindowsGuest.SyscallDomainStats.FileReason.Check);
+                    return WinSyscallDomain.KernelLock;
+                }
             }
 
             Helper.SetFileRequest(FileHandle, File, Granted, EventHandle, Event, AdmittedChange: Write);
@@ -60,13 +74,13 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return Status;
 
             if (FileObj.Pipe != null)
-                return ReadPipe(Instance, FileObj, EventHandle, ApcRoutine, ApcContext, IoStatusBlockPtr, BufferPtr, Length);
+                return ReadPipe(Instance, FileObj, Event, ApcRoutine, ApcContext, IoStatusBlockPtr, BufferPtr, Length);
 
             if (FileObj.Handler?.Target is IWinDeviceRead DeviceRead)
-                return DeviceRead.Read(Instance, FileObj, EventHandle, ApcRoutine, ApcContext, IoStatusBlockPtr, BufferPtr, Length);
+                return DeviceRead.Read(Instance, FileObj, Event, ApcRoutine, ApcContext, IoStatusBlockPtr, BufferPtr, Length);
 
             if (FileObj.HostStream == HostStreamKind.Input)
-                return ReadHostStream(Instance, FileObj, EventHandle, ApcRoutine, ApcContext, IoStatusBlockPtr, BufferPtr, Length);
+                return ReadHostStream(Instance, FileObj, Event, ApcRoutine, ApcContext, IoStatusBlockPtr, BufferPtr, Length);
 
             KernelFileReads? Reads = Instance.WinHelper.KernelFileReads;
             long EndedAt = -1;
@@ -84,7 +98,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
                     try
                     {
-                        Status = Read(Instance, FileHandle, FileObj, EventHandle, ApcRoutine, ApcContext, IoStatusBlockPtr, BufferPtr, Length, Offset, Key, ref EndedAt);
+                        Status = Read(Instance, FileHandle, FileObj, Event, ApcRoutine, ApcContext, IoStatusBlockPtr, BufferPtr, Length, Offset, Key, ref EndedAt);
                     }
                     finally
                     {
@@ -130,11 +144,11 @@ namespace Brovan.Core.Emulation.OS.Windows
             return File.ObjectLock.EnterScope();
         }
 
-        private static NTSTATUS Read(BinaryEmulator Instance, ulong FileHandle, WinFile FileObj, ulong EventHandle, ulong ApcRoutine, ulong ApcContext, ulong IoStatusBlockPtr, ulong BufferPtr, uint Length, long Offset, uint Key, ref long EndedAt)
+        private static NTSTATUS Read(BinaryEmulator Instance, ulong FileHandle, WinFile FileObj, WinEvent? Event, ulong ApcRoutine, ulong ApcContext, ulong IoStatusBlockPtr, ulong BufferPtr, uint Length, long Offset, uint Key, ref long EndedAt)
         {
             if (FileObj.ConsoleKind == ConsoleObjectKind.Input)
             {
-                WinPendingIo Io = Instance.WinHelper.SynchronousIo(FileObj, EventHandle, ApcRoutine, ApcContext, IoStatusBlockPtr);
+                WinPendingIo Io = Instance.WinHelper.SynchronousIo(FileObj, Event, ApcRoutine, ApcContext, IoStatusBlockPtr);
                 return ConsoleServer.ReadFile(Instance, in Io, BufferPtr, Length);
             }
 
@@ -258,16 +272,16 @@ namespace Brovan.Core.Emulation.OS.Windows
             return NTSTATUS.STATUS_SUCCESS;
         }
 
-        private static NTSTATUS ReadPipe(BinaryEmulator Instance, WinFile FileObj, ulong EventHandle, ulong ApcRoutine, ulong ApcContext, ulong IoStatusBlockPtr, ulong BufferPtr, uint Length)
+        private static NTSTATUS ReadPipe(BinaryEmulator Instance, WinFile FileObj, WinEvent? Event, ulong ApcRoutine, ulong ApcContext, ulong IoStatusBlockPtr, ulong BufferPtr, uint Length)
         {
-            PipeRequest Request = PipeIo.Create(Instance, PipeRequestKind.Read, FileObj, EventHandle, ApcRoutine, ApcContext, IoStatusBlockPtr);
+            PipeRequest Request = PipeIo.Create(Instance, PipeRequestKind.Read, FileObj, Event, ApcRoutine, ApcContext, IoStatusBlockPtr);
             Request.Buffer = BufferPtr;
             Request.Length = (int)Math.Min(Length, (uint)GuestNamedPipe.MaxMessageBytes);
             return Instance.WinHelper.PendingIo.Submit(Instance, Request);
         }
 
         // NT: a zero-byte read still waits for data. A failure leaves the IO_STATUS_BLOCK alone and the event reset.
-        private static NTSTATUS ReadHostStream(BinaryEmulator Instance, WinFile File, ulong EventHandle, ulong ApcRoutine, ulong ApcContext, ulong IoStatusBlockPtr, ulong BufferPtr, uint Length)
+        private static NTSTATUS ReadHostStream(BinaryEmulator Instance, WinFile File, WinEvent? Event, ulong ApcRoutine, ulong ApcContext, ulong IoStatusBlockPtr, ulong BufferPtr, uint Length)
         {
             Task NextChange = GeneralHelper.HostStreamInput.NextChange;
             int Capacity = (int)Math.Min(Length, (uint)Brovan.Core.Settings.MemoryBudget.HostStreamInputBytes);
@@ -280,7 +294,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (Available == 0)
             {
                 GeneralHelper.HostStreamInput.Request(Instance.WakeSignal);
-                WinPendingIo Io = Instance.WinHelper.SynchronousIo(File, EventHandle, ApcRoutine, ApcContext, IoStatusBlockPtr);
+                WinPendingIo Io = Instance.WinHelper.SynchronousIo(File, Event, ApcRoutine, ApcContext, IoStatusBlockPtr);
                 return Instance.WinHelper.TryRetrySyscallWhenDone(NextChange, Io) ? NTSTATUS.STATUS_PENDING : NTSTATUS.STATUS_UNSUCCESSFUL;
             }
 
@@ -293,7 +307,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             }
 
             Instance.WinHelper.WriteIoStatusBlock(Instance, IoStatusBlockPtr, NTSTATUS.STATUS_SUCCESS, (ulong)Copied);
-            Instance.WinHelper.SignalIoEvent(EventHandle, NTSTATUS.STATUS_SUCCESS);
+            WinSysHelper.SignalIoEvent(Event, NTSTATUS.STATUS_SUCCESS);
             Instance.WinHelper.QueueImmediateCompletion(File, ApcRoutine, ApcContext, IoStatusBlockPtr, NTSTATUS.STATUS_SUCCESS, (ulong)Copied);
 
             if ((Instance.Settings.Flags & LogFlags.Syscall) != 0)

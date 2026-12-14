@@ -27,7 +27,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return Status;
 
             if (FileObj.Pipe != null)
-                return WritePipe(Instance, FileObj, EventHandle, ApcRoutine, ApcContext, IoStatusBlockPtr, BufferPtr, Length);
+                return WritePipe(Instance, FileObj, Event, ApcRoutine, ApcContext, IoStatusBlockPtr, BufferPtr, Length);
 
             if (FileObj.ConsoleKind == ConsoleObjectKind.Output || FileObj.HostStream is HostStreamKind.Output or HostStreamKind.Error)
             {
@@ -164,13 +164,13 @@ namespace Brovan.Core.Emulation.OS.Windows
         }
 
         // NT: no failure writes the IO_STATUS_BLOCK.
-        private static NTSTATUS WritePipe(BinaryEmulator Instance, WinFile FileObj, ulong EventHandle, ulong ApcRoutine, ulong ApcContext, ulong IoStatusBlockPtr, ulong BufferPtr, uint Length)
+        private static NTSTATUS WritePipe(BinaryEmulator Instance, WinFile FileObj, WinEvent? Event, ulong ApcRoutine, ulong ApcContext, ulong IoStatusBlockPtr, ulong BufferPtr, uint Length)
         {
             bool MessagePipe = FileObj.Pipe.PipeType == GuestNamedPipe.FILE_PIPE_MESSAGE_MODE;
             if (Length > (MessagePipe ? (uint)GuestNamedPipe.MaxMessageBytes : int.MaxValue))
                 return NTSTATUS.STATUS_INVALID_PARAMETER;
 
-            PipeRequest Request = PipeIo.Create(Instance, PipeRequestKind.Write, FileObj, EventHandle, ApcRoutine, ApcContext, IoStatusBlockPtr);
+            PipeRequest Request = PipeIo.Create(Instance, PipeRequestKind.Write, FileObj, Event, ApcRoutine, ApcContext, IoStatusBlockPtr);
             bool Readable = MessagePipe
                 ? PipeIo.TryTakeData(Instance, Request, BufferPtr, (int)Length)
                 : Length == 0 || Instance.IsMemoryRangeMapped(BufferPtr, Length);

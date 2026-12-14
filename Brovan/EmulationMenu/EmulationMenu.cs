@@ -1493,7 +1493,10 @@ namespace Brovan.EmulationMenu
                         }
 
                         if (Emulator._emulator.WriteRegister(Register, ParsedValue))
+                        {
+                            Emulator.Guest?.OnDebuggerRegistersWritten(Emulator, Emulator.CurrentThread);
                             PrintHighlight($"[+] Wrote to {RegisterName}", true);
+                        }
                         else
                             PrintHighlight("[-] Failed to write the register.", true);
                     }

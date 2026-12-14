@@ -137,6 +137,50 @@ namespace Brovan.Core.Emulation.OS.Windows
                 Owner.Abandon();
         }
 
+        internal bool KeepsIoEvent { get; private set; }
+        private WinEvent KeptIoEvent;
+        private ulong KeptIoEventRip;
+        private uint KeptIoEventSyscall;
+        private ulong KeptIoEventStack;
+
+        internal void KeepIoEvent(bool Taken, WinEvent Event, ulong Rip, uint Syscall, ulong StackPointer)
+        {
+            KeepsIoEvent = Taken;
+            KeptIoEvent = Taken ? Event : null;
+            KeptIoEventRip = Rip;
+            KeptIoEventSyscall = Syscall;
+            KeptIoEventStack = StackPointer;
+        }
+
+        // Every call through one ntdll stub has the same RIP and number, so the stack pointer tells the calls apart.
+        internal bool KeepsIoEventOf(ulong Rip, uint Syscall, ulong StackPointer) =>
+            KeepsIoEvent && KeptIoEventRip == Rip && KeptIoEventSyscall == Syscall && KeptIoEventStack == StackPointer;
+
+        // The first syscall entry after the park is the run of the parked call, or the thread left that call.
+        internal bool TryTakeIoEvent(ulong Rip, uint Syscall, ulong StackPointer, out WinEvent Event)
+        {
+            bool Taken = KeepsIoEventOf(Rip, Syscall, StackPointer);
+            Event = Taken ? KeptIoEvent : null;
+            DropIoEvent();
+            return Taken;
+        }
+
+        internal bool TryMoveIoEvent(ulong StackPointer)
+        {
+            if (!WaitKind.IsRetry() || !KeepsIoEventOf(WaitResumeRIP, RetrySyscallNumber, RetrySyscallStack))
+                return false;
+
+            KeptIoEventStack = StackPointer;
+            RetrySyscallStack = StackPointer;
+            return true;
+        }
+
+        internal void DropIoEvent()
+        {
+            KeepsIoEvent = false;
+            KeptIoEvent = null;
+        }
+
         // Kept across the retries of one syscall, which NT sees as one wait.
         internal WinPendingIo? SyncIo { get; set; }
         internal bool SyncIoCancelled { get; set; }
@@ -288,6 +332,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         internal List<WinSentMessageReply> PendingSends { get; set; }
         internal WinSentMessageReply InnermostSend => PendingSends is { Count: > 0 } Sends ? Sends[^1] : null;
         public uint RetrySyscallNumber { get; set; }
+        internal ulong RetrySyscallStack { get; set; }
         public ulong PipeWaitHandle { get; set; }
         public long PipeWaitDeadline { get; set; } = -1;
         public ulong GetMessageMessagePtr { get; set; }

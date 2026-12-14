@@ -771,6 +771,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                     KeepInCpuArea(Thread, Header, Flags);
                 else if (!IsCurrentThread)
                     HoldUntilRun(Thread, Flags);
+                ApplyToKeptIoEvent(Thread, Context, IsCurrentThread, Flags);
                 return;
             }
 
@@ -804,6 +805,19 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             if (!IsCurrentThread)
                 HoldUntilRun(Thread, Flags);
+            ApplyToKeptIoEvent(Thread, Context, IsCurrentThread, Flags);
+        }
+
+        // A thread parked in a retry wait runs its call again, on the stack pointer the context gave.
+        private static void ApplyToKeptIoEvent(EmulatedThread Thread, CpuContext Context, bool IsCurrentThread, uint Flags)
+        {
+            WindowsThreadState State = WinEmulatedThread.TryGetState(Thread);
+            if (State == null || !State.KeepsIoEvent)
+                return;
+
+            ulong StackPointer = (Flags & CONTEXT_CONTROL) != 0 ? Context.RSP : State.RetrySyscallStack;
+            if (IsCurrentThread || !Thread.WaitActive || !State.TryMoveIoEvent(StackPointer))
+                State.DropIoEvent();
         }
 
         private static void ApplyIntegerAndControl64(CpuContext Context, ReadOnlySpan<byte> Header, uint Flags)

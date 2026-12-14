@@ -20,7 +20,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         public ulong Information;
         public WinFile File;
         public ulong FileHandle;
-        public ulong EventHandle;
+        public WinEvent? Event;
         public ulong ApcRoutine;
         public ulong ApcContext;
         public ulong IoStatusBlock;
@@ -40,11 +40,11 @@ namespace Brovan.Core.Emulation.OS.Windows
         // An IRP with no cancel routine.
         public readonly bool NotCancellable;
 
-        public WinPendingIo(in DeviceData Data, int ThreadId, WinEvent? Event)
+        public WinPendingIo(in DeviceData Data, int ThreadId)
         {
             File = Data.File;
             this.ThreadId = ThreadId;
-            this.Event = Event;
+            Event = Data.Event;
             ApcRoutine = Data.ApcRoutine;
             ApcContext = Data.ApcContext;
             IoStatusBlock = Data.IoStatusBlock;
@@ -1575,7 +1575,7 @@ namespace Brovan.Core.Emulation.OS.Windows
     // NtReadFile calls it under KernelLock, before its zero length and generic device answers.
     public interface IWinDeviceRead
     {
-        NTSTATUS Read(BinaryEmulator Instance, WinFile File, ulong EventHandle, ulong ApcRoutine, ulong ApcContext, ulong IoStatusBlock, ulong Buffer, uint Length);
+        NTSTATUS Read(BinaryEmulator Instance, WinFile File, WinEvent? Event, ulong ApcRoutine, ulong ApcContext, ulong IoStatusBlock, ulong Buffer, uint Length);
     }
 
     public interface IHandleObject
@@ -2349,7 +2349,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         public string KeyPath;
         public bool WatchTree;
         public uint CompletionFilter;
-        public ulong EventHandle;
+        public WinEvent Event;
         public ulong KeyHandle;
         public ulong IoStatusBlock;
         public ulong ApcRoutine;

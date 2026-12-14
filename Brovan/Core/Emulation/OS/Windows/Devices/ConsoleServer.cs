@@ -1443,8 +1443,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 Valid = true;
             }
 
-            public WinPendingIo SyncIo(BinaryEmulator Instance) =>
-                new WinPendingIo(in Origin, Instance.CurrentThreadId, Instance.WinHelper.GetEventByHandle(Origin.EventHandle, AccessMask.GiveTemp));
+            public WinPendingIo SyncIo(BinaryEmulator Instance) => new WinPendingIo(in Origin, Instance.CurrentThreadId);
 
             public bool TryGetBuffer(uint Index, out uint Size, out ulong Address)
             {

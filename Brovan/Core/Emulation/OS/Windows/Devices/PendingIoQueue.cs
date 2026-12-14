@@ -48,11 +48,8 @@ namespace Brovan.Core.Emulation.OS.Windows
             Ended();
         }
 
-        internal static WinPendingIo CreateIo(BinaryEmulator Instance, WinFile File, ulong EventHandle, ulong ApcRoutine, ulong ApcContext, ulong IoStatusBlock)
-        {
-            WinEvent Event = EventHandle == 0 ? null : Instance.WinHelper.GetEventByHandle(EventHandle, AccessMask.GiveTemp);
-            return new WinPendingIo(File, Instance.CurrentThreadId, Event, ApcRoutine, ApcContext, IoStatusBlock);
-        }
+        internal static WinPendingIo CreateIo(BinaryEmulator Instance, WinFile File, WinEvent? Event, ulong ApcRoutine, ulong ApcContext, ulong IoStatusBlock)
+            => new WinPendingIo(File, Instance.CurrentThreadId, Event, ApcRoutine, ApcContext, IoStatusBlock);
 
         internal void Report(BinaryEmulator Instance, bool Pended)
         {

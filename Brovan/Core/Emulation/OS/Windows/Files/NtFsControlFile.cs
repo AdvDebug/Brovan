@@ -22,7 +22,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             return ControlFile(Instance, FileHandle, EventHandle, ApcRoutine, ApcContext, IoStatusBlockPtr, FsControlCode, InputBufferPtr, InputBufferLength, OutputBufferPtr, OutputBufferLength);
         }
 
-        private static NTSTATUS QueuePipeControl(BinaryEmulator Instance, WinFile File, ulong EventHandle, ulong ApcRoutine, ulong ApcContext, ulong IoStatusBlockPtr, uint FsControlCode, ulong InputBufferPtr, uint InputBufferLength, ulong OutputBufferPtr, uint OutputBufferLength)
+        private static NTSTATUS QueuePipeControl(BinaryEmulator Instance, WinFile File, WinEvent? Event, ulong ApcRoutine, ulong ApcContext, ulong IoStatusBlockPtr, uint FsControlCode, ulong InputBufferPtr, uint InputBufferLength, ulong OutputBufferPtr, uint OutputBufferLength)
         {
             GuestNamedPipe Pipe = File.Pipe;
             bool Listen = FsControlCode == GuestNamedPipe.FSCTL_PIPE_LISTEN;
@@ -31,7 +31,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (Listen && Pipe.IsServer && Pipe.Channel.Connected)
                 return Pipe.Channel.PeerClosed ? NTSTATUS.STATUS_PIPE_CLOSING : NTSTATUS.STATUS_PIPE_CONNECTED;
 
-            PipeRequest Request = PipeIo.Create(Instance, Listen ? PipeRequestKind.Listen : PipeRequestKind.Transceive, File, EventHandle, ApcRoutine, ApcContext, IoStatusBlockPtr);
+            PipeRequest Request = PipeIo.Create(Instance, Listen ? PipeRequestKind.Listen : PipeRequestKind.Transceive, File, Event, ApcRoutine, ApcContext, IoStatusBlockPtr);
 
             if (!Listen)
             {
@@ -62,8 +62,9 @@ namespace Brovan.Core.Emulation.OS.Windows
         private static NTSTATUS ControlFile(BinaryEmulator Instance, ulong FileHandle, ulong EventHandle, ulong ApcRoutine, ulong ApcContext, ulong IoStatusBlockPtr, uint FsControlCode, ulong InputBufferPtr, uint InputBufferLength, ulong OutputBufferPtr, uint OutputBufferLength)
         {
             NTSTATUS Status = NtDeviceIoControlFile.CheckRequest(Instance, FileHandle, IoStatusBlockPtr, ApcRoutine, FsControlCode, InputBufferPtr, InputBufferLength, OutputBufferPtr, OutputBufferLength, out WinFile File);
+            WinEvent? Event = null;
             if (Status == NTSTATUS.STATUS_SUCCESS)
-                Status = Instance.WinHelper.ReferenceIoEvent(EventHandle);
+                Status = Instance.WinHelper.ReferenceIoEvent(EventHandle, null, out Event);
 
             if (Status != NTSTATUS.STATUS_SUCCESS)
             {
@@ -73,7 +74,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             if (File.Pipe != null && !File.Pipe.IsDirectory &&
                 (FsControlCode == GuestNamedPipe.FSCTL_PIPE_LISTEN || FsControlCode == GuestNamedPipe.FSCTL_PIPE_TRANSCEIVE))
-                return QueuePipeControl(Instance, File, EventHandle, ApcRoutine, ApcContext, IoStatusBlockPtr, FsControlCode, InputBufferPtr, InputBufferLength, OutputBufferPtr, OutputBufferLength);
+                return QueuePipeControl(Instance, File, Event, ApcRoutine, ApcContext, IoStatusBlockPtr, FsControlCode, InputBufferPtr, InputBufferLength, OutputBufferPtr, OutputBufferLength);
 
             Status = NtDeviceIoControlFile.CheckControlBuffers(Instance, FsControlCode, InputBufferPtr, InputBufferLength, OutputBufferPtr, OutputBufferLength);
             if (Status != NTSTATUS.STATUS_SUCCESS)
@@ -82,7 +83,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             DeviceData Data = new DeviceData();
             Data.File = File;
             Data.FileHandle = FileHandle;
-            Data.EventHandle = EventHandle;
+            Data.Event = Event;
             Data.ApcRoutine = ApcRoutine;
             Data.ApcContext = ApcContext;
             Data.IoStatusBlock = IoStatusBlockPtr;
@@ -121,7 +122,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 if (File.Pipe != null && Status == NTSTATUS.STATUS_PENDING)
                 {
                     int TimeoutMilliseconds = GuestNamedPipe.ReadWaitTimeoutMilliseconds(Data.InputBuffer, Data.InputLength);
-                    WinPendingIo? SyncIo = File.Synchronous ? Instance.WinHelper.SynchronousIo(File, EventHandle, ApcRoutine, ApcContext, IoStatusBlockPtr) : null;
+                    WinPendingIo? SyncIo = File.Synchronous ? Instance.WinHelper.SynchronousIo(File, Event, ApcRoutine, ApcContext, IoStatusBlockPtr) : null;
                     if (Instance.WinHelper.TryContinuePipeWait(FileHandle, TimeoutMilliseconds, GuestNamedPipe.PollSliceMilliseconds, SyncIo))
                         return NTSTATUS.STATUS_PENDING;
 
@@ -142,7 +143,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             ulong Information = Data.Information;
             Instance.WinHelper.WriteIoStatusBlock(Instance, IoStatusBlockPtr, Status, Information);
-            Instance.WinHelper.SignalIoEvent(EventHandle, Status);
+            WinSysHelper.SignalIoEvent(Event, Status);
             Instance.WinHelper.QueueImmediateCompletion(File, ApcRoutine, ApcContext, IoStatusBlockPtr, Status, Information);
             return Status;
         }

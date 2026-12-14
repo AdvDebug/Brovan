@@ -28,8 +28,9 @@ namespace Brovan.Core.Emulation.OS.Windows
             uint OutputBufferLength = (uint)Instance.WinHelper.GetArg(9);
 
             NTSTATUS Status = CheckRequest(Instance, FileHandle, IoStatusBlockPtr, ApcRoutine, IoControlCode, InputBufferPtr, InputBufferLength, OutputBufferPtr, OutputBufferLength, out WinFile File);
+            WinEvent? Event = null;
             if (Status == NTSTATUS.STATUS_SUCCESS)
-                Status = Instance.WinHelper.ReferenceIoEvent(EventHandle);
+                Status = Instance.WinHelper.ReferenceIoEvent(EventHandle, null, out Event);
 
             if (Status != NTSTATUS.STATUS_SUCCESS)
             {
@@ -50,7 +51,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             DeviceData Data = new DeviceData();
             Data.File = File;
             Data.FileHandle = FileHandle;
-            Data.EventHandle = EventHandle;
+            Data.Event = Event;
             Data.ApcRoutine = ApcRoutine;
             Data.ApcContext = ApcContext;
             Data.IoStatusBlock = IoStatusBlockPtr;
@@ -87,7 +88,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             ulong Information = Data.Information;
             Instance.WinHelper.WriteIoStatusBlock(Instance, IoStatusBlockPtr, Status, Information);
-            Instance.WinHelper.SignalIoEvent(EventHandle, Status);
+            WinSysHelper.SignalIoEvent(Event, Status);
             Instance.WinHelper.QueueImmediateCompletion(File, ApcRoutine, ApcContext, IoStatusBlockPtr, Status, Information);
             return Status;
         }

@@ -90,14 +90,14 @@ namespace Brovan.Core.Emulation.OS.Windows
         {
         }
 
-        public NTSTATUS Read(BinaryEmulator Instance, WinFile File, ulong EventHandle, ulong ApcRoutine, ulong ApcContext, ulong IoStatusBlock, ulong Buffer, uint Length)
+        public NTSTATUS Read(BinaryEmulator Instance, WinFile File, WinEvent? Event, ulong ApcRoutine, ulong ApcContext, ulong IoStatusBlock, ulong Buffer, uint Length)
         {
             if (Length < ReportLength)
                 return NTSTATUS.STATUS_INVALID_BUFFER_SIZE;
 
             HidReadRequest Request = new HidReadRequest
             {
-                Io = PendingIoRequest.CreateIo(Instance, File, EventHandle, ApcRoutine, ApcContext, IoStatusBlock),
+                Io = PendingIoRequest.CreateIo(Instance, File, Event, ApcRoutine, ApcContext, IoStatusBlock),
                 Owner = this,
                 Source = Instance.WinHelper.GamepadNodes,
                 Buffer = Buffer,

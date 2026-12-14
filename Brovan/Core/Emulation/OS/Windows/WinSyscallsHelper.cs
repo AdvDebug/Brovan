@@ -449,11 +449,8 @@ namespace Brovan.Core.Emulation.OS.Windows
         }
 
         // I/O that NtCancelSynchronousIoFile finds, and cancels unless it is NotCancellable.
-        internal WinPendingIo SynchronousIo(WinFile File, ulong EventHandle, ulong ApcRoutine, ulong ApcContext, ulong IoStatusBlock, bool NotCancellable = false)
-        {
-            WinEvent Event = EventHandle == 0 ? null : GetEventByHandle(EventHandle, AccessMask.GiveTemp);
-            return new WinPendingIo(File, Emulator.CurrentThreadId, Event, ApcRoutine, ApcContext, IoStatusBlock, NotCancellable);
-        }
+        internal WinPendingIo SynchronousIo(WinFile File, WinEvent? Event, ulong ApcRoutine, ulong ApcContext, ulong IoStatusBlock, bool NotCancellable = false)
+            => new WinPendingIo(File, Emulator.CurrentThreadId, Event, ApcRoutine, ApcContext, IoStatusBlock, NotCancellable);
 
         private bool TryParkForSyscallRetry(long Deadline, Task HostWork, WinPendingIo? SyncIo)
         {
@@ -474,6 +471,12 @@ namespace Brovan.Core.Emulation.OS.Windows
             }
             State.ResetSyncIo();
             State.SyncIo = SyncIo;
+            CallState Current = Call;
+            if (Current.IoEventTaken || State.KeepsIoEvent)
+            {
+                State.RetrySyscallStack = ReadStackPointer();
+                State.KeepIoEvent(Current.IoEventTaken, Current.IoEvent, SyscallRip, State.RetrySyscallNumber, State.RetrySyscallStack);
+            }
 
             Thread.WaitActive = true;
             StartWaitSet(Thread, State, HostWork != null ? WindowsWaitKind.HostWorkRetry : WindowsWaitKind.Retry);
@@ -842,33 +845,27 @@ namespace Brovan.Core.Emulation.OS.Windows
             QueueIoCompletion(File, Emulator.CurrentThread, ApcRoutine, ApcContext, IoStatusBlock, Status, Information, false);
         }
 
-        // The I/O manager clears the event before the driver sees the request.
-        public void ResetIoEvent(ulong EventHandle)
-        {
-            if (EventHandle == 0)
-                return;
-
-            GetEventByHandle(EventHandle, AccessMask.GiveTemp)?.SetState(false);
-        }
-
-        internal NTSTATUS ReferenceIoEvent(ulong EventHandle) => ReferenceIoEvent(EventHandle, null, out _);
-
         // NT references and resets the event once per request, so a re-run skips the reset. Event handles keep the raw
         // DesiredAccess, so EVENT_MODIFY_STATE is not checked.
         internal NTSTATUS ReferenceIoEvent(ulong EventHandle, WinEvent? Resolved, out WinEvent? Event)
         {
-            Event = Resolved;
+            CallState State = Call;
+            if (State.IoEventTaken)
+            {
+                Event = State.IoEvent;
+                return NTSTATUS.STATUS_SUCCESS;
+            }
+
+            Event = null;
+            State.IoEventTaken = true;
             if (EventHandle == 0)
                 return NTSTATUS.STATUS_SUCCESS;
 
-            bool Rerun = WinEmulatedThread.TryGetState(Emulator.CurrentThread)?.SyncIoRerun == true;
+            Event = Resolved;
             if (Event == null)
             {
-                if (Rerun)
-                {
-                    Event = GetEventByHandle(EventHandle, AccessMask.GiveTemp);
-                    return NTSTATUS.STATUS_SUCCESS;
-                }
+                if (State.ResolvedEventStatus != NTSTATUS.STATUS_SUCCESS && State.ResolvedEventHandle == EventHandle)
+                    return State.ResolvedEventStatus;
 
                 NTSTATUS Status = ReferenceObjectByHandle(EventHandle, AccessMask.GiveTemp, out WinEvent Found);
                 if (Status != NTSTATUS.STATUS_SUCCESS)
@@ -876,22 +873,14 @@ namespace Brovan.Core.Emulation.OS.Windows
                 Event = Found;
             }
 
-            if (!Rerun)
-                Event.SetState(false);
+            Event.SetState(false);
+            State.IoEvent = Event;
             return NTSTATUS.STATUS_SUCCESS;
         }
 
         /// <summary>
         /// Signals the optional event a file request carries, which is what GetOverlappedResult waits on.
         /// </summary>
-        public void SignalIoEvent(ulong EventHandle, NTSTATUS Status)
-        {
-            if (EventHandle == 0 || Status == NTSTATUS.STATUS_PENDING)
-                return;
-
-            GetEventByHandle(EventHandle, AccessMask.GiveTemp)?.SetState(true);
-        }
-
         internal static void SignalIoEvent(WinEvent? Event, NTSTATUS Status)
         {
             if (Status != NTSTATUS.STATUS_PENDING)
@@ -907,10 +896,8 @@ namespace Brovan.Core.Emulation.OS.Windows
         }
 
         // False leaves the call to KernelLock, whose path answers every failure in NT's order.
-        internal bool TryResolveFileRequest(ulong FileHandle, ulong EventHandle, ulong IoStatusBlockPtr, out WinFile File,
-            out AccessMask Granted, out WinEvent? Event)
+        internal bool TryResolveFileRequest(ulong FileHandle, ulong IoStatusBlockPtr, out WinFile File, out AccessMask Granted)
         {
-            Event = null;
             if (ReferenceObjectByHandle(FileHandle, AccessMask.GiveTemp, out File, out Granted) != NTSTATUS.STATUS_SUCCESS)
                 return WindowsGuest.SyscallDomainStats.FileFellBack(WindowsGuest.SyscallDomainStats.FileReason.Check);
             if (File.Domain != WinSyscallDomain.Self)
@@ -919,12 +906,6 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return WindowsGuest.SyscallDomainStats.FileFellBack(WindowsGuest.SyscallDomainStats.FileReason.KernelView);
             if (!IsAccessibleUserRange(IoStatusBlockPtr, sizeof(uint), true))
                 return WindowsGuest.SyscallDomainStats.FileFellBack(WindowsGuest.SyscallDomainStats.FileReason.Check);
-            if (EventHandle != 0)
-            {
-                if (ReferenceObjectByHandle(EventHandle, AccessMask.GiveTemp, out WinEvent Found) != NTSTATUS.STATUS_SUCCESS)
-                    return WindowsGuest.SyscallDomainStats.FileFellBack(WindowsGuest.SyscallDomainStats.FileReason.Check);
-                Event = Found;
-            }
 
             return true;
         }
@@ -3034,6 +3015,9 @@ namespace Brovan.Core.Emulation.OS.Windows
             public AccessMask ResolvedAccess;
             public ulong ResolvedEventHandle;
             public WinEvent? ResolvedEvent;
+            public NTSTATUS ResolvedEventStatus;
+            public WinEvent? IoEvent;
+            public bool IoEventTaken;
             public FileControlBlock? AdmittedChange;
         }
 
@@ -3118,6 +3102,9 @@ namespace Brovan.Core.Emulation.OS.Windows
             State.ResolvedAccess = 0;
             State.ResolvedEventHandle = 0;
             State.ResolvedEvent = null;
+            State.ResolvedEventStatus = NTSTATUS.STATUS_SUCCESS;
+            State.IoEvent = null;
+            State.IoEventTaken = false;
             EndUnlockedChange(State);
             if (!State.WaitResolved)
                 return;
@@ -3185,6 +3172,20 @@ namespace Brovan.Core.Emulation.OS.Windows
             Event = State.ResolvedEvent;
             State.ResolvedEvent = null;
             return File != null && State.ResolvedEventHandle == EventHandle;
+        }
+
+        internal void SetFailedIoEvent(ulong EventHandle, NTSTATUS Status)
+        {
+            CallState State = Call;
+            State.ResolvedEventHandle = EventHandle;
+            State.ResolvedEventStatus = Status;
+        }
+
+        internal void ResumeIoEvent(WinEvent? Event)
+        {
+            CallState State = Call;
+            State.IoEvent = Event;
+            State.IoEventTaken = true;
         }
 
         private static void EndUnlockedChange(CallState State)
@@ -4366,7 +4367,9 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return;
             }
 
-            ulong dispatcher = WinEmulatedThread.GetState(Emulator.CurrentThread).ExceptionFunc;
+            WindowsThreadState State = WinEmulatedThread.GetState(Emulator.CurrentThread);
+            State.DropIoEvent();
+            ulong dispatcher = State.ExceptionFunc;
             if (dispatcher == 0)
             {
                 dispatcher = GetExportAddress(ntdll, "KiUserExceptionDispatcher");
@@ -4815,6 +4818,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             WindowsThreadState State = WinEmulatedThread.GetState(Thread);
             WinPendingUserApc Apc = State.PendingUserApcs[ApcIndex];
             State.ApcAlertable = false;
+            State.DropIoEvent();
 
             if (PointerSize == 4)
                 return DispatchUserApcX86(Thread, State, ApcIndex, Apc, Dispatcher);
@@ -11788,9 +11792,9 @@ namespace Brovan.Core.Emulation.OS.Windows
                 if (Notification.IoStatusBlock != 0 && Emulator.IsRegionMapped(Notification.IoStatusBlock, 0x10))
                     WriteIoStatusBlock(Emulator, Notification.IoStatusBlock, NTSTATUS.STATUS_SUCCESS, 0);
 
-                if (Notification.EventHandle != 0)
+                if (Notification.Event != null)
                 {
-                    GetEventByHandle(Notification.EventHandle, AccessMask.GiveTemp)?.SetState(true);
+                    Notification.Event.SetState(true);
                 }
                 else if (Notification.KeyHandle != 0)
                 {

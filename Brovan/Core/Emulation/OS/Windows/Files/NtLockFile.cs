@@ -28,44 +28,44 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (FileObj.RefusesApcRoutine(ApcRoutine))
                 return NTSTATUS.STATUS_INVALID_PARAMETER;
 
-            Instance.WinHelper.ResetIoEvent(EventHandle);
+            Instance.WinHelper.ReferenceIoEvent(EventHandle, null, out WinEvent? Event);
 
             if (FileObj.Device)
             {
                 Instance.WinHelper.WriteIoStatusBlock(Instance, IoStatusBlockPtr, NTSTATUS.STATUS_INVALID_DEVICE_REQUEST, 0);
-                Instance.WinHelper.SignalIoEvent(EventHandle, NTSTATUS.STATUS_INVALID_DEVICE_REQUEST);
+                WinSysHelper.SignalIoEvent(Event, NTSTATUS.STATUS_INVALID_DEVICE_REQUEST);
                 return NTSTATUS.STATUS_INVALID_DEVICE_REQUEST;
             }
 
             if (FileObj.Directory)
             {
                 Instance.WinHelper.WriteIoStatusBlock(Instance, IoStatusBlockPtr, NTSTATUS.STATUS_INVALID_PARAMETER, 0);
-                Instance.WinHelper.SignalIoEvent(EventHandle, NTSTATUS.STATUS_INVALID_PARAMETER);
+                WinSysHelper.SignalIoEvent(Event, NTSTATUS.STATUS_INVALID_PARAMETER);
                 return NTSTATUS.STATUS_INVALID_PARAMETER;
             }
 
             if (!Instance.WinHelper.IsValidFileLockRange(Offset, Length))
             {
                 Instance.WinHelper.WriteIoStatusBlock(Instance, IoStatusBlockPtr, NTSTATUS.STATUS_INVALID_LOCK_RANGE, 0);
-                Instance.WinHelper.SignalIoEvent(EventHandle, NTSTATUS.STATUS_INVALID_LOCK_RANGE);
+                WinSysHelper.SignalIoEvent(Event, NTSTATUS.STATUS_INVALID_LOCK_RANGE);
                 return NTSTATUS.STATUS_INVALID_LOCK_RANGE;
             }
 
             Instance.WinHelper.KernelFiles?.ReleaseLockedPath(FileObj.Path);
             if (!FileObj.Fcb.TryLock(FileObj, (ulong)Offset, Length, Key, ExclusiveLock))
             {
-                WinPendingIo? SyncIo = FileObj.Synchronous ? Instance.WinHelper.SynchronousIo(FileObj, EventHandle, ApcRoutine, ApcContext, IoStatusBlockPtr) : null;
+                WinPendingIo? SyncIo = FileObj.Synchronous ? Instance.WinHelper.SynchronousIo(FileObj, Event, ApcRoutine, ApcContext, IoStatusBlockPtr) : null;
                 if (!FailImmediately && Instance.WinHelper.TryRetrySyscallAfterSlice(LockRetrySliceMilliseconds, SyncIo))
                     return NTSTATUS.STATUS_PENDING;
 
                 Instance.WinHelper.WriteIoStatusBlock(Instance, IoStatusBlockPtr, NTSTATUS.STATUS_LOCK_NOT_GRANTED, 0);
-                Instance.WinHelper.SignalIoEvent(EventHandle, NTSTATUS.STATUS_LOCK_NOT_GRANTED);
+                WinSysHelper.SignalIoEvent(Event, NTSTATUS.STATUS_LOCK_NOT_GRANTED);
                 PostFastLockPacket(Instance, FileObj, ApcContext, NTSTATUS.STATUS_LOCK_NOT_GRANTED);
                 return NTSTATUS.STATUS_LOCK_NOT_GRANTED;
             }
 
             Instance.WinHelper.WriteIoStatusBlock(Instance, IoStatusBlockPtr, NTSTATUS.STATUS_SUCCESS, 0);
-            Instance.WinHelper.SignalIoEvent(EventHandle, NTSTATUS.STATUS_SUCCESS);
+            WinSysHelper.SignalIoEvent(Event, NTSTATUS.STATUS_SUCCESS);
             PostFastLockPacket(Instance, FileObj, ApcContext, NTSTATUS.STATUS_SUCCESS);
 
             if ((Instance.Settings.Flags & LogFlags.Syscall) != 0)

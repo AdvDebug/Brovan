@@ -356,7 +356,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (!GeneralHelper.HostStreamInput.TryTakeWriterState(out bool Closed))
             {
                 GeneralHelper.HostStreamInput.RequestWriterState(Instance.WakeSignal);
-                WinPendingIo Io = Instance.WinHelper.SynchronousIo(Data.File, Data.EventHandle, Data.ApcRoutine, Data.ApcContext, Data.IoStatusBlock);
+                WinPendingIo Io = Instance.WinHelper.SynchronousIo(Data.File, Data.Event, Data.ApcRoutine, Data.ApcContext, Data.IoStatusBlock);
                 return Instance.WinHelper.TryRetrySyscallWhenDone(NextChange, Io) ? NTSTATUS.STATUS_PENDING : NTSTATUS.STATUS_UNSUCCESSFUL;
             }
 
@@ -525,12 +525,12 @@ namespace Brovan.Core.Emulation.OS.Windows
             return Token;
         }
 
-        internal static PipeRequest Create(BinaryEmulator Instance, PipeRequestKind Kind, WinFile File, ulong EventHandle, ulong ApcRoutine, ulong ApcContext, ulong IoStatusBlock)
+        internal static PipeRequest Create(BinaryEmulator Instance, PipeRequestKind Kind, WinFile File, WinEvent? Event, ulong ApcRoutine, ulong ApcContext, ulong IoStatusBlock)
         {
             return new PipeRequest
             {
                 Kind = Kind,
-                Io = PendingIoRequest.CreateIo(Instance, File, EventHandle, ApcRoutine, ApcContext, IoStatusBlock),
+                Io = PendingIoRequest.CreateIo(Instance, File, Event, ApcRoutine, ApcContext, IoStatusBlock),
                 Pipe = File.Pipe,
                 Token = TakeToken(),
             };

@@ -17,13 +17,15 @@ namespace Brovan.Core.Emulation.OS.Windows
             ulong SourceOffsetPtr = Instance.WinHelper.GetArg(5);
             ulong DestinationOffsetPtr = Instance.WinHelper.GetArg(6);
 
-            NTSTATUS Status = Copy(Instance, SourceHandle, DestinationHandle, EventHandle, IoStatusBlockPtr, Length, SourceOffsetPtr, DestinationOffsetPtr);
-            Instance.WinHelper.SignalIoEvent(EventHandle, Status);
+            NTSTATUS Status = Copy(Instance, SourceHandle, DestinationHandle, EventHandle, IoStatusBlockPtr, Length, SourceOffsetPtr, DestinationOffsetPtr, out WinEvent? Event);
+            if (Status == NTSTATUS.STATUS_SUCCESS)
+                WinSysHelper.SignalIoEvent(Event, Status);
             return Status;
         }
 
-        private static NTSTATUS Copy(BinaryEmulator Instance, ulong SourceHandle, ulong DestinationHandle, ulong EventHandle, ulong IoStatusBlockPtr, uint Length, ulong SourceOffsetPtr, ulong DestinationOffsetPtr)
+        private static NTSTATUS Copy(BinaryEmulator Instance, ulong SourceHandle, ulong DestinationHandle, ulong EventHandle, ulong IoStatusBlockPtr, uint Length, ulong SourceOffsetPtr, ulong DestinationOffsetPtr, out WinEvent? Event)
         {
+            Event = null;
             if (IoStatusBlockPtr == 0)
                 return NTSTATUS.STATUS_INVALID_PARAMETER;
 
@@ -39,7 +41,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return NTSTATUS.STATUS_INVALID_HANDLE;
             }
 
-            Instance.WinHelper.ResetIoEvent(EventHandle);
+            Instance.WinHelper.ReferenceIoEvent(EventHandle, null, out Event);
 
             if (Source.Device || Destination.Device || Source.Pipe != null || Destination.Pipe != null
                 || Source.Directory || Destination.Directory)

@@ -63,7 +63,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (Parked == null)
                 return Status;
 
-            WinPendingIo Io = Instance.WinHelper.SynchronousIo(Data.File, Data.EventHandle, Data.ApcRoutine, Data.ApcContext, Data.IoStatusBlock,
+            WinPendingIo Io = Instance.WinHelper.SynchronousIo(Data.File, Data.Event, Data.ApcRoutine, Data.ApcContext, Data.IoStatusBlock,
                 NotCancellable: Parked is BrovVulkParks.HostCall);
             if (!Instance.WinHelper.TryRetrySyscallWhenDone(Parked.Done.Task, Io))
             {

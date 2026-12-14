@@ -12,15 +12,14 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         public static NTSTATUS Handle(BinaryEmulator Instance, ulong FileHandle, ulong EventHandle, ulong ApcRoutine, ulong ApcContext, ulong IoStatusBlock, ulong FileInformation, uint Length, uint FileInformationClass, uint QueryFlags, ulong FileName)
         {
-            NTSTATUS Status = Query(Instance, FileHandle, EventHandle, ApcRoutine, ApcContext, IoStatusBlock, FileInformation, Length, FileInformationClass, QueryFlags, FileName, out bool EventReset);
-            if (EventReset)
-                Instance.WinHelper.SignalIoEvent(EventHandle, Status);
+            NTSTATUS Status = Query(Instance, FileHandle, EventHandle, ApcRoutine, ApcContext, IoStatusBlock, FileInformation, Length, FileInformationClass, QueryFlags, FileName, out WinEvent? Event);
+            WinSysHelper.SignalIoEvent(Event, Status);
             return Status;
         }
 
-        private static NTSTATUS Query(BinaryEmulator Instance, ulong FileHandle, ulong EventHandle, ulong ApcRoutine, ulong ApcContext, ulong IoStatusBlock, ulong FileInformation, uint Length, uint FileInformationClass, uint QueryFlags, ulong FileName, out bool EventReset)
+        private static NTSTATUS Query(BinaryEmulator Instance, ulong FileHandle, ulong EventHandle, ulong ApcRoutine, ulong ApcContext, ulong IoStatusBlock, ulong FileInformation, uint Length, uint FileInformationClass, uint QueryFlags, ulong FileName, out WinEvent? Event)
         {
-            EventReset = false;
+            Event = null;
             using GeneralHelper.IO.ProbeScope Scope = GeneralHelper.IO.BeginProbeScope();
             if (IoStatusBlock == 0 || FileInformation == 0)
                 return NTSTATUS.STATUS_ACCESS_VIOLATION;
@@ -55,11 +54,9 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return NTSTATUS.STATUS_INVALID_HANDLE;
             }
 
-            NTSTATUS EventStatus = Instance.WinHelper.ReferenceIoEvent(EventHandle);
+            NTSTATUS EventStatus = Instance.WinHelper.ReferenceIoEvent(EventHandle, null, out Event);
             if (EventStatus != NTSTATUS.STATUS_SUCCESS)
                 return EventStatus;
-
-            EventReset = true;
 
             string Mask = ReadUnicodeString64(Instance, FileName);
             if (Mask == null)

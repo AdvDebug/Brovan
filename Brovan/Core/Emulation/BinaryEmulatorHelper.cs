@@ -174,6 +174,8 @@ namespace Brovan.Core.Emulation
         bool InRunCallbacksAllowWorkers(BinaryEmulator Instance) => true;
         // Runs under SchedulerLock alone, after the state is Terminated.
         void OnThreadEnded(BinaryEmulator Instance, EmulatedThread Thread) { }
+        // Runs from the debugger while emulation is stopped.
+        void OnDebuggerRegistersWritten(BinaryEmulator Instance, EmulatedThread Thread) { }
         // Runs under SchedulerLock and reads only scheduler state.
         bool HasPendingGuestWork(BinaryEmulator Instance, EmulatedThread Thread);
 

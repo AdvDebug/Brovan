@@ -21,8 +21,13 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (RegKey == null)
                 return NTSTATUS.STATUS_INVALID_HANDLE;
 
-            if (EventHandle != 0 && Instance.WinHelper.GetEventByHandle(EventHandle, AccessMask.GiveTemp) == null)
-                return NTSTATUS.STATUS_INVALID_HANDLE;
+            WinEvent Event = null;
+            if (EventHandle != 0)
+            {
+                Event = Instance.WinHelper.GetEventByHandle(EventHandle, AccessMask.GiveTemp);
+                if (Event == null)
+                    return NTSTATUS.STATUS_INVALID_HANDLE;
+            }
 
             if (IoStatusBlock == 0)
                 return NTSTATUS.STATUS_INVALID_PARAMETER;
@@ -52,13 +57,13 @@ namespace Brovan.Core.Emulation.OS.Windows
             }
 
             Instance.WinHelper.WriteIoStatusBlock(Instance, IoStatusBlock, NTSTATUS.STATUS_PENDING, 0);
-            Instance.WinHelper.ResetIoEvent(EventHandle);
+            Event?.SetState(false);
             Instance.WinHelper.RegisterRegistryNotification(new WinRegistryNotification
             {
                 KeyPath = RegKey.FullPath,
                 WatchTree = WatchTree,
                 CompletionFilter = CompletionFilter,
-                EventHandle = EventHandle,
+                Event = Event,
                 KeyHandle = KeyHandle,
                 IoStatusBlock = IoStatusBlock,
                 ApcRoutine = ApcRoutine,

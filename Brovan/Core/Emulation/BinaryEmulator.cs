@@ -4988,6 +4988,7 @@ namespace Brovan.Core.Emulation
                     try { WriteRegister(kvp.Key, kvp.Value); }
                     catch { continue; }
                 }
+                Guest?.OnDebuggerRegistersWritten(this, CurrentThread);
             }
 
             if (Snapshot.MemoryRegions != null && Snapshot.MemoryRegions.Count > 0)
