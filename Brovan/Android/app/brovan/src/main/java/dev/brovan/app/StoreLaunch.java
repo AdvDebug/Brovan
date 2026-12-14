@@ -48,12 +48,54 @@ final class StoreLaunch {
 
     static void start(Activity activity, Program program, Settings settings, Consumer<Intent> ready,
                       Consumer<String> failed) {
+        if (!program.store().isEmpty()) {
+            StoreDownloads.Entry staged = StoreDownloads.find(activity, program.store(), program.storeApp());
+            if (staged != null && StoreDownloads.STAGED.equals(staged.state)) {
+                Toast.makeText(activity, R.string.play_refused_switching, Toast.LENGTH_SHORT).show();
+                String id = program.id();
+                StoreUpdates.finishThen(activity, staged, () -> activity.runOnUiThread(() -> {
+                    if (!activity.isFinishing() && !activity.isDestroyed()) {
+                        startReserved(activity, id, settings, ready, failed);
+                    }
+                }));
+                return;
+            }
+            startReserved(activity, program.id(), settings, ready, failed);
+            return;
+        }
+        startProgram(activity, program, settings, null, ready, failed);
+    }
+
+    // Reserve the build before reading its launch arguments.
+    private static void startReserved(Activity activity, String id, Settings settings, Consumer<Intent> ready,
+                                      Consumer<String> failed) {
+        Library library = new Library(activity);
+        Program program;
+        String reservation;
+        try {
+            reservation = library.reserveLaunch(id);
+            program = library.find(id);
+        } catch (Library.LaunchRefusedException refused) {
+            failed.accept(activity.getString(StoreUpdates.refusalText(refused.state)));
+            return;
+        } catch (IOException failure) {
+            failed.accept(failure.getMessage());
+            return;
+        }
+        startProgram(activity, program, settings, reservation, ready, failed);
+    }
+
+    private static void startProgram(Activity activity, Program program, Settings settings, String reservation,
+                                     Consumer<Intent> ready, Consumer<String> failed) {
         Intent player;
         try {
             player = PlayerActivity.intentFor(activity, program, settings);
         } catch (IOException failure) {
             failed.accept(failure.getMessage());
             return;
+        }
+        if (reservation != null) {
+            player.putExtra(PlayerActivity.EXTRA_RESERVATION, reservation);
         }
         if (StoreAccounts.EPIC.equals(program.store())) {
             if (!fullNetwork(player)) {
@@ -81,7 +123,7 @@ final class StoreLaunch {
         return binder;
     }
 
-    /** A sign-in the player asked for. Main thread only, except the thread that asks. */
+    // Only the Binder read runs off the main thread.
     static final class Pending {
         private final Handler main = new Handler(Looper.getMainLooper());
         private final List<Runnable> waiting = new ArrayList<>();
@@ -89,7 +131,7 @@ final class StoreLaunch {
         private String arguments;
 
         private Pending(IBinder binder) {
-            // The launcher side waits SIGN_IN_WAIT_MS from the moment the request reaches it.
+            // Allow time for Binder delivery before falling back to offline launch.
             main.postAtTime(() -> settle(null), SystemClock.uptimeMillis() + SIGN_IN_WAIT_MS + SIGN_IN_SLACK_MS);
             new Thread(() -> {
                 String taken = take(binder);

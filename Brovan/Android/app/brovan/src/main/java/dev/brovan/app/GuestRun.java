@@ -11,6 +11,9 @@ import android.util.Log;
 import android.view.Display;
 import android.widget.Toast;
 
+import java.io.File;
+import java.io.IOException;
+
 import dev.brovan.BrovanNative;
 import dev.brovan.BrovanSurfaceView;
 
@@ -147,6 +150,18 @@ final class GuestRun implements BrovanNative.Listener, BrovanNative.PlayerListen
         if (storeArguments != null) {
             arguments = arguments == null || arguments.isEmpty() ? storeArguments : arguments + " " + storeArguments;
         }
+        String programRoot = settings.getStringExtra(PlayerActivity.EXTRA_PROGRAM_ROOT);
+        if (session != null && !session.isEmpty() && programRoot != null && !programRoot.isEmpty()) {
+            try {
+                if (new Library(context).storeFolderBusy(new File(programRoot))) {
+                    startStatus = BrovanNative.STATUS_FAILED;
+                    return startStatus;
+                }
+            } catch (IOException unreadable) {
+                startStatus = BrovanNative.STATUS_FAILED;
+                return startStatus;
+            }
+        }
         // A spawned process resolves its image before its inherited mounts apply, so it mounts the program folder too.
         startStatus = BrovanNative.start(
                 settings.getStringExtra(PlayerActivity.EXTRA_EXECUTABLE),
@@ -154,7 +169,7 @@ final class GuestRun implements BrovanNative.Listener, BrovanNative.PlayerListen
                 directory,
                 null,
                 settings.getStringExtra(PlayerActivity.EXTRA_SETTINGS),
-                settings.getStringExtra(PlayerActivity.EXTRA_PROGRAM_ROOT));
+                programRoot);
         return startStatus;
     }
 

@@ -1,5 +1,4 @@
 using System;
-using System.Buffers;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
@@ -12,14 +11,12 @@ using System.Text;
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
+using Brovan.Core.Helpers;
 using Brovan.Core.Settings;
+using static Brovan.Stores.StoreJson;
 
 namespace Brovan.Stores
 {
-    /// <summary>
-    /// Epic Games Store, through the services the Epic Games Launcher uses. Sign-in happens on Epic's own website,
-    /// which hands the user an authorization code.
-    /// </summary>
     internal sealed class EpicClient : IStoreClient
     {
         // The Epic Games Launcher's public client registration.
@@ -63,6 +60,7 @@ namespace Brovan.Stores
             })
             {
                 Timeout = TimeSpan.FromSeconds(60),
+                MaxResponseContentBufferSize = MaxResponseBytes,
             };
             client.DefaultRequestHeaders.UserAgent.ParseAdd("Brovan");
             return client;
@@ -141,8 +139,9 @@ namespace Brovan.Stores
                     $"{AccountHost}/account/api/oauth/sessions/kill/{Uri.EscapeDataString(session.AccessToken)}", session);
                 using HttpResponseMessage response = Send(request);
             }
-            catch (StoreException)
+            catch (StoreException failure)
             {
+                Utils.LogError("[stores] Epic sign-out failed: " + failure.Kind);
             }
         }
 
@@ -273,27 +272,43 @@ namespace Brovan.Stores
             }
         }
 
-        public PrepareOutcome PrepareInstall(StoreSession session, StoreGame game, string cacheDirectory, long manifestLimit,
-            CancellationToken cancel)
+        public IManifestReader Manifests => ManifestReader.Instance;
+
+        private sealed class ManifestReader : IManifestReader
+        {
+            public static readonly ManifestReader Instance = new();
+
+            public InstallPlan Plan(byte[] manifest) => EpicManifest.Parse(manifest, "");
+
+            public PlanInventory Inventory(byte[] manifest) => EpicManifest.ReadInventory(manifest);
+        }
+
+        public IChunkSource ChunkSource(StoreSession session, StoreGame game) => new EpicChunkSource(AssetReply(session, game).Mirrors);
+
+        public (string Version, string Hash) LatestBuild(StoreSession session, StoreGame game)
+        {
+            (string build, string hash, _) = AssetReply(session, game);
+            return (build, hash);
+        }
+
+        private (string Build, string Hash, List<EpicMirror> Mirrors) AssetReply(StoreSession session, StoreGame game)
         {
             string url = $"{LauncherHost}/launcher/api/public/assets/v2/platform/Windows/namespace/{Uri.EscapeDataString(game.Namespace)}" +
                 $"/catalogItem/{Uri.EscapeDataString(game.CatalogItemId)}/app/{Uri.EscapeDataString(game.AppName)}/label/Live";
             using HttpRequestMessage request = Authed(HttpMethod.Get, url, session);
-            (string build, string hash, List<EpicMirror> mirrors) = ParseBuild(Read(request, StoreFailure.Unauthorized, gameRequest: true));
+            return ParseBuild(Read(request, StoreFailure.Unauthorized, gameRequest: true));
+        }
+
+        public PrepareOutcome PrepareInstall(StoreSession session, StoreGame game, string cacheDirectory, long manifestLimit,
+            CancellationToken cancel)
+        {
+            (string build, string hash, List<EpicMirror> mirrors) = AssetReply(session, game);
 
             ManifestCache saved = new(cacheDirectory, MemoryBudget.StoreManifestDirectoryBytes);
             bool knownHash = ManifestCache.IsKey(hash);
             byte[] kept = saved.Read(hash);
             if (kept != null)
-            {
-                try
-                {
-                    return Prepared(build, kept, Convert.FromHexString(hash), mirrors);
-                }
-                catch (StoreException)
-                {
-                }
-            }
+                return Prepared(build, kept, Convert.FromHexString(hash), mirrors);
 
             StoreException last = null;
             bool transient = false;
@@ -344,7 +359,7 @@ namespace Brovan.Stores
         }
 
         private static PrepareOutcome Prepared(string build, byte[] manifest, byte[] digest, List<EpicMirror> mirrors) =>
-            new(new PreparedInstall(build, EpicManifest.Parse(manifest, build), digest, new EpicChunkSource(mirrors)),
+            new(new PreparedInstall(build, EpicManifest.Parse(manifest, build), digest, new EpicChunkSource(mirrors), manifest),
                 build, manifest.Length);
 
         internal static (string Build, string Hash, List<EpicMirror> Mirrors) ParseBuild(string body)
@@ -431,19 +446,20 @@ namespace Brovan.Stores
             {
                 return Http.Send(request);
             }
-            catch (Exception failure) when (failure is HttpRequestException or TaskCanceledException or OperationCanceledException)
+            catch (HttpRequestException failure) when (failure.HttpRequestError == HttpRequestError.ConfigurationLimitExceeded)
+            {
+                throw new StoreException(StoreFailure.Failed, "Epic sent an unexpectedly large reply.");
+            }
+            catch (Exception failure) when (failure is HttpRequestException or OperationCanceledException)
             {
                 throw new StoreException(StoreFailure.Network, "Epic could not be reached.");
             }
         }
 
-        // A game's own endpoints answer 400 or 403 for that game alone; only a 401 there says the account is gone.
+        // For game requests, only HTTP 401 triggers session refresh.
         private string Read(HttpRequestMessage request, StoreFailure rejected, bool gameRequest = false)
         {
             using HttpResponseMessage response = Send(request);
-            if (response.Content.Headers.ContentLength > MaxResponseBytes)
-                throw new StoreException(StoreFailure.Failed, "Epic sent an unexpectedly large reply.");
-
             string body;
             try
             {
@@ -593,12 +609,9 @@ namespace Brovan.Stores
             return best;
         }
 
-        private static string Text(JsonElement element, string name) =>
-            element.TryGetProperty(name, out JsonElement value) && value.ValueKind == JsonValueKind.String ? value.GetString() : null;
-
         internal sealed record OwnedItem(string Namespace, string CatalogItemId, string AppName, long Acquired);
 
-        // Epic's image service scales on request. Full key art runs to megabytes; a card needs a few tens of KB.
+        // Epic's image service can resize cover art.
         internal static string CardCover(string url) =>
             url.StartsWith("https://cdn1.epicgames.com/", StringComparison.Ordinal) && url.IndexOf('?') < 0
                 ? url + "?w=640&resize=1&quality=medium"
@@ -712,11 +725,10 @@ namespace Brovan.Stores
     // The query signs the manifest request only; chunk requests go to the same base without it.
     internal sealed record EpicMirror(string Manifest, string ChunkBase, string Query);
 
-    // One HTTP/1.1 connection per download: on lossy links a single multiplexed connection is far slower than several.
+    // Separate HTTP/1.1 connections avoid stalls on lossy links.
     internal sealed class EpicChunkSource : IChunkSource
     {
         private const int MaxStoredChunk = InstallPlan.MaxChunkSize + 4096;
-        private const int MaxManifestBytes = 256 << 20;
         private const int UnknownLengthStart = 1 << 20;
         private static readonly TimeSpan TransferTimeout = TimeSpan.FromSeconds(60);
 
@@ -758,18 +770,9 @@ namespace Brovan.Stores
         {
             try
             {
-                (byte[] buffer, int length) = DownloadAsync(mirror.Manifest + mirror.Query, (int)Math.Min(limit, MaxManifestBytes), cancel)
-                    .GetAwaiter().GetResult();
-                if (length == buffer.Length)
-                    return buffer;
-                try
-                {
-                    return buffer.AsSpan(0, length).ToArray();
-                }
-                finally
-                {
-                    StoreBuffers.Return(buffer);
-                }
+                int maxBytes = (int)Math.Min(limit, InstallPlan.MaxManifestBytes);
+                return DownloadAsync(mirror.Manifest + mirror.Query, maxBytes, cancel, ownBuffer: true)
+                    .GetAwaiter().GetResult().Buffer;
             }
             catch (Exception failure) when (failure is HttpRequestException or IOException or TimeoutException
                                                 || failure is StoreException { Kind: StoreFailure.Network })
@@ -865,8 +868,9 @@ namespace Brovan.Stores
             }
         }
 
-        // HttpClient's own timeout stops at the headers, so the body gets an idle deadline that every read renews.
-        private static async Task<(byte[] Buffer, int Length)> DownloadAsync(string url, int limit, CancellationToken cancel)
+        // ResponseHeadersRead needs a separate body timeout.
+        private static async Task<(byte[] Buffer, int Length)> DownloadAsync(string url, int limit, CancellationToken cancel,
+            bool ownBuffer = false)
         {
             using CancellationTokenSource idle = CancellationTokenSource.CreateLinkedTokenSource(cancel);
             idle.CancelAfter(TransferTimeout);
@@ -885,9 +889,20 @@ namespace Brovan.Stores
                     throw new DownloadTooLargeException(declared.Value);
 
                 await using Stream body = await response.Content.ReadAsStreamAsync(idle.Token).ConfigureAwait(false);
-                return declared is > 0
-                    ? await ReadExactAsync(body, (int)declared.Value, idle).ConfigureAwait(false)
-                    : await ReadUnknownLengthAsync(body, limit, idle).ConfigureAwait(false);
+                if (declared is > 0)
+                    return await ReadExactAsync(body, (int)declared.Value, idle, ownBuffer).ConfigureAwait(false);
+
+                (byte[] buffer, int length) = await ReadUnknownLengthAsync(body, limit, idle).ConfigureAwait(false);
+                if (!ownBuffer)
+                    return (buffer, length);
+                try
+                {
+                    return (buffer.AsSpan(0, length).ToArray(), length);
+                }
+                finally
+                {
+                    StoreBuffers.Return(buffer);
+                }
             }
             catch (OperationCanceledException) when (!cancel.IsCancellationRequested)
             {
@@ -895,9 +910,10 @@ namespace Brovan.Stores
             }
         }
 
-        private static async Task<(byte[] Buffer, int Length)> ReadExactAsync(Stream body, int length, CancellationTokenSource idle)
+        private static async Task<(byte[] Buffer, int Length)> ReadExactAsync(Stream body, int length,
+            CancellationTokenSource idle, bool ownBuffer)
         {
-            byte[] buffer = StoreBuffers.Rent(length);
+            byte[] buffer = ownBuffer ? new byte[length] : StoreBuffers.Rent(length);
             try
             {
                 for (int done = 0; done < length;)
@@ -912,7 +928,8 @@ namespace Brovan.Stores
             }
             catch
             {
-                StoreBuffers.Return(buffer);
+                if (!ownBuffer)
+                    StoreBuffers.Return(buffer);
                 throw;
             }
         }

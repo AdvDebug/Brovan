@@ -61,7 +61,26 @@ final class Library {
     static final String KEY_STORE = "store";
     static final String KEY_STORE_APP = "store_app";
     static final String KEY_STORE_ARGUMENTS = "store_arguments";
+    static final String KEY_STORE_LAUNCH = "store_launch";
     static final String KEY_STORE_NAMESPACE = "store_namespace";
+    static final String KEY_STORE_ITEM = "store_item";
+    static final String KEY_STORE_HASH = "store_hash";
+    static final String KEY_STORE_VERSION = "store_version";
+    static final String KEY_STORE_OPERATION = "store_op";
+    static final String KEY_STORE_LATEST_HASH = "store_latest_hash";
+    static final String KEY_STORE_LATEST_VERSION = "store_latest_version";
+    static final String KEY_STORE_CHECKED = "store_checked";
+    private static final String KEY_STORE_CHECK = "store_check";
+    static final String KEY_STORE_STATE = "store_state";
+    static final String STATE_SWITCHING = "switching";
+    static final String STATE_REPAIRING = "repairing";
+    static final String STATE_NEEDS_REPAIR = "needs-repair";
+    private static final String RUN_RESERVATION = "reservation";
+    private static final String RUN_RESERVED_AT = "reserved_at";
+    private static final String RUN_RESERVED_HASH = "reserved_hash";
+    static final String STATE_FILES = "files";
+    private static final String REMOVE = "remove";
+    private static final long RESERVATION_MS = 60_000;
     private static final int MAX_TREE_DEPTH = 64;
     static final String KEY_SESSIONS = "sessions";
     private static final int MAX_SESSIONS = 10;
@@ -74,7 +93,9 @@ final class Library {
     private static final long REMOVAL_DELAY_MS = 10000;
     private static final int MIN_NAME_KEY = 3;
     private static final Object STORE_GATE = new Object();
+    private static final Map<String, File[]> FILES_CHANGES = new HashMap<>();
 
+    private final Context context;
     private final File root;
     private final File store;
     private final File virtualRoot;
@@ -82,6 +103,7 @@ final class Library {
     private volatile long installedConfirmation = Long.MAX_VALUE;
 
     Library(Context context) {
+        this.context = context.getApplicationContext();
         root = new File(context.getFilesDir(), ROOT);
         virtualRoot = new File(context.getFilesDir(), "VirtualFS");
         store = context.getDir("launcher", Context.MODE_PRIVATE);
@@ -548,6 +570,14 @@ final class Library {
         return new File(root, store + "+" + sanitize(app) + "+" + request.substring(0, Math.min(8, request.length())));
     }
 
+    File programFolder(String name) throws IOException {
+        File folder = child(root, name);
+        if (!folder.getParentFile().getCanonicalFile().equals(root.getCanonicalFile())) {
+            throw new IOException("The game folder is outside the library.");
+        }
+        return folder;
+    }
+
     Program findStoreGame(String store, String app) throws IOException {
         for (Program program : list()) {
             if (store.equals(program.store()) && app.equals(program.storeApp())) {
@@ -557,12 +587,34 @@ final class Library {
         return null;
     }
 
-    Program commitStoreGame(File directory, String executableRelativePath, String storeArguments, String title,
-                            String store, String app, String space) throws IOException {
+    static final class StoreBuild {
+        String executable = "";
+        String arguments = "";
+        String space = "";
+        String item = "";
+        String hash = "";
+        String version = "";
+        String operation = "";
+
+        static StoreBuild from(org.json.JSONObject reply) {
+            StoreBuild build = new StoreBuild();
+            build.executable = reply.optString("launchExe");
+            build.arguments = reply.optString("launchCommand");
+            build.space = reply.optString("namespace");
+            build.item = reply.optString("item");
+            build.hash = reply.optString("hash");
+            build.version = reply.optString("version");
+            build.operation = reply.optString("operation");
+            return build;
+        }
+    }
+
+    Program commitStoreGame(File directory, StoreBuild build, String title, String store, String app, String space,
+                            String item) throws IOException {
         return locked(() -> {
             migrate();
             if (!child(root, directory.getName()).equals(directory.getCanonicalFile())
-                    || !child(directory, executableRelativePath).isFile()) {
+                    || !child(directory, build.executable).isFile()) {
                 throw new IOException("The installed game is not in the library.");
             }
             String id = null;
@@ -573,22 +625,377 @@ final class Library {
                 }
             }
             Properties values = id == null ? new Properties() : read(record(id));
+            if (id == null) {
+                values.setProperty(KEY_NAME, title);
+            }
             values.setProperty(KEY_DIRECTORY, directory.getName());
-            values.setProperty(KEY_NAME, title);
-            values.setProperty(KEY_EXECUTABLE, executableRelativePath);
+            values.setProperty(KEY_EXECUTABLE, build.executable);
             values.setProperty(KEY_STORE, store);
             values.setProperty(KEY_STORE_APP, app);
-            values.setProperty(KEY_STORE_ARGUMENTS, storeArguments);
-            values.setProperty(KEY_STORE_NAMESPACE, space);
+            values.setProperty(KEY_STORE_ARGUMENTS, build.arguments);
+            values.setProperty(KEY_STORE_LAUNCH, "true");
+            values.setProperty(KEY_STORE_NAMESPACE, build.space.isEmpty() ? space : build.space);
+            values.setProperty(KEY_STORE_ITEM, build.item.isEmpty() ? item : build.item);
+            if (!build.version.isEmpty() || !build.hash.equalsIgnoreCase(values.getProperty(KEY_STORE_HASH, ""))) {
+                values.setProperty(KEY_STORE_VERSION, build.version);
+            }
+            values.setProperty(KEY_STORE_HASH, build.hash);
+            values.setProperty(KEY_STORE_OPERATION, build.operation);
+            if (build.hash.equalsIgnoreCase(values.getProperty(KEY_STORE_LATEST_HASH, ""))) {
+                values.remove(KEY_STORE_LATEST_HASH);
+                values.remove(KEY_STORE_LATEST_VERSION);
+            }
             id = id == null ? UUID.randomUUID().toString() : id;
             write(record(id), values);
             return readProgram(id);
         });
     }
 
+    static final class LaunchRefusedException extends IOException {
+        final String state;
+
+        LaunchRefusedException(String state) {
+            super(state);
+            this.state = state;
+        }
+    }
+
+    static String stateKind(String state) {
+        int space = state.indexOf(' ');
+        return space < 0 ? state : state.substring(0, space);
+    }
+
+    String reserveLaunch(String id) throws IOException {
+        return locked(() -> {
+            Properties values = read(record(id));
+            String state = values.getProperty(KEY_STORE_STATE, "");
+            if (!state.isEmpty()) {
+                throw new LaunchRefusedException(stateKind(state));
+            }
+            Properties run = readRun(id);
+            String token = UUID.randomUUID().toString();
+            run.setProperty(RUN_RESERVATION, token);
+            run.setProperty(RUN_RESERVED_AT, Long.toString(System.currentTimeMillis()));
+            run.setProperty(RUN_RESERVED_HASH, values.getProperty(KEY_STORE_HASH, ""));
+            write(runRecord(id), run);
+            return token;
+        });
+    }
+
+    private static boolean reservedNow(Properties run) {
+        long at = parseLong(run.getProperty(RUN_RESERVED_AT, "0"));
+        long age = System.currentTimeMillis() - at;
+        return run.containsKey(RUN_RESERVATION) && age >= 0 && age <= RESERVATION_MS;
+    }
+
+    // kind operation token pid start. A dash means the operation holds no live claim.
+    private static String stateOf(String kind, String operation, String token) {
+        return kind + " " + operation + " " + token + " " + owner();
+    }
+
+    private static String statePart(String state, int index) {
+        String[] parts = state.split(" ");
+        return index < parts.length ? parts[index] : "";
+    }
+
+    private boolean guestsGone(String id) throws IOException {
+        Set<Integer> guests = allGuestPids(context);
+        return guests != null && guests.isEmpty() && !reservedNow(readRun(id));
+    }
+
+    private static boolean unclaimed(String state) {
+        return "-".equals(statePart(state, 2)) || abandoned(state);
+    }
+
+    String beginMutation(String id, String kind, String operation) throws IOException {
+        return locked(() -> {
+            Properties values = read(record(id));
+            String state = values.getProperty(KEY_STORE_STATE, "");
+            boolean free = state.isEmpty()
+                    || STATE_NEEDS_REPAIR.equals(stateKind(state))
+                    && (STATE_REPAIRING.equals(kind) || REMOVE.equals(operation))
+                    || operation.equals(statePart(state, 1)) && unclaimed(state);
+            if (!free || !guestsGone(id)) {
+                return null;
+            }
+            String token = UUID.randomUUID().toString();
+            values.setProperty(KEY_STORE_STATE, stateOf(kind, operation, token));
+            write(record(id), values);
+            return token;
+        });
+    }
+
+    void endMutation(String id, String token, String leave) throws IOException {
+        locked(() -> {
+            Properties values = read(record(id));
+            String state = values.getProperty(KEY_STORE_STATE, "");
+            if (!token.equals(statePart(state, 2))) {
+                return null;
+            }
+            if (leave.isEmpty()) {
+                values.remove(KEY_STORE_STATE);
+            } else {
+                values.setProperty(KEY_STORE_STATE, stateOf(leave, statePart(state, 1), "-"));
+            }
+            write(record(id), values);
+            return null;
+        });
+    }
+
+    void clearState(String id, String operation) throws IOException {
+        locked(() -> {
+            Properties values = read(record(id));
+            String state = values.getProperty(KEY_STORE_STATE, "");
+            if (operation.equals(statePart(state, 1)) && unclaimed(state)) {
+                values.remove(KEY_STORE_STATE);
+                write(record(id), values);
+            }
+            return null;
+        });
+    }
+
+    void markNeedsRepair(String id, String operation) throws IOException {
+        locked(() -> {
+            Properties values = read(record(id));
+            String state = values.getProperty(KEY_STORE_STATE, "");
+            if (state.isEmpty() || STATE_NEEDS_REPAIR.equals(stateKind(state)) || abandoned(state)
+                    || operation.equals(statePart(state, 1)) && unclaimed(state)) {
+                values.setProperty(KEY_STORE_STATE, stateOf(STATE_NEEDS_REPAIR, operation, "-"));
+                write(record(id), values);
+            }
+            return null;
+        });
+    }
+
+    static boolean abandoned(String state) {
+        return !state.isEmpty() && !state.endsWith(" " + owner()) && !STATE_NEEDS_REPAIR.equals(stateKind(state));
+    }
+
+    private static boolean installRecord(File path) {
+        for (File part = path; part != null; part = part.getParentFile()) {
+            if (".brovan-install".equalsIgnoreCase(part.getName())) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean overlaps(File root, File[] paths) throws IOException {
+        for (File path : paths) {
+            if (within(root, path) || within(path, root)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    static boolean filesChanging(File root) throws IOException {
+        synchronized (STORE_GATE) {
+            for (File[] paths : FILES_CHANGES.values()) {
+                if (overlaps(root, paths)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+    }
+
+    String beginFilesChange(File path, File destination) throws IOException {
+        return locked(() -> {
+            File[] paths = destination == null ? new File[] { path } : new File[] { path, destination };
+            for (File affected : paths) {
+                if (installRecord(affected) || installRecord(affected.getCanonicalFile())) {
+                    return null;
+                }
+            }
+            for (StoreDownloads.Entry entry : StoreDownloads.entries(context)) {
+                if (entry.holdsRoot() && overlaps(entry.root(this), paths)) {
+                    return null;
+                }
+            }
+            List<String> claimed = new ArrayList<>();
+            for (Program program : readPrograms()) {
+                if (program.store().isEmpty()) {
+                    continue;
+                }
+                File directory = program.directory();
+                boolean holds = within(directory, path);
+                if (!holds && !within(path, directory)) {
+                    continue;
+                }
+                if (holds && destination != null) {
+                    return null;
+                }
+                if (!read(record(program.id())).getProperty(KEY_STORE_STATE, "").isEmpty() || !guestsGone(program.id())) {
+                    return null;
+                }
+                claimed.add(program.id());
+            }
+            String token = UUID.randomUUID().toString();
+            try {
+                for (String id : claimed) {
+                    Properties values = read(record(id));
+                    values.setProperty(KEY_STORE_STATE, stateOf(STATE_FILES, STATE_FILES, token));
+                    write(record(id), values);
+                }
+            } catch (IOException | RuntimeException failure) {
+                try {
+                    releaseFiles(claimed, token);
+                } catch (IOException rollback) {
+                    failure.addSuppressed(rollback);
+                }
+                throw failure;
+            }
+            FILES_CHANGES.put(token, paths);
+            return token;
+        });
+    }
+
+    private void releaseFiles(Iterable<String> ids, String token) throws IOException {
+        IOException problem = null;
+        for (String id : ids) {
+            try {
+                Properties values = read(record(id));
+                if (token.equals(statePart(values.getProperty(KEY_STORE_STATE, ""), 2))) {
+                    values.remove(KEY_STORE_STATE);
+                    write(record(id), values);
+                }
+            } catch (IOException failure) {
+                problem = failure;
+            }
+        }
+        if (problem != null) {
+            throw problem;
+        }
+    }
+
+    void endFilesChange(String token) throws IOException {
+        synchronized (STORE_GATE) {
+            FILES_CHANGES.remove(token);
+        }
+        locked(() -> {
+            releaseFiles(profileIds(), token);
+            return null;
+        });
+    }
+
+    void settleAbandoned(String id, String seen, String replacement) throws IOException {
+        locked(() -> {
+            Properties values = read(record(id));
+            if (!seen.equals(values.getProperty(KEY_STORE_STATE, ""))) {
+                return null;
+            }
+            if (replacement.isEmpty()) {
+                values.remove(KEY_STORE_STATE);
+            } else {
+                values.setProperty(KEY_STORE_STATE, stateOf(replacement, statePart(seen, 1), "-"));
+            }
+            write(record(id), values);
+            return null;
+        });
+    }
+
+    private static String owner() {
+        return android.os.Process.myPid() + " " + android.os.Process.getStartElapsedRealtime();
+    }
+
+    boolean storeFolderBusy(File programRoot) throws IOException {
+        return locked(() -> {
+            for (Program program : readPrograms()) {
+                if (!program.store().isEmpty() && program.directory().getCanonicalFile().equals(programRoot.getCanonicalFile())) {
+                    return !read(record(program.id())).getProperty(KEY_STORE_STATE, "").isEmpty();
+                }
+            }
+            return false;
+        });
+    }
+
+    long beginCheck(String id) throws IOException {
+        return locked(() -> {
+            Properties values = read(record(id));
+            long next = parseLong(values.getProperty(KEY_STORE_CHECK, "0")) + 1;
+            values.setProperty(KEY_STORE_CHECK, Long.toString(next));
+            write(record(id), values);
+            return next;
+        });
+    }
+
+    boolean finishCheck(String id, long check, String directory, String installed, String latest, String latestVersion)
+            throws IOException {
+        return locked(() -> {
+            Properties values = read(record(id));
+            if (parseLong(values.getProperty(KEY_STORE_CHECK, "0")) != check
+                    || !directory.equals(values.getProperty(KEY_DIRECTORY, ""))
+                    || !values.getProperty(KEY_STORE_STATE, "").isEmpty() || installed.isEmpty()) {
+                return false;
+            }
+            String recorded = values.getProperty(KEY_STORE_HASH, "");
+            if (recorded.isEmpty()) {
+                values.setProperty(KEY_STORE_HASH, installed);
+            } else if (!recorded.equalsIgnoreCase(installed)) {
+                return false;
+            }
+            values.setProperty(KEY_STORE_CHECKED, Long.toString(System.currentTimeMillis()));
+            if (latest.isEmpty() || latest.equalsIgnoreCase(installed)) {
+                values.remove(KEY_STORE_LATEST_HASH);
+                values.remove(KEY_STORE_LATEST_VERSION);
+                if (!latestVersion.isEmpty() && values.getProperty(KEY_STORE_VERSION, "").isEmpty()) {
+                    values.setProperty(KEY_STORE_VERSION, latestVersion);
+                }
+            } else {
+                values.setProperty(KEY_STORE_LATEST_HASH, latest);
+                values.setProperty(KEY_STORE_LATEST_VERSION, latestVersion);
+            }
+            write(record(id), values);
+            return true;
+        });
+    }
+
+    void fillLaunch(String id, String directory, String hash, String executable, String arguments) throws IOException {
+        locked(() -> {
+            Properties values = read(record(id));
+            String recorded = values.getProperty(KEY_STORE_HASH, "");
+            if (!directory.equals(values.getProperty(KEY_DIRECTORY, "")) || !values.getProperty(KEY_STORE_STATE, "").isEmpty()
+                    || values.containsKey(KEY_STORE_LAUNCH) || hash.isEmpty() || executable.isEmpty()
+                    || !recorded.isEmpty() && !recorded.equalsIgnoreCase(hash)
+                    || !child(child(root, directory), executable).isFile()) {
+                return null;
+            }
+            values.setProperty(KEY_EXECUTABLE, executable);
+            values.setProperty(KEY_STORE_ARGUMENTS, arguments);
+            values.setProperty(KEY_STORE_LAUNCH, "true");
+            values.setProperty(KEY_STORE_HASH, hash);
+            write(record(id), values);
+            return null;
+        });
+    }
+
+    void fillStoreDetails(String id, String space, String item) throws IOException {
+        locked(() -> {
+            Properties values = read(record(id));
+            boolean changed = false;
+            if (values.getProperty(KEY_STORE_NAMESPACE, "").isEmpty() && !space.isEmpty()) {
+                values.setProperty(KEY_STORE_NAMESPACE, space);
+                changed = true;
+            }
+            if (values.getProperty(KEY_STORE_ITEM, "").isEmpty() && !item.isEmpty()) {
+                values.setProperty(KEY_STORE_ITEM, item);
+                changed = true;
+            }
+            if (changed) {
+                write(record(id), values);
+            }
+            return null;
+        });
+    }
+
     void remove(Program program) throws IOException {
         if (program.installed()) {
             throw new IOException("Installed programs are managed by the Windows guest.");
+        }
+        if (!program.store().isEmpty()) {
+            removeStoreGame(program);
+            return;
         }
         if (program.linked()) {
             locked(() -> {
@@ -599,6 +1006,22 @@ final class Library {
         }
         delete(program.directory());
         if (program.directory().exists()) {
+            throw new IOException("Some program files could not be deleted.");
+        }
+        filesRemoved(program.directory());
+    }
+
+    private void removeStoreGame(Program program) throws IOException {
+        if (StoreDownloads.holdsRoot(context, program.store(), program.storeApp())) {
+            throw new IOException(context.getString(R.string.store_remove_download));
+        }
+        String token = beginMutation(program.id(), STATE_FILES, REMOVE);
+        if (token == null) {
+            throw new IOException(context.getString(R.string.store_folder_busy));
+        }
+        delete(program.directory());
+        if (program.directory().exists()) {
+            endMutation(program.id(), token, STATE_NEEDS_REPAIR);
             throw new IOException("Some program files could not be deleted.");
         }
         filesRemoved(program.directory());
@@ -708,9 +1131,22 @@ final class Library {
         return child.getCanonicalPath().substring(root.getCanonicalPath().length() + 1);
     }
 
-    String beginRun(String id, int pid) throws IOException {
+    String beginRun(String id, int pid, String reservation) throws IOException {
         return locked(() -> {
-            read(record(id));
+            Properties values = read(record(id));
+            if (!values.getProperty(KEY_STORE, "").isEmpty()) {
+                Properties previous = readRun(id);
+                String reservedHash = previous.getProperty(RUN_RESERVED_HASH, "");
+                if (reservation == null || !reservation.equals(previous.getProperty(RUN_RESERVATION))
+                        || !reservedNow(previous)
+                        || !reservedHash.isEmpty() && !reservedHash.equals(values.getProperty(KEY_STORE_HASH, ""))) {
+                    throw new LaunchRefusedException("expired");
+                }
+                String state = values.getProperty(KEY_STORE_STATE, "");
+                if (!state.isEmpty()) {
+                    throw new LaunchRefusedException(stateKind(state));
+                }
+            }
             String token = UUID.randomUUID().toString();
             Properties run = new Properties();
             run.setProperty("token", token);
@@ -774,6 +1210,14 @@ final class Library {
     }
 
     static Set<Integer> activeGuestPids(Context context) {
+        return guestPids(context, false);
+    }
+
+    static Set<Integer> allGuestPids(Context context) {
+        return guestPids(context, true);
+    }
+
+    private static Set<Integer> guestPids(Context context, boolean children) {
         ActivityManager manager = context.getSystemService(ActivityManager.class);
         List<ActivityManager.RunningAppProcessInfo> running = manager == null ? null : manager.getRunningAppProcesses();
         if (running == null) {
@@ -783,15 +1227,20 @@ final class Library {
         String guestName = context.getPackageName() + ":guest";
         Set<Integer> active = new HashSet<>();
         for (ActivityManager.RunningAppProcessInfo process : running) {
-            if (guestName.equals(process.processName)) {
+            if (guestName.equals(process.processName)
+                    || (children && process.processName != null && process.processName.startsWith(guestName))) {
                 active.add(process.pid);
             }
         }
         return active;
     }
 
-    void checkRuns(Context context, Set<Integer> activePids) throws IOException {
+    void checkRuns() throws IOException {
         locked(() -> {
+            Set<Integer> activePids = activeGuestPids(context);
+            if (activePids == null) {
+                return null;
+            }
             for (Program program : readPrograms()) {
                 Properties run = readRun(program.id());
                 if (!Boolean.parseBoolean(run.getProperty("running"))) {

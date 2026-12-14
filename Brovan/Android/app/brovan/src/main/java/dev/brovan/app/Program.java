@@ -34,7 +34,19 @@ public final class Program {
     String store() { return values.getProperty(Library.KEY_STORE, ""); }
     String storeApp() { return values.getProperty(Library.KEY_STORE_APP, ""); }
     String storeArguments() { return values.getProperty(Library.KEY_STORE_ARGUMENTS, ""); }
+    boolean storeLaunchKnown() { return values.containsKey(Library.KEY_STORE_LAUNCH); }
     String storeNamespace() { return values.getProperty(Library.KEY_STORE_NAMESPACE, ""); }
+    String storeItem() { return values.getProperty(Library.KEY_STORE_ITEM, ""); }
+    String storeHash() { return values.getProperty(Library.KEY_STORE_HASH, ""); }
+    String storeVersion() { return values.getProperty(Library.KEY_STORE_VERSION, ""); }
+    String storeOperation() { return values.getProperty(Library.KEY_STORE_OPERATION, ""); }
+    String storeLatestHash() { return values.getProperty(Library.KEY_STORE_LATEST_HASH, ""); }
+    String storeLatestVersion() { return values.getProperty(Library.KEY_STORE_LATEST_VERSION, ""); }
+    String storeState() { return values.getProperty(Library.KEY_STORE_STATE, ""); }
+    boolean updateAvailable() { return !storeLatestHash().isEmpty() && !storeLatestHash().equalsIgnoreCase(storeHash()); }
+
+    long storeChecked() { return Library.parseLong(values.getProperty(Library.KEY_STORE_CHECKED)); }
+
     public File directory() { return directory; }
     public File executable() { return new File(directory, executableName()); }
     public String name() { return name; }
@@ -45,13 +57,7 @@ public final class Program {
 
     boolean lowMemoryExit() { return Boolean.parseBoolean(run.getProperty(Library.KEY_LOW_MEMORY_EXIT)); }
 
-    long lastStarted() {
-        try {
-            return Long.parseLong(run.getProperty("started", "0"));
-        } catch (NumberFormatException damaged) {
-            return 0;
-        }
-    }
+    long lastStarted() { return Library.parseLong(run.getProperty("started")); }
 
     public List<String> sessions() {
         String stored = run.getProperty(Library.KEY_SESSIONS, "");

@@ -1,7 +1,9 @@
 using System;
 using System.Buffers;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Globalization;
 using System.IO;
 using System.Net.Http;
 using System.Runtime.ExceptionServices;
@@ -9,6 +11,7 @@ using System.Security.Cryptography;
 using System.Threading;
 using System.Threading.Channels;
 using System.Threading.Tasks;
+using Brovan.Core.Settings;
 using Microsoft.Win32.SafeHandles;
 
 namespace Brovan.Stores
@@ -20,6 +23,13 @@ namespace Brovan.Stores
         /// returns how many bytes came over the network.
         /// </summary>
         Task<int> FetchAsync(PlannedChunk chunk, Memory<byte> destination, CancellationToken cancel);
+    }
+
+    internal interface IManifestReader
+    {
+        InstallPlan Plan(byte[] manifest);
+
+        PlanInventory Inventory(byte[] manifest);
     }
 
     internal sealed class InstallOptions
@@ -35,15 +45,69 @@ namespace Brovan.Stores
         public Action<long, long, long> Progress;
     }
 
+    internal enum InstallOutcome
+    {
+        Published,
+        Staged,
+    }
+
+    internal enum SwitchOutcome
+    {
+        Published,
+        NeedsDownload,
+    }
+
+    internal enum CancelOutcome
+    {
+        Nothing,
+        Restored,
+        NeedsRepair,
+        Switching,
+    }
+
+    internal enum InstallKind
+    {
+        Install,
+        Update,
+        Repair,
+    }
+
+    internal sealed class InstallJob
+    {
+        public InstallPlan Plan { get; init; }
+
+        public byte[] Manifest { get; init; }
+
+        public InstallGeneration Generation { get; init; }
+
+        public IManifestReader Reader { get; init; }
+
+        public string CacheDirectory { get; init; }
+
+        public InstallKind Kind { get; init; }
+
+        public bool AllowInPlace { get; init; }
+
+        public InstallGeneration Installed { get; set; }
+    }
+
+    internal sealed record InstallEstimate(bool Update, bool Older, long DownloadBytes, long ExtraBytes);
+
     internal sealed class StoreInstaller
     {
         public const string StateDirectory = ".brovan-install";
+        public const string PurgeFile = "purge";
+        private const string JournalFile = "journal";
+        private const string StageDirectory = "stage";
+        private const string LockFile = "lock";
         private const int VerifyBlock = 1 << 20;
         private const int BudgetUnit = 1 << 20;
 
         private readonly InstallPlan _plan;
-        private readonly IChunkSource _source;
+        private IChunkSource _source;
         private readonly string _root;
+        private readonly string _stage;
+        private readonly bool _stagedMode;
         private readonly InstallOptions _options;
         private readonly int[] _refStart;
         private readonly int[] _refFile;
@@ -61,6 +125,9 @@ namespace Brovan.Stores
         private readonly SemaphoreSlim _budgetEntry = new(1);
         private readonly int _budgetUnits;
         private InstallJournal _journal;
+        private PlanInventory _baseInventory;
+        private InstallKind _kind;
+        private LocalChunks _kept;
         private Channel<int> _verify;
         private CancellationTokenSource _stop;
         private Exception _fault;
@@ -70,71 +137,249 @@ namespace Brovan.Stores
         private long _totalBytes;
         private long _downloadedBytes;
 
-        private StoreInstaller(InstallPlan plan, IChunkSource source, string root, InstallOptions options)
+        private StoreInstaller(InstallPlan plan, PartIndex index, IChunkSource source, string root, bool stagedMode,
+            InstallJournal journal, InstallOptions options)
         {
             _plan = plan;
             _source = source;
             _root = root;
+            _stage = Path.Combine(root, StateDirectory, StageDirectory);
+            _stagedMode = stagedMode;
+            _journal = journal;
             _options = options;
             _remaining = new int[plan.Files.Count];
-            _handles = new FileHandles(plan, root, options.MaxOpenFiles, () =>
+            _handles = new FileHandles(plan, Location, options.MaxOpenFiles, () =>
             {
                 _commitNow = true;
                 _commitSignal.Release();
             });
             _budgetUnits = (int)Math.Clamp(options.MaxBufferedBytes / BudgetUnit, 2, int.MaxValue);
             _budget = new SemaphoreSlim(_budgetUnits);
-
-            int chunks = plan.Chunks.Count;
-            _refStart = new int[chunks + 1];
-            foreach (PlannedFile file in plan.Files)
-            {
-                foreach (PlannedPart part in file.Parts)
-                    _refStart[part.Chunk + 1]++;
-            }
-            for (int i = 0; i < chunks; i++)
-                _refStart[i + 1] += _refStart[i];
-            _refFile = new int[_refStart[chunks]];
-            _refPart = new int[_refStart[chunks]];
-            int[] fill = (int[])_refStart.Clone();
-            for (int f = 0; f < plan.Files.Count; f++)
-            {
-                PlannedPart[] parts = plan.Files[f].Parts;
-                for (int p = 0; p < parts.Length; p++)
-                {
-                    int slot = fill[parts[p].Chunk]++;
-                    _refFile[slot] = f;
-                    _refPart[slot] = p;
-                }
-            }
+            _refStart = index.Start;
+            _refFile = index.File;
+            _refPart = index.Part;
         }
 
-        public static async Task RunAsync(InstallPlan plan, byte[] planDigest, IChunkSource source, string root,
+        private string Location(int file) =>
+            _stagedMode && !_journal.Switching && !_journal.Published && !_journal.Kept[file]
+                ? Path.Combine(_stage, file.ToString(CultureInfo.InvariantCulture))
+                : InstallPlan.HostPath(_root, _plan.Files[file].Path);
+
+        public static Task<InstallOutcome> RunAsync(InstallPlan plan, byte[] planDigest, IChunkSource source, string root,
+            InstallOptions options, CancellationToken cancel) =>
+            RunAsync(new InstallJob
+            {
+                Plan = plan,
+                Generation = new InstallGeneration(Convert.ToHexString(planDigest), "", false, plan.Build, plan.LaunchExe,
+                    plan.LaunchCommand, "", ""),
+                AllowInPlace = true,
+            }, source, root, options, cancel);
+
+        public static async Task<InstallOutcome> RunAsync(InstallJob job, IChunkSource source, string root,
             InstallOptions options, CancellationToken cancel)
         {
-            Directory.CreateDirectory(Path.Combine(root, StateDirectory));
-            StoreInstaller installer = new(plan, source, root, options);
-            using InstallJournal journal = InstallJournal.Open(Path.Combine(root, StateDirectory, "journal"), planDigest,
-                plan.Chunks.Count, plan.Files.Count);
-            installer._journal = journal;
+            string state = Path.Combine(root, StateDirectory);
+            Directory.CreateDirectory(state);
+            using FolderLock folder = FolderLock.Take(state);
+            InstallJournal journal = Setup(job, root, state, out PlanInventory baseInventory, out byte[] baseManifest);
+            StoreInstaller installer = null;
+            LocalChunks local = null;
             try
             {
-                await installer.InstallAsync(cancel).ConfigureAwait(false);
+                job.Installed = journal.Generation.Legacy ? job.Generation : journal.Generation;
+                if (journal.Published)
+                    return InstallOutcome.Published;
+                if (journal.Switching)
+                {
+                    if (baseInventory == null)
+                        throw new StoreException(StoreFailure.Failed, "The update's file list is missing. Repair the game.");
+                    if (SwitchSteps(root, state, journal, job.Plan.Inventory(), baseInventory) == SwitchOutcome.Published)
+                        return InstallOutcome.Published;
+                }
+                PartIndex index = PartIndex.Build(job.Plan);
+                local = StagedSource(job, journal, root, baseInventory, baseManifest, source);
+                installer = new StoreInstaller(job.Plan, index, (IChunkSource)local ?? source, root, journal.Generation.Staged,
+                    journal, options)
+                {
+                    _baseInventory = baseInventory,
+                    _kind = job.Kind,
+                };
+                return await installer.InstallAsync(cancel).ConfigureAwait(false);
             }
             finally
             {
-                installer._handles.Dispose();
+                installer?._handles.Dispose();
+                installer?._kept?.Dispose();
+                local?.Dispose();
+                journal.Dispose();
             }
         }
 
-        private async Task InstallAsync(CancellationToken cancel)
+        private static LocalChunks StagedSource(InstallJob job, InstallJournal journal, string root, PlanInventory baseInventory,
+            byte[] baseManifest, IChunkSource network)
+        {
+            if (!journal.Generation.Staged || journal.Switching || journal.Published || baseManifest == null || job.Reader == null
+                || baseInventory == null || LocalChunks.Bytes(baseInventory, true) > MemoryBudget.StoreLocalChunkBytes)
+                return null;
+            try
+            {
+                InstallPlan basePlan = job.Reader.Plan(baseManifest);
+                return new LocalChunks(network, basePlan, PartIndex.Build(basePlan), root, _ => true);
+            }
+            catch (StoreException)
+            {
+                return null;
+            }
+        }
+
+        private void UseKeptFiles()
+        {
+            bool anyKept = false;
+            for (int f = 0; f < _plan.Files.Count && !anyKept; f++)
+                anyKept = _journal.Kept[f];
+            if (!anyKept || _kept != null
+                || LocalChunks.Bytes(_plan.Inventory(), false) > MemoryBudget.StoreLocalChunkBytes)
+                return;
+            _kept = new LocalChunks(_source, _plan, new PartIndex(_refStart, _refFile, _refPart), _root,
+                file => _journal.Kept[file]);
+            _source = _kept;
+        }
+
+        private static InstallJournal Setup(InstallJob job, string root, string state, out PlanInventory baseInventory,
+            out byte[] baseManifest)
+        {
+            string journalPath = Path.Combine(state, JournalFile);
+            TryDelete(journalPath + ".new");
+            FolderState current = InstallJournal.Scan(journalPath);
+            InstallPlan target = job.Plan;
+            InstallGeneration wanted = job.Generation;
+            baseInventory = null;
+            baseManifest = null;
+
+            bool repair = job.Kind == InstallKind.Repair;
+            bool needsAdmission = job.Kind == InstallKind.Update && !job.AllowInPlace;
+            if (needsAdmission && (current == null || !current.Published && (!current.Generation.Staged || current.Switching)))
+                throw new StoreException(StoreFailure.Failed, InPlaceNeeded);
+            bool resume = current != null && current.Generation.Identity == wanted.Identity
+                          && (current.Published || !current.Generation.Legacy)
+                          && (!repair || (!current.Published && !current.Generation.Staged
+                                          && current.Generation.Operation == wanted.Operation));
+            if (resume)
+            {
+                if (current.Generation.Base != null && !current.Published)
+                {
+                    baseManifest = ReadManifest(state, current.Generation.Base.Source, null);
+                    baseInventory = ReadInventory(job.Reader, baseManifest);
+                    if (baseInventory == null && current.Generation.Staged)
+                        throw new StoreException(StoreFailure.Failed, "The installed version's file list is missing. Repair the game.");
+                }
+                if (job.Manifest != null)
+                    WriteManifest(state, wanted.Source, job.Manifest);
+                return InstallJournal.Open(journalPath, target.Chunks.Count, target.Files.Count, wanted.Operation);
+            }
+            if (current is { Switching: true } || (repair && current is { Published: false, Generation.Staged: true }))
+                throw new StoreException(StoreFailure.Failed, "An update of this game is still being finished.");
+
+            InstallGeneration baseGeneration = null;
+            Func<int, bool> trusted = _ => false;
+            bool staged = false;
+            if (current != null && !repair)
+            {
+                if (current.Published)
+                {
+                    baseGeneration = current.Generation;
+                    staged = true;
+                    trusted = _ => true;
+                }
+                else if (current.Generation.Staged && current.Generation.Base != null)
+                {
+                    baseGeneration = current.Generation.Base;
+                    staged = true;
+                    trusted = _ => true;
+                }
+                else
+                {
+                    baseGeneration = current.Generation;
+                }
+                baseManifest = ReadManifest(state, baseGeneration.Source, job.CacheDirectory);
+                baseInventory = ReadInventory(job.Reader, baseManifest);
+                if (baseInventory == null)
+                {
+                    if (staged && !current.Published)
+                        throw new StoreException(StoreFailure.Failed, "The installed version's file list is missing.");
+                    staged = false;
+                }
+                else if (!staged)
+                {
+                    System.Collections.BitArray verified;
+                    using (InstallJournal old = InstallJournal.Open(journalPath, baseInventory.ChunkCount, baseInventory.Files.Count))
+                        verified = (System.Collections.BitArray)old.Verified.Clone();
+                    trusted = b => verified[b];
+                }
+            }
+
+            if (!staged && needsAdmission)
+                throw new StoreException(StoreFailure.Failed, InPlaceNeeded);
+            if (!staged && baseInventory != null)
+                CheckBlockers(root, target.Inventory().Files, baseInventory.Files, FolderNames(state));
+            if (job.Manifest != null)
+                WriteManifest(state, wanted.Source, job.Manifest);
+            if (baseManifest != null)
+                WriteManifest(state, baseGeneration.Source, baseManifest);
+
+            List<int> kept = new();
+            if (baseInventory != null)
+            {
+                bool[] keep = target.Kept(baseInventory.Files, trusted);
+                for (int f = 0; f < keep.Length; f++)
+                {
+                    if (keep[f])
+                        kept.Add(f);
+                }
+            }
+
+            InstallGeneration generation = wanted with
+            {
+                Staged = staged,
+                Base = baseGeneration == null ? null : baseGeneration with { Base = null },
+            };
+            TryDeleteDirectory(Path.Combine(state, StageDirectory));
+            InstallJournal created = InstallJournal.Create(journalPath, generation, target.Chunks.Count, target.Files.Count,
+                kept, false);
+            CollectManifests(state, generation.Source, generation.Base?.Source);
+            return created;
+        }
+
+        private async Task<InstallOutcome> InstallAsync(CancellationToken cancel)
         {
             ReconcileFiles();
-            if (_journal.Published)
+            if (!_journal.Checked)
+            {
+                if (!_stagedMode)
+                    await CheckAsync(cancel).ConfigureAwait(false);
+                _journal.MarkChecked();
+            }
+            if (!_stagedMode)
+                UseKeptFiles();
+            if (!_journal.Removed)
+            {
+                if (!_stagedMode && _baseInventory != null)
+                {
+                    string state = Path.Combine(_root, StateDirectory);
+                    List<InventoryFile> target = _plan.Inventory().Files;
+                    StringComparer names = FolderNames(state);
+                    CheckBlockers(_root, target, _baseInventory.Files, names);
+                    List<string> remove = InstallPlan.RemovedPaths(target, _baseInventory.Files, names);
+                    RemoveFiles(_root, remove, _baseInventory.Files);
+                    AddPurge(state, remove);
+                }
+                _journal.MarkRemoved();
+            }
+            if (_journal.Staged)
             {
                 CountProgress();
                 ReportProgress();
-                return;
+                return InstallOutcome.Staged;
             }
 
             for (int pass = 0; ; pass++)
@@ -158,13 +403,97 @@ namespace Brovan.Stores
                     string missing = FirstUnverified();
                     if (missing != null)
                         throw new StoreException(StoreFailure.Failed, $"{missing} was not completed.");
+                    if (_stagedMode && !_journal.Switching)
+                    {
+                        Commit(false);
+                        _journal.MarkStaged();
+                        return InstallOutcome.Staged;
+                    }
+                    if (_kind != InstallKind.Install)
+                        AddPurge(Path.Combine(_root, StateDirectory), WrittenPaths());
                     Commit(true);
-                    return;
+                    Published(Path.Combine(_root, StateDirectory), _journal.Generation);
+                    return InstallOutcome.Published;
                 }
                 Commit(false);
                 if (pass >= _options.RepairPasses)
                     throw new StoreException(StoreFailure.Failed, "Some game files kept failing their check after download.");
                 _journal.Reset(reset, Array.Empty<int>());
+            }
+        }
+
+        private List<string> WrittenPaths()
+        {
+            List<string> paths = new();
+            for (int f = 0; f < _plan.Files.Count; f++)
+            {
+                if (_kind == InstallKind.Repair || !_journal.Kept[f])
+                    paths.Add(_plan.Files[f].Path);
+            }
+            return paths;
+        }
+
+        private static void Published(string state, InstallGeneration generation)
+        {
+            TryDeleteDirectory(Path.Combine(state, StageDirectory));
+            CollectManifests(state, generation.Source, null);
+        }
+
+        private async Task CheckAsync(CancellationToken cancel)
+        {
+            List<int> candidates = new();
+            for (int f = 0; f < _plan.Files.Count; f++)
+            {
+                if (_journal.Verified[f])
+                    continue;
+                FileInfo info = new(Location(f));
+                if (info.Exists && info.Length == _plan.Files[f].Size)
+                    candidates.Add(f);
+            }
+            ConcurrentBag<int> good = new();
+            await Parallel.ForEachAsync(candidates, new ParallelOptions
+            {
+                MaxDegreeOfParallelism = Math.Max(1, _options.Verifiers),
+                CancellationToken = cancel,
+            }, (file, token) =>
+            {
+                if (HashMatches(Location(file), _plan.Files[file].Size, _plan.Files[file].Sha1, token))
+                    good.Add(file);
+                return ValueTask.CompletedTask;
+            }).ConfigureAwait(false);
+            List<int> kept = new(good);
+            kept.Sort();
+            _journal.MarkKept(kept);
+        }
+
+        private static bool HashMatches(string path, long size, byte[] sha1, CancellationToken cancel)
+        {
+            byte[] block = ArrayPool<byte>.Shared.Rent(VerifyBlock);
+            try
+            {
+                using SafeFileHandle handle = File.OpenHandle(path, FileMode.Open, FileAccess.Read,
+                    FileShare.ReadWrite | FileShare.Delete);
+                if (RandomAccess.GetLength(handle) != size)
+                    return false;
+                using IncrementalHash sha = IncrementalHash.CreateHash(HashAlgorithmName.SHA1);
+                for (long offset = 0; offset < size;)
+                {
+                    cancel.ThrowIfCancellationRequested();
+                    int read = RandomAccess.Read(handle, block.AsSpan(0, (int)Math.Min(VerifyBlock, size - offset)), offset);
+                    if (read <= 0)
+                        return false;
+                    sha.AppendData(block, 0, read);
+                    offset += read;
+                }
+                return sha.GetHashAndReset().AsSpan().SequenceEqual(sha1);
+            }
+            catch (Exception failure) when (failure is IOException or UnauthorizedAccessException)
+            {
+                return false;
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(block);
             }
         }
 
@@ -263,7 +592,7 @@ namespace Brovan.Stores
                     counted |= _journal.Applied[part.Chunk];
                 if (!counted)
                     continue;
-                FileInfo info = new(InstallPlan.HostPath(_root, planned.Path));
+                FileInfo info = new(Location(f));
                 if (info.Exists && info.Length == planned.Size)
                     continue;
                 if (_journal.Verified[f])
@@ -546,16 +875,16 @@ namespace Brovan.Stores
             }
         }
 
-        // Progress covers every chunk the game uses, so it never moves backwards when a resumed install skips
-        // verified files.
         private void CountProgress()
         {
             bool[] used = new bool[_plan.Chunks.Count];
             long total = 0;
             long applied = 0;
-            foreach (PlannedFile file in _plan.Files)
+            for (int f = 0; f < _plan.Files.Count; f++)
             {
-                foreach (PlannedPart part in file.Parts)
+                if (_journal.Kept[f])
+                    continue;
+                foreach (PlannedPart part in _plan.Files[f].Parts)
                 {
                     if (used[part.Chunk])
                         continue;
@@ -572,6 +901,647 @@ namespace Brovan.Stores
         private void ReportProgress() =>
             _options.Progress?.Invoke(_appliedBytes, _totalBytes, Interlocked.Read(ref _downloadedBytes));
 
+        private const string InPlaceNeeded =
+            "This update has to change the game in place. Open the update again.";
+        private const string Changed = "This game's update changed. Check it again.";
+
+        public static SwitchOutcome Switch(string root, IManifestReader reader, string expectedOperation)
+        {
+            string state = Path.Combine(root, StateDirectory);
+            using FolderLock folder = FolderLock.Take(state);
+            string journalPath = Path.Combine(state, JournalFile);
+            FolderState current = InstallJournal.Scan(journalPath);
+            if (current == null || current.Published || !current.Generation.Staged || current.Generation.Base == null
+                || !(current.Staged || current.Switching))
+                throw new StoreException(StoreFailure.Failed, "This game has no update ready to finish.");
+            if (!string.IsNullOrEmpty(expectedOperation) && current.Generation.Operation != expectedOperation)
+                throw new StoreException(StoreFailure.Failed, Changed);
+
+            PlanInventory target = ReadInventory(reader, ReadManifest(state, current.Generation.Source, null));
+            PlanInventory baseFiles = ReadInventory(reader, ReadManifest(state, current.Generation.Base.Source, null));
+            if (target == null || baseFiles == null)
+                throw new StoreException(StoreFailure.Failed, "The update's file list is missing. Repair the game.");
+
+            using InstallJournal journal = InstallJournal.Open(journalPath, target.ChunkCount, target.Files.Count);
+            if (!journal.Switching)
+            {
+                string stage = Path.Combine(state, StageDirectory);
+                List<int> lost = new();
+                for (int f = 0; f < target.Files.Count; f++)
+                {
+                    FileInfo file = new(journal.Kept[f] ? InstallPlan.HostPath(root, target.Files[f].Path)
+                        : Path.Combine(stage, f.ToString(CultureInfo.InvariantCulture)));
+                    if (!file.Exists || file.Length != target.Files[f].Size)
+                        lost.Add(f);
+                }
+                if (lost.Count > 0)
+                {
+                    journal.Reset(AllChunks(target.ChunkCount), lost);
+                    return SwitchOutcome.NeedsDownload;
+                }
+                CheckBlockers(root, target.Files, baseFiles.Files, FolderNames(state));
+                journal.MarkSwitching();
+            }
+            return SwitchSteps(root, state, journal, target, baseFiles);
+        }
+
+        private static SwitchOutcome SwitchSteps(string root, string state, InstallJournal journal, PlanInventory target,
+            PlanInventory baseFiles)
+        {
+            string stage = Path.Combine(state, StageDirectory);
+            List<string> remove = InstallPlan.RemovedPaths(target.Files, baseFiles.Files, FolderNames(state));
+            RemoveFiles(root, remove, baseFiles.Files);
+
+            List<int> missing = new();
+            List<string> moved = new(remove);
+            for (int f = 0; f < target.Files.Count; f++)
+            {
+                if (journal.Kept[f] || !journal.Verified[f])
+                    continue;
+                InventoryFile file = target.Files[f];
+                string final = InstallPlan.HostPath(root, file.Path);
+                string slot = Path.Combine(stage, f.ToString(CultureInfo.InvariantCulture));
+                moved.Add(file.Path);
+                try
+                {
+                    if (File.Exists(slot))
+                    {
+                        Directory.CreateDirectory(Path.GetDirectoryName(final));
+                        File.Move(slot, final, true);
+                    }
+                    else if (!HashMatches(final, file.Size, file.Sha1, CancellationToken.None))
+                    {
+                        missing.Add(f);
+                    }
+                }
+                catch (Exception failure) when (failure is IOException or UnauthorizedAccessException)
+                {
+                    throw new StoreException(StoreFailure.Failed, "Moving the update into place failed: " + failure.Message);
+                }
+            }
+
+            AddPurge(state, moved);
+            if (missing.Count > 0)
+                journal.Reset(AllChunks(target.ChunkCount), missing);
+            for (int f = 0; f < target.Files.Count; f++)
+            {
+                if (!journal.Verified[f])
+                    return SwitchOutcome.NeedsDownload;
+            }
+            journal.Commit(Array.Empty<int>(), Array.Empty<int>(), true);
+            Published(state, journal.Generation);
+            return SwitchOutcome.Published;
+        }
+
+        private static int[] AllChunks(int count)
+        {
+            int[] chunks = new int[count];
+            for (int i = 0; i < count; i++)
+                chunks[i] = i;
+            return chunks;
+        }
+
+        private static void CheckBlockers(string root, List<InventoryFile> target, List<InventoryFile> baseFiles,
+            StringComparer names)
+        {
+            string blocker = FindBlocker(root, target, baseFiles, names);
+            if (blocker != null)
+                throw new StoreException(StoreFailure.Failed, $"{blocker} is in the way of the update.");
+        }
+
+        private static string FindBlocker(string root, List<InventoryFile> target, List<InventoryFile> baseFiles,
+            StringComparer names)
+        {
+            HashSet<string> managed = new(baseFiles.Count, names);
+            HashSet<string> managedFolders = new(names);
+            foreach (InventoryFile file in baseFiles)
+            {
+                managed.Add(file.Path);
+                for (int slash = file.Path.IndexOf('/'); slash > 0; slash = file.Path.IndexOf('/', slash + 1))
+                    managedFolders.Add(file.Path[..slash]);
+            }
+            string rootFull = Path.GetFullPath(root);
+            foreach (InventoryFile file in target)
+            {
+                for (int slash = file.Path.IndexOf('/'); slash > 0; slash = file.Path.IndexOf('/', slash + 1))
+                {
+                    string prefix = file.Path[..slash];
+                    if (File.Exists(InstallPlan.HostPath(root, prefix)) && !managed.Contains(prefix))
+                        return prefix;
+                }
+                string host = InstallPlan.HostPath(root, file.Path);
+                if (File.Exists(host))
+                {
+                    if (!managed.Contains(file.Path))
+                        return file.Path;
+                    continue;
+                }
+                if (!Directory.Exists(host))
+                    continue;
+                if (!managedFolders.Contains(file.Path))
+                    return file.Path;
+                foreach (string inside in Directory.EnumerateFileSystemEntries(host, "*", SearchOption.AllDirectories))
+                {
+                    string relative = InstallPlan.NormalizePath(Path.GetRelativePath(rootFull, inside));
+                    if (Directory.Exists(inside) ? !managedFolders.Contains(relative) : !managed.Contains(relative))
+                        return relative;
+                }
+            }
+            return null;
+        }
+
+        private static void RemoveFiles(string root, List<string> remove, List<InventoryFile> baseFiles)
+        {
+            try
+            {
+                foreach (string path in remove)
+                {
+                    string host = InstallPlan.HostPath(root, path);
+                    if (File.Exists(host))
+                        File.Delete(host);
+                }
+                SortedSet<string> folders = new(Comparer<string>.Create((a, b) =>
+                {
+                    int depth = Depth(b).CompareTo(Depth(a));
+                    return depth != 0 ? depth : string.CompareOrdinal(a, b);
+                }));
+                foreach (InventoryFile file in baseFiles)
+                {
+                    for (int slash = file.Path.IndexOf('/'); slash > 0; slash = file.Path.IndexOf('/', slash + 1))
+                        folders.Add(file.Path[..slash]);
+                }
+                foreach (string folder in folders)
+                {
+                    string host = InstallPlan.HostPath(root, folder);
+                    if (Directory.Exists(host) && !Directory.EnumerateFileSystemEntries(host).Any())
+                        Directory.Delete(host);
+                }
+            }
+            catch (Exception failure) when (failure is IOException or UnauthorizedAccessException)
+            {
+                throw new StoreException(StoreFailure.Failed, "Removing old game files failed: " + failure.Message);
+            }
+        }
+
+        private static int Depth(string path)
+        {
+            int depth = 0;
+            foreach (char c in path)
+            {
+                if (c == '/')
+                    depth++;
+            }
+            return depth;
+        }
+
+        public static CancelOutcome Cancel(string root, IManifestReader reader, string expectedOperation)
+        {
+            string state = Path.Combine(root, StateDirectory);
+            if (!Directory.Exists(state))
+                return CancelOutcome.Nothing;
+            using FolderLock folder = FolderLock.Take(state);
+            string journalPath = Path.Combine(state, JournalFile);
+            FolderState current = InstallJournal.Scan(journalPath);
+            if (current == null || current.Published)
+                return CancelOutcome.Nothing;
+            if (!string.IsNullOrEmpty(expectedOperation) && current.Generation.Operation != expectedOperation)
+                return CancelOutcome.Nothing;
+            if (current.Switching)
+                return CancelOutcome.Switching;
+            if (!current.Generation.Staged || current.Generation.Base == null)
+                return CancelOutcome.NeedsRepair;
+
+            InstallGeneration restored = current.Generation.Base;
+            PlanInventory baseFiles = ReadInventory(reader, ReadManifest(state, restored.Source, null));
+            if (baseFiles == null)
+                throw new StoreException(StoreFailure.Failed, "The installed version's file list is missing.");
+            InstallJournal.Create(journalPath, restored, baseFiles.ChunkCount, baseFiles.Files.Count, Array.Empty<int>(), true)
+                .Dispose();
+            Published(state, restored);
+            return CancelOutcome.Restored;
+        }
+
+        public static FolderState Inspect(string root, out bool busy)
+        {
+            busy = false;
+            string state = Path.Combine(root, StateDirectory);
+            if (!Directory.Exists(state))
+                return null;
+            using FolderLock folder = FolderLock.TryTake(state);
+            if (folder == null)
+            {
+                busy = true;
+                return null;
+            }
+            return InstallJournal.Scan(Path.Combine(state, JournalFile));
+        }
+
+        public static InstallEstimate Estimate(string root, InstallPlan target, string targetSource, IManifestReader reader,
+            string cacheDirectory)
+        {
+            if (string.IsNullOrEmpty(root) || !Directory.Exists(root))
+                return new InstallEstimate(false, false, target.DownloadSize, target.InstallSize);
+            string state = Path.Combine(root, StateDirectory);
+            FolderState current = Inspect(root, out bool busy);
+            if (busy)
+                throw new StoreException(StoreFailure.Failed, "Another install is using this game's folder.");
+            InstallGeneration installed = current is { Published: true } ? current.Generation
+                : current is { Generation.Staged: true } ? current.Generation.Base : null;
+            if (installed != null && installed.Source.Equals(targetSource, StringComparison.OrdinalIgnoreCase))
+                return new InstallEstimate(false, false, target.DownloadSize, target.InstallSize);
+            byte[] baseManifest = installed == null ? null : ReadManifest(state, installed.Source, cacheDirectory);
+            PlanInventory baseFiles = ReadInventory(reader, baseManifest);
+            if (baseFiles == null)
+            {
+                long growth = 0;
+                foreach (PlannedFile file in target.Files)
+                {
+                    FileInfo existing = new(InstallPlan.HostPath(root, file.Path));
+                    growth += Math.Max(0, file.Size - (existing.Exists ? existing.Length : 0));
+                }
+                return new InstallEstimate(true, true, target.DownloadSize, growth);
+            }
+
+            bool[] kept = target.Kept(baseFiles.Files, _ => true);
+            using LocalChunks local = LocalChunks.Bytes(baseFiles, true) <= MemoryBudget.StoreLocalChunkBytes
+                ? TryLocal(reader, baseManifest, root)
+                : null;
+            bool[] counted = new bool[target.Chunks.Count];
+            long download = 0;
+            long extra = 0;
+            for (int f = 0; f < target.Files.Count; f++)
+            {
+                if (kept[f])
+                    continue;
+                extra += target.Files[f].Size;
+                foreach (PlannedPart part in target.Files[f].Parts)
+                {
+                    if (counted[part.Chunk])
+                        continue;
+                    counted[part.Chunk] = true;
+                    PlannedChunk chunk = target.Chunks[part.Chunk];
+                    if (local == null || !local.Covers(chunk))
+                        download += chunk.StoredSize > 0 ? chunk.StoredSize : chunk.Size;
+                }
+            }
+            return new InstallEstimate(true, false, download, extra);
+        }
+
+        private static LocalChunks TryLocal(IManifestReader reader, byte[] baseManifest, string root)
+        {
+            try
+            {
+                InstallPlan basePlan = reader.Plan(baseManifest);
+                return new LocalChunks(null, basePlan, PartIndex.Build(basePlan), root, _ => true);
+            }
+            catch (StoreException)
+            {
+                return null;
+            }
+        }
+
+        private static PlanInventory ReadInventory(IManifestReader reader, byte[] manifest)
+        {
+            if (manifest == null || reader == null)
+                return null;
+            try
+            {
+                return reader.Inventory(manifest);
+            }
+            catch (StoreException)
+            {
+                return null;
+            }
+        }
+
+        public static void PurgeShadows(string root, Func<string, string> overlayPathOf)
+        {
+            string list = Path.Combine(root, StateDirectory, PurgeFile);
+            if (!File.Exists(list))
+                return;
+            string mounted = Path.TrimEndingDirectorySeparator(Path.GetFullPath(root)) + Path.DirectorySeparatorChar;
+            List<string> left = new();
+            try
+            {
+                string[] paths = File.ReadAllLines(list);
+                Array.Sort(paths, StringComparer.OrdinalIgnoreCase);
+                for (int i = paths.Length - 1; i >= 0; i--)
+                {
+                    string line = paths[i];
+                    if (!InstallPlan.IsSafeRelativePath(line))
+                        continue;
+                    string overlay = overlayPathOf(line);
+                    if (overlay == null || Path.GetFullPath(overlay).StartsWith(mounted, StringComparison.Ordinal))
+                        continue;
+                    try
+                    {
+                        if (File.Exists(overlay))
+                        {
+                            File.Delete(overlay);
+                        }
+                        else if (Directory.Exists(overlay))
+                        {
+                            if (Directory.EnumerateFileSystemEntries(overlay).Any())
+                            {
+                                Brovan.Core.Helpers.Utils.LogError("store purge: the guest's folder hides a game file: " + line);
+                                left.Add(line);
+                            }
+                            else
+                            {
+                                Directory.Delete(overlay);
+                            }
+                        }
+                    }
+                    catch (Exception failure) when (failure is IOException or UnauthorizedAccessException)
+                    {
+                        Brovan.Core.Helpers.Utils.LogError("store purge of " + line + " failed: " + failure.Message);
+                        left.Add(line);
+                    }
+                }
+                if (left.Count == 0)
+                    File.Delete(list);
+                else
+                    WriteLines(list, left);
+            }
+            catch (Exception failure) when (failure is IOException or UnauthorizedAccessException)
+            {
+                Brovan.Core.Helpers.Utils.LogError("store purge of replaced game files failed: " + failure.Message);
+            }
+        }
+
+        public static byte[] SavedManifest(string root, string source, string cacheDirectory) =>
+            ReadManifest(Path.Combine(root, StateDirectory), source, cacheDirectory);
+
+        public static PlanInventory SavedInventory(string root, string source, string cacheDirectory, IManifestReader reader) =>
+            ReadInventory(reader, SavedManifest(root, source, cacheDirectory));
+
+        private static string ManifestPath(string state, string source) =>
+            Path.Combine(state, source.ToUpperInvariant() + ".manifest");
+
+        private static byte[] ReadManifest(string state, string source, string cacheDirectory)
+        {
+            if (!ManifestCache.IsKey(source))
+                return null;
+            string path = ManifestPath(state, source);
+            try
+            {
+                FileInfo info = new(path);
+                if (info.Exists && info.Length <= InstallPlan.MaxManifestBytes)
+                {
+                    byte[] bytes = File.ReadAllBytes(path);
+                    if (ManifestCache.Matches(source, SHA1.HashData(bytes)))
+                        return bytes;
+                }
+            }
+            catch (Exception failure) when (failure is IOException or UnauthorizedAccessException)
+            {
+                Brovan.Core.Helpers.Utils.LogError("store manifest read failed: " + failure.Message);
+            }
+            return new ManifestCache(cacheDirectory, MemoryBudget.StoreManifestDirectoryBytes).Read(source);
+        }
+
+        private static void WriteManifest(string state, string source, byte[] manifest)
+        {
+            string path = ManifestPath(state, source);
+            if (File.Exists(path) && ReadManifest(state, source, null) != null)
+                return;
+            string temporary = path + ".tmp";
+            using (FileStream file = new(temporary, FileMode.Create, FileAccess.Write, FileShare.None, 1, FileOptions.None))
+            {
+                file.Write(manifest);
+                file.Flush(true);
+            }
+            File.Move(temporary, path, true);
+        }
+
+        private static void CollectManifests(string state, string keep, string alsoKeep)
+        {
+            foreach (string path in Directory.EnumerateFiles(state))
+            {
+                string name = Path.GetFileName(path);
+                bool manifest = name.EndsWith(".manifest", StringComparison.OrdinalIgnoreCase);
+                if (!manifest && !name.EndsWith(".tmp", StringComparison.OrdinalIgnoreCase))
+                    continue;
+                string source = manifest ? name[..^".manifest".Length] : null;
+                if (source != null && (source.Equals(keep, StringComparison.OrdinalIgnoreCase)
+                                       || (alsoKeep != null && source.Equals(alsoKeep, StringComparison.OrdinalIgnoreCase))))
+                    continue;
+                TryDelete(path);
+            }
+        }
+
+        private static void AddPurge(string state, List<string> paths)
+        {
+            if (paths.Count == 0)
+                return;
+            string list = Path.Combine(state, PurgeFile);
+            SortedSet<string> all = new(StringComparer.Ordinal);
+            if (File.Exists(list))
+            {
+                foreach (string line in File.ReadLines(list))
+                    all.Add(line);
+            }
+            foreach (string path in paths)
+                all.Add(path);
+            WriteLines(list, all);
+        }
+
+        private static void WriteLines(string path, IEnumerable<string> lines)
+        {
+            string temporary = path + ".tmp";
+            using (FileStream file = new(temporary, FileMode.Create, FileAccess.Write, FileShare.None, 4096, FileOptions.None))
+            {
+                using (StreamWriter writer = new(file, leaveOpen: true))
+                {
+                    foreach (string line in lines)
+                        writer.WriteLine(line);
+                }
+                file.Flush(true);
+            }
+            File.Move(temporary, path, true);
+        }
+
+        private static StringComparer FolderNames(string state)
+        {
+            string probe = Path.Combine(state, "case-probe");
+            if (!File.Exists(probe))
+                File.WriteAllBytes(probe, Array.Empty<byte>());
+            return File.Exists(Path.Combine(state, "CASE-PROBE")) ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
+        }
+
+        private static void TryDelete(string path)
+        {
+            try
+            {
+                File.Delete(path);
+            }
+            catch (Exception failure) when (failure is IOException or UnauthorizedAccessException)
+            {
+                Brovan.Core.Helpers.Utils.LogError("store file not removed: " + failure.Message);
+            }
+        }
+
+        private static void TryDeleteDirectory(string path)
+        {
+            if (!Directory.Exists(path))
+                return;
+            try
+            {
+                Directory.Delete(path, true);
+            }
+            catch (Exception failure) when (failure is IOException or UnauthorizedAccessException)
+            {
+                throw new StoreException(StoreFailure.Failed, "Clearing old update files failed: " + failure.Message);
+            }
+        }
+
+        private sealed class FolderLock : IDisposable
+        {
+            private readonly FileStream _file;
+
+            private FolderLock(FileStream file) => _file = file;
+
+            public static FolderLock TryTake(string state)
+            {
+                try
+                {
+                    return new FolderLock(new FileStream(Path.Combine(state, LockFile), FileMode.OpenOrCreate, FileAccess.ReadWrite,
+                        FileShare.None, 1, FileOptions.None));
+                }
+                catch (IOException)
+                {
+                    return null;
+                }
+            }
+
+            public static FolderLock Take(string state)
+            {
+                for (int attempt = 0; attempt < 20; attempt++)
+                {
+                    FolderLock held = TryTake(state);
+                    if (held != null)
+                        return held;
+                    Thread.Sleep(50);
+                }
+                throw new StoreException(StoreFailure.Failed, "Another install is using this game's folder.");
+            }
+
+            public void Dispose() => _file.Dispose();
+        }
+
+        private sealed class LocalChunks : IChunkSource, IDisposable
+        {
+            private const int MaxHandles = 64;
+            private readonly IChunkSource _network;
+            private readonly InstallPlan _base;
+            private readonly PartIndex _index;
+            private readonly Dictionary<string, int> _byKey;
+            private readonly string _root;
+            private readonly Func<int, bool> _eligible;
+            private readonly ConcurrentDictionary<int, SafeFileHandle> _handles = new();
+
+            public LocalChunks(IChunkSource network, InstallPlan basePlan, PartIndex index, string root, Func<int, bool> eligible)
+            {
+                _network = network;
+                _base = basePlan;
+                _index = index;
+                _root = root;
+                _eligible = eligible;
+                _byKey = new Dictionary<string, int>(basePlan.Chunks.Count, StringComparer.Ordinal);
+                for (int c = 0; c < basePlan.Chunks.Count; c++)
+                    _byKey[basePlan.Chunks[c].Key] = c;
+            }
+
+            public static long Bytes(PlanInventory plan, bool parse) =>
+                plan.ChunkCount * 96L + (parse ? plan.PlanBytes + PartIndex.Bytes(plan.ChunkCount, plan.PartCount) : 0);
+
+            public bool Covers(PlannedChunk chunk) => Parts(chunk) != null;
+
+            public async Task<int> FetchAsync(PlannedChunk chunk, Memory<byte> destination, CancellationToken cancel)
+            {
+                if (TryRead(chunk, destination.Span))
+                    return 0;
+                return await _network.FetchAsync(chunk, destination, cancel).ConfigureAwait(false);
+            }
+
+            private List<(int File, PlannedPart Part)> Parts(PlannedChunk chunk)
+            {
+                if (!_byKey.TryGetValue(chunk.Key, out int baseChunk) || _base.Chunks[baseChunk].Size != chunk.Size
+                    || !_base.Chunks[baseChunk].Sha1.AsSpan().SequenceEqual(chunk.Sha1))
+                    return null;
+                List<(int, PlannedPart)> parts = new();
+                for (int r = _index.Start[baseChunk]; r < _index.Start[baseChunk + 1]; r++)
+                {
+                    int file = _index.File[r];
+                    if (_eligible(file))
+                        parts.Add((file, _base.Files[file].Parts[_index.Part[r]]));
+                }
+                parts.Sort((a, b) => a.Item2.ChunkOffset.CompareTo(b.Item2.ChunkOffset));
+                long covered = 0;
+                List<(int, PlannedPart)> needed = new(parts.Count);
+                foreach ((int file, PlannedPart part) in parts)
+                {
+                    if (part.ChunkOffset > covered)
+                        return null;
+                    if ((long)part.ChunkOffset + part.Size > covered)
+                    {
+                        needed.Add((file, part));
+                        covered = (long)part.ChunkOffset + part.Size;
+                    }
+                }
+                return covered >= chunk.Size ? needed : null;
+            }
+
+            private bool TryRead(PlannedChunk chunk, Span<byte> destination)
+            {
+                List<(int File, PlannedPart Part)> parts = Parts(chunk);
+                if (parts == null)
+                    return false;
+                try
+                {
+                    foreach ((int file, PlannedPart part) in parts)
+                    {
+                        SafeFileHandle handle = Handle(file, out bool shared);
+                        try
+                        {
+                            if (RandomAccess.Read(handle, destination.Slice(part.ChunkOffset, part.Size), part.FileOffset) != part.Size)
+                                return false;
+                        }
+                        finally
+                        {
+                            if (!shared)
+                                handle.Dispose();
+                        }
+                    }
+                }
+                catch (Exception failure) when (failure is IOException or UnauthorizedAccessException or StoreException)
+                {
+                    return false;
+                }
+                return InstallPlan.Matches(chunk, destination[..chunk.Size]);
+            }
+
+            private SafeFileHandle Handle(int file, out bool shared)
+            {
+                if (_handles.TryGetValue(file, out SafeFileHandle open))
+                {
+                    shared = true;
+                    return open;
+                }
+                SafeFileHandle handle = File.OpenHandle(InstallPlan.HostPath(_root, _base.Files[file].Path), FileMode.Open,
+                    FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                shared = _handles.Count < MaxHandles && _handles.TryAdd(file, handle);
+                return handle;
+            }
+
+            public void Dispose()
+            {
+                foreach (SafeFileHandle handle in _handles.Values)
+                    handle.Dispose();
+                _handles.Clear();
+            }
+        }
+
         // Lock order: an entry's Gate before _open. Eviction only closes clean handles, so no flush runs under _open.
         private sealed class FileHandles : IDisposable
         {
@@ -584,7 +1554,7 @@ namespace Brovan.Stores
             }
 
             private readonly InstallPlan _plan;
-            private readonly string _root;
+            private readonly Func<int, string> _path;
             private readonly int _limit;
             private readonly Dictionary<int, Entry> _open = new();
             private readonly HashSet<Entry> _dirty = new();
@@ -592,10 +1562,10 @@ namespace Brovan.Stores
             private readonly HashSet<string> _directories = new(StringComparer.Ordinal);
             private readonly Action _crowded;
 
-            public FileHandles(InstallPlan plan, string root, int limit, Action crowded)
+            public FileHandles(InstallPlan plan, Func<int, string> path, int limit, Action crowded)
             {
                 _plan = plan;
-                _root = root;
+                _path = path;
                 _limit = Math.Max(8, limit);
                 _crowded = crowded;
             }
@@ -643,7 +1613,7 @@ namespace Brovan.Stores
             private bool Open(int file, out SafeFileHandle handle)
             {
                 PlannedFile planned = _plan.Files[file];
-                string path = InstallPlan.HostPath(_root, planned.Path);
+                string path = _path(file);
                 string directory = Path.GetDirectoryName(path);
                 bool known;
                 lock (_directories)

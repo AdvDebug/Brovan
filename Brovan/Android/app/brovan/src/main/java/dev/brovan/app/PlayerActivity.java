@@ -92,6 +92,7 @@ public class PlayerActivity extends AppCompatActivity
     static final String EXTRA_GUEST_DIRECTORY = "guest_directory";
     static final String EXTRA_SESSION = "session";
     static final String EXTRA_PROGRAM_ROOT = "program_root";
+    static final String EXTRA_RESERVATION = "store_reservation";
     static final String EXTRA_TOKEN = "token";
     static final String EXTRA_DEPTH = "depth";
 
@@ -169,7 +170,7 @@ public class PlayerActivity extends AppCompatActivity
 
     static Intent intentFor(Context context, Program program, Settings settings) throws IOException {
         Library library = new Library(context);
-        Program current = library.find(program.id());
+        Program current = program.store().isEmpty() ? library.find(program.id()) : program;
         if (current.installed() && (!current.hasLaunchTarget() || !current.executable().isFile())) {
             throw new IOException("The installed program has no available launch shortcut.");
         }
@@ -388,8 +389,16 @@ public class PlayerActivity extends AppCompatActivity
     private void runGuest() {
         if (run.settings().getStringExtra(EXTRA_SESSION) == null) {
             try {
-                runToken = library.beginRun(programId, android.os.Process.myPid());
+                runToken = library.beginRun(programId, android.os.Process.myPid(),
+                        run.settings().getStringExtra(EXTRA_RESERVATION));
+            } catch (Library.LaunchRefusedException refused) {
+                fail(getString(StoreUpdates.refusalText(refused.state)));
+                return;
             } catch (IOException failure) {
+                if (run.settings().getStringExtra(EXTRA_RESERVATION) != null) {
+                    fail(getString(R.string.play_refused_expired));
+                    return;
+                }
                 showSaveFailure(failure);
             }
         }

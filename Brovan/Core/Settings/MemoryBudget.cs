@@ -35,6 +35,8 @@ namespace Brovan.Core.Settings
 
         public static long StoreManifestDirectoryBytes { get; private set; }
 
+        public static long StoreLocalChunkBytes { get; private set; }
+
         public static long DiagnosticLogBytes { get; private set; }
         public static long DiagnosticLogFileBytes { get; private set; }
 
@@ -260,6 +262,7 @@ namespace Brovan.Core.Settings
             CodeCacheDirectoryBytes = (long)Megabytes(Pick(Off: 512, Minimal: 384, Medium: 256, High: 128, Aggressive: 96));
             ImageCacheDirectoryBytes = (long)Megabytes(Pick(Off: 2048, Minimal: 1536, Medium: 1024, High: 768, Aggressive: 512));
             StoreManifestDirectoryBytes = (long)Megabytes(Pick(Off: 128, Minimal: 96, Medium: 64, High: 48, Aggressive: 32));
+            StoreLocalChunkBytes = (long)Megabytes(Pick(Off: 256, Minimal: 192, Medium: 128, High: 96, Aggressive: 64));
             DiagnosticLogBytes = (long)Megabytes(Pick(Off: 64, Minimal: 48, Medium: 32, High: 16, Aggressive: 8));
             DiagnosticLogFileBytes = (long)Megabytes(Pick(Off: 4, Minimal: 4, Medium: 2, High: 2, Aggressive: 1));
             ImageCopyBytes = Megabytes(Pick(Off: 512, Minimal: 384, Medium: 256, High: 0, Aggressive: 0));

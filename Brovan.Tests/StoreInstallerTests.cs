@@ -118,12 +118,539 @@ namespace Brovan.Tests
 
         private static readonly byte[] Digest = SHA1.HashData(Encoding.ASCII.GetBytes("plan"));
 
+        private static InstallJob Job(InstallPlan plan) => new()
+        {
+            Plan = plan,
+            Generation = new InstallGeneration(Convert.ToHexString(Digest), "", false, plan.Build, plan.LaunchExe,
+                plan.LaunchCommand, "", ""),
+            AllowInPlace = true,
+        };
+
+        private sealed class FakeReader : IManifestReader
+        {
+            private readonly Dictionary<string, InstallPlan> _plans = new();
+
+            public byte[] Add(InstallPlan plan, string name)
+            {
+                byte[] manifest = Encoding.ASCII.GetBytes(name);
+                _plans[Convert.ToHexString(SHA1.HashData(manifest))] = plan;
+                return manifest;
+            }
+
+            public InstallPlan Plan(byte[] manifest) => _plans[Convert.ToHexString(SHA1.HashData(manifest))];
+
+            public PlanInventory Inventory(byte[] manifest) => Plan(manifest).Inventory();
+        }
+
+        private static InstallJob Job(FakeReader reader, InstallPlan plan, byte[] manifest, string operation,
+            bool allowInPlace = true) => new()
+        {
+            Plan = plan,
+            Manifest = manifest,
+            Generation = new InstallGeneration(Convert.ToHexString(SHA1.HashData(manifest)), operation, false, plan.Build,
+                plan.LaunchExe, plan.LaunchCommand, "ns", "item"),
+            Reader = reader,
+            Kind = operation.Split(':')[1] switch
+            {
+                "install" => InstallKind.Install,
+                "update" => InstallKind.Update,
+                "repair" => InstallKind.Repair,
+                _ => throw new ArgumentException(nameof(operation)),
+            },
+            AllowInPlace = allowInPlace,
+        };
+
+        private static (InstallPlan A, InstallPlan B, byte[][] Data, Dictionary<string, byte[]> ExpectedB) TwoBuilds()
+        {
+            (InstallPlan a, byte[][] data, _) = MakePlan();
+            byte[][] all = new byte[data.Length + 2][];
+            data.CopyTo(all, 0);
+            Random random = new(11);
+            for (int i = data.Length; i < all.Length; i++)
+            {
+                all[i] = new byte[ChunkSize];
+                random.NextBytes(all[i]);
+            }
+            List<PlannedChunk> chunks = new();
+            for (int i = 0; i < all.Length; i++)
+                chunks.Add(new PlannedChunk(i.ToString(), SHA1.HashData(all[i]), ChunkSize, ""));
+
+            List<PlannedFile> files = new();
+            Dictionary<string, byte[]> expected = new();
+            void Add(string path, params (int Chunk, int Offset, int Size)[] parts)
+            {
+                List<PlannedPart> planned = new();
+                MemoryStream content = new();
+                long offset = 0;
+                foreach ((int chunk, int chunkOffset, int size) in parts)
+                {
+                    planned.Add(new PlannedPart(chunk, chunkOffset, size, offset));
+                    content.Write(all[chunk], chunkOffset, size);
+                    offset += size;
+                }
+                expected[path] = content.ToArray();
+                files.Add(new PlannedFile(path, offset, SHA1.HashData(expected[path]), planned.ToArray()));
+            }
+            Add("Game.exe", (12, 0, ChunkSize), (1, 0, 1000));
+            Add("Data/Level1.pak", (1, 1000, 3096), (2, 0, ChunkSize), (3, 0, ChunkSize));
+            Add("Empty.cfg");
+            Add("Data/New.bin", (5, 0, ChunkSize), (13, 0, ChunkSize));
+            List<(int, int, int)> big = new();
+            for (int c = 5; c < data.Length; c++)
+                big.Add((c, 0, ChunkSize));
+            Add("Data/Big.pak", big.ToArray());
+            return (a, new InstallPlan("2.0", "Game.exe", chunks, files), all, expected);
+        }
+
+        private void AssertFolder(Dictionary<string, byte[]> expected, params string[] gone)
+        {
+            AssertInstalled(expected);
+            foreach (string path in gone)
+                Assert.False(File.Exists(Path.Combine(_root, path)) || Directory.Exists(Path.Combine(_root, path)), path);
+        }
+
+        private async Task<(FakeReader Reader, InstallPlan B, byte[][] Data, Dictionary<string, byte[]> ExpectedA,
+            Dictionary<string, byte[]> ExpectedB, byte[] ManifestB)> StageUpdate()
+        {
+            (InstallPlan a, InstallPlan b, byte[][] data, Dictionary<string, byte[]> expectedB) = TwoBuilds();
+            FakeReader reader = new();
+            byte[] manifestA = reader.Add(a, "A");
+            byte[] manifestB = reader.Add(b, "B");
+            Dictionary<string, byte[]> expectedA = MakePlan().Expected;
+            Assert.Equal(InstallOutcome.Published, await StoreInstaller.RunAsync(Job(reader, a, manifestA, "1:install"),
+                new FakeSource(data), _root, Options(), CancellationToken.None));
+            Directory.CreateDirectory(Path.Combine(_root, "Saves"));
+            File.WriteAllText(Path.Combine(_root, "Saves", "slot.dat"), "player");
+
+            FakeSource source = new(data);
+            Assert.Equal(InstallOutcome.Staged, await StoreInstaller.RunAsync(Job(reader, b, manifestB, "2:update"), source,
+                _root, Options(), CancellationToken.None));
+            Assert.Equal(new[] { 12, 13 }, source.Requested.OrderBy(c => c).ToArray());
+            AssertInstalled(expectedA);
+            return (reader, b, data, expectedA, expectedB, manifestB);
+        }
+
+        [Fact]
+        public async Task StagedUpdateKeepsTheOldBuildPlayableUntilTheSwitch()
+        {
+            var update = await StageUpdate();
+            Assert.Equal("staged", Describe(StoreInstaller.Inspect(_root, out bool busy)));
+            Assert.False(busy);
+
+            Assert.Equal(SwitchOutcome.Published, StoreInstaller.Switch(_root, update.Reader, null));
+            AssertFolder(update.ExpectedB, "Data/Deep/Notes.txt", "Data/Deep", ".brovan-install/stage");
+            Assert.Equal("player", File.ReadAllText(Path.Combine(_root, "Saves", "slot.dat")));
+            FolderState state = StoreInstaller.Inspect(_root, out _);
+            Assert.True(state.Published);
+            Assert.Equal(Convert.ToHexString(SHA1.HashData(update.ManifestB)), state.Generation.Source);
+            Assert.Null(StoreInstaller.SavedManifest(_root, Convert.ToHexString(SHA1.HashData(Encoding.ASCII.GetBytes("A"))), null));
+            string purge = File.ReadAllText(Path.Combine(_root, StoreInstaller.StateDirectory, StoreInstaller.PurgeFile));
+            Assert.Contains("Game.exe", purge);
+            Assert.Contains("Data/Deep/Notes.txt", purge);
+            Assert.DoesNotContain("Level1.pak", purge);
+        }
+
+        private static string Describe(FolderState state) =>
+            state == null ? "none" : state.Published ? "published" : state.Switching ? "switching" : state.Staged ? "staged" : "other";
+
+        [Fact]
+        public async Task CancelBeforeTheSwitchRestoresTheOldBuild()
+        {
+            var update = await StageUpdate();
+            Assert.Equal(CancelOutcome.Restored, StoreInstaller.Cancel(_root, update.Reader, null));
+            AssertFolder(update.ExpectedA, ".brovan-install/stage");
+            FolderState state = StoreInstaller.Inspect(_root, out _);
+            Assert.True(state.Published);
+            Assert.Equal(Convert.ToHexString(SHA1.HashData(Encoding.ASCII.GetBytes("A"))), state.Generation.Source);
+            Assert.Equal(CancelOutcome.Nothing, StoreInstaller.Cancel(_root, update.Reader, null));
+        }
+
+        [Fact]
+        public async Task SwitchThatStoppedHalfwayFinishesAndCannotBeCanceled()
+        {
+            var update = await StageUpdate();
+            string journalPath = Path.Combine(_root, StoreInstaller.StateDirectory, "journal");
+            using (InstallJournal journal = InstallJournal.Open(journalPath, update.B.Chunks.Count, update.B.Files.Count))
+                journal.MarkSwitching();
+            File.Move(Path.Combine(_root, StoreInstaller.StateDirectory, "stage", "0"), Path.Combine(_root, "Game.exe"), true);
+
+            Assert.Equal(CancelOutcome.Switching, StoreInstaller.Cancel(_root, update.Reader, null));
+            Assert.Equal(SwitchOutcome.Published, StoreInstaller.Switch(_root, update.Reader, null));
+            AssertFolder(update.ExpectedB, "Data/Deep/Notes.txt");
+        }
+
+        [Fact]
+        public async Task SwitchThatLostAStagedFileDownloadsItIntoPlace()
+        {
+            var update = await StageUpdate();
+            string journalPath = Path.Combine(_root, StoreInstaller.StateDirectory, "journal");
+            using (InstallJournal journal = InstallJournal.Open(journalPath, update.B.Chunks.Count, update.B.Files.Count))
+                journal.MarkSwitching();
+            File.Delete(Path.Combine(_root, StoreInstaller.StateDirectory, "stage", "3"));
+
+            Assert.Equal(SwitchOutcome.NeedsDownload, StoreInstaller.Switch(_root, update.Reader, null));
+            Assert.Equal(InstallOutcome.Published, await StoreInstaller.RunAsync(
+                Job(update.Reader, update.B, update.ManifestB, "2:update"), new FakeSource(update.Data), _root, Options(),
+                CancellationToken.None));
+            AssertFolder(update.ExpectedB, "Data/Deep/Notes.txt");
+        }
+
+        [Fact]
+        public async Task InstallRunOnAHalfFinishedSwitchFinishesIt()
+        {
+            var update = await StageUpdate();
+            string journalPath = Path.Combine(_root, StoreInstaller.StateDirectory, "journal");
+            using (InstallJournal journal = InstallJournal.Open(journalPath, update.B.Chunks.Count, update.B.Files.Count))
+                journal.MarkSwitching();
+            File.Move(Path.Combine(_root, StoreInstaller.StateDirectory, "stage", "0"), Path.Combine(_root, "Game.exe"), true);
+
+            FakeSource source = new(update.Data);
+            Assert.Equal(InstallOutcome.Published, await StoreInstaller.RunAsync(
+                Job(update.Reader, update.B, update.ManifestB, "2:update"), source, _root, Options(), CancellationToken.None));
+            Assert.Empty(source.Requested);
+            AssertFolder(update.ExpectedB, "Data/Deep/Notes.txt", ".brovan-install/stage");
+        }
+
+        [Fact]
+        public async Task PublishedUpdateRunAgainChangesNothing()
+        {
+            var update = await StageUpdate();
+            StoreInstaller.Switch(_root, update.Reader, null);
+            FakeSource source = new(update.Data);
+            Assert.Equal(InstallOutcome.Published, await StoreInstaller.RunAsync(
+                Job(update.Reader, update.B, update.ManifestB, "2:update"), source, _root, Options(), CancellationToken.None));
+            Assert.Empty(source.Requested);
+            AssertFolder(update.ExpectedB, "Data/Deep/Notes.txt");
+        }
+
+        [Fact]
+        public async Task SwitchingResumeUsesThePinnedManifestWithoutPreparingLive()
+        {
+            var update = await StageUpdate();
+            using (InstallJournal journal = InstallJournal.Open(JournalPath, update.B.Chunks.Count, update.B.Files.Count))
+                journal.MarkSwitching();
+            File.Delete(Path.Combine(_root, StoreInstaller.StateDirectory, "stage", "3"));
+            FakeSource source = new(update.Data);
+            PreparedInstall pinned = StoreCommands.ResolveInstall(InstallKind.Update, "2:update", _root, null, Digest,
+                update.Reader, () => source, () => throw new InvalidOperationException("Unexpected Live request"));
+            Assert.Equal(update.ManifestB, pinned.Manifest);
+            await Assert.ThrowsAsync<StoreException>(() => StoreInstaller.RunAsync(
+                Job(update.Reader, pinned.Plan, pinned.Manifest, "2:update", false), pinned.Source, _root, Options(),
+                CancellationToken.None));
+            Assert.Equal(InstallOutcome.Published, await StoreInstaller.RunAsync(
+                Job(update.Reader, pinned.Plan, pinned.Manifest, "2:update"), pinned.Source, _root, Options(), CancellationToken.None));
+            Assert.Contains(13, source.Requested);
+            AssertFolder(update.ExpectedB, "Data/Deep/Notes.txt");
+        }
+
+        [Fact]
+        public async Task RepairResumeUsesThePinnedManifest()
+        {
+            var setup = MakePlan();
+            FakeReader reader = new();
+            byte[] manifest = reader.Add(setup.Plan, "A");
+            await StoreInstaller.RunAsync(Job(reader, setup.Plan, manifest, "1:install"), new FakeSource(setup.Data),
+                _root, Options(), CancellationToken.None);
+            File.Delete(Path.Combine(_root, "Game.exe"));
+            using CancellationTokenSource cancel = new();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => StoreInstaller.RunAsync(
+                Job(reader, setup.Plan, manifest, "2:repair"), new FakeSource(setup.Data) { CancelAfter = 0, Cancel = cancel },
+                _root, Options(), cancel.Token));
+            PreparedInstall pinned = StoreCommands.ResolveInstall(InstallKind.Repair, "2:repair", _root, null, Digest,
+                reader, () => new FakeSource(setup.Data), () => throw new InvalidOperationException("Unexpected Live request"));
+            Assert.Equal(InstallOutcome.Published, await StoreInstaller.RunAsync(
+                Job(reader, pinned.Plan, pinned.Manifest, "2:repair"), pinned.Source, _root, Options(), CancellationToken.None));
+            AssertInstalled(setup.Expected);
+        }
+
+        [Fact]
+        public async Task StagedResumeAdoptsTheOperationAcrossReopens()
+        {
+            var update = await StageUpdate();
+            InstallJob job = Job(update.Reader, update.B, update.ManifestB, "3:update", false);
+            InstallEstimate estimate = StoreInstaller.Estimate(_root, update.B, job.Generation.Source, update.Reader, null);
+            Assert.True(estimate.Update);
+            Assert.False(estimate.Older);
+            Assert.True(estimate.ExtraBytes < update.B.InstallSize);
+            Assert.Equal(InstallOutcome.Staged, await StoreInstaller.RunAsync(job, new FakeSource(update.Data), _root,
+                Options(), CancellationToken.None));
+            Assert.Equal("3:update", InstallJournal.Scan(JournalPath).Generation.Operation);
+            using (InstallJournal journal = InstallJournal.Open(JournalPath, update.B.Chunks.Count, update.B.Files.Count))
+                Assert.Equal("3:update", journal.Generation.Operation);
+            Assert.Equal(CancelOutcome.Nothing, StoreInstaller.Cancel(_root, update.Reader, "2:update"));
+            Assert.Equal(SwitchOutcome.Published, StoreInstaller.Switch(_root, update.Reader, "3:update"));
+        }
+
+        [Fact]
+        public async Task DamageAfterSwitchRequiresAnExplicitInPlaceRepair()
+        {
+            var update = await StageUpdate();
+            StoreInstaller.Switch(_root, update.Reader, "2:update");
+            File.Delete(Path.Combine(_root, "Game.exe"));
+            FakeSource source = new(update.Data);
+            Assert.Equal(InstallOutcome.Published, await StoreInstaller.RunAsync(
+                Job(update.Reader, update.B, update.ManifestB, "2:update", false), source, _root, Options(), CancellationToken.None));
+            Assert.Empty(source.Requested);
+            Assert.False(File.Exists(Path.Combine(_root, "Game.exe")));
+            Assert.Equal(InstallOutcome.Published, await StoreInstaller.RunAsync(
+                Job(update.Reader, update.B, update.ManifestB, "3:repair"), source, _root, Options(), CancellationToken.None));
+            Assert.False(InstallJournal.Scan(JournalPath).Generation.Staged);
+            AssertFolder(update.ExpectedB, "Data/Deep/Notes.txt");
+        }
+
+        [Fact]
+        public async Task MissingAndUnpublishedJournalsRequireUpdateAdmission()
+        {
+            var builds = TwoBuilds();
+            FakeReader reader = new();
+            InstallJob a = Job(reader, builds.A, reader.Add(builds.A, "A"), "2:update", false);
+            InstallJob b = Job(reader, builds.B, reader.Add(builds.B, "B"), "3:update", false);
+            Directory.CreateDirectory(_root);
+            async Task Refused(InstallJob job)
+            {
+                InstallEstimate estimate = StoreInstaller.Estimate(_root, job.Plan, job.Generation.Source, reader, null);
+                Assert.True(estimate.Update && estimate.Older);
+                await Assert.ThrowsAsync<StoreException>(() => StoreInstaller.RunAsync(job, new FakeSource(builds.Data),
+                    _root, Options(), CancellationToken.None));
+            }
+            await Refused(a);
+            Assert.False(File.Exists(JournalPath));
+            using CancellationTokenSource cancel = new();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => StoreInstaller.RunAsync(
+                Job(reader, builds.A, a.Manifest, "2:update"), new FakeSource(builds.Data) { CancelAfter = 0, Cancel = cancel },
+                _root, Options(), cancel.Token));
+            await Refused(a);
+            await Refused(b);
+            Assert.Equal("2:update", InstallJournal.Scan(JournalPath).Generation.Operation);
+        }
+
+        [Fact]
+        public async Task InPlacePreflightProtectsUnmanagedAndObsoleteFiles()
+        {
+            var builds = TwoBuilds();
+            FakeReader reader = new();
+            using CancellationTokenSource cancel = new();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => StoreInstaller.RunAsync(
+                Job(reader, builds.A, reader.Add(builds.A, "A"), "1:install"),
+                new FakeSource(builds.Data) { CancelAfter = 0, Cancel = cancel }, _root, Options(), cancel.Token));
+            Directory.CreateDirectory(Path.Combine(_root, "Data", "Deep"));
+            string old = Path.Combine(_root, "Data", "Deep", "Notes.txt");
+            string extra = Path.Combine(_root, "Data", "New.bin");
+            File.WriteAllText(old, "old");
+            File.WriteAllText(extra, "player");
+            InstallJob job = Job(reader, builds.B, reader.Add(builds.B, "B"), "2:update");
+            StoreException blocked = await Assert.ThrowsAsync<StoreException>(() => StoreInstaller.RunAsync(
+                job, new FakeSource(builds.Data), _root, Options(), CancellationToken.None));
+            Assert.Contains("New.bin", blocked.Message);
+            Assert.Equal("old", File.ReadAllText(old));
+            Assert.Equal("player", File.ReadAllText(extra));
+            Assert.Equal("1:install", InstallJournal.Scan(JournalPath).Generation.Operation);
+
+            InstallPlan c = new("3.0", "Game.exe", builds.B.Chunks,
+                builds.B.Files.Where(file => file.Path != "Data/New.bin").ToList());
+            Assert.Equal(InstallOutcome.Published, await StoreInstaller.RunAsync(Job(reader, c, reader.Add(c, "C"), "3:update"),
+                new FakeSource(builds.Data), _root, Options(), CancellationToken.None));
+            Assert.Equal("player", File.ReadAllText(extra));
+            Assert.False(File.Exists(old));
+        }
+
+        [Fact]
+        public async Task UpdateWithoutJournalPurgesWrittenPaths()
+        {
+            var builds = TwoBuilds();
+            FakeReader reader = new();
+            string purge = Path.Combine(_root, StoreInstaller.StateDirectory, StoreInstaller.PurgeFile);
+            await StoreInstaller.RunAsync(Job(reader, builds.A, reader.Add(builds.A, "A"), "1:install"),
+                new FakeSource(builds.Data), _root, Options(), CancellationToken.None);
+            Assert.False(File.Exists(purge));
+            File.Delete(JournalPath);
+
+            Assert.Equal(InstallOutcome.Published, await StoreInstaller.RunAsync(
+                Job(reader, builds.B, reader.Add(builds.B, "B"), "2:update"),
+                new FakeSource(builds.Data), _root, Options(), CancellationToken.None));
+            string[] paths = File.ReadAllLines(purge);
+            Assert.Contains("Game.exe", paths);
+            Assert.Contains("Data/New.bin", paths);
+            Assert.DoesNotContain("Data/Level1.pak", paths);
+        }
+
+        [Fact]
+        public void PurgeClearsListedChildrenBeforeTheirParent()
+        {
+            string game = Path.Combine(_root, "game");
+            string state = Path.Combine(game, StoreInstaller.StateDirectory);
+            string overlay = Path.Combine(_root, "overlay");
+            Directory.CreateDirectory(state);
+            Directory.CreateDirectory(Path.Combine(overlay, "Data"));
+            File.WriteAllText(Path.Combine(overlay, "Data", "old"), "old");
+            File.WriteAllLines(Path.Combine(state, StoreInstaller.PurgeFile), new[] { "Data", "Data/old" });
+            StoreInstaller.PurgeShadows(game, path => Path.Combine(overlay, path));
+            Assert.False(Directory.Exists(Path.Combine(overlay, "Data")));
+            Assert.False(File.Exists(Path.Combine(state, StoreInstaller.PurgeFile)));
+        }
+
+        [Fact]
+        public async Task SwitchRefusesAnotherOperation()
+        {
+            var update = await StageUpdate();
+            Assert.Throws<StoreException>(() => StoreInstaller.Switch(_root, update.Reader, "9:update"));
+            Assert.Equal(CancelOutcome.Nothing, StoreInstaller.Cancel(_root, update.Reader, "9:update"));
+            Assert.Equal("staged", Describe(StoreInstaller.Inspect(_root, out _)));
+            Assert.Equal(SwitchOutcome.Published, StoreInstaller.Switch(_root, update.Reader, "2:update"));
+        }
+
+        [Fact]
+        public async Task UpdateWithoutTheOldFileListNeedsInPlaceAdmission()
+        {
+            (InstallPlan a, InstallPlan b, byte[][] data, Dictionary<string, byte[]> expectedB) = TwoBuilds();
+            FakeReader reader = new();
+            byte[] manifestA = reader.Add(a, "A");
+            byte[] manifestB = reader.Add(b, "B");
+            await StoreInstaller.RunAsync(Job(reader, a, manifestA, "1:install"), new FakeSource(data), _root, Options(),
+                CancellationToken.None);
+            File.Delete(Directory.GetFiles(Path.Combine(_root, StoreInstaller.StateDirectory), "*.manifest").Single());
+
+            await Assert.ThrowsAsync<StoreException>(() => StoreInstaller.RunAsync(
+                Job(reader, b, manifestB, "2:update", allowInPlace: false), new FakeSource(data), _root, Options(),
+                CancellationToken.None));
+            Assert.True(StoreInstaller.Inspect(_root, out _).Published);
+            Assert.Equal(InstallOutcome.Published, await StoreInstaller.RunAsync(Job(reader, b, manifestB, "3:update"),
+                new FakeSource(data), _root, Options(), CancellationToken.None));
+            foreach ((string path, byte[] bytes) in expectedB)
+                Assert.Equal(bytes, File.ReadAllBytes(Path.Combine(_root, path)));
+        }
+
+        [Fact]
+        public async Task UnmanagedFileAtANewPathBlocksTheSwitch()
+        {
+            var update = await StageUpdate();
+            File.WriteAllText(Path.Combine(_root, "Data", "New.bin"), "player");
+            StoreException blocked = Assert.Throws<StoreException>(() => StoreInstaller.Switch(_root, update.Reader, null));
+            Assert.Contains("New.bin", blocked.Message);
+            Assert.Equal("player", File.ReadAllText(Path.Combine(_root, "Data", "New.bin")));
+            Assert.Equal("staged", Describe(StoreInstaller.Inspect(_root, out _)));
+        }
+
+        [Fact]
+        public void ResetThatStopsAfterItsFirstRecordNeverLeavesAFileUnverifiedButKept()
+        {
+            string journalPath = Path.Combine(_root, "journal");
+            Directory.CreateDirectory(_root);
+            InstallGeneration generation = new(new string('A', 40), "1:update", true, "1", "Game.exe", "", "", "");
+            using (InstallJournal journal = InstallJournal.Create(journalPath, generation, 4, 2, new[] { 0 }, false))
+                journal.Commit(new[] { 0, 1 }, new[] { 0, 1 }, false);
+            long before = new FileInfo(journalPath).Length;
+            using (InstallJournal journal = InstallJournal.Open(journalPath, 4, 2))
+                journal.Reset(new[] { 0 }, new[] { 0 });
+            byte[] full = File.ReadAllBytes(journalPath);
+            for (long cut = before; cut <= full.Length; cut++)
+            {
+                File.WriteAllBytes(journalPath, full.AsSpan(0, (int)cut).ToArray());
+                using InstallJournal torn = InstallJournal.Open(journalPath, 4, 2);
+                Assert.False(!torn.Verified[0] && torn.Kept[0]);
+            }
+        }
+
+        [Fact]
+        public async Task FileInTheWayBlocksTheSwitchAndKeepsTheOldBuild()
+        {
+            (InstallPlan a, InstallPlan b, byte[][] data, _) = TwoBuilds();
+            List<PlannedFile> files = new(b.Files) { new PlannedFile("Data/Deep", 0, SHA1.HashData(Array.Empty<byte>()), Array.Empty<PlannedPart>()) };
+            InstallPlan c = new("3.0", "Game.exe", b.Chunks, files);
+            FakeReader reader = new();
+            byte[] manifestA = reader.Add(a, "A");
+            byte[] manifestC = reader.Add(c, "C");
+            await StoreInstaller.RunAsync(Job(reader, a, manifestA, "1:install"), new FakeSource(data), _root, Options(),
+                CancellationToken.None);
+            File.WriteAllText(Path.Combine(_root, "Data", "Deep", "mine.txt"), "player");
+            Assert.Equal(InstallOutcome.Staged, await StoreInstaller.RunAsync(Job(reader, c, manifestC, "2:update"),
+                new FakeSource(data), _root, Options(), CancellationToken.None));
+
+            StoreException blocked = Assert.Throws<StoreException>(() => StoreInstaller.Switch(_root, reader, null));
+            Assert.Contains("mine.txt", blocked.Message);
+            Assert.Equal("staged", Describe(StoreInstaller.Inspect(_root, out _)));
+            Assert.True(File.Exists(Path.Combine(_root, "Data", "Deep", "Notes.txt")));
+
+            File.Delete(Path.Combine(_root, "Data", "Deep", "mine.txt"));
+            Assert.Equal(SwitchOutcome.Published, StoreInstaller.Switch(_root, reader, null));
+            Assert.True(File.Exists(Path.Combine(_root, "Data", "Deep")));
+        }
+
+        [Fact]
+        public async Task RepairFindsADamagedFileOfTheRightSizeAndFetchesOnlyItsPieces()
+        {
+            (InstallPlan plan, byte[][] data, Dictionary<string, byte[]> expected) = MakePlan();
+            FakeReader reader = new();
+            byte[] manifest = reader.Add(plan, "A");
+            await StoreInstaller.RunAsync(Job(reader, plan, manifest, "1:install"), new FakeSource(data), _root, Options(),
+                CancellationToken.None);
+            string big = Path.Combine(_root, "Data", "Big.pak");
+            byte[] damaged = File.ReadAllBytes(big);
+            damaged[ChunkSize * 2 + 5] ^= 0xFF;
+            File.WriteAllBytes(big, damaged);
+
+            FakeSource source = new(data);
+            Assert.Equal(InstallOutcome.Published, await StoreInstaller.RunAsync(Job(reader, plan, manifest, "2:repair"),
+                source, _root, Options(), CancellationToken.None));
+            AssertInstalled(expected);
+            Assert.Equal(new[] { 5, 6, 7, 8, 9, 10, 11 }, source.Requested.OrderBy(c => c).ToArray());
+            string purge = File.ReadAllText(Path.Combine(_root, StoreInstaller.StateDirectory, StoreInstaller.PurgeFile));
+            Assert.Contains("Empty.cfg", purge);
+        }
+
+        [Fact]
+        public async Task PausedInstallMovesToANewBuildAndKeepsItsVerifiedFiles()
+        {
+            (InstallPlan a, InstallPlan b, byte[][] data, Dictionary<string, byte[]> expectedB) = TwoBuilds();
+            FakeReader reader = new();
+            byte[] manifestA = reader.Add(a, "A");
+            byte[] manifestB = reader.Add(b, "B");
+            using CancellationTokenSource cancel = new();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => StoreInstaller.RunAsync(
+                Job(reader, a, manifestA, "1:install"), new FakeSource(data) { CancelAfter = 0, Cancel = cancel }, _root,
+                Options(), cancel.Token));
+            Directory.CreateDirectory(Path.Combine(_root, "Data"));
+            File.WriteAllBytes(Path.Combine(_root, "Data", "Level1.pak"), MakePlan().Expected["Data/Level1.pak"]);
+            using (InstallJournal journal = InstallJournal.Open(Path.Combine(_root, StoreInstaller.StateDirectory, "journal"),
+                       a.Chunks.Count, a.Files.Count))
+                journal.Commit(new[] { 1, 2, 3 }, new[] { 1 }, false);
+
+            FakeSource source = new(data);
+            Assert.Equal(InstallOutcome.Published, await StoreInstaller.RunAsync(Job(reader, b, manifestB, "1:install"), source,
+                _root, Options(), CancellationToken.None));
+            AssertFolder(expectedB, "Data/Deep/Notes.txt");
+            Assert.DoesNotContain(2, source.Requested);
+            Assert.DoesNotContain(3, source.Requested);
+        }
+
+        [Fact]
+        public void PlanThatUsesAPathAsFileAndFolderIsRefused()
+        {
+            (InstallPlan plan, _, _) = MakePlan();
+            List<PlannedFile> files = new(plan.Files) { new PlannedFile("Data/Deep/Notes.txt/x", 0, SHA1.HashData(Array.Empty<byte>()), Array.Empty<PlannedPart>()) };
+            Assert.Throws<StoreException>(() => new InstallPlan("1", "Game.exe", plan.Chunks, files).Validate());
+        }
+
+        [Fact]
+        public void LegacyJournalReadsAsAGenerationWithoutItsManifest()
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(JournalPath));
+            using (FileStream file = new(JournalPath, FileMode.Create))
+            {
+                WriteRecord(file, new byte[] { 1 }.Concat(Digest).ToArray());
+                WriteRecord(file, new byte[] { 5 });
+            }
+            FolderState state = InstallJournal.Scan(JournalPath);
+            Assert.True(state.Published);
+            Assert.True(state.Generation.Legacy);
+            Assert.Equal(Convert.ToHexString(Digest), state.Generation.Source);
+        }
+
         [Fact]
         public async Task BackgroundInstallReportsItsProgressAndEnd()
         {
             (InstallPlan plan, byte[][] data, Dictionary<string, byte[]> expected) = MakePlan();
-            PreparedInstall install = new("1", plan, Digest, new FakeSource(data));
-            Assert.True(StoreDownloads.Start("test:game", install, _root, 2));
+            Assert.True(StoreDownloads.Start("test:game", Job(plan), new FakeSource(data), _root, 2));
             DownloadStatus status = StoreDownloads.Status();
             for (int wait = 0; status.State == DownloadState.Running && wait < 1000; wait++)
             {
@@ -146,7 +673,7 @@ namespace Brovan.Tests
         public async Task BackgroundInstallThatThrowsEndsAsFailed()
         {
             (InstallPlan plan, _, _) = MakePlan();
-            Assert.True(StoreDownloads.Start("test:broken", new PreparedInstall("1", plan, Digest, new BrokenSource()), _root, 2));
+            Assert.True(StoreDownloads.Start("test:broken", Job(plan), new BrokenSource(), _root, 2));
             DownloadStatus status = StoreDownloads.Status();
             for (int wait = 0; status.State == DownloadState.Running && wait < 1000; wait++)
             {
@@ -168,7 +695,7 @@ namespace Brovan.Tests
             AssertInstalled(expected);
             Assert.Equal(data.Length, source.Requested.Count);
             using InstallJournal journal = InstallJournal.Open(Path.Combine(_root, StoreInstaller.StateDirectory, "journal"),
-                Digest, plan.Chunks.Count, plan.Files.Count);
+                plan.Chunks.Count, plan.Files.Count);
             Assert.True(journal.Published);
         }
 
@@ -187,7 +714,7 @@ namespace Brovan.Tests
 
             HashSet<int> committed = new();
             using (InstallJournal journal = InstallJournal.Open(Path.Combine(_root, StoreInstaller.StateDirectory, "journal"),
-                       Digest, plan.Chunks.Count, plan.Files.Count))
+                       plan.Chunks.Count, plan.Files.Count))
             {
                 for (int i = 0; i < plan.Chunks.Count; i++)
                 {
@@ -236,7 +763,7 @@ namespace Brovan.Tests
             byte[] wrong = (byte[])setup.Expected["Game.exe"].Clone();
             wrong[0] ^= 0xFF;
             File.WriteAllBytes(Path.Combine(_root, "Game.exe"), wrong);
-            using (InstallJournal journal = InstallJournal.Open(JournalPath, Digest, setup.Plan.Chunks.Count, setup.Plan.Files.Count))
+            using (InstallJournal journal = InstallJournal.Open(JournalPath, setup.Plan.Chunks.Count, setup.Plan.Files.Count))
                 journal.Commit(new[] { 0, 1 }, Array.Empty<int>(), false);
 
             FakeSource source = new(setup.Data);
@@ -249,16 +776,17 @@ namespace Brovan.Tests
         }
 
         [Fact]
-        public async Task PublishedInstallThatLostAFileIsCompletedAgain()
+        public async Task PublishedInstallDoesNotRepairMissingFiles()
         {
             var setup = MakePlan();
             await StoreInstaller.RunAsync(setup.Plan, Digest, new FakeSource(setup.Data), _root, Options(), CancellationToken.None);
             File.Delete(Path.Combine(_root, "Data/Deep/Notes.txt"));
 
             FakeSource source = new(setup.Data);
-            await StoreInstaller.RunAsync(setup.Plan, Digest, source, _root, Options(), CancellationToken.None);
-            AssertInstalled(setup.Expected);
-            Assert.Equal(new[] { 4 }, source.Requested);
+            Assert.Equal(InstallOutcome.Published,
+                await StoreInstaller.RunAsync(setup.Plan, Digest, source, _root, Options(), CancellationToken.None));
+            Assert.Empty(source.Requested);
+            Assert.False(File.Exists(Path.Combine(_root, "Data/Deep/Notes.txt")));
         }
 
         [Fact]
@@ -267,7 +795,7 @@ namespace Brovan.Tests
             var setup = MakePlan();
             await CrashEarly(setup);
             File.WriteAllBytes(Path.Combine(_root, "Game.exe"), setup.Expected["Game.exe"]);
-            using (InstallJournal journal = InstallJournal.Open(JournalPath, Digest, setup.Plan.Chunks.Count, setup.Plan.Files.Count))
+            using (InstallJournal journal = InstallJournal.Open(JournalPath, setup.Plan.Chunks.Count, setup.Plan.Files.Count))
                 journal.Commit(new[] { 0, 1 }, new[] { 0 }, false);
             File.Delete(Path.Combine(_root, "Game.exe"));
 
@@ -290,7 +818,7 @@ namespace Brovan.Tests
                 BinaryPrimitives.WriteInt32LittleEndian(applied.AsSpan(5), 99999);
                 WriteRecord(file, applied);
             }
-            using InstallJournal journal = InstallJournal.Open(JournalPath, Digest, 12, 5);
+            using InstallJournal journal = InstallJournal.Open(JournalPath, 12, 5);
             Assert.False(journal.Applied[1]);
         }
 
@@ -351,15 +879,16 @@ namespace Brovan.Tests
         }
 
         [Fact]
-        public async Task ADifferentBuildStartsOver()
+        public async Task ADifferentBuildWithoutTheOldFileListChecksTheFilesInPlace()
         {
             (InstallPlan plan, byte[][] data, Dictionary<string, byte[]> expected) = MakePlan();
             await StoreInstaller.RunAsync(plan, Digest, new FakeSource(data), _root, Options(), CancellationToken.None);
+            File.WriteAllBytes(Path.Combine(_root, "Game.exe"), new byte[expected["Game.exe"].Length]);
             FakeSource next = new(data);
             await StoreInstaller.RunAsync(plan, SHA1.HashData(Encoding.ASCII.GetBytes("other")), next, _root, Options(),
                 CancellationToken.None);
             AssertInstalled(expected);
-            Assert.Equal(data.Length, next.Requested.Count);
+            Assert.Equal(new[] { 0, 1 }, next.Requested.OrderBy(c => c).ToArray());
         }
 
         [Theory]

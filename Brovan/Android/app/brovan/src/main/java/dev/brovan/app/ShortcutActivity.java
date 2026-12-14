@@ -32,8 +32,12 @@ public final class ShortcutActivity extends Activity {
             finish();
             return;
         }
-        StoreLaunch.start(this, program, new Settings(this), this::startActivity,
-                message -> Toast.makeText(this, message, Toast.LENGTH_LONG).show());
-        finish();
+        StoreLaunch.start(this, program, new Settings(this), intent -> {
+            startActivity(intent);
+            finish();
+        }, message -> {
+            Toast.makeText(this, message, Toast.LENGTH_LONG).show();
+            finish();
+        });
     }
 }

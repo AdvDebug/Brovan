@@ -236,12 +236,15 @@ namespace Brovan.Android
                 string root = programRoot == null ? null : Marshal.PtrToStringUTF8((IntPtr)programRoot);
                 if (!string.IsNullOrEmpty(root)
                     && !GeneralHelper.IO.MountWindowsProgramRoot(path, root, WindowsGuestIdentity.ProfilePath))
+                {
                     AndroidLog.Write(AndroidNative.LogError, "[brovan_start] The program folder could not be mounted whole.");
+                    root = null;
+                }
 
                 Thread guestThread = new Thread(() =>
                 {
                     AndroidHost.PinToPerformanceCores();
-                    RunGuest(path, rawArguments, arguments, directory, command, settings, policy);
+                    RunGuest(path, rawArguments, arguments, directory, command, settings, policy, root);
                 })
                 {
                     IsBackground = false,
@@ -551,7 +554,8 @@ namespace Brovan.Android
             return new ReadOnlySpan<byte>(Text, Length);
         }
 
-        private static void RunGuest(string path, string rawArguments, string[] arguments, string workingDirectory, string command, BrovanSettings settings, NetworkAccessPolicy policy)
+        private static void RunGuest(string path, string rawArguments, string[] arguments, string workingDirectory, string command,
+            BrovanSettings settings, NetworkAccessPolicy policy, string root)
         {
             int reason = 0;
             try
@@ -562,6 +566,9 @@ namespace Brovan.Android
                 if (!settings.Silent)
                     Console.SetIn(CommandReader.Instance);
 
+                if (!string.IsNullOrEmpty(root) && GeneralHelper.IO.ToGuestWindowsPath(root) is string guestRoot)
+                    StoreInstaller.PurgeShadows(root, relative =>
+                        GeneralHelper.IO.ResolveOverlayHostPath(guestRoot + "\\" + relative.Replace('/', '\\')));
                 EmulationMenu.EmulationMenu.RunEmulator(path, settings, command, rawArguments, arguments, policy, workingDirectory);
             }
             catch (Exception exception)

@@ -2859,6 +2859,13 @@ namespace Brovan
                 return string.IsNullOrEmpty(WindowsLibMapped) ? null : WindowsLibMapped;
             }
 
+            // VirtualFS only, never a mounted folder.
+            public static string ResolveOverlayHostPath(string WinPath)
+            {
+                string Normalized = string.IsNullOrWhiteSpace(WinPath) ? null : NormalizeWindowsEmulatedPath(WinPath.Trim());
+                return string.IsNullOrEmpty(Normalized) ? null : ResolveVirtualHostPathInternal(Normalized, false);
+            }
+
             /// <returns>returns the resolved virtual path, or null if the path cannot be mapped into the sandbox.</returns>
             public static string ResolveVirtualHostPath(string EmulatedPath, BinaryFormat Format, bool CreateDirectories = false, bool NativeSystemView = false,
                 bool FreezeSystemCopy = false)

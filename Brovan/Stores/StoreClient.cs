@@ -3,6 +3,7 @@ using System.Buffers;
 using System.Collections.Generic;
 using System.IO;
 using System.Security.Cryptography;
+using System.Text.Json;
 using System.Threading;
 using Brovan.Core.Helpers;
 using Brovan.Core.Settings;
@@ -53,7 +54,12 @@ namespace Brovan.Stores
         public DateTimeOffset RefreshExpires;
     }
 
-    // Arrays above MemoryBudget.PooledIoBytes stay out of the shared pool, which could keep them for the whole process.
+    internal static class StoreJson
+    {
+        public static string Text(JsonElement element, string name) =>
+            element.TryGetProperty(name, out JsonElement value) && value.ValueKind == JsonValueKind.String ? value.GetString() : null;
+    }
+
     internal static class StoreBuffers
     {
         public static byte[] Rent(int length) =>
@@ -66,7 +72,8 @@ namespace Brovan.Stores
         }
     }
 
-    internal sealed record PreparedInstall(string Version, InstallPlan Plan, byte[] PlanDigest, IChunkSource Source);
+    internal sealed record PreparedInstall(string Version, InstallPlan Plan, byte[] PlanDigest, IChunkSource Source,
+        byte[] Manifest);
 
     internal sealed record PrepareOutcome(PreparedInstall Install, string Version, long ManifestBytes);
 
@@ -185,7 +192,6 @@ namespace Brovan.Stores
 
     internal sealed record StoreLibrary(List<StoreGame> Games, int Unresolved, int HeldBack);
 
-    /// <summary>One account-backed game store. Sessions and their persistence belong to <see cref="StoreAccounts"/>.</summary>
     internal interface IStoreClient
     {
         string Id { get; }
@@ -208,6 +214,12 @@ namespace Brovan.Stores
             CancellationToken cancel);
 
         LaunchArguments LaunchArguments(StoreSession session, string app, string space, string locale);
+
+        IManifestReader Manifests { get; }
+
+        (string Version, string Hash) LatestBuild(StoreSession session, StoreGame game);
+
+        IChunkSource ChunkSource(StoreSession session, StoreGame game);
 
         void Forget(string cacheDirectory);
     }

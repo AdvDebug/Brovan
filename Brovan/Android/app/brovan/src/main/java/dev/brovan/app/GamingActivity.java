@@ -12,6 +12,7 @@ import android.view.View;
 import android.view.inputmethod.InputMethodManager;
 import android.widget.EditText;
 import android.widget.TextView;
+import android.util.Log;
 
 import androidx.appcompat.app.AppCompatActivity;
 import androidx.core.graphics.ColorUtils;
@@ -29,7 +30,6 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
-import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ExecutorService;
@@ -44,6 +44,7 @@ public class GamingActivity extends AppCompatActivity implements InputManager.In
     private static final int MAX_EPIC_BATCHES = 250;
     private static final String STATE_TAB = "tab";
 
+    private static final String TAG = "BrovanGaming";
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
 
     private Settings settings;
@@ -73,10 +74,14 @@ public class GamingActivity extends AppCompatActivity implements InputManager.In
     private boolean epicIncomplete;
     private int epicBatches;
     private boolean resumed;
-    private boolean epicLoaded;
     private TextView downloadsChip;
     private final Map<String, Program> epicInstalled = new HashMap<>();
     private final Set<String> epicFinished = new HashSet<>();
+    private final Runnable updatesChanged = StoreUpdates.redrawOnChange(this, () -> {
+        if (resumed) {
+            loadPrograms(false);
+        }
+    });
     private final StoreDownloads.Listener downloadsChanged = new StoreDownloads.Listener() {
         @Override
         public void queueChanged() {
@@ -173,10 +178,7 @@ public class GamingActivity extends AppCompatActivity implements InputManager.In
         findViewById(R.id.gaming_add).setOnClickListener(button -> programImport.show());
         emptyAdd.setOnClickListener(button -> {
             if (tab == TAB_EPIC) {
-                EpicSignIn.show(this, accounts, () -> {
-                    epicLoaded = false;
-                    loadEpic(true);
-                });
+                EpicSignIn.show(this, accounts, () -> loadEpic(true));
             } else {
                 programImport.show();
             }
@@ -209,6 +211,7 @@ public class GamingActivity extends AppCompatActivity implements InputManager.In
         render();
         StoreDownloads.addListener(downloadsChanged);
         StoreDownloads.resumePending(this);
+        StoreUpdates.wake(this);
         showDownloads();
         if (tab == TAB_EPIC) {
             loadEpic(false);
@@ -316,30 +319,49 @@ public class GamingActivity extends AppCompatActivity implements InputManager.In
     }
 
     private void render() {
-        try {
-            Set<Integer> active = Library.activeGuestPids(this);
-            if (active != null) {
-                library.checkRuns(this, active);
-            }
-            List<Program> shown = new ArrayList<>();
-            epicInstalled.clear();
-            for (Program program : library.list()) {
-                if (!program.installed()) {
-                    shown.add(program);
+        loadPrograms(true);
+    }
+
+    private void loadPrograms(boolean fullRefresh) {
+        worker.execute(() -> {
+            try {
+                if (fullRefresh) {
+                    library.checkRuns();
                 }
-                if (StoreAccounts.EPIC.equals(program.store())) {
-                    epicInstalled.put(program.storeApp(), program);
+                List<Program> programs = library.list();
+                runOnUiThread(() -> {
+                    if (!isFinishing() && !isDestroyed()) {
+                        showPrograms(programs, fullRefresh);
+                    }
+                });
+            } catch (IOException failure) {
+                runOnUiThread(() -> snack(failure.getMessage()));
+            }
+        });
+    }
+
+    private void showPrograms(List<Program> programs, boolean fullRefresh) {
+        List<Program> shown = new ArrayList<>();
+        epicInstalled.clear();
+        for (Program program : programs) {
+            if (!program.installed()) {
+                shown.add(program);
+            }
+            if (StoreAccounts.EPIC.equals(program.store())) {
+                epicInstalled.put(program.storeApp(), program);
+                if (fullRefresh) {
+                    StoreUpdates.check(this, program, false, updatesChanged);
                 }
             }
-            shown.sort((a, b) -> a.name().toLowerCase(Locale.ROOT).compareTo(b.name().toLowerCase(Locale.ROOT)));
-            adapter.submit(shown);
-            showEmptyState();
-            if (tab == TAB_ALL && !focusPlaced) {
-                focusLastPlayed(shown);
-            }
+        }
+        adapter.submit(shown);
+        showEmptyState();
+        if (tab == TAB_ALL && !focusPlaced) {
+            focusLastPlayed(shown);
+        }
+        if (fullRefresh) {
+            epicAdapter.installed(new HashSet<>(epicInstalled.keySet()));
             actions.offerLowMemory(shown);
-        } catch (IOException failure) {
-            snack(failure.getMessage());
         }
     }
 
@@ -371,7 +393,34 @@ public class GamingActivity extends AppCompatActivity implements InputManager.In
         }
         downloadsChip.setVisibility(epic.isEmpty() && active == 0 ? View.GONE : View.VISIBLE);
         downloadsChip.setText(active == 0 ? getString(R.string.downloads_title) : getString(R.string.downloads_chip, active));
-        epicAdapter.states(epic, new HashSet<>(epicInstalled.keySet()));
+        epicAdapter.downloads(epic);
+    }
+
+    private void fillOlderInstalls(List<StoreGameAdapter.Game> games) {
+        List<Program> installed = new ArrayList<>(epicInstalled.values());
+        worker.execute(() -> {
+            Map<String, StoreGameAdapter.Game> byApp = new HashMap<>();
+            for (StoreGameAdapter.Game game : games) {
+                byApp.put(game.app, game);
+            }
+            StoreDownloads.fillCovers(this, StoreAccounts.EPIC, byApp);
+            boolean filled = false;
+            for (Program program : installed) {
+                StoreGameAdapter.Game game = byApp.get(program.storeApp());
+                if (game != null && (program.storeItem().isEmpty() || program.storeNamespace().isEmpty())) {
+                    try {
+                        library.fillStoreDetails(program.id(), game.space, game.item);
+                        filled = true;
+                    } catch (IOException failure) {
+                        Log.w(TAG, "store details not saved: " + failure.getClass().getSimpleName());
+                    }
+                }
+                StoreUpdates.check(this, program, false, updatesChanged);
+            }
+            if (filled) {
+                updatesChanged.run();
+            }
+        });
     }
 
     private void openEpicGame(StoreGameAdapter.Game game) {
@@ -446,8 +495,8 @@ public class GamingActivity extends AppCompatActivity implements InputManager.In
         emptyBody.setVisibility(View.VISIBLE);
         games.setAdapter(tab == TAB_EPIC ? epicAdapter : adapter);
         showEmptyState();
-        if (tab == TAB_EPIC && (byUser || !epicLoaded)) {
-            loadEpic(byUser);
+        if (tab == TAB_EPIC && byUser) {
+            loadEpic(true);
         }
     }
 
@@ -487,8 +536,9 @@ public class GamingActivity extends AppCompatActivity implements InputManager.In
         epicIncomplete = !reply.optBoolean("ok") ? !"signedOut".equals(reply.optString("error"))
                 : reply.optInt("heldBack") > 0;
         if (reply.optBoolean("ok")) {
-            epicLoaded = true;
-            epicAdapter.submit(StoreGameAdapter.parse(reply));
+            List<StoreGameAdapter.Game> games = StoreGameAdapter.parse(reply);
+            epicAdapter.submit(games);
+            fillOlderInstalls(games);
             if (reply.optInt("unresolved") > 0 && resumed && tab == TAB_EPIC && !epicRefreshPending
                     && ++epicBatches <= MAX_EPIC_BATCHES) {
                 showEmptyState();
@@ -615,6 +665,8 @@ public class GamingActivity extends AppCompatActivity implements InputManager.In
     }
 
     private void snack(String message) {
-        Snackbar.make(findViewById(R.id.gaming_root), message, Snackbar.LENGTH_LONG).show();
+        if (!isFinishing() && !isDestroyed()) {
+            Snackbar.make(findViewById(R.id.gaming_root), message, Snackbar.LENGTH_LONG).show();
+        }
     }
 }

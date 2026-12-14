@@ -256,10 +256,14 @@ final class ProgramAdapter extends RecyclerView.Adapter<ProgramAdapter.Holder> {
         boolean failed = !program.lastFailure().isEmpty();
         boolean unprotected = listener.unprotected(program);
         long started = style == Style.CONSOLE ? program.lastStarted() : 0;
-        holder.detail.setVisibility(failed || unprotected || started > 0 ? View.VISIBLE : View.GONE);
+        boolean update = program.updateAvailable();
+        holder.detail.setVisibility(failed || unprotected || update || started > 0 ? View.VISIBLE : View.GONE);
         if (failed || unprotected) {
             holder.detail.setText(failed ? R.string.program_last_run_failed : R.string.program_protection_off);
             holder.detail.setTextColor(palette.get(Palette.Role.WARNING));
+        } else if (update) {
+            holder.detail.setText(R.string.update_mark);
+            holder.detail.setTextColor(palette.get(Palette.Role.ACCENT));
         } else if (started > 0) {
             holder.detail.setText(holder.detail.getContext().getString(R.string.gaming_played,
                     DateUtils.getRelativeTimeSpanString(started, System.currentTimeMillis(), DateUtils.MINUTE_IN_MILLIS)));

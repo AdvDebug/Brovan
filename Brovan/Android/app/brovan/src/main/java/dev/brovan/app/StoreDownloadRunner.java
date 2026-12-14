@@ -17,11 +17,6 @@ import java.io.IOException;
 import java.util.HashMap;
 import java.util.Map;
 
-/**
- * Works through the download queue on its own thread for a download job or service. The install runs in the C#
- * store layer of this process; this side starts it, watches it, stops it when the user or the network asks, and adds
- * the finished game to the library.
- */
 final class StoreDownloadRunner {
 
     interface Host {
@@ -38,11 +33,11 @@ final class StoreDownloadRunner {
     private static final long IDLE_WAIT_MS = 60_000;
     private static final long CLEANUP_RETRY_MS = 60_000;
     private static final int CLEANUP_ATTEMPTS = 5;
+    private static final long ADMISSION_RETRY_MS = 30_000;
     private static final int STOP_RESEND_POLLS = 10;
     private static final long FIRST_RETRY_MS = 15_000;
     private static final long LAST_RETRY_MS = 10 * 60_000;
     private static final int STATUS_FAILURES = 20;
-    private static final int DOWNLOADS = 8;
 
     private final Context context;
     private final Host host;
@@ -51,6 +46,8 @@ final class StoreDownloadRunner {
     private final Map<String, Long> retryAt = new HashMap<>();
     private final Map<String, Integer> failures = new HashMap<>();
     private final Map<String, Integer> cleanupFailures = new HashMap<>();
+    private String claimId;
+    private String claimToken;
     private long cleanupAt;
     private volatile DefaultNetwork activeNetwork;
 
@@ -61,7 +58,6 @@ final class StoreDownloadRunner {
         this.library = new Library(this.context);
     }
 
-    /** Deletes canceled downloads now when no runner owns the queue; a running one does it between games. */
     static void discardCanceled(Context context) {
         Object owner = StoreDownloads.claimRunner();
         if (owner == null) {
@@ -88,7 +84,6 @@ final class StoreDownloadRunner {
         StoreDownloads.startIfRunnable(context);
     }
 
-    /** Wakes a runner that is waiting, so a stopping host does not wait for its timeout. */
     void wake() {
         DefaultNetwork network = activeNetwork;
         if (network != null) {
@@ -96,10 +91,7 @@ final class StoreDownloadRunner {
         }
     }
 
-    /**
-     * Returns true when the queue is empty, false when the host stopped it, another runner kept it or the queue
-     * could not be saved.
-     */
+    // Return false when the host must retry the queue.
     boolean run() {
         long giveUp = SystemClock.elapsedRealtime() + CLAIM_WAIT_MS;
         Object owner;
@@ -110,7 +102,7 @@ final class StoreDownloadRunner {
             sleep(POLL_MS);
         }
         StoreDownloads.clearSaveFailure();
-        StoreDownloads.recoverFinishing(context, library);
+        StoreUpdates.onLocal(() -> StoreUpdates.recover(context, library));
         DefaultNetwork network = new DefaultNetwork();
         activeNetwork = network;
         StoreDownloads.addListener(network);
@@ -166,19 +158,48 @@ final class StoreDownloadRunner {
     }
 
     private void install(StoreDownloads.Entry entry, DefaultNetwork network) {
-        if (!waitUntilIdle() || !StoreDownloads.advance(context, entry, StoreDownloads.RUNNING, "")) {
+        if (!waitUntilIdle()) {
             return;
         }
-        File root = library.storeDirectory(entry.store, entry.app, entry.id);
+        File root;
+        try {
+            root = entry.root(library);
+            if (Library.filesChanging(root) || entry.changesInPlace() && !admit(entry)) {
+                retryAt.put(entry.id, SystemClock.elapsedRealtime() + ADMISSION_RETRY_MS);
+                StoreDownloads.advance(context, entry, StoreDownloads.QUEUED, context.getString(R.string.download_close_game));
+                return;
+            }
+        } catch (IOException unreadable) {
+            settle(entry, "failed", context.getString(R.string.download_no_launch));
+            return;
+        }
+        try {
+            download(entry, network, root);
+        } finally {
+            release(entry, root);
+        }
+    }
+
+    private void download(StoreDownloads.Entry entry, DefaultNetwork network, File root) {
+        if (!StoreDownloads.advance(context, entry, StoreDownloads.RUNNING, "")) {
+            return;
+        }
         JSONObject reply;
         try {
             JSONObject request = new JSONObject();
             request.put("game", entry.game());
             request.put("request", entry.id);
             request.put("root", root.getAbsolutePath());
-            request.put("downloads", DOWNLOADS);
+            request.put("kind", entry.kind);
+            request.put("target", entry.target);
+            request.put("allowInPlace", entry.changesInPlace());
             reply = accounts.callNow(entry.store, "install", request);
         } catch (JSONException impossible) {
+            return;
+        }
+        if (reply.optBoolean("changed")) {
+            entry.message = context.getString(R.string.update_changed);
+            StoreDownloads.advance(context, entry, StoreDownloads.FAILED, entry.message);
             return;
         }
         if (!reply.optBoolean("ok")) {
@@ -186,6 +207,47 @@ final class StoreDownloadRunner {
             return;
         }
         watch(entry, reply.optString("key"), root, network);
+    }
+
+    private boolean admit(StoreDownloads.Entry entry) throws IOException {
+        Program program = library.findStoreGame(entry.store, entry.app);
+        String token = program == null ? null
+                : library.beginMutation(program.id(), Library.STATE_REPAIRING, entry.operation());
+        if (token == null) {
+            return false;
+        }
+        claimId = program.id();
+        claimToken = token;
+        return true;
+    }
+
+    private void release(StoreDownloads.Entry entry, File root) {
+        if (claimToken == null) {
+            return;
+        }
+        JSONObject folder = StoreUpdates.folderState(context, root);
+        String shown = folder == null || folder.optBoolean("busy") ? "unknown" : folder.optString("state");
+        if ("published".equals(shown) && entry.operation().equals(folder.optString("operation"))) {
+            finish(entry, root, Library.StoreBuild.from(folder));
+            return;
+        }
+        String leave = "switching".equals(shown) ? Library.STATE_SWITCHING
+                : "unpublished".equals(shown) || "unknown".equals(shown) ? Library.STATE_NEEDS_REPAIR : "";
+        releaseClaim(leave);
+    }
+
+    private void releaseClaim(String leave) {
+        if (claimToken == null) {
+            return;
+        }
+        try {
+            library.endMutation(claimId, claimToken, leave);
+        } catch (IOException unreadable) {
+            Log.e(TAG, "repair state not cleared: " + unreadable.getClass().getSimpleName());
+        } finally {
+            claimId = null;
+            claimToken = null;
+        }
     }
 
     private void watch(StoreDownloads.Entry entry, String key, File root, DefaultNetwork network) {
@@ -201,6 +263,7 @@ final class StoreDownloadRunner {
             if (!status.optBoolean("ok")) {
                 if (++statusFailures >= STATUS_FAILURES) {
                     StoreDownloads.stopInstall(entry);
+                    waitUntilIdle();
                     StoreDownloads.advance(context, entry, StoreDownloads.QUEUED, "");
                     return;
                 }
@@ -227,7 +290,7 @@ final class StoreDownloadRunner {
                     }
                     host.transferring();
                     StoreDownloads.progress(entry);
-                    int permille = entry.total <= 0 ? -1 : (int) Math.min(1000, entry.applied * 1000 / entry.total);
+                    int permille = entry.total <= 0 ? -1 : entry.permille();
                     if (permille != shownPermille) {
                         shownPermille = permille;
                         showProgress(notification, entry, permille);
@@ -237,7 +300,16 @@ final class StoreDownloadRunner {
                 case "done":
                     retryAt.remove(entry.id);
                     failures.remove(entry.id);
-                    finish(entry, root, status.optString("launchExe"), status.optString("launchCommand"));
+                    finish(entry, root, Library.StoreBuild.from(status));
+                    return;
+                case "staged":
+                    releaseClaim("");
+                    retryAt.remove(entry.id);
+                    failures.remove(entry.id);
+                    if (StoreDownloads.advance(context, entry, StoreDownloads.STAGED, "")) {
+                        entry.state = StoreDownloads.STAGED;
+                        StoreUpdates.finishThen(context, entry, () -> { });
+                    }
                     return;
                 case "stopped":
                     StoreDownloads.advance(context, entry, StoreDownloads.QUEUED, network.allows(entry)
@@ -263,27 +335,19 @@ final class StoreDownloadRunner {
         StoreDownloads.notify(context, StoreDownloads.NOTIFICATION_PROGRESS, notification.build());
     }
 
-    // The library record is written only while the request is still wanted; pause and cancel wait for it.
-    private void finish(StoreDownloads.Entry entry, File root, String launchExe, String launchCommand) {
-        if (!StoreDownloads.advance(context, entry, StoreDownloads.FINISHING, "")) {
-            return;
-        }
+    // Publication wins over a pause or cancel between status polls.
+    private void finish(StoreDownloads.Entry entry, File root, Library.StoreBuild build) {
+        String leave = Library.STATE_NEEDS_REPAIR;
         try {
-            library.commitStoreGame(root, launchExe, launchCommand, entry.title, entry.store, entry.app, entry.space);
+            StoreUpdates.commitPublished(context, library, entry, root, build);
+            leave = "";
         } catch (IOException failure) {
             Log.e(TAG, "installed game not added: " + failure.getClass().getSimpleName());
-            entry.message = context.getString(R.string.download_no_launch);
-            StoreDownloads.advance(context, entry, StoreDownloads.FAILED, entry.message);
-            StoreDownloads.notifyFailed(context, entry);
-            return;
-        }
-        if (StoreDownloads.advance(context, entry, StoreDownloads.DONE, "")) {
-            StoreDownloads.notifyReady(context, entry);
+        } finally {
+            releaseClaim(leave);
         }
     }
 
-    // A connection problem leaves the game queued and retries, each time waiting longer; anything else stops it
-    // until the user retries.
     private void settle(StoreDownloads.Entry entry, String error, String message) {
         if ("network".equals(error)) {
             int count = failures.merge(entry.id, 1, Integer::sum);
@@ -299,13 +363,38 @@ final class StoreDownloadRunner {
         }
     }
 
-    // Returns false when the install could not be confirmed stopped or its files remain; the request stays canceled
-    // for a later try, and after several tries it is dropped and the files are left.
     private boolean discard(StoreDownloads.Entry entry) {
         if (!waitUntilIdle()) {
             return false;
         }
-        File directory = library.storeDirectory(entry.store, entry.app, entry.id);
+        return StoreUpdates.onLocal(() -> discardStopped(entry));
+    }
+
+    private boolean discardStopped(StoreDownloads.Entry entry) {
+        if (!StoreDownloads.CANCELED.equals(StoreDownloads.state(context, entry.id))) {
+            return true;
+        }
+        File directory;
+        try {
+            directory = entry.root(library);
+            if (Library.filesChanging(directory)) {
+                return false;
+            }
+            JSONObject folder = StoreUpdates.folderState(context, directory);
+            if (folder == null || folder.optBoolean("busy")) {
+                return false;
+            }
+            if ("published".equals(folder.optString("state")) && entry.operation().equals(folder.optString("operation"))) {
+                StoreUpdates.commitPublished(context, library, entry, directory, Library.StoreBuild.from(folder));
+                return !StoreDownloads.saveFailing();
+            }
+        } catch (IOException unreadable) {
+            Log.w(TAG, "download not canceled: " + unreadable.getClass().getSimpleName());
+            return false;
+        }
+        if (!StoreDownloads.KIND_INSTALL.equals(entry.kind)) {
+            return cancelChange(entry);
+        }
         try {
             Program installed = library.findStoreGame(entry.store, entry.app);
             if (installed == null || !installed.directory().getCanonicalFile().equals(directory.getCanonicalFile())) {
@@ -322,6 +411,38 @@ final class StoreDownloadRunner {
             Log.e(TAG, "partial download left in " + directory.getName());
         }
         cleanupFailures.remove(entry.id);
+        StoreDownloads.remove(context, entry.id);
+        return !StoreDownloads.saveFailing();
+    }
+
+    private boolean cancelChange(StoreDownloads.Entry entry) {
+        try {
+            Program installed = library.findStoreGame(entry.store, entry.app);
+            if (installed != null) {
+                JSONObject request = new JSONObject();
+                request.put("root", installed.directory().getAbsolutePath());
+                request.put("operation", entry.operation());
+                JSONObject reply = StoreAccounts.callWithoutAccount("installCancel", request);
+                if (!reply.optBoolean("ok")) {
+                    Log.w(TAG, "update not canceled: " + reply.optString("message"));
+                    return false;
+                }
+                String result = reply.optString("result");
+                if ("switching".equals(result)) {
+                    if (!StoreDownloads.advance(context, entry, StoreDownloads.STAGED, "")) {
+                        return false;
+                    }
+                    StoreUpdates.wake(context);
+                    return true;
+                }
+                if ("repair".equals(result)) {
+                    library.markNeedsRepair(installed.id(), entry.operation());
+                }
+            }
+        } catch (JSONException | IOException failure) {
+            Log.w(TAG, "update not canceled: " + failure.getClass().getSimpleName());
+            return false;
+        }
         StoreDownloads.remove(context, entry.id);
         return !StoreDownloads.saveFailing();
     }
@@ -350,10 +471,6 @@ final class StoreDownloadRunner {
         }
     }
 
-    /**
-     * The network the C# downloads actually use: the default one, with validated Internet access. A queue change
-     * wakes a waiting runner too.
-     */
     private final class DefaultNetwork extends ConnectivityManager.NetworkCallback
             implements StoreDownloads.Listener, AutoCloseable {
         private final ConnectivityManager connectivity = context.getSystemService(ConnectivityManager.class);
@@ -381,7 +498,7 @@ final class StoreDownloadRunner {
             return changes;
         }
 
-        /** Waits until something changes after {@code seen}, so a change between the check and the wait counts. */
+        // Count changes that arrive before the wait starts.
         synchronized void awaitChange(long seen, long millis) {
             long until = SystemClock.elapsedRealtime() + millis;
             try {

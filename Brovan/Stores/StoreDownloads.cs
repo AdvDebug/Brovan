@@ -10,17 +10,14 @@ namespace Brovan.Stores
         Idle,
         Running,
         Done,
+        Staged,
         Stopped,
         Failed,
     }
 
     internal sealed record DownloadStatus(string Key, DownloadState State, long Applied, long Total, long Downloaded,
-        string LaunchExe, string LaunchCommand, StoreFailure Failure, string Message);
+        InstallGeneration Generation, StoreFailure Failure, string Message);
 
-    /// <summary>
-    /// The one install that runs at a time in this process. Starting and stopping go through <see cref="StoreCommands"/>;
-    /// the install itself runs outside its lock, so library and status calls stay quick while it downloads.
-    /// </summary>
     internal static class StoreDownloads
     {
         private const int MaxPrepared = 2;
@@ -32,8 +29,7 @@ namespace Brovan.Stores
         private sealed class Job
         {
             public string Key;
-            public string LaunchExe;
-            public string LaunchCommand;
+            public InstallGeneration Generation;
             public CancellationTokenSource Cancel;
             public long Applied;
             public long Total;
@@ -47,18 +43,17 @@ namespace Brovan.Stores
         {
             lock (Gate)
             {
-                Remove(key);
+                Remove(key, null);
                 Prepared.AddFirst((key, install));
                 while (Prepared.Count > MaxPrepared)
                     Prepared.RemoveLast();
             }
         }
 
-        /// <summary>Hands out a plan prepared for the install sheet once; a retry prepares again with fresh mirrors.</summary>
-        public static PreparedInstall Take(string key)
+        public static PreparedInstall Take(string key, byte[] digest)
         {
             lock (Gate)
-                return Remove(key);
+                return Remove(key, digest);
         }
 
         public static void ForgetPrepared()
@@ -68,21 +63,20 @@ namespace Brovan.Stores
         }
 
         // Called with Gate held.
-        private static PreparedInstall Remove(string key)
+        private static PreparedInstall Remove(string key, byte[] digest)
         {
             for (LinkedListNode<(string Key, PreparedInstall Install)> node = Prepared.First; node != null; node = node.Next)
             {
-                if (node.Value.Key == key)
-                {
-                    Prepared.Remove(node);
-                    return node.Value.Install;
-                }
+                if (node.Value.Key != key)
+                    continue;
+                Prepared.Remove(node);
+                return digest == null || node.Value.Install.PlanDigest.AsSpan().SequenceEqual(digest) ? node.Value.Install : null;
             }
             return null;
         }
 
-        /// <summary>Returns false when another install is still running.</summary>
-        public static bool Start(string key, PreparedInstall install, string root, int downloads)
+        // Starting the current request again succeeds.
+        public static bool Start(string key, InstallJob install, IChunkSource source, string root, int? downloads)
         {
             lock (Gate)
             {
@@ -92,14 +86,12 @@ namespace Brovan.Stores
                 Job job = new()
                 {
                     Key = key,
-                    LaunchExe = install.Plan.LaunchExe,
-                    LaunchCommand = install.Plan.LaunchCommand,
+                    Generation = install.Generation,
                     Cancel = new CancellationTokenSource(),
                     State = DownloadState.Running,
                 };
                 InstallOptions options = new()
                 {
-                    Downloads = Math.Clamp(downloads, 1, 16),
                     Progress = (applied, total, downloaded) =>
                     {
                         Volatile.Write(ref job.Total, total);
@@ -107,22 +99,25 @@ namespace Brovan.Stores
                         Volatile.Write(ref job.Applied, applied);
                     },
                 };
+                if (downloads.HasValue)
+                    options.Downloads = Math.Clamp(downloads.Value, 1, 16);
                 _current = job;
-                _ = Task.Run(() => RunAsync(job, install, root, options));
+                _ = Task.Run(() => RunAsync(job, install, source, root, options));
                 return true;
             }
         }
 
-        private static async Task RunAsync(Job job, PreparedInstall install, string root, InstallOptions options)
+        private static async Task RunAsync(Job job, InstallJob install, IChunkSource source, string root, InstallOptions options)
         {
             DownloadState state;
             StoreFailure failure = StoreFailure.Failed;
             string message = null;
             try
             {
-                await StoreInstaller.RunAsync(install.Plan, install.PlanDigest, install.Source, root, options, job.Cancel.Token)
+                InstallOutcome outcome = await StoreInstaller.RunAsync(install, source, root, options, job.Cancel.Token)
                     .ConfigureAwait(false);
-                state = DownloadState.Done;
+                state = outcome == InstallOutcome.Staged ? DownloadState.Staged : DownloadState.Done;
+                Volatile.Write(ref job.Generation, install.Installed ?? install.Generation);
             }
             catch (OperationCanceledException)
             {
@@ -163,10 +158,9 @@ namespace Brovan.Stores
             {
                 Job job = _current;
                 if (job == null)
-                    return new DownloadStatus(null, DownloadState.Idle, 0, 0, 0, null, null, StoreFailure.Failed, null);
+                    return new DownloadStatus(null, DownloadState.Idle, 0, 0, 0, null, StoreFailure.Failed, null);
                 return new DownloadStatus(job.Key, job.State, Volatile.Read(ref job.Applied), Volatile.Read(ref job.Total),
-                    Volatile.Read(ref job.Downloaded), job.LaunchExe, job.LaunchCommand, job.Failure,
-                    job.Message);
+                    Volatile.Read(ref job.Downloaded), job.Generation, job.Failure, job.Message);
             }
         }
     }

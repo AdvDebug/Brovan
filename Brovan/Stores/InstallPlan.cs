@@ -11,6 +11,60 @@ namespace Brovan.Stores
 
     internal sealed record PlannedFile(string Path, long Size, byte[] Sha1, PlannedPart[] Parts);
 
+    internal readonly record struct InventoryFile(string Path, long Size, byte[] Sha1);
+
+    internal sealed record PlanInventory(List<InventoryFile> Files, int ChunkCount, long PartCount, string LaunchExe,
+        string LaunchCommand)
+    {
+        // Measured on a plan of 157,705 pieces and 212,106 parts: about 440 bytes a piece once parsed.
+        public long PlanBytes => ChunkCount * 440L + PartCount * 24L + Files.Count * 300L;
+    }
+
+    internal sealed class PartIndex
+    {
+        public PartIndex(int[] start, int[] file, int[] part)
+        {
+            Start = start;
+            File = file;
+            Part = part;
+        }
+
+        public int[] Start { get; }
+
+        public int[] File { get; }
+
+        public int[] Part { get; }
+
+        public static long Bytes(int chunks, long parts) => 4L * (chunks + 1) * 2 + 8 * parts;
+
+        public static PartIndex Build(InstallPlan plan)
+        {
+            int chunks = plan.Chunks.Count;
+            int[] start = new int[chunks + 1];
+            foreach (PlannedFile file in plan.Files)
+            {
+                foreach (PlannedPart part in file.Parts)
+                    start[part.Chunk + 1]++;
+            }
+            for (int i = 0; i < chunks; i++)
+                start[i + 1] += start[i];
+            int[] files = new int[start[chunks]];
+            int[] parts = new int[start[chunks]];
+            int[] fill = (int[])start.Clone();
+            for (int f = 0; f < plan.Files.Count; f++)
+            {
+                PlannedPart[] planned = plan.Files[f].Parts;
+                for (int p = 0; p < planned.Length; p++)
+                {
+                    int slot = fill[planned[p].Chunk]++;
+                    files[slot] = f;
+                    parts[slot] = p;
+                }
+            }
+            return new PartIndex(start, files, parts);
+        }
+    }
+
     internal sealed class InstallPlan
     {
         public const int MaxChunkSize = 64 << 20;
@@ -19,6 +73,8 @@ namespace Brovan.Stores
         public const int MaxParts = 1 << 24;
 
         public const int MaxLaunchCommand = 4096;
+
+        public const int MaxManifestBytes = 256 << 20;
 
         public InstallPlan(string build, string launchExe, List<PlannedChunk> chunks, List<PlannedFile> files,
             string launchCommand = "")
@@ -104,6 +160,57 @@ namespace Brovan.Stores
 
             if (!string.IsNullOrEmpty(LaunchExe) && !seen.Contains(LaunchExe))
                 throw new StoreException(StoreFailure.Failed, "The game's launch file is not in its file list.");
+
+            foreach (PlannedFile file in Files)
+            {
+                for (int slash = file.Path.IndexOf('/'); slash > 0; slash = file.Path.IndexOf('/', slash + 1))
+                {
+                    if (seen.Contains(file.Path[..slash]))
+                        throw new StoreException(StoreFailure.Failed, $"The game's file list uses {file.Path[..slash]} as a file and a folder.");
+                }
+            }
+        }
+
+        public PlanInventory Inventory()
+        {
+            List<InventoryFile> files = new(Files.Count);
+            long parts = 0;
+            foreach (PlannedFile file in Files)
+            {
+                files.Add(new InventoryFile(file.Path, file.Size, file.Sha1));
+                parts += file.Parts.Length;
+            }
+            return new PlanInventory(files, Chunks.Count, parts, LaunchExe, LaunchCommand);
+        }
+
+        public bool[] Kept(IReadOnlyList<InventoryFile> baseFiles, Func<int, bool> trusted)
+        {
+            Dictionary<string, int> byPath = new(baseFiles.Count, StringComparer.Ordinal);
+            for (int b = 0; b < baseFiles.Count; b++)
+                byPath[baseFiles[b].Path] = b;
+            bool[] kept = new bool[Files.Count];
+            for (int f = 0; f < Files.Count; f++)
+            {
+                PlannedFile file = Files[f];
+                kept[f] = byPath.TryGetValue(file.Path, out int b) && trusted(b) && baseFiles[b].Size == file.Size
+                          && baseFiles[b].Sha1.AsSpan().SequenceEqual(file.Sha1);
+            }
+            return kept;
+        }
+
+        public static List<string> RemovedPaths(IReadOnlyList<InventoryFile> target, IReadOnlyList<InventoryFile> baseFiles,
+            StringComparer names)
+        {
+            HashSet<string> taken = new(target.Count, names);
+            foreach (InventoryFile file in target)
+                taken.Add(file.Path);
+            List<string> remove = new();
+            foreach (InventoryFile file in baseFiles)
+            {
+                if (!taken.Contains(file.Path))
+                    remove.Add(file.Path);
+            }
+            return remove;
         }
 
         public static string NormalizePath(string path) => path.Replace('\\', '/');

@@ -465,67 +465,77 @@ final class FileBrowser {
         builder.show();
     }
 
-    private void saveText(File file, String text) {
+    private interface FileChange {
+        String apply(Library library) throws IOException;
+    }
+
+    private void change(File path, File destination, FileChange action) {
+        progress.setVisibility(View.VISIBLE);
         worker.execute(() -> {
-            boolean saved = true;
-
-            try (OutputStream output = new FileOutputStream(file)) {
-                output.write(text.getBytes(StandardCharsets.UTF_8));
-            } catch (IOException failure) {
-                saved = false;
-            }
-
-            boolean written = saved;
-            activity.runOnUiThread(() -> {
-                if (activity.isDestroyed()) {
-                    return;
-                }
-
-                if (written) {
-                    load();
+            Library library = new Library(activity);
+            String result;
+            try {
+                String claim = library.beginFilesChange(path, destination);
+                if (claim == null) {
+                    result = activity.getString(R.string.files_store_refused);
                 } else {
-                    snack(activity.getString(R.string.files_write_failed));
+                    try {
+                        result = action.apply(library);
+                    } finally {
+                        library.endFilesChange(claim);
+                    }
+                }
+            } catch (IOException failure) {
+                result = failure.getMessage();
+            }
+            String message = result;
+            activity.runOnUiThread(() -> {
+                if (!activity.isDestroyed()) {
+                    if (message != null) {
+                        snack(message);
+                    }
+                    load();
                 }
             });
+        });
+    }
+
+    private void saveText(File file, String text) {
+        change(file, null, library -> {
+            try (OutputStream output = new FileOutputStream(file)) {
+                output.write(text.getBytes(StandardCharsets.UTF_8));
+                return null;
+            } catch (IOException failure) {
+                return activity.getString(R.string.files_write_failed);
+            }
         });
     }
 
     private void newFolder() {
         askName(R.string.files_new_folder, "", name -> {
             File target = new File(current, name);
-
-            if (target.exists()) {
-                snack(activity.getString(R.string.files_name_taken));
-                return;
-            }
-
-            if (target.mkdir()) {
-                load();
-            } else {
-                snack(activity.getString(R.string.files_folder_failed));
-            }
+            change(target, null, library -> {
+                if (target.exists()) {
+                    return activity.getString(R.string.files_name_taken);
+                }
+                return target.mkdir() ? null : activity.getString(R.string.files_folder_failed);
+            });
         });
     }
 
     private void rename(File target) {
         askName(R.string.files_rename, target.getName(), name -> {
-            File renamed = new File(current, name);
-
-            if (renamed.exists()) {
-                snack(activity.getString(R.string.files_name_taken));
-                return;
-            }
-
-            if (target.renameTo(renamed)) {
-                try {
-                    new Library(activity).renamed(target, renamed);
-                } catch (IOException failure) {
-                    snack(failure.getMessage());
+            File renamed = new File(target.getParentFile(), name);
+            change(target, renamed, library -> {
+                if (renamed.exists()) {
+                    return activity.getString(R.string.files_name_taken);
                 }
-                load();
-            } else {
-                snack(activity.getString(R.string.files_rename_failed, target.getName()));
-            }
+                if (!target.renameTo(renamed)) {
+                    return activity.getString(R.string.files_rename_failed, target.getName());
+                }
+                library.renamed(target, renamed);
+                return null;
+            });
         });
     }
 
@@ -557,41 +567,20 @@ final class FileBrowser {
                 .setTitle(activity.getString(folder ? R.string.files_delete_folder : R.string.files_delete_file,
                         target.getName()))
                 .setNegativeButton(android.R.string.cancel, null)
-                .setPositiveButton(R.string.files_delete, (dialog, button) -> {
-                    progress.setVisibility(View.VISIBLE);
-                    worker.execute(() -> {
-                        Library.delete(target);
-                        boolean gone = !target.exists();
-                        String problem = null;
-                        if (gone) {
-                            try {
-                                new Library(activity).filesRemoved(target);
-                            } catch (IOException failure) {
-                                problem = failure.getMessage();
-                            }
-                        }
-                        String libraryProblem = problem;
-
-                        activity.runOnUiThread(() -> {
-                            if (activity.isDestroyed()) {
-                                return;
-                            }
-
-                            snack(libraryProblem == null
-                                    ? activity.getString(gone ? R.string.files_deleted : R.string.files_delete_failed,
-                                        target.getName()) : libraryProblem);
-                            load();
-                        });
-                    });
-                })
+                .setPositiveButton(R.string.files_delete, (dialog, button) -> change(target, null, library -> {
+                    Library.delete(target);
+                    if (target.exists()) {
+                        return activity.getString(R.string.files_delete_failed, target.getName());
+                    }
+                    library.filesRemoved(target);
+                    return activity.getString(R.string.files_deleted, target.getName());
+                }))
                 .show();
     }
 
     private void importInto(List<Uri> sources) {
         File folder = current;
-
-        progress.setVisibility(View.VISIBLE);
-        worker.execute(() -> {
+        change(folder, null, library -> {
             int copied = 0;
 
             for (Uri source : sources) {
@@ -610,17 +599,8 @@ final class FileBrowser {
                 }
             }
 
-            int done = copied;
-            activity.runOnUiThread(() -> {
-                if (activity.isDestroyed()) {
-                    return;
-                }
-
-                snack(done == 0
-                        ? activity.getString(R.string.files_import_failed)
-                        : activity.getString(R.string.files_imported, done, sources.size()));
-                load();
-            });
+            return copied == 0 ? activity.getString(R.string.files_import_failed)
+                    : activity.getString(R.string.files_imported, copied, sources.size());
         });
     }
 
@@ -718,7 +698,7 @@ final class FileBrowser {
 
     private static boolean usable(String name) {
         return !name.isEmpty() && !name.equals(".") && !name.equals("..")
-                && name.indexOf('/') < 0 && name.indexOf('\0') < 0;
+                && !name.equalsIgnoreCase(".brovan-install") && name.indexOf('/') < 0 && name.indexOf('\0') < 0;
     }
 
     private interface NameListener {

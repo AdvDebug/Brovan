@@ -25,18 +25,15 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.function.Predicate;
 
-/**
- * The store download queue. One game downloads at a time, in queue order. The queue file is the only state that
- * outlives the process; the install itself resumes from its own journal. Each request has an id, so a late pause,
- * cancel or cleanup for an earlier request of the same game cannot touch a newer one.
- */
 final class StoreDownloads {
 
     static final String QUEUED = "queued";
@@ -45,7 +42,12 @@ final class StoreDownloads {
     static final String FAILED = "failed";
     static final String CANCELED = "canceled";
     static final String FINISHING = "finishing";
+    static final String STAGED = "staged";
     static final String DONE = "done";
+
+    static final String KIND_INSTALL = "install";
+    static final String KIND_UPDATE = "update";
+    static final String KIND_REPAIR = "repair";
 
     static final int NOTIFICATION_PROGRESS = 7101;
     static final int JOB_ID = 7101;
@@ -78,7 +80,7 @@ final class StoreDownloads {
         String space;
         String item;
         String title;
-        String cover;
+        String cover = "";
         boolean wifiOnly;
         String state = QUEUED;
         long applied;
@@ -86,13 +88,52 @@ final class StoreDownloads {
         long downloadBytes;
         long downloaded;
         String message = "";
+        String kind = KIND_INSTALL;
+        String directory = "";
+        String target = "";
+        boolean inPlace;
+
+        static Entry fromProgram(Program program) {
+            Entry entry = new Entry();
+            entry.store = program.store();
+            entry.app = program.storeApp();
+            entry.space = program.storeNamespace();
+            entry.item = program.storeItem();
+            entry.title = program.name();
+            entry.directory = program.directory().getName();
+            return entry;
+        }
+
+        int permille() {
+            return total <= 0 ? 0 : (int) Math.min(1000, applied * 1000 / total);
+        }
+
+        boolean changesInPlace() {
+            return KIND_REPAIR.equals(kind) || KIND_UPDATE.equals(kind) && inPlace;
+        }
 
         boolean runnable() {
             return QUEUED.equals(state) || RUNNING.equals(state);
         }
 
+        boolean finishing() {
+            return STAGED.equals(state) || FINISHING.equals(state);
+        }
+
+        boolean holdsRoot() {
+            return !DONE.equals(state);
+        }
+
         String key() {
             return store + ":" + app + "#" + id;
+        }
+
+        String operation() {
+            return id + ":" + kind;
+        }
+
+        File root(Library library) throws IOException {
+            return directory.isEmpty() ? library.storeDirectory(store, app, id) : library.programFolder(directory);
         }
 
         JSONObject game() throws JSONException {
@@ -120,6 +161,10 @@ final class StoreDownloads {
             copy.downloadBytes = downloadBytes;
             copy.downloaded = downloaded;
             copy.message = message;
+            copy.kind = kind;
+            copy.directory = directory;
+            copy.target = target;
+            copy.inPlace = inPlace;
             return copy;
         }
 
@@ -138,6 +183,10 @@ final class StoreDownloads {
             json.put("total", total);
             json.put("downloadBytes", downloadBytes);
             json.put("message", message);
+            json.put("kind", kind);
+            json.put("directory", directory);
+            json.put("target", target);
+            json.put("inPlace", inPlace);
             return json;
         }
 
@@ -156,6 +205,10 @@ final class StoreDownloads {
             entry.total = json.optLong("total");
             entry.downloadBytes = json.optLong("downloadBytes");
             entry.message = json.optString("message");
+            entry.kind = json.optString("kind", KIND_INSTALL);
+            entry.directory = json.optString("directory");
+            entry.target = json.optString("target");
+            entry.inPlace = json.optBoolean("inPlace");
             return entry;
         }
     }
@@ -199,42 +252,60 @@ final class StoreDownloads {
         }
     }
 
-    /**
-     * Adds a game, or restarts its paused or failed request so the files already downloaded are kept. Returns false
-     * when the queue could not be saved. Call from a visible screen: Android schedules a user-initiated transfer job
-     * only then.
-     */
-    static boolean enqueue(Context context, Entry added) {
+    static Entry findById(Context context, String id) {
+        synchronized (GATE) {
+            Entry entry = byId(load(context), id);
+            return entry == null ? null : entry.copy();
+        }
+    }
+
+    // Android schedules a user-initiated transfer only while the app is visible.
+    static int enqueue(Context context, Entry added) {
+        boolean addedToQueue;
         boolean schedule;
         synchronized (GATE) {
             List<Entry> entries = load(context);
             Entry previous = null;
             for (Entry entry : entries) {
                 if (entry.store.equals(added.store) && entry.app.equals(added.app) && !CANCELED.equals(entry.state)) {
+                    if (entry.finishing()) {
+                        return R.string.update_finish_first;
+                    }
                     previous = entry;
                 }
             }
-            if (previous != null && (previous.runnable() || FINISHING.equals(previous.state))) {
-                return true;
-            }
-            Entry entry = added.copy();
-            entry.id = previous != null && !DONE.equals(previous.state) ? previous.id : UUID.randomUUID().toString();
-            entry.state = QUEUED;
-            entry.message = "";
-            if (previous != null) {
-                entries.remove(previous);
-            }
-            entries.add(entry);
-            if (!save(context, entries)) {
-                return false;
+            addedToQueue = previous == null || !previous.runnable();
+            if (addedToQueue) {
+                boolean unfinished = previous != null && previous.holdsRoot();
+                boolean resume = unfinished && previous.kind.equals(added.kind)
+                        && (KIND_INSTALL.equals(added.kind) || previous.target.equalsIgnoreCase(added.target));
+                if (unfinished && !resume && previous.inPlace && KIND_UPDATE.equals(previous.kind)) {
+                    return R.string.update_finish_first;
+                }
+                Entry entry = added.copy();
+                entry.id = resume ? previous.id : UUID.randomUUID().toString();
+                if (resume && previous.inPlace) {
+                    entry.inPlace = true;
+                }
+                entry.state = QUEUED;
+                entry.message = "";
+                if (previous != null) {
+                    if (entry.cover.isEmpty()) {
+                        entry.cover = previous.cover;
+                    }
+                    entries.remove(previous);
+                }
+                entries.add(entry);
+                if (!save(context, entries)) {
+                    return R.string.downloads_not_saved;
+                }
             }
             schedule = runnerOwner == null;
         }
-        queueChanged();
-        if (schedule) {
-            start(context);
+        if (addedToQueue) {
+            queueChanged();
         }
-        return true;
+        return schedule && !start(context) ? R.string.downloads_not_started : 0;
     }
 
     static void pause(Context context, String id) {
@@ -265,7 +336,17 @@ final class StoreDownloads {
         }
     }
 
-    /** The partly installed files go once the install has stopped writing them: by the running job, or here. */
+    static boolean holdsRoot(Context context, String store, String app) {
+        synchronized (GATE) {
+            for (Entry entry : load(context)) {
+                if (entry.store.equals(store) && entry.app.equals(app) && entry.holdsRoot()) {
+                    return true;
+                }
+            }
+            return false;
+        }
+    }
+
     static void cancel(Context context, String id) {
         Entry entry = transition(context, id, CANCELED);
         if (entry == null) {
@@ -283,15 +364,13 @@ final class StoreDownloads {
         synchronized (GATE) {
             List<Entry> entries = load(context);
             Entry entry = byId(entries, id);
-            removed = entry != null && (DONE.equals(entry.state) || FAILED.equals(entry.state)) && entries.remove(entry)
-                    && save(context, entries);
+            removed = entry != null && DONE.equals(entry.state) && entries.remove(entry) && save(context, entries);
         }
         if (removed) {
             queueChanged();
         }
     }
 
-    /** Restarts a queue that a reboot or a killed process left behind. Called when a launcher screen opens. */
     static void resumePending(Context context) {
         boolean runnable = false;
         boolean canceled = false;
@@ -312,7 +391,6 @@ final class StoreDownloads {
         }
     }
 
-    /** Starts a runner for games that a cleanup kept waiting; never schedules cleanup again by itself. */
     static void startIfRunnable(Context context) {
         synchronized (GATE) {
             if (runnerOwner != null) {
@@ -329,7 +407,7 @@ final class StoreDownloads {
         start(context);
     }
 
-    private static void start(Context context) {
+    private static boolean start(Context context) {
         Context app = context.getApplicationContext();
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             long bytes = 0;
@@ -340,8 +418,7 @@ final class StoreDownloads {
                     wifiOnly &= entry.wifiOnly;
                 }
             }
-            // Wi-Fi is required of the job only when every waiting game asks for it; a mixed queue runs on any
-            // connection and the runner applies each game's own rule.
+            // A mixed queue applies Wi-Fi requirements per game.
             NetworkRequest.Builder network = new NetworkRequest.Builder()
                     .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
                     .addCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED);
@@ -357,29 +434,25 @@ final class StoreDownloads {
             }
             try {
                 if (app.getSystemService(JobScheduler.class).schedule(job.build()) == JobScheduler.RESULT_SUCCESS) {
-                    return;
+                    return true;
                 }
             } catch (RuntimeException refused) {
                 Log.w(TAG, "download job refused: " + refused.getClass().getSimpleName());
             }
         }
         try {
-            app.startForegroundService(new Intent(app, StoreDownloadService.class));
+            return app.startForegroundService(new Intent(app, StoreDownloadService.class)) != null;
         } catch (RuntimeException refused) {
             Log.w(TAG, "download service refused: " + refused.getClass().getSimpleName());
+            return false;
         }
     }
 
     static void stopInstall(Entry entry) {
-        try {
-            JSONObject request = new JSONObject();
-            request.put("key", entry.key());
-            StoreAccounts.callWithoutAccount("installStop", request);
-        } catch (JSONException ignored) {
-        }
+        JSONObject request = new JSONObject(Collections.singletonMap("key", entry.key()));
+        StoreAccounts.callWithoutAccount("installStop", request);
     }
 
-    /** Claims the queue for one runner: a token for the release calls, or null while another runner owns it. */
     static Object claimRunner() {
         synchronized (GATE) {
             if (runnerOwner != null) {
@@ -390,10 +463,7 @@ final class StoreDownloads {
         }
     }
 
-    /**
-     * Gives the queue up when nothing in it can run, in the same step that checks it, so a game queued meanwhile
-     * either is seen here or schedules a new runner.
-     */
+    // Check for work and release ownership under the same lock.
     static boolean releaseRunnerIfIdle(Context context, Object owner) {
         synchronized (GATE) {
             for (Entry entry : load(context)) {
@@ -416,7 +486,6 @@ final class StoreDownloads {
         }
     }
 
-    /** True after a failed queue write until a write succeeds; a runner stops its pass instead of looping. */
     static boolean saveFailing() {
         return saveFailing;
     }
@@ -425,49 +494,39 @@ final class StoreDownloads {
         saveFailing = false;
     }
 
-    /**
-     * A game left in FINISHING by a killed process: done when its library record already points at this request's
-     * folder, otherwise back in the queue. Called by the runner that owns the queue.
-     */
-    static void recoverFinishing(Context context, Library library) {
-        for (Entry entry : entries(context)) {
-            if (!FINISHING.equals(entry.state)) {
-                continue;
-            }
-            boolean published;
-            try {
-                Program installed = library.findStoreGame(entry.store, entry.app);
-                published = installed != null && installed.directory().getCanonicalFile().equals(
-                        library.storeDirectory(entry.store, entry.app, entry.id).getCanonicalFile());
-            } catch (IOException unknown) {
-                continue;
-            }
-            synchronized (GATE) {
-                List<Entry> entries = load(context);
-                Entry stored = byId(entries, entry.id);
-                if (stored != null && FINISHING.equals(stored.state)) {
-                    stored.state = published ? DONE : QUEUED;
-                    save(context, entries);
-                }
-            }
-        }
-        queueChanged();
-    }
-
-    /** Removing an installed store game also removes its finished download. */
     static void forgetGame(Context context, String store, String app) {
         boolean removed;
         synchronized (GATE) {
             List<Entry> entries = load(context);
-            removed = entries.removeIf(entry -> entry.store.equals(store) && entry.app.equals(app)
-                    && DONE.equals(entry.state)) && save(context, entries);
+            removed = entries.removeIf(entry -> entry.store.equals(store) && entry.app.equals(app) && DONE.equals(entry.state))
+                    && save(context, entries);
         }
         if (removed) {
             queueChanged();
         }
     }
 
-    /** The first runnable game that may start now under its network rule and retry time; null when none can. */
+    static void fillCovers(Context context, String store, Map<String, StoreGameAdapter.Game> byApp) {
+        synchronized (GATE) {
+            List<Entry> entries = load(context);
+            boolean changed = false;
+            for (Entry entry : entries) {
+                if (!entry.store.equals(store) || !entry.cover.isEmpty()) {
+                    continue;
+                }
+                StoreGameAdapter.Game game = byApp.get(entry.app);
+                if (game != null && !game.cover.isEmpty()) {
+                    entry.cover = game.cover;
+                    changed = true;
+                }
+            }
+            if (!changed || !save(context, entries)) {
+                return;
+            }
+        }
+        queueChanged();
+    }
+
     static Entry next(Context context, boolean online, boolean wifi, Predicate<String> ready) {
         synchronized (GATE) {
             if (!online) {
@@ -493,15 +552,24 @@ final class StoreDownloads {
         }
     }
 
-    /** Moves a runnable request to another runnable or end state; false when the user paused or canceled it. */
     static boolean advance(Context context, Entry runner, String state, String message) {
         synchronized (GATE) {
             List<Entry> entries = load(context);
             Entry entry = byId(entries, runner.id);
-            boolean finishing = entry != null && FINISHING.equals(entry.state);
-            boolean allowed = entry != null && (entry.runnable() || finishing && (DONE.equals(state) || FAILED.equals(state)));
-            if (!allowed) {
+            if (entry == null || DONE.equals(entry.state) || !entry.operation().equals(runner.operation())
+                    || !entry.directory.equals(runner.directory)) {
                 return false;
+            }
+            boolean samePhase = entry.state.equals(runner.state);
+            boolean published = FINISHING.equals(state) || DONE.equals(state);
+            boolean recovering = samePhase && (STAGED.equals(state) || FINISHING.equals(entry.state) && QUEUED.equals(state));
+            boolean switching = samePhase && STAGED.equals(entry.state) && QUEUED.equals(state);
+            boolean failed = FINISHING.equals(entry.state) && FAILED.equals(state);
+            if (!entry.runnable() && !published && !recovering && !switching && !failed) {
+                return false;
+            }
+            if (switching) {
+                entry.inPlace = runner.inPlace;
             }
             entry.state = state;
             entry.message = message;
@@ -518,7 +586,6 @@ final class StoreDownloads {
         return true;
     }
 
-    /** Progress lives in memory while the job runs; the queue file is written only on state changes. */
     static void progress(Entry runner) {
         Entry shown;
         synchronized (GATE) {
@@ -552,7 +619,6 @@ final class StoreDownloads {
         }
     }
 
-    // Pause and cancel do not apply while the finished game is being added to the library, nor afterwards.
     private static Entry transition(Context context, String id, String state) {
         Entry changed;
         synchronized (GATE) {
@@ -622,7 +688,7 @@ final class StoreDownloads {
                 }
             }
         } catch (FileNotFoundException none) {
-            // An empty queue.
+            // No queue file on first use.
         } catch (IOException | JSONException damaged) {
             Log.w(TAG, "download queue unreadable: " + damaged.getClass().getSimpleName());
         }
@@ -630,7 +696,7 @@ final class StoreDownloads {
         return entries;
     }
 
-    // Called with GATE held. On failure the memory copy is dropped, so it never claims a state the file lacks.
+    // Requires GATE.
     private static boolean save(Context context, List<Entry> entries) {
         AtomicFile file = file(context);
         File folder = file.getBaseFile().getParentFile();

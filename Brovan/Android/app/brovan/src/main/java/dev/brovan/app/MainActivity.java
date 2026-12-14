@@ -270,6 +270,7 @@ public class MainActivity extends AppCompatActivity {
         super.onResume();
         refresh();
         StoreDownloads.resumePending(this);
+        StoreUpdates.wake(this);
         if (files != null) {
             files.refresh();
         }
@@ -1219,10 +1220,7 @@ public class MainActivity extends AppCompatActivity {
     private void renderLibrary() {
         installedRenderPending = false;
         try {
-            Set<Integer> active = Library.activeGuestPids(this);
-            if (active != null) {
-                library.checkRuns(this, active);
-            }
+            library.checkRuns();
             List<Program> programs = library.list();
             adapter.submit(programs);
             actions.offerLowMemory(programs);

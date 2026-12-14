@@ -30,6 +30,8 @@ public class GameOptionsActivity extends AppCompatActivity {
     private ProgramActions actions;
     private Program program;
     private LinearLayout list;
+    private int revision;
+    private final Runnable updatesChanged = StoreUpdates.redrawOnChange(this, this::reload);
 
     static Intent intentFor(AppCompatActivity activity, Program program) {
         return new Intent(activity, GameOptionsActivity.class).putExtra(ProgramSettings.EXTRA_PROFILE_ID, program.id());
@@ -123,6 +125,48 @@ public class GameOptionsActivity extends AppCompatActivity {
                     getString(R.string.program_last_run_failed));
             runs.setOnClickListener(row -> new RunsSheet(this, worker, program).show());
         }
+        if (!program.store().isEmpty()) {
+            bindStoreRows();
+        }
+    }
+
+    private void bindStoreRows() {
+        if (program.updateAvailable()) {
+            View update = GamingSettingsActivity.addRow(list, palette, getString(R.string.update_button),
+                    getString(R.string.update_available, program.storeLatestVersion()));
+            update.setOnClickListener(row -> InstallSheet.showUpdate(this, new StoreAccounts(this, worker), worker, library,
+                    program, () -> snack(getString(R.string.downloads_queued))));
+        }
+        if (program.storeItem().isEmpty() || program.storeNamespace().isEmpty()) {
+            return;
+        }
+        View repair = GamingSettingsActivity.addRow(list, palette, getString(R.string.repair_row),
+                getString(R.string.repair_row_body));
+        repair.setOnClickListener(row -> Theming.dialog(this)
+                .setTitle(R.string.repair_row)
+                .setMessage(getString(R.string.repair_confirm, program.name()))
+                .setNegativeButton(android.R.string.cancel, null)
+                .setPositiveButton(R.string.repair_button, (dialog, which) -> {
+                    Program game = program;
+                    worker.execute(() -> {
+                        int problem = StoreUpdates.repair(this, game);
+                        if (problem != 0) {
+                            runOnUiThread(() -> {
+                                if (!isFinishing() && !isDestroyed()) {
+                                    snack(getString(problem));
+                                }
+                            });
+                        }
+                    });
+                }).show());
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        if (program != null && !program.store().isEmpty()) {
+            StoreUpdates.check(this, program, true, updatesChanged);
+        }
     }
 
     private void choice(int title, String key, String[] labels, int defaultIndex, int currentIndex) {
@@ -163,6 +207,7 @@ public class GameOptionsActivity extends AppCompatActivity {
     private void save(String key, String value) {
         try {
             program = library.update(program.id(), Collections.singletonMap(key, value));
+            revision++;
             bindOptions();
         } catch (IOException failure) {
             snack(failure.getMessage());
@@ -170,15 +215,26 @@ public class GameOptionsActivity extends AppCompatActivity {
     }
 
     private void reload() {
-        try {
-            program = library.find(program.id());
-            bindOptions();
-        } catch (IOException failure) {
-            snack(failure.getMessage());
-        }
+        String id = program.id();
+        int request = ++revision;
+        worker.execute(() -> {
+            try {
+                Program updated = library.find(id);
+                runOnUiThread(() -> {
+                    if (!isFinishing() && !isDestroyed() && request == revision) {
+                        program = updated;
+                        bindOptions();
+                    }
+                });
+            } catch (IOException failure) {
+                runOnUiThread(() -> snack(failure.getMessage()));
+            }
+        });
     }
 
     private void snack(String message) {
-        Snackbar.make(findViewById(R.id.go_root), message, Snackbar.LENGTH_LONG).show();
+        if (!isFinishing() && !isDestroyed()) {
+            Snackbar.make(findViewById(R.id.go_root), message, Snackbar.LENGTH_LONG).show();
+        }
     }
 }

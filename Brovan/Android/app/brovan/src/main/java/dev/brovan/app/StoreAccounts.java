@@ -17,6 +17,8 @@ import java.nio.charset.StandardCharsets;
 import java.security.GeneralSecurityException;
 import java.security.KeyStore;
 import java.util.Arrays;
+import java.util.HashMap;
+import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
@@ -28,10 +30,6 @@ import javax.crypto.spec.GCMParameterSpec;
 
 import dev.brovan.BrovanNative;
 
-/**
- * Store accounts on this device. The account record, which holds the store's refresh token, is encrypted with a
- * key that never leaves the Android Keystore and lives outside backups and the file browser's root.
- */
 final class StoreAccounts {
 
     static final String EPIC = "epic";
@@ -42,8 +40,7 @@ final class StoreAccounts {
 
     // Calls that can rotate an account record run one at a time across the launcher and the download job.
     private static final Object RECORD_GATE = new Object();
-    // AtomicFile is not safe for a read during a write: a read can delete the write's pending file. Held only for
-    // the file operation itself, never across a store call.
+    // An AtomicFile read can discard a pending write.
     private static final Object FILE_GATE = new Object();
 
     private final Context context;
@@ -78,12 +75,24 @@ final class StoreAccounts {
         }
     }
 
+    String accountId(String store) {
+        String record = record(store);
+        if (record == null) {
+            return "";
+        }
+        try {
+            return new JSONObject(record).optString("account", "");
+        } catch (JSONException damaged) {
+            return "";
+        }
+    }
+
     boolean signedIn(String store) {
         return accountFile(store).getBaseFile().exists();
     }
 
     void call(String store, String op, JSONObject extra, Consumer<JSONObject> onReply) {
-        post(() -> execute(store, op, extra), onReply);
+        post(() -> callNow(store, op, extra), onReply);
     }
 
     void callCached(String store, String op, JSONObject extra, Consumer<JSONObject> onReply) {
@@ -115,10 +124,6 @@ final class StoreAccounts {
         });
     }
 
-    JSONObject callNow(String store, String op, JSONObject extra) {
-        return execute(store, op, extra);
-    }
-
     // Needs no RECORD_GATE: the store side never refreshes the sign-in for these calls.
     JSONObject callCached(String store, String op, JSONObject extra) {
         try {
@@ -126,13 +131,10 @@ final class StoreAccounts {
             if (record == null) {
                 return failure("signedOut", "No account");
             }
-            JSONObject request = extra == null ? new JSONObject() : new JSONObject(extra.toString());
-            request.put("op", op);
-            request.put("store", store);
+            JSONObject request = makeRequest(store, op, extra);
             request.put("dir", directory().getAbsolutePath());
             request.put("record", record);
-            String text = BrovanNative.storeCall(request.toString());
-            return text == null ? failure("failed", "No reply") : new JSONObject(text);
+            return invoke(request);
         } catch (JSONException failure) {
             return failure("failed", failure.getClass().getSimpleName());
         }
@@ -140,17 +142,25 @@ final class StoreAccounts {
 
     static JSONObject callWithoutAccount(String op, JSONObject extra) {
         try {
-            JSONObject request = extra == null ? new JSONObject() : new JSONObject(extra.toString());
-            request.put("op", op);
-            request.put("store", EPIC);
-            String text = BrovanNative.storeCall(request.toString());
-            return text == null ? failure("failed", "No reply") : new JSONObject(text);
+            return invoke(makeRequest(EPIC, op, extra));
         } catch (JSONException failure) {
             return failure("failed", failure.getClass().getSimpleName());
         }
     }
 
-    private JSONObject execute(String store, String op, JSONObject extra) {
+    private static JSONObject makeRequest(String store, String op, JSONObject extra) throws JSONException {
+        JSONObject request = extra == null ? new JSONObject() : new JSONObject(extra.toString());
+        request.put("op", op);
+        request.put("store", store);
+        return request;
+    }
+
+    private static JSONObject invoke(JSONObject request) throws JSONException {
+        String text = BrovanNative.storeCall(request.toString());
+        return text == null ? failure("failed", "No reply") : new JSONObject(text);
+    }
+
+    JSONObject callNow(String store, String op, JSONObject extra) {
         synchronized (RECORD_GATE) {
             return executeLocked(store, op, extra);
         }
@@ -158,9 +168,7 @@ final class StoreAccounts {
 
     private JSONObject executeLocked(String store, String op, JSONObject extra) {
         try {
-            JSONObject request = extra == null ? new JSONObject() : new JSONObject(extra.toString());
-            request.put("op", op);
-            request.put("store", store);
+            JSONObject request = makeRequest(store, op, extra);
             request.put("dir", directory().getAbsolutePath());
             request.put("lowMemory", Settings.LOW_MEMORY_LEVELS[new Settings(context).lowMemory()]);
             String record = record(store);
@@ -168,8 +176,7 @@ final class StoreAccounts {
                 request.put("record", record);
             }
 
-            String text = BrovanNative.storeCall(request.toString());
-            JSONObject reply = text == null ? failure("failed", "No reply") : new JSONObject(text);
+            JSONObject reply = invoke(request);
             String rotated = reply.optString("record", "");
             if (!rotated.isEmpty()) {
                 reply.remove("record");
@@ -177,7 +184,7 @@ final class StoreAccounts {
                     saveRecord(store, rotated);
                 } catch (IOException | GeneralSecurityException unsaved) {
                     Log.w(TAG, "store account record not saved: " + unsaved.getClass().getSimpleName());
-                    // A refreshed sign-in that is not saved is refreshed again next time; a new one is lost.
+                    // A refresh that is not saved runs again next time; a new sign-in would be lost.
                     if ("signIn".equals(op)) {
                         return failure("failed", unsaved.getClass().getSimpleName());
                     }
@@ -194,14 +201,11 @@ final class StoreAccounts {
     }
 
     private static JSONObject failure(String error, String message) {
-        JSONObject reply = new JSONObject();
-        try {
-            reply.put("ok", false);
-            reply.put("error", error);
-            reply.put("message", message);
-        } catch (JSONException ignored) {
-        }
-        return reply;
+        Map<String, Object> values = new HashMap<>();
+        values.put("ok", false);
+        values.put("error", error);
+        values.put("message", message);
+        return new JSONObject(values);
     }
 
     private AtomicFile accountFile(String store) {
@@ -234,7 +238,7 @@ final class StoreAccounts {
             Arrays.fill(plain, (byte) 0);
             return record;
         } catch (IOException | GeneralSecurityException unreadable) {
-            // A record the Keystore key cannot open, such as one restored onto another device, is a signed-out account.
+            // Keystore keys stay on one device, so a record restored elsewhere cannot be opened.
             Log.w(TAG, "store account record unreadable: " + unreadable.getClass().getSimpleName());
             deleteRecordIfUnchanged(store, sealed);
             return null;

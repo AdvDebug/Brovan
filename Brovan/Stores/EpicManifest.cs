@@ -14,6 +14,12 @@ namespace Brovan.Stores
     {
         private const uint ManifestMagic = 0x44BEC00C;
         private const uint ChunkMagic = 0xB1FE3AA2;
+        private const int MinManifestHeaderSize = 37;
+        private const int MinChunkHeaderSize = 41;
+        private const int ChunkV3HeaderSize = 66;
+        private const int ChunksV2FeatureLevel = 3;
+        private const int ChunksV3FeatureLevel = 6;
+        private const int ChunksV4FeatureLevel = 15;
         private const int MaxManifestBody = 512 << 20;
         private const int MaxString = 1 << 16;
         // zlib cannot expand data by more than about 1032 to 1.
@@ -29,49 +35,22 @@ namespace Brovan.Stores
         }
 
         private static string ChunkDirectory(int featureLevel) =>
-            featureLevel >= 15 ? "ChunksV4" : featureLevel >= 6 ? "ChunksV3" : featureLevel >= 3 ? "ChunksV2" : "Chunks";
+            featureLevel >= ChunksV4FeatureLevel ? "ChunksV4" :
+            featureLevel >= ChunksV3FeatureLevel ? "ChunksV3" :
+            featureLevel >= ChunksV2FeatureLevel ? "ChunksV2" : "Chunks";
 
         private static string Location(int featureLevel, int group, ulong rollingHash, string guid) =>
             $"{ChunkDirectory(featureLevel)}/{group:D2}/{rollingHash:X16}_{guid}.chunk";
 
         private static StoreException Bad(string what) => new(StoreFailure.Failed, "The game's file list is damaged: " + what);
 
-        private static InstallPlan ParseBinary(byte[] raw, string build)
+        public static PlanInventory ReadInventory(byte[] raw)
         {
+            if (raw.Length > 0 && raw[0] == (byte)'{')
+                return ParseJson(raw, "").Inventory();
             try
             {
-                ReadOnlySpan<byte> span = raw;
-                if (span.Length < 37 || BinaryPrimitives.ReadUInt32LittleEndian(span) != ManifestMagic)
-                    throw Bad("unknown format");
-                uint headerSize = BinaryPrimitives.ReadUInt32LittleEndian(span[4..]);
-                uint bodySize = BinaryPrimitives.ReadUInt32LittleEndian(span[8..]);
-                uint storedSize = BinaryPrimitives.ReadUInt32LittleEndian(span[12..]);
-                byte[] bodyHash = span.Slice(16, 20).ToArray();
-                byte storedAs = span[36];
-                if (headerSize < 37 || headerSize > raw.Length || bodySize > MaxManifestBody || (storedAs & 2) != 0)
-                    throw Bad("header");
-
-                bool compressed = (storedAs & 1) != 0;
-                if (compressed ? storedSize > raw.Length - headerSize || bodySize > storedSize * MaxZlibRatio
-                               : bodySize > raw.Length - headerSize)
-                    throw Bad("sizes");
-
-                ArraySegment<byte> body;
-                if (compressed)
-                {
-                    byte[] inflated = new byte[bodySize];
-                    using ZLibStream zlib = new(new MemoryStream(raw, (int)headerSize, (int)storedSize), CompressionMode.Decompress);
-                    zlib.ReadExactly(inflated);
-                    body = inflated;
-                }
-                else
-                {
-                    body = new ArraySegment<byte>(raw, (int)headerSize, (int)bodySize);
-                }
-                if (!SHA1.HashData(body).AsSpan().SequenceEqual(bodyHash))
-                    throw Bad("body hash");
-
-                return ParseBinaryBody(body, build);
+                return ReadBinaryInventory(BinaryBody(raw));
             }
             catch (Exception failure) when (failure is EndOfStreamException or InvalidDataException or ArgumentException)
             {
@@ -79,10 +58,55 @@ namespace Brovan.Stores
             }
         }
 
-        private static InstallPlan ParseBinaryBody(ArraySegment<byte> body, string build)
+        private static InstallPlan ParseBinary(byte[] raw, string build)
         {
-            using BinaryReader reader = new(new MemoryStream(body.Array, body.Offset, body.Count, false));
+            try
+            {
+                return ParseBinaryBody(BinaryBody(raw), build);
+            }
+            catch (Exception failure) when (failure is EndOfStreamException or InvalidDataException or ArgumentException)
+            {
+                throw Bad(failure.GetType().Name);
+            }
+        }
 
+        private static ArraySegment<byte> BinaryBody(byte[] raw)
+        {
+            ReadOnlySpan<byte> span = raw;
+            if (span.Length < MinManifestHeaderSize || BinaryPrimitives.ReadUInt32LittleEndian(span) != ManifestMagic)
+                throw Bad("unknown format");
+            uint headerSize = BinaryPrimitives.ReadUInt32LittleEndian(span[4..]);
+            uint bodySize = BinaryPrimitives.ReadUInt32LittleEndian(span[8..]);
+            uint storedSize = BinaryPrimitives.ReadUInt32LittleEndian(span[12..]);
+            byte[] bodyHash = span.Slice(16, 20).ToArray();
+            byte storedAs = span[36];
+            if (headerSize < MinManifestHeaderSize || headerSize > raw.Length || bodySize > MaxManifestBody || (storedAs & 2) != 0)
+                throw Bad("header");
+
+            bool compressed = (storedAs & 1) != 0;
+            if (compressed ? storedSize > raw.Length - headerSize || bodySize > storedSize * MaxZlibRatio
+                           : bodySize > raw.Length - headerSize)
+                throw Bad("sizes");
+
+            ArraySegment<byte> body;
+            if (compressed)
+            {
+                byte[] inflated = new byte[bodySize];
+                using ZLibStream zlib = new(new MemoryStream(raw, (int)headerSize, (int)storedSize), CompressionMode.Decompress);
+                zlib.ReadExactly(inflated);
+                body = inflated;
+            }
+            else
+            {
+                body = new ArraySegment<byte>(raw, (int)headerSize, (int)bodySize);
+            }
+            if (!SHA1.HashData(body).AsSpan().SequenceEqual(bodyHash))
+                throw Bad("body hash");
+            return body;
+        }
+
+        private static (int Feature, string Exe, string Command) ReadMetadata(BinaryReader reader)
+        {
             long start = reader.BaseStream.Position;
             uint metaSize = reader.ReadUInt32();
             reader.ReadByte();
@@ -95,40 +119,20 @@ namespace Brovan.Stores
             string launchCommand = ReadString(reader);
             Skip(reader, start, metaSize);
 
-            start = reader.BaseStream.Position;
-            uint chunkListSize = reader.ReadUInt32();
-            long chunkListEnd = SectionEnd(reader, start, chunkListSize);
+            return (featureLevel, launchExe, launchCommand);
+        }
+
+        private static int ReadChunkCount(BinaryReader reader, out long end)
+        {
+            long start = reader.BaseStream.Position;
+            end = SectionEnd(reader, start, reader.ReadUInt32());
             reader.ReadByte();
-            int chunkCount = ReadCount(reader, InstallPlan.MaxChunks, 16 + 8 + 20 + 1 + 4 + 8, chunkListEnd);
-            string[] guids = new string[chunkCount];
-            for (int i = 0; i < chunkCount; i++)
-                guids[i] = GuidText(reader.ReadBytes(16));
-            ulong[] rolling = new ulong[chunkCount];
-            for (int i = 0; i < chunkCount; i++)
-                rolling[i] = reader.ReadUInt64();
-            byte[][] shas = new byte[chunkCount][];
-            for (int i = 0; i < chunkCount; i++)
-                shas[i] = ReadExact(reader, 20);
-            byte[] groups = ReadExact(reader, chunkCount);
-            uint[] windows = new uint[chunkCount];
-            for (int i = 0; i < chunkCount; i++)
-                windows[i] = reader.ReadUInt32();
-            long[] stored = new long[chunkCount];
-            for (int i = 0; i < chunkCount; i++)
-                stored[i] = reader.ReadInt64();
-            Skip(reader, start, chunkListSize);
+            return ReadCount(reader, InstallPlan.MaxChunks, 16 + 8 + 20 + 1 + 4 + 8, end);
+        }
 
-            List<PlannedChunk> chunks = new(chunkCount);
-            Dictionary<string, int> index = new(chunkCount, StringComparer.Ordinal);
-            for (int i = 0; i < chunkCount; i++)
-            {
-                if (windows[i] == 0 || windows[i] > InstallPlan.MaxChunkSize || !index.TryAdd(guids[i], i))
-                    throw Bad("chunk list");
-                chunks.Add(new PlannedChunk(guids[i], shas[i], (int)windows[i], Location(featureLevel, groups[i], rolling[i], guids[i]),
-                    StoredSize(stored[i])));
-            }
-
-            start = reader.BaseStream.Position;
+        private static (string[] Names, byte[][] Hashes, long End) ReadFileHeaders(BinaryReader reader)
+        {
+            long start = reader.BaseStream.Position;
             long fileListEnd = SectionEnd(reader, start, reader.ReadUInt32());
             reader.ReadByte();
             int fileCount = ReadCount(reader, InstallPlan.MaxFiles, 4 + 4 + 20 + 1 + 4 + 4, fileListEnd);
@@ -151,21 +155,98 @@ namespace Brovan.Stores
                     ReadString(reader);
             }
 
+            return (names, fileShas, fileListEnd);
+        }
+
+        private static int ReadPartCount(BinaryReader reader, long fileListEnd, ref long totalParts)
+        {
+            int count = ReadCount(reader, InstallPlan.MaxChunks, 28, fileListEnd);
+            totalParts += count;
+            if (totalParts > InstallPlan.MaxParts)
+                throw Bad("too many parts");
+            return count;
+        }
+
+        private static PlanInventory ReadBinaryInventory(ArraySegment<byte> body)
+        {
+            using BinaryReader reader = new(new MemoryStream(body.Array, body.Offset, body.Count, false));
+
+            (_, string launchExe, string launchCommand) = ReadMetadata(reader);
+            int chunkCount = ReadChunkCount(reader, out long end);
+            reader.BaseStream.Position = end;
+            (string[] names, byte[][] fileShas, long fileListEnd) = ReadFileHeaders(reader);
+            int fileCount = names.Length;
+            List<InventoryFile> files = new(fileCount);
+            HashSet<string> seen = new(fileCount, StringComparer.OrdinalIgnoreCase);
+            long totalParts = 0;
+            for (int i = 0; i < fileCount; i++)
+            {
+                int partCount = ReadPartCount(reader, fileListEnd, ref totalParts);
+                long size = 0;
+                for (int p = 0; p < partCount; p++)
+                {
+                    long partStart = reader.BaseStream.Position;
+                    uint partSize = reader.ReadUInt32();
+                    reader.BaseStream.Position += 16 + 4;
+                    size += reader.ReadUInt32();
+                    Skip(reader, partStart, partSize);
+                }
+                string path = InstallPlan.NormalizePath(names[i]);
+                if (!InstallPlan.IsSafeRelativePath(path) || !seen.Add(path))
+                    throw new StoreException(StoreFailure.Failed, $"The game's file list has an unsafe path: {path}");
+                files.Add(new InventoryFile(path, size, fileShas[i]));
+            }
+            return new PlanInventory(files, chunkCount, totalParts, InstallPlan.NormalizePath(launchExe), launchCommand);
+        }
+
+        private static InstallPlan ParseBinaryBody(ArraySegment<byte> body, string build)
+        {
+            using BinaryReader reader = new(new MemoryStream(body.Array, body.Offset, body.Count, false));
+
+            (int featureLevel, string launchExe, string launchCommand) = ReadMetadata(reader);
+            int chunkCount = ReadChunkCount(reader, out long end);
+            string[] guids = new string[chunkCount];
+            for (int i = 0; i < chunkCount; i++)
+                guids[i] = GuidText(ReadExact(reader, 16));
+            ulong[] rolling = new ulong[chunkCount];
+            for (int i = 0; i < chunkCount; i++)
+                rolling[i] = reader.ReadUInt64();
+            byte[][] shas = new byte[chunkCount][];
+            for (int i = 0; i < chunkCount; i++)
+                shas[i] = ReadExact(reader, 20);
+            byte[] groups = ReadExact(reader, chunkCount);
+            uint[] windows = new uint[chunkCount];
+            for (int i = 0; i < chunkCount; i++)
+                windows[i] = reader.ReadUInt32();
+            long[] stored = new long[chunkCount];
+            for (int i = 0; i < chunkCount; i++)
+                stored[i] = reader.ReadInt64();
+            reader.BaseStream.Position = end;
+
+            List<PlannedChunk> chunks = new(chunkCount);
+            Dictionary<string, int> index = new(chunkCount, StringComparer.Ordinal);
+            for (int i = 0; i < chunkCount; i++)
+            {
+                if (windows[i] == 0 || windows[i] > InstallPlan.MaxChunkSize || !index.TryAdd(guids[i], i))
+                    throw Bad("chunk list");
+                chunks.Add(new PlannedChunk(guids[i], shas[i], (int)windows[i], Location(featureLevel, groups[i], rolling[i], guids[i]),
+                    StoredSize(stored[i])));
+            }
+
+            (string[] names, byte[][] fileShas, long fileListEnd) = ReadFileHeaders(reader);
+            int fileCount = names.Length;
             List<PlannedFile> files = new(fileCount);
             long totalParts = 0;
             for (int i = 0; i < fileCount; i++)
             {
-                int partCount = ReadCount(reader, InstallPlan.MaxChunks, 28, fileListEnd);
-                totalParts += partCount;
-                if (totalParts > InstallPlan.MaxParts)
-                    throw Bad("too many parts");
+                int partCount = ReadPartCount(reader, fileListEnd, ref totalParts);
                 PlannedPart[] parts = new PlannedPart[partCount];
                 long offset = 0;
                 for (int p = 0; p < partCount; p++)
                 {
                     long partStart = reader.BaseStream.Position;
                     uint partSize = reader.ReadUInt32();
-                    string guid = GuidText(reader.ReadBytes(16));
+                    string guid = GuidText(ReadExact(reader, 16));
                     uint chunkOffset = reader.ReadUInt32();
                     uint size = reader.ReadUInt32();
                     Skip(reader, partStart, partSize);
@@ -255,7 +336,7 @@ namespace Brovan.Stores
 
         public static int DecodeChunk(ReadOnlySpan<byte> file, PlannedChunk expected, Span<byte> destination)
         {
-            if (file.Length < 41 || BinaryPrimitives.ReadUInt32LittleEndian(file) != ChunkMagic)
+            if (file.Length < MinChunkHeaderSize || BinaryPrimitives.ReadUInt32LittleEndian(file) != ChunkMagic)
                 throw Bad("piece header");
             uint version = BinaryPrimitives.ReadUInt32LittleEndian(file[4..]);
             uint headerSize = BinaryPrimitives.ReadUInt32LittleEndian(file[8..]);
@@ -264,11 +345,11 @@ namespace Brovan.Stores
             int size = expected.Size;
             if (version >= 3)
             {
-                if (file.Length < 66)
+                if (file.Length < ChunkV3HeaderSize)
                     throw Bad("piece header");
                 size = (int)Math.Min(BinaryPrimitives.ReadUInt32LittleEndian(file[62..]), int.MaxValue);
             }
-            if (headerSize < 41 || headerSize > file.Length || storedSize > file.Length - headerSize || (storedAs & 2) != 0
+            if (headerSize < MinChunkHeaderSize || headerSize > file.Length || storedSize > file.Length - headerSize || (storedAs & 2) != 0
                 || size <= 0 || size > destination.Length || size != expected.Size
                 || !GuidText(file.Slice(16, 16)).Equals(expected.Key, StringComparison.Ordinal))
             {
@@ -379,7 +460,6 @@ namespace Brovan.Stores
             return data;
         }
 
-        // A stored size only estimates the download; one out of range counts as unknown.
         private static long StoredSize(long size) => size is > 0 and <= InstallPlan.MaxChunkSize + 4096L ? size : 0;
 
         private static int ReadCount(BinaryReader reader, int limit, int minimumElementBytes, long sectionEnd)
@@ -400,8 +480,8 @@ namespace Brovan.Stores
 
         private static void Skip(BinaryReader reader, long start, uint size)
         {
-            long end = start + size;
-            if (size < 4 || end > reader.BaseStream.Length || end < reader.BaseStream.Position)
+            long end = SectionEnd(reader, start, size);
+            if (end < reader.BaseStream.Position)
                 throw Bad("section size");
             reader.BaseStream.Position = end;
         }

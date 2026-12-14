@@ -131,8 +131,17 @@ final class StoreGameAdapter extends RecyclerView.Adapter<StoreGameAdapter.Holde
         apply();
     }
 
-    /** Download states by app name, and the app names that are in the library. Rebinds only the cards that changed. */
-    void states(Map<String, StoreDownloads.Entry> downloads, Set<String> installed) {
+    void downloads(Map<String, StoreDownloads.Entry> downloads) {
+        states(downloads, installed);
+    }
+
+    void installed(Set<String> installed) {
+        if (!this.installed.equals(installed)) {
+            states(downloads, installed);
+        }
+    }
+
+    private void states(Map<String, StoreDownloads.Entry> downloads, Set<String> installed) {
         Map<String, StoreDownloads.Entry> before = this.downloads;
         Set<String> wasInstalled = this.installed;
         this.downloads = downloads;

@@ -86,6 +86,7 @@ public final class DownloadsActivity extends AppCompatActivity {
         super.onResume();
         StoreDownloads.addListener(changed);
         StoreDownloads.resumePending(this);
+        StoreUpdates.wake(this);
         refresh();
     }
 
@@ -167,6 +168,9 @@ public final class DownloadsActivity extends AppCompatActivity {
                 double[] speed = speeds.get(entry.id);
                 long rate = speed == null ? 0 : (long) speed[2];
                 row.detail.setText(entry.total <= 0 ? getString(R.string.download_starting)
+                        : StoreDownloads.KIND_REPAIR.equals(entry.kind)
+                        ? getString(R.string.repair_progress, Formatter.formatShortFileSize(this, entry.applied),
+                        Formatter.formatShortFileSize(this, entry.total))
                         : getString(R.string.downloads_running, Formatter.formatShortFileSize(this, entry.applied),
                         Formatter.formatShortFileSize(this, entry.total), Formatter.formatShortFileSize(this, rate)));
                 row.progress.setVisibility(View.VISIBLE);
@@ -195,7 +199,17 @@ public final class DownloadsActivity extends AppCompatActivity {
                 row.toggle.setVisibility(View.GONE);
                 row.cancel.setVisibility(View.GONE);
                 row.play.setVisibility(View.VISIBLE);
+                row.play.setText(R.string.downloads_play);
                 row.play.setOnClickListener(button -> play(entry));
+                break;
+            case StoreDownloads.STAGED:
+                row.detail.setText(entry.message.isEmpty()
+                        ? getString(R.string.update_ready) + "\n" + getString(R.string.update_ready_body) : entry.message);
+                row.detail.setTextColor(palette.get(Palette.Role.ACCENT));
+                row.toggle.setVisibility(View.GONE);
+                row.play.setVisibility(View.VISIBLE);
+                row.play.setText(R.string.update_finish_now);
+                row.play.setOnClickListener(button -> StoreUpdates.wake(this));
                 break;
             default:
                 row.detail.setText(!entry.message.isEmpty() ? entry.message
