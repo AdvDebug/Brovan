@@ -1,7 +1,9 @@
 using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.Runtime.Intrinsics;
+using System.Text;
 using Brovan.Core.Emulation.OS.SharedHelpers;
+using Brovan.Core.Helpers;
 using Brovan.Core.Settings;
 
 namespace Brovan.Core.Emulation.OS.Windows.Win32k
@@ -164,7 +166,13 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         internal DxgkFence FlipExFence;
 
         internal bool Ended;
+        private bool Finished;
+        private int DroppedReleases;
         private ulong ShownFenceValue;
+
+        private DxgkPresentPacket DeferredSkipAfter;
+        private ulong DeferredSkipFence;
+        private int DeferredSkipReleases;
         internal readonly Queue<DxgkPresentPacket> Pending = new();
 
         internal readonly byte[] Statistics = new byte[DxgkCompositionSurface.StatisticsSize];
@@ -175,17 +183,28 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         // Only the newest consumed present was drawn, because each frame replaces the undrawn one in its slot.
         public void RetireConsumed(BinaryEmulator Instance)
         {
+            if (Ended)
+            {
+                RetireEnding(Instance);
+                return;
+            }
+
             DxgkPresentPacket Newest = null;
             int Released = 0;
-            while (Pending.TryPeek(out DxgkPresentPacket Present) && Present.Slot != null && Present.Slot.HasConsumed(Present.Serial))
+            bool SkipDue = false;
+            while (Pending.TryPeek(out DxgkPresentPacket Present) && Present.Slot != null && Present.Slot.HasConsumed(Present.Serial) && Present.BorrowDrawn)
             {
                 Pending.Dequeue();
+                Present.ReleaseBorrow(Instance);
                 Released += Present.PresentLimitReleases;
                 Newest = Present;
+                SkipDue |= Present == DeferredSkipAfter;
             }
 
             if (Newest != null)
                 Show(Instance, Newest, Released);
+            if (SkipDue)
+                ApplyDeferredSkip(Instance);
         }
 
         internal void Show(BinaryEmulator Instance, DxgkPresentPacket Present, int PresentLimitReleases)
@@ -207,23 +226,90 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             ReleasePresentLimit(PresentLimitReleases);
         }
 
+        // A pending frame that names a buffer's rows keeps that buffer, so a skip behind it waits. Only a gone window skips,
+        // and nothing borrows after that, so later skips merge into the first.
         internal void Skip(BinaryEmulator Instance, ulong FenceValue, int PresentLimitReleases)
         {
-            ReleaseOlderBuffers(Instance, FenceValue);
-            ReleasePresentLimit(PresentLimitReleases);
+            if (!HoldsBorrow())
+            {
+                ReleaseOlderBuffers(Instance, FenceValue);
+                ReleasePresentLimit(PresentLimitReleases);
+                return;
+            }
+
+            DeferredSkipAfter ??= NewestPresent;
+            DeferredSkipFence = Math.Max(DeferredSkipFence, FenceValue);
+            DeferredSkipReleases += PresentLimitReleases;
+            FrameRows.Count(FrameRows.Event.DeferredSkip);
+        }
+
+        private bool HoldsBorrow()
+        {
+            foreach (DxgkPresentPacket Present in Pending)
+            {
+                if (Present.Borrowed != null)
+                    return true;
+            }
+
+            return false;
+        }
+
+        private void ApplyDeferredSkip(BinaryEmulator Instance)
+        {
+            ReleaseOlderBuffers(Instance, DeferredSkipFence);
+            ReleasePresentLimit(DeferredSkipReleases);
+            DeferredSkipAfter = null;
+            DeferredSkipFence = 0;
+            DeferredSkipReleases = 0;
         }
 
         internal void ReleasePresentLimit(int Count) => PresentLimit?.ReleaseUpToMaximum(Count);
 
         internal void Release(BinaryEmulator Instance, DxgkProcess Process)
         {
-            Ended = true;
-            int Dropped = 0;
-            while (Pending.TryDequeue(out DxgkPresentPacket Present))
-                Dropped += Present.PresentLimitReleases;
+            if (Ended)
+            {
+                RetireEnding(Instance);
+                return;
+            }
 
+            Ended = true;
+            GuiThreadManager Gui = Instance.WinHelper.GuiManager;
+            foreach (DxgkPresentPacket Present in Pending)
+            {
+                if (Present.Borrowed != null)
+                    Gui?.Withdraw(Present.BorrowSlot, Present.BorrowSerial);
+            }
+
+            RetireEnding(Instance);
+        }
+
+        // An ended buffer keeps its storages while a frame still reads them, and gives everything back when the last is drawn.
+        private void RetireEnding(BinaryEmulator Instance)
+        {
+            if (Finished)
+                return;
+
+            while (Pending.TryPeek(out DxgkPresentPacket Present))
+            {
+                if (!Present.BorrowDrawn)
+                {
+                    FrameRows.Count(FrameRows.Event.EndingBuffer);
+                    return;
+                }
+
+                Pending.Dequeue();
+                Present.ReleaseBorrow(Instance);
+                DroppedReleases += Present.PresentLimitReleases;
+            }
+
+            Finished = true;
+            if (DeferredSkipAfter != null)
+                ApplyDeferredSkip(Instance);
+
+            DxgkProcess Process = Instance.WinHelper.DxgkProcess;
             FlipExFence?.Signal(Instance, ShownFenceValue);
-            ReleasePresentLimit(Dropped);
+            ReleasePresentLimit(DroppedReleases);
             Process.RemovePendingPresents(this);
             foreach (DxgkStorage[] Realization in Realizations)
                 DxgkStorage.Release(Instance, Process, Realization);
@@ -234,6 +320,53 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         {
             if (FenceValue > 1)
                 FlipExFence?.Signal(Instance, FenceValue - 1);
+        }
+    }
+
+    // Frames that name a swapchain buffer's rows instead of a copy of them.
+    internal static class FrameRows
+    {
+        internal enum Event
+        {
+            Borrowed,
+            CopiedSwitch,
+            CopiedStorage,
+            CopiedBudget,
+            CopiedFit,
+            CopiedNoFence,
+            GuiConversion,
+            DeferredSkip,
+            EndingBuffer,
+            GuestEndWait,
+            GuestEndTimeout,
+        }
+
+        internal static readonly bool Disabled = Environment.GetEnvironmentVariable("BROVAN_NO_FRAME_ROWS") == "1";
+
+        private static readonly PeriodicStats Log = new PeriodicStats("BROVAN_FRAME_ROWS_STATS", "Frame rows:", Describe);
+        private static readonly int Events = Enum.GetValues<Event>().Length;
+        private static readonly StatsSlots Slots = new StatsSlots(Events + 1);
+
+        internal static void Report()
+        {
+            if (Log.Enabled)
+                Log.Report();
+        }
+
+        internal static void Count(Event What)
+        {
+            if (!Log.Enabled)
+                return;
+
+            long[] S = Slots.Current.Values;
+            S[(int)What]++;
+            Log.TickSlot(ref S[Events]);
+        }
+
+        private static void Describe(StringBuilder sb)
+        {
+            for (int i = 0; i < Events; i++)
+                sb.Append(' ').Append((Event)i).Append('=').Append(Slots.Sum(i));
         }
     }
 
@@ -270,8 +403,8 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
             // A present that is not drawn shows after the presents before it, which keeps the statistics in order.
             bool Undrawn = !Instance.WinHelper.Composition.Compositor.TryTakeBase(Instance, Present) &&
-                           !TryHandToWindow(Instance, Buffer.Window, Buffer.Realizations[Present.Index], Buffer.Scaling, 0, 0, out Present.Slot,
-                               out Present.Serial);
+                           !TryHandToWindow(Instance, Buffer.Window, Buffer.Realizations[Present.Index], Buffer.Scaling, 0, 0, BorrowerOf(Present),
+                               out Present.Slot, out Present.Serial);
 
             Buffer.Pending.Enqueue(Present);
             Buffer.NewestPresent = Present;
@@ -282,11 +415,21 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             return true;
         }
 
+        // Without a FlipEx fence the guest learns of no buffer release, so it may write a buffer whose frame is still drawn.
+        private static DxgkPresentPacket BorrowerOf(DxgkPresentPacket Present)
+        {
+            if (Present.Buffer.FlipExFence != null)
+                return Present;
+
+            FrameRows.Count(FrameRows.Event.CopiedNoFence);
+            return null;
+        }
+
         internal static void HandBack(BinaryEmulator Instance, DxgkPresentPacket Present)
         {
             DxgkCompositionBuffer Buffer = Present.Buffer;
-            if (Buffer.Ended || !TryHandToWindow(Instance, Buffer.Window, Buffer.Realizations[Present.Index], Buffer.Scaling, 0, 0, out Present.Slot,
-                    out Present.Serial))
+            if (Buffer.Ended || !TryHandToWindow(Instance, Buffer.Window, Buffer.Realizations[Present.Index], Buffer.Scaling, 0, 0, BorrowFor: null,
+                    out Present.Slot, out Present.Serial))
                 MarkUndrawn(Present);
         }
 
@@ -300,13 +443,40 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         private static readonly GuiThreadManager.FrameSlot UndrawnSlot = new();
 
         // The source origin is the client's origin in the storage. A frame not handed over gets a slot that counts as drawn.
+        // Only a caller that enqueues BorrowFor in its buffer's Pending under the same lock passes it, so that queue releases
+        // the borrow once the frame is consumed.
         internal static bool TryHandToWindow(BinaryEmulator Instance, ulong Window, DxgkStorage[] Realization, uint Scaling, int SourceLeft, int SourceTop,
-            out GuiThreadManager.FrameSlot Slot, out long Serial)
+            DxgkPresentPacket BorrowFor, out GuiThreadManager.FrameSlot Slot, out long Serial)
         {
             if (Realization.Length == 1 && Instance.WinHelper.GuiManager is GuiThreadManager Gui
-                && TryCreateFrame(Instance, Window, Realization[0], Scaling, SourceLeft, SourceTop, out GdiPrimitive Frame)
-                && Gui.TrySubmitFrame(Window, Frame, out Slot, out Serial))
-                return true;
+                && TryCreateFrame(Instance, Window, Realization[0], Scaling, SourceLeft, SourceTop, BorrowFor != null, out GdiPrimitive Frame))
+            {
+                DxgkProcess Process = Instance.WinHelper.DxgkProcess;
+                bool Borrows = Frame.Rows != IntPtr.Zero;
+                if (Borrows)
+                {
+                    Realization[0].AddReference();
+                    Process.BorrowedPresents++;
+                }
+
+                if (Gui.TrySubmitFrame(Window, Frame, out Slot, out Serial))
+                {
+                    if (Borrows)
+                    {
+                        BorrowFor.Borrowed = Realization[0];
+                        BorrowFor.BorrowSlot = Slot;
+                        BorrowFor.BorrowSerial = Serial;
+                    }
+
+                    return true;
+                }
+
+                if (Borrows)
+                {
+                    Realization[0].Release(Instance, Process);
+                    Process.BorrowedPresents--;
+                }
+            }
 
             Slot = UndrawnSlot;
             Serial = 0;
@@ -344,7 +514,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 ReadOnlySpan<uint> Line = new(Source + (long)(Row + SourceTop) * Block.Pitch + (Rect.Left + SourceLeft) * 4L, Columns);
                 Span<uint> Into = Target.AsSpan(Row * TargetWidth + Rect.Left, Columns);
                 if (SwapRedBlue)
-                    CopySwappingRedBlue(Line, Into);
+                    BlitRows.CopySwappingRedBlue(Line, Into);
                 else if (Opaque)
                     BlitRows.CopyAsOpaque(Line, Into);
                 else
@@ -369,7 +539,56 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 Pixels[Index] |= 0xFF000000u;
         }
 
-        private static bool TryCreateFrame(BinaryEmulator Instance, ulong Hwnd, DxgkStorage Block, uint Scaling, int SourceLeft, int SourceTop, out GdiPrimitive Frame)
+        // The part of a block a frame can name where it is, the part TryCreateFrame would copy. A host may read every named row
+        // for the whole pitch.
+        internal static bool TryPlaceRows(uint Scaling, int Width, int Height, uint Pitch, ulong Size, int SourceLeft, int SourceTop, int ClientWidth,
+            int ClientHeight, out int Columns, out int Rows)
+        {
+            Columns = Width;
+            Rows = Height;
+            if (Scaling == ScalingNone && Win32kHelper.IsBlitExtentValid(ClientWidth, ClientHeight))
+            {
+                if (SourceLeft != 0 || SourceTop != 0 || ClientWidth > Width || ClientHeight > Height)
+                    return false;
+
+                Columns = ClientWidth;
+                Rows = ClientHeight;
+            }
+
+            return Pitch <= int.MaxValue && (ulong)Pitch * (ulong)Rows <= Size;
+        }
+
+        private static bool TryBorrowRows(BinaryEmulator Instance, ulong Hwnd, DxgkStorage Block, uint Scaling, int SourceLeft, int SourceTop, int ClientWidth,
+            int ClientHeight, out GdiPrimitive Frame)
+        {
+            Frame = default;
+            FrameRows.Event Copy;
+            if (FrameRows.Disabled)
+                Copy = FrameRows.Event.CopiedSwitch;
+            else if (!Block.HasHostMemory)
+                Copy = FrameRows.Event.CopiedStorage;
+            else if (Instance.WinHelper.DxgkProcess.BorrowedPresents >= MemoryBudget.DxgkBorrowedPresents)
+                Copy = FrameRows.Event.CopiedBudget;
+            else if (!TryPlaceRows(Scaling, (int)Block.Width, (int)Block.Height, Block.Pitch, Block.Size, SourceLeft, SourceTop, ClientWidth, ClientHeight,
+                    out int Columns, out int Rows))
+                Copy = FrameRows.Event.CopiedFit;
+            else
+            {
+                Frame = Instance.WinHelper.CreateGdiBlit(Hwnd, Hdc: 0, Left: 0, Top: 0, ClientWidth, ClientHeight, Pixels: null, Pooled: false, Columns, Rows,
+                    Win32kHelper.SrcCopyRop);
+                Frame.Rows = Block.Memory;
+                Frame.RowPitch = (int)Block.Pitch;
+                Frame.RowsRedFirst = Block.Format is FormatR8G8B8A8 or FormatR8G8B8A8Srgb;
+                FrameRows.Count(FrameRows.Event.Borrowed);
+                return true;
+            }
+
+            FrameRows.Count(Copy);
+            return false;
+        }
+
+        private static bool TryCreateFrame(BinaryEmulator Instance, ulong Hwnd, DxgkStorage Block, uint Scaling, int SourceLeft, int SourceTop, bool Borrow,
+            out GdiPrimitive Frame)
         {
             Frame = default;
             WinWindow Window = Instance.WinHelper.GetWindow(Hwnd);
@@ -379,6 +598,9 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 return false;
 
             Win32kHelper.GetClientSize(Instance, Window, out int ClientWidth, out int ClientHeight);
+            if (Borrow && TryBorrowRows(Instance, Hwnd, Block, Scaling, SourceLeft, SourceTop, ClientWidth, ClientHeight, out Frame))
+                return true;
+
             if (Scaling == ScalingNone && Win32kHelper.IsBlitExtentValid(ClientWidth, ClientHeight))
             {
                 uint[] Client = Win32kHelper.RentGuiPixels(ClientWidth * ClientHeight, out bool ClientPooled);
@@ -404,42 +626,6 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             Frame = Instance.WinHelper.CreateGdiBlit(Hwnd, Hdc: 0, Left: 0, Top: 0, ClientWidth, ClientHeight, Pixels, Pooled, Width, Height,
                 Win32kHelper.SrcCopyRop);
             return true;
-        }
-
-        internal static void CopySwappingRedBlue(ReadOnlySpan<uint> Source, Span<uint> Target)
-        {
-            int Index = 0;
-            if (Vector256.IsHardwareAccelerated)
-            {
-                Vector256<uint> GreenAlpha = Vector256.Create(0xFF00FF00u);
-                Vector256<uint> LowByte = Vector256.Create(0xFFu);
-                for (; Index <= Source.Length - Vector256<uint>.Count; Index += Vector256<uint>.Count)
-                {
-                    Vector256<uint> Pixel = Vector256.Create(Source.Slice(Index));
-                    Vector256<uint> Swapped = (Pixel & GreenAlpha) | Vector256.ShiftLeft(Pixel & LowByte, 16)
-                        | (Vector256.ShiftRightLogical(Pixel, 16) & LowByte);
-                    Swapped.CopyTo(Target.Slice(Index));
-                }
-            }
-
-            if (Vector128.IsHardwareAccelerated)
-            {
-                Vector128<uint> GreenAlpha = Vector128.Create(0xFF00FF00u);
-                Vector128<uint> LowByte = Vector128.Create(0xFFu);
-                for (; Index <= Source.Length - Vector128<uint>.Count; Index += Vector128<uint>.Count)
-                {
-                    Vector128<uint> Pixel = Vector128.Create(Source.Slice(Index));
-                    Vector128<uint> Swapped = (Pixel & GreenAlpha) | Vector128.ShiftLeft(Pixel & LowByte, 16)
-                        | (Vector128.ShiftRightLogical(Pixel, 16) & LowByte);
-                    Swapped.CopyTo(Target.Slice(Index));
-                }
-            }
-
-            for (; Index < Source.Length; Index++)
-            {
-                uint Pixel = Source[Index];
-                Target[Index] = (Pixel & 0xFF00FF00) | ((Pixel & 0xFF) << 16) | ((Pixel >> 16) & 0xFF);
-            }
         }
     }
 }

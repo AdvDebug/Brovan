@@ -136,7 +136,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
             DxgkBltPresent Entry = new() { Window = Present.Window, Event = Present.Event };
             bool Drawn = DxgkComposition.TryHandToWindow(Instance, Present.Window, Resource.Storage, DxgkComposition.ScalingNone, Present.ClientLeft,
-                Present.ClientTop, out Entry.Slot, out Entry.Serial);
+                Present.ClientTop, BorrowFor: null, out Entry.Slot, out Entry.Serial);
 
             if (Pending.Count == 0)
             {

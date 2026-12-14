@@ -5078,6 +5078,33 @@ namespace Brovan.Core.Emulation
             }
         }
 
+        // Set by the guest at shutdown when a host thread may still read backend memory.
+        internal Task HostReadersDone;
+
+        private static readonly List<IEmulationBackend> KeptBackends = new();
+
+        // The list roots the backend, so neither dispose nor its finalizer frees memory the readers may still use.
+        internal static void KeepBackendUntil(IEmulationBackend Backend, Task Done)
+        {
+            lock (KeptBackends)
+                KeptBackends.Add(Backend);
+
+            Done.ContinueWith(_ =>
+            {
+                lock (KeptBackends)
+                    KeptBackends.Remove(Backend);
+
+                try
+                {
+                    Backend.Dispose();
+                }
+                catch (Exception Error)
+                {
+                    Utils.LogError($"[-] A backend kept for a host reader failed to dispose: {Error.Message}");
+                }
+            }, TaskScheduler.Default);
+        }
+
         public void Dispose()
         {
             if (!Disposed)
@@ -5102,7 +5129,10 @@ namespace Brovan.Core.Emulation
                     {
                         Guest?.Shutdown(this);
                         _emulator.PersistCodeCache();
-                        _emulator.Dispose();
+                        if (HostReadersDone == null || HostReadersDone.IsCompleted)
+                            _emulator.Dispose();
+                        else
+                            KeepBackendUntil(_emulator, HostReadersDone);
                     }
                     else
                         Utils.LogError("[Scheduler] The workers did not stop before dispose, so the backend is kept.");

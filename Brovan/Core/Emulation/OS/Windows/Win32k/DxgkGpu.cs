@@ -87,6 +87,25 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         internal GuiThreadManager.FrameSlot Slot;
         internal long Serial;
 
+        // The storage a frame names the rows of, held until that frame is consumed. HandBack can replace Slot and Serial, so
+        // the borrow keeps its own.
+        internal DxgkStorage Borrowed;
+        internal GuiThreadManager.FrameSlot BorrowSlot;
+        internal long BorrowSerial;
+
+        internal bool BorrowDrawn => Borrowed == null || BorrowSlot.HasConsumed(BorrowSerial);
+
+        internal void ReleaseBorrow(BinaryEmulator Instance)
+        {
+            if (Borrowed == null)
+                return;
+
+            DxgkProcess Process = Instance.WinHelper.DxgkProcess;
+            Borrowed.Release(Instance, Process);
+            Borrowed = null;
+            Process.BorrowedPresents--;
+        }
+
         internal override bool TryRun(BinaryEmulator Instance) => DxgkComposition.TryPresent(Instance, this);
 
         internal override void Retire(BinaryEmulator Instance) => Drop();

@@ -881,13 +881,23 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
             }
         }
 
+        // StretchDIBits reads rows a whole number of pixels apart.
+        public bool DrawsRows(in GdiPrimitive primitive)
+            => !primitive.RowsRedFirst && !primitive.Blend && primitive.RowPitch % sizeof(uint) == 0;
+
         private static unsafe void DrawBlit(IntPtr hdc, in GdiPrimitive primitive)
         {
-            uint[] pixels = primitive.Pixels;
-            if (pixels == null || primitive.SourceWidth <= 0 || primitive.SourceHeight <= 0)
+            if (primitive.SourceWidth <= 0 || primitive.SourceHeight <= 0)
                 return;
 
-            if (pixels.Length < primitive.SourceWidth * primitive.SourceHeight)
+            if (primitive.Rows != IntPtr.Zero)
+            {
+                StretchRows(hdc, primitive, (uint*)primitive.Rows, primitive.RowPitch / sizeof(uint));
+                return;
+            }
+
+            uint[] pixels = primitive.Pixels;
+            if (pixels == null || pixels.Length < primitive.SourceWidth * primitive.SourceHeight)
                 return;
 
             if (primitive.Blend)
@@ -896,10 +906,16 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                 return;
             }
 
+            fixed (uint* bits = pixels)
+                StretchRows(hdc, primitive, bits, primitive.SourceWidth);
+        }
+
+        private static unsafe void StretchRows(IntPtr hdc, in GdiPrimitive primitive, uint* bits, int rowPixels)
+        {
             BITMAPINFOHEADER header = new BITMAPINFOHEADER
             {
                 biSize = (uint)sizeof(BITMAPINFOHEADER),
-                biWidth = primitive.SourceWidth,
+                biWidth = rowPixels,
                 // A negative height makes the rows read top-down.
                 biHeight = -primitive.SourceHeight,
                 biPlanes = 1,
@@ -907,11 +923,8 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                 biCompression = 0,
             };
 
-            fixed (uint* bits = pixels)
-            {
-                StretchDIBits(hdc, primitive.X1, primitive.Y1, primitive.X2 - primitive.X1, primitive.Y2 - primitive.Y1,
-                    0, 0, primitive.SourceWidth, primitive.SourceHeight, bits, ref header, 0, primitive.Rop);
-            }
+            StretchDIBits(hdc, primitive.X1, primitive.Y1, primitive.X2 - primitive.X1, primitive.Y2 - primitive.Y1,
+                0, 0, primitive.SourceWidth, primitive.SourceHeight, bits, ref header, 0, primitive.Rop);
         }
 
         // GUI thread only.

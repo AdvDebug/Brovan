@@ -870,6 +870,12 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
         public int SourceWidth;
         public int SourceHeight;
 
+        // Blit only, in place of Pixels. Top-down 32 bit rows RowPitch bytes apart, each readable for RowPitch bytes
+        // until the frame is consumed. Red is the low byte of a pixel when RowsRedFirst is set, blue otherwise.
+        public IntPtr Rows;
+        public int RowPitch;
+        public bool RowsRedFirst;
+
         // Blit only. Composites the pixels onto the window with this BLENDFUNCTION instead of copying them.
         public bool Blend;
         public uint BlendFunction;
@@ -885,6 +891,9 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
     public interface IGdiRenderSupport
     {
         void ExecuteGdiPrimitive(IntPtr windowHandle, GdiPrimitive primitive);
+
+        // False gives the blit's Rows to ExecuteGdiPrimitive as Pixels the GUI thread copied.
+        bool DrawsRows(in GdiPrimitive primitive) => false;
     }
 
     public interface IKeyboardTranslateSupport

@@ -261,9 +261,13 @@ namespace Brovan.Android
         private static void DrawBlit(WindowBuffer target, in GdiPrimitive primitive)
         {
             uint[] pixels = primitive.Pixels;
+            bool rows = primitive.Rows != IntPtr.Zero;
             int sourceWidth = primitive.SourceWidth;
             int sourceHeight = primitive.SourceHeight;
-            if (pixels == null || sourceWidth <= 0 || sourceHeight <= 0 || pixels.Length < sourceWidth * sourceHeight)
+            if (sourceWidth <= 0 || sourceHeight <= 0)
+                return;
+
+            if (!rows && (pixels == null || pixels.Length < sourceWidth * sourceHeight))
                 return;
 
             int left = primitive.X1;
@@ -302,7 +306,7 @@ namespace Brovan.Android
                 for (int y = clippedTop; y < clippedBottom; y++)
                 {
                     int sourceRow = (int)((long)(y - top) * sourceHeight / height);
-                    ReadOnlySpan<uint> sourceLine = pixels.AsSpan(sourceRow * sourceWidth, sourceWidth);
+                    ReadOnlySpan<uint> sourceLine = rows ? BlitRows.RowAt(primitive, sourceRow) : pixels.AsSpan(sourceRow * sourceWidth, sourceWidth);
                     ReadOnlySpan<uint> line;
                     if (unscaled)
                     {
@@ -317,7 +321,11 @@ namespace Brovan.Android
                     Span<int> targetLine = target.Pixels.AsSpan(y * target.Width + clippedLeft, span);
                     if (!blend)
                     {
-                        BlitRows.CopyAsOpaqueAbgr(line, targetLine);
+                        // The Android surface stores red first.
+                        if (primitive.RowsRedFirst)
+                            BlitRows.CopyAsOpaque(line, MemoryMarshal.Cast<int, uint>(targetLine));
+                        else
+                            BlitRows.CopyAsOpaqueAbgr(line, targetLine);
                         continue;
                     }
 

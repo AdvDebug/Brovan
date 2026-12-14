@@ -144,6 +144,9 @@ namespace Brovan.Core.Settings
         // Presents of one swapchain that the GUI thread has not drawn yet.
         public static int DxgkPendingPresents { get; private set; }
 
+        // Presents of one process whose frames name their buffer's rows. Each holds that buffer until the frame is drawn.
+        public static int DxgkBorrowedPresents { get; private set; }
+
         // Sub-rect bytes that the queued presents of one process hold.
         public static ulong DxgkSubRectBytes { get; private set; }
 
@@ -311,6 +314,7 @@ namespace Brovan.Core.Settings
             UserMenuSpareBlocks = (int)Pick(Off: 64, Minimal: 64, Medium: 32, High: 16, Aggressive: 8);
             DxgkQueuedPackets = (int)Pick(Off: 16384, Minimal: 12288, Medium: 8192, High: 4096, Aggressive: 2048);
             DxgkPendingPresents = (int)Pick(Off: 64, Minimal: 64, Medium: 48, High: 32, Aggressive: 16);
+            DxgkBorrowedPresents = (int)Pick(Off: 64, Minimal: 64, Medium: 48, High: 32, Aggressive: 16);
             DxgkSubRectBytes = Megabytes(Pick(Off: 16, Minimal: 12, Medium: 8, High: 4, Aggressive: 2));
             DxgkFenceReferences = (int)Pick(Off: 8192, Minimal: 6144, Medium: 4096, High: 3072, Aggressive: 2048);
             HostGpuShares = (int)Pick(Off: 4096, Minimal: 3072, Medium: 2048, High: 1024, Aggressive: 512);

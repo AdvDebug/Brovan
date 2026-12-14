@@ -125,6 +125,7 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
         private readonly Thread _guiThread;
         private readonly ConcurrentQueue<GuiCommand> _commands = new();
         private readonly TaskCompletionSource<bool> _initCompletion = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly TaskCompletionSource _borrowedReadsEnded = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private readonly object _presentSync = new();
 
         private IDisplayConnection _display;
@@ -155,6 +156,7 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
             internal long Submitted;
             internal bool Drawing;
             internal bool Released;
+            internal long WithdrawnThrough;
             private long _consumed;
 
             public long Consumed => Volatile.Read(ref _consumed);
@@ -167,6 +169,10 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
         private readonly Dictionary<ulong, FrameSlot> _frameSlots = new();
         private readonly List<FrameSlot> _pendingFrameSlots = new();
         private readonly List<(FrameSlot Slot, GdiPrimitive Frame, long Serial)> _drawingFrames = new();
+
+        // Under _presentSync.
+        private bool _drawingBorrowed;
+        private bool _borrowedEnded;
 
         private readonly Dictionary<ulong, TopLevelEntry> _topLevels = new();
         private List<TopLevelEntry> _dirtyTopLevels = new();
@@ -561,6 +567,9 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
 
             lock (_presentSync)
             {
+                if (_borrowedEnded && frame.Rows != IntPtr.Zero)
+                    return false;
+
                 ref FrameSlot entry = ref CollectionsMarshal.GetValueRefOrAddDefault(_frameSlots, window, out _);
                 slot = entry ??= new FrameSlot();
                 if (slot.HasFrame)
@@ -598,6 +607,84 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
             HostEventQueue.WakeSignal?.Bump();
         }
 
+        /// <summary>
+        /// Takes back a producer's undrawn frame. Only that serial is consumed, so another producer's frame in the slot stays.
+        /// True when the frame was dropped. A frame being drawn is consumed when its draw ends.
+        /// </summary>
+        public bool Withdraw(FrameSlot slot, long serial)
+        {
+            if (slot == null)
+                return false;
+
+            lock (_presentSync)
+            {
+                bool dropped = slot.HasFrame && slot.Submitted == serial;
+                if (dropped)
+                {
+                    ReturnPixels(slot.Frame);
+                    slot.HasFrame = false;
+                    slot.Frame = default;
+                    _pendingFrameSlots.Remove(slot);
+                }
+
+                if (dropped || slot.Drawing)
+                    ConsumeAfterDraw(slot, serial);
+
+                return dropped;
+            }
+        }
+
+        // Under _presentSync. Consumed counts every lower serial as done, so a slot that draws an older frame consumes later.
+        private static void ConsumeAfterDraw(FrameSlot slot, long serial)
+        {
+            if (slot.Drawing)
+                slot.WithdrawnThrough = Math.Max(slot.WithdrawnThrough, serial);
+            else
+                slot.Consume(serial);
+        }
+
+        /// <summary>
+        /// Refuses further frames that name rows, drops the undrawn ones and waits for a draw of one in progress. False when
+        /// that draw did not end in time, or when called on the GUI thread, which leaves its rows in use.
+        /// </summary>
+        public bool EndBorrowedFrames(int timeoutMilliseconds)
+        {
+            if (Thread.CurrentThread == _guiThread)
+                return false;
+
+            lock (_presentSync)
+            {
+                _borrowedEnded = true;
+                for (int i = _pendingFrameSlots.Count - 1; i >= 0; i--)
+                {
+                    FrameSlot slot = _pendingFrameSlots[i];
+                    if (slot.Frame.Rows == IntPtr.Zero)
+                        continue;
+
+                    slot.HasFrame = false;
+                    slot.Frame = default;
+                    _pendingFrameSlots.RemoveAt(i);
+                    ConsumeAfterDraw(slot, slot.Submitted);
+                }
+
+                if (!_drawingBorrowed)
+                    _borrowedReadsEnded.TrySetResult();
+
+                long deadline = Environment.TickCount64 + timeoutMilliseconds;
+                while (_drawingBorrowed)
+                {
+                    long remaining = deadline - Environment.TickCount64;
+                    if (remaining <= 0)
+                        return false;
+
+                    Monitor.Wait(_presentSync, (int)remaining);
+                }
+            }
+
+            HostEventQueue.WakeSignal?.Bump();
+            return true;
+        }
+
         // Under _presentSync. A slot whose frame is being drawn counts as consumed only once that draw ended.
         private static void Release(FrameSlot slot)
         {
@@ -628,13 +715,31 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                 if (window != null && _gdiRender != null)
                 {
                     BackingStore store = EnsureStore(window, primitive.Hwnd);
-                    _gdiRender.ExecuteGdiPrimitive(window.NativeHandle, primitive);
+                    if (primitive.Rows != IntPtr.Zero && !_gdiRender.DrawsRows(primitive))
+                        DrawCopiedRows(window, primitive);
+                    else
+                        _gdiRender.ExecuteGdiPrimitive(window.NativeHandle, primitive);
+
                     store?.Record(primitive);
                 }
             }
             finally
             {
                 ReturnPixels(primitive);
+            }
+        }
+
+        private void DrawCopiedRows(IWindow window, in GdiPrimitive primitive)
+        {
+            FrameRows.Count(FrameRows.Event.GuiConversion);
+            GdiPrimitive copied = BlitRows.WithOwnPixels(primitive);
+            try
+            {
+                _gdiRender.ExecuteGdiPrimitive(window.NativeHandle, copied);
+            }
+            finally
+            {
+                ReturnPixels(copied);
             }
         }
 
@@ -648,6 +753,7 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
             {
                 foreach (FrameSlot slot in _pendingFrameSlots)
                 {
+                    _drawingBorrowed |= slot.Frame.Rows != IntPtr.Zero;
                     _drawingFrames.Add((slot, slot.Frame, slot.Submitted));
                     slot.HasFrame = false;
                     slot.Frame = default;
@@ -673,7 +779,14 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                     foreach (ref readonly (FrameSlot Slot, GdiPrimitive Frame, long Serial) entry in drawing)
                     {
                         entry.Slot.Drawing = false;
-                        entry.Slot.Consume(entry.Slot.Released ? long.MaxValue : entry.Serial);
+                        entry.Slot.Consume(entry.Slot.Released ? long.MaxValue : Math.Max(entry.Serial, entry.Slot.WithdrawnThrough));
+                    }
+
+                    _drawingBorrowed = false;
+                    if (_borrowedEnded)
+                    {
+                        _borrowedReadsEnded.TrySetResult();
+                        Monitor.PulseAll(_presentSync);
                     }
                 }
 
@@ -978,6 +1091,9 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
         {
             return _dirtyTopLevels.Count != 0 || _destroyedTopLevels.Count != 0 || _pendingStacking != null || _pendingActivation.HasValue;
         }
+
+        // Completes once borrowed frames have ended and no draw reads rows.
+        internal Task BorrowedReadsEnded => _borrowedReadsEnded.Task;
 
         private void GuiThreadMain()
         {

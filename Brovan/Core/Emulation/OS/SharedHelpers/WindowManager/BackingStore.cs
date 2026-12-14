@@ -297,7 +297,7 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
 
                 case GdiPrimitiveKind.Blit:
                     bounds = Normalize(primitive.X1, primitive.Y1, primitive.X2, primitive.Y2, 0);
-                    covers = !primitive.Blend && primitive.Pixels != null && !Win32kHelper.RopUsesDestination(primitive.Rop);
+                    covers = !primitive.Blend && (primitive.Pixels != null || primitive.Rows != IntPtr.Zero) && !Win32kHelper.RopUsesDestination(primitive.Rop);
                     break;
 
                 case GdiPrimitiveKind.Copy:

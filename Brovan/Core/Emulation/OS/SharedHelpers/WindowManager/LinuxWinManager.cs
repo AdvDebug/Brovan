@@ -2324,12 +2324,18 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
             }
         }
 
+        public bool DrawsRows(in GdiPrimitive primitive) => !primitive.RowsRedFirst && !primitive.Blend;
+
         private unsafe void DrawBlit(IntPtr windowHandle, IntPtr gc, in GdiPrimitive primitive)
         {
             uint[] pixels = primitive.Pixels;
+            IntPtr rows = primitive.Rows;
             int sourceWidth = primitive.SourceWidth;
             int sourceHeight = primitive.SourceHeight;
-            if (pixels == null || sourceWidth <= 0 || sourceHeight <= 0 || pixels.Length < sourceWidth * sourceHeight)
+            if (sourceWidth <= 0 || sourceHeight <= 0)
+                return;
+
+            if (rows == IntPtr.Zero && (pixels == null || pixels.Length < sourceWidth * sourceHeight))
                 return;
 
             int width = primitive.X2 - primitive.X1;
@@ -2346,7 +2352,8 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
             {
                 fixed (uint* own = pixels)
                 {
-                    IntPtr direct = X11.XCreateImage(_xDisplay, visual, depth, X11.ZPixmap, 0, own, (uint)width, (uint)height, 32, 0);
+                    IntPtr direct = X11.XCreateImage(_xDisplay, visual, depth, X11.ZPixmap, 0, rows != IntPtr.Zero ? (uint*)rows : own,
+                        (uint)width, (uint)height, 32, primitive.RowPitch);
                     if (direct == IntPtr.Zero)
                         return;
 
@@ -2375,7 +2382,9 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                 for (int row = 0; row < height; row++)
                 {
                     int sourceRow = height == sourceHeight ? row : (int)((long)row * sourceHeight / height);
-                    ReadOnlySpan<uint> sourceLine = pixels.AsSpan(sourceRow * sourceWidth, sourceWidth);
+                    ReadOnlySpan<uint> sourceLine = rows != IntPtr.Zero
+                        ? BlitRows.RowAt(primitive, sourceRow)
+                        : pixels.AsSpan(sourceRow * sourceWidth, sourceWidth);
                     Span<uint> target = new Span<uint>(data + (long)row * width, width);
 
                     if (map == null)

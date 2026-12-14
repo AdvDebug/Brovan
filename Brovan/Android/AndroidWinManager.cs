@@ -180,6 +180,8 @@ namespace Brovan.Android
             return true;
         }
 
+        public bool DrawsRows(in GdiPrimitive primitive) => !primitive.Blend;
+
         public void ExecuteGdiPrimitive(IntPtr windowHandle, GdiPrimitive primitive)
         {
             if (_disposed)

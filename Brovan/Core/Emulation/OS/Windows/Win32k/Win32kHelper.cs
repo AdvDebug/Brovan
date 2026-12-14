@@ -9826,6 +9826,67 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 Row[Column] = Source[Column] | 0xFF000000u;
         }
 
+        internal static unsafe ReadOnlySpan<uint> RowAt(scoped in GdiPrimitive Blit, int Row)
+            => new((void*)(Blit.Rows + (nint)((long)Row * Blit.RowPitch)), Blit.SourceWidth);
+
+        // The caller returns the pixels as it does for any blit.
+        internal static GdiPrimitive WithOwnPixels(in GdiPrimitive Blit)
+        {
+            int Width = Blit.SourceWidth;
+            GdiPrimitive Copied = Blit;
+            Copied.Rows = IntPtr.Zero;
+            Copied.RowPitch = 0;
+            Copied.RowsRedFirst = false;
+            Copied.Pixels = Win32kHelper.RentGuiPixels(Width * Blit.SourceHeight, out Copied.PixelsPooled);
+            for (int Row = 0; Row < Blit.SourceHeight; Row++)
+            {
+                ReadOnlySpan<uint> Line = RowAt(Blit, Row);
+                Span<uint> Into = Copied.Pixels.AsSpan(Row * Width, Width);
+                if (Blit.RowsRedFirst)
+                    CopySwappingRedBlue(Line, Into);
+                else
+                    Line.CopyTo(Into);
+            }
+
+            return Copied;
+        }
+
+        internal static void CopySwappingRedBlue(ReadOnlySpan<uint> Source, Span<uint> Target)
+        {
+            int Index = 0;
+            if (Vector256.IsHardwareAccelerated)
+            {
+                Vector256<uint> GreenAlpha = Vector256.Create(0xFF00FF00u);
+                Vector256<uint> LowByte = Vector256.Create(0xFFu);
+                for (; Index <= Source.Length - Vector256<uint>.Count; Index += Vector256<uint>.Count)
+                {
+                    Vector256<uint> Pixel = Vector256.Create(Source.Slice(Index));
+                    Vector256<uint> Swapped = (Pixel & GreenAlpha) | Vector256.ShiftLeft(Pixel & LowByte, 16)
+                        | (Vector256.ShiftRightLogical(Pixel, 16) & LowByte);
+                    Swapped.CopyTo(Target.Slice(Index));
+                }
+            }
+
+            if (Vector128.IsHardwareAccelerated)
+            {
+                Vector128<uint> GreenAlpha = Vector128.Create(0xFF00FF00u);
+                Vector128<uint> LowByte = Vector128.Create(0xFFu);
+                for (; Index <= Source.Length - Vector128<uint>.Count; Index += Vector128<uint>.Count)
+                {
+                    Vector128<uint> Pixel = Vector128.Create(Source.Slice(Index));
+                    Vector128<uint> Swapped = (Pixel & GreenAlpha) | Vector128.ShiftLeft(Pixel & LowByte, 16)
+                        | (Vector128.ShiftRightLogical(Pixel, 16) & LowByte);
+                    Swapped.CopyTo(Target.Slice(Index));
+                }
+            }
+
+            for (; Index < Source.Length; Index++)
+            {
+                uint Pixel = Source[Index];
+                Target[Index] = (Pixel & 0xFF00FF00) | ((Pixel & 0xFF) << 16) | ((Pixel >> 16) & 0xFF);
+            }
+        }
+
         internal static void CopyAsOpaqueAbgr(ReadOnlySpan<uint> Source, Span<int> Row)
         {
             int Count = Row.Length;

@@ -63,6 +63,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         internal readonly DxgkGpu Gpu;
 
         internal ulong AllocatedBytes;
+        internal int BorrowedPresents;
         private int FenceReferences;
         private readonly HashSet<DxgkStorage> HostGpuShares = new();
         private ulong SubRectBytes;

@@ -120,6 +120,75 @@ namespace Brovan.Tests
         [Theory]
         [InlineData(false)]
         [InlineData(true)]
+        public void ABlitFromRowsDrawsWhatItsPixelsDraw(bool RedFirst)
+        {
+            Random Rng = new(RedFirst ? 0x0B17 : 0x0B18);
+            for (int Case = 0; Case < 3000; Case++)
+            {
+                int Width = Widths[Rng.Next(Widths.Length - 2)];
+                int Height = Rng.Next(1, 9);
+                int SourceWidth = Rng.Next(3) == 0 ? Rng.Next(1, 40) : Width;
+                int SourceHeight = Rng.Next(3) == 0 ? Rng.Next(1, 9) : Height;
+                int Pitch = SourceWidth * 4 + Rng.Next(4) switch { 0 => 0, 1 => 4, 2 => 3, _ => 60 };
+
+                byte[] Storage = new byte[Pitch * SourceHeight];
+                Rng.NextBytes(Storage);
+                uint[] Pixels = new uint[SourceWidth * SourceHeight];
+                for (int Row = 0; Row < SourceHeight; Row++)
+                {
+                    for (int Column = 0; Column < SourceWidth; Column++)
+                    {
+                        uint Pixel = BitConverter.ToUInt32(Storage, Row * Pitch + Column * 4);
+                        Pixels[Row * SourceWidth + Column] = RedFirst
+                            ? (Pixel & 0xFF00FF00) | ((Pixel & 0xFF) << 16) | ((Pixel >> 16) & 0xFF)
+                            : Pixel;
+                    }
+                }
+
+                AndroidGdiSurface.WindowBuffer Expected = new();
+                AndroidGdiSurface.WindowBuffer Target = new();
+                Expected.Resize(Width + 3, Height + 2);
+                Target.Resize(Width + 3, Height + 2);
+                Rng.NextBytes(MemoryMarshal.AsBytes(Expected.Pixels.AsSpan()));
+                Expected.Pixels.CopyTo(Target.Pixels, 0);
+
+                GdiPrimitive Primitive = new()
+                {
+                    Kind = GdiPrimitiveKind.Blit,
+                    X1 = Rng.Next(-2, 3),
+                    Y1 = Rng.Next(-2, 3),
+                    SourceWidth = SourceWidth,
+                    SourceHeight = SourceHeight,
+                    Clip = RandomClip(Rng, Width + 3, Height + 2),
+                };
+                Primitive.X2 = Primitive.X1 + Width;
+                Primitive.Y2 = Primitive.Y1 + Height;
+
+                GdiPrimitive FromPixels = Primitive;
+                FromPixels.Pixels = Pixels;
+                AndroidGdiSurface.Execute(Expected, FromPixels);
+
+                GCHandle Pin = GCHandle.Alloc(Storage, GCHandleType.Pinned);
+                try
+                {
+                    GdiPrimitive FromRows = Primitive;
+                    FromRows.Rows = Pin.AddrOfPinnedObject();
+                    FromRows.RowPitch = Pitch;
+                    FromRows.RowsRedFirst = RedFirst;
+                    AndroidGdiSurface.Execute(Target, FromRows);
+                }
+                finally
+                {
+                    Pin.Free();
+                }
+
+                Assert.True(Expected.Pixels.AsSpan().SequenceEqual(Target.Pixels), $"case {Case}: {SourceWidth}x{SourceHeight} onto {Width}x{Height}, pitch {Pitch}");
+            }
+        }
+
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
         public void ABlitPastAnEmptyClipDrawsNothing(bool Blend)
         {
             AndroidGdiSurface.WindowBuffer Target = new();

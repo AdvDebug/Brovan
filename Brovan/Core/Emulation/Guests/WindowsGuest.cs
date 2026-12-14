@@ -101,6 +101,7 @@ namespace Brovan.Core.Emulation.Guests
         private int _hostJobsEnded;
         private bool _hostJobsDrained;
         private const int HostJobDrainMilliseconds = 10000;
+        private const int BorrowedFrameEndMilliseconds = 5000;
 
         private bool UsesDirectBlobStartup => IsBlob && _blobLaunchMode == WindowsBlobLaunchMode.Direct;
 
@@ -326,6 +327,7 @@ namespace Brovan.Core.Emulation.Guests
             if (WinHelper == null)
                 return;
 
+            EndBorrowedFrames(Instance);
             OS.Windows.Win32k.Win32kDxgk.EndDisplayProbe();
             WinHelper.EndNetworkProbe();
             WinHelper.Composition.Compositor.End();
@@ -412,6 +414,21 @@ namespace Brovan.Core.Emulation.Guests
             SharedObjectHome.HandOver(Instance);
             GuestSession.RetireMailbox();
             Direct3DRuntimeChoice.OnGuestEnded();
+        }
+
+        // A frame can name a swapchain buffer's rows, which backend dispose frees, so a draw of one ends first.
+        private void EndBorrowedFrames(BinaryEmulator Instance)
+        {
+            if (WinHelper.GuiManager is not { } Gui)
+                return;
+
+            OS.Windows.Win32k.FrameRows.Count(OS.Windows.Win32k.FrameRows.Event.GuestEndWait);
+            if (Gui.EndBorrowedFrames(BorrowedFrameEndMilliseconds))
+                return;
+
+            OS.Windows.Win32k.FrameRows.Count(OS.Windows.Win32k.FrameRows.Event.GuestEndTimeout);
+            Instance.HostReadersDone = Gui.BorrowedReadsEnded;
+            Utils.LogError("[-] A window frame was still drawing guest memory at guest end, so the backend stays until that draw ends.");
         }
 
         private void CloseGpuShares(BinaryEmulator Instance)
