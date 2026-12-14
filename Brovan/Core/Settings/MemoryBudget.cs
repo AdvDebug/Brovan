@@ -212,6 +212,12 @@ namespace Brovan.Core.Settings
         // Live WHP backing windows of one process. Each reserves 16 MiB of host addresses.
         public static int BackingWindows { get; private set; }
 
+        // Largest file section that copies its file when it is created. A larger one reads each part when a view first maps it.
+        public static ulong FileSectionCopyBytes { get; private set; }
+
+        // File sections of one process that keep their file open to read it later. Each holds one host handle or descriptor.
+        public static int LazySectionFiles { get; private set; }
+
         // Most unused records the watched and mirrored page table keeps once fewer than a quarter of them are in use.
         public static int WatchedPageSpareRecords { get; private set; }
 
@@ -337,6 +343,8 @@ namespace Brovan.Core.Settings
             ActivationContextAssemblies = (int)Pick(Off: 64, Minimal: 64, Medium: 48, High: 32, Aggressive: 16);
             ActivationContextBytes = (int)Kilobytes(Pick(Off: 1024, Minimal: 1024, Medium: 512, High: 256, Aggressive: 128));
             BackingWindows = (int)Pick(Off: 524288, Minimal: 262144, Medium: 131072, High: 65536, Aggressive: 32768);
+            FileSectionCopyBytes = Pick(Off: ulong.MaxValue, Minimal: ulong.MaxValue, Medium: ulong.MaxValue, High: ulong.MaxValue, Aggressive: Megabytes(1));
+            LazySectionFiles = (int)Pick(Off: 64, Minimal: 64, Medium: 64, High: 64, Aggressive: 64);
             WatchedPageSpareRecords = (int)Pick(Off: int.MaxValue, Minimal: int.MaxValue, Medium: int.MaxValue, High: int.MaxValue, Aggressive: 0);
             ParkedBlocks = (int)Pick(Off: 64, Minimal: 48, Medium: 32, High: 16, Aggressive: 8);
             GuestBackingFileBytes = Megabytes(Pick(Off: 65536, Minimal: 65536, Medium: 32768, High: 32768, Aggressive: 16384));

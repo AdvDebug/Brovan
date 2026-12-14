@@ -40,6 +40,9 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return Status;
 
             ulong ViewSize = BinaryEmulator.AlignUp(Section.Size, 0x1000);
+            if (!SectionFill.EnsureFilled(Instance, Section, 0, ViewSize, out Status))
+                return Status;
+
             Status = NtMapViewOfSection.MapDataView(Instance, Section, 0, ViewSize, 0, PAGE_READONLY, out ulong ViewBase);
             if (Status != NTSTATUS.STATUS_SUCCESS)
                 return Status;

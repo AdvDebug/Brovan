@@ -73,6 +73,9 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         internal bool HasOutstanding => Volatile.Read(ref OutstandingCount) != 0;
 
+        // Completes once sealed and every job has retired.
+        internal Task Retired => ReleasesDone.Task;
+
         // A slot for a later cleanup job, so the cleanup is never refused. False once sealed or over the budget.
         internal bool TryReserveCleanup()
         {

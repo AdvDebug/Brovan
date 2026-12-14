@@ -386,6 +386,54 @@ namespace Brovan.Core.Emulation.OS.Windows
         {
             (DesktopDisplay as GuiThreadManager)?.ReportStats();
             Win32k.FrameRows.Report();
+            SectionFill.Stats.Report();
+        }
+
+        // Under KernelLock, after a rename. A data section follows its file to the new name, as an open file does.
+        internal void MoveSectionPaths(string SourcePath, string TargetPath, bool DirectoryRename)
+        {
+            string Prefix = DirectoryRename ? (SourcePath.EndsWith("\\", StringComparison.Ordinal) ? SourcePath : SourcePath + "\\") : null;
+            string NewPrefix = DirectoryRename ? (TargetPath.EndsWith("\\", StringComparison.Ordinal) ? TargetPath : TargetPath + "\\") : null;
+            foreach (WinSection Section in WinSections)
+            {
+                if (Section == null || Section.IsImage || Section.FileUnlinked || string.IsNullOrEmpty(Section.Path) || !MatchesGuestPath(Section.Path, SourcePath, Prefix))
+                    continue;
+
+                Section.Path = string.Equals(Section.Path, SourcePath, StringComparison.OrdinalIgnoreCase)
+                    ? TargetPath
+                    : NewPrefix + Section.Path.Substring(Prefix.Length);
+            }
+        }
+
+        // Under KernelLock, after a delete or a rename over the path.
+        internal void UnlinkSectionPaths(string Path, bool IncludeChildren)
+        {
+            string Prefix = IncludeChildren ? (Path.EndsWith("\\", StringComparison.Ordinal) ? Path : Path + "\\") : null;
+            foreach (WinSection Section in WinSections)
+            {
+                if (Section != null && !Section.IsImage && MatchesGuestPath(Section.Path, Path, Prefix))
+                    Section.FileUnlinked = true;
+            }
+        }
+
+        // Under KernelLock, at guest end.
+        internal void CloseSectionFiles()
+        {
+            foreach (WinSection Section in WinSections)
+                Section?.Fill?.CloseFile();
+        }
+
+        // NT: a file under a data section cannot shrink below the section while the section exists (MmCanFileBeTruncated).
+        internal bool HasDataSectionOver(string Path, ulong NewSize)
+        {
+            foreach (WinSection Section in WinSections)
+            {
+                if (Section != null && !Section.Released && !Section.IsImage && !Section.FileUnlinked && NewSize < Section.Size
+                    && MatchesGuestPath(Section.Path, Path, null))
+                    return true;
+            }
+
+            return false;
         }
 
         // While the driver may still present to a host window, the display that owns it stays.
@@ -2856,6 +2904,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         internal Warbird? Warbird;
         internal HandleManager HandleManager;
         internal HostJobs HostJobs;
+        internal int LazySectionFiles;
         internal readonly RPC.Ports.ScmServices Services = new RPC.Ports.ScmServices();
 
         internal ServiceAttempt ServiceAttempt;
@@ -4290,6 +4339,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 Section.Storage = IntPtr.Zero;
             }
 
+            Section.Fill?.CloseFile();
             Section.Released = true;
             Section.ReleaseFileStream();
             WinSections.Remove(Section);
@@ -10175,8 +10225,16 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             foreach (WinSection Section in WinSections)
             {
-                if (Section != null && MatchesGuestPath(Section.Path, GuestPath, Prefix))
-                    Section.ReleaseFileStream();
+                if (Section == null || !MatchesGuestPath(Section.Path, GuestPath, Prefix))
+                    continue;
+
+                if (Section.Fill != null)
+                {
+                    SectionFill.Complete(Emulator, Section, SectionFill.Stats.Event.CompletedForRename);
+                    Section.Fill.CloseFile();
+                }
+
+                Section.ReleaseFileStream();
             }
 
             GeneralHelper.IO.FlushPendingCloses();
@@ -12195,9 +12253,15 @@ namespace Brovan.Core.Emulation.OS.Windows
             return HandleManager.GetObjectByHandle<WinSemaphore>(Handle, HandleType.SemaphoreHandle, Purpose);
         }
 
-        public WinHandle CreateSectionHandle(string? Name, ulong Size, uint Protection, uint Attributes, string Path, ulong BackingAddress, AccessMask Permissions, IntPtr Storage = default, string SharedMemoryPath = null)
+        public WinHandle CreateSectionHandle(string? Name, ulong Size, uint Protection, uint Attributes, string Path, ulong BackingAddress, AccessMask Permissions, IntPtr Storage = default,
+            string SharedMemoryPath = null)
+            => CreateSectionHandle(Name, Size, Protection, Attributes, Path, BackingAddress, Permissions, Storage, SharedMemoryPath, null);
+
+        internal WinHandle CreateSectionHandle(string? Name, ulong Size, uint Protection, uint Attributes, string Path, ulong BackingAddress, AccessMask Permissions, IntPtr Storage,
+            string SharedMemoryPath, SectionFill Fill)
         {
             WinSection Sec = CreateSection(Name, Size, Protection, Attributes, Path, BackingAddress, Storage, SharedMemoryPath);
+            Sec.Fill = Fill;
             if (!string.IsNullOrEmpty(Name))
                 AddNamedObject(Sec);
 
@@ -12231,8 +12295,12 @@ namespace Brovan.Core.Emulation.OS.Windows
         }
 
         // Moves Storage, so host code must not keep a pointer into it.
+        // A section that reads its file as views map it is filled first (HandleTransfer.TryWrite).
         internal unsafe bool TryShareSectionStorage(WinSection Section)
         {
+            if (Section.Fill?.IsComplete == false)
+                return false;
+
             using RankedLock.Scope AddressHold = Emulator.AddressSpace.Hold();
             if (Section.SharedMemoryPath != null)
                 return true;
@@ -12386,7 +12454,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             Table = default;
 
             WinSection Section = GetCodePageNlsSection(CodePage, out _);
-            if (Section == null || Section.Storage == IntPtr.Zero || Section.Size > int.MaxValue)
+            if (Section == null || Section.Storage == IntPtr.Zero || Section.Size > int.MaxValue || Section.Fill?.IsComplete == false)
                 return false;
 
             return SingleByteCodePage.TryParse(new ReadOnlySpan<byte>((void*)Section.Storage, (int)Section.Size), out Table);
@@ -12681,6 +12749,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 else
                     File.Delete(VirtualPath);
 
+                UnlinkSectionPaths(Target.Path, Target.Directory);
                 WindowsFileStream.InvalidateRemovedEntry(Attributes);
 
                 if ((Emulator.Settings.Flags & LogFlags.Syscall) != 0)

@@ -28,9 +28,13 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             bool TopDown = Height < 0;
             int AbsoluteHeight = TopDown ? -Height : Height;
 
+            bool Parked = false;
             ulong Handle = SectionHandle != 0
-                ? CreateOverSection(Instance, Width, AbsoluteHeight, BitsPerPixel, TopDown, SectionHandle, Offset)
+                ? CreateOverSection(Instance, Width, AbsoluteHeight, BitsPerPixel, TopDown, SectionHandle, Offset, out Parked)
                 : Win32kHelper.CreateBitmap(Instance, Width, AbsoluteHeight, Planes, BitsPerPixel, true, TopDown);
+            if (Parked)
+                return NTSTATUS.STATUS_PENDING;
+
             if (Handle == 0 || !Win32kHelper.TryGetBitmap(Instance, Handle, out Win32kBitmap Bitmap))
                 return Fail(Instance);
 
@@ -44,8 +48,10 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             return NTSTATUS.STATUS_SUCCESS;
         }
 
-        private static ulong CreateOverSection(BinaryEmulator Instance, int Width, int Height, ushort BitsPerPixel, bool TopDown, ulong SectionHandle, uint Offset)
+        private static ulong CreateOverSection(BinaryEmulator Instance, int Width, int Height, ushort BitsPerPixel, bool TopDown, ulong SectionHandle, uint Offset,
+            out bool Parked)
         {
+            Parked = false;
             if (!Win32kHelper.TryGetBitmapLayout(Width, Height, 1, BitsPerPixel, true, out int Stride, out uint BitsSize))
                 return 0;
 
@@ -71,6 +77,12 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             ulong RequestedSize = BitsSize + Skew;
             if (ViewOffset >= Section.Size || RequestedSize > Instance.AlignToPageSize(Section.Size) - ViewOffset)
                 return 0;
+
+            if (!SectionFill.EnsureFilled(Instance, Section, ViewOffset, Instance.AlignToPageSize(RequestedSize), out NTSTATUS FillStatus))
+            {
+                Parked = FillStatus == NTSTATUS.STATUS_PENDING;
+                return 0;
+            }
 
             NTSTATUS Status = NtMapViewOfSection.MapDataView(Instance, Section, ViewOffset, Instance.AlignToPageSize(RequestedSize), 0,
                 WinSysHelper.PAGE_READWRITE, out ulong ViewBase);

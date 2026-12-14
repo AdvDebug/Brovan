@@ -95,6 +95,23 @@ namespace Brovan.Core.Emulation.OS.Windows
             }
         }
 
+        // The identity of the host file this stream already holds open for its effective path. False when it holds none.
+        internal bool TryGetHandleIdentity(out ulong Volume, out ulong IdLow, out ulong IdHigh)
+        {
+            lock (HandleLock)
+            {
+                if (CachedHandle == null || !string.Equals(CachedHandlePath, EffectiveReadHostPath, StringComparison.Ordinal))
+                {
+                    Volume = 0;
+                    IdLow = 0;
+                    IdHigh = 0;
+                    return false;
+                }
+
+                return GeneralHelper.IO.TryGetHandleIdentity(CachedHandle, out Volume, out IdLow, out IdHigh);
+            }
+        }
+
         internal unsafe bool TryAcquireReadLease(int* Guard, [NotNullWhen(true)] out HostFileReadLease? Lease, out long Length, out long AllocationSize)
         {
             Lease = null;

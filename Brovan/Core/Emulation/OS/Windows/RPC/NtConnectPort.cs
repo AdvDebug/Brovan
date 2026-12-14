@@ -186,6 +186,8 @@ namespace Brovan.Core.Emulation.OS.Windows
                     ViewSize = PortSection.Size;
 
                 ViewSize = BinaryEmulator.AlignUp(ViewSize, 0x1000);
+                if (!SectionFill.EnsureFilled(Instance, PortSection, 0, ViewSize, out NTSTATUS FillStatus))
+                    return FillStatus;
 
                 // Brovan is the server, so both ends share the client's view.
                 uint ViewProtect = (uint)Helper.ConvertInternalToWinProtect(MemoryProtection.ReadWrite);

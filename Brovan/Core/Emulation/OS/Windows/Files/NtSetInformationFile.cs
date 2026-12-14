@@ -362,6 +362,9 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return NTSTATUS.STATUS_ACCESS_DENIED;
             }
 
+            if (TargetExists)
+                Instance.WinHelper.UnlinkSectionPaths(TargetPath, FileObj.Directory);
+
             if (!MoveVirtualPath(SourcePath, TargetPath, FileObj.Directory))
             {
                 Instance.WinHelper.WriteIoStatusBlock(Instance, IoStatusBlock, NTSTATUS.STATUS_ACCESS_DENIED, 0);
@@ -369,6 +372,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             }
 
             UpdateOpenFilePaths(Instance, SourcePath, TargetPath, FileObj.Directory);
+            Instance.WinHelper.MoveSectionPaths(SourcePath, TargetPath, FileObj.Directory);
 
             Instance.WinHelper.WriteIoStatusBlock(Instance, IoStatusBlock, NTSTATUS.STATUS_SUCCESS, Length);
             if ((Instance.Settings.Flags & LogFlags.Syscall) != 0)
@@ -543,6 +547,12 @@ namespace Brovan.Core.Emulation.OS.Windows
                         Instance.WinHelper.WriteIoStatusBlock(Instance, IoStatusBlock, NTSTATUS.STATUS_SUCCESS, RequiredSize);
                         return NTSTATUS.STATUS_SUCCESS;
                     }
+                }
+
+                if (Instance.WinHelper.HasDataSectionOver(FileObj.Path, (ulong)Size))
+                {
+                    Instance.WinHelper.WriteIoStatusBlock(Instance, IoStatusBlock, NTSTATUS.STATUS_USER_MAPPED_FILE, 0);
+                    return NTSTATUS.STATUS_USER_MAPPED_FILE;
                 }
 
                 Stream.SetLength(Size);

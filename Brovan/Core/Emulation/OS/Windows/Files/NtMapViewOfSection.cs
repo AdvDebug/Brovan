@@ -435,6 +435,9 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (RequestedBase != 0 && ReturnedSize > UserEnd - RequestedBase)
                 return NTSTATUS.STATUS_CONFLICTING_ADDRESSES;
 
+            if (!SectionFill.EnsureFilled(Instance, Section, SectionOffset, ReturnedSize, out NTSTATUS FillStatus))
+                return FillStatus;
+
             using RankedLock.Scope AddressHold = Instance.AddressSpace.Hold();
             if (Window.Limited)
             {
@@ -499,6 +502,12 @@ namespace Brovan.Core.Emulation.OS.Windows
             ViewBase = RequestedBase;
             if (Section.Released)
                 return NTSTATUS.STATUS_INVALID_HANDLE;
+
+            if (Section.Fill != null && !Section.Fill.IsFilled(SectionOffset, ViewSize))
+            {
+                Utils.LogError($"[NtMapViewOfSection] A view of \"{Section.Path}\" at 0x{SectionOffset:X} was mapped before its file was read.");
+                return NTSTATUS.STATUS_INTERNAL_ERROR;
+            }
 
             if (ViewBase == 0 && !TryFindViewBase(Instance, SectionOffset, ViewSize, Instance.BaseAddress, Instance.MaxAddress, out ViewBase))
                 return NTSTATUS.STATUS_NO_MEMORY;

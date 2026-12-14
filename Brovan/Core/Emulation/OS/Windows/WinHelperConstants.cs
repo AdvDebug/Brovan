@@ -340,6 +340,8 @@ namespace Brovan.Core.Emulation.OS.Windows
         STATUS_HEAP_CORRUPTION = 0xC0000374,
         STATUS_STACK_BUFFER_OVERRUN = 0xC0000409,
         STATUS_MAPPED_FILE_SIZE_ZERO = 0xC000011E,
+        STATUS_USER_MAPPED_FILE = 0xC0000243,
+        STATUS_INTERNAL_ERROR = 0xC00000E5,
         STATUS_TOO_MANY_OPENED_FILES = 0xC000011F,
         STATUS_FILE_CLOSED = 0xC0000128,
         STATUS_TOO_MANY_THREADS = 0xC0000129,
@@ -2477,6 +2479,12 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         // Null unless Storage is GuestSharedMemory.
         public string SharedMemoryPath;
+
+        // Null unless Storage reads its file as views map it.
+        internal SectionFill Fill;
+
+        // Set when the file was deleted or replaced, so the section no longer keeps a new file at Path from shrinking.
+        internal bool FileUnlinked;
 
         public ulong ImageSectionId;
         public int MappedViewCount;

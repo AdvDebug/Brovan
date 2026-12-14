@@ -19,7 +19,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             using MemoryStream Buffer = new MemoryStream();
             using (BinaryWriter Writer = new BinaryWriter(Buffer, Encoding.UTF8, true))
             {
-                if (!TryWrite(Instance, Writer, Handle, Entry))
+                if (!TryWrite(Instance, Writer, Handle, Entry, out _))
                 {
                     Record = Array.Empty<byte>();
                     return false;
@@ -41,10 +41,18 @@ namespace Brovan.Core.Emulation.OS.Windows
             };
         }
 
-        internal static bool TryWrite(BinaryEmulator Instance, BinaryWriter Writer, ulong Handle, HandleEntry Entry)
+        // False with a Refusal other than success when the handle should cross but its object failed, so the launch fails.
+        internal static bool TryWrite(BinaryEmulator Instance, BinaryWriter Writer, ulong Handle, HandleEntry Entry, out NTSTATUS Refusal)
         {
+            Refusal = NTSTATUS.STATUS_SUCCESS;
             if (Entry.Object is WinSection Section)
             {
+                if (Section.Fill != null && !SectionFill.Complete(Instance, Section, SectionFill.Stats.Event.CompletedForShare))
+                {
+                    Refusal = NTSTATUS.STATUS_IN_PAGE_ERROR;
+                    return false;
+                }
+
                 if (Instance.WinHelper.TryShareSectionStorage(Section) && TryWriteSection(Writer, Handle, Entry, Section))
                     return true;
 
@@ -141,6 +149,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             Writer.Write(Section.Protection);
             Writer.Write(Section.Attributes);
             Writer.Write(Section.Path ?? string.Empty);
+            Writer.Write(Section.FileUnlinked);
             return true;
         }
 
@@ -306,6 +315,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             uint Protection = Reader.ReadUInt32();
             uint Attributes = Reader.ReadUInt32();
             string FilePath = Reader.ReadString();
+            bool FileUnlinked = Reader.ReadBoolean();
 
             if (Size == 0 || Size > uint.MaxValue || (Attributes & SecImage) != 0)
                 throw new FormatException($"section handle 0x{Handle:X} with size 0x{Size:X} and attributes 0x{Attributes:X}");
@@ -320,7 +330,9 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return null;
             }
 
-            return Helper.CreateTransferredSection(Size, Protection, Attributes, string.IsNullOrEmpty(FilePath) ? null : FilePath, Storage, Location);
+            WinSection Section = Helper.CreateTransferredSection(Size, Protection, Attributes, string.IsNullOrEmpty(FilePath) ? null : FilePath, Storage, Location);
+            Section.FileUnlinked = FileUnlinked;
+            return Section;
         }
 
         private static bool Place(WinSysHelper Helper, IHandleObject Object, ulong RecordHandle, AccessMask Access, ObjectHandleFlags Flags, Placement Placement,

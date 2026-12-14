@@ -65,7 +65,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 if (Inherit)
                     Instance.WinHelper.HandleManager.SetHandleFlags(ExistingHandle.Handle, ObjectHandleFlags.Inherit);
 
-                if (!Instance.WinHelper.WritePointer(SectionHandlePtr, ExistingHandle.Handle))
+                if (Instance.WinHelper.PublishNewHandle(SectionHandlePtr, ExistingHandle.Handle) != NTSTATUS.STATUS_SUCCESS)
                     return NTSTATUS.STATUS_ACCESS_VIOLATION;
 
                 if ((Instance.Settings.Flags & LogFlags.Syscall) != 0)
@@ -167,6 +167,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             IntPtr Storage = IntPtr.Zero;
             string SharedMemoryPath = null;
+            SectionFill Fill = null;
             if (!IsImage && !IsReserveOnly)
             {
                 ulong StorageSize = Instance.AlignToPageSize(Size);
@@ -181,19 +182,22 @@ namespace Brovan.Core.Emulation.OS.Windows
                 if (Storage == IntPtr.Zero)
                     return NTSTATUS.STATUS_COMMITMENT_LIMIT;
 
+                // Session storage is mapped by another process that does not fill it, so it holds the whole file.
+                bool Lazy = Source != null && SharedMemoryPath == null && SectionFill.TryCreate(Instance, Source, Storage, StorageSize, out Fill);
+
                 // The last mapped page includes file bytes past the section size.
-                if (Source != null && !CopyToStorage(Source, Storage, StorageSize))
+                if (Source != null && !Lazy && !CopyToStorage(Source, Storage, StorageSize))
                 {
                     Instance._emulator.ReleaseSharedStorage(Storage);
                     return NTSTATUS.STATUS_ACCESS_VIOLATION;
                 }
             }
 
-            WinHandle Handle = Instance.WinHelper.CreateSectionHandle(FullName, Size, SectionPageProtection, AllocationAttributes, Path, 0, (AccessMask)(uint)DesiredAccess, Storage, SharedMemoryPath);
+            WinHandle Handle = Instance.WinHelper.CreateSectionHandle(FullName, Size, SectionPageProtection, AllocationAttributes, Path, 0, (AccessMask)(uint)DesiredAccess, Storage, SharedMemoryPath, Fill);
             if (Inherit)
                 Instance.WinHelper.HandleManager.SetHandleFlags(Handle.Handle, ObjectHandleFlags.Inherit);
 
-            if (!Instance.WinHelper.WritePointer(SectionHandlePtr, Handle.Handle))
+            if (Instance.WinHelper.PublishNewHandle(SectionHandlePtr, Handle.Handle) != NTSTATUS.STATUS_SUCCESS)
                 return NTSTATUS.STATUS_ACCESS_VIOLATION;
 
             if ((Instance.Settings.Flags & LogFlags.Syscall) != 0)

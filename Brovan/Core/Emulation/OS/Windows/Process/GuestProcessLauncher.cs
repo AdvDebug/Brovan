@@ -25,7 +25,7 @@ namespace Brovan.Core.Emulation.OS.Windows
     internal static class ProcessInheritance
     {
         private const uint Magic = 0x48495642;
-        private const uint Version = 8;
+        private const uint Version = 9;
         private const int MaxEntries = 4096;
         private const int MaxMounts = 256;
         private const int MaxMountExclusions = 256;
@@ -210,8 +210,14 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             foreach (KeyValuePair<ulong, HandleEntry> Pair in Chosen)
             {
-                if (!HandleTransfer.TryWrite(Instance, Writer, Pair.Key, Pair.Value))
-                    continue;
+                if (!HandleTransfer.TryWrite(Instance, Writer, Pair.Key, Pair.Value, out NTSTATUS WriteRefusal))
+                {
+                    if (WriteRefusal == NTSTATUS.STATUS_SUCCESS)
+                        continue;
+
+                    Refusal = WriteRefusal;
+                    return null;
+                }
 
                 if (++Count > MaxEntries || Buffer.Length > MaxFileBytes)
                     break;

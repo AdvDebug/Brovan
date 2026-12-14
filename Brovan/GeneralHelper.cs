@@ -4154,6 +4154,41 @@ namespace Brovan
                 return true;
             }
 
+            // The volume and file id of an open handle on Windows, the device and inode on Linux and Android.
+            internal static unsafe bool TryGetHandleIdentity(SafeFileHandle Handle, out ulong Volume, out ulong IdLow, out ulong IdHigh)
+            {
+                Volume = 0;
+                IdLow = 0;
+                IdHigh = 0;
+                if (Handle == null || Handle.IsInvalid || Handle.IsClosed)
+                    return false;
+
+                if (IsWindows)
+                {
+                    const int FileIdInfo = 18;
+                    ulong* Id = stackalloc ulong[3];
+                    if (!NativeWinImports.GetFileInformationByHandleEx(Handle, FileIdInfo, Id, 24))
+                        return false;
+
+                    Volume = Id[0];
+                    IdLow = Id[1];
+                    IdHigh = Id[2];
+                    return true;
+                }
+
+                bool Added = false;
+                try
+                {
+                    Handle.DangerousAddRef(ref Added);
+                    return TryGetUnixFileIdentity((int)Handle.DangerousGetHandle(), null, out Volume, out IdLow);
+                }
+                finally
+                {
+                    if (Added)
+                        Handle.DangerousRelease();
+                }
+            }
+
             public static unsafe bool TryGetHostFileStamp(string HostPath, out HostFileStamp Stamp)
             {
                 Stamp = default;

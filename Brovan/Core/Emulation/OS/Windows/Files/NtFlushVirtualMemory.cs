@@ -99,7 +99,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (FlushedSize == 0)
                 return NTSTATUS.STATUS_SUCCESS;
 
-            if (string.IsNullOrEmpty(Section.Path) || Section.IsImage)
+            if (string.IsNullOrEmpty(Section.Path) || Section.IsImage || Section.FileUnlinked)
                 return NTSTATUS.STATUS_SUCCESS;
 
             // A view's address can be unmapped and mapped again meanwhile; its storage stays until a release under KernelLock.

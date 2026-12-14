@@ -334,8 +334,15 @@ namespace Brovan.Core.Emulation.Guests
             CloseGpuShares(Instance);
 
             // A job still running may read the registry and the RPCSS table, so they stay until the process ends.
-            if (!EndHostJobs(Instance))
+            bool JobsEnded = EndHostJobs(Instance);
+            CloseSectionFiles(Instance);
+            if (!JobsEnded)
+            {
+                Instance.HostReadersDone = Instance.HostReadersDone == null
+                    ? WinHelper.HostJobs.Retired
+                    : Task.WhenAll(Instance.HostReadersDone, WinHelper.HostJobs.Retired);
                 return;
+            }
 
             using (Instance.KernelLock.EnterScope())
             {
@@ -410,6 +417,7 @@ namespace Brovan.Core.Emulation.Guests
 
             RpcssSessionTable.End();
             EndHostJobs(Instance);
+            CloseSectionFiles(Instance);
             CloseGpuShares(Instance);
             SharedObjectHome.HandOver(Instance);
             GuestSession.RetireMailbox();
@@ -429,6 +437,12 @@ namespace Brovan.Core.Emulation.Guests
             OS.Windows.Win32k.FrameRows.Count(OS.Windows.Win32k.FrameRows.Event.GuestEndTimeout);
             Instance.HostReadersDone = Gui.BorrowedReadsEnded;
             Utils.LogError("[-] A window frame was still drawing guest memory at guest end, so the backend stays until that draw ends.");
+        }
+
+        private void CloseSectionFiles(BinaryEmulator Instance)
+        {
+            using (Instance.KernelLock.EnterScope())
+                WinHelper.CloseSectionFiles();
         }
 
         private void CloseGpuShares(BinaryEmulator Instance)

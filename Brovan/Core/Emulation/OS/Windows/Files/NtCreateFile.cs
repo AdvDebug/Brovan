@@ -228,6 +228,10 @@ namespace Brovan.Core.Emulation.OS.Windows
             }
 
             NTSTATUS Status = LookUpRegularPath(Instance, Path, Permissions, CreateDisposition, CreateOptions, ShareAccess, ref IsDirectory, out WindowsFileStream Stream, out bool Exists, out bool ParentExists);
+            if (Status == NTSTATUS.STATUS_SUCCESS && Exists && !IsDirectory
+                && CreateDisposition is FILE_SUPERSEDE or FILE_OVERWRITE or FILE_OVERWRITE_IF && Instance.WinHelper.HasDataSectionOver(Path, 0))
+                Status = NTSTATUS.STATUS_USER_MAPPED_FILE;
+
             uint Information = FILE_OPENED_INFORMATION;
             if (Status == NTSTATUS.STATUS_SUCCESS)
                 Status = PreparePathForDisposition(Stream, IsDirectory, Exists, ParentExists, CreateDisposition, out Information);
