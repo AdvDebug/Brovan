@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using Brovan.Core.Settings;
 
 namespace Brovan.Core.Emulation
 {
@@ -36,6 +37,9 @@ namespace Brovan.Core.Emulation
 
         private readonly IPageProtectionBinding _binding;
         private readonly Dictionary<ulong, PageRecord> _pages = new Dictionary<ulong, PageRecord>();
+        private readonly int _spareRecords;
+        private bool _removedRecords;
+        private bool _recordHeld;
         private ulong _low = ulong.MaxValue;
         private ulong _high;
 
@@ -46,8 +50,14 @@ namespace Brovan.Core.Emulation
         private bool _changed;
 
         public PageProtection(IPageProtectionBinding binding)
+            : this(binding, MemoryBudget.WatchedPageSpareRecords)
+        {
+        }
+
+        internal PageProtection(IPageProtectionBinding binding, int spareRecords)
         {
             _binding = binding;
+            _spareRecords = spareRecords;
             Watch = new WriteWatch(this);
             Mirrors = new PageMirror(this);
         }
@@ -96,7 +106,9 @@ namespace Brovan.Core.Emulation
             }
             Queue(high, end - high, protection);
 
-            return FlushRuns();
+            bool applied = FlushRuns();
+            TrimRecords();
+            return applied;
         }
 
         public bool TryCompleteAccess(ulong address, BackendMemoryAccessType type)
@@ -114,9 +126,13 @@ namespace Brovan.Core.Emulation
             if (Unsafe.IsNullRef(ref record))
                 return false;
 
+            _recordHeld = true;
             bool mirrored = record.Mirror.Range != null
                 && Mirrors.CompleteGuestAccess(page, ref record.Mirror, record.Permission, needed);
-            if (record.State.Watched && Watch.CompleteGuestAccess(page, ref record.State, record.Permission, needed))
+            bool watched = record.State.Watched && Watch.CompleteGuestAccess(page, ref record.State, record.Permission, needed);
+            _recordHeld = false;
+
+            if (watched)
                 return true;
             return mirrored && FlushRuns();
         }
@@ -130,7 +146,10 @@ namespace Brovan.Core.Emulation
             for (ulong page = Math.Max(address, _low); page < end; page += PageSize)
             {
                 if (_pages.Remove(page, out PageRecord removed))
+                {
                     Watch.Forget(removed.State);
+                    _removedRecords = true;
+                }
             }
 
             if (!HasPages)
@@ -140,6 +159,21 @@ namespace Brovan.Core.Emulation
             }
             if (dropped)
                 FlushRuns();
+
+            TrimRecords();
+        }
+
+        // Keeps twice the live count, so a guest that maps and unmaps in turns does not rebuild the table each time.
+        // No trim while TryCompleteAccess holds a record ref. A trim it defers runs at the next Forget, Protect or Finish.
+        private void TrimRecords()
+        {
+            if (!_removedRecords || _recordHeld)
+                return;
+
+            _removedRecords = false;
+            int capacity = _pages.Capacity;
+            if (capacity - _pages.Count > _spareRecords && _pages.Count < capacity / 4)
+                _pages.TrimExcess(_pages.Count * 2);
         }
 
         // NT: an untouched page has no valid PTE, and a clean page has no write bit.
@@ -300,7 +334,10 @@ namespace Brovan.Core.Emulation
             record.Mirror = default;
             MemoryProtection protection = Effective(record);
             if (!record.State.Watched)
+            {
                 _pages.Remove(pageBase);
+                _removedRecords = true;
+            }
             if (reveal)
                 Queue(pageBase, PageSize, protection);
         }
@@ -311,7 +348,12 @@ namespace Brovan.Core.Emulation
 
         IntPtr IPageMirrorBackend.HostPage(ulong pageBase) => _binding.HostPage(pageBase);
 
-        bool IPageMirrorBackend.Finish() => FlushRuns();
+        bool IPageMirrorBackend.Finish()
+        {
+            bool applied = FlushRuns();
+            TrimRecords();
+            return applied;
+        }
 
         private void QueueRecord(ulong pageBase)
         {
