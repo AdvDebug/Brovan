@@ -923,8 +923,19 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                 biCompression = 0,
             };
 
-            StretchDIBits(hdc, primitive.X1, primitive.Y1, primitive.X2 - primitive.X1, primitive.Y2 - primitive.Y1,
+            int destWidth = primitive.X2 - primitive.X1;
+            int destHeight = primitive.Y2 - primitive.Y1;
+
+            // BLACKONWHITE, the DC default, ANDs the dropped rows and draws dark lines in a shrunk frame.
+            int previousMode = 0;
+            if (primitive.Presented && (destWidth != primitive.SourceWidth || destHeight != primitive.SourceHeight))
+                previousMode = SetStretchBltMode(hdc, StretchColorOnColor);
+
+            StretchDIBits(hdc, primitive.X1, primitive.Y1, destWidth, destHeight,
                 0, 0, primitive.SourceWidth, primitive.SourceHeight, bits, ref header, 0, primitive.Rop);
+
+            if (previousMode != 0)
+                SetStretchBltMode(hdc, previousMode);
         }
 
         // GUI thread only.
@@ -2837,6 +2848,11 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
         [DllImport("gdi32.dll", SetLastError = true)]
         private static extern IntPtr CreateDIBSection(IntPtr hdc, ref BITMAPINFOHEADER pbmi, uint usage,
             out IntPtr ppvBits, IntPtr hSection, uint offset);
+
+        private const int StretchColorOnColor = 3;
+
+        [DllImport("gdi32.dll")]
+        private static extern int SetStretchBltMode(IntPtr hdc, int mode);
 
         [DllImport("gdi32.dll", SetLastError = true)]
         private static extern unsafe int StretchDIBits(IntPtr hdc, int xDest, int yDest, int destWidth, int destHeight,

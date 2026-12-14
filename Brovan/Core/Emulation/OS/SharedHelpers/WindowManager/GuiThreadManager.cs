@@ -578,6 +578,7 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                     _pendingFrameSlots.Add(slot);
 
                 slot.Frame = frame;
+                slot.Frame.Presented = true;
                 slot.HasFrame = true;
                 serial = ++slot.Submitted;
             }

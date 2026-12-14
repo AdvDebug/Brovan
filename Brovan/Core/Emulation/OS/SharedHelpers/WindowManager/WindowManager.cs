@@ -880,6 +880,9 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
         public bool Blend;
         public uint BlendFunction;
 
+        // Blit only. A frame drawn as DWM would draw it.
+        public bool Presented;
+
         // Copy only. Read from the same surface as it was before the copy.
         public int SourceX;
         public int SourceY;
