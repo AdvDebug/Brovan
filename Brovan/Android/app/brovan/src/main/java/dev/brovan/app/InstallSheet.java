@@ -3,12 +3,15 @@ package dev.brovan.app;
 import android.Manifest;
 import android.content.Context;
 import android.content.pm.PackageManager;
+import android.content.res.ColorStateList;
 import android.graphics.Bitmap;
 import android.os.Build;
+import android.text.SpannableStringBuilder;
+import android.text.Spanned;
 import android.text.format.Formatter;
+import android.text.style.ForegroundColorSpan;
 import android.view.LayoutInflater;
 import android.view.View;
-import android.widget.Button;
 import android.widget.ImageView;
 import android.widget.TextView;
 
@@ -17,14 +20,16 @@ import androidx.appcompat.app.AppCompatActivity;
 import androidx.appcompat.widget.SwitchCompat;
 import androidx.lifecycle.Lifecycle;
 
+import com.google.android.material.button.MaterialButton;
+
 import org.json.JSONException;
 import org.json.JSONObject;
 
 import java.io.File;
-import java.util.ArrayDeque;
 import java.util.concurrent.ExecutorService;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
-/** The sheet that asks before a store game downloads: sizes, free space and the Wi-Fi rule. */
 final class InstallSheet {
 
     private static final String PREFERENCES = "store_downloads";
@@ -54,47 +59,73 @@ final class InstallSheet {
 
     static void showUpdate(AppCompatActivity activity, StoreAccounts accounts, ExecutorService worker, Library library,
                            Program program, Runnable queued) {
-        StoreDownloads.Entry entry = new StoreDownloads.Entry();
-        entry.store = program.store();
-        entry.app = program.storeApp();
-        entry.space = program.storeNamespace();
-        entry.item = program.storeItem();
-        entry.title = program.name();
+        StoreDownloads.Entry entry = StoreDownloads.Entry.fromProgram(program);
         entry.kind = StoreDownloads.KIND_UPDATE;
-        entry.directory = program.directory().getName();
         open(activity, accounts, worker, library, entry, null, program, queued);
     }
 
     private static void open(AppCompatActivity activity, StoreAccounts accounts, ExecutorService worker, Library library,
                              StoreDownloads.Entry entry, Bitmap cover, Program updating, Runnable queued) {
         View content = LayoutInflater.from(activity).inflate(R.layout.dialog_store_install, null, false);
-        Theming.apply(content, Palette.defaults(), new Settings(activity).palette());
+        Palette palette = new Settings(activity).palette();
+        Theming.apply(content, Palette.defaults(), palette);
         ((TextView) content.findViewById(R.id.install_title)).setText(updating == null ? entry.title
                 : activity.getString(R.string.update_title, entry.title));
+        SpannableStringBuilder note = new SpannableStringBuilder(activity.getString(R.string.install_note)).append('\n');
+        int untested = note.length();
+        note.append(activity.getString(R.string.install_untested));
+        note.setSpan(new ForegroundColorSpan(activity.getColor(R.color.log_warn)), untested, note.length(),
+                Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        ((TextView) content.findViewById(R.id.install_note)).setText(note);
+        ImageView coverView = content.findViewById(R.id.install_cover);
+        coverView.setClipToOutline(true);
         if (cover != null) {
-            ((ImageView) content.findViewById(R.id.install_cover)).setImageBitmap(cover);
+            coverView.setImageBitmap(cover);
+        } else {
+            coverView.setVisibility(View.GONE);
         }
         TextView version = content.findViewById(R.id.install_version);
         TextView sizes = content.findViewById(R.id.install_sizes);
         TextView status = content.findViewById(R.id.install_status);
-        TextView check = content.findViewById(R.id.install_check);
+        MaterialButton check = content.findViewById(R.id.install_check);
+        int text = palette.get(Palette.Role.TEXT_PRIMARY);
+        check.setStrokeColor(ColorStateList.valueOf((text & 0x00FFFFFF) | 0x66000000));
         SwitchCompat wifi = content.findViewById(R.id.install_wifi);
 
+        MaterialButton install = content.findViewById(R.id.install_go);
+        install.setText(updating == null ? R.string.install_button : R.string.update_button);
+        install.setBackgroundTintList(ColorStateList.valueOf(palette.get(Palette.Role.ACCENT)));
+        install.setTextColor(palette.get(Palette.Role.ON_ACCENT));
+        MaterialButton cancel = content.findViewById(R.id.install_cancel);
+        cancel.setTextColor(palette.get(Palette.Role.TEXT_SECONDARY));
         AlertDialog dialog = Theming.dialog(activity)
                 .setView(content)
-                .setNegativeButton(android.R.string.cancel, null)
-                .setPositiveButton(updating == null ? R.string.install_button : R.string.update_button, null)
                 .create();
         Sheet sheet = new Sheet(activity, accounts, worker, library, dialog, entry, updating, version, sizes, status,
-                check, wifi, queued);
-        dialog.setOnShowListener(shown -> dialog.getButton(AlertDialog.BUTTON_POSITIVE)
-                .setOnClickListener(button -> sheet.install()));
+                check, wifi, install, queued);
+        install.setOnClickListener(button -> sheet.install());
+        cancel.setOnClickListener(button -> dialog.dismiss());
         check.setOnClickListener(view -> sheet.check());
         dialog.show();
-        sheet.start();
+        sheet.start(cover == null ? coverView : null);
     }
 
-    /** One sheet's size check. Main thread only. */
+    private static final Pattern EPIC_BUILD =
+            Pattern.compile("\\+\\+[^+]+\\+([A-Za-z]+)-([0-9][0-9.]*)-CL-([0-9]+)-([A-Za-z0-9]+)");
+
+    private static String versionLabel(Context context, String version, boolean withStore) {
+        Matcher build = EPIC_BUILD.matcher(version);
+        if (build.matches()) {
+            String release = build.group(1) + "\u00A0" + build.group(2);
+            String details = "CL\u00A0" + build.group(3) + " \u00B7 " + build.group(4);
+            return withStore ? context.getString(R.string.install_release, release, details)
+                    : release + " \u00B7 " + details;
+        }
+        String label = version.replace("-", "\u2011").replace("+", "+\u200B");
+        return withStore ? context.getString(R.string.install_version, label) : label;
+    }
+
+    // Main thread only.
     private static final class Sheet {
         private final AppCompatActivity activity;
         private final StoreAccounts accounts;
@@ -107,8 +138,9 @@ final class InstallSheet {
         private final TextView version;
         private final TextView sizes;
         private final TextView status;
-        private final TextView check;
+        private final MaterialButton check;
         private final SwitchCompat wifi;
+        private final MaterialButton install;
         private final Runnable queued;
         private boolean checking;
         private boolean costShown;
@@ -118,7 +150,7 @@ final class InstallSheet {
 
         Sheet(AppCompatActivity activity, StoreAccounts accounts, ExecutorService worker, Library library, AlertDialog dialog,
               StoreDownloads.Entry entry, Program updating, TextView version, TextView sizes, TextView status,
-              TextView check, SwitchCompat wifi, Runnable queued) {
+              MaterialButton check, SwitchCompat wifi, MaterialButton install, Runnable queued) {
             this.activity = activity;
             this.accounts = accounts;
             this.worker = worker;
@@ -131,19 +163,27 @@ final class InstallSheet {
             this.status = status;
             this.check = check;
             this.wifi = wifi;
+            this.install = install;
             this.queued = queued;
         }
 
-        void start() {
-            installButton().setEnabled(false);
+        void start(ImageView missingCover) {
+            install.setEnabled(false);
             check.setVisibility(View.GONE);
             wifi.setEnabled(false);
             worker.execute(() -> {
                 StoreDownloads.Entry partial = StoreDownloads.find(activity, entry.store, entry.app);
+                String url = updating != null && partial != null ? partial.cover : entry.cover;
+                Bitmap cached = missingCover == null ? null
+                        : StoreGameAdapter.cachedCover(new File(activity.getCacheDir(), "covers"), url);
                 boolean wifiOnly = savedWifiOnly(activity);
                 activity.runOnUiThread(() -> {
                     if (!dialog.isShowing() || activity.isDestroyed()) {
                         return;
+                    }
+                    if (cached != null) {
+                        missingCover.setImageBitmap(cached);
+                        missingCover.setVisibility(View.VISIBLE);
                     }
                     wifi.setChecked(wifiOnly);
                     if (partial != null && partial.finishing()) {
@@ -164,7 +204,7 @@ final class InstallSheet {
         private void enqueue() {
             entry.wifiOnly = wifi.isChecked();
             askForNotifications(activity);
-            installButton().setEnabled(false);
+            install.setEnabled(false);
             worker.execute(() -> {
                 activity.getSharedPreferences(PREFERENCES, Context.MODE_PRIVATE).edit()
                         .putBoolean(KEY_WIFI_ONLY, entry.wifiOnly).apply();
@@ -176,7 +216,7 @@ final class InstallSheet {
                     if (problem != 0) {
                         status.setText(problem);
                         status.setVisibility(View.VISIBLE);
-                        installButton().setEnabled(problem != R.string.update_finish_first);
+                        install.setEnabled(problem != R.string.update_finish_first);
                         return;
                     }
                     dialog.dismiss();
@@ -202,7 +242,7 @@ final class InstallSheet {
                 return;
             }
             checking = true;
-            installButton().setEnabled(false);
+            install.setEnabled(false);
             check.setVisibility(View.GONE);
             status.setVisibility(View.GONE);
             sizes.setVisibility(View.VISIBLE);
@@ -238,17 +278,17 @@ final class InstallSheet {
                 return;
             }
             String installed = updating == null ? "" : updating.storeVersion();
-            version.setText(installed.isEmpty()
-                    ? activity.getString(R.string.install_version, reply.optString("version"))
-                    : activity.getString(R.string.update_versions, installed, reply.optString("version")));
+            String latest = versionLabel(activity, reply.optString("version"), installed.isEmpty());
+            version.setText(installed.isEmpty() ? latest
+                    : activity.getString(R.string.update_versions, versionLabel(activity, installed, false), latest));
             if (reply.optBoolean("needsCheck")) {
                 long listBytes = reply.optLong("manifestBytes", -1);
                 sizes.setText(listBytes > 0
-                        ? activity.getString(R.string.install_check_cost, Formatter.formatShortFileSize(activity, listBytes))
+                        ? activity.getString(R.string.install_check_cost, size(activity, listBytes))
                         : activity.getString(R.string.install_check_cost_unknown));
                 costShown = true;
                 check.setVisibility(View.VISIBLE);
-                installButton().setEnabled(true);
+                install.setEnabled(true);
                 return;
             }
             entry.downloadBytes = reply.optLong("downloadBytes");
@@ -265,7 +305,7 @@ final class InstallSheet {
             }
             worker.execute(() -> {
                 long free = usableSpace(root == null ? library.storeDirectory(entry.store, entry.app, "new") : root);
-                long present = root == null || update ? 0 : treeSize(root);
+                long present = root == null || update ? 0 : Library.folderBytes(root);
                 activity.runOnUiThread(() -> sized(needed, free, present));
             });
         }
@@ -275,29 +315,26 @@ final class InstallSheet {
                 return;
             }
             sizes.setText(activity.getString(R.string.install_sizes,
-                    Formatter.formatShortFileSize(activity, entry.downloadBytes),
-                    Formatter.formatShortFileSize(activity, needed),
-                    Formatter.formatShortFileSize(activity, free)));
+                    size(activity, entry.downloadBytes), size(activity, needed), size(activity, free)));
             long missing = Math.max(0, needed - present) + SPACE_MARGIN - free;
             if (missing > 0) {
                 installWhenChecked = false;
-                status.setText(activity.getString(R.string.install_no_space, Formatter.formatShortFileSize(activity, missing)));
+                status.setText(activity.getString(R.string.install_no_space, size(activity, missing)));
                 status.setVisibility(View.VISIBLE);
                 return;
             }
             fits = true;
-            installButton().setEnabled(true);
-            boolean install = installWhenChecked;
+            install.setEnabled(true);
+            boolean requested = installWhenChecked;
             installWhenChecked = false;
-            // A download starts its job from the foreground only.
-            if (install && !warnFirst && activity.getLifecycle().getCurrentState().isAtLeast(Lifecycle.State.RESUMED)) {
+            if (requested && !warnFirst && activity.getLifecycle().getCurrentState().isAtLeast(Lifecycle.State.RESUMED)) {
                 enqueue();
             }
         }
+    }
 
-        private Button installButton() {
-            return dialog.getButton(AlertDialog.BUTTON_POSITIVE);
-        }
+    private static String size(Context context, long bytes) {
+        return Formatter.formatShortFileSize(context, bytes).replace(' ', '\u00A0');
     }
 
     private static long usableSpace(File root) {
@@ -306,27 +343,6 @@ final class InstallSheet {
             existing = existing.getParentFile();
         }
         return existing == null ? 0 : existing.getUsableSpace();
-    }
-
-    // Bytes a resumed install already holds, so a half-finished download is not asked for its whole size again.
-    private static long treeSize(File root) {
-        long total = 0;
-        ArrayDeque<File> pending = new ArrayDeque<>();
-        pending.add(root);
-        while (!pending.isEmpty()) {
-            File[] children = pending.poll().listFiles();
-            if (children == null) {
-                continue;
-            }
-            for (File child : children) {
-                if (child.isDirectory()) {
-                    pending.add(child);
-                } else {
-                    total += child.length();
-                }
-            }
-        }
-        return total;
     }
 
     private static void askForNotifications(AppCompatActivity activity) {

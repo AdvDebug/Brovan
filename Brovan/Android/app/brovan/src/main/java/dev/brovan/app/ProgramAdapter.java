@@ -1,5 +1,6 @@
 package dev.brovan.app;
 
+import android.content.Context;
 import android.content.res.ColorStateList;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
@@ -9,19 +10,25 @@ import android.graphics.ColorFilter;
 import android.graphics.Paint;
 import android.graphics.PixelFormat;
 import android.graphics.Rect;
+import android.graphics.RectF;
+import android.graphics.Typeface;
+import android.graphics.drawable.ColorDrawable;
 import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
+import android.graphics.drawable.LayerDrawable;
 import android.os.Handler;
 import android.os.Looper;
-import android.text.format.DateUtils;
+import android.util.AttributeSet;
 import android.util.LruCache;
 import android.view.LayoutInflater;
 import android.view.View;
 import android.view.ViewGroup;
+import android.widget.FrameLayout;
 import android.widget.ImageView;
 import android.widget.TextView;
 
 import androidx.annotation.NonNull;
+import androidx.core.graphics.ColorUtils;
 import androidx.recyclerview.widget.RecyclerView;
 
 import com.google.android.material.card.MaterialCardView;
@@ -31,14 +38,17 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.nio.charset.StandardCharsets;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
+import java.util.function.Consumer;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
@@ -51,6 +61,9 @@ final class ProgramAdapter extends RecyclerView.Adapter<ProgramAdapter.Holder> {
         void onActions(Program program);
 
         boolean unprotected(Program program);
+
+        default void onFocused(Program program) {
+        }
     }
 
     enum Style {
@@ -59,7 +72,7 @@ final class ProgramAdapter extends RecyclerView.Adapter<ProgramAdapter.Holder> {
         LIST(2, R.string.library_style_list, R.drawable.ic_style_list, R.layout.item_app_row, 0, 56, 16f, 0f),
         CAROUSEL(4, R.string.library_style_carousel, R.drawable.ic_style_carousel, R.layout.item_app_hero, 0, 0, 26f, 1f),
         SHELF(5, R.string.library_style_shelf, R.drawable.ic_style_shelf, R.layout.item_app_tile, 0, 0, 16f, 0.52f),
-        CONSOLE(6, R.string.library_style_grid, R.drawable.ic_style_grid, R.layout.item_app_console, 132, 0, 13f, 0f);
+        CONSOLE(6, R.string.library_style_grid, R.drawable.ic_style_grid, R.layout.item_app_console, 132, 0, 15f, 0f);
 
         // Saved values stay stable across releases; a value with no style opens as List.
         private final int saved;
@@ -132,6 +145,14 @@ final class ProgramAdapter extends RecyclerView.Adapter<ProgramAdapter.Holder> {
 
 
     private static final LruCache<String, Bitmap> icons = new LruCache<>(64);
+    private static final LruCache<String, Bitmap> covers = new LruCache<String, Bitmap>(12 << 20) {
+        @Override
+        protected int sizeOf(String key, Bitmap value) {
+            return value.getByteCount();
+        }
+    };
+    private static final LruCache<String, Integer> tints = new LruCache<>(256);
+    private static final LruCache<String, Boolean> darkIcons = new LruCache<>(256);
     private static final Set<String> withoutIcon = new HashSet<>();
     private static final Set<String> fullBleed = ConcurrentHashMap.newKeySet();
     private static final String FULL_BLEED_SUFFIX = ".full.png";
@@ -141,6 +162,8 @@ final class ProgramAdapter extends RecyclerView.Adapter<ProgramAdapter.Holder> {
     // SIID_APPLICATION, the icon the shell gives an executable that has none.
     private static final int STOCK_APPLICATION_ICON = 15;
     private static final float ICON_INSET = 0.14f;
+    private static final int SHARP_ICON_LIMIT_PX = 256;
+    private static final int BADGE_RESERVE_DP = 2 * (8 + 28 + 12);
     private static final float STOCK_ICON_INSET = 0.22f;
     private static final int STOCK_ICON_ALPHA = 230;
     private static volatile Bitmap stockIcon;
@@ -149,6 +172,8 @@ final class ProgramAdapter extends RecyclerView.Adapter<ProgramAdapter.Holder> {
     private final List<Program> all = new ArrayList<>();
     private final List<Program> visible = new ArrayList<>();
     private final Set<String> loading = new HashSet<>();
+    private final Set<String> coversLoading = new HashSet<>();
+    private final Set<String> coversMissing = new HashSet<>();
     private final Handler main = new Handler(Looper.getMainLooper());
 
     private final File iconCache;
@@ -158,6 +183,8 @@ final class ProgramAdapter extends RecyclerView.Adapter<ProgramAdapter.Holder> {
 
     private Style style = Style.GRID;
     private String query = "";
+    private Map<String, String> coverUrls = new HashMap<>();
+    private File coverDirectory;
 
     ProgramAdapter(File iconCache, File stockIcons, Palette palette, Listener listener) {
         this.iconCache = iconCache;
@@ -178,6 +205,172 @@ final class ProgramAdapter extends RecyclerView.Adapter<ProgramAdapter.Holder> {
         applyQuery();
     }
 
+    void covers(File directory, Map<String, String> urls) {
+        if (directory.equals(coverDirectory) && urls.equals(coverUrls)) {
+            return;
+        }
+        coverDirectory = directory;
+        coverUrls = urls;
+        coversMissing.clear();
+        notifyDataSetChanged();
+    }
+
+    void coverReady(String url) {
+        if (!coversMissing.remove(url)) {
+            return;
+        }
+        notifyCoverChanged(url);
+    }
+
+    private void notifyCoverChanged(String url) {
+        for (int position = 0; position < visible.size(); position++) {
+            if (url.equals(coverUrl(visible.get(position)))) {
+                notifyItemChanged(position);
+            }
+        }
+    }
+
+    Bitmap memoryIcon(Program program) {
+        return icons.get(iconKey(program));
+    }
+
+    String coverUrl(Program program) {
+        String url = coverUrls.get(program.id());
+        return url == null ? "" : url;
+    }
+
+    Bitmap cachedCover(String url) {
+        return url.isEmpty() ? null : covers.get(url);
+    }
+
+    void loadCover(String url, Consumer<Bitmap> done) {
+        Bitmap ready = cachedCover(url);
+        if (ready != null || url.isEmpty() || coverDirectory == null) {
+            done.accept(ready);
+            return;
+        }
+        File directory = coverDirectory;
+        LOADER.execute(() -> {
+            Bitmap loaded = StoreGameAdapter.cachedCover(directory, url);
+            main.post(() -> {
+                if (loaded != null) {
+                    covers.put(url, loaded);
+                }
+                done.accept(loaded);
+            });
+        });
+    }
+
+    Bitmap cachedIcon(Program program) {
+        String key = iconKey(program);
+        Bitmap ready = icons.get(key);
+        if (ready == null && !withoutIcon.contains(key)) {
+            ready = icon(program, key, false);
+            if (ready != null) {
+                icons.put(key, ready);
+            }
+        }
+        return ready;
+    }
+
+    Bitmap stockIcon() {
+        return stockIcon;
+    }
+
+    int tint(Program program, Bitmap icon) {
+        String key = iconKey(program);
+        Integer known = tints.get(key);
+        if (known != null) {
+            return known;
+        }
+        int tint = icon == null || icon == stockIcon ? 0 : tintOf(icon);
+        if (icon != null) {
+            tints.put(key, tint);
+        }
+        return tint;
+    }
+
+    static Bitmap sharpIcon(Bitmap icon, int plate) {
+        int side = Math.max(icon.getWidth(), icon.getHeight());
+        int factor = side > 0 ? Math.min(plate, SHARP_ICON_LIMIT_PX) / side : 0;
+        if (factor < 2) {
+            return icon;
+        }
+        return Bitmap.createScaledBitmap(icon, icon.getWidth() * factor, icon.getHeight() * factor, false);
+    }
+
+    boolean darkIcon(Program program, Bitmap icon) {
+        String key = iconKey(program);
+        Boolean known = darkIcons.get(key);
+        if (known != null) {
+            return known;
+        }
+        boolean dark = icon != null && icon != stockIcon && icon.hasAlpha() && !fullBleed.contains(key)
+                && meanLuminance(icon) < 0.2;
+        if (icon != null) {
+            darkIcons.put(key, dark);
+        }
+        return dark;
+    }
+
+    private static double meanLuminance(Bitmap icon) {
+        Bitmap small = Bitmap.createScaledBitmap(icon, 12, 12, true);
+        double sum = 0;
+        int count = 0;
+        for (int y = 0; y < 12; y++) {
+            for (int x = 0; x < 12; x++) {
+                int pixel = small.getPixel(x, y);
+                if ((pixel >>> 24) >= 128) {
+                    sum += ColorUtils.calculateLuminance(pixel | 0xFF000000);
+                    count++;
+                }
+            }
+        }
+        if (small != icon) {
+            small.recycle();
+        }
+        return count == 0 ? 1 : sum / count;
+    }
+
+    static Drawable darkBacking(float density) {
+        GradientDrawable backing = new GradientDrawable();
+        backing.setGradientType(GradientDrawable.RADIAL_GRADIENT);
+        backing.setGradientRadius(56 * density);
+        backing.setColors(new int[]{0xFF74747C, 0xFF74747C, 0x0074747C}, new float[]{0f, 30f / 56f, 1f});
+        backing.setDither(true);
+        return backing;
+    }
+
+    static int tintOf(Bitmap icon) {
+        Bitmap small = Bitmap.createScaledBitmap(icon, 12, 12, true);
+        long red = 0, green = 0, blue = 0, weight = 0;
+        float[] hsv = new float[3];
+        for (int y = 0; y < 12; y++) {
+            for (int x = 0; x < 12; x++) {
+                int pixel = small.getPixel(x, y);
+                if ((pixel >>> 24) < 128) {
+                    continue;
+                }
+                Color.colorToHSV(pixel, hsv);
+                int w = 1 + Math.round(hsv[1] * 8);
+                red += (long) Color.red(pixel) * w;
+                green += (long) Color.green(pixel) * w;
+                blue += (long) Color.blue(pixel) * w;
+                weight += w;
+            }
+        }
+        if (small != icon) {
+            small.recycle();
+        }
+        if (weight == 0) {
+            return 0;
+        }
+        Color.RGBToHSV((int) (red / weight), (int) (green / weight), (int) (blue / weight), hsv);
+        hsv[2] = hsv[1] < 0.1f ? 0.3f : 0.7f;
+        hsv[1] = Math.min(hsv[1], 0.6f);
+        return Color.HSVToColor(hsv);
+    }
+
     void setStyle(Style value) {
         style = value;
         notifyDataSetChanged();
@@ -194,15 +387,6 @@ final class ProgramAdapter extends RecyclerView.Adapter<ProgramAdapter.Holder> {
 
     Program at(int position) {
         return position >= 0 && position < visible.size() ? visible.get(position) : null;
-    }
-
-    int positionOf(String id) {
-        for (int i = 0; i < visible.size(); i++) {
-            if (visible.get(i).id().equals(id)) {
-                return i;
-            }
-        }
-        return RecyclerView.NO_POSITION;
     }
 
     boolean isLibraryEmpty() {
@@ -255,23 +439,31 @@ final class ProgramAdapter extends RecyclerView.Adapter<ProgramAdapter.Holder> {
         holder.name.setTextSize(style.nameSize);
         boolean failed = !program.lastFailure().isEmpty();
         boolean unprotected = listener.unprotected(program);
-        long started = style == Style.CONSOLE ? program.lastStarted() : 0;
         boolean update = program.updateAvailable();
-        holder.detail.setVisibility(failed || unprotected || update || started > 0 ? View.VISIBLE : View.GONE);
+        boolean store = style != Style.CONSOLE && StoreAccounts.EPIC.equals(program.store());
+        boolean status = failed || unprotected || update || store;
+        holder.detail.setVisibility(status ? View.VISIBLE : View.GONE);
+        if (holder.source != null) {
+            bindSource(holder.source, program.store(), palette);
+        }
         if (failed || unprotected) {
             holder.detail.setText(failed ? R.string.program_last_run_failed : R.string.program_protection_off);
             holder.detail.setTextColor(palette.get(Palette.Role.WARNING));
         } else if (update) {
             holder.detail.setText(R.string.update_mark);
             holder.detail.setTextColor(palette.get(Palette.Role.ACCENT));
-        } else if (started > 0) {
-            holder.detail.setText(holder.detail.getContext().getString(R.string.gaming_played,
-                    DateUtils.getRelativeTimeSpanString(started, System.currentTimeMillis(), DateUtils.MINUTE_IN_MILLIS)));
+        } else if (store) {
+            holder.detail.setText(R.string.gaming_tab_epic);
             holder.detail.setTextColor(palette.get(Palette.Role.TEXT_SECONDARY));
         }
         if (style == Style.CONSOLE) {
             showFocus(holder, holder.itemView.hasFocus());
-            holder.itemView.setOnFocusChangeListener((view, focused) -> showFocus(holder, focused));
+            holder.itemView.setOnFocusChangeListener((view, focused) -> {
+                showFocus(holder, focused);
+                if (focused) {
+                    listener.onFocused(program);
+                }
+            });
         }
         if (holder.actions != null) {
             holder.actions.setOnClickListener(view -> listener.onActions(program));
@@ -305,7 +497,100 @@ final class ProgramAdapter extends RecyclerView.Adapter<ProgramAdapter.Holder> {
             holder.play.setOnClickListener(view -> listener.onLaunch(program));
         }
 
+        if (style == Style.CONSOLE) {
+            bindConsoleArt(holder, program, key);
+        } else {
+            bindIcon(holder, program, key);
+        }
+    }
+
+    private void bindConsoleArt(Holder holder, Program program, String key) {
+        String url = coverUrl(program);
+        Bitmap cover = cachedCover(url);
+        if (cover == null && !url.isEmpty() && coverDirectory != null && !coversMissing.contains(url)
+                && coversLoading.add(url)) {
+            loadCover(url, loaded -> {
+                coversLoading.remove(url);
+                if (loaded == null) {
+                    coversMissing.add(url);
+                    return;
+                }
+                notifyCoverChanged(url);
+            });
+        }
+        ViewGroup.LayoutParams params = holder.icon.getLayoutParams();
+        int iconSize = holder.icon.getResources().getDimensionPixelSize(R.dimen.console_icon_size);
+        int size = cover != null ? ViewGroup.LayoutParams.MATCH_PARENT : iconSize;
+        if (params.width != size) {
+            params.width = size;
+            params.height = size;
+            holder.icon.setLayoutParams(params);
+        }
+        holder.icon.setClipToOutline(cover == null);
+        if (cover != null) {
+            holder.icon.setScaleType(ImageView.ScaleType.CENTER_CROP);
+            holder.icon.setImageAlpha(255);
+            holder.icon.setImageTintList(null);
+            holder.icon.setImageBitmap(cover);
+            holder.frame.setBackground(artBackdrop(palette, 0));
+            return;
+        }
         bindIcon(holder, program, key);
+        Bitmap shown = icons.get(key);
+        if (shown != null && shown == stockIcon) {
+            holder.icon.setImageAlpha(255);
+            holder.icon.setPadding(0, 0, 0, 0);
+            holder.icon.setImageDrawable(monogram(program.name()));
+        }
+        Drawable backdrop = artBackdrop(palette, shown != null && shown == stockIcon
+                ? nameTint(program.name()) : tint(program, shown));
+        holder.frame.setBackground(darkIcon(program, shown) ? new LayerDrawable(new Drawable[]{backdrop,
+                darkBacking(holder.frame.getResources().getDisplayMetrics().density)}) : backdrop);
+    }
+
+    static int nameTint(String name) {
+        int hash = 0x811C9DC5;
+        for (char c : name.toLowerCase(Locale.ROOT).toCharArray()) {
+            hash = (hash ^ c) * 0x01000193;
+        }
+        float hue = 45f * Integer.remainderUnsigned(hash, 8);
+        return Color.HSVToColor(new float[]{hue, 0.45f, 0.7f});
+    }
+
+    Drawable monogram(String name) {
+        return monogram(palette, name);
+    }
+
+    static Drawable monogram(Palette palette, String name) {
+        int text = palette.get(Palette.Role.TEXT_PRIMARY) & 0x00FFFFFF;
+        int outline = palette.get(Palette.Role.OUTLINE);
+        return new Monogram(name, outline, text | 0xD9000000, ColorUtils.blendARGB(outline, text | 0xFF000000, 0.08f));
+    }
+
+    static boolean colourless(int tint) {
+        float[] hsv = new float[3];
+        Color.colorToHSV(tint, hsv);
+        return hsv[1] < 0.1f;
+    }
+
+    static Drawable glow(Palette palette, float radius) {
+        GradientDrawable glow = new GradientDrawable();
+        glow.setGradientType(GradientDrawable.RADIAL_GRADIENT);
+        glow.setGradientRadius(radius);
+        glow.setColors(new int[]{ColorUtils.setAlphaComponent(palette.get(Palette.Role.TEXT_PRIMARY), 0x0F), 0});
+        glow.setDither(true);
+        return glow;
+    }
+
+    static Drawable artBackdrop(Palette palette, int tint) {
+        int base = palette.get(Palette.Role.SURFACE_VARIANT);
+        if (tint == 0) {
+            return new ColorDrawable(base);
+        }
+        GradientDrawable wash = new GradientDrawable(GradientDrawable.Orientation.TL_BR, null);
+        wash.setColors(new int[]{(tint & 0x00FFFFFF) | 0x59000000, tint & 0x00FFFFFF}, new float[]{0f, 0.7f});
+        return new LayerDrawable(new Drawable[]{
+                new ColorDrawable(base), wash});
     }
 
     @Override
@@ -318,10 +603,8 @@ final class ProgramAdapter extends RecyclerView.Adapter<ProgramAdapter.Holder> {
     }
 
     static void showConsoleFocus(View item, View play, Palette palette, boolean focused) {
-        if (item instanceof MaterialCardView) {
-            MaterialCardView card = (MaterialCardView) item;
-            card.setStrokeColor(palette.get(Palette.Role.ACCENT));
-            card.setStrokeWidth(focused ? Math.round(2 * card.getResources().getDisplayMetrics().density) : 0);
+        if (item.getParent() instanceof View) {
+            ((View) item.getParent()).invalidate();
         }
         if (play != null) {
             play.setBackgroundTintList(ColorStateList.valueOf(palette.get(Palette.Role.ACCENT)));
@@ -378,7 +661,6 @@ final class ProgramAdapter extends RecyclerView.Adapter<ProgramAdapter.Holder> {
     }
 
     private void bindIcon(Holder holder, Program program, String key) {
-        holder.key = key;
 
         Bitmap ready = icons.get(key);
         if (ready == null && !loading.contains(key) && !withoutIcon.contains(key)) {
@@ -546,6 +828,54 @@ final class ProgramAdapter extends RecyclerView.Adapter<ProgramAdapter.Holder> {
         }
     }
 
+    static Drawable sourceGlyph(Context context, String store, Palette palette) {
+        if (StoreAccounts.EPIC.equals(store)) {
+            return context.getDrawable(R.drawable.ic_store_epic);
+        }
+        if (!store.isEmpty()) {
+            return null;
+        }
+        Drawable desktop = context.getDrawable(R.drawable.ic_source_desktop).mutate();
+        desktop.setTint(palette.get(Palette.Role.TEXT_PRIMARY));
+        return desktop;
+    }
+
+    static void bindSource(ImageView view, String store, Palette palette) {
+        Drawable glyph = sourceGlyph(view.getContext(), store, palette);
+        view.setVisibility(glyph == null ? View.GONE : View.VISIBLE);
+        view.setImageDrawable(glyph);
+        view.setContentDescription(glyph == null ? null : view.getContext().getString(
+                StoreAccounts.EPIC.equals(store) ? R.string.source_epic : R.string.source_manual));
+    }
+
+    static final class FocusRing extends RecyclerView.ItemDecoration {
+        private final Paint ring = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final float outset;
+        private final RectF bounds = new RectF();
+
+        FocusRing(Palette palette, float density) {
+            float width = 3 * density;
+            ring.setStyle(Paint.Style.STROKE);
+            ring.setStrokeWidth(width);
+            ring.setColor(palette.get(Palette.Role.ACCENT));
+            outset = 2 * density + width / 2;
+        }
+
+        @Override
+        public void onDrawOver(@NonNull Canvas canvas, @NonNull RecyclerView parent, @NonNull RecyclerView.State state) {
+            View focused = parent.getFocusedChild();
+            if (!(focused instanceof MaterialCardView) || !focused.isFocused()) {
+                return;
+            }
+            float radius = ((MaterialCardView) focused).getRadius() + outset;
+            bounds.set(focused.getLeft() + focused.getTranslationX() - outset,
+                    focused.getTop() + focused.getTranslationY() - outset,
+                    focused.getRight() + focused.getTranslationX() + outset,
+                    focused.getBottom() + focused.getTranslationY() + outset);
+            canvas.drawRoundRect(bounds, radius, radius, ring);
+        }
+    }
+
     static final class Holder extends RecyclerView.ViewHolder {
         final View art;
         final ImageView icon;
@@ -553,8 +883,8 @@ final class ProgramAdapter extends RecyclerView.Adapter<ProgramAdapter.Holder> {
         final TextView detail;
         final View play;
         final View actions;
-
-        String key;
+        final View frame;
+        final ImageView source;
 
         Holder(View view) {
             super(view);
@@ -564,6 +894,39 @@ final class ProgramAdapter extends RecyclerView.Adapter<ProgramAdapter.Holder> {
             detail = view.findViewById(R.id.detail);
             play = view.findViewById(R.id.play);
             actions = view.findViewById(R.id.actions);
+            frame = view.findViewById(R.id.cover_frame);
+            source = view.findViewById(R.id.source);
+            if (frame != null) {
+                GradientDrawable outline = new GradientDrawable();
+                outline.setCornerRadius(14 * view.getResources().getDisplayMetrics().density);
+                outline.setColor(0);
+                icon.setBackground(outline);
+            }
+        }
+    }
+
+    public static final class CoverFrame extends FrameLayout {
+        private View icon;
+
+        public CoverFrame(Context context, AttributeSet attributes) {
+            super(context, attributes);
+        }
+
+        @Override
+        protected void onFinishInflate() {
+            super.onFinishInflate();
+            icon = findViewById(R.id.icon);
+        }
+
+        @Override
+        protected void onMeasure(int widthSpec, int heightSpec) {
+            int width = MeasureSpec.getSize(widthSpec);
+            super.onMeasure(widthSpec, MeasureSpec.makeMeasureSpec(width * 9 / 16, MeasureSpec.EXACTLY));
+            int clear = width - Math.round(BADGE_RESERVE_DP * getResources().getDisplayMetrics().density);
+            if (icon != null && icon.getLayoutParams().width > 0 && icon.getMeasuredWidth() > clear) {
+                int side = MeasureSpec.makeMeasureSpec(Math.max(0, clear), MeasureSpec.EXACTLY);
+                icon.measure(side, side);
+            }
         }
     }
 
@@ -571,13 +934,40 @@ final class ProgramAdapter extends RecyclerView.Adapter<ProgramAdapter.Holder> {
 
         private final Paint tile = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Paint glyph = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint border = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final String letter;
 
         Monogram(String name) {
-            letter = initial(name);
-            tile.setColor(monogramColor(name));
-            glyph.setColor(0xFFF2F5FA);
+            this(name, monogramColor(name), 0xFFF2F5FA, 0);
+        }
+
+        Monogram(String name, int tileColor, int glyphColor, int borderColor) {
+            letter = borderColor == 0 ? initial(name) : initials(name);
+            tile.setColor(tileColor);
+            glyph.setColor(glyphColor);
             glyph.setTextAlign(Paint.Align.CENTER);
+            glyph.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+            border.setColor(borderColor);
+            border.setStyle(Paint.Style.STROKE);
+        }
+
+        private static String initials(String name) {
+            String[] words = name.trim().split("[^\\p{L}\\p{N}]+");
+            StringBuilder letters = new StringBuilder();
+            for (String word : words) {
+                if (!word.isEmpty() && letters.length() < 2) {
+                    letters.append(Character.toUpperCase(word.charAt(0)));
+                }
+            }
+            if (letters.length() == 1 && words.length > 0) {
+                for (String word : words) {
+                    if (word.length() > 1) {
+                        letters.append(Character.toUpperCase(word.charAt(1)));
+                        break;
+                    }
+                }
+            }
+            return letters.length() == 0 ? "?" : letters.toString();
         }
 
         private static String initial(String name) {
@@ -595,8 +985,14 @@ final class ProgramAdapter extends RecyclerView.Adapter<ProgramAdapter.Holder> {
             Rect bounds = getBounds();
             float radius = bounds.width() * 0.26f;
             canvas.drawRoundRect(bounds.left, bounds.top, bounds.right, bounds.bottom, radius, radius, tile);
+            if (border.getColor() != 0) {
+                float width = Math.max(1f, bounds.width() / 96f);
+                border.setStrokeWidth(width);
+                canvas.drawRoundRect(bounds.left + width / 2, bounds.top + width / 2, bounds.right - width / 2,
+                        bounds.bottom - width / 2, radius, radius, border);
+            }
 
-            glyph.setTextSize(bounds.height() * 0.52f);
+            glyph.setTextSize(bounds.height() * (letter.length() > 1 ? 0.40f : 0.52f));
             float baseline = bounds.exactCenterY() - (glyph.descent() + glyph.ascent()) / 2f;
             canvas.drawText(letter, bounds.exactCenterX(), baseline, glyph);
         }
@@ -605,12 +1001,14 @@ final class ProgramAdapter extends RecyclerView.Adapter<ProgramAdapter.Holder> {
         public void setAlpha(int alpha) {
             tile.setAlpha(alpha);
             glyph.setAlpha(alpha);
+            border.setAlpha(alpha);
         }
 
         @Override
         public void setColorFilter(ColorFilter filter) {
             tile.setColorFilter(filter);
             glyph.setColorFilter(filter);
+            border.setColorFilter(filter);
         }
 
         @Override

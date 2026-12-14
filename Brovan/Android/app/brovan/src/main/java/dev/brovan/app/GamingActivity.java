@@ -1,24 +1,46 @@
 package dev.brovan.app;
 
+import android.content.Context;
 import android.content.Intent;
+import android.content.res.ColorStateList;
+import android.graphics.Bitmap;
+import android.graphics.Rect;
+import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
+import android.graphics.drawable.LayerDrawable;
+import android.graphics.drawable.StateListDrawable;
 import android.hardware.input.InputManager;
 import android.os.Bundle;
 import android.text.Editable;
+import android.text.Spannable;
+import android.text.SpannableStringBuilder;
 import android.text.TextWatcher;
+import android.text.format.DateUtils;
+import android.text.style.ForegroundColorSpan;
+import android.util.Log;
+import android.view.Gravity;
 import android.view.InputDevice;
 import android.view.KeyEvent;
+import android.view.LayoutInflater;
 import android.view.View;
+import android.view.ViewGroup;
 import android.view.inputmethod.InputMethodManager;
 import android.widget.EditText;
+import android.widget.ImageView;
+import android.widget.PopupWindow;
 import android.widget.TextView;
-import android.util.Log;
 
 import androidx.appcompat.app.AppCompatActivity;
 import androidx.core.graphics.ColorUtils;
+import androidx.annotation.NonNull;
+import androidx.lifecycle.Lifecycle;
+import androidx.recyclerview.widget.ConcatAdapter;
 import androidx.recyclerview.widget.GridLayoutManager;
+import androidx.recyclerview.widget.LinearLayoutManager;
 import androidx.recyclerview.widget.RecyclerView;
+import androidx.recyclerview.widget.SimpleItemAnimator;
 
+import com.google.android.material.button.MaterialButton;
 import com.google.android.material.snackbar.Snackbar;
 
 import org.json.JSONException;
@@ -27,6 +49,7 @@ import org.json.JSONObject;
 import java.io.File;
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -35,17 +58,18 @@ import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
-/** The gaming mode home: the user's games as covers, playable with touch or a controller. */
 public class GamingActivity extends AppCompatActivity implements InputManager.InputDeviceListener {
 
     private static final int CARD_DP = 160;
     private static final int TAB_ALL = 0;
     private static final int TAB_EPIC = 1;
     private static final int MAX_EPIC_BATCHES = 250;
+    private static final int MAX_RECENT = 10;
     private static final String STATE_TAB = "tab";
 
     private static final String TAG = "BrovanGaming";
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
+    private final ExecutorService sizer = Executors.newSingleThreadExecutor();
 
     private Settings settings;
     private Palette palette;
@@ -53,13 +77,23 @@ public class GamingActivity extends AppCompatActivity implements InputManager.In
     private ProgramActions actions;
     private ProgramImport programImport;
     private ProgramAdapter adapter;
+    private ProgramAdapter recentAdapter;
+    private TopAdapter allTop;
+    private TopAdapter epicTop;
+    private ConcatAdapter allPage;
+    private ConcatAdapter epicPage;
+    private TopHolder heroHolder;
+    private PopupWindow iconName;
+    private Program hero;
+    private long newestStarted;
+    private Bitmap heroIconSource;
+    private Bitmap heroIconScaled;
     private RecyclerView games;
     private GridLayoutManager grid;
     private View empty;
     private TextView emptyTitle;
     private TextView emptyBody;
     private View emptyAdd;
-    private TextView count;
     private EditText search;
     private View hints;
     private InputManager inputs;
@@ -74,7 +108,9 @@ public class GamingActivity extends AppCompatActivity implements InputManager.In
     private boolean epicIncomplete;
     private int epicBatches;
     private boolean resumed;
-    private TextView downloadsChip;
+    private View downloadsBox;
+    private TextView downloadsBadge;
+    private Map<String, StoreDownloads.Entry> epicEntries = new HashMap<>();
     private final Map<String, Program> epicInstalled = new HashMap<>();
     private final Set<String> epicFinished = new HashSet<>();
     private final Runnable updatesChanged = StoreUpdates.redrawOnChange(this, () -> {
@@ -103,6 +139,7 @@ public class GamingActivity extends AppCompatActivity implements InputManager.In
         super.onCreate(savedInstanceState);
         setContentView(R.layout.activity_gaming);
         Theming.apply(this, Palette.defaults(), palette);
+        Theming.fullScreen(this, findViewById(R.id.gaming_root));
 
         worker.execute(() -> GuestAssets.deploy(this));
 
@@ -134,7 +171,6 @@ public class GamingActivity extends AppCompatActivity implements InputManager.In
             }
         });
 
-        count = findViewById(R.id.gaming_count);
         empty = findViewById(R.id.gaming_empty);
         emptyTitle = findViewById(R.id.gaming_empty_title);
         emptyBody = findViewById(R.id.gaming_empty_body);
@@ -149,31 +185,94 @@ public class GamingActivity extends AppCompatActivity implements InputManager.In
             tabs[i].setOnClickListener(chip -> selectTab(index, true));
         }
         accounts = new StoreAccounts(this, worker);
-        epicAdapter = new StoreGameAdapter(new File(getCacheDir(), "covers"), palette, this::openEpicGame);
-        downloadsChip = findViewById(R.id.gaming_downloads);
-        downloadsChip.setOnClickListener(chip -> startActivity(new Intent(this, DownloadsActivity.class)));
-
-        adapter = new ProgramAdapter(new File(getCacheDir(), "icons"),
-                GuestAssets.systemResource(this, "imageres.dll.mun"), palette, new ProgramAdapter.Listener() {
+        epicAdapter = new StoreGameAdapter(new File(getCacheDir(), "covers"), palette, new StoreGameAdapter.Listener() {
             @Override
-            public void onLaunch(Program program) {
-                launch(program);
+            public void onOpen(StoreGameAdapter.Game game) {
+                openEpicGame(game);
             }
 
             @Override
-            public void onActions(Program program) {
-                openOptions(program);
+            public void onActions(StoreGameAdapter.Game game) {
+                epicActions(game);
             }
 
             @Override
-            public boolean unprotected(Program program) {
-                return new ProgramSettings(library, program, settings).unprotected();
+            public void onCover(String url) {
+                adapter.coverReady(url);
+                recentAdapter.coverReady(url);
+                if (heroHolder != null && hero != null && url.equals(recentAdapter.coverUrl(hero))) {
+                    bindHero(heroHolder, hero);
+                }
             }
         });
+        downloadsBox = findViewById(R.id.gaming_downloads_box);
+        downloadsBadge = findViewById(R.id.gaming_downloads_badge);
+        findViewById(R.id.gaming_downloads).setOnClickListener(button -> startActivity(new Intent(this, DownloadsActivity.class)));
+
+        adapter = new ProgramAdapter(new File(getCacheDir(), "icons"),
+                GuestAssets.systemResource(this, "imageres.dll.mun"), palette, programListener(false));
         adapter.setStyle(ProgramAdapter.Style.CONSOLE);
-        grid = new GridLayoutManager(this, columns());
+        recentAdapter = new ProgramAdapter(new File(getCacheDir(), "icons"),
+                GuestAssets.systemResource(this, "imageres.dll.mun"), palette, programListener(true));
+        recentAdapter.setStyle(ProgramAdapter.Style.CONSOLE);
+        recentAdapter.registerAdapterDataObserver(new RecyclerView.AdapterDataObserver() {
+            @Override
+            public void onItemRangeChanged(int start, int count) {
+                if (isDestroyed() || heroHolder == null || hero == null || heroHolder.shown != hero
+                        || heroHolder.cover.getVisibility() == View.VISIBLE) {
+                    return;
+                }
+                for (int position = start; position < start + count; position++) {
+                    Program changed = recentAdapter.at(position);
+                    if (changed != null && changed.id().equals(hero.id())) {
+                        if (recentAdapter.memoryIcon(hero) != heroIconSource) {
+                            bindHero(heroHolder, hero);
+                        }
+                        return;
+                    }
+                }
+            }
+        });
+        allTop = new TopAdapter(true);
+        epicTop = new TopAdapter(false);
+        allPage = new ConcatAdapter(allTop, adapter);
+        epicPage = new ConcatAdapter(epicTop, epicAdapter);
+        grid = new GridLayoutManager(this, columns()) {
+            @Override
+            public boolean requestChildRectangleOnScreen(@NonNull RecyclerView parent, @NonNull View child,
+                                                         @NonNull Rect rect, boolean immediate, boolean focusedChildVisible) {
+                if (games.getAdapter() == allPage && getPosition(child) == 0 && allTop.getItemCount() > 0
+                        && heroHolder != null && rect.top < heroHolder.hero.getBottom()) {
+                    if (parent.computeVerticalScrollOffset() > 0) {
+                        scrollToPositionWithOffset(0, 0);
+                    }
+                    return true;
+                }
+                return super.requestChildRectangleOnScreen(parent, child, rect, immediate, focusedChildVisible);
+            }
+        };
+        grid.setSpanSizeLookup(new GridLayoutManager.SpanSizeLookup() {
+            @Override
+            public int getSpanSize(int position) {
+                boolean epic = games.getAdapter() == epicPage;
+                int top = (epic ? epicTop : allTop).getItemCount();
+                boolean wide = position < top || epic && epicAdapter.isSection(position - top);
+                return wide ? grid.getSpanCount() : 1;
+            }
+        });
         games.setLayoutManager(grid);
-        games.setAdapter(adapter);
+        games.addItemDecoration(new ProgramAdapter.FocusRing(palette, getResources().getDisplayMetrics().density));
+        ((SimpleItemAnimator) games.getItemAnimator()).setSupportsChangeAnimations(false);
+        View headerLine = findViewById(R.id.gaming_header_line);
+        View headerShade = findViewById(R.id.gaming_header_shade);
+        games.addOnScrollListener(new RecyclerView.OnScrollListener() {
+            @Override
+            public void onScrolled(@NonNull RecyclerView list, int dx, int dy) {
+                int shown = list.canScrollVertically(-1) ? View.VISIBLE : View.INVISIBLE;
+                headerLine.setVisibility(shown);
+                headerShade.setVisibility(shown);
+            }
+        });
 
         findViewById(R.id.gaming_add).setOnClickListener(button -> programImport.show());
         emptyAdd.setOnClickListener(button -> {
@@ -184,7 +283,12 @@ public class GamingActivity extends AppCompatActivity implements InputManager.In
             }
         });
         findViewById(R.id.gaming_menu).setOnClickListener(button -> showMenu());
+        findViewById(R.id.gaming_pad).setOnClickListener(button -> showMenu());
         findViewById(R.id.gaming_search_toggle).setOnClickListener(button -> toggleSearch());
+        for (int id : new int[]{R.id.gaming_pad, R.id.gaming_downloads, R.id.gaming_search_toggle, R.id.gaming_add,
+                R.id.gaming_menu}) {
+            findViewById(id).setOnFocusChangeListener((icon, focused) -> showIconName(icon, focused));
+        }
         bindSearch();
 
         inputs = getSystemService(InputManager.class);
@@ -227,6 +331,7 @@ public class GamingActivity extends AppCompatActivity implements InputManager.In
     @Override
     protected void onPause() {
         super.onPause();
+        showIconName(null, false);
         resumed = false;
         if (inputs != null) {
             inputs.unregisterInputDeviceListener(this);
@@ -238,6 +343,7 @@ public class GamingActivity extends AppCompatActivity implements InputManager.In
     protected void onDestroy() {
         super.onDestroy();
         worker.shutdownNow();
+        sizer.shutdownNow();
         if (epicAdapter != null) {
             epicAdapter.shutdown();
         }
@@ -281,9 +387,15 @@ public class GamingActivity extends AppCompatActivity implements InputManager.In
                 return true;
             }
             case KeyEvent.KEYCODE_BUTTON_X: {
+                if (event.getRepeatCount() != 0) {
+                    return true;
+                }
                 Program program = focusedProgram();
-                if (program != null && event.getRepeatCount() == 0) {
+                StoreGameAdapter.Game game = program == null ? focusedEpicGame() : null;
+                if (program != null) {
                     openOptions(program);
+                } else if (game != null) {
+                    epicActions(game);
                 }
                 return true;
             }
@@ -316,6 +428,35 @@ public class GamingActivity extends AppCompatActivity implements InputManager.In
             return;
         }
         super.onBackPressed();
+    }
+
+    private ProgramAdapter.Listener programListener(boolean recentRow) {
+        return new ProgramAdapter.Listener() {
+            @Override
+            public void onLaunch(Program program) {
+                launch(program);
+            }
+
+            @Override
+            public void onActions(Program program) {
+                openOptions(program);
+            }
+
+            @Override
+            public boolean unprotected(Program program) {
+                return new ProgramSettings(library, program, settings).unprotected();
+            }
+
+            @Override
+            public void onFocused(Program program) {
+                if (recentRow && program != hero) {
+                    hero = program;
+                    if (heroHolder != null) {
+                        bindHero(heroHolder, hero);
+                    }
+                }
+            }
+        };
     }
 
     private void render() {
@@ -355,9 +496,12 @@ public class GamingActivity extends AppCompatActivity implements InputManager.In
             }
         }
         adapter.submit(shown);
+        showRecent(shown);
+        showCovers();
+        measureInstalled();
         showEmptyState();
         if (tab == TAB_ALL && !focusPlaced) {
-            focusLastPlayed(shown);
+            focusStart();
         }
         if (fullRefresh) {
             epicAdapter.installed(new HashSet<>(epicInstalled.keySet()));
@@ -391,9 +535,12 @@ public class GamingActivity extends AppCompatActivity implements InputManager.In
         if (newlyDone) {
             render();
         }
-        downloadsChip.setVisibility(epic.isEmpty() && active == 0 ? View.GONE : View.VISIBLE);
-        downloadsChip.setText(active == 0 ? getString(R.string.downloads_title) : getString(R.string.downloads_chip, active));
+        downloadsBox.setVisibility(epic.isEmpty() && active == 0 ? View.GONE : View.VISIBLE);
+        downloadsBadge.setVisibility(active == 0 ? View.GONE : View.VISIBLE);
+        downloadsBadge.setText(Integer.toString(active));
+        epicEntries = epic;
         epicAdapter.downloads(epic);
+        showCovers();
     }
 
     private void fillOlderInstalls(List<StoreGameAdapter.Game> games) {
@@ -423,6 +570,21 @@ public class GamingActivity extends AppCompatActivity implements InputManager.In
         });
     }
 
+    private StoreGameAdapter.Game focusedEpicGame() {
+        View focused = getCurrentFocus();
+        View card = focused == null || tab != TAB_EPIC ? null : games.findContainingItemView(focused);
+        return card == null ? null : epicAdapter.at(games.getChildAdapterPosition(card) - epicTop.getItemCount());
+    }
+
+    private void epicActions(StoreGameAdapter.Game game) {
+        Program installed = epicInstalled.get(game.app);
+        if (installed != null) {
+            openOptions(installed);
+        } else {
+            openEpicGame(game);
+        }
+    }
+
     private void openEpicGame(StoreGameAdapter.Game game) {
         Program installed = epicInstalled.get(game.app);
         if (installed != null) {
@@ -439,8 +601,9 @@ public class GamingActivity extends AppCompatActivity implements InputManager.In
     }
 
     private void showEmptyState() {
+        allTop.refresh();
+        epicTop.refresh();
         int shown = tab == TAB_EPIC ? epicAdapter.getItemCount() : adapter.getItemCount();
-        count.setText(shown == 0 ? "" : Integer.toString(shown));
         boolean none = shown == 0;
         empty.setVisibility(none ? View.VISIBLE : View.GONE);
         emptyNote.setVisibility(View.GONE);
@@ -487,13 +650,22 @@ public class GamingActivity extends AppCompatActivity implements InputManager.In
         for (int i = 0; i < tabs.length; i++) {
             boolean selected = i == tab;
             tabs[i].setTextColor(palette.get(selected ? Palette.Role.ACCENT : Palette.Role.TEXT_SECONDARY));
+            float density = getResources().getDisplayMetrics().density;
+            int fill = selected ? ColorUtils.setAlphaComponent(palette.get(Palette.Role.ACCENT), 0x2E) : 0;
             GradientDrawable pill = new GradientDrawable();
-            pill.setCornerRadius(16 * getResources().getDisplayMetrics().density);
-            pill.setColor(selected ? ColorUtils.setAlphaComponent(palette.get(Palette.Role.ACCENT), 0x2E) : 0);
-            tabs[i].setBackground(pill);
+            pill.setCornerRadius(16 * density);
+            pill.setColor(fill);
+            GradientDrawable ring = new GradientDrawable();
+            ring.setCornerRadius(16 * density);
+            ring.setColor(fill);
+            ring.setStroke(Math.round(2 * density), palette.get(Palette.Role.ACCENT));
+            StateListDrawable background = new StateListDrawable();
+            background.addState(new int[]{android.R.attr.state_focused}, ring);
+            background.addState(new int[]{}, pill);
+            tabs[i].setBackground(background);
         }
         emptyBody.setVisibility(View.VISIBLE);
-        games.setAdapter(tab == TAB_EPIC ? epicAdapter : adapter);
+        games.setAdapter(tab == TAB_EPIC ? epicPage : allPage);
         showEmptyState();
         if (tab == TAB_EPIC && byUser) {
             loadEpic(true);
@@ -538,6 +710,7 @@ public class GamingActivity extends AppCompatActivity implements InputManager.In
         if (reply.optBoolean("ok")) {
             List<StoreGameAdapter.Game> games = StoreGameAdapter.parse(reply);
             epicAdapter.submit(games);
+            showCovers();
             fillOlderInstalls(games);
             if (reply.optInt("unresolved") > 0 && resumed && tab == TAB_EPIC && !epicRefreshPending
                     && ++epicBatches <= MAX_EPIC_BATCHES) {
@@ -559,26 +732,74 @@ public class GamingActivity extends AppCompatActivity implements InputManager.In
         }
     }
 
-    private void focusLastPlayed(List<Program> shown) {
-        Program last = null;
+    private void showRecent(List<Program> shown) {
+        List<Program> played = new ArrayList<>();
         for (Program program : shown) {
-            if (last == null || program.lastStarted() > last.lastStarted()) {
-                last = program;
+            if (program.lastStarted() > 0) {
+                played.add(program);
             }
         }
-        if (last == null) {
-            return;
+        played.sort(Comparator.comparingLong(Program::lastStarted).reversed());
+        List<Program> recent = new ArrayList<>(played.subList(0, Math.min(MAX_RECENT, played.size())));
+        Program next = recent.isEmpty() ? null : recent.get(0);
+        long newest = next == null ? 0 : next.lastStarted();
+        boolean launched = newest > newestStarted;
+        newestStarted = Math.max(newestStarted, newest);
+        if (hero != null && !launched) {
+            for (Program program : recent) {
+                if (program.id().equals(hero.id())) {
+                    next = program;
+                    break;
+                }
+            }
         }
-        int position = adapter.positionOf(last.id());
-        if (position == RecyclerView.NO_POSITION) {
-            return;
+        hero = next;
+        recentAdapter.submit(recent);
+    }
+
+    private void measureInstalled() {
+        List<Program> programs = new ArrayList<>(epicInstalled.values());
+        sizer.execute(() -> {
+            Map<String, Long> sizes = new HashMap<>();
+            for (Program program : programs) {
+                sizes.put(program.storeApp(), Library.installedBytes(program));
+            }
+            runOnUiThread(() -> {
+                if (!isDestroyed()) {
+                    epicAdapter.sizes(sizes);
+                }
+            });
+        });
+    }
+
+    private void showCovers() {
+        Map<String, String> urls = new HashMap<>();
+        for (Program program : epicInstalled.values()) {
+            String url = epicAdapter.coverOf(program.storeApp());
+            StoreDownloads.Entry entry = epicEntries.get(program.storeApp());
+            if (url.isEmpty() && entry != null) {
+                url = entry.cover;
+            }
+            if (!url.isEmpty()) {
+                urls.put(program.id(), url);
+            }
         }
+        File directory = new File(getCacheDir(), "covers");
+        adapter.covers(directory, urls);
+        recentAdapter.covers(directory, urls);
+    }
+
+    private void focusStart() {
         focusPlaced = true;
-        games.scrollToPosition(position);
+        games.scrollToPosition(0);
         games.post(() -> {
-            RecyclerView.ViewHolder holder = games.findViewHolderForAdapterPosition(position);
-            if (holder != null) {
-                holder.itemView.requestFocus();
+            if (heroHolder != null && heroHolder.hero.getVisibility() == View.VISIBLE) {
+                heroHolder.play.requestFocus();
+                return;
+            }
+            RecyclerView.ViewHolder first = games.findViewHolderForAdapterPosition(allTop.getItemCount());
+            if (first != null) {
+                first.itemView.requestFocus();
             }
         });
     }
@@ -588,11 +809,170 @@ public class GamingActivity extends AppCompatActivity implements InputManager.In
         if (focused == null || tab != TAB_ALL) {
             return null;
         }
+        if (heroHolder != null) {
+            if (focused == heroHolder.play || focused == heroHolder.options) {
+                return hero;
+            }
+            View tile = heroHolder.recent.findContainingItemView(focused);
+            if (tile != null) {
+                return recentAdapter.at(heroHolder.recent.getChildAdapterPosition(tile));
+            }
+        }
         View card = games.findContainingItemView(focused);
         if (card == null) {
             return null;
         }
-        return adapter.at(games.getChildAdapterPosition(card));
+        return adapter.at(games.getChildAdapterPosition(card) - allTop.getItemCount());
+    }
+
+    private Program epicHero() {
+        Program pick = null;
+        for (Program program : epicInstalled.values()) {
+            if (pick == null || program.lastStarted() > pick.lastStarted()
+                    || program.lastStarted() == pick.lastStarted() && program.name().compareToIgnoreCase(pick.name()) < 0) {
+                pick = program;
+            }
+        }
+        return pick;
+    }
+
+    private void bindTop(TopHolder holder, boolean home) {
+        Program top = home ? hero : epicHero();
+        boolean showHero = top != null && search.getText().length() == 0;
+        holder.hero.setVisibility(showHero ? View.VISIBLE : View.GONE);
+        holder.recentLabel.setVisibility(home && showHero ? View.VISIBLE : View.GONE);
+        holder.recent.setVisibility(home && showHero ? View.VISIBLE : View.GONE);
+        holder.section.setVisibility(home ? View.VISIBLE : View.GONE);
+        if (home) {
+            holder.section.setText(sectionLabel(this, palette, R.string.gaming_all_games, adapter.getItemCount()));
+            heroHolder = holder;
+            if (holder.recent.getAdapter() != recentAdapter) {
+                holder.recent.setAdapter(recentAdapter);
+            }
+            sizeRecent(holder);
+        }
+        if (showHero) {
+            bindHero(holder, top);
+        }
+    }
+
+    static CharSequence sectionLabel(Context context, Palette palette, int title, int count) {
+        SpannableStringBuilder label = new SpannableStringBuilder(context.getString(title));
+        int start = label.length();
+        label.append(" \u00B7 ").append(Integer.toString(count));
+        label.setSpan(new ForegroundColorSpan(palette.get(Palette.Role.TEXT_SECONDARY)), start, label.length(),
+                Spannable.SPAN_EXCLUSIVE_EXCLUSIVE);
+        return label;
+    }
+
+    private void styleHeroButtons(TopHolder holder) {
+        float density = getResources().getDisplayMetrics().density;
+        MaterialButton options = (MaterialButton) holder.options;
+        int text = palette.get(Palette.Role.TEXT_PRIMARY);
+        options.setStrokeWidth(Math.round(density));
+        options.setStrokeColor(ColorStateList.valueOf(ColorUtils.setAlphaComponent(text, 0x66)));
+        options.setBackgroundTintList(ColorStateList.valueOf(
+                ColorUtils.setAlphaComponent(palette.get(Palette.Role.BACKGROUND), 0x99)));
+        options.setTextColor(text);
+    }
+
+    private void sizeRecent(TopHolder holder) {
+        int width = games.getWidth() - games.getPaddingStart() - games.getPaddingEnd();
+        if (width <= 0) {
+            games.post(() -> {
+                if (games.getWidth() > 0 && heroHolder == holder) {
+                    sizeRecent(holder);
+                }
+            });
+            return;
+        }
+        int tile = width / grid.getSpanCount() - Math.round(12 * getResources().getDisplayMetrics().density);
+        if (holder.row.tileWidth != tile) {
+            holder.row.tileWidth = tile;
+            holder.recent.setAdapter(null);
+            holder.recent.setAdapter(recentAdapter);
+        }
+    }
+
+    private void bindHero(TopHolder holder, Program program) {
+        holder.shown = program;
+        holder.name.setText(program.name());
+        CharSequence when = program.lastStarted() > 0
+                ? getString(R.string.gaming_played, DateUtils.getRelativeTimeSpanString(program.lastStarted(),
+                        System.currentTimeMillis(), DateUtils.MINUTE_IN_MILLIS))
+                : getString(R.string.gaming_not_played);
+        SpannableStringBuilder detail = new SpannableStringBuilder(when);
+        Drawable source = ProgramAdapter.sourceGlyph(this, program.store(), palette);
+        if (source != null) {
+            float density = getResources().getDisplayMetrics().density;
+            int height = Math.round((StoreAccounts.EPIC.equals(program.store()) ? 18 : 20) * density);
+            LayerDrawable box = new LayerDrawable(new Drawable[]{source});
+            box.setLayerSize(0, Math.round(height * (float) source.getIntrinsicWidth() / source.getIntrinsicHeight()),
+                    height);
+            box.setLayerGravity(0, Gravity.CENTER);
+            int side = Math.round(20 * density);
+            box.setBounds(0, 0, side, side);
+            source = box;
+        }
+        holder.detail.setCompoundDrawablesRelative(source, null, null, null);
+        boolean failed = !program.lastFailure().isEmpty();
+        if (failed || program.updateAvailable()) {
+            detail.append(" \u00B7 ");
+            int start = detail.length();
+            detail.append(getString(failed ? R.string.program_last_run_failed : R.string.update_mark));
+            detail.setSpan(new ForegroundColorSpan(palette.get(failed ? Palette.Role.WARNING : Palette.Role.ACCENT)),
+                    start, detail.length(), Spannable.SPAN_EXCLUSIVE_EXCLUSIVE);
+        }
+        holder.detail.setText(detail);
+        holder.play.setOnClickListener(button -> launch(program));
+        holder.options.setOnClickListener(button -> openOptions(program));
+
+        String url = recentAdapter.coverUrl(program);
+        Bitmap cover = recentAdapter.cachedCover(url);
+        showHeroArt(holder, program, cover);
+        if (cover == null && !url.isEmpty()) {
+            recentAdapter.loadCover(url, loaded -> {
+                if (loaded != null && holder.shown == program) {
+                    showHeroArt(holder, program, loaded);
+                }
+            });
+        }
+    }
+
+    private void showHeroArt(TopHolder holder, Program program, Bitmap cover) {
+        int background = palette.get(Palette.Role.SURFACE);
+        if (cover != null) {
+            holder.cover.setVisibility(View.VISIBLE);
+            holder.cover.setImageBitmap(cover);
+            GradientDrawable seam = new GradientDrawable(GradientDrawable.Orientation.LEFT_RIGHT,
+                    new int[]{background, ColorUtils.setAlphaComponent(background, 0)});
+            seam.setDither(true);
+            holder.seam.setBackground(seam);
+            holder.icon.setVisibility(View.GONE);
+            holder.glow.setBackground(null);
+            holder.backdrop.setBackgroundColor(background);
+            return;
+        }
+        Bitmap icon = recentAdapter.cachedIcon(program);
+        holder.cover.setVisibility(View.GONE);
+        holder.cover.setImageDrawable(null);
+        holder.seam.setBackground(null);
+        holder.icon.setVisibility(View.VISIBLE);
+        holder.icon.setImageTintList(null);
+        boolean realIcon = icon != null && icon != recentAdapter.stockIcon();
+        holder.icon.setBackground(realIcon ? holder.plate : null);
+        if (realIcon) {
+            if (icon != heroIconSource) {
+                heroIconSource = icon;
+                heroIconScaled = ProgramAdapter.sharpIcon(icon, holder.icon.getLayoutParams().width);
+            }
+            holder.icon.setImageBitmap(heroIconScaled);
+        } else {
+            holder.icon.setImageDrawable(recentAdapter.monogram(program.name()));
+        }
+        holder.backdrop.setBackgroundColor(palette.get(Palette.Role.SURFACE));
+        holder.glow.setBackground(realIcon && ProgramAdapter.colourless(recentAdapter.tint(program, icon))
+                ? ProgramAdapter.glow(palette, 160 * getResources().getDisplayMetrics().density) : null);
     }
 
     private void bindSearch() {
@@ -636,6 +1016,63 @@ public class GamingActivity extends AppCompatActivity implements InputManager.In
         startActivity(GameOptionsActivity.intentFor(this, program));
     }
 
+    private void showIconName(View icon, boolean focused) {
+        if (iconName != null) {
+            iconName.dismiss();
+            iconName = null;
+        }
+        if (!focused || icon.isInTouchMode() || !getLifecycle().getCurrentState().isAtLeast(Lifecycle.State.RESUMED)) {
+            return;
+        }
+        if (!icon.isAttachedToWindow() || icon.getWindowToken() == null || icon.isLayoutRequested()) {
+            icon.post(() -> showIconName(icon, icon.hasFocus()));
+            return;
+        }
+        float density = getResources().getDisplayMetrics().density;
+        TextView pill = new TextView(this);
+        pill.setText(icon.getContentDescription());
+        Drawable glyph = ((ImageView) icon).getDrawable().getConstantState().newDrawable(getResources()).mutate();
+        int glyphSize = Math.round(16 * density);
+        glyph.setBounds(0, 0, glyphSize, glyphSize);
+        glyph.setTint(palette.get(Palette.Role.TEXT_PRIMARY));
+        pill.setCompoundDrawablesRelative(glyph, null, null, null);
+        pill.setCompoundDrawablePadding(Math.round(8 * density));
+        pill.setTextColor(palette.get(Palette.Role.TEXT_PRIMARY));
+        pill.setTextSize(12);
+        pill.setGravity(Gravity.CENTER);
+        pill.setMinHeight(Math.round(24 * density));
+        int pad = Math.round(8 * density);
+        pill.setPadding(pad, Math.round(4 * density), pad, Math.round(4 * density));
+        GradientDrawable shape = new GradientDrawable();
+        shape.setColor(palette.get(Palette.Role.SURFACE));
+        shape.setStroke(Math.max(1, Math.round(density)),
+                ColorUtils.setAlphaComponent(palette.get(Palette.Role.ACCENT), 0x99));
+        shape.setCornerRadius(12 * density);
+        pill.setBackground(shape);
+        pill.measure(View.MeasureSpec.UNSPECIFIED, View.MeasureSpec.UNSPECIFIED);
+        int leftmost = Integer.MAX_VALUE;
+        int[] at = new int[2];
+        for (int id : new int[]{R.id.gaming_downloads, R.id.gaming_search_toggle, R.id.gaming_add, R.id.gaming_menu}) {
+            View each = findViewById(id);
+            if (each.isShown()) {
+                each.getLocationInWindow(at);
+                leftmost = Math.min(leftmost, at[0]);
+            }
+        }
+        icon.getLocationInWindow(at);
+        int x = Math.max(Math.round(20 * density), leftmost - Math.round(16 * density) - pill.getMeasuredWidth());
+        if (icon.getId() == R.id.gaming_pad) {
+            int[] tab = new int[2];
+            tabs[tabs.length - 1].getLocationInWindow(tab);
+            x = tab[0] + tabs[tabs.length - 1].getWidth() + Math.round(16 * density);
+        }
+        int y = at[1] + (icon.getHeight() - pill.getMeasuredHeight()) / 2;
+        iconName = new PopupWindow(pill, ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, false);
+        iconName.setTouchable(false);
+        iconName.setAnimationStyle(0);
+        iconName.showAtLocation(getWindow().getDecorView(), Gravity.NO_GRAVITY, x, y);
+    }
+
     private void showMenu() {
         startActivity(new Intent(this, GamingSettingsActivity.class));
     }
@@ -656,6 +1093,8 @@ public class GamingActivity extends AppCompatActivity implements InputManager.In
             }
         }
         hints.setVisibility(pad ? View.VISIBLE : View.GONE);
+        findViewById(R.id.gaming_pad).setVisibility(pad ? View.VISIBLE : View.GONE);
+        findViewById(R.id.gaming_pad_divider).setVisibility(pad ? View.VISIBLE : View.GONE);
     }
 
     private int columns() {
@@ -667,6 +1106,153 @@ public class GamingActivity extends AppCompatActivity implements InputManager.In
     private void snack(String message) {
         if (!isFinishing() && !isDestroyed()) {
             Snackbar.make(findViewById(R.id.gaming_root), message, Snackbar.LENGTH_LONG).show();
+        }
+    }
+
+    private final class TopAdapter extends RecyclerView.Adapter<TopHolder> {
+        private final boolean home;
+        private int count;
+
+        TopAdapter(boolean home) {
+            this.home = home;
+        }
+
+        void refresh() {
+            int wanted = (home ? adapter.getItemCount() : epicAdapter.getItemCount()) > 0 ? 1 : 0;
+            if (wanted == count) {
+                if (count == 1) {
+                    notifyItemChanged(0);
+                }
+                return;
+            }
+            count = wanted;
+            if (wanted == 1) {
+                notifyItemInserted(0);
+            } else {
+                notifyItemRemoved(0);
+            }
+        }
+
+        @Override
+        public int getItemCount() {
+            return count;
+        }
+
+        @NonNull
+        @Override
+        public TopHolder onCreateViewHolder(@NonNull ViewGroup parent, int viewType) {
+            View view = LayoutInflater.from(parent.getContext()).inflate(R.layout.view_gaming_top, parent, false);
+            Theming.apply(view, Palette.defaults(), palette);
+            TopHolder holder = new TopHolder(view, GamingActivity.this);
+            styleHeroButtons(holder);
+            return holder;
+        }
+
+        @Override
+        public void onViewRecycled(@NonNull TopHolder holder) {
+            holder.recent.setAdapter(null);
+            holder.shown = null;
+            if (heroHolder == holder) {
+                heroHolder = null;
+            }
+        }
+
+        @Override
+        public void onBindViewHolder(@NonNull TopHolder holder, int position) {
+            bindTop(holder, home);
+        }
+    }
+
+    private static final class TopHolder extends RecyclerView.ViewHolder {
+        final View hero;
+        Program shown;
+        final View backdrop;
+        final ImageView cover;
+        final View seam;
+        final View glow;
+        final ImageView icon;
+        final GradientDrawable plate;
+        final TextView name;
+        final TextView detail;
+        final View play;
+        final View options;
+        final View recentLabel;
+        final RecyclerView recent;
+        final TextView section;
+        final RowLayout row;
+
+        TopHolder(View view, GamingActivity activity) {
+            super(view);
+            hero = view.findViewById(R.id.hero);
+            backdrop = view.findViewById(R.id.hero_backdrop);
+            cover = view.findViewById(R.id.hero_cover);
+            seam = view.findViewById(R.id.hero_seam);
+            glow = view.findViewById(R.id.hero_glow);
+            icon = view.findViewById(R.id.hero_icon);
+            name = view.findViewById(R.id.hero_name);
+            detail = view.findViewById(R.id.hero_detail);
+            play = view.findViewById(R.id.hero_play);
+            options = view.findViewById(R.id.hero_options);
+            recentLabel = view.findViewById(R.id.recent_label);
+            recent = view.findViewById(R.id.recent);
+            section = view.findViewById(R.id.section_label);
+            float density = view.getResources().getDisplayMetrics().density;
+            row = new RowLayout(activity, Math.round(168 * density));
+            recent.setLayoutManager(row);
+            recent.addItemDecoration(new ProgramAdapter.FocusRing(activity.palette, density));
+            ((SimpleItemAnimator) recent.getItemAnimator()).setSupportsChangeAnimations(false);
+            plate = new GradientDrawable();
+            plate.setCornerRadius(24 * density);
+            plate.setColor(0);
+            plate.setStroke(Math.max(1, Math.round(density)), 0x33FFFFFF);
+            icon.setClipToOutline(true);
+        }
+    }
+
+    private static final class RowLayout extends LinearLayoutManager {
+        int tileWidth;
+        private int rowHeight;
+
+        RowLayout(AppCompatActivity activity, int tileWidth) {
+            super(activity, RecyclerView.HORIZONTAL, false);
+            this.tileWidth = tileWidth;
+        }
+
+        @Override
+        public boolean checkLayoutParams(RecyclerView.LayoutParams params) {
+            return params.width == tileWidth;
+        }
+
+        @Override
+        public RecyclerView.LayoutParams generateLayoutParams(ViewGroup.LayoutParams params) {
+            RecyclerView.LayoutParams sized = params instanceof ViewGroup.MarginLayoutParams
+                    ? new RecyclerView.LayoutParams((ViewGroup.MarginLayoutParams) params)
+                    : new RecyclerView.LayoutParams(params);
+            sized.width = tileWidth;
+            return sized;
+        }
+
+        @Override
+        public void measureChildWithMargins(@NonNull View child, int widthUsed, int heightUsed) {
+            super.measureChildWithMargins(child, widthUsed, heightUsed);
+            int height = child.getMeasuredHeight();
+            if (height > rowHeight) {
+                rowHeight = height;
+                postOnAnimation(this::requestLayout);
+            } else if (height < rowHeight) {
+                child.measure(View.MeasureSpec.makeMeasureSpec(child.getMeasuredWidth(), View.MeasureSpec.EXACTLY),
+                        View.MeasureSpec.makeMeasureSpec(rowHeight, View.MeasureSpec.EXACTLY));
+            }
+        }
+
+        @Override
+        public void onItemsChanged(@NonNull RecyclerView recyclerView) {
+            rowHeight = 0;
+        }
+
+        @Override
+        public void onAdapterChanged(RecyclerView.Adapter oldAdapter, RecyclerView.Adapter newAdapter) {
+            rowHeight = 0;
         }
     }
 }

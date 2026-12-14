@@ -1,6 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:app="http://schemas.android.com/apk/res-auto"
+    android:id="@+id/downloads_root"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
     android:background="@color/background"
@@ -12,7 +13,8 @@
 
     <LinearLayout
         android:layout_width="match_parent"
-        android:layout_height="48dp"
+        android:layout_height="wrap_content"
+        android:minHeight="48dp"
         android:gravity="center_vertical"
         android:orientation="horizontal">
 
@@ -20,7 +22,7 @@
             android:id="@+id/downloads_back"
             android:layout_width="44dp"
             android:layout_height="44dp"
-            android:background="@drawable/bg_icon_press"
+            android:background="@drawable/bg_focus_icon"
             android:contentDescription="@string/setup_back"
             android:padding="10dp"
             android:src="@drawable/ic_back"
@@ -30,9 +32,10 @@
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
             android:layout_marginStart="6dp"
+            android:fontFamily="sans-serif-medium"
             android:text="@string/downloads_title"
             android:textColor="@color/text_primary"
-            android:textSize="18sp" />
+            android:textSize="22sp" />
     </LinearLayout>
 
     <TextView
@@ -52,5 +55,7 @@
         android:layout_height="0dp"
         android:layout_weight="1"
         android:clipToPadding="false"
+        android:paddingStart="8dp"
+        android:paddingEnd="8dp"
         android:paddingBottom="12dp" />
 </LinearLayout>

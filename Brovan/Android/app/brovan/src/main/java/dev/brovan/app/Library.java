@@ -13,6 +13,7 @@ import android.os.storage.StorageVolume;
 import android.provider.DocumentsContract;
 import android.text.format.Formatter;
 import android.util.AtomicFile;
+import android.util.LruCache;
 
 import org.json.JSONArray;
 import org.json.JSONException;
@@ -32,6 +33,7 @@ import java.io.StringReader;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.channels.FileLock;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
@@ -47,6 +49,9 @@ import java.util.function.BooleanSupplier;
 final class Library {
 
     private static final String ROOT = "programs";
+    static final String INSTALL_STATE = ".brovan-install";
+    private static final LruCache<String, Long> installedBytes = new LruCache<>(64);
+    private static long sizeRevision;
     private static final String MANIFEST = "program.properties";
     static final String KEY_NAME = "name";
     static final String KEY_EXECUTABLE = "executable";
@@ -565,6 +570,58 @@ final class Library {
         });
     }
 
+    private static String sizeKey(String directory, String hash, String operation) {
+        return directory + "|" + hash + "|" + operation;
+    }
+
+    static long installedBytes(Program program) {
+        String key = sizeKey(program.directory().getName(), program.storeHash(), program.storeOperation());
+        long revision;
+        synchronized (installedBytes) {
+            Long known = installedBytes.get(key);
+            if (known != null) {
+                return known;
+            }
+            revision = sizeRevision;
+        }
+        long measured = walk(program.directory(), true);
+        synchronized (installedBytes) {
+            if (measured >= 0 && revision == sizeRevision) {
+                installedBytes.put(key, measured);
+            }
+        }
+        return measured;
+    }
+
+    static long folderBytes(File root) {
+        return Math.max(0, walk(root, false));
+    }
+
+    private static long walk(File root, boolean installedOnly) {
+        long total = 0;
+        boolean complete = true;
+        ArrayDeque<File> pending = new ArrayDeque<>();
+        pending.add(root);
+        while (!pending.isEmpty()) {
+            File directory = pending.poll();
+            File[] children = directory.listFiles();
+            if (children == null) {
+                complete = false;
+                continue;
+            }
+            for (File child : children) {
+                if (child.isDirectory()) {
+                    if (!installedOnly || directory != root || !INSTALL_STATE.equalsIgnoreCase(child.getName())) {
+                        pending.add(child);
+                    }
+                } else {
+                    total += child.length();
+                }
+            }
+        }
+        return complete || !installedOnly ? total : -1;
+    }
+
     // Imported folder names never contain '+', so a store game's folder cannot be an imported program's.
     File storeDirectory(String store, String app, String request) {
         return new File(root, store + "+" + sanitize(app) + "+" + request.substring(0, Math.min(8, request.length())));
@@ -773,7 +830,7 @@ final class Library {
 
     private static boolean installRecord(File path) {
         for (File part = path; part != null; part = part.getParentFile()) {
-            if (".brovan-install".equalsIgnoreCase(part.getName())) {
+            if (INSTALL_STATE.equalsIgnoreCase(part.getName())) {
                 return true;
             }
         }
@@ -857,6 +914,11 @@ final class Library {
             try {
                 Properties values = read(record(id));
                 if (token.equals(statePart(values.getProperty(KEY_STORE_STATE, ""), 2))) {
+                    synchronized (installedBytes) {
+                        sizeRevision++;
+                        installedBytes.remove(sizeKey(values.getProperty(KEY_DIRECTORY), values.getProperty(KEY_STORE_HASH, ""),
+                                values.getProperty(KEY_STORE_OPERATION, "")));
+                    }
                     values.remove(KEY_STORE_STATE);
                     write(record(id), values);
                 }
@@ -1134,8 +1196,8 @@ final class Library {
     String beginRun(String id, int pid, String reservation) throws IOException {
         return locked(() -> {
             Properties values = read(record(id));
+            Properties previous = readRun(id);
             if (!values.getProperty(KEY_STORE, "").isEmpty()) {
-                Properties previous = readRun(id);
                 String reservedHash = previous.getProperty(RUN_RESERVED_HASH, "");
                 if (reservation == null || !reservation.equals(previous.getProperty(RUN_RESERVATION))
                         || !reservedNow(previous)
@@ -1153,7 +1215,7 @@ final class Library {
             run.setProperty("pid", Integer.toString(pid));
             run.setProperty("started", Long.toString(System.currentTimeMillis()));
             run.setProperty("running", "true");
-            run.setProperty(KEY_SESSIONS, readRun(id).getProperty(KEY_SESSIONS, ""));
+            run.setProperty(KEY_SESSIONS, previous.getProperty(KEY_SESSIONS, ""));
             write(runRecord(id), run);
             return token;
         });
@@ -1277,7 +1339,7 @@ final class Library {
         });
     }
 
-    private static long parseLong(String value) {
+    static long parseLong(String value) {
         try {
             return value == null ? 0 : Long.parseLong(value);
         } catch (NumberFormatException damaged) {

@@ -1,6 +1,7 @@
 package dev.brovan.app;
 
 import android.content.Intent;
+import android.content.res.ColorStateList;
 import android.graphics.drawable.GradientDrawable;
 import android.os.Bundle;
 import android.view.LayoutInflater;
@@ -8,6 +9,7 @@ import android.view.View;
 import android.view.ViewGroup;
 import android.widget.FrameLayout;
 import android.widget.HorizontalScrollView;
+import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
@@ -24,7 +26,6 @@ import java.util.concurrent.Executors;
 import java.util.function.Consumer;
 import java.util.function.IntConsumer;
 
-/** The settings a player needs in gaming mode. Everything else stays in power user mode. */
 public class GamingSettingsActivity extends AppCompatActivity {
 
     private static final String STATE_SECTION = "section";
@@ -35,6 +36,12 @@ public class GamingSettingsActivity extends AppCompatActivity {
     private StoreAccounts accounts;
     private Palette palette;
     private FrameLayout pane;
+    private TextView sectionTitle;
+    private View headerLine;
+    private View navShade;
+    private View paneShade;
+    private ScrollView navScroll;
+    private ScrollView paneScroll;
     private TextView[] nav;
     private int section;
 
@@ -47,9 +54,16 @@ public class GamingSettingsActivity extends AppCompatActivity {
         super.onCreate(savedInstanceState);
         setContentView(R.layout.activity_gaming_settings);
         Theming.apply(this, Palette.defaults(), palette);
+        Theming.fullScreen(this, findViewById(R.id.gs_root));
 
         accounts = new StoreAccounts(this, worker);
         pane = findViewById(R.id.gs_pane);
+        sectionTitle = findViewById(R.id.gs_section_title);
+        headerLine = findViewById(R.id.gs_header_line);
+        navShade = findViewById(R.id.gs_nav_shade);
+        paneShade = findViewById(R.id.gs_pane_shade);
+        navScroll = findViewById(R.id.gs_nav_scroll);
+        navScroll.setOnScrollChangeListener((view, x, y, oldX, oldY) -> showEdges());
         nav = new TextView[]{
                 findViewById(R.id.gs_controls),
                 findViewById(R.id.gs_performance),
@@ -64,8 +78,7 @@ public class GamingSettingsActivity extends AppCompatActivity {
         findViewById(R.id.gs_back).setOnClickListener(button -> finish());
         findViewById(R.id.gs_power).setOnClickListener(item -> {
             settings.setMode(Settings.MODE_POWER);
-            startActivity(new Intent(this, MainActivity.class)
-                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TASK));
+            startActivity(MainActivity.restartHome(this));
             finish();
         });
 
@@ -92,6 +105,8 @@ public class GamingSettingsActivity extends AppCompatActivity {
         }
 
         pane.removeAllViews();
+        paneScroll = null;
+        sectionTitle.setText(nav[section].getText());
         switch (section) {
             case 0:
                 showControls();
@@ -114,6 +129,7 @@ public class GamingSettingsActivity extends AppCompatActivity {
     private void showControls() {
         LinearLayout list = list();
         View layout = row(list, R.string.program_control_layout, R.string.settings_control_layout_summary);
+        addChevron(layout, palette);
         layout.setOnClickListener(row -> startActivity(new Intent(this, ControlsActivity.class)));
         toggle(list, R.string.settings_rumble, R.string.settings_rumble_summary, settings.rumble(), settings::setRumble);
     }
@@ -150,14 +166,7 @@ public class GamingSettingsActivity extends AppCompatActivity {
             MaterialCardView chip = (MaterialCardView) LayoutInflater.from(this)
                     .inflate(R.layout.item_theme_preset, chips, false);
             ((TextView) chip.findViewById(R.id.preset_name)).setText(preset.labelId);
-            ((TextView) chip.findViewById(R.id.preset_name)).setTextColor(palette.get(Palette.Role.TEXT_PRIMARY));
-            ColorPicker.swatch(chip.findViewById(R.id.preset_background), colors.get(Palette.Role.BACKGROUND));
-            ColorPicker.swatch(chip.findViewById(R.id.preset_surface), colors.get(Palette.Role.SURFACE));
-            ColorPicker.swatch(chip.findViewById(R.id.preset_accent), colors.get(Palette.Role.ACCENT));
-            boolean current = palette.sameAs(colors);
-            chip.setCardBackgroundColor(palette.get(Palette.Role.SURFACE));
-            chip.setStrokeColor(palette.get(current ? Palette.Role.ACCENT : Palette.Role.OUTLINE));
-            chip.setStrokeWidth(dp(current ? 2 : 1));
+            Theming.paintPreset(chip, colors, palette);
             chip.setOnClickListener(card -> {
                 if (!palette.sameAs(colors)) {
                     settings.setPalette(colors);
@@ -185,6 +194,9 @@ public class GamingSettingsActivity extends AppCompatActivity {
         Theming.apply(about, Palette.defaults(), palette);
         AboutPage.bind(this, about, this::snack);
         pane.addView(about);
+        paneScroll = (ScrollView) about;
+        paneScroll.setOnScrollChangeListener((view, x, y, oldX, oldY) -> showEdges());
+        showEdges();
     }
 
     private LinearLayout list() {
@@ -192,18 +204,46 @@ public class GamingSettingsActivity extends AppCompatActivity {
         scroll.setFillViewport(true);
         LinearLayout list = new LinearLayout(this);
         list.setOrientation(LinearLayout.VERTICAL);
-        list.setPadding(dp(16), dp(12), dp(20), dp(16));
+        list.setPadding(dp(16), 0, dp(6), dp(16));
         scroll.addView(list, new ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT));
         pane.addView(scroll);
+        paneScroll = scroll;
+        scroll.setOnScrollChangeListener((view, x, y, oldX, oldY) -> showEdges());
+        showEdges();
         return list;
+    }
+
+    private void showEdges() {
+        boolean nav = navScroll.canScrollVertically(-1);
+        boolean list = paneScroll != null && paneScroll.canScrollVertically(-1);
+        navShade.setVisibility(nav ? View.VISIBLE : View.INVISIBLE);
+        paneShade.setVisibility(list ? View.VISIBLE : View.INVISIBLE);
+        headerLine.setVisibility(nav || list ? View.VISIBLE : View.INVISIBLE);
     }
 
     private View row(LinearLayout list, int title, int summary) {
         return addRow(list, palette, getString(title), getString(summary));
     }
 
+    static void addChevron(View row, Palette palette) {
+        ImageView chevron = new ImageView(row.getContext());
+        chevron.setImageResource(R.drawable.ic_chevron_right);
+        chevron.setImageTintList(ColorStateList.valueOf(palette.get(Palette.Role.TEXT_SECONDARY)));
+        ((ViewGroup) row.findViewById(R.id.setting_end)).addView(chevron);
+    }
+
     static View addRow(LinearLayout list, Palette palette, CharSequence title, CharSequence summary) {
+        if (list.getChildCount() > 0) {
+            View divider = new View(list.getContext());
+            divider.setBackgroundColor(palette.get(Palette.Role.OUTLINE));
+            LinearLayout.LayoutParams line = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT,
+                    Math.max(1, Math.round(list.getResources().getDisplayMetrics().density)));
+            int inset = Math.round(14 * list.getResources().getDisplayMetrics().density);
+            line.setMarginStart(inset);
+            line.setMarginEnd(inset);
+            list.addView(divider, line);
+        }
         View row = LayoutInflater.from(list.getContext()).inflate(R.layout.item_gaming_setting, list, false);
         Theming.apply(row, Palette.defaults(), palette);
         ((TextView) row.findViewById(R.id.setting_title)).setText(title);
@@ -226,18 +266,9 @@ public class GamingSettingsActivity extends AppCompatActivity {
     }
 
     private void choice(LinearLayout list, int title, String[] labels, int selected, IntConsumer onChange) {
-        int initial = Math.max(0, Math.min(selected, labels.length - 1));
-        View row = addRow(list, palette, getString(title), labels[initial]);
-        TextView value = row.findViewById(R.id.setting_summary);
-        value.setTag(initial);
-        row.setOnClickListener(clicked -> Theming.dialog(this)
-                .setTitle(title)
-                .setSingleChoiceItems(labels, (int) value.getTag(), (dialog, position) -> {
-                    value.setText(labels[position]);
-                    value.setTag(position);
-                    onChange.accept(position);
-                    dialog.dismiss();
-                }).setNegativeButton(android.R.string.cancel, null).show());
+        View row = addRow(list, palette, getString(title), "");
+        Theming.bindChoice(row, row.findViewById(R.id.setting_summary), labels, selected, onChange,
+                () -> Theming.dialog(this).setTitle(title));
     }
 
     private GradientDrawable selectedBackground() {

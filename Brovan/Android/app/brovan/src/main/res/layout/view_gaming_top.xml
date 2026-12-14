@@ -1,0 +1,151 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto"
+    android:layout_width="match_parent"
+    android:layout_height="wrap_content"
+    android:orientation="vertical">
+
+    <com.google.android.material.card.MaterialCardView
+        android:id="@+id/hero"
+        style="@style/Widget.Brovan.Card"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_margin="6dp"
+        app:cardCornerRadius="18dp"
+        app:strokeWidth="0dp">
+
+        <FrameLayout
+            android:id="@+id/hero_backdrop"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:minHeight="140dp">
+
+            <FrameLayout
+                android:layout_width="wrap_content"
+                android:layout_height="match_parent"
+                android:layout_gravity="end">
+
+                <ImageView
+                    android:id="@+id/hero_cover"
+                    android:layout_width="wrap_content"
+                    android:layout_height="match_parent"
+                    android:adjustViewBounds="true"
+                    android:contentDescription="@null"
+                    android:scaleType="fitCenter" />
+
+                <View
+                    android:id="@+id/hero_seam"
+                    android:layout_width="48dp"
+                    android:layout_height="match_parent"
+                    android:layout_gravity="start" />
+            </FrameLayout>
+
+            <View
+                android:id="@+id/hero_glow"
+                android:layout_width="292dp"
+                android:layout_height="match_parent"
+                android:layout_gravity="end" />
+
+            <ImageView
+                android:id="@+id/hero_icon"
+                android:layout_width="116dp"
+                android:layout_height="116dp"
+                android:layout_gravity="end|center_vertical"
+                android:layout_marginEnd="88dp"
+                android:contentDescription="@null"
+                android:scaleType="centerInside" />
+
+            <LinearLayout
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_gravity="start|center_vertical"
+                android:clipToPadding="false"
+                android:orientation="vertical"
+                android:paddingStart="24dp"
+                android:paddingEnd="24dp">
+
+                <TextView
+                    android:id="@+id/hero_name"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:fontFamily="sans-serif-medium"
+                    android:maxWidth="520dp"
+                    android:textColor="@color/text_primary"
+                    android:textSize="32sp" />
+
+                <TextView
+                    android:id="@+id/hero_detail"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="2dp"
+                    android:drawablePadding="8dp"
+                    android:gravity="center_vertical"
+                    android:maxWidth="440dp"
+                    android:textColor="@color/text_secondary"
+                    android:textSize="14sp" />
+
+                <LinearLayout
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="7dp"
+                    android:layout_marginStart="-5dp"
+                    android:orientation="horizontal">
+
+                    <FrameLayout
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:addStatesFromChildren="true"
+                        android:background="@drawable/bg_focus_ring_light"
+                        android:padding="5dp">
+
+                    <com.google.android.material.button.MaterialButton
+                        android:id="@+id/hero_play"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:minHeight="48dp"
+                        android:insetTop="0dp"
+                        android:insetBottom="0dp"
+                        android:minWidth="120dp"
+                        android:text="@string/library_play"
+                        app:icon="@drawable/ic_play" />
+                    </FrameLayout>
+
+                    <FrameLayout
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:addStatesFromChildren="true"
+                        android:background="@drawable/bg_focus_ring_accent"
+                        android:padding="5dp">
+
+                    <com.google.android.material.button.MaterialButton
+                        android:id="@+id/hero_options"
+                        style="@style/Widget.Material3.Button.OutlinedButton"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:minHeight="48dp"
+                        android:insetTop="0dp"
+                        android:insetBottom="0dp"
+                        android:textColor="@color/text_primary"
+                        android:text="@string/gaming_options" />
+                    </FrameLayout>
+                </LinearLayout>
+            </LinearLayout>
+        </FrameLayout>
+    </com.google.android.material.card.MaterialCardView>
+
+    <TextView
+        android:id="@+id/recent_label"
+        style="@style/GamingSection"
+        android:paddingTop="1dp"
+        android:text="@string/gaming_recent" />
+
+    <androidx.recyclerview.widget.RecyclerView
+        android:id="@+id/recent"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:nestedScrollingEnabled="false" />
+
+    <TextView
+        android:id="@+id/section_label"
+        style="@style/GamingSection" />
+</LinearLayout>

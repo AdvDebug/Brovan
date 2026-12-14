@@ -6,20 +6,21 @@
     android:layout_height="match_parent"
     android:background="@color/background"
     android:fitsSystemWindows="true"
-    android:orientation="horizontal">
+    android:orientation="vertical">
 
     <LinearLayout
-        android:layout_width="230dp"
-        android:layout_height="match_parent"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
         android:orientation="vertical"
         android:paddingStart="12dp"
         android:paddingTop="10dp"
         android:paddingEnd="12dp"
-        android:paddingBottom="12dp">
+        android:paddingBottom="2dp">
 
         <LinearLayout
             android:layout_width="match_parent"
-            android:layout_height="48dp"
+            android:layout_height="wrap_content"
+            android:minHeight="48dp"
             android:gravity="center_vertical"
             android:orientation="horizontal">
 
@@ -27,7 +28,7 @@
                 android:id="@+id/go_back"
                 android:layout_width="44dp"
                 android:layout_height="44dp"
-                android:background="@drawable/bg_icon_press"
+                android:background="@drawable/bg_focus_icon"
                 android:contentDescription="@string/setup_back"
                 android:padding="10dp"
                 android:src="@drawable/ic_back"
@@ -37,53 +38,165 @@
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
                 android:layout_marginStart="6dp"
+                android:fontFamily="sans-serif-medium"
                 android:text="@string/game_options_title"
                 android:textColor="@color/text_primary"
-                android:textSize="18sp" />
+                android:textSize="22sp" />
         </LinearLayout>
+    </LinearLayout>
 
-        <FrameLayout
-            android:layout_width="72dp"
-            android:layout_height="72dp"
-            android:layout_marginStart="12dp"
-            android:layout_marginTop="10dp"
-            android:background="@drawable/bg_gaming_key">
+    <View
+        android:id="@+id/go_header_line"
+        android:layout_width="match_parent"
+        android:layout_height="1dp"
+        android:layout_marginStart="20dp"
+        android:layout_marginEnd="20dp"
+        android:background="@color/outline"
+        android:visibility="invisible" />
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="0dp"
+        android:layout_weight="1"
+        android:orientation="horizontal">
+
+    <LinearLayout
+        android:layout_width="300dp"
+        android:layout_height="match_parent"
+        android:orientation="vertical">
+
+    <FrameLayout
+        android:layout_width="match_parent"
+        android:layout_height="0dp"
+        android:layout_weight="1">
+
+    <ScrollView
+        android:id="@+id/go_left_scroll"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:fillViewport="true">
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="vertical"
+        android:paddingStart="12dp"
+        android:paddingEnd="12dp"
+        android:paddingBottom="24dp">
+
+
+        <view
+            class="dev.brovan.app.ProgramAdapter$CoverFrame"
+            android:id="@+id/go_art"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginStart="8dp"
+            android:layout_marginTop="24dp"
+            android:layout_marginEnd="8dp"
+            android:background="@drawable/bg_cover_round">
+
+            <ImageView
+                android:id="@+id/go_cover"
+                android:layout_width="match_parent"
+                android:layout_height="match_parent"
+                android:contentDescription="@null"
+                android:scaleType="centerCrop"
+                android:visibility="gone" />
 
             <ImageView
                 android:id="@+id/go_icon"
-                android:layout_width="52dp"
-                android:layout_height="52dp"
+                android:layout_width="96dp"
+                android:layout_height="96dp"
                 android:layout_gravity="center"
                 android:contentDescription="@null"
-                android:scaleType="fitCenter" />
-        </FrameLayout>
+                android:scaleType="centerInside" />
+        </view>
 
         <TextView
             android:id="@+id/go_name"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginStart="12dp"
-            android:layout_marginTop="10dp"
-            android:ellipsize="end"
-            android:maxLines="2"
+            android:layout_marginStart="8dp"
+            android:layout_marginTop="12dp"
+            android:layout_marginEnd="8dp"
+            android:fontFamily="sans-serif-medium"
             android:textColor="@color/text_primary"
-            android:textSize="15sp" />
+            android:textSize="22sp" />
 
-        <Space
+        <FrameLayout
             android:layout_width="match_parent"
-            android:layout_height="0dp"
-            android:layout_weight="1" />
+            android:layout_height="wrap_content"
+            android:layout_marginStart="3dp"
+            android:layout_marginTop="7dp"
+            android:layout_marginEnd="3dp"
+            android:addStatesFromChildren="true"
+            android:background="@drawable/bg_focus_ring_light"
+            android:padding="5dp">
 
-        <TextView
+        <com.google.android.material.button.MaterialButton
+            android:id="@+id/go_play"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:minHeight="48dp"
+            android:insetTop="0dp"
+            android:insetBottom="0dp"
+            android:text="@string/library_play"
+            app:icon="@drawable/ic_play"
+            app:iconGravity="textStart" />
+        </FrameLayout>
+
+        <com.google.android.material.button.MaterialButton
             android:id="@+id/go_pin"
-            style="@style/GamingNav"
-            android:text="@string/program_add_to_home" />
+            style="@style/Widget.Material3.Button.TonalButton"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginStart="8dp"
+            android:layout_marginTop="7dp"
+            android:layout_marginEnd="8dp"
+            android:insetTop="0dp"
+            android:insetBottom="0dp"
+            android:minHeight="48dp"
+            android:text="@string/program_add_to_home"
+            app:icon="@drawable/ic_home_add"
+            app:iconGravity="textStart"
+            app:iconSize="20dp" />
 
-        <TextView
+        <com.google.android.material.button.MaterialButton
             android:id="@+id/go_remove"
-            style="@style/GamingNav"
+            style="@style/Widget.Material3.Button.OutlinedButton"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginStart="8dp"
+            android:layout_marginTop="8dp"
+            android:layout_marginEnd="8dp"
+            android:insetTop="0dp"
+            android:insetBottom="0dp"
+            android:minHeight="48dp"
             android:text="@string/library_remove"
-            android:textColor="@color/log_error" />
+            android:textColor="@color/log_error"
+            app:icon="@drawable/ic_trash"
+            app:iconGravity="textStart"
+            app:iconSize="20dp"
+            app:iconTint="@color/log_error"
+            app:strokeColor="@color/log_error" />
+    </LinearLayout>
+    </ScrollView>
+
+    <View
+        android:id="@+id/go_left_shade"
+        android:layout_width="match_parent"
+        android:layout_height="16dp"
+        android:background="@drawable/bg_header_shade"
+        android:visibility="invisible" />
+
+    <View
+        android:id="@+id/go_left_footer"
+        android:layout_width="match_parent"
+        android:layout_height="24dp"
+        android:layout_gravity="bottom"
+        android:background="@drawable/bg_footer_shade"
+        android:visibility="invisible" />
+    </FrameLayout>
     </LinearLayout>
 
     <View
@@ -91,10 +204,15 @@
         android:layout_height="match_parent"
         android:background="@color/outline" />
 
-    <ScrollView
+    <FrameLayout
         android:layout_width="0dp"
         android:layout_height="match_parent"
-        android:layout_weight="1"
+        android:layout_weight="1">
+
+    <ScrollView
+        android:id="@+id/go_right_scroll"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
         android:fillViewport="true">
 
         <LinearLayout
@@ -103,8 +221,24 @@
             android:layout_height="wrap_content"
             android:orientation="vertical"
             android:paddingStart="16dp"
-            android:paddingTop="12dp"
-            android:paddingEnd="20dp"
+            android:paddingEnd="6dp"
             android:paddingBottom="16dp" />
     </ScrollView>
+
+    <View
+        android:id="@+id/go_right_shade"
+        android:layout_width="match_parent"
+        android:layout_height="16dp"
+        android:background="@drawable/bg_header_shade"
+        android:visibility="invisible" />
+
+    <View
+        android:id="@+id/go_right_footer"
+        android:layout_width="match_parent"
+        android:layout_height="8dp"
+        android:layout_gravity="bottom"
+        android:background="@drawable/bg_footer_shade"
+        android:visibility="invisible" />
+    </FrameLayout>
+    </LinearLayout>
 </LinearLayout>

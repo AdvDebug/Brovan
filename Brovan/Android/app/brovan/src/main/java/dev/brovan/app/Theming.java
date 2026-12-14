@@ -13,6 +13,7 @@ import android.view.LayoutInflater;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.Window;
+import android.view.WindowManager;
 import android.widget.AutoCompleteTextView;
 import android.widget.ImageView;
 import android.widget.TextView;
@@ -20,8 +21,11 @@ import android.widget.TextView;
 import androidx.appcompat.app.AppCompatDelegate;
 import androidx.appcompat.widget.SwitchCompat;
 import androidx.appcompat.widget.Toolbar;
+import androidx.core.graphics.Insets;
 import androidx.core.view.LayoutInflaterCompat;
+import androidx.core.view.ViewCompat;
 import androidx.core.view.WindowCompat;
+import androidx.core.view.WindowInsetsCompat;
 import androidx.core.view.WindowInsetsControllerCompat;
 
 import com.google.android.material.appbar.AppBarLayout;
@@ -39,6 +43,8 @@ import com.google.android.material.textfield.TextInputLayout;
 import java.lang.reflect.Constructor;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.function.IntConsumer;
+import java.util.function.Supplier;
 
 final class Theming {
 
@@ -156,6 +162,28 @@ final class Theming {
         apply(window.getDecorView(), from, to);
     }
 
+    static void fullScreen(Activity activity, View root) {
+        Window window = activity.getWindow();
+        WindowManager.LayoutParams attributes = window.getAttributes();
+        attributes.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
+        window.setAttributes(attributes);
+        WindowCompat.setDecorFitsSystemWindows(window, false);
+
+        WindowInsetsControllerCompat bars = WindowCompat.getInsetsController(window, window.getDecorView());
+        bars.hide(WindowInsetsCompat.Type.systemBars());
+        bars.setSystemBarsBehavior(WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
+
+        int left = root.getPaddingLeft();
+        int top = root.getPaddingTop();
+        int right = root.getPaddingRight();
+        int bottom = root.getPaddingBottom();
+        ViewCompat.setOnApplyWindowInsetsListener(root, (view, insets) -> {
+            Insets safe = insets.getInsets(WindowInsetsCompat.Type.systemBars() | WindowInsetsCompat.Type.displayCutout());
+            view.setPadding(left + safe.left, top + safe.top, right + safe.right, bottom + safe.bottom);
+            return WindowInsetsCompat.CONSUMED;
+        });
+    }
+
     static void apply(View root, Palette from, Palette to) {
         if (from.sameAs(to)) {
             return;
@@ -174,6 +202,31 @@ final class Theming {
 
     static int color(Context context, Palette.Role role) {
         return new Settings(context).palette().get(role);
+    }
+
+    static void paintPreset(MaterialCardView chip, Palette colors, Palette palette) {
+        ColorPicker.swatch(chip.findViewById(R.id.preset_background), colors.get(Palette.Role.BACKGROUND));
+        ColorPicker.swatch(chip.findViewById(R.id.preset_surface), colors.get(Palette.Role.SURFACE));
+        ColorPicker.swatch(chip.findViewById(R.id.preset_accent), colors.get(Palette.Role.ACCENT));
+        ((TextView) chip.findViewById(R.id.preset_name)).setTextColor(palette.get(Palette.Role.TEXT_PRIMARY));
+        chip.setCardBackgroundColor(palette.get(Palette.Role.SURFACE));
+        boolean current = palette.sameAs(colors);
+        chip.setStrokeColor(palette.get(current ? Palette.Role.ACCENT : Palette.Role.OUTLINE));
+        chip.setStrokeWidth(Math.round((current ? 2 : 1) * chip.getResources().getDisplayMetrics().density));
+    }
+
+    static void bindChoice(View row, TextView value, String[] labels, int selected, IntConsumer onChange,
+                           Supplier<MaterialAlertDialogBuilder> dialogBuilder) {
+        int initial = Math.max(0, Math.min(selected, labels.length - 1));
+        value.setText(labels[initial]);
+        value.setTag(initial);
+        row.setOnClickListener(clicked -> dialogBuilder.get()
+                .setSingleChoiceItems(labels, (int) value.getTag(), (dialog, position) -> {
+                    value.setText(labels[position]);
+                    value.setTag(position);
+                    onChange.accept(position);
+                    dialog.dismiss();
+                }).setNegativeButton(android.R.string.cancel, null).show());
     }
 
     static MaterialAlertDialogBuilder dialog(Context context) {

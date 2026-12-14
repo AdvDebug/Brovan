@@ -1,5 +1,4 @@
 using System;
-using System.Buffers;
 using System.Buffers.Binary;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
@@ -58,9 +57,26 @@ namespace Brovan.Tests
             }
         }
 
-        // Chunk 1 is shared by two files, one file is empty and one sits in a nested directory.
-        private static (InstallPlan Plan, byte[][] Data, Dictionary<string, byte[]> Expected) MakePlan(int chunkCount = 12)
+        private static void AddFile(byte[][] data, List<PlannedFile> files, Dictionary<string, byte[]> expected,
+            string path, params (int Chunk, int Offset, int Size)[] parts)
         {
+            List<PlannedPart> planned = new();
+            using MemoryStream content = new();
+            long offset = 0;
+            foreach ((int chunk, int chunkOffset, int size) in parts)
+            {
+                planned.Add(new PlannedPart(chunk, chunkOffset, size, offset));
+                content.Write(data[chunk], chunkOffset, size);
+                offset += size;
+            }
+            byte[] bytes = content.ToArray();
+            expected[path] = bytes;
+            files.Add(new PlannedFile(path, bytes.Length, SHA1.HashData(bytes), planned.ToArray()));
+        }
+
+        private static (InstallPlan Plan, byte[][] Data, Dictionary<string, byte[]> Expected) MakePlan()
+        {
+            const int chunkCount = 12;
             Random random = new(7);
             byte[][] data = new byte[chunkCount][];
             List<PlannedChunk> chunks = new();
@@ -73,30 +89,14 @@ namespace Brovan.Tests
 
             List<PlannedFile> files = new();
             Dictionary<string, byte[]> expected = new();
-            void Add(string path, params (int Chunk, int Offset, int Size)[] parts)
-            {
-                List<PlannedPart> planned = new();
-                MemoryStream content = new();
-                long offset = 0;
-                foreach ((int chunk, int chunkOffset, int size) in parts)
-                {
-                    planned.Add(new PlannedPart(chunk, chunkOffset, size, offset));
-                    content.Write(data[chunk], chunkOffset, size);
-                    offset += size;
-                }
-                byte[] bytes = content.ToArray();
-                expected[path] = bytes;
-                files.Add(new PlannedFile(path, bytes.Length, SHA1.HashData(bytes), planned.ToArray()));
-            }
-
-            Add("Game.exe", (0, 0, ChunkSize), (1, 0, 1000));
-            Add("Data/Level1.pak", (1, 1000, 3096), (2, 0, ChunkSize), (3, 0, ChunkSize));
-            Add("Data/Deep/Notes.txt", (4, 10, 100));
-            Add("Empty.cfg");
+            AddFile(data, files, expected, "Game.exe", (0, 0, ChunkSize), (1, 0, 1000));
+            AddFile(data, files, expected, "Data/Level1.pak", (1, 1000, 3096), (2, 0, ChunkSize), (3, 0, ChunkSize));
+            AddFile(data, files, expected, "Data/Deep/Notes.txt", (4, 10, 100));
+            AddFile(data, files, expected, "Empty.cfg");
             List<(int, int, int)> big = new();
             for (int c = 5; c < chunkCount; c++)
                 big.Add((c, 0, ChunkSize));
-            Add("Data/Big.pak", big.ToArray());
+            AddFile(data, files, expected, "Data/Big.pak", big.ToArray());
             return (new InstallPlan("1.0", "Game.exe", chunks, files), data, expected);
         }
 
@@ -118,10 +118,10 @@ namespace Brovan.Tests
 
         private static readonly byte[] Digest = SHA1.HashData(Encoding.ASCII.GetBytes("plan"));
 
-        private static InstallJob Job(InstallPlan plan) => new()
+        private static InstallJob Job(InstallPlan plan, byte[] digest = null) => new()
         {
             Plan = plan,
-            Generation = new InstallGeneration(Convert.ToHexString(Digest), "", false, plan.Build, plan.LaunchExe,
+            Generation = new InstallGeneration(Convert.ToHexString(digest ?? Digest), "", false, plan.Build, plan.LaunchExe,
                 plan.LaunchCommand, "", ""),
             AllowInPlace = true,
         };
@@ -160,9 +160,10 @@ namespace Brovan.Tests
             AllowInPlace = allowInPlace,
         };
 
-        private static (InstallPlan A, InstallPlan B, byte[][] Data, Dictionary<string, byte[]> ExpectedB) TwoBuilds()
+        private static (InstallPlan A, InstallPlan B, byte[][] Data, Dictionary<string, byte[]> ExpectedA,
+            Dictionary<string, byte[]> ExpectedB) TwoBuilds()
         {
-            (InstallPlan a, byte[][] data, _) = MakePlan();
+            (InstallPlan a, byte[][] data, Dictionary<string, byte[]> expectedA) = MakePlan();
             byte[][] all = new byte[data.Length + 2][];
             data.CopyTo(all, 0);
             Random random = new(11);
@@ -177,29 +178,15 @@ namespace Brovan.Tests
 
             List<PlannedFile> files = new();
             Dictionary<string, byte[]> expected = new();
-            void Add(string path, params (int Chunk, int Offset, int Size)[] parts)
-            {
-                List<PlannedPart> planned = new();
-                MemoryStream content = new();
-                long offset = 0;
-                foreach ((int chunk, int chunkOffset, int size) in parts)
-                {
-                    planned.Add(new PlannedPart(chunk, chunkOffset, size, offset));
-                    content.Write(all[chunk], chunkOffset, size);
-                    offset += size;
-                }
-                expected[path] = content.ToArray();
-                files.Add(new PlannedFile(path, offset, SHA1.HashData(expected[path]), planned.ToArray()));
-            }
-            Add("Game.exe", (12, 0, ChunkSize), (1, 0, 1000));
-            Add("Data/Level1.pak", (1, 1000, 3096), (2, 0, ChunkSize), (3, 0, ChunkSize));
-            Add("Empty.cfg");
-            Add("Data/New.bin", (5, 0, ChunkSize), (13, 0, ChunkSize));
+            AddFile(all, files, expected, "Game.exe", (12, 0, ChunkSize), (1, 0, 1000));
+            AddFile(all, files, expected, "Data/Level1.pak", (1, 1000, 3096), (2, 0, ChunkSize), (3, 0, ChunkSize));
+            AddFile(all, files, expected, "Empty.cfg");
+            AddFile(all, files, expected, "Data/New.bin", (5, 0, ChunkSize), (13, 0, ChunkSize));
             List<(int, int, int)> big = new();
             for (int c = 5; c < data.Length; c++)
                 big.Add((c, 0, ChunkSize));
-            Add("Data/Big.pak", big.ToArray());
-            return (a, new InstallPlan("2.0", "Game.exe", chunks, files), all, expected);
+            AddFile(all, files, expected, "Data/Big.pak", big.ToArray());
+            return (a, new InstallPlan("2.0", "Game.exe", chunks, files), all, expectedA, expected);
         }
 
         private void AssertFolder(Dictionary<string, byte[]> expected, params string[] gone)
@@ -212,20 +199,23 @@ namespace Brovan.Tests
         private async Task<(FakeReader Reader, InstallPlan B, byte[][] Data, Dictionary<string, byte[]> ExpectedA,
             Dictionary<string, byte[]> ExpectedB, byte[] ManifestB)> StageUpdate()
         {
-            (InstallPlan a, InstallPlan b, byte[][] data, Dictionary<string, byte[]> expectedB) = TwoBuilds();
+            var (a, b, data, expectedA, expectedB) = TwoBuilds();
             FakeReader reader = new();
             byte[] manifestA = reader.Add(a, "A");
             byte[] manifestB = reader.Add(b, "B");
-            Dictionary<string, byte[]> expectedA = MakePlan().Expected;
             Assert.Equal(InstallOutcome.Published, await StoreInstaller.RunAsync(Job(reader, a, manifestA, "1:install"),
                 new FakeSource(data), _root, Options(), CancellationToken.None));
             Directory.CreateDirectory(Path.Combine(_root, "Saves"));
             File.WriteAllText(Path.Combine(_root, "Saves", "slot.dat"), "player");
 
             FakeSource source = new(data);
+            long total = -1;
+            InstallOptions options = Options();
+            options.Progress = (applied, all, downloaded) => total = all;
             Assert.Equal(InstallOutcome.Staged, await StoreInstaller.RunAsync(Job(reader, b, manifestB, "2:update"), source,
-                _root, Options(), CancellationToken.None));
+                _root, options, CancellationToken.None));
             Assert.Equal(new[] { 12, 13 }, source.Requested.OrderBy(c => c).ToArray());
+            Assert.Equal(2L * ChunkSize, total);
             AssertInstalled(expectedA);
             return (reader, b, data, expectedA, expectedB, manifestB);
         }
@@ -341,6 +331,22 @@ namespace Brovan.Tests
                 Job(update.Reader, pinned.Plan, pinned.Manifest, "2:update"), pinned.Source, _root, Options(), CancellationToken.None));
             Assert.Contains(13, source.Requested);
             AssertFolder(update.ExpectedB, "Data/Deep/Notes.txt");
+        }
+
+        [Fact]
+        public async Task RepairWithoutASavedManifestReusesTheMatchingPreparedInstall()
+        {
+            var setup = MakePlan();
+            FakeReader reader = new();
+            byte[] manifest = reader.Add(setup.Plan, "live");
+            byte[] digest = SHA1.HashData(manifest);
+            await StoreInstaller.RunAsync(Job(setup.Plan, digest), new FakeSource(setup.Data), _root, Options(),
+                CancellationToken.None);
+
+            PreparedInstall current = new("latest", setup.Plan, digest, new FakeSource(setup.Data), manifest);
+            PreparedInstall repair = StoreCommands.ResolveInstall(InstallKind.Repair, "2:repair", _root, null, digest,
+                reader, () => throw new InvalidOperationException("Unexpected chunk source request"), () => current);
+            Assert.Equal(current with { Version = setup.Plan.Build }, repair);
         }
 
         [Fact]
@@ -502,7 +508,7 @@ namespace Brovan.Tests
         [Fact]
         public async Task UpdateWithoutTheOldFileListNeedsInPlaceAdmission()
         {
-            (InstallPlan a, InstallPlan b, byte[][] data, Dictionary<string, byte[]> expectedB) = TwoBuilds();
+            var (a, b, data, _, expectedB) = TwoBuilds();
             FakeReader reader = new();
             byte[] manifestA = reader.Add(a, "A");
             byte[] manifestB = reader.Add(b, "B");
@@ -554,7 +560,7 @@ namespace Brovan.Tests
         [Fact]
         public async Task FileInTheWayBlocksTheSwitchAndKeepsTheOldBuild()
         {
-            (InstallPlan a, InstallPlan b, byte[][] data, _) = TwoBuilds();
+            var (a, b, data, _, _) = TwoBuilds();
             List<PlannedFile> files = new(b.Files) { new PlannedFile("Data/Deep", 0, SHA1.HashData(Array.Empty<byte>()), Array.Empty<PlannedPart>()) };
             InstallPlan c = new("3.0", "Game.exe", b.Chunks, files);
             FakeReader reader = new();
@@ -601,7 +607,7 @@ namespace Brovan.Tests
         [Fact]
         public async Task PausedInstallMovesToANewBuildAndKeepsItsVerifiedFiles()
         {
-            (InstallPlan a, InstallPlan b, byte[][] data, Dictionary<string, byte[]> expectedB) = TwoBuilds();
+            var (a, b, data, expectedA, expectedB) = TwoBuilds();
             FakeReader reader = new();
             byte[] manifestA = reader.Add(a, "A");
             byte[] manifestB = reader.Add(b, "B");
@@ -610,7 +616,7 @@ namespace Brovan.Tests
                 Job(reader, a, manifestA, "1:install"), new FakeSource(data) { CancelAfter = 0, Cancel = cancel }, _root,
                 Options(), cancel.Token));
             Directory.CreateDirectory(Path.Combine(_root, "Data"));
-            File.WriteAllBytes(Path.Combine(_root, "Data", "Level1.pak"), MakePlan().Expected["Data/Level1.pak"]);
+            File.WriteAllBytes(Path.Combine(_root, "Data", "Level1.pak"), expectedA["Data/Level1.pak"]);
             using (InstallJournal journal = InstallJournal.Open(Path.Combine(_root, StoreInstaller.StateDirectory, "journal"),
                        a.Chunks.Count, a.Files.Count))
                 journal.Commit(new[] { 1, 2, 3 }, new[] { 1 }, false);
@@ -646,17 +652,24 @@ namespace Brovan.Tests
             Assert.Equal(Convert.ToHexString(Digest), state.Generation.Source);
         }
 
-        [Fact]
-        public async Task BackgroundInstallReportsItsProgressAndEnd()
+        private static async Task<DownloadStatus> WaitForDownloadAsync()
         {
-            (InstallPlan plan, byte[][] data, Dictionary<string, byte[]> expected) = MakePlan();
-            Assert.True(StoreDownloads.Start("test:game", Job(plan), new FakeSource(data), _root, 2));
             DownloadStatus status = StoreDownloads.Status();
             for (int wait = 0; status.State == DownloadState.Running && wait < 1000; wait++)
             {
                 await Task.Delay(10);
                 status = StoreDownloads.Status();
             }
+            Assert.NotEqual(DownloadState.Running, status.State);
+            return status;
+        }
+
+        [Fact]
+        public async Task BackgroundInstallReportsItsProgressAndEnd()
+        {
+            (InstallPlan plan, byte[][] data, Dictionary<string, byte[]> expected) = MakePlan();
+            Assert.True(StoreDownloads.Start("test:game", Job(plan), new FakeSource(data), _root, 2));
+            DownloadStatus status = await WaitForDownloadAsync();
             Assert.Equal(DownloadState.Done, status.State);
             Assert.Equal("test:game", status.Key);
             Assert.Equal(status.Total, status.Applied);
@@ -674,12 +687,7 @@ namespace Brovan.Tests
         {
             (InstallPlan plan, _, _) = MakePlan();
             Assert.True(StoreDownloads.Start("test:broken", Job(plan), new BrokenSource(), _root, 2));
-            DownloadStatus status = StoreDownloads.Status();
-            for (int wait = 0; status.State == DownloadState.Running && wait < 1000; wait++)
-            {
-                await Task.Delay(10);
-                status = StoreDownloads.Status();
-            }
+            DownloadStatus status = await WaitForDownloadAsync();
             Assert.Equal(DownloadState.Failed, status.State);
             Assert.Contains("broken source", status.Message);
         }
@@ -690,7 +698,7 @@ namespace Brovan.Tests
             (InstallPlan plan, byte[][] data, Dictionary<string, byte[]> expected) = MakePlan();
             plan.Validate();
             FakeSource source = new(data);
-            await StoreInstaller.RunAsync(plan, Digest, source, _root, Options(), CancellationToken.None);
+            await StoreInstaller.RunAsync(Job(plan), source, _root, Options(), CancellationToken.None);
 
             AssertInstalled(expected);
             Assert.Equal(data.Length, source.Requested.Count);
@@ -710,7 +718,7 @@ namespace Brovan.Tests
             using CancellationTokenSource cancel = new();
             FakeSource first = new(data) { CancelAfter = crashAfter, Cancel = cancel };
             await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
-                StoreInstaller.RunAsync(plan, Digest, first, _root, Options(), cancel.Token));
+                StoreInstaller.RunAsync(Job(plan), first, _root, Options(), cancel.Token));
 
             HashSet<int> committed = new();
             using (InstallJournal journal = InstallJournal.Open(Path.Combine(_root, StoreInstaller.StateDirectory, "journal"),
@@ -724,7 +732,7 @@ namespace Brovan.Tests
             }
 
             FakeSource second = new(data);
-            await StoreInstaller.RunAsync(plan, Digest, second, _root, Options(), CancellationToken.None);
+            await StoreInstaller.RunAsync(Job(plan), second, _root, Options(), CancellationToken.None);
             AssertInstalled(expected);
             foreach (int chunk in second.Requested)
                 Assert.DoesNotContain(chunk, committed);
@@ -735,14 +743,14 @@ namespace Brovan.Tests
         {
             (InstallPlan plan, byte[][] data, Dictionary<string, byte[]> expected) = MakePlan();
             using CancellationTokenSource cancel = new();
-            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => StoreInstaller.RunAsync(plan, Digest,
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => StoreInstaller.RunAsync(Job(plan),
                 new FakeSource(data) { CancelAfter = 5, Cancel = cancel }, _root, Options(), cancel.Token));
 
             string path = Path.Combine(_root, StoreInstaller.StateDirectory, "journal");
             using (FileStream file = new(path, FileMode.Append))
                 file.Write(new byte[] { 40, 0, 0, 0, 1, 2, 3 });
 
-            await StoreInstaller.RunAsync(plan, Digest, new FakeSource(data), _root, Options(), CancellationToken.None);
+            await StoreInstaller.RunAsync(Job(plan), new FakeSource(data), _root, Options(), CancellationToken.None);
             AssertInstalled(expected);
         }
 
@@ -751,7 +759,7 @@ namespace Brovan.Tests
         private async Task CrashEarly((InstallPlan Plan, byte[][] Data, Dictionary<string, byte[]> Expected) setup)
         {
             using CancellationTokenSource cancel = new();
-            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => StoreInstaller.RunAsync(setup.Plan, Digest,
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => StoreInstaller.RunAsync(Job(setup.Plan),
                 new FakeSource(setup.Data) { CancelAfter = 0, Cancel = cancel }, _root, Options(), cancel.Token));
         }
 
@@ -767,7 +775,7 @@ namespace Brovan.Tests
                 journal.Commit(new[] { 0, 1 }, Array.Empty<int>(), false);
 
             FakeSource source = new(setup.Data);
-            await StoreInstaller.RunAsync(setup.Plan, Digest, source, _root, Options(), CancellationToken.None);
+            await StoreInstaller.RunAsync(Job(setup.Plan), source, _root, Options(), CancellationToken.None);
             AssertInstalled(setup.Expected);
             Assert.Contains(0, source.Requested);
             string order = string.Join(",", source.Requested);
@@ -779,12 +787,12 @@ namespace Brovan.Tests
         public async Task PublishedInstallDoesNotRepairMissingFiles()
         {
             var setup = MakePlan();
-            await StoreInstaller.RunAsync(setup.Plan, Digest, new FakeSource(setup.Data), _root, Options(), CancellationToken.None);
+            await StoreInstaller.RunAsync(Job(setup.Plan), new FakeSource(setup.Data), _root, Options(), CancellationToken.None);
             File.Delete(Path.Combine(_root, "Data/Deep/Notes.txt"));
 
             FakeSource source = new(setup.Data);
             Assert.Equal(InstallOutcome.Published,
-                await StoreInstaller.RunAsync(setup.Plan, Digest, source, _root, Options(), CancellationToken.None));
+                await StoreInstaller.RunAsync(Job(setup.Plan), source, _root, Options(), CancellationToken.None));
             Assert.Empty(source.Requested);
             Assert.False(File.Exists(Path.Combine(_root, "Data/Deep/Notes.txt")));
         }
@@ -800,7 +808,7 @@ namespace Brovan.Tests
             File.Delete(Path.Combine(_root, "Game.exe"));
 
             FakeSource source = new(setup.Data);
-            await StoreInstaller.RunAsync(setup.Plan, Digest, source, _root, Options(), CancellationToken.None);
+            await StoreInstaller.RunAsync(Job(setup.Plan), source, _root, Options(), CancellationToken.None);
             AssertInstalled(setup.Expected);
             Assert.Contains(0, source.Requested);
         }
@@ -873,7 +881,7 @@ namespace Brovan.Tests
         public async Task PieceThatKeepsFailingItsHashStopsTheInstall()
         {
             (InstallPlan plan, byte[][] data, _) = MakePlan();
-            StoreException failure = await Assert.ThrowsAsync<StoreException>(() => StoreInstaller.RunAsync(plan, Digest,
+            StoreException failure = await Assert.ThrowsAsync<StoreException>(() => StoreInstaller.RunAsync(Job(plan),
                 new FakeSource(data) { CorruptChunk = 2 }, _root, Options(), CancellationToken.None));
             Assert.Equal(StoreFailure.Failed, failure.Kind);
         }
@@ -882,11 +890,11 @@ namespace Brovan.Tests
         public async Task ADifferentBuildWithoutTheOldFileListChecksTheFilesInPlace()
         {
             (InstallPlan plan, byte[][] data, Dictionary<string, byte[]> expected) = MakePlan();
-            await StoreInstaller.RunAsync(plan, Digest, new FakeSource(data), _root, Options(), CancellationToken.None);
+            await StoreInstaller.RunAsync(Job(plan), new FakeSource(data), _root, Options(), CancellationToken.None);
             File.WriteAllBytes(Path.Combine(_root, "Game.exe"), new byte[expected["Game.exe"].Length]);
             FakeSource next = new(data);
-            await StoreInstaller.RunAsync(plan, SHA1.HashData(Encoding.ASCII.GetBytes("other")), next, _root, Options(),
-                CancellationToken.None);
+            byte[] other = SHA1.HashData(Encoding.ASCII.GetBytes("other"));
+            await StoreInstaller.RunAsync(Job(plan, other), next, _root, Options(), CancellationToken.None);
             AssertInstalled(expected);
             Assert.Equal(new[] { 0, 1 }, next.Requested.OrderBy(c => c).ToArray());
         }

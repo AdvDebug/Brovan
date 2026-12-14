@@ -698,7 +698,7 @@ final class FileBrowser {
 
     private static boolean usable(String name) {
         return !name.isEmpty() && !name.equals(".") && !name.equals("..")
-                && !name.equalsIgnoreCase(".brovan-install") && name.indexOf('/') < 0 && name.indexOf('\0') < 0;
+                && !name.equalsIgnoreCase(Library.INSTALL_STATE) && name.indexOf('/') < 0 && name.indexOf('\0') < 0;
     }
 
     private interface NameListener {

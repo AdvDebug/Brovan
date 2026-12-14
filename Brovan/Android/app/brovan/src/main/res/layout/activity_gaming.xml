@@ -10,58 +10,50 @@
 
     <LinearLayout
         android:layout_width="match_parent"
-        android:layout_height="56dp"
+        android:layout_height="wrap_content"
+        android:minHeight="56dp"
         android:gravity="center_vertical"
         android:orientation="horizontal"
         android:paddingStart="20dp"
         android:paddingEnd="12dp">
 
-        <ImageView
-            android:layout_width="24dp"
-            android:layout_height="24dp"
-            android:contentDescription="@null"
+        <ImageButton
+            android:id="@+id/gaming_pad"
+            android:layout_width="44dp"
+            android:layout_height="44dp"
+            android:background="@drawable/bg_focus_icon"
+            android:contentDescription="@string/player_controls"
+            android:padding="8dp"
             android:src="@drawable/ic_row_gamepad"
+            android:visibility="gone"
             app:tint="@color/accent" />
 
-        <TextView
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:layout_marginStart="10dp"
-            android:text="@string/gaming_title"
-            android:textColor="@color/text_primary"
-            android:textSize="20sp" />
+        <View
+            android:id="@+id/gaming_pad_divider"
+            android:layout_width="1dp"
+            android:layout_height="24dp"
+            android:layout_marginStart="8dp"
+            android:layout_marginEnd="14dp"
+            android:background="@color/outline"
+            android:visibility="gone" />
 
         <TextView
             android:id="@+id/gaming_tab_all"
             style="@style/GamingTab"
-            android:layout_marginStart="16dp"
             android:text="@string/gaming_tab_all" />
 
         <TextView
             android:id="@+id/gaming_tab_epic"
             style="@style/GamingTab"
-            android:text="@string/gaming_tab_epic" />
-
-        <TextView
-            android:id="@+id/gaming_count"
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:layout_marginStart="10dp"
-            android:textColor="@color/text_secondary"
-            android:textSize="13sp" />
-
-        <TextView
-            android:id="@+id/gaming_downloads"
-            style="@style/GamingTab"
-            android:layout_marginStart="12dp"
-            android:drawableStart="@drawable/ic_download_small"
+            android:drawableStart="@drawable/ic_store_epic"
             android:drawablePadding="6dp"
-            android:visibility="gone" />
+            android:text="@string/gaming_tab_epic" />
 
         <EditText
             android:id="@+id/gaming_search"
             android:layout_width="0dp"
-            android:layout_height="40dp"
+            android:layout_height="wrap_content"
+            android:minHeight="40dp"
             android:layout_marginStart="16dp"
             android:layout_weight="1"
             android:background="@null"
@@ -75,36 +67,99 @@
             android:textSize="15sp"
             android:visibility="invisible" />
 
+        <FrameLayout
+            android:id="@+id/gaming_downloads_box"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:minWidth="44dp"
+            android:minHeight="44dp"
+            android:layout_marginEnd="4dp"
+            android:visibility="gone">
+
+            <ImageButton
+                android:id="@+id/gaming_downloads"
+                android:layout_width="44dp"
+                android:layout_height="44dp"
+                android:background="@drawable/bg_focus_icon"
+                android:contentDescription="@string/downloads_title"
+                android:padding="12dp"
+                android:scaleType="fitCenter"
+                android:src="@drawable/ic_download_small"
+                app:tint="@color/text_primary" />
+
+            <TextView
+                android:id="@+id/gaming_downloads_badge"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_gravity="top|end"
+                android:background="@drawable/bg_gaming_key_accent"
+                android:gravity="center"
+                android:minWidth="18dp"
+                android:minHeight="18dp"
+                android:paddingStart="6dp"
+                android:paddingEnd="6dp"
+                android:textColor="@color/on_accent"
+                android:textSize="12sp"
+                android:visibility="gone" />
+        </FrameLayout>
+
         <ImageButton
             android:id="@+id/gaming_search_toggle"
             android:layout_width="44dp"
             android:layout_height="44dp"
-            android:background="@drawable/bg_icon_press"
+            android:background="@drawable/bg_focus_icon"
             android:contentDescription="@string/gaming_search"
             android:padding="10dp"
             android:src="@drawable/ic_search"
             app:tint="@color/text_primary" />
 
-        <com.google.android.material.button.MaterialButton
+        <ImageButton
             android:id="@+id/gaming_add"
-            style="@style/Widget.Material3.Button.TonalButton"
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
+            android:layout_width="44dp"
+            android:layout_height="44dp"
             android:layout_marginStart="4dp"
-            android:text="@string/gaming_add"
-            app:icon="@drawable/ic_add" />
+            android:background="@drawable/bg_focus_icon"
+            android:contentDescription="@string/gaming_add"
+            android:padding="10dp"
+            android:src="@drawable/ic_add"
+            app:tint="@color/text_primary" />
 
         <ImageButton
             android:id="@+id/gaming_menu"
             android:layout_width="44dp"
             android:layout_height="44dp"
             android:layout_marginStart="4dp"
-            android:background="@drawable/bg_icon_press"
-            android:contentDescription="@string/gaming_menu"
+            android:background="@drawable/bg_focus_icon"
+            android:contentDescription="@string/nav_settings"
             android:padding="10dp"
             android:src="@drawable/ic_settings"
             app:tint="@color/text_primary" />
+
+        <View
+            android:layout_width="1dp"
+            android:layout_height="24dp"
+            android:layout_marginStart="12dp"
+            android:background="@color/outline" />
+
+        <TextClock
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginStart="12dp"
+            android:layout_marginEnd="8dp"
+            android:format12Hour="h:mm"
+            android:format24Hour="HH:mm"
+            android:textColor="@color/text_primary"
+            android:textSize="16sp" />
     </LinearLayout>
+
+    <View
+        android:id="@+id/gaming_header_line"
+        android:layout_width="match_parent"
+        android:layout_height="1dp"
+        android:layout_marginStart="20dp"
+        android:layout_marginEnd="20dp"
+        android:background="@color/outline"
+        android:visibility="invisible" />
 
     <FrameLayout
         android:layout_width="match_parent"
@@ -118,7 +173,14 @@
             android:clipToPadding="false"
             android:paddingStart="14dp"
             android:paddingEnd="14dp"
-            android:paddingBottom="12dp" />
+            android:paddingBottom="16dp" />
+
+        <View
+            android:id="@+id/gaming_header_shade"
+            android:layout_width="match_parent"
+            android:layout_height="16dp"
+            android:background="@drawable/bg_header_shade"
+            android:visibility="invisible" />
 
         <LinearLayout
             android:id="@+id/gaming_empty"
@@ -173,7 +235,8 @@
     <LinearLayout
         android:id="@+id/gaming_hints"
         android:layout_width="match_parent"
-        android:layout_height="40dp"
+        android:layout_height="wrap_content"
+        android:minHeight="40dp"
         android:gravity="center_vertical"
         android:orientation="horizontal"
         android:paddingStart="20dp"
@@ -181,15 +244,15 @@
         android:visibility="gone">
 
         <TextView style="@style/GamingKey.Accent" android:text="@string/gaming_key_a" />
-        <TextView style="@style/GamingHint" android:text="@string/gaming_hint_play" />
+        <TextView style="@style/GamingHint" android:text="@string/library_play" />
         <TextView style="@style/GamingKey" android:text="@string/gaming_key_x" />
-        <TextView style="@style/GamingHint" android:text="@string/gaming_hint_options" />
+        <TextView style="@style/GamingHint" android:text="@string/game_options_title" />
         <TextView style="@style/GamingKey" android:text="@string/gaming_key_y" />
         <TextView style="@style/GamingHint" android:text="@string/gaming_hint_search" />
         <TextView style="@style/GamingKey.Wide" android:text="@string/gaming_key_bumpers" />
         <TextView style="@style/GamingHint" android:text="@string/gaming_hint_tabs" />
         <TextView style="@style/GamingKey" android:text="@string/gaming_key_b" />
-        <TextView style="@style/GamingHint" android:text="@string/gaming_hint_back" />
+        <TextView style="@style/GamingHint" android:text="@string/setup_back" />
 
         <Space
             android:layout_width="0dp"

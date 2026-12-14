@@ -86,7 +86,7 @@
                     android:layout_width="28dp"
                     android:layout_height="28dp"
                     android:contentDescription="@null"
-                    android:src="@drawable/ic_row_display"
+                    android:src="@drawable/ic_row_wrench"
                     app:tint="@color/accent" />
 
                 <LinearLayout

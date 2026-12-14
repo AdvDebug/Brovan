@@ -3,6 +3,14 @@
     android:drawable="@drawable/art_windows_accent">
 
     <target
-        android:name="arrow"
-        android:animation="@animator/setup_art_draw" />
+        android:name="shaft"
+        android:animation="@animator/setup_art_shaft" />
+
+    <target
+        android:name="head_left"
+        android:animation="@animator/setup_art_head" />
+
+    <target
+        android:name="head_right"
+        android:animation="@animator/setup_art_head" />
 </animated-vector>

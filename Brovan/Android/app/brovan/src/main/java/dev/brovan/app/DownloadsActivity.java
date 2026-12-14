@@ -2,9 +2,11 @@ package dev.brovan.app;
 
 import android.content.res.ColorStateList;
 import android.graphics.Bitmap;
+import android.graphics.drawable.GradientDrawable;
 import android.os.Bundle;
 import android.os.SystemClock;
 import android.text.format.Formatter;
+import android.util.Log;
 import android.util.LruCache;
 import android.view.LayoutInflater;
 import android.view.View;
@@ -45,7 +47,12 @@ public final class DownloadsActivity extends AppCompatActivity {
     };
     private final Set<String> coversLoading = new HashSet<>();
     private final Map<String, double[]> speeds = new HashMap<>();
+    private final Map<String, Long> sizes = new HashMap<>();
+    private final ExecutorService sizer = Executors.newSingleThreadExecutor();
+    private String measuredFor = "";
+    private int sizeGeneration;
     private final List<StoreDownloads.Entry> entries = new ArrayList<>();
+    private int readyCount;
     private final StoreDownloads.Listener changed = new StoreDownloads.Listener() {
         @Override
         public void queueChanged() {
@@ -57,6 +64,7 @@ public final class DownloadsActivity extends AppCompatActivity {
             runOnUiThread(() -> showProgress(entry));
         }
     };
+
     private Settings settings;
     private Palette palette;
     private Library library;
@@ -71,6 +79,7 @@ public final class DownloadsActivity extends AppCompatActivity {
         super.onCreate(savedInstanceState);
         setContentView(R.layout.activity_downloads);
         Theming.apply(this, Palette.defaults(), palette);
+        Theming.fullScreen(this, findViewById(R.id.downloads_root));
 
         library = new Library(this);
         empty = findViewById(R.id.downloads_empty);
@@ -100,6 +109,7 @@ public final class DownloadsActivity extends AppCompatActivity {
     protected void onDestroy() {
         super.onDestroy();
         worker.shutdownNow();
+        sizer.shutdownNow();
     }
 
     private void refresh() {
@@ -113,8 +123,65 @@ public final class DownloadsActivity extends AppCompatActivity {
                 measure(entry);
             }
         }
+        entries.sort((a, b) -> Boolean.compare(StoreDownloads.DONE.equals(a.state), StoreDownloads.DONE.equals(b.state)));
+        readyCount = 0;
+        for (StoreDownloads.Entry entry : entries) {
+            if (StoreDownloads.DONE.equals(entry.state)) {
+                readyCount++;
+            }
+        }
         empty.setVisibility(entries.isEmpty() ? View.VISIBLE : View.GONE);
         adapter.notifyDataSetChanged();
+        measureInstalled();
+    }
+
+    private void measureInstalled() {
+        Set<String> wanted = new HashSet<>();
+        StringBuilder finished = new StringBuilder();
+        for (StoreDownloads.Entry entry : entries) {
+            if (StoreDownloads.DONE.equals(entry.state)) {
+                wanted.add(appKey(entry.store, entry.app));
+                finished.append(entry.id).append('\n');
+            }
+        }
+        if (finished.toString().equals(measuredFor)) {
+            return;
+        }
+        measuredFor = finished.toString();
+        int generation = ++sizeGeneration;
+        sizer.execute(() -> {
+            Map<String, Long> measured = new HashMap<>();
+            boolean read = true;
+            try {
+                for (Program program : library.list()) {
+                    String key = appKey(program.store(), program.storeApp());
+                    if (!program.store().isEmpty() && wanted.contains(key)) {
+                        measured.put(key, Library.installedBytes(program));
+                    }
+                }
+            } catch (IOException failure) {
+                read = false;
+                Log.w("BrovanDownloads", "Could not read the library for installed sizes", failure);
+            }
+            boolean complete = read;
+            runOnUiThread(() -> {
+                if (isDestroyed() || generation != sizeGeneration) {
+                    return;
+                }
+                if (!complete) {
+                    measuredFor = "";
+                }
+                if (!measured.equals(sizes)) {
+                    sizes.clear();
+                    sizes.putAll(measured);
+                    adapter.notifyDataSetChanged();
+                }
+            });
+        });
+    }
+
+    private static String appKey(String store, String app) {
+        return store + "+" + app;
     }
 
     private void showProgress(StoreDownloads.Entry update) {
@@ -131,7 +198,6 @@ public final class DownloadsActivity extends AppCompatActivity {
         }
     }
 
-    // Bytes per second over the network, smoothed; reset when a download stops.
     private void measure(StoreDownloads.Entry entry) {
         String key = entry.id;
         if (!StoreDownloads.RUNNING.equals(entry.state)) {
@@ -154,54 +220,57 @@ public final class DownloadsActivity extends AppCompatActivity {
         speed[1] = entry.downloaded;
     }
 
-    private void bind(Row row, StoreDownloads.Entry entry) {
+    private void bind(Row row, int position) {
+        StoreDownloads.Entry entry = entries.get(position);
+        boolean ready = StoreDownloads.DONE.equals(entry.state);
+        boolean firstOfGroup = position == 0 || StoreDownloads.DONE.equals(entries.get(position - 1).state) != ready;
+        row.section.setVisibility(firstOfGroup ? View.VISIBLE : View.GONE);
+        row.section.setText(GamingActivity.sectionLabel(this, palette,
+                ready ? R.string.downloads_installed : R.string.downloads_section_active,
+                ready ? readyCount : entries.size() - readyCount));
         row.title.setText(entry.title);
-        int permille = entry.total <= 0 ? 0 : (int) Math.min(1000, entry.applied * 1000 / entry.total);
-        row.progress.setProgress(permille);
         row.detail.setTextColor(palette.get(Palette.Role.TEXT_SECONDARY));
         row.toggle.setVisibility(View.VISIBLE);
         row.cancel.setVisibility(View.VISIBLE);
         row.play.setVisibility(View.GONE);
         row.progress.setVisibility(View.GONE);
         switch (entry.state) {
-            case StoreDownloads.RUNNING: {
-                double[] speed = speeds.get(entry.id);
-                long rate = speed == null ? 0 : (long) speed[2];
-                row.detail.setText(entry.total <= 0 ? getString(R.string.download_starting)
-                        : StoreDownloads.KIND_REPAIR.equals(entry.kind)
-                        ? getString(R.string.repair_progress, Formatter.formatShortFileSize(this, entry.applied),
-                        Formatter.formatShortFileSize(this, entry.total))
-                        : getString(R.string.downloads_running, Formatter.formatShortFileSize(this, entry.applied),
-                        Formatter.formatShortFileSize(this, entry.total), Formatter.formatShortFileSize(this, rate)));
+            case StoreDownloads.RUNNING:
+                bindRunningProgress(row, entry);
                 row.progress.setVisibility(View.VISIBLE);
                 pauseButton(row, entry);
                 break;
-            }
             case StoreDownloads.FINISHING:
                 row.detail.setText(R.string.downloads_finishing);
                 row.detail.setTextColor(palette.get(Palette.Role.ACCENT));
                 row.toggle.setVisibility(View.GONE);
                 row.cancel.setVisibility(View.GONE);
                 break;
-            case StoreDownloads.PAUSED:
+            case StoreDownloads.PAUSED: {
+                int permille = entry.permille();
+                row.progress.setProgress(permille);
                 row.detail.setText(getString(R.string.downloads_paused, permille / 10));
                 row.progress.setVisibility(entry.total > 0 ? View.VISIBLE : View.GONE);
                 resumeButton(row, entry, R.string.downloads_resume);
                 break;
+            }
             case StoreDownloads.FAILED:
                 row.detail.setText(entry.message.isEmpty() ? getString(R.string.downloads_stopped) : entry.message);
                 row.detail.setTextColor(getColor(R.color.log_error));
                 resumeButton(row, entry, R.string.downloads_retry);
                 break;
-            case StoreDownloads.DONE:
-                row.detail.setText(R.string.downloads_ready);
-                row.detail.setTextColor(palette.get(Palette.Role.ACCENT));
+            case StoreDownloads.DONE: {
+                Long bytes = sizes.get(appKey(entry.store, entry.app));
+                row.detail.setText(bytes != null && bytes > 0
+                        ? getString(R.string.downloads_installed_size, Formatter.formatShortFileSize(this, bytes))
+                        : getString(R.string.downloads_installed));
                 row.toggle.setVisibility(View.GONE);
                 row.cancel.setVisibility(View.GONE);
                 row.play.setVisibility(View.VISIBLE);
-                row.play.setText(R.string.downloads_play);
+                row.play.setText(R.string.library_play);
                 row.play.setOnClickListener(button -> play(entry));
                 break;
+            }
             case StoreDownloads.STAGED:
                 row.detail.setText(entry.message.isEmpty()
                         ? getString(R.string.update_ready) + "\n" + getString(R.string.update_ready_body) : entry.message);
@@ -221,6 +290,23 @@ public final class DownloadsActivity extends AppCompatActivity {
         bindCover(row, entry);
     }
 
+    private void bindRunningProgress(Row row, StoreDownloads.Entry entry) {
+        row.progress.setProgress(entry.permille());
+        if (entry.total <= 0) {
+            row.detail.setText(R.string.download_starting);
+            return;
+        }
+        String applied = Formatter.formatShortFileSize(this, entry.applied);
+        String total = Formatter.formatShortFileSize(this, entry.total);
+        if (StoreDownloads.KIND_REPAIR.equals(entry.kind)) {
+            row.detail.setText(getString(R.string.repair_progress, applied, total));
+        } else {
+            double[] speed = speeds.get(entry.id);
+            long rate = speed == null ? 0 : (long) speed[2];
+            row.detail.setText(getString(R.string.downloads_running, applied, total, Formatter.formatShortFileSize(this, rate)));
+        }
+    }
+
     private void pauseButton(Row row, StoreDownloads.Entry entry) {
         row.toggle.setImageResource(R.drawable.ic_pause);
         row.toggle.setContentDescription(getString(R.string.downloads_pause));
@@ -234,11 +320,14 @@ public final class DownloadsActivity extends AppCompatActivity {
     }
 
     private void confirmCancel(StoreDownloads.Entry entry) {
+        int body = entry.changesInPlace() ? R.string.downloads_cancel_repair
+                : StoreDownloads.KIND_UPDATE.equals(entry.kind) ? R.string.downloads_cancel_update
+                : R.string.downloads_cancel_body;
         Theming.dialog(this)
                 .setTitle(R.string.downloads_cancel_title)
-                .setMessage(getString(R.string.downloads_cancel_body, entry.title))
+                .setMessage(getString(body, entry.title))
                 .setNegativeButton(R.string.downloads_keep, null)
-                .setPositiveButton(R.string.downloads_cancel_confirm,
+                .setPositiveButton(R.string.downloads_cancel,
                         (dialog, which) -> StoreDownloads.cancel(this, entry.id))
                 .show();
     }
@@ -249,21 +338,26 @@ public final class DownloadsActivity extends AppCompatActivity {
             try {
                 program = library.findStoreGame(entry.store, entry.app);
             } catch (IOException failure) {
-                program = null;
+                Log.w("BrovanDownloads", "Could not read the library", failure);
+                runOnUiThread(() -> showPlayError(getString(R.string.downloads_library_unreadable)));
+                return;
             }
-            Program found = program;
+            if (program == null) {
+                StoreDownloads.clearFinished(this, entry.id);
+                return;
+            }
             runOnUiThread(() -> {
-                if (isDestroyed()) {
-                    return;
+                if (!isFinishing() && !isDestroyed()) {
+                    StoreLaunch.start(this, program, settings, this::startActivity, this::showPlayError);
                 }
-                if (found == null) {
-                    StoreDownloads.clearFinished(this, entry.id);
-                    return;
-                }
-                StoreLaunch.start(this, found, settings, this::startActivity, message ->
-                        Theming.dialog(this).setMessage(message).setPositiveButton(android.R.string.ok, null).show());
             });
         });
+    }
+
+    private void showPlayError(String message) {
+        if (!isFinishing() && !isDestroyed()) {
+            Theming.dialog(this).setMessage(message).setPositiveButton(android.R.string.ok, null).show();
+        }
     }
 
     private void bindCover(Row row, StoreDownloads.Entry entry) {
@@ -314,22 +408,17 @@ public final class DownloadsActivity extends AppCompatActivity {
 
         @Override
         public void onBindViewHolder(@NonNull Row row, int position) {
-            bind(row, entries.get(position));
+            bind(row, position);
         }
 
         @Override
         public void onBindViewHolder(@NonNull Row row, int position, @NonNull List<Object> payloads) {
             StoreDownloads.Entry entry = entries.get(position);
-            if (payloads.isEmpty() || !StoreDownloads.RUNNING.equals(entry.state) || entry.total <= 0) {
-                bind(row, entry);
+            if (payloads.isEmpty() || !StoreDownloads.RUNNING.equals(entry.state)) {
+                bind(row, position);
                 return;
             }
-            row.progress.setProgress((int) Math.min(1000, entry.applied * 1000 / entry.total));
-            double[] speed = speeds.get(entry.id);
-            row.detail.setText(getString(R.string.downloads_running,
-                    Formatter.formatShortFileSize(DownloadsActivity.this, entry.applied),
-                    Formatter.formatShortFileSize(DownloadsActivity.this, entry.total),
-                    Formatter.formatShortFileSize(DownloadsActivity.this, speed == null ? 0 : (long) speed[2])));
+            bindRunningProgress(row, entry);
         }
 
         @Override
@@ -339,6 +428,7 @@ public final class DownloadsActivity extends AppCompatActivity {
     }
 
     private static final class Row extends RecyclerView.ViewHolder {
+        final TextView section;
         final ImageView cover;
         final TextView title;
         final TextView detail;
@@ -350,7 +440,13 @@ public final class DownloadsActivity extends AppCompatActivity {
 
         Row(View view) {
             super(view);
+            section = view.findViewById(R.id.download_section);
             cover = view.findViewById(R.id.download_cover);
+            GradientDrawable corners = new GradientDrawable();
+            corners.setCornerRadius(10 * view.getResources().getDisplayMetrics().density);
+            corners.setColor(view.getContext().getColor(R.color.surface_variant));
+            cover.setBackground(corners);
+            cover.setClipToOutline(true);
             title = view.findViewById(R.id.download_title);
             detail = view.findViewById(R.id.download_detail);
             progress = view.findViewById(R.id.download_progress);

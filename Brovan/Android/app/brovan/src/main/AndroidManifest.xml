@@ -128,7 +128,8 @@
 
         <activity
             android:name=".DownloadsActivity"
-            android:exported="false" />
+            android:exported="false"
+            android:screenOrientation="userLandscape" />
 
         <service
             android:name=".StoreDownloadJob"

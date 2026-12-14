@@ -6,4 +6,5 @@
     <dimen name="nav_pill_height">32dp</dimen>
     <dimen name="nav_pill_radius">16dp</dimen>
     <dimen name="nav_pill_top">8dp</dimen>
+    <dimen name="console_icon_size">64dp</dimen>
 </resources>

@@ -146,8 +146,7 @@ public class SetupActivity extends AppCompatActivity {
 
     private void done() {
         settings.setSetupDismissed(true);
-        Class<?> home = settings.gamingMode() ? GamingActivity.class : MainActivity.class;
-        startActivity(new Intent(this, home).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TASK));
+        startActivity(MainActivity.restartHome(this));
         finish();
     }
 

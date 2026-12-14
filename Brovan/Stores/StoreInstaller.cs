@@ -18,10 +18,7 @@ namespace Brovan.Stores
 {
     internal interface IChunkSource
     {
-        /// <summary>
-        /// Fills <paramref name="destination"/> with the chunk's data, checked with <see cref="InstallPlan.Matches"/>, and
-        /// returns how many bytes came over the network.
-        /// </summary>
+        // Verify the chunk before returning its network byte count.
         Task<int> FetchAsync(PlannedChunk chunk, Memory<byte> destination, CancellationToken cancel);
     }
 
@@ -136,6 +133,7 @@ namespace Brovan.Stores
         private long _appliedBytes;
         private long _totalBytes;
         private long _downloadedBytes;
+        private long[] _progressBytes;
 
         private StoreInstaller(InstallPlan plan, PartIndex index, IChunkSource source, string root, bool stagedMode,
             InstallJournal journal, InstallOptions options)
@@ -164,16 +162,6 @@ namespace Brovan.Stores
             _stagedMode && !_journal.Switching && !_journal.Published && !_journal.Kept[file]
                 ? Path.Combine(_stage, file.ToString(CultureInfo.InvariantCulture))
                 : InstallPlan.HostPath(_root, _plan.Files[file].Path);
-
-        public static Task<InstallOutcome> RunAsync(InstallPlan plan, byte[] planDigest, IChunkSource source, string root,
-            InstallOptions options, CancellationToken cancel) =>
-            RunAsync(new InstallJob
-            {
-                Plan = plan,
-                Generation = new InstallGeneration(Convert.ToHexString(planDigest), "", false, plan.Build, plan.LaunchExe,
-                    plan.LaunchCommand, "", ""),
-                AllowInPlace = true,
-            }, source, root, options, cancel);
 
         public static async Task<InstallOutcome> RunAsync(InstallJob job, IChunkSource source, string root,
             InstallOptions options, CancellationToken cancel)
@@ -221,15 +209,7 @@ namespace Brovan.Stores
             if (!journal.Generation.Staged || journal.Switching || journal.Published || baseManifest == null || job.Reader == null
                 || baseInventory == null || LocalChunks.Bytes(baseInventory, true) > MemoryBudget.StoreLocalChunkBytes)
                 return null;
-            try
-            {
-                InstallPlan basePlan = job.Reader.Plan(baseManifest);
-                return new LocalChunks(network, basePlan, PartIndex.Build(basePlan), root, _ => true);
-            }
-            catch (StoreException)
-            {
-                return null;
-            }
+            return TryLocal(job.Reader, baseManifest, root, network);
         }
 
         private void UseKeptFiles()
@@ -473,19 +453,7 @@ namespace Brovan.Stores
             {
                 using SafeFileHandle handle = File.OpenHandle(path, FileMode.Open, FileAccess.Read,
                     FileShare.ReadWrite | FileShare.Delete);
-                if (RandomAccess.GetLength(handle) != size)
-                    return false;
-                using IncrementalHash sha = IncrementalHash.CreateHash(HashAlgorithmName.SHA1);
-                for (long offset = 0; offset < size;)
-                {
-                    cancel.ThrowIfCancellationRequested();
-                    int read = RandomAccess.Read(handle, block.AsSpan(0, (int)Math.Min(VerifyBlock, size - offset)), offset);
-                    if (read <= 0)
-                        return false;
-                    sha.AppendData(block, 0, read);
-                    offset += read;
-                }
-                return sha.GetHashAndReset().AsSpan().SequenceEqual(sha1);
+                return HashMatches(handle, block, size, sha1, cancel);
             }
             catch (Exception failure) when (failure is IOException or UnauthorizedAccessException)
             {
@@ -495,6 +463,23 @@ namespace Brovan.Stores
             {
                 ArrayPool<byte>.Shared.Return(block);
             }
+        }
+
+        private static bool HashMatches(SafeFileHandle handle, byte[] block, long size, byte[] sha1, CancellationToken cancel)
+        {
+            if (RandomAccess.GetLength(handle) != size)
+                return false;
+            using IncrementalHash sha = IncrementalHash.CreateHash(HashAlgorithmName.SHA1);
+            for (long offset = 0; offset < size;)
+            {
+                cancel.ThrowIfCancellationRequested();
+                int read = RandomAccess.Read(handle, block.AsSpan(0, (int)Math.Min(VerifyBlock, size - offset)), offset);
+                if (read <= 0)
+                    return false;
+                sha.AppendData(block, 0, read);
+                offset += read;
+            }
+            return sha.GetHashAndReset().AsSpan().SequenceEqual(sha1);
         }
 
         private async Task RunPassAsync(List<int> pending, CancellationToken cancel)
@@ -550,8 +535,9 @@ namespace Brovan.Stores
             {
                 await task.ConfigureAwait(false);
             }
-            catch (OperationCanceledException)
+            catch (OperationCanceledException canceled) when (_stop.IsCancellationRequested && canceled.CancellationToken == _stop.Token)
             {
+                return;
             }
             catch (Exception failure)
             {
@@ -579,6 +565,7 @@ namespace Brovan.Stores
             return null;
         }
 
+        // Resume trusts verified files of the recorded size. Repair hashes them again.
         private void ReconcileFiles()
         {
             List<int> files = new();
@@ -765,8 +752,7 @@ namespace Brovan.Stores
             }
         }
 
-        // Every write a commit records is flushed first, and a failed flush or journal write ends the install attempt:
-        // a later commit could otherwise record a chunk whose data never reached the disk.
+        // A failed flush must prevent all later journal commits.
         private void Commit(bool publish)
         {
             lock (_commitGate)
@@ -800,7 +786,7 @@ namespace Brovan.Stores
 
                 foreach (int chunk in chunks)
                 {
-                    _appliedBytes += _plan.Chunks[chunk].Size;
+                    _appliedBytes += _progressBytes[chunk];
                     for (int r = _refStart[chunk]; r < _refStart[chunk + 1]; r++)
                     {
                         int file = _refFile[r];
@@ -851,19 +837,7 @@ namespace Brovan.Stores
             SafeFileHandle handle = _handles.Acquire(file);
             try
             {
-                if (RandomAccess.GetLength(handle) != planned.Size)
-                    return false;
-                using IncrementalHash sha = IncrementalHash.CreateHash(HashAlgorithmName.SHA1);
-                for (long offset = 0; offset < planned.Size;)
-                {
-                    cancel.ThrowIfCancellationRequested();
-                    int read = RandomAccess.Read(handle, block.AsSpan(0, (int)Math.Min(VerifyBlock, planned.Size - offset)), offset);
-                    if (read <= 0)
-                        return false;
-                    sha.AppendData(block, 0, read);
-                    offset += read;
-                }
-                return sha.GetHashAndReset().AsSpan().SequenceEqual(planned.Sha1);
+                return HashMatches(handle, block, planned.Size, planned.Sha1, cancel);
             }
             catch (IOException failure)
             {
@@ -875,8 +849,19 @@ namespace Brovan.Stores
             }
         }
 
+        // Use unpacked chunk sizes when every chunk is local.
         private void CountProgress()
         {
+            _progressBytes ??= new long[_plan.Chunks.Count];
+            if (!CountProgress(true))
+                CountProgress(false);
+        }
+
+        private bool CountProgress(bool network)
+        {
+            long[] weights = _progressBytes;
+            Array.Clear(weights);
+            LocalChunks local = _source as LocalChunks;
             bool[] used = new bool[_plan.Chunks.Count];
             long total = 0;
             long applied = 0;
@@ -889,13 +874,17 @@ namespace Brovan.Stores
                     if (used[part.Chunk])
                         continue;
                     used[part.Chunk] = true;
-                    total += _plan.Chunks[part.Chunk].Size;
+                    PlannedChunk chunk = _plan.Chunks[part.Chunk];
+                    long bytes = !network ? chunk.Size : local != null && local.Covers(chunk) ? 0 : chunk.DownloadBytes;
+                    weights[part.Chunk] = bytes;
+                    total += bytes;
                     if (_journal.Applied[part.Chunk])
-                        applied += _plan.Chunks[part.Chunk].Size;
+                        applied += bytes;
                 }
             }
             _totalBytes = total;
             _appliedBytes = applied;
+            return total > 0;
         }
 
         private void ReportProgress() =>
@@ -1181,18 +1170,18 @@ namespace Brovan.Stores
                     counted[part.Chunk] = true;
                     PlannedChunk chunk = target.Chunks[part.Chunk];
                     if (local == null || !local.Covers(chunk))
-                        download += chunk.StoredSize > 0 ? chunk.StoredSize : chunk.Size;
+                        download += chunk.DownloadBytes;
                 }
             }
             return new InstallEstimate(true, false, download, extra);
         }
 
-        private static LocalChunks TryLocal(IManifestReader reader, byte[] baseManifest, string root)
+        private static LocalChunks TryLocal(IManifestReader reader, byte[] baseManifest, string root, IChunkSource network = null)
         {
             try
             {
                 InstallPlan basePlan = reader.Plan(baseManifest);
-                return new LocalChunks(null, basePlan, PartIndex.Build(basePlan), root, _ => true);
+                return new LocalChunks(network, basePlan, PartIndex.Build(basePlan), root, _ => true);
             }
             catch (StoreException)
             {
@@ -1542,7 +1531,7 @@ namespace Brovan.Stores
             }
         }
 
-        // Lock order: an entry's Gate before _open. Eviction only closes clean handles, so no flush runs under _open.
+        // Lock order: Entry.Gate before _open.
         private sealed class FileHandles : IDisposable
         {
             private sealed class Entry
@@ -1725,7 +1714,7 @@ namespace Brovan.Stores
                 }
             }
 
-            // Called with _open held. A dirty idle handle waits for the next commit, which _crowded asks for.
+            // Requires _open.
             private void EvictIdle()
             {
                 List<int> clean = new();

@@ -44,11 +44,14 @@ import java.util.Locale;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
-/** The games an account owns in a store, as console cards with the store's cover art. */
-final class StoreGameAdapter extends RecyclerView.Adapter<StoreGameAdapter.Holder> {
+final class StoreGameAdapter extends RecyclerView.Adapter<RecyclerView.ViewHolder> {
 
     interface Listener {
         void onOpen(Game game);
+
+        void onActions(Game game);
+
+        void onCover(String url);
     }
 
     static final class Game {
@@ -68,10 +71,23 @@ final class StoreGameAdapter extends RecyclerView.Adapter<StoreGameAdapter.Holde
     }
 
     private static final Object STATUS = new Object();
+    private static final int TYPE_GAME = 0;
+    private static final int TYPE_SECTION = 1;
+
+    private static final class Section {
+        final int title;
+        final int count;
+
+        Section(int title, int count) {
+            this.title = title;
+            this.count = count;
+        }
+    }
 
     private static final int MAX_COVER_BYTES = 4 << 20;
     private static final int COVER_WIDTH = 480;
     private static final int MAX_COVER_FILES = 400;
+    private static final int COVER_TRIM_BATCH = 16;
 
     private final File coverDirectory;
     private final Palette palette;
@@ -85,11 +101,14 @@ final class StoreGameAdapter extends RecyclerView.Adapter<StoreGameAdapter.Holde
         }
     };
     private final List<Game> all = new ArrayList<>();
-    private final List<Game> visible = new ArrayList<>();
+    private final Map<String, String> coverByApp = new HashMap<>();
+    private final List<Object> rows = new ArrayList<>();
     private final Map<String, Integer> positions = new HashMap<>();
     private Map<String, StoreDownloads.Entry> downloads = new HashMap<>();
+    private Map<String, Long> sizes = new HashMap<>();
     private Set<String> installed = new HashSet<>();
     private String query = "";
+    private int coverSlots;
 
     StoreGameAdapter(File coverDirectory, Palette palette, Listener listener) {
         this.coverDirectory = coverDirectory;
@@ -98,14 +117,27 @@ final class StoreGameAdapter extends RecyclerView.Adapter<StoreGameAdapter.Holde
         loader.execute(this::trimCovers);
     }
 
-    private void trimCovers() {
-        File[] files = coverDirectory.listFiles();
-        if (files == null || files.length <= MAX_COVER_FILES) {
+    private synchronized void trimCovers() {
+        if (coverSlots > 0) {
+            coverSlots--;
+            return;
+        }
+        File[] files = coverDirectory.listFiles((directory, name) -> !name.endsWith(".tmp"));
+        if (files == null) {
+            return;
+        }
+        coverSlots = MAX_COVER_FILES - files.length;
+        if (coverSlots >= 0) {
             return;
         }
         Arrays.sort(files, (a, b) -> Long.compare(a.lastModified(), b.lastModified()));
-        for (int i = 0; i < files.length - MAX_COVER_FILES; i++) {
-            files[i].delete();
+        for (File file : files) {
+            if (file.delete()) {
+                coverSlots++;
+                if (coverSlots >= COVER_TRIM_BATCH) {
+                    break;
+                }
+            }
         }
     }
 
@@ -128,28 +160,39 @@ final class StoreGameAdapter extends RecyclerView.Adapter<StoreGameAdapter.Holde
     void submit(List<Game> games) {
         all.clear();
         all.addAll(games);
+        coverByApp.clear();
+        for (Game game : games) {
+            coverByApp.put(game.app, game.cover);
+        }
         apply();
     }
 
-    void downloads(Map<String, StoreDownloads.Entry> downloads) {
-        states(downloads, installed);
+    void sizes(Map<String, Long> sizes) {
+        Map<String, Long> before = this.sizes;
+        this.sizes = sizes;
+        for (Map.Entry<String, Integer> row : positions.entrySet()) {
+            Long was = before.get(row.getKey());
+            Long now = sizes.get(row.getKey());
+            if (was == null ? now != null : !was.equals(now)) {
+                notifyItemChanged(row.getValue(), STATUS);
+            }
+        }
     }
 
     void installed(Set<String> installed) {
         if (!this.installed.equals(installed)) {
-            states(downloads, installed);
+            this.installed = installed;
+            apply();
         }
     }
 
-    private void states(Map<String, StoreDownloads.Entry> downloads, Set<String> installed) {
+    void downloads(Map<String, StoreDownloads.Entry> downloads) {
         Map<String, StoreDownloads.Entry> before = this.downloads;
-        Set<String> wasInstalled = this.installed;
         this.downloads = downloads;
-        this.installed = installed;
-        for (int i = 0; i < visible.size(); i++) {
-            String app = visible.get(i).app;
-            if (wasInstalled.contains(app) != installed.contains(app) || !sameStatus(before.get(app), downloads.get(app))) {
-                notifyItemChanged(i, STATUS);
+        for (Map.Entry<String, Integer> row : positions.entrySet()) {
+            String app = row.getKey();
+            if (!sameStatus(before.get(app), downloads.get(app))) {
+                notifyItemChanged(row.getValue(), STATUS);
             }
         }
     }
@@ -170,11 +213,12 @@ final class StoreGameAdapter extends RecyclerView.Adapter<StoreGameAdapter.Holde
         if (a == null || b == null) {
             return a == b;
         }
-        return a.state.equals(b.state) && permille(a) == permille(b) && a.message.equals(b.message);
+        return a.state.equals(b.state) && a.permille() == b.permille() && a.message.equals(b.message);
     }
 
-    private static int permille(StoreDownloads.Entry entry) {
-        return entry.total <= 0 ? 0 : (int) Math.min(1000, entry.applied * 1000 / entry.total);
+    String coverOf(String app) {
+        String cover = coverByApp.get(app);
+        return cover == null ? "" : cover;
     }
 
     Bitmap cover(Game game) {
@@ -194,21 +238,55 @@ final class StoreGameAdapter extends RecyclerView.Adapter<StoreGameAdapter.Holde
         loader.shutdownNow();
     }
 
+    boolean isSection(int position) {
+        return position >= 0 && position < rows.size() && rows.get(position) instanceof Section;
+    }
+
     private void apply() {
-        visible.clear();
-        positions.clear();
+        List<Game> ready = new ArrayList<>();
+        List<Game> missing = new ArrayList<>();
         for (Game game : all) {
             if (query.isEmpty() || game.title.toLowerCase(Locale.ROOT).contains(query)) {
-                positions.put(game.app, visible.size());
-                visible.add(game);
+                (installed.contains(game.app) ? ready : missing).add(game);
             }
         }
+        rows.clear();
+        positions.clear();
+        addSection(R.string.downloads_installed, ready);
+        addSection(R.string.epic_not_installed, missing);
         notifyDataSetChanged();
+    }
+
+    private void addSection(int title, List<Game> games) {
+        if (games.isEmpty()) {
+            return;
+        }
+        rows.add(new Section(title, games.size()));
+        for (Game game : games) {
+            positions.put(game.app, rows.size());
+            rows.add(game);
+        }
+    }
+
+    @Override
+    public int getItemViewType(int position) {
+        return rows.get(position) instanceof Section ? TYPE_SECTION : TYPE_GAME;
+    }
+
+    Game at(int position) {
+        return position >= 0 && position < rows.size() && rows.get(position) instanceof Game
+                ? (Game) rows.get(position) : null;
     }
 
     @NonNull
     @Override
-    public Holder onCreateViewHolder(@NonNull ViewGroup parent, int viewType) {
+    public RecyclerView.ViewHolder onCreateViewHolder(@NonNull ViewGroup parent, int viewType) {
+        if (viewType == TYPE_SECTION) {
+            View label = LayoutInflater.from(parent.getContext()).inflate(R.layout.item_gaming_section, parent, false);
+            Theming.apply(label, Palette.defaults(), palette);
+            return new RecyclerView.ViewHolder(label) {
+            };
+        }
         View view = LayoutInflater.from(parent.getContext()).inflate(R.layout.item_app_console, parent, false);
         Theming.apply(view, Palette.defaults(), palette);
         Holder holder = new Holder(view);
@@ -217,24 +295,26 @@ final class StoreGameAdapter extends RecyclerView.Adapter<StoreGameAdapter.Holde
     }
 
     @Override
-    public void onBindViewHolder(@NonNull Holder holder, int position, @NonNull List<Object> payloads) {
-        if (payloads.isEmpty()) {
+    public void onBindViewHolder(@NonNull RecyclerView.ViewHolder holder, int position, @NonNull List<Object> payloads) {
+        if (payloads.isEmpty() || !(holder instanceof Holder)) {
             onBindViewHolder(holder, position);
         } else {
-            bindStatus(holder, visible.get(position));
+            bindStatus((Holder) holder, (Game) rows.get(position));
         }
     }
 
     private void bindStatus(Holder holder, Game game) {
         Context context = holder.itemView.getContext();
         StoreDownloads.Entry entry = downloads.get(game.app);
-        int permille = entry == null ? 0 : permille(entry);
+        int permille = entry == null ? 0 : entry.permille();
         String text;
         int color = palette.get(Palette.Role.TEXT_SECONDARY);
         boolean bar = false;
         if (installed.contains(game.app)) {
-            text = context.getString(R.string.downloads_ready);
-            color = palette.get(Palette.Role.ACCENT);
+            Long bytes = sizes.get(game.app);
+            text = bytes != null && bytes > 0
+                    ? context.getString(R.string.downloads_installed_size, Formatter.formatShortFileSize(context, bytes))
+                    : context.getString(R.string.downloads_installed);
         } else if (entry == null || StoreDownloads.DONE.equals(entry.state) || StoreDownloads.CANCELED.equals(entry.state)) {
             text = context.getString(R.string.epic_not_installed);
         } else if (StoreDownloads.RUNNING.equals(entry.state) && entry.total > 0) {
@@ -254,6 +334,9 @@ final class StoreGameAdapter extends RecyclerView.Adapter<StoreGameAdapter.Holde
         } else {
             text = entry.message.isEmpty() ? context.getString(R.string.downloads_queued) : entry.message;
         }
+        holder.notInstalled = !installed.contains(game.app)
+                && (entry == null || StoreDownloads.DONE.equals(entry.state) || StoreDownloads.CANCELED.equals(entry.state));
+        showBadge(holder, holder.itemView.hasFocus());
         holder.detail.setVisibility(View.VISIBLE);
         holder.detail.setText(text);
         holder.detail.setTextColor(color);
@@ -262,15 +345,28 @@ final class StoreGameAdapter extends RecyclerView.Adapter<StoreGameAdapter.Holde
     }
 
     @Override
-    public void onBindViewHolder(@NonNull Holder holder, int position) {
-        Game game = visible.get(position);
+    public void onBindViewHolder(@NonNull RecyclerView.ViewHolder row, int position) {
+        if (!(row instanceof Holder)) {
+            Section section = (Section) rows.get(position);
+            TextView label = (TextView) row.itemView;
+            label.setText(GamingActivity.sectionLabel(label.getContext(), palette, section.title, section.count));
+            float density = label.getResources().getDisplayMetrics().density;
+            label.setPadding(label.getPaddingStart(), Math.round((position == 0 && section.title == R.string.downloads_installed ? 1 : 8) * density),
+                    label.getPaddingEnd(), label.getPaddingBottom());
+            return;
+        }
+        Holder holder = (Holder) row;
+        Game game = (Game) rows.get(position);
         holder.game = game;
         holder.name.setText(game.title);
+        ProgramAdapter.bindSource(holder.source, StoreAccounts.EPIC, palette);
         bindStatus(holder, game);
         holder.itemView.setOnClickListener(card -> listener.onOpen(game));
-        ProgramAdapter.showConsoleFocus(holder.itemView, holder.play, palette, holder.itemView.hasFocus());
-        holder.itemView.setOnFocusChangeListener((card, focused) ->
-                ProgramAdapter.showConsoleFocus(card, holder.play, palette, focused));
+        holder.itemView.setOnLongClickListener(card -> {
+            listener.onActions(game);
+            return true;
+        });
+        holder.itemView.setOnFocusChangeListener((card, focused) -> showBadge(holder, focused));
 
         holder.art.setImageDrawable(null);
         if (game.cover.isEmpty()) {
@@ -291,13 +387,32 @@ final class StoreGameAdapter extends RecyclerView.Adapter<StoreGameAdapter.Holde
                 if (holder.game == game) {
                     holder.art.setImageBitmap(cover);
                 }
+                listener.onCover(game.cover);
             });
         });
     }
 
     @Override
     public int getItemCount() {
-        return visible.size();
+        return rows.size();
+    }
+
+    private void showBadge(Holder holder, boolean focused) {
+        ProgramAdapter.showConsoleFocus(holder.itemView, holder.play, palette, focused);
+        ImageView badge = holder.play;
+        if (!holder.notInstalled) {
+            badge.setImageResource(R.drawable.ic_play);
+            badge.setImageTintList(ColorStateList.valueOf(palette.get(Palette.Role.ON_ACCENT)));
+            return;
+        }
+        badge.setVisibility(View.VISIBLE);
+        badge.setImageResource(R.drawable.ic_download_small);
+        badge.setImageTintList(ColorStateList.valueOf(palette.get(Palette.Role.TEXT_PRIMARY)));
+        badge.setBackgroundTintList(ColorStateList.valueOf(focused ? palette.get(Palette.Role.ACCENT)
+                : (palette.get(Palette.Role.BACKGROUND) & 0x00FFFFFF) | 0xB3000000));
+        if (focused) {
+            badge.setImageTintList(ColorStateList.valueOf(palette.get(Palette.Role.ON_ACCENT)));
+        }
     }
 
     private Bitmap loadCover(String url) {
@@ -318,6 +433,7 @@ final class StoreGameAdapter extends RecyclerView.Adapter<StoreGameAdapter.Holde
                 if (!temporary.renameTo(file)) {
                     return null;
                 }
+                trimCovers();
             }
             return decode(Files.readAllBytes(file.toPath()));
         } catch (IOException failure) {
@@ -354,7 +470,6 @@ final class StoreGameAdapter extends RecyclerView.Adapter<StoreGameAdapter.Holde
         }
     }
 
-    /** A cover already in the cache, or null. Never downloads. */
     static Bitmap cachedCover(File coverDirectory, String url) {
         if (url == null || url.isEmpty()) {
             return null;
@@ -399,9 +514,11 @@ final class StoreGameAdapter extends RecyclerView.Adapter<StoreGameAdapter.Holde
         final ImageView art;
         final TextView name;
         final TextView detail;
-        final View play;
+        final ImageView play;
+        final ImageView source;
         final ProgressBar progress;
         Game game;
+        boolean notInstalled;
 
         Holder(View view) {
             super(view);
@@ -409,6 +526,7 @@ final class StoreGameAdapter extends RecyclerView.Adapter<StoreGameAdapter.Holde
             name = view.findViewById(R.id.name);
             detail = view.findViewById(R.id.detail);
             play = view.findViewById(R.id.play);
+            source = view.findViewById(R.id.source);
             progress = view.findViewById(R.id.progress);
             art.setLayoutParams(new FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT,
                     FrameLayout.LayoutParams.MATCH_PARENT));

@@ -6,11 +6,26 @@
     android:viewportHeight="80">
 
     <path
-        android:name="arrow"
-        android:pathData="M75,34 V54 M67,46 L75,54 L83,46"
+        android:name="shaft"
+        android:pathData="M75,34 V54"
         android:strokeColor="#FFFFFFFF"
         android:strokeWidth="3"
         android:strokeLineCap="round"
-        android:strokeLineJoin="round"
+        android:trimPathEnd="0" />
+
+    <path
+        android:name="head_left"
+        android:pathData="M75,54 L67,46"
+        android:strokeColor="#FFFFFFFF"
+        android:strokeWidth="3"
+        android:strokeLineCap="round"
+        android:trimPathEnd="0" />
+
+    <path
+        android:name="head_right"
+        android:pathData="M75,54 L83,46"
+        android:strokeColor="#FFFFFFFF"
+        android:strokeWidth="3"
+        android:strokeLineCap="round"
         android:trimPathEnd="0" />
 </vector>

@@ -6,6 +6,7 @@ import android.animation.TimeInterpolator;
 import android.animation.ValueAnimator;
 import android.content.ActivityNotFoundException;
 import android.content.BroadcastReceiver;
+import android.content.ComponentName;
 import android.content.Context;
 import android.content.IntentFilter;
 import android.content.Intent;
@@ -66,7 +67,6 @@ import org.json.JSONObject;
 
 import java.io.File;
 import java.io.IOException;
-import java.util.HashSet;
 import java.util.Set;
 import java.util.function.Consumer;
 import java.util.function.IntConsumer;
@@ -1334,14 +1334,17 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private void switchMode(int mode) {
-        if ((mode == Settings.MODE_GAMING) == settings.gamingMode()) {
-            settings.setMode(mode);
-            return;
-        }
+        boolean changed = (mode == Settings.MODE_GAMING) != settings.gamingMode();
         settings.setMode(mode);
-        Class<?> home = mode == Settings.MODE_GAMING ? GamingActivity.class : MainActivity.class;
-        startActivity(new Intent(this, home).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TASK));
-        finish();
+        if (changed) {
+            startActivity(restartHome(this));
+            finish();
+        }
+    }
+
+    // The task must start from the launcher intent, or a later launcher tap does not match it and stacks a new home.
+    static Intent restartHome(Context context) {
+        return Intent.makeRestartActivityTask(new ComponentName(context, MainActivity.class));
     }
 
     private void bindSwitch(View view, int id, boolean checked, Consumer<Boolean> onChange) {
@@ -1353,18 +1356,9 @@ public class MainActivity extends AppCompatActivity {
 
     private void choice(View view, int id, String[] labels, int selected, IntConsumer onChange) {
         TextView value = view.findViewById(id);
-        int initial = Math.max(0, Math.min(selected, labels.length - 1));
-        value.setText(labels[initial]);
-        value.setTag(initial);
         View row = (View) value.getParent().getParent();
         row.setFocusable(true);
-        row.setOnClickListener(clicked -> Theming.rowDialog(value)
-                .setSingleChoiceItems(labels, (int) value.getTag(), (dialog, position) -> {
-                    value.setText(labels[position]);
-                    value.setTag(position);
-                    onChange.accept(position);
-                    dialog.dismiss();
-                }).setNegativeButton(android.R.string.cancel, null).show());
+        Theming.bindChoice(row, value, labels, selected, onChange, () -> Theming.rowDialog(value));
     }
 
     private void bindDxvk(View view) {
@@ -1553,19 +1547,8 @@ public class MainActivity extends AppCompatActivity {
 
         Palette.Preset[] all = Palette.Preset.values();
         for (int i = 0; i < all.length; i++) {
-            Palette colors = all[i].palette();
-            swatchPreset(presetChips[i], colors);
-
-            boolean current = palette.sameAs(colors);
-            presetChips[i].setStrokeColor(palette.get(current ? Palette.Role.ACCENT : Palette.Role.OUTLINE));
-            presetChips[i].setStrokeWidth(dp(current ? 2 : 1));
+            Theming.paintPreset(presetChips[i], all[i].palette(), palette);
         }
-    }
-
-    private static void swatchPreset(View chip, Palette colors) {
-        ColorPicker.swatch(chip.findViewById(R.id.preset_background), colors.get(Palette.Role.BACKGROUND));
-        ColorPicker.swatch(chip.findViewById(R.id.preset_surface), colors.get(Palette.Role.SURFACE));
-        ColorPicker.swatch(chip.findViewById(R.id.preset_accent), colors.get(Palette.Role.ACCENT));
     }
 
     private MaterialCardView presetChip(Palette.Preset preset, ViewGroup parent) {
@@ -1574,7 +1557,7 @@ public class MainActivity extends AppCompatActivity {
         Palette colors = preset.palette();
 
         ((TextView) chip.findViewById(R.id.preset_name)).setText(preset.labelId);
-        swatchPreset(chip, colors);
+        Theming.paintPreset(chip, colors, palette);
 
         chip.setOnClickListener(button -> editTheme(edited -> {
             for (Palette.Role role : Palette.Role.values()) {
