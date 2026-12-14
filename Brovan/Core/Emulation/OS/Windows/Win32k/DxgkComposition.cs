@@ -406,9 +406,22 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             return true;
         }
 
-        private static void CopySwappingRedBlue(ReadOnlySpan<uint> Source, Span<uint> Target)
+        internal static void CopySwappingRedBlue(ReadOnlySpan<uint> Source, Span<uint> Target)
         {
             int Index = 0;
+            if (Vector256.IsHardwareAccelerated)
+            {
+                Vector256<uint> GreenAlpha = Vector256.Create(0xFF00FF00u);
+                Vector256<uint> LowByte = Vector256.Create(0xFFu);
+                for (; Index <= Source.Length - Vector256<uint>.Count; Index += Vector256<uint>.Count)
+                {
+                    Vector256<uint> Pixel = Vector256.Create(Source.Slice(Index));
+                    Vector256<uint> Swapped = (Pixel & GreenAlpha) | Vector256.ShiftLeft(Pixel & LowByte, 16)
+                        | (Vector256.ShiftRightLogical(Pixel, 16) & LowByte);
+                    Swapped.CopyTo(Target.Slice(Index));
+                }
+            }
+
             if (Vector128.IsHardwareAccelerated)
             {
                 Vector128<uint> GreenAlpha = Vector128.Create(0xFF00FF00u);
