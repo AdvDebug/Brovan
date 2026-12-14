@@ -236,7 +236,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                             if (Status != NTSTATUS.STATUS_SUCCESS)
                                 return Status;
 
-                            Architecture = Process.PID == Instance.WinHelper.PID ? Instance._binary.Architecture : Process.Arch;
+                            Architecture = Instance.WinHelper.IsOwnProcess(Process) ? Instance._binary.Architecture : Process.Arch;
                         }
 
                         NTSTATUS RL = WriteReturnLength(RequiredLength);

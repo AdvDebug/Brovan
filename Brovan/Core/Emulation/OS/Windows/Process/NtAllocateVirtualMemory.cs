@@ -214,7 +214,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             if ((AllocationType & UnsupportedAllocationTypes) != 0)
                 return NTSTATUS.STATUS_NOT_SUPPORTED;
 
-            if (Process.PID != Instance.WinHelper.PID)
+            if (!Instance.WinHelper.IsOwnProcess(Process))
             {
                 // NT: a 32-bit caller gets memory it can address, whatever the target's width.
                 if (OutputWidth < 8)

@@ -27,7 +27,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return Status;
 
             // kernelbase treats a failure here as fatal. Only the priority class of another process is modelled.
-            if (Target.PID != Instance.WinHelper.PID)
+            if (!Instance.WinHelper.IsOwnProcess(Target))
             {
                 if (InfoClass == PROCESSINFOCLASS.ProcessPriorityClass || InfoClass == PROCESSINFOCLASS.ProcessPriorityClassEx)
                     return SetPriorityClass(Instance, Target, ProcessInformation, ProcessInformationLength, InfoClass == PROCESSINFOCLASS.ProcessPriorityClassEx);
@@ -179,7 +179,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return NTSTATUS.STATUS_PRIVILEGE_NOT_HELD;
 
             Process.PriorityClass = PriorityClass;
-            if (Process.PID != Instance.WinHelper.PID)
+            if (!Instance.WinHelper.IsOwnProcess(Process))
                 return NTSTATUS.STATUS_SUCCESS;
 
             Instance.WinHelper.CurrentPriority = WinSysHelper.PriorityClassBase(PriorityClass);
@@ -245,7 +245,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return NTSTATUS.STATUS_INFO_LENGTH_MISMATCH;
             }
 
-            WinProcess CurrentProcess = Instance.WinHelper.WinProcesses.FirstOrDefault(Process => Process.PID == Instance.WinHelper.PID);
+            WinProcess CurrentProcess = Instance.WinHelper.OwnProcess;
             if (CurrentProcess != null)
                 CurrentProcess.InstrumentationCallback = Callback;
 

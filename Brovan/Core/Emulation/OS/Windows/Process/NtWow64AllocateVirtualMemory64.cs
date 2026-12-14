@@ -15,7 +15,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             // An x86 guest has no 64-bit half of its own to allocate in, only a view of another process.
             if (Instance.WinHelper.ResolveProcessHandle(ProcessHandle, AccessMask.ProcessVMOperation, out WinProcess Target) == NTSTATUS.STATUS_SUCCESS &&
-                Target.PID == Instance.WinHelper.PID)
+                Instance.WinHelper.IsOwnProcess(Target))
                 return NTSTATUS.STATUS_NOT_IMPLEMENTED;
 
             // BaseAddress and RegionSize are 64-bit here whatever the guest width is.

@@ -101,7 +101,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 if (Target == null)
                     return NTSTATUS.STATUS_ACCESS_DENIED;
 
-                if (Target.PID != Instance.WinHelper.PID)
+                if (!Instance.WinHelper.IsOwnProcess(Target))
                 {
                     if (Target.Remote == null)
                         return NTSTATUS.STATUS_INVALID_CID;

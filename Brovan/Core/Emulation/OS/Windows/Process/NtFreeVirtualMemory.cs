@@ -50,7 +50,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             ulong BaseAddress = Instance.WinHelper.ReadPointer(BaseAddressPtr);
             ulong RegionSize = Instance.WinHelper.ReadPointer(RegionSizePtr);
 
-            if (Process.PID != Instance.WinHelper.PID)
+            if (!Instance.WinHelper.IsOwnProcess(Process))
             {
                 if (Process.Remote == null)
                     return NTSTATUS.STATUS_INVALID_CID;

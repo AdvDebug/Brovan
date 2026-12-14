@@ -29,7 +29,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (Status != NTSTATUS.STATUS_SUCCESS)
                 return Status;
 
-            if (Process.PID != Instance.WinHelper.PID)
+            if (!Instance.WinHelper.IsOwnProcess(Process))
                 return Instance.WinUnimplemented;
 
             ulong Last = BaseAddress + RegionSize - 1;

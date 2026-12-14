@@ -47,7 +47,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 if (Process == null)
                     continue;
 
-                if (Process.PID == Instance.WinHelper.PID)
+                if (Instance.WinHelper.IsOwnProcess(Process))
                 {
                     CurrentProcessInJob = true;
                     continue;

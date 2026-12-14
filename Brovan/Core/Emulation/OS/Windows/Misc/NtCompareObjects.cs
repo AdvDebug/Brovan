@@ -25,7 +25,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             // check if it is the current process
             if (HandleManager.IsCurrentProcessPseudoHandle(Handle) || Handle == uint.MaxValue)
             {
-                Object = Instance.WinHelper.WinProcesses.FirstOrDefault(Process => Process.PID == Instance.WinHelper.PID);
+                Object = Instance.WinHelper.OwnProcess;
                 return Object != null ? NTSTATUS.STATUS_SUCCESS : NTSTATUS.STATUS_INVALID_HANDLE;
             }
 

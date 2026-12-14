@@ -95,7 +95,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return NTSTATUS.STATUS_SUCCESS;
 
             NTSTATUS Status = Instance.WinHelper.ResolveProcessHandle(ParentHandle, AccessMask.ProcessCreateProcess, out WinProcess Parent);
-            if (Status != NTSTATUS.STATUS_SUCCESS || Parent.PID == Instance.WinHelper.PID)
+            if (Status != NTSTATUS.STATUS_SUCCESS || Instance.WinHelper.IsOwnProcess(Parent))
                 return Status;
 
             Instance.TriggerEventMessage("[-] NtCreateUserProcess: a handle list for a child of another parent is not supported.", LogFlags.Issues);
@@ -305,7 +305,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             const uint JobLimitBreakawayOk = 0x800;
             const uint JobLimitSilentBreakawayOk = 0x1000;
 
-            WinJob Job = Instance.WinHelper.WinProcesses.FirstOrDefault(p => p.PID == Instance.WinHelper.PID)?.Job;
+            WinJob Job = Instance.WinHelper.OwnProcess?.Job;
             if (Job == null)
                 return;
 

@@ -48,7 +48,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return true;
 
             WinProcess Proc = Instance.WinHelper.HandleManager.GetObjectByHandle<WinProcess>(ProcessHandle);
-            if (Proc != null && Proc.PID == Instance.WinHelper.PID)
+            if (Proc != null && Instance.WinHelper.IsOwnProcess(Proc))
                 return true;
 
             return false;

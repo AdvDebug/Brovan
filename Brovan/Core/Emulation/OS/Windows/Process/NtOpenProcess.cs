@@ -39,7 +39,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             bool Own = TargetPid == Instance.WinHelper.PID;
 
-            WinProcess TargetProcess = Instance.WinHelper.GetProcessList().FirstOrDefault(p => p.PID == TargetPid);
+            WinProcess TargetProcess = Own ? Instance.WinHelper.OwnProcess : Instance.WinHelper.GetProcessList().FirstOrDefault(p => p.PID == TargetPid);
             if (!Own)
                 TargetProcess ??= Instance.WinHelper.TryAdoptSessionProcess(TargetPid);
             if (TargetProcess == null)
@@ -61,7 +61,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             else if (Limited && (Granted & ~LimitedRights) != 0)
                 return NTSTATUS.STATUS_ACCESS_DENIED;
 
-            WinHandle EmulatedHandle = Instance.WinHelper.OpenProcessHandle(TargetProcess.PID, (AccessMask)Granted, HandleFlags);
+            WinHandle EmulatedHandle = Instance.WinHelper.OpenProcessHandle(TargetProcess, (AccessMask)Granted, HandleFlags);
             if (EmulatedHandle.Handle == 0)
                 return NTSTATUS.STATUS_INVALID_CID;
 

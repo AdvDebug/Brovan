@@ -40,7 +40,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return NTSTATUS.STATUS_INVALID_PARAMETER_3;
 
             if (Instance.WinHelper.TakeOrResolveProcess(ProcessHandle, AccessMask.ProcessVMOperation, out WinProcess Process) != NTSTATUS.STATUS_SUCCESS
-                || Process.PID != Instance.WinHelper.PID)
+                || !Instance.WinHelper.IsOwnProcess(Process))
                 return NTSTATUS.STATUS_INVALID_HANDLE;
 
             WinSysHelper.UnmapTail Tail = default;

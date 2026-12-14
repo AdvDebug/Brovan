@@ -37,7 +37,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (Status != NTSTATUS.STATUS_SUCCESS)
                 return Status;
 
-            if (SourceProcess == null || SourceProcess.PID != Instance.WinHelper.PID)
+            if (SourceProcess == null || !Instance.WinHelper.IsOwnProcess(SourceProcess))
                 return NTSTATUS.STATUS_NOT_SUPPORTED;
 
             if (!TryResolveSourceObject(Instance, SourceHandle, out IHandleObject SourceObject, out AccessMask SourceAccess, out ObjectHandleFlags SourceAttributes, out ulong SourceKey))
@@ -56,7 +56,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                     return Status;
                 }
 
-                bool Local = TargetProcess != null && TargetProcess.PID == Instance.WinHelper.PID;
+                bool Local = TargetProcess != null && Instance.WinHelper.IsOwnProcess(TargetProcess);
                 RemoteGuestProcess? Remote = Local ? null : TargetProcess?.Remote;
                 if (!Local && Remote == null)
                 {
@@ -177,7 +177,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             if (IsCurrentProcessPseudo(ProcessHandle))
             {
-                Process = Instance.WinHelper.WinProcesses.FirstOrDefault(p => p.PID == Instance.WinHelper.PID);
+                Process = Instance.WinHelper.OwnProcess;
                 return Process != null ? NTSTATUS.STATUS_SUCCESS : NTSTATUS.STATUS_INVALID_HANDLE;
             }
 
@@ -200,7 +200,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             if (IsCurrentProcessPseudo(SourceHandle))
             {
-                SourceObject = Instance.WinHelper.WinProcesses.FirstOrDefault(p => p.PID == Instance.WinHelper.PID);
+                SourceObject = Instance.WinHelper.OwnProcess;
                 SourceAccess = AccessMask.ProcessAllAccess;
                 return SourceObject != null;
             }

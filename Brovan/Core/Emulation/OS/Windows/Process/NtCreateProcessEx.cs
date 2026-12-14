@@ -22,7 +22,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             if (Instance.WinHelper.IsCurrentProcessHandle(ParentProcessHandle, AccessMask.ProcessCreateProcess))
             {
-                WinProcess Current = Instance.WinHelper.WinProcesses.FirstOrDefault(Process => Process.PID == Instance.WinHelper.PID);
+                WinProcess Current = Instance.WinHelper.OwnProcess;
                 if (Current == null)
                 {
                     Status = NTSTATUS.STATUS_INVALID_HANDLE;
@@ -158,7 +158,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             Instance.WinHelper.WinProcesses.Add(CreatedProcess);
 
             AccessMask GrantedAccess = (AccessMask)DesiredAccess;
-            WinHandle NewHandle = Instance.WinHelper.OpenProcessHandle(NewPID, GrantedAccess, HandleFlags);
+            WinHandle NewHandle = Instance.WinHelper.OpenProcessHandle(CreatedProcess, GrantedAccess, HandleFlags);
             if (NewHandle.Handle == 0)
             {
                 Instance.WinHelper.WinProcesses.RemoveAll(Process => Process.PID == NewPID);

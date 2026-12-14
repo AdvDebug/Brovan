@@ -476,11 +476,11 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
 
         private static void StoreShutdownParameters(byte[] Reply, BinaryEmulator Instance)
         {
-            if (Reply.Length < OffCsrDataStart + 8 || Instance.WinHelper.WinProcesses.FirstOrDefault(Proc => Proc.PID == Instance.WinHelper.PID) == null)
+            if (Reply.Length < OffCsrDataStart + 8 || Instance.WinHelper.OwnProcess == null)
                 return;
 
-            Instance.WinHelper.WinProcesses.FirstOrDefault(Proc => Proc.PID == Instance.WinHelper.PID).ShutdownLevel = ReadU32(Reply, OffCsrDataStart + 0x00);
-            Instance.WinHelper.WinProcesses.FirstOrDefault(Proc => Proc.PID == Instance.WinHelper.PID).ShutdownFlags = ReadU32(Reply, OffCsrDataStart + 0x04);
+            Instance.WinHelper.OwnProcess.ShutdownLevel = ReadU32(Reply, OffCsrDataStart + 0x00);
+            Instance.WinHelper.OwnProcess.ShutdownFlags = ReadU32(Reply, OffCsrDataStart + 0x04);
         }
 
         private static void WriteShutdownParameters(byte[] Reply, BinaryEmulator Instance)
@@ -488,12 +488,12 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
             if (Reply.Length < OffCsrDataStart + 8)
                 return;
 
-            uint Level = Instance.WinHelper.WinProcesses.FirstOrDefault(Proc => Proc.PID == Instance.WinHelper.PID)?.ShutdownLevel ?? 0x280;
+            uint Level = Instance.WinHelper.OwnProcess?.ShutdownLevel ?? 0x280;
             if (Level == 0)
                 Level = 0x280;
 
             WriteU32(Reply, OffCsrDataStart + 0x00, Level);
-            WriteU32(Reply, OffCsrDataStart + 0x04, Instance.WinHelper.WinProcesses.FirstOrDefault(Proc => Proc.PID == Instance.WinHelper.PID)?.ShutdownFlags ?? 0);
+            WriteU32(Reply, OffCsrDataStart + 0x04, Instance.WinHelper.OwnProcess?.ShutdownFlags ?? 0);
         }
 
         private static NTSTATUS HandleBaseSrvNlsGetUserInfo(byte[] Reply, BinaryEmulator Instance)

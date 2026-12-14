@@ -216,7 +216,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return true;
 
             WinProcess Process = GetProcessByHandle(ProcessHandle, AccessMask.GiveTemp);
-            if (Process == null || Process.PID != PID)
+            if (!IsOwnProcess(Process))
                 return false;
 
             AccessMask Granted = HandleManager.GetPermissionsByHandle(ProcessHandle);
@@ -2090,7 +2090,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             ulong Total = 0;
             for (int i = 0; i < ListedProcesses.Count; i++)
-                Total += GetProcessEntrySize(ListedProcesses[i].Pid, ListedProcesses[i].Name, HeaderSize, ThreadSize);
+                Total += GetProcessEntrySize(ListedProcesses[i].Process, ListedProcesses[i].Name, HeaderSize, ThreadSize);
 
             RequiredLength = Total > uint.MaxValue ? uint.MaxValue : (uint)Total;
             if (BufferLength < RequiredLength)
@@ -2100,7 +2100,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             for (int i = 0; i < ListedProcesses.Count; i++)
             {
                 (WinProcess Process, uint Pid, uint MainThreadId, string Name) Entry = ListedProcesses[i];
-                uint EntrySize = GetProcessEntrySize(Entry.Pid, Entry.Name, HeaderSize, ThreadSize);
+                uint EntrySize = GetProcessEntrySize(Entry.Process, Entry.Name, HeaderSize, ThreadSize);
 
                 Span<byte> Data = Shared.GetSpan(EntrySize);
                 Data.Clear();
@@ -2126,7 +2126,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             for (int i = 0; i < WinProcesses.Count; i++)
             {
                 WinProcess Process = WinProcesses[i];
-                if (Process.PID != PID && !IsProcessAlive(Process))
+                if (!IsOwnProcess(Process) && !IsProcessAlive(Process))
                     continue;
 
                 if (Process.MainThreadId == 0 && Process.PID != 0)
@@ -2211,9 +2211,9 @@ namespace Brovan.Core.Emulation.OS.Windows
             return string.IsNullOrEmpty(Name) ? 0u : ((uint)Name.Length * 2 + 2 + 7) & ~7u;
         }
 
-        private uint GetProcessEntrySize(uint Pid, string Name, uint HeaderSize, uint ThreadSize)
+        private uint GetProcessEntrySize(WinProcess Process, string Name, uint HeaderSize, uint ThreadSize)
         {
-            uint Threads = Pid == PID ? CountLiveThreads() : 1u;
+            uint Threads = IsOwnProcess(Process) ? CountLiveThreads() : 1u;
             uint NameBytes = string.IsNullOrEmpty(Name) ? 0u : (uint)Name.Length * 2 + 2;
             return HeaderSize + Threads * ThreadSize + ((NameBytes + 7) & ~7u);
         }
@@ -2232,7 +2232,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         private void WriteProcessEntry(Span<byte> Data, ulong Address, WinProcess Process, uint Pid, uint MainThreadId, string Name, uint NextEntryOffset, uint HeaderSize, uint ThreadSize, bool Is64)
         {
-            bool Own = Pid == PID;
+            bool Own = IsOwnProcess(Process);
             uint PointerBytes = Is64 ? 8u : 4u;
 
             void WritePointerField(Span<byte> Target, int Offset, ulong Value)
@@ -2642,9 +2642,9 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return;
 
             if (Process.CreationTime == 0)
-                InitializeProcessTimes(Process, Process.PID == PID ? Emulator.EmulatedTickCount64 : 0, false);
+                InitializeProcessTimes(Process, IsOwnProcess(Process) ? Emulator.EmulatedTickCount64 : 0, false);
 
-            if (Process.PID == PID && Process.ExitTime == 0)
+            if (IsOwnProcess(Process) && Process.ExitTime == 0)
                 Process.UserTime = Math.Max(Process.UserTime, SaturatingMillisecondsToFileTimeDuration(Emulator.EmulatedTickCount64));
         }
 
@@ -2830,6 +2830,8 @@ namespace Brovan.Core.Emulation.OS.Windows
         public List<WinProcess> WinProcesses = new List<WinProcess>();
         internal WinProcess ShellProcess { get; private set; }
         internal WinProcess OwnProcess { get; private set; }
+
+        internal bool IsOwnProcess(WinProcess Process) => Process != null && ReferenceEquals(Process, OwnProcess);
         internal readonly Dictionary<Guid, RPC.Ports.RpcssPortHandler.HostClass> HostClasses = new();
         internal readonly Dictionary<string, RPC.Ports.RpcssPortHandler.HostClass> HostActivatableClasses = new(StringComparer.OrdinalIgnoreCase);
         internal readonly Dictionary<(Guid Interface, ushort Major), RPC.Ports.EndpointMapper.Entry> HostEndpoints = new();
@@ -5916,8 +5918,11 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (Process == null)
                 return new WinHandle();
 
-            return HandleManager.AddHandle(Process, ProcessOpenRights(Permissions), Flags);
+            return OpenProcessHandle(Process, Permissions, Flags);
         }
+
+        public WinHandle OpenProcessHandle(WinProcess Process, AccessMask Permissions, ObjectHandleFlags Flags = ObjectHandleFlags.None)
+            => HandleManager.AddHandle(Process, ProcessOpenRights(Permissions), Flags);
 
         public WinProcess? GetProcessByHandle(ulong Handle, AccessMask Purpose)
         {
@@ -12125,7 +12130,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         // A call on this process's address space runs without KernelLock, on the process resolved here.
         internal WinSyscallDomain ResolveAddressSpaceCall(ulong ProcessHandle, AccessMask RequiredAccess)
         {
-            if (ResolveProcessHandle(ProcessHandle, RequiredAccess, out WinProcess Process) != NTSTATUS.STATUS_SUCCESS || Process.PID != PID)
+            if (ResolveProcessHandle(ProcessHandle, RequiredAccess, out WinProcess Process) != NTSTATUS.STATUS_SUCCESS || !IsOwnProcess(Process))
                 return WinSyscallDomain.KernelLock;
 
             KeepResolvedProcess(ProcessHandle, Process);

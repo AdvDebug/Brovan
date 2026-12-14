@@ -99,7 +99,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             if (JobHandle == 0)
             {
-                Job = Instance.WinHelper.WinProcesses.FirstOrDefault(p => p.PID == Instance.WinHelper.PID)?.Job;
+                Job = Instance.WinHelper.OwnProcess?.Job;
                 return Job != null ? NTSTATUS.STATUS_SUCCESS : NTSTATUS.STATUS_INVALID_HANDLE;
             }
 

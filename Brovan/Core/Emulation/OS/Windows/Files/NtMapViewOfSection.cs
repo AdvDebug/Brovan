@@ -228,7 +228,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (ProcessStatus != NTSTATUS.STATUS_SUCCESS)
                 return ProcessStatus;
 
-            if (TargetProcess.PID != Instance.WinHelper.PID)
+            if (!Instance.WinHelper.IsOwnProcess(TargetProcess))
                 return NTSTATUS.STATUS_INVALID_HANDLE;
 
             if (BaseAddressPtr == 0 || ViewSizePtr == 0)

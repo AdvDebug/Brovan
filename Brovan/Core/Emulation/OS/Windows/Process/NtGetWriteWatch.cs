@@ -45,7 +45,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (BaseAddress > Last)
                 return NTSTATUS.STATUS_INVALID_PARAMETER_4;
 
-            if (Process.PID != Instance.WinHelper.PID)
+            if (!Instance.WinHelper.IsOwnProcess(Process))
                 return Instance.WinUnimplemented;
 
             using RankedLock.Scope AddressHold = Instance.AddressSpace.Hold();

@@ -53,7 +53,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 if (ResolveStatus != NTSTATUS.STATUS_SUCCESS)
                     return ResolveStatus;
 
-                bool Own = Process.PID == Instance.WinHelper.PID;
+                bool Own = Instance.WinHelper.IsOwnProcess(Process);
 
                 switch (InfoClass)
                 {
@@ -641,7 +641,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         private static uint SessionIdOf(BinaryEmulator Instance, WinProcess Process)
         {
-            if (Process.PID == Instance.WinHelper.PID)
+            if (Instance.WinHelper.IsOwnProcess(Process))
                 return Process.PrimaryToken?.SessionId ?? 1;
 
             return Process.PID <= 4 || Process.RunningUser == User.System || Process.RunningUser == User.LocalService ? 0u : 1u;
