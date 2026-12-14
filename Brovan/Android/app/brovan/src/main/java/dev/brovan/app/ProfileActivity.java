@@ -157,7 +157,7 @@ public class ProfileActivity extends AppCompatActivity {
         choice(R.id.profile_pointer, "pointer", getResources().getStringArray(R.array.pointer_modes),
                 defaults.pointerMode(), own.pointerMode());
         choice(R.id.profile_network, "network", getResources().getStringArray(R.array.network_modes),
-                defaults.network(), own.network());
+                own.defaultNetwork(), own.network());
         choice(R.id.profile_scale, "render_scale", getResources().getStringArray(R.array.render_scales),
                 defaults.renderScale(), own.renderScale());
         choice(R.id.profile_display_scale, "display_scale", Settings.displayScaleLabels(this),

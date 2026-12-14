@@ -1,7 +1,10 @@
 using System;
 using System.Buffers;
 using System.Collections.Generic;
+using System.IO;
+using System.Security.Cryptography;
 using System.Threading;
+using Brovan.Core.Helpers;
 using Brovan.Core.Settings;
 
 namespace Brovan.Stores
@@ -15,7 +18,7 @@ namespace Brovan.Stores
         Failed,
     }
 
-    internal sealed class StoreException : Exception
+    internal class StoreException : Exception
     {
         public StoreException(StoreFailure kind, string message) : base(message)
         {
@@ -25,6 +28,17 @@ namespace Brovan.Stores
         public StoreFailure Kind { get; }
 
         public int Status { get; init; }
+    }
+
+    internal sealed class DownloadTooLargeException : StoreException
+    {
+        public DownloadTooLargeException(long length) : base(StoreFailure.Failed, "A download is larger than allowed.")
+        {
+            Length = length;
+        }
+
+        /// <summary>The length the server declared, or -1.</summary>
+        public long Length { get; }
     }
 
     internal sealed record LaunchArguments(string Arguments, int ExpiresInSeconds);
@@ -54,6 +68,119 @@ namespace Brovan.Stores
 
     internal sealed record PreparedInstall(string Version, InstallPlan Plan, byte[] PlanDigest, IChunkSource Source);
 
+    internal sealed record PrepareOutcome(PreparedInstall Install, string Version, long ManifestBytes);
+
+    // Keyed by the manifest's SHA-1, which Epic's asset reply gives as "hash".
+    internal sealed class ManifestCache
+    {
+        private static readonly TimeSpan AbandonedWrite = TimeSpan.FromHours(1);
+        private readonly string _directory;
+        private readonly long _budget;
+
+        public ManifestCache(string storeDirectory, long budget)
+        {
+            _directory = string.IsNullOrEmpty(storeDirectory) ? null : Path.Combine(storeDirectory, "manifests");
+            _budget = budget;
+        }
+
+        public static bool IsKey(string hash)
+        {
+            if (hash is not { Length: 40 })
+                return false;
+            foreach (char c in hash)
+            {
+                if (!char.IsAsciiHexDigit(c))
+                    return false;
+            }
+            return true;
+        }
+
+        public static bool Matches(string key, byte[] digest) =>
+            Convert.ToHexString(digest).Equals(key, StringComparison.OrdinalIgnoreCase);
+
+        public byte[] Read(string key)
+        {
+            if (_directory == null || !IsKey(key))
+                return null;
+            string path = PathOf(key);
+            try
+            {
+                FileInfo file = new(path);
+                if (!file.Exists || file.Length > _budget / 2)
+                    return null;
+                byte[] manifest = File.ReadAllBytes(path);
+                if (!Matches(key, SHA1.HashData(manifest)))
+                {
+                    File.Delete(path);
+                    return null;
+                }
+                File.SetLastWriteTimeUtc(path, DateTime.UtcNow);
+                return manifest;
+            }
+            catch (Exception failure) when (failure is IOException or UnauthorizedAccessException)
+            {
+                Utils.LogError("[stores] saved manifest unreadable: " + failure.GetType().Name);
+                return null;
+            }
+        }
+
+        public void Write(string key, byte[] manifest)
+        {
+            if (_directory == null || !IsKey(key) || manifest.Length > _budget / 2)
+                return;
+            string temporary = Path.Combine(_directory, key + "." + Guid.NewGuid().ToString("N") + ".tmp");
+            try
+            {
+                Directory.CreateDirectory(_directory);
+                File.WriteAllBytes(temporary, manifest);
+                File.Move(temporary, PathOf(key), true);
+                Trim();
+            }
+            catch (Exception failure) when (failure is IOException or UnauthorizedAccessException)
+            {
+                Utils.LogError("[stores] manifest not saved: " + failure.GetType().Name);
+                TryDelete(temporary);
+            }
+        }
+
+        public static void Forget(string storeDirectory)
+        {
+            if (string.IsNullOrEmpty(storeDirectory))
+                return;
+            string directory = Path.Combine(storeDirectory, "manifests");
+            if (Directory.Exists(directory))
+                Directory.Delete(directory, true);
+        }
+
+        private void Trim()
+        {
+            DateTime abandoned = DateTime.UtcNow - AbandonedWrite;
+            foreach (FileInfo temporary in new DirectoryInfo(_directory).GetFiles("*.tmp"))
+            {
+                if (temporary.LastWriteTimeUtc <= abandoned)
+                    TryDelete(temporary.FullName);
+            }
+            GeneralHelper.IO.TrimToBudget(GeneralHelper.IO.FilesToTrim(_directory, "*.manifest"), _budget, TimeSpan.Zero,
+                static entry => TryDelete(entry.Path));
+        }
+
+        private static bool TryDelete(string path)
+        {
+            try
+            {
+                File.Delete(path);
+                return true;
+            }
+            catch (Exception failure) when (failure is IOException or UnauthorizedAccessException)
+            {
+                Utils.LogError("[stores] saved manifest not removed: " + failure.GetType().Name);
+                return false;
+            }
+        }
+
+        private string PathOf(string key) => Path.Combine(_directory, key.ToUpperInvariant() + ".manifest");
+    }
+
     internal sealed record StoreGame(string Namespace, string CatalogItemId, string AppName, string Title, string Cover);
 
     internal sealed record StoreLibrary(List<StoreGame> Games, int Unresolved, int HeldBack);
@@ -77,7 +204,8 @@ namespace Brovan.Stores
 
         void SignOut(StoreSession session);
 
-        PreparedInstall PrepareInstall(StoreSession session, StoreGame game, CancellationToken cancel);
+        PrepareOutcome PrepareInstall(StoreSession session, StoreGame game, string cacheDirectory, long manifestLimit,
+            CancellationToken cancel);
 
         LaunchArguments LaunchArguments(StoreSession session, string app, string space, string locale);
 

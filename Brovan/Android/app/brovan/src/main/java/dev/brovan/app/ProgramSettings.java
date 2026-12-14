@@ -102,7 +102,12 @@ final class ProgramSettings {
     }
 
     String controlLayout() { return values.getProperty("layout", defaults.controlLayout()); }
-    int network() { return integer("network", defaults.network(), Settings.NETWORK_MODE_COUNT); }
+    int network() { return integer("network", defaultNetwork(), Settings.NETWORK_MODE_COUNT); }
+
+    int defaultNetwork() {
+        return values.getProperty(Library.KEY_STORE, "").isEmpty() ? defaults.network() : Settings.NETWORK_FULL;
+    }
+
     int renderScale() { return integer("render_scale", defaults.renderScale(), Settings.RENDER_SCALES.length); }
     int lowMemory() { return integer("low_memory", defaults.lowMemory(), Settings.LOW_MEMORY_LEVELS.length); }
     int cores() { return integer("cores", defaults.cores(), Settings.CORE_CHOICES); }

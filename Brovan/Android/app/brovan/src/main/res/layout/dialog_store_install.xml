@@ -53,6 +53,17 @@
                 android:textSize="14sp" />
 
             <TextView
+                android:id="@+id/install_check"
+                android:layout_width="wrap_content"
+                android:layout_height="40dp"
+                android:background="?attr/selectableItemBackground"
+                android:gravity="center_vertical"
+                android:text="@string/install_check_size"
+                android:textColor="@color/accent"
+                android:textSize="14sp"
+                android:visibility="gone" />
+
+            <TextView
                 android:id="@+id/install_status"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"

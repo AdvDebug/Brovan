@@ -49,6 +49,14 @@ final class GuestRun implements BrovanNative.Listener, BrovanNative.PlayerListen
         publishSettings();
     }
 
+    void whenSignInSettled(Runnable then) {
+        if (signIn == null) {
+            then.run();
+        } else {
+            signIn.whenSettled(then);
+        }
+    }
+
     static GuestRun current() {
         return current;
     }
@@ -131,7 +139,7 @@ final class GuestRun implements BrovanNative.Listener, BrovanNative.PlayerListen
                 : guestDirectory;
 
         String arguments = settings.getStringExtra(PlayerActivity.EXTRA_ARGUMENTS);
-        String storeArguments = StoreLaunch.result(signIn);
+        String storeArguments = signIn == null ? null : signIn.arguments();
         if (signIn != null && storeArguments == null) {
             Toast.makeText(context, R.string.store_launch_offline, Toast.LENGTH_LONG).show();
         }

@@ -162,6 +162,7 @@ final class StoreAccounts {
             request.put("op", op);
             request.put("store", store);
             request.put("dir", directory().getAbsolutePath());
+            request.put("lowMemory", Settings.LOW_MEMORY_LEVELS[new Settings(context).lowMemory()]);
             String record = record(store);
             if (record != null) {
                 request.put("record", record);

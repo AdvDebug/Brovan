@@ -7,6 +7,8 @@ import android.net.ConnectivityManager;
 import android.net.NetworkCapabilities;
 import android.os.Binder;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
 import android.os.IBinder;
 import android.os.Parcel;
 import android.os.Process;
@@ -19,15 +21,13 @@ import org.json.JSONException;
 import org.json.JSONObject;
 
 import java.io.IOException;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.CountDownLatch;
-import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
-import java.util.concurrent.Future;
-import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
 
@@ -39,6 +39,7 @@ final class StoreLaunch {
     private static final int TAKE = IBinder.FIRST_CALL_TRANSACTION;
     private static final long DEFAULT_LIFETIME_S = 300;
     private static final long SIGN_IN_WAIT_MS = 2000;
+    private static final long SIGN_IN_SLACK_MS = 500;
     private static final ExecutorService WORKER = Executors.newCachedThreadPool(
             task -> new Thread(task, "store-launch"));
 
@@ -80,38 +81,50 @@ final class StoreLaunch {
         return binder;
     }
 
+    /** A sign-in the player asked for. Main thread only, except the thread that asks. */
     static final class Pending {
-        private final Future<String> task;
-        private final long deadline;
+        private final Handler main = new Handler(Looper.getMainLooper());
+        private final List<Runnable> waiting = new ArrayList<>();
+        private boolean settled;
+        private String arguments;
 
-        private Pending(Future<String> task, long deadline) {
-            this.task = task;
-            this.deadline = deadline;
+        private Pending(IBinder binder) {
+            // The launcher side waits SIGN_IN_WAIT_MS from the moment the request reaches it.
+            main.postAtTime(() -> settle(null), SystemClock.uptimeMillis() + SIGN_IN_WAIT_MS + SIGN_IN_SLACK_MS);
+            new Thread(() -> {
+                String taken = take(binder);
+                main.post(() -> settle(taken));
+            }, "store-sign-in").start();
+        }
+
+        void whenSettled(Runnable then) {
+            if (settled) {
+                then.run();
+            } else {
+                waiting.add(then);
+            }
+        }
+
+        String arguments() {
+            return arguments;
+        }
+
+        private void settle(String taken) {
+            if (settled) {
+                return;
+            }
+            settled = true;
+            arguments = taken;
+            main.removeCallbacksAndMessages(null);
+            for (Runnable then : waiting) {
+                then.run();
+            }
+            waiting.clear();
         }
     }
 
     static Pending takeLater(IBinder binder) {
-        if (binder == null) {
-            return null;
-        }
-        FutureTask<String> task = new FutureTask<>(() -> take(binder));
-        new Thread(task, "store-sign-in").start();
-        return new Pending(task, SystemClock.uptimeMillis() + SIGN_IN_WAIT_MS);
-    }
-
-    static String result(Pending pending) {
-        if (pending == null) {
-            return null;
-        }
-        try {
-            return pending.task.get(Math.max(0, pending.deadline - SystemClock.uptimeMillis()), TimeUnit.MILLISECONDS);
-        } catch (ExecutionException | TimeoutException failed) {
-            Log.w(TAG, "store sign-in not available: " + failed.getClass().getSimpleName());
-            return null;
-        } catch (InterruptedException interrupted) {
-            Thread.currentThread().interrupt();
-            return null;
-        }
+        return binder == null ? null : new Pending(binder);
     }
 
     private static String take(IBinder binder) {

@@ -12,6 +12,7 @@ using System.Text;
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
+using Brovan.Core.Settings;
 
 namespace Brovan.Stores
 {
@@ -272,12 +273,27 @@ namespace Brovan.Stores
             }
         }
 
-        public PreparedInstall PrepareInstall(StoreSession session, StoreGame game, CancellationToken cancel)
+        public PrepareOutcome PrepareInstall(StoreSession session, StoreGame game, string cacheDirectory, long manifestLimit,
+            CancellationToken cancel)
         {
             string url = $"{LauncherHost}/launcher/api/public/assets/v2/platform/Windows/namespace/{Uri.EscapeDataString(game.Namespace)}" +
                 $"/catalogItem/{Uri.EscapeDataString(game.CatalogItemId)}/app/{Uri.EscapeDataString(game.AppName)}/label/Live";
             using HttpRequestMessage request = Authed(HttpMethod.Get, url, session);
-            (string build, List<EpicMirror> mirrors) = ParseBuild(Read(request, StoreFailure.Unauthorized, gameRequest: true));
+            (string build, string hash, List<EpicMirror> mirrors) = ParseBuild(Read(request, StoreFailure.Unauthorized, gameRequest: true));
+
+            ManifestCache saved = new(cacheDirectory, MemoryBudget.StoreManifestDirectoryBytes);
+            bool knownHash = ManifestCache.IsKey(hash);
+            byte[] kept = saved.Read(hash);
+            if (kept != null)
+            {
+                try
+                {
+                    return Prepared(build, kept, Convert.FromHexString(hash), mirrors);
+                }
+                catch (StoreException)
+                {
+                }
+            }
 
             StoreException last = null;
             bool transient = false;
@@ -286,7 +302,11 @@ namespace Brovan.Stores
                 byte[] manifest;
                 try
                 {
-                    manifest = EpicChunkSource.DownloadManifest(mirror, cancel);
+                    manifest = EpicChunkSource.DownloadManifest(mirror, manifestLimit, cancel);
+                }
+                catch (DownloadTooLargeException large) when (manifestLimit < long.MaxValue)
+                {
+                    return new PrepareOutcome(null, build, large.Length);
                 }
                 catch (StoreException refused) when (refused.Kind == StoreFailure.Failed)
                 {
@@ -298,28 +318,43 @@ namespace Brovan.Stores
                     transient = true;
                     continue;
                 }
+                byte[] digest = SHA1.HashData(manifest);
+                if (knownHash && !ManifestCache.Matches(hash, digest))
+                {
+                    last = new StoreException(StoreFailure.Failed, "Epic sent a file list for another version of the game.");
+                    continue;
+                }
+                PrepareOutcome outcome;
                 try
                 {
-                    return new PreparedInstall(build, EpicManifest.Parse(manifest, build), SHA1.HashData(manifest),
-                        new EpicChunkSource(mirrors));
+                    outcome = Prepared(build, manifest, digest, mirrors);
                 }
                 catch (StoreException damaged)
                 {
                     last = damaged;
+                    continue;
                 }
+                if (knownHash)
+                    saved.Write(hash, manifest);
+                return outcome;
             }
             throw transient || last == null
                 ? new StoreException(StoreFailure.Network, "No Epic mirror served the game's file list.")
                 : last;
         }
 
-        internal static (string Build, List<EpicMirror> Mirrors) ParseBuild(string body)
+        private static PrepareOutcome Prepared(string build, byte[] manifest, byte[] digest, List<EpicMirror> mirrors) =>
+            new(new PreparedInstall(build, EpicManifest.Parse(manifest, build), digest, new EpicChunkSource(mirrors)),
+                build, manifest.Length);
+
+        internal static (string Build, string Hash, List<EpicMirror> Mirrors) ParseBuild(string body)
         {
             try
             {
                 using JsonDocument document = JsonDocument.Parse(body);
                 JsonElement element = document.RootElement.GetProperty("elements")[0];
                 string build = Text(element, "buildVersion") ?? "";
+                string hash = Text(element, "hash");
                 List<EpicMirror> plain = new();
                 List<EpicMirror> signed = new();
                 foreach (JsonElement manifest in element.GetProperty("manifests").EnumerateArray())
@@ -343,7 +378,7 @@ namespace Brovan.Stores
                 plain.AddRange(signed);
                 if (plain.Count == 0)
                     throw new StoreException(StoreFailure.Failed, "Epic offered no download for this game.");
-                return (build, plain);
+                return (build, hash, plain);
             }
             catch (Exception failure) when (failure is JsonException or KeyNotFoundException or InvalidOperationException
                                                or IndexOutOfRangeException)
@@ -355,6 +390,7 @@ namespace Brovan.Stores
         public void Forget(string cacheDirectory)
         {
             _heldBack.Clear();
+            ManifestCache.Forget(cacheDirectory);
             string path = Path.Combine(cacheDirectory, CacheFile);
             if (File.Exists(path))
                 File.Delete(path);
@@ -690,6 +726,7 @@ namespace Brovan.Stores
             AllowAutoRedirect = false,
             ConnectTimeout = TimeSpan.FromSeconds(15),
             MaxConnectionsPerServer = 32,
+            MaxResponseDrainSize = 0,
             PooledConnectionLifetime = TimeSpan.FromMinutes(10),
         })
         {
@@ -717,11 +754,11 @@ namespace Brovan.Stores
                 _speed[i] = new MirrorSpeed();
         }
 
-        internal static byte[] DownloadManifest(EpicMirror mirror, CancellationToken cancel)
+        internal static byte[] DownloadManifest(EpicMirror mirror, long limit, CancellationToken cancel)
         {
             try
             {
-                (byte[] buffer, int length) = DownloadAsync(mirror.Manifest + mirror.Query, MaxManifestBytes, cancel)
+                (byte[] buffer, int length) = DownloadAsync(mirror.Manifest + mirror.Query, (int)Math.Min(limit, MaxManifestBytes), cancel)
                     .GetAwaiter().GetResult();
                 if (length == buffer.Length)
                     return buffer;
@@ -845,7 +882,7 @@ namespace Brovan.Stores
                 }
                 long? declared = response.Content.Headers.ContentLength;
                 if (declared > limit)
-                    throw new StoreException(StoreFailure.Failed, "A download is larger than allowed.");
+                    throw new DownloadTooLargeException(declared.Value);
 
                 await using Stream body = await response.Content.ReadAsStreamAsync(idle.Token).ConfigureAwait(false);
                 return declared is > 0
@@ -896,7 +933,7 @@ namespace Brovan.Stores
                         {
                             byte[] probe = new byte[1];
                             if (await body.ReadAsync(probe, cancel).ConfigureAwait(false) != 0)
-                                throw new StoreException(StoreFailure.Failed, "A download is larger than allowed.");
+                                throw new DownloadTooLargeException(-1);
                             return (buffer, length);
                         }
                         capacity = (int)Math.Min((long)capacity * 2, limit);

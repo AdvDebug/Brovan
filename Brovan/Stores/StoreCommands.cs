@@ -5,6 +5,7 @@ using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Threading;
+using Brovan.Core.Settings;
 
 namespace Brovan.Stores
 {
@@ -55,6 +56,9 @@ namespace Brovan.Stores
 
         private static string ExecuteLocked(string op, JsonElement request)
         {
+            if (Enum.TryParse(Text(request, "lowMemory"), true, out MemoryProfile profile) && Enum.IsDefined(profile)
+                && profile != MemoryBudget.Profile)
+                MemoryBudget.Profile = profile;
             StoreAccounts.TakeRotated();
             string reply = Dispatch(op, request);
             StoreSession rotated = StoreAccounts.TakeRotated();
@@ -280,13 +284,27 @@ namespace Brovan.Stores
 
         private static string DownloadKey(IStoreClient client, StoreGame game) => client.Id + ":" + game.AppName;
 
-        private static PreparedInstall PrepareFresh(IStoreClient client, JsonElement request, StoreGame game) =>
-            WithSession(client, Text(request, "record"), session => client.PrepareInstall(session, game, CancellationToken.None));
+        private static PrepareOutcome PrepareFresh(IStoreClient client, JsonElement request, StoreGame game, long manifestLimit) =>
+            WithSession(client, Text(request, "record"),
+                session => client.PrepareInstall(session, game, Text(request, "dir"), manifestLimit, CancellationToken.None));
 
         private static string Prepare(IStoreClient client, JsonElement request)
         {
             StoreGame game = ReadGame(request);
-            PreparedInstall install = PrepareFresh(client, request, game);
+            long limit = request.TryGetProperty("limit", out JsonElement cap) && cap.TryGetInt64(out long bytes) && bytes >= 0
+                ? bytes
+                : long.MaxValue;
+            PrepareOutcome outcome = PrepareFresh(client, request, game, limit);
+            if (outcome.Install == null)
+            {
+                return Reply(writer =>
+                {
+                    writer.WriteBoolean("needsCheck", true);
+                    writer.WriteString("version", outcome.Version);
+                    writer.WriteNumber("manifestBytes", outcome.ManifestBytes);
+                });
+            }
+            PreparedInstall install = outcome.Install;
             if (string.IsNullOrEmpty(install.Plan.LaunchExe))
                 return Failure(StoreFailure.Failed, "Epic lists no program to start for this game.");
             StoreDownloads.Remember(DownloadKey(client, game), install);
@@ -311,7 +329,8 @@ namespace Brovan.Stores
             if (string.IsNullOrEmpty(requestId))
                 return Failure(StoreFailure.Failed, "No download request.");
             string key = DownloadKey(client, game) + "#" + requestId;
-            PreparedInstall install = StoreDownloads.Take(DownloadKey(client, game)) ?? PrepareFresh(client, request, game);
+            PreparedInstall install = StoreDownloads.Take(DownloadKey(client, game))
+                ?? PrepareFresh(client, request, game, long.MaxValue).Install;
             if (string.IsNullOrEmpty(install.Plan.LaunchExe))
                 return Failure(StoreFailure.Failed, "Epic lists no program to start for this game.");
             int downloads = request.TryGetProperty("downloads", out JsonElement count) && count.TryGetInt32(out int value) ? value : 8;

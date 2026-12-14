@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
 using Brovan.Stores;
 using Xunit;
 
@@ -91,7 +92,8 @@ namespace Brovan.Tests
             Assert.Contains("\"ok\":false", StoreCommands.Execute("{\"op\":\"library\",\"store\":\"none\"}"));
             Assert.Contains("\"badCode\"", StoreCommands.Execute("{\"op\":\"signIn\",\"store\":\"epic\",\"code\":\"short\"}"));
             Assert.Contains("\"signedOut\"", StoreCommands.Execute("{\"op\":\"library\",\"store\":\"epic\",\"dir\":\"x\"}"));
-            Assert.Contains("\"ok\":false", StoreCommands.Execute("not json"));
+            foreach (string invalid in new[] { "not json", "[]", "null", "42", "true", "\"text\"" })
+                Assert.Contains("\"ok\":false", StoreCommands.Execute(invalid));
         }
 
         [Fact]
@@ -99,17 +101,70 @@ namespace Brovan.Tests
         {
             StoreSession session = new() { AccountId = "acc", DisplayName = "Two Words" };
             LaunchArguments arguments = EpicClient.BuildLaunchArguments("{\"code\":\"0123abcd\",\"expiresInSeconds\":300}",
-                session, "Boopoly", "ac4b7020", "en-US");
+                session, "ExampleGame", "ExampleNamespace", "en-US");
 
             Assert.Equal(300, arguments.ExpiresInSeconds);
-            Assert.Equal("-AUTH_LOGIN=unused -AUTH_PASSWORD=0123abcd -AUTH_TYPE=exchangecode -epicapp=Boopoly -epicenv=Prod " +
-                "-EpicPortal -epicusername=\"Two Words\" -epicuserid=acc -epiclocale=en-US -epicsandboxid=ac4b7020", arguments.Arguments);
+            Assert.Equal("-AUTH_LOGIN=unused -AUTH_PASSWORD=0123abcd -AUTH_TYPE=exchangecode -epicapp=ExampleGame -epicenv=Prod " +
+                "-EpicPortal -epicusername=\"Two Words\" -epicuserid=acc -epiclocale=en-US -epicsandboxid=ExampleNamespace", arguments.Arguments);
             Assert.DoesNotContain("epicsandboxid",
                 EpicClient.BuildLaunchArguments("{\"code\":\"ab\",\"expiresInSeconds\":9}", session, "x", "a b", "en").Arguments);
             Assert.Throws<StoreException>(() => EpicClient.BuildLaunchArguments("{\"code\":\"a b\"}", session, "x", "", "en"));
             Assert.Throws<StoreException>(() => EpicClient.BuildLaunchArguments("{}", session, "x", "", "en"));
             Assert.Throws<StoreException>(() => EpicClient.BuildLaunchArguments("[]", session, "x", "", "en"));
             Assert.Throws<StoreException>(() => EpicClient.BuildLaunchArguments("{\"code\":\"ab\"}", session, "x", "", "en"));
+        }
+
+        [Fact]
+        public void SavedManifestsAreCheckedAgainstTheirHashAndTrimmedToTheBudget()
+        {
+            string directory = Path.Combine(Path.GetTempPath(), "brovan-manifests-" + Guid.NewGuid().ToString("N"));
+            try
+            {
+                ManifestCache cache = new(directory, 100);
+                byte[] first = new byte[40];
+                byte[] second = new byte[40];
+                second[0] = 1;
+                string firstKey = Hash(first);
+                string secondKey = Hash(second);
+
+                Assert.False(ManifestCache.IsKey(null));
+                Assert.False(ManifestCache.IsKey("xyz"));
+                Assert.False(ManifestCache.IsKey(new string('g', 40)));
+                cache.Write("not-a-hash", first);
+                cache.Write(secondKey, first);
+                Assert.Null(cache.Read(secondKey));
+                Assert.Null(cache.Read(firstKey));
+
+                cache.Write(firstKey, first);
+                Assert.Equal(first, cache.Read(firstKey.ToLowerInvariant()));
+                cache.Write(Hash(new byte[60]), new byte[60]);
+                Assert.Null(cache.Read(Hash(new byte[60])));
+
+                string manifests = Path.Combine(directory, "manifests");
+                File.SetLastWriteTimeUtc(Path.Combine(manifests, firstKey + ".manifest"), DateTime.UtcNow.AddMinutes(-5));
+                string abandoned = Path.Combine(manifests, firstKey + ".abandoned.tmp");
+                File.WriteAllBytes(abandoned, new byte[10]);
+                File.SetLastWriteTimeUtc(abandoned, DateTime.UtcNow.AddHours(-2));
+                byte[] third = new byte[40];
+                third[0] = 2;
+                cache.Write(secondKey, second);
+                cache.Write(Hash(third), third);
+                Assert.Null(cache.Read(firstKey));
+                Assert.Equal(second, cache.Read(secondKey));
+                Assert.Equal(third, cache.Read(Hash(third)));
+                Assert.False(File.Exists(abandoned));
+
+                ManifestCache.Forget(directory);
+                Assert.False(Directory.Exists(manifests));
+                Assert.Null(new ManifestCache(null, 100).Read(secondKey));
+            }
+            finally
+            {
+                if (Directory.Exists(directory))
+                    Directory.Delete(directory, true);
+            }
+
+            static string Hash(byte[] data) => Convert.ToHexString(System.Security.Cryptography.SHA1.HashData(data));
         }
 
         [Fact]

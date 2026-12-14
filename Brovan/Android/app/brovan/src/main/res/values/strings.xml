@@ -520,6 +520,9 @@
     <string name="downloads_keep">Keep</string>
     <string name="install_button">Install</string>
     <string name="install_checking">Checking size…</string>
+    <string name="install_check_cost">Checking the size downloads %1$s.</string>
+    <string name="install_check_cost_unknown">Checking the size downloads the game\'s file list.</string>
+    <string name="install_check_size">Check size</string>
     <string name="install_version">Epic · version %1$s</string>
     <string name="install_sizes">Download %1$s\nNeeds %2$s · %3$s free</string>
     <string name="install_no_space">Not enough space. Free up %1$s, then try again.</string>

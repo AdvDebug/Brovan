@@ -10,6 +10,8 @@ import dev.brovan.input.ControlOverlay;
 final class Settings {
 
     static final int NETWORK_MODE_COUNT = 3;
+    static final int NETWORK_LOOPBACK = 1;
+    static final int NETWORK_FULL = 2;
 
     static final float[] RENDER_SCALES = {1f, 0.85f, 0.75f, 0.6f, 0.5f};
 
@@ -68,7 +70,7 @@ final class Settings {
     }
 
     int network() {
-        return preferences.getInt(KEY_NETWORK, gamingMode() ? 2 : 1);
+        return preferences.getInt(KEY_NETWORK, gamingMode() ? NETWORK_FULL : NETWORK_LOOPBACK);
     }
 
     void setNetwork(int value) {

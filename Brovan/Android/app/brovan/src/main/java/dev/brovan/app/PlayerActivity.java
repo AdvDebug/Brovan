@@ -350,13 +350,6 @@ public class PlayerActivity extends AppCompatActivity
         run.attach();
 
         if (!run.started()) {
-            if (run.settings().getStringExtra(EXTRA_SESSION) == null) {
-                try {
-                    runToken = library.beginRun(programId, android.os.Process.myPid());
-                } catch (IOException failure) {
-                    showSaveFailure(failure);
-                }
-            }
             start();
         } else {
             setStatus(run.settings().getStringExtra(EXTRA_NAME));
@@ -383,6 +376,22 @@ public class PlayerActivity extends AppCompatActivity
         if (developerMode) {
             debugger.setVisibility(View.VISIBLE);
             append(getString(R.string.player_developer_hint));
+        }
+
+        run.whenSignInSettled(() -> {
+            if (!isFinishing() && !isDestroyed() && !run.started()) {
+                runGuest();
+            }
+        });
+    }
+
+    private void runGuest() {
+        if (run.settings().getStringExtra(EXTRA_SESSION) == null) {
+            try {
+                runToken = library.beginRun(programId, android.os.Process.myPid());
+            } catch (IOException failure) {
+                showSaveFailure(failure);
+            }
         }
 
         int result = run.start();
