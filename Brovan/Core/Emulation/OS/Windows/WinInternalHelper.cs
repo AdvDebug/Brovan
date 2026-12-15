@@ -262,7 +262,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         public IHandleObject? GetObjectByHandle(ulong Handle)
         {
             using RankedLock.Scope TableScope = TableLock.EnterScope();
-            if (TryGetEntry(Handle, out _, out HandleEntry Entry))
+            if (TryGetEntry(Handle, out _, out HandleEntry Entry) && Entry.Object is not WinUncarriedHandle)
                 return Entry.Object;
             return null;
         }
@@ -337,6 +337,10 @@ namespace Brovan.Core.Emulation.OS.Windows
             using RankedLock.Scope TableScope = TableLock.EnterScope();
             return TryGetEntry(Handle, out Key, out Entry);
         }
+
+        // An entry that names an object here, so not the value of an inherited handle that did not cross.
+        public bool TryGetLiveHandle(ulong Handle, out ulong Key, out HandleEntry Entry)
+            => TryGetHandle(Handle, out Key, out Entry) && Entry.Object != null && Entry.Object is not WinUncarriedHandle;
 
         public bool TryRemoveHandle(ulong Handle, out HandleEntry Entry) => TryRemoveHandle(Handle, out Entry, out _);
 

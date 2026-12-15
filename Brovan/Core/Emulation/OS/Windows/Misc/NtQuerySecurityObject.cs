@@ -22,7 +22,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         private static NTSTATUS QuerySecurityObject(BinaryEmulator Instance, ulong Handle, uint SecurityInformation, ulong SecurityDescriptorPtr, uint Length, ulong LengthNeededPtr)
         {
-            bool Found = Instance.WinHelper.HandleManager.TryGetHandle(Handle, out HandleEntry Entry);
+            bool Found = Instance.WinHelper.HandleManager.TryGetLiveHandle(Handle, out _, out HandleEntry Entry);
             if (!Found && !IsSpecialHandle(Handle))
                 return NTSTATUS.STATUS_INVALID_HANDLE;
 

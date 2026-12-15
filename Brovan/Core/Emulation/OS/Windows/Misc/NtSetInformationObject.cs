@@ -13,7 +13,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             ulong ObjectInformationPtr = Instance.WinHelper.GetArg(2);
             uint Length = (uint)Instance.WinHelper.GetArg(3);
 
-            if (!Instance.WinHelper.HandleExists(Handle))
+            if (!Instance.WinHelper.HandleManager.TryGetLiveHandle(Handle, out _, out _))
                 return NTSTATUS.STATUS_INVALID_HANDLE;
 
             if (ObjectInformationClass != ObjectHandleFlagInformation)

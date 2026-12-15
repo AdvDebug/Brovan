@@ -11,6 +11,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         private const byte KindConsole = 4;
         private const byte KindHostStream = 5;
         private const byte KindSection = 6;
+        private const byte KindUncarried = 7;
 
         private const uint SecImage = 0x01000000;
 
@@ -153,6 +154,8 @@ namespace Brovan.Core.Emulation.OS.Windows
             return true;
         }
 
+        internal static void WriteUncarried(BinaryWriter Writer, ulong Handle, HandleEntry Entry) => WriteHeader(Writer, Handle, Entry, KindUncarried);
+
         private static void WriteHeader(BinaryWriter Writer, ulong Handle, HandleEntry Entry, byte Kind)
         {
             Writer.Write(Handle);
@@ -197,7 +200,11 @@ namespace Brovan.Core.Emulation.OS.Windows
             }
 
             if (Object == null)
+            {
+                if (Placement == Placement.AtRecordValue)
+                    Helper.HandleManager.AddHandleAt(RecordHandle, new WinUncarriedHandle(), Access, Flags);
                 return ApplyResult.Refused;
+            }
 
             return Place(Helper, Object, RecordHandle, Access, Flags, Placement, out Handle) ? ApplyResult.Applied : ApplyResult.Refused;
         }
@@ -209,6 +216,9 @@ namespace Brovan.Core.Emulation.OS.Windows
             WinFile File;
             switch (Kind)
             {
+                case KindUncarried:
+                    return new WinUncarriedHandle();
+
                 case KindPipe:
                 {
                     string GuestPath = Reader.ReadString();

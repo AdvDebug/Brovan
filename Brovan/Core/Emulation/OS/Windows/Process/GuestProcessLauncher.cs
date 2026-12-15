@@ -25,7 +25,7 @@ namespace Brovan.Core.Emulation.OS.Windows
     internal static class ProcessInheritance
     {
         private const uint Magic = 0x48495642;
-        private const uint Version = 9;
+        private const uint Version = 10;
         private const int MaxEntries = 4096;
         private const int MaxMounts = 256;
         private const int MaxMountExclusions = 256;
@@ -212,11 +212,16 @@ namespace Brovan.Core.Emulation.OS.Windows
             {
                 if (!HandleTransfer.TryWrite(Instance, Writer, Pair.Key, Pair.Value, out NTSTATUS WriteRefusal))
                 {
-                    if (WriteRefusal == NTSTATUS.STATUS_SUCCESS)
-                        continue;
+                    if (WriteRefusal != NTSTATUS.STATUS_SUCCESS)
+                    {
+                        Refusal = WriteRefusal;
+                        return null;
+                    }
 
-                    Refusal = WriteRefusal;
-                    return null;
+                    HandleTransfer.WriteUncarried(Writer, Pair.Key, Pair.Value);
+                    if (++Count > MaxEntries || Buffer.Length > MaxFileBytes)
+                        break;
+                    continue;
                 }
 
                 if (++Count > MaxEntries || Buffer.Length > MaxFileBytes)
@@ -481,7 +486,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             for (int i = 0; i < 3; i++)
             {
-                if (Std[i] != 0 && Helper.HandleManager.HandleExists(Std[i]))
+                if (Std[i] != 0 && Helper.HandleManager.GetObjectByHandle(Std[i]) != null)
                     Arrived[i] = Std[i];
             }
 

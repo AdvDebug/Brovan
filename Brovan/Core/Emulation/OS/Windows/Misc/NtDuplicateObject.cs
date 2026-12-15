@@ -212,7 +212,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return SourceObject != null;
             }
 
-            if (!Instance.WinHelper.HandleManager.TryGetHandle(SourceHandle, out SourceKey, out HandleEntry Entry) || Entry.Object == null)
+            if (!Instance.WinHelper.HandleManager.TryGetLiveHandle(SourceHandle, out SourceKey, out HandleEntry Entry))
                 return false;
 
             SourceObject = Entry.Object;

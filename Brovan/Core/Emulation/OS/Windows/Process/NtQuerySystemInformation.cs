@@ -657,6 +657,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             uint EntrySize = Extended ? (Wide ? 0x28u : 0x1Cu) : (Wide ? 0x18u : 0x10u);
 
             List<KeyValuePair<ulong, IHandleObject>> Handles = Instance.WinHelper.HandleManager.SnapshotHandles();
+            Handles.RemoveAll(static Pair => Pair.Value is WinUncarriedHandle);
             ulong Required = HeaderSize + (ulong)Handles.Count * EntrySize;
             if (Required > uint.MaxValue)
                 return NTSTATUS.STATUS_INSUFFICIENT_RESOURCES;

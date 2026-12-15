@@ -12220,7 +12220,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return NTSTATUS.STATUS_OBJECT_TYPE_MISMATCH;
             }
 
-            if (!HandleManager.TryGetHandle(Handle, out Key, out HandleEntry Entry) || Entry.Object == null)
+            if (!HandleManager.TryGetHandle(Handle, out Key, out HandleEntry Entry) || Entry.Object == null || Entry.Object is WinUncarriedHandle)
                 return NTSTATUS.STATUS_INVALID_HANDLE;
 
             GrantedAccess = Entry.Permissions;

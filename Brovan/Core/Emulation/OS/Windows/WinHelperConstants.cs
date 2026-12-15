@@ -1257,7 +1257,8 @@ namespace Brovan.Core.Emulation.OS.Windows
         DxgkCompositionObjectHandle = 22,
         CompositionObjectHandle = 23,
         WindowStationHandle = 24,
-        DesktopHandle = 25
+        DesktopHandle = 25,
+        UncarriedHandle = 26
     }
 
     public sealed class WinToken : IHandleObject
@@ -1583,6 +1584,17 @@ namespace Brovan.Core.Emulation.OS.Windows
         string ObjectId { get; }
 
         HandleType ObjectType { get; }
+    }
+
+    // An inherited value whose object did not cross, kept so the value never names another object.
+    internal sealed class WinUncarriedHandle : IHandleObject
+    {
+        private static long NextSerial;
+        private readonly string Serial = $"UNCARRIED_{Interlocked.Increment(ref NextSerial):X}";
+
+        public string ObjectId => Serial;
+
+        public HandleType ObjectType => HandleType.UncarriedHandle;
     }
 
     public abstract class WaitableHandleObject : IHandleObject
