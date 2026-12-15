@@ -139,14 +139,16 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         internal bool KeepsIoEvent { get; private set; }
         private WinEvent KeptIoEvent;
+        private ulong KeptIoEventHandle;
         private ulong KeptIoEventRip;
         private uint KeptIoEventSyscall;
         private ulong KeptIoEventStack;
 
-        internal void KeepIoEvent(bool Taken, WinEvent Event, ulong Rip, uint Syscall, ulong StackPointer)
+        internal void KeepIoEvent(bool Taken, WinEvent Event, ulong Handle, ulong Rip, uint Syscall, ulong StackPointer)
         {
             KeepsIoEvent = Taken;
             KeptIoEvent = Taken ? Event : null;
+            KeptIoEventHandle = Taken ? Handle : 0;
             KeptIoEventRip = Rip;
             KeptIoEventSyscall = Syscall;
             KeptIoEventStack = StackPointer;
@@ -157,10 +159,11 @@ namespace Brovan.Core.Emulation.OS.Windows
             KeepsIoEvent && KeptIoEventRip == Rip && KeptIoEventSyscall == Syscall && KeptIoEventStack == StackPointer;
 
         // The first syscall entry after the park is the run of the parked call, or the thread left that call.
-        internal bool TryTakeIoEvent(ulong Rip, uint Syscall, ulong StackPointer, out WinEvent Event)
+        internal bool TryTakeIoEvent(ulong Rip, uint Syscall, ulong StackPointer, out WinEvent Event, out ulong Handle)
         {
             bool Taken = KeepsIoEventOf(Rip, Syscall, StackPointer);
             Event = Taken ? KeptIoEvent : null;
+            Handle = Taken ? KeptIoEventHandle : 0;
             DropIoEvent();
             return Taken;
         }
@@ -179,6 +182,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         {
             KeepsIoEvent = false;
             KeptIoEvent = null;
+            KeptIoEventHandle = 0;
         }
 
         // Kept across the retries of one syscall, which NT sees as one wait.

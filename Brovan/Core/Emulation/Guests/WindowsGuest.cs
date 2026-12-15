@@ -953,7 +953,7 @@ namespace Brovan.Core.Emulation.Guests
         private static void ResumeIoEvent(BinaryEmulator Instance, WindowsThreadState State, uint Syscall, ulong Rip, ref bool Begun)
         {
             WinSysHelper Helper = Instance.WinHelper;
-            if (!State.TryTakeIoEvent(Rip, Syscall, Helper.ReadStackPointer(), out WinEvent Event))
+            if (!State.TryTakeIoEvent(Rip, Syscall, Helper.ReadStackPointer(), out WinEvent Event, out ulong Handle))
                 return;
 
             if (!Begun)
@@ -962,7 +962,7 @@ namespace Brovan.Core.Emulation.Guests
                 Begun = true;
             }
 
-            Helper.ResumeIoEvent(Event);
+            Helper.ResumeIoEvent(Event, Handle);
         }
 
         // Any other syscall means the thread left the I/O.

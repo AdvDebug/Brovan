@@ -475,7 +475,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (Current.IoEventTaken || State.KeepsIoEvent)
             {
                 State.RetrySyscallStack = ReadStackPointer();
-                State.KeepIoEvent(Current.IoEventTaken, Current.IoEvent, SyscallRip, State.RetrySyscallNumber, State.RetrySyscallStack);
+                State.KeepIoEvent(Current.IoEventTaken, Current.IoEvent, Current.IoEventHandle, SyscallRip, State.RetrySyscallNumber, State.RetrySyscallStack);
             }
 
             Thread.WaitActive = true;
@@ -850,14 +850,10 @@ namespace Brovan.Core.Emulation.OS.Windows
         internal NTSTATUS ReferenceIoEvent(ulong EventHandle, WinEvent? Resolved, out WinEvent? Event)
         {
             CallState State = Call;
-            if (State.IoEventTaken)
-            {
-                Event = State.IoEvent;
+            if (State.TryGetIoEvent(EventHandle, out Event))
                 return NTSTATUS.STATUS_SUCCESS;
-            }
 
-            Event = null;
-            State.IoEventTaken = true;
+            State.TakeIoEvent(null, EventHandle);
             if (EventHandle == 0)
                 return NTSTATUS.STATUS_SUCCESS;
 
@@ -2987,7 +2983,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             return HostPath != null && File.Exists(HostPath) ? HostPath : null;
         }
 
-        private struct SyscallArgCache
+        internal struct SyscallArgCache
         {
             public bool Valid;
             public ulong R10;
@@ -2999,7 +2995,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             public ulong SlotsRead;
         }
 
-        private sealed class CallState
+        internal sealed class CallState
         {
             public const int ArgSlots = 64;
 
@@ -3018,7 +3014,36 @@ namespace Brovan.Core.Emulation.OS.Windows
             public NTSTATUS ResolvedEventStatus;
             public WinEvent? IoEvent;
             public bool IoEventTaken;
+            public ulong IoEventHandle;
             public FileControlBlock? AdmittedChange;
+
+            public void TakeIoEvent(WinEvent? Event, ulong Handle)
+            {
+                IoEvent = Event;
+                IoEventTaken = true;
+                IoEventHandle = Handle;
+            }
+
+            // A kept event can come from another call. It answers only the handle value it was taken by.
+            public bool TryGetIoEvent(ulong Handle, out WinEvent? Event)
+            {
+                if (IoEventTaken && IoEventHandle == Handle)
+                {
+                    Event = IoEvent;
+                    return true;
+                }
+
+                DropIoEvent();
+                Event = null;
+                return false;
+            }
+
+            public void DropIoEvent()
+            {
+                IoEvent = null;
+                IoEventTaken = false;
+                IoEventHandle = 0;
+            }
         }
 
         private CallState Call => Emulator.WorkerCallState as CallState ?? CreateCallState();
@@ -3103,8 +3128,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             State.ResolvedEventHandle = 0;
             State.ResolvedEvent = null;
             State.ResolvedEventStatus = NTSTATUS.STATUS_SUCCESS;
-            State.IoEvent = null;
-            State.IoEventTaken = false;
+            State.DropIoEvent();
             EndUnlockedChange(State);
             if (!State.WaitResolved)
                 return;
@@ -3181,12 +3205,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             State.ResolvedEventStatus = Status;
         }
 
-        internal void ResumeIoEvent(WinEvent? Event)
-        {
-            CallState State = Call;
-            State.IoEvent = Event;
-            State.IoEventTaken = true;
-        }
+        internal void ResumeIoEvent(WinEvent? Event, ulong Handle) => Call.TakeIoEvent(Event, Handle);
 
         private static void EndUnlockedChange(CallState State)
         {
