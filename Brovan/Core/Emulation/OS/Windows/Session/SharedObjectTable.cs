@@ -13,6 +13,13 @@ namespace Brovan.Core.Emulation.OS.Windows
         Open,
     }
 
+    internal enum SharedCancel : byte
+    {
+        Cancelled,
+        Decided,
+        Unknown,
+    }
+
     // ProcessId and ThreadId are guest ids, which the owner query reports.
     internal readonly record struct SharedOwner(MemberIncarnation Member, uint ProcessId, uint ThreadId);
 
@@ -43,6 +50,9 @@ namespace Brovan.Core.Emulation.OS.Windows
         private sealed class QueuedWait
         {
             internal SharedOwner Owner;
+
+            // The creation sequence of the waiting thread. Zero for a loaded wait, which matches its thread by ID alone.
+            internal ulong ThreadSequence;
             internal ulong Sequence;
             internal Record[] Records;
             internal bool All;
@@ -509,7 +519,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         /// Takes now, or queues the wait until a release, the deadline or a cancel decides it.
         /// </summary>
         /// <returns>STATUS_PENDING when queued. Otherwise the wait's own result.</returns>
-        internal NTSTATUS Wait(in SharedOwner Caller, ulong Sequence, ReadOnlySpan<(int Id, uint Generation)> Objects, bool All, long Deadline)
+        internal NTSTATUS Wait(in SharedOwner Caller, ulong ThreadSequence, ulong Sequence, ReadOnlySpan<(int Id, uint Generation)> Objects, bool All, long Deadline)
         {
             if (!TryResolve(Objects, out Record[] Found))
                 return NTSTATUS.STATUS_INVALID_HANDLE;
@@ -525,7 +535,10 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (Member.Pending.Count + Member.Results.Count >= WaitBound)
                 return NTSTATUS.STATUS_INSUFFICIENT_RESOURCES;
 
-            QueuedWait Queued = new QueuedWait { Owner = Caller, Sequence = Sequence, Records = Found, All = All, Deadline = Deadline };
+            QueuedWait Queued = new QueuedWait
+            {
+                Owner = Caller, ThreadSequence = ThreadSequence, Sequence = Sequence, Records = Found, All = All, Deadline = Deadline,
+            };
             Member.Pending[Sequence] = Queued;
             foreach (Record Each in Found)
             {
@@ -536,15 +549,24 @@ namespace Brovan.Core.Emulation.OS.Windows
             return NTSTATUS.STATUS_PENDING;
         }
 
-        // True when the wait was still pending. Otherwise Won is the result that came first.
-        internal bool Cancel(in MemberIncarnation Member, ulong Sequence, out SharedResult Won)
+        /// <returns>
+        /// Cancelled when the wait was pending. Decided when a result came first, which is <paramref name="Won"/> and stays to be
+        /// collected. Unknown when the table has no such wait of that thread and no result for it, so nothing was cancelled.
+        /// </returns>
+        internal SharedCancel Cancel(in SharedOwner Caller, ulong ThreadSequence, ulong Sequence, out SharedResult Won)
         {
             Won = default;
-            MemberState State = StateOf(Member);
-            if (State.Pending.Remove(Sequence, out QueuedWait? Queued))
+            if (!Members.TryGetValue(Caller.Member, out MemberState? State))
+                return SharedCancel.Unknown;
+
+            if (State.Pending.TryGetValue(Sequence, out QueuedWait? Queued))
             {
+                if (!IsThread(Queued, Caller.ThreadId, ThreadSequence))
+                    return SharedCancel.Unknown;
+
+                State.Pending.Remove(Sequence);
                 Unlink(Queued);
-                return true;
+                return SharedCancel.Cancelled;
             }
 
             foreach (SharedResult Result in State.Results)
@@ -552,11 +574,11 @@ namespace Brovan.Core.Emulation.OS.Windows
                 if (Result.WaitSequence == Sequence)
                 {
                     Won = Result;
-                    return false;
+                    return SharedCancel.Decided;
                 }
             }
 
-            return true;
+            return SharedCancel.Unknown;
         }
 
         // Ends every pending wait whose deadline passed, and returns the next deadline.
@@ -578,13 +600,13 @@ namespace Brovan.Core.Emulation.OS.Windows
             return Next;
         }
 
-        // The thread ended. Its waits go, and what it owns is abandoned.
-        internal void ThreadEnd(in MemberIncarnation Member, uint ThreadId)
+        // The thread ended. The waits that this exact thread registered go, and what its thread ID owns is abandoned.
+        internal void ThreadEnd(in MemberIncarnation Member, uint ThreadId, ulong ThreadSequence)
         {
             MemberState State = StateOf(Member);
             foreach (QueuedWait Queued in State.Pending.Values.ToArray())
             {
-                if (Queued.Owner.ThreadId == ThreadId)
+                if (IsThread(Queued, ThreadId, ThreadSequence))
                 {
                     State.Pending.Remove(Queued.Sequence);
                     Unlink(Queued);
@@ -728,6 +750,9 @@ namespace Brovan.Core.Emulation.OS.Windows
             Status = AbandonedIndex >= 0 ? NTSTATUS.STATUS_ABANDONED_WAIT_0 + (uint)AbandonedIndex : NTSTATUS.STATUS_SUCCESS;
             return true;
         }
+
+        private static bool IsThread(QueuedWait Queued, uint ThreadId, ulong ThreadSequence)
+            => Queued.Owner.ThreadId == ThreadId && (Queued.ThreadSequence == 0 || Queued.ThreadSequence == ThreadSequence);
 
         private static bool CanTake(Record Found, in SharedOwner Caller) => Found.Recursion == 0 || IsOwner(Found, Caller);
 

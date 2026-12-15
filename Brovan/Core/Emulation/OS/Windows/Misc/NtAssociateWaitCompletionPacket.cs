@@ -32,6 +32,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 if (Packet.Associated)
                     return NTSTATUS.STATUS_INVALID_PARAMETER_1;
 
+                (TargetWait.Waitable as WinEvent)?.MarkUsedLocally();
                 Packet.Associate(Completion, TargetWait, KeyContext, ApcContext, IoStatus, IoStatusInformation);
             }
 

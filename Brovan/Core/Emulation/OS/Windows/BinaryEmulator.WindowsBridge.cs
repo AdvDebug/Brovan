@@ -343,18 +343,21 @@ namespace Brovan.Core.Emulation
 
         internal NTSTATUS WaitForObjects(EmulatedThread Thread, WindowsThreadState State, bool WaitAll, bool Alertable, long? Timeout)
         {
+            // A wait on shared objects checks for a queued user APC in the step that parks it.
+            int Shared = SharedObjectClient.CountShared(State);
+            if (Shared == State.WaitObjectCount && Shared != 0)
+                return SharedObjectClient.Wait(this, Thread, State, WaitAll, Alertable, Timeout);
+
             if (WinHelper.TryEndWaitWithUserApc(Thread, Alertable))
             {
                 State.ClearWaitObjects();
                 return NTSTATUS.STATUS_USER_APC;
             }
 
-            int Shared = SharedObjectClient.CountShared(State);
-            if (Shared == State.WaitObjectCount && Shared != 0)
-                return SharedObjectClient.Wait(this, Thread, State, WaitAll, Alertable, Timeout);
-
             if (Shared != 0)
                 return RefuseMixedSharedWait(State);
+
+            State.MarkWaitEventsUsedLocally();
 
             if (TryTakeWaitObjects(Thread, State, WaitAll, out _, out NTSTATUS WaitStatus))
             {

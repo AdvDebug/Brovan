@@ -268,6 +268,9 @@ namespace Brovan.Core.Emulation.OS.Windows
             int Id = (int)Address;
             uint Generation = (uint)Argument;
 
+            // A wait, its cancel and a thread end name no record. Their address is the creation sequence of the caller's thread.
+            ulong ThreadSequence = Address;
+
             switch (Operation)
             {
                 case SessionOperation.ObjectCreateOrOpen:
@@ -352,7 +355,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                     if (Operation == SessionOperation.ObjectTryWait)
                         return Table.TryWait(Caller, Objects, All);
 
-                    NTSTATUS Status = Table.Wait(Caller, Sequence, Objects, All, Deadline);
+                    NTSTATUS Status = Table.Wait(Caller, ThreadSequence, Sequence, Objects, All, Deadline);
                     if (Status == NTSTATUS.STATUS_PENDING && Deadline < Volatile.Read(ref _nextExpiry))
                         Volatile.Write(ref _nextExpiry, Deadline);
                     if (Status == NTSTATUS.STATUS_PENDING)
@@ -362,11 +365,10 @@ namespace Brovan.Core.Emulation.OS.Windows
 
                 case SessionOperation.ObjectCancel:
                 {
-                    if (Table.Cancel(Sender, Argument, out SharedResult Won))
-                        return NTSTATUS.STATUS_CANCELLED;
-
-                    Result = (uint)Won.Status;
-                    return NTSTATUS.STATUS_SUCCESS;
+                    SharedCancel Answer = Table.Cancel(Caller, ThreadSequence, Argument, out SharedResult Won);
+                    if (Answer == SharedCancel.Decided)
+                        Result = (uint)Won.Status;
+                    return CancelStatus(Answer);
                 }
 
                 case SessionOperation.ObjectCollect:
@@ -374,12 +376,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                     List<SharedResult> Results = new List<SharedResult>();
                     Table.Collect(Sender, Argument, Output.Length / ResultBytes, Results);
                     for (int Index = 0; Index < Results.Count; Index++)
-                    {
-                        Span<byte> Slot = Output.Slice(Index * ResultBytes, ResultBytes);
-                        BinaryPrimitives.WriteUInt64LittleEndian(Slot, Results[Index].ResultSequence);
-                        BinaryPrimitives.WriteUInt64LittleEndian(Slot.Slice(8), Results[Index].WaitSequence);
-                        BinaryPrimitives.WriteUInt32LittleEndian(Slot.Slice(16), (uint)Results[Index].Status);
-                    }
+                        EncodeResult(Output.Slice(Index * ResultBytes, ResultBytes), Results[Index]);
 
                     OutputLength = Results.Count * ResultBytes;
                     Result = (ulong)Results.Count;
@@ -387,12 +384,20 @@ namespace Brovan.Core.Emulation.OS.Windows
                 }
 
                 case SessionOperation.ObjectThreadEnd:
-                    Table.ThreadEnd(Sender, Caller.ThreadId);
+                    Table.ThreadEnd(Sender, Caller.ThreadId, ThreadSequence);
                     return NTSTATUS.STATUS_SUCCESS;
             }
 
             return NTSTATUS.STATUS_NOT_SUPPORTED;
         }
+
+        // A decided wait answers STATUS_SUCCESS, with the status of its result in the call's result.
+        internal static NTSTATUS CancelStatus(SharedCancel Answer) => Answer switch
+        {
+            SharedCancel.Cancelled => NTSTATUS.STATUS_CANCELLED,
+            SharedCancel.Decided => NTSTATUS.STATUS_SUCCESS,
+            _ => NTSTATUS.STATUS_NOT_FOUND,
+        };
 
         // Ends every pending wait whose deadline passed, and keeps the next deadline.
         internal static void Expire() => Volatile.Write(ref _nextExpiry, Volatile.Read(ref _table)?.Expire() ?? long.MaxValue);
@@ -453,6 +458,13 @@ namespace Brovan.Core.Emulation.OS.Windows
             }
 
             return Needed;
+        }
+
+        internal static void EncodeResult(Span<byte> Destination, in SharedResult Result)
+        {
+            BinaryPrimitives.WriteUInt64LittleEndian(Destination, Result.ResultSequence);
+            BinaryPrimitives.WriteUInt64LittleEndian(Destination.Slice(8), Result.WaitSequence);
+            BinaryPrimitives.WriteUInt32LittleEndian(Destination.Slice(16), (uint)Result.Status);
         }
 
         internal static void DecodeResult(ReadOnlySpan<byte> Source, out SharedResult Result)

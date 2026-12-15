@@ -2393,6 +2393,21 @@ namespace Brovan.Core.Emulation.OS.Windows
             Signaled = Value;
         }
 
+        // Set once a wait, a wait packet or work that sets the event later depends on it in this process, under the state
+        // lock, and never cleared. A set or a reset alone does not count.
+        private volatile bool _everUsedLocally;
+
+        internal bool EverUsedLocally => _everUsedLocally;
+
+        internal void MarkUsedLocally()
+        {
+            if (_everUsedLocally)
+                return;
+
+            using RankedLock.Scope StateScope = EnterStateScope();
+            _everUsedLocally = true;
+        }
+
         // Safe from a host thread that holds no guest lock.
         internal void SetFromHostThread()
         {

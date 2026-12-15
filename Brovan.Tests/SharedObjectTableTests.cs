@@ -12,6 +12,10 @@ namespace Brovan.Tests
         private static readonly SharedOwner ParentMain = new SharedOwner(Parent, 100, 1000);
         private static readonly SharedOwner ParentOther = new SharedOwner(Parent, 100, 1001);
         private static readonly SharedOwner ChildMain = new SharedOwner(Child, 200, 2000);
+        private const ulong ParentMainSequence = 11;
+        private const ulong ParentOtherSequence = 12;
+        private const ulong ChildMainSequence = 21;
+        private const ulong ChildReusedSequence = 22;
 
         private long _now = 1000;
         private readonly List<MemberIncarnation> _rung = new();
@@ -85,7 +89,7 @@ namespace Brovan.Tests
         {
             var M = Open(ParentMain, Own: true);
             Open(ChildMain, SharedDisposition.Open);
-            Assert.Equal(NTSTATUS.STATUS_PENDING, _table.Wait(ChildMain, 7, new[] { M }, false, long.MaxValue));
+            Assert.Equal(NTSTATUS.STATUS_PENDING, _table.Wait(ChildMain, ChildMainSequence, 7, new[] { M }, false, long.MaxValue));
 
             _table.Release(ParentMain, M.Id, M.Generation, out _);
 
@@ -102,7 +106,7 @@ namespace Brovan.Tests
         {
             var M = Open(ParentMain, Own: true);
             Open(ChildMain, SharedDisposition.Open);
-            _table.Wait(ChildMain, 1, new[] { M }, false, long.MaxValue);
+            _table.Wait(ChildMain, ChildMainSequence, 1, new[] { M }, false, long.MaxValue);
             Assert.Equal(NTSTATUS.STATUS_SUCCESS, _table.TryWait(ParentMain, new[] { M }, false));
             _table.Release(ParentMain, M.Id, M.Generation, out int Previous);
             Assert.Equal(-1, Previous);
@@ -116,9 +120,9 @@ namespace Brovan.Tests
         {
             var M = Open(ChildMain, Own: true);
             Open(ParentMain, SharedDisposition.Open);
-            _table.Wait(ParentMain, 3, new[] { M }, false, long.MaxValue);
+            _table.Wait(ParentMain, ParentMainSequence, 3, new[] { M }, false, long.MaxValue);
 
-            _table.ThreadEnd(Child, ChildMain.ThreadId);
+            _table.ThreadEnd(Child, ChildMain.ThreadId, ChildMainSequence);
 
             List<SharedResult> Results = new();
             _table.Collect(Parent, 0, 16, Results);
@@ -142,7 +146,7 @@ namespace Brovan.Tests
         {
             var M = Open(ParentMain, Own: true);
             Open(ChildMain, SharedDisposition.Open);
-            _table.Wait(ChildMain, 9, new[] { M }, false, _now + 50);
+            _table.Wait(ChildMain, ChildMainSequence, 9, new[] { M }, false, _now + 50);
             _now += 100;
 
             _table.Release(ParentMain, M.Id, M.Generation, out _);
@@ -157,7 +161,7 @@ namespace Brovan.Tests
         public void ExpiredRegistrationNeverQueues()
         {
             var M = Open(ParentMain, Own: true);
-            Assert.Equal(NTSTATUS.STATUS_TIMEOUT, _table.Wait(ChildMain, 1, new[] { M }, false, _now));
+            Assert.Equal(NTSTATUS.STATUS_TIMEOUT, _table.Wait(ChildMain, ChildMainSequence, 1, new[] { M }, false, _now));
         }
 
         [Fact]
@@ -165,12 +169,184 @@ namespace Brovan.Tests
         {
             var M = Open(ParentMain, Own: true);
             Open(ChildMain, SharedDisposition.Open);
-            _table.Wait(ChildMain, 4, new[] { M }, false, long.MaxValue);
+            _table.Wait(ChildMain, ChildMainSequence, 4, new[] { M }, false, long.MaxValue);
             _table.Release(ParentMain, M.Id, M.Generation, out _);
 
-            Assert.False(_table.Cancel(Child, 4, out SharedResult Won));
+            Assert.Equal(SharedCancel.Decided, _table.Cancel(ChildMain, ChildMainSequence, 4, out SharedResult Won));
+            Assert.Equal(new SharedResult(1, 4, NTSTATUS.STATUS_SUCCESS), Won);
+
+            List<SharedResult> Results = new();
+            _table.Collect(Child, 0, 16, Results);
+            Assert.Equal(Won, Assert.Single(Results));
+        }
+
+        [Fact]
+        public void CancelEndsAPendingWaitOnce()
+        {
+            var M = Open(ParentMain, Own: true);
+            Open(ChildMain, SharedDisposition.Open);
+            Assert.Equal(NTSTATUS.STATUS_PENDING, _table.Wait(ChildMain, ChildMainSequence, 4, new[] { M }, false, long.MaxValue));
+
+            Assert.Equal(SharedCancel.Cancelled, _table.Cancel(ChildMain, ChildMainSequence, 4, out _));
+            Assert.Equal(SharedCancel.Unknown, _table.Cancel(ChildMain, ChildMainSequence, 4, out _));
+
+            _table.Release(ParentMain, M.Id, M.Generation, out _);
+            Assert.Empty(_rung);
+            Assert.Equal(NTSTATUS.STATUS_SUCCESS, _table.Query(ChildMain, M.Id, M.Generation, out SharedMutexState State));
+            Assert.Equal(1, State.CurrentCount);
+        }
+
+        [Fact]
+        public void CancelOfAWaitTheTableNeverHadIsUnknown()
+        {
+            var M = Open(ParentMain, Own: true);
+            Open(ChildMain, SharedDisposition.Open);
+            _table.Wait(ChildMain, ChildMainSequence, 4, new[] { M }, false, long.MaxValue);
+
+            Assert.Equal(SharedCancel.Unknown, _table.Cancel(ChildMain, ChildMainSequence, 99, out SharedResult Won));
+            Assert.Equal(default, Won);
+            Assert.Equal(SharedCancel.Unknown, _table.Cancel(ParentMain, ParentMainSequence, 4, out _));
+            Assert.Equal(SharedCancel.Cancelled, _table.Cancel(ChildMain, ChildMainSequence, 4, out _));
+        }
+
+        [Fact]
+        public void CancelAfterTheResultWasCollectedIsUnknown()
+        {
+            var M = Open(ParentMain, Own: true);
+            Open(ChildMain, SharedDisposition.Open);
+            _table.Wait(ChildMain, ChildMainSequence, 4, new[] { M }, false, long.MaxValue);
+            _table.Release(ParentMain, M.Id, M.Generation, out _);
+
+            List<SharedResult> Results = new();
+            _table.Collect(Child, 1, 16, Results);
+            Assert.Empty(Results);
+            Assert.Equal(SharedCancel.Unknown, _table.Cancel(ChildMain, ChildMainSequence, 4, out _));
+        }
+
+        [Fact]
+        public void CancelAfterTheMemberWasSweptIsUnknown()
+        {
+            var M = Open(ParentMain, Own: true);
+            Open(ChildMain, SharedDisposition.Open);
+            _table.Wait(ChildMain, ChildMainSequence, 4, new[] { M }, false, long.MaxValue);
+            _table.Sweep(Child);
+
+            Assert.Equal(SharedCancel.Unknown, _table.Cancel(ChildMain, ChildMainSequence, 4, out _));
+            _table.Release(ParentMain, M.Id, M.Generation, out _);
+            Assert.Empty(_rung);
+        }
+
+        [Fact]
+        public void CancelOfAWaitThatTimedOutIsDecided()
+        {
+            var M = Open(ParentMain, Own: true);
+            Open(ChildMain, SharedDisposition.Open);
+            _table.Wait(ChildMain, ChildMainSequence, 4, new[] { M }, false, 1500);
+            _now = 1500;
+            _table.Expire();
+
+            Assert.Equal(SharedCancel.Decided, _table.Cancel(ChildMain, ChildMainSequence, 4, out SharedResult Won));
+            Assert.Equal(NTSTATUS.STATUS_TIMEOUT, Won.Status);
+        }
+
+        [Fact]
+        public void ACancelledWaitSurvivesNoHandover()
+        {
+            var M = Open(ParentMain, Own: true);
+            Open(ChildMain, SharedDisposition.Open);
+            _table.Wait(ChildMain, ChildMainSequence, 4, new[] { M }, false, long.MaxValue);
+            _table.Wait(ChildMain, ChildMainSequence, 5, new[] { M }, false, long.MaxValue);
+            Assert.Equal(SharedCancel.Cancelled, _table.Cancel(ChildMain, ChildMainSequence, 4, out _));
+
+            SharedObjectTable Loaded = Reload();
+            Assert.Equal(SharedCancel.Unknown, Loaded.Cancel(ChildMain, ChildMainSequence, 4, out _));
+            Assert.Equal(SharedCancel.Cancelled, Loaded.Cancel(ChildMain, ChildMainSequence, 5, out _));
+        }
+
+        [Fact]
+        public void ThreadEndLeavesTheWaitOfALaterThreadWithTheSameId()
+        {
+            var M = Open(ParentMain, Own: true);
+            Open(ChildMain, SharedDisposition.Open);
+            _table.Wait(ChildMain, ChildMainSequence, 4, new[] { M }, false, long.MaxValue);
+            _table.Wait(ChildMain, ChildReusedSequence, 5, new[] { M }, false, long.MaxValue);
+
+            _table.ThreadEnd(Child, ChildMain.ThreadId, ChildMainSequence);
+
+            Assert.Equal(SharedCancel.Unknown, _table.Cancel(ChildMain, ChildMainSequence, 4, out _));
+            _table.Release(ParentMain, M.Id, M.Generation, out _);
+            List<SharedResult> Results = new();
+            _table.Collect(Child, 0, 16, Results);
+            Assert.Equal(new SharedResult(1, 5, NTSTATUS.STATUS_SUCCESS), Assert.Single(Results));
+        }
+
+        [Fact]
+        public void ThreadEndLeavesTheWaitsOfOtherThreadsAndMembers()
+        {
+            var M = Open(ParentMain, Own: true);
+            Open(ChildMain, SharedDisposition.Open);
+            SharedOwner ChildOther = new SharedOwner(Child, 200, 2001);
+            _table.Wait(ChildOther, 23, 4, new[] { M }, false, long.MaxValue);
+            _table.Wait(ParentOther, ParentOtherSequence, 4, new[] { M }, false, long.MaxValue);
+
+            _table.ThreadEnd(Child, ChildMain.ThreadId, ChildMainSequence);
+            _table.ThreadEnd(Child, ParentOther.ThreadId, ParentOtherSequence);
+
+            Assert.Equal(SharedCancel.Cancelled, _table.Cancel(ChildOther, 23, 4, out _));
+            Assert.Equal(SharedCancel.Cancelled, _table.Cancel(ParentOther, ParentOtherSequence, 4, out _));
+        }
+
+        [Fact]
+        public void CancelFromAnotherThreadIncarnationIsUnknown()
+        {
+            var M = Open(ParentMain, Own: true);
+            Open(ChildMain, SharedDisposition.Open);
+            _table.Wait(ChildMain, ChildMainSequence, 4, new[] { M }, false, long.MaxValue);
+
+            Assert.Equal(SharedCancel.Unknown, _table.Cancel(ChildMain, ChildReusedSequence, 4, out _));
+            Assert.Equal(SharedCancel.Unknown, _table.Cancel(new SharedOwner(Child, 200, 2001), ChildMainSequence, 4, out _));
+            Assert.Equal(SharedCancel.Cancelled, _table.Cancel(ChildMain, ChildMainSequence, 4, out _));
+        }
+
+        [Fact]
+        public void ADecidedWaitAnswersItsResultToAnyThreadOfTheMember()
+        {
+            var M = Open(ParentMain, Own: true);
+            Open(ChildMain, SharedDisposition.Open);
+            _table.Wait(ChildMain, ChildMainSequence, 4, new[] { M }, false, long.MaxValue);
+            _table.Release(ParentMain, M.Id, M.Generation, out _);
+
+            Assert.Equal(SharedCancel.Decided, _table.Cancel(ChildMain, ChildReusedSequence, 4, out SharedResult Won));
             Assert.Equal(NTSTATUS.STATUS_SUCCESS, Won.Status);
-            Assert.True(_table.Cancel(Child, 99, out _));
+        }
+
+        [Fact]
+        public void ALoadedWaitMatchesItsThreadByIdAlone()
+        {
+            var M = Open(ParentMain, Own: true);
+            Open(ChildMain, SharedDisposition.Open);
+            _table.Wait(ChildMain, ChildMainSequence, 4, new[] { M }, false, long.MaxValue);
+            _table.Wait(ChildMain, ChildMainSequence, 5, new[] { M }, false, long.MaxValue);
+
+            SharedObjectTable Loaded = Reload();
+            Assert.Equal(SharedCancel.Unknown, Loaded.Cancel(new SharedOwner(Child, 200, 2001), ChildMainSequence, 4, out _));
+            Assert.Equal(SharedCancel.Cancelled, Loaded.Cancel(ChildMain, ChildReusedSequence, 4, out _));
+
+            Loaded.ThreadEnd(Child, ChildMain.ThreadId, ChildReusedSequence);
+            Assert.Equal(SharedCancel.Unknown, Loaded.Cancel(ChildMain, ChildMainSequence, 5, out _));
+        }
+
+        [Fact]
+        public void AWaitQueuedAfterAHandoverKeepsItsThreadIncarnation()
+        {
+            var M = Open(ParentMain, Own: true);
+            Open(ChildMain, SharedDisposition.Open);
+
+            SharedObjectTable Loaded = Reload();
+            Loaded.Wait(ChildMain, ChildReusedSequence, 6, new[] { M }, false, long.MaxValue);
+            Loaded.ThreadEnd(Child, ChildMain.ThreadId, ChildMainSequence);
+
+            Assert.Equal(SharedCancel.Cancelled, Loaded.Cancel(ChildMain, ChildReusedSequence, 6, out _));
         }
 
         [Fact]
@@ -181,7 +357,7 @@ namespace Brovan.Tests
             _table.Commit(Parent, Reservation);
             var B = (Id, Generation);
 
-            Assert.Equal(NTSTATUS.STATUS_PENDING, _table.Wait(ChildMain, 5, new[] { A, B }, true, long.MaxValue));
+            Assert.Equal(NTSTATUS.STATUS_PENDING, _table.Wait(ChildMain, ChildMainSequence, 5, new[] { A, B }, true, long.MaxValue));
             Assert.Equal(NTSTATUS.STATUS_SUCCESS, _table.TryWait(ParentOther, new[] { B }, false));
             _table.Release(ParentMain, A.Id, A.Generation, out _);
             Assert.Empty(_rung);
@@ -233,7 +409,7 @@ namespace Brovan.Tests
         {
             var M = Open(ParentMain, Own: true);
             Open(ChildMain, SharedDisposition.Open);
-            _table.Wait(ChildMain, 2, new[] { M }, false, long.MaxValue);
+            _table.Wait(ChildMain, ChildMainSequence, 2, new[] { M }, false, long.MaxValue);
             _table.Close(Child, M.Id, M.Generation);
             _table.Close(Parent, M.Id, M.Generation);
             Assert.Equal(SharedObjectKind.None, _table.LookupKind(Name, true));
@@ -245,9 +421,9 @@ namespace Brovan.Tests
         {
             var M = Open(ParentMain, Own: true);
             for (ulong Sequence = 1; Sequence <= 8; Sequence++)
-                Assert.Equal(NTSTATUS.STATUS_PENDING, _table.Wait(ChildMain, Sequence, new[] { M }, false, long.MaxValue));
+                Assert.Equal(NTSTATUS.STATUS_PENDING, _table.Wait(ChildMain, ChildMainSequence, Sequence, new[] { M }, false, long.MaxValue));
 
-            Assert.Equal(NTSTATUS.STATUS_INSUFFICIENT_RESOURCES, _table.Wait(ChildMain, 9, new[] { M }, false, long.MaxValue));
+            Assert.Equal(NTSTATUS.STATUS_INSUFFICIENT_RESOURCES, _table.Wait(ChildMain, ChildMainSequence, 9, new[] { M }, false, long.MaxValue));
         }
 
         [Fact]
@@ -255,7 +431,7 @@ namespace Brovan.Tests
         {
             var M = Open(ParentMain, Own: true);
             for (ulong Sequence = 1; Sequence <= 3; Sequence++)
-                _table.Wait(new SharedOwner(Child, 200, (uint)(2000 + Sequence)), Sequence, new[] { M }, false, _now + 10);
+                _table.Wait(new SharedOwner(Child, 200, (uint)(2000 + Sequence)), 30 + Sequence, Sequence, new[] { M }, false, _now + 10);
 
             _now += 20;
             _table.Expire();
@@ -290,9 +466,9 @@ namespace Brovan.Tests
         {
             var M = Open(ParentMain, Own: true);
             Open(ChildMain, SharedDisposition.Open);
-            _table.Wait(ChildMain, 1, new[] { M }, false, long.MaxValue);
-            _table.Wait(new SharedOwner(Child, 200, 2001), 2, new[] { M }, false, _now + 10);
-            _table.Wait(new SharedOwner(Child, 200, 2002), 3, new[] { M }, false, _now + 5);
+            _table.Wait(ChildMain, ChildMainSequence, 1, new[] { M }, false, long.MaxValue);
+            _table.Wait(new SharedOwner(Child, 200, 2001), 23, 2, new[] { M }, false, _now + 10);
+            _table.Wait(new SharedOwner(Child, 200, 2002), 24, 3, new[] { M }, false, _now + 5);
             _now += 6;
             _table.Expire();
 

@@ -63,6 +63,11 @@ namespace Brovan.Core.Emulation.OS.Windows
 
     public sealed class WindowsThreadState
     {
+        private static long _lastCreationSequence;
+
+        // Names this thread among all threads that the process creates, also after its thread ID is used again. Never zero.
+        internal ulong CreationSequence { get; } = (ulong)System.Threading.Interlocked.Increment(ref _lastCreationSequence);
+
         public int ImpersonationTokenHandle { get; set; }
         public ulong Teb { get; set; }
 
@@ -233,6 +238,15 @@ namespace Brovan.Core.Emulation.OS.Windows
                 Array.Resize(ref WaitObjects, Math.Max(4, WaitObjectCount * 2));
 
             WaitObjects[WaitObjectCount++] = new WaitEntry { Object = Object, Waitable = Waitable };
+        }
+
+        internal void MarkWaitEventsUsedLocally()
+        {
+            for (int Index = 0; Index < WaitObjectCount; Index++)
+            {
+                if (WaitObjects[Index].Waitable is WinEvent Event)
+                    Event.MarkUsedLocally();
+            }
         }
 
         internal void StartWait(WindowsWaitKind Kind)

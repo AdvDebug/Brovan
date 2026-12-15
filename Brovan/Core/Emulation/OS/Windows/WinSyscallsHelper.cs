@@ -562,6 +562,21 @@ namespace Brovan.Core.Emulation.OS.Windows
             Emulator._emulator.StopEmulation();
         }
 
+        /// <summary>
+        /// The check and the park are one step under SchedulerLock, so an APC queued before the step is found here and an APC
+        /// queued after it finds the parked request.
+        /// </summary>
+        /// <returns>False when a queued user APC ended the wait. The thread did not park.</returns>
+        internal bool TryParkForIoRequest(ParkedIoRequest Request, bool Alertable)
+        {
+            using RankedLock.Scope SchedulerScope = Emulator.SchedulerLock.EnterScope();
+            if (TryEndWaitWithUserApc(Emulator.CurrentThread, Alertable))
+                return false;
+
+            ParkForIoRequest(Request);
+            return true;
+        }
+
         // A wait on objects keeps the entries its handler resolved.
         private static void StartWaitSet(EmulatedThread Thread, WindowsThreadState State, WindowsWaitKind Kind)
         {
@@ -869,6 +884,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 Event = Found;
             }
 
+            Event.MarkUsedLocally();
             Event.SetState(false);
             State.IoEvent = Event;
             return NTSTATUS.STATUS_SUCCESS;
