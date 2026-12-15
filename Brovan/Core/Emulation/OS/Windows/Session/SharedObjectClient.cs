@@ -98,11 +98,16 @@ namespace Brovan.Core.Emulation.OS.Windows
         internal volatile bool CancelRequested;
         internal bool CancelSent;
 
-        internal SharedWait(ulong Sequence, bool Alertable, WaitEntry[] Objects)
+        internal readonly bool HoldsProcess;
+
+        internal NTSTATUS? Kept;
+
+        internal SharedWait(ulong Sequence, bool Alertable, WaitEntry[] Objects, bool HoldsProcess = false)
         {
             this.Sequence = Sequence;
             this.Alertable = Alertable;
             this.Objects = Objects;
+            this.HoldsProcess = HoldsProcess;
         }
 
         internal override WinFile File => null;
@@ -122,6 +127,13 @@ namespace Brovan.Core.Emulation.OS.Windows
         private static readonly Dictionary<ulong, SharedWait> Waits = new Dictionary<ulong, SharedWait>();
         private static ulong _nextWaitSequence;
         private static volatile int _waitCount;
+
+        private static volatile int _processWaits;
+        private static ulong _seenSessionEpoch;
+        private static long _seenHostExits;
+
+        private static volatile int _kept;
+        private static long _seenLatches;
 
         // Results applied, and results the home knows were applied. The home frees results up to the second.
         private static ulong _applied;
@@ -299,7 +311,8 @@ namespace Brovan.Core.Emulation.OS.Windows
             List<ulong>? Lost = null;
             foreach (SharedWait Wait in Waits.Values)
             {
-                if (Wait.Epoch != 0 && Wait.Epoch != Epoch)
+                // A kept result is a decision of the home that was lost, and it stands.
+                if (Wait.Epoch != 0 && Wait.Epoch != Epoch && Wait.Kept == null)
                     (Lost ??= new List<ulong>()).Add(Wait.Sequence);
             }
 
@@ -348,7 +361,38 @@ namespace Brovan.Core.Emulation.OS.Windows
             return false;
         }
 
-        // A wait on shared objects only. The home applies the deadline, so the thread parks without one.
+        internal static bool GoesToHome(WindowsThreadState State, bool WaitAll, int Shared)
+        {
+            int Count = State.WaitObjectCount;
+            if (Shared == 0)
+                return false;
+
+            if (Shared == Count)
+                return true;
+
+            if (WaitAll)
+                return false;
+
+            for (int Index = 0; Index < Count; Index++)
+            {
+                switch (State.WaitObjects[Index].Object)
+                {
+                    case WinProcess { Remote: not null }:
+                    case WinEvent { IsShared: true, EventType: not AutoResetEvent }:
+                        continue;
+
+                    default:
+                        return false;
+                }
+            }
+
+            return true;
+        }
+
+        // NT: EVENT_TYPE SynchronizationEvent.
+        private const uint AutoResetEvent = 1;
+
+        // The home applies the deadline, so the thread parks without one.
         internal static NTSTATUS Wait(BinaryEmulator Instance, EmulatedThread Thread, WindowsThreadState State, bool WaitAll, bool Alertable, long? Timeout)
         {
             long Deadline = Instance.WinHelper.ParseRelativeDeadlineMs(Timeout);
@@ -363,13 +407,30 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return NTSTATUS.STATUS_USER_APC;
             }
 
-            ulong Sequence = Polling ? 0 : ++_nextWaitSequence;
+            // Sample before registration so a concurrent exit still triggers a rescan.
+            SessionMoved(out ulong SessionEpoch, out long HostExits);
 
             int Count = State.WaitObjectCount;
             SharedElement[] Objects = new SharedElement[Count];
+            bool HoldsProcess = false;
             for (int Index = 0; Index < Count; Index++)
-                TryGetRecord(State.WaitObjects[Index].Object, out Objects[Index]);
+            {
+                if (State.WaitObjects[Index].Object is WinProcess { Remote: RemoteGuestProcess Remote })
+                {
+                    Objects[Index] = Remote.WaitElement;
+                    HoldsProcess = true;
+                }
+                else
+                {
+                    TryGetRecord(State.WaitObjects[Index].Object, out Objects[Index]);
+                }
+            }
 
+            // Even a poll needs a registration to deliver the process exit code.
+            if (HoldsProcess)
+                Polling = false;
+
+            ulong Sequence = Polling ? 0 : ++_nextWaitSequence;
             WaitEntry[] Kept = Polling ? Array.Empty<WaitEntry>() : State.WaitObjects.AsSpan(0, Count).ToArray();
             State.ClearWaitObjects();
             State.UsesSharedObjects = true;
@@ -380,13 +441,20 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (Polling)
                 return RemoteCalls.Start(Instance, new SharedObjectCall(SessionOperation.ObjectTryWait, State.CreationSequence, 0, Input, 0, Ignore));
 
-            SharedWait Parked = new SharedWait(Sequence, Alertable, Kept);
+            SharedWait Parked = new SharedWait(Sequence, Alertable, Kept, HoldsProcess);
+            if (HoldsProcess && _processWaits == 0)
+            {
+                Volatile.Write(ref _seenSessionEpoch, SessionEpoch);
+                Volatile.Write(ref _seenHostExits, HostExits);
+            }
+
             Waits[Sequence] = Parked;
             _waitCount = Waits.Count;
+            if (HoldsProcess)
+                _processWaits++;
             if (!Instance.WinHelper.TryParkForIoRequest(Parked, Alertable))
             {
-                Waits.Remove(Sequence);
-                _waitCount = Waits.Count;
+                RemoveWait(Parked);
                 return NTSTATUS.STATUS_USER_APC;
             }
 
@@ -416,18 +484,17 @@ namespace Brovan.Core.Emulation.OS.Windows
         // The home cancels the thread's waits and abandons what it owns, after every earlier request of this process.
         private static void ThreadEnded(BinaryEmulator Instance, EmulatedThread Thread)
         {
-            List<ulong>? Ended = null;
-            foreach (KeyValuePair<ulong, SharedWait> Entry in Waits)
+            List<SharedWait>? Ended = null;
+            foreach (SharedWait Wait in Waits.Values)
             {
-                if (Entry.Value.Thread == Thread)
-                    (Ended ??= new List<ulong>()).Add(Entry.Key);
+                if (Wait.Thread == Thread)
+                    (Ended ??= new List<SharedWait>()).Add(Wait);
             }
 
             if (Ended != null)
             {
-                foreach (ulong Sequence in Ended)
-                    Waits.Remove(Sequence);
-                _waitCount = Waits.Count;
+                foreach (SharedWait Wait in Ended)
+                    RemoveWait(Wait);
             }
 
             byte[] Input = new byte[CallerBytes];
@@ -437,6 +504,25 @@ namespace Brovan.Core.Emulation.OS.Windows
         }
 
         internal static bool HasWaits => _waitCount != 0;
+
+        private static void RemoveWait(SharedWait Wait)
+        {
+            if (!Waits.Remove(Wait.Sequence))
+                return;
+
+            _waitCount = Waits.Count;
+            if (Wait.HoldsProcess)
+                _processWaits--;
+            if (Wait.Kept != null)
+                _kept--;
+        }
+
+        private static bool SessionMoved(out ulong SessionEpoch, out long HostExits)
+        {
+            SessionEpoch = GuestSession.Observed.Epoch;
+            HostExits = GuestSession.HostExitGeneration;
+            return SessionEpoch != Volatile.Read(ref _seenSessionEpoch) || HostExits != Volatile.Read(ref _seenHostExits);
+        }
 
         internal static bool IsDue
         {
@@ -450,6 +536,12 @@ namespace Brovan.Core.Emulation.OS.Windows
 
                 ulong Epoch = SharedObjectHome.TableEpoch;
                 if (Epoch != 0 && Epoch != _knownEpoch)
+                    return true;
+
+                if (_processWaits != 0 && SessionMoved(out _, out _))
+                    return true;
+
+                if (_kept != 0 && RemoteGuestProcess.LatchCount != Volatile.Read(ref _seenLatches))
                     return true;
 
                 return !_collecting && (_applied > _acknowledged || SharedObjectHome.ResultWord(GuestSession.OwnSlot) != _seenWord);
@@ -468,6 +560,11 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (SharedEventLaunch.EndsDue)
                 SharedEventLaunch.SendEnds(Instance);
 
+            // Sample before delivery so a concurrent latch makes the pump due again.
+            Volatile.Write(ref _seenLatches, RemoteGuestProcess.LatchCount);
+            if (_kept != 0 && DeliverKept(Instance, Ticked))
+                Ticked = true;
+
             ulong Epoch = SharedObjectHome.TableEpoch;
             if (Epoch != 0 && Epoch != _knownEpoch)
                 DropStale(Instance, Epoch);
@@ -485,6 +582,13 @@ namespace Brovan.Core.Emulation.OS.Windows
                     if (Wait.CancelRequested && !Wait.CancelSent)
                         SendCancel(Instance, Wait);
                 }
+            }
+
+            if (_processWaits != 0 && SessionMoved(out ulong SessionEpoch, out long HostExits))
+            {
+                Volatile.Write(ref _seenSessionEpoch, SessionEpoch);
+                Volatile.Write(ref _seenHostExits, HostExits);
+                RemoteCalls.Post(Instance, new SharedObjectCall(SessionOperation.ObjectRescan, 0, 0, Request(Instance, 0, out _), 0, Ignore));
             }
 
             // The word of a reused slot can hold another incarnation's sequence, so any change asks, and so does each tick of a wait.
@@ -561,13 +665,55 @@ namespace Brovan.Core.Emulation.OS.Windows
             return Status != NTSTATUS.STATUS_NOT_FOUND;
         }
 
-        // A wait that ends with STATUS_USER_APC leaves its APC queued for the dispatch that follows.
+        internal static bool WaitsForLatch(SharedWait Wait, NTSTATUS Status)
+            => (uint)Status < (uint)Wait.Objects.Length && Wait.Objects[(int)(uint)Status].Object is WinProcess { Remote: RemoteGuestProcess Remote } && !Remote.EndLatched;
+
+        private static bool DeliverKept(BinaryEmulator Instance, bool Ticked)
+        {
+            List<SharedWait>? Latched = null;
+            bool Waiting = false;
+            foreach (SharedWait Wait in Waits.Values)
+            {
+                if (Wait.Kept is not NTSTATUS Status)
+                    continue;
+
+                if (Wait.IsLive && WaitsForLatch(Wait, Status))
+                    Waiting = true;
+                else
+                    (Latched ??= new List<SharedWait>()).Add(Wait);
+            }
+
+            if (Waiting && Ticked)
+                GuestSession.PollMembersNow();
+
+            if (Latched == null)
+                return false;
+
+            foreach (SharedWait Wait in Latched)
+                Apply(Instance, Wait.Sequence, Wait.Kept!.Value);
+            return true;
+        }
+
+        // STATUS_USER_APC leaves the APC queued for dispatch.
         private static bool Apply(BinaryEmulator Instance, ulong Sequence, NTSTATUS Status)
         {
-            if (!Waits.Remove(Sequence, out SharedWait? Wait))
+            if (!Waits.TryGetValue(Sequence, out SharedWait? Wait))
                 return true;
 
-            _waitCount = Waits.Count;
+            if (Wait.Kept is NTSTATUS Decided)
+                Status = Decided;
+
+            if (Wait.IsLive && WaitsForLatch(Wait, Status))
+            {
+                if (Wait.Kept == null)
+                    _kept++;
+
+                Wait.Kept = Status;
+                GuestSession.PollMembersNow();
+                return false;
+            }
+
+            RemoveWait(Wait);
             if (Wait.IsLive)
                 Wait.Complete(Instance, Status);
             return true;

@@ -1,3 +1,4 @@
+using Brovan.Core.Emulation;
 using Brovan.Core.Emulation.OS.Windows;
 using Xunit;
 
@@ -23,8 +24,24 @@ namespace Brovan.Tests
 
         public SharedObjectTableTests()
         {
-            _table = new SharedObjectTable(() => _now, 8);
+            _table = new SharedObjectTable(() => _now, ReadEnds, 8);
             _table.ResultAdded = Member => _rung.Add(Member);
+        }
+
+        // The session as the home reads it. A turn that does not get the session lock sees no end.
+        private readonly HashSet<SharedElement> _ended = new();
+        private bool _sessionRead = true;
+        private int _endReads;
+
+        private bool ReadEnds(ReadOnlySpan<SharedObjectTable.QueuedWait> Waits)
+        {
+            _endReads++;
+            if (!_sessionRead)
+                return false;
+
+            foreach (SharedObjectTable.QueuedWait Wait in Waits)
+                Wait.FirstEnded = Array.FindIndex(Wait.Processes, _ended.Contains);
+            return true;
         }
 
         private static ulong SequenceOf(in SharedOwner Caller)
@@ -665,7 +682,7 @@ namespace Brovan.Tests
 
             Stream.Position = 0;
             using BinaryReader Reader = new BinaryReader(Stream);
-            SharedObjectTable? Loaded = SharedObjectTable.Load(Reader, () => _now, 8);
+            SharedObjectTable? Loaded = SharedObjectTable.Load(Reader, () => _now, ReadEnds, 8);
             Assert.NotNull(Loaded);
             Loaded!.ResultAdded = Member => _rung.Add(Member);
             return Loaded;
@@ -926,13 +943,706 @@ namespace Brovan.Tests
             Assert.Equal(NTSTATUS.STATUS_INVALID_HANDLE, _table.SetEvent(Child, Own.Id, Own.Generation, true, out _));
         }
 
+        private static readonly SharedElement ChildProcess = SharedElement.Process(Child, 3);
+
+        private NTSTATUS WaitAny(ulong Sequence, long Deadline, params SharedElement[] Objects)
+            => _table.Wait(ParentMain, ParentMainSequence, Sequence, Objects, false, Deadline);
+
+        // NT: a WaitAny answers the index of the object that ended it.
+        private static NTSTATUS AtIndex(uint Index) => (NTSTATUS)Index;
+
+        private void Set(in SharedElement Event) => Assert.Equal(NTSTATUS.STATUS_SUCCESS, _table.SetEvent(Parent, Event.Id, Event.Generation, true, out _));
+
         [Fact]
-        public void AWaitRefusesAProcessElement()
+        public void AProcessIsDecidedOnlyInAWaitAnyNextToManualResetEvents()
         {
             var M = Open(ParentMain);
-            SharedElement[] Objects = { M, SharedElement.Process(Child, 3) };
-            Assert.Equal(NTSTATUS.STATUS_NOT_SUPPORTED, _table.TryWait(ParentMain, ParentMainSequence, Objects, false));
-            Assert.Equal(NTSTATUS.STATUS_NOT_SUPPORTED, _table.Wait(ParentMain, ParentMainSequence, 1, Objects, false, long.MaxValue));
+            var Manual = NewEvent(ManualReset: true);
+            var Auto = NewEvent(ManualReset: false, Signaled: true);
+            _ended.Add(ChildProcess);
+
+            Assert.Equal(NTSTATUS.STATUS_NOT_SUPPORTED, WaitAny(1, long.MaxValue, M, ChildProcess));
+            Assert.Equal(NTSTATUS.STATUS_NOT_SUPPORTED, WaitAny(1, long.MaxValue, ChildProcess, Auto));
+            Assert.Equal(NTSTATUS.STATUS_NOT_SUPPORTED, WaitAny(1, long.MaxValue, ChildProcess, Manual, Auto));
+            Assert.Equal(NTSTATUS.STATUS_NOT_SUPPORTED, WaitAny(1, long.MaxValue, ChildProcess));
+            Assert.Equal(NTSTATUS.STATUS_NOT_SUPPORTED, _table.Wait(ParentMain, ParentMainSequence, 1, new[] { ChildProcess, Manual }, true, long.MaxValue));
+            Assert.Equal(NTSTATUS.STATUS_NOT_SUPPORTED, _table.TryWait(ParentMain, ParentMainSequence, new[] { ChildProcess, Manual }, false));
+
+            Assert.Equal(0, _endReads);
+            Assert.Empty(Collected(Parent));
+            Assert.Equal(NTSTATUS.STATUS_SUCCESS, _table.TryWait(ParentMain, ParentMainSequence, new[] { Auto }, false));
+        }
+
+        [Fact]
+        public void ARecordThatTheCallerDoesNotHoldIsRefusedNextToAProcess()
+        {
+            var E = NewEvent(ManualReset: true);
+            Assert.Equal(NTSTATUS.STATUS_INVALID_HANDLE,
+                _table.Wait(ChildMain, ChildMainSequence, 1, new[] { ChildProcess, E }, false, long.MaxValue));
+            Assert.Equal(NTSTATUS.STATUS_INVALID_HANDLE,
+                WaitAny(1, long.MaxValue, ChildProcess, new SharedElement(SharedObjectKind.Event, E.Id, E.Generation + 1)));
+        }
+
+        [Fact]
+        public void AnEndBeforeTheRegisterIsAResult()
+        {
+            var First = NewEvent(ManualReset: true);
+            var Second = NewEvent(ManualReset: true);
+            _ended.Add(ChildProcess);
+
+            Assert.Equal(NTSTATUS.STATUS_PENDING, WaitAny(1, long.MaxValue, ChildProcess, First, Second));
+            Assert.Equal(NTSTATUS.STATUS_PENDING, WaitAny(2, long.MaxValue, First, Second, ChildProcess));
+
+            List<SharedResult> Results = Collected(Parent);
+            Assert.Equal(new ulong[] { 1, 2 }, Results.Select(Result => Result.WaitSequence));
+            Assert.Equal(new[] { AtIndex(0), AtIndex(2) }, Results.Select(Result => Result.Status));
+            Assert.Equal(new[] { Parent, Parent }, _rung);
+        }
+
+        [Fact]
+        public void ASetEventBeforeTheRegisterAnswersTheRequest()
+        {
+            var First = NewEvent(ManualReset: true);
+            var Second = NewEvent(ManualReset: true, Signaled: true);
+
+            Assert.Equal(AtIndex(2), WaitAny(1, long.MaxValue, ChildProcess, First, Second));
+            Assert.Empty(Collected(Parent));
+            Assert.Equal(1, _endReads);
+        }
+
+        [Fact]
+        public void AtTheRegisterTheLowestSignalledIndexWins()
+        {
+            var E = NewEvent(ManualReset: true, Signaled: true);
+            _ended.Add(ChildProcess);
+
+            Assert.Equal(AtIndex(0), WaitAny(1, long.MaxValue, E, ChildProcess));
+            Assert.Empty(Collected(Parent));
+
+            Assert.Equal(NTSTATUS.STATUS_PENDING, WaitAny(2, long.MaxValue, ChildProcess, E));
+            SharedResult Result = Assert.Single(Collected(Parent));
+            Assert.Equal(new SharedResult(Result.ResultSequence, 2, AtIndex(0)), Result);
+        }
+
+        [Fact]
+        public void ASetDecidesAnArmedWaitThatHoldsAProcess()
+        {
+            var First = NewEvent(ManualReset: true);
+            var Second = NewEvent(ManualReset: true);
+            Assert.Equal(NTSTATUS.STATUS_PENDING, WaitAny(1, long.MaxValue, ChildProcess, First, Second));
+            Assert.Empty(Collected(Parent));
+
+            Set(Second);
+
+            Assert.Equal(AtIndex(2), Assert.Single(Collected(Parent)).Status);
+        }
+
+        [Fact]
+        public void ASetAndAnEndInOneTurnGoToTheLowestIndex()
+        {
+            var First = NewEvent(ManualReset: true);
+            var Second = NewEvent(ManualReset: true);
+            Assert.Equal(NTSTATUS.STATUS_PENDING, WaitAny(1, long.MaxValue, ChildProcess, First, Second));
+            Assert.Equal(NTSTATUS.STATUS_PENDING, WaitAny(2, long.MaxValue, First, ChildProcess, Second));
+            Assert.Equal(NTSTATUS.STATUS_PENDING, WaitAny(3, long.MaxValue, Second, ChildProcess));
+            _ended.Add(ChildProcess);
+            int Reads = _endReads;
+
+            Set(Second);
+
+            List<SharedResult> Results = Collected(Parent);
+            Assert.Equal(new ulong[] { 1, 2, 3 }, Results.Select(Result => Result.WaitSequence));
+            Assert.Equal(new[] { AtIndex(0), AtIndex(1), AtIndex(0) }, Results.Select(Result => Result.Status));
+
+            Assert.Equal(Reads + 1, _endReads);
+        }
+
+        private void Reset(in SharedElement Event) => Assert.Equal(NTSTATUS.STATUS_SUCCESS, _table.SetEvent(Parent, Event.Id, Event.Generation, false, out _));
+
+        [Theory]
+        [InlineData(true, 0u)]
+        [InlineData(false, 1u)]
+        public void ARegisterThatCannotReadTheEndsLeavesTheDecisionToTheNextPass(bool ProcessEnded, uint Expected)
+        {
+            var E = NewEvent(ManualReset: true, Signaled: true);
+            if (ProcessEnded)
+                _ended.Add(ChildProcess);
+            _sessionRead = false;
+
+            Assert.Equal(NTSTATUS.STATUS_PENDING, WaitAny(1, long.MaxValue, ChildProcess, E));
+            Assert.Equal(1, _table.UnreadEnds);
+            Assert.Empty(Collected(Parent));
+
+            // NT satisfies the wait at the set, so a later reset does not take the index back.
+            Reset(E);
+            Assert.Empty(Collected(Parent));
+
+            _sessionRead = true;
+            _table.Rescan();
+
+            Assert.Equal(AtIndex(Expected), Assert.Single(Collected(Parent)).Status);
+            Assert.Equal(0, _table.UnreadEnds);
+        }
+
+        [Theory]
+        [InlineData(true, 0u)]
+        [InlineData(false, 1u)]
+        public void ASetThatCannotReadTheEndsLeavesTheDecisionToTheNextPass(bool ProcessEnded, uint Expected)
+        {
+            var E = NewEvent(ManualReset: true);
+            Assert.Equal(NTSTATUS.STATUS_PENDING, WaitAny(1, long.MaxValue, ChildProcess, E));
+            Assert.Equal(0, _table.UnreadEnds);
+            if (ProcessEnded)
+                _ended.Add(ChildProcess);
+            _sessionRead = false;
+
+            Set(E);
+            Assert.Equal(1, _table.UnreadEnds);
+            Assert.Empty(Collected(Parent));
+
+            Reset(E);
+            _table.Rescan();
+            Assert.Empty(Collected(Parent));
+
+            _sessionRead = true;
+            _table.Rescan();
+
+            Assert.Equal(AtIndex(Expected), Assert.Single(Collected(Parent)).Status);
+        }
+
+        [Fact]
+        public void AnEventBelowEveryProcessIsDecidedWithoutTheEnds()
+        {
+            var First = NewEvent(ManualReset: true, Signaled: true);
+            var Second = NewEvent(ManualReset: true);
+            _ended.Add(ChildProcess);
+            _sessionRead = false;
+
+            Assert.Equal(AtIndex(0), WaitAny(1, long.MaxValue, First, ChildProcess));
+            Assert.Equal(NTSTATUS.STATUS_PENDING, WaitAny(2, long.MaxValue, Second, ChildProcess));
+
+            Set(Second);
+
+            Assert.Equal(new SharedResult(1, 2, AtIndex(0)), Assert.Single(Collected(Parent)));
+        }
+
+        [Fact]
+        public void TheLookThatReadsTheEndsTakesTheLowestOfTheEndsAndTheKeptEvent()
+        {
+            var E = NewEvent(ManualReset: true);
+            var Other = SharedElement.Process(Child, 4);
+            Assert.Equal(NTSTATUS.STATUS_PENDING, WaitAny(1, long.MaxValue, ChildProcess, E, Other));
+            Assert.Equal(NTSTATUS.STATUS_PENDING, WaitAny(2, long.MaxValue, Other, E, ChildProcess));
+            _sessionRead = false;
+            Set(E);
+            Reset(E);
+            Assert.Empty(Collected(Parent));
+
+            _ended.Add(Other);
+            _sessionRead = true;
+            _table.Rescan();
+
+            List<SharedResult> Results = Collected(Parent);
+            Assert.Equal(new ulong[] { 1, 2 }, Results.Select(Result => Result.WaitSequence));
+            Assert.Equal(new[] { AtIndex(1), AtIndex(0) }, Results.Select(Result => Result.Status));
+        }
+
+        [Theory]
+        [InlineData(false, false, 0x102u)]
+        [InlineData(true, false, 0u)]
+        [InlineData(false, true, 1u)]
+        [InlineData(true, true, 0u)]
+        public void APollThatCannotReadTheEndsWaitsForTheLookThatReadsThem(bool ProcessEnded, bool EventSet, uint Expected)
+        {
+            var E = NewEvent(ManualReset: true, Signaled: EventSet);
+            if (ProcessEnded)
+                _ended.Add(ChildProcess);
+            _sessionRead = false;
+
+            Assert.Equal(NTSTATUS.STATUS_PENDING, WaitAny(1, _now, ChildProcess, E));
+            _now += 10;
+            Assert.Equal(long.MaxValue, _table.Expire());
+            _table.Rescan();
+            Assert.Empty(Collected(Parent));
+
+            _sessionRead = true;
+            _table.Rescan();
+
+            Assert.Equal((NTSTATUS)Expected, Assert.Single(Collected(Parent)).Status);
+        }
+
+        [Fact]
+        public void ADeadlineDoesNotEndAWaitWhoseEndsAreUnread()
+        {
+            var E = NewEvent(ManualReset: true);
+            Assert.Equal(NTSTATUS.STATUS_PENDING, WaitAny(1, _now + 5, ChildProcess, E));
+            _ended.Add(ChildProcess);
+            _sessionRead = false;
+            _table.Rescan();
+            Assert.Equal(_now + 5, _table.Expire());
+
+            _now += 10;
+            Assert.Equal(long.MaxValue, _table.Expire());
+            _table.Rescan();
+            Assert.Empty(Collected(Parent));
+
+            _sessionRead = true;
+            _table.Rescan();
+
+            Assert.Equal(AtIndex(0), Assert.Single(Collected(Parent)).Status);
+        }
+
+        [Fact]
+        public void ATurnThatFlagsAWaitAsksForALookOnce()
+        {
+            int Asked = 0;
+            _table.WaitFlagged = () => Asked++;
+            var E = NewEvent(ManualReset: true);
+            _sessionRead = false;
+
+            Assert.Equal(NTSTATUS.STATUS_PENDING, WaitAny(1, long.MaxValue, ChildProcess, E));
+            Assert.Equal(1, Asked);
+
+            _table.Rescan();
+            Assert.Equal(1, Asked);
+
+            _sessionRead = true;
+            _table.Rescan();
+            Assert.Empty(Collected(Parent));
+            Assert.Equal(1, Asked);
+
+            _sessionRead = false;
+            Set(E);
+            Assert.Equal(2, Asked);
+
+            Reset(E);
+            Set(E);
+            _table.Rescan();
+            Assert.Equal(2, Asked);
+            Assert.Empty(Collected(Parent));
+
+            _sessionRead = true;
+            _table.Rescan();
+            Assert.Equal(AtIndex(1), Assert.Single(Collected(Parent)).Status);
+            Assert.Equal(2, Asked);
+        }
+
+        [Fact]
+        public void ATurnThatDecidesWithoutTheEndsAsksForNoLook()
+        {
+            int Asked = 0;
+            _table.WaitFlagged = () => Asked++;
+            var First = NewEvent(ManualReset: true, Signaled: true);
+            var Second = NewEvent(ManualReset: true);
+            _sessionRead = false;
+
+            Assert.Equal(AtIndex(0), WaitAny(1, long.MaxValue, First, ChildProcess));
+            Assert.Equal(0, Asked);
+
+            _sessionRead = true;
+            Assert.Equal(NTSTATUS.STATUS_PENDING, WaitAny(2, long.MaxValue, Second, ChildProcess));
+            _sessionRead = false;
+            Set(Second);
+
+            Assert.Equal(AtIndex(0), Assert.Single(Collected(Parent)).Status);
+            Assert.Equal(0, Asked);
+        }
+
+        [Fact]
+        public void APollThatIsFlaggedAsksForALook()
+        {
+            int Asked = 0;
+            _table.WaitFlagged = () => Asked++;
+            var E = NewEvent(ManualReset: true);
+            _sessionRead = false;
+
+            Assert.Equal(NTSTATUS.STATUS_PENDING, WaitAny(1, _now, ChildProcess, E));
+
+            Assert.Equal(1, Asked);
+        }
+
+        [Fact]
+        public void HandoverKeepsTheEventOfAWaitWhoseEndsAreUnread()
+        {
+            var E = NewEvent(ManualReset: true, Signaled: true);
+            _sessionRead = false;
+            Assert.Equal(NTSTATUS.STATUS_PENDING, WaitAny(1, long.MaxValue, ChildProcess, E));
+            Reset(E);
+
+            SharedObjectTable Loaded = Reload();
+            Loaded.Rescan();
+            _sessionRead = true;
+            Loaded.Rescan();
+
+            List<SharedResult> Results = new();
+            Loaded.Collect(Parent, 0, 16, Results);
+            Assert.Equal(AtIndex(1), Assert.Single(Results).Status);
+        }
+
+        [Fact]
+        public void ADecisionThatNamesAProcessIsNotChangedLater()
+        {
+            var E = NewEvent(ManualReset: true);
+            _ended.Add(ChildProcess);
+            Assert.Equal(NTSTATUS.STATUS_PENDING, WaitAny(1, _now + 5, ChildProcess, E));
+            int Reads = _endReads;
+
+            Set(E);
+            _now += 10;
+            _table.Expire();
+
+            Assert.Equal(AtIndex(0), Assert.Single(Collected(Parent)).Status);
+            Assert.Equal(Reads, _endReads);
+        }
+
+        [Fact]
+        public void ACancelAgainstADecisionThatNamesAProcessLoses()
+        {
+            var E = NewEvent(ManualReset: true);
+            _ended.Add(ChildProcess);
+            Assert.Equal(NTSTATUS.STATUS_PENDING, WaitAny(1, long.MaxValue, E, ChildProcess));
+
+            Assert.Equal(SharedCancel.Decided, _table.Cancel(ParentMain, ParentMainSequence, 1, out SharedResult Won));
+
+            Assert.Equal(AtIndex(1), Won.Status);
+            Assert.Equal(Won, Assert.Single(Collected(Parent)));
+        }
+
+        [Fact]
+        public void ACancelEndsAnArmedWaitThatHoldsAProcess()
+        {
+            var E = NewEvent(ManualReset: true);
+            Assert.Equal(NTSTATUS.STATUS_PENDING, WaitAny(1, long.MaxValue, ChildProcess, E));
+
+            Assert.Equal(SharedCancel.Cancelled, _table.Cancel(ParentMain, ParentMainSequence, 1, out _));
+            _ended.Add(ChildProcess);
+            int Reads = _endReads;
+            Set(E);
+
+            Assert.Empty(Collected(Parent));
+            Assert.Equal(Reads, _endReads);
+        }
+
+        [Fact]
+        public void TheDeadlineEndsAnArmedWaitThatHoldsAProcess()
+        {
+            var E = NewEvent(ManualReset: true);
+            Assert.Equal(NTSTATUS.STATUS_PENDING, WaitAny(1, _now + 5, ChildProcess, E));
+
+            _now += 5;
+            _table.Expire();
+
+            Assert.Equal(NTSTATUS.STATUS_TIMEOUT, Assert.Single(Collected(Parent)).Status);
+        }
+
+        [Fact]
+        public void APollThatHoldsAProcessAnswersLikeAWait()
+        {
+            var E = NewEvent(ManualReset: true);
+            Assert.Equal(NTSTATUS.STATUS_TIMEOUT, WaitAny(1, _now, ChildProcess, E));
+            Assert.Empty(Collected(Parent));
+
+            _ended.Add(ChildProcess);
+            Assert.Equal(NTSTATUS.STATUS_PENDING, WaitAny(2, _now, ChildProcess, E));
+            Assert.Equal(new SharedResult(1, 2, AtIndex(0)), Assert.Single(Collected(Parent)));
+        }
+
+        [Fact]
+        public void TheWaitBoundCoversADecisionThatNamesAProcess()
+        {
+            var E = NewEvent(ManualReset: true);
+            _ended.Add(ChildProcess);
+            for (ulong Sequence = 1; Sequence <= 8; Sequence++)
+                Assert.Equal(NTSTATUS.STATUS_PENDING, WaitAny(Sequence, long.MaxValue, ChildProcess, E));
+
+            Assert.Equal(NTSTATUS.STATUS_INSUFFICIENT_RESOURCES, WaitAny(9, long.MaxValue, ChildProcess, E));
+            Assert.Equal(8, Collected(Parent).Count);
+        }
+
+        [Fact]
+        public void HandoverKeepsAnArmedWaitThatHoldsAProcess()
+        {
+            var First = NewEvent(ManualReset: true);
+            var Second = NewEvent(ManualReset: true);
+            Assert.Equal(NTSTATUS.STATUS_PENDING, WaitAny(1, long.MaxValue, First, ChildProcess, Second));
+            Assert.Equal(NTSTATUS.STATUS_PENDING, WaitAny(2, long.MaxValue, Second, First));
+
+            SharedObjectTable Loaded = Reload();
+            _ended.Add(ChildProcess);
+            Assert.Equal(NTSTATUS.STATUS_SUCCESS, Loaded.SetEvent(Parent, Second.Id, Second.Generation, true, out _));
+
+            List<SharedResult> Results = new();
+            Loaded.Collect(Parent, 0, 16, Results);
+            Assert.Equal(new ulong[] { 1, 2 }, Results.Select(Result => Result.WaitSequence));
+            Assert.Equal(new[] { AtIndex(1), AtIndex(0) }, Results.Select(Result => Result.Status));
+        }
+
+        [Fact]
+        public void TheRescanFindsAnEndAfterTheRegister()
+        {
+            var E = NewEvent(ManualReset: true);
+            Assert.Equal(NTSTATUS.STATUS_PENDING, WaitAny(1, long.MaxValue, E, ChildProcess));
+            Assert.True(_table.HoldsProcess);
+
+            _table.Rescan();
+            Assert.Empty(Collected(Parent));
+
+            _ended.Add(ChildProcess);
+            _table.Rescan();
+
+            Assert.Equal(AtIndex(1), Assert.Single(Collected(Parent)).Status);
+            Assert.False(_table.HoldsProcess);
+        }
+
+        [Fact]
+        public void OneRescanReadsEveryWaitThatHoldsAProcessInOneLook()
+        {
+            var E = NewEvent(ManualReset: true);
+            var Other = SharedElement.Process(Child, 4);
+            Assert.Equal(NTSTATUS.STATUS_PENDING, WaitAny(1, long.MaxValue, E, ChildProcess));
+            Assert.Equal(NTSTATUS.STATUS_PENDING, WaitAny(2, long.MaxValue, Other, E));
+            Assert.Equal(NTSTATUS.STATUS_PENDING, WaitAny(3, long.MaxValue, E, Other, ChildProcess));
+            int Reads = _endReads;
+
+            _ended.Add(Other);
+            _table.Rescan();
+
+            Assert.Equal(Reads + 1, _endReads);
+            List<SharedResult> Results = Collected(Parent);
+            Assert.Equal(new ulong[] { 2, 3 }, Results.Select(Result => Result.WaitSequence));
+            Assert.Equal(new[] { AtIndex(0), AtIndex(1) }, Results.Select(Result => Result.Status));
+            Assert.True(_table.HoldsProcess);
+        }
+
+        [Fact]
+        public void ARepeatedSequenceCannotReplaceAnotherPendingWait()
+        {
+            var First = NewEvent(ManualReset: true);
+            var Second = NewEvent(ManualReset: true);
+            Assert.Equal(NTSTATUS.STATUS_PENDING, WaitAny(1, long.MaxValue, First));
+            Assert.Equal(NTSTATUS.STATUS_PENDING, WaitAny(2, long.MaxValue, ChildProcess, First));
+            Assert.Equal(NTSTATUS.STATUS_INVALID_PARAMETER, WaitAny(1, long.MaxValue, ChildProcess, Second));
+            Assert.Equal(NTSTATUS.STATUS_INVALID_PARAMETER, WaitAny(2, long.MaxValue, Second));
+
+            Set(Second);
+            Assert.Empty(Collected(Parent));
+            Set(First);
+            Assert.Equal(new[] { new SharedResult(1, 1, AtIndex(0)), new SharedResult(2, 2, AtIndex(1)) }, Collected(Parent));
+            Assert.False(_table.HoldsProcess);
+        }
+
+        [Fact]
+        public void RescanKeepsProcessIndicesAcrossTwoFullWaitSets()
+        {
+            var E = NewEvent(ManualReset: true);
+            var First = new SharedElement[SharedObjectHome.MaxWaitObjects];
+            var Second = new SharedElement[First.Length];
+            First[0] = Second[0] = E;
+            for (int Index = 1; Index < First.Length; Index++)
+            {
+                First[Index] = SharedElement.Process(Child, Index);
+                Second[Index] = SharedElement.Process(Child, Index + First.Length);
+            }
+
+            Assert.Equal(NTSTATUS.STATUS_PENDING, WaitAny(1, long.MaxValue, First));
+            Assert.Equal(NTSTATUS.STATUS_PENDING, WaitAny(2, long.MaxValue, Second));
+            int Reads = _endReads;
+
+            _ended.Add(First[^1]);
+            _table.Rescan();
+            Assert.Equal(Reads + 1, _endReads);
+            Assert.Equal(new SharedResult(1, 1, AtIndex((uint)First.Length - 1)), Assert.Single(Collected(Parent)));
+
+            _ended.Add(Second[1]);
+            _table.Rescan();
+            List<SharedResult> Remaining = new();
+            _table.Collect(Parent, 1, 16, Remaining);
+            Assert.Equal(new SharedResult(2, 2, AtIndex(1)), Assert.Single(Remaining));
+        }
+
+        [Fact]
+        public void AFailedEndReadIsFlaggedAndReadAgain()
+        {
+            var E = NewEvent(ManualReset: true);
+            _ended.Add(ChildProcess);
+            _sessionRead = false;
+            Assert.Equal(NTSTATUS.STATUS_PENDING, WaitAny(1, long.MaxValue, E, ChildProcess));
+            Assert.Equal(1, _table.UnreadEnds);
+
+            _table.Rescan();
+            Assert.Equal(1, _table.UnreadEnds);
+            Assert.Empty(Collected(Parent));
+
+            _sessionRead = true;
+            _table.Rescan();
+
+            Assert.Equal(0, _table.UnreadEnds);
+            Assert.Equal(AtIndex(1), Assert.Single(Collected(Parent)).Status);
+        }
+
+        [Fact]
+        public void ARescanThatReadsTheSessionClearsTheFlag()
+        {
+            var E = NewEvent(ManualReset: true);
+            Assert.Equal(NTSTATUS.STATUS_PENDING, WaitAny(1, long.MaxValue, E, ChildProcess));
+            Assert.Equal(0, _table.UnreadEnds);
+
+            _sessionRead = false;
+            _table.Rescan();
+            Assert.Equal(1, _table.UnreadEnds);
+
+            _sessionRead = true;
+            _table.Rescan();
+            Assert.Equal(0, _table.UnreadEnds);
+            Assert.Empty(Collected(Parent));
+        }
+
+        [Fact]
+        public void ALateSetCannotReviveAnExpiredWaitWhenTheSessionIsBusy()
+        {
+            var E = NewEvent(ManualReset: true);
+            Assert.Equal(NTSTATUS.STATUS_PENDING, WaitAny(1, _now + 5, ChildProcess, E));
+
+            _now += 10;
+            _sessionRead = false;
+            Set(E);
+            _sessionRead = true;
+            _table.Rescan();
+
+            Assert.Equal(NTSTATUS.STATUS_TIMEOUT, Assert.Single(Collected(Parent)).Status);
+        }
+
+        [Fact]
+        public void TheRescanAppliesTheDeadlineBeforeAnEnd()
+        {
+            var E = NewEvent(ManualReset: true);
+            Assert.Equal(NTSTATUS.STATUS_PENDING, WaitAny(1, _now + 5, E, ChildProcess));
+
+            _ended.Add(ChildProcess);
+            _now += 5;
+            _table.Rescan();
+
+            Assert.Equal(NTSTATUS.STATUS_TIMEOUT, Assert.Single(Collected(Parent)).Status);
+        }
+
+        [Fact]
+        public void ARescanWithoutAProcessReadsNothing()
+        {
+            var E = NewEvent(ManualReset: true);
+            _table.Wait(ParentMain, SequenceOf(ParentMain), 1, new[] { E }, false, long.MaxValue);
+
+            _table.Rescan();
+
+            Assert.False(_table.HoldsProcess);
+            Assert.Equal(0, _endReads);
+        }
+
+        [Fact]
+        public void AWaitThatCameWithTheHandoverIsFlaggedUntilItsFirstRescan()
+        {
+            var E = NewEvent(ManualReset: true);
+            Assert.Equal(NTSTATUS.STATUS_PENDING, WaitAny(1, long.MaxValue, E, ChildProcess));
+            _ended.Add(ChildProcess);
+
+            SharedObjectTable Loaded = Reload();
+            Assert.True(Loaded.HoldsProcess);
+            Assert.Equal(1, Loaded.UnreadEnds);
+
+            Loaded.Rescan();
+
+            Assert.Equal(0, Loaded.UnreadEnds);
+            List<SharedResult> Results = new();
+            Loaded.Collect(Parent, 0, 16, Results);
+            Assert.Equal(AtIndex(1), Assert.Single(Results).Status);
+        }
+
+        [Fact]
+        public void AMembersRescanReadsOnlyItsOwnWaits()
+        {
+            var E = NewEvent(ManualReset: true);
+            _table.CreateEvent(Child, true, false, out int Id, out uint Generation);
+            var Other = SharedElement.Process(Parent, 5);
+            Assert.Equal(NTSTATUS.STATUS_PENDING, WaitAny(1, long.MaxValue, E, ChildProcess));
+            Assert.Equal(NTSTATUS.STATUS_PENDING,
+                _table.Wait(ChildMain, ChildMainSequence, 1, new[] { new SharedElement(SharedObjectKind.Event, Id, Generation), Other }, false, long.MaxValue));
+            _ended.Add(ChildProcess);
+            _ended.Add(Other);
+            int Reads = _endReads;
+
+            _table.Rescan(Child);
+
+            Assert.Equal(Reads + 1, _endReads);
+            Assert.Empty(Collected(Parent));
+            Assert.Equal(AtIndex(1), Assert.Single(Collected(Child)).Status);
+
+            _table.Rescan(Child);
+            Assert.Equal(Reads + 1, _endReads);
+
+            _table.Rescan(Parent);
+            Assert.Equal(AtIndex(1), Assert.Single(Collected(Parent)).Status);
+        }
+
+        private byte[] CollectedBytes(ulong Applied)
+        {
+            List<SharedResult> Results = new();
+            _table.Collect(Parent, Applied, 16, Results);
+            byte[] Answer = new byte[Results.Count * SharedObjectHome.ResultSize];
+            for (int Index = 0; Index < Results.Count; Index++)
+                SharedObjectHome.EncodeResult(Answer.AsSpan(Index * SharedObjectHome.ResultSize), Results[Index]);
+            return Answer;
+        }
+
+        [Fact]
+        public void ADecisionThatNamesAProcessIsKeptUntilTheLatch()
+        {
+            var E = NewEvent(ManualReset: true);
+            Assert.Equal(NTSTATUS.STATUS_PENDING, WaitAny(1, long.MaxValue, ChildProcess, E));
+            Assert.Equal(NTSTATUS.STATUS_PENDING, WaitAny(2, long.MaxValue, E, ChildProcess));
+            _ended.Add(ChildProcess);
+            _table.Rescan();
+            Set(E);
+
+            bool Latched = false;
+            List<SharedResult> Completed = new();
+            bool Apply(BinaryEmulator _, SharedResult Result)
+            {
+                if (!Latched && Result.Status == AtIndex(0))
+                    return false;
+
+                Completed.Add(Result);
+                return true;
+            }
+
+            ulong Applied = SharedObjectClient.ApplyCollected(null, CollectedBytes(0), 0, Apply);
+            Assert.Equal(0ul, Applied);
+            Assert.Empty(Completed);
+
+            // The home sends a kept result again, and the results behind it wait.
+            Applied = SharedObjectClient.ApplyCollected(null, CollectedBytes(Applied), Applied, Apply);
+            Assert.Equal(0ul, Applied);
+            Assert.Empty(Completed);
+
+            Latched = true;
+            Applied = SharedObjectClient.ApplyCollected(null, CollectedBytes(Applied), Applied, Apply);
+
+            Assert.Equal(new ulong[] { 1, 2 }, Completed.Select(Result => Result.WaitSequence));
+            Assert.Equal(new[] { AtIndex(0), AtIndex(1) }, Completed.Select(Result => Result.Status));
+            Assert.Empty(CollectedBytes(Applied));
+        }
+
+        [Fact]
+        public void AMemberThatEndedTakesItsWaitsOnAProcessWithIt()
+        {
+            var E = NewEvent(ManualReset: true);
+            Assert.Equal(NTSTATUS.STATUS_PENDING, WaitAny(1, long.MaxValue, ChildProcess, E));
+            _table.CreateEvent(Child, true, false, out int Kept, out uint KeptGeneration);
+
+            _table.Sweep(Parent);
+            int Reads = _endReads;
+            Assert.Equal(NTSTATUS.STATUS_SUCCESS, _table.SetEvent(Child, Kept, KeptGeneration, true, out _));
+
+            Assert.Empty(Collected(Parent));
+            Assert.Equal(Reads, _endReads);
         }
 
         [Fact]
@@ -958,7 +1668,7 @@ namespace Brovan.Tests
             Assert.Equal(2, BitConverter.ToInt32(Image, 0));
             Image[0] = 1;
             using BinaryReader Reader = new BinaryReader(new MemoryStream(Image));
-            Assert.Null(SharedObjectTable.Load(Reader, () => _now, 8));
+            Assert.Null(SharedObjectTable.Load(Reader, () => _now, ReadEnds, 8));
         }
 
         [Fact]
@@ -971,14 +1681,14 @@ namespace Brovan.Tests
 
             byte[] Cut = Stream.ToArray()[..^6];
             using BinaryReader Reader = new BinaryReader(new MemoryStream(Cut));
-            Assert.Null(SharedObjectTable.Load(Reader, () => _now, 8));
+            Assert.Null(SharedObjectTable.Load(Reader, () => _now, ReadEnds, 8));
         }
 
         [Fact]
         public void ATableAfterALostHomeNeverMatchesOldReferences()
         {
             var Old = Open(ParentMain, Own: true);
-            SharedObjectTable Next = new SharedObjectTable(() => _now, 8, 2);
+            SharedObjectTable Next = new SharedObjectTable(() => _now, ReadEnds, 8, 2);
             Next.CreateOrOpen(ParentMain, SequenceOf(ParentMain), SharedObjectKind.Mutex, Name, true, SharedDisposition.Create, false, out int Id, out uint Generation, out _);
             Assert.Equal(Old.Id, Id);
             Assert.NotEqual(Old.Generation, Generation);

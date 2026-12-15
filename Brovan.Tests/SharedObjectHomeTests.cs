@@ -13,7 +13,7 @@ namespace Brovan.Tests
         private static readonly MemberIncarnation Launched = new MemberIncarnation(1, 0x20, 2);
         private static readonly SharedOwner CreatorMain = new SharedOwner(Creator, 100, 1000);
 
-        private readonly SharedObjectTable _table = new SharedObjectTable(() => 0, 8);
+        private readonly SharedObjectTable _table = new SharedObjectTable(() => 0, static _ => false, 8);
 
         private static bool IsManualReset(int Index) => Index % 3 != 0;
 
@@ -42,6 +42,40 @@ namespace Brovan.Tests
             }
 
             return Records;
+        }
+
+        [Fact]
+        public void ARescanRequestReadsTheEndsOfTheSendersWaits()
+        {
+            bool Ended = false;
+            int Reads = 0;
+            SharedObjectTable Table = new SharedObjectTable(() => 0, Waits =>
+            {
+                Reads++;
+                foreach (SharedObjectTable.QueuedWait Wait in Waits)
+                    Wait.FirstEnded = Ended ? 0 : -1;
+                return true;
+            }, 8);
+            Table.CreateEvent(Creator, true, false, out int Id, out uint Generation);
+            SharedElement[] Objects = { new SharedElement(SharedObjectKind.Event, Id, Generation), SharedElement.Process(Launched, 2) };
+            Assert.Equal(NTSTATUS.STATUS_PENDING, Table.Wait(CreatorMain, 1000, 1, Objects, false, long.MaxValue));
+            Assert.Equal(1, Reads);
+
+            byte[] Request = new byte[CallerBytes];
+            BinaryPrimitives.WriteUInt32LittleEndian(Request, CreatorMain.ProcessId);
+            Ended = true;
+
+            Assert.True(SharedObjectHome.Serves(SessionOperation.ObjectRescan));
+            Assert.Equal(NTSTATUS.STATUS_SUCCESS, SharedObjectHome.Serve(Table, Launched, SessionOperation.ObjectRescan, 0, 0, Request, Span<byte>.Empty, out _, out _));
+            Assert.Equal(1, Reads);
+
+            Assert.Equal(NTSTATUS.STATUS_SUCCESS, SharedObjectHome.Serve(Table, Creator, SessionOperation.ObjectRescan, 0, 0, Request, Span<byte>.Empty, out _, out int Length));
+            Assert.Equal(0, Length);
+            Assert.Equal(2, Reads);
+
+            List<SharedResult> Results = new List<SharedResult>();
+            Table.Collect(Creator, 0, 16, Results);
+            Assert.Equal((NTSTATUS)1, Assert.Single(Results).Status);
         }
 
         [Fact]

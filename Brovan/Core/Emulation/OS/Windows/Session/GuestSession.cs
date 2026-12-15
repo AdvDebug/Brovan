@@ -20,7 +20,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         private const string TableFileName = "processes.bin";
 
         // Builds that disagree on the session files never share a session.
-        private const string ProtocolSuffix = "-m6";
+        private const string ProtocolSuffix = "-m7";
 
         private const int SlotSize = 256;
         private const int TableSize = SlotCount * SlotSize;
@@ -99,6 +99,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         private const int DueCrashCheck = 1;
         private const int DueMembers = 2;
+        private const int DuePoll = 4;
 
         private static readonly object Sync = new();
 
@@ -723,39 +724,52 @@ namespace Brovan.Core.Emulation.OS.Windows
                 if (!Lock.Held)
                     return MemberEnd.Busy;
 
-                if (Cell != NoCell)
-                {
-                    ulong Word = Volatile.Read(ref CellWord(CellIndex(Cell)));
-                    if (TagOf(Word) == CellTag(Cell))
-                    {
-                        if (StateOf(Word) == CellExited)
-                        {
-                            ExitCode = (uint)(Word >> 32);
-                            return MemberEnd.Exited;
-                        }
-
-                        if (StateOf(Word) == CellEnded)
-                            return MemberEnd.Ended;
-                    }
-                }
-
-                if (!HasIncarnationLocked(Member, false))
-                    return MemberEnd.Ended;
-
-                int Offset = SlotOffset(Member.Slot);
-                if (_table.ReadUInt32(Offset + StateOffset) == SlotExited)
-                {
-                    ExitCode = _table.ReadUInt32(Offset + ExitCodeOffset);
-                    return MemberEnd.Exited;
-                }
-
-                if (IsSlotHolderAlive(Offset))
-                    return MemberEnd.Running;
+                int Index = Cell != NoCell && TagOf(Volatile.Read(ref CellWord(CellIndex(Cell)))) == CellTag(Cell) ? CellIndex(Cell) : -1;
+                MemberEnd End = ReadEndLocked(Member, Index, out ExitCode);
+                if (End != MemberEnd.Running || IsSlotHolderAlive(SlotOffset(Member.Slot)))
+                    return End;
 
                 // Only the watcher frees the slot. The wait scan just requests a check.
                 RequestWatcher(DueCrashCheck);
                 return MemberEnd.Ended;
             }
+        }
+
+        // The caller holds the session lock. Do not probe the host under KernelLock.
+        internal static MemberEnd ReadEndLocked(in MemberIncarnation Member, int Cell, out uint ExitCode)
+        {
+            ExitCode = 0;
+            SessionMapping Table = Volatile.Read(ref _table);
+            if (Table == null)
+                return MemberEnd.Busy;
+
+            // A released cell can now belong to another process.
+            if ((uint)Cell < CellCount)
+            {
+                int CellOffset = CellsOffset + Cell * CellSize;
+                if (Table.ReadUInt64(CellOffset + CellMemberOffset) == PackMember(Member) && Table.ReadUInt64(CellOffset + CellHolderOffset) == Member.Holder)
+                {
+                    ulong Word = Volatile.Read(ref Table.UInt64At(CellOffset + CellWordOffset));
+                    if (StateOf(Word) == CellExited)
+                    {
+                        ExitCode = (uint)(Word >> 32);
+                        return MemberEnd.Exited;
+                    }
+
+                    if (StateOf(Word) == CellEnded)
+                        return MemberEnd.Ended;
+                }
+            }
+
+            if (!HasIncarnationLocked(Member, false))
+                return MemberEnd.Ended;
+
+            int Offset = SlotOffset(Member.Slot);
+            if (Table.ReadUInt32(Offset + StateOffset) != SlotExited)
+                return MemberEnd.Running;
+
+            ExitCode = Table.ReadUInt32(Offset + ExitCodeOffset);
+            return MemberEnd.Exited;
         }
 
         // The caller holds the session lock, and _table changes only under it.
@@ -988,6 +1002,8 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         internal static void WatchMembersAgain() => RequestWatcher(DueMembers);
 
+        internal static void PollMembersNow() => RequestWatcher(DuePoll);
+
         internal static void WatchHostExit(System.Diagnostics.Process Host)
         {
             if (Host == null)
@@ -1064,7 +1080,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         private static ref ulong CellWord(int Index) => ref _table.UInt64At(CellsOffset + Index * CellSize + CellWordOffset);
 
-        private static int CellIndex(long Cell) => (int)(Cell >> 32);
+        internal static int CellIndex(long Cell) => (int)(Cell >> 32);
 
         private static uint CellTag(long Cell) => (uint)Cell;
 
@@ -1444,11 +1460,12 @@ namespace Brovan.Core.Emulation.OS.Windows
                     }
                 }
 
-                if (Everything || HostExit || View.Epoch != SeenEpoch || (Due & DueMembers) != 0)
+                bool Poll = (Due & DuePoll) != 0;
+                if (Everything || HostExit || Poll || View.Epoch != SeenEpoch || (Due & DueMembers) != 0)
                 {
                     SeenEpoch = View.Epoch;
                     SeenGeneration = Generation;
-                    RemoteGuestProcess.PollLive(Everything || HostExit);
+                    RemoteGuestProcess.PollLive(Everything || HostExit || Poll);
                     Retry |= AlpcMessaging.PollRemotePeers();
                     if (_watchOrdinaryMembers && !_ordinaryMembersGone)
                         Retry |= !TryCheckOrdinaryMembers();

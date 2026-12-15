@@ -47,7 +47,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         internal static bool IsHome => Volatile.Read(ref _table) != null;
 
-        internal static bool Serves(SessionOperation Operation) => Operation >= SessionOperation.ObjectCreateOrOpen && Operation <= SessionOperation.ObjectEndLaunch;
+        internal static bool Serves(SessionOperation Operation) => Operation >= SessionOperation.ObjectCreateOrOpen && Operation <= SessionOperation.ObjectRescan;
 
         // Without the session lock. The generation read twice rejects a word that changed under the read.
         internal static bool TryReadHome(out MemberIncarnation Home, out uint ProcessId, out uint State, out ulong Generation)
@@ -105,9 +105,10 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (Table == null && State != StateNone)
                 Utils.LogError("[SharedObjectHome] The previous home was lost. Its shared objects fail with STATUS_INVALID_HANDLE.");
 
-            Table ??= new SharedObjectTable(Clock, MemoryBudget.SharedObjectWaitsPerSlot, Generation);
+            Table ??= new SharedObjectTable(Clock, EndReader, MemoryBudget.SharedObjectWaitsPerSlot, Generation);
             SharedObjectTable Served = Table;
             Table.ResultAdded = Member => PublishResult(Served, Member);
+            Table.WaitFlagged = LookSoon;
 
             Mapping.WriteUInt64(GenerationOffset, Generation | WritingBit);
             Mapping.WriteUInt32(SlotOffset, (uint)Own.Slot);
@@ -118,6 +119,8 @@ namespace Brovan.Core.Emulation.OS.Windows
             Mapping.WriteUInt32(StateOffset, StateServing);
             Mapping.WriteUInt64(GenerationOffset, Generation);
             Volatile.Write(ref _nextExpiry, long.MinValue);
+
+            Volatile.Write(ref _nextSweep, 0);
             Volatile.Write(ref _table, Table);
 
             // A ring the previous home sent may have gone before this member took the role.
@@ -135,6 +138,100 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         private static readonly Func<long> Clock = static () => Environment.TickCount64;
 
+        private static readonly SharedEndReader EndReader = ReadEnds;
+
+        private const int EndReadAttempts = 4;
+
+        private const int PassNone = 0;
+        private const int PassHeld = 1;
+        private const int PassMissed = 2;
+
+        // Reuse the pass's one lock attempt, including a miss.
+        private static int _passLock;
+
+        private static bool ReadEnds(ReadOnlySpan<SharedObjectTable.QueuedWait> Waits)
+        {
+            bool Held = _passLock == PassHeld;
+            using SessionLock Lock = _passLock == PassNone ? TryAcquireInTurn() : default;
+            if (!Held && !Lock.Held)
+            {
+                EndReadStats.Count(EndReadStats.Failed);
+                return false;
+            }
+
+            foreach (SharedObjectTable.QueuedWait Wait in Waits)
+            {
+                Wait.FirstEnded = -1;
+                for (int Index = 0; Index < Wait.Processes.Length; Index++)
+                {
+                    ref readonly SharedElement Process = ref Wait.Processes[Index];
+                    MemberEnd End = GuestSession.ReadEndLocked(Process.Member, Process.Cell, out _);
+                    if (End == MemberEnd.Exited || End == MemberEnd.Ended)
+                    {
+                        Wait.FirstEnded = Index;
+                        break;
+                    }
+                }
+            }
+
+            EndReadStats.Count(EndReadStats.Reads);
+            return true;
+        }
+
+        // A missed sweep must not schedule itself again under contention.
+        private static void LookSoon()
+        {
+            if (_passLock == PassNone)
+                Volatile.Write(ref _nextSweep, 0);
+        }
+
+        private static SessionLock TryAcquireInTurn()
+        {
+            for (int Attempt = 1; ; Attempt++)
+            {
+                SessionLock Lock = GuestSession.TryAcquire();
+                if (Lock.Held || Attempt == EndReadAttempts)
+                    return Lock;
+            }
+        }
+
+        private static class EndReadStats
+        {
+            internal const int Reads = 0;
+            internal const int Failed = 1;
+
+            private static readonly string[] Names = { "reads", "failed" };
+            private static readonly PeriodicStats Log = new PeriodicStats("BROVAN_SHARED_WAIT_STATS", "Shared wait ends:", Describe);
+            private static readonly long[] Counts = new long[Names.Length];
+
+            internal static void Flush()
+            {
+                if (!Log.Enabled)
+                    return;
+
+                lock (Counts)
+                    Log.Report();
+            }
+
+            internal static void Count(int Index)
+            {
+                if (!Log.Enabled)
+                    return;
+
+                lock (Counts)
+                {
+                    Counts[Index]++;
+                    Log.Tick();
+                }
+            }
+
+            private static void Describe(StringBuilder Builder)
+            {
+                for (int Index = 0; Index < Counts.Length; Index++)
+                    Builder.Append(' ').Append(Names[Index]).Append('=').Append(Counts[Index]);
+            }
+        }
+
         private static string HandoverPath => Path.Combine(GuestSession.Directory, HandoverFileName);
 
         private static SharedObjectTable? LoadHandover()
@@ -143,7 +240,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             {
                 using FileStream Stream = new FileStream(HandoverPath, FileMode.Open, FileAccess.Read, FileShare.Read);
                 using BinaryReader Reader = new BinaryReader(Stream, Encoding.UTF8);
-                return SharedObjectTable.Load(Reader, Clock, MemoryBudget.SharedObjectWaitsPerSlot);
+                return SharedObjectTable.Load(Reader, Clock, EndReader, MemoryBudget.SharedObjectWaitsPerSlot);
             }
             catch (Exception Error) when (Error is IOException || Error is UnauthorizedAccessException)
             {
@@ -166,6 +263,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (Table == null || Mapping == null)
                 return;
 
+            EndReadStats.Flush();
             Table.Sweep(GuestSession.OwnIncarnation);
             using SessionLock Lock = GuestSession.Acquire();
             if (!Lock.Held)
@@ -201,7 +299,6 @@ namespace Brovan.Core.Emulation.OS.Windows
             SessionPump.RingAll();
         }
 
-        // The members whose mailbox ended lose their holds and waits, and what they own is abandoned.
         internal static void SweepEnded()
         {
             Volatile.Write(ref _nextSweep, Environment.TickCount64 + SweepMilliseconds);
@@ -212,13 +309,28 @@ namespace Brovan.Core.Emulation.OS.Windows
             _members.Clear();
             Table.ListMembers(_members);
             _members.Remove(GuestSession.OwnIncarnation);
-            if (_members.Count == 0)
+            bool Rescan = Table.HoldsProcess;
+            if (!Rescan && _members.Count == 0)
                 return;
 
-            using SessionLock Lock = GuestSession.TryAcquire();
-            if (!Lock.Held)
-                return;
+            using SessionLock Lock = Rescan ? TryAcquireInTurn() : GuestSession.TryAcquire();
+            _passLock = Lock.Held ? PassHeld : PassMissed;
+            try
+            {
+                if (Rescan)
+                    Table.Rescan();
 
+                if (Lock.Held)
+                    SweepMembers(Table);
+            }
+            finally
+            {
+                _passLock = PassNone;
+            }
+        }
+
+        private static void SweepMembers(SharedObjectTable Table)
+        {
             foreach (MemberIncarnation Member in _members)
             {
                 if (!GuestSession.HasMailboxLocked(Member))
@@ -498,6 +610,10 @@ namespace Brovan.Core.Emulation.OS.Windows
                 case SessionOperation.ObjectEndLaunch:
                     Table.EndLaunch(Sender, (uint)Address);
                     return NTSTATUS.STATUS_SUCCESS;
+
+                case SessionOperation.ObjectRescan:
+                    Table.Rescan(Sender);
+                    return NTSTATUS.STATUS_SUCCESS;
             }
 
             return NTSTATUS.STATUS_NOT_SUPPORTED;
@@ -657,7 +773,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return false;
 
             int Count = BinaryPrimitives.ReadInt32LittleEndian(Body.Slice(4));
-            if (Count <= 0 || Count > MaxWaitObjects || Count > (Body.Length - ObjectsHeaderBytes) / ElementBytes)
+            if (Count <= 0 || Count > MaxWaitObjects || Body.Length != ObjectsSize(Count))
                 return false;
 
             SharedElement[] Read = new SharedElement[Count];
@@ -675,6 +791,9 @@ namespace Brovan.Core.Emulation.OS.Windows
                         break;
 
                     case SharedObjectKind.Process:
+                        if (Second >= GuestSession.SlotCount)
+                            return false;
+
                         Read[Index] = SharedElement.Process(new MemberIncarnation((int)Second, BinaryPrimitives.ReadUInt64LittleEndian(Element.Slice(16)),
                             BinaryPrimitives.ReadUInt64LittleEndian(Element.Slice(24))), First);
                         break;

@@ -343,9 +343,9 @@ namespace Brovan.Core.Emulation
 
         internal NTSTATUS WaitForObjects(EmulatedThread Thread, WindowsThreadState State, bool WaitAll, bool Alertable, long? Timeout)
         {
-            // A wait on shared objects checks for a queued user APC in the step that parks it.
+            // A wait that the home decides checks for a queued user APC in the step that parks it.
             int Shared = SharedObjectClient.CountShared(State);
-            if (Shared == State.WaitObjectCount && Shared != 0)
+            if (SharedObjectClient.GoesToHome(State, WaitAll, Shared))
                 return KernelLockCovered ? SharedObjectClient.Wait(this, Thread, State, WaitAll, Alertable, Timeout) : RunWaitAgain(State);
 
             if (WinHelper.TryEndWaitWithUserApc(Thread, Alertable))
@@ -383,12 +383,12 @@ namespace Brovan.Core.Emulation
             return WinHelper.TryRetrySyscallAfterSlice(0) ? NTSTATUS.STATUS_PENDING : NTSTATUS.STATUS_UNSUCCESSFUL;
         }
 
-        // A shared object waits at its home, so one wait cannot also take local objects.
+        // A shared object waits at its home, which decides only its own records and the ends of remote processes.
         private NTSTATUS RefuseMixedSharedWait(WindowsThreadState State)
         {
             State.ClearWaitObjects();
             if ((Settings.Flags & LogFlags.Issues) != 0)
-                TriggerEventMessage("[-] A wait mixes shared objects with other objects, which is not supported.", LogFlags.Issues);
+                TriggerEventMessage("[-] A wait mixes shared objects with objects that their home cannot decide, which is not supported.", LogFlags.Issues);
             return NTSTATUS.STATUS_NOT_SUPPORTED;
         }
 

@@ -1,3 +1,5 @@
+using System.Buffers;
+
 namespace Brovan.Core.Emulation.OS.Windows
 {
     internal enum SharedObjectKind : byte
@@ -35,6 +37,8 @@ namespace Brovan.Core.Emulation.OS.Windows
 
     internal readonly record struct SharedResult(ulong ResultSequence, ulong WaitSequence, NTSTATUS Status);
 
+    internal delegate bool SharedEndReader(ReadOnlySpan<SharedObjectTable.QueuedWait> Waits);
+
     internal readonly record struct SharedMutexState(int CurrentCount, bool OwnedByCaller, bool Abandoned, uint OwnerProcessId, uint OwnerThreadId);
 
     /// <summary>
@@ -42,7 +46,7 @@ namespace Brovan.Core.Emulation.OS.Windows
     /// </summary>
     internal sealed class SharedObjectTable
     {
-        private sealed class Record
+        internal sealed class Record
         {
             internal int Id;
             internal uint Generation;
@@ -62,7 +66,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             internal readonly List<QueuedWait> Waits = new();
         }
 
-        private sealed class QueuedWait
+        internal sealed class QueuedWait
         {
             internal SharedOwner Owner;
 
@@ -72,6 +76,18 @@ namespace Brovan.Core.Emulation.OS.Windows
             internal Record[] Records;
             internal bool All;
             internal long Deadline;
+
+            internal SharedElement[] Processes = Array.Empty<SharedElement>();
+            internal int FirstProcess;
+            internal int FirstEnded;
+
+            // A failed read defers the deadline and any event above an unread process.
+            internal bool EndUnread;
+
+            // NT satisfies the wait at the set. A later reset cannot take it back.
+            internal int KeptEvent = -1;
+
+            internal bool LookAsked;
         }
 
         // Keeps its record until the member that the launch starts takes the hold, the writer drops it or the deadline passes.
@@ -96,7 +112,10 @@ namespace Brovan.Core.Emulation.OS.Windows
         private readonly Dictionary<ulong, (MemberIncarnation Member, Record Record)> Reserved = new();
         private readonly Dictionary<ulong, Ticket> Tickets = new();
         private readonly Dictionary<MemberIncarnation, MemberState> Members = new();
+
+        private readonly List<QueuedWait> ProcessWaits = new();
         private readonly Func<long> Clock;
+        private readonly SharedEndReader EndReader;
         private readonly int WaitBound;
         internal readonly ulong Epoch;
         private readonly uint GenerationBase;
@@ -106,10 +125,13 @@ namespace Brovan.Core.Emulation.OS.Windows
         // Called for every member that gets a new result.
         internal Action<MemberIncarnation>? ResultAdded;
 
+        internal Action? WaitFlagged;
+
         // A table started after its home was lost numbers records and results past those of earlier homes.
-        internal SharedObjectTable(Func<long> Clock, int WaitBound, ulong Epoch = 0)
+        internal SharedObjectTable(Func<long> Clock, SharedEndReader EndReader, int WaitBound, ulong Epoch = 0)
         {
             this.Clock = Clock;
+            this.EndReader = EndReader;
             this.WaitBound = WaitBound;
             this.Epoch = Epoch;
             GenerationBase = (uint)(Epoch << 20);
@@ -214,12 +236,25 @@ namespace Brovan.Core.Emulation.OS.Windows
                     Writer.Write(Queued.All);
                     Writer.Write(Queued.Deadline);
                     Writer.Write(Queued.Records.Length);
-
-                    foreach (Record Each in Queued.Records)
+                    int Process = 0;
+                    foreach (Record? Each in Queued.Records)
                     {
-                        Writer.Write((byte)Each.Kind);
-                        Writer.Write(Each.Id);
+                        if (Each == null)
+                        {
+                            SharedElement Element = Queued.Processes[Process++];
+                            Writer.Write((byte)SharedObjectKind.Process);
+                            Writer.Write(Element.Cell);
+                            WriteMember(Writer, Element.Member);
+                        }
+                        else
+                        {
+                            Writer.Write((byte)Each.Kind);
+                            Writer.Write(Each.Id);
+                        }
                     }
+
+                    if (Process != 0)
+                        Writer.Write(Queued.KeptEvent);
                 }
             }
 
@@ -241,11 +276,11 @@ namespace Brovan.Core.Emulation.OS.Windows
         /// <summary>
         /// Reads a table that <see cref="Save"/> wrote. Null when the data is damaged, which the caller treats as a lost home.
         /// </summary>
-        internal static SharedObjectTable? Load(BinaryReader Reader, Func<long> Clock, int WaitBound)
+        internal static SharedObjectTable? Load(BinaryReader Reader, Func<long> Clock, SharedEndReader EndReader, int WaitBound)
         {
             try
             {
-                return TryLoad(Reader, Clock, WaitBound);
+                return TryLoad(Reader, Clock, EndReader, WaitBound);
             }
             catch (Exception Error) when (Error is EndOfStreamException || Error is IOException || Error is FormatException || Error is ArgumentException)
             {
@@ -253,12 +288,12 @@ namespace Brovan.Core.Emulation.OS.Windows
             }
         }
 
-        private static SharedObjectTable? TryLoad(BinaryReader Reader, Func<long> Clock, int WaitBound)
+        private static SharedObjectTable? TryLoad(BinaryReader Reader, Func<long> Clock, SharedEndReader EndReader, int WaitBound)
         {
             if (Reader.ReadInt32() != SaveVersion)
                 return null;
 
-            SharedObjectTable Table = new SharedObjectTable(Clock, WaitBound, Reader.ReadUInt64());
+            SharedObjectTable Table = new SharedObjectTable(Clock, EndReader, WaitBound, Reader.ReadUInt64());
 
             Table.NextReservation = Reader.ReadUInt64();
             long Remaining = Reader.BaseStream.Length - Reader.BaseStream.Position;
@@ -399,13 +434,23 @@ namespace Brovan.Core.Emulation.OS.Windows
                         Deadline = Reader.ReadInt64(),
                     };
                     int Objects = Reader.ReadInt32();
-                    if (Objects <= 0 || Objects > 64 || Wait.Owner.Member != Member)
+                    if (Objects <= 0 || Objects > SharedObjectHome.MaxWaitObjects || Wait.Owner.Member != Member)
                         return null;
 
                     Wait.Records = new Record[Objects];
+                    SharedElement[]? Elements = null;
+                    int Processes = 0;
                     for (int Object = 0; Object < Objects; Object++)
                     {
                         SharedObjectKind Kind = (SharedObjectKind)Reader.ReadByte();
+                        if (Kind == SharedObjectKind.Process)
+                        {
+                            int Cell = Reader.ReadInt32();
+                            Elements ??= new SharedElement[Objects];
+                            Elements[Processes++] = SharedElement.Process(ReadMember(Reader), Cell);
+                            continue;
+                        }
+
                         if (Kind != SharedObjectKind.Mutex && Kind != SharedObjectKind.Event)
                             return null;
 
@@ -413,6 +458,24 @@ namespace Brovan.Core.Emulation.OS.Windows
                         if (Found == null || Found.Kind != Kind)
                             return null;
                         Wait.Records[Object] = Found;
+                    }
+
+                    if (State.Pending.ContainsKey(Wait.Sequence))
+                        return null;
+
+                    if (Processes != 0)
+                    {
+                        if (!MayHoldProcess(Wait.Records, Processes, Wait.All))
+                            return null;
+
+                        Wait.Processes = Elements.AsSpan(0, Processes).ToArray();
+                        Wait.FirstProcess = Array.IndexOf(Wait.Records, null);
+                        Wait.EndUnread = true;
+                        Wait.KeptEvent = Reader.ReadInt32();
+                        if (Wait.KeptEvent < -1 || Wait.KeptEvent >= Objects || (Wait.KeptEvent >= 0 && Wait.Records[Wait.KeptEvent] == null))
+                            return null;
+
+                        Table.ProcessWaits.Add(Wait);
                     }
 
                     State.Pending[Wait.Sequence] = Wait;
@@ -445,7 +508,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             {
                 foreach (Record Each in Wait.Records)
                 {
-                    if (!Each.Waits.Contains(Wait))
+                    if (Each != null && !Each.Waits.Contains(Wait))
                         return null;
                 }
             }
@@ -707,9 +770,13 @@ namespace Brovan.Core.Emulation.OS.Windows
         // A zero-timeout wait. STATUS_TIMEOUT when nothing can be taken now.
         internal NTSTATUS TryWait(in SharedOwner Caller, ulong ThreadSequence, ReadOnlySpan<SharedElement> Objects, bool All)
         {
-            NTSTATUS Resolved = TryResolve(Caller.Member, Objects, out Record[] Found);
+            NTSTATUS Resolved = TryResolve(Caller.Member, Objects, out Record[] Found, out int Processes);
             if (Resolved != NTSTATUS.STATUS_SUCCESS)
                 return Resolved;
+
+            // A process result must reach the member through collect, even for a poll.
+            if (Processes != 0)
+                return NTSTATUS.STATUS_NOT_SUPPORTED;
 
             return TryTake(Caller, ThreadSequence, Found, All, out NTSTATUS Status) ? Status : NTSTATUS.STATUS_TIMEOUT;
         }
@@ -720,33 +787,183 @@ namespace Brovan.Core.Emulation.OS.Windows
         /// <returns>STATUS_PENDING when queued. Otherwise the wait's own result.</returns>
         internal NTSTATUS Wait(in SharedOwner Caller, ulong ThreadSequence, ulong Sequence, ReadOnlySpan<SharedElement> Objects, bool All, long Deadline)
         {
-            NTSTATUS Resolved = TryResolve(Caller.Member, Objects, out Record[] Found);
+            NTSTATUS Resolved = TryResolve(Caller.Member, Objects, out Record[] Found, out int Processes);
             if (Resolved != NTSTATUS.STATUS_SUCCESS)
                 return Resolved;
 
-            // The first look stands for the entry check, so a request that arrives late can take a mutex freed after its deadline.
-            if (TryTake(Caller, ThreadSequence, Found, All, out NTSTATUS Status))
-                return Status;
+            if (Processes == 0)
+            {
+                // The first check may take an object even when the request arrived late.
+                if (TryTake(Caller, ThreadSequence, Found, All, out NTSTATUS Status))
+                    return Status;
 
-            if (Clock() >= Deadline)
-                return NTSTATUS.STATUS_TIMEOUT;
-
-            MemberState Member = StateOf(Caller.Member);
-            if (Member.Pending.Count + Member.Results.Count >= WaitBound)
-                return NTSTATUS.STATUS_INSUFFICIENT_RESOURCES;
+                if (Clock() >= Deadline)
+                    return NTSTATUS.STATUS_TIMEOUT;
+            }
+            else if (!MayHoldProcess(Found, Processes, All))
+            {
+                return NTSTATUS.STATUS_NOT_SUPPORTED;
+            }
 
             QueuedWait Queued = new QueuedWait
             {
                 Owner = Caller, ThreadSequence = ThreadSequence, Sequence = Sequence, Records = Found, All = All, Deadline = Deadline,
             };
-            Member.Pending[Sequence] = Queued;
-            foreach (Record Each in Found)
+            NTSTATUS Decision = NTSTATUS.STATUS_PENDING;
+            if (Processes != 0)
             {
-                if (!Each.Waits.Contains(Queued))
+                Queued.Processes = new SharedElement[Processes];
+                Queued.FirstProcess = Array.IndexOf(Found, null);
+                Queued.EndUnread = true;
+                int Process = 0;
+                foreach (SharedElement Element in Objects)
+                {
+                    if (Element.Kind == SharedObjectKind.Process)
+                        Queued.Processes[Process++] = Element;
+                }
+
+                // Process results go through collect so the caller can latch the exit code first.
+                if (TryDecide(Queued, EndReader([Queued]), Clock(), out Decision)
+                    && (Decision == NTSTATUS.STATUS_TIMEOUT || Found[(int)(uint)Decision] != null))
+                    return Decision;
+            }
+
+            MemberState Member = StateOf(Caller.Member);
+            if (Member.Pending.Count + Member.Results.Count >= WaitBound)
+                return NTSTATUS.STATUS_INSUFFICIENT_RESOURCES;
+            if (!Member.Pending.TryAdd(Sequence, Queued))
+                return NTSTATUS.STATUS_INVALID_PARAMETER;
+
+            if (Processes != 0)
+                ProcessWaits.Add(Queued);
+            foreach (Record? Each in Found)
+            {
+                if (Each != null && !Each.Waits.Contains(Queued))
                     Each.Waits.Add(Queued);
             }
 
+            if (Decision != NTSTATUS.STATUS_PENDING)
+                Finish(Queued, Decision);
             return NTSTATUS.STATUS_PENDING;
+        }
+
+        private static bool MayHoldProcess(Record?[] Found, int Processes, bool All)
+        {
+            if (All || Processes == Found.Length)
+                return false;
+
+            foreach (Record? Each in Found)
+            {
+                if (Each != null && (Each.Kind != SharedObjectKind.Event || !Each.ManualReset))
+                    return false;
+            }
+
+            return true;
+        }
+
+        private bool TryDecide(QueuedWait Queued, bool Read, long Now, out NTSTATUS Decision)
+        {
+            if (!Queued.EndUnread && Queued.Deadline <= Now)
+            {
+                Decision = NTSTATUS.STATUS_TIMEOUT;
+                return true;
+            }
+
+            Queued.EndUnread = !Read;
+
+            int Index = LowestSignalled(Queued);
+            if (!Read && (Index < 0 || Index > Queued.FirstProcess))
+            {
+                Queued.KeptEvent = Index;
+                Decision = NTSTATUS.STATUS_PENDING;
+                if (!Queued.LookAsked)
+                {
+                    Queued.LookAsked = true;
+                    WaitFlagged?.Invoke();
+                }
+
+                return false;
+            }
+
+            Queued.LookAsked = false;
+
+            if (Index < 0 && Queued.Deadline <= Now)
+            {
+                Decision = NTSTATUS.STATUS_TIMEOUT;
+                return true;
+            }
+
+            Decision = Index < 0 ? NTSTATUS.STATUS_PENDING : (NTSTATUS)(uint)Index;
+            return Index >= 0;
+        }
+
+        internal bool HoldsProcess => ProcessWaits.Count != 0;
+
+        internal int UnreadEnds
+        {
+            get
+            {
+                int Count = 0;
+                foreach (QueuedWait Each in ProcessWaits)
+                {
+                    if (Each.EndUnread)
+                        Count++;
+                }
+
+                return Count;
+            }
+        }
+
+        internal void Rescan(MemberIncarnation? Member = null)
+        {
+            if (ProcessWaits.Count == 0)
+                return;
+
+            QueuedWait[] Snapshot = ArrayPool<QueuedWait>.Shared.Rent(ProcessWaits.Count);
+            try
+            {
+                int Count = 0;
+                foreach (QueuedWait Queued in ProcessWaits)
+                {
+                    if (Member == null || Queued.Owner.Member == Member)
+                        Snapshot[Count++] = Queued;
+                }
+
+                ReadOnlySpan<QueuedWait> Waits = Snapshot.AsSpan(0, Count);
+                if (Waits.IsEmpty)
+                    return;
+
+                bool Read = EndReader(Waits);
+                long Now = Clock();
+                foreach (QueuedWait Queued in Waits)
+                {
+                    if (TryDecide(Queued, Read, Now, out NTSTATUS Decision))
+                        Finish(Queued, Decision);
+                }
+            }
+            finally
+            {
+                ArrayPool<QueuedWait>.Shared.Return(Snapshot, clearArray: true);
+            }
+        }
+
+        private static int LowestSignalled(QueuedWait Queued)
+        {
+            int Process = 0;
+            for (int Index = 0; Index < Queued.Records.Length; Index++)
+            {
+                if (Queued.Records[Index] is Record Event)
+                {
+                    if (Event.Signaled || Index == Queued.KeptEvent)
+                        return Index;
+                }
+                else if (!Queued.EndUnread && Process++ == Queued.FirstEnded)
+                {
+                    return Index;
+                }
+            }
+
+            return -1;
         }
 
         /// <returns>
@@ -798,10 +1015,10 @@ namespace Brovan.Core.Emulation.OS.Windows
             {
                 foreach (QueuedWait Queued in Member.Pending.Values.ToArray())
                 {
-                    if (Queued.Deadline <= Now)
+                    if (Queued.Deadline > Now)
+                        Next = Math.Min(Next, Queued.Deadline);
+                    else if (!Queued.EndUnread)
                         Finish(Queued, NTSTATUS.STATUS_TIMEOUT);
-                    else if (Queued.Deadline < Next)
-                        Next = Queued.Deadline;
                 }
             }
 
@@ -900,12 +1117,30 @@ namespace Brovan.Core.Emulation.OS.Windows
         private void Dispatch(Record Found)
         {
             long Now = Clock();
-            foreach (QueuedWait Queued in Found.Waits.ToArray())
+            QueuedWait[] Waits = Found.Waits.ToArray();
+            bool Read = false;
+            bool Looked = false;
+            foreach (QueuedWait Queued in Waits)
             {
-                if (Queued.Deadline <= Now)
+                if (Queued.Processes.Length != 0)
+                {
+                    if (!Looked)
+                    {
+                        Read = EndReader(Waits);
+                        Looked = true;
+                    }
+
+                    if (TryDecide(Queued, Read, Now, out NTSTATUS Decision))
+                        Finish(Queued, Decision);
+                }
+                else if (Queued.Deadline <= Now)
+                {
                     Finish(Queued, NTSTATUS.STATUS_TIMEOUT);
+                }
                 else if (TryTake(Queued.Owner, Queued.ThreadSequence, Queued.Records, Queued.All, out NTSTATUS Status))
+                {
                     Finish(Queued, Status);
+                }
             }
         }
 
@@ -920,8 +1155,14 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         private void Unlink(QueuedWait Queued)
         {
-            foreach (Record Each in Queued.Records)
+            if (Queued.Processes.Length != 0)
+                ProcessWaits.Remove(Queued);
+
+            foreach (Record? Each in Queued.Records)
             {
+                if (Each == null)
+                    continue;
+
                 Each.Waits.Remove(Queued);
                 Settle(Each);
             }
@@ -1004,14 +1245,18 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         private static int SignalState(Record Found) => Found.Recursion == 0 ? 1 : 1 - Found.Recursion;
 
-        // A process element is refused here until the home decides waits that hold a process.
-        private NTSTATUS TryResolve(in MemberIncarnation Caller, ReadOnlySpan<SharedElement> Objects, out Record[] Found)
+        // A process has no record, so its place in Found stays empty.
+        private NTSTATUS TryResolve(in MemberIncarnation Caller, ReadOnlySpan<SharedElement> Objects, out Record[] Found, out int Processes)
         {
             Found = new Record[Objects.Length];
+            Processes = 0;
             for (int Index = 0; Index < Objects.Length; Index++)
             {
                 if (Objects[Index].Kind == SharedObjectKind.Process)
-                    return NTSTATUS.STATUS_NOT_SUPPORTED;
+                {
+                    Processes++;
+                    continue;
+                }
 
                 Record? Each = Get(Objects[Index].Id, Objects[Index].Generation);
                 if (Each == null || Each.Kind != Objects[Index].Kind || (Each.Kind == SharedObjectKind.Event && !Each.Holders.Contains(Caller)))

@@ -15,6 +15,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         private const int ProbeIntervalMilliseconds = 50;
 
         private static readonly List<RemoteGuestProcess> Live = new List<RemoteGuestProcess>();
+        private static long _latches;
 
         private readonly Process Host;
         private readonly DateTime? HostStart;
@@ -62,7 +63,14 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         internal bool HasExited => Exited || Refresh();
 
+        // Reads the latch and nothing else, so a caller under KernelLock can use it. HasExited can read the session.
+        internal bool EndLatched => Exited;
+
+        internal static long LatchCount => Interlocked.Read(ref _latches);
+
         internal readonly RemoteProcessEndObject EndObject;
+
+        internal SharedElement WaitElement => SharedElement.Process(Incarnation, GuestSession.CellIndex(Volatile.Read(ref Cell)));
 
         // The exit code is stored before this flag, so a reader that sees the flag sees the code with it.
         private volatile bool Exited;
@@ -149,6 +157,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             ExitCode = Code;
             Exited = true;
+            Interlocked.Increment(ref _latches);
             EndObject.SignalEnded();
             Owner?.WakeSignal.Bump();
 

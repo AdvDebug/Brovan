@@ -34,6 +34,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         ObjectExport = 25,
         ObjectRedeem = 26,
         ObjectEndLaunch = 27,
+        ObjectRescan = 28,
     }
 
     internal enum MailboxOutcome

@@ -192,5 +192,117 @@ namespace Brovan.Tests
             Assert.False(SharedObjectHome.TryReadObjects(Body.AsSpan(0, Body.Length - 1), out _, out _, out _, out _));
             Assert.Equal(-1, SharedObjectHome.EncodeObjects(Body.AsSpan(0, Body.Length - 1), false, 1, 0, Objects));
         }
+
+        [Fact]
+        public void AWaitRequestLongerThanItsCountIsRefused()
+        {
+            SharedElement[] Objects = { new SharedElement(SharedObjectKind.Event, 3, 1) };
+            byte[] Body = new byte[SharedObjectHome.ObjectsSize(2)];
+            SharedObjectHome.EncodeObjects(Body, false, 1, 0, Objects);
+            Assert.True(SharedObjectHome.TryReadObjects(Body.AsSpan(0, SharedObjectHome.ObjectsSize(1)), out _, out _, out _, out _));
+            Assert.False(SharedObjectHome.TryReadObjects(Body, out _, out _, out _, out _));
+            Assert.False(SharedObjectHome.TryReadObjects(Body.AsSpan(0, SharedObjectHome.ObjectsSize(1) + 1), out _, out _, out _, out _));
+        }
+
+        [Fact]
+        public void AProcessElementWithASlotOutsideTheSessionIsRefused()
+        {
+            SharedElement[] Objects = { SharedElement.Process(new MemberIncarnation(GuestSession.SlotCount, 11, 2), 0) };
+            byte[] Body = new byte[SharedObjectHome.ObjectsSize(1)];
+            SharedObjectHome.EncodeObjects(Body, false, 1, 0, Objects);
+            Assert.False(SharedObjectHome.TryReadObjects(Body, out _, out _, out _, out _));
+
+            Objects[0] = SharedElement.Process(new MemberIncarnation(GuestSession.SlotCount - 1, 11, 2), -1);
+            SharedObjectHome.EncodeObjects(Body, false, 1, 0, Objects);
+            Assert.True(SharedObjectHome.TryReadObjects(Body, out _, out _, out _, out SharedElement[] Read));
+            Assert.Equal(Objects, Read);
+        }
+
+        private static readonly MemberIncarnation Other = new MemberIncarnation(3, 11, 2);
+
+        private static WinEvent SharedEvent(bool ManualReset, int Id)
+        {
+            WinEvent Event = new WinEvent { EventType = ManualReset ? 0u : 1u };
+            Assert.True(Event.TryShare(new SharedEventKey(Id, 7, 1), out _));
+            return Event;
+        }
+
+        private static WinProcess RemoteProcess()
+            => new WinProcess { PID = 0x1230, Remote = RemoteGuestProcess.Adopt(0x1230, Other, GuestSession.NoCell, null, null, 0, 0) };
+
+        private static bool GoesToHome(bool WaitAll, params IHandleObject[] Objects)
+        {
+            WindowsThreadState State = new WindowsThreadState();
+            foreach (IHandleObject Each in Objects)
+                State.AddWaitObject(Each, Each as WaitableHandleObject);
+
+            return SharedObjectClient.GoesToHome(State, WaitAll, SharedObjectClient.CountShared(State));
+        }
+
+        private static SharedWait WaitOn(params IHandleObject[] Objects)
+            => new SharedWait(1, false, Objects.Select(Each => new WaitEntry { Object = Each, Waitable = Each as WaitableHandleObject }).ToArray(), true);
+
+        [Fact]
+        public void AResultThatNamesAProcessWaitsForTheLatchOfThatProcess()
+        {
+            SharedWait Wait = WaitOn(SharedEvent(true, 1), RemoteProcess(), SharedEvent(true, 2));
+
+            Assert.True(SharedObjectClient.WaitsForLatch(Wait, (NTSTATUS)1));
+        }
+
+        [Fact]
+        public void EveryOtherResultCompletesTheWaitAtOnce()
+        {
+            SharedWait Wait = WaitOn(SharedEvent(true, 1), RemoteProcess(), SharedEvent(true, 2));
+
+            Assert.False(SharedObjectClient.WaitsForLatch(Wait, (NTSTATUS)0));
+            Assert.False(SharedObjectClient.WaitsForLatch(Wait, (NTSTATUS)2));
+            Assert.False(SharedObjectClient.WaitsForLatch(Wait, (NTSTATUS)3));
+            Assert.False(SharedObjectClient.WaitsForLatch(Wait, NTSTATUS.STATUS_TIMEOUT));
+            Assert.False(SharedObjectClient.WaitsForLatch(Wait, NTSTATUS.STATUS_USER_APC));
+            Assert.False(SharedObjectClient.WaitsForLatch(Wait, NTSTATUS.STATUS_ABANDONED_WAIT_0 + 1));
+            Assert.False(SharedObjectClient.WaitsForLatch(Wait, NTSTATUS.STATUS_INVALID_HANDLE));
+        }
+
+        [Fact]
+        public void ASetOfSharedObjectsGoesToTheHome()
+        {
+            Assert.True(GoesToHome(false, SharedEvent(true, 1), SharedEvent(false, 2), new WinSharedMutex { RecordId = 3, RecordGeneration = 7 }));
+            Assert.True(GoesToHome(true, SharedEvent(true, 1), SharedEvent(false, 2)));
+        }
+
+        [Fact]
+        public void AWaitAnyOfSharedManualResetEventsAndRemoteProcessesGoesToTheHome()
+        {
+            Assert.True(GoesToHome(false, RemoteProcess(), SharedEvent(true, 1), SharedEvent(true, 2)));
+            Assert.True(GoesToHome(false, SharedEvent(true, 1), RemoteProcess(), RemoteProcess()));
+        }
+
+        [Fact]
+        public void ASetWithoutASharedObjectStaysLocal()
+        {
+            Assert.False(GoesToHome(false, RemoteProcess(), new WinEvent()));
+            Assert.False(GoesToHome(false, RemoteProcess()));
+        }
+
+        [Fact]
+        public void EveryOtherSetThatHoldsASharedObjectIsNotForTheHome()
+        {
+            Assert.False(GoesToHome(false, SharedEvent(true, 1), new WinEvent()));
+            Assert.False(GoesToHome(false, SharedEvent(true, 1), new WinProcess { PID = 4 }));
+            Assert.False(GoesToHome(false, RemoteProcess(), SharedEvent(true, 1), new WinEvent()));
+            Assert.False(GoesToHome(false, RemoteProcess(), SharedEvent(false, 1)));
+            Assert.False(GoesToHome(false, RemoteProcess(), SharedEvent(true, 1), SharedEvent(false, 2)));
+            Assert.False(GoesToHome(false, RemoteProcess(), new WinSharedMutex { RecordId = 3, RecordGeneration = 7 }));
+            Assert.False(GoesToHome(true, RemoteProcess(), SharedEvent(true, 1)));
+        }
+
+        [Fact]
+        public void ARemoteProcessIsNamedByItsIncarnationAndItsCell()
+        {
+            WinProcess Process = RemoteProcess();
+
+            Assert.Equal(SharedElement.Process(Other, -1), Process.Remote.WaitElement);
+        }
     }
 }
