@@ -665,8 +665,9 @@ namespace Brovan.Core.Emulation.OS.Windows
         /// <summary>
         /// Left in the target's slot for its owner to act on, the only orderly way to stop a guest elsewhere.
         /// </summary>
-        internal static bool RequestTerminate(in MemberIncarnation Member, uint ExitCode)
+        internal static bool RequestTerminate(in MemberIncarnation Member, uint ExitCode, out bool AlreadyEnding)
         {
+            AlreadyEnding = false;
             lock (Sync)
             {
                 if (!TryOpen())
@@ -675,6 +676,12 @@ namespace Brovan.Core.Emulation.OS.Windows
                 using SessionLock Lock = Acquire();
                 if (!Lock.Held || !HasIncarnationLocked(Member, true) || !IsSlotHolderAlive(SlotOffset(Member.Slot)))
                     return false;
+
+                if (_table.ReadUInt32(SlotOffset(Member.Slot) + ControlOffset) != ControlNone)
+                {
+                    AlreadyEnding = true;
+                    return true;
+                }
 
                 WriteTerminateLocked(Member.Slot, ExitCode);
                 return true;

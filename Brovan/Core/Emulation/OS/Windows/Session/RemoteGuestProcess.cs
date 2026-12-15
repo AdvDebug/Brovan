@@ -69,6 +69,8 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         private int Latching;
 
+        private int _terminateSent;
+
         private readonly object HostSync = new();
         private bool HostReleased;
 
@@ -315,16 +317,20 @@ namespace Brovan.Core.Emulation.OS.Windows
         /// </summary>
         internal NTSTATUS Terminate(uint ExitCode)
         {
-            if (HasExited)
-                return NTSTATUS.STATUS_SUCCESS;
+            // NT: a process that is ending or has ended answers STATUS_PROCESS_IS_TERMINATING, and the first exit status stays.
+            if (HasExited || Interlocked.CompareExchange(ref _terminateSent, 1, 0) != 0)
+                return NTSTATUS.STATUS_PROCESS_IS_TERMINATING;
 
-            if (GuestSession.RequestTerminate(Incarnation, ExitCode))
-                return NTSTATUS.STATUS_SUCCESS;
+            if (GuestSession.RequestTerminate(Incarnation, ExitCode, out bool AlreadyEnding))
+                return AlreadyEnding ? NTSTATUS.STATUS_PROCESS_IS_TERMINATING : NTSTATUS.STATUS_SUCCESS;
 
             lock (HostSync)
             {
                 if (Host == null || HostReleased || HostStart == null || ReadStartTime(Host) != HostStart)
+                {
+                    Volatile.Write(ref _terminateSent, 0);
                     return NTSTATUS.STATUS_INVALID_CID;
+                }
 
                 try
                 {
@@ -333,6 +339,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 }
                 catch (Exception Ex)
                 {
+                    Volatile.Write(ref _terminateSent, 0);
                     Utils.LogError($"[RemoteGuestProcess] Failed to stop host process {ProcessId}: {Ex.Message}");
                     return NTSTATUS.STATUS_ACCESS_DENIED;
                 }

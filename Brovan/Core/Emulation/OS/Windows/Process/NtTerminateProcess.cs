@@ -39,16 +39,15 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (Process.Remote != null)
                 return Process.Remote.Terminate(ExitCode);
 
-            // A listed process runs nothing, so ending it only marks it exited.
-            if (Process.ExitTime == 0)
-            {
-                Instance.WinHelper.UpdateProcessTimes(Process);
-                if (!Process.Threadless)
-                    Process.ExitStatus = ExitCode;
-                Process.MarkExited(Instance.GetEmulatedSystemTimeFileTimeUtc());
-                Instance.WakeSignal.Bump();
-            }
+            if (Process.ExitTime != 0)
+                return NTSTATUS.STATUS_PROCESS_IS_TERMINATING;
 
+            // A listed process runs nothing, so ending it only marks it exited.
+            Instance.WinHelper.UpdateProcessTimes(Process);
+            if (!Process.Threadless)
+                Process.ExitStatus = ExitCode;
+            Process.MarkExited(Instance.GetEmulatedSystemTimeFileTimeUtc());
+            Instance.WakeSignal.Bump();
             return NTSTATUS.STATUS_SUCCESS;
         }
 

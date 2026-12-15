@@ -371,7 +371,7 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
 
                 case ServerWait.Expired:
                     Utils.LogError($"[-] RPCSS: {Path.GetFileName(Started.HostImage)} did not register its class in time and is ended.");
-                    if (!GuestSession.RequestTerminate(Server, 0))
+                    if (!GuestSession.RequestTerminate(Server, 0, out _))
                         GuestProcessLauncher.Abandon(Started);
                     Fail(CoEServerExecFailure);
                     break;
