@@ -4275,10 +4275,10 @@ namespace Brovan.Core.Emulation
                             KnownThreadOrderCount = ThreadOrder.Count;
 
                             // A process created suspended has no runnable thread by design, and it still has to serve
-                            // session requests until its creator resumes it. A slice on another worker can still make
+                            // session requests until its creator resumes or ends it. A slice on another worker can still make
                             // threads runnable, and a thread made ready since the dispatch runs on the next pass. A wait
                             // check that a scan deferred to its worker can also make one ready.
-                            if ((StartSuspendedApplied && !StartSuspendedReleased) || DispatchedThreads != 0 || DeferredWaitChecks != 0
+                            if ((StartSuspendedApplied && !StartSuspendedReleased && Volatile.Read(ref GuestEnded) == 0) || DispatchedThreads != 0 || DeferredWaitChecks != 0
                                 || InQueue.Count != 0)
                                 WaitMs = InQueue.Count != 0 ? 0 : IdleWaitSliceMs;
                             else if (!HasLiveMlfqThread())
