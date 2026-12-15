@@ -364,17 +364,18 @@ namespace Brovan.Core.Emulation.OS.Windows
         }
 
         // NT: ObCloseHandleTableEntry refuses a protected entry before it removes it. An entry that names another object
-        // than Expected is left for the caller to classify again.
-        public Removal TryRemoveHandle(ulong Handle, IHandleObject Expected)
+        // than Expected is left for the caller to classify again. LastHandle is decided in the same take as the removal.
+        public Removal TryRemoveHandle(ulong Handle, IHandleObject Expected, out bool LastHandle)
         {
             using RankedLock.Scope TableScope = TableLock.EnterScope();
+            LastHandle = false;
             if (!TryGetEntry(Handle, out ulong Key, out HandleEntry Entry))
                 return Removal.Missing;
             if (!ReferenceEquals(Entry.Object, Expected))
                 return Removal.Changed;
             if ((Entry.Flags & ObjectHandleFlags.ProtectFromClose) != 0)
                 return Removal.Protected;
-            RemoveLocked(Key, Entry.Object);
+            LastHandle = RemoveLocked(Key, Entry.Object);
             return Removal.Removed;
         }
 

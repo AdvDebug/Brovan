@@ -25,6 +25,9 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (Ev == null)
                 return WinSyscallDomain.KernelLock;
 
+            if (Ev.IsShared)
+                return WinSyscallDomain.KernelLock;
+
             Instance.WinHelper.SetResolvedObject(EventHandle, Ev);
             return WinSyscallDomain.Scheduler;
         }
@@ -41,12 +44,27 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (Ev == null)
                 return NTSTATUS.STATUS_INVALID_HANDLE;
 
-            int Prev;
+            int Prev = 0;
+            SharedEventKey? Shared;
             using (Ev.EnterStateScope())
             {
-                Prev = Ev.Signaled ? 1 : 0;
-                Ev.Signaled = Signaled;
+                Shared = Ev.Shared;
+                if (Shared == null)
+                {
+                    Prev = Ev.Signaled ? 1 : 0;
+                    Ev.Signaled = Signaled;
+                }
             }
+
+            if (Shared != null)
+            {
+                if (Instance.KernelLockCovered)
+                    return SharedObjectClient.SetEvent(Instance, Shared, Signaled, PreviousStatePtr);
+
+                // The event became shared after the call resolved its domain, so the call starts again under KernelLock.
+                return Instance.WinHelper.TryRetrySyscallAfterSlice(0) ? NTSTATUS.STATUS_PENDING : NTSTATUS.STATUS_UNSUCCESSFUL;
+            }
+
             // NT ignores a fault on this write once the event has changed.
             if (PreviousStatePtr != 0)
                 Instance._emulator.WriteMemory(PreviousStatePtr, (uint)Prev);

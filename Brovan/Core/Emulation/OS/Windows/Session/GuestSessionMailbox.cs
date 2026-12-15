@@ -28,6 +28,12 @@ namespace Brovan.Core.Emulation.OS.Windows
         ObjectCancel = 19,
         ObjectCollect = 20,
         ObjectThreadEnd = 21,
+        ObjectSetEvent = 22,
+        ObjectResetEvent = 23,
+        ObjectPublish = 24,
+        ObjectExport = 25,
+        ObjectRedeem = 26,
+        ObjectEndLaunch = 27,
     }
 
     internal enum MailboxOutcome

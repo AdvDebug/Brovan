@@ -98,14 +98,13 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             for (int i = 0; i < Count; i++)
                 Instance.AddWaitObject(State, Instance.WinHelper.HandleManager.GetObjectByHandle(Instance.WinHelper.ReadPointer(HandlesPtr + (ulong)i * HandleSize)));
 
-            if (SharedObjectClient.CountShared(State) != 0)
+            if (SharedObjectClient.CountShared(State) != 0 || !State.TryMarkWaitEventsUsedLocally())
             {
-                Instance.RefuseMixedSharedWait(State);
+                State.ClearWaitObjects();
+                Instance.TriggerEventMessage("[-] NtUserMsgWaitForMultipleObjectsEx: a message wait on a shared object is not supported.", LogFlags.Issues);
                 Instance.SetLastWinError(Win32kHelper.ERROR_NOT_SUPPORTED);
                 return (NTSTATUS)WaitFailed;
             }
-
-            State.MarkWaitEventsUsedLocally();
 
             bool WaitAll = (Flags & MWMO_WAITALL) != 0;
             bool Alertable = (Flags & MWMO_ALERTABLE) != 0;

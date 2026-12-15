@@ -28,7 +28,8 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (FileObj.RefusesApcRoutine(ApcRoutine))
                 return NTSTATUS.STATUS_INVALID_PARAMETER;
 
-            Instance.WinHelper.ReferenceIoEvent(EventHandle, null, out WinEvent? Event);
+            if (Instance.WinHelper.ReferenceIoEvent(EventHandle, null, out WinEvent? Event) == NTSTATUS.STATUS_NOT_SUPPORTED)
+                return NTSTATUS.STATUS_NOT_SUPPORTED;
 
             if (FileObj.Device)
             {

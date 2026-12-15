@@ -346,7 +346,7 @@ namespace Brovan.Core.Emulation
             // A wait on shared objects checks for a queued user APC in the step that parks it.
             int Shared = SharedObjectClient.CountShared(State);
             if (Shared == State.WaitObjectCount && Shared != 0)
-                return SharedObjectClient.Wait(this, Thread, State, WaitAll, Alertable, Timeout);
+                return KernelLockCovered ? SharedObjectClient.Wait(this, Thread, State, WaitAll, Alertable, Timeout) : RunWaitAgain(State);
 
             if (WinHelper.TryEndWaitWithUserApc(Thread, Alertable))
             {
@@ -357,7 +357,8 @@ namespace Brovan.Core.Emulation
             if (Shared != 0)
                 return RefuseMixedSharedWait(State);
 
-            State.MarkWaitEventsUsedLocally();
+            if (!State.TryMarkWaitEventsUsedLocally())
+                return RunWaitAgain(State);
 
             if (TryTakeWaitObjects(Thread, State, WaitAll, out _, out NTSTATUS WaitStatus))
             {
@@ -375,12 +376,19 @@ namespace Brovan.Core.Emulation
             return WinHelper.ParkUntil(Thread, Deadline, Alertable, WindowsWaitKind.Objects, WaitAll);
         }
 
-        // A shared mutex waits at its home, so one wait cannot also take local objects or message input.
-        internal NTSTATUS RefuseMixedSharedWait(WindowsThreadState State)
+        // An event became shared after the call resolved its domain. The call starts again and resolves to KernelLock.
+        private NTSTATUS RunWaitAgain(WindowsThreadState State)
+        {
+            State.ClearWaitObjects();
+            return WinHelper.TryRetrySyscallAfterSlice(0) ? NTSTATUS.STATUS_PENDING : NTSTATUS.STATUS_UNSUCCESSFUL;
+        }
+
+        // A shared object waits at its home, so one wait cannot also take local objects.
+        private NTSTATUS RefuseMixedSharedWait(WindowsThreadState State)
         {
             State.ClearWaitObjects();
             if ((Settings.Flags & LogFlags.Issues) != 0)
-                TriggerEventMessage("[-] A wait mixes shared mutexes with other objects, which is not supported.", LogFlags.Issues);
+                TriggerEventMessage("[-] A wait mixes shared objects with other objects, which is not supported.", LogFlags.Issues);
             return NTSTATUS.STATUS_NOT_SUPPORTED;
         }
 

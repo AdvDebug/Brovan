@@ -1365,17 +1365,26 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
         private static NTSTATUS HandleEventPortMessage(WinPort Port, byte[] SendData, PortReply Reply, BinaryEmulator Instance)
         {
             ulong EventHandle = Reply.SentHandles is { Count: > 0 } ? Reply.SentHandles[0] : 0;
+            int Result = 0;
 
             if (EventHandle != 0 && TryGetStreamByHandlePort(Port.Name, out AudioStream Stream))
             {
                 WinEvent Event = Instance.WinHelper.GetEventByHandle(EventHandle, AccessMask.EventAllAccess);
-                Stream.Engine?.SetPeriodEvent(Event);
-                Log(Instance, $"stream {Stream.Id} render event 0x{EventHandle:X} {(Event != null ? "attached" : "not resolvable")}.");
+                if (Event != null && !Event.TryMarkUsedLocally())
+                {
+                    Result = unchecked((int)NTSTATUS.STATUS_NOT_SUPPORTED);
+                    Log(Instance, $"stream {Stream.Id} render event 0x{EventHandle:X} refused, because the event is shared with another process.");
+                }
+                else
+                {
+                    Stream.Engine?.SetPeriodEvent(Event);
+                    Log(Instance, $"stream {Stream.Id} render event 0x{EventHandle:X} {(Event != null ? "attached" : "not resolvable")}.");
+                }
             }
 
             byte[] Response = new byte[Math.Max(SendData.Length, HandlePortMessageSize)];
             Array.Copy(SendData, Response, SendData.Length);
-            BinaryPrimitives.WriteInt32LittleEndian(Response.AsSpan(OffHandlePortStatus, 4), 0);
+            BinaryPrimitives.WriteInt32LittleEndian(Response.AsSpan(OffHandlePortStatus, 4), Result);
 
             Reply.Data = Response;
             return NTSTATUS.STATUS_SUCCESS;

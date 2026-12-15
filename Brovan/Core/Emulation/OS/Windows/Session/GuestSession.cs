@@ -20,7 +20,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         private const string TableFileName = "processes.bin";
 
         // Builds that disagree on the session files never share a session.
-        private const string ProtocolSuffix = "-m5";
+        private const string ProtocolSuffix = "-m6";
 
         private const int SlotSize = 256;
         private const int TableSize = SlotCount * SlotSize;
@@ -1088,6 +1088,10 @@ namespace Brovan.Core.Emulation.OS.Windows
             FinishFencesLocked();
             return new SessionLock(Lock);
         }
+
+        // The caller holds the session lock.
+        internal static bool IsLaunchedLocked(in MemberIncarnation Member, uint SpawnToken)
+            => SpawnToken != 0 && HasIncarnationLocked(Member, true) && _table.ReadUInt32(SlotOffset(Member.Slot) + SpawnTokenOffset) == SpawnToken;
 
         // The caller holds the session lock. True while the member can receive mailbox requests.
         internal static bool HasMailboxLocked(in MemberIncarnation Member)

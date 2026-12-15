@@ -240,13 +240,16 @@ namespace Brovan.Core.Emulation.OS.Windows
             WaitObjects[WaitObjectCount++] = new WaitEntry { Object = Object, Waitable = Waitable };
         }
 
-        internal void MarkWaitEventsUsedLocally()
+        /// <returns>False when one of the events is shared, so this process cannot decide the wait.</returns>
+        internal bool TryMarkWaitEventsUsedLocally()
         {
             for (int Index = 0; Index < WaitObjectCount; Index++)
             {
-                if (WaitObjects[Index].Waitable is WinEvent Event)
-                    Event.MarkUsedLocally();
+                if (WaitObjects[Index].Waitable is WinEvent Event && !Event.TryMarkUsedLocally())
+                    return false;
             }
+
+            return true;
         }
 
         internal void StartWait(WindowsWaitKind Kind)
@@ -261,12 +264,12 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         internal bool WaitNeedsKernelLock => WaitKind.NeedsKernelLock() || ObjectsNeedKernelLock;
 
-        // An object with no wait object, or a port or worker factory whose packets can target one.
+        // An object with no wait object, a port or worker factory whose packets can target one, or an object the home decides.
         internal bool HasObjectCheckedUnderKernelLock()
         {
             for (int i = 0; i < WaitObjectCount; i++)
             {
-                if (WaitObjects[i].Waitable is null or WinIoCompletion or WinWorkerFactory or WinSharedMutex)
+                if (WaitObjects[i].Waitable is null or WinIoCompletion or WinWorkerFactory or WinSharedMutex or WinEvent { IsShared: true })
                     return true;
             }
 

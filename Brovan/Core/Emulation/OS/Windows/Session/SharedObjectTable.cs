@@ -4,6 +4,10 @@ namespace Brovan.Core.Emulation.OS.Windows
     {
         None,
         Mutex,
+        Event,
+
+        // A remote process in a wait registration. No record has this kind.
+        Process,
     }
 
     internal enum SharedDisposition : byte
@@ -23,12 +27,18 @@ namespace Brovan.Core.Emulation.OS.Windows
     // ProcessId and ThreadId are guest ids, which the owner query reports.
     internal readonly record struct SharedOwner(MemberIncarnation Member, uint ProcessId, uint ThreadId);
 
+    // A record is named by its kind, id and generation. A process is named by its incarnation and its exit cell.
+    internal readonly record struct SharedElement(SharedObjectKind Kind, int Id, uint Generation, MemberIncarnation Member = default, int Cell = 0)
+    {
+        internal static SharedElement Process(in MemberIncarnation Member, int Cell) => new SharedElement(SharedObjectKind.Process, 0, 0, Member, Cell);
+    }
+
     internal readonly record struct SharedResult(ulong ResultSequence, ulong WaitSequence, NTSTATUS Status);
 
     internal readonly record struct SharedMutexState(int CurrentCount, bool OwnedByCaller, bool Abandoned, uint OwnerProcessId, uint OwnerThreadId);
 
     /// <summary>
-    /// The named objects the home serves for the whole session. The home calls it under its own locks only.
+    /// The shared objects the home serves for the whole session. The home calls it under its own locks only.
     /// </summary>
     internal sealed class SharedObjectTable
     {
@@ -42,8 +52,13 @@ namespace Brovan.Core.Emulation.OS.Windows
             internal readonly HashSet<MemberIncarnation> Holders = new();
             internal int Reservations;
             internal SharedOwner Owner;
+
+            // The creation sequence of the owning thread. Zero matches the thread by ID alone.
+            internal ulong OwnerSequence;
             internal int Recursion;
             internal bool Abandoned;
+            internal bool ManualReset;
+            internal bool Signaled;
             internal readonly List<QueuedWait> Waits = new();
         }
 
@@ -51,12 +66,21 @@ namespace Brovan.Core.Emulation.OS.Windows
         {
             internal SharedOwner Owner;
 
-            // The creation sequence of the waiting thread. Zero for a loaded wait, which matches its thread by ID alone.
+            // The creation sequence of the waiting thread. Zero matches the thread by ID alone.
             internal ulong ThreadSequence;
             internal ulong Sequence;
             internal Record[] Records;
             internal bool All;
             internal long Deadline;
+        }
+
+        // Keeps its record until the member that the launch starts takes the hold, the writer drops it or the deadline passes.
+        private sealed class Ticket
+        {
+            internal MemberIncarnation Writer;
+            internal uint Launch;
+            internal long Deadline;
+            internal Record Record;
         }
 
         private sealed class MemberState
@@ -70,6 +94,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         private readonly Stack<int> FreeIds = new();
         private readonly Dictionary<string, List<Record>> Names = new(StringComparer.OrdinalIgnoreCase);
         private readonly Dictionary<ulong, (MemberIncarnation Member, Record Record)> Reserved = new();
+        private readonly Dictionary<ulong, Ticket> Tickets = new();
         private readonly Dictionary<MemberIncarnation, MemberState> Members = new();
         private readonly Func<long> Clock;
         private readonly int WaitBound;
@@ -92,8 +117,10 @@ namespace Brovan.Core.Emulation.OS.Windows
             NextReservation = ResultBase;
         }
 
-        private const int SaveVersion = 1;
+        private const int SaveVersion = 2;
         private const int MaxSavedNameChars = 0x8000;
+        private const byte SavedNamePresent = 1;
+        private const byte SavedIndexed = 2;
 
         // The whole table, for the member that takes the role next.
         internal void Save(BinaryWriter Writer)
@@ -109,14 +136,27 @@ namespace Brovan.Core.Emulation.OS.Windows
                 if (Each == null)
                     continue;
 
+                bool Named = Each.Kind == SharedObjectKind.Mutex;
                 Writer.Write(Each.Generation);
                 Writer.Write((byte)Each.Kind);
-                Writer.Write(Each.Name);
-                Writer.Write(Each.Indexed);
+                Writer.Write((byte)((Named ? SavedNamePresent : 0) | (Each.Indexed ? SavedIndexed : 0)));
+                if (Named)
+                    Writer.Write(Each.Name);
+
                 Writer.Write(Each.Reservations);
-                WriteOwner(Writer, Each.Owner);
-                Writer.Write(Each.Recursion);
-                Writer.Write(Each.Abandoned);
+                if (Each.Kind == SharedObjectKind.Mutex)
+                {
+                    WriteOwner(Writer, Each.Owner);
+                    Writer.Write(Each.OwnerSequence);
+                    Writer.Write(Each.Recursion);
+                    Writer.Write(Each.Abandoned);
+                }
+                else
+                {
+                    Writer.Write(Each.ManualReset);
+                    Writer.Write(Each.Signaled);
+                }
+
                 Writer.Write(Each.Holders.Count);
                 foreach (MemberIncarnation Holder in Each.Holders)
                     WriteMember(Writer, Holder);
@@ -142,6 +182,16 @@ namespace Brovan.Core.Emulation.OS.Windows
                 Writer.Write(Entry.Value.Record.Id);
             }
 
+            Writer.Write(Tickets.Count);
+            foreach (KeyValuePair<ulong, Ticket> Entry in Tickets)
+            {
+                Writer.Write(Entry.Key);
+                WriteMember(Writer, Entry.Value.Writer);
+                Writer.Write(Entry.Value.Launch);
+                Writer.Write(Entry.Value.Deadline);
+                Writer.Write(Entry.Value.Record.Id);
+            }
+
             Writer.Write(Members.Count);
             foreach (KeyValuePair<MemberIncarnation, MemberState> Entry in Members)
             {
@@ -160,11 +210,16 @@ namespace Brovan.Core.Emulation.OS.Windows
                 {
                     Writer.Write(Queued.Sequence);
                     WriteOwner(Writer, Queued.Owner);
+                    Writer.Write(Queued.ThreadSequence);
                     Writer.Write(Queued.All);
                     Writer.Write(Queued.Deadline);
                     Writer.Write(Queued.Records.Length);
+
                     foreach (Record Each in Queued.Records)
+                    {
+                        Writer.Write((byte)Each.Kind);
                         Writer.Write(Each.Id);
+                    }
                 }
             }
 
@@ -221,15 +276,31 @@ namespace Brovan.Core.Emulation.OS.Windows
                 }
 
                 Record Each = new Record { Id = Id, Generation = Reader.ReadUInt32(), Kind = (SharedObjectKind)Reader.ReadByte() };
-                Each.Name = Reader.ReadString();
-                if (Each.Kind != SharedObjectKind.Mutex || Each.Name.Length > MaxSavedNameChars)
+                byte Flags = Reader.ReadByte();
+                bool Named = (Flags & SavedNamePresent) != 0;
+                Each.Indexed = (Flags & SavedIndexed) != 0;
+                Each.Name = Named ? Reader.ReadString() : string.Empty;
+
+                // A mutex keeps its name after the name left the index. An event has no name and no index entry.
+                bool IsMutex = Each.Kind == SharedObjectKind.Mutex;
+                if ((!IsMutex && Each.Kind != SharedObjectKind.Event) || (Flags & ~(SavedNamePresent | SavedIndexed)) != 0 || Named != IsMutex
+                    || (Each.Indexed && !IsMutex) || Each.Name.Length > MaxSavedNameChars)
                     return null;
 
-                Each.Indexed = Reader.ReadBoolean();
                 Each.Reservations = Reader.ReadInt32();
-                Each.Owner = ReadOwner(Reader);
-                Each.Recursion = Reader.ReadInt32();
-                Each.Abandoned = Reader.ReadBoolean();
+                if (IsMutex)
+                {
+                    Each.Owner = ReadOwner(Reader);
+                    Each.OwnerSequence = Reader.ReadUInt64();
+                    Each.Recursion = Reader.ReadInt32();
+                    Each.Abandoned = Reader.ReadBoolean();
+                }
+                else
+                {
+                    Each.ManualReset = Reader.ReadBoolean();
+                    Each.Signaled = Reader.ReadBoolean();
+                }
+
                 int Holders = Reader.ReadInt32();
                 if (Each.Reservations < 0 || Each.Recursion < 0 || Holders < 0 || Holders > Remaining)
                     return null;
@@ -284,6 +355,22 @@ namespace Brovan.Core.Emulation.OS.Windows
                 Table.Reserved[Key] = (Member, Each);
             }
 
+            int TicketCount = Reader.ReadInt32();
+            if (TicketCount < 0 || TicketCount > Remaining)
+                return null;
+
+            for (int Index = 0; Index < TicketCount; Index++)
+            {
+                ulong Key = Reader.ReadUInt64();
+                Ticket Issued = new Ticket { Writer = ReadMember(Reader), Launch = Reader.ReadUInt32(), Deadline = Reader.ReadInt64() };
+                Record? Each = Table.LiveRecord(Reader.ReadInt32());
+                if (Each == null || Each.Kind != SharedObjectKind.Event || Issued.Launch == 0)
+                    return null;
+
+                Issued.Record = Each;
+                Table.Tickets[Key] = Issued;
+            }
+
             int MemberCount = Reader.ReadInt32();
             if (MemberCount < 0 || MemberCount > Remaining)
                 return null;
@@ -306,7 +393,11 @@ namespace Brovan.Core.Emulation.OS.Windows
 
                 for (int Each = 0; Each < Pending; Each++)
                 {
-                    QueuedWait Wait = new QueuedWait { Sequence = Reader.ReadUInt64(), Owner = ReadOwner(Reader), All = Reader.ReadBoolean(), Deadline = Reader.ReadInt64() };
+                    QueuedWait Wait = new QueuedWait
+                    {
+                        Sequence = Reader.ReadUInt64(), Owner = ReadOwner(Reader), ThreadSequence = Reader.ReadUInt64(), All = Reader.ReadBoolean(),
+                        Deadline = Reader.ReadInt64(),
+                    };
                     int Objects = Reader.ReadInt32();
                     if (Objects <= 0 || Objects > 64 || Wait.Owner.Member != Member)
                         return null;
@@ -314,8 +405,12 @@ namespace Brovan.Core.Emulation.OS.Windows
                     Wait.Records = new Record[Objects];
                     for (int Object = 0; Object < Objects; Object++)
                     {
+                        SharedObjectKind Kind = (SharedObjectKind)Reader.ReadByte();
+                        if (Kind != SharedObjectKind.Mutex && Kind != SharedObjectKind.Event)
+                            return null;
+
                         Record? Found = Table.LiveRecord(Reader.ReadInt32());
-                        if (Found == null)
+                        if (Found == null || Found.Kind != Kind)
                             return null;
                         Wait.Records[Object] = Found;
                     }
@@ -387,6 +482,9 @@ namespace Brovan.Core.Emulation.OS.Windows
             foreach ((MemberIncarnation Member, Record _) in Reserved.Values)
                 Output.Add(Member);
 
+            foreach (Ticket Issued in Tickets.Values)
+                Output.Add(Issued.Writer);
+
             foreach (Record? Each in Records)
             {
                 if (Each == null)
@@ -400,8 +498,8 @@ namespace Brovan.Core.Emulation.OS.Windows
         }
 
         // NT order: the type first, then the collision.
-        internal NTSTATUS CreateOrOpen(in SharedOwner Caller, SharedObjectKind Kind, string Name, bool IgnoreCase, SharedDisposition Disposition,
-            bool InitialOwner, out int Id, out uint Generation, out ulong Reservation)
+        internal NTSTATUS CreateOrOpen(in SharedOwner Caller, ulong ThreadSequence, SharedObjectKind Kind, string Name, bool IgnoreCase,
+            SharedDisposition Disposition, bool InitialOwner, out int Id, out uint Generation, out ulong Reservation)
         {
             Id = 0;
             Generation = 0;
@@ -423,10 +521,11 @@ namespace Brovan.Core.Emulation.OS.Windows
                 if (Disposition == SharedDisposition.Open)
                     return NTSTATUS.STATUS_OBJECT_NAME_NOT_FOUND;
 
-                Found = Allocate(Kind, Name);
+                Found = Allocate(Kind, Name, Indexed: true);
                 if (InitialOwner)
                 {
                     Found.Owner = Caller;
+                    Found.OwnerSequence = ThreadSequence;
                     Found.Recursion = 1;
                 }
             }
@@ -440,6 +539,98 @@ namespace Brovan.Core.Emulation.OS.Windows
         }
 
         internal SharedObjectKind LookupKind(string Name, bool IgnoreCase) => Find(Name, IgnoreCase)?.Kind ?? SharedObjectKind.None;
+
+        // An event has no name, so only a member that holds it reaches it.
+        internal void CreateEvent(in MemberIncarnation Creator, bool ManualReset, bool Signaled, out int Id, out uint Generation)
+        {
+            Record Created = Allocate(SharedObjectKind.Event, string.Empty, Indexed: false);
+            Created.ManualReset = ManualReset;
+            Created.Signaled = Signaled;
+            Created.Holders.Add(Creator);
+            Id = Created.Id;
+            Generation = Created.Generation;
+        }
+
+        // NT: a set ends every queued wait on a manual-reset event, and one wait on an auto-reset event, which takes it.
+        internal NTSTATUS SetEvent(in MemberIncarnation Caller, int Id, uint Generation, bool Signaled, out bool Previous)
+        {
+            Previous = false;
+            Record? Found = Get(Id, Generation);
+            if (Found == null || !Found.Holders.Contains(Caller))
+                return NTSTATUS.STATUS_INVALID_HANDLE;
+
+            if (Found.Kind != SharedObjectKind.Event)
+                return NTSTATUS.STATUS_OBJECT_TYPE_MISMATCH;
+
+            Previous = Found.Signaled;
+            Found.Signaled = Signaled;
+            if (Signaled)
+                Dispatch(Found);
+            return NTSTATUS.STATUS_SUCCESS;
+        }
+
+        // All or none. The writer must hold every record, and every record must be an event.
+        internal NTSTATUS Export(in MemberIncarnation Writer, uint Launch, long Deadline, ReadOnlySpan<SharedElement> Events, Span<ulong> Issued)
+        {
+            if (Launch == 0 || Issued.Length < Events.Length)
+                return NTSTATUS.STATUS_INVALID_PARAMETER;
+
+            Record[] Found = new Record[Events.Length];
+            for (int Index = 0; Index < Events.Length; Index++)
+            {
+                Record? Each = Get(Events[Index].Id, Events[Index].Generation);
+                if (Each == null || !Each.Holders.Contains(Writer))
+                    return NTSTATUS.STATUS_INVALID_HANDLE;
+
+                if (Each.Kind != SharedObjectKind.Event)
+                    return NTSTATUS.STATUS_OBJECT_TYPE_MISMATCH;
+
+                Found[Index] = Each;
+            }
+
+            for (int Index = 0; Index < Found.Length; Index++)
+            {
+                Issued[Index] = ++NextReservation;
+                Tickets[Issued[Index]] = new Ticket { Writer = Writer, Launch = Launch, Deadline = Deadline, Record = Found[Index] };
+                Found[Index].Reservations++;
+            }
+
+            return NTSTATUS.STATUS_SUCCESS;
+        }
+
+        // The caller has checked that Launch started Member. A ticket of another launch or another record stays as it is.
+        internal NTSTATUS Redeem(in MemberIncarnation Member, uint Launch, ulong TicketId, int Id, uint Generation)
+        {
+            if (!Tickets.TryGetValue(TicketId, out Ticket? Issued) || Issued.Launch != Launch || Issued.Record.Id != Id || Issued.Record.Generation != Generation)
+                return NTSTATUS.STATUS_INVALID_HANDLE;
+
+            Tickets.Remove(TicketId);
+            Issued.Record.Reservations--;
+            if (Issued.Deadline <= Clock())
+            {
+                Settle(Issued.Record);
+                return NTSTATUS.STATUS_INVALID_HANDLE;
+            }
+
+            Issued.Record.Holders.Add(Member);
+            return NTSTATUS.STATUS_SUCCESS;
+        }
+
+        internal void EndLaunch(in MemberIncarnation Writer, uint Launch)
+        {
+            foreach (KeyValuePair<ulong, Ticket> Entry in Tickets.ToArray())
+            {
+                if (Entry.Value.Launch == Launch && Entry.Value.Writer == Writer)
+                    Drop(Entry.Key, Entry.Value);
+            }
+        }
+
+        private void Drop(ulong TicketId, Ticket Issued)
+        {
+            Tickets.Remove(TicketId);
+            Issued.Record.Reservations--;
+            Settle(Issued.Record);
+        }
 
         // The open is installed. A member that already holds the record keeps one hold.
         internal void Commit(in MemberIncarnation Member, ulong Reservation)
@@ -479,6 +670,9 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (Found == null)
                 return NTSTATUS.STATUS_INVALID_HANDLE;
 
+            if (Found.Kind != SharedObjectKind.Mutex)
+                return NTSTATUS.STATUS_OBJECT_TYPE_MISMATCH;
+
             if (Found.Recursion <= 0 || !IsOwner(Found, Caller))
                 return NTSTATUS.STATUS_MUTANT_NOT_OWNED;
 
@@ -486,6 +680,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (--Found.Recursion == 0)
             {
                 Found.Owner = default;
+                Found.OwnerSequence = 0;
                 Found.Abandoned = false;
                 Dispatch(Found);
             }
@@ -500,6 +695,9 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (Found == null)
                 return NTSTATUS.STATUS_INVALID_HANDLE;
 
+            if (Found.Kind != SharedObjectKind.Mutex)
+                return NTSTATUS.STATUS_OBJECT_TYPE_MISMATCH;
+
             bool Owned = Found.Recursion > 0;
             State = new SharedMutexState(SignalState(Found), Owned && IsOwner(Found, Caller), Found.Abandoned,
                 Owned ? Found.Owner.ProcessId : 0, Owned ? Found.Owner.ThreadId : 0);
@@ -507,25 +705,27 @@ namespace Brovan.Core.Emulation.OS.Windows
         }
 
         // A zero-timeout wait. STATUS_TIMEOUT when nothing can be taken now.
-        internal NTSTATUS TryWait(in SharedOwner Caller, ReadOnlySpan<(int Id, uint Generation)> Objects, bool All)
+        internal NTSTATUS TryWait(in SharedOwner Caller, ulong ThreadSequence, ReadOnlySpan<SharedElement> Objects, bool All)
         {
-            if (!TryResolve(Objects, out Record[] Found))
-                return NTSTATUS.STATUS_INVALID_HANDLE;
+            NTSTATUS Resolved = TryResolve(Caller.Member, Objects, out Record[] Found);
+            if (Resolved != NTSTATUS.STATUS_SUCCESS)
+                return Resolved;
 
-            return TryTake(Caller, Found, All, out NTSTATUS Status) ? Status : NTSTATUS.STATUS_TIMEOUT;
+            return TryTake(Caller, ThreadSequence, Found, All, out NTSTATUS Status) ? Status : NTSTATUS.STATUS_TIMEOUT;
         }
 
         /// <summary>
         /// Takes now, or queues the wait until a release, the deadline or a cancel decides it.
         /// </summary>
         /// <returns>STATUS_PENDING when queued. Otherwise the wait's own result.</returns>
-        internal NTSTATUS Wait(in SharedOwner Caller, ulong ThreadSequence, ulong Sequence, ReadOnlySpan<(int Id, uint Generation)> Objects, bool All, long Deadline)
+        internal NTSTATUS Wait(in SharedOwner Caller, ulong ThreadSequence, ulong Sequence, ReadOnlySpan<SharedElement> Objects, bool All, long Deadline)
         {
-            if (!TryResolve(Objects, out Record[] Found))
-                return NTSTATUS.STATUS_INVALID_HANDLE;
+            NTSTATUS Resolved = TryResolve(Caller.Member, Objects, out Record[] Found);
+            if (Resolved != NTSTATUS.STATUS_SUCCESS)
+                return Resolved;
 
             // The first look stands for the entry check, so a request that arrives late can take a mutex freed after its deadline.
-            if (TryTake(Caller, Found, All, out NTSTATUS Status))
+            if (TryTake(Caller, ThreadSequence, Found, All, out NTSTATUS Status))
                 return Status;
 
             if (Clock() >= Deadline)
@@ -581,11 +781,19 @@ namespace Brovan.Core.Emulation.OS.Windows
             return SharedCancel.Unknown;
         }
 
-        // Ends every pending wait whose deadline passed, and returns the next deadline.
+        // Ends every pending wait and every ticket whose deadline passed, and returns the next deadline.
         internal long Expire()
         {
             long Now = Clock();
             long Next = long.MaxValue;
+            foreach (KeyValuePair<ulong, Ticket> Entry in Tickets.ToArray())
+            {
+                if (Entry.Value.Deadline <= Now)
+                    Drop(Entry.Key, Entry.Value);
+                else if (Entry.Value.Deadline < Next)
+                    Next = Entry.Value.Deadline;
+            }
+
             foreach (MemberState Member in Members.Values)
             {
                 foreach (QueuedWait Queued in Member.Pending.Values.ToArray())
@@ -600,7 +808,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             return Next;
         }
 
-        // The thread ended. The waits that this exact thread registered go, and what its thread ID owns is abandoned.
+        // The thread ended. The waits that this exact thread registered go, and what this exact thread owns is abandoned.
         internal void ThreadEnd(in MemberIncarnation Member, uint ThreadId, ulong ThreadSequence)
         {
             MemberState State = StateOf(Member);
@@ -615,7 +823,8 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             foreach (Record? Each in Records.ToArray())
             {
-                if (Each != null && Each.Recursion > 0 && Each.Owner.Member == Member && Each.Owner.ThreadId == ThreadId)
+                if (Each != null && Each.Recursion > 0 && Each.Owner.Member == Member && Each.Owner.ThreadId == ThreadId
+                    && (Each.OwnerSequence == 0 || Each.OwnerSequence == ThreadSequence))
                     Abandon(Each);
             }
         }
@@ -633,7 +842,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         internal ulong LastResult(in MemberIncarnation Member) => Members.TryGetValue(Member, out MemberState? State) ? State.LastResult : 0;
 
-        // The member ended. Its holds, reservations, waits and results go, and what it owns is abandoned.
+        // The member ended. Its holds, reservations, tickets, waits and results go, and what it owns is abandoned.
         internal void Sweep(in MemberIncarnation Member)
         {
             if (Members.Remove(Member, out MemberState? State))
@@ -647,6 +856,15 @@ namespace Brovan.Core.Emulation.OS.Windows
                 if (Entry.Value.Member == Member)
                 {
                     Reserved.Remove(Entry.Key);
+                    Entry.Value.Record.Reservations--;
+                }
+            }
+
+            foreach (KeyValuePair<ulong, Ticket> Entry in Tickets.ToArray())
+            {
+                if (Entry.Value.Writer == Member)
+                {
+                    Tickets.Remove(Entry.Key);
                     Entry.Value.Record.Reservations--;
                 }
             }
@@ -666,11 +884,12 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         internal int Count => Records.Count - FreeIds.Count;
 
-        internal bool IsEmpty => Count == 0 && Members.Count == 0 && Reserved.Count == 0;
+        internal bool IsEmpty => Count == 0 && Members.Count == 0 && Reserved.Count == 0 && Tickets.Count == 0;
 
         private void Abandon(Record Found)
         {
             Found.Owner = default;
+            Found.OwnerSequence = 0;
             Found.Recursion = 0;
             Found.Abandoned = true;
             Dispatch(Found);
@@ -685,7 +904,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             {
                 if (Queued.Deadline <= Now)
                     Finish(Queued, NTSTATUS.STATUS_TIMEOUT);
-                else if (TryTake(Queued.Owner, Queued.Records, Queued.All, out NTSTATUS Status))
+                else if (TryTake(Queued.Owner, Queued.ThreadSequence, Queued.Records, Queued.All, out NTSTATUS Status))
                     Finish(Queued, Status);
             }
         }
@@ -708,7 +927,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             }
         }
 
-        private static bool TryTake(in SharedOwner Caller, Record[] Found, bool All, out NTSTATUS Status)
+        private static bool TryTake(in SharedOwner Caller, ulong ThreadSequence, Record[] Found, bool All, out NTSTATUS Status)
         {
             Status = NTSTATUS.STATUS_SUCCESS;
             for (int Index = 0; Index < Found.Length; Index++)
@@ -727,7 +946,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                     if (!CanTake(Found[Index], Caller))
                         continue;
 
-                    Status = Take(Found[Index], Caller) ? NTSTATUS.STATUS_ABANDONED_WAIT_0 + (uint)Index : (NTSTATUS)(uint)Index;
+                    Status = Take(Found[Index], Caller, ThreadSequence) ? NTSTATUS.STATUS_ABANDONED_WAIT_0 + (uint)Index : (NTSTATUS)(uint)Index;
                     return true;
                 }
 
@@ -743,7 +962,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             int AbandonedIndex = -1;
             for (int Index = 0; Index < Found.Length; Index++)
             {
-                if (Take(Found[Index], Caller) && AbandonedIndex < 0)
+                if (Take(Found[Index], Caller, ThreadSequence) && AbandonedIndex < 0)
                     AbandonedIndex = Index;
             }
 
@@ -754,15 +973,25 @@ namespace Brovan.Core.Emulation.OS.Windows
         private static bool IsThread(QueuedWait Queued, uint ThreadId, ulong ThreadSequence)
             => Queued.Owner.ThreadId == ThreadId && (Queued.ThreadSequence == 0 || Queued.ThreadSequence == ThreadSequence);
 
-        private static bool CanTake(Record Found, in SharedOwner Caller) => Found.Recursion == 0 || IsOwner(Found, Caller);
+        private static bool CanTake(Record Found, in SharedOwner Caller)
+            => Found.Kind == SharedObjectKind.Event ? Found.Signaled : Found.Recursion == 0 || IsOwner(Found, Caller);
 
-        // Abandonment is reported once, to the first owner after it.
-        private static bool Take(Record Found, in SharedOwner Caller)
+        // Abandonment is reported once, to the first owner after it. NT: a wait takes an auto-reset event, and a manual-reset
+        // event stays set.
+        private static bool Take(Record Found, in SharedOwner Caller, ulong ThreadSequence)
         {
+            if (Found.Kind == SharedObjectKind.Event)
+            {
+                if (!Found.ManualReset)
+                    Found.Signaled = false;
+                return false;
+            }
+
             bool WasAbandoned = Found.Abandoned;
             if (Found.Recursion == 0)
             {
                 Found.Owner = Caller;
+                Found.OwnerSequence = ThreadSequence;
                 Found.Abandoned = false;
             }
 
@@ -775,19 +1004,23 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         private static int SignalState(Record Found) => Found.Recursion == 0 ? 1 : 1 - Found.Recursion;
 
-        private bool TryResolve(ReadOnlySpan<(int Id, uint Generation)> Objects, out Record[] Found)
+        // A process element is refused here until the home decides waits that hold a process.
+        private NTSTATUS TryResolve(in MemberIncarnation Caller, ReadOnlySpan<SharedElement> Objects, out Record[] Found)
         {
             Found = new Record[Objects.Length];
             for (int Index = 0; Index < Objects.Length; Index++)
             {
+                if (Objects[Index].Kind == SharedObjectKind.Process)
+                    return NTSTATUS.STATUS_NOT_SUPPORTED;
+
                 Record? Each = Get(Objects[Index].Id, Objects[Index].Generation);
-                if (Each == null)
-                    return false;
+                if (Each == null || Each.Kind != Objects[Index].Kind || (Each.Kind == SharedObjectKind.Event && !Each.Holders.Contains(Caller)))
+                    return NTSTATUS.STATUS_INVALID_HANDLE;
 
                 Found[Index] = Each;
             }
 
-            return true;
+            return NTSTATUS.STATUS_SUCCESS;
         }
 
         private Record? Find(string Name, bool IgnoreCase)
@@ -818,9 +1051,9 @@ namespace Brovan.Core.Emulation.OS.Windows
             return State;
         }
 
-        private Record Allocate(SharedObjectKind Kind, string Name)
+        private Record Allocate(SharedObjectKind Kind, string Name, bool Indexed)
         {
-            Record Created = new Record { Kind = Kind, Name = Name, Indexed = true };
+            Record Created = new Record { Kind = Kind, Name = Name, Indexed = Indexed };
             if (FreeIds.Count > 0)
             {
                 Created.Id = FreeIds.Pop();
@@ -833,6 +1066,8 @@ namespace Brovan.Core.Emulation.OS.Windows
             }
 
             Created.Generation = Generations.TryGetValue(Created.Id, out uint Last) ? Last + 1 : GenerationBase + 1;
+            if (!Indexed)
+                return Created;
 
             if (!Names.TryGetValue(Name, out List<Record>? Spellings))
             {

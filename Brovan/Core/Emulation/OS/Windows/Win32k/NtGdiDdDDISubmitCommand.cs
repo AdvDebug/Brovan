@@ -83,6 +83,10 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 return NTSTATUS.STATUS_SUCCESS;
             }
 
+            // An event becomes shared only under KernelLock, so no mark fails after both checks.
+            if (Start is { IsShared: true } || Finish is { IsShared: true } || Start?.TryMarkUsedLocally() == false || Finish?.TryMarkUsedLocally() == false)
+                return NTSTATUS.STATUS_NOT_SUPPORTED;
+
             return Process.Gpu.TryEnqueue(Instance, Context, new DxgkSubmitPacket { Start = Start, Finish = Finish })
                 ? NTSTATUS.STATUS_SUCCESS
                 : NTSTATUS.STATUS_NO_MEMORY;

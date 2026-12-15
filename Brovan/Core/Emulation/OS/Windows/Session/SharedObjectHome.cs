@@ -47,7 +47,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         internal static bool IsHome => Volatile.Read(ref _table) != null;
 
-        internal static bool Serves(SessionOperation Operation) => Operation >= SessionOperation.ObjectCreateOrOpen && Operation <= SessionOperation.ObjectThreadEnd;
+        internal static bool Serves(SessionOperation Operation) => Operation >= SessionOperation.ObjectCreateOrOpen && Operation <= SessionOperation.ObjectEndLaunch;
 
         // Without the session lock. The generation read twice rejects a word that changed under the read.
         internal static bool TryReadHome(out MemberIncarnation Home, out uint ProcessId, out uint State, out ulong Generation)
@@ -260,6 +260,15 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (Table == null || Sender.Slot < 0)
                 return NTSTATUS.STATUS_RETRY;
 
+            return Serve(Table, Sender, Operation, Address, Argument, Input, Output, out Result, out OutputLength);
+        }
+
+        // Through the mailbox Input and Output are one buffer, so each case reads all of its input before it writes.
+        internal static NTSTATUS Serve(SharedObjectTable Table, in MemberIncarnation Sender, SessionOperation Operation, ulong Address, ulong Argument,
+            ReadOnlySpan<byte> Input, Span<byte> Output, out ulong Result, out int OutputLength)
+        {
+            Result = 0;
+            OutputLength = 0;
             if (Input.Length < 8)
                 return NTSTATUS.STATUS_INVALID_PARAMETER;
 
@@ -268,7 +277,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             int Id = (int)Address;
             uint Generation = (uint)Argument;
 
-            // A wait, its cancel and a thread end name no record. Their address is the creation sequence of the caller's thread.
+            // A create, a wait, its cancel and a thread end name no record. Their address is the creation sequence of the caller's thread.
             ulong ThreadSequence = Address;
 
             switch (Operation)
@@ -279,11 +288,12 @@ namespace Brovan.Core.Emulation.OS.Windows
                             out string? Shadow))
                         return NTSTATUS.STATUS_INVALID_PARAMETER;
 
-                    NTSTATUS Status = Table.CreateOrOpen(Caller, Kind, Name, IgnoreCase, Disposition, InitialOwner, out int Created, out uint CreatedGeneration,
-                        out ulong Reservation);
+                    NTSTATUS Status = Table.CreateOrOpen(Caller, ThreadSequence, Kind, Name, IgnoreCase, Disposition, InitialOwner, out int Created,
+                        out uint CreatedGeneration, out ulong Reservation);
                     if (Status == NTSTATUS.STATUS_OBJECT_NAME_NOT_FOUND && Shadow != null && Disposition == SharedDisposition.Open)
                     {
-                        Status = Table.CreateOrOpen(Caller, Kind, Shadow, IgnoreCase, Disposition, InitialOwner, out Created, out CreatedGeneration, out Reservation);
+                        Status = Table.CreateOrOpen(Caller, ThreadSequence, Kind, Shadow, IgnoreCase, Disposition, InitialOwner, out Created, out CreatedGeneration,
+                            out Reservation);
                         Result = 1;
                     }
 
@@ -349,11 +359,11 @@ namespace Brovan.Core.Emulation.OS.Windows
                 case SessionOperation.ObjectTryWait:
                 case SessionOperation.ObjectWait:
                 {
-                    if (!TryReadObjects(Body, out bool All, out ulong Sequence, out long Deadline, out (int Id, uint Generation)[] Objects))
+                    if (!TryReadObjects(Body, out bool All, out ulong Sequence, out long Deadline, out SharedElement[] Objects))
                         return NTSTATUS.STATUS_INVALID_PARAMETER;
 
                     if (Operation == SessionOperation.ObjectTryWait)
-                        return Table.TryWait(Caller, Objects, All);
+                        return Table.TryWait(Caller, ThreadSequence, Objects, All);
 
                     NTSTATUS Status = Table.Wait(Caller, ThreadSequence, Sequence, Objects, All, Deadline);
                     if (Status == NTSTATUS.STATUS_PENDING && Deadline < Volatile.Read(ref _nextExpiry))
@@ -385,6 +395,108 @@ namespace Brovan.Core.Emulation.OS.Windows
 
                 case SessionOperation.ObjectThreadEnd:
                     Table.ThreadEnd(Sender, Caller.ThreadId, ThreadSequence);
+                    return NTSTATUS.STATUS_SUCCESS;
+
+                // The result is the state before the request, which NtSetEvent and NtResetEvent report.
+                case SessionOperation.ObjectSetEvent:
+                case SessionOperation.ObjectResetEvent:
+                {
+                    NTSTATUS Status = Table.SetEvent(Sender, Id, Generation, Operation == SessionOperation.ObjectSetEvent, out bool Previous);
+                    Result = Previous ? 1UL : 0UL;
+                    return Status;
+                }
+
+                // The records start unsignalled. The sender sets the state of each one next.
+                case SessionOperation.ObjectPublish:
+                {
+                    if (Body.Length < LaunchHeaderBytes)
+                        return NTSTATUS.STATUS_INVALID_PARAMETER;
+
+                    int Count = BinaryPrimitives.ReadInt32LittleEndian(Body);
+                    if (Count <= 0 || Count > MaxLaunchEvents || Count > Body.Length - LaunchHeaderBytes)
+                        return NTSTATUS.STATUS_INVALID_PARAMETER;
+                    if (Output.Length < Count * RecordBytes)
+                        return NTSTATUS.STATUS_BUFFER_TOO_SMALL;
+
+                    bool[] ManualReset = new bool[Count];
+                    for (int Index = 0; Index < Count; Index++)
+                        ManualReset[Index] = Body[LaunchHeaderBytes + Index] != 0;
+
+                    for (int Index = 0; Index < Count; Index++)
+                    {
+                        Table.CreateEvent(Sender, ManualReset[Index], false, out int Created, out uint CreatedGeneration);
+                        EncodeRecord(Output.Slice(Index * RecordBytes), Created, CreatedGeneration);
+                    }
+
+                    OutputLength = Count * RecordBytes;
+                    Result = Table.Epoch;
+                    return NTSTATUS.STATUS_SUCCESS;
+                }
+
+                // The address is the spawn token of the launch, and the argument is the deadline of its tickets.
+                case SessionOperation.ObjectExport:
+                {
+                    if (!TryReadCount(Body, RecordBytes, out int Count))
+                        return NTSTATUS.STATUS_INVALID_PARAMETER;
+                    if (Output.Length < Count * TicketBytes)
+                        return NTSTATUS.STATUS_BUFFER_TOO_SMALL;
+
+                    SharedElement[] Events = new SharedElement[Count];
+                    for (int Index = 0; Index < Count; Index++)
+                    {
+                        ReadOnlySpan<byte> Entry = Body.Slice(LaunchHeaderBytes + Index * RecordBytes);
+                        Events[Index] = new SharedElement(SharedObjectKind.Event, BinaryPrimitives.ReadInt32LittleEndian(Entry),
+                            BinaryPrimitives.ReadUInt32LittleEndian(Entry.Slice(4)));
+                    }
+
+                    long Deadline = (long)Argument;
+                    ulong[] Issued = new ulong[Count];
+                    NTSTATUS Status = Table.Export(Sender, (uint)Address, Deadline, Events, Issued);
+                    if (Status != NTSTATUS.STATUS_SUCCESS)
+                        return Status;
+
+                    for (int Index = 0; Index < Count; Index++)
+                        BinaryPrimitives.WriteUInt64LittleEndian(Output.Slice(Index * TicketBytes), Issued[Index]);
+
+                    if (Deadline < Volatile.Read(ref _nextExpiry))
+                        Volatile.Write(ref _nextExpiry, Deadline);
+                    OutputLength = Count * TicketBytes;
+                    Result = Table.Epoch;
+                    return NTSTATUS.STATUS_SUCCESS;
+                }
+
+                // The address is the spawn token of the launch that started the sender. Each entry answers its own status.
+                case SessionOperation.ObjectRedeem:
+                {
+                    if (!TryReadCount(Body, RedeemBytes, out int Count))
+                        return NTSTATUS.STATUS_INVALID_PARAMETER;
+                    if (Output.Length < Count * 4)
+                        return NTSTATUS.STATUS_BUFFER_TOO_SMALL;
+
+                    // The session lock is never waited for under KernelLock, so the sender asks again.
+                    using (SessionLock Lock = GuestSession.TryAcquire())
+                    {
+                        if (!Lock.Held)
+                            return NTSTATUS.STATUS_RETRY;
+                        if (!GuestSession.IsLaunchedLocked(Sender, (uint)Address))
+                            return NTSTATUS.STATUS_ACCESS_DENIED;
+                    }
+
+                    for (int Index = 0; Index < Count; Index++)
+                    {
+                        ReadOnlySpan<byte> Entry = Body.Slice(LaunchHeaderBytes + Index * RedeemBytes);
+                        NTSTATUS Each = Table.Redeem(Sender, (uint)Address, BinaryPrimitives.ReadUInt64LittleEndian(Entry),
+                            BinaryPrimitives.ReadInt32LittleEndian(Entry.Slice(8)), BinaryPrimitives.ReadUInt32LittleEndian(Entry.Slice(12)));
+                        BinaryPrimitives.WriteUInt32LittleEndian(Output.Slice(Index * 4), (uint)Each);
+                    }
+
+                    OutputLength = Count * 4;
+                    Result = Table.Epoch;
+                    return NTSTATUS.STATUS_SUCCESS;
+                }
+
+                case SessionOperation.ObjectEndLaunch:
+                    Table.EndLaunch(Sender, (uint)Address);
                     return NTSTATUS.STATUS_SUCCESS;
             }
 
@@ -440,9 +552,35 @@ namespace Brovan.Core.Emulation.OS.Windows
             return true;
         }
 
-        internal static int EncodeObjects(Span<byte> Destination, bool All, ulong Sequence, long Deadline, ReadOnlySpan<(int Id, uint Generation)> Objects)
+        // The requests of a launch start with the count of their entries. One request holds every shared event of a launch.
+        internal const int LaunchHeaderBytes = 8;
+        internal const int RecordBytes = 8;
+        internal const int TicketBytes = 8;
+        internal const int RedeemBytes = 16;
+        internal const int MaxLaunchEvents = 1024;
+
+        internal static void EncodeRecord(Span<byte> Destination, int Id, uint Generation)
         {
-            int Needed = 24 + Objects.Length * 8;
+            BinaryPrimitives.WriteInt32LittleEndian(Destination, Id);
+            BinaryPrimitives.WriteUInt32LittleEndian(Destination.Slice(4), Generation);
+        }
+
+        private static bool TryReadCount(ReadOnlySpan<byte> Body, int EntryBytes, out int Count)
+        {
+            Count = Body.Length < LaunchHeaderBytes ? 0 : BinaryPrimitives.ReadInt32LittleEndian(Body);
+            return Count > 0 && Count <= MaxLaunchEvents && Count <= (Body.Length - LaunchHeaderBytes) / EntryBytes;
+        }
+
+        internal const int ObjectsHeaderBytes = 24;
+        internal const int ElementBytes = 32;
+        internal const int MaxWaitObjects = 64;
+
+        internal static int ObjectsSize(int Count) => ObjectsHeaderBytes + Count * ElementBytes;
+
+        // An element is its type, then the id and generation of a record, or the cell and incarnation of a process.
+        internal static int EncodeObjects(Span<byte> Destination, bool All, ulong Sequence, long Deadline, ReadOnlySpan<SharedElement> Objects)
+        {
+            int Needed = ObjectsSize(Objects.Length);
             if (Destination.Length < Needed)
                 return -1;
 
@@ -453,8 +591,15 @@ namespace Brovan.Core.Emulation.OS.Windows
             BinaryPrimitives.WriteInt64LittleEndian(Destination.Slice(16), Deadline);
             for (int Index = 0; Index < Objects.Length; Index++)
             {
-                BinaryPrimitives.WriteInt32LittleEndian(Destination.Slice(24 + Index * 8), Objects[Index].Id);
-                BinaryPrimitives.WriteUInt32LittleEndian(Destination.Slice(28 + Index * 8), Objects[Index].Generation);
+                Span<byte> Element = Destination.Slice(ObjectsHeaderBytes + Index * ElementBytes, ElementBytes);
+                SharedElement Each = Objects[Index];
+                bool IsProcess = Each.Kind == SharedObjectKind.Process;
+                Element.Clear();
+                Element[0] = (byte)Each.Kind;
+                BinaryPrimitives.WriteInt32LittleEndian(Element.Slice(4), IsProcess ? Each.Cell : Each.Id);
+                BinaryPrimitives.WriteUInt32LittleEndian(Element.Slice(8), IsProcess ? (uint)Each.Member.Slot : Each.Generation);
+                BinaryPrimitives.WriteUInt64LittleEndian(Element.Slice(16), Each.Member.Holder);
+                BinaryPrimitives.WriteUInt64LittleEndian(Element.Slice(24), Each.Member.Epoch);
             }
 
             return Needed;
@@ -502,26 +647,47 @@ namespace Brovan.Core.Emulation.OS.Windows
             return Kind == SharedObjectKind.Mutex && Disposition <= SharedDisposition.Open;
         }
 
-        private static bool TryReadObjects(ReadOnlySpan<byte> Body, out bool All, out ulong Sequence, out long Deadline, out (int Id, uint Generation)[] Objects)
+        internal static bool TryReadObjects(ReadOnlySpan<byte> Body, out bool All, out ulong Sequence, out long Deadline, out SharedElement[] Objects)
         {
             All = false;
             Sequence = 0;
             Deadline = 0;
-            Objects = Array.Empty<(int, uint)>();
-            if (Body.Length < 24)
+            Objects = Array.Empty<SharedElement>();
+            if (Body.Length < ObjectsHeaderBytes)
                 return false;
 
             int Count = BinaryPrimitives.ReadInt32LittleEndian(Body.Slice(4));
-            if (Count <= 0 || Count > 64 || Count > (Body.Length - 24) / 8)
+            if (Count <= 0 || Count > MaxWaitObjects || Count > (Body.Length - ObjectsHeaderBytes) / ElementBytes)
                 return false;
+
+            SharedElement[] Read = new SharedElement[Count];
+            for (int Index = 0; Index < Count; Index++)
+            {
+                ReadOnlySpan<byte> Element = Body.Slice(ObjectsHeaderBytes + Index * ElementBytes, ElementBytes);
+                SharedObjectKind Kind = (SharedObjectKind)Element[0];
+                int First = BinaryPrimitives.ReadInt32LittleEndian(Element.Slice(4));
+                uint Second = BinaryPrimitives.ReadUInt32LittleEndian(Element.Slice(8));
+                switch (Kind)
+                {
+                    case SharedObjectKind.Mutex:
+                    case SharedObjectKind.Event:
+                        Read[Index] = new SharedElement(Kind, First, Second);
+                        break;
+
+                    case SharedObjectKind.Process:
+                        Read[Index] = SharedElement.Process(new MemberIncarnation((int)Second, BinaryPrimitives.ReadUInt64LittleEndian(Element.Slice(16)),
+                            BinaryPrimitives.ReadUInt64LittleEndian(Element.Slice(24))), First);
+                        break;
+
+                    default:
+                        return false;
+                }
+            }
 
             All = Body[0] != 0;
             Sequence = BinaryPrimitives.ReadUInt64LittleEndian(Body.Slice(8));
             Deadline = BinaryPrimitives.ReadInt64LittleEndian(Body.Slice(16));
-            Objects = new (int, uint)[Count];
-            for (int Index = 0; Index < Count; Index++)
-                Objects[Index] = (BinaryPrimitives.ReadInt32LittleEndian(Body.Slice(24 + Index * 8)), BinaryPrimitives.ReadUInt32LittleEndian(Body.Slice(28 + Index * 8)));
-
+            Objects = Read;
             return true;
         }
 

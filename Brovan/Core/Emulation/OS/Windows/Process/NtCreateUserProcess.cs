@@ -163,6 +163,13 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (Started != null)
                 return Finish(Instance, Started.Result);
 
+            Task<LaunchPublication> Published = Instance.WinHelper.TakeRetriedHostWork<Task<LaunchPublication>>();
+            if (Published != null)
+            {
+                Published.Result.Dropped = null;
+                return Published.Result.Resume(Published.Result);
+            }
+
             ulong ProcessParameters = Instance.WinHelper.GetArg(8);
             ulong AttributeList = Instance.WinHelper.GetArg(10);
 
@@ -201,6 +208,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (ListStatus != NTSTATUS.STATUS_SUCCESS)
                 return ListStatus;
 
+            bool Admitted = false;
             try
             {
                 if (HandleList.Array != null && !InheritHandles)
@@ -225,25 +233,67 @@ namespace Brovan.Core.Emulation.OS.Windows
                     return TokenStatus;
 
                 uint HardErrorMode = ReadErrorMode(Instance, Attributes);
-                List<HeldHandle> Holds = new List<HeldHandle>();
-                GuestProcessLauncher.InheritRecordBuilder InheritRecordFor = (uint ImageSubsystem, byte[] Identity, out NTSTATUS Refusal) => ProcessInheritance.Build(
-                    Instance, ProcessParameters, Environment, InheritHandles, HandleList, StdHandleState, StdHandleSubsystem, ImageSubsystem, Identity, HardErrorMode,
-                    StartSuspended, Instance.WinHelper.PID, Instance.WinHelper.Background, Holds, out Refusal);
 
-                if (!GuestProcessLauncher.TryBeginLaunch(Instance, ProcessParameters, ImageNameHint, StartSuspended, ProcessFlags, Launch.AssignPrimary(0), InheritRecordFor, Holds, out GuestProcessLauncher.PendingLaunch Pending, out NTSTATUS Status))
-                    return Status;
+                // A launch that fails these checks shares nothing.
+                if (!GuestProcessLauncher.TryAdmitLaunch(Instance, ProcessParameters, ImageNameHint, StartSuspended, Launch.AssignPrimary(0), out LaunchRequest Request,
+                        out LaunchAdmission Admission, out NTSTATUS AdmitStatus))
+                    return AdmitStatus;
 
-                Pending.Outputs = new CreatorOutputs(ProcessHandleFlags, ThreadHandleFlags, ClientIdOutput, ImageInformationOutput);
-                if (Instance.WinHelper.TryRetrySyscallWhenDone(Pending.Startup))
+                Admitted = true;
+
+                // The rest runs now, or when the tickets of the shared events are here. Then it reads only the standard handles from guest memory again.
+                NTSTATUS Start(ArraySegment<ulong> Listed, LaunchPublication Publication)
+                {
+                    List<HeldHandle> Holds = new List<HeldHandle>();
+                    GuestProcessLauncher.InheritRecordBuilder InheritRecordFor = (uint ImageSubsystem, byte[] Identity, out NTSTATUS Refusal) => ProcessInheritance.Build(
+                        Instance, ProcessParameters, Environment, InheritHandles, Listed, StdHandleState, StdHandleSubsystem, ImageSubsystem, Identity, HardErrorMode,
+                        StartSuspended, Instance.WinHelper.PID, Instance.WinHelper.Background, Holds, Publication, out Refusal);
+
+                    if (!GuestProcessLauncher.TryBeginLaunch(Instance, Request with { SpawnToken = Publication?.SpawnToken ?? 0 }, Admission, ProcessFlags, InheritRecordFor, Holds,
+                            out GuestProcessLauncher.PendingLaunch Pending, out NTSTATUS Status))
+                    {
+                        Publication?.End(Instance);
+                        return Status;
+                    }
+
+                    Pending.Outputs = new CreatorOutputs(ProcessHandleFlags, ThreadHandleFlags, ClientIdOutput, ImageInformationOutput);
+                    Pending.Publication = Publication;
+                    if (Instance.WinHelper.TryRetrySyscallWhenDone(Pending.Startup))
+                        return NTSTATUS.STATUS_PENDING;
+
+                    Pending.ReleaseHolds();
+                    Pending.Drop();
+                    GuestProcessLauncher.Abandon(Pending.Started);
+                    Publication?.End(Instance);
+                    return NTSTATUS.STATUS_UNSUCCESSFUL;
+                }
+
+                List<IHandleObject> Selected = new List<IHandleObject>();
+                LaunchPublication Carried = ProcessInheritance.TrySelectObjects(Instance, ProcessParameters, InheritHandles, HandleList, StdHandleState, Selected)
+                    ? LaunchPublication.TryBegin(Instance, Selected)
+                    : null;
+                if (Carried == null)
+                {
+                    Admitted = false;
+                    return Start(HandleList, null);
+                }
+
+                // The rented list goes back when this call returns, so the second run reads a copy.
+                ArraySegment<ulong> Kept = HandleList.Array != null ? new ArraySegment<ulong>(HandleList.ToArray()) : default;
+                Carried.Resume = Publication => Start(Kept, Publication);
+                Carried.Dropped = GuestProcessLauncher.CancelAdmission;
+                Admitted = false;
+                if (Instance.WinHelper.TryRetrySyscallWhenDone(Carried.Done))
                     return NTSTATUS.STATUS_PENDING;
 
-                Pending.ReleaseHolds();
-                Pending.Drop();
-                GuestProcessLauncher.Abandon(Pending.Started);
+                ((IAbandonableWork)Carried).Abandon();
                 return NTSTATUS.STATUS_UNSUCCESSFUL;
             }
             finally
             {
+                if (Admitted)
+                    GuestProcessLauncher.CancelAdmission();
+
                 if (HandleList.Array != null)
                     ArrayPool<ulong>.Shared.Return(HandleList.Array);
             }
@@ -259,7 +309,9 @@ namespace Brovan.Core.Emulation.OS.Windows
             bool Is64 = Instance._binary.Architecture == BinaryArchitecture.x64;
             int PointerSize = Instance.WinHelper.PointerSize;
 
-            if (!GuestProcessLauncher.TryFinishLaunch(Instance, Pending, out WinProcess Process, out NTSTATUS Status))
+            bool Finished = GuestProcessLauncher.TryFinishLaunch(Instance, Pending, out WinProcess Process, out NTSTATUS Status);
+            Pending.Publication?.End(Instance);
+            if (!Finished)
                 return Status;
 
             WinRemoteThread Thread = new WinRemoteThread

@@ -151,5 +151,46 @@ namespace Brovan.Tests
         {
             Assert.Equal(9ul, SharedObjectClient.ApplyCollected(null, ReadOnlySpan<byte>.Empty, 9, (_, _) => true));
         }
+
+        [Fact]
+        public void AWaitRequestKeepsTheTypeOfEveryElement()
+        {
+            SharedElement[] Objects =
+            {
+                new SharedElement(SharedObjectKind.Mutex, 3, 0x100001),
+                new SharedElement(SharedObjectKind.Event, 4, 0x100002),
+                SharedElement.Process(new MemberIncarnation(5, 0x1122334455667788, 0x99AABBCCDDEEFF00), 7),
+            };
+            byte[] Body = new byte[SharedObjectHome.ObjectsSize(Objects.Length)];
+            Assert.Equal(Body.Length, SharedObjectHome.EncodeObjects(Body, true, 42, 9000, Objects));
+
+            Assert.True(SharedObjectHome.TryReadObjects(Body, out bool All, out ulong Sequence, out long Deadline, out SharedElement[] Read));
+            Assert.True(All);
+            Assert.Equal(42ul, Sequence);
+            Assert.Equal(9000, Deadline);
+            Assert.Equal(Objects, Read);
+        }
+
+        [Fact]
+        public void AWaitRequestWithAnUnknownElementTypeIsRefused()
+        {
+            SharedElement[] Objects = { new SharedElement(SharedObjectKind.Mutex, 3, 0x100001) };
+            byte[] Body = new byte[SharedObjectHome.ObjectsSize(1)];
+            SharedObjectHome.EncodeObjects(Body, false, 1, 0, Objects);
+            Body[SharedObjectHome.ObjectsHeaderBytes] = 0;
+            Assert.False(SharedObjectHome.TryReadObjects(Body, out _, out _, out _, out _));
+            Body[SharedObjectHome.ObjectsHeaderBytes] = 9;
+            Assert.False(SharedObjectHome.TryReadObjects(Body, out _, out _, out _, out _));
+        }
+
+        [Fact]
+        public void AWaitRequestCutShortIsRefused()
+        {
+            SharedElement[] Objects = { new SharedElement(SharedObjectKind.Event, 3, 1), new SharedElement(SharedObjectKind.Event, 4, 1) };
+            byte[] Body = new byte[SharedObjectHome.ObjectsSize(2)];
+            SharedObjectHome.EncodeObjects(Body, false, 1, 0, Objects);
+            Assert.False(SharedObjectHome.TryReadObjects(Body.AsSpan(0, Body.Length - 1), out _, out _, out _, out _));
+            Assert.Equal(-1, SharedObjectHome.EncodeObjects(Body.AsSpan(0, Body.Length - 1), false, 1, 0, Objects));
+        }
     }
 }

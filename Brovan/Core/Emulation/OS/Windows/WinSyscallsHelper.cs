@@ -884,7 +884,13 @@ namespace Brovan.Core.Emulation.OS.Windows
                 Event = Found;
             }
 
-            Event.MarkUsedLocally();
+            if (!Event.TryMarkUsedLocally())
+            {
+                State.DropIoEvent();
+                Event = null;
+                return NTSTATUS.STATUS_NOT_SUPPORTED;
+            }
+
             Event.SetState(false);
             State.IoEvent = Event;
             return NTSTATUS.STATUS_SUCCESS;
@@ -12639,18 +12645,19 @@ namespace Brovan.Core.Emulation.OS.Windows
             KernelLock,
         }
 
-        // What the last close of an object runs. The type and IsNamed do not change once the object is published.
+        // What the last close of an object runs. The type and IsNamed do not change once the object is published. An event
+        // can become shared after this answer, so a close that used the answer reads IsShared again after its removal.
         internal static CloseTail ClassifyClose(IHandleObject Object) => Object switch
         {
-            WinEvent { IsNamed: false } or WinSemaphore { IsNamed: false } => CloseTail.None,
+            WinEvent { IsNamed: false, IsShared: false } or WinSemaphore { IsNamed: false } => CloseTail.None,
             _ => CloseTail.KernelLock,
         };
 
         // False when the handle now names another object, which the caller closes under KernelLock.
-        internal bool TryCloseResolved(ulong Handle, IHandleObject Expected, out NTSTATUS Status)
+        internal bool TryCloseResolved(ulong Handle, IHandleObject Expected, out NTSTATUS Status, out bool LastHandle)
         {
             Status = NTSTATUS.STATUS_SUCCESS;
-            switch (HandleManager.TryRemoveHandle(Handle, Expected))
+            switch (HandleManager.TryRemoveHandle(Handle, Expected, out LastHandle))
             {
                 case HandleManager.Removal.Removed:
                     return true;
@@ -12756,6 +12763,10 @@ namespace Brovan.Core.Emulation.OS.Windows
 
                 case WinMutex Mutex:
                     WinMutexes.Remove(Mutex);
+                    break;
+
+                case WinEvent { IsShared: true } Event:
+                    SharedObjectClient.Closed(Emulator, Event);
                     break;
 
                 case WinPort Port:

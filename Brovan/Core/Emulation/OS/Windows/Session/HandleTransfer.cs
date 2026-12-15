@@ -12,6 +12,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         private const byte KindHostStream = 5;
         private const byte KindSection = 6;
         private const byte KindUncarried = 7;
+        private const byte KindSharedEvent = 8;
 
         private const uint SecImage = 0x01000000;
 
@@ -156,6 +157,17 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         internal static void WriteUncarried(BinaryWriter Writer, ulong Handle, HandleEntry Entry) => WriteHeader(Writer, Handle, Entry, KindUncarried);
 
+        // Only a launch record carries this kind, because its ticket names the launch.
+        internal static void WriteSharedEvent(BinaryWriter Writer, ulong Handle, HandleEntry Entry, WinEvent Event, SharedEventKey Key, ulong Ticket)
+        {
+            WriteHeader(Writer, Handle, Entry, KindSharedEvent);
+            Writer.Write(Event.EventType);
+            Writer.Write(Key.RecordId);
+            Writer.Write(Key.RecordGeneration);
+            Writer.Write(Key.TableEpoch);
+            Writer.Write(Ticket);
+        }
+
         private static void WriteHeader(BinaryWriter Writer, ulong Handle, HandleEntry Entry, byte Kind)
         {
             Writer.Write(Handle);
@@ -191,7 +203,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 RecordHandle = Reader.ReadUInt64();
                 Access = (AccessMask)Reader.ReadUInt32();
                 Flags = (ObjectHandleFlags)Reader.ReadUInt32();
-                Object = ReadObject(Emulator, Helper, Reader, RecordHandle, Access);
+                Object = ReadObject(Emulator, Helper, Reader, RecordHandle, Access, Placement);
             }
             catch (Exception Error) when (Error is EndOfStreamException || Error is IOException || Error is FormatException || Error is ArgumentException)
             {
@@ -210,7 +222,8 @@ namespace Brovan.Core.Emulation.OS.Windows
         }
 
         // Each kind reads all of its fields before it takes anything, so a damaged record leaves nothing behind.
-        private static IHandleObject? ReadObject(BinaryEmulator Emulator, WinSysHelper Helper, BinaryReader Reader, ulong Handle, AccessMask Access)
+        private static IHandleObject? ReadObject(BinaryEmulator Emulator, WinSysHelper Helper, BinaryReader Reader, ulong Handle, AccessMask Access,
+            Placement Placement)
         {
             byte Kind = Reader.ReadByte();
             WinFile File;
@@ -310,6 +323,17 @@ namespace Brovan.Core.Emulation.OS.Windows
 
                 case KindSection:
                     return ReadSection(Emulator, Helper, Reader, Handle);
+
+                case KindSharedEvent:
+                {
+                    uint EventType = Reader.ReadUInt32();
+                    SharedEventKey Key = new SharedEventKey(Reader.ReadInt32(), Reader.ReadUInt32(), Reader.ReadUInt64());
+                    ulong Ticket = Reader.ReadUInt64();
+                    if (EventType > 1 || Ticket == 0 || Placement != Placement.AtRecordValue)
+                        throw new FormatException("a shared event outside a launch record, or with an unknown type");
+
+                    return SharedEventLaunch.Adopt(Helper, EventType, Key, Ticket, Handle);
+                }
 
                 default:
                     throw new FormatException($"unknown handle kind {Kind}");

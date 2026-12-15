@@ -38,8 +38,17 @@ namespace Brovan.Core.Emulation.OS.Windows
             IHandleObject? Resolved = Instance.WinHelper.TakeResolvedObject<IHandleObject>(Handle);
             if (Resolved != null)
             {
-                if (Instance.WinHelper.TryCloseResolved(Handle, Resolved, out NTSTATUS Status))
+                if (Instance.WinHelper.TryCloseResolved(Handle, Resolved, out NTSTATUS Status, out bool LastHandle))
+                {
+                    // A launch made the event shared after this call resolved its domain, so the home hears of the close.
+                    if (LastHandle && Resolved is WinEvent { IsShared: true } Shared)
+                    {
+                        using RankedLock.Scope Scope = Instance.EnterKernelLockScope();
+                        SharedObjectClient.Closed(Instance, Shared);
+                    }
+
                     return Status;
+                }
 
                 if (!Instance.KernelLockCovered)
                     WindowsGuest.SyscallDomainStats.FellBack(WindowsGuest.SyscallDomainStats.Reason.HandleChanged);

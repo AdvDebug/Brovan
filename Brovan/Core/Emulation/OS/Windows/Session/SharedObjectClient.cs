@@ -139,7 +139,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         private static readonly List<EmulatedThread> EndedThreads = new List<EmulatedThread>();
         private static RemoteGuestProcess? _homeTarget;
 
-        private static readonly SharedObjectCall.Completion Ignore = static (_, _, Status, _, _) => Status;
+        internal static readonly SharedObjectCall.Completion Ignore = static (_, _, Status, _, _) => Status;
         private static readonly Func<BinaryEmulator, SharedResult, bool> ApplyResult =
             static (Instance, Result) => Apply(Instance, Result.WaitSequence, Result.Status);
 
@@ -182,7 +182,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             ObjectHandleFlags Flags = WinSysHelper.NewHandleFlagsOf(Attributes);
             BeginName(FullName);
-            return RemoteCalls.Start(Instance, new SharedObjectCall(SessionOperation.ObjectCreateOrOpen, 0, 0, Input, OpenAnswerBytes,
+            return RemoteCalls.Start(Instance, new SharedObjectCall(SessionOperation.ObjectCreateOrOpen, CreationSequenceOf(Instance.CurrentThread), 0, Input, OpenAnswerBytes,
                 (Instance, Call, Status, Result, Answer) =>
                 {
                     try
@@ -231,6 +231,16 @@ namespace Brovan.Core.Emulation.OS.Windows
         internal static NTSTATUS Call(BinaryEmulator Instance, SessionOperation Operation, WinSharedMutex Proxy, int OutputBytes, SharedObjectCall.Completion Done)
             => RemoteCalls.Start(Instance, new SharedObjectCall(Operation, (uint)Proxy.RecordId, Proxy.RecordGeneration, Request(Instance, 0, out _), OutputBytes, Done));
 
+        internal static NTSTATUS SetEvent(BinaryEmulator Instance, SharedEventKey Key, bool Signaled, ulong PreviousStatePtr)
+            => RemoteCalls.Start(Instance, new SharedObjectCall(Signaled ? SessionOperation.ObjectSetEvent : SessionOperation.ObjectResetEvent,
+                (uint)Key.RecordId, Key.RecordGeneration, Request(Instance, 0, out _), 0, (Instance, Call, Status, Result, _) =>
+                {
+                    // NT ignores a fault on this write once the event has changed.
+                    if (Status == NTSTATUS.STATUS_SUCCESS && PreviousStatePtr != 0 && !Call.CallerGone)
+                        Instance._emulator.WriteMemory(PreviousStatePtr, (uint)Result);
+                    return Status;
+                }));
+
         // The last local handle closed. The proxy leaves this process, and the home drops its holder after every earlier request.
         internal static void Closed(BinaryEmulator Instance, WinSharedMutex Proxy)
         {
@@ -242,6 +252,16 @@ namespace Brovan.Core.Emulation.OS.Windows
                 });
             Closing[Proxy] = Call;
             RemoteCalls.Post(Instance, Call);
+        }
+
+        // A shared event has no name, so the close does not wait for the answer. A handle that arrived after the removal
+        // keeps the hold for its own last close.
+        internal static void Closed(BinaryEmulator Instance, WinEvent Event)
+        {
+            if (Event.Shared is not SharedEventKey Key || Instance.WinHelper.HandleManager.HasHandleToObject(Event))
+                return;
+
+            RemoteCalls.Post(Instance, new SharedObjectCall(SessionOperation.ObjectClose, (uint)Key.RecordId, Key.RecordGeneration, Request(Instance, 0, out _), 0, Ignore));
         }
 
         // NT: the name is gone when NtClose of the last handle returns, so the syscall parks until the home drops the holder.
@@ -304,11 +324,28 @@ namespace Brovan.Core.Emulation.OS.Windows
             int Count = 0;
             for (int Index = 0; Index < State.WaitObjectCount; Index++)
             {
-                if (State.WaitObjects[Index].Object is WinSharedMutex)
+                if (TryGetRecord(State.WaitObjects[Index].Object, out _))
                     Count++;
             }
 
             return Count;
+        }
+
+        internal static bool TryGetRecord(IHandleObject? Object, out SharedElement Record)
+        {
+            switch (Object)
+            {
+                case WinSharedMutex Proxy:
+                    Record = new SharedElement(SharedObjectKind.Mutex, Proxy.RecordId, Proxy.RecordGeneration);
+                    return true;
+
+                case WinEvent { Shared: SharedEventKey Key }:
+                    Record = new SharedElement(SharedObjectKind.Event, Key.RecordId, Key.RecordGeneration);
+                    return true;
+            }
+
+            Record = default;
+            return false;
         }
 
         // A wait on shared objects only. The home applies the deadline, so the thread parks without one.
@@ -329,22 +366,19 @@ namespace Brovan.Core.Emulation.OS.Windows
             ulong Sequence = Polling ? 0 : ++_nextWaitSequence;
 
             int Count = State.WaitObjectCount;
-            (int Id, uint Generation)[] Objects = new (int, uint)[Count];
+            SharedElement[] Objects = new SharedElement[Count];
             for (int Index = 0; Index < Count; Index++)
-            {
-                WinSharedMutex Proxy = (WinSharedMutex)State.WaitObjects[Index].Object;
-                Objects[Index] = (Proxy.RecordId, Proxy.RecordGeneration);
-            }
+                TryGetRecord(State.WaitObjects[Index].Object, out Objects[Index]);
 
             WaitEntry[] Kept = Polling ? Array.Empty<WaitEntry>() : State.WaitObjects.AsSpan(0, Count).ToArray();
             State.ClearWaitObjects();
             State.UsesSharedObjects = true;
 
-            byte[] Input = Request(Instance, Thread, 24 + Count * 8, out Span<byte> Body);
+            byte[] Input = Request(Instance, Thread, SharedObjectHome.ObjectsSize(Count), out Span<byte> Body);
             SharedObjectHome.EncodeObjects(Body, WaitAll, Sequence, HostDeadline, Objects);
 
             if (Polling)
-                return RemoteCalls.Start(Instance, new SharedObjectCall(SessionOperation.ObjectTryWait, 0, 0, Input, 0, Ignore));
+                return RemoteCalls.Start(Instance, new SharedObjectCall(SessionOperation.ObjectTryWait, State.CreationSequence, 0, Input, 0, Ignore));
 
             SharedWait Parked = new SharedWait(Sequence, Alertable, Kept);
             Waits[Sequence] = Parked;
@@ -411,7 +445,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 if (!_used)
                     return false;
 
-                if (_cancelDue || _endsDue || (_waitCount != 0 && Environment.TickCount64 >= Volatile.Read(ref _nextCheck)))
+                if (_cancelDue || _endsDue || SharedEventLaunch.EndsDue || (_waitCount != 0 && Environment.TickCount64 >= Volatile.Read(ref _nextCheck)))
                     return true;
 
                 ulong Epoch = SharedObjectHome.TableEpoch;
@@ -430,6 +464,9 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             if (_endsDue)
                 SendThreadEnds(Instance);
+
+            if (SharedEventLaunch.EndsDue)
+                SharedEventLaunch.SendEnds(Instance);
 
             ulong Epoch = SharedObjectHome.TableEpoch;
             if (Epoch != 0 && Epoch != _knownEpoch)
@@ -682,7 +719,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             return null;
         }
 
-        private static RemoteGuestProcess? FindMember(BinaryEmulator Instance, uint ProcessId, in MemberIncarnation Home)
+        internal static RemoteGuestProcess? FindMember(BinaryEmulator Instance, uint ProcessId, in MemberIncarnation Home)
         {
             foreach (WinProcess Process in Instance.WinHelper.WinProcesses)
             {

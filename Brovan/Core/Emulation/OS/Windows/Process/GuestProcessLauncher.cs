@@ -15,7 +15,10 @@ namespace Brovan.Core.Emulation.OS.Windows
     internal delegate bool GuestHostLauncher(string HostImage, string GuestArguments, string GuestDirectory, string SessionId, uint SpawnToken, int Depth);
 
     internal readonly record struct LaunchRequest(string ImagePath, string CommandLine, string CurrentDirectory, bool StartSuspended, WinToken Token,
-        List<string> EmulatorOptions, uint ParentProcessId);
+        List<string> EmulatorOptions, uint ParentProcessId, uint SpawnToken = 0);
+
+    // An admission holds one place under the session cap, until TryStart takes it or CancelAdmission gives it back.
+    internal readonly record struct LaunchAdmission(string HostImage, SECTION_IMAGE_INFORMATION ImageInformation, int Depth);
 
     // HostProcess is null when the host launcher starts the process.
     internal readonly record struct StartedProcess(Process HostProcess, uint SpawnToken, string HostImage, string InheritPath, byte[] Identity, int Depth,
@@ -25,7 +28,7 @@ namespace Brovan.Core.Emulation.OS.Windows
     internal static class ProcessInheritance
     {
         private const uint Magic = 0x48495642;
-        private const uint Version = 10;
+        private const uint Version = 11;
         private const int MaxEntries = 4096;
         private const int MaxMounts = 256;
         private const int MaxMountExclusions = 256;
@@ -134,10 +137,9 @@ namespace Brovan.Core.Emulation.OS.Windows
         /// <param name="Holds">Receives a held handle for every object in the record, which keeps it alive until the child applied it.</param>
         internal static byte[] Build(BinaryEmulator Instance, ulong ProcessParameters, byte[] Environment, bool InheritHandles, ArraySegment<ulong> HandleList,
             uint StdHandleState, uint StdHandleSubsystem, uint ImageSubsystem, byte[] Identity, uint HardErrorMode, bool StartSuspended, uint ParentProcessId,
-            bool Background, List<HeldHandle> Holds, out NTSTATUS Refusal)
+            bool Background, List<HeldHandle> Holds, LaunchPublication Publication, out NTSTATUS Refusal)
         {
             Refusal = NTSTATUS.STATUS_INVALID_PARAMETER;
-            HandleManager Handles = Instance.WinHelper.HandleManager;
             Dictionary<ulong, HandleEntry> Chosen = new Dictionary<ulong, HandleEntry>();
 
             // NT answers a request only for an image of the subsystem it names (PspSetupUserProcessAddressSpace).
@@ -145,60 +147,8 @@ namespace Brovan.Core.Emulation.OS.Windows
                 StdHandleState = 0;
 
             ulong[] Std = new ulong[3];
-            ReadStandardHandles(Instance, ProcessParameters, Std);
-
-            if (StdHandleState == StdHandleRequestDuplicate || StdHandleState == StdHandleAlwaysDuplicate)
-            {
-                if (StdHandleState == StdHandleRequestDuplicate)
-                {
-                    ulong OwnParameters = Instance.WinHelper.ReadPointer(Instance.PEB + (Instance.WinHelper.PointerSize == 8 ? 0x20UL : 0x10UL));
-                    ReadStandardHandles(Instance, OwnParameters, Std);
-                }
-
-                for (int i = 0; i < 3; i++)
-                {
-                    if (Std[i] != 0 && Handles.TryGetHandle(Std[i], out HandleEntry Entry))
-                        Chosen[Std[i] & ~3UL] = Entry;
-                }
-            }
-
-            if (InheritHandles)
-            {
-                if (HandleList.Array != null)
-                {
-                    // NT (ExDupHandleTable): entries are aligned, distinct and below the table extent. A zero entry, sorted
-                    // first, matches no handle, so the child inherits none. Otherwise every entry names an inheritable handle.
-                    Span<ulong> Listed = HandleList.AsSpan();
-                    Listed.Sort();
-                    for (int i = 0; i < Listed.Length; i++)
-                    {
-                        if ((Listed[i] & 3) != 0 || (i > 0 && Listed[i] == Listed[i - 1]))
-                            return null;
-                    }
-
-                    if (Listed[Listed.Length - 1] >= Handles.Extent)
-                        return null;
-
-                    if (Listed[0] != 0)
-                    {
-                        foreach (ulong Value in Listed)
-                        {
-                            if (!Handles.TryGetHandle(Value, out HandleEntry Entry) || (Entry.Flags & ObjectHandleFlags.Inherit) == 0)
-                                return null;
-
-                            Chosen[Value] = Entry;
-                        }
-                    }
-                }
-                else
-                {
-                    foreach (KeyValuePair<ulong, IHandleObject> Pair in Handles.SnapshotHandles())
-                    {
-                        if (Handles.TryGetHandle(Pair.Key, out HandleEntry Entry) && (Entry.Flags & ObjectHandleFlags.Inherit) != 0)
-                            Chosen[Pair.Key] = Entry;
-                    }
-                }
-            }
+            if (!TrySelect(Instance, ProcessParameters, InheritHandles, HandleList, StdHandleState, Std, Chosen))
+                return null;
 
             using MemoryStream Buffer = new MemoryStream();
             using BinaryWriter Writer = new BinaryWriter(Buffer, Encoding.UTF8);
@@ -210,6 +160,24 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             foreach (KeyValuePair<ulong, HandleEntry> Pair in Chosen)
             {
+                if (Pair.Value.Object is WinEvent Event)
+                {
+                    SharedEventKey Key = null;
+                    ulong Ticket = 0;
+                    bool Carried = Publication != null && Publication.TryGetTicket(Event, out Key, out Ticket);
+                    if (Carried)
+                        HandleTransfer.WriteSharedEvent(Writer, Pair.Key, Pair.Value, Event, Key, Ticket);
+                    else
+                        WriteEventUncarried(Instance, Writer, Pair.Key, Pair.Value, Event, IsListed(HandleList, Pair.Key));
+
+                    if (++Count > MaxEntries || Buffer.Length > MaxFileBytes)
+                        break;
+
+                    if (Carried)
+                        Holds.Add(Instance.WinHelper.Hold(Pair.Value.Object, Pair.Value.Permissions));
+                    continue;
+                }
+
                 if (!HandleTransfer.TryWrite(Instance, Writer, Pair.Key, Pair.Value, out NTSTATUS WriteRefusal))
                 {
                     if (WriteRefusal != NTSTATUS.STATUS_SUCCESS)
@@ -241,6 +209,106 @@ namespace Brovan.Core.Emulation.OS.Windows
             Writer.Write(Count);
             Refusal = NTSTATUS.STATUS_SUCCESS;
             return Buffer.ToArray();
+        }
+
+        // TrySelect sorted the list.
+        private static bool IsListed(ArraySegment<ulong> HandleList, ulong Handle) => HandleList.Array != null && HandleList.AsSpan().BinarySearch(Handle) >= 0;
+
+        private static void WriteEventUncarried(BinaryEmulator Instance, BinaryWriter Writer, ulong Handle, HandleEntry Entry, WinEvent Event, bool Listed)
+        {
+            if ((Instance.Settings.Flags & LogFlags.Issues) != 0)
+            {
+                string Reason = Event.IsNamed ? "has a name"
+                    : !Listed ? "is not in a handle list of the launch"
+                    : Event.EverUsedLocally ? "was used in this process"
+                    : "got no ticket from the home";
+                Instance.TriggerEventMessage($"[-] Event handle 0x{Handle:X} {Reason}, so the new process gets a reserved value for it.", LogFlags.Issues);
+            }
+
+            HandleTransfer.WriteUncarried(Writer, Handle, Entry);
+        }
+
+        // False for a handle list that NT refuses. The launch refuses it when it builds the record.
+        internal static bool TrySelectObjects(BinaryEmulator Instance, ulong ProcessParameters, bool InheritHandles, ArraySegment<ulong> HandleList,
+            uint StdHandleState, List<IHandleObject> Objects)
+        {
+            // Only a handle the launch names in its handle list is shared, so bulk inheritance leaves the creator's objects local.
+            if (HandleList.Array == null)
+                return true;
+
+            Dictionary<ulong, HandleEntry> Chosen = new Dictionary<ulong, HandleEntry>();
+            if (!TrySelect(Instance, ProcessParameters, InheritHandles, HandleList, StdHandleState, new ulong[3], Chosen))
+                return false;
+
+            foreach (ulong Value in HandleList)
+            {
+                if (Value != 0 && Chosen.TryGetValue(Value, out HandleEntry Entry))
+                    Objects.Add(Entry.Object);
+            }
+            return true;
+        }
+
+        // False for a handle list that NT refuses.
+        private static bool TrySelect(BinaryEmulator Instance, ulong ProcessParameters, bool InheritHandles, ArraySegment<ulong> HandleList, uint StdHandleState,
+            ulong[] Std, Dictionary<ulong, HandleEntry> Chosen)
+        {
+            HandleManager Handles = Instance.WinHelper.HandleManager;
+            ReadStandardHandles(Instance, ProcessParameters, Std);
+
+            if (StdHandleState == StdHandleRequestDuplicate || StdHandleState == StdHandleAlwaysDuplicate)
+            {
+                if (StdHandleState == StdHandleRequestDuplicate)
+                {
+                    ulong OwnParameters = Instance.WinHelper.ReadPointer(Instance.PEB + (Instance.WinHelper.PointerSize == 8 ? 0x20UL : 0x10UL));
+                    ReadStandardHandles(Instance, OwnParameters, Std);
+                }
+
+                for (int i = 0; i < 3; i++)
+                {
+                    if (Std[i] != 0 && Handles.TryGetHandle(Std[i], out HandleEntry Entry))
+                        Chosen[Std[i] & ~3UL] = Entry;
+                }
+            }
+
+            if (InheritHandles)
+            {
+                if (HandleList.Array != null)
+                {
+                    // NT (ExDupHandleTable): entries are aligned, distinct and below the table extent. A zero entry, sorted
+                    // first, matches no handle, so the child inherits none. Otherwise every entry names an inheritable handle.
+                    Span<ulong> Listed = HandleList.AsSpan();
+                    Listed.Sort();
+                    for (int i = 0; i < Listed.Length; i++)
+                    {
+                        if ((Listed[i] & 3) != 0 || (i > 0 && Listed[i] == Listed[i - 1]))
+                            return false;
+                    }
+
+                    if (Listed[Listed.Length - 1] >= Handles.Extent)
+                        return false;
+
+                    if (Listed[0] != 0)
+                    {
+                        foreach (ulong Value in Listed)
+                        {
+                            if (!Handles.TryGetHandle(Value, out HandleEntry Entry) || (Entry.Flags & ObjectHandleFlags.Inherit) == 0)
+                                return false;
+
+                            Chosen[Value] = Entry;
+                        }
+                    }
+                }
+                else
+                {
+                    foreach (KeyValuePair<ulong, IHandleObject> Pair in Handles.SnapshotHandles())
+                    {
+                        if (Handles.TryGetHandle(Pair.Key, out HandleEntry Entry) && (Entry.Flags & ObjectHandleFlags.Inherit) != 0)
+                            Chosen[Pair.Key] = Entry;
+                    }
+                }
+            }
+
+            return true;
         }
 
         internal static byte[] BuildWithoutHandles(byte[] Identity, bool StartSuspended, uint ParentProcessId, ServiceAttempt Service = null)
@@ -531,6 +599,9 @@ namespace Brovan.Core.Emulation.OS.Windows
         private const int MaxStartupHoldMilliseconds = 10 * 60 * 1000;
         private const int StartupHoldGraceMilliseconds = 30000;
 
+        // No creator waits longer than this for the startup of its child.
+        internal const int LongestStartupMilliseconds = StartupTimeoutMilliseconds + MaxStartupHoldMilliseconds + StartupHoldGraceMilliseconds;
+
         private const int HeaderBytes = 0x400;
         private const ushort DosSignature = 0x5A4D;
         private const uint NtSignature = 0x00004550;
@@ -579,6 +650,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             internal uint MainThreadId;
             internal MemberIncarnation Member;
             internal NtCreateUserProcess.CreatorOutputs Outputs;
+            internal LaunchPublication Publication;
             private long Cell = GuestSession.NoCell;
             private int Dropped;
 
@@ -634,17 +706,9 @@ namespace Brovan.Core.Emulation.OS.Windows
                 Owner.Release(Held);
         }
 
-        /// <summary>
-        /// Starts the child and waits for its startup on a host thread, because a child can hold its startup for
-        /// minutes and the creator holds KernelLock. Startup completes when the wait ends and WakeSignal is bumped.
-        /// </summary>
-        /// <param name="InheritRecordFor">Builds the inheritance record from the image subsystem and the token form.</param>
-        /// <param name="Holds">The handles InheritRecordFor holds. The launch owns them, and a failed start releases them.</param>
-        internal static bool TryBeginLaunch(BinaryEmulator Instance, ulong ProcessParameters, string ImageNameHint, bool StartSuspended, uint ProcessFlags, WinToken Assigned,
-            InheritRecordBuilder InheritRecordFor, List<HeldHandle> Holds, out PendingLaunch Launch, out NTSTATUS Status)
+        internal static bool TryAdmitLaunch(BinaryEmulator Instance, ulong ProcessParameters, string ImageNameHint, bool StartSuspended, WinToken Assigned,
+            out LaunchRequest Request, out LaunchAdmission Admission, out NTSTATUS Status)
         {
-            Launch = null;
-
             bool Is64 = Instance._binary.Architecture == BinaryArchitecture.x64;
             string ImagePath = ReadUnicodeString(Instance, ProcessParameters + (Is64 ? ParamsImagePathName64 : ParamsImagePathName32), Is64);
             string CommandLine = ReadUnicodeString(Instance, ProcessParameters + (Is64 ? ParamsCommandLine64 : ParamsCommandLine32), Is64);
@@ -653,13 +717,28 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (string.IsNullOrWhiteSpace(ImagePath))
                 ImagePath = ImageNameHint;
 
-            LaunchRequest Request = new LaunchRequest(ImagePath, CommandLine, CurrentDirectory, StartSuspended, Assigned, EmulatorOptions(Instance), Instance.WinHelper.PID);
+            Request = new LaunchRequest(ImagePath, CommandLine, CurrentDirectory, StartSuspended, Assigned, EmulatorOptions(Instance), Instance.WinHelper.PID);
+            return TryAdmit(Request, out Admission, out Status);
+        }
+
+        /// <summary>
+        /// Starts the child and waits for its startup on a host thread, because a child can hold its startup for
+        /// minutes and the creator holds KernelLock. Startup completes when the wait ends and WakeSignal is bumped.
+        /// </summary>
+        /// <param name="Admission">The place of the launch under the session cap. This call takes it, also when the start fails.</param>
+        /// <param name="InheritRecordFor">Builds the inheritance record from the image subsystem and the token form.</param>
+        /// <param name="Holds">The handles InheritRecordFor holds. The launch owns them, and a failed start releases them.</param>
+        internal static bool TryBeginLaunch(BinaryEmulator Instance, in LaunchRequest Request, in LaunchAdmission Admission, uint ProcessFlags,
+            InheritRecordBuilder InheritRecordFor, List<HeldHandle> Holds, out PendingLaunch Launch, out NTSTATUS Status)
+        {
+            Launch = null;
+
             bool Started = false;
             StartedProcess Process = default;
             Status = NTSTATUS.STATUS_UNSUCCESSFUL;
             try
             {
-                Started = TryStart(Request, InheritRecordFor, out Process, out Status);
+                Started = TryStart(Request, Admission, InheritRecordFor, out Process, out Status);
             }
             finally
             {
@@ -670,7 +749,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (!Started)
                 return false;
 
-            Launch = new PendingLaunch(Instance.WinHelper, Process, ImagePath, StartSuspended, ProcessFlags, Holds);
+            Launch = new PendingLaunch(Instance.WinHelper, Process, Request.ImagePath, Request.StartSuspended, ProcessFlags, Holds);
             Launch.Startup = Task.Factory.StartNew(static State => AwaitStartup((PendingLaunch)State), Launch, CancellationToken.None,
                 TaskCreationOptions.LongRunning, TaskScheduler.Default);
             Launch.Startup.ContinueWith(static (_, State) => ((BinaryEmulator)State).WakeSignal.Bump(), Instance, TaskContinuationOptions.ExecuteSynchronously);
@@ -747,25 +826,31 @@ namespace Brovan.Core.Emulation.OS.Windows
         // A started process counts against the session cap until WaitForStartup returns for it, so every caller waits once.
         internal static bool TryStart(in LaunchRequest Request, InheritRecordBuilder InheritRecordFor, out StartedProcess Started, out NTSTATUS Status)
         {
+            Started = default;
+            return TryAdmit(Request, out LaunchAdmission Admission, out Status) && TryStart(Request, Admission, InheritRecordFor, out Started, out Status);
+        }
+
+        internal static bool TryStart(in LaunchRequest Request, in LaunchAdmission Admission, InheritRecordBuilder InheritRecordFor, out StartedProcess Started, out NTSTATUS Status)
+        {
             string InheritPath = null;
-            bool Reserved = false;
             bool Done = false;
             try
             {
-                Done = TryStartWithRecord(Request, InheritRecordFor, ref InheritPath, ref Reserved, out Started, out Status);
+                Done = TryStartWithRecord(Request, Admission, InheritRecordFor, ref InheritPath, out Started, out Status);
             }
             finally
             {
                 if (!Done)
                 {
                     DeleteRecord(InheritPath);
-                    if (Reserved)
-                        Interlocked.Decrement(ref _startingLaunches);
+                    CancelAdmission();
                 }
             }
 
             return Done;
         }
+
+        internal static void CancelAdmission() => Interlocked.Decrement(ref _startingLaunches);
 
         internal static void Abandon(in StartedProcess Started)
         {
@@ -789,9 +874,9 @@ namespace Brovan.Core.Emulation.OS.Windows
             }
         }
 
-        private static bool TryStartWithRecord(in LaunchRequest Request, InheritRecordBuilder InheritRecordFor, ref string InheritPath, ref bool Reserved, out StartedProcess Started, out NTSTATUS Status)
+        internal static bool TryAdmit(in LaunchRequest Request, out LaunchAdmission Admission, out NTSTATUS Status)
         {
-            Started = default;
+            Admission = default;
             string ImagePath = Request.ImagePath;
             string CommandLine = Request.CommandLine;
             string CurrentDirectory = Request.CurrentDirectory;
@@ -829,21 +914,34 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return false;
             }
 
-            Reserved = TryReserveLaunchSlot(out Status);
-            if (!Reserved)
+            if (!TryReserveLaunchSlot(out Status))
                 return false;
 
             int Depth = GetSpawnDepth();
             if (Depth >= MaxSpawnDepth)
             {
+                CancelAdmission();
                 Utils.LogError($"[GuestProcessLauncher] Refusing to launch {ImagePath}: spawn depth {Depth} reached.");
                 Status = NTSTATUS.STATUS_INSUFFICIENT_RESOURCES;
                 return false;
             }
 
+            Admission = new LaunchAdmission(HostImage, ImageInformation, Depth);
+            return true;
+        }
+
+        private static bool TryStartWithRecord(in LaunchRequest Request, in LaunchAdmission Admission, InheritRecordBuilder InheritRecordFor, ref string InheritPath, out StartedProcess Started, out NTSTATUS Status)
+        {
+            Started = default;
+            string CommandLine = Request.CommandLine;
+            string CurrentDirectory = Request.CurrentDirectory;
+            string HostImage = Admission.HostImage;
+            SECTION_IMAGE_INFORMATION ImageInformation = Admission.ImageInformation;
+            int Depth = Admission.Depth;
+
             string GuestArguments = StripArgv0(CommandLine);
             string WorkingDirectory = ResolveWorkingDirectory(CurrentDirectory, HostImage);
-            uint SpawnToken = NextSpawnToken();
+            uint SpawnToken = Request.SpawnToken != 0 ? Request.SpawnToken : NextSpawnToken();
 
             byte[] Identity = TokenTransfer.Write(Request.Token);
             if (Identity == null)
@@ -864,7 +962,8 @@ namespace Brovan.Core.Emulation.OS.Windows
             {
                 System.IO.Directory.CreateDirectory(GuestSession.Directory);
 
-                // A token that names the record of a launch still starting is drawn again.
+                // A token that names the record of a launch still starting is drawn again. The token of a publication is
+                // never drawn again, because tickets can name it, so that launch fails.
                 for (int Attempt = 0; ; Attempt++)
                 {
                     string Candidate = ProcessInheritance.PathFor(SpawnToken);
@@ -873,7 +972,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                     {
                         Record = new FileStream(Candidate, FileMode.CreateNew, FileAccess.Write);
                     }
-                    catch (IOException) when (Attempt < 3 && File.Exists(Candidate))
+                    catch (IOException) when (Attempt < 3 && Request.SpawnToken == 0 && File.Exists(Candidate))
                     {
                         SpawnToken = NextSpawnToken();
                         continue;
@@ -1007,7 +1106,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         }
 
         // A creator also finds an exited child by its token, so no token may repeat, also in a session made again.
-        private static uint NextSpawnToken()
+        internal static uint NextSpawnToken()
         {
             uint Token;
             do

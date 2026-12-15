@@ -27,14 +27,23 @@ namespace Brovan.Tests
             _table.ResultAdded = Member => _rung.Add(Member);
         }
 
-        private (int Id, uint Generation) Open(in SharedOwner Caller, SharedDisposition Disposition = SharedDisposition.OpenIf, bool Own = false,
+        private static ulong SequenceOf(in SharedOwner Caller)
+        {
+            if (Caller == ParentMain)
+                return ParentMainSequence;
+            if (Caller == ParentOther)
+                return ParentOtherSequence;
+            return Caller == ChildMain ? ChildMainSequence : 0;
+        }
+
+        private SharedElement Open(in SharedOwner Caller, SharedDisposition Disposition = SharedDisposition.OpenIf, bool Own = false,
             NTSTATUS Expected = NTSTATUS.STATUS_SUCCESS)
         {
-            NTSTATUS Status = _table.CreateOrOpen(Caller, SharedObjectKind.Mutex, Name, true, Disposition, Own, out int Id, out uint Generation,
-                out ulong Reservation);
+            NTSTATUS Status = _table.CreateOrOpen(Caller, SequenceOf(Caller), SharedObjectKind.Mutex, Name, true, Disposition, Own, out int Id,
+                out uint Generation, out ulong Reservation);
             Assert.Equal(Expected, Status);
             _table.Commit(Caller.Member, Reservation);
-            return (Id, Generation);
+            return new SharedElement(SharedObjectKind.Mutex, Id, Generation);
         }
 
         [Fact]
@@ -51,7 +60,7 @@ namespace Brovan.Tests
         {
             Open(ParentMain);
             Assert.Equal(NTSTATUS.STATUS_OBJECT_NAME_COLLISION,
-                _table.CreateOrOpen(ChildMain, SharedObjectKind.Mutex, Name, true, SharedDisposition.Create, false, out _, out _, out _));
+                _table.CreateOrOpen(ChildMain, SequenceOf(ChildMain), SharedObjectKind.Mutex, Name, true, SharedDisposition.Create, false, out _, out _, out _));
         }
 
         [Fact]
@@ -59,7 +68,7 @@ namespace Brovan.Tests
         {
             Open(ParentMain);
             Assert.Equal(NTSTATUS.STATUS_OBJECT_NAME_NOT_FOUND,
-                _table.CreateOrOpen(ChildMain, SharedObjectKind.Mutex, Name.ToUpperInvariant(), false, SharedDisposition.Open, false, out _, out _, out _));
+                _table.CreateOrOpen(ChildMain, SequenceOf(ChildMain), SharedObjectKind.Mutex, Name.ToUpperInvariant(), false, SharedDisposition.Open, false, out _, out _, out _));
             Assert.Equal(SharedObjectKind.Mutex, _table.LookupKind(Name.ToUpperInvariant(), true));
         }
 
@@ -93,7 +102,7 @@ namespace Brovan.Tests
 
             _table.Release(ParentMain, M.Id, M.Generation, out _);
 
-            Assert.Equal(NTSTATUS.STATUS_TIMEOUT, _table.TryWait(ParentMain, new[] { M }, false));
+            Assert.Equal(NTSTATUS.STATUS_TIMEOUT, _table.TryWait(ParentMain, SequenceOf(ParentMain), new[] { M }, false));
             Assert.Equal(new[] { Child }, _rung);
             List<SharedResult> Results = new();
             _table.Collect(Child, 0, 16, Results);
@@ -107,7 +116,7 @@ namespace Brovan.Tests
             var M = Open(ParentMain, Own: true);
             Open(ChildMain, SharedDisposition.Open);
             _table.Wait(ChildMain, ChildMainSequence, 1, new[] { M }, false, long.MaxValue);
-            Assert.Equal(NTSTATUS.STATUS_SUCCESS, _table.TryWait(ParentMain, new[] { M }, false));
+            Assert.Equal(NTSTATUS.STATUS_SUCCESS, _table.TryWait(ParentMain, SequenceOf(ParentMain), new[] { M }, false));
             _table.Release(ParentMain, M.Id, M.Generation, out int Previous);
             Assert.Equal(-1, Previous);
             Assert.Empty(_rung);
@@ -138,7 +147,7 @@ namespace Brovan.Tests
             var M = Open(ChildMain, Own: true);
             Open(ParentMain, SharedDisposition.Open);
             _table.Sweep(Child);
-            Assert.Equal(NTSTATUS.STATUS_ABANDONED_WAIT_0, _table.TryWait(ParentMain, new[] { M }, false));
+            Assert.Equal(NTSTATUS.STATUS_ABANDONED_WAIT_0, _table.TryWait(ParentMain, SequenceOf(ParentMain), new[] { M }, false));
         }
 
         [Fact]
@@ -154,7 +163,7 @@ namespace Brovan.Tests
             List<SharedResult> Results = new();
             _table.Collect(Child, 0, 16, Results);
             Assert.Equal(NTSTATUS.STATUS_TIMEOUT, Assert.Single(Results).Status);
-            Assert.Equal(NTSTATUS.STATUS_SUCCESS, _table.TryWait(ParentMain, new[] { M }, false));
+            Assert.Equal(NTSTATUS.STATUS_SUCCESS, _table.TryWait(ParentMain, SequenceOf(ParentMain), new[] { M }, false));
         }
 
         [Fact]
@@ -321,7 +330,7 @@ namespace Brovan.Tests
         }
 
         [Fact]
-        public void ALoadedWaitMatchesItsThreadByIdAlone()
+        public void ALoadedWaitKeepsItsThreadIncarnation()
         {
             var M = Open(ParentMain, Own: true);
             Open(ChildMain, SharedDisposition.Open);
@@ -330,10 +339,53 @@ namespace Brovan.Tests
 
             SharedObjectTable Loaded = Reload();
             Assert.Equal(SharedCancel.Unknown, Loaded.Cancel(new SharedOwner(Child, 200, 2001), ChildMainSequence, 4, out _));
-            Assert.Equal(SharedCancel.Cancelled, Loaded.Cancel(ChildMain, ChildReusedSequence, 4, out _));
+            Assert.Equal(SharedCancel.Unknown, Loaded.Cancel(ChildMain, ChildReusedSequence, 4, out _));
+            Assert.Equal(SharedCancel.Cancelled, Loaded.Cancel(ChildMain, ChildMainSequence, 4, out _));
 
             Loaded.ThreadEnd(Child, ChildMain.ThreadId, ChildReusedSequence);
-            Assert.Equal(SharedCancel.Unknown, Loaded.Cancel(ChildMain, ChildMainSequence, 5, out _));
+            Assert.Equal(SharedCancel.Cancelled, Loaded.Cancel(ChildMain, ChildMainSequence, 5, out _));
+        }
+
+        [Fact]
+        public void AThreadEndLeavesTheMutexOfALaterThreadWithTheSameId()
+        {
+            var M = Open(ChildMain);
+            Assert.Equal(NTSTATUS.STATUS_SUCCESS, _table.TryWait(ChildMain, ChildReusedSequence, new[] { M }, false));
+
+            _table.ThreadEnd(Child, ChildMain.ThreadId, ChildMainSequence);
+            Assert.Equal(NTSTATUS.STATUS_SUCCESS, _table.Query(ChildMain, M.Id, M.Generation, out SharedMutexState State));
+            Assert.True(State.OwnedByCaller);
+            Assert.False(State.Abandoned);
+
+            _table.ThreadEnd(Child, ChildMain.ThreadId, ChildReusedSequence);
+            Assert.Equal(NTSTATUS.STATUS_SUCCESS, _table.Query(ChildMain, M.Id, M.Generation, out State));
+            Assert.True(State.Abandoned);
+        }
+
+        [Fact]
+        public void ALoadedOwnerKeepsItsThreadIncarnation()
+        {
+            var M = Open(ChildMain, Own: true);
+            Open(ParentMain, SharedDisposition.Open);
+
+            SharedObjectTable Loaded = Reload();
+            Loaded.ThreadEnd(Child, ChildMain.ThreadId, ChildReusedSequence);
+            Assert.Equal(NTSTATUS.STATUS_TIMEOUT, Loaded.TryWait(ParentMain, ParentMainSequence, new[] { M }, false));
+
+            Loaded.ThreadEnd(Child, ChildMain.ThreadId, ChildMainSequence);
+            Assert.Equal(NTSTATUS.STATUS_ABANDONED_WAIT_0, Loaded.TryWait(ParentMain, ParentMainSequence, new[] { M }, false));
+        }
+
+        [Fact]
+        public void AGrantedWaitOwnsWithTheSequenceOfItsThread()
+        {
+            var M = Open(ParentMain, Own: true);
+            Open(ChildMain, SharedDisposition.Open);
+            _table.Wait(ChildMain, ChildReusedSequence, 1, new[] { M }, false, long.MaxValue);
+            _table.Release(ParentMain, M.Id, M.Generation, out _);
+
+            _table.ThreadEnd(Child, ChildMain.ThreadId, ChildMainSequence);
+            Assert.Equal(NTSTATUS.STATUS_TIMEOUT, _table.TryWait(ParentMain, ParentMainSequence, new[] { M }, false));
         }
 
         [Fact]
@@ -353,12 +405,12 @@ namespace Brovan.Tests
         public void WaitAllTakesAllOrNothing()
         {
             var A = Open(ParentMain, Own: true);
-            _table.CreateOrOpen(ParentMain, SharedObjectKind.Mutex, Name + "2", true, SharedDisposition.Create, false, out int Id, out uint Generation, out ulong Reservation);
+            _table.CreateOrOpen(ParentMain, SequenceOf(ParentMain), SharedObjectKind.Mutex, Name + "2", true, SharedDisposition.Create, false, out int Id, out uint Generation, out ulong Reservation);
             _table.Commit(Parent, Reservation);
-            var B = (Id, Generation);
+            var B = new SharedElement(SharedObjectKind.Mutex, Id, Generation);
 
             Assert.Equal(NTSTATUS.STATUS_PENDING, _table.Wait(ChildMain, ChildMainSequence, 5, new[] { A, B }, true, long.MaxValue));
-            Assert.Equal(NTSTATUS.STATUS_SUCCESS, _table.TryWait(ParentOther, new[] { B }, false));
+            Assert.Equal(NTSTATUS.STATUS_SUCCESS, _table.TryWait(ParentOther, SequenceOf(ParentOther), new[] { B }, false));
             _table.Release(ParentMain, A.Id, A.Generation, out _);
             Assert.Empty(_rung);
             _table.Release(ParentOther, B.Id, B.Generation, out _);
@@ -386,7 +438,7 @@ namespace Brovan.Tests
         public void RollbackReleasesOnlyItsOwnReservation()
         {
             var First = Open(ParentMain);
-            _table.CreateOrOpen(ParentMain, SharedObjectKind.Mutex, Name, true, SharedDisposition.Open, false, out _, out _, out ulong Second);
+            _table.CreateOrOpen(ParentMain, SequenceOf(ParentMain), SharedObjectKind.Mutex, Name, true, SharedDisposition.Open, false, out _, out _, out ulong Second);
             _table.Unreserve(Parent, Second);
             Assert.Equal(SharedObjectKind.Mutex, _table.LookupKind(Name, true));
             Assert.Equal(NTSTATUS.STATUS_SUCCESS, _table.Close(Parent, First.Id, First.Generation));
@@ -396,7 +448,7 @@ namespace Brovan.Tests
         [Fact]
         public void AnotherMembersReservationIsNotTouched()
         {
-            _table.CreateOrOpen(ParentMain, SharedObjectKind.Mutex, Name, true, SharedDisposition.Create, false, out _, out _, out ulong Reservation);
+            _table.CreateOrOpen(ParentMain, SequenceOf(ParentMain), SharedObjectKind.Mutex, Name, true, SharedDisposition.Create, false, out _, out _, out ulong Reservation);
             _table.Unreserve(Child, Reservation);
             _table.Commit(Child, Reservation);
             Assert.Equal(SharedObjectKind.Mutex, _table.LookupKind(Name, true));
@@ -447,6 +499,164 @@ namespace Brovan.Tests
             Assert.Equal(3ul, _table.LastResult(Child));
         }
 
+        private SharedElement NewEvent(bool ManualReset, bool Signaled = false)
+        {
+            _table.CreateEvent(Parent, ManualReset, Signaled, out int Id, out uint Generation);
+            return new SharedElement(SharedObjectKind.Event, Id, Generation);
+        }
+
+        private List<SharedResult> Collected(in MemberIncarnation Member)
+        {
+            List<SharedResult> Results = new();
+            _table.Collect(Member, 0, 16, Results);
+            return Results;
+        }
+
+        [Fact]
+        public void SetAndResetReportTheStateBefore()
+        {
+            var E = NewEvent(ManualReset: true);
+            Assert.Equal(NTSTATUS.STATUS_SUCCESS, _table.SetEvent(Parent, E.Id, E.Generation, true, out bool Previous));
+            Assert.False(Previous);
+            Assert.Equal(NTSTATUS.STATUS_SUCCESS, _table.SetEvent(Parent, E.Id, E.Generation, true, out Previous));
+            Assert.True(Previous);
+            Assert.Equal(NTSTATUS.STATUS_SUCCESS, _table.SetEvent(Parent, E.Id, E.Generation, false, out Previous));
+            Assert.True(Previous);
+            Assert.Equal(NTSTATUS.STATUS_SUCCESS, _table.SetEvent(Parent, E.Id, E.Generation, false, out Previous));
+            Assert.False(Previous);
+        }
+
+        [Fact]
+        public void AManualResetEventStaysSetForEveryWait()
+        {
+            var E = NewEvent(ManualReset: true, Signaled: true);
+            Assert.Equal(NTSTATUS.STATUS_SUCCESS, _table.TryWait(ParentMain, SequenceOf(ParentMain), new[] { E }, false));
+            Assert.Equal(NTSTATUS.STATUS_SUCCESS, _table.Wait(ParentOther, ParentOtherSequence, 1, new[] { E }, false, long.MaxValue));
+            Assert.Equal(NTSTATUS.STATUS_SUCCESS, _table.SetEvent(Parent, E.Id, E.Generation, false, out bool Previous));
+            Assert.True(Previous);
+            Assert.Equal(NTSTATUS.STATUS_TIMEOUT, _table.TryWait(ParentMain, SequenceOf(ParentMain), new[] { E }, false));
+        }
+
+        [Fact]
+        public void AWaitTakesAnAutoResetEvent()
+        {
+            var E = NewEvent(ManualReset: false, Signaled: true);
+            Assert.Equal(NTSTATUS.STATUS_SUCCESS, _table.TryWait(ParentMain, SequenceOf(ParentMain), new[] { E }, false));
+            Assert.Equal(NTSTATUS.STATUS_TIMEOUT, _table.TryWait(ParentMain, SequenceOf(ParentMain), new[] { E }, false));
+            Assert.Equal(NTSTATUS.STATUS_SUCCESS, _table.SetEvent(Parent, E.Id, E.Generation, true, out bool Previous));
+            Assert.False(Previous);
+        }
+
+        [Fact]
+        public void ASetWakesEveryQueuedWaitOnAManualResetEvent()
+        {
+            var E = NewEvent(ManualReset: true);
+            Assert.Equal(NTSTATUS.STATUS_PENDING, _table.Wait(ParentMain, ParentMainSequence, 1, new[] { E }, false, long.MaxValue));
+            Assert.Equal(NTSTATUS.STATUS_PENDING, _table.Wait(ParentOther, ParentOtherSequence, 2, new[] { E }, false, long.MaxValue));
+
+            _table.SetEvent(Parent, E.Id, E.Generation, true, out _);
+
+            List<SharedResult> Results = Collected(Parent);
+            Assert.Equal(new ulong[] { 1, 2 }, Results.Select(Result => Result.WaitSequence));
+            Assert.All(Results, Result => Assert.Equal(NTSTATUS.STATUS_SUCCESS, Result.Status));
+            Assert.Equal(NTSTATUS.STATUS_SUCCESS, _table.TryWait(ParentMain, SequenceOf(ParentMain), new[] { E }, false));
+        }
+
+        [Fact]
+        public void ASetGivesAnAutoResetEventToTheOldestWaitOnly()
+        {
+            var E = NewEvent(ManualReset: false);
+            _table.Wait(ParentMain, ParentMainSequence, 1, new[] { E }, false, long.MaxValue);
+            _table.Wait(ParentOther, ParentOtherSequence, 2, new[] { E }, false, long.MaxValue);
+
+            _table.SetEvent(Parent, E.Id, E.Generation, true, out _);
+            Assert.Equal(1ul, Assert.Single(Collected(Parent)).WaitSequence);
+            Assert.Equal(NTSTATUS.STATUS_TIMEOUT, _table.TryWait(ParentMain, SequenceOf(ParentMain), new[] { E }, false));
+
+            _table.SetEvent(Parent, E.Id, E.Generation, true, out bool Previous);
+            Assert.False(Previous);
+            Assert.Equal(new ulong[] { 1, 2 }, Collected(Parent).Select(Result => Result.WaitSequence));
+        }
+
+        [Fact]
+        public void ASetWithNoWaitLeavesAnAutoResetEventSetForTheNextWait()
+        {
+            var E = NewEvent(ManualReset: false);
+            _table.SetEvent(Parent, E.Id, E.Generation, true, out _);
+            Assert.Equal(NTSTATUS.STATUS_SUCCESS, _table.Wait(ParentMain, ParentMainSequence, 1, new[] { E }, false, long.MaxValue));
+            Assert.Equal(NTSTATUS.STATUS_PENDING, _table.Wait(ParentOther, ParentOtherSequence, 2, new[] { E }, false, long.MaxValue));
+        }
+
+        [Fact]
+        public void AResetEndsNoWaitAndTheDeadlineStillDoes()
+        {
+            var E = NewEvent(ManualReset: true);
+            _table.Wait(ParentMain, ParentMainSequence, 1, new[] { E }, false, _now + 10);
+            _table.SetEvent(Parent, E.Id, E.Generation, false, out _);
+            Assert.Empty(Collected(Parent));
+
+            _now += 20;
+            _table.Expire();
+            Assert.Equal(NTSTATUS.STATUS_TIMEOUT, Assert.Single(Collected(Parent)).Status);
+        }
+
+        [Fact]
+        public void AWaitAnyReportsTheIndexOfTheEventThatIsSet()
+        {
+            var First = NewEvent(ManualReset: true);
+            var Second = NewEvent(ManualReset: false);
+            _table.Wait(ParentMain, ParentMainSequence, 1, new[] { First, Second }, false, long.MaxValue);
+
+            _table.SetEvent(Parent, Second.Id, Second.Generation, true, out _);
+
+            Assert.Equal((NTSTATUS)1, Assert.Single(Collected(Parent)).Status);
+            Assert.Equal(NTSTATUS.STATUS_TIMEOUT, _table.TryWait(ParentOther, SequenceOf(ParentOther), new[] { Second }, false));
+        }
+
+        [Fact]
+        public void AWaitAllTakesAnEventAndAMutexTogether()
+        {
+            var M = Open(ParentMain, Own: true);
+            var E = NewEvent(ManualReset: false);
+            Assert.Equal(NTSTATUS.STATUS_PENDING, _table.Wait(ParentOther, ParentOtherSequence, 1, new[] { M, E }, true, long.MaxValue));
+
+            _table.SetEvent(Parent, E.Id, E.Generation, true, out _);
+            Assert.Empty(Collected(Parent));
+            _table.Release(ParentMain, M.Id, M.Generation, out _);
+
+            Assert.Equal(NTSTATUS.STATUS_SUCCESS, Assert.Single(Collected(Parent)).Status);
+            Assert.Equal(NTSTATUS.STATUS_SUCCESS, _table.SetEvent(Parent, E.Id, E.Generation, true, out bool Previous));
+            Assert.False(Previous);
+        }
+
+        [Fact]
+        public void OnlyAHolderReachesAnEvent()
+        {
+            var E = NewEvent(ManualReset: true, Signaled: true);
+            Assert.Equal(NTSTATUS.STATUS_INVALID_HANDLE, _table.SetEvent(Child, E.Id, E.Generation, false, out _));
+            Assert.Equal(NTSTATUS.STATUS_INVALID_HANDLE, _table.TryWait(ChildMain, SequenceOf(ChildMain), new[] { E }, false));
+            Assert.Equal(NTSTATUS.STATUS_INVALID_HANDLE, _table.Wait(ChildMain, ChildMainSequence, 1, new[] { E }, false, long.MaxValue));
+            Assert.Equal(NTSTATUS.STATUS_SUCCESS, _table.TryWait(ParentMain, SequenceOf(ParentMain), new[] { E }, false));
+        }
+
+        [Fact]
+        public void AnEventAndAMutexRefuseEachOthersRequests()
+        {
+            var E = NewEvent(ManualReset: true);
+            var M = Open(ParentMain, Own: true);
+            Assert.Equal(NTSTATUS.STATUS_OBJECT_TYPE_MISMATCH, _table.Release(ParentMain, E.Id, E.Generation, out _));
+            Assert.Equal(NTSTATUS.STATUS_OBJECT_TYPE_MISMATCH, _table.Query(ParentMain, E.Id, E.Generation, out _));
+            Assert.Equal(NTSTATUS.STATUS_OBJECT_TYPE_MISMATCH, _table.SetEvent(Parent, M.Id, M.Generation, true, out _));
+        }
+
+        [Fact]
+        public void AnEventHasNoNameInTheTable()
+        {
+            NewEvent(ManualReset: true);
+            Assert.Equal(SharedObjectKind.None, _table.LookupKind(string.Empty, true));
+            Assert.Equal(1, _table.Count);
+        }
+
         private SharedObjectTable Reload()
         {
             using MemoryStream Stream = new MemoryStream();
@@ -485,6 +695,273 @@ namespace Brovan.Tests
         }
 
         [Fact]
+        public void HandoverKeepsEventsAndTheirWaits()
+        {
+            var Manual = NewEvent(ManualReset: true, Signaled: true);
+            var Auto = NewEvent(ManualReset: false);
+            _table.Wait(ParentMain, ParentMainSequence, 1, new[] { Auto }, false, long.MaxValue);
+            _table.Wait(ParentOther, ParentOtherSequence, 2, new[] { Auto }, false, long.MaxValue);
+
+            SharedObjectTable Loaded = Reload();
+            Assert.Equal(2, Loaded.Count);
+            Assert.Equal(NTSTATUS.STATUS_SUCCESS, Loaded.TryWait(ParentMain, ParentMainSequence, new[] { Manual }, false));
+            Assert.Equal(NTSTATUS.STATUS_SUCCESS, Loaded.TryWait(ParentMain, ParentMainSequence, new[] { Manual }, false));
+            Assert.Equal(NTSTATUS.STATUS_INVALID_HANDLE, Loaded.SetEvent(Child, Auto.Id, Auto.Generation, true, out _));
+
+            Assert.Equal(NTSTATUS.STATUS_SUCCESS, Loaded.SetEvent(Parent, Auto.Id, Auto.Generation, true, out bool Previous));
+            Assert.False(Previous);
+            List<SharedResult> Results = new();
+            Loaded.Collect(Parent, 0, 16, Results);
+            Assert.Equal(1ul, Assert.Single(Results).WaitSequence);
+            Assert.Equal(SharedCancel.Cancelled, Loaded.Cancel(ParentOther, ParentOtherSequence, 2, out _));
+        }
+
+        private const uint Launch = 0x51;
+
+        private ulong Ticket(in SharedElement Event, uint ForLaunch = Launch, long Deadline = long.MaxValue)
+        {
+            ulong[] Issued = new ulong[1];
+            Assert.Equal(NTSTATUS.STATUS_SUCCESS, _table.Export(Parent, ForLaunch, Deadline, new[] { Event }, Issued));
+            Assert.NotEqual(0ul, Issued[0]);
+            return Issued[0];
+        }
+
+        [Fact]
+        public void ATicketGivesTheLaunchedMemberAHold()
+        {
+            var E = NewEvent(ManualReset: true);
+            ulong Issued = Ticket(E);
+            Assert.Equal(NTSTATUS.STATUS_INVALID_HANDLE, _table.SetEvent(Child, E.Id, E.Generation, true, out _));
+
+            Assert.Equal(NTSTATUS.STATUS_SUCCESS, _table.Redeem(Child, Launch, Issued, E.Id, E.Generation));
+            Assert.Equal(NTSTATUS.STATUS_SUCCESS, _table.SetEvent(Child, E.Id, E.Generation, true, out _));
+            Assert.Equal(NTSTATUS.STATUS_SUCCESS, _table.TryWait(ParentMain, ParentMainSequence, new[] { E }, false));
+        }
+
+        [Fact]
+        public void ATicketIsUsedOnce()
+        {
+            var E = NewEvent(ManualReset: true);
+            ulong Issued = Ticket(E);
+            Assert.Equal(NTSTATUS.STATUS_SUCCESS, _table.Redeem(Child, Launch, Issued, E.Id, E.Generation));
+            Assert.Equal(NTSTATUS.STATUS_INVALID_HANDLE, _table.Redeem(Child, Launch, Issued, E.Id, E.Generation));
+        }
+
+        [Fact]
+        public void ATicketOfAnotherLaunchOrRecordStaysForItsOwn()
+        {
+            var E = NewEvent(ManualReset: true);
+            var Other = NewEvent(ManualReset: true);
+            ulong Issued = Ticket(E);
+            Assert.Equal(NTSTATUS.STATUS_INVALID_HANDLE, _table.Redeem(Child, Launch + 1, Issued, E.Id, E.Generation));
+            Assert.Equal(NTSTATUS.STATUS_INVALID_HANDLE, _table.Redeem(Child, Launch, Issued, Other.Id, Other.Generation));
+            Assert.Equal(NTSTATUS.STATUS_INVALID_HANDLE, _table.Redeem(Child, Launch, Issued, E.Id, E.Generation + 1));
+            Assert.Equal(NTSTATUS.STATUS_SUCCESS, _table.Redeem(Child, Launch, Issued, E.Id, E.Generation));
+        }
+
+        [Fact]
+        public void ExportIsAllOrNothing()
+        {
+            var E = NewEvent(ManualReset: true);
+            var M = Open(ParentMain);
+            ulong[] Issued = new ulong[2];
+            Assert.Equal(NTSTATUS.STATUS_OBJECT_TYPE_MISMATCH, _table.Export(Parent, Launch, long.MaxValue, new[] { E, M }, Issued));
+            Assert.Equal(NTSTATUS.STATUS_INVALID_HANDLE, _table.Export(Parent, Launch, long.MaxValue, new[] { E, new SharedElement(SharedObjectKind.Event, 9, 1) }, Issued));
+            Assert.Equal(NTSTATUS.STATUS_INVALID_HANDLE, _table.Export(Child, Launch, long.MaxValue, new[] { E }, Issued));
+            Assert.Equal(NTSTATUS.STATUS_INVALID_PARAMETER, _table.Export(Parent, 0, long.MaxValue, new[] { E }, Issued));
+
+            // No ticket was issued, so the record ends with its one holder.
+            _table.Close(Parent, E.Id, E.Generation);
+            _table.Close(Parent, M.Id, M.Generation);
+            Assert.True(_table.IsEmpty);
+        }
+
+        [Fact]
+        public void ATicketKeepsTheRecordAfterTheWritersLastClose()
+        {
+            var E = NewEvent(ManualReset: true, Signaled: true);
+            ulong Issued = Ticket(E);
+            Assert.Equal(NTSTATUS.STATUS_SUCCESS, _table.Close(Parent, E.Id, E.Generation));
+            Assert.Equal(1, _table.Count);
+
+            Assert.Equal(NTSTATUS.STATUS_SUCCESS, _table.Redeem(Child, Launch, Issued, E.Id, E.Generation));
+            Assert.Equal(NTSTATUS.STATUS_SUCCESS, _table.TryWait(ChildMain, ChildMainSequence, new[] { E }, false));
+            Assert.Equal(NTSTATUS.STATUS_SUCCESS, _table.Close(Child, E.Id, E.Generation));
+            Assert.True(_table.IsEmpty);
+        }
+
+        [Fact]
+        public void ATicketEndsAtItsDeadline()
+        {
+            var E = NewEvent(ManualReset: true);
+            ulong Issued = Ticket(E, Deadline: _now + 10);
+            ulong Late = Ticket(E, Launch + 1, _now + 30);
+            Assert.Equal(_now + 10, _table.Expire());
+
+            _now += 10;
+            Assert.Equal(_now + 20, _table.Expire());
+            Assert.Equal(NTSTATUS.STATUS_INVALID_HANDLE, _table.Redeem(Child, Launch, Issued, E.Id, E.Generation));
+
+            // A ticket that no expiry pass has seen yet is refused by its own deadline.
+            _now += 20;
+            Assert.Equal(NTSTATUS.STATUS_INVALID_HANDLE, _table.Redeem(Child, Launch + 1, Late, E.Id, E.Generation));
+            _table.Close(Parent, E.Id, E.Generation);
+            Assert.True(_table.IsEmpty);
+        }
+
+        [Fact]
+        public void TheWriterEndsItsOwnLaunchOnly()
+        {
+            var E = NewEvent(ManualReset: true);
+            ulong Unused = Ticket(E);
+            ulong Other = Ticket(E, Launch + 1);
+
+            _table.EndLaunch(Child, Launch);
+            Assert.Equal(NTSTATUS.STATUS_SUCCESS, _table.Redeem(Child, Launch, Unused, E.Id, E.Generation));
+
+            ulong Second = Ticket(E);
+            _table.EndLaunch(Parent, Launch);
+            Assert.Equal(NTSTATUS.STATUS_INVALID_HANDLE, _table.Redeem(Child, Launch, Second, E.Id, E.Generation));
+            Assert.Equal(NTSTATUS.STATUS_SUCCESS, _table.Redeem(Child, Launch + 1, Other, E.Id, E.Generation));
+        }
+
+        [Fact]
+        public void TheEndOfALaunchFreesARecordThatOnlyItsTicketKept()
+        {
+            var E = NewEvent(ManualReset: true);
+            Ticket(E);
+            _table.Close(Parent, E.Id, E.Generation);
+            Assert.Equal(1, _table.Count);
+
+            _table.EndLaunch(Parent, Launch);
+            Assert.True(_table.IsEmpty);
+        }
+
+        [Fact]
+        public void TheEndOfTheWriterDropsItsTickets()
+        {
+            var E = NewEvent(ManualReset: true);
+            ulong Issued = Ticket(E);
+            HashSet<MemberIncarnation> Known = new();
+            _table.Close(Parent, E.Id, E.Generation);
+            _table.ListMembers(Known);
+            Assert.Contains(Parent, Known);
+
+            _table.Sweep(Parent);
+            Assert.Equal(NTSTATUS.STATUS_INVALID_HANDLE, _table.Redeem(Child, Launch, Issued, E.Id, E.Generation));
+            Assert.True(_table.IsEmpty);
+        }
+
+        [Fact]
+        public void HandoverKeepsTickets()
+        {
+            var E = NewEvent(ManualReset: false, Signaled: true);
+            ulong Issued = Ticket(E, Deadline: _now + 10);
+            _table.Close(Parent, E.Id, E.Generation);
+
+            SharedObjectTable Loaded = Reload();
+            Assert.False(Loaded.IsEmpty);
+            Assert.Equal(_now + 10, Loaded.Expire());
+            Assert.Equal(NTSTATUS.STATUS_SUCCESS, Loaded.Redeem(Child, Launch, Issued, E.Id, E.Generation));
+            Assert.Equal(NTSTATUS.STATUS_SUCCESS, Loaded.TryWait(ChildMain, ChildMainSequence, new[] { E }, false));
+            Assert.Equal(NTSTATUS.STATUS_TIMEOUT, Loaded.TryWait(ChildMain, ChildMainSequence, new[] { E }, false));
+
+            // A ticket issued after the handover never repeats an earlier one.
+            ulong[] Next = new ulong[1];
+            Assert.Equal(NTSTATUS.STATUS_SUCCESS, Loaded.Export(Child, Launch, long.MaxValue, new[] { E }, Next));
+            Assert.True(Next[0] > Issued);
+        }
+
+        [Fact]
+        public void AnEventRecordEndsAtTheLastCloseOfItsLastMember()
+        {
+            var E = NewEvent(ManualReset: true);
+            Assert.Equal(NTSTATUS.STATUS_SUCCESS, _table.Redeem(Child, Launch, Ticket(E), E.Id, E.Generation));
+
+            Assert.Equal(NTSTATUS.STATUS_SUCCESS, _table.Close(Parent, E.Id, E.Generation));
+            Assert.Equal(1, _table.Count);
+            Assert.Equal(NTSTATUS.STATUS_INVALID_HANDLE, _table.SetEvent(Parent, E.Id, E.Generation, true, out _));
+            Assert.Equal(NTSTATUS.STATUS_SUCCESS, _table.SetEvent(Child, E.Id, E.Generation, true, out _));
+
+            Assert.Equal(NTSTATUS.STATUS_SUCCESS, _table.Close(Child, E.Id, E.Generation));
+            Assert.True(_table.IsEmpty);
+            Assert.Equal(NTSTATUS.STATUS_INVALID_HANDLE, _table.SetEvent(Child, E.Id, E.Generation, true, out _));
+        }
+
+        [Fact]
+        public void ASecondCloseOfOneMemberTakesNoHoldOfAnother()
+        {
+            var E = NewEvent(ManualReset: true);
+            Assert.Equal(NTSTATUS.STATUS_SUCCESS, _table.Redeem(Child, Launch, Ticket(E), E.Id, E.Generation));
+
+            Assert.Equal(NTSTATUS.STATUS_SUCCESS, _table.Close(Parent, E.Id, E.Generation));
+            Assert.Equal(NTSTATUS.STATUS_INVALID_HANDLE, _table.Close(Parent, E.Id, E.Generation));
+            Assert.Equal(NTSTATUS.STATUS_SUCCESS, _table.SetEvent(Child, E.Id, E.Generation, true, out _));
+        }
+
+        [Fact]
+        public void AQueuedWaitKeepsAnEventRecordAfterTheLastClose()
+        {
+            var E = NewEvent(ManualReset: true);
+            _table.Wait(ParentMain, ParentMainSequence, 1, new[] { E }, false, _now + 10);
+            Assert.Equal(NTSTATUS.STATUS_SUCCESS, _table.Close(Parent, E.Id, E.Generation));
+            Assert.Equal(1, _table.Count);
+
+            _now += 20;
+            _table.Expire();
+            Assert.Equal(NTSTATUS.STATUS_TIMEOUT, Assert.Single(Collected(Parent)).Status);
+            Assert.Equal(0, _table.Count);
+        }
+
+        [Fact]
+        public void TheEndOfAMemberEndsTheEventRecordsThatOnlyItHeld()
+        {
+            var Both = NewEvent(ManualReset: true);
+            var Own = NewEvent(ManualReset: false);
+            Assert.Equal(NTSTATUS.STATUS_SUCCESS, _table.Redeem(Child, Launch, Ticket(Both), Both.Id, Both.Generation));
+
+            _table.Sweep(Parent);
+            Assert.Equal(1, _table.Count);
+            Assert.Equal(NTSTATUS.STATUS_SUCCESS, _table.SetEvent(Child, Both.Id, Both.Generation, true, out _));
+            Assert.Equal(NTSTATUS.STATUS_INVALID_HANDLE, _table.SetEvent(Child, Own.Id, Own.Generation, true, out _));
+        }
+
+        [Fact]
+        public void AWaitRefusesAProcessElement()
+        {
+            var M = Open(ParentMain);
+            SharedElement[] Objects = { M, SharedElement.Process(Child, 3) };
+            Assert.Equal(NTSTATUS.STATUS_NOT_SUPPORTED, _table.TryWait(ParentMain, ParentMainSequence, Objects, false));
+            Assert.Equal(NTSTATUS.STATUS_NOT_SUPPORTED, _table.Wait(ParentMain, ParentMainSequence, 1, Objects, false, long.MaxValue));
+        }
+
+        [Fact]
+        public void AnElementMustNameTheKindOfItsRecord()
+        {
+            var M = Open(ParentMain);
+            var E = NewEvent(ManualReset: true, Signaled: true);
+            SharedElement[] AsEvent = { new SharedElement(SharedObjectKind.Event, M.Id, M.Generation) };
+            SharedElement[] AsMutex = { new SharedElement(SharedObjectKind.Mutex, E.Id, E.Generation) };
+            Assert.Equal(NTSTATUS.STATUS_INVALID_HANDLE, _table.TryWait(ParentMain, ParentMainSequence, AsEvent, false));
+            Assert.Equal(NTSTATUS.STATUS_INVALID_HANDLE, _table.Wait(ParentMain, ParentMainSequence, 1, AsMutex, false, long.MaxValue));
+        }
+
+        [Fact]
+        public void AnImageOfAnotherVersionIsRefused()
+        {
+            Open(ParentMain, Own: true);
+            using MemoryStream Stream = new MemoryStream();
+            using (BinaryWriter Writer = new BinaryWriter(Stream, System.Text.Encoding.UTF8, true))
+                _table.Save(Writer);
+
+            byte[] Image = Stream.ToArray();
+            Assert.Equal(2, BitConverter.ToInt32(Image, 0));
+            Image[0] = 1;
+            using BinaryReader Reader = new BinaryReader(new MemoryStream(Image));
+            Assert.Null(SharedObjectTable.Load(Reader, () => _now, 8));
+        }
+
+        [Fact]
         public void DamagedHandoverIsRefused()
         {
             Open(ParentMain, Own: true);
@@ -502,7 +979,7 @@ namespace Brovan.Tests
         {
             var Old = Open(ParentMain, Own: true);
             SharedObjectTable Next = new SharedObjectTable(() => _now, 8, 2);
-            Next.CreateOrOpen(ParentMain, SharedObjectKind.Mutex, Name, true, SharedDisposition.Create, false, out int Id, out uint Generation, out _);
+            Next.CreateOrOpen(ParentMain, SequenceOf(ParentMain), SharedObjectKind.Mutex, Name, true, SharedDisposition.Create, false, out int Id, out uint Generation, out _);
             Assert.Equal(Old.Id, Id);
             Assert.NotEqual(Old.Generation, Generation);
             Assert.Equal(NTSTATUS.STATUS_INVALID_HANDLE, Next.Release(ParentMain, Old.Id, Old.Generation, out _));

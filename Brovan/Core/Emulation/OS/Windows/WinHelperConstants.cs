@@ -2380,6 +2380,20 @@ namespace Brovan.Core.Emulation.OS.Windows
         public int ThreadId;
     }
 
+    internal sealed class SharedEventKey
+    {
+        internal readonly int RecordId;
+        internal readonly uint RecordGeneration;
+        internal readonly ulong TableEpoch;
+
+        internal SharedEventKey(int RecordId, uint RecordGeneration, ulong TableEpoch)
+        {
+            this.RecordId = RecordId;
+            this.RecordGeneration = RecordGeneration;
+            this.TableEpoch = TableEpoch;
+        }
+    }
+
     public sealed class WinEvent : WaitableHandleObject
     {
         public string Name;
@@ -2406,18 +2420,42 @@ namespace Brovan.Core.Emulation.OS.Windows
         }
 
         // Set once a wait, a wait packet or work that sets the event later depends on it in this process, under the state
-        // lock, and never cleared. A set or a reset alone does not count.
+        // lock, and never cleared. A set or a reset alone does not count. A shared event never gets it.
         private volatile bool _everUsedLocally;
 
         internal bool EverUsedLocally => _everUsedLocally;
 
-        internal void MarkUsedLocally()
+        /// <returns>False for a shared event, which nothing in this process may wait on or set later.</returns>
+        internal bool TryMarkUsedLocally()
         {
             if (_everUsedLocally)
-                return;
+                return true;
 
             using RankedLock.Scope StateScope = EnterStateScope();
+            if (_shared != null)
+                return false;
+
             _everUsedLocally = true;
+            return true;
+        }
+
+        // The record at the home that keeps the state of this event. Set once, under the state lock, and never cleared.
+        private volatile SharedEventKey _shared;
+
+        internal SharedEventKey Shared => _shared;
+
+        internal bool IsShared => _shared != null;
+
+        internal bool TryShare(SharedEventKey Key, out bool WasSignaled)
+        {
+            using RankedLock.Scope StateScope = EnterStateScope();
+            WasSignaled = SignaledState;
+            if (_everUsedLocally || _shared != null)
+                return false;
+
+            _shared = Key;
+            SignaledState = false;
+            return true;
         }
 
         // Safe from a host thread that holds no guest lock.
@@ -2427,12 +2465,13 @@ namespace Brovan.Core.Emulation.OS.Windows
             Signal();
         }
 
-        internal override bool IsSignaledFor(BinaryEmulator Instance, EmulatedThread Thread) => SignaledState;
+        // The home decides every wait on a shared event, so it is never signalled here.
+        internal override bool IsSignaledFor(BinaryEmulator Instance, EmulatedThread Thread) => SignaledState && _shared == null;
 
         internal override bool TryAcquireFor(BinaryEmulator Instance, EmulatedThread Thread, out NTSTATUS Status)
         {
             Status = NTSTATUS.STATUS_SUCCESS;
-            if (!SignaledState)
+            if (!SignaledState || _shared != null)
                 return false;
 
             if (EventType == 1)
