@@ -8,10 +8,10 @@
 // Set26100_2454: 4 versions, extracted, not run
 // Set26100_3323: 19 versions, extracted, not run
 // Set26100_7705: 11 versions, extracted, not run
-// Set26100_8972: 8 versions
+// Set26100_8972: 9 versions
 // Set28000_2113: 1 version, extracted, not run
 // Set28000_2525: 1 version, extracted, not run
-// Set28000_3086: 1 version, extracted, not run
+// Set28000_3086: 2 versions, extracted, not run
 //
 // Left out:
 //   22000.194: no CApplicationChannel::CreatePrivateMarshaler to run
@@ -2104,9 +2104,11 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             (26100, 9818) => Set26100_8972,
             (26100, 9974) => Set26100_8972,
             (26100, 10068) => Set26100_8972,
+            (26100, 10248) => Set26100_8972,
             (28000, 2113) => Set28000_2113,
             (28000, 2525) => Set28000_2525,
             (28000, 3086) => Set28000_3086,
+            (28000, 3501) => Set28000_3086,
             _ => null,
         };
     }
