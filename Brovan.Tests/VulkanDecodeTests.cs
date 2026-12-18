@@ -201,7 +201,75 @@ namespace Brovan.Tests
             object Table = typeof(VulkanStandIns).GetField("GapsByDevice", PrivateStatic).GetValue(null);
             Dictionary<IntPtr, VulkanStandIns.DeviceGaps> Gaps = (Dictionary<IntPtr, VulkanStandIns.DeviceGaps>)Table;
             lock (typeof(VulkanStandIns).GetField("Lock", PrivateStatic).GetValue(null))
-                Gaps[Physical] = new VulkanStandIns.DeviceGaps { MaxPushConstantsSize = PushConstantBytes };
+                Gaps[Physical] = new VulkanStandIns.DeviceGaps
+                {
+                    MaxPushConstantsSize = PushConstantBytes,
+                    MemoryTypeFlags = new uint[] { BrovVulkConstants.VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 0 }
+                };
+        }
+
+        [Theory]
+        [InlineData(BrovVulkConstants.VK_BUFFER_USAGE_TRANSFER_SRC_BIT, true)]
+        [InlineData(BrovVulkConstants.VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, true)]
+        [InlineData(BrovVulkConstants.VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | BrovVulkConstants.VK_BUFFER_USAGE_INDEX_BUFFER_BIT, true)]
+        [InlineData(BrovVulkConstants.VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT, true)]
+        [InlineData(BrovVulkConstants.VK_BUFFER_USAGE_TRANSFER_SRC_BIT | BrovVulkConstants.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, false)]
+        [InlineData(BrovVulkConstants.VK_BUFFER_USAGE_TRANSFER_DST_BIT, false)]
+        [InlineData(BrovVulkConstants.VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT, false)]
+        [InlineData(0, false)]
+        public void UploadNeedsAKnownReadOnlyBinding(int usage, bool eligible)
+        {
+            using GenState state = new GenState();
+            IntPtr device = (IntPtr)0x5200, buffer = (IntPtr)0x5300, memory = (IntPtr)0x5400;
+            IntPtr physical = (IntPtr)0x7E570C00;
+            SeedGaps(physical, 128);
+            state.SetDevicePhysical(device, physical);
+            uint id = state.Register(memory, "VkDeviceMemory", 0);
+            state.SetMemory(device, id, 4096, 0, true);
+            state.AddMapping(id, IntPtr.Zero, 0x10000, 0, 4096, false, false, 1);
+            Assert.True(state.TryGetMapping(id, out GenState.MapEntry mapping));
+            Assert.False(mapping.UploadOnly);
+
+            byte* info = stackalloc byte[BrovVulkLayout.StructSize["VkBufferCreateInfo"]];
+            new Span<byte>(info, BrovVulkLayout.StructSize["VkBufferCreateInfo"]).Clear();
+            *(int*)(info + BrovVulkLayout.MemberOffset["VkBufferCreateInfo.usage"]) = usage;
+            state.SetBuffer(device, buffer, (IntPtr)info);
+            state.HoldMemory(device, buffer, "VkBuffer", memory);
+            Assert.Equal(eligible, mapping.UploadOnly);
+            state.RemoveMapping(id);
+            state.AllowDeviceWrites(null, id);
+            state.HoldMemory(device, buffer, "VkBuffer", memory);
+            Assert.False(mapping.UploadOnly);
+        }
+
+        [Fact]
+        public void UntrackedBindingsExcludeCurrentAndFutureAllocations()
+        {
+            using GenState state = new GenState();
+            IntPtr device = (IntPtr)0x5500, buffer = (IntPtr)0x5600, memory = (IntPtr)0x5700;
+            IntPtr physical = (IntPtr)0x7E570D00;
+            SeedGaps(physical, 128);
+            state.SetDevicePhysical(device, physical);
+            int size = BrovVulkLayout.StructSize["VkBufferCreateInfo"];
+            byte* info = stackalloc byte[size];
+            new Span<byte>(info, size).Clear();
+            *(int*)(info + BrovVulkLayout.MemberOffset["VkBufferCreateInfo.usage"]) = BrovVulkConstants.VK_BUFFER_USAGE_VERTEX_BUFFER_BIT;
+            state.SetBuffer(device, buffer, (IntPtr)info);
+
+            for (int pass = 0; pass < 4; pass++)
+            {
+                uint id = state.Register(memory, "VkDeviceMemory", 0);
+                state.SetMemory(device, id, 4096, pass == 0 ? 1u : 0u, pass != 1);
+                state.HoldMemory(device, buffer, "VkBuffer", memory);
+                state.AddMapping(id, IntPtr.Zero, 0x10000, 0, 4096, false, false, 1);
+                Assert.True(state.TryGetMapping(id, out GenState.MapEntry mapping));
+                Assert.Equal(pass == 2, mapping.UploadOnly);
+                state.RemoveMapping(id);
+                if (pass == 2)
+                    state.UntrackedMemoryBind(null);
+                Assert.False(mapping.UploadOnly);
+                state.Forget(id);
+            }
         }
 
         private static bool PushConstantsFit(GenState St, uint HandleId, uint Offset, uint Size)

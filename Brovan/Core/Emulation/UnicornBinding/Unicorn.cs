@@ -1826,10 +1826,10 @@ namespace Brovan.Core.Emulation
                 return !DisposedCheck() && _protection.Mirrors.Mirror(address, size, hostPointer, GuestPagePermissions.FromProtection(protection), out token);
         }
 
-        public bool FlushMirror(ulong address, ulong token)
+        public bool FlushMirror(ulong address, ulong token, bool keepWritable)
         {
             using (_mapsLock.EnterScope())
-                return !DisposedCheck() && _protection.Mirrors.Flush(address, token);
+                return !DisposedCheck() && _protection.Mirrors.Flush(address, token, keepWritable);
         }
 
         public bool InvalidateMirror(ulong address, ulong token)
@@ -2956,6 +2956,7 @@ namespace Brovan.Core.Emulation
                             _uc = IntPtr.Zero;
                         }
 
+                        _protection.Mirrors.DropOverlapping(0, ulong.MaxValue, true);
                         ClearMappedRegions();
                         foreach (KeyValuePair<IntPtr, BackingBlock> Entry in _table)
                             FreeBlock(Entry.Key, Entry.Value);

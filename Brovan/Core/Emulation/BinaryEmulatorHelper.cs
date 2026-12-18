@@ -226,7 +226,7 @@ namespace Brovan.Core.Emulation
         }
 
         // False when the mirror is gone, so the caller copies instead.
-        bool FlushMirror(ulong Address, ulong Token) => false;
+        bool FlushMirror(ulong Address, ulong Token, bool KeepWritable = false) => false;
 
         bool InvalidateMirror(ulong Address, ulong Token) => false;
 

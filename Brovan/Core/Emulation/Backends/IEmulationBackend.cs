@@ -1572,7 +1572,7 @@ namespace Brovan.Core.Emulation
         }
 
         // False lets the caller fall back to copying.
-        bool FlushMirror(ulong address, ulong token) => false;
+        bool FlushMirror(ulong address, ulong token, bool keepWritable = false) => false;
 
         // The guest refreshes each page on its next access.
         bool InvalidateMirror(ulong address, ulong token) => false;

@@ -477,6 +477,24 @@ namespace Brovan.Core.Emulation.OS.Windows
 
     internal sealed class GenState : IDisposable
     {
+        internal enum DeviceAccess : byte { Unknown, ReadOnly, MayWrite }
+
+        internal sealed class Allocation
+        {
+            public readonly ulong Size;
+            public readonly bool Coherent;
+            public readonly bool PrivateCoherent;
+            public DeviceAccess Access;
+
+            public Allocation(ulong size, bool coherent, bool privateMemory, bool optimizeUploads)
+            {
+                Size = size;
+                Coherent = coherent;
+                PrivateCoherent = coherent && privateMemory;
+                Access = PrivateCoherent && optimizeUploads ? DeviceAccess.Unknown : DeviceAccess.MayWrite;
+            }
+        }
+
         internal readonly struct MapEntry
         {
             public readonly IntPtr HostPtr;
@@ -485,12 +503,12 @@ namespace Brovan.Core.Emulation.OS.Windows
             public readonly ulong Size;
             public readonly bool Imported;
             public readonly bool Shared;
-            public readonly bool Coherent;
+            private readonly Allocation _allocation;
             public readonly uint Id;
 
             public readonly ulong MirrorToken;
 
-            public MapEntry(uint id, IntPtr hostPtr, ulong guestVa, ulong mapOffset, ulong size, bool imported, bool shared, ulong mirrorToken, bool coherent)
+            public MapEntry(uint id, IntPtr hostPtr, ulong guestVa, ulong mapOffset, ulong size, bool imported, bool shared, ulong mirrorToken, Allocation allocation)
             {
                 Id = id;
                 HostPtr = hostPtr;
@@ -500,14 +518,16 @@ namespace Brovan.Core.Emulation.OS.Windows
                 Imported = imported;
                 Shared = shared;
                 MirrorToken = mirrorToken;
-                Coherent = coherent;
+                _allocation = allocation;
             }
 
             public bool Mirrored => MirrorToken != 0;
+            public bool Coherent => _allocation.Coherent;
+            public bool UploadOnly => _allocation.Access == DeviceAccess.ReadOnly;
 
             public bool NeedsCopy => !Imported && !Shared && !Mirrored;
 
-            public MapEntry Copied() => new MapEntry(Id, HostPtr, GuestVa, MapOffset, Size, Imported, Shared, 0, Coherent);
+            public MapEntry Copied() => new MapEntry(Id, HostPtr, GuestVa, MapOffset, Size, Imported, Shared, 0, _allocation);
         }
 
         public readonly struct DeviceImport
@@ -556,14 +576,14 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         private readonly Dictionary<uint, GpuShare> _gpuShares = new();
         private readonly Dictionary<IntPtr, SurfaceHold> _swapchainHolds = new();
-        private readonly Dictionary<uint, ulong> _memorySizes = new Dictionary<uint, ulong>();
-        private readonly HashSet<uint> _coherentMemory = new HashSet<uint>();
+        private readonly Dictionary<uint, Allocation> _allocations = new();
+        private bool _untrackedBinds;
         private const uint MemoryPropertyHostCoherent = 0x4;
         private readonly Dictionary<IntPtr, DeviceImport> _deviceImports = new Dictionary<IntPtr, DeviceImport>();
         private readonly Dictionary<IntPtr, IntPtr> _devicePhysical = new Dictionary<IntPtr, IntPtr>();
         private readonly Dictionary<IntPtr, int> _deviceStandIns = new Dictionary<IntPtr, int>();
         private readonly Dictionary<IntPtr, SetLayoutShape?[]> _layoutSets = new Dictionary<IntPtr, SetLayoutShape?[]>();
-        private readonly Dictionary<IntPtr, ulong> _bufferSizes = new Dictionary<IntPtr, ulong>();
+        private readonly Dictionary<IntPtr, (ulong Size, bool ReadOnly)> _buffers = new();
         private const int RetireDrainMilliseconds = 2000;
         private static readonly int ImageInfoType = BrovVulkLayout.MemberOffset["VkImageCreateInfo.imageType"];
         private static readonly int ImageInfoFormat = BrovVulkLayout.MemberOffset["VkImageCreateInfo.format"];
@@ -614,6 +634,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         private static readonly int BindSparseBufferCount = BrovVulkLayout.MemberOffset["VkBindSparseInfo.bufferBindCount"];
         private static readonly int BindSparseOpaque = BrovVulkLayout.MemberOffset["VkBindSparseInfo.pImageOpaqueBinds"];
         private static readonly int BindSparseOpaqueCount = BrovVulkLayout.MemberOffset["VkBindSparseInfo.imageOpaqueBindCount"];
+        private static readonly int BindSparseImageCount = BrovVulkLayout.MemberOffset["VkBindSparseInfo.imageBindCount"];
         private static readonly int SparseBufferInfoSize = BrovVulkLayout.StructSize["VkSparseBufferMemoryBindInfo"];
         private static readonly int SparseBufferBinds = BrovVulkLayout.MemberOffset["VkSparseBufferMemoryBindInfo.pBinds"];
         private static readonly int SparseBufferBindCount = BrovVulkLayout.MemberOffset["VkSparseBufferMemoryBindInfo.bindCount"];
@@ -706,6 +727,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         private static readonly int VariableCountsList = BrovVulkLayout.MemberOffset["VkDescriptorSetVariableDescriptorCountAllocateInfo.pDescriptorCounts"];
         private static readonly int AddressInfoBuffer = BrovVulkLayout.MemberOffset["VkBufferDeviceAddressInfo.buffer"];
         private static readonly int BufferInfoNext = BrovVulkLayout.MemberOffset["VkBufferCreateInfo.pNext"];
+        private static readonly int BufferInfoFlags = BrovVulkLayout.MemberOffset["VkBufferCreateInfo.flags"];
         private static readonly int BufferInfoSize = BrovVulkLayout.MemberOffset["VkBufferCreateInfo.size"];
         private static readonly int BufferInfoUsage = BrovVulkLayout.MemberOffset["VkBufferCreateInfo.usage"];
         private static readonly int BufferUsage2 = BrovVulkLayout.MemberOffset["VkBufferUsageFlags2CreateInfo.usage"];
@@ -1069,7 +1091,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                             _layoutSets.Remove(e.Ptr);
                             break;
                         case "VkBuffer":
-                            _bufferSizes.Remove(e.Ptr);
+                            _buffers.Remove(e.Ptr);
                             _addressBuffers.Remove(e.Ptr);
                             break;
                         case "VkQueryPool":
@@ -1153,8 +1175,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                     FreeRetained(kept);
                 if (_importedMem.Remove(next, out IntPtr pin) && !Retire.TryDeferUnpin(next, _importMemory!, pin, owner, ownerType))
                     _importMemory!.UnpinBacking(pin);
-                _memorySizes.Remove(next);
-                _coherentMemory.Remove(next);
+                _allocations.Remove(next);
                 if (_exports.Count != 0)
                     _exports.Remove(next);
                 if (_gpuShares.Count != 0 && _gpuShares.Remove(next, out GpuShare? share))
@@ -1208,13 +1229,19 @@ namespace Brovan.Core.Emulation.OS.Windows
         {
             if (buffer == IntPtr.Zero || info == IntPtr.Zero)
                 return;
-            _bufferSizes[buffer] = *(ulong*)(info + BufferInfoSize);
+            const ulong inputs = BrovVulkConstants.VK_BUFFER_USAGE_TRANSFER_SRC_BIT | BrovVulkConstants.VK_BUFFER_USAGE_INDEX_BUFFER_BIT
+                | BrovVulkConstants.VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | BrovVulkConstants.VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT
+                | BrovVulkConstants.VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT;
+            bool plain = *(uint*)(info + BufferInfoFlags) == 0;
             ulong usage = *(uint*)(info + BufferInfoUsage);
             for (IntPtr node = *(IntPtr*)(info + BufferInfoNext); node != IntPtr.Zero; node = *(IntPtr*)(node + VkOffsets.NodePNext))
             {
                 if (*(int*)node == BrovVulkConstants.VK_STRUCTURE_TYPE_BUFFER_USAGE_FLAGS_2_CREATE_INFO)
                     usage = *(ulong*)(node + BufferUsage2);
+                else
+                    plain = false;
             }
+            _buffers[buffer] = (*(ulong*)(info + BufferInfoSize), plain && usage != 0 && (usage & ~inputs) == 0);
             if ((usage & (ulong)BrovVulkConstants.VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT) != 0 && Retire.IsCpu(device))
                 _addressBuffers.Add(buffer);
         }
@@ -1224,7 +1251,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (!_addressBuffers.Contains(buffer) || _bufferAddresses.ContainsKey(buffer))
                 return BrovVulkConstants.VK_SUCCESS;
             BrovVulkAddressSpace? space = Retire.AddressSpaceOf(device);
-            if (space == null || !_bufferSizes.TryGetValue(buffer, out ulong size))
+            if (space == null || !TryGetBufferSize(buffer, out ulong size))
                 return BrovVulkConstants.VK_ERROR_OUT_OF_HOST_MEMORY;
 
             byte* info = stackalloc byte[AddressInfoSize];
@@ -1259,7 +1286,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         public void CheckBufferRange(IntPtr buffer, ulong offset, ulong range)
         {
-            if (buffer == IntPtr.Zero || !_bufferSizes.TryGetValue(buffer, out ulong size))
+            if (buffer == IntPtr.Zero || !TryGetBufferSize(buffer, out ulong size))
                 return;
 
             if (offset > size || (range != WholeSize && range > size - offset))
@@ -1271,7 +1298,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (buffer == IntPtr.Zero)
                 return;
 
-            if (!_bufferSizes.TryGetValue(buffer, out ulong total) || offset > total || size > total - offset)
+            if (!TryGetBufferSize(buffer, out ulong total) || offset > total || size > total - offset)
                 throw new InvalidOperationException($"BrovVulk generic: {size} bytes at {offset} are outside the buffer.");
         }
 
@@ -1280,7 +1307,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (buffer == IntPtr.Zero)
                 return;
 
-            if (!_bufferSizes.TryGetValue(buffer, out ulong total) || offset >= total || (size != WholeSize && size > total - offset))
+            if (!TryGetBufferSize(buffer, out ulong total) || offset >= total || (size != WholeSize && size > total - offset))
                 throw new InvalidOperationException($"BrovVulk generic: {size} bytes at {offset} are outside the buffer.");
         }
 
@@ -1324,7 +1351,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             }
         }
 
-        public unsafe void CheckBufferBind(IntPtr device, IntPtr buffer, IntPtr memory, ulong offset)
+        public unsafe void CheckBufferBind(IGuestMemory inst, IntPtr device, IntPtr buffer, IntPtr memory, ulong offset, bool chained = false)
         {
             if (memory == IntPtr.Zero)
                 return;
@@ -1332,9 +1359,11 @@ namespace Brovan.Core.Emulation.OS.Windows
             ulong* requirements = stackalloc ulong[3];
             BrovVulkApi.vkGetBufferMemoryRequirements(device, buffer, (IntPtr)requirements);
             CheckMemorySpan(memory, offset, requirements[0]);
+            if (chained || !_buffers.TryGetValue(buffer, out var entry) || !entry.ReadOnly)
+                AllowDeviceWrites(inst, IdOf(memory, "VkDeviceMemory"));
         }
 
-        public unsafe void CheckImageBind(IntPtr device, IntPtr image, IntPtr memory, ulong offset, uint planeAspect)
+        public unsafe void CheckImageBind(IGuestMemory inst, IntPtr device, IntPtr image, IntPtr memory, ulong offset, uint planeAspect)
         {
             RefuseSwapchainImage(image);
             if (memory == IntPtr.Zero)
@@ -1366,18 +1395,20 @@ namespace Brovan.Core.Emulation.OS.Windows
             }
 
             CheckMemorySpan(memory, offset, size);
+            AllowDeviceWrites(inst, IdOf(memory, "VkDeviceMemory"));
         }
 
-        public unsafe void CheckBufferBinds(IntPtr device, IntPtr infos, uint count)
+        public unsafe void CheckBufferBinds(IGuestMemory inst, IntPtr device, IntPtr infos, uint count)
         {
             for (uint k = 0; infos != IntPtr.Zero && k < count; k++)
             {
                 IntPtr info = infos + (int)(k * (uint)BindBufferInfoSize);
-                CheckBufferBind(device, *(IntPtr*)(info + BindBufferInfoBuffer), *(IntPtr*)(info + BindBufferInfoMemory), *(ulong*)(info + BindBufferInfoOffset));
+                CheckBufferBind(inst, device, *(IntPtr*)(info + BindBufferInfoBuffer), *(IntPtr*)(info + BindBufferInfoMemory),
+                    *(ulong*)(info + BindBufferInfoOffset), *(IntPtr*)(info + VkOffsets.NodePNext) != IntPtr.Zero);
             }
         }
 
-        public unsafe void CheckImageBinds(IntPtr device, IntPtr infos, uint count)
+        public unsafe void CheckImageBinds(IGuestMemory inst, IntPtr device, IntPtr infos, uint count)
         {
             for (uint k = 0; infos != IntPtr.Zero && k < count; k++)
             {
@@ -1388,18 +1419,23 @@ namespace Brovan.Core.Emulation.OS.Windows
                     if (*(int*)node == BrovVulkConstants.VK_STRUCTURE_TYPE_BIND_IMAGE_PLANE_MEMORY_INFO)
                         aspect = *(uint*)(node + BindPlaneAspect);
                 }
-                CheckImageBind(device, *(IntPtr*)(info + BindImageInfoImage), *(IntPtr*)(info + BindImageInfoMemory), *(ulong*)(info + BindImageInfoOffset), aspect);
+                CheckImageBind(inst, device, *(IntPtr*)(info + BindImageInfoImage), *(IntPtr*)(info + BindImageInfoMemory), *(ulong*)(info + BindImageInfoOffset), aspect);
             }
         }
 
-        public unsafe void CheckSparseBinds(IntPtr infos, uint count)
+        // True when any of the infos binds memory.
+        public unsafe bool CheckSparseBinds(IntPtr infos, uint count)
         {
+            bool bindsMemory = false;
             for (uint k = 0; infos != IntPtr.Zero && k < count; k++)
             {
                 IntPtr info = infos + (int)(k * (uint)BindSparseSize);
+                bindsMemory |= *(uint*)(info + BindSparseBufferCount) != 0 || *(uint*)(info + BindSparseOpaqueCount) != 0
+                    || *(uint*)(info + BindSparseImageCount) != 0;
                 CheckSparseMemory(*(IntPtr*)(info + BindSparseBuffers), *(uint*)(info + BindSparseBufferCount), SparseBufferInfoSize, SparseBufferBinds, SparseBufferBindCount);
                 CheckSparseMemory(*(IntPtr*)(info + BindSparseOpaque), *(uint*)(info + BindSparseOpaqueCount), SparseOpaqueInfoSize, SparseOpaqueBinds, SparseOpaqueBindCount);
             }
+            return bindsMemory;
         }
 
         private unsafe void CheckSparseMemory(IntPtr infos, uint count, int infoSize, int bindsOffset, int bindCountOffset)
@@ -3187,7 +3223,14 @@ namespace Brovan.Core.Emulation.OS.Windows
                 HoldFor(CallDevice, view, "VkBufferView", *(IntPtr*)(info + BufferViewInfoBuffer), "VkBuffer");
         }
 
-        public void HoldMemory(IntPtr device, IntPtr resource, string type, IntPtr memory) => HoldFor(device, resource, type, memory, "VkDeviceMemory");
+        public void HoldMemory(IntPtr device, IntPtr resource, string type, IntPtr memory)
+        {
+            HoldFor(device, resource, type, memory, "VkDeviceMemory");
+            if (type == "VkBuffer" && _buffers.TryGetValue(resource, out var buffer) && buffer.ReadOnly
+                && _allocations.TryGetValue(IdOf(memory, "VkDeviceMemory"), out Allocation? allocation)
+                && allocation.Access == DeviceAccess.Unknown)
+                allocation.Access = DeviceAccess.ReadOnly;
+        }
 
         public unsafe void HoldMemories(IntPtr device, IntPtr infos, uint count, bool images)
         {
@@ -3197,7 +3240,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             for (uint k = 0; infos != IntPtr.Zero && k < count; k++)
             {
                 byte* info = (byte*)infos + (long)k * size;
-                HoldFor(device, *(IntPtr*)(info + resource), images ? "VkImage" : "VkBuffer", *(IntPtr*)(info + memory), "VkDeviceMemory");
+                HoldMemory(device, *(IntPtr*)(info + resource), images ? "VkImage" : "VkBuffer", *(IntPtr*)(info + memory));
             }
         }
 
@@ -3865,7 +3908,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return uint.MaxValue;
 
             ulong offset = *(ulong*)(info + BrovVulkStructMeta.DescriptorBufferInfoOffset), range = *(ulong*)(info + BrovVulkStructMeta.DescriptorBufferInfoRange);
-            if (!_bufferSizes.TryGetValue(buffer, out ulong size) || range == WholeSize || offset > size || range > size - offset)
+            if (!TryGetBufferSize(buffer, out ulong size) || range == WholeSize || offset > size || range > size - offset)
                 return 0;
             return (uint)Math.Min(size - offset - range, uint.MaxValue);
         }
@@ -3942,14 +3985,40 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         public bool HasMapping(uint id) => _mappings.ContainsKey(id);
 
-        public void SetMemorySize(uint id, ulong size) => _memorySizes[id] = size;
+        // A multi-bind may have succeeded for some resources even if the call fails.
+        internal void AllowDeviceWrites(IGuestMemory inst, uint id)
+        {
+            if (!_allocations.TryGetValue(id, out Allocation? allocation) || allocation.Access == DeviceAccess.MayWrite)
+                return;
+
+            bool drain = allocation.Access == DeviceAccess.ReadOnly;
+            allocation.Access = DeviceAccess.MayWrite;
+            if (drain && _mappings.TryGetValue(id, out MapEntry entry) && entry.Mirrored)
+                BrovVulkGenMemory.EndUpload(this, inst, entry);
+        }
+
+        public void UntrackedMemoryBind(IGuestMemory inst)
+        {
+            if (_untrackedBinds)
+                return;
+            _untrackedBinds = true;
+            foreach (uint id in _allocations.Keys)
+                AllowDeviceWrites(inst, id);
+        }
+
+        public void SetMemory(IntPtr device, uint id, ulong size, uint memoryTypeIndex, bool privateMemory, bool optimizeUploads = true)
+        {
+            uint[]? flags = DeviceGapsOf(device)?.MemoryTypeFlags;
+            bool coherent = flags != null && memoryTypeIndex < flags.Length && (flags[memoryTypeIndex] & MemoryPropertyHostCoherent) != 0;
+            _allocations[id] = new Allocation(size, coherent, privateMemory, optimizeUploads && !_untrackedBinds);
+        }
 
         public bool IsMemoryRangeInsideAllocation(uint id, ulong offset, ulong size)
         {
-            if (!_memorySizes.TryGetValue(id, out ulong allocated))
+            if (!_allocations.TryGetValue(id, out Allocation? allocation))
                 return false;
 
-            return offset <= allocated && size <= allocated - offset;
+            return offset <= allocation.Size && size <= allocation.Size - offset;
         }
 
         public void MarkImported(uint id, IGuestMemory memory, IntPtr pin)
@@ -4006,22 +4075,22 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         public int CommandBufferStandIns(IntPtr commandBuffer) => StandIns.CommandBuffers.TryGetValue(commandBuffer, out CommandBufferRecord? record) ? record.Bits : 0;
 
-        public ulong BufferSize(IntPtr buffer) => _bufferSizes.TryGetValue(buffer, out ulong size) ? size : 0;
+        private bool TryGetBufferSize(IntPtr buffer, out ulong size)
+        {
+            bool found = _buffers.TryGetValue(buffer, out var entry);
+            size = entry.Size;
+            return found;
+        }
+
+        public ulong BufferSize(IntPtr buffer) => TryGetBufferSize(buffer, out ulong size) ? size : 0;
 
         public void AddMapping(uint id, IntPtr hostPtr, ulong guestVa, ulong mapOffset, ulong size, bool imported, bool shared, ulong mirrorToken) =>
-            _mappings[id] = new MapEntry(id, hostPtr, guestVa, mapOffset, size, imported, shared, mirrorToken, _coherentMemory.Contains(id));
+            _mappings[id] = new MapEntry(id, hostPtr, guestVa, mapOffset, size, imported, shared, mirrorToken, _allocations[id]);
 
         public void CopyMapping(uint id)
         {
             if (_mappings.TryGetValue(id, out MapEntry entry))
                 _mappings[id] = entry.Copied();
-        }
-
-        public void SetMemoryCoherent(IntPtr device, uint id, uint memoryTypeIndex)
-        {
-            uint[]? flags = DeviceGapsOf(device)?.MemoryTypeFlags;
-            if (flags != null && memoryTypeIndex < flags.Length && (flags[memoryTypeIndex] & MemoryPropertyHostCoherent) != 0)
-                _coherentMemory.Add(id);
         }
 
         // Each fence counts as finished work once per reset.
@@ -4355,6 +4424,10 @@ namespace Brovan.Core.Emulation.OS.Windows
             _ownerKeys.Clear();
             if (!Retire.Drain(this, RetireDrainMilliseconds))
                 return false;
+            _mappings.Clear();
+            _allocations.Clear();
+            _buffers.Clear();
+            _untrackedBinds = false;
             foreach ((IntPtr[] Blocks, long Bytes) kept in _retained.Values)
                 FreeRetained(kept);
             _retained.Clear();

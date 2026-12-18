@@ -33,12 +33,15 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         private static readonly int ExportHandleTypes = BrovVulkLayout.MemberOffset["VkExportMemoryAllocateInfo.handleTypes"];
         private static readonly int ImportHandleType = BrovVulkLayout.MemberOffset["VkImportMemoryWin32HandleInfoKHR.handleType"];
+        private static readonly int AllocationFlags = BrovVulkLayout.MemberOffset["VkMemoryAllocateFlagsInfo.flags"];
         private static readonly int ImportHandle = BrovVulkLayout.MemberOffset["VkImportMemoryWin32HandleInfoKHR.handle"];
         private static readonly int ImportName = BrovVulkLayout.MemberOffset["VkImportMemoryWin32HandleInfoKHR.name"];
         private static readonly int GetHandleMemory = BrovVulkLayout.MemberOffset["VkMemoryGetWin32HandleInfoKHR.memory"];
         private static readonly int GetHandleType = BrovVulkLayout.MemberOffset["VkMemoryGetWin32HandleInfoKHR.handleType"];
 
         private static readonly IntPtr ExternalMemoryHostExtName = Marshal.StringToHGlobalAnsi("VK_EXT_external_memory_host");
+        private static readonly bool OptimizeUploads =
+            !string.Equals(Environment.GetEnvironmentVariable("BROVVULK_NO_UPLOAD_ONLY"), "1", StringComparison.Ordinal);
 
         private static readonly HashSet<string> AdvertisedInstanceExtensions = ExtensionNames(BrovVulkExtensions.Instance);
         private static readonly HashSet<string> AdvertisedDeviceExtensions = ExtensionNames(BrovVulkExtensions.Device);
@@ -328,8 +331,9 @@ namespace Brovan.Core.Emulation.OS.Windows
             }
 
             uint id = st.Register(memory, "VkDeviceMemory", deviceId);
-            st.SetMemorySize(id, requested);
-            st.SetMemoryCoherent(device, id, memoryTypeIndex);
+            IntPtr next = *(IntPtr*)(ai + VkOffsets.NodePNext);
+            bool plain = PlainAllocationChain(next);
+            st.SetMemory(device, id, requested, memoryTypeIndex, !external && imported == 0 && plain, OptimizeUploads && plain);
             if (exportTypes != 0)
                 st.SetExport(id, ExportedMemory.Of(st, device, exportTypes, requested, memoryTypeIndex));
             // NT: memory opened from a share keeps the share alive.
@@ -433,6 +437,24 @@ namespace Brovan.Core.Emulation.OS.Windows
         // The spec rejects the opaque handle types here, and the guest has no D3D resources of its own.
         internal static int GetMemoryWin32HandleProperties(GenState st, IGuestMemory inst, IntPtr device, int handleType, IntPtr handle, IntPtr properties) =>
             BrovVulkConstants.VK_ERROR_INVALID_EXTERNAL_HANDLE;
+
+        // Device-address flags and a dedicated allocation give the device no access; later binds decide it.
+        private static bool PlainAllocationChain(IntPtr next)
+        {
+            bool flags = false, dedicated = false;
+            for (; next != IntPtr.Zero; next = *(IntPtr*)(next + VkOffsets.NodePNext))
+            {
+                int type = *(int*)next;
+                if (type == BrovVulkConstants.VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO && !flags
+                    && *(uint*)(next + AllocationFlags) == BrovVulkConstants.VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT)
+                    flags = true;
+                else if (type == BrovVulkConstants.VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO && !dedicated)
+                    dedicated = true;
+                else
+                    return false;
+            }
+            return true;
+        }
 
         private static bool ImportTypeBitsAllow(IntPtr device, GenState.DeviceImport di, IntPtr host, uint memoryTypeIndex)
         {
@@ -561,7 +583,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             List<uint>? lost = null;
             foreach (GenState.MapEntry e in st.Mappings)
             {
-                if (e.Mirrored && inst.FlushMirror(e.GuestVa, e.MirrorToken))
+                if (e.Mirrored && inst.FlushMirror(e.GuestVa, e.MirrorToken, e.UploadOnly))
                     continue;
                 if (e.Mirrored)
                     (lost ??= new List<uint>()).Add(e.Id);
@@ -583,9 +605,20 @@ namespace Brovan.Core.Emulation.OS.Windows
             foreach (uint id in ids)
             {
                 if (st.TryGetMapping(id, out GenState.MapEntry e) && e.Mirrored)
-                    inst.UnmirrorHostMemory(e.GuestVa, e.MirrorToken);
-                st.CopyMapping(id);
+                    StopMirroring(st, inst, e);
             }
+        }
+
+        private static void StopMirroring(GenState st, IGuestMemory inst, GenState.MapEntry entry)
+        {
+            inst.UnmirrorHostMemory(entry.GuestVa, entry.MirrorToken);
+            st.CopyMapping(entry.Id);
+        }
+
+        internal static void EndUpload(GenState st, IGuestMemory inst, GenState.MapEntry entry)
+        {
+            if (!inst.InvalidateMirror(entry.GuestVa, entry.MirrorToken))
+                StopMirroring(st, inst, entry);
         }
 
         // Non-coherent memory waits for vkInvalidateMappedMemoryRanges.
@@ -594,7 +627,14 @@ namespace Brovan.Core.Emulation.OS.Windows
             List<uint>? lost = null;
             foreach (GenState.MapEntry e in st.Mappings)
             {
-                if (e.Mirrored && e.Coherent && !inst.InvalidateMirror(e.GuestVa, e.MirrorToken))
+                if (!e.Mirrored || !e.Coherent)
+                    continue;
+                if (e.UploadOnly)
+                {
+                    ImportStats.Record(ImportOutcome.UploadInvalidationSkipped, e.Size);
+                    continue;
+                }
+                if (!inst.InvalidateMirror(e.GuestVa, e.MirrorToken))
                     (lost ??= new List<uint>()).Add(e.Id);
             }
 
@@ -780,6 +820,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             MappingShared,
             MappingMirrored,
             MappingCopied,
+            UploadInvalidationSkipped,
             ExternalMemory,
         }
 

@@ -373,7 +373,8 @@ namespace Brovan.Core.Emulation.OS.Windows
         {
             if (!st.Retire._queues.ContainsKey(queue))
             {
-                st.CheckSparseBinds(binds, count);
+                if (st.CheckSparseBinds(binds, count))
+                    st.UntrackedMemoryBind(inst);
                 return BrovVulkApi.vkQueueBindSparse(queue, count, binds, fence);
             }
 

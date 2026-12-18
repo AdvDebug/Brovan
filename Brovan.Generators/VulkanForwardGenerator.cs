@@ -2604,22 +2604,27 @@ namespace Brovan.Generators
             string line;
             switch (c.Name)
             {
+                case "vkBindAccelerationStructureMemoryNV":
+                case "vkBindVideoSessionMemoryKHR":
+                case "vkCmdBindTileMemoryQCOM":
+                    line = "st.UntrackedMemoryBind(inst);";
+                    break;
                 case "vkBindBufferMemory":
-                    line = "st.CheckBufferBind(p0, p1, p2, p3);";
+                    line = "st.CheckBufferBind(inst, p0, p1, p2, p3);";
                     post.Add("                if (rr >= 0) st.HoldMemory(p0, p1, \"VkBuffer\", p2);");
                     post.Add("                if (rr >= 0) rr = st.RegisterAddress(p0, p1);");
                     break;
                 case "vkBindImageMemory":
-                    line = "st.CheckImageBind(p0, p1, p2, p3, 0u);";
+                    line = "st.CheckImageBind(inst, p0, p1, p2, p3, 0u);";
                     post.Add("                if (rr >= 0) st.HoldMemory(p0, p1, \"VkImage\", p2);");
                     break;
                 case "vkBindBufferMemory2":
-                    line = "st.CheckBufferBinds(p0, p2, p1);";
+                    line = "st.CheckBufferBinds(inst, p0, p2, p1);";
                     post.Add("                if (rr >= 0) st.HoldMemories(p0, p2, p1, false);");
                     post.Add("                if (rr >= 0) rr = st.RegisterAddresses(p0, p2, p1);");
                     break;
                 case "vkBindImageMemory2":
-                    line = "st.CheckImageBinds(p0, p2, p1);";
+                    line = "st.CheckImageBinds(inst, p0, p2, p1);";
                     post.Add("                if (rr >= 0) st.HoldMemories(p0, p2, p1, true);");
                     break;
                 case "vkCreateBufferView":

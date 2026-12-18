@@ -1,6 +1,8 @@
 using System;
 using System.Collections.Generic;
+using System.Numerics;
 using System.Runtime.CompilerServices;
+using System.Runtime.Intrinsics;
 using System.Text;
 using System.Threading;
 using Brovan.Core.Helpers;
@@ -16,6 +18,8 @@ namespace Brovan.Core.Emulation
         public readonly ulong Token;
         public readonly List<ulong> Written = new List<ulong>();
         public ulong Epoch = 1;
+        public ulong Submission;
+        public int Retained;
         public bool HasCurrentPages;
 
         public MirrorRange(ulong start, ulong end, IntPtr host, ulong token)
@@ -37,6 +41,7 @@ namespace Brovan.Core.Emulation
         public MirrorRange? Range;
         public ulong Epoch;
         public byte[]? Twin;
+        public ulong LastUpload;
     }
 
     // Every call holds the binding's mapping lock.
@@ -73,6 +78,10 @@ namespace Brovan.Core.Emulation
 
         private static readonly bool Disabled =
             string.Equals(Environment.GetEnvironmentVariable("BROVAN_NO_PAGE_MIRROR"), "1", StringComparison.Ordinal);
+        private static readonly bool RetainUploads =
+            !string.Equals(Environment.GetEnvironmentVariable("BROVAN_NO_RETAIN_UPLOADS"), "1", StringComparison.Ordinal);
+        // On FEX, sixteen idle compares cost less than one write fault.
+        private const ulong RetainedIdleSubmissions = 16;
 
         private static long _nextToken;
 
@@ -80,6 +89,7 @@ namespace Brovan.Core.Emulation
         private readonly Stack<byte[]> _freeTwins = new Stack<byte[]>();
         private readonly List<byte[]> _sending = new List<byte[]>();
         private int _twins;
+        private int _retained;
 
         // Publish a sorted snapshot with one range per page for readers outside the mapping lock.
         private MirrorRange[] _ranges = Array.Empty<MirrorRange>();
@@ -157,12 +167,12 @@ namespace Brovan.Core.Emulation
         }
 
         // A protection failure drops the mirror, so the caller falls back to copying.
-        public bool Flush(ulong start, ulong token)
+        public bool Flush(ulong start, ulong token, bool keepWritable = false)
         {
             MirrorRange? range = Find(start, token);
             if (range == null)
                 return false;
-            if (FlushRange(range))
+            if (keepWritable && RetainUploads ? FlushUploads(range) : FlushRange(range))
                 return true;
 
             Lose(range);
@@ -212,15 +222,16 @@ namespace Brovan.Core.Emulation
         // Drop the entire mirror on overlap and refresh surviving pages for whole-range copies.
         public bool DropOverlapping(ulong address, ulong size, bool removed)
         {
-            bool dropped = false;
             MirrorRange[] ranges = _ranges;
             ulong end = address + size < address ? ulong.MaxValue : address + size;
-            for (int index = FirstEndingAfter(ranges, address, true); index < ranges.Length && ranges[index].FirstPage < end; index++)
-            {
-                Drop(ranges[index], address, end, true, removed);
-                dropped = true;
-            }
-            return dropped;
+            int first = FirstEndingAfter(ranges, address, true);
+            int index = first;
+            for (; index < ranges.Length && ranges[index].FirstPage < end; index++)
+                Drop(ranges[index], address, end, true, removed, false);
+            if (index == first)
+                return false;
+            RemoveRun(first, index - first);
+            return true;
         }
 
         public bool CompleteGuestAccess(ulong pageBase, ref MirrorPage page, GuestPagePermission permission, GuestPagePermission needed)
@@ -300,16 +311,85 @@ namespace Brovan.Core.Emulation
                     ulong chunk = Math.Min(to, page + PageSize) - from;
                     byte* guest = (byte*)_backend.HostPage(page);
                     if (guest != null)
-                        Buffer.MemoryCopy(guest + (from - page), (byte*)range.Host + (long)(from - range.Start), chunk, chunk);
+                    {
+                        ReadOnlySpan<byte> source = new ReadOnlySpan<byte>(guest + (from - page), (int)chunk);
+                        ref MirrorPage state = ref _backend.FindMirror(page);
+                        if (!Unsafe.IsNullRef(ref state) && state.Twin != null)
+                        {
+                            Span<byte> updated = state.Twin.AsSpan((int)(from - page), (int)chunk);
+                            source.CopyTo(updated);
+                            source = updated;
+                        }
+                        source.CopyTo(new Span<byte>((byte*)range.Host + (long)(from - range.Start), (int)chunk));
+                    }
                     from += chunk;
                 }
             }
         }
 
+        // Only a single guest processor can leave write enabled during the comparison.
+        private bool FlushUploads(MirrorRange range)
+        {
+            ulong previous = range.Submission++;
+            List<ulong> written = range.Written;
+            if (written.Count == 0)
+                return true;
+
+            int retainedBefore = range.Retained;
+            _retained -= retainedBefore;
+            int kept = 0;
+            long bytes = 0;
+            long limit = MemoryBudget.PageMirrorTwinBytes / (4 * (long)PageSize);
+            for (int index = 0; index < written.Count; index++)
+            {
+                ulong page = written[index];
+                ref MirrorPage state = ref _backend.FindMirror(page);
+                byte[] twin = state.Twin!;
+                long changed = SendChanges(range, page, twin);
+                bytes += changed;
+
+                // A page kept writable shows a write only as a change, a page that faulted since the last flush was written.
+                bool retained = index < retainedBefore;
+                bool rewritten = !retained || changed != 0;
+                ulong lastWrite = state.LastUpload;
+                if (rewritten)
+                    state.LastUpload = range.Submission;
+                bool keep = rewritten
+                    ? retained || (previous != 0 && lastWrite == previous)
+                    : range.Submission - lastWrite <= RetainedIdleSubmissions;
+                if (keep && _retained + kept < limit)
+                {
+                    if (changed != 0)
+                        new ReadOnlySpan<byte>((void*)_backend.HostPage(page), (int)PageSize).CopyTo(twin);
+                    written[kept++] = page;
+                }
+                else
+                {
+                    // An idle page may still be rewritten with the same bytes.
+                    if (retained)
+                        state.LastUpload = range.Submission;
+                    state.Twin = null;
+                    _freeTwins.Push(twin);
+                    _backend.Reveal(page);
+                }
+            }
+
+            Stats.Count(ref Stats.FlushedPages, written.Count);
+            Stats.Count(ref Stats.FlushedBytes, bytes);
+            Stats.Count(ref Stats.RetainedPages, kept);
+            range.Retained = kept;
+            _retained += kept;
+            written.RemoveRange(kept, written.Count - kept);
+            return _backend.Finish();
+        }
+
         private bool FlushRange(MirrorRange range)
         {
             if (range.Written.Count == 0)
+            {
+                range.Submission++;
                 return true;
+            }
 
             // Revoke write before diffing so a racing guest store waits for the mapping lock.
             TakeTwins(range, true);
@@ -320,6 +400,9 @@ namespace Brovan.Core.Emulation
 
         private void TakeTwins(MirrorRange range, bool reveal)
         {
+            _retained -= range.Retained;
+            range.Retained = 0;
+            range.Submission++;
             _sending.Clear();
             foreach (ulong page in range.Written)
             {
@@ -360,6 +443,33 @@ namespace Brovan.Core.Emulation
             fixed (byte* old = twin)
             {
                 int offset = start;
+                if (Vector128.IsHardwareAccelerated)
+                {
+                    for (; offset <= end - Vector128<byte>.Count; offset += Vector128<byte>.Count)
+                    {
+                        Vector128<byte> current = Vector128.Load(guest + offset);
+                        Vector128<byte> previous = Vector128.Load(old + offset);
+                        if (current == previous)
+                            continue;
+
+                        uint changed = (~Vector128.Equals(current, previous)).ExtractMostSignificantBits();
+                        if (changed == ushort.MaxValue)
+                        {
+                            current.Store(host + offset);
+                            bytes += Vector128<byte>.Count;
+                            continue;
+                        }
+
+                        while (changed != 0)
+                        {
+                            int index = offset + BitOperations.TrailingZeroCount(changed);
+                            host[index] = guest[index];
+                            changed &= changed - 1;
+                            bytes++;
+                        }
+                    }
+                }
+
                 while (offset < end)
                 {
                     if (end - offset >= sizeof(ulong) && Unsafe.ReadUnaligned<ulong>(guest + offset) == Unsafe.ReadUnaligned<ulong>(old + offset))
@@ -401,7 +511,7 @@ namespace Brovan.Core.Emulation
         }
 
         // The caller handles protection inside [keepFrom, keepTo). Skip refresh for pages it removes.
-        private void Drop(MirrorRange range, ulong keepFrom, ulong keepTo, bool refresh, bool keptRemoved)
+        private void Drop(MirrorRange range, ulong keepFrom, ulong keepTo, bool refresh, bool keptRemoved, bool unlist = true)
         {
             for (ulong page = range.FirstPage; page < range.PageEnd; page += PageSize)
             {
@@ -422,7 +532,9 @@ namespace Brovan.Core.Emulation
                 _backend.EndMirror(page, !kept);
             }
             range.Written.Clear();
-            Remove(range);
+            _retained -= range.Retained;
+            if (unlist)
+                Remove(range);
         }
 
         private byte[]? TakeTwin()
@@ -455,12 +567,15 @@ namespace Brovan.Core.Emulation
         private void Remove(MirrorRange range)
         {
             int index = Array.IndexOf(_ranges, range);
-            if (index < 0)
-                return;
+            if (index >= 0)
+                RemoveRun(index, 1);
+        }
 
-            MirrorRange[] ranges = new MirrorRange[_ranges.Length - 1];
+        private void RemoveRun(int index, int count)
+        {
+            MirrorRange[] ranges = _ranges.Length == count ? Array.Empty<MirrorRange>() : new MirrorRange[_ranges.Length - count];
             Array.Copy(_ranges, 0, ranges, 0, index);
-            Array.Copy(_ranges, index + 1, ranges, index, _ranges.Length - index - 1);
+            Array.Copy(_ranges, index + count, ranges, index, _ranges.Length - index - count);
             Volatile.Write(ref _ranges, ranges);
 
             if (ranges.Length == 0)
@@ -499,6 +614,7 @@ namespace Brovan.Core.Emulation
             public static long Invalidations;
             public static long EarlyFlushes;
             public static long SkippedInvalidations;
+            public static long RetainedPages;
 
             private static readonly PeriodicStats Log = new PeriodicStats("BROVAN_PAGE_MIRROR_STATS", "Page mirror:", Describe);
 
@@ -526,6 +642,7 @@ namespace Brovan.Core.Emulation
                     .Append(" flushedBytes=").Append(Interlocked.Read(ref FlushedBytes))
                     .Append(" invalidations=").Append(Interlocked.Read(ref Invalidations))
                     .Append(" earlyFlushes=").Append(Interlocked.Read(ref EarlyFlushes))
+                    .Append(" retainedPages=").Append(Interlocked.Read(ref RetainedPages))
                     .Append(" skippedInvalidations=").Append(Interlocked.Read(ref SkippedInvalidations));
         }
     }

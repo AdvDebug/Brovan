@@ -709,10 +709,10 @@ namespace Brovan.Core.Emulation
             return !WindowCheck() && _protection.Mirrors.Mirror(address, size, hostPointer, GuestPagePermissions.FromProtection(protection), out token);
         }
 
-        public bool FlushMirror(ulong address, ulong token)
+        public bool FlushMirror(ulong address, ulong token, bool keepWritable)
         {
             using RankedLock.Scope hold = _pages.LockMappings();
-            return !WindowCheck() && _protection.Mirrors.Flush(address, token);
+            return !WindowCheck() && _protection.Mirrors.Flush(address, token, keepWritable);
         }
 
         public bool InvalidateMirror(ulong address, ulong token)
@@ -1558,6 +1558,7 @@ namespace Brovan.Core.Emulation
             using (_pages.LockMappings())
             {
                 cleared = GuestMemory.UnmapView(0, GuestLimit) == GuestMemory.Ok;
+                _protection.Mirrors.DropOverlapping(0, GuestLimit, true);
                 _pages.Clear();
                 _frees.CompletePassed(true);
                 foreach (KeyValuePair<IntPtr, BackingBlock> entry in _backings)

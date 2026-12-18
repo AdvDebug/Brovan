@@ -2569,10 +2569,12 @@ namespace Brovan.Core.Emulation
             return _emulator.MirrorHostMemory(Address, Size, HostPointer, Region.Protections, out Token);
         }
 
-        public bool FlushMirror(ulong Address, ulong Token)
+        public bool FlushMirror(ulong Address, ulong Token, bool KeepWritable = false)
         {
             using RankedLock.Scope AddressHold = AddressSpace.Hold();
-            return _emulator.FlushMirror(Address, Token);
+            bool Retain = KeepWritable && !RunsSeveralWorkers && _emulator.ProcessorLimit == 1
+                && TryFindMemoryRegion(Address, out MemoryRegion Region) && !Region.IsWriteWatch;
+            return _emulator.FlushMirror(Address, Token, Retain);
         }
 
         public bool InvalidateMirror(ulong Address, ulong Token)
