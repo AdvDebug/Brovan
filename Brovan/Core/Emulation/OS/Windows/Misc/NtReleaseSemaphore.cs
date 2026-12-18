@@ -66,7 +66,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 Instance._emulator.WriteMemory(PreviousCountPtr, PreviousCount);
 
             if (PreviousCount == 0 && Semaphore.CurrentCount > 0 && Instance.WakeWaitersForObject(Semaphore))
-                Instance._emulator.StopEmulation();
+                Instance.LimitSliceAfterWake();
 
             return NTSTATUS.STATUS_SUCCESS;
         }

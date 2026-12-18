@@ -798,7 +798,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             Completion.Post(Entry);
 
             if (Instance.WakeWaitersForObject(Completion))
-                Instance._emulator.StopEmulation();
+                Instance.LimitSliceAfterWake();
         }
 
         /// <param name="QueueCompletion">False for a request that failed without pending, which gets no APC or packet.</param>

@@ -70,7 +70,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 Instance._emulator.WriteMemory(PreviousStatePtr, (uint)Prev);
 
             if (Signaled && Instance.WakeWaitersForObject(Ev))
-                Instance._emulator.StopEmulation();
+                Instance.LimitSliceAfterWake();
 
             return NTSTATUS.STATUS_SUCCESS;
         }

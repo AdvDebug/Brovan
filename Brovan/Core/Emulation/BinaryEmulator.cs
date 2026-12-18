@@ -2426,6 +2426,13 @@ namespace Brovan.Core.Emulation
             _emulator.StopEmulation();
         }
 
+        // For a wake whose woken threads the scheduler already holds.
+        internal void LimitSliceAfterWake()
+        {
+            if (!_emulator.TryLimitSlice(WakeSliceLimitMicroseconds))
+                _emulator.StopEmulation();
+        }
+
         private const int WakeSliceLimitMicroseconds = 500;
 
         // NT only yields to a thread that is ready to run (KeYieldExecution).

@@ -701,8 +701,11 @@ namespace Brovan.Core.Emulation
                 if (Thread.State != EmulatedThreadState.Waiting || !Thread.WaitActive)
                     continue;
 
-                if (TryWakeWaiter(Thread))
-                    WokeThread = true;
+                if (!TryWakeWaiter(Thread))
+                    continue;
+                WokeThread = true;
+                if (MlfqLevels > 0)
+                    EnqueueMlfqThread(Thread, MlfqReadyQueues, MlfqQueuedThreads, MlfqLevels, MlfqSchedulerTick, WokeThread: true);
             }
 
             Candidates.Clear();

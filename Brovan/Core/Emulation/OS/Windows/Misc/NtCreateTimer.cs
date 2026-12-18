@@ -152,7 +152,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                     Timer.DueTick = Instance.CreateEmulatedDeadlineMilliseconds(Timer.PeriodMilliseconds);
 
                 if (Instance.WakeWaitersForObject(Timer) || Instance.HasWaiters(Timer))
-                    Instance._emulator.StopEmulation();
+                    Instance.LimitSliceAfterWake();
             }
         }
 
