@@ -485,6 +485,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             public readonly bool Coherent;
             public readonly bool PrivateCoherent;
             public DeviceAccess Access;
+            public bool CoherentImportRefused;
 
             public Allocation(ulong size, bool coherent, bool privateMemory, bool optimizeUploads)
             {
@@ -1175,7 +1176,8 @@ namespace Brovan.Core.Emulation.OS.Windows
                     FreeRetained(kept);
                 if (_importedMem.Remove(next, out IntPtr pin) && !Retire.TryDeferUnpin(next, _importMemory!, pin, owner, ownerType))
                     _importMemory!.UnpinBacking(pin);
-                _allocations.Remove(next);
+                if (_allocations.Remove(next, out Allocation? gone) && gone.CoherentImportRefused)
+                    BrovVulkGenMemory.ImportStats.ForgetRefusedCoherent(gone.Size, gone.Access == DeviceAccess.MayWrite);
                 if (_exports.Count != 0)
                     _exports.Remove(next);
                 if (_gpuShares.Count != 0 && _gpuShares.Remove(next, out GpuShare? share))
@@ -3993,6 +3995,8 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             bool drain = allocation.Access == DeviceAccess.ReadOnly;
             allocation.Access = DeviceAccess.MayWrite;
+            if (allocation.CoherentImportRefused)
+                BrovVulkGenMemory.ImportStats.RefusedCoherentMayWrite(allocation.Size);
             if (drain && _mappings.TryGetValue(id, out MapEntry entry) && entry.Mirrored)
                 BrovVulkGenMemory.EndUpload(this, inst, entry);
         }
@@ -4011,6 +4015,16 @@ namespace Brovan.Core.Emulation.OS.Windows
             uint[]? flags = DeviceGapsOf(device)?.MemoryTypeFlags;
             bool coherent = flags != null && memoryTypeIndex < flags.Length && (flags[memoryTypeIndex] & MemoryPropertyHostCoherent) != 0;
             _allocations[id] = new Allocation(size, coherent, privateMemory, optimizeUploads && !_untrackedBinds);
+        }
+
+        public bool IsCoherentMemory(uint id) => _allocations.TryGetValue(id, out Allocation? allocation) && allocation.Coherent;
+
+        public void NoteCoherentImportRefused(uint id)
+        {
+            if (!BrovVulkGenMemory.ImportStats.Enabled || !_allocations.TryGetValue(id, out Allocation? allocation) || !allocation.Coherent)
+                return;
+            allocation.CoherentImportRefused = true;
+            BrovVulkGenMemory.ImportStats.RefusedCoherent(allocation.Size, allocation.Access == DeviceAccess.MayWrite);
         }
 
         public bool IsMemoryRangeInsideAllocation(uint id, ulong offset, ulong size)
@@ -4425,6 +4439,14 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (!Retire.Drain(this, RetireDrainMilliseconds))
                 return false;
             _mappings.Clear();
+            if (BrovVulkGenMemory.ImportStats.Enabled)
+            {
+                foreach (Allocation gone in _allocations.Values)
+                {
+                    if (gone.CoherentImportRefused)
+                        BrovVulkGenMemory.ImportStats.ForgetRefusedCoherent(gone.Size, gone.Access == DeviceAccess.MayWrite);
+                }
+            }
             _allocations.Clear();
             _buffers.Clear();
             _untrackedBinds = false;

@@ -239,6 +239,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return translated;
 
             uint imported = 0;
+            bool typeRefused = false;
             IntPtr memory = IntPtr.Zero;
             IntPtr pin = IntPtr.Zero;
             int rr = -1;
@@ -268,7 +269,10 @@ namespace Brovan.Core.Emulation.OS.Windows
                 else if (((ulong)host & (di.Alignment - 1)) != 0)
                     ImportStats.Record(ImportOutcome.HostPointerMisaligned, size);
                 else if (!ImportTypeBitsAllow(device, di, host, memoryTypeIndex))
+                {
+                    typeRefused = true;
                     ImportStats.Record(ImportOutcome.MemoryTypeNotImportable, size);
+                }
                 else if ((pin = inst.PinBacking(host, aligned)) == IntPtr.Zero)
                     ImportStats.Record(ImportOutcome.BackingNotPinnable, size);
                 else
@@ -334,6 +338,10 @@ namespace Brovan.Core.Emulation.OS.Windows
             IntPtr next = *(IntPtr*)(ai + VkOffsets.NodePNext);
             bool plain = PlainAllocationChain(next);
             st.SetMemory(device, id, requested, memoryTypeIndex, !external && imported == 0 && plain, OptimizeUploads && plain);
+            if (typeRefused)
+                st.NoteCoherentImportRefused(id);
+            if (ImportStats.Enabled && imported == 0 && st.IsCoherentMemory(id))
+                ImportStats.RecordChain(next, AllocationFlags);
             if (exportTypes != 0)
                 st.SetExport(id, ExportedMemory.Of(st, device, exportTypes, requested, memoryTypeIndex));
             // NT: memory opened from a share keeps the share alive.
@@ -802,7 +810,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             }
         }
 
-        private enum ImportOutcome
+        internal enum ImportOutcome
         {
             Imported,
             NoGuestBounce,
@@ -828,7 +836,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         /// Set BROVVULK_IMPORT_STATS=1 to record why host-pointer import falls back to the copy path,
         /// and what the fallback costs per queue submit.
         /// </summary>
-        private static class ImportStats
+        internal static class ImportStats
         {
             private static readonly PeriodicStats Log = new PeriodicStats("BROVVULK_IMPORT_STATS", "BrovVulk import stats:", Describe);
 
@@ -862,6 +870,75 @@ namespace Brovan.Core.Emulation.OS.Windows
                 Log.Tick();
             }
 
+            // Coherent allocations whose memory type the import refused, by size class.
+            private static readonly ulong[] SizeLimits = { 64UL << 10, 256UL << 10, 1UL << 20, 4UL << 20, 16UL << 20, 64UL << 20, 256UL << 20 };
+            private static readonly int[] RefusedCounts = new int[SizeLimits.Length + 1];
+            private static readonly int[] RefusedMayWrite = new int[SizeLimits.Length + 1];
+            private static ulong _refusedLive;
+            private static ulong _refusedPeak;
+            private static ulong _refusedLiveMayWrite;
+
+            // pNext chains of coherent allocations that were not imported.
+            private static readonly Dictionary<int, int> ChainTypes = new Dictionary<int, int>();
+            private static readonly Dictionary<uint, int> AllocateFlags = new Dictionary<uint, int>();
+            private static int _emptyChains;
+            private const int MaxChainKinds = 32;
+            private const int MaxChainLength = 16;
+
+            internal static unsafe void RecordChain(IntPtr next, int flagsOffset)
+            {
+                if (next == IntPtr.Zero)
+                    _emptyChains++;
+                int depth = 0;
+                for (IntPtr node = next; node != IntPtr.Zero && depth < MaxChainLength; node = *(IntPtr*)(node + VkOffsets.NodePNext), depth++)
+                {
+                    int type = *(int*)node;
+                    if (ChainTypes.TryGetValue(type, out int seen))
+                        ChainTypes[type] = seen + 1;
+                    else if (ChainTypes.Count < MaxChainKinds)
+                        ChainTypes[type] = 1;
+                    if (type != BrovVulkConstants.VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO)
+                        continue;
+                    uint flags = *(uint*)(node + flagsOffset);
+                    if (AllocateFlags.TryGetValue(flags, out int same))
+                        AllocateFlags[flags] = same + 1;
+                    else if (AllocateFlags.Count < MaxChainKinds)
+                        AllocateFlags[flags] = 1;
+                }
+                Log.Tick();
+            }
+
+            private static int SizeClass(ulong size)
+            {
+                int index = 0;
+                while (index < SizeLimits.Length && size > SizeLimits[index])
+                    index++;
+                return index;
+            }
+
+            internal static void RefusedCoherent(ulong size, bool mayWrite)
+            {
+                RefusedCounts[SizeClass(size)]++;
+                _refusedLive += size;
+                _refusedPeak = Math.Max(_refusedPeak, _refusedLive);
+                if (mayWrite)
+                    RefusedCoherentMayWrite(size);
+                Log.Tick();
+            }
+
+            internal static void RefusedCoherentMayWrite(ulong size)
+            {
+                RefusedMayWrite[SizeClass(size)]++;
+                _refusedLiveMayWrite += size;
+            }
+
+            internal static void ForgetRefusedCoherent(ulong size, bool mayWrite)
+            {
+                _refusedLive -= Math.Min(_refusedLive, size);
+                if (mayWrite)
+                    _refusedLiveMayWrite -= Math.Min(_refusedLiveMayWrite, size);
+            }
+
             private static void Describe(StringBuilder sb)
             {
                 for (int i = 0; i < Counts.Length; i++)
@@ -881,6 +958,28 @@ namespace Brovan.Core.Emulation.OS.Windows
 
                 if (_syncCalls != 0)
                     sb.Append(" avgPerSubmit=").Append((_syncBytes / (ulong)_syncCalls) >> 10).Append(" KB");
+
+                if (_emptyChains != 0 || ChainTypes.Count != 0)
+                {
+                    sb.Append(" | coherentChains empty=").Append(_emptyChains);
+                    foreach (KeyValuePair<int, int> entry in ChainTypes)
+                        sb.Append(" sType").Append(entry.Key).Append('=').Append(entry.Value);
+                    foreach (KeyValuePair<uint, int> entry in AllocateFlags)
+                        sb.Append(" flags0x").Append(entry.Key.ToString("x")).Append('=').Append(entry.Value);
+                }
+
+                if (_refusedPeak == 0)
+                    return;
+                sb.Append(" | refusedCoherent sizes(count/mayWrite)=");
+                for (int i = 0; i < RefusedCounts.Length; i++)
+                {
+                    sb.Append(i == 0 ? "" : " ").Append(i < SizeLimits.Length ? "<=" : ">");
+                    ulong limit = SizeLimits[Math.Min(i, SizeLimits.Length - 1)];
+                    sb.Append(limit >= 1UL << 20 ? $"{limit >> 20}M" : $"{limit >> 10}K");
+                    sb.Append(':').Append(RefusedCounts[i]).Append('/').Append(RefusedMayWrite[i]);
+                }
+                sb.Append(" live=").Append(_refusedLive >> 10).Append(" KB peak=").Append(_refusedPeak >> 10)
+                  .Append(" KB liveMayWrite=").Append(_refusedLiveMayWrite >> 10).Append(" KB");
             }
         }
     }
