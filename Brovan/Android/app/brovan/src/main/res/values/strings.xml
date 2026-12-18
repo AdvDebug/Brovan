@@ -104,6 +104,8 @@
     <string name="settings_app">App</string>
     <string name="settings_controls">On-screen controls</string>
     <string name="settings_network">Network access</string>
+    <string name="settings_zero_copy">Experimental zero-copy GPU writes</string>
+    <string name="settings_zero_copy_summary">Games send graphics data to the GPU without an extra copy, which can make uploads much faster. Other memory work in that game can get slower. For 64-bit games on Fast, protected with 1 core.</string>
     <string name="settings_jit_cache">JIT code cache</string>
     <string name="settings_jit_cache_summary">Reuse translated code on the next launch</string>
     <string name="settings_relax_vulkan">Vulkan compatibility</string>

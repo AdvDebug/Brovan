@@ -218,6 +218,7 @@ namespace Brovan.Core.Emulation
 
         /// <summary>Keeps every guest access of a FEX guest inside its memory window.</summary>
         public bool Contain;
+        public bool ZeroCopy;
 
         /// <summary>Runs guest threads on several host threads at once. Hypervisor backends only.</summary>
         public bool Smp;
@@ -1353,7 +1354,7 @@ namespace Brovan.Core.Emulation
             GeneralHelper.IO.BeginGuest(Binary.FileFormat, Binary.Architecture);
             GuestImagePath = ResolveGuestImagePath(Binary);
             _emulator = BackendFactory.Create(ref Settings.BackendKind, BackendArch, BackendMode, ref Settings.NoHooks, GuestImagePath, Binary.Location,
-                RequestedProcessors(Settings), Settings.Contain);
+                RequestedProcessors(Settings), Settings.Contain, Settings.ZeroCopy);
             HandOverToBackend();
             _emulator.NoHooks = Settings.NoHooks;
             this.Settings = Settings;
@@ -1420,7 +1421,7 @@ namespace Brovan.Core.Emulation
             GeneralHelper.IO.BeginGuest(Binary.FileFormat, Binary.Architecture);
             GuestImagePath = ResolveGuestImagePath(_binary, Guest);
             _emulator = BackendFactory.Create(ref Settings.BackendKind, arch, mode, ref Settings.NoHooks, GuestImagePath, _binary.Location,
-                RequestedProcessors(Settings), Settings.Contain);
+                RequestedProcessors(Settings), Settings.Contain, Settings.ZeroCopy);
             HandOverToBackend();
             this.Settings = Settings;
             Debug = Settings.Debug;

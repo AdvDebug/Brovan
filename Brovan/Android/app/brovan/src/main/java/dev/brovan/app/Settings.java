@@ -39,6 +39,7 @@ final class Settings {
     private static final String KEY_NETWORK = "network";
     private static final String KEY_DEVELOPER = "developer";
     private static final String KEY_CONTROLS = "controls";
+    private static final String KEY_ZERO_COPY = "zero_copy";
     private static final String KEY_JIT_CACHE = "jit_cache";
     private static final String KEY_RELAX_VULKAN = "relax_vulkan";
     private static final String KEY_LOW_MEMORY = "low_memory";
@@ -102,6 +103,14 @@ final class Settings {
 
     void setRelaxVulkan(boolean value) {
         preferences.edit().putBoolean(KEY_RELAX_VULKAN, value).apply();
+    }
+
+    boolean zeroCopy() {
+        return preferences.getBoolean(KEY_ZERO_COPY, false);
+    }
+
+    void setZeroCopy(boolean value) {
+        preferences.edit().putBoolean(KEY_ZERO_COPY, value).apply();
     }
 
     boolean jitCache() {

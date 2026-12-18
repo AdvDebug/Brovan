@@ -3,7 +3,7 @@
 
 #include <stdint.h>
 
-#define BROV_FEX_ABI_VERSION 4u
+#define BROV_FEX_ABI_VERSION 5u
 
 enum {
     BROV_FEX_OK = 0,
@@ -67,7 +67,7 @@ struct brov_fex_config {
     uint64_t guest_tsc_hz;
     /* 64 for an x86-64 guest, 32 for an x86 guest. FEX has one mode per process. */
     uint32_t guest_bits;
-    uint32_t reserved;
+    uint32_t store_page_count;
 };
 
 struct brov_fex_cpuid_leaf {
@@ -135,6 +135,9 @@ uint32_t brov_fex_abi_version(void);
 struct brov_fex_context *brov_fex_context_create(const struct brov_fex_config *config, char *error, uint32_t error_size);
 /* No processor of the context may exist. */
 void brov_fex_context_destroy(struct brov_fex_context *context);
+uint64_t *brov_fex_store_pages(struct brov_fex_context *context);
+/* Stores outside [low, low + span) skip the store index. */
+void brov_fex_set_store_range(struct brov_fex_context *context, uint64_t low, uint64_t span);
 
 /* Copies the table. Leaves not in it answer zeros. Call before the first run. */
 int brov_fex_set_cpuid(struct brov_fex_context *context, const struct brov_fex_cpuid_leaf *leaves, uint32_t count);

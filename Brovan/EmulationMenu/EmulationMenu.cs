@@ -2426,6 +2426,7 @@ namespace Brovan.EmulationMenu
                     NoHooks = !Settings.Hooks,
                     BackendKind = Settings.Backend,
                     Contain = Settings.Contain,
+                    ZeroCopy = Settings.ZeroCopy,
                     Smp = Settings.Smp,
                     SmpWorkers = Settings.Cores,
                     GuestKernel = Settings.GuestKernel,

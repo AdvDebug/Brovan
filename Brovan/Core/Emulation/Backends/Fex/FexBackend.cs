@@ -7,9 +7,9 @@ namespace Brovan.Core.Emulation
     {
         public Fex Inner { get; }
 
-        public FexBackend(Arch arch, Mode mode, int processors, bool contain)
+        public FexBackend(Arch arch, Mode mode, int processors, bool contain, bool directStores = false)
         {
-            Inner = new Fex(arch, mode, processors, contain, GuestTimestampCounter.CyclesPerSecond);
+            Inner = new Fex(arch, mode, processors, contain, GuestTimestampCounter.CyclesPerSecond, directStores);
             Arch = arch;
             Mode = mode;
         }
@@ -47,8 +47,8 @@ namespace Brovan.Core.Emulation
         public bool ResetWrites(ulong address, ulong pageCount, ReadOnlySpan<ulong> pages) => Inner.ResetWrites(address, pageCount, pages);
         public bool InvalidateCodeRange(ulong address, ulong size) => Inner.InvalidateCodeRange(address, size);
         public IntPtr GetHostPointer(ulong address, ulong size) => Inner.GetHostPointer(address, size);
-        public bool MirrorHostMemory(ulong address, ulong size, IntPtr hostPointer, MemoryProtection protection, out ulong token)
-            => Inner.MirrorHostMemory(address, size, hostPointer, protection, out token);
+        public bool MirrorHostMemory(ulong address, ulong size, IntPtr hostPointer, MemoryProtection protection, out ulong token, bool directStores = false)
+            => Inner.MirrorHostMemory(address, size, hostPointer, protection, out token, directStores);
         public bool FlushMirror(ulong address, ulong token, bool keepWritable = false) => Inner.FlushMirror(address, token, keepWritable);
         public bool InvalidateMirror(ulong address, ulong token) => Inner.InvalidateMirror(address, token);
         public bool UnmirrorHostMemory(ulong address, ulong token) => Inner.UnmirrorHostMemory(address, token);

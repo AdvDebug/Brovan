@@ -95,6 +95,15 @@
                     </LinearLayout>
                 </LinearLayout>
                 <LinearLayout style="@style/SettingsSwitchRow">
+                    <ImageView style="@style/SettingsRowIcon" android:src="@drawable/ic_row_memory_in" />
+                    <LinearLayout style="@style/SettingsSwitchText">
+                        <TextView style="@style/SettingsRowTitle" android:text="@string/settings_zero_copy" />
+                        <TextView style="@style/SettingsRowSummary" android:text="@string/settings_zero_copy_summary" />
+                    </LinearLayout>
+                    <com.google.android.material.materialswitch.MaterialSwitch android:id="@+id/zero_copy"
+                        style="@style/SettingsSwitch" android:contentDescription="@string/settings_zero_copy" />
+                </LinearLayout>
+                <LinearLayout style="@style/SettingsSwitchRow">
                     <ImageView style="@style/SettingsRowIcon" android:src="@drawable/ic_row_bolt" />
                     <LinearLayout style="@style/SettingsSwitchText">
                         <TextView style="@style/SettingsRowTitle" android:text="@string/settings_jit_cache" />

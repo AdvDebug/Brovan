@@ -536,7 +536,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (!imported)
             {
                 shared = inst.RebackRegionWithHostMemory(guestVa, size, hostPtr);
-                mirrored = !shared && inst.MirrorHostMemory(guestVa, size, hostPtr, out token);
+                mirrored = !shared && inst.MirrorHostMemory(guestVa, size, hostPtr, out token, st.IsPrivateCoherent(memId));
                 ImportStats.Record(shared ? ImportOutcome.MappingShared : mirrored ? ImportOutcome.MappingMirrored : ImportOutcome.MappingCopied, size);
                 if (!shared && !mirrored)
                     CopyHostToGuest(inst, hostPtr, guestVa, size);

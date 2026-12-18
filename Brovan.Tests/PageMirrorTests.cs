@@ -11,10 +11,13 @@ namespace Brovan.Tests
         private const int Pages = 2;
         private const int PageBytes = 0x1000;
 
-        private sealed class Backend : IPageMirrorBackend, IDisposable
+        private sealed class Backend : IPageMirrorBackend, IPageProtectionBinding, IMirrorStores, IDisposable
         {
             public readonly byte* Guest;
             public readonly byte* Host;
+            public readonly bool[] Direct;
+            public bool AcceptStores = true;
+            public int Publications;
 
             public Backend(int pages = Pages)
             {
@@ -22,9 +25,39 @@ namespace Brovan.Tests
                 Guest = (byte*)NativeMemory.AllocZeroed(bytes);
                 Host = (byte*)NativeMemory.AlignedAlloc(bytes, PageBytes);
                 NativeMemory.Clear(Host, bytes);
-                _pages = pages;
+                Direct = new bool[pages];
                 _states = new MirrorPage[pages];
                 _mirrored = new bool[pages];
+            }
+
+            public bool Publish(ulong start, ulong size, IntPtr host)
+            {
+                Assert.True(FinishResult && Hides > 0);
+                Assert.Equal((IntPtr)(Host + (start - Base)), host);
+                Publications++;
+                if (!AcceptStores)
+                    return false;
+                for (ulong page = start; page < start + size; page += PageBytes)
+                {
+                    Assert.False(Direct[Index(page)]);
+                    Direct[Index(page)] = true;
+                }
+                return true;
+            }
+
+            public int Withdraw(ulong start, ulong size)
+            {
+                int removed = 0;
+                for (ulong page = start; page < start + size; page += PageBytes)
+                {
+                    if (Direct[Index(page)])
+                    {
+                        Direct[Index(page)] = false;
+                        Host[page - Base] = 42;
+                        removed++;
+                    }
+                }
+                return removed;
             }
 
             public bool FinishResult = true;
@@ -33,9 +66,8 @@ namespace Brovan.Tests
             public byte HostAtHide;
             private readonly MirrorPage[] _states;
             private readonly bool[] _mirrored;
-            private readonly int _pages;
 
-            private bool Inside(ulong page) => page >= Base && page < Base + (ulong)_pages * PageBytes;
+            private bool Inside(ulong page) => page >= Base && page < Base + (ulong)Direct.Length * PageBytes;
 
             private static int Index(ulong page) => (int)((page - Base) / PageBytes);
 
@@ -48,8 +80,9 @@ namespace Brovan.Tests
                 return ref _states[Index(pageBase)];
             }
 
-            public ref MirrorPage BeginMirror(ulong pageBase, GuestPagePermission permission)
+            public ref MirrorPage BeginMirror(ulong pageBase, GuestPagePermission permission, out bool allowStores)
             {
+                allowStores = true;
                 _mirrored[Index(pageBase)] = true;
                 return ref _states[Index(pageBase)];
             }
@@ -72,11 +105,249 @@ namespace Brovan.Tests
 
             public bool Finish() => FinishResult;
 
+            public bool HoldsMappingLock => true;
+
+            public bool ApplyProtection(ulong address, ulong size, MemoryProtection protection)
+            {
+                Assert.False(Direct[Index(address)]);
+                if (protection == MemoryProtection.None)
+                    Hide(address, size);
+                return FinishResult;
+            }
+
+            public void ProtectionChanged()
+            {
+            }
+
             public void Dispose()
             {
                 NativeMemory.Free(Guest);
                 NativeMemory.AlignedFree(Host);
             }
+        }
+
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public void FirstTouchWithdrawsOnlyItsPageBeforeCopying(bool host)
+        {
+            using Backend memory = new Backend();
+            PageMirror mirror = new PageMirror(memory);
+            Assert.True(mirror.Mirror(Base, Pages * PageBytes, (IntPtr)memory.Host, GuestPagePermission.ReadWrite, out ulong token, memory));
+            Assert.True(memory.Direct[0] && memory.Direct[1]);
+            if (host)
+                mirror.BeforeHostAccess(Base + 1, 1);
+            else
+                Assert.True(mirror.CompleteGuestAccess(Base, ref memory.FindMirror(Base), GuestPagePermission.ReadWrite, GuestPagePermission.Read));
+            Assert.Equal(42, memory.Guest[0]);
+            Assert.False(memory.Direct[0]);
+            Assert.True(mirror.Flush(Base, token));
+            Assert.True(memory.Direct[0]);
+            Assert.Equal(GuestPagePermission.None, PageMirror.Allowed(memory.FindMirror(Base), GuestPagePermission.ReadWrite));
+            Assert.True(mirror.Invalidate(Base, token));
+            Assert.True(memory.Direct[0]);
+            Assert.True(memory.Direct[1]);
+            Assert.True(mirror.Unmirror(Base, token));
+            Assert.False(memory.Direct[1]);
+
+            Assert.True(mirror.Mirror(Base, PageBytes, (IntPtr)memory.Host, GuestPagePermission.ReadWrite, out _, memory));
+            Assert.False(mirror.Unmirror(Base, token));
+            mirror.WithdrawStores(Base + PageBytes, 1);
+            Assert.True(memory.Direct[0]);
+            mirror.WithdrawStores(Base + PageBytes - 1, 1);
+            Assert.False(memory.Direct[0]);
+        }
+
+        [Fact]
+        public void RestoreOnlyWithdrawnRunsAcrossBitmapWords()
+        {
+            const int count = 130;
+            using Backend memory = new Backend(count);
+            PageMirror mirror = new PageMirror(memory);
+            Assert.True(mirror.Mirror(Base, count * PageBytes, (IntPtr)memory.Host, GuestPagePermission.ReadWrite, out ulong token, memory));
+            for (int round = 0; round < 3; round++)
+            {
+                mirror.BeforeHostAccess(Base, 65 * PageBytes);
+                mirror.BeforeHostAccess(Base + 67 * PageBytes, 3 * PageBytes);
+                mirror.BeforeHostAccess(Base + 127 * PageBytes, 3 * PageBytes);
+                Assert.True(mirror.Invalidate(Base, token));
+                Assert.All(memory.Direct, value => Assert.True(value));
+                Assert.True(mirror.Invalidate(Base, token));
+                Assert.Equal(1 + 5 * (round + 1), memory.Publications);
+            }
+        }
+
+        [Fact]
+        public void UploadFlushRestoresAWithdrawnPage()
+        {
+            using Backend memory = new Backend();
+            PageMirror mirror = new PageMirror(memory);
+            Assert.True(mirror.Mirror(Base, Pages * PageBytes, (IntPtr)memory.Host, GuestPagePermission.ReadWrite, out ulong token, memory));
+            Assert.True(mirror.CompleteGuestAccess(Base, ref memory.FindMirror(Base), GuestPagePermission.ReadWrite, GuestPagePermission.Write));
+            Assert.False(memory.Direct[0]);
+            memory.Guest[3] = 9;
+            Assert.True(mirror.Flush(Base, token, true));
+            Assert.Equal(9, memory.Host[3]);
+            Assert.True(memory.Direct[0] && memory.Direct[1]);
+            Assert.Null(memory.FindMirror(Base).Twin);
+            Assert.Equal(GuestPagePermission.None, PageMirror.Allowed(memory.FindMirror(Base), GuestPagePermission.ReadWrite));
+
+            memory.Host[5] = 77;
+            Assert.True(mirror.CompleteGuestAccess(Base, ref memory.FindMirror(Base), GuestPagePermission.ReadWrite, GuestPagePermission.Read));
+            Assert.Equal(77, memory.Guest[5]);
+            Assert.False(memory.Direct[0]);
+        }
+
+        [Fact]
+        public void RestoreTakesBackARetainedPage()
+        {
+            using Backend memory = new Backend();
+            PageMirror mirror = new PageMirror(memory);
+            Assert.True(mirror.Mirror(Base, Pages * PageBytes, (IntPtr)memory.Host, GuestPagePermission.ReadWrite, out ulong token, memory));
+            ref MirrorPage page = ref memory.FindMirror(Base);
+            Assert.True(mirror.CompleteGuestAccess(Base, ref page, GuestPagePermission.ReadWrite, GuestPagePermission.Read));
+            Assert.True(mirror.Flush(Base, token, true));
+            Assert.True(memory.Direct[0]);
+
+            Assert.True(mirror.CompleteGuestAccess(Base, ref page, GuestPagePermission.ReadWrite, GuestPagePermission.Write));
+            memory.Guest[0] = 5;
+            Assert.True(mirror.Flush(Base, token, true));
+            Assert.False(memory.Direct[0]);
+            Assert.Equal(5, memory.Host[0]);
+
+            int submits = 0;
+            for (byte value = 6; !memory.Direct[0] && submits < 100; value++, submits++)
+            {
+                if (page.Twin == null)
+                    Assert.True(mirror.CompleteGuestAccess(Base, ref page, GuestPagePermission.ReadWrite, GuestPagePermission.Write));
+                memory.Guest[0] = value;
+                Assert.True(mirror.Flush(Base, token, true));
+                Assert.Equal(value, memory.Host[0]);
+                Assert.Equal(memory.Direct[0], page.Twin == null);
+            }
+            Assert.InRange(submits, 60, 70);
+
+            Assert.True(mirror.CompleteGuestAccess(Base + PageBytes, ref memory.FindMirror(Base + PageBytes), GuestPagePermission.ReadWrite, GuestPagePermission.Write));
+            memory.Guest[PageBytes] = 7;
+            Assert.True(mirror.Flush(Base, token, true));
+            Assert.Equal(7, memory.Host[PageBytes]);
+            Assert.True(mirror.Unmirror(Base, token));
+        }
+
+        [Fact]
+        public void APageTouchedEverySubmitIsRestoredLessOften()
+        {
+            using Backend memory = new Backend();
+            PageMirror mirror = new PageMirror(memory);
+            Assert.True(mirror.Mirror(Base, PageBytes, (IntPtr)memory.Host, GuestPagePermission.ReadWrite, out ulong token, memory));
+            int restores = 0;
+            for (int submit = 0; submit < 100; submit++)
+            {
+                if (memory.Direct[0])
+                {
+                    restores++;
+                    Assert.True(mirror.CompleteGuestAccess(Base, ref memory.FindMirror(Base), GuestPagePermission.ReadWrite, GuestPagePermission.Read));
+                }
+                Assert.True(mirror.Flush(Base, token, true));
+            }
+            Assert.InRange(restores, 2, 3);
+        }
+
+        [Fact]
+        public void RestoreAfterSendingGuestChangesPreservesDeviceWrites()
+        {
+            using Backend memory = new Backend();
+            PageMirror mirror = new PageMirror(memory);
+            Assert.True(mirror.Mirror(Base, PageBytes, (IntPtr)memory.Host, GuestPagePermission.ReadWrite, out ulong token, memory));
+            for (byte value = 1; value <= 4; value++)
+            {
+                Assert.True(memory.Direct[0]);
+                memory.Host[8] = value;
+                Assert.True(mirror.CompleteGuestAccess(Base, ref memory.FindMirror(Base), GuestPagePermission.ReadWrite, GuestPagePermission.Write));
+                Assert.Equal(value, memory.Guest[8]);
+                memory.Guest[9] = value;
+                memory.Host[10] = value;
+                Assert.True(mirror.Invalidate(Base, token));
+                Assert.Equal(value, memory.Host[9]);
+                Assert.Equal(value, memory.Host[10]);
+                Assert.Equal(GuestPagePermission.None, PageMirror.Allowed(memory.FindMirror(Base), GuestPagePermission.ReadWrite));
+            }
+        }
+
+        [Theory]
+        [InlineData(false, true, true)]
+        [InlineData(true, false, true)]
+        [InlineData(true, true, false)]
+        public void FailedHideRefusalOrRevocationStopsRestoration(bool hidden, bool publish, bool eligible)
+        {
+            using Backend memory = new Backend();
+            PageMirror mirror = new PageMirror(memory);
+            Assert.True(mirror.Mirror(Base, PageBytes, (IntPtr)memory.Host, GuestPagePermission.ReadWrite, out ulong token, memory));
+            mirror.BeforeHostAccess(Base, 1);
+            if (!eligible)
+                mirror.WithdrawStores(Base, 1);
+            memory.FinishResult = hidden;
+            memory.AcceptStores = publish;
+            Assert.Equal(hidden, mirror.Invalidate(Base, token));
+            Assert.False(memory.Direct[0]);
+            if (hidden)
+            {
+                memory.AcceptStores = true;
+                memory.Host[1] = 83;
+                mirror.BeforeHostAccess(Base, 2);
+                Assert.Equal(83, memory.Guest[1]);
+                Assert.True(mirror.Invalidate(Base, token));
+                Assert.False(memory.Direct[0]);
+            }
+        }
+
+        [Fact]
+        public void ProtectionWatchAndUnmapWithdrawBeforeChangingTheView()
+        {
+            using Backend memory = new Backend();
+            PageProtection protection = new PageProtection(memory);
+            bool Map() => protection.Mirrors.Mirror(Base, PageBytes, (IntPtr)memory.Host, GuestPagePermission.ReadWrite, out _, memory);
+
+            Assert.True(Map());
+            Assert.True(memory.Direct[0]);
+            Assert.True(protection.Protect(Base, PageBytes, MemoryProtection.Read));
+            Assert.False(memory.Direct[0]);
+            protection.Forget(Base, PageBytes);
+
+            Assert.True(Map());
+            Assert.True(memory.Direct[0]);
+            Assert.Equal(WriteWatchStatus.Ok, protection.Watch.Watch(Base, PageBytes, GuestPagePermission.ReadWrite));
+            Assert.False(memory.Direct[0]);
+            protection.Forget(Base, PageBytes);
+
+            Assert.Equal(WriteWatchStatus.Ok, protection.Watch.Watch(Base, PageBytes, GuestPagePermission.ReadWrite));
+            Assert.True(Map());
+            Assert.False(memory.Direct[0]);
+            protection.Forget(Base, PageBytes);
+
+            Assert.True(Map());
+            Assert.True(memory.Direct[0]);
+            protection.Forget(Base, PageBytes);
+            Assert.False(memory.Direct[0]);
+        }
+
+        [Fact]
+        public void DirectStoresRequireFullAlignedWritablePagesAndSuccessfulProtection()
+        {
+            using Backend memory = new Backend();
+            PageMirror mirror = new PageMirror(memory);
+            Assert.True(mirror.Mirror(Base, PageBytes, (IntPtr)memory.Host, GuestPagePermission.Read, out ulong token, memory));
+            Assert.False(memory.Direct[0]);
+            Assert.True(mirror.Unmirror(Base, token));
+            Assert.True(mirror.Mirror(Base, PageBytes - 1, (IntPtr)memory.Host, GuestPagePermission.ReadWrite, out token, memory));
+            Assert.False(memory.Direct[0]);
+            Assert.True(mirror.Unmirror(Base, token));
+            Assert.True(mirror.Mirror(Base, PageBytes, (IntPtr)(memory.Host + 1), GuestPagePermission.ReadWrite, out token, memory));
+            Assert.False(memory.Direct[0]);
+            Assert.True(mirror.Unmirror(Base, token));
+            memory.FinishResult = false;
+            Assert.False(mirror.Mirror(Base, PageBytes, (IntPtr)memory.Host, GuestPagePermission.ReadWrite, out _, memory));
+            Assert.False(memory.Direct[0]);
         }
 
         [Fact]

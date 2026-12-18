@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using System.Collections.Generic;
 using System.Numerics;
 using System.Runtime.CompilerServices;
@@ -10,6 +11,12 @@ using Brovan.Core.Settings;
 
 namespace Brovan.Core.Emulation
 {
+    internal interface IMirrorStores
+    {
+        bool Publish(ulong start, ulong size, IntPtr host);
+        int Withdraw(ulong start, ulong size);
+    }
+
     internal sealed class MirrorRange
     {
         public readonly ulong Start;
@@ -21,6 +28,9 @@ namespace Brovan.Core.Emulation
         public ulong Submission;
         public int Retained;
         public bool HasCurrentPages;
+        public IMirrorStores? Stores;
+        public ulong[]? PendingStores;
+        public int PendingCount;
 
         public MirrorRange(ulong start, ulong end, IntPtr host, ulong token)
         {
@@ -42,6 +52,8 @@ namespace Brovan.Core.Emulation
         public ulong Epoch;
         public byte[]? Twin;
         public ulong LastUpload;
+        public ulong StoresRestored;
+        public uint RestoreDelay;
     }
 
     // Every call holds the binding's mapping lock.
@@ -53,7 +65,7 @@ namespace Brovan.Core.Emulation
         ref MirrorPage FindMirror(ulong pageBase);
 
         // A page with no record yet takes the permission given.
-        ref MirrorPage BeginMirror(ulong pageBase, GuestPagePermission permission);
+        ref MirrorPage BeginMirror(ulong pageBase, GuestPagePermission permission, out bool allowStores);
 
         // reveal queues the protection the page has without its mirror state.
         void EndMirror(ulong pageBase, bool reveal);
@@ -82,6 +94,9 @@ namespace Brovan.Core.Emulation
             !string.Equals(Environment.GetEnvironmentVariable("BROVAN_NO_RETAIN_UPLOADS"), "1", StringComparison.Ordinal);
         // On FEX, sixteen idle compares cost less than one write fault.
         private const ulong RetainedIdleSubmissions = 16;
+        // Restoring a page the guest keeps touching outside direct stores costs two faults and gains nothing.
+        private const uint FirstRestoreDelay = 64;
+        private const uint MaxRestoreDelay = 4096;
 
         private static long _nextToken;
 
@@ -90,6 +105,7 @@ namespace Brovan.Core.Emulation
         private readonly List<byte[]> _sending = new List<byte[]>();
         private int _twins;
         private int _retained;
+        private int _bitmapWords;
 
         // Publish a sorted snapshot with one range per page for readers outside the mapping lock.
         private MirrorRange[] _ranges = Array.Empty<MirrorRange>();
@@ -118,7 +134,7 @@ namespace Brovan.Core.Emulation
                 : page.Twin != null ? permission : permission & ~GuestPagePermission.Write;
         }
 
-        public bool Mirror(ulong address, ulong size, IntPtr host, GuestPagePermission permission, out ulong token)
+        public bool Mirror(ulong address, ulong size, IntPtr host, GuestPagePermission permission, out ulong token, IMirrorStores? stores = null)
         {
             token = 0;
             ulong end = address + size;
@@ -146,9 +162,11 @@ namespace Brovan.Core.Emulation
                     return false;
             }
 
+            bool eligible = permission == GuestPagePermission.ReadWrite && ((address | size | (ulong)host) & PageMask) == 0;
             for (ulong page = first; page < pageEnd; page += PageSize)
             {
-                ref MirrorPage state = ref _backend.BeginMirror(page, permission);
+                ref MirrorPage state = ref _backend.BeginMirror(page, permission, out bool allowStores);
+                eligible &= allowStores;
                 state = new MirrorPage { Range = range };
             }
             _backend.Hide(first, pageEnd - first);
@@ -156,6 +174,16 @@ namespace Brovan.Core.Emulation
 
             if (_backend.Finish())
             {
+                if (stores != null && eligible && stores.Publish(address, size, host))
+                {
+                    range.Stores = stores;
+                    range.PendingStores = AllocatePendingStores(size);
+                    Stats.Count(ref Stats.DirectPages, (long)(size / PageSize));
+                    if (range.PendingStores == null)
+                        Stats.Count(ref Stats.DirectWithoutRestore, 1);
+                }
+                else if (stores != null)
+                    Stats.Count(ref Stats.DirectRefused, 1);
                 token = range.Token;
                 Stats.Count(ref Stats.Ranges, 1);
                 return true;
@@ -172,11 +200,102 @@ namespace Brovan.Core.Emulation
             MirrorRange? range = Find(start, token);
             if (range == null)
                 return false;
-            if (keepWritable && RetainUploads ? FlushUploads(range) : FlushRange(range))
+            if ((keepWritable && RetainUploads ? FlushUploads(range) : FlushRange(range)) && RestoreAfterFlush(range))
                 return true;
 
             Lose(range);
             return false;
+        }
+
+        // Upload-only memory gets a flush and never an invalidation, so withdrawn pages come back here too.
+        private bool RestoreAfterFlush(MirrorRange range)
+        {
+            ulong[]? pending = range.PendingStores;
+            IMirrorStores? stores = range.Stores;
+            if (pending == null || stores == null || range.PendingCount == 0)
+                return true;
+
+            ulong[] chosen = ArrayPool<ulong>.Shared.Rent(pending.Length);
+            try
+            {
+                bool any = false, freedTwin = false;
+                for (int word = 0; word < pending.Length; word++)
+                {
+                    ulong bits = pending[word], take = 0;
+                    while (bits != 0)
+                    {
+                        int bit = BitOperations.TrailingZeroCount(bits);
+                        bits &= bits - 1;
+                        ulong page = range.Start + (ulong)(word * 64 + bit) * PageSize;
+                        ref MirrorPage state = ref _backend.FindMirror(page);
+                        if (Unsafe.IsNullRef(ref state) || state.StoresRestored != 0 && range.Submission - state.StoresRestored <= state.RestoreDelay)
+                            continue;
+
+                        if (state.Twin != null)
+                        {
+                            _freeTwins.Push(state.Twin);
+                            state.Twin = null;
+                            freedTwin = true;
+                        }
+                        state.Epoch = 0;
+                        state.StoresRestored = range.Submission;
+                        _backend.Hide(page, PageSize);
+                        take |= 1UL << bit;
+                    }
+                    chosen[word] = take;
+                    any |= take != 0;
+                }
+                if (!any)
+                    return true;
+
+                if (freedTwin)
+                {
+                    List<ulong> written = range.Written;
+                    int kept = 0;
+                    for (int index = 0; index < written.Count; index++)
+                    {
+                        if (_backend.FindMirror(written[index]).Twin != null)
+                            written[kept++] = written[index];
+                    }
+                    written.RemoveRange(kept, written.Count - kept);
+                    _retained -= range.Retained - kept;
+                    range.Retained = kept;
+                }
+                if (!_backend.Finish())
+                    return false;
+
+                Stats.Count(ref Stats.RestoredPages, PublishRuns(range, stores, chosen, pending.Length));
+                return true;
+            }
+            finally
+            {
+                ArrayPool<ulong>.Shared.Return(chosen);
+            }
+        }
+
+        // Publishes each run of set bits in chosen and clears those pages from the range's pending bitmap.
+        private static int PublishRuns(MirrorRange range, IMirrorStores stores, ulong[] chosen, int words)
+        {
+            ulong[] pending = range.PendingStores!;
+            int restored = 0;
+            for (int word = 0; word < words; word++)
+            {
+                ulong bits = chosen[word];
+                if (bits == 0)
+                    continue;
+                pending[word] &= ~bits;
+                range.PendingCount -= BitOperations.PopCount(bits);
+                while (bits != 0)
+                {
+                    int first = BitOperations.TrailingZeroCount(bits);
+                    int count = BitOperations.TrailingZeroCount(~(bits >> first));
+                    ulong offset = (ulong)(word * 64 + first) * PageSize;
+                    if (stores.Publish(range.Start + offset, (ulong)count * PageSize, range.Host + (nint)offset))
+                        restored += count;
+                    bits &= ~(ulong.MaxValue >> (64 - count) << first);
+                }
+            }
+            return restored;
         }
 
         // The host side may have changed. Every page waits for its next touch, and the bytes the guest wrote go to the host.
@@ -200,7 +319,10 @@ namespace Brovan.Core.Emulation
             TakeTwins(range, false);
             SendTaken(range);
             if (hidden)
+            {
+                RestoreStores(range);
                 return true;
+            }
 
             Lose(range);
             return false;
@@ -232,6 +354,47 @@ namespace Brovan.Core.Emulation
                 return false;
             RemoveRun(first, index - first);
             return true;
+        }
+
+        public void WithdrawStores(ulong address, ulong size)
+        {
+            ulong end = size > ulong.MaxValue - address ? ulong.MaxValue : address + size;
+            for (int i = FirstEndingAfter(_ranges, address, true); i < _ranges.Length && _ranges[i].FirstPage < end; i++)
+                Withdraw(_ranges[i]);
+        }
+
+        private ulong[]? AllocatePendingStores(ulong size)
+        {
+            ulong words = (size / PageSize + 63) / 64;
+            if (words > (ulong)(MemoryBudget.MirrorStoreBitmapWords - _bitmapWords))
+                return null;
+            ulong[] pending = new ulong[words];
+            _bitmapWords += pending.Length;
+            return pending;
+        }
+
+        private static void RestoreStores(MirrorRange range)
+        {
+            ulong[]? pending = range.PendingStores;
+            IMirrorStores? stores = range.Stores;
+            if (pending == null || stores == null || range.PendingCount == 0)
+                return;
+
+            Stats.Count(ref Stats.RestoredPages, PublishRuns(range, stores, pending, pending.Length));
+        }
+
+        internal void Withdraw(MirrorRange? range)
+        {
+            if (range?.Stores == null)
+                return;
+            Stats.Count(ref Stats.WithdrawnPages, range.Stores.Withdraw(range.Start, range.End - range.Start));
+            range.Stores = null;
+            if (range.PendingStores != null)
+            {
+                _bitmapWords -= range.PendingStores.Length;
+                range.PendingStores = null;
+                range.PendingCount = 0;
+            }
         }
 
         public bool CompleteGuestAccess(ulong pageBase, ref MirrorPage page, GuestPagePermission permission, GuestPagePermission needed)
@@ -494,6 +657,26 @@ namespace Brovan.Core.Emulation
 
         private void CopyIn(MirrorRange range, ulong page)
         {
+            // A direct store must finish before this copy becomes the guest's current page.
+            if (range.Stores != null)
+            {
+                int removed = range.Stores.Withdraw(page, PageSize);
+                if (removed != 0 && range.PendingStores != null)
+                {
+                    int index = (int)((page - range.Start) / PageSize);
+                    ulong bit = 1UL << (index % 64);
+                    if ((range.PendingStores[index / 64] & bit) == 0)
+                        range.PendingCount++;
+                    range.PendingStores[index / 64] |= bit;
+                    ref MirrorPage state = ref _backend.FindMirror(page);
+                    if (!Unsafe.IsNullRef(ref state))
+                    {
+                        bool again = state.StoresRestored != 0 && range.Submission - state.StoresRestored <= FirstRestoreDelay;
+                        state.RestoreDelay = !again ? 0 : state.RestoreDelay == 0 ? FirstRestoreDelay : Math.Min(state.RestoreDelay * 4, MaxRestoreDelay);
+                    }
+                }
+                Stats.Count(ref Stats.WithdrawnPages, removed);
+            }
             byte* guest = (byte*)_backend.HostPage(page);
             if (guest == null)
                 return;
@@ -513,6 +696,7 @@ namespace Brovan.Core.Emulation
         // The caller handles protection inside [keepFrom, keepTo). Skip refresh for pages it removes.
         private void Drop(MirrorRange range, ulong keepFrom, ulong keepTo, bool refresh, bool keptRemoved, bool unlist = true)
         {
+            Withdraw(range);
             for (ulong page = range.FirstPage; page < range.PageEnd; page += PageSize)
             {
                 ref MirrorPage state = ref _backend.FindMirror(page);
@@ -615,6 +799,11 @@ namespace Brovan.Core.Emulation
             public static long EarlyFlushes;
             public static long SkippedInvalidations;
             public static long RetainedPages;
+            public static long DirectPages;
+            public static long WithdrawnPages;
+            public static long RestoredPages;
+            public static long DirectRefused;
+            public static long DirectWithoutRestore;
 
             private static readonly PeriodicStats Log = new PeriodicStats("BROVAN_PAGE_MIRROR_STATS", "Page mirror:", Describe);
 
@@ -643,6 +832,11 @@ namespace Brovan.Core.Emulation
                     .Append(" invalidations=").Append(Interlocked.Read(ref Invalidations))
                     .Append(" earlyFlushes=").Append(Interlocked.Read(ref EarlyFlushes))
                     .Append(" retainedPages=").Append(Interlocked.Read(ref RetainedPages))
+                    .Append(" directPages=").Append(Interlocked.Read(ref DirectPages))
+                    .Append(" withdrawnPages=").Append(Interlocked.Read(ref WithdrawnPages))
+                    .Append(" restoredPages=").Append(Interlocked.Read(ref RestoredPages))
+                    .Append(" directRefused=").Append(Interlocked.Read(ref DirectRefused))
+                    .Append(" directWithoutRestore=").Append(Interlocked.Read(ref DirectWithoutRestore))
                     .Append(" skippedInvalidations=").Append(Interlocked.Read(ref SkippedInvalidations));
         }
     }

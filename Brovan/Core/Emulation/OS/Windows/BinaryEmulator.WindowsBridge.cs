@@ -2553,7 +2553,7 @@ namespace Brovan.Core.Emulation
         }
 
         // A mirror requires uniform protection and a single view of its backing.
-        public bool MirrorHostMemory(ulong Address, ulong Size, IntPtr HostPointer, out ulong Token)
+        public bool MirrorHostMemory(ulong Address, ulong Size, IntPtr HostPointer, out ulong Token, bool DirectStores = false)
         {
             Token = 0;
             using RankedLock.Scope AddressHold = AddressSpace.Hold();
@@ -2566,7 +2566,8 @@ namespace Brovan.Core.Emulation
                 || WinHelper == null || WinHelper.IsSectionViewAddress(Address))
                 return false;
 
-            return _emulator.MirrorHostMemory(Address, Size, HostPointer, Region.Protections, out Token);
+            return _emulator.MirrorHostMemory(Address, Size, HostPointer, Region.Protections, out Token,
+                DirectStores && !Region.IsWriteWatch && !RunsSeveralWorkers && _emulator.ProcessorLimit == 1);
         }
 
         public bool FlushMirror(ulong Address, ulong Token, bool KeepWritable = false)

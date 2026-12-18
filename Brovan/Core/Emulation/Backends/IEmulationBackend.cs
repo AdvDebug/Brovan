@@ -1565,7 +1565,7 @@ namespace Brovan.Core.Emulation
         IntPtr GetHostPointer(ulong address, ulong size) => IntPtr.Zero;
 
         // False leaves the range unchanged. The token identifies this mirror for later calls.
-        bool MirrorHostMemory(ulong address, ulong size, IntPtr hostPointer, MemoryProtection protection, out ulong token)
+        bool MirrorHostMemory(ulong address, ulong size, IntPtr hostPointer, MemoryProtection protection, out ulong token, bool directStores = false)
         {
             token = 0;
             return false;

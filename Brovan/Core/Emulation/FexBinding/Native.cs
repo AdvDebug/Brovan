@@ -8,7 +8,7 @@ namespace Brovan.Core.Emulation
     {
         private const string Library = "libbrovanfex.so";
 
-        public const uint AbiVersion = 4;
+        public const uint AbiVersion = 5;
 
         public const int Ok = 0;
         public const int Failed = 1;
@@ -54,7 +54,7 @@ namespace Brovan.Core.Emulation
             public uint ProcessorId;
             public ulong GuestTscHz;
             public uint GuestBits;
-            public uint Reserved;
+            public uint StorePageCount;
         }
 
         [StructLayout(LayoutKind.Sequential)]
@@ -88,6 +88,12 @@ namespace Brovan.Core.Emulation
 
         [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
         public static extern void brov_fex_context_destroy(IntPtr context);
+
+        [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
+        public static extern IntPtr brov_fex_store_pages(IntPtr context);
+
+        [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
+        public static extern void brov_fex_set_store_range(IntPtr context, ulong low, ulong span);
 
         [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
         public static extern int brov_fex_set_cpuid(IntPtr context, CpuidLeaf[] leaves, uint count);

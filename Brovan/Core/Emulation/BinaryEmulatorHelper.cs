@@ -219,7 +219,7 @@ namespace Brovan.Core.Emulation
         bool RestoreRegionBacking(ulong BaseAddress, ulong Size);
 
         // The range must be committed private memory. False leaves it unchanged.
-        bool MirrorHostMemory(ulong Address, ulong Size, IntPtr HostPointer, out ulong Token)
+        bool MirrorHostMemory(ulong Address, ulong Size, IntPtr HostPointer, out ulong Token, bool DirectStores = false)
         {
             Token = 0;
             return false;

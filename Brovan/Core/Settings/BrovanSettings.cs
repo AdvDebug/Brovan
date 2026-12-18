@@ -113,6 +113,10 @@ namespace Brovan.Core.Settings
             Help = "Keep a FEX program inside its own memory. Off is faster, and the program can then reach all of Brovan's memory.")]
         public bool Contain { get; set; } = true;
 
+        [Setting("graphics.zero-copy", SettingCategory.Graphics,
+            Help = "Experimental direct GPU writes for protected 64-bit FEX with one processor. May slow other memory accesses.")]
+        public bool ZeroCopy { get; set; }
+
         [Setting("backend.smp", SettingCategory.Backend, CliNegated = "--no-smp",
             Help = "Run several guest threads at the same time.")]
         public bool Smp { get; set; } = true;

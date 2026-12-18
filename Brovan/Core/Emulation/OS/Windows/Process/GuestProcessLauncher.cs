@@ -1264,6 +1264,9 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (!Instance.Settings.Contain)
                 Arguments.Add("--no-contain");
 
+            if (Instance.Settings.ZeroCopy)
+                Arguments.Add("--set=graphics.zero-copy=true");
+
             if (SharedHelpers.GuiThreadManager.ShowFrameBadge)
                 Arguments.Add("--show-fps");
 

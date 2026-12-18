@@ -99,6 +99,8 @@ namespace Brovan.Core.Settings
 
         // Snapshots of mirrored pages the guest wrote since their last flush.
         public static long PageMirrorTwinBytes { get; private set; }
+        public static ulong MirrorStoreIndexBytes => GuestPhysicalBytes / 8;
+        public static int MirrorStoreBitmapWords { get; private set; }
 
         public static int CoreMessagingRegistrations { get; private set; }
 
@@ -303,6 +305,7 @@ namespace Brovan.Core.Settings
             VulkanAddressLeaves = (int)Pick(Off: 1024, Minimal: 1024, Medium: 512, High: 256, Aggressive: 128);
             PageMirrorRanges = (int)Pick(Off: 4096, Minimal: 4096, Medium: 2048, High: 1024, Aggressive: 512);
             PageMirrorTwinBytes = (long)Megabytes(Pick(Off: 64, Minimal: 48, Medium: 32, High: 16, Aggressive: 8));
+            MirrorStoreBitmapWords = (int)Pick(Off: 131072, Minimal: 131072, Medium: 65536, High: 32768, Aggressive: 16384);
             CoreMessagingRegistrations = (int)Pick(Off: 4096, Minimal: 4096, Medium: 2048, High: 1024, Aggressive: 512);
             HostMessagingObjects = (int)Pick(Off: 4096, Minimal: 4096, Medium: 2048, High: 1024, Aggressive: 512);
             HostObjects = (int)Pick(Off: 4096, Minimal: 4096, Medium: 2048, High: 1024, Aggressive: 512);
