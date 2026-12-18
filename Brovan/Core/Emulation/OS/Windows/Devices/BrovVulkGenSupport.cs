@@ -3468,6 +3468,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         public unsafe bool CheckDescriptorUpdates(uint writeCount, IntPtr writes, uint copyCount, IntPtr copies)
         {
+            bool needsApply = false;
             for (int pass = 0; pass < 2; pass++)
             {
                 bool apply = pass == 1;
@@ -3478,19 +3479,29 @@ namespace Brovan.Core.Emulation.OS.Windows
                     IntPtr handle = *(IntPtr*)(write + WriteSet);
                     if (!_sets.TryGetValue(handle, out SetRecord? set))
                         throw new InvalidOperationException("BrovVulk generic: a write to a descriptor set this layer did not allocate.");
-                    if (!apply && !WritableNow(set, handle, *(uint*)(write + WriteBinding), *(uint*)(write + WriteElement), *(uint*)(write + WriteCount)))
-                        return false;
+                    if (!apply)
+                    {
+                        if (!WritableNow(set, handle, *(uint*)(write + WriteBinding), *(uint*)(write + WriteElement), *(uint*)(write + WriteCount)))
+                            return false;
+                        needsApply |= set.Cpu || set.Limits != null;
+                    }
                     ApplyWrite(set.Layout, set, write, apply);
                 }
+
                 for (uint k = 0; copies != IntPtr.Zero && k < copyCount; k++)
                 {
                     byte* copy = (byte*)copies + (long)k * CopySize;
                     IntPtr handle = *(IntPtr*)(copy + CopyDstSet);
-                    if (!apply && _sets.TryGetValue(handle, out SetRecord? to)
-                        && !WritableNow(to, handle, *(uint*)(copy + CopyDstBinding), *(uint*)(copy + CopyDstElement), *(uint*)(copy + CopyCount)))
-                        return false;
+                    if (!apply && _sets.TryGetValue(handle, out SetRecord? to))
+                    {
+                        if (!WritableNow(to, handle, *(uint*)(copy + CopyDstBinding), *(uint*)(copy + CopyDstElement), *(uint*)(copy + CopyCount)))
+                            return false;
+                        needsApply |= to.Cpu || to.Limits != null;
+                    }
                     ApplyCopy(copy, apply);
                 }
+                if (!needsApply)
+                    return true;
             }
 
             if (_released.Count != 0)

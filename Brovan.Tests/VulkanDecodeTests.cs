@@ -36,6 +36,63 @@ namespace Brovan.Tests
             }
         }
 
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public void DescriptorWritesValidateTheWholeBatchBeforeApplyingLimits(bool dynamicFirst)
+        {
+            using GenState state = new GenState();
+            IntPtr command = (IntPtr)0x500, pipeline = (IntPtr)0x600;
+            IntPtr* layouts = stackalloc IntPtr[] { (IntPtr)0x100, (IntPtr)0x200 };
+            IntPtr* sets = stackalloc IntPtr[] { (IntPtr)0x300, (IntPtr)0x400 };
+            var offsets = BrovVulkLayout.MemberOffset;
+            int stride = BrovVulkLayout.StructSize["VkWriteDescriptorSet"];
+            byte* writes = stackalloc byte[2 * stride];
+            new Span<byte>(writes, 2 * stride).Clear();
+            byte* buffer = stackalloc byte[BrovVulkLayout.StructSize["VkDescriptorBufferInfo"]];
+            new Span<byte>(buffer, BrovVulkLayout.StructSize["VkDescriptorBufferInfo"]).Clear();
+            for (int i = 0; i < 2; i++)
+            {
+                bool tracked = i == 0 && dynamicFirst;
+                uint type = (uint)(tracked ? BrovVulkConstants.VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC : BrovVulkConstants.VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER);
+                state.SetSetLayout(layouts[i], new GenState.SetLayoutShape
+                {
+                    Bindings = [new(0, 1, type, tracked ? 0u : uint.MaxValue)],
+                    First = [0],
+                    Dynamic = tracked ? 1u : 0u,
+                });
+                byte* write = writes + i * stride;
+                *(IntPtr*)(write + offsets["VkWriteDescriptorSet.dstSet"]) = sets[i];
+                *(uint*)(write + offsets["VkWriteDescriptorSet.descriptorCount"]) = 1;
+                *(uint*)(write + offsets["VkWriteDescriptorSet.descriptorType"]) = type;
+                *(byte**)(write + offsets["VkWriteDescriptorSet.pBufferInfo"]) = buffer;
+            }
+
+            byte* info = stackalloc byte[128];
+            new Span<byte>(info, 128).Clear();
+            *(IntPtr**)(info + offsets["VkDescriptorSetAllocateInfo.pSetLayouts"]) = layouts;
+            state.AddSets((IntPtr)0x10, (IntPtr)info, (IntPtr)sets, 2);
+            *(uint*)(info + offsets["VkPipelineLayoutCreateInfo.setLayoutCount"]) = 2;
+            *(IntPtr**)(info + offsets["VkPipelineLayoutCreateInfo.pSetLayouts"]) = layouts;
+            state.SetPipelineLayoutSets(pipeline, (IntPtr)info);
+            Allocate(state, command);
+            state.BeginRecording(command, IntPtr.Zero, true);
+
+            uint offset = 1;
+            IntPtr given = (IntPtr)(&offset);
+            IntPtr handles = (IntPtr)sets;
+            IntPtr batch = (IntPtr)writes;
+            void Bind() => state.CheckBindDescriptorSets(command, 1, pipeline, 0, 2, handles, dynamicFirst ? 1u : 0u, given);
+            uint* last = (uint*)(writes + stride + offsets["VkWriteDescriptorSet.dstBinding"]);
+            *last = 7;
+            Assert.Throws<InvalidOperationException>(() => state.CheckDescriptorUpdates(2, batch, 0, IntPtr.Zero));
+            if (dynamicFirst)
+                Assert.Throws<InvalidOperationException>(Bind);
+            *last = 0;
+            Assert.True(state.CheckDescriptorUpdates(2, batch, 0, IntPtr.Zero));
+            Bind();
+        }
+
         [Fact]
         public void CommandFollowsItsOwnRecording()
         {
