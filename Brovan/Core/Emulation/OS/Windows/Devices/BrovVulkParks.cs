@@ -288,9 +288,12 @@ namespace Brovan.Core.Emulation.OS.Windows
         private readonly object _lock = new object();
         private readonly Dictionary<(IntPtr Handle, string Type), int> _pins = new Dictionary<(IntPtr, string), int>();
         private readonly List<DeferredDestroy> _deferred = new List<DeferredDestroy>();
+        // Due destroys stay here until they ran, so a parent destroy on another thread still waits for them.
+        private readonly List<DeferredDestroy> _runningDestroys = new List<DeferredDestroy>();
         private readonly List<WaitThread> _threads = new List<WaitThread>();
         private readonly Stack<WaitThread> _idle = new Stack<WaitThread>();
         private int _pinnedHandles;
+        private int _deferredCount;
 
         private readonly Queue<HostCall> _hostQueue = new Queue<HostCall>();
         private readonly Stack<GenArena> _freeArenas = new Stack<GenArena>();
@@ -635,34 +638,70 @@ namespace Brovan.Core.Emulation.OS.Windows
             }
 
             Volatile.Write(ref _pinnedHandles, _pins.Count);
+            return TakeDueLocked();
+        }
 
+        private List<DeferredDestroy> TakeDueLocked()
+        {
             List<DeferredDestroy> due = null;
             for (int i = 0; i < _deferred.Count; i++)
             {
-                if (_pins.ContainsKey((_deferred[i].Handle, _deferred[i].Type)))
+                if (_pins.ContainsKey((_deferred[i].Handle, _deferred[i].Type)) || HasWaitingChild(_deferred[i].Handle, _deferred[i].Type))
                     continue;
 
                 (due ??= new List<DeferredDestroy>()).Add(_deferred[i]);
+                _runningDestroys.Add(_deferred[i]);
                 _deferred.RemoveAt(i--);
             }
 
+            Volatile.Write(ref _deferredCount, _deferred.Count + _runningDestroys.Count);
             return due;
         }
 
-        private static void RunDestroys(List<DeferredDestroy> due)
+        // Vulkan destroys a parent after its children, whoever pins them. A device destroy names no instance, so an
+        // instance waits for every device destroy that waits.
+        private bool HasWaitingChild(IntPtr handle, string type)
         {
-            if (due == null)
-                return;
+            return HasChildIn(_deferred, handle, type) || HasChildIn(_runningDestroys, handle, type);
+        }
 
-            foreach (DeferredDestroy destroy in due)
+        private static bool HasChildIn(List<DeferredDestroy> destroys, IntPtr handle, string type)
+        {
+            foreach (DeferredDestroy waiting in destroys)
             {
-                try
+                if (waiting.Parent == handle || (type == "VkInstance" && waiting.Type == "VkDevice"))
+                    return true;
+            }
+
+            return false;
+        }
+
+        // Off _lock. A parent held only by these destroys is due once they ran, so the scan repeats.
+        private void RunDestroys(List<DeferredDestroy> due)
+        {
+            while (due != null)
+            {
+                foreach (DeferredDestroy destroy in due)
                 {
-                    BrovVulkGenDispatch.RunDeferredDestroy(destroy.Command, destroy.Parent, destroy.Handle);
+                    try
+                    {
+                        BrovVulkGenDispatch.RunDeferredDestroy(destroy.Command, destroy.Parent, destroy.Handle);
+                    }
+                    catch (Exception ex)
+                    {
+                        Utils.LogError($"[BrovVulk] the deferred destroy of a {destroy.Type} failed: {ex.Message}");
+                    }
                 }
-                catch (Exception ex)
+
+                lock (_lock)
                 {
-                    Utils.LogError($"[BrovVulk] the deferred destroy of a {destroy.Type} failed: {ex.Message}");
+                    foreach (DeferredDestroy done in due)
+                    {
+                        int index = _runningDestroys.FindIndex(running => running.Handle == done.Handle && running.Type == done.Type);
+                        if (index >= 0)
+                            _runningDestroys.RemoveAt(index);
+                    }
+                    due = TakeDueLocked();
                 }
             }
         }
@@ -670,15 +709,16 @@ namespace Brovan.Core.Emulation.OS.Windows
         // A parked wait still reads the handle, so its destroy runs when the wait lets go of it.
         internal bool TryDeferDestroy(uint command, string type, IntPtr parent, IntPtr handle)
         {
-            if (Volatile.Read(ref _pinnedHandles) == 0 || handle == IntPtr.Zero)
+            if ((Volatile.Read(ref _pinnedHandles) == 0 && Volatile.Read(ref _deferredCount) == 0) || handle == IntPtr.Zero)
                 return false;
 
             lock (_lock)
             {
-                if (!_pins.ContainsKey((handle, type)))
+                if (!_pins.ContainsKey((handle, type)) && !HasWaitingChild(handle, type))
                     return false;
 
                 _deferred.Add(new DeferredDestroy(command, type, parent, handle));
+                Volatile.Write(ref _deferredCount, _deferred.Count);
                 if (type == "VkDevice")
                 {
                     foreach (HostCall queued in _hostQueue)
@@ -1006,6 +1046,14 @@ namespace Brovan.Core.Emulation.OS.Windows
         }
 
         internal static void ReportStats() => Stats.Report();
+
+        internal bool IsPinned(IntPtr handle, string type)
+        {
+            if (Volatile.Read(ref _pinnedHandles) == 0)
+                return false;
+            lock (_lock)
+                return _pins.ContainsKey((handle, type));
+        }
 
         internal void EndCalls()
         {

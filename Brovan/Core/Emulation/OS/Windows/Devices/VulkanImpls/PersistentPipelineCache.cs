@@ -74,12 +74,13 @@ namespace Brovan.Core.Emulation.OS.Windows
             internal CacheFile(string path) => Path = path;
         }
 
-        // The counters are under the entry's own lock.
+        // The counters and Loaded are under the entry's own lock. Cache changes only under the device lock.
         internal sealed class DeviceCache
         {
             internal readonly IntPtr Device;
             internal readonly IntPtr Instance;
-            internal readonly IntPtr Cache;
+            internal IntPtr Cache;
+            internal IntPtr Loaded;
             internal readonly uint DriverVersion;
             internal readonly CacheFile File;
             internal int Unsaved;
@@ -211,16 +212,46 @@ namespace Brovan.Core.Emulation.OS.Windows
             DeviceCache entry = new DeviceCache(device, st.InstanceOfDevice(device), cache, driver.DriverVersion, file);
             st.KeepPipelineCache(entry);
 
-            List<(IntPtr, string)> cachePins = entry.CachePins, ownerPins = entry.OwnerPins;
+            // The load job reads only the file and its own new cache, so it pins only the owners.
+            List<(IntPtr, string)> cachePins = new List<(IntPtr, string)>(), ownerPins = entry.OwnerPins;
+            entry.Busy = true;
             st.Parks.PinHandles(ownerPins);
-            st.Parks.PinHandles(cachePins);
             Use(file);
             if (!program.Jobs.TryStart(new LoadJob(st.Parks, entry, driver, cachePins, ownerPins), JobBytes))
             {
                 Unpin(st.Parks, cachePins, ownerPins);
                 Release(file);
+                lock (entry)
+                    entry.Busy = false;
                 Stats.Count(ref Stats.JobsRefused);
             }
+        }
+
+        // Under the device lock, so no in-place create uses the live cache. Vulkan wants the merge destination externally
+        // synchronized, and the loaded cache has no other user yet.
+        private static void Adopt(GenState st, DeviceCache entry)
+        {
+            IntPtr loaded;
+            lock (entry)
+            {
+                if (entry.Busy || entry.Loaded == IntPtr.Zero)
+                    return;
+                // A call in flight still compiles into the live cache, and after a swap its pipelines would be missed.
+                if (st.Parks.IsPinned(entry.Cache, "VkPipelineCache"))
+                    return;
+                loaded = entry.Loaded;
+                entry.Loaded = IntPtr.Zero;
+            }
+
+            IntPtr live = entry.Cache;
+            if (BrovVulkApi.vkMergePipelineCaches(entry.Device, loaded, 1, (IntPtr)(&live)) < 0)
+            {
+                BrovVulkApi.vkDestroyPipelineCache(entry.Device, loaded, IntPtr.Zero);
+                return;
+            }
+
+            entry.Cache = loaded;
+            Destroy(st, entry.Device, live);
         }
 
         // Under the device lock, where pipelines are registered.
@@ -245,12 +276,14 @@ namespace Brovan.Core.Emulation.OS.Windows
             long now = Environment.TickCount64;
             foreach (DeviceCache entry in st.PipelineCaches)
             {
+                if (Volatile.Read(ref entry.Loaded) != IntPtr.Zero)
+                    Adopt(st, entry);
                 if (Volatile.Read(ref entry.Unsaved) == 0)
                     continue;
 
                 lock (entry)
                 {
-                    if (entry.Busy || entry.Disabled || entry.Unsaved == 0
+                    if (entry.Busy || entry.Disabled || entry.Unsaved == 0 || entry.Loaded != IntPtr.Zero
                         || (now - entry.LastNote < QuietMilliseconds && now - entry.FirstUnsaved < LongestDelayMilliseconds))
                         continue;
                 }
@@ -265,18 +298,21 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (!st.TryTakePipelineCache(device, out DeviceCache? entry))
                 return;
 
+            Adopt(st, entry);
             bool busy, unsaved;
             lock (entry)
             {
                 entry.Released = true;
                 busy = entry.Busy;
-                unsaved = entry.Unsaved != 0 && !entry.Disabled;
+                // A save before the loaded cache is adopted would write fewer pipelines than the file holds.
+                unsaved = entry.Unsaved != 0 && !entry.Disabled && entry.Loaded == IntPtr.Zero;
             }
+            DropLoaded(entry);
 
-            // A running save sees Released and saves again before it ends.
+            // A running save sees Released and saves again before it ends. A running load drops what it made.
             if (busy || !unsaved || (st.PipelineCacheProgram is CacheProgram program && StartSave(st, program, entry)))
             {
-                Destroy(st, entry);
+                Destroy(st, entry.Device, entry.Cache);
                 Release(entry.File);
                 return;
             }
@@ -292,22 +328,38 @@ namespace Brovan.Core.Emulation.OS.Windows
             long deadline = Environment.TickCount64 + DisposeWaitMilliseconds;
             foreach (DeviceCache entry in st.PipelineCaches)
             {
-                SaveAtEnd(entry, deadline);
-                Destroy(st, entry);
+                SaveAtEnd(st, entry, deadline);
+                DropLoaded(entry);
+                Destroy(st, entry.Device, entry.Cache);
                 Release(entry.File);
             }
 
             foreach (DeviceCache entry in st.RetiringPipelineCaches)
             {
-                SaveAtEnd(entry, deadline);
-                Destroy(st, entry);
+                SaveAtEnd(st, entry, deadline);
+                DropLoaded(entry);
+                Destroy(st, entry.Device, entry.Cache);
                 Unpin(st.Parks, entry.CachePins, entry.OwnerPins);
                 Release(entry.File);
             }
             Stats.Report();
         }
 
-        private static void SaveAtEnd(DeviceCache entry, long deadline)
+        // A load that ends after this sees Released and destroys its cache itself.
+        private static void DropLoaded(DeviceCache entry)
+        {
+            IntPtr loaded;
+            lock (entry)
+            {
+                entry.Released = true;
+                loaded = entry.Loaded;
+                entry.Loaded = IntPtr.Zero;
+            }
+            if (loaded != IntPtr.Zero)
+                BrovVulkApi.vkDestroyPipelineCache(entry.Device, loaded, IntPtr.Zero);
+        }
+
+        private static void SaveAtEnd(GenState st, DeviceCache entry, long deadline)
         {
             lock (entry)
             {
@@ -319,7 +371,12 @@ namespace Brovan.Core.Emulation.OS.Windows
                     Stats.Count(ref Stats.SkippedAtEnd);
                     return;
                 }
-                if (entry.Unsaved == 0 || entry.Disabled)
+            }
+
+            Adopt(st, entry);
+            lock (entry)
+            {
+                if (entry.Unsaved == 0 || entry.Disabled || entry.Loaded != IntPtr.Zero)
                     return;
                 entry.Unsaved = 0;
             }
@@ -364,10 +421,10 @@ namespace Brovan.Core.Emulation.OS.Windows
             parks.UnpinHandles(ownerPins);
         }
 
-        private static void Destroy(GenState st, DeviceCache entry)
+        private static void Destroy(GenState st, IntPtr device, IntPtr cache)
         {
-            if (!st.Parks.TryDeferDestroy(BrovVulkGenDispatch.DestroyCommands.vkDestroyPipelineCache, "VkPipelineCache", entry.Device, entry.Cache))
-                BrovVulkApi.vkDestroyPipelineCache(entry.Device, entry.Cache, IntPtr.Zero);
+            if (!st.Parks.TryDeferDestroy(BrovVulkGenDispatch.DestroyCommands.vkDestroyPipelineCache, "VkPipelineCache", device, cache))
+                BrovVulkApi.vkDestroyPipelineCache(device, cache, IntPtr.Zero);
         }
 
         private static CacheFile Use(string path)
@@ -439,7 +496,8 @@ namespace Brovan.Core.Emulation.OS.Windows
             }
         }
 
-        private static void Load(DeviceCache entry, in DriverIdentity driver)
+        // Off KernelLock. Returns a new cache with the file's pipelines, or zero.
+        private static IntPtr Load(DeviceCache entry, in DriverIdentity driver)
         {
             string path = entry.File.Path;
             long cap = MemoryBudget.PipelineCacheFileBytes;
@@ -454,12 +512,12 @@ namespace Brovan.Core.Emulation.OS.Windows
                     if (length - HeaderBytes > cap)
                     {
                         Stats.Rejected(Reject.OverCap);
-                        return;
+                        return IntPtr.Zero;
                     }
                     if (length < HeaderBytes + DriverHeaderBytes)
                     {
                         Rejected(path, Reject.Short);
-                        return;
+                        return IntPtr.Zero;
                     }
 
                     data = (byte*)NativeMemory.Alloc((nuint)length);
@@ -470,7 +528,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 if (why != Reject.None)
                 {
                     Rejected(path, why);
-                    return;
+                    return IntPtr.Zero;
                 }
 
                 int size = BrovVulkLayout.StructSize["VkPipelineCacheCreateInfo"];
@@ -483,19 +541,15 @@ namespace Brovan.Core.Emulation.OS.Windows
                 if (BrovVulkApi.vkCreatePipelineCache(entry.Device, (IntPtr)info, IntPtr.Zero, (IntPtr)(&loaded)) < 0 || loaded == IntPtr.Zero)
                 {
                     Rejected(path, Reject.DriverHeader);
-                    return;
+                    return IntPtr.Zero;
                 }
-
-                int merged = BrovVulkApi.vkMergePipelineCaches(entry.Device, entry.Cache, 1, (IntPtr)(&loaded));
-                BrovVulkApi.vkDestroyPipelineCache(entry.Device, loaded, IntPtr.Zero);
-                if (merged < 0)
-                    return;
 
                 lock (entry)
                     entry.SavedBytes = (ulong)(length - HeaderBytes);
                 Stats.Count(ref Stats.Loads);
                 Stats.Count(ref Stats.LoadedBytes, length - HeaderBytes);
                 Stats.Report();
+                return loaded;
             }
             catch (FileNotFoundException)
             {
@@ -509,6 +563,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 if (data != null)
                     NativeMemory.Free(data);
             }
+            return IntPtr.Zero;
         }
 
         private static void Rejected(string path, Reject why)
@@ -659,16 +714,33 @@ namespace Brovan.Core.Emulation.OS.Windows
             internal LoadJob(BrovVulkParks parks, DeviceCache entry, DriverIdentity driver, List<(IntPtr, string)> cachePins, List<(IntPtr, string)> ownerPins)
                 : base(parks, entry, cachePins, ownerPins) => _driver = driver;
 
+            // The device stays pinned, so a cache loaded after a release can still be destroyed here.
             protected override void Run()
             {
-                if (EnsureDirectory())
+                bool usable = false;
+                IntPtr loaded = IntPtr.Zero;
+                try
                 {
-                    Load(Entry, _driver);
-                    return;
+                    usable = EnsureDirectory();
+                    if (usable)
+                        loaded = Load(Entry, _driver);
                 }
-
-                lock (Entry)
-                    Entry.Disabled = true;
+                finally
+                {
+                    lock (Entry)
+                    {
+                        Entry.Disabled |= !usable;
+                        if (!Entry.Released && loaded != IntPtr.Zero)
+                        {
+                            Entry.Loaded = loaded;
+                            loaded = IntPtr.Zero;
+                        }
+                        Entry.Busy = false;
+                        Monitor.PulseAll(Entry);
+                    }
+                    if (loaded != IntPtr.Zero)
+                        BrovVulkApi.vkDestroyPipelineCache(Entry.Device, loaded, IntPtr.Zero);
+                }
             }
         }
 
