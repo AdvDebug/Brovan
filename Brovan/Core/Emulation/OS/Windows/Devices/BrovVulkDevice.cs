@@ -166,6 +166,10 @@ namespace Brovan.Core.Emulation.OS.Windows
                 Writer.Reset();
                 if (GenState.Retire.HasPending)
                     PollRetire();
+                if (GenState.PipelineCacheProgram == null && !GenState.PipelineCacheChecked)
+                    GenState.AttachPipelineCacheProgram(Instance as BinaryEmulator);
+                else if (GenState.PipelineCacheCount != 0)
+                    PersistentPipelineCache.Poll(GenState);
                 int Result;
                 uint Failing = Id;
                 IntPtr PreviousDpiContext = HostDisplayMetrics.EnterWindowDpiContext(Instance.GuestDpiAwareness);

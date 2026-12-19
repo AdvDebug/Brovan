@@ -108,6 +108,8 @@
     <string name="settings_x87_summary">For the Fast engine. Reduced runs the x87 math of older games with 64-bit numbers, which is much quicker but gives a few programs wrong results. Full keeps the 80-bit format. Automatic is Reduced for Windows programs and Full for Linux programs.</string>
     <string name="settings_jit_cache">JIT code cache</string>
     <string name="settings_jit_cache_summary">Reuse translated code on the next launch</string>
+    <string name="settings_pipeline_cache">GPU pipeline cache</string>
+    <string name="settings_pipeline_cache_summary">Reuse compiled graphics on the next launch, so games stutter less</string>
     <string name="settings_relax_vulkan">Vulkan compatibility</string>
     <string name="settings_relax_vulkan_summary">May enable unsupported GPU features</string>
     <string name="settings_sustained">Sustained performance</string>

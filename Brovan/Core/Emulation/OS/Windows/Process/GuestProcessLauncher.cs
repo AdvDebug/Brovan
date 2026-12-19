@@ -1272,6 +1272,9 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (Direct3DRuntimeChoice.Requested != Direct3DRuntime.Auto)
                 Arguments.Add($"--set=graphics.d3d={Direct3DRuntimeChoice.Requested.ToString().ToLowerInvariant()}");
 
+            if (!Instance.Settings.PipelineCache)
+                Arguments.Add("--no-pipeline-cache");
+
             if (!UnicornCodeCache.Enabled)
                 Arguments.Add("--no-jit-cache");
             else if (!string.IsNullOrEmpty(UnicornCodeCache.CacheDirectory))

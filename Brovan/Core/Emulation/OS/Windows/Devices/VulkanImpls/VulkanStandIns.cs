@@ -166,6 +166,10 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         private static readonly int Properties2Properties = BrovVulkLayout.MemberOffset["VkPhysicalDeviceProperties2.properties"];
         internal static readonly int PropertiesDeviceType = BrovVulkLayout.MemberOffset["VkPhysicalDeviceProperties.deviceType"];
+        private static readonly int PropertiesDriverVersion = BrovVulkLayout.MemberOffset["VkPhysicalDeviceProperties.driverVersion"];
+        private static readonly int PropertiesVendorId = BrovVulkLayout.MemberOffset["VkPhysicalDeviceProperties.vendorID"];
+        private static readonly int PropertiesDeviceId = BrovVulkLayout.MemberOffset["VkPhysicalDeviceProperties.deviceID"];
+        private static readonly int PropertiesCacheUuid = BrovVulkLayout.MemberOffset["VkPhysicalDeviceProperties.pipelineCacheUUID"];
         private static readonly int PropertiesLimits = BrovVulkLayout.MemberOffset["VkPhysicalDeviceProperties.limits"];
         private static readonly int LimitsDrawIndirectCount = BrovVulkLayout.MemberOffset["VkPhysicalDeviceLimits.maxDrawIndirectCount"];
         private static readonly int LimitsSamplerAnisotropy = BrovVulkLayout.MemberOffset["VkPhysicalDeviceLimits.maxSamplerAnisotropy"];
@@ -340,6 +344,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             public uint MaxTransformFeedbackBuffers;
             public uint MemoryTypeCount;
             public uint[] MemoryTypeFlags = Array.Empty<uint>();
+            public PersistentPipelineCache.DriverIdentity Driver;
             public bool R8Storage;
             public bool Rg8Storage;
             public bool Etc2Transcode;
@@ -494,6 +499,8 @@ namespace Brovan.Core.Emulation.OS.Windows
             BrovVulkApi.vkGetPhysicalDeviceProperties(physicalDevice, (IntPtr)properties);
             gaps.ApiVersion = *(uint*)(properties + BrovVulkGenExt.PropertiesApiVersion);
             gaps.DeviceType = *(int*)(properties + PropertiesDeviceType);
+            gaps.Driver = new PersistentPipelineCache.DriverIdentity(*(uint*)(properties + PropertiesVendorId), *(uint*)(properties + PropertiesDeviceId),
+                *(uint*)(properties + PropertiesDriverVersion), new ReadOnlySpan<byte>(properties + PropertiesCacheUuid, UuidSize).ToArray());
             if (gaps.DeviceType == BrovVulkConstants.VK_PHYSICAL_DEVICE_TYPE_CPU || Array.IndexOf(Forced, CpuDeviceName) >= 0)
                 gaps.HostBits |= HostCpuDeviceBit;
             byte* limits = properties + PropertiesLimits;
@@ -1890,6 +1897,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         internal static void ReleaseHostDevice(GenState st, IntPtr device)
         {
             VulkanStandInState state = st.StandIns;
+            PersistentPipelineCache.ReleaseDevice(st, device);
             WindowViewableMemory.ReleaseDevice(st, device);
             FillModeNonSolid.ReleaseDevice(state, device);
             TextureCompressionBC.ReleaseDevice(state, device);

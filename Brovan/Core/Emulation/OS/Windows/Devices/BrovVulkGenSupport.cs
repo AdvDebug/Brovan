@@ -593,6 +593,8 @@ namespace Brovan.Core.Emulation.OS.Windows
         // Memory whose host storage the backend adopted, so its mapping can show the storage itself.
         private readonly Dictionary<uint, ViewableStorage> _viewableStorage = new();
         private readonly Dictionary<IntPtr, WindowViewableMemory.SelfTestObjects> _viewableSelfTests = new();
+        private readonly Dictionary<IntPtr, PersistentPipelineCache.DeviceCache> _pipelineCaches = new();
+        private readonly List<PersistentPipelineCache.DeviceCache> _retiringPipelineCaches = new();
         private readonly Dictionary<IntPtr, SurfaceHold> _swapchainHolds = new();
         private readonly Dictionary<uint, Allocation> _allocations = new();
         private bool _untrackedBinds;
@@ -3795,6 +3797,8 @@ namespace Brovan.Core.Emulation.OS.Windows
                 if (pipeline != IntPtr.Zero && _pendingPipelines[(int)k] is PendingPipeline pending)
                     _pipelines[pipeline] = pending.Record;
             }
+            if (pipelines != IntPtr.Zero && count != 0 && _pipelineCaches.Count != 0 && _pipelineCaches.TryGetValue(_callDevice, out PersistentPipelineCache.DeviceCache? cache))
+                PersistentPipelineCache.NotePipelines(cache, (int)count);
             DropPendingPipelines();
         }
 
@@ -4110,6 +4114,39 @@ namespace Brovan.Core.Emulation.OS.Windows
         }
 
         public void KeepViewableSelfTest(IntPtr device, WindowViewableMemory.SelfTestObjects objects) => _viewableSelfTests[device] = objects;
+
+        internal PersistentPipelineCache.CacheProgram? PipelineCacheProgram { get; private set; }
+
+        internal bool PipelineCacheChecked { get; private set; }
+
+        internal void AttachPipelineCacheProgram(BinaryEmulator? emulator)
+        {
+            PipelineCacheChecked = true;
+            if (emulator != null)
+                PipelineCacheProgram = PersistentPipelineCache.ProgramOf(emulator);
+        }
+
+        internal int PipelineCacheCount => _pipelineCaches.Count;
+
+        internal Dictionary<IntPtr, PersistentPipelineCache.DeviceCache>.ValueCollection PipelineCaches => _pipelineCaches.Values;
+
+        internal void KeepPipelineCache(PersistentPipelineCache.DeviceCache entry) => _pipelineCaches[entry.Device] = entry;
+
+        // A released device whose last save could not start, kept until guest end.
+        internal void KeepRetiringPipelineCache(PersistentPipelineCache.DeviceCache entry) => _retiringPipelineCaches.Add(entry);
+
+        internal List<PersistentPipelineCache.DeviceCache> RetiringPipelineCaches => _retiringPipelineCaches;
+
+        internal bool TryTakePipelineCache(IntPtr device, [System.Diagnostics.CodeAnalysis.NotNullWhen(true)] out PersistentPipelineCache.DeviceCache? entry) =>
+            _pipelineCaches.Remove(device, out entry);
+
+        public IntPtr PipelineCacheFor(IntPtr device, IntPtr guestCache)
+        {
+            if (_pipelineCaches.Count == 0 || !_pipelineCaches.TryGetValue(device, out PersistentPipelineCache.DeviceCache? entry))
+                return guestCache;
+            _callPins?.Add((entry.Cache, "VkPipelineCache"));
+            return entry.Cache;
+        }
 
         public bool TryTakeViewableSelfTest(IntPtr device, [System.Diagnostics.CodeAnalysis.NotNullWhen(true)] out WindowViewableMemory.SelfTestObjects? objects) =>
             _viewableSelfTests.Remove(device, out objects);
@@ -4509,6 +4546,9 @@ namespace Brovan.Core.Emulation.OS.Windows
             _ownerKeys.Clear();
             if (!Retire.Drain(this, RetireDrainMilliseconds))
                 return false;
+            PersistentPipelineCache.Dispose(this);
+            _pipelineCaches.Clear();
+            _retiringPipelineCaches.Clear();
             _mappings.Clear();
             if (BrovVulkGenMemory.ImportStats.Enabled)
             {

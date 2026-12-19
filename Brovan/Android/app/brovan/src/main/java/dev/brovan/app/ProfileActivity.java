@@ -168,6 +168,7 @@ public class ProfileActivity extends AppCompatActivity {
         choice(R.id.profile_cores, "cores", Settings.coreLabels(), defaults.cores(), own.cores());
         bindEngine(own);
         toggle(R.id.profile_jit, "jit_cache", defaults.jitCache(), own.jitCache());
+        toggle(R.id.profile_pipeline_cache, "pipeline_cache", defaults.pipelineCache(), own.pipelineCache());
         toggle(R.id.profile_vulkan, "relax_vulkan", defaults.relaxVulkan(), own.relaxVulkan());
         toggle(R.id.profile_sustained, "sustained", defaults.sustainedPerformance(), own.sustainedPerformance());
         toggle(R.id.profile_show_fps, "show_fps", defaults.showFps(), own.showFps());

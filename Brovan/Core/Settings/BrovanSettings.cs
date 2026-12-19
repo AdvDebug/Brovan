@@ -154,6 +154,10 @@ namespace Brovan.Core.Settings
             Help = "Report core Vulkan features the GPU lacks as supported. Some games start only with this, but may draw wrongly.")]
         public bool RelaxVulkan { get; set; }
 
+        [Setting("graphics.pipeline-cache", SettingCategory.Graphics, Cli = "--pipeline-cache", CliNegated = "--no-pipeline-cache",
+            Help = "Keep the GPU pipelines a program compiles on disk, so its later launches do not compile them again.")]
+        public bool PipelineCache { get; set; } = true;
+
         [Setting("graphics.d3d", SettingCategory.Graphics,
             Help = "Where Direct3D 8 to 11 comes from when DXVK is installed. Auto picks per program: Windows for programs that use Direct2D or DirectComposition, DXVK otherwise. Windows draws Direct3D in software.")]
         public Direct3DRuntime Direct3D { get; set; }

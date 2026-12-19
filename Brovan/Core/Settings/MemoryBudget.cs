@@ -103,6 +103,10 @@ namespace Brovan.Core.Settings
         // Vulkan allocations of one BrovVulk state that the guest's pages show directly, each an adopted host file.
         public static int WindowViewableAllocations { get; private set; }
 
+        // One file of driver pipeline data per program and GPU, and the directory that holds them.
+        public static long PipelineCacheFileBytes { get; private set; }
+        public static long PipelineCacheDirectoryBytes { get; private set; }
+
         public static int CoreMessagingRegistrations { get; private set; }
 
         // Connections, endpoints and references of one CoreMessaging server the host runs.
@@ -307,6 +311,8 @@ namespace Brovan.Core.Settings
             PageMirrorRanges = (int)Pick(Off: 4096, Minimal: 4096, Medium: 2048, High: 1024, Aggressive: 512);
             PageMirrorTwinBytes = (long)Megabytes(Pick(Off: 64, Minimal: 48, Medium: 32, High: 16, Aggressive: 8));
             WindowViewableAllocations = (int)Pick(Off: 1024, Minimal: 1024, Medium: 512, High: 512, Aggressive: 256);
+            PipelineCacheFileBytes = (long)Megabytes(Pick(Off: 128, Minimal: 96, Medium: 64, High: 48, Aggressive: 32));
+            PipelineCacheDirectoryBytes = (long)Megabytes(Pick(Off: 1024, Minimal: 768, Medium: 512, High: 256, Aggressive: 128));
             CoreMessagingRegistrations = (int)Pick(Off: 4096, Minimal: 4096, Medium: 2048, High: 1024, Aggressive: 512);
             HostMessagingObjects = (int)Pick(Off: 4096, Minimal: 4096, Medium: 2048, High: 1024, Aggressive: 512);
             HostObjects = (int)Pick(Off: 4096, Minimal: 4096, Medium: 2048, High: 1024, Aggressive: 512);

@@ -43,6 +43,7 @@ final class Settings {
     private static final String KEY_DEVELOPER = "developer";
     private static final String KEY_CONTROLS = "controls";
     private static final String KEY_JIT_CACHE = "jit_cache";
+    private static final String KEY_PIPELINE_CACHE = "pipeline_cache";
     private static final String KEY_RELAX_VULKAN = "relax_vulkan";
     private static final String KEY_LOW_MEMORY = "low_memory";
     private static final String KEY_CORES = "cores";
@@ -121,6 +122,14 @@ final class Settings {
 
     void setJitCache(boolean value) {
         preferences.edit().putBoolean(KEY_JIT_CACHE, value).apply();
+    }
+
+    boolean pipelineCache() {
+        return preferences.getBoolean(KEY_PIPELINE_CACHE, true);
+    }
+
+    void setPipelineCache(boolean value) {
+        preferences.edit().putBoolean(KEY_PIPELINE_CACHE, value).apply();
     }
 
     /** Index into LOW_MEMORY_LEVELS. */

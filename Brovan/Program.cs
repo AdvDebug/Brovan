@@ -104,6 +104,8 @@ namespace Brovan
             Console.WriteLine("                    program skip re-translating itself on every launch. Defaults to");
             Console.WriteLine("                    .jitcache next to Brovan, and is enabled by default.");
             Console.WriteLine("  --no-jit-cache    Do not reuse or write a persisted JIT code cache.");
+            Console.WriteLine("  --no-pipeline-cache");
+            Console.WriteLine("                    Do not reuse or write the GPU pipelines a program compiled in earlier launches.");
             Console.WriteLine("  --jit-cache-stats Print code cache statistics when the emulated program exits.");
             Console.WriteLine("  --low-memory=<level>");
             Console.WriteLine("                    How hard to save memory: off (default), minimal, medium, high, aggressive.");

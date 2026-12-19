@@ -595,17 +595,36 @@ namespace Brovan.Core.Emulation.OS.Windows
             return ticks >= (ulong)(long.MaxValue - now) ? long.MaxValue : now + (long)(ulong)ticks;
         }
 
-        private void Pin(Call call)
+        private void Pin(Call call) => Pin(call.Pins);
+
+        private void Pin(List<(IntPtr Handle, string Type)> pins)
         {
-            foreach ((IntPtr, string) pin in call.Pins)
+            foreach ((IntPtr, string) pin in pins)
                 _pins[pin] = _pins.TryGetValue(pin, out int count) ? count + 1 : 1;
             Volatile.Write(ref _pinnedHandles, _pins.Count);
         }
 
-        // Vulkan makes the guest destroy children before their parent, so the due destroys run in the guest's order.
-        private List<DeferredDestroy> Unpin(Call call)
+        // Host work of Brovan's own on objects that a guest destroy can name.
+        internal void PinHandles(List<(IntPtr Handle, string Type)> pins)
         {
-            foreach ((IntPtr, string) pin in call.Pins)
+            lock (_lock)
+                Pin(pins);
+        }
+
+        internal void UnpinHandles(List<(IntPtr Handle, string Type)> pins)
+        {
+            List<DeferredDestroy> due;
+            lock (_lock)
+                due = Unpin(pins);
+            RunDestroys(due);
+        }
+
+        private List<DeferredDestroy> Unpin(Call call) => Unpin(call.Pins);
+
+        // Vulkan makes the guest destroy children before their parent, so the due destroys run in the guest's order.
+        private List<DeferredDestroy> Unpin(List<(IntPtr Handle, string Type)> pins)
+        {
+            foreach ((IntPtr, string) pin in pins)
             {
                 if (!_pins.TryGetValue(pin, out int count))
                     continue;

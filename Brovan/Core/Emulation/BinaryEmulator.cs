@@ -228,6 +228,7 @@ namespace Brovan.Core.Emulation
         /// <summary>Keeps every guest access of a FEX guest inside its memory window.</summary>
         public bool Contain;
         public X87Precision X87;
+        public bool PipelineCache;
 
         /// <summary>Runs guest threads on several host threads at once. Hypervisor backends only.</summary>
         public bool Smp;

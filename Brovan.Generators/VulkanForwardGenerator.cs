@@ -1664,6 +1664,15 @@ namespace Brovan.Generators
             return "                if (!st.HasHostIds(" + count + ")) return BrovVulkConstants.VK_ERROR_OUT_OF_HOST_MEMORY;\n";
         }
 
+        // A pipeline creation that names a cache compiles into the device's persistent cache instead.
+        private static int PersistentCacheParam(Command c)
+        {
+            if (!c.Name.StartsWith("vkCreate", StringComparison.Ordinal) || !c.Name.EndsWith("Pipelines", StringComparison.Ordinal)
+                || c.Params.Count == 0 || c.Params[0].Type != "VkDevice")
+                return -1;
+            return c.Params.FindIndex(x => x.Type == "VkPipelineCache" && x.Name == "pipelineCache" && x.PtrDepth == 0);
+        }
+
         private static string PipelineParkCondition(Model m, Command c)
         {
             int infoIdx = c.Params.FindIndex(x => x.Type.EndsWith("PipelineCreateInfo", StringComparison.Ordinal) && StructId.ContainsKey(x.Type));
@@ -2405,6 +2414,9 @@ namespace Brovan.Generators
             if (parks)
                 head.Append("                st.BeginParkableCall();\n");
             head.Append(b);
+            int persistentCache = PersistentCacheParam(c);
+            if (persistentCache >= 0)
+                head.Append("                p").Append(persistentCache).Append(" = st.PipelineCacheFor(p0, p").Append(persistentCache).Append(");\n");
             string hostGate = replaced ? null : PhysicalDeviceGate(m, c);
             string call = HostCall(m, c, callArgs);
             WireShapes[id] = string.Join(" ", shape);
@@ -4245,6 +4257,7 @@ namespace Brovan.Generators
             StringBuilder methodB = new StringBuilder();
             StringBuilder pb = new StringBuilder();
             StringBuilder deferB = new StringBuilder();
+            StringBuilder destroyIdB = new StringBuilder();
             StringBuilder loseB = new StringBuilder();
             StringBuilder releaseB = new StringBuilder();
             StringBuilder guestIdB = new StringBuilder();
@@ -4271,7 +4284,10 @@ namespace Brovan.Generators
                     methodB.Append(parkClass);
                 string deferredDestroy = DeferredDestroyCall(m, c);
                 if (deferredDestroy != null)
+                {
                     deferB.Append("            case ").Append(i).Append("u: ").Append(deferredDestroy).Append("; return;\n");
+                    destroyIdB.Append("            internal const uint ").Append(c.Name).Append(" = ").Append(i).Append("u;\n");
+                }
                 if (c.ErrorCodes != null && c.ErrorCodes.Split(',').Contains("VK_ERROR_DEVICE_LOST"))
                     loseB.Append(i).Append("u, ");
                 if (ReleasesHandles(m, c))
@@ -4306,6 +4322,11 @@ namespace Brovan.Generators
             db.Append("        internal static readonly System.Collections.Generic.HashSet<uint> ReleasesHandles = new System.Collections.Generic.HashSet<uint> { ").Append(releaseB).AppendLine("};");
             db.Append("        internal static readonly System.Collections.Generic.HashSet<uint> CreatesGuestIds = new System.Collections.Generic.HashSet<uint> { ").Append(guestIdB).AppendLine("};");
             db.Append("        internal static readonly System.Collections.Generic.HashSet<uint> MayPost = new System.Collections.Generic.HashSet<uint> { ").Append(postB).AppendLine("};");
+            db.AppendLine();
+            db.AppendLine("        internal static class DestroyCommands");
+            db.AppendLine("        {");
+            db.Append(destroyIdB);
+            db.AppendLine("        }");
             db.AppendLine();
             db.AppendLine("        internal static void RunDeferredDestroy(uint id, System.IntPtr parent, System.IntPtr handle)");
             db.AppendLine("        {");

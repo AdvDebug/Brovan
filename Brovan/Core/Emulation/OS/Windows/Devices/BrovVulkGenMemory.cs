@@ -167,6 +167,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             if (viewableMemory)
                 WindowViewableMemory.Prepare(st, pd, device, ci);
+            PersistentPipelineCache.CreateForDevice(st, pd, device);
 
             w.WriteU32(st.Register(device, "VkDevice", pdId));
             return rr;

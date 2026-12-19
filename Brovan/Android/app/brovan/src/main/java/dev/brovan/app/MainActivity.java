@@ -1317,6 +1317,7 @@ public class MainActivity extends AppCompatActivity {
         view.findViewById(R.id.edit_controls).setOnClickListener(button ->
                 startActivity(new Intent(this, ControlsActivity.class)));
         bindSwitch(view, R.id.jit_cache, settings.jitCache(), settings::setJitCache);
+        bindSwitch(view, R.id.pipeline_cache, settings.pipelineCache(), settings::setPipelineCache);
         bindSwitch(view, R.id.relax_vulkan, settings.relaxVulkan(), settings::setRelaxVulkan);
         bindSwitch(view, R.id.rumble, settings.rumble(), settings::setRumble);
         bindSwitch(view, R.id.sustained, settings.sustainedPerformance(), settings::setSustainedPerformance);

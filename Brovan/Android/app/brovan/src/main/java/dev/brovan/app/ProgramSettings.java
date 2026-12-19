@@ -18,7 +18,7 @@ final class ProgramSettings {
     static final String EXTRA_PROFILE_ID = "program_id";
 
     static final String[] OVERRIDE_KEYS = {
-            "controls", "pointer", "pointer_speed", "layout", "network", "jit_cache",
+            "controls", "pointer", "pointer_speed", "layout", "network", "jit_cache", "pipeline_cache",
             "relax_vulkan", "low_memory", "cores", "render_scale", "display_scale", "sustained", "developer", "engine",
             "show_fps", "x87"
     };
@@ -113,6 +113,7 @@ final class ProgramSettings {
     int lowMemory() { return integer("low_memory", defaults.lowMemory(), Settings.LOW_MEMORY_LEVELS.length); }
     int cores() { return integer("cores", defaults.cores(), Settings.CORE_CHOICES); }
     boolean jitCache() { return bool("jit_cache", defaults.jitCache()); }
+    boolean pipelineCache() { return bool("pipeline_cache", defaults.pipelineCache()); }
     boolean relaxVulkan() { return bool("relax_vulkan", defaults.relaxVulkan()); }
     boolean sustainedPerformance() { return bool("sustained", defaults.sustainedPerformance()); }
     boolean developerMode() { return bool("developer", defaults.developerMode()); }
@@ -134,6 +135,7 @@ final class ProgramSettings {
         try {
             result.put("net.mode", new String[]{"none", "loopback", "full"}[network()]);
             result.put("jit.cache", jitCache());
+            result.put("graphics.pipeline-cache", pipelineCache());
             result.put("graphics.relax-vulkan", relaxVulkan());
             result.put("graphics.render-scale", Math.round(Settings.RENDER_SCALES[renderScale()] * 100f) / 100.0);
             result.put("platform.low-memory", Settings.LOW_MEMORY_LEVELS[lowMemory()]);
