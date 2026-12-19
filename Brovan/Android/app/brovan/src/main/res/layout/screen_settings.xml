@@ -2,117 +2,40 @@
 <ScrollView xmlns:android="http://schemas.android.com/apk/res/android" xmlns:app="http://schemas.android.com/apk/res-auto"
     android:layout_width="match_parent" android:layout_height="match_parent" android:fillViewport="true"
     android:scrollbars="none">
-    <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content"
-        android:orientation="vertical" android:paddingBottom="24dp">
-        <TextView style="@style/SectionLabel.Icons" android:layout_marginTop="16dp" android:text="@string/settings_runtimes" />
-        <include layout="@layout/section_runtimes" />
-        <TextView style="@style/SectionLabel.Icons" android:text="@string/settings_graphics" />
+    <LinearLayout style="@style/SettingsCardPage">
+        <TextView style="@style/SectionLabel.Group" android:layout_marginTop="16dp" android:text="@string/settings_runtimes" />
+        <com.google.android.material.card.MaterialCardView style="@style/Widget.Brovan.Card.Group">
+            <include layout="@layout/section_runtimes" />
+        </com.google.android.material.card.MaterialCardView>
+
+        <TextView style="@style/SectionLabel.Group" android:text="@string/settings_graphics" />
+        <com.google.android.material.card.MaterialCardView style="@style/Widget.Brovan.Card.Group">
             <LinearLayout style="@style/SettingsGroupBody">
-                <LinearLayout style="@style/SettingsIconRow">
+                <LinearLayout style="@style/SettingsIconRow.Card">
                     <ImageView style="@style/SettingsRowIcon" android:src="@drawable/ic_row_render" />
-                    <LinearLayout style="@style/SettingsIconRowText">
-                        <TextView style="@style/SettingsChoiceLabel" android:text="@string/settings_render_scale" />
-                        <TextView android:id="@+id/render_scale" style="@style/SettingsChoiceValue" />
+                    <LinearLayout style="@style/SettingsChoiceInline">
+                        <TextView style="@style/SettingsChoiceLabel.Inline" android:text="@string/settings_render_scale" />
+                        <TextView android:id="@+id/render_scale" style="@style/SettingsChoiceValue.Inline" />
                     </LinearLayout>
                 </LinearLayout>
-                <LinearLayout style="@style/SettingsIconRow">
+                <LinearLayout style="@style/SettingsIconRow.Card">
                     <ImageView style="@style/SettingsRowIcon" android:src="@drawable/ic_row_display" />
-                    <LinearLayout style="@style/SettingsIconRowText">
-                        <TextView style="@style/SettingsChoiceLabel" android:text="@string/settings_display_scale" />
-                        <TextView android:id="@+id/display_scale" style="@style/SettingsChoiceValue" />
+                    <LinearLayout style="@style/SettingsChoiceInline">
+                        <TextView style="@style/SettingsChoiceLabel.Inline" android:text="@string/settings_display_scale" />
+                        <TextView android:id="@+id/display_scale" style="@style/SettingsChoiceValue.Inline" />
                         <TextView style="@style/SettingsRowSummary" android:text="@string/settings_display_scale_summary"
                             android:visibility="gone" />
                     </LinearLayout>
                 </LinearLayout>
-            </LinearLayout>
-
-        <TextView style="@style/SectionLabel.Icons" android:text="@string/player_controls" />
-            <LinearLayout style="@style/SettingsGroupBody">
-                <LinearLayout style="@style/SettingsIconRow">
-                    <ImageView style="@style/SettingsRowIcon" android:src="@drawable/ic_row_gamepad" />
-                    <LinearLayout style="@style/SettingsIconRowText">
-                        <TextView style="@style/SettingsChoiceLabel" android:text="@string/settings_controls" />
-                        <TextView android:id="@+id/controls" style="@style/SettingsChoiceValue" />
-                    </LinearLayout>
-                </LinearLayout>
-                <LinearLayout style="@style/SettingsIconRow">
-                    <ImageView style="@style/SettingsRowIcon" android:src="@drawable/ic_row_touch" />
-                    <LinearLayout style="@style/SettingsIconRowText">
-                        <TextView style="@style/SettingsChoiceLabel" android:text="@string/settings_pointer" />
-                        <TextView android:id="@+id/pointer" style="@style/SettingsChoiceValue" />
-                    </LinearLayout>
-                </LinearLayout>
-                <LinearLayout android:id="@+id/edit_controls" style="@style/SettingsSwitchRow">
-                    <ImageView style="@style/SettingsRowIcon" android:src="@drawable/ic_row_layout" />
+                <LinearLayout style="@style/SettingsSwitchRow.Card">
+                    <ImageView style="@style/SettingsRowIcon" android:src="@drawable/ic_row_fps" />
                     <LinearLayout style="@style/SettingsSwitchText">
-                        <TextView style="@style/SettingsRowTitle" android:text="@string/program_control_layout" />
-                        <TextView style="@style/SettingsRowSummary" android:text="@string/settings_control_layout_summary" />
+                        <TextView style="@style/SettingsRowTitle" android:text="@string/settings_show_fps" />
                     </LinearLayout>
+                    <com.google.android.material.materialswitch.MaterialSwitch android:id="@+id/show_fps"
+                        style="@style/SettingsSwitch" android:contentDescription="@string/settings_show_fps" />
                 </LinearLayout>
-                <LinearLayout style="@style/SettingsSwitchRow">
-                    <ImageView style="@style/SettingsRowIcon" android:src="@drawable/ic_row_vibration" />
-                    <LinearLayout style="@style/SettingsSwitchText">
-                        <TextView style="@style/SettingsRowTitle" android:text="@string/settings_rumble" />
-                        <TextView style="@style/SettingsRowSummary" android:text="@string/settings_rumble_summary" />
-                    </LinearLayout>
-                    <com.google.android.material.materialswitch.MaterialSwitch android:id="@+id/rumble"
-                        style="@style/SettingsSwitch" android:contentDescription="@string/settings_rumble" />
-                </LinearLayout>
-            </LinearLayout>
-
-        <TextView style="@style/SectionLabel.Icons" android:text="@string/settings_advanced" />
-            <LinearLayout style="@style/SettingsGroupBody">
-                <LinearLayout style="@style/SettingsIconRow">
-                    <ImageView style="@style/SettingsRowIcon" android:src="@drawable/ic_row_network" />
-                    <LinearLayout style="@style/SettingsIconRowText">
-                        <TextView style="@style/SettingsChoiceLabel" android:text="@string/settings_network" />
-                        <TextView android:id="@+id/network" style="@style/SettingsChoiceValue" />
-                    </LinearLayout>
-                </LinearLayout>
-                <LinearLayout style="@style/SettingsIconRow">
-                    <ImageView style="@style/SettingsRowIcon" android:src="@drawable/ic_row_x87" />
-                    <LinearLayout style="@style/SettingsIconRowText">
-                        <TextView style="@style/SettingsChoiceLabel" android:text="@string/settings_x87" />
-                        <TextView android:id="@+id/x87" style="@style/SettingsChoiceValue" />
-                        <TextView style="@style/SettingsRowSummary" android:text="@string/settings_x87_summary"
-                            android:visibility="gone" />
-                    </LinearLayout>
-                </LinearLayout>
-                <LinearLayout style="@style/SettingsIconRow">
-                    <ImageView style="@style/SettingsRowIcon" android:src="@drawable/ic_row_memory" />
-                    <LinearLayout style="@style/SettingsIconRowText">
-                        <TextView style="@style/SettingsChoiceLabel" android:text="@string/settings_low_memory" />
-                        <TextView android:id="@+id/low_memory" style="@style/SettingsChoiceValue" />
-                        <TextView style="@style/SettingsRowSummary" android:text="@string/settings_low_memory_summary"
-                            android:visibility="gone" />
-                    </LinearLayout>
-                </LinearLayout>
-                <LinearLayout style="@style/SettingsIconRow">
-                    <ImageView style="@style/SettingsRowIcon" android:src="@drawable/ic_row_cores" />
-                    <LinearLayout style="@style/SettingsIconRowText">
-                        <TextView style="@style/SettingsChoiceLabel" android:text="@string/settings_cores" />
-                        <TextView android:id="@+id/cores" style="@style/SettingsChoiceValue" />
-                        <TextView style="@style/SettingsRowSummary" android:text="@string/settings_cores_summary"
-                            android:visibility="gone" />
-                    </LinearLayout>
-                </LinearLayout>
-                <LinearLayout style="@style/SettingsIconRow">
-                    <ImageView style="@style/SettingsRowIcon" android:src="@drawable/ic_row_cpu" />
-                    <LinearLayout style="@style/SettingsIconRowText">
-                        <TextView style="@style/SettingsChoiceLabel" android:text="@string/settings_engine" />
-                        <TextView android:id="@+id/engine" style="@style/SettingsChoiceValue" />
-                    </LinearLayout>
-                </LinearLayout>
-                <LinearLayout style="@style/SettingsSwitchRow">
-                    <ImageView style="@style/SettingsRowIcon" android:src="@drawable/ic_row_bolt" />
-                    <LinearLayout style="@style/SettingsSwitchText">
-                        <TextView style="@style/SettingsRowTitle" android:text="@string/settings_jit_cache" />
-                        <TextView style="@style/SettingsRowSummary" android:text="@string/settings_jit_cache_summary" />
-                    </LinearLayout>
-                    <com.google.android.material.materialswitch.MaterialSwitch android:id="@+id/jit_cache"
-                        style="@style/SettingsSwitch" android:contentDescription="@string/settings_jit_cache" />
-                </LinearLayout>
-                <LinearLayout style="@style/SettingsSwitchRow">
+                <LinearLayout style="@style/SettingsSwitchRow.Card">
                     <ImageView style="@style/SettingsRowIcon" android:src="@drawable/ic_row_pipeline_cache" />
                     <LinearLayout style="@style/SettingsSwitchText">
                         <TextView style="@style/SettingsRowTitle" android:text="@string/settings_pipeline_cache" />
@@ -121,7 +44,7 @@
                     <com.google.android.material.materialswitch.MaterialSwitch android:id="@+id/pipeline_cache"
                         style="@style/SettingsSwitch" android:contentDescription="@string/settings_pipeline_cache" />
                 </LinearLayout>
-                <LinearLayout style="@style/SettingsSwitchRow">
+                <LinearLayout style="@style/SettingsSwitchRow.Card">
                     <ImageView style="@style/SettingsRowIcon" android:src="@drawable/ic_row_background_compile" />
                     <LinearLayout style="@style/SettingsSwitchText">
                         <TextView style="@style/SettingsRowTitle" android:text="@string/settings_background_compile" />
@@ -130,7 +53,7 @@
                     <com.google.android.material.materialswitch.MaterialSwitch android:id="@+id/background_compile"
                         style="@style/SettingsSwitch" android:contentDescription="@string/settings_background_compile" />
                 </LinearLayout>
-                <LinearLayout style="@style/SettingsSwitchRow">
+                <LinearLayout style="@style/SettingsSwitchRow.Card">
                     <ImageView style="@style/SettingsRowIcon" android:src="@drawable/ic_row_shader" />
                     <LinearLayout style="@style/SettingsSwitchText">
                         <TextView style="@style/SettingsRowTitle" android:text="@string/settings_relax_vulkan" />
@@ -139,7 +62,90 @@
                     <com.google.android.material.materialswitch.MaterialSwitch android:id="@+id/relax_vulkan"
                         style="@style/SettingsSwitch" android:contentDescription="@string/settings_relax_vulkan" />
                 </LinearLayout>
-                <LinearLayout style="@style/SettingsSwitchRow">
+            </LinearLayout>
+        </com.google.android.material.card.MaterialCardView>
+
+        <TextView style="@style/SectionLabel.Group" android:text="@string/player_controls" />
+        <com.google.android.material.card.MaterialCardView style="@style/Widget.Brovan.Card.Group">
+            <LinearLayout style="@style/SettingsGroupBody">
+                <LinearLayout style="@style/SettingsIconRow.Card">
+                    <ImageView style="@style/SettingsRowIcon" android:src="@drawable/ic_row_gamepad" />
+                    <LinearLayout style="@style/SettingsChoiceInline">
+                        <TextView style="@style/SettingsChoiceLabel.Inline" android:text="@string/settings_controls" />
+                        <TextView android:id="@+id/controls" style="@style/SettingsChoiceValue.Inline" />
+                    </LinearLayout>
+                </LinearLayout>
+                <LinearLayout style="@style/SettingsIconRow.Card">
+                    <ImageView style="@style/SettingsRowIcon" android:src="@drawable/ic_row_touch" />
+                    <LinearLayout style="@style/SettingsChoiceInline">
+                        <TextView style="@style/SettingsChoiceLabel.Inline" android:text="@string/settings_pointer" />
+                        <TextView android:id="@+id/pointer" style="@style/SettingsChoiceValue.Inline" />
+                    </LinearLayout>
+                </LinearLayout>
+                <LinearLayout android:id="@+id/edit_controls" style="@style/SettingsSwitchRow.Card">
+                    <ImageView style="@style/SettingsRowIcon" android:src="@drawable/ic_row_layout" />
+                    <LinearLayout style="@style/SettingsSwitchText">
+                        <TextView style="@style/SettingsRowTitle" android:text="@string/program_control_layout" />
+                    </LinearLayout>
+                    <ImageView style="@style/SettingsRowChevron" />
+                </LinearLayout>
+                <LinearLayout style="@style/SettingsSwitchRow.Card">
+                    <ImageView style="@style/SettingsRowIcon" android:src="@drawable/ic_row_vibration" />
+                    <LinearLayout style="@style/SettingsSwitchText">
+                        <TextView style="@style/SettingsRowTitle" android:text="@string/settings_rumble" />
+                    </LinearLayout>
+                    <com.google.android.material.materialswitch.MaterialSwitch android:id="@+id/rumble"
+                        style="@style/SettingsSwitch" android:contentDescription="@string/settings_rumble" />
+                </LinearLayout>
+            </LinearLayout>
+        </com.google.android.material.card.MaterialCardView>
+
+        <TextView style="@style/SectionLabel.Group" android:text="@string/settings_performance" />
+        <com.google.android.material.card.MaterialCardView style="@style/Widget.Brovan.Card.Group">
+            <LinearLayout style="@style/SettingsGroupBody">
+                <LinearLayout style="@style/SettingsIconRow.Card">
+                    <ImageView style="@style/SettingsRowIcon" android:src="@drawable/ic_row_cpu" />
+                    <LinearLayout style="@style/SettingsChoiceInline">
+                        <TextView style="@style/SettingsChoiceLabel.Inline" android:text="@string/settings_engine" />
+                        <TextView android:id="@+id/engine" style="@style/SettingsChoiceValue.Inline" />
+                    </LinearLayout>
+                </LinearLayout>
+                <LinearLayout style="@style/SettingsIconRow.Card">
+                    <ImageView style="@style/SettingsRowIcon" android:src="@drawable/ic_row_cores" />
+                    <LinearLayout style="@style/SettingsChoiceInline">
+                        <TextView style="@style/SettingsChoiceLabel.Inline" android:text="@string/settings_cores" />
+                        <TextView android:id="@+id/cores" style="@style/SettingsChoiceValue.Inline" />
+                        <TextView style="@style/SettingsRowSummary" android:text="@string/settings_cores_summary"
+                            android:visibility="gone" />
+                    </LinearLayout>
+                </LinearLayout>
+                <LinearLayout style="@style/SettingsIconRow.Card">
+                    <ImageView style="@style/SettingsRowIcon" android:src="@drawable/ic_row_x87" />
+                    <LinearLayout style="@style/SettingsChoiceInline">
+                        <TextView style="@style/SettingsChoiceLabel.Inline" android:text="@string/settings_x87" />
+                        <TextView android:id="@+id/x87" style="@style/SettingsChoiceValue.Inline" />
+                        <TextView style="@style/SettingsRowSummary" android:text="@string/settings_x87_summary"
+                            android:visibility="gone" />
+                    </LinearLayout>
+                </LinearLayout>
+                <LinearLayout style="@style/SettingsIconRow.Card">
+                    <ImageView style="@style/SettingsRowIcon" android:src="@drawable/ic_row_memory" />
+                    <LinearLayout style="@style/SettingsChoiceInline">
+                        <TextView style="@style/SettingsChoiceLabel.Inline" android:text="@string/settings_low_memory" />
+                        <TextView android:id="@+id/low_memory" style="@style/SettingsChoiceValue.Inline" />
+                        <TextView style="@style/SettingsRowSummary" android:text="@string/settings_low_memory_summary"
+                            android:visibility="gone" />
+                    </LinearLayout>
+                </LinearLayout>
+                <LinearLayout style="@style/SettingsSwitchRow.Card">
+                    <ImageView style="@style/SettingsRowIcon" android:src="@drawable/ic_row_bolt" />
+                    <LinearLayout style="@style/SettingsSwitchText">
+                        <TextView style="@style/SettingsRowTitle" android:text="@string/settings_jit_cache" />
+                    </LinearLayout>
+                    <com.google.android.material.materialswitch.MaterialSwitch android:id="@+id/jit_cache"
+                        style="@style/SettingsSwitch" android:contentDescription="@string/settings_jit_cache" />
+                </LinearLayout>
+                <LinearLayout style="@style/SettingsSwitchRow.Card">
                     <ImageView style="@style/SettingsRowIcon" android:src="@drawable/ic_row_speed" />
                     <LinearLayout style="@style/SettingsSwitchText">
                         <TextView style="@style/SettingsRowTitle" android:text="@string/settings_sustained" />
@@ -148,16 +154,20 @@
                     <com.google.android.material.materialswitch.MaterialSwitch android:id="@+id/sustained"
                         style="@style/SettingsSwitch" android:contentDescription="@string/settings_sustained" />
                 </LinearLayout>
-                <LinearLayout style="@style/SettingsSwitchRow">
-                    <ImageView style="@style/SettingsRowIcon" android:src="@drawable/ic_row_fps" />
-                    <LinearLayout style="@style/SettingsSwitchText">
-                        <TextView style="@style/SettingsRowTitle" android:text="@string/settings_show_fps" />
-                        <TextView style="@style/SettingsRowSummary" android:text="@string/settings_show_fps_summary" />
+            </LinearLayout>
+        </com.google.android.material.card.MaterialCardView>
+
+        <TextView style="@style/SectionLabel.Group" android:text="@string/settings_system" />
+        <com.google.android.material.card.MaterialCardView style="@style/Widget.Brovan.Card.Group">
+            <LinearLayout style="@style/SettingsGroupBody">
+                <LinearLayout style="@style/SettingsIconRow.Card">
+                    <ImageView style="@style/SettingsRowIcon" android:src="@drawable/ic_row_network" />
+                    <LinearLayout style="@style/SettingsChoiceInline">
+                        <TextView style="@style/SettingsChoiceLabel.Inline" android:text="@string/settings_network" />
+                        <TextView android:id="@+id/network" style="@style/SettingsChoiceValue.Inline" />
                     </LinearLayout>
-                    <com.google.android.material.materialswitch.MaterialSwitch android:id="@+id/show_fps"
-                        style="@style/SettingsSwitch" android:contentDescription="@string/settings_show_fps" />
                 </LinearLayout>
-                <LinearLayout style="@style/SettingsSwitchRow">
+                <LinearLayout style="@style/SettingsSwitchRow.Card">
                     <ImageView style="@style/SettingsRowIcon" android:src="@drawable/ic_row_code" />
                     <LinearLayout style="@style/SettingsSwitchText">
                         <TextView style="@style/SettingsRowTitle" android:text="@string/settings_developer" />
@@ -167,45 +177,54 @@
                         style="@style/SettingsSwitch" android:contentDescription="@string/settings_developer" />
                 </LinearLayout>
             </LinearLayout>
+        </com.google.android.material.card.MaterialCardView>
 
-        <TextView style="@style/SectionLabel.Icons" android:text="@string/settings_app" />
+        <TextView style="@style/SectionLabel.Group" android:text="@string/settings_accounts" />
+        <com.google.android.material.card.MaterialCardView style="@style/Widget.Brovan.Card.Group">
             <LinearLayout style="@style/SettingsGroupBody">
-                <LinearLayout style="@style/SettingsIconRow">
-                    <ImageView style="@style/SettingsRowIcon" android:src="@drawable/ic_row_gamepad" />
-                    <LinearLayout style="@style/SettingsIconRowText">
-                        <TextView style="@style/SettingsChoiceLabel" android:text="@string/settings_mode" />
-                        <TextView android:id="@+id/mode" style="@style/SettingsChoiceValue" />
-                    </LinearLayout>
-                </LinearLayout>
-                <LinearLayout android:id="@+id/account_epic" style="@style/SettingsSwitchRow"
-                    android:minHeight="56dp">
+                <LinearLayout android:id="@+id/account_epic" style="@style/SettingsSwitchRow.Card">
                     <ImageView style="@style/SettingsRowIcon" android:src="@drawable/ic_row_person" />
                     <LinearLayout style="@style/SettingsSwitchText">
                         <TextView style="@style/SettingsRowTitle" android:text="@string/account_epic" />
                         <TextView android:id="@+id/account_epic_summary" style="@style/SettingsRowSummary" />
                     </LinearLayout>
                 </LinearLayout>
-                <LinearLayout android:id="@+id/nav_storage" style="@style/SettingsSwitchRow"
-                    android:minHeight="56dp">
+                </LinearLayout>
+            </LinearLayout>
+        </com.google.android.material.card.MaterialCardView>
+
+        <TextView style="@style/SectionLabel.Group" android:text="@string/settings_app" />
+        <com.google.android.material.card.MaterialCardView style="@style/Widget.Brovan.Card.Group">
+            <LinearLayout style="@style/SettingsGroupBody">
+                <LinearLayout style="@style/SettingsIconRow.Card">
+                    <ImageView style="@style/SettingsRowIcon" android:src="@drawable/ic_row_mode" />
+                    <LinearLayout style="@style/SettingsChoiceInline">
+                        <TextView style="@style/SettingsChoiceLabel.Inline" android:text="@string/settings_mode" />
+                        <TextView android:id="@+id/mode" style="@style/SettingsChoiceValue.Inline" />
+                    </LinearLayout>
+                </LinearLayout>
+                <LinearLayout android:id="@+id/nav_storage" style="@style/SettingsSwitchRow.Card">
                     <ImageView style="@style/SettingsRowIcon" android:src="@drawable/ic_row_storage" />
                     <LinearLayout style="@style/SettingsSwitchText">
                         <TextView style="@style/SettingsRowTitle" android:text="@string/nav_storage" />
                     </LinearLayout>
+                    <ImageView style="@style/SettingsRowChevron" />
                 </LinearLayout>
-                <LinearLayout android:id="@+id/nav_theme" style="@style/SettingsSwitchRow"
-                    android:minHeight="56dp">
+                <LinearLayout android:id="@+id/nav_theme" style="@style/SettingsSwitchRow.Card">
                     <ImageView style="@style/SettingsRowIcon" android:src="@drawable/ic_row_palette" />
                     <LinearLayout style="@style/SettingsSwitchText">
                         <TextView style="@style/SettingsRowTitle" android:text="@string/nav_theme" />
                     </LinearLayout>
+                    <ImageView style="@style/SettingsRowChevron" />
                 </LinearLayout>
-                <LinearLayout android:id="@+id/nav_about" style="@style/SettingsSwitchRow"
-                    android:minHeight="56dp">
+                <LinearLayout android:id="@+id/nav_about" style="@style/SettingsSwitchRow.Card">
                     <ImageView style="@style/SettingsRowIcon" android:src="@drawable/ic_row_info" />
                     <LinearLayout style="@style/SettingsSwitchText">
                         <TextView style="@style/SettingsRowTitle" android:text="@string/nav_about" />
                     </LinearLayout>
+                    <ImageView style="@style/SettingsRowChevron" />
                 </LinearLayout>
             </LinearLayout>
+        </com.google.android.material.card.MaterialCardView>
     </LinearLayout>
 </ScrollView>

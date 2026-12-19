@@ -67,6 +67,26 @@
                         <TextView style="@style/SettingsRowSummary" android:text="@string/settings_display_scale_summary"
                         android:visibility="gone" />
                     </LinearLayout>
+                    <LinearLayout style="@style/SettingsChoiceRow.Group">
+                        <TextView style="@style/SettingsChoiceLabel" android:text="@string/settings_show_fps" />
+                        <TextView android:id="@+id/profile_show_fps" style="@style/SettingsChoiceValue" />
+                        <TextView style="@style/SettingsRowSummary" android:text="@string/settings_show_fps_summary" />
+                    </LinearLayout>
+                    <LinearLayout style="@style/SettingsChoiceRow.Group">
+                        <TextView style="@style/SettingsChoiceLabel" android:text="@string/settings_pipeline_cache" />
+                        <TextView android:id="@+id/profile_pipeline_cache" style="@style/SettingsChoiceValue" />
+                        <TextView style="@style/SettingsRowSummary" android:text="@string/settings_pipeline_cache_summary" />
+                    </LinearLayout>
+                    <LinearLayout style="@style/SettingsChoiceRow.Group">
+                        <TextView style="@style/SettingsChoiceLabel" android:text="@string/settings_background_compile" />
+                        <TextView android:id="@+id/profile_background_compile" style="@style/SettingsChoiceValue" />
+                        <TextView style="@style/SettingsRowSummary" android:text="@string/settings_background_compile_summary" />
+                    </LinearLayout>
+                    <LinearLayout style="@style/SettingsChoiceRow.Group">
+                        <TextView style="@style/SettingsChoiceLabel" android:text="@string/settings_relax_vulkan" />
+                        <TextView android:id="@+id/profile_vulkan" style="@style/SettingsChoiceValue" />
+                        <TextView style="@style/SettingsRowSummary" android:text="@string/settings_relax_vulkan_summary" />
+                    </LinearLayout>
                 </LinearLayout>
             </com.google.android.material.card.MaterialCardView>
 
@@ -111,16 +131,25 @@
                             <TextView style="@style/SettingsRowTitle" android:text="@string/program_control_layout" />
                             <TextView style="@style/SettingsRowSummary" android:text="@string/settings_control_layout_summary" />
                         </LinearLayout>
+                        <ImageView style="@style/SettingsRowChevron" />
                     </LinearLayout>
                 </LinearLayout>
             </com.google.android.material.card.MaterialCardView>
 
-            <TextView style="@style/SectionLabel.Group" android:text="@string/settings_advanced" />
+            <TextView style="@style/SectionLabel.Group" android:text="@string/settings_performance" />
             <com.google.android.material.card.MaterialCardView style="@style/Widget.Brovan.Card.Group">
                 <LinearLayout style="@style/SettingsGroupBody">
                     <LinearLayout style="@style/SettingsChoiceRow.Group">
-                        <TextView style="@style/SettingsChoiceLabel" android:text="@string/settings_network" />
-                        <TextView android:id="@+id/profile_network" style="@style/SettingsChoiceValue" />
+                        <TextView style="@style/SettingsChoiceLabel" android:text="@string/settings_engine" />
+                        <TextView android:id="@+id/profile_engine" style="@style/SettingsChoiceValue" />
+                        <TextView android:id="@+id/profile_engine_summary" style="@style/SettingsRowSummary"
+                            android:text="@string/settings_engine_summary" />
+                    </LinearLayout>
+                    <LinearLayout style="@style/SettingsChoiceRow.Group">
+                        <TextView style="@style/SettingsChoiceLabel" android:text="@string/settings_cores" />
+                        <TextView android:id="@+id/profile_cores" style="@style/SettingsChoiceValue" />
+                        <TextView style="@style/SettingsRowSummary" android:text="@string/settings_cores_summary"
+                        android:visibility="gone" />
                     </LinearLayout>
                     <LinearLayout style="@style/SettingsChoiceRow.Group">
                         <TextView style="@style/SettingsChoiceLabel" android:text="@string/settings_x87" />
@@ -135,46 +164,24 @@
                         android:visibility="gone" />
                     </LinearLayout>
                     <LinearLayout style="@style/SettingsChoiceRow.Group">
-                        <TextView style="@style/SettingsChoiceLabel" android:text="@string/settings_cores" />
-                        <TextView android:id="@+id/profile_cores" style="@style/SettingsChoiceValue" />
-                        <TextView style="@style/SettingsRowSummary" android:text="@string/settings_cores_summary"
-                        android:visibility="gone" />
-                    </LinearLayout>
-                    <LinearLayout style="@style/SettingsChoiceRow.Group">
-                        <TextView style="@style/SettingsChoiceLabel" android:text="@string/settings_engine" />
-                        <TextView android:id="@+id/profile_engine" style="@style/SettingsChoiceValue" />
-                        <TextView android:id="@+id/profile_engine_summary" style="@style/SettingsRowSummary"
-                            android:text="@string/settings_engine_summary" />
-                    </LinearLayout>
-                    <LinearLayout style="@style/SettingsChoiceRow.Group">
                         <TextView style="@style/SettingsChoiceLabel" android:text="@string/settings_jit_cache" />
                         <TextView android:id="@+id/profile_jit" style="@style/SettingsChoiceValue" />
                         <TextView style="@style/SettingsRowSummary" android:text="@string/settings_jit_cache_summary" />
-                    </LinearLayout>
-                    <LinearLayout style="@style/SettingsChoiceRow.Group">
-                        <TextView style="@style/SettingsChoiceLabel" android:text="@string/settings_pipeline_cache" />
-                        <TextView android:id="@+id/profile_pipeline_cache" style="@style/SettingsChoiceValue" />
-                        <TextView style="@style/SettingsRowSummary" android:text="@string/settings_pipeline_cache_summary" />
-                    </LinearLayout>
-                    <LinearLayout style="@style/SettingsChoiceRow.Group">
-                        <TextView style="@style/SettingsChoiceLabel" android:text="@string/settings_background_compile" />
-                        <TextView android:id="@+id/profile_background_compile" style="@style/SettingsChoiceValue" />
-                        <TextView style="@style/SettingsRowSummary" android:text="@string/settings_background_compile_summary" />
-                    </LinearLayout>
-                    <LinearLayout style="@style/SettingsChoiceRow.Group">
-                        <TextView style="@style/SettingsChoiceLabel" android:text="@string/settings_relax_vulkan" />
-                        <TextView android:id="@+id/profile_vulkan" style="@style/SettingsChoiceValue" />
-                        <TextView style="@style/SettingsRowSummary" android:text="@string/settings_relax_vulkan_summary" />
                     </LinearLayout>
                     <LinearLayout style="@style/SettingsChoiceRow.Group">
                         <TextView style="@style/SettingsChoiceLabel" android:text="@string/settings_sustained" />
                         <TextView android:id="@+id/profile_sustained" style="@style/SettingsChoiceValue" />
                         <TextView style="@style/SettingsRowSummary" android:text="@string/settings_sustained_summary" />
                     </LinearLayout>
+                </LinearLayout>
+            </com.google.android.material.card.MaterialCardView>
+
+            <TextView style="@style/SectionLabel.Group" android:text="@string/settings_system" />
+            <com.google.android.material.card.MaterialCardView style="@style/Widget.Brovan.Card.Group">
+                <LinearLayout style="@style/SettingsGroupBody">
                     <LinearLayout style="@style/SettingsChoiceRow.Group">
-                        <TextView style="@style/SettingsChoiceLabel" android:text="@string/settings_show_fps" />
-                        <TextView android:id="@+id/profile_show_fps" style="@style/SettingsChoiceValue" />
-                        <TextView style="@style/SettingsRowSummary" android:text="@string/settings_show_fps_summary" />
+                        <TextView style="@style/SettingsChoiceLabel" android:text="@string/settings_network" />
+                        <TextView android:id="@+id/profile_network" style="@style/SettingsChoiceValue" />
                     </LinearLayout>
                     <LinearLayout style="@style/SettingsChoiceRow.Group">
                         <TextView style="@style/SettingsChoiceLabel" android:text="@string/settings_developer" />

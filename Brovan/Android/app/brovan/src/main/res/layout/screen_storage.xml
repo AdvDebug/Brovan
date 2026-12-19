@@ -32,7 +32,7 @@
             <LinearLayout android:id="@+id/storage_programs" style="@style/SettingsGroupBody" />
         </com.google.android.material.card.MaterialCardView>
 
-        <TextView style="@style/SectionLabel.Group" android:text="@string/storage_caches" />
+        <TextView style="@style/SectionLabel.Group" android:layout_marginBottom="0dp" android:text="@string/storage_caches" />
         <TextView style="@style/SettingsRowSummary" android:paddingHorizontal="16dp" android:layout_marginTop="2dp" android:layout_marginBottom="8dp"
             android:text="@string/storage_caches_summary" />
         <com.google.android.material.card.MaterialCardView style="@style/Widget.Brovan.Card.Group">
@@ -44,7 +44,7 @@
             <LinearLayout android:id="@+id/storage_needed" style="@style/SettingsGroupBody" />
         </com.google.android.material.card.MaterialCardView>
 
-        <TextView android:id="@+id/storage_unknown_label" style="@style/SectionLabel.Group"
+        <TextView android:id="@+id/storage_unknown_label" style="@style/SectionLabel.Group" android:layout_marginBottom="0dp"
             android:text="@string/storage_unknown" android:visibility="gone" />
         <TextView android:id="@+id/storage_unknown_summary" style="@style/SettingsRowSummary" android:paddingHorizontal="16dp" android:layout_marginTop="2dp"
             android:layout_marginBottom="8dp" android:text="@string/storage_unknown_summary" android:visibility="gone" />

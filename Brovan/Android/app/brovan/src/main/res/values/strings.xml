@@ -100,8 +100,10 @@
     <string name="library_play">Play</string>
 
     <string name="settings_graphics">Graphics</string>
-    <string name="settings_advanced">Advanced</string>
     <string name="settings_app">App</string>
+    <string name="settings_performance">Performance</string>
+    <string name="settings_system">System</string>
+    <string name="settings_accounts">Accounts</string>
     <string name="settings_controls">On-screen controls</string>
     <string name="settings_network">Network access</string>
     <string name="settings_x87">x87 math</string>
