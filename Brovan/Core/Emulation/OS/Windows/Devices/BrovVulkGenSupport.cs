@@ -3069,10 +3069,27 @@ namespace Brovan.Core.Emulation.OS.Windows
             }
         }
 
+        // Vulkan sets no maximum. Drivers size a set layout by its highest binding number, and Mesa wraps at 0xFFFFFFFF.
+        private const uint MaxSetLayoutBinding = 1u << 16;
+
+        public unsafe bool SetLayoutBindingsFit(IntPtr info)
+        {
+            uint count = *(uint*)((byte*)info + SetLayoutBindingCount);
+            byte* list = *(byte**)((byte*)info + SetLayoutBindings);
+            for (uint k = 0; list != null && k < count; k++)
+            {
+                if (*(uint*)(list + (long)k * SetLayoutBindingSize + BindingNumber) >= MaxSetLayoutBinding)
+                    return false;
+            }
+            return true;
+        }
+
         public unsafe SetLayoutShape? ReadSetLayout(IntPtr info)
         {
             if (info == IntPtr.Zero)
                 return null;
+            if (!SetLayoutBindingsFit(info))
+                throw new InvalidOperationException($"BrovVulk generic: a set layout binding past {MaxSetLayoutBinding - 1}.");
 
             byte* p = (byte*)info;
             uint count = *(uint*)(p + SetLayoutBindingCount);

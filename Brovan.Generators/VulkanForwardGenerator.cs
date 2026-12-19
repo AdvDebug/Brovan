@@ -2788,6 +2788,9 @@ namespace Brovan.Generators
                     line = "GenState.SetLayoutShape p1layout = st.ReadSetLayout(p1);";
                     post.Add("                if (rr >= 0) st.SetSetLayout(p3, p1layout);");
                     break;
+                case "vkGetDescriptorSetLayoutSupport":
+                    line = "if (!st.SetLayoutBindingsFit(p1)) { foreach (var e in p2ch) BrovVulkGenStruct.WritebackBody(e.Item2, w, e.Item1); return 0; }";
+                    break;
                 case "vkAllocateDescriptorSets":
                     line = "st.ForceVariableCounts(p0, p1);";
                     post.Add("                if (rr >= 0) st.AddSets(p0, p1, p2, p2n);");
