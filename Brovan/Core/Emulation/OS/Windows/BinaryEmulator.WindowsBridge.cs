@@ -63,6 +63,13 @@ namespace Brovan.Core.Emulation
 
         IntPtr IGuestMemory.HostXcbConnection() => WinHelper.HostXcbConnection();
 
+        bool IGuestMemory.ViewsAdoptedFiles => _emulator.ViewsAdoptedFiles;
+
+        IntPtr IGuestMemory.AdoptViewableStorage(IntPtr HostPointer, ulong Size, IDisposable Owner, Microsoft.Win32.SafeHandles.SafeFileHandle File)
+            => _emulator.AdoptViewableStorage(HostPointer, Size, Owner, File);
+
+        void IGuestMemory.ReleaseSharedStorage(IntPtr Storage) => _emulator.ReleaseSharedStorage(Storage);
+
         bool IGuestMemory.TryShareGpuMemory(SafeHandle Host, object Source, out uint GlobalHandle, out object Hold)
         {
             GlobalHandle = 0;

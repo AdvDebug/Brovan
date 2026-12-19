@@ -1528,6 +1528,18 @@ namespace Brovan.Core.Emulation
         /// </summary>
         bool AdoptedStorageMissesFastPath => false;
 
+        /// <summary>
+        /// True when storage adopted with its file can back guest pages that translated code reaches directly, so a
+        /// host allocation made as a mappable file can replace a copy or a mirror.
+        /// </summary>
+        bool ViewsAdoptedFiles => false;
+
+        /// <summary>
+        /// Adopts storage with its file only when the fast path can show the file. Zero leaves <paramref name="owner"/>
+        /// with the caller.
+        /// </summary>
+        IntPtr AdoptViewableStorage(IntPtr hostPointer, ulong size, IDisposable owner, SafeFileHandle file) => IntPtr.Zero;
+
         void ReleaseSharedStorage(IntPtr storage);
 
         bool UnmapMemory(ulong address, ulong size);

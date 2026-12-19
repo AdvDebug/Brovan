@@ -1848,7 +1848,7 @@ namespace Brovan.Generators
             if (c.Name == "vkFreeMemory")
                 return "                return BrovVulkGenMemory.FreeMemory(r, st, inst);\n";
             if (c.Name == "vkCreateDevice")
-                return "                return BrovVulkGenMemory.CreateDevice(r, w, st, " + StructId["VkDeviceCreateInfo"] + ");\n";
+                return "                return BrovVulkGenMemory.CreateDevice(r, w, st, inst, " + StructId["VkDeviceCreateInfo"] + ");\n";
             if (c.Name == "vkFlushMappedMemoryRanges")
                 return "                return BrovVulkGenMemory.FlushMappedMemoryRanges(r, st, inst);\n";
             if (c.Name == "vkInvalidateMappedMemoryRanges")

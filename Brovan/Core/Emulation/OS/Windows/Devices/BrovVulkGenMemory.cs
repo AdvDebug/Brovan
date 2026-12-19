@@ -14,6 +14,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         private const int VkStructureTypeMappedMemoryRange = 6;
         private const ulong VkWholeSize = ulong.MaxValue;
         private const ulong MaxMapBytes = 1UL << 30;
+        internal const ulong PageMask = 0xFFF;
         private const uint MaxRanges = 4096;
         private const int RangeStride = 40;
         private const int CopyChunk = 1 << 20;
@@ -85,7 +86,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             *names = kept != 0 ? keptNames : IntPtr.Zero;
         }
 
-        internal static int CreateDevice(GenReader r, GenBuf w, GenState st, int createInfoSid)
+        internal static int CreateDevice(GenReader r, GenBuf w, GenState st, IGuestMemory inst, int createInfoSid)
         {
             uint pdId = r.ReadU32();
             IntPtr pd = st.Lookup(pdId, "VkPhysicalDevice");
@@ -103,19 +104,26 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             bool importCapable = DeviceSupportsHostImport(pd, st);
             if (importCapable)
-            {
-                uint extCount = *(uint*)(ci + 48);
-                IntPtr extPtr = *(IntPtr*)(ci + 56);
-                IntPtr newArr = st.Alloc(BrovVulkGenStruct.CheckedBytes(extCount + 1, 8));
-                for (uint k = 0; k < extCount; k++)
-                    *(IntPtr*)(newArr + (int)(k * 8)) = *(IntPtr*)(extPtr + (int)(k * 8));
-                *(IntPtr*)(newArr + (int)(extCount * 8)) = ExternalMemoryHostExtName;
-                *(uint*)(ci + 48) = extCount + 1;
-                *(IntPtr*)(ci + 56) = newArr;
-            }
+                VulkanStandIns.EnsureExtension(st, ci, ExternalMemoryHostExtName, "VK_EXT_external_memory_host");
+
+            uint extensionsBefore = *(uint*)(ci + VulkanStandIns.DeviceCreateInfoExtensionCount);
+            IntPtr namesBefore = *(IntPtr*)(ci + VulkanStandIns.DeviceCreateInfoExtensionNames);
+            bool viewableMemory = WindowViewableMemory.Wanted(inst, pd);
+            if (viewableMemory)
+                WindowViewableMemory.Enable(st, ci);
 
             IntPtr device = IntPtr.Zero;
             int rr = (int)BrovVulkApi.vkCreateDevice(pd, ci, IntPtr.Zero, (IntPtr)(&device));
+            if (viewableMemory && rr == BrovVulkConstants.VK_ERROR_EXTENSION_NOT_PRESENT)
+            {
+                viewableMemory = false;
+                *(uint*)(ci + VulkanStandIns.DeviceCreateInfoExtensionCount) = extensionsBefore;
+                *(IntPtr*)(ci + VulkanStandIns.DeviceCreateInfoExtensionNames) = namesBefore;
+                device = IntPtr.Zero;
+                rr = (int)BrovVulkApi.vkCreateDevice(pd, ci, IntPtr.Zero, (IntPtr)(&device));
+                if (rr >= 0)
+                    WindowViewableMemory.Refuse(pd);
+            }
             if (rr >= 0 && device == IntPtr.Zero)
                 rr = VkErrorInitializationFailed;
             if (rr < 0)
@@ -156,6 +164,9 @@ namespace Brovan.Core.Emulation.OS.Windows
             {
                 ImportStats.Record(ImportOutcome.DeviceExtensionAbsent, 0);
             }
+
+            if (viewableMemory)
+                WindowViewableMemory.Prepare(st, pd, device, ci);
 
             w.WriteU32(st.Register(device, "VkDevice", pdId));
             return rr;
@@ -252,7 +263,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             {
                 ImportStats.Record(ImportOutcome.ExternalMemory, requested);
             }
-            else if (!st.TryGetDeviceImport(device, out GenState.DeviceImport di))
+            else if (!st.TryGetDeviceImport(device, out GenState.DeviceImport di) || !di.HostPointers)
             {
                 ImportStats.Record(ImportOutcome.DeviceLacksHostImport, bounceSize);
             }
@@ -305,7 +316,15 @@ namespace Brovan.Core.Emulation.OS.Windows
                 }
             }
 
-            if (imported == 0)
+            IntPtr viewableStorage = IntPtr.Zero;
+            uint viewableHostType = 0;
+            if (imported == 0 && !external && bounceVa != 0 && requested <= MaxMapBytes && bounceSize == ((requested + PageMask) & ~PageMask)
+                && st.TryGetViewableDevice(device, out _)
+                && PlainAllocationChain(*(IntPtr*)(ai + VkOffsets.NodePNext), out bool dedicated) && !dedicated
+                && WindowViewableMemory.TryAllocate(st, inst, device, ai, memoryTypeIndex, bounceSize, out memory, out viewableStorage, out viewableHostType))
+                rr = BrovVulkConstants.VK_SUCCESS;
+
+            if (imported == 0 && viewableStorage == IntPtr.Zero)
             {
                 bool referenced = false;
                 try
@@ -336,17 +355,19 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             uint id = st.Register(memory, "VkDeviceMemory", deviceId);
             IntPtr next = *(IntPtr*)(ai + VkOffsets.NodePNext);
-            bool plain = PlainAllocationChain(next);
+            bool plain = PlainAllocationChain(next, out _);
             st.SetMemory(device, id, requested, memoryTypeIndex, !external && imported == 0 && plain, OptimizeUploads && plain);
-            if (typeRefused)
+            if (typeRefused && viewableStorage == IntPtr.Zero)
                 st.NoteCoherentImportRefused(id);
-            if (ImportStats.Enabled && imported == 0 && st.IsCoherentMemory(id))
+            if (ImportStats.Enabled && imported == 0 && viewableStorage == IntPtr.Zero && st.IsCoherentMemory(id))
                 ImportStats.RecordChain(next, AllocationFlags);
             if (exportTypes != 0)
                 st.SetExport(id, ExportedMemory.Of(st, device, exportTypes, requested, memoryTypeIndex));
             // NT: memory opened from a share keeps the share alive.
             if (shareHold != null)
                 st.KeepGpuShare(id, inst, shareHold, shareHandle);
+            if (viewableStorage != IntPtr.Zero)
+                st.KeepViewableStorage(id, inst, viewableStorage, bounceSize, viewableHostType);
             if (imported != 0)
             {
                 st.MarkImported(id, inst, pin);
@@ -447,9 +468,10 @@ namespace Brovan.Core.Emulation.OS.Windows
             BrovVulkConstants.VK_ERROR_INVALID_EXTERNAL_HANDLE;
 
         // Device-address flags and a dedicated allocation give the device no access; later binds decide it.
-        private static bool PlainAllocationChain(IntPtr next)
+        private static bool PlainAllocationChain(IntPtr next, out bool dedicated)
         {
-            bool flags = false, dedicated = false;
+            bool flags = false;
+            dedicated = false;
             for (; next != IntPtr.Zero; next = *(IntPtr*)(next + VkOffsets.NodePNext))
             {
                 int type = *(int*)next;
@@ -535,9 +557,26 @@ namespace Brovan.Core.Emulation.OS.Windows
             ulong token = 0;
             if (!imported)
             {
-                shared = inst.RebackRegionWithHostMemory(guestVa, size, hostPtr);
+                bool viewable = false;
+                IntPtr storage = IntPtr.Zero;
+                ulong stored = 0;
+                bool viewableStorage = st.ViewableStorageCount != 0 && st.TryGetViewableStorage(memId, out storage, out stored);
+                if (viewableStorage && (offset & PageMask) == 0)
+                {
+                    ulong span = (size + PageMask) & ~PageMask;
+                    viewable = offset <= stored && span <= stored - offset && inst.RebackRegionWithHostMemory(guestVa, span, storage + (nint)offset);
+                    if (viewable)
+                    {
+                        hostPtr = storage + (nint)offset;
+                        size = span;
+                    }
+                }
+                if (viewableStorage && !viewable)
+                    ImportStats.Record(ImportOutcome.MappingViewableMissed, size);
+                shared = viewable || inst.RebackRegionWithHostMemory(guestVa, size, hostPtr);
                 mirrored = !shared && inst.MirrorHostMemory(guestVa, size, hostPtr, out token, st.IsPrivateCoherent(memId));
-                ImportStats.Record(shared ? ImportOutcome.MappingShared : mirrored ? ImportOutcome.MappingMirrored : ImportOutcome.MappingCopied, size);
+                ImportStats.Record(viewable ? ImportOutcome.MappingViewable : shared ? ImportOutcome.MappingShared
+                    : mirrored ? ImportOutcome.MappingMirrored : ImportOutcome.MappingCopied, size);
                 if (!shared && !mirrored)
                     CopyHostToGuest(inst, hostPtr, guestVa, size);
             }
@@ -557,7 +596,8 @@ namespace Brovan.Core.Emulation.OS.Windows
             {
                 if (inst.RestoreRegionBacking(e.GuestVa, e.Size))
                 {
-                    CopyHostToGuest(inst, e.HostPtr, e.GuestVa, e.Size);
+                    if (st.ViewableStorageCount == 0 || !st.TryGetViewableStorage(memId, out _, out _))
+                        CopyHostToGuest(inst, e.HostPtr, e.GuestVa, e.Size);
                 }
                 else if (inst.IsRegionMapped(e.GuestVa, e.Size))
                 {
@@ -830,6 +870,18 @@ namespace Brovan.Core.Emulation.OS.Windows
             MappingCopied,
             UploadInvalidationSkipped,
             ExternalMemory,
+            MappingViewable,
+            MappingViewableMissed,
+            ViewableUnavailable,
+            ViewableDeviceRefused,
+            ViewableDeviceReady,
+            ViewableProcAddrMissing,
+            ViewableSelfTestFailed,
+            ViewableAllocated,
+            ViewableOverBudget,
+            ViewableBufferFailed,
+            ViewableImportFailed,
+            ViewableAdoptFailed,
         }
 
         /// <summary>

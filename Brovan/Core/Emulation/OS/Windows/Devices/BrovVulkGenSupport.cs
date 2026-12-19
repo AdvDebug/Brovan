@@ -531,16 +531,21 @@ namespace Brovan.Core.Emulation.OS.Windows
             public MapEntry Copied() => new MapEntry(Id, HostPtr, GuestVa, MapOffset, Size, Imported, Shared, 0, _allocation);
         }
 
+        // The host memory a device can import: guest pages by host pointer, and Android hardware buffers.
         public readonly struct DeviceImport
         {
             public readonly IntPtr GetHostPointerProps;
             public readonly ulong Alignment;
+            public readonly IntPtr GetHardwareBufferProperties;
 
-            public DeviceImport(IntPtr getHostPointerProps, ulong alignment)
+            public DeviceImport(IntPtr getHostPointerProps, ulong alignment, IntPtr getHardwareBufferProperties = default)
             {
                 GetHostPointerProps = getHostPointerProps;
                 Alignment = alignment;
+                GetHardwareBufferProperties = getHardwareBufferProperties;
             }
+
+            public bool HostPointers => GetHostPointerProps != IntPtr.Zero;
         }
 
         private const ulong WholeSize = ulong.MaxValue;
@@ -576,6 +581,18 @@ namespace Brovan.Core.Emulation.OS.Windows
         }
 
         private readonly Dictionary<uint, GpuShare> _gpuShares = new();
+
+        private sealed class ViewableStorage
+        {
+            public IGuestMemory Owner = null!;
+            public IntPtr Storage;
+            public ulong Size;
+            public uint HostType;
+        }
+
+        // Memory whose host storage the backend adopted, so its mapping can show the storage itself.
+        private readonly Dictionary<uint, ViewableStorage> _viewableStorage = new();
+        private readonly Dictionary<IntPtr, WindowViewableMemory.SelfTestObjects> _viewableSelfTests = new();
         private readonly Dictionary<IntPtr, SurfaceHold> _swapchainHolds = new();
         private readonly Dictionary<uint, Allocation> _allocations = new();
         private bool _untrackedBinds;
@@ -746,6 +763,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         private static readonly int RequirementsInfoImage = BrovVulkLayout.MemberOffset["VkImageMemoryRequirementsInfo2.image"];
         private static readonly int Requirements2Size = BrovVulkLayout.StructSize["VkMemoryRequirements2"];
         private static readonly int Requirements2Requirements = BrovVulkLayout.MemberOffset["VkMemoryRequirements2.memoryRequirements"];
+        private static readonly int RequirementsTypeBits = BrovVulkLayout.MemberOffset["VkMemoryRequirements.memoryTypeBits"];
         private static readonly int BindPlaneAspect = BrovVulkLayout.MemberOffset["VkBindImagePlaneMemoryInfo.planeAspect"];
         private static readonly int QueryPoolType = BrovVulkLayout.MemberOffset["VkQueryPoolCreateInfo.queryType"];
         private static readonly int QueryPoolCount = BrovVulkLayout.MemberOffset["VkQueryPoolCreateInfo.queryCount"];
@@ -1182,6 +1200,8 @@ namespace Brovan.Core.Emulation.OS.Windows
                     _exports.Remove(next);
                 if (_gpuShares.Count != 0 && _gpuShares.Remove(next, out GpuShare? share))
                     share.Owner.ReleaseGpuShare(share.Hold);
+                if (_viewableStorage.Count != 0 && _viewableStorage.Remove(next, out ViewableStorage? storage))
+                    storage.Owner.ReleaseSharedStorage(storage.Storage);
 
                 if (_children.Remove(next, out HashSet<uint>? children))
                 {
@@ -1361,6 +1381,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             ulong* requirements = stackalloc ulong[3];
             BrovVulkApi.vkGetBufferMemoryRequirements(device, buffer, (IntPtr)requirements);
             CheckMemorySpan(memory, offset, requirements[0]);
+            CheckViewableBind(memory, *(uint*)((byte*)requirements + RequirementsTypeBits));
             if (chained || !_buffers.TryGetValue(buffer, out var entry) || !entry.ReadOnly)
                 AllowDeviceWrites(inst, IdOf(memory, "VkDeviceMemory"));
         }
@@ -1372,11 +1393,13 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return;
 
             ulong size;
+            uint typeBits;
             if (planeAspect == 0)
             {
                 ulong* requirements = stackalloc ulong[3];
                 BrovVulkApi.vkGetImageMemoryRequirements(device, image, (IntPtr)requirements);
                 size = requirements[0];
+                typeBits = *(uint*)((byte*)requirements + RequirementsTypeBits);
             }
             else
             {
@@ -1394,9 +1417,11 @@ namespace Brovan.Core.Emulation.OS.Windows
                 *(int*)result = BrovVulkConstants.VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2;
                 BrovVulkApi.vkGetImageMemoryRequirements2(device, (IntPtr)info, (IntPtr)result);
                 size = *(ulong*)(result + Requirements2Requirements);
+                typeBits = *(uint*)(result + Requirements2Requirements + RequirementsTypeBits);
             }
 
             CheckMemorySpan(memory, offset, size);
+            CheckViewableBind(memory, typeBits);
             AllowDeviceWrites(inst, IdOf(memory, "VkDeviceMemory"));
         }
 
@@ -2238,7 +2263,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         private IntPtr _gapsDevice;
         private VulkanStandIns.DeviceGaps? _gapsOfDevice;
 
-        private VulkanStandIns.DeviceGaps? DeviceGapsOf(IntPtr device)
+        internal VulkanStandIns.DeviceGaps? DeviceGapsOf(IntPtr device)
         {
             if (device == _gapsDevice && _gapsOfDevice != null)
                 return _gapsOfDevice;
@@ -4012,8 +4037,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         public void SetMemory(IntPtr device, uint id, ulong size, uint memoryTypeIndex, bool privateMemory, bool optimizeUploads = true)
         {
-            uint[]? flags = DeviceGapsOf(device)?.MemoryTypeFlags;
-            bool coherent = flags != null && memoryTypeIndex < flags.Length && (flags[memoryTypeIndex] & MemoryPropertyHostCoherent) != 0;
+            bool coherent = (MemoryTypeFlagsOf(device, memoryTypeIndex) & MemoryPropertyHostCoherent) != 0;
             _allocations[id] = new Allocation(size, coherent, privateMemory, optimizeUploads && !_untrackedBinds);
         }
 
@@ -4065,6 +4089,51 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         public void KeepGpuShare(uint id, IGuestMemory owner, object hold, uint globalHandle) =>
             _gpuShares[id] = new GpuShare { Owner = owner, Hold = hold, GlobalHandle = globalHandle };
+
+        public void KeepViewableStorage(uint id, IGuestMemory owner, IntPtr storage, ulong size, uint hostType) =>
+            _viewableStorage[id] = new ViewableStorage { Owner = owner, Storage = storage, Size = size, HostType = hostType };
+
+        public bool TryGetViewableStorage(uint id, out IntPtr storage, out ulong size)
+        {
+            bool found = _viewableStorage.TryGetValue(id, out ViewableStorage? kept);
+            storage = found ? kept!.Storage : IntPtr.Zero;
+            size = found ? kept!.Size : 0;
+            return found;
+        }
+
+        public int ViewableStorageCount => _viewableStorage.Count;
+
+        // The import can take a host type other than the guest's, so each bind into it is checked against that type.
+        private void CheckViewableBind(IntPtr memory, uint memoryTypeBits)
+        {
+            if (_viewableStorage.Count != 0 && _viewableStorage.TryGetValue(IdOf(memory, "VkDeviceMemory"), out ViewableStorage? kept)
+                && (memoryTypeBits & (1u << (int)kept.HostType)) == 0)
+                throw new InvalidOperationException($"BrovVulk generic: the resource cannot use host memory type {kept.HostType} of its memory.");
+        }
+
+        public void KeepViewableSelfTest(IntPtr device, WindowViewableMemory.SelfTestObjects objects) => _viewableSelfTests[device] = objects;
+
+        public bool TryTakeViewableSelfTest(IntPtr device, [System.Diagnostics.CodeAnalysis.NotNullWhen(true)] out WindowViewableMemory.SelfTestObjects? objects) =>
+            _viewableSelfTests.Remove(device, out objects);
+
+        public void SetViewableDevice(IntPtr device, IntPtr getBufferProperties)
+        {
+            _deviceImports.TryGetValue(device, out DeviceImport import);
+            _deviceImports[device] = new DeviceImport(import.GetHostPointerProps, import.Alignment, getBufferProperties);
+        }
+
+        public bool TryGetViewableDevice(IntPtr device, out IntPtr getBufferProperties)
+        {
+            _deviceImports.TryGetValue(device, out DeviceImport import);
+            getBufferProperties = import.GetHardwareBufferProperties;
+            return getBufferProperties != IntPtr.Zero;
+        }
+
+        public uint MemoryTypeFlagsOf(IntPtr device, uint memoryTypeIndex)
+        {
+            uint[]? flags = DeviceGapsOf(device)?.MemoryTypeFlags;
+            return flags != null && memoryTypeIndex < flags.Length ? flags[memoryTypeIndex] : 0;
+        }
 
         public void SetDeviceImport(IntPtr device, DeviceImport import) => _deviceImports[device] = import;
 
@@ -4468,6 +4537,11 @@ namespace Brovan.Core.Emulation.OS.Windows
             _swapchainHolds.Clear();
             // DxgkProcess.ReleaseAll releases the shares under KernelLock, which this path does not hold.
             _gpuShares.Clear();
+            // The backend frees adopted storage when it is disposed.
+            _viewableStorage.Clear();
+            foreach (WindowViewableMemory.SelfTestObjects kept in _viewableSelfTests.Values)
+                kept.Home?.Dispose();
+            _viewableSelfTests.Clear();
             return true;
         }
 

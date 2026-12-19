@@ -215,6 +215,14 @@ namespace Brovan.Core.Emulation
 
         bool RebackRegionWithHostMemory(ulong BaseAddress, ulong Size, IntPtr HostPointer);
 
+        // See IEmulationBackend.ViewsAdoptedFiles.
+        bool ViewsAdoptedFiles => false;
+
+        // See IEmulationBackend.AdoptViewableStorage. The backend disposes Owner once the storage is released and no guest page shows it.
+        IntPtr AdoptViewableStorage(IntPtr HostPointer, ulong Size, IDisposable Owner, Microsoft.Win32.SafeHandles.SafeFileHandle File) => IntPtr.Zero;
+
+        void ReleaseSharedStorage(IntPtr Storage) { }
+
         // Contents are lost.
         bool RestoreRegionBacking(ulong BaseAddress, ulong Size);
 

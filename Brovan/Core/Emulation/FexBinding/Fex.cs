@@ -537,7 +537,10 @@ namespace Brovan.Core.Emulation
         public IntPtr AdoptSharedStorage(IntPtr hostPointer, ulong size, IDisposable owner, SafeFileHandle file, ulong fileOffset)
             => Adopt(hostPointer, size, owner, file, fileOffset);
 
-        private IntPtr Adopt(IntPtr hostPointer, ulong size, IDisposable owner, SafeFileHandle? file, ulong fileOffset)
+        public IntPtr AdoptViewableStorage(IntPtr hostPointer, ulong size, IDisposable owner, SafeFileHandle file)
+            => Adopt(hostPointer, size, owner, file, 0, requireView: true);
+
+        private IntPtr Adopt(IntPtr hostPointer, ulong size, IDisposable owner, SafeFileHandle? file, ulong fileOffset, bool requireView = false)
         {
             t_error = BackendError.None;
             using RankedLock.Scope hold = _pages.LockMappings();
@@ -551,6 +554,11 @@ namespace Brovan.Core.Emulation
             }
 
             bool viewable = file != null && !file.IsInvalid && GuestMemory.Adopt(file, fileOffset, size, hostPointer);
+            if (requireView && !viewable)
+            {
+                Fail(BackendError.InvalidArgument);
+                return IntPtr.Zero;
+            }
             if (file != null && !viewable)
                 Utils.LogError($"[FEX] The window cannot view adopted storage at 0x{(ulong)hostPointer:X}, so the guest gets a copy of it.");
             _backings.Add(hostPointer, new BackingBlock { Size = size, Held = true, Owner = owner, HasSource = viewable });
@@ -558,6 +566,8 @@ namespace Brovan.Core.Emulation
         }
 
         public bool AdoptedStorageMissesFastPath => true;
+
+        public bool ViewsAdoptedFiles => true;
 
         public void ReleaseSharedStorage(IntPtr storage)
         {

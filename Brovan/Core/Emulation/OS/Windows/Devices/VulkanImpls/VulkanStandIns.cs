@@ -351,6 +351,9 @@ namespace Brovan.Core.Emulation.OS.Windows
             public bool ServesDivisorExt;
             public uint MaxVertexAttribDivisor;
             public bool DivisorNonZeroFirstInstance;
+            public ViewableMemoryTest ViewableMemory;
+            // Per guest memory type, the host types every sampled resource that accepts the guest type also accepts.
+            public uint[] ViewableHostTypes = Array.Empty<uint>();
         }
 
         private static string[] BuildCoreFeatures()
@@ -879,7 +882,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             EnsureExtension(st, createInfo, gaps.Robustness2Name, "VK_KHR_robustness2", "VK_EXT_robustness2");
         }
 
-        private static void EnsureExtension(GenState st, IntPtr createInfo, IntPtr name, params string[] equivalent)
+        internal static void EnsureExtension(GenState st, IntPtr createInfo, IntPtr name, params string[] equivalent)
         {
             foreach (string enabled in equivalent)
             {
@@ -1887,6 +1890,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         internal static void ReleaseHostDevice(GenState st, IntPtr device)
         {
             VulkanStandInState state = st.StandIns;
+            WindowViewableMemory.ReleaseDevice(st, device);
             FillModeNonSolid.ReleaseDevice(state, device);
             TextureCompressionBC.ReleaseDevice(state, device);
             Maintenance6.ReleaseDevice(state, device);
