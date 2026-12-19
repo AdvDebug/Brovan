@@ -167,7 +167,6 @@ public class ProfileActivity extends AppCompatActivity {
                 defaults.lowMemory(), own.lowMemory());
         choice(R.id.profile_cores, "cores", Settings.coreLabels(), defaults.cores(), own.cores());
         bindEngine(own);
-        toggle(R.id.profile_zero_copy, "zero_copy", defaults.zeroCopy(), own.zeroCopy());
         toggle(R.id.profile_jit, "jit_cache", defaults.jitCache(), own.jitCache());
         toggle(R.id.profile_vulkan, "relax_vulkan", defaults.relaxVulkan(), own.relaxVulkan());
         toggle(R.id.profile_sustained, "sustained", defaults.sustainedPerformance(), own.sustainedPerformance());

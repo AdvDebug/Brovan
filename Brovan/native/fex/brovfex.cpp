@@ -253,10 +253,6 @@ struct Context final : public FEXCore::HLE::SyscallHandler {
   FEXCore::ArchHelpers::Arm64::UnalignedHandlerType Unaligned {};
   bool Is64 {true};
   uint32_t AddressBits {};
-  uint64_t* StorePages {};
-  uint64_t StoreLow {};
-  uint64_t StoreSpan {};
-  bool DirectStores {};
   bool ReducedX87 {};
   uint32_t ProcessorId {};
   uint64_t GuestTscHz {};
@@ -943,39 +939,7 @@ BROV_FEX_EXPORT brov_fex_context* brov_fex_context_create(const brov_fex_config*
     return nullptr;
   }
   C->SignalConfig = C->Signals.GetConfig();
-  C->DirectStores = Is64 && C->AddressBits == BROVMEM_WINDOW_BITS && !(Config->flags & BROV_FEX_CONFIG_TSO) &&
-                    Config->store_page_count == BROVMEM_WINDOW_SIZE / BROVMEM_PAGE;
   return reinterpret_cast<brov_fex_context*>(C);
-}
-
-BROV_FEX_EXPORT uint64_t* brov_fex_store_pages(brov_fex_context* Handle) {
-  auto* C = reinterpret_cast<Context*>(Handle);
-  if (!C || !C->DirectStores || C->Processors.size() != 1) {
-    return nullptr;
-  }
-  if (!C->StorePages) {
-    void* Pages = mmap(nullptr, BROVMEM_WINDOW_SIZE / BROVMEM_PAGE * sizeof(uint64_t), PROT_READ | PROT_WRITE,
-                       MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
-    if (Pages == MAP_FAILED) {
-      return nullptr;
-    }
-    C->StorePages = static_cast<uint64_t*>(Pages);
-    C->Processors.front()->Frame->BrovanStorePages = reinterpret_cast<uint64_t>(Pages);
-  }
-  return C->StorePages;
-}
-
-BROV_FEX_EXPORT void brov_fex_set_store_range(brov_fex_context* Handle, uint64_t Low, uint64_t Span) {
-  auto* C = reinterpret_cast<Context*>(Handle);
-  if (!C || !C->StorePages) {
-    return;
-  }
-  C->StoreLow = Low;
-  C->StoreSpan = Span;
-  for (auto* P : C->Processors) {
-    P->Frame->BrovanStoreLow = Low;
-    P->Frame->BrovanStoreSpan = Span;
-  }
 }
 
 BROV_FEX_EXPORT void brov_fex_context_destroy(brov_fex_context* Handle) {
@@ -985,9 +949,6 @@ BROV_FEX_EXPORT void brov_fex_context_destroy(brov_fex_context* Handle) {
   }
   if (!C->Processors.empty()) {
     LogThrow("context destroyed with live processors");
-  }
-  if (C->StorePages) {
-    munmap(C->StorePages, BROVMEM_WINDOW_SIZE / BROVMEM_PAGE * sizeof(uint64_t));
   }
   delete C;
 }
@@ -1216,9 +1177,6 @@ BROV_FEX_EXPORT brov_fex_processor* brov_fex_processor_create(brov_fex_context* 
   Frame->Pointers.CPUIDFunction = reinterpret_cast<uint64_t>(&CpuidFunction);
   Frame->Pointers.XCRFunction = reinterpret_cast<uint64_t>(&XcrFunction);
   Frame->ProcessorID = C->ProcessorId;
-  Frame->BrovanStorePages = reinterpret_cast<uint64_t>(C->StorePages);
-  Frame->BrovanStoreLow = C->StoreLow;
-  Frame->BrovanStoreSpan = C->StoreSpan;
   auto& S = Frame->State;
   S.segment_arrays[0] = P->Gdt;
   S.segment_arrays[1] = P->Gdt;

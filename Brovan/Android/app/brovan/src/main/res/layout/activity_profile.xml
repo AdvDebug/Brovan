@@ -147,11 +147,6 @@
                             android:text="@string/settings_engine_summary" />
                     </LinearLayout>
                     <LinearLayout style="@style/SettingsChoiceRow.Group">
-                        <TextView style="@style/SettingsChoiceLabel" android:text="@string/settings_zero_copy" />
-                        <TextView android:id="@+id/profile_zero_copy" style="@style/SettingsChoiceValue" />
-                        <TextView style="@style/SettingsRowSummary" android:text="@string/settings_zero_copy_summary" />
-                    </LinearLayout>
-                    <LinearLayout style="@style/SettingsChoiceRow.Group">
                         <TextView style="@style/SettingsChoiceLabel" android:text="@string/settings_jit_cache" />
                         <TextView android:id="@+id/profile_jit" style="@style/SettingsChoiceValue" />
                         <TextView style="@style/SettingsRowSummary" android:text="@string/settings_jit_cache_summary" />

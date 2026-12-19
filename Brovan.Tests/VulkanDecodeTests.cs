@@ -236,7 +236,6 @@ namespace Brovan.Tests
             state.SetBuffer(device, buffer, (IntPtr)info);
             state.HoldMemory(device, buffer, "VkBuffer", memory);
             Assert.Equal(eligible, mapping.UploadOnly);
-            Assert.True(state.IsPrivateCoherent(id));
             state.RemoveMapping(id);
             state.AllowDeviceWrites(null, id);
             state.HoldMemory(device, buffer, "VkBuffer", memory);

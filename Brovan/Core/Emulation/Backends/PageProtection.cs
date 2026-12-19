@@ -99,7 +99,6 @@ namespace Brovan.Core.Emulation
                 ref PageRecord record = ref CollectionsMarshal.GetValueRefOrNullRef(_pages, page);
                 if (!Unsafe.IsNullRef(ref record))
                 {
-                    Mirrors.Withdraw(record.Mirror.Range);
                     record.Permission = permission;
                     effective = Effective(record);
                 }
@@ -270,7 +269,6 @@ namespace Brovan.Core.Emulation
                 Include(pageBase);
             }
 
-            Mirrors.Withdraw(record.Mirror.Range);
             pagePermission = record.Permission;
             return ref record.State;
         }
@@ -316,7 +314,7 @@ namespace Brovan.Core.Emulation
             return ref record.Mirror;
         }
 
-        ref MirrorPage IPageMirrorBackend.BeginMirror(ulong pageBase, GuestPagePermission permission, out bool allowStores)
+        ref MirrorPage IPageMirrorBackend.BeginMirror(ulong pageBase, GuestPagePermission permission)
         {
             ref PageRecord record = ref CollectionsMarshal.GetValueRefOrAddDefault(_pages, pageBase, out bool exists);
             if (!exists)
@@ -324,7 +322,6 @@ namespace Brovan.Core.Emulation
                 record.Permission = permission;
                 Include(pageBase);
             }
-            allowStores = !record.State.Watched && record.Permission == GuestPagePermission.ReadWrite;
             return ref record.Mirror;
         }
 

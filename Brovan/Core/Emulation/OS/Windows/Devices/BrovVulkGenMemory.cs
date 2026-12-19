@@ -574,7 +574,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 if (viewableStorage && !viewable)
                     ImportStats.Record(ImportOutcome.MappingViewableMissed, size);
                 shared = viewable || inst.RebackRegionWithHostMemory(guestVa, size, hostPtr);
-                mirrored = !shared && inst.MirrorHostMemory(guestVa, size, hostPtr, out token, st.IsPrivateCoherent(memId));
+                mirrored = !shared && inst.MirrorHostMemory(guestVa, size, hostPtr, out token);
                 ImportStats.Record(viewable ? ImportOutcome.MappingViewable : shared ? ImportOutcome.MappingShared
                     : mirrored ? ImportOutcome.MappingMirrored : ImportOutcome.MappingCopied, size);
                 if (!shared && !mirrored)

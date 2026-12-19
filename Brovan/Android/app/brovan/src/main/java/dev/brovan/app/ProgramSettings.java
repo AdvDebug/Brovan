@@ -18,7 +18,7 @@ final class ProgramSettings {
     static final String EXTRA_PROFILE_ID = "program_id";
 
     static final String[] OVERRIDE_KEYS = {
-            "controls", "pointer", "pointer_speed", "layout", "network", "jit_cache", "zero_copy",
+            "controls", "pointer", "pointer_speed", "layout", "network", "jit_cache",
             "relax_vulkan", "low_memory", "cores", "render_scale", "display_scale", "sustained", "developer", "engine",
             "show_fps", "x87"
     };
@@ -112,7 +112,6 @@ final class ProgramSettings {
     int renderScale() { return integer("render_scale", defaults.renderScale(), Settings.RENDER_SCALES.length); }
     int lowMemory() { return integer("low_memory", defaults.lowMemory(), Settings.LOW_MEMORY_LEVELS.length); }
     int cores() { return integer("cores", defaults.cores(), Settings.CORE_CHOICES); }
-    boolean zeroCopy() { return bool("zero_copy", defaults.zeroCopy()); }
     boolean jitCache() { return bool("jit_cache", defaults.jitCache()); }
     boolean relaxVulkan() { return bool("relax_vulkan", defaults.relaxVulkan()); }
     boolean sustainedPerformance() { return bool("sustained", defaults.sustainedPerformance()); }
@@ -135,7 +134,6 @@ final class ProgramSettings {
         try {
             result.put("net.mode", new String[]{"none", "loopback", "full"}[network()]);
             result.put("jit.cache", jitCache());
-            result.put("graphics.zero-copy", zeroCopy());
             result.put("graphics.relax-vulkan", relaxVulkan());
             result.put("graphics.render-scale", Math.round(Settings.RENDER_SCALES[renderScale()] * 100f) / 100.0);
             result.put("platform.low-memory", Settings.LOW_MEMORY_LEVELS[lowMemory()]);

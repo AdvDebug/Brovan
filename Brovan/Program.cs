@@ -114,9 +114,6 @@ namespace Brovan
             Console.WriteLine("                    render targets get smaller and the display scales the result back up. Android only.");
             Console.WriteLine("  --show-fps        Show the frame rate, the frame time and a graph of recent frames in the top left");
             Console.WriteLine("                    corner of the window the program presents to.");
-            Console.WriteLine("  --set graphics.zero-copy=true");
-            Console.WriteLine("                    Try direct GPU writes on Android with protected x64 FEX and one core.");
-            Console.WriteLine("                    Off by default. Ordinary stores can slow down when enabled.");
             Console.WriteLine("  --set graphics.d3d=<auto|dxvk|windows>");
             Console.WriteLine("                    Where Direct3D 8 to 11 comes from when DXVK is installed. Auto picks per program:");
             Console.WriteLine("                    Windows for programs that use Direct2D or DirectComposition, DXVK otherwise.");

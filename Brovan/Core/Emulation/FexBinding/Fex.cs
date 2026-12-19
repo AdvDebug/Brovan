@@ -31,7 +31,7 @@ namespace Brovan.Core.Emulation
     }
 
     // Core's hooks run after FEX exits, as on WHP and KVM.
-    public sealed unsafe class Fex : IGuestEntryBackend, IPageProtectionBinding, IMirrorStores, IDisposable
+    public sealed unsafe class Fex : IGuestEntryBackend, IPageProtectionBinding, IDisposable
     {
         private const ulong PageSize = 0x1000;
         private const ulong PageMask = PageSize - 1;
@@ -59,11 +59,6 @@ namespace Brovan.Core.Emulation
         private readonly ulong[] _gates = new ulong[4];
         // libbrovanmem's code map, which stays mapped for the life of the process.
         private readonly ulong* _codeMap;
-        private bool _directStores;
-        private ulong* _storePages;
-        private ulong _storeEntries;
-        private ulong _storeLow;
-        private ulong _storeEnd;
         private IntPtr _context;
         // An irrevocable view stops the backend and keeps any backing it may still show.
         private volatile bool _windowLost;
@@ -116,7 +111,7 @@ namespace Brovan.Core.Emulation
 
         internal const string WindowClaimedReason = "another backend in this process maps guest memory into the window";
 
-        public Fex(Arch arch, Mode mode, int processors, bool contain, ulong guestCyclesPerSecond, bool directStores = false, bool reducedX87 = false)
+        public Fex(Arch arch, Mode mode, int processors, bool contain, ulong guestCyclesPerSecond, bool reducedX87 = false)
         {
             if (arch != Arch.X86 || (mode != Mode.MODE_64 && mode != Mode.MODE_32))
                 throw new FexException("FEX runs only an x86 or x86-64 guest");
@@ -143,9 +138,6 @@ namespace Brovan.Core.Emulation
                 _deadlines = new SliceDeadlines(_pool, processor => StopProcessor((FexProcessor)processor), "FEX slice deadlines");
 
                 int count = Math.Clamp(processors, 1, MemoryBudget.FexProcessors);
-                const uint windowPages = (uint)((1UL << GuestMemory.WindowBits) / PageSize);
-                _directStores = directStores && Android.AndroidHost.IsActive && count == 1 && contain && mode == Mode.MODE_64
-                    && (ulong)windowPages * sizeof(ulong) <= MemoryBudget.MirrorStoreIndexBytes;
                 FexNative.Config config = new FexNative.Config
                 {
                     Size = (uint)sizeof(FexNative.Config),
@@ -155,7 +147,6 @@ namespace Brovan.Core.Emulation
                     ProcessorId = 0,
                     GuestTscHz = guestCyclesPerSecond,
                     GuestBits = mode == Mode.MODE_64 ? 64u : 32u,
-                    StorePageCount = _directStores ? windowPages : 0,
                 };
                 byte[] error = new byte[256];
                 _context = FexNative.brov_fex_context_create(in config, error, (uint)error.Length);
@@ -442,8 +433,6 @@ namespace Brovan.Core.Emulation
         private bool MapView(ulong address, ulong size, IntPtr host, MemoryProtection protection, out bool viewChanged)
         {
             viewChanged = false;
-            if (_storePages != null && _protection.Mirrors.HasRanges)
-                _protection.Mirrors.WithdrawStores(address, size);
             if (FexNative.brov_fex_set_executable(_context, address, size, 0) != FexNative.Ok)
                 return Fail(BackendError.InternalError);
 
@@ -610,8 +599,6 @@ namespace Brovan.Core.Emulation
             if (FexNative.brov_fex_set_executable(_context, address, size, 0) != FexNative.Ok)
                 return Fail(BackendError.InternalError);
 
-            if (_storePages != null && _protection.Mirrors.HasRanges)
-                _protection.Mirrors.WithdrawStores(address, size);
             if (GuestMemory.UnmapView(address, size) != GuestMemory.Ok)
                 return LoseWindow(address, size);
 
@@ -724,75 +711,12 @@ namespace Brovan.Core.Emulation
         IntPtr IPageProtectionBinding.HostPage(ulong pageBase)
             => _pages.TryLookupPage(pageBase, out GuestPage page) ? page.HostPage : IntPtr.Zero;
 
-        bool IMirrorStores.Publish(ulong start, ulong size, IntPtr host)
-        {
-            if (_storePages == null)
-            {
-                using ProcessorHold hold = _gate.HoldProcessorsOutOfGuest();
-                _storePages = (ulong*)FexNative.brov_fex_store_pages(_context);
-                if (_storePages == null)
-                {
-                    _directStores = false;
-                    Utils.LogError("[FEX] Cannot reserve the direct store index. Using ordinary page mirrors.");
-                    return false;
-                }
-                // Code translated before the index existed has no store checks.
-                if (FexNative.brov_fex_invalidate(_context, 0, GuestLimit) != FexNative.Ok)
-                    Utils.LogError("[FEX] Cannot drop translated code for direct stores. That code keeps using the window.");
-            }
-            ulong bias = unchecked((ulong)host - start);
-            bool first = _storeEntries == 0;
-            for (ulong offset = 0; offset < size; offset += PageSize)
-            {
-                ref ulong slot = ref _storePages[(start + offset) / PageSize];
-                if (slot == 0)
-                    _storeEntries++;
-                Volatile.Write(ref slot, bias);
-            }
-
-            ulong low = first ? start : Math.Min(_storeLow, start);
-            ulong end = first ? start + size : Math.Max(_storeEnd, start + size);
-            if (low != _storeLow || end != _storeEnd)
-            {
-                _storeLow = low;
-                _storeEnd = end;
-                FexNative.brov_fex_set_store_range(_context, low, end - low);
-            }
-            return true;
-        }
-
-        // The store range only grows while entries live, because a processor may still read it.
-        int IMirrorStores.Withdraw(ulong start, ulong size)
-        {
-            int removed = 0;
-            for (ulong offset = 0; offset < size; offset += PageSize)
-            {
-                ref ulong slot = ref _storePages[(start + offset) / PageSize];
-                if (slot == 0)
-                    continue;
-                Volatile.Write(ref slot, 0);
-                removed++;
-            }
-            _storeEntries -= (ulong)removed;
-            if (removed == 0)
-                return 0;
-            _gate.EvictProcessors();
-            if (_storeEntries == 0)
-            {
-                _storeLow = _storeEnd = 0;
-                FexNative.brov_fex_set_store_range(_context, 0, 0);
-            }
-            return removed;
-        }
-
-        public bool MirrorHostMemory(ulong address, ulong size, IntPtr hostPointer, MemoryProtection protection, out ulong token, bool directStores = false)
+        public bool MirrorHostMemory(ulong address, ulong size, IntPtr hostPointer, MemoryProtection protection, out ulong token)
         {
             token = 0;
             t_error = BackendError.None;
             using RankedLock.Scope hold = _pages.LockMappings();
-            return !WindowCheck() && address < GuestLimit && size <= GuestLimit - address
-                && _protection.Mirrors.Mirror(address, size, hostPointer, GuestPagePermissions.FromProtection(protection), out token,
-                    directStores && _directStores ? this : null);
+            return !WindowCheck() && _protection.Mirrors.Mirror(address, size, hostPointer, GuestPagePermissions.FromProtection(protection), out token);
         }
 
         public bool FlushMirror(ulong address, ulong token, bool keepWritable)
@@ -810,11 +734,7 @@ namespace Brovan.Core.Emulation
         public bool UnmirrorHostMemory(ulong address, ulong token)
         {
             using RankedLock.Scope hold = _pages.LockMappings();
-            if (!WindowCheck())
-                return _protection.Mirrors.Unmirror(address, token);
-            if (_storePages != null && !Disposed)
-                _protection.Mirrors.WithdrawStores(0, GuestLimit);
-            return false;
+            return !WindowCheck() && _protection.Mirrors.Unmirror(address, token);
         }
 
         public bool WatchWrites(ulong address, ulong size, MemoryProtection protection)
@@ -1628,11 +1548,6 @@ namespace Brovan.Core.Emulation
                 return;
 
             _deadlines.Dispose();
-            if (_storePages != null)
-            {
-                using RankedLock.Scope hold = _pages.LockMappings();
-                _protection.Mirrors.WithdrawStores(0, GuestLimit);
-            }
             _gate.Dispose();
             lock (_closeLock)
             {

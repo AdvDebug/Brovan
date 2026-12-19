@@ -4041,8 +4041,6 @@ namespace Brovan.Core.Emulation.OS.Windows
             _allocations[id] = new Allocation(size, coherent, privateMemory, optimizeUploads && !_untrackedBinds);
         }
 
-        public bool IsPrivateCoherent(uint id) => _allocations.TryGetValue(id, out Allocation? allocation) && allocation.PrivateCoherent;
-
         public bool IsCoherentMemory(uint id) => _allocations.TryGetValue(id, out Allocation? allocation) && allocation.Coherent;
 
         public void NoteCoherentImportRefused(uint id)
