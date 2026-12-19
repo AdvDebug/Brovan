@@ -189,7 +189,6 @@
                         <TextView android:id="@+id/account_epic_summary" style="@style/SettingsRowSummary" />
                     </LinearLayout>
                 </LinearLayout>
-                </LinearLayout>
             </LinearLayout>
         </com.google.android.material.card.MaterialCardView>
 
