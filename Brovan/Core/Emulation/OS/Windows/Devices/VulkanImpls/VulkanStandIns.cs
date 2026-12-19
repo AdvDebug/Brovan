@@ -35,9 +35,10 @@ namespace Brovan.Core.Emulation.OS.Windows
         internal const int DepthClipEnableBit = 1 << 19;
         internal const int PipelineLibraryBit = 1 << 20;
         internal const int RobustBufferAccess2Bit = 1 << 21;
+        internal const int ZeroDivisorBit = 1 << 22;
 
         private const int RelocationBits = MultiViewportBit | ClipDistanceBit | CullDistanceBit;
-        private const int PipelineBits = RelocationBits | FillModeNonSolidBit | Maintenance5Bit | DepthClipEnableBit;
+        private const int PipelineBits = RelocationBits | FillModeNonSolidBit | Maintenance5Bit | DepthClipEnableBit | ZeroDivisorBit;
 
         private const string FeaturePrefix = "VkPhysicalDeviceFeatures.";
 
@@ -206,17 +207,22 @@ namespace Brovan.Core.Emulation.OS.Windows
             int pushSize = BrovVulkLayout.StructSize["VkPhysicalDevicePushDescriptorProperties"];
             int inlineSize = BrovVulkLayout.StructSize["VkPhysicalDeviceInlineUniformBlockProperties"];
             int feedbackSize = BrovVulkLayout.StructSize["VkPhysicalDeviceTransformFeedbackPropertiesEXT"];
+            int divisorSize = BrovVulkLayout.StructSize["VkPhysicalDeviceVertexAttributeDivisorProperties"];
             byte* properties = stackalloc byte[size];
             byte* push = stackalloc byte[pushSize];
             byte* inlineBlocks = stackalloc byte[inlineSize];
             byte* feedback = stackalloc byte[feedbackSize];
             byte* id = stackalloc byte[IdPropertiesSize];
+            byte* divisor = stackalloc byte[divisorSize];
             new Span<byte>(properties, size).Clear();
+            new Span<byte>(divisor, divisorSize).Clear();
             new Span<byte>(push, pushSize).Clear();
             new Span<byte>(inlineBlocks, inlineSize).Clear();
             new Span<byte>(feedback, feedbackSize).Clear();
             new Span<byte>(id, IdPropertiesSize).Clear();
             *(int*)id = BrovVulkConstants.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES;
+            *(IntPtr*)(id + VkOffsets.NodePNext) = (IntPtr)divisor;
+            *(int*)divisor = BrovVulkConstants.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_PROPERTIES;
             *(IntPtr*)(feedback + VkOffsets.NodePNext) = (IntPtr)id;
             *(int*)properties = BrovVulkConstants.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
             *(IntPtr*)(properties + VkOffsets.NodePNext) = (IntPtr)push;
@@ -231,6 +237,8 @@ namespace Brovan.Core.Emulation.OS.Windows
             gaps.MaxTransformFeedbackBuffers = *(uint*)(feedback + BrovVulkLayout.MemberOffset["VkPhysicalDeviceTransformFeedbackPropertiesEXT.maxTransformFeedbackBuffers"]);
             gaps.DeviceUuid = new ReadOnlySpan<byte>(id + IdDeviceUuid, UuidSize).ToArray();
             gaps.DriverUuid = new ReadOnlySpan<byte>(id + IdDriverUuid, UuidSize).ToArray();
+            gaps.MaxVertexAttribDivisor = *(uint*)(divisor + BrovVulkLayout.MemberOffset["VkPhysicalDeviceVertexAttributeDivisorProperties.maxVertexAttribDivisor"]);
+            gaps.DivisorNonZeroFirstInstance = *(uint*)(divisor + BrovVulkLayout.MemberOffset["VkPhysicalDeviceVertexAttributeDivisorProperties.supportsNonZeroFirstInstance"]) != 0;
         }
         private static readonly int ImageFormatPropertiesSize = BrovVulkLayout.StructSize["VkImageFormatProperties"];
         private static readonly int ImageFormatMaxWidth = BrovVulkLayout.MemberOffset["VkImageFormatProperties.maxExtent"] + BrovVulkLayout.MemberOffset["VkExtent3D.width"];
@@ -340,6 +348,9 @@ namespace Brovan.Core.Emulation.OS.Windows
             public bool RobustImageAccess2;
             public bool NullDescriptor;
             public bool TimelineSemaphore;
+            public bool ServesDivisorExt;
+            public uint MaxVertexAttribDivisor;
+            public bool DivisorNonZeroFirstInstance;
         }
 
         private static string[] BuildCoreFeatures()
@@ -424,6 +435,15 @@ namespace Brovan.Core.Emulation.OS.Windows
             if ((gaps.ImplementedBits & DepthClipEnableBit) != 0 && (gaps.HostBits & HostDepthClampBit) == 0)
                 gaps.ImplementedBits &= ~DepthClipEnableBit;
 
+            if (gaps.HostExtensions.ContainsKey(VertexAttributeDivisor.KhrName))
+            {
+                gaps.ServesDivisorExt = VertexAttributeDivisor.StandsIn(gaps.HostExtensions) && gaps.DivisorNonZeroFirstInstance;
+                byte* divisor = stackalloc byte[64];
+                HostFeatures(physicalDevice, VertexAttributeDivisor.StFeatures, divisor);
+                if (VertexAttributeDivisor.NeedsZeroDivisor(divisor, gaps.MaxVertexAttribDivisor))
+                    gaps.ImplementedBits |= ZeroDivisorBit;
+            }
+
             gaps.Robustness2Name = gaps.HostExtensions.ContainsKey("VK_KHR_robustness2") ? Robustness2KhrName
                 : gaps.HostExtensions.ContainsKey("VK_EXT_robustness2") ? Robustness2ExtName : IntPtr.Zero;
             if (gaps.Robustness2Name != IntPtr.Zero)
@@ -449,6 +469,8 @@ namespace Brovan.Core.Emulation.OS.Windows
             DeviceGaps gaps = Gaps(physicalDevice);
             if (name == LoadStoreOpNoneKhr || name == LoadStoreOpNoneExt)
                 return true;
+            if (name == VertexAttributeDivisor.ExtName)
+                return gaps.ServesDivisorExt;
             if (name == ExternalMemoryWin32.GuestExtension)
                 return ExternalMemoryWin32.Advertises(gaps.HostExtensions);
 
@@ -597,6 +619,12 @@ namespace Brovan.Core.Emulation.OS.Windows
                             *(uint*)(node + Vulkan14Maintenance5) = 1;
                         if ((gaps.ImplementedBits & Maintenance6Bit) != 0)
                             *(uint*)(node + Vulkan14Maintenance6) = 1;
+                        if ((gaps.ImplementedBits & ZeroDivisorBit) != 0)
+                            *(uint*)(node + VertexAttributeDivisor.Vulkan14Zero) = 1;
+                        break;
+                    case VertexAttributeDivisor.StFeatures:
+                        if ((gaps.ImplementedBits & ZeroDivisorBit) != 0)
+                            *(uint*)(node + VertexAttributeDivisor.FeatureZero) = 1;
                         break;
                     case StPhysicalDeviceMaintenance5Features:
                         if ((gaps.ImplementedBits & Maintenance5Bit) != 0)
@@ -657,6 +685,10 @@ namespace Brovan.Core.Emulation.OS.Windows
                     case StPhysicalDeviceMaintenance6Properties:
                         if ((gaps.ImplementedBits & Maintenance6Bit) != 0)
                             Maintenance6.Properties(node);
+                        break;
+                    case VertexAttributeDivisor.StPropertiesExt:
+                        if (gaps.ServesDivisorExt)
+                            VertexAttributeDivisor.Properties(node, gaps.MaxVertexAttribDivisor);
                         break;
                 }
             }
@@ -999,10 +1031,11 @@ namespace Brovan.Core.Emulation.OS.Windows
                 IntPtr kept = st.Alloc(BrovVulkGenStruct.CheckedBytes(count, 8));
                 uint n = 0;
                 bool loadStoreKept = false;
+                bool divisorKept = false;
                 for (uint k = 0; k < count; k++)
                 {
                     IntPtr name = *(IntPtr*)(names + (int)(k * 8));
-                    IntPtr forHost = ExtensionForHost(gaps, name, ref loadStoreKept);
+                    IntPtr forHost = ExtensionForHost(gaps, name, ref loadStoreKept, ref divisorKept);
                     if (forHost != IntPtr.Zero)
                         *(IntPtr*)(kept + (int)(n++ * 8)) = forHost;
                 }
@@ -1031,6 +1064,12 @@ namespace Brovan.Core.Emulation.OS.Windows
                         *(uint*)(node + Vulkan14Maintenance5) = 0;
                     if ((gaps.ImplementedBits & Maintenance6Bit) != 0)
                         *(uint*)(node + Vulkan14Maintenance6) = 0;
+                    if ((gaps.ImplementedBits & ZeroDivisorBit) != 0)
+                        *(uint*)(node + VertexAttributeDivisor.Vulkan14Zero) = 0;
+                }
+                else if (sType == VertexAttributeDivisor.StFeatures && (gaps.ImplementedBits & ZeroDivisorBit) != 0)
+                {
+                    *(uint*)(node + VertexAttributeDivisor.FeatureZero) = 0;
                 }
                 else if (sType == StPhysicalDeviceVulkan12Features && (gaps.ImplementedBits & MultiDrawIndirectBit) != 0)
                 {
@@ -1041,7 +1080,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             }
         }
 
-        private static IntPtr ExtensionForHost(DeviceGaps gaps, IntPtr name, ref bool loadStoreKept)
+        private static IntPtr ExtensionForHost(DeviceGaps gaps, IntPtr name, ref bool loadStoreKept, ref bool divisorKept)
         {
             string? text = Marshal.PtrToStringAnsi(name);
             if (text == null)
@@ -1056,6 +1095,15 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return gaps.HostExtensions.ContainsKey(text) ? name
                     : gaps.HostExtensions.ContainsKey(LoadStoreOpNoneExt) ? LoadStoreOpNoneExtName
                     : LoadStoreOpNoneKhrName;
+            }
+
+            if (gaps.ServesDivisorExt && (text == VertexAttributeDivisor.ExtName || text == VertexAttributeDivisor.KhrName))
+            {
+                if (divisorKept)
+                    return IntPtr.Zero;
+
+                divisorKept = true;
+                return VertexAttributeDivisor.KhrNamePointer;
             }
 
             if (text == ExternalMemoryWin32.GuestExtension)
@@ -1300,6 +1348,9 @@ namespace Brovan.Core.Emulation.OS.Windows
 
                 if ((bits & DepthClipEnableBit) != 0)
                     DepthClipEnable.PatchPipeline(info);
+
+                if ((bits & ZeroDivisorBit) != 0)
+                    VertexAttributeDivisor.PatchPipeline(info);
 
                 if ((bits & MultiViewportBit) != 0)
                     MultiViewport.PatchPipeline(info);

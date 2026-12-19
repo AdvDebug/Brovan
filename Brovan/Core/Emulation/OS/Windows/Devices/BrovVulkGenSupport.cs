@@ -3269,7 +3269,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             _ => "VkBufferView",
         };
 
-        private static unsafe byte* FindNode(IntPtr info, int sType)
+        internal static unsafe byte* FindNode(IntPtr info, int sType)
         {
             for (byte* node = *(byte**)(info + VkOffsets.NodePNext); node != null; node = *(byte**)(node + VkOffsets.NodePNext))
             {
@@ -4330,6 +4330,8 @@ namespace Brovan.Core.Emulation.OS.Windows
                 CheckSlots(*(uint*)(attribute + VertexAttributeLocation), 1, maxAttributes, "vertex attributes");
                 CheckSlots(*(uint*)(attribute + VertexAttributeBinding), 1, maxBindings, "vertex bindings");
             }
+            if ((DeviceStandIns(CallDevice) & VulkanStandIns.ZeroDivisorBit) != 0)
+                VertexAttributeDivisor.SetVertexInput(bindingCount, bindings);
         }
 
         private static void CheckSlots(uint first, uint count, uint limit, string what)
