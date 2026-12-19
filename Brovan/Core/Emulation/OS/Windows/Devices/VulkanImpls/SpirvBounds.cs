@@ -615,7 +615,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             return used;
         }
 
-        private static bool IsLiteral(int op, int w) => op switch
+        internal static bool IsLiteral(int op, int w) => op switch
         {
             OpTypeInt or OpTypeFloat or OpLine or OpSelectionMerge => w >= 2,
             OpTypePointer or OpTypeForwardPointer => w == 2,
@@ -739,7 +739,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         }
 
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
-        private static int MinimumLength(int op) => MinimumLengths[op & 0xFFFF];
+        internal static int MinimumLength(int op) => MinimumLengths[op & 0xFFFF];
 
         private static int MinimumLengthOf(int op) => op switch
         {
@@ -760,7 +760,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         // Debug and annotation operands can look like typed result IDs.
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
-        private static uint DefinedId(uint* words, int i, int len, int op, bool typed, bool inFunctions)
+        internal static uint DefinedId(uint* words, int i, int len, int op, bool typed, bool inFunctions)
         {
             if (typed && inFunctions)
                 return words[i + 2];
@@ -772,7 +772,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         }
 
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
-        private static bool HasId(ulong[] ids, uint id) => id >> 6 < (uint)ids.Length && (ids[id >> 6] & (1UL << (int)(id & 63))) != 0;
+        internal static bool HasId(ulong[] ids, uint id) => id >> 6 < (uint)ids.Length && (ids[id >> 6] & (1UL << (int)(id & 63))) != 0;
 
         private static bool IsPreamble(int op) => op is OpSourceContinued or OpSource or OpSourceExtension or OpName or OpMemberName or OpString
             or OpLine or OpExtension or OpExtInstImport or OpMemoryModel or OpEntryPoint or OpExecutionMode or OpCapability or OpNoLine
@@ -784,7 +784,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         private static bool IsLogicalPointer(uint type, Dictionary<uint, (uint Storage, uint Pointee)> pointers) =>
             pointers.TryGetValue(type, out (uint Storage, uint Pointee) pointer) && pointer.Storage != StoragePhysicalStorageBuffer;
 
-        private static bool IsTypeDeclaration(int op) => (op >= 19 && op <= 38) || op == 322 || op == 327 || op == 4456 || op == 4472
+        internal static bool IsTypeDeclaration(int op) => (op >= 19 && op <= 38) || op == 322 || op == 327 || op == 4456 || op == 4472
             || op == OpTypeAccelerationStructureKHR || op == 5358;
 
         private static bool DeclaresValue(int op) => op == 1 || (op >= 41 && op <= 52) || op == OpVariable;

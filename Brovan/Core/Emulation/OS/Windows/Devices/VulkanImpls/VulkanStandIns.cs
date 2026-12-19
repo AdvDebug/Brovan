@@ -1261,12 +1261,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             if ((bits & RelocationBits) == 0)
                 return;
 
-            ulong size = *(ulong*)(createInfo + VkOffsets.ShaderModuleCodeSize);
-            IntPtr code = *(IntPtr*)(createInfo + VkOffsets.ShaderModuleCode);
-            if (code == IntPtr.Zero || size < 20 || (size & 3) != 0 || size > int.MaxValue)
-                return;
-
-            ShaderPatches.Relocate(st, device, (uint*)code, (int)(size / 4), out _);
+            ShaderPatches.Relocate(st, device, createInfo, out _);
         }
 
         internal static void NoteShaderModule(GenState st, IntPtr device, IntPtr createInfo, IntPtr module)

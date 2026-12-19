@@ -25,10 +25,32 @@ namespace Brovan.Core.Emulation.OS.Windows
         private static bool ReportedPrologue;
         private static bool ReportedAttached;
 
-        internal static void Relocate(GenState st, IntPtr device, uint* words, int count, out SpirvModuleInfo info)
+        internal static void Relocate(GenState st, IntPtr device, IntPtr createInfo, out SpirvModuleInfo info)
         {
+            info = default;
+            ulong size = *(ulong*)(createInfo + VkOffsets.ShaderModuleCodeSize);
+            uint* words = *(uint**)(createInfo + VkOffsets.ShaderModuleCode);
+            if (words == null || size < 20 || (size & 3) != 0 || size > int.MaxValue)
+                return;
+
+            int count = (int)(size / 4);
             st.TryGetDevicePhysical(device, out IntPtr physicalDevice);
-            Spirv.Relocate(words, count, VulkanStandIns.Gaps(physicalDevice).Relocation, out info);
+            SpirvRelocation where = VulkanStandIns.Gaps(physicalDevice).Relocation;
+            uint[]? split = Spirv.SplitBlockBuiltIns(words, count, where);
+            if (split != null)
+            {
+                uint* candidate = (uint*)st.Alloc(BrovVulkGenStruct.CheckedBytes((uint)split.Length, sizeof(uint)));
+                split.AsSpan().CopyTo(new Span<uint>(candidate, split.Length));
+                Spirv.Relocate(candidate, split.Length, where, out info);
+                if (!info.Left)
+                {
+                    *(uint**)(createInfo + VkOffsets.ShaderModuleCode) = candidate;
+                    *(ulong*)(createInfo + VkOffsets.ShaderModuleCodeSize) = (ulong)split.Length * 4;
+                }
+            }
+
+            if (split == null || info.Left)
+                Spirv.Relocate(words, count, where, out info);
             if (info.Left && !ReportedLeft)
             {
                 ReportedLeft = true;
@@ -84,16 +106,13 @@ namespace Brovan.Core.Emulation.OS.Windows
                 IntPtr inline = InlineModule(stage);
                 if (inline != IntPtr.Zero)
                 {
+                    Relocate(st, device, inline, out moduleInfo);
                     ulong size = *(ulong*)(inline + VkOffsets.ShaderModuleCodeSize);
                     IntPtr code = *(IntPtr*)(inline + VkOffsets.ShaderModuleCode);
-                    if (code != IntPtr.Zero && size >= 20 && (size & 3) == 0 && size <= int.MaxValue)
+                    if (kind == StageFragment && code != IntPtr.Zero && size >= 20 && (size & 3) == 0 && size <= int.MaxValue)
                     {
-                        Relocate(st, device, (uint*)code, (int)(size / 4), out moduleInfo);
-                        if (kind == StageFragment)
-                        {
-                            fragmentCode = (uint*)code;
-                            fragmentCount = (int)(size / 4);
-                        }
+                        fragmentCode = (uint*)code;
+                        fragmentCount = (int)(size / 4);
                     }
                 }
                 else if (state.Modules.TryGetValue(*(IntPtr*)(stage + VkOffsets.StageModule), out ShaderModuleRecord? record))

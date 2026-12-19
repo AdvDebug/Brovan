@@ -561,6 +561,47 @@ namespace Brovan.Core.Emulation.OS.Windows
             return elements;
         }
 
+        private const int MaxLocationSpan = 1024;
+
+        // The locations an interface variable takes, as the Vulkan spec counts them, or -1.
+        private static int LocationSpan(uint* words, Dictionary<uint, int> typeAt, Dictionary<uint, uint> constants, uint type, int depth)
+        {
+            if (depth > 8 || !typeAt.TryGetValue(type, out int at))
+                return -1;
+
+            int len = (int)(words[at] >> 16);
+            switch ((int)(words[at] & 0xFFFF))
+            {
+                case OpTypePointer:
+                    return LocationSpan(words, typeAt, constants, words[at + 3], depth + 1);
+                case OpTypeBool:
+                case OpTypeInt:
+                case OpTypeFloat:
+                    return 1;
+                case OpTypeVector:
+                    return typeAt.TryGetValue(words[at + 2], out int component) && (words[component] & 0xFFFF) != OpTypeBool
+                        && words[component + 2] == 64 && words[at + 3] > 2 ? 2 : 1;
+                case OpTypeMatrix:
+                case OpTypeArray:
+                    int element = LocationSpan(words, typeAt, constants, words[at + 2], depth + 1);
+                    uint length = (words[at] & 0xFFFF) == OpTypeMatrix ? words[at + 3]
+                        : constants.TryGetValue(words[at + 3], out uint count) ? count : 0;
+                    return element < 1 || length == 0 || length > MaxLocationSpan / (uint)element ? -1 : element * (int)length;
+                case OpTypeStruct:
+                    int total = 0;
+                    for (int m = 2; m < len; m++)
+                    {
+                        int member = LocationSpan(words, typeAt, constants, words[at + m], depth + 1);
+                        if (member < 1 || member > MaxLocationSpan - total)
+                            return -1;
+                        total += member;
+                    }
+                    return total;
+                default:
+                    return -1;
+            }
+        }
+
         /// <summary>
         /// Moves the built-ins a host cannot export onto user locations, in place. The word count never changes,
         /// so a capability that becomes unnecessary turns into a repeated Shader capability.
@@ -578,6 +619,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             Dictionary<uint, int> typeAt = new Dictionary<uint, int>();
             Dictionary<uint, uint> constants = new Dictionary<uint, uint>();
             bool layer = false;
+            bool memberLocations = false;
             for (int i = 5; i < count;)
             {
                 uint head = words[i];
@@ -613,7 +655,15 @@ namespace Brovan.Core.Emulation.OS.Windows
                     case OpMemberDecorate:
                         if (len >= 5 && words[i + 3] == DecorationBuiltIn && where.LocationOf(words[i + 4]) >= 0)
                             info.Left = true;
+                        else if (len >= 5 && words[i + 3] == DecorationLocation)
+                            memberLocations = true;
                         break;
+                    case OpTypeBool:
+                    case OpTypeInt:
+                    case OpTypeFloat:
+                    case OpTypeVector:
+                    case OpTypeMatrix:
+                    case OpTypeStruct:
                     case OpTypeArray:
                     case OpTypePointer:
                         typeAt[words[i + 1]] = i;
@@ -657,10 +707,14 @@ namespace Brovan.Core.Emulation.OS.Windows
                     continue;
                 }
 
+                if (memberLocations)
+                    info.Left = true;
                 foreach ((uint other, uint used) in locations)
                 {
-                    if (used >= (uint)location && used < (uint)(location + elements)
-                        && variables.TryGetValue(other, out (uint Storage, uint Type) o) && o.Storage == variable.Storage)
+                    if (!variables.TryGetValue(other, out (uint Storage, uint Type) o) || o.Storage != variable.Storage)
+                        continue;
+                    int span = LocationSpan(words, typeAt, constants, o.Type, 0);
+                    if (span < 1 || ((long)used < location + elements && (long)used + span > location))
                         info.Left = true;
                 }
 
@@ -702,6 +756,365 @@ namespace Brovan.Core.Emulation.OS.Windows
             }
 
             info.Relocated = moved != 0;
+        }
+
+        private const uint MaxSplitBound = 1u << 22;
+
+        // Members no instruction reaches are dropped. Null when the module has no such block or uses it another way.
+        public static uint[]? SplitBlockBuiltIns(uint* words, int count, in SpirvRelocation where)
+        {
+            if ((where.Clip < 0 && where.Cull < 0) || count < 5 || words[0] != Magic)
+                return null;
+            uint bound = words[3];
+            uint block = FindSplitBlock(words, count, where);
+            if (block == 0 || bound == 0 || bound > MaxSplitBound)
+                return null;
+
+            ulong[] typeIds = new ulong[(bound + 63) / 64];
+            ulong[] defined = new ulong[(bound + 63) / 64];
+            HashSet<uint> intTypes = new HashSet<uint>();
+            HashSet<uint> blockPointers = new HashSet<uint>();
+            Dictionary<uint, uint> constants = new Dictionary<uint, uint>();
+            List<(uint Id, uint Pointee, int At)> outputPointers = new List<(uint, uint, int)>();
+            List<int> memberDecorations = new List<int>();
+            List<int> entryPoints = new List<int>();
+            int blockAt = -1, variableAt = -1, firstFunction = count;
+            uint variable = 0;
+            for (int i = 5; i < count;)
+            {
+                uint head = words[i];
+                int len = (int)(head >> 16);
+                int op = (int)(head & 0xFFFF);
+                if (len == 0 || i + len > count || len < SpirvBounds.MinimumLength(op))
+                    return null;
+
+                bool inFunctions = i >= firstFunction;
+                uint id = SpirvBounds.DefinedId(words, i, len, op, len >= 3 && SpirvBounds.HasId(typeIds, words[i + 1]), inFunctions);
+                if (id != 0)
+                {
+                    if (id >= bound || SpirvBounds.HasId(defined, id))
+                        return null;
+                    defined[id >> 6] |= 1UL << (int)(id & 63);
+                    if (SpirvBounds.IsTypeDeclaration(op))
+                        typeIds[id >> 6] |= 1UL << (int)(id & 63);
+                }
+
+                switch (op)
+                {
+                    case OpMemberDecorate when words[i + 1] == block:
+                        memberDecorations.Add(i);
+                        break;
+                    case OpMemberDecorateString when words[i + 1] == block:
+                        return null;
+                    case OpGroupMemberDecorate:
+                        for (int j = 2; j < len; j += 2)
+                        {
+                            if (words[i + j] == block)
+                                return null;
+                        }
+                        break;
+                    case OpEntryPoint:
+                        entryPoints.Add(i);
+                        break;
+                    case OpTypeInt when words[i + 2] == 32:
+                        intTypes.Add(words[i + 1]);
+                        break;
+                    case OpTypeStruct when words[i + 1] == block:
+                        blockAt = i;
+                        break;
+                    case OpTypePointer:
+                        if (words[i + 3] == block)
+                            blockPointers.Add(words[i + 1]);
+                        else if (words[i + 2] == StorageOutput)
+                            outputPointers.Add((words[i + 1], words[i + 3], i));
+                        break;
+                    case OpConstant when len == 4 && intTypes.Contains(words[i + 1]):
+                        constants[words[i + 2]] = words[i + 3];
+                        break;
+                    case OpVariable when !inFunctions && blockPointers.Contains(words[i + 1]):
+                        if (variable != 0 || words[i + 3] != StorageOutput || len != 4)
+                            return null;
+                        variable = words[i + 2];
+                        variableAt = i;
+                        break;
+                    case OpFunction when !inFunctions:
+                        firstFunction = i;
+                        break;
+                }
+
+                i += len;
+            }
+
+            if (blockAt < 0 || variable == 0)
+                return null;
+
+            uint memberCount = (words[blockAt] >> 16) - 2;
+            uint[] builtIns = new uint[memberCount];
+            foreach (int at in memberDecorations)
+            {
+                uint member = words[at + 2];
+                if (member >= memberCount)
+                    return null;
+                if (words[at + 3] == DecorationBuiltIn && (words[at] >> 16) >= 5)
+                    builtIns[member] = words[at + 4] + 1;
+            }
+
+            uint first = memberCount;
+            while (first > 0 && IsDistance(builtIns[first - 1] - 1))
+                first--;
+            bool needed = false;
+            for (uint m = 0; m < memberCount; m++)
+            {
+                if (builtIns[m] == 0 || where.LocationOf(builtIns[m] - 1) < 0)
+                    continue;
+                if (m < first)
+                    return null;
+                needed = true;
+            }
+            if (!needed)
+                return null;
+
+            foreach (int at in memberDecorations)
+            {
+                uint decoration = words[at + 3];
+                if (words[at + 2] >= first && decoration != DecorationBuiltIn && decoration != DecorationInvariant)
+                    return null;
+            }
+
+            int entry = -1;
+            foreach (int at in entryPoints)
+            {
+                if (!EntryPointContains(words, at, (int)(words[at] >> 16), variable))
+                    continue;
+                if (entry >= 0)
+                    return null;
+                entry = at;
+            }
+            if (entry < 0)
+                return null;
+
+            bool[] used = new bool[memberCount];
+            int chains = 0;
+            for (int i = 5; i < count;)
+            {
+                int len = (int)(words[i] >> 16);
+                int op = (int)(words[i] & 0xFFFF);
+                if ((op == OpAccessChain || op == OpInBoundsAccessChain) && i >= firstFunction && words[i + 3] == variable)
+                {
+                    if (len < 5 || !constants.TryGetValue(words[i + 4], out uint member) || member >= memberCount)
+                        return null;
+                    used[member] = true;
+                    chains += member >= first ? 1 : 0;
+                }
+                else if (i != blockAt && i != variableAt && ReferencesBlock(words, i, len, op, block, variable, blockPointers, bound))
+                {
+                    return null;
+                }
+
+                i += len;
+            }
+
+            int moved = 0, decorationWords = 0;
+            for (uint m = first; m < memberCount; m++)
+                moved += used[m] ? 1 : 0;
+
+            uint[] split = new uint[memberCount];
+            uint[] splitPointer = new uint[memberCount];
+            bool[] newPointer = new bool[memberCount];
+            uint nextId = bound;
+            for (uint m = first; m < memberCount; m++)
+            {
+                if (!used[m])
+                    continue;
+                uint type = words[blockAt + 2 + m];
+                foreach ((uint pointerId, uint pointee, int at) in outputPointers)
+                {
+                    if (pointee == type && at < variableAt)
+                        splitPointer[m] = pointerId;
+                }
+                if (splitPointer[m] == 0)
+                {
+                    splitPointer[m] = nextId++;
+                    newPointer[m] = true;
+                }
+                split[m] = nextId++;
+            }
+
+            int entryLength = (int)(words[entry] >> 16) + moved;
+            if (entryLength > 0xFFFF || nextId > MaxSplitBound)
+                return null;
+
+            foreach (int at in memberDecorations)
+            {
+                if (words[at + 2] >= first && used[words[at + 2]])
+                    decorationWords += (int)(words[at] >> 16) - 1;
+            }
+
+            List<uint> result = new List<uint>(count + decorationWords + moved * 9 - chains);
+            for (int i = 0; i < 5; i++)
+                result.Add(words[i]);
+            result[3] = nextId;
+
+            bool decorated = false;
+            for (int i = 5; i < count;)
+            {
+                int len = (int)(words[i] >> 16);
+                int op = (int)(words[i] & 0xFFFF);
+                bool movedMember = (op == OpMemberDecorate || op == OpMemberName) && words[i + 1] == block && words[i + 2] >= first;
+                if (movedMember)
+                {
+                    if (op == OpMemberDecorate && !decorated)
+                    {
+                        decorated = true;
+                        foreach (int at in memberDecorations)
+                        {
+                            uint member = words[at + 2];
+                            if (member < first || !used[member])
+                                continue;
+                            int atLen = (int)(words[at] >> 16);
+                            result.Add(((uint)(atLen - 1) << 16) | (uint)OpDecorate);
+                            result.Add(split[member]);
+                            for (int j = 3; j < atLen; j++)
+                                result.Add(words[at + j]);
+                        }
+                    }
+                }
+                else if (i == entry)
+                {
+                    result.Add(((uint)entryLength << 16) | (uint)OpEntryPoint);
+                    for (int j = 1; j < len; j++)
+                        result.Add(words[i + j]);
+                    for (uint m = first; m < memberCount; m++)
+                    {
+                        if (split[m] != 0)
+                            result.Add(split[m]);
+                    }
+                }
+                else if (i == blockAt)
+                {
+                    result.Add(((2 + first) << 16) | (uint)OpTypeStruct);
+                    for (int j = 1; j < 2 + first; j++)
+                        result.Add(words[i + j]);
+                }
+                else if (i == variableAt)
+                {
+                    for (int j = 0; j < len; j++)
+                        result.Add(words[i + j]);
+                    for (uint m = first; m < memberCount; m++)
+                    {
+                        if (newPointer[m])
+                            Emit(result, OpTypePointer, splitPointer[m], StorageOutput, words[blockAt + 2 + m]);
+                    }
+                    for (uint m = first; m < memberCount; m++)
+                    {
+                        if (split[m] != 0)
+                            Emit(result, OpVariable, splitPointer[m], split[m], StorageOutput);
+                    }
+                }
+                else if ((op == OpAccessChain || op == OpInBoundsAccessChain) && i >= firstFunction && words[i + 3] == variable
+                    && constants[words[i + 4]] >= first)
+                {
+                    result.Add(((uint)(len - 1) << 16) | (uint)op);
+                    result.Add(words[i + 1]);
+                    result.Add(words[i + 2]);
+                    result.Add(split[constants[words[i + 4]]]);
+                    for (int j = 5; j < len; j++)
+                        result.Add(words[i + j]);
+                }
+                else
+                {
+                    for (int j = 0; j < len; j++)
+                        result.Add(words[i + j]);
+                }
+
+                i += len;
+            }
+
+            return result.ToArray();
+        }
+
+        // No allocation, so a module with nothing to split costs one walk of its declarations.
+        private static uint FindSplitBlock(uint* words, int count, in SpirvRelocation where)
+        {
+            uint block = 0;
+            for (int i = 5; i < count;)
+            {
+                uint head = words[i];
+                int len = (int)(head >> 16);
+                int op = (int)(head & 0xFFFF);
+                if (len == 0 || i + len > count || len < SpirvBounds.MinimumLength(op) || op == OpFunction)
+                    break;
+                if (op == OpMemberDecorate && len >= 5 && words[i + 3] == DecorationBuiltIn && IsDistance(words[i + 4])
+                    && where.LocationOf(words[i + 4]) >= 0)
+                {
+                    if (block != 0 && block != words[i + 1])
+                        return 0;
+                    block = words[i + 1];
+                }
+
+                i += len;
+            }
+
+            return block;
+        }
+
+        private static bool IsDistance(uint builtIn) => builtIn == BuiltInClipDistance || builtIn == BuiltInCullDistance;
+
+        // Debug, annotation and mode instructions name the block only as targets or hold no ids at all.
+        private static bool ReferencesBlock(uint* words, int i, int len, int op, uint block, uint variable, HashSet<uint> blockPointers, uint bound)
+        {
+            switch (op)
+            {
+                case OpSourceContinued:
+                case OpSource:
+                case OpSourceExtension:
+                case OpName:
+                case OpMemberName:
+                case OpString:
+                case OpLine:
+                case OpNoLine:
+                case OpModuleProcessed:
+                case OpExtension:
+                case OpExtInstImport:
+                case OpMemoryModel:
+                case OpCapability:
+                case OpEntryPoint:
+                case OpExecutionMode:
+                case OpExecutionModeId:
+                case OpDecorate:
+                case OpMemberDecorate:
+                case OpDecorateString:
+                case OpMemberDecorateString:
+                    return false;
+                case OpTypePointer when words[i + 3] == block:
+                    return false;
+            }
+
+            for (int w = 1; w < len; w++)
+            {
+                uint word = words[i + w];
+                if (SpirvBounds.IsLiteral(op, w))
+                    continue;
+                if (word == block || word == variable || word >= bound || blockPointers.Contains(word))
+                    return true;
+            }
+
+            return false;
+        }
+
+        private static bool EntryPointContains(uint* words, int at, int len, uint variable)
+        {
+            ReadOnlySpan<byte> name = new ReadOnlySpan<byte>(words + at + 3, (len - 3) * 4);
+            int end = name.IndexOf((byte)0);
+            if (end < 0)
+                return false;
+            for (int operand = at + 3 + end / 4 + 1; operand < at + len; operand++)
+            {
+                if (words[operand] == variable)
+                    return true;
+            }
+
+            return false;
         }
     }
 
