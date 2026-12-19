@@ -50,7 +50,7 @@
                     </LinearLayout>
                 </LinearLayout>
                 <LinearLayout style="@style/SettingsSwitchRow">
-                    <ImageView style="@style/SettingsRowIcon" android:src="@drawable/ic_row_gamepad" />
+                    <ImageView style="@style/SettingsRowIcon" android:src="@drawable/ic_row_vibration" />
                     <LinearLayout style="@style/SettingsSwitchText">
                         <TextView style="@style/SettingsRowTitle" android:text="@string/settings_rumble" />
                         <TextView style="@style/SettingsRowSummary" android:text="@string/settings_rumble_summary" />
@@ -70,7 +70,7 @@
                     </LinearLayout>
                 </LinearLayout>
                 <LinearLayout style="@style/SettingsIconRow">
-                    <ImageView style="@style/SettingsRowIcon" android:src="@drawable/ic_row_bolt" />
+                    <ImageView style="@style/SettingsRowIcon" android:src="@drawable/ic_row_x87" />
                     <LinearLayout style="@style/SettingsIconRowText">
                         <TextView style="@style/SettingsChoiceLabel" android:text="@string/settings_x87" />
                         <TextView android:id="@+id/x87" style="@style/SettingsChoiceValue" />
@@ -161,7 +161,7 @@
                 </LinearLayout>
                 <LinearLayout android:id="@+id/account_epic" style="@style/SettingsSwitchRow"
                     android:minHeight="56dp">
-                    <ImageView style="@style/SettingsRowIcon" android:src="@drawable/ic_row_network" />
+                    <ImageView style="@style/SettingsRowIcon" android:src="@drawable/ic_row_person" />
                     <LinearLayout style="@style/SettingsSwitchText">
                         <TextView style="@style/SettingsRowTitle" android:text="@string/account_epic" />
                         <TextView android:id="@+id/account_epic_summary" style="@style/SettingsRowSummary" />
