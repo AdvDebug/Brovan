@@ -110,6 +110,8 @@
     <string name="settings_jit_cache_summary">Reuse translated code on the next launch</string>
     <string name="settings_pipeline_cache">GPU pipeline cache</string>
     <string name="settings_pipeline_cache_summary">Reuse compiled graphics on the next launch, so games stutter less</string>
+    <string name="settings_background_compile">Compile in the background</string>
+    <string name="settings_background_compile_summary">New graphics can appear a moment late instead of the game pausing</string>
     <string name="settings_relax_vulkan">Vulkan compatibility</string>
     <string name="settings_relax_vulkan_summary">May enable unsupported GPU features</string>
     <string name="settings_sustained">Sustained performance</string>

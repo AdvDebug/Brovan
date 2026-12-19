@@ -122,6 +122,15 @@
                         style="@style/SettingsSwitch" android:contentDescription="@string/settings_pipeline_cache" />
                 </LinearLayout>
                 <LinearLayout style="@style/SettingsSwitchRow">
+                    <ImageView style="@style/SettingsRowIcon" android:src="@drawable/ic_row_background_compile" />
+                    <LinearLayout style="@style/SettingsSwitchText">
+                        <TextView style="@style/SettingsRowTitle" android:text="@string/settings_background_compile" />
+                        <TextView style="@style/SettingsRowSummary" android:text="@string/settings_background_compile_summary" />
+                    </LinearLayout>
+                    <com.google.android.material.materialswitch.MaterialSwitch android:id="@+id/background_compile"
+                        style="@style/SettingsSwitch" android:contentDescription="@string/settings_background_compile" />
+                </LinearLayout>
+                <LinearLayout style="@style/SettingsSwitchRow">
                     <ImageView style="@style/SettingsRowIcon" android:src="@drawable/ic_row_shader" />
                     <LinearLayout style="@style/SettingsSwitchText">
                         <TextView style="@style/SettingsRowTitle" android:text="@string/settings_relax_vulkan" />

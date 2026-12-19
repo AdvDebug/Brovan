@@ -301,6 +301,13 @@ namespace Brovan.Core.Emulation.OS.Windows
         private static readonly IntPtr Robustness2KhrName = Marshal.StringToHGlobalAnsi("VK_KHR_robustness2");
         private static readonly IntPtr Robustness2ExtName = Marshal.StringToHGlobalAnsi("VK_EXT_robustness2");
         private static readonly IntPtr TimelineSemaphoreName = Marshal.StringToHGlobalAnsi("VK_KHR_timeline_semaphore");
+        private static readonly IntPtr CacheControlName = Marshal.StringToHGlobalAnsi(CacheControlExtension);
+        private const string CacheControlExtension = "VK_EXT_pipeline_creation_cache_control";
+        private const uint StPipelineCreationCacheControlFeatures = (uint)BrovVulkConstants.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_CREATION_CACHE_CONTROL_FEATURES;
+        private static readonly int CacheControlFeature = BrovVulkLayout.MemberOffset["VkPhysicalDevicePipelineCreationCacheControlFeatures.pipelineCreationCacheControl"];
+        private static readonly int CacheControlFeaturesSize = BrovVulkLayout.StructSize["VkPhysicalDevicePipelineCreationCacheControlFeatures"];
+        private static readonly int Vulkan13CacheControl = BrovVulkLayout.MemberOffset["VkPhysicalDeviceVulkan13Features.pipelineCreationCacheControl"];
+        private static readonly int GraphicsBasePipelineIndex = BrovVulkLayout.MemberOffset["VkGraphicsPipelineCreateInfo.basePipelineIndex"];
 
         private static readonly string[] CoreFeatures = BuildCoreFeatures();
         private static readonly string[] Forced = ReadForced();
@@ -353,6 +360,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             public bool RobustImageAccess2;
             public bool NullDescriptor;
             public bool TimelineSemaphore;
+            public int CompilingProbes;
             public bool ServesDivisorExt;
             public uint MaxVertexAttribDivisor;
             public bool DivisorNonZeroFirstInstance;
@@ -889,6 +897,45 @@ namespace Brovan.Core.Emulation.OS.Windows
             EnsureExtension(st, createInfo, gaps.Robustness2Name, "VK_KHR_robustness2", "VK_EXT_robustness2");
         }
 
+        // Lets a pipeline create ask for a cached pipeline without compiling one. The core 1.3 struct is only filled when
+        // the guest chained it, because only the guest knows the API version it asked for.
+        internal static bool EnablePipelineCacheControl(GenState st, IntPtr physicalDevice, IntPtr createInfo)
+        {
+            DeviceGaps gaps = Gaps(physicalDevice);
+            bool extension = gaps.HostExtensions.ContainsKey(CacheControlExtension);
+            if ((gaps.ApiVersion < ApiVersion13 && !extension) || gaps.CompilingProbes >= CompilingProbesToStop)
+                return false;
+
+            byte* features = stackalloc byte[64];
+            HostFeatures(physicalDevice, StPipelineCreationCacheControlFeatures, features);
+            if (*(uint*)(features + CacheControlFeature) == 0)
+                return false;
+
+            for (IntPtr node = *(IntPtr*)((byte*)createInfo + DeviceCreateInfoPNext); node != IntPtr.Zero; node = *(IntPtr*)(node + VkOffsets.NodePNext))
+            {
+                switch (*(uint*)node)
+                {
+                    case StPhysicalDeviceVulkan13Features:
+                        *(uint*)(node + Vulkan13CacheControl) = 1;
+                        return true;
+                    case StPipelineCreationCacheControlFeatures:
+                        *(uint*)(node + CacheControlFeature) = 1;
+                        return true;
+                }
+            }
+
+            if (!extension)
+                return false;
+
+            IntPtr added = st.Alloc(CacheControlFeaturesSize);
+            *(uint*)added = StPipelineCreationCacheControlFeatures;
+            *(IntPtr*)(added + VkOffsets.NodePNext) = *(IntPtr*)((byte*)createInfo + DeviceCreateInfoPNext);
+            *(uint*)(added + CacheControlFeature) = 1;
+            *(IntPtr*)((byte*)createInfo + DeviceCreateInfoPNext) = added;
+            EnsureExtension(st, createInfo, CacheControlName, CacheControlExtension);
+            return true;
+        }
+
         internal static void EnsureExtension(GenState st, IntPtr createInfo, IntPtr name, params string[] equivalent)
         {
             foreach (string enabled in equivalent)
@@ -1394,6 +1441,111 @@ namespace Brovan.Core.Emulation.OS.Windows
             }
 
             return false;
+        }
+
+        private const ulong NotDeferredFlags = BrovVulkConstants.VK_PIPELINE_CREATE_LIBRARY_BIT_KHR
+            | BrovVulkConstants.VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT | BrovVulkConstants.VK_PIPELINE_CREATE_EARLY_RETURN_ON_FAILURE_BIT
+            | BrovVulkConstants.VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR | BrovVulkConstants.VK_PIPELINE_CREATE_CAPTURE_INTERNAL_REPRESENTATIONS_BIT_KHR
+            | BrovVulkConstants.VK_PIPELINE_CREATE_INDIRECT_BINDABLE_BIT_NV | 0xFFFFFFFF00000000UL;
+
+        // Three probes that took compile time make a device stop probing. One slow probe can be the host scheduler.
+        private const double CompilingProbeMilliseconds = 4;
+        private const int CompilingProbesToStop = 3;
+
+        internal static bool CanDeferPipelines(GenState st, IntPtr device, IntPtr cache, IntPtr createInfos, uint count, int stride, int flagsOffset)
+        {
+            if (!st.BackgroundCompile || count == 0
+                || !st.HasPipelineCacheControl(device) || (st.DeviceStandIns(device) & HostCpuDeviceBit) != 0
+                || !CanParkPipelines(st, cache, createInfos, count, stride, flagsOffset))
+                return false;
+            if (!st.Parks.HasDetachedRoom)
+            {
+                BrovVulkParks.NoteDetachedFull();
+                return false;
+            }
+
+            // The misses move to the front of the array, so an index into it would name another create info.
+            for (uint i = 0; i < count; i++)
+            {
+                IntPtr info = createInfos + (int)(i * (uint)stride);
+                ulong flags = PipelineCreateFlags(info, flagsOffset);
+                if ((flags & NotDeferredFlags) != 0 || LinksLibraries(info)
+                    || ((flags & BrovVulkConstants.VK_PIPELINE_CREATE_DERIVATIVE_BIT) != 0 && *(int*)(info + GraphicsBasePipelineIndex) != -1))
+                    return false;
+            }
+
+            return true;
+        }
+
+        // Returns how many pipelines the driver could not give from its cache, with their create infos moved to the
+        // front in order, or uint.MaxValue when the guest's call goes on as usual.
+        internal static uint ProbePipelines(GenState st, IntPtr device, IntPtr cache, uint count, IntPtr createInfos, IntPtr pipelines, int stride, int flagsOffset)
+        {
+            const ulong ask = BrovVulkConstants.VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT;
+            for (uint i = 0; i < count; i++)
+                SetPipelineCreateFlags(createInfos + (int)(i * (uint)stride), flagsOffset, ask, true);
+            long start = System.Diagnostics.Stopwatch.GetTimestamp();
+            int rr = (int)BrovVulkApi.vkCreateGraphicsPipelines(device, cache, count, createInfos, IntPtr.Zero, pipelines);
+            double took = System.Diagnostics.Stopwatch.GetElapsedTime(start).TotalMilliseconds;
+            for (uint i = 0; i < count; i++)
+                SetPipelineCreateFlags(createInfos + (int)(i * (uint)stride), flagsOffset, ask, false);
+
+            IntPtr* results = (IntPtr*)pipelines;
+            uint missed = 0;
+            for (uint k = 0; k < count; k++)
+            {
+                if (results[k] == IntPtr.Zero)
+                    missed++;
+            }
+
+            if (rr == BrovVulkConstants.VK_SUCCESS && missed == 0)
+            {
+                DeviceGaps? gaps = st.DeviceGapsOf(device);
+                if (gaps != null && took > CompilingProbeMilliseconds * count && ++gaps.CompilingProbes >= CompilingProbesToStop)
+                {
+                    st.SetPipelineCacheControl(device, false);
+                    Utils.LogError("[BrovVulk] the driver compiles pipelines it was asked not to compile, so pipelines compile in the foreground.");
+                }
+                return 0;
+            }
+
+            if (rr != BrovVulkConstants.VK_PIPELINE_COMPILE_REQUIRED || missed == 0)
+            {
+                for (uint k = 0; k < count; k++)
+                {
+                    if (results[k] != IntPtr.Zero)
+                        BrovVulkApi.vkDestroyPipeline(device, results[k], IntPtr.Zero);
+                    results[k] = IntPtr.Zero;
+                }
+                return uint.MaxValue;
+            }
+
+            for (uint k = 0, j = 0; k < count; k++)
+            {
+                if (results[k] != IntPtr.Zero)
+                    continue;
+                if (j != k)
+                    Buffer.MemoryCopy((void*)(createInfos + (int)(k * (uint)stride)), (void*)(createInfos + (int)(j * (uint)stride)), stride, stride);
+                j++;
+            }
+
+            return missed;
+        }
+
+        private static void SetPipelineCreateFlags(IntPtr info, int flagsOffset, ulong bits, bool set)
+        {
+            for (IntPtr node = *(IntPtr*)(info + VkOffsets.NodePNext); node != IntPtr.Zero; node = *(IntPtr*)(node + VkOffsets.NodePNext))
+            {
+                if (*(int*)node == BrovVulkConstants.VK_STRUCTURE_TYPE_PIPELINE_CREATE_FLAGS_2_CREATE_INFO)
+                {
+                    ulong* flags2 = (ulong*)(node + VkOffsets.CreateFlags2);
+                    *flags2 = set ? *flags2 | bits : *flags2 & ~bits;
+                    return;
+                }
+            }
+
+            uint* flags = (uint*)(info + flagsOffset);
+            *flags = set ? *flags | (uint)bits : *flags & ~(uint)bits;
         }
 
         internal static void FinishPipelines(GenState st, IntPtr device, IntPtr cache, IntPtr pipelines, int result)

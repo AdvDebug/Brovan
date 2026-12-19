@@ -157,6 +157,11 @@
                         <TextView style="@style/SettingsRowSummary" android:text="@string/settings_pipeline_cache_summary" />
                     </LinearLayout>
                     <LinearLayout style="@style/SettingsChoiceRow.Group">
+                        <TextView style="@style/SettingsChoiceLabel" android:text="@string/settings_background_compile" />
+                        <TextView android:id="@+id/profile_background_compile" style="@style/SettingsChoiceValue" />
+                        <TextView style="@style/SettingsRowSummary" android:text="@string/settings_background_compile_summary" />
+                    </LinearLayout>
+                    <LinearLayout style="@style/SettingsChoiceRow.Group">
                         <TextView style="@style/SettingsChoiceLabel" android:text="@string/settings_relax_vulkan" />
                         <TextView android:id="@+id/profile_vulkan" style="@style/SettingsChoiceValue" />
                         <TextView style="@style/SettingsRowSummary" android:text="@string/settings_relax_vulkan_summary" />

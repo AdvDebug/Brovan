@@ -158,6 +158,10 @@ namespace Brovan.Core.Settings
             Help = "Keep the GPU pipelines a program compiles on disk, so its later launches do not compile them again.")]
         public bool PipelineCache { get; set; } = true;
 
+        [Setting("graphics.background-compile", SettingCategory.Graphics, Cli = "--background-compile", CliNegated = "--no-background-compile",
+            Help = "Compile new GPU pipelines in the background instead of making the program wait. What they draw appears a few frames later.")]
+        public bool BackgroundCompile { get; set; } = true;
+
         [Setting("graphics.d3d", SettingCategory.Graphics,
             Help = "Where Direct3D 8 to 11 comes from when DXVK is installed. Auto picks per program: Windows for programs that use Direct2D or DirectComposition, DXVK otherwise. Windows draws Direct3D in software.")]
         public Direct3DRuntime Direct3D { get; set; }

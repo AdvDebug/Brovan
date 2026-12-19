@@ -2428,6 +2428,7 @@ namespace Brovan.EmulationMenu
                     Contain = Settings.Contain,
                     X87 = Settings.X87,
                     PipelineCache = Settings.PipelineCache,
+                    BackgroundCompile = Settings.BackgroundCompile,
                     Smp = Settings.Smp,
                     SmpWorkers = Settings.Cores,
                     GuestKernel = Settings.GuestKernel,

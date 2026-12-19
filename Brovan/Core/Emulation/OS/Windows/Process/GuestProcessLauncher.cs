@@ -1275,6 +1275,9 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (!Instance.Settings.PipelineCache)
                 Arguments.Add("--no-pipeline-cache");
 
+            if (!Instance.Settings.BackgroundCompile)
+                Arguments.Add("--no-background-compile");
+
             if (!UnicornCodeCache.Enabled)
                 Arguments.Add("--no-jit-cache");
             else if (!string.IsNullOrEmpty(UnicornCodeCache.CacheDirectory))

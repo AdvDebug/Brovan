@@ -89,6 +89,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             internal object PendingPipelines;
             internal HostCallState State;
             internal bool DeviceGone;
+            internal bool Detached;
 
             protected HostCall(GenState st, IntPtr device) : base(st, device)
             {
@@ -99,6 +100,13 @@ namespace Brovan.Core.Emulation.OS.Windows
             internal abstract int RunHost();
 
             internal abstract void DestroyResults();
+
+            internal abstract IntPtr TakeResult(int index);
+
+            // Gives a detached call's results their owners. What it leaves untaken is destroyed.
+            internal virtual void Apply(GenState st)
+            {
+            }
 
             internal abstract int Finish(GenBuf w, GenState st, IGuestMemory inst);
 
@@ -296,13 +304,19 @@ namespace Brovan.Core.Emulation.OS.Windows
         private int _deferredCount;
 
         private readonly Queue<HostCall> _hostQueue = new Queue<HostCall>();
+        // A guest thread waits on every parked call, so the threads take those before any detached call.
+        private readonly Queue<HostCall> _detachedQueue = new Queue<HostCall>();
         private readonly Stack<GenArena> _freeArenas = new Stack<GenArena>();
         private int _hostThreads;
         private int _hostIdle;
         private int _lentArenas;
+        private int _detachedArenas;
+        private readonly List<HostCall> _detached = new List<HostCall>();
+        private int _finishedDetached;
         private bool _closed;
 
         // Used only under BrovVulkDevice.Lock.
+        private readonly List<HostCall> _applying = new List<HostCall>();
         private bool _canPark;
         private Task _rerun;
         private Call _parked;
@@ -706,6 +720,21 @@ namespace Brovan.Core.Emulation.OS.Windows
             }
         }
 
+        // A detached call reads its inputs only while it runs. The device and instance stay pinned until it is applied.
+        private List<DeferredDestroy> ReleaseInputPinsLocked(HostCall call)
+        {
+            List<(IntPtr Handle, string Type)> inputs = null;
+            for (int i = call.Pins.Count - 1; i >= 0; i--)
+            {
+                if (call.Pins[i].Type == "VkDevice" || call.Pins[i].Type == "VkInstance")
+                    continue;
+                (inputs ??= new List<(IntPtr, string)>()).Add(call.Pins[i]);
+                call.Pins.RemoveAt(i);
+            }
+
+            return inputs == null ? null : Unpin(inputs);
+        }
+
         // A parked wait still reads the handle, so its destroy runs when the wait lets go of it.
         internal bool TryDeferDestroy(uint command, string type, IntPtr parent, IntPtr handle)
         {
@@ -722,6 +751,11 @@ namespace Brovan.Core.Emulation.OS.Windows
                 if (type == "VkDevice")
                 {
                     foreach (HostCall queued in _hostQueue)
+                    {
+                        if (queued.Device == handle)
+                            queued.DeviceGone = true;
+                    }
+                    foreach (HostCall queued in _detachedQueue)
                     {
                         if (queued.Device == handle)
                             queued.DeviceGone = true;
@@ -758,12 +792,15 @@ namespace Brovan.Core.Emulation.OS.Windows
         {
             arena.FreeCallAllocs();
             lock (_lock)
-                ReturnArenaLocked(arena);
+                ReturnArenaLocked(arena, false);
         }
 
-        private void ReturnArenaLocked(GenArena arena)
+        private void ReturnArenaLocked(GenArena arena, bool detached)
         {
-            _lentArenas--;
+            if (detached)
+                _detachedArenas--;
+            else
+                _lentArenas--;
             if (_freeArenas.Count < MemoryBudget.VulkanHostCallThreads)
                 _freeArenas.Push(arena);
             else
@@ -785,8 +822,142 @@ namespace Brovan.Core.Emulation.OS.Windows
             get
             {
                 lock (_lock)
-                    return _hostQueue.Count != 0 || _hostIdle != _hostThreads;
+                    return _hostQueue.Count != 0 || _detachedQueue.Count != 0 || _hostIdle != _hostThreads || _detached.Count != 0;
             }
+        }
+
+        // A detached call has an arena of its own, so a burst of them never takes the arenas that parks need.
+        internal bool HasDetachedRoom
+        {
+            get
+            {
+                lock (_lock)
+                    return !_closed && _detachedArenas < MemoryBudget.VulkanDetachedHostCalls;
+            }
+        }
+
+        // The guest does not wait for a detached call. Its results are applied under BrovVulkDevice.Lock between commands.
+        internal bool TryStartDetached(GenState st, HostCall call, uint command)
+        {
+            if (!st.HasBorrowedArena)
+                return false;
+
+            lock (_lock)
+            {
+                if (_closed || _detachedArenas >= MemoryBudget.VulkanDetachedHostCalls)
+                {
+                    Stats.Fallback(_closed ? FallbackReason.Closed : FallbackReason.DetachedFull);
+                    return false;
+                }
+
+                call.Owner = this;
+                call.Command = command;
+                call.Detached = true;
+                st.DetachHostCallContext(call);
+                _lentArenas--;
+                _detachedArenas++;
+                call.Pins.Add((call.Device, "VkDevice"));
+                IntPtr instance = st.InstanceOfDevice(call.Device);
+                if (instance != IntPtr.Zero)
+                    call.Pins.Add((instance, "VkInstance"));
+                call.Finished = false;
+                call.Result = 0;
+                call.Done = new TaskCompletionSource<Call>(call);
+                call.State = HostCallState.Queued;
+                Pin(call);
+                _detached.Add(call);
+                EnqueueLocked(call, startThread: true);
+            }
+
+            Stats.Detach();
+            return true;
+        }
+
+        // Under BrovVulkDevice.Lock, for a use that cannot go on without the call's results.
+        internal void WaitDetached(HostCall call)
+        {
+            bool run = false;
+            bool deviceGone = false;
+            lock (_lock)
+            {
+                if (call.State == HostCallState.Queued)
+                {
+                    int count = _detachedQueue.Count;
+                    for (int i = 0; i < count; i++)
+                    {
+                        HostCall next = _detachedQueue.Dequeue();
+                        if (next != call)
+                            _detachedQueue.Enqueue(next);
+                    }
+
+                    call.State = HostCallState.Running;
+                    deviceGone = call.DeviceGone;
+                    run = true;
+                }
+                else
+                {
+                    while (call.State == HostCallState.Running)
+                        Monitor.Wait(_lock);
+                }
+            }
+
+            if (run)
+                RunHostCall(call, deviceGone);
+            Stats.DetachedWait();
+        }
+
+        // Under BrovVulkDevice.Lock. The device and instance pins hold until the results have owners.
+        internal void ApplyFinished(GenState st)
+        {
+            if (Volatile.Read(ref _finishedDetached) == 0)
+                return;
+
+            lock (_lock)
+            {
+                for (int i = 0; i < _detached.Count; i++)
+                {
+                    HostCall call = _detached[i];
+                    if (call.State != HostCallState.Finished)
+                        continue;
+
+                    call.State = HostCallState.Taken;
+                    _applying.Add(call);
+                    _detached.RemoveAt(i--);
+                }
+
+                _finishedDetached -= _applying.Count;
+            }
+
+            foreach (HostCall call in _applying)
+            {
+                try
+                {
+                    call.Apply(st);
+                }
+                catch (Exception ex)
+                {
+                    Utils.LogError($"[BrovVulk] the results of a detached host call could not be applied: {ex.Message}");
+                }
+                finally
+                {
+                    try
+                    {
+                        call.DestroyResults();
+                    }
+                    catch (Exception ex)
+                    {
+                        Utils.LogError($"[BrovVulk] a detached host call could not destroy its unclaimed results: {ex.Message}");
+                    }
+
+                    List<DeferredDestroy> due;
+                    lock (_lock)
+                        due = UnpinHostCall(call);
+                    RunDestroys(due);
+                    Stats.Apply();
+                }
+            }
+
+            _applying.Clear();
         }
 
         // The prepare of a command in ParkedHostCalls has run in a borrowed arena. False runs the command in place.
@@ -837,8 +1008,8 @@ namespace Brovan.Core.Emulation.OS.Windows
         // A woken thread counts as idle until it takes the lock again, so a thread starts while the queue outnumbers them.
         private void EnqueueLocked(HostCall call, bool startThread)
         {
-            _hostQueue.Enqueue(call);
-            if (startThread && _hostQueue.Count > _hostIdle && _hostThreads < MemoryBudget.VulkanHostCallThreads)
+            (call.Detached ? _detachedQueue : _hostQueue).Enqueue(call);
+            if (startThread && _hostQueue.Count + _detachedQueue.Count > _hostIdle && _hostThreads < MemoryBudget.VulkanHostCallThreads)
             {
                 _hostThreads++;
                 Thread host = new Thread(HostCallLoop, BinaryEmulator.SchedulerThreadStackSize) { IsBackground = true, Name = "BrovVulk host call" };
@@ -857,7 +1028,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 bool deviceGone;
                 lock (_lock)
                 {
-                    while (_hostQueue.Count == 0)
+                    while (_hostQueue.Count == 0 && _detachedQueue.Count == 0)
                     {
                         if (_closed)
                         {
@@ -871,7 +1042,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                         _hostIdle--;
                     }
 
-                    call = _hostQueue.Dequeue();
+                    call = _hostQueue.Count != 0 ? _hostQueue.Dequeue() : _detachedQueue.Dequeue();
                     drop = call.State == HostCallState.Abandoned;
                     if (!drop)
                         call.State = HostCallState.Running;
@@ -884,42 +1055,55 @@ namespace Brovan.Core.Emulation.OS.Windows
                     continue;
                 }
 
-                int rr = BrovVulkConstants.VK_ERROR_DEVICE_LOST;
-                try
-                {
-                    if (!deviceGone)
-                        rr = call.RunHost();
-                }
-                catch (Exception ex)
-                {
-                    Utils.LogError($"[BrovVulk] parked host call failed: {ex.Message}");
-                    rr = BrovVulkConstants.VK_ERROR_INITIALIZATION_FAILED;
-                }
-
-                DestroyTemporaryModules(call);
-                GenArena arena = call.Arena;
-                call.Arena = null;
-                arena?.FreeCallAllocs();
-
-                bool abandoned;
-                lock (_lock)
-                {
-                    if (arena != null)
-                        ReturnArenaLocked(arena);
-                    call.Result = rr;
-                    call.Finished = true;
-                    abandoned = call.State == HostCallState.Abandoned;
-                    if (!abandoned)
-                        call.State = HostCallState.Finished;
-                    Monitor.PulseAll(_lock);
-                }
-
-                if (abandoned)
-                    RunDestroys(DropAbandoned(call));
-
-                call.Done.TrySetResult(call);
-                call.Wake?.Bump();
+                RunHostCall(call, deviceGone);
             }
+        }
+
+        private void RunHostCall(HostCall call, bool deviceGone)
+        {
+            int rr = BrovVulkConstants.VK_ERROR_DEVICE_LOST;
+            try
+            {
+                if (!deviceGone)
+                    rr = call.RunHost();
+            }
+            catch (Exception ex)
+            {
+                Utils.LogError($"[BrovVulk] parked host call failed: {ex.Message}");
+                rr = BrovVulkConstants.VK_ERROR_INITIALIZATION_FAILED;
+            }
+
+            DestroyTemporaryModules(call);
+            GenArena arena = call.Arena;
+            call.Arena = null;
+            arena?.FreeCallAllocs();
+
+            bool abandoned;
+            List<DeferredDestroy> inputsDue = null;
+            lock (_lock)
+            {
+                if (call.Detached)
+                    inputsDue = ReleaseInputPinsLocked(call);
+                if (arena != null)
+                    ReturnArenaLocked(arena, call.Detached);
+                call.Result = rr;
+                call.Finished = true;
+                abandoned = call.State == HostCallState.Abandoned;
+                if (!abandoned)
+                {
+                    call.State = HostCallState.Finished;
+                    if (call.Detached)
+                        Volatile.Write(ref _finishedDetached, _finishedDetached + 1);
+                }
+                Monitor.PulseAll(_lock);
+            }
+
+            RunDestroys(inputsDue);
+            if (abandoned)
+                RunDestroys(DropAbandoned(call));
+
+            call.Done.TrySetResult(call);
+            call.Wake?.Bump();
         }
 
         private static void DestroyTemporaryModules(HostCall call)
@@ -947,12 +1131,17 @@ namespace Brovan.Core.Emulation.OS.Windows
                         break;
                     case HostCallState.Armed:
                     case HostCallState.Finished:
+                        if (call.State == HostCallState.Finished && call.Detached)
+                            Volatile.Write(ref _finishedDetached, _finishedDetached - 1);
                         call.State = HostCallState.Abandoned;
                         EnqueueLocked(call, startThread: false);
                         break;
                     default:
                         return;
                 }
+
+                if (call.Detached)
+                    _detached.Remove(call);
             }
 
             Stats.Abandon();
@@ -995,7 +1184,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             lock (_lock)
             {
                 if (arena != null)
-                    ReturnArenaLocked(arena);
+                    ReturnArenaLocked(arena, call.Detached);
                 return UnpinHostCall(call);
             }
         }
@@ -1047,6 +1236,14 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         internal static void ReportStats() => Stats.Report();
 
+        internal static void NoteProbe(uint hits, uint misses) => Stats.Probe(hits, misses);
+
+        internal static void NotePendingBind() => Stats.PendingBind();
+
+        internal static void NoteSkippedDraw() => Stats.SkippedDraw();
+
+        internal static void NoteDetachedFull() => Stats.Fallback(FallbackReason.DetachedFull);
+
         internal bool IsPinned(IntPtr handle, string type)
         {
             if (Volatile.Read(ref _pinnedHandles) == 0)
@@ -1067,12 +1264,31 @@ namespace Brovan.Core.Emulation.OS.Windows
                     if (queued.State == HostCallState.Queued)
                         queued.State = HostCallState.Abandoned;
                 }
+                foreach (HostCall queued in _detachedQueue)
+                {
+                    if (queued.State == HostCallState.Queued)
+                        queued.State = HostCallState.Abandoned;
+                }
 
-                if (_hostThreads == 0 && _hostQueue.Count != 0)
+                if (_hostThreads == 0 && _hostQueue.Count + _detachedQueue.Count != 0)
                 {
                     orphans = new List<HostCall>(_hostQueue);
+                    orphans.AddRange(_detachedQueue);
                     _hostQueue.Clear();
+                    _detachedQueue.Clear();
                 }
+
+                // Nothing applies a detached call after this, so a finished one goes now and a running one when it ends.
+                foreach (HostCall detached in _detached)
+                {
+                    if (detached.State == HostCallState.Finished)
+                        (orphans ??= new List<HostCall>()).Add(detached);
+                    if (detached.State == HostCallState.Finished || detached.State == HostCallState.Running)
+                        detached.State = HostCallState.Abandoned;
+                }
+
+                _detached.Clear();
+                Volatile.Write(ref _finishedDetached, 0);
             }
 
             if (orphans != null)
@@ -1106,7 +1322,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                     return true;
             }
 
-            return _hostQueue.Count != 0 || _hostIdle != _hostThreads;
+            return _hostQueue.Count != 0 || _detachedQueue.Count != 0 || _hostIdle != _hostThreads;
         }
 
         private enum FallbackReason
@@ -1120,6 +1336,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             HostNoPark,
             NoArena,
             Closed,
+            DetachedFull,
         }
 
         private static class Stats
@@ -1134,6 +1351,13 @@ namespace Brovan.Core.Emulation.OS.Windows
             private static long _hostParks;
             private static long _hostTakes;
             private static long _abandons;
+            private static long _detaches;
+            private static long _applies;
+            private static long _detachedWaits;
+            private static long _probeHits;
+            private static long _probeMisses;
+            private static long _pendingBinds;
+            private static long _skippedDraws;
 
             internal static void Park() => Count(ref _parks);
 
@@ -1149,6 +1373,26 @@ namespace Brovan.Core.Emulation.OS.Windows
             }
 
             internal static void Rearm() => Count(ref _rearms);
+
+            internal static void Detach() => Count(ref _detaches);
+
+            internal static void Apply() => Count(ref _applies);
+
+            internal static void DetachedWait() => Count(ref _detachedWaits);
+
+            internal static void PendingBind() => Count(ref _pendingBinds);
+
+            internal static void SkippedDraw() => Count(ref _skippedDraws);
+
+            internal static void Probe(uint hits, uint misses)
+            {
+                if (!Log.Enabled)
+                    return;
+
+                _probeHits += hits;
+                _probeMisses += misses;
+                Log.Tick();
+            }
 
             internal static void Consume() => Count(ref _consumes);
 
@@ -1175,7 +1419,10 @@ namespace Brovan.Core.Emulation.OS.Windows
             {
                 sb.Append(" waits: parks=").Append(_parks).Append(" rearms=").Append(_rearms).Append(" consumes=").Append(_consumes)
                   .Append(" | host calls: parks=").Append(_hostParks).Append(" takes=").Append(_hostTakes)
-                  .Append(" abandons=").Append(Volatile.Read(ref _abandons)).Append(" | deferredDestroys=").Append(_defers).Append(" | not parked:");
+                  .Append(" abandons=").Append(Volatile.Read(ref _abandons))
+                  .Append(" | detached: starts=").Append(_detaches).Append(" applies=").Append(_applies).Append(" waits=").Append(_detachedWaits)
+                  .Append(" probeHits=").Append(_probeHits).Append(" probeMisses=").Append(_probeMisses)
+                  .Append(" pendingBinds=").Append(_pendingBinds).Append(" skippedDraws=").Append(_skippedDraws).Append(" | deferredDestroys=").Append(_defers).Append(" | not parked:");
                 for (int i = 0; i < Fallbacks.Length; i++)
                     sb.Append(' ').Append((FallbackReason)i).Append('=').Append(Fallbacks[i]);
             }

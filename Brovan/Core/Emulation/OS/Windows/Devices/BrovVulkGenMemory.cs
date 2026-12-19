@@ -101,6 +101,9 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             bool win32Memory = EnablesExtension(ci, ExternalMemoryWin32Name);
             int standIns = VulkanStandIns.StripDeviceFeatures(st, pd, ci);
+            // Generated commands run the bound pipeline with no draw this layer could leave out.
+            bool cacheControl = st.BackgroundCompile && !EnablesExtension(ci, "VK_NV_device_generated_commands")
+                && VulkanStandIns.EnablePipelineCacheControl(st, pd, ci);
 
             bool importCapable = DeviceSupportsHostImport(pd, st);
             if (importCapable)
@@ -141,6 +144,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             st.SetDevicePhysical(device, pd);
             st.SetDeviceStandIns(device, standIns);
+            st.SetPipelineCacheControl(device, cacheControl);
             if (win32Memory)
                 st.EnableWin32Memory(device, ExternalMemoryWin32.LoadDevice(device));
 

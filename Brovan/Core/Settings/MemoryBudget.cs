@@ -85,6 +85,9 @@ namespace Brovan.Core.Settings
 
         public static int VulkanHostCallQueue { get; private set; }
 
+        // Host calls the guest does not wait for, each holding a 1 MB arena while it is queued and while it runs.
+        public static int VulkanDetachedHostCalls { get; private set; }
+
         public static int VulkanRetiredReleases { get; private set; }
 
         public static long VulkanHeldDescriptors { get; private set; }
@@ -304,6 +307,7 @@ namespace Brovan.Core.Settings
             SharedObjectWaitsPerSlot = (int)Pick(Off: 4096, Minimal: 4096, Medium: 2048, High: 1024, Aggressive: 512);
             VulkanHostCallThreads = (int)Pick(Off: 4, Minimal: 4, Medium: 3, High: 2, Aggressive: 1);
             VulkanHostCallQueue = (int)Pick(Off: 16, Minimal: 16, Medium: 8, High: 4, Aggressive: 2);
+            VulkanDetachedHostCalls = (int)Pick(Off: 32, Minimal: 24, Medium: 16, High: 12, Aggressive: 8);
             VulkanRetiredReleases = (int)Pick(Off: 65536, Minimal: 32768, Medium: 16384, High: 8192, Aggressive: 4096);
             VulkanHeldDescriptors = (long)Pick(Off: 4194304, Minimal: 4194304, Medium: 2097152, High: 1048576, Aggressive: 524288);
             VulkanRetainedBytes = (long)Megabytes(Pick(Off: 64, Minimal: 48, Medium: 32, High: 16, Aggressive: 8));

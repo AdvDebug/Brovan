@@ -712,6 +712,8 @@ namespace Brovan.Generators
 
         private static readonly Dictionary<string, string> ParkClasses = new Dictionary<string, string>();
 
+        private static readonly HashSet<string> DeferredPipelineCreates = new HashSet<string> { "vkCreateGraphicsPipelines" };
+
         // These extensions bypass CPU shader or resource checks.
         private static readonly HashSet<string> CpuWithheldNames = new HashSet<string>(StringComparer.Ordinal)
         {
@@ -1686,6 +1688,34 @@ namespace Brovan.Generators
                 + StructId[type] + "], BrovVulkLayout.MemberOffset[\"" + type + ".flags\"])";
         }
 
+        // The probe, the bind check and the apply are written for graphics pipelines, and the apply does only what the
+        // post list below does, so any other create or any other post hook is refused here.
+        private static readonly string[] DeferredPostLines =
+        {
+            "VulkanStandIns.FinishPipelines(", "st.Register(", "st.NotePipelines(",
+        };
+
+        private static string PipelineDeferral(Command c, int id, string cls, string missedArgs, string results, List<string> post)
+        {
+            int infoIdx = c.Params.FindIndex(x => x.Type.EndsWith("PipelineCreateInfo", StringComparison.Ordinal) && StructId.ContainsKey(x.Type));
+            int countIdx = c.Params.FindIndex(x => x.Name == "createInfoCount");
+            string cache = Arg(c, "pipelineCache");
+            bool postFits = post.TrueForAll(line => Array.Exists(DeferredPostLines, known => line.Contains(known)));
+            if (c.Name != "vkCreateGraphicsPipelines" || !postFits || infoIdx < 0 || countIdx < 0 || cache == null || results == null)
+                return "#error BrovVulk: " + c.Name + " is in DeferredPipelineCreates but has a shape the deferral cannot carry.\n";
+
+            string type = c.Params[infoIdx].Type;
+            string shape = "BrovVulkStructMeta.Sizes[" + StructId[type] + "], BrovVulkLayout.MemberOffset[\"" + type + ".flags\"]";
+            string infos = "p" + infoIdx;
+            string count = "p" + countIdx;
+            return "                if (st.HasBorrowedArena && VulkanStandIns.CanDeferPipelines(st, p0, " + cache + ", " + infos + ", " + count + ", " + shape + "))\n"
+                + "                {\n"
+                + "                    uint deferMissed = VulkanStandIns.ProbePipelines(st, p0, " + cache + ", " + count + ", " + infos + ", " + results + ", " + shape + ");\n"
+                + "                    if (deferMissed != uint.MaxValue)\n"
+                + "                        return st.DeferPipelines(w, deferMissed == 0 ? null : new " + cls + "(st" + missedArgs + "), p0, p0Id, " + cache + ", " + count + ", " + results + ", " + id + "u);\n"
+                + "                }\n";
+        }
+
         // Finish runs the checks and the registration when the syscall runs again. The rebuilt structures live only
         // until the host call ends, so Finish declares no local for them.
         private static string EmitParkedHostCall(Model m, Command c, int id, string condition, bool fits, List<string> check, List<string> post)
@@ -1699,6 +1729,9 @@ namespace Brovan.Generators
             StringBuilder fields = new StringBuilder();
             StringBuilder ctorParams = new StringBuilder();
             StringBuilder ctorArgs = new StringBuilder();
+            StringBuilder missedArgs = new StringBuilder();
+            string resultsLocal = null;
+            int countIdx = c.Params.FindIndex(x => x.Name == "createInfoCount");
             StringBuilder ctorBody = new StringBuilder();
             StringBuilder decls = new StringBuilder();
             List<string> runArgs = new List<string>();
@@ -1715,6 +1748,7 @@ namespace Brovan.Generators
                     fields.Append("            private readonly uint _").Append(local).Append("Id;\n");
                     ctorParams.Append(", System.IntPtr ").Append(local).Append(", uint ").Append(local).Append("Id");
                     ctorArgs.Append(", ").Append(local).Append(", ").Append(local).Append("Id");
+                    missedArgs.Append(", ").Append(local).Append(", ").Append(local).Append("Id");
                     ctorBody.Append("                _").Append(local).Append(" = ").Append(local).Append(";\n");
                     ctorBody.Append("                _").Append(local).Append("Id = ").Append(local).Append("Id;\n");
                     decls.Append("                System.IntPtr ").Append(local).Append(" = _").Append(local).Append(";\n");
@@ -1727,6 +1761,7 @@ namespace Brovan.Generators
                     fields.Append("            private readonly ").Append(ct).Append(" _").Append(local).Append(";\n");
                     ctorParams.Append(", ").Append(ct).Append(' ').Append(local);
                     ctorArgs.Append(", ").Append(local);
+                    missedArgs.Append(", ").Append(i == countIdx ? "deferMissed" : local);
                     ctorBody.Append("                _").Append(local).Append(" = ").Append(local).Append(";\n");
                     decls.Append("                ").Append(ct).Append(' ').Append(local).Append(" = _").Append(local).Append(";\n");
                     runArgs.Add("_" + local);
@@ -1741,6 +1776,7 @@ namespace Brovan.Generators
                     fields.Append("            private readonly uint _").Append(local).Append("n;\n");
                     ctorParams.Append(", System.IntPtr ").Append(local).Append(", uint ").Append(local).Append("n");
                     ctorArgs.Append(", ").Append(local).Append(", ").Append(local).Append("n");
+                    missedArgs.Append(", ").Append(local).Append(", deferMissed");
                     ctorBody.Append("                _").Append(local).Append(" = ").Append(local).Append(";\n");
                     ctorBody.Append("                _").Append(local).Append("n = ").Append(local).Append("n;\n");
                     decls.Append("                uint ").Append(local).Append("n = _").Append(local).Append("n;\n");
@@ -1751,6 +1787,7 @@ namespace Brovan.Generators
                     && d.Params[0].Type == "VkDevice" && d.Params[1].Type == p.Type && ParamKind(m, d.Params[2]) == "AllocatorIn")
                 {
                     results = "_" + local;
+                    resultsLocal = local;
                     destroy = d.Name;
                     fields.Append("            private readonly System.IntPtr[] _").Append(local).Append(";\n");
                     ctorBody.Append("                _").Append(local).Append(" = new System.IntPtr[p").Append(ParamLenIndex(c, p, i)).Append("];\n");
@@ -1784,15 +1821,26 @@ namespace Brovan.Generators
             park.Append("                    if (").Append(results).Append("[k] != System.IntPtr.Zero)\n");
             park.Append("                        BrovVulkApi.").Append(destroy).Append("(Device, ").Append(results).Append("[k], System.IntPtr.Zero);\n");
             park.Append("                    ").Append(results).Append("[k] = System.IntPtr.Zero;\n                }\n            }\n\n");
+            park.Append("            internal override System.IntPtr TakeResult(int index)\n            {\n");
+            park.Append("                System.IntPtr taken = ").Append(results).Append("[index];\n");
+            park.Append("                ").Append(results).Append("[index] = System.IntPtr.Zero;\n");
+            park.Append("                return taken;\n            }\n\n");
             park.Append("            internal override int Finish(GenBuf w, GenState st, Brovan.Core.Emulation.IGuestMemory inst)\n            {\n");
             park.Append(decls);
             park.Append("                int rr = Result;\n");
             foreach (string s in check) park.Append(s).Append('\n');
             foreach (string s in post) park.Append(s).Append('\n');
-            park.Append("                return rr;\n            }\n        }\n");
+            park.Append("                return rr;\n            }\n");
+            string deferral = "";
+            if (DeferredPipelineCreates.Contains(c.Name))
+            {
+                deferral = PipelineDeferral(c, id, cls, missedArgs.ToString(), resultsLocal, post);
+                park.Append("\n            internal override void Apply(GenState st) => st.ApplyDeferredPipelines(this);\n");
+            }
+            park.Append("        }\n");
             ParkClasses[c.Name] = park.ToString();
 
-            return "                if (st.HasBorrowedArena && " + condition + " && st.Parks.TryParkHostCall(st, new " + cls + "(st" + ctorArgs
+            return deferral + "                if (st.HasBorrowedArena && " + condition + " && st.Parks.TryParkHostCall(st, new " + cls + "(st" + ctorArgs
                 + "), " + id + "u)) return BrovVulkConstants.VK_NOT_READY;\n";
         }
 
@@ -2107,8 +2155,12 @@ namespace Brovan.Generators
                     shape.Add("h:" + p.Type);
                     if (i == forgetIdx)
                     {
-                        b.Append("                System.IntPtr ").Append(local).Append(" = st.Lookup(").Append(local).Append("Id, \"").Append(p.Type).Append("\");\n");
+                        b.Append("                System.IntPtr ").Append(local).Append(" = st.LookupForget(").Append(local).Append("Id, \"").Append(p.Type).Append("\");\n");
                         post.Add("                st.Forget(" + local + "Id);");
+                    }
+                    else if (c.Name == "vkCmdBindPipeline" && p.Type == "VkPipeline" && Arg(c, "pipelineBindPoint") != null)
+                    {
+                        b.Append("                System.IntPtr ").Append(local).Append(" = st.LookupBoundPipeline(").Append(Arg(c, "pipelineBindPoint")).Append(", ").Append(local).Append("Id);\n");
                     }
                     else
                     {
@@ -2839,10 +2891,10 @@ namespace Brovan.Generators
                 case "vkResetCommandPool": line = "st.ResetPoolRecordings(p1Id);"; break;
                 case "vkCmdClearAttachments": line = "st.CheckClearAttachments(p0, p1, p2, p3, p4);"; break;
                 case "vkCmdExecuteCommands": line = "st.ExecuteCommands(p0, p1, p2);"; break;
-                case "vkCmdBindPipeline": line = "st.NotePipelineBind(p1, p2);"; break;
+                case "vkCmdBindPipeline": line = "if (p2 == System.IntPtr.Zero) return 0;\n                st.NotePipelineBind(p1, p2);"; break;
                 default:
                     if (c.Name.StartsWith("vkCmdDraw", StringComparison.Ordinal))
-                        line = "st.CheckBoundSets(0);";
+                        line = "if (st.SkipsDraw()) return 0;";
                     else if (ComputeDispatches.Contains(c.Name))
                         line = "st.CheckBoundSets(1);";
                     else if (RunsShaders(c.Name))

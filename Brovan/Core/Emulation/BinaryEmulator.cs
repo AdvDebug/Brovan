@@ -229,6 +229,7 @@ namespace Brovan.Core.Emulation
         public bool Contain;
         public X87Precision X87;
         public bool PipelineCache;
+        public bool BackgroundCompile;
 
         /// <summary>Runs guest threads on several host threads at once. Hypervisor backends only.</summary>
         public bool Smp;

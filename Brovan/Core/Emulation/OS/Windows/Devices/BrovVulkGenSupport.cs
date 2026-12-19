@@ -560,6 +560,9 @@ namespace Brovan.Core.Emulation.OS.Windows
         private readonly Dictionary<(IntPtr Ptr, string Type), uint> _ids = new Dictionary<(IntPtr, string), uint>();
         private readonly Dictionary<uint, HashSet<uint>> _children = new Dictionary<uint, HashSet<uint>>();
         private readonly Stack<uint> _forgetting = new Stack<uint>();
+        // Pipeline ids handed out before their host pipeline exists. They are not in _handles until applied.
+        private readonly Dictionary<uint, (BrovVulkParks.HostCall? Call, int Index, uint Device)> _deferredPipelines = new();
+        private readonly Dictionary<BrovVulkParks.HostCall, uint[]> _deferredCalls = new();
         private readonly Dictionary<uint, MapEntry> _mappings = new Dictionary<uint, MapEntry>();
         // Pins of the guest backing that the host driver reads.
         private readonly Dictionary<uint, IntPtr> _importedMem = new();
@@ -602,6 +605,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         private readonly Dictionary<IntPtr, DeviceImport> _deviceImports = new Dictionary<IntPtr, DeviceImport>();
         private readonly Dictionary<IntPtr, IntPtr> _devicePhysical = new Dictionary<IntPtr, IntPtr>();
         private readonly Dictionary<IntPtr, int> _deviceStandIns = new Dictionary<IntPtr, int>();
+        private readonly HashSet<IntPtr> _cacheControlDevices = new HashSet<IntPtr>();
         private readonly Dictionary<IntPtr, SetLayoutShape?[]> _layoutSets = new Dictionary<IntPtr, SetLayoutShape?[]>();
         private readonly Dictionary<IntPtr, (ulong Size, bool ReadOnly)> _buffers = new();
         private const int RetireDrainMilliseconds = 2000;
@@ -905,6 +909,11 @@ namespace Brovan.Core.Emulation.OS.Windows
                 if (id >= next)
                     _forgetting.Push(id);
             }
+            foreach (uint id in _deferredPipelines.Keys)
+            {
+                if (id >= next)
+                    _forgetting.Push(id);
+            }
             ForgetQueued();
             _next = next;
         }
@@ -1058,6 +1067,11 @@ namespace Brovan.Core.Emulation.OS.Windows
                 _callPins?.Add((ptr, type));
                 return ptr;
             }
+            if (_deferredPipelines.Count != 0 && type == "VkPipeline" && _deferredPipelines.ContainsKey(id))
+            {
+                WaitForPipeline(id);
+                return Lookup(id, type);
+            }
             throw new InvalidOperationException($"BrovVulk generic: bad handle id {id} (expected {type}).");
         }
 
@@ -1088,6 +1102,8 @@ namespace Brovan.Core.Emulation.OS.Windows
             while (_forgetting.Count != 0)
             {
                 uint next = _forgetting.Pop();
+                if (_deferredPipelines.Count != 0)
+                    ForgetDeferred(next);
                 IntPtr owner = IntPtr.Zero;
                 string? ownerType = null;
                 if (_handles.Remove(next, out HandleEntry e))
@@ -1164,6 +1180,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                             _shaderGroupHandleSizes.Remove(e.Ptr);
                             _deviceImports.Remove(e.Ptr);
                             _deviceStandIns.Remove(e.Ptr);
+                            _cacheControlDevices.Remove(e.Ptr);
                             _win32MemoryDevices.Remove(e.Ptr);
                             _lostDevices.Remove(next);
                             break;
@@ -2105,6 +2122,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 Array.Clear(rec.BoundVertex);
             rec.BoundIndex = rec.BoundRenderPass = rec.BoundFramebuffer = IntPtr.Zero;
             rec.ViewsBound = 0;
+            rec.GraphicsPending = false;
         }
 
         private bool Binds(Recording rec, IntPtr ptr, BoundKind kind)
@@ -2212,6 +2230,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             public IntPtr BoundFramebuffer;
             public IntPtr[]? BoundViews;
             public uint ViewsBound;
+            public bool GraphicsPending;
 
             public void EndInstance()
             {
@@ -2237,6 +2256,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 Array.Clear(Reads);
                 Array.Clear(BoundSets);
                 PushedLayouts?.Clear();
+                GraphicsPending = false;
             }
         }
 
@@ -3718,6 +3738,196 @@ namespace Brovan.Core.Emulation.OS.Windows
             rec.BoundPipelines[BoundPoint(bindPoint)] = pipeline;
         }
 
+        // A graphics pipeline still compiling binds nothing, and the draws after it in the same recording are left out.
+        public IntPtr LookupBoundPipeline(int bindPoint, uint id)
+        {
+            if (_deferredPipelines.Count != 0 && _deferredPipelines.ContainsKey(id))
+            {
+                Parks.ApplyFinished(this);
+                if (_deferredPipelines.ContainsKey(id))
+                {
+                    if (bindPoint == 0 && _callCommand != null)
+                        _callCommand.GraphicsPending = true;
+                    BrovVulkParks.NotePendingBind();
+                    return IntPtr.Zero;
+                }
+            }
+
+            IntPtr pipeline = LookupRequired(id, "VkPipeline");
+            if (bindPoint == 0 && _callCommand != null)
+                _callCommand.GraphicsPending = false;
+            return pipeline;
+        }
+
+        public bool SkipsDraw()
+        {
+            if (_callCommand != null && _callCommand.GraphicsPending)
+            {
+                BrovVulkParks.NoteSkippedDraw();
+                return true;
+            }
+
+            CheckBoundSets(0);
+            return false;
+        }
+
+        // The start hands the arena that holds the results to a host thread, so they are copied first.
+        public unsafe int DeferPipelines(GenBuf w, BrovVulkParks.HostCall? call, IntPtr device, uint deviceId, IntPtr cache, uint count, IntPtr pipelines, uint command)
+        {
+            IntPtr[] results = new IntPtr[count];
+            for (int k = 0; k < count; k++)
+                results[k] = ((IntPtr*)pipelines)[k];
+
+            if (call != null && !Parks.TryStartDetached(this, call, command))
+            {
+                int rr = call.RunHost();
+                for (int k = 0, j = 0; k < count; k++)
+                {
+                    if (results[k] == IntPtr.Zero)
+                        results[k] = call.TakeResult(j++);
+                }
+
+                for (int k = 0; rr >= 0 && k < count; k++)
+                {
+                    if (results[k] == IntPtr.Zero)
+                        rr = BrovVulkConstants.VK_ERROR_INITIALIZATION_FAILED;
+                }
+
+                if (rr < 0)
+                {
+                    for (int k = 0; k < count; k++)
+                    {
+                        if (results[k] != IntPtr.Zero)
+                            BrovVulkApi.vkDestroyPipeline(device, results[k], IntPtr.Zero);
+                    }
+                    VulkanStandIns.FinishPipelines(this, device, cache, IntPtr.Zero, rr);
+                    NotePipelines(IntPtr.Zero, count);
+                    return rr;
+                }
+
+                call = null;
+            }
+
+            uint[]? ids = null;
+            uint missed = 0;
+            fixed (IntPtr* made = results)
+            {
+                VulkanStandIns.FinishPipelines(this, device, cache, (IntPtr)made, 0);
+                for (int k = 0; k < count; k++)
+                {
+                    if (results[k] != IntPtr.Zero)
+                    {
+                        w.WriteU32(Register(results[k], "VkPipeline", deviceId));
+                        continue;
+                    }
+
+                    ids ??= new uint[call!.ResultCount];
+                    uint id = _next++;
+                    ids[missed] = id;
+                    _deferredPipelines[id] = (call!, (int)missed, deviceId);
+                    missed++;
+                    w.WriteU32(id);
+                }
+
+                NotePipelines((IntPtr)made, count - missed);
+            }
+
+            if (ids != null)
+                _deferredCalls[call!] = ids;
+            BrovVulkParks.NoteProbe(count - missed, missed);
+            return 0;
+        }
+
+        // Runs under BrovVulkDevice.Lock with no call of its own, so it reads nothing from the command being decoded. A
+        // compile that failed after the guest saw success leaves its ids with no call: binds of them bind nothing, as
+        // for a pipeline still compiling, and any other use fails that one command.
+        internal void ApplyDeferredPipelines(BrovVulkParks.HostCall call)
+        {
+            if (!_deferredCalls.Remove(call, out uint[]? ids))
+                return;
+
+            IntPtr[] made = new IntPtr[ids.Length];
+            bool failed = call.Result < 0;
+            for (int k = 0; k < ids.Length; k++)
+            {
+                made[k] = call.TakeResult(k);
+                failed |= ids[k] != 0 && made[k] == IntPtr.Zero;
+            }
+
+            int applied = 0;
+            for (int k = 0; k < ids.Length; k++)
+            {
+                IntPtr pipeline = made[k];
+                uint id = ids[k];
+                if (pipeline != IntPtr.Zero && (failed || id == 0))
+                    BrovVulkApi.vkDestroyPipeline(call.Device, pipeline, IntPtr.Zero);
+                if (id == 0)
+                    continue;
+                if (failed)
+                {
+                    _deferredPipelines[id] = (null, 0, call.DeviceId);
+                    continue;
+                }
+
+                _deferredPipelines.Remove(id);
+                Add(id, pipeline, "VkPipeline", call.DeviceId);
+                applied++;
+            }
+
+            if (failed)
+                Utils.LogError($"[BrovVulk] a background pipeline compile failed ({call.Result}); its pipelines are never drawn.");
+
+            if (applied != 0 && _pipelineCaches.Count != 0 && _pipelineCaches.TryGetValue(call.Device, out PersistentPipelineCache.DeviceCache? cache))
+                PersistentPipelineCache.NotePipelines(cache, applied);
+        }
+
+        private void WaitForPipeline(uint id)
+        {
+            if (_deferredPipelines[id].Call is BrovVulkParks.HostCall call)
+            {
+                Parks.WaitDetached(call);
+                Parks.ApplyFinished(this);
+            }
+            if (_deferredPipelines.ContainsKey(id))
+                throw new InvalidOperationException($"BrovVulk generic: pipeline {id} did not compile.");
+        }
+
+        // A destroy of a pipeline that did not compile destroys nothing on the host.
+        public IntPtr LookupForget(uint id, string type)
+        {
+            if (_deferredPipelines.Count != 0 && type == "VkPipeline" && _deferredPipelines.TryGetValue(id, out (BrovVulkParks.HostCall? Call, int Index, uint Device) entry)
+                && entry.Call == null)
+                return IntPtr.Zero;
+            return Lookup(id, type);
+        }
+
+        private void ForgetDeferred(uint id)
+        {
+            if (_deferredPipelines.Remove(id, out (BrovVulkParks.HostCall? Call, int Index, uint Device) pending))
+            {
+                if (pending.Call == null || !_deferredCalls.TryGetValue(pending.Call, out uint[]? ids))
+                    return;
+                ids[pending.Index] = 0;
+                foreach (uint left in ids)
+                {
+                    if (left != 0)
+                        return;
+                }
+
+                _deferredCalls.Remove(pending.Call);
+                Parks.AbandonHostCall(pending.Call);
+                return;
+            }
+
+            if (TypeOf(id) != "VkDevice")
+                return;
+            foreach (KeyValuePair<uint, (BrovVulkParks.HostCall? Call, int Index, uint Device)> entry in _deferredPipelines)
+            {
+                if (entry.Value.Device == id)
+                    _forgetting.Push(entry.Key);
+            }
+        }
+
         public void RefuseOnCpu()
         {
             if (_callCommand != null && _callCommand.Cpu)
@@ -4117,13 +4327,17 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         internal PersistentPipelineCache.CacheProgram? PipelineCacheProgram { get; private set; }
 
-        internal bool PipelineCacheChecked { get; private set; }
+        internal bool ProgramChecked { get; private set; }
 
-        internal void AttachPipelineCacheProgram(BinaryEmulator? emulator)
+        internal bool BackgroundCompile { get; private set; }
+
+        internal void AttachProgram(BinaryEmulator? emulator)
         {
-            PipelineCacheChecked = true;
-            if (emulator != null)
-                PipelineCacheProgram = PersistentPipelineCache.ProgramOf(emulator);
+            ProgramChecked = true;
+            if (emulator == null)
+                return;
+            PipelineCacheProgram = PersistentPipelineCache.ProgramOf(emulator);
+            BackgroundCompile = emulator.Settings.BackgroundCompile;
         }
 
         internal int PipelineCacheCount => _pipelineCaches.Count;
@@ -4192,6 +4406,16 @@ namespace Brovan.Core.Emulation.OS.Windows
         }
 
         public int DeviceStandIns(IntPtr device) => _deviceStandIns.TryGetValue(device, out int bits) ? bits : 0;
+
+        public void SetPipelineCacheControl(IntPtr device, bool enabled)
+        {
+            if (enabled)
+                _cacheControlDevices.Add(device);
+            else
+                _cacheControlDevices.Remove(device);
+        }
+
+        public bool HasPipelineCacheControl(IntPtr device) => _cacheControlDevices.Count != 0 && _cacheControlDevices.Contains(device);
 
         public int CommandBufferStandIns(IntPtr commandBuffer) => StandIns.CommandBuffers.TryGetValue(commandBuffer, out CommandBufferRecord? record) ? record.Bits : 0;
 
@@ -4547,6 +4771,8 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (!Retire.Drain(this, RetireDrainMilliseconds))
                 return false;
             PersistentPipelineCache.Dispose(this);
+            _deferredPipelines.Clear();
+            _deferredCalls.Clear();
             _pipelineCaches.Clear();
             _retiringPipelineCaches.Clear();
             _mappings.Clear();
