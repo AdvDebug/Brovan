@@ -131,6 +131,8 @@ internal sealed unsafe class FuzzGuest : IGuestMemory, IDisposable
 
     public DpiAwareness GuestDpiAwareness => DpiAwareness.PerMonitor;
 
+    public FrameStats Frames { get; } = new FrameStats();
+
     public IntPtr EnsureHostWindowHandle(ulong GuestHwnd, out object Hold)
     {
         Hold = null;
