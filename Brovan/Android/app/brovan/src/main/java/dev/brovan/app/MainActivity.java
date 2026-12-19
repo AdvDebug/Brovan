@@ -111,6 +111,7 @@ public class MainActivity extends AppCompatActivity {
 
     private Library library;
     private ProgramActions actions;
+    private StoragePage storage;
     private StoreAccounts accounts;
     private ProgramImport programImport;
     private Settings settings;
@@ -184,6 +185,9 @@ public class MainActivity extends AppCompatActivity {
             @Override
             public void libraryChanged() {
                 refresh();
+                if (subPage != null && subPageId == R.id.nav_storage && storage != null) {
+                    storage.refresh();
+                }
             }
         });
         programImport = new ProgramImport(this, library, worker, new ProgramImport.Host() {
@@ -276,6 +280,9 @@ public class MainActivity extends AppCompatActivity {
         }
         refreshRuntimes();
         watchHeldOrientation();
+        if (subPage != null && subPageId == R.id.nav_storage && storage != null) {
+            storage.refresh();
+        }
     }
 
     @Override
@@ -372,6 +379,9 @@ public class MainActivity extends AppCompatActivity {
     protected void onDestroy() {
         super.onDestroy();
         worker.shutdownNow();
+        if (storage != null) {
+            storage.close();
+        }
     }
 
     @Override
@@ -502,6 +512,8 @@ public class MainActivity extends AppCompatActivity {
 
         if (screen == R.id.nav_theme) {
             toolbar.setTitle(R.string.nav_theme);
+        } else if (screen == R.id.nav_storage) {
+            toolbar.setTitle(R.string.nav_storage);
         } else if (screen == R.id.nav_about) {
             toolbar.setTitle(R.string.nav_about);
         } else {
@@ -621,7 +633,7 @@ public class MainActivity extends AppCompatActivity {
             subMotion.end();
         }
 
-        View sub = id == R.id.nav_theme ? createTheme() : createAbout();
+        View sub = id == R.id.nav_theme ? createTheme() : id == R.id.nav_storage ? createStorage() : createAbout();
         Theming.apply(sub, Palette.defaults(), palette);
         settingsHost.addView(sub);
         subPage = sub;
@@ -645,6 +657,10 @@ public class MainActivity extends AppCompatActivity {
 
         View sub = subPage;
         subPage = null;
+        if (subPageId == R.id.nav_storage && storage != null) {
+            storage.close();
+            storage = null;
+        }
         showTitle();
         settingsRoot.setVisibility(View.VISIBLE);
         slideSubPage(sub, false);
@@ -703,7 +719,7 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private static int tabOf(int screen) {
-        return screen == R.id.nav_theme || screen == R.id.nav_about ? R.id.nav_settings : screen;
+        return screen == R.id.nav_theme || screen == R.id.nav_about || screen == R.id.nav_storage ? R.id.nav_settings : screen;
     }
 
     private int tabIndex(int screen) {
@@ -1329,6 +1345,7 @@ public class MainActivity extends AppCompatActivity {
         epicSummary.setText(EpicSignIn.summary(this, accounts));
         view.findViewById(R.id.account_epic).setOnClickListener(row -> EpicSignIn.accountRow(this, accounts,
                 () -> epicSummary.setText(EpicSignIn.summary(this, accounts))));
+        view.findViewById(R.id.nav_storage).setOnClickListener(row -> openSubPage(R.id.nav_storage, true));
         view.findViewById(R.id.nav_theme).setOnClickListener(row -> openSubPage(R.id.nav_theme, true));
         view.findViewById(R.id.nav_about).setOnClickListener(row -> openSubPage(R.id.nav_about, true));
         bindRuntimes(view);
@@ -1568,6 +1585,15 @@ public class MainActivity extends AppCompatActivity {
         }));
 
         return chip;
+    }
+
+    private View createStorage() {
+        View view = LayoutInflater.from(this).inflate(R.layout.screen_storage, content, false);
+        if (storage != null) {
+            storage.close();
+        }
+        storage = StoragePage.bind(this, view, library, actions, this::snack);
+        return view;
     }
 
     private View createAbout() {

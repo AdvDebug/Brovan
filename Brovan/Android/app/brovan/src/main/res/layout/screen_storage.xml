@@ -1,0 +1,56 @@
+<?xml version="1.0" encoding="utf-8"?>
+<ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent" android:layout_height="match_parent" android:background="@color/background"
+    android:fillViewport="true">
+    <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content"
+        android:orientation="vertical" android:paddingHorizontal="16dp" android:paddingTop="16dp"
+        android:paddingBottom="24dp">
+
+        <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content"
+            android:orientation="horizontal" android:gravity="center_vertical">
+            <dev.brovan.app.StorageRing android:id="@+id/storage_ring" android:layout_width="104dp"
+                android:layout_height="104dp" android:importantForAccessibility="no" />
+            <LinearLayout android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1"
+                android:layout_marginStart="20dp" android:orientation="vertical">
+                <TextView android:id="@+id/storage_total" android:layout_width="wrap_content"
+                    android:layout_height="wrap_content" android:textColor="@color/text_primary" android:textSize="28sp"
+                    android:fontFamily="sans-serif-medium" />
+                <TextView android:layout_width="wrap_content" android:layout_height="wrap_content"
+                    android:text="@string/storage_used" android:textColor="@color/text_secondary" android:textSize="14sp" />
+                <TextView android:id="@+id/storage_free" android:layout_width="wrap_content"
+                    android:layout_height="wrap_content" android:layout_marginTop="4dp"
+                    android:textColor="@color/text_secondary" android:textSize="12sp" />
+            </LinearLayout>
+        </LinearLayout>
+
+        <TextView android:id="@+id/storage_status" android:layout_width="wrap_content" android:layout_height="wrap_content"
+            android:layout_marginTop="16dp" android:text="@string/storage_measuring" android:textColor="@color/text_secondary"
+            android:textSize="14sp" />
+
+        <TextView style="@style/SectionLabel.Group" android:text="@string/storage_programs" />
+        <com.google.android.material.card.MaterialCardView style="@style/Widget.Brovan.Card.Group">
+            <LinearLayout android:id="@+id/storage_programs" style="@style/SettingsGroupBody" />
+        </com.google.android.material.card.MaterialCardView>
+
+        <TextView style="@style/SectionLabel.Group" android:text="@string/storage_caches" />
+        <TextView style="@style/SettingsRowSummary" android:paddingHorizontal="16dp" android:layout_marginTop="2dp" android:layout_marginBottom="8dp"
+            android:text="@string/storage_caches_summary" />
+        <com.google.android.material.card.MaterialCardView style="@style/Widget.Brovan.Card.Group">
+            <LinearLayout android:id="@+id/storage_caches" style="@style/SettingsGroupBody" />
+        </com.google.android.material.card.MaterialCardView>
+
+        <TextView style="@style/SectionLabel.Group" android:text="@string/storage_needed" />
+        <com.google.android.material.card.MaterialCardView style="@style/Widget.Brovan.Card.Group">
+            <LinearLayout android:id="@+id/storage_needed" style="@style/SettingsGroupBody" />
+        </com.google.android.material.card.MaterialCardView>
+
+        <TextView android:id="@+id/storage_unknown_label" style="@style/SectionLabel.Group"
+            android:text="@string/storage_unknown" android:visibility="gone" />
+        <TextView android:id="@+id/storage_unknown_summary" style="@style/SettingsRowSummary" android:paddingHorizontal="16dp" android:layout_marginTop="2dp"
+            android:layout_marginBottom="8dp" android:text="@string/storage_unknown_summary" android:visibility="gone" />
+        <com.google.android.material.card.MaterialCardView android:id="@+id/storage_unknown_card"
+            style="@style/Widget.Brovan.Card.Group" android:visibility="gone">
+            <LinearLayout android:id="@+id/storage_unknown" style="@style/SettingsGroupBody" />
+        </com.google.android.material.card.MaterialCardView>
+    </LinearLayout>
+</ScrollView>

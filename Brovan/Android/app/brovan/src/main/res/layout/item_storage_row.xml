@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android" style="@style/SettingsSwitchRow"
+    android:minHeight="56dp">
+    <View android:id="@+id/storage_row_dot" android:layout_width="10dp" android:layout_height="10dp"
+        android:layout_marginEnd="16dp" android:background="@drawable/storage_dot" />
+    <LinearLayout style="@style/SettingsSwitchText">
+        <TextView android:id="@+id/storage_row_title" style="@style/SettingsRowTitle" />
+        <TextView android:id="@+id/storage_row_summary" style="@style/SettingsRowSummary" />
+    </LinearLayout>
+    <TextView android:id="@+id/storage_row_size" android:layout_width="wrap_content" android:layout_height="wrap_content"
+        android:layout_marginStart="8dp" android:textColor="@color/text_secondary" android:textSize="14sp" />
+    <com.google.android.material.button.MaterialButton android:id="@+id/storage_row_action"
+        style="@style/Widget.Brovan.RuntimeAction" android:layout_marginStart="4dp" android:minHeight="0dp"
+        android:insetTop="0dp" android:insetBottom="0dp" android:visibility="gone" />
+    <ImageView android:id="@+id/storage_row_chevron" style="@style/SettingsChevron" android:visibility="gone" />
+</LinearLayout>

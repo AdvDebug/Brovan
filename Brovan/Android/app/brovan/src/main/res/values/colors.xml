@@ -36,4 +36,9 @@
     <color name="debug_breakpoint">#FFF2707A</color>
     <color name="debug_value">#FFEDEDEF</color>
     <color name="debug_value_zero">#FF6E7681</color>
+    <color name="storage_programs">#FF7F77DD</color>
+    <color name="storage_caches">#FFD85A30</color>
+    <color name="storage_needed">#FF1D9E75</color>
+    <color name="storage_unknown">#FF878787</color>
+    <color name="storage_track">#FF2A2A2E</color>
 </resources>
