@@ -162,6 +162,7 @@ public class ProfileActivity extends AppCompatActivity {
                 defaults.renderScale(), own.renderScale());
         choice(R.id.profile_display_scale, "display_scale", Settings.displayScaleLabels(this),
                 defaults.displayScale(), own.displayScale());
+        choice(R.id.profile_x87, "x87", getResources().getStringArray(R.array.x87_modes), defaults.x87(), own.x87());
         choice(R.id.profile_memory, "low_memory", getResources().getStringArray(R.array.low_memory_levels),
                 defaults.lowMemory(), own.lowMemory());
         choice(R.id.profile_cores, "cores", Settings.coreLabels(), defaults.cores(), own.cores());

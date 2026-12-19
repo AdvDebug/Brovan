@@ -94,6 +94,7 @@ namespace Brovan
             Console.WriteLine("  --no-hooks        Run the emulator with no hooks. useful when you want maximum performance and want to see some program output.");
             Console.WriteLine("  --backend=<name>  Choose the emulation backend: unicorn (default), kvm (Linux), whp (Windows Hypervisor Platform), or fex (aarch64 Linux and Android).");
             Console.WriteLine("  --no-contain      Let a FEX program reach memory outside its own. Faster, and the program can then read and write all of Brovan's memory.");
+            Console.WriteLine("  --x87=<mode>      x87 floating point on FEX: automatic (default, reduced for Windows programs), reduced or full.");
             Console.WriteLine("  --cores=<n>       Guest threads run at once. Defaults to the host's logical processors minus one, except Unicorn on a non-x86 host or with a non-x86 guest, and FEX, which run one unless it is given.");
             Console.WriteLine("  --no-smp          Run guest threads one at a time, through the cooperative scheduler.");
             Console.WriteLine("  --no-guest-kernel Send every system call to the host, even those a hypervisor backend can serve inside the guest.");

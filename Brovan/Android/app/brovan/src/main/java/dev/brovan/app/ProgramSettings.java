@@ -20,7 +20,7 @@ final class ProgramSettings {
     static final String[] OVERRIDE_KEYS = {
             "controls", "pointer", "pointer_speed", "layout", "network", "jit_cache", "zero_copy",
             "relax_vulkan", "low_memory", "cores", "render_scale", "display_scale", "sustained", "developer", "engine",
-            "show_fps"
+            "show_fps", "x87"
     };
 
     private final Library library;
@@ -108,6 +108,7 @@ final class ProgramSettings {
         return values.getProperty(Library.KEY_STORE, "").isEmpty() ? defaults.network() : Settings.NETWORK_FULL;
     }
 
+    int x87() { return integer("x87", defaults.x87(), Settings.X87_MODES.length); }
     int renderScale() { return integer("render_scale", defaults.renderScale(), Settings.RENDER_SCALES.length); }
     int lowMemory() { return integer("low_memory", defaults.lowMemory(), Settings.LOW_MEMORY_LEVELS.length); }
     int cores() { return integer("cores", defaults.cores(), Settings.CORE_CHOICES); }
@@ -143,6 +144,7 @@ final class ProgramSettings {
             result.put("backend.hooks", developerMode());
             result.put("backend.kind", engine() == Settings.ENGINE_COMPATIBLE ? "unicorn" : "fex");
             result.put("backend.contain", !unprotected());
+            result.put("backend.x87", Settings.X87_MODES[x87()]);
         } catch (JSONException failure) {
             throw new IllegalStateException("Could not build launch settings.", failure);
         }

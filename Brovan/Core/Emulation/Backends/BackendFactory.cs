@@ -7,13 +7,13 @@ namespace Brovan.Core.Emulation
         // A backend without residency makes its processors here, one per scheduler worker. Zero processors is the
         // automatic count for the backend. FEX forces noHooks because its hooks run between runs.
         public static IEmulationBackend Create(ref EmulationBackendKind kind, Arch arch, Mode mode, ref bool noHooks, string guestImagePath = null,
-            string hostImagePath = null, int processors = 1, bool contain = true, bool directStores = false)
+            string hostImagePath = null, int processors = 1, bool contain = true, bool directStores = false, bool reducedX87 = false)
         {
             if (kind == EmulationBackendKind.Fex)
             {
                 try
                 {
-                    FexBackend fex = new FexBackend(arch, mode, processors > 0 ? processors : Fex.AutomaticProcessors, contain, directStores);
+                    FexBackend fex = new FexBackend(arch, mode, processors > 0 ? processors : Fex.AutomaticProcessors, contain, directStores, reducedX87);
                     noHooks = true;
                     return fex;
                 }

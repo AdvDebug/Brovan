@@ -116,7 +116,7 @@ namespace Brovan.Core.Emulation
 
         internal const string WindowClaimedReason = "another backend in this process maps guest memory into the window";
 
-        public Fex(Arch arch, Mode mode, int processors, bool contain, ulong guestCyclesPerSecond, bool directStores = false)
+        public Fex(Arch arch, Mode mode, int processors, bool contain, ulong guestCyclesPerSecond, bool directStores = false, bool reducedX87 = false)
         {
             if (arch != Arch.X86 || (mode != Mode.MODE_64 && mode != Mode.MODE_32))
                 throw new FexException("FEX runs only an x86 or x86-64 guest");
@@ -149,7 +149,7 @@ namespace Brovan.Core.Emulation
                 FexNative.Config config = new FexNative.Config
                 {
                     Size = (uint)sizeof(FexNative.Config),
-                    Flags = count > 1 ? FexNative.ConfigTso : 0,
+                    Flags = (count > 1 ? FexNative.ConfigTso : 0) | (reducedX87 ? FexNative.ConfigX87Reduced : 0),
                     WindowBase = (ulong)GuestMemory.WindowBase,
                     AddressBits = contain ? (uint)GuestMemory.WindowBits : 0,
                     ProcessorId = 0,

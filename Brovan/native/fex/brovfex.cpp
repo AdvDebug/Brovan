@@ -136,6 +136,76 @@ uint64_t GuestFpcr(uint64_t Host, uint32_t Mxcsr) {
   return (Host & ~((uint64_t(3) << 22) | (uint64_t(1) << 24))) | (RMode << 22) | (Fz << 24);
 }
 
+// The x87 control word's rounding wins where it asks for something other than nearest, because reduced precision
+// runs x87 arithmetic under FPCR, which FLDCW sets, and SSE keeps nearest in the usual pattern around FISTP.
+uint32_t RoundingMxcsr(uint32_t Mxcsr, uint16_t Fcw, bool ReducedX87) {
+  const uint32_t X87Rc = (Fcw >> 10) & 3;
+  return ReducedX87 && X87Rc != 0 ? (Mxcsr & ~(uint32_t(3) << 13)) | (X87Rc << 13) : Mxcsr;
+}
+
+// Reduced precision keeps each x87 register as a binary64 in the low eight bytes.
+void F64ToX80(uint64_t Bits, uint64_t& Mantissa, uint16_t& SignExponent) {
+  const uint16_t Sign = uint16_t((Bits >> 63) << 15);
+  const uint32_t Exponent = (Bits >> 52) & 0x7FF;
+  const uint64_t Fraction = Bits & ((uint64_t(1) << 52) - 1);
+  if (Exponent == 0x7FF) {
+    Mantissa = (uint64_t(1) << 63) | (Fraction << 11);
+    SignExponent = Sign | 0x7FFF;
+  } else if (Exponent != 0) {
+    Mantissa = (uint64_t(1) << 63) | (Fraction << 11);
+    SignExponent = Sign | uint16_t(Exponent - 1023 + 16383);
+  } else if (Fraction == 0) {
+    Mantissa = 0;
+    SignExponent = Sign;
+  } else {
+    const int Top = 63 - __builtin_clzll(Fraction);
+    Mantissa = Fraction << (63 - Top);
+    SignExponent = Sign | uint16_t(Top - 1074 + 16383);
+  }
+}
+
+uint64_t X80ToF64(uint64_t Mantissa, uint16_t SignExponent) {
+  const uint64_t Sign = uint64_t(SignExponent >> 15) << 63;
+  const int32_t Exponent = SignExponent & 0x7FFF;
+  if (Exponent == 0x7FFF) {
+    const uint64_t Payload = (Mantissa << 1) >> 12;
+    return Sign | (uint64_t(0x7FF) << 52) | ((Mantissa << 1) != 0 ? Payload | (uint64_t(1) << 51) : 0);
+  }
+  if (Mantissa == 0) {
+    return Sign;
+  }
+
+  const int Shift = __builtin_clzll(Mantissa);
+  Mantissa <<= Shift;
+  int32_t Unbiased = (Exponent == 0 ? 1 : Exponent) - 16383 - Shift;
+  if (Unbiased > 1023) {
+    return Sign | (uint64_t(0x7FF) << 52);
+  }
+
+  // Normal results keep 53 bits; smaller ones lose the bits below 2^-1074. Round to nearest, ties to even.
+  const int Drop = Unbiased >= -1022 ? 11 : 11 + (-1022 - Unbiased);
+  if (Drop > 64) {
+    return Sign;
+  }
+  uint64_t Kept = Drop == 64 ? 0 : Mantissa >> Drop;
+  const uint64_t Rest = Drop == 64 ? Mantissa : Mantissa & ((uint64_t(1) << Drop) - 1);
+  const uint64_t Half = uint64_t(1) << (Drop - 1);
+  if (Rest > Half || (Rest == Half && (Kept & 1))) {
+    Kept++;
+  }
+  if (Unbiased < -1022) {
+    return Sign | Kept;
+  }
+  if (Kept == (uint64_t(1) << 53)) {
+    Kept >>= 1;
+    Unbiased++;
+    if (Unbiased > 1023) {
+      return Sign | (uint64_t(0x7FF) << 52);
+    }
+  }
+  return Sign | (uint64_t(Unbiased + 1023) << 52) | (Kept & ((uint64_t(1) << 52) - 1));
+}
+
 uint64_t CounterFrequency() {
   uint64_t Value;
   asm volatile("mrs %0, cntfrq_el0" : "=r"(Value));
@@ -187,6 +257,7 @@ struct Context final : public FEXCore::HLE::SyscallHandler {
   uint64_t StoreLow {};
   uint64_t StoreSpan {};
   bool DirectStores {};
+  bool ReducedX87 {};
   uint32_t ProcessorId {};
   uint64_t GuestTscHz {};
   uint64_t CycleOffset {};
@@ -695,10 +766,16 @@ void WriteStatusWord(CPUState& S, uint64_t Value) {
   S.flags[X87FLAG_TOP_LOC] = (Value >> 11) & 7;
 }
 
-uint16_t ReadTagWord(CPUState& S) {
+uint16_t ReadTagWord(CPUState& S, bool ReducedX87) {
   uint16_t Tags = 0;
   for (uint32_t i = 0; i < 8; i++) {
-    const auto Tag = FEXCore::FPState::GetX87Tag(S.mm[i], S.AbridgedFTW & (1U << i));
+    uint64_t Register[2] = {S.mm[i][0], S.mm[i][1]};
+    if (ReducedX87) {
+      uint16_t SignExponent;
+      F64ToX80(S.mm[i][0], Register[0], SignExponent);
+      Register[1] = SignExponent;
+    }
+    const auto Tag = FEXCore::FPState::GetX87Tag(Register, S.AbridgedFTW & (1U << i));
     Tags |= uint16_t(static_cast<uint8_t>(Tag)) << (2 * i);
   }
   return Tags;
@@ -734,7 +811,7 @@ bool ReadRegister(Processor* P, uint32_t Id, uint64_t& Value) {
   case BROV_FEX_REG_MXCSR: Value = S.mxcsr; return true;
   case BROV_FEX_REG_FPCW: Value = S.FCW; return true;
   case BROV_FEX_REG_FPSW: Value = ReadStatusWord(S); return true;
-  case BROV_FEX_REG_FPTAG: Value = ReadTagWord(S); return true;
+  case BROV_FEX_REG_FPTAG: Value = ReadTagWord(S, P->Ctx->ReducedX87); return true;
   case BROV_FEX_REG_DR0:
   case BROV_FEX_REG_DR1:
   case BROV_FEX_REG_DR2:
@@ -840,6 +917,7 @@ BROV_FEX_EXPORT brov_fex_context* brov_fex_context_create(const brov_fex_config*
   SetOption(CONFIG_SOFTWARERNG, 1);
   // x86 faults expose the register state before the faulting instruction.
   SetOption(CONFIG_PRECISEFAULTSTATE, 1);
+  SetOption(CONFIG_X87REDUCEDPRECISION, (Config->flags & BROV_FEX_CONFIG_X87_REDUCED) ? 1 : 0);
   if (Config->guest_tsc_hz) {
     SetOption(CONFIG_CYCLECOUNTERMULTIPLIER, uint64_t((static_cast<unsigned __int128>(Config->guest_tsc_hz) << CycleCounterShift) / Frequency));
     SetOption(CONFIG_CYCLECOUNTERSHIFT, CycleCounterShift);
@@ -853,6 +931,7 @@ BROV_FEX_EXPORT brov_fex_context* brov_fex_context_create(const brov_fex_config*
   C->AddressBits = Config->address_bits;
   C->ProcessorId = Config->processor_id;
   C->GuestTscHz = Config->guest_tsc_hz;
+  C->ReducedX87 = (Config->flags & BROV_FEX_CONFIG_X87_REDUCED) != 0;
   C->Unaligned = (Config->flags & BROV_FEX_CONFIG_TSO) ? FEXCore::ArchHelpers::Arm64::UnalignedHandlerType::HalfBarrier :
                                                          FEXCore::ArchHelpers::Arm64::UnalignedHandlerType::NonAtomic;
   C->Fex = FEXCore::Context::Context::CreateNewContext(ReadHostFeatures(Is64));
@@ -1267,8 +1346,14 @@ BROV_FEX_EXPORT int brov_fex_read_x87(brov_fex_processor* Handle, uint64_t Value
   }
   const CPUState& S = P->Frame->State;
   for (uint32_t i = 0; i < 8; i++) {
-    Values[i * 2] = S.mm[i][0];
-    Values[i * 2 + 1] = S.mm[i][1] & 0xFFFF;
+    if (P->Ctx->ReducedX87) {
+      uint16_t SignExponent;
+      F64ToX80(S.mm[i][0], Values[i * 2], SignExponent);
+      Values[i * 2 + 1] = SignExponent;
+    } else {
+      Values[i * 2] = S.mm[i][0];
+      Values[i * 2 + 1] = S.mm[i][1] & 0xFFFF;
+    }
   }
   return BROV_FEX_OK;
 }
@@ -1280,8 +1365,13 @@ BROV_FEX_EXPORT int brov_fex_write_x87(brov_fex_processor* Handle, const uint64_
   }
   CPUState& S = P->Frame->State;
   for (uint32_t i = 0; i < 8; i++) {
-    S.mm[i][0] = Values[i * 2];
-    S.mm[i][1] = Values[i * 2 + 1] & 0xFFFF;
+    if (P->Ctx->ReducedX87) {
+      S.mm[i][0] = X80ToF64(Values[i * 2], uint16_t(Values[i * 2 + 1]));
+      S.mm[i][1] = 0;
+    } else {
+      S.mm[i][0] = Values[i * 2];
+      S.mm[i][1] = Values[i * 2 + 1] & 0xFFFF;
+    }
   }
   return BROV_FEX_OK;
 }
@@ -1294,7 +1384,7 @@ BROV_FEX_EXPORT int brov_fex_run(brov_fex_processor* Handle, brov_fex_exit* Exit
   P->Exit = {};
   // FEX updates FPCR at LDMXCSR, so each run must load the guest's rounding mode.
   const uint64_t HostFpcr = ReadFpcr();
-  WriteFpcr(GuestFpcr(HostFpcr, P->Frame->State.mxcsr));
+  WriteFpcr(GuestFpcr(HostFpcr, RoundingMxcsr(P->Frame->State.mxcsr, P->Frame->State.FCW, P->Ctx->ReducedX87)));
   P->RunThread.store(gettid(), std::memory_order_relaxed);
   if (FEXCore::UncheckedLongJump::SetJump(P->Jump) == 0) {
     P->Ctx->Fex->ExecuteThread(P->Thread);

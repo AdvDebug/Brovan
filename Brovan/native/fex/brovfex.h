@@ -53,6 +53,8 @@ enum {
 };
 
 #define BROV_FEX_CONFIG_TSO 0x1u
+/* x87 at 64-bit double precision instead of the 80-bit format. */
+#define BROV_FEX_CONFIG_X87_REDUCED 0x2u
 
 struct brov_fex_config {
     uint32_t size;

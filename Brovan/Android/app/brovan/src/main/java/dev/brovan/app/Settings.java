@@ -10,6 +10,8 @@ import dev.brovan.input.ControlOverlay;
 final class Settings {
 
     static final int NETWORK_MODE_COUNT = 3;
+    /** Must match the backend.x87 values the emulator accepts. */
+    static final String[] X87_MODES = {"automatic", "reduced", "full"};
     static final int NETWORK_LOOPBACK = 1;
     static final int NETWORK_FULL = 2;
 
@@ -37,6 +39,7 @@ final class Settings {
 
     private static final String FILE = "brovan";
     private static final String KEY_NETWORK = "network";
+    private static final String KEY_X87 = "x87";
     private static final String KEY_DEVELOPER = "developer";
     private static final String KEY_CONTROLS = "controls";
     private static final String KEY_ZERO_COPY = "zero_copy";
@@ -76,6 +79,14 @@ final class Settings {
 
     void setNetwork(int value) {
         preferences.edit().putInt(KEY_NETWORK, value).apply();
+    }
+
+    int x87() {
+        return clampIndex(preferences.getInt(KEY_X87, 0), X87_MODES.length);
+    }
+
+    void setX87(int value) {
+        preferences.edit().putInt(KEY_X87, clampIndex(value, X87_MODES.length)).apply();
     }
 
     boolean developerMode() {

@@ -1299,6 +1299,7 @@ public class MainActivity extends AppCompatActivity {
         View view = LayoutInflater.from(this).inflate(R.layout.screen_settings, content, false);
         choice(view, R.id.network, getResources().getStringArray(R.array.network_modes), settings.network(),
                 settings::setNetwork);
+        choice(view, R.id.x87, getResources().getStringArray(R.array.x87_modes), settings.x87(), settings::setX87);
         choice(view, R.id.controls, getResources().getStringArray(R.array.control_schemes), settings.controlScheme(),
                 settings::setControlScheme);
         choice(view, R.id.pointer, getResources().getStringArray(R.array.pointer_modes), settings.pointerMode(),

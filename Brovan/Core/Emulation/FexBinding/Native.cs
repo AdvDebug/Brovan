@@ -15,6 +15,7 @@ namespace Brovan.Core.Emulation
         public const int Invalid = 2;
 
         public const uint ConfigTso = 0x1;
+        public const uint ConfigX87Reduced = 0x2;
 
         public const uint ExitNone = 0;
         public const uint ExitSyscall = 1;

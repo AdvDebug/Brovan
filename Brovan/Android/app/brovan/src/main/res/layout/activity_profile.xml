@@ -123,6 +123,12 @@
                         <TextView android:id="@+id/profile_network" style="@style/SettingsChoiceValue" />
                     </LinearLayout>
                     <LinearLayout style="@style/SettingsChoiceRow.Group">
+                        <TextView style="@style/SettingsChoiceLabel" android:text="@string/settings_x87" />
+                        <TextView android:id="@+id/profile_x87" style="@style/SettingsChoiceValue" />
+                        <TextView style="@style/SettingsRowSummary" android:text="@string/settings_x87_summary"
+                        android:visibility="gone" />
+                    </LinearLayout>
+                    <LinearLayout style="@style/SettingsChoiceRow.Group">
                         <TextView style="@style/SettingsChoiceLabel" android:text="@string/settings_low_memory" />
                         <TextView android:id="@+id/profile_memory" style="@style/SettingsChoiceValue" />
                         <TextView style="@style/SettingsRowSummary" android:text="@string/settings_low_memory_summary"

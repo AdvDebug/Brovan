@@ -70,6 +70,15 @@
                     </LinearLayout>
                 </LinearLayout>
                 <LinearLayout style="@style/SettingsIconRow">
+                    <ImageView style="@style/SettingsRowIcon" android:src="@drawable/ic_row_bolt" />
+                    <LinearLayout style="@style/SettingsIconRowText">
+                        <TextView style="@style/SettingsChoiceLabel" android:text="@string/settings_x87" />
+                        <TextView android:id="@+id/x87" style="@style/SettingsChoiceValue" />
+                        <TextView style="@style/SettingsRowSummary" android:text="@string/settings_x87_summary"
+                            android:visibility="gone" />
+                    </LinearLayout>
+                </LinearLayout>
+                <LinearLayout style="@style/SettingsIconRow">
                     <ImageView style="@style/SettingsRowIcon" android:src="@drawable/ic_row_memory" />
                     <LinearLayout style="@style/SettingsIconRowText">
                         <TextView style="@style/SettingsChoiceLabel" android:text="@string/settings_low_memory" />

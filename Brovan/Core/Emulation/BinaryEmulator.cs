@@ -49,6 +49,15 @@ namespace Brovan.Core.Emulation
         Raw
     }
 
+    public enum X87Precision
+    {
+        Automatic,
+
+        Reduced,
+
+        Full
+    }
+
     public enum NetworkAccessMode
     {
         None,
@@ -219,6 +228,7 @@ namespace Brovan.Core.Emulation
         /// <summary>Keeps every guest access of a FEX guest inside its memory window.</summary>
         public bool Contain;
         public bool ZeroCopy;
+        public X87Precision X87;
 
         /// <summary>Runs guest threads on several host threads at once. Hypervisor backends only.</summary>
         public bool Smp;
@@ -1354,7 +1364,7 @@ namespace Brovan.Core.Emulation
             GeneralHelper.IO.BeginGuest(Binary.FileFormat, Binary.Architecture);
             GuestImagePath = ResolveGuestImagePath(Binary);
             _emulator = BackendFactory.Create(ref Settings.BackendKind, BackendArch, BackendMode, ref Settings.NoHooks, GuestImagePath, Binary.Location,
-                RequestedProcessors(Settings), Settings.Contain, Settings.ZeroCopy);
+                RequestedProcessors(Settings), Settings.Contain, Settings.ZeroCopy, ReducedX87(Settings, Binary.FileFormat));
             HandOverToBackend();
             _emulator.NoHooks = Settings.NoHooks;
             this.Settings = Settings;
@@ -1382,6 +1392,10 @@ namespace Brovan.Core.Emulation
 
         // A backend without residency makes a processor per worker. Zero leaves the count to the backend.
         private static int RequestedProcessors(BinaryEmulatorSettings Settings) => Settings.Smp ? Settings.SmpWorkers : 1;
+
+        // Windows starts x86 threads at 53-bit x87 precision; glibc keeps 64-bit and uses long double itself.
+        private static bool ReducedX87(BinaryEmulatorSettings Settings, BinaryFormat Format) =>
+            Settings.X87 == X87Precision.Reduced || (Settings.X87 == X87Precision.Automatic && Format == BinaryFormat.PE);
 
         // This emulator's ranked locks, in rank order.
         private RankedLock[] _rankedLocks = Array.Empty<RankedLock>();
@@ -1421,7 +1435,7 @@ namespace Brovan.Core.Emulation
             GeneralHelper.IO.BeginGuest(Binary.FileFormat, Binary.Architecture);
             GuestImagePath = ResolveGuestImagePath(_binary, Guest);
             _emulator = BackendFactory.Create(ref Settings.BackendKind, arch, mode, ref Settings.NoHooks, GuestImagePath, _binary.Location,
-                RequestedProcessors(Settings), Settings.Contain, Settings.ZeroCopy);
+                RequestedProcessors(Settings), Settings.Contain, Settings.ZeroCopy, ReducedX87(Settings, Binary.FileFormat));
             HandOverToBackend();
             this.Settings = Settings;
             Debug = Settings.Debug;

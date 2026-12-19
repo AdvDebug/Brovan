@@ -117,6 +117,10 @@ namespace Brovan.Core.Settings
             Help = "Experimental direct GPU writes for protected 64-bit FEX with one processor. May slow other memory accesses.")]
         public bool ZeroCopy { get; set; }
 
+        [Setting("backend.x87", SettingCategory.Backend, Cli = "--x87",
+            Help = "How FEX computes x87 floating point. Reduced uses 64-bit doubles, which is much faster but loses the 80-bit exponent range and the low bits of 64-bit integer loads, so a few programs give wrong results. Full keeps the 80-bit format. Automatic is reduced for Windows programs and full for Linux programs.")]
+        public X87Precision X87 { get; set; }
+
         [Setting("backend.smp", SettingCategory.Backend, CliNegated = "--no-smp",
             Help = "Run several guest threads at the same time.")]
         public bool Smp { get; set; } = true;

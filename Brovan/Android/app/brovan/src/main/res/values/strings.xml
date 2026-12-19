@@ -104,6 +104,8 @@
     <string name="settings_app">App</string>
     <string name="settings_controls">On-screen controls</string>
     <string name="settings_network">Network access</string>
+    <string name="settings_x87">x87 math</string>
+    <string name="settings_x87_summary">For the Fast engine. Reduced runs the x87 math of older games with 64-bit numbers, which is much quicker but gives a few programs wrong results. Full keeps the 80-bit format. Automatic is Reduced for Windows programs and Full for Linux programs.</string>
     <string name="settings_zero_copy">Experimental zero-copy GPU writes</string>
     <string name="settings_zero_copy_summary">Games send graphics data to the GPU without an extra copy, which can make uploads much faster. Other memory work in that game can get slower. For 64-bit games on Fast, protected with 1 core.</string>
     <string name="settings_jit_cache">JIT code cache</string>
@@ -431,6 +433,11 @@
     <string-array name="network_modes">
         <item>None</item>
         <item>Loopback</item>
+        <item>Full</item>
+    </string-array>
+    <string-array name="x87_modes">
+        <item>Automatic</item>
+        <item>Reduced</item>
         <item>Full</item>
     </string-array>
     <string-array name="render_scales">

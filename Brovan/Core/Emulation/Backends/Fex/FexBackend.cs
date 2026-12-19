@@ -7,9 +7,9 @@ namespace Brovan.Core.Emulation
     {
         public Fex Inner { get; }
 
-        public FexBackend(Arch arch, Mode mode, int processors, bool contain, bool directStores = false)
+        public FexBackend(Arch arch, Mode mode, int processors, bool contain, bool directStores = false, bool reducedX87 = false)
         {
-            Inner = new Fex(arch, mode, processors, contain, GuestTimestampCounter.CyclesPerSecond, directStores);
+            Inner = new Fex(arch, mode, processors, contain, GuestTimestampCounter.CyclesPerSecond, directStores, reducedX87);
             Arch = arch;
             Mode = mode;
         }
