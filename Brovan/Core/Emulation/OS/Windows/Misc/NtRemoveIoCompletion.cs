@@ -50,6 +50,9 @@ namespace Brovan.Core.Emulation.OS.Windows
                     return Completed;
             }
 
+            if (SharedObjectClient.TryCollectFirst(Instance, Thread, Completion))
+                return NTSTATUS.STATUS_PENDING;
+
             Instance.MaterializeSignaledWaitPackets(Completion);
 
             List<WinIoCompletionEntry> Taken = State.IoCompletionReservedEntries;

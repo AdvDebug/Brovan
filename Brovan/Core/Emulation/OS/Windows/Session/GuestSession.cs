@@ -20,7 +20,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         private const string TableFileName = "processes.bin";
 
         // Builds that disagree on the session files never share a session.
-        private const string ProtocolSuffix = "-m7";
+        private const string ProtocolSuffix = "-m8";
 
         private const int SlotSize = 256;
         private const int TableSize = SlotCount * SlotSize;
@@ -1001,6 +1001,13 @@ namespace Brovan.Core.Emulation.OS.Windows
         }
 
         internal static void WatchMembersAgain() => RequestWatcher(DueMembers);
+
+        // A terminate request that the watcher takes from now on leaves the exit status of this process.
+        internal static void MarkExitStarted()
+        {
+            lock (Sync)
+                _terminating = true;
+        }
 
         internal static void PollMembersNow() => RequestWatcher(DuePoll);
 

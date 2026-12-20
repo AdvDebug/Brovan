@@ -60,6 +60,9 @@ namespace Brovan.Core.Emulation.OS.Windows
                     return HandleStatus;
             }
 
+            if (SharedObjectClient.TryCollectFirst(Instance, Thread, Completion))
+                return NTSTATUS.STATUS_PENDING;
+
             Instance.MaterializeSignaledWaitPackets(Completion);
 
             if (!Thread.WaitActive)

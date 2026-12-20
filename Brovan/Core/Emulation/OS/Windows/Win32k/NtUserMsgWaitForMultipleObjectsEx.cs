@@ -83,6 +83,9 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             if (Thread.WaitActive)
                 return ContinueWait(Instance, Thread, State.MsgWaitMask);
 
+            if (Win32kQueuePort.TryCollectFirst(Instance, Thread))
+                return NTSTATUS.STATUS_PENDING;
+
             if (Count >= MaximumWaitObjects)
                 return NTSTATUS.STATUS_INVALID_PARAMETER;
 
@@ -105,6 +108,9 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 Instance.SetLastWinError(Win32kHelper.ERROR_NOT_SUPPORTED);
                 return (NTSTATUS)WaitFailed;
             }
+
+            if (SharedObjectClient.TryCollectFirst(Instance, Thread, State))
+                return NTSTATUS.STATUS_PENDING;
 
             bool WaitAll = (Flags & MWMO_WAITALL) != 0;
             bool Alertable = (Flags & MWMO_ALERTABLE) != 0;

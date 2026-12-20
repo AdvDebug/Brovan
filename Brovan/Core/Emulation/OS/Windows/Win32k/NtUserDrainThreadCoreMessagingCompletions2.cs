@@ -18,6 +18,9 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             if (Slot < 0)
                 return Win32kHelper.FailWithError(Instance, Win32kHelper.ERROR_INVALID_PARAMETER);
 
+            if (Win32kQueuePort.TryCollectFirst(Instance, Instance.CurrentThread))
+                return NTSTATUS.STATUS_PENDING;
+
             Win32kQueuePort.Drain(Instance, State, (ulong)Slot);
             Instance.SetBooleanSyscallReturn(true);
             return NTSTATUS.STATUS_SUCCESS;

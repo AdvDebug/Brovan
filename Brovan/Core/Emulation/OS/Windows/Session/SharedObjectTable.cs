@@ -88,6 +88,9 @@ namespace Brovan.Core.Emulation.OS.Windows
             internal int KeptEvent = -1;
 
             internal bool LookAsked;
+
+            // A wait completion packet of the member. No thread owns it, and it has no deadline.
+            internal bool Packet;
         }
 
         // Keeps its record until the member that the launch starts takes the hold, the writer drops it or the deadline passes.
@@ -125,6 +128,9 @@ namespace Brovan.Core.Emulation.OS.Windows
         // Called for every member that gets a new result.
         internal Action<MemberIncarnation>? ResultAdded;
 
+        // Called when the table first keeps state for a member, which is when its results start to count.
+        internal Action<MemberIncarnation>? MemberAdded;
+
         internal Action? WaitFlagged;
 
         // A table started after its home was lost numbers records and results past those of earlier homes.
@@ -139,7 +145,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             NextReservation = ResultBase;
         }
 
-        private const int SaveVersion = 2;
+        private const int SaveVersion = 3;
         private const int MaxSavedNameChars = 0x8000;
         private const byte SavedNamePresent = 1;
         private const byte SavedIndexed = 2;
@@ -234,6 +240,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                     WriteOwner(Writer, Queued.Owner);
                     Writer.Write(Queued.ThreadSequence);
                     Writer.Write(Queued.All);
+                    Writer.Write(Queued.Packet);
                     Writer.Write(Queued.Deadline);
                     Writer.Write(Queued.Records.Length);
                     int Process = 0;
@@ -431,7 +438,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                     QueuedWait Wait = new QueuedWait
                     {
                         Sequence = Reader.ReadUInt64(), Owner = ReadOwner(Reader), ThreadSequence = Reader.ReadUInt64(), All = Reader.ReadBoolean(),
-                        Deadline = Reader.ReadInt64(),
+                        Packet = Reader.ReadBoolean(), Deadline = Reader.ReadInt64(),
                     };
                     int Objects = Reader.ReadInt32();
                     if (Objects <= 0 || Objects > SharedObjectHome.MaxWaitObjects || Wait.Owner.Member != Member)
@@ -461,6 +468,11 @@ namespace Brovan.Core.Emulation.OS.Windows
                     }
 
                     if (State.Pending.ContainsKey(Wait.Sequence))
+                        return null;
+
+                    // A packet waits on one event, for the member and without a deadline.
+                    if (Wait.Packet && (Objects != 1 || Processes != 0 || Wait.Records[0].Kind != SharedObjectKind.Event || Wait.All
+                        || Wait.Owner.ThreadId != 0 || Wait.Deadline != long.MaxValue))
                         return null;
 
                     if (Processes != 0)
@@ -847,6 +859,36 @@ namespace Brovan.Core.Emulation.OS.Windows
             return NTSTATUS.STATUS_PENDING;
         }
 
+        // NT: the grant takes an auto-reset event.
+        internal NTSTATUS Associate(in SharedOwner Caller, ulong Sequence, int Id, uint Generation)
+        {
+            Record? Found = Get(Id, Generation);
+            if (Found == null || !Found.Holders.Contains(Caller.Member))
+                return NTSTATUS.STATUS_INVALID_HANDLE;
+
+            if (Found.Kind != SharedObjectKind.Event)
+                return NTSTATUS.STATUS_OBJECT_TYPE_MISMATCH;
+
+            // A registration holds the place of its result, so the bound is checked before the take.
+            MemberState Member = StateOf(Caller.Member);
+            if (Member.Pending.ContainsKey(Sequence))
+                return NTSTATUS.STATUS_INVALID_PARAMETER;
+            if (Member.Pending.Count + Member.Results.Count >= WaitBound)
+                return NTSTATUS.STATUS_INSUFFICIENT_RESOURCES;
+
+            Record[] Records = { Found };
+            if (TryTake(Caller, 0, Records, false, out _))
+                return NTSTATUS.STATUS_SUCCESS;
+
+            QueuedWait Queued = new QueuedWait
+            {
+                Owner = Caller with { ThreadId = 0 }, Sequence = Sequence, Records = Records, Deadline = long.MaxValue, Packet = true,
+            };
+            Member.Pending.Add(Sequence, Queued);
+            Found.Waits.Add(Queued);
+            return NTSTATUS.STATUS_PENDING;
+        }
+
         private static bool MayHoldProcess(Record?[] Found, int Processes, bool All)
         {
             if (All || Processes == Found.Length)
@@ -971,14 +1013,21 @@ namespace Brovan.Core.Emulation.OS.Windows
         /// collected. Unknown when the table has no such wait of that thread and no result for it, so nothing was cancelled.
         /// </returns>
         internal SharedCancel Cancel(in SharedOwner Caller, ulong ThreadSequence, ulong Sequence, out SharedResult Won)
+            => Cancel(Caller.Member, Sequence, false, Caller.ThreadId, ThreadSequence, out Won);
+
+        // The answers are those of a wait's cancel. A grant that came first has taken the event, and no cancel gives it back.
+        internal SharedCancel CancelPacket(in MemberIncarnation Member, ulong Sequence, out SharedResult Won)
+            => Cancel(Member, Sequence, true, 0, 0, out Won);
+
+        private SharedCancel Cancel(in MemberIncarnation Member, ulong Sequence, bool Packet, uint ThreadId, ulong ThreadSequence, out SharedResult Won)
         {
             Won = default;
-            if (!Members.TryGetValue(Caller.Member, out MemberState? State))
+            if (!Members.TryGetValue(Member, out MemberState? State))
                 return SharedCancel.Unknown;
 
             if (State.Pending.TryGetValue(Sequence, out QueuedWait? Queued))
             {
-                if (!IsThread(Queued, Caller.ThreadId, ThreadSequence))
+                if (Queued.Packet != Packet || (!Packet && !IsThread(Queued, ThreadId, ThreadSequence)))
                     return SharedCancel.Unknown;
 
                 State.Pending.Remove(Sequence);
@@ -996,6 +1045,26 @@ namespace Brovan.Core.Emulation.OS.Windows
             }
 
             return SharedCancel.Unknown;
+        }
+
+        // NT: a packet of a process whose end was seen takes no later set.
+        internal int EndPackets(in MemberIncarnation Member)
+        {
+            if (!Members.TryGetValue(Member, out MemberState? State))
+                return 0;
+
+            int Ended = 0;
+            foreach (QueuedWait Queued in State.Pending.Values.ToArray())
+            {
+                if (!Queued.Packet)
+                    continue;
+
+                State.Pending.Remove(Queued.Sequence);
+                Unlink(Queued);
+                Ended++;
+            }
+
+            return Ended;
         }
 
         // Ends every pending wait and every ticket whose deadline passed, and returns the next deadline.
@@ -1031,7 +1100,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             MemberState State = StateOf(Member);
             foreach (QueuedWait Queued in State.Pending.Values.ToArray())
             {
-                if (IsThread(Queued, ThreadId, ThreadSequence))
+                if (!Queued.Packet && IsThread(Queued, ThreadId, ThreadSequence))
                 {
                     State.Pending.Remove(Queued.Sequence);
                     Unlink(Queued);
@@ -1058,6 +1127,26 @@ namespace Brovan.Core.Emulation.OS.Windows
         }
 
         internal ulong LastResult(in MemberIncarnation Member) => Members.TryGetValue(Member, out MemberState? State) ? State.LastResult : 0;
+
+        /// <summary>
+        /// The word that tells a member how far its results have come. A slot's word is its newest member's, so a result
+        /// of an earlier member of the slot, which the sweep has not dropped yet, is never written over it.
+        /// </summary>
+        internal bool TryGetResultWord(in MemberIncarnation Member, out ulong Word)
+        {
+            Word = 0;
+            if (!Members.TryGetValue(Member, out MemberState? State))
+                return false;
+
+            foreach (MemberIncarnation Other in Members.Keys)
+            {
+                if (Other.Slot == Member.Slot && Other.Epoch > Member.Epoch)
+                    return false;
+            }
+
+            Word = State.LastResult;
+            return true;
+        }
 
         // The member ended. Its holds, reservations, tickets, waits and results go, and what it owns is abandoned.
         internal void Sweep(in MemberIncarnation Member)
@@ -1291,6 +1380,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             {
                 State = new MemberState { LastResult = ResultBase };
                 Members[Member] = State;
+                MemberAdded?.Invoke(Member);
             }
 
             return State;

@@ -77,6 +77,10 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             return -1;
         }
 
+        // Call it before any output, because a parked call starts again from the top.
+        internal static bool TryCollectFirst(BinaryEmulator Instance, EmulatedThread Thread)
+            => SharedObjectClient.TryCollectFirst(Instance, Thread, WinEmulatedThread.TryGetState(Thread)?.QueuePort);
+
         internal static bool TryEndMsgWait(BinaryEmulator Instance, EmulatedThread Thread, WindowsThreadState State, uint WakeMask, bool DrainHost = true)
         {
             if (State.QueuePort == null)

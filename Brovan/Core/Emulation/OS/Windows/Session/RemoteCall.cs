@@ -123,6 +123,8 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         private static bool _servicing;
 
+        internal static bool IsServicing => _servicing;
+
         internal static MailboxOutcome Send(BinaryEmulator? Instance, RemoteGuestProcess Target, SessionOperation Operation, ulong Address,
             ulong Argument, ReadOnlySpan<byte> Input, Span<byte> Output, out NTSTATUS Status, out int OutputLength, out ulong Result)
         {

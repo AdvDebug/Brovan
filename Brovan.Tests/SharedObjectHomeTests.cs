@@ -78,6 +78,98 @@ namespace Brovan.Tests
             Assert.Equal((NTSTATUS)1, Assert.Single(Results).Status);
         }
 
+        private NTSTATUS Associate(in SharedElement Event, ulong Sequence, out ulong Result)
+        {
+            byte[] Request = new byte[CallerBytes + SharedObjectHome.PacketBytes];
+            BinaryPrimitives.WriteUInt32LittleEndian(Request, CreatorMain.ProcessId);
+            BinaryPrimitives.WriteUInt32LittleEndian(Request.AsSpan(4), CreatorMain.ThreadId);
+            BinaryPrimitives.WriteUInt64LittleEndian(Request.AsSpan(CallerBytes), Sequence);
+            return SharedObjectHome.Serve(_table, Creator, SessionOperation.ObjectAssociatePacket, (uint)Event.Id, Event.Generation, Request, Span<byte>.Empty,
+                out Result, out _);
+        }
+
+        [Fact]
+        public void APacketRequestAnswersTheGrantOrTheEpochOfTheTableThatArmedIt()
+        {
+            Assert.True(SharedObjectHome.Serves(SessionOperation.ObjectAssociatePacket));
+            _table.CreateEvent(Creator, false, true, out int Id, out uint Generation);
+            SharedElement Event = new SharedElement(SharedObjectKind.Event, Id, Generation);
+
+            Assert.Equal(NTSTATUS.STATUS_SUCCESS, Associate(Event, 5, out _));
+            Assert.Equal(NTSTATUS.STATUS_PENDING, Associate(Event, 6, out ulong Epoch));
+            Assert.Equal(_table.Epoch, Epoch);
+
+            byte[] Short = new byte[CallerBytes + SharedObjectHome.PacketBytes - 1];
+            Assert.Equal(NTSTATUS.STATUS_INVALID_PARAMETER, SharedObjectHome.Serve(_table, Creator, SessionOperation.ObjectAssociatePacket, (uint)Id, Generation, Short,
+                Span<byte>.Empty, out _, out _));
+        }
+
+        private NTSTATUS CancelPacket(ulong Sequence, out ulong Result)
+        {
+            byte[] Request = new byte[CallerBytes];
+            BinaryPrimitives.WriteUInt32LittleEndian(Request, CreatorMain.ProcessId);
+            return SharedObjectHome.Serve(_table, Creator, SessionOperation.ObjectCancelPacket, 0, Sequence, Request, Span<byte>.Empty, out Result, out _);
+        }
+
+        [Fact]
+        public void APacketCancelRequestGivesTheThreeAnswers()
+        {
+            Assert.True(SharedObjectHome.Serves(SessionOperation.ObjectCancelPacket));
+            _table.CreateEvent(Creator, false, false, out int Id, out uint Generation);
+            SharedElement Event = new SharedElement(SharedObjectKind.Event, Id, Generation);
+            Assert.Equal(NTSTATUS.STATUS_PENDING, Associate(Event, 5, out _));
+            Assert.Equal(NTSTATUS.STATUS_PENDING, Associate(Event, 6, out _));
+            Assert.Equal(NTSTATUS.STATUS_SUCCESS, _table.SetEvent(Creator, Id, Generation, true, out _));
+
+            Assert.Equal(SharedObjectHome.CancelStatus(SharedCancel.Decided), CancelPacket(5, out ulong Won));
+            Assert.Equal((ulong)(uint)NTSTATUS.STATUS_SUCCESS, Won);
+            Assert.Equal(SharedObjectHome.CancelStatus(SharedCancel.Cancelled), CancelPacket(6, out _));
+            Assert.Equal(SharedObjectHome.CancelStatus(SharedCancel.Unknown), CancelPacket(6, out _));
+        }
+
+        [Fact]
+        public void ACollectAnswersTheWordOfItsAnswer()
+        {
+            _table.CreateEvent(Creator, false, false, out int Id, out uint Generation);
+            SharedElement Event = new SharedElement(SharedObjectKind.Event, Id, Generation);
+            Assert.Equal(NTSTATUS.STATUS_PENDING, Associate(Event, 5, out _));
+
+            byte[] Request = new byte[CallerBytes];
+            BinaryPrimitives.WriteUInt32LittleEndian(Request, CreatorMain.ProcessId);
+            byte[] Output = new byte[4 * SharedObjectHome.ResultSize];
+            Assert.Equal(NTSTATUS.STATUS_SUCCESS, SharedObjectHome.Serve(_table, Creator, SessionOperation.ObjectCollect, 0, 0, Request, Output, out ulong Word,
+                out int Length));
+            Assert.Equal(0, Length);
+            Assert.Equal(_table.LastResult(Creator), Word);
+
+            Assert.Equal(NTSTATUS.STATUS_SUCCESS, _table.SetEvent(Creator, Id, Generation, true, out _));
+            Assert.Equal(NTSTATUS.STATUS_SUCCESS, SharedObjectHome.Serve(_table, Creator, SessionOperation.ObjectCollect, 0, 0, Request, Output, out ulong Moved,
+                out Length));
+            Assert.Equal(SharedObjectHome.ResultSize, Length);
+            Assert.Equal(Word + 1, Moved);
+            Assert.Equal(_table.LastResult(Creator), Moved);
+        }
+
+        [Fact]
+        public void AMemberEndRequestDropsThePacketsOfItsSender()
+        {
+            Assert.True(SharedObjectHome.Serves(SessionOperation.ObjectEndPackets));
+            _table.CreateEvent(Creator, false, false, out int Id, out uint Generation);
+            SharedElement Event = new SharedElement(SharedObjectKind.Event, Id, Generation);
+            Assert.Equal(NTSTATUS.STATUS_PENDING, Associate(Event, 5, out _));
+            Assert.Equal(NTSTATUS.STATUS_PENDING, Associate(Event, 6, out _));
+
+            byte[] Request = new byte[CallerBytes];
+            BinaryPrimitives.WriteUInt32LittleEndian(Request, CreatorMain.ProcessId);
+            Assert.Equal(NTSTATUS.STATUS_SUCCESS, SharedObjectHome.Serve(_table, Creator, SessionOperation.ObjectEndPackets, 0, 0, Request, Span<byte>.Empty,
+                out ulong Dropped, out _));
+            Assert.Equal(2ul, Dropped);
+
+            Assert.Equal(NTSTATUS.STATUS_SUCCESS, _table.SetEvent(Creator, Id, Generation, true, out _));
+            Assert.Equal(NTSTATUS.STATUS_SUCCESS, _table.TryWait(CreatorMain, 1, new[] { Event }, false));
+            Assert.Equal(SharedObjectHome.CancelStatus(SharedCancel.Unknown), CancelPacket(5, out _));
+        }
+
         [Fact]
         public void PublishInOneBufferKeepsTheModeOfEveryEvent()
         {

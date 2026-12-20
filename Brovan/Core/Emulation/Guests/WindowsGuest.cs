@@ -103,6 +103,14 @@ namespace Brovan.Core.Emulation.Guests
         private const int HostJobDrainMilliseconds = 10000;
         private const int BorrowedFrameEndMilliseconds = 5000;
 
+        // The pass comes within one idle slice and then waits for the home, so twice the home's bound covers both.
+        private const int ExitRequestMilliseconds = 2 * SharedObjectClient.EndMilliseconds;
+
+        // The exit that a thread off the scheduler pass asked for, until the pass or that thread publishes it.
+        private uint _requestedExit;
+        private int _exitRequested;
+        private readonly ManualResetEventSlim _homeTold = new ManualResetEventSlim(false);
+
         private bool UsesDirectBlobStartup => IsBlob && _blobLaunchMode == WindowsBlobLaunchMode.Direct;
 
         /// <summary>
@@ -425,6 +433,8 @@ namespace Brovan.Core.Emulation.Guests
             EndHostJobs(Instance);
             CloseSectionFiles(Instance);
             CloseGpuShares(Instance);
+            using (Instance.KernelLock.EnterScope())
+                TellHomeOfEnd(Instance);
             SharedObjectHome.HandOver(Instance);
             GuestSession.RetireMailbox();
             Direct3DRuntimeChoice.OnGuestEnded();
@@ -609,6 +619,7 @@ namespace Brovan.Core.Emulation.Guests
             if (WinHelper == null)
                 return;
 
+            TellHomeOfEnd(Instance);
             NtTerminateJobObject.CloseJobsOfExitingProcess(Instance);
             WinHelper.HideDesktopWindow();
             Instance.MarkGuestEnded();
@@ -2521,17 +2532,56 @@ namespace Brovan.Core.Emulation.Guests
                 ExitCode =>
                 {
                     Instance.TriggerEventMessage($"[!] Another process in the session asked this one to stop with exit code 0x{ExitCode:X}.", LogFlags.Important);
-                    Utils.SetGuestExitCode(PublishExit(ExitCode));
-                    Instance.RequestTermination();
+                    RequestExit(Instance, ExitCode);
                 });
         }
 
         // Returns the exit code that stays, which the host process reports too.
-        internal static uint PublishExit(uint ExitCode)
+        private static uint PublishExit(uint ExitCode)
         {
             // The RPCSS region is given up first, so a later member of the slot can take it.
             RpcssSessionTable.End();
             return GuestSession.PublishExit(ExitCode);
+        }
+
+        /// <summary>
+        /// Publishes the exit of this process under KernelLock, after the home has dropped its packets.
+        /// </summary>
+        /// <returns>The exit code that stays, which the host process reports too.</returns>
+        internal static uint PublishExit(BinaryEmulator Instance, uint ExitCode)
+        {
+            GuestSession.MarkExitStarted();
+            Instance.WindowsGuest?.TellHomeOfEnd(Instance);
+            return PublishExit(ExitCode);
+        }
+
+        /// <summary>
+        /// Ends this process from a thread that is not on the scheduler pass. The pass tells the home and publishes the exit,
+        /// and a pass that does not come in time leaves the exit to this thread.
+        /// </summary>
+        internal static void RequestExit(BinaryEmulator Instance, uint ExitCode)
+        {
+            if (SharedObjectClient.EndsPackets && Instance.WindowsGuest is WindowsGuest Guest)
+            {
+                Guest._requestedExit = ExitCode;
+                Volatile.Write(ref Guest._exitRequested, 1);
+                Instance.RequestTermination();
+                Guest._homeTold.Wait(ExitRequestMilliseconds);
+                if (Interlocked.Exchange(ref Guest._exitRequested, 0) == 0)
+                    return;
+            }
+
+            Utils.SetGuestExitCode(PublishExit(ExitCode));
+            Instance.RequestTermination();
+        }
+
+        // Under KernelLock. An exit that another thread asked for is published here, after the home has the end.
+        private void TellHomeOfEnd(BinaryEmulator Instance)
+        {
+            SharedObjectClient.EndPackets(Instance);
+            if (Interlocked.Exchange(ref _exitRequested, 0) != 0)
+                Utils.SetGuestExitCode(PublishExit(_requestedExit));
+            _homeTold.Set();
         }
 
         // The host starts the root process without package claims, so only the root builds a package token.

@@ -13,6 +13,9 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             uint MaxMessage = (uint)Instance.WinHelper.GetArg(3);
             uint Flags = (uint)Instance.WinHelper.GetArg(4);
 
+            if (Win32kQueuePort.TryCollectFirst(Instance, Instance.CurrentThread))
+                return NTSTATUS.STATUS_PENDING;
+
             if (!Win32kHelper.IsKnownWindow(Instance, HwndFilter))
                 return Win32kHelper.FailWithError(Instance, Win32kHelper.ERROR_INVALID_WINDOW_HANDLE);
 

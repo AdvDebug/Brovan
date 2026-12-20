@@ -63,6 +63,22 @@ namespace Brovan.Tests
         }
 
         [Fact]
+        public void TheResultsBehindAKeptOneAreOfferedAndTheCursorStays()
+        {
+            List<SharedResult> Seen = new();
+            List<SharedResult> Offered = new();
+            ulong Applied = SharedObjectClient.ApplyCollected(null, Encode(First, Second, Third), 4, (_, Result) =>
+            {
+                Seen.Add(Result);
+                return Result.ResultSequence != 5;
+            }, (_, Result) => Offered.Add(Result));
+
+            Assert.Equal(4ul, Applied);
+            Assert.Equal(new[] { First }, Seen);
+            Assert.Equal(new[] { Second, Third }, Offered);
+        }
+
+        [Fact]
         public void ResultsAtOrBelowTheCursorAreNotAppliedAgain()
         {
             List<SharedResult> Seen = new();
@@ -74,6 +90,17 @@ namespace Brovan.Tests
 
             Assert.Equal(6ul, Applied);
             Assert.Equal(new[] { Second }, Seen);
+        }
+
+        [Fact]
+        public void PacketsAloneTickAsOftenAsAWaitLooksForALostHome()
+        {
+            int WaitTick = SharedObjectClient.CheckInterval(1);
+            int PacketTick = SharedObjectClient.CheckInterval(0);
+
+            Assert.Equal(50, WaitTick);
+            Assert.Equal(1000, PacketTick);
+            Assert.Equal(SessionPump.BackstopMilliseconds, PacketTick);
         }
 
         [Fact]

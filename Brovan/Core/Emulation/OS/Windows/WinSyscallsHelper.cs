@@ -12794,12 +12794,19 @@ namespace Brovan.Core.Emulation.OS.Windows
 
                 // NT: IopCloseWaitCompletionPacket cancels a packet that still waits. A queued completion stays queued.
                 case WinWaitCompletionPacket Packet:
+                {
+                    ulong Shared;
                     using (Packet.EnterStateScope())
                     {
-                        if (Packet.Associated && !Packet.QueuedCompletion)
+                        Shared = Packet.QueuedCompletion ? 0 : Packet.SharedSequence;
+                        if (Shared == 0 && Packet.Associated && !Packet.QueuedCompletion)
                             Packet.Disassociate();
                     }
+
+                    if (Shared != 0)
+                        SharedObjectClient.DropPacket(Emulator, Packet, Shared);
                     break;
+                }
 
                 case ReferencedNtObject Referenced:
                     Referenced.CloseLastHandle(Emulator);

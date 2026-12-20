@@ -47,7 +47,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         internal static bool IsHome => Volatile.Read(ref _table) != null;
 
-        internal static bool Serves(SessionOperation Operation) => Operation >= SessionOperation.ObjectCreateOrOpen && Operation <= SessionOperation.ObjectRescan;
+        internal static bool Serves(SessionOperation Operation) => Operation >= SessionOperation.ObjectCreateOrOpen && Operation <= SessionOperation.ObjectEndPackets;
 
         // Without the session lock. The generation read twice rejects a word that changed under the read.
         internal static bool TryReadHome(out MemberIncarnation Home, out uint ProcessId, out uint State, out ulong Generation)
@@ -108,6 +108,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             Table ??= new SharedObjectTable(Clock, EndReader, MemoryBudget.SharedObjectWaitsPerSlot, Generation);
             SharedObjectTable Served = Table;
             Table.ResultAdded = Member => PublishResult(Served, Member);
+            Table.MemberAdded = Member => PublishWord(Served, Member);
             Table.WaitFlagged = LookSoon;
 
             Mapping.WriteUInt64(GenerationOffset, Generation | WritingBit);
@@ -500,8 +501,9 @@ namespace Brovan.Core.Emulation.OS.Windows
                     for (int Index = 0; Index < Results.Count; Index++)
                         EncodeResult(Output.Slice(Index * ResultBytes, ResultBytes), Results[Index]);
 
+                    // The result is the word of this answer. A later result of the member moves the word past it.
                     OutputLength = Results.Count * ResultBytes;
-                    Result = (ulong)Results.Count;
+                    Result = Table.LastResult(Sender);
                     return NTSTATUS.STATUS_SUCCESS;
                 }
 
@@ -614,6 +616,30 @@ namespace Brovan.Core.Emulation.OS.Windows
                 case SessionOperation.ObjectRescan:
                     Table.Rescan(Sender);
                     return NTSTATUS.STATUS_SUCCESS;
+
+                // The body is the sequence of the registration, which the grant names.
+                case SessionOperation.ObjectAssociatePacket:
+                {
+                    if (Body.Length != PacketBytes)
+                        return NTSTATUS.STATUS_INVALID_PARAMETER;
+
+                    NTSTATUS Status = Table.Associate(Caller, BinaryPrimitives.ReadUInt64LittleEndian(Body), Id, Generation);
+                    if (Status == NTSTATUS.STATUS_PENDING)
+                        Result = Table.Epoch;
+                    return Status;
+                }
+
+                case SessionOperation.ObjectCancelPacket:
+                {
+                    SharedCancel Answer = Table.CancelPacket(Sender, Argument, out SharedResult Won);
+                    if (Answer == SharedCancel.Decided)
+                        Result = (uint)Won.Status;
+                    return CancelStatus(Answer);
+                }
+
+                case SessionOperation.ObjectEndPackets:
+                    Result = (uint)Table.EndPackets(Sender);
+                    return NTSTATUS.STATUS_SUCCESS;
             }
 
             return NTSTATUS.STATUS_NOT_SUPPORTED;
@@ -686,6 +712,8 @@ namespace Brovan.Core.Emulation.OS.Windows
             Count = Body.Length < LaunchHeaderBytes ? 0 : BinaryPrimitives.ReadInt32LittleEndian(Body);
             return Count > 0 && Count <= MaxLaunchEvents && Count <= (Body.Length - LaunchHeaderBytes) / EntryBytes;
         }
+
+        internal const int PacketBytes = 8;
 
         internal const int ObjectsHeaderBytes = 24;
         internal const int ElementBytes = 32;
@@ -813,12 +841,20 @@ namespace Brovan.Core.Emulation.OS.Windows
         // The home is the only writer of these words. A home that hands over publishes what its own sweep decided.
         private static void PublishResult(SharedObjectTable Table, MemberIncarnation Member)
         {
-            SessionMapping? Mapping = Open();
-            if (Mapping == null || (uint)Member.Slot >= GuestSession.SlotCount)
-                return;
+            if (PublishWord(Table, Member))
+                SessionPump.Ring(Member.Slot);
+        }
 
-            Mapping.WriteUInt64(ResultWordsOffset + Member.Slot * 8, Table.LastResult(Member));
-            SessionPump.Ring(Member.Slot);
+        // A new member's word starts at the number before its first result, whatever an earlier member of the slot left
+        // there, so its first result moves the word.
+        private static bool PublishWord(SharedObjectTable Table, MemberIncarnation Member)
+        {
+            SessionMapping? Mapping = Open();
+            if (Mapping == null || (uint)Member.Slot >= GuestSession.SlotCount || !Table.TryGetResultWord(Member, out ulong Word))
+                return false;
+
+            Mapping.WriteUInt64(ResultWordsOffset + Member.Slot * 8, Word);
+            return true;
         }
 
         private static SessionMapping? Open()

@@ -58,7 +58,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             Instance.WinHelper.OwnProcess.Exiting = true;
             NtTerminateJobObject.CloseJobsOfExitingProcess(Instance);
-            Utils.SetGuestExitCode(Guests.WindowsGuest.PublishExit(ExitCode));
+            Utils.SetGuestExitCode(Guests.WindowsGuest.PublishExit(Instance, ExitCode));
             TerminateThreads(Instance, ExitCode, false);
             Instance.WinHelper.HideDesktopWindow();
             Instance.MarkGuestEnded();

@@ -174,8 +174,7 @@ namespace Brovan.Android
                 return;
 
             const uint exitCode = (uint)NTSTATUS.STATUS_CONTROL_C_EXIT;
-            Utils.SetGuestExitCode(Core.Emulation.Guests.WindowsGuest.PublishExit(exitCode));
-            emulator.RequestTermination();
+            Core.Emulation.Guests.WindowsGuest.RequestExit(emulator, exitCode);
         }
 
         private void PostReplies()

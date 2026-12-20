@@ -20,6 +20,9 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 return Status;
             }
 
+            if (Win32kQueuePort.TryCollectFirst(Instance, Thread))
+                return NTSTATUS.STATUS_PENDING;
+
             Win32kQueuePort.TakePackets(Instance, State);
             if (Win32kHelper.HasQueuedInputEvent(Instance, Win32kHelper.QS_ALLINPUT, Thread.ThreadId))
             {

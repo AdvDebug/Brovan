@@ -734,17 +734,38 @@ namespace Brovan.Core.Emulation
                 if (Packet.QueuedCompletion || (Packet.Target.Waitable == null && !KernelLockCovered) || !TryAcquireWaitEntry(Packet.Target, null, out _))
                     continue;
 
-                WinIoCompletionEntry Entry = new WinIoCompletionEntry
-                {
-                    KeyContext = Packet.KeyContext,
-                    ApcContext = Packet.ApcContext,
-                    IoStatus = Packet.IoStatus,
-                    IoStatusInformation = Packet.IoStatusInformation,
-                    Packet = Packet
-                };
-                Completion.Post(Entry);
-                Packet.QueuedEntry = Entry;
+                QueueWaitPacket(Packet);
             }
+        }
+
+        private static void QueueWaitPacket(WinWaitCompletionPacket Packet)
+        {
+            WinIoCompletionEntry Entry = new WinIoCompletionEntry
+            {
+                KeyContext = Packet.KeyContext,
+                ApcContext = Packet.ApcContext,
+                IoStatus = Packet.IoStatus,
+                IoStatusInformation = Packet.IoStatusInformation,
+                Packet = Packet
+            };
+            Packet.Completion.Post(Entry);
+            Packet.QueuedEntry = Entry;
+        }
+
+        // A registration whose home was lost completes with STATUS_INVALID_HANDLE, as a wait on a lost home does.
+        internal void QueueGrantedWaitPacket(WinWaitCompletionPacket Packet, ulong Sequence, bool Lost = false)
+        {
+            using RankedLock.Scope SchedulerScope = SchedulerLock.EnterScope();
+            if (Packet.SharedSequence != Sequence || Packet.QueuedCompletion)
+                return;
+
+            if (Lost)
+            {
+                Packet.IoStatus = NTSTATUS.STATUS_INVALID_HANDLE;
+                Packet.IoStatusInformation = 0;
+            }
+
+            QueueWaitPacket(Packet);
         }
 
         private bool TryReserveIoCompletionEntries(WindowsThreadState State)

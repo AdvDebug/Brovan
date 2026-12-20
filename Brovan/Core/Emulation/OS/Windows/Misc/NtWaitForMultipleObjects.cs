@@ -83,6 +83,10 @@ namespace Brovan.Core.Emulation.OS.Windows
                     return Resolved;
             }
 
+            // NT: a set that queued a packet's completion has signalled the port. The home may still hold that grant.
+            if (SharedObjectClient.TryCollectFirst(Instance, Thread, State))
+                return NTSTATUS.STATUS_PENDING;
+
             return Instance.WaitForObjects(Thread, State, WaitAll, Alertable, Timeout);
         }
     }

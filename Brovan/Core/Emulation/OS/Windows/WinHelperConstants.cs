@@ -2929,6 +2929,9 @@ namespace Brovan.Core.Emulation.OS.Windows
         // Of those, the ones whose target has no wait object, such as console input, which only KernelLock covers.
         internal int UnwaitableTargetPackets;
 
+        // Of those, the ones on a shared event, which only the home grants.
+        internal int SharedPackets;
+
         public int PendingCount => Queued.Count;
 
         internal WinWorkerFactory Factory;
@@ -3288,6 +3291,9 @@ namespace Brovan.Core.Emulation.OS.Windows
         public ulong IoStatusInformation;
         public bool Associated;
 
+        // The registration at the home while the target is a shared event. A process never gives one twice.
+        internal ulong SharedSequence;
+
         private WinIoCompletionEntry QueuedEntryState;
 
         public WinIoCompletionEntry QueuedEntry
@@ -3304,7 +3310,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         public bool QueuedCompletion => QueuedEntryState != null;
 
-        internal void Associate(WinIoCompletion Port, WaitEntry TargetWait, ulong Key, ulong Apc, NTSTATUS Status, ulong Information)
+        internal void Associate(WinIoCompletion Port, WaitEntry TargetWait, ulong Key, ulong Apc, NTSTATUS Status, ulong Information, ulong Shared = 0)
         {
             CheckWrite();
             Completion = Port;
@@ -3314,6 +3320,9 @@ namespace Brovan.Core.Emulation.OS.Windows
             IoStatus = Status;
             IoStatusInformation = Information;
             Associated = true;
+            SharedSequence = Shared;
+            if (Shared != 0)
+                Port.SharedPackets++;
             Port.WaitPackets.Add(this);
             if (TargetWait.Waitable != null)
                 (TargetWait.Waitable.TargetedBy ??= new List<WinWaitCompletionPacket>()).Add(this);
@@ -3326,6 +3335,8 @@ namespace Brovan.Core.Emulation.OS.Windows
             CheckWrite();
             if (Associated)
             {
+                if (SharedSequence != 0)
+                    Completion.SharedPackets--;
                 Completion.WaitPackets.Remove(this);
                 if (Target.Waitable != null)
                     Target.Waitable.TargetedBy.Remove(this);
@@ -3334,6 +3345,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             }
 
             Associated = false;
+            SharedSequence = 0;
             QueuedEntry = null;
             Completion = null;
             Target = default;

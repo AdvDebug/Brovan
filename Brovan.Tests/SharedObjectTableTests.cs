@@ -1656,6 +1656,371 @@ namespace Brovan.Tests
             Assert.Equal(NTSTATUS.STATUS_INVALID_HANDLE, _table.Wait(ParentMain, ParentMainSequence, 1, AsMutex, false, long.MaxValue));
         }
 
+        private const ulong PacketSequence = 31;
+
+        private NTSTATUS Associate(in SharedOwner Caller, in SharedElement Event, ulong Sequence = PacketSequence)
+            => _table.Associate(Caller, Sequence, Event.Id, Event.Generation);
+
+        private NTSTATUS Poll(in SharedElement Event) => _table.TryWait(ParentMain, ParentMainSequence, new[] { Event }, false);
+
+        [Fact]
+        public void APacketOnASetManualResetEventIsGrantedAtTheRegister()
+        {
+            var E = NewEvent(ManualReset: true, Signaled: true);
+            Assert.Equal(NTSTATUS.STATUS_SUCCESS, Associate(ParentMain, E));
+            Assert.Empty(Collected(Parent));
+            Assert.Empty(_rung);
+            Assert.Equal(NTSTATUS.STATUS_SUCCESS, Poll(E));
+        }
+
+        [Fact]
+        public void APacketGrantedAtTheRegisterTakesAnAutoResetEvent()
+        {
+            var E = NewEvent(ManualReset: false, Signaled: true);
+            Assert.Equal(NTSTATUS.STATUS_SUCCESS, Associate(ParentMain, E));
+            Assert.Empty(Collected(Parent));
+            Assert.Equal(NTSTATUS.STATUS_TIMEOUT, Poll(E));
+        }
+
+        [Fact]
+        public void APacketOnAClearEventIsArmedUnderItsSequence()
+        {
+            var E = NewEvent(ManualReset: false);
+            Assert.Equal(NTSTATUS.STATUS_PENDING, Associate(ParentMain, E));
+            Assert.Empty(Collected(Parent));
+            Assert.Equal(NTSTATUS.STATUS_INVALID_PARAMETER, Associate(ParentMain, E));
+            Assert.Equal(NTSTATUS.STATUS_PENDING, Associate(ParentMain, E, PacketSequence + 1));
+        }
+
+        [Fact]
+        public void APacketNeedsAnEventThatItsMemberHolds()
+        {
+            var E = NewEvent(ManualReset: false, Signaled: true);
+            var M = Open(ParentMain);
+            Assert.Equal(NTSTATUS.STATUS_INVALID_HANDLE, Associate(ChildMain, E));
+            Assert.Equal(NTSTATUS.STATUS_OBJECT_TYPE_MISMATCH, Associate(ParentMain, M));
+            Assert.Equal(NTSTATUS.STATUS_INVALID_HANDLE, _table.Associate(ParentMain, PacketSequence, E.Id, E.Generation + 1));
+            Assert.Equal(NTSTATUS.STATUS_SUCCESS, Poll(E));
+        }
+
+        [Fact]
+        public void TheBoundRefusesAPacketBeforeItTakes()
+        {
+            var Clear = NewEvent(ManualReset: false);
+            var Ready = NewEvent(ManualReset: false, Signaled: true);
+            for (ulong Sequence = 1; Sequence <= 8; Sequence++)
+                Assert.Equal(NTSTATUS.STATUS_PENDING, Associate(ParentMain, Clear, Sequence));
+
+            Assert.Equal(NTSTATUS.STATUS_INSUFFICIENT_RESOURCES, Associate(ParentMain, Ready));
+            Assert.Equal(NTSTATUS.STATUS_SUCCESS, Poll(Ready));
+        }
+
+        [Fact]
+        public void AnArmedPacketBelongsToNoThread()
+        {
+            var E = NewEvent(ManualReset: false);
+            Assert.Equal(NTSTATUS.STATUS_PENDING, Associate(ParentMain, E));
+
+            _table.ThreadEnd(Parent, ParentMain.ThreadId, ParentMainSequence);
+            _table.ThreadEnd(Parent, 0, 0);
+            Assert.Equal(SharedCancel.Unknown, _table.Cancel(ParentMain, ParentMainSequence, PacketSequence, out _));
+            Assert.Equal(SharedCancel.Unknown, _table.Cancel(new SharedOwner(Parent, 100, 0), 0, PacketSequence, out _));
+
+            Set(E);
+            Assert.Equal(PacketSequence, Assert.Single(Collected(Parent)).WaitSequence);
+        }
+
+        [Fact]
+        public void ASetGrantsAnArmedPacketBeforeItAnswers()
+        {
+            var E = NewEvent(ManualReset: true);
+            Assert.Equal(NTSTATUS.STATUS_SUCCESS, _table.Redeem(Child, Launch, Ticket(E), E.Id, E.Generation));
+            Assert.Equal(NTSTATUS.STATUS_PENDING, Associate(ChildMain, E));
+            Assert.Equal(0ul, _table.LastResult(Child));
+
+            Set(E);
+            Assert.Equal(new[] { Child }, _rung);
+            Assert.Equal(1ul, _table.LastResult(Child));
+            SharedResult Granted = Assert.Single(Collected(Child));
+            Assert.Equal(PacketSequence, Granted.WaitSequence);
+            Assert.Equal(NTSTATUS.STATUS_SUCCESS, Granted.Status);
+            Assert.Equal(NTSTATUS.STATUS_SUCCESS, Poll(E));
+        }
+
+        [Fact]
+        public void ASetGrantsEveryPacketOnAManualResetEvent()
+        {
+            var E = NewEvent(ManualReset: true);
+            Assert.Equal(NTSTATUS.STATUS_PENDING, Associate(ParentMain, E, 1));
+            Assert.Equal(NTSTATUS.STATUS_PENDING, Associate(ParentMain, E, 2));
+
+            Set(E);
+            Assert.Equal(new ulong[] { 1, 2 }, Collected(Parent).Select(Result => Result.WaitSequence));
+        }
+
+        [Fact]
+        public void TheGrantAtASetTakesAnAutoResetEventOnce()
+        {
+            var E = NewEvent(ManualReset: false);
+            Assert.Equal(NTSTATUS.STATUS_PENDING, Associate(ParentMain, E, 1));
+            Assert.Equal(NTSTATUS.STATUS_PENDING, Associate(ParentMain, E, 2));
+
+            Set(E);
+            Assert.Equal(1ul, Assert.Single(Collected(Parent)).WaitSequence);
+            Assert.Equal(NTSTATUS.STATUS_TIMEOUT, Poll(E));
+
+            Set(E);
+            Assert.Equal(new ulong[] { 1, 2 }, Collected(Parent).Select(Result => Result.WaitSequence));
+            Assert.Equal(NTSTATUS.STATUS_TIMEOUT, Poll(E));
+
+            Set(E);
+            Assert.Equal(NTSTATUS.STATUS_SUCCESS, Poll(E));
+        }
+
+        [Fact]
+        public void AnOlderWaitTakesAnAutoResetEventBeforeAPacket()
+        {
+            var E = NewEvent(ManualReset: false);
+            Assert.Equal(NTSTATUS.STATUS_PENDING, _table.Wait(ParentOther, ParentOtherSequence, 1, new[] { E }, false, long.MaxValue));
+            Assert.Equal(NTSTATUS.STATUS_PENDING, Associate(ParentMain, E, 2));
+
+            Set(E);
+            Assert.Equal(1ul, Assert.Single(Collected(Parent)).WaitSequence);
+
+            Set(E);
+            Assert.Equal(new ulong[] { 1, 2 }, Collected(Parent).Select(Result => Result.WaitSequence));
+        }
+
+        [Fact]
+        public void AnArmedPacketHasNoDeadline()
+        {
+            var E = NewEvent(ManualReset: false);
+            Assert.Equal(NTSTATUS.STATUS_PENDING, Associate(ParentMain, E));
+
+            _now = long.MaxValue - 1;
+            Assert.Equal(long.MaxValue, _table.Expire());
+            Set(E);
+            Assert.Equal(NTSTATUS.STATUS_SUCCESS, Assert.Single(Collected(Parent)).Status);
+        }
+
+        [Fact]
+        public void ACancelBeforeTheSetLeavesTheEventSet()
+        {
+            var E = NewEvent(ManualReset: false);
+            Assert.Equal(NTSTATUS.STATUS_PENDING, Associate(ParentMain, E));
+            Assert.Equal(SharedCancel.Cancelled, _table.CancelPacket(Parent, PacketSequence, out _));
+
+            Set(E);
+            Assert.Empty(Collected(Parent));
+            Assert.Equal(NTSTATUS.STATUS_SUCCESS, Poll(E));
+            Assert.Equal(SharedCancel.Unknown, _table.CancelPacket(Parent, PacketSequence, out _));
+        }
+
+        [Fact]
+        public void ACancelAgainstAGrantLosesAndGivesNothingBack()
+        {
+            var E = NewEvent(ManualReset: false);
+            Assert.Equal(NTSTATUS.STATUS_PENDING, Associate(ParentMain, E));
+            Set(E);
+
+            Assert.Equal(SharedCancel.Decided, _table.CancelPacket(Parent, PacketSequence, out SharedResult Won));
+            Assert.Equal(PacketSequence, Won.WaitSequence);
+            Assert.Equal(NTSTATUS.STATUS_SUCCESS, Won.Status);
+            Assert.Equal(NTSTATUS.STATUS_TIMEOUT, Poll(E));
+            Assert.Equal(Won, Assert.Single(Collected(Parent)));
+        }
+
+        [Fact]
+        public void ACancelAfterTheGrantWasAcknowledgedIsUnknown()
+        {
+            var E = NewEvent(ManualReset: true);
+            Assert.Equal(NTSTATUS.STATUS_PENDING, Associate(ParentMain, E));
+            Set(E);
+
+            _table.Collect(Parent, _table.LastResult(Parent), 16, new List<SharedResult>());
+            Assert.Equal(SharedCancel.Unknown, _table.CancelPacket(Parent, PacketSequence, out _));
+        }
+
+        [Fact]
+        public void APacketCancelEndsNoWaitOfAThread()
+        {
+            var E = NewEvent(ManualReset: false);
+            Assert.Equal(NTSTATUS.STATUS_PENDING, _table.Wait(ParentMain, ParentMainSequence, 1, new[] { E }, false, long.MaxValue));
+            Assert.Equal(SharedCancel.Unknown, _table.CancelPacket(Parent, 1, out _));
+
+            Set(E);
+            Assert.Equal(1ul, Assert.Single(Collected(Parent)).WaitSequence);
+        }
+
+        [Fact]
+        public void TheEndOfAMemberDropsItsPackets()
+        {
+            var E = NewEvent(ManualReset: false);
+            Assert.Equal(NTSTATUS.STATUS_SUCCESS, _table.Redeem(Child, Launch, Ticket(E), E.Id, E.Generation));
+            Assert.Equal(NTSTATUS.STATUS_PENDING, Associate(ChildMain, E));
+
+            _table.Sweep(Child);
+            Set(E);
+            Assert.Empty(_rung);
+            Assert.Equal(NTSTATUS.STATUS_SUCCESS, Poll(E));
+            Assert.Equal(SharedCancel.Unknown, _table.CancelPacket(Child, PacketSequence, out _));
+        }
+
+        [Fact]
+        public void AMemberEndDropsItsPacketsSoALaterSetStays()
+        {
+            var E = NewEvent(ManualReset: false);
+            Assert.Equal(NTSTATUS.STATUS_SUCCESS, _table.Redeem(Child, Launch, Ticket(E), E.Id, E.Generation));
+            Assert.Equal(NTSTATUS.STATUS_PENDING, Associate(ChildMain, E));
+            Assert.Equal(NTSTATUS.STATUS_PENDING, Associate(ChildMain, E, PacketSequence + 1));
+
+            Assert.Equal(2, _table.EndPackets(Child));
+            Set(E);
+            Assert.Empty(_rung);
+            Assert.Empty(Collected(Child));
+            Assert.Equal(NTSTATUS.STATUS_SUCCESS, Poll(E));
+            Assert.Equal(SharedCancel.Unknown, _table.CancelPacket(Child, PacketSequence, out _));
+            Assert.Equal(0, _table.EndPackets(Child));
+        }
+
+        [Fact]
+        public void AMemberEndGivesTheSetToThePacketBehind()
+        {
+            var E = NewEvent(ManualReset: false);
+            Assert.Equal(NTSTATUS.STATUS_SUCCESS, _table.Redeem(Child, Launch, Ticket(E), E.Id, E.Generation));
+            Assert.Equal(NTSTATUS.STATUS_PENDING, Associate(ChildMain, E));
+            Assert.Equal(NTSTATUS.STATUS_PENDING, Associate(ParentMain, E, PacketSequence + 1));
+
+            Assert.Equal(1, _table.EndPackets(Child));
+            Set(E);
+            Assert.Equal(new[] { Parent }, _rung);
+            Assert.Equal(PacketSequence + 1, Assert.Single(Collected(Parent)).WaitSequence);
+        }
+
+        [Fact]
+        public void AMemberEndKeepsTheWaitsTheHoldsAndTheGrantsOfTheMember()
+        {
+            var Granted = NewEvent(ManualReset: false);
+            var E = NewEvent(ManualReset: false);
+            Assert.Equal(NTSTATUS.STATUS_SUCCESS, _table.Redeem(Child, Launch, Ticket(Granted), Granted.Id, Granted.Generation));
+            Assert.Equal(NTSTATUS.STATUS_SUCCESS, _table.Redeem(Child, Launch, Ticket(E), E.Id, E.Generation));
+            Assert.Equal(NTSTATUS.STATUS_PENDING, Associate(ChildMain, Granted));
+            Set(Granted);
+            Assert.Equal(NTSTATUS.STATUS_PENDING, _table.Wait(ChildMain, ChildMainSequence, 2, new[] { E }, false, long.MaxValue));
+            Assert.Equal(NTSTATUS.STATUS_PENDING, Associate(ChildMain, E, PacketSequence + 1));
+
+            Assert.Equal(1, _table.EndPackets(Child));
+            Assert.Equal(NTSTATUS.STATUS_SUCCESS, _table.Close(Parent, E.Id, E.Generation));
+            Assert.Equal(NTSTATUS.STATUS_SUCCESS, _table.SetEvent(Child, E.Id, E.Generation, true, out _));
+            Assert.Equal(new ulong[] { PacketSequence, 2 }, Collected(Child).Select(Result => Result.WaitSequence));
+        }
+
+        [Fact]
+        public void AMemberEndOfAnUnknownMemberDropsNothing()
+        {
+            var E = NewEvent(ManualReset: false);
+            Assert.Equal(NTSTATUS.STATUS_PENDING, Associate(ParentMain, E));
+
+            Assert.Equal(0, _table.EndPackets(Child));
+            Set(E);
+            Assert.Equal(PacketSequence, Assert.Single(Collected(Parent)).WaitSequence);
+        }
+
+        [Fact]
+        public void AReusedSlotStartsItsWordBeforeItsFirstResult()
+        {
+            Dictionary<int, ulong> Words = new();
+            void Publish(MemberIncarnation Member)
+            {
+                if (_table.TryGetResultWord(Member, out ulong Word))
+                    Words[Member.Slot] = Word;
+            }
+
+            _table.ResultAdded = Publish;
+            _table.MemberAdded = Publish;
+
+            var E = NewEvent(ManualReset: false);
+            Assert.Equal(NTSTATUS.STATUS_SUCCESS, _table.Redeem(Child, Launch, Ticket(E), E.Id, E.Generation));
+            Assert.Equal(NTSTATUS.STATUS_PENDING, Associate(ChildMain, E));
+            Assert.Equal(NTSTATUS.STATUS_PENDING, Associate(ChildMain, E, PacketSequence + 1));
+            Set(E);
+            ulong Left = Words[Child.Slot];
+            Assert.Equal(_table.LastResult(Child), Left);
+
+            MemberIncarnation Next = new MemberIncarnation(Child.Slot, Child.Holder + 1, Child.Epoch + 1);
+            SharedOwner NextMain = new SharedOwner(Next, 300, 3000);
+            _table.CreateEvent(Next, false, false, out int Id, out uint Generation);
+            Assert.Equal(Left, Words[Child.Slot]);
+            Assert.Equal(NTSTATUS.STATUS_PENDING, _table.Associate(NextMain, PacketSequence, Id, Generation));
+            Assert.NotEqual(Left, Words[Next.Slot]);
+            Assert.Equal(_table.LastResult(Next), Words[Next.Slot]);
+
+            Set(E);
+            Assert.Equal(Left + 1, _table.LastResult(Child));
+            Assert.False(_table.TryGetResultWord(Child, out _));
+            Assert.Equal(_table.LastResult(Next), Words[Next.Slot]);
+
+            Assert.Equal(NTSTATUS.STATUS_SUCCESS, _table.SetEvent(Next, Id, Generation, true, out _));
+            Assert.Equal(Left, Words[Next.Slot]);
+            Assert.Equal(_table.LastResult(Next), Words[Next.Slot]);
+        }
+
+        [Fact]
+        public void AMemberWithoutStateHasNoResultWord()
+        {
+            Assert.False(_table.TryGetResultWord(Child, out _));
+            List<MemberIncarnation> Added = new();
+            _table.MemberAdded = Added.Add;
+
+            Assert.Empty(Collected(Child));
+            Assert.Empty(Collected(Child));
+            Assert.Equal(new[] { Child }, Added);
+            Assert.True(_table.TryGetResultWord(Child, out ulong Word));
+            Assert.Equal(_table.LastResult(Child), Word);
+        }
+
+        [Fact]
+        public void AnArmedPacketKeepsItsEventUntilTheCancel()
+        {
+            var E = NewEvent(ManualReset: false);
+            Assert.Equal(NTSTATUS.STATUS_PENDING, Associate(ParentMain, E));
+            Assert.Equal(NTSTATUS.STATUS_SUCCESS, _table.Close(Parent, E.Id, E.Generation));
+            Assert.Equal(1, _table.Count);
+
+            Assert.Equal(SharedCancel.Cancelled, _table.CancelPacket(Parent, PacketSequence, out _));
+            Assert.Equal(0, _table.Count);
+        }
+
+        [Fact]
+        public void HandoverKeepsAnArmedPacketOfItsMember()
+        {
+            var E = NewEvent(ManualReset: false);
+            Assert.Equal(NTSTATUS.STATUS_PENDING, Associate(ParentMain, E));
+
+            SharedObjectTable Next = Reload();
+            Next.ThreadEnd(Parent, 0, 0);
+            Assert.Equal(SharedCancel.Unknown, Next.Cancel(new SharedOwner(Parent, 100, 0), 0, PacketSequence, out _));
+            Assert.Equal(NTSTATUS.STATUS_INVALID_PARAMETER, Next.Associate(ParentMain, PacketSequence, E.Id, E.Generation));
+
+            Assert.Equal(NTSTATUS.STATUS_SUCCESS, Next.SetEvent(Parent, E.Id, E.Generation, true, out _));
+            List<SharedResult> Results = new();
+            Next.Collect(Parent, 0, 16, Results);
+            Assert.Equal(PacketSequence, Assert.Single(Results).WaitSequence);
+            Assert.Equal(NTSTATUS.STATUS_TIMEOUT, Next.TryWait(ParentMain, ParentMainSequence, new[] { E }, false));
+        }
+
+        [Fact]
+        public void HandoverKeepsTheCancelOfAnArmedPacket()
+        {
+            var E = NewEvent(ManualReset: true);
+            Assert.Equal(NTSTATUS.STATUS_PENDING, Associate(ParentMain, E));
+
+            SharedObjectTable Next = Reload();
+            Assert.Equal(SharedCancel.Cancelled, Next.CancelPacket(Parent, PacketSequence, out _));
+            Assert.Equal(NTSTATUS.STATUS_SUCCESS, Next.SetEvent(Parent, E.Id, E.Generation, true, out _));
+            Assert.Empty(_rung);
+        }
+
         [Fact]
         public void AnImageOfAnotherVersionIsRefused()
         {
@@ -1665,7 +2030,7 @@ namespace Brovan.Tests
                 _table.Save(Writer);
 
             byte[] Image = Stream.ToArray();
-            Assert.Equal(2, BitConverter.ToInt32(Image, 0));
+            Assert.Equal(3, BitConverter.ToInt32(Image, 0));
             Image[0] = 1;
             using BinaryReader Reader = new BinaryReader(new MemoryStream(Image));
             Assert.Null(SharedObjectTable.Load(Reader, () => _now, ReadEnds, 8));

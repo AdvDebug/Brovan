@@ -121,10 +121,27 @@ namespace Brovan.Core.Emulation.OS.Windows
         private const int OpenAnswerBytes = 24;
         private const int CollectResults = 64;
 
-        // A lost ring costs at most this long.
+        // A lost ring costs a wait at most this long.
         private const int CheckMilliseconds = 50;
 
+        // Packets alone need no such check, because a grant moves the result word, which every pass reads. Their tick backs
+        // that up and finds a home that was lost without a word, as often as a wait looks for one.
+        private const int PacketCheckMilliseconds = CheckMilliseconds * (int)ClaimEveryChecks;
+
+        // A home that is busy answers within a few scheduler passes. One that takes longer keeps the packets until its sweep,
+        // and the exit goes on.
+        internal const int EndMilliseconds = 250;
+
         private static readonly Dictionary<ulong, SharedWait> Waits = new Dictionary<ulong, SharedWait>();
+
+        // The packets on a shared event that the home has not granted. The epoch is zero until the home has armed the packet.
+        private static readonly Dictionary<ulong, (WinWaitCompletionPacket Packet, ulong Epoch)> Packets = new();
+
+        // The home is told of the end of a process that ever armed a packet, also when the cancel of its last one is still on its way.
+        private static volatile bool _packetsUsed;
+        private static bool _ended;
+
+        // Waits and packets draw from one counter, so a result names one of them.
         private static ulong _nextWaitSequence;
         private static volatile int _waitCount;
 
@@ -140,9 +157,15 @@ namespace Brovan.Core.Emulation.OS.Windows
         private static ulong _acknowledged;
         private static bool _collecting;
         private static ulong _seenWord;
+
+        // The last collect filled its answer and moved the cursor, so the home may hold more.
+        private static bool _resultsLeft;
+
+        private static TaskCompletionSource? _collected;
         private static volatile bool _used;
         private static volatile bool _cancelDue;
         private static long _nextCheck;
+        private static volatile int _checkEvery = PacketCheckMilliseconds;
         private static uint _checks;
         private const uint ClaimEveryChecks = 20;
         private static ulong _knownEpoch;
@@ -154,6 +177,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         internal static readonly SharedObjectCall.Completion Ignore = static (_, _, Status, _, _) => Status;
         private static readonly Func<BinaryEmulator, SharedResult, bool> ApplyResult =
             static (Instance, Result) => Apply(Instance, Result.WaitSequence, Result.Status);
+        private static readonly Action<BinaryEmulator, SharedResult> GrantBehind = static (Instance, Result) => Grant(Instance, Result.WaitSequence);
 
         internal static readonly Func<NTSTATUS> NotFound = static () => NTSTATUS.STATUS_OBJECT_NAME_NOT_FOUND;
 
@@ -322,6 +346,19 @@ namespace Brovan.Core.Emulation.OS.Windows
                     Apply(Instance, Sequence, NTSTATUS.STATUS_INVALID_HANDLE);
             }
 
+            Lost = null;
+            foreach (KeyValuePair<ulong, (WinWaitCompletionPacket Packet, ulong Epoch)> Registered in Packets)
+            {
+                if (Registered.Value.Epoch != 0 && Registered.Value.Epoch != Epoch)
+                    (Lost ??= new List<ulong>()).Add(Registered.Key);
+            }
+
+            if (Lost != null)
+            {
+                foreach (ulong Sequence in Lost)
+                    Grant(Instance, Sequence, Lost: true);
+            }
+
             foreach (WinMutex Mutex in Instance.WinHelper.WinMutexes)
             {
                 if (Mutex is WinSharedMutex { Stale: false } Proxy && Proxy.TableEpoch != Epoch)
@@ -449,7 +486,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             }
 
             Waits[Sequence] = Parked;
-            _waitCount = Waits.Count;
+            CountWaits();
             if (HoldsProcess)
                 _processWaits++;
             if (!Instance.WinHelper.TryParkForIoRequest(Parked, Alertable))
@@ -505,12 +542,155 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         internal static bool HasWaits => _waitCount != 0;
 
+        private static void CountWaits()
+        {
+            _waitCount = Waits.Count + Packets.Count;
+            int Every = CheckInterval(Waits.Count);
+            if (Every < _checkEvery)
+                Volatile.Write(ref _nextCheck, Math.Min(Volatile.Read(ref _nextCheck), Environment.TickCount64 + Every));
+            _checkEvery = Every;
+        }
+
+        internal static int CheckInterval(int WaitCount) => WaitCount != 0 ? CheckMilliseconds : PacketCheckMilliseconds;
+
+        internal static ulong NextPacketSequence() => ++_nextWaitSequence;
+
+        internal static NTSTATUS AssociatePacket(BinaryEmulator Instance, WinWaitCompletionPacket Packet, SharedEventKey Key, ulong AlreadySignaledPtr)
+        {
+            // The home was told that this process ends, so it gets no packet that would outlive the end.
+            if (_ended)
+                return AlreadySignaledPtr != 0 && !Instance.WinHelper.WriteByte(AlreadySignaledPtr, 0) ? NTSTATUS.STATUS_ACCESS_VIOLATION : NTSTATUS.STATUS_SUCCESS;
+
+            _packetsUsed = true;
+            ulong Sequence = Packet.SharedSequence;
+            Packets[Sequence] = (Packet, 0);
+            CountWaits();
+
+            byte[] Input = Request(Instance, SharedObjectHome.PacketBytes, out Span<byte> Body);
+            BinaryPrimitives.WriteUInt64LittleEndian(Body, Sequence);
+            return RemoteCalls.Start(Instance, new SharedObjectCall(SessionOperation.ObjectAssociatePacket, (uint)Key.RecordId, Key.RecordGeneration, Input, 0,
+                (Instance, Call, Status, Result, _) =>
+                {
+                    bool Granted = Status == NTSTATUS.STATUS_SUCCESS;
+                    if (Status == NTSTATUS.STATUS_PENDING && Result != SharedObjectHome.TableEpoch)
+                        Status = NTSTATUS.STATUS_INVALID_HANDLE;
+
+                    if (Granted)
+                    {
+                        Grant(Instance, Sequence);
+                    }
+                    else if (Status == NTSTATUS.STATUS_PENDING)
+                    {
+                        if (Packets.ContainsKey(Sequence))
+                            Packets[Sequence] = (Packet, Result);
+                    }
+                    else
+                    {
+                        Disassociate(Instance, Packet, Sequence);
+                        return Status;
+                    }
+
+                    if (AlreadySignaledPtr != 0 && !Call.CallerGone && !Instance.WinHelper.WriteByte(AlreadySignaledPtr, Granted ? (byte)1 : (byte)0))
+                        return NTSTATUS.STATUS_ACCESS_VIOLATION;
+                    return NTSTATUS.STATUS_SUCCESS;
+                }));
+        }
+
+        internal static bool EndsPackets => _packetsUsed;
+
+        /// <summary>
+        /// Tells the home that this process ends, so it drops the packets of the process, and waits for the answer at most
+        /// <see cref="EndMilliseconds"/>. Runs under KernelLock before the end can be seen. The request goes behind every
+        /// earlier one, so a packet whose register is still on its way is dropped too.
+        /// </summary>
+        internal static void EndPackets(BinaryEmulator Instance)
+        {
+            if (_ended)
+                return;
+
+            _ended = true;
+            if (!_packetsUsed || SharedObjectHome.Disabled || GuestSession.OwnSlot < 0)
+                return;
+
+            bool Answered = false;
+            RemoteCalls.Post(Instance, new SharedObjectCall(SessionOperation.ObjectEndPackets, 0, 0, Request(Instance, null, 0, out _), 0,
+                (_, _, Status, _, _) =>
+                {
+                    Answered = true;
+                    return Status;
+                }));
+
+            // An answer taken inside a pass that is already running ends the call after this returns.
+            if (RemoteCalls.IsServicing)
+                return;
+
+            long Deadline = Environment.TickCount64 + EndMilliseconds;
+            while (true)
+            {
+                long Seen = SessionPump.Deliveries;
+                RemoteCalls.Service(Instance);
+                if (Answered || Environment.TickCount64 >= Deadline)
+                    return;
+
+                SessionPump.WaitForDelivery(Seen, SessionPump.AnySlot, false, Deadline, EndMilliseconds, 1, CancellationToken.None);
+            }
+        }
+
+        // A grant is applied once. The home may send it again, and it finds no packet then.
+        private static void Grant(BinaryEmulator Instance, ulong Sequence, bool Lost = false)
+        {
+            if (!Packets.Remove(Sequence, out (WinWaitCompletionPacket Packet, ulong Epoch) Registered))
+                return;
+
+            CountWaits();
+            Instance.QueueGrantedWaitPacket(Registered.Packet, Sequence, Lost);
+        }
+
+        internal static NTSTATUS CancelPacket(BinaryEmulator Instance, WinWaitCompletionPacket Packet, ulong Sequence, bool RemoveSignaledPacket)
+            => RemoteCalls.Start(Instance, new SharedObjectCall(SessionOperation.ObjectCancelPacket, 0, Sequence, Request(Instance, 0, out _), 0,
+                (Instance, _, Status, _, _) =>
+                {
+                    EndRegistration(Instance, Sequence, Status);
+                    using RankedLock.Scope StateScope = Packet.EnterStateScope();
+
+                    // A later association of the packet is not this cancel's.
+                    return Packet.SharedSequence == Sequence ? NtCancelWaitCompletionPacket.Finish(Packet, RemoveSignaledPacket) : NTSTATUS.STATUS_CANCELLED;
+                }));
+
+        internal static void DropPacket(BinaryEmulator Instance, WinWaitCompletionPacket Packet, ulong Sequence)
+            => RemoteCalls.Post(Instance, new SharedObjectCall(SessionOperation.ObjectCancelPacket, 0, Sequence, Request(Instance, 0, out _), 0,
+                (Instance, _, Status, _, _) =>
+                {
+                    EndRegistration(Instance, Sequence, Status);
+                    Disassociate(Instance, Packet, Sequence);
+                    return Status;
+                }));
+
+        // The home answered a cancel. A grant that came first is queued here, before the collect brings it.
+        private static void EndRegistration(BinaryEmulator Instance, ulong Sequence, NTSTATUS Status)
+        {
+            if (Status == NTSTATUS.STATUS_SUCCESS)
+                Grant(Instance, Sequence);
+            else if (Packets.Remove(Sequence))
+                CountWaits();
+        }
+
+        private static void Disassociate(BinaryEmulator Instance, WinWaitCompletionPacket Packet, ulong Sequence)
+        {
+            if (Packets.Remove(Sequence))
+                CountWaits();
+
+            using RankedLock.Scope StateScope = Packet.EnterStateScope();
+            if (Packet.SharedSequence == Sequence && !Packet.QueuedCompletion)
+                Packet.Disassociate();
+        }
+
         private static void RemoveWait(SharedWait Wait)
         {
             if (!Waits.Remove(Wait.Sequence))
                 return;
 
-            _waitCount = Waits.Count;
+            CountWaits();
             if (Wait.HoldsProcess)
                 _processWaits--;
             if (Wait.Kept != null)
@@ -552,7 +732,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         internal static void Pump(BinaryEmulator Instance)
         {
             bool Ticked = _waitCount != 0 && Environment.TickCount64 >= Volatile.Read(ref _nextCheck);
-            Volatile.Write(ref _nextCheck, Environment.TickCount64 + CheckMilliseconds);
+            Volatile.Write(ref _nextCheck, Environment.TickCount64 + _checkEvery);
 
             if (_endsDue)
                 SendThreadEnds(Instance);
@@ -570,8 +750,10 @@ namespace Brovan.Core.Emulation.OS.Windows
                 DropStale(Instance, Epoch);
 
             // Waits need a home to decide them. A home that ended without a word is found by the mailbox check in the claim.
+            // A wait pumps every tick and checks on every twentieth, and packets alone check on each of their ticks.
+            bool ClaimDue = Waits.Count != 0 ? ++_checks % ClaimEveryChecks == 0 : Ticked;
             if (_waitCount != 0 && !SharedObjectHome.IsHome
-                && (++_checks % ClaimEveryChecks == 0 || (SharedObjectHome.TryReadHome(out _, out _, out uint HomeState, out _) && HomeState != SharedObjectHome.StateServing)))
+                && (ClaimDue || (SharedObjectHome.TryReadHome(out _, out _, out uint HomeState, out _) && HomeState != SharedObjectHome.StateServing)))
                 SharedObjectHome.TryClaim(Instance);
 
             if (_cancelDue)
@@ -591,44 +773,132 @@ namespace Brovan.Core.Emulation.OS.Windows
                 RemoteCalls.Post(Instance, new SharedObjectCall(SessionOperation.ObjectRescan, 0, 0, Request(Instance, 0, out _), 0, Ignore));
             }
 
-            // The word of a reused slot can hold another incarnation's sequence, so any change asks, and so does each tick of a wait.
+            // The word differs from the last answer's while the home holds a result that the answer did not bring. Before the
+            // home knows this process, the word is an earlier member's of the slot, and the first answer replaces it. Each
+            // tick asks too.
             ulong Word = SharedObjectHome.ResultWord(GuestSession.OwnSlot);
             if (_collecting || (_applied <= _acknowledged && Word == _seenWord && !Ticked))
                 return;
 
+            Collect(Instance, Word);
+        }
+
+        private static void Collect(BinaryEmulator Instance, ulong Word)
+        {
             _collecting = true;
-            _seenWord = Word;
             ulong Sent = _applied;
             RemoteCalls.Post(Instance, new SharedObjectCall(SessionOperation.ObjectCollect, 0, Sent, Request(Instance, 0, out _),
-                CollectResults * SharedObjectHome.ResultSize, (Instance, _, Status, _, Answer) =>
+                CollectResults * SharedObjectHome.ResultSize, (Instance, _, Status, Answered, Answer) =>
                 {
                     _collecting = false;
-                    if (Status != NTSTATUS.STATUS_SUCCESS)
-                        return Status;
+                    _resultsLeft = false;
 
-                    _acknowledged = Math.Max(_acknowledged, Sent);
-                    _applied = ApplyCollected(Instance, Answer, _applied, ApplyResult);
+                    // The home's word for this answer. The word read at the post can be an earlier member's of the slot, and
+                    // it stands only for a collect that failed, so the next one waits for a change or a tick.
+                    _seenWord = Status == NTSTATUS.STATUS_SUCCESS ? Answered : Word;
+                    if (Status == NTSTATUS.STATUS_SUCCESS)
+                    {
+                        _acknowledged = Math.Max(_acknowledged, Sent);
+                        ulong Before = _applied;
+                        _applied = ApplyCollected(Instance, Answer, Before, ApplyResult, GrantBehind);
+                        _resultsLeft = Answer.Length == CollectResults * SharedObjectHome.ResultSize && _applied != Before;
+                    }
+
+                    if (_collected != null)
+                    {
+                        _collected.TrySetResult();
+                        _collected = null;
+                        Instance.WakeSignal.Bump();
+                    }
+
                     return Status;
                 }));
         }
 
         /// <summary>
+        /// Parks the caller until the results that the home has published for this process are applied, so a read of a port
+        /// with a packet on a shared event sees every grant that a set has answered. Call it before any output, because a
+        /// parked call starts again from the top.
+        /// </summary>
+        internal static bool TryCollectFirst(BinaryEmulator Instance, EmulatedThread? Thread, WinIoCompletion? Completion)
+        {
+            if (Completion == null || Volatile.Read(ref Completion.SharedPackets) == 0 || Thread == null || Thread.WaitActive)
+                return false;
+
+            // The word of the last collect that ended still stands, so the home holds nothing new, also while a tick's
+            // collect is in flight. A collect that this process serves as the home ends inside the call.
+            while (true)
+            {
+                ulong Word = SharedObjectHome.ResultWord(GuestSession.OwnSlot);
+                if (!_resultsLeft && Word == _seenWord)
+                    return false;
+
+                if (_collecting)
+                    break;
+
+                // Another process writes the word. An answer inside the call that brought nothing leaves it to the pump.
+                ulong Before = _applied;
+                Collect(Instance, Word);
+                if (!_collecting && _applied == Before)
+                    return false;
+            }
+
+            _collected ??= new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            return Instance.WinHelper.TryRetrySyscallWhenDone(_collected.Task);
+        }
+
+        /// <summary>
+        /// The same check for an object wait, which a port, or a worker factory through its port, ends when a completion is
+        /// queued. A process that never armed a packet on a shared event pays one field read.
+        /// </summary>
+        internal static bool TryCollectFirst(BinaryEmulator Instance, EmulatedThread Thread, WindowsThreadState State)
+        {
+            if (!_packetsUsed)
+                return false;
+
+            for (int Index = 0; Index < State.WaitObjectCount; Index++)
+            {
+                WinIoCompletion? Completion = State.WaitObjects[Index].Waitable switch
+                {
+                    WinIoCompletion Port => Port,
+                    WinWorkerFactory Factory => Factory.Completion,
+                    _ => null,
+                };
+                if (TryCollectFirst(Instance, Thread, Completion))
+                    return true;
+            }
+
+            return false;
+        }
+
+        /// <summary>
         /// Applies collected results in order, and stops at the first one that <paramref name="Apply"/> keeps for later.
-        /// The home frees only the results up to the returned sequence, so it sends a kept result again.
+        /// The home frees only the results up to the returned sequence, so it sends a kept result again, with the ones
+        /// behind it. <paramref name="Behind"/> sees those now and must take each one only once.
         /// </summary>
         /// <returns>The sequence of the last result applied, or <paramref name="Applied"/> when none was.</returns>
-        internal static ulong ApplyCollected(BinaryEmulator Instance, ReadOnlySpan<byte> Answer, ulong Applied, Func<BinaryEmulator, SharedResult, bool> Apply)
+        internal static ulong ApplyCollected(BinaryEmulator Instance, ReadOnlySpan<byte> Answer, ulong Applied, Func<BinaryEmulator, SharedResult, bool> Apply,
+            Action<BinaryEmulator, SharedResult>? Behind = null)
         {
+            bool Kept = false;
             for (int Offset = 0; Offset + SharedObjectHome.ResultSize <= Answer.Length; Offset += SharedObjectHome.ResultSize)
             {
                 SharedObjectHome.DecodeResult(Answer.Slice(Offset), out SharedResult Result);
                 if (Result.ResultSequence <= Applied)
                     continue;
 
-                if (!Apply(Instance, Result))
-                    break;
+                if (Kept)
+                {
+                    Behind?.Invoke(Instance, Result);
+                    continue;
+                }
 
-                Applied = Result.ResultSequence;
+                if (Apply(Instance, Result))
+                    Applied = Result.ResultSequence;
+                else if (Behind == null)
+                    break;
+                else
+                    Kept = true;
             }
 
             return Applied;
@@ -698,7 +968,10 @@ namespace Brovan.Core.Emulation.OS.Windows
         private static bool Apply(BinaryEmulator Instance, ulong Sequence, NTSTATUS Status)
         {
             if (!Waits.TryGetValue(Sequence, out SharedWait? Wait))
+            {
+                Grant(Instance, Sequence);
                 return true;
+            }
 
             if (Wait.Kept is NTSTATUS Decided)
                 Status = Decided;

@@ -13,19 +13,32 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (Packet == null)
                 return NTSTATUS.STATUS_INVALID_HANDLE;
 
-            using RankedLock.Scope StateScope = Packet.EnterStateScope();
+            ulong Shared;
+            using (Packet.EnterStateScope())
+            {
+                if (Packet.Associated)
+                    Instance.MaterializeSignaledWaitPackets(Packet.Completion);
+
+                Shared = Packet.QueuedCompletion ? 0 : Packet.SharedSequence;
+                if (Shared == 0)
+                    return Finish(Packet, RemoveSignaledPacket);
+            }
+
+            return SharedObjectClient.CancelPacket(Instance, Packet, Shared, RemoveSignaledPacket);
+        }
+
+        // The caller holds the packet's state scope.
+        internal static NTSTATUS Finish(WinWaitCompletionPacket Packet, bool RemoveSignaledPacket)
+        {
             if (!Packet.Associated)
                 return NTSTATUS.STATUS_CANCELLED;
-
-            WinIoCompletion Completion = Packet.Completion;
-            Instance.MaterializeSignaledWaitPackets(Completion);
 
             if (Packet.QueuedCompletion)
             {
                 if (!RemoveSignaledPacket)
                     return NTSTATUS.STATUS_PENDING;
 
-                Completion.Remove(Packet.QueuedEntry);
+                Packet.Completion.Remove(Packet.QueuedEntry);
             }
 
             Packet.Disassociate();

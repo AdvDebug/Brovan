@@ -26,6 +26,11 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (TargetWait.Waitable is WinMutex or WinIoCompletion or WinWorkerFactory)
                 return NTSTATUS.STATUS_INVALID_PARAMETER_3;
 
+            // A grant that the home made earlier for another packet of the port is queued before this one.
+            if (SharedObjectClient.TryCollectFirst(Instance, Instance.CurrentThread, Completion))
+                return NTSTATUS.STATUS_PENDING;
+
+            WinEvent SharedTarget = null;
             using (Packet.EnterStateScope())
             {
                 // NT keeps a packet associated until its completion leaves the port.
@@ -33,10 +38,14 @@ namespace Brovan.Core.Emulation.OS.Windows
                     return NTSTATUS.STATUS_INVALID_PARAMETER_1;
 
                 if (TargetWait.Waitable is WinEvent Event && !Event.TryMarkUsedLocally())
-                    return NTSTATUS.STATUS_NOT_SUPPORTED;
+                    SharedTarget = Event;
 
-                Packet.Associate(Completion, TargetWait, KeyContext, ApcContext, IoStatus, IoStatusInformation);
+                Packet.Associate(Completion, TargetWait, KeyContext, ApcContext, IoStatus, IoStatusInformation,
+                    SharedTarget != null ? SharedObjectClient.NextPacketSequence() : 0);
             }
+
+            if (SharedTarget != null)
+                return SharedObjectClient.AssociatePacket(Instance, Packet, SharedTarget.Shared, AlreadySignaledPtr);
 
             if (Instance.WinHelper.HasPendingConnectReplies && Target is WinPort Port)
                 AlpcMessaging.DeliverConnectReplyForRoute(Instance, Port, Completion);

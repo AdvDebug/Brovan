@@ -59,6 +59,9 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             if (Thread.WaitActive)
                 return ContinueWait(Instance, Thread);
 
+            if (Win32kQueuePort.TryCollectFirst(Instance, Thread))
+                return NTSTATUS.STATUS_PENDING;
+
             if (!Win32kHelper.IsKnownWindow(Instance, HwndFilter))
                 return Win32kHelper.FailWithError(Instance, Win32kHelper.ERROR_INVALID_WINDOW_HANDLE);
 

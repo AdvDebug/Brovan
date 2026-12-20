@@ -1263,7 +1263,7 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
                 return EndAt;
 
             Services.Ended = true;
-            Utils.SetGuestExitCode(Guests.WindowsGuest.PublishExit(0));
+            Utils.SetGuestExitCode(Guests.WindowsGuest.PublishExit(Instance, 0));
             Instance.RequestTermination();
             return Now + RecheckMilliseconds;
         }

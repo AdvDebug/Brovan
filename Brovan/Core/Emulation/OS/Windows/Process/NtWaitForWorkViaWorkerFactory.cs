@@ -110,6 +110,9 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return Status;
             }
 
+            if (SharedObjectClient.TryCollectFirst(Instance, Thread, Completion))
+                return NTSTATUS.STATUS_PENDING;
+
             if (DeferredMessage != 0)
                 AlpcMessaging.SendDeferred(Instance, DeferredPort, DeferredFlags, DeferredMessage);
 
