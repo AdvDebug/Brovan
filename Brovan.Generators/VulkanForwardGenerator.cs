@@ -2454,6 +2454,24 @@ namespace Brovan.Generators
             if (resetIdx >= 0)
                 post.Add("                if (rr >= 0) st.ForgetChildren(p" + resetIdx + "Id);");
 
+            if (c.Name == "vkCreatePipelineLayout")
+            {
+                b.Append("                System.IntPtr guestLayout = p1; p1 = ShaderData.Pad(st, p0, p1);\n");
+                post.Insert(0, "                p1 = guestLayout;");
+            }
+            if (c.Name.StartsWith("vkCmdDraw", StringComparison.Ordinal))
+            {
+                string first = Arg(c, "firstInstance");
+                if (first == null)
+                    b.Append("                st.BindShaderData(p0, 0, 0, indirect: true);\n");
+                else
+                {
+                    b.Append("                bool shifted = st.BindShaderData(p0, 0, ").Append(first).Append("); if (shifted) ").Append(first).Append(" = 0;\n");
+                    post.Add("                if (shifted) st.RestoreVertexBuffers(p0);");
+                }
+            }
+            else if (ComputeDispatches.Contains(c.Name))
+                b.Append("                st.BindShaderData(p0, 1, 0);\n");
             bool early = EmitStandInHooks(c, b, post, out string guard);
 
             EmitWsiHooks(c, b, check, post);
@@ -2692,12 +2710,12 @@ namespace Brovan.Generators
                     post.Add("                if (rr >= 0) st.HoldMemories(p0, p2, p1, true);");
                     break;
                 case "vkCreateBufferView":
-                    post.Add("                if (rr >= 0) st.SetBufferView(p3, p1);");
+                    post.Add("                if (rr >= 0) st.SetBufferView(p3, p1, prefix);");
                     return true;
                 case "vkCmdBindIndexBuffer": line = "st.CheckBufferSpanOrRest(p1, p2, ulong.MaxValue); st.NoteIndexBuffer(p1);"; break;
                 case "vkCmdBindIndexBuffer2": line = "st.CheckBufferSpanOrRest(p1, p2, p3); st.NoteIndexBuffer(p1);"; break;
-                case "vkCmdBindVertexBuffers": line = "st.CheckVertexBindingRange(p1, p2); st.CheckBufferSpans(p3, p4, System.IntPtr.Zero, p2); st.NoteVertexBuffers(p1, p2, p3);"; break;
-                case "vkCmdBindVertexBuffers2": line = "st.CheckVertexBindingRange(p1, p2); st.CheckBufferSpans(p3, p4, p5, p2); st.NoteVertexBuffers(p1, p2, p3);"; break;
+                case "vkCmdBindVertexBuffers": line = "st.CheckVertexBindingRange(p1, p2); st.CheckBufferSpans(p3, p4, System.IntPtr.Zero, p2); st.NoteVertexBuffers(p1, p2, p3, p4, System.IntPtr.Zero, System.IntPtr.Zero);"; break;
+                case "vkCmdBindVertexBuffers2": line = "st.CheckVertexBindingRange(p1, p2); st.CheckBufferSpans(p3, p4, p5, p2); st.NoteVertexBuffers(p1, p2, p3, p4, p5, p6);"; break;
                 case "vkCmdBindTransformFeedbackBuffersEXT": line = "st.CheckFeedbackBufferRange(p1, p2); st.CheckBufferSpans(p3, p4, p5, p2);"; break;
                 case "vkCmdSetVertexInputEXT": line = "st.CheckVertexInput(p1, p2, p3, p4);"; break;
                 case "vkCmdPushConstants": line = "st.CheckPushConstants(p3, p4);"; break;
@@ -3074,7 +3092,7 @@ namespace Brovan.Generators
 
             if ((name == "vkCreateBufferView" || name == "vkCreateSampler") && device != null)
             {
-                b.Append("                VulkanStandIns.").Append(name == "vkCreateBufferView" ? "CreateBufferView" : "CreateSampler").Append("(st, ").Append(device).Append(", p1);\n");
+                b.Append(name == "vkCreateBufferView" ? "                uint prefix = VulkanStandIns.CreateBufferView" : "                VulkanStandIns.CreateSampler").Append("(st, ").Append(device).Append(", p1);\n");
                 return false;
             }
 

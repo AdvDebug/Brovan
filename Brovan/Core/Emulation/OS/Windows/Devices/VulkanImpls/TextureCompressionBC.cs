@@ -47,9 +47,6 @@ namespace Brovan.Core.Emulation.OS.Windows
         private const uint StComputePipelineCreateInfo = 29;
         private const uint StPipelineLayoutCreateInfo = 30;
         private const uint StDescriptorSetLayoutCreateInfo = 32;
-        private const uint StDescriptorPoolCreateInfo = 33;
-        private const uint StDescriptorSetAllocateInfo = 34;
-        private const uint StWriteDescriptorSet = 35;
         private const uint StImageMemoryBarrier = 45;
         private const uint StMemoryBarrier = 46;
         private const uint StFormatProperties2 = 1000059002;
@@ -94,7 +91,6 @@ namespace Brovan.Core.Emulation.OS.Windows
         private const uint ModePunchThrough = 0x10;
         private const uint ModeSigned = 0x20;
         private const int PushBytes = 40;
-        private const int PoolSets = 128;
         private const int VariantEtc2 = 4;
         private const int Etc2BlockBytes = 16;
         private const ulong ScratchChunkBytes = 2 << 20;
@@ -130,22 +126,8 @@ namespace Brovan.Core.Emulation.OS.Windows
             internal static readonly int ViewUsageSize = BrovVulkLayout.StructSize["VkImageViewUsageCreateInfo"];
             internal static readonly int ViewUsageUsage = BrovVulkLayout.MemberOffset["VkImageViewUsageCreateInfo.usage"];
 
-            internal static readonly int BufferCreateSize = BrovVulkLayout.StructSize["VkBufferCreateInfo"];
-            internal static readonly int BufferBytes = BrovVulkLayout.MemberOffset["VkBufferCreateInfo.size"];
             internal static readonly int BufferSharing = BrovVulkLayout.MemberOffset["VkBufferCreateInfo.sharingMode"];
-            internal static readonly int BufferUsage = BrovVulkLayout.MemberOffset["VkBufferCreateInfo.usage"];
 
-            internal static readonly int RequirementsSize = BrovVulkLayout.StructSize["VkMemoryRequirements"];
-            internal static readonly int RequirementsBytes = BrovVulkLayout.MemberOffset["VkMemoryRequirements.size"];
-            internal static readonly int RequirementsTypes = BrovVulkLayout.MemberOffset["VkMemoryRequirements.memoryTypeBits"];
-            internal static readonly int AllocateInfoSize = BrovVulkLayout.StructSize["VkMemoryAllocateInfo"];
-            internal static readonly int AllocateBytes = BrovVulkLayout.MemberOffset["VkMemoryAllocateInfo.allocationSize"];
-            internal static readonly int AllocateType = BrovVulkLayout.MemberOffset["VkMemoryAllocateInfo.memoryTypeIndex"];
-            internal static readonly int MemoryPropertiesSize = BrovVulkLayout.StructSize["VkPhysicalDeviceMemoryProperties"];
-            internal static readonly int MemoryTypeCount = BrovVulkLayout.MemberOffset["VkPhysicalDeviceMemoryProperties.memoryTypeCount"];
-            internal static readonly int MemoryTypes = BrovVulkLayout.MemberOffset["VkPhysicalDeviceMemoryProperties.memoryTypes"];
-            internal static readonly int MemoryTypeSize = BrovVulkLayout.StructSize["VkMemoryType"];
-            internal static readonly int MemoryTypeFlags = BrovVulkLayout.MemberOffset["VkMemoryType.propertyFlags"];
             internal static readonly int BufferUsage2 = BrovVulkLayout.MemberOffset["VkBufferUsageFlags2CreateInfo.usage"];
 
             internal static readonly int FormatPropertiesSize = BrovVulkLayout.StructSize["VkFormatProperties"];
@@ -176,21 +158,10 @@ namespace Brovan.Core.Emulation.OS.Windows
             internal static readonly int SubresourceLayer = BrovVulkLayout.MemberOffset["VkImageSubresourceLayers.baseArrayLayer"];
             internal static readonly int SubresourceLayers = BrovVulkLayout.MemberOffset["VkImageSubresourceLayers.layerCount"];
 
-            internal static readonly int LayoutBindingSize = BrovVulkLayout.StructSize["VkDescriptorSetLayoutBinding"];
-            internal static readonly int LayoutBindingBinding = BrovVulkLayout.MemberOffset["VkDescriptorSetLayoutBinding.binding"];
-            internal static readonly int LayoutBindingType = BrovVulkLayout.MemberOffset["VkDescriptorSetLayoutBinding.descriptorType"];
-            internal static readonly int LayoutBindingCount = BrovVulkLayout.MemberOffset["VkDescriptorSetLayoutBinding.descriptorCount"];
-            internal static readonly int LayoutBindingStages = BrovVulkLayout.MemberOffset["VkDescriptorSetLayoutBinding.stageFlags"];
-            internal static readonly int SetLayoutSize = BrovVulkLayout.StructSize["VkDescriptorSetLayoutCreateInfo"];
-            internal static readonly int SetLayoutBindingCount = BrovVulkLayout.MemberOffset["VkDescriptorSetLayoutCreateInfo.bindingCount"];
-            internal static readonly int SetLayoutBindings = BrovVulkLayout.MemberOffset["VkDescriptorSetLayoutCreateInfo.pBindings"];
             internal static readonly int PushRangeSize = BrovVulkLayout.StructSize["VkPushConstantRange"];
             internal static readonly int PushRangeStages = BrovVulkLayout.MemberOffset["VkPushConstantRange.stageFlags"];
             internal static readonly int PushRangeOffset = BrovVulkLayout.MemberOffset["VkPushConstantRange.offset"];
             internal static readonly int PushRangeSizeMember = BrovVulkLayout.MemberOffset["VkPushConstantRange.size"];
-            internal static readonly int PipelineLayoutSize = BrovVulkLayout.StructSize["VkPipelineLayoutCreateInfo"];
-            internal static readonly int PipelineLayoutSetCount = BrovVulkLayout.MemberOffset["VkPipelineLayoutCreateInfo.setLayoutCount"];
-            internal static readonly int PipelineLayoutSets = BrovVulkLayout.MemberOffset["VkPipelineLayoutCreateInfo.pSetLayouts"];
             internal static readonly int PipelineLayoutPushCount = BrovVulkLayout.MemberOffset["VkPipelineLayoutCreateInfo.pushConstantRangeCount"];
             internal static readonly int PipelineLayoutPushRanges = BrovVulkLayout.MemberOffset["VkPipelineLayoutCreateInfo.pPushConstantRanges"];
             internal static readonly int ComputePipelineSize = BrovVulkLayout.StructSize["VkComputePipelineCreateInfo"];
@@ -198,32 +169,9 @@ namespace Brovan.Core.Emulation.OS.Windows
             internal static readonly int ComputePipelineLayout = BrovVulkLayout.MemberOffset["VkComputePipelineCreateInfo.layout"];
             internal static readonly int ComputePipelineBaseIndex = BrovVulkLayout.MemberOffset["VkComputePipelineCreateInfo.basePipelineIndex"];
 
-            internal static readonly int PoolSizeSize = BrovVulkLayout.StructSize["VkDescriptorPoolSize"];
-            internal static readonly int PoolSizeType = BrovVulkLayout.MemberOffset["VkDescriptorPoolSize.type"];
-            internal static readonly int PoolSizeCount = BrovVulkLayout.MemberOffset["VkDescriptorPoolSize.descriptorCount"];
-            internal static readonly int PoolCreateSize = BrovVulkLayout.StructSize["VkDescriptorPoolCreateInfo"];
-            internal static readonly int PoolMaxSets = BrovVulkLayout.MemberOffset["VkDescriptorPoolCreateInfo.maxSets"];
-            internal static readonly int PoolSizeCountMember = BrovVulkLayout.MemberOffset["VkDescriptorPoolCreateInfo.poolSizeCount"];
-            internal static readonly int PoolSizes = BrovVulkLayout.MemberOffset["VkDescriptorPoolCreateInfo.pPoolSizes"];
-            internal static readonly int SetAllocateSize = BrovVulkLayout.StructSize["VkDescriptorSetAllocateInfo"];
-            internal static readonly int SetAllocatePool = BrovVulkLayout.MemberOffset["VkDescriptorSetAllocateInfo.descriptorPool"];
-            internal static readonly int SetAllocateCount = BrovVulkLayout.MemberOffset["VkDescriptorSetAllocateInfo.descriptorSetCount"];
-            internal static readonly int SetAllocateLayouts = BrovVulkLayout.MemberOffset["VkDescriptorSetAllocateInfo.pSetLayouts"];
-
-            internal static readonly int WriteSize = BrovVulkLayout.StructSize["VkWriteDescriptorSet"];
-            internal static readonly int WriteSet = BrovVulkLayout.MemberOffset["VkWriteDescriptorSet.dstSet"];
-            internal static readonly int WriteBinding = BrovVulkLayout.MemberOffset["VkWriteDescriptorSet.dstBinding"];
-            internal static readonly int WriteCount = BrovVulkLayout.MemberOffset["VkWriteDescriptorSet.descriptorCount"];
-            internal static readonly int WriteType = BrovVulkLayout.MemberOffset["VkWriteDescriptorSet.descriptorType"];
-            internal static readonly int WriteImageInfo = BrovVulkLayout.MemberOffset["VkWriteDescriptorSet.pImageInfo"];
-            internal static readonly int WriteBufferInfo = BrovVulkLayout.MemberOffset["VkWriteDescriptorSet.pBufferInfo"];
             internal static readonly int ImageInfoSize = BrovVulkLayout.StructSize["VkDescriptorImageInfo"];
             internal static readonly int ImageInfoView = BrovVulkLayout.MemberOffset["VkDescriptorImageInfo.imageView"];
             internal static readonly int ImageInfoLayout = BrovVulkLayout.MemberOffset["VkDescriptorImageInfo.imageLayout"];
-            internal static readonly int BufferInfoSize = BrovVulkLayout.StructSize["VkDescriptorBufferInfo"];
-            internal static readonly int BufferInfoBuffer = BrovVulkLayout.MemberOffset["VkDescriptorBufferInfo.buffer"];
-            internal static readonly int BufferInfoOffset = BrovVulkLayout.MemberOffset["VkDescriptorBufferInfo.offset"];
-            internal static readonly int BufferInfoRange = BrovVulkLayout.MemberOffset["VkDescriptorBufferInfo.range"];
 
             internal static readonly int MemoryBarrierSize = BrovVulkLayout.StructSize["VkMemoryBarrier"];
             internal static readonly int MemoryBarrierSrc = BrovVulkLayout.MemberOffset["VkMemoryBarrier.srcAccessMask"];
@@ -348,9 +296,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         /// <summary>What a decode leaves behind in a command buffer, and the guest state it has to put back.</summary>
         internal sealed class DecodeState
         {
-            public readonly List<IntPtr> Pools = new List<IntPtr>();
-            public int PoolIndex;
-            public int PoolUsed;
+            public readonly ShaderData.Pools Sets = new(false);
             public readonly List<Scratch> Scratches = new List<Scratch>();
             public int ScratchIndex;
             public ulong ScratchUsed;
@@ -676,7 +622,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         internal static void CreateBuffer(IntPtr createInfo)
         {
-            uint* usage = (uint*)(createInfo + L.BufferUsage);
+            uint* usage = (uint*)(createInfo + ShaderData.L.BufferUsage);
             if ((*usage & BufferUsageTransferSrc) != 0)
                 *usage |= BufferUsageStorage;
 
@@ -755,7 +701,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             ulong bufferSize = st.BufferSize(buffer);
             uint alignment = device.Gaps.StorageAlignment;
 
-            IntPtr sets = AllocateSets(st, device, decode, count);
+            IntPtr sets = ShaderData.AllocateSets(st, device.Device, device.SetLayout, decode.Sets, count, 2, 1);
             if (sets == IntPtr.Zero)
             {
                 Complain("descriptor sets for the decoder could not be allocated");
@@ -764,8 +710,8 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             bool transcode = Transcodes(record.Family);
             uint blockAlignment = Math.Max(alignment, Etc2BlockBytes);
-            IntPtr writes = st.Alloc(BrovVulkGenStruct.CheckedBytes(count * 2, L.WriteSize));
-            IntPtr bufferInfos = st.Alloc(BrovVulkGenStruct.CheckedBytes(count * 2, L.BufferInfoSize));
+            IntPtr writes = st.Alloc(BrovVulkGenStruct.CheckedBytes(count * 2, ShaderData.L.WriteSize));
+            IntPtr bufferInfos = st.Alloc(BrovVulkGenStruct.CheckedBytes(count * 2, ShaderData.L.BufferInfoSize));
             IntPtr imageInfos = transcode ? IntPtr.Zero : st.Alloc(BrovVulkGenStruct.CheckedBytes(count, L.ImageInfoSize));
             IntPtr before = transcode ? IntPtr.Zero : st.Alloc(BrovVulkGenStruct.CheckedBytes(count, L.ImageBarrierSize));
             IntPtr after = transcode ? IntPtr.Zero : st.Alloc(BrovVulkGenStruct.CheckedBytes(count, L.ImageBarrierSize));
@@ -816,12 +762,12 @@ namespace Brovan.Core.Emulation.OS.Windows
                 }
 
                 IntPtr set = Marshal.ReadIntPtr(sets, (int)prepared * 8);
-                IntPtr bufferInfo = bufferInfos + (int)(prepared * 2 * (uint)L.BufferInfoSize);
-                *(IntPtr*)(bufferInfo + L.BufferInfoBuffer) = buffer;
-                *(ulong*)(bufferInfo + L.BufferInfoOffset) = bound;
-                *(ulong*)(bufferInfo + L.BufferInfoRange) = range;
-                IntPtr write = writes + (int)(prepared * 2 * (uint)L.WriteSize);
-                FillWrite(write, set, 0, DescriptorTypeStorageBuffer, IntPtr.Zero, bufferInfo);
+                IntPtr bufferInfo = bufferInfos + (int)(prepared * 2 * (uint)ShaderData.L.BufferInfoSize);
+                *(IntPtr*)(bufferInfo + ShaderData.L.BufferInfoBuffer) = buffer;
+                *(ulong*)(bufferInfo + ShaderData.L.BufferInfoOffset) = bound;
+                *(ulong*)(bufferInfo + ShaderData.L.BufferInfoRange) = range;
+                IntPtr write = writes + (int)(prepared * 2 * (uint)ShaderData.L.WriteSize);
+                ShaderData.FillWrite(write, set, 0, DescriptorTypeStorageBuffer, IntPtr.Zero, bufferInfo);
 
                 if (transcode)
                 {
@@ -833,11 +779,11 @@ namespace Brovan.Core.Emulation.OS.Windows
                         continue;
                     }
 
-                    IntPtr scratchInfo = bufferInfo + L.BufferInfoSize;
-                    *(IntPtr*)(scratchInfo + L.BufferInfoBuffer) = scratch;
-                    *(ulong*)(scratchInfo + L.BufferInfoOffset) = scratchAt;
-                    *(ulong*)(scratchInfo + L.BufferInfoRange) = encoded;
-                    FillWrite(write + L.WriteSize, set, 2, DescriptorTypeStorageBuffer, IntPtr.Zero, scratchInfo);
+                    IntPtr scratchInfo = bufferInfo + ShaderData.L.BufferInfoSize;
+                    *(IntPtr*)(scratchInfo + ShaderData.L.BufferInfoBuffer) = scratch;
+                    *(ulong*)(scratchInfo + ShaderData.L.BufferInfoOffset) = scratchAt;
+                    *(ulong*)(scratchInfo + ShaderData.L.BufferInfoRange) = encoded;
+                    ShaderData.FillWrite(write + ShaderData.L.WriteSize, set, 2, DescriptorTypeStorageBuffer, IntPtr.Zero, scratchInfo);
 
                     Marshal.WriteIntPtr(copySources, (int)prepared * 8, scratch);
                     IntPtr copy = copies + (int)(prepared * (uint)Region1.Stride);
@@ -872,7 +818,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                     IntPtr imageInfo = imageInfos + (int)(prepared * (uint)L.ImageInfoSize);
                     *(IntPtr*)(imageInfo + L.ImageInfoView) = view;
                     *(int*)(imageInfo + L.ImageInfoLayout) = ImageLayoutGeneral;
-                    FillWrite(write + L.WriteSize, set, 1, DescriptorTypeStorageImage, imageInfo, IntPtr.Zero);
+                    ShaderData.FillWrite(write + ShaderData.L.WriteSize, set, 1, DescriptorTypeStorageImage, imageInfo, IntPtr.Zero);
 
                     uint barrierLayer = record.ThreeDimensional ? 0 : baseLayer;
                     uint barrierLayers = record.ThreeDimensional ? 1 : layerCount;
@@ -943,18 +889,8 @@ namespace Brovan.Core.Emulation.OS.Windows
             }
 
             Restore(st, commandBuffer, decode);
+            st.DisturbComputeShaderData();
             return true;
-        }
-
-        private static void FillWrite(IntPtr write, IntPtr set, uint binding, int type, IntPtr imageInfo, IntPtr bufferInfo)
-        {
-            *(uint*)write = StWriteDescriptorSet;
-            *(IntPtr*)(write + L.WriteSet) = set;
-            *(uint*)(write + L.WriteBinding) = binding;
-            *(uint*)(write + L.WriteCount) = 1;
-            *(int*)(write + L.WriteType) = type;
-            *(IntPtr*)(write + L.WriteImageInfo) = imageInfo;
-            *(IntPtr*)(write + L.WriteBufferInfo) = bufferInfo;
         }
 
         private static void FillImageBarrier(IntPtr barrier, IntPtr image, uint srcAccess, uint dstAccess, int oldLayout, int newLayout, uint level, uint layer, uint layers)
@@ -1044,28 +980,28 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         private static Scratch? CreateScratch(GenState st, DeviceRecord device, ulong bytes)
         {
-            IntPtr info = st.Alloc(L.BufferCreateSize);
+            IntPtr info = st.Alloc(ShaderData.L.BufferCreateSize);
             *(uint*)info = StBufferCreateInfo;
-            *(ulong*)(info + L.BufferBytes) = bytes;
-            *(uint*)(info + L.BufferUsage) = BufferUsageStorage | BufferUsageTransferSrc;
+            *(ulong*)(info + ShaderData.L.BufferBytes) = bytes;
+            *(uint*)(info + ShaderData.L.BufferUsage) = BufferUsageStorage | BufferUsageTransferSrc;
             *(int*)(info + L.BufferSharing) = SharingModeExclusive;
 
             IntPtr buffer = IntPtr.Zero;
             if (BrovVulkApi.vkCreateBuffer(device.Device, info, IntPtr.Zero, (IntPtr)(&buffer)) < 0 || buffer == IntPtr.Zero)
                 return null;
 
-            byte* requirements = stackalloc byte[L.RequirementsSize];
-            new Span<byte>(requirements, L.RequirementsSize).Clear();
+            byte* requirements = stackalloc byte[ShaderData.L.RequirementsSize];
+            new Span<byte>(requirements, ShaderData.L.RequirementsSize).Clear();
             BrovVulkApi.vkGetBufferMemoryRequirements(device.Device, buffer, (IntPtr)requirements);
 
-            int type = MemoryType(device, *(uint*)(requirements + L.RequirementsTypes));
+            int type = MemoryType(device, *(uint*)(requirements + ShaderData.L.RequirementsTypes));
             IntPtr memory = IntPtr.Zero;
             if (type >= 0)
             {
-                IntPtr allocate = st.Alloc(L.AllocateInfoSize);
+                IntPtr allocate = st.Alloc(ShaderData.L.AllocateInfoSize);
                 *(uint*)allocate = StMemoryAllocateInfo;
-                *(ulong*)(allocate + L.AllocateBytes) = *(ulong*)(requirements + L.RequirementsBytes);
-                *(uint*)(allocate + L.AllocateType) = (uint)type;
+                *(ulong*)(allocate + ShaderData.L.AllocateBytes) = *(ulong*)(requirements + ShaderData.L.RequirementsBytes);
+                *(uint*)(allocate + ShaderData.L.AllocateType) = (uint)type;
                 if (BrovVulkApi.vkAllocateMemory(device.Device, allocate, IntPtr.Zero, (IntPtr)(&memory)) < 0)
                     memory = IntPtr.Zero;
             }
@@ -1081,18 +1017,18 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         private static int MemoryType(DeviceRecord device, uint mask)
         {
-            byte* properties = stackalloc byte[L.MemoryPropertiesSize];
-            new Span<byte>(properties, L.MemoryPropertiesSize).Clear();
+            byte* properties = stackalloc byte[ShaderData.L.MemoryPropertiesSize];
+            new Span<byte>(properties, ShaderData.L.MemoryPropertiesSize).Clear();
             BrovVulkApi.vkGetPhysicalDeviceMemoryProperties(device.Physical, (IntPtr)properties);
 
-            uint count = Math.Min(*(uint*)(properties + L.MemoryTypeCount), 32);
+            uint count = Math.Min(*(uint*)(properties + ShaderData.L.MemoryTypeCount), 32);
             int fallback = -1;
             for (uint k = 0; k < count; k++)
             {
                 if ((mask & (1u << (int)k)) == 0)
                     continue;
 
-                if ((*(uint*)(properties + L.MemoryTypes + (int)k * L.MemoryTypeSize + L.MemoryTypeFlags) & MemoryPropertyDeviceLocal) != 0)
+                if ((*(uint*)(properties + ShaderData.L.MemoryTypes + (int)k * ShaderData.L.MemoryTypeSize + ShaderData.L.MemoryTypeFlags) & MemoryPropertyDeviceLocal) != 0)
                     return (int)k;
                 if (fallback < 0)
                     fallback = (int)k;
@@ -1112,20 +1048,20 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             // Binding 1 is the decode destination and binding 2 the transcode destination. Each pipeline
             // uses one of them, and a descriptor a pipeline does not statically use need not be written.
-            IntPtr bindings = st.Alloc(3 * L.LayoutBindingSize);
+            IntPtr bindings = st.Alloc(3 * ShaderData.L.LayoutBindingSize);
             for (uint b = 0; b < 3; b++)
             {
-                IntPtr binding = bindings + (int)(b * (uint)L.LayoutBindingSize);
-                *(uint*)(binding + L.LayoutBindingBinding) = b;
-                *(int*)(binding + L.LayoutBindingType) = b == 1 ? DescriptorTypeStorageImage : DescriptorTypeStorageBuffer;
-                *(uint*)(binding + L.LayoutBindingCount) = 1;
-                *(uint*)(binding + L.LayoutBindingStages) = ShaderStageCompute;
+                IntPtr binding = bindings + (int)(b * (uint)ShaderData.L.LayoutBindingSize);
+                *(uint*)(binding + ShaderData.L.LayoutBindingBinding) = b;
+                *(int*)(binding + ShaderData.L.LayoutBindingType) = b == 1 ? DescriptorTypeStorageImage : DescriptorTypeStorageBuffer;
+                *(uint*)(binding + ShaderData.L.LayoutBindingCount) = 1;
+                *(uint*)(binding + ShaderData.L.LayoutBindingStages) = ShaderStageCompute;
             }
 
-            IntPtr setLayoutInfo = st.Alloc(L.SetLayoutSize);
+            IntPtr setLayoutInfo = st.Alloc(ShaderData.L.SetLayoutSize);
             *(uint*)setLayoutInfo = StDescriptorSetLayoutCreateInfo;
-            *(uint*)(setLayoutInfo + L.SetLayoutBindingCount) = 3;
-            *(IntPtr*)(setLayoutInfo + L.SetLayoutBindings) = bindings;
+            *(uint*)(setLayoutInfo + ShaderData.L.SetLayoutBindingCount) = 3;
+            *(IntPtr*)(setLayoutInfo + ShaderData.L.SetLayoutBindings) = bindings;
             IntPtr setLayout = IntPtr.Zero;
             if (BrovVulkApi.vkCreateDescriptorSetLayout(device, setLayoutInfo, IntPtr.Zero, (IntPtr)(&setLayout)) < 0 || setLayout == IntPtr.Zero)
             {
@@ -1140,10 +1076,10 @@ namespace Brovan.Core.Emulation.OS.Windows
             *(uint*)(pushRange + L.PushRangeSizeMember) = PushBytes;
             IntPtr layoutHandle = st.Alloc(8);
             *(IntPtr*)layoutHandle = setLayout;
-            IntPtr layoutInfo = st.Alloc(L.PipelineLayoutSize);
+            IntPtr layoutInfo = st.Alloc(ShaderData.L.PipelineLayoutSize);
             *(uint*)layoutInfo = StPipelineLayoutCreateInfo;
-            *(uint*)(layoutInfo + L.PipelineLayoutSetCount) = 1;
-            *(IntPtr*)(layoutInfo + L.PipelineLayoutSets) = layoutHandle;
+            *(uint*)(layoutInfo + ShaderData.L.PipelineLayoutSetCount) = 1;
+            *(IntPtr*)(layoutInfo + ShaderData.L.PipelineLayoutSets) = layoutHandle;
             *(uint*)(layoutInfo + L.PipelineLayoutPushCount) = 1;
             *(IntPtr*)(layoutInfo + L.PipelineLayoutPushRanges) = pushRange;
             IntPtr layout = IntPtr.Zero;
@@ -1234,67 +1170,6 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             device.Pipelines[variant] = pipeline;
             return pipeline;
-        }
-
-        private static IntPtr AllocateSets(GenState st, DeviceRecord device, DecodeState decode, uint count)
-        {
-            IntPtr sets = st.Alloc(BrovVulkGenStruct.CheckedBytes(count, 8));
-            IntPtr layouts = st.Alloc(BrovVulkGenStruct.CheckedBytes(Math.Min(count, PoolSets), 8));
-            for (uint k = 0; k < Math.Min(count, PoolSets); k++)
-                *(IntPtr*)(layouts + (int)(k * 8)) = device.SetLayout;
-
-            IntPtr info = st.Alloc(L.SetAllocateSize);
-            *(uint*)info = StDescriptorSetAllocateInfo;
-            *(IntPtr*)(info + L.SetAllocateLayouts) = layouts;
-
-            uint done = 0;
-            while (done < count)
-            {
-                if (decode.PoolIndex >= decode.Pools.Count)
-                {
-                    IntPtr pool = CreatePool(st, device.Device);
-                    if (pool == IntPtr.Zero)
-                        return IntPtr.Zero;
-                    decode.Pools.Add(pool);
-                    decode.PoolUsed = 0;
-                }
-
-                uint take = Math.Min(count - done, (uint)(PoolSets - decode.PoolUsed));
-                if (take == 0)
-                {
-                    decode.PoolIndex++;
-                    decode.PoolUsed = 0;
-                    continue;
-                }
-
-                *(IntPtr*)(info + L.SetAllocatePool) = decode.Pools[decode.PoolIndex];
-                *(uint*)(info + L.SetAllocateCount) = take;
-                if (BrovVulkApi.vkAllocateDescriptorSets(device.Device, info, sets + (int)(done * 8)) < 0)
-                    return IntPtr.Zero;
-
-                decode.PoolUsed += (int)take;
-                done += take;
-            }
-
-            return sets;
-        }
-
-        private static IntPtr CreatePool(GenState st, IntPtr device)
-        {
-            IntPtr sizes = st.Alloc(2 * L.PoolSizeSize);
-            *(int*)(sizes + L.PoolSizeType) = DescriptorTypeStorageBuffer;
-            *(uint*)(sizes + L.PoolSizeCount) = PoolSets * 2;
-            *(int*)(sizes + L.PoolSizeSize + L.PoolSizeType) = DescriptorTypeStorageImage;
-            *(uint*)(sizes + L.PoolSizeSize + L.PoolSizeCount) = PoolSets;
-            IntPtr info = st.Alloc(L.PoolCreateSize);
-            *(uint*)info = StDescriptorPoolCreateInfo;
-            *(uint*)(info + L.PoolMaxSets) = PoolSets;
-            *(uint*)(info + L.PoolSizeCountMember) = 2;
-            *(IntPtr*)(info + L.PoolSizes) = sizes;
-            IntPtr pool = IntPtr.Zero;
-            if (BrovVulkApi.vkCreateDescriptorPool(device, info, IntPtr.Zero, (IntPtr)(&pool)) < 0)
-                return IntPtr.Zero;
-            return pool;
         }
 
         private static void Restore(GenState st, IntPtr commandBuffer, DecodeState decode)
@@ -1396,10 +1271,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (decode == null)
                 return;
 
-            foreach (IntPtr pool in decode.Pools)
-                BrovVulkApi.vkResetDescriptorPool(record.Device, pool, 0);
-            decode.PoolIndex = 0;
-            decode.PoolUsed = 0;
+            decode.Sets.Reset(record.Device);
             decode.ScratchIndex = 0;
             decode.ScratchUsed = 0;
             decode.ComputePipeline = IntPtr.Zero;
@@ -1407,14 +1279,13 @@ namespace Brovan.Core.Emulation.OS.Windows
             decode.Pushes.Clear();
         }
 
-        internal static void ReleaseCommandBuffer(CommandBufferRecord record)
+        internal static void ReleaseCommandBuffer(GenState st, CommandBufferRecord record)
         {
             DecodeState? decode = record.Decode;
             if (decode == null)
                 return;
 
-            foreach (IntPtr pool in decode.Pools)
-                BrovVulkApi.vkDestroyDescriptorPool(record.Device, pool, IntPtr.Zero);
+            decode.Sets.Release(st, record.Device);
 
             foreach (Scratch chunk in decode.Scratches)
             {

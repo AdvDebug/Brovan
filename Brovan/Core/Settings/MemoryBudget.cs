@@ -94,6 +94,8 @@ namespace Brovan.Core.Settings
 
         public static long VulkanRetainedBytes { get; private set; }
 
+        public static long VulkanShaderTableBytes { get; private set; }
+
         // Each leaf covers 1 GiB of guest addresses and costs 128 KiB when used.
         public static int VulkanAddressLeaves { get; private set; }
 
@@ -311,6 +313,7 @@ namespace Brovan.Core.Settings
             VulkanRetiredReleases = (int)Pick(Off: 65536, Minimal: 32768, Medium: 16384, High: 8192, Aggressive: 4096);
             VulkanHeldDescriptors = (long)Pick(Off: 4194304, Minimal: 4194304, Medium: 2097152, High: 1048576, Aggressive: 524288);
             VulkanRetainedBytes = (long)Megabytes(Pick(Off: 64, Minimal: 48, Medium: 32, High: 16, Aggressive: 8));
+            VulkanShaderTableBytes = (long)Megabytes(Pick(Off: 256, Minimal: 192, Medium: 128, High: 64, Aggressive: 32));
             VulkanAddressLeaves = (int)Pick(Off: 1024, Minimal: 1024, Medium: 512, High: 256, Aggressive: 128);
             PageMirrorRanges = (int)Pick(Off: 4096, Minimal: 4096, Medium: 2048, High: 1024, Aggressive: 512);
             PageMirrorTwinBytes = (long)Megabytes(Pick(Off: 64, Minimal: 48, Medium: 32, High: 16, Aggressive: 8));

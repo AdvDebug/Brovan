@@ -78,11 +78,52 @@ namespace Brovan.Core.Emulation.OS.Windows
             }
 
             // CPU pipeline creation needs the original SPIR-V.
-            if (((bits & VulkanStandIns.ClipDistanceBit) != 0 && info.Has(Spirv.ModelFragment)) || (bits & VulkanStandIns.HostCpuDeviceBit) != 0)
+            if (((bits & VulkanStandIns.ClipDistanceBit) != 0 && info.Has(Spirv.ModelFragment)) || (bits & (VulkanStandIns.HostCpuDeviceBit | VulkanStandIns.ShaderDataBits)) != 0)
+            {
+                if ((bits & VulkanStandIns.ShaderDataBits) != 0)
+                    record.Charge = count * 4;
                 record.Code = new ReadOnlySpan<uint>(words, count).ToArray();
+            }
 
             if (record.Interface != null || record.Code != null || record.ClipOutputs != 0)
+            {
                 state.Modules[module] = record;
+                state.ShaderCodeBytes += record.Charge;
+            }
+        }
+
+        internal static void PrepareData(GenState st, IntPtr device, int bits, int index, IntPtr layout, IntPtr stages, uint count,
+            VertexAttributeDivisor.Inputs? inputs)
+        {
+            bool usesBase = false;
+            uint tables = 0;
+            for (uint i = 0; stages != IntPtr.Zero && i < count; i++)
+            {
+                IntPtr stage = stages + (int)i * VkOffsets.StageSize;
+                bool vertex = inputs != null && *(uint*)(stage + VkOffsets.StageStage) == StageVertex;
+                bool texels = (bits & VulkanStandIns.TexelAlignmentBit) != 0;
+                if (!vertex && !texels)
+                    continue;
+                IntPtr handle = *(IntPtr*)(stage + VkOffsets.StageModule);
+                if (!st.StandIns.Modules.TryGetValue(handle, out ShaderModuleRecord? record) || record.Code == null)
+                    throw new InvalidOperationException("BrovVulk: shader code unavailable for translation.");
+                uint[]? words = SpirvShaderData.Rewrite(record.Code, st, layout, st.DeviceGapsOf(device)!.MaxBoundDescriptorSets,
+                    vertex, texels, ref tables, ref usesBase);
+                if (words == null)
+                    continue;
+                IntPtr module = CreateModule(st, device, words);
+                if (module == IntPtr.Zero)
+                    throw new InvalidOperationException("BrovVulk: shader data module refused.");
+                st.StandIns.TemporaryModules.Add(module);
+                st.StandIns.Modules[module] = new ShaderModuleRecord
+                {
+                    Device = device, Code = words, ClipOutputs = record.ClipOutputs, Models = record.Models,
+                    Interface = record.Interface, InterfaceModel = record.InterfaceModel,
+                };
+                *(IntPtr*)(stage + VkOffsets.StageModule) = module;
+                UnlinkInlineModules(stage);
+            }
+            st.ShaderUse(index, layout, inputs, tables, usesBase);
         }
 
         internal static void PreparePipeline(GenState st, IntPtr device, int bits, IntPtr info)

@@ -408,7 +408,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             }
 
             foreach (IntPtr key in gone)
-                state.Modules.Remove(key);
+                state.ForgetModule(key);
         }
 
         // A command buffer with no record belongs to a device without stand-ins.

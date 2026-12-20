@@ -36,6 +36,11 @@ namespace Brovan.Core.Emulation.OS.Windows
         internal const int PipelineLibraryBit = 1 << 20;
         internal const int RobustBufferAccess2Bit = 1 << 21;
         internal const int ZeroDivisorBit = 1 << 22;
+        internal const int InstanceBaseBit = 1 << 23;
+        internal const int TexelAlignmentBit = 1 << 24;
+        private const int RobustImageBit = 1 << 25;
+        internal const int RestrictedIndirectBit = 1 << 26;
+        internal const int ShaderDataBits = InstanceBaseBit | TexelAlignmentBit;
 
         private const int RelocationBits = MultiViewportBit | ClipDistanceBit | CullDistanceBit;
         private const int PipelineBits = RelocationBits | FillModeNonSolidBit | Maintenance5Bit | DepthClipEnableBit | ZeroDivisorBit;
@@ -227,6 +232,16 @@ namespace Brovan.Core.Emulation.OS.Windows
             *(int*)id = BrovVulkConstants.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES;
             *(IntPtr*)(id + VkOffsets.NodePNext) = (IntPtr)divisor;
             *(int*)divisor = BrovVulkConstants.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_PROPERTIES;
+            int texelSize = BrovVulkLayout.StructSize["VkPhysicalDeviceTexelBufferAlignmentProperties"];
+            byte* texel = stackalloc byte[texelSize];
+            new Span<byte>(texel, texelSize).Clear();
+            *(int*)texel = BrovVulkConstants.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TEXEL_BUFFER_ALIGNMENT_PROPERTIES;
+            *(IntPtr*)(divisor + VkOffsets.NodePNext) = (IntPtr)texel;
+            int indexingSize = BrovVulkLayout.StructSize["VkPhysicalDeviceDescriptorIndexingProperties"];
+            byte* indexing = stackalloc byte[indexingSize];
+            new Span<byte>(indexing, indexingSize).Clear();
+            *(int*)indexing = BrovVulkConstants.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_PROPERTIES;
+            *(IntPtr*)(texel + VkOffsets.NodePNext) = (IntPtr)indexing;
             *(IntPtr*)(feedback + VkOffsets.NodePNext) = (IntPtr)id;
             *(int*)properties = BrovVulkConstants.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
             *(IntPtr*)(properties + VkOffsets.NodePNext) = (IntPtr)push;
@@ -236,11 +251,16 @@ namespace Brovan.Core.Emulation.OS.Windows
             *(IntPtr*)(inlineBlocks + VkOffsets.NodePNext) = (IntPtr)feedback;
             *(int*)feedback = BrovVulkConstants.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TRANSFORM_FEEDBACK_PROPERTIES_EXT;
             BrovVulkApi.vkGetPhysicalDeviceProperties2(physicalDevice, (IntPtr)properties);
+            gaps.ShaderDataRoom &= ShaderData.HasCapacity((IntPtr)indexing, gaps.MaxBoundDescriptorSets, true);
             gaps.MaxPushDescriptors = *(uint*)(push + BrovVulkLayout.MemberOffset["VkPhysicalDevicePushDescriptorProperties.maxPushDescriptors"]);
             gaps.MaxInlineUniformBlockSize = *(uint*)(inlineBlocks + BrovVulkLayout.MemberOffset["VkPhysicalDeviceInlineUniformBlockProperties.maxInlineUniformBlockSize"]);
             gaps.MaxTransformFeedbackBuffers = *(uint*)(feedback + BrovVulkLayout.MemberOffset["VkPhysicalDeviceTransformFeedbackPropertiesEXT.maxTransformFeedbackBuffers"]);
             gaps.DeviceUuid = new ReadOnlySpan<byte>(id + IdDeviceUuid, UuidSize).ToArray();
             gaps.DriverUuid = new ReadOnlySpan<byte>(id + IdDriverUuid, UuidSize).ToArray();
+            ulong alignment = *(ulong*)(texel + BrovVulkLayout.MemberOffset["VkPhysicalDeviceTexelBufferAlignmentProperties.storageTexelBufferOffsetAlignmentBytes"]);
+            if (alignment is > 1 and <= 4096 && (alignment & (alignment - 1)) == 0 &&
+                *(uint*)(texel + BrovVulkLayout.MemberOffset["VkPhysicalDeviceTexelBufferAlignmentProperties.storageTexelBufferOffsetSingleTexelAlignment"]) == 0)
+                gaps.TexelAlignment = (uint)alignment;
             gaps.MaxVertexAttribDivisor = *(uint*)(divisor + BrovVulkLayout.MemberOffset["VkPhysicalDeviceVertexAttributeDivisorProperties.maxVertexAttribDivisor"]);
             gaps.DivisorNonZeroFirstInstance = *(uint*)(divisor + BrovVulkLayout.MemberOffset["VkPhysicalDeviceVertexAttributeDivisorProperties.supportsNonZeroFirstInstance"]) != 0;
         }
@@ -302,6 +322,8 @@ namespace Brovan.Core.Emulation.OS.Windows
         private static readonly IntPtr Robustness2ExtName = Marshal.StringToHGlobalAnsi("VK_EXT_robustness2");
         private static readonly IntPtr TimelineSemaphoreName = Marshal.StringToHGlobalAnsi("VK_KHR_timeline_semaphore");
         private static readonly IntPtr CacheControlName = Marshal.StringToHGlobalAnsi(CacheControlExtension);
+        private const string ImageRobustnessExtension = "VK_EXT_image_robustness";
+        private static readonly IntPtr ImageRobustnessName = Marshal.StringToHGlobalAnsi(ImageRobustnessExtension);
         private const string CacheControlExtension = "VK_EXT_pipeline_creation_cache_control";
         private const uint StPipelineCreationCacheControlFeatures = (uint)BrovVulkConstants.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_CREATION_CACHE_CONTROL_FEATURES;
         private static readonly int CacheControlFeature = BrovVulkLayout.MemberOffset["VkPhysicalDevicePipelineCreationCacheControlFeatures.pipelineCreationCacheControl"];
@@ -364,6 +386,9 @@ namespace Brovan.Core.Emulation.OS.Windows
             public bool ServesDivisorExt;
             public uint MaxVertexAttribDivisor;
             public bool DivisorNonZeroFirstInstance;
+            public uint TexelAlignment;
+            public uint MaxTexels;
+            public bool ShaderDataRoom;
             public ViewableMemoryTest ViewableMemory;
             // Per guest memory type, the host types every sampled resource that accepts the guest type also accepts.
             public uint[] ViewableHostTypes = Array.Empty<uint>();
@@ -460,6 +485,26 @@ namespace Brovan.Core.Emulation.OS.Windows
                     gaps.ImplementedBits |= ZeroDivisorBit;
             }
 
+            if ((gaps.HostBits & HostCpuDeviceBit) == 0 && gaps.ShaderDataRoom && gaps.MaxBoundDescriptorSets is > 4 and <= 32 && gaps.MaxVertexInputBindings <= 32 && gaps.MaxPushDescriptors <= 4096 && gaps.ApiVersion >= ApiVersion13)
+            {
+                if (Array.IndexOf(Forced, "supportsNonZeroFirstInstance") >= 0 && gaps.HostExtensions.ContainsKey(VertexAttributeDivisor.ExtName))
+                    gaps.ImplementedBits |= InstanceBaseBit;
+                if (Array.IndexOf(Forced, "storageTexelBufferOffsetSingleTexelAlignment") >= 0)
+                    gaps.TexelAlignment = Math.Max(gaps.TexelAlignment, 64u);
+                if (VertexAttributeDivisor.StandsIn(gaps.HostExtensions) && !gaps.DivisorNonZeroFirstInstance && gaps.MaxVertexAttribDivisor != 0)
+                {
+                    gaps.ServesDivisorExt = true;
+                    gaps.ImplementedBits |= InstanceBaseBit;
+                }
+                if (gaps.TexelAlignment != 0 && gaps.MaxTexels >= 65536 + gaps.TexelAlignment)
+                {
+                    gaps.ImplementedBits |= TexelAlignmentBit;
+                    gaps.MaxTexels -= gaps.TexelAlignment;
+                }
+                if ((gaps.ImplementedBits & ShaderDataBits) != 0)
+                    gaps.MaxBoundDescriptorSets--;
+            }
+
             gaps.Robustness2Name = gaps.HostExtensions.ContainsKey("VK_KHR_robustness2") ? Robustness2KhrName
                 : gaps.HostExtensions.ContainsKey("VK_EXT_robustness2") ? Robustness2ExtName : IntPtr.Zero;
             if (gaps.Robustness2Name != IntPtr.Zero)
@@ -470,6 +515,12 @@ namespace Brovan.Core.Emulation.OS.Windows
                     gaps.ImplementedBits |= RobustBufferAccess2Bit;
                 gaps.RobustImageAccess2 = *(uint*)(robustness + Robustness2ImageAccess2) != 0;
                 gaps.NullDescriptor = *(uint*)(robustness + Robustness2NullDescriptor) != 0;
+                if (Relax && (gaps.HostBits & HostCpuDeviceBit) == 0 && !gaps.RobustImageAccess2 && gaps.HostExtensions.ContainsKey(ImageRobustnessExtension))
+                {
+                    HostFeatures(physicalDevice, BrovVulkConstants.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_ROBUSTNESS_FEATURES, robustness);
+                    if (*(uint*)(robustness + FeatureBits) != 0)
+                        gaps.ImplementedBits |= RobustImageBit;
+                }
             }
 
             if (gaps.ApiVersion >= ApiVersion12 || gaps.HostExtensions.ContainsKey("VK_KHR_timeline_semaphore"))
@@ -529,6 +580,8 @@ namespace Brovan.Core.Emulation.OS.Windows
             gaps.MaxStorageBuffersDynamic = *(uint*)(limits + LimitsStorageBuffersDynamic);
             gaps.MaxPushConstantsSize = *(uint*)(limits + LimitsPushConstantsSize);
             gaps.MaxBoundDescriptorSets = *(uint*)(limits + LimitsBoundDescriptorSets);
+            gaps.ShaderDataRoom = ShaderData.HasCapacity((IntPtr)limits, gaps.MaxBoundDescriptorSets, false);
+            gaps.MaxTexels = *(uint*)(limits + BrovVulkLayout.MemberOffset["VkPhysicalDeviceLimits.maxTexelBufferElements"]);
             gaps.MaxViewports = *(uint*)(limits + LimitsViewports);
             gaps.MaxVertexInputBindings = *(uint*)(limits + LimitsVertexInputBindings);
             gaps.MaxVertexInputAttributes = *(uint*)(limits + LimitsVertexInputAttributes);
@@ -659,6 +712,8 @@ namespace Brovan.Core.Emulation.OS.Windows
                     case StPhysicalDeviceRobustness2FeaturesExt:
                         if ((gaps.ImplementedBits & RobustBufferAccess2Bit) != 0)
                             *(uint*)(node + Robustness2BufferAccess2) = 1;
+                        if ((gaps.ImplementedBits & RobustImageBit) != 0)
+                            *(uint*)(node + Robustness2ImageAccess2) = 1;
                         break;
                 }
             }
@@ -672,6 +727,13 @@ namespace Brovan.Core.Emulation.OS.Windows
             DeviceGaps gaps = Gaps(physicalDevice);
             if ((gaps.ImplementedBits & MultiDrawIndirectBit) != 0)
                 *(uint*)(properties + PropertiesLimits + LimitsDrawIndirectCount) = MaxStandInDrawCount;
+            if ((gaps.ImplementedBits & ShaderDataBits) != 0)
+            {
+                *(uint*)(properties + PropertiesLimits + LimitsBoundDescriptorSets) = gaps.MaxBoundDescriptorSets;
+                ShaderData.Reserve(properties + PropertiesLimits, gaps.MaxBoundDescriptorSets + 1, 0);
+            }
+            if ((gaps.ImplementedBits & TexelAlignmentBit) != 0)
+                *(uint*)(properties + PropertiesLimits + BrovVulkLayout.MemberOffset["VkPhysicalDeviceLimits.maxTexelBufferElements"]) = gaps.MaxTexels;
             if ((gaps.ImplementedBits & SamplerAnisotropyBit) != 0)
                 *(float*)(properties + PropertiesLimits + LimitsSamplerAnisotropy) = 16f;
         }
@@ -688,6 +750,11 @@ namespace Brovan.Core.Emulation.OS.Windows
             {
                 switch (*(uint*)node)
                 {
+                    case BrovVulkConstants.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_PROPERTIES:
+                    case BrovVulkConstants.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_PROPERTIES:
+                        if ((gaps.ImplementedBits & ShaderDataBits) != 0)
+                            ShaderData.Reserve(node, gaps.MaxBoundDescriptorSets + 1, *(int*)node);
+                        break;
                     case StPhysicalDeviceIdProperties:
                         if (display ??= IsDisplayAdapter(st, physicalDevice))
                             WriteAdapterLuid(node, IdDeviceLuid, IdDeviceNodeMask, IdDeviceLuidValid);
@@ -703,6 +770,14 @@ namespace Brovan.Core.Emulation.OS.Windows
                     case StPhysicalDeviceMaintenance6Properties:
                         if ((gaps.ImplementedBits & Maintenance6Bit) != 0)
                             Maintenance6.Properties(node);
+                        break;
+                    case BrovVulkConstants.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_PROPERTIES:
+                        if ((gaps.ImplementedBits & TexelAlignmentBit) != 0)
+                            *(uint*)(node + BrovVulkLayout.MemberOffset["VkPhysicalDeviceVulkan13Properties.storageTexelBufferOffsetSingleTexelAlignment"]) = 1;
+                        break;
+                    case BrovVulkConstants.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TEXEL_BUFFER_ALIGNMENT_PROPERTIES:
+                        if ((gaps.ImplementedBits & TexelAlignmentBit) != 0)
+                            *(uint*)(node + BrovVulkLayout.MemberOffset["VkPhysicalDeviceTexelBufferAlignmentProperties.storageTexelBufferOffsetSingleTexelAlignment"]) = 1;
                         break;
                     case VertexAttributeDivisor.StPropertiesExt:
                         if (gaps.ServesDivisorExt)
@@ -786,6 +861,10 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (createInfo == IntPtr.Zero)
                 return bits;
 
+            if ((bits & InstanceBaseBit) != 0 && !BrovVulkGenMemory.EnablesExtension(createInfo, VertexAttributeDivisor.ExtName))
+                bits &= ~InstanceBaseBit;
+            if ((bits & RobustImageBit) != 0)
+                EnableImageRobustness(st, createInfo);
             ClampToHost(physicalDevice, createInfo);
             StripExtensions(st, gaps, createInfo);
 
@@ -802,6 +881,10 @@ namespace Brovan.Core.Emulation.OS.Windows
                 block = next + FeatureBits;
                 Write(block, gaps, 0);
             }
+
+            IntPtr active = block != IntPtr.Zero ? block : enabled;
+            if ((bits & InstanceBaseBit) != 0 && active != IntPtr.Zero && *(uint*)(active + Offset("drawIndirectFirstInstance")) != 0)
+                bits |= RestrictedIndirectBit;
 
             // Depth clipping is turned off with the clamp, so the device has to enable it.
             int need = (gaps.ImplementedBits & FillModeNonSolidBit) != 0
@@ -831,6 +914,27 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             Report(gaps);
             return bits;
+        }
+
+        private static void EnableImageRobustness(GenState st, IntPtr createInfo)
+        {
+            byte* requested = GenState.FindNode(createInfo, (int)StPhysicalDeviceRobustness2FeaturesExt);
+            if (requested == null || *(uint*)(requested + Robustness2ImageAccess2) == 0)
+                return;
+
+            const int image = BrovVulkConstants.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_ROBUSTNESS_FEATURES;
+            byte* features = GenState.FindNode(createInfo, (int)StPhysicalDeviceVulkan13Features);
+            if (features == null)
+                features = GenState.FindNode(createInfo, image);
+            if (features == null)
+            {
+                features = (byte*)st.Alloc(BrovVulkLayout.StructSize["VkPhysicalDeviceImageRobustnessFeatures"]);
+                *(int*)features = image;
+                *(IntPtr*)(features + VkOffsets.NodePNext) = *(IntPtr*)(createInfo + DeviceCreateInfoPNext);
+                *(IntPtr*)(createInfo + DeviceCreateInfoPNext) = (IntPtr)features;
+                EnsureExtension(st, createInfo, ImageRobustnessName, ImageRobustnessExtension);
+            }
+            *(uint*)(features + FeatureBits) = 1;
         }
 
         private static void ForceCpuDevice(GenState st, DeviceGaps gaps, IntPtr createInfo)
@@ -955,7 +1059,10 @@ namespace Brovan.Core.Emulation.OS.Windows
         }
 
         internal static bool WithholdsExtension(IntPtr physicalDevice, string name) =>
-            (Gaps(physicalDevice).HostBits & HostCpuDeviceBit) != 0 && Array.IndexOf(BrovVulkExtensions.CpuWithheld, name) >= 0;
+            (Gaps(physicalDevice).HostBits & HostCpuDeviceBit) != 0 && Array.IndexOf(BrovVulkExtensions.CpuWithheld, name) >= 0 ||
+            (Gaps(physicalDevice).ImplementedBits & ShaderDataBits) != 0 && name is "VK_EXT_graphics_pipeline_library" or "VK_EXT_descriptor_buffer"
+                or "VK_NV_ray_tracing" or "VK_KHR_pipeline_binary" or "VK_EXT_shader_module_identifier"
+                or "VK_NV_device_generated_commands" or "VK_NV_device_generated_commands_compute";
 
         private static void Write(IntPtr features, DeviceGaps gaps, uint value)
         {
@@ -998,6 +1105,13 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             if ((gaps.ImplementedBits & RobustBufferAccess2Bit) != 0)
                 implemented += (implemented.Length != 0 ? ", " : string.Empty) + RobustBufferAccess2Name + " (bounded by robustBufferAccess only)";
+
+            if ((gaps.ImplementedBits & RobustImageBit) != 0)
+                implemented += (implemented.Length != 0 ? ", " : string.Empty) + "robustImageAccess2 (robustImageAccess only)";
+            if ((gaps.ImplementedBits & InstanceBaseBit) != 0)
+                implemented += (implemented.Length != 0 ? ", " : string.Empty) + VertexAttributeDivisor.ExtName;
+            if ((gaps.ImplementedBits & TexelAlignmentBit) != 0)
+                implemented += (implemented.Length != 0 ? ", " : string.Empty) + "storageTexelBufferOffsetSingleTexelAlignment";
 
             if (implemented.Length != 0)
                 Utils.LogError("[VulkanImpls] standing in for: " + implemented + ".");
@@ -1185,14 +1299,35 @@ namespace Brovan.Core.Emulation.OS.Windows
             return (gaps.ImplementedBits & TextureCompressionBcBit) != 0;
         }
 
+        private static readonly int FormatBufferFeatures = BrovVulkLayout.MemberOffset["VkFormatProperties.bufferFeatures"];
+        private static readonly int FormatProperties2Body = BrovVulkLayout.MemberOffset["VkFormatProperties2.formatProperties"];
+        private static readonly int Format3BufferFeatures = BrovVulkLayout.MemberOffset["VkFormatProperties3.bufferFeatures"];
+        private const uint StorageTexelFeatures = BrovVulkConstants.VK_FORMAT_FEATURE_STORAGE_TEXEL_BUFFER_BIT | BrovVulkConstants.VK_FORMAT_FEATURE_STORAGE_TEXEL_BUFFER_ATOMIC_BIT;
+        // vk.xml bitpos 31 and 32, STORAGE_READ_WITHOUT_FORMAT and STORAGE_WRITE_WITHOUT_FORMAT, which the generator does not emit.
+        private const ulong StorageTexelFeatures2 = StorageTexelFeatures | (1UL << 31) | (1UL << 32);
+
+        // Single texel alignment of a three-component format is one component, which a whole-texel prefix cannot express.
+        private static bool HidesStorageTexels(IntPtr physicalDevice, int format) =>
+            (Gaps(physicalDevice).ImplementedBits & TexelAlignmentBit) != 0 && BrovVulkFormats.TryGet(format, out BrovVulkFormat f)
+            && f.Bytes != 0 && (f.Bytes & (f.Bytes - 1)) != 0;
+
         internal static void FormatProperties(IntPtr physicalDevice, int format, IntPtr properties)
         {
             if (properties != IntPtr.Zero && TextureCompressionBC.IsCompressed(format) && Compression(physicalDevice, out DeviceGaps gaps))
                 TextureCompressionBC.FormatProperties(physicalDevice, gaps, format, properties);
+            if (properties != IntPtr.Zero && HidesStorageTexels(physicalDevice, format))
+                *(uint*)(properties + FormatBufferFeatures) &= ~StorageTexelFeatures;
         }
 
         internal static void FormatProperties2(IntPtr physicalDevice, int format, IntPtr properties)
         {
+            if (properties != IntPtr.Zero && HidesStorageTexels(physicalDevice, format))
+            {
+                *(uint*)(properties + FormatProperties2Body + FormatBufferFeatures) &= ~StorageTexelFeatures;
+                byte* features3 = GenState.FindNode(properties, BrovVulkConstants.VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_3);
+                if (features3 != null)
+                    *(ulong*)(features3 + Format3BufferFeatures) &= ~StorageTexelFeatures2;
+            }
             if (properties != IntPtr.Zero && TextureCompressionBC.IsCompressed(format) && Compression(physicalDevice, out DeviceGaps gaps))
                 TextureCompressionBC.FormatProperties2(physicalDevice, gaps, format, properties);
         }
@@ -1315,16 +1450,17 @@ namespace Brovan.Core.Emulation.OS.Windows
         internal static void PatchShaderModule(GenState st, IntPtr device, IntPtr createInfo)
         {
             int bits = st.DeviceStandIns(device);
-            if ((bits & RelocationBits) == 0)
-                return;
-
-            ShaderPatches.Relocate(st, device, createInfo, out _);
+            if ((bits & RelocationBits) != 0)
+                ShaderPatches.Relocate(st, device, createInfo, out _);
+            if ((bits & ShaderDataBits) != 0 && *(ulong*)(createInfo + VkOffsets.ShaderModuleCodeSize) >
+                (ulong)(MemoryBudget.VulkanRetainedBytes - st.StandIns.ShaderCodeBytes))
+                throw new InvalidOperationException("BrovVulk: no room to retain shader code.");
         }
 
         internal static void NoteShaderModule(GenState st, IntPtr device, IntPtr createInfo, IntPtr module)
         {
             int bits = st.DeviceStandIns(device);
-            if ((bits & (FillModeNonSolidBit | ClipDistanceBit | HostCpuDeviceBit)) == 0)
+            if ((bits & (FillModeNonSolidBit | ClipDistanceBit | HostCpuDeviceBit | ShaderDataBits)) == 0)
                 return;
 
             ulong size = *(ulong*)(createInfo + VkOffsets.ShaderModuleCodeSize);
@@ -1335,7 +1471,10 @@ namespace Brovan.Core.Emulation.OS.Windows
             ShaderPatches.NoteModule(st.StandIns, device, bits, (uint*)code, (int)(size / 4), module);
         }
 
-        internal static void ForgetShaderModule(GenState st, IntPtr module) => st.StandIns.Modules.Remove(module);
+        internal static void ForgetShaderModule(GenState st, IntPtr module)
+        {
+            st.StandIns.ForgetModule(module);
+        }
 
         internal static void PreparePipelines(GenState st, IntPtr device, IntPtr createInfos, uint count, int stride)
         {
@@ -1355,9 +1494,9 @@ namespace Brovan.Core.Emulation.OS.Windows
             }
 
             int bits = st.DeviceStandIns(device);
-            if ((bits & (PipelineBits | HostCpuDeviceBit)) == 0)
+            if ((bits & (PipelineBits | HostCpuDeviceBit | ShaderDataBits)) == 0)
                 return;
-            if ((bits & HostCpuDeviceBit) != 0)
+            if ((bits & (HostCpuDeviceBit | ShaderDataBits)) != 0)
                 st.BeginPipelines(count);
 
             try
@@ -1380,9 +1519,10 @@ namespace Brovan.Core.Emulation.OS.Windows
             {
                 IntPtr info = createInfos + (int)(i * (uint)stride);
 
-                if ((bits & Maintenance5Bit) != 0)
+                if ((bits & (Maintenance5Bit | ShaderDataBits)) != 0)
                 {
-                    Maintenance5.FoldCreateFlags(info, VkOffsets.PipelineFlags);
+                    if ((bits & Maintenance5Bit) != 0)
+                        Maintenance5.FoldCreateFlags(info, VkOffsets.PipelineFlags);
                     Maintenance5.MaterializeModules(st, device, *(IntPtr*)(info + VkOffsets.PipelineStages), *(uint*)(info + VkOffsets.PipelineStageCount));
                 }
 
@@ -1393,6 +1533,15 @@ namespace Brovan.Core.Emulation.OS.Windows
                     UseLibraries(st, info, (int)i);
                     BoundStages(st, device, *(IntPtr*)(info + VkOffsets.PipelineStages), *(uint*)(info + VkOffsets.PipelineStageCount), layout, used);
                     st.ResolvePipelineUse((int)i);
+                }
+
+                if ((bits & ShaderDataBits) != 0)
+                {
+                    if (CreatesLibrary(info) || LinksLibraries(info))
+                        throw new InvalidOperationException("BrovVulk: shader data requires a complete pipeline.");
+                    VertexAttributeDivisor.Inputs? inputs = (bits & InstanceBaseBit) != 0 ? VertexAttributeDivisor.Read(info) : null;
+                    ShaderPatches.PrepareData(st, device, bits, (int)i, *(IntPtr*)(info + VkOffsets.PipelineLayout),
+                        *(IntPtr*)(info + VkOffsets.PipelineStages), *(uint*)(info + VkOffsets.PipelineStageCount), inputs);
                 }
 
                 if ((bits & RelocationBits) != 0)
@@ -1430,7 +1579,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         // cache does not allow.
         internal static bool CanParkPipelines(GenState st, IntPtr cache, IntPtr createInfos, uint count, int stride, int flagsOffset)
         {
-            if (st.StandIns.Plans.Count != 0 || st.IsExternallySynchronizedCache(cache) || createInfos == IntPtr.Zero || stride <= 0)
+            if (st.NeedsShaderData || st.StandIns.Plans.Count != 0 || st.IsExternallySynchronizedCache(cache) || createInfos == IntPtr.Zero || stride <= 0)
                 return false;
 
             for (uint i = 0; i < count; i++)
@@ -1454,7 +1603,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         internal static bool CanDeferPipelines(GenState st, IntPtr device, IntPtr cache, IntPtr createInfos, uint count, int stride, int flagsOffset)
         {
-            if (!st.BackgroundCompile || count == 0
+            if (st.NeedsShaderData || !st.BackgroundCompile || count == 0
                 || !st.HasPipelineCacheControl(device) || (st.DeviceStandIns(device) & HostCpuDeviceBit) != 0
                 || !CanParkPipelines(st, cache, createInfos, count, stride, flagsOffset))
                 return false;
@@ -1554,16 +1703,16 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return;
 
             foreach (IntPtr module in st.StandIns.TemporaryModules)
-                st.StandIns.Modules.Remove(module);
+                ForgetShaderModule(st, module);
             FillModeNonSolid.FinishPipelines(st.StandIns, st, device, cache, pipelines, result);
         }
 
         internal static void PrepareComputePipelines(GenState st, IntPtr device, IntPtr createInfos, uint count, int stride)
         {
             int bits = st.DeviceStandIns(device);
-            if ((bits & (Maintenance5Bit | HostCpuDeviceBit)) == 0 || createInfos == IntPtr.Zero || stride <= 0)
+            if ((bits & (Maintenance5Bit | HostCpuDeviceBit | ShaderDataBits)) == 0 || createInfos == IntPtr.Zero || stride <= 0)
                 return;
-            if ((bits & HostCpuDeviceBit) != 0)
+            if ((bits & (HostCpuDeviceBit | ShaderDataBits)) != 0)
                 st.BeginPipelines(count);
 
             try
@@ -1571,11 +1720,15 @@ namespace Brovan.Core.Emulation.OS.Windows
                 for (uint i = 0; i < count; i++)
                 {
                     IntPtr info = createInfos + (int)(i * (uint)stride);
-                    if ((bits & Maintenance5Bit) != 0)
+                    if ((bits & (Maintenance5Bit | ShaderDataBits)) != 0)
                     {
-                        Maintenance5.FoldCreateFlags(info, VkOffsets.ComputePipelineFlags);
+                        if ((bits & Maintenance5Bit) != 0)
+                            Maintenance5.FoldCreateFlags(info, VkOffsets.ComputePipelineFlags);
                         Maintenance5.MaterializeModules(st, device, info + VkOffsets.ComputePipelineStage, 1);
                     }
+                    if ((bits & TexelAlignmentBit) != 0)
+                        ShaderPatches.PrepareData(st, device, bits, (int)i, *(IntPtr*)(info + VkOffsets.ComputePipelineLayout),
+                            info + VkOffsets.ComputePipelineStage, 1, null);
                     if ((bits & HostCpuDeviceBit) != 0)
                     {
                         IntPtr layout = *(IntPtr*)(info + VkOffsets.ComputePipelineLayout);
@@ -1691,7 +1844,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         {
             foreach (IntPtr module in st.StandIns.TemporaryModules)
             {
-                st.StandIns.Modules.Remove(module);
+                ForgetShaderModule(st, module);
                 BrovVulkApi.vkDestroyShaderModule(device, module, IntPtr.Zero);
             }
 
@@ -1743,10 +1896,15 @@ namespace Brovan.Core.Emulation.OS.Windows
                 TextureCompressionBC.CreateBuffer(createInfo);
         }
 
-        internal static void CreateBufferView(GenState st, IntPtr device, IntPtr createInfo)
+        internal static uint CreateBufferView(GenState st, IntPtr device, IntPtr createInfo)
         {
-            if (createInfo != IntPtr.Zero && (st.DeviceStandIns(device) & Maintenance5Bit) != 0)
+            if (createInfo == IntPtr.Zero)
+                return 0;
+            int bits = st.DeviceStandIns(device);
+            uint prefix = (bits & TexelAlignmentBit) != 0 ? st.AlignView(createInfo) : 0;
+            if ((bits & Maintenance5Bit) != 0)
                 Maintenance5.UnlinkBufferViewUsage(createInfo);
+            return prefix;
         }
 
         internal static void CreateSampler(GenState st, IntPtr device, IntPtr createInfo)
@@ -1807,7 +1965,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (buffer != IntPtr.Zero || !st.StandIns.CommandBuffers.TryGetValue(commandBuffer, out CommandBufferRecord? record) || (record.Bits & Maintenance6Bit) == 0)
                 return buffer;
 
-            IntPtr substitute = Maintenance6.NullIndexBuffer(st.StandIns, st, record.Device);
+            IntPtr substitute = Maintenance6.ZeroBuffer(st.StandIns, st, record.Device);
             if (substitute != IntPtr.Zero)
                 offset = 0;
 
@@ -1924,7 +2082,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return;
 
             foreach (IntPtr commandBuffer in record.Buffers)
-                ForgetCommandBuffer(st.StandIns, commandBuffer, false);
+                ForgetCommandBuffer(st, commandBuffer, false);
         }
 
         internal static void ResetCommandPool(GenState st, IntPtr pool)
@@ -1961,15 +2119,17 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return;
 
             for (uint k = 0; k < count; k++)
-                ForgetCommandBuffer(st.StandIns, Marshal.ReadIntPtr(commandBuffers, (int)k * 8), true);
+                ForgetCommandBuffer(st, Marshal.ReadIntPtr(commandBuffers, (int)k * 8), true);
         }
 
-        private static void ForgetCommandBuffer(VulkanStandInState state, IntPtr commandBuffer, bool detachFromPool)
+        private static void ForgetCommandBuffer(GenState st, IntPtr commandBuffer, bool detachFromPool)
         {
+            VulkanStandInState state = st.StandIns;
             if (!state.CommandBuffers.Remove(commandBuffer, out CommandBufferRecord? record))
                 return;
 
-            TextureCompressionBC.ReleaseCommandBuffer(record);
+            TextureCompressionBC.ReleaseCommandBuffer(st, record);
+            record.Data?.Release(st, record.Device);
             if (detachFromPool && state.CommandPools.TryGetValue(record.Pool, out CommandPoolRecord? pool))
                 pool.Buffers.Remove(commandBuffer);
         }
@@ -1983,6 +2143,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             record.BoundWireframe = false;
             record.Topology = -1;
             TextureCompressionBC.ResetCommandBuffer(record);
+            record.Data?.Reset(record.Device);
         }
 
         internal static IntPtr BindPipeline(GenState st, IntPtr commandBuffer, int bindPoint, IntPtr pipeline)
@@ -2063,7 +2224,9 @@ namespace Brovan.Core.Emulation.OS.Windows
             }
 
             foreach (IntPtr key in gone)
-                ForgetCommandBuffer(state, key, false);
+                ForgetCommandBuffer(st, key, false);
+
+            st.ReleaseShaderData(device);
 
             gone.Clear();
             foreach (KeyValuePair<IntPtr, CommandPoolRecord> entry in state.CommandPools)
@@ -2079,6 +2242,17 @@ namespace Brovan.Core.Emulation.OS.Windows
 
     internal sealed class VulkanStandInState
     {
+        public readonly Dictionary<IntPtr, ShaderData.Device> Data = new();
+        public long ShaderCodeBytes;
+        public long ShaderTableBytes;
+        public long PoolDescriptors;
+
+        internal void ForgetModule(IntPtr module)
+        {
+            if (Modules.Remove(module, out ShaderModuleRecord? record))
+                ShaderCodeBytes -= record.Charge;
+        }
+
         public bool WireframeActive;
         public bool ClipActive;
         public bool CompressionActive;
@@ -2103,6 +2277,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         public uint InterfaceModel;
         public SpirvInterface? Interface;
         public uint[]? Code;
+        public int Charge;
     }
 
     internal sealed class CommandBufferRecord
@@ -2113,6 +2288,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         public IntPtr Bound;
         public bool BoundWireframe;
         public int Topology = -1;
+        public ShaderData.Commands? Data;
         public TextureCompressionBC.DecodeState? Decode;
     }
 

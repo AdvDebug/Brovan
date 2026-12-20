@@ -23,8 +23,8 @@ namespace Brovan.Core.Emulation.OS.Windows
         private static readonly int ImageCreateInfoSid = Array.IndexOf(BrovVulkStructMeta.STypes, (uint)BrovVulkConstants.VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO);
         private static readonly int BufferViewCreateInfoSid = Array.IndexOf(BrovVulkStructMeta.STypes, (uint)BrovVulkConstants.VK_STRUCTURE_TYPE_BUFFER_VIEW_CREATE_INFO);
         private static readonly int BufferViewBuffer = BrovVulkLayout.MemberOffset["VkBufferViewCreateInfo.buffer"];
-        private static readonly int BufferViewOffset = BrovVulkLayout.MemberOffset["VkBufferViewCreateInfo.offset"];
-        private static readonly int BufferViewRange = BrovVulkLayout.MemberOffset["VkBufferViewCreateInfo.range"];
+        internal static readonly int BufferViewOffset = BrovVulkLayout.MemberOffset["VkBufferViewCreateInfo.offset"];
+        internal static readonly int BufferViewRange = BrovVulkLayout.MemberOffset["VkBufferViewCreateInfo.range"];
         private static readonly int ImageViewCreateInfoSid = Array.IndexOf(BrovVulkStructMeta.STypes, (uint)BrovVulkConstants.VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO);
         private static readonly int PipelineLayoutSid = Array.IndexOf(BrovVulkStructMeta.STypes, (uint)BrovVulkConstants.VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO);
         private static readonly Dictionary<int, int> ColorCounts = ColorCountMembers(

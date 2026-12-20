@@ -607,7 +607,8 @@ namespace Brovan.Core.Emulation.OS.Windows
         private readonly Dictionary<IntPtr, int> _deviceStandIns = new Dictionary<IntPtr, int>();
         private readonly HashSet<IntPtr> _cacheControlDevices = new HashSet<IntPtr>();
         private readonly Dictionary<IntPtr, SetLayoutShape?[]> _layoutSets = new Dictionary<IntPtr, SetLayoutShape?[]>();
-        private readonly Dictionary<IntPtr, (ulong Size, bool ReadOnly)> _buffers = new();
+        private readonly Dictionary<IntPtr, (ulong Size, bool ReadOnly, bool StorageTexel)> _buffers = new();
+        private readonly Dictionary<IntPtr, uint> _texelPrefixes = new();
         private const int RetireDrainMilliseconds = 2000;
         private static readonly int ImageInfoType = BrovVulkLayout.MemberOffset["VkImageCreateInfo.imageType"];
         private static readonly int ImageInfoFormat = BrovVulkLayout.MemberOffset["VkImageCreateInfo.format"];
@@ -1131,6 +1132,9 @@ namespace Brovan.Core.Emulation.OS.Windows
                             _buffers.Remove(e.Ptr);
                             _addressBuffers.Remove(e.Ptr);
                             break;
+                        case "VkBufferView":
+                            _texelPrefixes.Remove(e.Ptr);
+                            break;
                         case "VkQueryPool":
                             _queryPools.Remove(e.Ptr);
                             break;
@@ -1159,7 +1163,8 @@ namespace Brovan.Core.Emulation.OS.Windows
                                 ClearBound(freed);
                             break;
                         case "VkPipeline":
-                            _pipelines.Remove(e.Ptr);
+                            if (_pipelines.Remove(e.Ptr, out PipelineReads? pipeline) && pipeline.Pins != null)
+                                Parks.UnpinHandles(pipeline.Pins);
                             _shaderGroupCounts.Remove(e.Ptr);
                             break;
                         case "VkPipelineCache":
@@ -1282,7 +1287,8 @@ namespace Brovan.Core.Emulation.OS.Windows
                 else
                     plain = false;
             }
-            _buffers[buffer] = (*(ulong*)(info + BufferInfoSize), plain && usage != 0 && (usage & ~inputs) == 0);
+            _buffers[buffer] = (*(ulong*)(info + BufferInfoSize), plain && usage != 0 && (usage & ~inputs) == 0,
+                (usage & BrovVulkConstants.VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT) != 0);
             if ((usage & (ulong)BrovVulkConstants.VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT) != 0 && Retire.IsCpu(device))
                 _addressBuffers.Add(buffer);
         }
@@ -2113,6 +2119,9 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return;
             _oldestLeft = true;
             Array.Clear(rec.BoundPipelines);
+            rec.Vertices = null;
+            rec.PushOffsets = null;
+            rec.DataBound = 0;
             foreach (IntPtr[]? sets in rec.BoundSetHandles)
             {
                 if (sets != null)
@@ -2181,10 +2190,12 @@ namespace Brovan.Core.Emulation.OS.Windows
             }
         }
 
-        public void NoteVertexBuffers(uint first, uint count, IntPtr buffers)
+        public void NoteVertexBuffers(uint first, uint count, IntPtr buffers, IntPtr offsets, IntPtr sizes, IntPtr strides)
         {
             if (_callCommand != null && count != 0)
                 CopyBound(ref _callCommand.BoundVertex, first, count, buffers);
+            if (_callCommand != null && (DeviceStandIns(CallDevice) & VulkanStandIns.InstanceBaseBit) != 0 && count != 0)
+                (_callCommand.Vertices ??= new()).Bind(first, count, offsets, sizes, strides);
         }
 
         public void NoteIndexBuffer(IntPtr buffer)
@@ -2225,6 +2236,10 @@ namespace Brovan.Core.Emulation.OS.Windows
             public readonly IntPtr[] BoundPipelines = new IntPtr[BoundPoints];
             public readonly IntPtr[]?[] BoundSetHandles = new IntPtr[]?[BoundPoints];
             public IntPtr[]? BoundVertex;
+            public VertexAttributeDivisor.Bindings? Vertices;
+            public (SetLayoutShape Layout, uint[] Values)[]? PushOffsets;
+            public (IntPtr Layout, uint Tables, uint Instance)[]? DataBinds;
+            public uint DataBound;
             public IntPtr BoundIndex;
             public IntPtr BoundRenderPass;
             public IntPtr BoundFramebuffer;
@@ -2634,6 +2649,8 @@ namespace Brovan.Core.Emulation.OS.Windows
             rec.Views = pass.Views != null ? pass.Views[0] : 1u;
             rec.Colors = pass.Colors.Length != 0 ? pass.Colors[0] : 0u;
             rec.Layers = pass.ViewMask != 0 ? 1u : fb.Layers;
+            if (pass.ViewMask != 0)
+                rec.DataBound = 0;
 
             rec.BoundRenderPass = *(IntPtr*)(p + BeginPass);
             rec.BoundFramebuffer = *(IntPtr*)(p + BeginFramebuffer);
@@ -2725,6 +2742,8 @@ namespace Brovan.Core.Emulation.OS.Windows
             rec.Subpass++;
             rec.Views = rec.Pass.Views != null ? rec.Pass.Views[rec.Subpass] : 1u;
             rec.Colors = rec.Pass.Colors[rec.Subpass];
+            if (rec.Pass.ViewMask != 0)
+                rec.DataBound = 0;
         }
 
         public void EndInstance(IntPtr commandBuffer, bool renderPass)
@@ -2748,6 +2767,8 @@ namespace Brovan.Core.Emulation.OS.Windows
             CheckColorCount(colors);
             uint mask = *(uint*)(p + RenderingViewMask);
             uint layers = mask != 0 ? ViewLayers(mask) : *(uint*)(p + RenderingLayerCount);
+            if (mask != 0)
+                rec.DataBound = 0;
             byte* group = null, rate = null;
             for (byte* node = *(byte**)(p + VkOffsets.NodePNext); node != null; node = *(byte**)(node + VkOffsets.NodePNext))
             {
@@ -2905,6 +2926,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         public unsafe void ExecuteCommands(IntPtr commandBuffer, uint count, IntPtr buffers)
         {
             Recording rec = OpenRecording(commandBuffer);
+            rec.DataBound = 0;
             for (uint k = 0; buffers != IntPtr.Zero && k < count; k++)
             {
                 IntPtr buffer = ((IntPtr*)buffers)[k];
@@ -3046,6 +3068,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             public Binding[] Bindings = Array.Empty<Binding>();
             public uint Dynamic;
             public bool VariableLast;
+            public bool Texels;
             public uint[]?[]? Mutable;
             public uint[] First = Array.Empty<uint>();
             public ulong Total;
@@ -3162,6 +3185,8 @@ namespace Brovan.Core.Emulation.OS.Windows
                 if (dynamic)
                     shape.Dynamic += descriptors;
                 shape.VariableLast |= variable;
+                shape.Texels |= type == BrovVulkConstants.VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER || type == BrovVulkConstants.VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER
+                    || type == BrovVulkConstants.VK_DESCRIPTOR_TYPE_MUTABLE_EXT;
                 bool inline = type == BrovVulkConstants.VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK;
                 if (inline && (descriptors > (gaps?.MaxInlineUniformBlockSize ?? 0) || (descriptors & 3) != 0))
                     throw new InvalidOperationException($"BrovVulk generic: an inline uniform block of {descriptors} bytes.");
@@ -3283,10 +3308,36 @@ namespace Brovan.Core.Emulation.OS.Windows
                 Retire.Unhold(held.Device, IntPtr.Zero, null, held.Objects.ToArray());
         }
 
-        public unsafe void SetBufferView(IntPtr view, IntPtr info)
+        internal unsafe uint AlignView(IntPtr info)
+        {
+            IntPtr buffer = *(IntPtr*)(info + BufferViewInfoBuffer);
+            if (!_buffers.TryGetValue(buffer, out var entry) || !entry.StorageTexel)
+                return 0;
+            byte* usage = FindNode(info, BrovVulkConstants.VK_STRUCTURE_TYPE_BUFFER_USAGE_FLAGS_2_CREATE_INFO);
+            if (usage != null && (*(ulong*)(usage + BufferUsage2) & BrovVulkConstants.VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT) == 0)
+                return 0;
+            ulong* offset = (ulong*)(info + BrovVulkGenStruct.BufferViewOffset);
+            ulong* range = (ulong*)(info + BrovVulkGenStruct.BufferViewRange);
+            VulkanStandIns.DeviceGaps gaps = DeviceGapsOf(CallDevice)!;
+            uint delta = (uint)(*offset % gaps.TexelAlignment);
+            if (delta == 0)
+                return 0;
+            int format = *(int*)(info + BrovVulkLayout.MemberOffset["VkBufferViewCreateInfo.format"]);
+            if (!BrovVulkFormats.TryGet(format, out BrovVulkFormat f) || f.Bytes == 0 || delta % f.Bytes != 0 ||
+                (*range == WholeSize ? entry.Size - *offset : *range) / f.Bytes > gaps.MaxTexels)
+                throw new InvalidOperationException("BrovVulk: unrepresentable storage texel offset or length.");
+            *offset -= delta;
+            if (*range != WholeSize)
+                *range += delta;
+            return delta / f.Bytes;
+        }
+
+        public unsafe void SetBufferView(IntPtr view, IntPtr info, uint prefix)
         {
             if (info != IntPtr.Zero)
                 HoldFor(CallDevice, view, "VkBufferView", *(IntPtr*)(info + BufferViewInfoBuffer), "VkBuffer");
+            if (prefix != 0)
+                _texelPrefixes[view] = prefix;
         }
 
         public void HoldMemory(IntPtr device, IntPtr resource, string type, IntPtr memory)
@@ -3312,6 +3363,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         private sealed class SetRecord
         {
+            public ShaderData.Storage? Prefixes;
             public SetLayoutShape Layout = null!;
             public uint Variable;
             public uint[]? Limits;
@@ -3406,6 +3458,15 @@ namespace Brovan.Core.Emulation.OS.Windows
                     Device = device,
                     Cpu = cpu,
                 };
+                if (shape.Texels && (DeviceStandIns(device) & VulkanStandIns.TexelAlignmentBit) != 0)
+                {
+                    ShaderData.For(this, device);
+                    SetRecord set = _sets[((IntPtr*)sets)[k]];
+                    ulong slots = shape.Total;
+                    if (shape.VariableLast && shape.First[^1] != uint.MaxValue)
+                        slots -= shape.Bindings[^1].Count - Math.Min(shape.Bindings[^1].Count, set.Variable);
+                    set.Prefixes = ShaderData.Allocate(this, device, Math.Max(1UL, slots));
+                }
                 for (int b = 0; cpu && shape.Immutable != null && b < shape.Immutable.Length; b++)
                 {
                     foreach (IntPtr sampler in shape.Immutable[b] ?? Array.Empty<IntPtr>())
@@ -3419,7 +3480,10 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         private void ReleaseSet(IntPtr handle)
         {
-            if (!_sets.Remove(handle, out SetRecord? set) || !set.Cpu)
+            if (!_sets.Remove(handle, out SetRecord? set))
+                return;
+            set.Prefixes?.Release(this, set.Device);
+            if (!set.Cpu)
                 return;
 
             _released.Clear();
@@ -3592,7 +3656,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                     {
                         if (!WritableNow(set, handle, *(uint*)(write + WriteBinding), *(uint*)(write + WriteElement), *(uint*)(write + WriteCount)))
                             return false;
-                        needsApply |= set.Cpu || set.Limits != null;
+                        needsApply |= set.Cpu || set.Limits != null || set.Prefixes != null;
                     }
                     ApplyWrite(set.Layout, set, write, apply);
                 }
@@ -3605,7 +3669,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                     {
                         if (!WritableNow(to, handle, *(uint*)(copy + CopyDstBinding), *(uint*)(copy + CopyDstElement), *(uint*)(copy + CopyCount)))
                             return false;
-                        needsApply |= to.Cpu || to.Limits != null;
+                        needsApply |= to.Cpu || to.Limits != null || to.Prefixes != null;
                     }
                     ApplyCopy(copy, apply);
                 }
@@ -3661,6 +3725,8 @@ namespace Brovan.Core.Emulation.OS.Windows
                     if (to.Limits != null && slot != uint.MaxValue)
                         to.Limits[slot] = read != uint.MaxValue && from.Limits != null ? from.Limits[read] : 0;
                     uint into = target.Descriptor(j), at = source.Descriptor(j);
+                    if (to.Prefixes != null && into != uint.MaxValue)
+                        to.Prefixes[into] = from.Prefixes != null && at != uint.MaxValue ? from.Prefixes[at] : 0;
                     if (!to.Cpu || into == uint.MaxValue)
                         continue;
                     bool known = from.Resources != null && at != uint.MaxValue;
@@ -3683,6 +3749,21 @@ namespace Brovan.Core.Emulation.OS.Windows
                 ApplyWrite(shape, null, (byte*)writes + (long)k * WriteSize, false);
 
             Recording? rec = _callCommand;
+            DisturbShaderData(rec, bindPoints);
+            if (rec != null && shape.Texels && (DeviceStandIns(rec.Device) & VulkanStandIns.TexelAlignmentBit) != 0)
+            {
+                rec.PushOffsets ??= new (SetLayoutShape, uint[])[BindPoints];
+                for (int point = 0; point < BindPoints; point++)
+                {
+                    if ((bindPoints & (1u << point)) == 0)
+                        continue;
+                    ref var current = ref rec.PushOffsets[point];
+                    if (current.Layout == null || !SameShape(current.Layout, shape))
+                        current = (shape, new uint[(int)shape.Total]);
+                    for (uint k = 0; writes != IntPtr.Zero && k < writeCount; k++)
+                        ApplyWrite(shape, null, (byte*)writes + (long)k * WriteSize, true, current.Values);
+                }
+            }
             if (rec == null || !rec.Cpu)
                 return;
             MarkBound(rec, bindPoints, set, shape);
@@ -3728,13 +3809,18 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         private sealed class PipelineReads
         {
+            public VertexAttributeDivisor.Inputs? Inputs;
+            public IntPtr ShaderLayout;
+            public List<(IntPtr Handle, string Type)>? Pins;
+            public uint Tables;
+            public int PushSlot = -1;
             public int Kind;
             public readonly Dictionary<uint, SetLayoutShape> Reads = new Dictionary<uint, SetLayoutShape>();
         }
 
         private sealed class PendingPipeline
         {
-            public readonly PipelineReads Record = new PipelineReads();
+            public PipelineReads Record = new PipelineReads();
             public IntPtr Layout;
             public readonly HashSet<uint> Sets = new HashSet<uint>();
         }
@@ -3968,6 +4054,88 @@ namespace Brovan.Core.Emulation.OS.Windows
             }
         }
 
+        internal ShaderData.Storage BoundPrefixes(int point, int slot)
+        {
+            IntPtr[]? bound = _callCommand!.BoundSetHandles[point];
+            if (bound == null || slot >= bound.Length || !_sets.TryGetValue(bound[slot], out SetRecord? set) || set.Prefixes == null)
+                throw new InvalidOperationException("BrovVulk: missing texel table.");
+            return set.Prefixes;
+        }
+
+        internal uint TexelBinding(IntPtr layout, uint set, uint binding)
+        {
+            SetLayoutShape? shape = ShapeAt(layout, set);
+            int index = shape?.IndexOf(binding) ?? -1;
+            if (shape == null || index < 0 || !shape.Texels || shape.First[index] == uint.MaxValue)
+                throw new InvalidOperationException("BrovVulk: texel table binding unavailable.");
+            return shape.First[index];
+        }
+
+        internal bool NeedsShaderData => _pendingPipelines.Exists(static p => p != null && (p.Record.Inputs != null || p.Record.ShaderLayout != IntPtr.Zero));
+
+        internal void ShaderUse(int index, IntPtr layout, VertexAttributeDivisor.Inputs? inputs, uint tables, bool usesBase)
+        {
+            if (inputs == null && tables == 0)
+                return;
+            PipelineReads record = new() { Inputs = inputs, Tables = tables };
+            if (usesBase || tables != 0)
+            {
+                record.ShaderLayout = layout;
+                for (uint mask = tables; mask != 0; mask &= mask - 1)
+                {
+                    int slot = System.Numerics.BitOperations.TrailingZeroCount(mask);
+                    if (ShapeAt(layout, (uint)slot)?.Push == true)
+                        record.PushSlot = slot;
+                }
+                record.Pins = new() { (layout, "VkPipelineLayout") };
+            }
+            _pendingPipelines[index] = new PendingPipeline { Record = record, Layout = layout };
+        }
+
+        // Vulkan: a set bound below the private set with another layout disturbs the private set.
+        private static void DisturbShaderData(Recording? rec, uint bindPoints)
+        {
+            if (rec != null)
+                rec.DataBound &= ~(bindPoints != 0 ? bindPoints : 1u << BindPoints);
+        }
+
+        internal void DisturbComputeShaderData() => DisturbShaderData(_callCommand, BindPointMask(BrovVulkConstants.VK_PIPELINE_BIND_POINT_COMPUTE));
+
+        internal bool BindShaderData(IntPtr command, int point, uint first, bool indirect = false)
+        {
+            Recording? rec = _callCommand;
+            if (rec == null || (DeviceStandIns(rec.Device) & VulkanStandIns.ShaderDataBits) == 0 ||
+                !_pipelines.TryGetValue(rec.BoundPipelines[point], out PipelineReads? pipeline))
+                return false;
+            VertexAttributeDivisor.Inputs? inputs = pipeline.Inputs;
+            bool divided = inputs != null && (inputs.Dynamic ? (rec.Vertices?.Current.Divided ?? 0) != 0 : inputs.Divided != 0);
+            if (indirect && divided && (DeviceStandIns(rec.Device) & VulkanStandIns.RestrictedIndirectBit) != 0)
+                throw new InvalidOperationException("BrovVulk: cannot rebase a GPU-supplied first instance with a nonunit divisor.");
+            bool shift = first != 0 && divided;
+            uint instance = shift ? first : 0;
+            rec.DataBinds ??= new (IntPtr, uint, uint)[BoundPoints];
+            ref (IntPtr Layout, uint Tables, uint Instance) last = ref rec.DataBinds[point];
+            if (pipeline.ShaderLayout != IntPtr.Zero && ((rec.DataBound & (1u << point)) == 0
+                || last.Layout != pipeline.ShaderLayout || last.Tables != pipeline.Tables || last.Instance != instance))
+            {
+                CommandBufferRecord buffer = StandIns.CommandBuffers[command];
+                uint[]? pushed = pipeline.PushSlot < 0 ? null : rec.PushOffsets?[point].Values
+                    ?? throw new InvalidOperationException("BrovVulk: missing push descriptor data.");
+                (buffer.Data ??= new()).Bind(this, command, point, pipeline.ShaderLayout, pipeline.Tables, instance, pipeline.PushSlot, pushed);
+                last = (pipeline.ShaderLayout, pipeline.Tables, instance);
+                rec.DataBound |= 1u << point;
+            }
+            if (shift)
+                (rec.Vertices ??= new()).Rebind(this, command, inputs!, rec.BoundVertex, first);
+            return shift;
+        }
+
+        internal void RestoreVertexBuffers(IntPtr command)
+        {
+            Recording rec = _callCommand!;
+            rec.Vertices!.Rebind(this, command, _pipelines[rec.BoundPipelines[0]].Inputs!, rec.BoundVertex, 0);
+        }
+
         public void BeginPipelines(uint count)
         {
             _pendingPipelines.Clear();
@@ -4022,7 +4190,11 @@ namespace Brovan.Core.Emulation.OS.Windows
             {
                 IntPtr pipeline = ((IntPtr*)pipelines)[k];
                 if (pipeline != IntPtr.Zero && _pendingPipelines[(int)k] is PendingPipeline pending)
+                {
+                    if (pending.Record.Pins != null)
+                        Parks.PinHandles(pending.Record.Pins);
                     _pipelines[pipeline] = pending.Record;
+                }
             }
             if (pipelines != IntPtr.Zero && count != 0 && _pipelineCaches.Count != 0 && _pipelineCaches.TryGetValue(_callDevice, out PersistentPipelineCache.DeviceCache? cache))
                 PersistentPipelineCache.NotePipelines(cache, (int)count);
@@ -4031,7 +4203,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         public void DropPendingPipelines() => _pendingPipelines.Clear();
 
-        private unsafe void ApplyWrite(SetLayoutShape layout, SetRecord? set, byte* write, bool apply)
+        private unsafe void ApplyWrite(SetLayoutShape layout, SetRecord? set, byte* write, bool apply, uint[]? pushed = null)
         {
             int type = *(int*)(write + WriteType);
             CheckWriteCount(type, write);
@@ -4053,6 +4225,16 @@ namespace Brovan.Core.Emulation.OS.Windows
                     if (apply && set?.Limits != null && slot != uint.MaxValue)
                         set.Limits[slot] = infos != null ? DynamicLimit(infos + (long)(done + j) * DescriptorBufferInfoSize) : 0;
                     uint descriptor = cursor.Descriptor(j);
+                    if (apply && (set?.Prefixes != null || pushed != null) && descriptor != uint.MaxValue)
+                    {
+                        IntPtr* views = type == BrovVulkConstants.VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER || type == BrovVulkConstants.VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER
+                            ? *(IntPtr**)(write + WriteTexelViews) : null;
+                        uint delta = views != null && _texelPrefixes.TryGetValue(views[done + j], out uint prefix) ? prefix : 0;
+                        if (pushed != null)
+                            pushed[descriptor] = delta;
+                        else
+                            set!.Prefixes![descriptor] = delta;
+                    }
                     if (!holds || descriptor == uint.MaxValue)
                         continue;
                     DescriptorObjects(type, write, done + j, cursor.Immutable, out IntPtr resource, out byte kind, out IntPtr sampler);
@@ -4174,6 +4356,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         public unsafe void CheckBindDescriptorSets(IntPtr commandBuffer, uint bindPoints, IntPtr layout, uint firstSet, uint setCount, IntPtr sets, uint offsetCount, IntPtr offsets)
         {
             Recording rec = OpenRecording(commandBuffer);
+            DisturbShaderData(rec, bindPoints);
             if (!_layoutSets.TryGetValue(layout, out SetLayoutShape?[]? shapes))
                 throw new InvalidOperationException("BrovVulk generic: a descriptor set bind needs a pipeline layout this layer created.");
             if ((ulong)firstSet + setCount > (ulong)shapes.Length)
@@ -4573,7 +4756,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (modules.Count != 0)
             {
                 foreach (IntPtr module in modules)
-                    StandIns.Modules.Remove(module);
+                    StandIns.ForgetModule(module);
                 call.TemporaryModules = new List<IntPtr>(modules);
                 modules.Clear();
             }
@@ -4675,6 +4858,8 @@ namespace Brovan.Core.Emulation.OS.Windows
                 CheckSlots(*(uint*)(attribute + VertexAttributeLocation), 1, maxAttributes, "vertex attributes");
                 CheckSlots(*(uint*)(attribute + VertexAttributeBinding), 1, maxBindings, "vertex bindings");
             }
+            if (_callCommand != null && (DeviceStandIns(CallDevice) & VulkanStandIns.InstanceBaseBit) != 0)
+                VertexAttributeDivisor.ReadDynamic((_callCommand.Vertices ??= new()).Current, bindingCount, bindings);
             if ((DeviceStandIns(CallDevice) & VulkanStandIns.ZeroDivisorBit) != 0)
                 VertexAttributeDivisor.SetVertexInput(bindingCount, bindings);
         }
@@ -4775,6 +4960,21 @@ namespace Brovan.Core.Emulation.OS.Windows
             hold.Owner.ReleaseHostWindowHold(hold.Hold);
         }
 
+        internal void ReleaseShaderData(IntPtr device)
+        {
+            if (!StandIns.Data.ContainsKey(device))
+                return;
+            foreach (SetRecord set in _sets.Values)
+            {
+                if (set.Device == device && set.Prefixes != null)
+                {
+                    set.Prefixes.Release(this, device);
+                    set.Prefixes = null;
+                }
+            }
+            ShaderData.Release(this, device);
+        }
+
         public void Dispose() => TryDispose();
 
         // False when the driver may still use what it was given, which then stays.
@@ -4787,6 +4987,13 @@ namespace Brovan.Core.Emulation.OS.Windows
             _ownerKeys.Clear();
             if (!Retire.Drain(this, RetireDrainMilliseconds))
                 return false;
+            if (StandIns.Data.Count != 0)
+            {
+                foreach (CommandBufferRecord record in StandIns.CommandBuffers.Values)
+                    record.Data?.Release(this, record.Device);
+                foreach (IntPtr device in new List<IntPtr>(StandIns.Data.Keys))
+                    ReleaseShaderData(device);
+            }
             PersistentPipelineCache.Dispose(this);
             _deferredPipelines.Clear();
             _deferredCalls.Clear();

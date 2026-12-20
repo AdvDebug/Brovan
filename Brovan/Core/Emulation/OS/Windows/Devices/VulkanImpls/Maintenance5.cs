@@ -136,8 +136,6 @@ namespace Brovan.Core.Emulation.OS.Windows
             VulkanStandIns.PatchShaderModule(st, device, node);
             IntPtr module = IntPtr.Zero;
             int result = BrovVulkApi.vkCreateShaderModule(device, node, IntPtr.Zero, (IntPtr)(&module));
-            if (result >= 0 && module != IntPtr.Zero)
-                VulkanStandIns.NoteShaderModule(st, device, node, module);
             *(IntPtr*)(node + VkOffsets.NodePNext) = next;
             if (result < 0 || module == IntPtr.Zero)
             {
@@ -146,6 +144,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             }
 
             st.StandIns.TemporaryModules.Add(module);
+            VulkanStandIns.NoteShaderModule(st, device, node, module);
             return module;
         }
 

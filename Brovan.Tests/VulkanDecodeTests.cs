@@ -12,6 +12,41 @@ namespace Brovan.Tests
         private static void AddId(GenState St, uint Id, IntPtr Ptr, string Type, uint Parent) =>
             St.AddGuestIds((IntPtr)(&Id), (IntPtr)(&Ptr), 1, Type, Parent);
 
+        [Fact]
+        public void CpuPipelineMetadataDoesNotDisableParking()
+        {
+            using GenState st = new();
+            st.BeginPipelines(1);
+            st.PipelineUse(0, (IntPtr)1, GenState.PipelineGraphics);
+            Assert.False(st.NeedsShaderData);
+            st.ShaderUse(0, (IntPtr)1, new VertexAttributeDivisor.Inputs(), 0, false);
+            Assert.True(st.NeedsShaderData);
+            st.DropPendingPipelines();
+            Assert.False(st.NeedsShaderData);
+        }
+
+        [Theory]
+        [InlineData("VkPhysicalDeviceDescriptorIndexingProperties", BrovVulkConstants.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_PROPERTIES)]
+        [InlineData("VkPhysicalDeviceVulkan12Properties", BrovVulkConstants.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_PROPERTIES)]
+        public void PrivateStorageReservationIsConsistent(string type, int kind)
+        {
+            int size = BrovVulkLayout.StructSize[type];
+            byte* properties = stackalloc byte[size];
+            new Span<byte>(properties, size).Clear();
+            string[] fields = ["maxPerStageDescriptorUpdateAfterBindStorageBuffers", "maxDescriptorSetUpdateAfterBindStorageBuffers",
+                "maxPerStageUpdateAfterBindResources"];
+            foreach (string field in fields)
+                *(uint*)(properties + BrovVulkLayout.MemberOffset[type + "." + field]) = 500007;
+            if (kind == BrovVulkConstants.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_PROPERTIES)
+            {
+                Assert.True(ShaderData.HasCapacity((IntPtr)properties, 7, true));
+                Assert.False(ShaderData.HasCapacity((IntPtr)properties, 8, true));
+            }
+            ShaderData.Reserve((IntPtr)properties, 7, kind);
+            foreach (string field in fields)
+                Assert.Equal(500000u, *(uint*)(properties + BrovVulkLayout.MemberOffset[type + "." + field]));
+        }
+
         private static void Allocate(GenState St, IntPtr Buffer)
         {
             byte* PrimaryWithoutPool = stackalloc byte[64];

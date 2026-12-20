@@ -16,8 +16,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         private const int NullIndexBytes = 1 << 22;
         private const uint StBufferCreateInfo = 12;
         private const uint StMemoryAllocateInfo = 5;
-        private const uint BufferUsageIndexBuffer = 0x40;
-        private const uint MemoryHostVisibleCoherent = 0x6;
+        private const uint BufferUsageIndexVertex = BrovVulkConstants.VK_BUFFER_USAGE_INDEX_BUFFER_BIT | BrovVulkConstants.VK_BUFFER_USAGE_VERTEX_BUFFER_BIT;
         private const ulong WholeSize = ulong.MaxValue;
 
         private const int BindPointGraphics = 0;
@@ -56,20 +55,8 @@ namespace Brovan.Core.Emulation.OS.Windows
             internal static readonly int PropertiesCombinedCount = BrovVulkLayout.MemberOffset["VkPhysicalDeviceMaintenance6Properties.maxCombinedImageSamplerDescriptorCount"];
             internal static readonly int PropertiesClampInputs = BrovVulkLayout.MemberOffset["VkPhysicalDeviceMaintenance6Properties.fragmentShadingRateClampCombinerInputs"];
 
-            internal static readonly int BufferCreateSize = BrovVulkLayout.StructSize["VkBufferCreateInfo"];
             internal static readonly int BufferSize = BrovVulkLayout.MemberOffset["VkBufferCreateInfo.size"];
-            internal static readonly int BufferUsage = BrovVulkLayout.MemberOffset["VkBufferCreateInfo.usage"];
-            internal static readonly int RequirementsSize = BrovVulkLayout.StructSize["VkMemoryRequirements"];
-            internal static readonly int RequirementsBytes = BrovVulkLayout.MemberOffset["VkMemoryRequirements.size"];
-            internal static readonly int RequirementsTypes = BrovVulkLayout.MemberOffset["VkMemoryRequirements.memoryTypeBits"];
             internal static readonly int AllocateSize = BrovVulkLayout.StructSize["VkMemoryAllocateInfo"];
-            internal static readonly int AllocateBytes = BrovVulkLayout.MemberOffset["VkMemoryAllocateInfo.allocationSize"];
-            internal static readonly int AllocateType = BrovVulkLayout.MemberOffset["VkMemoryAllocateInfo.memoryTypeIndex"];
-            internal static readonly int MemoryPropertiesSize = BrovVulkLayout.StructSize["VkPhysicalDeviceMemoryProperties"];
-            internal static readonly int MemoryTypeCount = BrovVulkLayout.MemberOffset["VkPhysicalDeviceMemoryProperties.memoryTypeCount"];
-            internal static readonly int MemoryTypes = BrovVulkLayout.MemberOffset["VkPhysicalDeviceMemoryProperties.memoryTypes"];
-            internal static readonly int MemoryTypeSize = BrovVulkLayout.StructSize["VkMemoryType"];
-            internal static readonly int MemoryTypeFlags = BrovVulkLayout.MemberOffset["VkMemoryType.propertyFlags"];
         }
 
         internal sealed class NullIndexRecord
@@ -205,7 +192,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             return true;
         }
 
-        internal static IntPtr NullIndexBuffer(VulkanStandInState state, GenState st, IntPtr device)
+        internal static IntPtr ZeroBuffer(VulkanStandInState state, GenState st, IntPtr device)
         {
             if (!state.NullIndexBuffers.TryGetValue(device, out NullIndexRecord? record))
             {
@@ -220,32 +207,32 @@ namespace Brovan.Core.Emulation.OS.Windows
         {
             NullIndexRecord record = new NullIndexRecord();
 
-            byte* createInfo = stackalloc byte[L.BufferCreateSize];
-            new Span<byte>(createInfo, L.BufferCreateSize).Clear();
+            byte* createInfo = stackalloc byte[ShaderData.L.BufferCreateSize];
+            new Span<byte>(createInfo, ShaderData.L.BufferCreateSize).Clear();
             *(uint*)createInfo = StBufferCreateInfo;
             *(ulong*)(createInfo + L.BufferSize) = NullIndexBytes;
-            *(uint*)(createInfo + L.BufferUsage) = BufferUsageIndexBuffer;
+            *(uint*)(createInfo + ShaderData.L.BufferUsage) = BufferUsageIndexVertex;
 
             IntPtr buffer = IntPtr.Zero;
             if (BrovVulkApi.vkCreateBuffer(device, (IntPtr)createInfo, IntPtr.Zero, (IntPtr)(&buffer)) < 0 || buffer == IntPtr.Zero)
             {
-                Complain("the zero index buffer could not be created, null index binds stay null");
+                Complain("the zero buffer could not be created, null index binds stay null");
                 return record;
             }
 
-            byte* requirements = stackalloc byte[L.RequirementsSize];
-            new Span<byte>(requirements, L.RequirementsSize).Clear();
+            byte* requirements = stackalloc byte[ShaderData.L.RequirementsSize];
+            new Span<byte>(requirements, ShaderData.L.RequirementsSize).Clear();
             BrovVulkApi.vkGetBufferMemoryRequirements(device, buffer, (IntPtr)requirements);
-            ulong bytes = *(ulong*)(requirements + L.RequirementsBytes);
+            ulong bytes = *(ulong*)(requirements + ShaderData.L.RequirementsBytes);
 
             st.TryGetDevicePhysical(device, out IntPtr physicalDevice);
-            int type = HostVisibleType(physicalDevice, *(uint*)(requirements + L.RequirementsTypes));
+            int type = ShaderData.HostVisibleType(physicalDevice, *(uint*)(requirements + ShaderData.L.RequirementsTypes));
 
             byte* allocate = stackalloc byte[L.AllocateSize];
             new Span<byte>(allocate, L.AllocateSize).Clear();
             *(uint*)allocate = StMemoryAllocateInfo;
-            *(ulong*)(allocate + L.AllocateBytes) = bytes;
-            *(uint*)(allocate + L.AllocateType) = (uint)Math.Max(type, 0);
+            *(ulong*)(allocate + ShaderData.L.AllocateBytes) = bytes;
+            *(uint*)(allocate + ShaderData.L.AllocateType) = (uint)Math.Max(type, 0);
 
             IntPtr memory = IntPtr.Zero;
             IntPtr mapped = IntPtr.Zero;
@@ -254,7 +241,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 || BrovVulkApi.vkBindBufferMemory(device, buffer, memory, 0) < 0
                 || BrovVulkApi.vkMapMemory(device, memory, 0, WholeSize, 0, (IntPtr)(&mapped)) < 0 || mapped == IntPtr.Zero)
             {
-                Complain("the zero index buffer could not be backed, null index binds stay null");
+                Complain("the zero buffer could not be backed, null index binds stay null");
                 BrovVulkApi.vkDestroyBuffer(device, buffer, IntPtr.Zero);
                 if (memory != IntPtr.Zero)
                     BrovVulkApi.vkFreeMemory(device, memory, IntPtr.Zero);
@@ -266,25 +253,6 @@ namespace Brovan.Core.Emulation.OS.Windows
             record.Buffer = buffer;
             record.Memory = memory;
             return record;
-        }
-
-        private static int HostVisibleType(IntPtr physicalDevice, uint allowed)
-        {
-            if (physicalDevice == IntPtr.Zero)
-                return -1;
-
-            byte* properties = stackalloc byte[L.MemoryPropertiesSize];
-            new Span<byte>(properties, L.MemoryPropertiesSize).Clear();
-            BrovVulkApi.vkGetPhysicalDeviceMemoryProperties(physicalDevice, (IntPtr)properties);
-            uint count = *(uint*)(properties + L.MemoryTypeCount);
-            for (uint i = 0; i < count && i < 32; i++)
-            {
-                uint flags = *(uint*)(properties + L.MemoryTypes + (int)(i * (uint)L.MemoryTypeSize) + L.MemoryTypeFlags);
-                if ((allowed & (1u << (int)i)) != 0 && (flags & MemoryHostVisibleCoherent) == MemoryHostVisibleCoherent)
-                    return (int)i;
-            }
-
-            return -1;
         }
 
         internal static void ReleaseDevice(VulkanStandInState state, IntPtr device)

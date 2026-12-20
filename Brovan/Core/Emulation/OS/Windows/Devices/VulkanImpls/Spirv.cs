@@ -113,6 +113,12 @@ namespace Brovan.Core.Emulation.OS.Windows
         public const int OpCompositeExtract = 81;
         public const int OpCompositeInsert = 82;
         public const int OpCopyObject = 83;
+        public const int OpSampledImage = 86;
+        public const int OpImageFetch = 95;
+        public const int OpImageRead = 98;
+        public const int OpImageWrite = 99;
+        public const int OpImage = 100;
+        public const int OpImageQuerySize = 104;
         public const int OpConvertPtrToU = 117;
         public const int OpConvertUToPtr = 120;
         public const int OpBitcast = 124;
@@ -140,9 +146,11 @@ namespace Brovan.Core.Emulation.OS.Windows
         public const int OpKill = 252;
         public const int OpReturn = 253;
         public const int OpReturnValue = 254;
+        public const int OpImageSparseFetch = 313;
         public const int OpNoLine = 317;
         public const int OpAtomicFlagTestAndSet = 318;
         public const int OpAtomicFlagClear = 319;
+        public const int OpImageSparseRead = 320;
         public const int OpModuleProcessed = 330;
         public const int OpExecutionModeId = 331;
         public const int OpDecorateId = 332;
@@ -205,6 +213,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         public const uint DecorationCentroid = 16;
         public const uint DecorationSample = 17;
         public const uint DecorationInvariant = 18;
+        public const uint DecorationNonWritable = 24;
         public const uint DecorationStream = 29;
         public const uint DecorationLocation = 30;
         public const uint DecorationComponent = 31;
@@ -224,6 +233,8 @@ namespace Brovan.Core.Emulation.OS.Windows
         public const uint BuiltInCullDistance = 4;
         public const uint BuiltInLayer = 9;
         public const uint BuiltInViewportIndex = 10;
+        public const uint BuiltInInstanceIndex = 43;
+        public const uint BuiltInBaseInstance = 4425;
 
         public const uint CapabilityShader = 1;
         public const uint CapabilityGeometry = 2;
