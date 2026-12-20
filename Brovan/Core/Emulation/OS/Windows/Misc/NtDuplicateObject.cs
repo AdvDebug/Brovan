@@ -102,15 +102,17 @@ namespace Brovan.Core.Emulation.OS.Windows
                 }
             }
 
-            if (CloseSource)
-                CloseSourceHandle(Instance, SourceHandle);
+            bool Closed = CloseSource && CloseSourceHandle(Instance, SourceHandle);
 
-            if (NewHandle != null)
-                if ((Instance.Settings.Flags & LogFlags.Syscall) != 0)
+            if ((Instance.Settings.Flags & LogFlags.Syscall) != 0)
+            {
+                if (NewHandle != null)
                     Instance.TriggerEventMessage($"[+] NtDuplicateObject: Duplicated handle of {SourceObject.ObjectType} 0x{SourceHandle:X} -> 0x{NewHandle.Handle:X}.", LogFlags.Syscall);
-            else
-                if ((Instance.Settings.Flags & LogFlags.Syscall) != 0)
-                Instance.TriggerEventMessage($"[+] NtDuplicateObject: Closed source handle 0x{SourceHandle:X}.", LogFlags.Syscall);
+                else
+                    Instance.TriggerEventMessage(Closed
+                        ? $"[+] NtDuplicateObject: Closed source handle 0x{SourceHandle:X}."
+                        : $"[+] NtDuplicateObject: Left source handle 0x{SourceHandle:X} open.", LogFlags.Syscall);
+            }
 
             return NTSTATUS.STATUS_SUCCESS;
         }
@@ -236,12 +238,13 @@ namespace Brovan.Core.Emulation.OS.Windows
             return (Granted & AccessMask.ProcessDupHandle) != 0;
         }
 
-        private static void CloseSourceHandle(BinaryEmulator Instance, ulong SourceHandle)
+        private static bool CloseSourceHandle(BinaryEmulator Instance, ulong SourceHandle)
         {
-            if (IsCurrentProcessPseudo(SourceHandle) || IsCurrentThreadPseudo(SourceHandle))
-                return;
+            if (IsCurrentProcessPseudo(SourceHandle) || IsCurrentThreadPseudo(SourceHandle) || Instance.WinHelper.MayNotClose(SourceHandle))
+                return false;
 
             Instance.WinHelper.CloseHandle(SourceHandle);
+            return true;
         }
 
         private static bool IsCurrentProcessPseudo(ulong Handle)

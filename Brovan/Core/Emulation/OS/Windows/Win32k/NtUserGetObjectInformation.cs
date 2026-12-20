@@ -18,6 +18,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
         private const uint WSF_VISIBLE = 1;
         private const int FlagsSize = 12;
+        private const int NameStackChars = 256;
 
         public NTSTATUS Handle(BinaryEmulator Instance)
         {
@@ -152,10 +153,10 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             if (Length < Needed)
                 return Short(out Error);
 
-            Span<char> Terminated = stackalloc char[Text.Length + 1];
-            Text.AsSpan().CopyTo(Terminated);
-            Terminated[Text.Length] = '\0';
-            return Write(Instance, Info, MemoryMarshal.AsBytes(Terminated), out Error);
+            Span<byte> Terminated = Text.Length < NameStackChars ? stackalloc byte[(int)Needed] : Instance.WinHelper.Shared.GetSpan(Needed);
+            MemoryMarshal.AsBytes(Text.AsSpan()).CopyTo(Terminated);
+            Terminated.Slice(Terminated.Length - sizeof(char)).Clear();
+            return Write(Instance, Info, Terminated, out Error);
         }
 
         private static bool Write(BinaryEmulator Instance, ulong Info, ReadOnlySpan<byte> Data, out uint Error)

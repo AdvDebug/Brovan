@@ -1838,11 +1838,19 @@ namespace Brovan
 
             if (TryGetWindowsHandleHelper(out WinSysHelper WindowsHelper))
             {
-                ObjectHandleFlags Flags = WindowsHelper.HandleManager.GetHandleFlags(Handle);
-                if (!Force && (Flags & ObjectHandleFlags.ProtectFromClose) != 0)
+                if (WindowsHelper.MayNotClose(Handle))
                 {
-                    PrintHighlight("[-] Handle is protected from close. Use: handles close <handle> force", true);
-                    return;
+                    if (WindowsHelper.IsUserObjectInUse(Handle))
+                    {
+                        PrintHighlight("[-] Handle is the window station or the desktop the process uses, so it stays open.", true);
+                        return;
+                    }
+
+                    if (!Force)
+                    {
+                        PrintHighlight("[-] Handle is protected from close. Use: handles close <handle> force", true);
+                        return;
+                    }
                 }
 
                 if (!WindowsHelper.HandleManager.HandleExists(Handle))

@@ -143,6 +143,8 @@ namespace Brovan.Tests
         [InlineData(HandleType.FileHandle, 0x00120089u, 0x00120116u, 0x001200A0u, 0x001F01FFu)]
         [InlineData(HandleType.RegistryKeyHandle, 0x00020019u, 0x00020006u, 0x00020039u, 0x000F003Fu)]
         [InlineData(HandleType.DirectoryHandle, 0x00020003u, 0x0002000Cu, 0x00020003u, 0x000F000Fu)]
+        [InlineData(HandleType.WindowStationHandle, 0x00020303u, 0x0002001Cu, 0x00020060u, 0x000F037Fu)]
+        [InlineData(HandleType.DesktopHandle, 0x00020041u, 0x000200BEu, 0x00020100u, 0x000F01FFu)]
         public void TypeHasTheMappingOfItsNtType(HandleType Type, uint Read, uint Write, uint Execute, uint All)
         {
             GENERIC_MAPPING Mapping = Assert.NotNull(NtQuerySecurityObject.GenericMappingOf(Type));
@@ -154,8 +156,6 @@ namespace Brovan.Tests
         [InlineData(HandleType.PortHandle)]
         [InlineData(HandleType.WorkerFactoryHandle)]
         [InlineData(HandleType.WaitCompletionPacketHandle)]
-        [InlineData(HandleType.WindowStationHandle)]
-        [InlineData(HandleType.DesktopHandle)]
         public void TypeWithNoRowHasNoMapping(HandleType Type)
         {
             Assert.Null(NtQuerySecurityObject.GenericMappingOf(Type));

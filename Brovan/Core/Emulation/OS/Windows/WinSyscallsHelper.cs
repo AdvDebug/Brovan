@@ -1255,6 +1255,32 @@ namespace Brovan.Core.Emulation.OS.Windows
             return NTSTATUS.STATUS_SUCCESS;
         }
 
+        // For win32k's creates, which take a missing or empty name and resolve the name themselves. The structure passes
+        // the checks of every create.
+        internal NTSTATUS ReadOptionalObjectName(ulong ObjectAttributesPtr, out ulong RootDirectory, out uint Attributes, out string Name)
+        {
+            Name = string.Empty;
+            if (ObjectAttributesPtr == 0)
+            {
+                RootDirectory = 0;
+                Attributes = 0;
+                return NTSTATUS.STATUS_ACCESS_VIOLATION;
+            }
+
+            NTSTATUS Status = ReadObjectAttributes(ObjectAttributesPtr, out uint Length, out RootDirectory, out ulong ObjectName, out Attributes);
+            if (Status != NTSTATUS.STATUS_SUCCESS)
+                return Status;
+
+            Status = CheckCreateObjectAttributes(Length, Attributes);
+            if (Status != NTSTATUS.STATUS_SUCCESS)
+                return Status;
+
+            if (ObjectName != 0 && !TryReadObjectName(ObjectName, out Name, out Status))
+                return Status;
+
+            return NTSTATUS.STATUS_SUCCESS;
+        }
+
         // Same checks as ObpCaptureObjectCreateInformation.
         public NTSTATUS ReadCreateObjectName(ulong ObjectAttributesPtr, out string? FullName, out uint Attributes)
         {
@@ -1296,16 +1322,23 @@ namespace Brovan.Core.Emulation.OS.Windows
             return Emulator.EnterKernelLockScope();
         }
 
-        private NTSTATUS ReadCreateObjectName(uint Length, ulong RootDirectory, ulong ObjectName, uint Attributes, out string? FullName)
+        private NTSTATUS CheckCreateObjectAttributes(uint Length, uint Attributes)
         {
-            FullName = null;
-            NTSTATUS Status;
-
             if (Length != (uint)(PointerSize == 8 ? 0x30 : 0x18))
                 return NTSTATUS.STATUS_INVALID_PARAMETER;
 
             if ((Attributes & ~OBJ_KERNEL_HANDLE & ~ValidObjectAttributes) != 0)
                 return NTSTATUS.STATUS_INVALID_PARAMETER;
+
+            return NTSTATUS.STATUS_SUCCESS;
+        }
+
+        private NTSTATUS ReadCreateObjectName(uint Length, ulong RootDirectory, ulong ObjectName, uint Attributes, out string? FullName)
+        {
+            FullName = null;
+            NTSTATUS Status = CheckCreateObjectAttributes(Length, Attributes);
+            if (Status != NTSTATUS.STATUS_SUCCESS)
+                return Status;
 
             if (ObjectName == 0)
                 return RootDirectory != 0 ? NTSTATUS.STATUS_OBJECT_NAME_INVALID : NTSTATUS.STATUS_SUCCESS;
@@ -6262,8 +6295,10 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         internal uint UserHandleCapacity => UserHandleEntryCount;
 
-        internal ulong DesktopHeapBytes => (ulong)(ProcessWindowStation?.DefaultDesktop.HeapKilobytes ?? DefaultSharedSection[1]) * 1024;
+        internal ulong DesktopHeapBytes => (ulong)(StartupWindowStation?.DefaultDesktop.HeapKilobytes ?? DefaultSharedSection[1]) * 1024;
 
+        // The logon's window station. Its Default desktop stays the desktop of every thread.
+        private WinWindowStation StartupWindowStation;
         private WinWindowStation ProcessWindowStation;
         private ulong ProcessWindowStationHandle;
         private ulong ThreadDesktopHandle;
@@ -6272,16 +6307,80 @@ namespace Brovan.Core.Emulation.OS.Windows
         private const string SharedSectionOption = "SharedSection=";
         private static readonly uint[] DefaultSharedSection = { 1024, 20480, 768 };
 
-        // NT: win32k opens these at GUI connect, and the process keeps the handle values even after a close.
+        // NT: win32k opens these at GUI connect, and a close of either handle value is refused while the process uses it.
         public ulong EnsureProcessWindowStationHandle()
         {
-            if (ProcessWindowStationHandle == 0)
+            EnsureProcessWindowStation();
+            return ProcessWindowStationHandle;
+        }
+
+        // The handle is made with the name, so no close can take the name from the window station in use.
+        private WinWindowStation EnsureProcessWindowStation()
+        {
+            if (ProcessWindowStation == null)
             {
-                ProcessWindowStation ??= WinWindowStation.ForLogon(NtQueryInformationToken.AuthenticationIdOf(OwnProcess.GetPrimaryToken()), ReadSharedSection());
-                ProcessWindowStationHandle = HandleManager.AddHandle(ProcessWindowStation, WinWindowStation.AllAccess).Handle;
+                StartupWindowStation = WinWindowStation.ForLogon(NtQueryInformationToken.AuthenticationIdOf(OwnProcess.GetPrimaryToken()), ReadSharedSection());
+                ProcessWindowStation = StartupWindowStation;
+                AddNamedObject(StartupWindowStation);
+                ProcessWindowStationHandle = HandleManager.AddHandle(StartupWindowStation, WinWindowStation.AllAccess).Handle;
             }
 
-            return ProcessWindowStationHandle;
+            return ProcessWindowStation;
+        }
+
+        // NT: CloseDesktop refuses the handle value the threads use as their desktop, not the object.
+        internal bool IsThreadDesktopHandle(ulong Key) => ThreadDesktopHandle != 0 && Key == ThreadDesktopHandle;
+
+        // NT: GetProcessWindowStation answers the handle value that was set, and the earlier value stays an open handle.
+        internal void SetProcessWindowStation(ulong Key, WinWindowStation Station)
+        {
+            EnsureProcessWindowStation();
+            ProcessWindowStation = Station;
+            ProcessWindowStationHandle = Key;
+        }
+
+        // A window station lives in the WindowStations directory of its session, so the root the caller names is not read.
+        // Station is the existing one when the name is taken and the caller asked for OBJ_OPENIF.
+        internal NTSTATUS CreateWindowStation(string Name, uint Attributes, out WinWindowStation Station)
+        {
+            string Directory = EnsureProcessWindowStation().Directory;
+            if (Name.Length == 0)
+                Name = WinWindowStation.ServiceName(NtQueryInformationToken.AuthenticationIdOf(OwnProcess.GetPrimaryToken()));
+
+            if (!TryLookupNameForCreate(Directory + "\\" + Name, Attributes, out Station, out NTSTATUS Status, TypeIgnoresCase: true))
+                return Status;
+
+            if (Station == null)
+            {
+                Station = WinWindowStation.Create(Name, Directory, ReadSharedSection()[2]);
+                AddNamedObject(Station);
+            }
+
+            return Status;
+        }
+
+        // NT: a create of a window station or a desktop that asks for ACCESS_SYSTEM_SECURITY fails with
+        // ERROR_PRIVILEGE_NOT_HELD unless the caller holds SeSecurityPrivilege enabled.
+        internal bool LacksSecurityPrivilegeFor(AccessMask Desired)
+        {
+            return (Desired & WinWindowStation.AccessSystemSecurity) != 0 &&
+                (NtQueryInformationToken.EffectiveToken(Emulator) is not { } Token || !NtQueryInformationToken.HoldsSecurityPrivilege(Token));
+        }
+
+        // NT: CloseWindowStation refuses the handle value the process uses as its window station, not the object.
+        internal bool IsProcessWindowStationHandle(ulong Key) => ProcessWindowStationHandle != 0 && Key == ProcessWindowStationHandle;
+
+        // NT: the close check of the two object types refuses these values in NtClose too, with no handle flag set.
+        internal bool IsUserObjectInUse(ulong Handle)
+        {
+            return HandleManager.TryGetHandle(Handle, out ulong Key, out _) && (IsProcessWindowStationHandle(Key) || IsThreadDesktopHandle(Key));
+        }
+
+        // NT: NtClose refuses such a handle, and a duplicate that closes its source leaves it open.
+        internal bool MayNotClose(ulong Handle)
+        {
+            return HandleManager.TryGetHandle(Handle, out ulong Key, out HandleEntry Entry) &&
+                ((Entry.Flags & ObjectHandleFlags.ProtectFromClose) != 0 || IsProcessWindowStationHandle(Key) || IsThreadDesktopHandle(Key));
         }
 
         // user32 only tests this for zero, but a zero answer makes it fall back to a display DC of its own.
@@ -6290,7 +6389,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (ThreadDesktopHandle == 0)
             {
                 EnsureProcessWindowStationHandle();
-                ThreadDesktopHandle = HandleManager.AddHandle(ProcessWindowStation.DefaultDesktop, WinDesktop.AllAccess).Handle;
+                ThreadDesktopHandle = HandleManager.AddHandle(StartupWindowStation.DefaultDesktop, WinDesktop.AllAccess).Handle;
             }
 
             return ThreadDesktopHandle;
@@ -12792,6 +12891,10 @@ namespace Brovan.Core.Emulation.OS.Windows
 
                 case WinPrivateNamespace Namespace:
                     PrivateNamespaces.Remove(Namespace);
+                    break;
+
+                case WinDesktop Desktop:
+                    Desktop.Station.DesktopClosed(Desktop);
                     break;
 
                 case EmulatedThread Thread:

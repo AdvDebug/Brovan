@@ -287,8 +287,10 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             if (HandleObject is WinSymbolicLink Link)
                 return Link.FullName ?? string.Empty;
-            if (HandleObject is WinWindowStation || HandleObject is WinDesktop)
-                return HandleObject.ObjectId;
+            if (HandleObject is WinWindowStation Station)
+                return Station.FullName;
+            if (HandleObject is WinDesktop Desktop)
+                return "\\" + Desktop.Name;
             if (HandleObject is WinObjectDirectory Directory)
                 return Directory.Path;
             if (HandleObject is WinFile File)

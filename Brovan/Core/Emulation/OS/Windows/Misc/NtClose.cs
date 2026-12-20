@@ -58,7 +58,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (!Instance.WinHelper.HandleExists(Handle))
                 return NTSTATUS.STATUS_INVALID_HANDLE;
 
-            if ((Instance.WinHelper.HandleManager.GetHandleFlags(Handle) & ObjectHandleFlags.ProtectFromClose) != 0)
+            if (Instance.WinHelper.MayNotClose(Handle))
                 return NTSTATUS.STATUS_HANDLE_NOT_CLOSABLE;
 
             WinSharedMutex? Proxy = Instance.WinHelper.HandleManager.GetObjectByHandle(Handle) as WinSharedMutex;

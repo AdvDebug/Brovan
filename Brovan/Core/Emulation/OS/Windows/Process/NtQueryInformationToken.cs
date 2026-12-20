@@ -669,6 +669,8 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         internal static bool HoldsTcbPrivilege(WinToken Token) => Token.Revision.Masks.IsEnabled(PrivilegeMasks.Tcb);
 
+        internal static bool HoldsSecurityPrivilege(WinToken Token) => Token.Revision.Masks.IsEnabled(PrivilegeMasks.Security);
+
         private const int PrivilegeEntrySize = 12;
 
         // TOKEN_PRIVILEGES and PRIVILEGE_SET have one layout on x86 and x64. NT writes a whole first entry even for none.

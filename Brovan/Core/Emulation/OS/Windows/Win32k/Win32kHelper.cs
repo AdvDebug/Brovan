@@ -153,7 +153,11 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         internal const uint ERROR_CALL_NOT_IMPLEMENTED = 120;
         internal const uint ERROR_INSUFFICIENT_BUFFER = 122;
         internal const uint ERROR_INVALID_NAME = 123;
+        internal const uint ERROR_BAD_PATHNAME = 161;
+        internal const uint ERROR_BUSY = 170;
+        internal const uint ERROR_ALREADY_EXISTS = 183;
         internal const uint ERROR_NOACCESS = 998;
+        internal const uint ERROR_PRIVILEGE_NOT_HELD = 1314;
         internal const uint ERROR_INVALID_USER_BUFFER = 1784;
         internal const uint ERROR_INVALID_WINDOW_HANDLE = 1400;
         internal const uint ERROR_INVALID_MENU_HANDLE = 1401;
@@ -440,6 +444,14 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         internal static NTSTATUS FailWithError(BinaryEmulator Instance, uint Error)
         {
             Instance.SetLastWinError(Error);
+            Instance.SetRawSyscallReturn(0);
+            return NTSTATUS.STATUS_SUCCESS;
+        }
+
+        // For a call that answers a handle or a BOOL and takes its error from a status.
+        internal static NTSTATUS FailWithStatus(BinaryEmulator Instance, NTSTATUS Status)
+        {
+            SetLastStatus(Instance, Status, true);
             Instance.SetRawSyscallReturn(0);
             return NTSTATUS.STATUS_SUCCESS;
         }
@@ -1876,8 +1888,11 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 NTSTATUS.STATUS_NOT_FOUND => ERROR_NOT_FOUND,
                 NTSTATUS.STATUS_INVALID_INFO_CLASS => ERROR_INVALID_PARAMETER,
                 NTSTATUS.STATUS_INVALID_BUFFER_SIZE => ERROR_INVALID_USER_BUFFER,
-                NTSTATUS.STATUS_ACCESS_VIOLATION => ERROR_NOACCESS,
+                NTSTATUS.STATUS_ACCESS_VIOLATION or NTSTATUS.STATUS_DATATYPE_MISALIGNMENT => ERROR_NOACCESS,
+                NTSTATUS.STATUS_OBJECT_NAME_INVALID => ERROR_INVALID_NAME,
                 NTSTATUS.STATUS_NO_MEMORY => ERROR_NOT_ENOUGH_MEMORY,
+                NTSTATUS.STATUS_OBJECT_NAME_COLLISION => ERROR_ALREADY_EXISTS,
+                NTSTATUS.STATUS_OBJECT_TYPE_MISMATCH => ERROR_INVALID_HANDLE,
                 // NT gives these their DXGI_ERROR form (RtlNtStatusToDosError).
                 NTSTATUS.STATUS_GRAPHICS_PRESENT_REDIRECTION_DISABLED or NTSTATUS.STATUS_GRAPHICS_TRY_AGAIN_LATER => 0xC0262000 | ((uint)Status & 0xFFF),
                 _ => ERROR_MR_MID_NOT_FOUND,

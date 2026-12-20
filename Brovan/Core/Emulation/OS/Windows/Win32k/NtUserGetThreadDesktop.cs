@@ -2,7 +2,7 @@ using static Brovan.Core.Helpers.BinaryHelpers;
 
 namespace Brovan.Core.Emulation.OS.Windows.Win32k
 {
-    // Brovan runs one desktop, so the thread the caller names does not change the answer.
+    // No thread leaves the Default desktop of the logon, so the thread the caller names does not change the answer.
     internal class NtUserGetThreadDesktop : IWinSyscall
     {
         public NTSTATUS Handle(BinaryEmulator Instance)

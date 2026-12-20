@@ -206,6 +206,8 @@ namespace Brovan.Core.Emulation.OS.Windows
                 HandleType.FileHandle => NtCreateFile.FileGenericMapping,
                 HandleType.RegistryKeyHandle => WinSysHelper.KeyGenericMapping,
                 HandleType.DirectoryHandle => WinSysHelper.DirectoryGenericMapping,
+                HandleType.WindowStationHandle => Win32k.WinWindowStation.GenericMapping,
+                HandleType.DesktopHandle => Win32k.WinDesktop.GenericMapping,
                 _ => null,
             };
         }
@@ -251,8 +253,10 @@ namespace Brovan.Core.Emulation.OS.Windows
         // NT gives an object a descriptor only when its type requires one or the object has a name.
         private static bool HasSecurityDescriptor(BinaryEmulator Instance, IHandleObject Object)
         {
+            // A window station and a desktop always have a name.
             return Object.ObjectType is HandleType.ProcessHandle or HandleType.ThreadHandle or HandleType.TokenHandle or HandleType.FileHandle
                        or HandleType.RegistryKeyHandle or HandleType.JobHandle or HandleType.DirectoryHandle
+                       or HandleType.WindowStationHandle or HandleType.DesktopHandle
                    || Instance.WinHelper.IsNamedObject(Object);
         }
     }

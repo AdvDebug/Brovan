@@ -13,6 +13,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         internal const uint CreateToken = 2;
         internal const uint Tcb = 7;
+        internal const uint Security = 8;
         internal const uint ChangeNotify = 23;
         internal const uint IncreaseWorkingSet = 33;
         internal const uint Impersonate = 29;
