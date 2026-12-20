@@ -13,6 +13,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         private const byte KindSection = 6;
         private const byte KindUncarried = 7;
         private const byte KindSharedEvent = 8;
+        private const byte KindProcess = 9;
 
         private const uint SecImage = 0x01000000;
 
@@ -166,6 +167,13 @@ namespace Brovan.Core.Emulation.OS.Windows
             Writer.Write(Key.RecordGeneration);
             Writer.Write(Key.TableEpoch);
             Writer.Write(Ticket);
+        }
+
+        // Only a launch record carries this kind, because the exit cell it names lives as long as the launch.
+        internal static void WriteProcess(BinaryWriter Writer, ulong Handle, HandleEntry Entry, in ProcessHandleSubject Subject)
+        {
+            WriteHeader(Writer, Handle, Entry, KindProcess);
+            Subject.Write(Writer);
         }
 
         private static void WriteHeader(BinaryWriter Writer, ulong Handle, HandleEntry Entry, byte Kind)
@@ -333,6 +341,15 @@ namespace Brovan.Core.Emulation.OS.Windows
                         throw new FormatException("a shared event outside a launch record, or with an unknown type");
 
                     return SharedEventLaunch.Adopt(Helper, EventType, Key, Ticket, Handle);
+                }
+
+                case KindProcess:
+                {
+                    ProcessHandleSubject Subject = ProcessHandleSubject.Read(Reader);
+                    if (Placement != Placement.AtRecordValue)
+                        throw new FormatException("a process handle outside a launch record");
+
+                    return ProcessHandleLaunch.Adopt(Subject, Handle);
                 }
 
                 default:

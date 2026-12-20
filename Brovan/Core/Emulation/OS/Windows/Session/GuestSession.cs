@@ -93,7 +93,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         // The host ran Leave and no longer holds session resources, though its process can still be alive.
         private const uint ControlLeft = 2;
 
-        private const int LockTimeoutMilliseconds = 2000;
+        internal const int LockTimeoutMilliseconds = 2000;
         private const int ControlPollMilliseconds = 150;
         private const int RetryMilliseconds = 50;
 
@@ -120,6 +120,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         private static bool _cellsClosed;
         private static bool _cellCleanupRegistered;
         private static readonly ConcurrentQueue<long> PendingReleases = new();
+        private static int _cellPeak;
         private static uint _spawnToken;
         private static Action<uint> _terminateCallback;
         private static bool _cannotWakePublished;
@@ -376,12 +377,14 @@ namespace Brovan.Core.Emulation.OS.Windows
         /// <summary>
         /// Only published once this process can serve mailbox requests, since a creator acts on these immediately.
         /// </summary>
+        /// <returns>False when a creator that waits for this process cannot find it.</returns>
         internal static bool PublishStartup(ulong PebAddress, ulong ProcessParameters, uint MainThreadId)
         {
             lock (Sync)
             {
+                // A creator finds the process it launched only in a slot.
                 if (_ownSlot < 0 || _table == null)
-                    return true;
+                    return SpawnToken == 0;
 
                 using SessionLock Lock = Acquire();
                 if (!Lock.Held || !OwnsSlotLocked())
@@ -587,6 +590,91 @@ namespace Brovan.Core.Emulation.OS.Windows
             }
         }
 
+        // Runs under KernelLock, so it waits for no lock. A Present member gets NoCell when no cell is free.
+        internal static MemberPresence TryOpenDeliveryCell(in MemberIncarnation Member, out long Cell)
+        {
+            Cell = NoCell;
+            if (!Monitor.TryEnter(Sync))
+                return MemberPresence.Busy;
+
+            try
+            {
+                if (_table == null)
+                    return MemberPresence.Busy;
+
+                // A release needs no session lock, and a cell this process gave back can be the one that is free.
+                DrainReleases();
+                using SessionLock Lock = TryAcquire();
+                if (!Lock.Held)
+                    return MemberPresence.Busy;
+
+                if (!HasIncarnationLocked(Member, false))
+                    return MemberPresence.Departed;
+
+                Cell = TryOpenCellLocked(Member);
+                return MemberPresence.Present;
+            }
+            finally
+            {
+                Monitor.Exit(Sync);
+            }
+        }
+
+        /// <summary>
+        /// The state of a member that a launch record names, read once under the session lock.
+        /// </summary>
+        /// <param name="DeliveryCell">The cell the creator holds for the member, which keeps its end after its slot passed on.</param>
+        /// <param name="GuestProcessId">The guest process id the record gives the member.</param>
+        /// <param name="Cell">Receives an exit cell that the caller owns, for a member that still runs.</param>
+        internal static DeliveredMember ReceiveMember(in MemberIncarnation Member, long DeliveryCell, uint GuestProcessId, out long Cell, out uint ExitCode)
+        {
+            Cell = NoCell;
+            ExitCode = 0;
+
+            lock (Sync)
+            {
+                if (!TryOpen())
+                    return DeliveredMember.Busy;
+
+                DrainReleases();
+                using SessionLock Lock = Acquire();
+                if (!Lock.Held)
+                    return DeliveredMember.Busy;
+
+                int Index = CellIndex(DeliveryCell);
+                if (DeliveryCell != NoCell && (uint)Index < CellCount)
+                {
+                    int CellOffset = CellsOffset + Index * CellSize;
+                    ulong Word = Volatile.Read(ref CellWord(Index));
+                    if (TagOf(Word) == CellTag(DeliveryCell) && _table.ReadUInt64(CellOffset + CellMemberOffset) == PackMember(Member)
+                        && _table.ReadUInt64(CellOffset + CellHolderOffset) == Member.Holder)
+                    {
+                        if (StateOf(Word) == CellExited)
+                        {
+                            ExitCode = (uint)(Word >> 32);
+                            return DeliveredMember.Exited;
+                        }
+
+                        if (StateOf(Word) == CellEnded)
+                            return DeliveredMember.Ended;
+                    }
+                }
+
+                int Offset = SlotOffset(Member.Slot);
+                if (!HasIncarnationLocked(Member, false) || _table.ReadUInt32(Offset + GuestProcessIdOffset) != GuestProcessId)
+                    return DeliveredMember.Unknown;
+
+                if (_table.ReadUInt32(Offset + StateOffset) == SlotExited)
+                {
+                    ExitCode = _table.ReadUInt32(Offset + ExitCodeOffset);
+                    return DeliveredMember.Exited;
+                }
+
+                Cell = TryOpenCellLocked(Member);
+                return DeliveredMember.Running;
+            }
+        }
+
         internal static bool IsLiveMemberHost(uint HostProcessId)
         {
             lock (Sync)
@@ -609,15 +697,47 @@ namespace Brovan.Core.Emulation.OS.Windows
             }
         }
 
-        internal static int CountLive()
+        /// <summary>
+        /// Counts the slots a joiner cannot take, in one hold of the session lock.
+        /// </summary>
+        /// <param name="Wait">False under KernelLock, where the call waits for no lock.</param>
+        /// <param name="Started">The spawn tokens of the launches the caller started and still waits for.</param>
+        /// <param name="Joined">Receives how many of those launches a slot holds, so that each counts once.</param>
+        /// <returns>False when the session lock was not taken, so nothing was counted.</returns>
+        internal static bool TryCountTaken(bool Wait, ReadOnlySpan<uint> Started, out int Taken, out int Joined)
         {
-            lock (Sync)
+            Taken = 0;
+            Joined = 0;
+            if (Wait)
+                Monitor.Enter(Sync);
+            else if (!Monitor.TryEnter(Sync))
+                return false;
+
+            try
             {
                 if (!TryOpen())
-                    return 0;
+                    return true;
 
-                using SessionLock Lock = Acquire();
-                return Lock.Held ? CountLiveLocked() : 0;
+                using SessionLock Lock = Wait ? Acquire() : TryAcquire();
+                if (!Lock.Held)
+                    return false;
+
+                for (int Index = 0; Index < SlotCount; Index++)
+                {
+                    int Offset = SlotOffset(Index);
+                    uint Token = _table.ReadUInt32(Offset + SpawnTokenOffset);
+                    if (Token != 0 && Started.Contains(Token))
+                        Joined++;
+
+                    if ((_table.ReadUInt32(Offset + StateOffset) != SlotFree && IsSlotHolderAlive(Offset)) || HasFenceIntentLocked(Index))
+                        Taken++;
+                }
+
+                return true;
+            }
+            finally
+            {
+                Monitor.Exit(Sync);
             }
         }
 
@@ -833,6 +953,13 @@ namespace Brovan.Core.Emulation.OS.Windows
             }
         }
 
+        // Frees the cells whose release is queued, for a caller that holds no lock and may wait.
+        internal static void DrainQueuedReleases()
+        {
+            lock (Sync)
+                DrainReleases();
+        }
+
         private static void DrainReleases()
         {
             while (PendingReleases.TryDequeue(out long Cell))
@@ -895,9 +1022,11 @@ namespace Brovan.Core.Emulation.OS.Windows
                     AppDomain.CurrentDomain.ProcessExit += static (_, _) => CloseCells();
                 }
 
+                NoteCellPeakLocked();
                 return ((long)Index << 32) | Tag;
             }
 
+            NoteCellPeakLocked();
             if (!_cellsFullReported)
             {
                 _cellsFullReported = true;
@@ -905,6 +1034,27 @@ namespace Brovan.Core.Emulation.OS.Windows
             }
 
             return NoCell;
+        }
+
+        // Counts the cells of the session that no reader can take. The note is written off the session lock.
+        private static void NoteCellPeakLocked()
+        {
+            int InUse = 0;
+            for (int Index = 0; Index < CellCount; Index++)
+            {
+                if (StateOf(Volatile.Read(ref CellWord(Index))) == CellFree)
+                    continue;
+
+                ulong Reader = _table.ReadUInt64(CellsOffset + Index * CellSize + CellReaderOffset);
+                if (IsSlotHolderAlive(HolderFormat, (uint)Reader, Reader))
+                    InUse++;
+            }
+
+            if (InUse <= _cellPeak)
+                return;
+
+            _cellPeak = InUse;
+            ThreadPool.UnsafeQueueUserWorkItem(static Count => DiagnosticLog.NotePeak("cell-peak", Count), InUse, false);
         }
 
         private static void SettleCellsLocked(int Slot)
@@ -1923,6 +2073,26 @@ namespace Brovan.Core.Emulation.OS.Windows
     /// One member of the session. It stops matching its slot once the slot passes to another host process.
     /// </summary>
     internal readonly record struct MemberIncarnation(int Slot, ulong Holder, ulong Epoch);
+
+    internal enum MemberPresence
+    {
+        Busy,
+        Present,
+        Departed,
+    }
+
+    internal enum DeliveredMember
+    {
+        Busy,
+        Running,
+        Exited,
+
+        // The host ended and published no exit code.
+        Ended,
+
+        // The slot passed on and no cell kept the end, or the record names another process.
+        Unknown,
+    }
 
     internal enum MemberEnd
     {

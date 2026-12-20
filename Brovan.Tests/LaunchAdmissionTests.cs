@@ -34,6 +34,18 @@ namespace Brovan.Tests
             Assert.Equal(NTSTATUS.STATUS_OBJECT_PATH_SYNTAX_BAD, Status);
         }
 
+        [Theory]
+        [InlineData(ProcessInheritance.StdHandleRequestDuplicate, false, true)]
+        [InlineData(ProcessInheritance.StdHandleAlwaysDuplicate, false, true)]
+        [InlineData(ProcessInheritance.StdHandleRequestDuplicate, true, false)]
+        [InlineData(ProcessInheritance.StdHandleAlwaysDuplicate, true, false)]
+        [InlineData(0u, false, false)]
+        [InlineData(0u, true, false)]
+        public void StandardHandlesAreDuplicatedOnlyWhenNothingIsInherited(uint StdHandleState, bool InheritHandles, bool Duplicated)
+        {
+            Assert.Equal(Duplicated, ProcessInheritance.DuplicatesStandardHandles(StdHandleState, InheritHandles));
+        }
+
         [Fact]
         public void AnEmptyPathIsRefused()
         {

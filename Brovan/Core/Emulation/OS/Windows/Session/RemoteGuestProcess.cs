@@ -12,14 +12,20 @@ namespace Brovan.Core.Emulation.OS.Windows
     public sealed class RemoteGuestProcess
     {
         private const uint StillActive = 0x103;
+
+        // A host that ended without publishing a code ended abnormally, and success is not its answer.
+        internal const uint AbnormalExitCode = (uint)NTSTATUS.STATUS_UNSUCCESSFUL;
         private const int ProbeIntervalMilliseconds = 50;
 
         private static readonly List<RemoteGuestProcess> Live = new List<RemoteGuestProcess>();
         private static long _latches;
 
-        private readonly Process Host;
-        private readonly DateTime? HostStart;
+        private Process Host;
+        private DateTime? HostStart;
         private readonly BinaryEmulator Owner;
+
+        // Changes under Live.
+        private bool Detached;
 
         private RemoteGuestProcess(uint ProcessId, in MemberIncarnation Incarnation, long Cell, Process Host, BinaryEmulator Owner, ulong PebAddress,
             ulong ProcessParameters)
@@ -97,14 +103,96 @@ namespace Brovan.Core.Emulation.OS.Windows
         internal static RemoteGuestProcess Adopt(uint ProcessId, in MemberIncarnation Incarnation, long Cell, Process Host, BinaryEmulator Owner, ulong PebAddress,
             ulong ProcessParameters)
         {
-            RemoteGuestProcess Process = new RemoteGuestProcess(ProcessId, Incarnation, Cell, Host, Owner, PebAddress, ProcessParameters);
-            GuestSession.WatchHostExit(Host);
+            RemoteGuestProcess Process = TakeDetached(Incarnation);
+            if (Process != null)
+            {
+                Process.Attach(Cell, Host);
+            }
+            else
+            {
+                Process = new RemoteGuestProcess(ProcessId, Incarnation, Cell, Host, Owner, PebAddress, ProcessParameters);
+                lock (Live)
+                    Live.Add(Process);
+            }
 
-            lock (Live)
-                Live.Add(Process);
+            GuestSession.WatchHostExit(Host);
 
             // Recheck exits that raced with registration.
             GuestSession.WatchMembersAgain();
+            return Process;
+        }
+
+        private static RemoteGuestProcess TakeDetached(in MemberIncarnation Incarnation)
+        {
+            lock (Live)
+            {
+                foreach (RemoteGuestProcess Kept in Live)
+                {
+                    if (!Kept.Detached || Kept.Incarnation != Incarnation)
+                        continue;
+
+                    Kept.Detached = false;
+                    return Kept;
+                }
+            }
+
+            return null;
+        }
+
+        private void Attach(long Opened, Process Pinned)
+        {
+            lock (HostSync)
+            {
+                Host = Pinned;
+                HostStart = ReadStartTime(Pinned);
+                HostReleased = false;
+            }
+
+            GuestSession.QueueCellRelease(Interlocked.Exchange(ref Cell, Opened));
+
+            // The end frees the cell once, and it can be latched before the cell is here.
+            if (Exited)
+                GuestSession.QueueCellRelease(Interlocked.Exchange(ref Cell, GuestSession.NoCell));
+        }
+
+        // NT keeps a process object for a wait that began on a handle to it. The watcher keeps this one until its end,
+        // with no cell and no host, and the next handle to the same incarnation takes it again.
+        internal void Detach()
+        {
+            lock (Live)
+                Detached = true;
+
+            GuestSession.QueueCellRelease(Interlocked.Exchange(ref Cell, GuestSession.NoCell));
+
+            lock (HostSync)
+            {
+                if (HostReleased)
+                    return;
+
+                HostReleased = true;
+                Host?.Dispose();
+            }
+        }
+
+        // Ends the watch with no latch. Only for a detached object that no wait names, because a wait on it would never end.
+        internal void Unwatch()
+        {
+            lock (Live)
+            {
+                if (Detached)
+                    Live.Remove(this);
+            }
+        }
+
+        // The handle to a process whose end was known when the handle arrived, so nothing watches it.
+        internal static RemoteGuestProcess AdoptEnded(uint ProcessId, in MemberIncarnation Incarnation, uint ExitCode, BinaryEmulator Owner, ulong PebAddress,
+            ulong ProcessParameters)
+        {
+            RemoteGuestProcess Process = new RemoteGuestProcess(ProcessId, Incarnation, GuestSession.NoCell, null, Owner, PebAddress, ProcessParameters);
+            Process.ExitCode = ExitCode;
+            Process.Latching = 1;
+            Process.Exited = true;
+            Process.EndObject.SignalEnded();
             return Process;
         }
 
@@ -170,23 +258,9 @@ namespace Brovan.Core.Emulation.OS.Windows
             return true;
         }
 
-        // A query that started before the end was latched can still run, so the release waits for it.
-        internal void ReleaseHost()
-        {
-            lock (HostSync)
-            {
-                if (!Exited || HostReleased)
-                    return;
-
-                HostReleased = true;
-                Host?.Dispose();
-            }
-        }
-
-        // A host that ended without publishing a code ended abnormally, and success is not its answer.
         private bool TryReadHostExit(out uint Code)
         {
-            Code = (uint)NTSTATUS.STATUS_UNSUCCESSFUL;
+            Code = AbnormalExitCode;
 
             lock (HostSync)
             {

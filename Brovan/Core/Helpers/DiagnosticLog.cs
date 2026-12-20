@@ -43,6 +43,7 @@ namespace Brovan.Core.Helpers
         private static WeakReference<BinaryEmulator> _guest;
         private static string _build;
         private static readonly Dictionary<string, string> Facts = new(StringComparer.Ordinal);
+        private static readonly Dictionary<string, int> Peaks = new(StringComparer.Ordinal);
 
         internal static string Root => Path.Combine(AppContext.BaseDirectory, DirectoryName);
 
@@ -102,6 +103,28 @@ namespace Brovan.Core.Helpers
             {
                 Facts[Key] = Value;
                 WriteFacts();
+            }
+        }
+
+        // The note is written under the lock that raised the peak, so a lower value never replaces a higher one.
+        internal static void NotePeak(string Key, int Value)
+        {
+            lock (Peaks)
+            {
+                if (TryRaisePeak(Key, Value))
+                    Note(Key, Value.ToString(CultureInfo.InvariantCulture));
+            }
+        }
+
+        internal static bool TryRaisePeak(string Key, int Value)
+        {
+            lock (Peaks)
+            {
+                if (Peaks.TryGetValue(Key, out int Seen) && Value <= Seen)
+                    return false;
+
+                Peaks[Key] = Value;
+                return true;
             }
         }
 

@@ -560,6 +560,10 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (string.IsNullOrEmpty(FullPath))
                 FullPath = Process.Path ?? string.Empty;
 
+            // NT (SeLocateProcessImageName, ntoskrnl build 26300): both classes answer this for a process with no image file name recorded.
+            if (!Own && FullPath.Length == 0)
+                return NTSTATUS.STATUS_NOT_FOUND;
+
             if (!Win32)
                 FullPath = WinSysHelper.ToNtDevicePath(FullPath);
 

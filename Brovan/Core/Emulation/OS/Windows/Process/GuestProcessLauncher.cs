@@ -28,7 +28,7 @@ namespace Brovan.Core.Emulation.OS.Windows
     internal static class ProcessInheritance
     {
         private const uint Magic = 0x48495642;
-        private const uint Version = 11;
+        private const uint Version = 12;
         private const int MaxEntries = 4096;
         private const int MaxMounts = 256;
         private const int MaxMountExclusions = 256;
@@ -133,11 +133,11 @@ namespace Brovan.Core.Emulation.OS.Windows
             return true;
         }
 
-        // NT duplicates requested standard handles whether they are inheritable or not (PspCopyAndFixupParameters).
-        /// <param name="Holds">Receives a held handle for every object in the record, which keeps it alive until the child applied it.</param>
+        // NT duplicates requested standard handles whether they are inheritable or not (PspCopyAndFixupParameters), when the launch inherits nothing.
+        /// <param name="Holds">Receives a held handle for every object in the record, which keeps it alive until the child applied it, and an exit cell for every process.</param>
         internal static byte[] Build(BinaryEmulator Instance, ulong ProcessParameters, byte[] Environment, bool InheritHandles, ArraySegment<ulong> HandleList,
             uint StdHandleState, uint StdHandleSubsystem, uint ImageSubsystem, byte[] Identity, uint HardErrorMode, bool StartSuspended, uint ParentProcessId,
-            bool Background, List<HeldHandle> Holds, LaunchPublication Publication, out NTSTATUS Refusal)
+            bool Background, LaunchHolds Holds, LaunchPublication Publication, out NTSTATUS Refusal)
         {
             Refusal = NTSTATUS.STATUS_INVALID_PARAMETER;
             Dictionary<ulong, HandleEntry> Chosen = new Dictionary<ulong, HandleEntry>();
@@ -174,7 +174,18 @@ namespace Brovan.Core.Emulation.OS.Windows
                         break;
 
                     if (Carried)
-                        Holds.Add(Instance.WinHelper.Hold(Pair.Value.Object, Pair.Value.Permissions));
+                        Holds.Handles.Add(Instance.WinHelper.Hold(Pair.Value.Object, Pair.Value.Permissions));
+                    continue;
+                }
+
+                // NT carries a process handle with or without a handle list.
+                if (Pair.Value.Object is WinProcess Process)
+                {
+                    if (!ProcessHandleLaunch.TryWrite(Instance, Writer, Pair.Key, Pair.Value, Process, Holds))
+                        HandleTransfer.WriteUncarried(Writer, Pair.Key, Pair.Value);
+
+                    if (++Count > MaxEntries || Buffer.Length > MaxFileBytes)
+                        break;
                     continue;
                 }
 
@@ -195,7 +206,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 if (++Count > MaxEntries || Buffer.Length > MaxFileBytes)
                     break;
 
-                Holds.Add(Instance.WinHelper.Hold(Pair.Value.Object, Pair.Value.Permissions));
+                Holds.Handles.Add(Instance.WinHelper.Hold(Pair.Value.Object, Pair.Value.Permissions));
             }
 
             if (Count > MaxEntries || Buffer.Length > MaxFileBytes)
@@ -248,6 +259,10 @@ namespace Brovan.Core.Emulation.OS.Windows
             return true;
         }
 
+        // A launch that inherits handles carries a standard handle only as it carries any inheritable handle.
+        internal static bool DuplicatesStandardHandles(uint StdHandleState, bool InheritHandles)
+            => !InheritHandles && (StdHandleState == StdHandleRequestDuplicate || StdHandleState == StdHandleAlwaysDuplicate);
+
         // False for a handle list that NT refuses.
         private static bool TrySelect(BinaryEmulator Instance, ulong ProcessParameters, bool InheritHandles, ArraySegment<ulong> HandleList, uint StdHandleState,
             ulong[] Std, Dictionary<ulong, HandleEntry> Chosen)
@@ -255,7 +270,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             HandleManager Handles = Instance.WinHelper.HandleManager;
             ReadStandardHandles(Instance, ProcessParameters, Std);
 
-            if (StdHandleState == StdHandleRequestDuplicate || StdHandleState == StdHandleAlwaysDuplicate)
+            if (DuplicatesStandardHandles(StdHandleState, InheritHandles))
             {
                 if (StdHandleState == StdHandleRequestDuplicate)
                 {
@@ -573,10 +588,12 @@ namespace Brovan.Core.Emulation.OS.Windows
         private const string SpawnDepthVariable = "BROVAN_GUEST_SPAWN_DEPTH";
                 private const string SpawnTokenVariable = "BROVAN_SPAWN_TOKEN";
 
+        // Guards _startingLaunches, and holds the spawn token of each started launch that WaitForStartup has not returned for.
+        private static readonly List<uint> StartedTokens = new List<uint>();
         private static int _startingLaunches;
         private const int MaxSpawnDepth = 8;
 
-        private static int _sessionPeak;
+        private const int SlotRetrySliceMilliseconds = 1;
 
         private const ushort MachineAmd64 = 0x8664;
 
@@ -641,7 +658,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             internal readonly bool StartSuspended;
             internal readonly uint ProcessFlags;
             private readonly WinSysHelper Owner;
-            private List<HeldHandle> Holds;
+            private LaunchHolds Holds;
             internal Task<PendingLaunch> Startup;
             internal bool Ready;
             internal uint ProcessId;
@@ -654,7 +671,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             private long Cell = GuestSession.NoCell;
             private int Dropped;
 
-            internal PendingLaunch(WinSysHelper Owner, in StartedProcess Started, string ImagePath, bool StartSuspended, uint ProcessFlags, List<HeldHandle> Holds)
+            internal PendingLaunch(WinSysHelper Owner, in StartedProcess Started, string ImagePath, bool StartSuspended, uint ProcessFlags, LaunchHolds Holds)
             {
                 this.Owner = Owner;
                 this.Started = Started;
@@ -667,9 +684,9 @@ namespace Brovan.Core.Emulation.OS.Windows
             // Under KernelLock.
             internal void ReleaseHolds()
             {
-                List<HeldHandle> Held = Holds;
+                LaunchHolds Held = Holds;
                 Holds = null;
-                GuestProcessLauncher.ReleaseHolds(Owner, Held);
+                Held?.Release(Owner);
             }
 
             // The startup task stores the cell, and a launch dropped before or after that releases it once.
@@ -697,16 +714,9 @@ namespace Brovan.Core.Emulation.OS.Windows
             }
         }
 
-        internal static void ReleaseHolds(WinSysHelper Owner, List<HeldHandle> Holds)
-        {
-            if (Holds == null)
-                return;
-
-            foreach (HeldHandle Held in Holds)
-                Owner.Release(Held);
-        }
-
-        internal static bool TryAdmitLaunch(BinaryEmulator Instance, ulong ProcessParameters, string ImageNameHint, bool StartSuspended, WinToken Assigned,
+        /// <param name="Status">STATUS_PENDING only when the call parked to run again, because the session lock was held.</param>
+        /// <param name="Launch">The token the child is given. Its copy is made only after the admission, because a launch that finds the session lock held runs again.</param>
+        internal static bool TryAdmitLaunch(BinaryEmulator Instance, ulong ProcessParameters, string ImageNameHint, bool StartSuspended, WinToken Launch,
             out LaunchRequest Request, out LaunchAdmission Admission, out NTSTATUS Status)
         {
             bool Is64 = Instance._binary.Architecture == BinaryArchitecture.x64;
@@ -717,8 +727,22 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (string.IsNullOrWhiteSpace(ImagePath))
                 ImagePath = ImageNameHint;
 
-            Request = new LaunchRequest(ImagePath, CommandLine, CurrentDirectory, StartSuspended, Assigned, EmulatorOptions(Instance), Instance.WinHelper.PID);
-            return TryAdmit(Request, out Admission, out Status);
+            Request = new LaunchRequest(ImagePath, CommandLine, CurrentDirectory, StartSuspended, null, EmulatorOptions(Instance), Instance.WinHelper.PID);
+            if (!TryAdmit(Request, false, out Admission, out Status, out bool SessionBusy))
+            {
+                if (!SessionBusy)
+                    return false;
+
+                if (Instance.WinHelper.TryRetryBusyLaunch(ProcessParameters, SlotRetrySliceMilliseconds))
+                    Status = NTSTATUS.STATUS_PENDING;
+                else
+                    Utils.LogError("[GuestProcessLauncher] Refusing to launch: the session lock was not taken, so the session counts as full.");
+
+                return false;
+            }
+
+            Request = Request with { Token = Launch.AssignPrimary(0) };
+            return true;
         }
 
         /// <summary>
@@ -727,9 +751,9 @@ namespace Brovan.Core.Emulation.OS.Windows
         /// </summary>
         /// <param name="Admission">The place of the launch under the session cap. This call takes it, also when the start fails.</param>
         /// <param name="InheritRecordFor">Builds the inheritance record from the image subsystem and the token form.</param>
-        /// <param name="Holds">The handles InheritRecordFor holds. The launch owns them, and a failed start releases them.</param>
+        /// <param name="Holds">The handles and exit cells InheritRecordFor holds. The launch owns them, and a failed start releases them.</param>
         internal static bool TryBeginLaunch(BinaryEmulator Instance, in LaunchRequest Request, in LaunchAdmission Admission, uint ProcessFlags,
-            InheritRecordBuilder InheritRecordFor, List<HeldHandle> Holds, out PendingLaunch Launch, out NTSTATUS Status)
+            InheritRecordBuilder InheritRecordFor, LaunchHolds Holds, out PendingLaunch Launch, out NTSTATUS Status)
         {
             Launch = null;
 
@@ -743,7 +767,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             finally
             {
                 if (!Started)
-                    ReleaseHolds(Instance.WinHelper, Holds);
+                    Holds.Release(Instance.WinHelper);
             }
 
             if (!Started)
@@ -786,7 +810,8 @@ namespace Brovan.Core.Emulation.OS.Windows
             Launch.ReleaseHolds();
             if (!Launch.Ready)
             {
-                Status = NTSTATUS.STATUS_TIMEOUT;
+                // Never a status that passes NT_SUCCESS, because the creator would take the launch as a created process.
+                Status = NTSTATUS.STATUS_UNSUCCESSFUL;
                 return false;
             }
 
@@ -830,6 +855,10 @@ namespace Brovan.Core.Emulation.OS.Windows
             return TryAdmit(Request, out LaunchAdmission Admission, out Status) && TryStart(Request, Admission, InheritRecordFor, out Started, out Status);
         }
 
+        // For a caller off KernelLock, which waits for the session lock.
+        internal static bool TryAdmit(in LaunchRequest Request, out LaunchAdmission Admission, out NTSTATUS Status)
+            => TryAdmit(Request, true, out Admission, out Status, out _);
+
         internal static bool TryStart(in LaunchRequest Request, in LaunchAdmission Admission, InheritRecordBuilder InheritRecordFor, out StartedProcess Started, out NTSTATUS Status)
         {
             string InheritPath = null;
@@ -850,7 +879,11 @@ namespace Brovan.Core.Emulation.OS.Windows
             return Done;
         }
 
-        internal static void CancelAdmission() => Interlocked.Decrement(ref _startingLaunches);
+        internal static void CancelAdmission()
+        {
+            lock (StartedTokens)
+                _startingLaunches--;
+        }
 
         internal static void Abandon(in StartedProcess Started)
         {
@@ -874,9 +907,12 @@ namespace Brovan.Core.Emulation.OS.Windows
             }
         }
 
-        internal static bool TryAdmit(in LaunchRequest Request, out LaunchAdmission Admission, out NTSTATUS Status)
+        /// <param name="WaitForSession">False under KernelLock, where the count of the session waits for no lock.</param>
+        /// <param name="SessionBusy">Set when the session lock was not taken without a wait, so the caller can run the launch again.</param>
+        private static bool TryAdmit(in LaunchRequest Request, bool WaitForSession, out LaunchAdmission Admission, out NTSTATUS Status, out bool SessionBusy)
         {
             Admission = default;
+            SessionBusy = false;
             string ImagePath = Request.ImagePath;
             string CommandLine = Request.CommandLine;
             string CurrentDirectory = Request.CurrentDirectory;
@@ -914,7 +950,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return false;
             }
 
-            if (!TryReserveLaunchSlot(out Status))
+            if (!TryReserveLaunchSlot(WaitForSession, out Status, out SessionBusy))
                 return false;
 
             int Depth = GetSpawnDepth();
@@ -1010,6 +1046,9 @@ namespace Brovan.Core.Emulation.OS.Windows
                 Status = NTSTATUS.STATUS_NOT_SUPPORTED;
                 return false;
             }
+
+            lock (StartedTokens)
+                StartedTokens.Add(SpawnToken);
 
             Started = new StartedProcess(HostProcess, SpawnToken, HostImage, InheritPath, Identity, Depth, ImageInformation);
             Status = NTSTATUS.STATUS_SUCCESS;
@@ -1131,7 +1170,11 @@ namespace Brovan.Core.Emulation.OS.Windows
             }
             finally
             {
-                Interlocked.Decrement(ref _startingLaunches);
+                lock (StartedTokens)
+                {
+                    StartedTokens.Remove(Started.SpawnToken);
+                    _startingLaunches--;
+                }
             }
         }
 
@@ -1314,37 +1357,41 @@ namespace Brovan.Core.Emulation.OS.Windows
             return int.TryParse(Environment.GetEnvironmentVariable(SpawnDepthVariable), out int Depth) && Depth > 0 ? Depth : 0;
         }
 
-        private static bool TryReserveLaunchSlot(out NTSTATUS Status)
+        private static bool TryReserveLaunchSlot(bool WaitForSession, out NTSTATUS Status, out bool SessionBusy)
         {
-            int OthersStarting = Interlocked.Increment(ref _startingLaunches) - 1;
-            int SessionProcesses = GuestSession.CountLive() + OthersStarting;
+            SessionBusy = false;
+            int OthersStarting;
+            uint[] Started;
+            lock (StartedTokens)
+            {
+                OthersStarting = _startingLaunches++;
+                Started = StartedTokens.ToArray();
+            }
+
+            if (!GuestSession.TryCountTaken(WaitForSession, Started, out int Taken, out int Joined))
+            {
+                CancelAdmission();
+                SessionBusy = !WaitForSession;
+                if (WaitForSession)
+                    Utils.LogError("[GuestProcessLauncher] Refusing to launch: the session lock was not taken, so the session counts as full.");
+
+                Status = NTSTATUS.STATUS_INSUFFICIENT_RESOURCES;
+                return false;
+            }
+
+            // A started launch whose token a slot holds needs no other slot.
+            int SessionProcesses = Taken + OthersStarting - Joined;
             if (SessionProcesses >= GuestSession.SlotCount)
             {
-                Interlocked.Decrement(ref _startingLaunches);
+                CancelAdmission();
                 Utils.LogError($"[GuestProcessLauncher] Refusing to launch: the session already has {SessionProcesses} guest processes.");
                 Status = NTSTATUS.STATUS_INSUFFICIENT_RESOURCES;
                 return false;
             }
 
-            NoteSessionPeak(SessionProcesses + 1);
+            DiagnosticLog.NotePeak("session-peak", SessionProcesses + 1);
             Status = NTSTATUS.STATUS_SUCCESS;
             return true;
-        }
-
-        private static void NoteSessionPeak(int Count)
-        {
-            int Seen = Volatile.Read(ref _sessionPeak);
-            while (Count > Seen)
-            {
-                int Previous = Interlocked.CompareExchange(ref _sessionPeak, Count, Seen);
-                if (Previous == Seen)
-                {
-                    DiagnosticLog.Note("session-peak", Count.ToString(System.Globalization.CultureInfo.InvariantCulture));
-                    return;
-                }
-
-                Seen = Previous;
-            }
         }
 
         private static bool IsAcceptableImagePath(string ImagePath)

@@ -524,6 +524,40 @@ namespace Brovan.Core.Emulation.OS.Windows
             return false;
         }
 
+        /// <summary>
+        /// Runs a launch again after a slice while its admission misses the session lock. The first miss spans every park,
+        /// so it is kept per thread and launch. The syscall clears it at every exit that is not this park (ClearBusyLaunch).
+        /// </summary>
+        /// <returns>False once the lock has been missed for as long as a caller that waits gives it.</returns>
+        internal bool TryRetryBusyLaunch(ulong ProcessParameters, int SliceMilliseconds)
+        {
+            EmulatedThread Thread = Emulator.CurrentThread;
+            if (Thread == null)
+                return false;
+
+            WindowsThreadState State = WinEmulatedThread.GetState(Thread);
+            long Now = Environment.TickCount64;
+            if (State.BusyLaunchParameters != ProcessParameters)
+            {
+                State.BusyLaunchParameters = ProcessParameters;
+                State.BusyLaunchSince = Now;
+            }
+            else if (Now - State.BusyLaunchSince >= GuestSession.LockTimeoutMilliseconds)
+            {
+                return false;
+            }
+
+            return TryRetrySyscallAfterSlice(SliceMilliseconds);
+        }
+
+        internal void ClearBusyLaunch()
+        {
+            EmulatedThread Thread = Emulator.CurrentThread;
+            WindowsThreadState State = Thread == null ? null : WinEmulatedThread.TryGetState(Thread);
+            if (State != null)
+                State.BusyLaunchParameters = 0;
+        }
+
         public void ClearPipeWait()
         {
             EmulatedThread Thread = Emulator.CurrentThread;
@@ -6156,19 +6190,27 @@ namespace Brovan.Core.Emulation.OS.Windows
             }
 
             Host = GuestSession.PinVerifiedHost(Host, HostProcessId, Member.Holder);
+            return AddSessionProcess(ProcessId, 0, ImageName, string.Empty, Emulator.GetEmulatedSystemTimeFileTimeUtc(), (BinaryArchitecture)Architecture,
+                MainThreadId, RemoteGuestProcess.Adopt(ProcessId, Member, Cell, Host, Emulator, Peb, Parameters));
+        }
 
+        // The proxy of a member this instance did not launch. It leaves the process list at the last close of its handles.
+        /// <param name="ImagePath">Empty when the path of the member is not known here.</param>
+        internal WinProcess AddSessionProcess(uint ProcessId, uint ParentProcessId, string ImageName, string ImagePath, long CreationTime,
+            BinaryArchitecture Architecture, uint MainThreadId, RemoteGuestProcess Remote)
+        {
             WinProcess Sibling = new WinProcess
             {
                 PID = ProcessId,
-                PPID = 0,
+                PPID = ParentProcessId,
                 Name = string.IsNullOrEmpty(ImageName) ? "Brovan.exe" : ImageName,
-                Path = string.Empty,
-                Arch = (BinaryArchitecture)Architecture,
+                Path = ImagePath,
+                Arch = Architecture,
                 MainThreadId = MainThreadId,
                 Status = ProtectionStatus.None,
                 RunningUser = CurrentUser,
-                CreationTime = Emulator.GetEmulatedSystemTimeFileTimeUtc(),
-                Remote = RemoteGuestProcess.Adopt(ProcessId, Member, Cell, Host, Emulator, Peb, Parameters),
+                CreationTime = CreationTime,
+                Remote = Remote,
                 Adopted = true,
             };
 
@@ -6180,9 +6222,22 @@ namespace Brovan.Core.Emulation.OS.Windows
             return Sibling;
         }
 
+        // A member is found by its incarnation, because a later process can have its ID.
+        internal static WinProcess FindSessionProcess(List<WinProcess> Processes, in MemberIncarnation Member)
+        {
+            for (int Index = 0; Index < Processes.Count; Index++)
+            {
+                RemoteGuestProcess Remote = Processes[Index].Remote;
+                if (Remote != null && Remote.Incarnation == Member)
+                    return Processes[Index];
+            }
+
+            return null;
+        }
+
         /// <summary>
-        /// Drops the adopted session siblings that have exited. Nothing else takes them out of this instance's
-        /// process list.
+        /// Drops the adopted session siblings that have exited and that no handle names. One with a handle leaves
+        /// this instance's process list at its last close.
         /// </summary>
         private void ReapAdoptedSessionProcesses()
         {
@@ -6196,16 +6251,36 @@ namespace Brovan.Core.Emulation.OS.Windows
                 if (HandleManager.HasHandleToObject(Candidate))
                     continue;
 
-                WinProcesses.RemoveAt(Index);
-
-                // A newer process can reuse the IDs.
-                if (!IsProcessIdRegistered(WinProcesses, Candidate.PID))
-                    PIDs.Remove(Candidate.PID);
-                if (!IsProcessIdRegistered(WinProcesses, Candidate.MainThreadId))
-                    PIDs.Remove(Candidate.MainThreadId);
-
-                Candidate.Remote.ReleaseHost();
+                DropSessionProcess(Candidate);
             }
+        }
+
+        private void DropSessionProcess(WinProcess Sibling)
+        {
+            if (ForgetProcess(WinProcesses, PIDs, Sibling, PPID))
+                Sibling.Remote.Detach();
+        }
+
+        // A newer process can reuse the IDs, but not the one this process reports as its parent.
+        internal static bool ForgetProcess(List<WinProcess> Processes, HashSet<uint> Ids, WinProcess Process, uint ParentId)
+        {
+            int Index = -1;
+            for (int Candidate = 0; Candidate < Processes.Count && Index < 0; Candidate++)
+            {
+                if (ReferenceEquals(Processes[Candidate], Process))
+                    Index = Candidate;
+            }
+
+            if (Index < 0)
+                return false;
+
+            Processes.RemoveAt(Index);
+            if (Process.PID != ParentId && !IsProcessIdRegistered(Processes, Process.PID))
+                Ids.Remove(Process.PID);
+            if (Process.MainThreadId != ParentId && !IsProcessIdRegistered(Processes, Process.MainThreadId))
+                Ids.Remove(Process.MainThreadId);
+
+            return true;
         }
 
         public List<WinProcess> GetProcessList()
@@ -12895,6 +12970,11 @@ namespace Brovan.Core.Emulation.OS.Windows
 
                 case WinDesktop Desktop:
                     Desktop.Station.DesktopClosed(Desktop);
+                    break;
+
+                // NT: a process object ends at its last reference, and a job holds one.
+                case WinProcess { Adopted: true, Job: null } Sibling:
+                    DropSessionProcess(Sibling);
                     break;
 
                 case EmulatedThread Thread:

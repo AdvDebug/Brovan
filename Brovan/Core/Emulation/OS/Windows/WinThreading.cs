@@ -356,6 +356,10 @@ namespace Brovan.Core.Emulation.OS.Windows
         internal ulong RetrySyscallStack { get; set; }
         public ulong PipeWaitHandle { get; set; }
         public long PipeWaitDeadline { get; set; } = -1;
+
+        // The launch whose admission found the session lock held, by its process parameters, and the host tick of its first miss.
+        internal ulong BusyLaunchParameters;
+        internal long BusyLaunchSince;
         public ulong GetMessageMessagePtr { get; set; }
         public ulong GetMessageHwndFilter { get; set; }
         public uint GetMessageMinMessage { get; set; }

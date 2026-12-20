@@ -1805,8 +1805,8 @@ namespace Brovan.Core.Emulation.OS.Windows
         public RemoteGuestProcess Remote;
 
         /// <summary>
-        /// Set for a session sibling pulled in on demand, which this instance did not launch and must drop
-        /// again once the sibling exits.
+        /// Set for a session sibling pulled in on demand, which this instance did not launch and drops again
+        /// at the last close of its handles.
         /// </summary>
         public bool Adopted;
 

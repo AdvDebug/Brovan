@@ -2835,6 +2835,7 @@ namespace Brovan.Core.Emulation.Guests
                 throw new InvalidOperationException($"The start of service {WinHelper.ServiceAttempt.Name} that this process was made for has ended.");
 
             OS.Windows.SharedEventLaunch.BindInherited(Instance);
+            OS.Windows.ProcessHandleLaunch.BindInherited(Instance);
 
             bool Published = false;
             try
@@ -2849,6 +2850,10 @@ namespace Brovan.Core.Emulation.Guests
 
             if (!Published && WinHelper.ServiceAttempt != null)
                 throw new InvalidOperationException($"The startup of service {WinHelper.ServiceAttempt.Name} could not be published.");
+
+            // Its creator waits for the startup, so the process ends here and the wait ends with it.
+            if (!Published && ProcessInheritance.IsLaunched)
+                throw new InvalidOperationException("The startup of this process could not be published, so its creator cannot find it.");
         }
 
         private void InitializeNativePeb(BinaryEmulator Instance, WinModule MainModule)

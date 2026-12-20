@@ -159,6 +159,23 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         public NTSTATUS Handle(BinaryEmulator Instance)
         {
+            bool RetriesAdmission = false;
+            try
+            {
+                return Create(Instance, out RetriesAdmission);
+            }
+            finally
+            {
+                // The mark of a launch that missed the session lock lives only across the park that runs the launch again.
+                if (!RetriesAdmission)
+                    Instance.WinHelper.ClearBusyLaunch();
+            }
+        }
+
+        /// <param name="RetriesAdmission">Set when the call parked to run its admission again, because the session lock was held.</param>
+        private static NTSTATUS Create(BinaryEmulator Instance, out bool RetriesAdmission)
+        {
+            RetriesAdmission = false;
             Task<GuestProcessLauncher.PendingLaunch> Started = Instance.WinHelper.TakeRetriedHostWork<Task<GuestProcessLauncher.PendingLaunch>>();
             if (Started != null)
                 return Finish(Instance, Started.Result);
@@ -235,16 +252,20 @@ namespace Brovan.Core.Emulation.OS.Windows
                 uint HardErrorMode = ReadErrorMode(Instance, Attributes);
 
                 // A launch that fails these checks shares nothing.
-                if (!GuestProcessLauncher.TryAdmitLaunch(Instance, ProcessParameters, ImageNameHint, StartSuspended, Launch.AssignPrimary(0), out LaunchRequest Request,
+                if (!GuestProcessLauncher.TryAdmitLaunch(Instance, ProcessParameters, ImageNameHint, StartSuspended, Launch, out LaunchRequest Request,
                         out LaunchAdmission Admission, out NTSTATUS AdmitStatus))
+                {
+                    // An admission is pending only when it parked for the session lock.
+                    RetriesAdmission = AdmitStatus == NTSTATUS.STATUS_PENDING;
                     return AdmitStatus;
+                }
 
                 Admitted = true;
 
                 // The rest runs now, or when the tickets of the shared events are here. Then it reads only the standard handles from guest memory again.
                 NTSTATUS Start(ArraySegment<ulong> Listed, LaunchPublication Publication)
                 {
-                    List<HeldHandle> Holds = new List<HeldHandle>();
+                    LaunchHolds Holds = new LaunchHolds();
                     GuestProcessLauncher.InheritRecordBuilder InheritRecordFor = (uint ImageSubsystem, byte[] Identity, out NTSTATUS Refusal) => ProcessInheritance.Build(
                         Instance, ProcessParameters, Environment, InheritHandles, Listed, StdHandleState, StdHandleSubsystem, ImageSubsystem, Identity, HardErrorMode,
                         StartSuspended, Instance.WinHelper.PID, Instance.WinHelper.Background, Holds, Publication, out Refusal);
