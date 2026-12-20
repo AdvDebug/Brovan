@@ -9,15 +9,23 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 {
     internal class NtGdiEnumFonts : IWinSyscall
     {
-        // A record is a DWORD step to the next one at +0, an ENUMLOGFONTEXDVW at +12, then a
-        // NEWTEXTMETRICEXW. gdi32 walks the reply as a chain of them.
+        // NT: a record is a DWORD step to the next one, the offset of its NTMW_INTERNAL and the font type, then an
+        // ENUMLOGFONTEXDVW with an empty design vector. NTMW_INTERNAL is a TMDIFF, then an ENUMTEXTMETRICW with an
+        // empty axes list.
         private const int RecordHeaderSize = 12;
         private const int LogFontSize = 92;
         private const int EnumLogFontExSize = 348;
+        private const int DesignVectorOffset = RecordHeaderSize + EnumLogFontExSize;
         private const int DesignVectorSize = 8;
+        private const int NtmiOffset = DesignVectorOffset + DesignVectorSize;
+        private const int MetricsOffset = NtmiOffset + 8;
         private const int NewTextMetricExSize = 100;
-        private const int MetricsOffset = RecordHeaderSize + EnumLogFontExSize + DesignVectorSize;
-        private const int RecordSize = MetricsOffset + NewTextMetricExSize;
+        private const int AxesListOffset = MetricsOffset + NewTextMetricExSize;
+        private const int AxesListSize = 8;
+        private const int RecordSize = AxesListOffset + AxesListSize;
+
+        private const uint StampDesignVector = 0x08007664;
+        private const uint StampAxesList = 0x08006C61;
 
         private const int FaceNameChars = 32;
         private const int FullNameChars = 64;
@@ -92,8 +100,11 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         private static void WriteRecord(Span<byte> Record, FontFamilyData Face)
         {
             BinaryPrimitives.WriteUInt32LittleEndian(Record.Slice(0, 4), RecordSize);
-            BinaryPrimitives.WriteUInt32LittleEndian(Record.Slice(4, 4), MetricsOffset - 8);
+            BinaryPrimitives.WriteUInt32LittleEndian(Record.Slice(4, 4), NtmiOffset);
             BinaryPrimitives.WriteUInt32LittleEndian(Record.Slice(8, 4), Face.FontType);
+            BinaryPrimitives.WriteUInt32LittleEndian(Record.Slice(DesignVectorOffset, 4), StampDesignVector);
+            BinaryPrimitives.WriteUInt32LittleEndian(Record.Slice(NtmiOffset + 4, 4), Win32kHelper.AnsiCharsOf(Face.Metrics));
+            BinaryPrimitives.WriteUInt32LittleEndian(Record.Slice(AxesListOffset, 4), StampAxesList);
 
             Span<byte> LogFont = Record.Slice(RecordHeaderSize, EnumLogFontExSize);
             BinaryPrimitives.WriteInt32LittleEndian(LogFont.Slice(0, 4), Face.Metrics.Height);

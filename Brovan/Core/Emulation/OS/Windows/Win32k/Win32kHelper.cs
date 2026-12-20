@@ -4050,6 +4050,11 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
         internal const int TextMetricWSize = 60;
 
+        // NT: TMW_INTERNAL is a TEXTMETRICW and a TMDIFF, whose last DWORD holds the characters of AnsiCharsOf.
+        internal const int TextMetricInternalSize = 68;
+
+        private const byte TmpfTrueType = 0x04;
+
         internal static TextMetricsData DefaultTextMetrics => new TextMetricsData
         {
             Height = 16,
@@ -4066,6 +4071,17 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             BreakChar = 0x20,
             PitchAndFamily = 0x01,
         };
+
+        // NT: the font driver gives the ANSI first, last, default and break characters. This rule matches it for
+        // TrueType fonts of a text charset, and differs for symbol fonts on the last character.
+        internal static uint AnsiCharsOf(in TextMetricsData Metrics)
+        {
+            byte Default = (byte)Math.Min(Metrics.DefaultChar, (ushort)0xFF);
+            byte First = (Metrics.PitchAndFamily & TmpfTrueType) != 0 ? (byte)(Default - 1) : (byte)Math.Min(Metrics.FirstChar, (ushort)0xFF);
+            byte Last = (byte)Math.Min(Metrics.LastChar, (ushort)0xFF);
+            byte Break = (byte)Math.Min(Metrics.BreakChar, (ushort)0xFF);
+            return First | (uint)Last << 8 | (uint)Default << 16 | (uint)Break << 24;
+        }
 
         internal static void WriteTextMetricsW(Span<byte> Buffer, in TextMetricsData Metrics)
         {

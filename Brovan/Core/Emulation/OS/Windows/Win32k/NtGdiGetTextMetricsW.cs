@@ -1,3 +1,4 @@
+using System.Buffers.Binary;
 using Brovan.Core.Emulation.OS.SharedHelpers;
 using static Brovan.Core.Helpers.BinaryHelpers;
 
@@ -21,10 +22,14 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             if (!Instance.WinHelper.GetTextMetrics(Win32kHelper.ResolveDcFont(Instance, Hdc), out TextMetricsData Metrics))
                 Metrics = Win32kHelper.DefaultTextMetrics;
 
-            Span<byte> Buffer = Instance.WinHelper.Shared.GetSpan(Win32kHelper.TextMetricWSize);
+            int Size = BufferSize >= Win32kHelper.TextMetricInternalSize ? Win32kHelper.TextMetricInternalSize : Win32kHelper.TextMetricWSize;
+            Span<byte> Buffer = Instance.WinHelper.Shared.GetSpan((ulong)Size).Slice(0, Size);
+            Buffer.Clear();
             Win32kHelper.WriteTextMetricsW(Buffer, Metrics);
+            if (Size == Win32kHelper.TextMetricInternalSize)
+                BinaryPrimitives.WriteUInt32LittleEndian(Buffer.Slice(Win32kHelper.TextMetricInternalSize - 4, 4), Win32kHelper.AnsiCharsOf(Metrics));
 
-            if (!Instance.WriteMemory(BufferPtr, Buffer.Slice(0, Win32kHelper.TextMetricWSize)))
+            if (!Instance.WriteMemory(BufferPtr, Buffer))
             {
                 Instance.SetRawSyscallReturn(0);
                 return NTSTATUS.STATUS_SUCCESS;
