@@ -576,7 +576,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         private static int _startingLaunches;
         private const int MaxSpawnDepth = 8;
 
-        private const int MaxSessionProcesses = 6;
+        private static int _sessionPeak;
 
         private const ushort MachineAmd64 = 0x8664;
 
@@ -1318,7 +1318,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         {
             int OthersStarting = Interlocked.Increment(ref _startingLaunches) - 1;
             int SessionProcesses = GuestSession.CountLive() + OthersStarting;
-            if (SessionProcesses >= MaxSessionProcesses)
+            if (SessionProcesses >= GuestSession.SlotCount)
             {
                 Interlocked.Decrement(ref _startingLaunches);
                 Utils.LogError($"[GuestProcessLauncher] Refusing to launch: the session already has {SessionProcesses} guest processes.");
@@ -1326,8 +1326,25 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return false;
             }
 
+            NoteSessionPeak(SessionProcesses + 1);
             Status = NTSTATUS.STATUS_SUCCESS;
             return true;
+        }
+
+        private static void NoteSessionPeak(int Count)
+        {
+            int Seen = Volatile.Read(ref _sessionPeak);
+            while (Count > Seen)
+            {
+                int Previous = Interlocked.CompareExchange(ref _sessionPeak, Count, Seen);
+                if (Previous == Seen)
+                {
+                    DiagnosticLog.Note("session-peak", Count.ToString(System.Globalization.CultureInfo.InvariantCulture));
+                    return;
+                }
+
+                Seen = Previous;
+            }
         }
 
         private static bool IsAcceptableImagePath(string ImagePath)
