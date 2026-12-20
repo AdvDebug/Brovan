@@ -8,11 +8,10 @@ namespace Brovan.Core.Emulation.OS.Windows
 {
     internal class NtOpenProcess : IWinSyscall
     {
-        // The process type's generic mapping.
-        private const uint GenericReadMapping = 0x00020410;
-        private const uint GenericWriteMapping = 0x00020BEA;
-        private const uint GenericExecuteMapping = 0x00121001;
-        private const uint GenericAllMapping = 0x001FFFFF;
+        internal static readonly GENERIC_MAPPING GenericMapping = new GENERIC_MAPPING
+        {
+            GenericRead = 0x00020410, GenericWrite = 0x00020BEA, GenericExecute = 0x00121001, GenericAll = 0x001FFFFF
+        };
 
         public NTSTATUS Handle(BinaryEmulator Instance)
         {
@@ -63,9 +62,9 @@ namespace Brovan.Core.Emulation.OS.Windows
             uint LimitedRights = (uint)(AccessMask.ProcessQueryLimitedInformation | AccessMask.Synchronize);
             bool Limited = !Own && (Instance.WinHelper.IsProtectedStatus(TargetProcess.Status) || !Instance.WinHelper.OwnsAccountOf(TargetProcess.RunningUser));
 
-            uint Granted = MapGenericRights(DesiredAccess);
+            uint Granted = NtAccessCheck.ApplyGenericMapping(DesiredAccess, GenericMapping);
             if ((DesiredAccess & (uint)AccessMask.MaximumAllowed) != 0)
-                Granted = (Granted & ~(uint)AccessMask.MaximumAllowed) | (Limited ? LimitedRights : GenericAllMapping);
+                Granted = (Granted & ~(uint)AccessMask.MaximumAllowed) | (Limited ? LimitedRights : GenericMapping.GenericAll);
             else if (Limited && (Granted & ~LimitedRights) != 0)
                 return NTSTATUS.STATUS_ACCESS_DENIED;
 
@@ -83,22 +82,6 @@ namespace Brovan.Core.Emulation.OS.Windows
                 Instance.TriggerEventMessage($"[+] Process opened a handle to the process \"{TargetProcess.Name}\" with the PID \"{TargetProcess.PID}\".", LogFlags.Syscall);
 
             return NTSTATUS.STATUS_SUCCESS;
-        }
-
-        private static uint MapGenericRights(uint DesiredAccess)
-        {
-            uint Mapped = DesiredAccess & ~(uint)(AccessMask.GenericRead | AccessMask.GenericWrite | AccessMask.GenericExecute | AccessMask.GenericAll);
-
-            if ((DesiredAccess & (uint)AccessMask.GenericRead) != 0)
-                Mapped |= GenericReadMapping;
-            if ((DesiredAccess & (uint)AccessMask.GenericWrite) != 0)
-                Mapped |= GenericWriteMapping;
-            if ((DesiredAccess & (uint)AccessMask.GenericExecute) != 0)
-                Mapped |= GenericExecuteMapping;
-            if ((DesiredAccess & (uint)AccessMask.GenericAll) != 0)
-                Mapped |= GenericAllMapping;
-
-            return Mapped;
         }
     }
 }

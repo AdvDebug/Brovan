@@ -96,12 +96,17 @@ namespace Brovan.Core.Emulation.OS.Windows
         // NT: no name opens relative to an npfs prefix.
         internal static GuestNamedPipe CreatePrefix(string GuestPath) => new GuestNamedPipe(GuestPath, false);
 
+        private const string AnonymousPrefix = DeviceName + "\\Win32Pipes.";
+
         // NT gives an anonymous pipe no name. The backing file still needs a unique one.
         internal static string NextAnonymousPath()
         {
             uint Counter = (uint)Interlocked.Increment(ref AnonymousCounter);
-            return $"{DeviceName}\\Win32Pipes.{Environment.ProcessId:x8}.{Counter:x8}";
+            return $"{AnonymousPrefix}{Environment.ProcessId:x8}.{Counter:x8}";
         }
+
+        // Both ends of an anonymous pipe carry the path it was given, also in another process.
+        internal bool IsAnonymous => GuestPath.StartsWith(AnonymousPrefix, StringComparison.Ordinal);
 
         internal static NTSTATUS TryCreateServer(string GuestPath, uint PipeType, uint ReadMode, uint CompletionMode,
             uint MaximumInstances, uint InboundQuota, uint OutboundQuota, out GuestNamedPipe Pipe)

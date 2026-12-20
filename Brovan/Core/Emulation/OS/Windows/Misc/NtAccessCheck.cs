@@ -26,6 +26,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         private const int OffControl = 2;
         internal const ushort SeDaclPresent = 0x0004;
         internal const ushort SeSaclPresent = 0x0010;
+        internal const ushort SeDaclAutoInherited = 0x0400;
         internal const ushort SeSaclAutoInherited = 0x0800;
         private const ushort SeSelfRelative = 0x8000;
         internal const int SelfRelativeHeaderSize = 20;
@@ -59,7 +60,10 @@ namespace Brovan.Core.Emulation.OS.Windows
         private const byte SystemAuditCallbackAce = 0x0D;
         private const byte SystemAlarmCallbackAce = 0x0E;
         private const byte SystemMandatoryLabelAce = 0x11;
+        internal const byte ObjectInheritAce = 0x01;
+        internal const byte ContainerInheritAce = 0x02;
         private const byte InheritOnlyAce = 0x08;
+        internal const byte InheritedAce = 0x10;
         private const uint AceObjectTypePresent = 1;
         private const uint AceInheritedObjectTypePresent = 2;
 
@@ -102,6 +106,9 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             return Mapped;
         }
+
+        internal static uint ApplyGenericMapping(uint DesiredAccess, in GENERIC_MAPPING Mapping)
+            => ApplyGenericMapping(DesiredAccess, Mapping.GenericRead, Mapping.GenericWrite, Mapping.GenericExecute, Mapping.GenericAll);
 
         public NTSTATUS Handle(BinaryEmulator Instance)
         {
@@ -478,7 +485,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             BinaryPrimitives.WriteUInt32LittleEndian(Header.Slice(FieldOffset(DaclField)), (uint)DaclOffset);
         }
 
-        internal readonly record struct AceEntry(byte Type, byte[] Sid, uint Mask)
+        internal readonly record struct AceEntry(byte Type, byte[] Sid, uint Mask, byte Flags = 0)
         {
             internal static AceEntry Allow(byte[] Sid, uint Mask) => new AceEntry(AccessAllowedAce, Sid, Mask);
 
@@ -502,6 +509,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 Span<byte> Ace = Acl.AsSpan(Offset);
                 int AceSize = AceSidOffset + Entry.Sid.Length;
                 Ace[0] = Entry.Type;
+                Ace[1] = Entry.Flags;
                 BinaryPrimitives.WriteUInt16LittleEndian(Ace.Slice(2, 2), (ushort)AceSize);
                 BinaryPrimitives.WriteUInt32LittleEndian(Ace.Slice(4, 4), Entry.Mask);
                 Entry.Sid.CopyTo(Ace.Slice(AceSidOffset));
@@ -611,7 +619,11 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return;
 
             Span<byte> Acl = SelfRelative.Slice((int)Offset);
-            Acl = Acl.Slice(0, BinaryPrimitives.ReadUInt16LittleEndian(Acl.Slice(2)));
+            MapAclRights(Acl.Slice(0, BinaryPrimitives.ReadUInt16LittleEndian(Acl.Slice(2))), Mapping);
+        }
+
+        internal static void MapAclRights(Span<byte> Acl, in GENERIC_MAPPING Mapping)
+        {
             int AceCount = BinaryPrimitives.ReadUInt16LittleEndian(Acl.Slice(4));
             int Position = AclHeaderSize;
             for (int Index = 0; Index < AceCount; Index++)
@@ -624,8 +636,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                     || Type is not (<= AccessDeniedCallbackAce or SystemAuditCallbackAce or SystemAlarmCallbackAce))
                     continue;
 
-                uint Mapped = ApplyGenericMapping(BinaryPrimitives.ReadUInt32LittleEndian(Ace.Slice(4)), Mapping.GenericRead, Mapping.GenericWrite,
-                    Mapping.GenericExecute, Mapping.GenericAll) & ~GenericBits;
+                uint Mapped = ApplyGenericMapping(BinaryPrimitives.ReadUInt32LittleEndian(Ace.Slice(4)), Mapping) & ~GenericBits;
                 bool AuditOrAlarm = Type is SystemAuditAce or SystemAlarmAce or SystemAuditObjectAce or SystemAlarmObjectAce
                     or SystemAuditCallbackAce or SystemAlarmCallbackAce;
                 BinaryPrimitives.WriteUInt32LittleEndian(Ace.Slice(4), Mapped & (AuditOrAlarm ? Mapping.GenericAll | AccessSystemSecurity : Mapping.GenericAll));

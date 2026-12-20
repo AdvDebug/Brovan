@@ -294,10 +294,10 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return NTSTATUS.STATUS_SUCCESS;
             }
 
-            NTSTATUS WriteSidPointerInfo(ReadOnlySpan<byte> Sid)
+            NTSTATUS WritePointedInfo(ReadOnlySpan<byte> Data)
             {
-                uint SidOffset = AlignPointer(PointerSize);
-                uint RequiredSize = SidOffset + (uint)Sid.Length;
+                uint DataOffset = AlignPointer(PointerSize);
+                uint RequiredSize = DataOffset + (uint)Data.Length;
                 WriteReturnLength(RequiredSize);
 
                 if (TokenInformationLength < RequiredSize)
@@ -305,8 +305,8 @@ namespace Brovan.Core.Emulation.OS.Windows
 
                 Span<byte> Buffer = Instance.WinHelper.Shared.GetSpan(RequiredSize);
                 Buffer.Clear();
-                WritePointer(Buffer, 0, TokenInformation + SidOffset);
-                Sid.CopyTo(Buffer.Slice((int)SidOffset, Sid.Length));
+                WritePointer(Buffer, 0, TokenInformation + DataOffset);
+                Data.CopyTo(Buffer.Slice((int)DataOffset, Data.Length));
 
                 if (!Instance.WriteMemory(TokenInformation, Buffer))
                     return NTSTATUS.STATUS_ACCESS_VIOLATION;
@@ -393,7 +393,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                     return WriteSidGroupsInfo(default, Token.CapabilitySids, SeGroupEnabled);
 
                 case TOKEN_INFORMATION_CLASS.TokenAppContainerSid:
-                    return Token.IsAppContainer ? WriteSidPointerInfo(Token.AppContainerSid.AsSpan()) : WritePointerOnlyInfo();
+                    return Token.IsAppContainer ? WritePointedInfo(Token.AppContainerSid.AsSpan()) : WritePointerOnlyInfo();
 
                 case TOKEN_INFORMATION_CLASS.TokenAppContainerNumber:
                     return WriteUInt32Info(Token.AppContainerNumber);
@@ -404,13 +404,8 @@ namespace Brovan.Core.Emulation.OS.Windows
                 case TOKEN_INFORMATION_CLASS.TokenLogonSid:
                     {
                         TokenGroup[] Groups = GroupsOf(Token);
-                        for (int Index = 0; Index < Groups.Length; Index++)
-                        {
-                            if ((Groups[Index].Attributes & SeGroupLogonId) == SeGroupLogonId)
-                                return WriteSidGroupsInfo(Groups.AsSpan(Index, 1), default, 0);
-                        }
-
-                        return NTSTATUS.STATUS_NOT_FOUND;
+                        int Logon = LogonSidIndex(Groups);
+                        return Logon < 0 ? NTSTATUS.STATUS_NOT_FOUND : WriteSidGroupsInfo(Groups.AsSpan(Logon, 1), default, 0);
                     }
 
                 case TOKEN_INFORMATION_CLASS.TokenRestrictedSids:
@@ -435,12 +430,14 @@ namespace Brovan.Core.Emulation.OS.Windows
                     }
 
                 case TOKEN_INFORMATION_CLASS.TokenOwner:
-                    return WriteSidPointerInfo(OwnerOf(Token));
+                    return WritePointedInfo(OwnerOf(Token));
 
                 case TOKEN_INFORMATION_CLASS.TokenPrimaryGroup:
-                    return WriteSidPointerInfo(PrimaryGroupOf(Token));
+                    return WritePointedInfo(PrimaryGroupOf(Token));
 
                 case TOKEN_INFORMATION_CLASS.TokenDefaultDacl:
+                    return WritePointedInfo(DefaultDaclOf(Token));
+
                 case TOKEN_INFORMATION_CLASS.TokenProcessTrustLevel:
                     return WritePointerOnlyInfo();
 
@@ -806,11 +803,11 @@ namespace Brovan.Core.Emulation.OS.Windows
             return new TokenGroup(LabelSidOf(UntrustedIntegrityRid), SeGroupIntegrity);
         }
 
-        // NT: the SYSTEM token is owned by Administrators (SeMakeSystemToken), and a service logon by SYSTEM. An owner group
-        // that an EffectiveOnly copy drops gives the owner back to the user.
-        private static byte[] OwnerOf(WinToken Token)
+        // NT: the SYSTEM token is owned by Administrators (SeMakeSystemToken), as is the full half of an administrator, and a
+        // service logon by SYSTEM. An owner group that an EffectiveOnly copy drops gives the owner back to the user.
+        internal static byte[] OwnerOf(WinToken Token)
         {
-            if (Token.ServiceLogon != null || Token.User != User.System)
+            if (Token.ServiceLogon != null || (Token.User != User.System && !Token.IsElevated))
                 return UserSidOf(Token);
 
             foreach (TokenGroup Group in GroupsOf(Token))
@@ -821,6 +818,48 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             return UserSidOf(Token);
         }
+
+        private static int LogonSidIndex(TokenGroup[] Groups)
+        {
+            for (int Index = 0; Index < Groups.Length; Index++)
+            {
+                if ((Groups[Index].Attributes & SeGroupLogonId) == SeGroupLogonId)
+                    return Index;
+            }
+
+            return -1;
+        }
+
+        // The logon SID is the one the logon gave, whatever a later copy of the token disabled.
+        internal static byte[] LogonSidOf(WinToken Token)
+        {
+            TokenGroup[] Groups = BaseGroupsOf(Token);
+            int Logon = LogonSidIndex(Groups);
+            return Logon < 0 ? null : Groups[Logon].Sid;
+        }
+
+        // NT: a logon gives its token a default DACL of the user, SYSTEM and the logon SID, in this order. The full half
+        // of an administrator names Administrators in the user's place, and a package token names its package last.
+        internal static NtAccessCheck.AceEntry[] DefaultAcesOf(WinToken Token)
+        {
+            byte[] First = Token.IsElevated ? AdministratorsSid : UserSidOf(Token);
+            byte[] Logon = LogonSidOf(Token);
+            bool IsSystem = First.AsSpan().SequenceEqual(LocalSystemSid);
+
+            NtAccessCheck.AceEntry[] Aces = new NtAccessCheck.AceEntry[(IsSystem ? 1 : 2) + (Logon == null ? 0 : 1) + (Token.IsAppContainer ? 1 : 0)];
+            int Count = 0;
+            Aces[Count++] = NtAccessCheck.AceEntry.Allow(First, (uint)AccessMask.GenericAll);
+            if (!IsSystem)
+                Aces[Count++] = NtAccessCheck.AceEntry.Allow(LocalSystemSid, (uint)AccessMask.GenericAll);
+            if (Logon != null)
+                Aces[Count++] = NtAccessCheck.AceEntry.Allow(Logon, (uint)(AccessMask.GenericRead | AccessMask.GenericExecute));
+            if (Token.IsAppContainer)
+                Aces[Count] = NtAccessCheck.AceEntry.Allow([.. Token.AppContainerSid], (uint)AccessMask.GenericAll);
+
+            return Aces;
+        }
+
+        internal static byte[] DefaultDaclOf(WinToken Token) => NtAccessCheck.BuildAcl(DefaultAcesOf(Token));
 
         internal static ulong AuthenticationIdOf(WinToken Token)
         {

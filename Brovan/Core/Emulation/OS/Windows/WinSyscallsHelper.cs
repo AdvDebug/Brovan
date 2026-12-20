@@ -202,7 +202,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return NTSTATUS.STATUS_ACCESS_DENIED;
 
             GENERIC_MAPPING Mapping = NtCreateFile.FileGenericMapping;
-            uint Desired = NtAccessCheck.ApplyGenericMapping(Access, Mapping.GenericRead, Mapping.GenericWrite, Mapping.GenericExecute, Mapping.GenericAll);
+            uint Desired = NtAccessCheck.ApplyGenericMapping(Access, Mapping);
             NTSTATUS Status = NtAccessCheck.CheckHost(Descriptor, Token, ReadOnlySpan<byte>.Empty, Desired, Mapping, out uint Granted);
             if (Status == NTSTATUS.STATUS_SUCCESS)
                 Access = Granted;
@@ -1899,28 +1899,37 @@ namespace Brovan.Core.Emulation.OS.Windows
             Key
         }
 
+        internal static readonly GENERIC_MAPPING DirectoryGenericMapping = new GENERIC_MAPPING
+        {
+            GenericRead = (uint)(AccessMask.ReadControl | AccessMask.DirectoryQuery | AccessMask.DirectoryTraverse),
+            GenericWrite = (uint)(AccessMask.ReadControl | AccessMask.DirectoryCreateObject | AccessMask.DirectoryCreateSubdirectory),
+            GenericExecute = (uint)(AccessMask.ReadControl | AccessMask.DirectoryQuery | AccessMask.DirectoryTraverse),
+            GenericAll = (uint)AccessMask.DirectoryAllAccess
+        };
+
+        internal static readonly GENERIC_MAPPING SymbolicLinkGenericMapping = new GENERIC_MAPPING
+        {
+            GenericRead = (uint)(AccessMask.ReadControl | AccessMask.SymbolicLinkQuery),
+            GenericWrite = (uint)AccessMask.ReadControl,
+            GenericExecute = (uint)(AccessMask.ReadControl | AccessMask.SymbolicLinkQuery),
+            GenericAll = (uint)AccessMask.SymbolicLinkAllAccess
+        };
+
+        internal static readonly GENERIC_MAPPING KeyGenericMapping = new GENERIC_MAPPING
+        {
+            GenericRead = (uint)AccessMask.KeyRead, GenericWrite = (uint)AccessMask.KeyWrite, GenericExecute = (uint)AccessMask.KeyExecute,
+            GenericAll = (uint)AccessMask.KeyAllAccess
+        };
+
         internal static bool TryGrantObjectAccess(AccessMask DesiredAccess, ObjectAccessKind Kind, AccessMask Grantable, out AccessMask Granted)
         {
             uint Requested = (uint)DesiredAccess & ~(uint)AccessMask.MaximumAllowed;
             uint Mapped = Kind switch
             {
-                ObjectAccessKind.Directory => NtAccessCheck.ApplyGenericMapping(Requested,
-                    (uint)(AccessMask.ReadControl | AccessMask.DirectoryQuery | AccessMask.DirectoryTraverse),
-                    (uint)(AccessMask.ReadControl | AccessMask.DirectoryCreateObject | AccessMask.DirectoryCreateSubdirectory),
-                    (uint)(AccessMask.ReadControl | AccessMask.DirectoryQuery | AccessMask.DirectoryTraverse),
-                    (uint)AccessMask.DirectoryAllAccess),
-                ObjectAccessKind.SymbolicLink => NtAccessCheck.ApplyGenericMapping(Requested,
-                    (uint)(AccessMask.ReadControl | AccessMask.SymbolicLinkQuery),
-                    (uint)AccessMask.ReadControl,
-                    (uint)(AccessMask.ReadControl | AccessMask.SymbolicLinkQuery),
-                    (uint)AccessMask.SymbolicLinkAllAccess),
-                ObjectAccessKind.Key => NtAccessCheck.ApplyGenericMapping(Requested,
-                    (uint)AccessMask.KeyRead, (uint)AccessMask.KeyWrite, (uint)AccessMask.KeyExecute, (uint)AccessMask.KeyAllAccess),
-                _ => NtAccessCheck.ApplyGenericMapping(Requested,
-                    (uint)(AccessMask.ReadControl | AccessMask.Synchronize | AccessMask.FileReadData | AccessMask.FileReadAttributes | AccessMask.FileReadEA),
-                    (uint)(AccessMask.ReadControl | AccessMask.Synchronize | AccessMask.FileWriteData | AccessMask.FileWriteAttributes | AccessMask.FileWriteEA | AccessMask.FileAppendData),
-                    (uint)(AccessMask.ReadControl | AccessMask.Synchronize | AccessMask.FileReadAttributes | AccessMask.FileExecute),
-                    (uint)AccessMask.FileAllAccess)
+                ObjectAccessKind.Directory => NtAccessCheck.ApplyGenericMapping(Requested, DirectoryGenericMapping),
+                ObjectAccessKind.SymbolicLink => NtAccessCheck.ApplyGenericMapping(Requested, SymbolicLinkGenericMapping),
+                ObjectAccessKind.Key => NtAccessCheck.ApplyGenericMapping(Requested, KeyGenericMapping),
+                _ => NtAccessCheck.ApplyGenericMapping(Requested, NtCreateFile.FileGenericMapping)
             };
 
             if ((DesiredAccess & AccessMask.MaximumAllowed) != 0)
@@ -3320,6 +3329,12 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return false;
 
             return NamedObjects.TryGetValue(Object.ObjectId, out List<IHandleObject> Spellings) && Spellings.Contains(Object);
+        }
+
+        internal bool IsNamedInSessionDirectory(IHandleObject Object)
+        {
+            return IsNamedObject(Object) && TryGetNamedObjectDirectory(Object.ObjectId, out WinObjectDirectory Parent, out _, out _)
+                && Parent == SessionNamedObjects;
         }
 
         public IHandleObject? FindNamedObject(string? FullName, bool IgnoreCase)
