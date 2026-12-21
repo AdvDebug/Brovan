@@ -921,6 +921,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 ulong Handle = Handles[Index];
                 Held[Index] = new HeldHandle(Handle, Instance.WinHelper.HandleManager.GetObjectByHandle(Handle),
                     Instance.WinHelper.HandleManager.GetPermissionsByHandle(Handle));
+                Instance.WinHelper.HandleManager.MarkHeld(Handle);
             }
 
             Reply.Handles = null;

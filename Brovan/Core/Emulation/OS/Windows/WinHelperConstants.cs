@@ -1904,6 +1904,10 @@ namespace Brovan.Core.Emulation.OS.Windows
         internal PrivilegeMasks? SeedPrivileges { private get; init; }
 
         public bool Critical;
+
+        // Set once the line about a query of this process's handle table was written. KernelLock guards it.
+        internal bool HandleTableRefused;
+
         public long CreationTime;
         public long ExitTime { get; private set; }
         internal readonly ProcessEndObject EndObject;

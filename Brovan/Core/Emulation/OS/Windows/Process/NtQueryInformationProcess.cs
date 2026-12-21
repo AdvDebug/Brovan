@@ -1,7 +1,10 @@
+using System.Buffers;
 using System.IO;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Buffers.Binary;
+using Brovan.Core.Settings;
 using static Brovan.Core.Helpers.BinaryHelpers;
 
 namespace Brovan.Core.Emulation.OS.Windows
@@ -43,6 +46,9 @@ namespace Brovan.Core.Emulation.OS.Windows
                     SetReturnLength(ReportedLength);
                     return NTSTATUS.STATUS_SUCCESS;
                 }
+
+                if (InfoClass == PROCESSINFOCLASS.ProcessHandleTable)
+                    return QueryHandleTable(Instance, ProcessHandle, OutBufferPtr, OutBufferLength, SetReturnLength);
 
                 bool FullQueryRight = InfoClass == PROCESSINFOCLASS.ProcessDebugPort ||
                                       InfoClass == PROCESSINFOCLASS.ProcessDebugObjectHandle ||
@@ -408,6 +414,67 @@ namespace Brovan.Core.Emulation.OS.Windows
                     default:
                         Helpers.Utils.PrintHighlight($"[!] NtQueryInformationProcess: InfoClass 0x{InfoClass:X} is not implemented");
                         return Instance.WinUnimplemented;
+                }
+            }
+        }
+
+        // NT checks the length, then the alignment, then the handle. One ULONG for each handle, and the return length is
+        // the bytes written.
+        private static NTSTATUS QueryHandleTable(BinaryEmulator Instance, ulong ProcessHandle, ulong OutBufferPtr, uint OutBufferLength, Action<uint> SetReturnLength)
+        {
+            if (OutBufferLength < sizeof(uint))
+                return NTSTATUS.STATUS_INFO_LENGTH_MISMATCH;
+
+            if ((OutBufferPtr & (sizeof(uint) - 1)) != 0)
+                return NTSTATUS.STATUS_DATATYPE_MISALIGNMENT;
+
+            NTSTATUS Status = Instance.WinHelper.ResolveProcessHandle(ProcessHandle, AccessMask.ProcessQueryInformation | AccessMask.ProcessDupHandle, out WinProcess Process);
+            if (Status != NTSTATUS.STATUS_SUCCESS)
+                return Status;
+
+            if (!Instance.WinHelper.IsOwnProcess(Process))
+            {
+                if (!Process.HandleTableRefused)
+                {
+                    Process.HandleTableRefused = true;
+                    Helpers.Utils.LogError($"[Issues] NtQueryInformationProcess was asked for the handle table of process {Process.PID}, and Brovan lists only the table of the calling process. It is refused.");
+                }
+
+                return NTSTATUS.STATUS_NOT_SUPPORTED;
+            }
+
+            HandleManager Handles = Instance.WinHelper.HandleManager;
+            uint Wanted = OutBufferLength / sizeof(uint);
+            int Room = (int)Math.Min(Wanted, (uint)Handles.Count);
+            while (true)
+            {
+                if ((uint)Room > MemoryBudget.PooledIoBytes / sizeof(uint))
+                    return NTSTATUS.STATUS_INSUFFICIENT_RESOURCES;
+
+                uint[] Rented = ArrayPool<uint>.Shared.Rent(Room);
+                try
+                {
+                    Span<uint> Lowest = Rented.AsSpan(0, Room);
+                    int Count = Handles.CopyLowestValues(Lowest);
+
+                    // The table grew past the room it was read for.
+                    if (Count > Room && (uint)Room < Wanted)
+                    {
+                        Room = (int)Math.Min(Wanted, (uint)Count);
+                        continue;
+                    }
+
+                    Lowest = Lowest.Slice(0, Math.Min(Count, Room));
+                    Lowest.Sort();
+                    if (!Lowest.IsEmpty && !Instance.WriteMemory(OutBufferPtr, MemoryMarshal.AsBytes(Lowest)))
+                        return NTSTATUS.STATUS_ACCESS_VIOLATION;
+
+                    SetReturnLength((uint)Lowest.Length * sizeof(uint));
+                    return NTSTATUS.STATUS_SUCCESS;
+                }
+                finally
+                {
+                    ArrayPool<uint>.Shared.Return(Rented);
                 }
             }
         }

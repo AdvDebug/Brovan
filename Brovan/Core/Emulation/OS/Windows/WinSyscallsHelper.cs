@@ -3500,7 +3500,12 @@ namespace Brovan.Core.Emulation.OS.Windows
             return Parent.ShadowPath + "\\" + LeafName;
         }
 
-        internal HeldHandle Hold(IHandleObject Object, AccessMask Access) => new HeldHandle(OpenObjectHandle(Object, Access).Handle, Object, Access);
+        internal HeldHandle Hold(IHandleObject Object, AccessMask Access)
+        {
+            ulong Handle = OpenObjectHandle(Object, Access).Handle;
+            HandleManager.MarkHeld(Handle);
+            return new HeldHandle(Handle, Object, Access);
+        }
 
         // A handle value the guest closed can name another object by now.
         internal bool StillHolds(in HeldHandle Held)

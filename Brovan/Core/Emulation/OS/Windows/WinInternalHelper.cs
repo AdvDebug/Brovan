@@ -91,6 +91,9 @@ namespace Brovan.Core.Emulation.OS.Windows
         public IHandleObject Object;
         public AccessMask Permissions;
         public ObjectHandleFlags Flags;
+
+        // A handle Brovan keeps for itself, as WinSysHelper.Hold opens one. It is no handle of the guest.
+        public bool Held;
     }
 
     internal readonly record struct HeldHandle(ulong Handle, IHandleObject Object, AccessMask Access);
@@ -127,6 +130,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         private ulong NextHandle = 0x40;
         private ulong HandleExtent = 0x400;
         private readonly Dictionary<ulong, HandleEntry> HandleTable = new();
+        private int HeldCount;
         private readonly Dictionary<string, List<ulong>> ObjectIdToHandles = new();
         private readonly BinaryEmulator Emulator;
         private readonly RankedLock TableLock;
@@ -379,7 +383,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             LastHandle = false;
             if (!TryGetEntry(Handle, out ulong Key, out Entry))
                 return false;
-            LastHandle = RemoveLocked(Key, Entry.Object);
+            LastHandle = RemoveLocked(Key, Entry);
             return true;
         }
 
@@ -403,14 +407,27 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return Removal.Changed;
             if ((Entry.Flags & ObjectHandleFlags.ProtectFromClose) != 0)
                 return Removal.Protected;
-            LastHandle = RemoveLocked(Key, Entry.Object);
+            LastHandle = RemoveLocked(Key, Entry);
             return Removal.Removed;
         }
 
-        private bool RemoveLocked(ulong Key, IHandleObject Object)
+        private bool RemoveLocked(ulong Key, in HandleEntry Entry)
         {
             HandleTable.Remove(Key);
-            return HandleIndex.Remove(ObjectIdToHandles, HandleTable, Object, Object.ObjectId, Key);
+            if (Entry.Held)
+                HeldCount--;
+            return HandleIndex.Remove(ObjectIdToHandles, HandleTable, Entry.Object, Entry.Object.ObjectId, Key);
+        }
+
+        public bool MarkHeld(ulong Handle)
+        {
+            using RankedLock.Scope TableScope = TableLock.EnterScope();
+            if (!TryGetEntry(Handle, out ulong Key, out HandleEntry Entry) || Entry.Held)
+                return false;
+            Entry.Held = true;
+            HandleTable[Key] = Entry;
+            HeldCount++;
+            return true;
         }
 
         public List<KeyValuePair<ulong, IHandleObject>> SnapshotHandles()
@@ -431,13 +448,69 @@ namespace Brovan.Core.Emulation.OS.Windows
             }
         }
 
+        // The guest's handles, as CopyLowestValues lists them.
         public int Count
         {
             get
             {
                 using RankedLock.Scope TableScope = TableLock.EnterScope();
-                return HandleTable.Count;
+                return HandleTable.Count - HeldCount;
             }
+        }
+
+        // The lowest values of the guest's handles, as many as Lowest holds, in no order and in one take of the table
+        // lock. Returns how many handles the guest has.
+        public int CopyLowestValues(Span<uint> Lowest)
+        {
+            using RankedLock.Scope TableScope = TableLock.EnterScope();
+            int Kept = 0;
+            foreach (KeyValuePair<ulong, HandleEntry> Pair in HandleTable)
+            {
+                if (!Pair.Value.Held)
+                    KeepLowest(Lowest, ref Kept, (uint)Pair.Key);
+            }
+
+            return HandleTable.Count - HeldCount;
+        }
+
+        // Lowest[0..Kept) is a heap with its highest value first, so a table costs one pass and no more room than the
+        // values asked for.
+        internal static void KeepLowest(Span<uint> Lowest, ref int Kept, uint Value)
+        {
+            if (Kept < Lowest.Length)
+            {
+                int Slot = Kept++;
+                while (Slot > 0)
+                {
+                    int Parent = (Slot - 1) / 2;
+                    if (Lowest[Parent] >= Value)
+                        break;
+                    Lowest[Slot] = Lowest[Parent];
+                    Slot = Parent;
+                }
+
+                Lowest[Slot] = Value;
+                return;
+            }
+
+            if (Kept == 0 || Value >= Lowest[0])
+                return;
+
+            int Hole = 0;
+            while (true)
+            {
+                int Child = Hole * 2 + 1;
+                if (Child >= Kept)
+                    break;
+                if (Child + 1 < Kept && Lowest[Child + 1] > Lowest[Child])
+                    Child++;
+                if (Lowest[Child] <= Value)
+                    break;
+                Lowest[Hole] = Lowest[Child];
+                Hole = Child;
+            }
+
+            Lowest[Hole] = Value;
         }
 
         public bool HandleExists(ulong Handle)
