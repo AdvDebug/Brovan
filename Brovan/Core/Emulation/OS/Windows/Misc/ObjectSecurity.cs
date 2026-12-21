@@ -10,6 +10,10 @@ namespace Brovan.Core.Emulation.OS.Windows
         // the rest of its entry.
         internal const int MaxDescriptorBytes = GuestSessionMailbox.MaxPayloadBytes / 2;
 
+        // The longest default DACL a token may hold: one that a descriptor still has room for beside the header and the
+        // longest owner and group. The token form takes more in a field.
+        internal const int MaxDefaultDaclBytes = MaxDescriptorBytes - NtAccessCheck.SelfRelativeHeaderSize - 2 * NtQueryInformationToken.MaxSidLength;
+
         private const uint RefusedByDuplicate = 0x0CE00000;
         private const uint AccessSystemSecurity = 0x01000000;
 
@@ -124,17 +128,20 @@ namespace Brovan.Core.Emulation.OS.Windows
         internal static bool IsKeepable(ReadOnlySpan<byte> Descriptor)
         {
             return NtAccessCheck.TryParseSelfRelative(Descriptor, out NtAccessCheck.Descriptor Parts)
-                && !Parts.Owner.IsEmpty && !Parts.Group.IsEmpty && Parts.DaclPresent && Parts.Sacl.IsEmpty;
+                && !Parts.Owner.IsEmpty && !Parts.Group.IsEmpty && Parts.Sacl.IsEmpty;
         }
 
         // NT gives a new object the owner and the primary group of the creator's token when its descriptor names none, and
-        // the token's default DACL when it has no DACL part (SeAssignSecurity). The SACL is not kept.
+        // the token's default DACL when it has no DACL part (SeAssignSecurity). A token with no default DACL leaves the
+        // object with no DACL part. The SACL is not kept.
         internal static NTSTATUS Compose(in NtAccessCheck.Descriptor Captured, WinToken Token, in GENERIC_MAPPING Mapping, out byte[] Descriptor)
         {
             Descriptor = Array.Empty<byte>();
             ReadOnlySpan<byte> Owner = Captured.Owner.IsEmpty ? NtQueryInformationToken.OwnerOf(Token) : Captured.Owner;
             ReadOnlySpan<byte> Group = Captured.Group.IsEmpty ? NtQueryInformationToken.PrimaryGroupOf(Token) : Captured.Group;
-            ReadOnlySpan<byte> Dacl = Captured.DaclPresent ? Captured.Dacl : NtQuerySecurityObject.DaclOf(Token, Mapping);
+            byte[] Default = Captured.DaclPresent ? null : NtQuerySecurityObject.DaclOf(Token, Mapping);
+            ReadOnlySpan<byte> Dacl = Captured.DaclPresent ? Captured.Dacl : Default;
+            ushort Control = Captured.DaclPresent || Default != null ? NtAccessCheck.SeDaclPresent : (ushort)0;
 
             int OwnerOffset = NtAccessCheck.SelfRelativeHeaderSize;
             int GroupOffset = OwnerOffset + Owner.Length;
@@ -144,7 +151,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return NTSTATUS.STATUS_INSUFFICIENT_RESOURCES;
 
             byte[] Buffer = new byte[Length];
-            NtAccessCheck.WriteSelfRelativeHeader(Buffer, NtAccessCheck.SeDaclPresent, OwnerOffset, GroupOffset, Dacl.IsEmpty ? 0 : DaclOffset);
+            NtAccessCheck.WriteSelfRelativeHeader(Buffer, Control, OwnerOffset, GroupOffset, Dacl.IsEmpty ? 0 : DaclOffset);
             Owner.CopyTo(Buffer.AsSpan(OwnerOffset));
             Group.CopyTo(Buffer.AsSpan(GroupOffset));
             Dacl.CopyTo(Buffer.AsSpan(DaclOffset));

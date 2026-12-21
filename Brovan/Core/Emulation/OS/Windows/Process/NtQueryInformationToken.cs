@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using System.Buffers.Binary;
 using System.Collections.Immutable;
 using System.Runtime.CompilerServices;
@@ -79,9 +80,13 @@ namespace Brovan.Core.Emulation.OS.Windows
         internal const uint SystemIntegrityRid = 0x4000;
 
         internal const byte SidRevision = 1;
+        // An array of this size or more lands on the large object heap, so it comes from the pool.
+        private const uint LargeObjectThreshold = 85000;
+
         internal const int MaxSubAuthorities = 15;
         internal const int MaxSidLength = 8 + 4 * MaxSubAuthorities;
         internal const byte AppPackageAuthority = 15;
+        internal const byte LabelAuthority = 16;
         internal const uint AppPackageBaseRid = 2;
         internal const uint AppCapabilityBaseRid = 3;
 
@@ -116,8 +121,8 @@ namespace Brovan.Core.Emulation.OS.Windows
         internal static readonly byte[] AllRestrictedApplicationPackagesSid = BuildSid(15, 2, 2);
         private static readonly byte[][] LabelSids =
         {
-            BuildSid(16, UntrustedIntegrityRid), BuildSid(16, LowIntegrityRid), BuildSid(16, MediumIntegrityRid), BuildSid(16, HighIntegrityRid),
-            BuildSid(16, SystemIntegrityRid),
+            BuildSid(LabelAuthority, UntrustedIntegrityRid), BuildSid(LabelAuthority, LowIntegrityRid), BuildSid(LabelAuthority, MediumIntegrityRid),
+            BuildSid(LabelAuthority, HighIntegrityRid), BuildSid(LabelAuthority, SystemIntegrityRid),
         };
 
         // A native token lists its groups in this order, with the integrity label last.
@@ -224,6 +229,10 @@ namespace Brovan.Core.Emulation.OS.Windows
                 ReturnLengthPtr = (uint)Instance.WinHelper.GetArg(4);
             }
 
+            // NT: WOW64 refuses this class for an x86 caller before the kernel sees the call (build 26300).
+            if (!Is64 && (TOKEN_INFORMATION_CLASS)TokenInformationClass == TOKEN_INFORMATION_CLASS.TokenIsRestricted)
+                return NTSTATUS.STATUS_INVALID_INFO_CLASS;
+
             if (ReturnLengthPtr != 0 && !Instance.IsRegionMapped(ReturnLengthPtr, 4))
                 return NTSTATUS.STATUS_ACCESS_VIOLATION;
 
@@ -272,6 +281,17 @@ namespace Brovan.Core.Emulation.OS.Windows
                     return NTSTATUS.STATUS_ACCESS_VIOLATION;
 
                 return NTSTATUS.STATUS_SUCCESS;
+            }
+
+            NTSTATUS WriteByteInfo(byte Value)
+            {
+                const uint RequiredSize = 1;
+                WriteReturnLength(RequiredSize);
+
+                if (TokenInformationLength < RequiredSize)
+                    return NTSTATUS.STATUS_BUFFER_TOO_SMALL;
+
+                return Instance._emulator.WriteMemory(TokenInformation, Value) ? NTSTATUS.STATUS_SUCCESS : NTSTATUS.STATUS_ACCESS_VIOLATION;
             }
 
             NTSTATUS WriteEmptyCountedInfo() => WriteUInt32Info(0);
@@ -367,24 +387,31 @@ namespace Brovan.Core.Emulation.OS.Windows
                 if (TokenInformationLength < RequiredSize)
                     return NTSTATUS.STATUS_BUFFER_TOO_SMALL;
 
-                Span<byte> Buffer = Instance.WinHelper.Shared.GetSpan(RequiredSize);
-                Buffer.Slice(0, (int)SidOffset).Clear();
-                BinaryPrimitives.WriteUInt32LittleEndian(Buffer, (uint)Count);
-
-                for (int Index = 0; Index < Count; Index++)
+                // The restricting SIDs of a token can need more than the shared buffer should grow to.
+                byte[] Rented = RequiredSize >= LargeObjectThreshold ? ArrayPool<byte>.Shared.Rent((int)RequiredSize) : null;
+                try
                 {
-                    int Entry = (int)(ArrayOffset + EntrySize * (uint)Index);
-                    ReadOnlySpan<byte> Sid = Sids.IsDefault ? Groups[Index].Sid : Sids[Index].AsSpan();
-                    WritePointer(Buffer, Entry, TokenInformation + SidOffset);
-                    BinaryPrimitives.WriteUInt32LittleEndian(Buffer.Slice(Entry + (int)PointerSize, 4), Sids.IsDefault ? Groups[Index].Attributes : SidAttributes);
-                    Sid.CopyTo(Buffer.Slice((int)SidOffset));
-                    SidOffset += (uint)Sid.Length;
+                    Span<byte> Buffer = Rented != null ? Rented.AsSpan(0, (int)RequiredSize) : Instance.WinHelper.Shared.GetSpan(RequiredSize);
+                    Buffer.Slice(0, (int)SidOffset).Clear();
+                    BinaryPrimitives.WriteUInt32LittleEndian(Buffer, (uint)Count);
+
+                    for (int Index = 0; Index < Count; Index++)
+                    {
+                        int Entry = (int)(ArrayOffset + EntrySize * (uint)Index);
+                        ReadOnlySpan<byte> Sid = Sids.IsDefault ? Groups[Index].Sid : Sids[Index].AsSpan();
+                        WritePointer(Buffer, Entry, TokenInformation + SidOffset);
+                        BinaryPrimitives.WriteUInt32LittleEndian(Buffer.Slice(Entry + (int)PointerSize, 4), Sids.IsDefault ? Groups[Index].Attributes : SidAttributes);
+                        Sid.CopyTo(Buffer.Slice((int)SidOffset));
+                        SidOffset += (uint)Sid.Length;
+                    }
+
+                    return Instance.WriteMemory(TokenInformation, Buffer.Slice(0, (int)RequiredSize)) ? NTSTATUS.STATUS_SUCCESS : NTSTATUS.STATUS_ACCESS_VIOLATION;
                 }
-
-                if (!Instance.WriteMemory(TokenInformation, Buffer.Slice(0, (int)RequiredSize)))
-                    return NTSTATUS.STATUS_ACCESS_VIOLATION;
-
-                return NTSTATUS.STATUS_SUCCESS;
+                finally
+                {
+                    if (Rented != null)
+                        ArrayPool<byte>.Shared.Return(Rented);
+                }
             }
 
             switch ((TOKEN_INFORMATION_CLASS)TokenInformationClass)
@@ -409,6 +436,8 @@ namespace Brovan.Core.Emulation.OS.Windows
                     }
 
                 case TOKEN_INFORMATION_CLASS.TokenRestrictedSids:
+                    return Token.IsRestricted ? WriteSidGroupsInfo(default, Token.RestrictedSids, SeGroupStandard) : WriteEmptyCountedInfo();
+
                 case TOKEN_INFORMATION_CLASS.TokenDeviceGroups:
                 case TOKEN_INFORMATION_CLASS.TokenRestrictedDeviceGroups:
                     return WriteEmptyCountedInfo();
@@ -436,7 +465,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                     return WritePointedInfo(PrimaryGroupOf(Token));
 
                 case TOKEN_INFORMATION_CLASS.TokenDefaultDacl:
-                    return WritePointedInfo(DefaultDaclOf(Token));
+                    return DefaultDaclOf(Token) is { } DefaultDacl ? WritePointedInfo(DefaultDacl) : WritePointerOnlyInfo();
 
                 case TOKEN_INFORMATION_CLASS.TokenProcessTrustLevel:
                     return WritePointerOnlyInfo();
@@ -500,11 +529,16 @@ namespace Brovan.Core.Emulation.OS.Windows
                         return NTSTATUS.STATUS_SUCCESS;
                     }
 
+                // NT: one byte. The limited half of a logon has it from the filter that made it.
                 case TOKEN_INFORMATION_CLASS.TokenHasRestrictions:
+                    return WriteByteInfo((byte)(Token.Filtered || ElevationTypeOf(Token) == ElevationTypeLimited ? 1 : 0));
+
+                case TOKEN_INFORMATION_CLASS.TokenIsRestricted:
+                    return WriteUInt32Info(Token.IsRestricted || Token.WriteRestricted ? 1u : 0u);
+
                 case TOKEN_INFORMATION_CLASS.TokenVirtualizationAllowed:
                 case TOKEN_INFORMATION_CLASS.TokenVirtualizationEnabled:
                 case TOKEN_INFORMATION_CLASS.TokenUIAccess:
-                case TOKEN_INFORMATION_CLASS.TokenIsRestricted:
                 case TOKEN_INFORMATION_CLASS.TokenSandBoxInert:
                 case TOKEN_INFORMATION_CLASS.TokenChildProcessFlags:
                 case TOKEN_INFORMATION_CLASS.TokenIsLessPrivilegedAppContainer:
@@ -540,7 +574,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                     return WriteUInt32Info(Token.SessionId);
 
                 case TOKEN_INFORMATION_CLASS.TokenElevation:
-                    return WriteUInt32Info(Token.IsElevated ? 1u : 0u);
+                    return WriteUInt32Info(HoldsElevation(Token) ? 1u : 0u);
 
                 case TOKEN_INFORMATION_CLASS.TokenBnoIsolation:
                     {
@@ -590,7 +624,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                     }
 
                 case TOKEN_INFORMATION_CLASS.TokenUser:
-                    return WriteSidAndAttributesInfo(UserSidOf(Token), 0);
+                    return WriteSidAndAttributesInfo(UserSidOf(Token), Token.UserAttributes);
 
                 case TOKEN_INFORMATION_CLASS.TokenIntegrityLevel:
                     {
@@ -719,6 +753,42 @@ namespace Brovan.Core.Emulation.OS.Windows
         private const uint ElevationTypeFull = 2;
         private const uint ElevationTypeLimited = 3;
 
+        // NT: SepGetTokenElevation and RtlIsElevatedRid, build 26300. A token is elevated by what it holds: one of these
+        // privileges, or a user or group that is neither deny only nor the label, whose first subauthority is outside
+        // 80 to 111 and whose last one is one of these RIDs.
+        private const ulong ElevatedPrivileges = 0x1120160684;
+        private const uint FirstUnelevatedAuthority = 80;
+        private const uint LastUnelevatedAuthority = 111;
+
+        private static readonly uint[] ElevatedRids =
+        {
+            0x200, 0x204, 0x209, 0x1F2, 0x205, 0x206, 0x207, 0x208, 0x220, 0x223, 0x224, 0x225, 0x226, 0x227, 0x229, 0x22A, 0x22C, 0x239, 0x72,
+        };
+
+        internal static bool HoldsElevation(WinToken Token)
+        {
+            TokenRevision Revision = Token.Revision;
+            if ((Revision.Masks.Present & ElevatedPrivileges) != 0 || IsElevated(UserSidOf(Token), Token.UserAttributes))
+                return true;
+
+            foreach (TokenGroup Group in GroupsOf(Token, Revision))
+            {
+                if (IsElevated(Group.Sid, Group.Attributes))
+                    return true;
+            }
+
+            return false;
+        }
+
+        private static bool IsElevated(ReadOnlySpan<byte> Sid, uint Attributes)
+        {
+            if ((Attributes & (GroupOverlay.AttributeUseForDenyOnly | GroupOverlay.AttributeIntegrity)) != 0 || Sid[1] == 0)
+                return false;
+
+            uint First = SubAuthority(Sid, 0);
+            return (First < FirstUnelevatedAuthority || First > LastUnelevatedAuthority) && ElevatedRids.AsSpan().Contains(SubAuthority(Sid, Sid[1] - 1));
+        }
+
         private static uint ElevationTypeOf(WinToken Token)
         {
             return KindOf(Token) switch
@@ -780,29 +850,49 @@ namespace Brovan.Core.Emulation.OS.Windows
                 && UserSidOf(Server).AsSpan().SequenceEqual(UserSidOf(Client));
         }
 
-        internal static uint IntegrityRidOf(WinToken Token) => IntegrityRidOf(KindOf(Token), Token.IsAppContainer);
+        internal static uint IntegrityRidOf(WinToken Token) => Token.Revision.IntegrityRid;
 
-        internal static byte[] LabelSidOf(uint IntegrityRid) => LabelSids[IntegrityRid >> 12];
+        internal static uint LogonIntegrityRidOf(WinToken Token) => LogonIntegrityRidOf(Token.User, Token.IsAppContainer);
+
+        internal static uint LogonIntegrityRidOf(User User, bool AppContainer) => IntegrityRidOf(KindOf(User), AppContainer);
+
+        internal static byte[] LabelSidOf(uint IntegrityRid)
+            => (IntegrityRid & 0xFFF) == 0 && IntegrityRid >> 12 < LabelSids.Length ? LabelSids[IntegrityRid >> 12] : BuildSid(LabelAuthority, IntegrityRid);
 
         internal static TokenGroup[] GroupsOf(WinToken Token) => GroupsOf(Token, Token.Revision);
 
-        internal static TokenGroup[] GroupsOf(WinToken Token, TokenRevision Revision) => Revision.Groups?.List ?? BaseGroupsOf(Token);
+        // The label among the groups is the one the base set of the kind has, so a revision with another level lists its own.
+        internal static TokenGroup[] GroupsOf(WinToken Token, TokenRevision Revision)
+        {
+            TokenGroup[] Groups = Revision.Groups?.List ?? BaseGroupsOf(Token);
+            int Label = LabelIndex(Groups);
+            if (Label < 0 || SubAuthority(Groups[Label].Sid, 0) == Revision.IntegrityRid)
+                return Groups;
+
+            return Revision.Relabel(Groups, Label);
+        }
 
         internal static TokenGroup[] BaseGroupsOf(WinToken Token) => BaseGroupsOf(Token.User, Token.IsAppContainer, Token.ServiceLogon);
 
         internal static TokenGroup[] BaseGroupsOf(User User, bool AppContainer, ServiceLogon ServiceLogon)
             => ServiceLogon?.Groups ?? GroupSets[GroupSetIndex(KindOf(User), AppContainer)];
 
+        private static int LabelIndex(TokenGroup[] Groups)
+        {
+            for (int Index = 0; Index < Groups.Length; Index++)
+            {
+                if ((Groups[Index].Attributes & SeGroupIntegrity) == SeGroupIntegrity)
+                    return Index;
+            }
+
+            return -1;
+        }
+
         // NT: SepCopyTokenIntegrity reports the label group as it stands, attributes included.
         private static TokenGroup LabelOf(TokenGroup[] Groups)
         {
-            foreach (TokenGroup Group in Groups)
-            {
-                if ((Group.Attributes & SeGroupIntegrity) == SeGroupIntegrity)
-                    return Group;
-            }
-
-            return new TokenGroup(LabelSidOf(UntrustedIntegrityRid), SeGroupIntegrity);
+            int Label = LabelIndex(Groups);
+            return Label < 0 ? new TokenGroup(LabelSidOf(UntrustedIntegrityRid), SeGroupIntegrity) : Groups[Label];
         }
 
         // NT: the SYSTEM token is owned by Administrators (SeMakeSystemToken), as is the full half of an administrator, and a
@@ -812,10 +902,11 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (Token.ServiceLogon != null || (Token.User != User.System && !Token.IsElevated))
                 return UserSidOf(Token);
 
+            // NT: a filter that denies the group that owns makes the user the owner (SepFilterToken, build 26300).
             foreach (TokenGroup Group in GroupsOf(Token))
             {
                 if (Group.Sid.AsSpan().SequenceEqual(AdministratorsSid))
-                    return AdministratorsSid;
+                    return (Group.Attributes & SeGroupUseForDenyOnly) == 0 ? AdministratorsSid : UserSidOf(Token);
             }
 
             return UserSidOf(Token);
@@ -861,7 +952,10 @@ namespace Brovan.Core.Emulation.OS.Windows
             return Aces;
         }
 
-        internal static byte[] DefaultDaclOf(WinToken Token) => NtAccessCheck.BuildAcl(DefaultAcesOf(Token));
+        internal static byte[] LogonDefaultDaclOf(WinToken Token) => NtAccessCheck.BuildAcl(DefaultAcesOf(Token));
+
+        // Null for a token with no default DACL. The array is the revision's own, so a caller that changes it copies it first.
+        internal static byte[] DefaultDaclOf(WinToken Token) => Token.Revision.DefaultDacl;
 
         internal static ulong AuthenticationIdOf(WinToken Token)
         {

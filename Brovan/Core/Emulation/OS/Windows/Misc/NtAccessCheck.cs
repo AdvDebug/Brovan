@@ -1,5 +1,6 @@
 using System;
 using System.Buffers.Binary;
+using System.Collections.Immutable;
 using System.Runtime.InteropServices;
 using Brovan.Core.Helpers;
 using static Brovan.Core.Emulation.OS.Windows.NtQueryInformationToken;
@@ -138,28 +139,45 @@ namespace Brovan.Core.Emulation.OS.Windows
             }
         }
 
+        // The SIDs one pass of the check matches: the user and the groups of a token, or its restricting SIDs alone.
         private ref struct Identity
         {
-            internal readonly byte[] User;
-            internal readonly TokenGroup[] Groups;
             internal readonly WinToken Token;
+            private readonly byte[] User;
+            private readonly TokenGroup[] Groups;
             private readonly ReadOnlySpan<byte> OwnerSid;
             private bool? Owner;
 
-            internal Identity(byte[] User, TokenGroup[] Groups, WinToken Token, ReadOnlySpan<byte> OwnerSid)
+            private Identity(WinToken Token, byte[] User, TokenGroup[] Groups, ReadOnlySpan<byte> OwnerSid)
             {
+                this.Token = Token;
                 this.User = User;
                 this.Groups = Groups;
-                this.Token = Token;
                 this.OwnerSid = OwnerSid;
             }
+
+            internal static Identity Of(WinToken Token, ReadOnlySpan<byte> OwnerSid) => new Identity(Token, UserSidOf(Token), GroupsOf(Token), OwnerSid);
+
+            internal static Identity RestrictingOf(WinToken Token, ReadOnlySpan<byte> OwnerSid) => new Identity(Token, null, null, OwnerSid);
 
             internal bool IsOwner() => Owner ??= Contains(OwnerSid, AllowGroups);
 
             internal readonly bool Contains(scoped ReadOnlySpan<byte> Sid, uint GroupAttributes)
             {
+                if (User == null)
+                {
+                    foreach (ImmutableArray<byte> Restricting in Token.RestrictedSids)
+                    {
+                        if (Sid.SequenceEqual(Restricting.AsSpan()))
+                            return true;
+                    }
+
+                    return false;
+                }
+
+                // NT: a user that a filter denied matches as a deny-only group does.
                 if (Sid.SequenceEqual(User))
-                    return true;
+                    return (Token.UserAttributes & SeGroupUseForDenyOnly) == 0 || (GroupAttributes & SeGroupUseForDenyOnly) != 0;
 
                 foreach (TokenGroup Group in Groups)
                 {
@@ -284,17 +302,21 @@ namespace Brovan.Core.Emulation.OS.Windows
             in GENERIC_MAPPING Mapping, in Label Integrity, out uint Granted)
         {
             bool Maximum = (Desired & MaximumAllowed) != 0;
-            Identity Client = new Identity(UserSidOf(Token), GroupsOf(Token), Token, Captured.Owner);
-            Granted = 0;
-            if ((Desired & (MaximumAllowed | OwnerImpliedRights)) != 0 && Client.IsOwner() && !OwnerRightsAcePresent(Captured.Dacl))
+            Identity Client = Identity.Of(Token, Captured.Owner);
+            NTSTATUS AccessStatus = GrantTo(Captured, ref Client, Self, Desired, Mapping.GenericAll, out Granted, out bool PackageMatched);
+
+            // NT: a restricted token gets a right only when its restricting SIDs are granted it as well, with the owner's
+            // rights only for an owner among them.
+            if (AccessStatus == NTSTATUS.STATUS_SUCCESS && Token.IsRestricted)
             {
-                Granted = Maximum ? OwnerImpliedRights : Desired & OwnerImpliedRights;
-                Desired &= ~OwnerImpliedRights;
-                if (Desired == 0 && !Token.IsAppContainer)
-                    return NTSTATUS.STATUS_SUCCESS;
+                Identity Restricting = Identity.RestrictingOf(Token, Captured.Owner);
+                AccessStatus = GrantTo(Captured, ref Restricting, Self, Desired, Mapping.GenericAll, out uint Second, out bool SecondMatched);
+                Granted &= Second;
+                PackageMatched &= SecondMatched;
+                if (AccessStatus == NTSTATUS.STATUS_SUCCESS && Granted == 0)
+                    AccessStatus = NTSTATUS.STATUS_ACCESS_DENIED;
             }
 
-            NTSTATUS AccessStatus = EvaluateDacl(Captured, ref Client, Self, Desired, Mapping.GenericAll, ref Granted, out bool PackageMatched);
             if (AccessStatus == NTSTATUS.STATUS_SUCCESS)
             {
                 bool LabelOverridden = Integrity.PackageMayOverride && PackageMatched;
@@ -311,6 +333,23 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (AccessStatus != NTSTATUS.STATUS_SUCCESS)
                 Granted = 0;
             return AccessStatus;
+        }
+
+        // One pass: what the owner has by owning, then the DACL.
+        private static NTSTATUS GrantTo(in Descriptor Captured, ref Identity Client, scoped ReadOnlySpan<byte> Self, uint Desired, uint MapAll,
+            out uint Granted, out bool PackageMatched)
+        {
+            Granted = 0;
+            PackageMatched = false;
+            if ((Desired & (MaximumAllowed | OwnerImpliedRights)) != 0 && Client.IsOwner() && !OwnerRightsAcePresent(Captured.Dacl))
+            {
+                Granted = (Desired & MaximumAllowed) != 0 ? OwnerImpliedRights : Desired & OwnerImpliedRights;
+                Desired &= ~OwnerImpliedRights;
+                if (Desired == 0 && !Client.Token.IsAppContainer)
+                    return NTSTATUS.STATUS_SUCCESS;
+            }
+
+            return EvaluateDacl(Captured, ref Client, Self, Desired, MapAll, ref Granted, out PackageMatched);
         }
 
         private static NTSTATUS Finish(WinSysHelper Helper, ulong GrantedAccessPtr, ulong AccessStatusPtr, uint Granted, NTSTATUS AccessStatus)
@@ -661,7 +700,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             return NTSTATUS.STATUS_SUCCESS;
         }
 
-        private static NTSTATUS ReadSid(BinaryEmulator Instance, ulong SidPtr, Span<byte> Buffer, out ReadOnlySpan<byte> Sid)
+        internal static NTSTATUS ReadSid(BinaryEmulator Instance, ulong SidPtr, Span<byte> Buffer, out ReadOnlySpan<byte> Sid)
         {
             Sid = default;
             NTSTATUS Status = SidSize(Instance, SidPtr, out int Size);
@@ -672,7 +711,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             return Instance.ReadMemory(SidPtr, Buffer.Slice(0, Size)) ? NTSTATUS.STATUS_SUCCESS : NTSTATUS.STATUS_ACCESS_VIOLATION;
         }
 
-        private static NTSTATUS AclSize(BinaryEmulator Instance, ulong AclPtr, out int Size)
+        internal static NTSTATUS AclSize(BinaryEmulator Instance, ulong AclPtr, out int Size)
         {
             Size = 0;
             Span<byte> Head = stackalloc byte[AclHeaderSize];
@@ -682,7 +721,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             return Size < AclHeaderSize ? NTSTATUS.STATUS_INVALID_ACL : NTSTATUS.STATUS_SUCCESS;
         }
 
-        private static bool AclIsValid(ReadOnlySpan<byte> Acl)
+        internal static bool AclIsValid(ReadOnlySpan<byte> Acl)
         {
             if (Acl.IsEmpty)
                 return true;

@@ -6,8 +6,8 @@ namespace Brovan.Core.Emulation.OS.Windows
     // answers of the WOW64 thunk (whNtAdjustGroupsToken), which copies NewState first and converts PreviousState after.
     internal sealed class NtAdjustGroupsToken : IWinSyscall
     {
-        private const uint MaxEntries = 0x1000;
-        private const uint RefusedAttributes = 0x1FFFFF80;
+        internal const uint MaxEntries = 0x1000;
+        internal const uint RefusedAttributes = 0x1FFFFF80;
         private const uint Wow64EntrySize = 8;
 
         public NTSTATUS Handle(BinaryEmulator Instance)
@@ -144,7 +144,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 OldAttributes.Slice(0, ChangedCount), SidBytes) ? Status : NTSTATUS.STATUS_ACCESS_VIOLATION;
         }
 
-        private static NTSTATUS ReadCount(BinaryEmulator Instance, ulong NewState, out uint Count)
+        internal static NTSTATUS ReadCount(BinaryEmulator Instance, ulong NewState, out uint Count)
         {
             Span<byte> Raw = stackalloc byte[4];
             bool Read = ReadGuest(Instance, NewState, Raw);
@@ -165,32 +165,12 @@ namespace Brovan.Core.Emulation.OS.Windows
             Span<sbyte> Chosen, out int Matched)
         {
             Matched = 0;
-            if (Count > MaxEntries)
-                return NTSTATUS.STATUS_INVALID_PARAMETER;
-            if (Count == 0)
-                return NTSTATUS.STATUS_SUCCESS;
+            NTSTATUS Status = CaptureEntries(Instance, NewState, Count, Wow64, out Span<byte> Entries, out Span<byte> SubAuthorities);
+            if (Status != NTSTATUS.STATUS_SUCCESS)
+                return Status;
 
             int PointerSize = Wow64 ? 4 : 8;
             int EntrySize = PointerSize * 2;
-            int EntriesBytes = (int)Count * EntrySize;
-            Span<byte> Scratch = Instance.WinHelper.Shared.GetSpan((ulong)(EntriesBytes + (int)Count));
-            Span<byte> Entries = Scratch.Slice(0, EntriesBytes);
-            Span<byte> SubAuthorities = Scratch.Slice(EntriesBytes, (int)Count);
-            if (!ReadGuest(Instance, NewState + (ulong)PointerSize, Entries))
-                return NTSTATUS.STATUS_ACCESS_VIOLATION;
-
-            for (int Entry = 0; Entry < Count; Entry++)
-            {
-                ulong Sid = SidPointer(Entries, Entry, PointerSize);
-                Span<byte> CountByte = SubAuthorities.Slice(Entry, 1);
-                if (!ReadGuest(Instance, Sid + 1, CountByte))
-                    return NTSTATUS.STATUS_ACCESS_VIOLATION;
-                if (CountByte[0] > NtQueryInformationToken.MaxSubAuthorities)
-                    return NTSTATUS.STATUS_INVALID_SID;
-                if ((Sid & 3) != 0)
-                    return NTSTATUS.STATUS_DATATYPE_MISALIGNMENT;
-            }
-
             Span<byte> Copy = stackalloc byte[NtQueryInformationToken.MaxSidLength];
             for (int Entry = 0; Entry < Count; Entry++)
             {
@@ -198,13 +178,9 @@ namespace Brovan.Core.Emulation.OS.Windows
                 if ((Attributes & RefusedAttributes) != 0)
                     return NTSTATUS.STATUS_INVALID_PARAMETER;
 
-                ulong Sid = SidPointer(Entries, Entry, PointerSize);
-                Span<byte> Owned = Copy.Slice(0, 8 + 4 * SubAuthorities[Entry]);
-                Owned[1] = SubAuthorities[Entry];
-                if (!ReadGuest(Instance, Sid, Owned.Slice(0, 1)) || !ReadGuest(Instance, Sid + 2, Owned.Slice(2)))
-                    return NTSTATUS.STATUS_ACCESS_VIOLATION;
-                if (!NtQueryInformationToken.IsValidSid(Owned))
-                    return NTSTATUS.STATUS_INVALID_SID;
+                Status = CaptureSid(Instance, Entries, Entry, Wow64, SubAuthorities[Entry], Copy, out Span<byte> Owned);
+                if (Status != NTSTATUS.STATUS_SUCCESS)
+                    return Status;
 
                 for (int Group = 0; Group < Groups.Length; Group++)
                 {
@@ -220,8 +196,55 @@ namespace Brovan.Core.Emulation.OS.Windows
             return NTSTATUS.STATUS_SUCCESS;
         }
 
+        // The first pass of the capture over a SID_AND_ATTRIBUTES array of the guest's width: the entries, and for each SID
+        // its sub-authority count. Both are in the worker's shared buffer.
+        internal static NTSTATUS CaptureEntries(BinaryEmulator Instance, ulong List, uint Count, bool Wow64, out Span<byte> Entries, out Span<byte> SubAuthorities)
+        {
+            Entries = default;
+            SubAuthorities = default;
+            if (Count > MaxEntries)
+                return NTSTATUS.STATUS_INVALID_PARAMETER;
+            if (Count == 0)
+                return NTSTATUS.STATUS_SUCCESS;
+
+            int PointerSize = Wow64 ? 4 : 8;
+            int EntriesBytes = (int)Count * PointerSize * 2;
+            Span<byte> Scratch = Instance.WinHelper.Shared.GetSpan((ulong)(EntriesBytes + (int)Count));
+            Entries = Scratch.Slice(0, EntriesBytes);
+            SubAuthorities = Scratch.Slice(EntriesBytes, (int)Count);
+            if (!ReadGuest(Instance, List + (ulong)PointerSize, Entries))
+                return NTSTATUS.STATUS_ACCESS_VIOLATION;
+
+            for (int Entry = 0; Entry < Count; Entry++)
+            {
+                ulong Sid = SidPointer(Entries, Entry, PointerSize);
+                Span<byte> CountByte = SubAuthorities.Slice(Entry, 1);
+                if (!ReadGuest(Instance, Sid + 1, CountByte))
+                    return NTSTATUS.STATUS_ACCESS_VIOLATION;
+                if (CountByte[0] > NtQueryInformationToken.MaxSubAuthorities)
+                    return NTSTATUS.STATUS_INVALID_SID;
+                if ((Sid & 3) != 0)
+                    return NTSTATUS.STATUS_DATATYPE_MISALIGNMENT;
+            }
+
+            return NTSTATUS.STATUS_SUCCESS;
+        }
+
+        // The second pass, for one entry: its SID, read at the length the first pass found, into Copy.
+        internal static NTSTATUS CaptureSid(BinaryEmulator Instance, ReadOnlySpan<byte> Entries, int Entry, bool Wow64, byte SubAuthorityCount, Span<byte> Copy,
+            out Span<byte> Owned)
+        {
+            ulong Sid = SidPointer(Entries, Entry, Wow64 ? 4 : 8);
+            Owned = Copy.Slice(0, NtQueryInformationToken.SidLength(SubAuthorityCount));
+            Owned[1] = SubAuthorityCount;
+            if (!ReadGuest(Instance, Sid, Owned.Slice(0, 1)) || !ReadGuest(Instance, Sid + 2, Owned.Slice(2)))
+                return NTSTATUS.STATUS_ACCESS_VIOLATION;
+
+            return NtQueryInformationToken.IsValidSid(Owned) ? NTSTATUS.STATUS_SUCCESS : NTSTATUS.STATUS_INVALID_SID;
+        }
+
         // A read the guest makes in NT faults on a page it cannot read, which ReadMemory does not check.
-        private static bool ReadGuest(BinaryEmulator Instance, ulong Address, Span<byte> Data)
+        internal static bool ReadGuest(BinaryEmulator Instance, ulong Address, Span<byte> Data)
             => (ulong)Data.Length == Instance.AccessibleLength(Address, (ulong)Data.Length, false) && Instance.ReadMemory(Address, Data);
 
         private static ulong SidPointer(ReadOnlySpan<byte> Entries, int Entry, int PointerSize)

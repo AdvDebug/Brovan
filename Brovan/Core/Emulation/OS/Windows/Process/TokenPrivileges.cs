@@ -83,8 +83,9 @@ namespace Brovan.Core.Emulation.OS.Windows
         }
     }
 
-    // One revision of the part of a token that can change: the privileges, the groups and the ModifiedId that NT keeps
-    // for both. A change publishes a new revision, so a reader that took one sees it whole.
+    // One revision of the part of a token that can change: the privileges, the groups, the integrity level, the default
+    // DACL and the ModifiedId that NT keeps for them. A change publishes a new revision, so a reader that took one sees
+    // it whole.
     internal sealed class TokenRevision
     {
         internal readonly PrivilegeMasks Masks;
@@ -93,16 +94,50 @@ namespace Brovan.Core.Emulation.OS.Windows
         // Null while the token has the base group set of its kind.
         internal readonly GroupOverlay Groups;
 
-        internal TokenRevision(PrivilegeMasks Masks, ulong ModifiedId, GroupOverlay Groups = null)
+        internal readonly uint IntegrityRid;
+
+        // Null for a token with no default DACL. The array is shared, so a reader copies it before it changes it.
+        internal readonly byte[] DefaultDacl;
+
+        private Relabelling Relabelled;
+
+        private sealed record Relabelling(TokenGroup[] Source, TokenGroup[] List);
+
+        internal TokenRevision(PrivilegeMasks Masks, ulong ModifiedId, GroupOverlay Groups, uint IntegrityRid, byte[] DefaultDacl)
         {
             this.Masks = Masks;
             this.ModifiedId = ModifiedId;
             this.Groups = Groups;
+            this.IntegrityRid = IntegrityRid;
+            this.DefaultDacl = DefaultDacl;
         }
 
-        internal TokenRevision WithMasks(PrivilegeMasks Masks, ulong ModifiedId) => new TokenRevision(Masks, ModifiedId, Groups);
+        internal TokenRevision WithMasks(PrivilegeMasks Masks, ulong ModifiedId) => new TokenRevision(Masks, ModifiedId, Groups, IntegrityRid, DefaultDacl);
 
-        internal TokenRevision WithGroups(GroupOverlay Groups, ulong ModifiedId) => new TokenRevision(Masks, ModifiedId, Groups);
+        internal TokenRevision WithGroups(GroupOverlay Groups, ulong ModifiedId) => new TokenRevision(Masks, ModifiedId, Groups, IntegrityRid, DefaultDacl);
+
+        internal TokenRevision WithIntegrity(uint IntegrityRid, ulong ModifiedId) => new TokenRevision(Masks, ModifiedId, Groups, IntegrityRid, DefaultDacl);
+
+        internal TokenRevision WithDefaultDacl(byte[] DefaultDacl, ulong ModifiedId) => new TokenRevision(Masks, ModifiedId, Groups, IntegrityRid, DefaultDacl);
+
+        // The two parts a logon decides, which a token has from its creation.
+        internal TokenRevision WithLogonParts(uint IntegrityRid, byte[] DefaultDacl) => new TokenRevision(Masks, ModifiedId, Groups, IntegrityRid, DefaultDacl);
+
+        // Source with the SID of its label entry replaced by the one of this revision's level. The list and the SID are
+        // built once for each source.
+        internal TokenGroup[] Relabel(TokenGroup[] Source, int Label)
+        {
+            Relabelling Kept = Volatile.Read(ref Relabelled);
+            if (Kept == null || Kept.Source != Source)
+            {
+                TokenGroup[] List = [.. Source];
+                List[Label] = List[Label] with { Sid = NtQueryInformationToken.LabelSidOf(IntegrityRid) };
+                Kept = new Relabelling(Source, List);
+                Volatile.Write(ref Relabelled, Kept);
+            }
+
+            return Kept.List;
+        }
     }
 
     // A token's groups once they differ from the base set of its kind: each entry is an index into that base set and the
@@ -117,6 +152,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         internal const uint AttributeEnabled = 0x4;
         internal const uint AttributeUseForDenyOnly = 0x10;
         internal const uint AttributeIntegrity = 0x20;
+        private const uint LowAttributes = 0xF;
         internal const uint EffectiveOnlyKeep = AttributeEnabled | AttributeUseForDenyOnly | AttributeIntegrity;
 
         private readonly byte[] Indexes;
@@ -196,8 +232,13 @@ namespace Brovan.Core.Emulation.OS.Windows
             return Count == Overlay.Count ? Overlay : Create(Base, Indexes.Slice(0, Count), Attributes.Slice(0, Count));
         }
 
-        // A state that NtAdjustGroupsToken and EffectiveOnly can reach from the base, in attributes and membership. The
-        // order is not checked.
+        // NT: a filter denies only a group that is neither deny only nor the label. It clears the low four bits, sets the
+        // deny-only bit and keeps the rest, such as the logon bits (SepFilterToken, build 26300).
+        internal static uint Denied(uint Attributes)
+            => (Attributes & (AttributeUseForDenyOnly | AttributeIntegrity)) != 0 ? Attributes : (Attributes & ~LowAttributes) | AttributeUseForDenyOnly;
+
+        // A state that NtAdjustGroupsToken, EffectiveOnly and a filter can reach from the base, in attributes and
+        // membership. The order is not checked.
         internal static bool IsReachable(TokenGroup[] Base, ReadOnlySpan<byte> Indexes, ReadOnlySpan<uint> Attributes)
         {
             if (Indexes.Length > Base.Length || Base.Length > MaxGroups)
@@ -212,6 +253,8 @@ namespace Brovan.Core.Emulation.OS.Windows
                 Seen |= 1UL << Index;
 
                 uint Original = Base[Index].Attributes;
+                if (Attributes[Entry] == Denied(Original))
+                    continue;
                 if ((Attributes[Entry] & ~AttributeEnabled) != (Original & ~AttributeEnabled))
                     return false;
                 if (Attributes[Entry] != Original && (Original & (AttributeMandatory | AttributeUseForDenyOnly)) != 0)

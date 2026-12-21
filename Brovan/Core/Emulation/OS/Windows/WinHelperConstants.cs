@@ -383,6 +383,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         STATUS_PROPSET_NOT_FOUND = 0xC0000230,
         STATUS_NO_MATCH = 0xC0000272,
         STATUS_INVALID_IMAGE_HASH = 0xC0000428,
+        STATUS_INVALID_LABEL = 0xC0000446,
         STATUS_INVALID_TASK_NAME = 0xC0000500,
         STATUS_INVALID_TASK_INDEX = 0xC0000501,
         STATUS_THREAD_ALREADY_IN_TASK = 0xC0000502,
@@ -1274,9 +1275,35 @@ namespace Brovan.Core.Emulation.OS.Windows
         public static readonly string InteractiveSessionDirectory = $"\\Sessions\\{InteractiveSessionId}";
 
         public TokenType Type { get; init; }
-        public User User { get; init; }
+
+        // The integrity level and the default DACL follow the user, the package and the service logon, so each of
+        // the three fills them again.
+        public User User
+        {
+            get => UserValue;
+            init
+            {
+                UserValue = value;
+                FillLogonParts();
+            }
+        }
+
         public uint SessionId { get; init; }
-        public bool IsRestricted { get; init; }
+
+        // NT: the SIDs a filter restricts the token to, in the order the filter gave them.
+        public ImmutableArray<ImmutableArray<byte>> RestrictedSids { get; init; } = ImmutableArray<ImmutableArray<byte>>.Empty;
+
+        public bool IsRestricted => !RestrictedSids.IsEmpty;
+
+        // NT: SE_GROUP_USE_FOR_DENY_ONLY once a filter denied the user, and 0 otherwise.
+        public uint UserAttributes { get; init; }
+
+        // NT: the token flag a filter with WRITE_RESTRICTED sets.
+        public bool WriteRestricted { get; init; }
+
+        // NT: a filter denied a group or the user, removed a privilege or added restricting SIDs, here or in a source.
+        public bool Filtered { get; init; }
+
         public bool EffectiveOnly { get; init; }
         public SecurityImpersonationLevel ImpersonationLevel { get; init; } = SecurityImpersonationLevel.SecurityImpersonation;
         public ulong OwningProcessId { get; init; }
@@ -1285,18 +1312,44 @@ namespace Brovan.Core.Emulation.OS.Windows
         public ulong ModifiedId => Revision.ModifiedId;
 
         private TokenRevision State;
+        private readonly User UserValue;
+        private readonly ImmutableArray<byte> AppContainerSidValue;
+        private readonly ServiceLogon ServiceLogonValue;
 
-        internal TokenRevision Revision { get => Volatile.Read(ref State); private init => State = value; }
+        internal TokenRevision Revision => Volatile.Read(ref State);
 
         internal PrivilegeMasks InitialPrivileges { init => State = State.WithMasks(value, State.ModifiedId); }
 
         internal GroupOverlay InitialGroups { init => State = State.WithGroups(value, State.ModifiedId); }
 
+        // These two come after the user, the package and the service logon in an initializer, which fill both again.
+        internal uint InitialIntegrityRid { init => State = State.WithIntegrity(value, State.ModifiedId); }
+
+        internal byte[] InitialDefaultDacl { init => State = State.WithDefaultDacl(value, State.ModifiedId); }
+
         // The creator's copy of a child's primary token. NT shares one object, so this copy only answers queries.
         internal bool IsLaunchSnapshot { get; init; }
 
-        internal ServiceLogon ServiceLogon { get; init; }
-        public ImmutableArray<byte> AppContainerSid { get; init; }
+        internal ServiceLogon ServiceLogon
+        {
+            get => ServiceLogonValue;
+            init
+            {
+                ServiceLogonValue = value;
+                FillLogonParts();
+            }
+        }
+
+        public ImmutableArray<byte> AppContainerSid
+        {
+            get => AppContainerSidValue;
+            init
+            {
+                AppContainerSidValue = value;
+                FillLogonParts();
+            }
+        }
+
         public uint AppContainerNumber { get; init; }
         public ImmutableArray<ImmutableArray<byte>> CapabilitySids { get; init; } = ImmutableArray<ImmutableArray<byte>>.Empty;
         public ImmutableArray<WinTokenSecurityAttribute> SecurityAttributes { get; init; } = ImmutableArray<WinTokenSecurityAttribute>.Empty;
@@ -1343,17 +1396,23 @@ namespace Brovan.Core.Emulation.OS.Windows
             return false;
         }
 
-        public WinToken()
+        public WinToken() : this(NtAllocateLocallyUniqueId.Allocate())
         {
-            TokenId = NtAllocateLocallyUniqueId.Allocate();
-            State = new TokenRevision(default, TokenId);
+        }
+
+        private WinToken(ulong TokenId) : this(TokenId, TokenId)
+        {
         }
 
         internal WinToken(ulong TokenId, ulong ModifiedId)
         {
             this.TokenId = TokenId;
-            State = new TokenRevision(default, ModifiedId);
+            State = new TokenRevision(default, ModifiedId, null, 0, null);
+            FillLogonParts();
         }
+
+        private void FillLogonParts()
+            => State = State.WithLogonParts(NtQueryInformationToken.LogonIntegrityRidOf(this), NtQueryInformationToken.LogonDefaultDaclOf(this));
 
         // A change made through the creator's copy would never reach the child, so the copy refuses to be used as a token.
         internal static NTSTATUS RefuseSnapshot(string Use)
@@ -1366,22 +1425,26 @@ namespace Brovan.Core.Emulation.OS.Windows
         internal void Publish(TokenRevision Next) => Volatile.Write(ref State, Next);
 
         // NT gives a copy a new TokenId and keeps the ModifiedId.
-        private WinToken(WinToken Source) : this()
+        private WinToken(WinToken Source)
         {
+            TokenId = NtAllocateLocallyUniqueId.Allocate();
             State = Source.Revision;
             Type = Source.Type;
-            User = Source.User;
+            UserValue = Source.UserValue;
             SessionId = Source.SessionId;
-            IsRestricted = Source.IsRestricted;
+            RestrictedSids = Source.RestrictedSids;
+            UserAttributes = Source.UserAttributes;
+            WriteRestricted = Source.WriteRestricted;
+            Filtered = Source.Filtered;
             EffectiveOnly = Source.EffectiveOnly;
             ImpersonationLevel = Source.ImpersonationLevel;
             OwningProcessId = Source.OwningProcessId;
             OwningThreadId = Source.OwningThreadId;
-            AppContainerSid = Source.AppContainerSid;
+            AppContainerSidValue = Source.AppContainerSidValue;
             AppContainerNumber = Source.AppContainerNumber;
             CapabilitySids = Source.CapabilitySids;
             SecurityAttributes = Source.SecurityAttributes;
-            ServiceLogon = Source.ServiceLogon;
+            ServiceLogonValue = Source.ServiceLogonValue;
         }
 
         // NT: an EffectiveOnly copy keeps only the enabled privileges and groups (SepMakeTokenEffectiveOnly).
@@ -1392,9 +1455,66 @@ namespace Brovan.Core.Emulation.OS.Windows
             {
                 TokenRevision Read = Copy.State;
                 GroupOverlay Groups = GroupOverlay.EffectiveOnly(Read.Groups, NtQueryInformationToken.BaseGroupsOf(Copy));
-                Copy.State = new TokenRevision(Read.Masks.EffectiveOnly(), Read.ModifiedId, Groups);
+                Copy.State = Read.WithMasks(Read.Masks.EffectiveOnly(), Read.ModifiedId).WithGroups(Groups, Read.ModifiedId);
             }
             return Copy;
+        }
+
+        // NT: SepFilterToken, build 26300. A denied SID that is the user or a group leaves it for deny only, and one the
+        // token lacks does nothing. The copy keeps the integrity level and the default DACL and gets its own ModifiedId. A
+        // restricted token takes of the new restricting SIDs those it already has, and null is the answer when it takes none.
+        internal WinToken Filter(ImmutableArray<ImmutableArray<byte>> Denied, ulong KeptPrivileges, ImmutableArray<ImmutableArray<byte>> Restricting,
+            bool WriteRestrict)
+        {
+            ImmutableArray<ImmutableArray<byte>> Kept = Restricting;
+            if (IsRestricted)
+            {
+                Kept = Restricting.RemoveAll(Sid => !Holds(RestrictedSids, Sid.AsSpan()));
+                if (Kept.IsEmpty)
+                    return null;
+            }
+
+            TokenRevision Read = Revision;
+            TokenGroup[] Base = NtQueryInformationToken.BaseGroupsOf(this);
+            TokenGroup[] Current = NtQueryInformationToken.GroupsOf(this, Read);
+            Span<byte> Indexes = stackalloc byte[GroupOverlay.MaxGroups];
+            Span<uint> Attributes = stackalloc uint[GroupOverlay.MaxGroups];
+            int Count = GroupOverlay.Entries(Read.Groups, Base, Indexes, Attributes);
+            bool Changed = !Kept.IsEmpty;
+            for (int Entry = 0; Entry < Count; Entry++)
+            {
+                if (!Holds(Denied, Current[Entry].Sid))
+                    continue;
+
+                uint After = GroupOverlay.Denied(Attributes[Entry]);
+                Changed |= After != Attributes[Entry];
+                Attributes[Entry] = After;
+            }
+
+            uint User = Holds(Denied, NtQueryInformationToken.UserSidOf(this)) ? GroupOverlay.Denied(UserAttributes) : UserAttributes;
+            PrivilegeMasks Masks = Read.Masks.Keep(KeptPrivileges);
+            Changed |= User != UserAttributes || Masks.Present != Read.Masks.Present;
+            WinToken Copy = new WinToken(this)
+            {
+                RestrictedSids = Kept,
+                UserAttributes = User,
+                WriteRestricted = WriteRestricted || WriteRestrict,
+                Filtered = Filtered || Changed,
+            };
+            Copy.State = new TokenRevision(Masks, NtAllocateLocallyUniqueId.Allocate(),
+                GroupOverlay.Create(Base, Indexes.Slice(0, Count), Attributes.Slice(0, Count)), Read.IntegrityRid, Read.DefaultDacl);
+            return Copy;
+        }
+
+        private static bool Holds(ImmutableArray<ImmutableArray<byte>> List, ReadOnlySpan<byte> Sid)
+        {
+            foreach (ImmutableArray<byte> Entry in List)
+            {
+                if (Sid.SequenceEqual(Entry.AsSpan()))
+                    return true;
+            }
+
+            return false;
         }
 
         // NT returns the linked token at identification level, with no package identity.
@@ -1448,21 +1568,26 @@ namespace Brovan.Core.Emulation.OS.Windows
             InitialPrivileges = Privileges,
         };
 
-        // NT: NtCreateLowBoxToken keeps two privileges, and every new package token gets its own ModifiedId.
+        // NT: NtCreateLowBoxToken keeps two privileges, and every new package token gets its own ModifiedId. An AppContainer
+        // token takes the integrity level and the default DACL its logon gives one, and any other keeps those of its source.
         public WinToken WithPackageIdentity(ImmutableArray<WinTokenSecurityAttribute> Attributes, ImmutableArray<byte> AppContainer, uint Number,
             ImmutableArray<ImmutableArray<byte>> Capabilities)
         {
+            bool Container = !AppContainer.IsDefaultOrEmpty;
             TokenRevision Read = Revision;
-            GroupOverlay Groups = Read.Groups?.Rebase(NtQueryInformationToken.BaseGroupsOf(User, !AppContainer.IsDefaultOrEmpty, ServiceLogon));
-            return new WinToken(this)
+            GroupOverlay Groups = Read.Groups?.Rebase(NtQueryInformationToken.BaseGroupsOf(User, Container, ServiceLogon));
+            WinToken Package = new WinToken(this)
             {
-                Revision = new TokenRevision(AppContainer.IsDefaultOrEmpty ? Read.Masks : Read.Masks.Keep(PrivilegeMasks.AppContainerKeep),
-                    NtAllocateLocallyUniqueId.Allocate(), Groups),
                 SecurityAttributes = Attributes,
                 AppContainerSid = AppContainer,
-                AppContainerNumber = AppContainer.IsDefaultOrEmpty ? 0 : Number,
-                CapabilitySids = AppContainer.IsDefaultOrEmpty ? ImmutableArray<ImmutableArray<byte>>.Empty : Capabilities,
+                AppContainerNumber = Container ? Number : 0,
+                CapabilitySids = Container ? Capabilities : ImmutableArray<ImmutableArray<byte>>.Empty,
             };
+
+            TokenRevision Parts = Container ? Package.State : Read;
+            Package.State = new TokenRevision(Container ? Read.Masks.Keep(PrivilegeMasks.AppContainerKeep) : Read.Masks, NtAllocateLocallyUniqueId.Allocate(),
+                Groups, Parts.IntegrityRid, Parts.DefaultDacl);
+            return Package;
         }
     }
 

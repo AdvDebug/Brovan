@@ -252,9 +252,48 @@ namespace Brovan.Tests
             Assert.False(ObjectSecurity.IsKeepable(Descriptor.AsSpan(0, Descriptor.Length - 1)));
             Assert.False(ObjectSecurity.IsKeepable(NtAccessCheck.BuildSelfRelative(default, default, EmptyAcl(), default)));
             Assert.False(ObjectSecurity.IsKeepable(NtAccessCheck.BuildSelfRelative(NtQueryInformationToken.LocalSystemSid, NtQueryInformationToken.LocalSystemSid,
-                default, default)));
-            Assert.False(ObjectSecurity.IsKeepable(NtAccessCheck.BuildSelfRelative(NtQueryInformationToken.LocalSystemSid, NtQueryInformationToken.LocalSystemSid,
                 EmptyAcl(), EmptyAcl())));
+        }
+
+        [Fact]
+        public void ATokenWithNoDefaultDaclLeavesTheObjectNoDaclPart()
+        {
+            WinToken Bare = new WinToken { User = User.Standard, InitialDefaultDacl = null };
+
+            byte[] Descriptor = Compose(null, null, null, false, Bare);
+
+            Assert.True(NtAccessCheck.TryParseSelfRelative(Descriptor, out NtAccessCheck.Descriptor Kept));
+            Assert.False(Kept.DaclPresent);
+            Assert.True(ObjectSecurity.IsKeepable(Descriptor));
+            Assert.True(MayWiden(Descriptor, Limited, Query, Full));
+            Assert.True(NtAccessCheck.TryParseSelfRelative(Compose(null, null, null, false, Limited), out Kept));
+            Assert.True(Kept.DaclPresent);
+            Assert.True(NtAccessCheck.TryParseSelfRelative(Compose(null, null, null, true, Bare), out Kept));
+            Assert.True(Kept.DaclPresent);
+        }
+
+        [Fact]
+        public void TheLongestDefaultDaclFitsADescriptorAndTheTokenForm()
+        {
+            WinToken Holder = new WinToken
+            {
+                User = User.Admin,
+                SessionId = WinToken.InteractiveSessionId,
+                InitialDefaultDacl = EmptyAcl(ObjectSecurity.MaxDefaultDaclBytes),
+            };
+
+            Assert.True(NtAccessCheck.TryParseSelfRelative(Compose(null, null, null, false, Holder), out NtAccessCheck.Descriptor Kept));
+            Assert.Equal(ObjectSecurity.MaxDefaultDaclBytes, Kept.Dacl.Length);
+            Assert.True(TokenTransfer.TryRead(TokenTransfer.Write(Holder), 1, out WinToken Read));
+            Assert.Equal(ObjectSecurity.MaxDefaultDaclBytes, NtQueryInformationToken.DefaultDaclOf(Read).Length);
+
+            WinToken Longer = new WinToken
+            {
+                User = User.Admin,
+                SessionId = WinToken.InteractiveSessionId,
+                InitialDefaultDacl = EmptyAcl(ObjectSecurity.MaxDefaultDaclBytes + 4),
+            };
+            Assert.Null(TokenTransfer.Write(Longer));
         }
 
         [Fact]

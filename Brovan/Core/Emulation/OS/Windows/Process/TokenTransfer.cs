@@ -7,16 +7,20 @@ namespace Brovan.Core.Emulation.OS.Windows
 {
     internal static class TokenTransfer
     {
-        private const ushort Version = 2;
+        private const ushort Version = 3;
 
         internal const int MaxFormBytes = 0x10000;
         private const int MaxCapabilities = 256;
+        private const int MaxRestrictedSids = 256;
         private const int MaxAttributes = 64;
         private const int MaxValues = 64;
         private const int MaxStringBytes = 0x7FFE;
 
         private const byte EffectiveOnlyFlag = 0x1;
-        private const byte RestrictedFlag = 0x2;
+        private const byte WriteRestrictedFlag = 0x2;
+        private const byte FilteredFlag = 0x4;
+        private const byte KnownFlags = EffectiveOnlyFlag | WriteRestrictedFlag | FilteredFlag;
+        private const int AclHeaderSize = 8;
 
         // Null for a form the reader would refuse, so a writer never sends one.
         internal static byte[] Write(WinToken Token) => Write(Token, Token.Revision);
@@ -24,12 +28,15 @@ namespace Brovan.Core.Emulation.OS.Windows
         // Revision is the one the caller read, so the form and the caller agree on it.
         internal static byte[] Write(WinToken Token, TokenRevision Revision)
         {
+            if (Token.RestrictedSids.Length > MaxRestrictedSids || (Token.IsRestricted && Token.WriteRestricted))
+                return null;
+
             Writer Out = new Writer();
             Out.UInt16(Version);
             Out.Byte((byte)Token.User);
             Out.Byte((byte)Token.Type);
             Out.Byte((byte)Token.ImpersonationLevel);
-            Out.Byte((byte)((Token.EffectiveOnly ? EffectiveOnlyFlag : 0) | (Token.IsRestricted ? RestrictedFlag : 0)));
+            Out.Byte((byte)((Token.EffectiveOnly ? EffectiveOnlyFlag : 0) | (Token.WriteRestricted ? WriteRestrictedFlag : 0) | (Token.Filtered ? FilteredFlag : 0)));
             Out.UInt32(Token.SessionId);
             Out.UInt64(Token.TokenId);
             Out.UInt64(Revision.ModifiedId);
@@ -37,6 +44,10 @@ namespace Brovan.Core.Emulation.OS.Windows
             Out.UInt64(Revision.Masks.Enabled);
             Out.UInt64(Revision.Masks.EnabledByDefault);
             Out.UInt32(Token.AppContainerNumber);
+            Out.UInt32(Token.UserAttributes);
+            Out.UInt32(Revision.IntegrityRid);
+            Out.Byte((byte)(Revision.DefaultDacl != null ? 1 : 0));
+            Out.Bytes(Revision.DefaultDacl);
 
             GroupOverlay Groups = Revision.Groups;
             Out.Byte((byte)(Groups != null ? 1 : 0));
@@ -57,6 +68,10 @@ namespace Brovan.Core.Emulation.OS.Windows
             Out.UInt16((ushort)Token.CapabilitySids.Length);
             foreach (ImmutableArray<byte> Capability in Token.CapabilitySids)
                 Out.Bytes(Capability.AsSpan());
+
+            Out.UInt16((ushort)Token.RestrictedSids.Length);
+            foreach (ImmutableArray<byte> Restricting in Token.RestrictedSids)
+                Out.Bytes(Restricting.AsSpan());
 
             Out.UInt16((ushort)Token.SecurityAttributes.Length);
             foreach (WinTokenSecurityAttribute Attribute in Token.SecurityAttributes)
@@ -95,14 +110,15 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (!In.Byte(out byte UserValue) || !In.Byte(out byte TypeValue) || !In.Byte(out byte LevelValue) || !In.Byte(out byte Flags)
                 || !In.UInt32(out uint SessionId) || !In.UInt64(out ulong TokenId) || !In.UInt64(out ulong ModifiedId)
                 || !In.UInt64(out ulong Present) || !In.UInt64(out ulong Enabled) || !In.UInt64(out ulong EnabledByDefault)
-                || !In.UInt32(out uint AppContainerNumber))
+                || !In.UInt32(out uint AppContainerNumber) || !In.UInt32(out uint UserAttributes) || !In.UInt32(out uint IntegrityRid)
+                || !In.Byte(out byte HasDefaultDacl) || !In.Bytes(out ReadOnlySpan<byte> DefaultDacl))
                 return false;
 
             User User = (User)UserValue;
             TokenType Type = (TokenType)TypeValue;
             SecurityImpersonationLevel Level = (SecurityImpersonationLevel)LevelValue;
             if (User > User.Anonymous || Type > TokenType.Impersonation || Level > SecurityImpersonationLevel.SecurityDelegation
-                || (Flags & ~(EffectiveOnlyFlag | RestrictedFlag)) != 0)
+                || (Flags & ~KnownFlags) != 0)
                 return false;
 
             // Brovan's anonymous token has session 0, and every other token it makes lives in the interactive session.
@@ -114,6 +130,14 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             PrivilegeMasks Privileges = new PrivilegeMasks(Present, Enabled, EnabledByDefault);
             if (!Privileges.IsValid)
+                return false;
+
+            if ((UserAttributes & ~GroupOverlay.AttributeUseForDenyOnly) != 0)
+                return false;
+
+            // The bytes are the whole ACL, as NtSetInformationToken keeps it.
+            if (HasDefaultDacl > 1 || DefaultDacl.Length > ObjectSecurity.MaxDefaultDaclBytes
+                || (HasDefaultDacl == 0 ? !DefaultDacl.IsEmpty : !IsWholeAcl(DefaultDacl)))
                 return false;
 
             Span<byte> GroupIndexes = stackalloc byte[GroupOverlay.MaxGroups];
@@ -136,6 +160,10 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (!In.Bytes(out ReadOnlySpan<byte> AppContainer))
                 return false;
             if (AppContainer.IsEmpty ? AppContainerNumber != 0 : !NtQueryInformationToken.IsValidSid(AppContainer))
+                return false;
+
+            // A token never has a level above the one its logon gave it.
+            if (IntegrityRid > NtQueryInformationToken.LogonIntegrityRidOf(User, !AppContainer.IsEmpty))
                 return false;
 
             // Only a SYSTEM token has a service logon, with both SIDs in the shape ServiceLogon.For gives, and no AppContainer.
@@ -163,6 +191,18 @@ namespace Brovan.Core.Emulation.OS.Windows
                 if (!In.Bytes(out ReadOnlySpan<byte> Sid) || !NtQueryInformationToken.IsValidSid(Sid))
                     return false;
                 Capabilities.Add(ImmutableArray.Create(Sid));
+            }
+
+            // No filter here makes a write restricted token with restricting SIDs.
+            if (!In.UInt16(out ushort RestrictedCount) || RestrictedCount > MaxRestrictedSids || (RestrictedCount != 0 && (Flags & WriteRestrictedFlag) != 0))
+                return false;
+
+            ImmutableArray<ImmutableArray<byte>>.Builder Restricted = ImmutableArray.CreateBuilder<ImmutableArray<byte>>(RestrictedCount);
+            for (int Index = 0; Index < RestrictedCount; Index++)
+            {
+                if (!In.Bytes(out ReadOnlySpan<byte> Sid) || !NtQueryInformationToken.IsValidSid(Sid))
+                    return false;
+                Restricted.Add(ImmutableArray.Create(Sid));
             }
 
             if (!In.UInt16(out ushort AttributeCount) || AttributeCount > MaxAttributes)
@@ -215,7 +255,10 @@ namespace Brovan.Core.Emulation.OS.Windows
                 Type = Type,
                 User = User,
                 SessionId = SessionId,
-                IsRestricted = (Flags & RestrictedFlag) != 0,
+                RestrictedSids = Restricted.MoveToImmutable(),
+                UserAttributes = UserAttributes,
+                WriteRestricted = (Flags & WriteRestrictedFlag) != 0,
+                Filtered = (Flags & FilteredFlag) != 0,
                 EffectiveOnly = (Flags & EffectiveOnlyFlag) != 0,
                 ImpersonationLevel = Level,
                 OwningProcessId = OwningProcessId,
@@ -227,9 +270,14 @@ namespace Brovan.Core.Emulation.OS.Windows
                 InitialGroups = Groups,
                 IsLaunchSnapshot = LaunchSnapshot,
                 ServiceLogon = Logon,
+                InitialIntegrityRid = IntegrityRid,
+                InitialDefaultDacl = HasDefaultDacl == 0 ? null : DefaultDacl.ToArray(),
             };
             return true;
         }
+
+        internal static bool IsWholeAcl(ReadOnlySpan<byte> Acl)
+            => Acl.Length >= AclHeaderSize && BinaryPrimitives.ReadUInt16LittleEndian(Acl.Slice(2)) == Acl.Length && NtAccessCheck.AclIsValid(Acl);
 
         // S-1-5-First-..., with Count sub-authorities.
         private static bool IsNtSid(ReadOnlySpan<byte> Sid, int Count, uint First)

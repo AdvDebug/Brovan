@@ -586,7 +586,10 @@ namespace Brovan.Core.Emulation.OS.Windows
                 AlpcSecurityContext Client = Connection.Client;
                 byte[] Identity = TokenTransfer.Write(Client.Token ?? Instance.WinHelper.OwnProcess.GetPrimaryToken());
                 if (Identity == null)
+                {
+                    Utils.LogError($"[-] ALPC: the connect to \"{ConnectionPort.Name}\" fails, because the client's token does not fit the token form.");
                     return NTSTATUS.STATUS_INSUFFICIENT_RESOURCES;
+                }
 
                 AlpcChannel Channel = AlpcChannel.Create(SessionIds.Next(SessionIdKind.AlpcChannel), MemoryBudget.AlpcChannelRingBytes);
                 if (Channel == null)
@@ -681,7 +684,10 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             ReleaseContext(Message);
             if ((Flags & (FrameContextToken | FrameSenderToken)) != 0 && Identity == null)
+            {
+                Utils.LogError("[-] ALPC: a message to a port in another process is not sent, because the sender's token does not fit the token form.");
                 return NTSTATUS.STATUS_INSUFFICIENT_RESOURCES;
+            }
 
             Frame Request = new Frame(FrameRequest, Flags, Message.AnswerFacts.TypeFlags, Message.MessageId, Message.CallbackId, 0, Message.AnswerFacts.MessageContext,
                 Message.ProcessId, Message.ThreadId, Qos, Identity, Message.Data);

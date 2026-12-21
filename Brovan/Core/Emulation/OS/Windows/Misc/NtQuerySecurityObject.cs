@@ -43,6 +43,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             ReadOnlySpan<byte> Group = default;
             ReadOnlySpan<byte> Dacl = default;
             byte DaclAceFlags = 0;
+            bool DaclPresent = false;
             if (HasDescriptor && (SecurityInformation & (OwnerSecurityInformation | GroupSecurityInformation | DaclSecurityInformation)) != 0)
             {
                 WinToken Token = Instance.WinHelper.OwnProcess.GetPrimaryToken();
@@ -52,8 +53,16 @@ namespace Brovan.Core.Emulation.OS.Windows
                     Group = HasKept ? Kept.Group : PrimaryGroupOf(Token);
                 if ((SecurityInformation & DaclSecurityInformation) != 0)
                 {
-                    // A kept DACL with no ACL is a NULL DACL.
-                    Dacl = HasKept ? Kept.Dacl : DaclOf(Instance, Handle, Entry.Object, Token, out DaclAceFlags);
+                    // A kept DACL part with no ACL is a NULL DACL.
+                    if (HasKept)
+                    {
+                        Dacl = Kept.Dacl;
+                        DaclPresent = Kept.DaclPresent;
+                    }
+                    else
+                    {
+                        Dacl = DaclOf(Instance, Handle, Entry.Object, Token, out DaclAceFlags, out DaclPresent);
+                    }
                 }
             }
 
@@ -77,7 +86,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (!Instance.IsMemoryRangeMapped(SecurityDescriptorPtr, (ulong)Required))
                 return NTSTATUS.STATUS_ACCESS_VIOLATION;
 
-            ushort Control = HasDescriptor && (SecurityInformation & DaclSecurityInformation) != 0 ? NtAccessCheck.SeDaclPresent : (ushort)0;
+            ushort Control = DaclPresent ? NtAccessCheck.SeDaclPresent : (ushort)0;
             if (DaclAceFlags != 0)
                 Control |= NtAccessCheck.SeDaclAutoInherited;
             if (Sacl != null)
@@ -119,9 +128,11 @@ namespace Brovan.Core.Emulation.OS.Windows
         internal const byte FileAceFlags = NtAccessCheck.InheritedAce;
         internal const byte FolderAceFlags = NtAccessCheck.ObjectInheritAce | NtAccessCheck.ContainerInheritAce | NtAccessCheck.InheritedAce;
 
-        private static byte[]? DaclOf(BinaryEmulator Instance, ulong Handle, IHandleObject? Object, WinToken Token, out byte AceFlags)
+        // Present is false for an object that takes the default DACL of a token that has none: NT gives it no DACL part.
+        private static byte[]? DaclOf(BinaryEmulator Instance, ulong Handle, IHandleObject? Object, WinToken Token, out byte AceFlags, out bool Present)
         {
             AceFlags = 0;
+            Present = true;
             if (Object is WinFile Pipe && AnswersPipeDacl(Pipe))
                 return PipeDaclOf(Token);
 
@@ -137,7 +148,9 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (Object != null && Instance.WinHelper.IsNamedInSessionDirectory(Object))
                 return SessionNamedDaclOf(Token, Mapping);
 
-            return DaclOf(Token, Mapping);
+            byte[] Default = DaclOf(Token, Mapping);
+            Present = Default != null;
+            return Default;
         }
 
         // NT: a file or a folder on a volume takes its DACL from its folder, so its entries are inherited ones. The folders
@@ -191,7 +204,10 @@ namespace Brovan.Core.Emulation.OS.Windows
         // NT maps the generic rights of the default DACL to the type's rights when it creates the object (SeAssignSecurity).
         internal static byte[] DaclOf(WinToken Token, in GENERIC_MAPPING Mapping)
         {
-            byte[] Dacl = DefaultDaclOf(Token);
+            if (DefaultDaclOf(Token) is not { } Default)
+                return null;
+
+            byte[] Dacl = [.. Default];
             NtAccessCheck.MapAclRights(Dacl, Mapping);
             return Dacl;
         }
