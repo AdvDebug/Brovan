@@ -14,6 +14,8 @@ namespace Brovan.Core.Emulation.OS.Windows
         FreeMemory = 7,
         ProtectMemory = 8,
         ReceiveHandle = 9,
+        SetThreadToken = 32,
+        OpenThreadToken = 33,
 
         // Served by the shared-object home (SharedObjectHome).
         ObjectCreateOrOpen = 10,

@@ -314,6 +314,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         STATUS_INVALID_SID = 0xC0000078,
         STATUS_INVALID_SECURITY_DESCR = 0xC0000079,
         STATUS_BAD_IMPERSONATION_LEVEL = 0xC00000A5,
+        STATUS_BAD_TOKEN_TYPE = 0xC00000A8,
         STATUS_CANT_OPEN_ANONYMOUS = 0xC00000A6,
         STATUS_GENERIC_NOT_MAPPED = 0xC00000E6,
         STATUS_INVALID_USER_BUFFER = 0xC00000E8,
@@ -1421,8 +1422,23 @@ namespace Brovan.Core.Emulation.OS.Windows
             return NTSTATUS.STATUS_ACCESS_DENIED;
         }
 
+        // Set once a thread holds its own copy of the token, in another process or at a lower level. KernelLock guards it.
+        internal bool CopiedToThread;
+
+        // Set once the line about a thread that holds the token at a lower level was written. KernelLock guards it.
+        internal bool LoweredOnThread;
+
         // Callers hold KernelLock and build Next from the revision they read under it.
-        internal void Publish(TokenRevision Next) => Volatile.Write(ref State, Next);
+        internal void Publish(TokenRevision Next)
+        {
+            if (CopiedToThread)
+            {
+                CopiedToThread = false;
+                Utils.LogError("[Issues] A token changed that a thread holds its own copy of, and Brovan does not carry the change to that copy.");
+            }
+
+            Volatile.Write(ref State, Next);
+        }
 
         // NT gives a copy a new TokenId and keeps the ModifiedId.
         private WinToken(WinToken Source)

@@ -14,7 +14,6 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return NTSTATUS.STATUS_INVALID_HANDLE;
 
             WindowsThreadState State = WinEmulatedThread.GetState(Thread);
-            State.ImpersonationTokenHandle = 0;
             State.ImpersonationToken = new WinToken
             {
                 Type = TokenType.Impersonation,

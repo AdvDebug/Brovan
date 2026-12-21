@@ -255,6 +255,24 @@ namespace Brovan.Core.Emulation.OS.Windows
                     return NTSTATUS.STATUS_SUCCESS;
                 }
 
+                case SessionOperation.SetThreadToken:
+                {
+                    if (Instance.WinHelper == null)
+                        return NTSTATUS.STATUS_NOT_SUPPORTED;
+
+                    NTSTATUS Status = NtSetInformationThread.ReceiveImpersonationToken(Instance, Address, Argument, Input, out bool Kept);
+                    Result = Kept ? 1UL : 0;
+                    return Status;
+                }
+
+                case SessionOperation.OpenThreadToken:
+                {
+                    if (Instance.WinHelper == null)
+                        return NTSTATUS.STATUS_NOT_SUPPORTED;
+
+                    return NtOpenThreadToken.AnswerThreadToken(Instance, Address, Output, out OutputLength);
+                }
+
                 case SessionOperation.ResumeProcess:
                 {
                     if (Instance.WinHelper == null || Address != Instance.WinHelper.InitialThreadId)

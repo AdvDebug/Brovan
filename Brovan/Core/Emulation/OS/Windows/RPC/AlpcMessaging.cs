@@ -1195,7 +1195,6 @@ namespace Brovan.Core.Emulation.OS.Windows
             WindowsThreadState State = WinEmulatedThread.GetState(Instance.CurrentThread);
             SecurityImpersonationLevel Permitted = NtQueryInformationToken.PermittedImpersonationLevel(Instance, ClientToken, Level);
             State.ImpersonationToken = ClientToken.Duplicate(TokenType.Impersonation, Permitted, Context.Qos.EffectiveOnly);
-            State.ImpersonationTokenHandle = 0;
             return NTSTATUS.STATUS_SUCCESS;
         }
 

@@ -850,6 +850,24 @@ namespace Brovan.Core.Emulation.OS.Windows
                 && UserSidOf(Server).AsSpan().SequenceEqual(UserSidOf(Client));
         }
 
+        // NT: SeTokenCanImpersonate, build 26300. A thread keeps a token it may not impersonate at identification level.
+        internal static SecurityImpersonationLevel LevelOnThread(WinToken ProcessToken, WinToken Token)
+        {
+            SecurityImpersonationLevel Level = Token.ImpersonationLevel;
+            if (Level < SecurityImpersonationLevel.SecurityImpersonation || HoldsImpersonatePrivilege(ProcessToken))
+                return Level;
+
+            bool AppContainerAllows = !ProcessToken.IsAppContainer
+                || (Token.IsAppContainer && ProcessToken.AppContainerSid.AsSpan().SequenceEqual(Token.AppContainerSid.AsSpan()));
+
+            bool Keeps = IntegrityRidOf(ProcessToken) >= IntegrityRidOf(Token)
+                && UserSidOf(ProcessToken).AsSpan().SequenceEqual(UserSidOf(Token))
+                && AppContainerAllows
+                && (!Token.IsRestricted || ProcessToken.IsRestricted);
+
+            return Keeps ? Level : SecurityImpersonationLevel.SecurityIdentification;
+        }
+
         internal static uint IntegrityRidOf(WinToken Token) => Token.Revision.IntegrityRid;
 
         internal static uint LogonIntegrityRidOf(WinToken Token) => LogonIntegrityRidOf(Token.User, Token.IsAppContainer);

@@ -68,7 +68,6 @@ namespace Brovan.Core.Emulation.OS.Windows
         // Names this thread among all threads that the process creates, also after its thread ID is used again. Never zero.
         internal ulong CreationSequence { get; } = (ulong)System.Threading.Interlocked.Increment(ref _lastCreationSequence);
 
-        public int ImpersonationTokenHandle { get; set; }
         public ulong Teb { get; set; }
 
         // The 64-bit TEB a WOW64 thread also owns. SysWOW64 modules reach it through WowTebOffset and use x64 offsets in it.

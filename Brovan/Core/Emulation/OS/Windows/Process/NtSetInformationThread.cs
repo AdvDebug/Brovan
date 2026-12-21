@@ -1,4 +1,5 @@
 using System;
+using Brovan.Core.Helpers;
 using static Brovan.Core.Helpers.BinaryHelpers;
 
 namespace Brovan.Core.Emulation.OS.Windows
@@ -36,11 +37,14 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         private NTSTATUS HandleCommon(BinaryEmulator Instance, ulong ThreadHandle, int ThreadInformationClassValue, ulong ThreadInformationPtr, uint ThreadInformationLength)
         {
+            THREADINFOCLASS InfoClass = (THREADINFOCLASS)ThreadInformationClassValue;
+            if (InfoClass == THREADINFOCLASS.ThreadImpersonationToken)
+                return SetImpersonationToken(Instance, ThreadHandle, ThreadInformationPtr, ThreadInformationLength);
+
             EmulatedThread Thread = ResolveThreadFromHandle(Instance, ThreadHandle);
             if (Thread == null)
                 return NTSTATUS.STATUS_INVALID_HANDLE;
 
-            THREADINFOCLASS InfoClass = (THREADINFOCLASS)ThreadInformationClassValue;
             switch (InfoClass)
             {
                 case THREADINFOCLASS.ThreadPriority:
@@ -210,37 +214,6 @@ namespace Brovan.Core.Emulation.OS.Windows
                         WinEmulatedThread.GetState(Thread).Description = Name;
                         return NTSTATUS.STATUS_SUCCESS;
                     }
-                case THREADINFOCLASS.ThreadImpersonationToken:
-                    {
-                        int HandleSize = Instance.WinHelper.PointerSize;
-
-                        if (ThreadInformationPtr == 0 || ThreadInformationLength < (uint)HandleSize)
-                            return NTSTATUS.STATUS_INVALID_PARAMETER;
-
-                        if (!Instance.IsRegionMapped(ThreadInformationPtr, (uint)HandleSize))
-                            return NTSTATUS.STATUS_ACCESS_VIOLATION;
-
-                        ulong TokenHandleValue = Instance.WinHelper.ReadPointer(ThreadInformationPtr);
-
-                        WindowsThreadState State = WinEmulatedThread.GetState(Thread);
-                        if (TokenHandleValue == 0)
-                        {
-                            State.ImpersonationTokenHandle = 0;
-                            State.ImpersonationToken = null;
-                            return NTSTATUS.STATUS_SUCCESS;
-                        }
-
-                        if (!Instance.WinHelper.HandleManager.HandleExists(TokenHandleValue, HandleType.TokenHandle))
-                            return NTSTATUS.STATUS_INVALID_HANDLE;
-
-                        WinToken Token = Instance.WinHelper.HandleManager.GetObjectByHandle<WinToken>(TokenHandleValue);
-                        if (Token == null)
-                            return NTSTATUS.STATUS_INVALID_HANDLE;
-
-                        State.ImpersonationTokenHandle = unchecked((int)TokenHandleValue);
-                        State.ImpersonationToken = Token;
-                        return NTSTATUS.STATUS_SUCCESS;
-                    }
                 case THREADINFOCLASS.ThreadZeroTlsCell:
                     {
                         return HandleThreadZeroTlsCell(Instance, ThreadInformationPtr, ThreadInformationLength);
@@ -263,6 +236,135 @@ namespace Brovan.Core.Emulation.OS.Windows
             }
         }
 
+
+        // NT: NtSetInformationThread and PsAssignImpersonationToken, build 26300, in the order of their checks.
+        private static NTSTATUS SetImpersonationToken(BinaryEmulator Instance, ulong ThreadHandle, ulong InformationPtr, uint Length)
+        {
+            WinSysHelper Helper = Instance.WinHelper;
+            if (Length != (uint)Helper.PointerSize)
+                return NTSTATUS.STATUS_INFO_LENGTH_MISMATCH;
+
+            if (!Helper.TryReadPointer(InformationPtr, out ulong TokenHandle))
+                return NTSTATUS.STATUS_ACCESS_VIOLATION;
+
+            EmulatedThread Thread = Instance.CurrentThread;
+            WinRemoteThread Remote = null;
+            bool Self = ThreadHandle == HandleManager.CurrentThread || (ThreadHandle == HandleManager.CurrentThread32 && Helper.PointerSize == 4);
+            if (!Self)
+            {
+                NTSTATUS ThreadStatus = Helper.ReferenceObjectByHandle(ThreadHandle, AccessMask.ThreadSetThreadToken, out Thread);
+                if (ThreadStatus == NTSTATUS.STATUS_OBJECT_TYPE_MISMATCH)
+                    ThreadStatus = Helper.ReferenceObjectByHandle(ThreadHandle, AccessMask.ThreadSetThreadToken, out Remote);
+
+                if (ThreadStatus != NTSTATUS.STATUS_SUCCESS)
+                    return ThreadStatus;
+            }
+
+            WinToken Token = null;
+            if (TokenHandle != 0)
+            {
+                NTSTATUS TokenStatus = Helper.ReferenceObjectByHandle(TokenHandle, AccessMask.TokenImpersonate, out Token);
+                if (TokenStatus != NTSTATUS.STATUS_SUCCESS)
+                    return TokenStatus;
+
+                if (Token.Type != TokenType.Impersonation)
+                    return NTSTATUS.STATUS_BAD_TOKEN_TYPE;
+            }
+
+            if (Remote != null)
+                return SendImpersonationToken(Instance, Remote, Token);
+
+            AssignImpersonationToken(Instance, Thread, Token);
+            return NTSTATUS.STATUS_SUCCESS;
+        }
+
+        // NT: the thread holds the token object, not the handle, at the level its process may hold it.
+        private static void AssignImpersonationToken(BinaryEmulator Instance, EmulatedThread Thread, WinToken Token)
+        {
+            if (Token != null)
+            {
+                SecurityImpersonationLevel Level = NtQueryInformationToken.LevelOnThread(Instance.WinHelper.OwnProcess.GetPrimaryToken(), Token);
+                if (Level != Token.ImpersonationLevel)
+                {
+                    Token.CopiedToThread = true;
+                    if (!Token.LoweredOnThread)
+                    {
+                        Token.LoweredOnThread = true;
+                        Utils.LogError($"[Issues] Thread {Thread.ThreadId} holds a token at identification level, and Brovan does not refuse what it opens under one.");
+                    }
+
+                    Token = Token.Duplicate(TokenType.Impersonation, Level, Token.EffectiveOnly);
+                }
+            }
+
+            WinEmulatedThread.GetState(Thread).ImpersonationToken = Token;
+        }
+
+        // NT: a thread that has ended answers success, with a token and with NULL.
+        private static NTSTATUS SendImpersonationToken(BinaryEmulator Instance, WinRemoteThread Thread, WinToken Token)
+        {
+            if (Thread.Process == null || Thread.Process.HasExited)
+                return NTSTATUS.STATUS_SUCCESS;
+
+            byte[] Form = Array.Empty<byte>();
+            if (Token != null)
+            {
+                Form = TokenTransfer.Write(Token);
+                if (Form == null || Form.Length > GuestSessionMailbox.MaxPayloadBytes)
+                {
+                    Utils.LogError("[-] NtSetInformationThread: a token is not set on a thread of another process, because it does not fit the token form.");
+                    return NTSTATUS.STATUS_INSUFFICIENT_RESOURCES;
+                }
+            }
+
+            return RemoteCalls.Start(Instance, new TokenDelivery(Thread, Token, Form));
+        }
+
+        // An empty form removes the thread's token. Form is the sender's lane, which another process can still write.
+        internal static NTSTATUS ReceiveImpersonationToken(BinaryEmulator Instance, ulong ThreadId, ulong OwningProcessId, ReadOnlySpan<byte> Form,
+            out bool Kept)
+        {
+            Kept = false;
+            if (ThreadId > uint.MaxValue || !Instance.Threads.TryGetValue((uint)ThreadId, out EmulatedThread Thread) || Thread == null
+                || Thread.State == EmulatedThreadState.Terminated)
+                return NTSTATUS.STATUS_SUCCESS;
+
+            WinToken Token = null;
+            if (!Form.IsEmpty)
+            {
+                if (!TokenTransfer.TryRead(Form.ToArray(), OwningProcessId, out Token))
+                    return NTSTATUS.STATUS_INVALID_PARAMETER;
+
+                if (Token.Type != TokenType.Impersonation)
+                    return NTSTATUS.STATUS_BAD_TOKEN_TYPE;
+            }
+
+            AssignImpersonationToken(Instance, Thread, Token);
+            Kept = Token != null;
+            return NTSTATUS.STATUS_SUCCESS;
+        }
+
+        private sealed class TokenDelivery : RemoteCall
+        {
+            private readonly WinToken Token;
+
+            internal TokenDelivery(WinRemoteThread Thread, WinToken Token, byte[] Form)
+                : base(Thread.Process, SessionOperation.SetThreadToken, Thread.ThreadId, Token?.OwningProcessId ?? 0, Form, 0)
+            {
+                this.Token = Token;
+            }
+
+            internal override NTSTATUS ExitedStatus => NTSTATUS.STATUS_SUCCESS;
+
+            // Result is 1 when the target's thread keeps the token.
+            internal override NTSTATUS Ended(BinaryEmulator Instance, MailboxOutcome Outcome, NTSTATUS Status, ulong Result, ReadOnlySpan<byte> Answer)
+            {
+                if (Token != null && Outcome == MailboxOutcome.Answered && Status == NTSTATUS.STATUS_SUCCESS && Result != 0)
+                    Token.CopiedToThread = true;
+
+                return StatusOf(Outcome, Status);
+            }
+        }
 
         private static NTSTATUS HandleThreadZeroTlsCell(BinaryEmulator Instance, ulong ThreadInformationPtr, uint ThreadInformationLength)
         {
