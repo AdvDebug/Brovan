@@ -2720,12 +2720,19 @@ namespace Brovan.Core.Emulation.OS.Windows
             CurrentCount = (int)Math.Min((long)Count + ReleaseCount, MaximumCount);
         }
 
-        internal override bool IsSignaledFor(BinaryEmulator Instance, EmulatedThread Thread) => Count > 0;
+        // The record at the home that keeps the count of a named semaphore of the session. Set before the first handle and
+        // never cleared. Null for a semaphore that this process alone decides.
+        internal SharedEventKey Shared;
+
+        internal bool IsShared => Shared != null;
+
+        // The home decides every wait on a shared semaphore, so it is never signalled here.
+        internal override bool IsSignaledFor(BinaryEmulator Instance, EmulatedThread Thread) => Count > 0 && Shared == null;
 
         internal override bool TryAcquireFor(BinaryEmulator Instance, EmulatedThread Thread, out NTSTATUS Status)
         {
             Status = NTSTATUS.STATUS_SUCCESS;
-            if (Count <= 0)
+            if (Count <= 0 || Shared != null)
                 return false;
 
             CurrentCount--;

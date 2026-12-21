@@ -139,6 +139,58 @@ namespace Brovan.Tests
             Assert.Equal(SharedObjectKind.None, _table.LookupKind(Name, true));
         }
 
+        private static readonly SharedCreation SemaphoreState = new SharedCreation(Count: 1, Maximum: 2);
+
+        [Fact]
+        public void ANamedSemaphoreEndsAtTheLastClose()
+        {
+            SharedElement Semaphore = Hold(ParentMain, SharedObjectKind.Semaphore, SharedDisposition.Create, SemaphoreState);
+            Assert.Equal(Semaphore, Hold(ChildMain, SharedObjectKind.Semaphore, SharedDisposition.Open));
+
+            Assert.Equal(NTSTATUS.STATUS_SUCCESS, _table.Close(Parent, Semaphore.Id, Semaphore.Generation));
+            Assert.Equal(NTSTATUS.STATUS_SUCCESS, _table.ReleaseSemaphore(Child, Semaphore.Id, Semaphore.Generation, 1, out int Previous));
+            Assert.Equal(1, Previous);
+
+            Assert.Equal(NTSTATUS.STATUS_SUCCESS, _table.Close(Child, Semaphore.Id, Semaphore.Generation));
+            Assert.Equal(SharedObjectKind.None, _table.LookupKind(Name, true));
+            Assert.Equal(NTSTATUS.STATUS_INVALID_HANDLE, _table.ReleaseSemaphore(Child, Semaphore.Id, Semaphore.Generation, 1, out _));
+            Assert.True(_table.IsEmpty);
+        }
+
+        [Fact]
+        public void ANamedSemaphoreEndsWhenItsLastHolderEnds()
+        {
+            SharedElement Semaphore = Hold(ParentMain, SharedObjectKind.Semaphore, SharedDisposition.Create, SemaphoreState);
+            Hold(ChildMain, SharedObjectKind.Semaphore, SharedDisposition.Open);
+
+            _table.Sweep(Parent);
+            Assert.Equal(SharedObjectKind.Semaphore, _table.LookupKind(Name, true));
+
+            _table.Sweep(Child);
+            Assert.Equal(SharedObjectKind.None, _table.LookupKind(Name, true));
+            Assert.NotEqual(Semaphore, Hold(ChildMain, SharedObjectKind.Semaphore, SharedDisposition.Create, SemaphoreState));
+        }
+
+        [Fact]
+        public void ANamedSemaphoreKeepsItsCountAndItsHoldersAcrossAHandover()
+        {
+            SharedElement Semaphore = Hold(ParentMain, SharedObjectKind.Semaphore, SharedDisposition.Create, SemaphoreState);
+            Hold(ChildMain, SharedObjectKind.Semaphore, SharedDisposition.Open);
+
+            HandOver();
+
+            Assert.Equal(NTSTATUS.STATUS_SUCCESS, _table.QuerySemaphore(Child, Semaphore.Id, Semaphore.Generation, out int Count, out int Maximum));
+            Assert.Equal(1, Count);
+            Assert.Equal(2, Maximum);
+            Assert.Equal(NTSTATUS.STATUS_SUCCESS, _table.TryWait(ChildMain, 0, new[] { Semaphore }, false));
+            Assert.Equal(NTSTATUS.STATUS_TIMEOUT, _table.TryWait(ChildMain, 0, new[] { Semaphore }, false));
+
+            _table.Sweep(Parent);
+            Assert.Equal(SharedObjectKind.Semaphore, _table.LookupKind(Name, true));
+            Assert.Equal(NTSTATUS.STATUS_SUCCESS, _table.Close(Child, Semaphore.Id, Semaphore.Generation));
+            Assert.Equal(SharedObjectKind.None, _table.LookupKind(Name, true));
+        }
+
         // NT: the views keep the memory of a section after its name went. The memory of a named section opens by its
         // location while any process maps it, also after the process that made it let go.
         [Fact]

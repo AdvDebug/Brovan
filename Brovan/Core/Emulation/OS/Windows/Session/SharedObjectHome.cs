@@ -35,10 +35,12 @@ namespace Brovan.Core.Emulation.OS.Windows
         private const byte CreateManualReset = 4;
         private const byte CreateSignaled = 8;
 
-        // The record, its reservation and the table epoch, then the mode of an event, which the proxy of an opener needs.
-        // The state of a section record follows (EncodeSection).
+        // The record, its reservation and the table epoch, then the mode of an event and the maximum of a semaphore, which
+        // the proxy of an opener needs. The state of a section record follows (EncodeSection).
         internal const int OpenAnswerBytes = 32;
         internal const int OpenAnswerManualReset = 24;
+        internal const int OpenAnswerMaximum = 28;
+        private const int SemaphoreStateBytes = 8;
 
         private const int CreateStateOffset = 12;
         private const int SectionHeaderBytes = 24;
@@ -60,7 +62,9 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         internal static bool IsHome => Volatile.Read(ref _table) != null;
 
-        internal static bool Serves(SessionOperation Operation) => Operation >= SessionOperation.ObjectCreateOrOpen && Operation <= SessionOperation.ObjectEndPackets;
+        internal static bool Serves(SessionOperation Operation)
+            => (Operation >= SessionOperation.ObjectCreateOrOpen && Operation <= SessionOperation.ObjectEndPackets)
+                || Operation is SessionOperation.ObjectReleaseSemaphore or SessionOperation.ObjectQuerySemaphore;
 
         // Without the session lock. The generation read twice rejects a word that changed under the read.
         internal static bool TryReadHome(out MemberIncarnation Home, out uint ProcessId, out uint State, out ulong Generation)
@@ -442,6 +446,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                     BinaryPrimitives.WriteUInt32LittleEndian(Output.Slice(4), Found.Generation);
                     BinaryPrimitives.WriteUInt64LittleEndian(Output.Slice(8), Reservation);
                     Output[OpenAnswerManualReset] = Found.ManualReset ? (byte)1 : (byte)0;
+                    BinaryPrimitives.WriteInt32LittleEndian(Output.Slice(OpenAnswerMaximum), Found.Maximum);
                     if (SectionBytes != 0)
                         EncodeSection(Output.Slice(OpenAnswerBytes), Found.Section);
                     return Status;
@@ -475,6 +480,25 @@ namespace Brovan.Core.Emulation.OS.Windows
                 {
                     NTSTATUS Status = Table.Release(Caller, Id, Generation, out int Previous);
                     Result = (ulong)(long)Previous;
+                    return Status;
+                }
+
+                // The result is the count before the release, which NtReleaseSemaphore reports.
+                case SessionOperation.ObjectReleaseSemaphore:
+                {
+                    if (Body.Length < 4)
+                        return NTSTATUS.STATUS_INVALID_PARAMETER;
+
+                    NTSTATUS Status = Table.ReleaseSemaphore(Sender, Id, Generation, BinaryPrimitives.ReadInt32LittleEndian(Body), out int Previous);
+                    Result = (uint)Previous;
+                    return Status;
+                }
+
+                // The result is the count in its low half and the maximum in its high half.
+                case SessionOperation.ObjectQuerySemaphore:
+                {
+                    NTSTATUS Status = Table.QuerySemaphore(Sender, Id, Generation, out int Count, out int Maximum);
+                    Result = ((ulong)(uint)Maximum << 32) | (uint)Count;
                     return Status;
                 }
 
@@ -724,7 +748,11 @@ namespace Brovan.Core.Emulation.OS.Windows
         internal static void Sweep(in MemberIncarnation Member) => Volatile.Read(ref _table)?.Sweep(Member);
 
         internal static int NameSize(string Name, string? Shadow, in SharedCreation Creation = default)
-            => CreateHeaderBytes + Name.Length * 2 + (Shadow?.Length ?? 0) * 2 + (Creation.Section.Location != null ? SectionSize(Creation.Section) : 0);
+            => CreateHeaderBytes + Name.Length * 2 + (Shadow?.Length ?? 0) * 2 + StateSize(Creation);
+
+        // What a create sends behind the names: the state of a section, or the count and the maximum of a semaphore.
+        private static int StateSize(in SharedCreation Creation)
+            => Creation.Section.Location != null ? SectionSize(Creation.Section) : Creation.Maximum != 0 ? SemaphoreStateBytes : 0;
 
         private static int SectionSize(in SharedSection Section) => SectionHeaderBytes + Section.Location.Length * 2 + (Section.Descriptor?.Length ?? 0);
 
@@ -777,11 +805,17 @@ namespace Brovan.Core.Emulation.OS.Windows
             Encoding.Unicode.GetBytes(Name, Destination.Slice(CreateHeaderBytes));
             if (Shadow != null)
                 Encoding.Unicode.GetBytes(Shadow, Destination.Slice(CreateHeaderBytes + Name.Length * 2));
+            int StateBytes = StateSize(Creation);
+            Span<byte> State = Destination.Slice(Needed - StateBytes, StateBytes);
+            BinaryPrimitives.WriteInt32LittleEndian(Destination.Slice(CreateStateOffset), StateBytes);
             if (Creation.Section.Location != null)
             {
-                int StateBytes = SectionSize(Creation.Section);
-                BinaryPrimitives.WriteInt32LittleEndian(Destination.Slice(CreateStateOffset), StateBytes);
-                EncodeSection(Destination.Slice(Needed - StateBytes), Creation.Section);
+                EncodeSection(State, Creation.Section);
+            }
+            else if (StateBytes != 0)
+            {
+                BinaryPrimitives.WriteInt32LittleEndian(State, Creation.Count);
+                BinaryPrimitives.WriteInt32LittleEndian(State.Slice(4), Creation.Maximum);
             }
 
             return Needed;
@@ -946,14 +980,26 @@ namespace Brovan.Core.Emulation.OS.Windows
             Disposition = (SharedDisposition)Body[1];
             IgnoreCase = (Body[2] & CreateIgnoreCase) != 0;
             SharedSection Section = default;
-            if (StateBytes != 0 && (Kind != SharedObjectKind.Section || !TryDecodeSection(Body.Slice(Body.Length - StateBytes), out Section)))
+            int Count = 0;
+            int Maximum = 0;
+            ReadOnlySpan<byte> State = Body.Slice(Body.Length - StateBytes);
+            if (Kind == SharedObjectKind.Semaphore && StateBytes == SemaphoreStateBytes)
+            {
+                Count = BinaryPrimitives.ReadInt32LittleEndian(State);
+                Maximum = BinaryPrimitives.ReadInt32LittleEndian(State.Slice(4));
+            }
+            else if (StateBytes != 0 && (Kind != SharedObjectKind.Section || !TryDecodeSection(State, out Section)))
+            {
                 return false;
+            }
 
-            Creation = new SharedCreation((Body[2] & CreateInitialOwner) != 0, (Body[2] & CreateManualReset) != 0, (Body[2] & CreateSignaled) != 0, Section);
+            Creation = new SharedCreation((Body[2] & CreateInitialOwner) != 0, (Body[2] & CreateManualReset) != 0, (Body[2] & CreateSignaled) != 0, Section,
+                Count, Maximum);
             Name = Encoding.Unicode.GetString(Body.Slice(CreateHeaderBytes, Bytes));
             if (ShadowBytes != 0)
                 Shadow = Encoding.Unicode.GetString(Body.Slice(CreateHeaderBytes + Bytes, ShadowBytes));
-            return Kind is SharedObjectKind.Mutex or SharedObjectKind.Event or SharedObjectKind.Section && Disposition <= SharedDisposition.Open;
+            return Kind is SharedObjectKind.Mutex or SharedObjectKind.Event or SharedObjectKind.Section or SharedObjectKind.Semaphore
+                && Disposition <= SharedDisposition.Open;
         }
 
         internal static bool TryReadObjects(ReadOnlySpan<byte> Body, out bool All, out ulong Sequence, out long Deadline, out SharedElement[] Objects)
@@ -980,6 +1026,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 {
                     case SharedObjectKind.Mutex:
                     case SharedObjectKind.Event:
+                    case SharedObjectKind.Semaphore:
                         Read[Index] = new SharedElement(Kind, First, Second);
                         break;
 

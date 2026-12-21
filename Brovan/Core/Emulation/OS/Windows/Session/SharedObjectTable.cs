@@ -11,6 +11,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         // A remote process in a wait registration. No record has this kind.
         Process,
         Section,
+        Semaphore,
     }
 
     internal enum SharedDisposition : byte
@@ -67,7 +68,8 @@ namespace Brovan.Core.Emulation.OS.Windows
     }
 
     // The state a create gives a new record. An open, and a create that finds the name, leave the record as it is.
-    internal readonly record struct SharedCreation(bool InitialOwner = false, bool ManualReset = false, bool Signaled = false, SharedSection Section = default);
+    internal readonly record struct SharedCreation(bool InitialOwner = false, bool ManualReset = false, bool Signaled = false, SharedSection Section = default,
+        int Count = 0, int Maximum = 0);
 
     internal readonly record struct SharedMutexState(int CurrentCount, bool OwnedByCaller, bool Abandoned, uint OwnerProcessId, uint OwnerThreadId);
 
@@ -94,6 +96,10 @@ namespace Brovan.Core.Emulation.OS.Windows
             internal bool ManualReset;
             internal bool Signaled;
             internal SharedSection Section;
+
+            // NT: a semaphore is signalled while its count is above zero, and a wait takes one.
+            internal int Count;
+            internal int Maximum;
             internal readonly List<QueuedWait> Waits = new();
         }
 
@@ -223,6 +229,11 @@ namespace Brovan.Core.Emulation.OS.Windows
                         Writer.Write(Each.Section.Descriptor?.Length ?? 0);
                         if (Each.Section.Descriptor != null)
                             Writer.Write(Each.Section.Descriptor);
+                        break;
+
+                    case SharedObjectKind.Semaphore:
+                        Writer.Write(Each.Count);
+                        Writer.Write(Each.Maximum);
                         break;
 
                     default:
@@ -371,11 +382,11 @@ namespace Brovan.Core.Emulation.OS.Windows
                 Each.Indexed = (Flags & SavedIndexed) != 0;
                 Each.Name = Named ? Reader.ReadString() : string.Empty;
 
-                // A record keeps its name after the name left the index. A record with no name has no index entry, and a
-                // section always has a name.
-                if (Each.Kind is not (SharedObjectKind.Mutex or SharedObjectKind.Event or SharedObjectKind.Section)
+                // A record keeps its name after the name left the index. A record with no name has no index entry.
+                // A section and a semaphore always have a name.
+                if (Each.Kind is not (SharedObjectKind.Mutex or SharedObjectKind.Event or SharedObjectKind.Section or SharedObjectKind.Semaphore)
                     || (Flags & ~(SavedNamePresent | SavedIndexed)) != 0 || Named != (Each.Name.Length != 0) || (Each.Indexed && !Named)
-                    || (Each.Kind == SharedObjectKind.Section && !Named) || Each.Name.Length > MaxSavedNameChars)
+                    || (Each.Kind is SharedObjectKind.Section or SharedObjectKind.Semaphore && !Named) || Each.Name.Length > MaxSavedNameChars)
                     return null;
 
                 Each.Reservations = Reader.ReadInt32();
@@ -404,6 +415,13 @@ namespace Brovan.Core.Emulation.OS.Windows
                             return null;
                         break;
                     }
+
+                    case SharedObjectKind.Semaphore:
+                        Each.Count = Reader.ReadInt32();
+                        Each.Maximum = Reader.ReadInt32();
+                        if (Each.Count < 0 || Each.Count > Each.Maximum)
+                            return null;
+                        break;
 
                     default:
                         Each.ManualReset = Reader.ReadBoolean();
@@ -528,7 +546,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                             continue;
                         }
 
-                        if (Kind != SharedObjectKind.Mutex && Kind != SharedObjectKind.Event)
+                        if (Kind is not (SharedObjectKind.Mutex or SharedObjectKind.Event or SharedObjectKind.Semaphore))
                             return null;
 
                         Record? Found = Table.LiveRecord(Reader.ReadInt32());
@@ -540,8 +558,8 @@ namespace Brovan.Core.Emulation.OS.Windows
                     if (State.Pending.ContainsKey(Wait.Sequence))
                         return null;
 
-                    // A packet waits on one event, for the member and without a deadline.
-                    if (Wait.Packet && (Objects != 1 || Processes != 0 || Wait.Records[0].Kind != SharedObjectKind.Event || Wait.All
+                    // A packet waits on one event or one semaphore, for the member and without a deadline.
+                    if (Wait.Packet && (Objects != 1 || Processes != 0 || Wait.Records[0].Kind is not (SharedObjectKind.Event or SharedObjectKind.Semaphore) || Wait.All
                         || Wait.Owner.ThreadId != 0 || Wait.Deadline != long.MaxValue))
                         return null;
 
@@ -675,7 +693,8 @@ namespace Brovan.Core.Emulation.OS.Windows
                 if (Disposition == SharedDisposition.Open)
                     return NTSTATUS.STATUS_OBJECT_NAME_NOT_FOUND;
 
-                if (Kind == SharedObjectKind.Section && !Creation.Section.IsValid)
+                if ((Kind == SharedObjectKind.Section && !Creation.Section.IsValid)
+                    || (Kind == SharedObjectKind.Semaphore && (Creation.Maximum <= 0 || Creation.Count < 0 || Creation.Count > Creation.Maximum)))
                     return NTSTATUS.STATUS_INVALID_PARAMETER;
 
                 Found = Allocate(Kind, Name, Indexed: true);
@@ -687,6 +706,11 @@ namespace Brovan.Core.Emulation.OS.Windows
                 else if (Kind == SharedObjectKind.Section)
                 {
                     Found.Section = Creation.Section;
+                }
+                else if (Kind == SharedObjectKind.Semaphore)
+                {
+                    Found.Count = Creation.Count;
+                    Found.Maximum = Creation.Maximum;
                 }
                 else if (Creation.InitialOwner)
                 {
@@ -891,6 +915,45 @@ namespace Brovan.Core.Emulation.OS.Windows
             return NTSTATUS.STATUS_SUCCESS;
         }
 
+        // NT: a release that would pass the maximum changes nothing and fails, and the previous count is not reported.
+        internal NTSTATUS ReleaseSemaphore(in MemberIncarnation Caller, int Id, uint Generation, int ReleaseCount, out int PreviousCount)
+        {
+            PreviousCount = 0;
+            NTSTATUS Status = FindSemaphore(Caller, Id, Generation, out Record? Found);
+            if (Status != NTSTATUS.STATUS_SUCCESS)
+                return Status;
+
+            if (ReleaseCount <= 0)
+                return NTSTATUS.STATUS_INVALID_PARAMETER;
+
+            if (Found!.Count > Found.Maximum - ReleaseCount)
+                return NTSTATUS.STATUS_SEMAPHORE_LIMIT_EXCEEDED;
+
+            PreviousCount = Found.Count;
+            Found.Count += ReleaseCount;
+            Dispatch(Found);
+            return NTSTATUS.STATUS_SUCCESS;
+        }
+
+        internal NTSTATUS QuerySemaphore(in MemberIncarnation Caller, int Id, uint Generation, out int Count, out int Maximum)
+        {
+            NTSTATUS Status = FindSemaphore(Caller, Id, Generation, out Record? Found);
+            Count = Found?.Count ?? 0;
+            Maximum = Found?.Maximum ?? 0;
+            return Status;
+        }
+
+        private NTSTATUS FindSemaphore(in MemberIncarnation Caller, int Id, uint Generation, out Record? Found)
+        {
+            Found = Get(Id, Generation);
+            NTSTATUS Status = Found == null || !Reaches(Found, Caller) ? NTSTATUS.STATUS_INVALID_HANDLE
+                : Found.Kind != SharedObjectKind.Semaphore ? NTSTATUS.STATUS_OBJECT_TYPE_MISMATCH
+                : NTSTATUS.STATUS_SUCCESS;
+            if (Status != NTSTATUS.STATUS_SUCCESS)
+                Found = null;
+            return Status;
+        }
+
         internal NTSTATUS Query(in SharedOwner Caller, int Id, uint Generation, out SharedMutexState State)
         {
             State = default;
@@ -990,14 +1053,14 @@ namespace Brovan.Core.Emulation.OS.Windows
             return NTSTATUS.STATUS_PENDING;
         }
 
-        // NT: the grant takes an auto-reset event.
+        // NT: the grant takes an auto-reset event, and one count of a semaphore.
         internal NTSTATUS Associate(in SharedOwner Caller, ulong Sequence, int Id, uint Generation)
         {
             Record? Found = Get(Id, Generation);
             if (Found == null || !Found.Holders.Contains(Caller.Member))
                 return NTSTATUS.STATUS_INVALID_HANDLE;
 
-            if (Found.Kind != SharedObjectKind.Event)
+            if (Found.Kind is not (SharedObjectKind.Event or SharedObjectKind.Semaphore))
                 return NTSTATUS.STATUS_OBJECT_TYPE_MISMATCH;
 
             // A registration holds the place of its result, so the bound is checked before the take.
@@ -1437,17 +1500,27 @@ namespace Brovan.Core.Emulation.OS.Windows
         private static bool IsThread(QueuedWait Queued, uint ThreadId, ulong ThreadSequence)
             => Queued.Owner.ThreadId == ThreadId && (Queued.ThreadSequence == 0 || Queued.ThreadSequence == ThreadSequence);
 
-        private static bool CanTake(Record Found, in SharedOwner Caller)
-            => Found.Kind == SharedObjectKind.Event ? Found.Signaled : Found.Recursion == 0 || IsOwner(Found, Caller);
+        private static bool CanTake(Record Found, in SharedOwner Caller) => Found.Kind switch
+        {
+            SharedObjectKind.Event => Found.Signaled,
+            SharedObjectKind.Semaphore => Found.Count > 0,
+            _ => Found.Recursion == 0 || IsOwner(Found, Caller),
+        };
 
         // Abandonment is reported once, to the first owner after it. NT: a wait takes an auto-reset event, and a manual-reset
-        // event stays set.
+        // event stays set. A wait takes one count of a semaphore.
         private static bool Take(Record Found, in SharedOwner Caller, ulong ThreadSequence)
         {
             if (Found.Kind == SharedObjectKind.Event)
             {
                 if (!Found.ManualReset)
                     Found.Signaled = false;
+                return false;
+            }
+
+            if (Found.Kind == SharedObjectKind.Semaphore)
+            {
+                Found.Count--;
                 return false;
             }
 

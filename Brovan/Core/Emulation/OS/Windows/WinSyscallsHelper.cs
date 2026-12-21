@@ -12955,7 +12955,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 // is another object, and handles are counted by the object's name, so this one gives its name up.
                 if (LastHandle && ClosingSection.Shared != null)
                 {
-                    SharedObjectClient.Closed(Emulator, ClosingSection);
+                    SharedObjectClient.ClosedNamed(Emulator, ClosingSection);
                     ClosingSection.Name = GenerateAnonymousObjectName("Section_");
                 }
 
@@ -13002,6 +13002,10 @@ namespace Brovan.Core.Emulation.OS.Windows
 
                 case WinEvent { IsShared: true } Event:
                     SharedObjectClient.Closed(Emulator, Event);
+                    break;
+
+                case WinSemaphore { IsShared: true } Semaphore:
+                    SharedObjectClient.ClosedNamed(Emulator, Semaphore);
                     break;
 
                 case WinPort Port:

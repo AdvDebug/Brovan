@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using Brovan.Core.Helpers;
 
 namespace Brovan.Core.Emulation.OS.Windows.Win32k
 {
@@ -101,6 +102,13 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 out WinSemaphore Semaphore);
             if (Status != NTSTATUS.STATUS_SUCCESS)
                 return Status;
+
+            // The composition releases the present limit from its own passes, and the count of a shared semaphore is at the home.
+            if (Semaphore is { IsShared: true })
+            {
+                Utils.LogError("[Issues] NtBindCompositionSurface was given a present limit semaphore that is shared with another process, and Brovan releases it only in this process. It is refused.");
+                return NTSTATUS.STATUS_NOT_SUPPORTED;
+            }
 
             Status = Instance.WinHelper.ReferenceOptionalObjectByHandle(ReadHandle(Info, OffsetWindow + 2 * HandleSize, Wide), AccessMask.StandardRightsAll,
                 out DxgkSharedSyncObject SharedFence);

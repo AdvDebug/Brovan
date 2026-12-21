@@ -27,7 +27,8 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (!Instance.WinHelper.TryLookupNameForOpen(FullName, Attributes, out WinSemaphore? Semaphore, out NTSTATUS Status))
             {
                 if (Status == NTSTATUS.STATUS_OBJECT_NAME_NOT_FOUND && SharedObjectClient.Covers(Instance, FullName))
-                    return SharedObjectClient.CheckKind(Instance, FullName, Attributes, true, SharedObjectClient.NotFound);
+                    return SharedObjectClient.CreateOrOpen(Instance, SharedObjectKind.Semaphore, FullName, Attributes, SharedDisposition.Open, default,
+                        (AccessMask)(uint)DesiredAccess, SemaphoreHandlePtr);
 
                 return Status;
             }

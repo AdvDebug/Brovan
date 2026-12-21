@@ -43,11 +43,9 @@ namespace Brovan.Core.Emulation.OS.Windows
                 ObjectHandleFlags Flags = WinSysHelper.NewHandleFlagsOf(Attributes);
                 if (Existing == null && SharedObjectClient.Covers(Instance, Name))
                 {
-                    return SharedObjectClient.CheckKind(Instance, Name, Attributes, false, () =>
-                    {
-                        WinHandle Created = Instance.WinHelper.CreateSemaphoreHandle(Name, InitialCount, MaximumCount, Permissions, Flags);
-                        return Instance.WinHelper.PublishNewHandle(SemaphoreHandlePtr, Created.Handle);
-                    });
+                    SharedDisposition Disposition = (Attributes & WinSysHelper.OBJ_OPENIF) != 0 ? SharedDisposition.OpenIf : SharedDisposition.Create;
+                    return SharedObjectClient.CreateOrOpen(Instance, SharedObjectKind.Semaphore, Name, Attributes, Disposition,
+                        new SharedCreation(Count: InitialCount, Maximum: MaximumCount), Permissions, SemaphoreHandlePtr);
                 }
 
                 WinHandle Handle = Existing != null

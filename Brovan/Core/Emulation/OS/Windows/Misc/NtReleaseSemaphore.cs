@@ -10,7 +10,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         {
             ulong SemaphoreHandle = Instance.WinHelper.GetArg(0);
             WinSemaphore? Semaphore = LookUpSemaphore(Instance, SemaphoreHandle);
-            if (Semaphore == null)
+            if (Semaphore == null || Semaphore.IsShared)
                 return WinSyscallDomain.KernelLock;
 
             Instance.WinHelper.SetResolvedObject(SemaphoreHandle, Semaphore);
@@ -50,6 +50,9 @@ namespace Brovan.Core.Emulation.OS.Windows
             WinSemaphore? Semaphore = Instance.WinHelper.TakeResolvedObject<WinSemaphore>(SemaphoreHandle) ?? LookUpSemaphore(Instance, SemaphoreHandle);
             if (Semaphore == null)
                 return NTSTATUS.STATUS_INVALID_HANDLE;
+
+            if (Semaphore.Shared is SharedEventKey Shared)
+                return SharedObjectClient.ReleaseSemaphore(Instance, Shared, ReleaseCount, PreviousCountPtr);
 
             int PreviousCount;
             using (Semaphore.EnterStateScope())

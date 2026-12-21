@@ -124,11 +124,11 @@ namespace Brovan.Core.Emulation.OS.Windows
             }
 
             // A section made from a file, an image section and a reserved section stay in this process.
-            return SharedObjectClient.CheckKind(Instance, FullName, ObjectAttributes, false, () =>
+            return SharedObjectClient.CheckKind(Instance, FullName, ObjectAttributes, () =>
             {
                 using GeneralHelper.IO.ProbeScope Later = GeneralHelper.IO.BeginProbeScope();
                 return CreateLocal();
-            }, SharedObjectKind.Section);
+            });
 
             NTSTATUS CreateLocal()
             {

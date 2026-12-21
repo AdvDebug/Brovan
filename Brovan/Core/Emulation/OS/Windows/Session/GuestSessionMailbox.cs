@@ -40,6 +40,8 @@ namespace Brovan.Core.Emulation.OS.Windows
         ObjectAssociatePacket = 29,
         ObjectCancelPacket = 30,
         ObjectEndPackets = 31,
+        ObjectReleaseSemaphore = 34,
+        ObjectQuerySemaphore = 35,
     }
 
     internal enum MailboxOutcome

@@ -284,7 +284,8 @@ namespace Brovan.Core.Emulation.OS.Windows
         {
             for (int i = 0; i < WaitObjectCount; i++)
             {
-                if (WaitObjects[i].Waitable is null or WinIoCompletion or WinWorkerFactory or WinSharedMutex or WinEvent { IsShared: true })
+                if (WaitObjects[i].Waitable is null or WinIoCompletion or WinWorkerFactory or WinSharedMutex or WinEvent { IsShared: true }
+                    or WinSemaphore { IsShared: true })
                     return true;
             }
 

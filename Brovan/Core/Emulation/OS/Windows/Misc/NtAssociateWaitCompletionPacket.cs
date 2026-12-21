@@ -30,22 +30,25 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (SharedObjectClient.TryCollectFirst(Instance, Instance.CurrentThread, Completion))
                 return NTSTATUS.STATUS_PENDING;
 
-            WinEvent SharedTarget = null;
+            SharedEventKey SharedTarget = null;
             using (Packet.EnterStateScope())
             {
                 // NT keeps a packet associated until its completion leaves the port.
                 if (Packet.Associated)
                     return NTSTATUS.STATUS_INVALID_PARAMETER_1;
 
+                // The home decides an event or a semaphore that it keeps, so the packet registers there.
                 if (TargetWait.Waitable is WinEvent Event && !Event.TryMarkUsedLocally())
-                    SharedTarget = Event;
+                    SharedTarget = Event.Shared;
+                else if (TargetWait.Waitable is WinSemaphore Semaphore)
+                    SharedTarget = Semaphore.Shared;
 
                 Packet.Associate(Completion, TargetWait, KeyContext, ApcContext, IoStatus, IoStatusInformation,
                     SharedTarget != null ? SharedObjectClient.NextPacketSequence() : 0);
             }
 
             if (SharedTarget != null)
-                return SharedObjectClient.AssociatePacket(Instance, Packet, SharedTarget.Shared, AlreadySignaledPtr);
+                return SharedObjectClient.AssociatePacket(Instance, Packet, SharedTarget, AlreadySignaledPtr);
 
             if (Instance.WinHelper.HasPendingConnectReplies && Target is WinPort Port)
                 AlpcMessaging.DeliverConnectReplyForRoute(Instance, Port, Completion);

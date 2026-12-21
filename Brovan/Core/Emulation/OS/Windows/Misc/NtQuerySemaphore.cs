@@ -51,16 +51,16 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (Semaphore == null)
                 return NTSTATUS.STATUS_INVALID_HANDLE;
 
-            SEMAPHORE_BASIC_INFORMATION Information = new SEMAPHORE_BASIC_INFORMATION
-            {
-                CurrentCount = Semaphore.CurrentCount,
-                MaximumCount = Semaphore.MaximumCount
-            };
+            if (Semaphore.Shared is SharedEventKey Shared)
+                return SharedObjectClient.QuerySemaphore(Instance, Shared, (Count, Maximum) => Write(Instance, SemaphoreInformation, Count, Maximum));
 
-            if (!StructSerializer.WriteStruct(Instance, SemaphoreInformation, Information).Success)
-                return NTSTATUS.STATUS_ACCESS_VIOLATION;
+            return Write(Instance, SemaphoreInformation, Semaphore.CurrentCount, Semaphore.MaximumCount);
+        }
 
-            return NTSTATUS.STATUS_SUCCESS;
+        private static NTSTATUS Write(BinaryEmulator Instance, ulong SemaphoreInformation, int Count, int Maximum)
+        {
+            SEMAPHORE_BASIC_INFORMATION Information = new SEMAPHORE_BASIC_INFORMATION { CurrentCount = Count, MaximumCount = Maximum };
+            return StructSerializer.WriteStruct(Instance, SemaphoreInformation, Information).Success ? NTSTATUS.STATUS_SUCCESS : NTSTATUS.STATUS_ACCESS_VIOLATION;
         }
     }
 }

@@ -186,7 +186,6 @@ namespace Brovan.Core.Emulation.OS.Windows
             static (Instance, Result) => Apply(Instance, Result.WaitSequence, Result.Status);
         private static readonly Action<BinaryEmulator, SharedResult> GrantBehind = static (Instance, Result) => Grant(Instance, Result.WaitSequence);
 
-        internal static readonly Func<NTSTATUS> NotFound = static () => NTSTATUS.STATUS_OBJECT_NAME_NOT_FOUND;
 
         // One create or open per name at a time in this process, so a kind lookup and a mutex create never both win a name.
         private static readonly Dictionary<string, TaskCompletionSource> PendingNames = new Dictionary<string, TaskCompletionSource>(StringComparer.OrdinalIgnoreCase);
@@ -206,8 +205,9 @@ namespace Brovan.Core.Emulation.OS.Windows
             => FullName.Length > Directory.Length + 1 && FullName[Directory.Length] == '\\' && FullName.StartsWith(Directory, StringComparison.OrdinalIgnoreCase);
 
         /// <summary>
-        /// Creates or opens a shared mutex or a named event. The answer installs the proxy and writes the handle. Parks the
-        /// caller behind an earlier create or open of the same name. A section goes through CreateOrOpenSection.
+        /// Creates or opens a shared mutex, a named event or a named semaphore. The answer installs the proxy and writes the
+        /// handle. Parks the caller behind an earlier create or open of the same name. A section goes through
+        /// CreateOrOpenSection.
         /// </summary>
         internal static NTSTATUS CreateOrOpen(BinaryEmulator Instance, SharedObjectKind Kind, string FullName, uint Attributes, SharedDisposition Disposition,
             in SharedCreation Creation, AccessMask Access, ulong HandlePtr)
@@ -290,18 +290,17 @@ namespace Brovan.Core.Emulation.OS.Windows
         }
 
         /// <summary>
-        /// Runs a local create or open of an object the home does not keep once the home says no record has the name.
-        /// <paramref name="Local"/> runs under the KernelLock hold that took the answer, before the name is free again.
-        /// <paramref name="Own"/> is the kind of record that the local object has the type of.
+        /// Runs the create of a named section that stays in this process (one made from a file, an image, reserved memory)
+        /// once the home says no record has the name. <paramref name="Local"/> runs under the KernelLock hold that took the
+        /// answer, before the name is free again.
         /// </summary>
-        internal static NTSTATUS CheckKind(BinaryEmulator Instance, string FullName, uint Attributes, bool Open, Func<NTSTATUS> Local,
-            SharedObjectKind Own = SharedObjectKind.None)
+        internal static NTSTATUS CheckKind(BinaryEmulator Instance, string FullName, uint Attributes, Func<NTSTATUS> Local)
         {
             if (TryWaitForName(Instance, FullName, out NTSTATUS Parked))
                 return Parked;
 
-            string? Shadow = Open ? SharedShadow(Instance, FullName) : null;
-            if (!TryEncodeName(Instance, SharedObjectKind.Mutex, SharedDisposition.Open, Attributes, default, FullName, ref Shadow, out byte[] Input))
+            string? Shadow = null;
+            if (!TryEncodeName(Instance, SharedObjectKind.Section, SharedDisposition.Open, Attributes, default, FullName, ref Shadow, out byte[] Input))
                 return NTSTATUS.STATUS_INSUFFICIENT_RESOURCES;
 
             BeginName(FullName);
@@ -317,7 +316,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                         if (Found == SharedObjectKind.None)
                             return Local();
 
-                        if (Found != Own)
+                        if (Found != SharedObjectKind.Section)
                             return NTSTATUS.STATUS_OBJECT_TYPE_MISMATCH;
 
                         if ((Attributes & WinSysHelper.OBJ_OPENIF) == 0)
@@ -348,6 +347,26 @@ namespace Brovan.Core.Emulation.OS.Windows
                     return Status;
                 }));
 
+        // The count before the release is written once the home answered, as NtReleaseSemaphore reports it.
+        internal static NTSTATUS ReleaseSemaphore(BinaryEmulator Instance, SharedEventKey Key, int ReleaseCount, ulong PreviousCountPtr)
+        {
+            byte[] Input = Request(Instance, 4, out Span<byte> Body);
+            BinaryPrimitives.WriteInt32LittleEndian(Body, ReleaseCount);
+            return RemoteCalls.Start(Instance, new SharedObjectCall(SessionOperation.ObjectReleaseSemaphore, (uint)Key.RecordId, Key.RecordGeneration, Input, 0,
+                (Instance, Call, Status, Result, _) =>
+                {
+                    // NT ignores a fault on this write once the count has changed.
+                    if (Status == NTSTATUS.STATUS_SUCCESS && PreviousCountPtr != 0 && !Call.CallerGone)
+                        Instance._emulator.WriteMemory(PreviousCountPtr, (int)Result);
+                    return Status;
+                }));
+        }
+
+        internal static NTSTATUS QuerySemaphore(BinaryEmulator Instance, SharedEventKey Key, Func<int, int, NTSTATUS> Write)
+            => RemoteCalls.Start(Instance, new SharedObjectCall(SessionOperation.ObjectQuerySemaphore, (uint)Key.RecordId, Key.RecordGeneration,
+                Request(Instance, 0, out _), 0, (_, Call, Status, Result, _) =>
+                    Status != NTSTATUS.STATUS_SUCCESS || Call.CallerGone ? Status : Write((int)Result, (int)(Result >> 32))));
+
         // The last local handle closed. The proxy leaves this process, and the home drops its holder after every earlier request.
         internal static void Closed(BinaryEmulator Instance, WinSharedMutex Proxy) => PostNamedClose(Instance, Proxy, Proxy.RecordId, Proxy.RecordGeneration);
 
@@ -364,12 +383,12 @@ namespace Brovan.Core.Emulation.OS.Windows
                 RemoteCalls.Post(Instance, new SharedObjectCall(SessionOperation.ObjectClose, (uint)Key.RecordId, Key.RecordGeneration, Request(Instance, 0, out _), 0, Ignore));
         }
 
-        // NT: the name of a section goes with its last handle, and its views keep the memory. A section whose table was
-        // lost has no holder to drop.
-        internal static void Closed(BinaryEmulator Instance, WinSection Section)
+        // The last handle of the proxy of a named section or a named semaphore closed. NT: the name of a section goes with
+        // its last handle, and its views keep the memory. A proxy whose table was lost has no holder to drop.
+        internal static void ClosedNamed(BinaryEmulator Instance, IHandleObject Proxy)
         {
-            if (Section.Shared is SharedEventKey Key && NamedProxies.Remove(Section))
-                PostNamedClose(Instance, Section, Key.RecordId, Key.RecordGeneration);
+            if (NamedProxies.Remove(Proxy) && TryGetKey(Proxy, out SharedEventKey Key))
+                PostNamedClose(Instance, Proxy, Key.RecordId, Key.RecordGeneration);
         }
 
         private static void PostNamedClose(BinaryEmulator Instance, IHandleObject Proxy, int Id, uint Generation)
@@ -516,13 +535,18 @@ namespace Brovan.Core.Emulation.OS.Windows
                 case WinEvent { Shared: SharedEventKey Key }:
                     Record = new SharedElement(SharedObjectKind.Event, Key.RecordId, Key.RecordGeneration);
                     return true;
+
+                case WinSemaphore { Shared: SharedEventKey Key }:
+                    Record = new SharedElement(SharedObjectKind.Semaphore, Key.RecordId, Key.RecordGeneration);
+                    return true;
             }
 
             Record = default;
             return false;
         }
 
-        // The record at the home that a shared event, the proxy of a shared mutex or the proxy of a named section stands for.
+        // The record at the home that a shared event or the proxy of a shared mutex, of a named section or of a named
+        // semaphore stands for.
         internal static bool TryGetKey(IHandleObject? Object, out SharedEventKey Key)
         {
             Key = Object switch
@@ -530,6 +554,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 WinSharedMutex { Stale: false } Proxy => new SharedEventKey(Proxy.RecordId, Proxy.RecordGeneration, Proxy.TableEpoch),
                 WinEvent Event => Event.Shared,
                 WinSection Section => Section.Shared,
+                WinSemaphore Semaphore => Semaphore.Shared,
                 _ => null,
             };
             return Key != null;
@@ -1140,9 +1165,12 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (Key == null)
                 return Status;
 
-            IHandleObject Proxy = Kind == SharedObjectKind.Event
-                ? EventProxy(Instance, Name, Key, Answer[SharedObjectHome.OpenAnswerManualReset] != 0)
-                : MutexProxy(Instance, Name, Key.RecordId, Key.RecordGeneration, Key.TableEpoch);
+            IHandleObject Proxy = Kind switch
+            {
+                SharedObjectKind.Event => EventProxy(Instance, Name, Key, Answer[SharedObjectHome.OpenAnswerManualReset] != 0),
+                SharedObjectKind.Semaphore => SemaphoreProxy(Instance, Name, Key, BinaryPrimitives.ReadInt32LittleEndian(Answer.Slice(SharedObjectHome.OpenAnswerMaximum))),
+                _ => MutexProxy(Instance, Name, Key.RecordId, Key.RecordGeneration, Key.TableEpoch),
+            };
             return Publish(Instance, Proxy, Access, Flags, Reservation, HandlePtr, Status);
         }
 
@@ -1208,13 +1236,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (Key == null)
                 return Status;
 
-            WinSection? Proxy = null;
-            foreach (IHandleObject Each in NamedProxies)
-            {
-                if (Each is WinSection { Shared: SharedEventKey Known } Found && Known.Names(Key))
-                    Proxy = Found;
-            }
-
+            WinSection? Proxy = FindNamedProxy<WinSection>(Key);
             SharedSection Kept = default;
             NTSTATUS Refusal = NTSTATUS.STATUS_SUCCESS;
             if (Proxy == null && (!SharedObjectHome.TryDecodeSection(Answer.Slice(SharedObjectHome.OpenAnswerBytes), out Kept) || !IsMappable(Kept)))
@@ -1282,19 +1304,44 @@ namespace Brovan.Core.Emulation.OS.Windows
             return Proxy;
         }
 
-        // The event is the proxy of its record. The home keeps the state, so the event starts unsignalled here.
-        private static WinEvent EventProxy(BinaryEmulator Instance, string Name, SharedEventKey Key, bool ManualReset)
+        // One proxy stands for a record in this process, whatever spelling of the name found it.
+        private static T? FindNamedProxy<T>(SharedEventKey Key) where T : class, IHandleObject
         {
             foreach (IHandleObject Each in NamedProxies)
             {
-                if (Each is WinEvent { Shared: SharedEventKey Known } Found && Known.Names(Key))
+                if (Each is T Found && TryGetKey(Each, out SharedEventKey Known) && Known.Names(Key))
                     return Found;
             }
 
-            WinEvent Proxy = new WinEvent { Name = Name, EventType = ManualReset ? ManualResetEvent : AutoResetEvent };
-            Proxy.TryShare(Key, out _);
-            Instance.WinHelper.AddNamedObject(Proxy);
-            NamedProxies.Add(Proxy);
+            return null;
+        }
+
+        // The event is the proxy of its record. The home keeps the state, so the event starts unsignalled here.
+        private static WinEvent EventProxy(BinaryEmulator Instance, string Name, SharedEventKey Key, bool ManualReset)
+        {
+            WinEvent? Proxy = FindNamedProxy<WinEvent>(Key);
+            if (Proxy == null)
+            {
+                Proxy = new WinEvent { Name = Name, EventType = ManualReset ? ManualResetEvent : AutoResetEvent };
+                Proxy.TryShare(Key, out _);
+                Instance.WinHelper.AddNamedObject(Proxy);
+                NamedProxies.Add(Proxy);
+            }
+
+            return Proxy;
+        }
+
+        // The home keeps the count. The proxy keeps the maximum, which never changes.
+        private static WinSemaphore SemaphoreProxy(BinaryEmulator Instance, string Name, SharedEventKey Key, int Maximum)
+        {
+            WinSemaphore? Proxy = FindNamedProxy<WinSemaphore>(Key);
+            if (Proxy == null)
+            {
+                Proxy = new WinSemaphore { Name = Name, MaximumCount = Maximum, Shared = Key };
+                Instance.WinHelper.AddNamedObject(Proxy);
+                NamedProxies.Add(Proxy);
+            }
+
             return Proxy;
         }
 
