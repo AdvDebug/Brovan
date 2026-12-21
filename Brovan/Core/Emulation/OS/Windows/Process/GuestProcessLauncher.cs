@@ -28,11 +28,11 @@ namespace Brovan.Core.Emulation.OS.Windows
     internal static class ProcessInheritance
     {
         private const uint Magic = 0x48495642;
-        private const uint Version = 12;
+        private const uint Version = 13;
         private const int MaxEntries = 4096;
         private const int MaxMounts = 256;
         private const int MaxMountExclusions = 256;
-        private const int MaxFileBytes = 4 << 20;
+        private const int MaxFileBytes = 64 * GuestSessionMailbox.LaneSize;
         private const int MaxEnvironmentBytes = 1 << 20;
         private const int MaxServiceStrings = 1024;
 

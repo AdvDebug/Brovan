@@ -66,6 +66,18 @@ namespace Brovan.Core.Emulation.OS.Windows
                     return NTSTATUS.STATUS_NOT_SUPPORTED;
                 }
 
+                Status = ObjectSecurity.CheckDuplicate(Instance, SourceObject, Flags, SourceAccess, (uint)DesiredAccess, out AccessMask NewAccess);
+                if (Status != NTSTATUS.STATUS_SUCCESS)
+                {
+                    if (CloseSource)
+                        CloseSourceHandle(Instance, SourceHandle);
+
+                    return Status;
+                }
+
+                if (SourceObject is WinProcess)
+                    NewAccess = WinSysHelper.ProcessOpenRights(NewAccess);
+
                 if (!Writable)
                 {
                     if (CloseSource)
@@ -73,12 +85,6 @@ namespace Brovan.Core.Emulation.OS.Windows
 
                     return NTSTATUS.STATUS_ACCESS_VIOLATION;
                 }
-
-                AccessMask NewAccess = ((Flags & DuplicateFlags.DUPLICATE_SAME_ACCESS) != 0)
-                    ? SourceAccess
-                    : (AccessMask)(uint)DesiredAccess;
-                if (SourceObject is WinProcess)
-                    NewAccess = WinSysHelper.ProcessOpenRights(NewAccess);
 
                 ObjectHandleFlags NewAttributes = ((Flags & DuplicateFlags.DUPLICATE_SAME_ATTRIBUTES) != 0)
                     ? SourceAttributes

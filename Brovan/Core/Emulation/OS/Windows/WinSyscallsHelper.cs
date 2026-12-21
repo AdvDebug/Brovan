@@ -1254,11 +1254,16 @@ namespace Brovan.Core.Emulation.OS.Windows
         }
 
         public NTSTATUS ReadObjectAttributes(ulong ObjectAttributesPtr, out uint Length, out ulong RootDirectory, out ulong ObjectName, out uint Attributes)
+            => ReadObjectAttributes(ObjectAttributesPtr, out Length, out RootDirectory, out ObjectName, out Attributes, out _);
+
+        internal NTSTATUS ReadObjectAttributes(ulong ObjectAttributesPtr, out uint Length, out ulong RootDirectory, out ulong ObjectName, out uint Attributes,
+            out ulong SecurityDescriptor)
         {
             Length = 0;
             RootDirectory = 0;
             ObjectName = 0;
             Attributes = 0;
+            SecurityDescriptor = 0;
 
             if (ObjectAttributesPtr == 0)
                 return NTSTATUS.STATUS_SUCCESS;
@@ -1278,12 +1283,14 @@ namespace Brovan.Core.Emulation.OS.Windows
                 RootDirectory = BinaryPrimitives.ReadUInt64LittleEndian(Raw.Slice(0x08));
                 ObjectName = BinaryPrimitives.ReadUInt64LittleEndian(Raw.Slice(0x10));
                 Attributes = BinaryPrimitives.ReadUInt32LittleEndian(Raw.Slice(0x18));
+                SecurityDescriptor = BinaryPrimitives.ReadUInt64LittleEndian(Raw.Slice(0x20));
             }
             else
             {
                 RootDirectory = BinaryPrimitives.ReadUInt32LittleEndian(Raw.Slice(0x04));
                 ObjectName = BinaryPrimitives.ReadUInt32LittleEndian(Raw.Slice(0x08));
                 Attributes = BinaryPrimitives.ReadUInt32LittleEndian(Raw.Slice(0x0C));
+                SecurityDescriptor = BinaryPrimitives.ReadUInt32LittleEndian(Raw.Slice(0x10));
             }
 
             return NTSTATUS.STATUS_SUCCESS;
@@ -1317,10 +1324,14 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         // Same checks as ObpCaptureObjectCreateInformation.
         public NTSTATUS ReadCreateObjectName(ulong ObjectAttributesPtr, out string? FullName, out uint Attributes)
+            => ReadCreateObjectName(ObjectAttributesPtr, out FullName, out Attributes, out _);
+
+        internal NTSTATUS ReadCreateObjectName(ulong ObjectAttributesPtr, out string? FullName, out uint Attributes, out ulong SecurityDescriptor)
         {
             FullName = null;
 
-            NTSTATUS Status = ReadObjectAttributes(ObjectAttributesPtr, out uint Length, out ulong RootDirectory, out ulong ObjectName, out Attributes);
+            NTSTATUS Status = ReadObjectAttributes(ObjectAttributesPtr, out uint Length, out ulong RootDirectory, out ulong ObjectName, out Attributes,
+                out SecurityDescriptor);
             if (Status != NTSTATUS.STATUS_SUCCESS || ObjectAttributesPtr == 0)
                 return Status;
 
@@ -2847,11 +2858,16 @@ namespace Brovan.Core.Emulation.OS.Windows
             return new WinFile() { Device = true, Path = NullDevice.ObjectName, Handler = NullDevice.Handle, Mode = WinFile.FILE_SYNCHRONOUS_IO_NONALERT };
         }
 
+        // NT: standard input holds the generic read rights of a file, and standard output and error hold the generic
+        // write rights with FILE_READ_ATTRIBUTES.
+        private static AccessMask StandardInputAccess => (AccessMask)NtCreateFile.FileGenericMapping.GenericRead;
+        private static AccessMask StandardOutputAccess => (AccessMask)NtCreateFile.FileGenericMapping.GenericWrite | AccessMask.FileReadAttributes;
+
         internal void AddConsoleStandardHandles()
         {
-            STD_IN ??= HandleManager.AddHandle(CreateStandardHandleFile(HostStreamKind.Input), AccessMask.FileReadData, ObjectHandleFlags.Inherit);
-            STD_OUT ??= HandleManager.AddHandle(CreateStandardHandleFile(HostStreamKind.Output), AccessMask.FileWriteData, ObjectHandleFlags.Inherit);
-            STD_ERR ??= HandleManager.AddHandle(CreateStandardHandleFile(HostStreamKind.Error), AccessMask.FileWriteData, ObjectHandleFlags.Inherit);
+            STD_IN ??= HandleManager.AddHandle(CreateStandardHandleFile(HostStreamKind.Input), StandardInputAccess, ObjectHandleFlags.Inherit);
+            STD_OUT ??= HandleManager.AddHandle(CreateStandardHandleFile(HostStreamKind.Output), StandardOutputAccess, ObjectHandleFlags.Inherit);
+            STD_ERR ??= HandleManager.AddHandle(CreateStandardHandleFile(HostStreamKind.Error), StandardOutputAccess, ObjectHandleFlags.Inherit);
         }
 
         internal static WinFile CreateConsoleObject(ConsoleObjectKind Kind)
@@ -2978,6 +2994,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         internal RPC.Ports.BaseSrvNlsUserInfo NlsUserInfo;
         internal Warbird? Warbird;
         internal HandleManager HandleManager;
+        internal readonly ObjectSecurity ObjectSecurity = new ObjectSecurity();
         internal HostJobs HostJobs;
         internal int LazySectionFiles;
         internal readonly RPC.Ports.ScmServices Services = new RPC.Ports.ScmServices();
@@ -12530,9 +12547,18 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         internal WinHandle CreateSectionHandle(string? Name, ulong Size, uint Protection, uint Attributes, string Path, ulong BackingAddress, AccessMask Permissions, IntPtr Storage,
             string SharedMemoryPath, SectionFill Fill)
+            => OpenSectionHandle(CreateUnopenedSection(Name, Size, Protection, Attributes, Path, BackingAddress, Storage, SharedMemoryPath, Fill), Name, Permissions);
+
+        internal WinSection CreateUnopenedSection(string? Name, ulong Size, uint Protection, uint Attributes, string Path, ulong BackingAddress, IntPtr Storage,
+            string SharedMemoryPath, SectionFill Fill)
         {
             WinSection Sec = CreateSection(Name, Size, Protection, Attributes, Path, BackingAddress, Storage, SharedMemoryPath);
             Sec.Fill = Fill;
+            return Sec;
+        }
+
+        internal WinHandle OpenSectionHandle(WinSection Sec, string? Name, AccessMask Permissions)
+        {
             if (!string.IsNullOrEmpty(Name))
                 AddNamedObject(Sec);
 

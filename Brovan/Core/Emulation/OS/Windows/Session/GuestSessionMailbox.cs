@@ -61,7 +61,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         private const int LaneCount = GuestSession.SlotCount + 1;
         private const int SharedLane = GuestSession.SlotCount;
-        private const int LaneSize = 0x10000;
+        internal const int LaneSize = 0x10000;
 
         private const int TargetSize = LaneCount * LaneSize;
 

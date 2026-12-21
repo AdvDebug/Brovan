@@ -118,19 +118,23 @@ namespace Brovan.Core.Emulation.OS.Windows
                 AccessStatusPtr: Helper.GetArg(7));
         }
 
-        private readonly ref struct Descriptor
+        internal readonly ref struct Descriptor
         {
             internal readonly ReadOnlySpan<byte> Owner;
             internal readonly ReadOnlySpan<byte> Group;
             internal readonly ReadOnlySpan<byte> Dacl;
             internal readonly ReadOnlySpan<byte> Sacl;
 
-            internal Descriptor(ReadOnlySpan<byte> Owner, ReadOnlySpan<byte> Group, ReadOnlySpan<byte> Dacl, ReadOnlySpan<byte> Sacl)
+            // NT: a present DACL with no ACL grants every right, so an empty Dacl alone does not say which one it is.
+            internal readonly bool DaclPresent;
+
+            internal Descriptor(ReadOnlySpan<byte> Owner, ReadOnlySpan<byte> Group, ReadOnlySpan<byte> Dacl, ReadOnlySpan<byte> Sacl, bool DaclPresent)
             {
                 this.Owner = Owner;
                 this.Group = Group;
                 this.Dacl = Dacl;
                 this.Sacl = Sacl;
+                this.DaclPresent = DaclPresent;
             }
         }
 
@@ -338,7 +342,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         }
 
         // The spans point into the shared scratch buffer and stay valid until its next use.
-        private static NTSTATUS CaptureDescriptor(BinaryEmulator Instance, ulong DescriptorPtr, out Descriptor Captured)
+        internal static NTSTATUS CaptureDescriptor(BinaryEmulator Instance, ulong DescriptorPtr, out Descriptor Captured)
         {
             Captured = default;
             WinSysHelper Helper = Instance.WinHelper;
@@ -413,11 +417,11 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return NTSTATUS.STATUS_INVALID_ACL;
 
             Captured = new Descriptor(Owner: Storage.Slice(Offsets[OwnerField], Sizes[OwnerField]), Group: Storage.Slice(Offsets[GroupField], Sizes[GroupField]),
-                Dacl: Dacl, Sacl: Sacl);
+                Dacl: Dacl, Sacl: Sacl, DaclPresent: (Control & SeDaclPresent) != 0);
             return NTSTATUS.STATUS_SUCCESS;
         }
 
-        private static bool TryParseSelfRelative(ReadOnlySpan<byte> Bytes, out Descriptor Captured)
+        internal static bool TryParseSelfRelative(ReadOnlySpan<byte> Bytes, out Descriptor Captured)
         {
             Captured = default;
             if (Bytes.Length < SelfRelativeHeaderSize || Bytes[0] != SecurityDescriptorRevision)
@@ -439,7 +443,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (!AclIsValid(Sacl) || !AclIsValid(Dacl))
                 return false;
 
-            Captured = new Descriptor(Owner, Group, Dacl, Sacl);
+            Captured = new Descriptor(Owner, Group, Dacl, Sacl, DaclPresent: (Control & SeDaclPresent) != 0);
             return true;
         }
 

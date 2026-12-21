@@ -50,9 +50,12 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (!Instance.IsRegionMapped(SectionHandlePtr, (uint)Instance.WinHelper.PointerSize))
                 return NTSTATUS.STATUS_ACCESS_VIOLATION;
 
-            NTSTATUS NameStatus = Instance.WinHelper.ReadCreateObjectName(ObjectAttributesPtr, out string FullName, out uint ObjectAttributes);
+            NTSTATUS NameStatus = Instance.WinHelper.ReadCreateObjectName(ObjectAttributesPtr, out string FullName, out uint ObjectAttributes, out ulong DescriptorPtr);
             if (NameStatus != NTSTATUS.STATUS_SUCCESS)
                 return NameStatus;
+
+            if (!ObjectSecurity.TryCapture(Instance, HandleType.SectionHandle, DescriptorPtr, out byte[]? Descriptor, out NTSTATUS CaptureStatus))
+                return CaptureStatus;
 
             if (!Instance.WinHelper.TryLookupNameForCreate(FullName, ObjectAttributes, out WinSection? Existing, out NameStatus))
                 return NameStatus;
@@ -193,7 +196,9 @@ namespace Brovan.Core.Emulation.OS.Windows
                 }
             }
 
-            WinHandle Handle = Instance.WinHelper.CreateSectionHandle(FullName, Size, SectionPageProtection, AllocationAttributes, Path, 0, (AccessMask)(uint)DesiredAccess, Storage, SharedMemoryPath, Fill);
+            WinSection Section = Instance.WinHelper.CreateUnopenedSection(FullName, Size, SectionPageProtection, AllocationAttributes, Path, 0, Storage, SharedMemoryPath, Fill);
+            ObjectSecurity.Keep(Instance.WinHelper, Section, Descriptor);
+            WinHandle Handle = Instance.WinHelper.OpenSectionHandle(Section, FullName, (AccessMask)(uint)DesiredAccess);
             if (Inherit)
                 Instance.WinHelper.HandleManager.SetHandleFlags(Handle.Handle, ObjectHandleFlags.Inherit);
 

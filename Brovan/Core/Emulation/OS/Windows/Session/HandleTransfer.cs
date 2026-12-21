@@ -56,7 +56,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                     return false;
                 }
 
-                if (Instance.WinHelper.TryShareSectionStorage(Section) && TryWriteSection(Writer, Handle, Entry, Section))
+                if (Instance.WinHelper.TryShareSectionStorage(Section) && TryWriteSection(Writer, Handle, Entry, Section, ObjectSecurity.Find(Instance, Section)))
                     return true;
 
                 if ((Instance.Settings.Flags & LogFlags.Issues) != 0)
@@ -141,7 +141,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             return true;
         }
 
-        private static bool TryWriteSection(BinaryWriter Writer, ulong Handle, HandleEntry Entry, WinSection Section)
+        private static bool TryWriteSection(BinaryWriter Writer, ulong Handle, HandleEntry Entry, WinSection Section, byte[]? Descriptor)
         {
             if (Section.SharedMemoryPath == null)
                 return false;
@@ -153,6 +153,9 @@ namespace Brovan.Core.Emulation.OS.Windows
             Writer.Write(Section.Attributes);
             Writer.Write(Section.Path ?? string.Empty);
             Writer.Write(Section.FileUnlinked);
+            Writer.Write(Descriptor?.Length ?? 0);
+            if (Descriptor != null)
+                Writer.Write(Descriptor);
             return true;
         }
 
@@ -367,6 +370,13 @@ namespace Brovan.Core.Emulation.OS.Windows
             uint Attributes = Reader.ReadUInt32();
             string FilePath = Reader.ReadString();
             bool FileUnlinked = Reader.ReadBoolean();
+            int DescriptorLength = Reader.ReadInt32();
+            if ((uint)DescriptorLength > ObjectSecurity.MaxDescriptorBytes)
+                throw new FormatException($"section handle 0x{Handle:X} with a descriptor of 0x{DescriptorLength:X} bytes");
+
+            byte[] Descriptor = Reader.ReadBytes(DescriptorLength);
+            if (Descriptor.Length != DescriptorLength || (DescriptorLength != 0 && !ObjectSecurity.IsKeepable(Descriptor)))
+                throw new FormatException($"section handle 0x{Handle:X} with a damaged descriptor");
 
             if (Size == 0 || Size > uint.MaxValue || (Attributes & SecImage) != 0)
                 throw new FormatException($"section handle 0x{Handle:X} with size 0x{Size:X} and attributes 0x{Attributes:X}");
@@ -383,6 +393,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             WinSection Section = Helper.CreateTransferredSection(Size, Protection, Attributes, string.IsNullOrEmpty(FilePath) ? null : FilePath, Storage, Location);
             Section.FileUnlinked = FileUnlinked;
+            ObjectSecurity.Keep(Helper, Section, DescriptorLength != 0 ? Descriptor : null);
             return Section;
         }
 

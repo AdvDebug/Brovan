@@ -29,30 +29,41 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (SecurityInformation == 0)
                 return NTSTATUS.STATUS_INVALID_PARAMETER;
 
-            // Brovan keeps no descriptor per object, so it reports what the caller's process would give a new object.
-            bool HasDescriptor = Entry.Object == null || HasSecurityDescriptor(Instance, Entry.Object);
-            byte[]? Owner = null;
-            byte[]? Group = null;
-            byte[]? Dacl = null;
+            // NT asks READ_CONTROL of the handle for the owner, the group and the DACL.
+            if (Found && (SecurityInformation & (OwnerSecurityInformation | GroupSecurityInformation | DaclSecurityInformation)) != 0
+                && !HoldsReadControl(Entry.Permissions, GenericMappingOf(Handle, Entry.Object)))
+                return NTSTATUS.STATUS_ACCESS_DENIED;
+
+            // An object with no kept descriptor reports what the caller's process would give a new object.
+            NtAccessCheck.Descriptor Kept = default;
+            bool HasKept = Entry.Object != null && ObjectSecurity.Find(Instance, Entry.Object) is { } KeptBytes
+                && NtAccessCheck.TryParseSelfRelative(KeptBytes, out Kept);
+            bool HasDescriptor = HasKept || Entry.Object == null || HasSecurityDescriptor(Instance, Entry.Object);
+            ReadOnlySpan<byte> Owner = default;
+            ReadOnlySpan<byte> Group = default;
+            ReadOnlySpan<byte> Dacl = default;
             byte DaclAceFlags = 0;
             if (HasDescriptor && (SecurityInformation & (OwnerSecurityInformation | GroupSecurityInformation | DaclSecurityInformation)) != 0)
             {
                 WinToken Token = Instance.WinHelper.OwnProcess.GetPrimaryToken();
                 if ((SecurityInformation & OwnerSecurityInformation) != 0)
-                    Owner = OwnerOf(Token);
+                    Owner = HasKept ? Kept.Owner : OwnerOf(Token);
                 if ((SecurityInformation & GroupSecurityInformation) != 0)
-                    Group = PrimaryGroupOf(Token);
+                    Group = HasKept ? Kept.Group : PrimaryGroupOf(Token);
                 if ((SecurityInformation & DaclSecurityInformation) != 0)
-                    Dacl = DaclOf(Instance, Handle, Entry.Object, Token, out DaclAceFlags);
+                {
+                    // A kept DACL with no ACL is a NULL DACL.
+                    Dacl = HasKept ? Kept.Dacl : DaclOf(Instance, Handle, Entry.Object, Token, out DaclAceFlags);
+                }
             }
 
             byte[]? Sacl = HasDescriptor && (SecurityInformation & LabelSecurityInformation) != 0 ? LabelAclOf(Instance, Handle, Entry.Object) : null;
 
             // NT places the owner, the group, the DACL and then the SACL after the header (SeQuerySecurityDescriptorInfo).
             int OwnerOffset = NtAccessCheck.SelfRelativeHeaderSize;
-            int GroupOffset = OwnerOffset + (Owner?.Length ?? 0);
-            int DaclOffset = GroupOffset + (Group?.Length ?? 0);
-            int SaclOffset = DaclOffset + (Dacl?.Length ?? 0);
+            int GroupOffset = OwnerOffset + Owner.Length;
+            int DaclOffset = GroupOffset + Group.Length;
+            int SaclOffset = DaclOffset + Dacl.Length;
             int Required = SaclOffset + (Sacl?.Length ?? 0);
             if (LengthNeededPtr != 0 && !Instance.WinHelper.WriteUInt32(LengthNeededPtr, (uint)Required))
                 return NTSTATUS.STATUS_ACCESS_VIOLATION;
@@ -72,12 +83,12 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (Sacl != null)
                 Control |= NtAccessCheck.SeSaclPresent | NtAccessCheck.SeSaclAutoInherited;
 
-            Span<byte> SecurityDescriptor = stackalloc byte[Required];
-            NtAccessCheck.WriteSelfRelativeHeader(SecurityDescriptor, Control, OwnerOffset: Owner == null ? 0 : OwnerOffset, GroupOffset: Group == null ? 0 : GroupOffset,
-                DaclOffset: Dacl == null ? 0 : DaclOffset, SaclOffset: Sacl == null ? 0 : SaclOffset);
-            Owner?.CopyTo(SecurityDescriptor.Slice(OwnerOffset));
-            Group?.CopyTo(SecurityDescriptor.Slice(GroupOffset));
-            Dacl?.CopyTo(SecurityDescriptor.Slice(DaclOffset));
+            Span<byte> SecurityDescriptor = Instance.WinHelper.Shared.GetSpan((ulong)Required);
+            NtAccessCheck.WriteSelfRelativeHeader(SecurityDescriptor, Control, OwnerOffset: Owner.IsEmpty ? 0 : OwnerOffset, GroupOffset: Group.IsEmpty ? 0 : GroupOffset,
+                DaclOffset: Dacl.IsEmpty ? 0 : DaclOffset, SaclOffset: Sacl == null ? 0 : SaclOffset);
+            Owner.CopyTo(SecurityDescriptor.Slice(OwnerOffset));
+            Group.CopyTo(SecurityDescriptor.Slice(GroupOffset));
+            Dacl.CopyTo(SecurityDescriptor.Slice(DaclOffset));
             Sacl?.CopyTo(SecurityDescriptor.Slice(SaclOffset));
 
             if (!Instance.WriteMemory(SecurityDescriptorPtr, SecurityDescriptor))
@@ -86,6 +97,13 @@ namespace Brovan.Core.Emulation.OS.Windows
             if ((Instance.Settings.Flags & LogFlags.Syscall) != 0)
                 Instance.TriggerEventMessage($"NtQuerySecurityObject: Handle=0x{Handle:X}, SecurityInformation=0x{SecurityInformation:X}, Length=0x{Length:X}.", LogFlags.Syscall);
             return NTSTATUS.STATUS_SUCCESS;
+        }
+
+        // A handle here keeps the generic bits it was opened with, so they are mapped before the test. A type with no
+        // row cannot map them and is not tested.
+        internal static bool HoldsReadControl(AccessMask Held, GENERIC_MAPPING? Mapping)
+        {
+            return Mapping is not { } Row || HandleManager.Grants((AccessMask)NtAccessCheck.ApplyGenericMapping((uint)Held, Row), AccessMask.ReadControl);
         }
 
         private static bool IsSpecialHandle(ulong Handle)
@@ -211,6 +229,27 @@ namespace Brovan.Core.Emulation.OS.Windows
                 _ => null,
             };
         }
+
+        // The ValidAccessMask of the object type, as ObjectTypesInformation reports it on build 26300. A type has a row
+        // here when it has one in GenericMappingOf.
+        internal static uint? ValidAccessMaskOf(HandleType Type)
+        {
+            return Type switch
+            {
+                HandleType.ProcessHandle or HandleType.ThreadHandle => 0x001FFFFF,
+                HandleType.TokenHandle or HandleType.FileHandle => 0x001F01FF,
+                HandleType.JobHandle or HandleType.RegistryKeyHandle => 0x001F003F,
+                HandleType.MutexHandle => 0x001F0001,
+                HandleType.EventHandle or HandleType.TimerHandle or HandleType.SemaphoreHandle or HandleType.IoCompletionHandle => 0x001F0003,
+                HandleType.SectionHandle => 0x001F001F,
+                HandleType.DirectoryHandle => 0x000F000F,
+                HandleType.WindowStationHandle => 0x000F037F,
+                HandleType.DesktopHandle => 0x000F01FF,
+                _ => null,
+            };
+        }
+
+        internal const uint SymbolicLinkValidAccessMask = 0x000FFFFF;
 
         private static GENERIC_MAPPING Row(uint Read, uint Write, uint Execute, uint All)
             => new GENERIC_MAPPING { GenericRead = Read, GenericWrite = Write, GenericExecute = Execute, GenericAll = All };
