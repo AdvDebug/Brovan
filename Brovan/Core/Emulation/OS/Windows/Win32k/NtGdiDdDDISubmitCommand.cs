@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using Brovan.Core.Helpers;
 
 namespace Brovan.Core.Emulation.OS.Windows.Win32k
 {
@@ -83,9 +84,14 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 return NTSTATUS.STATUS_SUCCESS;
             }
 
-            // An event becomes shared only under KernelLock, so no mark fails after both checks.
-            if (Start is { IsShared: true } || Finish is { IsShared: true } || Start?.TryMarkUsedLocally() == false || Finish?.TryMarkUsedLocally() == false)
+            // The queue waits for Finish in this process, and the state of a shared event is at the home.
+            if (Finish != null && !Finish.TryMarkUsedLocally())
+            {
+                Utils.LogError("[Issues] NtGdiDdDDISubmitCommand was given a finish event that is shared with another process, and Brovan waits for it only in this process. It is refused.");
                 return NTSTATUS.STATUS_NOT_SUPPORTED;
+            }
+
+            Start?.MarkKept();
 
             return Process.Gpu.TryEnqueue(Instance, Context, new DxgkSubmitPacket { Start = Start, Finish = Finish })
                 ? NTSTATUS.STATUS_SUCCESS

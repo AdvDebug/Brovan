@@ -1370,16 +1370,9 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
             if (EventHandle != 0 && TryGetStreamByHandlePort(Port.Name, out AudioStream Stream))
             {
                 WinEvent Event = Instance.WinHelper.GetEventByHandle(EventHandle, AccessMask.EventAllAccess);
-                if (Event != null && !Event.TryMarkUsedLocally())
-                {
-                    Result = unchecked((int)NTSTATUS.STATUS_NOT_SUPPORTED);
-                    Log(Instance, $"stream {Stream.Id} render event 0x{EventHandle:X} refused, because the event is shared with another process.");
-                }
-                else
-                {
-                    Stream.Engine?.SetPeriodEvent(Event);
-                    Log(Instance, $"stream {Stream.Id} render event 0x{EventHandle:X} {(Event != null ? "attached" : "not resolvable")}.");
-                }
+                Event?.MarkKept();
+                Stream.Engine?.SetPeriodEvent(Event);
+                Log(Instance, $"stream {Stream.Id} render event 0x{EventHandle:X} {(Event != null ? "attached" : "not resolvable")}.");
             }
 
             byte[] Response = new byte[Math.Max(SendData.Length, HandlePortMessageSize)];

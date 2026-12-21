@@ -117,9 +117,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (Event == null)
                 return NTSTATUS.STATUS_INVALID_HANDLE;
 
-            if (!Event.TryMarkUsedLocally())
-                return NTSTATUS.STATUS_NOT_SUPPORTED;
-
+            Event.MarkKept();
             Instance.WinHelper.EtwNotificationEventHandle = EventHandle32;
             return NTSTATUS.STATUS_SUCCESS;
         }

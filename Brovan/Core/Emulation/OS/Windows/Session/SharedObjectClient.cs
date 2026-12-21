@@ -172,6 +172,10 @@ namespace Brovan.Core.Emulation.OS.Windows
         private static readonly Dictionary<WinSharedMutex, SharedObjectCall> Closing = new Dictionary<WinSharedMutex, SharedObjectCall>();
         private static volatile bool _endsDue;
         private static readonly List<EmulatedThread> EndedThreads = new List<EmulatedThread>();
+
+        // The sets and resets of shared events that code which keeps an event asked for, oldest first.
+        private static volatile bool _changesDue;
+        private static readonly List<(SharedEventKey Key, bool Signaled)> EventChanges = new List<(SharedEventKey Key, bool Signaled)>();
         private static RemoteGuestProcess? _homeTarget;
 
         internal static readonly SharedObjectCall.Completion Ignore = static (_, _, Status, _, _) => Status;
@@ -326,6 +330,38 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             foreach (EmulatedThread Thread in Ended)
                 ThreadEnded(Instance, Thread);
+        }
+
+        // Safe from any host thread. The pump sends the change under KernelLock, and every request of this process goes
+        // behind it, so the home gets the changes in the order they were made.
+        internal static void QueueEventChange(WinEvent Event, SharedEventKey Key, bool Signaled)
+        {
+            lock (EventChanges)
+            {
+                EventChanges.Add((Key, Signaled));
+                _changesDue = true;
+            }
+
+            _used = true;
+            Event.WakeSignal?.Bump();
+        }
+
+        // A change that a host thread queues while this runs goes out with the next call, behind the ones taken here.
+        private static void SendEventChanges(BinaryEmulator Instance)
+        {
+            (SharedEventKey Key, bool Signaled)[] Changes;
+            lock (EventChanges)
+            {
+                _changesDue = false;
+                Changes = EventChanges.ToArray();
+                EventChanges.Clear();
+            }
+
+            foreach ((SharedEventKey Key, bool Signaled) in Changes)
+            {
+                RemoteCalls.Post(Instance, new SharedObjectCall(Signaled ? SessionOperation.ObjectSetEvent : SessionOperation.ObjectResetEvent,
+                    (uint)Key.RecordId, Key.RecordGeneration, Build(Instance, null, 0, out _), 0, Ignore));
+            }
         }
 
         // A table that started over after its home was lost knows none of the earlier records or waits.
@@ -723,7 +759,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 if (!_used)
                     return false;
 
-                if (_cancelDue || _endsDue || SharedEventLaunch.EndsDue || (_waitCount != 0 && Environment.TickCount64 >= Volatile.Read(ref _nextCheck)))
+                if (_cancelDue || _endsDue || _changesDue || SharedEventLaunch.EndsDue || (_waitCount != 0 && Environment.TickCount64 >= Volatile.Read(ref _nextCheck)))
                     return true;
 
                 ulong Epoch = SharedObjectHome.TableEpoch;
@@ -748,6 +784,9 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             if (_endsDue)
                 SendThreadEnds(Instance);
+
+            if (_changesDue)
+                SendEventChanges(Instance);
 
             if (SharedEventLaunch.EndsDue)
                 SharedEventLaunch.SendEnds(Instance);
@@ -1119,7 +1158,8 @@ namespace Brovan.Core.Emulation.OS.Windows
             return Call.Target != null;
         }
 
-        // Every request goes behind the ends of threads that already ended, so the home abandons first, as NT does.
+        // Every request goes behind the ends of threads that already ended, so the home abandons first, as NT does, and
+        // behind the event changes that are queued.
         internal static byte[] Request(BinaryEmulator Instance, int BodyBytes, out Span<byte> Body)
             => Request(Instance, Instance.CurrentThread, BodyBytes, out Body);
 
@@ -1129,6 +1169,13 @@ namespace Brovan.Core.Emulation.OS.Windows
             _used = true;
             if (_endsDue)
                 SendThreadEnds(Instance);
+            if (_changesDue)
+                SendEventChanges(Instance);
+            return Build(Instance, Thread, BodyBytes, out Body);
+        }
+
+        private static byte[] Build(BinaryEmulator Instance, EmulatedThread? Thread, int BodyBytes, out Span<byte> Body)
+        {
             byte[] Input = new byte[CallerBytes + BodyBytes];
             BinaryPrimitives.WriteUInt32LittleEndian(Input, Instance.WinHelper.PID);
             BinaryPrimitives.WriteUInt32LittleEndian(Input.AsSpan(4), (uint)(Thread?.ThreadId ?? 0));

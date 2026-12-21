@@ -41,8 +41,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return NTSTATUS.STATUS_INVALID_HANDLE;
             }
 
-            if (Instance.WinHelper.ReferenceIoEvent(EventHandle, null, out Event) == NTSTATUS.STATUS_NOT_SUPPORTED)
-                return NTSTATUS.STATUS_NOT_SUPPORTED;
+            Instance.WinHelper.ReferenceIoEvent(EventHandle, null, out Event);
 
             if (Source.Device || Destination.Device || Source.Pipe != null || Destination.Pipe != null
                 || Source.Directory || Destination.Directory)

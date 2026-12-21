@@ -2605,10 +2605,19 @@ namespace Brovan.Core.Emulation.OS.Windows
             }
         }
 
+        // The home keeps the state of a shared event, so a set or a reset of one goes there, behind the earlier ones.
         internal void SetState(bool Value)
         {
-            using RankedLock.Scope StateScope = EnterStateScope();
-            Signaled = Value;
+            SharedEventKey Key;
+            using (EnterStateScope())
+            {
+                Key = _shared;
+                if (Key == null)
+                    Signaled = Value;
+            }
+
+            if (Key != null)
+                SharedObjectClient.QueueEventChange(this, Key, Value);
         }
 
         // Set once a wait, a wait packet or work that sets the event later depends on it in this process, under the state
@@ -2617,7 +2626,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         internal bool EverUsedLocally => _everUsedLocally;
 
-        /// <returns>False for a shared event, which nothing in this process may wait on or set later.</returns>
+        /// <returns>False for a shared event, which nothing in this process may wait on.</returns>
         internal bool TryMarkUsedLocally()
         {
             if (_everUsedLocally)
@@ -2630,6 +2639,10 @@ namespace Brovan.Core.Emulation.OS.Windows
             _everUsedLocally = true;
             return true;
         }
+
+        // For code that keeps the event and sets it later through SetState. A local event stays local from here on, and a
+        // shared one stays shared.
+        internal void MarkKept() => TryMarkUsedLocally();
 
         // The record at the home that keeps the state of this event. Set once, under the state lock, and never cleared.
         private volatile SharedEventKey _shared;
@@ -2653,6 +2666,12 @@ namespace Brovan.Core.Emulation.OS.Windows
         // Safe from a host thread that holds no guest lock.
         internal void SetFromHostThread()
         {
+            if (_shared is SharedEventKey Key)
+            {
+                SharedObjectClient.QueueEventChange(this, Key, true);
+                return;
+            }
+
             SignaledState = true;
             Signal();
         }

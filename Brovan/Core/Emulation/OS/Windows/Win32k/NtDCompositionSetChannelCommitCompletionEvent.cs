@@ -22,9 +22,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             if (Status != NTSTATUS.STATUS_SUCCESS)
                 return Status;
 
-            if (!Event.TryMarkUsedLocally())
-                return NTSTATUS.STATUS_NOT_SUPPORTED;
-
+            Event.MarkKept();
             Channel.SetCompletionEvent(Event, Serialized);
             return NTSTATUS.STATUS_SUCCESS;
         }

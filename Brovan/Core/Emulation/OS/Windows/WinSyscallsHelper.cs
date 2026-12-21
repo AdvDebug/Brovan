@@ -918,13 +918,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 Event = Found;
             }
 
-            if (!Event.TryMarkUsedLocally())
-            {
-                State.DropIoEvent();
-                Event = null;
-                return NTSTATUS.STATUS_NOT_SUPPORTED;
-            }
-
+            Event.MarkKept();
             Event.SetState(false);
             State.IoEvent = Event;
             return NTSTATUS.STATUS_SUCCESS;
