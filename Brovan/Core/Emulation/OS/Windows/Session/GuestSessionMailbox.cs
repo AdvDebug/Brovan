@@ -35,7 +35,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         ObjectPublish = 24,
         ObjectExport = 25,
         ObjectRedeem = 26,
-        ObjectEndLaunch = 27,
+        ObjectEndTickets = 27,
         ObjectRescan = 28,
         ObjectAssociatePacket = 29,
         ObjectCancelPacket = 30,

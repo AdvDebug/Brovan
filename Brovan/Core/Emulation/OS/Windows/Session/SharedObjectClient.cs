@@ -398,6 +398,18 @@ namespace Brovan.Core.Emulation.OS.Windows
             return false;
         }
 
+        // The record at the home that a shared event or the proxy of a shared mutex stands for.
+        internal static bool TryGetKey(IHandleObject? Object, out SharedEventKey Key)
+        {
+            Key = Object switch
+            {
+                WinSharedMutex { Stale: false } Proxy => new SharedEventKey(Proxy.RecordId, Proxy.RecordGeneration, Proxy.TableEpoch),
+                WinEvent Event => Event.Shared,
+                _ => null,
+            };
+            return Key != null;
+        }
+
         internal static bool GoesToHome(WindowsThreadState State, bool WaitAll, int Shared)
         {
             int Count = State.WaitObjectCount;

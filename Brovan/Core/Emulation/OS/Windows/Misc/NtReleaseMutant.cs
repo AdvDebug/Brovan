@@ -58,6 +58,10 @@ namespace Brovan.Core.Emulation.OS.Windows
             int PreviousCount;
             using (Mutex.EnterStateScope())
             {
+                // The mutex moved to the home after the call resolved it. The call starts again and finds the proxy.
+                if (Mutex.IsMoved)
+                    return Instance.WinHelper.TryRetrySyscallAfterSlice(0) ? NTSTATUS.STATUS_PENDING : NTSTATUS.STATUS_UNSUCCESSFUL;
+
                 if (Mutex.OwnerThreadId != CurrentThreadId || Mutex.RecursionCount <= 0)
                     return NTSTATUS.STATUS_MUTANT_NOT_OWNED;
 

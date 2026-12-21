@@ -2412,8 +2412,53 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         public int SignalState => RecursionCount == 0 ? 1 : 1 - RecursionCount;
 
+        // Set once a wait in this process names the mutex, under the state lock, and never cleared. The waits that
+        // followed cannot move to the home, so such a mutex is never shared.
+        private volatile bool _everWaitedLocally;
+
+        internal bool EverWaitedLocally => _everWaitedLocally;
+
+        /// <returns>False for a mutex that moved to the home, which no wait in this process decides.</returns>
+        internal bool TryMarkWaitedLocally()
+        {
+            if (_everWaitedLocally)
+                return true;
+
+            using RankedLock.Scope StateScope = EnterStateScope();
+            if (_moved)
+                return false;
+
+            _everWaitedLocally = true;
+            return true;
+        }
+
+        // The home keeps the state from here on, and a proxy stands at every handle. Set once, under the state lock.
+        private volatile bool _moved;
+
+        internal bool IsMoved => _moved;
+
+        internal void ReadState(out uint Owner, out int Recursion, out bool WasAbandoned)
+        {
+            using RankedLock.Scope StateScope = EnterStateScope();
+            Owner = OwnerThread;
+            Recursion = RecursionCount;
+            WasAbandoned = Abandoned;
+        }
+
+        /// <returns>False when a wait named the mutex, when it moved already, or when its state is no longer the one given.</returns>
+        internal bool TryMove(uint Owner, int Recursion, bool WasAbandoned)
+        {
+            using RankedLock.Scope StateScope = EnterStateScope();
+            if (_everWaitedLocally || _moved || OwnerThread != Owner || RecursionCount != Recursion || Abandoned != WasAbandoned)
+                return false;
+
+            _moved = true;
+            SignaledState = false;
+            return true;
+        }
+
         internal override bool IsSignaledFor(BinaryEmulator Instance, EmulatedThread Thread)
-            => Signaled || (Thread != null && OwnerThread == Thread.ThreadId);
+            => !_moved && (Signaled || (Thread != null && OwnerThread == Thread.ThreadId));
 
         internal override bool TryAcquireFor(BinaryEmulator Instance, EmulatedThread Thread, out NTSTATUS Status)
         {
@@ -2533,6 +2578,8 @@ namespace Brovan.Core.Emulation.OS.Windows
             this.RecordGeneration = RecordGeneration;
             this.TableEpoch = TableEpoch;
         }
+
+        internal bool Names(SharedEventKey Other) => RecordId == Other.RecordId && RecordGeneration == Other.RecordGeneration && TableEpoch == Other.TableEpoch;
     }
 
     public sealed class WinEvent : WaitableHandleObject

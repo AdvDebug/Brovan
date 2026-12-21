@@ -180,7 +180,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (Started != null)
                 return Finish(Instance, Started.Result);
 
-            Task<LaunchPublication> Published = Instance.WinHelper.TakeRetriedHostWork<Task<LaunchPublication>>();
+            Task<SharedPublication> Published = Instance.WinHelper.TakeRetriedHostWork<Task<SharedPublication>>();
             if (Published != null)
             {
                 Published.Result.Dropped = null;
@@ -263,7 +263,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 Admitted = true;
 
                 // The rest runs now, or when the tickets of the shared events are here. Then it reads only the standard handles from guest memory again.
-                NTSTATUS Start(ArraySegment<ulong> Listed, LaunchPublication Publication)
+                NTSTATUS Start(ArraySegment<ulong> Listed, SharedPublication Publication)
                 {
                     LaunchHolds Holds = new LaunchHolds();
                     GuestProcessLauncher.InheritRecordBuilder InheritRecordFor = (uint ImageSubsystem, byte[] Identity, out NTSTATUS Refusal) => ProcessInheritance.Build(
@@ -290,8 +290,8 @@ namespace Brovan.Core.Emulation.OS.Windows
                 }
 
                 List<IHandleObject> Selected = new List<IHandleObject>();
-                LaunchPublication Carried = ProcessInheritance.TrySelectObjects(Instance, ProcessParameters, InheritHandles, HandleList, StdHandleState, Selected)
-                    ? LaunchPublication.TryBegin(Instance, Selected)
+                SharedPublication Carried = ProcessInheritance.TrySelectObjects(Instance, ProcessParameters, InheritHandles, HandleList, StdHandleState, Selected)
+                    ? SharedPublication.TryBegin(Instance, Selected)
                     : null;
                 if (Carried == null)
                 {

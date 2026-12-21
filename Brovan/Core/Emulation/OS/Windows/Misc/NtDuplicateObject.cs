@@ -7,6 +7,10 @@ namespace Brovan.Core.Emulation.OS.Windows
     {
         public NTSTATUS Handle(BinaryEmulator Instance)
         {
+            Task<SharedPublication> Published = Instance.WinHelper.TakeRetriedHostWork<Task<SharedPublication>>();
+            if (Published != null)
+                return Published.Result.Resume(Published.Result);
+
             ulong SourceProcessHandle = Instance.WinHelper.GetArg(0);
             ulong SourceHandle = Instance.WinHelper.GetArg(1);
             ulong TargetProcessHandle = Instance.WinHelper.GetArg(2);
@@ -128,9 +132,14 @@ namespace Brovan.Core.Emulation.OS.Windows
         {
             NTSTATUS Refused = NTSTATUS.STATUS_SUCCESS;
             byte[] Record = Array.Empty<byte>();
+            WinEvent Event = SourceObject as WinEvent;
+            WinMutex Mutex = SourceObject as WinMutex;
+            HandleEntry Entry = new HandleEntry { Object = SourceObject, Permissions = Access, Flags = Attributes };
             if (Target.HasExited)
                 Refused = HandleDelivery.Exited;
-            else if (!HandleTransfer.TryWriteRecord(Instance, SourceHandle, new HandleEntry { Object = SourceObject, Permissions = Access, Flags = Attributes }, out Record))
+            else if (Event != null ? !SharedPush.MayPush(Instance, SourceHandle, Event)
+                : Mutex != null ? !SharedPush.MayPush(Instance, SourceHandle, Mutex)
+                : !HandleTransfer.TryWriteRecord(Instance, SourceHandle, Entry, out Record))
                 Refused = NTSTATUS.STATUS_NOT_SUPPORTED;
 
             if (Refused != NTSTATUS.STATUS_SUCCESS)
@@ -146,7 +155,45 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (CloseSource)
                 CloseSourceHandle(Instance, SourceHandle);
 
-            return RemoteCalls.Start(Instance, new HandleDelivery(Target, Record, TargetHandlePtr, Held));
+            if (Event == null && Mutex == null)
+                return RemoteCalls.Start(Instance, new HandleDelivery(Target, Record, TargetHandlePtr, Held, null));
+
+            // The record names a ticket of the home, so the call runs again when the ticket is here.
+            SharedPublication Publication = Event != null
+                ? SharedPublication.BeginPush(Instance, Event, Target.Incarnation, Held)
+                : SharedPublication.BeginPush(Instance, Mutex, Target.Incarnation, Held);
+            Publication.Resume = Ticketed => DeliverShared(Instance, Target, SourceHandle, Entry, Event, TargetHandlePtr, Ticketed);
+            if (Instance.WinHelper.TryRetrySyscallWhenDone(Publication.Done))
+                return NTSTATUS.STATUS_PENDING;
+
+            Publication.End(Instance);
+            return NTSTATUS.STATUS_UNSUCCESSFUL;
+        }
+
+        // Event is null for a mutex, whose proxy the publication keeps.
+        private static NTSTATUS DeliverShared(BinaryEmulator Instance, RemoteGuestProcess Target, ulong SourceHandle, HandleEntry Entry, WinEvent Event,
+            ulong TargetHandlePtr, SharedPublication Publication)
+        {
+            SharedEventKey Key;
+            ulong Ticket;
+            if (Event != null ? !Publication.TryGetTicket(Event, out Key, out Ticket) : !Publication.TryGetMutexTicket(out Key, out Ticket))
+            {
+                Publication.End(Instance);
+                if ((Instance.Settings.Flags & LogFlags.Issues) != 0)
+                    Instance.TriggerEventMessage($"[-] {(Event != null ? "Event" : "Mutex")} handle 0x{SourceHandle:X} {Publication.Failure}, so it cannot pass to another process.", LogFlags.Issues);
+                return NTSTATUS.STATUS_NOT_SUPPORTED;
+            }
+
+            if (Target.HasExited)
+            {
+                Publication.End(Instance);
+                return HandleDelivery.Exited;
+            }
+
+            byte[] Record = Event != null
+                ? HandleTransfer.WriteSharedEventRecord(SourceHandle, Entry, Event, Key, Ticket)
+                : HandleTransfer.WriteSharedMutexRecord(SourceHandle, Entry, Key, Ticket);
+            return RemoteCalls.Start(Instance, new HandleDelivery(Target, Record, TargetHandlePtr, Publication.TakeHold(), Publication));
         }
 
         private sealed class HandleDelivery : RemoteCall
@@ -156,11 +203,16 @@ namespace Brovan.Core.Emulation.OS.Windows
             private readonly ulong TargetHandlePtr;
             private readonly HeldHandle Held;
 
-            internal HandleDelivery(RemoteGuestProcess Target, byte[] Record, ulong TargetHandlePtr, HeldHandle Held)
+            // The ticket of a pushed event or mutex, which ends here when the target did not take the handle and is left to the
+            // target when it did.
+            private readonly SharedPublication Ticketed;
+
+            internal HandleDelivery(RemoteGuestProcess Target, byte[] Record, ulong TargetHandlePtr, HeldHandle Held, SharedPublication Ticketed)
                 : base(Target, SessionOperation.ReceiveHandle, 0, 0, Record, 0)
             {
                 this.TargetHandlePtr = TargetHandlePtr;
                 this.Held = Held;
+                this.Ticketed = Ticketed;
             }
 
             internal override NTSTATUS ExitedStatus => Exited;
@@ -171,6 +223,11 @@ namespace Brovan.Core.Emulation.OS.Windows
                 Instance.WinHelper.Release(Held);
 
                 NTSTATUS Final = StatusOf(Outcome, Status);
+                if (Final != NTSTATUS.STATUS_SUCCESS)
+                    Ticketed?.End(Instance);
+                else
+                    Ticketed?.Deliver(Instance);
+
                 // A call that was not parked has no thread and runs on the current one.
                 if (Final != NTSTATUS.STATUS_SUCCESS || (Thread != null && !IsLive))
                     return Final;

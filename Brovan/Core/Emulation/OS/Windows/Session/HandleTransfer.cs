@@ -14,6 +14,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         private const byte KindUncarried = 7;
         private const byte KindSharedEvent = 8;
         private const byte KindProcess = 9;
+        private const byte KindSharedMutex = 10;
 
         private const uint SecImage = 0x01000000;
 
@@ -161,7 +162,15 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         internal static void WriteUncarried(BinaryWriter Writer, ulong Handle, HandleEntry Entry) => WriteHeader(Writer, Handle, Entry, KindUncarried);
 
-        // Only a launch record carries this kind, because its ticket names the launch.
+        // The ticket names who may adopt the event: the launch of a launch record, or the target member of a pushed record.
+        internal static byte[] WriteSharedEventRecord(ulong Handle, HandleEntry Entry, WinEvent Event, SharedEventKey Key, ulong Ticket)
+        {
+            using MemoryStream Buffer = new MemoryStream();
+            using (BinaryWriter Writer = new BinaryWriter(Buffer, Encoding.UTF8, true))
+                WriteSharedEvent(Writer, Handle, Entry, Event, Key, Ticket);
+            return Buffer.ToArray();
+        }
+
         internal static void WriteSharedEvent(BinaryWriter Writer, ulong Handle, HandleEntry Entry, WinEvent Event, SharedEventKey Key, ulong Ticket)
         {
             WriteHeader(Writer, Handle, Entry, KindSharedEvent);
@@ -170,6 +179,22 @@ namespace Brovan.Core.Emulation.OS.Windows
             Writer.Write(Key.RecordGeneration);
             Writer.Write(Key.TableEpoch);
             Writer.Write(Ticket);
+        }
+
+        // Only a pushed record carries this kind. Its ticket names the target member.
+        internal static byte[] WriteSharedMutexRecord(ulong Handle, HandleEntry Entry, SharedEventKey Key, ulong Ticket)
+        {
+            using MemoryStream Buffer = new MemoryStream();
+            using (BinaryWriter Writer = new BinaryWriter(Buffer, Encoding.UTF8, true))
+            {
+                WriteHeader(Writer, Handle, Entry, KindSharedMutex);
+                Writer.Write(Key.RecordId);
+                Writer.Write(Key.RecordGeneration);
+                Writer.Write(Key.TableEpoch);
+                Writer.Write(Ticket);
+            }
+
+            return Buffer.ToArray();
         }
 
         // Only a launch record carries this kind, because the exit cell it names lives as long as the launch.
@@ -209,12 +234,13 @@ namespace Brovan.Core.Emulation.OS.Windows
             AccessMask Access;
             ObjectHandleFlags Flags;
             IHandleObject? Object;
+            ulong PushedTicket;
             try
             {
                 RecordHandle = Reader.ReadUInt64();
                 Access = (AccessMask)Reader.ReadUInt32();
                 Flags = (ObjectHandleFlags)Reader.ReadUInt32();
-                Object = ReadObject(Emulator, Helper, Reader, RecordHandle, Access, Placement);
+                Object = ReadObject(Emulator, Helper, Reader, RecordHandle, Access, Placement, out PushedTicket);
             }
             catch (Exception Error) when (Error is EndOfStreamException || Error is IOException || Error is FormatException || Error is ArgumentException)
             {
@@ -229,13 +255,21 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return ApplyResult.Refused;
             }
 
-            return Place(Helper, Object, RecordHandle, Access, Flags, Placement, out Handle) ? ApplyResult.Applied : ApplyResult.Refused;
+            if (!Place(Helper, Object, RecordHandle, Access, Flags, Placement, out Handle))
+                return ApplyResult.Refused;
+
+            // The ticket is used only for a handle that exists, so a record that was not placed leaves it to the pusher.
+            if (PushedTicket != 0)
+                SharedPush.Redeem(Emulator, Object, PushedTicket, Handle);
+            return ApplyResult.Applied;
         }
 
         // Each kind reads all of its fields before it takes anything, so a damaged record leaves nothing behind.
+        /// <param name="PushedTicket">The ticket of a shared event or mutex that was pushed, which the reader redeems once the handle is placed.</param>
         private static IHandleObject? ReadObject(BinaryEmulator Emulator, WinSysHelper Helper, BinaryReader Reader, ulong Handle, AccessMask Access,
-            Placement Placement)
+            Placement Placement, out ulong PushedTicket)
         {
+            PushedTicket = 0;
             byte Kind = Reader.ReadByte();
             WinFile File;
             switch (Kind)
@@ -340,10 +374,25 @@ namespace Brovan.Core.Emulation.OS.Windows
                     uint EventType = Reader.ReadUInt32();
                     SharedEventKey Key = new SharedEventKey(Reader.ReadInt32(), Reader.ReadUInt32(), Reader.ReadUInt64());
                     ulong Ticket = Reader.ReadUInt64();
-                    if (EventType > 1 || Ticket == 0 || Placement != Placement.AtRecordValue)
-                        throw new FormatException("a shared event outside a launch record, or with an unknown type");
+                    if (EventType > 1 || Ticket == 0)
+                        throw new FormatException("a shared event with an unknown type or no ticket");
 
-                    return SharedEventLaunch.Adopt(Helper, EventType, Key, Ticket, Handle);
+                    if (Placement == Placement.AtRecordValue)
+                        return SharedEventLaunch.Adopt(Helper, EventType, Key, Ticket, Handle);
+
+                    PushedTicket = Ticket;
+                    return SharedPush.Adopt(Helper, EventType, Key);
+                }
+
+                case KindSharedMutex:
+                {
+                    SharedEventKey Key = new SharedEventKey(Reader.ReadInt32(), Reader.ReadUInt32(), Reader.ReadUInt64());
+                    ulong Ticket = Reader.ReadUInt64();
+                    if (Ticket == 0 || Placement == Placement.AtRecordValue)
+                        throw new FormatException("a shared mutex in a launch record, or with no ticket");
+
+                    PushedTicket = Ticket;
+                    return SharedPush.AdoptMutex(Helper, Key);
                 }
 
                 case KindProcess:

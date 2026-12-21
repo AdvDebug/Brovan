@@ -37,6 +37,22 @@ namespace Brovan.Core.Emulation.OS.Windows
 
     internal readonly record struct SharedResult(ulong ResultSequence, ulong WaitSequence, NTSTATUS Status);
 
+    // Who may redeem a ticket: the member that a launch starts, named by the spawn token of the launch, or a member that runs.
+    internal readonly record struct TicketRecipient(uint Launch, MemberIncarnation Member)
+    {
+        internal static TicketRecipient OfLaunch(uint SpawnToken) => new TicketRecipient(SpawnToken, default);
+
+        internal static TicketRecipient OfMember(in MemberIncarnation Member) => new TicketRecipient(0, Member);
+
+        internal bool IsLaunch => Launch != 0;
+
+        // A claim epoch is never zero.
+        internal bool IsValid => IsLaunch || (Member.Slot >= 0 && Member.Epoch != 0);
+
+        // A redeemer names the launch that started it, or no launch when the ticket is its own.
+        internal bool Admits(in MemberIncarnation Redeemer, uint RedeemerLaunch) => IsLaunch ? RedeemerLaunch == Launch : RedeemerLaunch == 0 && Redeemer == Member;
+    }
+
     internal delegate bool SharedEndReader(ReadOnlySpan<SharedObjectTable.QueuedWait> Waits);
 
     internal readonly record struct SharedMutexState(int CurrentCount, bool OwnedByCaller, bool Abandoned, uint OwnerProcessId, uint OwnerThreadId);
@@ -93,13 +109,16 @@ namespace Brovan.Core.Emulation.OS.Windows
             internal bool Packet;
         }
 
-        // Keeps its record until the member that the launch starts takes the hold, the writer drops it or the deadline passes.
+        // Keeps its record until its recipient takes the hold, the writer drops it or the deadline passes.
         private sealed class Ticket
         {
             internal MemberIncarnation Writer;
-            internal uint Launch;
+            internal TicketRecipient Recipient;
             internal long Deadline;
             internal Record Record;
+
+            // The handle that carries the ticket reached its recipient, so the ticket no longer ends with its writer.
+            internal bool Delivered;
         }
 
         private sealed class MemberState
@@ -145,7 +164,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             NextReservation = ResultBase;
         }
 
-        private const int SaveVersion = 3;
+        private const int SaveVersion = 5;
         private const int MaxSavedNameChars = 0x8000;
         private const byte SavedNamePresent = 1;
         private const byte SavedIndexed = 2;
@@ -215,8 +234,10 @@ namespace Brovan.Core.Emulation.OS.Windows
             {
                 Writer.Write(Entry.Key);
                 WriteMember(Writer, Entry.Value.Writer);
-                Writer.Write(Entry.Value.Launch);
+                Writer.Write(Entry.Value.Recipient.Launch);
+                WriteMember(Writer, Entry.Value.Recipient.Member);
                 Writer.Write(Entry.Value.Deadline);
+                Writer.Write(Entry.Value.Delivered);
                 Writer.Write(Entry.Value.Record.Id);
             }
 
@@ -404,9 +425,11 @@ namespace Brovan.Core.Emulation.OS.Windows
             for (int Index = 0; Index < TicketCount; Index++)
             {
                 ulong Key = Reader.ReadUInt64();
-                Ticket Issued = new Ticket { Writer = ReadMember(Reader), Launch = Reader.ReadUInt32(), Deadline = Reader.ReadInt64() };
+                Ticket Issued = new Ticket { Writer = ReadMember(Reader), Recipient = new TicketRecipient(Reader.ReadUInt32(), ReadMember(Reader)), Deadline = Reader.ReadInt64(),
+                    Delivered = Reader.ReadBoolean() };
                 Record? Each = Table.LiveRecord(Reader.ReadInt32());
-                if (Each == null || Each.Kind != SharedObjectKind.Event || Issued.Launch == 0)
+                if (Each == null || (Each.Kind != SharedObjectKind.Event && Issued.Recipient.IsLaunch) || !Issued.Recipient.IsValid
+                    || (Issued.Delivered && Issued.Recipient.IsLaunch))
                     return null;
 
                 Issued.Record = Each;
@@ -557,8 +580,14 @@ namespace Brovan.Core.Emulation.OS.Windows
             foreach ((MemberIncarnation Member, Record _) in Reserved.Values)
                 Output.Add(Member);
 
+            // A ticket for a member ends with that member, and a ticket that is not delivered with its writer.
             foreach (Ticket Issued in Tickets.Values)
-                Output.Add(Issued.Writer);
+            {
+                if (!Issued.Delivered)
+                    Output.Add(Issued.Writer);
+                if (!Issued.Recipient.IsLaunch)
+                    Output.Add(Issued.Recipient.Member);
+            }
 
             foreach (Record? Each in Records)
             {
@@ -626,6 +655,27 @@ namespace Brovan.Core.Emulation.OS.Windows
             Generation = Created.Generation;
         }
 
+        // A mutex with no name that its creator shares, in the state it had there. Owner names the thread that owns it,
+        // and no thread when Recursion is zero.
+        internal void CreateMutex(in SharedOwner Owner, ulong OwnerSequence, int Recursion, bool Abandoned, out int Id, out uint Generation)
+        {
+            Record Created = Allocate(SharedObjectKind.Mutex, string.Empty, Indexed: false);
+            Created.Holders.Add(Owner.Member);
+            if (Recursion > 0)
+            {
+                Created.Owner = Owner;
+                Created.OwnerSequence = OwnerSequence;
+                Created.Recursion = Recursion;
+            }
+            else
+            {
+                Created.Abandoned = Abandoned;
+            }
+
+            Id = Created.Id;
+            Generation = Created.Generation;
+        }
+
         // NT: a set ends every queued wait on a manual-reset event, and one wait on an auto-reset event, which takes it.
         internal NTSTATUS SetEvent(in MemberIncarnation Caller, int Id, uint Generation, bool Signaled, out bool Previous)
         {
@@ -644,20 +694,20 @@ namespace Brovan.Core.Emulation.OS.Windows
             return NTSTATUS.STATUS_SUCCESS;
         }
 
-        // All or none. The writer must hold every record, and every record must be an event.
-        internal NTSTATUS Export(in MemberIncarnation Writer, uint Launch, long Deadline, ReadOnlySpan<SharedElement> Events, Span<ulong> Issued)
+        // All or none. The writer must hold every record. Only a member ticket carries a mutex, because a launch shares events alone.
+        internal NTSTATUS Export(in MemberIncarnation Writer, in TicketRecipient Recipient, long Deadline, ReadOnlySpan<SharedElement> Objects, Span<ulong> Issued)
         {
-            if (Launch == 0 || Issued.Length < Events.Length)
+            if (!Recipient.IsValid || Issued.Length < Objects.Length)
                 return NTSTATUS.STATUS_INVALID_PARAMETER;
 
-            Record[] Found = new Record[Events.Length];
-            for (int Index = 0; Index < Events.Length; Index++)
+            Record[] Found = new Record[Objects.Length];
+            for (int Index = 0; Index < Objects.Length; Index++)
             {
-                Record? Each = Get(Events[Index].Id, Events[Index].Generation);
+                Record? Each = Get(Objects[Index].Id, Objects[Index].Generation);
                 if (Each == null || !Each.Holders.Contains(Writer))
                     return NTSTATUS.STATUS_INVALID_HANDLE;
 
-                if (Each.Kind != SharedObjectKind.Event)
+                if (Each.Kind != SharedObjectKind.Event && Recipient.IsLaunch)
                     return NTSTATUS.STATUS_OBJECT_TYPE_MISMATCH;
 
                 Found[Index] = Each;
@@ -666,17 +716,18 @@ namespace Brovan.Core.Emulation.OS.Windows
             for (int Index = 0; Index < Found.Length; Index++)
             {
                 Issued[Index] = ++NextReservation;
-                Tickets[Issued[Index]] = new Ticket { Writer = Writer, Launch = Launch, Deadline = Deadline, Record = Found[Index] };
+                Tickets[Issued[Index]] = new Ticket { Writer = Writer, Recipient = Recipient, Deadline = Deadline, Record = Found[Index] };
                 Found[Index].Reservations++;
             }
 
             return NTSTATUS.STATUS_SUCCESS;
         }
 
-        // The caller has checked that Launch started Member. A ticket of another launch or another record stays as it is.
+        // The caller has checked that Launch, when it is not zero, started Member. A ticket of another recipient or another record stays as it is.
         internal NTSTATUS Redeem(in MemberIncarnation Member, uint Launch, ulong TicketId, int Id, uint Generation)
         {
-            if (!Tickets.TryGetValue(TicketId, out Ticket? Issued) || Issued.Launch != Launch || Issued.Record.Id != Id || Issued.Record.Generation != Generation)
+            if (!Tickets.TryGetValue(TicketId, out Ticket? Issued) || !Issued.Recipient.Admits(Member, Launch) || Issued.Record.Id != Id
+                || Issued.Record.Generation != Generation)
                 return NTSTATUS.STATUS_INVALID_HANDLE;
 
             Tickets.Remove(TicketId);
@@ -695,9 +746,23 @@ namespace Brovan.Core.Emulation.OS.Windows
         {
             foreach (KeyValuePair<ulong, Ticket> Entry in Tickets.ToArray())
             {
-                if (Entry.Value.Launch == Launch && Entry.Value.Writer == Writer)
+                if (Entry.Value.Recipient.IsLaunch && Entry.Value.Recipient.Launch == Launch && Entry.Value.Writer == Writer)
                     Drop(Entry.Key, Entry.Value);
             }
+        }
+
+        internal void EndTicket(in MemberIncarnation Writer, ulong TicketId)
+        {
+            if (Tickets.TryGetValue(TicketId, out Ticket? Issued) && Issued.Writer == Writer)
+                Drop(TicketId, Issued);
+        }
+
+        // NT: the handle a duplicate made stands on its own once the call returned, whatever its caller does next. So a
+        // ticket for a member whose handle arrived stays for that member until its deadline, also past the end of its writer.
+        internal void Deliver(in MemberIncarnation Writer, ulong TicketId)
+        {
+            if (Tickets.TryGetValue(TicketId, out Ticket? Issued) && Issued.Writer == Writer && !Issued.Recipient.IsLaunch)
+                Issued.Delivered = true;
         }
 
         private void Drop(ulong TicketId, Ticket Issued)
@@ -748,6 +813,9 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (Found.Kind != SharedObjectKind.Mutex)
                 return NTSTATUS.STATUS_OBJECT_TYPE_MISMATCH;
 
+            if (!Reaches(Found, Caller.Member))
+                return NTSTATUS.STATUS_INVALID_HANDLE;
+
             if (Found.Recursion <= 0 || !IsOwner(Found, Caller))
                 return NTSTATUS.STATUS_MUTANT_NOT_OWNED;
 
@@ -772,6 +840,9 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             if (Found.Kind != SharedObjectKind.Mutex)
                 return NTSTATUS.STATUS_OBJECT_TYPE_MISMATCH;
+
+            if (!Reaches(Found, Caller.Member))
+                return NTSTATUS.STATUS_INVALID_HANDLE;
 
             bool Owned = Found.Recursion > 0;
             State = new SharedMutexState(SignalState(Found), Owned && IsOwner(Found, Caller), Found.Abandoned,
@@ -1168,7 +1239,10 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             foreach (KeyValuePair<ulong, Ticket> Entry in Tickets.ToArray())
             {
-                if (Entry.Value.Writer == Member)
+                // The member that a ticket names can no longer redeem it.
+                bool Written = Entry.Value.Writer == Member && !Entry.Value.Delivered;
+                bool Named = !Entry.Value.Recipient.IsLaunch && Entry.Value.Recipient.Member == Member;
+                if (Written || Named)
                 {
                     Tickets.Remove(Entry.Key);
                     Entry.Value.Record.Reservations--;
@@ -1329,6 +1403,10 @@ namespace Brovan.Core.Emulation.OS.Windows
             return WasAbandoned;
         }
 
+        // A record with no name, an event or a mutex that its creator shared, is reached only through a hold. A mutex with
+        // a name is reached through the name, also before the open that found it is committed.
+        private static bool Reaches(Record Found, in MemberIncarnation Member) => Found.Name.Length != 0 || Found.Holders.Contains(Member);
+
         private static bool IsOwner(Record Found, in SharedOwner Caller)
             => Found.Owner.Member == Caller.Member && Found.Owner.ThreadId == Caller.ThreadId;
 
@@ -1348,7 +1426,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 }
 
                 Record? Each = Get(Objects[Index].Id, Objects[Index].Generation);
-                if (Each == null || Each.Kind != Objects[Index].Kind || (Each.Kind == SharedObjectKind.Event && !Each.Holders.Contains(Caller)))
+                if (Each == null || Each.Kind != Objects[Index].Kind || !Reaches(Each, Caller))
                     return NTSTATUS.STATUS_INVALID_HANDLE;
 
                 Found[Index] = Each;

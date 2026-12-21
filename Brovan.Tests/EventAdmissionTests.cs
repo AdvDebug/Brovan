@@ -47,7 +47,7 @@ namespace Brovan.Tests
             State.AddWaitObject(null, null);
             State.AddWaitObject(Second, Second);
 
-            Assert.True(State.TryMarkWaitEventsUsedLocally());
+            Assert.True(State.TryMarkWaitObjectsUsedLocally());
 
             Assert.True(First.EverUsedLocally);
             Assert.True(Second.EverUsedLocally);
@@ -62,7 +62,7 @@ namespace Brovan.Tests
             State.AddWaitObject(Event, Event);
             State.ClearWaitObjects();
 
-            Assert.True(State.TryMarkWaitEventsUsedLocally());
+            Assert.True(State.TryMarkWaitObjectsUsedLocally());
 
             Assert.False(Event.EverUsedLocally);
         }
@@ -125,7 +125,7 @@ namespace Brovan.Tests
             State.AddWaitObject(Shared, Shared);
 
             Assert.True(State.HasObjectCheckedUnderKernelLock());
-            Assert.False(State.TryMarkWaitEventsUsedLocally());
+            Assert.False(State.TryMarkWaitObjectsUsedLocally());
 
             State.ClearWaitObjects();
             State.AddWaitObject(Local, Local);

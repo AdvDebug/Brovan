@@ -317,6 +317,34 @@ namespace Brovan.Core.Emulation.OS.Windows
             return false;
         }
 
+        // Puts New at every handle that names Old, and files those handles under the ObjectId of New.
+        internal void ReplaceObject(IHandleObject Old, IHandleObject New)
+        {
+            using RankedLock.Scope TableScope = TableLock.EnterScope();
+            if (!ObjectIdToHandles.TryGetValue(Old.ObjectId, out List<ulong> Handles))
+                return;
+
+            Wire(WaitObjectOf(New));
+            bool Refile = !string.Equals(Old.ObjectId, New.ObjectId, StringComparison.Ordinal);
+            for (int Index = Handles.Count - 1; Index >= 0; Index--)
+            {
+                ulong Handle = Handles[Index];
+                if (!HandleTable.TryGetValue(Handle, out HandleEntry Entry) || !ReferenceEquals(Entry.Object, Old))
+                    continue;
+
+                Entry.Object = New;
+                HandleTable[Handle] = Entry;
+                if (Refile)
+                {
+                    Handles.RemoveAt(Index);
+                    HandleIndex.Add(ObjectIdToHandles, New.ObjectId, Handle);
+                }
+            }
+
+            if (Handles.Count == 0)
+                ObjectIdToHandles.Remove(Old.ObjectId);
+        }
+
         public AccessMask GetPermissionsByHandle(ulong Handle)
         {
             using RankedLock.Scope TableScope = TableLock.EnterScope();

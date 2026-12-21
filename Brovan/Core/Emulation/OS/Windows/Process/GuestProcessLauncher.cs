@@ -137,7 +137,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         /// <param name="Holds">Receives a held handle for every object in the record, which keeps it alive until the child applied it, and an exit cell for every process.</param>
         internal static byte[] Build(BinaryEmulator Instance, ulong ProcessParameters, byte[] Environment, bool InheritHandles, ArraySegment<ulong> HandleList,
             uint StdHandleState, uint StdHandleSubsystem, uint ImageSubsystem, byte[] Identity, uint HardErrorMode, bool StartSuspended, uint ParentProcessId,
-            bool Background, LaunchHolds Holds, LaunchPublication Publication, out NTSTATUS Refusal)
+            bool Background, LaunchHolds Holds, SharedPublication Publication, out NTSTATUS Refusal)
         {
             Refusal = NTSTATUS.STATUS_INVALID_PARAMETER;
             Dictionary<ulong, HandleEntry> Chosen = new Dictionary<ulong, HandleEntry>();
@@ -667,7 +667,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             internal uint MainThreadId;
             internal MemberIncarnation Member;
             internal NtCreateUserProcess.CreatorOutputs Outputs;
-            internal LaunchPublication Publication;
+            internal SharedPublication Publication;
             private long Cell = GuestSession.NoCell;
             private int Dropped;
 

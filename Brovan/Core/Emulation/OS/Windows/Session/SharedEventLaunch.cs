@@ -3,188 +3,6 @@ using Brovan.Core.Helpers;
 
 namespace Brovan.Core.Emulation.OS.Windows
 {
-    internal sealed class LaunchPublication : IAbandonableWork
-    {
-        // The tickets name this token, so the launch never draws another one.
-        internal readonly uint SpawnToken;
-
-        internal Func<LaunchPublication, NTSTATUS> Resume;
-
-        // Can run under SchedulerLock.
-        internal Action Dropped;
-
-        private readonly TaskCompletionSource<LaunchPublication> Completion;
-        private readonly WinEvent[] Selected;
-        private readonly Dictionary<WinEvent, ulong> Tickets = new Dictionary<WinEvent, ulong>(ReferenceEqualityComparer.Instance);
-        private bool _exported;
-        private int _ended;
-
-        private LaunchPublication(uint SpawnToken, WinEvent[] Selected)
-        {
-            this.SpawnToken = SpawnToken;
-            this.Selected = Selected;
-            Completion = new TaskCompletionSource<LaunchPublication>(this, TaskCreationOptions.RunContinuationsAsynchronously);
-        }
-
-        internal Task<LaunchPublication> Done => Completion.Task;
-
-        // Runs under KernelLock.
-        internal static LaunchPublication TryBegin(BinaryEmulator Instance, List<IHandleObject> Objects)
-        {
-            if (SharedObjectHome.Disabled || GuestSession.OwnSlot < 0)
-                return null;
-
-            List<WinEvent> Events = null;
-            int Skipped = 0;
-            foreach (IHandleObject Object in Objects)
-            {
-                if (Object is not WinEvent { IsNamed: false } Event || (!Event.IsShared && Event.EverUsedLocally) || (Events != null && Events.Contains(Event)))
-                    continue;
-
-                if (Events != null && Events.Count == SharedObjectHome.MaxLaunchEvents)
-                    Skipped++;
-                else
-                    (Events ??= new List<WinEvent>()).Add(Event);
-            }
-
-            if (Events == null)
-                return null;
-
-            if (Skipped != 0)
-                Utils.LogError($"[LaunchPublication] One launch carries {SharedObjectHome.MaxLaunchEvents} shared events, so {Skipped} more do not cross.");
-
-            LaunchPublication Publication = new LaunchPublication(GuestProcessLauncher.NextSpawnToken(), Events.ToArray());
-            Publication.Publish(Instance);
-            return Publication;
-        }
-
-        internal bool TryGetTicket(WinEvent Event, out SharedEventKey Key, out ulong Ticket)
-        {
-            Key = Event.Shared;
-            return Tickets.TryGetValue(Event, out Ticket) && Key != null;
-        }
-
-        private void Publish(BinaryEmulator Instance)
-        {
-            List<WinEvent> Fresh = new List<WinEvent>();
-            foreach (WinEvent Event in Selected)
-            {
-                if (!Event.IsShared)
-                    Fresh.Add(Event);
-            }
-
-            if (Fresh.Count == 0)
-            {
-                Export(Instance);
-                return;
-            }
-
-            byte[] Input = SharedObjectClient.Request(Instance, SharedObjectHome.LaunchHeaderBytes + Fresh.Count, out Span<byte> Body);
-            BinaryPrimitives.WriteInt32LittleEndian(Body, Fresh.Count);
-            for (int Index = 0; Index < Fresh.Count; Index++)
-                Body[SharedObjectHome.LaunchHeaderBytes + Index] = Fresh[Index].EventType == 1 ? (byte)0 : (byte)1;
-
-            RemoteCalls.Post(Instance, new SharedObjectCall(SessionOperation.ObjectPublish, 0, 0, Input, Fresh.Count * SharedObjectHome.RecordBytes,
-                (Instance, _, Status, Result, Answer) =>
-                {
-                    if (Status == NTSTATUS.STATUS_SUCCESS && Answer.Length >= Fresh.Count * SharedObjectHome.RecordBytes && Result == SharedObjectHome.TableEpoch)
-                        Install(Instance, Fresh, Result, Answer);
-                    else
-                        Utils.LogError($"[LaunchPublication] The home made no records for {Fresh.Count} events of a launch ({Status}), so they do not cross.");
-
-                    Export(Instance);
-                    return Status;
-                }));
-        }
-
-        // The record goes when a wait or a producer took the event in the meantime, or when the last handle of the event
-        // closed before the share, because that close told the home nothing.
-        private static void Install(BinaryEmulator Instance, List<WinEvent> Fresh, ulong Epoch, ReadOnlySpan<byte> Answer)
-        {
-            for (int Index = 0; Index < Fresh.Count; Index++)
-            {
-                ReadOnlySpan<byte> Entry = Answer.Slice(Index * SharedObjectHome.RecordBytes);
-                SharedEventKey Key = new SharedEventKey(BinaryPrimitives.ReadInt32LittleEndian(Entry), BinaryPrimitives.ReadUInt32LittleEndian(Entry.Slice(4)), Epoch);
-                bool Shared = Fresh[Index].TryShare(Key, out bool WasSignaled) && Instance.WinHelper.HandleManager.HasHandleToObject(Fresh[Index]);
-                if (Shared && !WasSignaled)
-                    continue;
-
-                RemoteCalls.Post(Instance, new SharedObjectCall(Shared ? SessionOperation.ObjectSetEvent : SessionOperation.ObjectClose, (uint)Key.RecordId,
-                    Key.RecordGeneration, SharedObjectClient.Request(Instance, 0, out _), 0, SharedObjectClient.Ignore));
-            }
-        }
-
-        // The request goes behind the set of each new record, so no ticket reaches a record before its state.
-        private void Export(BinaryEmulator Instance)
-        {
-            ulong Epoch = SharedObjectHome.TableEpoch;
-            List<WinEvent> Shared = new List<WinEvent>();
-            foreach (WinEvent Event in Selected)
-            {
-                // An event with no handle left has no hold at the home, and one refused record would refuse the whole request.
-                if (Event.Shared is SharedEventKey Key && Key.TableEpoch == Epoch && Instance.WinHelper.HandleManager.HasHandleToObject(Event))
-                    Shared.Add(Event);
-            }
-
-            if (Shared.Count == 0 || Volatile.Read(ref _ended) != 0)
-            {
-                Complete(Instance);
-                return;
-            }
-
-            byte[] Input = SharedObjectClient.Request(Instance, SharedObjectHome.LaunchHeaderBytes + Shared.Count * SharedObjectHome.RecordBytes, out Span<byte> Body);
-            BinaryPrimitives.WriteInt32LittleEndian(Body, Shared.Count);
-            for (int Index = 0; Index < Shared.Count; Index++)
-            {
-                SharedEventKey Key = Shared[Index].Shared;
-                SharedObjectHome.EncodeRecord(Body.Slice(SharedObjectHome.LaunchHeaderBytes + Index * SharedObjectHome.RecordBytes), Key.RecordId, Key.RecordGeneration);
-            }
-
-            // The deadline is on the host clock, which the home reads too.
-            long Deadline = Environment.TickCount64 + GuestProcessLauncher.LongestStartupMilliseconds;
-            _exported = true;
-            RemoteCalls.Post(Instance, new SharedObjectCall(SessionOperation.ObjectExport, SpawnToken, (ulong)Deadline, Input, Shared.Count * SharedObjectHome.TicketBytes,
-                (Instance, _, Status, Result, Answer) =>
-                {
-                    if (Status == NTSTATUS.STATUS_SUCCESS && Answer.Length >= Shared.Count * SharedObjectHome.TicketBytes && Result == Epoch)
-                    {
-                        for (int Index = 0; Index < Shared.Count; Index++)
-                            Tickets[Shared[Index]] = BinaryPrimitives.ReadUInt64LittleEndian(Answer.Slice(Index * SharedObjectHome.TicketBytes));
-                    }
-                    else
-                    {
-                        Utils.LogError($"[LaunchPublication] The home issued no tickets for {Shared.Count} events of a launch ({Status}), so they do not cross.");
-                    }
-
-                    Complete(Instance);
-                    return Status;
-                }));
-        }
-
-        private void Complete(BinaryEmulator Instance)
-        {
-            Completion.TrySetResult(this);
-            Instance.WakeSignal.Bump();
-        }
-
-        // Runs under KernelLock.
-        internal void End(BinaryEmulator Instance)
-        {
-            if (Interlocked.Exchange(ref _ended, 1) != 0 || !_exported)
-                return;
-
-            SharedEventLaunch.PostEnd(Instance, SpawnToken);
-        }
-
-        // Can run under SchedulerLock, so the pump tells the home.
-        void IAbandonableWork.Abandon()
-        {
-            Interlocked.Exchange(ref Dropped, null)?.Invoke();
-            if (Interlocked.Exchange(ref _ended, 1) == 0)
-                SharedEventLaunch.QueueEnd(SpawnToken);
-        }
-    }
-
     internal static class SharedEventLaunch
     {
         private sealed class Inherited
@@ -197,42 +15,49 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         private static readonly List<Inherited> Arrived = new List<Inherited>();
 
-        private static readonly List<uint> EndedLaunches = new List<uint>();
+        private static readonly List<SharedPublication> Abandoned = new List<SharedPublication>();
         private static volatile bool _endsDue;
 
         internal static bool EndsDue => _endsDue;
 
-        internal static void QueueEnd(uint SpawnToken)
+        internal static void QueueEnd(SharedPublication Publication)
         {
-            lock (EndedLaunches)
-                EndedLaunches.Add(SpawnToken);
+            lock (Abandoned)
+                Abandoned.Add(Publication);
             _endsDue = true;
         }
 
         // Runs under KernelLock, from the pump.
         internal static void SendEnds(BinaryEmulator Instance)
         {
-            uint[] Ended;
-            lock (EndedLaunches)
+            SharedPublication[] Ended;
+            lock (Abandoned)
             {
                 _endsDue = false;
-                Ended = EndedLaunches.ToArray();
-                EndedLaunches.Clear();
+                Ended = Abandoned.ToArray();
+                Abandoned.Clear();
             }
 
-            foreach (uint SpawnToken in Ended)
-                PostEnd(Instance, SpawnToken);
+            foreach (SharedPublication Publication in Ended)
+                Publication.EndAbandoned(Instance);
         }
 
-        internal static void PostEnd(BinaryEmulator Instance, uint SpawnToken)
-            => RemoteCalls.Post(Instance, new SharedObjectCall(SessionOperation.ObjectEndLaunch, SpawnToken, 0, SharedObjectClient.Request(Instance, 0, out _), 0,
-                SharedObjectClient.Ignore));
+        // Ends the tickets of a launch, or the one ticket of a push when the spawn token is zero. A delivered ticket of a
+        // push is left to its member instead.
+        internal static void PostEnd(BinaryEmulator Instance, uint SpawnToken, ulong Ticket, bool Delivered = false)
+        {
+            byte[] Input = SharedObjectClient.Request(Instance, Delivered ? 1 : 0, out Span<byte> Body);
+            if (Delivered)
+                Body[0] = SharedObjectHome.TicketDelivered;
+
+            RemoteCalls.Post(Instance, new SharedObjectCall(SessionOperation.ObjectEndTickets, SpawnToken, Ticket, Input, 0, SharedObjectClient.Ignore));
+        }
 
         internal static WinEvent Adopt(WinSysHelper Helper, uint EventType, SharedEventKey Key, ulong Ticket, ulong Handle)
         {
             foreach (Inherited Each in Arrived)
             {
-                if (Each.Key.RecordId == Key.RecordId && Each.Key.RecordGeneration == Key.RecordGeneration && Each.Key.TableEpoch == Key.TableEpoch)
+                if (Each.Key.Names(Key))
                 {
                     Each.Handles.Add(Handle);
                     return Each.Event;
@@ -328,9 +153,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             BinaryPrimitives.WriteInt32LittleEndian(Body, Pending.Count);
             for (int Index = 0; Index < Pending.Count; Index++)
             {
-                Span<byte> Entry = Body.Slice(SharedObjectHome.LaunchHeaderBytes + Index * SharedObjectHome.RedeemBytes);
-                BinaryPrimitives.WriteUInt64LittleEndian(Entry, Pending[Index].Ticket);
-                SharedObjectHome.EncodeRecord(Entry.Slice(8), Pending[Index].Key.RecordId, Pending[Index].Key.RecordGeneration);
+                SharedObjectHome.EncodeRedeem(Body.Slice(SharedObjectHome.LaunchHeaderBytes + Index * SharedObjectHome.RedeemBytes), Pending[Index].Ticket, Pending[Index].Key);
             }
 
             return Input;

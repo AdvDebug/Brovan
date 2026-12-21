@@ -239,13 +239,29 @@ namespace Brovan.Core.Emulation.OS.Windows
             WaitObjects[WaitObjectCount++] = new WaitEntry { Object = Object, Waitable = Waitable };
         }
 
-        /// <returns>False when one of the events is shared, so this process cannot decide the wait.</returns>
-        internal bool TryMarkWaitEventsUsedLocally()
+        /// <returns>False when an event is shared or a mutex moved to the home, so this process cannot decide the wait.</returns>
+        /// <remarks>All or none. The objects of one process share the state lock, so one take covers the look and the marks.</remarks>
+        internal bool TryMarkWaitObjectsUsedLocally()
         {
+            WaitableHandleObject First = null;
+            for (int Index = 0; Index < WaitObjectCount && First == null; Index++)
+                First = WaitObjects[Index].Waitable;
+
+            using RankedLock.Scope StateScope = First != null ? First.EnterStateScope() : default;
             for (int Index = 0; Index < WaitObjectCount; Index++)
             {
-                if (WaitObjects[Index].Waitable is WinEvent Event && !Event.TryMarkUsedLocally())
+                if (WaitObjects[Index].Waitable is WinEvent { IsShared: true } or WinMutex { IsMoved: true })
                     return false;
+            }
+
+            for (int Index = 0; Index < WaitObjectCount; Index++)
+            {
+                switch (WaitObjects[Index].Waitable)
+                {
+                    case WinEvent Event when !Event.TryMarkUsedLocally():
+                    case WinMutex Mutex when Mutex is not WinSharedMutex && !Mutex.TryMarkWaitedLocally():
+                        return false;
+                }
             }
 
             return true;

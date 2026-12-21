@@ -738,7 +738,7 @@ namespace Brovan.Tests
         private ulong Ticket(in SharedElement Event, uint ForLaunch = Launch, long Deadline = long.MaxValue)
         {
             ulong[] Issued = new ulong[1];
-            Assert.Equal(NTSTATUS.STATUS_SUCCESS, _table.Export(Parent, ForLaunch, Deadline, new[] { Event }, Issued));
+            Assert.Equal(NTSTATUS.STATUS_SUCCESS, _table.Export(Parent, TicketRecipient.OfLaunch(ForLaunch), Deadline, new[] { Event }, Issued));
             Assert.NotEqual(0ul, Issued[0]);
             return Issued[0];
         }
@@ -782,10 +782,10 @@ namespace Brovan.Tests
             var E = NewEvent(ManualReset: true);
             var M = Open(ParentMain);
             ulong[] Issued = new ulong[2];
-            Assert.Equal(NTSTATUS.STATUS_OBJECT_TYPE_MISMATCH, _table.Export(Parent, Launch, long.MaxValue, new[] { E, M }, Issued));
-            Assert.Equal(NTSTATUS.STATUS_INVALID_HANDLE, _table.Export(Parent, Launch, long.MaxValue, new[] { E, new SharedElement(SharedObjectKind.Event, 9, 1) }, Issued));
-            Assert.Equal(NTSTATUS.STATUS_INVALID_HANDLE, _table.Export(Child, Launch, long.MaxValue, new[] { E }, Issued));
-            Assert.Equal(NTSTATUS.STATUS_INVALID_PARAMETER, _table.Export(Parent, 0, long.MaxValue, new[] { E }, Issued));
+            Assert.Equal(NTSTATUS.STATUS_OBJECT_TYPE_MISMATCH, _table.Export(Parent, TicketRecipient.OfLaunch(Launch), long.MaxValue, new[] { E, M }, Issued));
+            Assert.Equal(NTSTATUS.STATUS_INVALID_HANDLE, _table.Export(Parent, TicketRecipient.OfLaunch(Launch), long.MaxValue, new[] { E, new SharedElement(SharedObjectKind.Event, 9, 1) }, Issued));
+            Assert.Equal(NTSTATUS.STATUS_INVALID_HANDLE, _table.Export(Child, TicketRecipient.OfLaunch(Launch), long.MaxValue, new[] { E }, Issued));
+            Assert.Equal(NTSTATUS.STATUS_INVALID_PARAMETER, _table.Export(Parent, TicketRecipient.OfLaunch(0), long.MaxValue, new[] { E }, Issued));
 
             // No ticket was issued, so the record ends with its one holder.
             _table.Close(Parent, E.Id, E.Generation);
@@ -885,8 +885,319 @@ namespace Brovan.Tests
 
             // A ticket issued after the handover never repeats an earlier one.
             ulong[] Next = new ulong[1];
-            Assert.Equal(NTSTATUS.STATUS_SUCCESS, Loaded.Export(Child, Launch, long.MaxValue, new[] { E }, Next));
+            Assert.Equal(NTSTATUS.STATUS_SUCCESS, Loaded.Export(Child, TicketRecipient.OfLaunch(Launch), long.MaxValue, new[] { E }, Next));
             Assert.True(Next[0] > Issued);
+        }
+
+        private static readonly MemberIncarnation Third = new MemberIncarnation(2, 0x30, 3);
+
+        private ulong MemberTicket(in SharedElement Event, in MemberIncarnation Target, long Deadline = long.MaxValue)
+        {
+            ulong[] Issued = new ulong[1];
+            Assert.Equal(NTSTATUS.STATUS_SUCCESS, _table.Export(Parent, TicketRecipient.OfMember(Target), Deadline, new[] { Event }, Issued));
+            return Issued[0];
+        }
+
+        [Fact]
+        public void ATicketForAMemberGivesOnlyThatMemberAHold()
+        {
+            var E = NewEvent(ManualReset: true);
+            ulong Issued = MemberTicket(E, Child);
+
+            Assert.Equal(NTSTATUS.STATUS_INVALID_HANDLE, _table.Redeem(Third, 0, Issued, E.Id, E.Generation));
+            Assert.Equal(NTSTATUS.STATUS_INVALID_HANDLE, _table.Redeem(Child with { Epoch = Child.Epoch + 1 }, 0, Issued, E.Id, E.Generation));
+            Assert.Equal(NTSTATUS.STATUS_INVALID_HANDLE, _table.Redeem(Child, Launch, Issued, E.Id, E.Generation));
+            Assert.Equal(NTSTATUS.STATUS_INVALID_HANDLE, _table.SetEvent(Child, E.Id, E.Generation, true, out _));
+
+            Assert.Equal(NTSTATUS.STATUS_SUCCESS, _table.Redeem(Child, 0, Issued, E.Id, E.Generation));
+            Assert.Equal(NTSTATUS.STATUS_SUCCESS, _table.SetEvent(Child, E.Id, E.Generation, true, out _));
+            Assert.Equal(NTSTATUS.STATUS_INVALID_HANDLE, _table.Redeem(Child, 0, Issued, E.Id, E.Generation));
+        }
+
+        [Fact]
+        public void ATicketForALaunchIsNotTakenWithoutItsLaunch()
+        {
+            var E = NewEvent(ManualReset: true);
+            ulong Issued = Ticket(E);
+            Assert.Equal(NTSTATUS.STATUS_INVALID_HANDLE, _table.Redeem(Child, 0, Issued, E.Id, E.Generation));
+            Assert.Equal(NTSTATUS.STATUS_SUCCESS, _table.Redeem(Child, Launch, Issued, E.Id, E.Generation));
+        }
+
+        [Fact]
+        public void ATicketNeedsARecipient()
+        {
+            var E = NewEvent(ManualReset: true);
+            ulong[] Issued = new ulong[1];
+            Assert.Equal(NTSTATUS.STATUS_INVALID_PARAMETER, _table.Export(Parent, TicketRecipient.OfMember(default), long.MaxValue, new[] { E }, Issued));
+            Assert.Equal(NTSTATUS.STATUS_INVALID_PARAMETER,
+                _table.Export(Parent, TicketRecipient.OfMember(new MemberIncarnation(-1, 0x20, 2)), long.MaxValue, new[] { E }, Issued));
+
+            _table.Close(Parent, E.Id, E.Generation);
+            Assert.True(_table.IsEmpty);
+        }
+
+        [Fact]
+        public void TheWriterEndsOneTicketOfAMember()
+        {
+            var E = NewEvent(ManualReset: true);
+            ulong First = MemberTicket(E, Child);
+            ulong Second = MemberTicket(E, Child);
+            _table.Close(Parent, E.Id, E.Generation);
+
+            _table.EndTicket(Child, First);
+            _table.EndLaunch(Parent, 0);
+            _table.EndTicket(Parent, First);
+            Assert.Equal(NTSTATUS.STATUS_INVALID_HANDLE, _table.Redeem(Child, 0, First, E.Id, E.Generation));
+            Assert.Equal(1, _table.Count);
+
+            _table.EndTicket(Parent, Second);
+            Assert.True(_table.IsEmpty);
+        }
+
+        [Fact]
+        public void ATicketForAMemberEndsAtItsDeadlineAndWithItsWriter()
+        {
+            var E = NewEvent(ManualReset: true);
+            ulong Late = MemberTicket(E, Child, _now + 10);
+            ulong Orphan = MemberTicket(E, Third);
+
+            _now += 10;
+            _table.Expire();
+            Assert.Equal(NTSTATUS.STATUS_INVALID_HANDLE, _table.Redeem(Child, 0, Late, E.Id, E.Generation));
+
+            _table.Sweep(Parent);
+            Assert.Equal(NTSTATUS.STATUS_INVALID_HANDLE, _table.Redeem(Third, 0, Orphan, E.Id, E.Generation));
+            Assert.True(_table.IsEmpty);
+        }
+
+        [Fact]
+        public void ADeliveredTicketOutlivesItsWriter()
+        {
+            var E = NewEvent(ManualReset: true);
+            ulong Arrived = MemberTicket(E, Child);
+            ulong InFlight = MemberTicket(E, Third);
+
+            // Only the writer says that the handle arrived.
+            _table.Deliver(Third, InFlight);
+            _table.Deliver(Parent, Arrived);
+            _table.Sweep(Parent);
+
+            Assert.Equal(NTSTATUS.STATUS_INVALID_HANDLE, _table.Redeem(Third, 0, InFlight, E.Id, E.Generation));
+            Assert.Equal(NTSTATUS.STATUS_SUCCESS, _table.Redeem(Child, 0, Arrived, E.Id, E.Generation));
+            Assert.Equal(NTSTATUS.STATUS_SUCCESS, _table.SetEvent(Child, E.Id, E.Generation, true, out _));
+
+            _table.Close(Child, E.Id, E.Generation);
+            Assert.True(_table.IsEmpty);
+        }
+
+        [Fact]
+        public void ADeliveredTicketStillEndsAtItsDeadline()
+        {
+            var E = NewEvent(ManualReset: true);
+            ulong Arrived = MemberTicket(E, Child, _now + 10);
+            _table.Deliver(Parent, Arrived);
+            _table.Sweep(Parent);
+            Assert.False(_table.IsEmpty);
+
+            // The writer is gone, so the home no longer looks for its end because of this ticket.
+            HashSet<MemberIncarnation> Members = new();
+            _table.ListMembers(Members);
+            Assert.DoesNotContain(Parent, Members);
+
+            _now += 10;
+            _table.Expire();
+            Assert.Equal(NTSTATUS.STATUS_INVALID_HANDLE, _table.Redeem(Child, 0, Arrived, E.Id, E.Generation));
+            Assert.True(_table.IsEmpty);
+        }
+
+        [Fact]
+        public void ATicketForAMemberEndsWithThatMember()
+        {
+            var E = NewEvent(ManualReset: true);
+            ulong Arrived = MemberTicket(E, Child);
+            ulong InFlight = MemberTicket(E, Third);
+            _table.Deliver(Parent, Arrived);
+
+            // The home looks for the end of the member a ticket names, also once its writer is gone.
+            _table.Sweep(Parent);
+            HashSet<MemberIncarnation> Members = new();
+            _table.ListMembers(Members);
+            Assert.Contains(Child, Members);
+            Assert.DoesNotContain(Third, Members);
+
+            _table.Sweep(Child);
+            Assert.True(_table.IsEmpty);
+        }
+
+        [Fact]
+        public void TheEndOfItsMemberLeavesTheOtherTicketsOfARecord()
+        {
+            var E = NewEvent(ManualReset: true);
+            ulong Gone = MemberTicket(E, Child);
+            ulong Kept = MemberTicket(E, Third);
+
+            _table.Sweep(Child);
+            Assert.Equal(NTSTATUS.STATUS_INVALID_HANDLE, _table.Redeem(Child, 0, Gone, E.Id, E.Generation));
+            Assert.Equal(NTSTATUS.STATUS_SUCCESS, _table.Redeem(Third, 0, Kept, E.Id, E.Generation));
+        }
+
+        [Fact]
+        public void ATicketForALaunchIsNeverDelivered()
+        {
+            var E = NewEvent(ManualReset: true);
+            ulong Issued = Ticket(E);
+            _table.Deliver(Parent, Issued);
+            _table.Sweep(Parent);
+            Assert.Equal(NTSTATUS.STATUS_INVALID_HANDLE, _table.Redeem(Child, Launch, Issued, E.Id, E.Generation));
+            Assert.True(_table.IsEmpty);
+        }
+
+        [Fact]
+        public void HandoverKeepsADeliveredTicket()
+        {
+            var E = NewEvent(ManualReset: true);
+            ulong Arrived = MemberTicket(E, Child);
+            ulong InFlight = MemberTicket(E, Third);
+            _table.Deliver(Parent, Arrived);
+
+            SharedObjectTable Loaded = Reload();
+            Loaded.Sweep(Parent);
+            Assert.Equal(NTSTATUS.STATUS_INVALID_HANDLE, Loaded.Redeem(Third, 0, InFlight, E.Id, E.Generation));
+            Assert.Equal(NTSTATUS.STATUS_SUCCESS, Loaded.Redeem(Child, 0, Arrived, E.Id, E.Generation));
+        }
+
+        private SharedElement NewMutex(in SharedOwner Owner, int Recursion, bool Abandoned = false)
+        {
+            _table.CreateMutex(Owner, Recursion > 0 ? SequenceOf(Owner) : 0, Recursion, Abandoned, out int Id, out uint Generation);
+            return new SharedElement(SharedObjectKind.Mutex, Id, Generation);
+        }
+
+        [Fact]
+        public void AnUnnamedMutexKeepsTheOwnerItHad()
+        {
+            var M = NewMutex(ParentOther, Recursion: 2);
+            Assert.Equal(NTSTATUS.STATUS_SUCCESS, _table.Query(ParentOther, M.Id, M.Generation, out SharedMutexState State));
+            Assert.Equal(new SharedMutexState(-1, true, false, ParentOther.ProcessId, ParentOther.ThreadId), State);
+
+            Assert.Equal(NTSTATUS.STATUS_TIMEOUT, _table.TryWait(ParentMain, ParentMainSequence, new[] { M }, false));
+            Assert.Equal(NTSTATUS.STATUS_MUTANT_NOT_OWNED, _table.Release(ParentMain, M.Id, M.Generation, out _));
+            Assert.Equal(NTSTATUS.STATUS_SUCCESS, _table.Release(ParentOther, M.Id, M.Generation, out _));
+            Assert.Equal(NTSTATUS.STATUS_SUCCESS, _table.Release(ParentOther, M.Id, M.Generation, out _));
+            Assert.Equal(NTSTATUS.STATUS_SUCCESS, _table.TryWait(ParentMain, ParentMainSequence, new[] { M }, false));
+
+            // It has no name, so nothing opens it, and it goes with its last holder.
+            Assert.Equal(SharedObjectKind.None, _table.LookupKind(string.Empty, true));
+            _table.Release(ParentMain, M.Id, M.Generation, out _);
+            _table.Close(Parent, M.Id, M.Generation);
+            Assert.True(_table.IsEmpty);
+        }
+
+        [Fact]
+        public void AnUnnamedMutexIsServedOnlyToAMemberThatHoldsIt()
+        {
+            var M = NewMutex(ParentMain, Recursion: 1);
+            Assert.Equal(NTSTATUS.STATUS_INVALID_HANDLE, _table.TryWait(ChildMain, ChildMainSequence, new[] { M }, false));
+            Assert.Equal(NTSTATUS.STATUS_INVALID_HANDLE, _table.Wait(ChildMain, ChildMainSequence, 1, new[] { M }, false, _now + 10));
+            Assert.Equal(NTSTATUS.STATUS_INVALID_HANDLE, _table.Release(ChildMain, M.Id, M.Generation, out _));
+            Assert.Equal(NTSTATUS.STATUS_INVALID_HANDLE, _table.Query(ChildMain, M.Id, M.Generation, out _));
+            Assert.Empty(Collected(Child));
+
+            ulong Issued = MemberTicket(M, Child);
+            Assert.Equal(NTSTATUS.STATUS_SUCCESS, _table.Redeem(Child, 0, Issued, M.Id, M.Generation));
+            Assert.Equal(NTSTATUS.STATUS_TIMEOUT, _table.TryWait(ChildMain, ChildMainSequence, new[] { M }, false));
+            Assert.Equal(NTSTATUS.STATUS_MUTANT_NOT_OWNED, _table.Release(ChildMain, M.Id, M.Generation, out _));
+            Assert.Equal(NTSTATUS.STATUS_SUCCESS, _table.Query(ChildMain, M.Id, M.Generation, out SharedMutexState State));
+            Assert.False(State.OwnedByCaller);
+
+            // The hold goes with the close.
+            _table.Close(Child, M.Id, M.Generation);
+            Assert.Equal(NTSTATUS.STATUS_INVALID_HANDLE, _table.TryWait(ChildMain, ChildMainSequence, new[] { M }, false));
+        }
+
+        [Fact]
+        public void ANamedMutexIsStillReachedBeforeItsOpenIsCommitted()
+        {
+            var Created = Open(ParentMain, Own: true);
+            Assert.Equal(NTSTATUS.STATUS_SUCCESS, _table.CreateOrOpen(ChildMain, ChildMainSequence, SharedObjectKind.Mutex, Name, true, SharedDisposition.Open, false,
+                out int Id, out uint Generation, out _));
+            var Opened = new SharedElement(SharedObjectKind.Mutex, Id, Generation);
+            Assert.Equal(Created, Opened);
+            Assert.Equal(NTSTATUS.STATUS_TIMEOUT, _table.TryWait(ChildMain, ChildMainSequence, new[] { Opened }, false));
+            Assert.Equal(NTSTATUS.STATUS_SUCCESS, _table.Query(ChildMain, Id, Generation, out _));
+        }
+
+        [Fact]
+        public void AnUnnamedMutexKeepsItsAbandonment()
+        {
+            var M = NewMutex(ParentMain, Recursion: 0, Abandoned: true);
+            Assert.Equal(NTSTATUS.STATUS_ABANDONED_WAIT_0, _table.TryWait(ParentMain, ParentMainSequence, new[] { M }, false));
+            Assert.Equal(NTSTATUS.STATUS_SUCCESS, _table.Release(ParentMain, M.Id, M.Generation, out _));
+            Assert.Equal(NTSTATUS.STATUS_SUCCESS, _table.TryWait(ParentMain, ParentMainSequence, new[] { M }, false));
+        }
+
+        [Fact]
+        public void ATicketCarriesAnOwnedMutexToAMember()
+        {
+            var M = NewMutex(ParentOther, Recursion: 1);
+            ulong Issued = MemberTicket(M, Child);
+            Assert.Equal(NTSTATUS.STATUS_INVALID_HANDLE, _table.TryWait(ChildMain, ChildMainSequence, new[] { M }, false));
+            Assert.Equal(NTSTATUS.STATUS_SUCCESS, _table.Redeem(Child, 0, Issued, M.Id, M.Generation));
+
+            Assert.Equal(NTSTATUS.STATUS_TIMEOUT, _table.TryWait(ChildMain, ChildMainSequence, new[] { M }, false));
+            Assert.Equal(NTSTATUS.STATUS_PENDING, _table.Wait(ChildMain, ChildMainSequence, 1, new[] { M }, false, _now + 100));
+
+            // The end of the thread that owned it in its creator abandons it for the member that waits.
+            _table.ThreadEnd(Parent, ParentOther.ThreadId, ParentOtherSequence);
+            Assert.Equal(NTSTATUS.STATUS_ABANDONED_WAIT_0, Assert.Single(Collected(Child)).Status);
+            Assert.Equal(NTSTATUS.STATUS_SUCCESS, _table.Query(ChildMain, M.Id, M.Generation, out SharedMutexState State));
+            Assert.True(State.OwnedByCaller);
+        }
+
+        [Fact]
+        public void TheEndOfItsCreatorAbandonsAMutexItsMemberHolds()
+        {
+            var M = NewMutex(ParentMain, Recursion: 1);
+            ulong Issued = MemberTicket(M, Child);
+            _table.Deliver(Parent, Issued);
+            _table.Sweep(Parent);
+
+            Assert.Equal(NTSTATUS.STATUS_SUCCESS, _table.Redeem(Child, 0, Issued, M.Id, M.Generation));
+            Assert.Equal(NTSTATUS.STATUS_ABANDONED_WAIT_0, _table.TryWait(ChildMain, ChildMainSequence, new[] { M }, false));
+        }
+
+        [Fact]
+        public void ALaunchTicketCarriesNoMutex()
+        {
+            var M = NewMutex(ParentMain, Recursion: 0);
+            ulong[] Issued = new ulong[1];
+            Assert.Equal(NTSTATUS.STATUS_OBJECT_TYPE_MISMATCH, _table.Export(Parent, TicketRecipient.OfLaunch(Launch), long.MaxValue, new[] { M }, Issued));
+        }
+
+        [Fact]
+        public void HandoverKeepsAnUnnamedMutexAndItsTicket()
+        {
+            var M = NewMutex(ParentOther, Recursion: 3);
+            ulong Issued = MemberTicket(M, Child);
+
+            SharedObjectTable Loaded = Reload();
+            Assert.Equal(NTSTATUS.STATUS_SUCCESS, Loaded.Redeem(Child, 0, Issued, M.Id, M.Generation));
+            Assert.Equal(NTSTATUS.STATUS_SUCCESS, Loaded.Query(ParentOther, M.Id, M.Generation, out SharedMutexState State));
+            Assert.Equal(-2, State.CurrentCount);
+            Assert.True(State.OwnedByCaller);
+        }
+
+        [Fact]
+        public void HandoverKeepsTheRecipientOfATicket()
+        {
+            var E = NewEvent(ManualReset: true);
+            ulong ForMember = MemberTicket(E, Child);
+            ulong ForLaunch = Ticket(E);
+
+            SharedObjectTable Loaded = Reload();
+            Assert.Equal(NTSTATUS.STATUS_INVALID_HANDLE, Loaded.Redeem(Third, 0, ForMember, E.Id, E.Generation));
+            Assert.Equal(NTSTATUS.STATUS_INVALID_HANDLE, Loaded.Redeem(Child, 0, ForLaunch, E.Id, E.Generation));
+            Assert.Equal(NTSTATUS.STATUS_SUCCESS, Loaded.Redeem(Child, 0, ForMember, E.Id, E.Generation));
+            Assert.Equal(NTSTATUS.STATUS_SUCCESS, Loaded.Redeem(Third, Launch, ForLaunch, E.Id, E.Generation));
         }
 
         [Fact]
@@ -2030,7 +2341,7 @@ namespace Brovan.Tests
                 _table.Save(Writer);
 
             byte[] Image = Stream.ToArray();
-            Assert.Equal(3, BitConverter.ToInt32(Image, 0));
+            Assert.Equal(5, BitConverter.ToInt32(Image, 0));
             Image[0] = 1;
             using BinaryReader Reader = new BinaryReader(new MemoryStream(Image));
             Assert.Null(SharedObjectTable.Load(Reader, () => _now, ReadEnds, 8));

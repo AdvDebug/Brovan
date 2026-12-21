@@ -364,7 +364,7 @@ namespace Brovan.Core.Emulation
             if (Shared != 0)
                 return RefuseMixedSharedWait(State);
 
-            if (!State.TryMarkWaitEventsUsedLocally())
+            if (!State.TryMarkWaitObjectsUsedLocally())
                 return RunWaitAgain(State);
 
             if (TryTakeWaitObjects(Thread, State, WaitAll, out _, out NTSTATUS WaitStatus))
@@ -383,7 +383,8 @@ namespace Brovan.Core.Emulation
             return WinHelper.ParkUntil(Thread, Deadline, Alertable, WindowsWaitKind.Objects, WaitAll);
         }
 
-        // An event became shared after the call resolved its domain. The call starts again and resolves to KernelLock.
+        // An event became shared, or a mutex moved to the home, after the call resolved its objects. The call starts again
+        // and resolves to KernelLock.
         private NTSTATUS RunWaitAgain(WindowsThreadState State)
         {
             State.ClearWaitObjects();

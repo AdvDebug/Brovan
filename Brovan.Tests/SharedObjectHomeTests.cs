@@ -211,5 +211,129 @@ namespace Brovan.Tests
                 Assert.Equal(NTSTATUS.STATUS_SUCCESS, _table.Redeem(Launched, Launch, Ticket, Records[Index].Id, Records[Index].Generation));
             }
         }
+
+        private static int WriteCaller(byte[] Buffer, int BodyBytes)
+        {
+            BinaryPrimitives.WriteUInt32LittleEndian(Buffer, CreatorMain.ProcessId);
+            BinaryPrimitives.WriteUInt32LittleEndian(Buffer.AsSpan(4), CreatorMain.ThreadId);
+            Buffer.AsSpan(CallerBytes, SharedObjectHome.LaunchHeaderBytes).Clear();
+            return CallerBytes + BodyBytes;
+        }
+
+        private NTSTATUS RedeemAsMember(in MemberIncarnation Sender, byte[] Buffer, ulong Ticket, in SharedElement Record)
+        {
+            int Bytes = WriteCaller(Buffer, SharedObjectHome.LaunchHeaderBytes + SharedObjectHome.RedeemBytes);
+            BinaryPrimitives.WriteInt32LittleEndian(Buffer.AsSpan(CallerBytes), 1);
+            SharedObjectHome.EncodeRedeem(Buffer.AsSpan(CallerBytes + SharedObjectHome.LaunchHeaderBytes), Ticket, new SharedEventKey(Record.Id, Record.Generation, _table.Epoch));
+            Assert.Equal(NTSTATUS.STATUS_SUCCESS, SharedObjectHome.Serve(_table, Sender, SessionOperation.ObjectRedeem, 0, 0, Buffer.AsSpan(0, Bytes), Buffer, out _,
+                out int Length));
+            Assert.Equal(4, Length);
+            return (NTSTATUS)BinaryPrimitives.ReadUInt32LittleEndian(Buffer);
+        }
+
+        // The member stands behind the records, where the tickets of the answer land in a mailbox buffer.
+        [Fact]
+        public void ExportForAMemberNamesItBehindTheRecords()
+        {
+            const int Count = 3;
+            int RecordsEnd = SharedObjectHome.LaunchHeaderBytes + Count * SharedObjectHome.RecordBytes;
+            byte[] Buffer = new byte[CallerBytes + RecordsEnd + SharedObjectHome.MemberBytes];
+            SharedElement[] Records = Publish(Buffer, Count);
+
+            int Bytes = WriteCaller(Buffer, RecordsEnd + SharedObjectHome.MemberBytes);
+            Span<byte> Body = Buffer.AsSpan(CallerBytes);
+            BinaryPrimitives.WriteInt32LittleEndian(Body, Count);
+            for (int Index = 0; Index < Count; Index++)
+                SharedObjectHome.EncodeRecord(Body.Slice(SharedObjectHome.LaunchHeaderBytes + Index * SharedObjectHome.RecordBytes), Records[Index].Id, Records[Index].Generation);
+
+            Assert.Equal(NTSTATUS.STATUS_INVALID_PARAMETER, SharedObjectHome.Serve(_table, Creator, SessionOperation.ObjectExport, 0, unchecked((ulong)long.MaxValue),
+                Buffer.AsSpan(0, CallerBytes + RecordsEnd), Buffer, out _, out _));
+
+            SharedObjectHome.EncodeMember(Body.Slice(RecordsEnd), Launched);
+            Assert.Equal(NTSTATUS.STATUS_SUCCESS, SharedObjectHome.Serve(_table, Creator, SessionOperation.ObjectExport, 0, unchecked((ulong)long.MaxValue),
+                Buffer.AsSpan(0, Bytes), Buffer, out _, out int Length));
+            Assert.Equal(Count * SharedObjectHome.TicketBytes, Length);
+
+            ulong[] Tickets = new ulong[Count];
+            for (int Index = 0; Index < Count; Index++)
+                Tickets[Index] = BinaryPrimitives.ReadUInt64LittleEndian(Buffer.AsSpan(Index * SharedObjectHome.TicketBytes));
+
+            Assert.Equal(NTSTATUS.STATUS_INVALID_HANDLE, RedeemAsMember(Creator, Buffer, Tickets[0], Records[0]));
+            Assert.Equal(NTSTATUS.STATUS_SUCCESS, RedeemAsMember(Launched, Buffer, Tickets[0], Records[0]));
+
+            // An end with no spawn token names one ticket, and only its writer ends it.
+            int EndBytes = WriteCaller(Buffer, 0);
+            Assert.Equal(NTSTATUS.STATUS_SUCCESS, SharedObjectHome.Serve(_table, Launched, SessionOperation.ObjectEndTickets, 0, Tickets[1], Buffer.AsSpan(0, EndBytes),
+                Buffer, out _, out _));
+            Assert.Equal(NTSTATUS.STATUS_SUCCESS, SharedObjectHome.Serve(_table, Creator, SessionOperation.ObjectEndTickets, 0, Tickets[2], Buffer.AsSpan(0, EndBytes),
+                Buffer, out _, out _));
+            Assert.Equal(NTSTATUS.STATUS_SUCCESS, RedeemAsMember(Launched, Buffer, Tickets[1], Records[1]));
+            Assert.Equal(NTSTATUS.STATUS_INVALID_HANDLE, RedeemAsMember(Launched, Buffer, Tickets[2], Records[2]));
+        }
+
+        // The record of the answer lands where the state of the request stood.
+        [Fact]
+        public void PublishOfAMutexCarriesItsState()
+        {
+            byte[] Buffer = new byte[CallerBytes + SharedObjectHome.MutexStateBytes];
+            int Bytes = WriteCaller(Buffer, SharedObjectHome.MutexStateBytes);
+            SharedObjectHome.EncodeMutexState(Buffer.AsSpan(CallerBytes), 77, 5, 2, false);
+            Assert.Equal(NTSTATUS.STATUS_INVALID_PARAMETER, SharedObjectHome.Serve(_table, Creator, SessionOperation.ObjectPublish, (ulong)SharedObjectKind.Mutex, 0,
+                Buffer.AsSpan(0, Bytes - 1), Buffer, out _, out _));
+            Assert.Equal(NTSTATUS.STATUS_SUCCESS, SharedObjectHome.Serve(_table, Creator, SessionOperation.ObjectPublish, (ulong)SharedObjectKind.Mutex, 0,
+                Buffer.AsSpan(0, Bytes), Buffer, out ulong Epoch, out int Length));
+            Assert.Equal(SharedObjectHome.RecordBytes, Length);
+            Assert.Equal(_table.Epoch, Epoch);
+
+            int Id = BinaryPrimitives.ReadInt32LittleEndian(Buffer);
+            uint Generation = BinaryPrimitives.ReadUInt32LittleEndian(Buffer.AsSpan(4));
+            Assert.Equal(NTSTATUS.STATUS_SUCCESS, _table.Query(new SharedOwner(Creator, CreatorMain.ProcessId, 77), Id, Generation, out SharedMutexState State));
+            Assert.Equal(new SharedMutexState(-1, true, false, CreatorMain.ProcessId, 77), State);
+        }
+
+        [Theory]
+        [InlineData(0u, 1, false)]
+        [InlineData(77u, 0, false)]
+        [InlineData(77u, 1, true)]
+        [InlineData(77u, -1, false)]
+        public void PublishOfAMutexRefusesAStateThatCannotBe(uint OwnerThread, int Recursion, bool Abandoned)
+        {
+            byte[] Buffer = new byte[CallerBytes + SharedObjectHome.MutexStateBytes];
+            int Bytes = WriteCaller(Buffer, SharedObjectHome.MutexStateBytes);
+            SharedObjectHome.EncodeMutexState(Buffer.AsSpan(CallerBytes), OwnerThread, 0, Recursion, Abandoned);
+            Assert.Equal(NTSTATUS.STATUS_INVALID_PARAMETER, SharedObjectHome.Serve(_table, Creator, SessionOperation.ObjectPublish, (ulong)SharedObjectKind.Mutex, 0,
+                Buffer.AsSpan(0, Bytes), Buffer, out _, out _));
+            Assert.True(_table.IsEmpty);
+        }
+
+        // The mark that a handle arrived is one body byte of the end request.
+        [Fact]
+        public void ADeliveredTicketStaysWhenItsWriterIsSwept()
+        {
+            const int Count = 2;
+            int RecordsEnd = SharedObjectHome.LaunchHeaderBytes + Count * SharedObjectHome.RecordBytes;
+            byte[] Buffer = new byte[CallerBytes + RecordsEnd + SharedObjectHome.MemberBytes];
+            SharedElement[] Records = Publish(Buffer, Count);
+
+            int Bytes = WriteCaller(Buffer, RecordsEnd + SharedObjectHome.MemberBytes);
+            Span<byte> Body = Buffer.AsSpan(CallerBytes);
+            BinaryPrimitives.WriteInt32LittleEndian(Body, Count);
+            for (int Index = 0; Index < Count; Index++)
+                SharedObjectHome.EncodeRecord(Body.Slice(SharedObjectHome.LaunchHeaderBytes + Index * SharedObjectHome.RecordBytes), Records[Index].Id, Records[Index].Generation);
+            SharedObjectHome.EncodeMember(Body.Slice(RecordsEnd), Launched);
+            Assert.Equal(NTSTATUS.STATUS_SUCCESS, SharedObjectHome.Serve(_table, Creator, SessionOperation.ObjectExport, 0, unchecked((ulong)long.MaxValue),
+                Buffer.AsSpan(0, Bytes), Buffer, out _, out _));
+            ulong Arrived = BinaryPrimitives.ReadUInt64LittleEndian(Buffer);
+            ulong InFlight = BinaryPrimitives.ReadUInt64LittleEndian(Buffer.AsSpan(SharedObjectHome.TicketBytes));
+
+            int EndBytes = WriteCaller(Buffer, 1);
+            Buffer[CallerBytes] = SharedObjectHome.TicketDelivered;
+            Assert.Equal(NTSTATUS.STATUS_SUCCESS, SharedObjectHome.Serve(_table, Creator, SessionOperation.ObjectEndTickets, 0, Arrived, Buffer.AsSpan(0, EndBytes),
+                Buffer, out _, out _));
+
+            _table.Sweep(Creator);
+            Assert.Equal(NTSTATUS.STATUS_INVALID_HANDLE, RedeemAsMember(Launched, Buffer, InFlight, Records[1]));
+            Assert.Equal(NTSTATUS.STATUS_SUCCESS, RedeemAsMember(Launched, Buffer, Arrived, Records[0]));
+        }
     }
 }
