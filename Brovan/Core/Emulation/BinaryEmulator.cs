@@ -3853,6 +3853,8 @@ namespace Brovan.Core.Emulation
             SchedulerLock.AssertHeld(nameof(TryDequeueMlfqThread));
             Thread = null;
             SelectedLevel = -1;
+            if (Volatile.Read(ref GuestEnded) != 0)
+                return false;
 
             for (int Attempt = 0; Attempt < Levels; Attempt++)
             {
@@ -4223,6 +4225,8 @@ namespace Brovan.Core.Emulation
                             AssertKernelLockHeld(nameof(IGuestEnvironment.OnTerminationRequested));
                             Guest.OnTerminationRequested(this);
                             StopEmulation();
+                            if (Volatile.Read(ref GuestEnded) != 0)
+                                return true;
                         }
                     }
                 }
@@ -4293,6 +4297,9 @@ namespace Brovan.Core.Emulation
                         using (EnterKernelLockScope())
                         using (SchedulerLock.EnterScope())
                         {
+                            if (Volatile.Read(ref GuestEnded) != 0)
+                                return true;
+
                             if (ThreadOrderHasDead)
                                 TrimDeadThreadsFromOrder();
                             KnownThreadOrderCount = ThreadOrder.Count;
@@ -4301,8 +4308,7 @@ namespace Brovan.Core.Emulation
                             // session requests until its creator resumes or ends it. A slice on another worker can still make
                             // threads runnable, and a thread made ready since the dispatch runs on the next pass. A wait
                             // check that a scan deferred to its worker can also make one ready.
-                            if ((StartSuspendedApplied && !StartSuspendedReleased && Volatile.Read(ref GuestEnded) == 0) || DispatchedThreads != 0 || DeferredWaitChecks != 0
-                                || InQueue.Count != 0)
+                            if ((StartSuspendedApplied && !StartSuspendedReleased) || DispatchedThreads != 0 || DeferredWaitChecks != 0 || InQueue.Count != 0)
                                 WaitMs = InQueue.Count != 0 ? 0 : IdleWaitSliceMs;
                             else if (!HasLiveMlfqThread())
                             {
@@ -4915,6 +4921,7 @@ namespace Brovan.Core.Emulation
         public void RequestTermination()
         {
             Interlocked.Exchange(ref TerminationRequested, 1);
+            WakeSignal.Bump();
         }
 
         internal void MarkGuestEnded() => Volatile.Write(ref GuestEnded, 1);
@@ -4931,6 +4938,7 @@ namespace Brovan.Core.Emulation
                 // A stop is not a thread end. A debugger pause restores these states, waits included.
                 foreach (EmulatedThread EmuThread in Threads.Values)
                     EmuThread.State = EmulatedThreadState.Terminated;
+                WakeSignal.Bump();
             }
             _emulator.StopAllProcessors();
             return _emulator.StopEmulation();
