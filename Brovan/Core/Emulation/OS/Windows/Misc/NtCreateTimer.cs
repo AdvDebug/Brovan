@@ -164,7 +164,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (!Instance.IsRegionMapped(PreviousStatePtr, 1))
                 return NTSTATUS.STATUS_ACCESS_VIOLATION;
 
-            if (!Instance._emulator.WriteMemory(PreviousStatePtr, (byte)(WasSignaled ? 1 : 0)))
+            if (!Instance._emulator.WriteMemoryByte(PreviousStatePtr, (byte)(WasSignaled ? 1 : 0), 1))
                 return NTSTATUS.STATUS_ACCESS_VIOLATION;
 
             return NTSTATUS.STATUS_SUCCESS;

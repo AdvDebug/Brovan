@@ -291,7 +291,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 if (TokenInformationLength < RequiredSize)
                     return NTSTATUS.STATUS_BUFFER_TOO_SMALL;
 
-                return Instance._emulator.WriteMemory(TokenInformation, Value) ? NTSTATUS.STATUS_SUCCESS : NTSTATUS.STATUS_ACCESS_VIOLATION;
+                return Instance._emulator.WriteMemoryByte(TokenInformation, Value, 1) ? NTSTATUS.STATUS_SUCCESS : NTSTATUS.STATUS_ACCESS_VIOLATION;
             }
 
             NTSTATUS WriteEmptyCountedInfo() => WriteUInt32Info(0);
