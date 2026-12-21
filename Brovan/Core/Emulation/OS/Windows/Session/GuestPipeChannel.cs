@@ -17,10 +17,10 @@ namespace Brovan.Core.Emulation.OS.Windows
         private const uint StateCreating = 3;
         private const uint StateDeleting = 4;
 
-        internal const int FrameHeaderBytes = SessionRing.FrameHeaderBytes;
+        private const int FrameHeaderBytes = SessionRing.FrameHeaderBytes;
 
         private const uint HeaderMagic = 0x32505642;
-        private const uint HeaderVersion = 3;
+        private const uint HeaderVersion = 4;
 
         private const int MagicOffset = 0x00;
         private const int VersionOffset = 0x04;
@@ -28,8 +28,8 @@ namespace Brovan.Core.Emulation.OS.Windows
         private const int GenerationOffset = 0x0C;
         private const int PipeTypeOffset = 0x10;
         private const int MaxInstancesOffset = 0x14;
-        private const int ServerToClientCapacityOffset = 0x18;
-        private const int ClientToServerCapacityOffset = 0x1C;
+        private const int OutboundQuotaOffset = 0x18;
+        private const int InboundQuotaOffset = 0x1C;
         private const int NameLengthOffset = 0x20;
         private const int NameOffset = 0x24;
         private const int MaxNameBytes = 0x200;
@@ -43,6 +43,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         // The lock words follow the fields of SessionRing in each ring block.
         private const int WriteLockField = 0xC0;
         private const int ReadLockField = 0xC8;
+        private const int WaitingReadField = 0xD0;
 
         private const int MinCapacity = 0x1000;
         private const int MaxCapacity = 0x100000;
@@ -102,9 +103,21 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         internal uint MaximumInstances => Base == null ? 1 : ReadField(MaxInstancesOffset);
 
-        internal uint InboundQuota => (uint)Inbound.Capacity;
+        internal uint InboundQuota => Base == null ? 0 : ReadField(InboundQuotaOffset);
 
-        internal uint OutboundQuota => (uint)Outbound.Capacity;
+        internal uint OutboundQuota => Base == null ? 0 : ReadField(OutboundQuotaOffset);
+
+        internal int InboundCapacity => Inbound.Capacity;
+
+        private uint WriteQuota => IsServer ? OutboundQuota : InboundQuota;
+
+        private long FreeQuota => (long)WriteQuota - Outbound.ReadField(SessionRing.PayloadField);
+
+        internal bool OverQuota => Base != null && FreeQuota < 0;
+
+        internal uint WriteSpace => Base == null ? 0 : PipeType == GuestNamedPipe.FILE_PIPE_MESSAGE_MODE
+            ? (uint)Outbound.Free
+            : (uint)Math.Max(0, FreeQuota - Outbound.ReadField(WaitingReadField) - Outbound.ReadField(SessionRing.WriteFrameRemainingField));
 
         // A disconnect moves the generation on, so an old client stays disconnected after a new one connects.
         internal uint ConnectedGeneration => ClientGeneration;
@@ -126,11 +139,21 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         internal bool OutboundBroken => Base != null && Outbound.IsBroken;
 
-        internal int InboundPayload => Base == null ? 0 : (int)Math.Min(Inbound.ReadField(SessionRing.PayloadField), (uint)Inbound.Capacity);
+        internal int InboundPayload
+        {
+            get
+            {
+                if (Base == null)
+                    return 0;
+
+                long Payload = Math.Min(Inbound.ReadField(SessionRing.PayloadField), (uint)Inbound.Capacity);
+                if (PipeType != GuestNamedPipe.FILE_PIPE_MESSAGE_MODE)
+                    Payload += Inbound.ReadField(SessionRing.WriteFrameRemainingField);
+                return (int)Math.Min(Payload, int.MaxValue);
+            }
+        }
 
         internal bool InboundHasBytes => Base != null && Inbound.Used() != 0;
-
-        internal int OutboundFree => Base == null ? 0 : Outbound.Free;
 
         internal bool FitsOutbound(int PayloadBytes) => (long)PayloadBytes + FrameHeaderBytes <= Outbound.Capacity;
 
@@ -168,34 +191,60 @@ namespace Brovan.Core.Emulation.OS.Windows
             Interlocked.CompareExchange(ref Unsafe.AsRef<ulong>(Base + Field), 0, Mine);
         }
 
-        internal bool TryLockRead(ulong Token) => TryLock(Inbound.Block + ReadLockField, Token, out _);
+        internal bool TryLockRead(ulong Token, int Length)
+        {
+            if (!TryLock(Inbound.Block + ReadLockField, Token, out _))
+                return false;
 
-        internal void UnlockRead(ulong Token) => Unlock(Inbound.Block + ReadLockField, Token);
+            Inbound.WriteField(WaitingReadField, (uint)Length);
+            return true;
+        }
+
+        internal void UnlockRead(ulong Token)
+        {
+            if (Base == null || Disconnected)
+                return;
+
+            Inbound.WriteField(WaitingReadField, 0);
+            Unlock(Inbound.Block + ReadLockField, Token);
+        }
 
         internal bool TryLockWrite(ulong Token)
         {
             if (!TryLock(Outbound.Block + WriteLockField, Token, out bool Stolen))
                 return false;
 
-            // The dead holder left part of a frame behind, and no reader can find the next one.
-            if (Stolen && Outbound.ReadField(SessionRing.WriteFrameRemainingField) != 0)
-                Outbound.MarkBroken();
+            if (Stolen)
+                AbandonWrite();
 
             return true;
         }
 
         internal void UnlockWrite(ulong Token)
         {
-            // A writer that stops in a frame leaves no way to find the next one.
-            if (Base != null && Outbound.ReadField(SessionRing.WriteFrameRemainingField) != 0)
-                Outbound.MarkBroken();
+            if (Base == null || Disconnected)
+                return;
 
+            AbandonWrite();
             Unlock(Outbound.Block + WriteLockField, Token);
         }
 
-        // Byte mode takes whatever is queued, across frame boundaries.
-        internal int ReadBytes(Span<byte> Destination)
+        private void AbandonWrite()
         {
+            if (Outbound.ReadField(SessionRing.WriteFrameRemainingField) == 0)
+                return;
+
+            // Only a partial message leaves an incomplete frame.
+            if (PipeType == GuestNamedPipe.FILE_PIPE_MESSAGE_MODE)
+                Outbound.MarkBroken();
+            else
+                Outbound.WriteField(SessionRing.WriteFrameRemainingField, 0);
+        }
+
+        // Byte mode takes whatever is queued, across frame boundaries.
+        internal int ReadBytes(Span<byte> Destination, int Wanted, out bool More)
+        {
+            More = false;
             if (Base == null || Inbound.IsBroken)
                 return 0;
 
@@ -234,6 +283,9 @@ namespace Brovan.Core.Emulation.OS.Windows
                 Copied += Take;
             }
 
+            if (Copied != 0)
+                Inbound.WriteField(WaitingReadField, (uint)(Wanted - Copied));
+            More = Inbound.ReadField(SessionRing.WriteFrameRemainingField) != 0 || Inbound.Used() != 0;
             return Copied;
         }
 
@@ -337,25 +389,28 @@ namespace Brovan.Core.Emulation.OS.Windows
             return Copied;
         }
 
-        // Each chunk becomes a frame of its own.
-        internal int WriteBytes(ReadOnlySpan<byte> Source)
+        internal int ByteWriteSize(int Remaining, bool Blocking)
         {
-            if (Base == null || Outbound.IsBroken)
+            if (Base == null || Outbound.IsBroken || Remaining == 0)
                 return 0;
 
-            int Written = 0;
-            while (Written < Source.Length)
-            {
-                int Free = Outbound.Free;
-                if (Free <= FrameHeaderBytes)
-                    break;
+            int Free = Math.Max(0, Outbound.Free - FrameHeaderBytes);
+            if (Blocking)
+                return Math.Min(Remaining, Free);
 
-                int Chunk = Math.Min(Source.Length - Written, Free - FrameHeaderBytes);
-                Outbound.PublishFrame(Source.Slice(Written, Chunk));
-                Written += Chunk;
-            }
+            int Read = (int)Math.Min((uint)Remaining, Outbound.ReadField(WaitingReadField));
+            return Remaining - Read <= FreeQuota && Remaining <= Free ? Remaining : Math.Min(Read, Free);
+        }
 
-            return Written;
+        internal void WriteBytes(ReadOnlySpan<byte> Source, int Left)
+        {
+            // A reader must see the continuation before the first piece and its end after the last piece.
+            if (Left > 0)
+                Outbound.WriteField(SessionRing.WriteFrameRemainingField, (uint)Left);
+
+            Outbound.PublishFrame(Source);
+            if (Left == 0)
+                Outbound.WriteField(SessionRing.WriteFrameRemainingField, 0);
         }
 
         internal bool TryWriteFrame(ReadOnlySpan<byte> Source) => Base != null && Outbound.TryWriteFrame(Source);
@@ -427,6 +482,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         private void ClearRing(in SessionRing Ring)
         {
             Ring.Clear();
+            Ring.WriteField(WaitingReadField, 0);
             Volatile.Write(ref Unsafe.AsRef<ulong>(Base + Ring.Block + WriteLockField), 0);
             Volatile.Write(ref Unsafe.AsRef<ulong>(Base + Ring.Block + ReadLockField), 0);
         }
@@ -442,22 +498,18 @@ namespace Brovan.Core.Emulation.OS.Windows
             WriteField(StateOffset, StateListening);
         }
 
-        private static int RoundCapacity(uint Quota)
+        private static int RoundCapacity(uint Quota, uint PipeType)
         {
-            long Wanted = Quota == 0 ? MinCapacity : Quota;
-            if (Wanted < MinCapacity)
-                Wanted = MinCapacity;
-            if (Wanted > MaxCapacity)
-                Wanted = MaxCapacity;
+            long Wanted = Quota;
+            if (PipeType != GuestNamedPipe.FILE_PIPE_MESSAGE_MODE)
+                Wanted += FrameHeaderBytes;
 
             int Capacity = MinCapacity;
-            while (Capacity < Wanted)
+            while (Capacity < Wanted && Capacity < MaxCapacity)
                 Capacity <<= 1;
 
             return Capacity;
         }
-
-        private static bool IsPowerOfTwo(int Value) => Value >= MinCapacity && Value <= MaxCapacity && (Value & (Value - 1)) == 0;
 
         private static string InstancePath(string GuestName, int Instance) => SessionNames.InstancePath(SessionNames.Pipes, GuestName, Instance, PipeExtension);
 
@@ -497,11 +549,9 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (ReadFieldAt(At, MagicOffset) != HeaderMagic || ReadFieldAt(At, VersionOffset) != HeaderVersion)
                 return false;
 
-            int First = (int)ReadFieldAt(At, ServerToClientCapacityOffset);
-            int Second = (int)ReadFieldAt(At, ClientToServerCapacityOffset);
-
-            if (!IsPowerOfTwo(First) || !IsPowerOfTwo(Second))
-                return false;
+            uint PipeType = ReadFieldAt(At, PipeTypeOffset);
+            int First = RoundCapacity(ReadFieldAt(At, OutboundQuotaOffset), PipeType);
+            int Second = RoundCapacity(ReadFieldAt(At, InboundQuotaOffset), PipeType);
 
             if (DataOffset + (long)First + Second > FileLength)
                 return false;
@@ -552,8 +602,8 @@ namespace Brovan.Core.Emulation.OS.Windows
         {
             Channel = null;
 
-            int ServerToClient = RoundCapacity(OutboundQuota);
-            int ClientToServer = RoundCapacity(InboundQuota);
+            int ServerToClient = RoundCapacity(OutboundQuota, PipeType);
+            int ClientToServer = RoundCapacity(InboundQuota, PipeType);
             long Length = DataOffset + ServerToClient + ClientToServer;
             int Limit = MaxInstances == 0 || MaxInstances > MaxInstanceCount ? MaxInstanceCount : (int)MaxInstances;
 
@@ -609,8 +659,8 @@ namespace Brovan.Core.Emulation.OS.Windows
                     WriteFieldAt(At, NameLengthOffset, (uint)NameBytes);
                     WriteFieldAt(At, PipeTypeOffset, PipeType);
                     WriteFieldAt(At, MaxInstancesOffset, (uint)Limit);
-                    WriteFieldAt(At, ServerToClientCapacityOffset, (uint)ServerToClient);
-                    WriteFieldAt(At, ClientToServerCapacityOffset, (uint)ClientToServer);
+                    WriteFieldAt(At, OutboundQuotaOffset, OutboundQuota);
+                    WriteFieldAt(At, InboundQuotaOffset, InboundQuota);
                     WriteFieldAt(At, GenerationOffset, Generation);
                     SessionHolders.Claim(At + ServerHoldersOffset, 0);
                     WriteFieldAt(At, VersionOffset, HeaderVersion);

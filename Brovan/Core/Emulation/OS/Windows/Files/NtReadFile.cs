@@ -276,7 +276,8 @@ namespace Brovan.Core.Emulation.OS.Windows
         {
             PipeRequest Request = PipeIo.Create(Instance, PipeRequestKind.Read, FileObj, Event, ApcRoutine, ApcContext, IoStatusBlockPtr);
             Request.Buffer = BufferPtr;
-            Request.Length = (int)Math.Min(Length, (uint)GuestNamedPipe.MaxMessageBytes);
+            uint Limit = FileObj.Pipe.PipeType == GuestNamedPipe.FILE_PIPE_MESSAGE_MODE ? (uint)GuestNamedPipe.MaxMessageBytes : int.MaxValue;
+            Request.Length = (int)Math.Min(Length, Limit);
             return Instance.WinHelper.PendingIo.Submit(Instance, Request);
         }
 

@@ -157,11 +157,32 @@ namespace Brovan.Core.Emulation.OS.Windows
         {
             long Before = Request.WaitsOn?.Generation ?? 0;
             ulong Stamp = ++Pass;
+            PipeRequest Writer = Request as PipeRequest;
+            int ReaderIndex = -1;
             for (int i = 0; i < Pending.Count; i++)
+            {
                 Pending[i].Claim(Stamp);
+                if (Writer != null && Writer.WritesTo(Pending[i]))
+                    ReaderIndex = i;
+            }
 
             bool Queued = Request.IsClaimed(Stamp);
-            if (!Queued && Request.TryProgress(Instance))
+            bool Done = !Queued && Request.TryProgress(Instance);
+            if (ReaderIndex >= 0 && Writer.Offset > 0)
+            {
+                PendingIoRequest Reader = Pending[ReaderIndex];
+                if (Instance.WinHelper.IsPendingIoLive(in Reader.Io))
+                {
+                    Done = PipeIo.ProgressPair(Instance, Writer, Reader);
+                    if (Reader.Completed)
+                    {
+                        RemoveAt(ReaderIndex);
+                        Reader.Report(Instance, true);
+                    }
+                }
+            }
+
+            if (Done)
             {
                 Request.Report(Instance, false);
                 return Request.Status;

@@ -401,7 +401,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         internal void WriteLocalInformation(Span<byte> Destination)
         {
             int Available = Channel == null ? 0 : Channel.InboundPayload;
-            int WriteSpace = Channel == null ? 0 : Channel.OutboundFree;
+            uint WriteSpace = Channel == null ? 0 : Channel.WriteSpace;
 
             Destination.Clear();
             BinaryPrimitives.WriteUInt32LittleEndian(Destination.Slice(0x00), PipeType);
@@ -411,7 +411,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             BinaryPrimitives.WriteUInt32LittleEndian(Destination.Slice(0x10), InboundQuota);
             BinaryPrimitives.WriteUInt32LittleEndian(Destination.Slice(0x14), (uint)Available);
             BinaryPrimitives.WriteUInt32LittleEndian(Destination.Slice(0x18), OutboundQuota);
-            BinaryPrimitives.WriteUInt32LittleEndian(Destination.Slice(0x1C), (uint)WriteSpace);
+            BinaryPrimitives.WriteUInt32LittleEndian(Destination.Slice(0x1C), WriteSpace);
             BinaryPrimitives.WriteUInt32LittleEndian(Destination.Slice(0x20), State);
             BinaryPrimitives.WriteUInt32LittleEndian(Destination.Slice(0x24), IsServer ? PipeEndServer : PipeEndClient);
         }
@@ -481,6 +481,11 @@ namespace Brovan.Core.Emulation.OS.Windows
         internal bool UsesOutbound => Kind == PipeRequestKind.Write || (Kind == PipeRequestKind.Transceive && !WriteDone);
 
         internal override bool TryProgress(BinaryEmulator Instance) => PipeIo.TryProgress(Instance, this);
+
+        internal bool WritesTo(PendingIoRequest Other) =>
+            Kind == PipeRequestKind.Write && Other is PipeRequest { Kind: PipeRequestKind.Read, HoldsReadLock: true } Reader &&
+            Pipe.Channel != null && Pipe.IsServer != Reader.Pipe.IsServer && Pipe.PipeType != GuestNamedPipe.FILE_PIPE_MESSAGE_MODE &&
+            Pipe.Channel.BackingPath == Reader.Pipe.Channel.BackingPath && Reader.Pipe.Channel.Connected;
 
         internal override bool TryEndWithoutWaiting()
         {
@@ -623,6 +628,21 @@ namespace Brovan.Core.Emulation.OS.Windows
             }
         }
 
+        internal static bool ProgressPair(BinaryEmulator Instance, PipeRequest Writer, PendingIoRequest Reader)
+        {
+            while (true)
+            {
+                Reader.TryProgress(Instance);
+                if (Writer.Completed)
+                    return true;
+
+                int Before = Writer.Offset;
+                bool Done = ProgressWrite(Instance, Writer);
+                if (Reader.Completed || Writer.Offset == Before)
+                    return Done;
+            }
+        }
+
         private static bool ProgressListen(PipeRequest Request)
         {
             GuestPipeChannel Channel = Request.Pipe.Channel;
@@ -651,19 +671,18 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return true;
             }
 
+            bool ByteStream = Pipe.PipeType != GuestNamedPipe.FILE_PIPE_MESSAGE_MODE;
             if (!Request.HoldsReadLock)
             {
-                if (!Channel.TryLockRead(Request.Token))
+                if (!Channel.TryLockRead(Request.Token, ByteStream ? Request.Length : 0))
                     return false;
 
                 Request.HoldsReadLock = true;
             }
 
-            bool Done = Request.Length == 0
-                ? ReadNothing(Request)
-                : Pipe.ReadMode == GuestNamedPipe.FILE_PIPE_MESSAGE_MODE ? ReadMessage(Instance, Request) : ReadBytes(Instance, Request);
+            bool Done = Request.Length == 0 ? ReadNothing(Request) : ReadData(Instance, Request, ByteStream);
 
-            if (!Done && Request.Offset == 0)
+            if (!Done && Request.Offset == 0 && (!ByteStream || Request.Length == 0))
                 ReleaseLocks(Request);
 
             if (!Done && Channel.PeerClosed && !Channel.InboundHasBytes)
@@ -685,32 +704,28 @@ namespace Brovan.Core.Emulation.OS.Windows
             return true;
         }
 
-        private static bool ReadBytes(BinaryEmulator Instance, PipeRequest Request)
+        private static bool ReadData(BinaryEmulator Instance, PipeRequest Request, bool ByteStream)
         {
             GuestPipeChannel Channel = Request.Pipe.Channel;
-            int Wanted = Math.Min(Request.Length, (int)Channel.InboundQuota);
+            int Remaining = Request.Length - Request.Offset;
+            int Wanted = Math.Min(Remaining, Channel.InboundCapacity);
             Span<byte> Scratch = Instance.WinHelper.Shared.GetSpan((uint)Wanted).Slice(0, Wanted);
 
-            int Copied = Channel.ReadBytes(Scratch);
-            if (Copied == 0)
-                return false;
-
-            NTSTATUS Status = Instance._emulator.WriteMemory(Request.Buffer, Scratch.Slice(0, Copied))
-                ? NTSTATUS.STATUS_SUCCESS
-                : NTSTATUS.STATUS_ACCESS_VIOLATION;
-
-            End(Request, Status, (ulong)Copied);
-            return true;
-        }
-
-        private static bool ReadMessage(BinaryEmulator Instance, PipeRequest Request)
-        {
-            GuestPipeChannel Channel = Request.Pipe.Channel;
-            int Wanted = Math.Min(Request.Length - Request.Offset, (int)Channel.InboundQuota);
-            Span<byte> Scratch = Instance.WinHelper.Shared.GetSpan((uint)Math.Max(Wanted, 1)).Slice(0, Wanted);
-
-            if (!Channel.ReadMessage(Scratch, out int Copied, out bool MessageLeft))
-                return false;
+            bool Message = Request.Pipe.ReadMode == GuestNamedPipe.FILE_PIPE_MESSAGE_MODE;
+            int Copied;
+            bool More;
+            if (Message)
+            {
+                if (!Channel.ReadMessage(Scratch, out Copied, out More))
+                    return false;
+            }
+            else
+            {
+                Copied = Channel.ReadBytes(Scratch, Remaining, out More);
+                if (Copied == 0 && Request.Offset == 0)
+                    return false;
+                More &= ByteStream && Request.Pipe.BlockingMode;
+            }
 
             if (Copied != 0 && !Instance._emulator.WriteMemory(Request.Buffer + (ulong)Request.Offset, Scratch.Slice(0, Copied)))
             {
@@ -720,29 +735,32 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             Request.Offset += Copied;
 
-            if (Request.Offset == Request.Length || !MessageLeft)
-            {
-                End(Request, MessageLeft ? NTSTATUS.STATUS_BUFFER_OVERFLOW : NTSTATUS.STATUS_SUCCESS, (ulong)Request.Offset);
-                return true;
-            }
+            if (Request.Offset < Request.Length && More)
+                return false;
 
-            // A message larger than the ring. The read lock stays until all of it is read.
-            return false;
+            End(Request, Message && More ? NTSTATUS.STATUS_BUFFER_OVERFLOW : NTSTATUS.STATUS_SUCCESS, (ulong)Request.Offset);
+            return true;
         }
 
         // Read as the ring frees up, so a large write needs no host copy.
-        private static bool TryWriteGuestBytes(BinaryEmulator Instance, PipeRequest Request)
+        private static bool TryWriteBytes(BinaryEmulator Instance, PipeRequest Request, ReadOnlySpan<byte> Rest)
         {
             GuestPipeChannel Channel = Request.Pipe.Channel;
-            int Chunk = Math.Min(Request.DataLength - Request.Offset, Channel.OutboundFree);
+            int Remaining = Request.DataLength - Request.Offset;
+            int Chunk = Channel.ByteWriteSize(Remaining, Request.Pipe.BlockingMode);
             if (Chunk <= 0)
                 return true;
 
-            Span<byte> Scratch = Instance.WinHelper.Shared.GetSpan((uint)Chunk).Slice(0, Chunk);
-            if (!Instance.ReadMemory(Request.Buffer + (ulong)Request.Offset, Scratch))
-                return false;
+            if (Request.Data == null)
+            {
+                Span<byte> Scratch = Instance.WinHelper.Shared.GetSpan((uint)Chunk).Slice(0, Chunk);
+                if (!Instance.ReadMemory(Request.Buffer + (ulong)Request.Offset, Scratch))
+                    return false;
+                Rest = Scratch;
+            }
 
-            Request.Offset += Channel.WriteBytes(Scratch);
+            Channel.WriteBytes(Rest.Slice(0, Chunk), Remaining - Chunk);
+            Request.Offset += Chunk;
             return true;
         }
 
@@ -777,17 +795,13 @@ namespace Brovan.Core.Emulation.OS.Windows
                 ? ReadOnlySpan<byte>.Empty
                 : Request.Data.AsSpan(Request.Offset, Request.DataLength - Request.Offset);
 
-            if (!MessagePipe && Request.Data == null)
+            if (!MessagePipe)
             {
-                if (!TryWriteGuestBytes(Instance, Request))
+                if (!TryWriteBytes(Instance, Request, Rest))
                 {
                     End(Request, NTSTATUS.STATUS_ACCESS_VIOLATION, (ulong)Request.Offset);
                     return true;
                 }
-            }
-            else if (!MessagePipe)
-            {
-                Request.Offset += Channel.WriteBytes(Rest);
             }
             else if (Channel.FitsOutbound(Request.DataLength))
             {
@@ -812,12 +826,14 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             if (Request.Offset == Request.DataLength)
             {
+                if (!MessagePipe && Pipe.BlockingMode && Channel.OverQuota)
+                    return false;
+
                 End(Request, NTSTATUS.STATUS_SUCCESS, (ulong)Request.DataLength);
                 return true;
             }
 
-            // A message part way into the ring keeps the write lock, or another writer would split it.
-            if (!Request.PieceStarted)
+            if (!Request.PieceStarted && Request.Offset == 0)
                 ReleaseLocks(Request);
 
             return false;
