@@ -74,7 +74,12 @@ namespace Brovan.Core.Emulation.OS.Windows
                     Existing.FileStream = KnownDllStream;
                 }
 
-                WinHandle ExistingHandle = Instance.WinHelper.HandleManager.AddHandle(Existing, DesiredAccess);
+                AccessMask Granted = DesiredAccess;
+                NTSTATUS Allowed = ObjectSecurity.CheckOpen(Instance, HandleType.SectionHandle, ObjectSecurity.Find(Instance, Existing), ref Granted);
+                if (Allowed != NTSTATUS.STATUS_SUCCESS)
+                    return Allowed;
+
+                WinHandle ExistingHandle = Instance.WinHelper.HandleManager.AddHandle(Existing, Granted);
                 if (Inherit)
                     Instance.WinHelper.HandleManager.SetHandleFlags(ExistingHandle.Handle, ObjectHandleFlags.Inherit);
 
@@ -86,6 +91,10 @@ namespace Brovan.Core.Emulation.OS.Windows
 
                 return NTSTATUS.STATUS_SUCCESS;
             }
+
+            // A name of the session that this process does not hold is a section of another process, or nothing.
+            if (SharedObjectClient.Covers(Instance, FullName))
+                return SharedObjectClient.CreateOrOpenSection(Instance, FullName, OpenAttributes, SharedDisposition.Open, 0, 0, 0, null, DesiredAccess, SectionHandlePtr);
 
             if (IsWindowsSharedSection(FullName))
             {

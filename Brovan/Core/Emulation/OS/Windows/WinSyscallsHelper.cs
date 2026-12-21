@@ -12564,9 +12564,10 @@ namespace Brovan.Core.Emulation.OS.Windows
             return OpenObjectHandle(Sec, Permissions);
         }
 
-        internal IntPtr AllocateSessionStorage(ulong Size, out string Location)
+        // Lasting memory opens by its location after its maker ended, which the memory of a named section needs.
+        internal IntPtr AllocateSessionStorage(ulong Size, out string Location, bool Lasting = false)
         {
-            GuestSharedMemory Memory = GuestSharedMemory.Create(Size);
+            GuestSharedMemory Memory = GuestSharedMemory.Create(Size, Lasting);
             Location = Memory?.Location;
             IntPtr Storage = AdoptSessionMemory(Memory, Size);
             if (Storage == IntPtr.Zero)
@@ -12640,6 +12641,15 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         internal WinSection CreateTransferredSection(ulong Size, uint Protection, uint Attributes, string? Path, IntPtr Storage, string SharedMemoryPath)
             => CreateSection(null, Size, Protection, Attributes, Path, 0, Storage, SharedMemoryPath);
+
+        // The proxy of a named section record, in the name table before its first handle.
+        internal WinSection CreateSharedSection(string Name, ulong Size, uint Protection, uint Attributes, IntPtr Storage, string SharedMemoryPath, SharedEventKey Key)
+        {
+            WinSection Section = CreateSection(Name, Size, Protection, Attributes, null, 0, Storage, SharedMemoryPath);
+            Section.Shared = Key;
+            AddNamedObject(Section);
+            return Section;
+        }
 
         // The section has no handle, so unmapping the view frees it.
         public ulong MapUnnamedSectionView(ReadOnlySpan<byte> Data, MemoryProtection Protection)
@@ -12834,8 +12844,9 @@ namespace Brovan.Core.Emulation.OS.Windows
         {
             for (int Index = 0; Index < WinSections.Count; Index++)
             {
+                // The proxy of a named section record is found through the name table, and only while it has a handle.
                 WinSection Section = WinSections[Index];
-                if (Section == null || string.IsNullOrEmpty(Section.Name))
+                if (Section == null || string.IsNullOrEmpty(Section.Name) || Section.Shared != null)
                     continue;
 
                 if (!string.IsNullOrEmpty(FullName) && string.Equals(Section.Name, FullName, StringComparison.OrdinalIgnoreCase))
@@ -12939,7 +12950,17 @@ namespace Brovan.Core.Emulation.OS.Windows
                 ForgetLastHandleObject(ClosingSyncObject);
 
             if (ClosingSection != null)
+            {
+                // NT: the name went with the last handle, and the views keep the section. A later section of the same name
+                // is another object, and handles are counted by the object's name, so this one gives its name up.
+                if (LastHandle && ClosingSection.Shared != null)
+                {
+                    SharedObjectClient.Closed(Emulator, ClosingSection);
+                    ClosingSection.Name = GenerateAnonymousObjectName("Section_");
+                }
+
                 ReleaseSectionIfUnreferenced(ClosingSection);
+            }
         }
 
         // NT: IopCloseFile runs the cleanup under the file object lock. A delete on close reaches every open of the path,

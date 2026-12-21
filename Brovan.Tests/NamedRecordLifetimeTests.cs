@@ -83,5 +83,84 @@ namespace Brovan.Tests
             Assert.Equal(NTSTATUS.STATUS_SUCCESS, _table.Close(Child, Event.Id, Event.Generation));
             Assert.Equal(SharedObjectKind.None, _table.LookupKind(Name, true));
         }
+
+        private static readonly SharedCreation SectionState =
+            new SharedCreation(Section: new SharedSection(@"Local\brovan-test-0123456789abcdef0123456789abcdef", 0x3000, 0x04, 0x08000000, null));
+
+        [Fact]
+        public void ANamedSectionEndsAtTheLastClose()
+        {
+            SharedElement Section = Hold(ParentMain, SharedObjectKind.Section, SharedDisposition.Create, SectionState);
+            Assert.Equal(Section, Hold(ChildMain, SharedObjectKind.Section, SharedDisposition.Open));
+
+            Assert.Equal(NTSTATUS.STATUS_SUCCESS, _table.Close(Parent, Section.Id, Section.Generation));
+            Assert.Equal(Section, Hold(ParentMain, SharedObjectKind.Section, SharedDisposition.Open));
+            Assert.Equal(NTSTATUS.STATUS_SUCCESS, _table.Close(Parent, Section.Id, Section.Generation));
+
+            Assert.Equal(NTSTATUS.STATUS_SUCCESS, _table.Close(Child, Section.Id, Section.Generation));
+            Assert.Equal(NTSTATUS.STATUS_OBJECT_NAME_NOT_FOUND,
+                _table.CreateOrOpen(ParentMain, 0, SharedObjectKind.Section, Name, true, SharedDisposition.Open, default, out _, out _));
+            Assert.True(_table.IsEmpty);
+        }
+
+        [Fact]
+        public void ANamedSectionEndsWhenItsLastHolderEnds()
+        {
+            SharedElement Section = Hold(ParentMain, SharedObjectKind.Section, SharedDisposition.Create, SectionState);
+            Hold(ChildMain, SharedObjectKind.Section, SharedDisposition.Open);
+
+            _table.Sweep(Parent);
+            Assert.Equal(SharedObjectKind.Section, _table.LookupKind(Name, true));
+
+            _table.Sweep(Child);
+            Assert.Equal(SharedObjectKind.None, _table.LookupKind(Name, true));
+            Assert.NotEqual(Section, Hold(ChildMain, SharedObjectKind.Section, SharedDisposition.Create, SectionState));
+        }
+
+        [Fact]
+        public void ANamedSectionKeepsItsMemoryAndItsHoldersAcrossAHandover()
+        {
+            SharedElement Section = Hold(ParentMain, SharedObjectKind.Section, SharedDisposition.Create, SectionState);
+            Hold(ChildMain, SharedObjectKind.Section, SharedDisposition.Open);
+
+            HandOver();
+
+            Assert.Equal(NTSTATUS.STATUS_OBJECT_NAME_EXISTS,
+                _table.CreateOrOpen(ChildMain, 0, SharedObjectKind.Section, Name, true, SharedDisposition.OpenIf, default, out SharedObjectTable.Record Found, out ulong Again));
+            _table.Unreserve(Child, Again);
+            Assert.Equal(SectionState.Section.Location, Found.Section.Location);
+            Assert.Equal(SectionState.Section.Size, Found.Section.Size);
+            Assert.Equal(SectionState.Section.Protection, Found.Section.Protection);
+            Assert.Equal(SectionState.Section.Attributes, Found.Section.Attributes);
+
+            _table.Sweep(Parent);
+            Assert.Equal(SharedObjectKind.Section, _table.LookupKind(Name, true));
+            Assert.Equal(NTSTATUS.STATUS_SUCCESS, _table.Close(Child, Section.Id, Section.Generation));
+            Assert.Equal(SharedObjectKind.None, _table.LookupKind(Name, true));
+        }
+
+        // NT: the views keep the memory of a section after its name went. The memory of a named section opens by its
+        // location while any process maps it, also after the process that made it let go.
+        [Fact]
+        public unsafe void TheMemoryOfANamedSectionOutlivesItsMaker()
+        {
+            GuestSharedMemory Maker = GuestSharedMemory.Create(0x3000, Lasting: true);
+            Assert.NotNull(Maker);
+            string Location = Maker.Location;
+            *(byte*)Maker.Pointer = 0x5A;
+
+            GuestSharedMemory Opener = GuestSharedMemory.Open(Location, 0x3000);
+            Assert.NotNull(Opener);
+            Maker.Dispose();
+
+            GuestSharedMemory Later = GuestSharedMemory.Open(Location, 0x3000);
+            Assert.NotNull(Later);
+            Assert.Equal(0x5A, *(byte*)Later.Pointer);
+            Assert.Null(GuestSharedMemory.Open(Location, 0x4000));
+
+            Opener.Dispose();
+            Later.Dispose();
+            Assert.Null(GuestSharedMemory.Open(Location, 0x3000));
+        }
     }
 }

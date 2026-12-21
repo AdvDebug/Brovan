@@ -124,6 +124,25 @@ namespace Brovan.Core.Emulation.OS.Windows
                 : NtAccessCheck.CheckHost(Descriptor, Token, ReadOnlySpan<byte>.Empty, Cut, Rights.Mapping, out _);
         }
 
+        // NT: an open by name checks the access it asks against the descriptor of the object, with the mapping of its type.
+        // An object that keeps no descriptor grants what was asked.
+        internal static NTSTATUS CheckOpen(BinaryEmulator Instance, HandleType Type, ReadOnlySpan<byte> Descriptor, ref AccessMask Access)
+        {
+            if (Descriptor.IsEmpty || NtQuerySecurityObject.GenericMappingOf(Type) is not { } Mapping)
+                return NTSTATUS.STATUS_SUCCESS;
+
+            WinToken Token = NtQueryInformationToken.EffectiveToken(Instance);
+            if (Token == null)
+                return NTSTATUS.STATUS_ACCESS_DENIED;
+
+            NTSTATUS Status = NtAccessCheck.CheckHost(Descriptor, Token, ReadOnlySpan<byte>.Empty, NtAccessCheck.ApplyGenericMapping((uint)Access, Mapping), Mapping,
+                out uint Granted);
+            if (Status == NTSTATUS.STATUS_SUCCESS)
+                Access = (AccessMask)Granted;
+
+            return Status;
+        }
+
         // The checks of a descriptor that arrives in a record from another process, after the reader bounded its length.
         internal static bool IsKeepable(ReadOnlySpan<byte> Descriptor)
         {

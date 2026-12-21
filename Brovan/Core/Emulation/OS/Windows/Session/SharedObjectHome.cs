@@ -36,8 +36,13 @@ namespace Brovan.Core.Emulation.OS.Windows
         private const byte CreateSignaled = 8;
 
         // The record, its reservation and the table epoch, then the mode of an event, which the proxy of an opener needs.
+        // The state of a section record follows (EncodeSection).
         internal const int OpenAnswerBytes = 32;
         internal const int OpenAnswerManualReset = 24;
+
+        private const int CreateStateOffset = 12;
+        private const int SectionHeaderBytes = 24;
+        internal const int MaxSectionAnswerBytes = OpenAnswerBytes + SectionHeaderBytes + SharedSection.MaxLocationChars * 2 + ObjectSecurity.MaxDescriptorBytes;
         private const int ResultBytes = 20;
 
         private static readonly object Sync = new();
@@ -420,9 +425,16 @@ namespace Brovan.Core.Emulation.OS.Windows
                         Result = 1;
                     }
 
+                    int SectionBytes = Found is { Kind: SharedObjectKind.Section } ? SectionSize(Found.Section) : 0;
+                    if (Output.Length < OpenAnswerBytes + SectionBytes)
+                    {
+                        Table.Unreserve(Sender, Reservation);
+                        return NTSTATUS.STATUS_BUFFER_TOO_SMALL;
+                    }
+
                     Output.Slice(0, OpenAnswerBytes).Clear();
                     BinaryPrimitives.WriteUInt64LittleEndian(Output.Slice(16), Table.Epoch);
-                    OutputLength = OpenAnswerBytes;
+                    OutputLength = OpenAnswerBytes + SectionBytes;
                     if (Found == null)
                         return Status;
 
@@ -430,6 +442,8 @@ namespace Brovan.Core.Emulation.OS.Windows
                     BinaryPrimitives.WriteUInt32LittleEndian(Output.Slice(4), Found.Generation);
                     BinaryPrimitives.WriteUInt64LittleEndian(Output.Slice(8), Reservation);
                     Output[OpenAnswerManualReset] = Found.ManualReset ? (byte)1 : (byte)0;
+                    if (SectionBytes != 0)
+                        EncodeSection(Output.Slice(OpenAnswerBytes), Found.Section);
                     return Status;
                 }
 
@@ -709,13 +723,47 @@ namespace Brovan.Core.Emulation.OS.Windows
         // A member's mailbox ended, so its holds, waits and results go.
         internal static void Sweep(in MemberIncarnation Member) => Volatile.Read(ref _table)?.Sweep(Member);
 
-        internal static int NameSize(string Name, string? Shadow) => CreateHeaderBytes + Name.Length * 2 + (Shadow?.Length ?? 0) * 2;
+        internal static int NameSize(string Name, string? Shadow, in SharedCreation Creation = default)
+            => CreateHeaderBytes + Name.Length * 2 + (Shadow?.Length ?? 0) * 2 + (Creation.Section.Location != null ? SectionSize(Creation.Section) : 0);
+
+        private static int SectionSize(in SharedSection Section) => SectionHeaderBytes + Section.Location.Length * 2 + (Section.Descriptor?.Length ?? 0);
+
+        private static void EncodeSection(Span<byte> Destination, in SharedSection Section)
+        {
+            int LocationBytes = Section.Location.Length * 2;
+            BinaryPrimitives.WriteUInt64LittleEndian(Destination, Section.Size);
+            BinaryPrimitives.WriteUInt32LittleEndian(Destination.Slice(8), Section.Protection);
+            BinaryPrimitives.WriteUInt32LittleEndian(Destination.Slice(12), Section.Attributes);
+            BinaryPrimitives.WriteInt32LittleEndian(Destination.Slice(16), LocationBytes);
+            BinaryPrimitives.WriteInt32LittleEndian(Destination.Slice(20), Section.Descriptor?.Length ?? 0);
+            Encoding.Unicode.GetBytes(Section.Location, Destination.Slice(SectionHeaderBytes));
+            Section.Descriptor?.CopyTo(Destination.Slice(SectionHeaderBytes + LocationBytes));
+        }
+
+        // The state copies what it keeps, so it outlives the buffer.
+        internal static bool TryDecodeSection(ReadOnlySpan<byte> Source, out SharedSection Section)
+        {
+            Section = default;
+            if (Source.Length < SectionHeaderBytes)
+                return false;
+
+            int LocationBytes = BinaryPrimitives.ReadInt32LittleEndian(Source.Slice(16));
+            int DescriptorBytes = BinaryPrimitives.ReadInt32LittleEndian(Source.Slice(20));
+            if (LocationBytes <= 0 || (LocationBytes & 1) != 0 || LocationBytes > SharedSection.MaxLocationChars * 2
+                || (uint)DescriptorBytes > ObjectSecurity.MaxDescriptorBytes || Source.Length - SectionHeaderBytes - LocationBytes != DescriptorBytes)
+                return false;
+
+            Section = new SharedSection(Encoding.Unicode.GetString(Source.Slice(SectionHeaderBytes, LocationBytes)), BinaryPrimitives.ReadUInt64LittleEndian(Source),
+                BinaryPrimitives.ReadUInt32LittleEndian(Source.Slice(8)), BinaryPrimitives.ReadUInt32LittleEndian(Source.Slice(12)),
+                DescriptorBytes != 0 ? Source.Slice(SectionHeaderBytes + LocationBytes, DescriptorBytes).ToArray() : null);
+            return Section.IsValid;
+        }
 
         // The shadow name is the second place an open looks, as ObpLookupObjectName does.
         internal static int EncodeName(Span<byte> Destination, SharedObjectKind Kind, SharedDisposition Disposition, bool IgnoreCase, in SharedCreation Creation,
             string Name, string? Shadow)
         {
-            int Needed = NameSize(Name, Shadow);
+            int Needed = NameSize(Name, Shadow, Creation);
             if (Destination.Length < Needed)
                 return -1;
 
@@ -729,6 +777,13 @@ namespace Brovan.Core.Emulation.OS.Windows
             Encoding.Unicode.GetBytes(Name, Destination.Slice(CreateHeaderBytes));
             if (Shadow != null)
                 Encoding.Unicode.GetBytes(Shadow, Destination.Slice(CreateHeaderBytes + Name.Length * 2));
+            if (Creation.Section.Location != null)
+            {
+                int StateBytes = SectionSize(Creation.Section);
+                BinaryPrimitives.WriteInt32LittleEndian(Destination.Slice(CreateStateOffset), StateBytes);
+                EncodeSection(Destination.Slice(Needed - StateBytes), Creation.Section);
+            }
+
             return Needed;
         }
 
@@ -879,19 +934,26 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             int Bytes = BinaryPrimitives.ReadInt32LittleEndian(Body.Slice(4));
             int ShadowBytes = BinaryPrimitives.ReadInt32LittleEndian(Body.Slice(8));
+            int StateBytes = BinaryPrimitives.ReadInt32LittleEndian(Body.Slice(CreateStateOffset));
             if (Bytes <= 0 || (Bytes & 1) != 0 || Bytes > Body.Length - CreateHeaderBytes)
                 return false;
             if (ShadowBytes < 0 || (ShadowBytes & 1) != 0 || ShadowBytes > Body.Length - CreateHeaderBytes - Bytes)
+                return false;
+            if (StateBytes != Body.Length - CreateHeaderBytes - Bytes - ShadowBytes)
                 return false;
 
             Kind = (SharedObjectKind)Body[0];
             Disposition = (SharedDisposition)Body[1];
             IgnoreCase = (Body[2] & CreateIgnoreCase) != 0;
-            Creation = new SharedCreation((Body[2] & CreateInitialOwner) != 0, (Body[2] & CreateManualReset) != 0, (Body[2] & CreateSignaled) != 0);
+            SharedSection Section = default;
+            if (StateBytes != 0 && (Kind != SharedObjectKind.Section || !TryDecodeSection(Body.Slice(Body.Length - StateBytes), out Section)))
+                return false;
+
+            Creation = new SharedCreation((Body[2] & CreateInitialOwner) != 0, (Body[2] & CreateManualReset) != 0, (Body[2] & CreateSignaled) != 0, Section);
             Name = Encoding.Unicode.GetString(Body.Slice(CreateHeaderBytes, Bytes));
             if (ShadowBytes != 0)
                 Shadow = Encoding.Unicode.GetString(Body.Slice(CreateHeaderBytes + Bytes, ShadowBytes));
-            return Kind is SharedObjectKind.Mutex or SharedObjectKind.Event && Disposition <= SharedDisposition.Open;
+            return Kind is SharedObjectKind.Mutex or SharedObjectKind.Event or SharedObjectKind.Section && Disposition <= SharedDisposition.Open;
         }
 
         internal static bool TryReadObjects(ReadOnlySpan<byte> Body, out bool All, out ulong Sequence, out long Deadline, out SharedElement[] Objects)

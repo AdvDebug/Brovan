@@ -9,6 +9,7 @@ namespace Brovan.Core.Emulation.OS.Windows
     {
         private const uint SEC_IMAGE = 0x01000000;
         private const uint SEC_RESERVE = 0x04000000;
+        private const uint SEC_COMMIT = 0x08000000;
         private const uint PAGE_READWRITE = 0x04;
         private const uint PAGE_EXECUTE = 0x10;
         private const uint PAGE_EXECUTE_READ = 0x20;
@@ -31,6 +32,17 @@ namespace Brovan.Core.Emulation.OS.Windows
                 PAGE_EXECUTE_READWRITE => Read && Write && Execute,
                 _ => Read,
             };
+        }
+
+        // NT, as tests/named_section_status.c measured it: allocation attributes that name no kind of section fail with
+        // parameter 6, and a section with no file and no size fails with parameter 4. Both come before the name is looked
+        // up, so an existing name does not answer them.
+        internal static NTSTATUS CheckBeforeName(uint AllocationAttributes, bool HasFile, ulong Size)
+        {
+            if ((AllocationAttributes & (SEC_COMMIT | SEC_RESERVE | SEC_IMAGE)) == 0)
+                return NTSTATUS.STATUS_INVALID_PARAMETER_6;
+
+            return !HasFile && Size == 0 ? NTSTATUS.STATUS_INVALID_PARAMETER_4 : NTSTATUS.STATUS_SUCCESS;
         }
 
         public NTSTATUS Handle(BinaryEmulator Instance)
@@ -57,14 +69,33 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (!ObjectSecurity.TryCapture(Instance, HandleType.SectionHandle, DescriptorPtr, out byte[]? Descriptor, out NTSTATUS CaptureStatus))
                 return CaptureStatus;
 
+            ulong Size = 0;
+            if (MaximumSizePtr != 0)
+            {
+                if (!Instance.IsRegionMapped(MaximumSizePtr, 8))
+                    return NTSTATUS.STATUS_ACCESS_VIOLATION;
+
+                Size = Instance._emulator.ReadMemoryULong(MaximumSizePtr);
+            }
+
+            NTSTATUS Early = CheckBeforeName(AllocationAttributes, FileHandle != 0, Size);
+            if (Early != NTSTATUS.STATUS_SUCCESS)
+                return Early;
+
             if (!Instance.WinHelper.TryLookupNameForCreate(FullName, ObjectAttributes, out WinSection? Existing, out NameStatus))
                 return NameStatus;
 
             bool Inherit = (ObjectAttributes & WinSysHelper.OBJ_INHERIT) != 0;
 
+            // NT answers an existing name with its own section at its own size, whatever size was asked.
             if (Existing != null)
             {
-                WinHandle ExistingHandle = Instance.WinHelper.OpenObjectHandle(Existing, (AccessMask)(uint)DesiredAccess);
+                AccessMask Granted = (AccessMask)(uint)DesiredAccess;
+                NTSTATUS Allowed = ObjectSecurity.CheckOpen(Instance, HandleType.SectionHandle, ObjectSecurity.Find(Instance, Existing), ref Granted);
+                if (Allowed != NTSTATUS.STATUS_SUCCESS)
+                    return Allowed;
+
+                WinHandle ExistingHandle = Instance.WinHelper.OpenObjectHandle(Existing, Granted);
                 if (Inherit)
                     Instance.WinHelper.HandleManager.SetHandleFlags(ExistingHandle.Handle, ObjectHandleFlags.Inherit);
 
@@ -78,137 +109,146 @@ namespace Brovan.Core.Emulation.OS.Windows
             }
 
             bool IsImage = (AllocationAttributes & SEC_IMAGE) != 0;
+            if (!SharedObjectClient.Covers(Instance, FullName))
+                return CreateLocal();
 
-            ulong Size = 0;
-            if (MaximumSizePtr != 0)
+            // A pagefile section with a name of the session keeps its memory where every member can map it.
+            if (FileHandle == 0 && !IsImage && (AllocationAttributes & SEC_RESERVE) == 0)
             {
-                if (!Instance.IsRegionMapped(MaximumSizePtr, 8))
-                    return NTSTATUS.STATUS_ACCESS_VIOLATION;
+                if (Size > uint.MaxValue)
+                    return NTSTATUS.STATUS_NO_MEMORY;
 
-                Size = Instance._emulator.ReadMemoryULong(MaximumSizePtr);
+                SharedDisposition Disposition = (ObjectAttributes & WinSysHelper.OBJ_OPENIF) != 0 ? SharedDisposition.OpenIf : SharedDisposition.Create;
+                return SharedObjectClient.CreateOrOpenSection(Instance, FullName, ObjectAttributes, Disposition, Size, SectionPageProtection, AllocationAttributes,
+                    Descriptor, (AccessMask)(uint)DesiredAccess, SectionHandlePtr);
             }
 
-            string Path = null;
-            WindowsFileStream Source = null;
-            WinFile Grow = null;
-
-            if (FileHandle != 0)
+            // A section made from a file, an image section and a reserved section stay in this process.
+            return SharedObjectClient.CheckKind(Instance, FullName, ObjectAttributes, false, () =>
             {
-                WinFile FileObj = Instance.WinHelper.GetFileByHandle(FileHandle, AccessMask.GiveTemp);
-                if (FileObj == null)
-                    return NTSTATUS.STATUS_INVALID_HANDLE;
+                using GeneralHelper.IO.ProbeScope Later = GeneralHelper.IO.BeginProbeScope();
+                return CreateLocal();
+            }, SharedObjectKind.Section);
 
-                Path = FileObj.Path;
+            NTSTATUS CreateLocal()
+            {
+                string Path = null;
+                WindowsFileStream Source = null;
+                WinFile Grow = null;
 
-                if (!IsImage)
+                if (FileHandle != 0)
                 {
-                    if (!HasFileAccess(Instance.WinHelper.HandleManager.GetPermissionsByHandle(FileHandle), SectionPageProtection))
+                    WinFile FileObj = Instance.WinHelper.GetFileByHandle(FileHandle, AccessMask.GiveTemp);
+                    if (FileObj == null)
+                        return NTSTATUS.STATUS_INVALID_HANDLE;
+
+                    Path = FileObj.Path;
+
+                    if (!IsImage)
+                    {
+                        if (!HasFileAccess(Instance.WinHelper.HandleManager.GetPermissionsByHandle(FileHandle), SectionPageProtection))
+                            return NTSTATUS.STATUS_ACCESS_DENIED;
+                        if (FileObj.Directory)
+                            return NTSTATUS.STATUS_INVALID_FILE_FOR_SECTION;
+                    }
+
+                    WindowsFileStream Stream = string.IsNullOrEmpty(Path) ? null : FileObj.GetFileStream();
+                    if (Stream != null && Stream.ExistsAsFile)
+                    {
+                        ulong FileSize = (ulong)Stream.Length;
+                        if (IsImage)
+                        {
+                            if (FileSize != 0)
+                                Size = FileSize;
+                        }
+                        else
+                        {
+                            if (Size == 0)
+                            {
+                                if (FileSize == 0)
+                                    return NTSTATUS.STATUS_MAPPED_FILE_SIZE_ZERO;
+                                Size = FileSize;
+                            }
+                            else if (Size > FileSize)
+                            {
+                                if ((SectionPageProtection & (PAGE_READWRITE | PAGE_EXECUTE_READWRITE)) == 0)
+                                    return NTSTATUS.STATUS_SECTION_TOO_BIG;
+                                Grow = FileObj;
+                            }
+
+                            if (FileSize != 0)
+                                Source = Stream;
+                        }
+                    }
+                }
+
+                if (Size == 0)
+                    return IsImage ? NTSTATUS.STATUS_FILE_INVALID : NTSTATUS.STATUS_INVALID_PARAMETER;
+
+                bool IsReserveOnly = (AllocationAttributes & SEC_RESERVE) != 0 && FileHandle == 0;
+
+                if (Size > uint.MaxValue && !IsReserveOnly)
+                    return NTSTATUS.STATUS_NO_MEMORY;
+
+                if (Grow != null)
+                {
+                    WindowsFileStream Writable = Grow.GetFileStream(true);
+                    if (Writable == null)
                         return NTSTATUS.STATUS_ACCESS_DENIED;
-                    if (FileObj.Directory)
-                        return NTSTATUS.STATUS_INVALID_FILE_FOR_SECTION;
-                }
-
-                WindowsFileStream Stream = string.IsNullOrEmpty(Path) ? null : FileObj.GetFileStream();
-                if (Stream != null && Stream.ExistsAsFile)
-                {
-                    ulong FileSize = (ulong)Stream.Length;
-                    if (IsImage)
+                    try
                     {
-                        if (FileSize != 0)
-                            Size = FileSize;
+                        Writable.SetLength((long)Size);
+                        Grow.Real = true;
                     }
-                    else
+                    catch (Exception Ex)
                     {
-                        if (Size == 0)
-                        {
-                            if (FileSize == 0)
-                                return NTSTATUS.STATUS_MAPPED_FILE_SIZE_ZERO;
-                            Size = FileSize;
-                        }
-                        else if (Size > FileSize)
-                        {
-                            if ((SectionPageProtection & (PAGE_READWRITE | PAGE_EXECUTE_READWRITE)) == 0)
-                                return NTSTATUS.STATUS_SECTION_TOO_BIG;
-                            Grow = FileObj;
-                        }
-
-                        if (FileSize != 0)
-                            Source = Stream;
+                        Utils.LogError($"[NtCreateSection] Growing \"{Grow.Path}\" to 0x{Size:X} failed: {Ex.Message}");
+                        return NTSTATUS.STATUS_ACCESS_DENIED;
                     }
                 }
-            }
 
-            if (Size == 0)
-            {
-                if (IsImage && FileHandle != 0)
-                    return NTSTATUS.STATUS_FILE_INVALID;
-
-                return NTSTATUS.STATUS_INVALID_PARAMETER;
-            }
-
-            bool IsReserveOnly = (AllocationAttributes & SEC_RESERVE) != 0 && FileHandle == 0;
-
-            if (Size > uint.MaxValue && !IsReserveOnly)
-                return NTSTATUS.STATUS_NO_MEMORY;
-
-            if (Grow != null)
-            {
-                WindowsFileStream Writable = Grow.GetFileStream(true);
-                if (Writable == null)
-                    return NTSTATUS.STATUS_ACCESS_DENIED;
-                try
+                IntPtr Storage = IntPtr.Zero;
+                string SharedMemoryPath = null;
+                SectionFill Fill = null;
+                if (!IsImage && !IsReserveOnly)
                 {
-                    Writable.SetLength((long)Size);
-                    Grow.Real = true;
-                }
-                catch (Exception Ex)
-                {
-                    Utils.LogError($"[NtCreateSection] Growing \"{Grow.Path}\" to 0x{Size:X} failed: {Ex.Message}");
-                    return NTSTATUS.STATUS_ACCESS_DENIED;
-                }
-            }
+                    ulong StorageSize = Instance.AlignToPageSize(Size);
 
-            IntPtr Storage = IntPtr.Zero;
-            string SharedMemoryPath = null;
-            SectionFill Fill = null;
-            if (!IsImage && !IsReserveOnly)
-            {
-                ulong StorageSize = Instance.AlignToPageSize(Size);
+                    // Cheaper than moving the pages and every view at the spawn.
+                    if (Inherit)
+                        Storage = Instance.WinHelper.AllocateSessionStorage(StorageSize, out SharedMemoryPath);
 
-                // Cheaper than moving the pages and every view at the spawn.
+                    if (Storage == IntPtr.Zero)
+                        Storage = Instance._emulator.AllocateSharedStorage(StorageSize);
+
+                    if (Storage == IntPtr.Zero)
+                        return NTSTATUS.STATUS_COMMITMENT_LIMIT;
+
+                    // Session storage is mapped by another process that does not fill it, so it holds the whole file.
+                    bool Lazy = Source != null && SharedMemoryPath == null && SectionFill.TryCreate(Instance, Source, Storage, StorageSize, out Fill);
+
+                    // The last mapped page includes file bytes past the section size.
+                    if (Source != null && !Lazy && !CopyToStorage(Source, Storage, StorageSize))
+                    {
+                        Instance._emulator.ReleaseSharedStorage(Storage);
+                        return NTSTATUS.STATUS_ACCESS_VIOLATION;
+                    }
+                }
+
+                WinSection Section = Instance.WinHelper.CreateUnopenedSection(FullName, Size, SectionPageProtection, AllocationAttributes, Path, 0, Storage, SharedMemoryPath, Fill);
+                ObjectSecurity.Keep(Instance.WinHelper, Section, Descriptor);
+                WinHandle Handle = Instance.WinHelper.OpenSectionHandle(Section, FullName, (AccessMask)(uint)DesiredAccess);
                 if (Inherit)
-                    Storage = Instance.WinHelper.AllocateSessionStorage(StorageSize, out SharedMemoryPath);
+                    Instance.WinHelper.HandleManager.SetHandleFlags(Handle.Handle, ObjectHandleFlags.Inherit);
 
-                if (Storage == IntPtr.Zero)
-                    Storage = Instance._emulator.AllocateSharedStorage(StorageSize);
-
-                if (Storage == IntPtr.Zero)
-                    return NTSTATUS.STATUS_COMMITMENT_LIMIT;
-
-                // Session storage is mapped by another process that does not fill it, so it holds the whole file.
-                bool Lazy = Source != null && SharedMemoryPath == null && SectionFill.TryCreate(Instance, Source, Storage, StorageSize, out Fill);
-
-                // The last mapped page includes file bytes past the section size.
-                if (Source != null && !Lazy && !CopyToStorage(Source, Storage, StorageSize))
-                {
-                    Instance._emulator.ReleaseSharedStorage(Storage);
+                if (Instance.WinHelper.PublishNewHandle(SectionHandlePtr, Handle.Handle) != NTSTATUS.STATUS_SUCCESS)
                     return NTSTATUS.STATUS_ACCESS_VIOLATION;
-                }
+
+                if ((Instance.Settings.Flags & LogFlags.Syscall) != 0)
+                    Instance.TriggerEventMessage($"[+] NtCreateSection: Name=\"{FullName}\", Handle=0x{Handle.Handle:X}, Size=0x{Size:X}, Attr=0x{AllocationAttributes:X}, Prot=0x{SectionPageProtection:X}, File=0x{FileHandle:X}.", LogFlags.Syscall);
+
+                return NTSTATUS.STATUS_SUCCESS;
             }
-
-            WinSection Section = Instance.WinHelper.CreateUnopenedSection(FullName, Size, SectionPageProtection, AllocationAttributes, Path, 0, Storage, SharedMemoryPath, Fill);
-            ObjectSecurity.Keep(Instance.WinHelper, Section, Descriptor);
-            WinHandle Handle = Instance.WinHelper.OpenSectionHandle(Section, FullName, (AccessMask)(uint)DesiredAccess);
-            if (Inherit)
-                Instance.WinHelper.HandleManager.SetHandleFlags(Handle.Handle, ObjectHandleFlags.Inherit);
-
-            if (Instance.WinHelper.PublishNewHandle(SectionHandlePtr, Handle.Handle) != NTSTATUS.STATUS_SUCCESS)
-                return NTSTATUS.STATUS_ACCESS_VIOLATION;
-
-            if ((Instance.Settings.Flags & LogFlags.Syscall) != 0)
-                Instance.TriggerEventMessage($"[+] NtCreateSection: Name=\"{FullName}\", Handle=0x{Handle.Handle:X}, Size=0x{Size:X}, Attr=0x{AllocationAttributes:X}, Prot=0x{SectionPageProtection:X}, File=0x{FileHandle:X}.", LogFlags.Syscall);
-
-            return NTSTATUS.STATUS_SUCCESS;
         }
 
         internal static unsafe bool CopyToStorage(WindowsFileStream Source, IntPtr Storage, ulong Size)

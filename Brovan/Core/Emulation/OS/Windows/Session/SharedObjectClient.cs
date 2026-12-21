@@ -207,7 +207,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         /// <summary>
         /// Creates or opens a shared mutex or a named event. The answer installs the proxy and writes the handle. Parks the
-        /// caller behind an earlier create or open of the same name.
+        /// caller behind an earlier create or open of the same name. A section goes through CreateOrOpenSection.
         /// </summary>
         internal static NTSTATUS CreateOrOpen(BinaryEmulator Instance, SharedObjectKind Kind, string FullName, uint Attributes, SharedDisposition Disposition,
             in SharedCreation Creation, AccessMask Access, ulong HandlePtr)
@@ -240,10 +240,62 @@ namespace Brovan.Core.Emulation.OS.Windows
         }
 
         /// <summary>
-        /// Runs a local create or open of a kind the home does not keep once the home says no record has the name.
-        /// <paramref name="Local"/> runs under the KernelLock hold that took the answer, before the name is free again.
+        /// Creates or opens a named pagefile section. A create brings the memory of a new section along, as session memory
+        /// that every member opens by its location, and gives it up when the name answers a section that exists.
         /// </summary>
-        internal static NTSTATUS CheckKind(BinaryEmulator Instance, string FullName, uint Attributes, bool Open, Func<NTSTATUS> Local)
+        internal static NTSTATUS CreateOrOpenSection(BinaryEmulator Instance, string FullName, uint Attributes, SharedDisposition Disposition, ulong Size,
+            uint Protection, uint SectionAttributes, byte[]? Descriptor, AccessMask Access, ulong HandlePtr)
+        {
+            if (TryWaitForName(Instance, FullName, out NTSTATUS Parked))
+                return Parked;
+
+            IntPtr Storage = IntPtr.Zero;
+            SharedSection Own = default;
+            if (Disposition != SharedDisposition.Open)
+            {
+                Storage = Instance.WinHelper.AllocateSessionStorage(Instance.AlignToPageSize(Size), out string Location, Lasting: true);
+                if (Storage == IntPtr.Zero)
+                    return NTSTATUS.STATUS_COMMITMENT_LIMIT;
+
+                Own = new SharedSection(Location, Size, Protection, SectionAttributes, Descriptor);
+            }
+
+            string? Shadow = Disposition == SharedDisposition.Open ? SharedShadow(Instance, FullName) : null;
+            if ((Storage != IntPtr.Zero && !Own.IsValid)
+                || !TryEncodeName(Instance, SharedObjectKind.Section, Disposition, Attributes, new SharedCreation(Section: Own), FullName, ref Shadow, out byte[] Input))
+            {
+                if (Storage != IntPtr.Zero)
+                {
+                    Utils.LogError($"[SharedObjectClient] The section {FullName} does not fit one request.");
+                    Instance._emulator.ReleaseSharedStorage(Storage);
+                }
+
+                return NTSTATUS.STATUS_INSUFFICIENT_RESOURCES;
+            }
+
+            ObjectHandleFlags Flags = WinSysHelper.NewHandleFlagsOf(Attributes);
+            BeginName(FullName);
+            return RemoteCalls.Start(Instance, new SharedObjectCall(SessionOperation.ObjectCreateOrOpen, CreationSequenceOf(Instance.CurrentThread), 0, Input,
+                SharedObjectHome.MaxSectionAnswerBytes, (Instance, Call, Status, Result, Answer) =>
+                {
+                    try
+                    {
+                        return InstallSection(Instance, Call, Status, Result == 1 ? Shadow! : FullName, Own, Storage, Access, Flags, HandlePtr, Answer);
+                    }
+                    finally
+                    {
+                        EndName(Instance, FullName);
+                    }
+                }));
+        }
+
+        /// <summary>
+        /// Runs a local create or open of an object the home does not keep once the home says no record has the name.
+        /// <paramref name="Local"/> runs under the KernelLock hold that took the answer, before the name is free again.
+        /// <paramref name="Own"/> is the kind of record that the local object has the type of.
+        /// </summary>
+        internal static NTSTATUS CheckKind(BinaryEmulator Instance, string FullName, uint Attributes, bool Open, Func<NTSTATUS> Local,
+            SharedObjectKind Own = SharedObjectKind.None)
         {
             if (TryWaitForName(Instance, FullName, out NTSTATUS Parked))
                 return Parked;
@@ -261,7 +313,19 @@ namespace Brovan.Core.Emulation.OS.Windows
                         if (Status != NTSTATUS.STATUS_SUCCESS || Call.CallerGone)
                             return Status;
 
-                        return (SharedObjectKind)Result != SharedObjectKind.None ? NTSTATUS.STATUS_OBJECT_TYPE_MISMATCH : Local();
+                        SharedObjectKind Found = (SharedObjectKind)Result;
+                        if (Found == SharedObjectKind.None)
+                            return Local();
+
+                        if (Found != Own)
+                            return NTSTATUS.STATUS_OBJECT_TYPE_MISMATCH;
+
+                        if ((Attributes & WinSysHelper.OBJ_OPENIF) == 0)
+                            return NTSTATUS.STATUS_OBJECT_NAME_COLLISION;
+
+                        // NT would answer the record's own section. The create here makes a section this process alone keeps.
+                        Utils.LogError($"[Issues] A section made from a file, an image or reserved memory was created with the name {FullName}, which a section of another process has. Brovan does not open that one from such a create. It is refused.");
+                        return NTSTATUS.STATUS_NOT_SUPPORTED;
                     }
                     finally
                     {
@@ -298,6 +362,14 @@ namespace Brovan.Core.Emulation.OS.Windows
                 PostNamedClose(Instance, Event, Key.RecordId, Key.RecordGeneration);
             else
                 RemoteCalls.Post(Instance, new SharedObjectCall(SessionOperation.ObjectClose, (uint)Key.RecordId, Key.RecordGeneration, Request(Instance, 0, out _), 0, Ignore));
+        }
+
+        // NT: the name of a section goes with its last handle, and its views keep the memory. A section whose table was
+        // lost has no holder to drop.
+        internal static void Closed(BinaryEmulator Instance, WinSection Section)
+        {
+            if (Section.Shared is SharedEventKey Key && NamedProxies.Remove(Section))
+                PostNamedClose(Instance, Section, Key.RecordId, Key.RecordGeneration);
         }
 
         private static void PostNamedClose(BinaryEmulator Instance, IHandleObject Proxy, int Id, uint Generation)
@@ -450,13 +522,14 @@ namespace Brovan.Core.Emulation.OS.Windows
             return false;
         }
 
-        // The record at the home that a shared event or the proxy of a shared mutex stands for.
+        // The record at the home that a shared event, the proxy of a shared mutex or the proxy of a named section stands for.
         internal static bool TryGetKey(IHandleObject? Object, out SharedEventKey Key)
         {
             Key = Object switch
             {
                 WinSharedMutex { Stale: false } Proxy => new SharedEventKey(Proxy.RecordId, Proxy.RecordGeneration, Proxy.TableEpoch),
                 WinEvent Event => Event.Shared,
+                WinSection Section => Section.Shared,
                 _ => null,
             };
             return Key != null;
@@ -1063,33 +1136,56 @@ namespace Brovan.Core.Emulation.OS.Windows
         private static NTSTATUS Install(BinaryEmulator Instance, SharedObjectCall Call, NTSTATUS Status, SharedObjectKind Kind, string Name, AccessMask Access,
             ObjectHandleFlags Flags, ulong HandlePtr, ReadOnlySpan<byte> Answer)
         {
-            if (Status != NTSTATUS.STATUS_SUCCESS && Status != NTSTATUS.STATUS_OBJECT_NAME_EXISTS)
+            SharedEventKey? Key = ReadOpenAnswer(Instance, Call, Name, Answer, ref Status, out ulong Reservation);
+            if (Key == null)
                 return Status;
+
+            IHandleObject Proxy = Kind == SharedObjectKind.Event
+                ? EventProxy(Instance, Name, Key, Answer[SharedObjectHome.OpenAnswerManualReset] != 0)
+                : MutexProxy(Instance, Name, Key.RecordId, Key.RecordGeneration, Key.TableEpoch);
+            return Publish(Instance, Proxy, Access, Flags, Reservation, HandlePtr, Status);
+        }
+
+        // Null when the answer gives no record to install. Status is then what the call returns.
+        private static SharedEventKey? ReadOpenAnswer(BinaryEmulator Instance, SharedObjectCall Call, string Name, ReadOnlySpan<byte> Answer, ref NTSTATUS Status,
+            out ulong Reservation)
+        {
+            Reservation = 0;
+            if (Status != NTSTATUS.STATUS_SUCCESS && Status != NTSTATUS.STATUS_OBJECT_NAME_EXISTS)
+                return null;
 
             if (Answer.Length < SharedObjectHome.OpenAnswerBytes)
             {
                 Utils.LogError($"[SharedObjectClient] Open of {Name} answered {Answer.Length} bytes.");
-                return NTSTATUS.STATUS_UNSUCCESSFUL;
+                Status = NTSTATUS.STATUS_UNSUCCESSFUL;
+                return null;
             }
 
             int Id = BinaryPrimitives.ReadInt32LittleEndian(Answer);
             uint Generation = BinaryPrimitives.ReadUInt32LittleEndian(Answer.Slice(4));
-            ulong Reservation = BinaryPrimitives.ReadUInt64LittleEndian(Answer.Slice(8));
+            Reservation = BinaryPrimitives.ReadUInt64LittleEndian(Answer.Slice(8));
             ulong Epoch = BinaryPrimitives.ReadUInt64LittleEndian(Answer.Slice(16));
 
             // An answer the lost home gave before a new home started over names a record nobody keeps.
             if (Epoch != SharedObjectHome.TableEpoch)
-                return NTSTATUS.STATUS_INVALID_HANDLE;
+            {
+                Status = NTSTATUS.STATUS_INVALID_HANDLE;
+                return null;
+            }
 
             if (Call.CallerGone)
             {
                 PostReservation(Instance, SessionOperation.ObjectUnreserve, Reservation);
-                return Status;
+                return null;
             }
 
-            IHandleObject Proxy = Kind == SharedObjectKind.Event
-                ? EventProxy(Instance, Name, new SharedEventKey(Id, Generation, Epoch), Answer[SharedObjectHome.OpenAnswerManualReset] != 0)
-                : MutexProxy(Instance, Name, Id, Generation, Epoch);
+            return new SharedEventKey(Id, Generation, Epoch);
+        }
+
+        // The commit goes behind the handle, so the home holds the record for this process before any later request.
+        private static NTSTATUS Publish(BinaryEmulator Instance, IHandleObject Proxy, AccessMask Access, ObjectHandleFlags Flags, ulong Reservation, ulong HandlePtr,
+            NTSTATUS Status)
+        {
             WinHandle Handle = Instance.WinHelper.OpenObjectHandle(Proxy, Access, Flags);
             PostReservation(Instance, SessionOperation.ObjectCommit, Reservation);
             if (Instance.WinHelper.WritePointer(HandlePtr, Handle.Handle))
@@ -1097,6 +1193,80 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             Instance.WinHelper.CloseHandle(Handle.Handle);
             return NTSTATUS.STATUS_ACCESS_VIOLATION;
+        }
+
+        // Storage is the memory a create brought, which only a record that this request made keeps.
+        private static NTSTATUS InstallSection(BinaryEmulator Instance, SharedObjectCall Call, NTSTATUS Status, string Name, in SharedSection Own, IntPtr Storage,
+            AccessMask Access, ObjectHandleFlags Flags, ulong HandlePtr, ReadOnlySpan<byte> Answer)
+        {
+            SharedEventKey? Key = ReadOpenAnswer(Instance, Call, Name, Answer, ref Status, out ulong Reservation);
+            if (Key != null && Status == NTSTATUS.STATUS_SUCCESS && Storage != IntPtr.Zero)
+                return Publish(Instance, SectionProxy(Instance, Name, Own, Storage, Key), Access, Flags, Reservation, HandlePtr, Status);
+
+            if (Storage != IntPtr.Zero)
+                Instance._emulator.ReleaseSharedStorage(Storage);
+            if (Key == null)
+                return Status;
+
+            WinSection? Proxy = null;
+            foreach (IHandleObject Each in NamedProxies)
+            {
+                if (Each is WinSection { Shared: SharedEventKey Known } Found && Known.Names(Key))
+                    Proxy = Found;
+            }
+
+            SharedSection Kept = default;
+            NTSTATUS Refusal = NTSTATUS.STATUS_SUCCESS;
+            if (Proxy == null && (!SharedObjectHome.TryDecodeSection(Answer.Slice(SharedObjectHome.OpenAnswerBytes), out Kept) || !IsMappable(Kept)))
+            {
+                Utils.LogError($"[SharedObjectClient] Open of the section {Name} answered a record that cannot be mapped.");
+                Refusal = NTSTATUS.STATUS_UNSUCCESSFUL;
+            }
+
+            // NT checks the access an open asks against the descriptor the section keeps.
+            if (Refusal == NTSTATUS.STATUS_SUCCESS)
+                Refusal = ObjectSecurity.CheckOpen(Instance, HandleType.SectionHandle, Proxy != null ? ObjectSecurity.Find(Instance, Proxy) : Kept.Descriptor, ref Access);
+
+            if (Refusal == NTSTATUS.STATUS_SUCCESS && Proxy == null)
+            {
+                Proxy = OpenSectionProxy(Instance, Name, Kept, Key);
+                if (Proxy == null)
+                    Refusal = NTSTATUS.STATUS_INSUFFICIENT_RESOURCES;
+            }
+
+            if (Refusal == NTSTATUS.STATUS_SUCCESS)
+                return Publish(Instance, Proxy!, Access, Flags, Reservation, HandlePtr, Status);
+
+            PostReservation(Instance, SessionOperation.ObjectUnreserve, Reservation);
+            return Refusal;
+        }
+
+        // NT: SEC_IMAGE.
+        private const uint SecImage = 0x01000000;
+
+        // The checks of a record that arrives from the home, as for a section that crosses in a launch record.
+        private static bool IsMappable(in SharedSection Kept)
+            => Kept.Size <= uint.MaxValue && (Kept.Attributes & SecImage) == 0 && (Kept.Descriptor == null || ObjectSecurity.IsKeepable(Kept.Descriptor));
+
+        private static WinSection? OpenSectionProxy(BinaryEmulator Instance, string Name, in SharedSection Kept, SharedEventKey Key)
+        {
+            ulong StorageSize = Instance.AlignToPageSize(Kept.Size);
+            GuestSharedMemory Memory = GuestSharedMemory.Open(Kept.Location, StorageSize);
+            string Location = Memory?.Location;
+            IntPtr Storage = Instance.WinHelper.AdoptSessionMemory(Memory, StorageSize);
+            if (Storage != IntPtr.Zero)
+                return SectionProxy(Instance, Name, Kept with { Location = Location }, Storage, Key);
+
+            Utils.LogError($"[SharedObjectClient] The memory of the section {Name} ({Kept.Location}) could not be mapped.");
+            return null;
+        }
+
+        private static WinSection SectionProxy(BinaryEmulator Instance, string Name, in SharedSection State, IntPtr Storage, SharedEventKey Key)
+        {
+            WinSection Proxy = Instance.WinHelper.CreateSharedSection(Name, State.Size, State.Protection, State.Attributes, Storage, State.Location, Key);
+            ObjectSecurity.Keep(Instance.WinHelper, Proxy, State.Descriptor);
+            NamedProxies.Add(Proxy);
+            return Proxy;
         }
 
         private static WinSharedMutex MutexProxy(BinaryEmulator Instance, string Name, int Id, uint Generation, ulong Epoch)
@@ -1141,10 +1311,10 @@ namespace Brovan.Core.Emulation.OS.Windows
             string FullName, ref string? Shadow, out byte[] Input)
         {
             int Limit = GuestSessionMailbox.MaxPayloadBytes - CallerBytes;
-            if (Shadow != null && SharedObjectHome.NameSize(FullName, Shadow) > Limit)
+            if (Shadow != null && SharedObjectHome.NameSize(FullName, Shadow, Creation) > Limit)
                 Shadow = null;
 
-            if (SharedObjectHome.NameSize(FullName, Shadow) > Limit)
+            if (SharedObjectHome.NameSize(FullName, Shadow, Creation) > Limit)
             {
                 Utils.LogError($"[SharedObjectClient] The name {FullName.Length} characters long does not fit one request.");
                 Input = Array.Empty<byte>();
@@ -1152,7 +1322,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             }
 
             bool IgnoreCase = (Attributes & WinSysHelper.OBJ_CASE_INSENSITIVE) != 0;
-            Input = Request(Instance, SharedObjectHome.NameSize(FullName, Shadow), out Span<byte> Body);
+            Input = Request(Instance, SharedObjectHome.NameSize(FullName, Shadow, Creation), out Span<byte> Body);
             SharedObjectHome.EncodeName(Body, Kind, Disposition, IgnoreCase, Creation, FullName, Shadow);
             return true;
         }

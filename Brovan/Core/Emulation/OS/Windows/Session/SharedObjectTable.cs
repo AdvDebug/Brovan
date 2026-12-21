@@ -10,6 +10,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         // A remote process in a wait registration. No record has this kind.
         Process,
+        Section,
     }
 
     internal enum SharedDisposition : byte
@@ -55,8 +56,18 @@ namespace Brovan.Core.Emulation.OS.Windows
 
     internal delegate bool SharedEndReader(ReadOnlySpan<SharedObjectTable.QueuedWait> Waits);
 
+    // What the record of a named section keeps: where every member finds the memory, and what the section object of an
+    // opener needs. Descriptor is the self-relative security descriptor the creator's section keeps, or null.
+    internal readonly record struct SharedSection(string Location, ulong Size, uint Protection, uint Attributes, byte[]? Descriptor)
+    {
+        internal const int MaxLocationChars = 1024;
+
+        internal bool IsValid => Location != null && Location.Length is > 0 and <= MaxLocationChars && Size != 0
+            && (Descriptor?.Length ?? 0) <= ObjectSecurity.MaxDescriptorBytes;
+    }
+
     // The state a create gives a new record. An open, and a create that finds the name, leave the record as it is.
-    internal readonly record struct SharedCreation(bool InitialOwner = false, bool ManualReset = false, bool Signaled = false);
+    internal readonly record struct SharedCreation(bool InitialOwner = false, bool ManualReset = false, bool Signaled = false, SharedSection Section = default);
 
     internal readonly record struct SharedMutexState(int CurrentCount, bool OwnedByCaller, bool Abandoned, uint OwnerProcessId, uint OwnerThreadId);
 
@@ -82,6 +93,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             internal bool Abandoned;
             internal bool ManualReset;
             internal bool Signaled;
+            internal SharedSection Section;
             internal readonly List<QueuedWait> Waits = new();
         }
 
@@ -194,17 +206,29 @@ namespace Brovan.Core.Emulation.OS.Windows
                     Writer.Write(Each.Name);
 
                 Writer.Write(Each.Reservations);
-                if (Each.Kind == SharedObjectKind.Mutex)
+                switch (Each.Kind)
                 {
-                    WriteOwner(Writer, Each.Owner);
-                    Writer.Write(Each.OwnerSequence);
-                    Writer.Write(Each.Recursion);
-                    Writer.Write(Each.Abandoned);
-                }
-                else
-                {
-                    Writer.Write(Each.ManualReset);
-                    Writer.Write(Each.Signaled);
+                    case SharedObjectKind.Mutex:
+                        WriteOwner(Writer, Each.Owner);
+                        Writer.Write(Each.OwnerSequence);
+                        Writer.Write(Each.Recursion);
+                        Writer.Write(Each.Abandoned);
+                        break;
+
+                    case SharedObjectKind.Section:
+                        Writer.Write(Each.Section.Location);
+                        Writer.Write(Each.Section.Size);
+                        Writer.Write(Each.Section.Protection);
+                        Writer.Write(Each.Section.Attributes);
+                        Writer.Write(Each.Section.Descriptor?.Length ?? 0);
+                        if (Each.Section.Descriptor != null)
+                            Writer.Write(Each.Section.Descriptor);
+                        break;
+
+                    default:
+                        Writer.Write(Each.ManualReset);
+                        Writer.Write(Each.Signaled);
+                        break;
                 }
 
                 Writer.Write(Each.Holders.Count);
@@ -347,24 +371,44 @@ namespace Brovan.Core.Emulation.OS.Windows
                 Each.Indexed = (Flags & SavedIndexed) != 0;
                 Each.Name = Named ? Reader.ReadString() : string.Empty;
 
-                // A record keeps its name after the name left the index. A record with no name has no index entry.
-                bool IsMutex = Each.Kind == SharedObjectKind.Mutex;
-                if ((!IsMutex && Each.Kind != SharedObjectKind.Event) || (Flags & ~(SavedNamePresent | SavedIndexed)) != 0 || Named != (Each.Name.Length != 0)
-                    || (Each.Indexed && !Named) || Each.Name.Length > MaxSavedNameChars)
+                // A record keeps its name after the name left the index. A record with no name has no index entry, and a
+                // section always has a name.
+                if (Each.Kind is not (SharedObjectKind.Mutex or SharedObjectKind.Event or SharedObjectKind.Section)
+                    || (Flags & ~(SavedNamePresent | SavedIndexed)) != 0 || Named != (Each.Name.Length != 0) || (Each.Indexed && !Named)
+                    || (Each.Kind == SharedObjectKind.Section && !Named) || Each.Name.Length > MaxSavedNameChars)
                     return null;
 
                 Each.Reservations = Reader.ReadInt32();
-                if (IsMutex)
+                switch (Each.Kind)
                 {
-                    Each.Owner = ReadOwner(Reader);
-                    Each.OwnerSequence = Reader.ReadUInt64();
-                    Each.Recursion = Reader.ReadInt32();
-                    Each.Abandoned = Reader.ReadBoolean();
-                }
-                else
-                {
-                    Each.ManualReset = Reader.ReadBoolean();
-                    Each.Signaled = Reader.ReadBoolean();
+                    case SharedObjectKind.Mutex:
+                        Each.Owner = ReadOwner(Reader);
+                        Each.OwnerSequence = Reader.ReadUInt64();
+                        Each.Recursion = Reader.ReadInt32();
+                        Each.Abandoned = Reader.ReadBoolean();
+                        break;
+
+                    case SharedObjectKind.Section:
+                    {
+                        string Location = Reader.ReadString();
+                        ulong Size = Reader.ReadUInt64();
+                        uint Protection = Reader.ReadUInt32();
+                        uint Attributes = Reader.ReadUInt32();
+                        int DescriptorBytes = Reader.ReadInt32();
+                        if ((uint)DescriptorBytes > ObjectSecurity.MaxDescriptorBytes)
+                            return null;
+
+                        byte[]? Descriptor = DescriptorBytes != 0 ? Reader.ReadBytes(DescriptorBytes) : null;
+                        Each.Section = new SharedSection(Location, Size, Protection, Attributes, Descriptor);
+                        if (!Each.Section.IsValid || (Descriptor?.Length ?? 0) != DescriptorBytes)
+                            return null;
+                        break;
+                    }
+
+                    default:
+                        Each.ManualReset = Reader.ReadBoolean();
+                        Each.Signaled = Reader.ReadBoolean();
+                        break;
                 }
 
                 int Holders = Reader.ReadInt32();
@@ -631,11 +675,18 @@ namespace Brovan.Core.Emulation.OS.Windows
                 if (Disposition == SharedDisposition.Open)
                     return NTSTATUS.STATUS_OBJECT_NAME_NOT_FOUND;
 
+                if (Kind == SharedObjectKind.Section && !Creation.Section.IsValid)
+                    return NTSTATUS.STATUS_INVALID_PARAMETER;
+
                 Found = Allocate(Kind, Name, Indexed: true);
                 if (Kind == SharedObjectKind.Event)
                 {
                     Found.ManualReset = Creation.ManualReset;
                     Found.Signaled = Creation.Signaled;
+                }
+                else if (Kind == SharedObjectKind.Section)
+                {
+                    Found.Section = Creation.Section;
                 }
                 else if (Creation.InitialOwner)
                 {

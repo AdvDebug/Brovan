@@ -2769,6 +2769,10 @@ namespace Brovan.Core.Emulation.OS.Windows
         // Null unless Storage reads its file as views map it.
         internal SectionFill Fill;
 
+        // The record at the home that keeps the name of this section for the session. Set before the first handle and never
+        // cleared. Null for a section that only this process names.
+        internal SharedEventKey Shared;
+
         // Set when the file was deleted or replaced, so the section no longer keeps a new file at Path from shrinking.
         internal bool FileUnlinked;
 

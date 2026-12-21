@@ -2307,7 +2307,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         }
     }
 
-    // On Android a session file backs the memory, so the header page counts its holders.
+    // On Android, and for lasting memory on Linux, a session file backs the memory, so the header page counts its holders.
     internal sealed unsafe class GuestSharedMemory : IDisposable
     {
         private const uint Magic = 0x4D535642;
@@ -2326,7 +2326,8 @@ namespace Brovan.Core.Emulation.OS.Windows
         private int Slot = -1;
         private readonly bool InSessionFile;
 
-        // A mapping name on Windows, a /proc descriptor path on Linux, a session file on Android.
+        // A mapping name on Windows, a session file on Android. On Linux a /proc descriptor path, which opens only while
+        // its maker runs, or a session file for lasting memory.
         internal string Location { get; }
 
         internal IntPtr Pointer => (IntPtr)(Base + HeaderBytes);
@@ -2349,7 +2350,8 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         private static bool IsValidSize(ulong Size) => Size != 0 && Size <= (ulong)(long.MaxValue - HeaderBytes);
 
-        internal static GuestSharedMemory Create(ulong Size)
+        // Lasting memory opens by its location for as long as any process maps it, also after its maker ended.
+        internal static GuestSharedMemory Create(ulong Size, bool Lasting = false)
         {
             if (!IsValidSize(Size))
                 return null;
@@ -2358,7 +2360,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             GuestSharedMemory Memory;
             if (GeneralHelper.IsWindows)
                 Memory = CreateNamedMapping(Length);
-            else if (Brovan.Android.AndroidHost.IsActive)
+            else if (Lasting || Brovan.Android.AndroidHost.IsActive)
                 Memory = CreateSessionFile(Length);
             else
                 Memory = CreateAnonymousFile(Length);
@@ -2385,7 +2387,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             GuestSharedMemory Memory;
             if (GeneralHelper.IsWindows)
                 Memory = OpenNamedMapping(Location, Length);
-            else if (Brovan.Android.AndroidHost.IsActive)
+            else if (Brovan.Android.AndroidHost.IsActive || Location.EndsWith(SectionExtension, StringComparison.Ordinal))
                 Memory = OpenSessionFile(Location, Length);
             else
                 Memory = OpenAnonymousFile(Location, Length);
