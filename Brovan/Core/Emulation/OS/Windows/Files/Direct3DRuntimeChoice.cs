@@ -28,6 +28,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             Packaged,
             Imports,
             FirstLoad,
+            OwnVulkanLoader,
         }
 
         private enum Conflict : byte
@@ -141,6 +142,8 @@ namespace Brovan.Core.Emulation.OS.Windows
                 Decide(Run, Choice, Requested == Direct3DRuntime.Windows, Source.Setting, "graphics.d3d");
             else if (Missing != null)
                 Decide(Run, Choice, true, Source.Incomplete, $"DXVK incomplete: {Missing} missing");
+            else if (HasOwnVulkanLoader(Instance.GuestImagePath))
+                Decide(Run, Choice, true, Source.OwnVulkanLoader, "vulkan-1.dll next to the image");
             else if (TryGetLearned(Run, out bool LearnedWindows))
                 Decide(Run, Choice, LearnedWindows, Source.Learned, "learned");
             else if (Packaged)
@@ -533,6 +536,17 @@ namespace Brovan.Core.Emulation.OS.Windows
             }
 
             return null;
+        }
+
+        // DXVK's dxgi loads vulkan-1.dll by name, and a Khronos loader found there calls back into dxgi under its lock.
+        private static bool HasOwnVulkanLoader(string ImageGuestPath)
+        {
+            string Folder = GeneralHelper.IO.GetWindowsDirectoryName(ImageGuestPath ?? string.Empty);
+            if (string.IsNullOrEmpty(Folder) || GeneralHelper.IO.IsSystemDirectory(Folder))
+                return false;
+
+            string HostPath = GeneralHelper.IO.ResolveHostPath(Folder.TrimEnd('\\') + "\\vulkan-1.dll", BinaryHelpers.BinaryFormat.PE);
+            return HostPath != null && GeneralHelper.IO.HostPathExists(HostPath);
         }
 
         // System DLLs are not walked: several delay-load d2d1 or dcomp for work that is not drawing.
