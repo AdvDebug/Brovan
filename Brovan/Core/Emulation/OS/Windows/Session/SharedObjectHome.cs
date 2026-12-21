@@ -35,10 +35,9 @@ namespace Brovan.Core.Emulation.OS.Windows
         private const byte CreateManualReset = 4;
         private const byte CreateSignaled = 8;
 
-        // The record, its reservation and the table epoch, then the mode of an event and the maximum of a semaphore, which
-        // the proxy of an opener needs. The state of a section record follows (EncodeSection).
         internal const int OpenAnswerBytes = 32;
         internal const int OpenAnswerManualReset = 24;
+        private const int OpenAnswerNameBytes = 26;
         internal const int OpenAnswerMaximum = 28;
         private const int SemaphoreStateBytes = 8;
 
@@ -64,7 +63,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         internal static bool Serves(SessionOperation Operation)
             => (Operation >= SessionOperation.ObjectCreateOrOpen && Operation <= SessionOperation.ObjectEndPackets)
-                || Operation is SessionOperation.ObjectReleaseSemaphore or SessionOperation.ObjectQuerySemaphore;
+                || (Operation >= SessionOperation.ObjectReleaseSemaphore && Operation <= SessionOperation.ObjectDropEvent);
 
         // Without the session lock. The generation read twice rejects a word that changed under the read.
         internal static bool TryReadHome(out MemberIncarnation Home, out uint ProcessId, out uint State, out ulong Generation)
@@ -267,27 +266,37 @@ namespace Brovan.Core.Emulation.OS.Windows
             }
         }
 
-        /// <summary>
-        /// Gives the role to the next member that claims it. Runs when the guest ends, before the mailbox retires, so a
-        /// request still posted here ends NotRun and goes to the next home.
-        /// </summary>
-        internal static void HandOver(BinaryEmulator Instance)
+        internal static bool HandoverPending => GeneralHelper.IsWindows && !Disabled && _mapping?.ReadUInt32(StateOffset) == StateHandover;
+
+        internal static void HandOverAndRetireMailbox(BinaryEmulator Instance)
         {
             SharedObjectTable? Table;
             using (Instance.KernelLock.EnterScope())
                 Table = Interlocked.Exchange(ref _table, null);
 
             SessionMapping? Mapping = Open();
-            if (Table == null || Mapping == null)
-                return;
+            try
+            {
+                ulong Generation = Table != null && Mapping != null ? HandOver(Table, Mapping) : 0;
+                GuestSession.RetireMailbox();
+                if (GeneralHelper.IsWindows && Generation != 0)
+                    WaitForSectionOpeners(Table!, Mapping!, Generation);
+            }
+            finally
+            {
+                Table?.ReleaseSectionMappings();
+            }
+        }
 
+        private static ulong HandOver(SharedObjectTable Table, SessionMapping Mapping)
+        {
             EndReadStats.Flush();
             Table.Sweep(GuestSession.OwnIncarnation);
             using SessionLock Lock = GuestSession.Acquire();
             if (!Lock.Held)
             {
                 Utils.LogError("[SharedObjectHome] The session lock was not taken, so the shared objects were not handed over.");
-                return;
+                return 0;
             }
 
             uint State = StateLost;
@@ -315,6 +324,32 @@ namespace Brovan.Core.Emulation.OS.Windows
             Mapping.WriteUInt32(StateOffset, State);
             Mapping.WriteUInt64(GenerationOffset, Generation);
             SessionPump.RingAll();
+            return State == StateHandover ? Generation : 0;
+        }
+
+        // TryClaim publishes the next generation only after it has reopened the mappings.
+        private static void WaitForSectionOpeners(SharedObjectTable Table, SessionMapping Mapping, ulong Generation)
+        {
+            _members.Clear();
+            Table.ListSectionOpeners(_members);
+            while (_members.Count != 0)
+            {
+                long Seen = SessionPump.Deliveries;
+                if (Mapping.ReadUInt64(GenerationOffset) != Generation)
+                    return;
+
+                using (SessionLock Lock = GuestSession.TryAcquire())
+                {
+                    if (Lock.Held)
+                        _members.RemoveWhere(static Member => !GuestSession.HasMailboxLocked(Member));
+                }
+
+                _members.RemoveWhere(static Member => !GuestSession.MayHolderBeAlive(Member.Holder));
+                if (_members.Count == 0)
+                    return;
+
+                SessionPump.WaitForDelivery(Seen, SessionPump.AnySlot, false, long.MaxValue, SweepMilliseconds, SweepMilliseconds, CancellationToken.None);
+            }
         }
 
         internal static void SweepEnded()
@@ -360,6 +395,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         internal static void Close()
         {
+            Interlocked.Exchange(ref _table, null)?.ReleaseSectionMappings();
             lock (Sync)
             {
                 _mapping?.Dispose();
@@ -424,13 +460,11 @@ namespace Brovan.Core.Emulation.OS.Windows
                     NTSTATUS Status = Table.CreateOrOpen(Caller, ThreadSequence, Kind, Name, IgnoreCase, Disposition, Creation, out SharedObjectTable.Record? Found,
                         out ulong Reservation);
                     if (Status == NTSTATUS.STATUS_OBJECT_NAME_NOT_FOUND && Shadow != null && Disposition == SharedDisposition.Open)
-                    {
                         Status = Table.CreateOrOpen(Caller, ThreadSequence, Kind, Shadow, IgnoreCase, Disposition, Creation, out Found, out Reservation);
-                        Result = 1;
-                    }
 
                     int SectionBytes = Found is { Kind: SharedObjectKind.Section } ? SectionSize(Found.Section) : 0;
-                    if (Output.Length < OpenAnswerBytes + SectionBytes)
+                    int NameBytes = (Found?.Name.Length ?? 0) * 2;
+                    if (Output.Length < OpenAnswerBytes + NameBytes + SectionBytes)
                     {
                         Table.Unreserve(Sender, Reservation);
                         return NTSTATUS.STATUS_BUFFER_TOO_SMALL;
@@ -438,7 +472,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
                     Output.Slice(0, OpenAnswerBytes).Clear();
                     BinaryPrimitives.WriteUInt64LittleEndian(Output.Slice(16), Table.Epoch);
-                    OutputLength = OpenAnswerBytes + SectionBytes;
+                    OutputLength = OpenAnswerBytes + NameBytes + SectionBytes;
                     if (Found == null)
                         return Status;
 
@@ -447,8 +481,10 @@ namespace Brovan.Core.Emulation.OS.Windows
                     BinaryPrimitives.WriteUInt64LittleEndian(Output.Slice(8), Reservation);
                     Output[OpenAnswerManualReset] = Found.ManualReset ? (byte)1 : (byte)0;
                     BinaryPrimitives.WriteInt32LittleEndian(Output.Slice(OpenAnswerMaximum), Found.Maximum);
+                    BinaryPrimitives.WriteUInt16LittleEndian(Output.Slice(OpenAnswerNameBytes), (ushort)NameBytes);
+                    Encoding.Unicode.GetBytes(Found.Name, Output.Slice(OpenAnswerBytes));
                     if (SectionBytes != 0)
-                        EncodeSection(Output.Slice(OpenAnswerBytes), Found.Section);
+                        EncodeSection(Output.Slice(OpenAnswerBytes + NameBytes), Found.Section);
                     return Status;
                 }
 
@@ -472,6 +508,10 @@ namespace Brovan.Core.Emulation.OS.Windows
                 case SessionOperation.ObjectUnreserve:
                     Table.Unreserve(Sender, Argument);
                     return NTSTATUS.STATUS_SUCCESS;
+
+                case SessionOperation.ObjectKeepEvent:
+                case SessionOperation.ObjectDropEvent:
+                    return Table.ChangeProducer(Sender, Id, Generation, Operation == SessionOperation.ObjectKeepEvent);
 
                 case SessionOperation.ObjectClose:
                     return Table.Close(Sender, Id, Generation);
@@ -746,6 +786,25 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         // A member's mailbox ended, so its holds, waits and results go.
         internal static void Sweep(in MemberIncarnation Member) => Volatile.Read(ref _table)?.Sweep(Member);
+
+        internal static int OpenCapacity(string Name, string? Shadow, bool Section)
+            => Math.Min(GuestSessionMailbox.MaxPayloadBytes, (Section ? MaxSectionAnswerBytes : OpenAnswerBytes) + Math.Max(Name.Length, Shadow?.Length ?? 0) * 2);
+
+        internal static bool TryReadOpenName(ReadOnlySpan<byte> Answer, out string Name, out int StateOffset)
+        {
+            Name = string.Empty;
+            StateOffset = OpenAnswerBytes;
+            if (Answer.Length < OpenAnswerBytes)
+                return false;
+
+            int Bytes = BinaryPrimitives.ReadUInt16LittleEndian(Answer.Slice(OpenAnswerNameBytes));
+            if (Bytes == 0 || (Bytes & 1) != 0 || Bytes > Answer.Length - OpenAnswerBytes)
+                return false;
+
+            Name = Encoding.Unicode.GetString(Answer.Slice(OpenAnswerBytes, Bytes));
+            StateOffset += Bytes;
+            return true;
+        }
 
         internal static int NameSize(string Name, string? Shadow, in SharedCreation Creation = default)
             => CreateHeaderBytes + Name.Length * 2 + (Shadow?.Length ?? 0) * 2 + StateSize(Creation);

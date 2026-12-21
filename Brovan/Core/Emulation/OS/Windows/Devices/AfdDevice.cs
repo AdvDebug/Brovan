@@ -2148,6 +2148,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             private static NTSTATUS Park(BinaryEmulator Instance, ParkedIoRequest Request, in WinPendingIo Io)
             {
+                Io.Event?.MarkKept();
                 if (Io.File.Synchronous)
                     Instance.WinHelper.ParkForIoRequest(Request);
 
@@ -2403,7 +2404,10 @@ namespace Brovan.Core.Emulation.OS.Windows
                 {
                     PendingPoll Poll = Waits.Polls[0];
                     if (!TryEndReady(Instance, Poll, Endpoint))
+                    {
                         Forget(Poll);
+                        Poll.Io.Event?.ReleaseKept();
+                    }
                 }
 
                 while (Waits.FirstTransfer() is PendingTransfer Transfer)
@@ -2619,6 +2623,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
                 Poll.Complete(Instance, Status);
                 Instance.WinHelper.CompletePendingIo(in Poll.Io, Status, (ulong)Length);
+                Poll.Io.Event?.ReleaseKept();
             }
 
             private static void End(BinaryEmulator Instance, PendingTransfer Transfer, NTSTATUS Status, ulong Information)
@@ -2629,6 +2634,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 Transfer.Complete(Instance, Status);
                 Transfer.Buffers.Release();
                 Instance.WinHelper.CompletePendingIo(in Transfer.Io, Status, Information);
+                Transfer.Io.Event?.ReleaseKept();
             }
 
             private static void End(BinaryEmulator Instance, PendingAccept Accept, NTSTATUS Status, ulong Information)
@@ -2641,6 +2647,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
                 Accept.Complete(Instance, Status);
                 Instance.WinHelper.CompletePendingIo(in Accept.Io, Status, Information);
+                Accept.Io.Event?.ReleaseKept();
             }
         }
 
@@ -3184,6 +3191,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             private void Begin()
             {
+                Io.Event?.MarkKept();
                 Endpoint._connectPending = true;
                 Endpoint._connectFailure = NTSTATUS.STATUS_SUCCESS;
                 Owner.InFlight++;
@@ -3261,6 +3269,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                     NetworkTrafficPcapCapture.RecordOutbound(Socket, SendData.AsSpan(0, Sent));
 
                 Instance.WinHelper.CompletePendingIo(in Io, Status, (int)Status < 0 ? 0ul : (ulong)Sent);
+                Io.Event?.ReleaseKept();
                 ReleaseSendData();
                 Args?.Dispose();
                 Instance.WinHelper.AfdRequests.Recheck(Instance, Endpoint);

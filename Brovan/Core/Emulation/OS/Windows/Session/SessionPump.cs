@@ -101,6 +101,9 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             _rescan = false;
 
+            if (SharedObjectHome.HandoverPending && !SharedObjectHome.TryClaim(Instance))
+                Rescan();
+
             RemoteProcessRequests.Drain(Instance);
             AlpcMessaging.DrainRemote(Instance);
             RPC.Ports.RpcssPortHandler.Advance();

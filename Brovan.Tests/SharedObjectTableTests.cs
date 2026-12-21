@@ -1067,6 +1067,18 @@ namespace Brovan.Tests
             Assert.Equal(NTSTATUS.STATUS_SUCCESS, Loaded.Redeem(Child, 0, Arrived, E.Id, E.Generation));
         }
 
+        [Fact]
+        public void WaitAllReportsAbandonmentForTheWholeSetAndTakesEveryObject()
+        {
+            var First = NewEvent(ManualReset: false, Signaled: true);
+            var Mutex = NewMutex(ParentMain, Recursion: 0, Abandoned: true);
+            var Last = NewEvent(ManualReset: false, Signaled: true);
+
+            Assert.Equal(NTSTATUS.STATUS_ABANDONED_WAIT_0, _table.TryWait(ParentMain, ParentMainSequence, new[] { First, Mutex, Last }, true));
+            Assert.Equal(NTSTATUS.STATUS_TIMEOUT, _table.TryWait(ParentMain, ParentMainSequence, new[] { First, Last }, false));
+            Assert.Equal(NTSTATUS.STATUS_SUCCESS, _table.Release(ParentMain, Mutex.Id, Mutex.Generation, out _));
+        }
+
         private SharedElement NewMutex(in SharedOwner Owner, int Recursion, bool Abandoned = false)
         {
             _table.CreateMutex(Owner, Recursion > 0 ? SequenceOf(Owner) : 0, Recursion, Abandoned, out int Id, out uint Generation);
@@ -2344,8 +2356,8 @@ namespace Brovan.Tests
                 _table.Save(Writer);
 
             byte[] Image = Stream.ToArray();
-            Assert.Equal(6, BitConverter.ToInt32(Image, 0));
-            Image[0] = 1;
+            Assert.Equal(7, BitConverter.ToInt32(Image, 0));
+            Image[0] = 6;
             using BinaryReader Reader = new BinaryReader(new MemoryStream(Image));
             Assert.Null(SharedObjectTable.Load(Reader, () => _now, ReadEnds, 8));
         }

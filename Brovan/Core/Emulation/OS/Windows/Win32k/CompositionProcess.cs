@@ -346,6 +346,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 Storage = IntPtr.Zero;
             }
 
+            CompletionEvent?.ReleaseKept();
             CompletionEvent = null;
             Ending = true;
             foreach (CompositionResource Resource in Live)

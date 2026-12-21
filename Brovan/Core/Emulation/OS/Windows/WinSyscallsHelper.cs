@@ -3149,6 +3149,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             public void DropIoEvent()
             {
+                IoEvent?.ReleaseKept();
                 IoEvent = null;
                 IoEventTaken = false;
                 IoEventHandle = 0;
@@ -3555,7 +3556,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (_pendingConnectReplies.Remove(Connection))
                 Volatile.Write(ref _pendingConnectReplyCount, _pendingConnectReplies.Count);
         }
-        public ulong EtwNotificationEventHandle;
+        internal WinEvent? EtwNotificationEvent;
         internal PebLdrTracker LdrTracker;
         public readonly Dictionary<ulong, WinWindow> WinWindows = new();
         internal readonly WinWindow.PaintCandidateCount PaintCandidates = new();
@@ -12041,6 +12042,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return;
 
             Notification.KeyPath = NormalizeNtRegistryPath(Notification.KeyPath);
+            Notification.Event?.MarkKept();
             RegistryNotifications.Add(Notification);
         }
 
@@ -12080,6 +12082,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 if (Notification.Event != null)
                 {
                     Notification.Event.SetState(true);
+                    Notification.Event.ReleaseKept();
                 }
                 else if (Notification.KeyHandle != 0)
                 {
@@ -12281,7 +12284,10 @@ namespace Brovan.Core.Emulation.OS.Windows
             for (int Index = RegistryNotifications.Count - 1; Index >= 0; Index--)
             {
                 if (RegistryManager.IsUnderKey(RegistryNotifications[Index].KeyPath, MountName))
+                {
+                    RegistryNotifications[Index].Event?.ReleaseKept();
                     RegistryNotifications.RemoveAt(Index);
+                }
             }
 
             RegistryGeneration++;

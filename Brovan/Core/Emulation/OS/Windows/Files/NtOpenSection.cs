@@ -75,15 +75,12 @@ namespace Brovan.Core.Emulation.OS.Windows
                 }
 
                 AccessMask Granted = DesiredAccess;
-                NTSTATUS Allowed = ObjectSecurity.CheckOpen(Instance, HandleType.SectionHandle, ObjectSecurity.Find(Instance, Existing), ref Granted);
+                NTSTATUS Allowed = ObjectSecurity.CheckOpen(NtQueryInformationToken.EffectiveToken(Instance), HandleType.SectionHandle, ObjectSecurity.Find(Instance, Existing), ref Granted);
                 if (Allowed != NTSTATUS.STATUS_SUCCESS)
                     return Allowed;
 
-                WinHandle ExistingHandle = Instance.WinHelper.HandleManager.AddHandle(Existing, Granted);
-                if (Inherit)
-                    Instance.WinHelper.HandleManager.SetHandleFlags(ExistingHandle.Handle, ObjectHandleFlags.Inherit);
-
-                if (!Instance.WinHelper.WritePointer(SectionHandlePtr, ExistingHandle.Handle))
+                WinHandle ExistingHandle = Instance.WinHelper.OpenObjectHandle(Existing, Granted, WinSysHelper.NewHandleFlagsOf(OpenAttributes));
+                if (Instance.WinHelper.PublishNewHandle(SectionHandlePtr, ExistingHandle.Handle) != NTSTATUS.STATUS_SUCCESS)
                     return NTSTATUS.STATUS_ACCESS_VIOLATION;
 
                 if ((Instance.Settings.Flags & LogFlags.Syscall) != 0)

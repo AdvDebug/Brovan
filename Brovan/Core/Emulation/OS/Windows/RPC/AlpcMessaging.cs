@@ -2372,9 +2372,9 @@ namespace Brovan.Core.Emulation.OS.Windows
             }
 
             WindowsThreadState State = WinEmulatedThread.GetState(Thread);
-            for (int i = 0; i < State.WaitObjectCount; i++)
+            foreach (ref readonly WaitEntry Entry in State.ParkedObjects)
             {
-                if (State.WaitObjects[i].Object == Port)
+                if (Entry.Object == Port)
                     return true;
             }
 

@@ -110,7 +110,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (EventHandle32 == 0)
                 return NTSTATUS.STATUS_INVALID_PARAMETER;
 
-            if (Instance.WinHelper.EtwNotificationEventHandle != 0)
+            if (Instance.WinHelper.EtwNotificationEvent != null)
                 return NTSTATUS.STATUS_UNSUCCESSFUL;
 
             WinEvent Event = Instance.WinHelper.GetEventByHandle(EventHandle32, AccessMask.EventModifyState);
@@ -118,7 +118,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return NTSTATUS.STATUS_INVALID_HANDLE;
 
             Event.MarkKept();
-            Instance.WinHelper.EtwNotificationEventHandle = EventHandle32;
+            Instance.WinHelper.EtwNotificationEvent = Event;
             return NTSTATUS.STATUS_SUCCESS;
         }
 

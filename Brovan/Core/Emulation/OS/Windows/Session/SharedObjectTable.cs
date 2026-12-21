@@ -1,4 +1,6 @@
 using System.Buffers;
+using System.IO.MemoryMappedFiles;
+using System.Runtime.Versioning;
 
 namespace Brovan.Core.Emulation.OS.Windows
 {
@@ -86,6 +88,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             internal string Name;
             internal bool Indexed;
             internal readonly HashSet<MemberIncarnation> Holders = new();
+            internal Dictionary<MemberIncarnation, int>? Producers;
             internal int Reservations;
             internal SharedOwner Owner;
 
@@ -96,11 +99,24 @@ namespace Brovan.Core.Emulation.OS.Windows
             internal bool ManualReset;
             internal bool Signaled;
             internal SharedSection Section;
+            internal MemoryMappedFile? SectionMapping;
 
             // NT: a semaphore is signalled while its count is above zero, and a wait takes one.
             internal int Count;
             internal int Maximum;
             internal readonly List<QueuedWait> Waits = new();
+
+            internal void EndReservation()
+            {
+                if (--Reservations == 0)
+                    ReleaseMapping();
+            }
+
+            internal void ReleaseMapping()
+            {
+                SectionMapping?.Dispose();
+                SectionMapping = null;
+            }
         }
 
         internal sealed class QueuedWait
@@ -185,7 +201,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             NextReservation = ResultBase;
         }
 
-        private const int SaveVersion = 6;
+        private const int SaveVersion = 7;
         private const int MaxSavedNameChars = 0x8000;
         private const byte SavedNamePresent = 1;
         private const byte SavedIndexed = 2;
@@ -239,6 +255,15 @@ namespace Brovan.Core.Emulation.OS.Windows
                     default:
                         Writer.Write(Each.ManualReset);
                         Writer.Write(Each.Signaled);
+                        Writer.Write(Each.Producers?.Count ?? 0);
+                        if (Each.Producers != null)
+                        {
+                            foreach (var (Producer, Count) in Each.Producers)
+                            {
+                                WriteMember(Writer, Producer);
+                                Writer.Write(Count);
+                            }
+                        }
                         break;
                 }
 
@@ -426,6 +451,16 @@ namespace Brovan.Core.Emulation.OS.Windows
                     default:
                         Each.ManualReset = Reader.ReadBoolean();
                         Each.Signaled = Reader.ReadBoolean();
+                        int Producers = Reader.ReadInt32();
+                        if (Producers < 0 || Producers > Remaining)
+                            return null;
+                        for (int Index = 0; Index < Producers; Index++)
+                        {
+                            MemberIncarnation Producer = ReadMember(Reader);
+                            int Count = Reader.ReadInt32();
+                            if (Count <= 0 || !(Each.Producers ??= new()).TryAdd(Producer, Count))
+                                return null;
+                        }
                         break;
                 }
 
@@ -613,7 +648,62 @@ namespace Brovan.Core.Emulation.OS.Windows
                 }
             }
 
+            if (GeneralHelper.IsWindows)
+                Table.ReopenSectionMappings();
             return Table;
+        }
+
+        [SupportedOSPlatform("windows")]
+        private void ReopenSectionMappings()
+        {
+            bool Missing = false;
+            for (int Id = 0; Id < Records.Count; Id++)
+            {
+                if (Records[Id] is not { Kind: SharedObjectKind.Section, Reservations: > 0 } Each)
+                    continue;
+
+                Each.SectionMapping = GuestSharedMemory.OpenNamedMappingHandle(Each.Section.Location);
+                if (Each.SectionMapping != null)
+                    continue;
+
+                Missing = true;
+                Each.Holders.Clear();
+                Each.Reservations = 0;
+                Settle(Each);
+            }
+
+            if (!Missing)
+                return;
+
+            foreach (var (Key, Entry) in Reserved)
+            {
+                if (LiveRecord(Entry.Record.Id) == null)
+                    Reserved.Remove(Key);
+            }
+
+            foreach (var (Key, Entry) in Tickets)
+            {
+                if (LiveRecord(Entry.Record.Id) == null)
+                    Tickets.Remove(Key);
+            }
+        }
+
+        internal void ReleaseSectionMappings()
+        {
+            if (!GeneralHelper.IsWindows)
+                return;
+
+            foreach (Record? Each in Records)
+                Each?.ReleaseMapping();
+        }
+
+        internal void ListSectionOpeners(HashSet<MemberIncarnation> Output)
+        {
+            foreach (var (Member, Record) in Reserved.Values)
+            {
+                if (Record.SectionMapping != null)
+                    Output.Add(Member);
+            }
         }
 
         private Record? LiveRecord(int Id) => (uint)Id < (uint)Records.Count ? Records[Id] : null;
@@ -661,6 +751,8 @@ namespace Brovan.Core.Emulation.OS.Windows
 
                 foreach (MemberIncarnation Holder in Each.Holders)
                     Output.Add(Holder);
+                if (Each.Producers != null)
+                    Output.UnionWith(Each.Producers.Keys);
                 if (Each.Recursion > 0)
                     Output.Add(Each.Owner.Member);
             }
@@ -697,6 +789,10 @@ namespace Brovan.Core.Emulation.OS.Windows
                     || (Kind == SharedObjectKind.Semaphore && (Creation.Maximum <= 0 || Creation.Count < 0 || Creation.Count > Creation.Maximum)))
                     return NTSTATUS.STATUS_INVALID_PARAMETER;
 
+                if (Kind == SharedObjectKind.Section && !GeneralHelper.IsWindows && GuestSharedMemory.IsSessionFile(Creation.Section.Location)
+                    && !GuestSharedMemory.SetRecordHold(Creation.Section.Location, true))
+                    return NTSTATUS.STATUS_INSUFFICIENT_RESOURCES;
+
                 Found = Allocate(Kind, Name, Indexed: true);
                 if (Kind == SharedObjectKind.Event)
                 {
@@ -717,6 +813,17 @@ namespace Brovan.Core.Emulation.OS.Windows
                     Found.Owner = Caller;
                     Found.OwnerSequence = ThreadSequence;
                     Found.Recursion = 1;
+                }
+            }
+
+            if (Kind == SharedObjectKind.Section && GeneralHelper.IsWindows && Found.SectionMapping == null)
+            {
+                Found.SectionMapping = GuestSharedMemory.OpenNamedMappingHandle(Found.Section.Location);
+                if (Found.SectionMapping == null)
+                {
+                    Settle(Found);
+                    Found = null;
+                    return NTSTATUS.STATUS_INSUFFICIENT_RESOURCES;
                 }
             }
 
@@ -760,12 +867,43 @@ namespace Brovan.Core.Emulation.OS.Windows
             Generation = Created.Generation;
         }
 
+        internal NTSTATUS ChangeProducer(in MemberIncarnation Caller, int Id, uint Generation, bool Keep)
+        {
+            Record? Found = Get(Id, Generation);
+            if (Found == null || Found.Kind != SharedObjectKind.Event)
+                return NTSTATUS.STATUS_INVALID_HANDLE;
+
+            int Count = Found.Producers?.GetValueOrDefault(Caller) ?? 0;
+            if (Keep)
+            {
+                if (!Found.Holders.Contains(Caller))
+                    return NTSTATUS.STATUS_INVALID_HANDLE;
+
+                (Found.Producers ??= new())[Caller] = Count + 1;
+            }
+            else if (Count > 1)
+            {
+                Found.Producers![Caller] = Count - 1;
+            }
+            else if (Count == 1)
+            {
+                Found.Producers!.Remove(Caller);
+                Settle(Found);
+            }
+            else
+            {
+                return NTSTATUS.STATUS_INVALID_HANDLE;
+            }
+
+            return NTSTATUS.STATUS_SUCCESS;
+        }
+
         // NT: a set ends every queued wait on a manual-reset event, and one wait on an auto-reset event, which takes it.
         internal NTSTATUS SetEvent(in MemberIncarnation Caller, int Id, uint Generation, bool Signaled, out bool Previous)
         {
             Previous = false;
             Record? Found = Get(Id, Generation);
-            if (Found == null || !Found.Holders.Contains(Caller))
+            if (Found == null || (!Found.Holders.Contains(Caller) && Found.Producers?.ContainsKey(Caller) != true))
                 return NTSTATUS.STATUS_INVALID_HANDLE;
 
             if (Found.Kind != SharedObjectKind.Event)
@@ -815,7 +953,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return NTSTATUS.STATUS_INVALID_HANDLE;
 
             Tickets.Remove(TicketId);
-            Issued.Record.Reservations--;
+            Issued.Record.EndReservation();
             if (Issued.Deadline <= Clock())
             {
                 Settle(Issued.Record);
@@ -852,7 +990,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         private void Drop(ulong TicketId, Ticket Issued)
         {
             Tickets.Remove(TicketId);
-            Issued.Record.Reservations--;
+            Issued.Record.EndReservation();
             Settle(Issued.Record);
         }
 
@@ -863,7 +1001,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return;
 
             Reserved.Remove(Reservation);
-            Entry.Record.Reservations--;
+            Entry.Record.EndReservation();
             Entry.Record.Holders.Add(Member);
         }
 
@@ -873,7 +1011,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return;
 
             Reserved.Remove(Reservation);
-            Entry.Record.Reservations--;
+            Entry.Record.EndReservation();
             Settle(Entry.Record);
         }
 
@@ -1356,7 +1494,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 if (Entry.Value.Member == Member)
                 {
                     Reserved.Remove(Entry.Key);
-                    Entry.Value.Record.Reservations--;
+                    Entry.Value.Record.EndReservation();
                 }
             }
 
@@ -1368,7 +1506,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 if (Written || Named)
                 {
                     Tickets.Remove(Entry.Key);
-                    Entry.Value.Record.Reservations--;
+                    Entry.Value.Record.EndReservation();
                 }
             }
 
@@ -1378,6 +1516,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                     continue;
 
                 Each.Holders.Remove(Member);
+                Each.Producers?.Remove(Member);
                 if (Each.Recursion > 0 && Each.Owner.Member == Member)
                     Abandon(Each);
                 else
@@ -1486,14 +1625,11 @@ namespace Brovan.Core.Emulation.OS.Windows
                     return false;
             }
 
-            int AbandonedIndex = -1;
-            for (int Index = 0; Index < Found.Length; Index++)
-            {
-                if (Take(Found[Index], Caller, ThreadSequence) && AbandonedIndex < 0)
-                    AbandonedIndex = Index;
-            }
+            bool Abandoned = false;
+            foreach (Record Each in Found)
+                Abandoned |= Take(Each, Caller, ThreadSequence);
 
-            Status = AbandonedIndex >= 0 ? NTSTATUS.STATUS_ABANDONED_WAIT_0 + (uint)AbandonedIndex : NTSTATUS.STATUS_SUCCESS;
+            Status = Abandoned ? NTSTATUS.STATUS_ABANDONED_WAIT_0 : NTSTATUS.STATUS_SUCCESS;
             return true;
         }
 
@@ -1641,8 +1777,11 @@ namespace Brovan.Core.Emulation.OS.Windows
                     Names.Remove(Found.Name);
             }
 
+            if (Found.Indexed && Found.Kind == SharedObjectKind.Section && !GeneralHelper.IsWindows && GuestSharedMemory.IsSessionFile(Found.Section.Location))
+                GuestSharedMemory.SetRecordHold(Found.Section.Location, false);
+
             Found.Indexed = false;
-            if (Found.Waits.Count > 0 || Records[Found.Id] != Found)
+            if (Found.Waits.Count > 0 || Found.Producers?.Count > 0 || Records[Found.Id] != Found)
                 return;
 
             Generations[Found.Id] = Found.Generation;

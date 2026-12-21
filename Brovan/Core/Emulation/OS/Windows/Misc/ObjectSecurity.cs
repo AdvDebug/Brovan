@@ -126,12 +126,11 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         // NT: an open by name checks the access it asks against the descriptor of the object, with the mapping of its type.
         // An object that keeps no descriptor grants what was asked.
-        internal static NTSTATUS CheckOpen(BinaryEmulator Instance, HandleType Type, ReadOnlySpan<byte> Descriptor, ref AccessMask Access)
+        internal static NTSTATUS CheckOpen(WinToken? Token, HandleType Type, ReadOnlySpan<byte> Descriptor, ref AccessMask Access)
         {
             if (Descriptor.IsEmpty || NtQuerySecurityObject.GenericMappingOf(Type) is not { } Mapping)
                 return NTSTATUS.STATUS_SUCCESS;
 
-            WinToken Token = NtQueryInformationToken.EffectiveToken(Instance);
             if (Token == null)
                 return NTSTATUS.STATUS_ACCESS_DENIED;
 

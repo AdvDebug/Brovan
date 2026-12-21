@@ -242,6 +242,8 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             if (!Process.TryReserveFenceReferences(Fences.Length))
                 return false;
 
+            Event?.MarkKept();
+
             foreach (DxgkFence Fence in Fences)
             {
                 if (Fence.Waiters.Count == 0 || Fence.Waiters[^1] != this)
@@ -253,11 +255,11 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
         internal void Complete(BinaryEmulator Instance, DxgkProcess Process)
         {
-            Forget(Process);
             if (Event != null)
                 Event.SetState(true);
             else if (Request.IsLive)
                 Request.Complete(Instance, NTSTATUS.STATUS_SUCCESS);
+            Forget(Process);
         }
 
         internal void Forget(DxgkProcess Process)
@@ -269,6 +271,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                     Fence.Waiters.RemoveAt(Index);
             }
 
+            Event?.ReleaseKept();
             Process.ReleaseFenceReferences(Fences.Length);
         }
     }

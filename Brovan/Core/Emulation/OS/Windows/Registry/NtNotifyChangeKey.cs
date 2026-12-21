@@ -56,7 +56,6 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return NTSTATUS.STATUS_SUCCESS;
             }
 
-            Event?.MarkKept();
             Instance.WinHelper.WriteIoStatusBlock(Instance, IoStatusBlock, NTSTATUS.STATUS_PENDING, 0);
             Event?.SetState(false);
             Instance.WinHelper.RegisterRegistryNotification(new WinRegistryNotification

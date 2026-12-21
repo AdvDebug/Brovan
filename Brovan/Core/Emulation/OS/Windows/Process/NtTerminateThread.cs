@@ -54,10 +54,9 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         internal static void End(BinaryEmulator Instance, EmulatedThread Thread, uint ExitStatus, bool ReleaseResources = true)
         {
-            Instance.WinHelper.AbandonMutexesOwnedByThread(Thread.ThreadId);
-
             Thread.ExitCode = unchecked((int)ExitStatus);
             Instance.WinHelper.ClearTerminationState(Thread);
+            Instance.WinHelper.AbandonMutexesOwnedByThread(Thread.ThreadId);
             Instance.MarkThreadTerminated(Thread);
             if (ReleaseResources)
             {

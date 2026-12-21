@@ -36,7 +36,8 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
         private readonly Thread Worker;
         private readonly ManualResetEventSlim StopRequested = new ManualResetEventSlim(false, 0);
 
-        private volatile WinEvent PeriodEvent;
+        private readonly object PeriodLock = new();
+        private WinEvent PeriodEvent;
 
         public long TransferredBytes { get; protected set; }
 
@@ -60,7 +61,17 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
 
         protected abstract void Run();
 
-        public void SetPeriodEvent(WinEvent Event) => PeriodEvent = Event;
+        public void SetPeriodEvent(WinEvent Event)
+        {
+            Event?.MarkKept();
+            WinEvent Previous;
+            lock (PeriodLock)
+            {
+                Previous = PeriodEvent;
+                PeriodEvent = Event;
+            }
+            Previous?.ReleaseKept();
+        }
 
         protected bool Stopping => StopRequested.IsSet;
 
@@ -70,8 +81,8 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
 
         protected void SignalPeriod()
         {
-            WinEvent Event = PeriodEvent;
-            Event?.SetFromHostThread();
+            lock (PeriodLock)
+                PeriodEvent?.SetFromHostThread();
         }
 
         // The guest QPC runs at 10 MHz, so its counts are already the 100 ns units a position record holds.
@@ -116,6 +127,7 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
         public bool Stop()
         {
             StopRequested.Set();
+            SetPeriodEvent(null);
             return Worker.Join(StopTimeoutMilliseconds);
         }
     }

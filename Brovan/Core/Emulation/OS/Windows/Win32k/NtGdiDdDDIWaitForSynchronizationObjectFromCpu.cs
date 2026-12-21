@@ -55,7 +55,6 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 if (Status != NTSTATUS.STATUS_SUCCESS)
                     return Status;
 
-                Event?.MarkKept();
                 bool WaitAny = (Flags & FlagWaitAny) != 0;
                 if (DxgkFenceWaiter.AreSatisfied(Fences, Values, WaitAny))
                 {

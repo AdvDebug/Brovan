@@ -5,7 +5,7 @@ using Xunit;
 namespace Brovan.Tests
 {
     // The order NT answers a create of a named section in, as tests/named_section_status.c measured it.
-    public sealed class NamedSectionOrderTests
+    public sealed class NamedSectionOrderTests : IDisposable
     {
         private const string Name = @"\Sessions\1\BaseNamedObjects\_Order";
         private const int CallerBytes = 8;
@@ -19,8 +19,20 @@ namespace Brovan.Tests
 
         private readonly SharedObjectTable _table = new SharedObjectTable(static () => 0, static _ => true, 8);
 
-        private static SharedSection Section(ulong Size, byte[] Descriptor = null)
-            => new SharedSection(@"Local\brovan-test-0123456789abcdef0123456789abcdef", Size, PageReadWrite, SecCommit, Descriptor);
+        private GuestSharedMemory _memory;
+
+        private SharedSection Section(ulong Size, byte[] Descriptor = null)
+        {
+            _memory ??= GuestSharedMemory.Create(0x3000, Lasting: true);
+            return new SharedSection(_memory.Location, Size, PageReadWrite, SecCommit, Descriptor);
+        }
+
+        public void Dispose()
+        {
+            _table.Sweep(Parent);
+            _table.Sweep(Child);
+            _memory?.Dispose();
+        }
 
         private NTSTATUS Ask(in SharedOwner Caller, SharedObjectKind Kind, SharedDisposition Disposition, in SharedCreation Creation, out SharedObjectTable.Record Found)
         {
@@ -86,7 +98,9 @@ namespace Brovan.Tests
 
             Array.Clear(Buffer);
             Assert.Equal(NTSTATUS.STATUS_SUCCESS, Serve(Child, SharedDisposition.Open, default, Buffer, out int Length));
-            Assert.True(SharedObjectHome.TryDecodeSection(Buffer.AsSpan(SharedObjectHome.OpenAnswerBytes, Length - SharedObjectHome.OpenAnswerBytes), out SharedSection Kept));
+            Assert.True(SharedObjectHome.TryReadOpenName(Buffer.AsSpan(0, Length), out string KeptName, out int StateOffset));
+            Assert.Equal(Name, KeptName);
+            Assert.True(SharedObjectHome.TryDecodeSection(Buffer.AsSpan(StateOffset, Length - StateOffset), out SharedSection Kept));
             Assert.Equal(Section(0x3000).Location, Kept.Location);
             Assert.Equal(0x3000ul, Kept.Size);
             Assert.Equal(PageReadWrite, Kept.Protection);

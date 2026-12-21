@@ -33,7 +33,9 @@ namespace Brovan.Tests
 
             Stream.Position = 0;
             using BinaryReader Reader = new BinaryReader(Stream);
+            SharedObjectTable Previous = _table;
             _table = SharedObjectTable.Load(Reader, static () => 1000, static _ => true, 8);
+            Previous.ReleaseSectionMappings();
             Assert.NotNull(_table);
         }
 
@@ -84,13 +86,15 @@ namespace Brovan.Tests
             Assert.Equal(SharedObjectKind.None, _table.LookupKind(Name, true));
         }
 
-        private static readonly SharedCreation SectionState =
-            new SharedCreation(Section: new SharedSection(@"Local\brovan-test-0123456789abcdef0123456789abcdef", 0x3000, 0x04, 0x08000000, null));
+        private static SharedCreation SectionState(GuestSharedMemory Memory)
+            => new SharedCreation(Section: new SharedSection(Memory.Location, 0x3000, 0x04, 0x08000000, null));
 
         [Fact]
         public void ANamedSectionEndsAtTheLastClose()
         {
-            SharedElement Section = Hold(ParentMain, SharedObjectKind.Section, SharedDisposition.Create, SectionState);
+            using GuestSharedMemory Maker = GuestSharedMemory.Create(0x3000, Lasting: true);
+            SharedCreation Creation = SectionState(Maker);
+            SharedElement Section = Hold(ParentMain, SharedObjectKind.Section, SharedDisposition.Create, Creation);
             Assert.Equal(Section, Hold(ChildMain, SharedObjectKind.Section, SharedDisposition.Open));
 
             Assert.Equal(NTSTATUS.STATUS_SUCCESS, _table.Close(Parent, Section.Id, Section.Generation));
@@ -106,7 +110,9 @@ namespace Brovan.Tests
         [Fact]
         public void ANamedSectionEndsWhenItsLastHolderEnds()
         {
-            SharedElement Section = Hold(ParentMain, SharedObjectKind.Section, SharedDisposition.Create, SectionState);
+            using GuestSharedMemory Maker = GuestSharedMemory.Create(0x3000, Lasting: true);
+            SharedCreation Creation = SectionState(Maker);
+            SharedElement Section = Hold(ParentMain, SharedObjectKind.Section, SharedDisposition.Create, Creation);
             Hold(ChildMain, SharedObjectKind.Section, SharedDisposition.Open);
 
             _table.Sweep(Parent);
@@ -114,13 +120,16 @@ namespace Brovan.Tests
 
             _table.Sweep(Child);
             Assert.Equal(SharedObjectKind.None, _table.LookupKind(Name, true));
-            Assert.NotEqual(Section, Hold(ChildMain, SharedObjectKind.Section, SharedDisposition.Create, SectionState));
+            Assert.NotEqual(Section, Hold(ChildMain, SharedObjectKind.Section, SharedDisposition.Create, Creation));
+            _table.Sweep(Child);
         }
 
         [Fact]
         public void ANamedSectionKeepsItsMemoryAndItsHoldersAcrossAHandover()
         {
-            SharedElement Section = Hold(ParentMain, SharedObjectKind.Section, SharedDisposition.Create, SectionState);
+            using GuestSharedMemory Maker = GuestSharedMemory.Create(0x3000, Lasting: true);
+            SharedCreation Creation = SectionState(Maker);
+            SharedElement Section = Hold(ParentMain, SharedObjectKind.Section, SharedDisposition.Create, Creation);
             Hold(ChildMain, SharedObjectKind.Section, SharedDisposition.Open);
 
             HandOver();
@@ -128,10 +137,10 @@ namespace Brovan.Tests
             Assert.Equal(NTSTATUS.STATUS_OBJECT_NAME_EXISTS,
                 _table.CreateOrOpen(ChildMain, 0, SharedObjectKind.Section, Name, true, SharedDisposition.OpenIf, default, out SharedObjectTable.Record Found, out ulong Again));
             _table.Unreserve(Child, Again);
-            Assert.Equal(SectionState.Section.Location, Found.Section.Location);
-            Assert.Equal(SectionState.Section.Size, Found.Section.Size);
-            Assert.Equal(SectionState.Section.Protection, Found.Section.Protection);
-            Assert.Equal(SectionState.Section.Attributes, Found.Section.Attributes);
+            Assert.Equal(Creation.Section.Location, Found.Section.Location);
+            Assert.Equal(Creation.Section.Size, Found.Section.Size);
+            Assert.Equal(Creation.Section.Protection, Found.Section.Protection);
+            Assert.Equal(Creation.Section.Attributes, Found.Section.Attributes);
 
             _table.Sweep(Parent);
             Assert.Equal(SharedObjectKind.Section, _table.LookupKind(Name, true));
@@ -189,6 +198,71 @@ namespace Brovan.Tests
             Assert.Equal(SharedObjectKind.Semaphore, _table.LookupKind(Name, true));
             Assert.Equal(NTSTATUS.STATUS_SUCCESS, _table.Close(Child, Semaphore.Id, Semaphore.Generation));
             Assert.Equal(SharedObjectKind.None, _table.LookupKind(Name, true));
+        }
+
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public unsafe void AnOpenReservationKeepsSectionMemoryAcrossAHandover(bool Commit)
+        {
+            using GuestSharedMemory Maker = GuestSharedMemory.Create(0x3000, Lasting: true);
+            Assert.NotNull(Maker);
+            *(byte*)Maker.Pointer = 0x5A;
+            string Location = Maker.Location;
+            if (OperatingSystem.IsWindows())
+                Assert.Null(Maker.BackingFile);
+            SharedCreation Creation = SectionState(Maker);
+            SharedElement Section = Hold(ParentMain, SharedObjectKind.Section, SharedDisposition.Create, Creation);
+            Assert.Equal(NTSTATUS.STATUS_SUCCESS, _table.CreateOrOpen(ChildMain, 0, SharedObjectKind.Section, Name, true,
+                SharedDisposition.Open, default, out _, out ulong Reservation));
+
+            Assert.Equal(NTSTATUS.STATUS_SUCCESS, _table.CreateOrOpen(ChildMain, 0, SharedObjectKind.Section, Name, true,
+                SharedDisposition.Open, default, out _, out ulong Second));
+
+            _table.Sweep(Parent);
+            Maker.Dispose();
+            _table.Unreserve(Child, Second);
+            HandOver();
+
+            if (Commit)
+            {
+                using GuestSharedMemory Opener = GuestSharedMemory.Open(Location, 0x3000);
+                Assert.NotNull(Opener);
+                _table.Commit(Child, Reservation);
+                Assert.Equal(NTSTATUS.STATUS_SUCCESS, _table.Close(Child, Section.Id, Section.Generation));
+                Assert.Equal(0x5A, *(byte*)Opener.Pointer);
+            }
+            else
+            {
+                _table.Unreserve(Child, Reservation);
+            }
+
+            Assert.True(_table.IsEmpty);
+            Assert.Null(GuestSharedMemory.Open(Location, 0x3000));
+        }
+
+        [Fact]
+        public void AFailedReopenEndsOnlyTheMissingSection()
+        {
+            if (!OperatingSystem.IsWindows())
+                return;
+
+            using GuestSharedMemory Maker = GuestSharedMemory.Create(0x3000, Lasting: true);
+            SharedElement Section = Hold(ParentMain, SharedObjectKind.Section, SharedDisposition.Create, SectionState(Maker));
+            Assert.Equal(NTSTATUS.STATUS_SUCCESS, _table.CreateOrOpen(ChildMain, 0, SharedObjectKind.Section, Name, true,
+                SharedDisposition.Open, default, out _, out ulong Reservation));
+            Assert.Equal(NTSTATUS.STATUS_SUCCESS, _table.CreateOrOpen(ChildMain, 0, SharedObjectKind.Event, Name + "Event", true,
+                SharedDisposition.Create, default, out _, out ulong Other));
+
+            Maker.Dispose();
+            _table.ReleaseSectionMappings();
+            HandOver();
+            _table.Commit(Child, Reservation);
+            Assert.Equal(SharedObjectKind.None, _table.LookupKind(Name, true));
+            Assert.Equal(NTSTATUS.STATUS_INVALID_HANDLE, _table.Close(Parent, Section.Id, Section.Generation));
+            Assert.Equal(SharedObjectKind.Event, _table.LookupKind(Name + "Event", true));
+            _table.Unreserve(Child, Other);
+            Assert.True(_table.IsEmpty);
         }
 
         // NT: the views keep the memory of a section after its name went. The memory of a named section opens by its

@@ -145,6 +145,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             }
 
             Pending.Add(Entry);
+            Present.Event = null;
             if (!Drawn)
                 RetireConsumed(Instance);
 
@@ -174,9 +175,14 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             {
                 DxgkBltPresent Entry = Pending[Index];
                 if (Entry.Slot.HasConsumed(Entry.Serial))
+                {
                     Entry.Event?.SetState(true);
+                    Entry.Event?.ReleaseKept();
+                }
                 else
+                {
                     Pending[Kept++] = Entry;
+                }
             }
 
             Pending.RemoveRange(Kept, Pending.Count - Kept);
@@ -187,6 +193,8 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         protected override void OnRelease(BinaryEmulator Instance)
         {
             Ended = true;
+            foreach (DxgkBltPresent Entry in Pending)
+                Entry.Event?.ReleaseKept();
             Pending.Clear();
             Instance.WinHelper.DxgkProcess.RemovePendingPresents(this);
             Resource.Unreference(Instance);

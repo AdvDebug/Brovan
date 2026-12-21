@@ -93,9 +93,11 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
             Start?.MarkKept();
 
-            return Process.Gpu.TryEnqueue(Instance, Context, new DxgkSubmitPacket { Start = Start, Finish = Finish })
-                ? NTSTATUS.STATUS_SUCCESS
-                : NTSTATUS.STATUS_NO_MEMORY;
+            if (Process.Gpu.TryEnqueue(Instance, Context, new DxgkSubmitPacket { Start = Start, Finish = Finish }))
+                return NTSTATUS.STATUS_SUCCESS;
+
+            Start?.ReleaseKept();
+            return NTSTATUS.STATUS_NO_MEMORY;
         }
 
         // The SYNC block keeps 64-bit handles for a 32-bit caller too.

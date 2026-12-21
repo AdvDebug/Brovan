@@ -57,7 +57,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             int PreviousCount;
             using (Semaphore.EnterStateScope())
             {
-                if (Semaphore.CurrentCount > Semaphore.MaximumCount - ReleaseCount)
+                if (Semaphore.CurrentCount + Semaphore.ReservedCount > Semaphore.MaximumCount - ReleaseCount)
                     return NTSTATUS.STATUS_SEMAPHORE_LIMIT_EXCEEDED;
 
                 PreviousCount = Semaphore.CurrentCount;

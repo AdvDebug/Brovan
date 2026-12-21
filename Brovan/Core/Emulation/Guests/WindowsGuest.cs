@@ -435,8 +435,7 @@ namespace Brovan.Core.Emulation.Guests
             CloseGpuShares(Instance);
             using (Instance.KernelLock.EnterScope())
                 TellHomeOfEnd(Instance);
-            SharedObjectHome.HandOver(Instance);
-            GuestSession.RetireMailbox();
+            SharedObjectHome.HandOverAndRetireMailbox(Instance);
             Direct3DRuntimeChoice.OnGuestEnded();
         }
 
@@ -2561,7 +2560,7 @@ namespace Brovan.Core.Emulation.Guests
         /// </summary>
         internal static void RequestExit(BinaryEmulator Instance, uint ExitCode)
         {
-            if (SharedObjectClient.EndsPackets && Instance.WindowsGuest is WindowsGuest Guest)
+            if (SharedObjectClient.NeedsEnd && Instance.WindowsGuest is WindowsGuest Guest)
             {
                 Guest._requestedExit = ExitCode;
                 Volatile.Write(ref Guest._exitRequested, 1);

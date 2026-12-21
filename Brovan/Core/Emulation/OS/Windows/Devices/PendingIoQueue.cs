@@ -62,7 +62,10 @@ namespace Brovan.Core.Emulation.OS.Windows
             Instance.WinHelper.CompletePendingIo(in Io, Status, Information, Pended || !Failed, Pended);
 
             if (Pended)
+            {
+                Io.Event?.ReleaseKept();
                 Instance.WakeSignal.Bump();
+            }
         }
     }
 
@@ -105,6 +108,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         // Before is the generation from before the first try, so a change since then is not lost.
         private void Add(PendingIoRequest Request, long Before)
         {
+            Request.Io.Event?.MarkKept();
             Pending.Add(Request);
             IPendingIoSource Source = Request.WaitsOn;
             if (Source == null)

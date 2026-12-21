@@ -150,8 +150,10 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         internal void KeepIoEvent(bool Taken, WinEvent Event, ulong Handle, ulong Rip, uint Syscall, ulong StackPointer)
         {
+            DropIoEvent();
             KeepsIoEvent = Taken;
             KeptIoEvent = Taken ? Event : null;
+            KeptIoEvent?.MarkKept();
             KeptIoEventHandle = Taken ? Handle : 0;
             KeptIoEventRip = Rip;
             KeptIoEventSyscall = Syscall;
@@ -168,6 +170,8 @@ namespace Brovan.Core.Emulation.OS.Windows
             bool Taken = KeepsIoEventOf(Rip, Syscall, StackPointer);
             Event = Taken ? KeptIoEvent : null;
             Handle = Taken ? KeptIoEventHandle : 0;
+            if (Taken)
+                KeptIoEvent = null;
             DropIoEvent();
             return Taken;
         }
@@ -184,6 +188,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         internal void DropIoEvent()
         {
+            KeptIoEvent?.ReleaseKept();
             KeepsIoEvent = false;
             KeptIoEvent = null;
             KeptIoEventHandle = 0;
@@ -217,6 +222,8 @@ namespace Brovan.Core.Emulation.OS.Windows
         // NT: a wait holds the objects its handles named at entry.
         internal WaitEntry[] WaitObjects = Array.Empty<WaitEntry>();
         internal int WaitObjectCount;
+        internal ReadOnlySpan<WaitEntry> ParkedObjects => IoRequest is SharedWait { Watched: not null } Wait
+            ? Wait.Objects : WaitObjects.AsSpan(0, WaitObjectCount);
         public long WaitCheckedEpoch = -1;
         public long WaitCheckedGeneration = -1;
         internal bool WaitCheckedFileable;
@@ -239,9 +246,8 @@ namespace Brovan.Core.Emulation.OS.Windows
             WaitObjects[WaitObjectCount++] = new WaitEntry { Object = Object, Waitable = Waitable };
         }
 
-        /// <returns>False when an event is shared or a mutex moved to the home, so this process cannot decide the wait.</returns>
-        /// <remarks>All or none. The objects of one process share the state lock, so one take covers the look and the marks.</remarks>
-        internal bool TryMarkWaitObjectsUsedLocally()
+        // The objects of one process share the state lock, so one take covers the check and the marks.
+        internal bool TryMarkWaitObjectsUsedLocally(bool Mixed = false)
         {
             WaitableHandleObject First = null;
             for (int Index = 0; Index < WaitObjectCount && First == null; Index++)
@@ -250,7 +256,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             using RankedLock.Scope StateScope = First != null ? First.EnterStateScope() : default;
             for (int Index = 0; Index < WaitObjectCount; Index++)
             {
-                if (WaitObjects[Index].Waitable is WinEvent { IsShared: true } or WinMutex { IsMoved: true })
+                if (WaitObjects[Index].Waitable is WinMutex { IsMoved: true } || (!Mixed && WaitObjects[Index].Waitable is WinEvent { IsShared: true }))
                     return false;
             }
 
@@ -258,7 +264,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             {
                 switch (WaitObjects[Index].Waitable)
                 {
-                    case WinEvent Event when !Event.TryMarkUsedLocally():
+                    case WinEvent Event when !Event.IsShared && !Event.TryMarkUsedLocally():
                     case WinMutex Mutex when Mutex is not WinSharedMutex && !Mutex.TryMarkWaitedLocally():
                         return false;
                 }
@@ -311,6 +317,8 @@ namespace Brovan.Core.Emulation.OS.Windows
                     break;
 
                 case WindowsWaitKind.IoRequest:
+                    if (IoRequest is SharedWait Shared)
+                        Shared.UndoLocal();
                     IoRequest = null;
                     break;
 

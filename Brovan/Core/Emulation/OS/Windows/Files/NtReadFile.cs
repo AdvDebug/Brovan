@@ -43,9 +43,10 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (EventHandle != 0)
             {
                 NTSTATUS Status = Helper.ReferenceObjectByHandle(EventHandle, AccessMask.GiveTemp, out Event);
-                if (Status != NTSTATUS.STATUS_SUCCESS)
+                if (Status != NTSTATUS.STATUS_SUCCESS || !Event.TryMarkUsedLocally())
                 {
-                    Helper.SetFailedIoEvent(EventHandle, Status);
+                    if (Status != NTSTATUS.STATUS_SUCCESS)
+                        Helper.SetFailedIoEvent(EventHandle, Status);
                     if (Write)
                         File.Fcb.EndUnlockedChange();
                     WindowsGuest.SyscallDomainStats.FileFellBack(WindowsGuest.SyscallDomainStats.FileReason.Check);

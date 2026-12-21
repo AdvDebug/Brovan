@@ -257,11 +257,14 @@ namespace Brovan.Core.Emulation
             return false;
         }
 
-        internal bool TryTakeAnyWaitObject(EmulatedThread Thread, WindowsThreadState State, out int Index, out NTSTATUS Status)
+        internal bool TryTakeAnyWaitObject(EmulatedThread Thread, WindowsThreadState State, out int Index, out NTSTATUS Status, bool Mixed = false)
         {
             using RankedLock.Scope SchedulerScope = SchedulerLock.EnterScope();
             for (int i = 0; i < State.WaitObjectCount; i++)
             {
+                if (Mixed && State.WaitObjects[i].Waitable is RemoteProcessEndObject { EndLatched: false })
+                    continue;
+
                 if (!TryAcquireWaitEntry(State.WaitObjects[i], Thread, out NTSTATUS Acquired))
                     continue;
 
@@ -350,10 +353,12 @@ namespace Brovan.Core.Emulation
 
         internal NTSTATUS WaitForObjects(EmulatedThread Thread, WindowsThreadState State, bool WaitAll, bool Alertable, long? Timeout)
         {
-            // A wait that the home decides checks for a queued user APC in the step that parks it.
             int Shared = SharedObjectClient.CountShared(State);
+            if (Shared != 0 && !KernelLockCovered)
+                return RunWaitAgain(State);
+
             if (SharedObjectClient.GoesToHome(State, WaitAll, Shared))
-                return KernelLockCovered ? SharedObjectClient.Wait(this, Thread, State, WaitAll, Alertable, Timeout) : RunWaitAgain(State);
+                return SharedObjectClient.Wait(this, Thread, State, WaitAll, Alertable, Timeout);
 
             if (WinHelper.TryEndWaitWithUserApc(Thread, Alertable))
             {
@@ -361,17 +366,24 @@ namespace Brovan.Core.Emulation
                 return NTSTATUS.STATUS_USER_APC;
             }
 
-            if (Shared != 0)
+            if (Shared != 0 && WaitAll)
                 return RefuseMixedSharedWait(State);
 
-            if (!State.TryMarkWaitObjectsUsedLocally())
+            if (!State.TryMarkWaitObjectsUsedLocally(Mixed: Shared != 0))
                 return RunWaitAgain(State);
 
-            if (TryTakeWaitObjects(Thread, State, WaitAll, out _, out NTSTATUS WaitStatus))
+            // A ready local object wins even over an earlier shared object to avoid a round trip.
+            bool Taken = Shared != 0
+                ? TryTakeAnyWaitObject(Thread, State, out _, out NTSTATUS WaitStatus, Mixed: true)
+                : TryTakeWaitObjects(Thread, State, WaitAll, out _, out WaitStatus);
+            if (Taken)
             {
                 State.ClearWaitObjects();
                 return WaitStatus;
             }
+
+            if (Shared != 0)
+                return SharedObjectClient.Wait(this, Thread, State, WaitAll, Alertable, Timeout, State.WaitObjectCount - Shared);
 
             long Deadline = WinHelper.ParseRelativeDeadlineMs(Timeout);
             if (Deadline == EmulatedTickCount64)
@@ -441,9 +453,9 @@ namespace Brovan.Core.Emulation
 
         private static bool WaitsOn(WindowsThreadState State, WaitableHandleObject Object)
         {
-            for (int i = 0; i < State.WaitObjectCount; i++)
+            foreach (ref readonly WaitEntry Entry in State.ParkedObjects)
             {
-                if (ReferenceEquals(State.WaitObjects[i].Waitable, Object))
+                if (ReferenceEquals(Entry.Waitable, Object))
                     return true;
             }
 
@@ -709,6 +721,12 @@ namespace Brovan.Core.Emulation
                 if (Thread.State != EmulatedThreadState.Waiting || !Thread.WaitActive)
                     continue;
 
+                if (!KernelLockCovered && WinEmulatedThread.TryGetState(Thread)?.IoRequest is SharedWait { Watched: not null } Wait)
+                {
+                    ReserveWatchedObject(Thread, Wait);
+                    continue;
+                }
+
                 if (!TryWakeWaiter(Thread))
                     continue;
                 WokeThread = true;
@@ -731,8 +749,15 @@ namespace Brovan.Core.Emulation
             for (int i = 0; i < Packets.Count; i++)
             {
                 WinWaitCompletionPacket Packet = Packets[i];
-                // A check without KernelLock leaves a target with no wait object to the next check that holds it.
-                if (Packet.QueuedCompletion || (Packet.Target.Waitable == null && !KernelLockCovered) || !TryAcquireWaitEntry(Packet.Target, null, out _))
+                // A target with no wait object needs KernelLock.
+                if (Packet.QueuedCompletion || (Packet.Target.Waitable == null && !KernelLockCovered))
+                    continue;
+
+                // Reading the session can block under KernelLock.
+                if (Packet.Target.Waitable is RemoteProcessEndObject { EndLatched: false } && KernelLockCovered)
+                    continue;
+
+                if (!TryAcquireWaitEntry(Packet.Target, null, out _))
                     continue;
 
                 QueueWaitPacket(Packet);
@@ -1172,6 +1197,26 @@ namespace Brovan.Core.Emulation
             return false;
         }
 
+        private void ReserveWatchedObject(EmulatedThread Thread, SharedWait Wait)
+        {
+            if (Wait.CancelRequested || Wait.Completed)
+                return;
+
+            foreach (int Local in Wait.Watched)
+            {
+                ref readonly WaitEntry Entry = ref Wait.Objects[Local];
+                if (!KernelLockCovered && Entry.Waitable is null or WinIoCompletion or WinWorkerFactory)
+                    continue;
+                if (Entry.Waitable is RemoteProcessEndObject { EndLatched: false } || !TryAcquireWaitEntry(Entry, Thread, out NTSTATUS Acquired))
+                    continue;
+
+                Wait.ReserveLocal(Local, Acquired);
+                SharedObjectClient.RequestCancel(Wait);
+                WakeSignal.Bump();
+                return;
+            }
+        }
+
         internal bool TrySatisfyThreadWait(EmulatedThread Thread, long Now)
         {
             if (Thread == null || !Thread.WaitActive)
@@ -1208,6 +1253,9 @@ namespace Brovan.Core.Emulation
                 case WindowsWaitKind.IoRequest:
                     if (!State.IoRequest.Completed)
                     {
+                        if (State.IoRequest is SharedWait { Watched: not null } Wait)
+                            ReserveWatchedObject(Thread, Wait);
+
                         if (!IsDeadlineExpired(Thread.WaitDeadline, Now))
                             return false;
 

@@ -91,7 +91,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (Existing != null)
             {
                 AccessMask Granted = (AccessMask)(uint)DesiredAccess;
-                NTSTATUS Allowed = ObjectSecurity.CheckOpen(Instance, HandleType.SectionHandle, ObjectSecurity.Find(Instance, Existing), ref Granted);
+                NTSTATUS Allowed = ObjectSecurity.CheckOpen(NtQueryInformationToken.EffectiveToken(Instance), HandleType.SectionHandle, ObjectSecurity.Find(Instance, Existing), ref Granted);
                 if (Allowed != NTSTATUS.STATUS_SUCCESS)
                     return Allowed;
 
@@ -115,9 +115,6 @@ namespace Brovan.Core.Emulation.OS.Windows
             // A pagefile section with a name of the session keeps its memory where every member can map it.
             if (FileHandle == 0 && !IsImage && (AllocationAttributes & SEC_RESERVE) == 0)
             {
-                if (Size > uint.MaxValue)
-                    return NTSTATUS.STATUS_NO_MEMORY;
-
                 SharedDisposition Disposition = (ObjectAttributes & WinSysHelper.OBJ_OPENIF) != 0 ? SharedDisposition.OpenIf : SharedDisposition.Create;
                 return SharedObjectClient.CreateOrOpenSection(Instance, FullName, ObjectAttributes, Disposition, Size, SectionPageProtection, AllocationAttributes,
                     Descriptor, (AccessMask)(uint)DesiredAccess, SectionHandlePtr);

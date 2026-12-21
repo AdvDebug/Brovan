@@ -20,7 +20,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         private const string TableFileName = "processes.bin";
 
         // Builds that disagree on the session files never share a session.
-        private const string ProtocolSuffix = "-m12";
+        private const string ProtocolSuffix = "-m13";
 
         private const int SlotSize = 256;
         private const int TableSize = SlotCount * SlotSize;
@@ -2307,11 +2307,11 @@ namespace Brovan.Core.Emulation.OS.Windows
         }
     }
 
-    // On Android, and for lasting memory on Linux, a session file backs the memory, so the header page counts its holders.
     internal sealed unsafe class GuestSharedMemory : IDisposable
     {
         private const uint Magic = 0x4D535642;
         private const int MagicOffset = 0x00;
+        private const int RecordOffset = 0x04;
         private const int SizeOffset = 0x08;
         private const int HoldersOffset = 0x10;
         private const int HolderSlots = 64;
@@ -2326,8 +2326,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         private int Slot = -1;
         private readonly bool InSessionFile;
 
-        // A mapping name on Windows, a session file on Android. On Linux a /proc descriptor path, which opens only while
-        // its maker runs, or a session file for lasting memory.
+        // Windows uses a mapping name, Android a session file, Linux a /proc fd path or a session file for lasting memory.
         internal string Location { get; }
 
         internal IntPtr Pointer => (IntPtr)(Base + HeaderBytes);
@@ -2387,7 +2386,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             GuestSharedMemory Memory;
             if (GeneralHelper.IsWindows)
                 Memory = OpenNamedMapping(Location, Length);
-            else if (Brovan.Android.AndroidHost.IsActive || Location.EndsWith(SectionExtension, StringComparison.Ordinal))
+            else if (Brovan.Android.AndroidHost.IsActive || IsSessionFile(Location))
                 Memory = OpenSessionFile(Location, Length);
             else
                 Memory = OpenAnonymousFile(Location, Length);
@@ -2423,13 +2422,20 @@ namespace Brovan.Core.Emulation.OS.Windows
         [SupportedOSPlatform("windows")]
         private static GuestSharedMemory OpenNamedMapping(string Name, long Length)
         {
+            MemoryMappedFile Mapping = OpenNamedMappingHandle(Name);
+            return Mapping == null ? null : Wrap(Name, null, Mapping, Length, false);
+        }
+
+        [SupportedOSPlatform("windows")]
+        internal static MemoryMappedFile OpenNamedMappingHandle(string Name)
+        {
             string Prefix = MappingNamePrefix;
             if (!Name.StartsWith(Prefix, StringComparison.Ordinal) || Name.Length != Prefix.Length + 32 || !Guid.TryParseExact(Name.AsSpan(Prefix.Length), "N", out _))
                 return null;
 
             try
             {
-                return Wrap(Name, null, MemoryMappedFile.OpenExisting(Name, MemoryMappedFileRights.ReadWrite), Length, false);
+                return MemoryMappedFile.OpenExisting(Name, MemoryMappedFileRights.ReadWrite);
             }
             catch (Exception Error) when (Error is IOException || Error is UnauthorizedAccessException)
             {
@@ -2532,17 +2538,27 @@ namespace Brovan.Core.Emulation.OS.Windows
             return null;
         }
 
+        internal static bool IsSessionFile(string Location) => Location.EndsWith(SectionExtension, StringComparison.Ordinal);
+
+        // The record keeps the file across a handover, even when no member has a view.
+        internal static bool SetRecordHold(string Location, bool Held)
+        {
+            using GuestSharedMemory Header = OpenSessionFile(Location, HeaderBytes);
+            if (Header == null || Header.Mapping.ReadUInt32(MagicOffset) != Magic)
+                return false;
+
+            Header.Mapping.WriteUInt32(RecordOffset, Held ? 1u : 0u);
+            return true;
+        }
+
         private static GuestSharedMemory OpenSessionFile(string Location, long Length)
         {
-            if (!Location.EndsWith(SectionExtension, StringComparison.Ordinal))
-                return null;
-
-            string Full = Path.GetFullPath(Location);
             string Root = Path.GetFullPath(SectionDirectory) + Path.DirectorySeparatorChar;
-            if (!Full.StartsWith(Root, StringComparison.Ordinal))
+            if (!Location.StartsWith(Root, StringComparison.Ordinal) || Location.Length != Root.Length + 32 + SectionExtension.Length
+                || !IsSessionFile(Location) || !Guid.TryParseExact(Location.AsSpan(Root.Length, 32), "N", out _))
                 return null;
 
-            return MapSessionFile(Full, Length);
+            return MapSessionFile(Location, Length);
         }
 
         private static GuestSharedMemory MapSessionFile(string Location, long Length)
@@ -2551,7 +2567,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             try
             {
                 FileStream = new FileStream(Location, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite | FileShare.Delete);
-                if (FileStream.Length != Length)
+                if (Length == HeaderBytes ? FileStream.Length <= HeaderBytes : FileStream.Length != Length)
                 {
                     FileStream.Dispose();
                     return null;
@@ -2602,7 +2618,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (InSessionFile)
             {
                 SessionHolders.Release(Base + HoldersOffset, Slot);
-                Last = !SessionHolders.HasLive(Base + HoldersOffset, HolderSlots, false);
+                Last = Mapping.ReadUInt32(RecordOffset) == 0 && !SessionHolders.HasLive(Base + HoldersOffset, HolderSlots, false);
             }
 
             Mapping.Dispose();

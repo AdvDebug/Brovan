@@ -1853,6 +1853,8 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         internal RemoteProcessEndObject(RemoteGuestProcess Process) => this.Process = Process;
 
+        internal bool EndLatched => Process.EndLatched;
+
         // The end of another emulator's process is polled, so a wait on it is checked on every scan.
         internal override bool IsPolled => true;
 
@@ -2640,9 +2642,27 @@ namespace Brovan.Core.Emulation.OS.Windows
             return true;
         }
 
-        // For code that keeps the event and sets it later through SetState. A local event stays local from here on, and a
-        // shared one stays shared.
-        internal void MarkKept() => TryMarkUsedLocally();
+        private int Producers;
+
+        internal void MarkKept()
+        {
+            if (TryMarkUsedLocally())
+                return;
+
+            using RankedLock.Scope StateScope = EnterStateScope();
+            if (++Producers == 1)
+                SharedObjectClient.QueueEventChange(this, _shared, SessionOperation.ObjectKeepEvent);
+        }
+
+        internal void ReleaseKept()
+        {
+            if (_shared == null)
+                return;
+
+            using RankedLock.Scope StateScope = EnterStateScope();
+            if (--Producers == 0)
+                SharedObjectClient.QueueEventChange(this, _shared, SessionOperation.ObjectDropEvent);
+        }
 
         // The record at the home that keeps the state of this event. Set once, under the state lock, and never cleared.
         private volatile SharedEventKey _shared;
@@ -2698,6 +2718,7 @@ namespace Brovan.Core.Emulation.OS.Windows
     {
         public string Name;
         public int MaximumCount;
+        internal int ReservedCount;
 
         private int Count;
 
@@ -2717,7 +2738,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         public void ReleaseUpToMaximum(int ReleaseCount)
         {
             using RankedLock.Scope StateScope = EnterStateScope();
-            CurrentCount = (int)Math.Min((long)Count + ReleaseCount, MaximumCount);
+            CurrentCount = (int)Math.Min((long)Count + ReleaseCount, MaximumCount - ReservedCount);
         }
 
         // The record at the home that keeps the count of a named semaphore of the session. Set before the first handle and

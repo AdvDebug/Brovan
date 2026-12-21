@@ -34,14 +34,21 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
     {
         internal WinEvent Start;
         internal WinEvent Finish;
-        private bool Started;
+
+        internal override void Retire(BinaryEmulator Instance) => Discard(Instance);
+
+        internal override void Discard(BinaryEmulator Instance)
+        {
+            Start?.ReleaseKept();
+            Start = null;
+        }
 
         internal override bool TryRun(BinaryEmulator Instance)
         {
-            if (!Started)
+            if (Start != null)
             {
-                Started = true;
-                Start?.SetState(true);
+                Start.SetState(true);
+                Discard(Instance);
             }
 
             if (Finish == null)
@@ -138,6 +145,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
         internal void Hold()
         {
+            Event?.MarkKept();
             Source.AddReference();
             Destination.AddReference();
             Surface?.Reference();
@@ -147,6 +155,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         {
             DxgkProcess Process = Instance.WinHelper.DxgkProcess;
             DropSubRects(Process);
+            Event?.ReleaseKept();
             Source.Release(Instance, Process);
             Destination.Release(Instance, Process);
             Surface?.Unreference(Instance);
