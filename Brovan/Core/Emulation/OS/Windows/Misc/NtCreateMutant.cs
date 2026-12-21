@@ -33,7 +33,8 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (Existing == null && SharedObjectClient.Covers(Instance, Name))
             {
                 SharedDisposition Disposition = (Attributes & WinSysHelper.OBJ_OPENIF) != 0 ? SharedDisposition.OpenIf : SharedDisposition.Create;
-                return SharedObjectClient.CreateOrOpen(Instance, Name!, Attributes, Disposition, InitialOwner, Permissions, MutantHandlePtr);
+                return SharedObjectClient.CreateOrOpen(Instance, SharedObjectKind.Mutex, Name!, Attributes, Disposition, new SharedCreation(InitialOwner), Permissions,
+                    MutantHandlePtr);
             }
 
             WinHandle Handle;

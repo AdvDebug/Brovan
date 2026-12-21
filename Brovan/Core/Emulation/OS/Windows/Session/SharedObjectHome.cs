@@ -30,6 +30,14 @@ namespace Brovan.Core.Emulation.OS.Windows
         internal const uint StateLost = 3;
 
         private const int CreateHeaderBytes = 16;
+        private const byte CreateIgnoreCase = 1;
+        private const byte CreateInitialOwner = 2;
+        private const byte CreateManualReset = 4;
+        private const byte CreateSignaled = 8;
+
+        // The record, its reservation and the table epoch, then the mode of an event, which the proxy of an opener needs.
+        internal const int OpenAnswerBytes = 32;
+        internal const int OpenAnswerManualReset = 24;
         private const int ResultBytes = 20;
 
         private static readonly object Sync = new();
@@ -397,27 +405,31 @@ namespace Brovan.Core.Emulation.OS.Windows
             {
                 case SessionOperation.ObjectCreateOrOpen:
                 {
-                    if (!TryReadName(Body, out SharedObjectKind Kind, out SharedDisposition Disposition, out bool IgnoreCase, out bool InitialOwner, out string Name,
-                            out string? Shadow))
+                    if (!TryReadName(Body, out SharedObjectKind Kind, out SharedDisposition Disposition, out bool IgnoreCase, out SharedCreation Creation,
+                            out string Name, out string? Shadow))
                         return NTSTATUS.STATUS_INVALID_PARAMETER;
 
-                    NTSTATUS Status = Table.CreateOrOpen(Caller, ThreadSequence, Kind, Name, IgnoreCase, Disposition, InitialOwner, out int Created,
-                        out uint CreatedGeneration, out ulong Reservation);
+                    if (Output.Length < OpenAnswerBytes)
+                        return NTSTATUS.STATUS_BUFFER_TOO_SMALL;
+
+                    NTSTATUS Status = Table.CreateOrOpen(Caller, ThreadSequence, Kind, Name, IgnoreCase, Disposition, Creation, out SharedObjectTable.Record? Found,
+                        out ulong Reservation);
                     if (Status == NTSTATUS.STATUS_OBJECT_NAME_NOT_FOUND && Shadow != null && Disposition == SharedDisposition.Open)
                     {
-                        Status = Table.CreateOrOpen(Caller, ThreadSequence, Kind, Shadow, IgnoreCase, Disposition, InitialOwner, out Created, out CreatedGeneration,
-                            out Reservation);
+                        Status = Table.CreateOrOpen(Caller, ThreadSequence, Kind, Shadow, IgnoreCase, Disposition, Creation, out Found, out Reservation);
                         Result = 1;
                     }
 
-                    if (Output.Length < 24)
-                        return NTSTATUS.STATUS_BUFFER_TOO_SMALL;
-
-                    BinaryPrimitives.WriteInt32LittleEndian(Output, Created);
-                    BinaryPrimitives.WriteUInt32LittleEndian(Output.Slice(4), CreatedGeneration);
-                    BinaryPrimitives.WriteUInt64LittleEndian(Output.Slice(8), Reservation);
+                    Output.Slice(0, OpenAnswerBytes).Clear();
                     BinaryPrimitives.WriteUInt64LittleEndian(Output.Slice(16), Table.Epoch);
-                    OutputLength = 24;
+                    OutputLength = OpenAnswerBytes;
+                    if (Found == null)
+                        return Status;
+
+                    BinaryPrimitives.WriteInt32LittleEndian(Output, Found.Id);
+                    BinaryPrimitives.WriteUInt32LittleEndian(Output.Slice(4), Found.Generation);
+                    BinaryPrimitives.WriteUInt64LittleEndian(Output.Slice(8), Reservation);
+                    Output[OpenAnswerManualReset] = Found.ManualReset ? (byte)1 : (byte)0;
                     return Status;
                 }
 
@@ -700,8 +712,8 @@ namespace Brovan.Core.Emulation.OS.Windows
         internal static int NameSize(string Name, string? Shadow) => CreateHeaderBytes + Name.Length * 2 + (Shadow?.Length ?? 0) * 2;
 
         // The shadow name is the second place an open looks, as ObpLookupObjectName does.
-        internal static int EncodeName(Span<byte> Destination, SharedObjectKind Kind, SharedDisposition Disposition, bool IgnoreCase, bool InitialOwner, string Name,
-            string? Shadow)
+        internal static int EncodeName(Span<byte> Destination, SharedObjectKind Kind, SharedDisposition Disposition, bool IgnoreCase, in SharedCreation Creation,
+            string Name, string? Shadow)
         {
             int Needed = NameSize(Name, Shadow);
             if (Destination.Length < Needed)
@@ -710,7 +722,8 @@ namespace Brovan.Core.Emulation.OS.Windows
             Destination.Slice(0, CreateHeaderBytes).Clear();
             Destination[0] = (byte)Kind;
             Destination[1] = (byte)Disposition;
-            Destination[2] = (byte)((IgnoreCase ? 1 : 0) | (InitialOwner ? 2 : 0));
+            Destination[2] = (byte)((IgnoreCase ? CreateIgnoreCase : 0) | (Creation.InitialOwner ? CreateInitialOwner : 0)
+                | (Creation.ManualReset ? CreateManualReset : 0) | (Creation.Signaled ? CreateSignaled : 0));
             BinaryPrimitives.WriteInt32LittleEndian(Destination.Slice(4), Name.Length * 2);
             BinaryPrimitives.WriteInt32LittleEndian(Destination.Slice(8), (Shadow?.Length ?? 0) * 2);
             Encoding.Unicode.GetBytes(Name, Destination.Slice(CreateHeaderBytes));
@@ -853,12 +866,12 @@ namespace Brovan.Core.Emulation.OS.Windows
         internal const int ResultSize = ResultBytes;
 
         private static bool TryReadName(ReadOnlySpan<byte> Body, out SharedObjectKind Kind, out SharedDisposition Disposition, out bool IgnoreCase,
-            out bool InitialOwner, out string Name, out string? Shadow)
+            out SharedCreation Creation, out string Name, out string? Shadow)
         {
             Kind = SharedObjectKind.None;
             Disposition = SharedDisposition.Open;
             IgnoreCase = false;
-            InitialOwner = false;
+            Creation = default;
             Name = string.Empty;
             Shadow = null;
             if (Body.Length < CreateHeaderBytes)
@@ -873,12 +886,12 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             Kind = (SharedObjectKind)Body[0];
             Disposition = (SharedDisposition)Body[1];
-            IgnoreCase = (Body[2] & 1) != 0;
-            InitialOwner = (Body[2] & 2) != 0;
+            IgnoreCase = (Body[2] & CreateIgnoreCase) != 0;
+            Creation = new SharedCreation((Body[2] & CreateInitialOwner) != 0, (Body[2] & CreateManualReset) != 0, (Body[2] & CreateSignaled) != 0);
             Name = Encoding.Unicode.GetString(Body.Slice(CreateHeaderBytes, Bytes));
             if (ShadowBytes != 0)
                 Shadow = Encoding.Unicode.GetString(Body.Slice(CreateHeaderBytes + Bytes, ShadowBytes));
-            return Kind == SharedObjectKind.Mutex && Disposition <= SharedDisposition.Open;
+            return Kind is SharedObjectKind.Mutex or SharedObjectKind.Event && Disposition <= SharedDisposition.Open;
         }
 
         internal static bool TryReadObjects(ReadOnlySpan<byte> Body, out bool All, out ulong Sequence, out long Deadline, out SharedElement[] Objects)

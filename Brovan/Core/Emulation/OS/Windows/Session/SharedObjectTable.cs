@@ -55,6 +55,9 @@ namespace Brovan.Core.Emulation.OS.Windows
 
     internal delegate bool SharedEndReader(ReadOnlySpan<SharedObjectTable.QueuedWait> Waits);
 
+    // The state a create gives a new record. An open, and a create that finds the name, leave the record as it is.
+    internal readonly record struct SharedCreation(bool InitialOwner = false, bool ManualReset = false, bool Signaled = false);
+
     internal readonly record struct SharedMutexState(int CurrentCount, bool OwnedByCaller, bool Abandoned, uint OwnerProcessId, uint OwnerThreadId);
 
     /// <summary>
@@ -164,7 +167,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             NextReservation = ResultBase;
         }
 
-        private const int SaveVersion = 5;
+        private const int SaveVersion = 6;
         private const int MaxSavedNameChars = 0x8000;
         private const byte SavedNamePresent = 1;
         private const byte SavedIndexed = 2;
@@ -183,7 +186,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 if (Each == null)
                     continue;
 
-                bool Named = Each.Kind == SharedObjectKind.Mutex;
+                bool Named = Each.Name.Length != 0;
                 Writer.Write(Each.Generation);
                 Writer.Write((byte)Each.Kind);
                 Writer.Write((byte)((Named ? SavedNamePresent : 0) | (Each.Indexed ? SavedIndexed : 0)));
@@ -344,10 +347,10 @@ namespace Brovan.Core.Emulation.OS.Windows
                 Each.Indexed = (Flags & SavedIndexed) != 0;
                 Each.Name = Named ? Reader.ReadString() : string.Empty;
 
-                // A mutex keeps its name after the name left the index. An event has no name and no index entry.
+                // A record keeps its name after the name left the index. A record with no name has no index entry.
                 bool IsMutex = Each.Kind == SharedObjectKind.Mutex;
-                if ((!IsMutex && Each.Kind != SharedObjectKind.Event) || (Flags & ~(SavedNamePresent | SavedIndexed)) != 0 || Named != IsMutex
-                    || (Each.Indexed && !IsMutex) || Each.Name.Length > MaxSavedNameChars)
+                if ((!IsMutex && Each.Kind != SharedObjectKind.Event) || (Flags & ~(SavedNamePresent | SavedIndexed)) != 0 || Named != (Each.Name.Length != 0)
+                    || (Each.Indexed && !Named) || Each.Name.Length > MaxSavedNameChars)
                     return null;
 
                 Each.Reservations = Reader.ReadInt32();
@@ -603,20 +606,23 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         // NT order: the type first, then the collision.
         internal NTSTATUS CreateOrOpen(in SharedOwner Caller, ulong ThreadSequence, SharedObjectKind Kind, string Name, bool IgnoreCase,
-            SharedDisposition Disposition, bool InitialOwner, out int Id, out uint Generation, out ulong Reservation)
+            SharedDisposition Disposition, in SharedCreation Creation, out Record? Found, out ulong Reservation)
         {
-            Id = 0;
-            Generation = 0;
             Reservation = 0;
 
             NTSTATUS Status = NTSTATUS.STATUS_SUCCESS;
-            Record? Found = Find(Name, IgnoreCase);
+            Found = Find(Name, IgnoreCase);
             if (Found != null)
             {
-                if (Found.Kind != Kind)
-                    return NTSTATUS.STATUS_OBJECT_TYPE_MISMATCH;
-                if (Disposition == SharedDisposition.Create)
-                    return NTSTATUS.STATUS_OBJECT_NAME_COLLISION;
+                NTSTATUS Refusal = Found.Kind != Kind ? NTSTATUS.STATUS_OBJECT_TYPE_MISMATCH
+                    : Disposition == SharedDisposition.Create ? NTSTATUS.STATUS_OBJECT_NAME_COLLISION
+                    : NTSTATUS.STATUS_SUCCESS;
+                if (Refusal != NTSTATUS.STATUS_SUCCESS)
+                {
+                    Found = null;
+                    return Refusal;
+                }
+
                 if (Disposition == SharedDisposition.OpenIf)
                     Status = NTSTATUS.STATUS_OBJECT_NAME_EXISTS;
             }
@@ -626,7 +632,12 @@ namespace Brovan.Core.Emulation.OS.Windows
                     return NTSTATUS.STATUS_OBJECT_NAME_NOT_FOUND;
 
                 Found = Allocate(Kind, Name, Indexed: true);
-                if (InitialOwner)
+                if (Kind == SharedObjectKind.Event)
+                {
+                    Found.ManualReset = Creation.ManualReset;
+                    Found.Signaled = Creation.Signaled;
+                }
+                else if (Creation.InitialOwner)
                 {
                     Found.Owner = Caller;
                     Found.OwnerSequence = ThreadSequence;
@@ -637,14 +648,12 @@ namespace Brovan.Core.Emulation.OS.Windows
             Reservation = ++NextReservation;
             Reserved[Reservation] = (Caller.Member, Found);
             Found.Reservations++;
-            Id = Found.Id;
-            Generation = Found.Generation;
             return Status;
         }
 
         internal SharedObjectKind LookupKind(string Name, bool IgnoreCase) => Find(Name, IgnoreCase)?.Kind ?? SharedObjectKind.None;
 
-        // An event has no name, so only a member that holds it reaches it.
+        // An event with no name, which only a member that holds it reaches.
         internal void CreateEvent(in MemberIncarnation Creator, bool ManualReset, bool Signaled, out int Id, out uint Generation)
         {
             Record Created = Allocate(SharedObjectKind.Event, string.Empty, Indexed: false);
@@ -1403,7 +1412,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             return WasAbandoned;
         }
 
-        // A record with no name, an event or a mutex that its creator shared, is reached only through a hold. A mutex with
+        // A record with no name, an event or a mutex that its creator shared, is reached only through a hold. A record with
         // a name is reached through the name, also before the open that found it is committed.
         private static bool Reaches(Record Found, in MemberIncarnation Member) => Found.Name.Length != 0 || Found.Holders.Contains(Member);
 

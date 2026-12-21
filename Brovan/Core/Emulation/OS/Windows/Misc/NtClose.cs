@@ -61,9 +61,9 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (Instance.WinHelper.MayNotClose(Handle))
                 return NTSTATUS.STATUS_HANDLE_NOT_CLOSABLE;
 
-            WinSharedMutex? Proxy = Instance.WinHelper.HandleManager.GetObjectByHandle(Handle) as WinSharedMutex;
+            IHandleObject? Closed = Instance.WinHelper.HandleManager.GetObjectByHandle(Handle);
             Instance.WinHelper.CloseHandle(Handle);
-            if (Proxy != null && SharedObjectClient.TakeClose(Proxy) is SharedObjectCall Closing && !Closing.Completed)
+            if (Closed != null && SharedObjectClient.TakeClose(Closed) is SharedObjectCall Closing && !Closing.Completed)
             {
                 Instance.WinHelper.ParkForIoRequest(Closing);
                 return NTSTATUS.STATUS_PENDING;

@@ -118,7 +118,6 @@ namespace Brovan.Core.Emulation.OS.Windows
     internal static class SharedObjectClient
     {
         private const int CallerBytes = 8;
-        private const int OpenAnswerBytes = 24;
         private const int CollectResults = 64;
 
         // A lost ring costs a wait at most this long.
@@ -169,7 +168,11 @@ namespace Brovan.Core.Emulation.OS.Windows
         private static uint _checks;
         private const uint ClaimEveryChecks = 20;
         private static ulong _knownEpoch;
-        private static readonly Dictionary<WinSharedMutex, SharedObjectCall> Closing = new Dictionary<WinSharedMutex, SharedObjectCall>();
+        private static readonly Dictionary<IHandleObject, SharedObjectCall> Closing = new Dictionary<IHandleObject, SharedObjectCall>();
+
+        // The proxies of the named records that are no mutex. Each one is in the name table of this process until its last
+        // handle closes or its table is lost.
+        private static readonly List<IHandleObject> NamedProxies = new List<IHandleObject>();
         private static volatile bool _endsDue;
         private static readonly List<EmulatedThread> EndedThreads = new List<EmulatedThread>();
 
@@ -203,31 +206,31 @@ namespace Brovan.Core.Emulation.OS.Windows
             => FullName.Length > Directory.Length + 1 && FullName[Directory.Length] == '\\' && FullName.StartsWith(Directory, StringComparison.OrdinalIgnoreCase);
 
         /// <summary>
-        /// Creates or opens a shared mutex. The answer installs the proxy and writes the handle. Parks the caller behind an
-        /// earlier create or open of the same name.
+        /// Creates or opens a shared mutex or a named event. The answer installs the proxy and writes the handle. Parks the
+        /// caller behind an earlier create or open of the same name.
         /// </summary>
-        internal static NTSTATUS CreateOrOpen(BinaryEmulator Instance, string FullName, uint Attributes, SharedDisposition Disposition, bool InitialOwner,
-            AccessMask Access, ulong HandlePtr)
+        internal static NTSTATUS CreateOrOpen(BinaryEmulator Instance, SharedObjectKind Kind, string FullName, uint Attributes, SharedDisposition Disposition,
+            in SharedCreation Creation, AccessMask Access, ulong HandlePtr)
         {
             if (TryWaitForName(Instance, FullName, out NTSTATUS Parked))
                 return Parked;
 
             string? Shadow = Disposition == SharedDisposition.Open ? SharedShadow(Instance, FullName) : null;
-            if (!TryEncodeName(Instance, SharedObjectKind.Mutex, Disposition, Attributes, InitialOwner, FullName, ref Shadow, out byte[] Input))
+            if (!TryEncodeName(Instance, Kind, Disposition, Attributes, Creation, FullName, ref Shadow, out byte[] Input))
                 return NTSTATUS.STATUS_INSUFFICIENT_RESOURCES;
 
             // A thread that may own a shared mutex tells the home when it ends, also when the answer never arrives.
-            if (InitialOwner && Instance.CurrentThread != null)
+            if (Creation.InitialOwner && Instance.CurrentThread != null)
                 WinEmulatedThread.GetState(Instance.CurrentThread).UsesSharedObjects = true;
 
             ObjectHandleFlags Flags = WinSysHelper.NewHandleFlagsOf(Attributes);
             BeginName(FullName);
-            return RemoteCalls.Start(Instance, new SharedObjectCall(SessionOperation.ObjectCreateOrOpen, CreationSequenceOf(Instance.CurrentThread), 0, Input, OpenAnswerBytes,
-                (Instance, Call, Status, Result, Answer) =>
+            return RemoteCalls.Start(Instance, new SharedObjectCall(SessionOperation.ObjectCreateOrOpen, CreationSequenceOf(Instance.CurrentThread), 0, Input,
+                SharedObjectHome.OpenAnswerBytes, (Instance, Call, Status, Result, Answer) =>
                 {
                     try
                     {
-                        return Install(Instance, Call, Status, Result == 1 ? Shadow! : FullName, Access, Flags, HandlePtr, Answer);
+                        return Install(Instance, Call, Status, Kind, Result == 1 ? Shadow! : FullName, Access, Flags, HandlePtr, Answer);
                     }
                     finally
                     {
@@ -237,7 +240,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         }
 
         /// <summary>
-        /// Runs a local create or open of another kind once the home says no shared mutex has the name.
+        /// Runs a local create or open of a kind the home does not keep once the home says no record has the name.
         /// <paramref name="Local"/> runs under the KernelLock hold that took the answer, before the name is free again.
         /// </summary>
         internal static NTSTATUS CheckKind(BinaryEmulator Instance, string FullName, uint Attributes, bool Open, Func<NTSTATUS> Local)
@@ -246,7 +249,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return Parked;
 
             string? Shadow = Open ? SharedShadow(Instance, FullName) : null;
-            if (!TryEncodeName(Instance, SharedObjectKind.Mutex, SharedDisposition.Open, Attributes, false, FullName, ref Shadow, out byte[] Input))
+            if (!TryEncodeName(Instance, SharedObjectKind.Mutex, SharedDisposition.Open, Attributes, default, FullName, ref Shadow, out byte[] Input))
                 return NTSTATUS.STATUS_INSUFFICIENT_RESOURCES;
 
             BeginName(FullName);
@@ -258,7 +261,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                         if (Status != NTSTATUS.STATUS_SUCCESS || Call.CallerGone)
                             return Status;
 
-                        return (SharedObjectKind)Result == SharedObjectKind.Mutex ? NTSTATUS.STATUS_OBJECT_TYPE_MISMATCH : Local();
+                        return (SharedObjectKind)Result != SharedObjectKind.None ? NTSTATUS.STATUS_OBJECT_TYPE_MISMATCH : Local();
                     }
                     finally
                     {
@@ -282,30 +285,34 @@ namespace Brovan.Core.Emulation.OS.Windows
                 }));
 
         // The last local handle closed. The proxy leaves this process, and the home drops its holder after every earlier request.
-        internal static void Closed(BinaryEmulator Instance, WinSharedMutex Proxy)
-        {
-            SharedObjectCall Call = new SharedObjectCall(SessionOperation.ObjectClose, (uint)Proxy.RecordId, Proxy.RecordGeneration,
-                Request(Instance, 0, out _), 0, (_, _, _, _, _) =>
-                {
-                    Closing.Remove(Proxy);
-                    return NTSTATUS.STATUS_SUCCESS;
-                });
-            Closing[Proxy] = Call;
-            RemoteCalls.Post(Instance, Call);
-        }
+        internal static void Closed(BinaryEmulator Instance, WinSharedMutex Proxy) => PostNamedClose(Instance, Proxy, Proxy.RecordId, Proxy.RecordGeneration);
 
-        // A shared event has no name, so the close does not wait for the answer. A handle that arrived after the removal
+        // The close of a shared event with no name does not wait for the answer. A handle that arrived after the removal
         // keeps the hold for its own last close.
         internal static void Closed(BinaryEmulator Instance, WinEvent Event)
         {
             if (Event.Shared is not SharedEventKey Key || Instance.WinHelper.HandleManager.HasHandleToObject(Event))
                 return;
 
-            RemoteCalls.Post(Instance, new SharedObjectCall(SessionOperation.ObjectClose, (uint)Key.RecordId, Key.RecordGeneration, Request(Instance, 0, out _), 0, Ignore));
+            if (NamedProxies.Remove(Event))
+                PostNamedClose(Instance, Event, Key.RecordId, Key.RecordGeneration);
+            else
+                RemoteCalls.Post(Instance, new SharedObjectCall(SessionOperation.ObjectClose, (uint)Key.RecordId, Key.RecordGeneration, Request(Instance, 0, out _), 0, Ignore));
+        }
+
+        private static void PostNamedClose(BinaryEmulator Instance, IHandleObject Proxy, int Id, uint Generation)
+        {
+            SharedObjectCall Call = new SharedObjectCall(SessionOperation.ObjectClose, (uint)Id, Generation, Request(Instance, 0, out _), 0, (_, _, _, _, _) =>
+            {
+                Closing.Remove(Proxy);
+                return NTSTATUS.STATUS_SUCCESS;
+            });
+            Closing[Proxy] = Call;
+            RemoteCalls.Post(Instance, Call);
         }
 
         // NT: the name is gone when NtClose of the last handle returns, so the syscall parks until the home drops the holder.
-        internal static SharedObjectCall? TakeClose(WinSharedMutex Proxy) => Closing.Remove(Proxy, out SharedObjectCall? Call) ? Call : null;
+        internal static SharedObjectCall? TakeClose(IHandleObject Proxy) => Closing.Remove(Proxy, out SharedObjectCall? Call) ? Call : null;
 
         // Runs under SchedulerLock, where a thread end is published. The pump tells the home under KernelLock.
         internal static void QueueThreadEnd(EmulatedThread Thread, WindowsThreadState State)
@@ -403,6 +410,15 @@ namespace Brovan.Core.Emulation.OS.Windows
                     Instance.WinHelper.RemoveNamedObject(Proxy);
                 }
             }
+
+            for (int Index = NamedProxies.Count - 1; Index >= 0; Index--)
+            {
+                if (TryGetKey(NamedProxies[Index], out SharedEventKey Key) && Key.TableEpoch != Epoch)
+                {
+                    Instance.WinHelper.RemoveNamedObject(NamedProxies[Index]);
+                    NamedProxies.RemoveAt(Index);
+                }
+            }
         }
 
         internal static int CountShared(WindowsThreadState State)
@@ -474,7 +490,8 @@ namespace Brovan.Core.Emulation.OS.Windows
             return true;
         }
 
-        // NT: EVENT_TYPE SynchronizationEvent.
+        // NT: EVENT_TYPE NotificationEvent and SynchronizationEvent.
+        private const uint ManualResetEvent = 0;
         private const uint AutoResetEvent = 1;
 
         // The home applies the deadline, so the thread parks without one.
@@ -1043,13 +1060,13 @@ namespace Brovan.Core.Emulation.OS.Windows
             return true;
         }
 
-        private static NTSTATUS Install(BinaryEmulator Instance, SharedObjectCall Call, NTSTATUS Status, string Name, AccessMask Access, ObjectHandleFlags Flags, ulong HandlePtr,
-            ReadOnlySpan<byte> Answer)
+        private static NTSTATUS Install(BinaryEmulator Instance, SharedObjectCall Call, NTSTATUS Status, SharedObjectKind Kind, string Name, AccessMask Access,
+            ObjectHandleFlags Flags, ulong HandlePtr, ReadOnlySpan<byte> Answer)
         {
             if (Status != NTSTATUS.STATUS_SUCCESS && Status != NTSTATUS.STATUS_OBJECT_NAME_EXISTS)
                 return Status;
 
-            if (Answer.Length < OpenAnswerBytes)
+            if (Answer.Length < SharedObjectHome.OpenAnswerBytes)
             {
                 Utils.LogError($"[SharedObjectClient] Open of {Name} answered {Answer.Length} bytes.");
                 return NTSTATUS.STATUS_UNSUCCESSFUL;
@@ -1070,6 +1087,20 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return Status;
             }
 
+            IHandleObject Proxy = Kind == SharedObjectKind.Event
+                ? EventProxy(Instance, Name, new SharedEventKey(Id, Generation, Epoch), Answer[SharedObjectHome.OpenAnswerManualReset] != 0)
+                : MutexProxy(Instance, Name, Id, Generation, Epoch);
+            WinHandle Handle = Instance.WinHelper.OpenObjectHandle(Proxy, Access, Flags);
+            PostReservation(Instance, SessionOperation.ObjectCommit, Reservation);
+            if (Instance.WinHelper.WritePointer(HandlePtr, Handle.Handle))
+                return Status;
+
+            Instance.WinHelper.CloseHandle(Handle.Handle);
+            return NTSTATUS.STATUS_ACCESS_VIOLATION;
+        }
+
+        private static WinSharedMutex MutexProxy(BinaryEmulator Instance, string Name, int Id, uint Generation, ulong Epoch)
+        {
             WinSharedMutex? Proxy = FindProxy(Instance, Id, Generation);
             if (Proxy == null)
             {
@@ -1078,13 +1109,23 @@ namespace Brovan.Core.Emulation.OS.Windows
                 Instance.WinHelper.AddNamedObject(Proxy);
             }
 
-            WinHandle Handle = Instance.WinHelper.OpenObjectHandle(Proxy, Access, Flags);
-            PostReservation(Instance, SessionOperation.ObjectCommit, Reservation);
-            if (Instance.WinHelper.WritePointer(HandlePtr, Handle.Handle))
-                return Status;
+            return Proxy;
+        }
 
-            Instance.WinHelper.CloseHandle(Handle.Handle);
-            return NTSTATUS.STATUS_ACCESS_VIOLATION;
+        // The event is the proxy of its record. The home keeps the state, so the event starts unsignalled here.
+        private static WinEvent EventProxy(BinaryEmulator Instance, string Name, SharedEventKey Key, bool ManualReset)
+        {
+            foreach (IHandleObject Each in NamedProxies)
+            {
+                if (Each is WinEvent { Shared: SharedEventKey Known } Found && Known.Names(Key))
+                    return Found;
+            }
+
+            WinEvent Proxy = new WinEvent { Name = Name, EventType = ManualReset ? ManualResetEvent : AutoResetEvent };
+            Proxy.TryShare(Key, out _);
+            Instance.WinHelper.AddNamedObject(Proxy);
+            NamedProxies.Add(Proxy);
+            return Proxy;
         }
 
         private static void PostReservation(BinaryEmulator Instance, SessionOperation Operation, ulong Reservation)
@@ -1096,7 +1137,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             return Covers(Instance, Shadow) ? Shadow : null;
         }
 
-        private static bool TryEncodeName(BinaryEmulator Instance, SharedObjectKind Kind, SharedDisposition Disposition, uint Attributes, bool InitialOwner,
+        private static bool TryEncodeName(BinaryEmulator Instance, SharedObjectKind Kind, SharedDisposition Disposition, uint Attributes, in SharedCreation Creation,
             string FullName, ref string? Shadow, out byte[] Input)
         {
             int Limit = GuestSessionMailbox.MaxPayloadBytes - CallerBytes;
@@ -1112,7 +1153,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             bool IgnoreCase = (Attributes & WinSysHelper.OBJ_CASE_INSENSITIVE) != 0;
             Input = Request(Instance, SharedObjectHome.NameSize(FullName, Shadow), out Span<byte> Body);
-            SharedObjectHome.EncodeName(Body, Kind, Disposition, IgnoreCase, InitialOwner, FullName, Shadow);
+            SharedObjectHome.EncodeName(Body, Kind, Disposition, IgnoreCase, Creation, FullName, Shadow);
             return true;
         }
 

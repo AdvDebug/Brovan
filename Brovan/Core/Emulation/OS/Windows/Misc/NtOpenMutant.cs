@@ -27,7 +27,8 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (!Instance.WinHelper.TryLookupNameForOpen(FullName, Attributes, out WinMutex? Mutex, out NTSTATUS Status))
             {
                 if (Status == NTSTATUS.STATUS_OBJECT_NAME_NOT_FOUND && SharedObjectClient.Covers(Instance, FullName))
-                    return SharedObjectClient.CreateOrOpen(Instance, FullName, Attributes, SharedDisposition.Open, false, (AccessMask)(uint)DesiredAccess, MutantHandlePtr);
+                    return SharedObjectClient.CreateOrOpen(Instance, SharedObjectKind.Mutex, FullName, Attributes, SharedDisposition.Open, default,
+                        (AccessMask)(uint)DesiredAccess, MutantHandlePtr);
 
                 return Status;
             }

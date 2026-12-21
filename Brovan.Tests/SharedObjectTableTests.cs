@@ -56,11 +56,11 @@ namespace Brovan.Tests
         private SharedElement Open(in SharedOwner Caller, SharedDisposition Disposition = SharedDisposition.OpenIf, bool Own = false,
             NTSTATUS Expected = NTSTATUS.STATUS_SUCCESS)
         {
-            NTSTATUS Status = _table.CreateOrOpen(Caller, SequenceOf(Caller), SharedObjectKind.Mutex, Name, true, Disposition, Own, out int Id,
-                out uint Generation, out ulong Reservation);
+            NTSTATUS Status = _table.CreateOrOpen(Caller, SequenceOf(Caller), SharedObjectKind.Mutex, Name, true, Disposition, new SharedCreation(Own),
+                out SharedObjectTable.Record Found, out ulong Reservation);
             Assert.Equal(Expected, Status);
             _table.Commit(Caller.Member, Reservation);
-            return new SharedElement(SharedObjectKind.Mutex, Id, Generation);
+            return new SharedElement(SharedObjectKind.Mutex, Found.Id, Found.Generation);
         }
 
         [Fact]
@@ -77,7 +77,7 @@ namespace Brovan.Tests
         {
             Open(ParentMain);
             Assert.Equal(NTSTATUS.STATUS_OBJECT_NAME_COLLISION,
-                _table.CreateOrOpen(ChildMain, SequenceOf(ChildMain), SharedObjectKind.Mutex, Name, true, SharedDisposition.Create, false, out _, out _, out _));
+                _table.CreateOrOpen(ChildMain, SequenceOf(ChildMain), SharedObjectKind.Mutex, Name, true, SharedDisposition.Create, default, out _, out _));
         }
 
         [Fact]
@@ -85,7 +85,7 @@ namespace Brovan.Tests
         {
             Open(ParentMain);
             Assert.Equal(NTSTATUS.STATUS_OBJECT_NAME_NOT_FOUND,
-                _table.CreateOrOpen(ChildMain, SequenceOf(ChildMain), SharedObjectKind.Mutex, Name.ToUpperInvariant(), false, SharedDisposition.Open, false, out _, out _, out _));
+                _table.CreateOrOpen(ChildMain, SequenceOf(ChildMain), SharedObjectKind.Mutex, Name.ToUpperInvariant(), false, SharedDisposition.Open, default, out _, out _));
             Assert.Equal(SharedObjectKind.Mutex, _table.LookupKind(Name.ToUpperInvariant(), true));
         }
 
@@ -422,9 +422,10 @@ namespace Brovan.Tests
         public void WaitAllTakesAllOrNothing()
         {
             var A = Open(ParentMain, Own: true);
-            _table.CreateOrOpen(ParentMain, SequenceOf(ParentMain), SharedObjectKind.Mutex, Name + "2", true, SharedDisposition.Create, false, out int Id, out uint Generation, out ulong Reservation);
+            _table.CreateOrOpen(ParentMain, SequenceOf(ParentMain), SharedObjectKind.Mutex, Name + "2", true, SharedDisposition.Create, default,
+                out SharedObjectTable.Record Second, out ulong Reservation);
             _table.Commit(Parent, Reservation);
-            var B = new SharedElement(SharedObjectKind.Mutex, Id, Generation);
+            var B = new SharedElement(SharedObjectKind.Mutex, Second.Id, Second.Generation);
 
             Assert.Equal(NTSTATUS.STATUS_PENDING, _table.Wait(ChildMain, ChildMainSequence, 5, new[] { A, B }, true, long.MaxValue));
             Assert.Equal(NTSTATUS.STATUS_SUCCESS, _table.TryWait(ParentOther, SequenceOf(ParentOther), new[] { B }, false));
@@ -455,7 +456,7 @@ namespace Brovan.Tests
         public void RollbackReleasesOnlyItsOwnReservation()
         {
             var First = Open(ParentMain);
-            _table.CreateOrOpen(ParentMain, SequenceOf(ParentMain), SharedObjectKind.Mutex, Name, true, SharedDisposition.Open, false, out _, out _, out ulong Second);
+            _table.CreateOrOpen(ParentMain, SequenceOf(ParentMain), SharedObjectKind.Mutex, Name, true, SharedDisposition.Open, default, out _, out ulong Second);
             _table.Unreserve(Parent, Second);
             Assert.Equal(SharedObjectKind.Mutex, _table.LookupKind(Name, true));
             Assert.Equal(NTSTATUS.STATUS_SUCCESS, _table.Close(Parent, First.Id, First.Generation));
@@ -465,7 +466,7 @@ namespace Brovan.Tests
         [Fact]
         public void AnotherMembersReservationIsNotTouched()
         {
-            _table.CreateOrOpen(ParentMain, SequenceOf(ParentMain), SharedObjectKind.Mutex, Name, true, SharedDisposition.Create, false, out _, out _, out ulong Reservation);
+            _table.CreateOrOpen(ParentMain, SequenceOf(ParentMain), SharedObjectKind.Mutex, Name, true, SharedDisposition.Create, default, out _, out ulong Reservation);
             _table.Unreserve(Child, Reservation);
             _table.Commit(Child, Reservation);
             Assert.Equal(SharedObjectKind.Mutex, _table.LookupKind(Name, true));
@@ -1118,8 +1119,10 @@ namespace Brovan.Tests
         public void ANamedMutexIsStillReachedBeforeItsOpenIsCommitted()
         {
             var Created = Open(ParentMain, Own: true);
-            Assert.Equal(NTSTATUS.STATUS_SUCCESS, _table.CreateOrOpen(ChildMain, ChildMainSequence, SharedObjectKind.Mutex, Name, true, SharedDisposition.Open, false,
-                out int Id, out uint Generation, out _));
+            Assert.Equal(NTSTATUS.STATUS_SUCCESS, _table.CreateOrOpen(ChildMain, ChildMainSequence, SharedObjectKind.Mutex, Name, true, SharedDisposition.Open, default,
+                out SharedObjectTable.Record Found, out _));
+            int Id = Found.Id;
+            uint Generation = Found.Generation;
             var Opened = new SharedElement(SharedObjectKind.Mutex, Id, Generation);
             Assert.Equal(Created, Opened);
             Assert.Equal(NTSTATUS.STATUS_TIMEOUT, _table.TryWait(ChildMain, ChildMainSequence, new[] { Opened }, false));
@@ -2341,7 +2344,7 @@ namespace Brovan.Tests
                 _table.Save(Writer);
 
             byte[] Image = Stream.ToArray();
-            Assert.Equal(5, BitConverter.ToInt32(Image, 0));
+            Assert.Equal(6, BitConverter.ToInt32(Image, 0));
             Image[0] = 1;
             using BinaryReader Reader = new BinaryReader(new MemoryStream(Image));
             Assert.Null(SharedObjectTable.Load(Reader, () => _now, ReadEnds, 8));
@@ -2365,9 +2368,10 @@ namespace Brovan.Tests
         {
             var Old = Open(ParentMain, Own: true);
             SharedObjectTable Next = new SharedObjectTable(() => _now, ReadEnds, 8, 2);
-            Next.CreateOrOpen(ParentMain, SequenceOf(ParentMain), SharedObjectKind.Mutex, Name, true, SharedDisposition.Create, false, out int Id, out uint Generation, out _);
-            Assert.Equal(Old.Id, Id);
-            Assert.NotEqual(Old.Generation, Generation);
+            Next.CreateOrOpen(ParentMain, SequenceOf(ParentMain), SharedObjectKind.Mutex, Name, true, SharedDisposition.Create, default,
+                out SharedObjectTable.Record Found, out _);
+            Assert.Equal(Old.Id, Found.Id);
+            Assert.NotEqual(Old.Generation, Found.Generation);
             Assert.Equal(NTSTATUS.STATUS_INVALID_HANDLE, Next.Release(ParentMain, Old.Id, Old.Generation, out _));
         }
     }
