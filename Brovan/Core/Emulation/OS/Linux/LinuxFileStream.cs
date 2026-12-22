@@ -8,8 +8,6 @@ namespace Brovan.Core.Emulation.OS.Linux
     /// </summary>
     public sealed class LinuxFileStream : Stream
     {
-        private const int CopyBufferSize = 81920;
-
         private long PositionValue;
 
         public string GuestPath { get; }
@@ -227,9 +225,15 @@ namespace Brovan.Core.Emulation.OS.Linux
 
             if (CopyExisting && !IsSamePath(ReadHostPath, WriteHostPath) && !string.IsNullOrWhiteSpace(ReadHostPath) && File.Exists(ReadHostPath))
             {
-                using FileStream Source = new FileStream(ReadHostPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
-                using FileStream Destination = new FileStream(WriteHostPath, FileMode.CreateNew, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete);
-                Source.CopyTo(Destination, CopyBufferSize);
+                try
+                {
+                    GeneralHelper.IO.PlaceHostFile(WriteHostPath, false, Staged => GeneralHelper.IO.CopyHostContents(ReadHostPath, Staged));
+                }
+                catch (IOException) when (File.Exists(WriteHostPath))
+                {
+                    // Another process made the copy first.
+                }
+
                 return;
             }
 

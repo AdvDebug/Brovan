@@ -16,7 +16,6 @@ namespace Brovan.Core.Emulation.OS.Windows
     /// </summary>
     public sealed class WindowsFileStream : Stream
     {
-        private const int CopyBufferSize = 81920;
         private const FileShare ShareMode = FileShare.ReadWrite | FileShare.Delete;
 
         private long PositionValue;
@@ -362,6 +361,8 @@ namespace Brovan.Core.Emulation.OS.Windows
             {
                 if (HoldsWriteHandle && TrySetHandleTimes(CachedHandle, CreationTime, LastAccessTime, LastWriteTime))
                     return true;
+                if (Nameless)
+                    return false;
             }
 
             try
@@ -546,33 +547,13 @@ namespace Brovan.Core.Emulation.OS.Windows
             PositionValue = Data.Length;
         }
 
-        public void CopyFrom(WindowsFileStream Source)
+        public void CopyFrom(WindowsFileStream Source, bool Replace)
         {
-            if (!Source.ExistsAsFile)
-            {
-                WriteAllBytes(Array.Empty<byte>());
-                return;
-            }
-
             string SourcePath = Source.GetReadableFilePath();
             EnsureWriteParentExists();
             HostFileChanging?.Invoke(GuestPath);
-
-            try
-            {
-                File.Copy(SourcePath, WriteHostPath, true);
-            }
-            catch
-            {
-                if (File.Exists(WriteHostPath))
-                    File.Delete(WriteHostPath);
-
-                throw;
-            }
-            finally
-            {
-                DropStoreProbes();
-            }
+            GeneralHelper.IO.PlaceHostFile(WriteHostPath, Replace, Staged => File.Copy(SourcePath, Staged));
+            DropStoreProbes();
         }
 
         public bool TryReadAllBytes(out byte[] Data)
@@ -847,32 +828,49 @@ namespace Brovan.Core.Emulation.OS.Windows
             return HostPath;
         }
 
-        // Before the host name goes. The guest deletes only what is in the write store.
-        internal void KeepWithoutName()
+        // Before the host name goes or names another file. A file of the read layer is copied up first when an open can change it.
+        internal bool KeepWithoutName(bool Writes)
         {
             lock (HandleLock)
             {
-                if (!HoldsWriteHandle)
-                {
-                    CloseCachedHandle();
-                    try
-                    {
-                        CachedHandle = OpenToKeep();
-                        CachedHandlePath = WriteHostPath;
-                        CachedHandleReadable = true;
-                    }
-                    catch (Exception Error) when (Error is IOException or UnauthorizedAccessException)
-                    {
-                        Utils.LogError($"[WindowsFileStream] {GuestPath} loses its name and cannot be kept open: {Error.Message}");
-                    }
-                }
+                if (Nameless)
+                    return true;
 
-                Nameless = true;
+                Nameless = HoldsWriteHandle;
+                if (Nameless)
+                    return true;
+
+                CloseCachedHandle();
+                try
+                {
+                    if (Writes)
+                        EnsureWriteStore(true);
+
+                    CachedHandle = OpenToKeep();
+                    CachedHandlePath = WriteHostPath;
+                    CachedHandleReadable = true;
+                    return true;
+                }
+                catch (Exception Error) when (Error is IOException or UnauthorizedAccessException)
+                {
+                    Utils.LogError($"[WindowsFileStream] {GuestPath} loses its name and cannot be kept open: {Error.Message}");
+                    return false;
+                }
+                finally
+                {
+                    Nameless = true;
+                }
             }
         }
 
         private SafeFileHandle OpenToKeep()
         {
+            if (!File.Exists(WriteHostPath))
+            {
+                CachedHandleWritable = false;
+                return File.OpenHandle(ReadHostPath, FileMode.Open, FileAccess.Read, ShareMode);
+            }
+
             try
             {
                 CachedHandleWritable = true;
@@ -1098,9 +1096,15 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             if (CopyExisting && !IsSamePath(ReadHostPath, WriteHostPath) && !string.IsNullOrWhiteSpace(ReadHostPath) && File.Exists(ReadHostPath))
             {
-                using FileStream Source = new FileStream(ReadHostPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
-                using FileStream Destination = new FileStream(WriteHostPath, FileMode.CreateNew, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete);
-                Source.CopyTo(Destination, CopyBufferSize);
+                try
+                {
+                    GeneralHelper.IO.PlaceHostFile(WriteHostPath, false, Staged => GeneralHelper.IO.CopyHostContents(ReadHostPath, Staged));
+                }
+                catch (IOException) when (File.Exists(WriteHostPath))
+                {
+                    // Another process made the copy first.
+                }
+
                 DropStoreProbes();
                 return;
             }

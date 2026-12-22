@@ -23,6 +23,10 @@ namespace Brovan.Core.Emulation.OS.Windows
         private const uint FILE_DISPOSITION_POSIX_SEMANTICS = 0x00000002;
         private const uint FILE_DISPOSITION_IGNORE_READONLY_ATTRIBUTE = 0x00000010;
 
+        private const uint FILE_RENAME_REPLACE_IF_EXISTS = 0x00000001;
+        private const uint FILE_RENAME_POSIX_SEMANTICS = 0x00000002;
+        private const uint FILE_RENAME_IGNORE_READONLY_ATTRIBUTE = 0x00000040;
+
         // A copy of IopSetOperationLength in ntoskrnl, indexed by information class.
         private static ReadOnlySpan<byte> SetOperationLength =>
         [
@@ -296,8 +300,9 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return NTSTATUS.STATUS_ACCESS_DENIED;
             }
 
-            uint ReplaceData = ReadUInt32(Instance, FileInformation + 0x00);
-            bool ReplaceIfExists = Extended ? (ReplaceData & 0x1) != 0 : (ReplaceData & 0xFF) != 0;
+            uint Flags = ReadUInt32(Instance, FileInformation + 0x00);
+            if (!Extended)
+                Flags = (Flags & 0xFF) != 0 ? FILE_RENAME_REPLACE_IF_EXISTS : 0;
             bool Is64 = Instance.WinHelper.PointerSize == 8;
             uint FileRenameInformationHeaderSize = GetFileRenameInformationHeaderSize(Instance);
             ulong RootDirectory = Instance.WinHelper.ReadPointer(FileInformation + (Is64 ? 0x08UL : 0x04UL));
@@ -330,49 +335,47 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return NTSTATUS.STATUS_NOT_SAME_DEVICE;
             }
 
-            // A rename onto the same name is a no-op, not a collision.
-            if (string.Equals(SourcePath, TargetPath, StringComparison.OrdinalIgnoreCase))
-            {
-                Instance.WinHelper.WriteIoStatusBlock(Instance, IoStatusBlock, NTSTATUS.STATUS_SUCCESS, Length);
-                return NTSTATUS.STATUS_SUCCESS;
-            }
-
-            WindowsFileStream TargetStream = WindowsFileStream.FromGuestPath(TargetPath);
-            bool TargetDirectoryExists = TargetStream.ExistsAsDirectory;
-            bool TargetFileExists = TargetStream.ExistsAsFile;
-            bool TargetExists = TargetDirectoryExists || TargetFileExists;
-
-            if (TargetExists && ((FileObj.Directory && TargetFileExists) || (!FileObj.Directory && TargetDirectoryExists)))
+            // NT gives a file that lost its name no other one.
+            if (FileObj.Unlinked)
             {
                 Instance.WinHelper.WriteIoStatusBlock(Instance, IoStatusBlock, NTSTATUS.STATUS_ACCESS_DENIED, 0);
                 return NTSTATUS.STATUS_ACCESS_DENIED;
             }
 
-            if (TargetExists && !ReplaceIfExists)
+            // A rename onto the same name changes its case and collides with nothing.
+            bool SameName = string.Equals(SourcePath, TargetPath, StringComparison.OrdinalIgnoreCase);
+            WindowsFileStream TargetStream = WindowsFileStream.FromGuestPath(TargetPath);
+            bool TargetDirectoryExists = !SameName && TargetStream.ExistsAsDirectory;
+            bool TargetFileExists = !SameName && TargetStream.ExistsAsFile;
+
+            if (TargetDirectoryExists || TargetFileExists)
             {
-                Instance.WinHelper.WriteIoStatusBlock(Instance, IoStatusBlock, NTSTATUS.STATUS_OBJECT_NAME_COLLISION, 0);
-                return NTSTATUS.STATUS_OBJECT_NAME_COLLISION;
+                NTSTATUS Refusal = CheckReplace(Instance, FileObj, TargetPath, TargetStream, TargetDirectoryExists, Flags);
+                if (Refusal != NTSTATUS.STATUS_SUCCESS)
+                {
+                    Instance.WinHelper.WriteIoStatusBlock(Instance, IoStatusBlock, Refusal, 0);
+                    return Refusal;
+                }
             }
 
             Instance.WinHelper.ReleaseFileStreams(TargetPath, FileObj.Directory);
             Instance.WinHelper.ReleaseFileStreams(SourcePath, FileObj.Directory);
 
-            if (TargetExists && !DeleteExistingVirtualPath(TargetPath, FileObj.Directory))
+            bool Moved = (!TargetFileExists || Instance.WinHelper.HoldOpens(TargetPath))
+                && (SameName ? ChangeNameCase(SourcePath, TargetPath, FileObj.Directory) : MoveVirtualPath(SourcePath, TargetPath, FileObj.Directory, TargetFileExists));
+            if (!Moved)
             {
+                Instance.WinHelper.ReleaseFileStreams(TargetPath, FileObj.Directory);
                 Instance.WinHelper.WriteIoStatusBlock(Instance, IoStatusBlock, NTSTATUS.STATUS_ACCESS_DENIED, 0);
                 return NTSTATUS.STATUS_ACCESS_DENIED;
             }
 
-            if (TargetExists)
-                Instance.WinHelper.UnlinkSectionPaths(TargetPath, FileObj.Directory);
-            if (TargetExists && FileObj.Directory)
+            if (TargetFileExists)
+                Instance.WinHelper.UnlinkOpens(TargetPath, TargetPath);
+            if (TargetDirectoryExists)
                 Instance.WinHelper.EndWatchesOfRemoved(TargetPath);
-
-            if (!MoveVirtualPath(SourcePath, TargetPath, FileObj.Directory))
-            {
-                Instance.WinHelper.WriteIoStatusBlock(Instance, IoStatusBlock, NTSTATUS.STATUS_ACCESS_DENIED, 0);
-                return NTSTATUS.STATUS_ACCESS_DENIED;
-            }
+            if (TargetDirectoryExists || TargetFileExists)
+                Instance.WinHelper.UnlinkSectionPaths(TargetPath, FileObj.Directory);
 
             UpdateOpenFilePaths(Instance, SourcePath, TargetPath, FileObj.Directory);
             Instance.WinHelper.MoveSectionPaths(SourcePath, TargetPath, FileObj.Directory);
@@ -381,6 +384,32 @@ namespace Brovan.Core.Emulation.OS.Windows
             if ((Instance.Settings.Flags & LogFlags.Syscall) != 0)
                 Instance.TriggerEventMessage($"[+] NtSetInformationFile: Renamed '{SourcePath}' -> '{TargetPath}'.", LogFlags.Syscall);
             return NTSTATUS.STATUS_SUCCESS;
+        }
+
+        // NT: a POSIX rename takes the name from a file that is open, and any other rename refuses that file.
+        private static NTSTATUS CheckReplace(BinaryEmulator Instance, WinFile Source, string TargetPath, WindowsFileStream Target, bool TargetDirectory, uint Flags)
+        {
+            bool Posix = (Flags & FILE_RENAME_POSIX_SEMANTICS) != 0;
+            if ((Flags & FILE_RENAME_REPLACE_IF_EXISTS) == 0)
+                return NTSTATUS.STATUS_OBJECT_NAME_COLLISION;
+
+            if (Posix && TargetDirectory != Source.Directory)
+                return TargetDirectory ? NTSTATUS.STATUS_FILE_IS_A_DIRECTORY : NTSTATUS.STATUS_NOT_A_DIRECTORY;
+
+            if (Instance.WinHelper.IsNameDeletePending(TargetPath))
+                return NTSTATUS.STATUS_DELETE_PENDING;
+
+            if (!Posix && (TargetDirectory || Instance.WinHelper.IsNameOpen(TargetPath)))
+                return NTSTATUS.STATUS_ACCESS_DENIED;
+
+            if (TargetDirectory && !Target.IsDirectoryEmpty)
+                return NTSTATUS.STATUS_DIRECTORY_NOT_EMPTY;
+
+            const uint ShareAll = (uint)(FileShare.ReadWrite | FileShare.Delete);
+            if (!TargetDirectory && !Instance.WinHelper.ShareAccessAllows(TargetPath, AccessMask.Delete, ShareAll))
+                return NTSTATUS.STATUS_SHARING_VIOLATION;
+
+            return Target.IsReadOnly && (Flags & FILE_RENAME_IGNORE_READONLY_ATTRIBUTE) == 0 ? NTSTATUS.STATUS_ACCESS_DENIED : NTSTATUS.STATUS_SUCCESS;
         }
 
         private static NTSTATUS HandleFileDispositionInformation(BinaryEmulator Instance, ulong FileHandle, WinFile FileObj, ulong IoStatusBlock, ulong FileInformation, uint Length)
@@ -581,7 +610,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             foreach (WinFile FileObj in Instance.WinHelper.WinFiles)
             {
-                if (FileObj == null || string.IsNullOrEmpty(FileObj.Path))
+                if (FileObj is not { Unlinked: false } || string.IsNullOrEmpty(FileObj.Path))
                     continue;
 
                 if (DirectoryRename)
@@ -613,7 +642,44 @@ namespace Brovan.Core.Emulation.OS.Windows
             }
         }
 
-        private static bool MoveVirtualPath(string SourcePath, string TargetPath, bool DirectoryMove)
+        // An entry that only the read layer has gets one in the write store, whose name the guest then sees.
+        private static bool ChangeNameCase(string SourcePath, string TargetPath, bool DirectoryMove)
+        {
+            string SourceVirtual = GeneralHelper.IO.ResolveVirtualHostPath(SourcePath, BinaryFormat.PE);
+            try
+            {
+                if (!Path.Exists(SourceVirtual))
+                {
+                    if (string.Equals(SourcePath, TargetPath, StringComparison.Ordinal))
+                        return true;
+
+                    using WindowsFileStream SourceStream = WindowsFileStream.FromGuestPath(SourcePath);
+                    using WindowsFileStream TargetStream = WindowsFileStream.FromGuestPath(TargetPath, true);
+                    if (DirectoryMove)
+                        TargetStream.CreateDirectory();
+                    else
+                        TargetStream.CopyFrom(SourceStream, false);
+                    WindowsFileStream.InvalidateGuestPathCache();
+                    return true;
+                }
+
+                string TargetVirtual = Path.Combine(Path.GetDirectoryName(SourceVirtual), TargetPath.Substring(TargetPath.LastIndexOf('\\') + 1));
+                if (DirectoryMove)
+                    Directory.Move(SourceVirtual, TargetVirtual);
+                else
+                    File.Move(SourceVirtual, TargetVirtual);
+                WindowsFileStream.InvalidateGuestPathCache();
+                return true;
+            }
+            catch (Exception Error) when (Error is IOException or UnauthorizedAccessException)
+            {
+                Utils.LogError($"[NtSetInformationFile] {SourcePath} keeps the case of its name: {Error.Message}");
+                return false;
+            }
+        }
+
+        // When it fails, the target is as it was.
+        private static bool MoveVirtualPath(string SourcePath, string TargetPath, bool DirectoryMove, bool OverFile)
         {
             string SourceVirtual = GeneralHelper.IO.ResolveVirtualHostPath(SourcePath, BinaryFormat.PE);
             string TargetVirtual = GeneralHelper.IO.ResolveVirtualHostPath(TargetPath, BinaryFormat.PE, CreateDirectories: true);
@@ -633,7 +699,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                     if (!string.IsNullOrEmpty(Parent))
                         Directory.CreateDirectory(Parent);
 
-                    Directory.Move(SourceVirtual, TargetVirtual);
+                    GeneralHelper.IO.ReplaceWithHostDirectory(SourceVirtual, TargetVirtual);
                     WindowsFileStream.InvalidateGuestPathCache();
                     return true;
                 }
@@ -646,54 +712,22 @@ namespace Brovan.Core.Emulation.OS.Windows
                     if (!string.IsNullOrEmpty(Parent))
                         Directory.CreateDirectory(Parent);
 
-                    File.Move(SourceVirtual, TargetVirtual);
+                    if (OverFile)
+                        GeneralHelper.IO.ReplaceHostFile(SourceVirtual, TargetVirtual);
+                    else
+                        GeneralHelper.IO.MoveToFreeHostName(SourceVirtual, TargetVirtual);
                     WindowsFileStream.InvalidateRemovedEntry(SourceAttributes);
                     return true;
                 }
 
                 using WindowsFileStream SourceStream = WindowsFileStream.FromGuestPath(SourcePath);
                 using WindowsFileStream TargetStream = WindowsFileStream.FromGuestPath(TargetPath, true);
-                TargetStream.CopyFrom(SourceStream);
-
-                DeleteExistingVirtualPath(SourcePath, false);
+                TargetStream.CopyFrom(SourceStream, OverFile);
                 return true;
             }
-            catch
+            catch (Exception Error) when (Error is IOException or UnauthorizedAccessException)
             {
-                return false;
-            }
-        }
-
-        private static bool DeleteExistingVirtualPath(string PathValue, bool DirectoryPath)
-        {
-            string VirtualPath = GeneralHelper.IO.ResolveVirtualHostPath(PathValue, BinaryFormat.PE);
-            if (string.IsNullOrEmpty(VirtualPath))
-                return true;
-
-            try
-            {
-                if (DirectoryPath)
-                {
-                    if (Directory.Exists(VirtualPath))
-                    {
-                        Directory.Delete(VirtualPath, false);
-                        WindowsFileStream.InvalidateGuestPathCache();
-                    }
-
-                    return true;
-                }
-
-                if (GeneralHelper.IO.TryGetHostAttributes(new FileInfo(VirtualPath), out FileAttributes Attributes)
-                    && (Attributes & FileAttributes.Directory) == 0)
-                {
-                    File.Delete(VirtualPath);
-                    WindowsFileStream.InvalidateRemovedEntry(Attributes);
-                }
-
-                return true;
-            }
-            catch
-            {
+                Utils.LogError($"[NtSetInformationFile] {SourcePath} keeps its name, {TargetPath} is not free: {Error.Message}");
                 return false;
             }
         }

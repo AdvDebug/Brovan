@@ -13440,15 +13440,34 @@ namespace Brovan.Core.Emulation.OS.Windows
             }
         }
 
-        // NT: the file stays with the handles that have it open, and a new file of the name is another one.
-        private void UnlinkOpens(WinFile Target)
+        internal bool IsNameOpen(string Path) => OpenFilesByPath.ContainsKey(Path);
+
+        // Under KernelLock, before another file takes the name. UnlinkOpens follows when it has, and ReleaseFileStreams when not.
+        internal bool HoldOpens(string Path)
         {
-            if (string.IsNullOrEmpty(Target.RegisteredPath) || !OpenFilesByPath.Remove(Target.RegisteredPath, out List<WinFile> Opens))
+            if (!OpenFilesByPath.TryGetValue(Path, out List<WinFile> Opens))
+                return true;
+
+            bool Writes = Opens.Exists(static Open => Open.CanChangeFile);
+            foreach (WinFile Open in Opens)
+            {
+                if (!Open.HoldFile(Writes))
+                    return false;
+            }
+
+            return true;
+        }
+
+        // NT: the file stays with the handles that have it open, and a new file of the name is another one.
+        internal void UnlinkOpens(string RegisteredPath, string Path)
+        {
+            if (string.IsNullOrEmpty(RegisteredPath) || !OpenFilesByPath.Remove(RegisteredPath, out List<WinFile> Opens))
                 return;
 
-            KernelFiles?.ReleasePath(Target.Path, null);
+            KernelFiles?.ReleasePath(Path, null);
             foreach (WinFile Open in Opens)
                 Open.Unlink();
+            NoteDeletePending(RegisteredPath);
         }
 
         private void ApplyDeleteOnClose(WinFile Target, in GeneralHelper.IO.HostFileStamp HostFile)
@@ -13476,7 +13495,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                     return;
 
                 if (!Target.Directory)
-                    UnlinkOpens(Target);
+                    UnlinkOpens(Target.RegisteredPath, Target.Path);
                 ReleaseFileStreams(Target.Path, Target.Directory);
 
                 if ((Attributes & FileAttributes.ReadOnly) != 0)

@@ -2308,6 +2308,14 @@ namespace Brovan.Core.Emulation.OS.Windows
         // The name of this file was deleted, and only its handles have it.
         internal bool Unlinked { get; private set; }
 
+        internal bool CanChangeFile => AllowsWrite(GrantedAccess) || (GrantedAccess & AccessMask.FileWriteAttributes) != 0;
+
+        internal bool HoldFile(bool Writes)
+        {
+            using (ObjectLock.EnterScope())
+                return CleanedUp || GetFileStream() is not { } Stream || Stream.KeepWithoutName(Writes);
+        }
+
         internal void Unlink()
         {
             using (ObjectLock.EnterScope())
@@ -2315,7 +2323,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 if (CleanedUp)
                     return;
 
-                GetFileStream()?.KeepWithoutName();
+                GetFileStream()?.KeepWithoutName(false);
                 Unlinked = true;
                 RegisteredPath = null;
             }

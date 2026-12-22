@@ -121,6 +121,9 @@ namespace Brovan
         [DllImport("kernel32.dll", SetLastError = true)]
         public static extern SafeFileHandle ReOpenFile(SafeFileHandle OriginalFile, uint DesiredAccess, FileShare ShareMode, uint FlagsAndAttributes);
 
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern unsafe bool SetFileInformationByHandle(SafeFileHandle File, int InformationClass, void* Information, uint BufferSize);
+
         [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
         public static extern bool CreateHardLinkW(string lpFileName, string lpExistingFileName, IntPtr lpSecurityAttributes);
 
@@ -4034,6 +4037,146 @@ namespace Brovan
                     Extended = @"\\?\" + Full;
 
                 return true;
+            }
+
+            private static readonly TimeSpan StagingGrace = TimeSpan.FromDays(1);
+            private static int StagingSwept;
+
+            // Outside every guest drive, and on the volume of the store, so that a move out of it is one step.
+            private static string NewStagingPath(string Extension)
+            {
+                string Folder = Path.Combine(VirtualFileSystemRoot, "Staging");
+                Directory.CreateDirectory(Folder);
+                if (Interlocked.Exchange(ref StagingSwept, 1) == 0)
+                {
+                    foreach (FileInfo Abandoned in new DirectoryInfo(Folder).GetFiles("*.tmp"))
+                    {
+                        if (DateTime.UtcNow - Abandoned.CreationTimeUtc > StagingGrace)
+                            DropStaged(Abandoned.FullName);
+                    }
+                }
+
+                return Path.Combine(Folder, Guid.NewGuid().ToString("N") + Extension);
+            }
+
+            private static void DropStaged(string Staged)
+            {
+                try
+                {
+                    bool Folder = Directory.Exists(Staged);
+                    if (!Folder && !File.Exists(Staged))
+                        return;
+
+                    File.SetAttributes(Staged, FileAttributes.Normal);
+                    if (Folder)
+                        Directory.Delete(Staged);
+                    else
+                        File.Delete(Staged);
+                }
+                catch (Exception Error) when (Error is IOException or UnauthorizedAccessException)
+                {
+                    Utils.LogError($"[IO] {Staged} stays: {Error.Message}");
+                }
+            }
+
+            /// <summary>
+            /// Has Write fill a file that no guest can name, and moves it to Target. When either fails, Target is as it was.
+            /// </summary>
+            internal static void PlaceHostFile(string Target, bool Replace, Action<string> Write)
+            {
+                string Staged = NewStagingPath(".tmp");
+                try
+                {
+                    Write(Staged);
+                    if (Replace)
+                        ReplaceHostFile(Staged, Target);
+                    else
+                        MoveToFreeHostName(Staged, Target);
+                }
+                catch
+                {
+                    DropStaged(Staged);
+                    throw;
+                }
+            }
+
+            // Fails when Target exists. File.Move on Unix looks for it first, and replaces one that comes after the look.
+            internal static void MoveToFreeHostName(string Source, string Target)
+            {
+                if (!IsWindows && CreateHardLinkPortable(Target, Source))
+                    File.Delete(Source);
+                else
+                    File.Move(Source, Target);
+            }
+
+            // The attributes and the times are those of a new file.
+            internal static void CopyHostContents(string Source, string Destination)
+            {
+                const int CopyBufferSize = 81920;
+                using FileStream From = new FileStream(Source, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                using FileStream To = new FileStream(Destination, FileMode.CreateNew, FileAccess.Write, FileShare.None);
+                From.CopyTo(To, CopyBufferSize);
+            }
+
+            // Target names the new file or still the old one, never nothing, and an open handle keeps the old one.
+            internal static void ReplaceHostFile(string Source, string Target)
+            {
+                if (!TryReplaceOpenHostFile(Source, Target))
+                    File.Move(Source, Target, true);
+            }
+
+            // MoveFileEx refuses a target that is open. False on a file system without POSIX renames too.
+            private static unsafe bool TryReplaceOpenHostFile(string Source, string Target)
+            {
+                if (!IsWindows || !TryGetExtendedHostPath(Source, out Source) || !TryGetExtendedHostPath(Target, out Target))
+                    return false;
+
+                const uint Delete = 0x10000;
+                const uint Synchronize = 0x100000;
+                const uint FileFlagOpenReparsePoint = 0x00200000;
+                const int FileRenameInfoEx = 22;
+                const uint ReplaceIfExists = 0x1;
+                const uint PosixSemantics = 0x2;
+                const uint IgnoreReadOnlyAttribute = 0x40;
+                const int NameLengthOffset = 16;
+                const int NameOffset = 20;
+
+                using SafeFileHandle Handle = NativeWinImports.CreateFileW(Source, Delete | Synchronize, FileShare.ReadWrite | FileShare.Delete, IntPtr.Zero,
+                    FileMode.Open, FileFlagOpenReparsePoint, IntPtr.Zero);
+                if (Handle.IsInvalid)
+                    return false;
+
+                // FILE_RENAME_INFO with a null after the name.
+                byte[] Information = new byte[NameOffset + (Target.Length + 1) * sizeof(char)];
+                BitConverter.TryWriteBytes(Information, ReplaceIfExists | PosixSemantics | IgnoreReadOnlyAttribute);
+                BitConverter.TryWriteBytes(Information.AsSpan(NameLengthOffset), Target.Length * sizeof(char));
+                MemoryMarshal.AsBytes(Target.AsSpan()).CopyTo(Information.AsSpan(NameOffset));
+                fixed (byte* Pointer = Information)
+                    return NativeWinImports.SetFileInformationByHandle(Handle, FileRenameInfoEx, Pointer, (uint)Information.Length);
+            }
+
+            /// <summary>
+            /// Moves a directory to a name that a file or an empty directory may have. That one comes back when the move fails.
+            /// </summary>
+            internal static void ReplaceWithHostDirectory(string Source, string Target)
+            {
+                string Aside = Path.Exists(Target) ? NewStagingPath(".old") : null;
+                if (Aside != null)
+                    Directory.Move(Target, Aside);
+
+                try
+                {
+                    Directory.Move(Source, Target);
+                }
+                catch
+                {
+                    if (Aside != null)
+                        Directory.Move(Aside, Target);
+                    throw;
+                }
+
+                if (Aside != null)
+                    DropStaged(Aside);
             }
 
             /// <summary>
