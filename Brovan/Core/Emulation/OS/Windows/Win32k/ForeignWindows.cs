@@ -171,7 +171,9 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 return;
 
             HasUnsent = false;
-            for (int i = 0; i < Surfaces.Count; i++)
+
+            // A send that fails takes its surface out.
+            for (int i = Surfaces.Count - 1; i >= 0; i--)
             {
                 if (!Surfaces[i].Sending)
                     Send(Instance, Surfaces[i]);

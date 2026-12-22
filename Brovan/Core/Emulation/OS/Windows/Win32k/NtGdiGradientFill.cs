@@ -17,6 +17,9 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         private const int MaxCoordinate = 1 << 27;
         private const long MaxDrawnPixels = 1L << 32;
 
+        // What a triangle, a rectangle or one row counts besides its pixels.
+        private const long StepCost = 256;
+
         public NTSTATUS Handle(BinaryEmulator Instance)
         {
             ulong Hdc = Instance.WinHelper.GetArg(0);
@@ -92,6 +95,8 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 for (int i = 0; i < Indices.Length; i += 3)
                 {
                     ref readonly GradientVertex A = ref Points[(int)Indices[i]], B = ref Points[(int)Indices[i + 1]], C = ref Points[(int)Indices[i + 2]];
+                    if (!TryTakePixels(ref PixelsLeft, StepCost))
+                        return false;
                     if (!GradientTriangle.IsInBounds(A, B, C, Clip))
                         continue;
 
@@ -117,7 +122,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 if (!Triangle.TryFillRow(Row, Clip.Left, Clip.Right, Pixels, out int Left, out int Y, out int Count))
                     continue;
 
-                if (!TryTakePixels(ref PixelsLeft, Count)
+                if (!TryTakePixels(ref PixelsLeft, StepCost + Count)
                     || !Win32kHelper.BlitBlockToDc(Instance, Hdc, Left, Y, Count, 1, Pixels.AsSpan(0, Count), Count, 1, Win32kHelper.SrcCopyRop))
                     return false;
             }
@@ -146,7 +151,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             GdiClipRect Part = Win32kHelper.Intersect(Rect, Clip);
             if (Win32kHelper.IsEmpty(Part))
                 return true;
-            if (!TryTakePixels(ref PixelsLeft, (Part.Right - (long)Part.Left) * (Part.Bottom - Part.Top)))
+            if (!TryTakePixels(ref PixelsLeft, StepCost + (Part.Right - (long)Part.Left) * (Part.Bottom - Part.Top)))
                 return false;
 
             int Extent = Vertical ? Rect.Bottom - Rect.Top : Rect.Right - Rect.Left;

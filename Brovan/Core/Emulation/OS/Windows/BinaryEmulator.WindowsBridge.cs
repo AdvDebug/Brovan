@@ -1350,7 +1350,7 @@ namespace Brovan.Core.Emulation
             if (!Win32kHelper.TryGetMessage(this, State.GetMessageHwndFilter, State.GetMessageMinMessage, State.GetMessageMaxMessage, Win32kHelper.QS_ALLINPUT, false, Thread.ThreadId, out Win32kMessage Next))
                 return false;
 
-            if (Next.AsksHit || Win32kHelper.IsSentWhenRemoved(this, Next, out _))
+            if (Next.AsksHit || Win32kHelper.IsSentWhenRemoved(this, Next, out _) || !Win32kHelper.IsMessageWritable(this, State.GetMessageMessagePtr))
             {
                 State.ChangeKindInScan(WindowsWaitKind.Retry);
                 return true;

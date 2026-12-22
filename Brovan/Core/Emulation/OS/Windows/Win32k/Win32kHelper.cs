@@ -1475,7 +1475,11 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             const uint CS_OWNDC = 0x0020;
 
             if (Window.OwnDc != 0)
+            {
+                // What the parents show can have changed since.
+                PublishDcVisibleArea(Instance, Window.OwnDc);
                 return Window.OwnDc;
+            }
 
             bool Owned = ((Instance.WinHelper.GetWindowClass(Window.ClassAtom)?.Style ?? 0) & CS_OWNDC) != 0;
             ulong Hdc = CreateDeviceContext(Instance, Window.Hwnd, WindowDc && !Owned, true);
@@ -1717,7 +1721,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             };
         }
 
-        internal static bool ReleaseDeviceContext(BinaryEmulator Instance, ulong Hdc)
+        internal static bool ReleaseDeviceContext(BinaryEmulator Instance, ulong Hdc, bool EndsPaint = false)
         {
             if (Hdc == 0)
                 return false;
@@ -1728,7 +1732,13 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
             if (Dc.Owned)
             {
-                Dc.PaintArea = null;
+                // NT: a ReleaseDC between BeginPaint and EndPaint leaves the area of the paint.
+                if (EndsPaint)
+                {
+                    Dc.PaintArea = null;
+                    PublishDcVisibleArea(Instance, Hdc);
+                }
+
                 return true;
             }
 
@@ -6080,7 +6090,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             CallbackEntered = false;
             if (Message.AsksHit)
             {
-                if (!Instance.IsAccessible(MessagePtr, (ulong)(Is64(Instance) ? MSG64_SIZE : MSG32_SIZE), Write: true))
+                if (!IsMessageWritable(Instance, MessagePtr))
                     return false;
 
                 // A read from inside the hit test takes the message as a client message.
@@ -6104,7 +6114,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             }
 
             // NT copies the message out only after the window procedure returns (NtUserPeekMessage).
-            if (MessagePtr == 0 || !Instance.IsAccessible(MessagePtr, (ulong)(Is64(Instance) ? MSG64_SIZE : MSG32_SIZE), Write: true))
+            if (!IsMessageWritable(Instance, MessagePtr))
                 return false;
 
             Instance.SetLastWinError(0);
@@ -6143,6 +6153,9 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
             State.Track.Settle(Instance);
         }
+
+        internal static bool IsMessageWritable(BinaryEmulator Instance, ulong MessagePtr)
+            => MessagePtr != 0 && Instance.IsAccessible(MessagePtr, (ulong)(Is64(Instance) ? MSG64_SIZE : MSG32_SIZE), Write: true);
 
         private static Win32kMessage ApplyHit(BinaryEmulator Instance, in Win32kMessage Message, ulong Hwnd, uint Hit)
         {
@@ -6704,7 +6717,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             Result = 0;
             if (Paint.PaintStruct == 0)
             {
-                ReleaseDeviceContext(Instance, Paint.Hdc);
+                ReleaseDeviceContext(Instance, Paint.Hdc, EndsPaint: true);
                 return false;
             }
 

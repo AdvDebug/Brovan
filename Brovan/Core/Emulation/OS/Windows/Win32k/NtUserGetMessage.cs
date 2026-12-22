@@ -24,7 +24,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         {
             State.LastQueueRead = Instance.EmulatedTickCount64;
             if (!Win32kHelper.TryCompleteRead(Instance, MessagePtr, Message, State, Removed: true, out bool CallbackEntered))
-                return NTSTATUS.STATUS_ACCESS_VIOLATION;
+                return Win32kHelper.FailWithError(Instance, Win32kHelper.ERROR_NOACCESS);
 
             if (CallbackEntered || (Message.Message != Win32kHelper.WM_QUIT && Win32kHelper.TryDeliverWindowPosChanged(Instance, 1)))
                 return NTSTATUS.STATUS_SUCCESS;
@@ -40,9 +40,6 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             ulong HwndFilter = Instance.WinHelper.GetArg(1);
             uint MinMessage = (uint)Instance.WinHelper.GetArg(2);
             uint MaxMessage = (uint)Instance.WinHelper.GetArg(3);
-
-            if (MessagePtr == 0)
-                return NTSTATUS.STATUS_ACCESS_VIOLATION;
 
             EmulatedThread Thread = Instance.CurrentThread;
             if (Thread == null)

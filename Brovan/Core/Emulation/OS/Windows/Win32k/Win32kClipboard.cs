@@ -1330,7 +1330,11 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             if (TryEnterRecord())
             {
                 if (Record.Opener.IsOwn)
+                {
+                    Record.Rendering = false;
                     CloseRecord();
+                }
+
                 if (Record.Owner.IsOwn)
                     DisownRecord();
                 if (Record.Viewer.IsOwn)

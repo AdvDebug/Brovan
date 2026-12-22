@@ -20,7 +20,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             if (PaintStructPtr != 0 && Instance.IsRegionMapped(PaintStructPtr, (uint)Instance.WinHelper.PointerSize))
             {
                 ulong Hdc = Instance.WinHelper.ReadPointer(PaintStructPtr);
-                Win32kHelper.ReleaseDeviceContext(Instance, Hdc);
+                Win32kHelper.ReleaseDeviceContext(Instance, Hdc, EndsPaint: true);
             }
 
             Instance.SetLastWinError(0);
