@@ -1,4 +1,4 @@
-﻿using System.Buffers.Binary;
+﻿using System.Buffers;
 using System.Runtime.InteropServices;
 using Brovan.Core.Helpers;
 using Brovan.Core.Emulation.OS.SharedHelpers;
@@ -45,34 +45,33 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 return NTSTATUS.STATUS_SUCCESS;
             }
 
-            if (!Instance.IsAccessible(CountsPtr, (ulong)FigureCount * 4, false))
+            uint[] Rented = Win32kHelper.RentGuiPixels((int)FigureCount, out bool Pooled);
+            try
             {
-                Instance.SetRawSyscallReturn(0);
+                Span<uint> Counts = Rented.AsSpan(0, (int)FigureCount);
+                ulong Result = Instance.ReadMemory(CountsPtr, MemoryMarshal.AsBytes(Counts)) ? Draw(Instance, Hdc, Hwnd, DrawType, PointsPtr, Counts) : 0;
+                Instance.SetRawSyscallReturn(Result);
                 return NTSTATUS.STATUS_SUCCESS;
             }
-
-            Span<byte> CountBytes = stackalloc byte[4];
-            ulong TotalPoints = 0;
-            for (uint Figure = 0; Figure < FigureCount && TotalPoints <= MaxPoints; Figure++)
+            finally
             {
-                if (!Instance.ReadMemory(CountsPtr + (ulong)Figure * 4, CountBytes))
-                    TotalPoints = MaxPoints + 1;
-                else
-                    TotalPoints += BinaryPrimitives.ReadUInt32LittleEndian(CountBytes);
+                if (Pooled)
+                    ArrayPool<uint>.Shared.Return(Rented);
             }
+        }
+
+        private static ulong Draw(BinaryEmulator Instance, ulong Hdc, ulong Hwnd, uint DrawType, ulong PointsPtr, ReadOnlySpan<uint> Counts)
+        {
+            ulong TotalPoints = 0;
+            foreach (uint Count in Counts)
+                TotalPoints += Count;
 
             if (TotalPoints > MaxPoints || !Instance.IsAccessible(PointsPtr, TotalPoints * PointSize, false))
-            {
-                Instance.SetRawSyscallReturn(0);
-                return NTSTATUS.STATUS_SUCCESS;
-            }
+                return 0;
 
             // A region has no DC. The first argument is its fill mode.
             if (DrawType == RegionType)
-            {
-                Instance.SetRawSyscallReturn(CreateRegion(Instance, (uint)Hdc, PointsPtr, CountsPtr, FigureCount, TotalPoints));
-                return NTSTATUS.STATUS_SUCCESS;
-            }
+                return CreateRegion(Instance, (uint)Hdc, PointsPtr, Counts, TotalPoints);
 
             Win32kPenBrush Pen = Win32kHelper.ResolveDcPenBrush(Instance, Hdc, Instance.WinHelper.ReadDcSelectedPen(Hdc), true);
             Win32kPenBrush Brush = DrawType == PolygonType
@@ -82,18 +81,8 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             GdiPrimitiveKind Kind = DrawType == PolygonType ? GdiPrimitiveKind.Polygon : GdiPrimitiveKind.Polyline;
 
             ulong PointOffset = 0;
-            ulong PointsLeft = TotalPoints;
-
-            for (uint Figure = 0; Figure < FigureCount; Figure++)
+            foreach (uint PointCount in Counts)
             {
-                if (!Instance.ReadMemory(CountsPtr + (ulong)Figure * 4, CountBytes))
-                    break;
-
-                uint PointCount = BinaryPrimitives.ReadUInt32LittleEndian(CountBytes);
-                if (PointCount > PointsLeft)
-                    break;
-
-                PointsLeft -= PointCount;
                 ulong FigureBytes = (ulong)PointCount * PointSize;
 
                 // A figure too short to draw still owns its points, and the ones after it are found past them.
@@ -113,30 +102,24 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 PointOffset += FigureBytes;
             }
 
-            Instance.SetRawSyscallReturn(1);
-            return NTSTATUS.STATUS_SUCCESS;
+            return 1;
         }
 
-        private static ulong CreateRegion(BinaryEmulator Instance, uint FillMode, ulong PointsPtr, ulong CountsPtr, uint FigureCount, ulong PointsLeft)
+        private static ulong CreateRegion(BinaryEmulator Instance, uint FillMode, ulong PointsPtr, ReadOnlySpan<uint> Counts, ulong TotalPoints)
         {
             if (FillMode != AlternateFill && FillMode != WindingFill)
                 return 0;
 
-            if (PointsLeft > RegionPath.MaxPoints)
+            if (TotalPoints > RegionPath.MaxPoints)
             {
-                Utils.LogError($"[-] win32k: a region of {PointsLeft} points is not made.");
+                Utils.LogError($"[-] win32k: a region of {TotalPoints} points is not made.");
                 return 0;
             }
 
             RegionPath Path = new RegionPath();
-            Span<byte> CountBytes = stackalloc byte[4];
-            for (uint Figure = 0; Figure < FigureCount; Figure++)
+            foreach (uint PointCount in Counts)
             {
-                if (!Instance.ReadMemory(CountsPtr + (ulong)Figure * 4, CountBytes))
-                    return 0;
-
-                uint PointCount = BinaryPrimitives.ReadUInt32LittleEndian(CountBytes);
-                if (PointCount < 2 || PointCount > PointsLeft)
+                if (PointCount < 2)
                 {
                     Instance.SetLastWinError(Win32kHelper.ERROR_INVALID_PARAMETER);
                     return 0;
@@ -148,7 +131,6 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
                 Path.AddFigure(Points);
                 PointsPtr += (ulong)PointCount * PointSize;
-                PointsLeft -= PointCount;
             }
 
             return Win32kHelper.CreatePathRegion(Instance, Path, FillMode == WindingFill);
