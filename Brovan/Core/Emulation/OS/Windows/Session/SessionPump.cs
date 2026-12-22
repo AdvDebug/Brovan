@@ -32,6 +32,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         private static uint _seenDoorbell;
         private static bool _rescan;
+        private static long _servedMembers;
         private static WakeSignal _wake;
 
         private static string? _wakeName;
@@ -99,14 +100,23 @@ namespace Brovan.Core.Emulation.OS.Windows
                 }
             }
 
+            bool Again = _rescan;
             _rescan = false;
 
             if (SharedObjectHome.HandoverPending && !SharedObjectHome.TryClaim(Instance))
                 Rescan();
 
             RemoteProcessRequests.Drain(Instance);
-            Instance.WinHelper?.Taken.ReleaseEnded(Instance);
-            Instance.WinHelper?.ForeignWindows.ReleaseEnded(Instance);
+
+            // Both look for members that ended.
+            long Members = GuestSession.MemberChanges;
+            if (Again || Members != _servedMembers || !CanWait(AnySlot))
+            {
+                _servedMembers = Members;
+                Instance.WinHelper?.Taken.ReleaseEnded(Instance);
+                Instance.WinHelper?.ForeignWindows.ReleaseEnded(Instance);
+            }
+
             AlpcMessaging.DrainRemote(Instance);
             RPC.Ports.RpcssPortHandler.Advance();
             Instance.WinHelper?.Clipboard?.Hear();

@@ -517,6 +517,14 @@ namespace Brovan.Core.Emulation.OS.Windows
         internal bool HoldsReadLock;
         internal bool HoldsWriteLock;
 
+        // The channel, when every member of the session can ring this process.
+        internal IPendingIoSource RingingChannel;
+
+        internal override IPendingIoSource WaitsOn => RingingChannel;
+
+        // A transceive turns from writing to reading inside one try.
+        internal override bool MarkWaiting() => Pipe.Channel.MarkWaiting(Kind != PipeRequestKind.Write, Kind is PipeRequestKind.Write or PipeRequestKind.Transceive);
+
         internal override string WaitLabel => $"pipe-io {Kind}";
 
         internal bool UsesInbound => Kind == PipeRequestKind.Read || (Kind == PipeRequestKind.Transceive && WriteDone);
@@ -557,7 +565,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         // NT: a transceive that fails still writes the IO_STATUS_BLOCK and the event.
         internal override bool ReportsFailureWithoutPending => Kind == PipeRequestKind.Transceive;
 
-        protected override void Ended() => PipeIo.ReleaseLocks(this);
+        protected override void Ended() => PipeIo.ReleaseLocks(this, Ends: true);
 
         protected override void Finishing() => PipeIo.ReleaseData(this);
     }
@@ -585,13 +593,14 @@ namespace Brovan.Core.Emulation.OS.Windows
                 Kind = Kind,
                 Io = PendingIoRequest.CreateIo(Instance, File, Event, ApcRoutine, ApcContext, IoStatusBlock),
                 Pipe = File.Pipe,
+                RingingChannel = GuestSession.OwnSlot >= 0 && SessionPump.CanWait(SessionPump.AnySlot) ? File.Pipe.Channel : null,
                 Token = TakeToken(),
             };
         }
 
         private static void End(PipeRequest Request, NTSTATUS Status, ulong Information) => Request.End(Status, Information);
 
-        internal static void ReleaseLocks(PipeRequest Request)
+        internal static void ReleaseLocks(PipeRequest Request, bool Ends = false)
         {
             GuestPipeChannel Channel = Request.Pipe?.Channel;
             if (Channel == null)
@@ -599,13 +608,13 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             if (Request.HoldsReadLock)
             {
-                Channel.UnlockRead(Request.Token);
+                Channel.UnlockRead(Request.Token, Ends);
                 Request.HoldsReadLock = false;
             }
 
             if (Request.HoldsWriteLock)
             {
-                Channel.UnlockWrite(Request.Token);
+                Channel.UnlockWrite(Request.Token, Ends);
                 Request.HoldsWriteLock = false;
             }
         }

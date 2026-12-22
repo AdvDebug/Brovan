@@ -1104,6 +1104,9 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         internal static long HostExitGeneration => Interlocked.Read(ref _hostExitGeneration);
 
+        // Moves when a member joins, leaves or ends.
+        internal static long MemberChanges => unchecked((long)Volatile.Read(ref _observed).Epoch) + HostExitGeneration;
+
         internal static bool CanWake(int Ringer)
         {
             ushort CannotWake = Volatile.Read(ref _observed).CannotWake;

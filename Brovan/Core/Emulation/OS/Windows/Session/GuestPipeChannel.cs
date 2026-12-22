@@ -26,7 +26,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
     // All ring state is in the mapped file, so an inherited end continues where its creator stopped. A frame is a
     // 32 bit length and the bytes. A lock word is the host process id in its high half and a request token below.
-    internal sealed unsafe class GuestPipeChannel : IDisposable
+    internal sealed unsafe class GuestPipeChannel : IPendingIoSource, IDisposable
     {
         internal const uint StateFree = 0;
         internal const uint StateListening = 1;
@@ -38,7 +38,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         private const int FrameHeaderBytes = SessionRing.FrameHeaderBytes;
 
         private const uint HeaderMagic = 0x32505642;
-        private const uint HeaderVersion = 5;
+        private const uint HeaderVersion = 6;
 
         private const int MagicOffset = 0x00;
         private const int VersionOffset = 0x04;
@@ -57,6 +57,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         private const int ServerProcessOffset = 0x640;
         private const int ClientProcessOffset = 0x648;
         private const int DefaultTimeoutOffset = 0x650;
+        private const int ActivityOffset = 0x658;
         private const int TransitionOwnerOffset = 0x660;
         private const int ServerToClientOffset = 0x700;
         private const int ClientToServerOffset = 0x800;
@@ -66,6 +67,10 @@ namespace Brovan.Core.Emulation.OS.Windows
         private const int WriteLockField = 0xC0;
         private const int ReadLockField = 0xC8;
         private const int WaitingReadField = 0xD0;
+
+        // SessionWaiters of the processes that wait to read the ring and to write it.
+        private const int ReadWaitersField = 0xD8;
+        private const int WriteWaitersField = 0xE0;
 
         private const int MinCapacity = 0x1000;
         private const int MaxCapacity = 0x100000;
@@ -132,6 +137,39 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         private static PipeOrigin ReadOriginAt(byte* At)
             => new PipeOrigin(ReadProcessAt(At, ServerProcessOffset), Volatile.Read(ref Unsafe.AsRef<long>(At + DefaultTimeoutOffset)));
+
+        bool IPendingIoSource.RingsDoorbell => true;
+
+        // The changes of the pipe, and the ends of other processes, which close their ends without a word.
+        long IPendingIoSource.Generation => Base == null ? 0 : ReadField(ActivityOffset) + GuestSession.MemberChanges;
+
+        // A listen waits for a state, and a change of the state rings every mark.
+        internal bool MarkWaiting(bool Reads, bool Writes)
+        {
+            if (Base == null)
+                return false;
+
+            return (Reads && SessionWaiters.Mark((ulong*)(Base + Inbound.Block + ReadWaitersField)))
+                | (Writes && SessionWaiters.Mark((ulong*)(Base + Outbound.Block + WriteWaitersField)));
+        }
+
+        // After a change that can end a request of one kind.
+        private void Announce(int Waiters)
+        {
+            Interlocked.Increment(ref Unsafe.AsRef<uint>(Base + ActivityOffset));
+            SessionWaiters.Ring((ulong*)(Base + Waiters));
+        }
+
+        // After a change of the state or the end of an end.
+        private void AnnounceToAll()
+        {
+            Interlocked.Increment(ref Unsafe.AsRef<uint>(Base + ActivityOffset));
+            foreach (int Block in (ReadOnlySpan<int>)[Inbound.Block, Outbound.Block])
+            {
+                SessionWaiters.Ring((ulong*)(Base + Block + ReadWaitersField));
+                SessionWaiters.Ring((ulong*)(Base + Block + WriteWaitersField));
+            }
+        }
 
         internal PipeProcess ServerProcess => Base == null ? default : ReadProcessAt(Base, ServerProcessOffset);
 
@@ -243,13 +281,16 @@ namespace Brovan.Core.Emulation.OS.Windows
             return true;
         }
 
-        internal void UnlockRead(ulong Token)
+        // A request that ends hands the lock on. One that found nothing changed nothing for the others.
+        internal void UnlockRead(ulong Token, bool Ends)
         {
             if (Base == null || Disconnected)
                 return;
 
             Inbound.WriteField(WaitingReadField, 0);
             Unlock(Inbound.Block + ReadLockField, Token);
+            if (Ends)
+                Announce(Inbound.Block + ReadWaitersField);
         }
 
         internal bool TryLockWrite(ulong Token)
@@ -263,13 +304,15 @@ namespace Brovan.Core.Emulation.OS.Windows
             return true;
         }
 
-        internal void UnlockWrite(ulong Token)
+        internal void UnlockWrite(ulong Token, bool Ends)
         {
             if (Base == null || Disconnected)
                 return;
 
             AbandonWrite();
             Unlock(Outbound.Block + WriteLockField, Token);
+            if (Ends)
+                Announce(Outbound.Block + WriteWaitersField);
         }
 
         private void AbandonWrite()
@@ -282,6 +325,8 @@ namespace Brovan.Core.Emulation.OS.Windows
                 Outbound.MarkBroken();
             else
                 Outbound.WriteField(SessionRing.WriteFrameRemainingField, 0);
+
+            Announce(Outbound.Block + ReadWaitersField);
         }
 
         // Byte mode takes whatever is queued, across frame boundaries.
@@ -327,7 +372,11 @@ namespace Brovan.Core.Emulation.OS.Windows
             }
 
             if (Copied != 0)
+            {
                 Inbound.WriteField(WaitingReadField, (uint)(Wanted - Copied));
+                Announce(Inbound.Block + WriteWaitersField);
+            }
+
             More = Inbound.ReadField(SessionRing.WriteFrameRemainingField) != 0 || Inbound.Used() != 0;
             return Copied;
         }
@@ -379,6 +428,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             Copied = Take;
             MessageLeft = Remaining - (uint)Take != 0;
+            Announce(Inbound.Block + WriteWaitersField);
             return true;
         }
 
@@ -454,9 +504,18 @@ namespace Brovan.Core.Emulation.OS.Windows
             Outbound.PublishFrame(Source);
             if (Left == 0)
                 Outbound.WriteField(SessionRing.WriteFrameRemainingField, 0);
+
+            Announce(Outbound.Block + ReadWaitersField);
         }
 
-        internal bool TryWriteFrame(ReadOnlySpan<byte> Source) => Base != null && Outbound.TryWriteFrame(Source);
+        internal bool TryWriteFrame(ReadOnlySpan<byte> Source)
+        {
+            if (Base == null || !Outbound.TryWriteFrame(Source))
+                return false;
+
+            Announce(Outbound.Block + ReadWaitersField);
+            return true;
+        }
 
         // A message larger than the ring goes in pieces under the write lock. -1 when the length does not fit yet.
         internal int WriteMessagePiece(ReadOnlySpan<byte> Rest, int TotalLength, bool First)
@@ -488,6 +547,8 @@ namespace Brovan.Core.Emulation.OS.Windows
             Outbound.WriteField(SessionRing.WriteFrameRemainingField, Left);
             Outbound.AddPayload(Take);
             Outbound.WriteField(SessionRing.WriteCursorField, unchecked(Cursor + (uint)Take));
+            if (First || Take > 0)
+                Announce(Outbound.Block + ReadWaitersField);
             return Take;
         }
 
@@ -578,6 +639,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             }
 
             LeaveTransition(Base);
+            AnnounceToAll();
             return Observed != StateDisconnected;
         }
 
@@ -856,6 +918,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 if (Status != NTSTATUS.STATUS_SUCCESS)
                     return Status;
 
+                Client.AnnounceToAll();
                 Channel = Client;
                 Claimed = true;
                 return NTSTATUS.STATUS_SUCCESS;
@@ -955,6 +1018,8 @@ namespace Brovan.Core.Emulation.OS.Windows
                     uint Observed = ReadField(StateOffset);
                     RemoveInstance = Observed != StateCreating && CompareExchangeAt(Base, StateOffset, StateDeleting, Observed) == Observed;
                 }
+
+                AnnounceToAll();
             }
 
             Mapping?.Dispose();

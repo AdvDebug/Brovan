@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using System.Numerics;
 using System.IO.MemoryMappedFiles;
 using System.Runtime.CompilerServices;
 using Brovan.Core.Helpers;
@@ -129,6 +130,32 @@ namespace Brovan.Core.Emulation.OS.Windows
             Map = null;
             Stream = null;
             Base = null;
+        }
+    }
+
+    // Who waits for a change in shared memory, as a mask of session slots. A waiter marks itself and then looks. A changer
+    // publishes the change and then rings, so the waiter sees the change or the changer sees the mark. A ring takes the marks.
+    internal static unsafe class SessionWaiters
+    {
+        // False when the mark was still there.
+        internal static bool Mark(ulong* Waiters)
+        {
+            int Slot = GuestSession.OwnSlot;
+            if (Slot < 0)
+                return false;
+
+            ulong Own = 1UL << Slot;
+            return (Volatile.Read(ref *Waiters) & Own) == 0 && (Interlocked.Or(ref *Waiters, Own) & Own) == 0;
+        }
+
+        internal static void Ring(ulong* Waiters)
+        {
+            Interlocked.MemoryBarrier();
+            if (Volatile.Read(ref *Waiters) == 0)
+                return;
+
+            for (ulong Slots = Interlocked.Exchange(ref *Waiters, 0); Slots != 0; Slots &= Slots - 1)
+                SessionPump.Ring(BitOperations.TrailingZeroCount(Slots));
         }
     }
 

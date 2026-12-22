@@ -4,10 +4,14 @@ using System.Threading;
 
 namespace Brovan.Core.Emulation.OS.Windows
 {
-    // Generation is read without KernelLock.
     internal interface IPendingIoSource
     {
+        // Read without KernelLock, unless the source rings.
         long Generation { get; }
+
+        // A change rings the doorbell of a process whose request marked itself. The source can lie in memory that is only safe to
+        // read under KernelLock.
+        bool RingsDoorbell => false;
     }
 
     internal abstract class PendingIoRequest : ParkedIoRequest
@@ -20,6 +24,11 @@ namespace Brovan.Core.Emulation.OS.Windows
         internal abstract bool TryProgress(BinaryEmulator Instance);
 
         internal virtual IPendingIoSource WaitsOn => null;
+
+        internal PendingIoQueue.Watch Watched;
+
+        // For a source that rings. True when the mark was gone, so a change can have come before this one.
+        internal virtual bool MarkWaiting() => false;
 
         internal virtual bool TryEndWithoutWaiting() => false;
 
@@ -69,10 +78,13 @@ namespace Brovan.Core.Emulation.OS.Windows
         }
     }
 
-    // The scheduler polls these, because data from another process does not wake this one.
+    // Requests that the scheduler tries again, each pass or when the source they wait on moved.
     internal sealed class PendingIoQueue
     {
-        private sealed class Watch
+        // A lost ring costs this much.
+        private const int FullTryIntervalMilliseconds = 50;
+
+        internal sealed class Watch
         {
             internal IPendingIoSource Source;
             internal long Seen;
@@ -81,8 +93,15 @@ namespace Brovan.Core.Emulation.OS.Windows
         }
 
         private readonly List<PendingIoRequest> Pending = new List<PendingIoRequest>();
-        private Watch[] Watches = Array.Empty<Watch>();
+        private readonly Dictionary<IPendingIoSource, Watch> Watches = new Dictionary<IPendingIoSource, Watch>(ReferenceEqualityComparer.Instance);
+        private readonly Stack<Watch> Spare = new Stack<Watch>();
+
+        // The watches of the sources that do not ring. They stay for the next request.
+        private Watch[] Polled = Array.Empty<Watch>();
         private int EveryPass;
+        private int WaitForRing;
+        private long NextFullTry;
+        private bool MissedRing;
         private ulong Pass;
 
         internal int Count => Pending.Count;
@@ -92,10 +111,10 @@ namespace Brovan.Core.Emulation.OS.Windows
         {
             get
             {
-                if (Volatile.Read(ref EveryPass) != 0)
+                if (Volatile.Read(ref EveryPass) != 0 || Volatile.Read(ref MissedRing) || IsFullTryDue)
                     return true;
 
-                foreach (Watch Watched in Volatile.Read(ref Watches))
+                foreach (Watch Watched in Volatile.Read(ref Polled))
                 {
                     if (Volatile.Read(ref Watched.Waiting) != 0 && Watched.Source.Generation != Volatile.Read(ref Watched.Seen))
                         return true;
@@ -105,8 +124,10 @@ namespace Brovan.Core.Emulation.OS.Windows
             }
         }
 
+        private bool IsFullTryDue => Volatile.Read(ref WaitForRing) != 0 && Environment.TickCount64 >= Volatile.Read(ref NextFullTry);
+
         // Before is the generation from before the first try, so a change since then is not lost.
-        private void Add(PendingIoRequest Request, long Before)
+        private void Add(BinaryEmulator Instance, PendingIoRequest Request, long Before)
         {
             Request.Io.Event?.MarkKept();
             Pending.Add(Request);
@@ -117,43 +138,61 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return;
             }
 
-            Watch Watched = FindWatch(Source);
-            if (Watched == null)
+            if (!Watches.TryGetValue(Source, out Watch Watched))
             {
-                Watched = new Watch { Source = Source, Seen = Before };
-                Watch[] Grown = new Watch[Watches.Length + 1];
-                Watches.CopyTo(Grown, 0);
-                Grown[^1] = Watched;
-                Volatile.Write(ref Watches, Grown);
+                Watched = Source.RingsDoorbell && Spare.TryPop(out Watch Old) ? Old : new Watch();
+                Watched.Source = Source;
+                Watched.Seen = Before;
+                Watches.Add(Source, Watched);
+                if (!Source.RingsDoorbell)
+                    Volatile.Write(ref Polled, [.. Polled, Watched]);
             }
-
             else if (Before < Watched.Seen)
             {
                 Volatile.Write(ref Watched.Seen, Before);
             }
 
+            Request.Watched = Watched;
             Volatile.Write(ref Watched.Waiting, Watched.Waiting + 1);
+            if (!Source.RingsDoorbell)
+                return;
+
+            if (WaitForRing == 0)
+                Volatile.Write(ref NextFullTry, Environment.TickCount64 + FullTryIntervalMilliseconds);
+            Volatile.Write(ref WaitForRing, WaitForRing + 1);
+
+            // A change from before the mark rang nobody.
+            Request.MarkWaiting();
+            if (Source.Generation != Before)
+            {
+                Volatile.Write(ref MissedRing, true);
+                Instance.WakeSignal.Bump();
+            }
         }
 
         private void RemoveAt(int Index)
         {
-            IPendingIoSource Source = Pending[Index].WaitsOn;
+            Watch Watched = Pending[Index].Watched;
+            Pending[Index].Watched = null;
             Pending.RemoveAt(Index);
-            if (Source == null)
-                Volatile.Write(ref EveryPass, EveryPass - 1);
-            else if (FindWatch(Source) is Watch Watched)
-                Volatile.Write(ref Watched.Waiting, Watched.Waiting - 1);
-        }
-
-        private Watch FindWatch(IPendingIoSource Source)
-        {
-            foreach (Watch Watched in Watches)
+            if (Watched == null)
             {
-                if (ReferenceEquals(Watched.Source, Source))
-                    return Watched;
+                Volatile.Write(ref EveryPass, EveryPass - 1);
+                return;
             }
 
-            return null;
+            Volatile.Write(ref Watched.Waiting, Watched.Waiting - 1);
+            if (!Watched.Source.RingsDoorbell)
+                return;
+
+            Volatile.Write(ref WaitForRing, WaitForRing - 1);
+            if (Watched.Waiting != 0)
+                return;
+
+            Watches.Remove(Watched.Source);
+            Watched.Source = null;
+            Watched.Moved = false;
+            Spare.Push(Watched);
         }
 
         // NT waits inside the call on a synchronous file, so the calling thread parks until the request ends.
@@ -198,7 +237,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return Request.Status;
             }
 
-            Add(Request, Before);
+            Add(Instance, Request, Before);
 
             if (Request.File.Synchronous)
                 Instance.WinHelper.ParkForIoRequest(Request);
@@ -211,10 +250,22 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (Pending.Count == 0)
                 return;
 
-            foreach (Watch Watched in Watches)
+            bool TryAll = IsFullTryDue;
+            if (TryAll)
+                Volatile.Write(ref NextFullTry, Environment.TickCount64 + FullTryIntervalMilliseconds);
+            Volatile.Write(ref MissedRing, false);
+
+            // A ring can take a mark after its change was seen, so a request without its mark is tried even when nothing moved.
+            foreach (PendingIoRequest Request in Pending)
+            {
+                if (Request.Watched is { } Marked && Request.MarkWaiting())
+                    Marked.Moved = true;
+            }
+
+            foreach (Watch Watched in Watches.Values)
             {
                 long Generation = Watched.Source.Generation;
-                Watched.Moved = Generation != Watched.Seen;
+                Watched.Moved |= Generation != Watched.Seen || (TryAll && Watched.Source.RingsDoorbell);
                 Volatile.Write(ref Watched.Seen, Generation);
             }
 
@@ -231,7 +282,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                     continue;
                 }
 
-                if (Request.WaitsOn is IPendingIoSource Source && FindWatch(Source) is { Moved: false })
+                if (Request.Watched is { Moved: false })
                     continue;
 
                 if (Request.IsClaimed(Stamp))
@@ -246,6 +297,9 @@ namespace Brovan.Core.Emulation.OS.Windows
                 RemoveAt(i--);
                 Request.Report(Instance, true);
             }
+
+            foreach (Watch Watched in Watches.Values)
+                Watched.Moved = false;
         }
 
         // A zero IoStatusBlock matches every request on the file, and a negative thread id matches every thread.
