@@ -318,6 +318,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         internal const uint WM_MOUSEWHEEL = 0x020A;
         internal const uint WM_XBUTTONDOWN = 0x020B;
         internal const uint WM_XBUTTONUP = 0x020C;
+        private const uint WM_CAPTURECHANGED = 0x0215;
         internal const uint WM_POINTERUPDATE = 0x0245;
         internal const uint WM_POINTERDOWN = 0x0246;
         internal const uint WM_POINTERUP = 0x0247;
@@ -1290,13 +1291,39 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             return GetState(Instance).CaptureWindow;
         }
 
-        internal static ulong SetCaptureWindow(BinaryEmulator Instance, ulong Hwnd)
+        // NT keeps one capture window per input queue. Here the process has one, and only the queue of that window sees it.
+        internal static ulong GetCaptureOfThread(BinaryEmulator Instance, uint ThreadId)
         {
-            Win32kState State = GetState(Instance);
-            ulong Previous = State.CaptureWindow;
+            ulong Capture = GetState(Instance).CaptureWindow;
+            return Instance.WinHelper.GetWindow(Capture) is { } Window && SharesInputQueue(Instance, Window, ThreadId) ? Capture : 0;
+        }
+
+        private static void SetCaptureWindow(BinaryEmulator Instance, Win32kState State, ulong Hwnd)
+        {
             State.CaptureWindow = Hwnd;
             Instance.WinHelper.SetUserCaptureActive(Hwnd != 0);
-            return Previous;
+        }
+
+        // NT: xxxCapture. The window that had the capture hears who takes it, also when that is the window itself.
+        internal static void ChangeCapture(BinaryEmulator Instance, ulong Hwnd, ulong Result)
+        {
+            Win32kState State = GetState(Instance);
+            WinWindow Previous = Instance.WinHelper.GetWindow(GetCaptureOfThread(Instance, Instance.CurrentThread?.ThreadId ?? 0));
+            if (Previous != null || Hwnd != 0)
+                SetCaptureWindow(Instance, State, Hwnd);
+
+            if (Previous is not { WndProc: not 0 }
+                || !InvokeWindowProc(Instance, Previous.Hwnd, Previous.WndProc, WM_CAPTURECHANGED, 0, Hwnd, DeferredSyscallResult: Result))
+            {
+                Instance.SetRawSyscallReturn(Result);
+            }
+        }
+
+        internal static void ForgetInputWindow(BinaryEmulator Instance, ulong Hwnd)
+        {
+            Win32kState State = GetState(Instance);
+            if (State.CaptureWindow == Hwnd)
+                SetCaptureWindow(Instance, State, 0);
         }
 
         internal static bool IsKnownWindow(BinaryEmulator Instance, ulong Hwnd)
@@ -1354,7 +1381,8 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         // NT: DeleteDC on the own DC of a window cleans it and keeps it.
         private static bool DeleteDeviceContext(BinaryEmulator Instance, ulong Hdc)
         {
-            if (!GetState(Instance).DeviceContexts.TryGetValue(Hdc, out Win32kDeviceContext Dc) || !Dc.Owned)
+            Dictionary<ulong, Win32kDeviceContext> Contexts = GetState(Instance).DeviceContexts;
+            if (!Contexts.TryGetValue(Hdc, out Win32kDeviceContext Dc) || !Dc.Owned)
                 return ReleaseDeviceContext(Instance, Hdc);
 
             if (Dc.SavedStates != null)
@@ -1362,8 +1390,9 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
             DropObject(Instance, Dc.SelectedBitmap);
             Instance.WinHelper.ResetDcAttributes((ushort)Hdc);
-            GetState(Instance).DeviceContexts[Hdc] = NewDeviceContext(Instance, Hdc, Dc.Hwnd, false, true);
-            GetState(Instance).DeviceContexts[Hdc].Owned = true;
+            Win32kDeviceContext Clean = NewDeviceContext(Instance, Hdc, Dc.Hwnd, false, true);
+            Clean.Owned = true;
+            Contexts[Hdc] = Clean;
             PublishDcVisibleArea(Instance, Hdc);
             return true;
         }
@@ -5436,12 +5465,17 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         // NT: xxxScanSysQueue. The hit test, the double click and the filter are settled when the input is read.
         private static Win32kMessage AsRead(BinaryEmulator Instance, Win32kState State, in Win32kMessage Input)
         {
-            if (Input.AsksHit && GetCaptureWindow(Instance) == 0 && Instance.WinHelper.GetWindow(Input.Hwnd) is { WndProc: not 0 })
+            WinWindow Window = Instance.WinHelper.GetWindow(Input.Hwnd);
+            ulong Capture = IsPointerInput(Input.Message) && Window != null ? GetCaptureOfThread(Instance, Window.OwnerThreadId) : 0;
+            if (Input.AsksHit && Capture == 0 && Window is { WndProc: not 0 })
                 return Input;
 
-            uint Message = IsDoubleClick(Instance, State, Input) ? Input.Message + DoubleClickDelta : Input.Message;
-            return new Win32kMessage(Input.Hwnd, Message, Input.WParam, Input.LParam, Input.Time, Input.X, Input.Y, IsInput: true);
+            Win32kMessage Read = Capture != 0 && Capture != Input.Hwnd ? ApplyHit(Instance, Input, Capture, HtClient) : Input;
+            uint Message = IsDoubleClick(Instance, State, Read) ? Read.Message + DoubleClickDelta : Read.Message;
+            return new Win32kMessage(Read.Hwnd, Message, Read.WParam, Read.LParam, Read.Time, Read.X, Read.Y, IsInput: true);
         }
+
+        private static bool IsPointerInput(uint Message) => Message >= WM_MOUSEMOVE && Message <= WM_XBUTTONUP && Message != WM_MOUSEWHEEL;
 
         private static bool IsDoubleClick(BinaryEmulator Instance, Win32kState State, in Win32kMessage Input)
         {
@@ -5462,11 +5496,14 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
         private static void NoteClick(Win32kState State, in Win32kMessage Input, in Win32kMessage Read)
         {
+            if (Read.Message == WM_LBUTTONUP)
+                State.PressedFrameButton = default;
+
             if (!IsButtonDown(Input.Message, out uint Down))
                 return;
 
             State.LastClick = Read.Message != Input.Message ? default
-                : new Win32kClick(true, Down, Input.WParam >> 16, Input.Hwnd, Input.Time, Input.X, Input.Y);
+                : new Win32kClick(true, Down, Input.WParam >> 16, Read.Hwnd, Input.Time, Input.X, Input.Y);
         }
 
         private const ulong SentPostedFlag = 0x80000000;
@@ -5494,8 +5531,11 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
                 // A read from inside the hit test takes the message as a client message.
                 AnswerHit(Instance, Message, Message.Hwnd, HtClient);
-                CallbackEntered = new WinHitTestRead(Message, Instance.WinHelper.GetSyscallRip()).Ask(Instance);
-                return CallbackEntered;
+                if (!new WinHitTestRead(Message, Instance.WinHelper.GetSyscallRip()).Ask(Instance))
+                    Instance.WinHelper.RestartSyscall();
+
+                CallbackEntered = true;
+                return true;
             }
 
             WinWindow Window = null;
@@ -6343,7 +6383,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
                 TrackKeyState(State, Message, WParam, LParam);
 
-                if (Message >= WM_MOUSEMOVE && Message <= WM_XBUTTONUP && Message != WM_MOUSEWHEEL)
+                if (IsPointerInput(Message))
                 {
                     LParam = TrackHostPointer(Instance, State, Root, in Event);
 
@@ -6435,7 +6475,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         // point on any other part of the frame the guest draws goes nowhere.
         private static bool TryRouteNonClient(BinaryEmulator Instance, Win32kState State, ulong Root, uint Message)
         {
-            if (Message < WM_MOUSEMOVE || Message > WM_XBUTTONUP || Message == WM_MOUSEWHEEL || GetCaptureWindow(Instance) != 0)
+            if (!IsPointerInput(Message) || GetCaptureWindow(Instance) != 0)
                 return false;
 
             WinWindow Window = Instance.WinHelper.GetWindow(Root);
@@ -6453,8 +6493,8 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         }
 
         // NT asks every window. Here only one that made its own frame is asked, because the host has the frame of the others.
-        private static bool HasOwnHitTest(BinaryEmulator Instance, ulong Root, uint Message) => Message >= WM_MOUSEMOVE && Message <= WM_XBUTTONUP
-            && Message != WM_MOUSEWHEEL && Instance.WinHelper.GetWindow(Root)?.OwnFrame != null && GetCaptureWindow(Instance) == 0;
+        private static bool HasOwnHitTest(BinaryEmulator Instance, ulong Root, uint Message)
+            => IsPointerInput(Message) && Instance.WinHelper.GetWindow(Root)?.OwnFrame != null && GetCaptureWindow(Instance) == 0;
 
         private static bool IsInGuestFrame(BinaryEmulator Instance, WinWindow Window, int ScreenX, int ScreenY)
         {

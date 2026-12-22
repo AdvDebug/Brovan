@@ -28,7 +28,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
             if (Routine == ThreadStateCaptureWindow)
             {
-                Instance.SetRawSyscallReturn(Win32kHelper.GetCaptureWindow(Instance));
+                Instance.SetRawSyscallReturn(Win32kHelper.GetCaptureOfThread(Instance, Instance.CurrentThread?.ThreadId ?? 0));
                 return NTSTATUS.STATUS_SUCCESS;
             }
 

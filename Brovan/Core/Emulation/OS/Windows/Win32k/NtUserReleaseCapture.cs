@@ -6,10 +6,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
     {
         public NTSTATUS Handle(BinaryEmulator Instance)
         {
-
-            Win32kHelper.SetCaptureWindow(Instance, 0);
-            Instance.SetLastWinError(0);
-            Instance.SetBooleanSyscallReturn(true);
+            Win32kHelper.ChangeCapture(Instance, 0, 1);
             return NTSTATUS.STATUS_SUCCESS;
         }
     }
