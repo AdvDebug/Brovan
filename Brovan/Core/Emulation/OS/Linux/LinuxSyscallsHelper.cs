@@ -2431,6 +2431,7 @@ namespace Brovan.Core.Emulation.OS.Linux
 
         // A Linux signal handler starts with these (fpu__clear_user_states).
         private const ulong HandlerFpuControlWord = 0x037F;
+        private const ulong UserCodeSelector64 = 0x33;
         private const ulong HandlerMxcsr = 0x1F80;
         private const ulong X87ExceptionStatusBits = 0x80FF;
 
@@ -2726,6 +2727,7 @@ namespace Brovan.Core.Emulation.OS.Linux
             Thread.State = EmulatedThreadState.Running;
 
             LoadContextIntoLiveRegisters(Instance, Thread.Context, State);
+            Instance.EnterUserCode(UserCodeSelector64);
 
             // The x87 stack is left as it is, because the signal frame does not save it.
             Instance.WriteRegister(Registers.UC_X86_REG_FPCW, HandlerFpuControlWord);

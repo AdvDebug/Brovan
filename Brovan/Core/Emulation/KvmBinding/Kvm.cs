@@ -1708,8 +1708,9 @@ namespace Brovan.Core.Emulation
             }
         }
 
-        private LinuxKvmSegment MakeSegment(ushort selector, bool isCode, bool isUser)
-            => MakeSegment(selector, isCode, isUser, _guest64 && isCode);
+        // The mode follows the selector, as it does when the processor loads it from the GDT.
+        private static LinuxKvmSegment MakeSegment(ushort selector, bool isCode, bool isUser)
+            => MakeSegment(selector, isCode, isUser, isCode && (selector | 3) == KvmConstants.UserCodeSelector);
 
         private static LinuxKvmSegment MakeSegment(ushort selector, bool isCode, bool isUser, bool code64)
         {
@@ -2474,7 +2475,7 @@ namespace Brovan.Core.Emulation
             }
 
             if (vp.ThreadId != threadId)
-                LeaveSyscallStub(vp);
+                LeaveThread(vp);
             vp.ThreadId = threadId;
             _threadProcessors[threadId] = vp;
             return true;
@@ -2498,7 +2499,7 @@ namespace Brovan.Core.Emulation
             VirtualProcessor vp = _threadProcessors.TryGetValue(threadId, out VirtualProcessor bound) ? bound : (VirtualProcessor)_pool[0];
             if (vp.ThreadId != threadId)
             {
-                LeaveSyscallStub(vp);
+                LeaveThread(vp);
                 vp.ThreadId = threadId;
             }
             ProcessorPool.Select(vp);
@@ -3659,7 +3660,7 @@ namespace Brovan.Core.Emulation
             ref LinuxKvmRun run = ref GetRunRef();
             run.Regs.Rip = (uint)run.Regs.Rcx - 2u;
             run.Regs.Rflags = run.Regs.R11;
-            run.Sregs.Cs = MakeSegment(KvmConstants.UserCodeSelector32, true, true, code64: false);
+            run.Sregs.Cs = MakeSegment(KvmConstants.UserCodeSelector32, true, true);
             run.Sregs.Ss = MakeSegment(KvmConstants.UserDataSelector, false, true);
             run.DirtyRegs |= KvmConstants.SyncGeneralRegisters | KvmConstants.SyncSpecialRegisters;
 
@@ -3904,6 +3905,18 @@ namespace Brovan.Core.Emulation
         {
             if (before != after && (name == GpRegisterName.Rcx || name == GpRegisterName.R11))
                 CurrentVp.SyscallScratchWritten = true;
+        }
+
+        // The last thread may have left the processor in the syscall stub or in the other code mode.
+        private void LeaveThread(VirtualProcessor vp)
+        {
+            LeaveSyscallStub(vp);
+            ref LinuxKvmRun run = ref GetRunRef(vp);
+            if (run.Sregs.Cs.Selector == _userCodeSelector)
+                return;
+
+            run.Sregs.Cs = MakeSegment(_userCodeSelector, true, true);
+            run.DirtyRegs |= KvmConstants.SyncSpecialRegisters;
         }
 
         private static void LeaveSyscallStub(VirtualProcessor vp)
@@ -4384,7 +4397,7 @@ namespace Brovan.Core.Emulation
             {
                 case Registers.UC_X86_REG_FS_BASE: s.Fs.Base = value; return true;
                 case Registers.UC_X86_REG_GS_BASE: s.Gs.Base = value; return true;
-                case Registers.UC_X86_REG_CS: s.Cs.Selector = (ushort)value; return true;
+                case Registers.UC_X86_REG_CS: s.Cs = MakeSegment((ushort)value, true, true); return true;
                 case Registers.UC_X86_REG_SS: s.Ss.Selector = (ushort)value; return true;
                 case Registers.UC_X86_REG_DS: s.Ds.Selector = (ushort)value; return true;
                 case Registers.UC_X86_REG_ES: s.Es.Selector = (ushort)value; return true;

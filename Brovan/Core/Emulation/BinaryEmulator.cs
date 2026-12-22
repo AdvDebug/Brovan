@@ -3030,6 +3030,15 @@ namespace Brovan.Core.Emulation
             c.CS = Vals[0]; c.SS = Vals[1]; c.DS = Vals[2]; c.ES = Vals[3]; c.FS = Vals[4]; c.GS = Vals[5];
         }
 
+        // A kernel enters user code on the code selector of the guest, also when the thread was in the other code mode. Unicorn
+        // runs on selectors of its own, with RPL 0.
+        internal void EnterUserCode(ulong CodeSelector)
+        {
+            ulong Current = ReadRegister(Registers.UC_X86_REG_CS);
+            if ((Current & 3) == 3 && Current != CodeSelector)
+                WriteRegister(Registers.UC_X86_REG_CS, CodeSelector);
+        }
+
         // Only the backend's own pages sit above MaxMappableAddress, so a breakpoint there could never hit guest memory.
         private void WriteDebugRegisterBatch(CpuContext c, int Count)
         {

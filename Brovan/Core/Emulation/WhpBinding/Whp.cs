@@ -220,7 +220,6 @@ namespace Brovan.Core.Emulation
 
         private readonly WhvRegisterValue _userCodeSegment;
         private readonly WhvRegisterValue _userDataSegment;
-        private readonly WhvRegisterValue _compatCodeSegment;
 
         private readonly HookTable _hooks = new();
         private readonly List<MmioRegion> _mmioRegions = new();
@@ -477,7 +476,6 @@ namespace Brovan.Core.Emulation
             _guest64 = mode == Mode.MODE_64;
             _userCodeSegment = MakeSegment(_guest64 ? WhpConstants.UserCodeSelector : WhpConstants.UserCodeSelector32, true, true);
             _userDataSegment = MakeSegment(_guest64 ? WhpConstants.UserDataSelector : WhpConstants.UserDataSelector32, false, true);
-            _compatCodeSegment = WhvRegisterValue.FromSegment(0, 0xFFFFFFFF, WhpConstants.UserCodeSelector32, SegmentAttributes(true, true, code64: false));
 
             EnsurePlatformSupport();
             _timestampCounterFrequency = QueryTimestampCounterFrequency();
@@ -1862,8 +1860,9 @@ namespace Brovan.Core.Emulation
             return (ushort)(type | (1 << 4) | (dpl << 5) | (1 << 7) | (l << 13) | (db << 14) | (1 << 15));
         }
 
-        private WhvRegisterValue MakeSegment(ushort selector, bool isCode, bool isUser)
-            => WhvRegisterValue.FromSegment(0, 0xFFFFFFFF, selector, SegmentAttributes(isCode, isUser, _guest64 && isCode));
+        // The mode follows the selector, as it does when the processor loads it from the GDT.
+        private static WhvRegisterValue MakeSegment(ushort selector, bool isCode, bool isUser)
+            => WhvRegisterValue.FromSegment(0, 0xFFFFFFFF, selector, SegmentAttributes(isCode, isUser, isCode && (selector | 3) == WhpConstants.UserCodeSelector));
 
         private static void QueueCsSs(VirtualProcessor vp, WhvRegisterValue cs, WhvRegisterValue ss)
         {
@@ -1873,7 +1872,7 @@ namespace Brovan.Core.Emulation
             vp.ReturnArmed = PendingReturn.None;
         }
 
-        private void QueueUserCsSs(VirtualProcessor vp, ulong cs, ulong ss)
+        private static void QueueUserCsSs(VirtualProcessor vp, ulong cs, ulong ss)
             => QueueCsSs(vp, MakeSegment((ushort)(cs | 3), true, true), MakeSegment((ushort)(ss | 3), false, true));
 
         private void ClearTrapFlag(VirtualProcessor vp)
@@ -3612,7 +3611,7 @@ namespace Brovan.Core.Emulation
             regs.Rip = (uint)regs.Rcx - 2u;
             regs.Rflags = regs.R11;
             vp.RegsDirty = true;
-            QueueCsSs(vp, _compatCodeSegment, _userDataSegment);
+            QueueCsSs(vp, MakeSegment(WhpConstants.UserCodeSelector32, true, true), _userDataSegment);
 
             if (HandleException(6, 0))
                 return true;
@@ -4603,7 +4602,7 @@ namespace Brovan.Core.Emulation
             {
                 case Registers.UC_X86_REG_FS_BASE: WriteSegmentBase(WhvRegisterName.Fs, value); return true;
                 case Registers.UC_X86_REG_GS_BASE: WriteSegmentBase(WhvRegisterName.Gs, value); return true;
-                case Registers.UC_X86_REG_CS: WriteSegmentSelector(WhvRegisterName.Cs, value); return true;
+                case Registers.UC_X86_REG_CS: WriteCodeSelector(value); return true;
                 case Registers.UC_X86_REG_SS: WriteSegmentSelector(WhvRegisterName.Ss, value); return true;
                 case Registers.UC_X86_REG_DS: WriteSegmentSelector(WhvRegisterName.Ds, value); return true;
                 case Registers.UC_X86_REG_ES: WriteSegmentSelector(WhvRegisterName.Es, value); return true;
@@ -4764,6 +4763,16 @@ namespace Brovan.Core.Emulation
                 if (WhpNative.Failed(hr))
                     throw new WhpException("WHvGetVirtualProcessorRegisters failed", hr);
             }
+        }
+
+        private void WriteCodeSelector(ulong selector)
+        {
+            VirtualProcessor vp = CurrentVp;
+            WhvRegisterValue segment = MakeSegment((ushort)selector, true, true);
+            if (vp.SegmentsDirty)
+                vp.PendingCs = segment;
+            else
+                SetSingleRegister(WhvRegisterName.Cs, segment);
         }
 
         private void WriteSegmentSelector(WhvRegisterName name, ulong selector)

@@ -4719,6 +4719,10 @@ namespace Brovan.Core.Emulation.OS.Windows
                 | WindowsThreadContext64.CONTEXT_SEGMENTS | WindowsThreadContext64.CONTEXT_FLOATING_POINT | WindowsThreadContext64.CONTEXT_DEBUG_REGISTERS
                 | WindowsThreadContext64.CONTEXT_EXTENDED_REGISTERS;
 
+            // NT: a fault in 64-bit code of a WOW64 process does not reach the 32-bit handlers.
+            if ((ushort)Emulator.ReadRegister(Registers.UC_X86_REG_CS) == WindowsGuest.NtUserCodeSelector)
+                return false;
+
             uint InitialEsp = Emulator.ReadRegister32(Registers.UC_X86_REG_ESP);
             uint InitialEip = Emulator.ReadRegister32(Registers.UC_X86_REG_EIP);
             uint InitialEFlags = Emulator.ReadRegister32(Registers.UC_X86_REG_EFLAGS);
@@ -4846,6 +4850,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             // NT keeps TF in the CONTEXT but runs the dispatcher without it (KiDispatchException).
             Emulator.WriteRegister(Registers.UC_X86_REG_RSP, ContextAddress);
             Emulator.WriteRegister(Registers.UC_X86_REG_RIP, DispatcherAddress);
+            Emulator.EnterUserCode(WindowsGuest.NtUserCodeSelector);
             if ((InitialEFlags & (ulong)CPUFlags.TF) != 0)
                 Emulator.WriteRegister(Registers.UC_X86_REG_EFLAGS, InitialEFlags & ~(ulong)CPUFlags.TF);
             EmulatedThread EmuThread = Emulator.CurrentThread;
@@ -5053,6 +5058,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             Thread.Context.RIP = Dispatcher;
             Emulator.WriteRegister(Registers.UC_X86_REG_RSP, NewRsp);
             Emulator.WriteRegister(Registers.UC_X86_REG_RIP, Dispatcher);
+            Emulator.EnterUserCode(WindowsGuest.NtUserCodeSelector);
             return true;
         }
 
@@ -5109,6 +5115,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             {
                 Emulator.WriteRegister32(Registers.UC_X86_REG_ESP, NewEsp);
                 Emulator.WriteRegister32(Registers.UC_X86_REG_EIP, (uint)Dispatcher);
+                Emulator.EnterUserCode(WindowsGuest.NtUserCodeSelector32);
             }
             return true;
         }
