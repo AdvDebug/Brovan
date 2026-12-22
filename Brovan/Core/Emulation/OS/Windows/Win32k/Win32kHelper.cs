@@ -430,6 +430,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
             public Win32kClick LastClick;
             public (ulong Hwnd, uint Hit) PressedFrameButton;
+            public readonly MouseTrack Track = new();
             public uint LastInputSerial;
 
             public uint QueuedWakeBits;
@@ -530,6 +531,9 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             public uint Elapse;
             public long Due;
             public uint ThreadId;
+
+            // MouseTrack's own timer, which KillTimer does not find and WM_TIMER does not report.
+            public bool IsHover;
         }
 
         internal sealed class Win32kCaret
@@ -1315,6 +1319,8 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             if (Previous != null || Hwnd != 0)
                 SetCaptureWindow(Instance, State, Hwnd);
 
+            State.Track.Settle(Instance);
+
             if (Previous is not { WndProc: not 0 }
                 || !InvokeWindowProc(Instance, Previous.Hwnd, Previous.WndProc, WM_CAPTURECHANGED, 0, Hwnd, DeferredSyscallResult: Result))
             {
@@ -1325,8 +1331,12 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         internal static void ForgetInputWindow(BinaryEmulator Instance, ulong Hwnd)
         {
             Win32kState State = GetState(Instance);
-            if (State.CaptureWindow == Hwnd)
-                SetCaptureWindow(Instance, State, 0);
+            State.Track.Forget(Instance, Hwnd);
+            if (State.CaptureWindow != Hwnd)
+                return;
+
+            SetCaptureWindow(Instance, State, 0);
+            State.Track.Settle(Instance);
         }
 
         internal static bool IsKnownWindow(BinaryEmulator Instance, ulong Hwnd)
@@ -5209,18 +5219,14 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         {
             Win32kState State = GetState(Instance);
 
-            if (Elapse < USER_TIMER_MINIMUM)
-                Elapse = USER_TIMER_MINIMUM;
-            else if (Elapse > USER_TIMER_MAXIMUM)
-                Elapse = USER_TIMER_MAXIMUM;
-
+            Elapse = Math.Clamp(Elapse, USER_TIMER_MINIMUM, USER_TIMER_MAXIMUM);
             if (Hwnd == 0)
                 Id = State.NextWindowlessTimerId++;
 
             Win32kTimer Timer = null;
             foreach (Win32kTimer Candidate in State.Timers)
             {
-                if (Candidate.Hwnd == Hwnd && Candidate.Id == Id)
+                if (Candidate.Hwnd == Hwnd && Candidate.Id == Id && !Candidate.IsHover)
                 {
                     Timer = Candidate;
                     break;
@@ -5248,7 +5254,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
             for (int i = 0; i < State.Timers.Count; i++)
             {
-                if (State.Timers[i].Hwnd != Hwnd || State.Timers[i].Id != Id)
+                if (State.Timers[i].Hwnd != Hwnd || State.Timers[i].Id != Id || State.Timers[i].IsHover)
                     continue;
 
                 if (!TimerOwnedByThread(Instance, State.Timers[i], ThreadId))
@@ -5259,6 +5265,26 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             }
 
             return false;
+        }
+
+        internal static Win32kTimer StartHoverTimer(BinaryEmulator Instance, ulong Hwnd, uint Elapse)
+        {
+            Win32kTimer Timer = new Win32kTimer { Hwnd = Hwnd, Elapse = Math.Clamp(Elapse, USER_TIMER_MINIMUM, USER_TIMER_MAXIMUM), IsHover = true };
+            RestartHoverTimer(Instance, Timer);
+            GetState(Instance).Timers.Add(Timer);
+            WakeMessageWaiters(Instance);
+            return Timer;
+        }
+
+        internal static void RestartHoverTimer(BinaryEmulator Instance, Win32kTimer Timer)
+        {
+            Timer.Due = Instance.CreateEmulatedDeadlineMilliseconds(Timer.Elapse);
+        }
+
+        internal static void StopHoverTimer(BinaryEmulator Instance, Win32kTimer Timer)
+        {
+            if (Timer != null)
+                GetState(Instance).Timers.Remove(Timer);
         }
 
         // A windowless timer belongs to the thread that set it, one on a window to the thread that owns it.
@@ -5323,7 +5349,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         }
 
         // A parked thread carries the deadline it was given, so each one is re-armed on the timer it can take.
-        private static void WakeMessageWaiters(BinaryEmulator Instance)
+        internal static void WakeMessageWaiters(BinaryEmulator Instance)
         {
             foreach (EmulatedThread Thread in Instance.Threads.Values)
             {
@@ -5407,6 +5433,16 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                         else if (Candidate.Message == WM_CLOSE)
                             HostEventQueue.AnswerClose(Candidate.Hwnd);
                     }
+
+                    if (IsQueuedPointerInput(Candidate) && !Message.AsksHit)
+                    {
+                        bool InFrame = IsNonClientMouse(Message.Message);
+                        State.Track.MessageRead(Instance, Message, InFrame ? (ushort)Message.WParam : HtClient,
+                            Moves: Candidate.Message is WM_MOUSEMOVE or WM_MOUSEMOVE - NonClientMouseDelta);
+                        if (Remove)
+                            State.Track.Settle(Instance);
+                    }
+
                     return true;
                 }
 
@@ -5441,6 +5477,12 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             if ((WakeMask & QS_TIMER) != 0 && MessageInFilter(WM_TIMER, MinMessage, MaxMessage))
             {
                 Win32kTimer Timer = FindDueTimer(Instance, State, HwndFilter, ThreadId);
+                if (Timer is { IsHover: true })
+                {
+                    State.Track.HoverDue(Instance);
+                    return TryGetMessage(Instance, HwndFilter, MinMessage, MaxMessage, WakeMask, Remove, ThreadId, out Message);
+                }
+
                 if (Timer != null)
                 {
                     Message = SynthesizeMessage(Instance, State, Timer.Hwnd, WM_TIMER, Timer.Id, Timer.Proc);
@@ -5479,6 +5521,49 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         }
 
         private static bool IsPointerInput(uint Message) => Message >= WM_MOUSEMOVE && Message <= WM_XBUTTONUP && Message != WM_MOUSEWHEEL;
+
+        private static bool IsQueuedPointerInput(in Win32kMessage Message)
+            => Message.IsInput && (IsPointerInput(Message.Message) || IsNonClientMouse(Message.Message));
+
+        internal static bool HasUnreadPointerInput(BinaryEmulator Instance)
+        {
+            foreach (Win32kMessage Queued in GetState(Instance).MessageQueue)
+            {
+                if (IsQueuedPointerInput(Queued))
+                    return true;
+            }
+
+            return false;
+        }
+
+        // NT: GetMouseKeyFlags.
+        internal static uint GetMouseKeys(BinaryEmulator Instance)
+        {
+            byte[] Keys = GetState(Instance).KeyState;
+            uint Held = 0;
+            foreach ((byte Vk, uint Flag) in MouseKeyFlags)
+                Held |= (Keys[Vk] & KeyStateDown) != 0 ? Flag : 0;
+
+            return Held;
+        }
+
+        private static readonly (byte Vk, uint Flag)[] MouseKeyFlags =
+        {
+            (VkLButton, 0x01), (VkRButton, 0x02), (VkShift, 0x04), (VkControl, 0x08), (VkMButton, 0x10), (VkXButton1, 0x20), (VkXButton1 + 1, 0x40),
+        };
+
+        internal static void TrackMouse(BinaryEmulator Instance, ulong Hwnd, uint Flags, uint HoverTime)
+            => GetState(Instance).Track.Track(Instance, Hwnd, Flags, HoverTime);
+
+        internal static void QueryMouseTrack(BinaryEmulator Instance, out uint Flags, out ulong Hwnd, out uint HoverTime)
+            => GetState(Instance).Track.Query(Instance, Instance.CurrentThread?.ThreadId ?? 0, out Flags, out Hwnd, out HoverTime);
+
+        internal static void GetLastCursorPosition(BinaryEmulator Instance, out int X, out int Y)
+        {
+            Win32kState State = GetState(Instance);
+            X = State.CursorScreenX;
+            Y = State.CursorScreenY;
+        }
 
         private static bool IsDoubleClick(BinaryEmulator Instance, Win32kState State, in Win32kMessage Input)
         {
@@ -6380,6 +6465,12 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 if (Event.ScreenPoint && !TryRouteScreenPointer(Instance, in Event, ref Root))
                     continue;
 
+                if (Message == HostEventQueue.PointerLeft)
+                {
+                    State.Track.PointerLeft(Instance, Root);
+                    continue;
+                }
+
                 if (Message == HostEventQueue.RawMouseMotion)
                 {
                     ulong RawTarget = Instance.WinHelper.GetForegroundWindow();
@@ -6391,6 +6482,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
                 if (IsPointerInput(Message))
                 {
+                    State.Track.PointerIn(Root);
                     LParam = TrackHostPointer(Instance, State, Root, in Event);
 
                     if (State.CursorHiddenWhileTyping)
@@ -6418,7 +6510,10 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 if (Win32kRawInput.DeliverHostEvent(Instance, Root, Message, WParam, LParam))
                 {
                     if (TryRouteNonClient(Instance, State, Root, Message))
+                    {
+                        State.Track.PointerLeft(Instance, Root);
                         continue;
+                    }
 
                     ulong Target = ResolveInputTarget(Instance, Root, Message, ref LParam);
                     PostInput(Instance, State, Target, Message, WParam, LParam, Event.Tick, HasOwnHitTest(Instance, Root, Message));

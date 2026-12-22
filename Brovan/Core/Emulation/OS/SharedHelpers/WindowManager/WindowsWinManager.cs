@@ -191,6 +191,8 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
         private const uint WM_XBUTTONDOWN = 0x020B;
         private const uint WM_XBUTTONUP = 0x020C;
         private const uint WM_MOUSEHWHEEL = 0x020E;
+        private const uint WM_MOUSELEAVE = 0x02A3;
+        private const uint TME_LEAVE = 0x00000002;
 
         private const uint WS_OVERLAPPEDWINDOW = 0x00CF0000;
         private const uint WS_POPUP = 0x80000000;
@@ -2167,6 +2169,18 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
             private bool _frameDrag;
             private bool _keepsTaskbar;
 
+            private bool _followsPointer;
+
+            // The request ends with the WM_MOUSELEAVE it asks for.
+            private void FollowPointer()
+            {
+                if (_followsPointer)
+                    return;
+
+                TRACKMOUSEEVENT track = new TRACKMOUSEEVENT { Size = (uint)Marshal.SizeOf<TRACKMOUSEEVENT>(), Flags = TME_LEAVE, Window = _hwnd };
+                _followsPointer = TrackMouseEvent(ref track);
+            }
+
             // The maximized position counts from the corner of the monitor.
             private unsafe void LimitToWorkArea(IntPtr minMaxInfo)
             {
@@ -2461,6 +2475,7 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                     case WM_XBUTTONDOWN:
                     case WM_XBUTTONUP:
                     {
+                        FollowPointer();
                         POINT origin = new POINT { X = 0, Y = 0 };
                         if (ClientToScreen(_hwnd, ref origin))
                             HostEventQueue.EnqueuePointer(msg, unchecked((ulong)(long)wParam), unchecked((ulong)(long)lParam), _guestWindow, origin.X, origin.Y);
@@ -2469,6 +2484,11 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
 
                         break;
                     }
+
+                    case WM_MOUSELEAVE:
+                        _followsPointer = false;
+                        HostEventQueue.Enqueue(HostEventQueue.PointerLeft, 0, 0, _guestWindow);
+                        break;
 
                     case WM_MOUSEWHEEL:
                     case WM_MOUSEHWHEEL:
@@ -2661,6 +2681,19 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
             public int X;
             public int Y;
         }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct TRACKMOUSEEVENT
+        {
+            public uint Size;
+            public uint Flags;
+            public IntPtr Window;
+            public uint HoverTime;
+        }
+
+        [DllImport("user32.dll")]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool TrackMouseEvent(ref TRACKMOUSEEVENT lpEventTrack);
 
         [StructLayout(LayoutKind.Sequential)]
         private struct WINDOWPOS

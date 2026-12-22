@@ -409,6 +409,7 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
         public const int ButtonPress = 4;
         public const int ButtonRelease = 5;
         public const int MotionNotify = 6;
+        public const int LeaveNotify = 8;
         public const int FocusIn = 9;
         public const int FocusOut = 10;
         public const int Expose = 12;
@@ -421,6 +422,7 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
         public const long KeyReleaseMask = 1L << 1;
         public const long ButtonPressMask = 1L << 2;
         public const long ButtonReleaseMask = 1L << 3;
+        public const long LeaveWindowMask = 1L << 5;
         public const long PointerMotionMask = 1L << 6;
         public const long ExposureMask = 1L << 15;
         public const long StructureNotifyMask = 1L << 17;
@@ -528,6 +530,19 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
             [FieldOffset(72)] public int XRoot;
             [FieldOffset(76)] public int YRoot;
             [FieldOffset(80)] public uint State;
+        }
+
+        public const int NotifyNormal = 0;
+        public const int NotifyGrab = 1;
+        public const int NotifyInferior = 2;
+
+        [StructLayout(LayoutKind.Explicit)]
+        public struct XCrossingEvent
+        {
+            [FieldOffset(0)] public int Type;
+            [FieldOffset(80)] public int Mode;
+            [FieldOffset(84)] public int Detail;
+            [FieldOffset(96)] public uint State;
         }
 
         [StructLayout(LayoutKind.Explicit)]
@@ -705,7 +720,7 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
         private const long WindowEventMask =
             X11.KeyPressMask | X11.KeyReleaseMask |
             X11.ButtonPressMask | X11.ButtonReleaseMask |
-            X11.PointerMotionMask | X11.ExposureMask |
+            X11.PointerMotionMask | X11.LeaveWindowMask | X11.ExposureMask |
             X11.StructureNotifyMask | X11.FocusChangeMask | X11.PropertyChangeMask;
 
         private const int StackPointLimit = 128;
@@ -1038,6 +1053,21 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
             Posix.Write(wakeFd, &token, sizeof(ulong));
         }
 
+        // A held button grabs the pointer for the window. The end of that grab reports the leave again.
+        private static void ReportPointerLeft(ref X11.XEvent nativeEvent, ulong guest)
+        {
+            const uint AnyButton = X11.Button1Mask | X11.Button2Mask | X11.Button3Mask;
+
+            ref X11.XCrossingEvent crossing = ref Unsafe.As<X11.XEvent, X11.XCrossingEvent>(ref nativeEvent);
+            if (crossing.Detail == X11.NotifyInferior || crossing.Mode == X11.NotifyGrab
+                || (crossing.Mode == X11.NotifyNormal && (crossing.State & AnyButton) != 0))
+            {
+                return;
+            }
+
+            HostEventQueue.Enqueue(HostEventQueue.PointerLeft, 0, 0, guest);
+        }
+
         private unsafe void TranslateEvent(ref X11.XEvent nativeEvent)
         {
             if (nativeEvent.Type != X11.GenericEvent && TryTranslateTopLevelEvent(ref nativeEvent))
@@ -1070,6 +1100,10 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                         EnqueuePointer(WM_MOUSEMOVE, StateToMouseKeys(motion.State), motion.X, motion.Y, motion.XRoot, motion.YRoot, 0);
                         return;
                     }
+
+                case X11.LeaveNotify:
+                    ReportPointerLeft(ref nativeEvent, 0);
+                    return;
 
                 // XCopyArea sends GraphicsExpose for source areas it could not read.
                 case X11.Expose:
@@ -1231,6 +1265,10 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                         EnqueuePointer(WM_MOUSEMOVE, StateToMouseKeys(motion.State), motion.X, motion.Y, motion.XRoot, motion.YRoot, guest);
                         return true;
                     }
+
+                case X11.LeaveNotify:
+                    ReportPointerLeft(ref nativeEvent, guest);
+                    return true;
 
                 case X11.Expose:
                 case X11.GraphicsExpose:

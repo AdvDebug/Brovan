@@ -17,6 +17,9 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         private const uint SpiGetHighContrast = 0x0042;
         private const uint SpiGetScreenReader = 0x0046;
         private const uint SpiGetFontSmoothing = 0x004A;
+        private const uint SpiGetMouseHoverWidth = 0x0062;
+        private const uint SpiGetMouseHoverHeight = 0x0064;
+        private const uint SpiGetMouseHoverTime = 0x0066;
         private const uint SpiGetWheelScrollLines = 0x0068;
         private const uint SpiGetWheelScrollChars = 0x006C;
         private const uint SpiGetMouseSpeed = 0x0070;
@@ -106,6 +109,9 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
                 case SpiGetKeyboardSpeed:
                 case SpiGetKeyboardDelay:
+                case SpiGetMouseHoverWidth:
+                case SpiGetMouseHoverHeight:
+                case SpiGetMouseHoverTime:
                 case SpiGetWheelScrollLines:
                 case SpiGetWheelScrollChars:
                 case SpiGetMouseSpeed:
@@ -119,6 +125,8 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                     {
                         SpiGetKeyboardSpeed => DefaultKeyboardSpeed,
                         SpiGetKeyboardDelay => DefaultKeyboardDelay,
+                        SpiGetMouseHoverWidth or SpiGetMouseHoverHeight => MouseTrack.HoverSize,
+                        SpiGetMouseHoverTime => MouseTrack.DefaultHoverTime,
                         SpiGetWheelScrollLines => DefaultWheelScrollLines,
                         SpiGetWheelScrollChars => DefaultWheelScrollChars,
                         SpiGetMessageDuration => DefaultMessageDuration,

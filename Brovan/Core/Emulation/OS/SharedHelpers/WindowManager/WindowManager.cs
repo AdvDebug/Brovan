@@ -52,6 +52,9 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
         // positions cannot survive a warp: the host reports where the pointer ended up, not how it got there.
         internal const uint RawMouseMotion = 0x10000001;
 
+        // The pointer left the host window.
+        internal const uint PointerLeft = 0x10000002;
+
         internal static bool RawMouseAvailable;
 
         private static int _pendingRepaint;
