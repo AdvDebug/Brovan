@@ -327,10 +327,50 @@ namespace Brovan.Core.Emulation.OS.Windows
                 ushort PortNetwork = BitConverter.ToUInt16(Data, Offset + 2);
                 ushort Port = Swap16(PortNetwork);
 
-                return new IPEndPoint(new IPAddress(Data.AsSpan(Offset + 8, 16)), Port);
+                return new IPEndPoint(new IPAddress(Data.AsSpan(Offset + 8, 16), ReadU32(Data, Offset + 24)), Port);
             }
 
             return null;
+        }
+
+        /// <returns>False with the status of the request, which can be parked.</returns>
+        private static bool TryScopeToHost(BinaryEmulator Instance, IPEndPoint Name, bool Local, out NTSTATUS Status)
+        {
+            Status = NTSTATUS.STATUS_SUCCESS;
+            IPAddress Address = Name.Address;
+            if (Address.AddressFamily != AddressFamily.InterNetworkV6 || Address.ScopeId == 0)
+                return true;
+
+            if (!Address.IsIPv6LinkLocal)
+            {
+                Name.Address = GuestNetworkInterfaces.WithoutScope(Address);
+                if (!IPAddress.IsLoopback(Name.Address) && !Name.Address.Equals(IPAddress.IPv6Any))
+                    return true;
+
+                Status = NTSTATUS.STATUS_INVALID_ADDRESS_COMPONENT;
+                return false;
+            }
+
+            if (!Instance.WinHelper.TryGetNetwork(out GuestNetworkSnapshot Network, out Status))
+                return false;
+
+            if (Network.TryGetHostScope(Address, Address.ScopeId, out long HostScope))
+            {
+                Address.ScopeId = HostScope;
+                return true;
+            }
+
+            Status = Local ? NTSTATUS.STATUS_INVALID_ADDRESS_COMPONENT : NTSTATUS.STATUS_NETWORK_UNREACHABLE;
+            return false;
+        }
+
+        // The host numbers its interfaces, and the guest knows them all as its one adapter.
+        private static byte[] BuildHostSockaddr(IPEndPoint Name)
+        {
+            if (Name.AddressFamily == AddressFamily.InterNetworkV6 && Name.Address.ScopeId != 0)
+                Name = new IPEndPoint(new IPAddress(Name.Address.GetAddressBytes(), GuestNetworkInterfaces.AdapterIndex), Name.Port);
+
+            return BuildSockaddr(Name);
         }
 
         private static byte[] BuildSockaddr(IPEndPoint EndPoint)
@@ -495,6 +535,9 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (IpEndPoint == null)
                 return NTSTATUS.STATUS_INVALID_PARAMETER;
 
+            if (!TryScopeToHost(Instance, IpEndPoint, Local: true, out NTSTATUS Status))
+                return Status;
+
             if (!Instance.Settings.GetNetworkPolicy().IsLocalBindAllowed(IpEndPoint))
                 return NTSTATUS.STATUS_NETWORK_UNREACHABLE;
 
@@ -503,6 +546,10 @@ namespace Brovan.Core.Emulation.OS.Windows
                 _socket.Bind(IpEndPoint);
                 Instance.WinHelper.AfdRequests.Reselect(Instance, this);
                 return NTSTATUS.STATUS_SUCCESS;
+            }
+            catch (SocketException Ex)
+            {
+                return MapSocketError(Ex.SocketErrorCode);
             }
             catch
             {
@@ -598,7 +645,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 Sequence = ++_listenSequence;
 
             _PendingAccepted[Sequence] = Accepted;
-            byte[] SockAddr = BuildSockaddr(Remote);
+            byte[] SockAddr = BuildHostSockaddr(Remote);
             BinaryPrimitives.WriteInt32LittleEndian(Response, Sequence);
             SockAddr.CopyTo(Response.Slice(4));
             Length = 4 + SockAddr.Length;
@@ -745,8 +792,8 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             ulong LocalArea = Accept.Output + Accept.ReceiveLength;
             ulong RemoteArea = LocalArea + Accept.LocalLength;
-            byte[] LocalAddress = BuildSockaddr(Local);
-            byte[] RemoteAddress = BuildSockaddr(Remote);
+            byte[] LocalAddress = BuildHostSockaddr(Local);
+            byte[] RemoteAddress = BuildHostSockaddr(Remote);
             Span<byte> Area = stackalloc byte[TdiAddressInfoHeaderBytes + 28];
 
             if (Accept.FixAddressAlignment)
@@ -985,6 +1032,9 @@ namespace Brovan.Core.Emulation.OS.Windows
             IPEndPoint? To = ParseSockaddr(Name, Length, 0);
             if (To == null)
                 return NTSTATUS.STATUS_INVALID_ADDRESS;
+
+            if (!TryScopeToHost(Instance, To, Local: false, out NTSTATUS Status))
+                return Status;
 
             return IsEndpointAllowed(Instance, To) ? Send(ref Data, Instance, To) : NTSTATUS.STATUS_NETWORK_UNREACHABLE;
         }
@@ -1230,7 +1280,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (Sender.LengthPointer == 0)
                 return true;
 
-            byte[] Name = BuildSockaddr(From);
+            byte[] Name = BuildHostSockaddr(From);
             int Kept = (int)Math.Min(Sender.Room, (uint)Name.Length);
             return (Kept == 0 || Instance.WriteMemory(Sender.Address, Name.AsSpan(0, Kept))) &&
                 Instance.WinHelper.WriteUInt32(Sender.LengthPointer, (uint)Name.Length);
@@ -1479,7 +1529,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 if ((_abortedName ?? _socket!.LocalEndPoint) is not IPEndPoint LocalEndPoint)
                     return NTSTATUS.STATUS_INVALID_PARAMETER;
 
-                byte[] SockAddr = BuildSockaddr(LocalEndPoint);
+                byte[] SockAddr = BuildHostSockaddr(LocalEndPoint);
 
                 if (SockAddr.Length == 0)
                     return NTSTATUS.STATUS_NOT_SUPPORTED;
@@ -1571,7 +1621,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return NTSTATUS.STATUS_INVALID_CONNECTION;
             }
 
-            byte[] SockAddr = Remote == null ? Array.Empty<byte>() : BuildSockaddr(Remote);
+            byte[] SockAddr = Remote == null ? Array.Empty<byte>() : BuildHostSockaddr(Remote);
             if (SockAddr.Length == 0)
                 return NTSTATUS.STATUS_INVALID_CONNECTION;
 
@@ -2171,6 +2221,9 @@ namespace Brovan.Core.Emulation.OS.Windows
                 (Socket.SocketType == SocketType.Stream && Socket.Connected))
                 return NTSTATUS.STATUS_INVALID_PARAMETER;
 
+            if (!TryScopeToHost(Instance, Remote, Local: false, out NTSTATUS Status))
+                return Status;
+
             if (!IsEndpointAllowed(Instance, Remote))
                 return NTSTATUS.STATUS_NETWORK_UNREACHABLE;
 
@@ -2196,8 +2249,11 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (Remote == null)
                 return NTSTATUS.STATUS_INVALID_ADDRESS;
 
+            if (!TryScopeToHost(Instance, Remote, Local: false, out NTSTATUS Status))
+                return Status;
+
             HostConnect Connect = new HostConnect(Instance, this, in Data, WritesStatus: false);
-            NTSTATUS Status = Connect.CopySendData(in Data, Instance);
+            Status = Connect.CopySendData(in Data, Instance);
 
             if (Status == NTSTATUS.STATUS_SUCCESS)
                 Status = CheckSuperConnectEndpoint();

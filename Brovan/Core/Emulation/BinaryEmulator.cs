@@ -160,7 +160,7 @@ namespace Brovan.Core.Emulation
             if (Address.IsIPv4MappedToIPv6)
                 return Address.MapToIPv4();
 
-            return Address;
+            return GuestNetworkInterfaces.WithoutScope(Address);
         }
     }
 

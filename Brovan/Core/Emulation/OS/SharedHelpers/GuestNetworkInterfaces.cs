@@ -17,6 +17,9 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
         internal const uint OriginWellKnown = 2;
 
         internal bool IsIPv4 => Address.AddressFamily == AddressFamily.InterNetwork;
+
+        // The number of the host interface that has a link-local address, else 0.
+        internal long HostScope { get; init; }
     }
 
     internal sealed class GuestNetworkInterface
@@ -58,11 +61,38 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
 
         // A FILETIME of when the addresses were assigned.
         internal long CreatedAt { get; }
+
+        // The guest adapter stands for every host adapter, so the host picks the way to an address that is not its own.
+        /// <returns>False when the guest has no such interface.</returns>
+        internal bool TryGetHostScope(IPAddress Address, long Scope, out long HostScope)
+        {
+            HostScope = 0;
+            if (Scope != GuestNetworkInterfaces.AdapterIndex)
+                return false;
+
+            IPAddress Name = GuestNetworkInterfaces.WithoutScope(Address);
+            foreach (GuestNetworkInterface Interface in Interfaces)
+            {
+                if (Interface.Index != Scope)
+                    continue;
+
+                foreach (GuestNetworkAddress Own in Interface.Addresses)
+                {
+                    if (Own.Address.Equals(Name))
+                        HostScope = Own.HostScope;
+                }
+
+                return true;
+            }
+
+            return false;
+        }
     }
 
     internal sealed class GuestNetworkInterfaces
     {
         private const int RefreshMilliseconds = 5000;
+        internal const uint AdapterIndex = 2;
 
         private static readonly GuestNetworkInterface Loopback = new GuestNetworkInterface
         {
@@ -167,7 +197,7 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
         {
             return new GuestNetworkInterface
             {
-                Index = 2,
+                Index = AdapterIndex,
                 Luid = BuildLuid(GuestNetworkInterface.TypeEthernet, 1),
                 InterfaceGuid = new Guid("4f8c1a62-7b3e-4d1a-9e55-2b7a0c6d1e11"),
                 NetworkGuid = new Guid("4f8c1a62-7b3e-4d1a-9e55-2b7a0c6d1e12"),
@@ -250,7 +280,10 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                 SuffixOrigin = (uint)Unicast.SuffixOrigin;
             }
 
-            return new GuestNetworkAddress(WithoutScope(Unicast.Address), (byte)Unicast.PrefixLength, PrefixOrigin, SuffixOrigin);
+            return new GuestNetworkAddress(WithoutScope(Unicast.Address), (byte)Unicast.PrefixLength, PrefixOrigin, SuffixOrigin)
+            {
+                HostScope = Unicast.Address.AddressFamily == AddressFamily.InterNetworkV6 ? Unicast.Address.ScopeId : 0,
+            };
         }
 
         // A host that cannot give its gateways still gives its addresses; the guest then has no default route.
@@ -275,7 +308,7 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
             }
         }
 
-        private static IPAddress WithoutScope(IPAddress Address) =>
+        internal static IPAddress WithoutScope(IPAddress Address) =>
             Address.AddressFamily == AddressFamily.InterNetworkV6 && Address.ScopeId != 0 ? new IPAddress(Address.GetAddressBytes()) : Address;
 
         private static bool Contains(List<GuestNetworkAddress> Found, IPAddress Address)
