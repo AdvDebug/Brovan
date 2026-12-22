@@ -16,9 +16,11 @@ namespace Brovan.Core.Emulation.OS.Windows
             ulong ProcessInformation = Instance.WinHelper.GetArg(2);
             uint ProcessInformationLength = (uint)Instance.WinHelper.GetArg(3);
 
-            // NT does not look up the handle for this class.
+            // NT does not look up the handle for these classes.
             if (InfoClass == PROCESSINFOCLASS.ProcessThreadStackAllocation)
                 return AllocateThreadStack(Instance, ProcessHandle, ProcessInformation, ProcessInformationLength);
+            if (InfoClass == PROCESSINFOCLASS.ProcessTlsInformation)
+                return ReplaceThreadTls(Instance, ProcessHandle, ProcessInformation, ProcessInformationLength);
 
             NTSTATUS Status = Instance.WinHelper.ResolveProcessHandle(ProcessHandle, AccessMask.ProcessSetInformation, out WinProcess Target);
             if (Status == NTSTATUS.STATUS_ACCESS_DENIED)
@@ -79,9 +81,6 @@ namespace Brovan.Core.Emulation.OS.Windows
                 case PROCESSINFOCLASS.ProcessHandleCheckingMode:
                 case PROCESSINFOCLASS.ProcessRaiseUMExceptionOnInvalidHandleClose:
                     return NTSTATUS.STATUS_SUCCESS;
-
-                case PROCESSINFOCLASS.ProcessTlsInformation:
-                    return HandleProcessTlsInformation(Instance, ProcessInformation, ProcessInformationLength);
 
                 case PROCESSINFOCLASS.ProcessInstrumentationCallback:
                     return HandleProcessInstrumentationCallback(Instance, ProcessInformation, ProcessInformationLength);
@@ -254,110 +253,98 @@ namespace Brovan.Core.Emulation.OS.Windows
             return NTSTATUS.STATUS_SUCCESS;
         }
 
-        private NTSTATUS HandleProcessTlsInformation(BinaryEmulator Instance, ulong ProcessInformation, uint ProcessInformationLength)
+        private NTSTATUS ReplaceThreadTls(BinaryEmulator Instance, ulong ProcessHandle, ulong Information, uint Length)
         {
-            const uint ProcessTlsReplaceIndex = 0;
-            const uint ProcessTlsReplaceVector = 1;
-            const uint ThreadTlsInformationFlagsAssigned = 2;
-            uint PointerSize = (uint)Instance.WinHelper.PointerSize;
+            const uint ReplaceIndex = 0;
+            const uint ReplaceVector = 1;
+            const uint EntryAssigned = 2;
             const uint HeaderSize = 0x10;
-            uint EntrySize = PointerSize == 8 ? 0x18u : 0x0Cu;
+            WinSysHelper Helper = Instance.WinHelper;
+            uint PointerSize = (uint)Helper.PointerSize;
+            uint EntrySize = PointerSize * 3;
+            bool Wow64 = PointerSize == 4;
 
-            if (ProcessInformation == 0)
-                return NTSTATUS.STATUS_ACCESS_VIOLATION;
-
-            if (ProcessInformationLength < HeaderSize + EntrySize)
-                return NTSTATUS.STATUS_INFO_LENGTH_MISMATCH;
-
-            if (((ProcessInformationLength - HeaderSize) % EntrySize) != 0)
-                return NTSTATUS.STATUS_INFO_LENGTH_MISMATCH;
-
-            if (!Instance.IsRegionMapped(ProcessInformation, ProcessInformationLength))
-                return NTSTATUS.STATUS_ACCESS_VIOLATION;
-
-            uint Flags = Instance.ReadMemoryUInt(ProcessInformation + 0x0);
-            uint OperationType = Instance.ReadMemoryUInt(ProcessInformation + 0x4);
-            uint ThreadDataCount = Instance.ReadMemoryUInt(ProcessInformation + 0x8);
-            uint TlsIndexOrPreviousCount = Instance.ReadMemoryUInt(ProcessInformation + 0xC);
-
-            if (Flags != 0)
-                return Flags == 1 ? NTSTATUS.STATUS_INVALID_PARAMETER : NTSTATUS.STATUS_INFO_LENGTH_MISMATCH;
-
-            if (OperationType != ProcessTlsReplaceIndex && OperationType != ProcessTlsReplaceVector)
+            if (!HandleManager.IsCurrentProcessPseudoHandle(ProcessHandle))
                 return NTSTATUS.STATUS_INVALID_PARAMETER;
 
-            uint BufferThreadDataCount = (ProcessInformationLength - HeaderSize) / EntrySize;
-            if (ThreadDataCount == 0 || ThreadDataCount > BufferThreadDataCount)
+            if (!Wow64 && (Length < HeaderSize + EntrySize || (Length - HeaderSize) % EntrySize != 0))
                 return NTSTATUS.STATUS_INFO_LENGTH_MISMATCH;
 
-            List<EmulatedThread> Threads = GetProcessTlsThreads(Instance);
-            ulong ThreadDataAddress = ProcessInformation + HeaderSize;
-            uint ThreadDataIndex = 0;
+            Span<byte> Header = stackalloc byte[(int)HeaderSize];
+            if (!Instance.ReadMemory(Information, Header))
+                return NTSTATUS.STATUS_ACCESS_VIOLATION;
 
-            foreach (EmulatedThread Thread in Threads)
+            uint Flags = BinaryPrimitives.ReadUInt32LittleEndian(Header);
+            uint Operation = BinaryPrimitives.ReadUInt32LittleEndian(Header.Slice(4));
+            uint Count = BinaryPrimitives.ReadUInt32LittleEndian(Header.Slice(8));
+            uint Index = BinaryPrimitives.ReadUInt32LittleEndian(Header.Slice(12));
+
+            // wow64.dll checks the operation itself and takes the length from the count.
+            if (Wow64 && Operation > ReplaceVector)
+                return NTSTATUS.STATUS_INVALID_PARAMETER;
+
+            if (Operation > ReplaceVector || Flags > 1 || Count == 0 || (!Wow64 && Count != (Length - HeaderSize) / EntrySize))
+                return NTSTATUS.STATUS_INFO_LENGTH_MISMATCH;
+
+            // Flag 1 marks a WOW64 process.
+            if (Flags != 0 && !Wow64)
+                return NTSTATUS.STATUS_INVALID_PARAMETER;
+
+            ulong Entry = Information + HeaderSize;
+            ulong EntryBytes = (ulong)Count * EntrySize;
+            if (EntryBytes > uint.MaxValue || Helper.ProbeForWrite(Entry, (uint)EntryBytes) != NTSTATUS.STATUS_SUCCESS)
+                return NTSTATUS.STATUS_ACCESS_VIOLATION;
+
+            for (uint i = 0; i < Count; i++)
             {
-                if (ThreadDataIndex >= ThreadDataCount)
+                if (!Instance.ReadMemory(Entry + (ulong)i * EntrySize, Header.Slice(0, sizeof(uint))))
+                    return NTSTATUS.STATUS_ACCESS_VIOLATION;
+                if (BinaryPrimitives.ReadUInt32LittleEndian(Header) != 0)
+                    return NTSTATUS.STATUS_INVALID_PARAMETER;
+            }
+
+            foreach (EmulatedThread Thread in GetProcessTlsThreads(Instance))
+            {
+                if (Count == 0)
                     break;
 
-                ulong TlsVector = GetThreadTlsVector(Instance, Thread);
-                if (TlsVector == 0)
+                ulong VectorField = WinEmulatedThread.GetState(Thread).Teb + (Wow64 ? 0x2CUL : 0x58UL);
+                if (!Helper.TryReadPointer(VectorField, out ulong Vector) || Vector == 0)
                     continue;
 
-                ulong EntryAddress = ThreadDataAddress + ((ulong)ThreadDataIndex * EntrySize);
-                if (!TryReadThreadTlsInformation(Instance, EntryAddress, out uint EntryFlags, out ulong TlsData, out ulong ThreadId))
+                if (!Helper.TryReadPointer(Entry + PointerSize, out ulong Data))
                     return NTSTATUS.STATUS_ACCESS_VIOLATION;
 
-                if (EntryFlags != 0)
-                    return NTSTATUS.STATUS_INVALID_PARAMETER;
-
-                switch (OperationType)
+                ulong Old;
+                if (Operation == ReplaceIndex)
                 {
-                    case ProcessTlsReplaceIndex:
-                        {
-                            ulong TlsEntryAddress = TlsVector + ((ulong)TlsIndexOrPreviousCount * PointerSize);
-                            if (!Instance.IsRegionMapped(TlsEntryAddress, PointerSize))
-                                return NTSTATUS.STATUS_ACCESS_VIOLATION;
+                    ulong Slot = Vector + (ulong)Index * PointerSize;
+                    if (Helper.ProbeForWrite(Slot, PointerSize) != NTSTATUS.STATUS_SUCCESS || !Helper.TryReadPointer(Slot, out Old) || !Helper.WritePointer(Slot, Data))
+                        return NTSTATUS.STATUS_ACCESS_VIOLATION;
+                }
+                else
+                {
+                    // ntdll points the field at itself until the thread has a vector.
+                    Old = Vector == VectorField ? 0 : Vector;
+                    ulong CopyBytes = Old == 0 ? 0 : (ulong)Index * PointerSize;
+                    if (CopyBytes > uint.MaxValue || Helper.ProbeForWrite(Data, (uint)CopyBytes) != NTSTATUS.STATUS_SUCCESS)
+                        return NTSTATUS.STATUS_ACCESS_VIOLATION;
 
-                            ulong OldTlsData = Instance.WinHelper.ReadPointer(TlsEntryAddress);
-                            if (!Instance.WinHelper.WritePointer(TlsEntryAddress, TlsData))
-                                return NTSTATUS.STATUS_ACCESS_VIOLATION;
+                    for (ulong Offset = 0; Offset < CopyBytes; Offset += PointerSize)
+                    {
+                        if (!Helper.TryReadPointer(Vector + Offset, out ulong Value) || !Helper.WritePointer(Data + Offset, Value))
+                            return NTSTATUS.STATUS_ACCESS_VIOLATION;
+                    }
 
-                            TlsData = OldTlsData;
-                            break;
-                        }
-
-                    case ProcessTlsReplaceVector:
-                        {
-                            ulong NewTlsVector = TlsData;
-                            ulong CopySize = (ulong)TlsIndexOrPreviousCount * PointerSize;
-
-                            if (NewTlsVector == 0)
-                                return NTSTATUS.STATUS_ACCESS_VIOLATION;
-
-                            if (CopySize != 0 && (!Instance.IsRegionMapped(TlsVector, CopySize) || !Instance.IsRegionMapped(NewTlsVector, CopySize)))
-                                return NTSTATUS.STATUS_ACCESS_VIOLATION;
-
-                            for (uint VectorIndex = 0; VectorIndex < TlsIndexOrPreviousCount; VectorIndex++)
-                            {
-                                ulong OldTlsEntry = Instance.WinHelper.ReadPointer(TlsVector + ((ulong)VectorIndex * PointerSize));
-                                if (!Instance.WinHelper.WritePointer(NewTlsVector + ((ulong)VectorIndex * PointerSize), OldTlsEntry))
-                                    return NTSTATUS.STATUS_ACCESS_VIOLATION;
-                            }
-
-                            if (!SetThreadTlsVector(Instance, Thread, NewTlsVector))
-                                return NTSTATUS.STATUS_ACCESS_VIOLATION;
-
-                            TlsData = TlsVector;
-                            ThreadId = Thread.ThreadId;
-                            break;
-                        }
+                    if (!Helper.WritePointer(VectorField, Data) || !Helper.WritePointer(Entry + PointerSize * 2, Thread.ThreadId))
+                        return NTSTATUS.STATUS_ACCESS_VIOLATION;
                 }
 
-                EntryFlags = ThreadTlsInformationFlagsAssigned;
-                if (!WriteThreadTlsInformation(Instance, EntryAddress, EntryFlags, TlsData, ThreadId))
+                if (!Helper.WritePointer(Entry + PointerSize, Old) || !Instance._emulator.WriteMemory(Entry, EntryAssigned))
                     return NTSTATUS.STATUS_ACCESS_VIOLATION;
 
-                ThreadDataIndex++;
+                Entry += EntrySize;
+                Count--;
             }
 
             return NTSTATUS.STATUS_SUCCESS;
@@ -386,57 +373,6 @@ namespace Brovan.Core.Emulation.OS.Windows
             }
 
             return Threads;
-        }
-
-        private bool TryReadThreadTlsInformation(BinaryEmulator Instance, ulong EntryAddress, out uint Flags, out ulong TlsData, out ulong ThreadId)
-        {
-            Flags = 0;
-            TlsData = 0;
-            ThreadId = 0;
-
-            uint Ptr = (uint)Instance.WinHelper.PointerSize;
-            if (!Instance.IsRegionMapped(EntryAddress, Ptr == 8 ? 0x18u : 0x0Cu))
-                return false;
-
-            Flags = Instance.ReadMemoryUInt(EntryAddress + 0x0);
-            TlsData = Instance.WinHelper.ReadPointer(EntryAddress + Ptr);
-            ThreadId = Instance.WinHelper.ReadPointer(EntryAddress + Ptr * 2);
-            return true;
-        }
-
-        private bool WriteThreadTlsInformation(BinaryEmulator Instance, ulong EntryAddress, uint Flags, ulong TlsData, ulong ThreadId)
-        {
-            uint Ptr = (uint)Instance.WinHelper.PointerSize;
-            if (!Instance.IsRegionMapped(EntryAddress, Ptr == 8 ? 0x18u : 0x0Cu))
-                return false;
-
-            if (!Instance._emulator.WriteMemory(EntryAddress + 0x0, Flags))
-                return false;
-
-            if (!Instance.WinHelper.WritePointer(EntryAddress + Ptr, TlsData))
-                return false;
-
-            return Instance.WinHelper.WritePointer(EntryAddress + Ptr * 2, ThreadId);
-        }
-
-        private static ulong TlsPointerOffset(BinaryEmulator Instance) => Instance.WinHelper.PointerSize == 8 ? 0x58UL : 0x2CUL;
-
-        private ulong GetThreadTlsVector(BinaryEmulator Instance, EmulatedThread Thread)
-        {
-            ulong TlsVectorAddress = WinEmulatedThread.GetState(Thread).Teb + TlsPointerOffset(Instance);
-            if (!Instance.IsRegionMapped(TlsVectorAddress, (uint)Instance.WinHelper.PointerSize))
-                return 0;
-
-            return Instance.WinHelper.ReadPointer(TlsVectorAddress);
-        }
-
-        private bool SetThreadTlsVector(BinaryEmulator Instance, EmulatedThread Thread, ulong TlsVector)
-        {
-            ulong TlsVectorAddress = WinEmulatedThread.GetState(Thread).Teb + TlsPointerOffset(Instance);
-            if (!Instance.IsRegionMapped(TlsVectorAddress, (uint)Instance.WinHelper.PointerSize))
-                return false;
-
-            return Instance.WinHelper.WritePointer(TlsVectorAddress, TlsVector);
         }
     }
 }
