@@ -114,11 +114,11 @@ namespace Brovan.Core.Emulation.OS.Windows
         internal bool IsAnonymous => GuestPath.StartsWith(AnonymousPrefix, StringComparison.Ordinal);
 
         internal static NTSTATUS TryCreateServer(string GuestPath, uint PipeType, uint ReadMode, uint CompletionMode,
-            uint MaximumInstances, uint InboundQuota, uint OutboundQuota, PipeOrigin Origin, bool MustBeFirst, out GuestNamedPipe Pipe)
+            uint MaximumInstances, uint InboundQuota, uint OutboundQuota, PipeOrigin Origin, bool MustBeFirst, out GuestNamedPipe Pipe, out bool IsFirst)
         {
             Pipe = null;
 
-            NTSTATUS Status = GuestPipeChannel.TryCreateServer(GuestPath, PipeType, MaximumInstances, InboundQuota, OutboundQuota, Origin, MustBeFirst, out GuestPipeChannel Channel);
+            NTSTATUS Status = GuestPipeChannel.TryCreateServer(GuestPath, PipeType, MaximumInstances, InboundQuota, OutboundQuota, Origin, MustBeFirst, out GuestPipeChannel Channel, out IsFirst);
             if (Status != NTSTATUS.STATUS_SUCCESS)
                 return Status;
 
@@ -730,7 +730,8 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             if (!Done && Channel.PeerClosed && !Channel.InboundHasBytes)
             {
-                End(Request, NTSTATUS.STATUS_PIPE_BROKEN, (ulong)Request.Offset);
+                // NT ends a byte read with what it has when the write behind it breaks off.
+                End(Request, ByteStream && Request.Offset != 0 ? NTSTATUS.STATUS_SUCCESS : NTSTATUS.STATUS_PIPE_BROKEN, (ulong)Request.Offset);
                 return true;
             }
 

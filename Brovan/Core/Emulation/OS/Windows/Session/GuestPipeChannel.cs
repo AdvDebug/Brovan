@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Runtime.CompilerServices;
 using System.Text;
@@ -7,8 +8,6 @@ using Brovan.Core.Helpers;
 
 namespace Brovan.Core.Emulation.OS.Windows
 {
-    // All ring state is in the mapped file, so an inherited end continues where its creator stopped. A frame is a
-    // 32 bit length and the bytes. A lock word is the host process id in its high half and a request token below.
     internal readonly record struct PipeProcess(uint ProcessId, uint SessionId)
     {
         internal static PipeProcess Of(BinaryEmulator Instance)
@@ -25,6 +24,8 @@ namespace Brovan.Core.Emulation.OS.Windows
         Listening,
     }
 
+    // All ring state is in the mapped file, so an inherited end continues where its creator stopped. A frame is a
+    // 32 bit length and the bytes. A lock word is the host process id in its high half and a request token below.
     internal sealed unsafe class GuestPipeChannel : IDisposable
     {
         internal const uint StateFree = 0;
@@ -56,6 +57,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         private const int ServerProcessOffset = 0x640;
         private const int ClientProcessOffset = 0x648;
         private const int DefaultTimeoutOffset = 0x650;
+        private const int TransitionOwnerOffset = 0x660;
         private const int ServerToClientOffset = 0x700;
         private const int ClientToServerOffset = 0x800;
         private const int DataOffset = 0x900;
@@ -84,8 +86,6 @@ namespace Brovan.Core.Emulation.OS.Windows
         private bool Disposed;
 
         internal bool IsServer { get; }
-
-        internal bool IsFirstInstance { get; private set; }
 
         internal string GuestName { get; }
 
@@ -142,7 +142,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         internal uint MaximumInstances => Base == null ? 1 : ReadField(MaxInstancesOffset);
 
-        internal uint CurrentInstances => MaximumInstances == 1 ? 1 : CountInstances(GuestName, out _, out _);
+        internal uint CurrentInstances => MaximumInstances == 1 ? 1 : (uint)LiveInstances(GuestName).Count;
 
         internal uint InboundQuota => Base == null ? 0 : ReadField(InboundQuotaOffset);
 
@@ -531,22 +531,64 @@ namespace Brovan.Core.Emulation.OS.Windows
             Volatile.Write(ref Unsafe.AsRef<ulong>(Base + Ring.Block + ReadLockField), 0);
         }
 
+        // A connect, a disconnect and a listen change the state with what belongs to it, one process at a time. A process that
+        // ends in between, or that the host does not run, leaves its name, and the next one takes over.
+        private static void EnterTransition(byte* At)
+        {
+            const int LongestTransitionMilliseconds = 1000;
+
+            ref ulong Owner = ref Unsafe.AsRef<ulong>(At + TransitionOwnerOffset);
+            long Start = Environment.TickCount64;
+            SpinWait Spin = default;
+            while (true)
+            {
+                ulong Current = Interlocked.CompareExchange(ref Owner, GuestSession.OwnHolder, 0);
+                if (Current == 0)
+                    return;
+
+                bool Left = Current == GuestSession.OwnHolder || !GuestSession.MayHolderBeAlive(Current)
+                    || Environment.TickCount64 - Start > LongestTransitionMilliseconds;
+                if (Spin.NextSpinWillYield && Left && Interlocked.CompareExchange(ref Owner, GuestSession.OwnHolder, Current) == Current)
+                    return;
+
+                Spin.SpinOnce();
+            }
+        }
+
+        private static void LeaveTransition(byte* At) => Volatile.Write(ref Unsafe.AsRef<ulong>(At + TransitionOwnerOffset), 0);
+
         // NT: a disconnected instance takes no client until its server listens again.
         internal bool Disconnect()
         {
-            if (Base == null || !IsServer || ReadField(StateOffset) == StateDisconnected)
+            if (Base == null || !IsServer)
                 return false;
 
-            ClearClientState();
-            WriteField(GenerationOffset, unchecked(ReadField(GenerationOffset) + 1));
-            WriteField(StateOffset, StateDisconnected);
-            return true;
+            EnterTransition(Base);
+            uint Observed;
+            do
+            {
+                Observed = ReadField(StateOffset);
+            }
+            while (Observed != StateDisconnected && CompareExchangeAt(Base, StateOffset, StateDisconnected, Observed) != Observed);
+
+            if (Observed != StateDisconnected)
+            {
+                WriteField(GenerationOffset, unchecked(ReadField(GenerationOffset) + 1));
+                ClearClientState();
+            }
+
+            LeaveTransition(Base);
+            return Observed != StateDisconnected;
         }
 
         internal void Listen()
         {
-            if (Base != null && IsServer)
-                CompareExchangeAt(Base, StateOffset, StateListening, StateDisconnected);
+            if (Base == null || !IsServer)
+                return;
+
+            EnterTransition(Base);
+            CompareExchangeAt(Base, StateOffset, StateListening, StateDisconnected);
+            LeaveTransition(Base);
         }
 
         private static int RoundCapacity(uint Quota, uint PipeType)
@@ -627,10 +669,11 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         private static string[] ExistingInstancePaths(string GuestName) => SessionNames.InstancePaths(SessionNames.Pipes, GuestName, PipeExtension);
 
-        internal static PipeAvailability FindServer(string GuestName, out long DefaultTimeout)
+        private readonly record struct LiveInstance(uint State, uint Maximum, PipeOrigin Origin);
+
+        private static List<LiveInstance> LiveInstances(string GuestName)
         {
-            DefaultTimeout = 0;
-            PipeAvailability Found = PipeAvailability.Absent;
+            List<LiveInstance> Live = new List<LiveInstance>();
             foreach (string Path in ExistingInstancePaths(GuestName))
             {
                 if (!TryMap(Path, FileMode.Open, 0, out SessionMapping Mapping))
@@ -639,57 +682,37 @@ namespace Brovan.Core.Emulation.OS.Windows
                 using (Mapping)
                 {
                     byte* At = Mapping.Base;
-                    if (!HeaderMatches(At, GuestName, Mapping.Length, out _, out _))
-                        continue;
-
-                    if (!HasLiveHolderAt(At, ServerHoldersOffset))
-                        continue;
-
-                    if (ReadFieldAt(At, StateOffset) == StateListening)
-                        return PipeAvailability.Listening;
-
-                    Found = PipeAvailability.Busy;
-                    DefaultTimeout = ReadOriginAt(At).DefaultTimeout;
+                    if (HeaderMatches(At, GuestName, Mapping.Length, out _, out _) && HasLiveHolderAt(At, ServerHoldersOffset))
+                        Live.Add(new LiveInstance(ReadFieldAt(At, StateOffset), ReadFieldAt(At, MaxInstancesOffset), ReadOriginAt(At)));
                 }
+            }
+
+            return Live;
+        }
+
+        internal static PipeAvailability FindServer(string GuestName, out long DefaultTimeout)
+        {
+            DefaultTimeout = 0;
+            PipeAvailability Found = PipeAvailability.Absent;
+            foreach (LiveInstance Instance in LiveInstances(GuestName))
+            {
+                if (Instance.State == StateListening)
+                    return PipeAvailability.Listening;
+
+                Found = PipeAvailability.Busy;
+                DefaultTimeout = Instance.Origin.DefaultTimeout;
             }
 
             return Found;
         }
 
-        private static uint CountInstances(string GuestName, out PipeOrigin Origin, out uint Maximum)
-        {
-            Origin = default;
-            Maximum = 0;
-            uint Count = 0;
-            foreach (string Path in ExistingInstancePaths(GuestName))
-            {
-                if (!TryMap(Path, FileMode.Open, 0, out SessionMapping Mapping))
-                    continue;
-
-                using (Mapping)
-                {
-                    byte* At = Mapping.Base;
-                    if (!HeaderMatches(At, GuestName, Mapping.Length, out _, out _) || !HasLiveHolderAt(At, ServerHoldersOffset))
-                        continue;
-
-                    Count++;
-                    Origin = ReadOriginAt(At);
-                    Maximum = ReadFieldAt(At, MaxInstancesOffset);
-                }
-            }
-
-            return Count;
-        }
-
         internal static NTSTATUS TryCreateServer(string GuestName, uint PipeType, uint MaxInstances,
-            uint InboundQuota, uint OutboundQuota, PipeOrigin Origin, bool MustBeFirst, out GuestPipeChannel Channel)
+            uint InboundQuota, uint OutboundQuota, PipeOrigin Origin, bool MustBeFirst, out GuestPipeChannel Channel, out bool IsFirst)
         {
+            const int FirstInstanceAttempts = 64;
+
             Channel = null;
-
-            int ServerToClient = RoundCapacity(OutboundQuota, PipeType);
-            int ClientToServer = RoundCapacity(InboundQuota, PipeType);
-            long Length = DataOffset + ServerToClient + ClientToServer;
-
+            IsFirst = false;
             try
             {
                 SessionNames.EnsureDirectory(SessionNames.Pipes);
@@ -700,88 +723,92 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return NTSTATUS.STATUS_INSUFFICIENT_RESOURCES;
             }
 
-            uint Live = CountInstances(GuestName, out PipeOrigin First, out uint FirstMaximum);
-            if (Live != 0)
+            for (int Attempt = 0; ; Attempt++)
             {
-                if (Live >= FirstMaximum)
-                    return NTSTATUS.STATUS_INSTANCE_NOT_AVAILABLE;
+                List<LiveInstance> Live = LiveInstances(GuestName);
+                IsFirst = Live.Count == 0;
+                if (IsFirst)
+                {
+                    // NT: NpCreateNewNamedPipe. Only a relative timeout counts.
+                    if (MaxInstances == 0 || Origin.DefaultTimeout >= 0)
+                        return NTSTATUS.STATUS_INVALID_PARAMETER;
+                }
+                else
+                {
+                    if ((uint)Live.Count >= Live[0].Maximum)
+                        return NTSTATUS.STATUS_INSTANCE_NOT_AVAILABLE;
 
-                if (MustBeFirst)
-                    return NTSTATUS.STATUS_ACCESS_DENIED;
+                    if (MustBeFirst)
+                        return NTSTATUS.STATUS_ACCESS_DENIED;
 
-                Origin = First;
-                MaxInstances = FirstMaximum;
+                    Origin = Live[0].Origin;
+                    MaxInstances = Live[0].Maximum;
+                }
+
+                // Two creators that both saw no instance compete for the first slot, and the loser looks again. A slot that
+                // its creator left half made is passed over in the end.
+                bool FirstSlotOnly = IsFirst && Attempt < FirstInstanceAttempts;
+                int Slots = FirstSlotOnly ? 1 : (int)Math.Min(MaxInstances, MaxInstanceCount);
+                for (int Slot = 0; Slot < Slots; Slot++)
+                {
+                    if (TryClaimInstance(GuestName, Slot, PipeType, MaxInstances, InboundQuota, OutboundQuota, Origin, out Channel))
+                        return NTSTATUS.STATUS_SUCCESS;
+                }
+
+                if (!FirstSlotOnly)
+                    return IsFirst ? NTSTATUS.STATUS_INSUFFICIENT_RESOURCES : NTSTATUS.STATUS_INSTANCE_NOT_AVAILABLE;
+
+                Thread.Yield();
+            }
+        }
+
+        private static bool TryClaimInstance(string GuestName, int Slot, uint PipeType, uint MaxInstances, uint InboundQuota, uint OutboundQuota,
+            in PipeOrigin Origin, out GuestPipeChannel Channel)
+        {
+            Channel = null;
+            int ServerToClient = RoundCapacity(OutboundQuota, PipeType);
+            int ClientToServer = RoundCapacity(InboundQuota, PipeType);
+            long Length = DataOffset + ServerToClient + ClientToServer;
+            string Path = InstancePath(GuestName, Slot);
+            if (!TryMap(Path, FileMode.OpenOrCreate, Length, out SessionMapping Mapping))
+                return false;
+
+            byte* At = Mapping.Base;
+            uint Observed = ReadFieldAt(At, StateOffset);
+            if (Observed == StateCreating || Observed == StateDeleting || (Observed != StateFree && HasLiveHolderAt(At, ServerHoldersOffset))
+                || Mapping.Length < Length || CompareExchangeAt(At, StateOffset, StateCreating, Observed) != Observed)
+            {
+                Mapping.Dispose();
+                return false;
             }
 
-            int Limit = MaxInstances == 0 || MaxInstances > MaxInstanceCount ? MaxInstanceCount : (int)MaxInstances;
-            bool NameTaken = false;
+            // The state word stays StateCreating, or another creator could take the instance too.
+            uint Generation = unchecked(ReadFieldAt(At, GenerationOffset) + 1);
+            new Span<byte>(At, StateOffset).Clear();
+            new Span<byte>(At + StateOffset + sizeof(uint), DataOffset - StateOffset - sizeof(uint)).Clear();
 
-            for (int Instance = 0; Instance < Limit; Instance++)
-            {
-                string Path = InstancePath(GuestName, Instance);
+            byte[] Name = Encoding.Unicode.GetBytes(GuestName);
+            int NameBytes = Math.Min(Name.Length, MaxNameBytes) & ~1;
+            if (NameBytes > 0)
+                Name.AsSpan(0, NameBytes).CopyTo(new Span<byte>(At + NameOffset, NameBytes));
 
-                if (!TryMap(Path, FileMode.OpenOrCreate, Length, out SessionMapping Mapping))
-                    continue;
+            WriteFieldAt(At, NameLengthOffset, (uint)NameBytes);
+            WriteFieldAt(At, PipeTypeOffset, PipeType);
+            WriteFieldAt(At, MaxInstancesOffset, MaxInstances);
+            WriteFieldAt(At, OutboundQuotaOffset, OutboundQuota);
+            WriteFieldAt(At, InboundQuotaOffset, InboundQuota);
+            WriteFieldAt(At, GenerationOffset, Generation);
+            WriteProcessAt(At, ServerProcessOffset, Origin.Server);
+            Volatile.Write(ref Unsafe.AsRef<long>(At + DefaultTimeoutOffset), Origin.DefaultTimeout);
+            SessionHolders.Claim(At + ServerHoldersOffset, 0);
+            WriteFieldAt(At, VersionOffset, HeaderVersion);
 
-                byte* At = Mapping.Base;
-                bool Claimed = false;
-                try
-                {
-                    uint Observed = ReadFieldAt(At, StateOffset);
-                    if (Observed == StateCreating || Observed == StateDeleting)
-                        continue;
+            // Written last, so a client sees a finished header or none.
+            WriteFieldAt(At, MagicOffset, HeaderMagic);
+            WriteFieldAt(At, StateOffset, StateListening);
 
-                    bool Valid = HeaderValid(At, Mapping.Length, out _, out _, out string Stored);
-
-                    if (Observed != StateFree && HasLiveHolderAt(At, ServerHoldersOffset))
-                    {
-                        if (Valid && string.Equals(Stored, GuestName, StringComparison.OrdinalIgnoreCase))
-                            NameTaken = true;
-                        continue;
-                    }
-
-                    if (Mapping.Length < Length || CompareExchangeAt(At, StateOffset, StateCreating, Observed) != Observed)
-                        continue;
-
-                    // The state word stays StateCreating, or another creator could take the instance too.
-                    uint Generation = unchecked(ReadFieldAt(At, GenerationOffset) + 1);
-                    new Span<byte>(At, StateOffset).Clear();
-                    new Span<byte>(At + StateOffset + sizeof(uint), DataOffset - StateOffset - sizeof(uint)).Clear();
-
-                    byte[] Name = Encoding.Unicode.GetBytes(GuestName);
-                    int NameBytes = Math.Min(Name.Length, MaxNameBytes) & ~1;
-                    if (NameBytes > 0)
-                        Name.AsSpan(0, NameBytes).CopyTo(new Span<byte>(At + NameOffset, NameBytes));
-
-                    WriteFieldAt(At, NameLengthOffset, (uint)NameBytes);
-                    WriteFieldAt(At, PipeTypeOffset, PipeType);
-                    WriteFieldAt(At, MaxInstancesOffset, MaxInstances);
-                    WriteFieldAt(At, OutboundQuotaOffset, OutboundQuota);
-                    WriteFieldAt(At, InboundQuotaOffset, InboundQuota);
-                    WriteFieldAt(At, GenerationOffset, Generation);
-                    WriteProcessAt(At, ServerProcessOffset, Origin.Server);
-                    Volatile.Write(ref Unsafe.AsRef<long>(At + DefaultTimeoutOffset), Origin.DefaultTimeout);
-                    SessionHolders.Claim(At + ServerHoldersOffset, 0);
-                    WriteFieldAt(At, VersionOffset, HeaderVersion);
-
-                    // Written last, so a client sees a finished header or none.
-                    WriteFieldAt(At, MagicOffset, HeaderMagic);
-                    WriteFieldAt(At, StateOffset, StateListening);
-
-                    Channel = new GuestPipeChannel(true, GuestName, Path, Mapping, ServerToClient, ClientToServer);
-                    Channel.HolderSlot = 0;
-                    Channel.IsFirstInstance = Live == 0;
-                    Claimed = true;
-                    return NTSTATUS.STATUS_SUCCESS;
-                }
-                finally
-                {
-                    if (!Claimed)
-                        Mapping.Dispose();
-                }
-            }
-
-            return NameTaken ? NTSTATUS.STATUS_INSTANCE_NOT_AVAILABLE : NTSTATUS.STATUS_INSUFFICIENT_RESOURCES;
+            Channel = new GuestPipeChannel(true, GuestName, Path, Mapping, ServerToClient, ClientToServer) { HolderSlot = 0 };
+            return true;
         }
 
         internal static NTSTATUS TryConnectClient(string GuestName, PipeProcess Opener, out GuestPipeChannel Channel)
@@ -819,18 +846,15 @@ namespace Brovan.Core.Emulation.OS.Windows
                 if (!HasLiveHolderAt(At, ServerHoldersOffset))
                     return NTSTATUS.STATUS_OBJECT_NAME_NOT_FOUND;
 
-                if (CompareExchangeAt(At, StateOffset, StateConnected, StateListening) != StateListening)
+                if (ReadFieldAt(At, StateOffset) != StateListening)
                     return NTSTATUS.STATUS_PIPE_BUSY;
 
                 GuestPipeChannel Client = new GuestPipeChannel(false, GuestName, BackingPath, Mapping, ServerToClient, ClientToServer);
-                Client.ClientGeneration = ReadFieldAt(At, GenerationOffset);
-                WriteProcessAt(At, ClientProcessOffset, Opener);
-                if (!Client.TryRegisterHolder())
-                {
-                    WriteProcessAt(At, ClientProcessOffset, default);
-                    WriteFieldAt(At, StateOffset, StateListening);
-                    return NTSTATUS.STATUS_INSUFFICIENT_RESOURCES;
-                }
+                EnterTransition(At);
+                NTSTATUS Status = Client.Connect(Opener);
+                LeaveTransition(At);
+                if (Status != NTSTATUS.STATUS_SUCCESS)
+                    return Status;
 
                 Channel = Client;
                 Claimed = true;
@@ -841,6 +865,26 @@ namespace Brovan.Core.Emulation.OS.Windows
                 if (!Claimed)
                     Mapping.Dispose();
             }
+        }
+
+        // The server sees the connection only after the client is written down.
+        private NTSTATUS Connect(PipeProcess Opener)
+        {
+            if (ReadField(StateOffset) != StateListening)
+                return NTSTATUS.STATUS_PIPE_BUSY;
+
+            ClientGeneration = ReadField(GenerationOffset);
+            if (!TryRegisterHolder())
+                return NTSTATUS.STATUS_INSUFFICIENT_RESOURCES;
+
+            WriteProcessAt(Base, ClientProcessOffset, Opener);
+            if (CompareExchangeAt(Base, StateOffset, StateConnected, StateListening) == StateListening)
+                return NTSTATUS.STATUS_SUCCESS;
+
+            WriteProcessAt(Base, ClientProcessOffset, default);
+            SessionHolders.Release(Base + HolderTable, HolderSlot);
+            HolderSlot = -1;
+            return NTSTATUS.STATUS_PIPE_BUSY;
         }
 
         internal static NTSTATUS TryOpenEnd(string BackingPath, bool Server, uint Generation, out GuestPipeChannel Channel)

@@ -69,7 +69,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             GuestPath = Instance.WinHelper.TranslatePipeAlias(GuestPath);
 
             PipeOrigin Origin = new PipeOrigin(PipeProcess.Of(Instance), DefaultTimeout ?? 0);
-            NTSTATUS Status = GuestNamedPipe.TryCreateServer(GuestPath, NamedPipeType, ReadMode, CompletionMode, MaximumInstances, InboundQuota, OutboundQuota, Origin, CreateDisposition == FILE_CREATE, out GuestNamedPipe Pipe);
+            NTSTATUS Status = GuestNamedPipe.TryCreateServer(GuestPath, NamedPipeType, ReadMode, CompletionMode, MaximumInstances, InboundQuota, OutboundQuota, Origin, CreateDisposition == FILE_CREATE, out GuestNamedPipe Pipe, out bool IsFirst);
             if (Status != NTSTATUS.STATUS_SUCCESS)
             {
                 Instance.WinHelper.WriteIoStatusBlock(Instance, IoStatusBlockPtr, Status, 0);
@@ -77,7 +77,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             }
 
             return NtCreateFile.CreateDeviceHandle(Instance, FileHandlePtr, IoStatusBlockPtr, DesiredAccess, GuestPath, Pipe.HandleControl, Pipe, CreateOptions, Inherit,
-                Pipe.Channel.IsFirstInstance ? FILE_CREATED : FILE_OPENED);
+                IsFirst ? FILE_CREATED : FILE_OPENED);
         }
     }
 }
