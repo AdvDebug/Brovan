@@ -109,7 +109,7 @@ namespace Brovan.Core.Emulation.Guests
         // The exit that a thread off the scheduler pass asked for, until the pass or that thread publishes it.
         private uint _requestedExit;
         private int _exitRequested;
-        private readonly ManualResetEventSlim _homeTold = new ManualResetEventSlim(false);
+        private readonly ManualResetEventSlim _ranDown = new ManualResetEventSlim(false);
 
         private bool UsesDirectBlobStartup => IsBlob && _blobLaunchMode == WindowsBlobLaunchMode.Direct;
 
@@ -435,7 +435,7 @@ namespace Brovan.Core.Emulation.Guests
             CloseSectionFiles(Instance);
             CloseGpuShares(Instance);
             using (Instance.KernelLock.EnterScope())
-                TellHomeOfEnd(Instance);
+                RunDown(Instance);
             SharedObjectHome.HandOverAndRetireMailbox(Instance);
             Direct3DRuntimeChoice.OnGuestEnded();
         }
@@ -623,7 +623,7 @@ namespace Brovan.Core.Emulation.Guests
             if (WinHelper == null)
                 return;
 
-            TellHomeOfEnd(Instance);
+            RunDown(Instance);
             NtTerminateJobObject.CloseJobsOfExitingProcess(Instance);
             WinHelper.HideDesktopWindow();
             Instance.MarkGuestEnded();
@@ -2548,20 +2548,20 @@ namespace Brovan.Core.Emulation.Guests
         }
 
         /// <summary>
-        /// Publishes the exit of this process under KernelLock, after the home has dropped its packets.
+        /// Publishes the exit of this process under KernelLock, after its files and its packets at the home are gone.
         /// </summary>
         /// <returns>The exit code that stays, which the host process reports too.</returns>
         internal static uint PublishExit(BinaryEmulator Instance, uint ExitCode)
         {
             GuestSession.MarkExitStarted();
-            Instance.WindowsGuest?.TellHomeOfEnd(Instance);
+            Instance.WindowsGuest?.RunDown(Instance);
             Instance.WinHelper?.RemoteThreads.EndAll(ExitCode);
             return PublishExit(ExitCode);
         }
 
         /// <summary>
-        /// Ends this process from a thread that is not on the scheduler pass. The pass tells the home and publishes the exit,
-        /// and a pass that does not come in time leaves the exit to this thread.
+        /// Ends this process from a thread that is not on the scheduler pass. The pass runs the process down and publishes the
+        /// exit, and a pass that does not come in time leaves the exit to this thread.
         /// </summary>
         internal static void RequestExit(BinaryEmulator Instance, uint ExitCode)
         {
@@ -2570,7 +2570,7 @@ namespace Brovan.Core.Emulation.Guests
                 Guest._requestedExit = ExitCode;
                 Volatile.Write(ref Guest._exitRequested, 1);
                 Instance.RequestTermination();
-                Guest._homeTold.Wait(ExitRequestMilliseconds);
+                Guest._ranDown.Wait(ExitRequestMilliseconds);
                 if (Interlocked.Exchange(ref Guest._exitRequested, 0) == 0)
                     return;
             }
@@ -2579,9 +2579,10 @@ namespace Brovan.Core.Emulation.Guests
             Instance.RequestTermination();
         }
 
-        // Under KernelLock. An exit that another thread asked for is published here, after the home has the end.
-        private void TellHomeOfEnd(BinaryEmulator Instance)
+        // Under KernelLock. An exit that another thread asked for is published here, after the rest.
+        private void RunDown(BinaryEmulator Instance)
         {
+            WinHelper?.RunDownFiles();
             SharedObjectClient.EndPackets(Instance);
             if (Interlocked.Exchange(ref _exitRequested, 0) != 0)
             {
@@ -2589,7 +2590,7 @@ namespace Brovan.Core.Emulation.Guests
                 Utils.SetGuestExitCode(PublishExit(_requestedExit));
             }
 
-            _homeTold.Set();
+            _ranDown.Set();
         }
 
         // The host starts the root process without package claims, so only the root builds a package token.

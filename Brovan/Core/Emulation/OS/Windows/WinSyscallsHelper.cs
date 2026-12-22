@@ -10592,18 +10592,24 @@ namespace Brovan.Core.Emulation.OS.Windows
         {
             WinFiles.Add(File);
             RegisterOpenFile(File);
-            return HandleManager.AddHandle(File, Access, Inherit ? ObjectHandleFlags.Inherit : ObjectHandleFlags.None);
+            WinHandle Handle = HandleManager.AddHandle(File, Access, Inherit ? ObjectHandleFlags.Inherit : ObjectHandleFlags.None);
+
+            // The create let KernelLock go for the host file, and the process ran down meanwhile.
+            if (FilesRanDown)
+                ReleaseFileObject(File);
+            return Handle;
         }
 
         public void RegisterOpenFile(WinFile File)
         {
-            if (File == null || File.Device || string.IsNullOrEmpty(File.Path))
+            string Path = File == null || File.Device ? null : File.Path;
+            if (string.IsNullOrEmpty(Path))
                 return;
 
-            if (!OpenFilesByPath.TryGetValue(File.Path, out List<WinFile> Opens))
+            if (!OpenFilesByPath.TryGetValue(Path, out List<WinFile> Opens))
             {
                 Opens = new List<WinFile>(1);
-                OpenFilesByPath[File.Path] = Opens;
+                OpenFilesByPath[Path] = Opens;
             }
             else if (Opens.Count != 0)
             {
@@ -10611,6 +10617,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             }
 
             Opens.Add(File);
+            File.RegisteredPath = Path;
         }
 
         internal bool IsFileDeletePending(WinFile File)
@@ -10638,33 +10645,32 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         private void UnregisterOpenFile(WinFile File)
         {
-            if (File == null || string.IsNullOrEmpty(File.Path))
-                return;
-
-            if (!OpenFilesByPath.TryGetValue(File.Path, out List<WinFile> Opens))
+            string Path = File?.RegisteredPath;
+            if (string.IsNullOrEmpty(Path) || !OpenFilesByPath.TryGetValue(Path, out List<WinFile> Opens))
                 return;
 
             Opens.Remove(File);
             if (Opens.Count == 0)
-                OpenFilesByPath.Remove(File.Path);
+                OpenFilesByPath.Remove(Path);
         }
 
-        public void RetargetOpenFile(WinFile File, string OldPath)
+        public void RetargetOpenFile(WinFile File)
         {
-            if (File == null || string.IsNullOrEmpty(OldPath))
-                return;
-
-            if (!OpenFilesByPath.TryGetValue(OldPath, out List<WinFile> Opens) || !Opens.Remove(File))
+            string OldPath = File?.RegisteredPath;
+            if (string.IsNullOrEmpty(OldPath) || !OpenFilesByPath.TryGetValue(OldPath, out List<WinFile> Opens) || !Opens.Remove(File))
                 return;
 
             if (Opens.Count == 0)
                 OpenFilesByPath.Remove(OldPath);
 
+            string NewPath = File.Path;
+            File.RegisteredPath = NewPath;
+
             // The file control block belongs to the file, so it moves with it.
-            if (!OpenFilesByPath.TryGetValue(File.Path, out List<WinFile> Moved))
+            if (!OpenFilesByPath.TryGetValue(NewPath, out List<WinFile> Moved))
             {
                 Moved = new List<WinFile>(1);
-                OpenFilesByPath[File.Path] = Moved;
+                OpenFilesByPath[NewPath] = Moved;
             }
 
             for (int i = 0; i < Moved.Count; i++)
@@ -12976,23 +12982,44 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         // NT: IopCloseFile runs the cleanup under the file object lock. A delete on close reaches every open of the path,
         // each under its own lock, so it runs after.
-        private void ReleaseFileObject(WinFile Closing)
+        internal void ReleaseFileObject(WinFile Closing, bool Passing = false)
         {
-            bool Delete = Closing.DeletePending || Closing.DeleteOnClose;
+            bool Delete;
+            GeneralHelper.IO.HostFileStamp HostFile;
             using (Closing.ObjectLock.EnterScope())
             {
+                if (Closing.CleanedUp)
+                    return;
+
                 KernelFiles?.ReleaseFile(Closing);
                 Closing.Fcb.ReleaseLocksOf(Closing);
+                Delete = Closing.EndDeleteState(Passing, out HostFile);
                 if (!Delete)
                     Closing.ReleaseFileStream();
 
-                Closing.ReleaseSharedPosition();
                 Closing.CleanedUp = true;
             }
 
             UnregisterOpenFile(Closing);
             if (Delete)
-                ApplyDeleteOnClose(Closing);
+                ApplyDeleteOnClose(Closing, HostFile);
+        }
+
+        internal bool FilesRanDown { get; private set; }
+
+        // Under KernelLock. NT closes the handles of a process before its exit can be seen. A held file is on its way to
+        // another process.
+        internal void RunDownFiles()
+        {
+            if (FilesRanDown)
+                return;
+
+            FilesRanDown = true;
+            foreach (WinFile File in WinFiles)
+            {
+                if (File.Shared != null || File.DeleteOnClose || File.DeletePending)
+                    ReleaseFileObject(File, HandleManager.IsHeld(File));
+            }
         }
 
         private void ForgetLastHandleObject(IHandleObject? Object)
@@ -13073,7 +13100,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             }
         }
 
-        private void ApplyDeleteOnClose(WinFile Target)
+        private void ApplyDeleteOnClose(WinFile Target, in GeneralHelper.IO.HostFileStamp HostFile)
         {
             try
             {
@@ -13092,6 +13119,9 @@ namespace Brovan.Core.Emulation.OS.Windows
                     Exists = GeneralHelper.IO.TryGetHostAttributes(new FileInfo(VirtualPath), out Attributes);
 
                 if (!Exists || ((Attributes & FileAttributes.Directory) != 0) != Target.Directory)
+                    return;
+
+                if (HostFile.IsKnown && GeneralHelper.IO.TryGetHostFileStamp(VirtualPath, out GeneralHelper.IO.HostFileStamp Current) && !Current.IsSameFile(HostFile))
                     return;
 
                 if ((Attributes & FileAttributes.ReadOnly) != 0)

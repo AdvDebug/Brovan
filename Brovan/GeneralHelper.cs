@@ -4084,7 +4084,12 @@ namespace Brovan
             }
 
             // Copy and timestamp tools can set the write time, but not the change time or the file id.
-            public readonly record struct HostFileStamp(ulong Volume, ulong IdLow, ulong IdHigh, long ChangeTime, long WriteTime, long Size);
+            public readonly record struct HostFileStamp(ulong Volume, ulong IdLow, ulong IdHigh, long ChangeTime, long WriteTime, long Size)
+            {
+                internal bool IsKnown => (Volume | IdLow | IdHigh) != 0;
+
+                internal bool IsSameFile(in HostFileStamp Other) => Volume == Other.Volume && IdLow == Other.IdLow && IdHigh == Other.IdHigh;
+            }
 
             private static bool StatxMissing;
 

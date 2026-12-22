@@ -20,7 +20,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         private const string TableFileName = "processes.bin";
 
         // Builds that disagree on the session files never share a session.
-        private const string ProtocolSuffix = "-m17";
+        private const string ProtocolSuffix = "-m18";
 
         private const int SlotSize = 256;
         private const int TableSize = SlotCount * SlotSize;
@@ -2090,16 +2090,16 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (Format != HolderFormat)
                 return IsHostAlive(HostProcessId);
 
-            if (IsHolderAliveCached(Holder))
-                return true;
-
-            return ReadStartStamp((uint)Holder, out uint Stamp) switch
-            {
-                HostState.Running => (uint)(Holder >> 32) == 0 || Stamp == (uint)(Holder >> 32),
-                HostState.Gone => false,
-                _ => true,
-            };
+            return IsHolderAliveCached(Holder) || !IsHolderGone(Holder);
         }
+
+        // Asks the host each time, so a holder that ended a moment ago is seen. One that cannot be read is not gone.
+        internal static bool IsHolderGone(ulong Holder) => ReadStartStamp((uint)Holder, out uint Stamp) switch
+        {
+            HostState.Running => (uint)(Holder >> 32) != 0 && Stamp != (uint)(Holder >> 32),
+            HostState.Gone => true,
+            _ => false,
+        };
 
         // True unless the holder is proven gone, as for a slot holder.
         internal static bool MayHolderBeAlive(ulong Holder) => Holder != 0 && IsSlotHolderAlive(HolderFormat, (uint)Holder, Holder);
@@ -2219,7 +2219,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             {
                 ref ulong Holder = ref Entry(Table, i);
                 ulong Current = Volatile.Read(ref Holder);
-                if (Current != 0 && !GuestSession.IsHolderAliveCached(Current))
+                if (Current != 0 && !GuestSession.MayHolderBeAlive(Current))
                     Interlocked.CompareExchange(ref Holder, 0, Current);
 
                 if (Interlocked.CompareExchange(ref Holder, GuestSession.OwnHolder, 0) == 0)
@@ -2252,7 +2252,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 if (Current == 0)
                     continue;
 
-                if (GuestSession.IsHolderAliveCached(Current))
+                if (GuestSession.MayHolderBeAlive(Current))
                     return true;
 
                 if (ClearDead)
@@ -2262,139 +2262,29 @@ namespace Brovan.Core.Emulation.OS.Windows
             return false;
         }
 
+        // Asks the host for every holder, for a decision that cannot be taken back.
+        internal static bool AllGone(byte* Table, int Slots)
+        {
+            for (int i = 0; i < Slots; i++)
+            {
+                ulong Current = Volatile.Read(ref Entry(Table, i));
+                if (Current != 0 && (Current == GuestSession.OwnHolder || !GuestSession.IsHolderGone(Current)))
+                    return false;
+            }
+
+            return true;
+        }
+
         internal static bool HasLiveProcess(byte* Table, int Slots, uint HostProcessId)
         {
             for (int i = 0; i < Slots; i++)
             {
                 ulong Current = Volatile.Read(ref Entry(Table, i));
-                if ((uint)Current == HostProcessId && GuestSession.IsHolderAliveCached(Current))
+                if ((uint)Current == HostProcessId && GuestSession.MayHolderBeAlive(Current))
                     return true;
             }
 
             return false;
-        }
-    }
-
-    // NT keeps one position per file object, so a child that writes an inherited file moves its creator's position.
-    internal sealed unsafe class SharedFilePosition : IDisposable
-    {
-        private const uint Magic = 0x50465642;
-        private const int MagicOffset = 0x00;
-        private const int PositionOffset = 0x08;
-        private const int HoldersOffset = 0x10;
-        private const int HolderSlots = 64;
-        private const int CellBytes = HoldersOffset + HolderSlots * SessionHolders.EntryBytes;
-        private const string CellDirectoryName = "files";
-        private const string CellExtension = ".pos";
-
-        private SessionMapping Mapping;
-        private byte* Base;
-        private int Slot = -1;
-
-        internal string CellPath { get; }
-
-        private SharedFilePosition(string CellPath, SessionMapping Mapping)
-        {
-            this.CellPath = CellPath;
-            this.Mapping = Mapping;
-            Base = Mapping.Base;
-        }
-
-        private static string CellDirectory => Path.Combine(GuestSession.Directory, CellDirectoryName);
-
-        internal long Value
-        {
-            get => Volatile.Read(ref *(long*)(Base + PositionOffset));
-            set => Volatile.Write(ref *(long*)(Base + PositionOffset), value);
-        }
-
-        internal static SharedFilePosition Create(long Position)
-        {
-            try
-            {
-                System.IO.Directory.CreateDirectory(CellDirectory);
-                string CellPath = Path.Combine(CellDirectory, Guid.NewGuid().ToString("N") + CellExtension);
-                SharedFilePosition Cell = MapCell(CellPath, FileMode.CreateNew);
-                if (Cell == null)
-                    return null;
-
-                Cell.Value = Position;
-                Volatile.Write(ref *(uint*)(Cell.Base + MagicOffset), Magic);
-                if (!Cell.TryRegister())
-                {
-                    Cell.Dispose();
-                    return null;
-                }
-
-                return Cell;
-            }
-            catch (IOException Error)
-            {
-                Utils.LogError($"[SharedFilePosition] Cannot create a shared position: {Error.Message}");
-                return null;
-            }
-        }
-
-        // Null for a path outside this session's cells.
-        internal static SharedFilePosition Open(string CellPath)
-        {
-            if (string.IsNullOrEmpty(CellPath) || !CellPath.EndsWith(CellExtension, StringComparison.Ordinal))
-                return null;
-
-            string Full = Path.GetFullPath(CellPath);
-            string Root = Path.GetFullPath(CellDirectory) + Path.DirectorySeparatorChar;
-            if (!Full.StartsWith(Root, GeneralHelper.IsWindows ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal))
-                return null;
-
-            SharedFilePosition Cell = MapCell(Full, FileMode.Open);
-            if (Cell == null)
-                return null;
-
-            if (Volatile.Read(ref *(uint*)(Cell.Base + MagicOffset)) != Magic || !Cell.TryRegister())
-            {
-                Cell.Dispose();
-                return null;
-            }
-
-            return Cell;
-        }
-
-        private static SharedFilePosition MapCell(string CellPath, FileMode Mode)
-        {
-            SessionMapping Mapping = SessionMapping.OpenFile(CellPath, Mode, CellBytes);
-            return Mapping == null ? null : new SharedFilePosition(CellPath, Mapping);
-        }
-
-        private bool TryRegister()
-        {
-            Slot = SessionHolders.Register(Base + HoldersOffset, HolderSlots);
-            return Slot >= 0;
-        }
-
-        public void Dispose()
-        {
-            if (Base == null)
-                return;
-
-            SessionHolders.Release(Base + HoldersOffset, Slot);
-
-            bool Last = !SessionHolders.HasLive(Base + HoldersOffset, HolderSlots, false);
-
-            Mapping.Dispose();
-            Mapping = null;
-            Base = null;
-
-            if (!Last)
-                return;
-
-            try
-            {
-                File.Delete(CellPath);
-            }
-            catch (IOException Error)
-            {
-                Utils.LogError($"[SharedFilePosition] Cannot remove {CellPath}: {Error.Message}");
-            }
         }
     }
 

@@ -580,14 +580,12 @@ namespace Brovan.Core.Emulation.OS.Windows
                 if (FileObj == null || string.IsNullOrEmpty(FileObj.Path))
                     continue;
 
-                string OldPath = FileObj.Path;
-
                 if (DirectoryRename)
                 {
                     if (string.Equals(FileObj.Path, SourcePath, StringComparison.OrdinalIgnoreCase))
                     {
                         FileObj.Rename(TargetPath);
-                        Instance.WinHelper.RetargetOpenFile(FileObj, OldPath);
+                        Instance.WinHelper.RetargetOpenFile(FileObj);
                         continue;
                     }
 
@@ -597,7 +595,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                         string Suffix = FileObj.Path.Substring(Prefix.Length);
                         string NewPrefix = TargetPath.EndsWith("\\", StringComparison.Ordinal) ? TargetPath : TargetPath + "\\";
                         FileObj.Rename(NewPrefix + Suffix);
-                        Instance.WinHelper.RetargetOpenFile(FileObj, OldPath);
+                        Instance.WinHelper.RetargetOpenFile(FileObj);
                     }
 
                     continue;
@@ -606,7 +604,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 if (string.Equals(FileObj.Path, SourcePath, StringComparison.OrdinalIgnoreCase))
                 {
                     FileObj.Rename(TargetPath);
-                    Instance.WinHelper.RetargetOpenFile(FileObj, OldPath);
+                    Instance.WinHelper.RetargetOpenFile(FileObj);
                 }
             }
         }

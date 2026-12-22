@@ -429,6 +429,21 @@ namespace Brovan.Core.Emulation.OS.Windows
             return true;
         }
 
+        internal bool IsHeld(IHandleObject Object)
+        {
+            using RankedLock.Scope TableScope = TableLock.EnterScope();
+            if (HeldCount == 0 || !ObjectIdToHandles.TryGetValue(Object.ObjectId, out List<ulong> Handles))
+                return false;
+
+            foreach (ulong Handle in Handles)
+            {
+                if (HandleTable.TryGetValue(Handle, out HandleEntry Entry) && Entry.Held)
+                    return true;
+            }
+
+            return false;
+        }
+
         public List<KeyValuePair<ulong, IHandleObject>> SnapshotHandles()
         {
             using RankedLock.Scope TableScope = TableLock.EnterScope();

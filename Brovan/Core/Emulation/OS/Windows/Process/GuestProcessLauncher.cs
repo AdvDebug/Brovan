@@ -28,7 +28,7 @@ namespace Brovan.Core.Emulation.OS.Windows
     internal static class ProcessInheritance
     {
         private const uint Magic = 0x48495642;
-        private const uint Version = 15;
+        private const uint Version = 16;
         private const int MaxEntries = 4096;
         private const int MaxMounts = 256;
         private const int MaxMountExclusions = 256;
@@ -723,10 +723,12 @@ namespace Brovan.Core.Emulation.OS.Windows
                 GuestSession.QueueCellRelease(TakeCell());
             }
 
-            // NT finishes a create before the creating thread ends, so the child keeps running.
+            // NT finishes a create before the creating thread ends, so the child keeps running. At the end of the process the
+            // holds stay, which passes what they hold on to the child.
             void IAbandonableWork.Abandon()
             {
-                ReleaseHolds();
+                if (!Owner.OwnProcess.Exiting)
+                    ReleaseHolds();
                 Drop();
             }
         }

@@ -2048,7 +2048,18 @@ namespace Brovan.Core.Emulation.OS.Windows
 
     public class WinFile : IHandleObject
     {
-        public string Path;
+        private string OwnPath;
+        private uint SharedNameVersion;
+
+        public string Path
+        {
+            get => Shared == null ? OwnPath : ReadSharedPath();
+            set => OwnPath = value;
+        }
+
+        // The key of this file in OpenFilesByPath, which a rename in another process does not change.
+        internal string RegisteredPath;
+
         public WindowsFileStream FileStream;
         public bool Device;
         public bool Real;
@@ -2060,8 +2071,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         private long LocalPosition;
 
-        // Set once a child process inherits this file.
-        internal SharedFilePosition SharedPosition;
+        internal SharedFileObject Shared;
 
         internal KernelFileCell KernelCell;
         internal KernelFileNotes KernelNotes;
@@ -2084,14 +2094,14 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         public long Position
         {
-            get => KernelCell != null ? KernelCell.Offset : SharedPosition != null ? SharedPosition.Value : LocalPosition;
+            get => KernelCell != null ? KernelCell.Offset : Shared != null ? Shared.Position : LocalPosition;
             set
             {
                 ObjectLock.AssertHeld("A file position store");
                 if (KernelCell != null)
                     KernelCell.Offset = value;
-                else if (SharedPosition != null)
-                    SharedPosition.Value = value;
+                else if (Shared != null)
+                    Shared.Position = value;
                 else
                     LocalPosition = value;
             }
@@ -2102,20 +2112,41 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         internal void ReleasePosition() => KernelCell?.Release();
 
-        internal bool TrySharePosition()
+        internal bool TryShare()
         {
             using (ObjectLock.EnterScope())
             {
+                if (CleanedUp)
+                    return false;
+
                 KernelCell?.Owner.ReleaseFile(this);
-                SharedPosition ??= SharedFilePosition.Create(Position);
-                return SharedPosition != null;
+                Shared ??= SharedFileObject.Create(Position, OwnPath, DeleteOnClose, LocalDeletePending, HostFileOf(OwnPath));
+                return Shared != null;
+            }
+        }
+
+        // The file in the write store, which is the only one the guest can delete. Default when there is none.
+        private static GeneralHelper.IO.HostFileStamp HostFileOf(string GuestPath)
+            => GeneralHelper.IO.ResolveVirtualHostPath(GuestPath, BinaryFormat.PE) is { Length: > 0 } HostPath
+               && GeneralHelper.IO.TryGetHostFileStamp(HostPath, out GeneralHelper.IO.HostFileStamp Stamp) ? Stamp : default;
+
+        private string ReadSharedPath()
+        {
+            using (ObjectLock.EnterScope())
+            {
+                if (Shared != null && Shared.TryReadNewName(ref SharedNameVersion, out string Name))
+                    OwnPath = Name;
+                return OwnPath;
             }
         }
 
         internal void Rename(string NewPath)
         {
             using (ObjectLock.EnterScope())
-                Path = NewPath;
+            {
+                OwnPath = NewPath;
+                Shared?.Rename(NewPath, HostFileOf(NewPath));
+            }
         }
 
         internal void BindCompletionPort(ulong Port, ulong Key)
@@ -2128,7 +2159,20 @@ namespace Brovan.Core.Emulation.OS.Windows
             }
         }
 
-        public bool DeletePending;
+        private bool LocalDeletePending;
+
+        // Under KernelLock.
+        public bool DeletePending
+        {
+            get => Shared != null ? Shared.DeletePending : LocalDeletePending;
+            set
+            {
+                LocalDeletePending = value;
+                if (Shared != null)
+                    Shared.DeletePending = value;
+            }
+        }
+
         public bool DeleteOnClose;
         public AccessMask GrantedAccess;
         public uint ShareAccess;
@@ -2235,17 +2279,25 @@ namespace Brovan.Core.Emulation.OS.Windows
             }
         }
 
-        internal void ReleaseSharedPosition()
+        /// <summary>
+        /// Ends the delete state with the last handle here. NT deletes a file at the last close of its file object, which
+        /// another process can hold. The caller holds the object lock.
+        /// </summary>
+        /// <param name="Passing">Another process is about to hold the file object.</param>
+        /// <param name="File">The host file to delete, or default when it is not known.</param>
+        /// <returns>True when the file goes with this close.</returns>
+        internal bool EndDeleteState(bool Passing, out GeneralHelper.IO.HostFileStamp File)
         {
-            using (ObjectLock.EnterScope())
-            {
-                if (SharedPosition == null)
-                    return;
+            File = default;
+            if (Shared == null)
+                return LocalDeletePending || DeleteOnClose;
 
-                LocalPosition = SharedPosition.Value;
-                SharedPosition.Dispose();
-                SharedPosition = null;
-            }
+            LocalPosition = Shared.Position;
+            SharedFileObject.End End = Shared.Leave(Passing);
+            Shared = null;
+            OwnPath = End.Name ?? OwnPath;
+            File = End.File;
+            return End.Deletes;
         }
 
         private string ObjectIdText;

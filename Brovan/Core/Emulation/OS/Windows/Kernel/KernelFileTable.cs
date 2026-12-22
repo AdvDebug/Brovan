@@ -257,7 +257,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         internal static bool CanHoldCell(WinFile File)
             => File.Synchronous && !File.NoIntermediateBuffering && !File.Device && !File.Directory && !File.IsNamedPipe
-               && File.ConsoleKind == ConsoleObjectKind.None && File.SharedPosition == null && File.CompletionHandle == 0;
+               && File.ConsoleKind == ConsoleObjectKind.None && File.Shared == null && File.CompletionHandle == 0;
 
         // Takes the handle in R10, leaves its cell in RBX marked used, and changes RAX and RCX.
         internal void EmitLookup(GuestKernelCallBuilder Builder, ulong Rights)

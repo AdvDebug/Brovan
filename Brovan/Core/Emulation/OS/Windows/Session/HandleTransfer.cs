@@ -130,15 +130,14 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (string.IsNullOrEmpty(File.Path))
                 return false;
 
-            if (!File.TrySharePosition())
+            if (!File.TryShare())
                 return false;
 
             WriteHeader(Writer, Handle, Entry, KindFile);
-            Writer.Write(File.Path);
             Writer.Write(File.Directory);
             Writer.Write(File.ShareAccess);
             Writer.Write(File.Mode);
-            Writer.Write(File.SharedPosition.CellPath);
+            Writer.Write(File.Shared.CellPath);
             return true;
         }
 
@@ -340,37 +339,38 @@ namespace Brovan.Core.Emulation.OS.Windows
 
                 case KindFile:
                 {
-                    string GuestPath = Reader.ReadString();
                     bool Directory = Reader.ReadBoolean();
                     uint ShareAccess = Reader.ReadUInt32();
                     uint Mode = Reader.ReadUInt32();
                     string CellPath = Reader.ReadString();
 
-                    WindowsFileStream Stream = WindowsFileStream.FromGuestPath(GuestPath);
-                    if (Directory ? !Stream.ExistsAsDirectory : !Stream.ExistsAsFile)
+                    SharedFileObject Shared = SharedFileObject.Open(CellPath);
+                    if (Shared == null)
                     {
-                        Utils.LogError($"[HandleTransfer] File handle 0x{Handle:X} ({GuestPath}) no longer exists.");
-                        return null;
-                    }
-
-                    SharedFilePosition Position = SharedFilePosition.Open(CellPath);
-                    if (Position == null)
-                    {
-                        Utils.LogError($"[HandleTransfer] File handle 0x{Handle:X} ({GuestPath}) lost its shared position.");
+                        Utils.LogError($"[HandleTransfer] File handle 0x{Handle:X} ({CellPath}) has no file object any more.");
                         return null;
                     }
 
                     File = new WinFile
                     {
-                        Path = GuestPath,
                         Real = true,
                         Directory = Directory,
-                        FileStream = Stream,
                         GrantedAccess = Access,
                         ShareAccess = ShareAccess,
                         Mode = Mode,
-                        SharedPosition = Position,
+                        Shared = Shared,
                     };
+
+                    // The open host file serves this handle after another process deleted the name.
+                    WindowsFileStream Stream = string.IsNullOrEmpty(File.Path) ? null : WindowsFileStream.FromGuestPath(File.Path);
+                    Stream?.OpenForLookup(!Directory);
+                    File.FileStream = Stream;
+                    if (Stream == null || (Directory ? !Stream.ExistsAsDirectory : !Stream.ExistsAsFile))
+                    {
+                        Utils.LogError($"[HandleTransfer] File handle 0x{Handle:X} ({File.Path}) no longer exists.");
+                        Drop(Helper, File);
+                        return null;
+                    }
                     break;
                 }
 
@@ -458,6 +458,12 @@ namespace Brovan.Core.Emulation.OS.Windows
         internal static bool TryPlace(BinaryEmulator Emulator, WinSysHelper Helper, in Arrived Arrived, Placement Placement, out ulong Handle)
         {
             Handle = 0;
+            if (Helper.FilesRanDown && Arrived.Object is WinFile)
+            {
+                Drop(Helper, Arrived.Object);
+                return false;
+            }
+
             WinHandle? Added = Placement == Placement.AtRecordValue
                 ? Helper.HandleManager.AddHandleAt(Arrived.RecordHandle, Arrived.Object, Arrived.Access, Arrived.Flags)
                 : Helper.HandleManager.AddHandle(Arrived.Object, Arrived.Access, Arrived.Flags);
@@ -488,8 +494,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (Object is WinFile File)
             {
                 File.Pipe?.Dispose();
-                File.ReleaseFileStream();
-                File.ReleaseSharedPosition();
+                Helper.ReleaseFileObject(File);
             }
             else if (Object is WinSection Section)
             {
