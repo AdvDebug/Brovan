@@ -3526,6 +3526,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         internal readonly System.Collections.Concurrent.ConcurrentQueue<WinWorkerFactory> WorkerFactoryArrivals = new System.Collections.Concurrent.ConcurrentQueue<WinWorkerFactory>();
         internal readonly PendingIoQueue PendingIo = new PendingIoQueue();
         internal readonly TakenHandles Taken = new TakenHandles();
+        internal readonly ForeignWindows ForeignWindows = new();
         internal readonly RemoteThreads RemoteThreads;
         private Mmcss MmcssState;
         internal Mmcss Mmcss => MmcssState ??= new Mmcss(this);

@@ -105,6 +105,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         public ulong SectionHandle;
         public uint SectionOffset;
         public bool CallerOwnsBits;
+        public ForeignWindows.Surface Foreign;
     }
 
     internal readonly ref struct CallBuffer
@@ -554,6 +555,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             public bool Display;
 
             public bool OfDesktop;
+            public ForeignWindows.Surface Foreign;
             public ulong SelectedBitmap;
             public ulong SelectedFont;
             public ulong SelectedPalette;
@@ -1026,14 +1028,49 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             return Hwnd == 0 || Instance.WinHelper.GetWindow(Hwnd) != null;
         }
 
-        internal static ulong GetWindowDeviceContext(BinaryEmulator Instance, ulong Hwnd, bool WindowDc)
+        internal static NTSTATUS GetWindowDeviceContext(BinaryEmulator Instance, ulong Hwnd, bool WindowDc)
         {
             Hwnd = Instance.WinHelper.DesktopAsNull(Hwnd);
+            if (Hwnd != 0 && Instance.WinHelper.GetWindow(Hwnd) == null)
+                return Instance.WinHelper.ForeignWindows.GetDc(Instance, Hwnd, WindowDc);
+
             ulong Hdc = CreateDeviceContext(Instance, Hwnd, WindowDc, false, true);
-            if (Hdc != 0 && Hwnd == 0)
+            if (Hdc == 0)
+                return FailWithError(Instance, ERROR_INVALID_WINDOW_HANDLE);
+
+            if (Hwnd == 0)
                 GetState(Instance).DeviceContexts[Hdc].OfDesktop = true;
+
+            Instance.SetRawSyscallReturn(Hdc);
+            return NTSTATUS.STATUS_SUCCESS;
+        }
+
+        internal static ulong CreateForeignDeviceContext(BinaryEmulator Instance, ForeignWindows.Surface Surface)
+        {
+            ulong Hdc = CreateDeviceContext(Instance, 0, false, false, true);
+            if (Hdc == 0)
+                return 0;
+
+            GetState(Instance).DeviceContexts[Hdc].Foreign = Surface;
+            PublishDcVisibleArea(Instance, Hdc);
             return Hdc;
         }
+
+        internal static bool TryCreateForeignBitmap(BinaryEmulator Instance, ForeignWindows.Surface Surface)
+        {
+            Surface.Bitmap = CreateBitmap(Instance, Surface.Width, Surface.Height, 1, 32, DibSection: true, TopDown: true);
+            if (Surface.Bitmap == 0)
+                return false;
+
+            Dictionary<ulong, Win32kBitmap> Bitmaps = GetState(Instance).Bitmaps;
+            Win32kBitmap Bitmap = Bitmaps[Surface.Bitmap];
+            Bitmap.Foreign = Surface;
+            Bitmaps[Surface.Bitmap] = Bitmap;
+            Surface.Bits = Bitmap.BitsAddress;
+            return true;
+        }
+
+        internal static void FreeForeignBitmap(BinaryEmulator Instance, ForeignWindows.Surface Surface) => FreeBitmap(Instance, Surface.Bitmap);
 
         internal static ulong CreateDeviceContext(BinaryEmulator Instance, ulong Hwnd, bool WindowDc, bool PaintDc, bool Display = false)
         {
@@ -1074,6 +1111,8 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
             DropObject(Instance, Dc.SelectedBitmap);
             Instance.WinHelper.FreeGdiHandle(Hdc);
+            if (Dc.Foreign != null)
+                Instance.WinHelper.ForeignWindows.ReleaseContext(Instance, Dc.Foreign);
             return true;
         }
 
@@ -1141,7 +1180,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
         internal static ulong GetWindowFromDc(BinaryEmulator Instance, ulong Hdc)
             => GetState(Instance).DeviceContexts.TryGetValue(Hdc, out Win32kDeviceContext Dc)
-                ? Dc.OfDesktop ? Instance.WinHelper.DesktopWindowHandle : Dc.Hwnd
+                ? Dc.OfDesktop ? Instance.WinHelper.DesktopWindowHandle : Dc.Foreign?.Hwnd ?? Dc.Hwnd
                 : 0;
 
         internal static bool IsKnownDc(BinaryEmulator Instance, ulong Hdc)
@@ -1933,7 +1972,8 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
             Win32kState State = GetState(Instance);
             return Handle == State.StockBitmap || Handle == State.DisplaySurfaceBitmap || Array.IndexOf(State.StockObjects, Handle) >= 0
-                || Array.IndexOf(State.UnawareStockObjects, Handle) >= 0 || Instance.WinHelper.IsSystemColorBrush(Handle);
+                || Array.IndexOf(State.UnawareStockObjects, Handle) >= 0 || Instance.WinHelper.IsSystemColorBrush(Handle)
+                || (State.Bitmaps.TryGetValue(Handle, out Win32kBitmap Bitmap) && Bitmap.Foreign != null);
         }
 
         private const int StockObjectCount = 22;
@@ -2224,7 +2264,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             if (!State.DeviceContexts.TryGetValue(Hdc, out Win32kDeviceContext Dc) || Dc.Hwnd != 0 || Dc.SelectedBitmap == 0)
                 return false;
 
-            if (!State.Bitmaps.TryGetValue(Dc.SelectedBitmap, out Win32kBitmap Bitmap) || !CanBlitBitmap(Bitmap))
+            if (!State.Bitmaps.TryGetValue(Dc.Foreign?.Bitmap ?? Dc.SelectedBitmap, out Win32kBitmap Bitmap) || !CanBlitBitmap(Bitmap))
                 return false;
 
             Instance.WinHelper.ReadDcOrigin(Hdc, out int OffsetX, out int OffsetY);
@@ -2857,6 +2897,13 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 return;
             }
 
+            if (Dc.Foreign != null)
+            {
+                Extent.Right = Dc.Foreign.Width;
+                Extent.Bottom = Dc.Foreign.Height;
+                return;
+            }
+
             if (Dc.Display)
             {
                 Extent.Right = HostDisplayMetrics.ScreenWidth;
@@ -3456,8 +3503,11 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             if (!State.DeviceContexts.TryGetValue(Hdc, out Win32kDeviceContext Dc))
                 return 0;
 
-            return Dc.Display ? EnsureDisplaySurfaceBitmap(Instance, State) : Dc.SelectedBitmap;
+            return GetDcSurface(Instance, State, Dc);
         }
+
+        private static ulong GetDcSurface(BinaryEmulator Instance, Win32kState State, Win32kDeviceContext Dc)
+            => Dc.Foreign != null ? Dc.Foreign.Bitmap : Dc.Display ? EnsureDisplaySurfaceBitmap(Instance, State) : Dc.SelectedBitmap;
 
         private static ulong EnsureDisplaySurfaceBitmap(BinaryEmulator Instance, Win32kState State)
         {
@@ -3501,7 +3551,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             if (!State.DeviceContexts.TryGetValue(Hdc, out Win32kDeviceContext Dc) || Dc.Hwnd != 0)
                 return false;
 
-            ulong Handle = Dc.Display ? EnsureDisplaySurfaceBitmap(Instance, State) : Dc.SelectedBitmap;
+            ulong Handle = GetDcSurface(Instance, State, Dc);
             return Handle != 0 && State.Bitmaps.TryGetValue(Handle, out Bitmap);
         }
 
@@ -3763,6 +3813,9 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             ReadOnlySpan<uint> Source, int SourceWidth, int SourceHeight, uint Rop, uint PatternPixel, int Left, int Top, int Right, int Bottom,
             uint? Blend)
         {
+            if (Bitmap.Foreign != null)
+                Instance.WinHelper.ForeignWindows.AddDamage(Instance, Bitmap.Foreign, new GdiClipRect { Left = Left, Top = Top, Right = Right, Bottom = Bottom });
+
             int Span = Right - Left;
             uint Index = (Rop >> 16) & 0xFF;
             bool Blending = Blend.HasValue;
@@ -8188,7 +8241,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             Instance.WakeSignal.Bump();
         }
 
-        private static void UnionRect(BinaryEmulator Instance, List<GdiClipRect> Region, in GdiClipRect Rect)
+        internal static void UnionRect(BinaryEmulator Instance, List<GdiClipRect> Region, in GdiClipRect Rect, int Limit = MaxUpdateRects)
         {
             if (IsEmpty(Rect))
                 return;
@@ -8200,7 +8253,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 SubtractRect(Pieces, Region[i]);
 
             Region.AddRange(Pieces);
-            if (Region.Count > MaxUpdateRects)
+            if (Region.Count > Limit)
             {
                 GetRegionBounds(Region, out GdiClipRect Bounds);
                 Region.Clear();

@@ -106,6 +106,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             RemoteProcessRequests.Drain(Instance);
             Instance.WinHelper?.Taken.ReleaseEnded(Instance);
+            Instance.WinHelper?.ForeignWindows.ReleaseEnded(Instance);
             AlpcMessaging.DrainRemote(Instance);
             RPC.Ports.RpcssPortHandler.Advance();
         }

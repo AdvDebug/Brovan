@@ -8,6 +8,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         {
 
             Instance.WinHelper.FlushGdiBatch();
+            Instance.WinHelper.ForeignWindows.SendUnsent(Instance);
             Instance.SetRawSyscallReturn(1);
             return NTSTATUS.STATUS_SUCCESS;
         }

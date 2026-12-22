@@ -50,6 +50,9 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         ListEndpoints = 40,
         QueryThread = 41,
+
+        QueryWindowArea = 44,
+        DrawWindow = 45,
     }
 
     internal enum MailboxOutcome

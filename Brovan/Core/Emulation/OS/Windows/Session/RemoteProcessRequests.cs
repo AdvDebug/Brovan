@@ -1,5 +1,6 @@
 using System.Buffers.Binary;
 using Brovan.Core.Emulation.Guests;
+using Brovan.Core.Emulation.OS.Windows.Win32k;
 using Brovan.Core.Helpers;
 using static Brovan.Core.Helpers.BinaryHelpers;
 
@@ -284,6 +285,15 @@ namespace Brovan.Core.Emulation.OS.Windows
                     OutputLength = NtQueryInformationThread.BasicInformation.Of(Instance, Queried).Pack(Output);
                     return NTSTATUS.STATUS_SUCCESS;
                 }
+
+                // Argument is 1 for the whole window and 0 for its client area.
+                case SessionOperation.QueryWindowArea:
+                    return Instance.WinHelper == null ? NTSTATUS.STATUS_INVALID_HANDLE
+                        : ForeignWindows.QueryArea(Instance, Address, Argument != 0, Output, out OutputLength);
+
+                case SessionOperation.DrawWindow:
+                    return Instance.WinHelper == null ? NTSTATUS.STATUS_INVALID_HANDLE
+                        : Instance.WinHelper.ForeignWindows.Draw(Instance, Sender, Address, Argument != 0, Input);
 
                 case SessionOperation.ReleaseTakenHandle:
                     Instance.WinHelper?.Taken.Release(Instance, Sender, Address);

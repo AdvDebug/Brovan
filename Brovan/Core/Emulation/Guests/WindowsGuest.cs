@@ -580,6 +580,9 @@ namespace Brovan.Core.Emulation.Guests
             if (WinHelper.RemoteThreads.IsDue)
                 WinHelper.RemoteThreads.Service();
 
+            if (WinHelper.ForeignWindows.HasUnsent)
+                WinHelper.ForeignWindows.SendUnsent(Instance);
+
             if (RemoteCalls.HasPending)
                 RemoteCalls.Service(Instance);
 
@@ -606,7 +609,7 @@ namespace Brovan.Core.Emulation.Guests
         }
 
         public bool HostWorkDue(BinaryEmulator Instance)
-            => WinHelper == null || SessionPump.IsDue || WinHelper.HostJobs.HasFinished || RemoteCalls.HasPending || WinHelper.RemoteThreads.IsDue || AlpcMessaging.HasExpiredAnswers
+            => WinHelper == null || SessionPump.IsDue || WinHelper.HostJobs.HasFinished || RemoteCalls.HasPending || WinHelper.ForeignWindows.HasUnsent || WinHelper.RemoteThreads.IsDue || AlpcMessaging.HasExpiredAnswers
                 || SharedObjectHome.ExpireDue || SharedObjectHome.SweepDue || SharedObjectClient.IsDue
                 || OS.Windows.RPC.Ports.ScmRun.IsDue(WinHelper) || WinHelper.PendingIo.IsDue || !WinHelper.WorkerFactoryArrivals.IsEmpty
                 || WinHelper.AfdRequests.IsDue(Instance.EmulatedTickCount64) || WinHelper.AfdConnects.HasFinished || WinHelper.DxgkProcess.NeedsService
@@ -2584,6 +2587,7 @@ namespace Brovan.Core.Emulation.Guests
         private void RunDown(BinaryEmulator Instance)
         {
             WinHelper?.RunDownFiles();
+            WinHelper?.ForeignWindows.Release();
             SharedObjectClient.EndPackets(Instance);
             if (Interlocked.Exchange(ref _exitRequested, 0) != 0)
             {
