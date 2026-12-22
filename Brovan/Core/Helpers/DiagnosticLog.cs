@@ -26,7 +26,9 @@ namespace Brovan.Core.Helpers
         internal const string InfoExtension = ".info";
         internal const string CrashExtension = ".crash";
         private const string LegacyLogName = "error_log.log";
+        private const string TrimStampName = "trimmed";
         private static readonly TimeSpan TrimGrace = TimeSpan.FromMinutes(10);
+        private static readonly TimeSpan TrimInterval = TimeSpan.FromHours(1);
 
         private static readonly object Sync = new();
         private static bool _run;
@@ -375,7 +377,8 @@ namespace Brovan.Core.Helpers
                     : Path.Combine(Root, ToolsDirectoryName);
                 System.IO.Directory.CreateDirectory(Directory);
                 DeleteLegacyLog();
-                Trim();
+                if ((DateTime.UtcNow - File.GetLastWriteTimeUtc(Path.Combine(Root, TrimStampName))).Duration() > TrimInterval)
+                    new Thread(Trim) { IsBackground = true, Priority = ThreadPriority.BelowNormal, Name = "Brovan log trim" }.Start();
 
                 string Pid = Environment.ProcessId.ToString(CultureInfo.InvariantCulture);
                 _basePath = _run
@@ -461,43 +464,70 @@ namespace Brovan.Core.Helpers
 
         private static void Trim()
         {
-            List<GeneralHelper.IO.TrimEntry> Entries = new List<GeneralHelper.IO.TrimEntry>();
-            string Runs = Path.Combine(Root, RunsDirectoryName);
-            if (System.IO.Directory.Exists(Runs))
+            try
             {
-                foreach (DirectoryInfo Session in new DirectoryInfo(Runs).GetDirectories())
+                List<GeneralHelper.IO.TrimEntry> Entries = new List<GeneralHelper.IO.TrimEntry>();
+                string Runs = Path.Combine(Root, RunsDirectoryName);
+                if (System.IO.Directory.Exists(Runs))
                 {
-                    long Bytes = 0;
-                    DateTime Newest = Session.LastWriteTimeUtc;
-                    foreach (FileInfo File in Session.GetFiles())
+                    foreach (DirectoryInfo Session in new DirectoryInfo(Runs).EnumerateDirectories())
                     {
-                        Bytes += File.Length;
-                        if (File.LastWriteTimeUtc > Newest)
-                            Newest = File.LastWriteTimeUtc;
+                        if (TryMeasureSession(Session, out GeneralHelper.IO.TrimEntry Entry))
+                            Entries.Add(Entry);
                     }
-
-                    Entries.Add(new GeneralHelper.IO.TrimEntry(Session.FullName, Bytes, Newest));
                 }
+
+                string Tools = Path.Combine(Root, ToolsDirectoryName);
+                if (System.IO.Directory.Exists(Tools))
+                    Entries.AddRange(GeneralHelper.IO.FilesToTrim(Tools, "*.log"));
+
+                GeneralHelper.IO.TrimToBudget(Entries, MemoryBudget.DiagnosticLogBytes, TrimGrace, static Entry =>
+                    System.IO.Directory.Exists(Entry.Path) ? TryDeleteSession(Entry.Path) : TryDeleteIdle(Entry.Path));
+
+                // Written last, so a process that ends during its trim leaves the work to the next one.
+                File.WriteAllText(Path.Combine(Root, TrimStampName), string.Empty);
+                File.SetLastWriteTimeUtc(Path.Combine(Root, TrimStampName), DateTime.UtcNow);
             }
+            catch (Exception Error) when (Error is IOException or UnauthorizedAccessException)
+            {
+                Utils.LogError("[DiagnosticLog] The trim of the old logs stopped: " + Error.Message);
+            }
+        }
 
-            string Tools = Path.Combine(Root, ToolsDirectoryName);
-            if (System.IO.Directory.Exists(Tools))
-                Entries.AddRange(GeneralHelper.IO.FilesToTrim(Tools, "*.log"));
+        // Another process can delete the session while this one reads it.
+        private static bool TryMeasureSession(DirectoryInfo Session, out GeneralHelper.IO.TrimEntry Entry)
+        {
+            Entry = default;
+            try
+            {
+                long Bytes = 0;
+                DateTime Newest = Session.LastWriteTimeUtc;
+                foreach (FileInfo File in Session.EnumerateFiles())
+                {
+                    Bytes += File.Length;
+                    if (File.LastWriteTimeUtc > Newest)
+                        Newest = File.LastWriteTimeUtc;
+                }
 
-            GeneralHelper.IO.TrimToBudget(Entries, MemoryBudget.DiagnosticLogBytes, TrimGrace, static Entry =>
-                System.IO.Directory.Exists(Entry.Path) ? TryDeleteSession(Entry.Path) : TryDeleteIdle(Entry.Path));
+                Entry = new GeneralHelper.IO.TrimEntry(Session.FullName, Bytes, Newest);
+                return true;
+            }
+            catch (Exception Error) when (Error is IOException or UnauthorizedAccessException)
+            {
+                return false;
+            }
         }
 
         private static bool TryDeleteSession(string Directory)
         {
-            foreach (string Head in System.IO.Directory.GetFiles(Directory, "*.log"))
-            {
-                if (IsHeadFile(Head) && !IsIdle(Head))
-                    return false;
-            }
-
             try
             {
+                foreach (string Head in System.IO.Directory.GetFiles(Directory, "*.log"))
+                {
+                    if (IsHeadFile(Head) && !IsIdle(Head))
+                        return false;
+                }
+
                 System.IO.Directory.Delete(Directory, true);
                 return true;
             }
