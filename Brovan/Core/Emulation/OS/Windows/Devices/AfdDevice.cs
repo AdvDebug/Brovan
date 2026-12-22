@@ -140,6 +140,9 @@ namespace Brovan.Core.Emulation.OS.Windows
         private IPEndPoint? _abortedName;
         private bool _receiveShut;
 
+        // A datagram socket of the host has no shutdown that lasts, so the endpoint keeps it.
+        private bool _sendShut;
+
         private readonly EndpointWaits _waits = new();
         private ReadArm? _readArm;
         private bool _selectReads;
@@ -181,6 +184,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             _abortStatus = NTSTATUS.STATUS_SUCCESS;
             _abortedName = null;
             _receiveShut = false;
+            _sendShut = false;
         }
 
         // Dispose blocks while the watcher's Select holds the socket.
@@ -1168,6 +1172,9 @@ namespace Brovan.Core.Emulation.OS.Windows
                 if (_socket == null)
                     return NTSTATUS.STATUS_UNSUCCESSFUL;
 
+                if (_sendShut)
+                    return NTSTATUS.STATUS_PIPE_DISCONNECTED;
+
                 if (To == null && !IsSocketRemoteAllowed(Instance, _socket, true))
                     return NTSTATUS.STATUS_NETWORK_UNREACHABLE;
 
@@ -1320,6 +1327,9 @@ namespace Brovan.Core.Emulation.OS.Windows
                 if (_socket == null)
                     return NTSTATUS.STATUS_UNSUCCESSFUL;
 
+                if (_receiveShut && _socket.SocketType == SocketType.Dgram)
+                    return NTSTATUS.STATUS_PIPE_DISCONNECTED;
+
                 if (_socket.SocketType == SocketType.Stream && !IsSocketRemoteAllowed(Instance, _socket, true))
                     return NTSTATUS.STATUS_NETWORK_UNREACHABLE;
 
@@ -1459,8 +1469,13 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (Data.InputBuffer == null || GuestInputLength(in Data) < AfdDisconnectInfoSize)
                 return NTSTATUS.STATUS_INVALID_PARAMETER;
 
+            uint DisconnectType = ReadU32(Data.InputBuffer, 0);
             if (_socket?.SocketType == SocketType.Dgram)
+            {
+                _receiveShut |= (DisconnectType & AFD_DISCONNECT_RECV) != 0;
+                _sendShut |= (DisconnectType & AFD_DISCONNECT_SEND) != 0;
                 return NTSTATUS.STATUS_SUCCESS;
+            }
 
             if (IsAborted())
                 return NTSTATUS.STATUS_SUCCESS;
@@ -1468,7 +1483,6 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (_socket == null || !_socket.Connected)
                 return NTSTATUS.STATUS_INVALID_PARAMETER;
 
-            uint DisconnectType = ReadU32(Data.InputBuffer, 0);
             try
             {
                 if ((DisconnectType & AFD_DISCONNECT_ABORT) != 0)
@@ -1940,7 +1954,8 @@ namespace Brovan.Core.Emulation.OS.Windows
         // A Linux host gives the error of a reset connection only once.
         private bool NoteAbort(SocketError Error)
         {
-            if (Error is not (SocketError.ConnectionReset or SocketError.ConnectionAborted or SocketError.NetworkReset or SocketError.TimedOut))
+            if (Error is not (SocketError.ConnectionReset or SocketError.ConnectionAborted or SocketError.NetworkReset or SocketError.TimedOut
+                or SocketError.HostUnreachable or SocketError.NetworkUnreachable or SocketError.NetworkDown or SocketError.HostDown))
                 return false;
 
             _abortStatus = MapSocketError(Error);
@@ -1982,8 +1997,11 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         private bool HasDatagram(BrovanSocket Socket)
         {
-            if (Socket.Poll(0, SelectMode.SelectRead))
-                return true;
+            for (int Dropped = 0; Dropped < MaxDroppedDatagrams && Socket.Poll(0, SelectMode.SelectRead); Dropped++)
+            {
+                if (!Socket.DropRefusedDatagram())
+                    return true;
+            }
 
             if (!Socket.HasUnreachable)
                 return false;
@@ -3122,7 +3140,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return Cancelled;
             }
 
-            private static bool Matches(in WinPendingIo Io, WinFile File, ulong IoStatusBlock, int ThreadId) =>
+            internal static bool Matches(in WinPendingIo Io, WinFile File, ulong IoStatusBlock, int ThreadId) =>
                 ReferenceEquals(Io.File, File) && (IoStatusBlock == 0 || Io.IoStatusBlock == IoStatusBlock) && (ThreadId < 0 || Io.ThreadId == ThreadId);
 
             internal void CancelThread(BinaryEmulator Instance, int ThreadId)
@@ -3752,17 +3770,34 @@ namespace Brovan.Core.Emulation.OS.Windows
         {
             private readonly ConcurrentQueue<HostConnect> Finished = new();
 
-            internal int InFlight;
+            // Under KernelLock, as the count of them.
+            private readonly List<HostConnect> Running = new();
+
+            internal int InFlight => Running.Count;
 
             internal bool HasFinished => !Finished.IsEmpty;
 
+            internal void Begin(HostConnect Connect) => Running.Add(Connect);
+
             internal void Publish(HostConnect Connect) => Finished.Enqueue(Connect);
+
+            internal int Cancel(BinaryEmulator Instance, WinFile File, ulong IoStatusBlock, int ThreadId)
+            {
+                int Cancelled = 0;
+                foreach (HostConnect Connect in Running)
+                {
+                    if (Connect.TryCancel(Instance, File, IoStatusBlock, ThreadId))
+                        Cancelled++;
+                }
+
+                return Cancelled;
+            }
 
             internal void CompleteFinished(BinaryEmulator Instance)
             {
                 while (Finished.TryDequeue(out HostConnect? Connect))
                 {
-                    InFlight--;
+                    Running.Remove(Connect);
                     Connect.Complete(Instance);
                 }
             }
@@ -3860,7 +3895,22 @@ namespace Brovan.Core.Emulation.OS.Windows
                 Endpoint._connectingTo = Remote;
                 Endpoint._connectFailure = NTSTATUS.STATUS_SUCCESS;
                 Endpoint._events.Forget(AFD_POLL_CONNECT_FAIL);
-                Owner.InFlight++;
+                Owner.Begin(this);
+            }
+
+            private bool Cancelled;
+
+            // The host ends a connect only with its socket, so the endpoint gets a new one at the same address.
+            internal bool TryCancel(BinaryEmulator Instance, WinFile File, ulong IoStatusBlock, int ThreadId)
+            {
+                if (Cancelled || !PendingRequests.Matches(in Io, File, IoStatusBlock, ThreadId) || !ReferenceEquals(Endpoint._socket, Socket))
+                    return false;
+
+                Cancelled = true;
+                NTSTATUS Status = Endpoint.RebindAfterFailedConnect(Instance);
+                if (Status != NTSTATUS.STATUS_SUCCESS)
+                    Utils.LogError($"AFD: the endpoint of a cancelled connect has no address any more: 0x{(uint)Status:X8}.");
+                return true;
             }
 
             // Host thread. Touch only the host socket, the queue and the wake counter.
@@ -3922,7 +3972,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             internal void Complete(BinaryEmulator Instance)
             {
-                NTSTATUS Status = MapSocketError(Result);
+                NTSTATUS Status = Cancelled ? NTSTATUS.STATUS_CANCELLED : MapSocketError(Result);
                 Endpoint._connectPending = false;
                 Endpoint._connectingTo = null;
                 Endpoint._connectFailure = (int)Status < 0 ? Status : NTSTATUS.STATUS_SUCCESS;

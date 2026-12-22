@@ -830,6 +830,23 @@ namespace Brovan.Core.Emulation
             return false;
         }
 
+        /// <returns>True when the next datagram came from a sender the policy refuses, and is gone.</returns>
+        public bool DropRefusedDatagram()
+        {
+            if (_policy.Mode == NetworkAccessMode.Full)
+                return false;
+
+            byte[] Datagram = System.Buffers.ArrayPool<byte>.Shared.Rent(ushort.MaxValue);
+            try
+            {
+                return !TryReceiveFrom(Datagram, SocketFlags.Peek, out _, out _, out _);
+            }
+            finally
+            {
+                System.Buffers.ArrayPool<byte>.Shared.Return(Datagram);
+            }
+        }
+
         // Only a Windows host reports an unreachable port on a socket that is not connected.
         public void ReportUnreachable(bool enabled)
         {

@@ -13313,6 +13313,8 @@ namespace Brovan.Core.Emulation.OS.Windows
                 else if (File.Pipe != null && !HandleManager.IsHeld(File))
                     File.Pipe.Dispose();
             }
+
+            AfdRequests.ReleaseAll(Emulator);
         }
 
         private void ForgetLastHandleObject(IHandleObject? Object)
