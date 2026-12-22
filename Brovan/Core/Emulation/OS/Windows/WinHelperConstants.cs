@@ -3102,6 +3102,10 @@ namespace Brovan.Core.Emulation.OS.Windows
         internal uint PlaceRevision = 1;
         internal uint StateRevision = 1;
 
+        // The flags of RegisterTouchWindow. Null for a window that is not registered.
+        internal uint? TouchFlags;
+        internal bool HearsPointerDevices;
+
         // NT: WFSENDSIZEMOVE. An overlapped window gets its first WM_SIZE and WM_MOVE when it is first shown.
         internal bool SizeMoveOwed;
 

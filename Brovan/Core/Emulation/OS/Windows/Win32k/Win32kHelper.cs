@@ -431,6 +431,8 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             public ulong NextDeferHandle = FirstDeferWindowPosHandle;
 
             public Win32kCaret Caret;
+            public uint CaretBlinkTime = DefaultCaretBlinkTime;
+            public readonly HashSet<uint> AllowedMessages = new();
 
             public Win32kClick LastClick;
             public (ulong Hwnd, uint Hit) PressedFrameButton;
@@ -1288,6 +1290,16 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             State.Caret = null;
             return true;
         }
+
+        private const uint DefaultCaretBlinkTime = 530;
+
+        internal static uint GetCaretBlinkTime(BinaryEmulator Instance) => GetState(Instance).CaretBlinkTime;
+
+        internal static void SetCaretBlinkTime(BinaryEmulator Instance, uint Milliseconds) => GetState(Instance).CaretBlinkTime = Milliseconds;
+
+        internal static void AllowMessage(BinaryEmulator Instance, uint Message) => GetState(Instance).AllowedMessages.Add(Message);
+
+        internal static bool DropAllowedMessage(BinaryEmulator Instance, uint Message) => GetState(Instance).AllowedMessages.Remove(Message);
 
         internal static Win32kCaret GetOwnedCaret(BinaryEmulator Instance, ulong Hwnd)
         {
