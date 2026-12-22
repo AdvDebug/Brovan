@@ -103,9 +103,25 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return NTSTATUS.STATUS_ACCESS_DENIED;
             }
 
+            CrossProcessLock Appends = null;
             if (Offset == NtReadFile.FileWriteToEndOfFile)
+            {
+                Appends = FileObj.EnterAppend(Stream.WriteHostPath);
                 Offset = Stream.Length;
+            }
 
+            try
+            {
+                return WriteAt(Instance, FileHandle, FileObj, Stream, ApcRoutine, ApcContext, IoStatusBlockPtr, BufferPtr, Length, Offset, Key);
+            }
+            finally
+            {
+                Appends?.Exit();
+            }
+        }
+
+        private static NTSTATUS WriteAt(BinaryEmulator Instance, ulong FileHandle, WinFile FileObj, WindowsFileStream Stream, ulong ApcRoutine, ulong ApcContext, ulong IoStatusBlockPtr, ulong BufferPtr, uint Length, long Offset, uint Key)
+        {
             int ToWrite = Length > int.MaxValue ? int.MaxValue : (int)Length;
             if (ToWrite != 0 && FileObj.Fcb.HasConflictingIo(FileObj, (ulong)Offset, (ulong)ToWrite, Key, true))
             {

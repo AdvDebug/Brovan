@@ -2136,9 +2136,41 @@ namespace Brovan.Core.Emulation.OS.Windows
         }
 
         // Guest ring 0 cannot move the offset until the new one is stored or ReleasePosition runs.
-        internal long ClaimPosition() => KernelCell != null ? KernelCell.Claim() : Position;
+        internal long ClaimPosition()
+        {
+            if (KernelCell != null)
+                return KernelCell.Claim();
 
-        internal void ReleasePosition() => KernelCell?.Release();
+            HoldsSharedPosition = Shared != null && Shared.TryEnterPosition();
+            return Position;
+        }
+
+        internal void ReleasePosition()
+        {
+            KernelCell?.Release();
+            if (!HoldsSharedPosition)
+                return;
+
+            HoldsSharedPosition = false;
+            Shared.LeavePosition();
+        }
+
+        private bool HoldsSharedPosition;
+        private CrossProcessLock AppendLock;
+
+        // NT appends under the lock of the file, which every open of it in every process shares. Null when the host refuses.
+        // Under the object lock.
+        internal CrossProcessLock EnterAppend(string HostPath)
+        {
+            if (AppendLock == null)
+            {
+                string Named = GeneralHelper.IsWindows ? HostPath.ToUpperInvariant() : HostPath;
+                string Name = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(MemoryMarshal.AsBytes(Named.AsSpan())), 0, 16);
+                AppendLock = CrossProcessLock.Open("BrovanAppend_" + Name, GuestSession.OpenDirectory ?? System.IO.Path.GetTempPath());
+            }
+
+            return AppendLock != null && AppendLock.Enter(GuestSession.LockTimeoutMilliseconds).IsAcquired() ? AppendLock : null;
+        }
 
         internal bool TryShare()
         {
@@ -2337,6 +2369,8 @@ namespace Brovan.Core.Emulation.OS.Windows
             {
                 FileStream?.Dispose();
                 FileStream = null;
+                AppendLock?.Dispose();
+                AppendLock = null;
             }
         }
 

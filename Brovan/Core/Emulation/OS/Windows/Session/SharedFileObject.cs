@@ -40,7 +40,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         private readonly SessionMapping Mapping;
         private readonly byte* Base;
 
-        // A leaf. It guards the holders, the name and the end.
+        // A leaf. It guards the holders, the name and the end, and a request holds it from the claim of the position to its update.
         private readonly CrossProcessLock Lock;
         private int Slot = -1;
 
@@ -63,6 +63,10 @@ namespace Brovan.Core.Emulation.OS.Windows
             get => Volatile.Read(ref *(long*)(Base + PositionOffset));
             set => Volatile.Write(ref *(long*)(Base + PositionOffset), value);
         }
+
+        internal bool TryEnterPosition() => TryEnter();
+
+        internal void LeavePosition() => Lock.Exit();
 
         internal bool DeletePending
         {
