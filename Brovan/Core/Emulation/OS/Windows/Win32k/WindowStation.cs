@@ -27,6 +27,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         internal readonly bool Interactive;
         internal readonly byte[] UserSid;
         internal readonly WinDesktop DefaultDesktop;
+        internal readonly WinAtomTable Atoms = new WinAtomTable();
 
         private readonly uint DesktopHeapKilobytes;
         private readonly Dictionary<string, WinDesktop> Desktops = new Dictionary<string, WinDesktop>(StringComparer.OrdinalIgnoreCase);

@@ -9287,10 +9287,43 @@ namespace Brovan.Core.Emulation.OS.Windows
         // NT: a clipboard format or a message in this range is an atom of the user atom table.
         internal static bool IsRegisteredAtom(uint Number) => (ushort)Number >= 0xC000;
 
-        public bool TryFindGlobalAtom(string Name, out ushort Atom)
+        internal WinAtomTable GlobalAtoms => EnsureProcessWindowStation().Atoms;
+
+        // NT: a second value for a property keeps what the first one was set with (RealInternalSetProp).
+        internal void SetWindowProperty(WinWindow Window, ushort Atom, ulong Value, bool HoldsAtom)
         {
-            Atom = 0;
-            return !string.IsNullOrEmpty(Name) && RegisteredMessageAtoms.TryGetValue(Name, out Atom);
+            if (Window.Properties.TryGetValue(Atom, out WinWindowProperty Existing))
+                HoldsAtom = Existing.HoldsAtom;
+            Window.Properties[Atom] = new WinWindowProperty(Value, HoldsAtom);
+        }
+
+        internal NTSTATUS SetWindowProperty(WinWindow Window, ReadOnlySpan<char> Name, ulong Value)
+        {
+            NTSTATUS Status = GlobalAtoms.Add(Name, out ushort Atom);
+            if (Status == NTSTATUS.STATUS_SUCCESS)
+                SetWindowProperty(Window, Atom, Value, HoldsAtom: true);
+            return Status;
+        }
+
+        internal ulong RemoveWindowProperty(WinWindow Window, ushort Atom, bool ByName)
+        {
+            if (!Window.Properties.Remove(Atom, out WinWindowProperty Property))
+                return 0;
+
+            if (Property.HoldsAtom || ByName)
+                GlobalAtoms.Delete(Atom);
+            return Property.Value;
+        }
+
+        private void ReleaseWindowProperties(WinWindow Window)
+        {
+            foreach ((ushort Atom, WinWindowProperty Property) in Window.Properties)
+            {
+                if (Property.HoldsAtom)
+                    GlobalAtoms.Delete(Atom);
+            }
+
+            Window.Properties.Clear();
         }
 
         public bool TryGetAtomName(ushort Atom, out string Name)
@@ -10565,6 +10598,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 ForegroundWindow = 0;
 
             Window.Destroyed = true;
+            ReleaseWindowProperties(Window);
             Win32kMenu.ReleaseWindowMenus(Emulator, Window);
             Win32kHelper.FreeOwnDc(Emulator, Window);
             Win32kHelper.FreeShape(Emulator, Window);

@@ -13,8 +13,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             if (Window == null)
                 return Win32kHelper.FailWithError(Instance, Win32kHelper.ERROR_INVALID_WINDOW_HANDLE);
 
-            Window.AtomProperties.TryGetValue(Atom, out ulong Result);
-            Instance.SetRawSyscallReturn(Result);
+            Instance.SetRawSyscallReturn(Window.Properties.GetValueOrDefault(Atom).Value);
             return NTSTATUS.STATUS_SUCCESS;
         }
     }

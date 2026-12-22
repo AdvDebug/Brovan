@@ -12,20 +12,13 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             if (Window == null)
                 return Win32kHelper.FailWithError(Instance, Win32kHelper.ERROR_INVALID_WINDOW_HANDLE);
 
-            if (!Instance.WinHelper.TryReadUnicodeString(NamePtr, out string Name, out _) || string.IsNullOrEmpty(Name))
-            {
-                Instance.SetRawSyscallReturn(0);
-                return NTSTATUS.STATUS_SUCCESS;
-            }
+            Span<char> Name = stackalloc char[WinAtomTable.MaxNameLength];
+            NTSTATUS Status = WinAtomTable.ReadCountedName(Instance, NamePtr, Name, out int Characters);
+            if (Status == NTSTATUS.STATUS_SUCCESS)
+                Status = Instance.WinHelper.SetWindowProperty(Window, Name.Slice(0, Characters), Data);
+            if (Status != NTSTATUS.STATUS_SUCCESS)
+                return Win32kHelper.FailWithError(Instance, Win32kHelper.StatusToError(Status));
 
-            ushort Atom = Instance.WinHelper.RegisterWindowMessageAtom(Name);
-            if (Atom == 0)
-            {
-                Instance.SetRawSyscallReturn(0);
-                return NTSTATUS.STATUS_SUCCESS;
-            }
-
-            Window.AtomProperties[Atom] = Data;
             Instance.SetRawSyscallReturn(1);
             return NTSTATUS.STATUS_SUCCESS;
         }

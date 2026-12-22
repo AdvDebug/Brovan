@@ -424,6 +424,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         STATUS_HANDLE_NOT_CLOSABLE = 0xC0000235,
         STATUS_GUARD_PAGE_VIOLATION = 0x80000001,
         STATUS_IMAGE_NOT_AT_BASE = 0x40000003,
+        STATUS_WAS_LOCKED = 0x40000019,
         STATUS_IMAGE_MACHINE_TYPE_MISMATCH = 0x4000000E,
         STATUS_NO_YIELD_PERFORMED = 0x40000024,
         STATUS_FILE_LOCK_CONFLICT = 0xC0000054,
@@ -3134,6 +3135,9 @@ namespace Brovan.Core.Emulation.OS.Windows
 
     public readonly record struct WindowInsets(int Left, int Top, int Right, int Bottom);
 
+    // NT: a property that was set by name holds a use of its atom.
+    internal readonly record struct WinWindowProperty(ulong Value, bool HoldsAtom);
+
     public class WinWindow : IHandleObject
     {
         public ulong Hwnd;
@@ -3316,7 +3320,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         public uint LayeredColorKey;
         public byte LayeredAlpha;
 
-        public Dictionary<ushort, ulong> AtomProperties = new();
+        internal readonly Dictionary<ushort, WinWindowProperty> Properties = new();
 
         // Top of the z-order first.
         public List<ulong> Children = new();

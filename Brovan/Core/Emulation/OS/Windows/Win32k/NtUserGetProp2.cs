@@ -2,8 +2,6 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 {
     internal class NtUserGetProp2 : IWinSyscall
     {
-        private const uint ERROR_FILE_NOT_FOUND = 2;
-
         public NTSTATUS Handle(BinaryEmulator Instance)
         {
             ulong Hwnd = Instance.WinHelper.GetArg(0);
@@ -15,13 +13,15 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
             // The value is the syscall return, so a failure must read as a missing property, never as a status.
             ulong Result = 0;
-            if (Instance.WinHelper.TryReadUnicodeString(NamePtr, out string Name, out _) && !string.IsNullOrEmpty(Name))
-            {
-                if (Instance.WinHelper.TryFindGlobalAtom(Name, out ushort Atom))
-                    Window.AtomProperties.TryGetValue(Atom, out Result);
-                else
-                    Instance.SetLastWinError(ERROR_FILE_NOT_FOUND);
-            }
+            ushort Atom = 0;
+            Span<char> Name = stackalloc char[WinAtomTable.MaxNameLength];
+            NTSTATUS Status = WinAtomTable.ReadCountedName(Instance, NamePtr, Name, out int Characters);
+            if (Status == NTSTATUS.STATUS_SUCCESS)
+                Status = Instance.WinHelper.GlobalAtoms.Find(Name.Slice(0, Characters), out Atom);
+            if (Status == NTSTATUS.STATUS_SUCCESS)
+                Result = Window.Properties.GetValueOrDefault(Atom).Value;
+            else
+                Instance.SetLastWinError(Win32kHelper.StatusToError(Status));
 
             Instance.SetRawSyscallReturn(Result);
             return NTSTATUS.STATUS_SUCCESS;

@@ -113,9 +113,9 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Shell
             WinWindow Window = Instance.WinHelper.GetWindow((ulong)(long)(int)Hwnd);
             if (Window != null)
             {
-                Window.AtomProperties[Instance.WinHelper.RegisterWindowMessageAtom(ViewIdProperty)] = View.ViewId;
+                Instance.WinHelper.SetWindowProperty(Window, ViewIdProperty, View.ViewId);
                 if ((uint)View.ActivationId != 0)
-                    Window.AtomProperties[Instance.WinHelper.RegisterWindowMessageAtom(ActivationIdProperty)] = (uint)View.ActivationId;
+                    Instance.WinHelper.SetWindowProperty(Window, ActivationIdProperty, (uint)View.ActivationId);
             }
 
             return SuccessResult;

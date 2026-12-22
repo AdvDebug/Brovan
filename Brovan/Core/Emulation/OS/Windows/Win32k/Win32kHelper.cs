@@ -218,6 +218,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         internal const uint ERROR_CHILD_WINDOW_MENU = 1436;
         internal const uint ERROR_NO_SYSTEM_MENU = 1437;
         internal const uint ERROR_MENU_ITEM_NOT_FOUND = 1456;
+        internal const uint ERROR_FILE_NOT_FOUND = 2;
         internal const uint ERROR_NOT_ENOUGH_MEMORY = 8;
         internal const uint ERROR_INCORRECT_SIZE = 1462;
         internal const uint ERROR_TLW_WITH_WSCHILD = 1406;
@@ -2536,14 +2537,17 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             return DibSection ? (int)(((Bits + 31) / 32) * 4) : (int)(((Bits + 15) / 16) * 2);
         }
 
-        // The error is RtlNtStatusToDosError of the status (UserSetLastStatus), for the statuses that callers pass.
         internal static void SetLastStatus(BinaryEmulator Instance, NTSTATUS Status, bool SetError)
         {
             Instance.SetLastStatusValue(Status);
-            if (!SetError)
-                return;
+            if (SetError)
+                Instance.SetLastWinError(StatusToError(Status));
+        }
 
-            Instance.SetLastWinError(Status switch
+        // RtlNtStatusToDosError, for the statuses that callers pass.
+        internal static uint StatusToError(NTSTATUS Status)
+        {
+            return Status switch
             {
                 NTSTATUS.STATUS_UNSUCCESSFUL => ERROR_GEN_FAILURE,
                 NTSTATUS.STATUS_ACCESS_DENIED => ERROR_ACCESS_DENIED,
@@ -2553,13 +2557,14 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 NTSTATUS.STATUS_INVALID_BUFFER_SIZE => ERROR_INVALID_USER_BUFFER,
                 NTSTATUS.STATUS_ACCESS_VIOLATION or NTSTATUS.STATUS_DATATYPE_MISALIGNMENT => ERROR_NOACCESS,
                 NTSTATUS.STATUS_OBJECT_NAME_INVALID => ERROR_INVALID_NAME,
+                NTSTATUS.STATUS_OBJECT_NAME_NOT_FOUND => ERROR_FILE_NOT_FOUND,
                 NTSTATUS.STATUS_NO_MEMORY => ERROR_NOT_ENOUGH_MEMORY,
                 NTSTATUS.STATUS_OBJECT_NAME_COLLISION => ERROR_ALREADY_EXISTS,
                 NTSTATUS.STATUS_OBJECT_TYPE_MISMATCH => ERROR_INVALID_HANDLE,
                 // NT gives these their DXGI_ERROR form (RtlNtStatusToDosError).
                 NTSTATUS.STATUS_GRAPHICS_PRESENT_REDIRECTION_DISABLED or NTSTATUS.STATUS_GRAPHICS_TRY_AGAIN_LATER => 0xC0262000 | ((uint)Status & 0xFFF),
                 _ => ERROR_MR_MID_NOT_FOUND,
-            });
+            };
         }
 
         // A blit block is built in host memory, so a guest extent gets the budget a bitmap gets.
