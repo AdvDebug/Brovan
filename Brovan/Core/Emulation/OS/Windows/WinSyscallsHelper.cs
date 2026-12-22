@@ -8975,14 +8975,18 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (Window.ClientClassAddress != 0 && Emulator.IsRegionMapped(Window.ClientClassAddress, UserClassObjectSize))
                 return Window.ClientClassAddress;
 
-            ulong Address = Emulator.MapUniqueAddress(UserClassObjectSize, MemoryProtection.ReadWrite);
+            byte[] Name = ToAnsiBytes(Window.ClassName ?? string.Empty);
+            uint Size = (uint)UserClassObjectSize + (uint)Name.Length + 1;
+            ulong Address = Emulator.MapUniqueAddress(Size, MemoryProtection.ReadWrite);
             if (Address == 0)
                 return 0;
 
-            if (!WriteZeroMemory(Address, (uint)UserClassObjectSize))
+            if (!WriteZeroMemory(Address, Size))
                 return 0;
 
             Window.ClientClassAddress = Address;
+            Emulator.WriteMemory(Address + UserClassObjectSize, Name);
+            Emulator._emulator.WriteMemory(Address + UserClassAnsiNameOffset, Address + UserClassObjectSize, 8);
             Emulator._emulator.WriteMemory(Address + 0x00, Window.ClassAtom, 2);
             Emulator._emulator.WriteMemory(Address + 0x04, (ushort)0, 2);
             PublishUserClass(Window);
@@ -8992,6 +8996,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         // user32!_GetClassData answers GetClassLongPtr from these offsets of the client class object.
         private const ulong UserClassAtomOffset = 0x02;
         private const ulong UserClassStyleOffset = 0x08;
+        private const ulong UserClassAnsiNameOffset = 0x30;
         private const ulong UserClassSmallIconOffset = 0x38;
         private const ulong UserClassModuleOffset = 0x40;
         private const ulong UserClassBackgroundOffset = 0x48;
