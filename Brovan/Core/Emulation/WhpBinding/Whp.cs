@@ -1435,7 +1435,7 @@ namespace Brovan.Core.Emulation
                 vp.RegsDirty = true;
             }
 
-            FlushRegisterCache(vp);
+            FlushAtSliceEdge(vp);
             vp.StopRequested = false;
             vp.HostThreadId = Environment.CurrentManagedThreadId;
             vp.SingleStepRequested = count == 1;
@@ -1557,7 +1557,7 @@ namespace Brovan.Core.Emulation
                     if (!vp.GuestTrapFlag)
                         ClearTrapFlag(vp);
                 }
-                FlushRegisterCache(vp);
+                FlushAtSliceEdge(vp);
             }
         }
 
@@ -2371,7 +2371,7 @@ namespace Brovan.Core.Emulation
             GuestInterruptGates.SetGateHandler((byte*)idtPage.HostPage, Wow64SystemCallVector, vp.SyscallStubGpa);
         }
 
-        private static void ResetProcessorCache(VirtualProcessor vp)
+        private void ResetProcessorCache(VirtualProcessor vp)
         {
             vp.ReturnPending = PendingReturn.None;
             vp.ReturnArmed = PendingReturn.None;
@@ -2383,6 +2383,9 @@ namespace Brovan.Core.Emulation
             vp.SegmentsDirty = false;
             vp.FsBase = ulong.MaxValue;
             vp.GsBase = ulong.MaxValue;
+
+            // The last thread may have left it in ring 0 or in the other code mode.
+            QueueCsSs(vp, _userCodeSegment, _userDataSegment);
         }
 
         public bool SupportsThreadResidency => _processorLimit > 1;
@@ -4519,6 +4522,16 @@ namespace Brovan.Core.Emulation
             // vp.Regs is only known live once something has dirtied it, so a lone XMM write must not ride
             // along a GP store that would push a stale cache into the processor.
             if (vp.XmmDirty)
+                StoreXmmRegisters(vp);
+        }
+
+        // The processor of a resident thread waits on its hlt between two slices, so the armed return stays good and the
+        // general registers stay in the cache.
+        private void FlushAtSliceEdge(VirtualProcessor vp)
+        {
+            if (vp.ReturnArmed == PendingReturn.None || vp.ThreadId == 0)
+                FlushRegisterCache(vp);
+            else if (vp.XmmDirty)
                 StoreXmmRegisters(vp);
         }
 
