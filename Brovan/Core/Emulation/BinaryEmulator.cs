@@ -345,6 +345,10 @@ namespace Brovan.Core.Emulation
         private List<EmulatedThread> WakeScanWoken = new();
         private List<EmulatedThread> WakeScanRound = new();
         private bool WakeScanIterating;
+        private bool PostedInWakeScan;
+
+        // A message for a thread that the running scan already visited needs another scan.
+        internal void NoteScanPost() => PostedInWakeScan |= WakeScanIterating;
         private int IndexedThreadOrderCount;
         private long NextThreadOrderKey;
         private bool ThreadOrderHasDead;
@@ -3567,6 +3571,11 @@ namespace Brovan.Core.Emulation
             }
 
             WakeScanIterating = false;
+            if (PostedInWakeScan)
+            {
+                PostedInWakeScan = false;
+                Served = ScanEpoch;
+            }
 
             if (Debug)
             {

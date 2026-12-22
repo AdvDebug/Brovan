@@ -55,7 +55,6 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
         // positions cannot survive a warp: the host reports where the pointer ended up, not how it got there.
         internal const uint RawMouseMotion = 0x10000001;
 
-        // The pointer left the host window.
         internal const uint PointerLeft = 0x10000002;
 
         internal static bool RawMouseAvailable;
@@ -127,10 +126,10 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
             }
         }
 
-        public static bool GeometryPending => IsGeometryPending(0, 0);
+        public static bool GeometryPending => IsGeometryPending(0, 0, 0);
 
-        // An answer to an older request than the given one does not count.
-        public static bool IsGeometryPending(ulong window, uint revision)
+        // An answer to an older request than the given ones does not count.
+        public static bool IsGeometryPending(ulong window, uint moveRevision, uint sizeRevision)
         {
             lock (InputSync)
             {
@@ -141,7 +140,7 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                 {
                     ref HostEvent queued = ref _input[(_head + i) & (_input.Length - 1)];
                     if ((queued.Message == WM_SIZE || queued.Message == WM_MOVE) && queued.Window == window
-                        && (queued.Answers == 0 || queued.Answers == revision))
+                        && (queued.Answers == 0 || queued.Answers >= (queued.Message == WM_SIZE ? sizeRevision : moveRevision)))
                     {
                         return true;
                     }
@@ -1335,9 +1334,10 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
 
         public bool HostGeometryStale;
 
-        // WinWindow.PlaceRevision and WinWindow.StateRevision.
         public uint PlaceRevision;
         public uint StateRevision;
+        public uint MoveRevision;
+        public uint SizeRevision;
 
         public bool Matches(in TopLevelFrame other)
         {

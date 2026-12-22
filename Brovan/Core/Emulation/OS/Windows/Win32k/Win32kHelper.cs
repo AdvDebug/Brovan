@@ -674,8 +674,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 Window.Height = (uint)Math.Max(Position.Height, 0);
             }
 
-            if (Window.X != OldX || Window.Y != OldY || Window.Width != OldWidth || Window.Height != OldHeight)
-                Window.PlaceRevision++;
+            Window.NotePlaceRequest(Window.X != OldX || Window.Y != OldY, Window.Width != OldWidth || Window.Height != OldHeight);
 
             if ((Position.Flags & SWP_HIDEWINDOW) != 0)
                 SetVisible(Window, false);
@@ -764,7 +763,10 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 {
                     case WinWindowShowStep.Command:
                         if (Show.RestoresToMaximized)
+                        {
                             SetShowState(Window, Window.Minimized, true);
+                            Window.WasMaximized = true;
+                        }
 
                         return NtUserShowWindow.Show(Instance, Window, Show.Command, Show.Result);
 
@@ -1326,6 +1328,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         {
             State.CaptureWindow = Hwnd;
             Instance.WinHelper.SetUserCaptureActive(Hwnd != 0);
+            Instance.WakeSignal.Bump();
         }
 
         // NT: xxxCapture. The window that had the capture hears who takes it, also when that is the window itself.
@@ -1338,11 +1341,15 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
             State.Track.Settle(Instance);
 
-            if (Previous is not { WndProc: not 0 }
-                || !InvokeWindowProc(Instance, Previous.Hwnd, Previous.WndProc, WM_CAPTURECHANGED, 0, Hwnd, DeferredSyscallResult: Result))
+            if (Previous is { WndProc: not 0 })
             {
-                Instance.SetRawSyscallReturn(Result);
+                if (!IsOwnedByCurrentThread(Instance, Previous))
+                    PostNotification(Instance, Previous.Hwnd, WM_CAPTURECHANGED, 0, Hwnd, WithoutSender: false);
+                else if (InvokeWindowProc(Instance, Previous.Hwnd, Previous.WndProc, WM_CAPTURECHANGED, 0, Hwnd, DeferredSyscallResult: Result))
+                    return;
             }
+
+            Instance.SetRawSyscallReturn(Result);
         }
 
         internal static void ForgetInputWindow(BinaryEmulator Instance, ulong Hwnd)
@@ -3136,6 +3143,12 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
             int Type = GetRegionType(Rects);
             GetRegionBounds(Rects, out GdiClipRect Bounds);
+            GdiClipRect[] Bands = Type == RegionComplex ? BandRegion(Rects) : null;
+            if (Type == RegionComplex && Bands == null)
+            {
+                Utils.LogError($"[-] win32k: a region of more than {MaxRegionRects} rectangles is not made.");
+                return RegionError;
+            }
 
             Span<byte> Buffer = stackalloc byte[20];
             BinaryPrimitives.WriteInt32LittleEndian(Buffer, Type);
@@ -3145,24 +3158,32 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
             Dictionary<ulong, GdiClipRect[]> Stored = GetState(Instance).RegionRects;
             if (Type == RegionComplex)
-                Stored[Handle] = BandRegion(Rects);
+                Stored[Handle] = Bands;
             else
                 Stored.Remove(Handle);
 
             return Type;
         }
 
+        internal const int MaxRegionRects = 8192;
+
         // NT keeps a region as bands from top to bottom, each with its spans from left to right, and GetRegionData shows them.
+        // Null when there are too many.
         private static GdiClipRect[] BandRegion(List<GdiClipRect> Rects)
         {
+            if (Rects.Count > MaxRegionRects)
+                return null;
+
             int[] Edges = new int[Rects.Count * 2];
             for (int i = 0; i < Rects.Count; i++)
                 (Edges[2 * i], Edges[2 * i + 1]) = (Rects[i].Top, Rects[i].Bottom);
 
             Array.Sort(Edges);
-            Rects.Sort(static (A, B) => A.Left.CompareTo(B.Left));
+            Rects.Sort(static (A, B) => A.Top.CompareTo(B.Top));
 
             List<GdiClipRect> Bands = new List<GdiClipRect>(Rects.Count);
+            List<GdiClipRect> Active = new List<GdiClipRect>();
+            int Next = 0;
             int Above = 0;
             for (int e = 1; e < Edges.Length; e++)
             {
@@ -3170,12 +3191,31 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 if (Top == Bottom)
                     continue;
 
-                int First = Bands.Count;
-                foreach (GdiClipRect Rect in Rects)
+                int Kept = 0;
+                for (int i = 0; i < Active.Count; i++)
                 {
-                    if (Rect.Top > Top || Rect.Bottom < Bottom || IsEmpty(Rect))
+                    if (Active[i].Bottom > Top)
+                        Active[Kept++] = Active[i];
+                }
+
+                Active.RemoveRange(Kept, Active.Count - Kept);
+                for (; Next < Rects.Count && Rects[Next].Top <= Top; Next++)
+                {
+                    if (IsEmpty(Rects[Next]))
                         continue;
 
+                    int At = Active.Count;
+                    while (At > 0 && Active[At - 1].Left > Rects[Next].Left)
+                        At--;
+                    Active.Insert(At, Rects[Next]);
+                }
+
+                int First = Bands.Count;
+                if (First > MaxRegionRects)
+                    return null;
+
+                foreach (GdiClipRect Rect in Active)
+                {
                     if (Bands.Count > First && Rect.Left <= Bands[^1].Right)
                         Bands[^1] = Bands[^1] with { Right = Math.Max(Bands[^1].Right, Rect.Right) };
                     else
@@ -3333,19 +3373,20 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                             if (!IsEmpty(Rect))
                                 Result.Add(Rect);
                         }
+
+                        if (Result.Count > MaxCombinedRects)
+                            return false;
                     }
                     return true;
 
                 case RgnDiff:
                     Result.AddRange(A);
-                    foreach (GdiClipRect Cut in B)
-                        SubtractRect(Result, Cut);
-                    return true;
+                    return TrySubtractRects(Result, B);
 
                 case RgnOr:
                     Result.AddRange(B);
-                    foreach (GdiClipRect Cut in A)
-                        SubtractRect(Result, Cut);
+                    if (!TrySubtractRects(Result, A))
+                        return false;
                     Result.AddRange(A);
                     return true;
 
@@ -3353,16 +3394,29 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                     List<GdiClipRect> Other = XorScratch ??= new List<GdiClipRect>();
                     Other.Clear();
                     Other.AddRange(B);
-                    foreach (GdiClipRect Cut in A)
-                        SubtractRect(Other, Cut);
                     Result.AddRange(A);
-                    foreach (GdiClipRect Cut in B)
-                        SubtractRect(Result, Cut);
+                    if (!TrySubtractRects(Other, A) || !TrySubtractRects(Result, B))
+                        return false;
                     Result.AddRange(Other);
                     return true;
             }
 
             return false;
+        }
+
+        // Two regions can cross in as many pieces as the product of their rectangles.
+        private const int MaxCombinedRects = MaxRegionRects * 4;
+
+        private static bool TrySubtractRects(List<GdiClipRect> Rects, ReadOnlySpan<GdiClipRect> Cuts)
+        {
+            foreach (ref readonly GdiClipRect Cut in Cuts)
+            {
+                SubtractRect(Rects, Cut);
+                if (Rects.Count > MaxCombinedRects)
+                    return false;
+            }
+
+            return true;
         }
 
         [ThreadStatic]
@@ -5302,8 +5356,8 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
         internal static void StopHoverTimer(BinaryEmulator Instance, Win32kTimer Timer)
         {
-            if (Timer != null)
-                GetState(Instance).Timers.Remove(Timer);
+            if (Timer != null && GetState(Instance).Timers.Remove(Timer))
+                WakeMessageWaiters(Instance);
         }
 
         // A windowless timer belongs to the thread that set it, one on a window to the thread that owns it.
@@ -5437,7 +5491,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 DropOvertakenNotifications(Instance, State);
 
             if (State.HasOutsideInput)
-                SettleOutsideInput(Instance, State);
+                SettleOutsideInput(Instance, State, ThreadId);
 
             int Index = 0;
             foreach (Win32kMessage Candidate in State.MessageQueue)
@@ -5519,32 +5573,35 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             return false;
         }
 
-        // NT holds the pointer for a capture only, and input that is read before can start one. So the first input that waits is
-        // settled when a thread reads. Beyond the window it goes to another window of the program or to none.
-        private static void SettleOutsideInput(BinaryEmulator Instance, Win32kState State)
+        // NT holds the pointer for a capture only, and input that is read before can start one. So the first input that waits for
+        // the reader is settled when it reads. Beyond the window it goes to another window of the program or to none.
+        private static void SettleOutsideInput(BinaryEmulator Instance, Win32kState State, uint ThreadId)
         {
             while (true)
             {
-                int Index = 0;
+                int Index = -1;
+                int Position = 0;
+                bool Outside = false;
                 Win32kMessage Input = default;
                 foreach (Win32kMessage Queued in State.MessageQueue)
                 {
                     if (IsQueuedPointerInput(Queued))
                     {
-                        Input = Queued;
-                        break;
+                        Outside |= Queued.Outside;
+                        if (Index < 0 && Instance.WinHelper.GetWindow(Queued.Hwnd) is { } Owner && SharesInputQueue(Instance, Owner, ThreadId))
+                            (Index, Input) = (Position, Queued);
                     }
 
-                    Index++;
+                    Position++;
                 }
 
-                State.HasOutsideInput = Input.IsInput;
-                if (!Input.Outside || GetCaptureWindow(Instance) != 0)
+                State.HasOutsideInput = Outside;
+                if (!Input.Outside || GetCaptureOfThread(Instance, ThreadId) != 0)
                     return;
 
                 ulong Root = Instance.WinHelper.GetRootWindow(Instance.WinHelper.GetWindow(Input.Hwnd))?.Hwnd ?? 0;
                 WinWindow Under = TopLevelFromPoint(Instance, Input.X, Input.Y);
-                if (Under == null || Under.Hwnd == Root || (Under.Style & WindowStyleDisabled) != 0)
+                if (Under == null || Under.Hwnd == Root || (Under.Style & WindowStyleDisabled) != 0 || !IsInGuestFrame(Instance, Under, Input.X, Input.Y))
                 {
                     RemoveMessageAt(State, Index);
                     State.Track.PointerLeft(Instance, Root);
@@ -5554,8 +5611,10 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 GetClientScreenOrigin(Instance, Under.Hwnd, out int Left, out int Top);
                 ulong LParam = HostEventQueue.MakeLParam(Input.X - Left, Input.Y - Top);
                 ulong Target = ResolveInputTarget(Instance, Under.Hwnd, Input.Message, ref LParam);
-                RemoveMessageAt(State, Index, new Win32kMessage(Target, Input.Message, Input.WParam, LParam, Input.Time, Input.X, Input.Y, IsInput: true));
-                return;
+                bool AsksHit = HasOwnHitTest(Instance, Under.Hwnd, Input.Message);
+                RemoveMessageAt(State, Index, new Win32kMessage(Target, Input.Message, Input.WParam, LParam, Input.Time, Input.X, Input.Y, IsInput: true,
+                    AsksHit: AsksHit, Serial: AsksHit ? ++State.LastInputSerial : 0));
+                Instance.WakeSignal.Bump();
             }
         }
 
@@ -5573,7 +5632,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         private static Win32kMessage AsRead(BinaryEmulator Instance, Win32kState State, in Win32kMessage Input)
         {
             WinWindow Window = Instance.WinHelper.GetWindow(Input.Hwnd);
-            ulong Capture = IsPointerInput(Input.Message) && Window != null ? GetCaptureOfThread(Instance, Window.OwnerThreadId) : 0;
+            ulong Capture = GetInputCapture(Instance, Input, Window);
             if (Input.AsksHit && Capture == 0 && Window is { WndProc: not 0 })
                 return Input;
 
@@ -5581,6 +5640,9 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             uint Message = IsDoubleClick(Instance, State, Read) ? Read.Message + DoubleClickDelta : Read.Message;
             return new Win32kMessage(Read.Hwnd, Message, Read.WParam, Read.LParam, Read.Time, Read.X, Read.Y, IsInput: true);
         }
+
+        private static ulong GetInputCapture(BinaryEmulator Instance, in Win32kMessage Input, WinWindow Window)
+            => Input.IsInput && Window != null && IsPointerInput(Input.Message) ? GetCaptureOfThread(Instance, Window.OwnerThreadId) : 0;
 
         private static bool IsPointerInput(uint Message) => Message >= WM_MOUSEMOVE && Message <= WM_XBUTTONUP && Message != WM_MOUSEWHEEL;
 
@@ -5736,6 +5798,8 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 else if (Hit != HtNowhere && Hit != HtError)
                     Queue.Enqueue(ApplyHit(Instance, Input, Hwnd, Hit));
             }
+
+            State.Track.Settle(Instance);
         }
 
         private static Win32kMessage ApplyHit(BinaryEmulator Instance, in Win32kMessage Message, ulong Hwnd, uint Hit)
@@ -5976,7 +6040,8 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 Queued = 0;
                 foreach (Win32kMessage Candidate in State.MessageQueue)
                 {
-                    if (OwnedByThread(Instance, Candidate, ThreadId))
+                    ulong Capture = State.CaptureWindow == 0 ? 0 : GetInputCapture(Instance, Candidate, Instance.WinHelper.GetWindow(Candidate.Hwnd));
+                    if (Capture != 0 ? OwnedByThread(Instance, Capture, ThreadId) : OwnedByThread(Instance, Candidate, ThreadId))
                         Queued |= GetQueuedMessageWakeBits(Candidate);
                 }
             }
@@ -6520,8 +6585,13 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 if (SourceGone)
                     continue;
 
-                if (Event.Answers != 0 && Event.Answers != Instance.WinHelper.GetWindow(Source)?.PlaceRevision)
+                if (Event.Answers != 0 && Instance.WinHelper.GetWindow(Source) is { } Asker
+                    && Event.Answers < (Message == WM_SIZE ? Asker.SizeRevision : Asker.MoveRevision))
+                {
+                    // The host can hold what it refused, so it is told the place of the guest again.
+                    Present = true;
                     continue;
+                }
 
                 ulong Root = Source != 0 ? Source : Presented;
                 if (Event.ScreenPoint && !TryRouteScreenPointer(Instance, in Event, ref Root))
@@ -6581,7 +6651,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                     PostInput(Instance, State, Target, Message, WParam, LParam, Event.Tick, !Event.Outside && HasOwnHitTest(Instance, Root, Message),
                         Event.Outside);
 
-                    if (State.MouseInPointer)
+                    if (State.MouseInPointer && (!Event.Outside || GetCaptureWindow(Instance) != 0))
                         PostPointerMessage(Instance, State, Target, Message, WParam);
                 }
             }
@@ -8416,7 +8486,10 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         internal static void SetShowState(WinWindow Window, bool Minimized, bool Maximized)
         {
             if (Minimized != Window.Minimized || (!Minimized && Maximized != Window.Maximized))
-                Window.StateRevision = ++Window.PlaceRevision;
+            {
+                Window.NotePlaceRequest(true, true);
+                Window.StateRevision = Window.PlaceRevision;
+            }
 
             TakeShowState(Window, Minimized, Maximized);
         }

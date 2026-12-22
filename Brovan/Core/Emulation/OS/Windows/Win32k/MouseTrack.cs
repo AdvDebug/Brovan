@@ -167,7 +167,10 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         }
 
         private static void PostLeave(BinaryEmulator Instance, ulong Window, bool Client)
-            => Win32kHelper.PostMessage(Instance, Window, Client ? WM_MOUSELEAVE : WM_NCMOUSELEAVE, 0, 0);
+        {
+            Instance.NoteScanPost();
+            Win32kHelper.PostMessage(Instance, Window, Client ? WM_MOUSELEAVE : WM_NCMOUSELEAVE, 0, 0);
+        }
 
         private bool IsInHoverArea(int X, int Y)
         {

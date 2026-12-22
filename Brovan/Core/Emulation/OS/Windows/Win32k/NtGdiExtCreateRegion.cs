@@ -72,6 +72,11 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 }
 
                 Win32kHelper.UnionRect(Instance, Rects, Rect, int.MaxValue);
+                if (Rects.Count > Win32kHelper.MaxRegionRects)
+                {
+                    Utils.LogError("[-] win32k: a region whose rectangles cross in too many pieces is not made.");
+                    return false;
+                }
             }
 
             return true;

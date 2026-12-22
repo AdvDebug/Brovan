@@ -3098,9 +3098,24 @@ namespace Brovan.Core.Emulation.OS.Windows
         internal bool WasMaximized;
 
         // Counts what the program does to the place or the show state. The host answers a request with its number, and the
-        // answer to an older one is out of date. StateRevision is the count at the last change of the state.
+        // answer to an older one is out of date. The others are the count at the last change of the state, the position and
+        // the size.
         internal uint PlaceRevision = 1;
         internal uint StateRevision = 1;
+        internal uint MoveRevision = 1;
+        internal uint SizeRevision = 1;
+
+        internal void NotePlaceRequest(bool Moves, bool Sizes)
+        {
+            if (!Moves && !Sizes)
+                return;
+
+            PlaceRevision++;
+            if (Moves)
+                MoveRevision = PlaceRevision;
+            if (Sizes)
+                SizeRevision = PlaceRevision;
+        }
 
         // The flags of RegisterTouchWindow. Null for a window that is not registered.
         internal uint? TouchFlags;

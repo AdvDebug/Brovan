@@ -10,6 +10,9 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         {
             uint Message = (uint)Instance.WinHelper.GetArg(0);
             uint Action = (uint)Instance.WinHelper.GetArg(1);
+            if (Message > ushort.MaxValue)
+                return Win32kHelper.FailWithError(Instance, Win32kHelper.ERROR_INVALID_PARAMETER);
+
             if (Action != MSGFLT_ADD && (Action != MSGFLT_REMOVE || !Win32kHelper.DropAllowedMessage(Instance, Message)))
                 return Win32kHelper.FailWithError(Instance, Win32kHelper.ERROR_INVALID_PARAMETER);
 

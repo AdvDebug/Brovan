@@ -349,7 +349,7 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                 return;
 
             TopLevelFrame present = frame;
-            present.HostGeometryStale = HostEventQueue.IsGeometryPending(frame.Window, frame.PlaceRevision);
+            present.HostGeometryStale = HostEventQueue.IsGeometryPending(frame.Window, frame.MoveRevision, frame.SizeRevision);
 
             lock (_presentSync)
             {
@@ -1420,7 +1420,6 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                 }
 
                 // The host picks the rectangle of a maximized window, unless the program placed it after that.
-                uint showRevision = frame.State == WindowState.Normal ? frame.PlaceRevision : frame.StateRevision;
                 bool placed = frame.State != WindowState.Maximized || frame.PlaceRevision != frame.StateRevision;
 
                 if (frame.HostGeometryStale)
@@ -1442,7 +1441,7 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                     bool stateAsked = baseline.State != frame.State || baseline.StateRevision != frame.StateRevision;
                     if (stateAsked)
                     {
-                        HostEventQueue.BeginAnswer(entry.Window, showRevision);
+                        HostEventQueue.BeginAnswer(entry.Window, ShowRevision(frame));
                         host.State = frame.State;
                     }
 
@@ -1465,7 +1464,7 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
 
                 if (baseline.Visible != frame.Visible)
                 {
-                    HostEventQueue.BeginAnswer(entry.Window, showRevision);
+                    HostEventQueue.BeginAnswer(entry.Window, ShowRevision(record));
                     host.SetShown(frame.Visible);
                     if (frame.Visible && frame.State == WindowState.Maximized && placed && !frame.HostGeometryStale)
                     {
@@ -1511,6 +1510,9 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
             else if (!entry.LayeredByUpdate)
                 _evictable.Add(entry);
         }
+
+        // What the host makes of a state answers the change of the state, and of a normal window its last placement.
+        private static uint ShowRevision(in TopLevelFrame frame) => frame.State == WindowState.Normal ? frame.PlaceRevision : frame.StateRevision;
 
         private void MoveOwnedHost(ulong from, ulong to)
         {
@@ -1562,11 +1564,19 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                 if (_hostWindows.Count + _orphanedHosts.Count >= MemoryBudget.HostTopLevels && !TryEvictHostWindow(frame.Owner))
                     failure = "the host window budget is used up";
                 else
+                {
+                    // The place of a window that is maximized or minimized next is not its answer.
+                    HostEventQueue.BeginAnswer(entry.Window, frame.State == WindowState.Normal ? frame.PlaceRevision : frame.StateRevision - 1);
                     _topLevelHost.TryCreateTopLevel(frame, owner, out host);
+                }
             }
             catch (Exception ex)
             {
                 failure = ex.Message;
+            }
+            finally
+            {
+                HostEventQueue.EndAnswer();
             }
 
             if (host == null)

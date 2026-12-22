@@ -83,6 +83,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             if ((Flags & UlwExNoResize) != 0 && Sized && (Width != (int)Window.Width || Height != (int)Window.Height))
                 return Win32kHelper.FailWithError(Instance, Win32kHelper.ERROR_INCORRECT_SIZE);
 
+            Window.NotePlaceRequest(Window.X != DestX || Window.Y != DestY, Window.Width != (uint)Width || Window.Height != (uint)Height);
             Window.X = DestX;
             Window.Y = DestY;
             Window.Width = (uint)Width;

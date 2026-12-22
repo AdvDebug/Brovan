@@ -1124,7 +1124,6 @@ namespace Brovan.Core.Emulation.OS.Windows
                 Emulator.WriteRegister32(Registers.UC_X86_REG_ESP, (uint)Value);
         }
 
-        // The syscall hook skips the 2-byte syscall after the handler, and int 2E has already moved EIP past itself.
         // Only while the registers still hold the arguments of the syscall.
         internal void RestartSyscall()
         {
@@ -1132,6 +1131,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             Emulator.SuppressSyscallStatusWrite = true;
         }
 
+        // The syscall hook skips the 2-byte syscall after the handler, and int 2E has already moved EIP past itself.
         private void ResumeAt(ulong Address)
         {
             Emulator.WriteRegister(Emulator.IPRegister, PointerSize == 8 ? Address - 2 : Address);
@@ -10099,6 +10099,8 @@ namespace Brovan.Core.Emulation.OS.Windows
                 State = Window.Minimized ? WindowState.Minimized : Window.Maximized ? WindowState.Maximized : WindowState.Normal,
                 PlaceRevision = Window.PlaceRevision,
                 StateRevision = Window.StateRevision,
+                MoveRevision = Window.MoveRevision,
+                SizeRevision = Window.SizeRevision,
                 DpiAwareness = Win32kDpi.GetHostAwareness(Emulator),
                 LayeredByAttributes = Window.LayeredByAttributes,
                 LayeredFlags = Window.LayeredFlags,
