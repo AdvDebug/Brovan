@@ -925,7 +925,7 @@ namespace Brovan.Core.Emulation.Guests
                         else if (i == 1) Args[i] = Instance.ReadRegister(Registers.UC_X86_REG_RDX);
                         else if (i == 2) Args[i] = Instance.ReadRegister(Registers.UC_X86_REG_R8);
                         else if (i == 3) Args[i] = Instance.ReadRegister(Registers.UC_X86_REG_R9);
-                        else Args[i] = Instance.ReadMemoryULong(RSP + 0x20 + (ulong)((i - 4) * 8));
+                        else Args[i] = Instance.ReadMemoryULong(RSP + 0x28 + (ulong)((i - 4) * 8));
                     }
                 }
                 else
