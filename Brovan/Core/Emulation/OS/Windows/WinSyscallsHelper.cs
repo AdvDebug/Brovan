@@ -9973,27 +9973,26 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (Win32u == null)
                 return false;
 
-            ulong Stub = GetExportAddress(Win32u, "ABI_Get_ForegroundWindow");
-            if (Stub == 0 || !Emulator.IsRegionMapped(Stub, 8))
+            // The x86 export carries its stdcall name. Both load the value with mov eax or rax, [register+disp32].
+            Span<byte> Stub = stackalloc byte[32];
+            ulong Address = GetExportAddress(Win32u, PointerSize == 8 ? "ABI_Get_ForegroundWindow" : "_ABI_Get_ForegroundWindow@4");
+            if (Address == 0 || !Emulator.ReadMemory(Address, Stub))
                 return false;
 
-            // x64: mov rax, [rcx+disp32]
-            // x86: mov eax, [ecx+disp32]
-            uint Lead = Emulator.ReadMemoryUInt(Stub);
-            ulong Displacement;
-            if (Emulator._binary.Architecture == BinaryArchitecture.x64 && (Lead & 0x00FFFFFF) == 0x00818B48)
-                Displacement = Stub + 3;
-            else if ((Lead & 0x0000FFFF) == 0x0000818B)
-                Displacement = Stub + 2;
-            else
-                return false;
+            for (int At = 0; At + 6 <= Stub.Length; At++)
+            {
+                if (Stub[At] != 0x8B || (Stub[At + 1] & 0xF8) != 0x80 || Stub[At + 1] == 0x84)
+                    continue;
 
-            Offset = (int)Emulator.ReadMemoryUInt(Displacement);
-            if (Offset < 0 || (ulong)Offset + 8 > UserServerInfoSize)
-                return false;
+                Offset = BinaryPrimitives.ReadInt32LittleEndian(Stub.Slice(At + 2));
+                if (Offset < 0 || (ulong)Offset + 8 > UserServerInfoSize)
+                    return false;
 
-            UserForegroundWindowOffset = Offset;
-            return true;
+                UserForegroundWindowOffset = Offset;
+                return true;
+            }
+
+            return false;
         }
 
         public void PublishForegroundWindow()
@@ -10002,9 +10001,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (ServerInfo == 0 || !TryGetForegroundWindowOffset(out int Offset))
                 return;
 
-            ulong Foreground = GetForegroundWindow();
-            uint Width = Emulator._binary.Architecture == BinaryArchitecture.x64 ? 8u : 4u;
-            Emulator._emulator.WriteMemory(ServerInfo + (ulong)Offset, Foreground, Width);
+            Emulator._emulator.WriteMemory(ServerInfo + (ulong)Offset, GetForegroundWindow(), 8);
         }
 
         // Host geometry and host input belong to this window, not always the foreground one.
