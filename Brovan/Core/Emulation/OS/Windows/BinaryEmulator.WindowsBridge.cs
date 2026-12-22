@@ -1619,7 +1619,7 @@ namespace Brovan.Core.Emulation
 
         public BinaryFile LoadBinary(string Path)
         {
-            return HelperFunctions.TakeParsedImage(Path) ?? new BinaryFile(Path, true);
+            return HelperFunctions.TakeParsedImage(Path) ?? new BinaryFile(Path, true, HeadersOnly: true);
         }
 
         private static bool HasGuardProtection(SpecialProtections Protections)
@@ -2305,7 +2305,7 @@ namespace Brovan.Core.Emulation
             Module.EntryPoint = Module.MappedBase + Library.EntryPoint;
             Module.Architecture = Library.Architecture;
 
-            ModuleExports.Fill(Library.ExportFunctions, Module.Exports, Module.ExportsByName);
+            Module.SetExports(Library);
 
             ApplyPERelocations(Module, Library, ImageBase);
             if (!MapBySections && !ApplyPeImageProtections(Library, Module))

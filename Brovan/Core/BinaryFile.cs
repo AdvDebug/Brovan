@@ -45,6 +45,11 @@ namespace Brovan.Core
 
         public BinaryFunction[] ExportFunctions { get; private set; } = Array.Empty<BinaryFunction>();
 
+        /// <summary>
+        /// The export and import tables were not read and look empty.
+        /// </summary>
+        internal bool HeadersOnly { get; }
+
         private MappedMemoryBytes Data;
         private ReadOnlySpan<byte> DataSpan => Data.AsSpan();
 
@@ -265,7 +270,8 @@ namespace Brovan.Core
 
                 if (!IsDotNet)
                 {
-                    ParsePEExportFunctions(Is64Bit);
+                    if (!HeadersOnly)
+                        ParsePEExportFunctions(Is64Bit);
                     if (!Quick)
                         ParsePEFunctions(DosHeader, FileHeader, Is64Bit);
                 }
@@ -286,7 +292,8 @@ namespace Brovan.Core
                     if (!Quick)
                         ParseDotNetFunctions();
                 }
-                ParsePEImports(Is64Bit);
+                if (!HeadersOnly)
+                    ParsePEImports(Is64Bit);
             }
             else if (FileFormat == BinaryFormat.ELF)
             {
@@ -2529,8 +2536,9 @@ namespace Brovan.Core
             return new BinaryFile(this);
         }
 
-        public BinaryFile(string BinaryPath, bool Quick)
+        public BinaryFile(string BinaryPath, bool Quick, bool HeadersOnly = false)
         {
+            this.HeadersOnly = HeadersOnly;
             PE = new PortableExecutable();
             ELF = new ELF();
             DotNet = new DotNet();

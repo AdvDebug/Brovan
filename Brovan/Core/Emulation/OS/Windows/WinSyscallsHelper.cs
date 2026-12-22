@@ -5365,8 +5365,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                     Existing.ImageSectionId = Module.ImageSectionId;
                     Existing.IsSectionView = Module.IsSectionView;
                     Existing.Initialized = Module.Initialized;
-                    Existing.Exports = Module.Exports;
-                    Existing.ExportsByName = Module.ExportsByName;
+                    Existing.ShareExports(Module);
                     Existing.Sections = Module.Sections;
                 }
             }

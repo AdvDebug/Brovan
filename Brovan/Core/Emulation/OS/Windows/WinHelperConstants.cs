@@ -209,9 +209,76 @@ namespace Brovan.Core.Emulation.OS.Windows
         public ulong CopyAllowanceTaken;
         public bool IsSectionView;
         public bool Initialized;
-        public Dictionary<ulong, string> Exports = new Dictionary<ulong, string>();
-        public Dictionary<string, ulong> ExportsByName = new Dictionary<string, ulong>(StringComparer.OrdinalIgnoreCase);
         public Dictionary<ulong, PortableBinarySection> Sections = new Dictionary<ulong, PortableBinarySection>();
+        private Dictionary<ulong, string> ExportNames = new Dictionary<ulong, string>();
+        private Dictionary<string, ulong> ExportAddresses = new Dictionary<string, ulong>(StringComparer.OrdinalIgnoreCase);
+
+        private sealed record ExportSource(string Path, uint CheckSum, ulong SizeOfImage);
+
+        // The host image whose exports are still to be read into the two tables.
+        private ExportSource UnreadExports;
+
+        public Dictionary<ulong, string> Exports
+        {
+            get
+            {
+                ReadExports();
+                return ExportNames;
+            }
+        }
+
+        public Dictionary<string, ulong> ExportsByName
+        {
+            get
+            {
+                ReadExports();
+                return ExportAddresses;
+            }
+        }
+
+        internal void SetExports(BinaryFile Image)
+        {
+            if (Image.HeadersOnly)
+                UnreadExports = new ExportSource(Image.Location, Image.PE.CheckSum, Image.PE.SizeOfImage);
+            else
+                ModuleExports.Fill(Image.ExportFunctions, ExportNames, ExportAddresses);
+        }
+
+        internal void ShareExports(WinModule Other)
+        {
+            ExportNames = Other.ExportNames;
+            ExportAddresses = Other.ExportAddresses;
+            UnreadExports = Other.UnreadExports;
+        }
+
+        private void ReadExports()
+        {
+            if (Volatile.Read(ref UnreadExports) == null)
+                return;
+
+            lock (ExportNames)
+            {
+                ExportSource Source = UnreadExports;
+                if (Source == null)
+                    return;
+
+                try
+                {
+                    // The file at the path can be another one by now.
+                    using BinaryFile Image = new BinaryFile(Source.Path, true);
+                    if (Image.PE.CheckSum == Source.CheckSum && Image.PE.SizeOfImage == Source.SizeOfImage)
+                        ModuleExports.Fill(Image.ExportFunctions, ExportNames, ExportAddresses);
+                    else
+                        Utils.LogError($"[WinModule] {Source.Path} is no longer the file that was mapped, so its exports have no names.");
+                }
+                catch (Exception Error)
+                {
+                    Utils.LogError($"[WinModule] The exports of {Source.Path} were not read: {Error.Message}");
+                }
+
+                Volatile.Write(ref UnreadExports, null);
+            }
+        }
     }
 
     // The tracker rewrites Module from the guest's loader list, so only KernelLock callers read it.
