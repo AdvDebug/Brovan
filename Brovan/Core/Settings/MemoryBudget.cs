@@ -381,7 +381,7 @@ namespace Brovan.Core.Settings
             ActivationContextAssemblies = (int)Pick(Off: 64, Minimal: 64, Medium: 48, High: 32, Aggressive: 16);
             ActivationContextBytes = (int)Kilobytes(Pick(Off: 1024, Minimal: 1024, Medium: 512, High: 256, Aggressive: 128));
             BackingWindows = (int)Pick(Off: 524288, Minimal: 262144, Medium: 131072, High: 65536, Aggressive: 32768);
-            FileSectionCopyBytes = Pick(Off: ulong.MaxValue, Minimal: ulong.MaxValue, Medium: ulong.MaxValue, High: ulong.MaxValue, Aggressive: Megabytes(1));
+            FileSectionCopyBytes = Megabytes(Pick(Off: 4, Minimal: 4, Medium: 2, High: 1, Aggressive: 1));
             LazySectionFiles = (int)Pick(Off: 64, Minimal: 64, Medium: 64, High: 64, Aggressive: 64);
             WatchedPageSpareRecords = (int)Pick(Off: int.MaxValue, Minimal: int.MaxValue, Medium: int.MaxValue, High: int.MaxValue, Aggressive: 0);
             ParkedBlocks = (int)Pick(Off: 64, Minimal: 48, Medium: 32, High: 16, Aggressive: 8);

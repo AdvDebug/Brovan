@@ -15,6 +15,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         private const byte Claimed = 1;
         private const byte Filled = 2;
         private const int FailuresBeforeRefusal = 2;
+        private const ulong MaxReadAheadBytes = NtReadFile.IoChunkBytes;
 
         internal static readonly bool Disabled = Environment.GetEnvironmentVariable("BROVAN_NO_LAZY_SECTIONS") == "1";
 
@@ -30,6 +31,8 @@ namespace Brovan.Core.Emulation.OS.Windows
         private SafeFileHandle File;
         private int FilledChunks;
         private int Claims;
+        private ulong LastEnd = ulong.MaxValue;
+        private ulong ReadAheadBytes;
         private bool Released;
 
         internal sealed class Claim
@@ -164,7 +167,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                         return false;
                     }
 
-                    if (!Fill.TryClaim(Offset, Size, out Waited, out Mine))
+                    if (!Fill.TryClaim(Offset, Size, out Waited, out Mine, Fill.NextReadAhead(Offset, Size)))
                     {
                         Status = NTSTATUS.STATUS_IN_PAGE_ERROR;
                         return false;
@@ -310,8 +313,24 @@ namespace Brovan.Core.Emulation.OS.Windows
             ChunkRange(Start, Math.Min(Size, StorageSize - Start), out First, out End);
         }
 
-        // Under the address space lock. False when a missing chunk of the range already failed to read twice in a row.
-        internal bool TryClaim(ulong Offset, ulong Size, out Claim Waited, out Claim Mine)
+        // A range that starts where the last one ended reads ahead, twice as far each time, so a walk in small views starts few
+        // reads. A parked call asks for its range again, which moves nothing.
+        internal ulong NextReadAhead(ulong Offset, ulong Size)
+        {
+            lock (Sync)
+            {
+                if (Offset + Size == LastEnd)
+                    return ReadAheadBytes;
+
+                ReadAheadBytes = Offset == LastEnd ? Math.Min(Math.Max(ReadAheadBytes * 2, Size), MaxReadAheadBytes) : 0;
+                LastEnd = Offset + Size;
+                return ReadAheadBytes;
+            }
+        }
+
+        // Under the address space lock. False when a missing chunk of the range already failed to read twice in a row. The read
+        // ahead stops at the first chunk that is not simply missing.
+        internal bool TryClaim(ulong Offset, ulong Size, out Claim Waited, out Claim Mine, ulong ReadAhead = 0)
         {
             Waited = null;
             Mine = null;
@@ -340,6 +359,10 @@ namespace Brovan.Core.Emulation.OS.Windows
 
                 if (Refused)
                     return false;
+
+                ClippedRange(Offset, Size + ReadAhead, out _, out ulong AheadEnd);
+                while (End < AheadEnd && States[End] == Missing && FailureCounts[End] == 0)
+                    End++;
 
                 Mine = new Claim();
                 for (ulong Chunk = First; Chunk < End; Chunk++)

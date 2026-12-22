@@ -96,6 +96,29 @@ namespace Brovan.Tests
         }
 
         [Fact]
+        public void AWalkReadsAheadUpToTheFirstChunkThatIsNotMissing()
+        {
+            SectionFill Fill = FillOver(8 * Chunk, 8 * Chunk);
+            Assert.Equal(0UL, Fill.NextReadAhead(0, Chunk));
+            Assert.Equal(Chunk, Fill.NextReadAhead(Chunk, Chunk));
+            Assert.Equal(Chunk, Fill.NextReadAhead(Chunk, Chunk));
+            Assert.Equal(2 * Chunk, Fill.NextReadAhead(2 * Chunk, Chunk));
+            Assert.Equal(0UL, Fill.NextReadAhead(6 * Chunk, Chunk));
+
+            Assert.True(Fill.TryClaim(4 * Chunk, Chunk, out _, out SectionFill.Claim Middle));
+            Assert.True(Fill.TryClaim(0, Chunk, out SectionFill.Claim Waited, out SectionFill.Claim Walk, 7 * Chunk));
+            Assert.Null(Waited);
+            Assert.Equal(new[] { (0UL, 4 * Chunk) }, Walk.Runs);
+            Fill.Publish(Middle, true, true);
+
+            Walk.Reached = 2 * Chunk;
+            Fill.Publish(Walk, false, true);
+            Assert.True(Fill.IsFilled(0, 2 * Chunk));
+            Assert.True(Fill.TryClaim(Chunk, Chunk, out _, out SectionFill.Claim None, 2 * Chunk));
+            Assert.Null(None);
+        }
+
+        [Fact]
         public void BytesPastTheFileStayZero()
         {
             ulong FileBytes = Chunk + 123;
