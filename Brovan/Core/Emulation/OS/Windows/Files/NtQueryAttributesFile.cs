@@ -62,11 +62,10 @@ namespace Brovan.Core.Emulation.OS.Windows
             bool Found;
             bool Readable;
             string HostPath;
-            FileInfo Info;
-            FileAttributes Attributes;
+            GeneralHelper.IO.HostEntryData Data;
             bool ParentExists;
             using (Instance.WinHelper.LeaveKernelLock())
-                Found = LookUpHostAttributes(EmulatedPath, out Readable, out HostPath, out Info, out Attributes, out ParentExists);
+                Found = LookUpHostAttributes(EmulatedPath, out Readable, out HostPath, out Data, out ParentExists);
 
             if (!Found)
             {
@@ -91,18 +90,18 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return NTSTATUS.STATUS_SUCCESS;
             }
 
+            FileAttributes Attributes = Data.Attributes;
             ulong EndOfFile = 0;
             if (NetworkOpen)
             {
                 if ((Attributes & FileAttributes.Directory) == 0)
-                    EndOfFile = (ulong)Math.Max(Info.Length, 0);
+                    EndOfFile = (ulong)Math.Max(Data.Length, 0);
 
                 if (Attributes == 0)
                     Attributes = FileAttributes.Normal;
             }
 
-            if (!WriteInformation(Instance, FileInformationPtr, NetworkOpen, Info.CreationTimeUtc.ToFileTimeUtc(), Info.LastAccessTimeUtc.ToFileTimeUtc(),
-                Info.LastWriteTimeUtc.ToFileTimeUtc(), EndOfFile, Attributes))
+            if (!WriteInformation(Instance, FileInformationPtr, NetworkOpen, Data.CreationTime, Data.LastAccessTime, Data.LastWriteTime, EndOfFile, Attributes))
                 return NTSTATUS.STATUS_ACCESS_VIOLATION;
 
             if ((Instance.Settings.Flags & LogFlags.Syscall) != 0)
@@ -111,33 +110,33 @@ namespace Brovan.Core.Emulation.OS.Windows
             return NTSTATUS.STATUS_SUCCESS;
         }
 
-        private static bool LookUpHostAttributes(string EmulatedPath, out bool Readable, out string HostPath, out FileInfo Info,
-            out FileAttributes Attributes, out bool ParentExists)
+        private static bool LookUpHostAttributes(string EmulatedPath, out bool Readable, out string HostPath, out GeneralHelper.IO.HostEntryData Data,
+            out bool ParentExists)
         {
             using WindowsFileStream Stream = WindowsFileStream.FromGuestPath(EmulatedPath);
             Readable = !string.IsNullOrEmpty(Stream.ReadHostPath);
             HostPath = Stream.WriteHostPath;
-            bool Found = TryGetLayerAttributes(HostPath, out Info, out Attributes);
-            if (!Found && Readable && !string.Equals(Stream.ReadHostPath, HostPath, StringComparison.Ordinal))
+            GeneralHelper.IO.HostEntryKind Kind = GeneralHelper.IO.QueryHostEntry(HostPath, out Data);
+            bool FolderSeen = Kind == GeneralHelper.IO.HostEntryKind.Missing;
+            if (!IsEntry(Kind) && Readable && !string.Equals(Stream.ReadHostPath, HostPath, StringComparison.Ordinal))
             {
                 HostPath = Stream.ReadHostPath;
-                Found = TryGetLayerAttributes(HostPath, out Info, out Attributes);
+                Kind = GeneralHelper.IO.QueryHostEntry(HostPath, out Data);
+                FolderSeen |= Kind == GeneralHelper.IO.HostEntryKind.Missing;
             }
 
-            ParentExists = Found || !Readable || NtCreateFile.ParentDirectoryExists(EmulatedPath);
+            bool Found = IsEntry(Kind);
+            if (GeneralHelper.IsWindows && Kind == GeneralHelper.IO.HostEntryKind.Unknown && Readable && !FolderSeen)
+            {
+                GeneralHelper.IO.ForgetScopedProbes();
+                FolderSeen = GeneralHelper.IO.QueryHostEntry(Stream.ReadHostPath, out _) == GeneralHelper.IO.HostEntryKind.Missing;
+            }
+
+            ParentExists = Found || !Readable || FolderSeen || NtCreateFile.ParentDirectoryExists(EmulatedPath);
             return Found;
         }
 
-        private static bool TryGetLayerAttributes(string HostPath, out FileInfo Info, out FileAttributes Attributes)
-        {
-            Info = null;
-            Attributes = 0;
-            if (string.IsNullOrEmpty(HostPath))
-                return false;
-
-            Info = GeneralHelper.IO.GetHostInfo(HostPath);
-            return GeneralHelper.IO.TryGetHostAttributes(Info, out Attributes);
-        }
+        private static bool IsEntry(GeneralHelper.IO.HostEntryKind Kind) => Kind is GeneralHelper.IO.HostEntryKind.File or GeneralHelper.IO.HostEntryKind.Directory;
 
         private static bool WriteInformation(BinaryEmulator Instance, ulong FileInformationPtr, bool NetworkOpen, long CreationTime, long LastAccessTime,
             long LastWriteTime, ulong EndOfFile, FileAttributes Attributes)

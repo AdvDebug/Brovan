@@ -106,6 +106,18 @@ namespace Brovan
         [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
         public static extern SafeFileHandle CreateFileW(string FileName, uint DesiredAccess, FileShare ShareMode, IntPtr SecurityAttributes, FileMode CreationDisposition, uint FlagsAndAttributes, IntPtr TemplateFile);
 
+        [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+        public static extern unsafe bool GetFileAttributesExW(string FileName, int InfoLevel, uint* FileInformation);
+
+        [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+        public static extern unsafe IntPtr FindFirstFileExW(string FileName, int InfoLevel, uint* FindFileData, int SearchOp, IntPtr SearchFilter, uint AdditionalFlags);
+
+        [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+        public static extern unsafe bool FindNextFileW(IntPtr FindFile, uint* FindFileData);
+
+        [DllImport("kernel32.dll")]
+        public static extern bool FindClose(IntPtr FindFile);
+
         [DllImport("kernel32.dll", SetLastError = true)]
         public static extern SafeFileHandle ReOpenFile(SafeFileHandle OriginalFile, uint DesiredAccess, FileShare ShareMode, uint FlagsAndAttributes);
 
@@ -4044,8 +4056,6 @@ namespace Brovan
                 const uint GenericRead = 0x80000000;
                 const uint FileFlagBackupSemantics = 0x02000000;
                 const uint FileFlagOpenReparsePoint = 0x00200000;
-                const int ErrorFileNotFound = 2;
-                const int ErrorPathNotFound = 3;
                 const int FileBasicInfo = 0;
 
                 SafeFileHandle Opened = NativeWinImports.CreateFileW(HostPath, ReadData ? GenericRead : FileReadAttributes | Synchronize,
@@ -4054,12 +4064,7 @@ namespace Brovan
                 {
                     int Error = Marshal.GetLastPInvokeError();
                     Opened.Dispose();
-                    return Error switch
-                    {
-                        ErrorFileNotFound => HostEntryKind.Missing,
-                        ErrorPathNotFound => HostEntryKind.MissingPath,
-                        _ => HostEntryKind.Unknown
-                    };
+                    return MissingKind(Error);
                 }
 
                 long* Basic = stackalloc long[5];
@@ -4081,6 +4086,114 @@ namespace Brovan
 
                 Handle = Opened;
                 return (Attributes & FileAttributes.Directory) != 0 ? HostEntryKind.Directory : HostEntryKind.File;
+            }
+
+            private const int ErrorFileNotFound = 2;
+            private const int ErrorPathNotFound = 3;
+            private const int ErrorNoMoreFiles = 18;
+
+            private static HostEntryKind MissingKind(int Error) => Error switch
+            {
+                ErrorFileNotFound => HostEntryKind.Missing,
+                ErrorPathNotFound => HostEntryKind.MissingPath,
+                _ => HostEntryKind.Unknown
+            };
+
+            internal readonly record struct HostEntryData(FileAttributes Attributes, long CreationTime, long LastAccessTime, long LastWriteTime, long Length)
+            {
+                // WIN32_FIND_DATAW begins with the fields of WIN32_FILE_ATTRIBUTE_DATA.
+                internal static unsafe HostEntryData Read(uint* Data) => new HostEntryData((FileAttributes)Data[0], Join(Data[2], Data[1]), Join(Data[4], Data[3]),
+                    Join(Data[6], Data[5]), Join(Data[7], Data[8]));
+
+                private static long Join(uint High, uint Low) => (long)High << 32 | Low;
+            }
+
+            /// <summary>
+            /// Asks the host once what a path names. Missing says that its folder exists, MissingPath that it does not, and Unknown
+            /// that there is no entry the host could describe, or that a probe of this scope found none.
+            /// </summary>
+            internal static unsafe HostEntryKind QueryHostEntry(string HostPath, out HostEntryData Data)
+            {
+                Data = default;
+                if (string.IsNullOrEmpty(HostPath))
+                    return HostEntryKind.Unknown;
+
+                if (ProbeScopeDepth != 0 && ProbeScopeEntries.TryGetValue(HostPath, out FileInfo Probed))
+                    return Describe(Probed, out Data);
+
+                string Plain = HostPath;
+                if (IsWindows && !Path.EndsInDirectorySeparator(HostPath) && (HostPath.Length < MaxPlainHostPath || TryGetExtendedHostPath(HostPath, out Plain)))
+                {
+                    const int GetFileExInfoStandard = 0;
+                    uint* Found = stackalloc uint[9];
+                    if (NativeWinImports.GetFileAttributesExW(Plain, GetFileExInfoStandard, Found))
+                    {
+                        Data = HostEntryData.Read(Found);
+                        return (Data.Attributes & FileAttributes.Directory) != 0 ? HostEntryKind.Directory : HostEntryKind.File;
+                    }
+
+                    HostEntryKind Kind = MissingKind(Marshal.GetLastPInvokeError());
+                    if (Kind != HostEntryKind.Unknown)
+                        return Kind;
+                }
+
+                return Describe(GetHostInfo(HostPath), out Data);
+            }
+
+            private static HostEntryKind Describe(FileInfo Info, out HostEntryData Data)
+            {
+                Data = default;
+                if (!TryGetHostAttributes(Info, out FileAttributes Attributes))
+                    return HostEntryKind.Unknown;
+
+                bool IsDirectory = (Attributes & FileAttributes.Directory) != 0;
+                Data = new HostEntryData(Attributes, Info.CreationTimeUtc.ToFileTimeUtc(), Info.LastAccessTimeUtc.ToFileTimeUtc(), Info.LastWriteTimeUtc.ToFileTimeUtc(),
+                    IsDirectory ? 0 : Math.Max(Info.Length, 0));
+                return IsDirectory ? HostEntryKind.Directory : HostEntryKind.File;
+            }
+
+            /// <summary>
+            /// Lists the entries of a folder that match a name or a name prefix with a trailing '*', which the host looks up in its
+            /// directory index, by long or by 8.3 name. False when the host cannot, and the caller reads the whole folder.
+            /// </summary>
+            internal static unsafe bool TryListHostMatches(string HostDirectory, string Pattern, out List<(string Name, string ShortName, HostEntryData Data)> Matches)
+            {
+                Matches = null;
+                if (!IsWindows || !TryGetExtendedHostPath(HostDirectory, out string Folder))
+                    return false;
+
+                const int FindExInfoStandard = 0;
+                const int FindExSearchNameMatch = 0;
+                const uint FindFirstExLargeFetch = 2;
+                const int FindDataBytes = 592;
+                const int NameOffset = 44;
+                const int ShortNameOffset = 564;
+                IntPtr InvalidHandle = new IntPtr(-1);
+
+                Matches = new List<(string Name, string ShortName, HostEntryData Data)>();
+                byte* Buffer = stackalloc byte[FindDataBytes];
+                uint* Found = (uint*)Buffer;
+                IntPtr Find = NativeWinImports.FindFirstFileExW(Path.TrimEndingDirectorySeparator(Folder) + "\\" + Pattern, FindExInfoStandard, Found,
+                    FindExSearchNameMatch, IntPtr.Zero, FindFirstExLargeFetch);
+                if (Find == InvalidHandle)
+                    return Marshal.GetLastPInvokeError() is ErrorFileNotFound or ErrorNoMoreFiles;
+
+                try
+                {
+                    do
+                    {
+                        string Name = new string((char*)(Buffer + NameOffset));
+                        if (Name is not ("." or ".."))
+                            Matches.Add((Name, new string((char*)(Buffer + ShortNameOffset)), HostEntryData.Read(Found)));
+                    }
+                    while (NativeWinImports.FindNextFileW(Find, Found));
+
+                    return Marshal.GetLastPInvokeError() == ErrorNoMoreFiles;
+                }
+                finally
+                {
+                    NativeWinImports.FindClose(Find);
+                }
             }
 
             // Copy and timestamp tools can set the write time, but not the change time or the file id.

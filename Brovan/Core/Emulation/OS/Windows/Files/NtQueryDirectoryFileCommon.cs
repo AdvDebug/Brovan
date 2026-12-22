@@ -333,13 +333,12 @@ namespace Brovan.Core.Emulation.OS.Windows
                 catch { }
             }
 
-            AddDirectoryContents(Entries, Seen, HostPath, Mask, GuestPath);
-
-            // The overlay shadows the host directory rather than replacing it, so both have to be listed.
-            if (!string.IsNullOrEmpty(NativePath) &&
-                !string.Equals(NativePath, HostPath, StringComparison.OrdinalIgnoreCase) &&
-                Directory.Exists(NativePath))
-                AddDirectoryContents(Entries, Seen, NativePath, Mask, GuestPath);
+            // The overlay shadows the host directory rather than replacing it, so both have to be listed. Each volume gives its own
+            // 8.3 names, and the guest knows those of the lower one.
+            bool Overlaid = !string.IsNullOrEmpty(NativePath) && !string.Equals(NativePath, HostPath, StringComparison.OrdinalIgnoreCase) && Directory.Exists(NativePath);
+            AddDirectoryContents(Entries, Seen, HostPath, Mask, GuestPath, ShortNames: !Overlaid);
+            if (Overlaid)
+                AddDirectoryContents(Entries, Seen, NativePath, Mask, GuestPath, ShortNames: true, UpperPath: HostPath);
 
             Entries.Sort((A, B) => string.Compare(A.Name, B.Name, StringComparison.OrdinalIgnoreCase));
             return Entries;
@@ -351,8 +350,40 @@ namespace Brovan.Core.Emulation.OS.Windows
             IgnoreInaccessible = false,
         };
 
-        private static void AddDirectoryContents(List<WinDirectoryEntry> Entries, HashSet<string> Seen, string DirectoryPath, string Mask, string GuestPath)
+        private static bool IsNameOrPrefix(string Mask)
         {
+            if (string.IsNullOrEmpty(Mask) || Mask is "." or "..")
+                return false;
+
+            int Special = Mask.IndexOfAny(NotPlainNameCharacters);
+            return Special < 0 || (Special > 0 && Special == Mask.Length - 1 && Mask[Special] == '*');
+        }
+
+        private static void AddDirectoryContents(List<WinDirectoryEntry> Entries, HashSet<string> Seen, string DirectoryPath, string Mask, string GuestPath, bool ShortNames,
+            string UpperPath = null)
+        {
+            if (IsNameOrPrefix(Mask) && GeneralHelper.IO.TryListHostMatches(DirectoryPath, Mask, out List<(string Name, string ShortName, GeneralHelper.IO.HostEntryData Data)> Matches))
+            {
+                foreach ((string Name, string ShortName, GeneralHelper.IO.HostEntryData Data) in Matches)
+                {
+                    bool ByShortName = ShortNames && ShortName.Length != 0 && MatchesMask(ShortName, Mask);
+                    if (!(ByShortName || MatchesMask(Name, Mask)) || !Seen.Add(Name))
+                        continue;
+
+                    // An entry of the upper layer comes here by the short name alone.
+                    GeneralHelper.IO.HostEntryData Shown = Data;
+                    if (UpperPath != null && GeneralHelper.IO.QueryHostEntry(Path.Combine(UpperPath, Name), out GeneralHelper.IO.HostEntryData Upper)
+                        is GeneralHelper.IO.HostEntryKind.File or GeneralHelper.IO.HostEntryKind.Directory)
+                        Shown = Upper;
+
+                    WinDirectoryEntry Match = MakeDirectoryEntry(Name, Shown);
+                    Match.FileId = WinFile.MakeFileId(CombineGuestPath(GuestPath, Name));
+                    Entries.Add(Match);
+                }
+
+                return;
+            }
+
             FileSystemEnumerable<WinDirectoryEntry> HostEntries;
 
             try
@@ -380,24 +411,26 @@ namespace Brovan.Core.Emulation.OS.Windows
         private static WinDirectoryEntry ToDirectoryEntry(ref FileSystemEntry Entry)
         {
             FileAttributes Attributes = Entry.Attributes;
-            ulong EndOfFile = 0;
-
             if (Entry.IsDirectory)
                 Attributes |= FileAttributes.Directory;
-            else
-                EndOfFile = (ulong)Math.Max(Entry.Length, 0);
 
-            long LastWriteTime = Entry.LastWriteTimeUtc.ToFileTime();
+            return MakeDirectoryEntry(Entry.FileName.ToString(), new GeneralHelper.IO.HostEntryData(Attributes, Entry.CreationTimeUtc.ToFileTime(),
+                Entry.LastAccessTimeUtc.ToFileTime(), Entry.LastWriteTimeUtc.ToFileTime(), Entry.IsDirectory ? 0 : Entry.Length));
+        }
+
+        private static WinDirectoryEntry MakeDirectoryEntry(string Name, in GeneralHelper.IO.HostEntryData Data)
+        {
+            ulong EndOfFile = (Data.Attributes & FileAttributes.Directory) != 0 ? 0 : (ulong)Math.Max(Data.Length, 0);
             return new WinDirectoryEntry
             {
-                Name = Entry.FileName.ToString(),
+                Name = Name,
                 EndOfFile = EndOfFile,
                 AllocationSize = AlignUp(EndOfFile, 0x1000),
-                FileAttributes = (uint)Attributes,
-                CreationTime = Entry.CreationTimeUtc.ToFileTime(),
-                LastAccessTime = Entry.LastAccessTimeUtc.ToFileTime(),
-                LastWriteTime = LastWriteTime,
-                ChangeTime = LastWriteTime
+                FileAttributes = (uint)Data.Attributes,
+                CreationTime = Data.CreationTime,
+                LastAccessTime = Data.LastAccessTime,
+                LastWriteTime = Data.LastWriteTime,
+                ChangeTime = Data.LastWriteTime
             };
         }
 
