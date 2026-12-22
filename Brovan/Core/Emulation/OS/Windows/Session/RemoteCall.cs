@@ -22,6 +22,9 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         internal MailboxCertainty Certainty;
 
+        // Set by an Ended that hands its thread to a later call, which completes this one.
+        internal bool EndsLater;
+
         protected RemoteCall(RemoteGuestProcess Target, SessionOperation Operation, ulong Address, ulong Argument, byte[] Input, int OutputBytes)
         {
             this.Target = Target;
@@ -304,7 +307,9 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         private static bool End(BinaryEmulator Instance, RemoteCall Call, MailboxOutcome Outcome, NTSTATUS Status, ulong Result, int OutputLength)
         {
-            Call.Complete(Instance, Conclude(Instance, Call, Outcome, Status, Result, OutputLength));
+            NTSTATUS Final = Conclude(Instance, Call, Outcome, Status, Result, OutputLength);
+            if (!Call.EndsLater)
+                Call.Complete(Instance, Final);
             return true;
         }
 

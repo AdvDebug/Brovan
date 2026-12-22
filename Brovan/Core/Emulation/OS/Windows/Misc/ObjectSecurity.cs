@@ -75,12 +75,18 @@ namespace Brovan.Core.Emulation.OS.Windows
             return new TypeRights(Mapping, ValidAccess, Type is HandleType.FileHandle or HandleType.RegistryKeyHandle);
         }
 
-        internal static NTSTATUS CheckDuplicate(BinaryEmulator Instance, IHandleObject Object, DuplicateFlags Flags, AccessMask Held, uint Asked, out AccessMask Target)
+        /// <param name="Caller">The token to check, or null for the one the current thread acts with.</param>
+        internal static NTSTATUS CheckDuplicate(BinaryEmulator Instance, IHandleObject Object, DuplicateFlags Flags, AccessMask Held, uint Asked, WinToken? Caller,
+            out AccessMask Target)
         {
             byte[]? Descriptor = Find(Instance, Object);
-            WinToken Token = Descriptor != null ? NtQueryInformationToken.EffectiveToken(Instance) : null;
+            WinToken Token = Caller ?? (Descriptor != null ? NtQueryInformationToken.EffectiveToken(Instance) : null);
             return CheckDuplicate(Flags, Held, Asked, TypeRightsOf(Object), Descriptor, Token, out Target);
         }
+
+        // NT refuses these before it looks at the source handle, so it does not close the source either.
+        internal static bool RefusesDuplicate(DuplicateFlags Flags, uint Asked)
+            => (Flags & DuplicateFlags.DUPLICATE_SAME_ACCESS) == 0 && (Asked & RefusedByDuplicate) != 0;
 
         // NT (ObDuplicateObject): a duplicate that names its access is refused for a bit of 0x0CE00000. Its access is mapped
         // and cut to the type's valid rights and ACCESS_SYSTEM_SECURITY. When the source lacks a bit of that, a type with
@@ -94,7 +100,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return NTSTATUS.STATUS_SUCCESS;
 
             Target = AccessMask.None;
-            if ((Asked & RefusedByDuplicate) != 0)
+            if (RefusesDuplicate(Flags, Asked))
                 return NTSTATUS.STATUS_ACCESS_DENIED;
 
             if (Type is not { } Rights)

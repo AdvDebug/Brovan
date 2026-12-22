@@ -3522,6 +3522,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         // Worker factories that got a packet while they have bindings, for the pass to serve.
         internal readonly System.Collections.Concurrent.ConcurrentQueue<WinWorkerFactory> WorkerFactoryArrivals = new System.Collections.Concurrent.ConcurrentQueue<WinWorkerFactory>();
         internal readonly PendingIoQueue PendingIo = new PendingIoQueue();
+        internal readonly TakenHandles Taken = new TakenHandles();
         private Mmcss MmcssState;
         internal Mmcss Mmcss => MmcssState ??= new Mmcss(this);
         internal KernelFileTable KernelFiles;

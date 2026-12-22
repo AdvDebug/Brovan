@@ -44,6 +44,9 @@ namespace Brovan.Core.Emulation.OS.Windows
         ObjectQuerySemaphore = 35,
         ObjectKeepEvent = 36,
         ObjectDropEvent = 37,
+
+        TakeHandle = 38,
+        ReleaseTakenHandle = 39,
     }
 
     internal enum MailboxOutcome

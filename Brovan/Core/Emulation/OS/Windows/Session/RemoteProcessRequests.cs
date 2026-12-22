@@ -55,6 +55,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             Reservation,
             Thread,
             Handle,
+            TakenHandle,
         }
 
         private readonly record struct Made(MadeKind Kind, ulong Value);
@@ -71,6 +72,10 @@ namespace Brovan.Core.Emulation.OS.Windows
 
                 case MadeKind.Handle:
                     Instance.WinHelper.CloseHandle(Made.Value);
+                    return;
+
+                case MadeKind.TakenHandle:
+                    Instance.WinHelper.Taken.Release(Instance, Made.Value);
                     return;
 
                 case MadeKind.Reservation:
@@ -254,6 +259,21 @@ namespace Brovan.Core.Emulation.OS.Windows
                     Result = Handle;
                     return NTSTATUS.STATUS_SUCCESS;
                 }
+
+                case SessionOperation.TakeHandle:
+                {
+                    if (Instance.WinHelper == null)
+                        return NTSTATUS.STATUS_NOT_SUPPORTED;
+
+                    NTSTATUS Status = Instance.WinHelper.Taken.Take(Instance, Sender, Address, Argument, Output, out OutputLength, out Result);
+                    if (Result != 0)
+                        Made = new Made(MadeKind.TakenHandle, Result);
+                    return Status;
+                }
+
+                case SessionOperation.ReleaseTakenHandle:
+                    Instance.WinHelper?.Taken.Release(Instance, Sender, Address);
+                    return NTSTATUS.STATUS_SUCCESS;
 
                 case SessionOperation.SetThreadToken:
                 {

@@ -24,28 +24,47 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         private static NTSTATUS DuplicateObject(BinaryEmulator Instance, ulong SourceProcessHandle, ulong SourceHandle, ulong TargetProcessHandle, ulong TargetHandlePtr, ulong DesiredAccess, uint HandleAttributes, uint Options, uint HandleSize)
         {
-            DuplicateFlags Flags = (DuplicateFlags)Options;
-            bool CloseSource = (Flags & DuplicateFlags.DUPLICATE_CLOSE_SOURCE) != 0;
-            bool CreateDuplicate = TargetHandlePtr != 0;
+            DuplicateRequest Request = new DuplicateRequest((DuplicateFlags)Options, (uint)DesiredAccess, HandleAttributes);
+            bool CloseSource = Request.ClosesSource;
 
-            if (!CreateDuplicate && !CloseSource)
-                return NTSTATUS.STATUS_INVALID_PARAMETER;
+            // NT: the target process asks for the copy. The caller need not take the handle value.
+            bool CreateDuplicate = TargetProcessHandle != 0;
 
             // NT probes the target handle first. The WOW64 thunk writes to a local, so on x86 the source is already
             // closed when the copy faults.
-            bool Writable = !CreateDuplicate || Instance.AccessibleLength(TargetHandlePtr, HandleSize, true) == HandleSize;
+            bool Writable = TargetHandlePtr == 0 || Instance.AccessibleLength(TargetHandlePtr, HandleSize, true) == HandleSize;
             if (!Writable && HandleSize == 8)
                 return NTSTATUS.STATUS_ACCESS_VIOLATION;
+
+            // NT: a duplicate that fails leaves a zero handle.
+            if (TargetHandlePtr != 0 && Writable)
+                Instance.WinHelper.WritePointer(TargetHandlePtr, 0);
 
             NTSTATUS Status = ResolveProcess(Instance, SourceProcessHandle, out WinProcess SourceProcess);
             if (Status != NTSTATUS.STATUS_SUCCESS)
                 return Status;
 
-            if (SourceProcess == null || !Instance.WinHelper.IsOwnProcess(SourceProcess))
-                return NTSTATUS.STATUS_NOT_SUPPORTED;
+            if (ObjectSecurity.RefusesDuplicate(Request.Flags, Request.Access))
+                return SourceFailure(Instance, CreateDuplicate, TargetProcessHandle, NTSTATUS.STATUS_ACCESS_DENIED);
 
-            if (!TryResolveSourceObject(Instance, SourceHandle, out IHandleObject SourceObject, out AccessMask SourceAccess, out ObjectHandleFlags SourceAttributes, out ulong SourceKey))
-                return NTSTATUS.STATUS_INVALID_HANDLE;
+            if (!Instance.WinHelper.IsOwnProcess(SourceProcess))
+            {
+                RemoteGuestProcess? Source = SourceProcess.Remote;
+                if (Source == null)
+                    return NTSTATUS.STATUS_NOT_SUPPORTED;
+
+                if (Source.HasExited)
+                    return SourceFailure(Instance, CreateDuplicate, TargetProcessHandle, HandleDelivery.Exited);
+
+                if (!IsCurrentProcessPseudo(SourceHandle) && !IsCurrentThreadPseudo(SourceHandle))
+                    return Pull(Instance, Source, SourceHandle, TargetProcessHandle, TargetHandlePtr, Request);
+            }
+
+            if (!TryResolveSourceObject(Instance, SourceProcess, SourceHandle, out IHandleObject SourceObject, out AccessMask SourceAccess, out ObjectHandleFlags SourceAttributes, out ulong SourceKey))
+                return SourceFailure(Instance, CreateDuplicate, TargetProcessHandle, NTSTATUS.STATUS_INVALID_HANDLE);
+
+            if (!CreateDuplicate && !CloseSource)
+                return NTSTATUS.STATUS_INVALID_PARAMETER;
 
             WinHandle NewHandle = null;
 
@@ -70,7 +89,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                     return NTSTATUS.STATUS_NOT_SUPPORTED;
                 }
 
-                Status = ObjectSecurity.CheckDuplicate(Instance, SourceObject, Flags, SourceAccess, (uint)DesiredAccess, out AccessMask NewAccess);
+                Status = Request.Grant(Instance, SourceObject, SourceAccess, SourceAttributes, null, out AccessMask NewAccess, out ObjectHandleFlags NewAttributes);
                 if (Status != NTSTATUS.STATUS_SUCCESS)
                 {
                     if (CloseSource)
@@ -78,9 +97,6 @@ namespace Brovan.Core.Emulation.OS.Windows
 
                     return Status;
                 }
-
-                if (SourceObject is WinProcess)
-                    NewAccess = WinSysHelper.ProcessOpenRights(NewAccess);
 
                 if (!Writable)
                 {
@@ -90,10 +106,6 @@ namespace Brovan.Core.Emulation.OS.Windows
                     return NTSTATUS.STATUS_ACCESS_VIOLATION;
                 }
 
-                ObjectHandleFlags NewAttributes = ((Flags & DuplicateFlags.DUPLICATE_SAME_ATTRIBUTES) != 0)
-                    ? SourceAttributes
-                    : WinSysHelper.HandleFlagsOf(HandleAttributes);
-
                 if (Remote != null)
                     return Push(Instance, Remote, SourceHandle, SourceObject, NewAccess, NewAttributes, TargetHandlePtr, CloseSource);
 
@@ -101,7 +113,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 if (SourceObject is WinPort Port)
                     AlpcMessaging.ShareServedClient(Port, SourceKey, NewHandle.Handle);
 
-                if (!Instance.WinHelper.WritePointer(TargetHandlePtr, NewHandle.Handle))
+                if (TargetHandlePtr != 0 && !Instance.WinHelper.WritePointer(TargetHandlePtr, NewHandle.Handle))
                 {
                     Instance.WinHelper.CloseHandle(NewHandle.Handle);
 
@@ -125,6 +137,147 @@ namespace Brovan.Core.Emulation.OS.Windows
             }
 
             return NTSTATUS.STATUS_SUCCESS;
+        }
+
+        // NT answers a bad target process before any failure of the source.
+        private static NTSTATUS SourceFailure(BinaryEmulator Instance, bool CreateDuplicate, ulong TargetProcessHandle, NTSTATUS Failure)
+        {
+            NTSTATUS Target = CreateDuplicate ? ResolveProcess(Instance, TargetProcessHandle, out _) : NTSTATUS.STATUS_SUCCESS;
+            return Target != NTSTATUS.STATUS_SUCCESS ? Target : Failure;
+        }
+
+        private readonly record struct DuplicateRequest(DuplicateFlags Flags, uint Access, uint Attributes)
+        {
+            internal bool ClosesSource => (Flags & DuplicateFlags.DUPLICATE_CLOSE_SOURCE) != 0;
+
+            internal NTSTATUS Grant(BinaryEmulator Instance, IHandleObject Object, AccessMask Held, ObjectHandleFlags HeldAttributes, WinToken? Caller,
+                out AccessMask NewAccess, out ObjectHandleFlags NewAttributes)
+            {
+                NewAttributes = (Flags & DuplicateFlags.DUPLICATE_SAME_ATTRIBUTES) != 0 ? HeldAttributes : WinSysHelper.HandleFlagsOf(Attributes);
+                NTSTATUS Status = ObjectSecurity.CheckDuplicate(Instance, Object, Flags, Held, Access, Caller, out NewAccess);
+                if (Status == NTSTATUS.STATUS_SUCCESS && Object is WinProcess)
+                    NewAccess = WinSysHelper.ProcessOpenRights(NewAccess);
+                return Status;
+            }
+        }
+
+        private static NTSTATUS Pull(BinaryEmulator Instance, RemoteGuestProcess Source, ulong SourceHandle, ulong TargetProcessHandle, ulong TargetHandlePtr,
+            in DuplicateRequest Request)
+        {
+            NTSTATUS Refused = NTSTATUS.STATUS_SUCCESS;
+            bool Copies = TargetProcessHandle != 0;
+            if (Copies)
+            {
+                Refused = ResolveProcess(Instance, TargetProcessHandle, out WinProcess TargetProcess);
+                if (Refused == NTSTATUS.STATUS_SUCCESS && !Instance.WinHelper.IsOwnProcess(TargetProcess))
+                {
+                    if ((Instance.Settings.Flags & LogFlags.Issues) != 0)
+                        Instance.TriggerEventMessage($"[-] Handle 0x{SourceHandle:X} of process {Source.ProcessId} cannot pass to a third process.", LogFlags.Issues);
+                    Refused = NTSTATUS.STATUS_NOT_SUPPORTED;
+                }
+            }
+
+            if (Refused != NTSTATUS.STATUS_SUCCESS)
+            {
+                if (!Request.ClosesSource)
+                    return Refused;
+
+                Copies = false;
+            }
+
+            return RemoteCalls.Start(Instance, new HandleTake(Instance, Source, SourceHandle, Copies, TargetHandlePtr, Request, Refused));
+        }
+
+        private sealed class HandleTake : RemoteCall
+        {
+            private readonly ulong TargetHandlePtr;
+            private readonly DuplicateRequest Request;
+            private readonly NTSTATUS Refused;
+            private readonly WinToken Caller;
+
+            /// <param name="Refused">The answer of a call that only closes the source because its copy was refused here, else success.</param>
+            internal HandleTake(BinaryEmulator Instance, RemoteGuestProcess Source, ulong SourceHandle, bool Copies, ulong TargetHandlePtr, in DuplicateRequest Request,
+                NTSTATUS Refused)
+                : base(Source, SessionOperation.TakeHandle, SourceHandle, (Copies ? TakenHandles.WantsCopy : 0) | (Request.ClosesSource ? TakenHandles.ClosesSource : 0),
+                    Array.Empty<byte>(), Copies ? GuestSessionMailbox.MaxPayloadBytes : 0)
+            {
+                this.TargetHandlePtr = TargetHandlePtr;
+                this.Request = Request;
+                this.Refused = Refused;
+                Caller = NtQueryInformationToken.EffectiveToken(Instance);
+            }
+
+            internal override NTSTATUS ExitedStatus => HandleDelivery.Exited;
+
+            internal override NTSTATUS Ended(BinaryEmulator Instance, MailboxOutcome Outcome, NTSTATUS Status, ulong Result, ReadOnlySpan<byte> Answer)
+            {
+                if (Refused != NTSTATUS.STATUS_SUCCESS)
+                    return Refused;
+
+                NTSTATUS Final = StatusOf(Outcome, Status);
+                if (Final != NTSTATUS.STATUS_SUCCESS)
+                    return Final;
+
+                if (Result == 0)
+                    return Request.ClosesSource ? NTSTATUS.STATUS_SUCCESS : NTSTATUS.STATUS_INVALID_PARAMETER;
+
+                // NT: the source has no reference left when the call returns, so the thread waits for the release too.
+                Final = NTSTATUS.STATUS_UNSUCCESSFUL;
+                try
+                {
+                    // A call that was not parked has no thread and runs on the current one.
+                    Final = Thread != null && !IsLive ? NTSTATUS.STATUS_CANCELLED : Open(Instance, Answer);
+                }
+                finally
+                {
+                    EndsLater = true;
+                    RemoteCalls.Post(Instance, new TakenRelease(this, Result, Final));
+                }
+
+                return Final;
+            }
+
+            private NTSTATUS Open(BinaryEmulator Instance, ReadOnlySpan<byte> Record)
+            {
+                if (!HandleTransfer.TryReadRecord(Instance, Record, out HandleTransfer.Arrived Arrived))
+                    return NTSTATUS.STATUS_INVALID_PARAMETER;
+
+                if (Arrived.Object == null)
+                    return NTSTATUS.STATUS_NOT_SUPPORTED;
+
+                NTSTATUS Status = Request.Grant(Instance, Arrived.Object, Arrived.Access, Arrived.Flags, Caller, out AccessMask Access, out ObjectHandleFlags Attributes);
+                if (Status != NTSTATUS.STATUS_SUCCESS)
+                {
+                    HandleTransfer.Drop(Instance.WinHelper, Arrived.Object);
+                    return Status;
+                }
+
+                Arrived = Arrived with { Access = Access, Flags = Attributes };
+                if (!HandleTransfer.TryPlace(Instance, Instance.WinHelper, Arrived, HandleTransfer.Placement.NewValue, out ulong Handle))
+                    return NTSTATUS.STATUS_NOT_SUPPORTED;
+
+                return TargetHandlePtr == 0 ? NTSTATUS.STATUS_SUCCESS : Instance.WinHelper.PublishNewHandle(TargetHandlePtr, Handle);
+            }
+        }
+
+        private sealed class TakenRelease : RemoteCall
+        {
+            private readonly HandleTake Take;
+            private readonly NTSTATUS Final;
+
+            internal TakenRelease(HandleTake Take, ulong Id, NTSTATUS Final)
+                : base(Take.Target!, SessionOperation.ReleaseTakenHandle, Id, 0, Array.Empty<byte>(), 0)
+            {
+                this.Take = Take;
+                this.Final = Final;
+                NoDeadline = true;
+            }
+
+            internal override NTSTATUS Ended(BinaryEmulator Instance, MailboxOutcome Outcome, NTSTATUS Status, ulong Result, ReadOnlySpan<byte> Answer)
+            {
+                Take.Complete(Instance, Final);
+                return Final;
+            }
         }
 
         private static NTSTATUS Push(BinaryEmulator Instance, RemoteGuestProcess Target, ulong SourceHandle, IHandleObject SourceObject, AccessMask Access,
@@ -232,7 +385,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 if (Final != NTSTATUS.STATUS_SUCCESS || (Thread != null && !IsLive))
                     return Final;
 
-                return Instance.WinHelper.WritePointer(TargetHandlePtr, Result) ? NTSTATUS.STATUS_SUCCESS : NTSTATUS.STATUS_ACCESS_VIOLATION;
+                return TargetHandlePtr == 0 || Instance.WinHelper.WritePointer(TargetHandlePtr, Result) ? NTSTATUS.STATUS_SUCCESS : NTSTATUS.STATUS_ACCESS_VIOLATION;
             }
         }
 
@@ -256,7 +409,8 @@ namespace Brovan.Core.Emulation.OS.Windows
             return Process != null ? NTSTATUS.STATUS_SUCCESS : NTSTATUS.STATUS_INVALID_HANDLE;
         }
 
-        private static bool TryResolveSourceObject(BinaryEmulator Instance, ulong SourceHandle, out IHandleObject SourceObject, out AccessMask SourceAccess, out ObjectHandleFlags SourceAttributes, out ulong SourceKey)
+        // NT: in another source process, -1 names that process and -2 still names the calling thread.
+        private static bool TryResolveSourceObject(BinaryEmulator Instance, WinProcess SourceProcess, ulong SourceHandle, out IHandleObject SourceObject, out AccessMask SourceAccess, out ObjectHandleFlags SourceAttributes, out ulong SourceKey)
         {
             SourceObject = null;
             SourceAccess = AccessMask.None;
@@ -265,9 +419,9 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             if (IsCurrentProcessPseudo(SourceHandle))
             {
-                SourceObject = Instance.WinHelper.OwnProcess;
+                SourceObject = SourceProcess;
                 SourceAccess = AccessMask.ProcessAllAccess;
-                return SourceObject != null;
+                return true;
             }
 
             if (IsCurrentThreadPseudo(SourceHandle))
@@ -301,7 +455,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             return (Granted & AccessMask.ProcessDupHandle) != 0;
         }
 
-        private static bool CloseSourceHandle(BinaryEmulator Instance, ulong SourceHandle)
+        internal static bool CloseSourceHandle(BinaryEmulator Instance, ulong SourceHandle)
         {
             if (IsCurrentProcessPseudo(SourceHandle) || IsCurrentThreadPseudo(SourceHandle) || Instance.WinHelper.MayNotClose(SourceHandle))
                 return false;

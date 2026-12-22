@@ -226,42 +226,50 @@ namespace Brovan.Core.Emulation.OS.Windows
             Damaged,
         }
 
+        // Object is null when the record is whole and its object could not be opened here.
+        internal readonly record struct Arrived(ulong RecordHandle, IHandleObject? Object, AccessMask Access, ObjectHandleFlags Flags, ulong PushedTicket);
+
         // A damaged record ends the reader, because the entries after it cannot be found.
         internal static ApplyResult TryApply(BinaryEmulator Emulator, WinSysHelper Helper, BinaryReader Reader, Placement Placement, out ulong Handle)
         {
             Handle = 0;
-            ulong RecordHandle;
-            AccessMask Access;
-            ObjectHandleFlags Flags;
-            IHandleObject? Object;
-            ulong PushedTicket;
+            if (!TryRead(Emulator, Helper, Reader, Placement, out Arrived Arrived))
+                return ApplyResult.Damaged;
+
+            if (Arrived.Object == null)
+            {
+                if (Placement == Placement.AtRecordValue)
+                    Helper.HandleManager.AddHandleAt(Arrived.RecordHandle, new WinUncarriedHandle(), Arrived.Access, Arrived.Flags);
+                return ApplyResult.Refused;
+            }
+
+            return TryPlace(Emulator, Helper, Arrived, Placement, out Handle) ? ApplyResult.Applied : ApplyResult.Refused;
+        }
+
+        // The object of a true return has no handle yet, so the caller places it or drops it.
+        internal static bool TryReadRecord(BinaryEmulator Instance, ReadOnlySpan<byte> Record, out Arrived Arrived)
+        {
+            using BinaryReader Reader = new BinaryReader(new MemoryStream(Record.ToArray(), false), Encoding.UTF8);
+            return TryRead(Instance, Instance.WinHelper, Reader, Placement.NewValue, out Arrived);
+        }
+
+        private static bool TryRead(BinaryEmulator Emulator, WinSysHelper Helper, BinaryReader Reader, Placement Placement, out Arrived Arrived)
+        {
             try
             {
-                RecordHandle = Reader.ReadUInt64();
-                Access = (AccessMask)Reader.ReadUInt32();
-                Flags = (ObjectHandleFlags)Reader.ReadUInt32();
-                Object = ReadObject(Emulator, Helper, Reader, RecordHandle, Access, Placement, out PushedTicket);
+                ulong RecordHandle = Reader.ReadUInt64();
+                AccessMask Access = (AccessMask)Reader.ReadUInt32();
+                ObjectHandleFlags Flags = (ObjectHandleFlags)Reader.ReadUInt32();
+                IHandleObject? Object = ReadObject(Emulator, Helper, Reader, RecordHandle, Access, Placement, out ulong PushedTicket);
+                Arrived = new Arrived(RecordHandle, Object, Access, Flags, PushedTicket);
+                return true;
             }
             catch (Exception Error) when (Error is EndOfStreamException || Error is IOException || Error is FormatException || Error is ArgumentException)
             {
                 Utils.LogError($"[HandleTransfer] A handle record is damaged: {Error.Message}");
-                return ApplyResult.Damaged;
+                Arrived = default;
+                return false;
             }
-
-            if (Object == null)
-            {
-                if (Placement == Placement.AtRecordValue)
-                    Helper.HandleManager.AddHandleAt(RecordHandle, new WinUncarriedHandle(), Access, Flags);
-                return ApplyResult.Refused;
-            }
-
-            if (!Place(Helper, Object, RecordHandle, Access, Flags, Placement, out Handle))
-                return ApplyResult.Refused;
-
-            // The ticket is used only for a handle that exists, so a record that was not placed leaves it to the pusher.
-            if (PushedTicket != 0)
-                SharedPush.Redeem(Emulator, Object, PushedTicket, Handle);
-            return ApplyResult.Applied;
         }
 
         // Each kind reads all of its fields before it takes anything, so a damaged record leaves nothing behind.
@@ -446,39 +454,47 @@ namespace Brovan.Core.Emulation.OS.Windows
             return Section;
         }
 
-        private static bool Place(WinSysHelper Helper, IHandleObject Object, ulong RecordHandle, AccessMask Access, ObjectHandleFlags Flags, Placement Placement,
-            out ulong Handle)
+        // Drops the object when it gets no handle.
+        internal static bool TryPlace(BinaryEmulator Emulator, WinSysHelper Helper, in Arrived Arrived, Placement Placement, out ulong Handle)
         {
             Handle = 0;
             WinHandle? Added = Placement == Placement.AtRecordValue
-                ? Helper.HandleManager.AddHandleAt(RecordHandle, Object, Access, Flags)
-                : Helper.HandleManager.AddHandle(Object, Access, Flags);
+                ? Helper.HandleManager.AddHandleAt(Arrived.RecordHandle, Arrived.Object, Arrived.Access, Arrived.Flags)
+                : Helper.HandleManager.AddHandle(Arrived.Object, Arrived.Access, Arrived.Flags);
 
             if (Added == null)
             {
-                Utils.LogError($"[HandleTransfer] Handle value 0x{RecordHandle:X} is not usable here.");
-                if (Object is WinFile Unplaced)
-                {
-                    Unplaced.Pipe?.Dispose();
-                    Unplaced.ReleaseFileStream();
-                    Unplaced.ReleaseSharedPosition();
-                }
-                else if (Object is WinSection Section)
-                {
-                    Helper.ReleaseSectionIfUnreferenced(Section);
-                }
-
+                Utils.LogError($"[HandleTransfer] Handle value 0x{Arrived.RecordHandle:X} is not usable here.");
+                Drop(Helper, Arrived.Object);
                 return false;
             }
 
-            if (Object is WinFile File)
+            if (Arrived.Object is WinFile File)
             {
                 Helper.WinFiles.Add(File);
                 Helper.RegisterOpenFile(File);
             }
 
             Handle = Added.Handle;
+
+            // The ticket is used only for a handle that exists, so a record that was not placed leaves it to the pusher.
+            if (Arrived.PushedTicket != 0)
+                SharedPush.Redeem(Emulator, Arrived.Object, Arrived.PushedTicket, Handle);
             return true;
+        }
+
+        internal static void Drop(WinSysHelper Helper, IHandleObject Object)
+        {
+            if (Object is WinFile File)
+            {
+                File.Pipe?.Dispose();
+                File.ReleaseFileStream();
+                File.ReleaseSharedPosition();
+            }
+            else if (Object is WinSection Section)
+            {
+                Helper.ReleaseSectionIfUnreferenced(Section);
+            }
         }
 
         // The record comes from another process, so it may only name pipes in this session.
