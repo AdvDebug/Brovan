@@ -23,7 +23,8 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
         private static bool IsLiveThread(BinaryEmulator Instance, uint ThreadId)
         {
-            return Instance.Threads.TryGetValue(ThreadId, out EmulatedThread Thread) && Thread.State != EmulatedThreadState.Terminated;
+            return Instance.WinHelper.IsTaskbarThread(ThreadId)
+                || Instance.Threads.TryGetValue(ThreadId, out EmulatedThread Thread) && Thread.State != EmulatedThreadState.Terminated;
         }
     }
 }

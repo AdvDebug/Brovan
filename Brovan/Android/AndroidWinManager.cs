@@ -696,7 +696,9 @@ namespace Brovan.Android
             }
 
             // Restack orders the layers, and Android focus belongs to the whole player.
-            public void Activate()
+            public bool IsForeground => false;
+
+            public void Activate(bool insists)
             {
             }
 

@@ -1506,7 +1506,10 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
 
         void SetShown(bool shown);
 
-        void Activate();
+        bool IsForeground { get; }
+
+        // Insists when the program may take the foreground from another process.
+        void Activate(bool insists);
 
         void SetLayeredAttributes(uint colorKey, byte alpha, uint flags);
 

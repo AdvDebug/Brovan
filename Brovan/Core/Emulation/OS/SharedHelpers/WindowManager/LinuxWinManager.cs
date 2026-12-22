@@ -3319,8 +3319,10 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                 X11.XFlush(_display);
             }
 
+            public bool IsForeground => false;
+
             // The window manager gives focus to managed windows only.
-            public void Activate()
+            public void Activate(bool insists)
             {
                 if (_shown && !OverrideRedirect)
                     _manager.RequestActivation(_window);

@@ -52,7 +52,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                     break;
 
                 case QUERY_WINDOW_FOREGROUND:
-                    Result = Instance.WinHelper.GetForegroundWindow() == Hwnd ? 1ul : 0ul;
+                    Result = Instance.WinHelper.GetDesktopForegroundWindow() == Hwnd ? 1ul : 0ul;
                     break;
 
             }

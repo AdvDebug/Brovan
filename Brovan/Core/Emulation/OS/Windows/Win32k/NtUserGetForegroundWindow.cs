@@ -7,7 +7,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         public NTSTATUS Handle(BinaryEmulator Instance)
         {
 
-            Instance.SetRawSyscallReturn(Instance.WinHelper.GetForegroundWindow());
+            Instance.SetRawSyscallReturn(Instance.WinHelper.GetDesktopForegroundWindow());
             return NTSTATUS.STATUS_SUCCESS;
         }
     }

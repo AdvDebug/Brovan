@@ -179,7 +179,7 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
         private List<TopLevelEntry> _dirtyTopLevels = new();
         private List<TopLevelEntry> _destroyedTopLevels = new();
         private ulong[] _pendingStacking;
-        private ulong? _pendingActivation;
+        private (ulong Window, bool Insists)? _pendingActivation;
 
         // GUI thread only. An orphaned host window outlived its guest window and goes when its last hold does.
         private readonly Dictionary<ulong, ITopLevelWindow> _hostWindows = new();
@@ -401,13 +401,13 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
             WakeGuiThread();
         }
 
-        public void RequestActivation(ulong window)
+        public void RequestActivation(ulong window, bool insists)
         {
             if (_disposed)
                 return;
 
             lock (_presentSync)
-                _pendingActivation = window;
+                _pendingActivation = (window, insists);
 
             WakeGuiThread();
         }
@@ -1313,7 +1313,7 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
         private bool ApplyPendingTopLevels()
         {
             ulong[] stacking;
-            ulong? activation;
+            (ulong Window, bool Insists)? activation;
 
             lock (_presentSync)
             {
@@ -1342,8 +1342,8 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
             if (stacking != null)
                 Restack(stacking);
 
-            if (activation is ulong target && _hostWindows.TryGetValue(target, out ITopLevelWindow active))
-                RunHostCall(active, static window => window.Activate());
+            if (activation is { } target && _hostWindows.TryGetValue(target.Window, out ITopLevelWindow active))
+                RunHostCall((active, target.Insists), static request => request.active.Activate(request.Insists));
 
             return true;
         }
@@ -1383,6 +1383,10 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
             if (entry.Host != null && HostDisplayMetrics.VirtualizesUnawareWindows && entry.Host.DpiAwareness != frame.DpiAwareness
                 && !entry.LayeredByUpdate && !_surfaceHolds.ContainsKey(entry.Host))
             {
+                // The next pass shows the new window first.
+                if (entry.Host.IsForeground)
+                    RequestActivation(entry.Window, true);
+
                 entry.Evicted = true;
                 DestroyHostWindow(entry);
             }

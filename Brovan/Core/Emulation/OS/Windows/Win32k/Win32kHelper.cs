@@ -458,6 +458,8 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
             // When a click on an icon of this process gave it the right to the foreground, or 0. A newer host focus ends it.
             public long ForegroundGrantTick;
+            // NT: gppiInputProvider. An input that changes nothing counts, and the input of the user does not end it.
+            public bool ProvidedInput;
 
             // The same time once the process has used the right.
             public long ForegroundTakenTick;
@@ -7423,7 +7425,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 return;
             }
 
-            if (!State.HostFocused)
+            if (!State.HostFocused && Instance.WinHelper.ForegroundWindow == 0)
                 return;
 
             State.HostFocused = false;
@@ -7449,9 +7451,14 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         // Another host process holds the foreground, so the guest cannot take it.
         internal static bool IsApplicationInBackground(BinaryEmulator Instance)
         {
-            Win32kState State = GetState(Instance);
-            return !State.HostFocused && State.ForegroundGrantTick == 0 && Instance.WinHelper.GetForegroundWindow() == 0;
+            return !GetState(Instance).HostFocused && Instance.WinHelper.GetForegroundWindow() == 0 && !MayTakeForeground(Instance);
         }
+
+        // NT: after a click on its icon in the notification area, after it sent input, or while the thread is attached to the one
+        // that has the foreground.
+        private static bool MayTakeForeground(BinaryEmulator Instance)
+            => GetState(Instance) is { } State && (State.ForegroundGrantTick != 0 || State.ProvidedInput)
+                || Instance.WinHelper.TaskbarHasForeground && SharesInputQueue(Instance, Instance.WinHelper.TaskbarWindow, (uint)Instance.CurrentThreadId);
 
         private static ulong MinimizedFlag(WinWindow Window) => Window.Minimized ? 0x10000UL : 0;
 
@@ -7471,6 +7478,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
             // NT: in the background the thread still activates its own windows, with inactive captions.
             bool Background = !FromHost && IsApplicationInBackground(Instance);
+            bool Insists = !FromHost && MayTakeForeground(Instance);
             if (Previous == Hwnd && (ApplicationActive || Background))
                 return;
 
@@ -7507,7 +7515,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             // The host drops an activation for a window its frame has not shown yet.
             Helper.PresentDesktop();
             if (!FromHost)
-                Helper.RequestHostActivation(Hwnd);
+                Helper.RequestHostActivation(Hwnd, Insists);
         }
 
         internal static void DeactivateApplication(BinaryEmulator Instance, bool FromHost)

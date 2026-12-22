@@ -1990,8 +1990,8 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                 ShowInState();
             }
 
-            // Foreground lock. Only the first activation can take the foreground from another process.
-            public void Activate()
+            // Foreground lock. Only the first activation, or a program that may do so, takes the foreground from another process.
+            public void Activate(bool insists)
             {
                 Enter();
 
@@ -1999,14 +1999,50 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                     return;
 
                 IntPtr foreground = GetForegroundWindow();
-                if (_activated && foreground != IntPtr.Zero && !_manager.IsHostWindow(foreground))
+                bool foreign = IsForeign(foreground);
+                if (_activated && foreign && !insists)
                     return;
 
                 _activated = true;
 
+                // NT lets the process that sent the last input take the foreground, also when that input does nothing.
+                if (foreign && insists)
+                    SendEmptyInput();
+
                 using (new GuestApplyScope(_manager))
                     SetForegroundWindow(_hwnd);
+
+                // It also lets a thread do so while it is attached to the thread that has the foreground.
+                foreground = GetForegroundWindow();
+                if (insists && IsForeign(foreground) && !IsHungAppWindow(foreground))
+                    ActivateAttached(GetWindowThreadProcessId(foreground, IntPtr.Zero));
+
+                // Without this the guest would wait for the loss of a foreground that it never had.
+                if (IsForeign(GetForegroundWindow()))
+                    ReportHostFocusLost();
             }
+
+            private static unsafe void SendEmptyInput()
+            {
+                // INPUT, a mouse input with no flags.
+                byte* input = stackalloc byte[40];
+                new Span<byte>(input, 40).Clear();
+                SendInput(1, input, IntPtr.Size == 8 ? 40 : 28);
+            }
+
+            private void ActivateAttached(uint holder)
+            {
+                if (holder == 0 || !AttachThreadInput(_manager._threadId, holder, true))
+                    return;
+
+                using (new GuestApplyScope(_manager))
+                    SetForegroundWindow(_hwnd);
+                AttachThreadInput(_manager._threadId, holder, false);
+            }
+
+            public bool IsForeground => _hwnd != IntPtr.Zero && GetForegroundWindow() == _hwnd;
+
+            private bool IsForeign(IntPtr foreground) => foreground != IntPtr.Zero && !_manager.IsHostWindow(foreground);
 
             public void SetLayeredAttributes(uint colorKey, byte alpha, uint flags)
             {
@@ -2902,6 +2938,20 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
 
         [DllImport("user32.dll")]
         private static extern IntPtr GetForegroundWindow();
+
+        [DllImport("user32.dll")]
+        private static extern uint GetWindowThreadProcessId(IntPtr hWnd, IntPtr lpdwProcessId);
+
+        [DllImport("user32.dll")]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool IsHungAppWindow(IntPtr hWnd);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern unsafe uint SendInput(uint cInputs, byte* pInputs, int cbSize);
+
+        [DllImport("user32.dll")]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, [MarshalAs(UnmanagedType.Bool)] bool fAttach);
 
         [DllImport("user32.dll")]
         [return: MarshalAs(UnmanagedType.Bool)]

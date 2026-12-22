@@ -8827,12 +8827,14 @@ namespace Brovan.Core.Emulation.OS.Windows
         // NT: the desktop window belongs to csrss, and the taskbar to explorer. GetWindow does not give them, so a call
         // refuses them unless it asks for them.
         private WinWindow DesktopRoot;
-        private WinWindow TaskbarWindow;
+        internal WinWindow TaskbarWindow { get; private set; }
         internal readonly Win32k.Taskbar Taskbar;
 
         internal ulong DesktopWindowHandle => EnsureUserDesktopWindowObject() != 0 ? DesktopRoot.Hwnd : 0;
 
         internal bool IsDesktopWindow(ulong Hwnd) => Hwnd != 0 && Hwnd == DesktopRoot?.Hwnd;
+
+        internal bool IsTaskbarThread(uint ThreadId) => ThreadId != 0 && ThreadId == TaskbarWindow?.OwnerThreadId;
 
         internal bool IsTaskbarWindow(ulong Hwnd) => Hwnd != 0 && Hwnd == TaskbarWindow?.Hwnd;
 
@@ -9944,6 +9946,15 @@ namespace Brovan.Core.Emulation.OS.Windows
             return Hwnd != 0 && WinWindows.TryGetValue(Hwnd, out WinWindow Window) && !Window.Destroyed ? Hwnd : 0;
         }
 
+        internal bool TaskbarHasForeground => GetForegroundWindow() == 0 && TaskbarWindow != null;
+
+        // NT answers with the window of whichever program has the foreground. The taskbar stands for every other program.
+        internal ulong GetDesktopForegroundWindow()
+        {
+            ulong Hwnd = GetForegroundWindow();
+            return Hwnd != 0 ? Hwnd : (TaskbarWindow ?? FindTaskbarWindow())?.Hwnd ?? 0;
+        }
+
         public WinWindow GetForegroundOrTopVisibleWindow() => GetWindow(GetForegroundWindow()) ?? GetWindow(GetTopVisibleWindow());
 
         public ulong GetTopVisibleWindow()
@@ -9996,10 +10007,10 @@ namespace Brovan.Core.Emulation.OS.Windows
             }
         }
 
-        public void RequestHostActivation(ulong Hwnd)
+        public void RequestHostActivation(ulong Hwnd, bool Insists)
         {
             if (UsesTopLevelHost)
-                ((GuiThreadManager)DesktopDisplay).RequestActivation(Hwnd);
+                ((GuiThreadManager)DesktopDisplay).RequestActivation(Hwnd, Insists);
         }
 
         public void EnqueueLayeredUpdate(ulong Hwnd, LayeredUpdate Update)
@@ -10057,13 +10068,20 @@ namespace Brovan.Core.Emulation.OS.Windows
             return false;
         }
 
+        private ulong PublishedForeground = ulong.MaxValue;
+
         public void PublishForegroundWindow()
         {
             ulong ServerInfo = EnsureUserServerInfo();
             if (ServerInfo == 0 || !TryGetForegroundWindowOffset(out int Offset))
                 return;
 
-            Emulator._emulator.WriteMemory(ServerInfo + (ulong)Offset, GetForegroundWindow(), 8);
+            ulong Foreground = GetForegroundWindow();
+            if (Foreground == PublishedForeground)
+                return;
+
+            PublishedForeground = Foreground;
+            Emulator._emulator.WriteMemory(ServerInfo + (ulong)Offset, GetDesktopForegroundWindow(), 8);
         }
 
         // Host geometry and host input belong to this window, not always the foreground one.
