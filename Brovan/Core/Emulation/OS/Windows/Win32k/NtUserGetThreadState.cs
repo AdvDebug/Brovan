@@ -6,6 +6,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
     internal class NtUserGetThreadState : IWinSyscall
     {
         private const uint ThreadStateCaptureWindow = 0x2;
+        private const uint ThreadStateMessageExtraInfo = 0x7;
         private const uint ThreadStateMessageTime = 0x9;
         private const uint ThreadStateWin32ThreadInfo = 0xE;
         private const ulong Win32ThreadInfoSlabSizeX64 = 0x2000;
@@ -36,6 +37,12 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             {
                 WindowsThreadState Reader = WinEmulatedThread.TryGetState(Instance.CurrentThread);
                 Instance.SetRawSyscallReturn(Reader == null ? 0 : (ulong)(long)(int)Reader.LastMessageTime);
+                return NTSTATUS.STATUS_SUCCESS;
+            }
+
+            if (Routine == ThreadStateMessageExtraInfo)
+            {
+                Instance.SetRawSyscallReturn(WinEmulatedThread.TryGetState(Instance.CurrentThread)?.MessageExtraInfo ?? 0);
                 return NTSTATUS.STATUS_SUCCESS;
             }
 

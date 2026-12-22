@@ -367,7 +367,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             Record.Type = RimTypeKeyboard;
             Record.Device = Devices[1].Handle;
             Record.MakeCode = (ushort)((LParam >> 16) & 0xFF);
-            Record.KeyFlags = (ushort)((Break ? RI_KEY_BREAK : 0) | ((LParam & (1UL << 24)) != 0 ? RI_KEY_E0 : 0));
+            Record.KeyFlags = (ushort)((Break ? RI_KEY_BREAK : 0) | (Win32kHelper.HasExtendedScanCode(LParam) ? RI_KEY_E0 : 0));
             Record.VKey = (ushort)WParam;
             Record.KeyMessage = Message;
             Post(Instance, State, Target != 0 ? Target : Foreground, ref Record);

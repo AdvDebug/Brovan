@@ -35,6 +35,11 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
 
             // The place revision of the guest request whose outcome this geometry is, or 0 when the host or the user made it.
             public uint Answers;
+
+            // Input that a program sends, with its own time and extra information.
+            public bool Injected;
+            public uint Time;
+            public ulong ExtraInfo;
         }
 
         // The guest request the calling host thread applies now.

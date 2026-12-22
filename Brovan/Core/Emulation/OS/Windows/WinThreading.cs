@@ -398,6 +398,8 @@ namespace Brovan.Core.Emulation.OS.Windows
         public int LastMessageX { get; set; }
         public int LastMessageY { get; set; }
         public uint LastMessageTime { get; set; }
+        internal ulong MessageExtraInfo { get; set; }
+        internal char PacketCharacter { get; set; }
 
         public Stack<WinUserCallbackFrame> UserCallbackFrames { get; set; } = new();
 

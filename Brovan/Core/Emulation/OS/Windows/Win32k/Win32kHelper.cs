@@ -42,9 +42,15 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         // Mouse input beyond the window that the host holds the pointer for.
         public readonly bool Outside;
 
+        public readonly ulong ExtraInfo;
+
+        // NT keeps this apart from the posted messages, which are read first.
+        public bool IsInputQueued => IsInput || Message == Win32kHelper.WM_INPUT;
+
         public Win32kMessage(ulong Hwnd, uint Message, ulong WParam, ulong LParam, uint Time, int X, int Y, uint TargetThreadId = 0, bool Notification = false,
-            bool IsInput = false, bool AsksHit = false, uint Serial = 0, bool Outside = false)
+            bool IsInput = false, bool AsksHit = false, uint Serial = 0, bool Outside = false, ulong ExtraInfo = 0)
         {
+            this.ExtraInfo = ExtraInfo;
             this.Outside = Outside;
             this.IsInput = IsInput;
             this.AsksHit = AsksHit;
@@ -147,7 +153,31 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         }
     }
 
-    internal static class Win32kHelper
+    internal sealed class Win32kMessageQueue
+    {
+        private readonly Queue<Win32kMessage> Messages = new();
+
+        public int Count => Messages.Count;
+
+        public int InputCount { get; private set; }
+
+        public void Enqueue(in Win32kMessage Message)
+        {
+            InputCount += Message.IsInputQueued ? 1 : 0;
+            Messages.Enqueue(Message);
+        }
+
+        public Win32kMessage Dequeue()
+        {
+            Win32kMessage Message = Messages.Dequeue();
+            InputCount -= Message.IsInputQueued ? 1 : 0;
+            return Message;
+        }
+
+        public Queue<Win32kMessage>.Enumerator GetEnumerator() => Messages.GetEnumerator();
+    }
+
+    internal static partial class Win32kHelper
     {
         private const uint EtoOpaque = ITextMetricsSupport.EtoOpaque;
         private const uint EtoClipped = ITextMetricsSupport.EtoClipped;
@@ -367,7 +397,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
         private sealed class Win32kState
         {
-            public readonly Queue<Win32kMessage> MessageQueue = new();
+            public readonly Win32kMessageQueue MessageQueue = new();
             public readonly List<Win32kTimer> Timers = new();
             public readonly Dictionary<ulong, Win32kCursorIcon> CursorIcons = new();
             public ulong NextWindowlessTimerId = 1;
@@ -426,8 +456,17 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             public readonly byte[] KeyDownMessage = new byte[256];
             public int KeysHeld;
 
+            // Alt was the last system key that went down. NT ends such an Alt key with WM_SYSKEYUP.
+            public bool AltAlone;
+
             // 0x80 held, 0x01 flips on every press. Mouse buttons live here too.
             public readonly byte[] KeyState = new byte[256];
+
+            // NT: the state of a message queue follows the input that was read from it, and KeyState the input that came.
+            public readonly byte[] ReadKeyState = new byte[256];
+            public bool KeyStateUnread;
+
+            public readonly Queue<PointerWarp> PointerWarps = new();
             public readonly byte[] KeyPressedSinceQuery = new byte[256];
 
             public readonly Dictionary<ulong, List<Win32kDeferredWindowPos>> DeferredWindowPositions = new();
@@ -2372,6 +2411,12 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         {
             if ((ScanCode & ScanCodeKeyUp) != 0 || Output.IsEmpty || KeyState.Length < KeyStateSize)
                 return 0;
+
+            if (VirtualKey == VkPacket)
+            {
+                Output[0] = WinEmulatedThread.GetState(Instance.CurrentThread).PacketCharacter;
+                return 1;
+            }
 
             if (Instance.WinHelper.TryTranslateHostKey(VirtualKey, ScanCode, KeyState, Output, out int Count))
                 return Count;
@@ -5015,7 +5060,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         private static void AddNotification(BinaryEmulator Instance, Win32kState State, ulong Hwnd, uint Message, ulong WParam, ulong LParam, bool WithoutSender,
             WinSentMessageReply Reply = null)
         {
-            Win32kMessage Notification = new Win32kMessage(Hwnd, Message, WParam, LParam, unchecked((uint)Instance.EmulatedTickCount64), State.CursorScreenX, State.CursorScreenY, 0, true);
+            Win32kMessage Notification = new Win32kMessage(Hwnd, Message, WParam, LParam, Instance.WinHelper.KuserSharedData.CurrentTickCount, State.CursorScreenX, State.CursorScreenY, 0, true);
 
             EmulatedThread Thread = Instance.CurrentThread;
             uint Sender = WithoutSender ? 0 : Thread?.ThreadId ?? 0;
@@ -5380,7 +5425,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
         private static void DropOvertakenNotifications(BinaryEmulator Instance, Win32kState State)
         {
-            Queue<Win32kMessage> Queue = State.MessageQueue;
+            Win32kMessageQueue Queue = State.MessageQueue;
             int Remaining = 0;
 
             for (int Count = Queue.Count; Count > 0; Count--)
@@ -5422,24 +5467,24 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             return PostMessage(Instance, GetState(Instance), 0, Message, WParam, LParam, TargetThreadId);
         }
 
-        private static void PostInput(BinaryEmulator Instance, Win32kState State, ulong Hwnd, uint Message, ulong WParam, ulong LParam, long HostTick, bool AsksHit,
-            bool Outside)
+        private static void PostInput(BinaryEmulator Instance, Win32kState State, ulong Hwnd, uint Message, ulong WParam, ulong LParam, in HostEventQueue.HostEvent Event,
+            bool AsksHit)
         {
             if (Instance.WinHelper.GetWindow(Hwnd) == null || Instance.WinHelper.IsDesktopWindow(Hwnd))
                 return;
 
-            long Age = Math.Max(Environment.TickCount64 - HostTick, 0);
-            uint Time = unchecked((uint)(Instance.EmulatedTickCount64 - Age));
+            long Age = Math.Max(Environment.TickCount64 - Event.Tick, 0);
+            uint Time = Event.Time != 0 ? Event.Time : unchecked(Instance.WinHelper.KuserSharedData.CurrentTickCount - (uint)Age);
             State.MessageQueue.Enqueue(new Win32kMessage(Hwnd, Message, WParam, LParam, Time, State.CursorScreenX, State.CursorScreenY,
-                IsInput: true, AsksHit: AsksHit, Serial: AsksHit ? ++State.LastInputSerial : 0, Outside: Outside));
-            State.HasOutsideInput |= Outside;
+                IsInput: true, AsksHit: AsksHit, Serial: AsksHit ? ++State.LastInputSerial : 0, Outside: Event.Outside, ExtraInfo: Event.ExtraInfo));
+            State.HasOutsideInput |= Event.Outside;
             NoteQueuedMessage(State, Message);
             Instance.WakeSignal.Bump();
         }
 
         private static bool PostMessage(BinaryEmulator Instance, Win32kState State, ulong Hwnd, uint Message, ulong WParam, ulong LParam, uint TargetThreadId = 0)
         {
-            uint Time = unchecked((uint)Instance.EmulatedTickCount64);
+            uint Time = Instance.WinHelper.KuserSharedData.CurrentTickCount;
             int X = State.CursorScreenX;
             int Y = State.CursorScreenY;
 
@@ -5704,36 +5749,32 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             if (State.HasOutsideInput)
                 SettleOutsideInput(Instance, State, ThreadId);
 
-            int Index = 0;
+            // NT reads posted messages before input (xxxRealInternalGetMessage).
+            int Index = -1;
+            int Position = 0;
+            Win32kMessage Found = default;
+            Message = default;
+            bool OnlyInput = State.MessageQueue.InputCount == State.MessageQueue.Count;
             foreach (Win32kMessage Candidate in State.MessageQueue)
             {
-                if ((GetQueuedMessageWakeBits(Candidate) & WakeMask) != 0
-                    && MatchesFilter(Instance, Message = Candidate.IsInput ? AsRead(Instance, State, Candidate) : Candidate, HwndFilter, MinMessage, MaxMessage, ThreadId))
+                if ((!Candidate.IsInputQueued || Index < 0) && (GetQueuedMessageWakeBits(Candidate) & WakeMask) != 0)
                 {
-                    if (Remove && !Message.AsksHit)
+                    Win32kMessage Read = Candidate.IsInput ? AsRead(Instance, State, Candidate, Remove) : Candidate;
+                    if (MatchesFilter(Instance, Read, HwndFilter, MinMessage, MaxMessage, ThreadId))
                     {
-                        RemoveMessageAt(State, Index);
-                        if (Candidate.IsInput)
-                            NoteClick(State, Candidate, Message);
-                        if (Candidate.Message == WM_INPUT)
-                            Win32kRawInput.NoteInputDelivered(Instance, (uint)Candidate.LParam);
-                        else if (Candidate.Message == WM_CLOSE)
-                            HostEventQueue.AnswerClose(Candidate.Hwnd);
+                        (Index, Found, Message) = (Position, Candidate, Read);
+                        if (OnlyInput || !Candidate.IsInputQueued)
+                            break;
                     }
-
-                    if (IsQueuedPointerInput(Candidate) && !Message.AsksHit)
-                    {
-                        bool InFrame = IsNonClientMouse(Message.Message);
-                        State.Track.MessageRead(Instance, Message, InFrame ? (ushort)Message.WParam : HtClient,
-                            Moves: Candidate.Message is WM_MOUSEMOVE or WM_MOUSEMOVE - NonClientMouseDelta);
-                        if (Remove)
-                            State.Track.Settle(Instance);
-                    }
-
-                    return true;
                 }
 
-                Index++;
+                Position++;
+            }
+
+            if (Index >= 0)
+            {
+                TakeMessage(Instance, State, Index, Found, Message, Remove);
+                return true;
             }
 
             // NT hands out WM_PAINT only when the queue is empty.
@@ -5784,6 +5825,35 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             return false;
         }
 
+        private static void TakeMessage(BinaryEmulator Instance, Win32kState State, int Index, in Win32kMessage Queued, in Win32kMessage Read, bool Remove)
+        {
+            if (Read.AsksHit)
+                return;
+
+            if (Remove)
+            {
+                RemoveMessageAt(State, Index);
+                if (Queued.IsInput)
+                {
+                    ReadKey(State, Queued);
+                    NoteClick(State, Queued, Read);
+                }
+
+                if (Queued.Message == WM_INPUT)
+                    Win32kRawInput.NoteInputDelivered(Instance, (uint)Queued.LParam);
+                else if (Queued.Message == WM_CLOSE)
+                    HostEventQueue.AnswerClose(Queued.Hwnd);
+            }
+
+            if (!IsQueuedPointerInput(Queued))
+                return;
+
+            State.Track.MessageRead(Instance, Read, IsNonClientMouse(Read.Message) ? (ushort)Read.WParam : HtClient,
+                Moves: Queued.Message is WM_MOUSEMOVE or WM_MOUSEMOVE - NonClientMouseDelta);
+            if (Remove)
+                State.Track.Settle(Instance);
+        }
+
         // NT holds the pointer for a capture only, and input that is read before can start one. So the first input that waits for
         // the reader is settled when it reads. Beyond the window it goes to another window of the program or to none.
         private static void SettleOutsideInput(BinaryEmulator Instance, Win32kState State, uint ThreadId)
@@ -5824,7 +5894,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 ulong Target = ResolveInputTarget(Instance, Under.Hwnd, Input.Message, ref LParam);
                 bool AsksHit = HasOwnHitTest(Instance, Under.Hwnd, Input.Message);
                 RemoveMessageAt(State, Index, new Win32kMessage(Target, Input.Message, Input.WParam, LParam, Input.Time, Input.X, Input.Y, IsInput: true,
-                    AsksHit: AsksHit, Serial: AsksHit ? ++State.LastInputSerial : 0));
+                    AsksHit: AsksHit, Serial: AsksHit ? ++State.LastInputSerial : 0, ExtraInfo: Input.ExtraInfo));
                 Instance.NoteScanPost();
                 Instance.WakeSignal.Bump();
             }
@@ -5841,7 +5911,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         }
 
         // NT: xxxScanSysQueue. The hit test, the double click and the filter are settled when the input is read.
-        private static Win32kMessage AsRead(BinaryEmulator Instance, Win32kState State, in Win32kMessage Input)
+        private static Win32kMessage AsRead(BinaryEmulator Instance, Win32kState State, in Win32kMessage Input, bool Remove)
         {
             WinWindow Window = Instance.WinHelper.GetWindow(Input.Hwnd);
             ulong Capture = GetInputCapture(Instance, Input, Window);
@@ -5850,7 +5920,10 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
             Win32kMessage Read = Capture != 0 && Capture != Input.Hwnd ? ApplyHit(Instance, Input, Capture, HtClient) : Input;
             uint Message = IsDoubleClick(Instance, State, Read) ? Read.Message + DoubleClickDelta : Read.Message;
-            return new Win32kMessage(Read.Hwnd, Message, Read.WParam, Read.LParam, Read.Time, Read.X, Read.Y, IsInput: true);
+
+            // NT: a message for the right Shift key loses its extended bit when it is removed (UpdateKeyStateForMessage).
+            ulong LParam = Remove && IsKeyMessage(Message) && (byte)Read.WParam == VkShift ? Read.LParam & ~(ulong)KeyLParamExtended : Read.LParam;
+            return new Win32kMessage(Read.Hwnd, Message, Read.WParam, LParam, Read.Time, Read.X, Read.Y, IsInput: true, ExtraInfo: Read.ExtraInfo);
         }
 
         private static ulong GetInputCapture(BinaryEmulator Instance, in Win32kMessage Input, WinWindow Window)
@@ -5999,7 +6072,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         internal static void AnswerHit(BinaryEmulator Instance, in Win32kMessage Input, ulong Hwnd, uint Hit)
         {
             Win32kState State = GetState(Instance);
-            Queue<Win32kMessage> Queue = State.MessageQueue;
+            Win32kMessageQueue Queue = State.MessageQueue;
             State.QueuedWakeBitsValid = false;
             int Count = Queue.Count;
             for (int i = 0; i < Count; i++)
@@ -6020,13 +6093,14 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             {
                 GetClientScreenOrigin(Instance, Hwnd, out int Left, out int Top);
                 return new Win32kMessage(Hwnd, Message.Message, Message.WParam, HostEventQueue.MakeLParam(Message.X - Left, Message.Y - Top), Message.Time,
-                    Message.X, Message.Y, IsInput: true, Serial: Message.Serial);
+                    Message.X, Message.Y, IsInput: true, Serial: Message.Serial, ExtraInfo: Message.ExtraInfo);
             }
 
             // The high word of an X button message names the button.
             bool NamesButton = Message.Message is WM_XBUTTONDOWN or WM_XBUTTONUP;
             return new Win32kMessage(Hwnd, Message.Message - NonClientMouseDelta, (NamesButton ? Message.WParam & 0xFFFF0000 : 0) | (ushort)Hit,
-                HostEventQueue.MakeLParam(Message.X, Message.Y), Message.Time, Message.X, Message.Y, IsInput: true, Serial: Message.Serial);
+                HostEventQueue.MakeLParam(Message.X, Message.Y), Message.Time, Message.X, Message.Y, IsInput: true, Serial: Message.Serial,
+                ExtraInfo: Message.ExtraInfo);
         }
 
         private static Win32kMessage AsSentPosted(in Win32kMessage Message)
@@ -6037,7 +6111,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
         private static Win32kMessage SynthesizeMessage(BinaryEmulator Instance, Win32kState State, ulong Hwnd, uint Message, ulong WParam, ulong LParam)
         {
-            return new Win32kMessage(Hwnd, Message, WParam, LParam, unchecked((uint)Instance.EmulatedTickCount64), State.CursorScreenX, State.CursorScreenY);
+            return new Win32kMessage(Hwnd, Message, WParam, LParam, Instance.WinHelper.KuserSharedData.CurrentTickCount, State.CursorScreenX, State.CursorScreenY);
         }
 
         private static bool MessageInFilter(uint Message, uint MinMessage, uint MaxMessage)
@@ -6321,13 +6395,22 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             if (Address == 0 || !Instance.IsRegionMapped(Address, (uint)Size))
                 return false;
 
+            // NT: the thread keeps the character of a packet key for TranslateMessage, and the program sees only the key.
+            ulong WParam = Message.WParam;
+            if (Message.IsInput && Message.Message is >= WM_KEYDOWN and <= WM_SYSKEYUP && (byte)WParam == VkPacket)
+            {
+                if (Reader != null)
+                    Reader.PacketCharacter = (char)(WParam >> 16);
+                WParam = VkPacket;
+            }
+
             Span<byte> Buffer = Instance.WinHelper.Shared.GetSpan((ulong)Size);
             Buffer.Clear();
             if (Wide)
             {
                 BinaryPrimitives.WriteUInt64LittleEndian(Buffer.Slice(0x00, 8), Message.Hwnd);
                 BinaryPrimitives.WriteUInt32LittleEndian(Buffer.Slice(0x08, 4), Message.Message);
-                BinaryPrimitives.WriteUInt64LittleEndian(Buffer.Slice(0x10, 8), Message.WParam);
+                BinaryPrimitives.WriteUInt64LittleEndian(Buffer.Slice(0x10, 8), WParam);
                 BinaryPrimitives.WriteUInt64LittleEndian(Buffer.Slice(0x18, 8), Message.LParam);
                 BinaryPrimitives.WriteUInt32LittleEndian(Buffer.Slice(0x20, 4), Message.Time);
                 BinaryPrimitives.WriteInt32LittleEndian(Buffer.Slice(0x24, 4), Message.X);
@@ -6337,7 +6420,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             {
                 BinaryPrimitives.WriteUInt32LittleEndian(Buffer.Slice(0x00, 4), (uint)Message.Hwnd);
                 BinaryPrimitives.WriteUInt32LittleEndian(Buffer.Slice(0x04, 4), Message.Message);
-                BinaryPrimitives.WriteUInt32LittleEndian(Buffer.Slice(0x08, 4), (uint)Message.WParam);
+                BinaryPrimitives.WriteUInt32LittleEndian(Buffer.Slice(0x08, 4), (uint)WParam);
                 BinaryPrimitives.WriteUInt32LittleEndian(Buffer.Slice(0x0C, 4), (uint)Message.LParam);
                 BinaryPrimitives.WriteUInt32LittleEndian(Buffer.Slice(0x10, 4), Message.Time);
                 BinaryPrimitives.WriteInt32LittleEndian(Buffer.Slice(0x14, 4), Message.X);
@@ -6352,6 +6435,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 Reader.LastMessageX = Message.X;
                 Reader.LastMessageY = Message.Y;
                 Reader.LastMessageTime = Message.Time;
+                Reader.MessageExtraInfo = Message.ExtraInfo;
             }
 
             return true;
@@ -6781,95 +6865,107 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 if (!HostEventQueue.TryDequeue(out HostEventQueue.HostEvent Event))
                     break;
 
-                uint Message = Event.Message;
-                ulong WParam = Event.WParam;
-                ulong LParam = Event.LParam;
-                ulong Source = Event.Window;
-                bool SourceGone = Source != 0 && Instance.WinHelper.GetWindow(Source) == null;
-
-                // Host focus belongs to the application, so it counts even when its window is gone.
-                if (Message == WM_SETFOCUS || Message == WM_KILLFOCUS)
-                {
-                    ApplyHostFocus(Instance, State, SourceGone ? 0 : Source, Message == WM_SETFOCUS);
-                    continue;
-                }
-
-                if (SourceGone)
-                    continue;
-
-                if (Event.Answers != 0 && Instance.WinHelper.GetWindow(Source) is { } Asker
-                    && Event.Answers < (Message == WM_SIZE ? Asker.SizeRevision : Asker.MoveRevision))
-                {
-                    // The host can hold what it refused, so it is told the place of the guest again.
-                    Present = true;
-                    continue;
-                }
-
-                ulong Root = Source != 0 ? Source : Presented;
-                if (Event.ScreenPoint && !TryRouteScreenPointer(Instance, in Event, ref Root))
-                    continue;
-
-                if (Message == HostEventQueue.PointerLeft)
-                {
-                    State.Track.PointerLeft(Instance, Root);
-                    continue;
-                }
-
-                if (Message == HostEventQueue.RawMouseMotion)
-                {
-                    ulong RawTarget = Instance.WinHelper.GetForegroundWindow();
-                    Win32kRawInput.DeliverHostRawMouse(Instance, RawTarget != 0 ? RawTarget : Root, unchecked((int)(uint)WParam), unchecked((int)(uint)LParam));
-                    continue;
-                }
-
-                TrackKeyState(State, Message, WParam, LParam);
-
-                if (IsPointerInput(Message))
-                {
-                    State.Track.PointerIn(Root);
-                    LParam = TrackHostPointer(Instance, State, Root, in Event);
-
-                    if (State.CursorHiddenWhileTyping)
-                    {
-                        State.CursorHiddenWhileTyping = false;
-                        ApplyCursorVisibility(Instance, State);
-                    }
-                }
-                else if (Message == WM_SIZE || Message == WM_MOVE)
-                {
-                    bool Changed = Message == WM_SIZE
-                        ? ApplyHostResize(Instance, Root, WParam, LParam)
-                        : ApplyHostMove(Instance, Root, WParam, LParam);
-
-                    if (Changed)
-                        QueueWindowPosChanged(Instance, State, Root, Message == WM_SIZE ? SwpNoMove | SwpNoClientMove : SwpNoSize | SwpNoClientSize);
-
-                    Present = true;
-
-                    // NT delivers WM_SIZE and WM_MOVE from DefWindowProc's answer to WM_WINDOWPOSCHANGED.
-                    if (Changed)
-                        continue;
-                }
-
-                if (Win32kRawInput.DeliverHostEvent(Instance, Root, Message, WParam, LParam))
-                {
-                    if (TryRouteNonClient(Instance, State, Root, Message))
-                    {
-                        State.Track.PointerLeft(Instance, Root);
-                        continue;
-                    }
-
-                    ulong Target = ResolveInputTarget(Instance, Root, Message, ref LParam);
-                    PostInput(Instance, State, Target, Message, WParam, LParam, Event.Tick, !Event.Outside && HasOwnHitTest(Instance, Root, Message),
-                        Event.Outside);
-
-                    if (State.MouseInPointer && (!Event.Outside || GetCaptureWindow(Instance) != 0))
-                        PostPointerMessage(Instance, State, Target, Message, WParam);
-                }
+                SettleKeyState(State);
+                DeliverHostEvent(Instance, State, in Event, Presented, ref Present);
             }
 
             if (Present)
                 Instance.WinHelper.PresentDesktop();
+        }
+
+        private static void DeliverHostEvent(BinaryEmulator Instance, Win32kState State, in HostEventQueue.HostEvent Event, ulong Presented, ref bool Present)
+        {
+            uint Message = Event.Message;
+            ulong WParam = Event.WParam;
+            ulong LParam = Event.LParam;
+            ulong Source = Event.Window;
+            bool SourceGone = Source != 0 && Instance.WinHelper.GetWindow(Source) == null;
+
+            // Host focus belongs to the application, so it counts even when its window is gone.
+            if (Message == WM_SETFOCUS || Message == WM_KILLFOCUS)
+            {
+                ApplyHostFocus(Instance, State, SourceGone ? 0 : Source, Message == WM_SETFOCUS);
+                return;
+            }
+
+            if (SourceGone)
+                return;
+
+            if (Event.Answers != 0 && Instance.WinHelper.GetWindow(Source) is { } Asker
+                && Event.Answers < (Message == WM_SIZE ? Asker.SizeRevision : Asker.MoveRevision))
+            {
+                // The host can hold what it refused, so it is told the place of the guest again.
+                Present = true;
+                return;
+            }
+
+            ulong Root = Source != 0 ? Source : Presented;
+            if (Event.ScreenPoint && !TryRouteScreenPointer(Instance, in Event, ref Root))
+                return;
+
+            if (Message == HostEventQueue.PointerLeft)
+            {
+                State.Track.PointerLeft(Instance, Root);
+                return;
+            }
+
+            if (Message == HostEventQueue.RawMouseMotion)
+            {
+                ulong RawTarget = Instance.WinHelper.GetForegroundWindow();
+                Win32kRawInput.DeliverHostRawMouse(Instance, RawTarget != 0 ? RawTarget : Root, unchecked((int)(uint)WParam), unchecked((int)(uint)LParam));
+                return;
+            }
+
+            if (Message == WM_MOUSEMOVE && !Event.Injected && TakeWarpEcho(Instance, State, Root, in Event))
+                return;
+
+            // The host has cleared the extended bit of its right Shift key.
+            if (IsKeyMessage(Message) && (byte)WParam == VkShift && (byte)(LParam >> 16) == RightShiftScanCode)
+                LParam |= KeyLParamExtended;
+
+            TrackKeyState(State, Message, WParam, LParam);
+
+            if (IsPointerInput(Message))
+            {
+                State.Track.PointerIn(Root);
+                LParam = TrackHostPointer(Instance, State, Root, in Event);
+
+                if (State.CursorHiddenWhileTyping)
+                {
+                    State.CursorHiddenWhileTyping = false;
+                    ApplyCursorVisibility(Instance, State);
+                }
+            }
+            else if (Message == WM_SIZE || Message == WM_MOVE)
+            {
+                bool Changed = Message == WM_SIZE
+                    ? ApplyHostResize(Instance, Root, WParam, LParam)
+                    : ApplyHostMove(Instance, Root, WParam, LParam);
+
+                if (Changed)
+                    QueueWindowPosChanged(Instance, State, Root, Message == WM_SIZE ? SwpNoMove | SwpNoClientMove : SwpNoSize | SwpNoClientSize);
+
+                Present = true;
+
+                // NT delivers WM_SIZE and WM_MOVE from DefWindowProc's answer to WM_WINDOWPOSCHANGED.
+                if (Changed)
+                    return;
+            }
+
+            if (Win32kRawInput.DeliverHostEvent(Instance, Root, Message, WParam, LParam))
+            {
+                if (TryRouteNonClient(Instance, State, Root, Message))
+                {
+                    State.Track.PointerLeft(Instance, Root);
+                    return;
+                }
+
+                ulong Target = ResolveInputTarget(Instance, Root, Message, ref LParam);
+                PostInput(Instance, State, Target, Message, WParam, LParam, in Event, !Event.Outside && HasOwnHitTest(Instance, Root, Message));
+
+                if (State.MouseInPointer && (!Event.Outside || GetCaptureWindow(Instance) != 0))
+                    PostPointerMessage(Instance, State, Target, Message, WParam, in Event);
+            }
         }
 
         // NT gives pointer input to the capture window wherever the point is, but wheel input to the window under the
@@ -6905,16 +7001,19 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         // the area it shows, the client area and the non-client area the guest draws.
         private static ulong TrackHostPointer(BinaryEmulator Instance, Win32kState State, ulong Root, in HostEventQueue.HostEvent Event)
         {
-            WinWindow RootWindow = Instance.WinHelper.GetWindow(Root);
-            GetClientOrigin(Instance, RootWindow, out int GuestX, out int GuestY);
-            GetContentOrigin(Instance, RootWindow, out int ContentX, out int ContentY);
+            GetClientOrigin(Instance, Instance.WinHelper.GetWindow(Root), out int GuestX, out int GuestY);
+            (State.CursorScreenX, State.CursorScreenY) = HostPointOnScreen(Instance, Root, in Event);
+            return HostEventQueue.MakeLParam(State.CursorScreenX - GuestX, State.CursorScreenY - GuestY);
+        }
 
-            int ScreenX = (short)(Event.LParam & 0xFFFF) + (Event.HasOrigin ? Event.OriginX : ContentX);
-            int ScreenY = (short)((Event.LParam >> 16) & 0xFFFF) + (Event.HasOrigin ? Event.OriginY : ContentY);
-            State.CursorScreenX = ScreenX;
-            State.CursorScreenY = ScreenY;
+        private static (int X, int Y) HostPointOnScreen(BinaryEmulator Instance, ulong Root, in HostEventQueue.HostEvent Event)
+        {
+            int OriginX = Event.OriginX;
+            int OriginY = Event.OriginY;
+            if (!Event.HasOrigin)
+                GetContentOrigin(Instance, Instance.WinHelper.GetWindow(Root), out OriginX, out OriginY);
 
-            return HostEventQueue.MakeLParam(ScreenX - GuestX, ScreenY - GuestY);
+            return ((short)(Event.LParam & 0xFFFF) + OriginX, (short)((Event.LParam >> 16) & 0xFFFF) + OriginY);
         }
 
         // NT posts non-client mouse messages with the hit code and the screen point. Only the menu bar has a handler, so a
@@ -6977,45 +7076,59 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         private const byte VkXButton1 = 0x05;
         private const uint KeyLParamExtended = 0x01000000;
 
+        private static bool IsKeyMessage(uint Message) => Message is WM_KEYDOWN or WM_KEYUP or WM_SYSKEYDOWN or WM_SYSKEYUP;
+
+        private static byte ChangedKey(uint Message, ulong WParam, out bool Down)
+        {
+            if (IsNonClientMouse(Message))
+                Message += NonClientMouseDelta;
+
+            Down = Message is WM_KEYDOWN or WM_SYSKEYDOWN or WM_LBUTTONDOWN or WM_RBUTTONDOWN or WM_MBUTTONDOWN or WM_XBUTTONDOWN;
+            return Message switch
+            {
+                WM_KEYDOWN or WM_KEYUP or WM_SYSKEYDOWN or WM_SYSKEYUP => (byte)WParam,
+                WM_LBUTTONDOWN or WM_LBUTTONUP => VkLButton,
+                WM_RBUTTONDOWN or WM_RBUTTONUP => VkRButton,
+                WM_MBUTTONDOWN or WM_MBUTTONUP => VkMButton,
+                WM_XBUTTONDOWN or WM_XBUTTONUP => XButtonKey(WParam),
+                _ => 0,
+            };
+        }
+
         private static void TrackKeyState(Win32kState State, uint Message, ulong WParam, ulong LParam)
         {
-            switch (Message)
-            {
-                case WM_KEYDOWN:
-                case WM_SYSKEYDOWN:
-                {
-                    byte Vk = (byte)WParam;
-                    if (State.KeyDownMessage[Vk] == 0)
-                        State.KeysHeld++;
+            byte Key = ChangedKey(Message, WParam, out bool Down);
+            ChangeKey(State, Key, LParam, Down);
+            if (!IsKeyMessage(Message))
+                return;
 
-                    State.KeyDownMessage[Vk] = (byte)(Message == WM_SYSKEYDOWN ? 2 : 1);
-                    SetKeyDown(State, Vk, true);
-                    SetKeyDown(State, SideKey(Vk, LParam), true);
-                    return;
-                }
+            byte Previous = State.KeyDownMessage[Key];
+            byte Held = !IsKeyDown(State, Key) ? (byte)0 : !Down ? Previous : Message == WM_SYSKEYDOWN ? (byte)2 : (byte)1;
+            State.KeysHeld += (Held != 0 ? 1 : 0) - (Previous != 0 ? 1 : 0);
+            State.KeyDownMessage[Key] = Held;
+        }
 
-                case WM_KEYUP:
-                case WM_SYSKEYUP:
-                {
-                    byte Vk = (byte)WParam;
-                    if (State.KeyDownMessage[Vk] != 0)
-                        State.KeysHeld--;
+        private static void ChangeKey(Win32kState State, byte Key, ulong LParam, bool Down)
+        {
+            SetKeyDown(State.KeyState, Key, LParam, Down, State.KeyPressedSinceQuery);
+            State.KeyStateUnread = true;
+        }
 
-                    State.KeyDownMessage[Vk] = 0;
-                    SetKeyDown(State, Vk, false);
-                    SetKeyDown(State, SideKey(Vk, LParam), false);
-                    return;
-                }
+        private static void ReadKey(Win32kState State, in Win32kMessage Message)
+        {
+            byte Key = ChangedKey(Message.Message, Message.WParam, out bool Down);
+            SetKeyDown(State.ReadKeyState, Key, Message.LParam, Down);
+        }
 
-                case WM_LBUTTONDOWN: SetKeyDown(State, VkLButton, true); return;
-                case WM_LBUTTONUP: SetKeyDown(State, VkLButton, false); return;
-                case WM_RBUTTONDOWN: SetKeyDown(State, VkRButton, true); return;
-                case WM_RBUTTONUP: SetKeyDown(State, VkRButton, false); return;
-                case WM_MBUTTONDOWN: SetKeyDown(State, VkMButton, true); return;
-                case WM_MBUTTONUP: SetKeyDown(State, VkMButton, false); return;
-                case WM_XBUTTONDOWN: SetKeyDown(State, XButtonKey(WParam), true); return;
-                case WM_XBUTTONUP: SetKeyDown(State, XButtonKey(WParam), false); return;
-            }
+        // Some input changes a key and is never read. NT posts such a change to the input queue (PostUpdateKeyStateEvent),
+        // here it is taken over once all input before it has been read. Called before the next change and before a read.
+        private static void SettleKeyState(Win32kState State)
+        {
+            if (!State.KeyStateUnread || State.MessageQueue.InputCount != 0)
+                return;
+
+            State.KeyState.AsSpan().CopyTo(State.ReadKeyState);
+            State.KeyStateUnread = false;
         }
 
         private static byte XButtonKey(ulong WParam)
@@ -7023,49 +7136,44 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             return (byte)(VkXButton1 + (((WParam >> 16) & 0xFFFF) == 2 ? 1 : 0));
         }
 
-        // WM_KEYDOWN names the unsided modifier. win32k also holds the side the scan code names.
-        private static byte SideKey(byte Vk, ulong LParam)
+        // The keyboard table gives the right Shift key the extended bit, but its scan code has no prefix.
+        internal static bool HasExtendedScanCode(ulong LParam)
+            => (LParam & KeyLParamExtended) != 0 && (byte)(LParam >> 16) != RightShiftScanCode;
+
+        // NT: the extended bit names the side of a modifier, and the unsided key stays down while the other side is held
+        // (UpdateKeyStateForMessage, xxxUpdateGlobalsAndSendKeyEvent).
+        private static void SetKeyDown(byte[] Keys, byte Key, ulong LParam, bool Down, byte[] Pressed = null)
         {
-            byte ScanCode = (byte)((LParam >> 16) & 0xFF);
-            bool Extended = (LParam & KeyLParamExtended) != 0;
-
-            for (int i = 0; i < KeyMappings.Length; i++)
+            if (Key is VkShift or VkControl or VkMenu)
             {
-                Win32kKeyMapping Mapping = KeyMappings[i];
-                if (Mapping.ScanCode != ScanCode || Mapping.Extended != Extended || Mapping.VirtualKey != Vk)
-                    continue;
-
-                return Mapping.SidedVirtualKey == Vk ? (byte)0 : Mapping.SidedVirtualKey;
+                int Side = VkLShift + (Key - VkShift) * 2 + ((LParam & KeyLParamExtended) != 0 ? 1 : 0);
+                SetKeyDown(Keys, (byte)Side, Down, Pressed);
+                if (!Down && (Keys[Side ^ 1] & KeyStateDown) != 0)
+                    return;
             }
 
-            return 0;
+            SetKeyDown(Keys, Key, Down, Pressed);
         }
 
-        private static void SetKeyDown(Win32kState State, byte Vk, bool Down)
+        private static void SetKeyDown(byte[] Keys, byte Key, bool Down, byte[] Pressed)
         {
-            if (Vk == 0)
+            byte Previous = Keys[Key];
+            if (Key == 0 || (Down && (Previous & KeyStateDown) != 0))
                 return;
 
-            byte Previous = State.KeyState[Vk];
-            if (!Down)
-            {
-                State.KeyState[Vk] = (byte)(Previous & 0x01);
-                return;
-            }
-
-            if ((Previous & 0x80) != 0)
-                return;
-
-            State.KeyState[Vk] = (byte)(0x80 | ((Previous & 0x01) ^ 0x01));
-            State.KeyPressedSinceQuery[Vk] = 1;
+            Keys[Key] = (byte)(Down ? KeyStateDown | ((Previous & KeyStateToggled) ^ KeyStateToggled) : Previous & KeyStateToggled);
+            if (Down && Pressed != null)
+                Pressed[Key] = 1;
         }
 
         internal static ulong GetKeyState(BinaryEmulator Instance, byte Vk)
         {
             DrainHostEvents(Instance);
 
-            byte Value = GetState(Instance).KeyState[Vk];
-            
+            Win32kState State = GetState(Instance);
+            SettleKeyState(State);
+            byte Value = State.ReadKeyState[Vk];
+
             // A held key reads 0xFF80, matching what user32 builds from its own cache.
             return (ulong)(((Value & 0x80) != 0 ? 0xFF80 : 0) | (Value & 0x01));
         }
@@ -7109,7 +7217,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         private const uint PointerChangeThirdUp = 6;
 
         // While mouse-in-pointer is on, Windows raises both messages.
-        private static void PostPointerMessage(BinaryEmulator Instance, Win32kState State, ulong Target, uint Message, ulong WParam)
+        private static void PostPointerMessage(BinaryEmulator Instance, Win32kState State, ulong Target, uint Message, ulong WParam, in HostEventQueue.HostEvent Event)
         {
             uint PointerMessage;
             uint Change = PointerChangeNone;
@@ -7181,7 +7289,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
             ulong PointerWParam = PointerIdMouse | ((ulong)(ushort)(Flags & 0xFFFF) << 16);
             ulong PointerLParam = (ulong)(uint)((State.PointerScreenY << 16) | (State.PointerScreenX & 0xFFFF));
-            PostMessage(Instance, Target, PointerMessage, PointerWParam, PointerLParam);
+            PostInput(Instance, State, Target, PointerMessage, PointerWParam, PointerLParam, in Event, AsksHit: false);
         }
 
         internal static bool TryWritePointerInfo(BinaryEmulator Instance, uint PointerId, Span<byte> Buffer)
@@ -7201,9 +7309,9 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             BinaryPrimitives.WriteInt32LittleEndian(Buffer.Slice(0x24, 4), State.PointerScreenY);
             BinaryPrimitives.WriteInt32LittleEndian(Buffer.Slice(0x30, 4), State.PointerScreenX);
             BinaryPrimitives.WriteInt32LittleEndian(Buffer.Slice(0x34, 4), State.PointerScreenY);
-            BinaryPrimitives.WriteUInt32LittleEndian(Buffer.Slice(0x40, 4), (uint)Environment.TickCount);
+            BinaryPrimitives.WriteUInt32LittleEndian(Buffer.Slice(0x40, 4), Instance.WinHelper.KuserSharedData.CurrentTickCount);
             BinaryPrimitives.WriteUInt32LittleEndian(Buffer.Slice(0x44, 4), 1);
-            BinaryPrimitives.WriteUInt64LittleEndian(Buffer.Slice(0x50, 8), (ulong)System.Diagnostics.Stopwatch.GetTimestamp());
+            BinaryPrimitives.WriteUInt64LittleEndian(Buffer.Slice(0x50, 8), Instance.GetEmulatedPerformanceCounter());
             BinaryPrimitives.WriteUInt32LittleEndian(Buffer.Slice(0x58, 4), State.PointerButtonChange);
             return true;
         }
@@ -7217,7 +7325,9 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         {
             DrainHostEvents(Instance);
 
-            GetState(Instance).KeyState.AsSpan().CopyTo(Destination);
+            Win32kState State = GetState(Instance);
+            SettleKeyState(State);
+            State.ReadKeyState.AsSpan().CopyTo(Destination);
         }
 
         // A key released while the window is not focused reports no key up, so held keys are released here.
@@ -7437,16 +7547,23 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             for (int i = 0; i < MouseButtonReleases.Length; i++)
             {
                 (byte Vk, uint Message) = MouseButtonReleases[i];
-                if ((State.KeyState[Vk] & 0x80) == 0)
+                if (!IsKeyDown(State, Vk))
                     continue;
 
-                SetKeyDown(State, Vk, false);
+                ChangeKey(State, Vk, 0, false);
 
                 ulong WParam = Message == WM_XBUTTONUP ? (ulong)(Vk - VkXButton1 + 1) << 16 : 0;
                 ulong LParam = Position;
                 if (Win32kRawInput.DeliverHostEvent(Instance, Foreground, Message, WParam, LParam))
-                    PostMessage(Instance, ResolveInputTarget(Instance, Foreground, Message, ref LParam), Message, WParam, LParam);
+                    PostRelease(Instance, State, ResolveInputTarget(Instance, Foreground, Message, ref LParam), Message, WParam, LParam);
             }
+        }
+
+        // The releases go behind the presses that are not read yet.
+        private static void PostRelease(BinaryEmulator Instance, Win32kState State, ulong Target, uint Message, ulong WParam, ulong LParam)
+        {
+            HostEventQueue.HostEvent Event = new HostEventQueue.HostEvent { Tick = Environment.TickCount64 };
+            PostInput(Instance, State, Target, Message, WParam, LParam, in Event, AsksHit: false);
         }
 
         private static void ReleaseHeldKeys(BinaryEmulator Instance, Win32kState State, ulong Foreground)
@@ -7455,7 +7572,8 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
             // A deactivated queue holds nothing down, key up posted or not.
             for (int Vk = 0; Vk < State.KeyState.Length; Vk++)
-                State.KeyState[Vk] &= 0x01;
+                State.KeyState[Vk] &= KeyStateToggled;
+            State.KeyStateUnread = true;
 
             if (State.KeysHeld == 0)
                 return;
@@ -7474,7 +7592,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
                 ulong LParam = ReleaseLParam;
                 if (Win32kRawInput.DeliverHostEvent(Instance, Foreground, Message, (ulong)Vk, LParam))
-                    PostMessage(Instance, ResolveInputTarget(Instance, Foreground, Message, ref LParam), Message, (ulong)Vk, LParam);
+                    PostRelease(Instance, State, ResolveInputTarget(Instance, Foreground, Message, ref LParam), Message, (ulong)Vk, LParam);
             }
         }
 
@@ -7575,7 +7693,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         internal static void DropRawInputMessages(BinaryEmulator Instance, uint LastHandle)
         {
             Win32kState State = GetState(Instance);
-            Queue<Win32kMessage> Queue = State.MessageQueue;
+            Win32kMessageQueue Queue = State.MessageQueue;
             int Count = Queue.Count;
             if (Count == 0)
                 return;
@@ -8884,7 +9002,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
             // NT: one system cursor, which also moves over other programs.
             Win32kState State = GetState(Instance);
-            if (Win32kDpi.TryGetHostCursorPosition(Instance, out int HostX, out int HostY))
+            if (!HasPointerWarp(State) && Win32kDpi.TryGetHostCursorPosition(Instance, out int HostX, out int HostY))
             {
                 State.CursorScreenX = HostX;
                 State.CursorScreenY = HostY;
@@ -8946,7 +9064,11 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         internal static void SetCursorPosition(BinaryEmulator Instance, int X, int Y)
         {
             DrainHostEvents(Instance);
+            WarpPointer(Instance, X, Y, Injected: false);
+        }
 
+        private static void WarpPointer(BinaryEmulator Instance, int X, int Y, bool Injected)
+        {
             WinWindow Foreground = Instance.WinHelper.GetForegroundOrTopVisibleWindow();
             GetClientOrigin(Instance, Foreground, out int OriginX, out int OriginY);
             int ClientX = X - OriginX;
@@ -8955,6 +9077,10 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             Win32kState State = GetState(Instance);
             State.CursorScreenX = X;
             State.CursorScreenY = Y;
+
+            // A host without a pointer moves nothing and reports nothing.
+            if (Win32kDpi.TryGetHostCursorPosition(Instance, out _, out _))
+                NotePointerWarp(State, X, Y, Injected);
 
             Instance.WinHelper.WarpHostCursor(Foreground?.Hwnd ?? 0, ClientX, ClientY);
             Win32kRawInput.ResetPointerBaseline(Instance, ClientX, ClientY);
@@ -10842,7 +10968,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             if (!States.TryGetValue(Instance, out Win32kState State) || State.MessageQueue.Count == 0)
                 return;
 
-            Queue<Win32kMessage> Queue = State.MessageQueue;
+            Win32kMessageQueue Queue = State.MessageQueue;
             for (int Count = Queue.Count; Count > 0; Count--)
             {
                 Win32kMessage Message = Queue.Dequeue();
@@ -10903,7 +11029,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
         private static void RemoveMessageAt(Win32kState State, int Index, Win32kMessage? Replacement = null)
         {
-            Queue<Win32kMessage> Queue = State.MessageQueue;
+            Win32kMessageQueue Queue = State.MessageQueue;
             State.QueuedWakeBitsValid = false;
 
             if (Index == 0 && Replacement == null)

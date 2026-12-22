@@ -876,6 +876,8 @@ namespace Brovan.Core.Emulation.OS.Windows
         // Both count 100 ns units since the host started.
         internal ulong CurrentInterruptTime => Emulator.GetEmulatedPerformanceCounter();
 
+        internal uint CurrentTickCount => (uint)((CurrentInterruptTime / HundredNsPerDefaultTick * TickCountMultiplier) >> 24);
+
         private void ComputeDynamicFields(out ulong SystemTime, out ulong InterruptTime, out ulong TickCountQuad)
         {
             SystemTime = unchecked((ulong)Emulator.GetEmulatedSystemTimeFileTimeUtc());
