@@ -44,6 +44,9 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         internal virtual bool AlwaysPends => false;
 
+        // NT waits inside the call on a synchronous file.
+        internal virtual bool WaitsInCall => File.Synchronous;
+
         protected virtual void Ended()
         {
         }
@@ -204,7 +207,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             Spare.Push(Watched);
         }
 
-        // NT waits inside the call on a synchronous file, so the calling thread parks until the request ends.
+        // The calling thread parks until a request ends that waits inside the call.
         internal NTSTATUS Submit(BinaryEmulator Instance, PendingIoRequest Request)
         {
             Request.File.StartRequest();
@@ -252,7 +255,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             Add(Instance, Request, Before);
 
-            if (Request.File.Synchronous)
+            if (Request.WaitsInCall)
                 Instance.WinHelper.ParkForIoRequest(Request);
 
             return NTSTATUS.STATUS_PENDING;

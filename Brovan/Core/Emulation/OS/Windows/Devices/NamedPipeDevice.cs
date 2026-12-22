@@ -498,7 +498,8 @@ namespace Brovan.Core.Emulation.OS.Windows
         Read,
         Write,
         Listen,
-        Transceive
+        Transceive,
+        Flush
     }
 
     internal sealed class PipeRequest : PendingIoRequest
@@ -517,13 +518,21 @@ namespace Brovan.Core.Emulation.OS.Windows
         internal bool HoldsReadLock;
         internal bool HoldsWriteLock;
 
+        // How far the other end has to read for a flush, once Marked.
+        internal bool Marked;
+        internal uint FlushedTo;
+
         // The channel, when every member of the session can ring this process.
         internal IPendingIoSource RingingChannel;
 
         internal override IPendingIoSource WaitsOn => RingingChannel;
 
         // A transceive turns from writing to reading inside one try.
-        internal override bool MarkWaiting() => Pipe.Channel.MarkWaiting(Kind != PipeRequestKind.Write, Kind is PipeRequestKind.Write or PipeRequestKind.Transceive);
+        internal override bool MarkWaiting() => Pipe.Channel.MarkWaiting(Kind is not (PipeRequestKind.Write or PipeRequestKind.Flush),
+            Kind is PipeRequestKind.Write or PipeRequestKind.Transceive or PipeRequestKind.Flush);
+
+        // NT: NtFlushBuffersFile waits for any file.
+        internal override bool WaitsInCall => Kind == PipeRequestKind.Flush || base.WaitsInCall;
 
         internal override string WaitLabel => $"pipe-io {Kind}";
 
@@ -540,7 +549,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         internal override bool TryEndWithoutWaiting()
         {
-            if (Pipe.BlockingMode)
+            if (Pipe.BlockingMode || Kind == PipeRequestKind.Flush)
                 return false;
 
             End(Kind == PipeRequestKind.Write ? NTSTATUS.STATUS_SUCCESS :
@@ -549,7 +558,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             return true;
         }
 
-        // NT queues the requests on one end and direction in order.
+        // NT queues the requests on one end and direction in order. A flush waits behind the writes before it and holds up none.
         internal override void Claim(ulong Stamp)
         {
             if (UsesInbound)
@@ -560,7 +569,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         }
 
         internal override bool IsClaimed(ulong Stamp) =>
-            (UsesInbound && Pipe.InboundClaim == Stamp) || (UsesOutbound && Pipe.OutboundClaim == Stamp);
+            (UsesInbound && Pipe.InboundClaim == Stamp) || ((UsesOutbound || Kind == PipeRequestKind.Flush) && Pipe.OutboundClaim == Stamp);
 
         // NT: a transceive that fails still writes the IO_STATUS_BLOCK and the event.
         internal override bool ReportsFailureWithoutPending => Kind == PipeRequestKind.Transceive;
@@ -674,6 +683,9 @@ namespace Brovan.Core.Emulation.OS.Windows
 
                     return ProgressRead(Instance, Request);
 
+                case PipeRequestKind.Flush:
+                    return ProgressFlush(Request);
+
                 default:
                     End(Request, NTSTATUS.STATUS_INVALID_DEVICE_REQUEST, 0);
                     return true;
@@ -693,6 +705,37 @@ namespace Brovan.Core.Emulation.OS.Windows
                 if (Reader.Completed || Writer.Offset == Before)
                     return Done;
             }
+        }
+
+        private static bool ProgressFlush(PipeRequest Request)
+        {
+            GuestPipeChannel Channel = Request.Pipe.Channel;
+
+            // Asked before the cursor, because the other end can read the rest and then close.
+            bool Left = Channel.PeerClosed;
+            if (!Request.Marked)
+            {
+                Request.Marked = true;
+                Request.FlushedTo = Channel.WrittenTo;
+
+                // NT drops what nobody read when the other end closes, so only a flush that waits then fails.
+                if (Left || !Channel.Connected)
+                {
+                    End(Request, NTSTATUS.STATUS_SUCCESS, 0);
+                    return true;
+                }
+            }
+
+            if (Channel.Disconnected)
+                End(Request, NTSTATUS.STATUS_PIPE_DISCONNECTED, 0);
+            else if (Channel.HasRead(Request.FlushedTo))
+                End(Request, NTSTATUS.STATUS_SUCCESS, 0);
+            else if (Left)
+                End(Request, NTSTATUS.STATUS_PIPE_BROKEN, 0);
+            else
+                return false;
+
+            return true;
         }
 
         private static bool ProgressListen(PipeRequest Request)

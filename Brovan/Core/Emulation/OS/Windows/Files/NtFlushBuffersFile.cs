@@ -24,6 +24,9 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (!FileObj.AllowsWrite(Granted))
                 return NTSTATUS.STATUS_ACCESS_DENIED;
 
+            if (FileObj.Pipe?.Channel != null)
+                return Instance.WinHelper.PendingIo.Submit(Instance, PipeIo.Create(Instance, PipeRequestKind.Flush, FileObj, null, 0, 0, IoStatusBlockPtr));
+
             NTSTATUS Status = Flush(FileObj);
             Instance.WinHelper.WriteIoStatusBlock(Instance, IoStatusBlockPtr, Status, 0);
             return Status;

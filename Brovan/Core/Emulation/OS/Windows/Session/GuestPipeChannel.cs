@@ -236,6 +236,11 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         internal bool InboundHasBytes => Base != null && Inbound.Used() != 0;
 
+        internal uint WrittenTo => Base == null ? 0 : Outbound.ReadField(SessionRing.WriteCursorField);
+
+        // Whether the other end has read what was written up to this cursor.
+        internal bool HasRead(uint Written) => Base == null || unchecked((int)(Outbound.ReadField(SessionRing.ReadCursorField) - Written)) >= 0;
+
         internal bool FitsOutbound(int PayloadBytes) => (long)PayloadBytes + FrameHeaderBytes <= Outbound.Capacity;
 
         private bool TryLock(int Field, ulong Token, out bool Stolen)
