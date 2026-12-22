@@ -293,6 +293,9 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (Status != NTSTATUS.STATUS_SUCCESS)
                 return Status;
 
+            if (Exists && Instance.WinHelper.IsNameDeletePending(Path))
+                return NTSTATUS.STATUS_DELETE_PENDING;
+
             if ((CreateOptions & FILE_DELETE_ON_CLOSE) != 0 && Stream.IsReadOnly)
                 return NTSTATUS.STATUS_CANNOT_DELETE;
 

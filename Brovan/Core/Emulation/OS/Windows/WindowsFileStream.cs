@@ -45,6 +45,9 @@ namespace Brovan.Core.Emulation.OS.Windows
         private GeneralHelper.IO.HostEntryKind WriteLookupKind;
         private GeneralHelper.IO.HostEntryKind ReadLookupKind;
 
+        // The name went or names another file, and the handle that is open here is all that is left of this one.
+        private bool Nameless;
+
         public string GuestPath { get; }
         public string ReadHostPath { get; }
         public string WriteHostPath { get; }
@@ -225,6 +228,9 @@ namespace Brovan.Core.Emulation.OS.Windows
         {
             get
             {
+                if (Nameless)
+                    return WriteHostPath;
+
                 ProbeWriteStore();
                 return WriteProbeIsFile || WriteProbeIsDirectory ? WriteHostPath : ReadHostPath;
             }
@@ -234,6 +240,9 @@ namespace Brovan.Core.Emulation.OS.Windows
         {
             get
             {
+                if (Nameless)
+                    return true;
+
                 ProbeWriteStore();
                 if (WriteProbeIsFile)
                     return true;
@@ -272,6 +281,8 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return false;
 
             FileAttributes Wanted = Attributes & SettableAttributes;
+            if (Nameless)
+                return TryApplyHandleAttributes(Wanted);
 
             try
             {
@@ -314,6 +325,26 @@ namespace Brovan.Core.Emulation.OS.Windows
             }
             catch
             {
+                return false;
+            }
+        }
+
+        private bool TryApplyHandleAttributes(FileAttributes Wanted)
+        {
+            try
+            {
+                lock (HandleLock)
+                {
+                    if (CachedHandle == null)
+                        return false;
+
+                    File.SetAttributes(CachedHandle, (File.GetAttributes(CachedHandle) & ~SettableAttributes) | Wanted);
+                    return true;
+                }
+            }
+            catch (Exception Error) when (Error is IOException or UnauthorizedAccessException)
+            {
+                Utils.LogError($"[WindowsFileStream] attributes on the open handle of {GuestPath}: {Error.Message}");
                 return false;
             }
         }
@@ -407,6 +438,9 @@ namespace Brovan.Core.Emulation.OS.Windows
         {
             get
             {
+                if (Nameless)
+                    return false;
+
                 ProbeWriteStore();
                 if (WriteProbeIsDirectory)
                     return true;
@@ -813,9 +847,50 @@ namespace Brovan.Core.Emulation.OS.Windows
             return HostPath;
         }
 
+        // Before the host name goes. The guest deletes only what is in the write store.
+        internal void KeepWithoutName()
+        {
+            lock (HandleLock)
+            {
+                if (!HoldsWriteHandle)
+                {
+                    CloseCachedHandle();
+                    try
+                    {
+                        CachedHandle = OpenToKeep();
+                        CachedHandlePath = WriteHostPath;
+                        CachedHandleReadable = true;
+                    }
+                    catch (Exception Error) when (Error is IOException or UnauthorizedAccessException)
+                    {
+                        Utils.LogError($"[WindowsFileStream] {GuestPath} loses its name and cannot be kept open: {Error.Message}");
+                    }
+                }
+
+                Nameless = true;
+            }
+        }
+
+        private SafeFileHandle OpenToKeep()
+        {
+            try
+            {
+                CachedHandleWritable = true;
+                return File.OpenHandle(WriteHostPath, FileMode.Open, FileAccess.ReadWrite, ShareMode);
+            }
+            catch (UnauthorizedAccessException)
+            {
+                CachedHandleWritable = false;
+                return File.OpenHandle(WriteHostPath, FileMode.Open, FileAccess.Read, ShareMode);
+            }
+        }
+
         // A held handle stays on the file it opened, as an NT handle stays on its file object.
         private SafeFileHandle AcquireReadHandle()
         {
+            if (Nameless)
+                return CachedHandle;
+
             if (HoldsWriteHandle && CachedHandleReadable)
                 return CachedHandle;
 
@@ -857,6 +932,9 @@ namespace Brovan.Core.Emulation.OS.Windows
             DropReadLease();
             if (HoldsWriteHandle)
                 return CachedHandle;
+
+            if (Nameless)
+                throw new UnauthorizedAccessException("The file has no name to open it by.");
 
             EnsureWriteStore(true);
             CloseCachedHandle();
@@ -1000,7 +1078,8 @@ namespace Brovan.Core.Emulation.OS.Windows
         // Copies the file into the write store, so a writer that opens the host file itself writes the copy.
         public void MaterializeWriteStore()
         {
-            EnsureWriteStore(true);
+            if (!Nameless)
+                EnsureWriteStore(true);
         }
 
         private void EnsureWriteStore(bool CopyExisting)

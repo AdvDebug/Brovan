@@ -2234,6 +2234,25 @@ namespace Brovan.Core.Emulation.OS.Windows
         }
 
         public bool DeleteOnClose;
+
+        // NT: a POSIX delete frees the name with the handle that asked for it.
+        internal bool PosixDelete;
+
+        // The name of this file was deleted, and only its handles have it.
+        internal bool Unlinked { get; private set; }
+
+        internal void Unlink()
+        {
+            using (ObjectLock.EnterScope())
+            {
+                if (CleanedUp)
+                    return;
+
+                GetFileStream()?.KeepWithoutName();
+                Unlinked = true;
+                RegisteredPath = null;
+            }
+        }
         public AccessMask GrantedAccess;
         public uint ShareAccess;
         public string OpenId = Guid.NewGuid().ToString("N");
@@ -2430,6 +2449,9 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         private readonly List<Range> Ranges = new List<Range>();
         private int UnlockedChanges;
+
+        // A handle that deletes was closed, and the file goes with its last open. Under KernelLock.
+        internal bool DeletePending;
         private int KernelBackings;
         private bool PathShared;
 

@@ -10756,7 +10756,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             foreach (WinFile FileObj in WinFiles)
             {
-                if (FileObj != null && MatchesGuestPath(FileObj.Path, GuestPath, Prefix))
+                if (FileObj is { Unlinked: false } && MatchesGuestPath(FileObj.Path, GuestPath, Prefix))
                     FileObj.ReleaseFileStream();
             }
 
@@ -10862,9 +10862,31 @@ namespace Brovan.Core.Emulation.OS.Windows
             File.RegisteredPath = Path;
         }
 
+        // The names that a delete holds until the last open of the file closes. Changed under KernelLock and read without it.
+        private readonly System.Collections.Concurrent.ConcurrentDictionary<string, bool> DeletePendingNames = new(StringComparer.OrdinalIgnoreCase);
+        private int DeletePendingNameCount;
+
+        internal bool IsNameDeletePending(string Path) => Volatile.Read(ref DeletePendingNameCount) != 0 && DeletePendingNames.ContainsKey(Path);
+
+        private void NoteDeletePending(string Path)
+        {
+            if (string.IsNullOrEmpty(Path))
+                return;
+
+            bool Pending = false;
+            if (OpenFilesByPath.TryGetValue(Path, out List<WinFile> Opens))
+            {
+                foreach (WinFile File in Opens)
+                    Pending |= File.DeletePending || File.Fcb.DeletePending;
+            }
+
+            if (Pending ? DeletePendingNames.TryAdd(Path, true) : DeletePendingNames.TryRemove(Path, out _))
+                Volatile.Write(ref DeletePendingNameCount, DeletePendingNames.Count);
+        }
+
         internal bool IsFileDeletePending(WinFile File)
         {
-            if (File.DeletePending)
+            if (File.DeletePending || File.Unlinked || File.Fcb.DeletePending)
                 return true;
             if (File.Path == null || !OpenFilesByPath.TryGetValue(File.Path, out List<WinFile> Opens))
                 return false;
@@ -10883,6 +10905,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             RankedLock.AssertMayTake(RankedLock.FileObjectRank, "A delete pending change");
             KernelFiles?.ReleasePath(File.Path, null);
             File.DeletePending = Pending;
+            NoteDeletePending(File.RegisteredPath);
         }
 
         private void UnregisterOpenFile(WinFile File)
@@ -13263,7 +13286,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
                 KernelFiles?.ReleaseFile(Closing);
                 Closing.Fcb.ReleaseLocksOf(Closing);
-                Delete = Closing.EndDeleteState(Passing, out HostFile);
+                Delete = Closing.EndDeleteState(Passing, out HostFile) && !Closing.Unlinked;
                 if (!Delete)
                     Closing.ReleaseFileStream();
 
@@ -13275,8 +13298,22 @@ namespace Brovan.Core.Emulation.OS.Windows
             Closing.EndWatch();
 
             UnregisterOpenFile(Closing);
-            if (Delete)
+            if (Closing.Unlinked)
+                return;
+
+            // NT: only a POSIX delete frees the name now. Any other goes with the last open of the file.
+            string Name = Closing.RegisteredPath;
+            bool Others = !string.IsNullOrEmpty(Name) && OpenFilesByPath.ContainsKey(Name);
+            if (Delete && Others && !Closing.PosixDelete)
+            {
+                Closing.Fcb.DeletePending = true;
+                Closing.ReleaseFileStream();
+                Delete = false;
+            }
+
+            if (Delete || (!Others && Closing.Fcb.DeletePending))
                 ApplyDeleteOnClose(Closing, HostFile);
+            NoteDeletePending(Name);
         }
 
         internal bool FilesRanDown { get; private set; }
@@ -13312,6 +13349,12 @@ namespace Brovan.Core.Emulation.OS.Windows
                     ReleaseFileObject(File, HandleManager.IsHeld(File));
                 else if (File.Pipe != null && !HandleManager.IsHeld(File))
                     File.Pipe.Dispose();
+            }
+
+            foreach (WinFile File in WinFiles)
+            {
+                if (File.Fcb.DeletePending)
+                    ReleaseFileObject(File, HandleManager.IsHeld(File));
             }
 
             AfdRequests.ReleaseAll(Emulator);
@@ -13395,12 +13438,23 @@ namespace Brovan.Core.Emulation.OS.Windows
             }
         }
 
+        // NT: the file stays with the handles that have it open, and a new file of the name is another one.
+        private void UnlinkOpens(WinFile Target)
+        {
+            if (string.IsNullOrEmpty(Target.RegisteredPath) || !OpenFilesByPath.Remove(Target.RegisteredPath, out List<WinFile> Opens))
+                return;
+
+            KernelFiles?.ReleasePath(Target.Path, null);
+            foreach (WinFile Open in Opens)
+                Open.Unlink();
+        }
+
         private void ApplyDeleteOnClose(WinFile Target, in GeneralHelper.IO.HostFileStamp HostFile)
         {
             try
             {
                 WindowsFileStream TargetStream = Target.FileStream;
-                ReleaseFileStreams(Target.Path, Target.Directory);
+                Target.ReleaseFileStream();
                 string VirtualPath = GeneralHelper.IO.ResolveVirtualHostPath(Target.Path, BinaryFormat.PE);
                 if (string.IsNullOrEmpty(VirtualPath))
                     return;
@@ -13418,6 +13472,10 @@ namespace Brovan.Core.Emulation.OS.Windows
 
                 if (HostFile.IsKnown && GeneralHelper.IO.TryGetHostFileStamp(VirtualPath, out GeneralHelper.IO.HostFileStamp Current) && !Current.IsSameFile(HostFile))
                     return;
+
+                if (!Target.Directory)
+                    UnlinkOpens(Target);
+                ReleaseFileStreams(Target.Path, Target.Directory);
 
                 if ((Attributes & FileAttributes.ReadOnly) != 0)
                     File.SetAttributes(VirtualPath, Attributes & ~FileAttributes.ReadOnly);

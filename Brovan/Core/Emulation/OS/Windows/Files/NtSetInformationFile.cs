@@ -20,6 +20,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         private static uint GetFileRenameInformationHeaderSize(BinaryEmulator Instance) => Instance.WinHelper.PointerSize == 8 ? 0x14u : 0x0Cu;
 
         private const uint FILE_DISPOSITION_DELETE = 0x00000001;
+        private const uint FILE_DISPOSITION_POSIX_SEMANTICS = 0x00000002;
         private const uint FILE_DISPOSITION_IGNORE_READONLY_ATTRIBUTE = 0x00000010;
 
         // A copy of IopSetOperationLength in ntoskrnl, indexed by information class.
@@ -462,6 +463,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return NTSTATUS.STATUS_DIRECTORY_NOT_EMPTY;
             }
 
+            FileObj.PosixDelete = (Flags & FILE_DISPOSITION_POSIX_SEMANTICS) != 0;
             Instance.WinHelper.SetFileDeletePending(FileObj, Delete);
 
             Instance.WinHelper.WriteIoStatusBlock(Instance, IoStatusBlock, NTSTATUS.STATUS_SUCCESS, FileDispositionInformationExSize);

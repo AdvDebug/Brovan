@@ -56,6 +56,9 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (Instance.WinHelper.IsMissingDrive(EmulatedPath))
                 return NTSTATUS.STATUS_OBJECT_PATH_NOT_FOUND;
 
+            if (Instance.WinHelper.IsNameDeletePending(EmulatedPath))
+                return NTSTATUS.STATUS_DELETE_PENDING;
+
             bool Found;
             bool Readable;
             string HostPath;

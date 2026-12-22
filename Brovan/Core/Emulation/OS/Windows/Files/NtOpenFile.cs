@@ -129,6 +129,9 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (!Exists)
                 return ParentExists ? NTSTATUS.STATUS_OBJECT_NAME_NOT_FOUND : NTSTATUS.STATUS_OBJECT_PATH_NOT_FOUND;
 
+            if (Instance.WinHelper.IsNameDeletePending(Path))
+                return NTSTATUS.STATUS_DELETE_PENDING;
+
             if ((OpenOptions & NtCreateFile.FILE_DELETE_ON_CLOSE) != 0)
             {
                 if (!NtCreateFile.HasDeleteAccess(DesiredAccess))
