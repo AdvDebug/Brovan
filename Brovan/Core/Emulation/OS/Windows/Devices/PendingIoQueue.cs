@@ -42,6 +42,8 @@ namespace Brovan.Core.Emulation.OS.Windows
         // NT gives a request that failed without pending no APC and no completion packet, unless this is true.
         internal virtual bool ReportsFailureWithoutPending => false;
 
+        internal virtual bool AlwaysPends => false;
+
         protected virtual void Ended()
         {
         }
@@ -124,6 +126,13 @@ namespace Brovan.Core.Emulation.OS.Windows
             }
         }
 
+        // For a change that a host thread of this process saw. The source has moved its generation before.
+        internal void Ring(WakeSignal Wake)
+        {
+            Volatile.Write(ref MissedRing, true);
+            Wake.Bump();
+        }
+
         private bool IsFullTryDue => Volatile.Read(ref WaitForRing) != 0 && Environment.TickCount64 >= Volatile.Read(ref NextFullTry);
 
         // Before is the generation from before the first try, so a change since then is not lost.
@@ -198,6 +207,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         // NT waits inside the call on a synchronous file, so the calling thread parks until the request ends.
         internal NTSTATUS Submit(BinaryEmulator Instance, PendingIoRequest Request)
         {
+            Request.File.StartRequest();
             long Before = Request.WaitsOn?.Generation ?? 0;
             ulong Stamp = ++Pass;
             PipeRequest Writer = Request as PipeRequest;
@@ -227,8 +237,11 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             if (Done)
             {
-                Request.Report(Instance, false);
-                return Request.Status;
+                if (Request.AlwaysPends)
+                    Request.Io.Event?.MarkKept();
+
+                Request.Report(Instance, Request.AlwaysPends);
+                return Request.AlwaysPends && !Request.File.Synchronous ? NTSTATUS.STATUS_PENDING : Request.Status;
             }
 
             if (Request.TryEndWithoutWaiting())

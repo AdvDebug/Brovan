@@ -48,6 +48,9 @@ namespace Brovan.Core.Settings
 
         public static uint PooledIoBytes { get; private set; }
 
+        // What one open directory gathers between two requests for its changes.
+        public static int DirectoryChangeBytes { get; private set; }
+
         public static int SharedBufferBytes { get; private set; }
 
         public static int SharedBufferTrimAfter { get; private set; }
@@ -298,6 +301,7 @@ namespace Brovan.Core.Settings
             ImageCopyBytes = Megabytes(Pick(Off: 512, Minimal: 384, Medium: 256, High: 0, Aggressive: 0));
             PendingFreeBytes = Megabytes(Pick(Off: 64, Minimal: 48, Medium: 32, High: 16, Aggressive: 8));
             PooledIoBytes = (uint)Megabytes(Pick(Off: 64, Minimal: 32, Medium: 16, High: 8, Aggressive: 4));
+            DirectoryChangeBytes = (int)Kilobytes(Pick(Off: 1024, Minimal: 1024, Medium: 512, High: 256, Aggressive: 64));
             SharedBufferBytes = (int)Kilobytes(Pick(Off: 256, Minimal: 192, Medium: 128, High: 64, Aggressive: 32));
             SharedBufferTrimAfter = (int)Pick(Off: 256, Minimal: 192, Medium: 128, High: 64, Aggressive: 32);
             RegistryPathCacheEntries = (int)Pick(Off: 8192, Minimal: 6144, Medium: 4096, High: 2048, Aggressive: 1024);

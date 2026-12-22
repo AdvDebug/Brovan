@@ -854,7 +854,11 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (IsPendingIoLive(in Io))
                 WriteIoStatusBlock(Emulator, Io.IoStatusBlock, Status, Information);
 
+            // NT releases the waiters inside the signal, so another request that starts right after cannot hide it from them.
             Io.Event?.SetState(true);
+            FileRequestObject Waited = Io.File != null && (Io.Event == null || Io.File.Synchronous) ? Io.File.EndRequest() : null;
+            if (Waited != null && Emulator.WakeWaitersForObject(Waited))
+                Emulator.LimitSliceAfterWake();
 
             if (!QueueCompletion)
                 return;
@@ -874,6 +878,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         }
 
         internal const uint FILE_SKIP_COMPLETION_PORT_ON_SUCCESS = 0x1;
+        internal const uint FILE_SKIP_SET_EVENT_ON_HANDLE = 0x2;
 
         // NT: IopCompleteRequest still queues a warning status.
         private static bool SkipsCompletionPort(WinFile File, NTSTATUS Status) =>
@@ -13125,12 +13130,32 @@ namespace Brovan.Core.Emulation.OS.Windows
                 Closing.CleanedUp = true;
             }
 
+            if (Closing.Watch != null)
+                PendingIo.CompleteFile(Emulator, Closing, NTSTATUS.STATUS_NOTIFY_CLEANUP);
+            Closing.EndWatch();
+
             UnregisterOpenFile(Closing);
             if (Delete)
                 ApplyDeleteOnClose(Closing, HostFile);
         }
 
         internal bool FilesRanDown { get; private set; }
+
+        internal void EndDirectoryWatches()
+        {
+            foreach (WinFile File in WinFiles)
+                File.EndWatch();
+        }
+
+        // The watcher of a Linux host does not hear that its own folder goes.
+        internal void EndWatchesOfRemoved(string Path)
+        {
+            if (string.IsNullOrEmpty(Path) || !OpenFilesByPath.TryGetValue(Path, out List<WinFile> Opens))
+                return;
+
+            foreach (WinFile File in Opens)
+                File.Watch?.EndRemoved();
+        }
 
         // Under KernelLock. NT closes the handles of a process before its exit can be seen. A held file is on its way to
         // another process.
@@ -13142,6 +13167,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             FilesRanDown = true;
             foreach (WinFile File in WinFiles)
             {
+                File.EndWatch();
                 if (File.Shared != null || File.DeleteOnClose || File.DeletePending)
                     ReleaseFileObject(File, HandleManager.IsHeld(File));
                 else if (File.Pipe != null && !HandleManager.IsHeld(File))
@@ -13255,9 +13281,14 @@ namespace Brovan.Core.Emulation.OS.Windows
                     File.SetAttributes(VirtualPath, Attributes & ~FileAttributes.ReadOnly);
 
                 if (Target.Directory)
+                {
                     Directory.Delete(VirtualPath, false);
+                    EndWatchesOfRemoved(Target.Path);
+                }
                 else
+                {
                     File.Delete(VirtualPath);
+                }
 
                 UnlinkSectionPaths(Target.Path, Target.Directory);
                 WindowsFileStream.InvalidateRemovedEntry(Attributes);

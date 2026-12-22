@@ -40,6 +40,12 @@ namespace Brovan.Core.Emulation.OS.Windows
         // An IRP with no cancel routine.
         public readonly bool NotCancellable;
 
+        internal static WinPendingIo Start(in DeviceData Data, int ThreadId)
+        {
+            Data.File?.StartRequest();
+            return new WinPendingIo(in Data, ThreadId);
+        }
+
         public WinPendingIo(in DeviceData Data, int ThreadId)
         {
             File = Data.File;
@@ -368,6 +374,8 @@ namespace Brovan.Core.Emulation.OS.Windows
         STATUS_CANT_TERMINATE_SELF = 0xC00000DB,
         STATUS_DEBUGGER_INACTIVE = 0xC0000354,
         STATUS_DATATYPE_MISALIGNMENT = 0x80000002,
+        STATUS_NOTIFY_CLEANUP = 0x0000010B,
+        STATUS_NOTIFY_ENUM_DIR = 0x0000010C,
         STATUS_DATATYPE_MISALIGNMENT_ERROR = 0xC00002C5,
         STATUS_BREAKPOINT = 0x80000003,
         STATUS_SINGLE_STEP = 0x80000004,
@@ -1847,6 +1855,21 @@ namespace Brovan.Core.Emulation.OS.Windows
         public override HandleType ObjectType => Process.ObjectType;
     }
 
+    // NT: FILE_OBJECT.Event.
+    internal sealed class FileRequestObject : WaitableHandleObject
+    {
+        private readonly WinFile File;
+
+        internal FileRequestObject(WinFile File) => this.File = File;
+
+        internal void SignalEnded() => Signal();
+
+        internal override bool IsSignaledFor(BinaryEmulator Instance, EmulatedThread Waiter) => File.RequestEnded;
+
+        public override string ObjectId => File.ObjectId;
+        public override HandleType ObjectType => HandleType.FileHandle;
+    }
+
     internal sealed class RemoteProcessEndObject : WaitableHandleObject
     {
         private readonly RemoteGuestProcess Process;
@@ -2227,7 +2250,40 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         internal GuestNamedPipe Pipe;
 
+        internal DirectoryWatch Watch;
+        internal Task<DirectoryWatch> WatchStart;
+
+        internal void EndWatch()
+        {
+            Watch?.Dispose();
+            WatchStart?.ContinueWith(static Start => Start.Result?.Dispose(), TaskScheduler.Default);
+            (Watch, WatchStart) = (null, null);
+        }
+
         public WinDeviceDelegate Handler;
+
+        // NT: a file is signalled from its open on, except between the start of a request and its end. On a file that is not
+        // synchronous, a request with an event signals that instead.
+        private int RequestStarted;
+        private FileRequestObject RequestObjectValue;
+
+        internal bool RequestEnded => Volatile.Read(ref RequestStarted) == 0;
+
+        internal FileRequestObject RequestObject =>
+            Volatile.Read(ref RequestObjectValue) ?? Interlocked.CompareExchange(ref RequestObjectValue, new FileRequestObject(this), null) ?? RequestObjectValue;
+
+        internal void StartRequest() => Volatile.Write(ref RequestStarted, 1);
+
+        // The exchange orders the state before the read of the object, which a wait makes before it reads the state.
+        internal FileRequestObject EndRequest()
+        {
+            if ((CompletionNotificationModes & WinSysHelper.FILE_SKIP_SET_EVENT_ON_HANDLE) != 0)
+                return null;
+
+            FileRequestObject Waited = Interlocked.Exchange(ref RequestStarted, 0) != 0 ? Volatile.Read(ref RequestObjectValue) : null;
+            Waited?.SignalEnded();
+            return Waited;
+        }
 
         // No inode in the VFS, so the file id comes from the path. Every site that reports one uses this.
         public static ulong MakeFileId(string Path)

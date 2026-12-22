@@ -759,7 +759,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 PositionValue = value;
         }
 
-        public void Truncate()
+        public void Truncate(bool Exists)
         {
             if (!WriteParentKnownToExist)
                 EnsureWriteParentExists();
@@ -771,7 +771,9 @@ namespace Brovan.Core.Emulation.OS.Windows
                 SafeFileHandle Handle = File.OpenHandle(WriteHostPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, ShareMode);
                 try
                 {
-                    RandomAccess.SetLength(Handle, 0);
+                    // A length set on a new file would count as a change of it.
+                    if (Exists || RandomAccess.GetLength(Handle) != 0)
+                        RandomAccess.SetLength(Handle, 0);
                 }
                 catch
                 {
@@ -1046,7 +1048,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 throw new ArgumentOutOfRangeException();
         }
 
-        private static bool IsSamePath(string A, string B)
+        internal static bool IsSamePath(string A, string B)
         {
             if (string.IsNullOrWhiteSpace(A) || string.IsNullOrWhiteSpace(B))
                 return false;

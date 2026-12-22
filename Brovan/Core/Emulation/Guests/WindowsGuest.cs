@@ -338,6 +338,8 @@ namespace Brovan.Core.Emulation.Guests
             EndBorrowedFrames(Instance);
             OS.Windows.Win32k.Win32kDxgk.EndDisplayProbe();
             WinHelper.EndNetworkProbe();
+            using (Instance.KernelLock.EnterScope())
+                WinHelper.EndDirectoryWatches();
             WinHelper.Composition.Compositor.End();
             CloseGpuShares(Instance);
 

@@ -401,7 +401,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             switch (CreateDisposition)
             {
                 case FILE_SUPERSEDE:
-                    if (!CreateOrTruncateFile(Stream))
+                    if (!CreateOrTruncateFile(Stream, Exists))
                         return NTSTATUS.STATUS_ACCESS_DENIED;
 
                     Information = FILE_SUPERSEDED_INFORMATION;
@@ -418,7 +418,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                     if (Exists)
                         return NTSTATUS.STATUS_OBJECT_NAME_COLLISION;
 
-                    if (!CreateOrTruncateFile(Stream))
+                    if (!CreateOrTruncateFile(Stream, Exists))
                         return NTSTATUS.STATUS_ACCESS_DENIED;
 
                     Information = FILE_CREATED_INFORMATION;
@@ -427,7 +427,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 case FILE_OPEN_IF:
                     if (!Exists)
                     {
-                        if (!CreateOrTruncateFile(Stream))
+                        if (!CreateOrTruncateFile(Stream, Exists))
                             return NTSTATUS.STATUS_ACCESS_DENIED;
 
                         Information = FILE_CREATED_INFORMATION;
@@ -441,14 +441,14 @@ namespace Brovan.Core.Emulation.OS.Windows
                     if (!Exists)
                         return NTSTATUS.STATUS_OBJECT_NAME_NOT_FOUND;
 
-                    if (!CreateOrTruncateFile(Stream))
+                    if (!CreateOrTruncateFile(Stream, Exists))
                         return NTSTATUS.STATUS_ACCESS_DENIED;
 
                     Information = FILE_OVERWRITTEN_INFORMATION;
                     return NTSTATUS.STATUS_SUCCESS;
 
                 case FILE_OVERWRITE_IF:
-                    if (!CreateOrTruncateFile(Stream))
+                    if (!CreateOrTruncateFile(Stream, Exists))
                         return NTSTATUS.STATUS_ACCESS_DENIED;
 
                     Information = Exists ? FILE_OVERWRITTEN_INFORMATION : FILE_CREATED_INFORMATION;
@@ -492,11 +492,11 @@ namespace Brovan.Core.Emulation.OS.Windows
             return (Permissions & AccessMask.Delete) == AccessMask.Delete;
         }
 
-        private static bool CreateOrTruncateFile(WindowsFileStream Stream)
+        private static bool CreateOrTruncateFile(WindowsFileStream Stream, bool Exists)
         {
             try
             {
-                Stream.Truncate();
+                Stream.Truncate(Exists);
                 return true;
             }
             catch

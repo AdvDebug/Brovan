@@ -164,8 +164,9 @@ namespace Brovan.Core.Emulation.OS.Windows
         private WinHandle Insert(ulong handle, IHandleObject obj, AccessMask Permissions, ObjectHandleFlags Flags)
         {
             // Entering the table is the first moment a thread can wait on this object, so it is also the first
-            // moment its state changes are worth reporting.
-            Wire(WaitObjectOf(obj));
+            // moment its state changes are worth reporting. The wait object of a file is made by the first wait.
+            if (obj is not WinFile)
+                Wire(WaitObjectOf(obj));
 
             WinHandle winHandle = new WinHandle
             {
@@ -278,8 +279,16 @@ namespace Brovan.Core.Emulation.OS.Windows
             EmulatedThread Thread => WinEmulatedThread.GetState(Thread).EndObject,
             WinProcess Process => Process.Remote != null ? Process.Remote.EndObject : Process.EndObject,
             WaitableHandleObject Waitable => Waitable,
+            WinFile { ConsoleKind: not ConsoleObjectKind.Input } File => FileWaitObject(File),
             _ => null,
         };
+
+        private WaitableHandleObject FileWaitObject(WinFile File)
+        {
+            FileRequestObject Request = File.RequestObject;
+            Wire(Request);
+            return Request;
+        }
 
         // NT: a wait on a port waits on its default object, which is always signalled when the port is not waitable.
         // A port that a handler serves never sends its clients a message, so a wait on it never ends.

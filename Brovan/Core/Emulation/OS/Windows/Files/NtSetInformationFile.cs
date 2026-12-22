@@ -364,6 +364,8 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             if (TargetExists)
                 Instance.WinHelper.UnlinkSectionPaths(TargetPath, FileObj.Directory);
+            if (TargetExists && FileObj.Directory)
+                Instance.WinHelper.EndWatchesOfRemoved(TargetPath);
 
             if (!MoveVirtualPath(SourcePath, TargetPath, FileObj.Directory))
             {

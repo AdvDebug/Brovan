@@ -2484,7 +2484,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             internal PendingPoll(BinaryEmulator Instance, in DeviceData Data, PollEntry[] Entries, long Timeout, uint ExclusiveField, bool Exclusive, long Deadline)
             {
-                Io = new WinPendingIo(in Data, Instance.CurrentThreadId);
+                Io = WinPendingIo.Start(in Data, Instance.CurrentThreadId);
                 Output = Data.UserBuffer;
                 this.Entries = Entries;
                 this.Timeout = Timeout;
@@ -2518,7 +2518,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             internal PendingTransfer(BinaryEmulator Instance, in DeviceData Data, AfdDevice Endpoint, bool Send, bool Peek, in TransferBuffers Buffers, int Sent)
             {
-                Io = new WinPendingIo(in Data, Instance.CurrentThreadId);
+                Io = WinPendingIo.Start(in Data, Instance.CurrentThreadId);
                 this.Endpoint = Endpoint;
                 this.Send = Send;
                 this.Peek = Peek;
@@ -2561,7 +2561,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             internal PendingAccept(BinaryEmulator Instance, in DeviceData Data, AfdDevice Listener)
             {
-                Io = new WinPendingIo(in Data, Instance.CurrentThreadId);
+                Io = WinPendingIo.Start(in Data, Instance.CurrentThreadId);
                 Output = Data.UserBuffer;
                 OutputLength = Data.OutputLength;
                 this.Listener = Listener;
@@ -3789,7 +3789,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 Owner = Instance.WinHelper.AfdConnects;
                 Wake = Instance.WakeSignal;
                 this.Endpoint = Endpoint;
-                Io = new WinPendingIo(in Data, Instance.CurrentThreadId);
+                Io = WinPendingIo.Start(in Data, Instance.CurrentThreadId);
                 StatusBuffer = WritesStatus ? Data.UserBuffer : 0;
             }
 
