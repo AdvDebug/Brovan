@@ -598,9 +598,9 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             GuestNamedPipe Client;
             if (Server != null)
-                Status = GuestNamedPipe.TryCreateClientOf(Server, out Client);
+                Status = GuestNamedPipe.TryCreateClientOf(Server, PipeProcess.Of(Instance), out Client);
             else if (GuestPath != null)
-                Status = GuestNamedPipe.TryCreateClient(GuestPath, out Client);
+                Status = GuestNamedPipe.TryCreateClient(GuestPath, PipeProcess.Of(Instance), out Client);
             else
             {
                 Status = NTSTATUS.STATUS_OBJECT_NAME_INVALID;

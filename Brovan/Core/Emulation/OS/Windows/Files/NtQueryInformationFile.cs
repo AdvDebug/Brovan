@@ -79,6 +79,17 @@ namespace Brovan.Core.Emulation.OS.Windows
             _ => false,
         };
 
+        // NT: NpCommonQueryInformation, and the classes that the I/O manager answers without the driver.
+        private static bool PipeAnswersClass(FILE_INFORMATION_CLASS InfoClass) => InfoClass switch
+        {
+            FILE_INFORMATION_CLASS.FileBasicInformation or FILE_INFORMATION_CLASS.FileStandardInformation or FILE_INFORMATION_CLASS.FileInternalInformation
+                or FILE_INFORMATION_CLASS.FileEaInformation or FILE_INFORMATION_CLASS.FileAccessInformation or FILE_INFORMATION_CLASS.FileNameInformation
+                or FILE_INFORMATION_CLASS.FilePositionInformation or FILE_INFORMATION_CLASS.FileModeInformation or FILE_INFORMATION_CLASS.FileAlignmentInformation
+                or FILE_INFORMATION_CLASS.FileAllInformation or FILE_INFORMATION_CLASS.FilePipeInformation or FILE_INFORMATION_CLASS.FilePipeLocalInformation
+                or FILE_INFORMATION_CLASS.FileIoCompletionNotificationInformation or FILE_INFORMATION_CLASS.FileIsRemoteDeviceInformation => true,
+            _ => false,
+        };
+
         public NTSTATUS Handle(BinaryEmulator Instance)
         {
 
@@ -108,6 +119,9 @@ namespace Brovan.Core.Emulation.OS.Windows
             NTSTATUS Reference = Instance.WinHelper.ReferenceObjectByHandle(FileHandle, AccessMask.GiveTemp, out WinFile File, out AccessMask Granted);
             if (Reference != NTSTATUS.STATUS_SUCCESS)
                 return Reference;
+
+            if (File.IsNamedPipe && !PipeAnswersClass(InfoClass))
+                return NTSTATUS.STATUS_INVALID_PARAMETER;
 
             switch (InfoClass)
             {
@@ -244,7 +258,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         private static NTSTATUS HandleFileNameInformation(BinaryEmulator Instance, WinFile File, ulong IoStatusBlock, ulong FileInformation, uint Length)
         {
-            string RelativePath = BuildQueryName(File.Path);
+            string RelativePath = BuildQueryName(File);
             int NameByteLength = System.Text.Encoding.Unicode.GetByteCount(RelativePath);
             Span<byte> NameBytes = Instance.WinHelper.Shared.GetSpan((uint)NameByteLength);
             if (NameByteLength != 0)
@@ -261,7 +275,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                     uint ToWrite = (uint)Math.Min((ulong)NameBytes.Length, Writable);
                     Instance._emulator.WriteMemory(FileInformation + 0x04, NameBytes, ToWrite);
                 }
-                Instance.WinHelper.WriteIoStatusBlock(Instance, IoStatusBlock, NTSTATUS.STATUS_BUFFER_OVERFLOW, RequiredSize);
+                Instance.WinHelper.WriteIoStatusBlock(Instance, IoStatusBlock, NTSTATUS.STATUS_BUFFER_OVERFLOW, Length);
                 return NTSTATUS.STATUS_BUFFER_OVERFLOW;
             }
 
@@ -438,7 +452,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         private static NTSTATUS HandleFileAllInformation(BinaryEmulator Instance, WinFile File, AccessMask Granted, ulong IoStatusBlock, ulong FileInformation, uint Length)
         {
             bool DeletePending = Instance.WinHelper.IsFileDeletePending(File);
-            string RelativePath = BuildQueryName(File.Path);
+            string RelativePath = BuildQueryName(File);
             int NameByteLength = System.Text.Encoding.Unicode.GetByteCount(RelativePath);
             Span<byte> NameBytes = NameByteLength == 0 ? Span<byte>.Empty : Instance.WinHelper.Shared.GetSpan((uint)NameByteLength);
             if (NameByteLength != 0)
@@ -588,8 +602,12 @@ namespace Brovan.Core.Emulation.OS.Windows
             return Value + (Alignment - Remainder);
         }
 
-        private static string BuildQueryName(string Path)
+        private static string BuildQueryName(WinFile File)
         {
+            if (File.Pipe != null)
+                return File.Pipe.QueryName;
+
+            string Path = File.Path;
             if (string.IsNullOrEmpty(Path))
                 return string.Empty;
 

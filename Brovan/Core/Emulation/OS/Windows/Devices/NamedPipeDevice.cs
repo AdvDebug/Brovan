@@ -17,6 +17,9 @@ namespace Brovan.Core.Emulation.OS.Windows
         internal const uint FSCTL_PIPE_PEEK = 0x0011400C;
         internal const uint FSCTL_PIPE_WAIT = 0x00110018;
         internal const uint FSCTL_PIPE_IMPERSONATE = 0x0011001C;
+        private const uint FSCTL_PIPE_GET_PIPE_ATTRIBUTE = 0x00110028;
+        private const uint FSCTL_PIPE_GET_CONNECTION_ATTRIBUTE = 0x00110030;
+        private const uint FSCTL_PIPE_GET_HANDLE_ATTRIBUTE = 0x00110038;
         internal const uint FSCTL_PIPE_TRANSCEIVE = 0x0011C017;
 
         internal const uint FILE_PIPE_BYTE_STREAM_MODE = 0;
@@ -45,8 +48,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         internal const int MaxMessageBytes = GuestPipeChannel.MaxFrameBytes;
 
-        internal const int BlockingIoMilliseconds = 5000;
-        internal const int PollSliceMilliseconds = 1;
+        private const int PollSliceMilliseconds = 1;
 
         private static int AnonymousCounter;
 
@@ -105,15 +107,18 @@ namespace Brovan.Core.Emulation.OS.Windows
             return $"{AnonymousPrefix}{Environment.ProcessId:x8}.{Counter:x8}";
         }
 
+        // NT: NpQueryNameInfo. The name starts after the device.
+        internal string QueryName => IsAnonymous ? string.Empty : IsRoot ? "\\" : GuestPath.Substring(DeviceName.Length);
+
         // Both ends of an anonymous pipe carry the path it was given, also in another process.
         internal bool IsAnonymous => GuestPath.StartsWith(AnonymousPrefix, StringComparison.Ordinal);
 
         internal static NTSTATUS TryCreateServer(string GuestPath, uint PipeType, uint ReadMode, uint CompletionMode,
-            uint MaximumInstances, uint InboundQuota, uint OutboundQuota, out GuestNamedPipe Pipe)
+            uint MaximumInstances, uint InboundQuota, uint OutboundQuota, PipeOrigin Origin, bool MustBeFirst, out GuestNamedPipe Pipe)
         {
             Pipe = null;
 
-            NTSTATUS Status = GuestPipeChannel.TryCreateServer(GuestPath, PipeType, MaximumInstances, InboundQuota, OutboundQuota, out GuestPipeChannel Channel);
+            NTSTATUS Status = GuestPipeChannel.TryCreateServer(GuestPath, PipeType, MaximumInstances, InboundQuota, OutboundQuota, Origin, MustBeFirst, out GuestPipeChannel Channel);
             if (Status != NTSTATUS.STATUS_SUCCESS)
                 return Status;
 
@@ -121,11 +126,11 @@ namespace Brovan.Core.Emulation.OS.Windows
             return NTSTATUS.STATUS_SUCCESS;
         }
 
-        internal static NTSTATUS TryCreateClient(string GuestPath, out GuestNamedPipe Pipe)
+        internal static NTSTATUS TryCreateClient(string GuestPath, PipeProcess Opener, out GuestNamedPipe Pipe)
         {
             Pipe = null;
 
-            NTSTATUS Status = GuestPipeChannel.TryConnectClient(GuestPath, out GuestPipeChannel Channel);
+            NTSTATUS Status = GuestPipeChannel.TryConnectClient(GuestPath, Opener, out GuestPipeChannel Channel);
             if (Status != NTSTATUS.STATUS_SUCCESS)
                 return Status;
 
@@ -134,14 +139,14 @@ namespace Brovan.Core.Emulation.OS.Windows
         }
 
         // NT opens the client end of one instance by an empty name relative to its server end.
-        internal static NTSTATUS TryCreateClientOf(GuestNamedPipe Server, out GuestNamedPipe Pipe)
+        internal static NTSTATUS TryCreateClientOf(GuestNamedPipe Server, PipeProcess Opener, out GuestNamedPipe Pipe)
         {
             Pipe = null;
 
             if (Server?.Channel == null || !Server.IsServer)
                 return NTSTATUS.STATUS_OBJECT_NAME_INVALID;
 
-            NTSTATUS Status = GuestPipeChannel.TryConnectInstance(Server.Channel.BackingPath, Server.Channel.GuestName, out GuestPipeChannel Channel);
+            NTSTATUS Status = GuestPipeChannel.TryConnectInstance(Server.Channel.BackingPath, Server.Channel.GuestName, Opener, out GuestPipeChannel Channel);
             if (Status != NTSTATUS.STATUS_SUCCESS)
                 return Status;
 
@@ -212,7 +217,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 if (Channel.Connected)
                     return Channel.PeerClosed ? PipeStateClosing : PipeStateConnected;
 
-                return IsServer ? PipeStateListening : PipeStateDisconnected;
+                return Channel.Listening ? PipeStateListening : PipeStateDisconnected;
             }
         }
 
@@ -229,7 +234,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             // NT lets a client read what the server wrote before it closed.
             if (IsServer && !Channel.Connected)
-                return NTSTATUS.STATUS_PIPE_LISTENING;
+                return Channel.Listening ? NTSTATUS.STATUS_PIPE_LISTENING : NTSTATUS.STATUS_PIPE_DISCONNECTED;
 
             if (Writing && Channel.PeerClosed)
                 return NTSTATUS.STATUS_PIPE_CLOSING;
@@ -253,22 +258,73 @@ namespace Brovan.Core.Emulation.OS.Windows
                 case FSCTL_PIPE_PEEK:
                     return Peek(ref Data);
 
+                case FSCTL_PIPE_GET_PIPE_ATTRIBUTE:
+                case FSCTL_PIPE_GET_CONNECTION_ATTRIBUTE:
+                case FSCTL_PIPE_GET_HANDLE_ATTRIBUTE:
+                    return GetAttribute(ControlCode, ref Data);
+
                 default:
                     return NTSTATUS.STATUS_INVALID_DEVICE_REQUEST;
             }
         }
 
-        /// <summary>
-        /// STATUS_PENDING while no instance is listening.
-        /// </summary>
+        // NT: NpGetAttribute. A handle has only the attributes it was given.
+        private NTSTATUS GetAttribute(uint ControlCode, ref DeviceData Data)
+        {
+            if (Data.InputLength == 0 || Data.InputBuffer[Data.InputLength - 1] != 0 || Channel == null)
+                return NTSTATUS.STATUS_INVALID_PARAMETER;
+
+            if (Channel.Disconnected)
+                return NTSTATUS.STATUS_PIPE_DISCONNECTED;
+
+            bool OfPipe = ControlCode == FSCTL_PIPE_GET_PIPE_ATTRIBUTE;
+            PipeProcess Process = OfPipe ? Channel.ServerProcess :
+                ControlCode == FSCTL_PIPE_GET_CONNECTION_ATTRIBUTE ? Channel.ClientProcess : default;
+            if (Process.ProcessId == 0)
+                return NTSTATUS.STATUS_NOT_FOUND;
+
+            ReadOnlySpan<byte> Name = Data.InputBuffer.AsSpan(0, (int)Data.InputLength);
+            Name = Name.Slice(0, Name.IndexOf((byte)0));
+            uint Value;
+            if (Name.SequenceEqual(OfPipe ? "ServerProcessId"u8 : "ClientProcessId"u8))
+                Value = Process.ProcessId;
+            else if (Name.SequenceEqual(OfPipe ? "ServerSessionId"u8 : "ClientSessionId"u8))
+                Value = Process.SessionId;
+            else
+                return NTSTATUS.STATUS_NOT_FOUND;
+
+            if (Data.OutputLength < sizeof(uint))
+                return NTSTATUS.STATUS_BUFFER_TOO_SMALL;
+
+            BinaryPrimitives.WriteUInt32LittleEndian(Data.OutputBuffer, Value);
+            Data.Information = sizeof(uint);
+            return NTSTATUS.STATUS_SUCCESS;
+        }
+
+        // NT: NpWaitForNamedPipe. The name has to exist when the wait starts. The wait goes on when it disappears later.
         private NTSTATUS Wait(ref DeviceData Data, BinaryEmulator Instance)
         {
+            if (Channel != null)
+                return NTSTATUS.STATUS_ILLEGAL_FUNCTION;
+
             if (!TryReadWaitName(Data.InputBuffer, Data.InputLength, out string Name))
                 return NTSTATUS.STATUS_INVALID_PARAMETER;
 
-            return GuestPipeChannel.ServerExists(Instance.WinHelper.TranslatePipeAlias(DeviceName + "\\" + Name))
-                ? NTSTATUS.STATUS_SUCCESS
-                : NTSTATUS.STATUS_PENDING;
+            WinSysHelper WinHelper = Instance.WinHelper;
+            PipeAvailability Found = GuestPipeChannel.FindServer(WinHelper.TranslatePipeAlias(DeviceName + "\\" + Name), out long DefaultTimeout);
+            if (Found == PipeAvailability.Listening)
+                return NTSTATUS.STATUS_SUCCESS;
+
+            if (Found == PipeAvailability.Absent && !WinHelper.InPipeWait(Data.FileHandle))
+                return NTSTATUS.STATUS_OBJECT_NAME_NOT_FOUND;
+
+            long Timeout = Data.InputBuffer[WaitTimeoutSpecifiedOffset] != 0 ? BinaryPrimitives.ReadInt64LittleEndian(Data.InputBuffer) : DefaultTimeout;
+            WinPendingIo? SyncIo = Data.File.Synchronous
+                ? WinHelper.SynchronousIo(Data.File, Data.Event, Data.ApcRoutine, Data.ApcContext, Data.IoStatusBlock)
+                : null;
+            return WinHelper.TryContinuePipeWait(Data.FileHandle, WinHelper.TimeoutToMilliseconds(Timeout), PollSliceMilliseconds, SyncIo)
+                ? NTSTATUS.STATUS_PENDING
+                : NTSTATUS.STATUS_IO_TIMEOUT;
         }
 
         private static bool TryReadWaitName(byte[] InputBuffer, uint InputLength, out string Name)
@@ -286,29 +342,16 @@ namespace Brovan.Core.Emulation.OS.Windows
             return Name.Length != 0;
         }
 
-        /// <summary>
-        /// Clamped to the budget the pipe wait uses.
-        /// </summary>
-        internal static int ReadWaitTimeoutMilliseconds(byte[] InputBuffer, uint InputLength)
-        {
-            if (InputBuffer == null || InputLength < WaitNameOffset || InputBuffer[WaitTimeoutSpecifiedOffset] == 0)
-                return BlockingIoMilliseconds;
-
-            long Timeout = BinaryPrimitives.ReadInt64LittleEndian(InputBuffer.AsSpan(0));
-            if (Timeout >= 0)
-                return BlockingIoMilliseconds;
-
-            return (int)Math.Min(WinSysHelper.RelativeTimeToMilliseconds(Timeout), BlockingIoMilliseconds);
-        }
-
         private NTSTATUS Disconnect(BinaryEmulator Instance, WinFile File)
         {
-            if (Channel == null || !Channel.IsServer)
-                return NTSTATUS.STATUS_INVALID_DEVICE_REQUEST;
+            if (Channel == null || Channel.Disconnected)
+                return NTSTATUS.STATUS_PIPE_DISCONNECTED;
+
+            if (!Channel.IsServer)
+                return NTSTATUS.STATUS_ILLEGAL_FUNCTION;
 
             Instance?.WinHelper?.PendingIo.CompleteFile(Instance, File, NTSTATUS.STATUS_PIPE_DISCONNECTED);
-            Channel.Disconnect();
-            return NTSTATUS.STATUS_SUCCESS;
+            return Channel.Disconnect() ? NTSTATUS.STATUS_SUCCESS : NTSTATUS.STATUS_PIPE_DISCONNECTED;
         }
 
         private static bool HasPeekHeader(ref DeviceData Data)
@@ -378,7 +421,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (Usable != NTSTATUS.STATUS_SUCCESS)
             {
                 Data.Information = 0;
-                return Usable == NTSTATUS.STATUS_PIPE_LISTENING ? NTSTATUS.STATUS_INVALID_PIPE_STATE : Usable;
+                return IsServer && !Channel.Connected ? NTSTATUS.STATUS_INVALID_PIPE_STATE : Usable;
             }
 
             if (Available == 0 && Channel.PeerClosed)
@@ -407,7 +450,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             BinaryPrimitives.WriteUInt32LittleEndian(Destination.Slice(0x00), PipeType);
             BinaryPrimitives.WriteUInt32LittleEndian(Destination.Slice(0x04), PipeConfigurationFullDuplex);
             BinaryPrimitives.WriteUInt32LittleEndian(Destination.Slice(0x08), MaximumInstances);
-            BinaryPrimitives.WriteUInt32LittleEndian(Destination.Slice(0x0C), 1);
+            BinaryPrimitives.WriteUInt32LittleEndian(Destination.Slice(0x0C), Channel == null ? 1 : Channel.CurrentInstances);
             BinaryPrimitives.WriteUInt32LittleEndian(Destination.Slice(0x10), InboundQuota);
             BinaryPrimitives.WriteUInt32LittleEndian(Destination.Slice(0x14), (uint)Available);
             BinaryPrimitives.WriteUInt32LittleEndian(Destination.Slice(0x18), OutboundQuota);
@@ -846,10 +889,10 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         public NTSTATUS Create(BinaryEmulator Instance, string DevicePath, byte[] EaBuffer, out string InternalPath, out WinDeviceDelegate Handler)
         {
-            return CreatePipe(DevicePath, out InternalPath, out Handler, out _);
+            return CreatePipe(Instance, DevicePath, out InternalPath, out Handler, out _);
         }
 
-        internal NTSTATUS CreatePipe(string DevicePath, out string InternalPath, out WinDeviceDelegate Handler, out GuestNamedPipe Pipe)
+        internal NTSTATUS CreatePipe(BinaryEmulator Instance, string DevicePath, out string InternalPath, out WinDeviceDelegate Handler, out GuestNamedPipe Pipe)
         {
             InternalPath = null;
             Handler = null;
@@ -863,7 +906,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             }
             else
             {
-                NTSTATUS Status = GuestNamedPipe.TryCreateClient(DevicePath, out Pipe);
+                NTSTATUS Status = GuestNamedPipe.TryCreateClient(DevicePath, PipeProcess.Of(Instance), out Pipe);
                 if (Status != NTSTATUS.STATUS_SUCCESS)
                     return Status;
             }

@@ -6,6 +6,7 @@ namespace Brovan.Core.Emulation.OS.Windows
     internal class NtQueryVolumeInformationFile : IWinSyscall
     {
         private const uint FileFsVolumeInformation = 1;
+        private const uint FileFsLabelInformation = 2;
         private const uint FileFsSizeInformation = 3;
         internal const uint FileFsDeviceInformation = 4;
         private const uint FileFsAttributeInformation = 5;
@@ -22,6 +23,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         private const uint FILE_DEVICE_NAMED_PIPE = 0x00000011;
         internal const uint FILE_DEVICE_NULL = 0x00000015;
         private const uint FILE_DEVICE_SECURE_OPEN = 0x00000100;
+        private const uint FILE_DEVICE_ALLOW_APPCONTAINER_TRAVERSAL = 0x00020000;
         private const uint FILE_CASE_SENSITIVE_SEARCH = 0x00000001;
         private const uint FILE_CASE_PRESERVED_NAMES = 0x00000002;
         private const uint FILE_UNICODE_ON_DISK = 0x00000004;
@@ -52,7 +54,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             Span<byte> Data = stackalloc byte[MaximumInformationBytes];
             int Required = BuildInformation(Instance, FileObj, FsInfoClass, Data);
             if (Required == 0)
-                return WriteStatusBlock(Instance, IoStatusBlockPtr, NTSTATUS.STATUS_INVALID_INFO_CLASS, 0);
+                return FileObj.IsNamedPipe && FsInfoClass != FileFsLabelInformation ? NTSTATUS.STATUS_NOT_SUPPORTED : NTSTATUS.STATUS_INVALID_INFO_CLASS;
             if (Required == HostFailure)
                 return WriteStatusBlock(Instance, IoStatusBlockPtr, NTSTATUS.STATUS_UNSUCCESSFUL, 0);
 
@@ -81,6 +83,9 @@ namespace Brovan.Core.Emulation.OS.Windows
         internal static int BuildInformation(BinaryEmulator Instance, WinFile? FileObj, uint InformationClass, Span<byte> Data)
         {
             Data.Clear();
+            if (FileObj != null && FileObj.IsNamedPipe)
+                return BuildPipeInformation(InformationClass, Data);
+
             WindowsStorageDeviceSupport.VolumeSpace Space = default;
             if (AnswersFromHost(InformationClass) && !WindowsStorageDeviceSupport.TryGetVolumeSpace(out Space))
                 return HostFailure;
@@ -107,8 +112,6 @@ namespace Brovan.Core.Emulation.OS.Windows
                     {
                         if (IsConsoleHandle(FileObj))
                             DeviceType = FILE_DEVICE_CONSOLE;
-                        else if (FileObj.Device && FileObj.Path != null && FileObj.Path.StartsWith("\\Device\\NamedPipe", StringComparison.OrdinalIgnoreCase))
-                            DeviceType = FILE_DEVICE_NAMED_PIPE;
                         else if (FileObj.IsNullDevice)
                         {
                             DeviceType = FILE_DEVICE_NULL;
@@ -147,6 +150,41 @@ namespace Brovan.Core.Emulation.OS.Windows
                         BinaryPrimitives.WriteUInt32LittleEndian(Data.Slice(Offset), SectorSize);
                     BinaryPrimitives.WriteUInt32LittleEndian(Data.Slice(16), 3);
                     return 28;
+
+                default:
+                    return 0;
+            }
+        }
+
+        // NT: NpCommonQueryVolumeInformation.
+        private static int BuildPipeInformation(uint InformationClass, Span<byte> Data)
+        {
+            switch (InformationClass)
+            {
+                case FileFsVolumeInformation:
+                    int LabelBytes = Encoding.Unicode.GetBytes("NamedPipe", Data.Slice(0x12));
+                    BinaryPrimitives.WriteInt32LittleEndian(Data.Slice(12), LabelBytes);
+                    return 0x12 + LabelBytes;
+
+                case FileFsSizeInformation:
+                    BinaryPrimitives.WriteUInt32LittleEndian(Data.Slice(16), 1);
+                    BinaryPrimitives.WriteUInt32LittleEndian(Data.Slice(20), 1);
+                    return 24;
+
+                case FileFsDeviceInformation:
+                    BinaryPrimitives.WriteUInt32LittleEndian(Data, FILE_DEVICE_NAMED_PIPE);
+                    BinaryPrimitives.WriteUInt32LittleEndian(Data.Slice(4), FILE_DEVICE_ALLOW_APPCONTAINER_TRAVERSAL);
+                    return 8;
+
+                case FileFsAttributeInformation:
+                    int NameBytes = Encoding.Unicode.GetBytes("NPFS", Data.Slice(12));
+                    BinaryPrimitives.WriteUInt32LittleEndian(Data, FILE_CASE_PRESERVED_NAMES);
+                    BinaryPrimitives.WriteUInt32LittleEndian(Data.Slice(4), uint.MaxValue);
+                    BinaryPrimitives.WriteInt32LittleEndian(Data.Slice(8), NameBytes);
+                    return 12 + NameBytes;
+
+                case FileFsFullSizeInformation:
+                    return 32;
 
                 default:
                     return 0;

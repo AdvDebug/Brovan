@@ -5,6 +5,8 @@ namespace Brovan.Core.Emulation.OS.Windows
     internal sealed class NtCreateNamedPipeFile : IWinSyscall
     {
         private const uint FILE_CREATE = 2;
+        private const ulong FILE_OPENED = 1;
+        private const ulong FILE_CREATED = 2;
         private const uint FILE_OPEN_IF = 3;
 
         public NTSTATUS Handle(BinaryEmulator Instance)
@@ -21,6 +23,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             uint MaximumInstances = (uint)Instance.WinHelper.GetArg(10);
             uint InboundQuota = (uint)Instance.WinHelper.GetArg(11);
             uint OutboundQuota = (uint)Instance.WinHelper.GetArg(12);
+            ulong DefaultTimeoutPtr = Instance.WinHelper.GetArg(13);
 
             if (FileHandlePtr == 0 || ObjectAttributesPtr == 0 || IoStatusBlockPtr == 0)
                 return NTSTATUS.STATUS_INVALID_PARAMETER;
@@ -29,6 +32,9 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return NTSTATUS.STATUS_ACCESS_VIOLATION;
 
             if (!Instance.IsRegionMapped(IoStatusBlockPtr, (uint)(Instance.WinHelper.PointerSize * 2)))
+                return NTSTATUS.STATUS_ACCESS_VIOLATION;
+
+            if (!Instance.WinHelper.TryReadTimeout(DefaultTimeoutPtr, out long? DefaultTimeout))
                 return NTSTATUS.STATUS_ACCESS_VIOLATION;
 
             if (CreateDisposition != FILE_CREATE && CreateDisposition != FILE_OPEN_IF)
@@ -62,14 +68,16 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             GuestPath = Instance.WinHelper.TranslatePipeAlias(GuestPath);
 
-            NTSTATUS Status = GuestNamedPipe.TryCreateServer(GuestPath, NamedPipeType, ReadMode, CompletionMode, MaximumInstances, InboundQuota, OutboundQuota, out GuestNamedPipe Pipe);
+            PipeOrigin Origin = new PipeOrigin(PipeProcess.Of(Instance), DefaultTimeout ?? 0);
+            NTSTATUS Status = GuestNamedPipe.TryCreateServer(GuestPath, NamedPipeType, ReadMode, CompletionMode, MaximumInstances, InboundQuota, OutboundQuota, Origin, CreateDisposition == FILE_CREATE, out GuestNamedPipe Pipe);
             if (Status != NTSTATUS.STATUS_SUCCESS)
             {
                 Instance.WinHelper.WriteIoStatusBlock(Instance, IoStatusBlockPtr, Status, 0);
                 return Status;
             }
 
-            return NtCreateFile.CreateDeviceHandle(Instance, FileHandlePtr, IoStatusBlockPtr, DesiredAccess, GuestPath, Pipe.HandleControl, Pipe, CreateOptions, Inherit);
+            return NtCreateFile.CreateDeviceHandle(Instance, FileHandlePtr, IoStatusBlockPtr, DesiredAccess, GuestPath, Pipe.HandleControl, Pipe, CreateOptions, Inherit,
+                Pipe.Channel.IsFirstInstance ? FILE_CREATED : FILE_OPENED);
         }
     }
 }

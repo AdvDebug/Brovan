@@ -185,7 +185,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             }
 
             Status = Device is NamedPipeDevice PipeDevice
-                ? PipeDevice.CreatePipe(DevicePath, out InternalPath, out Handler, out Pipe)
+                ? PipeDevice.CreatePipe(Emulator, DevicePath, out InternalPath, out Handler, out Pipe)
                 : Device.Create(Emulator, DevicePath, EaBuffer ?? Array.Empty<byte>(), out InternalPath, out Handler, out Information);
 
             if (Status == NTSTATUS.STATUS_SUCCESS && (string.IsNullOrEmpty(InternalPath) || Handler == null))
@@ -495,10 +495,15 @@ namespace Brovan.Core.Emulation.OS.Windows
             return true;
         }
 
+        private const int LongestPipeWaitSlice = 16;
+
+        internal bool InPipeWait(ulong FileHandle)
+            => Emulator.CurrentThread is EmulatedThread Thread && WinEmulatedThread.TryGetState(Thread)?.PipeWaitHandle == FileHandle;
+
         /// <summary>
         /// The deadline spans every park, so it is kept per thread and handle rather than per call.
         /// </summary>
-        public bool TryContinuePipeWait(ulong FileHandle, int TimeoutMilliseconds, int SliceMilliseconds, WinPendingIo? SyncIo = null)
+        public bool TryContinuePipeWait(ulong FileHandle, long TimeoutMilliseconds, int SliceMilliseconds, WinPendingIo? SyncIo = null)
         {
             EmulatedThread Thread = Emulator.CurrentThread;
             if (Thread == null)
@@ -510,14 +515,19 @@ namespace Brovan.Core.Emulation.OS.Windows
             {
                 State.PipeWaitHandle = FileHandle;
                 State.PipeWaitDeadline = Emulator.CreateEmulatedDeadlineMilliseconds(TimeoutMilliseconds);
+                State.PipeWaitSlice = SliceMilliseconds;
             }
             else if (Emulator.IsEmulatedDeadlineExpired(State.PipeWaitDeadline))
             {
                 ClearPipeWait();
                 return false;
             }
+            else
+            {
+                State.PipeWaitSlice = Math.Max(SliceMilliseconds, Math.Min(State.PipeWaitSlice * 2, LongestPipeWaitSlice));
+            }
 
-            if (TryRetrySyscallAfterSlice(SliceMilliseconds, SyncIo))
+            if (TryRetrySyscallAfterSlice(State.PipeWaitSlice, SyncIo))
                 return true;
 
             ClearPipeWait();
@@ -13071,6 +13081,8 @@ namespace Brovan.Core.Emulation.OS.Windows
             {
                 if (File.Shared != null || File.DeleteOnClose || File.DeletePending)
                     ReleaseFileObject(File, HandleManager.IsHeld(File));
+                else if (File.Pipe != null && !HandleManager.IsHeld(File))
+                    File.Pipe.Dispose();
             }
         }
 

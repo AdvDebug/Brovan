@@ -31,6 +31,9 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (Listen && Pipe.IsServer && Pipe.Channel.Connected)
                 return Pipe.Channel.PeerClosed ? NTSTATUS.STATUS_PIPE_CLOSING : NTSTATUS.STATUS_PIPE_CONNECTED;
 
+            if (Listen)
+                Pipe.Channel.Listen();
+
             PipeRequest Request = PipeIo.Create(Instance, Listen ? PipeRequestKind.Listen : PipeRequestKind.Transceive, File, Event, ApcRoutine, ApcContext, IoStatusBlockPtr);
 
             if (!Listen)
@@ -115,23 +118,11 @@ namespace Brovan.Core.Emulation.OS.Windows
                     }
                 }
 
-                if (File.HostStream != HostStreamKind.None && Status == NTSTATUS.STATUS_PENDING)
+                if (File.IsNamedPipe && Status == NTSTATUS.STATUS_PENDING)
                     return Status;
 
-                // Only FSCTL_PIPE_WAIT returns pending here.
-                if (File.Pipe != null && Status == NTSTATUS.STATUS_PENDING)
-                {
-                    int TimeoutMilliseconds = GuestNamedPipe.ReadWaitTimeoutMilliseconds(Data.InputBuffer, Data.InputLength);
-                    WinPendingIo? SyncIo = File.Synchronous ? Instance.WinHelper.SynchronousIo(File, Event, ApcRoutine, ApcContext, IoStatusBlockPtr) : null;
-                    if (Instance.WinHelper.TryContinuePipeWait(FileHandle, TimeoutMilliseconds, GuestNamedPipe.PollSliceMilliseconds, SyncIo))
-                        return NTSTATUS.STATUS_PENDING;
-
-                    Status = NTSTATUS.STATUS_IO_TIMEOUT;
-                }
-                else if (File.Pipe != null)
-                {
+                if (File.Pipe != null)
                     Instance.WinHelper.ClearPipeWait();
-                }
 
                 if (!NtDeviceIoControlFile.WriteBackControlOutput(Instance, Status, OutputBufferPtr, OutputBufferLength, in Data))
                     Status = NTSTATUS.STATUS_ACCESS_VIOLATION;
