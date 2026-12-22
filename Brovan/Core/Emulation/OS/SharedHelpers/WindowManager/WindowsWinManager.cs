@@ -2181,6 +2181,25 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                 _followsPointer = TrackMouseEvent(ref track);
             }
 
+            // The guest may capture the mouse for a press that this window took, and only the host window can hear of a release
+            // beyond its edge.
+            private void HoldPointer(uint message, uint keys)
+            {
+                const uint AnyButton = 0x0001 | 0x0002 | 0x0010 | 0x0020 | 0x0040;
+
+                if (message is WM_LBUTTONDOWN or WM_RBUTTONDOWN or WM_MBUTTONDOWN or WM_XBUTTONDOWN)
+                    SetCapture(_hwnd);
+                else if (message != WM_MOUSEMOVE && (keys & AnyButton) == 0 && GetCapture() == _hwnd)
+                    ReleaseCapture();
+            }
+
+            private bool IsOutside(IntPtr point)
+            {
+                int x = unchecked((short)(long)point);
+                int y = unchecked((short)((long)point >> 16));
+                return GetClientRect(_hwnd, out RECT client) && (x < 0 || y < 0 || x >= client.Right || y >= client.Bottom);
+            }
+
             // The maximized position counts from the corner of the monitor.
             private unsafe void LimitToWorkArea(IntPtr minMaxInfo)
             {
@@ -2211,6 +2230,7 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
             private IntPtr RunFrameDrag(IntPtr command, IntPtr point)
             {
                 _frameDrag = false;
+                ReleaseCapture();
                 IntPtr Result = DefWindowProcW(_hwnd, WM_SYSCOMMAND, command, point);
                 POINT Origin = new POINT { X = 0, Y = 0 };
                 if (GetCursorPos(out POINT End) && ClientToScreen(_hwnd, ref Origin))
@@ -2476,9 +2496,11 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                     case WM_XBUTTONUP:
                     {
                         FollowPointer();
+                        HoldPointer(msg, unchecked((uint)(long)wParam));
                         POINT origin = new POINT { X = 0, Y = 0 };
                         if (ClientToScreen(_hwnd, ref origin))
-                            HostEventQueue.EnqueuePointer(msg, unchecked((ulong)(long)wParam), unchecked((ulong)(long)lParam), _guestWindow, origin.X, origin.Y);
+                            HostEventQueue.EnqueuePointer(msg, unchecked((ulong)(long)wParam), unchecked((ulong)(long)lParam), _guestWindow, origin.X, origin.Y,
+                                IsOutside(lParam));
                         else
                             HostEventQueue.Enqueue(msg, unchecked((ulong)(long)wParam), unchecked((ulong)(long)lParam), _guestWindow);
 
@@ -2694,6 +2716,16 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
         [DllImport("user32.dll")]
         [return: MarshalAs(UnmanagedType.Bool)]
         private static extern bool TrackMouseEvent(ref TRACKMOUSEEVENT lpEventTrack);
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr SetCapture(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr GetCapture();
+
+        [DllImport("user32.dll")]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool ReleaseCapture();
 
         [StructLayout(LayoutKind.Sequential)]
         private struct WINDOWPOS

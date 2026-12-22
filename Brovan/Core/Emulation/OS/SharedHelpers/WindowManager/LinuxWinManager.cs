@@ -1177,15 +1177,15 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
             HostEventQueue.Enqueue(message, messageKey, BuildKeyLParam(scanCode, down, altHeld), window);
         }
 
-        private static void EnqueuePointer(uint message, ulong keys, int x, int y, int rootX, int rootY, ulong window)
+        private static void EnqueuePointer(uint message, ulong keys, int x, int y, int rootX, int rootY, ulong window, bool outside = false)
         {
             if (window == 0)
                 HostEventQueue.Enqueue(message, keys, HostEventQueue.MakeLParam(x, y));
             else
-                HostEventQueue.EnqueuePointer(message, keys, HostEventQueue.MakeLParam(x, y), window, rootX - x, rootY - y);
+                HostEventQueue.EnqueuePointer(message, keys, HostEventQueue.MakeLParam(x, y), window, rootX - x, rootY - y, outside);
         }
 
-        private void TranslateButton(ref X11.XButtonEvent button, bool pressed, ulong window)
+        private void TranslateButton(ref X11.XButtonEvent button, bool pressed, ulong window, bool outside = false)
         {
             uint keys = StateToMouseKeys(button.State);
 
@@ -1216,7 +1216,7 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
 
             // X reports the button state before the event, and a Win32 button message carries the state after it.
             keys = pressed ? keys | flag : keys & ~flag;
-            EnqueuePointer(pressed ? down : up, keys | (xbutton << 16), button.X, button.Y, button.XRoot, button.YRoot, window);
+            EnqueuePointer(pressed ? down : up, keys | (xbutton << 16), button.X, button.Y, button.XRoot, button.YRoot, window, outside);
         }
 
         private static void ServeExpose(BackingStore store, ref X11.XEvent nativeEvent, ulong guest)
@@ -1256,13 +1256,17 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
 
                 case X11.ButtonPress:
                 case X11.ButtonRelease:
-                    TranslateButton(ref Unsafe.As<X11.XEvent, X11.XButtonEvent>(ref nativeEvent), nativeEvent.Type == X11.ButtonPress, guest);
-                    return true;
+                    {
+                        ref X11.XButtonEvent button = ref Unsafe.As<X11.XEvent, X11.XButtonEvent>(ref nativeEvent);
+                        TranslateButton(ref button, nativeEvent.Type == X11.ButtonPress, guest, topLevel.IsOutside(button.X, button.Y));
+                        return true;
+                    }
 
                 case X11.MotionNotify:
                     {
                         ref X11.XMotionEvent motion = ref Unsafe.As<X11.XEvent, X11.XMotionEvent>(ref nativeEvent);
-                        EnqueuePointer(WM_MOUSEMOVE, StateToMouseKeys(motion.State), motion.X, motion.Y, motion.XRoot, motion.YRoot, guest);
+                        EnqueuePointer(WM_MOUSEMOVE, StateToMouseKeys(motion.State), motion.X, motion.Y, motion.XRoot, motion.YRoot, guest,
+                            topLevel.IsOutside(motion.X, motion.Y));
                         return true;
                     }
 
@@ -3282,6 +3286,8 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
             }
 
             public void BeginFrameDrag(uint command) => _manager.BeginFrameDrag(_window, command);
+
+            internal bool IsOutside(int x, int y) => x < 0 || y < 0 || x >= _width || y >= _height;
 
             public void WarpCursor(int clientX, int clientY)
             {

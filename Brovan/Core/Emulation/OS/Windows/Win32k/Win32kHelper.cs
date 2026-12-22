@@ -39,9 +39,13 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         // Names input that asked for its hit.
         public readonly uint Serial;
 
+        // Mouse input beyond the window that the host holds the pointer for.
+        public readonly bool Outside;
+
         public Win32kMessage(ulong Hwnd, uint Message, ulong WParam, ulong LParam, uint Time, int X, int Y, uint TargetThreadId = 0, bool Notification = false,
-            bool IsInput = false, bool AsksHit = false, uint Serial = 0)
+            bool IsInput = false, bool AsksHit = false, uint Serial = 0, bool Outside = false)
         {
+            this.Outside = Outside;
             this.IsInput = IsInput;
             this.AsksHit = AsksHit;
             this.Serial = Serial;
@@ -432,6 +436,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             public (ulong Hwnd, uint Hit) PressedFrameButton;
             public readonly MouseTrack Track = new();
             public uint LastInputSerial;
+            public bool HasOutsideInput;
 
             public uint QueuedWakeBits;
             public bool QueuedWakeBitsValid;
@@ -5140,7 +5145,8 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             return PostMessage(Instance, GetState(Instance), 0, Message, WParam, LParam, TargetThreadId);
         }
 
-        private static void PostInput(BinaryEmulator Instance, Win32kState State, ulong Hwnd, uint Message, ulong WParam, ulong LParam, long HostTick, bool AsksHit)
+        private static void PostInput(BinaryEmulator Instance, Win32kState State, ulong Hwnd, uint Message, ulong WParam, ulong LParam, long HostTick, bool AsksHit,
+            bool Outside)
         {
             if (Instance.WinHelper.GetWindow(Hwnd) == null || Instance.WinHelper.IsDesktopWindow(Hwnd))
                 return;
@@ -5148,7 +5154,8 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             long Age = Math.Max(Environment.TickCount64 - HostTick, 0);
             uint Time = unchecked((uint)(Instance.EmulatedTickCount64 - Age));
             State.MessageQueue.Enqueue(new Win32kMessage(Hwnd, Message, WParam, LParam, Time, State.CursorScreenX, State.CursorScreenY,
-                IsInput: true, AsksHit: AsksHit, Serial: AsksHit ? ++State.LastInputSerial : 0));
+                IsInput: true, AsksHit: AsksHit, Serial: AsksHit ? ++State.LastInputSerial : 0, Outside: Outside));
+            State.HasOutsideInput |= Outside;
             NoteQueuedMessage(State, Message);
             Instance.WakeSignal.Bump();
         }
@@ -5417,6 +5424,9 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             if (State.QueuedNotifications != 0)
                 DropOvertakenNotifications(Instance, State);
 
+            if (State.HasOutsideInput)
+                SettleOutsideInput(Instance, State);
+
             int Index = 0;
             foreach (Win32kMessage Candidate in State.MessageQueue)
             {
@@ -5495,6 +5505,46 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
             Message = default;
             return false;
+        }
+
+        // NT holds the pointer for a capture only, and input that is read before can start one. So the first input that waits is
+        // settled when a thread reads. Beyond the window it goes to another window of the program or to none.
+        private static void SettleOutsideInput(BinaryEmulator Instance, Win32kState State)
+        {
+            while (true)
+            {
+                int Index = 0;
+                Win32kMessage Input = default;
+                foreach (Win32kMessage Queued in State.MessageQueue)
+                {
+                    if (IsQueuedPointerInput(Queued))
+                    {
+                        Input = Queued;
+                        break;
+                    }
+
+                    Index++;
+                }
+
+                State.HasOutsideInput = Input.IsInput;
+                if (!Input.Outside || GetCaptureWindow(Instance) != 0)
+                    return;
+
+                ulong Root = Instance.WinHelper.GetRootWindow(Instance.WinHelper.GetWindow(Input.Hwnd))?.Hwnd ?? 0;
+                WinWindow Under = TopLevelFromPoint(Instance, Input.X, Input.Y);
+                if (Under == null || Under.Hwnd == Root || (Under.Style & WindowStyleDisabled) != 0)
+                {
+                    RemoveMessageAt(State, Index);
+                    State.Track.PointerLeft(Instance, Root);
+                    continue;
+                }
+
+                GetClientScreenOrigin(Instance, Under.Hwnd, out int Left, out int Top);
+                ulong LParam = HostEventQueue.MakeLParam(Input.X - Left, Input.Y - Top);
+                ulong Target = ResolveInputTarget(Instance, Under.Hwnd, Input.Message, ref LParam);
+                RemoveMessageAt(State, Index, new Win32kMessage(Target, Input.Message, Input.WParam, LParam, Input.Time, Input.X, Input.Y, IsInput: true));
+                return;
+            }
         }
 
         private const uint DoubleClickDelta = 2;
@@ -6516,7 +6566,8 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                     }
 
                     ulong Target = ResolveInputTarget(Instance, Root, Message, ref LParam);
-                    PostInput(Instance, State, Target, Message, WParam, LParam, Event.Tick, HasOwnHitTest(Instance, Root, Message));
+                    PostInput(Instance, State, Target, Message, WParam, LParam, Event.Tick, !Event.Outside && HasOwnHitTest(Instance, Root, Message),
+                        Event.Outside);
 
                     if (State.MouseInPointer)
                         PostPointerMessage(Instance, State, Target, Message, WParam);
@@ -10499,12 +10550,12 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             return true;
         }
 
-        private static void RemoveMessageAt(Win32kState State, int Index)
+        private static void RemoveMessageAt(Win32kState State, int Index, Win32kMessage? Replacement = null)
         {
             Queue<Win32kMessage> Queue = State.MessageQueue;
             State.QueuedWakeBitsValid = false;
 
-            if (Index == 0)
+            if (Index == 0 && Replacement == null)
             {
                 Queue.Dequeue();
                 return;
@@ -10516,6 +10567,8 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 Win32kMessage Message = Queue.Dequeue();
                 if (i != Index)
                     Queue.Enqueue(Message);
+                else if (Replacement is { } New)
+                    Queue.Enqueue(New);
             }
         }
 

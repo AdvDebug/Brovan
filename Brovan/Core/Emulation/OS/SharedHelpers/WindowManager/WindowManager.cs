@@ -30,6 +30,9 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
             public bool ScreenPoint;
             public long Tick;
 
+            // The host holds the pointer for Window while a button is down, and the point is beyond it.
+            public bool Outside;
+
             // The place revision of the guest request whose outcome this geometry is, or 0 when the host or the user made it.
             public uint Answers;
         }
@@ -261,7 +264,7 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
             });
         }
 
-        public static void EnqueuePointer(uint message, ulong wParam, ulong lParam, ulong window, int originX, int originY)
+        public static void EnqueuePointer(uint message, ulong wParam, ulong lParam, ulong window, int originX, int originY, bool outside = false)
         {
             Enqueue(new HostEvent
             {
@@ -271,7 +274,8 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                 Window = window,
                 HasOrigin = true,
                 OriginX = originX,
-                OriginY = originY
+                OriginY = originY,
+                Outside = outside
             });
         }
 
