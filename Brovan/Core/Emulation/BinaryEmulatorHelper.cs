@@ -452,6 +452,41 @@ namespace Brovan.Core.Emulation
                 return Local;
             }
         }
+
+        // As MIB_TCP_STATE numbers it, or 0 when the host gives none.
+        public uint TcpState
+        {
+            get
+            {
+                const uint IocInOut = 0xC0000000;
+                const uint IocVendor = 0x18000000;
+                const int SioTcpInfo = unchecked((int)(IocInOut | IocVendor | 39));
+                const int TcpInfoBytes = 88;
+                const int TcpInfoOption = 11;
+                try
+                {
+                    if (OperatingSystem.IsWindows())
+                    {
+                        byte[] Info = new byte[TcpInfoBytes];
+                        _socket.IOControl(SioTcpInfo, new byte[sizeof(uint)], Info);
+                        uint State = BinaryPrimitives.ReadUInt32LittleEndian(Info);
+                        return State < 11 ? State + 1 : 0;
+                    }
+
+                    Span<byte> First = stackalloc byte[sizeof(ulong)];
+                    _socket.GetRawSocketOption((int)SocketOptionLevel.Tcp, TcpInfoOption, First);
+
+                    // Linux: ESTABLISHED, SYN_SENT, SYN_RECV, FIN_WAIT1, FIN_WAIT2, TIME_WAIT, CLOSE, CLOSE_WAIT, LAST_ACK, LISTEN, CLOSING, NEW_SYN_RECV.
+                    ReadOnlySpan<byte> States = [0, 5, 3, 4, 6, 7, 11, 1, 8, 10, 2, 9, 4];
+                    return First[0] < States.Length ? States[First[0]] : 0u;
+                }
+                catch (SocketException)
+                {
+                    return 0;
+                }
+            }
+        }
+
         public AddressFamily AddressFamily => _socket.AddressFamily;
         public SocketType SocketType => _socket.SocketType;
         public ProtocolType ProtocolType => _socket.ProtocolType;

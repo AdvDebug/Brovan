@@ -6,6 +6,7 @@ using System.Collections.Generic;
 using System.Net;
 using System.Net.Sockets;
 using System.Numerics;
+using System.Security;
 using System.Threading;
 using Brovan.Core.Emulation;
 using Brovan.Core.Emulation.OS.SharedHelpers;
@@ -123,8 +124,11 @@ namespace Brovan.Core.Emulation.OS.Windows
         private bool _superAcceptTarget;
         private byte[]? _context;
         private long _connectedAt;
+        private IPEndPoint? _connectingTo;
+        private long _boundAt;
+        private bool _chosePort;
 
-        private readonly Dictionary<int, BrovanSocket> _PendingAccepted = new();
+        private readonly Dictionary<int, (BrovanSocket Socket, long At)> _PendingAccepted = new();
         private int _listenSequence;
 
         private readonly EndpointEvents _events = new();
@@ -163,7 +167,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             try { _socket?.Dispose(); } catch { }
             _socket = null;
 
-            foreach (BrovanSocket Accepted in _PendingAccepted.Values)
+            foreach ((BrovanSocket Accepted, long _) in _PendingAccepted.Values)
                 Accepted.Dispose();
 
             _PendingAccepted.Clear();
@@ -189,6 +193,111 @@ namespace Brovan.Core.Emulation.OS.Windows
             _selectReads = false;
             if (Released != null)
                 Instance.WinHelper.AfdRequests.ReleaseSocket(this, Released);
+        }
+
+        private static IEnumerable<AfdDevice> EndpointsOf(BinaryEmulator Instance)
+        {
+            foreach (WinFile File in Instance.WinHelper.WinFiles)
+            {
+                if (File.Handler?.Target is AfdDevice Endpoint)
+                    yield return Endpoint;
+            }
+        }
+
+        /// <returns>The number to go on from, or 0 at the end.</returns>
+        internal static int ListEndpoints(BinaryEmulator Instance, ProtocolType Protocol, int First, int Room, List<SessionEndpoint> Into)
+        {
+            int Seen = 0;
+            foreach (AfdDevice Endpoint in EndpointsOf(Instance))
+            {
+                if (Endpoint._socket is not { } Socket || (Socket.SocketType == SocketType.Stream) != (Protocol == ProtocolType.Tcp))
+                    continue;
+
+                if (Seen++ >= First)
+                {
+                    if (Room == 0)
+                        return Seen - 1;
+
+                    if (Endpoint.TryDescribe(Socket, Endpoint._connectedAt != 0 ? Endpoint._connectedAt : Endpoint._boundAt, Endpoint.IsListening, out SessionEndpoint Own))
+                    {
+                        Into.Add(Own);
+                        Room--;
+                    }
+                }
+
+                foreach ((BrovanSocket Socket, long At) Unclaimed in Endpoint._PendingAccepted.Values)
+                {
+                    if (Seen++ < First)
+                        continue;
+
+                    if (Room == 0)
+                        return Seen - 1;
+
+                    if (Endpoint.TryDescribe(Unclaimed.Socket, Unclaimed.At, Listening: false, out SessionEndpoint Waiting))
+                    {
+                        Into.Add(Waiting);
+                        Room--;
+                    }
+                }
+            }
+
+            return 0;
+        }
+
+        private bool TryDescribe(BrovanSocket Socket, long At, bool Listening, out SessionEndpoint Described)
+        {
+            const uint StateClosed = 1;
+            const uint StateListen = 2;
+            const uint StateSynSent = 3;
+
+            Described = default;
+            try
+            {
+                if (!Socket.IsBound || Socket.LocalEndPoint is not IPEndPoint Local)
+                    return false;
+
+                IPEndPoint? Remote = null;
+                bool Stream = Socket.SocketType == SocketType.Stream;
+                if (Stream)
+                {
+                    Described.State = Listening ? StateListen : Socket.TcpState;
+                    if (Described.State == 0 && _connectPending)
+                        Described.State = StateSynSent;
+
+                    if (Described.State is 0 or StateClosed)
+                        return false;
+                }
+
+                if (!Listening && Socket.Connected)
+                    Remote = Socket.RemoteEndPoint as IPEndPoint;
+                else if (!Listening && Stream)
+                    Remote = _connectingTo;
+
+                Described.CreatedAt = At;
+                Described.ChosenPort = _chosePort;
+                Described.DualStack = !_v6Only && Local.Address.Equals(IPAddress.IPv6Any);
+                Span<byte> Names = Described.Names;
+                WriteName(Local, Stream, Names);
+                if (Remote != null)
+                    WriteName(Remote, Stream, Names.Slice(SessionEndpoint.NameBytes));
+                else if (Stream)
+                    Names.Slice(0, sizeof(ushort)).CopyTo(Names.Slice(SessionEndpoint.NameBytes));
+
+                return true;
+            }
+            catch (Exception Ex) when (Ex is SocketException or ObjectDisposedException or SecurityException)
+            {
+                return false;
+            }
+        }
+
+        // NT: TCP names an IPv4 connection of an IPv6 socket by its IPv4 addresses, and UDP by the mapped ones.
+        private static void WriteName(IPEndPoint Name, bool Unmap, Span<byte> Into)
+        {
+            if (Unmap && Name.Address.IsIPv4MappedToIPv6)
+                Name = new IPEndPoint(Name.Address.MapToIPv4(), Name.Port);
+
+            BuildHostSockaddr(Name).CopyTo(Into);
         }
 
         private static int DecodeRequest(uint Ioctl) => (int)((Ioctl >> 2) & 0x03FF);
@@ -544,6 +653,8 @@ namespace Brovan.Core.Emulation.OS.Windows
             try
             {
                 _socket.Bind(IpEndPoint);
+                _boundAt = Instance.GetEmulatedSystemTimeFileTimeUtc();
+                _chosePort = IpEndPoint.Port != 0;
                 Instance.WinHelper.AfdRequests.Reselect(Instance, this);
                 return NTSTATUS.STATUS_SUCCESS;
             }
@@ -644,7 +755,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (Sequence == 0)
                 Sequence = ++_listenSequence;
 
-            _PendingAccepted[Sequence] = Accepted;
+            _PendingAccepted[Sequence] = (Accepted, Instance.GetEmulatedSystemTimeFileTimeUtc());
             byte[] SockAddr = BuildHostSockaddr(Remote);
             BinaryPrimitives.WriteInt32LittleEndian(Response, Sequence);
             SockAddr.CopyTo(Response.Slice(4));
@@ -664,8 +775,8 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             if (!Instance.WriteMemory(Listen.Output, Response.Slice(0, Length)))
             {
-                if (_PendingAccepted.Remove(BinaryPrimitives.ReadInt32LittleEndian(Response), out BrovanSocket? Orphan))
-                    Orphan.Dispose();
+                if (_PendingAccepted.Remove(BinaryPrimitives.ReadInt32LittleEndian(Response), out (BrovanSocket Socket, long At) Orphan))
+                    Orphan.Socket.Dispose();
 
                 Status = NTSTATUS.STATUS_ACCESS_VIOLATION;
                 return true;
@@ -691,7 +802,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             int Sequence = BitConverter.ToInt32(Data.InputBuffer, 4);
             ulong AcceptHandle = ReadPtr(Instance, Data.InputBuffer, 8);
 
-            if (!_PendingAccepted.TryGetValue(Sequence, out BrovanSocket Accepted))
+            if (!_PendingAccepted.TryGetValue(Sequence, out (BrovanSocket Socket, long At) Accepted))
                 return NTSTATUS.STATUS_INVALID_PARAMETER;
 
             WinFile? AcceptFile = Instance.WinHelper.GetFileByHandle(AcceptHandle, AccessMask.GiveTemp);
@@ -704,18 +815,18 @@ namespace Brovan.Core.Emulation.OS.Windows
             _PendingAccepted.Remove(Sequence);
             Consume(AFD_POLL_ACCEPT);
             Instance.WinHelper.AfdRequests.Reselect(Instance, this);
-            TargetEndpoint.Adopt(Instance, Accepted);
+            TargetEndpoint.Adopt(Instance, Accepted.Socket, Accepted.At);
             Instance.WinHelper.AfdRequests.Recheck(Instance, TargetEndpoint);
             return NTSTATUS.STATUS_SUCCESS;
         }
 
-        private void Adopt(BinaryEmulator Instance, BrovanSocket Accepted)
+        private void Adopt(BinaryEmulator Instance, BrovanSocket Accepted, long At)
         {
             Accepted.Blocking = false;
             ReleaseSocket(Instance);
             _socket = Accepted;
             IsListening = false;
-            _connectedAt = Instance.GetEmulatedSystemTimeFileTimeUtc();
+            _connectedAt = At;
         }
 
         // AFD_SUPER_ACCEPT_INFO: SanActive, FixAddressAlignment, accept handle, then receive, local and remote lengths.
@@ -780,7 +891,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             }
 
             Consume(AFD_POLL_ACCEPT);
-            Accept.Target.Adopt(Instance, Accepted);
+            Accept.Target.Adopt(Instance, Accepted, Instance.GetEmulatedSystemTimeFileTimeUtc());
             return true;
         }
 
@@ -3068,11 +3179,8 @@ namespace Brovan.Core.Emulation.OS.Windows
                     Accept.Io.Event?.ReleaseKept();
 
                 Accepts.Clear();
-                foreach (WinFile File in Instance.WinHelper.WinFiles)
+                foreach (AfdDevice Endpoint in EndpointsOf(Instance))
                 {
-                    if (File.Handler?.Target is not AfdDevice Endpoint)
-                        continue;
-
                     SetSelect(Endpoint, null, 0);
                     Endpoint.ReleaseSocket(Instance);
                     Endpoint.Dispose();
@@ -3717,7 +3825,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
                 if (Endpoint.HasNoPathTo(Socket, Remote))
                 {
-                    Begin();
+                    Begin(Remote);
                     Result = SocketError.AddressNotAvailable;
                     Finish();
                     return NTSTATUS.STATUS_PENDING;
@@ -3738,17 +3846,18 @@ namespace Brovan.Core.Emulation.OS.Windows
                     return Ex is SocketException SocketEx ? MapSocketError(SocketEx.SocketErrorCode) : NTSTATUS.STATUS_UNSUCCESSFUL;
                 }
 
-                Begin();
+                Begin(Remote);
                 if (!Pending)
                     OnHostCompleted(null, Args);
 
                 return NTSTATUS.STATUS_PENDING;
             }
 
-            private void Begin()
+            private void Begin(IPEndPoint Remote)
             {
                 Io.Event?.MarkKept();
                 Endpoint._connectPending = true;
+                Endpoint._connectingTo = Remote;
                 Endpoint._connectFailure = NTSTATUS.STATUS_SUCCESS;
                 Endpoint._events.Forget(AFD_POLL_CONNECT_FAIL);
                 Owner.InFlight++;
@@ -3815,6 +3924,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             {
                 NTSTATUS Status = MapSocketError(Result);
                 Endpoint._connectPending = false;
+                Endpoint._connectingTo = null;
                 Endpoint._connectFailure = (int)Status < 0 ? Status : NTSTATUS.STATUS_SUCCESS;
                 if ((int)Status >= 0)
                     Endpoint._connectedAt = Instance.GetEmulatedSystemTimeFileTimeUtc();

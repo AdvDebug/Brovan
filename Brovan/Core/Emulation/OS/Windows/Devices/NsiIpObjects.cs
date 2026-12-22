@@ -500,17 +500,17 @@ namespace Brovan.Core.Emulation.OS.Windows
             Rows = (_, Network) => new[] { BuildIpGlobalRow(Network, Module == Ipv6ModuleGuid) },
         };
 
-        private static NTSTATUS LookupIpCompartment(NsiObject Object, BinaryEmulator Instance, GuestNetworkSnapshot Network, uint Action, ReadOnlySpan<byte> Key,
+        private static NTSTATUS LookupIpCompartment(NsiObject Object, BinaryEmulator Instance, in NsiSource Source, uint Action, ReadOnlySpan<byte> Key,
             out NsiRow Row)
         {
             if (Action != ActionGetExact)
-                return FindRow(Object, Object.RowsOf(Instance, Network), Action, Key, out Row);
+                return FindRow(Object, Object.RowsOf(Instance, in Source), Action, Key, out Row);
 
             Row = null;
             if (!IsCallerCompartment(BinaryPrimitives.ReadUInt32LittleEndian(Key)))
                 return NTSTATUS.STATUS_NOT_FOUND;
 
-            Row = BuildIpCompartmentRow(Instance, Network, Object.Module == Ipv6ModuleGuid);
+            Row = BuildIpCompartmentRow(Instance, Source.Network, Object.Module == Ipv6ModuleGuid);
             return NTSTATUS.STATUS_SUCCESS;
         }
 
@@ -580,10 +580,11 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         // NT picks the longest matching route of lowest metric, then a source address on its interface
         // (IppGetAllBestRouteParameters).
-        private static NTSTATUS LookupBestRoute(NsiObject Object, BinaryEmulator Instance, GuestNetworkSnapshot Network, uint Action, ReadOnlySpan<byte> Key,
+        private static NTSTATUS LookupBestRoute(NsiObject Object, BinaryEmulator Instance, in NsiSource From, uint Action, ReadOnlySpan<byte> Key,
             out NsiRow Row)
         {
             const uint ZoneMask = 0x0FFFFFFF;
+            GuestNetworkSnapshot Network = From.Network;
 
             Row = null;
             if (Action != ActionGetExact)

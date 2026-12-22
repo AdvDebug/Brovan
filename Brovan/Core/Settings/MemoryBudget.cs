@@ -203,6 +203,9 @@ namespace Brovan.Core.Settings
         // Host addresses that one guest network adapter reports.
         public static int GuestNetworkAddresses { get; private set; }
 
+        // Endpoints of the other processes in one TCP or UDP table.
+        public static int SessionEndpoints { get; private set; }
+
         // Application hives one process holds loaded.
         public static int AppHives { get; private set; }
 
@@ -356,6 +359,7 @@ namespace Brovan.Core.Settings
             StartMenuLinks = (int)Pick(Off: 2048, Minimal: 1536, Medium: 1024, High: 768, Aggressive: 512);
             HostMessageBoxes = (int)Pick(Off: 64, Minimal: 48, Medium: 32, High: 16, Aggressive: 8);
             GuestNetworkAddresses = (int)Pick(Off: 64, Minimal: 48, Medium: 32, High: 24, Aggressive: 16);
+            SessionEndpoints = (int)Pick(Off: 65536, Minimal: 49152, Medium: 32768, High: 16384, Aggressive: 8192);
             SideBySideManifestBytes = (int)Kilobytes(Pick(Off: 1024, Minimal: 1024, Medium: 512, High: 256, Aggressive: 256));
             ActivationContextAssemblies = (int)Pick(Off: 64, Minimal: 64, Medium: 48, High: 32, Aggressive: 16);
             ActivationContextBytes = (int)Kilobytes(Pick(Off: 1024, Minimal: 1024, Medium: 512, High: 256, Aggressive: 128));

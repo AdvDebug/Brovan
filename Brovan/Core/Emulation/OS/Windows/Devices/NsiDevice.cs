@@ -1,5 +1,7 @@
 using System;
 using System.Buffers.Binary;
+using System.Collections.Generic;
+using System.Net.Sockets;
 using Brovan.Core.Emulation.OS.SharedHelpers;
 using Brovan.Core.Helpers;
 
@@ -35,12 +37,18 @@ namespace Brovan.Core.Emulation.OS.Windows
         internal static readonly Guid Ipv4ModuleGuid = new Guid("eb004a00-9b1a-11d4-9123-0050047759bc");
         internal static readonly Guid Ipv6ModuleGuid = new Guid("eb004a01-9b1a-11d4-9123-0050047759bc");
         private const uint IpObjectCount = 37;
+        internal static readonly Guid TcpModuleGuid = new Guid("eb004a03-9b1a-11d4-9123-0050047759bc");
+        private const uint TcpObjectCount = 38;
+        internal static readonly Guid UdpModuleGuid = new Guid("eb004a02-9b1a-11d4-9123-0050047759bc");
+        private const uint UdpObjectCount = 7;
 
         private static readonly (Guid Module, uint ObjectCount, NTSTATUS MissStatus)[] Modules =
         {
             (NdisModuleGuid, NdisObjectCount, NTSTATUS.STATUS_OBJECT_NAME_NOT_FOUND),
             (Ipv4ModuleGuid, IpObjectCount, NTSTATUS.STATUS_NOT_FOUND),
             (Ipv6ModuleGuid, IpObjectCount, NTSTATUS.STATUS_NOT_FOUND),
+            (TcpModuleGuid, TcpObjectCount, NTSTATUS.STATUS_NOT_FOUND),
+            (UdpModuleGuid, UdpObjectCount, NTSTATUS.STATUS_NOT_FOUND),
         };
 
         private const uint ObjectCompartment = 7;
@@ -303,6 +311,8 @@ namespace Brovan.Core.Emulation.OS.Windows
                     ReportUnmodeled(Instance, $"get parameter on object {Object.Object} of module {Object.Module}");
                 return NTSTATUS.STATUS_NOT_IMPLEMENTED;
             }
+            if (Object.EnumerateOnly)
+                return NTSTATUS.STATUS_NOT_SUPPORTED;
             if (Request.KeyLength != Object.KeySize)
                 return NTSTATUS.STATUS_INVALID_PARAMETER;
             if (Object.Parameter == ParameterSupport.ThroughGetAll)
@@ -316,10 +326,10 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (!Instance.ReadMemory(Request.KeyPtr, Key))
                 return NTSTATUS.STATUS_ACCESS_VIOLATION;
 
-            if (!Instance.WinHelper.TryGetNetwork(out GuestNetworkSnapshot Network, out NTSTATUS Parked))
+            if (!Object.TryGetSource(Instance, out NsiSource Source, out NTSTATUS Parked))
                 return Parked;
 
-            NTSTATUS Status = Object.Find(Instance, Network, Request.Action, Key, out NsiRow Row);
+            NTSTATUS Status = Object.Find(Instance, in Source, Request.Action, Key, out NsiRow Row);
             if (Status != NTSTATUS.STATUS_SUCCESS)
                 return Status;
 
@@ -349,10 +359,10 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (Object.KeySize != 0 && !Instance.ReadMemory(Request.KeyPtr, Key))
                 return NTSTATUS.STATUS_ACCESS_VIOLATION;
 
-            if (!Instance.WinHelper.TryGetNetwork(out GuestNetworkSnapshot Network, out NTSTATUS Parked))
+            if (!Object.TryGetSource(Instance, out NsiSource Source, out NTSTATUS Parked))
                 return Parked;
 
-            NTSTATUS Status = Object.Find(Instance, Network, Request.Action, Key, out NsiRow Row);
+            NTSTATUS Status = Object.Find(Instance, in Source, Request.Action, Key, out NsiRow Row);
             if (Status != NTSTATUS.STATUS_SUCCESS)
                 return Status;
 
@@ -465,19 +475,24 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             if (!Object.ServesAll)
                 return Enumerate ? NTSTATUS.STATUS_NOT_IMPLEMENTED : NTSTATUS.STATUS_NOT_SUPPORTED;
-            if (Enumerate && Object.Rows == null)
+            if (!Enumerate && Object.EnumerateOnly)
+                return NTSTATUS.STATUS_NOT_SUPPORTED;
+            if (Enumerate && Object.Rows == null && Object.EndpointRows == null)
                 return NTSTATUS.STATUS_NOT_IMPLEMENTED;
 
             NTSTATUS Status = Enumerate ? CheckEnumerateRequest(Object, in Request) : CheckGetAllRequest(Object, in Request);
             if (Status != NTSTATUS.STATUS_SUCCESS)
                 return Status;
 
-            if (!Instance.WinHelper.TryGetNetwork(out GuestNetworkSnapshot Network, out NTSTATUS Parked))
+            if (Enumerate && Object.EndpointRows != null && Request.Action != ActionGetFirst)
+                return NTSTATUS.STATUS_NOT_IMPLEMENTED;
+
+            if (!Object.TryGetSource(Instance, out NsiSource Source, out NTSTATUS Parked))
                 return Parked;
 
             return Enumerate
-                ? EnumerateRows(ref Data, Instance, Object, Object.RowsOf(Instance, Network), in Request, Is64)
-                : GetAllRow(ref Data, Instance, Object, Network, in Request, Is64);
+                ? EnumerateRows(ref Data, Instance, Object, Object.RowsOf(Instance, in Source), in Request, Is64)
+                : GetAllRow(ref Data, Instance, Object, in Source, in Request, Is64);
         }
 
         // The checks follow NsipValidateGetAllParametersRequest in netio.
@@ -515,14 +530,14 @@ namespace Brovan.Core.Emulation.OS.Windows
             return NTSTATUS.STATUS_SUCCESS;
         }
 
-        private static NTSTATUS GetAllRow(ref DeviceData Data, BinaryEmulator Instance, NsiObject Object, GuestNetworkSnapshot Network, in AllParametersRequest Request,
+        private static NTSTATUS GetAllRow(ref DeviceData Data, BinaryEmulator Instance, NsiObject Object, in NsiSource Source, in AllParametersRequest Request,
             bool Is64)
         {
             Span<byte> Key = stackalloc byte[Object.KeySize];
             if (Object.KeySize != 0 && !Instance.ReadMemory(Request.KeyPtr, Key))
                 return NTSTATUS.STATUS_ACCESS_VIOLATION;
 
-            NTSTATUS Status = Object.Find(Instance, Network, Request.Action, Key, out NsiRow Row);
+            NTSTATUS Status = Object.Find(Instance, in Source, Request.Action, Key, out NsiRow Row);
             if (Status != NTSTATUS.STATUS_SUCCESS)
                 return Status;
 
@@ -669,7 +684,9 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         private delegate int KeyComparison(ReadOnlySpan<byte> Left, ReadOnlySpan<byte> Right);
 
-        private delegate NTSTATUS RowLookup(NsiObject Object, BinaryEmulator Instance, GuestNetworkSnapshot Network, uint Action, ReadOnlySpan<byte> Key,
+        private readonly record struct NsiSource(GuestNetworkSnapshot Network, List<SessionEndpoint> Endpoints);
+
+        private delegate NTSTATUS RowLookup(NsiObject Object, BinaryEmulator Instance, in NsiSource Source, uint Action, ReadOnlySpan<byte> Key,
             out NsiRow Row);
 
         private sealed class NsiObject
@@ -689,22 +706,38 @@ namespace Brovan.Core.Emulation.OS.Windows
             public (int Offset, int Size)[] StaticFields = Array.Empty<(int, int)>();
             // Null when the provider registers no enumerate routine.
             public Func<BinaryEmulator, GuestNetworkSnapshot, NsiRow[]> Rows;
+
+            // The protocol of an object that is built from the endpoints of the session and not from the network.
+            public ProtocolType Transport;
+            public Func<List<SessionEndpoint>, long, NsiRow[]> EndpointRows;
+            public bool EnumerateOnly;
             public KeyComparison KeyOrder = CompareScalarKeys;
             public RowLookup Lookup;
             private Comparison<NsiRow> RowOrder;
 
-            public NsiRow[] RowsOf(BinaryEmulator Instance, GuestNetworkSnapshot Network)
+            public bool TryGetSource(BinaryEmulator Instance, out NsiSource Source, out NTSTATUS Parked)
             {
-                if (Rows == null)
+                GuestNetworkSnapshot Network = null;
+                List<SessionEndpoint> Endpoints = null;
+                bool Ready = Transport == ProtocolType.IP
+                    ? Instance.WinHelper.TryGetNetwork(out Network, out Parked)
+                    : SessionEndpoints.TryCollect(Instance, Transport, out Endpoints, out Parked);
+                Source = new NsiSource(Network, Endpoints);
+                return Ready;
+            }
+
+            public NsiRow[] RowsOf(BinaryEmulator Instance, in NsiSource Source)
+            {
+                if (Rows == null && EndpointRows == null)
                     return Array.Empty<NsiRow>();
 
-                NsiRow[] Built = Rows(Instance, Network);
+                NsiRow[] Built = EndpointRows != null ? EndpointRows(Source.Endpoints, Instance.GetEmulatedSystemTimeFileTimeUtc()) : Rows(Instance, Source.Network);
                 Array.Sort(Built, RowOrder ??= (Left, Right) => KeyOrder(Left.Key, Right.Key));
                 return Built;
             }
 
-            public NTSTATUS Find(BinaryEmulator Instance, GuestNetworkSnapshot Network, uint Action, ReadOnlySpan<byte> Key, out NsiRow Row) =>
-                Lookup != null ? Lookup(this, Instance, Network, Action, Key, out Row) : FindRow(this, RowsOf(Instance, Network), Action, Key, out Row);
+            public NTSTATUS Find(BinaryEmulator Instance, in NsiSource Source, uint Action, ReadOnlySpan<byte> Key, out NsiRow Row) =>
+                Lookup != null ? Lookup(this, Instance, in Source, Action, Key, out Row) : FindRow(this, RowsOf(Instance, in Source), Action, Key, out Row);
 
             public int BlockSize(uint ParamType) => ParamType switch
             {
@@ -765,6 +798,8 @@ namespace Brovan.Core.Emulation.OS.Windows
                 BestRouteObject(Ipv4ModuleGuid), BestRouteObject(Ipv6ModuleGuid),
                 IpCompartmentObject(Ipv4ModuleGuid), IpCompartmentObject(Ipv6ModuleGuid),
                 IpGlobalObject(Ipv4ModuleGuid), IpGlobalObject(Ipv6ModuleGuid),
+                TcpStatisticsObject(), TcpTableObject(ObjectTcpAll), TcpTableObject(ObjectTcpConnections), TcpTableObject(ObjectTcpListeners),
+                UdpStatisticsObject(), UdpTableObject(),
             };
 
             foreach (NsiObject Modeled in ModeledObjects)
@@ -819,7 +854,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         }
 
         internal static NsiRow[] RowsOf(BinaryEmulator Instance, GuestNetworkSnapshot Network, Guid Module, uint Object) =>
-            TryFindObject(Module, Object, out NsiObject Found) ? Found.RowsOf(Instance, Network) : Array.Empty<NsiRow>();
+            TryFindObject(Module, Object, out NsiObject Found) ? Found.RowsOf(Instance, new NsiSource(Network, null)) : Array.Empty<NsiRow>();
 
         internal static NTSTATUS GetAllOf(BinaryEmulator Instance, GuestNetworkSnapshot Network, Guid Module, uint Object, ReadOnlySpan<byte> Key, out NsiRow Row)
         {
@@ -829,7 +864,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (Key.Length != Found.KeySize)
                 return NTSTATUS.STATUS_INVALID_PARAMETER;
 
-            return Found.Find(Instance, Network, ActionGetExact, Key, out Row);
+            return Found.Find(Instance, new NsiSource(Network, null), ActionGetExact, Key, out Row);
         }
 
         private static bool TryFindObject(Guid Module, uint Object, out NsiObject Found)

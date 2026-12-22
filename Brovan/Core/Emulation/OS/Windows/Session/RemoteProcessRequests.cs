@@ -315,6 +315,14 @@ namespace Brovan.Core.Emulation.OS.Windows
                     Instance.ResumeSuspendedStart();
                     return NTSTATUS.STATUS_SUCCESS;
                 }
+
+                case SessionOperation.ListEndpoints:
+                {
+                    if (Instance.WinHelper == null)
+                        return NTSTATUS.STATUS_NOT_SUPPORTED;
+
+                    return SessionEndpoints.Serve(Instance, Address, Argument, Output, out Result, out OutputLength);
+                }
             }
 
             if (SharedObjectHome.Serves(Operation))

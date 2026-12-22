@@ -48,6 +48,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         TakeHandle = 38,
         ReleaseTakenHandle = 39,
 
+        ListEndpoints = 40,
         QueryThread = 41,
     }
 
