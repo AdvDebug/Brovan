@@ -306,6 +306,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         STATUS_PORT_CONNECTION_REFUSED = 0xC0000041,
         STATUS_INVALID_PORT_HANDLE = 0xC0000042,
         STATUS_INVALID_PAGE_PROTECTION = 0xC0000045,
+        STATUS_PORT_ALREADY_SET = 0xC0000048,
         STATUS_SECTION_NOT_IMAGE = 0xC0000049,
         STATUS_SUSPEND_COUNT_EXCEEDED = 0xC000004A,
         STATUS_THREAD_IS_TERMINATING = 0xC000004B,
@@ -4170,6 +4171,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         // Both communication ports of a connection share it.
         internal AlpcConnection Connection;
+        internal readonly AlpcViewTable Views = new AlpcViewTable();
         internal bool IsClientEnd;
         internal bool Disconnected;
         private string UnnamedId;

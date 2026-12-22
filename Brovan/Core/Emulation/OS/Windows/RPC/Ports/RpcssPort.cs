@@ -840,7 +840,7 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
                     return;
                 }
 
-                uint Refused = ScmPortHandler.CheckStart(Launchable.Service, Arguments);
+                uint Refused = ScmPortHandler.CheckStart(Launchable.Service);
                 if (Refused != ScmRun.ErrorSuccess)
                 {
                     Fail(RpcssLaunch.FromWin32(Refused));
@@ -1021,16 +1021,8 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
                     return;
                 }
 
-                uint Sent = Connection.Call(Context, Request.ProcNumber, Server.Ipid, Stub, Called);
-                if (Sent == LrpcPacket.RpcSCannotSupport)
-                {
-                    Utils.LogError($"[-] RPCSS: the activation of {Key.Class} needs a view to reach its server, which is not supported.");
-                    Finish(null, LrpcPacket.RpcSCannotSupport);
-                }
-                else if (Sent != LrpcPacket.RpcOk)
-                {
+                if (Connection.Call(Context, Request.ProcNumber, Server.Ipid, Stub, Called) != LrpcPacket.RpcOk)
                     Retry();
-                }
             }
 
             // NT: rpcss passes on what the call into the server returned. Only a server that is stopping sends the
@@ -1263,14 +1255,6 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
 
         private static byte[] BuildActivationReply(in LrpcMessage Message, BinaryEmulator Instance, HostClass Host, ReadOnlySpan<byte> Interfaces)
         {
-            // Each interface takes at least 24 bytes of PropsOutInfo, so a long list needs a view and can only fault.
-            int Count = Interfaces.Length / Orpc.InterfaceIdSize;
-            if (Count > LrpcPacket.MaxResponseStubLength / (Orpc.InterfaceIdSize + 2 * sizeof(uint)))
-            {
-                Utils.LogError($"[-] RPCSS: an activation reply for {Count} interfaces needs a view, which is not supported.");
-                return LrpcPacket.BuildFault(Message, LrpcPacket.RpcSCannotSupport);
-            }
-
             HostCall Call = new HostCall(Host.Apartment, Instance);
             byte[] Properties = BuildActivationPropertiesOut(Instance, Call, Host.Object, Interfaces);
             Ndr20Writer Writer = new Ndr20Writer(0xB0 + Properties.Length);
@@ -1321,12 +1305,11 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
             return Blob;
         }
 
-        // BuildActivationReply bounds the interface count, so the stackallocs stay small.
         private static Ndr20Writer BuildPropsOutInfo(HostCall Call, HostObject Object, ReadOnlySpan<byte> Interfaces)
         {
             int Count = Interfaces.Length / Orpc.InterfaceIdSize;
-            Span<uint> Results = stackalloc uint[Count];
-            Span<StdObjRef> Objects = stackalloc StdObjRef[Count];
+            uint[] Results = new uint[Count];
+            StdObjRef[] Objects = new StdObjRef[Count];
             for (int i = 0; i < Count; i++)
                 Results[i] = Call.Query(Object, Orpc.InterfaceAt(Interfaces, i), HostObject.PublicRefs, out Objects[i]);
 

@@ -129,6 +129,10 @@ namespace Brovan.Core.Settings
         // Replies with handles that the clients of one ALPC handler port keep at a time.
         public static int AlpcHandleBlobs { get; private set; }
 
+        // Bytes of data views in the ALPC messages of one process that no receiver has taken yet. A view that is larger
+        // cannot be sent.
+        public static long AlpcQueuedViewBytes { get; private set; }
+
         // Host jobs of one emulator (HostJobs): admitted ordinary jobs, reserved cleanup slots, and the bytes they keep.
         public static int HostJobs { get; private set; }
         public static int HostJobCleanup { get; private set; }
@@ -334,6 +338,7 @@ namespace Brovan.Core.Settings
             HostMessagingObjects = (int)Pick(Off: 4096, Minimal: 4096, Medium: 2048, High: 1024, Aggressive: 512);
             HostObjects = (int)Pick(Off: 4096, Minimal: 4096, Medium: 2048, High: 1024, Aggressive: 512);
             RpcssRegistrations = (int)Pick(Off: 4096, Minimal: 4096, Medium: 2048, High: 1024, Aggressive: 512);
+            AlpcQueuedViewBytes = (long)Megabytes(Pick(Off: 64, Minimal: 64, Medium: 32, High: 16, Aggressive: 8));
             AlpcHandleBlobs = (int)Pick(Off: 1024, Minimal: 1024, Medium: 512, High: 256, Aggressive: 128);
             ScmClientContexts = (int)Pick(Off: 4096, Minimal: 4096, Medium: 2048, High: 1024, Aggressive: 512);
             ScmWaiters = (int)Pick(Off: 256, Minimal: 256, Medium: 128, High: 64, Aggressive: 32);

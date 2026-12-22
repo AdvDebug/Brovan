@@ -83,6 +83,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         internal int Handles = 1;
         internal readonly LrpcBindingTable Bindings = new LrpcBindingTable();
         internal readonly LrpcContextTable Contexts = new LrpcContextTable();
+        internal readonly AlpcViewTable Views = new AlpcViewTable();
         // Answers to requests whose sender does not wait.
         internal AlpcReceiveQueue? Queue;
         internal uint Sequence = 1;
@@ -110,7 +111,7 @@ namespace Brovan.Core.Emulation.OS.Windows
     }
 
     // The reply is in the shared scratch buffer, so it is valid only during the call.
-    internal delegate void HostReplyHandler(NTSTATUS Status, ReadOnlySpan<byte> Reply);
+    internal delegate void HostReplyHandler(NTSTATUS Status, ReadOnlySpan<byte> Reply, ReadOnlySpan<byte> View);
 
     internal sealed class DeferredAnswer
     {
@@ -135,6 +136,9 @@ namespace Brovan.Core.Emulation.OS.Windows
         internal ulong ProcessId { get; init; }
         internal ulong ThreadId { get; init; }
 
+        // Receive takes and gives whole RPC messages, also those whose stub travels in a view.
+        internal virtual bool SpeaksLrpc => false;
+
         // State goes to AlpcConnection.HostServerState when the server accepts.
         internal abstract bool Connect(BinaryEmulator Instance, AlpcConnection Connection, ReadOnlySpan<byte> Data, out byte[] Reply, out object State);
 
@@ -151,6 +155,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         internal ushort Type;
         internal ushort TypeFlags;
         internal byte[] Data;
+        internal AlpcCarriedView View;
         internal ulong ProcessId;
         internal ulong ThreadId;
         internal uint MessageId;
@@ -186,6 +191,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         internal ulong BufferLength;
         internal ulong BufferLengthPtr;
         internal ulong AttributesPtr;
+        internal AlpcViewTable Views;
 
         // The waiting call uses the x86 message header.
         internal bool Narrow;
@@ -246,7 +252,6 @@ namespace Brovan.Core.Emulation.OS.Windows
         private const uint TokenAttribute = 0x08000000;
         private const uint DirectAttribute = 0x04000000;
         private const uint WorkOnBehalfAttribute = 0x02000000;
-        private const uint CarriedAttributes = ViewAttribute | HandleAttribute;
         internal const int AttributeHeaderSize = 8;
         internal const int HandleAttributeSize = 0x18;
 
@@ -257,14 +262,14 @@ namespace Brovan.Core.Emulation.OS.Windows
         private const int SecurityAttributeSize32 = 0x0C;
         private static readonly (uint Flag, int Size)[] AttributeSizes =
         {
-            (SecurityAttribute, SecurityAttributeSize), (ViewAttribute, 0x20), (ContextAttribute, 0x20), (HandleAttribute, HandleAttributeSize),
+            (SecurityAttribute, SecurityAttributeSize), (ViewAttribute, ViewAttributeSize), (ContextAttribute, 0x20), (HandleAttribute, HandleAttributeSize),
             (TokenAttribute, 0x18), (DirectAttribute, 0x08), (WorkOnBehalfAttribute, 0x08),
         };
 
         // The x86 sizes come from AlpcGetHeaderSize in the x86 ntdll.
         private static readonly (uint Flag, int Size)[] AttributeSizes32 =
         {
-            (SecurityAttribute, SecurityAttributeSize32), (ViewAttribute, 0x10), (ContextAttribute, 0x14), (HandleAttribute, HandleAttributeSize32),
+            (SecurityAttribute, SecurityAttributeSize32), (ViewAttribute, ViewAttributeSize32), (ContextAttribute, 0x14), (HandleAttribute, HandleAttributeSize32),
             (TokenAttribute, 0x18), (DirectAttribute, 0x04), (WorkOnBehalfAttribute, 0x08),
         };
 
@@ -407,7 +412,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             bool Narrow = NarrowCall(Instance, Flags);
             return Port.IsClientEnd
                 ? SendGuest(Instance, Port, SendMessagePtr, SendAttributesPtr, ReceiveMessagePtr, BufferLengthPtr, ReceiveAttributesPtr, TimeoutPtr, Narrow)
-                : ServerSendWaitReceive(Instance, Port, Flags, SendMessagePtr, ReceiveMessagePtr, BufferLengthPtr, ReceiveAttributesPtr, TimeoutPtr, Narrow);
+                : ServerSendWaitReceive(Instance, Port, Flags, SendMessagePtr, SendAttributesPtr, ReceiveMessagePtr, BufferLengthPtr, ReceiveAttributesPtr, TimeoutPtr, Narrow);
         }
 
         // NT: NtWaitForWorkViaWorkerFactory sends the message a thread pool callback left, and ignores the result.
@@ -457,16 +462,22 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         internal static NTSTATUS AssociateCompletionPort(BinaryEmulator Instance, AlpcReceiveQueue Queue, ulong CompletionKey, ulong CompletionHandle)
         {
+            if (CompletionHandle == 0)
+                return NTSTATUS.STATUS_INVALID_PARAMETER;
+
+            // NT: a port keeps the completion port it got first (AlpcpAssociateIoCompletionPort).
+            if (Queue.CompletionPort != null)
+                return NTSTATUS.STATUS_PORT_ALREADY_SET;
+
             WinIoCompletion Completion = Instance.WinHelper.HandleManager.GetObjectByHandle<WinIoCompletion>(CompletionHandle);
             if (Completion == null)
                 return NTSTATUS.STATUS_INVALID_HANDLE;
 
-            bool NewPort = Queue.CompletionPort != Completion;
             Queue.CompletionPort = Completion;
             Queue.CompletionKey = CompletionKey;
 
-            // NT posts one completion for each message already pending on the port (AlpcpAssociateIoCompletionPort).
-            for (int Index = 0; NewPort && Index < Queue.Pending.Count; Index++)
+            // One completion for each message already pending on the port.
+            for (int Index = 0; Index < Queue.Pending.Count; Index++)
                 Completion.Post(new WinIoCompletionEntry { KeyContext = CompletionKey, IoStatus = NTSTATUS.STATUS_SUCCESS });
 
             return NTSTATUS.STATUS_SUCCESS;
@@ -486,7 +497,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             byte[] Data = Array.Empty<byte>();
             if (MessagePtr != 0)
             {
-                NTSTATUS ReadStatus = TryReadMessage(Instance, MessagePtr, Narrow, out Data, out _);
+                NTSTATUS ReadStatus = TryReadMessage(Instance, MessagePtr, Narrow, out _, out Data, out _);
                 if (ReadStatus != NTSTATUS.STATUS_SUCCESS)
                     return ReadStatus;
             }
@@ -644,11 +655,23 @@ namespace Brovan.Core.Emulation.OS.Windows
             return true;
         }
 
-        private static NTSTATUS ReceiveHostServer(BinaryEmulator Instance, AlpcHostServer Server, AlpcConnection Connection, ReadOnlySpan<byte> Data, bool WaitsForReply,
-            out byte[] Reply)
+        private static NTSTATUS ReceiveHostServer(BinaryEmulator Instance, AlpcHostServer Server, AlpcConnection Connection, ReadOnlySpan<byte> Data, in AlpcCarriedView View,
+            bool WaitsForReply, out byte[] Reply, out AlpcCarriedView ReplyView)
         {
             NTSTATUS Status = NTSTATUS.STATUS_UNSUCCESSFUL;
             Reply = null;
+            ReplyView = default;
+            if (!View.IsEmpty)
+            {
+                if (!Server.SpeaksLrpc || !LrpcPacket.TryJoinView(Data, 0, LrpcMessageType.Request, View.Data, out byte[]? Whole))
+                {
+                    Utils.LogError($"[-] ALPC: Brovan's server of \"{Connection.ConnectionPort.Name}\" does not take the view of 0x{View.Length:X} bytes a client sent.");
+                    return NTSTATUS.STATUS_NOT_SUPPORTED;
+                }
+
+                Data = Whole;
+            }
+
             try
             {
                 Status = Server.Receive(Instance, Connection, Data, WaitsForReply, out Reply);
@@ -664,6 +687,8 @@ namespace Brovan.Core.Emulation.OS.Windows
                 Status = NTSTATUS.STATUS_UNSUCCESSFUL;
             }
 
+            if (Reply != null && Server.SpeaksLrpc && LrpcPacket.TrySplitView(ref Reply, 0, LrpcMessageType.Response, out byte[]? Stub))
+                ReplyView = new AlpcCarriedView(Stub, Secure: true);
             return Status;
         }
 
@@ -698,7 +723,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         }
 
         // OnReply runs with the server's reply, or with the failure that ends the request.
-        internal static NTSTATUS SendHost(BinaryEmulator Instance, AlpcConnection Connection, byte[] Data, HostReplyHandler OnReply)
+        internal static NTSTATUS SendHost(BinaryEmulator Instance, AlpcConnection Connection, byte[] Data, in AlpcCarriedView View, HostReplyHandler OnReply)
         {
             if (Connection.State != AlpcConnectionState.Connected)
                 return NTSTATUS.STATUS_PORT_DISCONNECTED;
@@ -706,12 +731,13 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (Data.Length > MaxDataLength)
                 return NTSTATUS.STATUS_INVALID_PARAMETER;
 
-            if (Connection.Remote == null && IsFull(Connection.ConnectionPort.Queue))
+            if (Connection.Remote == null && (IsFull(Connection.ConnectionPort.Queue) || !HasRoomForView(View.Length)))
                 return NTSTATUS.STATUS_INSUFFICIENT_RESOURCES;
 
             AlpcMessage Message = NewMessage(Instance, Connection, LpcRequest, Data);
             Message.Sequence = ++Connection.NextSequence;
             Message.HostReply = OnReply;
+            Message.View = View;
             if (Connection.Remote != null)
                 return SendRemote(Instance, Connection, Message, WaitsForReply: true, Timeout: null);
 
@@ -859,6 +885,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             }
 
             Client.Contexts.RunDown(Instance);
+            Client.Views.Release(Instance);
 
             if (Client.Queue != null && EndReceivers(Client.Queue))
                 Instance.WakeSignal.Bump();
@@ -897,7 +924,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         // NT keeps a reply's handles only for a receiver that asks for the handle attribute (AlpcpReceiveSynchronousReply).
         internal static void DeliverReplyHandles(BinaryEmulator Instance, PortReply Reply, ReadOnlySpan<byte> Delivered, bool Written, ulong AttributesPtr,
-            uint AllocatedAttributes)
+            uint AllocatedAttributes, uint ValidAttributes)
         {
             List<ulong> Handles = Reply.Handles;
             if (Handles is not { Count: > 0 })
@@ -909,7 +936,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 ReadMessageIds(Delivered, out MessageId, out CallbackId);
 
             if (!Written || Reply.Client == null || MessageId == 0 || AttributesPtr == 0 || (AllocatedAttributes & HandleAttribute) == 0
-                || !CanKeepHandleBlob(Reply.Port, MessageId, Reply.Client) || !TryPublishHandleAttribute(Instance, AttributesPtr, AllocatedAttributes, Handles.Count))
+                || !CanKeepHandleBlob(Reply.Port, MessageId, Reply.Client) || !TryPublishHandleAttribute(Instance, AttributesPtr, AllocatedAttributes, ValidAttributes, Handles.Count))
             {
                 CloseAttachedHandles(Instance, Reply);
                 return;
@@ -951,7 +978,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         }
 
         // An ALPC_HANDLE_ATTR with no handle of its own, only the number of handles to query.
-        private static bool TryPublishHandleAttribute(BinaryEmulator Instance, ulong AttributesPtr, uint AllocatedAttributes, int HandleCount)
+        private static bool TryPublishHandleAttribute(BinaryEmulator Instance, ulong AttributesPtr, uint AllocatedAttributes, uint ValidAttributes, int HandleCount)
         {
             bool Narrow = Is32(Instance);
             Span<byte> Attribute = stackalloc byte[HandleAttributeSize];
@@ -959,7 +986,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             Attribute.Clear();
             BinaryPrimitives.WriteUInt32LittleEndian(Attribute.Slice(Narrow ? 0x08 : 0x10), (uint)HandleCount);
             return Instance.WriteMemory(AttributesPtr + AttributeOffset(Instance, AllocatedAttributes, HandleAttribute), Attribute)
-                && Instance.WinHelper.WriteUInt32(AttributesPtr + 4, HandleAttribute);
+                && Instance.WinHelper.WriteUInt32(AttributesPtr + 4, ValidAttributes | HandleAttribute);
         }
 
         // The checks and their order follow AlpcpLookupMessage.
@@ -1128,6 +1155,14 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         private static bool IsThirtyTwoBitHeader(ReadOnlySpan<byte> Header) => (BinaryPrimitives.ReadUInt16LittleEndian(Header.Slice(OffType)) & ThirtyTwoBitMessage) != 0;
 
+        internal static uint MessageIdOf(ReadOnlySpan<byte> Message)
+        {
+            uint MessageId = 0;
+            if (Message.Length >= HeaderSize)
+                ReadMessageIds(Message, out MessageId, out _);
+            return MessageId;
+        }
+
         internal static void ReadMessageIds(ReadOnlySpan<byte> Header, out uint MessageId, out uint CallbackId)
         {
             bool ThirtyTwoBit = IsThirtyTwoBitHeader(Header);
@@ -1276,6 +1311,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         // Runs when the last handle to the port closes.
         internal static void PortClosed(BinaryEmulator Instance, WinPort Port)
         {
+            Port.Views.Release(Instance);
             AlpcConnection Connection = Port.Connection;
             if (Connection != null)
             {
@@ -1338,7 +1374,10 @@ namespace Brovan.Core.Emulation.OS.Windows
                 Woke |= FinishIfLive(Receiver, NTSTATUS.STATUS_PORT_DISCONNECTED);
 
             foreach (AlpcMessage Queued in Queue.Pending)
+            {
                 ReleaseContext(Queued);
+                QueuedViewBytes -= Queued.View.Length;
+            }
 
             Queue.Receivers.Clear();
             Queue.Pending.Clear();
@@ -1385,9 +1424,9 @@ namespace Brovan.Core.Emulation.OS.Windows
 
                 uint SendValid = (uint)(SendHeader >> 32);
 
-                if ((SendValid & CarriedAttributes) != 0)
+                if ((SendValid & HandleAttribute) != 0)
                 {
-                    Utils.LogError($"[-] ALPC: a client of \"{Connection.ConnectionPort.Name}\" sends attributes 0x{SendValid:X8}; views and handles do not travel between ports of this process.");
+                    Utils.LogError($"[-] ALPC: a client of \"{Connection.ConnectionPort.Name}\" sends attributes 0x{SendValid:X8}; handles do not travel between ports.");
                     return NTSTATUS.STATUS_NOT_SUPPORTED;
                 }
 
@@ -1395,9 +1434,12 @@ namespace Brovan.Core.Emulation.OS.Windows
                     SecurityAttributePtr = SendAttributesPtr + AttributeOffset(Instance, (uint)SendHeader, SecurityAttribute);
             }
 
-            NTSTATUS ReadStatus = TryReadMessage(Instance, SendMessagePtr, Narrow, out byte[] Data, out ushort TypeFlags);
+            NTSTATUS ReadStatus = TryReadMessage(Instance, SendMessagePtr, Narrow, out uint EndedMessageId, out byte[] Data, out ushort TypeFlags);
             if (ReadStatus != NTSTATUS.STATUS_SUCCESS)
                 return ReadStatus;
+
+            if (EndedMessageId != 0)
+                return EndClientMessage(Instance, ClientPort, EndedMessageId, SendAttributesPtr, SendHeader);
 
             bool WaitsForReply = ReceiveMessagePtr != 0;
             ulong BufferLength = 0;
@@ -1421,6 +1463,10 @@ namespace Brovan.Core.Emulation.OS.Windows
             if ((!Connection.ConnectionPort.IsRemote && IsFull(Connection.ConnectionPort.Queue)) || (HostServer != null && !WaitsForReply && IsFull(ClientPort.Queue)))
                 return NTSTATUS.STATUS_INSUFFICIENT_RESOURCES;
 
+            NTSTATUS ViewStatus = CaptureView(Instance, ClientPort.Views, SendAttributesPtr, SendHeader, Connection, Data.Length, out AlpcSentView SentView);
+            if (ViewStatus != NTSTATUS.STATUS_SUCCESS)
+                return ViewStatus;
+
             AlpcSecurityContext SecurityContext = null;
             if (SecurityAttributePtr != 0)
             {
@@ -1433,6 +1479,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             Message.Sequence = ++Connection.NextSequence;
             Message.AnswerFacts = new AlpcRequestFacts(TypeFlags, Message.CallbackId, MessageContext);
             Message.SecurityContext = SecurityContext;
+            Message.View = SentView.Carried;
             if (SecurityContext != null)
                 SecurityContext.Messages++;
             if (WaitsForReply)
@@ -1444,20 +1491,23 @@ namespace Brovan.Core.Emulation.OS.Windows
                     BufferLength = BufferLength,
                     BufferLengthPtr = BufferLengthPtr,
                     AttributesPtr = ReceiveAttributesPtr,
+                    Views = ClientPort.Views,
                     Narrow = Narrow,
                 };
             }
 
-            if (HostServer != null)
-                return SendHostServer(Instance, HostServer, Message);
-
-            if (Connection.Remote != null)
-                return SendRemote(Instance, Connection, Message, WaitsForReply, Timeout);
+            if (HostServer != null || Connection.Remote != null)
+            {
+                NTSTATUS Sent = HostServer != null ? SendHostServer(Instance, HostServer, Message) : SendRemote(Instance, Connection, Message, WaitsForReply, Timeout);
+                ReleaseSentView(Instance, ClientPort.Views, SentView, Sent);
+                return Sent;
+            }
 
             if (WaitsForReply)
                 Connection.AwaitingReply.Add(Message);
 
             Enqueue(Instance, Connection.ConnectionPort, Message);
+            ReleaseSentView(Instance, ClientPort.Views, SentView);
             if (!WaitsForReply)
                 return NTSTATUS.STATUS_SUCCESS;
 
@@ -1465,11 +1515,25 @@ namespace Brovan.Core.Emulation.OS.Windows
             return NTSTATUS.STATUS_PENDING;
         }
 
+        // NT: a send with a message id never starts a request. It answers or ends the message the port received under that id.
+        private static NTSTATUS EndClientMessage(BinaryEmulator Instance, WinPort ClientPort, uint MessageId, ulong AttributesPtr, ulong AttributeHeader)
+        {
+            NTSTATUS Status = CaptureView(Instance, ClientPort.Views, AttributesPtr, AttributeHeader, null, 0, out AlpcSentView SentView);
+            if (Status != NTSTATUS.STATUS_SUCCESS)
+                return Status;
+
+            if (!EndMessage(Instance, ClientPort.Views, MessageId, SentView))
+                return NTSTATUS.STATUS_INVALID_MESSAGE;
+
+            ReleaseSentView(Instance, ClientPort.Views, SentView);
+            return NTSTATUS.STATUS_SUCCESS;
+        }
+
         private static NTSTATUS SendHostServer(BinaryEmulator Instance, AlpcHostServer Server, AlpcMessage Message)
         {
             AlpcRequestFacts Facts = Message.AnswerFacts;
             AlpcWait Wait = Message.ReplyWait;
-            NTSTATUS Status = ReceiveHostServer(Instance, Server, Message.Connection, Message.Data, Wait != null, out byte[] Reply);
+            NTSTATUS Status = ReceiveHostServer(Instance, Server, Message.Connection, Message.Data, Message.View, Wait != null, out byte[] Reply, out AlpcCarriedView ReplyView);
             ReleaseContext(Message);
             if (Status != NTSTATUS.STATUS_SUCCESS)
                 return Status;
@@ -1477,12 +1541,12 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (Wait == null)
             {
                 WinPort ClientPort = Message.Connection.ClientPort;
-                if (Reply != null && HasAnswerRoute(ClientPort.Queue, ClientPort.WaitSemaphore))
-                    QueueReply(Instance, ClientPort.Queue, ClientPort.WaitSemaphore, Facts, Reply, Server.ProcessId, Server.ThreadId, ++Message.Connection.NextClientSequence);
+                if (Reply != null && HasAnswerRoute(ClientPort.Queue, ClientPort.WaitSemaphore) && HasRoomForView(ReplyView.Length))
+                    QueueReply(Instance, ClientPort.Queue, ClientPort.WaitSemaphore, Facts, Reply, ReplyView, Server.ProcessId, Server.ThreadId, ++Message.Connection.NextClientSequence);
                 return NTSTATUS.STATUS_SUCCESS;
             }
 
-            return WriteReply(Instance, Wait, LpcReply, Facts.TypeFlags, Message, Reply, Server.ProcessId, Server.ThreadId);
+            return WriteReply(Instance, Wait, LpcReply, Facts.TypeFlags, Message, Reply, ReplyView, Server.ProcessId, Server.ThreadId);
         }
 
         internal static NTSTATUS QueueHandlerReply(BinaryEmulator Instance, WinPort Port, ulong HandleKey, AlpcReceiveQueue Queue, in AlpcRequestFacts Facts, byte[] Reply)
@@ -1490,13 +1554,17 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         private static NTSTATUS QueueClientReply(BinaryEmulator Instance, WinPort Port, ServedClient Client, AlpcReceiveQueue Queue, in AlpcRequestFacts Facts, byte[] Reply)
         {
+            AlpcCarriedView View = SplitResponse(Port, ref Reply);
+            if (!HasRoomForView(View.Length))
+                return NTSTATUS.STATUS_INSUFFICIENT_RESOURCES;
+
             if (Reply.Length < HeaderSize || Reply.Length - HeaderSize > MaxDataLength)
             {
                 Utils.LogError($"[-] ALPC: the handler of \"{Port.Name}\" answered a send that does not wait with {Reply.Length} bytes.");
                 return NTSTATUS.STATUS_NOT_SUPPORTED;
             }
 
-            QueueReply(Instance, Queue, null, Facts, Reply.AsSpan(HeaderSize).ToArray(), BinaryPrimitives.ReadUInt64LittleEndian(Reply.AsSpan(OffProcessId)),
+            QueueReply(Instance, Queue, null, Facts, Reply.AsSpan(HeaderSize).ToArray(), View, BinaryPrimitives.ReadUInt64LittleEndian(Reply.AsSpan(OffProcessId)),
                 BinaryPrimitives.ReadUInt64LittleEndian(Reply.AsSpan(OffThreadId)), ++Client.Sequence);
             return NTSTATUS.STATUS_SUCCESS;
         }
@@ -1529,7 +1597,10 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (Wait == null || !Wait.IsLive)
                 return false;
 
+            AlpcCarriedView View = SplitResponse(Answer.Port, ref Reply);
             NTSTATUS Written = NtAlpcSendWaitReceivePort.WriteHandlerReply(Instance, Reply, Wait.MessagePtr, Wait.BufferLength, Wait.BufferLengthPtr, Wait.Narrow);
+            if (Written == NTSTATUS.STATUS_SUCCESS && !WriteReplyAttributes(Instance, Wait.Views, View, MessageIdOf(Reply), Wait.AttributesPtr, out _))
+                Written = NTSTATUS.STATUS_ACCESS_VIOLATION;
             Wait.Complete(Instance, Written);
             return Written == NTSTATUS.STATUS_SUCCESS;
         }
@@ -1585,13 +1656,14 @@ namespace Brovan.Core.Emulation.OS.Windows
         }
 
         private static void QueueReply(BinaryEmulator Instance, AlpcReceiveQueue Queue, WinSemaphore WaitSemaphore, in AlpcRequestFacts Facts, byte[] Data,
-            ulong ProcessId, ulong ThreadId, uint Sequence)
+            in AlpcCarriedView View, ulong ProcessId, ulong ThreadId, uint Sequence)
         {
             Enqueue(Instance, Queue, WaitSemaphore, new AlpcMessage
             {
                 Type = LpcReply,
                 TypeFlags = Facts.TypeFlags,
                 Data = Data,
+                View = View,
                 ProcessId = ProcessId,
                 ThreadId = ThreadId,
                 MessageId = TakeId(ref NextMessageId),
@@ -1648,12 +1720,12 @@ namespace Brovan.Core.Emulation.OS.Windows
             return NTSTATUS.STATUS_SUCCESS;
         }
 
-        private static NTSTATUS ServerSendWaitReceive(BinaryEmulator Instance, WinPort Port, uint Flags, ulong SendMessagePtr, ulong ReceiveMessagePtr, ulong BufferLengthPtr, ulong ReceiveAttributesPtr, ulong TimeoutPtr,
+        private static NTSTATUS ServerSendWaitReceive(BinaryEmulator Instance, WinPort Port, uint Flags, ulong SendMessagePtr, ulong SendAttributesPtr, ulong ReceiveMessagePtr, ulong BufferLengthPtr, ulong ReceiveAttributesPtr, ulong TimeoutPtr,
             bool Narrow)
         {
             if (SendMessagePtr != 0)
             {
-                NTSTATUS SendStatus = ServerSend(Instance, Port, Flags, SendMessagePtr, ReceiveMessagePtr != 0, Narrow);
+                NTSTATUS SendStatus = ServerSend(Instance, Port, Flags, SendMessagePtr, SendAttributesPtr, ReceiveMessagePtr != 0, Narrow);
                 if (SendStatus != NTSTATUS.STATUS_SUCCESS)
                     return SendStatus;
             }
@@ -1668,7 +1740,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         }
 
         // NT: a send replies to the request with the same message id, and a zero id sends the client a new message.
-        private static NTSTATUS ServerSend(BinaryEmulator Instance, WinPort Port, uint Flags, ulong MessagePtr, bool WaitsForReply, bool Narrow)
+        private static NTSTATUS ServerSend(BinaryEmulator Instance, WinPort Port, uint Flags, ulong MessagePtr, ulong AttributesPtr, bool WaitsForReply, bool Narrow)
         {
             NTSTATUS ReadStatus = TryReadAnswer(Instance, MessagePtr, Narrow, out uint MessageId, out Span<byte> Data);
             if (ReadStatus != NTSTATUS.STATUS_SUCCESS)
@@ -1677,21 +1749,30 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (Port.Disconnected)
                 return NTSTATUS.STATUS_PORT_DISCONNECTED;
 
-            AlpcConnection Connection = Port.Connection;
-            if (MessageId == 0 && Connection != null)
-                return SendToClient(Instance, Connection, Flags, Data, WaitsForReply);
+            ulong AttributeHeader = 0;
+            if (AttributesPtr != 0 && !Instance.WinHelper.TryReadUInt64(AttributesPtr, out AttributeHeader))
+                return NTSTATUS.STATUS_ACCESS_VIOLATION;
 
+            AlpcConnection Connection = Port.Connection;
             AlpcServerQueue Queue = Port.ServerQueue ?? Connection.ConnectionPort.ServerQueue;
-            if (Queue == null)
+            bool Starts = MessageId == 0 && Connection != null;
+            AlpcConnection Target = Starts ? Connection : Queue != null && Queue.Delivered.TryGetValue(MessageId, out AlpcMessage Request) ? Request.Connection : null;
+            if (Target == null)
                 return NTSTATUS.STATUS_INVALID_MESSAGE;
 
-            return Reply(Instance, Queue, Flags, MessageId, Data);
+            NTSTATUS Status = CaptureView(Instance, Port.Views, AttributesPtr, AttributeHeader, Target, Data.Length, out AlpcSentView SentView);
+            if (Status != NTSTATUS.STATUS_SUCCESS)
+                return Status;
+
+            Status = Starts ? SendToClient(Instance, Connection, Flags, Data, SentView.Carried, WaitsForReply) : Reply(Instance, Queue, MessageId, Data, SentView);
+            ReleaseSentView(Instance, Port.Views, SentView, Status);
+            return Status;
         }
 
-        private static NTSTATUS SendToClient(BinaryEmulator Instance, AlpcConnection Connection, uint Flags, ReadOnlySpan<byte> Data, bool WaitsForReply)
+        private static NTSTATUS SendToClient(BinaryEmulator Instance, AlpcConnection Connection, uint Flags, ReadOnlySpan<byte> Data, in AlpcCarriedView View, bool WaitsForReply)
         {
             if (Connection.Remote != null && !WaitsForReply && (Flags & ReleaseMessageFlag) != 0)
-                return SendRemoteDatagram(Connection, Data, Instance.WinHelper.PID, CurrentThreadId(Instance));
+                return SendRemoteDatagram(Connection, Data, View, Instance.WinHelper.PID, CurrentThreadId(Instance));
 
             WinPort ClientPort = Connection.ClientPort;
             if (ClientPort == null || WaitsForReply)
@@ -1700,14 +1781,14 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return NTSTATUS.STATUS_NOT_SUPPORTED;
             }
 
-            return PostToClient(Instance, Connection, (Flags & ReleaseMessageFlag) != 0, Data.ToArray(), Instance.WinHelper.PID, CurrentThreadId(Instance));
+            return PostToClient(Instance, Connection, (Flags & ReleaseMessageFlag) != 0, Data.ToArray(), View, Instance.WinHelper.PID, CurrentThreadId(Instance));
         }
 
         internal static bool SendFromHostServer(BinaryEmulator Instance, AlpcHostServer Server, AlpcConnection Connection, byte[] Data)
         {
             NTSTATUS Status = Data.Length > MaxDataLength ? NTSTATUS.STATUS_INVALID_PARAMETER
-                : Connection.Remote != null ? SendRemoteDatagram(Connection, Data, Server.ProcessId, Server.ThreadId)
-                : PostToClient(Instance, Connection, true, Data, Server.ProcessId, Server.ThreadId);
+                : Connection.Remote != null ? SendRemoteDatagram(Connection, Data, default, Server.ProcessId, Server.ThreadId)
+                : PostToClient(Instance, Connection, true, Data, default, Server.ProcessId, Server.ThreadId);
             if (Status == NTSTATUS.STATUS_SUCCESS)
                 return true;
 
@@ -1715,7 +1796,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             return false;
         }
 
-        private static NTSTATUS PostToClient(BinaryEmulator Instance, AlpcConnection Connection, bool Released, byte[] Data, ulong ProcessId, ulong ThreadId)
+        private static NTSTATUS PostToClient(BinaryEmulator Instance, AlpcConnection Connection, bool Released, byte[] Data, in AlpcCarriedView View, ulong ProcessId, ulong ThreadId)
         {
             WinPort ClientPort = Connection.ClientPort;
             if (!Connection.ClientReachable)
@@ -1733,6 +1814,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 Type = Released ? LpcDatagram : LpcRequest,
                 TypeFlags = Released ? (ushort)0 : LpcContinuationRequired,
                 Data = Data,
+                View = View,
                 ProcessId = ProcessId,
                 ThreadId = ThreadId,
                 MessageId = TakeId(ref NextMessageId),
@@ -1745,10 +1827,10 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         private static NTSTATUS ReceivePort(BinaryEmulator Instance, WinPort Port, ulong ReceiveMessagePtr, ulong BufferLengthPtr, ulong ReceiveAttributesPtr, ulong TimeoutPtr,
             bool Narrow) =>
-            ReceiveFrom(Instance, Port.Queue, Port.WaitSemaphore, ReceiveMessagePtr, BufferLengthPtr, ReceiveAttributesPtr, TimeoutPtr, Narrow);
+            ReceiveFrom(Instance, Port.Queue, Port.Views, Port.WaitSemaphore, ReceiveMessagePtr, BufferLengthPtr, ReceiveAttributesPtr, TimeoutPtr, Narrow);
 
-        internal static NTSTATUS ReceiveFrom(BinaryEmulator Instance, AlpcReceiveQueue Queue, WinSemaphore WaitSemaphore, ulong ReceiveMessagePtr, ulong BufferLengthPtr,
-            ulong ReceiveAttributesPtr, ulong TimeoutPtr, bool Narrow)
+        internal static NTSTATUS ReceiveFrom(BinaryEmulator Instance, AlpcReceiveQueue Queue, AlpcViewTable Views, WinSemaphore WaitSemaphore, ulong ReceiveMessagePtr,
+            ulong BufferLengthPtr, ulong ReceiveAttributesPtr, ulong TimeoutPtr, bool Narrow)
         {
             if (BufferLengthPtr == 0)
                 return NTSTATUS.STATUS_INVALID_PARAMETER;
@@ -1762,9 +1844,14 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (Queue.Pending.Count > 0)
             {
                 AlpcMessage Message = Queue.Pending.Peek();
-                NTSTATUS Status = WriteReceived(Instance, Queue, Message, ReceiveMessagePtr, BufferLength, BufferLengthPtr, ReceiveAttributesPtr, Narrow);
+                int ViewBytes = Message.View.Length;
+                NTSTATUS Status = WriteReceived(Instance, Queue, Views, Message, ReceiveMessagePtr, BufferLength, BufferLengthPtr, ReceiveAttributesPtr, Narrow);
                 if (Status == NTSTATUS.STATUS_SUCCESS)
+                {
                     Queue.Pending.Dequeue();
+                    QueuedViewBytes -= ViewBytes;
+                }
+
                 return Status;
             }
 
@@ -1787,6 +1874,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 BufferLength = BufferLength,
                 BufferLengthPtr = BufferLengthPtr,
                 AttributesPtr = ReceiveAttributesPtr,
+                Views = Views,
                 Narrow = Narrow,
             };
 
@@ -2163,7 +2251,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 {
                     AlpcMessage Waiting = Ended[Index];
                     if (Waiting.HostReply != null)
-                        RunHost(Waiting.HostReply, ReplyStatus, default);
+                        RunHost(Waiting.HostReply, ReplyStatus, default, default);
                     else
                         Woke |= FinishIfLive(Waiting.ReplyWait, ReplyStatus);
                 }
@@ -2187,28 +2275,31 @@ namespace Brovan.Core.Emulation.OS.Windows
                 if (!Receiver.IsLive)
                     continue;
 
-                NTSTATUS Status = WriteReceived(Instance, Queue, Message, Receiver.MessagePtr, Receiver.BufferLength, Receiver.BufferLengthPtr, Receiver.AttributesPtr, Receiver.Narrow);
+                NTSTATUS Status = WriteReceived(Instance, Queue, Receiver.Views, Message, Receiver.MessagePtr, Receiver.BufferLength, Receiver.BufferLengthPtr, Receiver.AttributesPtr, Receiver.Narrow);
                 Receiver.Complete(Instance, Status);
                 if (Status == NTSTATUS.STATUS_SUCCESS)
                     return;
             }
 
             Queue.Pending.Enqueue(Message);
+            QueuedViewBytes += Message.View.Length;
             Queue.CompletionPort?.Post(new WinIoCompletionEntry { KeyContext = Queue.CompletionKey, IoStatus = NTSTATUS.STATUS_SUCCESS });
 
             WaitSemaphore?.ReleaseUpToMaximum(1);
         }
 
-        private static NTSTATUS Reply(BinaryEmulator Instance, AlpcServerQueue Queue, uint Flags, uint MessageId, ReadOnlySpan<byte> Data)
+        private static NTSTATUS Reply(BinaryEmulator Instance, AlpcServerQueue Queue, uint MessageId, ReadOnlySpan<byte> Data, in AlpcSentView SentView)
         {
             if (!Queue.Delivered.Remove(MessageId, out AlpcMessage Request))
                 return NTSTATUS.STATUS_INVALID_MESSAGE;
 
+            AlpcCarriedView View = SentView.Carried;
+            EndMessage(Instance, Request.Connection.ConnectionPort.Views, MessageId, SentView);
             if (IsDatagram(Request))
             {
                 Request.Connection.DeliveredDatagrams--;
                 ReleaseContext(Request);
-                return QueueAnswer(Instance, Request, Data);
+                return QueueAnswer(Instance, Request, Data, View);
             }
 
             if (!Request.WaitsForReply)
@@ -2227,17 +2318,17 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             AlpcWait Wait = Request.ReplyWait;
             if (Request.HostReply != null)
-                RunHost(Request.HostReply, NTSTATUS.STATUS_SUCCESS, Data);
+                RunHost(Request.HostReply, NTSTATUS.STATUS_SUCCESS, Data, View.Data);
             else if (Request.RemoteWaits)
-                return SendFrameStatus(Request.Connection, new Frame(FrameReply, 0, 0, Request.RemoteRequestId, 0, 0, 0, Instance.WinHelper.PID, CurrentThreadId(Instance), 0, default, Data));
+                return SendFrameStatus(Request.Connection, new Frame(FrameReply, 0, 0, Request.RemoteRequestId, 0, 0, 0, Instance.WinHelper.PID, CurrentThreadId(Instance), 0, default, Data) { View = View });
             else if (Wait.IsLive)
-                Wait.Complete(Instance, WriteReply(Instance, Wait, LpcReply, 0, Request, Data, Instance.WinHelper.PID, CurrentThreadId(Instance)));
+                Wait.Complete(Instance, WriteReply(Instance, Wait, LpcReply, 0, Request, Data, View, Instance.WinHelper.PID, CurrentThreadId(Instance)));
 
             return NTSTATUS.STATUS_SUCCESS;
         }
 
         // NT queues the answer to a request that did not wait on the client port, even when the port has no route for it.
-        private static NTSTATUS QueueAnswer(BinaryEmulator Instance, AlpcMessage Request, ReadOnlySpan<byte> Data)
+        private static NTSTATUS QueueAnswer(BinaryEmulator Instance, AlpcMessage Request, ReadOnlySpan<byte> Data, in AlpcCarriedView View)
         {
             AlpcConnection Connection = Request.Connection;
             WinPort ClientPort = Connection.ClientPort;
@@ -2245,7 +2336,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             {
                 AlpcRequestFacts Facts = Request.AnswerFacts;
                 return SendFrameStatus(Connection, new Frame(FrameAnswer, 0, Facts.TypeFlags, Request.RemoteRequestId, Facts.CallbackId, 0, Facts.MessageContext,
-                    Instance.WinHelper.PID, CurrentThreadId(Instance), 0, default, Data));
+                    Instance.WinHelper.PID, CurrentThreadId(Instance), 0, default, Data) { View = View });
             }
 
             if (!Connection.ClientReachable || ClientPort == null)
@@ -2255,7 +2346,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return NTSTATUS.STATUS_INSUFFICIENT_RESOURCES;
 
             FlushConnectReply(Instance, Connection);
-            QueueReply(Instance, ClientPort.Queue, ClientPort.WaitSemaphore, Request.AnswerFacts, Data.ToArray(), Instance.WinHelper.PID,
+            QueueReply(Instance, ClientPort.Queue, ClientPort.WaitSemaphore, Request.AnswerFacts, Data.ToArray(), View, Instance.WinHelper.PID,
                 CurrentThreadId(Instance), ++Connection.NextClientSequence);
             return NTSTATUS.STATUS_SUCCESS;
         }
@@ -2265,7 +2356,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (!TryWritePortHandle(Instance, Wait, out WinHandle Handle))
                 return NTSTATUS.STATUS_ACCESS_VIOLATION;
 
-            NTSTATUS Status = Wait.MessagePtr != 0 ? WriteReply(Instance, Wait, LpcConnectionReply, 0, Request, Data, ProcessId, ThreadId) : NTSTATUS.STATUS_SUCCESS;
+            NTSTATUS Status = Wait.MessagePtr != 0 ? WriteReply(Instance, Wait, LpcConnectionReply, 0, Request, Data, default, ProcessId, ThreadId) : NTSTATUS.STATUS_SUCCESS;
             // A synchronous connection reply still counts toward SequenceNo.
             if (Status == NTSTATUS.STATUS_SUCCESS)
                 Request.Connection.NextClientSequence++;
@@ -2408,7 +2499,8 @@ namespace Brovan.Core.Emulation.OS.Windows
         }
 
         // The reply and the connect answer write the length they produce.
-        private static NTSTATUS WriteReply(BinaryEmulator Instance, AlpcWait Wait, ushort Type, ushort TypeFlags, AlpcMessage Request, ReadOnlySpan<byte> Data, ulong ProcessId, ulong ThreadId)
+        private static NTSTATUS WriteReply(BinaryEmulator Instance, AlpcWait Wait, ushort Type, ushort TypeFlags, AlpcMessage Request, ReadOnlySpan<byte> Data,
+            in AlpcCarriedView View, ulong ProcessId, ulong ThreadId)
         {
             ulong Total = (ulong)(GuestHeaderSize(Wait.Narrow) + Data.Length);
             if (Total > Wait.BufferLength)
@@ -2421,14 +2513,11 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (Wait.BufferLengthPtr != 0 && !Instance.WinHelper.WritePointer(Wait.BufferLengthPtr, Total))
                 return NTSTATUS.STATUS_ACCESS_VIOLATION;
 
-            if (Wait.AttributesPtr != 0 && !Instance.WinHelper.WriteUInt32(Wait.AttributesPtr + 4, 0))
-                return NTSTATUS.STATUS_ACCESS_VIOLATION;
-
-            return NTSTATUS.STATUS_SUCCESS;
+            return WriteReplyAttributes(Instance, Wait.Views, View, Request.MessageId, Wait.AttributesPtr, out _) ? NTSTATUS.STATUS_SUCCESS : NTSTATUS.STATUS_ACCESS_VIOLATION;
         }
 
         // NT: a receive leaves the length alone unless the buffer is too small.
-        private static NTSTATUS WriteReceived(BinaryEmulator Instance, AlpcReceiveQueue ReceiveQueue, AlpcMessage Message, ulong MessagePtr, ulong BufferLength, ulong BufferLengthPtr, ulong AttributesPtr,
+        private static NTSTATUS WriteReceived(BinaryEmulator Instance, AlpcReceiveQueue ReceiveQueue, AlpcViewTable Views, AlpcMessage Message, ulong MessagePtr, ulong BufferLength, ulong BufferLengthPtr, ulong AttributesPtr,
             bool Narrow)
         {
             ulong Total = (ulong)(GuestHeaderSize(Narrow) + Message.Data.Length);
@@ -2440,9 +2529,13 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return Status;
 
             AlpcServerQueue Queue = ReceiveQueue as AlpcServerQueue;
-            if (AttributesPtr != 0 && !WriteReceivedAttributes(Instance, Message, AttributesPtr, ToServer: Queue != null))
+            if (AttributesPtr != 0 && !WriteReceivedAttributes(Instance, Views, Message, AttributesPtr, ToServer: Queue != null))
+            {
+                Views.EndMessage(Instance, Message.MessageId, GivesBack: true);
                 return NTSTATUS.STATUS_ACCESS_VIOLATION;
+            }
 
+            Message.View = default;
             if (Queue != null && (Message.Type == LpcConnectionRequest || Message.Type == LpcRequest))
             {
                 Queue.Delivered[Message.MessageId] = Message;
@@ -2462,13 +2555,16 @@ namespace Brovan.Core.Emulation.OS.Windows
         private static WinToken MessageToken(AlpcMessage Message, AlpcConnection Connection)
             => Message.SecurityContext?.Token ?? Message.SenderToken ?? Connection.Client.Token;
 
-        private static bool WriteReceivedAttributes(BinaryEmulator Instance, AlpcMessage Message, ulong AttributesPtr, bool ToServer)
+        private static bool WriteReceivedAttributes(BinaryEmulator Instance, AlpcViewTable Views, AlpcMessage Message, ulong AttributesPtr, bool ToServer)
         {
             if (!Instance.WinHelper.TryReadUInt32(AttributesPtr, out uint Allocated))
                 return false;
 
             Span<byte> Buffer = stackalloc byte[0x20];
             uint Valid = 0;
+            if (!TryExposeView(Instance, Views, Message.View, Message.MessageId, AttributesPtr, Allocated, ref Valid, out _))
+                return false;
+
             if ((Allocated & ContextAttribute) != 0 && Message.Type != LpcConnectionRequest)
             {
                 ulong PortContext = ToServer ? Message.Connection.PortContext : 0;
@@ -2566,10 +2662,10 @@ namespace Brovan.Core.Emulation.OS.Windows
             return NTSTATUS.STATUS_SUCCESS;
         }
 
-        private static NTSTATUS TryReadMessage(BinaryEmulator Instance, ulong MessagePtr, bool Narrow, out byte[] Data, out ushort TypeFlags)
+        private static NTSTATUS TryReadMessage(BinaryEmulator Instance, ulong MessagePtr, bool Narrow, out uint MessageId, out byte[] Data, out ushort TypeFlags)
         {
             Data = Array.Empty<byte>();
-            NTSTATUS Status = TryReadHeader(Instance, MessagePtr, Narrow, out _, out ushort DataLength, out TypeFlags);
+            NTSTATUS Status = TryReadHeader(Instance, MessagePtr, Narrow, out MessageId, out ushort DataLength, out TypeFlags);
             if (Status != NTSTATUS.STATUS_SUCCESS || DataLength == 0)
                 return Status;
 
@@ -2600,11 +2696,11 @@ namespace Brovan.Core.Emulation.OS.Windows
         }
 
         // A failure in Brovan's own client is not the guest server's, so its syscall still succeeds.
-        private static void RunHost(HostReplyHandler Callback, NTSTATUS Status, ReadOnlySpan<byte> Data)
+        private static void RunHost(HostReplyHandler Callback, NTSTATUS Status, ReadOnlySpan<byte> Data, ReadOnlySpan<byte> View)
         {
             try
             {
-                Callback(Status, Data);
+                Callback(Status, Data, View);
             }
             catch (Exception Error)
             {

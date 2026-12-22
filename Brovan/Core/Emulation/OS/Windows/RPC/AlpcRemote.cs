@@ -241,7 +241,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         internal const string Extension = ".chan";
 
         private const uint Magic = 0x43504C41;
-        private const uint FormatVersion = 1;
+        private const uint FormatVersion = 2;
 
         private const int MagicOffset = 0x00;
         private const int VersionOffset = 0x04;
@@ -386,6 +386,14 @@ namespace Brovan.Core.Emulation.OS.Windows
         // The last token read from the other end.
         internal WinToken Token;
 
+        private const int LongestReadPause = 5000;
+
+        private byte[]? StagedView;
+        private int StagedBytes;
+
+        private uint SeenReadCursor;
+        private long SeenReadTick = -1;
+
         // The last token sent, so a token travels again only when its TokenId or its revision changed. A privilege removal
         // keeps the ModifiedId, so the revision object is compared, not the ModifiedId.
         internal ulong SentTokenId;
@@ -394,6 +402,49 @@ namespace Brovan.Core.Emulation.OS.Windows
         internal SessionRing Outbound => IsClient ? Channel.ToServer : Channel.ToClient;
 
         internal SessionRing Inbound => IsClient ? Channel.ToClient : Channel.ToServer;
+
+        internal bool HasStagedView => StagedView != null;
+
+        // The sender writes a whole message at once, so no view is larger than the ring.
+        internal bool TryStageView(uint Total, uint Offset, ReadOnlySpan<byte> Bytes)
+        {
+            if (Offset == 0)
+            {
+                if (StagedView != null || Total == 0 || Total > (uint)Inbound.Capacity)
+                    return false;
+
+                StagedView = GC.AllocateUninitializedArray<byte>((int)Total);
+                StagedBytes = 0;
+            }
+
+            if (StagedView == null || Total != (uint)StagedView.Length || Offset != (uint)StagedBytes || Bytes.IsEmpty || Bytes.Length > StagedView.Length - StagedBytes)
+                return false;
+
+            Bytes.CopyTo(StagedView.AsSpan(StagedBytes));
+            StagedBytes += Bytes.Length;
+            return true;
+        }
+
+        internal bool StillReads(long Tick)
+        {
+            uint Cursor = Outbound.ReadField(SessionRing.ReadCursorField);
+            if (SeenReadTick < 0 || Cursor != SeenReadCursor)
+            {
+                SeenReadCursor = Cursor;
+                SeenReadTick = Tick;
+            }
+
+            return Tick - SeenReadTick < LongestReadPause;
+        }
+
+        internal void ForgetReadPause() => SeenReadTick = -1;
+
+        internal bool TryTakeView(out byte[]? View)
+        {
+            View = StagedView;
+            StagedView = null;
+            return View != null && StagedBytes == View.Length;
+        }
     }
 
     internal static partial class AlpcMessaging
@@ -409,9 +460,15 @@ namespace Brovan.Core.Emulation.OS.Windows
         private const byte FrameServerClosed = 9;
         private const byte FrameFailed = 10;
 
+        // A part of the view of the next frame of another kind. The request id holds the size of the view, and the
+        // callback id the offset of the part.
+        private const byte FrameView = 11;
+
         private const byte FrameWaits = 0x1;
         private const byte FrameSenderToken = 0x2;
         private const byte FrameContextToken = 0x4;
+        private const byte FrameCarriesView = 0x8;
+        private const byte FrameSecureView = 0x10;
 
         // Kind, flags, type flags, request id, callback id, status, message context, process id, thread id, the identity
         // length, the data length and the QoS word, then the identity and the data.
@@ -453,6 +510,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             internal readonly uint Qos;
             internal readonly ReadOnlySpan<byte> Identity;
             internal readonly ReadOnlySpan<byte> Data;
+            internal AlpcCarriedView View { get; init; }
 
             internal Frame(byte Kind, byte Flags, ushort TypeFlags, uint RequestId, uint CallbackId, uint Status, ulong MessageContext, ulong ProcessId,
                 ulong ThreadId, uint Qos, ReadOnlySpan<byte> Identity, ReadOnlySpan<byte> Data)
@@ -690,7 +748,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             }
 
             Frame Request = new Frame(FrameRequest, Flags, Message.AnswerFacts.TypeFlags, Message.MessageId, Message.CallbackId, 0, Message.AnswerFacts.MessageContext,
-                Message.ProcessId, Message.ThreadId, Qos, Identity, Message.Data);
+                Message.ProcessId, Message.ThreadId, Qos, Identity, Message.Data) { View = Message.View };
             if (!TryWriteFrame(Peer.Outbound, Request))
                 return NTSTATUS.STATUS_INSUFFICIENT_RESOURCES;
 
@@ -704,6 +762,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (!WaitsForReply)
                 return NTSTATUS.STATUS_SUCCESS;
 
+            Message.View = default;
             Connection.AwaitingReply.Add(Message);
             if (Message.ReplyWait == null)
                 return NTSTATUS.STATUS_SUCCESS;
@@ -712,7 +771,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             return NTSTATUS.STATUS_PENDING;
         }
 
-        private static NTSTATUS SendRemoteDatagram(AlpcConnection Connection, ReadOnlySpan<byte> Data, ulong ProcessId, ulong ThreadId)
+        private static NTSTATUS SendRemoteDatagram(AlpcConnection Connection, ReadOnlySpan<byte> Data, in AlpcCarriedView View, ulong ProcessId, ulong ThreadId)
         {
             if (!Connection.ClientReachable)
                 return NTSTATUS.STATUS_PORT_DISCONNECTED;
@@ -720,7 +779,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (!Connection.Remote.ClientAcceptsRequests)
                 return NTSTATUS.STATUS_LPC_REQUESTS_NOT_ALLOWED;
 
-            return SendFrameStatus(Connection, new Frame(FrameDatagram, 0, 0, 0, 0, 0, 0, ProcessId, ThreadId, 0, default, Data));
+            return SendFrameStatus(Connection, new Frame(FrameDatagram, 0, 0, 0, 0, 0, 0, ProcessId, ThreadId, 0, default, Data) { View = View });
         }
 
         private static bool SendFrame(AlpcConnection Connection, in Frame Outgoing)
@@ -736,7 +795,68 @@ namespace Brovan.Core.Emulation.OS.Windows
         private static NTSTATUS SendFrameStatus(AlpcConnection Connection, in Frame Outgoing)
             => SendFrame(Connection, Outgoing) ? NTSTATUS.STATUS_SUCCESS : NTSTATUS.STATUS_INSUFFICIENT_RESOURCES;
 
+        private static long RingBytes(int IdentityLength, int DataLength, int ViewLength)
+        {
+            long Parts = (ViewLength + MaxDataLength - 1L) / MaxDataLength;
+            return (Parts + 1) * (SessionRing.FrameHeaderBytes + FrameHeaderBytes) + IdentityLength + DataLength + ViewLength;
+        }
+
+        // A view can fill the ring, so its send runs again until the other process has read enough. True ends the send with Status.
+        private static bool WaitsForRoom(BinaryEmulator Instance, AlpcRemotePeer Peer, int DataLength, int ViewLength, out NTSTATUS Status)
+        {
+            Status = NTSTATUS.STATUS_SUCCESS;
+            if (Peer.Released)
+                return false;
+
+            SessionRing Ring = Peer.Outbound;
+            long Needed = RingBytes(0, DataLength, ViewLength);
+
+            // Only a client sends an identity, and it is seldom as large as the form can be.
+            if (Peer.IsClient)
+                Needed = Math.Max(Needed, Math.Min(Needed + TokenTransfer.MaxFormBytes, Ring.Capacity));
+            if (Ring.IsBroken || Needed <= Ring.Free)
+            {
+                Peer.ForgetReadPause();
+                return false;
+            }
+
+            Status = NTSTATUS.STATUS_INSUFFICIENT_RESOURCES;
+            if (Needed <= Ring.Capacity && Peer.StillReads(Environment.TickCount64) && Instance.WinHelper.TryRetrySyscallAfterSlice(1))
+            {
+                Status = NTSTATUS.STATUS_PENDING;
+                return true;
+            }
+
+            LogRefusedView(ViewLength, Ring);
+            return true;
+        }
+
+        private static void LogRefusedView(int Length, in SessionRing Ring)
+            => Utils.LogError($"[-] ALPC: a view of 0x{Length:X} bytes for another process does not fit in its channel of 0x{Ring.Capacity:X} bytes, of which 0x{Ring.Free:X} are free.");
+
         private static bool TryWriteFrame(in SessionRing Ring, in Frame Outgoing)
+        {
+            if (Outgoing.View.IsEmpty)
+                return TryWriteFrame(Ring, Outgoing, Outgoing.Flags);
+
+            ReadOnlySpan<byte> View = Outgoing.View.Data;
+            if (Ring.IsBroken || RingBytes(Outgoing.Identity.Length, Outgoing.Data.Length, View.Length) > Ring.Free)
+            {
+                LogRefusedView(View.Length, Ring);
+                return false;
+            }
+
+            for (int Offset = 0; Offset < View.Length; Offset += MaxDataLength)
+            {
+                ReadOnlySpan<byte> Part = View.Slice(Offset, Math.Min(MaxDataLength, View.Length - Offset));
+                if (!TryWriteFrame(Ring, new Frame(FrameView, 0, 0, (uint)View.Length, (uint)Offset, 0, 0, 0, 0, 0, default, Part), 0))
+                    return false;
+            }
+
+            return TryWriteFrame(Ring, Outgoing, (byte)(Outgoing.Flags | FrameCarriesView | (Outgoing.View.Secure ? FrameSecureView : 0)));
+        }
+
+        private static bool TryWriteFrame(in SessionRing Ring, in Frame Outgoing, byte Flags)
         {
             int Length = FrameHeaderBytes + Outgoing.Identity.Length + Outgoing.Data.Length;
             if (Outgoing.Identity.Length > ushort.MaxValue || Outgoing.Data.Length > MaxDataLength)
@@ -745,7 +865,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             Span<byte> Bytes = OutboundFrame.AsSpan(0, Length);
             Bytes.Slice(0, FrameHeaderBytes).Clear();
             Bytes[0] = Outgoing.Kind;
-            Bytes[1] = Outgoing.Flags;
+            Bytes[1] = Flags;
             BinaryPrimitives.WriteUInt16LittleEndian(Bytes.Slice(2), Outgoing.TypeFlags);
             BinaryPrimitives.WriteUInt32LittleEndian(Bytes.Slice(4), Outgoing.RequestId);
             BinaryPrimitives.WriteUInt32LittleEndian(Bytes.Slice(8), Outgoing.CallbackId);
@@ -942,23 +1062,47 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         private static void ServeHostServerRequest(BinaryEmulator Instance, AlpcHostServer Server, AlpcConnection Connection, in Frame Incoming, bool Waits)
         {
-            NTSTATUS Status = ReceiveHostServer(Instance, Server, Connection, Incoming.Data, Waits, out byte[] Reply);
+            NTSTATUS Status = ReceiveHostServer(Instance, Server, Connection, Incoming.Data, Incoming.View, Waits, out byte[] Reply, out AlpcCarriedView ReplyView);
             if (Waits)
             {
-                SendFrame(Connection, Status == NTSTATUS.STATUS_SUCCESS
-                    ? new Frame(FrameReply, 0, 0, Incoming.RequestId, 0, 0, 0, Server.ProcessId, Server.ThreadId, 0, default, Reply)
-                    : Frame.Signal(FrameFailed, Incoming.RequestId, Status: Status));
+                if (Status == NTSTATUS.STATUS_SUCCESS)
+                {
+                    Status = SendFrameStatus(Connection, new Frame(FrameReply, 0, 0, Incoming.RequestId, 0, 0, 0, Server.ProcessId, Server.ThreadId, 0, default, Reply)
+                    {
+                        View = ReplyView,
+                    });
+                }
+
+                if (Status != NTSTATUS.STATUS_SUCCESS)
+                    SendFrame(Connection, Frame.Signal(FrameFailed, Incoming.RequestId, Status: Status));
                 return;
             }
 
             if (Status == NTSTATUS.STATUS_SUCCESS && Reply != null)
                 SendFrame(Connection, new Frame(FrameAnswer, 0, Incoming.TypeFlags, Incoming.RequestId, Incoming.CallbackId, 0, Incoming.MessageContext,
-                    Server.ProcessId, Server.ThreadId, 0, default, Reply));
+                    Server.ProcessId, Server.ThreadId, 0, default, Reply) { View = ReplyView });
         }
 
-        private static void HandleFrame(BinaryEmulator Instance, AlpcConnection Connection, in Frame Incoming)
+        private static void HandleFrame(BinaryEmulator Instance, AlpcConnection Connection, Frame Incoming)
         {
             AlpcRemotePeer Peer = Connection.Remote;
+            if (Incoming.Kind == FrameView)
+            {
+                if (!Peer.TryStageView(Incoming.RequestId, Incoming.CallbackId, Incoming.Data))
+                    Peer.Inbound.MarkBroken();
+                return;
+            }
+
+            byte[]? View = null;
+            if ((Incoming.Flags & FrameCarriesView) != 0 ? !Peer.TryTakeView(out View) : Peer.HasStagedView)
+            {
+                Peer.Inbound.MarkBroken();
+                return;
+            }
+
+            if (View != null)
+                Incoming = Incoming with { View = new AlpcCarriedView(View, (Incoming.Flags & FrameSecureView) != 0) };
+
             if (Peer.IsClient)
                 HandleClientFrame(Instance, Connection, Peer, Incoming);
             else
@@ -1023,7 +1167,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                     if (Request?.HostReply != null)
                     {
                         bool Replied = Incoming.Kind == FrameReply;
-                        RunHost(Request.HostReply, Replied ? NTSTATUS.STATUS_SUCCESS : (NTSTATUS)Incoming.Status, Replied ? Incoming.Data : default);
+                        RunHost(Request.HostReply, Replied ? NTSTATUS.STATUS_SUCCESS : (NTSTATUS)Incoming.Status, Replied ? Incoming.Data : default, Incoming.View.Data);
                         return;
                     }
 
@@ -1033,7 +1177,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
                     NTSTATUS Status = Incoming.Kind == FrameFailed
                         ? (NTSTATUS)Incoming.Status
-                        : WriteReply(Instance, Wait, LpcReply, 0, Request, Incoming.Data, Incoming.ProcessId, Incoming.ThreadId);
+                        : WriteReply(Instance, Wait, LpcReply, 0, Request, Incoming.Data, Incoming.View, Incoming.ProcessId, Incoming.ThreadId);
                     Wait.Complete(Instance, Status);
                     return;
                 }
@@ -1041,19 +1185,19 @@ namespace Brovan.Core.Emulation.OS.Windows
                 case FrameAnswer:
                 {
                     WinPort ClientPort = Connection.ClientPort;
-                    if (!Connection.ClientReachable || ClientPort == null || IsFull(ClientPort.Queue))
+                    if (!Connection.ClientReachable || ClientPort == null || IsFull(ClientPort.Queue) || !HasRoomForView(Incoming.View.Length))
                         return;
 
                     FlushConnectReply(Instance, Connection);
                     QueueReply(Instance, ClientPort.Queue, ClientPort.WaitSemaphore, new AlpcRequestFacts(Incoming.TypeFlags, Incoming.CallbackId, Incoming.MessageContext),
-                        Incoming.Data.ToArray(), Incoming.ProcessId, Incoming.ThreadId, ++Connection.NextClientSequence);
+                        Incoming.Data.ToArray(), Incoming.View, Incoming.ProcessId, Incoming.ThreadId, ++Connection.NextClientSequence);
                     return;
                 }
 
                 case FrameDatagram:
                 {
                     WinPort ClientPort = Connection.ClientPort;
-                    if (!Connection.ClientReachable || ClientPort == null || !ClientPort.AcceptsRequests || IsFull(ClientPort.Queue))
+                    if (!Connection.ClientReachable || ClientPort == null || !ClientPort.AcceptsRequests || IsFull(ClientPort.Queue) || !HasRoomForView(Incoming.View.Length))
                         return;
 
                     FlushConnectReply(Instance, Connection);
@@ -1061,6 +1205,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                     {
                         Type = LpcDatagram,
                         Data = Incoming.Data.ToArray(),
+                        View = Incoming.View,
                         ProcessId = Incoming.ProcessId,
                         ThreadId = Incoming.ThreadId,
                         MessageId = TakeId(ref NextMessageId),
@@ -1092,7 +1237,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 {
                     bool Waits = (Incoming.Flags & FrameWaits) != 0;
                     NTSTATUS Failure = Connection.State != AlpcConnectionState.Connected ? NTSTATUS.STATUS_PORT_DISCONNECTED
-                        : IsFull(Connection.ConnectionPort.Queue) ? NTSTATUS.STATUS_INSUFFICIENT_RESOURCES
+                        : IsFull(Connection.ConnectionPort.Queue) || !HasRoomForView(Incoming.View.Length) ? NTSTATUS.STATUS_INSUFFICIENT_RESOURCES
                         : NTSTATUS.STATUS_SUCCESS;
                     WinToken Sender = null;
                     AlpcSecurityContext Context = null;
@@ -1117,6 +1262,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                         Type = LpcRequest,
                         TypeFlags = LpcContinuationRequired,
                         Data = Incoming.Data.ToArray(),
+                        View = Incoming.View,
                         ProcessId = Incoming.ProcessId,
                         ThreadId = Incoming.ThreadId,
                         MessageId = TakeId(ref NextMessageId),
@@ -1244,6 +1390,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return;
 
             Peer.Released = true;
+            Peer.TryTakeView(out _);
             RemoteConnections.Remove(Connection);
             lock (Watched)
                 Watched.Remove(Peer);
@@ -1297,6 +1444,8 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             foreach (AlpcConnection Connection in RemoteConnections.ToArray())
                 ReleasePeer(Connection);
+
+            QueuedViewBytes = 0;
         }
     }
 }

@@ -12799,20 +12799,48 @@ namespace Brovan.Core.Emulation.OS.Windows
         }
 
         // The section has no handle, so unmapping the view frees it.
-        public ulong MapUnnamedSectionView(ReadOnlySpan<byte> Data, MemoryProtection Protection)
+        public ulong MapUnnamedSectionView(ReadOnlySpan<byte> Data, MemoryProtection Protection) => MapUnnamedSectionView((ulong)Data.Length, Data, Protection, out _);
+
+        internal ulong MapUnnamedSectionView(ulong Size, ReadOnlySpan<byte> Data, MemoryProtection Protection, out WinSection? Section)
         {
-            ulong Base = Emulator.MapUniqueAddress((ulong)Data.Length, Protection);
+            Section = null;
+            ulong Base = Emulator.MapUniqueAddress(Size, Protection);
             if (Base == 0)
                 return 0;
 
-            if (!Emulator._emulator.WriteMemory(Base, Data))
+            if (!Data.IsEmpty && !Emulator._emulator.WriteMemory(Base, Data))
             {
                 Emulator.UnmapMemoryRegion(Base);
                 return 0;
             }
 
-            CreateSection(null, (ulong)Data.Length, (uint)ConvertInternalToWinProtect(Protection), 0, null, Base, IntPtr.Zero, MappedViews: 1, BackingViews: 1);
+            Section = CreateSection(null, Size, (uint)ConvertInternalToWinProtect(Protection), 0, null, Base, IntPtr.Zero, MappedViews: 1, BackingViews: 1);
             return Base;
+        }
+
+        // The guest may have unmapped the view and put another one at its address.
+        internal void UnmapUnnamedSectionView(ulong Base, WinSection Section)
+        {
+            UnmapTail Tail = default;
+            using (Emulator.AddressSpace.Hold())
+            {
+                if (IsSectionViewAt(Base, Section, out int Index))
+                    UnmapIndexedView(Base, Index, out Tail);
+            }
+
+            FinishUnmap(Tail);
+        }
+
+        internal bool IsSectionViewAt(ulong Base, WinSection Section)
+        {
+            using (Emulator.AddressSpace.Hold())
+                return IsSectionViewAt(Base, Section, out _);
+        }
+
+        private bool IsSectionViewAt(ulong Base, WinSection Section, out int Index)
+        {
+            Index = FindSectionRangeIndex(Base);
+            return Index >= 0 && SectionRanges[Index].Base == Base && SectionRanges[Index].Section == Section;
         }
 
         // The counts are set before the section is published, so no writer changes them outside the address space lock.

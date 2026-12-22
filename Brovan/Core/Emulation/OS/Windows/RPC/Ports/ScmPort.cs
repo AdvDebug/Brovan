@@ -548,7 +548,7 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
             if ((Service.Access & ServiceStart) == 0)
                 return BuildStatusReply(Message, ErrorAccessDenied);
 
-            uint Refused = CheckStart(Service.Name, Arguments);
+            uint Refused = CheckStart(Service.Name);
             if (Refused != ErrorSuccess)
                 return BuildStatusReply(Message, Refused);
 
@@ -783,27 +783,7 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
             return false;
         }
 
-        internal static uint CheckStart(string Name, string[] Arguments)
-        {
-            if (FindHostServed(Name) >= 0)
-                return ErrorServiceAlreadyRunning;
-
-            if (StartControlBytes(Name, Arguments) > LrpcPacket.MaxResponseStubLength)
-            {
-                Utils.LogError($"[-] SCM: the start arguments of {Name} do not fit one control message.");
-                return ErrorNotEnoughMemory;
-            }
-
-            return ErrorSuccess;
-        }
-
-        private static long StartControlBytes(string Name, string[] Arguments)
-        {
-            long Bytes = 64 + 2L * Name.Length + 4L * Arguments.Length;
-            foreach (string Argument in Arguments)
-                Bytes += 16 + 2L * Argument.Length;
-            return Bytes;
-        }
+        internal static uint CheckStart(string Name) => FindHostServed(Name) >= 0 ? ErrorServiceAlreadyRunning : ErrorSuccess;
 
         // NT: RI_ScOpenServiceStatusHandle.
         private static byte[] OpenStatusHandle(ServedClient Client, PortReply Served, in LrpcMessage Message, BinaryEmulator Instance)

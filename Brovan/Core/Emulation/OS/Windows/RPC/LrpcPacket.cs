@@ -169,12 +169,13 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC
         public const uint SyntaxNdr20 = 1;
         public const uint OfferedSyntaxes = 7;
 
-        // rpcrt4 refuses a response shorter than a fault, or one whose stub is in a view (LRPC_BASE_CCALL::UnpackResponse).
+        // rpcrt4 refuses a response shorter than a fault (LRPC_BASE_CCALL::UnpackResponse).
         private const int MinFaultSize = 0x10;
-        private const uint ResponseInView = 4;
 
-        // A larger reply stub needs a view, which the ports Brovan serves never send (LRPC_SCALL::GetBuffer).
-        public const int MaxResponseStubLength = 0xFC0;
+        // rpcrt4 puts a larger stub in a view and its length in the message (LRPC_BASE_CCALL::GetBuffer, LRPC_SCALL::GetBuffer).
+        private const int MaxInlineRequestStub = 0xF98;
+        private const int MaxInlineResponseStub = 0xFC0;
+        private const uint StubInView = 4;
 
         public const uint RpcOk = 0;
         public const uint RpcSUnknownIf = 1717;
@@ -184,7 +185,6 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC
         public const uint RpcSInvalidBound = 1734;
         public const uint RpcSUnsupportedTransferSyntax = 1730;
         public const uint RpcSProcnumOutOfRange = 1745;
-        public const uint RpcSCannotSupport = 1764;
         public const uint RpcXBadStubData = 1783;
 
         public static bool TryParse(byte[] Message, out LrpcMessage Parsed)
@@ -250,15 +250,62 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC
 
         public static byte[] BuildResponse(in LrpcMessage Request, ReadOnlySpan<byte> StubData)
         {
-            if (StubData.Length > MaxResponseStubLength)
-            {
-                Utils.LogError($"[-] LRPC: a reply stub of 0x{StubData.Length:X} bytes needs a view, which is not supported.");
-                return BuildFault(Request, RpcSCannotSupport);
-            }
-
             byte[] Reply = NewReply(Request, StubData.Length, LrpcMessageType.Response, 0);
             StubData.CopyTo(Reply.AsSpan(StubDataOffset));
             return Reply;
+        }
+
+        private static int StubOffsetOf(LrpcMessageType Type) => Type == LrpcMessageType.Request ? RequestPayloadStubOffset : ResponsePayloadStubOffset;
+
+        private static bool IsMessage(ReadOnlySpan<byte> Payload, LrpcMessageType Type, int Length)
+            => Payload.Length >= Length && BinaryPrimitives.ReadUInt64LittleEndian(Payload) == (ulong)Type;
+
+        private static bool TryFindStubInView(ReadOnlySpan<byte> Payload, LrpcMessageType Type, ReadOnlySpan<byte> View, out ReadOnlySpan<byte> Stub)
+        {
+            Stub = default;
+            int StubOffset = StubOffsetOf(Type);
+            if (!IsMessage(Payload, Type, StubOffset + sizeof(ulong)) || (BinaryPrimitives.ReadUInt32LittleEndian(Payload.Slice(OffFlags)) & StubInView) == 0)
+                return false;
+
+            ulong Length = BinaryPrimitives.ReadUInt64LittleEndian(Payload.Slice(StubOffset));
+            if (Length > (ulong)View.Length)
+                return false;
+
+            Stub = View.Slice(0, (int)Length);
+            return true;
+        }
+
+        public static bool TryJoinView(ReadOnlySpan<byte> Message, int Header, LrpcMessageType Type, ReadOnlySpan<byte> View, out byte[]? Whole)
+        {
+            Whole = null;
+            if (Message.Length < Header || !TryFindStubInView(Message.Slice(Header), Type, View, out ReadOnlySpan<byte> Stub))
+                return false;
+
+            int StubOffset = Header + StubOffsetOf(Type);
+            Whole = new byte[StubOffset + Stub.Length];
+            Message.Slice(0, StubOffset).CopyTo(Whole);
+            Span<byte> Flags = Whole.AsSpan(Header + OffFlags);
+            BinaryPrimitives.WriteUInt32LittleEndian(Flags, BinaryPrimitives.ReadUInt32LittleEndian(Flags) & ~StubInView);
+            Stub.CopyTo(Whole.AsSpan(StubOffset));
+            return true;
+        }
+
+        public static bool TrySplitView(ref byte[] Message, int Header, LrpcMessageType Type, out byte[]? View)
+        {
+            View = null;
+            int StubOffset = Header + StubOffsetOf(Type);
+            int MaxInline = Type == LrpcMessageType.Request ? MaxInlineRequestStub : MaxInlineResponseStub;
+            if (Message.Length - StubOffset <= MaxInline || !IsMessage(Message.AsSpan(Header), Type, StubOffset - Header))
+                return false;
+
+            View = Message.AsSpan(StubOffset).ToArray();
+            byte[] Short = new byte[StubOffset + sizeof(ulong)];
+            Message.AsSpan(0, StubOffset).CopyTo(Short);
+            Span<byte> Flags = Short.AsSpan(Header + OffFlags);
+            BinaryPrimitives.WriteUInt32LittleEndian(Flags, BinaryPrimitives.ReadUInt32LittleEndian(Flags) | StubInView);
+            BinaryPrimitives.WriteUInt64LittleEndian(Short.AsSpan(StubOffset), (ulong)View.Length);
+            Message = Short;
+            return true;
         }
 
         public static byte[] BuildFault(in LrpcMessage Request, uint Status)
@@ -314,19 +361,22 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC
             return Accepted == SyntaxNdr20 ? RpcOk : RpcSProtocolError;
         }
 
-        public static uint ParseResponse(ReadOnlySpan<byte> Payload, uint CallId)
+        public static uint ParseResponse(ReadOnlySpan<byte> Payload, ReadOnlySpan<byte> View, uint CallId, out ReadOnlySpan<byte> Stub)
         {
+            Stub = default;
             if (Payload.Length < MinFaultSize)
                 return RpcSProtocolError;
 
             if (BinaryPrimitives.ReadUInt64LittleEndian(Payload) != (ulong)LrpcMessageType.Response)
                 return FaultStatus(Payload);
 
-            if (Payload.Length < ResponsePayloadStubOffset
-                || (BinaryPrimitives.ReadUInt32LittleEndian(Payload.Slice(OffFlags)) & ResponseInView) != 0
-                || BinaryPrimitives.ReadUInt32LittleEndian(Payload.Slice(OffCallId)) != CallId)
+            if (Payload.Length < ResponsePayloadStubOffset || BinaryPrimitives.ReadUInt32LittleEndian(Payload.Slice(OffCallId)) != CallId)
                 return RpcSProtocolError;
 
+            if ((BinaryPrimitives.ReadUInt32LittleEndian(Payload.Slice(OffFlags)) & StubInView) != 0)
+                return TryFindStubInView(Payload, LrpcMessageType.Response, View, out Stub) ? RpcOk : RpcSProtocolError;
+
+            Stub = Payload.Slice(ResponsePayloadStubOffset);
             return RpcOk;
         }
 
@@ -364,12 +414,9 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC
     // The response stub is in the shared scratch buffer, so it is valid only during the call.
     internal delegate void LrpcCallDone(uint Status, ReadOnlySpan<byte> Response);
 
-    // A client of a guest rpcrt4 server. It binds NDR 2.0 only, sends no views, and calls back like AlpcHost.
+    // A client of a guest rpcrt4 server. It binds NDR 2.0 only and calls back like AlpcHost.
     internal sealed class LrpcClient
     {
-        // rpcrt4 LRPC_BASE_CCALL::GetBuffer puts a larger stub in a view.
-        private const int MaxStubLength = 0xF98;
-
         private readonly BinaryEmulator Instance;
         private readonly AlpcConnection Connection;
         private readonly uint AssociationTick;
@@ -439,20 +486,18 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC
         {
             ushort Context = NextContext++;
             byte[] Payload = LrpcPacket.BuildBindPayload(Interface, Context, AssociationTick);
-            return Send(Payload, (Status, Answer) => Bound(Status == NTSTATUS.STATUS_SUCCESS ? LrpcPacket.ParseBindAnswer(Answer) : LrpcPacket.RpcSCallFailedDne, Context));
+            return Send(Payload, (Status, Answer, _) => Bound(Status == NTSTATUS.STATUS_SUCCESS ? LrpcPacket.ParseBindAnswer(Answer) : LrpcPacket.RpcSCallFailedDne, Context));
         }
 
         internal uint Call(ushort Context, uint ProcNumber, Guid ObjectId, ReadOnlySpan<byte> StubData, LrpcCallDone Done)
         {
-            if (StubData.Length > MaxStubLength)
-                return LrpcPacket.RpcSCannotSupport;
-
             uint CallId = ++NextCallId;
             byte[] Payload = LrpcPacket.BuildRequestPayload(CallId, Context, ProcNumber, ObjectId, StubData);
-            return Send(Payload, (Status, Answer) =>
+            return Send(Payload, (Status, Answer, View) =>
             {
-                uint Result = Status == NTSTATUS.STATUS_SUCCESS ? LrpcPacket.ParseResponse(Answer, CallId) : LrpcPacket.RpcSCallFailedDne;
-                Done(Result, Result == LrpcPacket.RpcOk ? Answer.Slice(LrpcPacket.ResponsePayloadStubOffset) : default);
+                ReadOnlySpan<byte> Stub = default;
+                uint Result = Status == NTSTATUS.STATUS_SUCCESS ? LrpcPacket.ParseResponse(Answer, View, CallId, out Stub) : LrpcPacket.RpcSCallFailedDne;
+                Done(Result, Stub);
             });
         }
 
@@ -464,7 +509,8 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC
 
         private uint Send(byte[] Payload, HostReplyHandler OnAnswer)
         {
-            return AlpcMessaging.SendHost(Instance, Connection, Payload, OnAnswer) == NTSTATUS.STATUS_SUCCESS ? LrpcPacket.RpcOk : LrpcPacket.RpcSCallFailedDne;
+            AlpcCarriedView View = LrpcPacket.TrySplitView(ref Payload, 0, LrpcMessageType.Request, out byte[]? Stub) ? new AlpcCarriedView(Stub, Secure: true) : default;
+            return AlpcMessaging.SendHost(Instance, Connection, Payload, View, OnAnswer) == NTSTATUS.STATUS_SUCCESS ? LrpcPacket.RpcOk : LrpcPacket.RpcSCallFailedDne;
         }
     }
 }

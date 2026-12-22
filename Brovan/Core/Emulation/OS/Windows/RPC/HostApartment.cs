@@ -264,9 +264,7 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC
 
         internal byte[] Respond(in LrpcMessage Message, HostCall Call, ReadOnlySpan<byte> Stub)
         {
-            if (Stub.Length <= LrpcPacket.MaxResponseStubLength)
-                Commit(Call);
-
+            Commit(Call);
             return LrpcPacket.BuildResponse(Message, Stub);
         }
 
@@ -292,6 +290,8 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC
 
             return Reply ?? LrpcPacket.EchoHeader(SendData);
         }
+
+        internal override bool SpeaksLrpc => true;
 
         internal override bool Connect(BinaryEmulator Instance, AlpcConnection Connection, ReadOnlySpan<byte> Data, out byte[] Reply, out object State)
         {
@@ -382,12 +382,6 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC
             return null;
         }
 
-        private static byte[] RefuseViewReply(in LrpcMessage Message, int Count)
-        {
-            Utils.LogError($"[-] Host COM: a reply for {Count} interfaces needs a view, which is not supported.");
-            return LrpcPacket.BuildFault(Message, LrpcPacket.RpcSCannotSupport);
-        }
-
         private static byte[] BuildQueryFailure(in LrpcMessage Message, uint Result)
         {
             Ndr20Writer Writer = new Ndr20Writer(0x40);
@@ -413,9 +407,6 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC
 
             if (!Interfaces.TryGetValue(Ipid, out InterfaceEntry Entry))
                 return BuildQueryFailure(Message, RpcEInvalidObject);
-
-            if (Count > LrpcPacket.MaxResponseStubLength / QueryResultSize)
-                return RefuseViewReply(Message, Count);
 
             Ndr20Writer Writer = new Ndr20Writer(0x40 + Count * QueryResultSize);
             Orpc.WriteResponseHeader(ref Writer);
@@ -449,12 +440,9 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC
                 return null;
 
             const int MinEntrySize = 2 * sizeof(uint) + 2 * sizeof(uint) + Orpc.StandardObjRefSize;
-            if (Count > LrpcPacket.MaxResponseStubLength / MinEntrySize)
-                return RefuseViewReply(Message, Count);
-
             bool Known = Interfaces.TryGetValue(Ipid, out InterfaceEntry Entry);
-            Span<uint> Results = stackalloc uint[Count];
-            Span<StdObjRef> Objects = stackalloc StdObjRef[Count];
+            uint[] Results = new uint[Count];
+            StdObjRef[] Objects = new StdObjRef[Count];
             int Failed = 0;
             for (int i = 0; i < Count && Known; i++)
             {
@@ -508,9 +496,6 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC
         {
             if (!TryReadInterfaceRefs(Parameters, out ushort Count, out ReadOnlySpan<byte> Refs))
                 return null;
-
-            if (Count > LrpcPacket.MaxResponseStubLength / sizeof(uint))
-                return RefuseViewReply(Message, Count);
 
             Ndr20Writer Writer = new Ndr20Writer(0x40 + Count * sizeof(uint));
             Orpc.WriteResponseHeader(ref Writer);
