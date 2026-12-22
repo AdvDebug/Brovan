@@ -373,6 +373,16 @@ namespace Brovan.Core.Emulation.OS.Windows
             }
         }
 
+        // NT keeps an open file readable after another process deletes its name.
+        internal bool HoldsReadableFile
+        {
+            get
+            {
+                lock (HandleLock)
+                    return CachedHandle != null && CachedHandleReadable && string.Equals(CachedHandlePath, EffectiveReadHostPath, StringComparison.Ordinal);
+            }
+        }
+
         public bool IsReadOnly
         {
             get
