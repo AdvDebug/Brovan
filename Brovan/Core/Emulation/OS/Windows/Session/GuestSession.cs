@@ -20,7 +20,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         private const string TableFileName = "processes.bin";
 
         // Builds that disagree on the session files never share a session.
-        private const string ProtocolSuffix = "-m19";
+        private const string ProtocolSuffix = "-m20";
 
         private const int SlotSize = 256;
         private const int TableSize = SlotCount * SlotSize;
@@ -52,7 +52,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         private const int CellsOffset = ClaimEpochsOffset + SlotCount * 8;
         private const int CellCount = SlotCount * 4;
         private const int CellSize = 32;
-        private const int FileSize = OpenersOffset + OpenerSlots * OpenerSize;
+        private const int FileSize = HandleBlocksOffset + UserHandles.BlockCount * 8;
 
         private const int CellMemberOffset = 0x00;
         private const int CellHolderOffset = 0x08;
@@ -79,6 +79,9 @@ namespace Brovan.Core.Emulation.OS.Windows
         private const int OpenersOffset = ProcessFactsOffset + SlotCount * ProcessFactsSize;
         private const int OpenerSlots = SlotCount;
         private const int OpenerSize = 8;
+
+        // One word per block of USER handle indexes, the packed member that has it. The block of a member that ended is free.
+        private const int HandleBlocksOffset = OpenersOffset + OpenerSlots * OpenerSize;
 
         private const uint FenceRetired = 1;
         private const uint FenceDead = 2;
@@ -1246,7 +1249,58 @@ namespace Brovan.Core.Emulation.OS.Windows
         private static MemberIncarnation IncarnationAt(int Slot)
             => new MemberIncarnation(Slot, _table.ReadUInt64(SlotOffset(Slot) + HolderOffset), _table.ReadUInt64(ClaimEpochsOffset + Slot * 8));
 
-        private static ulong PackMember(in MemberIncarnation Member) => ((ulong)(uint)Member.Slot << 56) | Member.Epoch;
+        private static ulong PackMember(in MemberIncarnation Member) => ((ulong)(uint)Member.Slot << MemberSlotShift) | Member.Epoch;
+
+        private const int MemberSlotShift = 56;
+
+        internal const int NoHandleBlocks = -1;
+
+        /// <returns>The block, 0 when none is free, or <see cref="NoHandleBlocks"/> when this process has no slot.</returns>
+        internal static int ClaimHandleBlock()
+        {
+            lock (Sync)
+            {
+                if (_ownSlot < 0 || _table == null)
+                    return NoHandleBlocks;
+
+                ulong Own = PackMember(OwnIncarnation);
+                for (int Block = 1; Block < UserHandles.BlockCount; Block++)
+                {
+                    ref ulong Word = ref _table.UInt64At(HandleBlocksOffset + Block * 8);
+                    ulong Seen = Volatile.Read(ref Word);
+                    if (!TryUnpackLive(Seen, out _) && Interlocked.CompareExchange(ref Word, Own, Seen) == Seen)
+                        return Block;
+                }
+
+                return 0;
+            }
+        }
+
+        internal static bool TryFindHandleBlockOwner(int Block, out MemberIncarnation Owner, out uint ProcessId)
+        {
+            ProcessId = 0;
+            lock (Sync)
+            {
+                Owner = default;
+                if (_table == null || !TryUnpackLive(_table.ReadUInt64(HandleBlocksOffset + Block * 8), out Owner))
+                    return false;
+
+                ProcessId = _table.ReadUInt32(SlotOffset(Owner.Slot) + GuestProcessIdOffset);
+                return true;
+            }
+        }
+
+        // Epochs only grow, so a member that is not live here never is again.
+        private static bool TryUnpackLive(ulong Packed, out MemberIncarnation Member)
+        {
+            Member = default;
+            int Slot = (int)(Packed >> MemberSlotShift);
+            if (Packed == 0 || Slot >= SlotCount || _table.ReadUInt32(SlotOffset(Slot) + StateOffset) != SlotLive)
+                return false;
+
+            Member = IncarnationAt(Slot);
+            return PackMember(Member) == Packed;
+        }
 
         private static ref ulong CellWord(int Index) => ref _table.UInt64At(CellsOffset + Index * CellSize + CellWordOffset);
 

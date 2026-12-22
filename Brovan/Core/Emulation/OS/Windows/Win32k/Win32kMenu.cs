@@ -194,7 +194,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             MenuState State = GetState(Instance);
             if (State.Pool == 0)
             {
-                State.Pool = Instance.MapUniqueAddress(Instance.WinHelper.UserHandleCapacity * MenuObjectSize, MemoryProtection.ReadWrite);
+                State.Pool = Instance.MapUniqueAddress(UserHandles.IndexCount * MenuObjectSize, MemoryProtection.ReadWrite);
                 if (State.Pool == 0)
                     return null;
             }
