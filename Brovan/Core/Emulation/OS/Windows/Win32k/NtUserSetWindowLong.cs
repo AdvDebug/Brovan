@@ -28,12 +28,12 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             {
                 case GWL_STYLE:
                     Previous = Window.Style;
-                    Win32kHelper.SetWindowLongStyle(Window, NewValue);
+                    Win32kHelper.SetWindowLongStyle(Instance, Window, NewValue);
                     break;
 
                 case GWL_EXSTYLE:
                     Previous = Window.ExStyle;
-                    Win32kHelper.SetWindowLongExStyle(Window, NewValue);
+                    Win32kHelper.SetWindowLongExStyle(Instance, Window, NewValue);
                     break;
 
                 case GWL_USERDATA:

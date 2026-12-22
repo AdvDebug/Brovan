@@ -30,8 +30,13 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         // A message NT sends, queued here instead.
         public readonly bool Notification;
 
-        public Win32kMessage(ulong Hwnd, uint Message, ulong WParam, ulong LParam, uint Time, int X, int Y, uint TargetThreadId = 0, bool Notification = false)
+        // Mouse input whose window says at the read what the pointer hit.
+        public readonly bool AsksHit;
+
+        public Win32kMessage(ulong Hwnd, uint Message, ulong WParam, ulong LParam, uint Time, int X, int Y, uint TargetThreadId = 0, bool Notification = false,
+            bool AsksHit = false)
         {
+            this.AsksHit = AsksHit;
             this.Hwnd = Hwnd;
             this.Message = Message;
             this.WParam = WParam;
@@ -219,6 +224,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         internal const uint WindowStyleDlgFrame = 0x00400000;
         internal const uint WindowStyleCaption = WindowStyleBorder | WindowStyleDlgFrame;
         internal const uint WindowStyleThickFrame = 0x00040000;
+        private const uint WindowStyleMaximizeBox = 0x00010000;
         internal const uint WindowStyleSysMenu = 0x00080000;
         internal const uint WindowStyleVScroll = 0x00200000;
         internal const uint WindowStyleHScroll = 0x00100000;
@@ -649,6 +655,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             // NT: xxxCalcValidRects computes the new client area before it invalidates.
             if (Window.Width != OldWidth || Window.Height != OldHeight || (Position.Flags & SwpFrameChanged) != 0)
             {
+                DropOutdatedFrame(Window);
                 Window.MenuBarStale = true;
                 Win32kMenu.UpdateBar(Instance, Window);
             }
@@ -801,7 +808,11 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             WinWindow Window = Change.Changed ? null : Instance.WinHelper.GetWindow(Change.Position.Hwnd);
             if (Window != null && !Window.Destroyed)
             {
-                ReadWindowPos(Instance, Change.WindowPos, ref Change.Position);
+                if (Change.CalculatedClient != 0)
+                    TakeCalculatedClient(Instance, Window, Change);
+                else
+                    ReadWindowPos(Instance, Change.WindowPos, ref Change.Position);
+
                 if (FinishWindowPos(Instance, Window, Change))
                     return true;
             }
@@ -848,6 +859,9 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         // NT: xxxCalcValidRects and xxxSendChangedMsgs skip what did not change.
         private static bool FinishWindowPos(BinaryEmulator Instance, WinWindow Window, WinWindowPosChange Change)
         {
+            if (!Change.ClientCalculated && SendCalculateClient(Instance, Window, Change))
+                return true;
+
             int OldX = Window.X;
             int OldY = Window.Y;
             uint OldWidth = Window.Width;
@@ -862,6 +876,12 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 OldClientY = Change.OldClientY;
                 OldClientWidth = Change.OldClientWidth;
                 OldClientHeight = Change.OldClientHeight;
+            }
+
+            if (Change.ClientCalculated)
+            {
+                Window.OwnFrame = Change.OwnFrame;
+                Window.FrameOutdated = false;
             }
 
             ApplyWindowPos(Instance, Change.Position);
@@ -902,6 +922,126 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             Change.Position.Flags = Flags;
             Change.Changed = true;
             return SendWindowPosMessage(Instance, Window, WM_WINDOWPOSCHANGED, Change.Position, Change);
+        }
+
+        // NCCALCSIZE_PARAMS is three rectangles and a pointer to the WINDOWPOS.
+        private const int CalculateClientRects = 3;
+
+        // NT: xxxCalcValidRects asks when the size changes or the frame does. A child's rectangles are in its parent's client area.
+        private static bool SendCalculateClient(BinaryEmulator Instance, WinWindow Window, WinWindowPosChange Change)
+        {
+            Win32kDeferredWindowPos Position = Change.Position;
+            if ((Position.Flags & SwpNoMove) != 0)
+            {
+                Position.X = Window.X;
+                Position.Y = Window.Y;
+            }
+
+            if ((Position.Flags & SwpNoSize) != 0)
+            {
+                Position.Width = (int)Window.Width;
+                Position.Height = (int)Window.Height;
+            }
+
+            Position.Width = Math.Max(Position.Width, 0);
+            Position.Height = Math.Max(Position.Height, 0);
+            if (Position.X == Window.X && Position.Y == Window.Y)
+                Position.Flags |= SwpNoMove;
+            if (Position.Width == (int)Window.Width && Position.Height == (int)Window.Height)
+                Position.Flags |= SwpNoSize;
+            Position.Flags = DropVisibleFlags(Position.Flags, Window.Visible) | SwpNoClientSize | SwpNoClientMove;
+
+            if ((Position.Flags & (SwpNoSize | SwpFrameChanged)) == SwpNoSize || !IsOwnedByCurrentThread(Instance, Window)
+                || !TryBeginWindowProcCallback(Instance, Window.WndProc, out ulong Callback, out ulong ArgumentBuffer))
+                return false;
+
+            GetClientRect(Instance, Window, out int ClientX, out int ClientY, out int ClientWidth, out int ClientHeight);
+            if (Change.HasOldClient)
+                (ClientX, ClientY, ClientWidth, ClientHeight) = (Change.OldClientX, Change.OldClientY, Change.OldClientWidth, Change.OldClientHeight);
+
+            bool Wide = Is64(Instance);
+            int PointerSize = Instance.WinHelper.PointerSize;
+            ulong Parameters = ArgumentBuffer + WindowProcArgumentHeaderSize;
+            Span<byte> Data = stackalloc byte[CalculateClientRects * GuestRectSize + 8 + WindowPosStructSize];
+            Data.Clear();
+            WriteGuestRect(Data, MakeRect(Position.X, Position.Y, (uint)Position.Width, (uint)Position.Height));
+            WriteGuestRect(Data.Slice(GuestRectSize), MakeRect(Window.X, Window.Y, Window.Width, Window.Height));
+            WriteGuestRect(Data.Slice(2 * GuestRectSize), MakeRect(ClientX, ClientY, (uint)ClientWidth, (uint)ClientHeight));
+            int PositionOffset = CalculateClientRects * GuestRectSize + PointerSize;
+            WinSysHelper.WritePointerField(Data.Slice(CalculateClientRects * GuestRectSize), 0, (uint)PointerSize, Parameters + (ulong)PositionOffset);
+            WinSysHelper.WriteWindowPos(Data.Slice(PositionOffset, Wide ? WindowPosStructSize : WindowPosStructSize32), Wide, Position);
+            if (!Instance._emulator.WriteMemory(Parameters, Data))
+                return false;
+
+            Change.Position = Position;
+            Change.CalculatedClient = Parameters;
+            WriteWindowProcCallbackArguments(Instance, ArgumentBuffer, Window.Hwnd, Window.WndProc, WM_NCCALCSIZE, 1, Parameters);
+            return Instance.WinHelper.EnterUserCallback(Callback, WindowProcCallbackIndex, ArgumentBuffer, Change);
+        }
+
+        internal static bool SendCalculateClient(BinaryEmulator Instance, WinWindow Window, WinWindowCreation Creation)
+        {
+            if (!TryBeginWindowProcCallback(Instance, Window.WndProc, out ulong Callback, out ulong ArgumentBuffer))
+                return false;
+
+            GetAbsoluteWindowPosition(Instance, Window, out int Left, out int Top);
+            Creation.CalculatedClient = ArgumentBuffer + WindowProcArgumentHeaderSize;
+            if (!TryWriteGuestRect(Instance, Creation.CalculatedClient, MakeRect(Left, Top, Window.Width, Window.Height)))
+                return false;
+
+            WriteWindowProcCallbackArguments(Instance, ArgumentBuffer, Window.Hwnd, Window.WndProc, WM_NCCALCSIZE, 0, Creation.CalculatedClient);
+            return Instance.WinHelper.EnterUserCallback(Callback, WindowProcCallbackIndex, ArgumentBuffer, Creation);
+        }
+
+        private static void TakeCalculatedClient(BinaryEmulator Instance, WinWindow Window, WinWindowPosChange Change)
+        {
+            GdiClipRect WindowRect = MakeRect(Change.Position.X, Change.Position.Y, (uint)Change.Position.Width, (uint)Change.Position.Height);
+            Change.OwnFrame = ReadOwnFrame(Instance, Window, WindowRect, Change.CalculatedClient, Window.OwnFrame);
+            Change.CalculatedClient = 0;
+            Change.ClientCalculated = true;
+        }
+
+        internal static void TakeCalculatedClient(BinaryEmulator Instance, WinWindow Window, WinWindowCreation Creation)
+        {
+            GetAbsoluteWindowPosition(Instance, Window, out int Left, out int Top);
+            Window.OwnFrame = ReadOwnFrame(Instance, Window, MakeRect(Left, Top, Window.Width, Window.Height), Creation.CalculatedClient, null);
+            Instance.WinHelper.MaterializeUserWindow(Window);
+        }
+
+        private static WindowInsets? ReadOwnFrame(BinaryEmulator Instance, WinWindow Window, in GdiClipRect WindowRect, ulong Address, WindowInsets? Fallback)
+        {
+            if (!TryReadGuestRect(Instance, Address, out GdiClipRect Client))
+                return Fallback;
+
+            GdiClipRect Default = CalculateClientRect(Instance, Window, WindowRect);
+            if (Client.Left == Default.Left && Client.Top == Default.Top && Client.Right == Default.Right && Client.Bottom == Default.Bottom)
+                return null;
+
+            return new WindowInsets(ClampInset((long)Client.Left - WindowRect.Left), ClampInset((long)Client.Top - WindowRect.Top),
+                ClampInset((long)WindowRect.Right - Client.Right), ClampInset((long)WindowRect.Bottom - Client.Bottom));
+        }
+
+        // A client area outside its window is kept inside, because the host shows only the window.
+        private static int ClampInset(long Inset) => (int)Math.Clamp(Inset, 0, short.MaxValue);
+
+        // NT: xxxCalcClientRect.
+        private static GdiClipRect CalculateClientRect(BinaryEmulator Instance, WinWindow Window, in GdiClipRect WindowRect)
+        {
+            GdiClipRect Client = WindowRect;
+            if (Window.Minimized)
+            {
+                Client.Right = Client.Left;
+                Client.Bottom = Client.Top;
+                return Client;
+            }
+
+            GetDefaultFrameInsets(Instance, Window, WindowRect.Right - WindowRect.Left, WindowRect.Bottom - WindowRect.Top,
+                out int Left, out int Top, out int Right, out int Bottom);
+            Client.Left += Left;
+            Client.Top += Top;
+            Client.Right = Math.Max(Client.Right - Right, Client.Left);
+            Client.Bottom = Math.Max(Client.Bottom - Bottom, Client.Top);
+            return Client;
         }
 
         private static bool SendWindowPosMessage(BinaryEmulator Instance, WinWindow Window, uint Message, in Win32kDeferredWindowPos Position,
@@ -4689,7 +4829,8 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             return PostMessage(Instance, GetState(Instance), 0, Message, WParam, LParam, TargetThreadId);
         }
 
-        private static bool PostMessage(BinaryEmulator Instance, Win32kState State, ulong Hwnd, uint Message, ulong WParam, ulong LParam, uint TargetThreadId = 0)
+        private static bool PostMessage(BinaryEmulator Instance, Win32kState State, ulong Hwnd, uint Message, ulong WParam, ulong LParam, uint TargetThreadId = 0,
+            bool AsksHit = false)
         {
             uint Time = unchecked((uint)Instance.EmulatedTickCount64);
             int X = State.CursorScreenX;
@@ -4720,7 +4861,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             if (Message == WM_PAINT && IsQueued(State, Hwnd, WM_PAINT))
                 return true;
 
-            State.MessageQueue.Enqueue(new Win32kMessage(Hwnd, Message, WParam, LParam, Time, X, Y, TargetThreadId));
+            State.MessageQueue.Enqueue(new Win32kMessage(Hwnd, Message, WParam, LParam, Time, X, Y, TargetThreadId, AsksHit: AsksHit));
             NoteQueuedMessage(State, Message);
             Instance.WakeSignal.Bump();
             return true;
@@ -5018,6 +5159,14 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             out bool CallbackEntered)
         {
             CallbackEntered = false;
+            if (Message.AsksHit && Instance.IsAccessible(MessagePtr, (ulong)(Is64(Instance) ? MSG64_SIZE : MSG32_SIZE), Write: true)
+                && new WinHitTestRead(MessagePtr, Message, Reader).Ask(Instance))
+            {
+                Instance.SetLastWinError(0);
+                CallbackEntered = true;
+                return true;
+            }
+
             WinWindow Window = null;
             bool SendFirst = Removed && IsSentWhenRemoved(Instance, Message, out Window);
             if (!SendFirst)
@@ -5042,6 +5191,27 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
             Utils.LogError($"[-] win32k: the window procedure of 0x{Message.Hwnd:X} cannot run for a posted 0x{Message.Message:X}, so the reader gets it as posted.");
             return WriteMessage(Instance, MessagePtr, Message, Reader);
+        }
+
+        // The window behind one that answered HTTRANSPARENT, when the same thread owns it.
+        internal static bool TryGetWindowBelow(BinaryEmulator Instance, ulong Hwnd, out ulong Below)
+        {
+            Below = Instance.WinHelper.GetWindow(Hwnd)?.ParentHwnd ?? 0;
+            return Below != 0 && Instance.WinHelper.GetWindow(Below) is { } Parent && IsOwnedByCurrentThread(Instance, Parent);
+        }
+
+        internal static Win32kMessage ApplyHit(BinaryEmulator Instance, in Win32kMessage Message, ulong Hwnd, uint Hit)
+        {
+            if (Hit == HtClient || Hit == HtNowhere || Hit == HtTransparent)
+            {
+                GetClientScreenOrigin(Instance, Hwnd, out int Left, out int Top);
+                return new Win32kMessage(Hwnd, Message.Message, Message.WParam, HostEventQueue.MakeLParam(Message.X - Left, Message.Y - Top), Message.Time, Message.X, Message.Y);
+            }
+
+            // The high word of an X button message names the button.
+            bool NamesButton = Message.Message is WM_XBUTTONDOWN or WM_XBUTTONUP;
+            return new Win32kMessage(Hwnd, Message.Message - NonClientMouseDelta, (NamesButton ? Message.WParam & 0xFFFF0000 : 0) | (ushort)Hit,
+                HostEventQueue.MakeLParam(Message.X, Message.Y), Message.Time, Message.X, Message.Y);
         }
 
         private static Win32kMessage AsSentPosted(in Win32kMessage Message)
@@ -5856,7 +6026,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                         continue;
 
                     ulong Target = ResolveInputTarget(Instance, Root, Message, ref LParam);
-                    PostMessage(Instance, Target, Message, WParam, LParam);
+                    PostMessage(Instance, State, Target, Message, WParam, LParam, AsksHit: HasOwnHitTest(Instance, Root, Message));
 
                     if (State.MouseInPointer)
                         PostPointerMessage(Instance, State, Target, Message, WParam);
@@ -5920,7 +6090,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 return false;
 
             WinWindow Window = Instance.WinHelper.GetWindow(Root);
-            if (Window == null || Window.ParentHwnd != 0)
+            if (Window == null || Window.ParentHwnd != 0 || Window.OwnFrame != null)
                 return false;
 
             uint Hit = FindNCHit(Instance, Window, State.CursorScreenX, State.CursorScreenY);
@@ -5932,6 +6102,10 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
             return true;
         }
+
+        // NT asks every window. Here only one that made its own frame is asked, because the host has the frame of the others.
+        private static bool HasOwnHitTest(BinaryEmulator Instance, ulong Root, uint Message) => Message >= WM_MOUSEMOVE && Message <= WM_XBUTTONUP
+            && Message != WM_MOUSEWHEEL && Instance.WinHelper.GetWindow(Root)?.OwnFrame != null && GetCaptureWindow(Instance) == 0;
 
         private static bool IsInGuestFrame(BinaryEmulator Instance, WinWindow Window, int ScreenX, int ScreenY)
         {
@@ -6651,8 +6825,17 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         // Follows AdjustWindowRectEx. Outside in: frame border, caption, menu bar, client edge, scroll bars.
         internal static void GetFrameInsets(BinaryEmulator Instance, WinWindow Window, out int Left, out int Top, out int Right, out int Bottom)
         {
+            if (Window.OwnFrame is { } Own)
+                (Left, Top, Right, Bottom) = Own;
+            else
+                GetDefaultFrameInsets(Instance, Window, (int)Window.Width, (int)Window.Height, out Left, out Top, out Right, out Bottom);
+        }
+
+        private static void GetDefaultFrameInsets(BinaryEmulator Instance, WinWindow Window, int Width, int Height,
+            out int Left, out int Top, out int Right, out int Bottom)
+        {
             GetBorderInsets(Instance, Window, out Left, out Top, out Right, out Bottom);
-            GetScrollBarSizes(Instance, Window, Left, Top, Right, Bottom, out int Vertical, out int Horizontal);
+            GetScrollBarSizes(Instance, Window, Width - Left - Right, Height - Top - Bottom, out int Vertical, out int Horizontal);
             if (IsLeftScrollBar(Window))
                 Left += Vertical;
             else
@@ -6661,6 +6844,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             Bottom += Horizontal;
         }
 
+        internal const uint HtTransparent = uint.MaxValue;
         internal const uint HtNowhere = 0;
         internal const uint HtClient = 1;
         internal const uint HtCaption = 2;
@@ -6668,7 +6852,57 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         internal const uint HtHScroll = 6;
         internal const uint HtVScroll = 7;
         internal const uint HtLeft = 10;
+        private const uint HtBottomRight = 17;
         internal const uint HtBorder = 18;
+
+        private const uint WM_NCLBUTTONDOWN = 0x00A1;
+        private const uint WM_NCLBUTTONDBLCLK = 0x00A3;
+        private const uint WM_SYSCOMMAND = 0x0112;
+        private const uint ScSize = 0xF000;
+        private const uint ScMove = 0xF010;
+        private const uint ScMinimize = 0xF020;
+        private const uint ScMaximize = 0xF030;
+        private const uint ScClose = 0xF060;
+        private const uint ScRestore = 0xF120;
+
+        // NT: xxxDWP_NCMouse. A size command names its edge from 1 in the order of the hit codes.
+        private static uint GetFrameCommand(WinWindow Window, uint Message, uint Hit)
+        {
+            if (Message == WM_NCLBUTTONDBLCLK)
+                return Hit != HtCaption || (Window.Style & WindowStyleMaximizeBox) == 0 ? 0 : Window.Maximized ? ScRestore : ScMaximize;
+
+            return Hit == HtCaption ? ScMove | HtCaption : Hit >= HtLeft && Hit <= HtBottomRight ? ScSize | (Hit - HtLeft + 1) : 0;
+        }
+
+        // NT: xxxSysCommand. The host runs the move and size loop, and its moves arrive as those of a host frame do.
+        private static void RunSystemCommand(BinaryEmulator Instance, WinWindow Window, uint Command, out bool Deferred)
+        {
+            Deferred = false;
+            uint Detail = Command & 0xF;
+            switch (Command & 0xFFF0)
+            {
+                case ScMove when Detail == HtCaption:
+                case ScSize when Detail != 0 && Detail <= HtBottomRight - HtLeft + 1:
+                    if (Window.ParentHwnd == 0 && !Window.Maximized)
+                        Instance.WinHelper.GuiManager?.EnqueueFrameDrag(Window.Hwnd, Command);
+                    return;
+
+                case ScMinimize:
+                case ScMaximize:
+                case ScRestore:
+                    Deferred = NtUserShowWindow.Show(Instance, Window, (Command & 0xFFF0) switch
+                    {
+                        ScMinimize => NtUserShowWindow.SW_MINIMIZE,
+                        ScMaximize => NtUserShowWindow.SW_SHOWMAXIMIZED,
+                        _ => NtUserShowWindow.SW_RESTORE,
+                    }, 0);
+                    return;
+
+                case ScClose:
+                    Deferred = InvokeWindowProc(Instance, Window.Hwnd, Window.WndProc, WM_CLOSE, 0, 0, DeferredSyscallResult: 0);
+                    return;
+            }
+        }
 
         // NT: FindNCHit, in screen coordinates. Caption buttons read as the caption and the size box as a scroll bar.
         internal static uint FindNCHit(BinaryEmulator Instance, WinWindow Window, int ScreenX, int ScreenY)
@@ -6722,7 +6956,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         private static void GetScrollBarRects(BinaryEmulator Instance, WinWindow Window, out GdiClipRect Vertical, out GdiClipRect Horizontal)
         {
             GetBorderInsets(Instance, Window, out int Left, out int Top, out int Right, out int Bottom);
-            GetScrollBarSizes(Instance, Window, Left, Top, Right, Bottom, out int BarWidth, out int BarHeight);
+            GetScrollBarSizes(Instance, Window, (int)Window.Width - Left - Right, (int)Window.Height - Top - Bottom, out int BarWidth, out int BarHeight);
 
             int ClientRight = (int)Window.Width - Right;
             int ClientBottom = (int)Window.Height - Bottom - BarHeight;
@@ -6761,6 +6995,23 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             Top = Border + Caption;
             Right = Border;
             Bottom = Border;
+            if (Window.OwnFrame is { } Own)
+            {
+                Left = Math.Min(Left, Own.Left);
+                Top = Math.Min(Top, Own.Top);
+                Right = Math.Min(Right, Own.Right);
+                Bottom = Math.Min(Bottom, Own.Bottom);
+            }
+        }
+
+        // The host draws no frame around a window whose client area covers the caption.
+        internal static uint GetHostStyle(BinaryEmulator Instance, WinWindow Window)
+        {
+            if (Window.OwnFrame is not { } Own)
+                return Window.Style;
+
+            GetOuterFrame(Instance, Window, out int Border, out int Caption);
+            return Own.Top >= Border + Caption ? Window.Style : (Window.Style & ~(WindowStyleCaption | WindowStyleThickFrame)) | WindowStylePopup;
         }
 
         // Where the client area of a top level window sits in what its host window shows: the frame the guest draws. Zero
@@ -6808,16 +7059,13 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
         // NT: xxxCalcClientRect. A bar takes its room only when the client is larger than the bar. Top level frames are the
         // host's, so their bars are a gap.
-        private static void GetScrollBarSizes(BinaryEmulator Instance, WinWindow Window, int Left, int Top, int Right, int Bottom,
-            out int Vertical, out int Horizontal)
+        private static void GetScrollBarSizes(BinaryEmulator Instance, WinWindow Window, int Width, int Height, out int Vertical, out int Horizontal)
         {
             Vertical = 0;
             Horizontal = 0;
             if ((Window.Style & (WindowStyleHScroll | WindowStyleVScroll)) == 0 || (Window.Style & WindowStyleChild) == 0)
                 return;
 
-            int Width = (int)Window.Width - Left - Right;
-            int Height = (int)Window.Height - Top - Bottom;
             if (Width <= 0 || Height <= 0)
                 return;
 
@@ -7604,17 +7852,45 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         // NT: xxxSetWindowStyle masks a new extended style, which also drops the client-side visible state bit.
         private const uint SetWindowLongExStyleMask = 0x0A7F77FF;
 
-        internal static void SetWindowLongStyle(WinWindow Window, uint Style)
+        internal static void SetWindowLongStyle(BinaryEmulator Instance, WinWindow Window, uint Style)
         {
+            WindowInsets Before = GetFrameInsets(Instance, Window);
             Window.Style = Style;
             Window.Visible = (Style & WindowStyleVisible) != 0;
             UpdateWindowEdge(Window);
+            KeepFrame(Instance, Window, Before);
         }
 
-        internal static void SetWindowLongExStyle(WinWindow Window, uint ExStyle)
+        internal static void SetWindowLongExStyle(BinaryEmulator Instance, WinWindow Window, uint ExStyle)
         {
+            WindowInsets Before = GetFrameInsets(Instance, Window);
             SetExStyle(Window, ExStyle & SetWindowLongExStyleMask);
             UpdateWindowEdge(Window);
+            KeepFrame(Instance, Window, Before);
+        }
+
+        private static void KeepFrame(BinaryEmulator Instance, WinWindow Window, in WindowInsets Before)
+        {
+            if (GetFrameInsets(Instance, Window) == Before)
+                return;
+
+            Window.OwnFrame = Before;
+            Window.FrameOutdated = true;
+        }
+
+        private static WindowInsets GetFrameInsets(BinaryEmulator Instance, WinWindow Window)
+        {
+            GetFrameInsets(Instance, Window, out int Left, out int Top, out int Right, out int Bottom);
+            return new WindowInsets(Left, Top, Right, Bottom);
+        }
+
+        private static void DropOutdatedFrame(WinWindow Window)
+        {
+            if (!Window.FrameOutdated)
+                return;
+
+            Window.OwnFrame = null;
+            Window.FrameOutdated = false;
         }
 
         // NT: xxxSetWindowStyle runs NeedsWindowEdge after every change, as for a 4.0 image.
@@ -9307,6 +9583,24 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
                 case WM_GETTEXTLENGTH:
                     return (ulong)(Window.Title?.Length ?? 0);
+
+                case WM_NCLBUTTONDOWN:
+                case WM_NCLBUTTONDBLCLK:
+                {
+                    uint Command = GetFrameCommand(Window, Message, (uint)WParam);
+                    Deferred = Command != 0 && InvokeWindowProc(Instance, Window.Hwnd, Window.WndProc, WM_SYSCOMMAND, Command, LParam, DeferredSyscallResult: 0);
+                    return 0;
+                }
+
+                case WM_SYSCOMMAND:
+                    RunSystemCommand(Instance, Window, (uint)WParam, out Deferred);
+                    return 0;
+
+                case WM_NCCALCSIZE:
+                    if (TryReadGuestRect(Instance, LParam, out GdiClipRect WindowRect))
+                        TryWriteGuestRect(Instance, LParam, CalculateClientRect(Instance, Window, WindowRect));
+
+                    return 0;
 
                 case WM_NCHITTEST:
                     return FindNCHit(Instance, Window, (short)(LParam & 0xFFFF), (short)((LParam >> 16) & 0xFFFF));

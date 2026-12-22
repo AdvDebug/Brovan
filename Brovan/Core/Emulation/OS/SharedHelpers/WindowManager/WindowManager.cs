@@ -1390,6 +1390,9 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
     {
         void SetFrame(uint style, uint exStyle);
 
+        // Command is an SC_MOVE or SC_SIZE with its detail in the low bits.
+        void BeginFrameDrag(uint command);
+
         void SetOwner(ITopLevelWindow owner);
 
         void SetClientBounds(int x, int y, int width, int height);

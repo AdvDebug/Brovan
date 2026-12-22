@@ -569,6 +569,47 @@ namespace Brovan.Core.Emulation.OS.Windows
         }
     }
 
+    // NT: xxxScanSysQueue asks the window under the pointer what it was hit in, before the message is read.
+    internal sealed class WinHitTestRead : WinCallbackContinuation
+    {
+        private readonly ulong MessagePtr;
+        private readonly Win32k.Win32kMessage Message;
+        private readonly WindowsThreadState Reader;
+        private ulong Hwnd;
+
+        internal WinHitTestRead(ulong MessagePtr, in Win32k.Win32kMessage Message, WindowsThreadState Reader)
+        {
+            this.MessagePtr = MessagePtr;
+            this.Message = Message;
+            this.Reader = Reader;
+            Hwnd = Message.Hwnd;
+        }
+
+        internal bool Ask(BinaryEmulator Emulator)
+        {
+            WinWindow Window = Emulator.WinHelper.GetWindow(Hwnd);
+            return Window != null && Win32k.Win32kHelper.InvokeWindowProc(Emulator, Hwnd, Window.WndProc, Win32k.Win32kHelper.WM_NCHITTEST, 0,
+                HostEventQueue.MakeLParam(Message.X, Message.Y), this, DeferredSyscallResult: 1);
+        }
+
+        internal override bool Resume(BinaryEmulator Emulator, ref ulong Value)
+        {
+            uint Hit = (uint)Value;
+            if (Hit == Win32k.Win32kHelper.HtTransparent && Win32k.Win32kHelper.TryGetWindowBelow(Emulator, Hwnd, out ulong Below))
+            {
+                Hwnd = Below;
+                if (Ask(Emulator))
+                    return true;
+
+                Hit = Win32k.Win32kHelper.HtClient;
+            }
+
+            if (!Win32k.Win32kHelper.WriteMessage(Emulator, MessagePtr, Win32k.Win32kHelper.ApplyHit(Emulator, Message, Hwnd, Hit), Reader))
+                Brovan.Core.Helpers.Utils.LogError($"[-] win32k: the message buffer at 0x{MessagePtr:X} could not take its message after the hit test.");
+            return false;
+        }
+    }
+
     public enum WinPaintStep
     {
         Start,
@@ -611,6 +652,7 @@ namespace Brovan.Core.Emulation.OS.Windows
     {
         public ulong Hwnd;
         public WinWindowCreationStep Step;
+        public ulong CalculatedClient;
 
         internal override bool Resume(BinaryEmulator Emulator, ref ulong Value)
         {
@@ -635,6 +677,11 @@ namespace Brovan.Core.Emulation.OS.Windows
     {
         internal Win32k.Win32kHelper.Win32kDeferredWindowPos Position;
         public ulong WindowPos;
+
+        // The rectangle that WM_NCCALCSIZE answers in, while its procedure runs.
+        public ulong CalculatedClient;
+        public bool ClientCalculated;
+        internal WindowInsets? OwnFrame;
         public bool Changed;
         internal List<Win32k.Win32kHelper.Win32kDeferredWindowPos> Batch;
         public int Next;
@@ -718,6 +765,7 @@ namespace Brovan.Core.Emulation.OS.Windows
     public enum WinWindowCreationStep
     {
         NonClientCreate,
+        ClientSize,
         Create,
         Size,
         Move,

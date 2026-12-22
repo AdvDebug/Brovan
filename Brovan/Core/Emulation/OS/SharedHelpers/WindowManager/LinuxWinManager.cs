@@ -566,6 +566,8 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
             [FieldOffset(56)] public IntPtr Data0;
             [FieldOffset(64)] public IntPtr Data1;
             [FieldOffset(72)] public IntPtr Data2;
+            [FieldOffset(80)] public IntPtr Data3;
+            [FieldOffset(88)] public IntPtr Data4;
         }
 
         [StructLayout(LayoutKind.Sequential)]
@@ -764,6 +766,7 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
         private IntPtr _netWmWindowTypeNormal;
         private IntPtr _netWmWindowTypeDialog;
         private IntPtr _netActiveWindow;
+        private IntPtr _netWmMoveResize;
         private IntPtr _emptyCursor;
         private IntPtr _pointerGrab;
 
@@ -824,6 +827,7 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
             _netWmWindowTypeNormal = X11.XInternAtom(_xDisplay, "_NET_WM_WINDOW_TYPE_NORMAL", 0);
             _netWmWindowTypeDialog = X11.XInternAtom(_xDisplay, "_NET_WM_WINDOW_TYPE_DIALOG", 0);
             _netActiveWindow = X11.XInternAtom(_xDisplay, "_NET_ACTIVE_WINDOW", 0);
+            _netWmMoveResize = X11.XInternAtom(_xDisplay, "_NET_WM_MOVERESIZE", 0);
 
             X11.XkbSetDetectableAutoRepeat(_xDisplay, 1, out _);
 
@@ -1929,7 +1933,7 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
             SendRootClientMessage(window, _netWmState, add ? 1 : 0, firstProperty, secondProperty);
         }
 
-        private void SendRootClientMessage(IntPtr window, IntPtr messageType, IntPtr data0, IntPtr data1, IntPtr data2)
+        private void SendRootClientMessage(IntPtr window, IntPtr messageType, IntPtr data0, IntPtr data1, IntPtr data2, IntPtr data3 = default, IntPtr data4 = default)
         {
             X11.XEvent nativeEvent = default;
             ref X11.XClientMessageEvent client = ref Unsafe.As<X11.XEvent, X11.XClientMessageEvent>(ref nativeEvent);
@@ -1940,9 +1944,31 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
             client.Data0 = data0;
             client.Data1 = data1;
             client.Data2 = data2;
+            client.Data3 = data3;
+            client.Data4 = data4;
 
             X11.XSendEvent(_xDisplay, X11.XRootWindow(_xDisplay, _screen), 0,
                 X11.SubstructureNotifyMask | X11.SubstructureRedirectMask, ref nativeEvent);
+        }
+
+        // EWMH numbers the directions clockwise from the top left corner, then the move.
+        private static ReadOnlySpan<byte> MoveResizeOfSizeEdge => [0, 7, 3, 1, 0, 2, 5, 6, 4];
+        private const int MoveResizeMove = 8;
+
+        // The window manager takes the pointer from here on, so the button grab of the press ends first.
+        internal void BeginFrameDrag(IntPtr window, uint command)
+        {
+            const uint Button1Mask = 1 << 8;
+            const uint ScSize = 0xF000;
+            int Edge = (int)(command & 0xF);
+            bool Sizes = (command & 0xFFF0) == ScSize;
+            if (_netWmMoveResize == IntPtr.Zero || (Sizes && Edge >= MoveResizeOfSizeEdge.Length)
+                || X11.XQueryPointer(_xDisplay, window, out _, out _, out int RootX, out int RootY, out _, out _, out uint Mask) == 0 || (Mask & Button1Mask) == 0)
+                return;
+
+            X11.XUngrabPointer(_xDisplay, IntPtr.Zero);
+            SendRootClientMessage(window, _netWmMoveResize, RootX, RootY, Sizes ? MoveResizeOfSizeEdge[Edge] : MoveResizeMove, 1, 1);
+            X11.XFlush(_xDisplay);
         }
 
         internal bool DestroyWindow(IntPtr handle)
@@ -3211,6 +3237,8 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
             public void UpdateLayered(LayeredUpdate update)
             {
             }
+
+            public void BeginFrameDrag(uint command) => _manager.BeginFrameDrag(_window, command);
 
             public void WarpCursor(int clientX, int clientY)
             {

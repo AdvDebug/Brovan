@@ -160,6 +160,9 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
         private const uint WM_SYSKEYUP = 0x0105;
         private const uint WM_SYSCOMMAND = 0x0112;
         private const uint SC_KEYMENU = 0xF100;
+        private const int SM_SWAPBUTTON = 23;
+        private const int VK_LBUTTON = 0x01;
+        private const int VK_RBUTTON = 0x02;
         private const uint WM_MOUSEMOVE = 0x0200;
         private const uint WM_SETCURSOR = 0x0020;
         private const uint WM_INPUT = 0x00FF;
@@ -2121,6 +2124,30 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                 return left >= 0 && top >= 0 && right >= 0 && bottom >= 0;
             }
 
+            // Posted, so that the modal loop runs from the message pump as it does for a host frame.
+            public void BeginFrameDrag(uint command)
+            {
+                EnsureAlive();
+                bool Held = GetAsyncKeyState(GetSystemMetrics(SM_SWAPBUTTON) != 0 ? VK_RBUTTON : VK_LBUTTON) < 0;
+                if (Held && GetCursorPos(out POINT Point))
+                    _frameDrag = PostMessageW(_hwnd, WM_SYSCOMMAND, new IntPtr(command), PackPoint(Point));
+            }
+
+            private static IntPtr PackPoint(in POINT Point) => new IntPtr((Point.Y << 16) | (Point.X & 0xFFFF));
+
+            private bool _frameDrag;
+
+            // The loop takes the button release, and the guest saw the press.
+            private IntPtr RunFrameDrag(IntPtr command, IntPtr point)
+            {
+                _frameDrag = false;
+                IntPtr Result = DefWindowProcW(_hwnd, WM_SYSCOMMAND, command, point);
+                POINT Origin = new POINT { X = 0, Y = 0 };
+                if (GetCursorPos(out POINT End) && ClientToScreen(_hwnd, ref Origin))
+                    HostEventQueue.EnqueuePointer(WM_LBUTTONUP, 0, HostEventQueue.MakeLParam(End.X - Origin.X, End.Y - Origin.Y), _guestWindow, Origin.X, Origin.Y);
+                return Result;
+            }
+
             public void WarpCursor(int clientX, int clientY)
             {
                 EnsureAlive();
@@ -2444,6 +2471,9 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                     // A lone Alt or F10 starts a modal menu loop that takes the next key from the guest. Alt+Space
                     // still opens the system menu.
                     case WM_SYSCOMMAND:
+                        if (_frameDrag)
+                            return RunFrameDrag(wParam, lParam);
+
                         if ((unchecked((uint)(long)wParam) & 0xFFF0) == SC_KEYMENU && (unchecked((uint)(long)lParam) & 0xFFFF) != ' ')
                             return IntPtr.Zero;
 
@@ -2575,6 +2605,17 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
         [DllImport("user32.dll", SetLastError = true)]
         [return: MarshalAs(UnmanagedType.Bool)]
         private static extern bool SetCursorPos(int X, int Y);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool GetCursorPos(out POINT lpPoint);
+
+        [DllImport("user32.dll")]
+        private static extern short GetAsyncKeyState(int vKey);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool PostMessageW(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
 
         [DllImport("user32.dll", SetLastError = true)]
         [return: MarshalAs(UnmanagedType.Bool)]

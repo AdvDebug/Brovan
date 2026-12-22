@@ -1345,7 +1345,7 @@ namespace Brovan.Core.Emulation
             if (!Win32kHelper.TryGetMessage(this, State.GetMessageHwndFilter, State.GetMessageMinMessage, State.GetMessageMaxMessage, Win32kHelper.QS_ALLINPUT, false, Thread.ThreadId, out Win32kMessage Next))
                 return false;
 
-            if (Win32kHelper.IsSentWhenRemoved(this, Next, out _))
+            if (Next.AsksHit || Win32kHelper.IsSentWhenRemoved(this, Next, out _))
             {
                 State.ChangeKindInScan(WindowsWaitKind.Retry);
                 return true;
@@ -1355,6 +1355,7 @@ namespace Brovan.Core.Emulation
                 return false;
 
             Win32kHelper.WriteMessage(this, State.GetMessageMessagePtr, Message, State);
+            State.LastQueueRead = EmulatedTickCount64;
             State.ChangeKindInScan(WindowsWaitKind.None);
             Thread.WaitSatisfiedIndex = Message.Message == Win32kHelper.WM_QUIT ? 0 : 1;
             State.WaitStatus = NTSTATUS.STATUS_SUCCESS;

@@ -5974,7 +5974,13 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (Creation.Step == WinWindowCreationStep.Move)
                 return false;
 
+            if (Creation.Step == WinWindowCreationStep.ClientSize)
+                Win32kHelper.TakeCalculatedClient(Emulator, Window, Creation);
+
             Creation.Step++;
+            if (Creation.Step == WinWindowCreationStep.ClientSize)
+                return Win32kHelper.SendCalculateClient(Emulator, Window, Creation);
+
             if (Creation.Step == WinWindowCreationStep.Create)
                 return Win32kHelper.SendWindowCreateMessage(Emulator, Window, Win32kHelper.WM_CREATE, Creation);
 
@@ -10026,7 +10032,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 GuestInsetTop = GuestTop,
                 GuestInsetRight = GuestRight,
                 GuestInsetBottom = GuestBottom,
-                Style = Window.Style & ~FrameStateStyles,
+                Style = Win32kHelper.GetHostStyle(Emulator, Window) & ~FrameStateStyles,
                 ExStyle = Window.ExStyle & ~Win32kHelper.WindowExStyleClientEdge,
 
                 // A host frame would still show around a window with no area.

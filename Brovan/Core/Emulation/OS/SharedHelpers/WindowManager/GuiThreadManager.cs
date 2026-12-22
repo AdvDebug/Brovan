@@ -21,6 +21,7 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
         GdiPrimitive,
         CreateWindow,
         WarpCursor,
+        FrameDrag,
         SetCursorClip,
         SetCursorVisible,
         EnsureTopLevel,
@@ -270,6 +271,17 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                 return;
 
             Submit(new GuiCommand { Kind = GuiCommandKind.WarpCursor, Hwnd = hwnd, X = clientX, Y = clientY });
+        }
+
+        /// <summary>
+        /// Moves or sizes the window with the pointer until the button is up. Command is an SC_MOVE or SC_SIZE with its detail.
+        /// </summary>
+        public void EnqueueFrameDrag(ulong hwnd, uint command)
+        {
+            if (_disposed)
+                return;
+
+            Submit(new GuiCommand { Kind = GuiCommandKind.FrameDrag, Hwnd = hwnd, X = (int)command });
         }
 
         public void EnqueueSetCursorClip(ulong hwnd, bool enabled, int clientLeft, int clientTop, int clientRight, int clientBottom)
@@ -1215,6 +1227,10 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
 
                 case GuiCommandKind.WarpCursor:
                     ResolveWindow(command.Hwnd)?.WarpCursor(command.X, command.Y);
+                    return;
+
+                case GuiCommandKind.FrameDrag:
+                    (ResolveWindow(command.Hwnd) as ITopLevelWindow)?.BeginFrameDrag((uint)command.X);
                     return;
 
                 case GuiCommandKind.SetCursorClip:

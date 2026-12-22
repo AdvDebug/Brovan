@@ -739,6 +739,11 @@ namespace Brovan.Android
             {
             }
 
+            // The player places the windows, and a touch holds no button.
+            public void BeginFrameDrag(uint command)
+            {
+            }
+
             // Touch input has no pointer to move or confine.
             public void WarpCursor(int clientX, int clientY)
             {
