@@ -71,7 +71,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             ulong Bitmap = CreateSurface(Instance, Memory, Width, Height, Pitch, BitsPerPixel);
             if (Bitmap != 0)
             {
-                Hdc = Win32kHelper.CreateDeviceContext(Instance, 0, false, false);
+                Hdc = Win32kHelper.CreateDeviceContext(Instance, 0, false);
                 if (Hdc == 0 || !Win32kHelper.TrySelectDcBitmap(Instance, Hdc, Bitmap, out _))
                 {
                     Win32kHelper.ReleaseDeviceContext(Instance, Hdc);

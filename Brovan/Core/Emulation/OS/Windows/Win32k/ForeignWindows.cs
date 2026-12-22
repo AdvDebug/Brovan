@@ -278,7 +278,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             if (Pixels == null)
                 return NTSTATUS.STATUS_INVALID_PARAMETER;
 
-            ulong Hdc = Win32kHelper.CreateDeviceContext(Instance, Hwnd, Frame, false);
+            ulong Hdc = Win32kHelper.CreateDeviceContext(Instance, Hwnd, Frame);
             if (Hdc == 0)
                 return NTSTATUS.STATUS_NO_MEMORY;
 

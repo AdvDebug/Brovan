@@ -3090,6 +3090,9 @@ namespace Brovan.Core.Emulation.OS.Windows
         // NT: a style change leaves the client area alone. OwnFrame then holds the old frame until win32k asks again.
         internal bool FrameOutdated;
 
+        // NT: the DC of a window whose class has CS_OWNDC.
+        internal ulong OwnDc;
+
         // NT: the checkpoint. The rectangle a minimized or maximized window goes back to, and WPF_RESTORETOMAXIMIZED.
         internal WindowPlace? NormalPlace;
         internal bool WasMaximized;

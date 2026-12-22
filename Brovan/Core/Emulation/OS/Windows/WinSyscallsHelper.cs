@@ -6615,30 +6615,35 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             if (type == 1)
             {
-                ulong DcAttr = EnsureDcAttributeBlock(Index);
+                ulong DcAttr = ResetDcAttributes(Index);
                 if (DcAttr != 0)
-                {
-                    Span<byte> Zeroed = Shared.GetSpan(0x600);
-                    Zeroed.Clear();
-
-                    BinaryPrimitives.WriteUInt64LittleEndian(Zeroed.Slice(DcAttrSelectedBrushOffset), Win32kHelper.GetStockObject(Emulator, Win32kHelper.WhiteBrushIndex));
-                    BinaryPrimitives.WriteUInt64LittleEndian(Zeroed.Slice(DcAttrSelectedPenOffset), Win32kHelper.GetStockObject(Emulator, Win32kHelper.BlackPenIndex));
-                    BinaryPrimitives.WriteUInt64LittleEndian(Zeroed.Slice(DcAttrSelectedFontOffset), Win32kHelper.GetDefaultDcFont(Emulator));
-
-                    ReadOnlySpan<uint> Defaults = DefaultDcAttributes;
-                    for (int i = 0; i < Defaults.Length; i += 2)
-                        BinaryPrimitives.WriteUInt32LittleEndian(Zeroed.Slice((int)Defaults[i]), Defaults[i + 1]);
-
-                    // Mark matrices stale so gdi32 calls NtGdiTransformPoints.
-                    BinaryPrimitives.WriteUInt32LittleEndian(Zeroed.Slice(DcAttrXformFlagsOffset), XformFlagsWorldIdentity | XformFlagsWorldChanged);
-                    Emulator._emulator.WriteMemory(DcAttr, Zeroed);
-
-                    ulong Encrypted = EncryptGdiPointer(DcAttr);
-                    Emulator._emulator.WriteMemory(Entry + 0x10, Encrypted, 8);
-                }
+                    Emulator._emulator.WriteMemory(Entry + 0x10, EncryptGdiPointer(DcAttr), 8);
             }
 
             return ((ulong)Upper << 16) | Index;
+        }
+
+        internal ulong ResetDcAttributes(ushort Index)
+        {
+            ulong DcAttr = EnsureDcAttributeBlock(Index);
+            if (DcAttr == 0)
+                return 0;
+
+            Span<byte> Zeroed = Shared.GetSpan(0x600);
+            Zeroed.Clear();
+
+            BinaryPrimitives.WriteUInt64LittleEndian(Zeroed.Slice(DcAttrSelectedBrushOffset), Win32kHelper.GetStockObject(Emulator, Win32kHelper.WhiteBrushIndex));
+            BinaryPrimitives.WriteUInt64LittleEndian(Zeroed.Slice(DcAttrSelectedPenOffset), Win32kHelper.GetStockObject(Emulator, Win32kHelper.BlackPenIndex));
+            BinaryPrimitives.WriteUInt64LittleEndian(Zeroed.Slice(DcAttrSelectedFontOffset), Win32kHelper.GetDefaultDcFont(Emulator));
+
+            ReadOnlySpan<uint> Defaults = DefaultDcAttributes;
+            for (int i = 0; i < Defaults.Length; i += 2)
+                BinaryPrimitives.WriteUInt32LittleEndian(Zeroed.Slice((int)Defaults[i]), Defaults[i + 1]);
+
+            // Mark matrices stale so gdi32 calls NtGdiTransformPoints.
+            BinaryPrimitives.WriteUInt32LittleEndian(Zeroed.Slice(DcAttrXformFlagsOffset), XformFlagsWorldIdentity | XformFlagsWorldChanged);
+            Emulator._emulator.WriteMemory(DcAttr, Zeroed);
+            return DcAttr;
         }
 
         private bool TryTakeGdiHandleIndex(out ushort Index)
@@ -8544,6 +8549,8 @@ namespace Brovan.Core.Emulation.OS.Windows
             {
                 Window.PublishedLayout = Layout;
                 WindowLayoutGeneration++;
+                if (Window.OwnDc != 0)
+                    Win32kHelper.PublishDcVisibleArea(Emulator, Window.OwnDc);
             }
 
             ulong ClientWindow = EnsureUserWindowObject(Window);
@@ -10505,6 +10512,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             Window.Destroyed = true;
             Win32kMenu.ReleaseWindowMenus(Emulator, Window);
+            Win32kHelper.FreeOwnDc(Emulator, Window);
             Win32k.ReferencedNtObject.Hold(Emulator, ref Window.SwapChainSurface, null);
             Window.SwapChainReplaceable = false;
             Win32k.ReferencedNtObject.Hold(Emulator, ref Window.RedirectionSurface, null);

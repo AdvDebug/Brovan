@@ -576,7 +576,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             public ulong Handle;
             public ulong Hwnd;
             public bool WindowDc;
-            public bool PaintDc;
+            public bool Owned;
             public bool Display;
 
             public bool OfDesktop;
@@ -1304,13 +1304,14 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             return Hwnd == 0 || Instance.WinHelper.GetWindow(Hwnd) != null;
         }
 
-        internal static NTSTATUS GetWindowDeviceContext(BinaryEmulator Instance, ulong Hwnd, bool WindowDc)
+        internal static NTSTATUS GetWindowDeviceContext(BinaryEmulator Instance, ulong Hwnd, bool WindowDc, bool FromCache)
         {
             Hwnd = Instance.WinHelper.DesktopAsNull(Hwnd);
-            if (Hwnd != 0 && Instance.WinHelper.GetWindow(Hwnd) == null)
+            WinWindow Window = Instance.WinHelper.GetWindow(Hwnd);
+            if (Hwnd != 0 && Window == null)
                 return Instance.WinHelper.ForeignWindows.GetDc(Instance, Hwnd, WindowDc);
 
-            ulong Hdc = CreateDeviceContext(Instance, Hwnd, WindowDc, false, true);
+            ulong Hdc = !FromCache && Window != null ? GetClientDc(Instance, Window, WindowDc) : CreateDeviceContext(Instance, Hwnd, WindowDc, true);
             if (Hdc == 0)
                 return FailWithError(Instance, ERROR_INVALID_WINDOW_HANDLE);
 
@@ -1321,9 +1322,55 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             return NTSTATUS.STATUS_SUCCESS;
         }
 
+        // A window whose class has CS_OWNDC keeps one DC for its life.
+        private static ulong GetClientDc(BinaryEmulator Instance, WinWindow Window, bool WindowDc = false)
+        {
+            const uint CS_OWNDC = 0x0020;
+
+            if (Window.OwnDc != 0)
+                return Window.OwnDc;
+
+            bool Owned = ((Instance.WinHelper.GetWindowClass(Window.ClassAtom)?.Style ?? 0) & CS_OWNDC) != 0;
+            ulong Hdc = CreateDeviceContext(Instance, Window.Hwnd, WindowDc && !Owned, true);
+            if (Hdc != 0 && Owned)
+            {
+                GetState(Instance).DeviceContexts[Hdc].Owned = true;
+                Window.OwnDc = Hdc;
+            }
+
+            return Hdc;
+        }
+
+        internal static void FreeOwnDc(BinaryEmulator Instance, WinWindow Window)
+        {
+            if (Window.OwnDc == 0 || !GetState(Instance).DeviceContexts.TryGetValue(Window.OwnDc, out Win32kDeviceContext Dc))
+                return;
+
+            Dc.Owned = false;
+            ReleaseDeviceContext(Instance, Window.OwnDc);
+            Window.OwnDc = 0;
+        }
+
+        // NT: DeleteDC on the own DC of a window cleans it and keeps it.
+        private static bool DeleteDeviceContext(BinaryEmulator Instance, ulong Hdc)
+        {
+            if (!GetState(Instance).DeviceContexts.TryGetValue(Hdc, out Win32kDeviceContext Dc) || !Dc.Owned)
+                return ReleaseDeviceContext(Instance, Hdc);
+
+            if (Dc.SavedStates != null)
+                ReturnSavedStates(Instance, Dc, 0);
+
+            DropObject(Instance, Dc.SelectedBitmap);
+            Instance.WinHelper.ResetDcAttributes((ushort)Hdc);
+            GetState(Instance).DeviceContexts[Hdc] = NewDeviceContext(Instance, Hdc, Dc.Hwnd, false, true);
+            GetState(Instance).DeviceContexts[Hdc].Owned = true;
+            PublishDcVisibleArea(Instance, Hdc);
+            return true;
+        }
+
         internal static ulong CreateForeignDeviceContext(BinaryEmulator Instance, ForeignWindows.Surface Surface)
         {
-            ulong Hdc = CreateDeviceContext(Instance, 0, false, false, true);
+            ulong Hdc = CreateDeviceContext(Instance, 0, false, true);
             if (Hdc == 0)
                 return 0;
 
@@ -1348,7 +1395,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
         internal static void FreeForeignBitmap(BinaryEmulator Instance, ForeignWindows.Surface Surface) => FreeBitmap(Instance, Surface.Bitmap);
 
-        internal static ulong CreateDeviceContext(BinaryEmulator Instance, ulong Hwnd, bool WindowDc, bool PaintDc, bool Display = false)
+        internal static ulong CreateDeviceContext(BinaryEmulator Instance, ulong Hwnd, bool WindowDc, bool Display = false)
         {
             if (Hwnd != 0 && Instance.WinHelper.GetWindow(Hwnd) == null)
                 return 0;
@@ -1357,20 +1404,23 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             if (GdiHandle == 0)
                 return 0;
 
-            Win32kState State = GetState(Instance);
-            State.DeviceContexts[GdiHandle] = new Win32kDeviceContext
+            GetState(Instance).DeviceContexts[GdiHandle] = NewDeviceContext(Instance, GdiHandle, Hwnd, WindowDc, Display);
+            PublishDcVisibleArea(Instance, GdiHandle);
+            return GdiHandle;
+        }
+
+        private static Win32kDeviceContext NewDeviceContext(BinaryEmulator Instance, ulong Handle, ulong Hwnd, bool WindowDc, bool Display)
+        {
+            return new Win32kDeviceContext
             {
-                Handle = GdiHandle,
+                Handle = Handle,
                 Hwnd = Hwnd,
                 WindowDc = WindowDc,
-                PaintDc = PaintDc,
                 Display = Display || Hwnd != 0,
                 SelectedBitmap = EnsureStockBitmap(Instance),
                 SelectedFont = GetDefaultDcFont(Instance),
-                SelectedPalette = State.StockObjects[DefaultPaletteIndex],
+                SelectedPalette = GetState(Instance).StockObjects[DefaultPaletteIndex],
             };
-            PublishDcVisibleArea(Instance, GdiHandle);
-            return GdiHandle;
         }
 
         internal static bool ReleaseDeviceContext(BinaryEmulator Instance, ulong Hdc)
@@ -1378,10 +1428,17 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             if (Hdc == 0)
                 return false;
 
-            Win32kState State = GetState(Instance);
-            if (!State.DeviceContexts.Remove(Hdc, out Win32kDeviceContext Dc))
+            Dictionary<ulong, Win32kDeviceContext> Contexts = GetState(Instance).DeviceContexts;
+            if (!Contexts.TryGetValue(Hdc, out Win32kDeviceContext Dc))
                 return false;
 
+            if (Dc.Owned)
+            {
+                Dc.PaintArea = null;
+                return true;
+            }
+
+            Contexts.Remove(Hdc);
             if (Dc.SavedStates != null)
                 ReturnSavedStates(Instance, Dc, 0);
 
@@ -3374,7 +3431,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
             Win32kState State = GetState(Instance);
             if (State.DeviceContexts.ContainsKey(Handle))
-                return ReleaseDeviceContext(Instance, Handle);
+                return DeleteDeviceContext(Instance, Handle);
 
             if (State.Bitmaps.ContainsKey(Handle))
                 return DeleteBitmap(Instance, Handle);
@@ -5809,7 +5866,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             SendErase = false;
             Error = 0;
 
-            ulong Hdc = CreateDeviceContext(Instance, Window.Hwnd, false, true);
+            ulong Hdc = GetClientDc(Instance, Window);
             if (Hdc == 0)
                 return 0;
 
@@ -7318,7 +7375,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             uint Style = Window.Style;
             uint ExStyle = Window.ExStyle;
             uint Dpi = Win32kDpi.GetEffectiveDpi(Instance);
-            ulong Hdc = CreateDeviceContext(Instance, Window.Hwnd, true, false);
+            ulong Hdc = CreateDeviceContext(Instance, Window.Hwnd, true);
             if (Hdc == 0)
                 return;
 
@@ -7717,7 +7774,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             if (IsEmpty(Rect))
                 return;
 
-            ulong Hdc = CreateDeviceContext(Instance, Window.Hwnd, true, false);
+            ulong Hdc = CreateDeviceContext(Instance, Window.Hwnd, true);
             if (Hdc == 0)
                 return;
 

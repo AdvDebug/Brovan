@@ -7,7 +7,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         public NTSTATUS Handle(BinaryEmulator Instance)
         {
 
-            return Win32kHelper.GetWindowDeviceContext(Instance, Instance.WinHelper.GetArg(0), true);
+            return Win32kHelper.GetWindowDeviceContext(Instance, Instance.WinHelper.GetArg(0), WindowDc: true, FromCache: true);
         }
     }
 }
