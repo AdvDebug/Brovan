@@ -2272,7 +2272,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             // The other guest processes of the session run in their own emulator instances, and a guest that
             // enumerates processes has to see them the same way it sees its own.
-            foreach (MemberProcess Member in GetSessionMembers())
+            foreach ((_, MemberProcess Member) in GetSessionMembers())
             {
                 if (ListedProcessIds.Add(Member.ProcessId))
                     ListedProcesses.Add(new ListedProcess(null, Member.ProcessId, Member.ParentProcessId, Member.MainThreadId, Member.CreationTime, Member.ImageName));
@@ -2566,7 +2566,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         private readonly record struct ListedProcess(WinProcess? Process, uint Pid, uint ParentPid, uint MainThreadId, long CreationTime, string? Name);
 
-        private readonly List<MemberProcess> SessionMembers = new();
+        private readonly List<SessionMember> SessionMembers = new();
         private readonly List<ListedProcess> ListedProcesses = new();
         private readonly HashSet<uint> ListedProcessIds = new();
         private long SessionMemberCacheDeadline;
@@ -2575,7 +2575,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         /// The live session members, refreshed at most a few times a second. Reading them takes the session
         /// lock every member of the session shares, so a polling guest must not reach it on every call.
         /// </summary>
-        private List<MemberProcess> GetSessionMembers()
+        private List<SessionMember> GetSessionMembers()
         {
             long Now = Environment.TickCount64;
             if (Now < SessionMemberCacheDeadline)

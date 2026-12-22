@@ -20,7 +20,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         private const string TableFileName = "processes.bin";
 
         // Builds that disagree on the session files never share a session.
-        private const string ProtocolSuffix = "-m18";
+        private const string ProtocolSuffix = "-m19";
 
         private const int SlotSize = 256;
         private const int TableSize = SlotCount * SlotSize;
@@ -747,7 +747,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         /// <summary>
         /// Live guest processes of the session, without their image paths. Each runs in its own emulator instance.
         /// </summary>
-        internal static void ListLive(List<MemberProcess> Members)
+        internal static void ListLive(List<SessionMember> Members)
         {
             lock (Sync)
             {
@@ -770,7 +770,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                         continue;
                     }
 
-                    Members.Add(ReadProcessLocked(Index, false));
+                    Members.Add(new SessionMember(IncarnationAt(Index), ReadProcessLocked(Index, false)));
                 }
             }
         }
@@ -2164,6 +2164,12 @@ namespace Brovan.Core.Emulation.OS.Windows
     /// <param name="ImagePath">Empty when the path does not fit the table or was not asked for.</param>
     internal readonly record struct MemberProcess(uint ProcessId, uint MainThreadId, uint ParentProcessId, long CreationTime, uint Architecture, string ImageName,
         string ImagePath);
+
+    internal readonly record struct SessionMember(MemberIncarnation Incarnation, MemberProcess Process)
+    {
+        // It serves requests from then on.
+        internal bool Started => Process.MainThreadId != 0;
+    }
 
     internal enum MemberPresence
     {

@@ -205,6 +205,10 @@ namespace Brovan.Core.Emulation.OS.Windows
             return Process;
         }
 
+        // A member that is only asked a question. Nothing watches it, so it takes no exit cell.
+        internal static RemoteGuestProcess ForQuery(uint ProcessId, in MemberIncarnation Incarnation, BinaryEmulator Owner) =>
+            new RemoteGuestProcess(ProcessId, Incarnation, GuestSession.NoCell, null, Owner, 0, 0);
+
         internal static void PollLive(bool Force)
         {
             RemoteGuestProcess[] Snapshot;

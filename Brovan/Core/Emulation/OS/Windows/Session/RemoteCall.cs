@@ -13,6 +13,8 @@ namespace Brovan.Core.Emulation.OS.Windows
         internal readonly byte[] Input;
         internal readonly byte[] Output;
 
+        internal virtual int TimeoutMilliseconds => GuestSessionMailbox.ResponseTimeoutMilliseconds;
+
         internal long Deadline;
         internal ulong Sequence;
         internal bool Posted;
@@ -74,6 +76,11 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         internal static bool HasPending => Pending.Count != 0;
 
+        // By slot, a member whose last call ended on the timer.
+        private static readonly MemberIncarnation?[] Silent = new MemberIncarnation?[GuestSession.SlotCount];
+
+        internal static bool IsSilent(in MemberIncarnation Member) => Silent[Member.Slot] == Member;
+
         internal static NTSTATUS Start(BinaryEmulator Instance, RemoteCall Call)
         {
             // Without a session slot no doorbell wakes a parked thread, so the call runs at once.
@@ -84,7 +91,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return Conclude(Instance, Call, Outcome, Status, Result, OutputLength);
             }
 
-            Call.Deadline = Environment.TickCount64 + GuestSessionMailbox.ResponseTimeoutMilliseconds;
+            Call.Deadline = Environment.TickCount64 + Call.TimeoutMilliseconds;
             Pending.Add(Call);
             Instance.WinHelper.ParkForIoRequest(Call);
             Service(Instance);
@@ -94,7 +101,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         // Queues a call that no thread waits on. Its Ended runs when it ends.
         internal static void Post(BinaryEmulator Instance, RemoteCall Call)
         {
-            Call.Deadline = Environment.TickCount64 + GuestSessionMailbox.ResponseTimeoutMilliseconds;
+            Call.Deadline = Environment.TickCount64 + Call.TimeoutMilliseconds;
             Pending.Add(Call);
             Service(Instance);
         }
@@ -307,6 +314,9 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         private static bool End(BinaryEmulator Instance, RemoteCall Call, MailboxOutcome Outcome, NTSTATUS Status, ulong Result, int OutputLength)
         {
+            if (Call.Target != null && Outcome is MailboxOutcome.TimedOut or MailboxOutcome.Answered)
+                Silent[Call.Target!.Incarnation.Slot] = Outcome == MailboxOutcome.TimedOut ? Call.Target.Incarnation : null;
+
             NTSTATUS Final = Conclude(Instance, Call, Outcome, Status, Result, OutputLength);
             if (!Call.EndsLater)
                 Call.Complete(Instance, Final);
