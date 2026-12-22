@@ -5,6 +5,7 @@ using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Net;
 using System.Net.Sockets;
+using System.Numerics;
 using System.Threading;
 using Brovan.Core.Emulation;
 using Brovan.Core.Emulation.OS.SharedHelpers;
@@ -76,6 +77,8 @@ namespace Brovan.Core.Emulation.OS.Windows
         private const int PollExclusiveOffset = 12;
         private const uint MaxPollHandles = 0x6666661;
 
+        private const uint StreamReadEvents = AFD_POLL_RECEIVE | AFD_POLL_DISCONNECT | AFD_POLL_ABORT;
+
         private const uint PollReadEvents = AFD_POLL_RECEIVE | AFD_POLL_DISCONNECT | AFD_POLL_ACCEPT;
         private const uint PollWriteEvents = AFD_POLL_SEND | AFD_POLL_CONNECT;
         // AFD raises LOCAL_CLOSE only on the last handle close.
@@ -120,6 +123,14 @@ namespace Brovan.Core.Emulation.OS.Windows
         private readonly Dictionary<int, BrovanSocket> _PendingAccepted = new();
         private int _listenSequence;
 
+        private readonly EndpointEvents _events = new();
+
+        // Readiness the host keeps showing until the guest acts on it.
+        private uint _reported;
+
+        private NTSTATUS _abortStatus;
+        private bool _receiveShut;
+
         private readonly EndpointWaits _waits = new();
         private ReadArm? _readArm;
         private bool _selectReads;
@@ -162,6 +173,9 @@ namespace Brovan.Core.Emulation.OS.Windows
             _readArm?.Release();
             _readArm = null;
             _selectReads = false;
+            _reported = 0;
+            _abortStatus = NTSTATUS.STATUS_SUCCESS;
+            _receiveShut = false;
             if (Released != null)
                 Instance.WinHelper.AfdRequests.ReleaseSocket(this, Released);
         }
@@ -397,6 +411,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return true;
             }
 
+            _reported &= ~AFD_POLL_ACCEPT;
             EndPoint? From;
             try
             {
@@ -572,6 +587,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 Span<byte> Response = stackalloc byte[ListenResponseMaxBytes];
                 if (TryListenResponse(Instance, Data.OutputLength, Response, out NTSTATUS Status, out int Length))
                 {
+                    Requests.Reselect(Instance, this);
                     if (Status == NTSTATUS.STATUS_SUCCESS)
                     {
                         Response.Slice(0, Length).CopyTo(Data.OutputBuffer);
@@ -661,7 +677,10 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return NTSTATUS.STATUS_INVALID_HANDLE;
 
             _PendingAccepted.Remove(Sequence);
+            Consume(AFD_POLL_ACCEPT);
+            Instance.WinHelper.AfdRequests.Reselect(Instance, this);
             TargetEndpoint.Adopt(Instance, Accepted);
+            Instance.WinHelper.AfdRequests.Recheck(Instance, TargetEndpoint);
             return NTSTATUS.STATUS_SUCCESS;
         }
 
@@ -672,7 +691,6 @@ namespace Brovan.Core.Emulation.OS.Windows
             _socket = Accepted;
             IsListening = false;
             _connectedAt = Instance.GetEmulatedSystemTimeFileTimeUtc();
-            Instance.WinHelper.AfdRequests.Recheck(Instance, this);
         }
 
         // AFD_SUPER_ACCEPT_INFO: SanActive, FixAddressAlignment, accept handle, then receive, local and remote lengths.
@@ -736,6 +754,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return true;
             }
 
+            Consume(AFD_POLL_ACCEPT);
             Accept.Target.Adopt(Instance, Accepted);
             return true;
         }
@@ -955,7 +974,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             bool Pended = false;
             try
             {
-                if (!IsSocketRemoteAllowed(Instance, _socket, true))
+                if (!IsAborted() && !IsSocketRemoteAllowed(Instance, _socket, true))
                     return NTSTATUS.STATUS_NETWORK_UNREACHABLE;
 
                 if (Buffers.Total == 0)
@@ -970,6 +989,12 @@ namespace Brovan.Core.Emulation.OS.Windows
                 {
                     Data.Information = (ulong)Sent;
                     return Status;
+                }
+
+                if (_nonBlocking)
+                {
+                    Consume(AFD_POLL_SEND);
+                    Requests.Reselect(Instance, this);
                 }
 
                 // AFD takes all of a blocking or overlapped send.
@@ -999,6 +1024,12 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (Socket == null)
             {
                 Status = NTSTATUS.STATUS_INVALID_CONNECTION;
+                return true;
+            }
+
+            if (IsAborted())
+            {
+                Status = _abortStatus;
                 return true;
             }
 
@@ -1036,6 +1067,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             if ((uint)Sent < Length && (Error == SocketError.Success || Error == SocketError.WouldBlock))
                 return false;
 
+            NoteAbort(Error);
             if (Sent == 0 && Error != SocketError.Success)
                 Status = MapSocketError(Error);
 
@@ -1055,15 +1087,18 @@ namespace Brovan.Core.Emulation.OS.Windows
             bool Pended = false;
             try
             {
-                if (!IsSocketRemoteAllowed(Instance, _socket, true))
+                if (!IsAborted() && !IsSocketRemoteAllowed(Instance, _socket, true))
                     return NTSTATUS.STATUS_NETWORK_UNREACHABLE;
 
                 PendingRequests Requests = Instance.WinHelper.AfdRequests;
                 if (!Requests.HasTransfer(this, Send: false) && TryReceive(Instance, in Buffers, out Status, out ulong Received))
                 {
+                    Requests.Reselect(Instance, this);
                     Data.Information = Received;
                     return Status;
                 }
+
+                Requests.Rearm(this);
 
                 // AFD fails a receive that finds no data on a non-blocking endpoint unless it is overlapped.
                 if (_nonBlocking && (AfdFlags & AFD_OVERLAPPED) == 0)
@@ -1090,6 +1125,13 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return true;
             }
 
+            if (IsAborted())
+            {
+                Status = _abortStatus;
+                return true;
+            }
+
+            Consume(AFD_POLL_RECEIVE);
             int Want = (int)Math.Min(Buffers.Total, (uint)NtReadFile.IoChunkBytes);
             byte[] RecvBuffer = Instance.WinHelper.Shared.GetBuffer((uint)Math.Max(Want, 1));
             SocketError Error;
@@ -1106,6 +1148,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             if (Error != SocketError.Success)
             {
+                NoteAbort(Error);
                 Status = MapSocketError(Error);
                 return true;
             }
@@ -1140,7 +1183,10 @@ namespace Brovan.Core.Emulation.OS.Windows
             try
             {
                 if ((DisconnectType & AFD_DISCONNECT_RECV) != 0)
+                {
                     _socket.Shutdown(SocketShutdown.Receive);
+                    _receiveShut = true;
+                }
 
                 if ((DisconnectType & AFD_DISCONNECT_SEND) != 0)
                     _socket.Shutdown(SocketShutdown.Send);
@@ -1541,6 +1587,142 @@ namespace Brovan.Core.Emulation.OS.Windows
             return NTSTATUS.STATUS_SUCCESS;
         }
 
+        // AFD_EVENT_SELECT_INFO: the event handle, then the events.
+        private NTSTATUS IoctlEventSelect(in DeviceData Data, BinaryEmulator Instance)
+        {
+            int PointerSize = Instance.WinHelper.PointerSize;
+            if (Data.InputBuffer == null || GuestInputLength(in Data) < 2 * PointerSize)
+                return NTSTATUS.STATUS_INVALID_PARAMETER;
+
+            ulong Handle = ReadPtr(Instance, Data.InputBuffer, 0);
+            uint Events = ReadU32(Data.InputBuffer, PointerSize);
+            if (Handle == 0 && Events != 0)
+                return NTSTATUS.STATUS_INVALID_PARAMETER;
+
+            NTSTATUS Status = Instance.WinHelper.ReferenceOptionalObjectByHandle(Handle, AccessMask.EventModifyState, out WinEvent? Event);
+            return Status == NTSTATUS.STATUS_SUCCESS ? Instance.WinHelper.AfdRequests.Select(Instance, this, Event, Events) : Status;
+        }
+
+        // AFD takes the event handle in place of the input buffer pointer.
+        private NTSTATUS IoctlEnumNetworkEvents(ref DeviceData Data, BinaryEmulator Instance)
+        {
+            if (Data.OutputLength < EndpointEvents.OutputBytes)
+                return NTSTATUS.STATUS_INVALID_PARAMETER;
+
+            NTSTATUS Status = Instance.WinHelper.ReferenceOptionalObjectByHandle(Data.InputPointer, AccessMask.EventModifyState, out WinEvent? Event);
+            if (Status != NTSTATUS.STATUS_SUCCESS)
+                return Status;
+
+            if (Data.OutputBuffer == null)
+                return NTSTATUS.STATUS_ACCESS_VIOLATION;
+
+            Event?.SetState(false);
+            _events.Take(Data.OutputBuffer.AsSpan(0, EndpointEvents.OutputBytes));
+            Data.Information = EndpointEvents.OutputBytes;
+            return NTSTATUS.STATUS_SUCCESS;
+        }
+
+        private void Consume(uint Events)
+        {
+            _reported &= ~Events;
+            _events.Forget(Events);
+        }
+
+        // A Linux host gives the error of a reset connection only once.
+        private bool NoteAbort(SocketError Error)
+        {
+            if (Error is not (SocketError.ConnectionReset or SocketError.ConnectionAborted or SocketError.NetworkReset or SocketError.TimedOut))
+                return false;
+
+            _abortStatus = MapSocketError(Error);
+            return true;
+        }
+
+        private bool IsAborted()
+        {
+            if (_abortStatus == NTSTATUS.STATUS_SUCCESS && _readArm != null)
+                NoteAbort(_readArm.Error);
+
+            return _abortStatus != NTSTATUS.STATUS_SUCCESS;
+        }
+
+        // The host shows data, the end of the stream and a reset all as readable.
+        // NT: a waiting accept takes the connection and a waiting receive the data before a poll or a select sees it.
+        private uint ReadableEvents(BrovanSocket Socket)
+        {
+            if (IsListening)
+                return _waits.Accepts.Count == 0 && Socket.Poll(0, SelectMode.SelectRead) ? AFD_POLL_ACCEPT : 0;
+
+            if (IsAborted())
+                return AFD_POLL_ABORT;
+
+            Span<byte> First = stackalloc byte[1];
+            int Count = Socket.Receive(First, SocketFlags.Peek, out SocketError Error);
+            if (Error == SocketError.Success)
+                return Count == 0 ? AFD_POLL_DISCONNECT : _waits.Receives.Count == 0 && _waits.Accepts.Count == 0 ? AFD_POLL_RECEIVE : 0;
+
+            return NoteAbort(Error) ? AFD_POLL_ABORT : 0;
+        }
+
+        private byte SelectModes()
+        {
+            BrovanSocket? Socket = _socket;
+            uint Selected = _events.Selected;
+            if (Selected == 0 || Socket == null || _connectPending)
+                return 0;
+
+            if (IsListening)
+                return (Selected & ~_reported & AFD_POLL_ACCEPT) != 0 ? HostSocketWatcher.WatchRead : (byte)0;
+
+            if (Socket.SocketType != SocketType.Stream || (!Socket.Connected && !IsAborted()))
+                return 0;
+
+            byte Modes = 0;
+            if ((Selected & StreamReadEvents) != 0 && (_reported & StreamReadEvents) == 0 && !_receiveShut)
+                Modes |= HostSocketWatcher.WatchRead;
+
+            if ((Selected & ~_reported & AFD_POLL_SEND) != 0 && _waits.Sends.Count == 0)
+                Modes |= HostSocketWatcher.WatchWrite;
+
+            return Modes;
+        }
+
+        private void RecordReadiness()
+        {
+            byte Modes = SelectModes();
+            if (Modes == 0)
+                return;
+
+            uint Shown = 0;
+            try
+            {
+                if ((Modes & HostSocketWatcher.WatchRead) != 0)
+                    Shown = ReadableEvents(_socket!);
+
+                if ((Modes & HostSocketWatcher.WatchWrite) != 0 && _socket!.Poll(0, SelectMode.SelectWrite))
+                    Shown |= AFD_POLL_SEND;
+            }
+            catch (Exception Ex)
+            {
+                Utils.LogError($"AFD readiness check failed on the host: {Ex.Message}");
+                _abortStatus = NTSTATUS.STATUS_UNSUCCESSFUL;
+                Shown = AFD_POLL_ABORT;
+            }
+
+            Report(Shown);
+        }
+
+        private void Report(uint Shown)
+        {
+            // NT: an abort also ends the wait for room to send.
+            if ((Shown & AFD_POLL_ABORT) != 0)
+                Shown |= AFD_POLL_SEND;
+
+            uint New = Shown & ~_reported;
+            _reported |= New;
+            _events.Record(New, NTSTATUS.STATUS_SUCCESS);
+        }
+
         private NTSTATUS IoctlPoll(ref DeviceData Data, BinaryEmulator Instance)
         {
             uint InputLength = GuestInputLength(in Data);
@@ -1745,8 +1927,8 @@ namespace Brovan.Core.Emulation.OS.Windows
                     AFD_POLL => IoctlPoll(ref Data, Instance),
                     AFD_SET_INFO => IoctlSetInfo(in Data),
                     AFD_PARTIAL_DISCONNECT => IoctlPartialDisconnect(in Data),
-                    AFD_EVENT_SELECT => NTSTATUS.STATUS_SUCCESS,
-                    AFD_ENUM_NETWORK_EVENTS => NTSTATUS.STATUS_SUCCESS,
+                    AFD_EVENT_SELECT => IoctlEventSelect(in Data, Instance),
+                    AFD_ENUM_NETWORK_EVENTS => IoctlEnumNetworkEvents(ref Data, Instance),
                     AFD_RECEIVE_DATAGRAM => Policy.Mode == NetworkAccessMode.Full ? NTSTATUS.STATUS_SUCCESS : NTSTATUS.STATUS_NETWORK_UNREACHABLE,
                     AFD_SEND_DATAGRAM => Policy.Mode == NetworkAccessMode.Full ? NTSTATUS.STATUS_SUCCESS : NTSTATUS.STATUS_NETWORK_UNREACHABLE,
                     AFD_TRANSPORT_IOCTL => IoctlTransport(ref Data, Instance),
@@ -2054,6 +2236,61 @@ namespace Brovan.Core.Emulation.OS.Windows
             internal override string WaitLabel => Target == null ? "afd-wait-listen" : Accepted ? "afd-accept-receive" : "afd-accept";
         }
 
+        // NT: an endpoint records its events with or without a select, and a select on a recorded event signals at once.
+        internal sealed class EndpointEvents
+        {
+            private const int EventCount = 13;
+
+            // AFD_ENUM_NETWORK_EVENTS_INFO: the events, then one status for each event bit.
+            internal const int OutputBytes = sizeof(uint) * (1 + EventCount);
+
+            private readonly NTSTATUS[] Statuses = new NTSTATUS[EventCount];
+            private WinEvent? Event;
+            private uint Recorded;
+
+            internal uint Selected { get; private set; }
+
+            internal void Select(WinEvent? NewEvent, uint Events)
+            {
+                NewEvent?.MarkKept();
+                Event?.ReleaseKept();
+                Event = NewEvent;
+                Selected = Events;
+                if ((Recorded & Events) != 0)
+                    Event?.SetState(true);
+            }
+
+            internal void Record(uint Events, NTSTATUS Status)
+            {
+                uint Before = Recorded;
+                Recorded |= Events;
+                SetStatuses(Events, Status);
+                if ((Selected & Events & ~Before) != 0)
+                    Event?.SetState(true);
+            }
+
+            internal void Forget(uint Events)
+            {
+                Recorded &= ~Events;
+                SetStatuses(Events, NTSTATUS.STATUS_SUCCESS);
+            }
+
+            internal void Take(Span<byte> Output)
+            {
+                BinaryPrimitives.WriteUInt32LittleEndian(Output, Recorded & Selected);
+                for (int i = 0; i < EventCount; i++)
+                    BinaryPrimitives.WriteUInt32LittleEndian(Output.Slice(sizeof(uint) * (1 + i)), (uint)Statuses[i]);
+
+                Recorded &= ~Selected;
+            }
+
+            private void SetStatuses(uint Events, NTSTATUS Status)
+            {
+                for (uint Left = Events; Left != 0; Left &= Left - 1)
+                    Statuses[BitOperations.TrailingZeroCount(Left)] = Status;
+            }
+        }
+
         internal sealed class EndpointWaits
         {
             internal readonly List<PendingPoll> Polls = new();
@@ -2082,8 +2319,9 @@ namespace Brovan.Core.Emulation.OS.Windows
             private HostSocketWatcher? Watcher;
             private long EarliestDeadline = -1;
             private long NextSequence;
+            private int Selects;
 
-            internal bool HasPending => Polls.Count != 0 || Accepts.Count != 0 || FirstTransfer != null;
+            internal bool HasPending => Polls.Count != 0 || Accepts.Count != 0 || FirstTransfer != null || Selects != 0;
 
             internal bool HasWork => HasPending || (Watcher != null && Watcher.HasReady);
 
@@ -2146,6 +2384,31 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return Park(Instance, Accept, in Accept.Io);
             }
 
+            internal NTSTATUS Select(BinaryEmulator Instance, AfdDevice Endpoint, WinEvent? Event, uint Events)
+            {
+                if (Events != 0 && !TryStartWatcher(Instance))
+                    return NTSTATUS.STATUS_INSUFFICIENT_RESOURCES;
+
+                SetSelect(Endpoint, Event, Events);
+                Recheck(Instance, Endpoint);
+                return NTSTATUS.STATUS_SUCCESS;
+            }
+
+            private void SetSelect(AfdDevice Endpoint, WinEvent? Event, uint Events)
+            {
+                Selects += (Events != 0 ? 1 : 0) - (Endpoint._events.Selected != 0 ? 1 : 0);
+                Endpoint._events.Select(Event, Events);
+            }
+
+            private static bool IsWatched(AfdDevice Endpoint) => Endpoint._events.Selected != 0 || Endpoint._waits.Polls.Count != 0;
+
+            // The guest's own request can change what the host socket shows.
+            internal void Reselect(BinaryEmulator Instance, AfdDevice Endpoint)
+            {
+                if (IsWatched(Endpoint))
+                    Recheck(Instance, Endpoint);
+            }
+
             private static NTSTATUS Park(BinaryEmulator Instance, ParkedIoRequest Request, in WinPendingIo Io)
             {
                 Io.Event?.MarkKept();
@@ -2198,15 +2461,6 @@ namespace Brovan.Core.Emulation.OS.Windows
             internal void Recheck(BinaryEmulator Instance, AfdDevice Endpoint)
             {
                 EndpointWaits Waits = Endpoint._waits;
-                for (int i = 0; i < Waits.Polls.Count;)
-                {
-                    PendingPoll Poll = Waits.Polls[i];
-                    if (!Instance.WinHelper.IsPendingIoLive(in Poll.Io))
-                        Finish(Instance, Poll, NTSTATUS.STATUS_CANCELLED);
-                    else if (!TryEndReady(Instance, Poll, null))
-                        i++;
-                }
-
                 FinishInOrder(Instance, Waits.Receives);
                 FinishInOrder(Instance, Waits.Sends);
 
@@ -2223,13 +2477,18 @@ namespace Brovan.Core.Emulation.OS.Windows
 
                     bool WasAccepted = Accept.Accepted;
                     if (TryFinish(Instance, Accept))
+                    {
+                        if (!WasAccepted && Accept.Target != null)
+                            Recheck(Instance, Accept.Target);
+
                         continue;
+                    }
 
                     if (Accept.Accepted && !WasAccepted)
                     {
                         Waits.Accepts.RemoveAt(i);
                         Accept.Target!._waits.Accepts.Add(Accept);
-                        Rearm(Accept.Target);
+                        Watch(Accept.Target);
                         continue;
                     }
 
@@ -2239,7 +2498,17 @@ namespace Brovan.Core.Emulation.OS.Windows
                     i++;
                 }
 
-                Rearm(Endpoint);
+                for (int i = 0; i < Waits.Polls.Count;)
+                {
+                    PendingPoll Poll = Waits.Polls[i];
+                    if (!Instance.WinHelper.IsPendingIoLive(in Poll.Io))
+                        Finish(Instance, Poll, NTSTATUS.STATUS_CANCELLED);
+                    else if (!TryEndReady(Instance, Poll, null))
+                        i++;
+                }
+
+                Endpoint.RecordReadiness();
+                Watch(Endpoint);
             }
 
             private void FinishInOrder(BinaryEmulator Instance, List<PendingTransfer> Queue)
@@ -2249,12 +2518,18 @@ namespace Brovan.Core.Emulation.OS.Windows
                 }
             }
 
-            private void Rearm(AfdDevice Endpoint)
+            internal void Rearm(AfdDevice Endpoint)
+            {
+                if (IsWatched(Endpoint))
+                    Watch(Endpoint);
+            }
+
+            private void Watch(AfdDevice Endpoint)
             {
                 if (Watcher == null)
                     return;
 
-                byte Modes = 0;
+                byte Modes = Endpoint.SelectModes();
                 EndpointWaits Waits = Endpoint._waits;
                 for (int i = 0; i < Waits.Polls.Count; i++)
                 {
@@ -2398,6 +2673,9 @@ namespace Brovan.Core.Emulation.OS.Windows
             // AfdCleanupCore
             internal void EndpointClosed(BinaryEmulator Instance, AfdDevice Endpoint)
             {
+                Endpoint._events.Record(AFD_POLL_LOCAL_CLOSE, NTSTATUS.STATUS_SUCCESS);
+                SetSelect(Endpoint, null, 0);
+
                 bool Datagram = Endpoint._socket?.SocketType == SocketType.Dgram;
                 EndpointWaits Waits = Endpoint._waits;
                 while (Waits.Polls.Count != 0)
@@ -2528,6 +2806,38 @@ namespace Brovan.Core.Emulation.OS.Windows
             }
 
             public void Dispose() => Watcher?.Dispose();
+
+            // The guest runs no more, so its requests end without an answer.
+            internal void ReleaseAll(BinaryEmulator Instance)
+            {
+                while (Polls.Count != 0)
+                {
+                    PendingPoll Poll = Polls[Polls.Count - 1];
+                    Forget(Poll);
+                    Poll.Io.Event?.ReleaseKept();
+                }
+
+                while (FirstTransfer is PendingTransfer Transfer)
+                {
+                    Unlink(Transfer);
+                    Transfer.Buffers.Release();
+                    Transfer.Io.Event?.ReleaseKept();
+                }
+
+                foreach (PendingAccept Accept in Accepts)
+                    Accept.Io.Event?.ReleaseKept();
+
+                Accepts.Clear();
+                foreach (WinFile File in Instance.WinHelper.WinFiles)
+                {
+                    if (File.Handler?.Target is not AfdDevice Endpoint)
+                        continue;
+
+                    SetSelect(Endpoint, null, 0);
+                    Endpoint.ReleaseSocket(Instance);
+                    Endpoint.Dispose();
+                }
+            }
 
             private bool TryEndReady(BinaryEmulator Instance, PendingPoll Poll, AfdDevice? Closing)
             {
@@ -2710,6 +3020,9 @@ namespace Brovan.Core.Emulation.OS.Windows
             internal readonly BrovanSocket Socket;
             private readonly SocketAsyncEventArgs Args = new();
             private int State;
+            private volatile SocketError LastError;
+
+            internal SocketError Error => LastError;
 
             internal ReadArm(HostSocketWatcher Watcher, AfdDevice Endpoint, BrovanSocket Socket)
             {
@@ -2740,6 +3053,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                     return false;
                 }
 
+                LastError = Args.SocketError;
                 Volatile.Write(ref State, Idle);
                 CompletedAtOnce = true;
                 return true;
@@ -2748,6 +3062,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             private static void OnCompleted(object? Sender, SocketAsyncEventArgs Completed)
             {
                 ReadArm Arm = (ReadArm)Completed.UserToken!;
+                Arm.LastError = Completed.SocketError;
                 if (Interlocked.CompareExchange(ref Arm.State, Idle, InFlight) == InFlight)
                     Arm.Watcher.Publish(Arm.Endpoint);
                 else
@@ -3194,6 +3509,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 Io.Event?.MarkKept();
                 Endpoint._connectPending = true;
                 Endpoint._connectFailure = NTSTATUS.STATUS_SUCCESS;
+                Endpoint._events.Forget(AFD_POLL_CONNECT_FAIL);
                 Owner.InFlight++;
             }
 
@@ -3262,6 +3578,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 if ((int)Status >= 0)
                     Endpoint._connectedAt = Instance.GetEmulatedSystemTimeFileTimeUtc();
 
+                Endpoint._events.Record((int)Status < 0 ? AFD_POLL_CONNECT_FAIL : AFD_POLL_CONNECT, Status);
                 if (StatusBuffer != 0 && Instance.WinHelper.IsPendingIoLive(in Io))
                     Instance.WinHelper.WriteUInt32(StatusBuffer, (uint)Status);
 

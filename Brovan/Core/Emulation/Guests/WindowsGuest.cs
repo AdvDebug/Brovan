@@ -363,6 +363,7 @@ namespace Brovan.Core.Emulation.Guests
                 foreach (EmulatedThread Thread in Instance.Threads.Values)
                     WinEmulatedThread.TryGetState(Thread)?.DropHostWork();
                 OS.Windows.RPC.Ports.AudioSrvPortHandler.StopStreams(Instance);
+                WinHelper.AfdRequests.ReleaseAll(Instance);
                 AlpcMessaging.ReleaseRemote(Instance);
                 RemoteCalls.Release(Instance);
                 WinHelper.RemoteThreads.Close();

@@ -401,6 +401,9 @@ namespace Brovan.Core.Emulation
         private readonly Socket _socket;
         private readonly NetworkAccessPolicy _policy;
 
+        // .NET calls a socket disconnected after a shutdown of one direction, and names no peer from then on.
+        private EndPoint? _shutPeer;
+
         public BrovanSocket(AddressFamily Family, SocketType Type, ProtocolType protocolType, NetworkAccessPolicy AccessPolicy)
         {
             _policy = AccessPolicy ?? throw new ArgumentNullException(nameof(AccessPolicy));
@@ -423,7 +426,7 @@ namespace Brovan.Core.Emulation
 
         public int Available => _socket.Available;
         public bool Blocking { get => _socket.Blocking; set => _socket.Blocking = value; }
-        public bool Connected => _socket.Connected;
+        public bool Connected => _shutPeer != null || _socket.Connected;
         public bool IsBound => _socket.IsBound;
         public bool DontFragment { get => _socket.DontFragment; set => _socket.DontFragment = value; }
         public bool DualMode { get => _socket.DualMode; set => _socket.DualMode = value; }
@@ -432,7 +435,7 @@ namespace Brovan.Core.Emulation
         {
             get
             {
-                EndPoint Remote = _socket.RemoteEndPoint;
+                EndPoint Remote = _shutPeer ?? _socket.RemoteEndPoint;
                 EnsureCanAccessEndpoint(Remote);
                 return Remote;
             }
@@ -520,7 +523,7 @@ namespace Brovan.Core.Emulation
             EndPoint? remoteEndPoint = null;
             try
             {
-                remoteEndPoint = _socket.RemoteEndPoint;
+                remoteEndPoint = _shutPeer ?? _socket.RemoteEndPoint;
             }
             catch (SocketException)
             {
@@ -781,13 +784,16 @@ namespace Brovan.Core.Emulation
         public void Shutdown(SocketShutdown how)
         {
             EnsureCurrentRemoteAllowed();
+            EndPoint? Peer = _shutPeer ?? (_socket.Connected ? _socket.RemoteEndPoint : null);
             _socket.Shutdown(how);
+            _shutPeer = Peer;
         }
 
         public void Disconnect(bool reuseSocket)
         {
             EnsureCurrentRemoteAllowed();
             _socket.Disconnect(reuseSocket);
+            _shutPeer = null;
         }
 
         public void Close() => _socket.Close();
