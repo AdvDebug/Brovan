@@ -1713,7 +1713,7 @@ namespace Brovan.Core.Emulation
         {
         }
 
-        ProcessorHold HoldProcessorsOutOfGuest() => ProcessorHold.None;
+        ProcessorHold HoldProcessorsOutOfGuest() => default;
 
         bool HasDeferredFrees => false;
 

@@ -90,6 +90,7 @@ namespace Brovan.Core.Emulation
             public IntPtr Ptr;
             public IntPtr BufferBase;
             public bool Aliased;
+            public bool Shared;
         }
 
         private sealed class RegionCache
@@ -361,7 +362,7 @@ namespace Brovan.Core.Emulation
                 _gate.EvictProcessors();
         }
 
-        public ProcessorHold HoldProcessorsOutOfGuest() => DisposedCheck() ? ProcessorHold.None : _gate.HoldProcessorsOutOfGuest();
+        public ProcessorHold HoldProcessorsOutOfGuest() => DisposedCheck() ? default : _gate.HoldProcessorsOutOfGuest(_mapsLock);
 
         public int ProcessorCount => _pool.Snapshot.Length;
 
@@ -518,7 +519,7 @@ namespace Brovan.Core.Emulation
                     return false;
                 }
 
-                InsertMappedRegion(new MappedRegion { Address = address, Size = size, Ptr = hostPointer, BufferBase = OwnerBuffer, Aliased = Aliased });
+                InsertMappedRegion(new MappedRegion { Address = address, Size = size, Ptr = hostPointer, BufferBase = OwnerBuffer, Aliased = Aliased, Shared = true });
                 return true;
             }
         }
@@ -819,7 +820,8 @@ namespace Brovan.Core.Emulation
                         Size = OverlapStart - Region.Address,
                         Ptr = Region.Ptr,
                         BufferBase = Region.BufferBase,
-                        Aliased = Region.Aliased
+                        Aliased = Region.Aliased,
+                        Shared = Region.Shared
                     });
                 }
 
@@ -835,7 +837,8 @@ namespace Brovan.Core.Emulation
                         Size = RegionEnd - OverlapEnd,
                         Ptr = TailPtr,
                         BufferBase = Region.BufferBase,
-                        Aliased = Region.Aliased
+                        Aliased = Region.Aliased,
+                        Shared = Region.Shared
                     });
                 }
 
@@ -2669,7 +2672,7 @@ namespace Brovan.Core.Emulation
 
             while (remaining > 0)
             {
-                if (!TryFindMappedRegion(current, out MappedRegion? found))
+                if (!TryFindSettledRegion(current, out MappedRegion? found))
                     return false;
 
                 ulong regionEnd = found.Address + found.Size;
@@ -2706,7 +2709,8 @@ namespace Brovan.Core.Emulation
                 return false;
             }
 
-            if (found.Ptr == IntPtr.Zero)
+            // A shared mapping can move to other host memory, and a write to the old address is lost.
+            if (found.Ptr == IntPtr.Zero || (write && found.Shared && MapsCanChange))
             {
                 ptr = null;
                 offset = 0;
@@ -2724,6 +2728,20 @@ namespace Brovan.Core.Emulation
             offset = (long)(address - found.Address);
             if (_watch.RecordsHostAccess(write)) RecordHostAccess(address, (ulong)accessSize, write);
             return true;
+        }
+
+        private bool MapsCanChange => _host != null && _host.DefersHostFrees && !_mapsLock.IsHeld;
+
+        // A shared mapping has no region for a moment while it moves, under _mapsLock.
+        private bool TryFindSettledRegion(ulong address, [System.Diagnostics.CodeAnalysis.NotNullWhen(true)] out MappedRegion? found)
+        {
+            if (TryFindMappedRegion(address, out found))
+                return true;
+            if (!MapsCanChange)
+                return false;
+
+            using (_mapsLock.EnterScope())
+                return TryFindMappedRegion(address, out found);
         }
 
         private bool TryFindMappedRegion(ulong address, [System.Diagnostics.CodeAnalysis.NotNullWhen(true)] out MappedRegion? found)

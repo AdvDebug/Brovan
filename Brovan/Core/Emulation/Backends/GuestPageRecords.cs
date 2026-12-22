@@ -73,7 +73,7 @@ namespace Brovan.Core.Emulation
                 while (remaining > 0)
                 {
                     ulong pageBase = current & ~PageMask;
-                    if (!TryLookupForCopy(pageBase, ref copyHold, ref locked, out GuestPage page))
+                    if (!TryLookupForCopy(pageBase, false, ref copyHold, ref locked, out GuestPage page))
                         return false;
 
                     ulong pageOffset = current - pageBase;
@@ -119,7 +119,7 @@ namespace Brovan.Core.Emulation
                 while (remaining > 0)
                 {
                     ulong pageBase = current & ~PageMask;
-                    if (!TryLookupForCopy(pageBase, ref copyHold, ref locked, out GuestPage page))
+                    if (!TryLookupForCopy(pageBase, true, ref copyHold, ref locked, out GuestPage page))
                         return false;
 
                     ulong pageOffset = current - pageBase;
@@ -153,7 +153,7 @@ namespace Brovan.Core.Emulation
             if (accessSize <= 0 || !InternalPages.IsGuestRange(address, (ulong)accessSize, _guestLimit)) return false;
 
             ulong pageBase = address & ~PageMask;
-            if (NeedsLockToRead || !TryLookupPage(pageBase, out GuestPage page) || !MayCopyPage(page)
+            if (NeedsLockToRead || !TryLookupPage(pageBase, out GuestPage page) || !MayCopyPage(page, write)
                 || (_mirror != null && _mirror.Covers(address, (ulong)accessSize)))
                 return false;
 
@@ -167,17 +167,32 @@ namespace Brovan.Core.Emulation
             return true;
         }
 
+        public RankedLock? MappingLock => _mappingLock;
+
         public RankedLock.Scope LockMappings() => _mappingLock != null ? _mappingLock.EnterScope() : default;
 
         // Deferred frees hold the mapping lock and wait for non-quiescent workers.
         private bool NeedsLockToRead
             => _host != null && _host.DefersHostFrees && !_host.MayReadPagesWithoutLock && !_mappingLock!.IsHeld;
 
-        // The owner can free foreign backing as soon as unmap returns, so hold the mapping lock.
-        private bool MayCopyPage(GuestPage page)
-            => page.OwnedBacking != IntPtr.Zero || _host == null || !_host.DefersHostFrees || _mappingLock!.IsHeld;
+        // The owner can free foreign backing as soon as unmap returns, and a shared mapping can move to other host memory,
+        // where a write to the old address is lost. Both hold the mapping lock.
+        private bool MayCopyPage(GuestPage page, bool write)
+            => (page.OwnedBacking != IntPtr.Zero && !(write && page.IsAlias)) || _host == null || !_host.DefersHostFrees || _mappingLock!.IsHeld;
 
-        private bool TryLookupForCopy(ulong pageBase, ref RankedLock.Scope hold, ref bool locked, out GuestPage page)
+        // A shared mapping has no page for a moment while it moves, under the mapping lock.
+        private bool TryLookupSettledPage(ulong pageBase, out GuestPage page)
+        {
+            if (TryLookupPage(pageBase, out page))
+                return true;
+            if (_host == null || !_host.DefersHostFrees || _mappingLock!.IsHeld)
+                return false;
+
+            using RankedLock.Scope mappingHold = LockMappings();
+            return TryLookupPage(pageBase, out page);
+        }
+
+        private bool TryLookupForCopy(ulong pageBase, bool write, ref RankedLock.Scope hold, ref bool locked, out GuestPage page)
         {
             if (!locked && NeedsLockToRead)
             {
@@ -185,9 +200,9 @@ namespace Brovan.Core.Emulation
                 locked = true;
             }
 
-            if (!TryLookupPage(pageBase, out page))
+            if (!TryLookupSettledPage(pageBase, out page))
                 return false;
-            if (locked || MayCopyPage(page))
+            if (locked || MayCopyPage(page, write))
                 return true;
 
             hold = LockMappings();
@@ -217,7 +232,7 @@ namespace Brovan.Core.Emulation
             ulong end = address + size;
             for (ulong pageBase = address & ~PageMask; pageBase < end; pageBase += PageSize)
             {
-                if (!TryLookupPage(pageBase, out _))
+                if (!TryLookupSettledPage(pageBase, out _))
                     return false;
             }
             return true;
@@ -235,7 +250,7 @@ namespace Brovan.Core.Emulation
             ulong end = address + size;
             for (ulong pageBase = address & ~PageMask; pageBase < end; pageBase += PageSize)
             {
-                if (!TryLookupPage(pageBase, out GuestPage page) || (trapped != null && trapped.ContainsKey(pageBase)))
+                if (!TryLookupSettledPage(pageBase, out GuestPage page) || (trapped != null && trapped.ContainsKey(pageBase)))
                     return false;
 
                 GuestPagePermission perm = page.Permissions;

@@ -275,7 +275,7 @@ namespace Brovan.Core.Emulation
                 _gate.EvictProcessors();
         }
 
-        public ProcessorHold HoldProcessorsOutOfGuest() => Disposed ? ProcessorHold.None : _gate.HoldProcessorsOutOfGuest();
+        public ProcessorHold HoldProcessorsOutOfGuest() => Disposed ? default : _gate.HoldProcessorsOutOfGuest(_mapsLock);
 
         void IGuestEntryBackend.Kick(GuestProcessor processor)
         {

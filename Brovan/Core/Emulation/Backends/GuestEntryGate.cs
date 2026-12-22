@@ -49,19 +49,21 @@ namespace Brovan.Core.Emulation
         void FlushTlb(GuestProcessor processor);
     }
 
-    public sealed class ProcessorHold : IDisposable
+    public readonly ref struct ProcessorHold
     {
-        public static readonly ProcessorHold None = new(null);
-
         private readonly GuestEntryGate? _gate;
-        private int _ended;
+        private readonly RankedLock.Scope _mappings;
 
-        internal ProcessorHold(GuestEntryGate? gate) => _gate = gate;
+        internal ProcessorHold(GuestEntryGate gate, RankedLock.Scope mappings)
+        {
+            _gate = gate;
+            _mappings = mappings;
+        }
 
         public void Dispose()
         {
-            if (_gate != null && Interlocked.Exchange(ref _ended, 1) == 0)
-                _gate.EndHold();
+            _mappings.Dispose();
+            _gate?.EndHold();
         }
     }
 
@@ -229,13 +231,15 @@ namespace Brovan.Core.Emulation
             }
         }
 
-        public ProcessorHold HoldProcessorsOutOfGuest()
+        // The mapping lock keeps out host writes to shared mappings. It is taken after the processors left, because one of
+        // them can need it to leave.
+        public ProcessorHold HoldProcessorsOutOfGuest(RankedLock? mappingLock)
         {
             lock (_holdSync)
                 Volatile.Write(ref _holds, _holds + 1);
 
             EvictProcessors();
-            return new ProcessorHold(this);
+            return new ProcessorHold(this, mappingLock != null ? mappingLock.EnterScope() : default);
         }
 
         internal void EndHold()

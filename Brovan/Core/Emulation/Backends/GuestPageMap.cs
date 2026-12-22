@@ -154,7 +154,7 @@ namespace Brovan.Core.Emulation
             for (ulong cursor = pageAddress + PageSize; cursor < end; cursor += PageSize)
             {
                 GuestPage? next = Get(cursor);
-                if (next == null || next.HostPage == IntPtr.Zero || next.OwnedBacking != first.OwnedBacking
+                if (next == null || next.HostPage == IntPtr.Zero || next.OwnedBacking != first.OwnedBacking || next.IsAlias != first.IsAlias
                     || next.HostPage.ToInt64() != first.HostPage.ToInt64() + (long)(cursor - pageAddress))
                     return false;
             }

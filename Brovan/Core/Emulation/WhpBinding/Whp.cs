@@ -904,7 +904,7 @@ namespace Brovan.Core.Emulation
                 _gate.EvictProcessors();
         }
 
-        public ProcessorHold HoldProcessorsOutOfGuest() => DisposedCheck() ? ProcessorHold.None : _gate.HoldProcessorsOutOfGuest();
+        public ProcessorHold HoldProcessorsOutOfGuest() => DisposedCheck() ? default : _gate.HoldProcessorsOutOfGuest(_paging.MappingLock);
 
         // A cancel sent between runs stays pending and ends the next run.
         void IGuestEntryBackend.Kick(GuestProcessor processor)
