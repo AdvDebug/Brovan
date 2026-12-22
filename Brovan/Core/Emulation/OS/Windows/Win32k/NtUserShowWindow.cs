@@ -7,13 +7,13 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         private const uint SW_HIDE = 0;
         private const uint SW_SHOWNORMAL = 1;
         private const uint SW_SHOWMINIMIZED = 2;
-        private const uint SW_SHOWMAXIMIZED = 3;
+        internal const uint SW_SHOWMAXIMIZED = 3;
         private const uint SW_SHOWNOACTIVATE = 4;
         private const uint SW_SHOW = 5;
-        private const uint SW_MINIMIZE = 6;
+        internal const uint SW_MINIMIZE = 6;
         private const uint SW_SHOWMINNOACTIVE = 7;
         private const uint SW_SHOWNA = 8;
-        private const uint SW_RESTORE = 9;
+        internal const uint SW_RESTORE = 9;
         private const uint SW_SHOWDEFAULT = 10;
         private const uint SW_FORCEMINIMIZE = 11;
 
@@ -29,19 +29,35 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             if (Command > SW_FORCEMINIMIZE)
                 return Win32kHelper.FailWithError(Instance, Win32kHelper.ERROR_INVALID_PARAMETER);
 
+            // NT returns the two state bits of a visible window.
+            ulong Result = Window.Visible ? 24UL : 0;
+            Instance.SetLastWinError(0);
+            if (!Show(Instance, Window, Command, Result))
+                Win32kHelper.ReturnAfterNotifications(Instance, Result);
+
+            return NTSTATUS.STATUS_SUCCESS;
+        }
+
+        // True while a window procedure runs. The syscall then returns Result.
+        internal static bool Show(BinaryEmulator Instance, WinWindow Window, uint Command, ulong Result)
+        {
             bool WasVisible = Window.Visible;
             bool WasMinimized = Window.Minimized;
             bool Normal = !Window.Minimized && !Window.Maximized;
 
             // NT: xxxShowWindowEx ignores a command that changes nothing.
             if ((Command == SW_HIDE && !WasVisible)
-                || (WasVisible && (Command == SW_SHOW || Command == SW_SHOWNA))
+                || (WasVisible && Command == SW_SHOW)
                 || (WasVisible && Normal && (Command == SW_SHOWNORMAL || Command == SW_SHOWNOACTIVATE
                     || Command == SW_RESTORE || Command == SW_SHOWDEFAULT)))
             {
-                Instance.SetRawSyscallReturn(WasVisible ? 1ul : 0ul);
-                return NTSTATUS.STATUS_SUCCESS;
+                return false;
             }
+
+            bool KeepsState = Command == SW_HIDE || Command == SW_SHOW || Command == SW_SHOWNA
+                || (Normal && (Command == SW_SHOWNORMAL || Command == SW_SHOWNOACTIVATE || Command == SW_RESTORE || Command == SW_SHOWDEFAULT));
+            if (KeepsState && Win32kHelper.IsOwnedByCurrentThread(Instance, Window) && Win32kHelper.IsParentShown(Instance, Window))
+                return ShowByPosition(Instance, Window, Command, Result);
 
             Win32kHelper.SetVisible(Window, Command != SW_HIDE);
             bool Activate = false;
@@ -114,10 +130,25 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
             Win32kHelper.ActivateAfterShow(Instance, Window, !Window.Visible || Minimizing, Activate);
             Instance.WinHelper.PresentDesktop();
+            return Window.Visible && Win32kHelper.SendOwedSizeMove(Instance, Window, Result);
+        }
 
-            Instance.SetLastWinError(0);
-            Win32kHelper.ReturnAfterNotifications(Instance, WasVisible ? 1ul : 0ul);
-            return NTSTATUS.STATUS_SUCCESS;
+        private static bool ShowByPosition(BinaryEmulator Instance, WinWindow Window, uint Command, ulong Result)
+        {
+            uint Flags = Win32kHelper.SwpNoSize | Win32kHelper.SwpNoMove | (Command == SW_HIDE ? Win32kHelper.SwpHideWindow : Win32kHelper.SwpShowWindow);
+            if (Command == SW_SHOWNOACTIVATE || Win32kHelper.IsChild(Window) || (Command == SW_HIDE && Window.Hwnd != Instance.WinHelper.ActiveWindow))
+                Flags |= Win32kHelper.SwpNoZOrder | Win32kHelper.SwpNoActivate;
+            else if (Command == SW_SHOWNA)
+                Flags |= Win32kHelper.SwpNoActivate;
+
+            return Win32kHelper.ContinueShowWindow(Instance, new WinWindowShow
+            {
+                Hwnd = Window.Hwnd,
+                Step = WinWindowShowStep.Message,
+                Shows = Command != SW_HIDE,
+                PositionFlags = Flags,
+                Result = Result,
+            });
         }
     }
 }

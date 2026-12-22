@@ -3072,12 +3072,23 @@ namespace Brovan.Core.Emulation.OS.Windows
 
     public readonly record struct WinWindowLayout(int X, int Y, uint Width, uint Height, uint Style, uint ExStyle, bool Visible, ulong ParentHwnd, int MenuBarHeight);
 
+    internal readonly record struct WindowInsets(int Left, int Top, int Right, int Bottom);
+
     public class WinWindow : IHandleObject
     {
         public ulong Hwnd;
 
         // What MaterializeUserWindow last published. The window clip cache is rebuilt only when it changes.
         public WinWindowLayout PublishedLayout;
+
+        // What the program left around its client area in WM_NCCALCSIZE. Null while that is the frame win32k gives.
+        internal WindowInsets? OwnFrame;
+
+        // NT: a style change leaves the client area alone. OwnFrame then holds the old frame until win32k asks again.
+        internal bool FrameOutdated;
+
+        // NT: WFSENDSIZEMOVE. An overlapped window gets its first WM_SIZE and WM_MOVE when it is first shown.
+        internal bool SizeMoveOwed;
 
         // Dirty is a WM_PAINT owed to the message fetch.
         // PaintPending is the update region user32 reads, cleared only on validation.

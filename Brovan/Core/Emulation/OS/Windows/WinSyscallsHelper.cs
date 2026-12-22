@@ -5978,6 +5978,12 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (Creation.Step == WinWindowCreationStep.Create)
                 return Win32kHelper.SendWindowCreateMessage(Emulator, Window, Win32kHelper.WM_CREATE, Creation);
 
+            if (Creation.Step == WinWindowCreationStep.Size && !Window.Visible && Win32kHelper.IsOverlapped(Window))
+            {
+                Window.SizeMoveOwed = true;
+                return false;
+            }
+
             Win32kHelper.GetClientRect(Emulator, Window, out int ClientLeft, out int ClientTop, out int ClientWidth, out int ClientHeight);
 
             // A control sizes itself from WM_SIZE, not from the CREATESTRUCT.

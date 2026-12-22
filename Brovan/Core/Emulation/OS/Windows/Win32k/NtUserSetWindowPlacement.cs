@@ -6,11 +6,6 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
     internal class NtUserSetWindowPlacement : IWinSyscall
     {
         private const int WindowPlacementSize = 44;
-        private const uint SwpNoZOrder = 0x0004;
-        private const uint SwpShowWindow = 0x0040;
-        private const uint SwpHideWindow = 0x0080;
-
-        private const uint SwHide = 0;
         private const uint SwShowMinimized = 2;
         private const uint SwShowMaximized = 3;
         private const uint SwShowMinNoActive = 7;
@@ -34,25 +29,32 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             int Right = BinaryPrimitives.ReadInt32LittleEndian(Buffer.Slice(0x24, 4));
             int Bottom = BinaryPrimitives.ReadInt32LittleEndian(Buffer.Slice(0x28, 4));
 
-            Win32kHelper.SetShowState(Window, ShowCommand == SwShowMinimized || ShowCommand == SwShowMinNoActive, ShowCommand == SwShowMaximized);
-
-            uint Flags = SwpNoZOrder | (ShowCommand == SwHide ? SwpHideWindow : SwpShowWindow);
+            // NT: xxxSetWindowPlacement moves a window that is neither minimized nor maximized, then runs the show command.
+            if (ShowCommand != SwShowMinimized && ShowCommand != SwShowMinNoActive && ShowCommand != SwShowMaximized)
+                Win32kHelper.SetShowState(Window, false, false);
 
             Instance.SetLastWinError(0);
-            if (Win32kHelper.SendWindowPos(Instance, Window, new Win32kHelper.Win32kDeferredWindowPos
+            WinWindowShow Show = new WinWindowShow { Hwnd = Hwnd, Step = WinWindowShowStep.Command, Command = ShowCommand, Result = 1 };
+            if (!Window.Minimized && !Window.Maximized && Win32kHelper.SendWindowPos(Instance, Window, new WinWindowPosChange
             {
-                Hwnd = Hwnd,
-                X = Left,
-                Y = Top,
-                Width = Right - Left,
-                Height = Bottom - Top,
-                Flags = Flags,
+                Position = new Win32kHelper.Win32kDeferredWindowPos
+                {
+                    Hwnd = Hwnd,
+                    X = Left,
+                    Y = Top,
+                    Width = Right - Left,
+                    Height = Bottom - Top,
+                    Flags = Win32kHelper.SwpNoZOrder | Win32kHelper.SwpNoActivate,
+                },
+                Then = Show,
             }))
             {
                 return NTSTATUS.STATUS_SUCCESS;
             }
 
-            Win32kHelper.ReturnAfterNotifications(Instance, 1);
+            if (!Win32kHelper.ContinueShowWindow(Instance, Show))
+                Win32kHelper.ReturnAfterNotifications(Instance, 1);
+
             return NTSTATUS.STATUS_SUCCESS;
         }
     }

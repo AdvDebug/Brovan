@@ -639,6 +639,9 @@ namespace Brovan.Core.Emulation.OS.Windows
         internal List<Win32k.Win32kHelper.Win32kDeferredWindowPos> Batch;
         public int Next;
         public ulong Result = 1;
+
+        // Goes on after the last message of the change.
+        internal WinWindowShow Then;
         // NT keeps rcClient until the frame is recalculated, so a style change compares against the client it had before.
         public bool HasOldClient;
         public int OldClientX;
@@ -649,6 +652,33 @@ namespace Brovan.Core.Emulation.OS.Windows
         internal override bool Resume(BinaryEmulator Emulator, ref ulong Value)
         {
             return Win32k.Win32kHelper.ContinueWindowPos(Emulator, this, out Value);
+        }
+    }
+
+    internal enum WinWindowShowStep
+    {
+        // Runs a ShowWindow command, which goes on by itself.
+        Command,
+        Message,
+        Position,
+        Size,
+        Move,
+        Done,
+    }
+
+    public sealed class WinWindowShow : WinCallbackContinuation
+    {
+        public ulong Hwnd;
+        public uint Command;
+        public bool Shows;
+        public uint PositionFlags;
+        public ulong Result;
+        internal WinWindowShowStep Step;
+
+        internal override bool Resume(BinaryEmulator Emulator, ref ulong Value)
+        {
+            Value = Result;
+            return Win32k.Win32kHelper.ContinueShowWindow(Emulator, this);
         }
     }
 

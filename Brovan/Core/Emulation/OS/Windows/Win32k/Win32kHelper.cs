@@ -257,6 +257,8 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         internal const uint WM_SETCURSOR = 0x0020;
         internal const uint WM_GETTEXT = 0x000D;
         internal const uint WM_GETTEXTLENGTH = 0x000E;
+        private const uint WM_SHOWWINDOW = 0x0018;
+        internal const uint WM_NCCALCSIZE = 0x0083;
         internal const uint WM_NCHITTEST = 0x0084;
         internal const uint WM_NCPAINT = 0x0085;
         internal const uint WM_CTLCOLORMSGBOX = 0x0132;
@@ -677,13 +679,100 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         private const int WindowPosStructSize = 0x28;
         private const int WindowPosStructSize32 = 0x1C;
 
+        internal static bool IsOverlapped(WinWindow Window) => (Window.Style & (WindowStyleChild | WindowStylePopup)) == 0;
+
+        internal const uint SwpShowWindow = 0x0040;
+        internal const uint SwpHideWindow = 0x0080;
+
+        // NT: _FChildVisible.
+        internal static bool IsParentShown(BinaryEmulator Instance, WinWindow Window)
+        {
+            for (int Depth = 0; Window.ParentHwnd != 0 && Depth < MaxWindowTreeDepth; Depth++)
+            {
+                Window = Instance.WinHelper.GetWindow(Window.ParentHwnd);
+                if (Window == null || !Window.Visible)
+                    return Window == null;
+            }
+
+            return true;
+        }
+
+        internal static bool SendOwedSizeMove(BinaryEmulator Instance, WinWindow Window, ulong Result)
+        {
+            if (!Window.SizeMoveOwed)
+                return false;
+
+            if (IsOwnedByCurrentThread(Instance, Window))
+                return ContinueShowWindow(Instance, new WinWindowShow { Hwnd = Window.Hwnd, Step = WinWindowShowStep.Size, Result = Result });
+
+            Window.SizeMoveOwed = false;
+            GetClientRect(Instance, Window, out int Left, out int Top, out int Width, out int Height);
+            PostNotification(Instance, Window.Hwnd, WM_SIZE, 0, HostEventQueue.MakeLParam(Width, Height), WithoutSender: false);
+            PostNotification(Instance, Window.Hwnd, WM_MOVE, 0, HostEventQueue.MakeLParam(Left, Top), WithoutSender: false);
+            return false;
+        }
+
+        // NT: the part of xxxShowWindowEx that changes neither the minimized nor the maximized state.
+        internal static bool ContinueShowWindow(BinaryEmulator Instance, WinWindowShow Show)
+        {
+            while (Show.Step != WinWindowShowStep.Done)
+            {
+                WinWindow Window = Instance.WinHelper.GetWindow(Show.Hwnd);
+                if (Window == null || Window.Destroyed)
+                    return false;
+
+                switch (Show.Step++)
+                {
+                    case WinWindowShowStep.Command:
+                        return NtUserShowWindow.Show(Instance, Window, Show.Command, Show.Result);
+
+                    case WinWindowShowStep.Message:
+                        if (InvokeWindowProc(Instance, Show.Hwnd, Window.WndProc, WM_SHOWWINDOW, Show.Shows ? 1UL : 0UL, 0, Show))
+                            return true;
+                        break;
+
+                    case WinWindowShowStep.Position:
+                        if (Show.Shows)
+                        {
+                            if (Window.ParentHwnd == 0)
+                                Instance.WinHelper.LinkTopLevelWindow(Window);
+                            Instance.WinHelper.SetThreadWindowContext(Window);
+                        }
+
+                        Win32kDeferredWindowPos Position = new Win32kDeferredWindowPos { Hwnd = Show.Hwnd, Flags = Show.PositionFlags };
+                        if (SendWindowPos(Instance, Window, new WinWindowPosChange { Position = Position, Result = Show.Result, Then = Show }))
+                            return true;
+                        break;
+
+                    case WinWindowShowStep.Size:
+                        if (!Window.SizeMoveOwed)
+                            return false;
+
+                        Window.SizeMoveOwed = false;
+                        GetClientSize(Instance, Window, out int Width, out int Height);
+                        if (InvokeWindowProc(Instance, Show.Hwnd, Window.WndProc, WM_SIZE,
+                            Window.Minimized ? SIZE_MINIMIZED : Window.Maximized ? SIZE_MAXIMIZED : 0, HostEventQueue.MakeLParam(Width, Height), Show))
+                            return true;
+                        break;
+
+                    case WinWindowShowStep.Move:
+                        GetClientRect(Instance, Window, out int Left, out int Top, out _, out _);
+                        if (InvokeWindowProc(Instance, Show.Hwnd, Window.WndProc, WM_MOVE, 0, HostEventQueue.MakeLParam(Left, Top), Show))
+                            return true;
+                        break;
+                }
+            }
+
+            return false;
+        }
+
         // True while a window procedure runs. ContinueWindowPos then finishes the change.
         internal static bool SendWindowPos(BinaryEmulator Instance, WinWindow Window, in Win32kDeferredWindowPos Position)
         {
             return SendWindowPos(Instance, Window, new WinWindowPosChange { Position = Position });
         }
 
-        private static bool SendWindowPos(BinaryEmulator Instance, WinWindow Window, WinWindowPosChange Change)
+        internal static bool SendWindowPos(BinaryEmulator Instance, WinWindow Window, WinWindowPosChange Change)
         {
             if ((Change.Position.Flags & SwpNoSendChanging) == 0 && IsOwnedByCurrentThread(Instance, Window)
                 && SendWindowPosMessage(Instance, Window, WM_WINDOWPOSCHANGING, Change.Position, Change))
@@ -722,7 +811,20 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 return false;
             }
 
+            if (Change.Then != null)
+                return ContinueShowWindow(Instance, Change.Then);
+
             return Change.Batch != null && SendWindowPositions(Instance, Change.Batch, Change.Next);
+        }
+
+        // NT: xxxCalcValidRects.
+        private static uint DropVisibleFlags(uint Flags, bool Visible)
+        {
+            if (Visible)
+                return Flags & ~SwpShowWindow;
+
+            Flags &= ~SwpHideWindow;
+            return (Flags & SwpShowWindow) == 0 ? Flags | SwpNoRedraw : Flags;
         }
 
         private static void ReadWindowPos(BinaryEmulator Instance, ulong Address, ref Win32kDeferredWindowPos Position)
@@ -751,6 +853,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             uint OldWidth = Window.Width;
             uint OldHeight = Window.Height;
             uint OldExStyle = Window.ExStyle;
+            bool WasVisible = Window.Visible;
             int OldZOrder = Instance.WinHelper.GetZOrderIndex(Window);
             GetClientRect(Instance, Window, out int OldClientX, out int OldClientY, out int OldClientWidth, out int OldClientHeight);
             if (Change.HasOldClient)
@@ -767,7 +870,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             if (Window.ParentHwnd == 0)
                 Instance.WinHelper.PresentDesktop();
 
-            uint Flags = Change.Position.Flags | SwpNoClientSize | SwpNoClientMove;
+            uint Flags = DropVisibleFlags(Change.Position.Flags, WasVisible) | SwpNoClientSize | SwpNoClientMove;
             if (Window.X == OldX && Window.Y == OldY)
                 Flags |= SwpNoMove;
             if (Window.Width == OldWidth && Window.Height == OldHeight)
