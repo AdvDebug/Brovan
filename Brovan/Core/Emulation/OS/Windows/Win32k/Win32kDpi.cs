@@ -144,7 +144,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             return true;
         }
 
-        private static int ScalePositionToProcess(BinaryEmulator Instance, int PhysicalPixels)
+        internal static int ScalePositionToProcess(BinaryEmulator Instance, int PhysicalPixels)
         {
             return ScaleToProcess(Instance, PhysicalPixels, int.MinValue);
         }

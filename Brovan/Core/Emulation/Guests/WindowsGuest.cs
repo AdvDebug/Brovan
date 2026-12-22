@@ -102,6 +102,7 @@ namespace Brovan.Core.Emulation.Guests
         private bool _hostJobsDrained;
         private const int HostJobDrainMilliseconds = 10000;
         private const int BorrowedFrameEndMilliseconds = 5000;
+        private const int TrayEndMilliseconds = 1000;
 
         // The pass comes within one idle slice and then waits for the home, so twice the home's bound covers both.
         private const int ExitRequestMilliseconds = 2 * SharedObjectClient.EndMilliseconds;
@@ -440,6 +441,8 @@ namespace Brovan.Core.Emulation.Guests
             CloseGpuShares(Instance);
             using (Instance.KernelLock.EnterScope())
                 RunDown(Instance);
+            if (!OS.SharedHelpers.HostTray.WaitUntilEmpty(TrayEndMilliseconds))
+                Utils.LogError("[-] The host still shows an icon of this program, because its shell does not answer.");
             SharedObjectHome.HandOverAndRetireMailbox(Instance);
             Direct3DRuntimeChoice.OnGuestEnded();
         }
@@ -2595,6 +2598,7 @@ namespace Brovan.Core.Emulation.Guests
             WinHelper?.RunDownFiles();
             WinHelper?.ForeignWindows.Release();
             WinHelper?.Clipboard?.EndProcess();
+            OS.SharedHelpers.HostTray.RemoveAll();
             SharedObjectClient.EndPackets(Instance);
             if (Interlocked.Exchange(ref _exitRequested, 0) != 0)
             {

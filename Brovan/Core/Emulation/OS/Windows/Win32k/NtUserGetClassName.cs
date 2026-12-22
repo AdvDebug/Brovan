@@ -14,7 +14,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             uint BufferOffset = (uint)Instance.WinHelper.PointerSize;
             uint StructSize = BufferOffset * 2;
 
-            WinWindow Window = Instance.WinHelper.GetWindowOrDesktop(Hwnd);
+            WinWindow Window = Instance.WinHelper.GetWindowOrSystemWindow(Hwnd);
             if (Window == null || StringPtr == 0 || !Instance.IsRegionMapped(StringPtr, StructSize))
             {
                 Instance.SetLastWinError(Win32kHelper.ERROR_INVALID_WINDOW_HANDLE);

@@ -3142,6 +3142,9 @@ namespace Brovan.Core.Emulation.OS.Windows
     {
         public ulong Hwnd;
 
+        // Set for a window that a process of the system owns.
+        internal WinProcess SystemProcess;
+
         // What MaterializeUserWindow last published. The window clip cache is rebuilt only when it changes.
         public WinWindowLayout PublishedLayout;
 

@@ -201,6 +201,9 @@ namespace Brovan.Core.Settings
         // Host message boxes that wait to be shown.
         public static int HostMessageBoxes { get; private set; }
 
+        // Icons of one process in the notification area.
+        public static int TrayIcons { get; private set; }
+
         // Stored answers about Steam apps. The same in every profile, because an answer outlives the run that stored it.
         public static int SteamApprovals => 256;
 
@@ -371,6 +374,7 @@ namespace Brovan.Core.Settings
             InstalledHiveChecks = (int)Pick(Off: 65536, Minimal: 49152, Medium: 32768, High: 24576, Aggressive: 16384);
             StartMenuLinks = (int)Pick(Off: 2048, Minimal: 1536, Medium: 1024, High: 768, Aggressive: 512);
             HostMessageBoxes = (int)Pick(Off: 64, Minimal: 48, Medium: 32, High: 16, Aggressive: 8);
+            TrayIcons = (int)Pick(Off: 64, Minimal: 48, Medium: 32, High: 16, Aggressive: 16);
             GuestNetworkAddresses = (int)Pick(Off: 64, Minimal: 48, Medium: 32, High: 24, Aggressive: 16);
             SessionEndpoints = (int)Pick(Off: 65536, Minimal: 49152, Medium: 32768, High: 16384, Aggressive: 8192);
             SideBySideManifestBytes = (int)Kilobytes(Pick(Off: 1024, Minimal: 1024, Medium: 512, High: 256, Aggressive: 256));

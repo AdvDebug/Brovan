@@ -18,21 +18,21 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             ulong Hwnd = Instance.WinHelper.GetArg(0);
             uint Index = (uint)Instance.WinHelper.GetArg(1);
 
-            WinWindow Window = Instance.WinHelper.GetWindowOrDesktop(Hwnd);
+            WinWindow Window = Instance.WinHelper.GetWindowOrSystemWindow(Hwnd);
             if (Window == null)
             {
                 Instance.SetRawSyscallReturn(0);
                 return NTSTATUS.STATUS_SUCCESS;
             }
 
-            bool Desktop = Instance.WinHelper.IsDesktopWindow(Hwnd);
+            bool OfSystem = Window.SystemProcess != null;
             ulong Result = 0;
 
             switch (Index)
             {
                 case QUERY_WINDOW_UNIQUE_PROCESS_ID:
                 case QUERY_WINDOW_REAL_ID:
-                    Result = Desktop ? Instance.WinHelper.DesktopProcess?.PID ?? 0 : Instance.WinHelper.PID;
+                    Result = Window.SystemProcess?.PID ?? Instance.WinHelper.PID;
                     break;
 
                 case QUERY_WINDOW_UNIQUE_THREAD_ID:
@@ -40,11 +40,11 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                     break;
 
                 case QUERY_WINDOW_ACTIVE:
-                    Result = Desktop ? 0 : Instance.WinHelper.ActiveWindow;
+                    Result = OfSystem ? 0 : Instance.WinHelper.ActiveWindow;
                     break;
 
                 case QUERY_WINDOW_FOCUS:
-                    Result = Desktop ? 0 : Instance.WinHelper.FocusWindow;
+                    Result = OfSystem ? 0 : Instance.WinHelper.FocusWindow;
                     break;
 
                 case QUERY_WINDOW_ISHUNG:

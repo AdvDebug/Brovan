@@ -43,14 +43,8 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             if (Height == 0)
                 Height = (Flags & DiDefaultSize) != 0 ? WinSysHelper.ScaleDpiMetric(WinSysHelper.DpiMetricIconHeight, Dpi) : SourceHeight;
 
-            if (!Win32kHelper.IsBlitExtentValid(Width, Height) || !Win32kHelper.IsBlitExtentValid(SourceWidth, SourceHeight)
-                || !Win32kHelper.TryGetBitmap(Instance, Icon.MaskBitmap, out Win32kBitmap Mask))
-            {
+            if (!Win32kHelper.IsBlitExtentValid(Width, Height) || !Win32kHelper.IsBlitExtentValid(SourceWidth, SourceHeight))
                 return Win32kHelper.FailWithError(Instance, Win32kHelper.ERROR_INVALID_PARAMETER);
-            }
-
-            Win32kBitmap Color = default;
-            bool HasColor = Icon.ColorBitmap != 0 && Win32kHelper.TryGetBitmap(Instance, Icon.ColorBitmap, out Color);
 
             int Count = SourceWidth * SourceHeight;
             uint[] MaskPixels = ArrayPool<uint>.Shared.Rent(Count);
@@ -60,14 +54,12 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             {
                 Span<uint> MaskBlock = MaskPixels.AsSpan(0, Count);
                 Span<uint> ImageBlock = ImagePixels.AsSpan(0, Count);
-                Drawn = Win32kHelper.TryReadBitmapBlock(Instance, Mask, 0, 0, SourceWidth, SourceHeight, MaskBlock)
-                    && (HasColor
-                        ? Win32kHelper.TryReadBitmapBlock(Instance, Color, 0, 0, SourceWidth, SourceHeight, ImageBlock)
-                        : Win32kHelper.TryReadBitmapBlock(Instance, Mask, 0, SourceHeight, SourceWidth, SourceHeight, ImageBlock));
-
+                Drawn = Win32kHelper.TryReadIconBlocks(Instance, Icon, SourceWidth, SourceHeight, MaskBlock, ImageBlock, out bool Alpha);
                 if (Drawn)
                 {
-                    bool Alpha = (Flags & DiNormal) == DiNormal && HasColor && Color.BitsPerPixel == 32 && PremultiplyIfAlpha(ImageBlock);
+                    Alpha &= (Flags & DiNormal) == DiNormal;
+                    if (Alpha)
+                        ShapeRows.Premultiply(ImageBlock);
                     Drawn = Brush != 0
                         ? DrawFlickerFree(Instance, Hdc, X, Y, Width, Height, Brush, Flags, Alpha, MaskBlock, ImageBlock, SourceWidth, SourceHeight)
                         : DrawDirect(Instance, Hdc, X, Y, Width, Height, Flags, Alpha, MaskBlock, ImageBlock, SourceWidth, SourceHeight);
@@ -84,16 +76,6 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
             Instance.SetBooleanSyscallReturn(true);
             return NTSTATUS.STATUS_SUCCESS;
-        }
-
-        // NT: ProcessAlphaBitmap keeps a premultiplied copy only when some pixel has alpha.
-        private static bool PremultiplyIfAlpha(Span<uint> Pixels)
-        {
-            if (!Pixels.ContainsAnyInRange(0x01000000u, 0xFFFFFFFFu))
-                return false;
-
-            ShapeRows.Premultiply(Pixels);
-            return true;
         }
 
         private static bool DrawDirect(BinaryEmulator Instance, ulong Hdc, int X, int Y, int Width, int Height, uint Flags, bool Alpha,

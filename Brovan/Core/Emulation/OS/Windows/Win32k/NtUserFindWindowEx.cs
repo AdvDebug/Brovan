@@ -18,6 +18,13 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             else if (ParentHwnd != 0 && (Parent = Instance.WinHelper.GetWindow(ParentHwnd)) == null)
                 return Win32kHelper.FailWithError(Instance, Win32kHelper.ERROR_INVALID_WINDOW_HANDLE);
 
+            // NT: the taskbar has no sibling of its class.
+            if (ParentHwnd == 0 && Instance.WinHelper.IsTaskbarWindow(ChildAfterHwnd))
+            {
+                Instance.SetRawSyscallReturn(0);
+                return NTSTATUS.STATUS_SUCCESS;
+            }
+
             WinWindow ChildAfter = null;
             if (ChildAfterHwnd != 0 && (ChildAfter = Instance.WinHelper.GetWindow(ChildAfterHwnd)) == null)
                 return Win32kHelper.FailWithError(Instance, Win32kHelper.ERROR_INVALID_WINDOW_HANDLE);
@@ -62,6 +69,8 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 {
                     // NT: the desktop's children from the top, then the message-only windows when no child is given.
                     Found = FindIn(Instance, Instance.WinHelper.TopLevelWindows, true, ChildAfterHwnd, ClassName, Title);
+                    if (Found == null && string.IsNullOrEmpty(Title) && string.Equals(ClassName, Taskbar.ClassName, StringComparison.OrdinalIgnoreCase))
+                        Found = Instance.WinHelper.FindTaskbarWindow();
                     if (Found == null && ChildAfter == null && !InDesktop && Instance.WinHelper.GetWindow(Win32kMessageOnlyParent.HwndMessage) is WinWindow MessageRoot)
                         Found = FindIn(Instance, MessageRoot.Children, false, 0, ClassName, Title);
                 }

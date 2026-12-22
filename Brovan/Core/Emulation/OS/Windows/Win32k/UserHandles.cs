@@ -17,6 +17,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         private const int CommonBlock = 0;
         internal const ushort MonitorIndex = 1;
         internal const ushort DesktopIndex = 2;
+        internal const ushort TaskbarIndex = 3;
         private const ushort CommonUniq = 1;
 
         // NT: user32 takes this uniq for any.

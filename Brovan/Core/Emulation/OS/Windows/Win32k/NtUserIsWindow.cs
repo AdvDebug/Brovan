@@ -8,7 +8,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         {
 
             ulong Hwnd = Instance.WinHelper.GetArg(0);
-            WinWindow Window = Instance.WinHelper.GetWindowOrDesktop(Hwnd);
+            WinWindow Window = Instance.WinHelper.GetWindowOrSystemWindow(Hwnd);
 
             Instance.SetRawSyscallReturn(Window != null ? 1ul : 0ul);
             return NTSTATUS.STATUS_SUCCESS;

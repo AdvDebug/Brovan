@@ -85,12 +85,12 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             }
 
             ulong Result = Win32kHelper.HandleMessageCall(Instance, Hwnd, Message, WParam, LParam, Ansi, out bool Deferred);
-            if ((FunctionId == Win32kHelper.FnidSendMessageCallback || FunctionId == Win32kHelper.FnidSendNotifyMessage) && Instance.WinHelper.GetWindowOrDesktop(Hwnd) != null)
+            if ((FunctionId == Win32kHelper.FnidSendMessageCallback || FunctionId == Win32kHelper.FnidSendNotifyMessage) && Instance.WinHelper.GetWindowOrSystemWindow(Hwnd) != null)
                 Result = 1;
 
             if (!Deferred)
             {
-                if (TimeoutParameters != 0 && Instance.WinHelper.GetWindowOrDesktop(Hwnd) != null)
+                if (TimeoutParameters != 0 && Instance.WinHelper.GetWindowOrSystemWindow(Hwnd) != null)
                     Win32kHelper.WriteTimedSendResult(Instance, TimeoutParameters, true, Result);
 
                 Instance.SetRawSyscallReturn(Result);

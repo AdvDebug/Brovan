@@ -1,5 +1,6 @@
 using System;
 using System.Buffers.Binary;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
@@ -78,8 +79,32 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
             get
             {
                 return Volatile.Read(ref _count) != 0 || Volatile.Read(ref _pendingRepaint) != 0 || Volatile.Read(ref _pendingDpi) != 0
-                    || _repaintWindows.Count != 0;
+                    || _repaintWindows.Count != 0 || !_tray.IsEmpty;
             }
+        }
+
+        // Apart from the input, because a program with nothing but an icon shows no window, and input waits for one.
+        private const int MaxTrayEvents = 256;
+        private static readonly ConcurrentQueue<HostTrayEvent> _tray = new();
+        private static uint _trayMoveIcon;
+
+        internal static void EnqueueTray(in HostTrayEvent Event)
+        {
+            if (_tray.Count >= MaxTrayEvents || (Event.Message == WM_MOUSEMOVE && Interlocked.Exchange(ref _trayMoveIcon, Event.IconId) == Event.IconId))
+                return;
+
+            _tray.Enqueue(Event);
+            Signal();
+        }
+
+        internal static bool TryTakeTray(out HostTrayEvent Event)
+        {
+            if (!_tray.TryDequeue(out Event))
+                return false;
+
+            if (Event.Message == WM_MOUSEMOVE)
+                Interlocked.CompareExchange(ref _trayMoveIcon, 0, Event.IconId);
+            return true;
         }
 
         private static void Signal()

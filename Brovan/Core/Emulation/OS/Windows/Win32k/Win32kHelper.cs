@@ -303,6 +303,8 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         internal const uint SIZE_MINIMIZED = 1;
         internal const uint SIZE_MAXIMIZED = 2;
         internal const uint WM_CLOSE = 0x0010;
+        internal const uint WM_COPYDATA = 0x004A;
+        internal const uint WM_CONTEXTMENU = 0x007B;
         internal const uint WM_QUIT = 0x0012;
         internal const uint WM_ERASEBKGND = 0x0014;
         internal const uint WM_SETCURSOR = 0x0020;
@@ -456,6 +458,12 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             // Zero when the key is up, 1 for WM_KEYDOWN, 2 for WM_SYSKEYDOWN.
             public readonly byte[] KeyDownMessage = new byte[256];
             public int KeysHeld;
+
+            // When a click on an icon of this process gave it the right to the foreground, or 0. A newer host focus ends it.
+            public long ForegroundGrantTick;
+
+            // The same time once the process has used the right.
+            public long ForegroundTakenTick;
 
             // Alt was the last system key that went down. NT ends such an Alt key with WM_SYSKEYUP.
             public bool AltAlone;
@@ -5508,7 +5516,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 return true;
             }
 
-            if (Instance.WinHelper.IsDesktopWindow(Hwnd))
+            if (Instance.WinHelper.IsDesktopWindow(Hwnd) || Instance.WinHelper.IsTaskbarWindow(Hwnd))
                 return true;
 
             if (Hwnd != 0 && Instance.WinHelper.GetWindow(Hwnd) == null)
@@ -6813,6 +6821,8 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             if (!HostEventQueue.HasPending)
                 return;
 
+            Instance.WinHelper.Taskbar.DeliverHostEvents();
+
             // Nothing can be delivered before the guest makes a window visible, and the host queue must survive
             // until then: consuming the repaint flag (or draining input) here would discard the only events a
             // thread parked in MsgWaitForMultipleObjectsEx can ever be woken by.
@@ -6889,7 +6899,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             // Host focus belongs to the application, so it counts even when its window is gone.
             if (Message == WM_SETFOCUS || Message == WM_KILLFOCUS)
             {
-                ApplyHostFocus(Instance, State, SourceGone ? 0 : Source, Message == WM_SETFOCUS);
+                ApplyHostFocus(Instance, State, SourceGone ? 0 : Source, Message == WM_SETFOCUS, Event.Tick);
                 return;
             }
 
@@ -7336,8 +7346,15 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         }
 
         // A key released while the window is not focused reports no key up, so held keys are released here.
-        private static void ApplyHostFocus(BinaryEmulator Instance, Win32kState State, ulong Window, bool Focused)
+        private static void ApplyHostFocus(BinaryEmulator Instance, Win32kState State, ulong Window, bool Focused, long HostTick)
         {
+            // A focus change from before the click can wait here until the program shows a window again.
+            bool Overtaken = State.ForegroundTakenTick != 0 && HostTick <= State.ForegroundTakenTick;
+            if (HostTick > State.ForegroundGrantTick)
+                State.ForegroundGrantTick = 0;
+            if (!Overtaken)
+                State.ForegroundTakenTick = 0;
+
             if (Focused)
             {
                 State.HostFocused = true;
@@ -7360,8 +7377,11 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             State.HostFocused = false;
             ulong Active = Instance.WinHelper.ActiveWindow;
             ReleaseHeldKeys(Instance, State, Active != 0 ? Active : Window);
-            DeactivateApplication(Instance, true);
+            if (!Overtaken)
+                DeactivateApplication(Instance, true);
         }
+
+        internal static void GrantForeground(BinaryEmulator Instance, long HostTick) => GetState(Instance).ForegroundGrantTick = HostTick;
 
         internal static bool CanActivateImplicitly(WinWindow Window)
         {
@@ -7377,7 +7397,8 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         // Another host process holds the foreground, so the guest cannot take it.
         internal static bool IsApplicationInBackground(BinaryEmulator Instance)
         {
-            return !GetState(Instance).HostFocused && Instance.WinHelper.GetForegroundWindow() == 0;
+            Win32kState State = GetState(Instance);
+            return !State.HostFocused && State.ForegroundGrantTick == 0 && Instance.WinHelper.GetForegroundWindow() == 0;
         }
 
         private static ulong MinimizedFlag(WinWindow Window) => Window.Minimized ? 0x10000UL : 0;
@@ -7414,9 +7435,15 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 PostActivateApp(Instance, true, FromHost);
 
             Helper.ActiveWindow = Hwnd;
+            Win32kState State = GetState(Instance);
             if (!Background)
+            {
                 Helper.ForegroundWindow = Hwnd;
-            GetState(Instance).LastActiveWindow = Hwnd;
+                if (State.ForegroundGrantTick != 0)
+                    (State.ForegroundTakenTick, State.ForegroundGrantTick) = (State.ForegroundGrantTick, 0);
+            }
+
+            State.LastActiveWindow = Hwnd;
 
             PostNotification(Instance, Hwnd, WM_NCACTIVATE, Background ? 0UL : 1UL, 0, FromHost);
             PostNotification(Instance, Hwnd, WM_ACTIVATE, WA_ACTIVE | MinimizedFlag(Window), Old != null ? Previous : 0, FromHost);
@@ -9125,6 +9152,56 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             return GetState(Instance).CursorIcons.TryGetValue(Handle, out Data);
         }
 
+        // The mask and the image of an icon, and whether the image carries alpha. Without a color bitmap the image is the
+        // second half of the mask.
+        internal static bool TryReadIconBlocks(BinaryEmulator Instance, Win32kCursorIcon Icon, int Width, int Height, Span<uint> Mask, Span<uint> Image, out bool HasAlpha)
+        {
+            HasAlpha = false;
+            if (!TryGetBitmap(Instance, Icon.MaskBitmap, out Win32kBitmap MaskBitmap))
+                return false;
+
+            Win32kBitmap Color = default;
+            bool HasColor = Icon.ColorBitmap != 0 && TryGetBitmap(Instance, Icon.ColorBitmap, out Color);
+            if (!TryReadBitmapBlock(Instance, MaskBitmap, 0, 0, Width, Height, Mask)
+                || !(HasColor ? TryReadBitmapBlock(Instance, Color, 0, 0, Width, Height, Image) : TryReadBitmapBlock(Instance, MaskBitmap, 0, Height, Width, Height, Image)))
+            {
+                return false;
+            }
+
+            // NT: ProcessAlphaBitmap takes the alpha only when some pixel has it.
+            HasAlpha = HasColor && Color.BitsPerPixel == 32 && Image.ContainsAnyInRange(0x01000000u, 0xFFFFFFFFu);
+            return true;
+        }
+
+        /// <summary>The pixels of an icon with its mask applied, not premultiplied, or null when there is none to show.</summary>
+        internal static uint[] ReadIconImage(BinaryEmulator Instance, ulong Handle, int MaxSide, out int Width, out int Height)
+        {
+            Width = 0;
+            Height = 0;
+            if (!TryGetCursorIcon(Instance, Handle, out Win32kCursorIcon Icon) || Icon.Width <= 0 || Icon.Width > MaxSide || Icon.Height < 2 || Icon.Height / 2 > MaxSide)
+                return null;
+
+            uint[] Image = new uint[Icon.Width * (Icon.Height / 2)];
+            uint[] Mask = ArrayPool<uint>.Shared.Rent(Image.Length);
+            try
+            {
+                if (!TryReadIconBlocks(Instance, Icon, Icon.Width, Icon.Height / 2, Mask.AsSpan(0, Image.Length), Image, out bool HasAlpha))
+                    return null;
+
+                // A white mask pixel is clear where the image is black. It would invert the screen elsewhere, and shows its color here.
+                for (int i = 0; !HasAlpha && i < Image.Length; i++)
+                    Image[i] = (Mask[i] & 0xFFFFFF) != 0 && (Image[i] & 0xFFFFFF) == 0 ? 0 : 0xFF000000 | Image[i];
+            }
+            finally
+            {
+                ArrayPool<uint>.Shared.Return(Mask);
+            }
+
+            Width = Icon.Width;
+            Height = Icon.Height / 2;
+            return Image;
+        }
+
         internal static bool DestroyCursorIcon(BinaryEmulator Instance, ulong Handle)
         {
             Win32kState State = GetState(Instance);
@@ -10595,6 +10672,9 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
             if (Instance.WinHelper.IsDesktopWindow(Hwnd))
                 return DesktopWindowProc(Instance, Message, WParam, LParam, Ansi);
+
+            if (Instance.WinHelper.IsTaskbarWindow(Hwnd))
+                return Instance.WinHelper.Taskbar.Receive(Message, LParam);
 
             if (Hwnd != 0 && Instance.WinHelper.GetWindow(Hwnd) == null)
             {
