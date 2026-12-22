@@ -15,8 +15,8 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         internal const uint TME_QUERY = 0x40000000;
         internal const uint TME_CANCEL = 0x80000000;
 
-        private const uint WM_NCMOUSEHOVER = 0x02A0;
-        private const uint WM_MOUSEHOVER = 0x02A1;
+        internal const uint WM_NCMOUSEHOVER = 0x02A0;
+        internal const uint WM_MOUSEHOVER = 0x02A1;
         private const uint WM_NCMOUSELEAVE = 0x02A2;
         private const uint WM_MOUSELEAVE = 0x02A3;
 
@@ -146,13 +146,15 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             }
 
             EndHover(Instance);
+            WinWindow Window = Instance.WinHelper.GetWindow(Hwnd);
             if (InClient)
             {
-                Win32kHelper.GetClientScreenOrigin(Instance, Hwnd, out int OriginX, out int OriginY);
-                Win32kHelper.PostMessage(Instance, Hwnd, WM_MOUSEHOVER, Win32kHelper.GetMouseKeys(Instance), HostEventQueue.MakeLParam(X - OriginX, Y - OriginY));
+                (X, Y) = Win32kHelper.PointInClient(Instance, Window, X, Y);
+                Win32kHelper.PostMessage(Instance, Hwnd, WM_MOUSEHOVER, Win32kHelper.GetMouseKeys(Instance), HostEventQueue.MakeLParam(X, Y));
                 return;
             }
 
+            (X, Y) = Win32kHelper.PointIn(Window, X, Y);
             Win32kHelper.PostMessage(Instance, Hwnd, WM_NCMOUSEHOVER, Hit, HostEventQueue.MakeLParam(X, Y));
         }
 

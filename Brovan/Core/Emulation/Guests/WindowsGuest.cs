@@ -2071,7 +2071,6 @@ namespace Brovan.Core.Emulation.Guests
             Instance._emulator.WriteMemory(Teb + 0x180C, (uint)0u);
             WriteStaticUnicodeString64(Instance, Teb);
 
-            Win32kDpi.ApplyThreadContext(Instance, Teb);
             return Teb;
         }
 
@@ -2159,7 +2158,6 @@ namespace Brovan.Core.Emulation.Guests
             if (State != null)
                 State.NativeTeb = NativeTeb;
 
-            Win32kDpi.ApplyThreadContext(Instance, NativeTeb);
             return Teb;
         }
 
@@ -2673,7 +2671,6 @@ namespace Brovan.Core.Emulation.Guests
             WinHelper.KernelFileReads = KernelFileReads.TryCreate(Instance, this, WinHelper.KernelFiles);
             WinHelper.KernelFileInformation = KernelFileInformation.TryCreate(Instance, this, WinHelper.KernelFiles);
             WinHelper.KernelFileVolumeInformation = KernelFileVolumeInformation.TryCreate(Instance, this, WinHelper.KernelFiles);
-            Win32kDpi.SeedFromImage(Instance, MainModule);
             JoinGuestSession(Instance, MainModule);
 
             if (IsPeImage)

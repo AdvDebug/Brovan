@@ -38,7 +38,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             }
 
             Data.Slice(4).Clear();
-            Win32kHelper.WriteGuestRect(Data.Slice(4), Rect);
+            Win32kHelper.WriteGuestRect(Data.Slice(4), Win32kDpi.ConvertRect(Rect, Window.DpiContext, Win32kDpi.GetThreadContext(Instance)));
             if (Is64)
                 BinaryPrimitives.WriteUInt64LittleEndian(Data.Slice(0x18), Menu);
             else

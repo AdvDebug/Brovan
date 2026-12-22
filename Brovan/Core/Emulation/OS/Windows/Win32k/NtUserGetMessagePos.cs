@@ -8,9 +8,11 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         public NTSTATUS Handle(BinaryEmulator Instance)
         {
             WindowsThreadState State = WinEmulatedThread.TryGetState(Instance.CurrentThread);
-            ulong Position = State == null ? 0 : HostEventQueue.MakeLParam(State.LastMessageX, State.LastMessageY);
+            int X = State?.LastMessageX ?? 0;
+            int Y = State?.LastMessageY ?? 0;
+            Win32kDpi.ConvertPoint(ref X, ref Y, Win32kDpi.ContextPerMonitor, Win32kDpi.GetThreadContext(Instance, State));
 
-            Instance.SetRawSyscallReturn(Position);
+            Instance.SetRawSyscallReturn(HostEventQueue.MakeLParam(X, Y));
             return NTSTATUS.STATUS_SUCCESS;
         }
     }

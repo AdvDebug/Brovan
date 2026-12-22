@@ -1,6 +1,5 @@
 ﻿using System.Buffers.Binary;
 using System.Runtime.CompilerServices;
-using System.Xml;
 using Brovan.Core.Emulation.OS.SharedHelpers;
 using static Brovan.Core.Helpers.BinaryHelpers;
 
@@ -10,13 +9,16 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
     {
         internal const uint ContextUnaware = 0x00006010;
         internal const uint ContextUnawareGdiScaled = 0x40006010;
+        internal const uint ContextPerMonitor = 0x00000012;
         internal const uint ContextPerMonitorV2 = 0x00000022;
+        private const uint ContextMask = 0x7FFFFFFF;
 
         internal const uint AwarenessUnaware = 0;
         internal const uint AwarenessSystem = 1;
         internal const uint AwarenessPerMonitor = 2;
 
         internal const uint MonitorDpiTypeEffective = 0;
+        internal const uint MonitorDpiTypeAngular = 1;
 
         internal const int DpiInformationSize = 0x60;
         private const int DpiInfoUnscaledOffset = 0x00;
@@ -37,16 +39,17 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
         private const ulong TebContextOffset = 0x8E8;
 
+        private const ulong WindowMonitorOffset = 0x100;
         private const ulong WindowContextOffset = 0x120;
-        private const ulong WindowDpiOffset = 0x11C;
-        private const ulong WindowDpiAlternateOffset = 0x11E;
+        private const ulong WindowMonitorDpiOffset = 0x11C;
+        private const ulong WindowOwnDpiOffset = 0x11E;
 
         private static readonly ConditionalWeakTable<BinaryEmulator, DpiState> States = new();
 
         private sealed class DpiState
         {
             public uint ProcessContext = ContextUnaware;
-            public bool Locked;
+            public bool Declared;
         }
 
         private static DpiState GetState(BinaryEmulator Instance)
@@ -59,14 +62,37 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             return GetState(Instance).ProcessContext;
         }
 
-        internal static uint GetAwareness(BinaryEmulator Instance)
+        // NT: W32GetCurrentThreadDpiAwarenessContext. user32 keeps the context of a thread in its TEB, and 0 is the one of the process.
+        internal static uint GetThreadContext(BinaryEmulator Instance) => GetThreadContext(Instance, WinEmulatedThread.TryGetState(Instance.CurrentThread));
+
+        internal static uint GetThreadContext(BinaryEmulator Instance, WindowsThreadState Thread)
         {
-            return GetState(Instance).ProcessContext & AwarenessMask;
+            uint Context = Thread == null || Thread.Teb == 0 ? 0 : Instance.ReadMemoryUInt(ContextAddress(Thread));
+            return IsValidContext(Context) ? Context & ContextMask : GetProcessContext(Instance);
         }
 
-        internal static DpiAwareness GetHostAwareness(BinaryEmulator Instance)
+        // NT runs a window procedure in the context of its window. Null when the thread is in it already.
+        internal static uint? EnterWindowContext(BinaryEmulator Instance, WindowsThreadState Thread, WinWindow Window)
         {
-            return GetAwareness(Instance) switch
+            if (Window == null || GetThreadContext(Instance, Thread) == Window.DpiContext)
+                return null;
+
+            ulong Address = ContextAddress(Thread);
+            uint Previous = Instance.ReadMemoryUInt(Address);
+            Instance._emulator.WriteMemory(Address, Window.DpiContext, 4);
+            return Previous;
+        }
+
+        internal static void LeaveWindowContext(BinaryEmulator Instance, WindowsThreadState Thread, uint Previous)
+            => Instance._emulator.WriteMemory(ContextAddress(Thread), Previous, 4);
+
+        private static ulong ContextAddress(WindowsThreadState Thread) => (Thread.NativeTeb != 0 ? Thread.NativeTeb : Thread.Teb) + TebContextOffset;
+
+        internal static uint GetAwareness(uint Context) => Context & AwarenessMask;
+
+        internal static DpiAwareness GetHostAwareness(uint Context)
+        {
+            return GetAwareness(Context) switch
             {
                 AwarenessPerMonitor => DpiAwareness.PerMonitor,
                 AwarenessSystem => DpiAwareness.System,
@@ -74,33 +100,66 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             };
         }
 
-        internal static uint GetEffectiveDpi(BinaryEmulator Instance)
+        // The DPI of the coordinates a context sees. A per monitor aware one has none of its own and sees real pixels.
+        internal static uint GetDpi(uint Context)
         {
-            return GetAwareness(Instance) == AwarenessUnaware ? HostDisplayMetrics.DefaultDpi : HostDisplayMetrics.SystemDpi;
+            uint Dpi = Context >> DpiFieldShift & DpiFieldMask;
+            return Dpi != 0 ? Dpi : HostDisplayMetrics.SystemDpi;
         }
 
-        internal static uint GetMonitorDpi(BinaryEmulator Instance, uint DpiType)
+        internal static bool HaveSamePixels(uint A, uint B) => !HostDisplayMetrics.VirtualizesUnawareWindows || GetDpi(A) == GetDpi(B);
+
+        internal static int Convert(int Value, uint From, uint To)
         {
-            return DpiType == MonitorDpiTypeEffective ? GetEffectiveDpi(Instance) : HostDisplayMetrics.RawDpi;
+            if (HaveSamePixels(From, To))
+                return Value;
+
+            uint FromDpi = GetDpi(From);
+            uint ToDpi = GetDpi(To);
+
+            // NT: EngMulDiv, which rounds the half away from zero.
+            long Scaled = (Math.Abs((long)Value) * ToDpi + FromDpi / 2) / FromDpi;
+            return (int)Math.Clamp(Value < 0 ? -Scaled : Scaled, int.MinValue, int.MaxValue);
         }
 
-        internal static int GetScreenWidth(BinaryEmulator Instance)
+        internal static void ConvertPoint(ref int X, ref int Y, uint From, uint To)
         {
-            return ScaleToProcess(Instance, HostDisplayMetrics.ScreenWidth);
+            X = Convert(X, From, To);
+            Y = Convert(Y, From, To);
         }
 
-        internal static int GetScreenHeight(BinaryEmulator Instance)
+        // NT: ScaleDPIRect. The corner and the size are scaled apart.
+        internal static GdiClipRect ConvertRect(in GdiClipRect Rect, uint From, uint To)
         {
-            return ScaleToProcess(Instance, HostDisplayMetrics.ScreenHeight);
+            int Left = Convert(Rect.Left, From, To);
+            int Top = Convert(Rect.Top, From, To);
+            return new GdiClipRect
+            {
+                Left = Left,
+                Top = Top,
+                Right = Left + Convert(Rect.Right - Rect.Left, From, To),
+                Bottom = Top + Convert(Rect.Bottom - Rect.Top, From, To),
+            };
         }
 
-        internal static void GetWorkArea(BinaryEmulator Instance, out int Left, out int Top, out int Right, out int Bottom)
+        internal static GdiClipRect GetScreenRect(uint Context)
+            => ConvertRect(new GdiClipRect { Right = HostDisplayMetrics.ScreenWidth, Bottom = HostDisplayMetrics.ScreenHeight }, ContextPerMonitor, Context);
+
+        internal static GdiClipRect GetWorkArea(uint Context)
         {
-            HostDisplayMetrics.GetWorkArea(out int HostLeft, out int HostTop, out int HostRight, out int HostBottom);
-            Left = ScalePositionToProcess(Instance, HostLeft);
-            Top = ScalePositionToProcess(Instance, HostTop);
-            Right = ScalePositionToProcess(Instance, HostRight);
-            Bottom = ScalePositionToProcess(Instance, HostBottom);
+            HostDisplayMetrics.GetWorkArea(out int Left, out int Top, out int Right, out int Bottom);
+            return ConvertRect(new GdiClipRect { Left = Left, Top = Top, Right = Right, Bottom = Bottom }, ContextPerMonitor, Context);
+        }
+
+        // NT: NtUserGetDpiForMonitor. The two physical values are scaled for a context that does not see real pixels.
+        internal static uint GetMonitorDpi(uint Context, uint DpiType)
+        {
+            return DpiType switch
+            {
+                MonitorDpiTypeEffective => GetDpi(Context),
+                MonitorDpiTypeAngular => (uint)Convert((int)HostDisplayMetrics.AngularDpi, ContextPerMonitor, Context),
+                _ => (uint)Convert((int)HostDisplayMetrics.RawDpi, ContextPerMonitor, Context),
+            };
         }
 
         // NT _DPI_INFORMATION. The view distance and the override range stay zero.
@@ -132,99 +191,56 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             BinaryPrimitives.WriteUInt32LittleEndian(Info.Slice(Offset + 4), Second);
         }
 
-        internal static bool TryGetHostCursorPosition(BinaryEmulator Instance, out int X, out int Y)
-        {
-            X = 0;
-            Y = 0;
-            if (!HostDisplayMetrics.TryGetCursorPosition(out int HostX, out int HostY))
-                return false;
-
-            X = ScalePositionToProcess(Instance, HostX);
-            Y = ScalePositionToProcess(Instance, HostY);
-            return true;
-        }
-
-        internal static int ScalePositionToProcess(BinaryEmulator Instance, int PhysicalPixels)
-        {
-            return ScaleToProcess(Instance, PhysicalPixels, int.MinValue);
-        }
-
-        private static int ScaleToProcess(BinaryEmulator Instance, int PhysicalPixels, int Minimum = 1)
-        {
-            if (!HostDisplayMetrics.VirtualizesUnawareWindows)
-                return PhysicalPixels;
-
-            uint Dpi = GetEffectiveDpi(Instance);
-            uint SystemDpi = HostDisplayMetrics.SystemDpi;
-            if (Dpi == SystemDpi || SystemDpi == 0)
-                return PhysicalPixels;
-
-            return Math.Max((int)((long)PhysicalPixels * Dpi / SystemDpi), Minimum);
-        }
-
-        internal static uint BuildContext(uint Awareness, bool GdiScaled = false)
-        {
-            return Awareness switch
-            {
-                AwarenessSystem => ((HostDisplayMetrics.SystemDpi & DpiFieldMask) << DpiFieldShift) | SystemAwareFlags,
-                AwarenessPerMonitor => ContextPerMonitorV2,
-                _ => GdiScaled ? ContextUnawareGdiScaled : ContextUnaware,
-            };
-        }
-
+        // NT: IsValidKernelDpiAwarenessContext.
         internal static bool IsValidContext(uint Context)
         {
-            return (Context & AwarenessMask) <= AwarenessPerMonitor;
+            Context &= ContextMask;
+            return Context is ContextUnaware or ContextUnawareGdiScaled or ContextPerMonitor or ContextPerMonitorV2
+                || ((Context & ~(DpiFieldMask << DpiFieldShift)) == SystemAwareFlags && (Context >> DpiFieldShift & DpiFieldMask) != 0);
         }
 
-        internal static bool TrySetProcessContext(BinaryEmulator Instance, uint Context)
+        // NT: NtUserSetProcessDpiAwarenessContext. Replace is set when user32 had declared more than the program asked for.
+        internal static bool TrySetProcessContext(BinaryEmulator Instance, uint Context, bool Replace)
         {
-            if (!IsValidContext(Context))
+            Context &= ContextMask;
+            if (!IsValidContext(Context) || (GetAwareness(Context) == AwarenessSystem && GetDpi(Context) != HostDisplayMetrics.SystemDpi))
+            {
+                Instance.SetLastWinError(Win32kHelper.ERROR_INVALID_PARAMETER);
                 return false;
+            }
 
             DpiState State = GetState(Instance);
-            if (State.Locked)
+            if (State.Declared && (!Replace || GetAwareness(Context) == AwarenessUnaware || State.ProcessContext != ContextPerMonitor))
                 return false;
 
-            State.ProcessContext = (Context & AwarenessMask) == AwarenessSystem
-                ? BuildContext(AwarenessSystem)
-                : Context;
+            State.Declared = true;
+            if (State.ProcessContext == Context)
+                return true;
 
-            State.Locked = true;
-            Instance.WinHelper.PublishUserDisplayDpi();
-            PublishContext(Instance);
+            State.ProcessContext = Context;
+            Instance.WinHelper.ApplyProcessDpiContext(Context);
             return true;
         }
 
-        private static void PublishContext(BinaryEmulator Instance)
-        {
-            foreach (EmulatedThread Thread in Instance.GetThreadsSnapshot())
-            {
-                WindowsThreadState ThreadState = WinEmulatedThread.TryGetState(Thread);
-                if (ThreadState != null)
-                    ApplyThreadContext(Instance, ThreadState.NativeTeb != 0 ? ThreadState.NativeTeb : ThreadState.Teb);
-            }
+        // NT: a child window has the context of its parent. The parent of the message-only windows takes windows of any context.
+        internal static bool GivesContext(WinWindow Parent) => Parent is { SystemProcess: null } && Parent.Hwnd != Win32kMessageOnlyParent.HwndMessage;
 
-            Instance.WinHelper?.RefreshDisplayDependentState();
-        }
+        internal static uint GetCreationContext(BinaryEmulator Instance, WinWindow Parent) => GivesContext(Parent) ? Parent.DpiContext : GetThreadContext(Instance);
 
-        internal static void ApplyThreadContext(BinaryEmulator Instance, ulong Teb)
+        // user32 scales by this and the DPI of the thread. Where the host does not scale, an unaware process gets its own DPI, so
+        // that user32 leaves the real pixels alone.
+        internal static uint GetPublishedMonitorDpi(BinaryEmulator Instance)
+            => HostDisplayMetrics.VirtualizesUnawareWindows ? HostDisplayMetrics.SystemDpi : GetDpi(GetProcessContext(Instance));
+
+        internal static void ApplyWindowContext(BinaryEmulator Instance, WinWindow Window)
         {
-            if (Teb == 0)
+            if (Window.ClientWindowAddress == 0)
                 return;
 
-            Instance._emulator.WriteMemory(Teb + TebContextOffset, GetProcessContext(Instance), 4);
-        }
-
-        internal static void ApplyWindowContext(BinaryEmulator Instance, ulong ClientWindowAddress)
-        {
-            if (ClientWindowAddress == 0)
-                return;
-
-            uint Context = GetProcessContext(Instance);
-            Instance._emulator.WriteMemory(ClientWindowAddress + WindowContextOffset, Context, 4);
-            Instance._emulator.WriteMemory(ClientWindowAddress + WindowDpiOffset, (ushort)GetEffectiveDpi(Instance), 2);
-            Instance._emulator.WriteMemory(ClientWindowAddress + WindowDpiAlternateOffset, (ushort)0, 2);
+            Instance._emulator.WriteMemory(Window.ClientWindowAddress + WindowContextOffset, Window.DpiContext, 4);
+            Instance._emulator.WriteMemory(Window.ClientWindowAddress + WindowMonitorDpiOffset, (ushort)GetPublishedMonitorDpi(Instance), 2);
+            Instance._emulator.WriteMemory(Window.ClientWindowAddress + WindowOwnDpiOffset, (ushort)0, 2);
+            Instance._emulator.WriteMemory(Window.ClientWindowAddress + WindowMonitorOffset, Instance.WinHelper.GetPrimaryMonitorHandle(), 8);
         }
 
         internal static void DrainHostDpiChange(BinaryEmulator Instance)
@@ -236,12 +252,9 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             Instance.WinHelper.RefreshDisplayDependentState();
             BroadcastScaleChange(Instance);
 
-            if (GetAwareness(Instance) != AwarenessPerMonitor)
-                return;
-
             ulong Hwnd = Instance.WinHelper.GetForegroundWindow();
             WinWindow Window = Hwnd == 0 ? null : Instance.WinHelper.GetWindow(Hwnd);
-            if (Window == null)
+            if (Window == null || GetAwareness(Window.DpiContext) != AwarenessPerMonitor)
                 return;
 
             ulong Rect = Instance.WinHelper.EnsureDpiChangeRect();
@@ -261,119 +274,10 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         // NT sends the setting change to every window before the display change (UserNotifyUniversalScaleFactorChanged).
         private static void BroadcastScaleChange(BinaryEmulator Instance)
         {
-            ulong Resolution = HostEventQueue.MakeLParam(GetScreenWidth(Instance), GetScreenHeight(Instance));
+            GdiClipRect Screen = GetScreenRect(GetProcessContext(Instance));
+            ulong Resolution = HostEventQueue.MakeLParam(Screen.Right, Screen.Bottom);
             Win32kHelper.BroadcastNotification(Instance, Win32kHelper.WM_SETTINGCHANGE, SpiSetLogicalDpiOverride, 0, WithoutSender: true);
             Win32kHelper.BroadcastNotification(Instance, Win32kHelper.WM_DISPLAYCHANGE, Win32kHelper.DisplayBitsPerPixel, Resolution, WithoutSender: true);
-        }
-
-        internal static void SeedFromImage(BinaryEmulator Instance, WinModule Module)
-        {
-            if (Module == null || Instance._binary?.FileFormat != BinaryFormat.PE)
-                return;
-
-            byte[] Manifest = WinSxS.ReadImageManifest(Instance, Module);
-            if (Manifest == null)
-                return;
-
-            try
-            {
-                if (TryParseManifestAwareness(Manifest, out uint Awareness, out bool GdiScaled))
-                {
-                    DpiState State = GetState(Instance);
-                    State.ProcessContext = BuildContext(Awareness, GdiScaled);
-                    State.Locked = true;
-                }
-            }
-            catch (XmlException)
-            {
-            }
-            catch (InvalidOperationException)
-            {
-            }
-        }
-
-        private static bool TryParseManifestAwareness(byte[] Manifest, out uint Awareness, out bool GdiScaled)
-        {
-            Awareness = AwarenessUnaware;
-            GdiScaled = false;
-
-            string DpiAwarenessValue = null;
-            string DpiAwareValue = null;
-            string GdiScalingValue = null;
-
-            using XmlReader Reader = WinSxS.CreateManifestReader(Manifest);
-
-            while (!Reader.EOF)
-            {
-                if (Reader.NodeType != XmlNodeType.Element)
-                {
-                    Reader.Read();
-                    continue;
-                }
-
-                string Name = Reader.LocalName;
-                if (Name != "dpiAwareness" && Name != "dpiAware" && Name != "gdiScaling")
-                {
-                    Reader.Read();
-                    continue;
-                }
-
-                string Value = Reader.ReadElementContentAsString();
-                switch (Name)
-                {
-                    case "dpiAwareness":
-                        DpiAwarenessValue ??= Value;
-                        break;
-                    case "dpiAware":
-                        DpiAwareValue ??= Value;
-                        break;
-                    default:
-                        GdiScalingValue ??= Value;
-                        break;
-                }
-            }
-
-            GdiScaled = string.Equals(GdiScalingValue?.Trim(), "true", StringComparison.OrdinalIgnoreCase);
-
-            if (DpiAwarenessValue != null)
-            {
-                foreach (string Token in DpiAwarenessValue.Split(','))
-                {
-                    switch (Token.Trim().ToLowerInvariant())
-                    {
-                        case "permonitorv2":
-                        case "permonitor":
-                            Awareness = AwarenessPerMonitor;
-                            return true;
-                        case "system":
-                            Awareness = AwarenessSystem;
-                            return true;
-                        case "unaware":
-                            Awareness = AwarenessUnaware;
-                            return true;
-                    }
-                }
-            }
-
-            if (DpiAwareValue == null)
-                return GdiScaled;
-
-            switch (DpiAwareValue.Trim().ToLowerInvariant())
-            {
-                case "true/pm":
-                case "per monitor":
-                case "permonitor":
-                    Awareness = AwarenessPerMonitor;
-                    return true;
-                case "true":
-                    Awareness = AwarenessSystem;
-                    return true;
-                case "false":
-                    Awareness = AwarenessUnaware;
-                    return true;
-                default:
-                    return GdiScaled;
-            }
         }
     }
 }

@@ -3662,6 +3662,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         private const int UserServerInfoDpiCharHeightOffset = 36;
         private const int UserServerInfoDpiTextMetricsOffset = 40;
         private const int DpiPlateauBase = 72;
+        private const int UnawareDpiBlock = 1;
         private const int DpiPlateauStep = 24;
         private const string CharDimensionSample = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
         private static readonly ushort[] UserServerInfoWindowExtraBytes =
@@ -5484,7 +5485,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         /// <param name="ArgumentBuffer">Must lie in a frame that <see cref="TryMapUserCallbackFrame"/> accepted.</param>
         internal bool EnterUserCallback(ulong Callback, uint CallbackIndex, ulong ArgumentBuffer, WinCallbackContinuation Continuation = null,
-            ulong SyscallRetryRip = 0, ulong? DeferredSyscallResult = null, WinSentMessageReply ReceivedSend = null)
+            ulong SyscallRetryRip = 0, ulong? DeferredSyscallResult = null, WinSentMessageReply ReceivedSend = null, WinWindow Window = null)
         {
             EmulatedThread Thread = Emulator.CurrentThread;
             if (Thread == null || Callback == 0)
@@ -5535,7 +5536,9 @@ namespace Brovan.Core.Emulation.OS.Windows
                 WriteStackPointer(DispatcherSp - 8);
             }
 
-            WinEmulatedThread.GetState(Thread).UserCallbackFrames.Push(Frame);
+            WindowsThreadState State = WinEmulatedThread.GetState(Thread);
+            Frame.DpiContext = Win32kDpi.EnterWindowContext(Emulator, State, Window);
+            State.UserCallbackFrames.Push(Frame);
             ResumeAt(Callback);
             Emulator.SuppressSyscallStatusWrite = true;
             return true;
@@ -5882,42 +5885,18 @@ namespace Brovan.Core.Emulation.OS.Windows
             }
         }
 
-        public bool TryGetPrimaryMonitorWorkRect(out int Left, out int Top, out int Right, out int Bottom)
-        {
-            return TryReadPrimaryMonitorRect(0x2C, out Left, out Top, out Right, out Bottom);
-        }
-
-        public bool TryGetPrimaryMonitorRect(out int Left, out int Top, out int Right, out int Bottom)
-        {
-            return TryReadPrimaryMonitorRect(0x1C, out Left, out Top, out Right, out Bottom);
-        }
-
-        // tagMONITOR holds rcMonitor at +0x1C and rcWork at +0x2C.
-        private bool TryReadPrimaryMonitorRect(ulong Offset, out int Left, out int Top, out int Right, out int Bottom)
-        {
-            Left = Top = Right = Bottom = 0;
-            ulong Monitor = EnsureUserPrimaryMonitor();
-            if (Monitor == 0)
-                return false;
-
-            Left = (int)Emulator.ReadMemoryUInt(Monitor + Offset);
-            Top = (int)Emulator.ReadMemoryUInt(Monitor + Offset + 4);
-            Right = (int)Emulator.ReadMemoryUInt(Monitor + Offset + 8);
-            Bottom = (int)Emulator.ReadMemoryUInt(Monitor + Offset + 12);
-            return Right > Left && Bottom > Top;
-        }
-
         public bool CompleteUserCallback(ulong ResultAddress, uint ResultLength)
         {
             EmulatedThread Thread = Emulator.CurrentThread;
             if (Thread == null)
                 return false;
 
-            Stack<WinUserCallbackFrame> Frames = WinEmulatedThread.GetState(Thread).UserCallbackFrames;
-            if (Frames.Count == 0)
+            WindowsThreadState State = WinEmulatedThread.GetState(Thread);
+            if (!State.UserCallbackFrames.TryPop(out WinUserCallbackFrame Frame))
                 return false;
 
-            WinUserCallbackFrame Frame = Frames.Pop();
+            if (Frame.DpiContext is uint Previous)
+                Win32kDpi.LeaveWindowContext(Emulator, State, Previous);
 
             ulong ResultValue = 0;
             if (ResultAddress != 0 && ResultLength >= (uint)PointerSize)
@@ -7906,14 +7885,13 @@ namespace Brovan.Core.Emulation.OS.Windows
             return uint.TryParse(DecodeRegistryString(Value.Data), out CodePage);
         }
 
-        // A guest can declare DPI awareness after user32 is up. That changes the DPI it sees, and the message
-        // font has to change with it.
-        public void PublishUserDisplayDpi()
+        // NT: SERVERINFO describes the display for the whole session, and user32 scales it for the thread that asks.
+        private void PublishUserDisplayDpi()
         {
             if (UserServerInfoAddress == 0)
                 return;
 
-            uint Dpi = Win32kDpi.GetEffectiveDpi(Emulator);
+            uint Dpi = HostDisplayMetrics.SystemDpi;
             Emulator._emulator.WriteMemory(UserServerInfoAddress + UserServerInfoLogPixelsOffset, Dpi, 2);
             WriteUserMessageFont(UserServerInfoAddress + UserServerInfoMessageFontOffset, Dpi);
             WriteUserSystemMetrics(UserServerInfoAddress, Dpi);
@@ -7922,13 +7900,9 @@ namespace Brovan.Core.Emulation.OS.Windows
             ulong Generation = UserServerInfoAddress + UserServerInfoProcessDpiGenerationOffset;
             Emulator._emulator.WriteMemory(Generation, (ushort)(Emulator._emulator.ReadMemoryUShort(Generation) + 1), 2);
 
-            foreach (WinWindow Window in WinWindows.Values)
-                Window.MenuBarStale = true;
-
-            DeleteHostFont(DefaultTextFont);
-            DefaultTextFont = IntPtr.Zero;
-            DefaultCharWidth = 0;
-            Win32kHelper.PublishGuiStockFont(Emulator);
+            foreach (DefaultText Text in DefaultTexts.Values)
+                DeleteHostFont(Text.Font);
+            DefaultTexts.Clear();
         }
 
         // The first DPI plateau is the system DPI. Plateau N after it is 72 + 24 * N.
@@ -8033,23 +8007,34 @@ namespace Brovan.Core.Emulation.OS.Windows
             }
         }
 
-        private IntPtr DefaultTextFont;
-
-        // Must stay the message font published in SERVERINFO, or the dialog units a guest converts with will
-        // not match the text Brovan draws.
-        public IntPtr EnsureDefaultTextFont()
+        private sealed class DefaultText
         {
-            if (DefaultTextFont != IntPtr.Zero)
-                return DefaultTextFont;
+            public IntPtr Font;
+            public int CharWidth;
+            public int CharHeight;
+        }
+
+        private readonly Dictionary<uint, DefaultText> DefaultTexts = new();
+
+        // Must stay the message font user32 gets for this DPI, or the dialog units a guest converts with will
+        // not match the text Brovan draws.
+        private DefaultText EnsureDefaultText(uint Dpi)
+        {
+            if (!DefaultTexts.TryGetValue(Dpi, out DefaultText Text))
+                DefaultTexts.Add(Dpi, Text = new DefaultText());
+            if (Text.Font != IntPtr.Zero)
+                return Text;
 
             EnsureDesktopDisplay();
-            DefaultTextFont = CreateHostFont(new FontDescription(
-                -GetMessageFontPixels(Win32kDpi.GetEffectiveDpi(Emulator)),
+            Text.Font = CreateHostFont(new FontDescription(
+                GetSystemFontHeight(Dpi),
                 0, MessageFontWeight, false, false, false, MessageFontCharSet, 0, MessageFontFace, OutPrecision: 0,
                 Quality: MessageFontQuality));
 
-            return DefaultTextFont;
+            return Text;
         }
+
+        public IntPtr EnsureDefaultTextFont(uint Dpi) => EnsureDefaultText(Dpi).Font;
 
         public string DefaultFaceName => MessageFontFace;
 
@@ -8087,7 +8072,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         // NT scales message fonts from the system DPI.
         internal int GetSystemFontHeight(uint Dpi)
         {
-            uint SystemDpi = Win32kDpi.GetEffectiveDpi(Emulator);
+            uint SystemDpi = HostDisplayMetrics.SystemDpi;
             long Pixels = GetMessageFontPixels(SystemDpi);
             return -(int)(Dpi == SystemDpi ? Pixels : (Pixels * Dpi + SystemDpi / 2) / SystemDpi);
         }
@@ -8142,7 +8127,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         // DPI values outside SERVERINFO's table scale from 96 DPI.
         private int GetDpiDependentMetric(int Slot, uint Dpi)
         {
-            bool HasPlateau = Dpi == Win32kDpi.GetEffectiveDpi(Emulator)
+            bool HasPlateau = Dpi == HostDisplayMetrics.SystemDpi
                 || (Dpi >= HostDisplayMetrics.DefaultDpi && Dpi % DpiPlateauStep == 0
                     && (Dpi - DpiPlateauBase) / DpiPlateauStep < UserServerInfoDpiBlockCount);
 
@@ -8398,24 +8383,25 @@ namespace Brovan.Core.Emulation.OS.Windows
             return UserPrimaryMonitorAddress;
         }
 
+        private const uint MonitorVisible = 1;
+
+        // NT: tagMONITOR is in real pixels, and user32 scales it for the thread that asks.
         private bool WriteUserPrimaryMonitorInfo(ulong Monitor)
         {
-            int Width = Win32kDpi.GetScreenWidth(Emulator);
-            int Height = Win32kDpi.GetScreenHeight(Emulator);
-            ushort Dpi = (ushort)Win32kDpi.GetEffectiveDpi(Emulator);
-            Win32kDpi.GetWorkArea(Emulator, out int WorkLeft, out int WorkTop, out int WorkRight, out int WorkBottom);
+            GdiClipRect Screen = Win32kDpi.GetScreenRect(Win32kDpi.ContextPerMonitor);
+            GdiClipRect Work = Win32kDpi.GetWorkArea(Win32kDpi.ContextPerMonitor);
+            ushort Dpi = (ushort)Win32kDpi.GetPublishedMonitorDpi(Emulator);
 
             UserPrimaryMonitorInfo MonitorInfo = new UserPrimaryMonitorInfo
             {
                 Header = UserPrimaryMonitorHandle,
-                MonitorLeft = 0,
-                MonitorTop = 0,
-                MonitorRight = Width,
-                MonitorBottom = Height,
-                WorkLeft = WorkLeft,
-                WorkTop = WorkTop,
-                WorkRight = WorkRight,
-                WorkBottom = WorkBottom,
+                Flags = MonitorVisible,
+                MonitorRight = Screen.Right,
+                MonitorBottom = Screen.Bottom,
+                WorkLeft = Work.Left,
+                WorkTop = Work.Top,
+                WorkRight = Work.Right,
+                WorkBottom = Work.Bottom,
                 DpiX = Dpi,
                 DpiY = Dpi
             };
@@ -8433,14 +8419,38 @@ namespace Brovan.Core.Emulation.OS.Windows
                 WriteUserDisplayInfo(UserDesktopInfoAddress, UserPrimaryMonitorAddress);
 
             PublishDesktopArea();
+            PublishUserDisplayDpi();
+            if (UserServerInfoAddress != 0)
+                PublishDpiServerInfo();
+            RefreshWindowDpi();
+        }
 
-            // Frame insets follow the DPI.
-            WindowLayoutGeneration++;
+        internal void ApplyProcessDpiContext(uint Context)
+        {
+            if (UserPrimaryMonitorAddress != 0)
+                WriteUserPrimaryMonitorInfo(UserPrimaryMonitorAddress);
 
             foreach (WinWindow Window in WinWindows.Values)
+                Window.DpiContext = Context;
+
+            RefreshWindowDpi();
+            if (TopLevelWindows.Count == 0)
+                return;
+
+            // The host makes its windows again, so it is told their order again.
+            PresentedStacking = Array.Empty<ulong>();
+            PresentDesktop();
+        }
+
+        // The frame insets and the menu bar follow the DPI.
+        private void RefreshWindowDpi()
+        {
+            WindowLayoutGeneration++;
+            foreach (WinWindow Window in WinWindows.Values)
             {
-                if (Window.ClientWindowAddress != 0 && Emulator.IsRegionMapped(Window.ClientWindowAddress, UserWindowObjectSize))
-                    Win32kDpi.ApplyWindowContext(Emulator, Window.ClientWindowAddress);
+                Window.MenuBarStale = true;
+                if (Window.ClientWindowAddress != 0)
+                    MaterializeUserWindow(Window);
             }
         }
 
@@ -8567,8 +8577,9 @@ namespace Brovan.Core.Emulation.OS.Windows
             {
                 Type = 1u,
                 PrimaryMonitor = PrimaryMonitor,
-                ScreenRight = Win32kDpi.GetScreenWidth(Emulator),
-                ScreenBottom = Win32kDpi.GetScreenHeight(Emulator),
+                FirstMonitor = PrimaryMonitor,
+                ScreenRight = HostDisplayMetrics.ScreenWidth,
+                ScreenBottom = HostDisplayMetrics.ScreenHeight,
                 CompositionFlags = 1u
             };
 
@@ -8839,13 +8850,13 @@ namespace Brovan.Core.Emulation.OS.Windows
                 Title = string.Empty,
                 Style = Win32kHelper.WindowStylePopup | Win32kHelper.WindowStyleVisible | Win32kHelper.WindowStyleClipSiblings | Win32kHelper.WindowStyleClipChildren,
                 Visible = true,
+                DpiContext = Win32kDpi.ContextPerMonitor,
             };
 
             if (!EnsureSystemWindowObject(TaskbarWindow, "explorer.exe", 0))
                 return null;
 
-            PublishSystemWindowArea(TaskbarWindow, Win32kDpi.ScalePositionToProcess(Emulator, Left), Win32kDpi.ScalePositionToProcess(Emulator, Top),
-                Win32kDpi.ScalePositionToProcess(Emulator, Right), Win32kDpi.ScalePositionToProcess(Emulator, Bottom));
+            PublishSystemWindowArea(TaskbarWindow, Left, Top, Right, Bottom);
             return TaskbarWindow;
         }
 
@@ -8864,6 +8875,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 Title = string.Empty,
                 Style = Win32kHelper.WindowStylePopup | Win32kHelper.WindowStyleVisible | Win32kHelper.WindowStyleClipSiblings | Win32kHelper.WindowStyleClipChildren,
                 Visible = true,
+                DpiContext = Win32kDpi.ContextPerMonitor,
             };
 
             if (!EnsureSystemWindowObject(DesktopRoot, "csrss.exe", Win32kHelper.FnidDesktop))
@@ -8910,8 +8922,8 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         private void PublishDesktopArea()
         {
-            if (DesktopRoot != null && TryGetPrimaryMonitorRect(out int Left, out int Top, out int Right, out int Bottom))
-                PublishSystemWindowArea(DesktopRoot, Left, Top, Right, Bottom);
+            if (DesktopRoot != null)
+                PublishSystemWindowArea(DesktopRoot, 0, 0, HostDisplayMetrics.ScreenWidth, HostDisplayMetrics.ScreenHeight);
         }
 
         private void PublishSystemWindowArea(WinWindow Window, int Left, int Top, int Right, int Bottom)
@@ -8929,7 +8941,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 Emulator._emulator.WriteMemory(Rect + 0x0C, (uint)Bottom, 4);
             }
 
-            Win32kDpi.ApplyWindowContext(Emulator, Window.ClientWindowAddress);
+            Win32kDpi.ApplyWindowContext(Emulator, Window);
         }
 
         // user32 answers UpdateWindow and GetUpdateRect out of the window object, with no syscall.
@@ -9016,7 +9028,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             PublishWindowPaintState(Window);
             PublishScrollInfo(Window);
 
-            Win32kDpi.ApplyWindowContext(Emulator, Window.ClientWindowAddress);
+            Win32kDpi.ApplyWindowContext(Emulator, Window);
         }
 
         private const int UserWindowScrollInfoOffset = 0x90;
@@ -9385,22 +9397,20 @@ namespace Brovan.Core.Emulation.OS.Windows
             return ReservedSystemClassNames.TryGetValue(Atom, out Name);
         }
 
-        private int DefaultCharWidth;
-        private int DefaultCharHeight;
-
         // NT: GetCharDimensions of the system font, the rounded half of the average width of the Latin letters. False
         // while the host font cannot be measured.
-        internal bool TryGetDefaultCharDimensions(out int Width, out int Height)
+        internal bool TryGetDefaultCharDimensions(uint Dpi, out int Width, out int Height)
         {
-            if (DefaultCharWidth == 0 && MeasureText(EnsureDefaultTextFont(), CharDimensionSample, out int SampleWidth, out int SampleHeight)
+            DefaultText Text = EnsureDefaultText(Dpi);
+            if (Text.CharWidth == 0 && MeasureText(Text.Font, CharDimensionSample, out int SampleWidth, out int SampleHeight)
                 && SampleHeight > 0 && (SampleWidth / 26 + 1) / 2 > 0)
             {
-                DefaultCharWidth = (SampleWidth / 26 + 1) / 2;
-                DefaultCharHeight = SampleHeight;
+                Text.CharWidth = (SampleWidth / 26 + 1) / 2;
+                Text.CharHeight = SampleHeight;
             }
 
-            Width = DefaultCharWidth;
-            Height = DefaultCharHeight;
+            Width = Text.CharWidth;
+            Height = Text.CharHeight;
             return Width > 0;
         }
 
@@ -9412,19 +9422,23 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (ServerInfo == 0)
                 return false;
 
-            if (!TryGetDefaultCharDimensions(out int CharWidth, out int SampleHeight))
+            // user32 indexes the blocks by the DPI of the calling thread. Only an unaware one gets another font than the display.
+            return PublishDpiBlocks(ServerInfo, HostDisplayMetrics.SystemDpi, 0, UserServerInfoDpiBlockCount)
+                && PublishDpiBlocks(ServerInfo, HostDisplayMetrics.DefaultDpi, UnawareDpiBlock, 1);
+        }
+
+        private bool PublishDpiBlocks(ulong ServerInfo, uint Dpi, int First, int Count)
+        {
+            if (!TryGetDefaultCharDimensions(Dpi, out int CharWidth, out int SampleHeight))
                 return false;
 
             // An edit control takes its font description from here, and reads a zeroed one as no height.
-            if (!GetTextMetrics(EnsureDefaultTextFont(), out TextMetricsData Metrics))
+            if (!GetTextMetrics(EnsureDefaultTextFont(Dpi), out TextMetricsData Metrics))
                 Metrics = Win32kHelper.DefaultTextMetrics;
 
             Span<byte> Buffer = Shared.GetSpan(Win32kHelper.TextMetricWSize).Slice(0, Win32kHelper.TextMetricWSize);
             Win32kHelper.WriteTextMetricsW(Buffer, Metrics);
-
-            // user32 indexes the blocks by the DPI the calling thread believes in, not the one the host runs
-            // at. Brovan draws with one host font at one size, so every block answers the same.
-            for (int Index = 0; Index < UserServerInfoDpiBlockCount; Index++)
+            for (int Index = First; Index < First + Count; Index++)
             {
                 ulong Block = ServerInfo + UserServerInfoDpiBlockOffset + (ulong)(Index * UserServerInfoDpiBlockSize);
                 Emulator._emulator.WriteMemory(Block + UserServerInfoDpiCharWidthOffset, (uint)CharWidth, 4);
@@ -10217,7 +10231,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 StateRevision = Window.StateRevision,
                 MoveRevision = Window.MoveRevision,
                 SizeRevision = Window.SizeRevision,
-                DpiAwareness = Win32kDpi.GetHostAwareness(Emulator),
+                DpiAwareness = Win32kDpi.GetHostAwareness(Window.DpiContext),
                 LayeredByAttributes = Window.LayeredByAttributes,
                 LayeredFlags = Window.LayeredFlags,
                 LayeredColorKey = Window.LayeredColorKey,
@@ -10282,7 +10296,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 Decorated = true,
                 Center = true,
                 State = WindowState.Normal,
-                DpiAwareness = Win32kDpi.GetHostAwareness(Emulator),
+                DpiAwareness = Win32kDpi.GetHostAwareness(Win32kDpi.GetProcessContext(Emulator)),
             });
         }
 

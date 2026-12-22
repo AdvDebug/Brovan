@@ -11,7 +11,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             ulong CallbackData = Instance.WinHelper.GetArg(3);
 
             ulong Monitor = Instance.WinHelper.GetPrimaryMonitorHandle();
-            if (Monitor == 0 || !Instance.WinHelper.TryGetPrimaryMonitorRect(out int Left, out int Top, out int Right, out int Bottom))
+            if (Monitor == 0)
             {
                 Instance.SetRawSyscallReturn(0);
                 return NTSTATUS.STATUS_SUCCESS;
@@ -30,11 +30,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 return NTSTATUS.STATUS_SUCCESS;
             }
 
-            Instance._emulator.WriteMemory(Rect + 0x00, (uint)Left, 4);
-            Instance._emulator.WriteMemory(Rect + 0x04, (uint)Top, 4);
-            Instance._emulator.WriteMemory(Rect + 0x08, (uint)Right, 4);
-            Instance._emulator.WriteMemory(Rect + 0x0C, (uint)Bottom, 4);
-
+            Win32kHelper.TryWriteGuestRect(Instance, Rect, Win32kDpi.GetScreenRect(Win32kDpi.GetThreadContext(Instance)));
             if (!Instance.WinHelper.BeginGuestCall(EnumProc, Monitor, Hdc, Rect, CallbackData, 1))
             {
                 Instance.SetRawSyscallReturn(0);

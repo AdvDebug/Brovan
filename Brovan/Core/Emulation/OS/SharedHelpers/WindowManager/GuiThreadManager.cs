@@ -1378,6 +1378,15 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                 layered = entry.ApplyingLayered;
             }
 
+            // A host window keeps the DPI awareness it was made with. One that a swapchain presents to, or that shows pixels only the
+            // guest has, stays as it is.
+            if (entry.Host != null && HostDisplayMetrics.VirtualizesUnawareWindows && entry.Host.DpiAwareness != frame.DpiAwareness
+                && !entry.LayeredByUpdate && !_surfaceHolds.ContainsKey(entry.Host))
+            {
+                entry.Evicted = true;
+                DestroyHostWindow(entry);
+            }
+
             if (entry.Host == null && CreateHostWindow(entry, frame, 0) == null)
             {
                 ReturnLayered(layered);

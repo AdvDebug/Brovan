@@ -422,6 +422,7 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
         private const int MonitorDefaultToPrimary = 0x0001;
         private const int MonitorDefaultToNearest = 0x0002;
         private const int MdtEffectiveDpi = 0;
+        private const int MdtAngularDpi = 1;
         private const int MdtRawDpi = 2;
         private const int SmCxScreen = 0;
         private const int SmCyScreen = 1;
@@ -440,6 +441,7 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
 
         private static uint _systemDpi;
         private static uint _rawDpi;
+        private static uint _angularDpi;
         private static int _screenWidth;
         private static int _screenHeight;
         private static int _workLeft;
@@ -493,41 +495,16 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
             }
         }
 
-        public static uint SystemDpi
-        {
-            get
-            {
-                Ensure();
-                return _systemDpi;
-            }
-        }
+        public static uint SystemDpi => Read(ref _systemDpi);
 
-        public static uint RawDpi
-        {
-            get
-            {
-                Ensure();
-                return _rawDpi;
-            }
-        }
+        public static uint RawDpi => Read(ref _rawDpi);
 
-        public static int ScreenWidth
-        {
-            get
-            {
-                Ensure();
-                return _screenWidth;
-            }
-        }
+        // 96 where the host does not know it, as NT answers.
+        public static uint AngularDpi => Read(ref _angularDpi);
 
-        public static int ScreenHeight
-        {
-            get
-            {
-                Ensure();
-                return _screenHeight;
-            }
-        }
+        public static int ScreenWidth => Read(ref _screenWidth);
+
+        public static int ScreenHeight => Read(ref _screenHeight);
 
         // Physical pixels.
         public static void GetWorkArea(out int left, out int top, out int right, out int bottom)
@@ -615,6 +592,16 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                 _systemDpi = 0;
         }
 
+        // Invalidate can run on the GUI thread between the two steps, so both are under the lock.
+        private static T Read<T>(ref T value)
+        {
+            lock (Sync)
+            {
+                Ensure();
+                return value;
+            }
+        }
+
         private static void Ensure()
         {
             lock (Sync)
@@ -624,6 +611,7 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
 
                 _systemDpi = DefaultDpi;
                 _rawDpi = DefaultDpi;
+                _angularDpi = DefaultDpi;
                 _screenWidth = FallbackScreenWidth;
                 _screenHeight = FallbackScreenHeight;
                 SetWorkAreaToScreen();
@@ -659,6 +647,9 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                             _rawDpi = rawDpi;
                         else
                             _rawDpi = _systemDpi;
+
+                        if (NativeWinImports.GetDpiForMonitor(monitor, MdtAngularDpi, out uint angularDpi, out _) == 0 && angularDpi != 0)
+                            _angularDpi = angularDpi;
                     }
 
                     int width = NativeWinImports.GetSystemMetrics(SmCxScreen);
@@ -1496,6 +1487,9 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
 
     public interface ITopLevelWindow : IWindow
     {
+        // What the window was made with. Its bounds and points are in the pixels this awareness sees.
+        DpiAwareness DpiAwareness => DpiAwareness.Unaware;
+
         void SetFrame(uint style, uint guestStyle, uint exStyle);
 
         // Command is an SC_MOVE or SC_SIZE with its detail in the low bits.

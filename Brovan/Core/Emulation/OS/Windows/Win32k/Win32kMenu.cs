@@ -832,9 +832,10 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
         private static int ComputeBar(BinaryEmulator Instance, WinWindow Window, WinMenu Menu, int Left, int Top, int BarWidth)
         {
-            int RowHeight = WinSysHelper.ScaleDpiMetric(WinSysHelper.DpiMetricMenuHeight, Win32kDpi.GetEffectiveDpi(Instance));
-            IntPtr Font = Instance.WinHelper.EnsureDefaultTextFont();
-            Instance.WinHelper.TryGetDefaultCharDimensions(out int Padding, out _);
+            uint Dpi = Win32kDpi.GetDpi(Window.DpiContext);
+            int RowHeight = WinSysHelper.ScaleDpiMetric(WinSysHelper.DpiMetricMenuHeight, Dpi);
+            IntPtr Font = Instance.WinHelper.EnsureDefaultTextFont(Dpi);
+            Instance.WinHelper.TryGetDefaultCharDimensions(Dpi, out int Padding, out _);
 
             int X = Left;
             int Y = Top;
@@ -926,7 +927,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                     Instance.WinHelper.GetSystemColor(Line));
             }
 
-            IntPtr Font = Instance.WinHelper.EnsureDefaultTextFont();
+            IntPtr Font = Instance.WinHelper.EnsureDefaultTextFont(Win32kDpi.GetDpi(Window.DpiContext));
             foreach (WinMenuItem Item in Menu.Items)
             {
                 if (Item.Text == null || (Item.Type & (MftSeparator | MftOwnerDraw | MftBitmap)) != 0 || Item.Y >= Bottom)

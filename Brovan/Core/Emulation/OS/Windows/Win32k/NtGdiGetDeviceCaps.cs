@@ -1,3 +1,4 @@
+using Brovan.Core.Emulation.OS.SharedHelpers;
 namespace Brovan.Core.Emulation.OS.Windows.Win32k
 {
     internal class NtGdiGetDeviceCaps : IWinSyscall
@@ -8,6 +9,8 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         private const int VERTRES = 10;
         private const int LOGPIXELSX = 88;
         private const int LOGPIXELSY = 90;
+        private const int DESKTOPVERTRES = 117;
+        private const int DESKTOPHORZRES = 118;
 
         private const int TenthsOfMillimetrePerInch = 254;
 
@@ -24,18 +27,24 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
         internal static int GetDeviceCapability(BinaryEmulator Instance, int Index)
         {
-            int Dpi = (int)Win32kDpi.GetEffectiveDpi(Instance);
+            uint Context = Win32kDpi.GetThreadContext(Instance);
+            int Dpi = (int)Win32kDpi.GetDpi(Context);
+            GdiClipRect Screen = Win32kDpi.GetScreenRect(Context);
 
             switch (Index)
             {
                 case HORZSIZE:
-                    return Win32kDpi.GetScreenWidth(Instance) * TenthsOfMillimetrePerInch / (Dpi * 10);
+                    return Screen.Right * TenthsOfMillimetrePerInch / (Dpi * 10);
                 case VERTSIZE:
-                    return Win32kDpi.GetScreenHeight(Instance) * TenthsOfMillimetrePerInch / (Dpi * 10);
+                    return Screen.Bottom * TenthsOfMillimetrePerInch / (Dpi * 10);
                 case HORZRES:
-                    return Win32kDpi.GetScreenWidth(Instance);
+                    return Screen.Right;
                 case VERTRES:
-                    return Win32kDpi.GetScreenHeight(Instance);
+                    return Screen.Bottom;
+                case DESKTOPHORZRES:
+                    return HostDisplayMetrics.ScreenWidth;
+                case DESKTOPVERTRES:
+                    return HostDisplayMetrics.ScreenHeight;
                 case LOGPIXELSX:
                 case LOGPIXELSY:
                     return Dpi;

@@ -1666,6 +1666,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             {
                 Hwnd = HwndMessage,
                 ClassName = "#HWND_MESSAGE_PARENT",
+                DpiContext = Win32k.Win32kDpi.ContextPerMonitor,
                 Title = string.Empty,
                 Visible = false,
                 Destroyed = false,

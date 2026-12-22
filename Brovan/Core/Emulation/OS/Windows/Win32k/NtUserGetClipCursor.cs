@@ -17,18 +17,11 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             }
 
             // An unclipped cursor reports the whole virtual screen, not an empty rectangle.
-            if (!Win32kHelper.TryGetCursorClip(Instance, out int Left, out int Top, out int Right, out int Bottom))
-            {
-                Left = 0;
-                Top = 0;
-                Right = HostDisplayMetrics.ScreenWidth;
-                Bottom = HostDisplayMetrics.ScreenHeight;
-            }
+            uint Context = Win32kDpi.GetThreadContext(Instance);
+            if (!Win32kHelper.TryGetCursorClip(Instance, Context, out GdiClipRect Clip))
+                Clip = Win32kDpi.GetScreenRect(Context);
 
-            Instance._emulator.WriteMemory(RectPtr, (ulong)(uint)Left, 4);
-            Instance._emulator.WriteMemory(RectPtr + 4, (ulong)(uint)Top, 4);
-            Instance._emulator.WriteMemory(RectPtr + 8, (ulong)(uint)Right, 4);
-            Instance._emulator.WriteMemory(RectPtr + 12, (ulong)(uint)Bottom, 4);
+            Win32kHelper.TryWriteGuestRect(Instance, RectPtr, Clip);
 
             Instance.SetLastWinError(Win32kHelper.ERROR_SUCCESS);
             Instance.SetBooleanSyscallReturn(true);

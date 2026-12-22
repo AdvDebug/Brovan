@@ -49,7 +49,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             if (ModeNumber != EnumCurrentSettings && ModeNumber != EnumRegistrySettings && ModeNumber != 0)
                 return NTSTATUS.STATUS_INVALID_PARAMETER;
 
-            if (!Instance.WinHelper.TryGetPrimaryMonitorRect(out int Left, out int Top, out _, out _))
+            if (Instance.WinHelper.GetPrimaryMonitorHandle() == 0)
                 return NTSTATUS.STATUS_UNSUCCESSFUL;
 
             // NT reports the mode in physical pixels whatever the caller's DPI awareness.
@@ -62,8 +62,8 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             Instance._emulator.WriteMemory(DevModePtr + OffsetSize, (ushort)DevModeSize, 2);
             Instance._emulator.WriteMemory(DevModePtr + OffsetFields,
                 DmPosition | DmDisplayOrientation | DmLogPixels | DmBitsPerPel | DmPelsWidth | DmPelsHeight | DmDisplayFlags | DmDisplayFrequency, 4);
-            Instance._emulator.WriteMemory(DevModePtr + OffsetPositionX, (uint)Left, 4);
-            Instance._emulator.WriteMemory(DevModePtr + OffsetPositionY, (uint)Top, 4);
+            Instance._emulator.WriteMemory(DevModePtr + OffsetPositionX, 0u, 4);
+            Instance._emulator.WriteMemory(DevModePtr + OffsetPositionY, 0u, 4);
             Instance._emulator.WriteMemory(DevModePtr + OffsetDisplayOrientation, 0u, 4);
             Instance._emulator.WriteMemory(DevModePtr + OffsetLogPixels, (ushort)LogPixels, 2);
             Instance._emulator.WriteMemory(DevModePtr + OffsetBitsPerPel, (uint)Win32kHelper.DisplayBitsPerPixel, 4);

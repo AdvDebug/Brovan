@@ -5,6 +5,7 @@ using System.Collections.Generic;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Threading;
+using Brovan.Core.Emulation.OS.SharedHelpers;
 using Brovan.Core.Helpers;
 using Brovan.Core.Settings;
 
@@ -554,6 +555,8 @@ namespace Brovan.Core.Emulation.OS.Windows
         {
             // Last generation to name this handle. Use MaxValue for implicitly bound views.
             public ulong Named;
+
+            public bool OnWindow;
         }
 
         private readonly Dictionary<uint, HandleEntry> _handles = new Dictionary<uint, HandleEntry>();
@@ -572,6 +575,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             public IGuestMemory Owner;
             public object Hold;
             public int Users;
+            public DpiAwareness Awareness;
         }
 
         private readonly Dictionary<IntPtr, SurfaceHold> _surfaceHolds = new();
@@ -953,7 +957,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         {
             uint device = type == "VkDevice" ? id
                 : parent != 0 && _handles.TryGetValue(parent, out HandleEntry owner) ? owner.Device : 0;
-            _handles[id] = new HandleEntry(ptr, type, parent, ++_serial, device);
+            _handles[id] = new HandleEntry(ptr, type, parent, ++_serial, device) { OnWindow = type is "VkSurfaceKHR" or "VkSwapchainKHR" };
             _ids[(ptr, type)] = id;
 
             if (parent != 0)
@@ -1063,6 +1067,8 @@ namespace Brovan.Core.Emulation.OS.Windows
                 if (_callCommand != null)
                     e.Named = Math.Max(e.Named, _recordingGeneration);
                 IntPtr ptr = e.Ptr;
+                if (e.OnWindow)
+                    EnterWindowDpi(ptr);
                 if (_callRecording != null)
                     NoteHandle(id, ptr, e.Type, e.Serial);
                 _callPins?.Add((ptr, type));
@@ -4921,12 +4927,28 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         public void KeepHostWindowHold(IntPtr surface, IGuestMemory owner, object hold)
         {
-            if (hold == null)
-                return;
-
             if (_surfaceHolds.Remove(surface, out SurfaceHold stale))
                 DropSurfaceHold(stale);
-            _surfaceHolds[surface] = new SurfaceHold { Owner = owner, Hold = hold, Users = 1 };
+            _surfaceHolds[surface] = new SurfaceHold { Owner = owner, Hold = hold, Users = 1, Awareness = owner.GetHostWindowAwareness(hold) };
+        }
+
+        private IntPtr _outerDpiContext;
+
+        // The host driver asks for the size of the window, and gets it in the pixels the calling thread sees.
+        private void EnterWindowDpi(IntPtr surfaceOrSwapchain)
+        {
+            if (!_surfaceHolds.TryGetValue(surfaceOrSwapchain, out SurfaceHold hold) && !_swapchainHolds.TryGetValue(surfaceOrSwapchain, out hold))
+                return;
+
+            IntPtr previous = HostDisplayMetrics.EnterWindowDpiContext(hold.Awareness);
+            if (_outerDpiContext == IntPtr.Zero)
+                _outerDpiContext = previous;
+        }
+
+        internal void LeaveWindowDpi()
+        {
+            HostDisplayMetrics.LeaveWindowDpiContext(_outerDpiContext);
+            _outerDpiContext = IntPtr.Zero;
         }
 
         public void NoteSwapchain(IntPtr swapchain, in BrovVulkWsi.SwapchainPlan plan)

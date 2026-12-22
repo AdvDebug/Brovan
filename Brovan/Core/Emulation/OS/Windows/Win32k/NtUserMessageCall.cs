@@ -36,6 +36,8 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
                 // A window procedure only ever runs on the thread that owns the window.
                 bool OwnedHere = Target != null && Target.OwnerThreadId == (Instance.CurrentThread?.ThreadId ?? 0);
+                if (Target != null && !OwnedHere)
+                    Win32kHelper.ConvertMessagePoint(Instance, Target, Message, ref LParam);
                 if (OwnedHere)
                 {
                     ulong WndProc = Target.WndProc;

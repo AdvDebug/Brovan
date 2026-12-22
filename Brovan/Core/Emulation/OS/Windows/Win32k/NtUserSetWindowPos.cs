@@ -21,6 +21,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             if (Window == null)
                 return Win32kHelper.FailWithError(Instance, Win32kHelper.ERROR_INVALID_WINDOW_HANDLE);
 
+            Win32kHelper.ConvertWindowPos(Instance, Window, ref Position);
             Instance.SetLastWinError(0);
             if (Win32kHelper.SendWindowPos(Instance, Window, Position))
                 return NTSTATUS.STATUS_SUCCESS;

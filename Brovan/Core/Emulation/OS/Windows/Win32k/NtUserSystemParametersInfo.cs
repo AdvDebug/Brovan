@@ -1,4 +1,5 @@
 using System.Runtime.InteropServices;
+using Brovan.Core.Emulation.OS.SharedHelpers;
 using static Brovan.Core.Helpers.BinaryHelpers;
 
 namespace Brovan.Core.Emulation.OS.Windows.Win32k
@@ -74,10 +75,8 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             {
                 case SpiGetWorkArea:
                 {
-                    if (!Instance.WinHelper.TryGetPrimaryMonitorWorkRect(out int Left, out int Top, out int Right, out int Bottom))
-                        break;
-
-                    Span<uint> Rect = stackalloc uint[4] { (uint)Left, (uint)Top, (uint)Right, (uint)Bottom };
+                    GdiClipRect Work = Win32kDpi.GetWorkArea(Win32kDpi.GetThreadContext(Instance));
+                    Span<uint> Rect = stackalloc uint[4] { (uint)Work.Left, (uint)Work.Top, (uint)Work.Right, (uint)Work.Bottom };
                     if (!TryWriteDwords(Instance, ParameterPtr, Rect))
                         break;
 
@@ -188,7 +187,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                         break;
                     }
 
-                    Instance.WinHelper.WriteNonClientMetrics(Metrics, Win32kDpi.GetEffectiveDpi(Instance));
+                    Instance.WinHelper.WriteNonClientMetrics(Metrics, Win32kDpi.GetDpi(Win32kDpi.GetThreadContext(Instance)));
                     if (!Instance.WriteMemory(ParameterPtr, Metrics.Slice(0, (int)Size)))
                     {
                         Instance.SetLastWinError(Win32kHelper.ERROR_NOACCESS);

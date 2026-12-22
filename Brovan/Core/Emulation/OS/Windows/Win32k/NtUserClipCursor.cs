@@ -1,3 +1,4 @@
+using Brovan.Core.Emulation.OS.SharedHelpers;
 using static Brovan.Core.Helpers.BinaryHelpers;
 
 namespace Brovan.Core.Emulation.OS.Windows.Win32k
@@ -22,12 +23,14 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 return NTSTATUS.STATUS_SUCCESS;
             }
 
-            int Left = (int)Instance.ReadMemoryUInt(RectPtr);
-            int Top = (int)Instance.ReadMemoryUInt(RectPtr + 4);
-            int Right = (int)Instance.ReadMemoryUInt(RectPtr + 8);
-            int Bottom = (int)Instance.ReadMemoryUInt(RectPtr + 12);
-
-            Win32kHelper.SetCursorClip(Instance, Left, Top, Right, Bottom);
+            GdiClipRect Rect = new GdiClipRect
+            {
+                Left = (int)Instance.ReadMemoryUInt(RectPtr),
+                Top = (int)Instance.ReadMemoryUInt(RectPtr + 4),
+                Right = (int)Instance.ReadMemoryUInt(RectPtr + 8),
+                Bottom = (int)Instance.ReadMemoryUInt(RectPtr + 12),
+            };
+            Win32kHelper.SetCursorClip(Instance, Win32kDpi.GetThreadContext(Instance), Rect);
 
             Instance.SetLastWinError(Win32kHelper.ERROR_SUCCESS);
             Instance.SetBooleanSyscallReturn(true);

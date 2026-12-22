@@ -16,6 +16,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             }
 
             Win32kHelper.GetCursorPosition(Instance, out int X, out int Y);
+            Win32kDpi.ConvertPoint(ref X, ref Y, Win32kDpi.ContextPerMonitor, Win32kDpi.GetThreadContext(Instance));
 
             POINT Point = new POINT { X = X, Y = Y };
             if (!StructSerializer.WriteStruct(Instance, PointPtr, Point).Success)

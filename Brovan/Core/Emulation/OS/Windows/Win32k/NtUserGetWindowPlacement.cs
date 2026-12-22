@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using Brovan.Core.Emulation.OS.SharedHelpers;
 using static Brovan.Core.Helpers.BinaryHelpers;
 
 namespace Brovan.Core.Emulation.OS.Windows.Win32k
@@ -39,10 +40,8 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             BinaryPrimitives.WriteInt32LittleEndian(Buffer.Slice(0x10, 4), -1);
             BinaryPrimitives.WriteInt32LittleEndian(Buffer.Slice(0x14, 4), -1);
             BinaryPrimitives.WriteInt32LittleEndian(Buffer.Slice(0x18, 4), -1);
-            BinaryPrimitives.WriteInt32LittleEndian(Buffer.Slice(0x1C, 4), Normal.X);
-            BinaryPrimitives.WriteInt32LittleEndian(Buffer.Slice(0x20, 4), Normal.Y);
-            BinaryPrimitives.WriteInt32LittleEndian(Buffer.Slice(0x24, 4), Normal.X + (int)Normal.Width);
-            BinaryPrimitives.WriteInt32LittleEndian(Buffer.Slice(0x28, 4), Normal.Y + (int)Normal.Height);
+            GdiClipRect Place = new GdiClipRect { Left = Normal.X, Top = Normal.Y, Right = Normal.X + (int)Normal.Width, Bottom = Normal.Y + (int)Normal.Height };
+            Win32kHelper.WriteGuestRect(Buffer.Slice(0x1C), Win32kDpi.ConvertRect(Place, Window.DpiContext, Win32kDpi.GetThreadContext(Instance)));
 
             if (!Instance.WriteMemory(PlacementPtr, Buffer.Slice(0, WindowPlacementSize)))
             {

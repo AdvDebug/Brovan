@@ -129,7 +129,7 @@ internal sealed unsafe class FuzzGuest : IGuestMemory, IDisposable
 
     public void TriggerEventMessage(string Message, LogFlags FlagType) { }
 
-    public DpiAwareness GuestDpiAwareness => DpiAwareness.PerMonitor;
+    public DpiAwareness GetHostWindowAwareness(object Hold) => DpiAwareness.PerMonitor;
 
     public FrameStats Frames { get; } = new FrameStats();
 

@@ -28,6 +28,8 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
             // NT: the rectangle is written on failure too, empty.
             bool Found = Win32kMenu.GetItemRect(Instance, Window, Menu, Index, out GdiClipRect Rect);
+            if (Window != null)
+                Rect = Win32kDpi.ConvertRect(Rect, Window.DpiContext, Win32kDpi.GetThreadContext(Instance));
             if (!Win32kHelper.TryWriteGuestRect(Instance, RectPtr, Rect))
                 return Win32kHelper.FailWithError(Instance, Win32kHelper.ERROR_NOACCESS);
 

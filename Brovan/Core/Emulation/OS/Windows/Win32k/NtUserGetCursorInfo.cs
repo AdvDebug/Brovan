@@ -23,6 +23,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             }
 
             Win32kHelper.GetCursorPosition(Instance, out int X, out int Y);
+            Win32kDpi.ConvertPoint(ref X, ref Y, Win32kDpi.ContextPerMonitor, Win32kDpi.GetThreadContext(Instance));
 
             Span<byte> Buffer = Instance.WinHelper.Shared.GetSpan((ulong)Size).Slice(0, Size);
             Buffer.Clear();

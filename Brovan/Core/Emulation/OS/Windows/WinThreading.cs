@@ -451,6 +451,9 @@ namespace Brovan.Core.Emulation.OS.Windows
         public ulong? DeferredSyscallResult;
 
         internal WinSentMessageReply ReceivedSend;
+
+        // The DPI awareness context of the thread, when the window procedure runs in another one.
+        internal uint? DpiContext;
     }
 
     internal class WinSentMessageReply
@@ -599,8 +602,9 @@ namespace Brovan.Core.Emulation.OS.Windows
         internal bool Ask(BinaryEmulator Emulator)
         {
             WinWindow Window = Emulator.WinHelper.GetWindow(Hwnd);
+            (int X, int Y) = Win32k.Win32kHelper.PointIn(Window, Input.X, Input.Y);
             return Window != null && Win32k.Win32kHelper.InvokeWindowProc(Emulator, Hwnd, Window.WndProc, Win32k.Win32kHelper.WM_NCHITTEST, 0,
-                HostEventQueue.MakeLParam(Input.X, Input.Y), this, RetryRip);
+                HostEventQueue.MakeLParam(X, Y), this, RetryRip);
         }
 
         internal override bool Resume(BinaryEmulator Emulator, ref ulong Value)

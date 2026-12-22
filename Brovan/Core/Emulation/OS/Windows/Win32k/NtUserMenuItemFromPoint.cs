@@ -21,6 +21,9 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 }
             }
 
+            if (Window != null)
+                Win32kDpi.ConvertPoint(ref X, ref Y, Win32kDpi.GetThreadContext(Instance), Window.DpiContext);
+
             WinMenu Menu = Win32kMenu.Validate(Instance, Handle);
             int Result = Menu == null || Window == null ? -1 : Win32kMenu.HitTest(Instance, Window, Menu, X, Y);
             Instance.SetRawSyscallReturn((uint)Result);

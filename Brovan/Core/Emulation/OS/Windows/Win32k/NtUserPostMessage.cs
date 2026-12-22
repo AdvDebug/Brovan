@@ -19,6 +19,9 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 return NTSTATUS.STATUS_SUCCESS;
             }
 
+            if (Instance.WinHelper.GetWindow(Hwnd) is { } Window)
+                Win32kHelper.ConvertMessagePoint(Instance, Window, Message, ref LParam);
+
             bool Success = Win32kHelper.PostMessage(Instance, Hwnd, Message, WParam, LParam);
             Instance.SetLastWinError(Success ? 0u : Win32kHelper.ERROR_INVALID_WINDOW_HANDLE);
             Instance.SetBooleanSyscallReturn(Success);

@@ -267,13 +267,6 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
 
         private const uint WM_DPICHANGED = 0x02E0;
 
-        private static readonly IntPtr DpiContextUnaware = new(-1);
-        private static readonly IntPtr DpiContextSystemAware = new(-2);
-        private static readonly IntPtr DpiContextPerMonitorAwareV2 = new(-4);
-
-        private DpiAwareness _dpiAwareness = DpiAwareness.Unaware;
-        private bool _dpiAwarenessApplied;
-
         public WindowsWinManager()
         {
             if (!GeneralHelper.IsWindows)
@@ -296,7 +289,7 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                 throw new ObjectDisposedException(nameof(WindowsWinManager));
 
             options = Normalize(options ?? new WindowOptions());
-            ApplyDpiAwareness(options.DpiAwareness);
+            HostDisplayMetrics.EnterWindowDpiContext(options.DpiAwareness);
 
             uint style = options.Decorated ? WS_OVERLAPPEDWINDOW : WS_POPUP;
             if (options.Visible)
@@ -307,7 +300,7 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
 
             int requestedClientWidth = Math.Max(options.Width, 1);
             int requestedClientHeight = Math.Max(options.Height, 1);
-            ResolveOuterFromClient(style, 0, requestedClientWidth, requestedClientHeight, FrameDpi(IntPtr.Zero), out int outerWidth, out int outerHeight);
+            ResolveOuterFromClient(style, 0, requestedClientWidth, requestedClientHeight, FrameDpi(options.DpiAwareness, IntPtr.Zero), out int outerWidth, out int outerHeight);
 
             IntPtr hwnd = CreateWindowExW(
                 0,
@@ -353,11 +346,11 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
             if (_disposed)
                 return false;
 
-            ApplyDpiAwareness(frame.DpiAwareness);
+            HostDisplayMetrics.EnterWindowDpiContext(frame.DpiAwareness);
 
             uint style = HostStyle(frame.Style);
             uint exStyle = HostExStyle(frame.Style, frame.ExStyle);
-            RECT outer = ClientToOuter(style, exStyle, frame.ContentX, frame.ContentY, frame.ContentWidth, frame.ContentHeight, FrameDpi(IntPtr.Zero));
+            RECT outer = ClientToOuter(style, exStyle, frame.ContentX, frame.ContentY, frame.ContentWidth, frame.ContentHeight, FrameDpi(frame.DpiAwareness, IntPtr.Zero));
 
             IntPtr hwnd = CreateWindowExW(
                 unchecked((int)exStyle),
@@ -538,7 +531,7 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
             if (_disposed)
                 return IntPtr.Zero;
 
-            ApplyDpiAwareness(awareness);
+            HostDisplayMetrics.EnterWindowDpiContext(awareness);
             return CreateWindowExW(unchecked((int)WS_EX_NOPARENTNOTIFY), _surfaceClassName, null, WS_CHILD | WS_CLIPSIBLINGS | WS_VISIBLE,
                 x, y, Math.Max(width, 0), Math.Max(height, 0), parent, IntPtr.Zero, _instanceHandle, IntPtr.Zero);
         }
@@ -548,7 +541,7 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
             if (_disposed)
                 return IntPtr.Zero;
 
-            ApplyDpiAwareness(awareness);
+            HostDisplayMetrics.EnterWindowDpiContext(awareness);
             return CreateWindowExW(unchecked((int)(WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW)),
                 _surfaceClassName, null, WS_POPUP, 0, 0, 0, 0, owner, IntPtr.Zero, _instanceHandle, IntPtr.Zero);
         }
@@ -673,13 +666,13 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
             SetWindowTextW(hwnd, text ?? string.Empty);
         }
 
-        internal void UpdateWindowSize(IntPtr hwnd, uint style, int width, int height)
+        internal void UpdateWindowSize(IntPtr hwnd, uint style, DpiAwareness awareness, int width, int height)
         {
             RECT rect;
             if (!GetWindowRect(hwnd, out rect))
                 return;
 
-            ResolveOuterFromClient(style, 0, Math.Max(width, 1), Math.Max(height, 1), FrameDpi(hwnd), out int outerWidth, out int outerHeight);
+            ResolveOuterFromClient(style, 0, Math.Max(width, 1), Math.Max(height, 1), FrameDpi(awareness, hwnd), out int outerWidth, out int outerHeight);
 
             if (rect.Right - rect.Left == outerWidth && rect.Bottom - rect.Top == outerHeight)
                 return;
@@ -687,35 +680,9 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
             SetWindowPos(hwnd, IntPtr.Zero, rect.Left, rect.Top, outerWidth, outerHeight, SWP_NOZORDER | SWP_NOACTIVATE);
         }
 
-        private void ApplyDpiAwareness(DpiAwareness awareness)
+        private static uint FrameDpi(DpiAwareness awareness, IntPtr hwnd)
         {
-            if (_dpiAwarenessApplied && _dpiAwareness == awareness)
-                return;
-
-            IntPtr context = awareness switch
-            {
-                DpiAwareness.PerMonitor => DpiContextPerMonitorAwareV2,
-                DpiAwareness.System => DpiContextSystemAware,
-                _ => DpiContextUnaware,
-            };
-
-            try
-            {
-                if (SetThreadDpiAwarenessContext(context) == IntPtr.Zero)
-                    return;
-            }
-            catch (EntryPointNotFoundException)
-            {
-                return;
-            }
-
-            _dpiAwareness = awareness;
-            _dpiAwarenessApplied = true;
-        }
-
-        private uint FrameDpi(IntPtr hwnd)
-        {
-            if (_dpiAwareness == DpiAwareness.Unaware)
+            if (awareness == DpiAwareness.Unaware)
                 return 0;
 
             if (hwnd != IntPtr.Zero)
@@ -1495,7 +1462,6 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
             private readonly WindowsWinManager _manager;
             private readonly IntPtr _hwnd;
             private readonly ulong _guestWindow;
-            private readonly DpiAwareness _dpiAwareness;
             private bool _disposed;
             private string _title;
             private int _width;
@@ -1543,6 +1509,7 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                 _height = Math.Max(options.Height, 1);
                 _visible = options.Visible;
                 _state = options.State;
+                DpiAwareness = options.DpiAwareness;
                 _decorated = options.Decorated;
                 _resizable = options.Resizable;
 
@@ -1555,7 +1522,7 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                 _manager = manager;
                 _hwnd = hwnd;
                 _guestWindow = frame.Window;
-                _dpiAwareness = frame.DpiAwareness;
+                DpiAwareness = frame.DpiAwareness;
                 _title = FormatTitle(frame.Title);
                 _width = Math.Max(frame.ContentWidth, 0);
                 _height = Math.Max(frame.ContentHeight, 0);
@@ -1583,6 +1550,8 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
 
             public BackingStore Store { get; set; }
 
+            public DpiAwareness DpiAwareness { get; }
+
             private IntPtr EnsureWindowDc()
             {
                 if (_hdc == IntPtr.Zero && !_disposed)
@@ -1594,6 +1563,7 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
             // The selection and clip caches belong to one DC.
             internal IntPtr EnsureDeviceContext()
             {
+                EnterDpiAwareness();
                 IntPtr target = _store.Dc != IntPtr.Zero ? _store.Dc : EnsureWindowDc();
                 if (target != _drawDc)
                 {
@@ -1610,6 +1580,7 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
             public bool TryGetStoreSize(out int width, out int height)
             {
                 width = height = 0;
+                EnterDpiAwareness();
                 if (_disposed || IsIconic(_hwnd) || !GetClientRect(_hwnd, out RECT client))
                     return false;
 
@@ -1655,6 +1626,7 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
 
             public void CopyToWindow(in GdiClipRect rect)
             {
+                EnterDpiAwareness();
                 IntPtr hdc = EnsureWindowDc();
                 if (hdc == IntPtr.Zero || _store.Dc == IntPtr.Zero)
                     return;
@@ -1784,7 +1756,7 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                 get => _title;
                 set
                 {
-                    EnsureAlive();
+                    Enter();
                     _title = IsTopLevel ? FormatTitle(value) : string.Concat(value, " - Brovan");
                     _manager.UpdateWindowText(_hwnd, _title);
                 }
@@ -1795,9 +1767,9 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                 get => _width;
                 set
                 {
-                    EnsureAlive();
+                    Enter();
                     _width = Math.Max(value, 1);
-                    _manager.UpdateWindowSize(_hwnd, _style, _width, _height);
+                    _manager.UpdateWindowSize(_hwnd, _style, DpiAwareness, _width, _height);
                 }
             }
 
@@ -1806,9 +1778,9 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                 get => _height;
                 set
                 {
-                    EnsureAlive();
+                    Enter();
                     _height = Math.Max(value, 1);
-                    _manager.UpdateWindowSize(_hwnd, _style, _width, _height);
+                    _manager.UpdateWindowSize(_hwnd, _style, DpiAwareness, _width, _height);
                 }
             }
 
@@ -1817,7 +1789,7 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                 get => _visible;
                 set
                 {
-                    EnsureAlive();
+                    Enter();
                     _visible = value;
                     _manager.UpdateWindowVisibility(_hwnd, _visible);
                     if (_visible)
@@ -1830,7 +1802,7 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                 get => _state;
                 set
                 {
-                    EnsureAlive();
+                    Enter();
                     _state = value;
 
                     if (IsTopLevel)
@@ -1853,7 +1825,7 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                 get => _decorated;
                 set
                 {
-                    EnsureAlive();
+                    Enter();
                     _decorated = value;
                     _style = _manager.ApplyDecorations(_hwnd, _style, _decorated, _resizable);
                 }
@@ -1866,7 +1838,7 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
 
             public void SetFrame(uint style, uint guestStyle, uint exStyle)
             {
-                EnsureAlive();
+                Enter();
 
                 uint current = unchecked((uint)GetWindowLongPtrW(_hwnd, GWL_STYLE).ToInt64());
                 uint hostStyle = HostStyle(style) | (current & HostWindowState);
@@ -1908,13 +1880,13 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
 
             public void SetOwner(ITopLevelWindow owner)
             {
-                EnsureAlive();
+                Enter();
                 SetWindowLongPtrW(_hwnd, GWLP_HWNDPARENT, owner?.NativeHandle ?? IntPtr.Zero);
             }
 
             public void SetClientBounds(int x, int y, int width, int height)
             {
-                EnsureAlive();
+                Enter();
 
                 _boundsX = x;
                 _boundsY = y;
@@ -1942,7 +1914,7 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                 }
                 else
                 {
-                    outer = ClientToOuter(_style, _exStyle, _boundsX, _boundsY, _boundsWidth, _boundsHeight, _manager.FrameDpi(_hwnd));
+                    outer = ClientToOuter(_style, _exStyle, _boundsX, _boundsY, _boundsWidth, _boundsHeight, FrameDpi(DpiAwareness, _hwnd));
                 }
 
                 using (new GuestApplyScope(_manager))
@@ -1956,7 +1928,7 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
 
             public void SetEnabled(bool enabled)
             {
-                EnsureAlive();
+                Enter();
                 EnableWindow(_hwnd, enabled);
             }
 
@@ -1969,7 +1941,7 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
 
             public void SetShape(GdiClipRect[] rects, int x, int y)
             {
-                EnsureAlive();
+                Enter();
                 _shape = rects;
                 _shapeX = x;
                 _shapeY = y;
@@ -2009,7 +1981,7 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
 
             public void SetShown(bool shown)
             {
-                EnsureAlive();
+                Enter();
 
                 if (_visible == shown)
                     return;
@@ -2021,7 +1993,7 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
             // Foreground lock. Only the first activation can take the foreground from another process.
             public void Activate()
             {
-                EnsureAlive();
+                Enter();
 
                 if (!_visible)
                     return;
@@ -2038,7 +2010,7 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
 
             public void SetLayeredAttributes(uint colorKey, byte alpha, uint flags)
             {
-                EnsureAlive();
+                Enter();
 
                 if ((_exStyle & WS_EX_LAYERED) == 0)
                     return;
@@ -2052,7 +2024,7 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
 
             public unsafe void UpdateLayered(LayeredUpdate update)
             {
-                EnsureAlive();
+                Enter();
 
                 if ((_exStyle & WS_EX_LAYERED) == 0 || update.Width <= 0 || update.Height <= 0)
                     return;
@@ -2210,7 +2182,7 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
             // Posted, so that the modal loop runs from the message pump as it does for a host frame.
             public void BeginFrameDrag(uint command)
             {
-                EnsureAlive();
+                Enter();
                 bool Held = GetAsyncKeyState(GetSystemMetrics(SM_SWAPBUTTON) != 0 ? VK_RBUTTON : VK_LBUTTON) < 0;
                 if (Held && GetCursorPos(out POINT Point))
                     _frameDrag = PostMessageW(_hwnd, WM_SYSCOMMAND, new IntPtr(command), PackPoint(Point));
@@ -2292,7 +2264,7 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
 
             public void WarpCursor(int clientX, int clientY)
             {
-                EnsureAlive();
+                Enter();
 
                 POINT Point = new POINT { X = clientX, Y = clientY };
                 if (ClientToScreen(_hwnd, ref Point))
@@ -2302,7 +2274,7 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
             // The host clip is global, so only the window that holds it sets or releases it.
             public void SetCursorClip(bool enabled, int clientLeft, int clientTop, int clientRight, int clientBottom)
             {
-                EnsureAlive();
+                Enter();
 
                 if (!enabled)
                 {
@@ -2350,7 +2322,7 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
 
             public void SetCursorVisible(bool visible)
             {
-                EnsureAlive();
+                Enter();
 
                 if (_cursorVisible == visible)
                     return;
@@ -2366,11 +2338,11 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
 
             public void Present()
             {
-                EnsureAlive();
+                Enter();
 
                 _style = _manager.ApplyDecorations(_hwnd, _style, _decorated, _resizable);
                 _manager.UpdateWindowText(_hwnd, _title);
-                _manager.UpdateWindowSize(_hwnd, _style, _width, _height);
+                _manager.UpdateWindowSize(_hwnd, _style, DpiAwareness, _width, _height);
 
                 if (_visible)
                 {
@@ -2399,7 +2371,7 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                 if (_disposed)
                     return false;
 
-                IntPtr child = _manager.CreateSurfaceWindow(_hwnd, _dpiAwareness, x, y, width, height);
+                IntPtr child = _manager.CreateSurfaceWindow(_hwnd, DpiAwareness, x, y, width, height);
                 if (child == IntPtr.Zero)
                     return false;
 
@@ -2414,7 +2386,7 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
 
                 if (_overlay == IntPtr.Zero)
                 {
-                    _overlay = _manager.CreateOverlayWindow(_hwnd, _dpiAwareness);
+                    _overlay = _manager.CreateOverlayWindow(_hwnd, DpiAwareness);
                     if (_overlay == IntPtr.Zero)
                         return;
                 }
@@ -2425,6 +2397,7 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                 pixels[..(width * height)].CopyTo(new Span<uint>((void*)_overlayPixels.Bits, width * height));
                 _overlayX = x;
                 _overlayY = y;
+                EnterDpiAwareness();
                 PlaceOverlay();
             }
 
@@ -2481,8 +2454,11 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
 
                 public void SetBounds(int x, int y, int width, int height)
                 {
-                    if (_hwnd != IntPtr.Zero)
-                        SetWindowPos(_hwnd, IntPtr.Zero, x, y, Math.Max(width, 0), Math.Max(height, 0), SWP_NOZORDER | SWP_NOACTIVATE);
+                    if (_hwnd == IntPtr.Zero)
+                        return;
+
+                    _parent.EnterDpiAwareness();
+                    SetWindowPos(_hwnd, IntPtr.Zero, x, y, Math.Max(width, 0), Math.Max(height, 0), SWP_NOZORDER | SWP_NOACTIVATE);
                 }
 
                 public void Dispose()
@@ -2715,11 +2691,17 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                     HostEventQueue.Enqueue(WM_SIZE, sizeType, lParam, _guestWindow);
             }
 
-            private void EnsureAlive()
+            // The GUI thread is left in the DPI awareness of the window it handled last, and what it asks the host about a window is in
+            // the pixels of that awareness. So each member enters its own first. A window procedure is in it already.
+            private void Enter()
             {
                 if (_disposed)
                     throw new ObjectDisposedException(nameof(WindowsWindow));
+
+                EnterDpiAwareness();
             }
+
+            private void EnterDpiAwareness() => HostDisplayMetrics.EnterWindowDpiContext(DpiAwareness);
         }
 
         [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
@@ -2958,9 +2940,6 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
         [DllImport("user32.dll", SetLastError = true)]
         [return: MarshalAs(UnmanagedType.Bool)]
         private static extern bool AdjustWindowRectExForDpi(ref RECT lpRect, uint dwStyle, [MarshalAs(UnmanagedType.Bool)] bool bMenu, uint dwExStyle, uint dpi);
-
-        [DllImport("user32.dll")]
-        private static extern IntPtr SetThreadDpiAwarenessContext(IntPtr dpiContext);
 
         [DllImport("user32.dll")]
         private static extern uint GetDpiForWindow(IntPtr hWnd);

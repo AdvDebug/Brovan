@@ -7,7 +7,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
     {
         public NTSTATUS Handle(BinaryEmulator Instance)
         {
-            Instance.SetRawSyscallReturn(Win32kDpi.GetEffectiveDpi(Instance));
+            Instance.SetRawSyscallReturn(HostDisplayMetrics.SystemDpi);
             return NTSTATUS.STATUS_SUCCESS;
         }
     }

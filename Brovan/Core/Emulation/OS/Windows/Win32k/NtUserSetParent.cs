@@ -25,6 +25,9 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 return NTSTATUS.STATUS_SUCCESS;
             }
 
+            if (Win32kDpi.GivesContext(NewParent) && NewParent.DpiContext != Window.DpiContext)
+                return Win32kHelper.FailWithError(Instance, Win32kHelper.ERROR_INVALID_STATE);
+
             ulong Previous = Window.ParentHwnd;
             if (!Instance.WinHelper.ReparentWindow(Window, NewParent))
             {

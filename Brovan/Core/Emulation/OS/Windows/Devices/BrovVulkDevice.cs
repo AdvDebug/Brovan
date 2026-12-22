@@ -173,7 +173,6 @@ namespace Brovan.Core.Emulation.OS.Windows
                 GenState.Parks.ApplyFinished(GenState);
                 int Result;
                 uint Failing = Id;
-                IntPtr PreviousDpiContext = HostDisplayMetrics.EnterWindowDpiContext(Instance.GuestDpiAwareness);
                 try
                 {
                     if (Id == BatchId || Id == BrovVulkGenDispatch.PostedBatchId)
@@ -205,7 +204,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 finally
                 {
                     GenState.Parks.EndCommand();
-                    HostDisplayMetrics.LeaveWindowDpiContext(PreviousDpiContext);
+                    GenState.LeaveWindowDpi();
                 }
 
                 // A park that fails answers as a poll does, so the guest keeps polling.

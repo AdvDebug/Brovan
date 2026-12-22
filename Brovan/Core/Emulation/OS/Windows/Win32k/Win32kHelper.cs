@@ -196,6 +196,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         internal const uint ERROR_ACCESS_DENIED = 5;
         internal const uint ERROR_GEN_FAILURE = 31;
         internal const uint ERROR_INVALID_PARAMETER = 87;
+        internal const uint ERROR_INVALID_STATE = 5023;
         internal const uint ERROR_MR_MID_NOT_FOUND = 317;
         internal const uint ERROR_NOT_FOUND = 1168;
         internal const uint ERROR_INVALID_FLAGS = 1004;
@@ -424,14 +425,13 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             public ulong StockBitmap;
             public readonly ulong[] StockObjects = new ulong[StockObjectCount];
             public readonly ulong[] UnawareStockObjects = new ulong[StockObjectCount];
-            public ulong SystemGuiFont;
-            public ulong GdiSharedMemory;
             public ulong DisplaySurfaceBitmap;
             public ulong NextDeviceContext = FirstDeviceContextHandle;
             public ulong CaptureWindow;
             public bool QuitPosted;
             public ulong QuitExitCode;
 
+            // The pointer, its clip and its warps are in real pixels.
             public int CursorScreenX;
             public int CursorScreenY;
 
@@ -448,10 +448,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             public int CursorShowCount;
             public bool CursorHidden;
             public bool CursorClipped;
-            public int ClipLeft;
-            public int ClipTop;
-            public int ClipRight;
-            public int ClipBottom;
+            public GdiClipRect CursorClip;
             public bool CursorHiddenWhileTyping;
             public bool HostFocused = true;
 
@@ -951,6 +948,25 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             Position.Flags = BinaryPrimitives.ReadUInt32LittleEndian(Geometry.Slice(0x10));
         }
 
+        // NT: TransformSWPCoords.
+        internal static void ConvertWindowPos(BinaryEmulator Instance, WinWindow Window, ref Win32kDeferredWindowPos Position)
+        {
+            uint From = Win32kDpi.GetThreadContext(Instance);
+            if (Win32kDpi.HaveSamePixels(From, Window.DpiContext))
+                return;
+
+            if ((Position.Flags & (SwpNoMove | SwpNoSize)) == 0 && Window.ParentHwnd == 0)
+            {
+                GdiClipRect Rect = Win32kDpi.ConvertRect(MakeRect(Position.X, Position.Y, (uint)Math.Max(Position.Width, 0), (uint)Math.Max(Position.Height, 0)),
+                    From, Window.DpiContext);
+                (Position.X, Position.Y, Position.Width, Position.Height) = (Rect.Left, Rect.Top, Rect.Right - Rect.Left, Rect.Bottom - Rect.Top);
+                return;
+            }
+
+            Win32kDpi.ConvertPoint(ref Position.X, ref Position.Y, From, Window.DpiContext);
+            Win32kDpi.ConvertPoint(ref Position.Width, ref Position.Height, From, Window.DpiContext);
+        }
+
         // NT: xxxCalcValidRects and xxxSendChangedMsgs skip what did not change.
         private static bool FinishWindowPos(BinaryEmulator Instance, WinWindow Window, WinWindowPosChange Change)
         {
@@ -1082,7 +1098,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             Change.Position = Position;
             Change.CalculatedClient = Parameters;
             WriteWindowProcCallbackArguments(Instance, ArgumentBuffer, Window.Hwnd, Window.WndProc, WM_NCCALCSIZE, 1, Parameters);
-            return Instance.WinHelper.EnterUserCallback(Callback, WindowProcCallbackIndex, ArgumentBuffer, Change);
+            return Instance.WinHelper.EnterUserCallback(Callback, WindowProcCallbackIndex, ArgumentBuffer, Change, Window: Window);
         }
 
         internal static bool SendCalculateClient(BinaryEmulator Instance, WinWindow Window, WinWindowCreation Creation)
@@ -1096,7 +1112,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 return false;
 
             WriteWindowProcCallbackArguments(Instance, ArgumentBuffer, Window.Hwnd, Window.WndProc, WM_NCCALCSIZE, 0, Creation.CalculatedClient);
-            return Instance.WinHelper.EnterUserCallback(Callback, WindowProcCallbackIndex, ArgumentBuffer, Creation);
+            return Instance.WinHelper.EnterUserCallback(Callback, WindowProcCallbackIndex, ArgumentBuffer, Creation, Window: Window);
         }
 
         private static void TakeCalculatedClient(BinaryEmulator Instance, WinWindow Window, WinWindowPosChange Change)
@@ -1177,7 +1193,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
             WriteWindowProcCallbackArguments(Instance, ArgumentBuffer, Window.Hwnd, Window.WndProc, Message, 0, WindowPos);
             return Instance.WinHelper.EnterUserCallback(Callback, WindowProcCallbackIndex, ArgumentBuffer, Change, SyscallRetryRip,
-                DeferredSyscallResult: DeferredSyscallResult);
+                DeferredSyscallResult: DeferredSyscallResult, Window: Window);
         }
 
         internal static bool IsOwnedByCurrentThread(BinaryEmulator Instance, WinWindow Window)
@@ -1963,7 +1979,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         {
             Win32kFont Font = ResolveDcFontObject(Instance, Hdc);
             if (Font == null)
-                return Instance.WinHelper.EnsureDefaultTextFont();
+                return Instance.WinHelper.EnsureDefaultTextFont(Win32kDpi.GetDpi(Win32kDpi.GetThreadContext(Instance)));
 
             if (Font.HostFont == IntPtr.Zero)
                 Font.HostFont = Instance.WinHelper.CreateHostFont(Font.Description);
@@ -2679,9 +2695,9 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             }
 
             int SystemGuiFontHeight = (int)((DefaultGuiFontPoints * SystemDpi + 36) / 72);
-            State.SystemGuiFont = CreateGuiFont(Instance, SystemGuiFontHeight, Stock: true);
+            ulong SystemGuiFont = CreateGuiFont(Instance, SystemGuiFontHeight, Stock: true);
             Unaware[DefaultGuiFontIndex] = SystemDpi == HostDisplayMetrics.DefaultDpi
-                ? State.SystemGuiFont
+                ? SystemGuiFont
                 : CreateGuiFont(Instance, (int)((SystemGuiFontHeight * HostDisplayMetrics.DefaultDpi + SystemDpi / 2) / SystemDpi), Stock: false);
 
             Handles[DefaultPaletteIndex] = Instance.WinHelper.AllocateGdiHandle(PaletteHandleType, Stock: true);
@@ -2689,27 +2705,13 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
             Handles[StockBitmapIndex] = EnsureStockBitmap(Instance);
 
-            State.GdiSharedMemory = SharedMemory;
             Instance._emulator.WriteMemory(SharedMemory + GdiSharedUnawareStockObjectsOffset, MemoryMarshal.AsBytes(Unaware.AsSpan()));
 
             if (LargeFonts && SystemDpi % 24 == 0 && (SystemDpi - LargeFontsDpi) / 24 < GdiSharedGuiFontPlateaus)
-                Instance._emulator.WriteMemory(SharedMemory + GdiSharedGuiFontPlateauOffset + (SystemDpi - LargeFontsDpi) / 24 * 8, State.SystemGuiFont, 8);
+                Instance._emulator.WriteMemory(SharedMemory + GdiSharedGuiFontPlateauOffset + (SystemDpi - LargeFontsDpi) / 24 * 8, SystemGuiFont, 8);
 
-            PublishGuiStockFont(Instance);
-        }
-
-        // SERVERINFO reports the session DPI according to process awareness.
-        internal static void PublishGuiStockFont(BinaryEmulator Instance)
-        {
-            Win32kState State = GetState(Instance);
-            if (State.GdiSharedMemory == 0)
-                return;
-
-            ulong[] Handles = State.StockObjects;
-            Handles[DefaultGuiFontIndex] = Win32kDpi.GetEffectiveDpi(Instance) == HostDisplayMetrics.SystemDpi
-                ? State.SystemGuiFont
-                : State.UnawareStockObjects[DefaultGuiFontIndex];
-            Instance._emulator.WriteMemory(State.GdiSharedMemory + GdiSharedStockObjectsOffset, MemoryMarshal.AsBytes(Handles.AsSpan()));
+            Handles[DefaultGuiFontIndex] = SystemGuiFont;
+            Instance._emulator.WriteMemory(SharedMemory + GdiSharedStockObjectsOffset, MemoryMarshal.AsBytes(Handles.AsSpan()));
         }
 
         private static ulong CreateGuiFont(BinaryEmulator Instance, int Pixels, bool Stock)
@@ -2732,7 +2734,8 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         {
             Win32kState State = GetState(Instance);
             ulong Unaware = State.UnawareStockObjects[SystemFontIndex];
-            return Unaware != 0 && Win32kDpi.GetEffectiveDpi(Instance) != HostDisplayMetrics.SystemDpi ? Unaware : State.StockObjects[SystemFontIndex];
+            bool IsUnaware = Win32kDpi.GetAwareness(Win32kDpi.GetThreadContext(Instance)) == Win32kDpi.AwarenessUnaware;
+            return IsUnaware && Unaware != 0 ? Unaware : State.StockObjects[SystemFontIndex];
         }
 
         // Every DC starts on this, so a caller that selects its own bitmap has one to select back.
@@ -5477,6 +5480,28 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             };
         }
 
+        // NT: TransformMessageBetweenCoordinateSpaces. A message that leaves the calling thread, or is posted, gets its point in the pixels
+        // of the window. Messages that point to a structure are not converted.
+        internal static void ConvertMessagePoint(BinaryEmulator Instance, WinWindow Window, uint Message, ref ulong LParam)
+        {
+            uint From = Win32kDpi.GetThreadContext(Instance);
+            if (!CarriesPoint(Message, LParam) || Win32kDpi.HaveSamePixels(From, Window.DpiContext))
+                return;
+
+            int X = (short)(LParam & 0xFFFF);
+            int Y = (short)((LParam >> 16) & 0xFFFF);
+            Win32kDpi.ConvertPoint(ref X, ref Y, From, Window.DpiContext);
+            LParam = unchecked((ulong)(int)HostEventQueue.MakeLParam(X, Y));
+        }
+
+        private static bool CarriesPoint(uint Message, ulong LParam) => Message switch
+        {
+            WM_MOVE or WM_CONTEXTMENU or WM_NCHITTEST => true,
+            WM_SYSCOMMAND => (LParam >> 16 & 0xFFFF) != 0,
+            MouseTrack.WM_MOUSEHOVER or MouseTrack.WM_NCMOUSEHOVER => true,
+            _ => IsNonClientMouse(Message) || (Message >= WM_MOUSEMOVE && Message <= WM_MOUSEHWHEEL),
+        };
+
         internal static bool PostThreadMessage(BinaryEmulator Instance, uint TargetThreadId, uint Message, ulong WParam, ulong LParam)
         {
             return PostMessage(Instance, GetState(Instance), 0, Message, WParam, LParam, TargetThreadId);
@@ -5897,7 +5922,8 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
                 ulong Root = Instance.WinHelper.GetRootWindow(Instance.WinHelper.GetWindow(Input.Hwnd))?.Hwnd ?? 0;
                 WinWindow Under = TopLevelFromPoint(Instance, Input.X, Input.Y);
-                if (Under == null || Under.Hwnd == Root || (Under.Style & WindowStyleDisabled) != 0 || !IsInGuestFrame(Instance, Under, Input.X, Input.Y))
+                (int X, int Y) = PointIn(Under, Input.X, Input.Y);
+                if (Under == null || Under.Hwnd == Root || (Under.Style & WindowStyleDisabled) != 0 || !IsInGuestFrame(Instance, Under, X, Y))
                 {
                     RemoveMessageAt(State, Index);
                     State.Track.PointerLeft(Instance, Root);
@@ -5905,8 +5931,8 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 }
 
                 GetClientScreenOrigin(Instance, Under.Hwnd, out int Left, out int Top);
-                ulong LParam = HostEventQueue.MakeLParam(Input.X - Left, Input.Y - Top);
-                ulong Target = ResolveInputTarget(Instance, Under.Hwnd, Input.Message, ref LParam);
+                ulong LParam = HostEventQueue.MakeLParam(X - Left, Y - Top);
+                ulong Target = ResolveInputTarget(Instance, Under.Hwnd, Input.Message, Input.X, Input.Y, ref LParam);
                 bool AsksHit = HasOwnHitTest(Instance, Under.Hwnd, Input.Message);
                 RemoveMessageAt(State, Index, new Win32kMessage(Target, Input.Message, Input.WParam, LParam, Input.Time, Input.X, Input.Y, IsInput: true,
                     AsksHit: AsksHit, Serial: AsksHit ? ++State.LastInputSerial : 0, ExtraInfo: Input.ExtraInfo));
@@ -5943,6 +5969,8 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
         private static ulong GetInputCapture(BinaryEmulator Instance, in Win32kMessage Input, WinWindow Window)
             => Input.IsInput && Window != null && IsPointerInput(Input.Message) ? GetCaptureOfThread(Instance, Window.OwnerThreadId) : 0;
+
+        private static bool IsWheel(uint Message) => Message is WM_MOUSEWHEEL or WM_MOUSEHWHEEL;
 
         private static bool IsPointerInput(uint Message) => Message >= WM_MOUSEMOVE && Message <= WM_XBUTTONUP && Message != WM_MOUSEWHEEL;
 
@@ -6104,17 +6132,18 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
         private static Win32kMessage ApplyHit(BinaryEmulator Instance, in Win32kMessage Message, ulong Hwnd, uint Hit)
         {
+            (int X, int Y) = PointIn(Instance.WinHelper.GetWindow(Hwnd), Message.X, Message.Y);
             if (Hit == HtClient)
             {
                 GetClientScreenOrigin(Instance, Hwnd, out int Left, out int Top);
-                return new Win32kMessage(Hwnd, Message.Message, Message.WParam, HostEventQueue.MakeLParam(Message.X - Left, Message.Y - Top), Message.Time,
+                return new Win32kMessage(Hwnd, Message.Message, Message.WParam, HostEventQueue.MakeLParam(X - Left, Y - Top), Message.Time,
                     Message.X, Message.Y, IsInput: true, Serial: Message.Serial, ExtraInfo: Message.ExtraInfo);
             }
 
             // The high word of an X button message names the button.
             bool NamesButton = Message.Message is WM_XBUTTONDOWN or WM_XBUTTONUP;
             return new Win32kMessage(Hwnd, Message.Message - NonClientMouseDelta, (NamesButton ? Message.WParam & 0xFFFF0000 : 0) | (ushort)Hit,
-                HostEventQueue.MakeLParam(Message.X, Message.Y), Message.Time, Message.X, Message.Y, IsInput: true, Serial: Message.Serial,
+                HostEventQueue.MakeLParam(X, Y), Message.Time, Message.X, Message.Y, IsInput: true, Serial: Message.Serial,
                 ExtraInfo: Message.ExtraInfo);
         }
 
@@ -6419,6 +6448,10 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 WParam = VkPacket;
             }
 
+            int X = Message.X;
+            int Y = Message.Y;
+            Win32kDpi.ConvertPoint(ref X, ref Y, Win32kDpi.ContextPerMonitor, Win32kDpi.GetThreadContext(Instance, Reader));
+
             Span<byte> Buffer = Instance.WinHelper.Shared.GetSpan((ulong)Size);
             Buffer.Clear();
             if (Wide)
@@ -6428,8 +6461,8 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 BinaryPrimitives.WriteUInt64LittleEndian(Buffer.Slice(0x10, 8), WParam);
                 BinaryPrimitives.WriteUInt64LittleEndian(Buffer.Slice(0x18, 8), Message.LParam);
                 BinaryPrimitives.WriteUInt32LittleEndian(Buffer.Slice(0x20, 4), Message.Time);
-                BinaryPrimitives.WriteInt32LittleEndian(Buffer.Slice(0x24, 4), Message.X);
-                BinaryPrimitives.WriteInt32LittleEndian(Buffer.Slice(0x28, 4), Message.Y);
+                BinaryPrimitives.WriteInt32LittleEndian(Buffer.Slice(0x24, 4), X);
+                BinaryPrimitives.WriteInt32LittleEndian(Buffer.Slice(0x28, 4), Y);
             }
             else
             {
@@ -6438,8 +6471,8 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 BinaryPrimitives.WriteUInt32LittleEndian(Buffer.Slice(0x08, 4), (uint)WParam);
                 BinaryPrimitives.WriteUInt32LittleEndian(Buffer.Slice(0x0C, 4), (uint)Message.LParam);
                 BinaryPrimitives.WriteUInt32LittleEndian(Buffer.Slice(0x10, 4), Message.Time);
-                BinaryPrimitives.WriteInt32LittleEndian(Buffer.Slice(0x14, 4), Message.X);
-                BinaryPrimitives.WriteInt32LittleEndian(Buffer.Slice(0x18, 4), Message.Y);
+                BinaryPrimitives.WriteInt32LittleEndian(Buffer.Slice(0x14, 4), X);
+                BinaryPrimitives.WriteInt32LittleEndian(Buffer.Slice(0x18, 4), Y);
             }
 
             if (!Instance.WriteMemory(Address, Buffer.Slice(0, Size)))
@@ -6977,7 +7010,8 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                     return;
                 }
 
-                ulong Target = ResolveInputTarget(Instance, Root, Message, ref LParam);
+                (int X, int Y) = IsWheel(Message) ? HostPointOnScreen(Instance, Root, in Event) : (State.CursorScreenX, State.CursorScreenY);
+                ulong Target = ResolveInputTarget(Instance, Root, Message, X, Y, ref LParam);
                 PostInput(Instance, State, Target, Message, WParam, LParam, in Event, !Event.Outside && HasOwnHitTest(Instance, Root, Message));
 
                 if (State.MouseInPointer && (!Event.Outside || GetCaptureWindow(Instance) != 0))
@@ -6989,15 +7023,15 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         // point (CMouseProcessor::ProcessMouseWheel). A disabled window under the point takes none.
         private static bool TryRouteScreenPointer(BinaryEmulator Instance, in HostEventQueue.HostEvent Event, ref ulong Root)
         {
-            bool Wheel = Event.Message == WM_MOUSEWHEEL || Event.Message == WM_MOUSEHWHEEL;
-            ulong Capture = Wheel ? 0 : GetCaptureWindow(Instance);
+            ulong Capture = IsWheel(Event.Message) ? 0 : GetCaptureWindow(Instance);
             if (Capture != 0 && Instance.WinHelper.GetRootWindow(Instance.WinHelper.GetWindow(Capture)) is WinWindow CaptureRoot)
             {
                 Root = CaptureRoot.Hwnd;
                 return true;
             }
 
-            WinWindow Hit = TopLevelFromPoint(Instance, (short)(Event.LParam & 0xFFFF), (short)((Event.LParam >> 16) & 0xFFFF));
+            (int X, int Y) = HostPointOnScreen(Instance, Root, in Event);
+            WinWindow Hit = TopLevelFromPoint(Instance, X, Y);
             if (Hit == null)
             {
                 ulong Foreground = Instance.WinHelper.GetForegroundWindow();
@@ -7018,19 +7052,27 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         // the area it shows, the client area and the non-client area the guest draws.
         private static ulong TrackHostPointer(BinaryEmulator Instance, Win32kState State, ulong Root, in HostEventQueue.HostEvent Event)
         {
-            GetClientOrigin(Instance, Instance.WinHelper.GetWindow(Root), out int GuestX, out int GuestY);
             (State.CursorScreenX, State.CursorScreenY) = HostPointOnScreen(Instance, Root, in Event);
-            return HostEventQueue.MakeLParam(State.CursorScreenX - GuestX, State.CursorScreenY - GuestY);
+            (int X, int Y) = PointInClient(Instance, Instance.WinHelper.GetWindow(Root), State.CursorScreenX, State.CursorScreenY);
+            return HostEventQueue.MakeLParam(X, Y);
         }
 
+        // The host gives a point in the pixels of the window it came through. Injected input has real pixels.
         private static (int X, int Y) HostPointOnScreen(BinaryEmulator Instance, ulong Root, in HostEventQueue.HostEvent Event)
         {
             int OriginX = Event.OriginX;
             int OriginY = Event.OriginY;
-            if (!Event.HasOrigin)
+
+            // A wheel message has the point on the screen.
+            if (!Event.HasOrigin && !IsWheel(Event.Message))
                 GetContentOrigin(Instance, Instance.WinHelper.GetWindow(Root), out OriginX, out OriginY);
 
-            return ((short)(Event.LParam & 0xFFFF) + OriginX, (short)((Event.LParam >> 16) & 0xFFFF) + OriginY);
+            int X = (short)(Event.LParam & 0xFFFF) + OriginX;
+            int Y = (short)((Event.LParam >> 16) & 0xFFFF) + OriginY;
+            WinWindow Through = Event.Injected ? null : Instance.WinHelper.GetWindow(Event.Window != 0 ? Event.Window : Root);
+            if (Through != null)
+                Win32kDpi.ConvertPoint(ref X, ref Y, Through.DpiContext, Win32kDpi.ContextPerMonitor);
+            return (X, Y);
         }
 
         // NT posts non-client mouse messages with the hit code and the screen point. Only the menu bar has a handler, so a
@@ -7044,12 +7086,13 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             if (Window == null || Window.ParentHwnd != 0 || Window.OwnFrame != null)
                 return false;
 
-            uint Hit = FindNCHit(Instance, Window, State.CursorScreenX, State.CursorScreenY);
-            if (Hit == HtClient || Hit == HtNowhere && !IsInGuestFrame(Instance, Window, State.CursorScreenX, State.CursorScreenY))
+            (int X, int Y) = PointIn(Window, State.CursorScreenX, State.CursorScreenY);
+            uint Hit = FindNCHit(Instance, Window, X, Y);
+            if (Hit == HtClient || Hit == HtNowhere && !IsInGuestFrame(Instance, Window, X, Y))
                 return false;
 
             if (Hit == HtMenu)
-                PostMessage(Instance, Root, Message - NonClientMouseDelta, Hit, HostEventQueue.MakeLParam(State.CursorScreenX, State.CursorScreenY));
+                PostMessage(Instance, Root, Message - NonClientMouseDelta, Hit, HostEventQueue.MakeLParam(X, Y));
 
             return true;
         }
@@ -7305,7 +7348,8 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             State.PointerFlags = Flags;
 
             ulong PointerWParam = PointerIdMouse | ((ulong)(ushort)(Flags & 0xFFFF) << 16);
-            ulong PointerLParam = (ulong)(uint)((State.PointerScreenY << 16) | (State.PointerScreenX & 0xFFFF));
+            (int X, int Y) = PointIn(Instance.WinHelper.GetWindow(Target), State.PointerScreenX, State.PointerScreenY);
+            ulong PointerLParam = HostEventQueue.MakeLParam(X, Y);
             PostInput(Instance, State, Target, PointerMessage, PointerWParam, PointerLParam, in Event, AsksHit: false);
         }
 
@@ -7315,6 +7359,12 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             if (PointerId != PointerIdMouse || Buffer.Length < 0x60)
                 return false;
 
+            // NT: EditionDoPointerDPITransforms. The point stays in real pixels for a window that is per monitor aware.
+            int X = State.PointerScreenX;
+            int Y = State.PointerScreenY;
+            if (Instance.WinHelper.GetWindow(State.PointerTargetHwnd) is { } Target && Win32kDpi.GetAwareness(Target.DpiContext) != Win32kDpi.AwarenessPerMonitor)
+                Win32kDpi.ConvertPoint(ref X, ref Y, Win32kDpi.ContextPerMonitor, Win32kDpi.GetThreadContext(Instance));
+
             Buffer.Slice(0, 0x60).Clear();
             BinaryPrimitives.WriteUInt32LittleEndian(Buffer.Slice(0x00, 4), PointerTypeMouse);
             BinaryPrimitives.WriteUInt32LittleEndian(Buffer.Slice(0x04, 4), PointerIdMouse);
@@ -7322,10 +7372,10 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             BinaryPrimitives.WriteUInt32LittleEndian(Buffer.Slice(0x0C, 4), State.PointerFlags);
             BinaryPrimitives.WriteUInt64LittleEndian(Buffer.Slice(0x10, 8), Win32kRawInput.GetDevice(0).Handle);
             BinaryPrimitives.WriteUInt64LittleEndian(Buffer.Slice(0x18, 8), State.PointerTargetHwnd);
-            BinaryPrimitives.WriteInt32LittleEndian(Buffer.Slice(0x20, 4), State.PointerScreenX);
-            BinaryPrimitives.WriteInt32LittleEndian(Buffer.Slice(0x24, 4), State.PointerScreenY);
-            BinaryPrimitives.WriteInt32LittleEndian(Buffer.Slice(0x30, 4), State.PointerScreenX);
-            BinaryPrimitives.WriteInt32LittleEndian(Buffer.Slice(0x34, 4), State.PointerScreenY);
+            BinaryPrimitives.WriteInt32LittleEndian(Buffer.Slice(0x20, 4), X);
+            BinaryPrimitives.WriteInt32LittleEndian(Buffer.Slice(0x24, 4), Y);
+            BinaryPrimitives.WriteInt32LittleEndian(Buffer.Slice(0x30, 4), X);
+            BinaryPrimitives.WriteInt32LittleEndian(Buffer.Slice(0x34, 4), Y);
             BinaryPrimitives.WriteUInt32LittleEndian(Buffer.Slice(0x40, 4), Instance.WinHelper.KuserSharedData.CurrentTickCount);
             BinaryPrimitives.WriteUInt32LittleEndian(Buffer.Slice(0x44, 4), 1);
             BinaryPrimitives.WriteUInt64LittleEndian(Buffer.Slice(0x50, 8), Instance.GetEmulatedPerformanceCounter());
@@ -7575,8 +7625,8 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
         private static void ReleaseHeldButtons(BinaryEmulator Instance, Win32kState State, ulong Foreground)
         {
-            GetClientOrigin(Instance, Instance.WinHelper.GetWindow(Foreground), out int OriginX, out int OriginY);
-            ulong Position = HostEventQueue.MakeLParam(State.CursorScreenX - OriginX, State.CursorScreenY - OriginY);
+            (int X, int Y) = PointInClient(Instance, Instance.WinHelper.GetWindow(Foreground), State.CursorScreenX, State.CursorScreenY);
+            ulong Position = HostEventQueue.MakeLParam(X, Y);
 
             for (int i = 0; i < MouseButtonReleases.Length; i++)
             {
@@ -7589,7 +7639,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 ulong WParam = Message == WM_XBUTTONUP ? (ulong)(Vk - VkXButton1 + 1) << 16 : 0;
                 ulong LParam = Position;
                 if (Win32kRawInput.DeliverHostEvent(Instance, Foreground, Message, WParam, LParam))
-                    PostRelease(Instance, State, ResolveInputTarget(Instance, Foreground, Message, ref LParam), Message, WParam, LParam);
+                    PostRelease(Instance, State, ResolveInputTarget(Instance, Foreground, Message, State.CursorScreenX, State.CursorScreenY, ref LParam), Message, WParam, LParam);
             }
         }
 
@@ -7626,12 +7676,13 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
                 ulong LParam = ReleaseLParam;
                 if (Win32kRawInput.DeliverHostEvent(Instance, Foreground, Message, (ulong)Vk, LParam))
-                    PostRelease(Instance, State, ResolveInputTarget(Instance, Foreground, Message, ref LParam), Message, (ulong)Vk, LParam);
+                    PostRelease(Instance, State, ResolveInputTarget(Instance, Foreground, Message, 0, 0, ref LParam), Message, (ulong)Vk, LParam);
             }
         }
 
         // Wheel coordinates are in screen space. Other mouse coordinates are relative to Root.
-        private static ulong ResolveInputTarget(BinaryEmulator Instance, ulong Root, uint Message, ref ulong LParam)
+        // ScreenX and ScreenY are the pointer in real pixels. LParam has it in the client area of Root, and gets it in the one of the target.
+        private static ulong ResolveInputTarget(BinaryEmulator Instance, ulong Root, uint Message, int ScreenX, int ScreenY, ref ulong LParam)
         {
             if (Message >= WM_KEYDOWN && Message <= WM_SYSCHAR)
             {
@@ -7640,10 +7691,12 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             }
 
             // NT routes wheel input to the hovered window, even during capture.
-            if (Message == WM_MOUSEWHEEL || Message == WM_MOUSEHWHEEL)
+            if (IsWheel(Message))
             {
+                (ScreenX, ScreenY) = PointIn(Instance.WinHelper.GetWindow(Root), ScreenX, ScreenY);
+                LParam = HostEventQueue.MakeLParam(ScreenX, ScreenY);
                 GetClientScreenOrigin(Instance, Root, out int OriginX, out int OriginY);
-                return ChildFromPoint(Instance, Root, (short)(LParam & 0xFFFF) - OriginX, (short)((LParam >> 16) & 0xFFFF) - OriginY, 0);
+                return ChildFromPoint(Instance, Root, ScreenX - OriginX, ScreenY - OriginY, 0);
             }
 
             // NT sends every button to the capture window, or else to the window under the point (ProcessMouseButton).
@@ -7661,11 +7714,9 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             if (Target == Root)
                 return Root;
 
-            GetClientScreenOrigin(Instance, Root, out int RootX, out int RootY);
+            (ScreenX, ScreenY) = PointIn(Instance.WinHelper.GetWindow(Target), ScreenX, ScreenY);
             GetClientScreenOrigin(Instance, Target, out int TargetX, out int TargetY);
-            int ClientX = X + RootX - TargetX;
-            int ClientY = Y + RootY - TargetY;
-            LParam = HostEventQueue.MakeLParam(ClientX, ClientY);
+            LParam = HostEventQueue.MakeLParam(ScreenX - TargetX, ScreenY - TargetY);
             return Target;
         }
 
@@ -7948,7 +7999,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 if ((Window.Style & WindowStyleThickFrame) == 0)
                     return HtBorder;
 
-                int Corner = WinSysHelper.ScaleMetric(FrameCaption, Win32kDpi.GetEffectiveDpi(Instance));
+                int Corner = WinSysHelper.ScaleMetric(FrameCaption, Win32kDpi.GetDpi(Window.DpiContext));
                 uint Row = Y < Corner ? 3u : Y >= Height - Corner ? 6u : 0u;
                 uint Column = X < Corner ? 1u : X >= Width - Corner ? 2u : 0u;
                 return HtLeft - 1 + Row + Column;
@@ -7989,7 +8040,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         {
             GetOuterFrame(Instance, Window, out int Border, out int Caption);
             if ((Window.ExStyle & WindowExStyleClientEdge) != 0)
-                Border += WinSysHelper.ScaleMetric(FrameEdge, Win32kDpi.GetEffectiveDpi(Instance));
+                Border += WinSysHelper.ScaleMetric(FrameEdge, Win32kDpi.GetDpi(Window.DpiContext));
 
             Left = Border;
             Top = Border + Caption + Win32kMenu.GetBarHeight(Window);
@@ -8052,7 +8103,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         {
             uint Style = Window.Style;
             uint ExStyle = Window.ExStyle;
-            uint Dpi = Win32kDpi.GetEffectiveDpi(Instance);
+            uint Dpi = Win32kDpi.GetDpi(Window.DpiContext);
 
             Border = 0;
             if ((ExStyle & (WindowExStyleStaticEdge | WindowExStyleDlgModalFrame)) == WindowExStyleStaticEdge)
@@ -8083,7 +8134,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             if (Width <= 0 || Height <= 0)
                 return;
 
-            uint Dpi = Win32kDpi.GetEffectiveDpi(Instance);
+            uint Dpi = Win32kDpi.GetDpi(Window.DpiContext);
             int BarHeight = WinSysHelper.ScaleDpiMetric(WinSysHelper.DpiMetricHScrollHeight, Dpi);
             if ((Window.Style & WindowStyleHScroll) != 0 && Height > BarHeight)
                 Horizontal = BarHeight;
@@ -8116,7 +8167,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
             uint Style = Window.Style;
             uint ExStyle = Window.ExStyle;
-            uint Dpi = Win32kDpi.GetEffectiveDpi(Instance);
+            uint Dpi = Win32kDpi.GetDpi(Window.DpiContext);
             ulong Hdc = CreateDeviceContext(Instance, Window.Hwnd, true);
             if (Hdc == 0)
                 return;
@@ -8552,7 +8603,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             if (Half <= 0 || CrossEnd <= CrossStart)
                 return;
 
-            uint Dpi = Win32kDpi.GetEffectiveDpi(Instance);
+            uint Dpi = Win32kDpi.GetDpi(Window.DpiContext);
             int ArrowMetric = WinSysHelper.ScaleDpiMetric(Vertical ? WinSysHelper.DpiMetricVScrollArrow : WinSysHelper.DpiMetricHScrollArrow, Dpi);
             int Arrow = Math.Min(Half, ArrowMetric);
             int UpArrow = Start + Arrow;
@@ -8712,7 +8763,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             return null;
         }
 
-        // NT parks a minimized window at -32000, so no point is in it.
+        // X and Y are real pixels. NT parks a minimized window at -32000, so no point is in it.
         private static bool ContainsPoint(BinaryEmulator Instance, WinWindow Window, int X, int Y)
         {
             if (Window == null || Window.Destroyed || !Window.Visible || (Window.Style & WindowStyleMinimize) != 0
@@ -8721,6 +8772,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 return false;
             }
 
+            (X, Y) = PointIn(Window, X, Y);
             GetAbsoluteWindowPosition(Instance, Window, out int Left, out int Top);
             return X >= Left && Y >= Top && X < Left + (int)Window.Width && Y < Top + (int)Window.Height && IsInShape(Window, X - Left, Y - Top);
         }
@@ -8954,7 +9006,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         private static bool IsUseDefault(int Value) => Value == UseDefault || Value == UseDefault16;
 
         // NT xxxCreateWindowEx and SetTiledRect. Overlapped windows cascade over 3/4 of the work area, others get 0.
-        internal static void ResolveDefaultPlacement(BinaryEmulator Instance, uint Style, ref int X, ref int Y, ref int Cx, ref int Cy)
+        internal static void ResolveDefaultPlacement(BinaryEmulator Instance, uint Style, uint Context, ref int X, ref int Y, ref int Cx, ref int Cy)
         {
             bool DefaultPosition = IsUseDefault(X);
             bool DefaultSize = IsUseDefault(Cx);
@@ -8968,19 +9020,19 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 return;
             }
 
-            Win32kDpi.GetWorkArea(Instance, out int Left, out int Top, out int Right, out int Bottom);
+            GdiClipRect Work = Win32kDpi.GetWorkArea(Context);
 
             // NT: the arrange setting is ARW_BOTTOMLEFT | ARW_HIDE, so the minimized row is kept free at the bottom.
-            Bottom -= WinSysHelper.MinimizedHeight(HostDisplayMetrics.SystemDpi);
+            Work.Bottom -= WinSysHelper.MinimizedHeight(HostDisplayMetrics.SystemDpi);
 
-            uint Dpi = Win32kDpi.GetEffectiveDpi(Instance);
+            uint Dpi = Win32kDpi.GetDpi(Context);
             int StepX = WinSysHelper.ScaleDpiMetric(WinSysHelper.DpiMetricCaptionWidth, Dpi)
                 + WinSysHelper.ScaleDpiMetric(WinSysHelper.DpiMetricFrameWidth, Dpi);
             int StepY = WinSysHelper.ScaleDpiMetric(WinSysHelper.DpiMetricCaptionHeight, Dpi)
                 + WinSysHelper.ScaleDpiMetric(WinSysHelper.DpiMetricFrameHeight, Dpi);
 
-            int Width = Right - Left;
-            int Height = Bottom - Top;
+            int Width = Work.Right - Work.Left;
+            int Height = Work.Bottom - Work.Top;
             int Tile = ++Instance.WinHelper.TiledWindowCount;
             int OffsetX = StepX * Tile;
             int OffsetY = StepY * Tile;
@@ -8991,8 +9043,8 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 OffsetY = StepY;
             }
 
-            int TileLeft = Left + OffsetX;
-            int TileTop = Top + OffsetY;
+            int TileLeft = Work.Left + OffsetX;
+            int TileTop = Work.Top + OffsetY;
             int TileRight = TileLeft + (3 * Width + 2) / 4;
             int TileBottom = TileTop + (3 * Height + 2) / 4;
 
@@ -9016,12 +9068,11 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             if (!DefaultPosition)
                 return;
 
-            int MonitorRight = Win32kDpi.GetScreenWidth(Instance);
-            int MonitorBottom = Win32kDpi.GetScreenHeight(Instance);
-            int Over = X + Cx - MonitorRight;
+            GdiClipRect Screen = Win32kDpi.GetScreenRect(Context);
+            int Over = X + Cx - Screen.Right;
             if (Over > 0)
                 X = Math.Max(X - Over, 0);
-            Over = Y + Cy - MonitorBottom;
+            Over = Y + Cy - Screen.Bottom;
             if (Over > 0)
                 Y = Math.Max(Y - Over, 0);
         }
@@ -9036,7 +9087,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
             // NT: one system cursor, which also moves over other programs.
             Win32kState State = GetState(Instance);
-            if (!HasPointerWarp(State) && Win32kDpi.TryGetHostCursorPosition(Instance, out int HostX, out int HostY))
+            if (!HasPointerWarp(State) && HostDisplayMetrics.TryGetCursorPosition(out int HostX, out int HostY))
             {
                 State.CursorScreenX = HostX;
                 State.CursorScreenY = HostY;
@@ -9046,14 +9097,11 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             Y = State.CursorScreenY;
         }
 
-        internal static void SetCursorClip(BinaryEmulator Instance, int Left, int Top, int Right, int Bottom)
+        internal static void SetCursorClip(BinaryEmulator Instance, uint Context, in GdiClipRect Rect)
         {
             Win32kState State = GetState(Instance);
             State.CursorClipped = true;
-            State.ClipLeft = Math.Min(Left, Right);
-            State.ClipTop = Math.Min(Top, Bottom);
-            State.ClipRight = Math.Max(Left, Right);
-            State.ClipBottom = Math.Max(Top, Bottom);
+            State.CursorClip = Win32kDpi.ConvertRect(OrderRect(Rect.Left, Rect.Top, Rect.Right, Rect.Bottom), Context, Win32kDpi.ContextPerMonitor);
             ApplyHostCursorClip(Instance, State);
         }
 
@@ -9076,22 +9124,31 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 return;
             }
 
+            GdiClipRect Clip = Foreground == null ? State.CursorClip
+                : Win32kDpi.ConvertRect(State.CursorClip, Win32kDpi.ContextPerMonitor, Foreground.DpiContext);
             GetClientOrigin(Instance, Foreground, out int OriginX, out int OriginY);
-
-            Instance.WinHelper.SetHostCursorClip(Hwnd, true,
-                State.ClipLeft - OriginX,
-                State.ClipTop - OriginY,
-                State.ClipRight - OriginX,
-                State.ClipBottom - OriginY);
+            Instance.WinHelper.SetHostCursorClip(Hwnd, true, Clip.Left - OriginX, Clip.Top - OriginY, Clip.Right - OriginX, Clip.Bottom - OriginY);
         }
 
-        internal static bool TryGetCursorClip(BinaryEmulator Instance, out int Left, out int Top, out int Right, out int Bottom)
+        // The pointer in the pixels of a window. Without a window it stays in real pixels.
+        internal static (int X, int Y) PointIn(WinWindow Window, int X, int Y)
+        {
+            if (Window != null)
+                Win32kDpi.ConvertPoint(ref X, ref Y, Win32kDpi.ContextPerMonitor, Window.DpiContext);
+            return (X, Y);
+        }
+
+        internal static (int X, int Y) PointInClient(BinaryEmulator Instance, WinWindow Window, int X, int Y)
+        {
+            (X, Y) = PointIn(Window, X, Y);
+            GetClientOrigin(Instance, Window, out int OriginX, out int OriginY);
+            return (X - OriginX, Y - OriginY);
+        }
+
+        internal static bool TryGetCursorClip(BinaryEmulator Instance, uint Context, out GdiClipRect Clip)
         {
             Win32kState State = GetState(Instance);
-            Left = State.ClipLeft;
-            Top = State.ClipTop;
-            Right = State.ClipRight;
-            Bottom = State.ClipBottom;
+            Clip = Win32kDpi.ConvertRect(State.CursorClip, Win32kDpi.ContextPerMonitor, Context);
             return State.CursorClipped;
         }
 
@@ -9104,16 +9161,14 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         private static void WarpPointer(BinaryEmulator Instance, int X, int Y, bool Injected)
         {
             WinWindow Foreground = Instance.WinHelper.GetForegroundOrTopVisibleWindow();
-            GetClientOrigin(Instance, Foreground, out int OriginX, out int OriginY);
-            int ClientX = X - OriginX;
-            int ClientY = Y - OriginY;
+            (int ClientX, int ClientY) = PointInClient(Instance, Foreground, X, Y);
 
             Win32kState State = GetState(Instance);
             State.CursorScreenX = X;
             State.CursorScreenY = Y;
 
             // A host without a pointer moves nothing and reports nothing.
-            if (Win32kDpi.TryGetHostCursorPosition(Instance, out _, out _))
+            if (HostDisplayMetrics.TryGetCursorPosition(out _, out _))
                 NotePointerWarp(State, X, Y, Injected);
 
             Instance.WinHelper.WarpHostCursor(Foreground?.Hwnd ?? 0, ClientX, ClientY);
@@ -10432,7 +10487,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
             WriteWindowProcCallbackArguments(Instance, ArgumentBuffer, Hwnd, WndProc, Message, WParam, LParam);
             return Instance.WinHelper.EnterUserCallback(Callback, WindowProcCallbackIndex, ArgumentBuffer, Continuation, SyscallRetryRip,
-                DeferredSyscallResult, ReceivedSend);
+                DeferredSyscallResult, ReceivedSend, Instance.WinHelper.GetWindow(Hwnd));
         }
 
         // NT: xxxUpdateWindow2. A window paints before its children, top of the z-order first. A null window is the desktop.
@@ -10590,7 +10645,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 return false;
 
             WriteWindowProcCallbackArguments(Instance, ArgumentBuffer, Window.Hwnd, Window.WndProc, Message, 0, CreateStruct);
-            return Instance.WinHelper.EnterUserCallback(Callback, WindowProcCallbackIndex, ArgumentBuffer, Creation);
+            return Instance.WinHelper.EnterUserCallback(Callback, WindowProcCallbackIndex, ArgumentBuffer, Creation, Window: Window);
         }
 
         internal static bool SendWindowDestroyMessage(BinaryEmulator Instance, WinWindow Window, uint Message, WinWindowDestruction Destruction)
@@ -10599,7 +10654,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 return false;
 
             WriteWindowProcCallbackArguments(Instance, ArgumentBuffer, Window.Hwnd, Window.WndProc, Message, 0, 0);
-            return Instance.WinHelper.EnterUserCallback(Callback, WindowProcCallbackIndex, ArgumentBuffer, Destruction);
+            return Instance.WinHelper.EnterUserCallback(Callback, WindowProcCallbackIndex, ArgumentBuffer, Destruction, Window: Window);
         }
 
         private static bool TryBeginWindowProcCallback(BinaryEmulator Instance, ulong WndProc, out ulong Callback, out ulong ArgumentBuffer)

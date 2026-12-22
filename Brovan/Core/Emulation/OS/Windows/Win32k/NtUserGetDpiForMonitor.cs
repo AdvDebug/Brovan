@@ -18,7 +18,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 return NTSTATUS.STATUS_SUCCESS;
             }
 
-            uint Dpi = Win32kDpi.GetMonitorDpi(Instance, DpiType);
+            uint Dpi = Win32kDpi.GetMonitorDpi(Win32kDpi.GetThreadContext(Instance), DpiType);
 
             if (DpiXPtr != 0 && Instance.IsRegionMapped(DpiXPtr, 4))
                 Instance._emulator.WriteMemory(DpiXPtr, Dpi, 4);

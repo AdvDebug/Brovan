@@ -169,8 +169,8 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
             (int X, int Y) = HostPointOnScreen(Instance, Root, in Event);
 
-            // A scaled host rounds the point.
-            int Slack = HostDisplayMetrics.VirtualizesUnawareWindows ? 1 : 0;
+            // A scaled host rounds the point to a pixel of the window, which is several real ones.
+            int Slack = HostDisplayMetrics.VirtualizesUnawareWindows ? (int)((HostDisplayMetrics.SystemDpi + HostDisplayMetrics.DefaultDpi - 1) / HostDisplayMetrics.DefaultDpi) : 0;
             int Position = 0;
             int Reached = 0;
             PointerWarp Last = default;
@@ -191,16 +191,14 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
         private static void MoveInjectedPointer(BinaryEmulator Instance, Win32kState State, int X, int Y, uint Flags, in InjectedOrigin Origin)
         {
-            if (!Instance.WinHelper.TryGetPrimaryMonitorRect(out int Left, out int Top, out int Right, out int Bottom))
-                return;
-
+            GdiClipRect Screen = Win32kDpi.GetScreenRect(Win32kDpi.ContextPerMonitor);
             int FromX = State.CursorScreenX;
             int FromY = State.CursorScreenY;
             if ((Flags & MouseFlagAbsolute) != 0)
             {
                 // NT: CMouseProcessor::GetMouseCoordinateAbsolute, with 32-bit products.
-                X = unchecked(X * (Right - Left)) / 0x10000 + ((Flags & MouseFlagVirtualDesk) != 0 ? Left : 0);
-                Y = unchecked(Y * (Bottom - Top)) / 0x10000 + ((Flags & MouseFlagVirtualDesk) != 0 ? Top : 0);
+                X = unchecked(X * Screen.Right) / 0x10000;
+                Y = unchecked(Y * Screen.Bottom) / 0x10000;
             }
             else
             {
@@ -208,13 +206,13 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 Y = unchecked(FromY + Y);
             }
 
-            if (TryGetCursorClip(Instance, out int ClipLeft, out int ClipTop, out int ClipRight, out int ClipBottom) && ClipRight > ClipLeft && ClipBottom > ClipTop)
+            if (State.CursorClipped && !IsEmpty(State.CursorClip))
             {
-                X = Math.Clamp(X, ClipLeft, ClipRight - 1);
-                Y = Math.Clamp(Y, ClipTop, ClipBottom - 1);
+                X = Math.Clamp(X, State.CursorClip.Left, State.CursorClip.Right - 1);
+                Y = Math.Clamp(Y, State.CursorClip.Top, State.CursorClip.Bottom - 1);
             }
 
-            WarpPointer(Instance, Math.Clamp(X, Left, Right - 1), Math.Clamp(Y, Top, Bottom - 1), Injected: true);
+            WarpPointer(Instance, Math.Clamp(X, 0, Screen.Right - 1), Math.Clamp(Y, 0, Screen.Bottom - 1), Injected: true);
             if (State.CursorScreenX == FromX && State.CursorScreenY == FromY)
                 return;
 
@@ -247,8 +245,8 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             // The travel of the move went out as raw input before.
             if (Message == WM_MOUSEMOVE)
             {
-                GetClientOrigin(Instance, Window, out int OriginX, out int OriginY);
-                Win32kRawInput.ResetPointerBaseline(Instance, State.CursorScreenX - OriginX, State.CursorScreenY - OriginY);
+                (int X, int Y) = PointInClient(Instance, Window, State.CursorScreenX, State.CursorScreenY);
+                Win32kRawInput.ResetPointerBaseline(Instance, X, Y);
             }
 
             bool Present = false;

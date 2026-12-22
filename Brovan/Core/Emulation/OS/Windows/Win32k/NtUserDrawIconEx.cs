@@ -37,7 +37,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             // NT: the icon height counts the mask twice.
             int SourceWidth = Icon.Width;
             int SourceHeight = Icon.Height / 2;
-            uint Dpi = Win32kDpi.GetEffectiveDpi(Instance);
+            uint Dpi = Win32kDpi.GetDpi(Win32kDpi.GetThreadContext(Instance));
             if (Width == 0)
                 Width = (Flags & DiDefaultSize) != 0 ? WinSysHelper.ScaleDpiMetric(WinSysHelper.DpiMetricIconWidth, Dpi) : SourceWidth;
             if (Height == 0)

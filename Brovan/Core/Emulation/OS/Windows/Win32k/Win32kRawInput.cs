@@ -430,18 +430,15 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             if (Window == null)
                 return;
 
-            if (!Win32kHelper.TryGetCursorClip(Instance, out int Left, out int Top, out int Right, out int Bottom))
-                return;
-
-            if (Right - Left < 1 || Bottom - Top < 1)
+            if (!Win32kHelper.TryGetCursorClip(Instance, Window.DpiContext, out GdiClipRect Clip) || Win32kHelper.IsEmpty(Clip))
                 return;
 
             Win32kHelper.GetClientOrigin(Instance, Window, out int OriginX, out int OriginY);
             int ScreenX = State.PointerX + OriginX;
             int ScreenY = State.PointerY + OriginY;
 
-            int ClampedX = Math.Clamp(ScreenX, Left, Right - 1);
-            int ClampedY = Math.Clamp(ScreenY, Top, Bottom - 1);
+            int ClampedX = Math.Clamp(ScreenX, Clip.Left, Clip.Right - 1);
+            int ClampedY = Math.Clamp(ScreenY, Clip.Top, Clip.Bottom - 1);
 
             if (ClampedX == ScreenX && ClampedY == ScreenY)
                 return;

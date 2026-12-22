@@ -8,7 +8,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         {
             int X = unchecked((int)Instance.WinHelper.GetArg(0));
             int Y = unchecked((int)Instance.WinHelper.GetArg(1));
-
+            Win32kDpi.ConvertPoint(ref X, ref Y, Win32kDpi.GetThreadContext(Instance), Win32kDpi.ContextPerMonitor);
             Win32kHelper.SetCursorPosition(Instance, X, Y);
 
             Instance.SetLastWinError(0);

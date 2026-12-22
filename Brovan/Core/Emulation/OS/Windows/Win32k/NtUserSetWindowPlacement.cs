@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using Brovan.Core.Emulation.OS.SharedHelpers;
 using static Brovan.Core.Helpers.BinaryHelpers;
 
 namespace Brovan.Core.Emulation.OS.Windows.Win32k
@@ -26,10 +27,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
             uint Flags = BinaryPrimitives.ReadUInt32LittleEndian(Buffer.Slice(0x04, 4));
             uint ShowCommand = BinaryPrimitives.ReadUInt32LittleEndian(Buffer.Slice(0x08, 4));
-            int Left = BinaryPrimitives.ReadInt32LittleEndian(Buffer.Slice(0x1C, 4));
-            int Top = BinaryPrimitives.ReadInt32LittleEndian(Buffer.Slice(0x20, 4));
-            int Right = BinaryPrimitives.ReadInt32LittleEndian(Buffer.Slice(0x24, 4));
-            int Bottom = BinaryPrimitives.ReadInt32LittleEndian(Buffer.Slice(0x28, 4));
+            GdiClipRect Place = Win32kDpi.ConvertRect(Win32kHelper.ReadGuestRect(Buffer.Slice(0x1C)), Win32kDpi.GetThreadContext(Instance), Window.DpiContext);
 
             Instance.SetLastWinError(0);
             WinWindowShow Show = new WinWindowShow
@@ -48,16 +46,16 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 Win32kHelper.SetShowState(Window, true, false);
 
             if (Window.Minimized || Window.Maximized)
-                Window.NormalPlace = new WindowPlace(Left, Top, (uint)Math.Max(Right - Left, 0), (uint)Math.Max(Bottom - Top, 0));
+                Window.NormalPlace = new WindowPlace(Place.Left, Place.Top, (uint)Math.Max(Place.Right - Place.Left, 0), (uint)Math.Max(Place.Bottom - Place.Top, 0));
             else if (Win32kHelper.SendWindowPos(Instance, Window, new WinWindowPosChange
             {
                 Position = new Win32kHelper.Win32kDeferredWindowPos
                 {
                     Hwnd = Hwnd,
-                    X = Left,
-                    Y = Top,
-                    Width = Right - Left,
-                    Height = Bottom - Top,
+                    X = Place.Left,
+                    Y = Place.Top,
+                    Width = Place.Right - Place.Left,
+                    Height = Place.Bottom - Place.Top,
                     Flags = Win32kHelper.SwpNoZOrder | Win32kHelper.SwpNoActivate,
                 },
                 Then = Show,

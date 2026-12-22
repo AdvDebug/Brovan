@@ -128,6 +128,9 @@ namespace Brovan.Core.Emulation.OS.Windows
         [FieldOffset(0x08)]
         public ulong PrimaryMonitor;
 
+        [FieldOffset(0x10)]
+        public ulong FirstMonitor;
+
         [FieldOffset(0x18)]
         public int ScreenLeft;
 
@@ -159,7 +162,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         public ulong Reserved2;
 
         [FieldOffset(0x18)]
-        public uint Padding18;
+        public uint Flags;
 
         [FieldOffset(0x1C)]
         public int MonitorLeft;
@@ -3144,6 +3147,9 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         // Set for a window that a process of the system owns.
         internal WinProcess SystemProcess;
+
+        // NT: the window's own DPI awareness context. The position and size, the frame and the messages of the window are in its pixels.
+        internal uint DpiContext;
 
         // What MaterializeUserWindow last published. The window clip cache is rebuilt only when it changes.
         public WinWindowLayout PublishedLayout;

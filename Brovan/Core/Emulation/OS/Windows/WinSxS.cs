@@ -30,13 +30,15 @@ namespace Brovan.Core.Emulation.OS.Windows
         private const int DllRedirectionSize = 0x14;
         private const int PathSegmentSize = 0x08;
         private const int WindowClassRedirectionSize = 0x18;
+        private const int ApplicationSettingSize = 0x20;
 
         private const uint SectionCaseInsensitive = 1;
         private const uint HashAlgorithmNone = 0xFFFFFFFF;
         private const uint DllRedirectionSectionId = 2;
         private const uint WindowClassRedirectionSectionId = 3;
+        private const uint ApplicationSettingsSectionId = 10;
 
-        // Roster entry 1 is the root manifest.
+        private const int RootRosterIndex = 1;
         private const int FirstDependencyRosterIndex = 2;
 
         internal const ulong PebActivationContextData64 = 0x2F8;
@@ -81,6 +83,9 @@ namespace Brovan.Core.Emulation.OS.Windows
         };
 
         private const string AssemblyNamespace = "urn:schemas-microsoft-com:asm.v1";
+        private const string AssemblyNamespacePrefix = "urn:schemas-microsoft-com:asm.v";
+        private const string SettingsNamespacePrefix = "http://schemas.microsoft.com/SMI/";
+        private const string SettingsNamespaceSuffix = "/WindowsSettings";
         private const string CompatibilityNamespace = "urn:schemas-microsoft-com:compatibility.v1";
 
         // NT: SbSupportedOsList in kernel32 and sxs.
@@ -110,6 +115,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             public readonly List<AssemblyIdentity> Dependencies = new();
             public readonly List<string> Files = new();
             public readonly List<(string Name, bool Versioned, string Dll)> WindowClasses = new();
+            public readonly List<(string Namespace, string Name, string Value)> Settings = new();
         }
 
         internal readonly record struct ActivationContextRequest(byte HandleType, ulong FileHandle, ulong Handle, ulong Offset, ulong Size,
@@ -123,8 +129,8 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             if (!TryGetArchitecture(Request.ProcessorArchitecture, out BinaryArchitecture Architecture)
                 || !TryReadRequestManifest(Instance, Request, out byte[] Manifest)
-                || !TryResolveDependencies(Instance, Manifest, Architecture, true, out List<AssemblyManifest> Assemblies)
-                || !TryWriteActivationContext(Assemblies, out ReadOnlySpan<byte> Context))
+                || !TryResolveDependencies(Instance, Manifest, Architecture, true, out AssemblyManifest Root, out List<AssemblyManifest> Assemblies)
+                || !TryWriteActivationContext(Root, Assemblies, out ReadOnlySpan<byte> Context))
             {
                 if ((Instance.Settings.Flags & LogFlags.Issues) != 0)
                     Instance.TriggerEventMessage($"[!] Side by side: no activation context from a manifest of 0x{Request.Size:X} bytes.", LogFlags.Issues);
@@ -155,8 +161,8 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return 0;
 
             // Process startup tolerates missing assemblies that NT would reject.
-            if (!TryResolveDependencies(Instance, Manifest, Instance._binary.Architecture, false, out List<AssemblyManifest> Assemblies)
-                || Assemblies.Count == 0 || !TryWriteActivationContext(Assemblies, out ReadOnlySpan<byte> Data))
+            if (!TryResolveDependencies(Instance, Manifest, Instance._binary.Architecture, false, out AssemblyManifest Root, out List<AssemblyManifest> Assemblies)
+                || (Assemblies.Count == 0 && Root.Settings.Count == 0) || !TryWriteActivationContext(Root, Assemblies, out ReadOnlySpan<byte> Data))
                 return 0;
 
             ulong Address = Instance.WinHelper.MapUnnamedSectionView(Data, MemoryProtection.Read);
@@ -239,11 +245,10 @@ namespace Brovan.Core.Emulation.OS.Windows
         }
 
         private static bool TryResolveDependencies(BinaryEmulator Instance, byte[] Manifest, BinaryArchitecture Architecture,
-            bool RequireAll, out List<AssemblyManifest> Assemblies)
+            bool RequireAll, out AssemblyManifest Root, out List<AssemblyManifest> Assemblies)
         {
+            Root = new AssemblyManifest();
             Assemblies = new List<AssemblyManifest>();
-
-            AssemblyManifest Root = new AssemblyManifest();
             if (!TryParseManifest(Manifest, Root))
                 return false;
 
@@ -270,6 +275,8 @@ namespace Brovan.Core.Emulation.OS.Windows
 
                 bool InDependency = false;
                 bool Optional = false;
+                bool InApplication = false;
+                bool InSettings = false;
                 string File = null;
 
                 while (!Reader.EOF)
@@ -288,6 +295,19 @@ namespace Brovan.Core.Emulation.OS.Windows
                     {
                         if (Reader.Depth == 0 && Reader.IsEmptyElement)
                             return true;
+
+                        if (Reader.Depth == 1)
+                            InApplication = Reader.LocalName == "application" && IsAssemblyNamespace(Reader.NamespaceURI);
+                        else if (Reader.Depth == 2)
+                            InSettings = InApplication && Reader.LocalName == "windowsSettings" && IsAssemblyNamespace(Reader.NamespaceURI);
+                        else if (Reader.Depth == 3 && InSettings && IsSettingsNamespace(Reader.NamespaceURI))
+                        {
+                            (string Namespace, string Name) = (Reader.NamespaceURI, Reader.LocalName);
+                            string Value = Reader.ReadElementContentAsString();
+                            if (!string.IsNullOrWhiteSpace(Value))
+                                Content.Settings.Add((Namespace, Name, Value));
+                            continue;
+                        }
 
                         switch (Reader.LocalName)
                         {
@@ -343,6 +363,11 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             return false;
         }
+
+        private static bool IsAssemblyNamespace(string Namespace) => Namespace.StartsWith(AssemblyNamespacePrefix, StringComparison.Ordinal);
+
+        private static bool IsSettingsNamespace(string Namespace)
+            => Namespace.StartsWith(SettingsNamespacePrefix, StringComparison.Ordinal) && Namespace.EndsWith(SettingsNamespaceSuffix, StringComparison.Ordinal);
 
         private static bool TryResolveAssembly(BinaryEmulator Instance, AssemblyIdentity Identity, BinaryArchitecture Architecture,
             out AssemblyManifest Assembly, out bool NoStore)
@@ -430,7 +455,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             return true;
         }
 
-        private static bool TryWriteActivationContext(List<AssemblyManifest> Assemblies, out ReadOnlySpan<byte> Context)
+        private static bool TryWriteActivationContext(AssemblyManifest Root, List<AssemblyManifest> Assemblies, out ReadOnlySpan<byte> Context)
         {
             Context = default;
             ContextWriter Writer = new ContextWriter(MemoryBudget.ActivationContextBytes);
@@ -459,6 +484,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 {
                     DllRedirectionSectionId => TryWriteDllRedirectionSection(Writer, Assemblies),
                     WindowClassRedirectionSectionId => TryWriteWindowClassSection(Writer, Assemblies),
+                    ApplicationSettingsSectionId => TryWriteSettingsSection(Writer, Root.Settings),
                     _ => TryWriteEmptySection(Writer, Id == 4u || Id == 5u || Id == 6u || Id == 9u),
                 };
 
@@ -554,6 +580,36 @@ namespace Brovan.Core.Emulation.OS.Windows
                 Writer.Write32(Data + 0x14, (uint)(DllOffset - Base));
 
                 WriteStringEntry(Writer, Base, Index, KeyOffset, KeyBytes, Data, Writer.Length - Data, Entries[Index].Roster);
+            }
+
+            return true;
+        }
+
+        // ACTIVATION_CONTEXT_DATA_APPLICATION_SETTINGS. Its offsets use the entry data.
+        private static bool TryWriteSettingsSection(ContextWriter Writer, List<(string Namespace, string Name, string Value)> Settings)
+        {
+            if (!TryBeginStringSection(Writer, Settings.Count, out int Base))
+                return false;
+
+            for (int Index = 0; Index < Settings.Count; Index++)
+            {
+                (string Namespace, string Name, string Value) = Settings[Index];
+                if (!Writer.TryWriteString(Name, out int KeyOffset, out int KeyBytes)
+                    || !Writer.TryReserve(ApplicationSettingSize, out int Data)
+                    || !Writer.TryWriteString(Namespace, out int NamespaceOffset, out int NamespaceBytes)
+                    || !Writer.TryWriteString(Name, out int NameOffset, out int NameBytes)
+                    || !Writer.TryWriteString(Value, out int ValueOffset, out int ValueBytes))
+                    return false;
+
+                Writer.Write32(Data + 0x00, ApplicationSettingSize);
+                Writer.Write32(Data + 0x08, (uint)NamespaceBytes);
+                Writer.Write32(Data + 0x0C, (uint)(NamespaceOffset - Data));
+                Writer.Write32(Data + 0x10, (uint)NameBytes);
+                Writer.Write32(Data + 0x14, (uint)(NameOffset - Data));
+                Writer.Write32(Data + 0x18, (uint)ValueBytes);
+                Writer.Write32(Data + 0x1C, (uint)(ValueOffset - Data));
+
+                WriteStringEntry(Writer, Base, Index, KeyOffset, KeyBytes, Data, Writer.Length - Data, RootRosterIndex);
             }
 
             return true;

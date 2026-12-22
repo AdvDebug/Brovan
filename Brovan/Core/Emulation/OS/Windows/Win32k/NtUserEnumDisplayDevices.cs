@@ -54,7 +54,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 }
             }
 
-            if (!Instance.WinHelper.TryGetPrimaryMonitorRect(out _, out _, out _, out _))
+            if (Instance.WinHelper.GetPrimaryMonitorHandle() == 0)
                 return NTSTATUS.STATUS_UNSUCCESSFUL;
 
             AdapterIdentity Shown = null;

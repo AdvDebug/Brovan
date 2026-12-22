@@ -51,8 +51,6 @@ namespace Brovan.Core.Emulation
 
         LogFlags IGuestMemory.GuestLogFlags => Settings.Flags;
 
-        OS.SharedHelpers.DpiAwareness IGuestMemory.GuestDpiAwareness => Win32kDpi.GetHostAwareness(this);
-
         FrameStats IGuestMemory.Frames => Frames;
 
         bool IGuestMemory.ReadMemory(ulong Address, Span<byte> Destination) => ReadMemory(Address, Destination);
@@ -60,6 +58,13 @@ namespace Brovan.Core.Emulation
         IntPtr IGuestMemory.EnsureHostWindowHandle(ulong GuestHwnd, out object Hold) => WinHelper.EnsureHostWindowHandle(GuestHwnd, out Hold);
 
         void IGuestMemory.ReleaseHostWindowHold(object Hold) => WinHelper.ReleaseHostWindowHold(Hold);
+
+        OS.SharedHelpers.DpiAwareness IGuestMemory.GetHostWindowAwareness(object Hold) => Hold switch
+        {
+            OS.SharedHelpers.ITopLevelWindow Window => Window.DpiAwareness,
+            OS.SharedHelpers.IPresentationSurface Surface => Surface.Parent.DpiAwareness,
+            _ => Win32kDpi.GetHostAwareness(Win32kDpi.GetProcessContext(this)),
+        };
 
         IntPtr IGuestMemory.HostXcbConnection() => WinHelper.HostXcbConnection();
 

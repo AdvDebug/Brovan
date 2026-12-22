@@ -99,7 +99,8 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 ? ExStyle | Win32kHelper.WindowExStyleWindowEdge
                 : ExStyle & ~Win32kHelper.WindowExStyleWindowEdge;
 
-            Win32kHelper.ResolveDefaultPlacement(Instance, Style, ref x, ref y, ref width, ref height);
+            uint DpiContext = Win32kDpi.GetCreationContext(Instance, Child ? Instance.WinHelper.GetWindow(ParentHwnd) : null);
+            Win32kHelper.ResolveDefaultPlacement(Instance, Style, DpiContext, ref x, ref y, ref width, ref height);
 
             // NT ConstrainWindowSIZERECT.
             x = Math.Clamp(x, short.MinValue, short.MaxValue);
@@ -128,6 +129,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 OwnerThreadId = Instance.CurrentThread?.ThreadId ?? 0,
                 WndProc = WindowClass.WndProc,
                 ActivationContext = Instance.WinHelper.GetArg(16),
+                DpiContext = DpiContext,
                 WindowExtraBytes = WindowClass.WindowExtraBytes,
                 Dirty = true,
             };

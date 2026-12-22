@@ -244,14 +244,14 @@ namespace Brovan.Core.Emulation
 
         void TriggerEventMessage(string Message, LogFlags Flags);
 
-        OS.SharedHelpers.DpiAwareness GuestDpiAwareness { get; }
-
         FrameStats Frames { get; }
 
         // The hold keeps the host window for a guest surface until ReleaseHostWindowHold.
         IntPtr EnsureHostWindowHandle(ulong GuestHwnd, out object Hold);
 
         void ReleaseHostWindowHold(object Hold);
+
+        OS.SharedHelpers.DpiAwareness GetHostWindowAwareness(object Hold);
 
         IntPtr HostXcbConnection();
 
