@@ -3211,9 +3211,6 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 }
 
                 int First = Bands.Count;
-                if (First > MaxRegionRects)
-                    return null;
-
                 foreach (GdiClipRect Rect in Active)
                 {
                     if (Bands.Count > First && Rect.Left <= Bands[^1].Right)
@@ -3225,6 +3222,9 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 Span<GdiClipRect> All = CollectionsMarshal.AsSpan(Bands);
                 if (!ContinuesBand(All.Slice(Above, First - Above), All.Slice(First)))
                 {
+                    if (Bands.Count > MaxRegionRects)
+                        return null;
+
                     Above = First;
                     continue;
                 }
@@ -3235,7 +3235,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 Bands.RemoveRange(First, Bands.Count - First);
             }
 
-            return Bands.ToArray();
+            return Bands.Count > MaxRegionRects ? null : Bands.ToArray();
         }
 
         private static bool ContinuesBand(ReadOnlySpan<GdiClipRect> Above, ReadOnlySpan<GdiClipRect> Below)
@@ -3375,7 +3375,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                         }
 
                         if (Result.Count > MaxCombinedRects)
-                            return false;
+                            return FailCombination();
                     }
                     return true;
 
@@ -3413,10 +3413,16 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             {
                 SubtractRect(Rects, Cut);
                 if (Rects.Count > MaxCombinedRects)
-                    return false;
+                    return FailCombination();
             }
 
             return true;
+        }
+
+        private static bool FailCombination()
+        {
+            Utils.LogError($"[-] win32k: two regions that cross in more than {MaxCombinedRects} pieces are not combined.");
+            return false;
         }
 
         [ThreadStatic]
@@ -5614,6 +5620,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 bool AsksHit = HasOwnHitTest(Instance, Under.Hwnd, Input.Message);
                 RemoveMessageAt(State, Index, new Win32kMessage(Target, Input.Message, Input.WParam, LParam, Input.Time, Input.X, Input.Y, IsInput: true,
                     AsksHit: AsksHit, Serial: AsksHit ? ++State.LastInputSerial : 0));
+                Instance.NoteScanPost();
                 Instance.WakeSignal.Bump();
             }
         }

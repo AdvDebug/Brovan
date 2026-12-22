@@ -82,6 +82,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return;
 
             Volatile.Write(ref _wake, Instance.WakeSignal);
+            long Members = GuestSession.MemberChanges;
 
             lock (Sync)
             {
@@ -89,7 +90,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 if (_doorbells != null)
                 {
                     uint Value = Volatile.Read(ref *(uint*)Doorbell(Slot));
-                    if (!_rescan && Value == _seenDoorbell)
+                    if (!_rescan && Value == _seenDoorbell && Members == Volatile.Read(ref _servedMembers))
                         return;
 
                     _seenDoorbell = Value;
@@ -109,10 +110,9 @@ namespace Brovan.Core.Emulation.OS.Windows
             RemoteProcessRequests.Drain(Instance);
 
             // Both look for members that ended.
-            long Members = GuestSession.MemberChanges;
-            if (Again || Members != _servedMembers || !CanWait(AnySlot))
+            if (Again || Members != Volatile.Read(ref _servedMembers) || !CanWait(AnySlot))
             {
-                _servedMembers = Members;
+                Volatile.Write(ref _servedMembers, Members);
                 Instance.WinHelper?.Taken.ReleaseEnded(Instance);
                 Instance.WinHelper?.ForeignWindows.ReleaseEnded(Instance);
             }
@@ -136,7 +136,8 @@ namespace Brovan.Core.Emulation.OS.Windows
                     if (_doorbells == null)
                         return _unavailable;
 
-                    return _rescan || Volatile.Read(ref *(uint*)Doorbell(Slot)) != _seenDoorbell;
+                    return _rescan || Volatile.Read(ref *(uint*)Doorbell(Slot)) != _seenDoorbell
+                        || GuestSession.MemberChanges != Volatile.Read(ref _servedMembers);
                 }
             }
         }

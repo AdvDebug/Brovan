@@ -281,7 +281,8 @@ namespace Brovan.Core.Emulation.OS.Windows
             return true;
         }
 
-        // A request that ends hands the lock on. One that found nothing changed nothing for the others.
+        // A request that ends hands the lock on. One that found nothing changed nothing for the others, and two of them that
+        // told each other would never stop. A request that met its lock in that moment waits for the next full try.
         internal void UnlockRead(ulong Token, bool Ends)
         {
             if (Base == null || Disconnected)
@@ -337,6 +338,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return 0;
 
             int Copied = 0;
+            uint Before = Inbound.ReadField(SessionRing.ReadCursorField);
             while (Copied < Destination.Length)
             {
                 int Available = Inbound.Used();
@@ -372,10 +374,9 @@ namespace Brovan.Core.Emulation.OS.Windows
             }
 
             if (Copied != 0)
-            {
                 Inbound.WriteField(WaitingReadField, (uint)(Wanted - Copied));
+            if (Inbound.ReadField(SessionRing.ReadCursorField) != Before)
                 Announce(Inbound.Block + WriteWaitersField);
-            }
 
             More = Inbound.ReadField(SessionRing.WriteFrameRemainingField) != 0 || Inbound.Used() != 0;
             return Copied;
@@ -393,8 +394,9 @@ namespace Brovan.Core.Emulation.OS.Windows
             int Available = Inbound.Used();
             uint Cursor = Inbound.ReadField(SessionRing.ReadCursorField);
             uint Remaining = Inbound.ReadField(SessionRing.ReadFrameRemainingField);
+            bool Starts = Remaining == 0;
 
-            if (Remaining == 0)
+            if (Starts)
             {
                 if (Available < FrameHeaderBytes)
                     return false;
@@ -428,7 +430,8 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             Copied = Take;
             MessageLeft = Remaining - (uint)Take != 0;
-            Announce(Inbound.Block + WriteWaitersField);
+            if (Starts || Take > 0)
+                Announce(Inbound.Block + WriteWaitersField);
             return true;
         }
 
@@ -616,7 +619,8 @@ namespace Brovan.Core.Emulation.OS.Windows
             }
         }
 
-        private static void LeaveTransition(byte* At) => Volatile.Write(ref Unsafe.AsRef<ulong>(At + TransitionOwnerOffset), 0);
+        private static void LeaveTransition(byte* At)
+            => Interlocked.CompareExchange(ref Unsafe.AsRef<ulong>(At + TransitionOwnerOffset), 0, GuestSession.OwnHolder);
 
         // NT: a disconnected instance takes no client until its server listens again.
         internal bool Disconnect()

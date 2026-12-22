@@ -111,7 +111,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         {
             get
             {
-                if (Volatile.Read(ref EveryPass) != 0 || Volatile.Read(ref MissedRing) || IsFullTryDue)
+                if (Volatile.Read(ref EveryPass) != 0 || (Volatile.Read(ref MissedRing) && Volatile.Read(ref WaitForRing) != 0) || IsFullTryDue)
                     return true;
 
                 foreach (Watch Watched in Volatile.Read(ref Polled))
@@ -302,6 +302,19 @@ namespace Brovan.Core.Emulation.OS.Windows
                 Watched.Moved = false;
         }
 
+        // The request behind one that leaves without a result can go on, and no change of the source says so.
+        private void Abandon(BinaryEmulator Instance, int Index)
+        {
+            Watch Left = Pending[Index].Watched;
+            RemoveAt(Index);
+            if (Left?.Source is not { RingsDoorbell: true })
+                return;
+
+            Left.Moved = true;
+            Volatile.Write(ref MissedRing, true);
+            Instance.WakeSignal.Bump();
+        }
+
         // A zero IoStatusBlock matches every request on the file, and a negative thread id matches every thread.
         internal int Cancel(BinaryEmulator Instance, WinFile File, ulong IoStatusBlock, int ThreadId)
         {
@@ -318,7 +331,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 if (ThreadId >= 0 && Request.Io.ThreadId != ThreadId)
                     continue;
 
-                RemoveAt(i--);
+                Abandon(Instance, i--);
                 Request.End(NTSTATUS.STATUS_CANCELLED, 0);
                 Request.Report(Instance, true);
                 Cancelled++;
@@ -335,7 +348,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 if (Request.Io.ThreadId != ThreadId || WinSysHelper.CompletesToPort(in Request.Io))
                     continue;
 
-                RemoveAt(i--);
+                Abandon(Instance, i--);
                 Request.End(NTSTATUS.STATUS_CANCELLED, 0);
                 Request.Report(Instance, true);
             }

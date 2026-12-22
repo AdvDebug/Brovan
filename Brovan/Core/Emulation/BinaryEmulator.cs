@@ -531,15 +531,22 @@ namespace Brovan.Core.Emulation
         private uint _schedulerSlices;
         private ulong _schedulerPendingInstructions;
 
-        private const int IdleWaitBackstopMs = 50;
+        private const int IdleWaitBackstopMs = 1000;
+        private const int DeferredFreeBackstopMs = 50;
         private const int SweepIntervalMs = 1;
         internal const int SchedulerThreadStackSize = 4 * 1024 * 1024;
 
         private bool IdleWaitSkipped;
 
         private long ParkedEpoch;
+
+        // How long the last worker that parked would have slept alone.
+        private int ParkedSleepMs = SweepIntervalMs;
+
         // Spin count 0, so the wait blocks at once and the 1 ms tick stays on time while guest processors load the cores.
         private readonly ManualResetEventSlim SweepKick = new(false, 0);
+
+        private static readonly bool KeepsIdleTick = Environment.GetEnvironmentVariable("BROVAN_NO_IDLE_SLEEP") == "1";
 
         // An idle worker sleeps until a producer or the sweeper pulses it. The timeout is only a backstop
         // against a lost pulse.
@@ -558,17 +565,23 @@ namespace Brovan.Core.Emulation
             if (_emulator.HasDeferredFrees)
                 _emulator.CompleteDeferredFrees(false);
 
+            // Work that is due after the pass has nobody who wakes this process for it.
+            int SleepMs = KeepsIdleTick || Guest.HostWorkDue(this) ? SweepIntervalMs : Milliseconds;
             using (SchedulerLock.EnterScope())
             {
-                IdleWorkers++;
-                if (IdleWorkers == SmpWorkerCount)
+                if (!SchedulerExiting)
                 {
-                    ParkedEpoch = PassEpoch;
-                    SweepKick.Set();
-                }
+                    IdleWorkers++;
+                    if (IdleWorkers == SmpWorkerCount)
+                    {
+                        ParkedEpoch = PassEpoch;
+                        ParkedSleepMs = SleepMs;
+                        SweepKick.Set();
+                    }
 
-                SchedulerLock.WaitLeavingOthers(_rankedLocks, IdleWaitBackstopMs);
-                IdleWorkers--;
+                    SchedulerLock.WaitLeavingOthers(_rankedLocks, IdleWaitBackstopMs);
+                    IdleWorkers--;
+                }
             }
             LeaveQuiescentSpan();
         }
@@ -619,7 +632,7 @@ namespace Brovan.Core.Emulation
                     if (!_emulator.CompleteDeferredFrees(false))
                         return;
 
-                    _deferredFreesPassed.Wait(IdleWaitBackstopMs);
+                    _deferredFreesPassed.Wait(DeferredFreeBackstopMs);
                 }
             }
             finally
@@ -840,30 +853,34 @@ namespace Brovan.Core.Emulation
         }
 
         // Timed wakes have no producer, so one thread wakes an idle worker every SweepIntervalMs. While every
-        // worker is parked, a bump wakes one at once. A running worker serves its own bumps.
+        // worker is parked, a bump wakes one at once, and the next pass comes when the last one that parked asked for it.
+        // A worker that was just woken has to park again first. A running worker serves its own bumps.
         private void SweepLoop()
         {
             bool Pulse = true;
             while (!SchedulerExiting)
             {
-                bool AllIdle;
+                bool AllParked;
                 long Observed;
-                SweepKick.Reset();
+                int SleepMs;
                 using (SchedulerLock.EnterScope())
                 {
-                    if (Pulse && IdleWorkers != 0)
+                    SweepKick.Reset();
+                    bool Woken = Pulse && IdleWorkers != 0;
+                    if (Woken)
                     {
                         WakeIdleWorker();
                         ParkedEpoch = WakeSignal.Current;
                     }
 
-                    AllIdle = IdleWorkers == SmpWorkerCount;
+                    AllParked = !Woken && IdleWorkers == SmpWorkerCount;
                     Observed = ParkedEpoch;
+                    SleepMs = ParkedSleepMs;
                 }
 
-                if (AllIdle)
+                if (AllParked)
                 {
-                    WakeSignal.WaitPast(Observed, SweepIntervalMs);
+                    WakeSignal.WaitPast(Observed, SleepMs);
                     Pulse = true;
                 }
                 else
@@ -4320,8 +4337,12 @@ namespace Brovan.Core.Emulation
                             // session requests until its creator resumes or ends it. A slice on another worker can still make
                             // threads runnable, and a thread made ready since the dispatch runs on the next pass. A wait
                             // check that a scan deferred to its worker can also make one ready.
-                            if ((StartSuspendedApplied && !StartSuspendedReleased) || DispatchedThreads != 0 || DeferredWaitChecks != 0 || InQueue.Count != 0)
-                                WaitMs = InQueue.Count != 0 ? 0 : IdleWaitSliceMs;
+                            if (InQueue.Count != 0)
+                                WaitMs = 0;
+                            else if (DispatchedThreads != 0 || DeferredWaitChecks != 0)
+                                WaitMs = SweepIntervalMs;
+                            else if (StartSuspendedApplied && !StartSuspendedReleased)
+                                WaitMs = IdleWaitSliceMs;
                             else if (!HasLiveMlfqThread())
                             {
                                 MarkGuestEnded();
@@ -4382,7 +4403,7 @@ namespace Brovan.Core.Emulation
                             ReleaseDispatch(Self);
                             EnqueueMlfqThread(ImmaBeEmulatedOOO, ReadyQueues, InQueue, Levels, SchedulerTick);
                         }
-                        IdleWait(IdleWaitSliceMs, PassEpoch, PassHostEpoch);
+                        IdleWait(SweepIntervalMs, PassEpoch, PassHostEpoch);
 
                         // Every processor may have been busy with a dispatched thread only for the moment of the bind,
                         // so the next attempt looks for a victim again.

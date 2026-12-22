@@ -469,7 +469,10 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return;
 
             if (OwnsSlotLocked() && HasMailboxEpochLocked(_ownSlot))
+            {
                 FenceLocked(IncarnationAt(_ownSlot), FenceRetired);
+                AdvanceMembershipLocked();
+            }
 
             _retirePending = HasFenceIntentLocked(_ownSlot);
         }
@@ -1104,7 +1107,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         internal static long HostExitGeneration => Interlocked.Read(ref _hostExitGeneration);
 
-        // Moves when a member joins, leaves or ends.
+        // Moves when a member joins, leaves or ends, and when its mailbox closes.
         internal static long MemberChanges => unchecked((long)Volatile.Read(ref _observed).Epoch) + HostExitGeneration;
 
         internal static bool CanWake(int Ringer)
@@ -1873,7 +1876,10 @@ namespace Brovan.Core.Emulation.OS.Windows
 
                 // An exited row keeps its exit code, so only its mailbox is fenced.
                 if (State == SlotExited && HasMailboxEpochLocked(Index) && !IsSlotHolderAlive(Offset))
+                {
                     FenceLocked(IncarnationAt(Index), FenceDead);
+                    AdvanceMembershipLocked();
+                }
 
                 if (State != SlotLive)
                     continue;

@@ -227,7 +227,6 @@ namespace Brovan.Core.Emulation
 
         private readonly object _mmioLock = new();
         private readonly object _partitionLock = new();
-        private Thread _maintenanceThread;
 
         // WHP cannot end a run after a set number of instructions.
         private readonly SliceDeadlines _deadlines;
@@ -470,7 +469,7 @@ namespace Brovan.Core.Emulation
 
             _pool = new ProcessorPool(this);
             _gate = new GuestEntryGate(this, _pool);
-            _deadlines = new SliceDeadlines(_pool, processor => CancelRun((VirtualProcessor)processor), "WhpSliceDeadlines");
+            _deadlines = new SliceDeadlines(_pool, processor => CancelRun((VirtualProcessor)processor), "WhpSliceDeadlines", RefreshMmioBackedRegions);
             _paging = new GuestPaging(this, _gate, _mappedPages, WhpConstants.InternalPageTableBase);
             FreeSite freeSite = new FreeSite(this);
             _frees = new BackingFrees<BackingAllocation>(_backings, freeSite);
@@ -964,7 +963,6 @@ namespace Brovan.Core.Emulation
             }
 
             RefreshTrappedPages();
-            EnsureMaintenanceThread();
             _error = WhpErrors.Ok;
             return true;
         }
@@ -980,7 +978,7 @@ namespace Brovan.Core.Emulation
             }
         }
 
-        // The maintenance thread writes through these cached pages, so they must not outlive a remap or an unmap.
+        // The slice sweep writes through these cached pages, so they must not outlive a remap or an unmap.
         private void RefreshMmioHostPages(ulong address, ulong size)
         {
             if (_mmioRegions.Count == 0) return;
@@ -1015,44 +1013,6 @@ namespace Brovan.Core.Emulation
                 ulong offset = (ulong)i * WhpConstants.PageSize;
                 int chunk = (int)Math.Min(WhpConstants.PageSize, region.Size - offset);
                 region.ReadCallback(offset, new Span<byte>((void*)hostPage, chunk));
-            }
-        }
-
-        // MMIO regions are refreshed from a 1 ms sleep loop, which the default 15.6 ms system timer
-        // would stretch to 16 ms; the request is per process and released with the partition.
-        private const uint MaintenanceTimerPeriodMs = 1;
-
-        private void EnsureMaintenanceThread()
-        {
-            if (Volatile.Read(ref _maintenanceThread) != null)
-                return;
-
-            lock (_partitionLock)
-            {
-                if (_maintenanceThread != null)
-                    return;
-
-                WhpNative.timeBeginPeriod(MaintenanceTimerPeriodMs);
-                _maintenanceThread = new Thread(MaintenanceLoop)
-                {
-                    IsBackground = true,
-                    Name = "WhpMaintenance"
-                };
-                _maintenanceThread.Start();
-            }
-        }
-
-        private void MaintenanceLoop()
-        {
-            while (!Disposed && !Disposing)
-            {
-                lock (_mmioLock)
-                {
-                    for (int i = 0; i < _mmioRegions.Count; i++)
-                        RefreshMmioRegion(_mmioRegions[i]);
-                }
-
-                Thread.Sleep(1);
             }
         }
 
@@ -1471,8 +1431,7 @@ namespace Brovan.Core.Emulation
 
             long SliceGeneration = SliceDeadlines.BeginSlice(vp);
 
-            if (count != 0)
-                _deadlines.Arm(vp);
+            _deadlines.Arm(vp, bounded: count != 0);
 
             if (vp.SingleStepRequested)
             {
@@ -1813,9 +1772,6 @@ namespace Brovan.Core.Emulation
             try
             {
                 RemoveHooks();
-
-                if (_maintenanceThread != null)
-                    WhpNative.timeEndPeriod(MaintenanceTimerPeriodMs);
 
                 lock (_partitionLock)
                 {

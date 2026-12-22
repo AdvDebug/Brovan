@@ -17,15 +17,18 @@ namespace Brovan.Core.Emulation
         private readonly ProcessorPool _pool;
         private readonly Action<GuestProcessor> _expire;
         private readonly string _threadName;
+        private readonly Action? _sweep;
         private readonly object _sync = new();
         private Thread? _thread;
         private int _armed;
         private bool _idle;
         private bool _disposed;
 
-        // An expiry between runs must still cancel the next run of that slice.
-        public SliceDeadlines(ProcessorPool pool, Action<GuestProcessor> expire, string threadName)
+        // An expiry between runs must still cancel the next run of that slice. The sweep action runs every millisecond while a
+        // processor is armed.
+        public SliceDeadlines(ProcessorPool pool, Action<GuestProcessor> expire, string threadName, Action? sweep = null)
         {
+            _sweep = sweep;
             _pool = pool;
             _expire = expire;
             _threadName = threadName;
@@ -34,10 +37,11 @@ namespace Brovan.Core.Emulation
         // Slice generations keep a late expiry from ending a later slice.
         public static long BeginSlice(GuestProcessor processor) => Interlocked.Increment(ref processor.SliceGeneration);
 
-        public void Arm(GuestProcessor processor)
+        // A run without a bound is armed too, so that it is swept.
+        public void Arm(GuestProcessor processor, bool bounded = true)
         {
             EnsureThread();
-            long deadline = Stopwatch.GetTimestamp() + (Stopwatch.Frequency * BoundedSliceMilliseconds) / 1000;
+            long deadline = bounded ? Stopwatch.GetTimestamp() + (Stopwatch.Frequency * BoundedSliceMilliseconds) / 1000 : long.MaxValue;
             Volatile.Write(ref processor.SliceDeadlineTimestamp, deadline);
             WakeIfIdle();
         }
@@ -104,6 +108,7 @@ namespace Brovan.Core.Emulation
             {
                 Interlocked.Exchange(ref _armed, 0);
                 emptySweeps = Sweep() ? 0 : emptySweeps + 1;
+                _sweep?.Invoke();
                 if (emptySweeps < IdleAfterEmptySweeps)
                 {
                     if (Volatile.Read(ref _disposed))
