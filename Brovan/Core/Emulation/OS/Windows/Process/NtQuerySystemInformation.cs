@@ -79,8 +79,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                             long CurrentTime = Instance.GetEmulatedSystemTimeFileTimeUtc();
                             long TimeZoneBias = CurrentTimeZoneBias(Instance, out uint TimeZoneId);
 
-                            long UPtime100ns = Instance.EmulatedTickCount64 * 10000;
-                            long BootTime = CurrentTime - UPtime100ns;
+                            long BootTime = CurrentTime - (long)Instance.WinHelper.KuserSharedData.CurrentInterruptTime;
 
                             Span<byte> Buffer = Instance.WinHelper.Shared.GetSpan(FullSize);
                             Buffer.Clear();

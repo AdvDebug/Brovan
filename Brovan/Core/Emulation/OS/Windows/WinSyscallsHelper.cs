@@ -8468,8 +8468,8 @@ namespace Brovan.Core.Emulation.OS.Windows
         public long GetNextVerticalBlankTick()
         {
             const long CountsPerTick = KuserSharedDataManager.QpcFrequency / 1000;
-            GetVerticalBlankClock(out _, out long Period, out long LastVerticalBlank);
-            return (LastVerticalBlank + Period + CountsPerTick - 1) / CountsPerTick;
+            GetVerticalBlankClock(out long Now, out long Period, out long LastVerticalBlank);
+            return (Emulator.ElapsedPerformanceCounts + LastVerticalBlank + Period - Now + CountsPerTick - 1) / CountsPerTick;
         }
 
         internal static long GetLastVerticalBlank(long Now, long Period) => Now - Now % Period;

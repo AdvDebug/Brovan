@@ -626,8 +626,6 @@ namespace Brovan.Core.Emulation.OS.Windows
         private IntPtr KuserPage;
         private IntPtr SharedPagePointer;
 
-        private ulong BaseInterruptTime;
-
         /// <summary>
         /// Guest address of the reference timestamp page ntdll reads through
         /// <c>RtlpHypervisorSharedUserVa</c>, or zero when the guest has to use the syscall.
@@ -658,10 +656,16 @@ namespace Brovan.Core.Emulation.OS.Windows
         private const long SharedPageReanchorTicks = 1000;
         private const long SharedPageBackwardTicks = 100000;
 
+        // A host that is preempted between its reads of the two clocks would anchor the page too far ahead.
+        private const long SharedPageReadTicks = 500;
+
         private ulong _sharedPageScale;
         private ulong _sharedPageOffset;
-        private uint _sharedPageSequence = 1;
-        private bool _sharedPageAnchored;
+        private uint _sharedPageSequence;
+
+        // The counter of a processor that has not run yet stands still, and the rates of the two clocks differ a little.
+        private const long SharedPageRefreshMs = 16;
+        private long _sharedPageRefreshTick;
 
         private ulong SharedPageScale
         {
@@ -674,29 +678,49 @@ namespace Brovan.Core.Emulation.OS.Windows
                 _sharedPageScale = Emulator._emulator.TimestampCounterIsEmulated || Frequency == 0
                     ? SharedPageMultiplier
                     : (ulong)((((UInt128)(ulong)QpcFrequency) << 64) / Frequency);
+
+                // NTP slews the Linux clock against the TSC, so a page that runs a little slow is mostly corrected forward.
+                if (!GeneralHelper.IsWindows && !Emulator._emulator.TimestampCounterIsEmulated)
+                    _sharedPageScale -= _sharedPageScale >> 13;
                 return _sharedPageScale;
             }
         }
 
-        private void RefreshSharedPageOffset()
+        private void RefreshSharedPageIfDue()
+        {
+            if (SharedPagePointer == IntPtr.Zero || !SharedPageIsDue)
+                return;
+
+            using RankedLock.Scope ClockScope = ClockLock.EnterScope();
+            if (SharedPageIsDue && TryRefreshSharedPageOffset())
+                Volatile.Write(ref _sharedPageRefreshTick, Emulator.EmulatedTickCount64);
+        }
+
+        private bool SharedPageIsDue => Emulator.EmulatedTickCount64 - Volatile.Read(ref _sharedPageRefreshTick) >= SharedPageRefreshMs;
+
+        private bool TryRefreshSharedPageOffset()
         {
             if (HypervisorSharedPage == 0 || Emulator._emulator.TimestampCounterIsEmulated)
-                return;
+                return true;
 
+            ulong Before = Emulator.GetEmulatedPerformanceCounter();
             if (!Emulator._emulator.TryReadTimestampCounter(out ulong Counter) || Counter == 0)
-                return;
+                return false;
+
+            ulong After = Emulator.GetEmulatedPerformanceCounter();
+            if (After - Before > SharedPageReadTicks)
+                return false;
 
             ulong Scaled = (ulong)(((UInt128)Counter * SharedPageScale) >> 64);
-            ulong Offset = Emulator.GetEmulatedPerformanceCounter() - Scaled;
+            ulong Offset = Before + (After - Before) / 2 - Scaled;
             long Delta = unchecked((long)(Offset - _sharedPageOffset));
 
             // A smaller offset steps a reader on another processor backwards, so it takes a much wider
             // miss to be worth publishing.
-            if (_sharedPageAnchored && Delta < SharedPageReanchorTicks && Delta > -SharedPageBackwardTicks)
-                return;
+            if (_sharedPageSequence != 0 && Delta < SharedPageReanchorTicks && Delta > -SharedPageBackwardTicks)
+                return true;
 
             _sharedPageOffset = Offset;
-            _sharedPageAnchored = true;
             _sharedPageSequence = _sharedPageSequence == uint.MaxValue ? 1 : _sharedPageSequence + 1;
 
             // The offset store lands before the sequence that publishes it.
@@ -708,11 +732,12 @@ namespace Brovan.Core.Emulation.OS.Windows
                     *(ulong*)(Page + OffsetSharedPageOffset) = Offset;
                     Volatile.Write(ref *(uint*)(Page + OffsetSharedPageSequence), _sharedPageSequence);
                 }
-                return;
+                return true;
             }
 
             Emulator._emulator.WriteMemory(HypervisorSharedPage + OffsetSharedPageOffset, Offset, 8);
             Emulator._emulator.WriteMemory(HypervisorSharedPage + OffsetSharedPageSequence, _sharedPageSequence, 4);
+            return true;
         }
 
         public KuserSharedDataManager(BinaryEmulator Emulator)
@@ -728,7 +753,6 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return;
 
             byte[] Page = BuildInitialPage();
-            BaseInterruptTime = ReadKsystemTimeFromBuffer(Page, OffsetInterruptTime);
             SharedDataFlags = BinaryPrimitives.ReadUInt32LittleEndian(Page.AsSpan(OffsetSharedDataFlags, 4));
             LastUpdateTimestamp = 0;
 
@@ -753,7 +777,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             Emulator._emulator.WriteMemory(Emulator.KUSER_SHARED_DATA + (ulong)GetSystemCallOffset(), 0u, 4);
             InstallHypervisorSharedPage();
             KuserPage = Emulator.GetHostPointer(Emulator.KUSER_SHARED_DATA, PageSize);
-            if (KuserPage != IntPtr.Zero && HypervisorSharedPage != 0)
+            if (HypervisorSharedPage != 0)
             {
                 SharedPagePointer = Emulator.GetHostPointer(HypervisorSharedPage, PageSize);
                 if (SharedPagePointer == IntPtr.Zero)
@@ -794,6 +818,9 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return;
             }
 
+            // NT: ntdll reads the page only while the sequence is not 0, and calls NtQueryPerformanceCounter otherwise.
+            _sharedPageSequence = Emulator._emulator.TimestampCounterIsEmulated ? 1u : 0u;
+
             byte[] Page = new byte[PageSize];
             BinaryPrimitives.WriteUInt32LittleEndian(Page.AsSpan(OffsetSharedPageSequence, 4), _sharedPageSequence);
             BinaryPrimitives.WriteUInt64LittleEndian(Page.AsSpan(OffsetSharedPageScale, 8), SharedPageScale);
@@ -818,7 +845,9 @@ namespace Brovan.Core.Emulation.OS.Windows
         /// </summary>
         public void RefreshIfUnhooked()
         {
-            if (!RefreshedOnRead)
+            if (RefreshedOnRead)
+                RefreshSharedPageIfDue();
+            else
                 Refresh();
         }
 
@@ -836,21 +865,21 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             if (Destination.Length >= OffsetQpcFrequency + 8)
                 BinaryPrimitives.WriteInt64LittleEndian(Destination.Slice(OffsetQpcFrequency, 8), QpcFrequency);
+
+            RefreshSharedPageIfDue();
         }
 
         private void IgnoreWrite(ulong Offset, ReadOnlySpan<byte> Data)
         {
         }
 
-        internal ulong CurrentInterruptTime => InterruptTimeAt(Emulator.EmulatedTickCount64);
-
-        private ulong InterruptTimeAt(long Now) => BaseInterruptTime + unchecked((ulong)Math.Max(0, Now)) * 10_000UL;
+        // Both count 100 ns units since the host started.
+        internal ulong CurrentInterruptTime => Emulator.GetEmulatedPerformanceCounter();
 
         private void ComputeDynamicFields(out ulong SystemTime, out ulong InterruptTime, out ulong TickCountQuad)
         {
-            long Now = Emulator.EmulatedTickCount64;
             SystemTime = unchecked((ulong)Emulator.GetEmulatedSystemTimeFileTimeUtc());
-            InterruptTime = InterruptTimeAt(Now);
+            InterruptTime = CurrentInterruptTime;
             TickCountQuad = InterruptTime / HundredNsPerDefaultTick;
         }
 
@@ -887,7 +916,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 Emulator._emulator.WriteMemory(Emulator.KUSER_SHARED_DATA + (ulong)GetSystemCallOffset(), 0u, 4);
                 Emulator._emulator.WriteMemory(Emulator.KUSER_SHARED_DATA + (ulong)OffsetQpcFrequency, (ulong)QpcFrequency, 8);
             }
-            RefreshSharedPageOffset();
+            TryRefreshSharedPageOffset();
         }
 
         private static void WriteKsystemTimeToSpan(Span<byte> Page, int Offset, ulong Value)
@@ -960,14 +989,6 @@ namespace Brovan.Core.Emulation.OS.Windows
                     BinaryPrimitives.WriteUInt32LittleEndian(Page.AsSpan(Offset, 4), Value);
                 }
 
-                void WriteUInt64(int Offset, ulong Value)
-                {
-                    if (Offset < 0 || Offset + 8 > Page.Length)
-                        return;
-
-                    BinaryPrimitives.WriteUInt64LittleEndian(Page.AsSpan(Offset, 8), Value);
-                }
-
                 void WriteInt64(int Offset, long Value)
                 {
                     if (Offset < 0 || Offset + 8 > Page.Length)
@@ -975,15 +996,6 @@ namespace Brovan.Core.Emulation.OS.Windows
 
                     BinaryPrimitives.WriteInt64LittleEndian(Page.AsSpan(Offset, 8), Value);
                 }
-
-                // TickCountLow / TickCountLowDeprecated
-                WriteUInt32(OffsetTickCountLowDeprecated, unchecked((uint)Emulator.EmulatedTickCount64));
-
-                // InterruptTime
-                WriteInt64(OffsetInterruptTime, TimeSpan.FromHours(random.Next(2, 24)).Ticks);
-
-                // SystemTime
-                WriteInt64(OffsetSystemTime, Emulator.GetEmulatedSystemTimeFileTimeUtc());
 
                 long TimeZoneBias = NtQuerySystemInformation.CurrentTimeZoneBias(Emulator, out uint TimeZoneId);
                 WriteKsystemTimeToSpan(Page, OffsetTimeZoneBias, unchecked((ulong)TimeZoneBias));
@@ -1011,9 +1023,6 @@ namespace Brovan.Core.Emulation.OS.Windows
 
                 // SystemCall flag
                 WriteUInt32(OffsetSystemCallX64, 0);
-
-                // TickCount64
-                WriteUInt64(OffsetTickCountQuad, unchecked((ulong)Emulator.EmulatedTickCount64));
 
                 // Cookie
                 WriteUInt32(OffsetCookie, unchecked((uint)random.Next()));
@@ -1106,16 +1115,6 @@ namespace Brovan.Core.Emulation.OS.Windows
             Buffer[Offset + 1] = (byte)((Value >> 8) & 0xFF);
             Buffer[Offset + 2] = (byte)((Value >> 16) & 0xFF);
             Buffer[Offset + 3] = (byte)((Value >> 24) & 0xFF);
-        }
-
-        private static ulong ReadKsystemTimeFromBuffer(byte[] Buffer, int Offset)
-        {
-            if (Buffer == null || Buffer.Length < Offset + 12)
-                return 0;
-
-            uint Low = BitConverter.ToUInt32(Buffer, Offset + 0);
-            uint High1 = BitConverter.ToUInt32(Buffer, Offset + 4);
-            return ((ulong)High1 << 32) | Low;
         }
 
         private void WriteKsystemTimeToMemory(int Offset, ulong Value)

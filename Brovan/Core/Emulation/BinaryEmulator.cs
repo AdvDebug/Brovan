@@ -1124,21 +1124,20 @@ namespace Brovan.Core.Emulation
             return Deadline != -1 && Deadline != long.MaxValue && Now >= Deadline;
         }
 
-        /// <summary>
-        /// The performance counter, on the same timebase as <see cref="EmulatedTickCount64"/> and at finer
-        /// resolution than it.
-        /// </summary>
-        internal ulong GetEmulatedPerformanceCounter()
+        // NT: the counter is one for the whole system, and programs compare it between processes. The host clock is what
+        // all guest processes share.
+        internal ulong GetEmulatedPerformanceCounter() => (ulong)ToPerformanceCounts(System.Diagnostics.Stopwatch.GetTimestamp());
+
+        // EmulatedTickCount64 in the unit of the performance counter.
+        internal long ElapsedPerformanceCounts => ToPerformanceCounts(_wallClock.ElapsedTicks);
+
+        private static long ToPerformanceCounts(long HostTicks)
         {
             const long QpcFrequency = OS.Windows.KuserSharedDataManager.QpcFrequency;
-
-            long HostTicks = _wallClock.ElapsedTicks;
             long HostFrequency = System.Diagnostics.Stopwatch.Frequency;
-            long Elapsed = HostFrequency == QpcFrequency
+            return HostFrequency == QpcFrequency
                 ? HostTicks
                 : HostTicks / HostFrequency * QpcFrequency + HostTicks % HostFrequency * QpcFrequency / HostFrequency;
-
-            return (ulong)Elapsed;
         }
 
         // Only a hook-free run takes it. With hooks on, the RDTSC handler has to see every execution.
@@ -1148,8 +1147,7 @@ namespace Brovan.Core.Emulation
                 return;
 
             const long QpcFrequency = OS.Windows.KuserSharedDataManager.QpcFrequency;
-            long HostStart = System.Diagnostics.Stopwatch.GetTimestamp() - _wallClock.ElapsedTicks;
-            _emulator.ConfigureEmulatedTimestampCounter(HostStart, System.Diagnostics.Stopwatch.Frequency, QpcFrequency, TscTicksPerQpcTick, skewCounts: 0);
+            _emulator.ConfigureEmulatedTimestampCounter(hostStart: 0, System.Diagnostics.Stopwatch.Frequency, QpcFrequency, TscTicksPerQpcTick, skewCounts: 0);
         }
 
         public event MessageHandler OnMessage;
