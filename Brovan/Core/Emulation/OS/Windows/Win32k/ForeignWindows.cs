@@ -377,8 +377,14 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             while (Views.Count != 0)
                 RemoveView(Views.Count - 1);
 
+            // A draw whose answer comes later finds its surface ended.
             foreach (Surface Surface in Surfaces)
+            {
+                Surface.Ended = true;
+                Surface.Damage.Clear();
                 Surface.Sent.Dispose();
+            }
+
             Surfaces.Clear();
         }
 

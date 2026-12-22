@@ -180,7 +180,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             protected override void Answer(BinaryEmulator Instance)
                 => RemoteCalls.Post(Instance, new Request(RemoteGuestProcess.ForQuery(ProcessId, From, Instance), SessionOperation.AnswerWindowMessage, Id, Result,
-                    Array.Empty<byte>()));
+                    Array.Empty<byte>()) { NoDeadline = true });
         }
     }
 }
