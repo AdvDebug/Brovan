@@ -16,6 +16,10 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             if (Win32kQueuePort.TryCollectFirst(Instance, Instance.CurrentThread))
                 return NTSTATUS.STATUS_PENDING;
 
+            WindowsThreadState Reader = WinEmulatedThread.TryGetState(Instance.CurrentThread);
+            if (Reader != null)
+                Reader.LastQueueRead = Instance.EmulatedTickCount64;
+
             if (!Win32kHelper.IsKnownWindow(Instance, HwndFilter))
                 return Win32kHelper.FailWithError(Instance, Win32kHelper.ERROR_INVALID_WINDOW_HANDLE);
 
@@ -39,7 +43,6 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 return NTSTATUS.STATUS_SUCCESS;
             }
 
-            WindowsThreadState Reader = WinEmulatedThread.TryGetState(Instance.CurrentThread);
             if (MessagePtr == 0 || !Win32kHelper.TryCompleteRead(Instance, MessagePtr, Message, Reader, Remove, out bool CallbackEntered))
                 return NTSTATUS.STATUS_ACCESS_VIOLATION;
 

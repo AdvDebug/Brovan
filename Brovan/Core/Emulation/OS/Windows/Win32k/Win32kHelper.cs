@@ -4386,6 +4386,17 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 Instance.SetRawSyscallReturn(Result);
         }
 
+        private const long HungThreadMilliseconds = 5000;
+
+        // NT: IsThreadHung. A thread that waits for messages is not hung.
+        internal static bool IsHungWindow(BinaryEmulator Instance, WinWindow Window)
+        {
+            if (!Instance.TryGetThread(Window.OwnerThreadId, out EmulatedThread Owner) || WinEmulatedThread.TryGetState(Owner) is not { } State)
+                return false;
+
+            return !State.WaitKind.TakesQueuePort() && Instance.EmulatedTickCount64 - State.LastQueueRead > HungThreadMilliseconds;
+        }
+
         // NT: xxxReceiveMessages.
         internal static bool ReceiveNotification(BinaryEmulator Instance, ulong SyscallRip)
         {

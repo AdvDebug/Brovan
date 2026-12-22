@@ -8606,6 +8606,8 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             if (ThreadInfo != 0)
             {
+                if (State.Win32ThreadInfo == 0)
+                    State.LastQueueRead = Emulator.EmulatedTickCount64;
                 State.Win32ThreadInfo = ThreadInfo;
 
                 if (Emulator._binary.Architecture == BinaryArchitecture.x64)

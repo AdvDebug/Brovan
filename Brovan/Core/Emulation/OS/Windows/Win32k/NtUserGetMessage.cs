@@ -22,6 +22,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
         private static NTSTATUS CompleteRead(BinaryEmulator Instance, ulong MessagePtr, in Win32kMessage Message, WindowsThreadState State)
         {
+            State.LastQueueRead = Instance.EmulatedTickCount64;
             if (!Win32kHelper.TryCompleteRead(Instance, MessagePtr, Message, State, Removed: true, out bool CallbackEntered))
                 return NTSTATUS.STATUS_ACCESS_VIOLATION;
 
