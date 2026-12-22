@@ -3212,6 +3212,9 @@ namespace Brovan.Core.Emulation
 
             using (SchedulerLock.EnterScope())
             {
+                if (Thread.State == EmulatedThreadState.Terminated)
+                    return false;
+
                 Thread.ExitCode = ExitCode;
                 MarkThreadTerminated(Thread);
             }

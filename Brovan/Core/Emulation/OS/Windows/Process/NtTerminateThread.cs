@@ -29,6 +29,10 @@ namespace Brovan.Core.Emulation.OS.Windows
             bool TerminatingSelf = Instance.CurrentThread != null && TargetThread.ThreadId == (uint)Instance.CurrentThreadId;
             using BinaryEmulator.ThreadClaim Claim = TerminatingSelf ? default : Instance.WaitUntilParked(TargetThread);
 
+            // The thread can end itself before it parks, and NT keeps the first exit status.
+            if (TargetThread.State == EmulatedThreadState.Terminated)
+                return NTSTATUS.STATUS_SUCCESS;
+
             End(Instance, TargetThread, (uint)ExitStatus);
 
             if (TerminatingSelf)
@@ -49,7 +53,8 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return;
 
             using BinaryEmulator.ThreadClaim Claim = Instance.WaitUntilParked(Thread);
-            End(Instance, Thread, ExitStatus);
+            if (Thread.State != EmulatedThreadState.Terminated)
+                End(Instance, Thread, ExitStatus);
         }
 
         internal static void End(BinaryEmulator Instance, EmulatedThread Thread, uint ExitStatus, bool ReleaseResources = true)
