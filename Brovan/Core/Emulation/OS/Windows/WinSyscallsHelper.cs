@@ -3707,7 +3707,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         private static readonly (int Index, int Value)[] UserFixedSystemMetrics =
         {
-            (5, 1), (6, 1), (7, 3), (8, 3), (19, 1), (36, 4), (37, 4), (43, 5), (45, 2), (46, 2), (56, 8), (63, 3),
+            (5, 1), (6, 1), (7, 3), (8, 3), (19, 1), (36, Win32kHelper.DoubleClickSize), (37, Win32kHelper.DoubleClickSize), (43, 5), (45, 2), (46, 2), (56, 8), (63, 3),
             (68, 4), (69, 4), (75, 1), (80, 1), (81, 1), (83, 1), (84, 1), (85, 4),
         };
 
@@ -5926,6 +5926,9 @@ namespace Brovan.Core.Emulation.OS.Windows
                     Emulator.WriteRegister(Registers.UC_X86_REG_R8, Frame.SavedArg2);
                     Emulator.WriteRegister(Registers.UC_X86_REG_R9, Frame.SavedArg3);
                 }
+
+                if (Frame.Continuation != null && Frame.Continuation.Resume(Emulator, ref ResultValue))
+                    return true;
 
                 ResumeAt(Frame.SyscallRetryRip);
                 Emulator.SuppressSyscallStatusWrite = true;

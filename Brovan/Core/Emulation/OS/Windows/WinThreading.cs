@@ -579,43 +579,44 @@ namespace Brovan.Core.Emulation.OS.Windows
         }
     }
 
-    // NT: xxxScanSysQueue asks the window under the pointer what it was hit in, before the message is read.
+    // NT: xxxScanSysQueue asks the window under the pointer what it was hit in, before the message is read. The input
+    // stays in the queue meanwhile, and the read runs again with the answer.
     internal sealed class WinHitTestRead : WinCallbackContinuation
     {
-        private readonly ulong MessagePtr;
-        private readonly Win32k.Win32kMessage Message;
-        private readonly WindowsThreadState Reader;
+        private readonly Win32k.Win32kMessage Input;
+        private readonly ulong RetryRip;
         private ulong Hwnd;
 
-        internal WinHitTestRead(ulong MessagePtr, in Win32k.Win32kMessage Message, WindowsThreadState Reader)
+        internal WinHitTestRead(in Win32k.Win32kMessage Input, ulong RetryRip)
         {
-            this.MessagePtr = MessagePtr;
-            this.Message = Message;
-            this.Reader = Reader;
-            Hwnd = Message.Hwnd;
+            this.Input = Input;
+            this.RetryRip = RetryRip;
+            Hwnd = Input.Hwnd;
         }
 
         internal bool Ask(BinaryEmulator Emulator)
         {
             WinWindow Window = Emulator.WinHelper.GetWindow(Hwnd);
             return Window != null && Win32k.Win32kHelper.InvokeWindowProc(Emulator, Hwnd, Window.WndProc, Win32k.Win32kHelper.WM_NCHITTEST, 0,
-                HostEventQueue.MakeLParam(Message.X, Message.Y), this, DeferredSyscallResult: 1);
+                HostEventQueue.MakeLParam(Input.X, Input.Y), this, RetryRip);
         }
 
         internal override bool Resume(BinaryEmulator Emulator, ref ulong Value)
         {
             uint Hit = (uint)Value;
-            if (Hit == Win32k.Win32kHelper.HtTransparent && Win32k.Win32kHelper.TryGetWindowBelow(Emulator, Hwnd, out ulong Below))
+            if (Hit == Win32k.Win32kHelper.HtTransparent)
             {
-                Hwnd = Below;
-                if (Ask(Emulator))
-                    return true;
+                if (Win32k.Win32kHelper.TryGetWindowBelow(Emulator, Hwnd, out ulong Below))
+                {
+                    Hwnd = Below;
+                    if (Ask(Emulator))
+                        return true;
+                }
 
                 Hit = Win32k.Win32kHelper.HtClient;
             }
 
-            if (!Win32k.Win32kHelper.WriteMessage(Emulator, MessagePtr, Win32k.Win32kHelper.ApplyHit(Emulator, Message, Hwnd, Hit), Reader))
-                Brovan.Core.Helpers.Utils.LogError($"[-] win32k: the message buffer at 0x{MessagePtr:X} could not take its message after the hit test.");
+            Win32k.Win32kHelper.AnswerHit(Emulator, Input, Hwnd, Hit);
             return false;
         }
     }

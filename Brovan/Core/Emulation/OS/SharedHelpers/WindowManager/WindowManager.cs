@@ -28,6 +28,7 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
             public int OriginX;
             public int OriginY;
             public bool ScreenPoint;
+            public long Tick;
         }
 
         private static readonly object InputSync = new();
@@ -261,6 +262,7 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                     if (tail.Message == message && tail.Window == hostEvent.Window)
                     {
                         tail = hostEvent;
+                        tail.Tick = Environment.TickCount64;
                         Signal();
                         return;
                     }
@@ -269,7 +271,9 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                 if (_count == _input.Length)
                     Grow();
 
-                _input[(_head + _count) & (_input.Length - 1)] = hostEvent;
+                ref HostEvent added = ref _input[(_head + _count) & (_input.Length - 1)];
+                added = hostEvent;
+                added.Tick = Environment.TickCount64;
                 _count++;
 
                 if (message == WM_SIZE || message == WM_MOVE)

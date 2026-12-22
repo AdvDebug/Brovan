@@ -4,11 +4,9 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 {
     internal class NtUserGetDoubleClickTime : IWinSyscall
     {
-        private const uint DefaultDoubleClickTime = 500;
-
         public NTSTATUS Handle(BinaryEmulator Instance)
         {
-            Instance.SetRawSyscallReturn(DefaultDoubleClickTime);
+            Instance.SetRawSyscallReturn(Win32kHelper.DoubleClickTime);
             return NTSTATUS.STATUS_SUCCESS;
         }
     }
