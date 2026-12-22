@@ -521,6 +521,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         // How far the other end has to read for a flush, once Marked.
         internal bool Marked;
         internal uint FlushedTo;
+        internal uint FlushedConnection;
 
         // The channel, when every member of the session can ring this process.
         internal IPendingIoSource RingingChannel;
@@ -712,11 +713,12 @@ namespace Brovan.Core.Emulation.OS.Windows
             GuestPipeChannel Channel = Request.Pipe.Channel;
 
             // Asked before the cursor, because the other end can read the rest and then close.
-            bool Left = Channel.PeerClosed;
+            bool Left = Channel.PeerClosed || Channel.OutboundBroken;
             if (!Request.Marked)
             {
                 Request.Marked = true;
                 Request.FlushedTo = Channel.WrittenTo;
+                Request.FlushedConnection = Channel.CurrentConnection;
 
                 // NT drops what nobody read when the other end closes, so only a flush that waits then fails.
                 if (Left || !Channel.Connected)
@@ -726,7 +728,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 }
             }
 
-            if (Channel.Disconnected)
+            if (Channel.CurrentConnection != Request.FlushedConnection)
                 End(Request, NTSTATUS.STATUS_PIPE_DISCONNECTED, 0);
             else if (Channel.HasRead(Request.FlushedTo))
                 End(Request, NTSTATUS.STATUS_SUCCESS, 0);
@@ -780,7 +782,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (!Done && Request.Offset == 0 && (!ByteStream || Request.Length == 0))
                 ReleaseLocks(Request);
 
-            if (!Done && Channel.PeerClosed && !Channel.InboundHasBytes)
+            if (!Done && Channel.PeerClosed && (Channel.InboundBroken || !Channel.InboundHasBytes))
             {
                 // NT ends a byte read with what it has when the write behind it breaks off.
                 End(Request, ByteStream && Request.Offset != 0 ? NTSTATUS.STATUS_SUCCESS : NTSTATUS.STATUS_PIPE_BROKEN, (ulong)Request.Offset);

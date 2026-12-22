@@ -126,6 +126,22 @@ namespace Brovan.Core.Emulation.OS.Windows
         private static uint CompareExchangeAt(byte* At, int Offset, uint Value, uint Comparand)
             => Interlocked.CompareExchange(ref Unsafe.AsRef<uint>(At + Offset), Value, Comparand);
 
+        // The state and the generation are one word. A decision that rests on the holders compares both, because another
+        // process can take the instance in between and bring it back to the same state.
+        private readonly record struct InstanceWord(uint State, uint Generation)
+        {
+            internal static InstanceWord ReadAt(byte* At)
+            {
+                ulong Word = Volatile.Read(ref Unsafe.AsRef<ulong>(At + StateOffset));
+                return new InstanceWord((uint)Word, (uint)(Word >> 32));
+            }
+
+            private ulong Packed => (ulong)Generation << 32 | State;
+
+            internal bool TryReplaceAt(byte* At, InstanceWord Next)
+                => Interlocked.CompareExchange(ref Unsafe.AsRef<ulong>(At + StateOffset), Next.Packed, Packed) == Packed;
+        }
+
         private static PipeProcess ReadProcessAt(byte* At, int Offset)
             => new PipeProcess(ReadFieldAt(At, Offset), ReadFieldAt(At, Offset + sizeof(uint)));
 
@@ -180,7 +196,24 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         internal uint MaximumInstances => Base == null ? 1 : ReadField(MaxInstancesOffset);
 
-        internal uint CurrentInstances => MaximumInstances == 1 ? 1 : (uint)LiveInstances(GuestName).Count;
+        private static int InstanceChanges;
+        private (uint Count, long Tick, int Changes) Counted;
+
+        // The count reads a file for each instance, so it is kept for one tick of the host clock.
+        internal uint CurrentInstances
+        {
+            get
+            {
+                if (MaximumInstances == 1)
+                    return 1;
+
+                long Tick = Environment.TickCount64;
+                int Changes = Volatile.Read(ref InstanceChanges);
+                if (Counted.Count == 0 || Counted.Tick != Tick || Counted.Changes != Changes)
+                    Counted = ((uint)LiveInstances(GuestName).Count, Tick, Changes);
+                return Counted.Count;
+            }
+        }
 
         internal uint InboundQuota => Base == null ? 0 : ReadField(InboundQuotaOffset);
 
@@ -201,6 +234,8 @@ namespace Brovan.Core.Emulation.OS.Windows
         // A disconnect moves the generation on, so an old client stays disconnected after a new one connects.
         internal uint ConnectedGeneration => ClientGeneration;
 
+        internal uint CurrentConnection => Base == null ? 0 : ReadField(GenerationOffset);
+
         internal bool Disconnected => !IsServer && Base != null && ReadField(GenerationOffset) != ClientGeneration;
 
         internal bool Connected
@@ -219,6 +254,8 @@ namespace Brovan.Core.Emulation.OS.Windows
         internal bool PeerClosed => Base == null || Disconnected || Inbound.IsBroken || !HasLiveHolder(PeerHolderTable);
 
         internal bool OutboundBroken => Base != null && Outbound.IsBroken;
+
+        internal bool InboundBroken => Base != null && Inbound.IsBroken;
 
         internal int InboundPayload
         {
@@ -600,7 +637,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             Volatile.Write(ref Unsafe.AsRef<ulong>(Base + Ring.Block + ReadLockField), 0);
         }
 
-        // A connect, a disconnect and a listen change the state with what belongs to it, one process at a time. A process that
+        // A create, a connect, a disconnect and a listen change the state with what belongs to it, one process at a time. A process that
         // ends in between, or that the host does not run, leaves its name, and the next one takes over.
         private static void EnterTransition(byte* At)
         {
@@ -819,7 +856,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 // Two creators that both saw no instance compete for the first slot, and the loser looks again. A slot that
                 // its creator left half made is passed over in the end.
                 bool FirstSlotOnly = IsFirst && Attempt < FirstInstanceAttempts;
-                int Slots = FirstSlotOnly ? 1 : (int)Math.Min(MaxInstances, MaxInstanceCount);
+                int Slots = FirstSlotOnly ? 1 : IsFirst ? MaxInstanceCount : (int)Math.Min(MaxInstances, MaxInstanceCount);
                 for (int Slot = 0; Slot < Slots; Slot++)
                 {
                     if (TryClaimInstance(GuestName, Slot, PipeType, MaxInstances, InboundQuota, OutboundQuota, Origin, out Channel))
@@ -831,6 +868,15 @@ namespace Brovan.Core.Emulation.OS.Windows
 
                 Thread.Yield();
             }
+        }
+
+        private static bool IsInUse(byte* At, InstanceWord Observed)
+            => Observed.State == StateDeleting || (Observed.State is not (StateFree or StateCreating) && HasLiveHolderAt(At, ServerHoldersOffset));
+
+        private static bool IsCreatorGone(byte* At)
+        {
+            ulong Creator = Volatile.Read(ref Unsafe.AsRef<ulong>(At + TransitionOwnerOffset));
+            return Creator != 0 && !GuestSession.MayHolderBeAlive(Creator);
         }
 
         private static bool TryClaimInstance(string GuestName, int Slot, uint PipeType, uint MaxInstances, uint InboundQuota, uint OutboundQuota,
@@ -845,18 +891,25 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return false;
 
             byte* At = Mapping.Base;
-            uint Observed = ReadFieldAt(At, StateOffset);
-            if (Observed == StateCreating || Observed == StateDeleting || (Observed != StateFree && HasLiveHolderAt(At, ServerHoldersOffset))
-                || Mapping.Length < Length || CompareExchangeAt(At, StateOffset, StateCreating, Observed) != Observed)
+            if (Mapping.Length < Length || IsInUse(At, InstanceWord.ReadAt(At)))
             {
                 Mapping.Dispose();
                 return false;
             }
 
-            // The state word stays StateCreating, or another creator could take the instance too.
-            uint Generation = unchecked(ReadFieldAt(At, GenerationOffset) + 1);
+            // A creator holds the transition until the instance listens, so StateCreating in here was left by one that is gone.
+            EnterTransition(At);
+            InstanceWord Observed = InstanceWord.ReadAt(At);
+            if (IsInUse(At, Observed) || !Observed.TryReplaceAt(At, new InstanceWord(StateCreating, unchecked(Observed.Generation + 1))))
+            {
+                LeaveTransition(At);
+                Mapping.Dispose();
+                return false;
+            }
+
             new Span<byte>(At, StateOffset).Clear();
-            new Span<byte>(At + StateOffset + sizeof(uint), DataOffset - StateOffset - sizeof(uint)).Clear();
+            new Span<byte>(At + PipeTypeOffset, TransitionOwnerOffset - PipeTypeOffset).Clear();
+            new Span<byte>(At + TransitionOwnerOffset + sizeof(ulong), DataOffset - TransitionOwnerOffset - sizeof(ulong)).Clear();
 
             byte[] Name = Encoding.Unicode.GetBytes(GuestName);
             int NameBytes = Math.Min(Name.Length, MaxNameBytes) & ~1;
@@ -868,7 +921,6 @@ namespace Brovan.Core.Emulation.OS.Windows
             WriteFieldAt(At, MaxInstancesOffset, MaxInstances);
             WriteFieldAt(At, OutboundQuotaOffset, OutboundQuota);
             WriteFieldAt(At, InboundQuotaOffset, InboundQuota);
-            WriteFieldAt(At, GenerationOffset, Generation);
             WriteProcessAt(At, ServerProcessOffset, Origin.Server);
             Volatile.Write(ref Unsafe.AsRef<long>(At + DefaultTimeoutOffset), Origin.DefaultTimeout);
             SessionHolders.Claim(At + ServerHoldersOffset, 0);
@@ -877,8 +929,10 @@ namespace Brovan.Core.Emulation.OS.Windows
             // Written last, so a client sees a finished header or none.
             WriteFieldAt(At, MagicOffset, HeaderMagic);
             WriteFieldAt(At, StateOffset, StateListening);
+            LeaveTransition(At);
 
             Channel = new GuestPipeChannel(true, GuestName, Path, Mapping, ServerToClient, ClientToServer) { HolderSlot = 0 };
+            Interlocked.Increment(ref InstanceChanges);
             return true;
         }
 
@@ -949,6 +1003,10 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (!TryRegisterHolder())
                 return NTSTATUS.STATUS_INSUFFICIENT_RESOURCES;
 
+            // An operation of the last client that was under way in the disconnect can have stored its cursor after it.
+            ClearRing(in Inbound);
+            ClearRing(in Outbound);
+
             WriteProcessAt(Base, ClientProcessOffset, Opener);
             if (CompareExchangeAt(Base, StateOffset, StateConnected, StateListening) == StateListening)
                 return NTSTATUS.STATUS_SUCCESS;
@@ -974,7 +1032,12 @@ namespace Brovan.Core.Emulation.OS.Windows
 
                 GuestPipeChannel End = new GuestPipeChannel(Server, Name, BackingPath, Mapping, ServerToClient, ClientToServer);
                 End.ClientGeneration = Generation;
-                if (!End.TryRegisterHolder())
+
+                // The holders of the client end belong to the connection of now, and an end of an older one is none of them.
+                EnterTransition(Mapping.Base);
+                bool Held = End.Disconnected || End.TryRegisterHolder();
+                LeaveTransition(Mapping.Base);
+                if (!Held)
                     return NTSTATUS.STATUS_INSUFFICIENT_RESOURCES;
 
                 Channel = End;
@@ -988,7 +1051,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             }
         }
 
-        // No magic or StateCreating means a server is still setting the file up. StateDeleting is taken by compare and
+        // StateCreating means a server is still setting the file up, unless it is gone. StateDeleting is taken by compare and
         // exchange, so no creator can claim the file before it is gone.
         internal static void RemoveIfAbandoned(string Location)
         {
@@ -999,11 +1062,12 @@ namespace Brovan.Core.Emulation.OS.Windows
             using (Mapping)
             {
                 byte* At = Mapping.Base;
-                uint Observed = ReadFieldAt(At, StateOffset);
+                InstanceWord Observed = InstanceWord.ReadAt(At);
                 Abandoned = ReadFieldAt(At, MagicOffset) == HeaderMagic &&
                             (ReadFieldAt(At, VersionOffset) != HeaderVersion ||
-                             (Observed != StateCreating && !HasLiveHolderAt(At, ServerHoldersOffset) &&
-                              CompareExchangeAt(At, StateOffset, StateDeleting, Observed) == Observed));
+                             (Observed.State != StateCreating && !HasLiveHolderAt(At, ServerHoldersOffset) &&
+                              Observed.TryReplaceAt(At, Observed with { State = StateDeleting }))) ||
+                            (Observed.State == StateCreating && IsCreatorGone(At) && Observed.TryReplaceAt(At, Observed with { State = StateDeleting }));
             }
 
             if (Abandoned)
@@ -1022,11 +1086,16 @@ namespace Brovan.Core.Emulation.OS.Windows
             {
                 ReleaseHolder();
 
-                if (IsServer && !HasLiveHolder(ServerHoldersOffset))
+                while (IsServer && !RemoveInstance)
                 {
-                    uint Observed = ReadField(StateOffset);
-                    RemoveInstance = Observed != StateCreating && CompareExchangeAt(Base, StateOffset, StateDeleting, Observed) == Observed;
+                    InstanceWord Observed = InstanceWord.ReadAt(Base);
+                    if (Observed.State is StateCreating or StateDeleting || HasLiveHolder(ServerHoldersOffset))
+                        break;
+
+                    RemoveInstance = Observed.TryReplaceAt(Base, Observed with { State = StateDeleting });
                 }
+
+                Interlocked.Increment(ref InstanceChanges);
 
                 AnnounceToAll();
             }
