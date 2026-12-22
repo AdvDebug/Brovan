@@ -3690,6 +3690,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         private const ulong UserServerInfoMessageBoxStringsOffset = 0x3A4;
         private const int MessageBoxStringStride = 40;
         private const int MessageBoxStringCaptionBytes = 32;
+        private const ulong UserServerInfoBorderWidthOffset = 0x1454;
         private const ulong UserServerInfoLogPixelsOffset = 0x1B56;
         private const ulong UserServerInfoProcessDpiGenerationOffset = 0x1B66;
         private const ulong UserServerInfoOemToAnsiOffset = 0x564;
@@ -7893,6 +7894,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             uint Dpi = HostDisplayMetrics.SystemDpi;
             Emulator._emulator.WriteMemory(UserServerInfoAddress + UserServerInfoLogPixelsOffset, Dpi, 2);
+            Emulator._emulator.WriteMemory(UserServerInfoAddress + UserServerInfoBorderWidthOffset, WindowBorderWidth, 4);
             WriteUserMessageFont(UserServerInfoAddress + UserServerInfoMessageFontOffset, Dpi);
             WriteUserSystemMetrics(UserServerInfoAddress, Dpi);
 
@@ -8221,7 +8223,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             uint ExpWinVer = GetImageExpWinVer();
             WriteWin32ClientInfoDword(State, Win32ClientInfoX64ExpWinVerOffset, Win32ClientInfoX86ExpWinVerOffset, ExpWinVer);
             WriteWin32ClientInfoDword(State, Win32ClientInfoX64CompatFlags2Offset, Win32ClientInfoX86CompatFlags2Offset,
-                ExpWinVer < 0x600 ? CompatFlags2OldFrameMetrics : 0);
+                UsesOldFrameMetrics ? CompatFlags2OldFrameMetrics : 0);
             WriteWin32ClientInfoSlot(State, Win32ClientInfoDesktopSlot, EnsureUserClientDesktop());
 
             // The wake bits a message pump reads without a syscall. Windows fills this from a client callback
@@ -8327,6 +8329,8 @@ namespace Brovan.Core.Emulation.OS.Windows
             // A field that the SysWOW64 user32 moves keeps its 32-bit size.
             Emulator._emulator.WriteMemory(NativeTeb + Win32ClientInfoX64Base + (Wow64Offset ?? X64Offset), Value, Wow64Offset.HasValue ? X86Size : X64Size);
         }
+
+        internal bool UsesOldFrameMetrics => GetImageExpWinVer() < 0x600;
 
         // NT: RtlGetExpWinVer on the process image. A subsystem version of 1.x reads as 3.10.
         private uint GetImageExpWinVer()

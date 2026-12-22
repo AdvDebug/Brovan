@@ -90,12 +90,13 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             if (!Child)
                 Style |= Win32kHelper.WindowStyleClipSiblings;
 
-            if ((Style & (Win32kHelper.WindowStyleChild | Win32kHelper.WindowStylePopup)) == 0)
+            bool Overlapped = (Style & (Win32kHelper.WindowStyleChild | Win32kHelper.WindowStylePopup)) == 0;
+            if (Overlapped)
                 Style |= Win32kHelper.WindowStyleCaption;
 
             // NT: NeedsWindowEdge, with the image version NtUserCreateWindowEx gets in its 15th argument.
             ushort ExpWinVer = (ushort)Instance.WinHelper.GetArg(14);
-            ExStyle = Win32kHelper.NeedsWindowEdge(Style, ExStyle, ExpWinVer >= 0x400)
+            ExStyle = Overlapped || Win32kHelper.NeedsWindowEdge(Style, ExStyle, ExpWinVer >= 0x400)
                 ? ExStyle | Win32kHelper.WindowExStyleWindowEdge
                 : ExStyle & ~Win32kHelper.WindowExStyleWindowEdge;
 

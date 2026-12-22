@@ -7851,9 +7851,8 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         }
 
         // AdjustWindowRectExForDpi metrics at 96 DPI.
-        private const int FrameSizeBorder = 4;
+        private const int FrameSizeBorder = 1;
         private const int FramePaddedBorder = 4;
-        private const int FrameFixedBorder = 3;
         private const int FrameEdge = 2;
         private const int FrameCaption = 23;
         private const int FrameSmallCaption = 23;
@@ -8040,7 +8039,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         {
             GetOuterFrame(Instance, Window, out int Border, out int Caption);
             if ((Window.ExStyle & WindowExStyleClientEdge) != 0)
-                Border += WinSysHelper.ScaleMetric(FrameEdge, Win32kDpi.GetDpi(Window.DpiContext));
+                Border += FrameEdge;
 
             Left = Border;
             Top = Border + Caption + Win32kMenu.GetBarHeight(Window);
@@ -8099,27 +8098,32 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             Bottom = Math.Max((int)Window.Height - HostTop - HostBottom, 0) - Top - ClientHeight;
         }
 
+        // NT: GetWindowBordersWithDpiAwareness.
         private static void GetOuterFrame(BinaryEmulator Instance, WinWindow Window, out int Border, out int Caption)
         {
             uint Style = Window.Style;
             uint ExStyle = Window.ExStyle;
             uint Dpi = Win32kDpi.GetDpi(Window.DpiContext);
 
-            Border = 0;
-            if ((ExStyle & (WindowExStyleStaticEdge | WindowExStyleDlgModalFrame)) == WindowExStyleStaticEdge)
-                Border = 1;
-            else if ((ExStyle & WindowExStyleDlgModalFrame) != 0 || (Style & (WindowStyleThickFrame | WindowStyleDlgFrame)) != 0)
-                Border = 2;
-
-            if ((Style & WindowStyleThickFrame) != 0)
-                Border += WinSysHelper.ScaleMetric(FrameSizeBorder, Dpi) + WinSysHelper.ScaleMetric(FramePaddedBorder, Dpi) - WinSysHelper.ScaleMetric(FrameFixedBorder, Dpi);
-
+            Border = (ExStyle & WindowExStyleWindowEdge) != 0 ? 2 : (ExStyle & WindowExStyleStaticEdge) != 0 ? 1 : 0;
             if ((Style & (WindowStyleBorder | WindowStyleDlgFrame)) != 0 || (ExStyle & WindowExStyleDlgModalFrame) != 0)
                 Border++;
+
+            Border += GetSizingBorder(Instance, Window);
 
             Caption = HasCaption(Style)
                 ? WinSysHelper.ScaleMetric((ExStyle & WindowExStyleToolWindow) != 0 ? FrameSmallCaption : FrameCaption, Dpi)
                 : 0;
+        }
+
+        // A program for a Windows before 6.0 gets this border only on a window that can be sized.
+        private static int GetSizingBorder(BinaryEmulator Instance, WinWindow Window)
+        {
+            if ((Window.Style & WindowStyleThickFrame) == 0 && (!HasCaption(Window.Style) || Instance.WinHelper.UsesOldFrameMetrics))
+                return 0;
+
+            uint Dpi = Win32kDpi.GetDpi(Window.DpiContext);
+            return WinSysHelper.ScaleMetric(FramePaddedBorder, Dpi) + WinSysHelper.ScaleMetric(FrameSizeBorder, Dpi);
         }
 
         // NT: xxxCalcClientRect. A bar takes its room only when the client is larger than the bar. Top level frames are the
@@ -8167,7 +8171,6 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
             uint Style = Window.Style;
             uint ExStyle = Window.ExStyle;
-            uint Dpi = Win32kDpi.GetDpi(Window.DpiContext);
             ulong Hdc = CreateDeviceContext(Instance, Window.Hwnd, true);
             if (Hdc == 0)
                 return;
@@ -8175,20 +8178,19 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             GdiClipRect Rect = new GdiClipRect { Left = HostLeft, Top = HostTop, Right = (int)Window.Width - HostRight, Bottom = (int)Window.Height - HostBottom };
             if (!Child)
                 Rect.Top += Win32kMenu.DrawBar(Instance, Window, Hdc, Rect);
-            else if ((ExStyle & (WindowExStyleStaticEdge | WindowExStyleDlgModalFrame)) == WindowExStyleStaticEdge)
-            {
-                DrawFrameLine(Instance, Hdc, ref Rect, COLOR_BTNSHADOW, COLOR_BTNHIGHLIGHT);
-            }
-            else if ((ExStyle & WindowExStyleDlgModalFrame) != 0 || (Style & (WindowStyleThickFrame | WindowStyleDlgFrame)) != 0)
+            else if ((ExStyle & WindowExStyleWindowEdge) != 0)
             {
                 DrawFrameLine(Instance, Hdc, ref Rect, COLOR_3DLIGHT, COLOR_3DDKSHADOW);
                 DrawFrameLine(Instance, Hdc, ref Rect, COLOR_BTNHIGHLIGHT, COLOR_BTNSHADOW);
             }
-
-            if (Child && (Style & WindowStyleThickFrame) != 0)
+            else if ((ExStyle & WindowExStyleStaticEdge) != 0)
             {
-                int Sizing = WinSysHelper.ScaleMetric(FrameSizeBorder, Dpi) + WinSysHelper.ScaleMetric(FramePaddedBorder, Dpi)
-                    - WinSysHelper.ScaleMetric(FrameFixedBorder, Dpi);
+                DrawFrameLine(Instance, Hdc, ref Rect, COLOR_BTNSHADOW, COLOR_BTNHIGHLIGHT);
+            }
+
+            if (Child)
+            {
+                int Sizing = GetSizingBorder(Instance, Window);
                 for (int i = 0; i < Sizing; i++)
                     DrawFrameLine(Instance, Hdc, ref Rect, COLOR_ACTIVEBORDER, COLOR_ACTIVEBORDER);
             }
@@ -8203,13 +8205,8 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
             if ((ExStyle & WindowExStyleClientEdge) != 0)
             {
-                int Edge = WinSysHelper.ScaleMetric(FrameEdge, Dpi);
                 DrawFrameLine(Instance, Hdc, ref Rect, COLOR_BTNSHADOW, COLOR_BTNHIGHLIGHT);
-                if (Edge > 1)
-                    DrawFrameLine(Instance, Hdc, ref Rect, COLOR_3DDKSHADOW, COLOR_3DLIGHT);
-
-                for (int i = 2; i < Edge; i++)
-                    DrawFrameLine(Instance, Hdc, ref Rect, COLOR_BTNFACE, COLOR_BTNFACE);
+                DrawFrameLine(Instance, Hdc, ref Rect, COLOR_3DDKSHADOW, COLOR_3DLIGHT);
             }
 
             DrawScrollBars(Instance, Window, Hdc);
