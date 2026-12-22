@@ -142,6 +142,7 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
         private const int HTTRANSPARENT = -1;
         private const uint WM_CLOSE = 0x0010;
         private const uint WM_ERASEBKGND = 0x0014;
+        private const uint WM_WINDOWPOSCHANGING = 0x0046;
         private const uint WM_SIZE = 0x0005;
         private const uint WM_MOVE = 0x0003;
         private const uint SIZE_MINIMIZED = 1;
@@ -232,6 +233,7 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
         private const int SW_SHOWNA = 8;
         private const int SW_MAXIMIZE = 3;
         private const int SW_RESTORE = 9;
+        private const uint WPF_RESTORETOMAXIMIZED = 0x0002;
 
         private static readonly IntPtr HWND_TOPMOST = new(-1);
         private static readonly IntPtr HWND_NOTOPMOST = new(-2);
@@ -259,6 +261,7 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
         private const uint SWP_NOACTIVATE = 0x0010;
         private const uint SWP_FRAMECHANGED = 0x0020;
         private const uint SWP_NOOWNERZORDER = 0x0200;
+        private const uint SWP_STATECHANGED = 0x8000;
 
         private const uint WM_DPICHANGED = 0x02E0;
 
@@ -2075,7 +2078,12 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                     command = SW_SHOWNA;
 
                 using (new GuestApplyScope(_manager))
+                {
+                    if (_visible && _state == WindowState.Normal && IsIconic(_hwnd))
+                        ForgetMaximized();
+
                     ShowWindow(_hwnd, command);
+                }
 
                 PlaceOverlay();
                 if (!_visible)
@@ -2085,6 +2093,18 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                     ApplyBounds();
                 else
                     ReportGeometry(int.MinValue, int.MinValue, -1, -1);
+            }
+
+            // A window that was minimized while it was maximized goes back to maximized, unless its placement says otherwise.
+            private void ForgetMaximized()
+            {
+                WINDOWPLACEMENT placement = new WINDOWPLACEMENT { Length = (uint)Marshal.SizeOf<WINDOWPLACEMENT>() };
+                if (!GetWindowPlacement(_hwnd, ref placement) || (placement.Flags & WPF_RESTORETOMAXIMIZED) == 0)
+                    return;
+
+                placement.Flags = 0;
+                placement.ShowCommand = SW_SHOWMINNOACTIVE;
+                SetWindowPlacement(_hwnd, ref placement);
             }
 
             private uint SizeType => IsZoomed(_hwnd) ? SIZE_MAXIMIZED : 0u;
@@ -2156,6 +2176,21 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                 POINT* points = (POINT*)minMaxInfo;
                 points[1] = new POINT { X = work.Right - work.Left, Y = work.Bottom - work.Top };
                 points[2] = new POINT { X = work.Left - monitor.Left, Y = work.Top - monitor.Top };
+            }
+
+            // NT: xxxInitSendValidateMinMaxInfoEx adds what the monitor has more than the primary one to a maximized size that
+            // covers the primary one, so the size it was given can end up past the work area.
+            private unsafe void KeepInWorkArea(IntPtr windowPos)
+            {
+                WINDOWPOS* position = (WINDOWPOS*)windowPos;
+                if ((position->Flags & (SWP_STATECHANGED | SWP_NOSIZE)) != SWP_STATECHANGED || !IsZoomed(_hwnd)
+                    || !HostDisplayMetrics.TryGetMonitorAreas(_hwnd, out _, out GdiClipRect work))
+                {
+                    return;
+                }
+
+                position->Width = Math.Min(position->Width, work.Right - work.Left);
+                position->Height = Math.Min(position->Height, work.Bottom - work.Top);
             }
 
             // The loop takes the button release, and the guest saw the press.
@@ -2448,6 +2483,10 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                         ForwardRawInput(lParam);
                         break;
 
+                    case WM_WINDOWPOSCHANGING when _keepsTaskbar:
+                        KeepInWorkArea(lParam);
+                        break;
+
                     case WM_GETMINMAXINFO when _keepsTaskbar:
                         LimitToWorkArea(lParam);
                         return IntPtr.Zero;
@@ -2622,6 +2661,37 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
             public int X;
             public int Y;
         }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct WINDOWPOS
+        {
+            public IntPtr Window;
+            public IntPtr InsertAfter;
+            public int X;
+            public int Y;
+            public int Width;
+            public int Height;
+            public uint Flags;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct WINDOWPLACEMENT
+        {
+            public uint Length;
+            public uint Flags;
+            public int ShowCommand;
+            public POINT MinimizedPosition;
+            public POINT MaximizedPosition;
+            public RECT NormalPosition;
+        }
+
+        [DllImport("user32.dll")]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool GetWindowPlacement(IntPtr hWnd, ref WINDOWPLACEMENT lpwndpl);
+
+        [DllImport("user32.dll")]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool SetWindowPlacement(IntPtr hWnd, ref WINDOWPLACEMENT lpwndpl);
 
         [DllImport("user32.dll", SetLastError = true)]
         [return: MarshalAs(UnmanagedType.Bool)]

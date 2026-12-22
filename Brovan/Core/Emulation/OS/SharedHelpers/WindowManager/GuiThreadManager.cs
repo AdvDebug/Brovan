@@ -349,7 +349,7 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                 return;
 
             TopLevelFrame present = frame;
-            present.HostGeometryStale = HostEventQueue.IsGeometryPending(frame.Window);
+            present.HostGeometryStale = HostEventQueue.IsGeometryPending(frame.Window, frame.PlaceRevision);
 
             lock (_presentSync)
             {
@@ -1419,8 +1419,14 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                     host.SetLayeredAttributes(frame.LayeredColorKey, frame.LayeredAlpha, frame.LayeredFlags);
                 }
 
+                // The host picks the rectangle of a maximized window, unless the program placed it after that.
+                uint showRevision = frame.State == WindowState.Normal ? frame.PlaceRevision : frame.StateRevision;
+                bool placed = frame.State != WindowState.Maximized || frame.PlaceRevision != frame.StateRevision;
+
                 if (frame.HostGeometryStale)
                 {
+                    record.PlaceRevision = baseline.PlaceRevision;
+                    record.StateRevision = baseline.StateRevision;
                     record.State = baseline.State;
                     record.ClientX = baseline.ClientX;
                     record.ClientY = baseline.ClientY;
@@ -1433,12 +1439,18 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                 }
                 else
                 {
-                    if (baseline.State != frame.State)
-                        host.State = frame.State;
-
-                    if (frameChanged || baseline.ContentX != frame.ContentX || baseline.ContentY != frame.ContentY
-                        || baseline.ContentWidth != frame.ContentWidth || baseline.ContentHeight != frame.ContentHeight)
+                    bool stateAsked = baseline.State != frame.State || baseline.StateRevision != frame.StateRevision;
+                    if (stateAsked)
                     {
+                        HostEventQueue.BeginAnswer(entry.Window, showRevision);
+                        host.State = frame.State;
+                    }
+
+                    if ((placed || !stateAsked) && (frameChanged || baseline.PlaceRevision != frame.PlaceRevision
+                        || baseline.ContentX != frame.ContentX || baseline.ContentY != frame.ContentY
+                        || baseline.ContentWidth != frame.ContentWidth || baseline.ContentHeight != frame.ContentHeight))
+                    {
+                        HostEventQueue.BeginAnswer(entry.Window, frame.PlaceRevision);
                         host.SetClientBounds(frame.ContentX, frame.ContentY, frame.ContentWidth, frame.ContentHeight);
                         ResizeStore(host);
                     }
@@ -1452,7 +1464,15 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                 }
 
                 if (baseline.Visible != frame.Visible)
+                {
+                    HostEventQueue.BeginAnswer(entry.Window, showRevision);
                     host.SetShown(frame.Visible);
+                    if (frame.Visible && frame.State == WindowState.Maximized && placed && !frame.HostGeometryStale)
+                    {
+                        HostEventQueue.BeginAnswer(entry.Window, frame.PlaceRevision);
+                        host.SetClientBounds(frame.ContentX, frame.ContentY, frame.ContentWidth, frame.ContentHeight);
+                    }
+                }
 
                 if (frame.Visible && (!baseline.Visible || baseline.ContentWidth != frame.ContentWidth || baseline.ContentHeight != frame.ContentHeight))
                     _stores.AllowRetry();
@@ -1475,6 +1495,7 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
             }
             finally
             {
+                HostEventQueue.EndAnswer();
                 ReturnLayered(layered);
             }
 

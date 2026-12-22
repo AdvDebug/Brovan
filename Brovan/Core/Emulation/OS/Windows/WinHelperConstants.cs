@@ -3097,6 +3097,11 @@ namespace Brovan.Core.Emulation.OS.Windows
         internal WindowPlace? NormalPlace;
         internal bool WasMaximized;
 
+        // Counts what the program does to the place or the show state. The host answers a request with its number, and the
+        // answer to an older one is out of date. StateRevision is the count at the last change of the state.
+        internal uint PlaceRevision = 1;
+        internal uint StateRevision = 1;
+
         // NT: WFSENDSIZEMOVE. An overlapped window gets its first WM_SIZE and WM_MOVE when it is first shown.
         internal bool SizeMoveOwed;
 

@@ -10097,6 +10097,8 @@ namespace Brovan.Core.Emulation.OS.Windows
                 Visible = IsShownOnHost(Window) && Window.Width != 0 && Window.Height != 0,
                 Enabled = (Window.Style & Win32kHelper.WindowStyleDisabled) == 0,
                 State = Window.Minimized ? WindowState.Minimized : Window.Maximized ? WindowState.Maximized : WindowState.Normal,
+                PlaceRevision = Window.PlaceRevision,
+                StateRevision = Window.StateRevision,
                 DpiAwareness = Win32kDpi.GetHostAwareness(Emulator),
                 LayeredByAttributes = Window.LayeredByAttributes,
                 LayeredFlags = Window.LayeredFlags,

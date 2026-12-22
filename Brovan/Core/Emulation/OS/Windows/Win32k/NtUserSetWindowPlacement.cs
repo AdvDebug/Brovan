@@ -44,6 +44,9 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             // NT: xxxSetWindowPlacement moves a window that is neither minimized nor maximized. Another window gets the normal
             // place, and the show command puts it there.
             Window.WasMaximized = false;
+            if (Window.Minimized)
+                Win32kHelper.SetShowState(Window, true, false);
+
             if (Window.Minimized || Window.Maximized)
                 Window.NormalPlace = new WindowPlace(Left, Top, (uint)Math.Max(Right - Left, 0), (uint)Math.Max(Bottom - Top, 0));
             else if (Win32kHelper.SendWindowPos(Instance, Window, new WinWindowPosChange

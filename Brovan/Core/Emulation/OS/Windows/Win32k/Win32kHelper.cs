@@ -663,6 +663,9 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 Window.Height = (uint)Math.Max(Position.Height, 0);
             }
 
+            if (Window.X != OldX || Window.Y != OldY || Window.Width != OldWidth || Window.Height != OldHeight)
+                Window.PlaceRevision++;
+
             if ((Position.Flags & SWP_HIDEWINDOW) != 0)
                 SetVisible(Window, false);
             else if ((Position.Flags & SWP_SHOWWINDOW) != 0)
@@ -6370,6 +6373,9 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 if (SourceGone)
                     continue;
 
+                if (Event.Answers != 0 && Event.Answers != Instance.WinHelper.GetWindow(Source)?.PlaceRevision)
+                    continue;
+
                 ulong Root = Source != 0 ? Source : Presented;
                 if (Event.ScreenPoint && !TryRouteScreenPointer(Instance, in Event, ref Root))
                     continue;
@@ -8187,7 +8193,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
             // The size follows, and the place before the move is the normal one.
             if (WParam == SIZE_MAXIMIZED && !Window.Minimized)
-                SetShowState(Window, false, true);
+                TakeShowState(Window, false, true);
 
             Window.X = X;
             Window.Y = Y;
@@ -8230,7 +8236,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 return false;
 
             DropOutdatedFrame(Window);
-            SetShowState(Window, Minimized, Maximized);
+            TakeShowState(Window, Minimized, Maximized);
             Window.Width = OuterWidth;
             Window.Height = OuterHeight;
             Window.MenuBarStale = true;
@@ -8250,6 +8256,14 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         }
 
         internal static void SetShowState(WinWindow Window, bool Minimized, bool Maximized)
+        {
+            if (Minimized != Window.Minimized || (!Minimized && Maximized != Window.Maximized))
+                Window.StateRevision = ++Window.PlaceRevision;
+
+            TakeShowState(Window, Minimized, Maximized);
+        }
+
+        private static void TakeShowState(WinWindow Window, bool Minimized, bool Maximized)
         {
             if (!Minimized && !Maximized)
                 Window.NormalPlace = null;

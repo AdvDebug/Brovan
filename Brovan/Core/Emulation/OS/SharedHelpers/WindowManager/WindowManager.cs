@@ -29,7 +29,17 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
             public int OriginY;
             public bool ScreenPoint;
             public long Tick;
+
+            // The place revision of the guest request whose outcome this geometry is, or 0 when the host or the user made it.
+            public uint Answers;
         }
+
+        // The guest request the calling host thread applies now.
+        [ThreadStatic] private static (ulong Window, uint Revision) _answering;
+
+        internal static void BeginAnswer(ulong window, uint revision) => _answering = (window, revision);
+
+        internal static void EndAnswer() => _answering = default;
 
         private static readonly object InputSync = new();
         private static HostEvent[] _input = new HostEvent[InitialCapacity];
@@ -111,12 +121,28 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
             }
         }
 
-        public static bool GeometryPending => IsGeometryPending(0);
+        public static bool GeometryPending => IsGeometryPending(0, 0);
 
-        public static bool IsGeometryPending(ulong window)
+        // An answer to an older request than the given one does not count.
+        public static bool IsGeometryPending(ulong window, uint revision)
         {
             lock (InputSync)
-                return _pendingGeometry.ContainsKey(window);
+            {
+                if (!_pendingGeometry.ContainsKey(window))
+                    return false;
+
+                for (int i = 0; i < _count; i++)
+                {
+                    ref HostEvent queued = ref _input[(_head + i) & (_input.Length - 1)];
+                    if ((queued.Message == WM_SIZE || queued.Message == WM_MOVE) && queued.Window == window
+                        && (queued.Answers == 0 || queued.Answers == revision))
+                    {
+                        return true;
+                    }
+                }
+
+                return false;
+            }
         }
 
         public static void MarkDpiChanged(uint dpi)
@@ -221,7 +247,15 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
 
         public static void Enqueue(uint message, ulong wParam, ulong lParam, ulong window)
         {
-            Enqueue(new HostEvent { Message = message, WParam = wParam, LParam = lParam, Window = window });
+            bool geometry = message == WM_SIZE || message == WM_MOVE;
+            Enqueue(new HostEvent
+            {
+                Message = message,
+                WParam = wParam,
+                LParam = lParam,
+                Window = window,
+                Answers = geometry && window != 0 && window == _answering.Window ? _answering.Revision : 0,
+            });
         }
 
         public static void EnqueuePointer(uint message, ulong wParam, ulong lParam, ulong window, int originX, int originY)
@@ -1294,9 +1328,15 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
 
         public bool HostGeometryStale;
 
+        // WinWindow.PlaceRevision and WinWindow.StateRevision.
+        public uint PlaceRevision;
+        public uint StateRevision;
+
         public bool Matches(in TopLevelFrame other)
         {
-            return Owner == other.Owner
+            return PlaceRevision == other.PlaceRevision
+                && StateRevision == other.StateRevision
+                && Owner == other.Owner
                 && ClientX == other.ClientX
                 && ClientY == other.ClientY
                 && ClientWidth == other.ClientWidth
