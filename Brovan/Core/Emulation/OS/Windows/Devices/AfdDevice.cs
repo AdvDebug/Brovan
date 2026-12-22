@@ -101,6 +101,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         private const uint AFD_DISCONNECT_SEND = 0x1;
         private const uint AFD_DISCONNECT_RECV = 0x2;
+        private const uint AFD_DISCONNECT_ABORT = 0x4;
         private const uint AfdDisconnectInfoSize = 0x10;
 
         private const uint WaitForListenMinOutput = 12;
@@ -128,6 +129,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         private uint _reported;
 
         private NTSTATUS _abortStatus;
+        private IPEndPoint? _abortedName;
         private bool _receiveShut;
 
         private readonly EndpointWaits _waits = new();
@@ -163,18 +165,24 @@ namespace Brovan.Core.Emulation.OS.Windows
             _PendingAccepted.Clear();
         }
 
-        // Dispose blocks while the watcher's Select holds the socket.
         private void ReleaseSocket(BinaryEmulator Instance)
+        {
+            CloseHostSocket(Instance);
+            _connectedAt = 0;
+            _reported = 0;
+            _abortStatus = NTSTATUS.STATUS_SUCCESS;
+            _abortedName = null;
+            _receiveShut = false;
+        }
+
+        // Dispose blocks while the watcher's Select holds the socket.
+        private void CloseHostSocket(BinaryEmulator Instance)
         {
             BrovanSocket? Released = _socket;
             _socket = null;
-            _connectedAt = 0;
             _readArm?.Release();
             _readArm = null;
             _selectReads = false;
-            _reported = 0;
-            _abortStatus = NTSTATUS.STATUS_SUCCESS;
-            _receiveShut = false;
             if (Released != null)
                 Instance.WinHelper.AfdRequests.ReleaseSocket(this, Released);
         }
@@ -239,7 +247,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         private void EnsureSocket()
         {
-            if (_socket != null)
+            if (_socket != null || IsAborted())
                 return;
 
             AddressFamily Family = TranslateWinAf(WinAf);
@@ -683,7 +691,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return NTSTATUS.STATUS_INVALID_HANDLE;
 
             if (Target._superAcceptTarget || ReferenceEquals(Target, this) || Target.IsListening || Target._connectPending ||
-                Target.WinType != WinType || (Target._socket != null && (Target._socket.IsBound || Target._socket.Connected)))
+                Target.WinType != WinType || Target.IsAborted() || (Target._socket != null && (Target._socket.IsBound || Target._socket.Connected)))
                 return NTSTATUS.STATUS_INVALID_PARAMETER;
 
             Target._superAcceptTarget = true;
@@ -928,9 +936,6 @@ namespace Brovan.Core.Emulation.OS.Windows
         private NTSTATUS IoctlSend(ref DeviceData Data, BinaryEmulator Instance)
         {
             EnsureSocket();
-            if (_socket == null)
-                return NTSTATUS.STATUS_UNSUCCESSFUL;
-
             NTSTATUS Status = ReadTransferInfo(in Data, Instance, out TransferBuffers Buffers, out uint AfdFlags, out _);
             if (Status != NTSTATUS.STATUS_SUCCESS)
                 return Status;
@@ -938,7 +943,13 @@ namespace Brovan.Core.Emulation.OS.Windows
             bool Pended = false;
             try
             {
-                if (!IsAborted() && !IsSocketRemoteAllowed(Instance, _socket, true))
+                if (IsAborted())
+                    return _abortStatus;
+
+                if (_socket == null)
+                    return NTSTATUS.STATUS_UNSUCCESSFUL;
+
+                if (!IsSocketRemoteAllowed(Instance, _socket, true))
                     return NTSTATUS.STATUS_NETWORK_UNREACHABLE;
 
                 if (Buffers.Total == 0)
@@ -1041,9 +1052,6 @@ namespace Brovan.Core.Emulation.OS.Windows
         private NTSTATUS IoctlReceive(ref DeviceData Data, BinaryEmulator Instance)
         {
             EnsureSocket();
-            if (_socket == null)
-                return NTSTATUS.STATUS_UNSUCCESSFUL;
-
             NTSTATUS Status = ReadTransferInfo(in Data, Instance, out TransferBuffers Buffers, out uint AfdFlags, out uint TdiFlags);
             if (Status != NTSTATUS.STATUS_SUCCESS)
                 return Status;
@@ -1052,7 +1060,13 @@ namespace Brovan.Core.Emulation.OS.Windows
             bool Pended = false;
             try
             {
-                if (!IsAborted() && !IsSocketRemoteAllowed(Instance, _socket, true))
+                if (IsAborted())
+                    return _abortStatus;
+
+                if (_socket == null)
+                    return NTSTATUS.STATUS_UNSUCCESSFUL;
+
+                if (!IsSocketRemoteAllowed(Instance, _socket, true))
                     return NTSTATUS.STATUS_NETWORK_UNREACHABLE;
 
                 PendingRequests Requests = Instance.WinHelper.AfdRequests;
@@ -1134,12 +1148,15 @@ namespace Brovan.Core.Emulation.OS.Windows
             return true;
         }
 
-        private NTSTATUS IoctlPartialDisconnect(in DeviceData Data)
+        private NTSTATUS IoctlPartialDisconnect(in DeviceData Data, BinaryEmulator Instance)
         {
             if (Data.InputBuffer == null || GuestInputLength(in Data) < AfdDisconnectInfoSize)
                 return NTSTATUS.STATUS_INVALID_PARAMETER;
 
             if (_socket?.SocketType == SocketType.Dgram)
+                return NTSTATUS.STATUS_SUCCESS;
+
+            if (IsAborted())
                 return NTSTATUS.STATUS_SUCCESS;
 
             if (_socket == null || !_socket.Connected)
@@ -1148,6 +1165,15 @@ namespace Brovan.Core.Emulation.OS.Windows
             uint DisconnectType = ReadU32(Data.InputBuffer, 0);
             try
             {
+                if ((DisconnectType & AFD_DISCONNECT_ABORT) != 0)
+                {
+                    _abortedName = _socket.LocalEndPoint as IPEndPoint;
+                    _socket.LingerState = new LingerOption(true, 0);
+                    _abortStatus = NTSTATUS.STATUS_CONNECTION_ABORTED;
+                    Instance.WinHelper.AfdRequests.ConnectionAborted(Instance, this);
+                    return NTSTATUS.STATUS_SUCCESS;
+                }
+
                 if ((DisconnectType & AFD_DISCONNECT_RECV) != 0)
                 {
                     _socket.Shutdown(SocketShutdown.Receive);
@@ -1285,7 +1311,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         private NTSTATUS IoctlGetAddress(ref DeviceData Data)
         {
             EnsureSocket();
-            if (_socket == null)
+            if (_socket == null && _abortedName == null)
                 return NTSTATUS.STATUS_UNSUCCESSFUL;
 
             uint OutputLength = GuestOutputLength(in Data);
@@ -1294,7 +1320,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             try
             {
-                if (_socket.LocalEndPoint is not IPEndPoint LocalEndPoint)
+                if ((_abortedName ?? _socket!.LocalEndPoint) is not IPEndPoint LocalEndPoint)
                     return NTSTATUS.STATUS_INVALID_PARAMETER;
 
                 byte[] SockAddr = BuildSockaddr(LocalEndPoint);
@@ -1820,7 +1846,10 @@ namespace Brovan.Core.Emulation.OS.Windows
         {
             EntryStatus = NTSTATUS.STATUS_SUCCESS;
             BrovanSocket? HostSocket = _socket;
-            if (HostSocket == null || _connectPending)
+            if (HostSocket == null)
+                return IsAborted() ? Requested & (AFD_POLL_ABORT | PollWriteEvents) : 0;
+
+            if (_connectPending)
                 return 0;
 
             if ((int)_connectFailure < 0 && !HostSocket.Connected)
@@ -1892,7 +1921,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                     AFD_SUPER_CONNECT => IoctlSuperConnect(ref Data, Instance),
                     AFD_POLL => IoctlPoll(ref Data, Instance),
                     AFD_SET_INFO => IoctlSetInfo(in Data),
-                    AFD_PARTIAL_DISCONNECT => IoctlPartialDisconnect(in Data),
+                    AFD_PARTIAL_DISCONNECT => IoctlPartialDisconnect(in Data, Instance),
                     AFD_EVENT_SELECT => IoctlEventSelect(in Data, Instance),
                     AFD_ENUM_NETWORK_EVENTS => IoctlEnumNetworkEvents(ref Data, Instance),
                     AFD_RECEIVE_DATAGRAM => Policy.Mode == NetworkAccessMode.Full ? NTSTATUS.STATUS_SUCCESS : NTSTATUS.STATUS_NETWORK_UNREACHABLE,
@@ -2638,6 +2667,25 @@ namespace Brovan.Core.Emulation.OS.Windows
                 }
             }
 
+            // AfdBeginAbort
+            internal void ConnectionAborted(BinaryEmulator Instance, AfdDevice Endpoint)
+            {
+                EndTransfers(Instance, Endpoint, Datagram: false);
+                Endpoint.CloseHostSocket(Instance);
+                Endpoint.Report(AFD_POLL_ABORT | AFD_POLL_SEND);
+                Recheck(Instance, Endpoint);
+            }
+
+            private void EndTransfers(BinaryEmulator Instance, AfdDevice Endpoint, bool Datagram)
+            {
+                while (Endpoint._waits.FirstTransfer() is PendingTransfer Transfer)
+                {
+                    NTSTATUS Status = Datagram ? NTSTATUS.STATUS_CANCELLED :
+                        Transfer.Posted ? NTSTATUS.STATUS_CONNECTION_ABORTED : NTSTATUS.STATUS_LOCAL_DISCONNECT;
+                    Retire(Instance, Transfer, Status, 0);
+                }
+            }
+
             // AfdCleanupCore
             internal void EndpointClosed(BinaryEmulator Instance, AfdDevice Endpoint)
             {
@@ -2656,13 +2704,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                     }
                 }
 
-                while (Waits.FirstTransfer() is PendingTransfer Transfer)
-                {
-                    NTSTATUS Status = Datagram ? NTSTATUS.STATUS_CANCELLED :
-                        Transfer.Posted ? NTSTATUS.STATUS_CONNECTION_ABORTED : NTSTATUS.STATUS_LOCAL_DISCONNECT;
-                    Retire(Instance, Transfer, Status, 0);
-                }
-
+                EndTransfers(Instance, Endpoint, Datagram);
                 for (int i = 0; i < Accepts.Count;)
                 {
                     PendingAccept Accept = Accepts[i];
