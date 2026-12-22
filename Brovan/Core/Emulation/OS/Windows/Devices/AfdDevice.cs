@@ -79,10 +79,8 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         private const uint StreamReadEvents = AFD_POLL_RECEIVE | AFD_POLL_DISCONNECT | AFD_POLL_ABORT;
 
-        private const uint PollReadEvents = AFD_POLL_RECEIVE | AFD_POLL_DISCONNECT | AFD_POLL_ACCEPT;
+        private const uint PollReadEvents = StreamReadEvents | AFD_POLL_ACCEPT;
         private const uint PollWriteEvents = AFD_POLL_SEND | AFD_POLL_CONNECT;
-        // AFD raises LOCAL_CLOSE only on the last handle close.
-        private const uint PollErrorEvents = AFD_POLL_CONNECT_FAIL | AFD_POLL_ABORT;
 
         private const uint AFD_INFO_BLOCKING_MODE = 2;
         private const uint AFD_INFO_MAX_SEND_SIZE = 3;
@@ -436,43 +434,6 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             Remote = FromIp;
             return true;
-        }
-
-        private static uint MapPollEventsToTriggered(uint Requested, bool ReadReady, bool WriteReady, bool ErrorReady, bool IsListening)
-        {
-            uint Triggered = 0;
-
-            if (ReadReady)
-            {
-                if (!IsListening && (Requested & AFD_POLL_RECEIVE) != 0)
-                    Triggered |= AFD_POLL_RECEIVE;
-
-                if (IsListening && (Requested & AFD_POLL_ACCEPT) != 0)
-                    Triggered |= AFD_POLL_ACCEPT;
-
-                if ((Requested & AFD_POLL_DISCONNECT) != 0)
-                    Triggered |= AFD_POLL_DISCONNECT;
-            }
-
-            if (WriteReady)
-            {
-                if ((Requested & AFD_POLL_SEND) != 0)
-                    Triggered |= AFD_POLL_SEND;
-
-                if ((Requested & AFD_POLL_CONNECT) != 0)
-                    Triggered |= AFD_POLL_CONNECT;
-            }
-
-            if (ErrorReady)
-            {
-                if ((Requested & AFD_POLL_CONNECT_FAIL) != 0)
-                    Triggered |= AFD_POLL_CONNECT_FAIL;
-
-                if ((Requested & AFD_POLL_ABORT) != 0)
-                    Triggered |= AFD_POLL_ABORT;
-            }
-
-            return Triggered;
         }
 
         private static bool IsEndpointAllowed(BinaryEmulator Instance, EndPoint EndPointValue)
@@ -1661,6 +1622,12 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (IsAborted())
                 return AFD_POLL_ABORT;
 
+            if (_receiveShut)
+                return 0;
+
+            if (Socket.SocketType != SocketType.Stream)
+                return Socket.Poll(0, SelectMode.SelectRead) ? AFD_POLL_RECEIVE : 0;
+
             Span<byte> First = stackalloc byte[1];
             int Count = Socket.Receive(First, SocketFlags.Peek, out SocketError Error);
             if (Error == SocketError.Success)
@@ -1668,6 +1635,10 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             return NoteAbort(Error) ? AFD_POLL_ABORT : 0;
         }
+
+        private bool AwaitsRead(BrovanSocket Socket) =>
+            (_reported & StreamReadEvents) == 0 && !_receiveShut &&
+            (Socket.SocketType != SocketType.Stream || Socket.Connected || IsAborted());
 
         private byte SelectModes()
         {
@@ -1683,7 +1654,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return 0;
 
             byte Modes = 0;
-            if ((Selected & StreamReadEvents) != 0 && (_reported & StreamReadEvents) == 0 && !_receiveShut)
+            if ((Selected & StreamReadEvents) != 0 && AwaitsRead(Socket))
                 Modes |= HostSocketWatcher.WatchRead;
 
             if ((Selected & ~_reported & AFD_POLL_SEND) != 0 && _waits.Sends.Count == 0)
@@ -1695,17 +1666,20 @@ namespace Brovan.Core.Emulation.OS.Windows
         private void RecordReadiness()
         {
             byte Modes = SelectModes();
-            if (Modes == 0)
-                return;
+            if (Modes != 0)
+                AskHost(_socket!, Modes);
+        }
 
+        private uint AskHost(BrovanSocket Socket, byte Modes)
+        {
             uint Shown = 0;
             try
             {
                 if ((Modes & HostSocketWatcher.WatchRead) != 0)
-                    Shown = ReadableEvents(_socket!);
+                    Shown = ReadableEvents(Socket);
 
-                if ((Modes & HostSocketWatcher.WatchWrite) != 0 && _socket!.Poll(0, SelectMode.SelectWrite))
-                    Shown |= AFD_POLL_SEND;
+                if ((Modes & HostSocketWatcher.WatchWrite) != 0 && Socket.Poll(0, SelectMode.SelectWrite))
+                    Shown |= PollWriteEvents;
             }
             catch (Exception Ex)
             {
@@ -1714,15 +1688,16 @@ namespace Brovan.Core.Emulation.OS.Windows
                 Shown = AFD_POLL_ABORT;
             }
 
-            Report(Shown);
-        }
-
-        private void Report(uint Shown)
-        {
             // NT: an abort also ends the wait for room to send.
             if ((Shown & AFD_POLL_ABORT) != 0)
                 Shown |= AFD_POLL_SEND;
 
+            Report(Shown & ~AFD_POLL_CONNECT);
+            return Shown;
+        }
+
+        private void Report(uint Shown)
+        {
             uint New = Shown & ~_reported;
             _reported |= New;
             _events.Record(New, NTSTATUS.STATUS_SUCCESS);
@@ -1854,22 +1829,11 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return Requested & AFD_POLL_CONNECT_FAIL;
             }
 
-            bool ReadReady = false;
-            bool WriteReady = false;
-            bool ErrorReady = false;
+            byte Modes = (Requested & PollReadEvents) != 0 ? HostSocketWatcher.WatchRead : (byte)0;
+            if ((Requested & PollWriteEvents) != 0)
+                Modes |= HostSocketWatcher.WatchWrite;
 
-            try
-            {
-                ReadReady = (Requested & PollReadEvents) != 0 && HostSocket.Poll(0, SelectMode.SelectRead);
-                WriteReady = (Requested & PollWriteEvents) != 0 && HostSocket.Poll(0, SelectMode.SelectWrite);
-                ErrorReady = (Requested & PollErrorEvents) != 0 && HostSocket.Poll(0, SelectMode.SelectError);
-            }
-            catch
-            {
-                ErrorReady = true;
-            }
-
-            return MapPollEventsToTriggered(Requested, ReadReady, WriteReady, ErrorReady, IsListening);
+            return Requested & AskHost(HostSocket, Modes);
         }
 
         // Wider modes would wake the watcher again and again on a socket that stays ready.
@@ -1880,14 +1844,11 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return 0;
 
             byte Modes = 0;
-            if (MapPollEventsToTriggered(Requested, true, false, false, IsListening) != 0)
+            if (IsListening ? (Requested & AFD_POLL_ACCEPT) != 0 : (Requested & StreamReadEvents) != 0 && AwaitsRead(HostSocket))
                 Modes |= HostSocketWatcher.WatchRead;
 
-            if (MapPollEventsToTriggered(Requested, false, true, false, IsListening) != 0)
+            if ((Requested & PollWriteEvents) != 0)
                 Modes |= HostSocketWatcher.WatchWrite;
-
-            if (MapPollEventsToTriggered(Requested, false, false, true, IsListening) != 0)
-                Modes |= HostSocketWatcher.WatchError;
 
             return Modes;
         }
@@ -2989,7 +2950,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             if (CompletedAtOnce)
             {
-                // CheckPollEvents asks select. Unless select agrees, this wait would end again on every pass.
+                // Unless select agrees, this wait would end again on every pass.
                 bool Readable;
                 try
                 {
@@ -3089,7 +3050,6 @@ namespace Brovan.Core.Emulation.OS.Windows
         {
             internal const byte WatchRead = 1;
             internal const byte WatchWrite = 2;
-            internal const byte WatchError = 4;
 
             // .NET refuses a longer list. The wake socket takes one slot of the read list.
             private const int MaxSelectSockets = 65535;
@@ -3111,7 +3071,6 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             private readonly List<Socket> ReadList = new();
             private readonly List<Socket> WriteList = new();
-            private readonly List<Socket> ErrorList = new();
             private readonly List<BrovanSocket> Closing = new();
             private readonly List<AfdDevice> Overflow = new();
             private readonly byte[] WakeBytes = new byte[64];
@@ -3167,9 +3126,8 @@ namespace Brovan.Core.Emulation.OS.Windows
                     if (Merge && Known)
                         Modes |= Current.Modes;
 
-                    // The read arm also reports an abort, which select does not.
                     if (ReadArmed)
-                        Modes &= unchecked((byte)~(WatchRead | WatchError));
+                        Modes &= unchecked((byte)~WatchRead);
 
                     if (Socket == null || Modes == 0)
                     {
@@ -3247,7 +3205,6 @@ namespace Brovan.Core.Emulation.OS.Windows
 
                         ReadList.Clear();
                         WriteList.Clear();
-                        ErrorList.Clear();
                         Selecting.Clear();
                         Overflow.Clear();
                         ReadList.Add(WakeReceiver!);
@@ -3265,8 +3222,6 @@ namespace Brovan.Core.Emulation.OS.Windows
                                 ReadList.Add(Host);
                             if ((Watched.Value.Modes & WatchWrite) != 0)
                                 WriteList.Add(Host);
-                            if ((Watched.Value.Modes & WatchError) != 0)
-                                ErrorList.Add(Host);
                         }
 
                         Overflowed = Overflow.Count != 0;
@@ -3295,7 +3250,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                     bool Failed = false;
                     try
                     {
-                        Socket.Select(ReadList, WriteList, ErrorList, -1);
+                        Socket.Select(ReadList, WriteList, null, -1);
                     }
                     catch (Exception Ex) when (Ex is SocketException or ObjectDisposedException)
                     {
@@ -3329,7 +3284,6 @@ namespace Brovan.Core.Emulation.OS.Windows
                         {
                             PublishReady(ReadList);
                             PublishReady(WriteList);
-                            PublishReady(ErrorList);
                         }
 
                         Published = Ready.Count != Before;
