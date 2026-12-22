@@ -8,7 +8,6 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
     {
         private const uint D3DDDIFMT_R8G8B8 = 20;
         private const uint D3DDDIFMT_A8R8G8B8 = 21;
-        private const uint D3DDDIFMT_X8R8G8B8 = 22;
         private const uint D3DDDIFMT_R5G6B5 = 23;
         private const uint D3DDDIFMT_X1R5G5B5 = 24;
         private const uint D3DDDIFMT_A1R5G5B5 = 25;
@@ -42,7 +41,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                     BitsPerPixel = 24;
                     break;
                 case D3DDDIFMT_A8R8G8B8:
-                case D3DDDIFMT_X8R8G8B8:
+                case Win32kDxgk.FormatX8R8G8B8:
                     BitsPerPixel = 32;
                     break;
                 case D3DDDIFMT_R5G6B5:

@@ -25,7 +25,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         private const uint DisplayDeviceVgaCompatible = 0x00000010;
 
         private const string MonitorName = @"\\.\DISPLAY1\Monitor0";
-        private const string MonitorId = @"MONITOR\Default_Monitor\{4d36e96e-e325-11ce-bfc1-08002be10318}\0001";
+        internal const string MonitorId = @"MONITOR\Default_Monitor\{4d36e96e-e325-11ce-bfc1-08002be10318}\0001";
         private const string MonitorKey = @"\Registry\Machine\System\CurrentControlSet\Control\Class\{4d36e96e-e325-11ce-bfc1-08002be10318}\0001";
 
         public NTSTATUS Handle(BinaryEmulator Instance)

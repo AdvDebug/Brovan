@@ -97,6 +97,9 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
     /// </summary>
     internal static class Win32kDxgk
     {
+        // D3DDDIFMT_X8R8G8B8
+        internal const uint FormatX8R8G8B8 = 22;
+
         internal const uint WddmVersion = 0xC80;
 
         private const uint RenderSupported = 0x1;
