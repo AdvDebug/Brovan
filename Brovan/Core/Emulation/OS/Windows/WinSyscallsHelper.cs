@@ -3948,7 +3948,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                     InitializeProcessTimes(Process, RandomGen.Next(60 * 1000, 2 * 60 * 60 * 1000), true);
             }
 
-            ConsoleHandle = HandleManager.AddHandle(CreateConsoleObject(ConsoleObjectKind.Connect), AccessMask.GenericRead | AccessMask.GenericWrite);
+            ConsoleHandle = HandleManager.AddHandle(CreateConsoleObject(ConsoleObjectKind.Connect), NtCreateFile.ConsoleAccess);
             RegManager.LoadBootHives();
             InitializeSyntheticRegistryDefaults();
 
@@ -12177,8 +12177,8 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (RegManager.IsAppHiveMounted(MountName))
                 return NTSTATUS.STATUS_ACCESS_DENIED;
 
-            AccessMask FileAccess = ReadOnly ? AccessMask.GenericRead : AccessMask.GenericRead | AccessMask.GenericWrite;
-            NTSTATUS Status = NtOpenFile.PrepareExisting(Emulator, ref FilePath, FileAccess, 0, NtOpenFile.FILE_NON_DIRECTORY_FILE,
+            AccessMask FileAccess = NtCreateFile.MapGenericAccess((uint)(ReadOnly ? AccessMask.GenericRead : AccessMask.GenericRead | AccessMask.GenericWrite));
+            NTSTATUS Status = NtOpenFile.PrepareExisting(Emulator, ref FilePath, ref FileAccess, 0, NtOpenFile.FILE_NON_DIRECTORY_FILE,
                 out WindowsFileStream Stream, out _);
 
             bool Created = false;

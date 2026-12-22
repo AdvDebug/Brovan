@@ -346,8 +346,8 @@ namespace Brovan.Core.Emulation.OS.Windows
             Instance.WinHelper.WinProcesses.Add(Process);
             InheritJob(Instance, Process, Pending.ProcessFlags);
 
-            ulong ProcessHandle = Instance.WinHelper.HandleManager.AddHandle(Process, AccessMask.GenericAll, Outputs.ProcessHandleFlags).Handle;
-            ulong ThreadHandle = Instance.WinHelper.HandleManager.AddHandle(Thread, AccessMask.GenericAll, Outputs.ThreadHandleFlags).Handle;
+            ulong ProcessHandle = Instance.WinHelper.HandleManager.AddHandle(Process, AccessMask.ProcessAllAccess, Outputs.ProcessHandleFlags).Handle;
+            ulong ThreadHandle = Instance.WinHelper.HandleManager.AddHandle(Thread, AccessMask.ThreadAllAccess, Outputs.ThreadHandleFlags).Handle;
 
             if (ProcessHandlePtr != 0 && Instance.IsRegionMapped(ProcessHandlePtr, (ulong)PointerSize))
                 Instance.WinHelper.WritePointer(ProcessHandlePtr, ProcessHandle);
@@ -411,7 +411,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (string.IsNullOrEmpty(Path))
                 return 0;
 
-            NTSTATUS Status = NtOpenFile.OpenPath(Instance, Path, (AccessMask)(AdditionalFileAccess | ImageFileAccess), ImageFileShareAccess, ImageFileOpenOptions, false, out ulong Handle);
+            NTSTATUS Status = NtOpenFile.OpenPath(Instance, Path, NtCreateFile.MapGenericAccess(AdditionalFileAccess | ImageFileAccess), ImageFileShareAccess, ImageFileOpenOptions, false, out ulong Handle);
             if (Status != NTSTATUS.STATUS_SUCCESS && AdditionalFileAccess != 0)
                 Status = NtOpenFile.OpenPath(Instance, Path, (AccessMask)ImageFileAccess, ImageFileShareAccess, ImageFileOpenOptions, false, out Handle);
 

@@ -10,7 +10,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         public NTSTATUS Handle(BinaryEmulator Instance)
         {
             ulong FileHandlePtr = Instance.WinHelper.GetArg(0);
-            ulong DesiredAccess = Instance.WinHelper.GetArg(1);
+            AccessMask DesiredAccess = NtCreateFile.MapGenericAccess((uint)Instance.WinHelper.GetArg(1));
             ulong ObjectAttributesPtr = Instance.WinHelper.GetArg(2);
             ulong IoStatusBlockPtr = Instance.WinHelper.GetArg(3);
             uint CreateDisposition = (uint)Instance.WinHelper.GetArg(5);
@@ -69,7 +69,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return Status;
             }
 
-            return NtCreateFile.CreateDeviceHandle(Instance, FileHandlePtr, IoStatusBlockPtr, (AccessMask)(uint)DesiredAccess, GuestPath, Pipe.HandleControl, Pipe, CreateOptions, Inherit);
+            return NtCreateFile.CreateDeviceHandle(Instance, FileHandlePtr, IoStatusBlockPtr, DesiredAccess, GuestPath, Pipe.HandleControl, Pipe, CreateOptions, Inherit);
         }
     }
 }

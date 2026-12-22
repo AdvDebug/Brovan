@@ -14,7 +14,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         {
             using GeneralHelper.IO.ProbeScope Scope = GeneralHelper.IO.BeginProbeScope();
             ulong FileHandlePtr = Instance.WinHelper.GetArg(0);
-            ulong DesiredAccess = Instance.WinHelper.GetArg(1);
+            ulong DesiredAccess = (uint)NtCreateFile.MapGenericAccess((uint)Instance.WinHelper.GetArg(1));
             ulong ObjectAttributes = Instance.WinHelper.GetArg(2);
             ulong IoStatusBlockPtr = Instance.WinHelper.GetArg(3);
 
@@ -79,7 +79,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         {
             Handle = 0;
 
-            NTSTATUS Status = PrepareExisting(Instance, ref Path, DesiredAccess, ShareAccess, OpenOptions, out WindowsFileStream Stream, out bool IsDirectory);
+            NTSTATUS Status = PrepareExisting(Instance, ref Path, ref DesiredAccess, ShareAccess, OpenOptions, out WindowsFileStream Stream, out bool IsDirectory);
             if (Status != NTSTATUS.STATUS_SUCCESS)
             {
                 Stream?.Dispose();
@@ -106,7 +106,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         }
 
         // The stream comes back on failure too, for a caller that creates the file.
-        internal static NTSTATUS PrepareExisting(BinaryEmulator Instance, ref string Path, AccessMask DesiredAccess, uint ShareAccess, uint OpenOptions, out WindowsFileStream Stream, out bool IsDirectory)
+        internal static NTSTATUS PrepareExisting(BinaryEmulator Instance, ref string Path, ref AccessMask DesiredAccess, uint ShareAccess, uint OpenOptions, out WindowsFileStream Stream, out bool IsDirectory)
         {
             Stream = null;
             IsDirectory = (OpenOptions & FILE_DIRECTORY_FILE) != 0 || Path.EndsWith("\\", StringComparison.Ordinal);
@@ -117,10 +117,10 @@ namespace Brovan.Core.Emulation.OS.Windows
             Path = Path.Replace('/', '\\').TrimEnd('\0');
 
             Stream = NtCreateFile.OpenLookupStream(Instance, Path, WinFile.AllowsRead(DesiredAccess), out bool ParentExists);
-            return CheckExistingPath(Instance, Stream, Path, DesiredAccess, ShareAccess, OpenOptions, ParentExists, ref IsDirectory);
+            return CheckExistingPath(Instance, Stream, Path, ref DesiredAccess, ShareAccess, OpenOptions, ParentExists, ref IsDirectory);
         }
 
-        private static NTSTATUS CheckExistingPath(BinaryEmulator Instance, WindowsFileStream Stream, string Path, AccessMask DesiredAccess, uint ShareAccess, uint OpenOptions, bool ParentExists, ref bool IsDirectory)
+        private static NTSTATUS CheckExistingPath(BinaryEmulator Instance, WindowsFileStream Stream, string Path, ref AccessMask DesiredAccess, uint ShareAccess, uint OpenOptions, bool ParentExists, ref bool IsDirectory)
         {
             NTSTATUS Status = NtCreateFile.ClassifyExisting(Stream, Path, OpenOptions, ref IsDirectory, out bool Exists);
             if (Status != NTSTATUS.STATUS_SUCCESS)
@@ -138,6 +138,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                     return NTSTATUS.STATUS_CANNOT_DELETE;
             }
 
+            DesiredAccess = NtCreateFile.ResolveMaximumAccess(DesiredAccess, Stream, IsDirectory);
             if (!IsDirectory && NtCreateFile.RefusesWriteAccess(Stream, DesiredAccess, FILE_OPEN))
                 return NTSTATUS.STATUS_ACCESS_DENIED;
 

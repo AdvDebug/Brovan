@@ -26,6 +26,23 @@ namespace Brovan.Core.Emulation.OS.Windows
             GenericRead = 0x120089, GenericWrite = 0x120116, GenericExecute = 0x1200A0, GenericAll = 0x1F01FF
         };
 
+        // NT maps the generic rights before the object sees the access, so a handle never holds one.
+        internal static AccessMask MapGenericAccess(uint Asked) => (AccessMask)NtAccessCheck.ApplyGenericMapping(Asked, FileGenericMapping);
+
+        internal static readonly AccessMask ConsoleAccess = MapGenericAccess((uint)(AccessMask.GenericRead | AccessMask.GenericWrite));
+
+        // NT: the rights that MAXIMUM_ALLOWED leaves out on a read-only file are the ones that change its data.
+        internal static AccessMask ResolveMaximumAccess(AccessMask Access, WindowsFileStream Stream, bool IsDirectory)
+        {
+            if ((Access & AccessMask.MaximumAllowed) == 0)
+                return Access;
+
+            AccessMask All = (AccessMask)FileGenericMapping.GenericAll;
+            if (!IsDirectory && Stream.IsReadOnly)
+                All &= ~(AccessMask.FileWriteData | AccessMask.FileAppendData | AccessMask.FileDeleteChild);
+            return (Access & ~AccessMask.MaximumAllowed) | All;
+        }
+
         public NTSTATUS Handle(BinaryEmulator Instance)
         {
             if (Instance._binary.Architecture == BinaryArchitecture.x64)
@@ -37,7 +54,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         private NTSTATUS Handle64(BinaryEmulator Instance)
         {
             ulong FileHandlePtr = Instance.WinHelper.GetArg64(0);
-            ulong DesiredAccess = (uint)Instance.WinHelper.GetArg64(1);
+            ulong DesiredAccess = (uint)MapGenericAccess((uint)Instance.WinHelper.GetArg64(1));
             ulong ObjectAttributesPtr = Instance.WinHelper.GetArg64(2);
             ulong IoStatusBlockPtr = Instance.WinHelper.GetArg64(3);
             uint ShareAccess = (uint)Instance.WinHelper.GetArg64(6);
@@ -122,7 +139,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         private NTSTATUS Handle32(BinaryEmulator Instance)
         {
             uint FileHandlePtr = Instance.WinHelper.GetArg32(0);
-            uint DesiredAccess = Instance.WinHelper.GetArg32(1);
+            uint DesiredAccess = (uint)MapGenericAccess(Instance.WinHelper.GetArg32(1));
             uint ObjectAttributesPtr = Instance.WinHelper.GetArg32(2);
             uint IoStatusBlockPtr = Instance.WinHelper.GetArg32(3);
             uint ShareAccess = Instance.WinHelper.GetArg32(6);
@@ -227,7 +244,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return NTSTATUS.STATUS_INVALID_PARAMETER;
             }
 
-            NTSTATUS Status = LookUpRegularPath(Instance, Path, Permissions, CreateDisposition, CreateOptions, ShareAccess, ref IsDirectory, out WindowsFileStream Stream, out bool Exists, out bool ParentExists);
+            NTSTATUS Status = LookUpRegularPath(Instance, Path, ref Permissions, CreateDisposition, CreateOptions, ShareAccess, ref IsDirectory, out WindowsFileStream Stream, out bool Exists, out bool ParentExists);
             if (Status == NTSTATUS.STATUS_SUCCESS && Exists && !IsDirectory
                 && CreateDisposition is FILE_SUPERSEDE or FILE_OVERWRITE or FILE_OVERWRITE_IF && Instance.WinHelper.HasDataSectionOver(Path, 0))
                 Status = NTSTATUS.STATUS_USER_MAPPED_FILE;
@@ -267,7 +284,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         }
 
         // Runs in one probe scope, so nothing here may create or change a host entry.
-        private static NTSTATUS LookUpRegularPath(BinaryEmulator Instance, string Path, AccessMask Permissions, uint CreateDisposition, uint CreateOptions, uint ShareAccess, ref bool IsDirectory, out WindowsFileStream Stream, out bool Exists, out bool ParentExists)
+        private static NTSTATUS LookUpRegularPath(BinaryEmulator Instance, string Path, ref AccessMask Permissions, uint CreateDisposition, uint CreateOptions, uint ShareAccess, ref bool IsDirectory, out WindowsFileStream Stream, out bool Exists, out bool ParentExists)
         {
             using GeneralHelper.IO.ProbeScope Scope = GeneralHelper.IO.BeginProbeScope();
 
@@ -279,6 +296,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             if ((CreateOptions & FILE_DELETE_ON_CLOSE) != 0 && Stream.IsReadOnly)
                 return NTSTATUS.STATUS_CANNOT_DELETE;
 
+            Permissions = ResolveMaximumAccess(Permissions, Stream, IsDirectory);
             if (!IsDirectory && RefusesWriteAccess(Stream, Permissions, CreateDisposition))
                 return NTSTATUS.STATUS_ACCESS_DENIED;
 
@@ -753,7 +771,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             else
                 return Instance.WinHelper.ConsoleHandle.Handle;
 
-            AccessMask Granted = DesiredAccess != 0 ? DesiredAccess : AccessMask.GenericRead | AccessMask.GenericWrite;
+            AccessMask Granted = DesiredAccess != 0 ? DesiredAccess : ConsoleAccess;
             ulong Handle = Instance.WinHelper.HandleManager.AddHandle(WinSysHelper.CreateConsoleObject(Kind), Granted).Handle;
             if (Inherit)
                 Instance.WinHelper.HandleManager.SetHandleFlags(Handle, ObjectHandleFlags.Inherit);
