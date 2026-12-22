@@ -2231,13 +2231,13 @@ namespace Brovan.Core.Emulation.OS.Windows
             ulong Current = Buffer;
             for (int i = 0; i < ListedProcesses.Count; i++)
             {
-                (WinProcess Process, uint Pid, uint MainThreadId, string Name) Entry = ListedProcesses[i];
+                ListedProcess Entry = ListedProcesses[i];
                 uint EntrySize = GetProcessEntrySize(Entry.Process, Entry.Name, HeaderSize, ThreadSize);
 
                 Span<byte> Data = Shared.GetSpan(EntrySize);
                 Data.Clear();
 
-                WriteProcessEntry(Data, Current, Entry.Process, Entry.Pid, Entry.MainThreadId, Entry.Name, i == ListedProcesses.Count - 1 ? 0u : EntrySize, HeaderSize, ThreadSize, Is64);
+                WriteProcessEntry(Data, Current, in Entry, i == ListedProcesses.Count - 1 ? 0u : EntrySize, HeaderSize, ThreadSize, Is64);
 
                 if (!Emulator._emulator.WriteMemory(Current, Data))
                     return false;
@@ -2264,18 +2264,18 @@ namespace Brovan.Core.Emulation.OS.Windows
                 if (Process.MainThreadId == 0 && Process.PID != 0)
                     Process.MainThreadId = GenerateRandomPID();
 
-                ListedProcesses.Add((Process, Process.PID, Process.MainThreadId, Process.Status != ProtectionStatus.Unaccessible ? Process.Name : null));
+                UpdateProcessTimes(Process);
+                ListedProcesses.Add(new ListedProcess(Process, Process.PID, Process.PPID, Process.MainThreadId, Process.CreationTime,
+                    Process.Status != ProtectionStatus.Unaccessible ? Process.Name : null));
                 ListedProcessIds.Add(Process.PID);
             }
 
             // The other guest processes of the session run in their own emulator instances, and a guest that
             // enumerates processes has to see them the same way it sees its own.
-            List<(uint ProcessId, uint MainThreadId, string ImageName)> Members = GetSessionMembers();
-
-            for (int i = 0; i < Members.Count; i++)
+            foreach (MemberProcess Member in GetSessionMembers())
             {
-                if (ListedProcessIds.Add(Members[i].ProcessId))
-                    ListedProcesses.Add((null, Members[i].ProcessId, Members[i].MainThreadId, Members[i].ImageName));
+                if (ListedProcessIds.Add(Member.ProcessId))
+                    ListedProcesses.Add(new ListedProcess(null, Member.ProcessId, Member.ParentProcessId, Member.MainThreadId, Member.CreationTime, Member.ImageName));
             }
         }
 
@@ -2297,7 +2297,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             ulong Current = Buffer;
             for (int i = 0; i < ListedProcesses.Count; i++)
             {
-                (WinProcess Process, uint Pid, uint MainThreadId, string Name) Entry = ListedProcesses[i];
+                ListedProcess Entry = ListedProcesses[i];
                 uint NameSlot = GetBasicProcessNameSlot(Entry.Name);
                 uint EntrySize = HeaderSize + NameSlot;
 
@@ -2308,12 +2308,12 @@ namespace Brovan.Core.Emulation.OS.Windows
                 if (Is64)
                 {
                     BinaryPrimitives.WriteUInt64LittleEndian(Data.Slice(0x08), Entry.Pid);
-                    BinaryPrimitives.WriteUInt64LittleEndian(Data.Slice(0x10), Entry.Process?.PPID ?? 0);
+                    BinaryPrimitives.WriteUInt64LittleEndian(Data.Slice(0x10), Entry.ParentPid);
                 }
                 else
                 {
                     BinaryPrimitives.WriteUInt32LittleEndian(Data.Slice(0x04), Entry.Pid);
-                    BinaryPrimitives.WriteUInt32LittleEndian(Data.Slice(0x08), (uint)(Entry.Process?.PPID ?? 0));
+                    BinaryPrimitives.WriteUInt32LittleEndian(Data.Slice(0x08), Entry.ParentPid);
                 }
 
                 if (NameSlot != 0)
@@ -2362,8 +2362,11 @@ namespace Brovan.Core.Emulation.OS.Windows
             return Math.Max(Count, 1u);
         }
 
-        private void WriteProcessEntry(Span<byte> Data, ulong Address, WinProcess Process, uint Pid, uint MainThreadId, string Name, uint NextEntryOffset, uint HeaderSize, uint ThreadSize, bool Is64)
+        private void WriteProcessEntry(Span<byte> Data, ulong Address, in ListedProcess Entry, uint NextEntryOffset, uint HeaderSize, uint ThreadSize, bool Is64)
         {
+            WinProcess? Process = Entry.Process;
+            uint Pid = Entry.Pid;
+            string? Name = Entry.Name;
             bool Own = IsOwnProcess(Process);
             uint PointerBytes = Is64 ? 8u : 4u;
 
@@ -2375,13 +2378,10 @@ namespace Brovan.Core.Emulation.OS.Windows
                     BinaryPrimitives.WriteUInt32LittleEndian(Target.Slice(Offset, 4), (uint)Value);
             }
 
-            if (Process != null)
-                UpdateProcessTimes(Process);
-
             uint ThreadCount = Own ? CountLiveThreads() : 1u;
             BinaryPrimitives.WriteUInt32LittleEndian(Data.Slice(0x00, 4), NextEntryOffset);
             BinaryPrimitives.WriteUInt32LittleEndian(Data.Slice(0x04, 4), ThreadCount);
-            BinaryPrimitives.WriteInt64LittleEndian(Data.Slice(0x20, 8), Process?.CreationTime ?? 0);
+            BinaryPrimitives.WriteInt64LittleEndian(Data.Slice(0x20, 8), Entry.CreationTime);
             BinaryPrimitives.WriteInt64LittleEndian(Data.Slice(0x28, 8), Process?.UserTime ?? 0);
             BinaryPrimitives.WriteInt64LittleEndian(Data.Slice(0x30, 8), Process?.KernelTime ?? 0);
 
@@ -2399,7 +2399,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             uint BasePriority = Own ? CurrentPriority : PriorityClassBase(Process?.PriorityClass ?? 2);
             BinaryPrimitives.WriteUInt32LittleEndian(Data.Slice(Cursor, 4), BasePriority);
             WritePointerField(Data, Is64 ? 0x50 : 0x44, Pid);
-            WritePointerField(Data, Is64 ? 0x58 : 0x48, Process?.PPID ?? 0);
+            WritePointerField(Data, Is64 ? 0x58 : 0x48, Entry.ParentPid);
 
             User Owner = Process?.RunningUser ?? CurrentUser;
             bool ServiceSession = Owner == User.System || Owner == User.LocalService;
@@ -2433,7 +2433,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             }
 
             if (ThreadIndex == 0)
-                WriteThreadEntry(Data.Slice((int)HeaderSize, (int)ThreadSize), null, Pid, MainThreadId, Is64);
+                WriteThreadEntry(Data.Slice((int)HeaderSize, (int)ThreadSize), null, Pid, Entry.MainThreadId, Is64);
         }
 
         private void WriteThreadEntry(Span<byte> Data, EmulatedThread Thread, uint Pid, uint Tid, bool Is64)
@@ -2564,8 +2564,10 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         private const long SessionMemberCacheMilliseconds = 250;
 
-        private readonly List<(uint ProcessId, uint MainThreadId, string ImageName)> SessionMembers = new();
-        private readonly List<(WinProcess Process, uint Pid, uint MainThreadId, string Name)> ListedProcesses = new();
+        private readonly record struct ListedProcess(WinProcess? Process, uint Pid, uint ParentPid, uint MainThreadId, long CreationTime, string? Name);
+
+        private readonly List<MemberProcess> SessionMembers = new();
+        private readonly List<ListedProcess> ListedProcesses = new();
         private readonly HashSet<uint> ListedProcessIds = new();
         private long SessionMemberCacheDeadline;
 
@@ -2573,7 +2575,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         /// The live session members, refreshed at most a few times a second. Reading them takes the session
         /// lock every member of the session shares, so a polling guest must not reach it on every call.
         /// </summary>
-        private List<(uint ProcessId, uint MainThreadId, string ImageName)> GetSessionMembers()
+        private List<MemberProcess> GetSessionMembers()
         {
             long Now = Environment.TickCount64;
             if (Now < SessionMemberCacheDeadline)
@@ -6188,8 +6190,8 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (ProcessId == 0 || ProcessId == PID)
                 return null;
 
-            if (!GuestSession.TryResolveMember(ProcessId, out uint HostProcessId, out string ImageName, out ulong Peb, out ulong Parameters, out uint Architecture,
-                    out uint MainThreadId, out MemberIncarnation Member, out long Cell))
+            if (!GuestSession.TryResolveMember(ProcessId, out uint HostProcessId, out MemberProcess Described, out ulong Peb, out ulong Parameters,
+                    out MemberIncarnation Member, out long Cell))
                 return null;
 
             // Zero until the member publishes startup.
@@ -6208,8 +6210,8 @@ namespace Brovan.Core.Emulation.OS.Windows
             }
 
             Host = GuestSession.PinVerifiedHost(Host, HostProcessId, Member.Holder);
-            return AddSessionProcess(ProcessId, 0, ImageName, string.Empty, Emulator.GetEmulatedSystemTimeFileTimeUtc(), (BinaryArchitecture)Architecture,
-                MainThreadId, RemoteGuestProcess.Adopt(ProcessId, Member, Cell, Host, Emulator, Peb, Parameters));
+            return AddSessionProcess(ProcessId, Described.ParentProcessId, Described.ImageName, Described.ImagePath, Described.CreationTime,
+                (BinaryArchitecture)Described.Architecture, Described.MainThreadId, RemoteGuestProcess.Adopt(ProcessId, Member, Cell, Host, Emulator, Peb, Parameters));
         }
 
         // The proxy of a member this instance did not launch. It leaves the process list at the last close of its handles.

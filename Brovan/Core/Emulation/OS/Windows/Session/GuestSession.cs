@@ -20,7 +20,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         private const string TableFileName = "processes.bin";
 
         // Builds that disagree on the session files never share a session.
-        private const string ProtocolSuffix = "-m14";
+        private const string ProtocolSuffix = "-m15";
 
         private const int SlotSize = 256;
         private const int TableSize = SlotCount * SlotSize;
@@ -52,7 +52,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         private const int CellsOffset = ClaimEpochsOffset + SlotCount * 8;
         private const int CellCount = SlotCount * 4;
         private const int CellSize = 32;
-        private const int FileSize = CellsOffset + CellCount * CellSize + SlotCount * FenceSize;
+        private const int FileSize = ProcessFactsOffset + SlotCount * ProcessFactsSize;
 
         private const int CellMemberOffset = 0x00;
         private const int CellHolderOffset = 0x08;
@@ -66,6 +66,15 @@ namespace Brovan.Core.Emulation.OS.Windows
         private const int FenceKindOffset = 0x10;
         private const int FenceValidOffset = 0x14;
         private const int MailboxEpochOffset = 0x18;
+
+        private const int ProcessFactsOffset = FencesOffset + SlotCount * FenceSize;
+        private const int CreationTimeOffset = 0x00;
+        private const int ParentProcessIdOffset = 0x08;
+        private const int ImagePathLengthOffset = 0x0C;
+        private const int ImagePathOffset = 0x10;
+        private const int MaxImagePathBytes = 1024;
+        private const int ProcessFactsSize = ImagePathOffset + MaxImagePathBytes;
+
         private const uint FenceRetired = 1;
         private const uint FenceDead = 2;
 
@@ -250,7 +259,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         internal static void WatchOrdinaryMembers() => _watchOrdinaryMembers = true;
 
-        internal static void Join(uint GuestProcessId, uint Architecture, string ImageName, bool Background, Action<uint> OnTerminateRequested)
+        internal static void Join(in MemberProcess Process, bool Background, Action<uint> OnTerminateRequested)
         {
             lock (Sync)
             {
@@ -284,7 +293,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                         SettleCellsLocked(Index);
 
                         bool CanRing = SessionPump.Reset(Index) && CrossProcessWake.IsSupported;
-                        ClaimSlot(Index, GuestProcessId, Architecture, ImageName, CanRing);
+                        ClaimSlot(Index, Process, CanRing);
                         _ownSlot = Index;
                         Volatile.Write(ref _ownIncarnation, new OwnMember(IncarnationAt(Index)));
                         if (GuestSessionMailbox.TryOpenForMember())
@@ -296,7 +305,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
                 if (_ownSlot < 0)
                 {
-                    Utils.LogError($"[GuestSession] No free slot for guest process {GuestProcessId}; the session is full.");
+                    Utils.LogError($"[GuestSession] No free slot for guest process {Process.ProcessId}; the session is full.");
                     return;
                 }
 
@@ -475,14 +484,13 @@ namespace Brovan.Core.Emulation.OS.Windows
         /// Finds the child that a creator started with <paramref name="SpawnToken"/>, also when it already exited.
         /// </summary>
         /// <param name="OpenCell">Opens an exit cell for the caller, which then owns it.</param>
-        internal static SpawnLookup TryResolveSpawn(uint SpawnToken, bool OpenCell, out uint GuestProcessId, out uint HostProcessId, out ulong PebAddress,
-            out ulong ProcessParameters, out uint MainThreadId, out MemberIncarnation Member, out long Cell, out ulong Epoch)
+        internal static SpawnLookup TryResolveSpawn(uint SpawnToken, bool OpenCell, out MemberProcess Process, out uint HostProcessId, out ulong PebAddress,
+            out ulong ProcessParameters, out MemberIncarnation Member, out long Cell, out ulong Epoch)
         {
-            GuestProcessId = 0;
+            Process = default;
             HostProcessId = 0;
             PebAddress = 0;
             ProcessParameters = 0;
-            MainThreadId = 0;
             Member = default;
             Cell = NoCell;
             Epoch = 0;
@@ -515,10 +523,9 @@ namespace Brovan.Core.Emulation.OS.Windows
                     if (PebAddress == 0)
                         return SpawnLookup.Absent;
 
-                    GuestProcessId = _table.ReadUInt32(Offset + GuestProcessIdOffset);
+                    Process = ReadProcessLocked(Index, true);
                     HostProcessId = _table.ReadUInt32(Offset + HostProcessIdOffset);
                     ProcessParameters = _table.ReadUInt64(Offset + ProcessParametersOffset);
-                    MainThreadId = _table.ReadUInt32(Offset + MainThreadIdOffset);
                     Member = IncarnationAt(Index);
                     if (OpenCell)
                         Cell = TryOpenCellLocked(Member);
@@ -535,19 +542,16 @@ namespace Brovan.Core.Emulation.OS.Windows
         /// </summary>
         /// <param name="GuestProcessId">Guest process id to resolve.</param>
         /// <param name="HostProcessId">Receives the emulator instance hosting it.</param>
-        /// <param name="ImageName">Receives the image name the member published.</param>
         /// <param name="PebAddress">Receives the guest PEB, zero until the member published startup.</param>
         /// <param name="ProcessParameters">Receives the guest process parameters.</param>
         /// <param name="Cell">Receives an exit cell that the caller owns, once the member published startup.</param>
-        internal static bool TryResolveMember(uint GuestProcessId, out uint HostProcessId, out string ImageName, out ulong PebAddress, out ulong ProcessParameters,
-            out uint Architecture, out uint MainThreadId, out MemberIncarnation Member, out long Cell)
+        internal static bool TryResolveMember(uint GuestProcessId, out uint HostProcessId, out MemberProcess Process, out ulong PebAddress, out ulong ProcessParameters,
+            out MemberIncarnation Member, out long Cell)
         {
             HostProcessId = 0;
-            ImageName = string.Empty;
+            Process = default;
             PebAddress = 0;
             ProcessParameters = 0;
-            Architecture = 0;
-            MainThreadId = 0;
             Member = default;
             Cell = NoCell;
 
@@ -566,17 +570,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 if (HostProcessId == 0)
                     return false;
 
-                Architecture = _table.ReadUInt32(Offset + ArchitectureOffset);
-                MainThreadId = _table.ReadUInt32(Offset + MainThreadIdOffset);
-
-                int NameLength = (int)Math.Min(_table.ReadUInt32(Offset + ImageLengthOffset), (uint)MaxImageBytes);
-                if (NameLength > 0)
-                {
-                    byte[] Name = new byte[NameLength];
-                    _table.ReadBytes(Offset + ImageOffset, Name.AsSpan(0, NameLength));
-                    ImageName = Encoding.Unicode.GetString(Name);
-                }
-
+                Process = ReadProcessLocked(Slot, true);
                 Member = IncarnationAt(Slot);
                 if (_table.ReadUInt32(Offset + ReadyOffset) != 0)
                 {
@@ -742,10 +736,9 @@ namespace Brovan.Core.Emulation.OS.Windows
         }
 
         /// <summary>
-        /// Live guest processes of the session, each of which runs in its own emulator instance.
+        /// Live guest processes of the session, without their image paths. Each runs in its own emulator instance.
         /// </summary>
-        /// <param name="Members">Receives the guest process id, initial thread id and image name of every live member.</param>
-        internal static void ListLive(List<(uint ProcessId, uint MainThreadId, string ImageName)> Members)
+        internal static void ListLive(List<MemberProcess> Members)
         {
             lock (Sync)
             {
@@ -768,19 +761,30 @@ namespace Brovan.Core.Emulation.OS.Windows
                         continue;
                     }
 
-                    int NameLength = (int)Math.Min(_table.ReadUInt32(Offset + ImageLengthOffset), (uint)MaxImageBytes);
-                    string ImageName = string.Empty;
-
-                    if (NameLength > 0)
-                    {
-                        byte[] Name = new byte[NameLength];
-                        _table.ReadBytes(Offset + ImageOffset, Name.AsSpan(0, NameLength));
-                        ImageName = Encoding.Unicode.GetString(Name);
-                    }
-
-                    Members.Add((_table.ReadUInt32(Offset + GuestProcessIdOffset), _table.ReadUInt32(Offset + MainThreadIdOffset), ImageName));
+                    Members.Add(ReadProcessLocked(Index, false));
                 }
             }
+        }
+
+        private static MemberProcess ReadProcessLocked(int Slot, bool WithPath)
+        {
+            int Offset = SlotOffset(Slot);
+            int Facts = ProcessFactsOffset + Slot * ProcessFactsSize;
+            return new MemberProcess(_table.ReadUInt32(Offset + GuestProcessIdOffset), _table.ReadUInt32(Offset + MainThreadIdOffset),
+                _table.ReadUInt32(Facts + ParentProcessIdOffset), (long)_table.ReadUInt64(Facts + CreationTimeOffset), _table.ReadUInt32(Offset + ArchitectureOffset),
+                ReadTextLocked(Offset + ImageLengthOffset, Offset + ImageOffset, MaxImageBytes),
+                WithPath ? ReadTextLocked(Facts + ImagePathLengthOffset, Facts + ImagePathOffset, MaxImagePathBytes) : string.Empty);
+        }
+
+        private static string ReadTextLocked(int LengthOffset, int TextOffset, int Limit)
+        {
+            int Length = (int)Math.Min(_table.ReadUInt32(LengthOffset), (uint)Limit);
+            if (Length == 0)
+                return string.Empty;
+
+            byte[] Text = new byte[Length];
+            _table.ReadBytes(TextOffset, Text);
+            return Encoding.Unicode.GetString(Text);
         }
 
         /// <summary>
@@ -1799,25 +1803,34 @@ namespace Brovan.Core.Emulation.OS.Windows
             AdvanceMembershipLocked();
         }
 
-        private static void ClaimSlot(int Slot, uint GuestProcessId, uint Architecture, string ImageName, bool CanRing)
+        private static void ClaimSlot(int Slot, in MemberProcess Process, bool CanRing)
         {
             int Offset = SlotOffset(Slot);
             for (int Cursor = 0; Cursor < SlotSize; Cursor += 8)
                 _table.WriteUInt64(Offset + Cursor, 0UL);
 
-            byte[] Name = Encoding.Unicode.GetBytes(ImageName ?? string.Empty);
+            byte[] Name = Encoding.Unicode.GetBytes(Process.ImageName ?? string.Empty);
             int NameLength = Math.Min(Name.Length, MaxImageBytes);
 
             _table.WriteUInt32(Offset + HostProcessIdOffset, (uint)Environment.ProcessId);
-            _table.WriteUInt32(Offset + GuestProcessIdOffset, GuestProcessId);
+            _table.WriteUInt32(Offset + GuestProcessIdOffset, Process.ProcessId);
             _table.WriteUInt32(Offset + SpawnTokenOffset, SpawnToken);
-            _table.WriteUInt32(Offset + ArchitectureOffset, Architecture);
+            _table.WriteUInt32(Offset + ArchitectureOffset, Process.Architecture);
             _table.WriteUInt64(Offset + HolderOffset, OwnHolder);
             _table.WriteUInt16(Offset + FormatOffset, HolderFormat);
             _table.WriteUInt32(Offset + ImageLengthOffset, (uint)NameLength);
 
             if (NameLength > 0)
                 _table.WriteBytes(Offset + ImageOffset, Name.AsSpan(0, NameLength));
+
+            int Facts = ProcessFactsOffset + Slot * ProcessFactsSize;
+            byte[] ImagePath = Encoding.Unicode.GetBytes(Process.ImagePath ?? string.Empty);
+            bool PathFits = ImagePath.Length <= MaxImagePathBytes;
+            _table.WriteUInt64(Facts + CreationTimeOffset, (ulong)Process.CreationTime);
+            _table.WriteUInt32(Facts + ParentProcessIdOffset, Process.ParentProcessId);
+            _table.WriteUInt32(Facts + ImagePathLengthOffset, PathFits ? (uint)ImagePath.Length : 0u);
+            if (PathFits && ImagePath.Length > 0)
+                _table.WriteBytes(Facts + ImagePathOffset, ImagePath);
 
             _table.WriteUInt16(Offset + WakeOffset, (ushort)((CanRing ? 0 : CannotWakeBit) | (_background ? BackgroundBit : 0)));
             _cannotWakePublished = !CanRing;
@@ -2073,6 +2086,11 @@ namespace Brovan.Core.Emulation.OS.Windows
     /// One member of the session. It stops matching its slot once the slot passes to another host process.
     /// </summary>
     internal readonly record struct MemberIncarnation(int Slot, ulong Holder, ulong Epoch);
+
+    /// <param name="MainThreadId">Zero until the member published its startup.</param>
+    /// <param name="ImagePath">Empty when the path does not fit the table or was not asked for.</param>
+    internal readonly record struct MemberProcess(uint ProcessId, uint MainThreadId, uint ParentProcessId, long CreationTime, uint Architecture, string ImageName,
+        string ImagePath);
 
     internal enum MemberPresence
     {

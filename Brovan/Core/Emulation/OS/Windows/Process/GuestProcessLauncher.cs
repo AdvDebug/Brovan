@@ -661,10 +661,9 @@ namespace Brovan.Core.Emulation.OS.Windows
             private LaunchHolds Holds;
             internal Task<PendingLaunch> Startup;
             internal bool Ready;
-            internal uint ProcessId;
+            internal MemberProcess Child;
             internal ulong PebAddress;
             internal ulong StartupParameters;
-            internal uint MainThreadId;
             internal MemberIncarnation Member;
             internal NtCreateUserProcess.CreatorOutputs Outputs;
             internal SharedPublication Publication;
@@ -785,8 +784,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             try
             {
                 Launch.Ready = WaitForStartup(Launch.Started, Environment.TickCount64 + StartupTimeoutMilliseconds, CancellationToken.None, true,
-                    out Launch.ProcessId, out _, out Launch.PebAddress, out Launch.StartupParameters, out Launch.MainThreadId, out Launch.Member,
-                    out long Cell);
+                    out Launch.Child, out _, out Launch.PebAddress, out Launch.StartupParameters, out Launch.Member, out long Cell);
                 Launch.StoreCell(Cell);
             }
             catch (Exception Error)
@@ -819,27 +817,27 @@ namespace Brovan.Core.Emulation.OS.Windows
             SECTION_IMAGE_INFORMATION ImageInformation = Started.ImageInformation;
 
             // The creator keeps the token it gave, under the identity the child reports for it.
-            TokenTransfer.TryRead(Started.Identity, Launch.ProcessId, out WinToken ChildToken, LaunchSnapshot: true);
+            TokenTransfer.TryRead(Started.Identity, Launch.Child.ProcessId, out WinToken ChildToken, LaunchSnapshot: true);
 
             Process = new WinProcess
             {
-                PID = Launch.ProcessId,
+                PID = Launch.Child.ProcessId,
                 PPID = Instance.WinHelper.PID,
                 Name = Path.GetFileName(Started.HostImage),
-                Path = Launch.ImagePath,
+                Path = Launch.Child.ImagePath.Length != 0 ? Launch.Child.ImagePath : Launch.ImagePath,
                 HostImagePath = Started.HostImage,
                 Arch = ImageInformation.Machine == MachineAmd64 ? BinaryArchitecture.x64 : BinaryArchitecture.x86,
-                CreationTime = Instance.GetEmulatedSystemTimeFileTimeUtc(),
+                CreationTime = Launch.Child.CreationTime,
                 PrimaryToken = ChildToken,
-                MainThreadId = Launch.MainThreadId,
+                MainThreadId = Launch.Child.MainThreadId,
                 ImageInformation = ImageInformation,
-                Remote = RemoteGuestProcess.Adopt(Launch.ProcessId, Launch.Member, Launch.TakeCell(), Started.HostProcess, Instance, Launch.PebAddress,
+                Remote = RemoteGuestProcess.Adopt(Launch.Child.ProcessId, Launch.Member, Launch.TakeCell(), Started.HostProcess, Instance, Launch.PebAddress,
                     Launch.StartupParameters),
             };
 
-            Instance.WinHelper.ClaimProcessId(Launch.ProcessId);
-            if (Launch.MainThreadId != 0)
-                Instance.WinHelper.ClaimProcessId(Launch.MainThreadId);
+            Instance.WinHelper.ClaimProcessId(Launch.Child.ProcessId);
+            if (Launch.Child.MainThreadId != 0)
+                Instance.WinHelper.ClaimProcessId(Launch.Child.MainThreadId);
 
             Instance.TriggerEventMessage($"[GuestProcessLauncher] Launched {Process.Name} as guest process {Process.PID} (depth {Started.Depth + 1}).", LogFlags.Syscall);
 
@@ -1160,13 +1158,13 @@ namespace Brovan.Core.Emulation.OS.Windows
         /// kernel32 uses both as soon as this returns. Windows hands back an address space that already exists.
         /// </summary>
         /// <param name="OpenCell">Opens an exit cell for a caller that will hold the child as a process object.</param>
-        internal static bool WaitForStartup(in StartedProcess Started, long Deadline, CancellationToken Cancel, bool OpenCell, out uint ProcessId,
-            out uint HostProcessId, out ulong PebAddress, out ulong StartupParameters, out uint MainThreadId, out MemberIncarnation Member, out long Cell)
+        internal static bool WaitForStartup(in StartedProcess Started, long Deadline, CancellationToken Cancel, bool OpenCell, out MemberProcess Child,
+            out uint HostProcessId, out ulong PebAddress, out ulong StartupParameters, out MemberIncarnation Member, out long Cell)
         {
             try
             {
-                return PollStartup(Started.HostProcess, Started.SpawnToken, Deadline, Cancel, OpenCell, out ProcessId, out HostProcessId, out PebAddress,
-                    out StartupParameters, out MainThreadId, out Member, out Cell);
+                return PollStartup(Started.HostProcess, Started.SpawnToken, Deadline, Cancel, OpenCell, out Child, out HostProcessId, out PebAddress,
+                    out StartupParameters, out Member, out Cell);
             }
             finally
             {
@@ -1178,19 +1176,18 @@ namespace Brovan.Core.Emulation.OS.Windows
             }
         }
 
-        private static bool PollStartup(Process HostProcess, uint SpawnToken, long Deadline, CancellationToken Cancel, bool OpenCell, out uint ProcessId,
-            out uint HostProcessId, out ulong PebAddress, out ulong StartupParameters, out uint MainThreadId, out MemberIncarnation Member, out long Cell)
+        private static bool PollStartup(Process HostProcess, uint SpawnToken, long Deadline, CancellationToken Cancel, bool OpenCell, out MemberProcess Child,
+            out uint HostProcessId, out ulong PebAddress, out ulong StartupParameters, out MemberIncarnation Member, out long Cell)
         {
             long HoldLimit = 0;
             DeliveryWait Woke = DeliveryWait.Expired;
             SpawnLookup Lookup = SpawnLookup.Absent;
             ulong MissedEpoch = 0;
             long NextLookup = 0;
-            ProcessId = 0;
+            Child = default;
             HostProcessId = 0;
             PebAddress = 0;
             StartupParameters = 0;
-            MainThreadId = 0;
             Member = default;
             Cell = GuestSession.NoCell;
 
@@ -1204,8 +1201,8 @@ namespace Brovan.Core.Emulation.OS.Windows
                 if (LookedUp)
                 {
                     NextLookup = Now + SessionPump.BackstopMilliseconds;
-                    Lookup = GuestSession.TryResolveSpawn(SpawnToken, OpenCell, out ProcessId, out HostProcessId, out PebAddress, out StartupParameters,
-                        out MainThreadId, out Member, out Cell, out MissedEpoch);
+                    Lookup = GuestSession.TryResolveSpawn(SpawnToken, OpenCell, out Child, out HostProcessId, out PebAddress, out StartupParameters,
+                        out Member, out Cell, out MissedEpoch);
                     if (Lookup == SpawnLookup.Found)
                         return true;
                 }
@@ -1221,8 +1218,8 @@ namespace Brovan.Core.Emulation.OS.Windows
 
                 // A child can publish startup and exit between the lookup and this check, so an exited host gets one more.
                 bool HostExited = HostProcess != null && HostProcess.HasExited;
-                if (HostExited && GuestSession.TryResolveSpawn(SpawnToken, OpenCell, out ProcessId, out HostProcessId, out PebAddress, out StartupParameters,
-                        out MainThreadId, out Member, out Cell, out _) == SpawnLookup.Found)
+                if (HostExited && GuestSession.TryResolveSpawn(SpawnToken, OpenCell, out Child, out HostProcessId, out PebAddress, out StartupParameters,
+                        out Member, out Cell, out _) == SpawnLookup.Found)
                     return true;
 
                 if (!HostExited && !LookedUp && Now >= Deadline && !Cancel.IsCancellationRequested)
@@ -1233,11 +1230,10 @@ namespace Brovan.Core.Emulation.OS.Windows
 
                 if (HostExited || Now >= Deadline || Cancel.IsCancellationRequested)
                 {
-                    ProcessId = 0;
+                    Child = default;
                     HostProcessId = 0;
                     PebAddress = 0;
                     StartupParameters = 0;
-                    MainThreadId = 0;
                     return false;
                 }
 

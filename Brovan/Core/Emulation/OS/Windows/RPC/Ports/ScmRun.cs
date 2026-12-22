@@ -621,7 +621,7 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
 
             try
             {
-                if (!GuestProcessLauncher.WaitForStartup(Started, Admitted.Deadline, Token, false, out _, out _, out _, out _, out _, out _, out _))
+                if (!GuestProcessLauncher.WaitForStartup(Started, Admitted.Deadline, Token, false, out _, out _, out _, out _, out _, out _))
                 {
                     // End the child only if the commit cancelled its launch attempt.
                     ServiceRunPhase Last = Token.IsCancellationRequested ? ServiceRunPhase.Launching : ServiceRunPhase.Spawned;

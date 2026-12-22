@@ -2523,10 +2523,9 @@ namespace Brovan.Core.Emulation.Guests
             if (string.IsNullOrEmpty(ImageName))
                 ImageName = GeneralHelper.IO.GetWindowsFileName(Instance.GuestImagePath ?? string.Empty);
 
+            WinProcess Own = Instance.WinHelper.OwnProcess;
             GuestSession.Join(
-                Instance.WinHelper.PID,
-                (uint)Instance._binary.Architecture,
-                ImageName,
+                new MemberProcess(Own.PID, 0, Own.PPID, Own.CreationTime, (uint)Instance._binary.Architecture, ImageName, Own.Path),
                 Instance.WinHelper.Background,
                 ExitCode =>
                 {
