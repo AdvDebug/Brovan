@@ -672,21 +672,34 @@ namespace Brovan.Core.Emulation
                 long backingAddr = host.ToInt64();
                 bool revived = _pageBackings.EndParking(address, size, host);
                 WithholdCoveredBlocks(address, size);
+                bool writable = (perm & GuestPagePermission.Write) != 0;
+                ulong keptFrom = address;
 
                 for (ulong off = 0; off < size; off += WhpConstants.PageSize)
                 {
                     ulong guest = address + off;
                     IntPtr pageHost = new IntPtr(backingAddr + (long)off);
+                    bool installedWritable = false;
+                    bool keepsMap = revived && IsInstalledAt(guest, pageHost, out installedWritable) && (installedWritable || !writable);
                     GuestPage page = new GuestPage
                     {
                         HostPage = pageHost,
                         OwnedBacking = backing,
                         Permissions = perm,
-                        WriteRetained = RetainsWriteWithoutAccess(perm, false) || (revived && InstalledWritableAt(guest, pageHost)),
+                        WriteRetained = RetainsWriteWithoutAccess(perm, false) || installedWritable,
                     };
                     SetGuestPage(guest, page);
                     _paging.SetLeaf(guest, perm);
+
+                    if (revived && !keepsMap)
+                    {
+                        PopulateKeptMap(keptFrom, guest, perm);
+                        keptFrom = guest + WhpConstants.PageSize;
+                    }
                 }
+
+                if (revived)
+                    PopulateKeptMap(keptFrom, address + size, perm);
 
                 _error = WhpErrors.Ok;
                 return true;
@@ -3060,6 +3073,13 @@ namespace Brovan.Core.Emulation
             PopulateSpan(gpa, size, flags);
         }
 
+        // The rebuild populates what it maps, and it leaves the map of revived pages alone.
+        private void PopulateKeptMap(ulong start, ulong end, GuestPagePermission perm)
+        {
+            if (perm != GuestPagePermission.None)
+                PopulateRange(start, end - start, (perm & GuestPagePermission.Write) != 0 ? WhvMapGpaRangeFlags.Write : WhvMapGpaRangeFlags.Read);
+        }
+
         // An oversized range is skipped, not clipped; the tail past the clip still faults page by page.
         private static bool SkipsFreshPopulate(ulong size)
             => size < PopulateMinBytes || size > PopulateLimitBytes;
@@ -3147,7 +3167,10 @@ namespace Brovan.Core.Emulation
             int hr = WhpNative.WHvAdviseGpaRange(_partition, &range, 1, WhvAdviseGpaRangeCode.Populate,
                 &populate, (uint)sizeof(WhvAdviseGpaRangePopulate));
             if (WhpNative.Failed(hr))
+            {
                 _populateUnavailable = true;
+                Utils.LogError($"[Whp] Populating 0x{size:X} bytes at 0x{gpa:X} failed with 0x{hr:X8}, so every page now faults at its first touch.");
+            }
         }
 
         private void RebuildMappingsIncremental(ulong spanStart, ulong spanEnd)
