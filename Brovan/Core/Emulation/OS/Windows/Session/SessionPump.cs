@@ -109,6 +109,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             Instance.WinHelper?.ForeignWindows.ReleaseEnded(Instance);
             AlpcMessaging.DrainRemote(Instance);
             RPC.Ports.RpcssPortHandler.Advance();
+            Instance.WinHelper?.Clipboard?.Hear();
         }
 
         // A member without a doorbell serves every pass.

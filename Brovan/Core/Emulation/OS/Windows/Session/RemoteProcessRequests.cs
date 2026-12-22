@@ -317,6 +317,12 @@ namespace Brovan.Core.Emulation.OS.Windows
                     return NtOpenThreadToken.AnswerThreadToken(Instance, Address, Output, out OutputLength);
                 }
 
+                case SessionOperation.SendWindowMessage:
+                    return RemoteWindowSend.Receive(Instance, Sender, Address, Argument, Input);
+
+                case SessionOperation.AnswerWindowMessage:
+                    return RemoteWindowSend.Answered(Instance, Sender, Address, Argument);
+
                 case SessionOperation.ResumeProcess:
                 {
                     if (Instance.WinHelper == null || Address != Instance.WinHelper.InitialThreadId)

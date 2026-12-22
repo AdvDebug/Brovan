@@ -3336,7 +3336,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
         internal static bool DeleteGdiObject(BinaryEmulator Instance, ulong Handle)
         {
-            if (IsStockObject(Instance, Handle))
+            if (IsStockObject(Instance, Handle) || Instance.WinHelper.Clipboard?.HoldsBitmap(Handle) == true)
                 return true;
 
             Win32kState State = GetState(Instance);
@@ -4467,7 +4467,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         }
 
         // NT sends these. One overtaken by the activation or focus state is dropped.
-        private static void PostNotification(BinaryEmulator Instance, ulong Hwnd, uint Message, ulong WParam, ulong LParam, bool WithoutSender)
+        internal static void PostNotification(BinaryEmulator Instance, ulong Hwnd, uint Message, ulong WParam, ulong LParam, bool WithoutSender)
         {
             if (Instance.WinHelper.GetWindow(Hwnd) == null)
                 return;
@@ -4504,56 +4504,124 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             State.SentNotifications.Add(new Win32kSentNotification(Notification, Sender, GetCallbackDepth(Thread), Reply));
         }
 
-        // While it waits, the sender runs sends addressed to itself, as NT does (xxxInterSendMsgEx).
-        // The syscall runs again after each one, and once more to return the result.
         internal static NTSTATUS SendToOtherThread(BinaryEmulator Instance, WinWindow Target, uint Message, ulong WParam, ulong LParam, bool Ansi, ulong TimeoutParameters)
+        {
+            if (!IsSendRerun(Instance))
+            {
+                uint Flags = 0, Timeout = 0;
+                if (TimeoutParameters != 0
+                    && (!Instance.WinHelper.TryReadUInt32(TimeoutParameters, out Flags) || !Instance.WinHelper.TryReadUInt32(TimeoutParameters + 4, out Timeout)))
+                    return FailWithError(Instance, ERROR_NOACCESS);
+
+                WinSentMessageReply Started = AddSend(Instance, Target.Hwnd, Message, Ansi, Flags, Timeout);
+                Started.TimeoutParameters = TimeoutParameters;
+                QueueSend(Instance, Target.Hwnd, Message, WParam, LParam, Started);
+            }
+
+            SendProgress Progress = TakeSend(Instance, out WinSentMessageReply Send, out NTSTATUS Status);
+            if (Progress == SendProgress.Running)
+                return Status;
+
+            if (Send.TimeoutParameters != 0)
+            {
+                bool Failed = Send.ReceiverDied && (Send.Flags & SMTO_ERRORONEXIT) != 0;
+                if (Failed)
+                    Instance.SetLastWinError(ERROR_INVALID_WINDOW_HANDLE);
+
+                WriteTimedSendResult(Instance, Send.TimeoutParameters, Progress == SendProgress.Returned && !Failed, Send.Result);
+            }
+
+            Instance.SetRawSyscallReturn(Send.Result);
+            return NTSTATUS.STATUS_SUCCESS;
+        }
+
+        private static WinSentMessageReply AddSend(BinaryEmulator Instance, ulong Hwnd, uint Message, bool Ansi, uint Flags, uint Timeout)
         {
             EmulatedThread Thread = Instance.CurrentThread;
             WindowsThreadState State = WinEmulatedThread.GetState(Thread);
-            int Depth = GetCallbackDepth(Thread);
+            WinSentMessageReply Send = new WinSentMessageReply(Thread, GetCallbackDepth(Thread), Hwnd, Message, Ansi) { Flags = Flags, Timeout = Timeout };
+            if (Timeout != 0)
+                Send.Deadline = Instance.EmulatedTickCount64 + Timeout;
 
-            WinSentMessageReply Send = State.InnermostSend;
-            if (Send == null || Send.Depth != Depth)
+            (State.PendingSends ??= new List<WinSentMessageReply>()).Add(Send);
+            return Send;
+        }
+
+        internal static void QueueSend(BinaryEmulator Instance, ulong Hwnd, uint Message, ulong WParam, ulong LParam, WinSentMessageReply Send)
+        {
+            AddNotification(Instance, GetState(Instance), Hwnd, Message, WParam, LParam, WithoutSender: Send.Sender == null, Send);
+            Instance.WakeSignal.Bump();
+        }
+
+        /// <summary>
+        /// Starts a send that win32k makes in the middle of a syscall, to a window of any thread of the session (NT:
+        /// xxxSendMessageTimeout). The syscall calls <see cref="TakeSend"/> next, and first of all in each run after that
+        /// (<see cref="IsSendRerun"/>).
+        /// </summary>
+        /// <param name="Timeout">In milliseconds, or 0 to wait until the send ends.</param>
+        /// <param name="Context">Comes back on the record that <see cref="TakeSend"/> gives.</param>
+        internal static void StartSend(BinaryEmulator Instance, in SessionWindow Target, uint Message, in WindowMessageParameters Parameters,
+            uint Timeout, object Context = null)
+        {
+            WinSentMessageReply Send = AddSend(Instance, Target.Hwnd, Message, false, 0, Timeout);
+            Send.Context = Context;
+            if (!Target.IsOwn)
             {
-                Send = new WinSentMessageReply(Thread, Depth, Target.Hwnd, Message, Ansi);
-                if (TimeoutParameters != 0)
-                {
-                    Send.TimeoutParameters = TimeoutParameters;
-                    if (!Instance.WinHelper.TryReadUInt32(TimeoutParameters, out Send.Flags) || !Instance.WinHelper.TryReadUInt32(TimeoutParameters + 4, out Send.Timeout))
-                        return FailWithError(Instance, ERROR_NOACCESS);
-
-                    if (Send.Timeout != 0)
-                        Send.Deadline = Instance.EmulatedTickCount64 + Send.Timeout;
-                }
-
-                (State.PendingSends ??= new List<WinSentMessageReply>()).Add(Send);
-                AddNotification(Instance, GetState(Instance), Target.Hwnd, Message, WParam, LParam, WithoutSender: false, Send);
-                Instance.WakeSignal.Bump();
+                RemoteWindowSend.Start(Instance, Target, Message, Parameters, Send);
+                return;
             }
-            else if (Send.Replied)
+
+            WinWindow Window = Instance.WinHelper.GetWindow(Target.Hwnd);
+            if (Window == null)
+            {
+                Send.EndDelivery(Instance, 0);
+            }
+            else if (!IsOwnedByCurrentThread(Instance, Window))
+            {
+                QueueSend(Instance, Window.Hwnd, Message, Parameters.WParam, Parameters.LParam, Send);
+            }
+            else if (!InvokeWindowProc(Instance, Window.Hwnd, Window.WndProc, Message, Parameters.WParam, Parameters.LParam,
+                SyscallRetryRip: Instance.WinHelper.GetSyscallRip(), ReceivedSend: Send))
+            {
+                Send.EndDelivery(Instance, 0);
+            }
+        }
+
+        internal enum SendProgress
+        {
+            // The syscall returns the status at once and runs again.
+            Running,
+
+            Returned,
+            TimedOut,
+        }
+
+        // While it waits, the sender runs sends addressed to itself, as NT does (xxxInterSendMsgEx).
+        // The syscall runs again after each one, and once more to take the result.
+        internal static SendProgress TakeSend(BinaryEmulator Instance, out WinSentMessageReply Send, out NTSTATUS Status)
+        {
+            EmulatedThread Thread = Instance.CurrentThread;
+            WindowsThreadState State = WinEmulatedThread.GetState(Thread);
+            Send = State.InnermostSend;
+            Status = NTSTATUS.STATUS_SUCCESS;
+
+            // The procedure runs on this thread now.
+            if (Send.Depth != GetCallbackDepth(Thread))
+                return SendProgress.Running;
+
+            if (Send.Replied)
             {
                 State.PendingSends.RemoveAt(State.PendingSends.Count - 1);
-                if (Send.TimeoutParameters != 0)
-                {
-                    bool Failed = Send.ReceiverDied && (Send.Flags & SMTO_ERRORONEXIT) != 0;
-                    if (Failed)
-                        Instance.SetLastWinError(ERROR_INVALID_WINDOW_HANDLE);
-
-                    WriteTimedSendResult(Instance, Send.TimeoutParameters, !Failed, Send.Result);
-                }
-
-                Instance.SetRawSyscallReturn(Send.Result);
-                return NTSTATUS.STATUS_SUCCESS;
+                return SendProgress.Returned;
             }
-            else if (BinaryEmulator.IsDeadlineExpired(Send.Deadline, Instance.EmulatedTickCount64))
+
+            if (BinaryEmulator.IsDeadlineExpired(Send.Deadline, Instance.EmulatedTickCount64))
             {
                 Instance.SetLastWinError(ERROR_TIMEOUT);
                 if ((Send.Flags & SMTO_NOTIMEOUTIFNOTHUNG) == 0)
                 {
                     AbandonSend(Instance, State, Send);
-                    WriteTimedSendResult(Instance, Send.TimeoutParameters, false, 0);
-                    Instance.SetRawSyscallReturn(0);
-                    return NTSTATUS.STATUS_SUCCESS;
+                    return SendProgress.TimedOut;
                 }
 
                 Send.Deadline = Instance.EmulatedTickCount64 + Send.Timeout;
@@ -4561,16 +4629,21 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
             ulong SyscallRip = Instance.WinHelper.GetSyscallRip();
             if ((Send.Flags & SMTO_BLOCK) == 0 && (ReceiveNotification(Instance, SyscallRip) || TryDeliverWindowPosChanged(Instance, 0, SyscallRip)))
-                return NTSTATUS.STATUS_SUCCESS;
+                return SendProgress.Running;
 
             State.RetrySyscallNumber = Instance.WinHelper.ReadSyscallNumber();
-            return Instance.WinHelper.ParkUntil(Thread, Send.Deadline, false, WindowsWaitKind.SendReply);
+            Status = Instance.WinHelper.ParkUntil(Thread, Send.Deadline, false, WindowsWaitKind.SendReply);
+            return SendProgress.Running;
         }
 
         // NT: a message no thread has received by the time limit is never delivered.
         private static void AbandonSend(BinaryEmulator Instance, WindowsThreadState Sender, WinSentMessageReply Send)
         {
             Sender.PendingSends.RemoveAt(Sender.PendingSends.Count - 1);
+
+            // Another process runs a message it has whatever this one does, and it reads nothing from the sender's stack.
+            if (RemoteWindowSend.TryForget(Send))
+                return;
 
             List<Win32kSentNotification> Pending = GetState(Instance).SentNotifications;
             for (int i = 0; i < Pending.Count; i++)
@@ -4648,6 +4721,8 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 Pending.RemoveAt(i);
                 Reply.EndDelivery(Instance, 0);
             }
+
+            RemoteWindowSend.EndFrom(Instance, Thread);
         }
 
         private static void QueueNotificationMessage(Win32kState State, in Win32kMessage Notification)

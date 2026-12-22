@@ -277,6 +277,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         internal const string Pipes = "pipes";
         internal const string AlpcPorts = "alpc";
         internal const string AlpcChannels = "alpcchan";
+        internal const string Clipboards = "clipboard";
 
         internal static string DirectoryOf(string Kind) => Path.Combine(GuestSession.Directory, Kind);
 

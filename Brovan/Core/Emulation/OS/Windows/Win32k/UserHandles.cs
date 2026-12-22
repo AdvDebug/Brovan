@@ -8,7 +8,8 @@ namespace Brovan.Core.Emulation.OS.Windows
     /// </summary>
     internal sealed class UserHandles
     {
-        internal const int IndexCount = 0x10000;
+        // The indexes above are those of clipboard data.
+        internal const int IndexCount = 0x8000;
         internal const int BlockCount = IndexCount / BlockIndexes;
         private const int BlockIndexes = 64;
 
@@ -28,7 +29,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             internal readonly bool[] Destroyed = new bool[BlockIndexes];
         }
 
-        private readonly Block[] Blocks = new Block[BlockCount];
+        private readonly Block[] Blocks = new Block[(ushort.MaxValue + 1) / BlockIndexes];
         private readonly Queue<ushort> Free = new();
         private int Live;
         private ushort NextUniq = (ushort)(1 + GuestSession.OwnIncarnation.Epoch * 0x2D5 % (AnyUniq - 1));
@@ -73,7 +74,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             // No other process sees the windows of one without a session slot.
             if (Claimed == GuestSession.NoHandleBlocks)
-                Claimed = Array.IndexOf(Blocks, null, CommonBlock + 1);
+                Claimed = Array.IndexOf(Blocks, null, CommonBlock + 1, BlockCount - CommonBlock - 1);
 
             if (Claimed <= CommonBlock)
                 return false;

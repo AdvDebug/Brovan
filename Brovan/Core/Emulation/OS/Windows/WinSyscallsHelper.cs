@@ -680,6 +680,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return;
 
             WinEmulatedThread.TryGetState(Thread)?.DropHostWork();
+            Clipboard?.ThreadEnded(Thread.ThreadId);
             Win32kHelper.DropSendsTo(Emulator, Thread.ThreadId);
             Win32kHelper.DropThreadMessages(Emulator, Thread.ThreadId, DestroyThreadWindows(Thread.ThreadId));
             Win32kHelper.DropSendsFrom(Emulator, Thread);
@@ -2588,6 +2589,20 @@ namespace Brovan.Core.Emulation.OS.Windows
             return SessionMembers;
         }
 
+        internal bool IsProcessOfSession(uint ProcessId)
+        {
+            if (FindProcessById(WinProcesses, ProcessId, out _) != null)
+                return true;
+
+            foreach (SessionMember Member in GetSessionMembers())
+            {
+                if (Member.Process.ProcessId == ProcessId)
+                    return true;
+            }
+
+            return false;
+        }
+
         private uint AdoptHostProcessId()
         {
             uint HostId = (uint)Environment.ProcessId;
@@ -3781,6 +3796,8 @@ namespace Brovan.Core.Emulation.OS.Windows
         private const int DevModeOffsetDisplayFrequency = 0xB8;
         private const uint DefaultDisplayFrequency = 60;
         private uint PrimaryDisplayFrequency;
+        internal Win32kClipboard Clipboard;
+
         internal const byte UserHandleTypeWindow = 1;
         internal const byte UserHandleTypeMenu = 2;
         internal const byte UserHandleTypeCursor = 3;
@@ -6319,6 +6336,9 @@ namespace Brovan.Core.Emulation.OS.Windows
             return WinProcesses;
         }
 
+        // Clipboard data has handle values that the session counts by itself.
+        internal const uint ClipboardDataIndexBase = UserHandles.IndexCount;
+
         // The type lives here. The guest can write the shared table, so a lookup never trusts the entry.
         public ulong ReserveUserHandle(byte Type)
         {
@@ -6436,6 +6456,13 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         // NT: CloseWindowStation refuses the handle value the process uses as its window station, not the object.
         internal bool IsProcessWindowStationHandle(ulong Key) => ProcessWindowStationHandle != 0 && Key == ProcessWindowStationHandle;
+
+        // NT keeps the access of the handle the process was given its window station with.
+        internal bool TryUseWindowStation(AccessMask Access, out WinWindowStation Station)
+        {
+            Station = EnsureProcessWindowStation();
+            return HandleManager.TryGetHandle(ProcessWindowStationHandle, out HandleEntry Entry) && (Entry.Permissions & Access) == Access;
+        }
 
         // NT: the close check of the two object types refuses these values in NtClose too, with no handle flag set.
         internal bool IsUserObjectInUse(ulong Handle)
@@ -9192,6 +9219,9 @@ namespace Brovan.Core.Emulation.OS.Windows
             return Atom;
         }
 
+        // NT: a clipboard format or a message in this range is an atom of the user atom table.
+        internal static bool IsRegisteredAtom(uint Number) => (ushort)Number >= 0xC000;
+
         public bool TryFindGlobalAtom(string Name, out ushort Atom)
         {
             Atom = 0;
@@ -10357,6 +10387,12 @@ namespace Brovan.Core.Emulation.OS.Windows
 
                 if (Step.Message == Win32kHelper.WM_DESTROY)
                 {
+                    if (Clipboard != null && Clipboard.Disown(Window, Destruction))
+                    {
+                        Destruction.Next--;
+                        return true;
+                    }
+
                     if (Step.Root)
                         HideDestroyedWindow(Window);
 
@@ -10442,6 +10478,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             UnlinkDestroyedWindow(Window);
             Win32kHelper.ClearSendMessages(Emulator, Hwnd);
+            Clipboard?.WindowReleased(Hwnd);
 
             if (ActiveWindow == Hwnd)
                 ActiveWindow = 0;

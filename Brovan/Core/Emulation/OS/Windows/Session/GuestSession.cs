@@ -20,7 +20,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         private const string TableFileName = "processes.bin";
 
         // Builds that disagree on the session files never share a session.
-        private const string ProtocolSuffix = "-m20";
+        private const string ProtocolSuffix = "-m21";
 
         private const int SlotSize = 256;
         private const int TableSize = SlotCount * SlotSize;
@@ -1282,7 +1282,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             lock (Sync)
             {
                 Owner = default;
-                if (_table == null || !TryUnpackLive(_table.ReadUInt64(HandleBlocksOffset + Block * 8), out Owner))
+                if (Block >= UserHandles.BlockCount || _table == null || !TryUnpackLive(_table.ReadUInt64(HandleBlocksOffset + Block * 8), out Owner))
                     return false;
 
                 ProcessId = _table.ReadUInt32(SlotOffset(Owner.Slot) + GuestProcessIdOffset);

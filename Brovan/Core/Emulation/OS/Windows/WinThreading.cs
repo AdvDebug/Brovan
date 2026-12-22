@@ -450,8 +450,9 @@ namespace Brovan.Core.Emulation.OS.Windows
         internal WinSentMessageReply ReceivedSend;
     }
 
-    internal sealed class WinSentMessageReply
+    internal class WinSentMessageReply
     {
+        // Null for a send of another guest process.
         internal readonly EmulatedThread Sender;
         internal readonly int Depth;
         internal readonly ulong Hwnd;
@@ -467,6 +468,9 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         // The sender went on after its time limit while the procedure still runs. First in PendingSends.
         internal bool Abandoned;
+
+        // What the sending syscall needs again when it runs with the result.
+        internal object Context;
 
         internal WinSentMessageReply(EmulatedThread Sender, int Depth, ulong Hwnd, uint Message, bool Ansi)
         {
@@ -486,6 +490,11 @@ namespace Brovan.Core.Emulation.OS.Windows
             this.ReceiverDied = ReceiverDied;
             Result = Value;
             Replied = true;
+            Answer(Emulator);
+        }
+
+        protected virtual void Answer(BinaryEmulator Emulator)
+        {
             if (Abandoned)
                 WinEmulatedThread.GetState(Sender).PendingSends.Remove(this);
             else
@@ -737,6 +746,9 @@ namespace Brovan.Core.Emulation.OS.Windows
         public readonly HashSet<ulong> Planned = new();
         public int Next;
         public ulong PendingRelease;
+
+        // The clipboard owner that was sent WM_RENDERALLFORMATS, before its WM_DESTROY.
+        public ulong RenderedAll;
 
         internal override bool Resume(BinaryEmulator Emulator, ref ulong Value)
         {

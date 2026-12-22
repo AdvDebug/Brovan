@@ -35,7 +35,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             return NTSTATUS.STATUS_SUCCESS;
         }
 
-        private static AccessMask MapDesiredTokenAccess(AccessMask DesiredAccess)
+        internal static AccessMask MapDesiredTokenAccess(AccessMask DesiredAccess)
         {
             if ((DesiredAccess & AccessMask.MaximumAllowed) != 0 || (DesiredAccess & AccessMask.GenericAll) != 0)
                 return AccessMask.TokenAllAccess;

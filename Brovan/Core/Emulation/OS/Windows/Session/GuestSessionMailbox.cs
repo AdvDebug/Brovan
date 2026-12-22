@@ -51,6 +51,10 @@ namespace Brovan.Core.Emulation.OS.Windows
         ListEndpoints = 40,
         QueryThread = 41,
 
+        // A message to a window of the target, and what its procedure returned (RemoteWindowSend).
+        SendWindowMessage = 42,
+        AnswerWindowMessage = 43,
+
         QueryWindowArea = 44,
         DrawWindow = 45,
     }

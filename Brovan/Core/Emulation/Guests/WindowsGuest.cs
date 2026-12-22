@@ -365,6 +365,7 @@ namespace Brovan.Core.Emulation.Guests
                 OS.Windows.RPC.Ports.AudioSrvPortHandler.StopStreams(Instance);
                 WinHelper.AfdRequests.ReleaseAll(Instance);
                 AlpcMessaging.ReleaseRemote(Instance);
+                RemoteWindowSend.Release();
                 RemoteCalls.Release(Instance);
                 WinHelper.RemoteThreads.Close();
                 SharedObjectHome.Close();
@@ -583,6 +584,9 @@ namespace Brovan.Core.Emulation.Guests
             if (WinHelper.ForeignWindows.HasUnsent)
                 WinHelper.ForeignWindows.SendUnsent(Instance);
 
+            if (RemoteWindowSend.IsDue)
+                RemoteWindowSend.Service(Instance);
+
             if (RemoteCalls.HasPending)
                 RemoteCalls.Service(Instance);
 
@@ -609,7 +613,7 @@ namespace Brovan.Core.Emulation.Guests
         }
 
         public bool HostWorkDue(BinaryEmulator Instance)
-            => WinHelper == null || SessionPump.IsDue || WinHelper.HostJobs.HasFinished || RemoteCalls.HasPending || WinHelper.ForeignWindows.HasUnsent || WinHelper.RemoteThreads.IsDue || AlpcMessaging.HasExpiredAnswers
+            => WinHelper == null || SessionPump.IsDue || WinHelper.HostJobs.HasFinished || RemoteCalls.HasPending || WinHelper.ForeignWindows.HasUnsent || RemoteWindowSend.IsDue || WinHelper.RemoteThreads.IsDue || AlpcMessaging.HasExpiredAnswers
                 || SharedObjectHome.ExpireDue || SharedObjectHome.SweepDue || SharedObjectClient.IsDue
                 || OS.Windows.RPC.Ports.ScmRun.IsDue(WinHelper) || WinHelper.PendingIo.IsDue || !WinHelper.WorkerFactoryArrivals.IsEmpty
                 || WinHelper.AfdRequests.IsDue(Instance.EmulatedTickCount64) || WinHelper.AfdConnects.HasFinished || WinHelper.DxgkProcess.NeedsService
@@ -618,7 +622,7 @@ namespace Brovan.Core.Emulation.Guests
 
         public bool AwaitsHostWork(BinaryEmulator Instance)
             => WinHelper != null && (Instance.HasActiveGetMessageWait() || Instance.HasPendingHostIo() || AlpcMessaging.HasRemoteWork || AlpcMessaging.HasDeferredAnswers
-                || RemoteCalls.HasPending || WinHelper.HostJobs.HasOutstanding || OS.Windows.RPC.Ports.ScmRun.Waits(WinHelper)
+                || RemoteCalls.HasPending || RemoteWindowSend.HasWaiting || WinHelper.HostJobs.HasOutstanding || OS.Windows.RPC.Ports.ScmRun.Waits(WinHelper)
                 || SharedObjectClient.HasWaits || SharedObjectHome.IsHome || RemoteGuestProcess.AnyLive
                 || WinHelper.Composition.Compositor.AwaitsHostWork);
 
@@ -2588,6 +2592,7 @@ namespace Brovan.Core.Emulation.Guests
         {
             WinHelper?.RunDownFiles();
             WinHelper?.ForeignWindows.Release();
+            WinHelper?.Clipboard?.EndProcess();
             SharedObjectClient.EndPackets(Instance);
             if (Interlocked.Exchange(ref _exitRequested, 0) != 0)
             {
