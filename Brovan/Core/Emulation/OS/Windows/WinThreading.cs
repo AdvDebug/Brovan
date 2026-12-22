@@ -378,7 +378,8 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         // Innermost last. The rerun of a send finds its record by callback depth.
         internal List<WinSentMessageReply> PendingSends { get; set; }
-        internal WinSentMessageReply InnermostSend => PendingSends is { Count: > 0 } Sends ? Sends[^1] : null;
+        internal WinSentMessageReply InnermostSend => PendingSends is { Count: > 0 } Sends && !Sends[^1].Abandoned ? Sends[^1] : null;
+        internal long LastQueueRead;
         public uint RetrySyscallNumber { get; set; }
         internal ulong RetrySyscallStack { get; set; }
         public ulong PipeWaitHandle { get; set; }
@@ -458,6 +459,14 @@ namespace Brovan.Core.Emulation.OS.Windows
         internal readonly bool Ansi;
         internal ulong Result;
         internal bool Replied;
+        internal bool ReceiverDied;
+        internal ulong TimeoutParameters;
+        internal uint Flags;
+        internal uint Timeout;
+        internal long Deadline = -1;
+
+        // The sender went on after its time limit while the procedure still runs. First in PendingSends.
+        internal bool Abandoned;
 
         internal WinSentMessageReply(EmulatedThread Sender, int Depth, ulong Hwnd, uint Message, bool Ansi)
         {
@@ -469,14 +478,18 @@ namespace Brovan.Core.Emulation.OS.Windows
         }
 
         // A terminated sender keeps its stack until this runs.
-        internal void EndDelivery(BinaryEmulator Emulator, ulong Value)
+        internal void EndDelivery(BinaryEmulator Emulator, ulong Value, bool ReceiverDied = false)
         {
             if (Replied)
                 return;
 
+            this.ReceiverDied = ReceiverDied;
             Result = Value;
             Replied = true;
-            Emulator.WakeSignal.Bump();
+            if (Abandoned)
+                WinEmulatedThread.GetState(Sender).PendingSends.Remove(this);
+            else
+                Emulator.WakeSignal.Bump();
             if (Sender.State == EmulatedThreadState.Terminated)
                 Emulator.WinHelper.ReleaseThreadStack(Sender);
         }
@@ -516,6 +529,22 @@ namespace Brovan.Core.Emulation.OS.Windows
         internal override bool Resume(BinaryEmulator Emulator, ref ulong Value)
         {
             return Win32k.Win32kHelper.InvokeWindowProc(Emulator, Hwnd, Callback, Message, Data, Value, DeferredSyscallResult: 1);
+        }
+    }
+
+    internal sealed class WinSendMessageTimeout : WinCallbackContinuation
+    {
+        private readonly ulong Parameters;
+
+        internal WinSendMessageTimeout(ulong Parameters)
+        {
+            this.Parameters = Parameters;
+        }
+
+        internal override bool Resume(BinaryEmulator Emulator, ref ulong Value)
+        {
+            Win32k.Win32kHelper.WriteTimedSendResult(Emulator, Parameters, true, Value);
+            return false;
         }
     }
 

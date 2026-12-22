@@ -23,9 +23,12 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 return NTSTATUS.STATUS_SUCCESS;
             }
 
+            ulong TimeoutParameters = FunctionId == Win32kHelper.FnidSendMessageTimeout ? XParam : 0;
+            bool AwaitsReply = FunctionId == Win32kHelper.FnidSendMessage || TimeoutParameters != 0;
+
             // A waiting send runs again to collect its result, even after its window is gone.
-            if (FunctionId == Win32kHelper.FnidSendMessage && Win32kHelper.IsSendRerun(Instance))
-                return Win32kHelper.SendToOtherThread(Instance, null, Message, WParam, LParam, Ansi);
+            if (AwaitsReply && Win32kHelper.IsSendRerun(Instance))
+                return Win32kHelper.SendToOtherThread(Instance, null, Message, WParam, LParam, Ansi, TimeoutParameters);
 
             if (Win32kHelper.IsSendMessageFunction(FunctionId))
             {
@@ -66,17 +69,18 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                     }
                     // NT: SendNotifyMessage is SendMessageCallback with no callback, so it returns TRUE too.
                     else if (Win32kHelper.InvokeWindowProc(Instance, Hwnd, WndProc, Message, WParam, LParam,
+                        TimeoutParameters == 0 ? null : new WinSendMessageTimeout(TimeoutParameters),
                         DeferredSyscallResult: FunctionId == Win32kHelper.FnidSendNotifyMessage ? 1UL : null))
                     {
                         return NTSTATUS.STATUS_SUCCESS;
                     }
                 }
-                else if (FunctionId == Win32kHelper.FnidSendMessage && Target != null && Target.OwnerThreadId != 0)
+                else if (AwaitsReply && Target != null && Target.OwnerThreadId != 0)
                 {
                     if (Ansi && Instance.WinHelper.BeginClientPfnFetch())
                         return NTSTATUS.STATUS_SUCCESS;
 
-                    return Win32kHelper.SendToOtherThread(Instance, Target, Message, WParam, LParam, Ansi);
+                    return Win32kHelper.SendToOtherThread(Instance, Target, Message, WParam, LParam, Ansi, TimeoutParameters);
                 }
             }
 
@@ -85,7 +89,12 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 Result = 1;
 
             if (!Deferred)
+            {
+                if (TimeoutParameters != 0 && Instance.WinHelper.GetWindowOrDesktop(Hwnd) != null)
+                    Win32kHelper.WriteTimedSendResult(Instance, TimeoutParameters, true, Result);
+
                 Instance.SetRawSyscallReturn(Result);
+            }
 
             return NTSTATUS.STATUS_SUCCESS;
         }

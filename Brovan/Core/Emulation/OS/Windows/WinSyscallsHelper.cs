@@ -680,6 +680,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return;
 
             WinEmulatedThread.TryGetState(Thread)?.DropHostWork();
+            Win32kHelper.DropSendsTo(Emulator, Thread.ThreadId);
             Win32kHelper.DropThreadMessages(Emulator, Thread.ThreadId, DestroyThreadWindows(Thread.ThreadId));
             Win32kHelper.DropSendsFrom(Emulator, Thread);
             EndReceivedSends(Thread);
@@ -752,7 +753,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             foreach (WinUserCallbackFrame Frame in State.UserCallbackFrames)
             {
-                Frame.ReceivedSend?.EndDelivery(Emulator, 0);
+                Frame.ReceivedSend?.EndDelivery(Emulator, 0, ReceiverDied: true);
                 Frame.ReceivedSend = null;
             }
         }

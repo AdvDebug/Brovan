@@ -1306,7 +1306,7 @@ namespace Brovan.Core.Emulation
                     return true;
 
                 case WindowsWaitKind.SendReply:
-                    if (!Win32kHelper.IsSendReplyReady(this, Thread, State))
+                    if (!Win32kHelper.IsSendReplyReady(this, Thread, State) && !TimedOutBy(Thread, Now))
                         return false;
 
                     State.ChangeKindInScan(WindowsWaitKind.Retry);
