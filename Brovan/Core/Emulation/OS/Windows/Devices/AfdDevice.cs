@@ -90,6 +90,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         private const uint AFD_INFO_SEND_WINDOW_SIZE = 7;
         private const uint AFD_INFO_CONNECT_TIME = 8;
         private const uint AFD_INFO_GROUP_ID_AND_TYPE = 10;
+        private const uint AFD_INFO_REPORT_PORT_UNREACHABLE = 11;
         private const uint AFD_INFO_DELIVERY_STATUS = 14;
         private const uint AfdInfoSize = 0x10;
         private const uint MaxDatagramBytesV4 = 65507;
@@ -107,6 +108,8 @@ namespace Brovan.Core.Emulation.OS.Windows
         private const uint WaitForListenMinOutput = 12;
 
         private const int SendCopyBytes = 64 * 1024;
+        private const int MaxDatagramBytes = 65535;
+        private const int MaxDroppedDatagrams = 64;
 
         private BrovanSocket? _socket;
         private NetworkAccessPolicy _policy;
@@ -115,6 +118,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         private bool _connectPending;
         private NTSTATUS _connectFailure;
         private bool _v6Only = true;
+        private bool _reportsUnreachable = true;
 
         private bool _superAcceptTarget;
         private byte[]? _context;
@@ -274,6 +278,9 @@ namespace Brovan.Core.Emulation.OS.Windows
             {
                 try { _socket.NoDelay = true; } catch { }
             }
+
+            if (Type == SocketType.Dgram && !_reportsUnreachable)
+                _socket.ReportUnreachable(false);
         }
 
         private void TryParseCreationData(byte[] Ea)
@@ -494,6 +501,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             try
             {
                 _socket.Bind(IpEndPoint);
+                Instance.WinHelper.AfdRequests.Reselect(Instance, this);
                 return NTSTATUS.STATUS_SUCCESS;
             }
             catch
@@ -933,7 +941,57 @@ namespace Brovan.Core.Emulation.OS.Windows
             return (Address, BinaryPrimitives.ReadUInt32LittleEndian(Entry));
         }
 
-        private NTSTATUS IoctlSend(ref DeviceData Data, BinaryEmulator Instance)
+        // The sender's address goes to Address, cut to Room, and its length to LengthPointer.
+        internal readonly record struct SenderName(ulong Address, uint Room, ulong LengthPointer);
+
+        // AFD_RECV_DATAGRAM_INFO: the fields of AFD_RECV_INFO, then the address and address length pointers.
+        private NTSTATUS IoctlReceiveDatagram(ref DeviceData Data, BinaryEmulator Instance)
+        {
+            int PointerSize = Instance.WinHelper.PointerSize;
+            int NameOffset = PointerSize == 8 ? 0x18 : 0x10;
+            if (_socket is not { SocketType: SocketType.Dgram, IsBound: true } || Data.InputBuffer == null || GuestInputLength(in Data) < NameOffset + 2 * PointerSize)
+                return NTSTATUS.STATUS_INVALID_PARAMETER;
+
+            SenderName Sender = default;
+            ulong LengthPointer = ReadPtr(Instance, Data.InputBuffer, NameOffset + PointerSize);
+            if (LengthPointer != 0)
+            {
+                Span<byte> Room = stackalloc byte[sizeof(uint)];
+                if (!Instance.ReadMemory(LengthPointer, Room))
+                    return NTSTATUS.STATUS_ACCESS_VIOLATION;
+
+                Sender = new SenderName(ReadPtr(Instance, Data.InputBuffer, NameOffset), BinaryPrimitives.ReadUInt32LittleEndian(Room), LengthPointer);
+            }
+
+            return Receive(ref Data, Instance, in Sender);
+        }
+
+        // AFD_SEND_DATAGRAM_INFO: the fields of AFD_SEND_INFO, then a TDI request whose remote address comes last.
+        private NTSTATUS IoctlSendDatagram(ref DeviceData Data, BinaryEmulator Instance)
+        {
+            int PointerSize = Instance.WinHelper.PointerSize;
+            int NameOffset = PointerSize == 8 ? 0x58 : 0x30;
+            if (_socket is not { SocketType: SocketType.Dgram, IsBound: true } || Data.InputBuffer == null || GuestInputLength(in Data) < NameOffset + 2 * PointerSize)
+                return NTSTATUS.STATUS_INVALID_PARAMETER;
+
+            uint Length = Math.Min(ReadU32(Data.InputBuffer, NameOffset), SockaddrIn6Bytes);
+            byte[] Name = Instance.WinHelper.Shared.GetBuffer(SockaddrIn6Bytes);
+            if (Length != 0 && !Instance.ReadMemory(ReadPtr(Instance, Data.InputBuffer, NameOffset + PointerSize), Name.AsSpan(0, (int)Length)))
+                return NTSTATUS.STATUS_ACCESS_VIOLATION;
+
+            if (Length < sizeof(ushort))
+                return NTSTATUS.STATUS_INVALID_PARAMETER;
+
+            IPEndPoint? To = ParseSockaddr(Name, Length, 0);
+            if (To == null)
+                return NTSTATUS.STATUS_INVALID_ADDRESS;
+
+            return IsEndpointAllowed(Instance, To) ? Send(ref Data, Instance, To) : NTSTATUS.STATUS_NETWORK_UNREACHABLE;
+        }
+
+        private NTSTATUS IoctlSend(ref DeviceData Data, BinaryEmulator Instance) => Send(ref Data, Instance, null);
+
+        private NTSTATUS Send(ref DeviceData Data, BinaryEmulator Instance, IPEndPoint? To)
         {
             EnsureSocket();
             NTSTATUS Status = ReadTransferInfo(in Data, Instance, out TransferBuffers Buffers, out uint AfdFlags, out _);
@@ -949,10 +1007,10 @@ namespace Brovan.Core.Emulation.OS.Windows
                 if (_socket == null)
                     return NTSTATUS.STATUS_UNSUCCESSFUL;
 
-                if (!IsSocketRemoteAllowed(Instance, _socket, true))
+                if (To == null && !IsSocketRemoteAllowed(Instance, _socket, true))
                     return NTSTATUS.STATUS_NETWORK_UNREACHABLE;
 
-                if (Buffers.Total == 0)
+                if (To == null && Buffers.Total == 0)
                 {
                     _socket.Send(ReadOnlySpan<byte>.Empty, SocketFlags.None, out SocketError EmptyError);
                     return EmptyError == SocketError.Success ? NTSTATUS.STATUS_SUCCESS : MapSocketError(EmptyError);
@@ -960,7 +1018,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
                 PendingRequests Requests = Instance.WinHelper.AfdRequests;
                 int Sent = 0;
-                if (!Requests.HasTransfer(this, Send: true) && TrySend(Instance, in Buffers, ref Sent, out Status))
+                if (!Requests.HasTransfer(this, Send: true) && TrySend(Instance, in Buffers, To, ref Sent, out Status))
                 {
                     Data.Information = (ulong)Sent;
                     return Status;
@@ -982,7 +1040,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                     return NTSTATUS.STATUS_SUCCESS;
                 }
 
-                Status = Requests.Pend(Instance, new PendingTransfer(Instance, in Data, this, Send: true, Peek: false, Buffers, Sent));
+                Status = Requests.Pend(Instance, new PendingTransfer(Instance, in Data, this, Send: true, Peek: false, Buffers, Sent) { To = To });
                 Pended = Status == NTSTATUS.STATUS_PENDING;
                 return Status;
             }
@@ -993,7 +1051,37 @@ namespace Brovan.Core.Emulation.OS.Windows
             }
         }
 
-        private bool TrySend(BinaryEmulator Instance, in TransferBuffers Buffers, ref int Sent, out NTSTATUS Status)
+        private static bool TrySendTo(BinaryEmulator Instance, BrovanSocket Socket, in TransferBuffers Buffers, IPEndPoint To, ref int Sent, out NTSTATUS Status)
+        {
+            int Length = (int)Buffers.Total;
+            if (Length > MaxDatagramBytes)
+            {
+                Status = NTSTATUS.STATUS_INVALID_BUFFER_SIZE;
+                return true;
+            }
+
+            ReadOnlySpan<byte> Payload = Length == 0 ? default : Buffers.HostView(Instance, 0, Length);
+            if (Payload.Length != Length)
+            {
+                Span<byte> Copy = Instance.WinHelper.Shared.GetSpan((uint)Length).Slice(0, Length);
+                if (!Buffers.Read(Instance, 0, Copy))
+                {
+                    Status = NTSTATUS.STATUS_ACCESS_VIOLATION;
+                    return true;
+                }
+
+                Payload = Copy;
+            }
+
+            Sent = Socket.SendTo(Payload, To, out SocketError Error);
+            Status = MapSocketError(Error);
+            if (Error == SocketError.Success)
+                NetworkTrafficPcapCapture.RecordOutbound(Socket, Payload, To);
+
+            return Error != SocketError.WouldBlock;
+        }
+
+        private bool TrySend(BinaryEmulator Instance, in TransferBuffers Buffers, IPEndPoint? To, ref int Sent, out NTSTATUS Status)
         {
             BrovanSocket? Socket = _socket;
             if (Socket == null)
@@ -1007,6 +1095,9 @@ namespace Brovan.Core.Emulation.OS.Windows
                 Status = _abortStatus;
                 return true;
             }
+
+            if (To != null)
+                return TrySendTo(Instance, Socket, in Buffers, To, ref Sent, out Status);
 
             uint Length = Buffers.Total;
             SocketError Error = SocketError.Success;
@@ -1049,7 +1140,9 @@ namespace Brovan.Core.Emulation.OS.Windows
             return true;
         }
 
-        private NTSTATUS IoctlReceive(ref DeviceData Data, BinaryEmulator Instance)
+        private NTSTATUS IoctlReceive(ref DeviceData Data, BinaryEmulator Instance) => Receive(ref Data, Instance, default);
+
+        private NTSTATUS Receive(ref DeviceData Data, BinaryEmulator Instance, in SenderName Sender)
         {
             EnsureSocket();
             NTSTATUS Status = ReadTransferInfo(in Data, Instance, out TransferBuffers Buffers, out uint AfdFlags, out uint TdiFlags);
@@ -1066,11 +1159,11 @@ namespace Brovan.Core.Emulation.OS.Windows
                 if (_socket == null)
                     return NTSTATUS.STATUS_UNSUCCESSFUL;
 
-                if (!IsSocketRemoteAllowed(Instance, _socket, true))
+                if (_socket.SocketType == SocketType.Stream && !IsSocketRemoteAllowed(Instance, _socket, true))
                     return NTSTATUS.STATUS_NETWORK_UNREACHABLE;
 
                 PendingRequests Requests = Instance.WinHelper.AfdRequests;
-                if (!Requests.HasTransfer(this, Send: false) && TryReceive(Instance, in Buffers, Peek, out Status, out ulong Received))
+                if (!Requests.HasTransfer(this, Send: false) && TryReceive(Instance, in Buffers, Peek, in Sender, out Status, out ulong Received))
                 {
                     Requests.Reselect(Instance, this);
                     Data.Information = Received;
@@ -1083,7 +1176,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 if (_nonBlocking && (AfdFlags & AFD_OVERLAPPED) == 0)
                     return NTSTATUS.STATUS_DEVICE_NOT_READY;
 
-                Status = Requests.Pend(Instance, new PendingTransfer(Instance, in Data, this, Send: false, Peek, Buffers, 0));
+                Status = Requests.Pend(Instance, new PendingTransfer(Instance, in Data, this, Send: false, Peek, Buffers, 0) { Sender = Sender });
                 Pended = Status == NTSTATUS.STATUS_PENDING;
                 return Status;
             }
@@ -1094,7 +1187,56 @@ namespace Brovan.Core.Emulation.OS.Windows
             }
         }
 
-        private bool TryReceive(BinaryEmulator Instance, in TransferBuffers Buffers, bool Peek, out NTSTATUS Status, out ulong Received)
+        private bool TryReceiveDatagram(BinaryEmulator Instance, BrovanSocket Socket, in TransferBuffers Buffers, bool Peek, in SenderName Sender, out NTSTATUS Status, out ulong Received)
+        {
+            Status = NTSTATUS.STATUS_SUCCESS;
+            Received = 0;
+            Span<byte> Datagram = Instance.WinHelper.Shared.GetSpan(MaxDatagramBytes).Slice(0, MaxDatagramBytes);
+            for (int Dropped = 0; Dropped < MaxDroppedDatagrams && (Socket.Poll(0, SelectMode.SelectRead) || Socket.HasUnreachable); Dropped++)
+            {
+                if (!Socket.TryReceiveFrom(Datagram, Peek ? SocketFlags.Peek : SocketFlags.None, out int Count, out IPEndPoint? From, out SocketError Error))
+                    continue;
+
+                if (Error == SocketError.WouldBlock)
+                    return false;
+
+                // A Linux host calls an unreachable port refused.
+                if (Error == SocketError.ConnectionRefused)
+                    Error = SocketError.ConnectionReset;
+
+                if (Error == SocketError.ConnectionReset && !_reportsUnreachable)
+                    continue;
+
+                int Kept = (int)Math.Min((uint)Count, Buffers.Total);
+                Status = Error != SocketError.Success ? MapSocketError(Error) : Kept < Count ? NTSTATUS.STATUS_BUFFER_OVERFLOW : NTSTATUS.STATUS_SUCCESS;
+                if ((Kept != 0 && !Buffers.Write(Instance, Datagram.Slice(0, Kept))) || (From != null && !WriteSender(Instance, in Sender, From)))
+                {
+                    Status = NTSTATUS.STATUS_ACCESS_VIOLATION;
+                    return true;
+                }
+
+                if (!Peek && Error == SocketError.Success)
+                    NetworkTrafficPcapCapture.RecordInbound(Socket, Datagram.Slice(0, Count), From);
+
+                Received = (ulong)Kept;
+                return true;
+            }
+
+            return false;
+        }
+
+        private static bool WriteSender(BinaryEmulator Instance, in SenderName Sender, IPEndPoint From)
+        {
+            if (Sender.LengthPointer == 0)
+                return true;
+
+            byte[] Name = BuildSockaddr(From);
+            int Kept = (int)Math.Min(Sender.Room, (uint)Name.Length);
+            return (Kept == 0 || Instance.WriteMemory(Sender.Address, Name.AsSpan(0, Kept))) &&
+                Instance.WinHelper.WriteUInt32(Sender.LengthPointer, (uint)Name.Length);
+        }
+
+        private bool TryReceive(BinaryEmulator Instance, in TransferBuffers Buffers, bool Peek, in SenderName Sender, out NTSTATUS Status, out ulong Received)
         {
             Received = 0;
             BrovanSocket? Socket = _socket;
@@ -1111,6 +1253,9 @@ namespace Brovan.Core.Emulation.OS.Windows
             }
 
             Consume(AFD_POLL_RECEIVE);
+            if (Socket.SocketType == SocketType.Dgram)
+                return TryReceiveDatagram(Instance, Socket, in Buffers, Peek, in Sender, out Status, out Received);
+
             int Want = (int)Math.Min(Buffers.Total, (uint)NtReadFile.IoChunkBytes);
             byte[] RecvBuffer = Instance.WinHelper.Shared.GetBuffer((uint)Math.Max(Want, 1));
             SocketError Error;
@@ -1196,8 +1341,19 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (Data.InputBuffer == null || GuestInputLength(in Data) < AfdInfoSize)
                 return NTSTATUS.STATUS_BUFFER_TOO_SMALL;
 
-            if (ReadU32(Data.InputBuffer, 0) == AFD_INFO_BLOCKING_MODE)
-                _nonBlocking = Data.InputBuffer[8] != 0;
+            bool Enabled = Data.InputBuffer[8] != 0;
+            switch (ReadU32(Data.InputBuffer, 0))
+            {
+                case AFD_INFO_BLOCKING_MODE:
+                    _nonBlocking = Enabled;
+                    break;
+
+                case AFD_INFO_REPORT_PORT_UNREACHABLE:
+                    _reportsUnreachable = Enabled;
+                    if (_socket?.SocketType == SocketType.Dgram)
+                        _socket.ReportUnreachable(Enabled);
+                    break;
+            }
 
             return NTSTATUS.STATUS_SUCCESS;
         }
@@ -1651,15 +1807,30 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (_receiveShut)
                 return 0;
 
+            uint DataEvent = _waits.Receives.Count == 0 && _waits.Accepts.Count == 0 ? AFD_POLL_RECEIVE : 0;
             if (Socket.SocketType != SocketType.Stream)
-                return Socket.Poll(0, SelectMode.SelectRead) ? AFD_POLL_RECEIVE : 0;
+                return HasDatagram(Socket) ? DataEvent : 0;
 
             Span<byte> First = stackalloc byte[1];
             int Count = Socket.Receive(First, SocketFlags.Peek, out SocketError Error);
             if (Error == SocketError.Success)
-                return Count == 0 ? AFD_POLL_DISCONNECT : _waits.Receives.Count == 0 && _waits.Accepts.Count == 0 ? AFD_POLL_RECEIVE : 0;
+                return Count != 0 ? DataEvent : AFD_POLL_DISCONNECT;
 
             return NoteAbort(Error) ? AFD_POLL_ABORT : 0;
+        }
+
+        private bool HasDatagram(BrovanSocket Socket)
+        {
+            if (Socket.Poll(0, SelectMode.SelectRead))
+                return true;
+
+            if (!Socket.HasUnreachable)
+                return false;
+
+            if (!_reportsUnreachable)
+                Socket.DropUnreachable();
+
+            return _reportsUnreachable;
         }
 
         private bool AwaitsRead(BrovanSocket Socket) =>
@@ -1676,7 +1847,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (IsListening)
                 return (Selected & ~_reported & AFD_POLL_ACCEPT) != 0 ? HostSocketWatcher.WatchRead : (byte)0;
 
-            if (Socket.SocketType != SocketType.Stream || (!Socket.Connected && !IsAborted()))
+            if (Socket.SocketType == SocketType.Stream ? !Socket.Connected && !IsAborted() : !Socket.IsBound)
                 return 0;
 
             byte Modes = 0;
@@ -1924,8 +2095,8 @@ namespace Brovan.Core.Emulation.OS.Windows
                     AFD_PARTIAL_DISCONNECT => IoctlPartialDisconnect(in Data, Instance),
                     AFD_EVENT_SELECT => IoctlEventSelect(in Data, Instance),
                     AFD_ENUM_NETWORK_EVENTS => IoctlEnumNetworkEvents(ref Data, Instance),
-                    AFD_RECEIVE_DATAGRAM => Policy.Mode == NetworkAccessMode.Full ? NTSTATUS.STATUS_SUCCESS : NTSTATUS.STATUS_NETWORK_UNREACHABLE,
-                    AFD_SEND_DATAGRAM => Policy.Mode == NetworkAccessMode.Full ? NTSTATUS.STATUS_SUCCESS : NTSTATUS.STATUS_NETWORK_UNREACHABLE,
+                    AFD_RECEIVE_DATAGRAM => IoctlReceiveDatagram(ref Data, Instance),
+                    AFD_SEND_DATAGRAM => IoctlSendDatagram(ref Data, Instance),
                     AFD_TRANSPORT_IOCTL => IoctlTransport(ref Data, Instance),
                     AFD_ROUTING_INTERFACE_QUERY => IoctlRoutingInterfaceQuery(ref Data, Instance),
                     AFD_ADDRESS_LIST_QUERY => IoctlAddressListQuery(ref Data, Instance),
@@ -2116,6 +2287,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             SocketError.AccessDenied => NTSTATUS.STATUS_ACCESS_DENIED,
             SocketError.OperationAborted => NTSTATUS.STATUS_CANCELLED,
             SocketError.Shutdown => NTSTATUS.STATUS_PIPE_DISCONNECTED,
+            SocketError.MessageSize => NTSTATUS.STATUS_INVALID_BUFFER_SIZE,
             _ => NTSTATUS.STATUS_UNSUCCESSFUL
         };
 
@@ -2166,6 +2338,8 @@ namespace Brovan.Core.Emulation.OS.Windows
             internal readonly bool Send;
             internal readonly bool Peek;
             internal readonly TransferBuffers Buffers;
+            internal IPEndPoint? To { get; init; }
+            internal SenderName Sender { get; init; }
             internal int Sent;
 
             // AfdBReceive gave it to the transport, not to the AFD queue.
@@ -2582,7 +2756,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
                 try
                 {
-                    if (!Accept.Target.TryReceive(Instance, new TransferBuffers(Accept.Output, Accept.ReceiveLength), Peek: false, out Status, out Received))
+                    if (!Accept.Target.TryReceive(Instance, new TransferBuffers(Accept.Output, Accept.ReceiveLength), Peek: false, default, out Status, out Received))
                         return false;
                 }
                 catch (Exception Ex)
@@ -2610,12 +2784,12 @@ namespace Brovan.Core.Emulation.OS.Windows
                 {
                     if (Transfer.Send)
                     {
-                        if (!Transfer.Endpoint.TrySend(Instance, in Transfer.Buffers, ref Transfer.Sent, out Status))
+                        if (!Transfer.Endpoint.TrySend(Instance, in Transfer.Buffers, Transfer.To, ref Transfer.Sent, out Status))
                             return false;
 
                         Information = (ulong)Transfer.Sent;
                     }
-                    else if (!Transfer.Endpoint.TryReceive(Instance, in Transfer.Buffers, Transfer.Peek, out Status, out Information))
+                    else if (!Transfer.Endpoint.TryReceive(Instance, in Transfer.Buffers, Transfer.Peek, Transfer.Sender, out Status, out Information))
                     {
                         return false;
                     }
@@ -3113,6 +3287,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             private readonly List<Socket> ReadList = new();
             private readonly List<Socket> WriteList = new();
+            private readonly List<Socket> ErrorList = new();
             private readonly List<BrovanSocket> Closing = new();
             private readonly List<AfdDevice> Overflow = new();
             private readonly byte[] WakeBytes = new byte[64];
@@ -3247,6 +3422,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
                         ReadList.Clear();
                         WriteList.Clear();
+                        ErrorList.Clear();
                         Selecting.Clear();
                         Overflow.Clear();
                         ReadList.Add(WakeReceiver!);
@@ -3261,7 +3437,12 @@ namespace Brovan.Core.Emulation.OS.Windows
                             Socket Host = Watched.Value.Socket.Selectable;
                             Selecting[Host] = Watched.Key;
                             if ((Watched.Value.Modes & WatchRead) != 0)
+                            {
                                 ReadList.Add(Host);
+                                // Select ends for the unreachable port of a datagram, and Linux gives it only as an error.
+                                if (Host.SocketType == SocketType.Dgram)
+                                    ErrorList.Add(Host);
+                            }
                             if ((Watched.Value.Modes & WatchWrite) != 0)
                                 WriteList.Add(Host);
                         }
@@ -3292,7 +3473,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                     bool Failed = false;
                     try
                     {
-                        Socket.Select(ReadList, WriteList, null, -1);
+                        Socket.Select(ReadList, WriteList, ErrorList, -1);
                     }
                     catch (Exception Ex) when (Ex is SocketException or ObjectDisposedException)
                     {
@@ -3326,6 +3507,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                         {
                             PublishReady(ReadList);
                             PublishReady(WriteList);
+                            PublishReady(ErrorList);
                         }
 
                         Published = Ready.Count != Before;

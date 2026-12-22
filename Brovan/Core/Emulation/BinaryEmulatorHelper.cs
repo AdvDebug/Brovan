@@ -685,8 +685,13 @@ namespace Brovan.Core.Emulation
         public int Send(ReadOnlySpan<byte> data, SocketFlags flags, out SocketError error)
         {
             EnsureCurrentRemoteAllowed();
-            return _socket.Send(data, flags, out error);
+            int Sent = _socket.Send(data, flags, out error);
+            return FailedBefore(error) ? _socket.Send(data, flags, out error) : Sent;
         }
+
+        // A Linux host fails a datagram send with the unreachable port of an earlier one.
+        private bool FailedBefore(SocketError error) =>
+            error == SocketError.ConnectionRefused && _socket.SocketType == SocketType.Dgram && !OperatingSystem.IsWindows();
 
         public bool SendAsync(SocketAsyncEventArgs args)
         {
@@ -729,6 +734,79 @@ namespace Brovan.Core.Emulation
             EnsureCurrentRemoteAllowed();
             return _socket.ReceiveAsync(args);
         }
+
+        public int SendTo(ReadOnlySpan<byte> data, EndPoint remoteEP, out SocketError error)
+        {
+            EnsureCanAccessEndpoint(remoteEP);
+            int Sent = TrySendTo(data, remoteEP, out error);
+            return FailedBefore(error) ? TrySendTo(data, remoteEP, out error) : Sent;
+        }
+
+        private int TrySendTo(ReadOnlySpan<byte> data, EndPoint remoteEP, out SocketError error)
+        {
+            error = SocketError.Success;
+            try
+            {
+                return _socket.SendTo(data, SocketFlags.None, remoteEP);
+            }
+            catch (SocketException Ex)
+            {
+                error = Ex.SocketErrorCode;
+                return 0;
+            }
+        }
+
+        /// <returns>False when the policy refuses the sender, whose datagram is dropped.</returns>
+        public bool TryReceiveFrom(Span<byte> buffer, SocketFlags flags, out int received, out IPEndPoint? from, out SocketError error)
+        {
+            SocketAddress Name = new SocketAddress(_socket.AddressFamily);
+            received = 0;
+            from = null;
+            error = SocketError.Success;
+            try
+            {
+                received = _socket.ReceiveFrom(buffer, flags, Name);
+            }
+            catch (SocketException Ex)
+            {
+                error = Ex.SocketErrorCode;
+            }
+
+            if (Name.Size >= SocketAddress.GetMaximumAddressSize(_socket.AddressFamily) && Name.Family == _socket.AddressFamily)
+                from = (IPEndPoint)new IPEndPoint(IPAddress.Any, 0).Create(Name);
+
+            if (error != SocketError.Success)
+            {
+                // The host names no sender for most errors.
+                if (from is { Port: 0 })
+                    from = null;
+
+                return true;
+            }
+
+            if (from != null && _policy.IsEndpointAllowed(from))
+                return true;
+
+            buffer.Slice(0, received).Clear();
+            received = 0;
+            if ((flags & SocketFlags.Peek) != 0)
+                TryReceiveFrom(buffer, SocketFlags.None, out _, out _, out _);
+
+            return false;
+        }
+
+        // Only a Windows host reports an unreachable port on a socket that is not connected.
+        public void ReportUnreachable(bool enabled)
+        {
+            const int SioUdpConnReset = unchecked((int)0x9800000C);
+            if (OperatingSystem.IsWindows())
+                _socket.IOControl(SioUdpConnReset, BitConverter.GetBytes(enabled ? 1 : 0), null);
+        }
+
+        // A Linux host does not show an unreachable port as readable, but the next receive takes it.
+        public bool HasUnreachable => !OperatingSystem.IsWindows() && _socket.SocketType == SocketType.Dgram && _socket.Poll(0, SelectMode.SelectError);
+
+        public void DropUnreachable() => _socket.GetSocketOption(SocketOptionLevel.Socket, SocketOptionName.Error);
 
         public int ReceiveFrom(byte[] buffer, int offset, int size, SocketFlags flags, ref EndPoint remoteEP)
         {
