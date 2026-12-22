@@ -39,7 +39,8 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         // Names input that asked for its hit.
         public readonly uint Serial;
 
-        // Mouse input beyond the window that the host holds the pointer for.
+        // Mouse input whose window is decided at the read. It is beyond the window that the host holds the pointer for, or on
+        // the frame that the guest draws.
         public readonly bool Outside;
 
         public readonly ulong ExtraInfo;
@@ -460,6 +461,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             public long ForegroundGrantTick;
             // NT: gppiInputProvider. An input that changes nothing counts, and the input of the user does not end it.
             public bool ProvidedInput;
+            public ulong InjectedPressRoot;
 
             // The same time once the process has used the right.
             public long ForegroundTakenTick;
@@ -5925,6 +5927,14 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 ulong Root = Instance.WinHelper.GetRootWindow(Instance.WinHelper.GetWindow(Input.Hwnd))?.Hwnd ?? 0;
                 WinWindow Under = TopLevelFromPoint(Instance, Input.X, Input.Y);
                 (int X, int Y) = PointIn(Under, Input.X, Input.Y);
+                if (Under != null && Under.Hwnd == Root && Under.OwnFrame == null && FindNCHit(Instance, Under, X, Y) == HtMenu)
+                {
+                    RemoveMessageAt(State, Index, ApplyHit(Instance, Input, Root, HtMenu));
+                    Instance.NoteScanPost();
+                    Instance.WakeSignal.Bump();
+                    continue;
+                }
+
                 if (Under == null || Under.Hwnd == Root || (Under.Style & WindowStyleDisabled) != 0 || !IsInGuestFrame(Instance, Under, X, Y))
                 {
                     RemoveMessageAt(State, Index);
@@ -6000,6 +6010,8 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
             return Held;
         }
+
+        private const uint MouseButtonKeys = 0x01 | 0x02 | 0x10 | 0x20 | 0x40;
 
         private static readonly (byte Vk, uint Flag)[] MouseKeyFlags =
         {
@@ -7006,7 +7018,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
             if (Win32kRawInput.DeliverHostEvent(Instance, Root, Message, WParam, LParam))
             {
-                if (TryRouteNonClient(Instance, State, Root, Message))
+                if (!Event.Outside && TryRouteNonClient(Instance, State, Root, Message, WParam, LParam, in Event))
                 {
                     State.Track.PointerLeft(Instance, Root);
                     return;
@@ -7079,7 +7091,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
         // NT posts non-client mouse messages with the hit code and the screen point. Only the menu bar has a handler, so a
         // point on any other part of the frame the guest draws goes nowhere.
-        private static bool TryRouteNonClient(BinaryEmulator Instance, Win32kState State, ulong Root, uint Message)
+        private static bool TryRouteNonClient(BinaryEmulator Instance, Win32kState State, ulong Root, uint Message, ulong WParam, ulong LParam, in HostEventQueue.HostEvent Event)
         {
             if (!IsPointerInput(Message) || GetCaptureWindow(Instance) != 0)
                 return false;
@@ -7093,8 +7105,11 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             if (Hit == HtClient || Hit == HtNowhere && !IsInGuestFrame(Instance, Window, X, Y))
                 return false;
 
-            if (Hit == HtMenu)
-                PostMessage(Instance, Root, Message - NonClientMouseDelta, Hit, HostEventQueue.MakeLParam(X, Y));
+            // A press that is not read yet can still start a capture, so a drag over the frame waits for the reader too.
+            bool Drags = Message is WM_LBUTTONUP or WM_RBUTTONUP or WM_MBUTTONUP or WM_XBUTTONUP
+                || Message == WM_MOUSEMOVE && (GetMouseKeys(Instance) & MouseButtonKeys) != 0;
+            if (Hit == HtMenu || Drags)
+                PostInput(Instance, State, Root, Message, WParam, LParam, Event with { Outside = true }, false);
 
             return true;
         }
@@ -7283,7 +7298,8 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         {
             uint PointerMessage;
             uint Change = PointerChangeNone;
-            uint Buttons = State.PointerFlags & (PointerFlagFirstButton | PointerFlagSecondButton | PointerFlagThirdButton);
+            uint Buttons = (IsKeyDown(State, VkLButton) ? PointerFlagFirstButton : 0) | (IsKeyDown(State, VkRButton) ? PointerFlagSecondButton : 0)
+                | (IsKeyDown(State, VkMButton) ? PointerFlagThirdButton : 0);
 
             switch (Message)
             {
@@ -7292,32 +7308,26 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                     break;
                 case WM_LBUTTONDOWN:
                     PointerMessage = WM_POINTERDOWN;
-                    Buttons |= PointerFlagFirstButton;
                     Change = PointerChangeFirstDown;
                     break;
                 case WM_LBUTTONUP:
                     PointerMessage = WM_POINTERUP;
-                    Buttons &= ~PointerFlagFirstButton;
                     Change = PointerChangeFirstUp;
                     break;
                 case WM_RBUTTONDOWN:
                     PointerMessage = WM_POINTERUPDATE;
-                    Buttons |= PointerFlagSecondButton;
                     Change = PointerChangeSecondDown;
                     break;
                 case WM_RBUTTONUP:
                     PointerMessage = WM_POINTERUPDATE;
-                    Buttons &= ~PointerFlagSecondButton;
                     Change = PointerChangeSecondUp;
                     break;
                 case WM_MBUTTONDOWN:
                     PointerMessage = WM_POINTERUPDATE;
-                    Buttons |= PointerFlagThirdButton;
                     Change = PointerChangeThirdDown;
                     break;
                 case WM_MBUTTONUP:
                     PointerMessage = WM_POINTERUPDATE;
-                    Buttons &= ~PointerFlagThirdButton;
                     Change = PointerChangeThirdUp;
                     break;
                 default:

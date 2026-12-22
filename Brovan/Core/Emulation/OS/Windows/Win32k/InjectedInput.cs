@@ -234,6 +234,18 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             WinWindow Window = !Pointer ? Instance.WinHelper.GetWindow(Instance.WinHelper.GetForegroundWindow())
                 : Capture != 0 ? Instance.WinHelper.GetRootWindow(Instance.WinHelper.GetWindow(Capture))
                 : TopLevelFromPoint(Instance, State.CursorScreenX, State.CursorScreenY);
+
+            // The window of a press can take the capture when it reads it, so the rest of the drag waits for that.
+            bool Outside = false;
+            if (Capture == 0 && IsPointerInput(Message) && Message is not (WM_LBUTTONDOWN or WM_RBUTTONDOWN or WM_MBUTTONDOWN or WM_XBUTTONDOWN)
+                && Instance.WinHelper.GetWindow(State.InjectedPressRoot) is { } Pressed)
+            {
+                Outside = Window != Pressed;
+                Window = Pressed;
+                if ((GetMouseKeys(Instance) & MouseButtonKeys) == 0)
+                    State.InjectedPressRoot = 0;
+            }
+
             if (Window == null)
                 return;
 
@@ -243,6 +255,9 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 ActivateWindow(Instance, Window, true);
                 Instance.WinHelper.RequestHostActivation(Window.Hwnd, true);
             }
+
+            if (Presses)
+                State.InjectedPressRoot = Window.Hwnd;
 
             // The travel of the move went out as raw input before.
             if (Message == WM_MOUSEMOVE)
@@ -257,9 +272,10 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 Message = Message,
                 WParam = WParam,
                 LParam = Pointer ? HostEventQueue.MakeLParam(State.CursorScreenX, State.CursorScreenY) : LParam,
-                Window = Pointer ? 0 : Window.Hwnd,
+                Window = Pointer && !Outside ? 0 : Window.Hwnd,
                 HasOrigin = Pointer,
-                ScreenPoint = Pointer,
+                ScreenPoint = Pointer && !Outside,
+                Outside = Outside,
                 Tick = Environment.TickCount64,
                 Injected = true,
                 Time = Origin.Time,
