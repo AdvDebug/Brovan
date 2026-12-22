@@ -3086,11 +3086,115 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
             Dictionary<ulong, GdiClipRect[]> Stored = GetState(Instance).RegionRects;
             if (Type == RegionComplex)
-                Stored[Handle] = Rects.ToArray();
+                Stored[Handle] = BandRegion(Rects);
             else
                 Stored.Remove(Handle);
 
             return Type;
+        }
+
+        // NT keeps a region as bands from top to bottom, each with its spans from left to right, and GetRegionData shows them.
+        private static GdiClipRect[] BandRegion(List<GdiClipRect> Rects)
+        {
+            int[] Edges = new int[Rects.Count * 2];
+            for (int i = 0; i < Rects.Count; i++)
+                (Edges[2 * i], Edges[2 * i + 1]) = (Rects[i].Top, Rects[i].Bottom);
+
+            Array.Sort(Edges);
+            Rects.Sort(static (A, B) => A.Left.CompareTo(B.Left));
+
+            List<GdiClipRect> Bands = new List<GdiClipRect>(Rects.Count);
+            int Above = 0;
+            for (int e = 1; e < Edges.Length; e++)
+            {
+                (int Top, int Bottom) = (Edges[e - 1], Edges[e]);
+                if (Top == Bottom)
+                    continue;
+
+                int First = Bands.Count;
+                foreach (GdiClipRect Rect in Rects)
+                {
+                    if (Rect.Top > Top || Rect.Bottom < Bottom || IsEmpty(Rect))
+                        continue;
+
+                    if (Bands.Count > First && Rect.Left <= Bands[^1].Right)
+                        Bands[^1] = Bands[^1] with { Right = Math.Max(Bands[^1].Right, Rect.Right) };
+                    else
+                        Bands.Add(new GdiClipRect { Left = Rect.Left, Top = Top, Right = Rect.Right, Bottom = Bottom });
+                }
+
+                Span<GdiClipRect> All = CollectionsMarshal.AsSpan(Bands);
+                if (!ContinuesBand(All.Slice(Above, First - Above), All.Slice(First)))
+                {
+                    Above = First;
+                    continue;
+                }
+
+                for (int i = Above; i < First; i++)
+                    All[i].Bottom = Bottom;
+
+                Bands.RemoveRange(First, Bands.Count - First);
+            }
+
+            return Bands.ToArray();
+        }
+
+        private static bool ContinuesBand(ReadOnlySpan<GdiClipRect> Above, ReadOnlySpan<GdiClipRect> Below)
+        {
+            if (Above.Length != Below.Length || Above.IsEmpty || Above[0].Bottom != Below[0].Top)
+                return false;
+
+            for (int i = 0; i < Above.Length; i++)
+            {
+                if (Above[i].Left != Below[i].Left || Above[i].Right != Below[i].Right)
+                    return false;
+            }
+
+            return true;
+        }
+
+        internal static GdiClipRect OrderRect(int X1, int Y1, int X2, int Y2) => new GdiClipRect
+        {
+            Left = Math.Min(X1, X2),
+            Top = Math.Min(Y1, Y2),
+            Right = Math.Max(X1, X2),
+            Bottom = Math.Max(Y1, Y2),
+        };
+
+        internal static ulong CreateRectRegion(BinaryEmulator Instance, in GdiClipRect Rect)
+        {
+            ulong Handle = Instance.WinHelper.AllocateGdiHandle(RegionHandleType);
+            ulong Object = Handle == 0 ? 0 : Instance.WinHelper.GetGdiRegionObject(Handle);
+            if (Object == 0)
+                return Handle;
+
+            Span<byte> Buffer = stackalloc byte[RegionObjectSize];
+            Buffer.Clear();
+            BinaryPrimitives.WriteInt32LittleEndian(Buffer, RegionObjectSize);
+            BinaryPrimitives.WriteInt32LittleEndian(Buffer.Slice(RegionTypeOffset), IsEmpty(Rect) ? RegionNull : RegionSimple);
+            WriteGuestRect(Buffer.Slice(RegionTypeOffset + sizeof(int)), Rect);
+            if (Instance.WriteMemory(Object, Buffer))
+                Instance.WinHelper.AttachGdiKernelObject(Handle, Object);
+
+            return Handle;
+        }
+
+        // NT orders the rectangle, and one without area counts as its first point.
+        internal static bool IsInRegion(BinaryEmulator Instance, ulong Region, in GdiClipRect Area)
+        {
+            GetRegionScratch(Instance, out List<GdiClipRect> Rects, out _, out _);
+            if (!TryReadRegion(Instance, Region, Rects))
+                return false;
+
+            GdiClipRect Asked = OrderRect(Area.Left, Area.Top, Area.Right, Area.Bottom);
+            foreach (ref readonly GdiClipRect Rect in CollectionsMarshal.AsSpan(Rects))
+            {
+                if (Asked.Left < Rect.Right && Math.Max(Asked.Right, Asked.Left + 1) > Rect.Left
+                    && Asked.Top < Rect.Bottom && Math.Max(Asked.Bottom, Asked.Top + 1) > Rect.Top)
+                    return true;
+            }
+
+            return false;
         }
 
         internal static int GetRegionType(List<GdiClipRect> Rects) => GetRegionType(CollectionsMarshal.AsSpan(Rects));
