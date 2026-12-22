@@ -801,7 +801,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             return (Parts + 1) * (SessionRing.FrameHeaderBytes + FrameHeaderBytes) + IdentityLength + DataLength + ViewLength;
         }
 
-        // A view can fill the ring, so its send runs again until the other process has read enough. True ends the send with Status.
+        // Views can fill the ring, so a send runs again until the other process has read enough. True ends the send with Status.
         private static bool WaitsForRoom(BinaryEmulator Instance, AlpcRemotePeer Peer, int DataLength, int ViewLength, out NTSTATUS Status)
         {
             Status = NTSTATUS.STATUS_SUCCESS;
@@ -832,7 +832,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         }
 
         private static void LogRefusedView(int Length, in SessionRing Ring)
-            => Utils.LogError($"[-] ALPC: a view of 0x{Length:X} bytes for another process does not fit in its channel of 0x{Ring.Capacity:X} bytes, of which 0x{Ring.Free:X} are free.");
+            => Utils.LogError($"[-] ALPC: a message with a view of 0x{Length:X} bytes for another process does not fit in its channel of 0x{Ring.Capacity:X} bytes, of which 0x{Ring.Free:X} are free.");
 
         private static bool TryWriteFrame(in SessionRing Ring, in Frame Outgoing)
         {

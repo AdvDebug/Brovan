@@ -71,8 +71,21 @@ namespace Brovan.Core.Emulation.OS.Windows
         // On a Linux host the start adds a watch to each folder of the tree.
         internal static Task<DirectoryWatch> StartAsync(PendingIoQueue Queue, WakeSignal Wake, string GuestPath, uint Filter, bool Tree, uint BufferSize)
         {
-            string Written = WindowsFileStream.FromGuestPath(GuestPath).WriteHostPath;
+            WindowsFileStream Watched = WindowsFileStream.FromGuestPath(GuestPath);
+            string Written = Watched.WriteHostPath;
             string Native = GeneralHelper.IO.ResolveNativeHostPath(GuestPath);
+
+            // A folder of the host's own store has no folder for what the guest writes until the first write to it.
+            try
+            {
+                if (!Directory.Exists(Written) && Directory.Exists(Native))
+                    Watched.CreateDirectory();
+            }
+            catch (Exception Error) when (Error is IOException or UnauthorizedAccessException)
+            {
+                Utils.LogError($"[DirectoryWatch] {Written}: {Error.Message}");
+            }
+
             Task<DirectoryWatch> Start = Task.Run(() => TryStart(new DirectoryWatch(Queue, Wake, BufferSize), Written, Native, Filter, Tree));
             Start.ContinueWith(_ => Wake.Bump(), TaskScheduler.Default);
             return Start;

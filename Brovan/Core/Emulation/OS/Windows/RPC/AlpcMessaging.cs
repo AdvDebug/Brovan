@@ -1764,6 +1764,10 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (Status != NTSTATUS.STATUS_SUCCESS)
                 return Status;
 
+            // The request leaves the table with its reply, so a reply that found no room could not be sent again.
+            if (SentView.View == null && Target.Remote != null && WaitsForRoom(Instance, Target.Remote, Data.Length, 0, out Status))
+                return Status;
+
             Status = Starts ? SendToClient(Instance, Connection, Flags, Data, SentView.Carried, WaitsForReply) : Reply(Instance, Queue, MessageId, Data, SentView);
             ReleaseSentView(Instance, Port.Views, SentView, Status);
             return Status;
