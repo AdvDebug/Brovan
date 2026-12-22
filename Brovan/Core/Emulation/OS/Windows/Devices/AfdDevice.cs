@@ -99,6 +99,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         private const uint MaxContextBytes = 0x10000;
         private const uint AFD_OVERLAPPED = 0x2;
+        private const uint TDI_RECEIVE_PEEK = 0x80;
 
         private const uint AFD_DISCONNECT_SEND = 0x1;
         private const uint AFD_DISCONNECT_RECV = 0x2;
@@ -894,10 +895,11 @@ namespace Brovan.Core.Emulation.OS.Windows
         private const uint MaxTransferBuffers = 1024;
 
         // AFD_RECV_INFO and AFD_SEND_INFO: WSABUF array, count, AFD flags, TDI flags.
-        private static NTSTATUS ReadTransferInfo(in DeviceData Data, BinaryEmulator Instance, out TransferBuffers Buffers, out uint AfdFlags)
+        private static NTSTATUS ReadTransferInfo(in DeviceData Data, BinaryEmulator Instance, out TransferBuffers Buffers, out uint AfdFlags, out uint TdiFlags)
         {
             Buffers = default;
             AfdFlags = 0;
+            TdiFlags = 0;
 
             if (Data.InputBuffer == null)
                 return NTSTATUS.STATUS_INVALID_PARAMETER;
@@ -951,6 +953,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             }
 
             AfdFlags = ReadU32(Data.InputBuffer, PtrSize + 4);
+            TdiFlags = ReadU32(Data.InputBuffer, PtrSize + 8);
             return NTSTATUS.STATUS_SUCCESS;
         }
 
@@ -967,7 +970,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (_socket == null)
                 return NTSTATUS.STATUS_UNSUCCESSFUL;
 
-            NTSTATUS Status = ReadTransferInfo(in Data, Instance, out TransferBuffers Buffers, out uint AfdFlags);
+            NTSTATUS Status = ReadTransferInfo(in Data, Instance, out TransferBuffers Buffers, out uint AfdFlags, out _);
             if (Status != NTSTATUS.STATUS_SUCCESS)
                 return Status;
 
@@ -1007,7 +1010,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                     return NTSTATUS.STATUS_SUCCESS;
                 }
 
-                Status = Requests.Pend(Instance, new PendingTransfer(Instance, in Data, this, Send: true, Buffers, Sent));
+                Status = Requests.Pend(Instance, new PendingTransfer(Instance, in Data, this, Send: true, Peek: false, Buffers, Sent));
                 Pended = Status == NTSTATUS.STATUS_PENDING;
                 return Status;
             }
@@ -1080,10 +1083,11 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (_socket == null)
                 return NTSTATUS.STATUS_UNSUCCESSFUL;
 
-            NTSTATUS Status = ReadTransferInfo(in Data, Instance, out TransferBuffers Buffers, out uint AfdFlags);
+            NTSTATUS Status = ReadTransferInfo(in Data, Instance, out TransferBuffers Buffers, out uint AfdFlags, out uint TdiFlags);
             if (Status != NTSTATUS.STATUS_SUCCESS)
                 return Status;
 
+            bool Peek = (TdiFlags & TDI_RECEIVE_PEEK) != 0;
             bool Pended = false;
             try
             {
@@ -1091,7 +1095,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                     return NTSTATUS.STATUS_NETWORK_UNREACHABLE;
 
                 PendingRequests Requests = Instance.WinHelper.AfdRequests;
-                if (!Requests.HasTransfer(this, Send: false) && TryReceive(Instance, in Buffers, out Status, out ulong Received))
+                if (!Requests.HasTransfer(this, Send: false) && TryReceive(Instance, in Buffers, Peek, out Status, out ulong Received))
                 {
                     Requests.Reselect(Instance, this);
                     Data.Information = Received;
@@ -1104,7 +1108,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 if (_nonBlocking && (AfdFlags & AFD_OVERLAPPED) == 0)
                     return NTSTATUS.STATUS_DEVICE_NOT_READY;
 
-                Status = Requests.Pend(Instance, new PendingTransfer(Instance, in Data, this, Send: false, Buffers, 0));
+                Status = Requests.Pend(Instance, new PendingTransfer(Instance, in Data, this, Send: false, Peek, Buffers, 0));
                 Pended = Status == NTSTATUS.STATUS_PENDING;
                 return Status;
             }
@@ -1115,7 +1119,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             }
         }
 
-        private bool TryReceive(BinaryEmulator Instance, in TransferBuffers Buffers, out NTSTATUS Status, out ulong Received)
+        private bool TryReceive(BinaryEmulator Instance, in TransferBuffers Buffers, bool Peek, out NTSTATUS Status, out ulong Received)
         {
             Received = 0;
             BrovanSocket? Socket = _socket;
@@ -1140,7 +1144,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (Want == 0)
                 Socket.Receive(RecvBuffer.AsSpan(0, 1), SocketFlags.Peek, out Error);
             else
-                Count = Socket.Receive(RecvBuffer.AsSpan(0, Want), SocketFlags.None, out Error);
+                Count = Socket.Receive(RecvBuffer.AsSpan(0, Want), Peek ? SocketFlags.Peek : SocketFlags.None, out Error);
 
             Status = NTSTATUS.STATUS_SUCCESS;
             if (Error == SocketError.WouldBlock)
@@ -1161,7 +1165,8 @@ namespace Brovan.Core.Emulation.OS.Windows
                     return true;
                 }
 
-                NetworkTrafficPcapCapture.RecordInbound(Socket, RecvBuffer.AsSpan(0, Count));
+                if (!Peek)
+                    NetworkTrafficPcapCapture.RecordInbound(Socket, RecvBuffer.AsSpan(0, Count));
             }
 
             Received = (ulong)Count;
@@ -2169,6 +2174,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             internal readonly WinPendingIo Io;
             internal readonly AfdDevice Endpoint;
             internal readonly bool Send;
+            internal readonly bool Peek;
             internal readonly TransferBuffers Buffers;
             internal int Sent;
 
@@ -2179,11 +2185,12 @@ namespace Brovan.Core.Emulation.OS.Windows
             internal PendingTransfer? Previous;
             internal PendingTransfer? Next;
 
-            internal PendingTransfer(BinaryEmulator Instance, in DeviceData Data, AfdDevice Endpoint, bool Send, in TransferBuffers Buffers, int Sent)
+            internal PendingTransfer(BinaryEmulator Instance, in DeviceData Data, AfdDevice Endpoint, bool Send, bool Peek, in TransferBuffers Buffers, int Sent)
             {
                 Io = new WinPendingIo(in Data, Instance.CurrentThreadId);
                 this.Endpoint = Endpoint;
                 this.Send = Send;
+                this.Peek = Peek;
                 this.Buffers = Buffers;
                 this.Sent = Sent;
             }
@@ -2359,7 +2366,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                     return NTSTATUS.STATUS_INSUFFICIENT_RESOURCES;
 
                 EndpointWaits Waits = Transfer.Endpoint._waits;
-                Transfer.Posted = !Transfer.Send && Transfer.Buffers.Total != 0 && !HasQueuedReceive(Waits);
+                Transfer.Posted = !Transfer.Send && !Transfer.Peek && Transfer.Buffers.Total != 0 && !HasQueuedReceive(Waits);
                 Transfer.Sequence = NextSequence++;
                 (Transfer.Send ? Waits.Sends : Waits.Receives).Add(Transfer);
                 Link(Transfer);
@@ -2585,7 +2592,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
                 try
                 {
-                    if (!Accept.Target.TryReceive(Instance, new TransferBuffers(Accept.Output, Accept.ReceiveLength), out Status, out Received))
+                    if (!Accept.Target.TryReceive(Instance, new TransferBuffers(Accept.Output, Accept.ReceiveLength), Peek: false, out Status, out Received))
                         return false;
                 }
                 catch (Exception Ex)
@@ -2618,7 +2625,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
                         Information = (ulong)Transfer.Sent;
                     }
-                    else if (!Transfer.Endpoint.TryReceive(Instance, in Transfer.Buffers, out Status, out Information))
+                    else if (!Transfer.Endpoint.TryReceive(Instance, in Transfer.Buffers, Transfer.Peek, out Status, out Information))
                     {
                         return false;
                     }
