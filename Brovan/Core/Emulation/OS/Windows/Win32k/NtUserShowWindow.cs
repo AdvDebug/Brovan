@@ -56,9 +56,11 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
             bool KeepsState = Command == SW_HIDE || Command == SW_SHOW || Command == SW_SHOWNA
                 || (Normal && (Command == SW_SHOWNORMAL || Command == SW_SHOWNOACTIVATE || Command == SW_RESTORE || Command == SW_SHOWDEFAULT));
-            if (KeepsState && Win32kHelper.IsOwnedByCurrentThread(Instance, Window) && Win32kHelper.IsParentShown(Instance, Window))
+            if (KeepsState && Win32kHelper.IsOwnedByCurrentThread(Instance, Window))
                 return ShowByPosition(Instance, Window, Command, Result);
 
+            Win32kHelper.GetClientRect(Instance, Window, out int OldClientX, out int OldClientY, out int OldClientWidth, out int OldClientHeight);
+            WindowPlace? NormalPlace = Window.NormalPlace;
             Win32kHelper.SetVisible(Window, Command != SW_HIDE);
             bool Activate = false;
             bool Minimizing = false;
@@ -129,6 +131,32 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             Instance.WinHelper.MaterializeUserWindow(Window);
 
             Win32kHelper.ActivateAfterShow(Instance, Window, !Window.Visible || Minimizing, Activate);
+
+            // NT: xxxMinMaximizeEx puts a restored window back to the normal place of its checkpoint.
+            if (!Normal && !Window.Minimized && !Window.Maximized && NormalPlace is { } Place)
+            {
+                return Win32kHelper.SendWindowPos(Instance, Window, new WinWindowPosChange
+                {
+                    Position = new Win32kHelper.Win32kDeferredWindowPos
+                    {
+                        Hwnd = Window.Hwnd,
+                        X = Place.X,
+                        Y = Place.Y,
+                        Width = (int)Place.Width,
+                        Height = (int)Place.Height,
+                        Flags = Win32kHelper.SwpNoZOrder | Win32kHelper.SwpNoActivate | Win32kHelper.SwpFrameChanged,
+                    },
+
+                    // NT: the client area of a minimized window is empty.
+                    HasOldClient = true,
+                    OldClientX = OldClientX,
+                    OldClientY = OldClientY,
+                    OldClientWidth = WasMinimized ? 0 : OldClientWidth,
+                    OldClientHeight = WasMinimized ? 0 : OldClientHeight,
+                    Result = Result,
+                });
+            }
+
             Instance.WinHelper.PresentDesktop();
             return Window.Visible && Win32kHelper.SendOwedSizeMove(Instance, Window, Result);
         }

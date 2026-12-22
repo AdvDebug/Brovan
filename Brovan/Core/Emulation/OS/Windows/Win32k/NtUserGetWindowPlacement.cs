@@ -9,7 +9,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         private const uint SW_SHOWNORMAL = 1;
         private const uint SW_SHOWMINIMIZED = 2;
         private const uint SW_SHOWMAXIMIZED = 3;
-        private const uint SW_HIDE = 0;
+        private const uint WPF_RESTORETOMAXIMIZED = 2;
 
         public NTSTATUS Handle(BinaryEmulator Instance)
         {
@@ -24,27 +24,25 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 return NTSTATUS.STATUS_SUCCESS;
             }
 
-            Win32kHelper.GetAbsoluteWindowPosition(Instance, Window, out int Left, out int Top);
-            int Right = Left + (int)Window.Width;
-            int Bottom = Top + (int)Window.Height;
+            WindowPlace Normal = Window.NormalPlace ?? new WindowPlace(Window.X, Window.Y, Window.Width, Window.Height);
 
-            uint ShowCommand = !Window.Visible ? SW_HIDE
-                : Window.Minimized ? SW_SHOWMINIMIZED
+            uint ShowCommand = Window.Minimized ? SW_SHOWMINIMIZED
                 : Window.Maximized ? SW_SHOWMAXIMIZED
                 : SW_SHOWNORMAL;
 
             Span<byte> Buffer = Instance.WinHelper.Shared.GetSpan(WindowPlacementSize);
             Buffer.Clear();
             BinaryPrimitives.WriteUInt32LittleEndian(Buffer.Slice(0x00, 4), WindowPlacementSize);
+            BinaryPrimitives.WriteUInt32LittleEndian(Buffer.Slice(0x04, 4), Window.Maximized || Window.WasMaximized ? WPF_RESTORETOMAXIMIZED : 0);
             BinaryPrimitives.WriteUInt32LittleEndian(Buffer.Slice(0x08, 4), ShowCommand);
-            BinaryPrimitives.WriteInt32LittleEndian(Buffer.Slice(0x0C, 4), Left);
-            BinaryPrimitives.WriteInt32LittleEndian(Buffer.Slice(0x10, 4), Top);
+            BinaryPrimitives.WriteInt32LittleEndian(Buffer.Slice(0x0C, 4), -1);
+            BinaryPrimitives.WriteInt32LittleEndian(Buffer.Slice(0x10, 4), -1);
             BinaryPrimitives.WriteInt32LittleEndian(Buffer.Slice(0x14, 4), -1);
             BinaryPrimitives.WriteInt32LittleEndian(Buffer.Slice(0x18, 4), -1);
-            BinaryPrimitives.WriteInt32LittleEndian(Buffer.Slice(0x1C, 4), Left);
-            BinaryPrimitives.WriteInt32LittleEndian(Buffer.Slice(0x20, 4), Top);
-            BinaryPrimitives.WriteInt32LittleEndian(Buffer.Slice(0x24, 4), Right);
-            BinaryPrimitives.WriteInt32LittleEndian(Buffer.Slice(0x28, 4), Bottom);
+            BinaryPrimitives.WriteInt32LittleEndian(Buffer.Slice(0x1C, 4), Normal.X);
+            BinaryPrimitives.WriteInt32LittleEndian(Buffer.Slice(0x20, 4), Normal.Y);
+            BinaryPrimitives.WriteInt32LittleEndian(Buffer.Slice(0x24, 4), Normal.X + (int)Normal.Width);
+            BinaryPrimitives.WriteInt32LittleEndian(Buffer.Slice(0x28, 4), Normal.Y + (int)Normal.Height);
 
             if (!Instance.WriteMemory(PlacementPtr, Buffer.Slice(0, WindowPlacementSize)))
             {

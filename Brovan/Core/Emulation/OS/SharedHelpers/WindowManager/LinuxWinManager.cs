@@ -1249,7 +1249,7 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                         if (X11.XTranslateCoordinates(_xDisplay, handle, X11.XRootWindow(_xDisplay, _screen), 0, 0, out int rootX, out int rootY, out _) != 0)
                         {
                             topLevel.OnConfigured(rootX, rootY, configure.Width, configure.Height);
-                            HostEventQueue.Enqueue(WM_MOVE, 0, HostEventQueue.MakeLParam(rootX, rootY), guest);
+                            HostEventQueue.Enqueue(WM_MOVE, topLevel.Maximized ? SIZE_MAXIMIZED : SIZE_RESTORED, HostEventQueue.MakeLParam(rootX, rootY), guest);
                         }
 
                         HostEventQueue.Enqueue(WM_SIZE, topLevel.Maximized ? SIZE_MAXIMIZED : SIZE_RESTORED, HostEventQueue.MakeLParam(configure.Width, configure.Height), guest);
@@ -1955,20 +1955,21 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
         private static ReadOnlySpan<byte> MoveResizeOfSizeEdge => [0, 7, 3, 1, 0, 2, 5, 6, 4];
         private const int MoveResizeMove = 8;
 
-        // The window manager takes the pointer from here on, so the button grab of the press ends first.
+        // The window manager takes the pointer and its release from here on, so the button grab of the press ends first.
         internal void BeginFrameDrag(IntPtr window, uint command)
         {
-            const uint Button1Mask = 1 << 8;
             const uint ScSize = 0xF000;
             int Edge = (int)(command & 0xF);
             bool Sizes = (command & 0xFFF0) == ScSize;
             if (_netWmMoveResize == IntPtr.Zero || (Sizes && Edge >= MoveResizeOfSizeEdge.Length)
-                || X11.XQueryPointer(_xDisplay, window, out _, out _, out int RootX, out int RootY, out _, out _, out uint Mask) == 0 || (Mask & Button1Mask) == 0)
+                || X11.XQueryPointer(_xDisplay, window, out _, out _, out int RootX, out int RootY, out int X, out int Y, out uint Mask) == 0 || (Mask & X11.Button1Mask) == 0)
                 return;
 
             X11.XUngrabPointer(_xDisplay, IntPtr.Zero);
             SendRootClientMessage(window, _netWmMoveResize, RootX, RootY, Sizes ? MoveResizeOfSizeEdge[Edge] : MoveResizeMove, 1, 1);
             X11.XFlush(_xDisplay);
+            if (_topLevels.TryGetValue(window, out LinuxTopLevel? topLevel) && topLevel != null)
+                HostEventQueue.EnqueuePointer(WM_LBUTTONUP, 0, HostEventQueue.MakeLParam(X, Y), topLevel.Guest, RootX - X, RootY - Y);
         }
 
         internal bool DestroyWindow(IntPtr handle)

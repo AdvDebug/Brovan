@@ -428,6 +428,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             public Win32kCaret Caret;
 
             public Win32kClick LastClick;
+            public (ulong Hwnd, uint Hit) PressedFrameButton;
             public uint LastInputSerial;
 
             public uint QueuedWakeBits;
@@ -747,6 +748,9 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 switch (Show.Step++)
                 {
                     case WinWindowShowStep.Command:
+                        if (Show.RestoresToMaximized)
+                            SetShowState(Window, Window.Minimized, true);
+
                         return NtUserShowWindow.Show(Instance, Window, Show.Command, Show.Result);
 
                     case WinWindowShowStep.Message:
@@ -760,6 +764,13 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                             if (Window.ParentHwnd == 0)
                                 Instance.WinHelper.LinkTopLevelWindow(Window);
                             Instance.WinHelper.SetThreadWindowContext(Window);
+                        }
+
+                        if (!IsParentShown(Instance, Window))
+                        {
+                            SetVisible(Window, Show.Shows);
+                            Instance.WinHelper.MaterializeUserWindow(Window);
+                            break;
                         }
 
                         Win32kDeferredWindowPos Position = new Win32kDeferredWindowPos { Hwnd = Show.Hwnd, Flags = Show.PositionFlags };
@@ -1022,6 +1033,12 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             GetAbsoluteWindowPosition(Instance, Window, out int Left, out int Top);
             Window.OwnFrame = ReadOwnFrame(Instance, Window, MakeRect(Left, Top, Window.Width, Window.Height), Creation.CalculatedClient, null);
             Instance.WinHelper.MaterializeUserWindow(Window);
+            if (Window.OwnFrame == null || !Window.Visible)
+                return;
+
+            InvalidateWholeWindow(Instance, Window);
+            if (Window.ParentHwnd == 0)
+                Instance.WinHelper.PresentDesktop();
         }
 
         private static WindowInsets? ReadOwnFrame(BinaryEmulator Instance, WinWindow Window, in GdiClipRect WindowRect, ulong Address, WindowInsets? Fallback)
@@ -6179,7 +6196,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 {
                     bool Changed = Message == WM_SIZE
                         ? ApplyHostResize(Instance, Root, WParam, LParam)
-                        : ApplyHostMove(Instance, Root, LParam);
+                        : ApplyHostMove(Instance, Root, WParam, LParam);
 
                     if (Changed)
                         QueueWindowPosChanged(Instance, State, Root, Message == WM_SIZE ? SwpNoMove | SwpNoClientMove : SwpNoSize | SwpNoClientSize);
@@ -7021,6 +7038,9 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         internal const uint HtClient = 1;
         internal const uint HtCaption = 2;
         internal const uint HtMenu = 5;
+        private const uint HtMinButton = 8;
+        private const uint HtMaxButton = 9;
+        private const uint HtClose = 20;
         internal const uint HtHScroll = 6;
         internal const uint HtVScroll = 7;
         internal const uint HtLeft = 10;
@@ -7028,6 +7048,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         internal const uint HtBorder = 18;
 
         private const uint WM_NCLBUTTONDOWN = 0x00A1;
+        private const uint WM_NCLBUTTONUP = 0x00A2;
         private const uint WM_NCLBUTTONDBLCLK = 0x00A3;
         private const uint WM_SYSCOMMAND = 0x0112;
         private const uint ScSize = 0xF000;
@@ -7038,10 +7059,32 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         private const uint ScRestore = 0xF120;
 
         // NT: xxxDWP_NCMouse. A size command names its edge from 1 in the order of the hit codes.
-        private static uint GetFrameCommand(WinWindow Window, uint Message, uint Hit)
+        private static uint GetFrameCommand(Win32kState State, WinWindow Window, uint Message, uint Hit)
         {
+            (ulong Pressed, uint Button) = State.PressedFrameButton;
+            State.PressedFrameButton = default;
+            if (Message == WM_NCLBUTTONUP)
+            {
+                // NT: xxxTrackCaptionButton. A button acts when it is released where it was pressed.
+                return Pressed != Window.Hwnd || Button != Hit ? 0 : Hit switch
+                {
+                    HtMinButton => Window.Minimized ? ScRestore : ScMinimize,
+                    HtMaxButton => Window.Maximized ? ScRestore : ScMaximize,
+                    _ => ScClose,
+                };
+            }
+
+            if (Message == WM_NCLBUTTONDBLCLK && Hit == HtCaption)
+                return (Window.Style & WindowStyleMaximizeBox) == 0 ? 0 : Window.Maximized ? ScRestore : ScMaximize;
+
+            if (Hit is HtMinButton or HtMaxButton or HtClose)
+            {
+                State.PressedFrameButton = (Window.Hwnd, Hit);
+                return 0;
+            }
+
             if (Message == WM_NCLBUTTONDBLCLK)
-                return Hit != HtCaption || (Window.Style & WindowStyleMaximizeBox) == 0 ? 0 : Window.Maximized ? ScRestore : ScMaximize;
+                return 0;
 
             return Hit == HtCaption ? ScMove | HtCaption : Hit >= HtLeft && Hit <= HtBottomRight ? ScSize | (Hit - HtLeft + 1) : 0;
         }
@@ -7928,7 +7971,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             GetClientRect(Instance, Window, out Left, out Top, out _, out _);
         }
 
-        private static bool ApplyHostMove(BinaryEmulator Instance, ulong Hwnd, ulong LParam)
+        private static bool ApplyHostMove(BinaryEmulator Instance, ulong Hwnd, ulong WParam, ulong LParam)
         {
             WinWindow Window = Instance.WinHelper.GetWindow(Hwnd);
             if (Window == null)
@@ -7940,6 +7983,10 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             int Y = (short)((LParam >> 16) & 0xFFFF) - InsetTop;
             if (X == Window.X && Y == Window.Y)
                 return false;
+
+            // The size follows, and the place before the move is the normal one.
+            if (WParam == SIZE_MAXIMIZED && !Window.Minimized)
+                SetShowState(Window, false, true);
 
             Window.X = X;
             Window.Y = Y;
@@ -7981,6 +8028,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             if (Minimized == Window.Minimized && Maximized == Window.Maximized && OuterWidth == Window.Width && OuterHeight == Window.Height)
                 return false;
 
+            DropOutdatedFrame(Window);
             SetShowState(Window, Minimized, Maximized);
             Window.Width = OuterWidth;
             Window.Height = OuterHeight;
@@ -8002,6 +8050,14 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
         internal static void SetShowState(WinWindow Window, bool Minimized, bool Maximized)
         {
+            if (!Minimized && !Maximized)
+                Window.NormalPlace = null;
+            else if (!Window.Minimized && !Window.Maximized)
+                Window.NormalPlace ??= new WindowPlace(Window.X, Window.Y, Window.Width, Window.Height);
+
+            if (Minimized && !Window.Minimized)
+                Window.WasMaximized = Maximized;
+
             Window.Minimized = Minimized;
             Window.Maximized = Maximized;
             Window.Style = (Window.Style & ~(WindowStyleMinimize | WindowStyleMaximize))
@@ -9757,9 +9813,10 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                     return (ulong)(Window.Title?.Length ?? 0);
 
                 case WM_NCLBUTTONDOWN:
+                case WM_NCLBUTTONUP:
                 case WM_NCLBUTTONDBLCLK:
                 {
-                    uint Command = GetFrameCommand(Window, Message, (uint)WParam);
+                    uint Command = GetFrameCommand(GetState(Instance), Window, Message, (uint)WParam);
                     Deferred = Command != 0 && InvokeWindowProc(Instance, Window.Hwnd, Window.WndProc, WM_SYSCOMMAND, Command, LParam, DeferredSyscallResult: 0);
                     return 0;
                 }

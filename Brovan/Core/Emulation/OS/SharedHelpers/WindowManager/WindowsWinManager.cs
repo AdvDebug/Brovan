@@ -2087,6 +2087,8 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                     ReportGeometry(int.MinValue, int.MinValue, -1, -1);
             }
 
+            private uint SizeType => IsZoomed(_hwnd) ? SIZE_MAXIMIZED : 0u;
+
             private void ReportGeometry(int x, int y, int width, int height)
             {
                 if (IsIconic(_hwnd))
@@ -2103,14 +2105,13 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                     return;
 
                 if (origin.X != x || origin.Y != y)
-                    HostEventQueue.Enqueue(WM_MOVE, 0, HostEventQueue.MakeLParam(origin.X, origin.Y), _guestWindow);
+                    HostEventQueue.Enqueue(WM_MOVE, SizeType, HostEventQueue.MakeLParam(origin.X, origin.Y), _guestWindow);
 
                 int clientWidth = client.Right - client.Left;
                 int clientHeight = client.Bottom - client.Top;
                 if (clientWidth != width || clientHeight != height)
                 {
-                    uint sizeType = IsZoomed(_hwnd) ? SIZE_MAXIMIZED : 0;
-                    HostEventQueue.Enqueue(WM_SIZE, sizeType, HostEventQueue.MakeLParam(clientWidth, clientHeight), _guestWindow);
+                    HostEventQueue.Enqueue(WM_SIZE, SizeType, HostEventQueue.MakeLParam(clientWidth, clientHeight), _guestWindow);
                 }
             }
 
@@ -2516,7 +2517,7 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                         ApplyCursorClip();
                         PlaceOverlay();
                         if (!EchoesGuest)
-                            HostEventQueue.Enqueue(WM_MOVE, 0, unchecked((ulong)(long)lParam), _guestWindow);
+                            HostEventQueue.Enqueue(WM_MOVE, SizeType, unchecked((ulong)(long)lParam), _guestWindow);
                         break;
 
                     case WM_PAINT when Store != null:

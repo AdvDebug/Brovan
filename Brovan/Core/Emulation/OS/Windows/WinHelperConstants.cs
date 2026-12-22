@@ -3070,9 +3070,12 @@ namespace Brovan.Core.Emulation.OS.Windows
         public bool Ansi;
     }
 
-    public readonly record struct WinWindowLayout(int X, int Y, uint Width, uint Height, uint Style, uint ExStyle, bool Visible, ulong ParentHwnd, int MenuBarHeight);
+    internal readonly record struct WindowPlace(int X, int Y, uint Width, uint Height);
 
-    internal readonly record struct WindowInsets(int Left, int Top, int Right, int Bottom);
+    public readonly record struct WinWindowLayout(int X, int Y, uint Width, uint Height, uint Style, uint ExStyle, bool Visible, ulong ParentHwnd, int MenuBarHeight,
+        WindowInsets? OwnFrame);
+
+    public readonly record struct WindowInsets(int Left, int Top, int Right, int Bottom);
 
     public class WinWindow : IHandleObject
     {
@@ -3086,6 +3089,10 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         // NT: a style change leaves the client area alone. OwnFrame then holds the old frame until win32k asks again.
         internal bool FrameOutdated;
+
+        // NT: the checkpoint. The rectangle a minimized or maximized window goes back to, and WPF_RESTORETOMAXIMIZED.
+        internal WindowPlace? NormalPlace;
+        internal bool WasMaximized;
 
         // NT: WFSENDSIZEMOVE. An overlapped window gets its first WM_SIZE and WM_MOVE when it is first shown.
         internal bool SizeMoveOwed;

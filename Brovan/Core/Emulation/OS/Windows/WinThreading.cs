@@ -728,6 +728,7 @@ namespace Brovan.Core.Emulation.OS.Windows
     {
         public ulong Hwnd;
         public uint Command;
+        public bool RestoresToMaximized;
         public bool Shows;
         public uint PositionFlags;
         public ulong Result;

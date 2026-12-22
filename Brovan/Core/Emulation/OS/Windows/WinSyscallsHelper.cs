@@ -8539,7 +8539,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             Win32kMenu.UpdateBar(Emulator, Window);
             WinWindowLayout Layout = new WinWindowLayout(Window.X, Window.Y, Window.Width, Window.Height, Window.Style, Window.ExStyle,
-                Window.Visible, Window.ParentHwnd, Window.MenuBarHeight);
+                Window.Visible, Window.ParentHwnd, Window.MenuBarHeight, Window.OwnFrame);
             if (Layout != Window.PublishedLayout)
             {
                 Window.PublishedLayout = Layout;
