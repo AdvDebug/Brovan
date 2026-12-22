@@ -20,7 +20,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         private const string TableFileName = "processes.bin";
 
         // Builds that disagree on the session files never share a session.
-        private const string ProtocolSuffix = "-m15";
+        private const string ProtocolSuffix = "-m16";
 
         private const int SlotSize = 256;
         private const int TableSize = SlotCount * SlotSize;
@@ -52,7 +52,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         private const int CellsOffset = ClaimEpochsOffset + SlotCount * 8;
         private const int CellCount = SlotCount * 4;
         private const int CellSize = 32;
-        private const int FileSize = ProcessFactsOffset + SlotCount * ProcessFactsSize;
+        private const int FileSize = OpenersOffset + OpenerSlots * OpenerSize;
 
         private const int CellMemberOffset = 0x00;
         private const int CellHolderOffset = 0x08;
@@ -74,6 +74,11 @@ namespace Brovan.Core.Emulation.OS.Windows
         private const int ImagePathOffset = 0x10;
         private const int MaxImagePathBytes = 1024;
         private const int ProcessFactsSize = ImagePathOffset + MaxImagePathBytes;
+
+        // The processes that opened the session and have no slot yet.
+        private const int OpenersOffset = ProcessFactsOffset + SlotCount * ProcessFactsSize;
+        private const int OpenerSlots = SlotCount;
+        private const int OpenerSize = 8;
 
         private const uint FenceRetired = 1;
         private const uint FenceDead = 2;
@@ -117,6 +122,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         private static CrossProcessLock _lock;
         private static Thread _watcher;
         private static int _ownSlot = -1;
+        private static int _openerSlot = -1;
         private static bool _unavailable;
         private static bool _exitPublished;
         private static bool _exitKnown;
@@ -213,7 +219,9 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             try
             {
-                System.IO.Directory.CreateDirectory(Directory);
+                if (OpenDirectory == null)
+                    return null;
+
                 File.WriteAllBytes(StartupHoldPath(Token), Array.Empty<byte>());
                 return new StartupHold(Token);
             }
@@ -295,6 +303,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                         bool CanRing = SessionPump.Reset(Index) && CrossProcessWake.IsSupported;
                         ClaimSlot(Index, Process, CanRing);
                         _ownSlot = Index;
+                        ReleaseOpenerLocked();
                         Volatile.Write(ref _ownIncarnation, new OwnMember(IncarnationAt(Index)));
                         if (GuestSessionMailbox.TryOpenForMember())
                             _table.WriteUInt64(FencesOffset + Index * FenceSize + MailboxEpochOffset, _table.ReadUInt64(ClaimEpochsOffset + Index * 8));
@@ -1356,7 +1365,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
                 // Beside the session's directory, which the last member deletes while it holds this lock.
                 Opened = CrossProcessLock.Open(LockName(ScopedId), RootDirectory);
-                if (Opened == null || !TryMapTable())
+                if (Opened == null || !TryMapTableAsOpener(Opened))
                 {
                     _unavailable = true;
                     Opened?.Dispose();
@@ -1387,6 +1396,57 @@ namespace Brovan.Core.Emulation.OS.Windows
             }
 
             return true;
+        }
+
+        // A purge decides under the lock, so it either finds the opener or is done before the table is mapped.
+        private static bool TryMapTableAsOpener(CrossProcessLock Lock)
+        {
+            if (!Lock.Enter(LockTimeoutMilliseconds).IsAcquired())
+            {
+                Utils.LogError($"[GuestSession] The lock of {ScopedId} stayed taken, so the session cannot be opened.");
+                return false;
+            }
+
+            try
+            {
+                if (!TryMapTable())
+                    return false;
+
+                if (TryRegisterOpenerLocked())
+                    return true;
+
+                Utils.LogError($"[GuestSession] {OpenerSlots} processes are starting in {ScopedId}, so another one cannot open it.");
+                DisposeTable();
+                return false;
+            }
+            finally
+            {
+                Lock.Exit();
+            }
+        }
+
+        private static int OpenerOffset(int Slot) => OpenersOffset + Slot * OpenerSize;
+
+        private static bool TryRegisterOpenerLocked()
+        {
+            for (int Slot = 0; Slot < OpenerSlots; Slot++)
+            {
+                if (MayHolderBeAlive(_table.ReadUInt64(OpenerOffset(Slot))))
+                    continue;
+
+                _table.WriteUInt64(OpenerOffset(Slot), OwnHolder);
+                _table.Flush();
+                _openerSlot = Slot;
+                return true;
+            }
+
+            return false;
+        }
+
+        private static void ReleaseOpenerLocked()
+        {
+            _table.WriteUInt64(OpenerOffset(_openerSlot), 0UL);
+            _openerSlot = -1;
         }
 
         private static bool TryMapTable()
@@ -1546,7 +1606,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 if (Table.Length < TableSize)
                     return false;
 
-                byte[] Slots = new byte[TableSize];
+                byte[] Slots = new byte[Math.Min(Table.Length, FileSize)];
                 if (Table.ReadAtLeast(Slots, Slots.Length, false) < Slots.Length)
                     return false;
 
@@ -1556,6 +1616,13 @@ namespace Brovan.Core.Emulation.OS.Windows
                     if (BitConverter.ToUInt32(Slots, Offset + StateOffset) != SlotFree && BitConverter.ToUInt32(Slots, Offset + ControlOffset) != ControlLeft &&
                         IsSlotHolderAlive(BitConverter.ToUInt16(Slots, Offset + FormatOffset), BitConverter.ToUInt32(Slots, Offset + HostProcessIdOffset),
                             BitConverter.ToUInt64(Slots, Offset + HolderOffset)))
+                        return true;
+                }
+
+                // A table of another build can be shorter.
+                for (int Slot = 0; Slot < OpenerSlots && OpenerOffset(Slot) + OpenerSize <= Slots.Length; Slot++)
+                {
+                    if (MayHolderBeAlive(BitConverter.ToUInt64(Slots, OpenerOffset(Slot))))
                         return true;
                 }
 
@@ -1877,6 +1944,12 @@ namespace Brovan.Core.Emulation.OS.Windows
                 int Offset = SlotOffset(Index);
                 if (_table.ReadUInt32(Offset + StateOffset) != SlotFree && _table.ReadUInt32(Offset + ControlOffset) != ControlLeft
                     && _table.ReadUInt64(Offset + HolderOffset) != OwnHolder && IsSlotHolderAlive(Offset))
+                    return true;
+            }
+
+            for (int Slot = 0; Slot < OpenerSlots; Slot++)
+            {
+                if (MayHolderBeAlive(_table.ReadUInt64(OpenerOffset(Slot))))
                     return true;
             }
 
