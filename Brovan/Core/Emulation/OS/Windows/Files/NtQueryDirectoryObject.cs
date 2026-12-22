@@ -166,6 +166,9 @@ namespace Brovan.Core.Emulation.OS.Windows
             Directory = Instance.WinHelper.HandleManager.GetObjectByHandle<WinObjectDirectory>(DirectoryHandle);
             if (Directory != null)
             {
+                if (ReferenceEquals(Directory, Instance.WinHelper.GlobalDosDevices))
+                    DeviceNodes.SyncSources(Instance);
+
                 return (Instance.WinHelper.HandleManager.GetPermissionsByHandle(DirectoryHandle) & AccessMask.DirectoryQuery) != 0
                     ? NTSTATUS.STATUS_SUCCESS
                     : NTSTATUS.STATUS_ACCESS_DENIED;

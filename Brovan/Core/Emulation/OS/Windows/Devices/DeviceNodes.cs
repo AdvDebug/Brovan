@@ -190,6 +190,8 @@ namespace Brovan.Core.Emulation.OS.Windows
         // The link is the instance ID with '#' for '\', then the class (IoRegisterDeviceInterface).
         internal static string InterfaceLink(string InstanceId, Guid Class) => InstanceId.Replace('\\', '#') + "#" + Class.ToString("B");
 
+        internal static bool CanBeInterfaceLink(string Path) => Path.Contains('#');
+
         // Some class drivers name their links in lower case.
         internal DeviceInterface RegisterInterface(WinSysHelper WinHelper, DeviceNode Node, Guid Class, string DeviceName, bool LowerCaseLink = false)
         {

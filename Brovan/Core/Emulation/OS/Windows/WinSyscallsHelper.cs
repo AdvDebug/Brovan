@@ -169,6 +169,9 @@ namespace Brovan.Core.Emulation.OS.Windows
                 }
                 else
                 {
+                    if (!DeviceNodes.CanBeInterfaceLink(DevicePath))
+                        return false;
+
                     DeviceNodes.SyncSources(Emulator);
                     if (!DeviceNodes.TryFindInterface(DevicePath, out DeviceInterface Interface) || !Interface.Enabled
                         || !DeviceRegistry.Value.TryGetValue(Interface.DeviceName, out Device))
