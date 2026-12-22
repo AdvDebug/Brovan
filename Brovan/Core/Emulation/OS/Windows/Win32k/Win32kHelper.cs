@@ -548,6 +548,8 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             public bool WindowDc;
             public bool PaintDc;
             public bool Display;
+
+            public bool OfDesktop;
             public ulong SelectedBitmap;
             public ulong SelectedFont;
             public ulong SelectedPalette;
@@ -1020,6 +1022,15 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             return Hwnd == 0 || Instance.WinHelper.GetWindow(Hwnd) != null;
         }
 
+        internal static ulong GetWindowDeviceContext(BinaryEmulator Instance, ulong Hwnd, bool WindowDc)
+        {
+            Hwnd = Instance.WinHelper.DesktopAsNull(Hwnd);
+            ulong Hdc = CreateDeviceContext(Instance, Hwnd, WindowDc, false, true);
+            if (Hdc != 0 && Hwnd == 0)
+                GetState(Instance).DeviceContexts[Hdc].OfDesktop = true;
+            return Hdc;
+        }
+
         internal static ulong CreateDeviceContext(BinaryEmulator Instance, ulong Hwnd, bool WindowDc, bool PaintDc, bool Display = false)
         {
             if (Hwnd != 0 && Instance.WinHelper.GetWindow(Hwnd) == null)
@@ -1123,6 +1134,11 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
             return 0;
         }
+
+        internal static ulong GetWindowFromDc(BinaryEmulator Instance, ulong Hdc)
+            => GetState(Instance).DeviceContexts.TryGetValue(Hdc, out Win32kDeviceContext Dc)
+                ? Dc.OfDesktop ? Instance.WinHelper.DesktopWindowHandle : Dc.Hwnd
+                : 0;
 
         internal static bool IsKnownDc(BinaryEmulator Instance, ulong Hdc)
         {
@@ -4450,6 +4466,9 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 return true;
             }
 
+            if (Instance.WinHelper.IsDesktopWindow(Hwnd))
+                return true;
+
             if (Hwnd != 0 && Instance.WinHelper.GetWindow(Hwnd) == null)
                 return false;
 
@@ -7689,9 +7708,10 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         }
 
         // NT: with no window, InvalidateRect and ValidateRect answer TRUE and change no window.
+        // NT: the desktop window has WS_CLIPCHILDREN, so its own area is outside every top-level window.
         internal static NTSTATUS RedrawFromRect(BinaryEmulator Instance, ulong Hwnd, ulong RectPtr, uint Flags)
         {
-            if (Hwnd != 0)
+            if (Hwnd != 0 && !Instance.WinHelper.IsDesktopWindow(Hwnd))
             {
                 WinWindow Window = Instance.WinHelper.GetWindow(Hwnd);
                 if (Window == null)
@@ -8982,6 +9002,9 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         {
             Deferred = false;
 
+            if (Instance.WinHelper.IsDesktopWindow(Hwnd))
+                return DesktopWindowProc(Instance, Message, WParam, LParam, Ansi);
+
             if (Hwnd != 0 && Instance.WinHelper.GetWindow(Hwnd) == null)
             {
                 Instance.SetLastWinError(ERROR_INVALID_WINDOW_HANDLE);
@@ -8993,6 +9016,27 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 return 0;
 
             return DefaultWindowProc(Instance, Window, Message, WParam, LParam, Ansi, out Deferred);
+        }
+
+        // Its procedure runs in csrss. It keeps a text and draws nothing here.
+        private static ulong DesktopWindowProc(BinaryEmulator Instance, uint Message, ulong WParam, ulong LParam, bool Ansi)
+        {
+            WinWindow Desktop = Instance.WinHelper.GetWindowOrDesktop(Instance.WinHelper.DesktopWindowHandle);
+            switch (Message)
+            {
+                case WM_SETTEXT:
+                    Desktop.Title = ReadWindowTextPointer(Instance, LParam, Ansi) ?? string.Empty;
+                    return 1;
+
+                case WM_GETTEXT:
+                    return WriteWindowText(Instance, Desktop.Title, LParam, WParam, Ansi);
+
+                case WM_GETTEXTLENGTH:
+                    return (ulong)Desktop.Title.Length;
+
+                default:
+                    return 0;
+            }
         }
 
         private static ulong DefaultWindowProc(BinaryEmulator Instance, WinWindow Window, uint Message, ulong WParam, ulong LParam, bool Ansi, out bool Deferred)
@@ -9433,6 +9477,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         internal const ushort FnidIconTitle = 0x029B;
         internal const ushort FnidMenu = 0x029C;
         internal const ushort FnidDesktop = 0x029D;
+        internal const ushort DesktopClassAtom = 0x8001;
         internal const ushort FnidDefWindowProc = 0x029E;
         internal const ushort FnidMessageWnd = 0x029F;
         internal const ushort FnidSwitch = 0x02A0;
@@ -9502,7 +9547,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             (FnidIme, IclsIme, (ushort)0, "IME"),
             (FnidGhost, IclsGhost, (ushort)0, "Ghost"),
             (FnidMenu, IclsMenu, (ushort)32768, "#32768"),
-            (FnidDesktop, IclsDesktop, (ushort)32769, "#32769"),
+            (FnidDesktop, IclsDesktop, DesktopClassAtom, "#32769"),
             (FnidDialog, IclsDialog, (ushort)32770, "#32770"),
             (FnidSwitch, IclsSwitch, (ushort)32771, "#32771"),
             (FnidIconTitle, IclsIconTitle, (ushort)32772, "#32772"),

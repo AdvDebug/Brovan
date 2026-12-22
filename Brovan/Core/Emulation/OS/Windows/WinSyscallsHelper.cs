@@ -3592,6 +3592,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         private const ulong Win32ClientInfoX86CompatFlags2Offset = 0x10;
         private const uint CompatFlags2OldFrameMetrics = 0x20000000;
         private const int Win32ClientInfoDesktopSlot = 4;
+        private const ulong UserDeskInfoWindowOffset = 0x08;
         private const ulong UserDeskInfoFlagsOffset = 0x40;
         private const uint DeskInfoComposited = 0x1;
         private const int Win32ClientInfoActiveWindowSlot = 8;
@@ -8343,6 +8344,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             UserPrimaryMonitorAddress = Monitor;
             RegisterUserPrimaryMonitorHandle(Monitor);
             WriteUserPrimaryMonitorInfo(Monitor);
+            PublishDesktopArea();
 
             return UserPrimaryMonitorAddress;
         }
@@ -8380,6 +8382,8 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             if (UserDesktopInfoAddress != 0 && Emulator.IsRegionMapped(UserDesktopInfoAddress, UserDesktopInfoSize))
                 WriteUserDisplayInfo(UserDesktopInfoAddress, UserPrimaryMonitorAddress);
+
+            PublishDesktopArea();
 
             // Frame insets follow the DPI.
             WindowLayoutGeneration++;
@@ -8470,6 +8474,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return 0;
 
             Emulator._emulator.WriteMemory(Address, UserDesktopOwnerAddress, 8);
+            Emulator._emulator.WriteMemory(Address + UserDeskInfoWindowOffset, EnsureUserDesktopWindowObject(), 8);
             Emulator._emulator.WriteMemory(Address + UserDeskInfoFlagsOffset, DeskInfoComposited, 4);
             UserClientDesktopAddress = Address;
             return UserClientDesktopAddress;
@@ -8752,9 +8757,20 @@ namespace Brovan.Core.Emulation.OS.Windows
         private const int UserWindowStateOffset = 0x12;
         private const byte UserWindowStateDialog = 0x01;
         internal const uint UserWindowStateVisible = 0x800;
-        private const ushort UserFnidDesktop = 0x29D;
 
         private ulong UserDesktopWindowAddress;
+
+        // NT: the desktop window belongs to csrss. GetWindow does not give it, so a call refuses it unless it asks for it.
+        private WinWindow DesktopRoot;
+        internal WinProcess DesktopProcess;
+
+        internal ulong DesktopWindowHandle => EnsureUserDesktopWindowObject() != 0 ? DesktopRoot.Hwnd : 0;
+
+        internal bool IsDesktopWindow(ulong Hwnd) => Hwnd != 0 && Hwnd == DesktopRoot?.Hwnd;
+
+        internal WinWindow GetWindowOrDesktop(ulong Hwnd) => IsDesktopWindow(Hwnd) ? DesktopRoot : GetWindow(Hwnd);
+
+        internal ulong DesktopAsNull(ulong Hwnd) => IsDesktopWindow(Hwnd) ? 0 : Hwnd;
 
         private ulong EnsureUserDesktopWindowObject()
         {
@@ -8769,25 +8785,59 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return 0;
 
             UserDesktopWindowAddress = Address;
-
-            Emulator._emulator.WriteMemory(Address + 0x08, Address, 8);
-            Emulator._emulator.WriteMemory(Address + UserWindowExStyleOffset, UserWindowStateVisible, 4);
-            Emulator._emulator.WriteMemory(Address + UserWindowStyleOffset, Win32kHelper.WindowStyleVisible | Win32kHelper.WindowStyleClipChildren, 4);
-            Emulator._emulator.WriteMemory(Address + (ulong)UserWindowFnidOffset, UserFnidDesktop, 2);
-
-            if (TryGetPrimaryMonitorRect(out int Left, out int Top, out int Right, out int Bottom))
+            DesktopRoot ??= new WinWindow
             {
-                for (int Field = 0; Field < 2; Field++)
-                {
-                    ulong Rect = Address + (ulong)(0x58 + Field * 0x10);
-                    Emulator._emulator.WriteMemory(Rect + 0x00, (uint)Left, 4);
-                    Emulator._emulator.WriteMemory(Rect + 0x04, (uint)Top, 4);
-                    Emulator._emulator.WriteMemory(Rect + 0x08, (uint)Right, 4);
-                    Emulator._emulator.WriteMemory(Rect + 0x0C, (uint)Bottom, 4);
-                }
+                Hwnd = ReserveUserHandle(UserHandleTypeWindow),
+                ClassAtom = Win32kHelper.DesktopClassAtom,
+                ClassName = "#32769",
+                Title = string.Empty,
+                Style = Win32kHelper.WindowStylePopup | Win32kHelper.WindowStyleVisible | Win32kHelper.WindowStyleClipSiblings | Win32kHelper.WindowStyleClipChildren,
+                Visible = true,
+            };
+            DesktopRoot.ClientWindowAddress = Address;
+
+            DesktopProcess = WinProcesses.Find(static Process => Process.Name == "csrss.exe");
+            if (DesktopProcess != null)
+            {
+                if (DesktopProcess.MainThreadId == 0)
+                    DesktopProcess.MainThreadId = GenerateRandomPID();
+                DesktopRoot.OwnerThreadId = DesktopProcess.MainThreadId;
             }
 
+            ulong Class = EnsureUserClassObject(DesktopRoot);
+            Emulator._emulator.WriteMemory(Class + UserClassAtomOffset, DesktopRoot.ClassAtom, 2);
+
+            Emulator._emulator.WriteMemory(Address, DesktopRoot.Hwnd, 8);
+            Emulator._emulator.WriteMemory(Address + 0x08, Address, 8);
+            Emulator._emulator.WriteMemory(Address + UserWindowExStyleOffset, UserWindowStateVisible, 4);
+            Emulator._emulator.WriteMemory(Address + UserWindowStyleOffset, DesktopRoot.Style, 4);
+            Emulator._emulator.WriteMemory(Address + (ulong)UserWindowFnidOffset, Win32kHelper.FnidDesktop, 2);
+            Emulator._emulator.WriteMemory(Address + 0x80, Class, 8);
+            Emulator._emulator.WriteMemory(Address + (ulong)UserWindowBandOffset, UserWindowBandDesktop, 4);
+            Emulator._emulator.WriteMemory(Address + (ulong)UserWindowThreadIdOffset, DesktopRoot.OwnerThreadId, 4);
+            Emulator._emulator.WriteMemory(Address + (ulong)UserWindowProcessIdOffset, DesktopProcess?.PID ?? 0, 4);
+            PublishDesktopArea();
+            PublishUserHandle(DesktopRoot.Hwnd, Address, DesktopRoot.OwnerThreadId);
             return UserDesktopWindowAddress;
+        }
+
+        private void PublishDesktopArea()
+        {
+            if (DesktopRoot == null || !TryGetPrimaryMonitorRect(out int Left, out int Top, out int Right, out int Bottom))
+                return;
+
+            DesktopRoot.Width = (uint)(Right - Left);
+            DesktopRoot.Height = (uint)(Bottom - Top);
+            foreach (int Field in (ReadOnlySpan<int>)[UserWindowRectOffset, UserClientRectOffset])
+            {
+                ulong Rect = UserDesktopWindowAddress + (ulong)Field;
+                Emulator._emulator.WriteMemory(Rect + 0x00, (uint)Left, 4);
+                Emulator._emulator.WriteMemory(Rect + 0x04, (uint)Top, 4);
+                Emulator._emulator.WriteMemory(Rect + 0x08, (uint)Right, 4);
+                Emulator._emulator.WriteMemory(Rect + 0x0C, (uint)Bottom, 4);
+            }
+
+            Win32kDpi.ApplyWindowContext(Emulator, UserDesktopWindowAddress);
         }
 
         // user32 answers UpdateWindow and GetUpdateRect out of the window object, with no syscall.

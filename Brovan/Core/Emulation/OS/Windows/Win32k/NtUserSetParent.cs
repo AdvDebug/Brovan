@@ -7,7 +7,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         public NTSTATUS Handle(BinaryEmulator Instance)
         {
             ulong Hwnd = Instance.WinHelper.GetArg(0);
-            ulong NewParentHwnd = Instance.WinHelper.GetArg(1);
+            ulong NewParentHwnd = Instance.WinHelper.DesktopAsNull(Instance.WinHelper.GetArg(1));
 
             WinWindow Window = Instance.WinHelper.GetWindow(Hwnd);
             if (Window == null)
@@ -34,7 +34,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             }
 
             Instance.SetLastWinError(0);
-            Instance.SetRawSyscallReturn(Previous);
+            Instance.SetRawSyscallReturn(Previous != 0 ? Previous : Instance.WinHelper.DesktopWindowHandle);
             return NTSTATUS.STATUS_SUCCESS;
         }
     }

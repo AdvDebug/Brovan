@@ -81,7 +81,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             }
 
             ulong Result = Win32kHelper.HandleMessageCall(Instance, Hwnd, Message, WParam, LParam, Ansi, out bool Deferred);
-            if ((FunctionId == Win32kHelper.FnidSendMessageCallback || FunctionId == Win32kHelper.FnidSendNotifyMessage) && Instance.WinHelper.GetWindow(Hwnd) != null)
+            if ((FunctionId == Win32kHelper.FnidSendMessageCallback || FunctionId == Win32kHelper.FnidSendNotifyMessage) && Instance.WinHelper.GetWindowOrDesktop(Hwnd) != null)
                 Result = 1;
 
             if (!Deferred)

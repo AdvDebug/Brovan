@@ -23,7 +23,10 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             ulong InstanceHandle = Instance.WinHelper.GetArg(11);
             ulong CreateParam = Instance.WinHelper.GetArg(12);
 
-            if (Win32kMessageOnlyParent.IsHwndMessage(ParentHwnd))
+            bool InDesktop = Instance.WinHelper.IsDesktopWindow(ParentHwnd);
+            if (InDesktop)
+                ParentHwnd = 0;
+            else if (Win32kMessageOnlyParent.IsHwndMessage(ParentHwnd))
             {
                 Win32kMessageOnlyParent.Ensure(Instance);
                 ParentHwnd = Win32kMessageOnlyParent.HwndMessage;
@@ -33,7 +36,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
             uint Style = (uint)StyleArg;
             bool Child = (Style & (Win32kHelper.WindowStyleChild | Win32kHelper.WindowStylePopup)) == Win32kHelper.WindowStyleChild;
-            if (Child && ParentHwnd == 0)
+            if (Child && ParentHwnd == 0 && !InDesktop)
                 return Win32kHelper.FailWithError(Instance, Win32kHelper.ERROR_TLW_WITH_WSCHILD);
 
             // Without WS_CHILD the argument is a menu for the bar.

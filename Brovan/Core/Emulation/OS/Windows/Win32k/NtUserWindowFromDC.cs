@@ -7,7 +7,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         public NTSTATUS Handle(BinaryEmulator Instance)
         {
             ulong Hdc = Instance.WinHelper.GetArg(0);
-            Instance.SetRawSyscallReturn(Win32kHelper.GetHwndFromDc(Instance, Hdc));
+            Instance.SetRawSyscallReturn(Win32kHelper.GetWindowFromDc(Instance, Hdc));
             return NTSTATUS.STATUS_SUCCESS;
         }
     }

@@ -26,7 +26,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             switch (Flags)
             {
                 case GA_PARENT:
-                    Result = Window.ParentHwnd;
+                    Result = Window.ParentHwnd != 0 ? Window.ParentHwnd : Instance.WinHelper.DesktopWindowHandle;
                     break;
 
                 case GA_ROOT:

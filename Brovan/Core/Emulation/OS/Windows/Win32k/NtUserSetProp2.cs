@@ -8,7 +8,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             ulong NamePtr = Instance.WinHelper.GetArg(1);
             ulong Data = Instance.WinHelper.GetArg(2);
 
-            WinWindow Window = Instance.WinHelper.GetWindow(Hwnd);
+            WinWindow Window = Instance.WinHelper.GetWindowOrDesktop(Hwnd);
             if (Window == null)
                 return Win32kHelper.FailWithError(Instance, Win32kHelper.ERROR_INVALID_WINDOW_HANDLE);
 

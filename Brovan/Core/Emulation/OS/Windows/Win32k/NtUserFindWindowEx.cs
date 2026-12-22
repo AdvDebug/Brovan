@@ -5,6 +5,9 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         public NTSTATUS Handle(BinaryEmulator Instance)
         {
             ulong ParentHwnd = Instance.WinHelper.GetArg(0);
+            bool InDesktop = Instance.WinHelper.IsDesktopWindow(ParentHwnd);
+            if (InDesktop)
+                ParentHwnd = 0;
             ulong ChildAfterHwnd = Instance.WinHelper.GetArg(1);
             ulong ClassNamePtr = Instance.WinHelper.GetArg(2);
             ulong WindowNamePtr = Instance.WinHelper.GetArg(3);
@@ -59,7 +62,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 {
                     // NT: the desktop's children from the top, then the message-only windows when no child is given.
                     Found = FindIn(Instance, Instance.WinHelper.TopLevelWindows, true, ChildAfterHwnd, ClassName, Title);
-                    if (Found == null && ChildAfter == null && Instance.WinHelper.GetWindow(Win32kMessageOnlyParent.HwndMessage) is WinWindow MessageRoot)
+                    if (Found == null && ChildAfter == null && !InDesktop && Instance.WinHelper.GetWindow(Win32kMessageOnlyParent.HwndMessage) is WinWindow MessageRoot)
                         Found = FindIn(Instance, MessageRoot.Children, false, 0, ClassName, Title);
                 }
             }
