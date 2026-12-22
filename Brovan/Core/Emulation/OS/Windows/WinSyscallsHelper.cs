@@ -10076,6 +10076,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 GuestInsetRight = GuestRight,
                 GuestInsetBottom = GuestBottom,
                 Style = Win32kHelper.GetHostStyle(Emulator, Window) & ~FrameStateStyles,
+                GuestStyle = Window.Style & ~FrameStateStyles,
                 ExStyle = Window.ExStyle & ~Win32kHelper.WindowExStyleClientEdge,
 
                 // A host frame would still show around a window with no area.

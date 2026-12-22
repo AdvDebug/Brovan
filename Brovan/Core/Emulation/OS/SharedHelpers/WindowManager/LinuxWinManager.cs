@@ -1325,7 +1325,7 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                 return false;
 
             // A popup without a caption is a menu, tooltip or dropdown, which no window manager places or decorates.
-            bool overrideRedirect = (frame.Style & Win32kHelper.WindowStylePopup) != 0 && !Win32kHelper.HasCaption(frame.Style);
+            bool overrideRedirect = (frame.GuestStyle & Win32kHelper.WindowStylePopup) != 0 && !Win32kHelper.HasCaption(frame.GuestStyle);
 
             IntPtr handle = X11.XCreateSimpleWindow(_xDisplay, X11.XRootWindow(_xDisplay, _screen), frame.ContentX, frame.ContentY,
                 (uint)Math.Max(frame.ContentWidth, 1), (uint)Math.Max(frame.ContentHeight, 1), 0, _blackPixel, _whitePixel);
@@ -1344,7 +1344,7 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
             {
                 SetDeleteProtocol(handle);
                 SetClassHint(handle, "Brovan", frame.Title);
-                created.SetFrame(frame.Style, frame.ExStyle);
+                created.SetFrame(frame.Style, frame.GuestStyle, frame.ExStyle);
                 created.SetOwner(owner);
             }
 
@@ -2996,6 +2996,8 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
             private XStore _store;
             private IntPtr _overlay;
 
+            private uint _guestStyle;
+
             internal readonly ulong Guest;
             internal readonly bool OverrideRedirect;
 
@@ -3005,6 +3007,7 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                 _display = display;
                 _window = window;
                 _style = frame.Style;
+                _guestStyle = frame.GuestStyle;
                 _width = Math.Max(frame.ContentWidth, 1);
                 _height = Math.Max(frame.ContentHeight, 1);
                 Guest = frame.Window;
@@ -3162,9 +3165,10 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                 }
             }
 
-            public void SetFrame(uint style, uint exStyle)
+            public void SetFrame(uint style, uint guestStyle, uint exStyle)
             {
                 _style = style;
+                _guestStyle = guestStyle;
                 if (!OverrideRedirect)
                     _manager.ApplyDecorations(_window, Win32kHelper.HasCaption(style));
             }
@@ -3179,7 +3183,7 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                 else
                     X11.XDeleteProperty(_display, _window, (IntPtr)X11.XA_WM_TRANSIENT_FOR);
 
-                _manager.SetWindowType(_window, owner != null && Win32kHelper.HasCaption(_style));
+                _manager.SetWindowType(_window, owner != null && Win32kHelper.HasCaption(_guestStyle));
             }
 
             // A window manager that ignores StaticGravity shifts the client by its frame on every request,

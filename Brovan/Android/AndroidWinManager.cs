@@ -418,7 +418,7 @@ namespace Brovan.Android
                 _native = native;
                 _guest = frame.Window;
                 _owner = owner;
-                _style = frame.Style;
+                _style = frame.GuestStyle;
                 _exStyle = frame.ExStyle;
                 _title = frame.Title ?? string.Empty;
                 _state = WindowState.Normal;
@@ -638,10 +638,10 @@ namespace Brovan.Android
 
             public IntPtr NativeHandle => _native;
 
-            public void SetFrame(uint style, uint exStyle)
+            public void SetFrame(uint style, uint guestStyle, uint exStyle)
             {
                 bool keptMaximized = FillsScreen;
-                _style = style;
+                _style = guestStyle;
                 _exStyle = exStyle;
 
                 if ((exStyle & Win32kHelper.WindowExStyleLayered) == 0)

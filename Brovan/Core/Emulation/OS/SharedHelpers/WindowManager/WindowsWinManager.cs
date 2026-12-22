@@ -170,6 +170,7 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
         private const uint WM_KILLFOCUS = 0x0008;
         private const uint WM_ACTIVATE = 0x0006;
         private const uint WM_MOUSEACTIVATE = 0x0021;
+        private const uint WM_GETMINMAXINFO = 0x0024;
         private const int MA_NOACTIVATE = 3;
         private const uint WA_INACTIVE = 0;
         private const uint RID_INPUT = 0x10000003;
@@ -1559,6 +1560,7 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                 _style = style;
                 _exStyle = exStyle;
                 _desktopChild = IsDesktopChild(frame.Style);
+                _keepsTaskbar = KeepsTaskbar(style, frame.GuestStyle);
                 _boundsX = frame.ContentX;
                 _boundsY = frame.ContentY;
                 _boundsWidth = _width;
@@ -1847,7 +1849,12 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                 }
             }
 
-            public void SetFrame(uint style, uint exStyle)
+            // NT: CheckFullScreen maximizes a window with a caption and a maximize box to the work area, and any other to
+            // the screen. The host knows no caption of a window that draws its own frame.
+            private static bool KeepsTaskbar(uint hostStyle, uint guestStyle)
+                => (hostStyle & WS_CAPTION) != WS_CAPTION && (guestStyle & (WS_CAPTION | WS_MAXIMIZEBOX)) == (WS_CAPTION | WS_MAXIMIZEBOX);
+
+            public void SetFrame(uint style, uint guestStyle, uint exStyle)
             {
                 EnsureAlive();
 
@@ -1875,6 +1882,7 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                 _style = hostStyle & ~HostWindowState;
                 _exStyle = hostExStyle;
                 _desktopChild = IsDesktopChild(style);
+                _keepsTaskbar = KeepsTaskbar(hostStyle, guestStyle);
                 _decorated = (_style & WS_CAPTION) == WS_CAPTION;
 
                 if ((hostExStyle & WS_EX_LAYERED) == 0)
@@ -2136,6 +2144,18 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
             private static IntPtr PackPoint(in POINT Point) => new IntPtr((Point.Y << 16) | (Point.X & 0xFFFF));
 
             private bool _frameDrag;
+            private bool _keepsTaskbar;
+
+            // The maximized position counts from the corner of the monitor.
+            private unsafe void LimitToWorkArea(IntPtr minMaxInfo)
+            {
+                if (!HostDisplayMetrics.TryGetMonitorAreas(_hwnd, out GdiClipRect monitor, out GdiClipRect work))
+                    return;
+
+                POINT* points = (POINT*)minMaxInfo;
+                points[1] = new POINT { X = work.Right - work.Left, Y = work.Bottom - work.Top };
+                points[2] = new POINT { X = work.Left - monitor.Left, Y = work.Top - monitor.Top };
+            }
 
             // The loop takes the button release, and the guest saw the press.
             private IntPtr RunFrameDrag(IntPtr command, IntPtr point)
@@ -2426,6 +2446,10 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                     case WM_INPUT:
                         ForwardRawInput(lParam);
                         break;
+
+                    case WM_GETMINMAXINFO when _keepsTaskbar:
+                        LimitToWorkArea(lParam);
+                        return IntPtr.Zero;
 
                     case WM_ACTIVATE:
                         if ((unchecked((uint)(long)wParam) & 0xFFFF) == WA_INACTIVE)

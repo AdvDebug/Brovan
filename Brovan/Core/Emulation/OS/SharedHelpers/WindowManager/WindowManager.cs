@@ -350,6 +350,7 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
         internal const uint DefaultDpi = 96;
 
         private const int MonitorDefaultToPrimary = 0x0001;
+        private const int MonitorDefaultToNearest = 0x0002;
         private const int MdtEffectiveDpi = 0;
         private const int MdtRawDpi = 2;
         private const int SmCxScreen = 0;
@@ -357,6 +358,7 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
         private const int FallbackScreenWidth = 1920;
         private const int FallbackScreenHeight = 1080;
         private const int MonitorInfoSize = 40;
+        private const int MonitorInfoAreaOffset = 4;
         private const int MonitorInfoWorkOffset = 20;
         private const uint MinimumDpi = 48;
         private const uint MaximumDpi = 480;
@@ -628,30 +630,42 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
             _workBottom = _screenHeight;
         }
 
-        private static unsafe void ReadMonitorWorkArea(IntPtr monitor)
+        private static void ReadMonitorWorkArea(IntPtr monitor)
+        {
+            if (!TryReadMonitorInfo(monitor, out _, out GdiClipRect work) || work.Right <= work.Left || work.Bottom <= work.Top)
+                return;
+
+            _workLeft = work.Left;
+            _workTop = work.Top;
+            _workRight = work.Right;
+            _workBottom = work.Bottom;
+        }
+
+        internal static bool TryGetMonitorAreas(IntPtr window, out GdiClipRect area, out GdiClipRect work)
+            => TryReadMonitorInfo(NativeWinImports.MonitorFromWindow(window, MonitorDefaultToNearest), out area, out work);
+
+        private static unsafe bool TryReadMonitorInfo(IntPtr monitor, out GdiClipRect area, out GdiClipRect work)
         {
             Span<byte> info = stackalloc byte[MonitorInfoSize];
             info.Clear();
             BinaryPrimitives.WriteInt32LittleEndian(info, MonitorInfoSize);
 
+            bool read;
             fixed (byte* buffer = info)
-            {
-                if (!NativeWinImports.GetMonitorInfoW(monitor, buffer))
-                    return;
-            }
+                read = NativeWinImports.GetMonitorInfoW(monitor, buffer);
 
-            int left = BinaryPrimitives.ReadInt32LittleEndian(info.Slice(MonitorInfoWorkOffset));
-            int top = BinaryPrimitives.ReadInt32LittleEndian(info.Slice(MonitorInfoWorkOffset + 4));
-            int right = BinaryPrimitives.ReadInt32LittleEndian(info.Slice(MonitorInfoWorkOffset + 8));
-            int bottom = BinaryPrimitives.ReadInt32LittleEndian(info.Slice(MonitorInfoWorkOffset + 12));
-            if (right <= left || bottom <= top)
-                return;
-
-            _workLeft = left;
-            _workTop = top;
-            _workRight = right;
-            _workBottom = bottom;
+            area = ReadMonitorRect(info.Slice(MonitorInfoAreaOffset));
+            work = ReadMonitorRect(info.Slice(MonitorInfoWorkOffset));
+            return read;
         }
+
+        private static GdiClipRect ReadMonitorRect(ReadOnlySpan<byte> rect) => new GdiClipRect
+        {
+            Left = BinaryPrimitives.ReadInt32LittleEndian(rect),
+            Top = BinaryPrimitives.ReadInt32LittleEndian(rect.Slice(4)),
+            Right = BinaryPrimitives.ReadInt32LittleEndian(rect.Slice(8)),
+            Bottom = BinaryPrimitives.ReadInt32LittleEndian(rect.Slice(12)),
+        };
 
         private static void EnsureFromAndroidSurface()
         {
@@ -1259,6 +1273,9 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
         public int GuestInsetRight;
         public int GuestInsetBottom;
         public uint Style;
+
+        // The style without what GetHostStyle does to it.
+        public uint GuestStyle;
         public uint ExStyle;
         public bool Visible;
         public bool Enabled;
@@ -1289,6 +1306,7 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                 && GuestInsetRight == other.GuestInsetRight
                 && GuestInsetBottom == other.GuestInsetBottom
                 && Style == other.Style
+                && GuestStyle == other.GuestStyle
                 && ExStyle == other.ExStyle
                 && Visible == other.Visible
                 && Enabled == other.Enabled
@@ -1392,7 +1410,7 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
 
     public interface ITopLevelWindow : IWindow
     {
-        void SetFrame(uint style, uint exStyle);
+        void SetFrame(uint style, uint guestStyle, uint exStyle);
 
         // Command is an SC_MOVE or SC_SIZE with its detail in the low bits.
         void BeginFrameDrag(uint command);

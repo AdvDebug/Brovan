@@ -1402,9 +1402,9 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                 if (!string.Equals(baseline.Title, frame.Title, StringComparison.Ordinal))
                     host.Title = frame.Title;
 
-                bool frameChanged = baseline.Style != frame.Style || baseline.ExStyle != frame.ExStyle;
+                bool frameChanged = baseline.Style != frame.Style || baseline.GuestStyle != frame.GuestStyle || baseline.ExStyle != frame.ExStyle;
                 if (frameChanged)
-                    host.SetFrame(frame.Style, frame.ExStyle);
+                    host.SetFrame(frame.Style, frame.GuestStyle, frame.ExStyle);
 
                 if (baseline.Enabled != frame.Enabled)
                     host.SetEnabled(frame.Enabled);
