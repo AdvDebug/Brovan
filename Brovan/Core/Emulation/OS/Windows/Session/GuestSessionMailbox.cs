@@ -47,6 +47,8 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         TakeHandle = 38,
         ReleaseTakenHandle = 39,
+
+        QueryThread = 41,
     }
 
     internal enum MailboxOutcome

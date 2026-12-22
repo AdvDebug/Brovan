@@ -78,6 +78,9 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         // Set before the request that can make the thread a shared mutex owner, so its end reaches the home.
         public bool UsesSharedObjects { get; set; }
+
+        internal ThreadTicket StarterTicket { get; set; }
+
         public WinToken ImpersonationToken { get; set; }
         public ulong ExceptionFunc { get; set; }
 

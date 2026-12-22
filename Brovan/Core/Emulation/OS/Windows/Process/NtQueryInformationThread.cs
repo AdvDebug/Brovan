@@ -20,7 +20,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             EmulatedThread ThreadObj = ResolveThreadFromHandle(Instance, ThreadHandle);
             if (ThreadObj == null)
-                return NTSTATUS.STATUS_INVALID_HANDLE;
+                return QueryRemote(Instance, ThreadHandle, (THREADINFOCLASS)ThreadInformationClass, new Destination(ThreadInformation, ThreadInformationLength, ReturnLengthPtr));
 
             if (ThreadInformation != 0 && ThreadInformationLength != 0)
             {
@@ -64,54 +64,12 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return NTSTATUS.STATUS_SUCCESS;
             }
 
-            ulong Affinity = ThreadObj.AffinityMask & Instance.WinHelper.ProcessAffinityMask;
-            if (Affinity == 0)
-                Affinity = Instance.WinHelper.ProcessAffinityMask;
-
             switch ((THREADINFOCLASS)ThreadInformationClass)
             {
                 case THREADINFOCLASS.ThreadBasicInformation:
                     {
-                        uint RequiredSize = Is64 ? 0x30u : 0x1Cu;
-                        NTSTATUS Status = ValidateOutputBuffer(RequiredSize);
-                        if (Status != NTSTATUS.STATUS_SUCCESS)
-                            return Status;
-
-                        Span<byte> Buffer = Instance.WinHelper.Shared.GetSpan(RequiredSize);
-                        Buffer.Slice(0, (int)RequiredSize).Clear();
-
-                        uint ExitStatus = ThreadObj.State == EmulatedThreadState.Terminated
-                            ? unchecked((uint)ThreadObj.ExitCode)
-                            : (uint)NTSTATUS.STATUS_PENDING;
-
-                        // NT reports BasePriority as the increment over the process class.
-                        int BaseIncrement = Instance.WinHelper.QueryThreadBasePriorityIncrement(ThreadObj);
-
-                        BinaryPrimitives.WriteUInt32LittleEndian(Buffer.Slice(0x00, 4), ExitStatus);
-
-                        if (Is64)
-                        {
-                            BinaryPrimitives.WriteUInt64LittleEndian(Buffer.Slice(0x08, 8), WinEmulatedThread.GetState(ThreadObj).Teb);
-                            BinaryPrimitives.WriteUInt64LittleEndian(Buffer.Slice(0x10, 8), Instance.WinHelper.PID);
-                            BinaryPrimitives.WriteUInt64LittleEndian(Buffer.Slice(0x18, 8), (ulong)ThreadObj.ThreadId);
-                            BinaryPrimitives.WriteUInt64LittleEndian(Buffer.Slice(0x20, 8), Affinity);
-                            BinaryPrimitives.WriteUInt32LittleEndian(Buffer.Slice(0x28, 4), (uint)ThreadObj.EffectivePriority);
-                            BinaryPrimitives.WriteInt32LittleEndian(Buffer.Slice(0x2C, 4), BaseIncrement);
-                        }
-                        else
-                        {
-                            BinaryPrimitives.WriteUInt32LittleEndian(Buffer.Slice(0x04, 4), (uint)WinEmulatedThread.GetState(ThreadObj).Teb);
-                            BinaryPrimitives.WriteUInt32LittleEndian(Buffer.Slice(0x08, 4), (uint)Instance.WinHelper.PID);
-                            BinaryPrimitives.WriteUInt32LittleEndian(Buffer.Slice(0x0C, 4), ThreadObj.ThreadId);
-                            BinaryPrimitives.WriteUInt32LittleEndian(Buffer.Slice(0x10, 4), (uint)Affinity);
-                            BinaryPrimitives.WriteUInt32LittleEndian(Buffer.Slice(0x14, 4), (uint)ThreadObj.EffectivePriority);
-                            BinaryPrimitives.WriteInt32LittleEndian(Buffer.Slice(0x18, 4), BaseIncrement);
-                        }
-
-                        if (!Instance.WriteMemory(ThreadInformation, Buffer.Slice(0, (int)RequiredSize)))
-                            return NTSTATUS.STATUS_ACCESS_VIOLATION;
-
-                        return NTSTATUS.STATUS_SUCCESS;
+                        return BasicInformation.Of(Instance, ThreadObj).Write(Instance, Instance.WinHelper.PID, ThreadObj.ThreadId,
+                            new Destination(ThreadInformation, ThreadInformationLength, ReturnLengthPtr));
                     }
 
                 case THREADINFOCLASS.ThreadTimes:
@@ -156,7 +114,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                         if (Status != NTSTATUS.STATUS_SUCCESS)
                             return Status;
 
-                        if (!Instance.WinHelper.WritePointer(ThreadInformation, Affinity))
+                        if (!Instance.WinHelper.WritePointer(ThreadInformation, AffinityOf(Instance, ThreadObj)))
                             return NTSTATUS.STATUS_ACCESS_VIOLATION;
 
                         return NTSTATUS.STATUS_SUCCESS;
@@ -238,9 +196,9 @@ namespace Brovan.Core.Emulation.OS.Windows
                         Span<byte> Group = stackalloc byte[Is64 ? 0x10 : 0x0C];
                         Group.Clear();
                         if (Is64)
-                            BinaryPrimitives.WriteUInt64LittleEndian(Group, Affinity);
+                            BinaryPrimitives.WriteUInt64LittleEndian(Group, AffinityOf(Instance, ThreadObj));
                         else
-                            BinaryPrimitives.WriteUInt32LittleEndian(Group, (uint)Affinity);
+                            BinaryPrimitives.WriteUInt32LittleEndian(Group, (uint)AffinityOf(Instance, ThreadObj));
                         return WriteExact(Group);
                     }
 
@@ -295,6 +253,130 @@ namespace Brovan.Core.Emulation.OS.Windows
                     if ((Instance.Settings.Flags & LogFlags.Issues) != 0)
                         Instance.TriggerEventMessage($"[!] NtQueryInformationThread: Unsupported class=0x{ThreadInformationClass:X}, len=0x{ThreadInformationLength:X}", LogFlags.Issues);
                     return NTSTATUS.STATUS_NOT_SUPPORTED;
+            }
+        }
+
+        private static ulong AffinityOf(BinaryEmulator Instance, EmulatedThread Thread)
+        {
+            ulong Affinity = Thread.AffinityMask & Instance.WinHelper.ProcessAffinityMask;
+            return Affinity != 0 ? Affinity : Instance.WinHelper.ProcessAffinityMask;
+        }
+
+        internal readonly record struct Destination(ulong Address, uint Length, ulong ReturnLength);
+
+        // BasePriority is the increment over the process class, as NT reports it.
+        internal readonly record struct BasicInformation(uint ExitStatus, ulong Teb, ulong Affinity, int Priority, int BasePriority)
+        {
+            internal const int PackedBytes = 28;
+
+            internal static BasicInformation Of(BinaryEmulator Instance, EmulatedThread Thread)
+            {
+                bool Ended = Thread.State == EmulatedThreadState.Terminated;
+                return new BasicInformation(Ended ? unchecked((uint)Thread.ExitCode) : (uint)NTSTATUS.STATUS_PENDING, Ended ? 0 : WinEmulatedThread.GetState(Thread).Teb,
+                    AffinityOf(Instance, Thread), Thread.EffectivePriority, Instance.WinHelper.QueryThreadBasePriorityIncrement(Thread));
+            }
+
+            internal int Pack(Span<byte> Output)
+            {
+                BinaryPrimitives.WriteUInt32LittleEndian(Output, ExitStatus);
+                BinaryPrimitives.WriteInt32LittleEndian(Output.Slice(4), Priority);
+                BinaryPrimitives.WriteInt32LittleEndian(Output.Slice(8), BasePriority);
+                BinaryPrimitives.WriteUInt64LittleEndian(Output.Slice(12), Teb);
+                BinaryPrimitives.WriteUInt64LittleEndian(Output.Slice(20), Affinity);
+                return PackedBytes;
+            }
+
+            internal static BasicInformation Unpack(ReadOnlySpan<byte> Input) => new BasicInformation(BinaryPrimitives.ReadUInt32LittleEndian(Input),
+                BinaryPrimitives.ReadUInt64LittleEndian(Input.Slice(12)), BinaryPrimitives.ReadUInt64LittleEndian(Input.Slice(20)),
+                BinaryPrimitives.ReadInt32LittleEndian(Input.Slice(4)), BinaryPrimitives.ReadInt32LittleEndian(Input.Slice(8)));
+
+            internal NTSTATUS Write(BinaryEmulator Instance, uint ProcessId, uint ThreadId, in Destination To)
+            {
+                bool Is64 = Instance.WinHelper.PointerSize == 8;
+                uint RequiredSize = Is64 ? 0x30u : 0x1Cu;
+                if (To.ReturnLength != 0)
+                    Instance.WinHelper.WriteUInt32(To.ReturnLength, RequiredSize);
+
+                if (To.Address == 0)
+                    return NTSTATUS.STATUS_INVALID_PARAMETER;
+
+                if (To.Length < RequiredSize)
+                    return NTSTATUS.STATUS_INFO_LENGTH_MISMATCH;
+
+                Span<byte> Buffer = stackalloc byte[(int)RequiredSize];
+                Buffer.Clear();
+                BinaryPrimitives.WriteUInt32LittleEndian(Buffer, ExitStatus);
+                if (Is64)
+                {
+                    BinaryPrimitives.WriteUInt64LittleEndian(Buffer.Slice(0x08), Teb);
+                    BinaryPrimitives.WriteUInt64LittleEndian(Buffer.Slice(0x10), ProcessId);
+                    BinaryPrimitives.WriteUInt64LittleEndian(Buffer.Slice(0x18), ThreadId);
+                    BinaryPrimitives.WriteUInt64LittleEndian(Buffer.Slice(0x20), Affinity);
+                    BinaryPrimitives.WriteInt32LittleEndian(Buffer.Slice(0x28), Priority);
+                    BinaryPrimitives.WriteInt32LittleEndian(Buffer.Slice(0x2C), BasePriority);
+                }
+                else
+                {
+                    BinaryPrimitives.WriteUInt32LittleEndian(Buffer.Slice(0x04), (uint)Teb);
+                    BinaryPrimitives.WriteUInt32LittleEndian(Buffer.Slice(0x08), ProcessId);
+                    BinaryPrimitives.WriteUInt32LittleEndian(Buffer.Slice(0x0C), ThreadId);
+                    BinaryPrimitives.WriteUInt32LittleEndian(Buffer.Slice(0x10), (uint)Affinity);
+                    BinaryPrimitives.WriteInt32LittleEndian(Buffer.Slice(0x14), Priority);
+                    BinaryPrimitives.WriteInt32LittleEndian(Buffer.Slice(0x18), BasePriority);
+                }
+
+                return Instance.WriteMemory(To.Address, Buffer) ? NTSTATUS.STATUS_SUCCESS : NTSTATUS.STATUS_ACCESS_VIOLATION;
+            }
+        }
+
+        private static NTSTATUS QueryRemote(BinaryEmulator Instance, ulong ThreadHandle, THREADINFOCLASS Class, in Destination To)
+        {
+            WinRemoteThread Remote = Instance.WinHelper.HandleManager.GetObjectByHandle<WinRemoteThread>(ThreadHandle);
+            if (Remote == null)
+                return NTSTATUS.STATUS_INVALID_HANDLE;
+
+            if (!WindowsThreadContext64.HasThreadAccess(Instance, ThreadHandle, AccessMask.ThreadQueryLimitedInformation))
+                return NTSTATUS.STATUS_ACCESS_DENIED;
+
+            if (Class != THREADINFOCLASS.ThreadBasicInformation)
+            {
+                if ((Instance.Settings.Flags & LogFlags.Issues) != 0)
+                    Instance.TriggerEventMessage($"[-] NtQueryInformationThread: {Class} of a thread in another process is not answered.", LogFlags.Issues);
+                return NTSTATUS.STATUS_NOT_SUPPORTED;
+            }
+
+            return Remote.HasEnded ? RemoteQuery.WriteLast(Instance, Remote, To) : RemoteCalls.Start(Instance, new RemoteQuery(Remote, To));
+        }
+
+        private sealed class RemoteQuery : RemoteCall
+        {
+            private readonly WinRemoteThread Remote;
+            private readonly Destination To;
+
+            internal RemoteQuery(WinRemoteThread Remote, in Destination To)
+                : base(Remote.Process, SessionOperation.QueryThread, Remote.ThreadId, 0, Array.Empty<byte>(), BasicInformation.PackedBytes)
+            {
+                this.Remote = Remote;
+                this.To = To;
+            }
+
+            internal static NTSTATUS WriteLast(BinaryEmulator Instance, WinRemoteThread Remote, in Destination To)
+                => Remote.Last.Write(Instance, Remote.Process.ProcessId, Remote.ThreadId, To);
+
+            internal override NTSTATUS Ended(BinaryEmulator Instance, MailboxOutcome Outcome, NTSTATUS Status, ulong Result, ReadOnlySpan<byte> Answer)
+            {
+                NTSTATUS Final = StatusOf(Outcome, Status);
+                // A call that was not parked has no thread and runs on the current one.
+                if (Thread != null && !IsLive)
+                    return Final;
+
+                if (Remote.HasEnded)
+                    return WriteLast(Instance, Remote, To);
+
+                if (Final != NTSTATUS.STATUS_SUCCESS || Answer.Length < BasicInformation.PackedBytes)
+                    return Final != NTSTATUS.STATUS_SUCCESS ? Final : NTSTATUS.STATUS_UNSUCCESSFUL;
+
+                return BasicInformation.Unpack(Answer).Write(Instance, Target.ProcessId, Remote.ThreadId, To);
             }
         }
 

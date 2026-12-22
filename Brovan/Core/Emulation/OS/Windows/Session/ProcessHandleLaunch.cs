@@ -8,6 +8,7 @@ namespace Brovan.Core.Emulation.OS.Windows
     {
         internal readonly List<HeldHandle> Handles = new List<HeldHandle>();
         internal readonly List<(MemberIncarnation Member, long Cell)> Cells = new List<(MemberIncarnation Member, long Cell)>();
+        internal ThreadTicket InitialThread;
 
         internal bool TryFindCell(in MemberIncarnation Member, out long Cell)
         {
@@ -34,6 +35,9 @@ namespace Brovan.Core.Emulation.OS.Windows
             foreach ((_, long Cell) in Cells)
                 GuestSession.QueueCellRelease(Cell);
             Cells.Clear();
+
+            Owner.RemoteThreads.Cancel(InitialThread);
+            InitialThread = default;
         }
     }
 

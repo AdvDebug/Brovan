@@ -277,7 +277,6 @@ namespace Brovan.Core.Emulation.OS.Windows
             WinPort Port => (WaitableHandleObject?)DefaultWaitObject(Port),
             EmulatedThread Thread => WinEmulatedThread.GetState(Thread).EndObject,
             WinProcess Process => Process.Remote != null ? Process.Remote.EndObject : Process.EndObject,
-            WinRemoteThread RemoteThread => RemoteThread.Process != null ? RemoteThread.Process.EndObject : SignalledWaitObject,
             WaitableHandleObject Waitable => Waitable,
             _ => null,
         };

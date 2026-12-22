@@ -110,16 +110,18 @@ namespace Brovan.Core.Emulation.OS.Windows
                     if ((CreateFlags & 0x1UL) != 0)
                         return NTSTATUS.STATUS_NOT_SUPPORTED;
 
-                    NTSTATUS RemoteStatus = Target.Remote.CreateThread(StartRoutine, Argument, out uint RemoteThreadId);
+                    RemoteThreads Ends = Instance.WinHelper.RemoteThreads;
+                    if (!Ends.TryReserve(out ThreadTicket Ticket))
+                        return NTSTATUS.STATUS_INSUFFICIENT_RESOURCES;
+
+                    NTSTATUS RemoteStatus = Target.Remote.CreateThread(StartRoutine, Argument, Ticket, out uint RemoteThreadId);
                     if (RemoteStatus != NTSTATUS.STATUS_SUCCESS)
-                        return RemoteStatus;
-
-                    WinRemoteThread Remote = new WinRemoteThread
                     {
-                        Process = Target.Remote,
-                        ThreadId = RemoteThreadId,
-                    };
+                        Ends.Cancel(Ticket);
+                        return RemoteStatus;
+                    }
 
+                    WinRemoteThread Remote = Ends.Open(Target.Remote, RemoteThreadId, Ticket);
                     WinHandle RemoteHandle = Instance.WinHelper.HandleManager.AddHandle(Remote, (AccessMask)(uint)DesiredAccess, HandleFlags);
 
                     if (!Instance.WinHelper.WritePointer(ThreadHandlePtr, RemoteHandle.Handle))

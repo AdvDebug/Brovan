@@ -330,18 +330,18 @@ namespace Brovan.Core.Emulation.OS.Windows
             bool Is64 = Instance._binary.Architecture == BinaryArchitecture.x64;
             int PointerSize = Instance.WinHelper.PointerSize;
 
+            ThreadTicket InitialThread = Pending.TakeInitialThread();
             bool Finished = GuestProcessLauncher.TryFinishLaunch(Instance, Pending, out WinProcess Process, out NTSTATUS Status);
             Pending.Publication?.End(Instance);
             if (!Finished)
-                return Status;
-
-            WinRemoteThread Thread = new WinRemoteThread
             {
-                Process = Process.Remote,
-                ThreadId = Process.MainThreadId != 0 ? Process.MainThreadId : Process.PID,
-                SuspendCount = Pending.StartSuspended ? 1 : 0,
-                Initial = true,
-            };
+                Instance.WinHelper.RemoteThreads.Cancel(InitialThread);
+                return Status;
+            }
+
+            WinRemoteThread Thread = Instance.WinHelper.RemoteThreads.Open(Process.Remote, Process.MainThreadId != 0 ? Process.MainThreadId : Process.PID, InitialThread);
+            Thread.SuspendCount = Pending.StartSuspended ? 1 : 0;
+            Thread.Initial = true;
 
             Instance.WinHelper.WinProcesses.Add(Process);
             InheritJob(Instance, Process, Pending.ProcessFlags);

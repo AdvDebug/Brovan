@@ -365,6 +365,7 @@ namespace Brovan.Core.Emulation.Guests
                 OS.Windows.RPC.Ports.AudioSrvPortHandler.StopStreams(Instance);
                 AlpcMessaging.ReleaseRemote(Instance);
                 RemoteCalls.Release(Instance);
+                WinHelper.RemoteThreads.Close();
                 SharedObjectHome.Close();
                 RpcssSessionTable.Close();
                 WinHelper.UnloadAppHives();
@@ -503,6 +504,7 @@ namespace Brovan.Core.Emulation.Guests
             State.DropIoEvent();
             State.EndObject?.SignalEnded();
             SharedObjectClient.QueueThreadEnd(Thread, State);
+            WinHelper?.RemoteThreads.End(Thread, WinHelper.RemoteThreads.TicketOf(Thread), unchecked((uint)Thread.ExitCode));
         }
 
         public void OnDebuggerRegistersWritten(BinaryEmulator Instance, EmulatedThread Thread) =>
@@ -574,6 +576,9 @@ namespace Brovan.Core.Emulation.Guests
             if (SharedObjectHome.SweepDue)
                 SharedObjectHome.SweepEnded();
 
+            if (WinHelper.RemoteThreads.IsDue)
+                WinHelper.RemoteThreads.Service();
+
             if (RemoteCalls.HasPending)
                 RemoteCalls.Service(Instance);
 
@@ -600,7 +605,7 @@ namespace Brovan.Core.Emulation.Guests
         }
 
         public bool HostWorkDue(BinaryEmulator Instance)
-            => WinHelper == null || SessionPump.IsDue || WinHelper.HostJobs.HasFinished || RemoteCalls.HasPending || AlpcMessaging.HasExpiredAnswers
+            => WinHelper == null || SessionPump.IsDue || WinHelper.HostJobs.HasFinished || RemoteCalls.HasPending || WinHelper.RemoteThreads.IsDue || AlpcMessaging.HasExpiredAnswers
                 || SharedObjectHome.ExpireDue || SharedObjectHome.SweepDue || SharedObjectClient.IsDue
                 || OS.Windows.RPC.Ports.ScmRun.IsDue(WinHelper) || WinHelper.PendingIo.IsDue || !WinHelper.WorkerFactoryArrivals.IsEmpty
                 || WinHelper.AfdRequests.IsDue(Instance.EmulatedTickCount64) || WinHelper.AfdConnects.HasFinished || WinHelper.DxgkProcess.NeedsService
@@ -610,7 +615,7 @@ namespace Brovan.Core.Emulation.Guests
         public bool AwaitsHostWork(BinaryEmulator Instance)
             => WinHelper != null && (Instance.HasActiveGetMessageWait() || Instance.HasPendingHostIo() || AlpcMessaging.HasRemoteWork || AlpcMessaging.HasDeferredAnswers
                 || RemoteCalls.HasPending || WinHelper.HostJobs.HasOutstanding || OS.Windows.RPC.Ports.ScmRun.Waits(WinHelper)
-                || SharedObjectClient.HasWaits || SharedObjectHome.IsHome
+                || SharedObjectClient.HasWaits || SharedObjectHome.IsHome || RemoteGuestProcess.AnyLive
                 || WinHelper.Composition.Compositor.AwaitsHostWork);
 
         public void OnTerminationRequested(BinaryEmulator Instance)
@@ -2550,6 +2555,7 @@ namespace Brovan.Core.Emulation.Guests
         {
             GuestSession.MarkExitStarted();
             Instance.WindowsGuest?.TellHomeOfEnd(Instance);
+            Instance.WinHelper?.RemoteThreads.EndAll(ExitCode);
             return PublishExit(ExitCode);
         }
 
@@ -2559,7 +2565,7 @@ namespace Brovan.Core.Emulation.Guests
         /// </summary>
         internal static void RequestExit(BinaryEmulator Instance, uint ExitCode)
         {
-            if (SharedObjectClient.NeedsEnd && Instance.WindowsGuest is WindowsGuest Guest)
+            if (Instance.WindowsGuest is WindowsGuest Guest)
             {
                 Guest._requestedExit = ExitCode;
                 Volatile.Write(ref Guest._exitRequested, 1);
@@ -2578,7 +2584,11 @@ namespace Brovan.Core.Emulation.Guests
         {
             SharedObjectClient.EndPackets(Instance);
             if (Interlocked.Exchange(ref _exitRequested, 0) != 0)
+            {
+                WinHelper?.RemoteThreads.EndAll(_requestedExit);
                 Utils.SetGuestExitCode(PublishExit(_requestedExit));
+            }
+
             _homeTold.Set();
         }
 

@@ -28,7 +28,7 @@ namespace Brovan.Core.Emulation.OS.Windows
     internal static class ProcessInheritance
     {
         private const uint Magic = 0x48495642;
-        private const uint Version = 14;
+        private const uint Version = 15;
         private const int MaxEntries = 4096;
         private const int MaxMounts = 256;
         private const int MaxMountExclusions = 256;
@@ -152,7 +152,8 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             using MemoryStream Buffer = new MemoryStream();
             using BinaryWriter Writer = new BinaryWriter(Buffer, Encoding.UTF8);
-            WriteRecordHeader(Writer, Std, Environment, Identity, HardErrorMode, StartSuspended, ParentProcessId, Background, null);
+            Instance.WinHelper.RemoteThreads.TryReserve(out Holds.InitialThread);
+            WriteRecordHeader(Writer, Std, Environment, Identity, HardErrorMode, StartSuspended, ParentProcessId, Holds.InitialThread, Background, null);
 
             long CountPosition = Buffer.Position;
             Writer.Write(0);
@@ -330,13 +331,14 @@ namespace Brovan.Core.Emulation.OS.Windows
         {
             using MemoryStream Buffer = new MemoryStream();
             using BinaryWriter Writer = new BinaryWriter(Buffer, Encoding.UTF8);
-            WriteRecordHeader(Writer, new ulong[3], null, Identity, WinSysHelper.InitialHardErrorMode, StartSuspended, ParentProcessId, Service != null, Service);
+            WriteRecordHeader(Writer, new ulong[3], null, Identity, WinSysHelper.InitialHardErrorMode, StartSuspended, ParentProcessId, default, Service != null,
+                Service);
             Writer.Write(0);
             return Buffer.ToArray();
         }
 
         private static void WriteRecordHeader(BinaryWriter Writer, ulong[] Std, byte[] Environment, byte[] Identity, uint HardErrorMode, bool StartSuspended,
-            uint ParentProcessId, bool Background, ServiceAttempt Service)
+            uint ParentProcessId, in ThreadTicket InitialThread, bool Background, ServiceAttempt Service)
         {
             Writer.Write(Magic);
             Writer.Write(Version);
@@ -353,6 +355,9 @@ namespace Brovan.Core.Emulation.OS.Windows
             Writer.Write(HardErrorMode);
             Writer.Write(StartSuspended);
             Writer.Write(ParentProcessId);
+            Span<byte> Ticket = stackalloc byte[ThreadTicket.Bytes];
+            InitialThread.Write(Ticket);
+            Writer.Write(Ticket);
             Writer.Write(Background);
             WriteService(Writer, Service);
             WriteMounts(Writer);
@@ -543,6 +548,8 @@ namespace Brovan.Core.Emulation.OS.Windows
                 Helper.DefaultHardErrorMode = Reader.ReadUInt32();
                 Emulator.Settings.StartSuspended = Reader.ReadBoolean();
                 ParentProcessId = Reader.ReadUInt32();
+                Helper.RemoteThreads.InitialThread = ThreadTicket.Read(Reader.ReadBytes(ThreadTicket.Bytes));
+                Helper.RemoteThreads.TryAttach(Helper.RemoteThreads.InitialThread);
                 Helper.Background = Reader.ReadBoolean();
                 Helper.ServiceAttempt = ReadService(Reader);
 
@@ -697,6 +704,17 @@ namespace Brovan.Core.Emulation.OS.Windows
             }
 
             internal long TakeCell() => Interlocked.Exchange(ref Cell, GuestSession.NoCell);
+
+            // Under KernelLock, before ReleaseHolds.
+            internal ThreadTicket TakeInitialThread()
+            {
+                if (Holds == null)
+                    return default;
+
+                ThreadTicket Taken = Holds.InitialThread;
+                Holds.InitialThread = default;
+                return Taken;
+            }
 
             // Can run under SchedulerLock, so the release waits in the session queue.
             internal void Drop()

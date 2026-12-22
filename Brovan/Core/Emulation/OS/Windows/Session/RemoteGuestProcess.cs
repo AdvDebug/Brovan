@@ -74,6 +74,15 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         internal static long LatchCount => Interlocked.Read(ref _latches);
 
+        internal static bool AnyLive
+        {
+            get
+            {
+                lock (Live)
+                    return Live.Count != 0;
+            }
+        }
+
         internal readonly RemoteProcessEndObject EndObject;
 
         internal SharedElement WaitElement => SharedElement.Process(Incarnation, GuestSession.CellIndex(Volatile.Read(ref Cell)));
@@ -375,11 +384,13 @@ namespace Brovan.Core.Emulation.OS.Windows
             return NTSTATUS.STATUS_SUCCESS;
         }
 
-        internal NTSTATUS CreateThread(ulong StartRoutine, ulong Argument, out uint ThreadId)
+        internal NTSTATUS CreateThread(ulong StartRoutine, ulong Argument, in ThreadTicket Ticket, out uint ThreadId)
         {
             ThreadId = 0;
 
-            NTSTATUS Result = Call(SessionOperation.CreateThread, StartRoutine, Argument, ReadOnlySpan<byte>.Empty, Span<byte>.Empty, out _, out ulong RemoteThreadId);
+            Span<byte> Request = stackalloc byte[ThreadTicket.Bytes];
+            Ticket.Write(Request);
+            NTSTATUS Result = Call(SessionOperation.CreateThread, StartRoutine, Argument, Request, Span<byte>.Empty, out _, out ulong RemoteThreadId);
             if (Result == NTSTATUS.STATUS_SUCCESS)
                 ThreadId = (uint)RemoteThreadId;
 

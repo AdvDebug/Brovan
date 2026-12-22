@@ -3525,6 +3525,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         internal readonly System.Collections.Concurrent.ConcurrentQueue<WinWorkerFactory> WorkerFactoryArrivals = new System.Collections.Concurrent.ConcurrentQueue<WinWorkerFactory>();
         internal readonly PendingIoQueue PendingIo = new PendingIoQueue();
         internal readonly TakenHandles Taken = new TakenHandles();
+        internal readonly RemoteThreads RemoteThreads;
         private Mmcss MmcssState;
         internal Mmcss Mmcss => MmcssState ??= new Mmcss(this);
         internal KernelFileTable KernelFiles;
@@ -3813,6 +3814,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             HostKernelTimeAtBoot = HostProcess.PrivilegedProcessorTime;
             HandleManager = new HandleManager(Emulator);
             HostJobs = new HostJobs(Emulator.WakeSignal);
+            RemoteThreads = new RemoteThreads(Emulator);
             SyntheticVolumeGuid = Guid.NewGuid().ToString("D").ToLowerInvariant();
             SyntheticVolumeGuidSymbolicLink = $"\\??\\Volume{{{SyntheticVolumeGuid}}}";
             SyntheticVolumeWin32GuidPath = $"\\\\?\\Volume{{{SyntheticVolumeGuid}}}\\";

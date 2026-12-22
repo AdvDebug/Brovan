@@ -233,6 +233,10 @@ namespace Brovan.Core.Emulation.OS.Windows
                     if (Instance.WinHelper?.OwnProcess?.Exiting == true)
                         return NTSTATUS.STATUS_PROCESS_IS_TERMINATING;
 
+                    ThreadTicket Ticket = ThreadTicket.Read(Input);
+                    if (Instance.WinHelper?.RemoteThreads.TryAttach(Ticket) == false)
+                        return NTSTATUS.STATUS_INSUFFICIENT_RESOURCES;
+
                     EmulatedThread Thread = Instance.Guest is WindowsGuest Guest
                         ? Guest.CreateEmulatedThread(Instance, Address, null, Argument, null, 8, 0, false)
                         : Instance.CreateEmulatedThread(Address, null, Argument, null);
@@ -240,6 +244,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                     if (Thread == null)
                         return NTSTATUS.STATUS_NO_MEMORY;
 
+                    WinEmulatedThread.GetState(Thread).StarterTicket = Ticket;
                     Instance.WinHelper?.ApplyThreadBasePriority(Thread);
                     Made = new Made(MadeKind.Thread, Thread.ThreadId);
                     Result = Thread.ThreadId;
@@ -269,6 +274,15 @@ namespace Brovan.Core.Emulation.OS.Windows
                     if (Result != 0)
                         Made = new Made(MadeKind.TakenHandle, Result);
                     return Status;
+                }
+
+                case SessionOperation.QueryThread:
+                {
+                    if (Instance.WinHelper == null || !Instance.Threads.TryGetValue((uint)Address, out EmulatedThread Queried))
+                        return NTSTATUS.STATUS_INVALID_CID;
+
+                    OutputLength = NtQueryInformationThread.BasicInformation.Of(Instance, Queried).Pack(Output);
+                    return NTSTATUS.STATUS_SUCCESS;
                 }
 
                 case SessionOperation.ReleaseTakenHandle:

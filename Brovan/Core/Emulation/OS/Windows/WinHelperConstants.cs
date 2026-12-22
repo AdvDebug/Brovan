@@ -1968,10 +1968,24 @@ namespace Brovan.Core.Emulation.OS.Windows
     /// <summary>
     /// A thread of a guest process running in another emulator, which is where it is scheduled and kept.
     /// </summary>
-    public sealed class WinRemoteThread : IHandleObject
+    public sealed class WinRemoteThread : WaitableHandleObject
     {
-        public RemoteGuestProcess Process;
-        public uint ThreadId;
+        private readonly RemoteThreadTable Ends;
+        private readonly ThreadTicket Ticket;
+
+        // Written after Last.
+        private volatile bool Ended;
+
+        internal WinRemoteThread(RemoteGuestProcess Process, uint ThreadId, RemoteThreadTable Ends, in ThreadTicket Ticket)
+        {
+            this.Process = Process;
+            this.ThreadId = ThreadId;
+            this.Ends = Ends;
+            this.Ticket = Ticket;
+        }
+
+        public readonly RemoteGuestProcess Process;
+        public readonly uint ThreadId;
         public int SuspendCount;
 
         /// <summary>
@@ -1979,8 +1993,44 @@ namespace Brovan.Core.Emulation.OS.Windows
         /// </summary>
         public bool Initial;
 
-        public string ObjectId => $"REMOTETHREAD_{ThreadId}";
-        public HandleType ObjectType => HandleType.ThreadHandle;
+        // What the thread left. Valid once HasEnded is true.
+        internal NtQueryInformationThread.BasicInformation Last { get; private set; }
+
+        internal bool HasEnded
+        {
+            get
+            {
+                if (Ended)
+                    return true;
+
+                using RankedLock.Scope StateScope = EnterStateScope();
+                if (Ended)
+                    return true;
+
+                // Read first, because the process leaves the ends of its threads before its own end can be seen.
+                bool ProcessEnded = Process.EndLatched;
+                if (Ends != null && Ends.TryReadEnd(Ticket, out NtQueryInformationThread.BasicInformation Left))
+                    Last = Left;
+                else if (ProcessEnded)
+                    Last = default(NtQueryInformationThread.BasicInformation) with { ExitStatus = Process.ExitCode };
+                else
+                    return false;
+
+                Ends?.Free(Ticket);
+                Ended = true;
+                return true;
+            }
+        }
+
+        internal void SignalEnded() => Signal();
+
+        // The end is read from the table, so a wait on it is checked on every scan.
+        internal override bool IsPolled => true;
+
+        internal override bool IsSignaledFor(BinaryEmulator Instance, EmulatedThread Waiter) => HasEnded;
+
+        public override string ObjectId => $"REMOTETHREAD_{ThreadId}";
+        public override HandleType ObjectType => HandleType.ThreadHandle;
     }
 
     public sealed class WinDirectoryEntry
