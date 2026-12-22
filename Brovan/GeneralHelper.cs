@@ -2783,8 +2783,9 @@ namespace Brovan
             /// <remarks>
             /// This method shouldn't be called when resolving for writes, for resolving writes use <see cref="ResolveVirtualHostPath"/> instead.
             /// </remarks>
+            /// <param name="MissingVirtualPath">The unchecked path in VirtualFS that the caller just saw to be missing.</param>
             public static string ResolveHostPath(string EmulatedPath, BinaryFormat Format, bool CreateDirectories = false, bool PreserveFinalLink = false, bool NativeSystemView = false,
-                bool FreezeSystemCopy = false)
+                bool FreezeSystemCopy = false, string MissingVirtualPath = null)
             {
                 if (string.IsNullOrWhiteSpace(EmulatedPath))
                     return null;
@@ -2839,15 +2840,19 @@ namespace Brovan
                 if (!NativeSystemView)
                     WinPath = ApplyWow64FileRedirect(WinPath);
 
-                string VirtualPath = ReadsSystemCopy(WinPath, FreezeSystemCopy) ? null : ResolveVirtualHostPathInternal(WinPath, CreateDirectories, PreserveFinalLink);
-                if (!string.IsNullOrEmpty(VirtualPath))
+                string Unchecked = ReadsSystemCopy(WinPath, FreezeSystemCopy) ? null : GetUncheckedVirtualPath(WinPath);
+                string VirtualPath = null;
+                if (Unchecked != null && !string.Equals(Unchecked, MissingVirtualPath, StringComparison.Ordinal))
                 {
-                    if (CreateDirectories || HostPathExists(VirtualPath))
+                    VirtualPath = CheckSandboxedFullPath(Unchecked, CreateDirectories, PreserveFinalLink, ReadOnly: false, out _);
+                    if (!string.IsNullOrEmpty(VirtualPath) && (CreateDirectories || HostPathExists(VirtualPath)))
                         return VirtualPath;
                 }
 
                 string Outside = ResolveOutsideVirtualFS(WinPath, CreateDirectories, PreserveFinalLink);
-                return Outside != null || IsWindows ? Outside : VirtualPath;
+                return Outside != null || IsWindows
+                    ? Outside
+                    : VirtualPath ?? CheckSandboxedFullPath(Unchecked, CreateDirectories, PreserveFinalLink, ReadOnly: false, out _);
             }
 
             private static string ResolveOutsideVirtualFS(string WinPath, bool CreateDirectories, bool PreserveFinalLink)
@@ -2906,6 +2911,24 @@ namespace Brovan
                     WinPath = ApplyWow64FileRedirect(WinPath);
                 return ReadsSystemCopy(WinPath, FreezeSystemCopy) ? null : ResolveVirtualHostPathInternal(WinPath, CreateDirectories);
             }
+
+            /// <summary>
+            /// The path of a guest path in VirtualFS before its links are checked. It only serves to ask whether something is there:
+            /// what it leads to counts after <see cref="CheckVirtualHostPath"/>.
+            /// </summary>
+            internal static string GetUncheckedVirtualHostPath(string GuestPath)
+            {
+                string WinPath = string.IsNullOrWhiteSpace(GuestPath) ? null : NormalizeWindowsEmulatedPath(GuestPath.Trim().TrimEnd('\0'));
+                if (string.IsNullOrEmpty(WinPath))
+                    return null;
+
+                WinPath = ApplyWow64FileRedirect(WinPath);
+                return ReadsSystemCopy(WinPath, true) ? null : GetUncheckedVirtualPath(WinPath);
+            }
+
+            /// <param name="Missing">whether the check met a name that is not there. A link can still come there, so such a result does not last.</param>
+            internal static string CheckVirtualHostPath(string Unchecked, out bool Missing)
+                => CheckSandboxedFullPath(Unchecked, CreateDirectories: false, PreserveFinalLink: false, ReadOnly: false, out Missing);
 
             private static string NormalizeWindowsEmulatedPath(string Raw)
             {
@@ -3054,6 +3077,9 @@ namespace Brovan
             }
 
             private static string ResolveVirtualHostPathInternal(string WinPath, bool CreateDirectories, bool PreserveFinalLink = false)
+                => CheckSandboxedFullPath(GetUncheckedVirtualPath(WinPath), CreateDirectories, PreserveFinalLink, ReadOnly: false, out _);
+
+            private static string GetUncheckedVirtualPath(string WinPath)
             {
                 if (string.IsNullOrWhiteSpace(WinPath))
                     return null;
@@ -3068,8 +3094,7 @@ namespace Brovan
                 if (string.IsNullOrEmpty(Root))
                     return null;
 
-                string HostPath = CombineWindowsRelativePath(Root, DriveRelative);
-                return GetSandboxedFullPath(ResolveExistingHostCase(HostPath), CreateDirectories, PreserveFinalLink);
+                return GetFullPathUnderRoots(ResolveExistingHostCase(CombineWindowsRelativePath(Root, DriveRelative)), ReadOnly: false);
             }
 
             // Mounted host directories are read-only layers beneath VirtualFS.
@@ -3790,7 +3815,7 @@ namespace Brovan
                 }
             }
 
-            private static string GetSandboxedFullPath(string CandidatePath, bool CreateDirectories, bool PreserveFinalLink = false, bool ReadOnly = false)
+            private static string GetFullPathUnderRoots(string CandidatePath, bool ReadOnly)
             {
                 if (string.IsNullOrWhiteSpace(CandidatePath))
                     return null;
@@ -3805,14 +3830,23 @@ namespace Brovan
                     return null;
                 }
 
-                if (!IsUnderAllowedRoots(Full, ReadOnly))
+                return IsUnderAllowedRoots(Full, ReadOnly) ? Full : null;
+            }
+
+            private static string GetSandboxedFullPath(string CandidatePath, bool CreateDirectories, bool PreserveFinalLink = false, bool ReadOnly = false)
+                => CheckSandboxedFullPath(GetFullPathUnderRoots(CandidatePath, ReadOnly), CreateDirectories, PreserveFinalLink, ReadOnly, out _);
+
+            private static string CheckSandboxedFullPath(string Full, bool CreateDirectories, bool PreserveFinalLink, bool ReadOnly, out bool Missing)
+            {
+                Missing = false;
+                if (string.IsNullOrEmpty(Full))
                     return null;
 
                 // The final component cannot be gated on the path existing: a path below a symlinked directory only
                 // exists once the walk has resolved that directory.
                 bool IncludeFinal = !PreserveFinalLink;
                 SandboxRoots Roots = ReadOnly ? SandboxRoots.Readable : SandboxRoots.Writable;
-                string Resolved = ResolveSandboxLinks(Full, IncludeFinal, Roots);
+                string Resolved = ResolveSandboxLinks(Full, IncludeFinal, Roots, out Missing);
                 if (string.IsNullOrEmpty(Resolved) || !IsUnderAllowedRoots(Resolved, ReadOnly))
                     return null;
 
@@ -3829,7 +3863,7 @@ namespace Brovan
                         return null;
                     }
 
-                    Resolved = ResolveSandboxLinks(Resolved, IncludeFinal, Roots);
+                    Resolved = ResolveSandboxLinks(Resolved, IncludeFinal, Roots, out Missing);
                     if (string.IsNullOrEmpty(Resolved) || !IsUnderAllowedRoots(Resolved, ReadOnly))
                         return null;
                 }
@@ -4715,22 +4749,30 @@ namespace Brovan
             private static readonly string[] SandboxRootsKeys = { "0", "1", "2" };
 
             private static string ResolveSandboxLinks(string FullPath, bool IncludeFinal, SandboxRoots Roots)
+                => ResolveSandboxLinks(FullPath, IncludeFinal, Roots, out _);
+
+            private static string ResolveSandboxLinks(string FullPath, bool IncludeFinal, SandboxRoots Roots, out bool Missing)
             {
+                Missing = false;
                 if (string.IsNullOrEmpty(FullPath))
-                    return ResolveSandboxLinks(FullPath, IncludeFinal, Roots, 0);
+                    return ResolveSandboxLinks(FullPath, IncludeFinal, Roots, 0, out Missing);
 
                 string Key = string.Concat(IncludeFinal ? "1" : "0", SandboxRootsKeys[(int)Roots], FullPath);
                 if (SandboxLinkCache.TryGetValue(Key, out string Cached))
                     return Cached;
 
                 int Generation = Volatile.Read(ref SandboxLinkGeneration);
-                string Resolved = ResolveSandboxLinks(FullPath, IncludeFinal, Roots, 0);
-                SandboxLinkCache.Add(Key, Resolved, ref SandboxLinkGeneration, Generation);
+                string Resolved = ResolveSandboxLinks(FullPath, IncludeFinal, Roots, 0, out Missing);
+
+                // A link can still come where nothing is.
+                if (!Missing)
+                    SandboxLinkCache.Add(Key, Resolved, ref SandboxLinkGeneration, Generation);
                 return Resolved;
             }
 
-            private static string ResolveSandboxLinks(string FullPath, bool IncludeFinal, SandboxRoots Roots, int Hops)
+            private static string ResolveSandboxLinks(string FullPath, bool IncludeFinal, SandboxRoots Roots, int Hops, out bool Missing)
             {
+                Missing = false;
                 if (string.IsNullOrWhiteSpace(FullPath) || Hops > MaximumSymlinkHops)
                     return null;
 
@@ -4755,7 +4797,6 @@ namespace Brovan
                     return Normalized;
 
                 string Current = Root;
-                bool Missing = false;
                 for (int i = 0; i < Parts.Length; i++)
                 {
                     Current = Path.Combine(Current, Parts[i]);
@@ -4764,40 +4805,33 @@ namespace Brovan
                     if ((IsFinal && !IncludeFinal) || Missing)
                         continue;
 
-                    string LinkTarget;
-                    if (IsWindows)
-                    {
-                        if (SandboxPlainComponents.ContainsKey(Current))
-                            continue;
-
-                        int Generation = Volatile.Read(ref SandboxLinkGeneration);
-                        if (!TryGetHostAttributes(GetHostInfo(Current), out FileAttributes Attributes))
-                        {
-                            // An unreadable entry can still hold a link below it.
-                            Missing = (int)Attributes == -1;
-                            continue;
-                        }
-
-                        if ((Attributes & FileAttributes.ReparsePoint) == 0)
-                        {
-                            SandboxPlainComponents.Add(Current, 0, ref SandboxLinkGeneration, Generation);
-                            continue;
-                        }
-
-                        if (!TryReadHostSymlinkTarget(Current, out LinkTarget))
-                        {
-                            string HostTarget = ResolveLinkTarget(Current, Attributes);
-                            if (string.IsNullOrEmpty(HostTarget) || !IsAcceptedLinkTarget(Current, HostTarget, Roots))
-                                return null;
-
-                            Current = HostTarget;
-                            continue;
-                        }
-                    }
-                    else if (!TryReadHostSymlinkTarget(Current, out LinkTarget))
+                    if (IsWindows && SandboxPlainComponents.ContainsKey(Current))
                         continue;
 
-                    string Resolved = ResolveSandboxLinks(CombineHostLinkTarget(Current, LinkTarget), true, Roots, Hops + 1);
+                    int Generation = Volatile.Read(ref SandboxLinkGeneration);
+                    if (!TryGetHostAttributes(GetHostInfo(Current), out FileAttributes Attributes))
+                    {
+                        // An unreadable entry can still hold a link below it.
+                        Missing = (int)Attributes == -1;
+                        continue;
+                    }
+
+                    if ((Attributes & FileAttributes.ReparsePoint) == 0)
+                    {
+                        if (IsWindows)
+                            SandboxPlainComponents.Add(Current, 0, ref SandboxLinkGeneration, Generation);
+                        continue;
+                    }
+
+                    string Target;
+                    if (TryReadHostSymlinkTarget(Current, out string LinkTarget))
+                        Target = CombineHostLinkTarget(Current, LinkTarget);
+                    else if (IsWindows)
+                        Target = ResolveLinkTarget(Current, Attributes);
+                    else
+                        continue;
+
+                    string Resolved = ResolveSandboxLinks(Target, true, Roots, Hops + 1, out Missing);
                     if (string.IsNullOrEmpty(Resolved) || !IsAcceptedLinkTarget(Current, Resolved, Roots))
                         return null;
 

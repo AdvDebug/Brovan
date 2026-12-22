@@ -114,11 +114,20 @@ namespace Brovan.Core.Emulation.OS.Windows
             out bool ParentExists)
         {
             using WindowsFileStream Stream = WindowsFileStream.FromGuestPath(EmulatedPath);
-            Readable = !string.IsNullOrEmpty(Stream.ReadHostPath);
-            HostPath = Stream.WriteHostPath;
-            GeneralHelper.IO.HostEntryKind Kind = GeneralHelper.IO.QueryHostEntry(HostPath, out Data);
+            GeneralHelper.IO.HostEntryKind Kind = Stream.QueryWriteStore(out Data);
             bool FolderSeen = Kind == GeneralHelper.IO.HostEntryKind.Missing;
-            if (!IsEntry(Kind) && Readable && !string.Equals(Stream.ReadHostPath, HostPath, StringComparison.Ordinal))
+            if (IsEntry(Kind))
+            {
+                Readable = true;
+                HostPath = Stream.WriteHostPath;
+                ParentExists = true;
+                return true;
+            }
+
+            HostPath = null;
+            bool ReadsWriteStore = Stream.ReadsWriteStore;
+            Readable = ReadsWriteStore || !string.IsNullOrEmpty(Stream.ReadHostPath);
+            if (Readable && !ReadsWriteStore)
             {
                 HostPath = Stream.ReadHostPath;
                 Kind = GeneralHelper.IO.QueryHostEntry(HostPath, out Data);

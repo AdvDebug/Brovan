@@ -47,15 +47,111 @@ namespace Brovan.Core.Emulation.OS.Windows
         // The name went or names another file, and the handle that is open here is all that is left of this one.
         private bool Nameless;
 
-        public string GuestPath { get; }
-        public string ReadHostPath { get; }
-        public string WriteHostPath { get; }
+        private readonly LayerPaths Paths;
+        private string CheckedReadPath;
+        private string CheckedWritePath;
 
-        public WindowsFileStream(string GuestPath, string ReadHostPath, string WriteHostPath)
+        public string GuestPath { get; }
+        public string ReadHostPath => CheckedReadPath ?? (CheckedReadPath = Paths.GetRead(WriteProbeFoundNothing));
+        public string WriteHostPath => CheckedWritePath ?? (CheckedWritePath = Paths.GetWrite());
+
+        private WindowsFileStream(string GuestPath, LayerPaths Paths)
         {
             this.GuestPath = GuestPath ?? string.Empty;
-            this.ReadHostPath = ReadHostPath ?? string.Empty;
-            this.WriteHostPath = WriteHostPath ?? string.Empty;
+            this.Paths = Paths;
+        }
+
+        // The host paths of one guest path, for all its streams.
+        private sealed class LayerPaths
+        {
+            private readonly string GuestPath;
+            private string WritePath;
+            private string ReadPath;
+            private bool ReadIsWrite;
+            private bool FolderIsDirect;
+
+            // Only to ask whether something is there.
+            internal readonly string UncheckedWrite;
+
+            internal LayerPaths(string GuestPath)
+            {
+                this.GuestPath = GuestPath;
+                UncheckedWrite = GeneralHelper.IO.GetUncheckedVirtualHostPath(GuestPath) ?? string.Empty;
+            }
+
+            internal LayerPaths(string ReadPath, string WritePath)
+            {
+                this.ReadPath = ReadPath ?? string.Empty;
+                this.WritePath = WritePath ?? string.Empty;
+                UncheckedWrite = this.WritePath;
+                ReadIsWrite = UncheckedWrite.Length != 0 && string.Equals(this.ReadPath, UncheckedWrite, StringComparison.Ordinal);
+            }
+
+            internal string GetWrite()
+            {
+                if (WritePath != null)
+                    return WritePath;
+
+                string Checked = GeneralHelper.IO.CheckVirtualHostPath(UncheckedWrite, out bool Missing) ?? string.Empty;
+                if (!Missing)
+                    WritePath = Checked;
+                return Checked;
+            }
+
+            // False when a link is on the way to what the unchecked path led to. For an entry that is no link itself, and for a missing
+            // name in a folder that is there, the way is that folder. A Unix host shares no checked folders between paths, so each path
+            // is checked by itself there.
+            internal bool IsDirect(GeneralHelper.IO.HostEntryKind Kind, FileAttributes Attributes)
+            {
+                bool Plain = Kind is GeneralHelper.IO.HostEntryKind.File or GeneralHelper.IO.HostEntryKind.Directory && (Attributes & FileAttributes.ReparsePoint) == 0;
+                if (GeneralHelper.IsWindows && (Plain || Kind == GeneralHelper.IO.HostEntryKind.Missing))
+                {
+                    if (!FolderIsDirect)
+                    {
+                        string Folder = Path.GetDirectoryName(UncheckedWrite);
+                        FolderIsDirect = string.Equals(GeneralHelper.IO.CheckVirtualHostPath(Folder, out bool Missing), Folder, StringComparison.Ordinal) && !Missing;
+                    }
+
+                    if (FolderIsDirect)
+                    {
+                        if (Plain)
+                            WritePath = UncheckedWrite;
+                        return true;
+                    }
+
+                    if (!Plain)
+                        return false;
+                }
+
+                return string.Equals(GetWrite(), UncheckedWrite, StringComparison.Ordinal);
+            }
+
+            // A store that was just seen to hold nothing is not asked again.
+            internal string GetRead(bool WriteStoreIsEmpty)
+            {
+                if (ReadPath != null)
+                    return ReadPath;
+                if (ReadIsWrite)
+                    return GetWrite();
+
+                string Resolved = GeneralHelper.IO.ResolveHostPath(GuestPath, BinaryFormat.PE, FreezeSystemCopy: true,
+                    MissingVirtualPath: WriteStoreIsEmpty ? UncheckedWrite : null);
+                if (string.IsNullOrEmpty(Resolved))
+                    return string.Empty;
+
+                if (!GeneralHelper.IO.IsGuestWritable(Resolved))
+                    ReadPath = Resolved;
+                else
+                    ReadIsWrite = string.Equals(Resolved, UncheckedWrite, StringComparison.Ordinal) || string.Equals(Resolved, GetWrite(), StringComparison.Ordinal);
+                return Resolved;
+            }
+
+            internal bool ReadsWrite(bool WriteStoreIsEmpty)
+            {
+                if (ReadPath == null && !ReadIsWrite)
+                    GetRead(WriteStoreIsEmpty);
+                return ReadIsWrite;
+            }
         }
 
         public override bool CanRead => true;
@@ -162,22 +258,8 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         private void ProbeWriteStore()
         {
-            int Version = Volatile.Read(ref VfsProbeVersion);
-            if (WriteProbeVersion == Version)
-                return;
-
-            if (string.IsNullOrWhiteSpace(WriteHostPath))
-            {
-                WriteProbeIsFile = false;
-                WriteProbeIsDirectory = false;
-                WriteProbeAttributes = 0;
-            }
-            else
-            {
-                GeneralHelper.IO.ProbeHostEntry(WriteHostPath, out WriteProbeIsFile, out WriteProbeIsDirectory, out WriteProbeAttributes);
-            }
-
-            WriteProbeVersion = Version;
+            if (WriteProbeVersion != Volatile.Read(ref VfsProbeVersion))
+                QueryWriteStore(out _);
         }
 
         private void ProbeReadStore()
@@ -186,7 +268,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (ReadProbeVersion == Version)
                 return;
 
-            if (string.IsNullOrWhiteSpace(ReadHostPath))
+            if ((WriteProbeFoundNothing && ReadsWriteStore) || string.IsNullOrWhiteSpace(ReadHostPath))
             {
                 ReadProbeIsFile = false;
                 ReadProbeIsDirectory = false;
@@ -198,6 +280,38 @@ namespace Brovan.Core.Emulation.OS.Windows
             }
 
             ReadProbeVersion = Version;
+        }
+
+        private bool WriteProbeFoundNothing => WriteProbeVersion == Volatile.Read(ref VfsProbeVersion) && !WriteProbeIsFile && !WriteProbeIsDirectory;
+
+        /// <summary>
+        /// Describes the entry in the write store, and settles its probe. The kind tells about a missing entry what
+        /// <see cref="GeneralHelper.IO.QueryHostEntry"/> tells.
+        /// </summary>
+        internal GeneralHelper.IO.HostEntryKind QueryWriteStore(out GeneralHelper.IO.HostEntryData Data)
+        {
+            int Version = Volatile.Read(ref VfsProbeVersion);
+            GeneralHelper.IO.HostEntryKind Kind = GeneralHelper.IO.QueryHostEntry(Paths.UncheckedWrite, out Data);
+
+            // Unix follows every link of the path itself, so Unknown means missing there.
+            bool Nothing = Kind == GeneralHelper.IO.HostEntryKind.MissingPath || (Kind == GeneralHelper.IO.HostEntryKind.Unknown && !GeneralHelper.IsWindows);
+            if (!Nothing && !Paths.IsDirect(Kind, Data.Attributes))
+                Kind = GeneralHelper.IO.QueryHostEntry(WriteHostPath, out Data);
+
+            SettleWriteProbe(Kind == GeneralHelper.IO.HostEntryKind.File, Kind == GeneralHelper.IO.HostEntryKind.Directory, Data.Attributes, Version);
+            return Kind;
+        }
+
+        private void SettleWriteProbe(bool IsFile, bool IsDirectory, FileAttributes Attributes, int Version)
+        {
+            WriteProbeIsFile = IsFile;
+            WriteProbeIsDirectory = IsDirectory;
+            WriteProbeAttributes = Attributes;
+            WriteProbeVersion = Version;
+
+            // An open file stays the same file when its name goes away and another store has that name too.
+            if ((IsFile || IsDirectory) && CheckedReadPath == null)
+                CheckedReadPath = WriteHostPath;
         }
 
         // Another stream can hold a probe for the same path, so materializing a write copy has to reach all of them.
@@ -222,6 +336,11 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return WinImageLayoutCache.View.Create(Map, Length, MemoryMappedFileAccess.Read);
             }
         }
+
+        // On a host without the system files a guest path that nothing holds reads from the write store too.
+        internal bool ReadsWriteStore => CheckedReadPath == null
+            ? Paths.ReadsWrite(WriteProbeFoundNothing)
+            : CheckedReadPath.Length != 0 && string.Equals(CheckedReadPath, WriteHostPath, StringComparison.Ordinal);
 
         public string EffectiveReadHostPath
         {
@@ -481,13 +600,14 @@ namespace Brovan.Core.Emulation.OS.Windows
             }
         }
 
-        private static readonly GeneralHelper.IO.PathCache<(string Read, string Write)> GuestPathCache = new(StringComparer.OrdinalIgnoreCase);
-        private static readonly GeneralHelper.IO.PathCache<(string Read, string Write)> RedirectedGuestPathCache = new(StringComparer.OrdinalIgnoreCase);
+        private static readonly GeneralHelper.IO.PathCache<LayerPaths> GuestPathCache = new(StringComparer.OrdinalIgnoreCase);
+        private static readonly GeneralHelper.IO.PathCache<LayerPaths> RedirectedGuestPathCache = new(StringComparer.OrdinalIgnoreCase);
 
         public static void InvalidateGuestPathCache()
         {
-            DropGuestPaths();
+            // The guest paths keep results of the link cache, so they go last.
             GeneralHelper.IO.InvalidateSandboxLinkCache();
+            DropGuestPaths();
         }
 
         private static void DropGuestPaths()
@@ -514,18 +634,21 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         public static WindowsFileStream FromGuestPath(string GuestPath, bool CreateWriteDirectories = false, bool NativeSystemView = false)
         {
-            bool Cacheable = !CreateWriteDirectories && !NativeSystemView && GuestPath != null;
-            var Cache = GeneralHelper.IO.Wow64FileRedirect ? RedirectedGuestPathCache : GuestPathCache;
-            if (Cacheable && Cache.TryGetValue(GuestPath, out var Cached))
-                return new WindowsFileStream(GuestPath, Cached.Read, Cached.Write);
+            if (CreateWriteDirectories || NativeSystemView || GuestPath == null)
+                return new WindowsFileStream(GuestPath, new LayerPaths(
+                    GeneralHelper.IO.ResolveHostPath(GuestPath, BinaryFormat.PE, false, false, NativeSystemView, FreezeSystemCopy: true),
+                    GeneralHelper.IO.ResolveVirtualHostPath(GuestPath, BinaryFormat.PE, CreateWriteDirectories, FreezeSystemCopy: true)));
 
-            int Version = Volatile.Read(ref VfsProbeVersion);
-            string ReadHostPath = GeneralHelper.IO.ResolveHostPath(GuestPath, BinaryFormat.PE, false, false, NativeSystemView, FreezeSystemCopy: true);
-            string WriteHostPath = GeneralHelper.IO.ResolveVirtualHostPath(GuestPath, BinaryFormat.PE, CreateWriteDirectories, FreezeSystemCopy: true);
-            if (Cacheable && ReadHostPath != null && WriteHostPath != null)
-                Cache.Add(GuestPath, (ReadHostPath, WriteHostPath), ref VfsProbeVersion, Version);
+            GeneralHelper.IO.PathCache<LayerPaths> Cache = GeneralHelper.IO.Wow64FileRedirect ? RedirectedGuestPathCache : GuestPathCache;
+            if (!Cache.TryGetValue(GuestPath, out LayerPaths Paths))
+            {
+                int Version = Volatile.Read(ref VfsProbeVersion);
+                Paths = new LayerPaths(GuestPath);
+                if (Paths.UncheckedWrite.Length != 0)
+                    Cache.Add(GuestPath, Paths, ref VfsProbeVersion, Version);
+            }
 
-            return new WindowsFileStream(GuestPath, ReadHostPath, WriteHostPath);
+            return new WindowsFileStream(GuestPath, Paths);
         }
 
         public byte[] ReadAllBytes()
@@ -956,18 +1079,23 @@ namespace Brovan.Core.Emulation.OS.Windows
                 ReadLookupKind = GeneralHelper.IO.HostEntryKind.Unknown;
                 LookupVersion = Version;
 
-                if (!TryOpenStore(WriteHostPath, ReadData, out GeneralHelper.IO.HostEntryKind Kind, out bool IsFile, out bool IsDirectory, out FileAttributes Attributes))
+                if (!TryOpenStore(Paths.UncheckedWrite, ReadData, out GeneralHelper.IO.HostEntryKind Kind, out bool IsFile, out bool IsDirectory, out FileAttributes Attributes))
                     return;
 
+                // The answer counts only when no link is on the way. With one, the store is asked again where the links lead.
+                if (Kind != GeneralHelper.IO.HostEntryKind.MissingPath && !Paths.IsDirect(Kind, Attributes))
+                {
+                    CloseCachedHandle();
+                    if (!TryOpenStore(WriteHostPath, ReadData, out Kind, out IsFile, out IsDirectory, out Attributes))
+                        return;
+                }
+
                 WriteLookupKind = Kind;
-                WriteProbeIsFile = IsFile;
-                WriteProbeIsDirectory = IsDirectory;
-                WriteProbeAttributes = Attributes;
-                WriteProbeVersion = Version;
+                SettleWriteProbe(IsFile, IsDirectory, Attributes, Version);
                 if (IsFile || IsDirectory)
                     return;
 
-                if (!string.Equals(ReadHostPath, WriteHostPath, StringComparison.Ordinal)
+                if (!ReadsWriteStore
                     && !TryOpenStore(ReadHostPath, ReadData, out Kind, out IsFile, out IsDirectory, out Attributes))
                     return;
 
