@@ -1696,7 +1696,7 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                 return hdc;
             }
 
-            internal unsafe void ApplyClip(IntPtr hdc, GdiClipRect[] clip)
+            internal void ApplyClip(IntPtr hdc, GdiClipRect[] clip)
             {
                 if (ReferenceEquals(clip, _clip))
                     return;
@@ -1708,53 +1708,58 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                     return;
                 }
 
-                RGNDATAHEADER header = new RGNDATAHEADER
-                {
-                    Size = (uint)sizeof(RGNDATAHEADER),
-                    Type = RDH_RECTANGLES,
-                    Count = (uint)clip.Length,
-                    RegionSize = (uint)(clip.Length * sizeof(GdiClipRect)),
-                };
-
-                for (int i = 0; i < clip.Length; i++)
-                {
-                    GdiClipRect rect = clip[i];
-                    header.Bound = i == 0
-                        ? new RECT { Left = rect.Left, Top = rect.Top, Right = rect.Right, Bottom = rect.Bottom }
-                        : new RECT
-                        {
-                            Left = Math.Min(header.Bound.Left, rect.Left),
-                            Top = Math.Min(header.Bound.Top, rect.Top),
-                            Right = Math.Max(header.Bound.Right, rect.Right),
-                            Bottom = Math.Max(header.Bound.Bottom, rect.Bottom),
-                        };
-                }
-
-                int bytes = sizeof(RGNDATAHEADER) + (int)header.RegionSize;
-                byte[] rented = clip.Length > StackClipLimit ? ArrayPool<byte>.Shared.Rent(bytes) : null;
-                Span<byte> data = rented != null ? rented.AsSpan(0, bytes) : stackalloc byte[bytes];
-
-                IntPtr region;
-                try
-                {
-                    MemoryMarshal.Write(data, in header);
-                    MemoryMarshal.AsBytes(clip.AsSpan()).CopyTo(data.Slice(sizeof(RGNDATAHEADER)));
-
-                    fixed (byte* buffer = data)
-                        region = ExtCreateRegion(IntPtr.Zero, (uint)bytes, buffer);
-                }
-                finally
-                {
-                    if (rented != null)
-                        ArrayPool<byte>.Shared.Return(rented);
-                }
-
+                IntPtr region = CreateRegion(clip, 0, 0);
                 if (region == IntPtr.Zero)
                     return;
 
                 SelectClipRgn(hdc, region);
                 DeleteObject(region);
             }
+
+            // x and y move the rectangles, which end where no window goes on.
+            private static unsafe IntPtr CreateRegion(GdiClipRect[] rects, int x, int y)
+            {
+                RGNDATAHEADER header = new RGNDATAHEADER
+                {
+                    Size = (uint)sizeof(RGNDATAHEADER),
+                    Type = RDH_RECTANGLES,
+                    Count = (uint)rects.Length,
+                    RegionSize = (uint)(rects.Length * sizeof(GdiClipRect)),
+                };
+
+                int bytes = sizeof(RGNDATAHEADER) + (int)header.RegionSize;
+                byte[] rented = rects.Length > StackClipLimit ? ArrayPool<byte>.Shared.Rent(bytes) : null;
+                Span<byte> data = rented != null ? rented.AsSpan(0, bytes) : stackalloc byte[bytes];
+                try
+                {
+                    Span<GdiClipRect> parts = MemoryMarshal.Cast<byte, GdiClipRect>(data.Slice(sizeof(RGNDATAHEADER)));
+                    for (int i = 0; i < rects.Length; i++)
+                    {
+                        GdiClipRect part = new GdiClipRect { Left = Limit(rects[i].Left, x), Top = Limit(rects[i].Top, y), Right = Limit(rects[i].Right, x), Bottom = Limit(rects[i].Bottom, y) };
+                        parts[i] = part;
+                        header.Bound = i == 0
+                            ? new RECT { Left = part.Left, Top = part.Top, Right = part.Right, Bottom = part.Bottom }
+                            : new RECT
+                            {
+                                Left = Math.Min(header.Bound.Left, part.Left),
+                                Top = Math.Min(header.Bound.Top, part.Top),
+                                Right = Math.Max(header.Bound.Right, part.Right),
+                                Bottom = Math.Max(header.Bound.Bottom, part.Bottom),
+                            };
+                    }
+
+                    MemoryMarshal.Write(data, in header);
+                    fixed (byte* buffer = data)
+                        return ExtCreateRegion(IntPtr.Zero, (uint)bytes, buffer);
+                }
+                finally
+                {
+                    if (rented != null)
+                        ArrayPool<byte>.Shared.Return(rented);
+                }
+            }
+
+            private static int Limit(int value, int by) => (int)Math.Clamp((long)value + by, short.MinValue, short.MaxValue);
 
             internal void SelectPen(IntPtr pen)
             {
@@ -1953,6 +1958,53 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
             {
                 EnsureAlive();
                 EnableWindow(_hwnd, enabled);
+            }
+
+            private GdiClipRect[] _shape;
+            private int _shapeX;
+            private int _shapeY;
+
+            // The frame that the host region was made for, null while it is still to be made.
+            private (int Left, int Top)? _shapeFrame;
+
+            public void SetShape(GdiClipRect[] rects, int x, int y)
+            {
+                EnsureAlive();
+                _shape = rects;
+                _shapeX = x;
+                _shapeY = y;
+                _shapeFrame = null;
+                if (rects == null)
+                    GiveRegion(IntPtr.Zero);
+                else if (!IsIconic(_hwnd))
+                    ApplyShape(FrameCorner());
+            }
+
+            // The host owns the region of a window from here on.
+            private void GiveRegion(IntPtr region)
+            {
+                using (new GuestApplyScope(_manager))
+                {
+                    if (SetWindowRgn(_hwnd, region, _visible) == 0 && region != IntPtr.Zero)
+                        DeleteObject(region);
+                }
+            }
+
+            private (int Left, int Top) FrameCorner()
+            {
+                POINT origin = new POINT { X = 0, Y = 0 };
+                return ClientToScreen(_hwnd, ref origin) && GetWindowRect(_hwnd, out RECT window) ? (origin.X - window.Left, origin.Y - window.Top) : default;
+            }
+
+            // The region counts from the corner of the host window, whose frame can differ from the guest's.
+            private void ApplyShape((int Left, int Top) frame)
+            {
+                _shapeFrame = frame;
+                IntPtr region = CreateRegion(_shape, _shapeX + frame.Left, _shapeY + frame.Top);
+                if (region != IntPtr.Zero)
+                    GiveRegion(region);
+                else
+                    Brovan.Core.Helpers.Utils.LogError($"[WindowsWinManager] The host made no region of {_shape.Length} rectangles, so the window keeps its old shape.");
             }
 
             public void SetShown(bool shown)
@@ -2588,6 +2640,8 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                     // With a store, the guest repaints the client from its own WM_SIZE.
                     case WM_SIZE:
                         TrackHostResize(unchecked((uint)(long)wParam), unchecked((ulong)(long)lParam));
+                        if (_shape != null && !IsIconic(_hwnd) && FrameCorner() != _shapeFrame)
+                            ApplyShape(FrameCorner());
                         ApplyCursorClip();
                         PlaceOverlay();
                         if (!EchoesGuest && !_layeredByUpdate && Store == null)
@@ -2716,6 +2770,9 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
         [DllImport("user32.dll")]
         [return: MarshalAs(UnmanagedType.Bool)]
         private static extern bool TrackMouseEvent(ref TRACKMOUSEEVENT lpEventTrack);
+
+        [DllImport("user32.dll")]
+        private static extern int SetWindowRgn(IntPtr hWnd, IntPtr hRgn, [MarshalAs(UnmanagedType.Bool)] bool bRedraw);
 
         [DllImport("user32.dll")]
         private static extern IntPtr SetCapture(IntPtr hWnd);

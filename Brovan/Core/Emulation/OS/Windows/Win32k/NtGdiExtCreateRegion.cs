@@ -20,14 +20,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             ulong DataPtr = Instance.WinHelper.GetArg(2);
 
             Win32kHelper.GetRegionScratch(Instance, out List<GdiClipRect> Rects, out _, out _);
-            ulong Region = TryReadData(Instance, XFormPtr, DataPtr, Bytes, Rects) ? Win32kHelper.CreateRectRegion(Instance, default) : 0;
-            if (Region != 0 && Win32kHelper.WriteRegion(Instance, Region, Rects) == Win32kHelper.RegionError)
-            {
-                Win32kHelper.DeleteGdiObject(Instance, Region);
-                Region = 0;
-            }
-
-            Instance.SetRawSyscallReturn(Region);
+            Instance.SetRawSyscallReturn(TryReadData(Instance, XFormPtr, DataPtr, Bytes, Rects) ? Win32kHelper.CreateRegion(Instance, Rects) : 0);
             return NTSTATUS.STATUS_SUCCESS;
         }
 

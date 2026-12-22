@@ -3073,7 +3073,7 @@ namespace Brovan.Core.Emulation.OS.Windows
     internal readonly record struct WindowPlace(int X, int Y, uint Width, uint Height);
 
     public readonly record struct WinWindowLayout(int X, int Y, uint Width, uint Height, uint Style, uint ExStyle, bool Visible, ulong ParentHwnd, int MenuBarHeight,
-        WindowInsets? OwnFrame);
+        WindowInsets? OwnFrame, GdiClipRect[] Shape);
 
     public readonly record struct WindowInsets(int Left, int Top, int Right, int Bottom);
 
@@ -3092,6 +3092,13 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         // NT: the DC of a window whose class has CS_OWNDC.
         internal ulong OwnDc;
+
+        // What SetWindowRgn left of the window, from its corner. Null for the whole window.
+        internal GdiClipRect[] Shape;
+
+        // The region object in screen coordinates that user32 answers GetWindowRgn from, and the corner it was placed for.
+        internal ulong ShapeRegion;
+        internal (int X, int Y) ShapeCorner;
 
         // NT: the checkpoint. The rectangle a minimized or maximized window goes back to, and WPF_RESTORETOMAXIMIZED.
         internal WindowPlace? NormalPlace;

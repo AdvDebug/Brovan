@@ -11,7 +11,8 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             int Mode = unchecked((int)Instance.WinHelper.GetArg(2));
 
             int Result = Win32kHelper.SelectDcClipRegion(Instance, Hdc, Region, Mode);
-            Instance.SetLastWinError(Result == Win32kHelper.RegionError ? Win32kHelper.ERROR_INVALID_PARAMETER : 0u);
+            if (Result == Win32kHelper.RegionError)
+                Instance.SetLastWinError(Win32kHelper.ERROR_INVALID_PARAMETER);
             Instance.SetRawSyscallReturn((ulong)Result);
             return NTSTATUS.STATUS_SUCCESS;
         }

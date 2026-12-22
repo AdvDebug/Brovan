@@ -693,6 +693,8 @@ namespace Brovan.Core.Emulation.OS.Windows
         public ulong CalculatedClient;
         public bool ClientCalculated;
         internal WindowInsets? OwnFrame;
+        internal bool SetsShape;
+        internal GdiClipRect[] Shape;
         public bool Changed;
         internal List<Win32k.Win32kHelper.Win32kDeferredWindowPos> Batch;
         public int Next;

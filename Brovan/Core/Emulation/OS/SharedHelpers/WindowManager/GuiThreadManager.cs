@@ -1409,6 +1409,9 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                 if (baseline.Enabled != frame.Enabled)
                     host.SetEnabled(frame.Enabled);
 
+                if (!baseline.HasShapeOf(frame))
+                    host.SetShape(frame.Shape, frame.ShapeX, frame.ShapeY);
+
                 if (baseline.Owner != frame.Owner)
                     host.SetOwner(frame.Owner != 0 ? EnsureHostWindow(frame.Owner, 1) : null);
 
@@ -1599,6 +1602,7 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
             TopLevelFrame created = frame;
             created.Visible = false;
             created.State = WindowState.Normal;
+            created.Shape = null;
             created.LayeredByAttributes = false;
             created.LayeredFlags = 0;
             created.LayeredColorKey = 0;

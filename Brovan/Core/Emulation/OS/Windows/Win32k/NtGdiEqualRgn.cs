@@ -17,7 +17,6 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 && Win32kHelper.CombineRegions(A, B, Win32kHelper.RgnXor, Difference)
                 && Difference.Count == 0;
 
-            Instance.SetLastWinError(0);
             Instance.SetRawSyscallReturn(Equal ? 1UL : 0UL);
             return NTSTATUS.STATUS_SUCCESS;
         }

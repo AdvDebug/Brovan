@@ -11,7 +11,8 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             int Code = unchecked((int)Instance.WinHelper.GetArg(2));
 
             int Result = Win32kHelper.GetDcRandomRegion(Instance, Hdc, Region, Code);
-            Instance.SetLastWinError(Result < 0 ? Win32kHelper.ERROR_INVALID_PARAMETER : 0u);
+            if (Result < 0)
+                Instance.SetLastWinError(Win32kHelper.ERROR_INVALID_PARAMETER);
             Instance.SetRawSyscallReturn(unchecked((ulong)(long)Result));
             return NTSTATUS.STATUS_SUCCESS;
         }

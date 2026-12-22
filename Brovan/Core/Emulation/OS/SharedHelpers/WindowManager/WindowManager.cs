@@ -1332,6 +1332,11 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
         public uint LayeredColorKey;
         public byte LayeredAlpha;
 
+        // WinWindow.Shape, and where the corner of the guest window is from the content rect.
+        public GdiClipRect[] Shape;
+        public int ShapeX;
+        public int ShapeY;
+
         public bool HostGeometryStale;
 
         public uint PlaceRevision;
@@ -1339,10 +1344,14 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
         public uint MoveRevision;
         public uint SizeRevision;
 
+        // A shape is never changed in place.
+        public bool HasShapeOf(in TopLevelFrame other) => ReferenceEquals(Shape, other.Shape) && ShapeX == other.ShapeX && ShapeY == other.ShapeY;
+
         public bool Matches(in TopLevelFrame other)
         {
             return PlaceRevision == other.PlaceRevision
                 && StateRevision == other.StateRevision
+                && HasShapeOf(other)
                 && Owner == other.Owner
                 && ClientX == other.ClientX
                 && ClientY == other.ClientY
@@ -1467,6 +1476,9 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
         void SetClientBounds(int x, int y, int width, int height);
 
         void SetEnabled(bool enabled);
+
+        // Rectangles from x and y of the content rect. Null for the whole window.
+        void SetShape(GdiClipRect[] rects, int x, int y);
 
         void SetShown(bool shown);
 

@@ -24,7 +24,8 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             }
 
             int Type = Win32kHelper.WriteRegion(Instance, Destination, Result);
-            Instance.SetLastWinError(Type == Win32kHelper.RegionError ? Win32kHelper.ERROR_INVALID_HANDLE : 0u);
+            if (Type == Win32kHelper.RegionError)
+                Instance.SetLastWinError(Win32kHelper.ERROR_INVALID_HANDLE);
             Instance.SetRawSyscallReturn((ulong)Type);
             return NTSTATUS.STATUS_SUCCESS;
         }

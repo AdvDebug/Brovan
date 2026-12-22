@@ -23,7 +23,6 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             for (int i = 0; i < Rects.Count; i++)
                 Rects[i] = Win32kHelper.ShiftRect(Rects[i], OffsetX, OffsetY);
 
-            Instance.SetLastWinError(0);
             Instance.SetRawSyscallReturn((ulong)Win32kHelper.WriteRegion(Instance, Region, Rects));
             return NTSTATUS.STATUS_SUCCESS;
         }

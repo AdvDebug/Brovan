@@ -379,6 +379,9 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             // GDI objects that a DC or one of its saved states selects, and whether they are deleted.
             public readonly Dictionary<ulong, GdiObjectUse> ObjectUses = new();
             public readonly Dictionary<ulong, GdiClipRect[]> RegionRects = new();
+
+            // The regions of windows, which no program can delete.
+            public readonly HashSet<ulong> ShapeRegions = new();
             public readonly Dictionary<ulong, Win32kFont> Fonts = new();
             public readonly Dictionary<string, IReadOnlyList<FontFamilyData>> FontFamilies = new();
 
@@ -710,8 +713,8 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         }
 
         private const uint SwpNoSendChanging = 0x0400;
-        private const uint SwpNoClientSize = 0x0800;
-        private const uint SwpNoClientMove = 0x1000;
+        internal const uint SwpNoClientSize = 0x0800;
+        internal const uint SwpNoClientMove = 0x1000;
         private const uint SwpNothingChanged = 0x1807;
         private const uint SwpChangeMask = 0x18E7;
         private const int WindowPosStructSize = 0x28;
@@ -928,7 +931,18 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 Window.FrameOutdated = false;
             }
 
-            ApplyWindowPos(Instance, Change.Position);
+            if (!Change.SetsShape)
+            {
+                ApplyWindowPos(Instance, Change.Position);
+            }
+            else
+            {
+                GdiClipRect[] OldShape = Window.Shape;
+                SetShape(Instance, Window, Change.Shape);
+                ApplyWindowPos(Instance, Change.Position with { Flags = Change.Position.Flags | SwpNoRedraw });
+                if ((Change.Position.Flags & SwpNoRedraw) == 0)
+                    InvalidateAfterShape(Instance, Window, OldShape);
+            }
 
             // A child move changes no host frame.
             if (Window.ParentHwnd == 0)
@@ -1176,6 +1190,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 if (Moved)
                 {
                     Valid.Add(MakeRect(Window.X, Window.Y, Window.Width, Window.Height));
+                    IntersectShape(Valid, Window.Shape, Window.X, Window.Y);
                 }
                 else
                 {
@@ -1413,6 +1428,151 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             Dc.Owned = false;
             ReleaseDeviceContext(Instance, Window.OwnDc);
             Window.OwnDc = 0;
+        }
+
+        // NT: SelectWindowRgn. The window keeps its own copy of the region.
+        private static void SetShape(BinaryEmulator Instance, WinWindow Window, GdiClipRect[] Shape)
+        {
+            if (Shape == null)
+            {
+                FreeShape(Instance, Window);
+                return;
+            }
+
+            if (Window.ShapeRegion == 0)
+            {
+                ulong Region = CreateRectRegion(Instance, default);
+                if (Region == 0)
+                {
+                    Utils.LogError("[-] win32k: a window keeps its shape, because there is no region for the new one.");
+                    return;
+                }
+
+                Window.ShapeRegion = Region;
+                GetState(Instance).ShapeRegions.Add(Region);
+            }
+
+            Window.Shape = Shape;
+
+            GetAbsoluteWindowPosition(Instance, Window, out int Left, out int Top);
+            PlaceShapeRegion(Instance, Window, Left, Top);
+        }
+
+        internal static void PlaceShapeRegion(BinaryEmulator Instance, WinWindow Window, int Left, int Top)
+        {
+            List<GdiClipRect> Placed = new List<GdiClipRect>(Window.Shape.Length);
+            foreach (GdiClipRect Rect in Window.Shape)
+                Placed.Add(ShiftRect(Rect, Left, Top));
+
+            if (WriteRegion(Instance, Window.ShapeRegion, Placed) != RegionError)
+                Window.ShapeCorner = (Left, Top);
+        }
+
+        internal static void FreeShape(BinaryEmulator Instance, WinWindow Window)
+        {
+            Window.Shape = null;
+            if (Window.ShapeRegion == 0)
+                return;
+
+            Win32kState State = GetState(Instance);
+            State.ShapeRegions.Remove(Window.ShapeRegion);
+            State.RegionRects.Remove(Window.ShapeRegion);
+            Instance.WinHelper.FreeGdiHandle(Window.ShapeRegion);
+            Window.ShapeRegion = 0;
+        }
+
+        private static bool IsInShape(WinWindow Window, int X, int Y)
+        {
+            if (Window.Shape == null)
+                return true;
+
+            foreach (GdiClipRect Rect in Window.Shape)
+            {
+                if (RectContains(Rect, X, Y))
+                    return true;
+            }
+
+            return false;
+        }
+
+        // Left and Top are the corner of the window in the coordinates of the rectangles.
+        internal static void IntersectShape(List<GdiClipRect> Rects, GdiClipRect[] Shape, int Left, int Top)
+        {
+            if (Shape == null)
+                return;
+
+            GdiClipRect[] Before = Rects.ToArray();
+            Rects.Clear();
+            foreach (GdiClipRect Rect in Before)
+            {
+                foreach (GdiClipRect Part in Shape)
+                {
+                    GdiClipRect Both = Intersect(Rect, ShiftRect(Part, Left, Top));
+                    if (!IsEmpty(Both))
+                        Rects.Add(Both);
+                }
+
+                if (HasTooManyPieces(Rects))
+                    return;
+            }
+        }
+
+        // Nothing is drawn in a window whose area would be in too many pieces.
+        private static bool HasTooManyPieces(List<GdiClipRect> Rects)
+        {
+            if (Rects.Count <= MaxCombinedRects)
+                return false;
+
+            FailCombination();
+            Rects.Clear();
+            return true;
+        }
+
+        internal static void SubtractWindow(List<GdiClipRect> Rects, WinWindow Window, int Left, int Top)
+        {
+            GdiClipRect Whole = MakeRect(Left, Top, Window.Width, Window.Height);
+            if (Window.Shape == null)
+            {
+                SubtractRect(Rects, Whole);
+                return;
+            }
+
+            foreach (GdiClipRect Part in Window.Shape)
+            {
+                SubtractRect(Rects, Intersect(Whole, ShiftRect(Part, Left, Top)));
+                if (HasTooManyPieces(Rects))
+                    return;
+            }
+        }
+
+        // NT: what the window no longer covers is the parent's to paint, and what it covers now is its own.
+        private static void InvalidateAfterShape(BinaryEmulator Instance, WinWindow Window, GdiClipRect[] OldShape)
+        {
+            if (!Window.Visible)
+                return;
+
+            if (Window.ParentHwnd == 0)
+            {
+                InvalidateWholeWindow(Instance, Window);
+                return;
+            }
+
+            GdiClipRect Whole = MakeRect(Window.X, Window.Y, Window.Width, Window.Height);
+            List<GdiClipRect> Before = new List<GdiClipRect> { Whole };
+            IntersectShape(Before, OldShape, Window.X, Window.Y);
+            List<GdiClipRect> Uncovered = new List<GdiClipRect>(Before);
+            SubtractWindow(Uncovered, Window, Window.X, Window.Y);
+            InvalidateParentArea(Instance, Window, Uncovered);
+
+            List<GdiClipRect> Covered = new List<GdiClipRect> { Whole };
+            IntersectShape(Covered, Window.Shape, Window.X, Window.Y);
+            if (!TrySubtractRects(Covered, CollectionsMarshal.AsSpan(Before)) || Covered.Count == 0)
+                return;
+
+            GetAbsoluteWindowPosition(Instance, Window, out int Left, out int Top);
+            for (int i = 0; i < Covered.Count; i++)
+                Covered[i] = ShiftRect(Covered[i], Left - Window.X, Top - Window.Y);
+            InternalInvalidate(Instance, Window, Covered, RdwWholeWindow);
         }
 
         // NT: DeleteDC on the own DC of a window cleans it and keeps it.
@@ -2372,7 +2532,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             Win32kState State = GetState(Instance);
             return Handle == State.StockBitmap || Handle == State.DisplaySurfaceBitmap || Array.IndexOf(State.StockObjects, Handle) >= 0
                 || Array.IndexOf(State.UnawareStockObjects, Handle) >= 0 || Instance.WinHelper.IsSystemColorBrush(Handle)
-                || (State.Bitmaps.TryGetValue(Handle, out Win32kBitmap Bitmap) && Bitmap.Foreign != null);
+                || State.ShapeRegions.Contains(Handle) || (State.Bitmaps.TryGetValue(Handle, out Win32kBitmap Bitmap) && Bitmap.Foreign != null);
         }
 
         private const int StockObjectCount = 22;
@@ -3219,23 +3379,29 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                         Bands.Add(new GdiClipRect { Left = Rect.Left, Top = Top, Right = Rect.Right, Bottom = Bottom });
                 }
 
-                Span<GdiClipRect> All = CollectionsMarshal.AsSpan(Bands);
-                if (!ContinuesBand(All.Slice(Above, First - Above), All.Slice(First)))
-                {
-                    if (Bands.Count > MaxRegionRects)
-                        return null;
-
-                    Above = First;
+                if (TryExtendBand(Bands, Above, First, Bottom))
                     continue;
-                }
 
-                for (int i = Above; i < First; i++)
-                    All[i].Bottom = Bottom;
+                if (Bands.Count > MaxRegionRects)
+                    return null;
 
-                Bands.RemoveRange(First, Bands.Count - First);
+                Above = First;
             }
 
             return Bands.Count > MaxRegionRects ? null : Bands.ToArray();
+        }
+
+        internal static bool TryExtendBand(List<GdiClipRect> Bands, int Above, int First, int Bottom)
+        {
+            Span<GdiClipRect> All = CollectionsMarshal.AsSpan(Bands);
+            if (!ContinuesBand(All.Slice(Above, First - Above), All.Slice(First)))
+                return false;
+
+            for (int i = Above; i < First; i++)
+                All[i].Bottom = Bottom;
+
+            Bands.RemoveRange(First, Bands.Count - First);
+            return true;
         }
 
         private static bool ContinuesBand(ReadOnlySpan<GdiClipRect> Above, ReadOnlySpan<GdiClipRect> Below)
@@ -3260,6 +3426,23 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             Bottom = Math.Max(Y1, Y2),
         };
 
+        // The first four arguments of the calls that create a region. NT refuses a coordinate beyond its limit.
+        internal static bool TryGetRegionRect(BinaryEmulator Instance, out GdiClipRect Rect)
+        {
+            Rect = default;
+            for (int i = 0; i < 4; i++)
+            {
+                if (!RegionPath.IsCoordinate((int)Instance.WinHelper.GetArg(i)))
+                {
+                    FailWithError(Instance, ERROR_INVALID_PARAMETER);
+                    return false;
+                }
+            }
+
+            Rect = OrderRect((int)Instance.WinHelper.GetArg(0), (int)Instance.WinHelper.GetArg(1), (int)Instance.WinHelper.GetArg(2), (int)Instance.WinHelper.GetArg(3));
+            return true;
+        }
+
         internal static ulong CreateRectRegion(BinaryEmulator Instance, in GdiClipRect Rect)
         {
             ulong Handle = Instance.WinHelper.AllocateGdiHandle(RegionHandleType);
@@ -3276,6 +3459,27 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 Instance.WinHelper.AttachGdiKernelObject(Handle, Object);
 
             return Handle;
+        }
+
+        // 0 when the region is too large to make.
+        internal static ulong CreateRegion(BinaryEmulator Instance, List<GdiClipRect> Rects)
+        {
+            ulong Region = CreateRectRegion(Instance, default);
+            if (Region == 0 || WriteRegion(Instance, Region, Rects) != RegionError)
+                return Region;
+
+            DeleteGdiObject(Instance, Region);
+            return 0;
+        }
+
+        internal static ulong CreatePathRegion(BinaryEmulator Instance, RegionPath Path, bool Winding)
+        {
+            GetRegionScratch(Instance, out List<GdiClipRect> Rects, out _, out _);
+            if (Path.TryFill(Winding, Rects))
+                return CreateRegion(Instance, Rects);
+
+            Utils.LogError("[-] win32k: a region with too many rows or edges is not made.");
+            return 0;
         }
 
         // NT orders the rectangle, and one without area counts as its first point.
@@ -3728,11 +3932,12 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
                 case RandomRegionSystem:
                     GetDcVisibleArea(Instance, Dc, Rects);
-                    if (Dc.Hwnd != 0)
+                    if (Dc.Hwnd != 0 && Rects.Count != 0)
                     {
-                        GetClientScreenOrigin(Instance, Dc.Hwnd, out int ScreenX, out int ScreenY);
+                        GetScreenRects(Instance, Instance.WinHelper.GetWindow(Dc.Hwnd), out GdiClipRect Outer, out GdiClipRect Client);
+                        GdiClipRect Area = Dc.WindowDc ? Outer : Client;
                         for (int i = 0; i < Rects.Count; i++)
-                            Rects[i] = ShiftRect(Rects[i], ScreenX, ScreenY);
+                            Rects[i] = ShiftRect(Rects[i], Area.Left, Area.Top);
                     }
                     break;
 
@@ -7337,7 +7542,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                     continue;
 
                 Instance.WinHelper.GetWindowSurfaceOrigin(Child.Hwnd, out int ChildX, out int ChildY, out _);
-                if (X < ChildX || Y < ChildY || X >= ChildX + (int)Child.Width || Y >= ChildY + (int)Child.Height)
+                if (X < ChildX || Y < ChildY || X >= ChildX + (int)Child.Width || Y >= ChildY + (int)Child.Height || !IsInShape(Child, X - ChildX, Y - ChildY))
                     continue;
 
                 ulong Hit = ChildFromPoint(Instance, Child.Hwnd, X, Y, Depth + 1);
@@ -8365,7 +8570,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             }
 
             GetAbsoluteWindowPosition(Instance, Window, out int Left, out int Top);
-            return X >= Left && Y >= Top && X < Left + (int)Window.Width && Y < Top + (int)Window.Height;
+            return X >= Left && Y >= Top && X < Left + (int)Window.Width && Y < Top + (int)Window.Height && IsInShape(Window, X - Left, Y - Top);
         }
 
         private static ulong HitTest(BinaryEmulator Instance, WinWindow Window, int X, int Y)
@@ -8892,6 +9097,9 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         // NT: InternalInvalidate2 sets this on flags passed to a child.
         private const uint RdwChild = 0x2000;
 
+        // The window or one above it has a shape.
+        private const uint RdwShaped = 0x8000;
+
         // NT: lets an invalidation reach layered children.
         private const uint RdwReachLayered = 0x10000;
 
@@ -9069,6 +9277,14 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             Win32kState State = GetState(Instance);
             bool Invalidate = (Flags & RDW_INVALIDATE) != 0;
 
+            // An update region of this many pieces becomes its bounds, and a child has to be invalidated with all its parent erases.
+            if (Invalidate && Area != null && Area.Count > MaxUpdateRects)
+            {
+                GetRegionBounds(Area, out GdiClipRect Bounds);
+                Area.Clear();
+                Area.Add(Bounds);
+            }
+
             WinWindow Composited = Invalidate ? FindCompositedAncestor(Instance, Window) : null;
             if (Composited != null)
             {
@@ -9095,6 +9311,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 Subtract.Clear();
                 if (!IsEmpty(Bound))
                     Subtract.Add(Bound);
+                IntersectShape(Subtract, Window.Shape, WindowRect.Left, WindowRect.Top);
             }
 
             if (Invalidate && (IsEmpty(Bound) || !IntersectWithParents(Instance, Window, ref Bound)))
@@ -9116,12 +9333,39 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             return null;
         }
 
+        // NT: an area that only touches what the shapes cut off does not reach the window. One that reaches it is not cut.
+        private static bool ReachesShape(BinaryEmulator Instance, WinWindow Window, List<GdiClipRect> Area, in GdiClipRect Share)
+        {
+            List<GdiClipRect> Reached = new List<GdiClipRect>(Area);
+            IntersectClip(Reached, Share);
+            IntersectShapes(Instance, Window, Reached);
+            return Reached.Count != 0;
+        }
+
+        // The rectangles are in screen coordinates. The shape of a window also cuts the windows in it.
+        private static void IntersectShapes(BinaryEmulator Instance, WinWindow Window, List<GdiClipRect> Rects)
+        {
+            for (int Depth = 0; Window != null && Depth < MaxWindowTreeDepth; Depth++)
+            {
+                if (Window.Shape != null)
+                {
+                    GetAbsoluteWindowPosition(Instance, Window, out int Left, out int Top);
+                    IntersectShape(Rects, Window.Shape, Left, Top);
+                }
+
+                Window = Window.ParentHwnd == 0 ? null : Instance.WinHelper.GetWindow(Window.ParentHwnd);
+            }
+        }
+
         // NT: InternalInvalidate2. False once a child that clips its siblings has used up the area.
         private static bool InvalidateTree(BinaryEmulator Instance, WinWindow Window, List<GdiClipRect> Area, List<GdiClipRect> Subtract,
             in GdiClipRect Parents, in GdiClipRect WindowRect, in GdiClipRect ClientRect, uint Flags, int Depth)
         {
             if (Depth >= MaxWindowTreeDepth)
                 return true;
+
+            if (Window.Shape != null)
+                Flags |= RdwShaped;
 
             bool Invalidate = (Flags & RDW_INVALIDATE) != 0;
             GdiClipRect Share = WindowRect;
@@ -9142,6 +9386,8 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                     // NT: an area that covers all the window shows is the whole window.
                     if (Covered == GetRectArea(Share))
                         Area = null;
+                    else if ((Flags & RdwShaped) != 0 && !ReachesShape(Instance, Window, Area, Share))
+                        return true;
                 }
             }
 
@@ -9203,7 +9449,20 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                     return true;
             }
 
-            SubtractRect(Subtract, Share);
+            if ((Flags & RdwShaped) == 0)
+            {
+                SubtractRect(Subtract, Share);
+            }
+            else
+            {
+                List<GdiClipRect> Shown = new List<GdiClipRect> { Share };
+                IntersectShapes(Instance, Window, Shown);
+                if (GetCoveredArea(Shown, Share) == GetRectArea(Share))
+                    SubtractRect(Subtract, Share);
+                else
+                    TrySubtractRects(Subtract, CollectionsMarshal.AsSpan(Shown));
+            }
+
             return Subtract.Count != 0;
         }
 

@@ -7395,15 +7395,23 @@ namespace Brovan.Core.Emulation.OS.Windows
             {
                 Win32kHelper.GetContentInsets(Emulator, Window, out int GuestLeft, out int GuestTop, out int GuestRight, out int GuestBottom);
                 bool Plain = (GuestLeft | GuestTop | GuestRight | GuestBottom) == 0;
-                if (!ClipChildren && (Plain || Frame))
+                if (!ClipChildren && (Plain || Frame) && Window.Shape == null)
                     return null;
 
                 Win32kHelper.GetClientRect(Emulator, Window, out _, out _, out int ClientWidth, out int ClientHeight);
                 OriginX = GuestLeft;
                 OriginY = GuestTop;
-                Rects.Add(Frame
-                    ? new GdiClipRect { Right = GuestLeft + ClientWidth + GuestRight, Bottom = GuestTop + ClientHeight + GuestBottom }
-                    : new GdiClipRect { Left = GuestLeft, Top = GuestTop, Right = GuestLeft + ClientWidth, Bottom = GuestTop + ClientHeight });
+                if (Frame)
+                {
+                    (int Left, int Top) = GetTopLevelCorner(Window);
+                    Rects.Add(Win32kHelper.MakeRect(Left, Top, Window.Width, Window.Height));
+                }
+                else
+                {
+                    Rects.Add(new GdiClipRect { Left = GuestLeft, Top = GuestTop, Right = GuestLeft + ClientWidth, Bottom = GuestTop + ClientHeight });
+                }
+
+                IntersectTopLevelShape(Rects, Window);
             }
             else
             {
@@ -7423,6 +7431,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 WinWindow Current = Window;
                 int CurrentX = OriginX - InsetLeft;
                 int CurrentY = OriginY - InsetTop;
+                Win32kHelper.IntersectShape(Rects, Window.Shape, CurrentX, CurrentY);
                 for (int Depth = 0; Depth < MaxWindowAncestorDepth && Rects.Count != 0; Depth++)
                 {
                     if (!WinWindows.TryGetValue(Current.ParentHwnd, out WinWindow Parent))
@@ -7447,17 +7456,21 @@ namespace Brovan.Core.Emulation.OS.Windows
                                 break;
 
                             if (WinWindows.TryGetValue(SiblingHwnd, out WinWindow Sibling) && CoversVisibleRegion(Sibling))
-                                Win32kHelper.SubtractRect(Rects, Win32kHelper.MakeRect(ParentX + Sibling.X, ParentY + Sibling.Y, Sibling.Width, Sibling.Height));
+                                Win32kHelper.SubtractWindow(Rects, Sibling, ParentX + Sibling.X, ParentY + Sibling.Y);
                         }
                     }
 
                     if (Parent.ParentHwnd == 0)
+                    {
+                        IntersectTopLevelShape(Rects, Parent);
                         break;
+                    }
 
                     Win32kHelper.GetFrameInsets(Emulator, Parent, out int ParentInsetLeft, out int ParentInsetTop, out _, out _);
                     Current = Parent;
                     CurrentX = ParentX - ParentInsetLeft;
                     CurrentY = ParentY - ParentInsetTop;
+                    Win32kHelper.IntersectShape(Rects, Parent.Shape, CurrentX, CurrentY);
                 }
             }
 
@@ -7466,11 +7479,27 @@ namespace Brovan.Core.Emulation.OS.Windows
                 foreach (ulong ChildHwnd in Window.Children)
                 {
                     if (WinWindows.TryGetValue(ChildHwnd, out WinWindow Child) && CoversVisibleRegion(Child))
-                        Win32kHelper.SubtractRect(Rects, Win32kHelper.MakeRect(OriginX + Child.X, OriginY + Child.Y, Child.Width, Child.Height));
+                        Win32kHelper.SubtractWindow(Rects, Child, OriginX + Child.X, OriginY + Child.Y);
                 }
             }
 
             return Rects.ToArray();
+        }
+
+        private void IntersectTopLevelShape(List<GdiClipRect> Rects, WinWindow Window)
+        {
+            if (Window.Shape == null)
+                return;
+
+            (int Left, int Top) = GetTopLevelCorner(Window);
+            Win32kHelper.IntersectShape(Rects, Window.Shape, Left, Top);
+        }
+
+        // The corner of a top-level window on its surface, which starts inside the frame that the host draws.
+        private (int Left, int Top) GetTopLevelCorner(WinWindow Window)
+        {
+            Win32kHelper.GetHostFrameInsets(Emulator, Window, out int HostLeft, out int HostTop, out _, out _);
+            return (-HostLeft, -HostTop);
         }
 
         // NT: CalcVisRgnWorker does not cut out a transparent or layered window.
@@ -8551,7 +8580,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             Win32kMenu.UpdateBar(Emulator, Window);
             WinWindowLayout Layout = new WinWindowLayout(Window.X, Window.Y, Window.Width, Window.Height, Window.Style, Window.ExStyle,
-                Window.Visible, Window.ParentHwnd, Window.MenuBarHeight, Window.OwnFrame);
+                Window.Visible, Window.ParentHwnd, Window.MenuBarHeight, Window.OwnFrame, Window.Shape);
             if (Layout != Window.PublishedLayout)
             {
                 Window.PublishedLayout = Layout;
@@ -8913,6 +8942,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             Emulator._emulator.WriteMemory(Window.ClientWindowAddress + (ulong)UserWindowProcessIdOffset, PID, 4);
 
             PublishWindowRects(Window, 0);
+            Emulator._emulator.WriteMemory(Window.ClientWindowAddress + UserWindowRegionOffset, Window.ShapeRegion, 8);
 
             Emulator._emulator.WriteMemory(Window.ClientWindowAddress + 0x78, Window.WndProc, 8);
             Emulator._emulator.WriteMemory(Window.ClientWindowAddress + 0x80, ClassObject, 8);
@@ -8942,6 +8972,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         private const int UserWindowScrollInfoOffset = 0x90;
         private const ulong UserWindowMenuOffset = 0x98;
+        private const ulong UserWindowRegionOffset = 0xA8;
         private const ulong UserScrollInfoSize = 40;
 
         // NT: pSBInfo is a desktop heap SBINFO. user32 answers GetScrollInfo, GetScrollPos and GetScrollRange from it.
@@ -8999,6 +9030,8 @@ namespace Brovan.Core.Emulation.OS.Windows
             Win32kHelper.WriteGuestRect(Rects, Outer);
             Win32kHelper.WriteGuestRect(Rects.Slice(Win32kHelper.GuestRectSize), Client);
             Emulator._emulator.WriteMemory(Address + UserWindowRectOffset, Rects);
+            if (Window.Shape != null && Window.ShapeCorner != (Outer.Left, Outer.Top))
+                Win32kHelper.PlaceShapeRegion(Emulator, Window, Outer.Left, Outer.Top);
 
             if (!OriginMoved || Depth >= MaxWindowAncestorDepth)
                 return;
@@ -10075,9 +10108,13 @@ namespace Brovan.Core.Emulation.OS.Windows
         {
             Win32kHelper.GetClientRect(Emulator, Window, out int ClientLeft, out int ClientTop, out int ClientWidth, out int ClientHeight);
             Win32kHelper.GetContentInsets(Emulator, Window, out int GuestLeft, out int GuestTop, out int GuestRight, out int GuestBottom);
+            (int ShapeX, int ShapeY) = Window.Shape == null ? default : GetTopLevelCorner(Window);
 
             Frame = new TopLevelFrame
             {
+                Shape = Window.Shape,
+                ShapeX = ShapeX,
+                ShapeY = ShapeY,
                 Window = Window.Hwnd,
                 Owner = Window.OwnerHwnd,
                 Title = Window.Title ?? string.Empty,
@@ -10525,6 +10562,8 @@ namespace Brovan.Core.Emulation.OS.Windows
             Window.Destroyed = true;
             Win32kMenu.ReleaseWindowMenus(Emulator, Window);
             Win32kHelper.FreeOwnDc(Emulator, Window);
+            Win32kHelper.FreeShape(Emulator, Window);
+            Window.PublishedLayout = default;
             Win32k.ReferencedNtObject.Hold(Emulator, ref Window.SwapChainSurface, null);
             Window.SwapChainReplaceable = false;
             Win32k.ReferencedNtObject.Hold(Emulator, ref Window.RedirectionSurface, null);

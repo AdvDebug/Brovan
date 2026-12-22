@@ -204,6 +204,12 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
         [LibraryImport("libX11.so.6")]
         public static partial void XFreeEventData(IntPtr display, ref XGenericEventCookie cookie);
 
+        [LibraryImport("libXext.so.6")]
+        public static unsafe partial void XShapeCombineRectangles(IntPtr display, IntPtr window, int kind, int x, int y, XRectangle* rectangles, int count, int operation, int ordering);
+
+        [LibraryImport("libXext.so.6")]
+        public static partial void XShapeCombineMask(IntPtr display, IntPtr window, int kind, int x, int y, IntPtr mask, int operation);
+
         [LibraryImport("libXi.so.6")]
         public static partial int XIQueryVersion(IntPtr display, ref int major, ref int minor);
 
@@ -3243,6 +3249,49 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
 
                 X11.XMoveResizeWindow(_display, _window, x, y, (uint)_width, (uint)_height);
                 X11.XFlush(_display);
+            }
+
+            private static bool _shapeFailed;
+
+            public unsafe void SetShape(GdiClipRect[] rects, int x, int y)
+            {
+                const int ShapeBounding = 0;
+                const int ShapeSet = 0;
+                const int Unsorted = 0;
+
+                if (_shapeFailed)
+                    return;
+
+                try
+                {
+                    if (rects == null)
+                    {
+                        X11.XShapeCombineMask(_display, _window, ShapeBounding, 0, 0, IntPtr.Zero, ShapeSet);
+                    }
+                    else
+                    {
+                        X11.XRectangle[] parts = new X11.XRectangle[Math.Max(rects.Length, 1)];
+                        for (int i = 0; i < rects.Length; i++)
+                        {
+                            int left = Math.Clamp(rects[i].Left + x, 0, short.MaxValue);
+                            int top = Math.Clamp(rects[i].Top + y, 0, short.MaxValue);
+                            parts[i].X = (short)left;
+                            parts[i].Y = (short)top;
+                            parts[i].Width = (ushort)Math.Clamp(rects[i].Right + x - left, 0, ushort.MaxValue);
+                            parts[i].Height = (ushort)Math.Clamp(rects[i].Bottom + y - top, 0, ushort.MaxValue);
+                        }
+
+                        fixed (X11.XRectangle* first = parts)
+                            X11.XShapeCombineRectangles(_display, _window, ShapeBounding, 0, 0, first, rects.Length, ShapeSet, Unsorted);
+                    }
+
+                    X11.XFlush(_display);
+                }
+                catch (Exception Error) when (Error is DllNotFoundException or EntryPointNotFoundException)
+                {
+                    _shapeFailed = true;
+                    Brovan.Core.Helpers.Utils.LogError($"[LinuxWinManager] Windows keep their rectangular shape: {Error.Message}");
+                }
             }
 
             // The guest drops input to a disabled window itself.

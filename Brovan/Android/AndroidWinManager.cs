@@ -676,6 +676,11 @@ namespace Brovan.Android
                 Place();
             }
 
+            // The host has no shapes. The guest does not draw what one cuts off, so that part stays empty.
+            public void SetShape(GdiClipRect[] rects, int x, int y)
+            {
+            }
+
             // The guest drops input to a disabled window itself.
             public void SetEnabled(bool enabled)
             {
