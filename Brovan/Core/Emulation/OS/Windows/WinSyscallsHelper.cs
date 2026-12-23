@@ -12700,16 +12700,15 @@ namespace Brovan.Core.Emulation.OS.Windows
             return ReferenceObjectByHandle(Handle, RequiredAccess, out Object, out _, out GrantedAccess);
         }
 
-        // NT: a pseudo handle names only an object of its own type, and the 32-bit forms count only for a WOW64 caller.
-        private bool PseudoHandleNamesOtherType<T>(ulong Handle) where T : class, IHandleObject
+        internal IHandleObject GetPseudoHandleObject(ulong Handle)
         {
             if (Handle == HandleManager.CurrentProcess || (Handle == HandleManager.CurrentProcess32 && PointerSize == 4))
-                return !typeof(T).IsAssignableFrom(typeof(WinProcess));
+                return OwnProcess;
 
             if (Handle == HandleManager.CurrentThread || (Handle == HandleManager.CurrentThread32 && PointerSize == 4))
-                return !typeof(T).IsAssignableFrom(typeof(EmulatedThread)) && !typeof(T).IsAssignableFrom(typeof(WinRemoteThread));
+                return Emulator.CurrentThread;
 
-            return false;
+            return null;
         }
 
         internal NTSTATUS ReferenceObjectByHandle<T>(ulong Handle, AccessMask RequiredAccess, out T Object, out ulong Key, out AccessMask GrantedAccess) where T : class, IHandleObject
@@ -12717,10 +12716,15 @@ namespace Brovan.Core.Emulation.OS.Windows
             Object = null;
             GrantedAccess = AccessMask.None;
 
-            if (Handle >= HandleManager.CurrentThread32 && PseudoHandleNamesOtherType<T>(Handle))
+            if (Handle >= HandleManager.CurrentThread32 && GetPseudoHandleObject(Handle) is IHandleObject Own)
             {
                 Key = 0;
-                return NTSTATUS.STATUS_OBJECT_TYPE_MISMATCH;
+                if (Own is not T Named)
+                    return NTSTATUS.STATUS_OBJECT_TYPE_MISMATCH;
+
+                Object = Named;
+                GrantedAccess = Own is WinProcess ? AccessMask.ProcessAllAccess : AccessMask.ThreadAllAccess;
+                return NTSTATUS.STATUS_SUCCESS;
             }
 
             if (!HandleManager.TryGetHandle(Handle, out Key, out HandleEntry Entry) || Entry.Object == null || Entry.Object is WinUncarriedHandle)

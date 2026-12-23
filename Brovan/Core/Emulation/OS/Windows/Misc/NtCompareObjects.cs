@@ -20,23 +20,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         private static NTSTATUS ResolveObject(BinaryEmulator Instance, ulong Handle, out IHandleObject Object)
         {
-            Object = null;
-
-            // check if it is the current process
-            if (HandleManager.IsCurrentProcessPseudoHandle(Handle) || Handle == uint.MaxValue)
-            {
-                Object = Instance.WinHelper.OwnProcess;
-                return Object != null ? NTSTATUS.STATUS_SUCCESS : NTSTATUS.STATUS_INVALID_HANDLE;
-            }
-
-            // check if it is the current thread
-            if (HandleManager.IsCurrentThreadPseudoHandle(Handle) || Handle == 0xFFFFFFFEu)
-            {
-                Object = Instance.CurrentThread;
-                return Object != null ? NTSTATUS.STATUS_SUCCESS : NTSTATUS.STATUS_INVALID_HANDLE;
-            }
-
-            Object = Instance.WinHelper.HandleManager.GetObjectByHandle(Handle);
+            Object = Instance.WinHelper.GetPseudoHandleObject(Handle) ?? Instance.WinHelper.HandleManager.GetObjectByHandle(Handle);
             return Object != null ? NTSTATUS.STATUS_SUCCESS : NTSTATUS.STATUS_INVALID_HANDLE;
         }
     }

@@ -97,9 +97,27 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             if (Count > 0 && !Instance.IsRegionMapped(HandlesPtr, Count * HandleSize))
                 return NTSTATUS.STATUS_ACCESS_VIOLATION;
 
+            bool WaitAll = (Flags & MWMO_WAITALL) != 0;
+            bool Alertable = (Flags & MWMO_ALERTABLE) != 0;
+
             State.ClearWaitObjects();
             for (int i = 0; i < Count; i++)
-                Instance.AddWaitObject(State, Instance.WinHelper.HandleManager.GetObjectByHandle(Instance.WinHelper.ReadPointer(HandlesPtr + (ulong)i * HandleSize)));
+            {
+                IHandleObject Object = Instance.WinHelper.HandleManager.GetObjectByHandle(Instance.WinHelper.ReadPointer(HandlesPtr + (ulong)i * HandleSize));
+                if (Object == null)
+                {
+                    State.ClearWaitObjects();
+
+                    // NT: a ready message wins over a bad handle.
+                    if (!WaitAll && Win32kHelper.HasQueuedInputEvent(Instance, WakeMask, Thread.ThreadId))
+                        return (NTSTATUS)Count;
+
+                    Instance.SetLastWinError(Win32kHelper.ERROR_INVALID_HANDLE);
+                    return (NTSTATUS)WaitFailed;
+                }
+
+                Instance.AddWaitObject(State, Object);
+            }
 
             if (SharedObjectClient.CountShared(State) != 0 || !State.TryMarkWaitObjectsUsedLocally())
             {
@@ -111,9 +129,6 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
             if (SharedObjectClient.TryCollectFirst(Instance, Thread, State))
                 return NTSTATUS.STATUS_PENDING;
-
-            bool WaitAll = (Flags & MWMO_WAITALL) != 0;
-            bool Alertable = (Flags & MWMO_ALERTABLE) != 0;
 
             // win32k returns a ready message before the APC check, except WAITALL with handles.
             bool MessageFirst = (!WaitAll || Count == 0) && Alertable && State.PendingUserApcs.Count > 0

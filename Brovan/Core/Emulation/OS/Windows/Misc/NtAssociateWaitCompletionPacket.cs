@@ -17,7 +17,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             WinWaitCompletionPacket Packet = Instance.WinHelper.HandleManager.GetObjectByHandle<WinWaitCompletionPacket>(WaitCompletionPacketHandle);
             WinIoCompletion Completion = Instance.WinHelper.HandleManager.GetObjectByHandle<WinIoCompletion>(IoCompletionHandle);
-            IHandleObject Target = Instance.WinHelper.HandleManager.GetObjectByHandle(TargetObjectHandle);
+            IHandleObject Target = Instance.WinHelper.HandleManager.GetObjectByHandle(TargetObjectHandle) ?? Instance.WinHelper.GetPseudoHandleObject(TargetObjectHandle);
             if (Packet == null || Completion == null || Target == null)
                 return NTSTATUS.STATUS_INVALID_HANDLE;
 

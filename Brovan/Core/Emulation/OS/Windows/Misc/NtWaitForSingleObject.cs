@@ -53,7 +53,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             if (!Instance.WinHelper.TakeResolvedWait())
             {
-                IHandleObject Obj = Instance.WinHelper.HandleManager.GetObjectByHandle(Handle);
+                IHandleObject Obj = Instance.WinHelper.HandleManager.GetObjectByHandle(Handle) ?? Instance.WinHelper.GetPseudoHandleObject(Handle);
                 if (Obj == null)
                     return NTSTATUS.STATUS_INVALID_HANDLE;
 
