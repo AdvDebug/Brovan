@@ -1067,6 +1067,8 @@ namespace Brovan.Core.Emulation.OS.Windows
                 if (_callCommand != null)
                     e.Named = Math.Max(e.Named, _recordingGeneration);
                 IntPtr ptr = e.Ptr;
+                if (Parks.HasOwned)
+                    Parks.WaitForOwner(ptr, type);
                 if (e.OnWindow)
                     EnterWindowDpi(ptr);
                 if (_callRecording != null)
@@ -4944,6 +4946,9 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (_outerDpiContext == IntPtr.Zero)
                 _outerDpiContext = previous;
         }
+
+        internal DpiAwareness? WindowAwareness(IntPtr swapchain)
+            => _swapchainHolds.TryGetValue(swapchain, out SurfaceHold hold) ? hold.Awareness : null;
 
         internal void LeaveWindowDpi()
         {

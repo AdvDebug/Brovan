@@ -122,6 +122,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         private static readonly int FormatListCount = BrovVulkLayout.MemberOffset["VkImageFormatListCreateInfo.viewFormatCount"];
         private static readonly int FormatListFormats = BrovVulkLayout.MemberOffset["VkImageFormatListCreateInfo.pViewFormats"];
 
+        private static readonly int AcquireSwapchain = BrovVulkLayout.MemberOffset["VkAcquireNextImageInfoKHR.swapchain"];
         private static readonly int PresentSwapchainCount = BrovVulkLayout.MemberOffset["VkPresentInfoKHR.swapchainCount"];
         private static readonly int PresentSwapchains = BrovVulkLayout.MemberOffset["VkPresentInfoKHR.pSwapchains"];
 
@@ -330,6 +331,11 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             return _swapchains.TryGetValue(swapchain, out SwapchainPlan plan) && plan.SuboptimalExpected ? 0 : result;
         }
+
+        public int FilterAcquireResult2(int result, IntPtr acquireInfo)
+            => acquireInfo == IntPtr.Zero ? result : FilterAcquireResult(result, *(IntPtr*)((byte*)acquireInfo + AcquireSwapchain));
+
+        public IntPtr SurfaceOf(IntPtr swapchain) => _swapchains.TryGetValue(swapchain, out SwapchainPlan plan) ? plan.Surface : IntPtr.Zero;
 
         public int FilterPresentResult(int result, IntPtr presentInfo)
         {

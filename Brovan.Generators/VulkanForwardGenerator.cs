@@ -654,11 +654,19 @@ namespace Brovan.Generators
             ["vkGetMemoryWin32HandlePropertiesKHR"] = "BrovVulkGenMemory.GetMemoryWin32HandleProperties",
             ["vkWaitForFences"] = "BrovVulkParks.WaitForFences",
             ["vkWaitSemaphores"] = "BrovVulkParks.WaitSemaphores",
+            ["vkAcquireNextImageKHR"] = "BrovVulkParks.AcquireNextImage",
+            ["vkAcquireNextImage2KHR"] = "BrovVulkParks.AcquireNextImage2",
             ["vkQueueSubmit"] = "BrovVulkRetire.QueueSubmit",
             ["vkQueueSubmit2"] = "BrovVulkRetire.QueueSubmit2",
             ["vkQueueBindSparse"] = "BrovVulkRetire.QueueBindSparse",
             ["vkFreeCommandBuffers"] = "BrovVulkRetire.FreeCommandBuffers",
             ["vkFreeDescriptorSets"] = "BrovVulkRetire.FreeDescriptorSets",
+        };
+
+        private static readonly HashSet<string> RunsBesideAcquire = new HashSet<string>(StringComparer.Ordinal)
+        {
+            "vkAcquireNextImageKHR", "vkAcquireNextImage2KHR", "vkWaitForPresentKHR", "vkWaitForPresent2KHR", "vkGetSwapchainImagesKHR",
+            "vkDestroySwapchainKHR", "vkDestroySemaphore", "vkDestroyFence",
         };
 
         // Every VK_EVENT_SET counts because the device can reset and set the event between queries.
@@ -3414,6 +3422,14 @@ namespace Brovan.Generators
                     return;
                 }
 
+                case "vkAcquireNextImage2KHR":
+                {
+                    string acquire = Arg(c, "pAcquireInfo");
+                    if (acquire != null)
+                        check.Add("                rr = st.Wsi.FilterAcquireResult2(rr, " + acquire + ");");
+                    return;
+                }
+
                 case "vkQueuePresentKHR":
                 {
                     string present = Arg(c, "pPresentInfo");
@@ -4332,7 +4348,7 @@ namespace Brovan.Generators
             StringBuilder deferB = new StringBuilder();
             StringBuilder destroyIdB = new StringBuilder();
             StringBuilder loseB = new StringBuilder();
-            StringBuilder releaseB = new StringBuilder();
+            StringBuilder releaseB = new StringBuilder(), besideB = new StringBuilder();
             StringBuilder guestIdB = new StringBuilder();
             StringBuilder postB = new StringBuilder();
             StringBuilder procB = new StringBuilder();
@@ -4365,6 +4381,8 @@ namespace Brovan.Generators
                     loseB.Append(i).Append("u, ");
                 if (ReleasesHandles(m, c))
                     releaseB.Append(i).Append("u, ");
+                if (RunsBesideAcquire.Contains(c.Name))
+                    besideB.Append(i).Append("u, ");
                 if (GuestIds.Contains(c.Name))
                     guestIdB.Append(i).Append("u, ");
                 if (PostedCommands.Contains(c.Name) || GuestIds.Contains(c.Name))
@@ -4392,6 +4410,7 @@ namespace Brovan.Generators
             db.Append(methodB);
             db.AppendLine();
             db.Append("        internal static readonly System.Collections.Generic.HashSet<uint> MayLoseDevice = new System.Collections.Generic.HashSet<uint> { ").Append(loseB).AppendLine("};");
+            db.Append("        internal static readonly System.Collections.Generic.HashSet<uint> RunsBesideAcquire = new System.Collections.Generic.HashSet<uint> { ").Append(besideB).AppendLine("};");
             db.Append("        internal static readonly System.Collections.Generic.HashSet<uint> ReleasesHandles = new System.Collections.Generic.HashSet<uint> { ").Append(releaseB).AppendLine("};");
             db.Append("        internal static readonly System.Collections.Generic.HashSet<uint> CreatesGuestIds = new System.Collections.Generic.HashSet<uint> { ").Append(guestIdB).AppendLine("};");
             db.Append("        internal static readonly System.Collections.Generic.HashSet<uint> MayPost = new System.Collections.Generic.HashSet<uint> { ").Append(postB).AppendLine("};");

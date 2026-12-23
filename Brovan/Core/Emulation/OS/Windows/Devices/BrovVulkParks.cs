@@ -5,6 +5,7 @@ using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
+using Brovan.Core.Emulation.OS.SharedHelpers;
 using Brovan.Core.Helpers;
 using Brovan.Core.Settings;
 
@@ -18,6 +19,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         private const long ChunkMilliseconds = 50;
         private const ulong ChunkNanoseconds = (ulong)ChunkMilliseconds * 1_000_000;
+        private const ulong AcquireChunkNanoseconds = 20_000_000;
         private const int WaitThreadStackBytes = 256 * 1024;
 
         internal static readonly bool Disabled =
@@ -36,6 +38,8 @@ namespace Brovan.Core.Emulation.OS.Windows
             internal TaskCompletionSource<Call> Done;
             internal readonly List<(IntPtr Handle, string Type)> Pins = new List<(IntPtr, string)>();
 
+            internal abstract bool HasResult { get; }
+
             protected Call(GenState st, IntPtr device)
             {
                 Device = device;
@@ -51,9 +55,13 @@ namespace Brovan.Core.Emulation.OS.Windows
             internal long Deadline;
             internal WaitThread Thread;
 
+            internal List<(IntPtr Handle, string Type)>? Owned;
+
             protected WaitCall(GenState st, IntPtr device) : base(st, device)
             {
             }
+
+            internal override bool HasResult => false;
 
             internal abstract int ScratchBytes { get; }
 
@@ -62,7 +70,6 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             internal abstract void AddWaitedHandles(List<(IntPtr Handle, string Type)> pins);
 
-            // A wait holds nothing past its waiter's end.
             public override void Abandon()
             {
             }
@@ -94,6 +101,8 @@ namespace Brovan.Core.Emulation.OS.Windows
             protected HostCall(GenState st, IntPtr device) : base(st, device)
             {
             }
+
+            internal override bool HasResult => true;
 
             internal abstract uint ResultCount { get; }
 
@@ -270,6 +279,121 @@ namespace Brovan.Core.Emulation.OS.Windows
             }
         }
 
+        private sealed class AcquireCall : WaitCall
+        {
+            private static readonly int InfoBytes = (BrovVulkLayout.StructSize["VkAcquireNextImageInfoKHR"] + 7) & ~7;
+            private static readonly int NextOffset = BrovVulkLayout.MemberOffset["VkAcquireNextImageInfoKHR.pNext"];
+            private static readonly int SwapchainOffset = BrovVulkLayout.MemberOffset["VkAcquireNextImageInfoKHR.swapchain"];
+            private static readonly int TimeoutOffset = BrovVulkLayout.MemberOffset["VkAcquireNextImageInfoKHR.timeout"];
+            private static readonly int SemaphoreOffset = BrovVulkLayout.MemberOffset["VkAcquireNextImageInfoKHR.semaphore"];
+            private static readonly int FenceOffset = BrovVulkLayout.MemberOffset["VkAcquireNextImageInfoKHR.fence"];
+            private static readonly int DeviceMaskOffset = BrovVulkLayout.MemberOffset["VkAcquireNextImageInfoKHR.deviceMask"];
+
+            private readonly uint _sType;
+            private readonly uint _deviceMask;
+            private readonly IntPtr _swapchain;
+            private readonly IntPtr _semaphore;
+            private readonly IntPtr _fence;
+            private readonly uint _swapchainId;
+            private readonly uint _semaphoreId;
+            private readonly uint _fenceId;
+            private readonly IntPtr _surface;
+            private readonly DpiAwareness? _awareness;
+
+            internal uint ImageIndex;
+
+            internal AcquireCall(GenState st, IntPtr device, in AcquireRequest request) : base(st, device)
+            {
+                _sType = request.SType;
+                _deviceMask = request.DeviceMask;
+                _swapchain = request.Swapchain;
+                _semaphore = request.Semaphore;
+                _fence = request.Fence;
+                _swapchainId = st.IdOf(_swapchain, "VkSwapchainKHR");
+                _semaphoreId = st.IdOf(_semaphore, "VkSemaphore");
+                _fenceId = st.IdOf(_fence, "VkFence");
+                _surface = st.Wsi.SurfaceOf(_swapchain);
+                _awareness = st.WindowAwareness(_swapchain);
+                Owned = request.OwnedObjects();
+            }
+
+            internal override bool HasResult => true;
+
+            internal static bool TryRead(IntPtr info, out AcquireRequest request)
+            {
+                request = default;
+                if (info == IntPtr.Zero)
+                    return false;
+
+                request = new AcquireRequest(*(uint*)info, *(IntPtr*)(info + SwapchainOffset), *(ulong*)(info + TimeoutOffset),
+                    *(IntPtr*)(info + SemaphoreOffset), *(IntPtr*)(info + FenceOffset), *(uint*)(info + DeviceMaskOffset));
+                return *(IntPtr*)(info + NextOffset) == IntPtr.Zero;
+            }
+
+            internal bool Matches(GenState st, IntPtr device, in AcquireRequest request)
+            {
+                return st.IdOf(device, "VkDevice") == DeviceId && request.Timeout == Timeout && request.SType == _sType
+                    && request.DeviceMask == _deviceMask && st.IdOf(request.Swapchain, "VkSwapchainKHR") == _swapchainId
+                    && st.IdOf(request.Semaphore, "VkSemaphore") == _semaphoreId && st.IdOf(request.Fence, "VkFence") == _fenceId;
+            }
+
+            internal override int ScratchBytes => InfoBytes + sizeof(uint);
+
+            internal override int Run(IntPtr scratch, ulong timeoutNs)
+            {
+                IntPtr previous = _awareness is DpiAwareness awareness ? HostDisplayMetrics.EnterWindowDpiContext(awareness) : IntPtr.Zero;
+                int rr;
+                try
+                {
+                    rr = Acquire(scratch, timeoutNs, scratch + InfoBytes);
+                }
+                finally
+                {
+                    HostDisplayMetrics.LeaveWindowDpiContext(previous);
+                }
+
+                ImageIndex = *(uint*)(scratch + InfoBytes);
+                return rr == BrovVulkConstants.VK_NOT_READY ? BrovVulkConstants.VK_TIMEOUT : rr;
+            }
+
+            private int Acquire(IntPtr scratch, ulong timeoutNs, IntPtr pImageIndex)
+            {
+                if (_sType == 0)
+                    return BrovVulkApi.vkAcquireNextImageKHR(Device, _swapchain, timeoutNs, _semaphore, _fence, pImageIndex);
+
+                new Span<byte>((void*)scratch, InfoBytes).Clear();
+                *(uint*)scratch = _sType;
+                *(IntPtr*)(scratch + SwapchainOffset) = _swapchain;
+                *(ulong*)(scratch + TimeoutOffset) = timeoutNs;
+                *(IntPtr*)(scratch + SemaphoreOffset) = _semaphore;
+                *(IntPtr*)(scratch + FenceOffset) = _fence;
+                *(uint*)(scratch + DeviceMaskOffset) = _deviceMask;
+                return BrovVulkApi.vkAcquireNextImage2KHR(Device, scratch, pImageIndex);
+            }
+
+            internal override void AddWaitedHandles(List<(IntPtr Handle, string Type)> pins)
+            {
+                pins.AddRange(Owned!);
+                if (_surface != IntPtr.Zero)
+                    pins.Add((_surface, "VkSurfaceKHR"));
+            }
+
+            internal static void SetTimeout(IntPtr info, ulong timeoutNs) => *(ulong*)(info + TimeoutOffset) = timeoutNs;
+        }
+
+        private readonly record struct AcquireRequest(uint SType, IntPtr Swapchain, ulong Timeout, IntPtr Semaphore, IntPtr Fence, uint DeviceMask)
+        {
+            internal List<(IntPtr Handle, string Type)> OwnedObjects()
+            {
+                List<(IntPtr Handle, string Type)> owned = new List<(IntPtr, string)>(3) { (Swapchain, "VkSwapchainKHR") };
+                if (Semaphore != IntPtr.Zero)
+                    owned.Add((Semaphore, "VkSemaphore"));
+                if (Fence != IntPtr.Zero)
+                    owned.Add((Fence, "VkFence"));
+                return owned;
+            }
+        }
+
         internal sealed class WaitThread
         {
             internal readonly SemaphoreSlim Go = new SemaphoreSlim(0);
@@ -302,6 +426,8 @@ namespace Brovan.Core.Emulation.OS.Windows
         private readonly Stack<WaitThread> _idle = new Stack<WaitThread>();
         private int _pinnedHandles;
         private int _deferredCount;
+        private readonly HashSet<(IntPtr Handle, string Type)> _owned = new HashSet<(IntPtr, string)>();
+        private int _ownedCount;
 
         private readonly Queue<HostCall> _hostQueue = new Queue<HostCall>();
         // A guest thread waits on every parked call, so the threads take those before any detached call.
@@ -317,6 +443,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         // Used only under BrovVulkDevice.Lock.
         private readonly List<HostCall> _applying = new List<HostCall>();
+        private uint _command;
         private bool _canPark;
         private Task _rerun;
         private Call _parked;
@@ -389,6 +516,98 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return rr;
 
             return waits.Park(st, new SemaphoreCall(st, device, pWaitInfo), timeout, rr);
+        }
+
+        internal static int AcquireNextImage(GenState st, IGuestMemory inst, IntPtr device, IntPtr swapchain, ulong timeout, IntPtr semaphore, IntPtr fence, IntPtr pImageIndex)
+        {
+            BrovVulkParks waits = st.Parks;
+            AcquireRequest request = new AcquireRequest(0, swapchain, timeout, semaphore, fence, 0);
+            if (waits.TryResumeAcquire(st, device, request, pImageIndex, out int result))
+                return result;
+
+            if (waits.IsOwned(request))
+                return BrovVulkConstants.VK_NOT_READY;
+
+            int rr = BrovVulkApi.vkAcquireNextImageKHR(device, swapchain, 0, semaphore, fence, pImageIndex);
+            return waits.ParkAcquire(st, device, request, rr);
+        }
+
+        internal static int AcquireNextImage2(GenState st, IGuestMemory inst, IntPtr device, IntPtr pAcquireInfo, IntPtr pImageIndex)
+        {
+            BrovVulkParks waits = st.Parks;
+            bool copied = AcquireCall.TryRead(pAcquireInfo, out AcquireRequest request);
+            if (copied && waits.TryResumeAcquire(st, device, request, pImageIndex, out int result))
+                return result;
+
+            if (pAcquireInfo != IntPtr.Zero)
+            {
+                if (waits.IsOwned(request))
+                    return BrovVulkConstants.VK_NOT_READY;
+                AcquireCall.SetTimeout(pAcquireInfo, 0);
+            }
+
+            int rr = BrovVulkApi.vkAcquireNextImage2KHR(device, pAcquireInfo, pImageIndex);
+            if (!copied)
+            {
+                Stats.Fallback(FallbackReason.Chain);
+                return rr;
+            }
+
+            return waits.ParkAcquire(st, device, request, rr);
+        }
+
+        private bool TryResumeAcquire(GenState st, IntPtr device, in AcquireRequest request, IntPtr pImageIndex, out int result)
+        {
+            result = 0;
+            if (TakeRerun() is not AcquireCall resumed || !resumed.Matches(st, device, request))
+                return false;
+
+            result = Resume(st, resumed);
+            if (resumed.Finished && result >= 0 && result != BrovVulkConstants.VK_TIMEOUT)
+                *(uint*)pImageIndex = resumed.ImageIndex;
+            return true;
+        }
+
+        private int ParkAcquire(GenState st, IntPtr device, in AcquireRequest request, int poll)
+        {
+            if ((poll != BrovVulkConstants.VK_NOT_READY && poll != BrovVulkConstants.VK_TIMEOUT) || request.Timeout == 0 || !CanWait(1))
+                return poll;
+
+            return Park(st, new AcquireCall(st, device, request), request.Timeout, poll);
+        }
+
+        private bool IsOwned(in AcquireRequest request)
+        {
+            if (!HasOwned)
+                return false;
+
+            lock (_lock)
+                return _owned.Overlaps(request.OwnedObjects());
+        }
+
+        internal bool HasOwned => Volatile.Read(ref _ownedCount) != 0;
+
+        internal void EnterCommand(uint command) => _command = command;
+
+        internal void WaitForOwner(IntPtr handle, string type)
+        {
+            if (type is not ("VkSwapchainKHR" or "VkSemaphore" or "VkFence") || BrovVulkGenDispatch.RunsBesideAcquire.Contains(_command))
+                return;
+
+            lock (_lock)
+            {
+                while (_owned.Contains((handle, type)))
+                    Monitor.Wait(_lock);
+            }
+        }
+
+        private void DisownLocked(WaitCall call)
+        {
+            if (call.Owned == null)
+                return;
+
+            _owned.ExceptWith(call.Owned);
+            Volatile.Write(ref _ownedCount, _owned.Count);
         }
 
         internal WaitCall TakeRerun()
@@ -464,6 +683,12 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             lock (_lock)
             {
+                if (call.Owned != null && (_closed || _owned.Overlaps(call.Owned)))
+                {
+                    Stats.Fallback(_closed ? FallbackReason.Closed : FallbackReason.InUse);
+                    return poll;
+                }
+
                 WaitThread thread = ReserveThread();
                 if (thread == null)
                 {
@@ -477,6 +702,11 @@ namespace Brovan.Core.Emulation.OS.Windows
                 call.Thread = thread;
                 thread.Call = call;
                 Pin(call);
+                if (call.Owned != null)
+                {
+                    _owned.UnionWith(call.Owned);
+                    Volatile.Write(ref _ownedCount, _owned.Count);
+                }
             }
 
             _parked = call;
@@ -516,9 +746,11 @@ namespace Brovan.Core.Emulation.OS.Windows
                     return;
 
                 due = Unpin(wait);
+                DisownLocked(wait);
                 thread.Call = null;
                 wait.Thread = null;
                 _idle.Push(thread);
+                Monitor.PulseAll(_lock);
             }
 
             RunDestroys(due);
@@ -576,6 +808,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 lock (_lock)
                 {
                     due = Unpin(call);
+                    DisownLocked(call);
                     self.Call = null;
                     self.Running = false;
                     call.Thread = null;
@@ -591,15 +824,16 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         private static ulong ChunkFor(WaitCall call)
         {
+            ulong chunk = call.Owned != null ? AcquireChunkNanoseconds : ChunkNanoseconds;
             if (call.Deadline == long.MaxValue)
-                return ChunkNanoseconds;
+                return chunk;
 
             long left = call.Deadline - Stopwatch.GetTimestamp();
             if (left <= 0)
                 return 0;
 
             UInt128 ns = (UInt128)(ulong)left * 1_000_000_000 / (ulong)Stopwatch.Frequency;
-            return ns < ChunkNanoseconds ? (ulong)ns : ChunkNanoseconds;
+            return ns < chunk ? (ulong)ns : chunk;
         }
 
         private static long DeadlineAfter(ulong timeoutNs)
@@ -822,7 +1056,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             get
             {
                 lock (_lock)
-                    return _hostQueue.Count != 0 || _detachedQueue.Count != 0 || _hostIdle != _hostThreads || _detached.Count != 0;
+                    return HasRunningCall() || _detached.Count != 0;
             }
         }
 
@@ -1332,6 +1566,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             TooMany,
             Chain,
             NoThread,
+            InUse,
             HostCallsOff,
             HostNoPark,
             NoArena,

@@ -64,7 +64,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return Status;
 
             WinPendingIo Io = Instance.WinHelper.SynchronousIo(Data.File, Data.Event, Data.ApcRoutine, Data.ApcContext, Data.IoStatusBlock,
-                NotCancellable: Parked is BrovVulkParks.HostCall);
+                NotCancellable: Parked.HasResult);
             if (!Instance.WinHelper.TryRetrySyscallWhenDone(Parked.Done.Task, Io))
             {
                 GenState.Parks.Release(Parked);
@@ -307,6 +307,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         // Under BROVAN_LOCK_STATS=1 each command's hold of the device lock is counted by command.
         private int Dispatch(uint Id, GenReader CommandReader, IGuestMemory Instance)
         {
+            GenState.Parks.EnterCommand(Id);
             if (!Lock.CountsHolds)
                 return BrovVulkGenDispatch.Dispatch(Id, CommandReader, Writer, GenState, Instance);
 
