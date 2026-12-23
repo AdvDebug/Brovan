@@ -37,11 +37,16 @@ namespace Brovan.Core.Emulation.OS.Windows
             ulong ObjectAttributesPtr = Instance.WinHelper.GetArg(0);
             ulong FileInformationPtr = Instance.WinHelper.GetArg(1);
 
-            if (ObjectAttributesPtr == 0 || FileInformationPtr == 0)
-                return NTSTATUS.STATUS_INVALID_PARAMETER;
+            // WOW64 gives NT an aligned buffer of its own.
+            if (Instance.WinHelper.PointerSize == 8 && (FileInformationPtr & 7) != 0)
+                return NTSTATUS.STATUS_DATATYPE_MISALIGNMENT;
 
-            if (!Instance.IsRegionMapped(FileInformationPtr, NetworkOpen ? FileNetworkOpenInformationSize : FileBasicInformationSize))
-                return NTSTATUS.STATUS_ACCESS_VIOLATION;
+            NTSTATUS Probed = Instance.WinHelper.ProbeForWrite(FileInformationPtr, NetworkOpen ? FileNetworkOpenInformationSize : FileBasicInformationSize);
+            if (Probed != NTSTATUS.STATUS_SUCCESS)
+                return Probed;
+
+            if (ObjectAttributesPtr == 0)
+                return NTSTATUS.STATUS_INVALID_PARAMETER;
 
             if (!Instance.WinHelper.TryReadObjectAttributesName(ObjectAttributesPtr, out ulong AttributesRoot, out string Name, out string FullName, out NTSTATUS ObjectNameStatus))
                 return ObjectNameStatus;
