@@ -146,14 +146,14 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
         private readonly double StreamFramesPerSinkByte;
         private readonly int MaxTake;
         private readonly int QueueFloorBytes;
-        private readonly IAudioSink Sink;
+        private readonly AudioOutput Output;
         private readonly AudioSampleConverter Converter;
         private readonly AudioEdgeRamp Edge;
         private readonly byte[] Chunk;
 
         private volatile AudioGains Gains;
 
-        public string Backend { get; }
+        public string Backend => Output.Backend;
 
         public void SetGains(ReadOnlySpan<float> StreamGains, ReadOnlySpan<float> SessionGains) =>
             Gains = Converter.CreateGains(StreamGains, SessionGains);
@@ -167,8 +167,7 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
             SampleRate = Format.SampleRate;
             StreamFramesPerSinkByte = (double)Format.SampleRate / SinkFormat.SampleRate / SinkFormat.BlockAlign;
 
-            Sink = AudioSinkFactory.Create(SinkFormat, out string SinkBackend);
-            Backend = SinkBackend;
+            Output = new AudioOutput(SinkFormat, AudioSinkFactory.Create);
 
             int ChunkFrames = (int)Math.Clamp(Format.SampleRate * ChunkMilliseconds / 1000, 1, MaxChunkBytes / BlockAlign);
             Chunk = new byte[ChunkFrames * BlockAlign];
@@ -203,11 +202,14 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
                     if (!StreamRunning)
                     {
                         if (Edge.Sounding)
-                            Sink.Write(Edge.Leave());
+                            Output.Write(Edge.Leave());
 
                         Pause(IdleWaitMilliseconds);
                         continue;
                     }
+
+                    if (Output.ReopenIfDue())
+                        Edge.Restart();
 
                     long Written = Math.Max(0, Interlocked.CompareExchange(ref *(long*)(Base + OffClientCursor), 0, 0));
 
@@ -224,16 +226,16 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
                     int Take = (int)Math.Min(Available, MaxTake);
                     Take -= Take % BlockAlign;
 
-                    if (Take < MaxTake && Sink.QueuedBytes > QueueFloorBytes)
+                    if (Take < MaxTake && Output.QueuedBytes > QueueFloorBytes)
                     {
                         SignalPeriod();
-                        Sink.WaitForProgress(StarveWaitMilliseconds);
+                        Output.WaitForProgress(StarveWaitMilliseconds);
                         continue;
                     }
 
                     if (Take <= 0)
                     {
-                        Sink.Write(Edge.Leave());
+                        Output.Write(Edge.Leave());
                         SignalPeriod();
                         continue;
                     }
@@ -245,13 +247,13 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
                     if (Contiguous < Take)
                         new ReadOnlySpan<byte>(Base + BufferStart, Take - Contiguous).CopyTo(Chunk.AsSpan(Contiguous));
 
-                    Sink.Write(Edge.Enter(Converter.Convert(Chunk.AsSpan(0, Take), Gains)));
+                    Output.Write(Edge.Enter(Converter.Convert(Chunk.AsSpan(0, Take), Gains)));
 
                     Read += Take;
                     Interlocked.Exchange(ref *(long*)(Base + OffServerCursor), Read);
                     TransferredBytes += Take;
 
-                    long Heard = Read / BlockAlign - (long)(Sink.QueuedBytes * StreamFramesPerSinkByte);
+                    long Heard = Read / BlockAlign - (long)(Output.QueuedBytes * StreamFramesPerSinkByte);
                     Played = Math.Max(Played, Heard);
                     PublishPosition((ulong)Played, SampleRate, BlockAlign, GuestQpc());
                     SignalPeriod();
@@ -259,7 +261,7 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
             }
             finally
             {
-                Sink.Dispose();
+                Output.Dispose();
             }
         }
     }
@@ -440,6 +442,8 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
             Ramp.AsSpan(Samples.Length - Channels, Channels).CopyTo(LastFrame);
             return MemoryMarshal.AsBytes(Ramp.AsSpan(0, Samples.Length));
         }
+
+        public void Restart() => Sounding = false;
 
         public ReadOnlySpan<byte> Leave()
         {

@@ -68,10 +68,10 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                 snd_pcm_wait(Pcm, TimeoutMilliseconds);
         }
 
-        public void Write(ReadOnlySpan<byte> Samples)
+        public bool Write(ReadOnlySpan<byte> Samples)
         {
             if (Pcm == IntPtr.Zero)
-                return;
+                return false;
 
             fixed (byte* Base = Samples)
             {
@@ -80,13 +80,13 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                 {
                     nuint Frames = (nuint)((Samples.Length - Offset) / BlockAlign);
                     if (Frames == 0)
-                        return;
+                        break;
 
                     nint Written = snd_pcm_writei(Pcm, Base + Offset, Frames);
                     if (Written < 0)
                     {
                         if (snd_pcm_recover(Pcm, (int)Written, 1) < 0)
-                            return;
+                            return false;
 
                         continue;
                     }
@@ -94,6 +94,8 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                     Offset += (int)Written * BlockAlign;
                 }
             }
+
+            return true;
         }
 
         public void Dispose()

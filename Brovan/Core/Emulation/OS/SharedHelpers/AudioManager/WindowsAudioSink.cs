@@ -103,7 +103,7 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                 BufferDone.WaitOne(TimeoutMilliseconds);
         }
 
-        public void Write(ReadOnlySpan<byte> Samples)
+        public bool Write(ReadOnlySpan<byte> Samples)
         {
             int Offset = 0;
             while (Offset < Samples.Length && !Disposed)
@@ -115,11 +115,11 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                 while ((Volatile.Read(ref Header->Flags) & WhdrDone) == 0 && !Disposed)
                 {
                     if (!BufferDone.WaitOne(QueueMilliseconds * 2))
-                        return;
+                        return true;
                 }
 
                 if (Disposed)
-                    return;
+                    return true;
 
                 if ((Header->Flags & ~WhdrDone) != 0)
                     waveOutUnprepareHeader(Device, Header, (uint)sizeof(WaveHdr));
@@ -133,13 +133,15 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                 if (waveOutPrepareHeader(Device, Header, (uint)sizeof(WaveHdr)) != MmsysErrNoError
                     || waveOutWrite(Device, Header, (uint)sizeof(WaveHdr)) != MmsysErrNoError)
                 {
-                    Header->Flags = WhdrDone;
-                    return;
+                    Header->Flags |= WhdrDone;
+                    return false;
                 }
 
                 NextBuffer = (NextBuffer + 1) % BufferCount;
                 Offset += Count;
             }
+
+            return true;
         }
 
         /// <summary>

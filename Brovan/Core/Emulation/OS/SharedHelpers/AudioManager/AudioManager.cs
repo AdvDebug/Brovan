@@ -1,6 +1,7 @@
 using System;
 using System.Diagnostics;
 using System.Threading;
+using Brovan.Core.Helpers;
 
 namespace Brovan.Core.Emulation.OS.SharedHelpers
 {
@@ -9,7 +10,8 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
     /// </summary>
     public interface IAudioSink : IDisposable
     {
-        void Write(ReadOnlySpan<byte> Samples);
+        // False when the device is gone.
+        bool Write(ReadOnlySpan<byte> Samples);
 
         /// <summary>
         /// Bytes handed to the device that it has not played yet.
@@ -39,6 +41,8 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
 
         public int BytesPerSecond => (int)SampleRate * BlockAlign;
     }
+
+    internal delegate IAudioSink AudioSinkOpener(AudioSinkFormat Format, out string Backend);
 
     public static class AudioSinkFactory
     {
@@ -73,12 +77,87 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
         }
     }
 
+    internal sealed class AudioOutput : IDisposable
+    {
+        private const int SteadyMilliseconds = 1000;
+        private const int LongestRetryMilliseconds = 8000;
+
+        private readonly AudioSinkFormat Format;
+        private readonly AudioSinkOpener Open;
+        private IAudioSink Sink;
+        private long OpenedAt;
+        private long RetryAt;
+        private int RetryDelay = SteadyMilliseconds;
+
+        public AudioOutput(AudioSinkFormat Format, AudioSinkOpener Open)
+        {
+            this.Format = Format;
+            this.Open = Open;
+            OpenSink();
+        }
+
+        public string Backend { get; private set; }
+
+        public int QueuedBytes => Sink.QueuedBytes;
+
+        public void WaitForProgress(int TimeoutMilliseconds) => Sink.WaitForProgress(TimeoutMilliseconds);
+
+        public bool ReopenIfDue()
+        {
+            if (Environment.TickCount64 < RetryAt)
+                return false;
+
+            Sink.Dispose();
+            OpenSink();
+            return true;
+        }
+
+        public void Write(ReadOnlySpan<byte> Samples)
+        {
+            if (Sink.Write(Samples))
+                return;
+
+            Utils.LogError($"[Audio] The {Backend} device is gone.");
+            Sink.Dispose();
+            Sink = new SilentAudioSink(Format);
+
+            if (Environment.TickCount64 - OpenedAt < SteadyMilliseconds)
+            {
+                ScheduleRetry();
+                return;
+            }
+
+            RetryDelay = SteadyMilliseconds;
+            RetryAt = 0;
+        }
+
+        private void OpenSink()
+        {
+            Sink = Open(Format, out string Opened);
+            Backend = Opened;
+            OpenedAt = Environment.TickCount64;
+            RetryAt = long.MaxValue;
+            if (Sink is SilentAudioSink)
+                ScheduleRetry();
+        }
+
+        private void ScheduleRetry()
+        {
+            RetryAt = Environment.TickCount64 + RetryDelay;
+            RetryDelay = Math.Min(RetryDelay * 2, LongestRetryMilliseconds);
+        }
+
+        public void Dispose() => Sink.Dispose();
+    }
+
     /// <summary>
     /// Used when the host has no usable device. It still has to consume at real time, because the guest's
     /// ring only drains as fast as the sink accepts.
     /// </summary>
     internal sealed class SilentAudioSink : IAudioSink
     {
+        private const int PauseMilliseconds = 100;
+
         private readonly AudioSinkFormat Format;
         private readonly Stopwatch Elapsed = Stopwatch.StartNew();
         private long WrittenBytes;
@@ -88,14 +167,22 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
             this.Format = Format;
         }
 
-        public void Write(ReadOnlySpan<byte> Samples)
+        public bool Write(ReadOnlySpan<byte> Samples)
         {
+            if (Elapsed.ElapsedMilliseconds - WrittenBytes * 1000 / Format.BytesPerSecond > PauseMilliseconds)
+            {
+                WrittenBytes = 0;
+                Elapsed.Restart();
+            }
+
             WrittenBytes += Samples.Length;
 
             long DueMs = WrittenBytes * 1000 / Format.BytesPerSecond;
             long BehindMs = DueMs - Elapsed.ElapsedMilliseconds;
             if (BehindMs > 0)
                 Thread.Sleep((int)Math.Min(BehindMs, 100));
+
+            return true;
         }
 
         public int QueuedBytes

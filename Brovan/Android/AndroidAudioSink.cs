@@ -12,6 +12,7 @@ namespace Brovan.Android
 
         // A low latency stream opens with a queue of a few bursts, under the floor AudioStreamEngine keeps.
         private const int QueueMilliseconds = 40;
+        private const int StuckMilliseconds = 200;
 
         [DllImport("libaaudio.so")]
         private static extern int AAudio_createStreamBuilder(out IntPtr Builder);
@@ -57,6 +58,8 @@ namespace Brovan.Android
 
         private readonly int BlockAlign;
         private IntPtr Stream;
+        private long LastRead;
+        private long ProgressAt;
 
         public AndroidAudioSink(AudioSinkFormat Format)
         {
@@ -83,7 +86,11 @@ namespace Brovan.Android
             }
 
             AAudioStream_setBufferSizeInFrames(Stream, QueueFrames);
-            AAudioStream_requestStart(Stream);
+            if (AAudioStream_requestStart(Stream) != 0)
+            {
+                Dispose();
+                throw new InvalidOperationException("AAudioStream_requestStart failed.");
+            }
         }
 
         public int QueuedBytes
@@ -93,9 +100,20 @@ namespace Brovan.Android
                 if (Stream == IntPtr.Zero)
                     return 0;
 
-                long Frames = AAudioStream_getFramesWritten(Stream) - AAudioStream_getFramesRead(Stream);
+                long Read = AAudioStream_getFramesRead(Stream);
+                long Frames = AAudioStream_getFramesWritten(Stream) - Read;
                 if (Frames <= 0)
                     return 0;
+
+                // The counters of a lost stream stand still, and only a write reports the loss.
+                if (Read == LastRead && Environment.TickCount64 - ProgressAt > StuckMilliseconds)
+                    return 0;
+
+                if (Read != LastRead)
+                {
+                    LastRead = Read;
+                    ProgressAt = Environment.TickCount64;
+                }
 
                 return (int)Math.Min(Frames * BlockAlign, int.MaxValue);
             }
@@ -103,11 +121,12 @@ namespace Brovan.Android
 
         public void WaitForProgress(int TimeoutMilliseconds) => System.Threading.Thread.Sleep(TimeoutMilliseconds);
 
-        public void Write(ReadOnlySpan<byte> Samples)
+        public bool Write(ReadOnlySpan<byte> Samples)
         {
             if (Stream == IntPtr.Zero)
-                return;
+                return false;
 
+            ProgressAt = Environment.TickCount64;
             fixed (byte* Base = Samples)
             {
                 int Offset = 0;
@@ -115,15 +134,17 @@ namespace Brovan.Android
                 {
                     int Frames = (Samples.Length - Offset) / BlockAlign;
                     if (Frames == 0)
-                        return;
+                        break;
 
                     int Written = AAudioStream_write(Stream, Base + Offset, Frames, WriteTimeoutNanoseconds);
                     if (Written <= 0)
-                        return;
+                        return false;
 
                     Offset += Written * BlockAlign;
                 }
             }
+
+            return true;
         }
 
         public void Dispose()
