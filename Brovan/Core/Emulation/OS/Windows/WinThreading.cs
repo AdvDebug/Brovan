@@ -380,6 +380,8 @@ namespace Brovan.Core.Emulation.OS.Windows
         internal List<WinSentMessageReply> PendingSends { get; set; }
         internal WinSentMessageReply InnermostSend => PendingSends is { Count: > 0 } Sends && !Sends[^1].Abandoned ? Sends[^1] : null;
         internal long LastQueueRead;
+        internal bool QuitPosted;
+        internal uint QuitExitCode;
         public uint RetrySyscallNumber { get; set; }
         internal ulong RetrySyscallStack { get; set; }
         public ulong PipeWaitHandle { get; set; }

@@ -22,7 +22,9 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             if (Instance.WinHelper.GetWindow(Hwnd) is { } Window)
                 Win32kHelper.ConvertMessagePoint(Instance, Window, Message, ref LParam);
 
-            bool Success = Win32kHelper.PostMessage(Instance, Hwnd, Message, WParam, LParam);
+            bool Success = Hwnd == 0
+                ? Win32kHelper.PostThreadMessage(Instance, Instance.CurrentThread?.ThreadId ?? 0, Message, WParam, LParam)
+                : Win32kHelper.PostMessage(Instance, Hwnd, Message, WParam, LParam);
             Instance.SetLastWinError(Success ? 0u : Win32kHelper.ERROR_INVALID_WINDOW_HANDLE);
             Instance.SetBooleanSyscallReturn(Success);
             return NTSTATUS.STATUS_SUCCESS;

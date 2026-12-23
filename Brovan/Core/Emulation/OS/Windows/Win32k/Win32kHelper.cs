@@ -429,8 +429,6 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             public ulong DisplaySurfaceBitmap;
             public ulong NextDeviceContext = FirstDeviceContextHandle;
             public ulong CaptureWindow;
-            public bool QuitPosted;
-            public ulong QuitExitCode;
 
             // The pointer, its clip and its warps are in real pixels.
             public int CursorScreenX;
@@ -5590,12 +5588,41 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 State.QueuedWakeBits |= GetMessageWakeBits(Message);
         }
 
-        internal static void PostQuitMessage(BinaryEmulator Instance, ulong ExitCode)
+        internal static void PostQuitMessage(BinaryEmulator Instance, uint ExitCode)
         {
-            Win32kState State = GetState(Instance);
-            State.QuitExitCode = ExitCode;
-            State.QuitPosted = true;
+            WindowsThreadState Thread = WinEmulatedThread.GetState(Instance.CurrentThread);
+            if (Thread == null)
+                return;
+
+            Thread.QuitExitCode = ExitCode;
+            Thread.QuitPosted = true;
             Instance.WakeSignal.Bump();
+        }
+
+        private static WindowsThreadState GetQuittingThread(BinaryEmulator Instance, uint ThreadId)
+        {
+            return Instance.TryGetThread(ThreadId, out EmulatedThread Thread) && WinEmulatedThread.TryGetState(Thread) is { QuitPosted: true } State ? State : null;
+        }
+
+        // NT: no filter applies to WM_QUIT.
+        private static bool TryTakeQuit(BinaryEmulator Instance, Win32kState State, uint ThreadId, bool Remove, out Win32kMessage Message)
+        {
+            Message = default;
+            WindowsThreadState Thread = GetQuittingThread(Instance, ThreadId);
+            if (Thread == null)
+                return false;
+
+            foreach (Win32kMessage Queued in State.MessageQueue)
+            {
+                if (!Queued.IsInputQueued && !Queued.Notification && OwnedByThread(Instance, Queued, ThreadId))
+                    return false;
+            }
+
+            Message = SynthesizeMessage(Instance, State, 0, WM_QUIT, Thread.QuitExitCode, 0);
+            if (Remove)
+                Thread.QuitPosted = false;
+
+            return true;
         }
 
         internal static ulong SetTimer(BinaryEmulator Instance, ulong Hwnd, ulong Id, uint Elapse, ulong Proc)
@@ -5825,6 +5852,12 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 Position++;
             }
 
+            if ((WakeMask & QS_POSTMESSAGE) != 0 && !Found.Notification && TryTakeQuit(Instance, State, ThreadId, Remove, out Win32kMessage Quit))
+            {
+                Message = Quit;
+                return true;
+            }
+
             if (Index >= 0)
             {
                 TakeMessage(Instance, State, Index, Found, Message, Remove);
@@ -5845,14 +5878,6 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
                     return true;
                 }
-            }
-
-            if (State.QuitPosted && (WakeMask & QS_POSTMESSAGE) != 0)
-            {
-                Message = SynthesizeMessage(Instance, State, 0, WM_QUIT, State.QuitExitCode, 0);
-                if (Remove)
-                    State.QuitPosted = false;
-                return true;
             }
 
             // WM_TIMER is the lowest priority message and is synthesized, not queued.
@@ -6417,7 +6442,10 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 Queued = State.QueuedWakeBits;
             }
 
-            uint Bits = State.QuitPosted ? Queued | QS_POSTMESSAGE : Queued;
+            uint Bits = GetQuittingThread(Instance, ThreadId) != null ? Queued | QS_POSTMESSAGE : Queued;
+            if ((Bits & QS_POSTMESSAGE) != 0)
+                Bits |= QS_ALLPOSTMESSAGE;
+
             if ((WakeMask & QS_SENDMESSAGE) != 0 && HasSentMessageFor(Instance, ThreadId))
                 Bits |= QS_SENDMESSAGE;
 
@@ -11146,6 +11174,25 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                     continue;
 
                 Queue.Enqueue(Message);
+            }
+
+            State.QueuedWakeBitsValid = false;
+        }
+
+        // NT: the owner of a window that another thread destroyed still reads its posts.
+        internal static void ReleaseWindowPosts(BinaryEmulator Instance, WinWindow Window, bool OwnedHere)
+        {
+            if (!States.TryGetValue(Instance, out Win32kState State) || State.MessageQueue.Count == State.MessageQueue.InputCount)
+                return;
+
+            Win32kMessageQueue Queue = State.MessageQueue;
+            for (int Count = Queue.Count; Count > 0; Count--)
+            {
+                Win32kMessage Message = Queue.Dequeue();
+                if (Message.Hwnd != Window.Hwnd || Message.IsInputQueued)
+                    Queue.Enqueue(Message);
+                else if (!OwnedHere && !Message.Notification)
+                    Queue.Enqueue(new Win32kMessage(Message.Hwnd, Message.Message, Message.WParam, Message.LParam, Message.Time, Message.X, Message.Y, Window.OwnerThreadId));
             }
 
             State.QueuedWakeBitsValid = false;

@@ -10671,6 +10671,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             UnlinkDestroyedWindow(Window);
             Win32kHelper.ClearSendMessages(Emulator, Hwnd);
+            Win32kHelper.ReleaseWindowPosts(Emulator, Window, OwnedByCurrentThread(Window));
             Clipboard?.WindowReleased(Hwnd);
             Taskbar.WindowReleased(Hwnd);
             Win32kHelper.ForgetInputWindow(Emulator, Hwnd);

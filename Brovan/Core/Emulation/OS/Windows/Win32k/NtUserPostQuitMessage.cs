@@ -6,11 +6,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
     {
         public NTSTATUS Handle(BinaryEmulator Instance)
         {
-
-            ulong ExitCode = Instance.WinHelper.GetArg(0);
-
-            Win32kHelper.PostQuitMessage(Instance, ExitCode);
-            Instance.SetLastWinError(0);
+            Win32kHelper.PostQuitMessage(Instance, (uint)Instance.WinHelper.GetArg(0));
             Instance.SetBooleanSyscallReturn(true);
             return NTSTATUS.STATUS_SUCCESS;
         }
