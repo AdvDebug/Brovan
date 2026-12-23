@@ -361,7 +361,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             try
             {
                 PublishWorking();
-                Table.Flush();
+                Table.FlushToDisk();
             }
             finally
             {
@@ -500,7 +500,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             Table.WriteUInt32(JournalRecordField, (uint)Record);
             Table.WriteUInt64(JournalLifetimeField, Lifetime);
             Table.WriteUInt32(JournalKindField, (uint)Kind);
-            Table.Flush();
+            Table.FlushToDisk();
         }
 
         internal void EndOperation()

@@ -36,8 +36,14 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         internal void WriteBytes(int Offset, ReadOnlySpan<byte> Source) => Source.CopyTo(new Span<byte>(Base + Offset, Source.Length));
 
-        // Windows keeps mapped views coherent with each other, not with ReadFile on the same file.
-        internal void Flush() => View.Flush();
+        internal void Flush()
+        {
+            // Windows keeps mapped views coherent with each other, not with ReadFile on the same file. Linux does both.
+            if (OperatingSystem.IsWindows())
+                View.Flush();
+        }
+
+        internal void FlushToDisk() => View.Flush();
 
         private SessionMapping(FileStream Stream, MemoryMappedFile Map, MemoryMappedViewAccessor View, byte* Base, long Length)
         {
@@ -122,6 +128,10 @@ namespace Brovan.Core.Emulation.OS.Windows
             {
                 Utils.LogError($"[SessionMapping] Releasing a view failed: {Error.Message}");
             }
+
+            // .NET flushes a view that is still open.
+            if (!OperatingSystem.IsWindows())
+                View.SafeMemoryMappedViewHandle.Dispose();
 
             View.Dispose();
             Map.Dispose();
