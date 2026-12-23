@@ -704,7 +704,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             return WindowsFileStream.FromGuestPath(Value.Substring(0, Separator)).ExistsAsDirectory;
         }
 
-        private static bool IsDriveRootPath(string Path)
+        internal static bool IsDriveRootPath(string Path)
         {
             if (string.IsNullOrWhiteSpace(Path))
                 return false;

@@ -305,7 +305,8 @@ namespace Brovan.Core.Emulation.OS.Windows
             List<WinDirectoryEntry> Entries = new List<WinDirectoryEntry>();
             HashSet<string> Seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
-            if (MatchesMask(".", Mask) || MatchesMask("..", Mask))
+            // NTFS matches the mask against "." alone.
+            if (MatchesMask(".", Mask) && !NtCreateFile.IsDriveRootPath(GuestPath))
             {
                 try
                 {
@@ -316,8 +317,6 @@ namespace Brovan.Core.Emulation.OS.Windows
                     uint DirAttr = (uint)(FileAttributes.Directory);
                     foreach (string Dot in new[] { ".", ".." })
                     {
-                        if (!MatchesMask(Dot, Mask))
-                            continue;
                         Entries.Add(new WinDirectoryEntry
                         {
                             Name = Dot,
@@ -333,6 +332,8 @@ namespace Brovan.Core.Emulation.OS.Windows
                 catch { }
             }
 
+            int Dots = Entries.Count;
+
             // The overlay shadows the host directory rather than replacing it, so both have to be listed. Each volume gives its own
             // 8.3 names, and the guest knows those of the lower one.
             bool Overlaid = !string.IsNullOrEmpty(NativePath) && !string.Equals(NativePath, HostPath, StringComparison.OrdinalIgnoreCase) && Directory.Exists(NativePath);
@@ -340,9 +341,11 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (Overlaid)
                 AddDirectoryContents(Entries, Seen, NativePath, Mask, GuestPath, ShortNames: true, UpperPath: HostPath);
 
-            Entries.Sort((A, B) => string.Compare(A.Name, B.Name, StringComparison.OrdinalIgnoreCase));
+            Entries.Sort(Dots, Entries.Count - Dots, ByName);
             return Entries;
         }
+
+        private static readonly Comparer<WinDirectoryEntry> ByName = Comparer<WinDirectoryEntry>.Create((A, B) => string.Compare(A.Name, B.Name, StringComparison.OrdinalIgnoreCase));
 
         private static readonly EnumerationOptions DirectoryListing = new EnumerationOptions
         {
