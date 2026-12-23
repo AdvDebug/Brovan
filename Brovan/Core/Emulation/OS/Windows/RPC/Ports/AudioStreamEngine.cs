@@ -148,8 +148,8 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
         private readonly int QueueFloorBytes;
         private readonly IAudioSink Sink;
         private readonly AudioSampleConverter Converter;
+        private readonly AudioEdgeRamp Edge;
         private readonly byte[] Chunk;
-        private readonly byte[] Silence;
 
         private volatile AudioGains Gains;
 
@@ -174,9 +174,9 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
             Chunk = new byte[ChunkFrames * BlockAlign];
 
             int SinkChunkBytes = SinkFormat.BytesPerSecond * ChunkMilliseconds / 1000 / SinkFormat.BlockAlign * SinkFormat.BlockAlign;
-            Silence = new byte[SinkChunkBytes];
 
             Converter = new AudioSampleConverter(Format, SinkFormat, ChunkFrames);
+            Edge = new AudioEdgeRamp(SinkFormat.Channels, SinkChunkBytes, Converter.MaxOutputBytes);
             Gains = Converter.UnityGains;
 
             // A ring shorter than one chunk is legal. the buffer duration comes from the client.
@@ -202,6 +202,9 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
                 {
                     if (!StreamRunning)
                     {
+                        if (Edge.Sounding)
+                            Sink.Write(Edge.Leave());
+
                         Pause(IdleWaitMilliseconds);
                         continue;
                     }
@@ -230,7 +233,7 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
 
                     if (Take <= 0)
                     {
-                        Sink.Write(Silence);
+                        Sink.Write(Edge.Leave());
                         SignalPeriod();
                         continue;
                     }
@@ -242,7 +245,7 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
                     if (Contiguous < Take)
                         new ReadOnlySpan<byte>(Base + BufferStart, Take - Contiguous).CopyTo(Chunk.AsSpan(Contiguous));
 
-                    Sink.Write(Converter.Convert(Chunk.AsSpan(0, Take), Gains));
+                    Sink.Write(Edge.Enter(Converter.Convert(Chunk.AsSpan(0, Take), Gains)));
 
                     Read += Take;
                     Interlocked.Exchange(ref *(long*)(Base + OffServerCursor), Read);
@@ -389,6 +392,82 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
         }
     }
 
+    internal sealed class AudioEdgeRamp
+    {
+        // audiodg fades a stream in when it starts, unless the first frame is below this.
+        private const float QuietLevel = 0.005f;
+
+        private readonly float[] LastFrame;
+        private readonly float[] Ramp;
+        private readonly byte[] Silence;
+        private readonly int RampFrames;
+        private int RisenFrames;
+
+        public bool Sounding { get; private set; }
+
+        public AudioEdgeRamp(int Channels, int SilenceBytes, int MaxBlockBytes)
+        {
+            LastFrame = new float[Channels];
+            Silence = new byte[SilenceBytes];
+            RampFrames = SilenceBytes / (Channels * sizeof(float));
+            Ramp = new float[Math.Max(SilenceBytes, MaxBlockBytes) / sizeof(float)];
+        }
+
+        public ReadOnlySpan<byte> Enter(ReadOnlySpan<byte> Block)
+        {
+            ReadOnlySpan<float> Samples = MemoryMarshal.Cast<byte, float>(Block);
+            int Channels = LastFrame.Length;
+            if (Samples.Length < Channels)
+                return Block;
+
+            if (!Sounding)
+                RisenFrames = IsQuiet(Samples.Slice(0, Channels)) ? RampFrames : 0;
+
+            Sounding = true;
+            if (RisenFrames >= RampFrames)
+            {
+                Samples.Slice(Samples.Length - Channels).CopyTo(LastFrame);
+                return Block;
+            }
+
+            for (int Index = 0; Index < Samples.Length; Index += Channels)
+            {
+                float Gain = (float)Math.Min(++RisenFrames, RampFrames) / RampFrames;
+                for (int Channel = 0; Channel < Channels; Channel++)
+                    Ramp[Index + Channel] = Samples[Index + Channel] * Gain;
+            }
+
+            Ramp.AsSpan(Samples.Length - Channels, Channels).CopyTo(LastFrame);
+            return MemoryMarshal.AsBytes(Ramp.AsSpan(0, Samples.Length));
+        }
+
+        public ReadOnlySpan<byte> Leave()
+        {
+            bool Fall = Sounding && !IsQuiet(LastFrame);
+            Sounding = false;
+            if (!Fall)
+                return Silence;
+
+            int Channels = LastFrame.Length;
+            int Count = RampFrames * Channels;
+            for (int Index = 0; Index < Count; Index++)
+                Ramp[Index] = LastFrame[Index % Channels] * (RampFrames - 1 - Index / Channels) / RampFrames;
+
+            return MemoryMarshal.AsBytes(Ramp.AsSpan(0, Count));
+        }
+
+        private static bool IsQuiet(ReadOnlySpan<float> Frame)
+        {
+            foreach (float Sample in Frame)
+            {
+                if (Math.Abs(Sample) >= QuietLevel)
+                    return false;
+            }
+
+            return true;
+        }
+    }
+
     /// <summary>
     /// The mix matrix with the stream and session volumes folded in. It is never changed after it is published.
     /// </summary>
@@ -442,6 +521,8 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
 
         public AudioGains UnityGains { get; }
 
+        public int MaxOutputBytes { get; }
+
         public AudioSampleConverter(in WaveFormat Format, AudioSinkFormat SinkFormat, int MaxFrames)
         {
             SourceChannels = Format.Channels;
@@ -464,6 +545,7 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
             Step = (double)Format.SampleRate / SinkFormat.SampleRate;
             int MaxOutputFrames = (int)Math.Ceiling(MaxFrames / Step) + 2;
             Resampled = Format.SampleRate == SinkFormat.SampleRate ? null : new float[MaxOutputFrames * SinkChannels];
+            MaxOutputBytes = MaxOutputFrames * SinkFormat.BlockAlign;
         }
 
         public AudioGains CreateGains(ReadOnlySpan<float> StreamGains, ReadOnlySpan<float> SessionGains)
