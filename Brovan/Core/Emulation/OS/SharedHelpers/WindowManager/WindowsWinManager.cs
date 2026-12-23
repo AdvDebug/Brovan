@@ -23,12 +23,11 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
         private static IntPtr _metricsFont = IntPtr.Zero;
         private static IntPtr _metricsPreviousFont = IntPtr.Zero;
 
-        private static readonly Dictionary<(int Width, int ColorRef), IntPtr> _penCache = new();
-        private static readonly Dictionary<int, IntPtr> _brushCache = new();
-
         private static IntPtr _stockNullPen;
         private static IntPtr _stockNullBrush;
         private static IntPtr _stockWhiteBrush;
+        private static readonly IntPtr StockDcPen = GetStockObject(STOCK_OBJECT_DC_PEN);
+        private static readonly IntPtr StockDcBrush = GetStockObject(STOCK_OBJECT_DC_BRUSH);
 
         private static IntPtr StockNullPen
         {
@@ -61,43 +60,6 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
 
                 return _stockWhiteBrush;
             }
-        }
-
-        private static IntPtr GetOrCreatePen(int width, int colorRef)
-        {
-            width = Math.Max(width, 1);
-            (int, int) key = (width, colorRef);
-            if (_penCache.TryGetValue(key, out IntPtr pen))
-                return pen;
-
-            pen = CreatePen(PS_SOLID, width, colorRef);
-            if (pen != IntPtr.Zero)
-                _penCache[key] = pen;
-
-            return pen;
-        }
-
-        private static IntPtr GetOrCreateBrush(int colorRef)
-        {
-            if (_brushCache.TryGetValue(colorRef, out IntPtr brush))
-                return brush;
-
-            brush = CreateSolidBrush(colorRef);
-            if (brush != IntPtr.Zero)
-                _brushCache[colorRef] = brush;
-
-            return brush;
-        }
-
-        private static void DisposeCachedPensAndBrushes()
-        {
-            foreach (IntPtr pen in _penCache.Values)
-                DeleteObject(pen);
-            _penCache.Clear();
-
-            foreach (IntPtr brush in _brushCache.Values)
-                DeleteObject(brush);
-            _brushCache.Clear();
         }
 
         private readonly IntPtr _instanceHandle;
@@ -485,8 +447,6 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                 if (Windows.TryRemove(entry.Key, out WindowsWindow window))
                     window.Dispose();
             }
-
-            DisposeCachedPensAndBrushes();
         }
 
         private void RegisterWindowClass()
@@ -808,14 +768,22 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                 return;
 
             window.ApplyClip(hdc, primitive.Clip);
-            window.SelectPen(primitive.HasPen
-                ? GetOrCreatePen(primitive.Pen.Width, unchecked((int)primitive.Pen.ColorRef))
-                : StockNullPen);
+
+            // Windows limits a process to 10000 GDI objects, so colors go through DC_PEN and DC_BRUSH.
+            int penColor = unchecked((int)primitive.Pen.ColorRef);
+            IntPtr widePen = primitive.HasPen && primitive.Pen.Width > 1 ? CreatePen(PS_SOLID, primitive.Pen.Width, penColor) : IntPtr.Zero;
+            if (widePen != IntPtr.Zero)
+                window.SelectPen(widePen);
+            else if (primitive.HasPen)
+                window.SelectPenColor(penColor);
+            else
+                window.SelectPen(StockNullPen);
 
             // Blits have no guest brush, so pattern ROPs use white.
-            window.SelectBrush(primitive.HasBrush
-                ? GetOrCreateBrush(unchecked((int)primitive.Brush.ColorRef))
-                : primitive.Kind == GdiPrimitiveKind.Blit ? StockWhiteBrush : StockNullBrush);
+            if (primitive.HasBrush)
+                window.SelectBrushColor(unchecked((int)primitive.Brush.ColorRef));
+            else
+                window.SelectBrush(primitive.Kind == GdiPrimitiveKind.Blit ? StockWhiteBrush : StockNullBrush);
 
             switch (primitive.Kind)
             {
@@ -854,6 +822,12 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                     BitBlt(hdc, primitive.X1, primitive.Y1, primitive.X2 - primitive.X1, primitive.Y2 - primitive.Y1,
                         hdc, primitive.SourceX, primitive.SourceY, SRCCOPY);
                     break;
+            }
+
+            if (widePen != IntPtr.Zero)
+            {
+                window.SelectPen(StockNullPen);
+                DeleteObject(widePen);
             }
         }
 
@@ -1483,6 +1457,8 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
             private GdiClipRect[] _clip;
             private IntPtr _selectedPen;
             private IntPtr _selectedBrush;
+            private int? _penColor;
+            private int? _brushColor;
             private bool _textStateApplied;
 
             private bool _activated;
@@ -1571,6 +1547,8 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                     _clip = UnknownClip;
                     _selectedPen = IntPtr.Zero;
                     _selectedBrush = IntPtr.Zero;
+                    _penColor = null;
+                    _brushColor = null;
                     _textStateApplied = false;
                 }
 
@@ -1749,6 +1727,26 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
 
                 SelectObject(_drawDc, brush);
                 _selectedBrush = brush;
+            }
+
+            internal void SelectPenColor(int color)
+            {
+                SelectPen(StockDcPen);
+                if (_penColor == color)
+                    return;
+
+                SetDCPenColor(_drawDc, color);
+                _penColor = color;
+            }
+
+            internal void SelectBrushColor(int color)
+            {
+                SelectBrush(StockDcBrush);
+                if (_brushColor == color)
+                    return;
+
+                SetDCBrushColor(_drawDc, color);
+                _brushColor = color;
             }
 
             public string Title
@@ -3110,6 +3108,8 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
         private const int STOCK_OBJECT_NULL_BRUSH = 5;
         private const int STOCK_OBJECT_NULL_PEN = 8;
         private const int STOCK_OBJECT_DEFAULT_GUI_FONT = 17;
+        private const int STOCK_OBJECT_DC_BRUSH = 18;
+        private const int STOCK_OBJECT_DC_PEN = 19;
 
         private const int TRANSPARENT = 1;
         private const int OPAQUE = 2;
@@ -3194,8 +3194,11 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
         [DllImport("gdi32.dll", SetLastError = true)]
         private static extern IntPtr CreatePen(int fnPenStyle, int nWidth, int crColor);
 
-        [DllImport("gdi32.dll", SetLastError = true)]
-        private static extern IntPtr CreateSolidBrush(int crColor);
+        [DllImport("gdi32.dll")]
+        private static extern int SetDCPenColor(IntPtr hdc, int crColor);
+
+        [DllImport("gdi32.dll")]
+        private static extern int SetDCBrushColor(IntPtr hdc, int crColor);
 
         private const int FaceNameChars = 32;
 
