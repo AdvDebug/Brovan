@@ -334,7 +334,11 @@ namespace Brovan.Core.Emulation
                     allocation.AliasPages++;
 
                 if (_mappedPages.TryGetValue(guest, out GuestPage previous))
+                {
+                    if (GuestPagePermissions.RemovesAccess(previous.Permissions, perm))
+                        accessRemoved |= _paging.SetLeaf(guest, perm);
                     _pageBackings.ReleasePage(guest, previous, false);
+                }
 
                 SetGuestPage(guest, new GuestPage
                 {
@@ -343,12 +347,11 @@ namespace Brovan.Core.Emulation
                     IsAlias = true,
                     Permissions = perm,
                 });
-                accessRemoved |= _paging.SetLeaf(guest, perm);
             }
 
             if (accessRemoved)
                 _gate.ShootDownGuestTlbs();
-            RebuildMappings();
+            RebuildAndShowMappedPages(address, address + size);
             FreeReleasedBackings();
             _error = KvmErrors.Ok;
             return true;
@@ -459,10 +462,9 @@ namespace Brovan.Core.Emulation
                         WriteRetained = revived && InstalledWritableAt(guest, pageHost),
                     };
                     SetGuestPage(guest, page);
-                    _paging.SetLeaf(guest, perm);
                 }
 
-                RebuildMappings();
+                RebuildAndShowMappedPages(address, address + size);
                 if (perm != GuestPagePermission.None)
                     PopulateRange(address, size, host);
                 _error = KvmErrors.Ok;
@@ -482,7 +484,7 @@ namespace Brovan.Core.Emulation
                     {
                         if (accessRemoved)
                             _gate.ShootDownGuestTlbs();
-                        RebuildMappings();
+                        RebuildAndShowMappedPages(address, guest);
                         _error = KvmErrors.NoMemory;
                         return false;
                     }
@@ -510,12 +512,13 @@ namespace Brovan.Core.Emulation
                 else
                     _paging.ReplacePage(guest, page);
                 MarkSpanDirty(guest, KvmConstants.PageSize);
-                accessRemoved |= _paging.SetLeaf(guest, perm);
+                if (current != null && GuestPagePermissions.RemovesAccess(current.Permissions, perm))
+                    accessRemoved |= _paging.SetLeaf(guest, perm);
             }
 
             if (accessRemoved)
                 _gate.ShootDownGuestTlbs();
-            RebuildMappings();
+            RebuildAndShowMappedPages(address, address + size);
             _error = KvmErrors.Ok;
             return true;
         }
@@ -618,6 +621,8 @@ namespace Brovan.Core.Emulation
             bool writable = (perm & GuestPagePermission.Write) != 0;
             bool accessRemoved = false;
             bool writeAdded = false;
+            ulong grantStart = ulong.MaxValue;
+            ulong grantEnd = 0;
 
             for (ulong off = 0; off < size; off += KvmConstants.PageSize)
             {
@@ -636,13 +641,20 @@ namespace Brovan.Core.Emulation
                 if (wasWritable == writable && (old == GuestPagePermission.None) == (perm == GuestPagePermission.None))
                     continue;
 
-                accessRemoved |= _paging.SetLeaf(guest, perm);
-                writeAdded |= old != GuestPagePermission.None && writable;
+                if (GuestPagePermissions.RemovesAccess(old, perm))
+                {
+                    accessRemoved |= _paging.SetLeaf(guest, perm);
+                    continue;
+                }
+
+                grantStart = Math.Min(grantStart, guest);
+                grantEnd = guest + KvmConstants.PageSize;
+                writeAdded |= old != GuestPagePermission.None;
             }
 
             if (accessRemoved)
                 _gate.ShootDownGuestTlbs();
-            RebuildMappings();
+            RebuildAndShowMappedPages(grantStart, grantEnd);
 
             // Granting write needs no shootdown. A stale read-only entry costs one retried fault.
             if (!accessRemoved && writeAdded)
@@ -650,6 +662,18 @@ namespace Brovan.Core.Emulation
 
             _error = KvmErrors.Ok;
             return true;
+        }
+
+        // An entry that grants access, or a table on its way, has to find its memslot in place.
+        private void RebuildAndShowMappedPages(ulong start, ulong end)
+        {
+            _paging.EnsureLeafTables(start, end);
+            RebuildMappings();
+            for (ulong guest = start; guest < end; guest += KvmConstants.PageSize)
+            {
+                if (_mappedPages.TryGetValue(guest, out GuestPage page))
+                    _paging.SetLeaf(guest, page.Permissions);
+            }
         }
 
         // A memslot stays writable once write is granted and the guest PTE holds the current write bit.
@@ -2843,8 +2867,7 @@ namespace Brovan.Core.Emulation
             return index > 0 ? index - 1 : 0;
         }
 
-        // A slot whose pages still map as installed stays as it is. Replacing it unmaps it for a moment, and
-        // a processor delivering an exception in that moment cannot recover. Slots merge only when they run out.
+        // Replacing a slot stops the processors and drops its second level entries, so slots merge only when they run out.
         private void MarkIntactSlots(ulong spanStart, ulong spanEnd)
         {
             _keptSlotStarts.Clear();
@@ -2963,34 +2986,58 @@ namespace Brovan.Core.Emulation
             }
 
             _staleSlotKeys.Clear();
-            _deletedSlotRanges.Clear();
             foreach (KeyValuePair<ulong, InstalledSlot> kv in _activeSlots)
-            {
-                if (!_desiredSlots.TryGetValue(kv.Key, out InstalledSlot want)
-                    || want.Size != kv.Value.Size
-                    || want.Host != kv.Value.Host
-                    || want.Flags != kv.Value.Flags)
-                {
-                    if (!DeleteMemslot(kv.Value.Id))
-                        _stillMappedBacking.Add(kv.Value);
-                    _staleSlotKeys.Add(kv.Key);
-                    _deletedSlotRanges.Add(new DirtyRange { Start = kv.Key, End = kv.Key + kv.Value.Size });
-                }
-                else
-                {
-                    _desiredSlots.Remove(kv.Key);
-                }
-            }
+                KeepOrRetireSlot(kv.Key, kv.Value);
+            ReplaceStaleSlots();
+        }
+
+        private void KeepOrRetireSlot(ulong start, InstalledSlot active)
+        {
+            if (_desiredSlots.TryGetValue(start, out InstalledSlot want)
+                && want.Size == active.Size
+                && want.Host == active.Host
+                && want.Flags == active.Flags)
+                _desiredSlots.Remove(start);
+            else
+                _staleSlotKeys.Add(start);
+        }
+
+        private void ReplaceStaleSlots()
+        {
+            _deletedSlotRanges.Clear();
             for (int i = 0; i < _staleSlotKeys.Count; i++)
-                _activeSlots.Remove(_staleSlotKeys[i]);
+                _deletedSlotRanges.Add(new DirtyRange { Start = _staleSlotKeys[i], End = _staleSlotKeys[i] + _activeSlots[_staleSlotKeys[i]].Size });
+
+            // KVM emulates an access to a page without a slot, and splits a locked one into a read and a write.
+            using (AnyDesiredSlotWasLive() ? _gate.HoldProcessorsOutOfGuest(null) : default)
+            {
+                for (int i = 0; i < _staleSlotKeys.Count; i++)
+                {
+                    InstalledSlot stale = _activeSlots[_staleSlotKeys[i]];
+                    if (!DeleteMemslot(stale.Id))
+                        _stillMappedBacking.Add(stale);
+                    RemoveActiveSlot(_staleSlotKeys[i]);
+                }
+
+                foreach (KeyValuePair<ulong, InstalledSlot> kv in _desiredSlots)
+                    AddActiveSlot(kv.Key, InstallSlot(kv.Key, kv.Value));
+            }
 
             foreach (KeyValuePair<ulong, InstalledSlot> kv in _desiredSlots)
-                _activeSlots[kv.Key] = InstallSlot(kv.Key, kv.Value, WasSlotLive(kv.Key));
+            {
+                if (WasSlotLive(kv.Key, kv.Value.Size))
+                    PopulateResidentRange(kv.Key, kv.Value.Size, kv.Value.Host);
+            }
+        }
 
-            _activeSlotStarts.Clear();
-            foreach (KeyValuePair<ulong, InstalledSlot> kv in _activeSlots)
-                _activeSlotStarts.Add(kv.Key);
-            _activeSlotStarts.Sort();
+        private bool AnyDesiredSlotWasLive()
+        {
+            foreach (KeyValuePair<ulong, InstalledSlot> kv in _desiredSlots)
+            {
+                if (WasSlotLive(kv.Key, kv.Value.Size))
+                    return true;
+            }
+            return false;
         }
 
         private void RebuildMappingsIncremental(ulong spanStart, ulong spanEnd)
@@ -3014,7 +3061,6 @@ namespace Brovan.Core.Emulation
             BuildDesiredSlotsForSpan(spanStart, spanEnd);
 
             _staleSlotKeys.Clear();
-            _deletedSlotRanges.Clear();
             firstIndex = FirstActiveSlotIndexAtOrBefore(spanStart);
             for (int i = firstIndex; i < _activeSlotStarts.Count; i++)
             {
@@ -3024,27 +3070,9 @@ namespace Brovan.Core.Emulation
                 InstalledSlot active = _activeSlots[start];
                 if (start + active.Size <= spanStart) continue;
 
-                if (!_desiredSlots.TryGetValue(start, out InstalledSlot want)
-                    || want.Size != active.Size
-                    || want.Host != active.Host
-                    || want.Flags != active.Flags)
-                {
-                    if (!DeleteMemslot(active.Id))
-                        _stillMappedBacking.Add(active);
-                    _staleSlotKeys.Add(start);
-                    _deletedSlotRanges.Add(new DirtyRange { Start = start, End = start + active.Size });
-                }
-                else
-                {
-                    _desiredSlots.Remove(start);
-                }
+                KeepOrRetireSlot(start, active);
             }
-
-            for (int i = 0; i < _staleSlotKeys.Count; i++)
-                RemoveActiveSlot(_staleSlotKeys[i]);
-
-            foreach (KeyValuePair<ulong, InstalledSlot> kv in _desiredSlots)
-                AddActiveSlot(kv.Key, InstallSlot(kv.Key, kv.Value, WasSlotLive(kv.Key)));
+            ReplaceStaleSlots();
         }
 
         // KVM cannot delete part of a slot. A changed slot is deleted and its clean parts are installed again.
@@ -3053,7 +3081,6 @@ namespace Brovan.Core.Emulation
             _desiredSlots.Clear();
             _keptSlotStarts.Clear();
             _staleSlotKeys.Clear();
-            _deletedSlotRanges.Clear();
 
             for (int r = 0; r < _dirtyRanges.Count; r++)
             {
@@ -3081,18 +3108,7 @@ namespace Brovan.Core.Emulation
             for (int r = 0; r < _dirtyRanges.Count; r++)
                 BuildDesiredSlotsForSpan(_dirtyRanges[r].Start, _dirtyRanges[r].End);
 
-            for (int i = 0; i < _staleSlotKeys.Count; i++)
-            {
-                ulong start = _staleSlotKeys[i];
-                InstalledSlot stale = _activeSlots[start];
-                if (!DeleteMemslot(stale.Id))
-                    _stillMappedBacking.Add(stale);
-                _deletedSlotRanges.Add(new DirtyRange { Start = start, End = start + stale.Size });
-                RemoveActiveSlot(start);
-            }
-
-            foreach (KeyValuePair<ulong, InstalledSlot> kv in _desiredSlots)
-                AddActiveSlot(kv.Key, InstallSlot(kv.Key, kv.Value, WasSlotLive(kv.Key)));
+            ReplaceStaleSlots();
         }
 
         private bool OverlapsDirtyRangeBefore(int index, ulong start, ulong end)
@@ -3208,22 +3224,20 @@ namespace Brovan.Core.Emulation
             Flags = KvmConstants.MemSlotReadOnly,
         };
 
-        private bool WasSlotLive(ulong start)
+        private bool WasSlotLive(ulong start, ulong size)
         {
             for (int i = 0; i < _deletedSlotRanges.Count; i++)
             {
-                if (start >= _deletedSlotRanges[i].Start && start < _deletedSlotRanges[i].End)
+                if (start < _deletedSlotRanges[i].End && _deletedSlotRanges[i].Start < start + size)
                     return true;
             }
             return false;
         }
 
-        private InstalledSlot InstallSlot(ulong guestAddress, InstalledSlot want, bool overLiveRange = false)
+        private InstalledSlot InstallSlot(ulong guestAddress, InstalledSlot want)
         {
             int slot = AllocateSlotId();
             SetMemslot(slot, guestAddress, want.Size, want.Host, want.Flags);
-            if (overLiveRange)
-                PopulateResidentRange(guestAddress, want.Size, want.Host);
             return new InstalledSlot
             {
                 Id = slot,

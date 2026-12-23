@@ -158,6 +158,13 @@ namespace Brovan.Core.Emulation
             return GuestPageEntries.RemovesAccess(old, entry);
         }
 
+        public void EnsureLeafTables(ulong start, ulong end)
+        {
+            const ulong tableSpan = 1UL << 21;
+            for (ulong address = start & ~(tableSpan - 1); address < end; address += tableSpan)
+                EnsureChildTable(EnsureDirectoryTable(address), Index(address, 21));
+        }
+
         public ulong EnsureDirectoryTable(ulong address)
             => EnsureChildTable(EnsureChildTable(Root, Index(address, 39)), Index(address, 30));
 

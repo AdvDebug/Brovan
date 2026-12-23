@@ -231,8 +231,8 @@ namespace Brovan.Core.Emulation
             }
         }
 
-        // The mapping lock keeps out host writes to shared mappings. It is taken after the processors left, because one of
-        // them can need it to leave.
+        // The mapping lock keeps out host writes to shared mappings. It is taken after the processors left, because on
+        // Unicorn and FEX one of them can need it to leave.
         public ProcessorHold HoldProcessorsOutOfGuest(RankedLock? mappingLock)
         {
             lock (_holdSync)

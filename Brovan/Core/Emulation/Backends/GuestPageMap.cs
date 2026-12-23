@@ -65,6 +65,10 @@ namespace Brovan.Core.Emulation
             if ((permission & GuestPagePermission.Execute) != 0) protection |= MemoryProtection.Execute;
             return protection;
         }
+
+        public static bool RemovesAccess(GuestPagePermission old, GuestPagePermission next)
+            => old != GuestPagePermission.None
+               && (next == GuestPagePermission.None || (old & ~next & GuestPagePermission.Write) != 0);
     }
 
     internal sealed class GuestPageMap
