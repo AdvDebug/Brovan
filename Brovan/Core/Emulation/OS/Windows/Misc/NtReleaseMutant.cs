@@ -54,30 +54,36 @@ namespace Brovan.Core.Emulation.OS.Windows
                     return Status;
                 });
 
-            uint CurrentThreadId = (uint)Instance.CurrentThreadId;
-            int PreviousCount;
-            using (Mutex.EnterStateScope())
-            {
-                // The mutex moved to the home after the call resolved it. The call starts again and finds the proxy.
-                if (Mutex.IsMoved)
-                    return Instance.WinHelper.TryRetrySyscallAfterSlice(0) ? NTSTATUS.STATUS_PENDING : NTSTATUS.STATUS_UNSUCCESSFUL;
+            NTSTATUS Status = Release(Mutex, (uint)Instance.CurrentThreadId, out int PreviousCount);
 
-                if (Mutex.OwnerThreadId != CurrentThreadId || Mutex.RecursionCount <= 0)
-                    return NTSTATUS.STATUS_MUTANT_NOT_OWNED;
-
-                PreviousCount = Mutex.SignalState;
-                Mutex.RecursionCount--;
-                if (Mutex.RecursionCount == 0)
-                {
-                    Mutex.OwnerThreadId = 0;
-                    Mutex.Signaled = true;
-                    Mutex.Abandoned = false;
-                }
-            }
+            // The mutex moved to the home after the call resolved it. The call starts again and finds the proxy.
+            if (Status == NTSTATUS.STATUS_RETRY)
+                return Instance.WinHelper.TryRetrySyscallAfterSlice(0) ? NTSTATUS.STATUS_PENDING : NTSTATUS.STATUS_UNSUCCESSFUL;
 
             // NT ignores a fault on this write once the mutant has changed.
-            if (PreviousCountPtr != 0)
+            if (Status == NTSTATUS.STATUS_SUCCESS && PreviousCountPtr != 0)
                 Instance._emulator.WriteMemory(PreviousCountPtr, PreviousCount);
+
+            return Status;
+        }
+
+        internal static NTSTATUS Release(WinMutex Mutex, uint ThreadId, out int PreviousCount)
+        {
+            using RankedLock.Scope StateScope = Mutex.EnterStateScope();
+            PreviousCount = Mutex.SignalState;
+            if (Mutex.IsMoved)
+                return NTSTATUS.STATUS_RETRY;
+
+            if (Mutex.OwnerThreadId != ThreadId || Mutex.RecursionCount <= 0)
+                return Mutex.Abandoned ? NTSTATUS.STATUS_ABANDONED : NTSTATUS.STATUS_MUTANT_NOT_OWNED;
+
+            Mutex.RecursionCount--;
+            if (Mutex.RecursionCount == 0)
+            {
+                Mutex.OwnerThreadId = 0;
+                Mutex.Signaled = true;
+                Mutex.Abandoned = false;
+            }
 
             return NTSTATUS.STATUS_SUCCESS;
         }

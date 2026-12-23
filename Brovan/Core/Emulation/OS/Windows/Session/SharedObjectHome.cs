@@ -63,7 +63,8 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         internal static bool Serves(SessionOperation Operation)
             => (Operation >= SessionOperation.ObjectCreateOrOpen && Operation <= SessionOperation.ObjectEndPackets)
-                || (Operation >= SessionOperation.ObjectReleaseSemaphore && Operation <= SessionOperation.ObjectDropEvent);
+                || (Operation >= SessionOperation.ObjectReleaseSemaphore && Operation <= SessionOperation.ObjectDropEvent)
+                || Operation == SessionOperation.ObjectPulseEvent;
 
         // Without the session lock. The generation read twice rejects a word that changed under the read.
         internal static bool TryReadHome(out MemberIncarnation Home, out uint ProcessId, out uint State, out ulong Generation)
@@ -604,8 +605,11 @@ namespace Brovan.Core.Emulation.OS.Windows
                 // The result is the state before the request, which NtSetEvent and NtResetEvent report.
                 case SessionOperation.ObjectSetEvent:
                 case SessionOperation.ObjectResetEvent:
+                case SessionOperation.ObjectPulseEvent:
                 {
-                    NTSTATUS Status = Table.SetEvent(Sender, Id, Generation, Operation == SessionOperation.ObjectSetEvent, out bool Previous);
+                    NTSTATUS Status = Table.SetEvent(Sender, Id, Generation, Operation != SessionOperation.ObjectResetEvent, out bool Previous);
+                    if (Operation == SessionOperation.ObjectPulseEvent && Status == NTSTATUS.STATUS_SUCCESS)
+                        Table.SetEvent(Sender, Id, Generation, false, out _);
                     Result = Previous ? 1UL : 0UL;
                     return Status;
                 }

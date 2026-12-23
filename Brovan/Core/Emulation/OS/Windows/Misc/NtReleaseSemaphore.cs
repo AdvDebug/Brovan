@@ -54,24 +54,33 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (Semaphore.Shared is SharedEventKey Shared)
                 return SharedObjectClient.ReleaseSemaphore(Instance, Shared, ReleaseCount, PreviousCountPtr);
 
-            int PreviousCount;
-            using (Semaphore.EnterStateScope())
-            {
-                if (Semaphore.CurrentCount + Semaphore.ReservedCount > Semaphore.MaximumCount - ReleaseCount)
-                    return NTSTATUS.STATUS_SEMAPHORE_LIMIT_EXCEEDED;
-
-                PreviousCount = Semaphore.CurrentCount;
-                Semaphore.CurrentCount += ReleaseCount;
-            }
+            NTSTATUS Status = Release(Semaphore, ReleaseCount, out int PreviousCount);
+            if (Status != NTSTATUS.STATUS_SUCCESS)
+                return Status;
 
             // NT ignores a fault on this write once the count has changed.
             if (PreviousCountPtr != 0)
                 Instance._emulator.WriteMemory(PreviousCountPtr, PreviousCount);
 
+            WakeWaiters(Instance, Semaphore, PreviousCount);
+            return NTSTATUS.STATUS_SUCCESS;
+        }
+
+        internal static NTSTATUS Release(WinSemaphore Semaphore, int ReleaseCount, out int PreviousCount)
+        {
+            using RankedLock.Scope StateScope = Semaphore.EnterStateScope();
+            PreviousCount = Semaphore.CurrentCount;
+            if (Semaphore.CurrentCount + Semaphore.ReservedCount > Semaphore.MaximumCount - ReleaseCount)
+                return NTSTATUS.STATUS_SEMAPHORE_LIMIT_EXCEEDED;
+
+            Semaphore.CurrentCount += ReleaseCount;
+            return NTSTATUS.STATUS_SUCCESS;
+        }
+
+        internal static void WakeWaiters(BinaryEmulator Instance, WinSemaphore Semaphore, int PreviousCount)
+        {
             if (PreviousCount == 0 && Semaphore.CurrentCount > 0 && Instance.WakeWaitersForObject(Semaphore))
                 Instance.LimitSliceAfterWake();
-
-            return NTSTATUS.STATUS_SUCCESS;
         }
     }
 }

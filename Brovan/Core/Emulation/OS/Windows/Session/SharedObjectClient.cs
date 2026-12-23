@@ -413,8 +413,13 @@ namespace Brovan.Core.Emulation.OS.Windows
             => RemoteCalls.Start(Instance, new SharedObjectCall(Operation, (uint)Proxy.RecordId, Proxy.RecordGeneration, Request(Instance, 0, out _), OutputBytes, Done));
 
         internal static NTSTATUS SetEvent(BinaryEmulator Instance, SharedEventKey Key, bool Signaled, ulong PreviousStatePtr)
-            => RemoteCalls.Start(Instance, new SharedObjectCall(Signaled ? SessionOperation.ObjectSetEvent : SessionOperation.ObjectResetEvent,
-                (uint)Key.RecordId, Key.RecordGeneration, Request(Instance, 0, out _), 0, (Instance, Call, Status, Result, _) =>
+            => ChangeEvent(Instance, Key, Signaled ? SessionOperation.ObjectSetEvent : SessionOperation.ObjectResetEvent, PreviousStatePtr);
+
+        internal static NTSTATUS PulseEvent(BinaryEmulator Instance, SharedEventKey Key, ulong PreviousStatePtr)
+            => ChangeEvent(Instance, Key, SessionOperation.ObjectPulseEvent, PreviousStatePtr);
+
+        private static NTSTATUS ChangeEvent(BinaryEmulator Instance, SharedEventKey Key, SessionOperation Operation, ulong PreviousStatePtr)
+            => RemoteCalls.Start(Instance, new SharedObjectCall(Operation, (uint)Key.RecordId, Key.RecordGeneration, Request(Instance, 0, out _), 0, (Instance, Call, Status, Result, _) =>
                 {
                     // NT ignores a fault on this write once the event has changed.
                     if (Status == NTSTATUS.STATUS_SUCCESS && PreviousStatePtr != 0 && !Call.CallerGone)

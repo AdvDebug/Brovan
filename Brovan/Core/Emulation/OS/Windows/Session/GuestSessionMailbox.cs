@@ -57,6 +57,8 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         QueryWindowArea = 44,
         DrawWindow = 45,
+
+        ObjectPulseEvent = 46,
     }
 
     internal enum MailboxOutcome

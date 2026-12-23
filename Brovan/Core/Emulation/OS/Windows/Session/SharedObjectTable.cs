@@ -1039,7 +1039,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return NTSTATUS.STATUS_INVALID_HANDLE;
 
             if (Found.Recursion <= 0 || !IsOwner(Found, Caller))
-                return NTSTATUS.STATUS_MUTANT_NOT_OWNED;
+                return Found.Abandoned ? NTSTATUS.STATUS_ABANDONED : NTSTATUS.STATUS_MUTANT_NOT_OWNED;
 
             PreviousCount = SignalState(Found);
             if (--Found.Recursion == 0)
