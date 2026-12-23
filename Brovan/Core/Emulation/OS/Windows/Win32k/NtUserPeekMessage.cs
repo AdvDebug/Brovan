@@ -8,7 +8,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         {
 
             ulong MessagePtr = Instance.WinHelper.GetArg(0);
-            ulong HwndFilter = Instance.WinHelper.GetArg(1);
+            ulong Hwnd = Instance.WinHelper.GetArg(1);
             uint MinMessage = (uint)Instance.WinHelper.GetArg(2);
             uint MaxMessage = (uint)Instance.WinHelper.GetArg(3);
             uint Flags = (uint)Instance.WinHelper.GetArg(4);
@@ -20,7 +20,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             if (Reader != null)
                 Reader.LastQueueRead = Instance.EmulatedTickCount64;
 
-            if (!Win32kHelper.IsKnownWindow(Instance, HwndFilter))
+            if (!Win32kHelper.TryGetWindowFilter(Instance, Hwnd, out ulong HwndFilter))
                 return Win32kHelper.FailWithError(Instance, Win32kHelper.ERROR_INVALID_WINDOW_HANDLE);
 
             Win32kHelper.DrainHostEvents(Instance);

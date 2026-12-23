@@ -1444,9 +1444,32 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             State.Track.Settle(Instance);
         }
 
-        internal static bool IsKnownWindow(BinaryEmulator Instance, ulong Hwnd)
+        private const ulong NoWindowFilter = 1;
+
+        internal static bool TryGetWindowFilter(BinaryEmulator Instance, ulong Hwnd, out ulong Filter)
         {
-            return Hwnd == 0 || Instance.WinHelper.GetWindow(Hwnd) != null;
+            // NT: (HWND)-1 and its 16-bit form.
+            bool NoWindow = Hwnd == 0xFFFF || Hwnd == (Instance.WinHelper.PointerSize == 8 ? ulong.MaxValue : uint.MaxValue);
+            Filter = NoWindow ? NoWindowFilter : Hwnd;
+            return NoWindow || Hwnd == 0 || Instance.WinHelper.GetWindow(Hwnd) != null;
+        }
+
+        private static bool PassesWindowFilter(Dictionary<ulong, WinWindow> Windows, ulong Hwnd, ulong Filter)
+        {
+            if (Filter == 0 || Hwnd == Filter)
+                return true;
+
+            if (Filter == NoWindowFilter)
+                return Hwnd == 0;
+
+            for (int Depth = 0; Depth < MaxWindowTreeDepth && Windows.TryGetValue(Hwnd, out WinWindow Window) && Window != null && IsChild(Window); Depth++)
+            {
+                Hwnd = Window.ParentHwnd;
+                if (Hwnd == Filter)
+                    return true;
+            }
+
+            return false;
         }
 
         internal static NTSTATUS GetWindowDeviceContext(BinaryEmulator Instance, ulong Hwnd, bool WindowDc, bool FromCache)
@@ -5708,7 +5731,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         // A deadline for a timer the caller cannot consume parks it on an expiry it never clears.
         internal static long GetNextTimerDue(BinaryEmulator Instance, ulong HwndFilter, uint ThreadId, uint MinMessage, uint MaxMessage)
         {
-            if (!MessageInFilter(WM_TIMER, MinMessage, MaxMessage))
+            if (HwndFilter == NoWindowFilter || !MessageInFilter(WM_TIMER, MinMessage, MaxMessage))
                 return -1;
 
             return GetNextTimerDue(GetState(Instance).Timers, Instance.WinHelper.WinWindows, HwndFilter, ThreadId);
@@ -5728,7 +5751,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 }
 
                 i++;
-                if (HwndFilter != 0 && Timer.Hwnd != HwndFilter)
+                if (!PassesWindowFilter(Windows, Timer.Hwnd, HwndFilter))
                     continue;
 
                 if (!TimerOwnedByThread(Timer, Window, ThreadId))
@@ -5783,7 +5806,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
         private static Win32kTimer FindDueTimer(BinaryEmulator Instance, Win32kState State, ulong HwndFilter, uint ThreadId)
         {
-            if (State.Timers.Count == 0)
+            if (State.Timers.Count == 0 || HwndFilter == NoWindowFilter)
                 return null;
 
             return FindDueTimer(State.Timers, Instance.WinHelper.WinWindows, HwndFilter, ThreadId, Instance.EmulatedTickCount64);
@@ -5806,7 +5829,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 if (Timer.Due > Now)
                     continue;
 
-                if (HwndFilter != 0 && Timer.Hwnd != HwndFilter)
+                if (!PassesWindowFilter(Windows, Timer.Hwnd, HwndFilter))
                     continue;
 
                 if (!TimerOwnedByThread(Timer, Window, ThreadId))
@@ -6224,19 +6247,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             ulong Locked = GetState(Instance).UpdateLockWindow;
             WinWindow Found = FindDirtyWindowAmong(Instance, Instance.WinHelper.TopLevelWindows, true, ThreadId, Locked, 0);
 
-            if (Found == null || HwndFilter == 0 || Found.Hwnd == HwndFilter)
-                return Found;
-
-
-            for (WinWindow Window = Found; Window != null && IsChild(Window);)
-            {
-                if (Window.ParentHwnd == HwndFilter)
-                    return Found;
-
-                Window = Instance.WinHelper.GetWindow(Window.ParentHwnd);
-            }
-
-            return null;
+            return Found != null && PassesWindowFilter(Instance.WinHelper.WinWindows, Found.Hwnd, HwndFilter) ? Found : null;
         }
 
         // win32kfull!xxxInternalDoPaint. Another thread's window is skipped but not its children, and a transparent
@@ -11070,7 +11081,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
         private static bool MatchesFilter(BinaryEmulator Instance, Win32kMessage Message, ulong HwndFilter, uint MinMessage, uint MaxMessage, uint ThreadId)
         {
-            if (HwndFilter != 0 && Message.Hwnd != HwndFilter)
+            if (!PassesWindowFilter(Instance.WinHelper.WinWindows, Message.Hwnd, HwndFilter))
                 return false;
 
             if (!OwnedByThread(Instance, Message, ThreadId))
