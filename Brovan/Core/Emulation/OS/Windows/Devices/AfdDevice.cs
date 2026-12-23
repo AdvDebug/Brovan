@@ -585,8 +585,10 @@ namespace Brovan.Core.Emulation.OS.Windows
                 Accepted = Socket.Accept();
                 From = Accepted.RemoteEndPoint;
             }
-            catch
+            catch (Exception Ex)
             {
+                if (Ex is not SocketException)
+                    Utils.LogError($"AFD accept failed on the host: {Ex.Message}");
                 Accepted?.Dispose();
                 Accepted = null;
                 return false;
@@ -666,8 +668,9 @@ namespace Brovan.Core.Emulation.OS.Windows
             {
                 return MapSocketError(Ex.SocketErrorCode);
             }
-            catch
+            catch (Exception Ex)
             {
+                Utils.LogError($"AFD bind failed on the host: {Ex.Message}");
                 return NTSTATUS.STATUS_UNSUCCESSFUL;
             }
         }
@@ -705,8 +708,10 @@ namespace Brovan.Core.Emulation.OS.Windows
             {
                 _socket.Listen(Backlog);
             }
-            catch
+            catch (Exception Ex)
             {
+                if (Ex is not SocketException)
+                    Utils.LogError($"AFD listen failed on the host: {Ex.Message}");
                 return NTSTATUS.STATUS_INVALID_PARAMETER;
             }
 
@@ -1667,8 +1672,9 @@ namespace Brovan.Core.Emulation.OS.Windows
                 Data.Information = (ulong)SockAddr.Length;
                 return NTSTATUS.STATUS_SUCCESS;
             }
-            catch
+            catch (Exception Ex)
             {
+                Utils.LogError($"AFD address query failed on the host: {Ex.Message}");
                 return NTSTATUS.STATUS_UNSUCCESSFUL;
             }
         }
@@ -2282,8 +2288,9 @@ namespace Brovan.Core.Emulation.OS.Windows
                     _ => ReportUnmodeled(Instance, Request)
                 };
             }
-            catch
+            catch (Exception Ex)
             {
+                Utils.LogError($"AFD request 0x{Request:X} failed on the host: {Ex.Message}");
                 return NTSTATUS.STATUS_UNSUCCESSFUL;
             }
         }
