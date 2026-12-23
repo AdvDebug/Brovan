@@ -189,7 +189,7 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
         {
             byte* Base = (byte*)Block;
 
-            // The guest maps the control block writable, so the cursor is published there, never read back.
+            // The guest maps the control block writable, so a cursor read back only says whether it still is the published one.
             long Read = 0;
             long Played = 0;
 
@@ -214,9 +214,9 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
                     long Written = Math.Max(0, Interlocked.CompareExchange(ref *(long*)(Base + OffClientCursor), 0, 0));
 
                     // IAudioClient::Reset zeroes both cursors client side and tells the server nothing.
-                    if (Written < Read)
+                    if (Written < Read || Interlocked.Read(ref *(long*)(Base + OffServerCursor)) != Read)
                     {
-                        Read = Written;
+                        Read = 0;
                         Played = 0;
                         Interlocked.Exchange(ref *(long*)(Base + OffServerCursor), Read);
                     }
@@ -249,8 +249,9 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
 
                     Output.Write(Edge.Enter(Converter.Convert(Chunk.AsSpan(0, Take), Gains)));
 
+                    // A reset during the write stays visible to the next round.
+                    Interlocked.CompareExchange(ref *(long*)(Base + OffServerCursor), Read + Take, Read);
                     Read += Take;
-                    Interlocked.Exchange(ref *(long*)(Base + OffServerCursor), Read);
                     TransferredBytes += Take;
 
                     long Heard = Read / BlockAlign - (long)(Output.QueuedBytes * StreamFramesPerSinkByte);
