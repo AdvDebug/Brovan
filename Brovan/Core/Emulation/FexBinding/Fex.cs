@@ -893,7 +893,7 @@ namespace Brovan.Core.Emulation
             if (length <= 0 || encoding == null)
                 return string.Empty;
             byte[] buffer = ReadMemory(address, (ulong)length);
-            return buffer.Length == 0 ? string.Empty : encoding.GetString(buffer);
+            return SimdStringHelpers.DecodeTerminated(buffer, encoding);
         }
 
         private static uint ShimRegister(GpRegisterName name) => name switch

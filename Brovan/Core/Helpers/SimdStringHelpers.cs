@@ -9,6 +9,23 @@ namespace Brovan.Core.Helpers
 {
     internal static class SimdStringHelpers
     {
+        public static string DecodeTerminated(ReadOnlySpan<byte> Bytes, Encoding Encoding)
+        {
+            int End;
+            if (Encoding == Encoding.Unicode || Encoding == Encoding.BigEndianUnicode)
+            {
+                int Terminator = IndexOfUtf16Nul(Bytes);
+                End = Terminator < 0 ? Bytes.Length & ~1 : Terminator;
+            }
+            else
+            {
+                int Terminator = Bytes.IndexOf((byte)0);
+                End = Terminator < 0 ? Bytes.Length : Terminator;
+            }
+
+            return End == 0 ? string.Empty : Encoding.GetString(Bytes.Slice(0, End));
+        }
+
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static int IndexOfZeroByte(ReadOnlySpan<byte> Buffer)
         {

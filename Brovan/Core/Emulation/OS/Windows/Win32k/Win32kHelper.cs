@@ -6844,8 +6844,13 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             if (!Instance.IsRegionMapped(Buffer, Length))
                 return null;
 
-            Encoding Enc = (MaximumLength & 0x80000000u) != 0 ? Encoding.ASCII : Encoding.Unicode;
-            return Instance._emulator.ReadMemoryString(Buffer, (int)Length, Enc)?.TrimEnd('\0');
+            return ReadText(Instance, Buffer, (int)Length, Ansi: (MaximumLength & 0x80000000u) != 0);
+        }
+
+        private static string ReadText(BinaryEmulator Instance, ulong Address, int MaxBytes, bool Ansi)
+        {
+            string Text = Instance._emulator.ReadMemoryString(Address, MaxBytes, Ansi ? Encoding.Latin1 : Encoding.Unicode)?.TrimEnd('\0');
+            return Ansi && Text != null ? Instance.WinHelper.FromAnsiBytes(Encoding.Latin1.GetBytes(Text)) : Text;
         }
 
         internal static uint WindowClassSize(BinaryEmulator Instance) => 16 + 8 * (uint)Instance.WinHelper.PointerSize;
@@ -10827,7 +10832,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                     return WriteWindowText(Instance, Desktop.Title, LParam, WParam, Ansi);
 
                 case WM_GETTEXTLENGTH:
-                    return (ulong)Desktop.Title.Length;
+                    return WindowTextLength(Instance, Desktop.Title, Ansi);
 
                 default:
                     return 0;
@@ -10857,7 +10862,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                     return WriteWindowText(Instance, Window.Title ?? string.Empty, LParam, WParam, Ansi);
 
                 case WM_GETTEXTLENGTH:
-                    return (ulong)(Window.Title?.Length ?? 0);
+                    return WindowTextLength(Instance, Window.Title ?? string.Empty, Ansi);
 
                 case WM_NCLBUTTONDOWN:
                 case WM_NCLBUTTONUP:
@@ -11279,35 +11284,26 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
         private static string ReadWindowTextPointer(BinaryEmulator Instance, ulong Address, bool Ansi)
         {
-            if (Address == 0)
-                return null;
-
-            Encoding Encoding = Ansi ? Encoding.ASCII : Encoding.Unicode;
-            return Instance._emulator.ReadMemoryString(Address, MaxWindowTextBytes, Encoding)?.TrimEnd('\0');
+            return Address == 0 ? null : ReadText(Instance, Address, MaxWindowTextBytes, Ansi);
         }
+
+        private static ulong WindowTextLength(BinaryEmulator Instance, string Text, bool Ansi)
+            => (ulong)(Ansi ? Instance.WinHelper.ToAnsiBytes(Text).Length : Text.Length);
 
         private static ulong WriteWindowText(BinaryEmulator Instance, string Text, ulong BufferAddress, ulong CapacityCharacters, bool Ansi)
         {
             if (BufferAddress == 0 || CapacityCharacters == 0)
                 return 0;
 
-            ulong MaxCharacters = CapacityCharacters - 1;
-            string Output = Text.Length > (int)Math.Min(MaxCharacters, (ulong)int.MaxValue) ? Text.Substring(0, (int)Math.Min(MaxCharacters, (ulong)int.MaxValue)) : Text;
-            Encoding Encoding = Ansi ? Encoding.ASCII : Encoding.Unicode;
-            int TerminatorBytes = Ansi ? 1 : 2;
-            int ByteCount = Encoding.GetByteCount(Output);
-            ulong RequiredBytes = (ulong)(ByteCount + TerminatorBytes);
+            byte[] Encoded = Ansi ? Instance.WinHelper.ToAnsiBytes(Text) : Encoding.Unicode.GetBytes(Text);
+            int CharacterBytes = Ansi ? 1 : 2;
+            int Characters = (int)Math.Min((ulong)(Encoded.Length / CharacterBytes), CapacityCharacters - 1);
+            int TextBytes = Characters * CharacterBytes;
 
-            if (!Instance.IsRegionMapped(BufferAddress, RequiredBytes))
-                return 0;
-
-            Span<byte> Buffer = Instance.WinHelper.Shared.GetSpan(RequiredBytes);
-            Buffer.Slice(0, (int)RequiredBytes).Clear();
-            Encoding.GetBytes(Output, Buffer.Slice(0, ByteCount));
-            if (!Instance.WriteMemory(BufferAddress, Buffer.Slice(0, (int)RequiredBytes)))
-                return 0;
-
-            return (ulong)Output.Length;
+            Span<byte> Buffer = Instance.WinHelper.Shared.GetSpan((ulong)(TextBytes + CharacterBytes)).Slice(0, TextBytes + CharacterBytes);
+            Encoded.AsSpan(0, TextBytes).CopyTo(Buffer);
+            Buffer.Slice(TextBytes).Clear();
+            return Instance.WriteMemory(BufferAddress, Buffer) ? (ulong)Characters : 0;
         }
 
         internal const ushort FnidFirst = 0x029A;

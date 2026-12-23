@@ -7871,6 +7871,22 @@ namespace Brovan.Core.Emulation.OS.Windows
             return Bytes;
         }
 
+        internal string FromAnsiBytes(ReadOnlySpan<byte> Bytes)
+        {
+            ReadSystemCodePages(out uint AnsiCodePage, out _);
+            if (AnsiCodePage == Utf8CodePage)
+                return Encoding.UTF8.GetString(Bytes);
+
+            if (!TryGetSingleByteCodePage(AnsiCodePage, out SingleByteCodePage Table))
+                return Encoding.ASCII.GetString(Bytes);
+
+            char[] Text = new char[Bytes.Length];
+            for (int i = 0; i < Bytes.Length; i++)
+                Text[i] = Table.ToUnicode(Bytes[i], false);
+
+            return new string(Text);
+        }
+
         // NT: ntdll RtlpQueryNlsSystemCodePages.
         private void ReadSystemCodePages(out uint AnsiCodePage, out uint OemCodePage)
         {

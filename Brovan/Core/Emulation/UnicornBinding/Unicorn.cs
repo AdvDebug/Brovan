@@ -1233,7 +1233,7 @@ namespace Brovan.Core.Emulation
 
             if (TryGetHostPointer(address, length, false, out byte* src, out long offset))
             {
-                return DecodeMemoryString(new ReadOnlySpan<byte>(src + offset, length), encoding);
+                return SimdStringHelpers.DecodeTerminated(new ReadOnlySpan<byte>(src + offset, length), encoding);
             }
 
             byte[] Buffer = ArrayPool<byte>.Shared.Rent(length);
@@ -1251,32 +1251,12 @@ namespace Brovan.Core.Emulation
                 if (!Succeeded(Read))
                     return string.Empty;
 
-                return DecodeMemoryString(new ReadOnlySpan<byte>(Buffer, 0, length), encoding);
+                return SimdStringHelpers.DecodeTerminated(new ReadOnlySpan<byte>(Buffer, 0, length), encoding);
             }
             finally
             {
                 ArrayPool<byte>.Shared.Return(Buffer);
             }
-        }
-
-        private static string DecodeMemoryString(ReadOnlySpan<byte> Bytes, Encoding encoding)
-        {
-            int BytesRead;
-            if (encoding == Encoding.Unicode || encoding == Encoding.BigEndianUnicode)
-            {
-                int NulIdx = SimdStringHelpers.IndexOfUtf16Nul(Bytes);
-                BytesRead = NulIdx < 0 ? Bytes.Length & ~1 : NulIdx;
-            }
-            else
-            {
-                int TerminatorIndex = Bytes.IndexOf((byte)0);
-                BytesRead = TerminatorIndex >= 0 ? TerminatorIndex : Bytes.Length;
-            }
-
-            if (BytesRead == 0)
-                return string.Empty;
-
-            return encoding.GetString(Bytes.Slice(0, BytesRead));
         }
 
         public bool WriteRegister(Registers register, ulong value)
