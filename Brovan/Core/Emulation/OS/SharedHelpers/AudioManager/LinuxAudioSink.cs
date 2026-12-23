@@ -1,6 +1,7 @@
 using System;
 using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
+using System.Threading;
 
 namespace Brovan.Core.Emulation.OS.SharedHelpers
 {
@@ -11,6 +12,8 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
         private const int FormatFloatLe = 14;
         private const int AccessRwInterleaved = 3;
         private const uint LatencyMicroseconds = 100_000;
+        private const int StatePrepared = 2;
+        private const int MaxRecoveries = 3;
 
         [DllImport("libasound.so.2", CharSet = CharSet.Ansi)]
         private static extern int snd_pcm_open(out IntPtr Pcm, string Name, int Stream, int Mode);
@@ -28,7 +31,10 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
         private static extern int snd_pcm_delay(IntPtr Pcm, out nint Frames);
 
         [DllImport("libasound.so.2")]
-        private static extern int snd_pcm_wait(IntPtr Pcm, int TimeoutMilliseconds);
+        private static extern int snd_pcm_state(IntPtr Pcm);
+
+        [DllImport("libasound.so.2")]
+        private static extern int snd_pcm_start(IntPtr Pcm);
 
         [DllImport("libasound.so.2")]
         private static extern int snd_pcm_close(IntPtr Pcm);
@@ -64,8 +70,12 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
 
         public void WaitForProgress(int TimeoutMilliseconds)
         {
-            if (Pcm != IntPtr.Zero)
-                snd_pcm_wait(Pcm, TimeoutMilliseconds);
+            // ALSA starts a stream by itself only when its whole buffer is full.
+            if (Pcm != IntPtr.Zero && snd_pcm_state(Pcm) == StatePrepared)
+                snd_pcm_start(Pcm);
+
+            // snd_pcm_wait returns at once while there is room for a period.
+            Thread.Sleep(TimeoutMilliseconds);
         }
 
         public bool Write(ReadOnlySpan<byte> Samples)
@@ -76,6 +86,7 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
             fixed (byte* Base = Samples)
             {
                 int Offset = 0;
+                int Recoveries = 0;
                 while (Offset < Samples.Length)
                 {
                     nuint Frames = (nuint)((Samples.Length - Offset) / BlockAlign);
@@ -85,7 +96,7 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                     nint Written = snd_pcm_writei(Pcm, Base + Offset, Frames);
                     if (Written < 0)
                     {
-                        if (snd_pcm_recover(Pcm, (int)Written, 1) < 0)
+                        if (++Recoveries > MaxRecoveries || snd_pcm_recover(Pcm, (int)Written, 1) < 0)
                             return false;
 
                         continue;
