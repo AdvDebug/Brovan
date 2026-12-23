@@ -215,6 +215,50 @@ namespace Brovan.Core.Helpers
             Reader.Invalidate(Length);
         }
 
+        private const int UnlockedReads = 3;
+
+        private (uint First, uint Second) DeadWrite;
+
+        // Other processes write the hive in place, so a read can overlap a write.
+        internal TResult Read<TState, TResult>(TState State, Func<RegistryHiveReader, TState, TResult> Take)
+        {
+            for (int i = 0; i < UnlockedReads; i++)
+            {
+                SyncFromDisk();
+                try
+                {
+                    TResult Result = Take(Reader, State);
+                    if (IsUndisturbed())
+                        return Result;
+                }
+                catch (InvalidDataException) when (!IsUndisturbed())
+                {
+                }
+            }
+
+            bool Held = WriteLock != null && WriteLock.Enter(LockTimeoutMilliseconds).IsAcquired();
+            try
+            {
+                SyncFromDisk(WriteLockHeld: Held);
+                Reader.Invalidate(Length);
+                if (Held)
+                    DeadWrite = (SeenSequence, SeenSecondSequence);
+                return Take(Reader, State);
+            }
+            finally
+            {
+                if (Held)
+                    WriteLock.Exit();
+            }
+        }
+
+        private bool IsUndisturbed()
+        {
+            Interlocked.MemoryBarrier();
+            return Reader.TryReadSequence(out uint First, out uint Second) && First == SeenSequence && Second == SeenSecondSequence
+                && (First == Second || DeadWrite == (First, Second));
+        }
+
         internal bool CreateKey(string RelativePath, out bool CreatedNew)
         {
             bool Created = false;
@@ -1245,6 +1289,8 @@ namespace Brovan.Core.Helpers
             Key = new HiveKey
             {
                 KeyBlockAbs = Abs - 4,
+                ParentCell = BinaryPrimitives.ReadInt32LittleEndian(Header[0x10..]),
+                Name = Name,
                 SubKeyCount = SubKeyCount,
                 SubKeyBlockOffset = BinaryPrimitives.ReadInt32LittleEndian(Header[0x1C..]),
                 ValueCount = ValueCount,
@@ -1394,7 +1440,8 @@ namespace Brovan.Core.Helpers
             Key.Values = null;
             Key.SubKeys = null;
 
-            if (Key.KeyBlockAbs <= 0 || (long)Key.KeyBlockAbs + 0x60 > Length || !IsSignature(Key.KeyBlockAbs + 4, (byte)'n', (byte)'k'))
+            if (Key.KeyBlockAbs <= 0 || (long)Key.KeyBlockAbs + 0x60 > Length || !IsSignature(Key.KeyBlockAbs + 4, (byte)'n', (byte)'k')
+                || ReadI32(Key.KeyBlockAbs + ParentCellOffset) != Key.ParentCell || ReadKeyName(Key.KeyBlockAbs) != Key.Name)
             {
                 Key.Invalid = true;
                 return false;
@@ -1407,6 +1454,8 @@ namespace Brovan.Core.Helpers
             Key.ValueOffsets = ReadI32(Key.KeyBlockAbs + 0x2C);
             return true;
         }
+
+        private const int ParentCellOffset = 0x14;
 
         private HiveKey ReadKeyAtAbsolute(int Abs)
         {
@@ -1423,6 +1472,8 @@ namespace Brovan.Core.Helpers
             return new HiveKey
             {
                 KeyBlockAbs = Abs,
+                ParentCell = ReadI32(Abs + ParentCellOffset),
+                Name = ReadKeyName(Abs),
                 SubKeyBlockOffset = SubKeys,
                 SubKeyCount = SubKeyCount,
                 ValueCount = ValueCount,
@@ -1822,6 +1873,8 @@ namespace Brovan.Core.Helpers
         public class HiveKey
         {
             internal int KeyBlockAbs;
+            internal int ParentCell;
+            internal string Name;
             public int SubKeyBlockOffset;
             public int SubKeyCount;
             public int ValueCount;
@@ -1927,6 +1980,7 @@ namespace Brovan.Core.Helpers
             WriteChecksum(Second);
             if (Finished)
             {
+                Interlocked.MemoryBarrier();
                 WriteI32(0x08, (int)Second);
                 Sequence = Second;
             }
@@ -1940,6 +1994,7 @@ namespace Brovan.Core.Helpers
             Dirty = true;
             WriteI32(0x04, (int)(Sequence + 1));
             WriteChecksum((uint)ReadI32(0x08));
+            Interlocked.MemoryBarrier();
         }
 
         // The secondary sequence may still be pending on disk.

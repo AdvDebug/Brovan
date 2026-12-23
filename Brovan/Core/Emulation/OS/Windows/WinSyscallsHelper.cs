@@ -11739,13 +11739,16 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             if (RegKey.Hive != null && RegKey.Hive.Reader != null && RegKey.HasParsedKey)
             {
-                for (int i = 0; RegKey.Hive.Reader.TryEnumerateValueFull(RegKey.ParsedKey, i, out string Name, out int Type, out byte[] Data); i++)
+                List<ValueNode> Stored = RegKey.Hive.Read(RegKey.ParsedKey, static (Reader, Key) =>
                 {
-                    if (Name == null)
-                        Name = string.Empty;
+                    List<ValueNode> Found = new();
+                    for (int i = 0; Reader.TryEnumerateValueFull(Key, i, out string Name, out int Type, out byte[] Data); i++)
+                        Found.Add(new ValueNode { Name = Name ?? string.Empty, Type = Type, Data = Data ?? Array.Empty<byte>() });
+                    return Found;
+                });
 
-                    Merged[Name] = new ValueNode { Name = Name, Type = Type, Data = Data ?? Array.Empty<byte>() };
-                }
+                foreach (ValueNode Node in Stored)
+                    Merged[Node.Name] = Node;
             }
 
             if (VolatileRegistryKeys.TryGetValue(NtPath, out WinVolatileRegKey Volatile))
@@ -11796,11 +11799,10 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             if (RegKey.Hive != null && RegKey.Hive.Reader != null && RegKey.HasParsedKey)
             {
-                RegistryHiveReader.HiveKey Parsed = RegKey.ParsedKey;
-                bool Enumerated = RegKey.Hive.Reader.TryGetSubKeyNames(ref Parsed, out Dictionary<string, int> SubKeyNames);
-                RegKey.ParsedKey = Parsed;
+                Dictionary<string, int> SubKeyNames = RegKey.Hive.Read(RegKey.ParsedKey,
+                    static (Reader, Key) => Reader.TryGetSubKeyNames(ref Key, out Dictionary<string, int> Found) ? Found : null);
 
-                if (Enumerated)
+                if (SubKeyNames != null)
                 {
                     foreach (string SubKeyName in SubKeyNames.Keys)
                         Names.Add(SubKeyName);
@@ -11975,9 +11977,10 @@ namespace Brovan.Core.Emulation.OS.Windows
             }
 
             if (RegKey.Hive != null && RegKey.Hive.Reader != null && RegKey.HasParsedKey)
-                return RegKey.Hive.Reader.TryGetValue(RegKey.ParsedKey, ValueName, out Value);
+                Value = RegKey.Hive.Read((RegKey.ParsedKey, ValueName),
+                    static (Reader, Asked) => Reader.TryGetValue(Asked.ParsedKey, Asked.ValueName, out ValueNode Found) ? Found : null);
 
-            return false;
+            return Value != null;
         }
 
         public bool TryReadRegistryValue(string NtPath, string ValueName, out ValueNode Value)
