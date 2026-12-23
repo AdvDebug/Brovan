@@ -543,8 +543,11 @@ namespace Brovan.Core.Emulation
         // How long the last worker that parked would have slept alone.
         private int ParkedSleepMs = SweepIntervalMs;
 
-        // Spin count 0, so the wait blocks at once and the 1 ms tick stays on time while guest processors load the cores.
-        private readonly ManualResetEventSlim SweepKick = new(false, 0);
+        // The host kicks that a worker serves in a pass it still has to begin.
+        private long HostKicksTaken;
+
+        // An idle worker was pulsed and has not left its wait. It takes every kick made until then.
+        private bool IdleWorkerComes;
 
         private static readonly bool KeepsIdleTick = Environment.GetEnvironmentVariable("BROVAN_NO_IDLE_SLEEP") == "1";
 
@@ -569,18 +572,25 @@ namespace Brovan.Core.Emulation
             int SleepMs = KeepsIdleTick || Guest.HostWorkDue(this) ? SweepIntervalMs : Milliseconds;
             using (SchedulerLock.EnterScope())
             {
-                if (!SchedulerExiting)
+                // A kick that came during the pass found nobody idle, so this worker makes one more pass for it.
+                if (WakeSignal.HostKicks != HostKicksTaken && !IdleWorkerComes)
+                {
+                    HostKicksTaken = WakeSignal.HostKicks;
+                }
+                else if (!SchedulerExiting)
                 {
                     IdleWorkers++;
                     if (IdleWorkers == SmpWorkerCount)
                     {
                         ParkedEpoch = PassEpoch;
                         ParkedSleepMs = SleepMs;
-                        SweepKick.Set();
+                        WakeSignal.SweepKick.Set();
                     }
 
                     SchedulerLock.WaitLeavingOthers(_rankedLocks, IdleWaitBackstopMs);
                     IdleWorkers--;
+                    IdleWorkerComes = false;
+                    HostKicksTaken = WakeSignal.HostKicks;
                 }
             }
             LeaveQuiescentSpan();
@@ -846,15 +856,17 @@ namespace Brovan.Core.Emulation
 
         private void WakeIdleWorker()
         {
+            IdleWorkerComes = true;
             if (ParkWaiters != 0)
                 SchedulerLock.PulseAll();
             else
                 SchedulerLock.Pulse();
         }
 
-        // Timed wakes have no producer, so one thread wakes an idle worker every SweepIntervalMs. While every
-        // worker is parked, a bump wakes one at once, and the next pass comes when the last one that parked asked for it.
-        // A worker that was just woken has to park again first. A running worker serves its own bumps.
+        // Timed wakes have no producer, so one thread wakes an idle worker every SweepIntervalMs, and at once for a host
+        // kick that no worker takes yet. While every worker is parked, any bump wakes one at once, and the next pass comes when
+        // the last one that parked asked for it. A worker that was just woken has to park again first. A running worker serves
+        // its own bumps.
         private void SweepLoop()
         {
             bool Pulse = true;
@@ -865,15 +877,16 @@ namespace Brovan.Core.Emulation
                 int SleepMs;
                 using (SchedulerLock.EnterScope())
                 {
-                    SweepKick.Reset();
-                    bool Woken = Pulse && IdleWorkers != 0;
+                    WakeSignal.SweepKick.Reset();
+                    bool Kicked = WakeSignal.HostKicks != HostKicksTaken && !IdleWorkerComes;
+                    bool Woken = (Pulse || Kicked) && IdleWorkers != 0;
                     if (Woken)
                     {
                         WakeIdleWorker();
                         ParkedEpoch = WakeSignal.Current;
                     }
 
-                    AllParked = !Woken && IdleWorkers == SmpWorkerCount;
+                    AllParked = !IdleWorkerComes && IdleWorkers == SmpWorkerCount;
                     Observed = ParkedEpoch;
                     SleepMs = ParkedSleepMs;
                 }
@@ -885,7 +898,7 @@ namespace Brovan.Core.Emulation
                 }
                 else
                 {
-                    Pulse = !SweepKick.Wait(SweepIntervalMs);
+                    Pulse = !WakeSignal.SweepKick.Wait(SweepIntervalMs);
                 }
             }
         }
@@ -4093,6 +4106,8 @@ namespace Brovan.Core.Emulation
 
             SchedulerExiting = false;
             IdleWorkers = 0;
+            IdleWorkerComes = false;
+            HostKicksTaken = WakeSignal.HostKicks;
             ParkWaiters = 0;
             DispatchedThreads = 0;
             DeferredWaitChecks = 0;

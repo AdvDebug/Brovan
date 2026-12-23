@@ -20,19 +20,41 @@ namespace Brovan.Core.Emulation
 
         private long Counter;
         private long HostCounter;
+        private long KickCounter;
         private int Sleeping;
         private readonly ManualResetEventSlim Gate = new(false);
+
+        // Ends the sweeper's wait for its next tick. Spin count 0, so the wait blocks at once and the tick stays on time while guest
+        // processors load the cores.
+        internal readonly ManualResetEventSlim SweepKick = new(false, 0);
 
         public long Current => Volatile.Read(ref Counter);
 
         // Counts only bumps from threads that did not call BeginServing.
         public long HostCurrent => Volatile.Read(ref HostCounter);
 
-        public long Bump()
+        // Counts the bumps from host threads that an idle worker serves at once.
+        internal long HostKicks => Volatile.Read(ref KickCounter);
+
+        public long Bump() => Bump(KicksSweeper: true);
+
+        // For a host producer that can come thousands of times a second, such as a mouse. While a worker runs, the sweeper's next
+        // tick serves it.
+        public void BumpForTick() => Bump(KicksSweeper: false);
+
+        private long Bump(bool KicksSweeper)
         {
             long Epoch = Interlocked.Increment(ref Counter);
             if (!ReferenceEquals(t_served, this))
+            {
                 Interlocked.Increment(ref HostCounter);
+                if (KicksSweeper)
+                {
+                    Interlocked.Increment(ref KickCounter);
+                    SweepKick.Set();
+                }
+            }
+
             if (Volatile.Read(ref Sleeping) != 0)
                 Gate.Set();
 

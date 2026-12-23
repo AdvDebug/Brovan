@@ -109,7 +109,7 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
 
         private static void Signal()
         {
-            WakeSignal?.Bump();
+            WakeSignal?.BumpForTick();
         }
 
         public static void RequestClose()
