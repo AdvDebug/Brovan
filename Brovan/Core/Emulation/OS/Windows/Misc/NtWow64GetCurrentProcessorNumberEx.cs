@@ -2,6 +2,8 @@ namespace Brovan.Core.Emulation.OS.Windows
 {
     internal class NtWow64GetCurrentProcessorNumberEx : IWinSyscall
     {
+        public WinSyscallDomain Domain => WinSyscallDomain.Self;
+
         public NTSTATUS Handle(BinaryEmulator Instance)
         {
             ulong ProcessorNumberPtr = Instance.WinHelper.GetArg(0);

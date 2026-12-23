@@ -5,6 +5,8 @@ namespace Brovan.Core.Emulation.OS.Windows
 {
     internal class NtDelayExecution : IWinSyscall
     {
+        public WinSyscallDomain Domain => WinSyscallDomain.Self;
+
         public NTSTATUS Handle(BinaryEmulator Instance)
         {
             bool Alertable = (byte)Instance.WinHelper.GetArg(0) != 0;
@@ -35,6 +37,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             long Interval = unchecked((long)CapturedInterval);
             long DelayMs = Instance.WinHelper.TimeoutToMilliseconds(Interval);
 
+            using RankedLock.Scope SchedulerScope = Instance.SchedulerLock.EnterScope();
             if (Instance.WinHelper.TryEndWaitWithUserApc(Thread, Alertable))
                 return NTSTATUS.STATUS_USER_APC;
 
@@ -42,13 +45,10 @@ namespace Brovan.Core.Emulation.OS.Windows
             {
                 // NT returns the yield's status for a zero interval (KeDelayExecutionThread).
                 NTSTATUS Status = NtYieldExecution.Yield(Instance, Thread);
-
-                // A zero delay is a yield, so whoever the caller is standing aside for has to be looked at now.
-                Instance.WakeSignal.Bump();
                 return Interval == 0 ? Status : NTSTATUS.STATUS_SUCCESS;
             }
 
-            if (Instance.WinHelper.HasPendingConnectReplies)
+            if (Instance.WinHelper.HasPendingConnectReplies && Instance.KernelLockCovered)
                 AlpcMessaging.DeliverConnectReplies(Instance, Thread.ThreadId);
 
             return Instance.WinHelper.ParkUntil(Thread, Instance.CreateEmulatedDeadlineMilliseconds(DelayMs), Alertable, WindowsWaitKind.Timeout);
