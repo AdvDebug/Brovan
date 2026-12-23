@@ -10,6 +10,9 @@ namespace Brovan.Android
         private const int PerformanceModeLowLatency = 12;
         private const long WriteTimeoutNanoseconds = 1_000_000_000;
 
+        // A low latency stream opens with a queue of a few bursts, under the floor AudioStreamEngine keeps.
+        private const int QueueMilliseconds = 40;
+
         [DllImport("libaaudio.so")]
         private static extern int AAudio_createStreamBuilder(out IntPtr Builder);
 
@@ -26,10 +29,16 @@ namespace Brovan.Android
         private static extern void AAudioStreamBuilder_setPerformanceMode(IntPtr Builder, int Mode);
 
         [DllImport("libaaudio.so")]
+        private static extern void AAudioStreamBuilder_setBufferCapacityInFrames(IntPtr Builder, int Frames);
+
+        [DllImport("libaaudio.so")]
         private static extern int AAudioStreamBuilder_openStream(IntPtr Builder, out IntPtr Stream);
 
         [DllImport("libaaudio.so")]
         private static extern int AAudioStreamBuilder_delete(IntPtr Builder);
+
+        [DllImport("libaaudio.so")]
+        private static extern int AAudioStream_setBufferSizeInFrames(IntPtr Stream, int Frames);
 
         [DllImport("libaaudio.so")]
         private static extern int AAudioStream_requestStart(IntPtr Stream);
@@ -52,6 +61,7 @@ namespace Brovan.Android
         public AndroidAudioSink(AudioSinkFormat Format)
         {
             BlockAlign = Format.BlockAlign;
+            int QueueFrames = (int)Format.SampleRate * QueueMilliseconds / 1000;
 
             if (AAudio_createStreamBuilder(out IntPtr Builder) != 0 || Builder == IntPtr.Zero)
                 throw new InvalidOperationException("AAudio_createStreamBuilder failed.");
@@ -62,6 +72,7 @@ namespace Brovan.Android
                 AAudioStreamBuilder_setChannelCount(Builder, Format.Channels);
                 AAudioStreamBuilder_setSampleRate(Builder, (int)Format.SampleRate);
                 AAudioStreamBuilder_setPerformanceMode(Builder, PerformanceModeLowLatency);
+                AAudioStreamBuilder_setBufferCapacityInFrames(Builder, QueueFrames * 2);
 
                 if (AAudioStreamBuilder_openStream(Builder, out Stream) != 0 || Stream == IntPtr.Zero)
                     throw new InvalidOperationException("AAudioStreamBuilder_openStream failed.");
@@ -71,6 +82,7 @@ namespace Brovan.Android
                 AAudioStreamBuilder_delete(Builder);
             }
 
+            AAudioStream_setBufferSizeInFrames(Stream, QueueFrames);
             AAudioStream_requestStart(Stream);
         }
 
