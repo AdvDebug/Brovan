@@ -2587,22 +2587,16 @@ namespace Brovan.Core.Emulation
             if (!HasSlotHeadroom)
                 return false;
 
-            int slot = -1;
             try
             {
-                slot = AllocateSlotId();
-                SetMemslot(slot, address, size, host, KvmConstants.MemSlotReadOnly);
+                _kernelViewSlots[address] = AddMemslot(address, size, host, KvmConstants.MemSlotReadOnly);
+                return true;
             }
             catch (KvmException ex)
             {
-                if (slot >= 0)
-                    _freeSlotIds.Add(slot);
                 Utils.LogError($"[Kvm] No memory slot for a kernel view at 0x{address:X}: {ex.Message}");
                 return false;
             }
-
-            _kernelViewSlots[address] = slot;
-            return true;
         }
 
         bool IGuestKernelBackend.UnmapKernelView(ulong address, ulong size)
@@ -2784,7 +2778,20 @@ namespace Brovan.Core.Emulation
         {
             using RankedLock.Scope mappingHold = _paging.LockMappings();
             _mappingsDirty = false;
+            try
+            {
+                RebuildChangedSlots();
+            }
+            catch (KvmException)
+            {
+                RequireFullRebuild();
+                _mappingsDirty = true;
+                throw;
+            }
+        }
 
+        private void RebuildChangedSlots()
+        {
             if (!_fullRebuildRequired)
             {
                 if (HasSlotHeadroom)
@@ -3236,11 +3243,9 @@ namespace Brovan.Core.Emulation
 
         private InstalledSlot InstallSlot(ulong guestAddress, InstalledSlot want)
         {
-            int slot = AllocateSlotId();
-            SetMemslot(slot, guestAddress, want.Size, want.Host, want.Flags);
             return new InstalledSlot
             {
-                Id = slot,
+                Id = AddMemslot(guestAddress, want.Size, want.Host, want.Flags),
                 Size = want.Size,
                 Host = want.Host,
                 Flags = want.Flags,
@@ -3260,9 +3265,10 @@ namespace Brovan.Core.Emulation
             return _nextSlotId++;
         }
 
-        private void SetMemslot(int slot, ulong guestAddress, ulong size, IntPtr hostBase, uint flags)
+        private int AddMemslot(ulong guestAddress, ulong size, IntPtr hostBase, uint flags)
         {
-            _paging.AssertMappingsHeld(nameof(SetMemslot));
+            _paging.AssertMappingsHeld(nameof(AddMemslot));
+            int slot = AllocateSlotId();
             LinuxKvmUserspaceMemoryRegion region = new LinuxKvmUserspaceMemoryRegion
             {
                 Slot = (uint)slot,
@@ -3272,7 +3278,12 @@ namespace Brovan.Core.Emulation
                 UserspaceAddr = (ulong)hostBase,
             };
             if (KvmNative.ioctl(_partitionFd, KvmConstants.KvmIoSetUserMemoryRegion, ref region) < 0)
-                throw new KvmException("KVM_SET_USER_MEMORY_REGION failed", Marshal.GetLastWin32Error());
+            {
+                int errno = Marshal.GetLastWin32Error();
+                _freeSlotIds.Add(slot);
+                throw new KvmException("KVM_SET_USER_MEMORY_REGION failed", errno);
+            }
+            return slot;
         }
 
         // A slot KVM did not delete still maps its host memory, so its id is never reused.
