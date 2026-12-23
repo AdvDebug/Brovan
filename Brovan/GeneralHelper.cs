@@ -49,6 +49,7 @@ namespace Brovan
         public static readonly IntPtr CurrentProcess = new IntPtr(-1);
         public const int ProcessPowerThrottling = 4;
         public const uint PowerThrottlingCurrentVersion = 1;
+        public const uint PowerThrottlingExecutionSpeed = 0x1;
         public const uint PowerThrottlingIgnoreTimerResolution = 0x4;
 
         [StructLayout(LayoutKind.Sequential)]
@@ -272,12 +273,12 @@ namespace Brovan
                 NativeWinImports.PowerThrottlingState Throttling = new NativeWinImports.PowerThrottlingState
                 {
                     Version = NativeWinImports.PowerThrottlingCurrentVersion,
-                    ControlMask = NativeWinImports.PowerThrottlingIgnoreTimerResolution,
+                    ControlMask = NativeWinImports.PowerThrottlingExecutionSpeed | NativeWinImports.PowerThrottlingIgnoreTimerResolution,
                     StateMask = 0,
                 };
                 if (!NativeWinImports.SetProcessInformation(NativeWinImports.CurrentProcess, NativeWinImports.ProcessPowerThrottling, ref Throttling,
                         (uint)Marshal.SizeOf<NativeWinImports.PowerThrottlingState>()))
-                    Utils.LogError($"[-] The host timer period may be ignored while no window is visible: error {Marshal.GetLastPInvokeError()}.");
+                    Utils.LogError($"[-] The host may slow this process down while no window is in front: error {Marshal.GetLastPInvokeError()}.");
 
                 return NativeWinImports.timeBeginPeriod(1) == 0;
             }
