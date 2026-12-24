@@ -9,6 +9,7 @@ namespace BrovanGUI.ViewModels
         private string? HypervisorProblemValue;
         private bool Busy;
         private string? CopyProblem;
+        private string? FilesProblem;
         private bool Copying;
         private bool InstallingDxvkValue;
 
@@ -60,9 +61,9 @@ namespace BrovanGUI.ViewModels
         public bool IsInitialized => BrovanFound && (HostIsWindows ? State.Registry : State.SystemFiles);
 
         public StatusKind SystemFilesStatus => State.SystemFiles ? StatusKind.Good : StatusKind.Bad;
-        public string SystemFilesDescription => State.SystemFiles
+        public string SystemFilesDescription => FilesProblem ?? (State.SystemFiles
             ? "Installed."
-            : "Not installed. Windows programs need the real Windows libraries, NLS tables and registry hives.";
+            : "Not installed. Windows programs need the real Windows libraries, NLS tables and registry hives.");
 
         public StatusKind RuntimesStatus => State.Runtimes ? StatusKind.Good : StatusKind.Warn;
         public string RuntimesDescription => State.Runtimes
@@ -119,6 +120,16 @@ namespace BrovanGUI.ViewModels
         {
             get => CopyProblem;
             private set => Set(ref CopyProblem, value);
+        }
+
+        public string? SystemFilesProblem
+        {
+            get => FilesProblem;
+            private set
+            {
+                if (Set(ref FilesProblem, value))
+                    Raise(nameof(SystemFilesDescription));
+            }
         }
 
         public bool CopyingRegistry
@@ -219,9 +230,35 @@ namespace BrovanGUI.ViewModels
                 IsBusy = false;
             }
 
-            return Picked != null
-                && await Run("Installing the Windows system files from " + Path.GetFileName(Picked), "--install-windows", "--windows-iso", Picked) == 0
-                && State.SystemFiles;
+            if (Picked == null)
+                return false;
+
+            SystemFilesProblem = null;
+            int Code = await Run("Installing the Windows system files from " + Path.GetFileName(Picked), "--install-windows", "--windows-iso", Picked);
+            if (Code != 0)
+                SystemFilesProblem = LastError() is string Reason ? "The import failed. " + Reason : "The import stopped before it was finished. Choose the ISO again.";
+
+            return Code == 0 && State.SystemFiles;
+        }
+
+        private string? LastError()
+        {
+            const string ImportFailed = "Windows system file import failed: ";
+            Owner.Output.Flush();
+            for (int i = Owner.Output.Lines.Count - 1; i >= 0; i--)
+            {
+                string Line = Owner.Output.Lines[i];
+                if (Line.StartsWith("> ", StringComparison.Ordinal))
+                    return null;
+
+                if (!Line.StartsWith("[-] ", StringComparison.Ordinal) || Line.StartsWith("[-] Failed with code ", StringComparison.Ordinal))
+                    continue;
+
+                string Reason = Line.Substring(4);
+                return Reason.StartsWith(ImportFailed, StringComparison.Ordinal) ? Reason.Substring(ImportFailed.Length) : Reason;
+            }
+
+            return null;
         }
 
         private async Task CopyRegistry()
@@ -420,9 +457,11 @@ namespace BrovanGUI.ViewModels
             : Setup.CopyingRegistry ? "Approve the Windows prompt to start. Copying takes a few seconds after you approve it."
             : Setup.CopyRegistryProblem ?? "Programs read settings from a private copy of this PC's registry. Windows asks for administrator approval once.";
 
+        public bool SystemFilesFailed => Setup.SystemFilesProblem != null && !Setup.SystemFilesReady;
+
         public string SystemFilesText => Setup.SystemFilesReady
             ? "Installed"
-            : "Windows programs need the real Windows libraries. Brovan takes only the files it needs from a Windows 11 ISO you supply.";
+            : Setup.SystemFilesProblem ?? "Windows programs need the real Windows libraries. Brovan takes only the files it needs from a Windows 11 ISO you supply.";
 
         public string RuntimesText => Setup.RuntimesReady
             ? "Installed"

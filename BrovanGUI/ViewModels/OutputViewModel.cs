@@ -119,7 +119,7 @@ namespace BrovanGUI.ViewModels
             HeightValue = Math.Max(MinHeight, Height);
             this.Persist = Persist;
             Timer = new DispatcherTimer(DispatcherPriority.Background) { Interval = TimeSpan.FromMilliseconds(50) };
-            Timer.Tick += Flush;
+            Timer.Tick += (_, _) => Flush();
             ClearCommand = new RelayCommand(Clear);
             ToggleCommand = new RelayCommand(() => IsOpen = !IsOpen);
         }
@@ -271,7 +271,7 @@ namespace BrovanGUI.ViewModels
             GC.Collect(GC.MaxGeneration, GCCollectionMode.Aggressive, true, true);
         }
 
-        private void Flush(object? Sender, EventArgs Event)
+        public void Flush()
         {
             List<string>? Completed = null;
             string? Partial;

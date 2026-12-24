@@ -148,7 +148,8 @@
                     </views:StepCard>
 
                     <views:StepCard Number="2" Header="Windows system files" Description="{Binding SystemFilesText}"
-                                    IsDone="{Binding Setup.SystemFilesReady}" IsCurrent="{Binding FilesCurrent}" IsVisible="{Binding Setup.HostIsLinux}">
+                                    IsDone="{Binding Setup.SystemFilesReady}" IsCurrent="{Binding FilesCurrent}" IsProblem="{Binding SystemFilesFailed}"
+                                    IsVisible="{Binding Setup.HostIsLinux}">
                         <views:StepCard.Detail>
                             <Grid ColumnDefinitions="*,Auto" IsVisible="{Binding FilesCurrent}">
                                 <CheckBox IsChecked="{Binding Setup.LicenseAccepted}" FontSize="13" VerticalAlignment="Center"
