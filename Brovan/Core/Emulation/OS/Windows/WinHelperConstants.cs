@@ -1340,7 +1340,8 @@ namespace Brovan.Core.Emulation.OS.Windows
         CompositionObjectHandle = 23,
         WindowStationHandle = 24,
         DesktopHandle = 25,
-        UncarriedHandle = 26
+        UncarriedHandle = 26,
+        KeyedEventHandle = 27
     }
 
     public sealed class WinToken : IHandleObject

@@ -240,6 +240,8 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return "Event";
             if (HandleObject is WinSemaphore)
                 return "Semaphore";
+            if (HandleObject is WinKeyedEvent)
+                return "KeyedEvent";
             if (HandleObject is WinSection)
                 return "Section";
             if (HandleObject is ReferencedNtObject Referenced)
@@ -305,6 +307,8 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return Event.Name ?? string.Empty;
             if (HandleObject is WinSemaphore Semaphore)
                 return Semaphore.Name ?? string.Empty;
+            if (HandleObject is WinKeyedEvent KeyedEvent)
+                return KeyedEvent.IsNamed ? KeyedEvent.Name : string.Empty;
             if (HandleObject is WinTimer Timer)
                 return Timer.Name ?? string.Empty;
             if (HandleObject is WinPort Port)

@@ -236,6 +236,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 HandleType.MutexHandle => Row(0x00020001, 0x00020000, 0x00120000, 0x001F0001),
                 HandleType.EventHandle or HandleType.TimerHandle or HandleType.SemaphoreHandle or HandleType.IoCompletionHandle
                     => Row(0x00020001, 0x00020002, 0x00120000, 0x001F0003),
+                HandleType.KeyedEventHandle => Row(0x00020001, 0x00020002, 0x00020000, 0x000F0003),
                 HandleType.SectionHandle => Row(0x00020005, 0x00020002, 0x00020008, 0x000F001F),
                 HandleType.FileHandle => NtCreateFile.FileGenericMapping,
                 HandleType.RegistryKeyHandle => WinSysHelper.KeyGenericMapping,
@@ -256,7 +257,8 @@ namespace Brovan.Core.Emulation.OS.Windows
                 HandleType.TokenHandle or HandleType.FileHandle => 0x001F01FF,
                 HandleType.JobHandle or HandleType.RegistryKeyHandle => 0x001F003F,
                 HandleType.MutexHandle => 0x001F0001,
-                HandleType.EventHandle or HandleType.TimerHandle or HandleType.SemaphoreHandle or HandleType.IoCompletionHandle => 0x001F0003,
+                HandleType.EventHandle or HandleType.TimerHandle or HandleType.SemaphoreHandle or HandleType.IoCompletionHandle
+                    or HandleType.KeyedEventHandle => 0x001F0003,
                 HandleType.SectionHandle => 0x001F001F,
                 HandleType.DirectoryHandle => 0x000F000F,
                 HandleType.WindowStationHandle => 0x000F037F,

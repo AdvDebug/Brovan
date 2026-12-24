@@ -279,6 +279,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             EmulatedThread Thread => WinEmulatedThread.GetState(Thread).EndObject,
             WinProcess Process => Process.Remote != null ? Process.Remote.EndObject : Process.EndObject,
             WaitableHandleObject Waitable => Waitable,
+            WinKeyedEvent => SignalledWaitObject,
             WinFile { ConsoleKind: not ConsoleObjectKind.Input } File => FileWaitObject(File),
             _ => null,
         };

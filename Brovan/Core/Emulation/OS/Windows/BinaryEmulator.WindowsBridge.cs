@@ -456,6 +456,11 @@ namespace Brovan.Core.Emulation
             Thread.State == EmulatedThreadState.Waiting && Thread.WaitActive && WinEmulatedThread.TryGetState(Thread) is WindowsThreadState State
             && WaitsOn(State, Object);
 
+        // A suspended thread still waits, and a claimed wait is over although its thread did not run yet.
+        internal static bool HasOpenWait(EmulatedThread Thread, WaitableHandleObject Object) =>
+            Thread.State is EmulatedThreadState.Waiting or EmulatedThreadState.Suspended && Thread.WaitActive && !Thread.WaitClaimed
+            && WinEmulatedThread.TryGetState(Thread) is WindowsThreadState State && WaitsOn(State, Object);
+
         private static bool WaitsOn(WindowsThreadState State, WaitableHandleObject Object)
         {
             foreach (ref readonly WaitEntry Entry in State.ParkedObjects)

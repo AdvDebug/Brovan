@@ -3825,6 +3825,9 @@ namespace Brovan.Core.Emulation.OS.Windows
         private uint PrimaryDisplayFrequency;
         internal Win32kClipboard Clipboard;
 
+        // A null handle names it. The session has one, but keys of two processes never meet.
+        internal readonly WinKeyedEvent SystemKeyedEvent = new WinKeyedEvent { Name = "SystemKeyedEvent" };
+
         internal const byte UserHandleTypeWindow = 1;
         internal const byte UserHandleTypeMenu = 2;
         internal const byte UserHandleTypeCursor = 3;
