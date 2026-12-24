@@ -1136,6 +1136,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         Create,
         Size,
         Move,
+        ParentNotify,
         LoadMenu,
         Hook,
     }

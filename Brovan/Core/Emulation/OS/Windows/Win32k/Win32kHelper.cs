@@ -290,6 +290,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         internal const uint WindowExStyleDlgModalFrame = 0x00000001;
         internal const uint WindowExStyleLeftScrollBar = 0x00004000;
         internal const uint WindowExStyleLayoutRtl = 0x00400000;
+        internal const uint WindowExStyleNoParentNotify = 0x00000004;
         internal const uint WindowExStyleTopmost = 0x00000008;
         internal const uint WindowExStyleTransparent = 0x00000020;
         internal const uint WindowExStyleToolWindow = 0x00000080;
@@ -357,6 +358,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         internal const uint WM_DISPLAYCHANGE = 0x007E;
         internal const uint WM_INPUT = 0x00FF;
         internal const uint WM_MOUSEMOVE = 0x0200;
+        internal const uint WM_PARENTNOTIFY = 0x0210;
         internal const int DoubleClickTime = 500;
         internal const int DoubleClickSize = 4;
 
@@ -11599,6 +11601,21 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 return false;
 
             return EnterWindowProc(Instance, Callback, ArgumentBuffer, Window, Message, 0, 0, Destruction);
+        }
+
+        internal static bool NotifyParent(BinaryEmulator Instance, WinWindow Window, uint Event, WinCallbackContinuation Continuation)
+        {
+            WinWindow Parent = (Window.ExStyle & WindowExStyleNoParentNotify) == 0 ? Instance.WinHelper.GetWindow(Window.ParentHwnd) : null;
+            if (Parent is not { WndProc: not 0 })
+                return false;
+
+            ulong WParam = (ulong)(ushort)Window.MenuHandle << 16 | Event;
+            if (OwnedByThread(Parent, Instance.CurrentThread?.ThreadId ?? 0))
+                return InvokeWindowProc(Instance, Parent.Hwnd, Parent.WndProc, WM_PARENTNOTIFY, WParam, Window.Hwnd, Continuation);
+
+            // NT waits for the thread of the parent.
+            PostNotification(Instance, Parent.Hwnd, WM_PARENTNOTIFY, WParam, Window.Hwnd, WithoutSender: false);
+            return false;
         }
 
         private static bool TryBeginWindowProcCallback(BinaryEmulator Instance, ulong WndProc, out ulong Callback, out ulong ArgumentBuffer,

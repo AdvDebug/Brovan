@@ -6215,7 +6215,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return Win32kHelper.SendWindowCreateMessage(Emulator, Window, Win32kHelper.WM_NCCREATE, Creation);
             }
 
-            if (Creation.Step == WinWindowCreationStep.Move)
+            if (Creation.Step == WinWindowCreationStep.ParentNotify)
                 return false;
 
             if (Creation.Step == WinWindowCreationStep.ClientSize)
@@ -6233,6 +6233,9 @@ namespace Brovan.Core.Emulation.OS.Windows
                 Window.SizeMoveOwed = true;
                 return false;
             }
+
+            if (Creation.Step == WinWindowCreationStep.ParentNotify)
+                return Win32kHelper.IsChild(Window) && Win32kHelper.NotifyParent(Emulator, Window, Win32kHelper.WM_CREATE, Creation);
 
             Win32kHelper.GetClientRect(Emulator, Window, out int ClientLeft, out int ClientTop, out int ClientWidth, out int ClientHeight);
 
@@ -10814,7 +10817,13 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         private void PlanAcceptedDestruction(WinWindowDestruction Destruction, WinWindow Window, int Depth)
         {
-            if ((Window.Style & Win32kHelper.WindowStyleChild) == 0)
+            // NT: a window that goes with its parent sends no WM_PARENTNOTIFY.
+            if ((Window.Style & Win32kHelper.WindowStyleChild) != 0)
+            {
+                if (Destruction.ExitingThreadId == 0)
+                    Destruction.Steps.Add(new WinWindowDestructionStep(Window.Hwnd, Win32kHelper.WM_PARENTNOTIFY, false));
+            }
+            else
             {
                 uint ThreadId = Destruction.ExitingThreadId != 0 ? Destruction.ExitingThreadId : Emulator.CurrentThread?.ThreadId ?? 0;
 
@@ -10924,6 +10933,14 @@ namespace Brovan.Core.Emulation.OS.Windows
 
                     Destruction.Asks = false;
                     AcceptDestruction(Destruction, Window, Step.Depth);
+                    continue;
+                }
+
+                if (Step.Message == Win32kHelper.WM_PARENTNOTIFY)
+                {
+                    if (Win32kHelper.NotifyParent(Emulator, Window, Win32kHelper.WM_DESTROY, Destruction))
+                        return true;
+
                     continue;
                 }
 
