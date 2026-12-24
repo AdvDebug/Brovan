@@ -1063,11 +1063,12 @@ namespace Brovan.Core.Emulation.OS.Windows
         }
 
         // WriteHostPath looks for links in the whole path, which a read of a system file never needs.
-        private bool HoldsWriteStoreFile =>
-            CachedHandle != null && CachedHandleReadable && !CachedHandleInReadLayer && string.Equals(CachedHandlePath, WriteHostPath, StringComparison.Ordinal);
+        private bool HoldsWriteStoreEntry =>
+            CachedHandle != null && !CachedHandleInReadLayer && string.Equals(CachedHandlePath, WriteHostPath, StringComparison.Ordinal);
 
-        private bool HoldsWriteHandle =>
-            CachedHandle != null && CachedHandleWritable && string.Equals(CachedHandlePath, WriteHostPath, StringComparison.Ordinal);
+        private bool HoldsWriteStoreFile => CachedHandleReadable && HoldsWriteStoreEntry;
+
+        private bool HoldsWriteHandle => CachedHandleWritable && HoldsWriteStoreEntry;
 
         private SafeFileHandle AcquireWriteHandle()
         {
@@ -1075,16 +1076,62 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (HoldsWriteHandle)
                 return CachedHandle;
 
+            // Such a handle can be one of the read layer, which is never written.
             if (Nameless)
                 throw new UnauthorizedAccessException("The file has no name to open it by.");
 
-            EnsureWriteStore(true);
+            SafeFileHandle Opened;
+            if (HoldsWriteStoreEntry)
+            {
+                Opened = ReopenForWriting(CachedHandle);
+            }
+            else
+            {
+                EnsureWriteStore(true);
+                Opened = File.OpenHandle(WriteHostPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, ShareMode);
+            }
+
             CloseCachedHandle();
-            CachedHandle = File.OpenHandle(WriteHostPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, ShareMode);
+            CachedHandle = Opened;
             CachedHandlePath = WriteHostPath;
             CachedHandleWritable = true;
             CachedHandleReadable = true;
             return CachedHandle;
+        }
+
+        // NT writes to the file that was opened, whatever has its name by now.
+        private static SafeFileHandle ReopenForWriting(SafeFileHandle Held)
+        {
+            if (!GeneralHelper.IsWindows)
+                return File.OpenHandle("/proc/self/fd/" + Held.DangerousGetHandle(), FileMode.Open, FileAccess.ReadWrite, ShareMode);
+
+            SafeFileHandle Reopened = NativeWinImports.ReOpenFile(Held, NativeWinImports.GenericRead | NativeWinImports.GenericWrite, ShareMode, 0);
+            if (!Reopened.IsInvalid)
+                return Reopened;
+
+            int Error = Marshal.GetLastPInvokeError();
+            Reopened.Dispose();
+            string Message = new Win32Exception(Error).Message;
+            throw Error == NativeWinImports.ErrorAccessDenied ? new UnauthorizedAccessException(Message) : new IOException(Message, unchecked((int)0x80070000) | Error);
+        }
+
+        // A host that keeps no handle from the lookup would find the file by its name again at the first write.
+        internal void HoldFile()
+        {
+            lock (HandleLock)
+            {
+                if (CachedHandle != null)
+                    return;
+
+                try
+                {
+                    AcquireReadHandle();
+                }
+                catch (Exception Error) when (Error is IOException or UnauthorizedAccessException)
+                {
+                    Utils.LogError($"[WindowsFileStream] {GuestPath} is not held open, so its first write goes by name: {Error.Message}");
+                }
+            }
         }
 
         /// <summary>

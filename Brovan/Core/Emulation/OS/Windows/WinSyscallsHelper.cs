@@ -11229,6 +11229,9 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         internal WinHandle InsertFileHandle(WinFile File, AccessMask Access, bool Inherit)
         {
+            if (!File.Directory && File.AllowsWrite(Access))
+                File.FileStream?.HoldFile();
+
             WinFiles.Add(File);
             RegisterOpenFile(File);
             WinHandle Handle = HandleManager.AddHandle(File, Access, Inherit ? ObjectHandleFlags.Inherit : ObjectHandleFlags.None);

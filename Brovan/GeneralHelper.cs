@@ -37,10 +37,12 @@ namespace Brovan
 
     internal class NativeWinImports
     {
+        public const int ErrorAccessDenied = 5;
         public const int ErrorHandleEof = 38;
         public const int ErrorIoPending = 997;
         public const int StatusPending = 0x103;
         public const uint GenericRead = 0x80000000;
+        public const uint GenericWrite = 0x40000000;
         public const uint FileFlagOverlapped = 0x40000000;
 
         [DllImport("winmm.dll")]
