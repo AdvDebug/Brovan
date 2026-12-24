@@ -404,7 +404,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             Volatile.Write(ref *Sleeping, 0);
         }
 
-        private static void Deliver()
+        internal static void Deliver()
         {
             Volatile.Read(ref _wake)?.Bump();
             PulseDeliveries();

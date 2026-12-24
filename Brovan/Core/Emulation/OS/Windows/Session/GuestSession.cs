@@ -1258,7 +1258,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         private static void OnHostExited(object Sender, EventArgs Arguments)
         {
             Interlocked.Increment(ref _hostExitGeneration);
-            SessionPump.PulseDeliveries();
+            SessionPump.Deliver();
         }
 
         // A Windows process handle pins the PID. Other hosts cannot pin the PID this way.
