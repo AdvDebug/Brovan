@@ -100,6 +100,18 @@ namespace Brovan.Core.Helpers
                 KeepFacts();
         }
 
+        // ntdll can raise one box for each missing file before the process ends.
+        internal static bool NoteMessage(string Text)
+        {
+            lock (Sync)
+            {
+                if (Facts.TryGetValue("message", out string Earlier))
+                    Text = Earlier + " " + Text;
+
+                return TryAddFact("message", Text) && WriteFacts();
+            }
+        }
+
         private static bool TryAddFact(string Key, string Value)
         {
             if (Utils.DiscardErrorLog || string.IsNullOrEmpty(Value))
@@ -285,10 +297,10 @@ namespace Brovan.Core.Helpers
         }
 
         // The caller holds Sync.
-        private static void WriteFacts()
+        private static bool WriteFacts()
         {
             if (_basePath == null || !_run)
-                return;
+                return false;
 
             StringBuilder Info = new StringBuilder(512);
             foreach (KeyValuePair<string, string> Pair in Facts)
@@ -297,10 +309,12 @@ namespace Brovan.Core.Helpers
             try
             {
                 File.WriteAllText(_basePath + InfoExtension, Info.ToString(), new UTF8Encoding(false));
+                return true;
             }
             catch (Exception Error) when (Error is IOException or UnauthorizedAccessException)
             {
                 ReportOwnFailure("cannot write the run facts: " + Error.Message);
+                return false;
             }
         }
 

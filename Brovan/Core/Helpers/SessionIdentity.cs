@@ -5,6 +5,7 @@ namespace Brovan.Core.Helpers
     internal static class SessionIdentity
     {
         internal const string Variable = "BROVAN_SESSION_ID";
+        internal const string LauncherVariable = "BROVAN_LAUNCHER_SHOWS_END";
 
         private static readonly object Sync = new object();
         private static string _id;

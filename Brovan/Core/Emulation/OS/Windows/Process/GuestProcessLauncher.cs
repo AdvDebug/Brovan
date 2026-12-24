@@ -1463,6 +1463,9 @@ namespace Brovan.Core.Emulation.OS.Windows
             }
         }
 
+        internal static bool LauncherShowsEnd =>
+            GetSpawnDepth() == 0 && Environment.GetEnvironmentVariable(SessionIdentity.LauncherVariable) == "1";
+
         private static int GetSpawnDepth()
         {
             return int.TryParse(Environment.GetEnvironmentVariable(SpawnDepthVariable), out int Depth) && Depth > 0 ? Depth : 0;

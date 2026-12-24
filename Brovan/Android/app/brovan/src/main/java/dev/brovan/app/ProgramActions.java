@@ -91,19 +91,20 @@ final class ProgramActions {
     void offerRetry(List<Program> programs, Consumer<Program> launch) {
         for (Program program : programs) {
             long failed = program.newFailure();
-            if (failed == 0) {
-                continue;
-            }
-            try {
-                library.clearRunMark(program.id(), Library.KEY_NEW_FAILURE);
-            } catch (IOException failure) {
-                host.message(failure.getMessage());
+            if (failed != 0 && System.currentTimeMillis() - failed < RETRY_OFFER_MILLIS) {
+                new RunsSheet(activity, worker, program).offerRetry(() -> takeFailure(program),
+                        () -> launch.accept(program));
                 return;
             }
-            if (System.currentTimeMillis() - failed < RETRY_OFFER_MILLIS) {
-                new RunsSheet(activity, worker, program).offerRetry(() -> launch.accept(program));
-                return;
-            }
+        }
+    }
+
+    private boolean takeFailure(Program program) {
+        try {
+            return library.clearRunMark(program.id(), Library.KEY_NEW_FAILURE);
+        } catch (IOException failure) {
+            host.message(failure.getMessage());
+            return false;
         }
     }
 

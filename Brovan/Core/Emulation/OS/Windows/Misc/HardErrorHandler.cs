@@ -13,6 +13,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         private const uint ResponseNotHandled = 1;
         private const uint ResponseOk = 6;
+        private const uint OptionOk = 1;
         private const uint OptionOkNoWait = 7;
         private const uint StatusServiceNotification = 0x40000018;
         private const uint StatusUnhandledException = 0xC0000144;
@@ -20,6 +21,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         private const uint StatusAssertionFailure = 0xC00002D1;
         private const int FormattedCharacters = 1024;
         private const uint ClassStyleIme = 0x10000;
+        private const uint ProcessInitializing = 2;
 
         private const string ErrorModeKey = @"\Registry\Machine\System\CurrentControlSet\Control\Windows";
         private const string UnknownHardError = "Unknown Hard Error";
@@ -83,12 +85,33 @@ namespace Brovan.Core.Emulation.OS.Windows
             if ((Instance.Settings.Flags & LogFlags.Issues) != 0)
                 Instance.TriggerEventMessage($"[-] NtRaiseHardError 0x{Status:X8}: {Caption} | {Text}", LogFlags.Issues);
 
+            if (Option == OptionOk && EndsTheStart(Instance, (NTSTATUS)Status))
+            {
+                if (DiagnosticLog.NoteMessage(Text) && GuestProcessLauncher.LauncherShowsEnd)
+                    return ResponseOk;
+
+                DiagnosticLog.Note("message-shown", "true");
+            }
+
             Task<int> Asked = HostMessageBox.Ask(Caption, Text, Style);
             if (Option == OptionOkNoWait)
                 return ResponseOk;
 
             Answer = Asked.ContinueWith(static (Done, State) => ToResponse(Done.Result, (uint)State), Option, TaskContinuationOptions.ExecuteSynchronously);
             return 0;
+        }
+
+        // ntdll raises the same statuses for a LoadLibrary of a running process, which goes on after the answer. It sets
+        // ProcessInitializing for the time of the start. After STATUS_APP_INIT_FAILURE it always ends the process.
+        private static bool EndsTheStart(BinaryEmulator Instance, NTSTATUS Status)
+        {
+            if (Status == NTSTATUS.STATUS_APP_INIT_FAILURE)
+                return true;
+
+            ulong CrossProcessFlags = Instance.PEB + (Instance.WinHelper.PointerSize == 8 ? 0x50UL : 0x28UL);
+            return (Instance.ReadMemoryUInt(CrossProcessFlags) & ProcessInitializing) != 0 && Status is NTSTATUS.STATUS_DLL_NOT_FOUND
+                or NTSTATUS.STATUS_ENTRYPOINT_NOT_FOUND or NTSTATUS.STATUS_ORDINAL_NOT_FOUND or NTSTATUS.STATUS_DLL_INIT_FAILED
+                or NTSTATUS.STATUS_INVALID_IMAGE_FORMAT;
         }
 
         private static uint ToResponse(int ButtonId, uint Option)

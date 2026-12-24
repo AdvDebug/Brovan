@@ -43,6 +43,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.Executor;
 import java.util.function.BiConsumer;
+import java.util.function.BooleanSupplier;
 
 final class RunsSheet {
 
@@ -65,21 +66,26 @@ final class RunsSheet {
         load(this::present);
     }
 
-    void offerRetry(Runnable retry) {
+    void offerRetry(BooleanSupplier take, Runnable retry) {
         load((found, readable) -> {
-            if (!activity.getLifecycle().getCurrentState().isAtLeast(Lifecycle.State.RESUMED) || found.isEmpty()
-                    || !stoppedByItself(found.get(0))) {
+            if (!activity.getLifecycle().getCurrentState().isAtLeast(Lifecycle.State.RESUMED) || found.isEmpty()) {
                 return;
             }
 
             JSONObject run = found.get(0);
             JSONObject outcome = run.optJSONObject("outcome");
+            boolean ending = outcome == null && run.optBoolean("running");
+            if (ending || !take.getAsBoolean() || !stoppedByItself(run)) {
+                return;
+            }
+
             BottomSheetDialog sheet = new BottomSheetDialog(activity);
             View crash = LayoutInflater.from(sheet.getContext()).inflate(R.layout.sheet_crash, null, false);
             CompanionView companion = crash.findViewById(R.id.crash_companion);
             companion.show(CompanionView.REPAIRING);
             companion.setVisibility(new Settings(activity).companion() ? View.VISIBLE : View.GONE);
-            ((TextView) crash.findViewById(R.id.crash_title)).setText(activity.getString(R.string.crash_title, program.name()));
+            ((TextView) crash.findViewById(R.id.crash_title)).setText(activity.getString(
+                    outcome != null && outcome.has("message") ? R.string.crash_title_start : R.string.crash_title, program.name()));
             ((TextView) crash.findViewById(R.id.crash_reason)).setText(reason(run, outcome));
             crash.findViewById(R.id.crash_details).setOnClickListener(button -> {
                 sheet.dismiss();
@@ -98,7 +104,8 @@ final class RunsSheet {
     }
 
     private String reason(JSONObject run, JSONObject outcome) {
-        String text = phrase(run, outcome, false);
+        String message = outcome == null ? "" : outcome.optString("message").trim();
+        String text = message.isEmpty() ? phrase(run, outcome, false) : message;
         int offset = text.indexOf("+0x");
         if (offset >= 0) {
             text = text.substring(0, offset);
@@ -115,9 +122,6 @@ final class RunsSheet {
     private boolean stoppedByItself(JSONObject run) {
         JSONObject outcome = run.optJSONObject("outcome");
         if (outcome == null) {
-            if (run.optBoolean("running")) {
-                return false;
-            }
             ApplicationExitInfo info = Library.exitInfo(activity, run.optInt("rootPid"), startedMillis(run));
             return info == null || info.getReason() == ApplicationExitInfo.REASON_CRASH
                     || info.getReason() == ApplicationExitInfo.REASON_CRASH_NATIVE
@@ -127,7 +131,7 @@ final class RunsSheet {
 
         String name = outcome.optString("name");
         String status = outcome.optString("status");
-        return !outcome.optBoolean("clean") && !name.equals("STATUS_CONTROL_C_EXIT")
+        return !outcome.optBoolean("clean") && !outcome.optBoolean("messageShown") && !name.equals("STATUS_CONTROL_C_EXIT")
                 && (!outcome.optString("kind").equals("guest-exit") || name.startsWith("signal ")
                 || status.startsWith("0xC") || status.startsWith("0xE") || name.equals("STATUS_BREAKPOINT"));
     }

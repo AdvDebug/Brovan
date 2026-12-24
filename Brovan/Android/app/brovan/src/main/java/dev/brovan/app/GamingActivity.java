@@ -1084,7 +1084,8 @@ public class GamingActivity extends AppCompatActivity implements InputManager.In
     }
 
     private void launch(Program program) {
-        StoreLaunch.start(this, program, settings, this::startActivity, this::snack);
+        StoreLaunch.start(this, program, settings,
+                player -> startActivity(player.putExtra(PlayerActivity.EXTRA_FROM_LIBRARY, true)), this::snack);
     }
 
     private void showHints() {

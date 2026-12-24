@@ -6,6 +6,8 @@ import android.hardware.display.DisplayManager;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.system.ErrnoException;
+import android.system.Os;
 import android.util.DisplayMetrics;
 import android.util.Log;
 import android.view.Display;
@@ -117,6 +119,12 @@ final class GuestRun implements BrovanNative.Listener, BrovanNative.PlayerListen
     }
 
     int init() {
+        try {
+            Os.setenv("BROVAN_LAUNCHER_SHOWS_END",
+                    settings.getBooleanExtra(PlayerActivity.EXTRA_FROM_LIBRARY, false) ? "1" : "0", true);
+        } catch (ErrnoException refused) {
+            Log.w(TAG, "The library cannot show how the program ends", refused);
+        }
         return BrovanNative.init(context.getFilesDir().getAbsolutePath());
     }
 

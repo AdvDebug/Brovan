@@ -993,7 +993,11 @@ namespace BrovanGUI.ViewModels
                 Run.Outcome = Found.Outcome?.Summary ?? "Ended before Brovan recorded why";
                 Profile.RunDescribed();
                 if (!Run.Stopped && (Found.Outcome?.Crashed ?? Run.ExitCode != 0))
+                {
                     Profile.ShowCrash(Run, Found.Outcome);
+                    if (Found.Outcome?.Message != null && !Profile.IsDiscarded)
+                        SelectedProfile = Profile;
+                }
                 Save();
             }
             catch (Exception Error)

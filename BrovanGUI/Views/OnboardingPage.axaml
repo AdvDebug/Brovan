@@ -107,6 +107,11 @@
                     </ProgressBar>
                 </StackPanel>
 
+                <Panel IsVisible="{Binding Setup.HostIsLinux}">
+                    <ContentControl Content="{Binding Setup.Work}" ContentTemplate="{StaticResource WorkCard}"
+                                    IsVisible="{Binding Setup.Work, Converter={x:Static ObjectConverters.IsNotNull}}" />
+                </Panel>
+
                 <StackPanel Spacing="10">
                     <views:StepCard Number="1" Header="Brovan emulator" Description="{Binding EmulatorText}"
                                     IsDone="{Binding Setup.BrovanFound}" IsCurrent="{Binding EmulatorCurrent}"

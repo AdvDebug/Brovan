@@ -379,7 +379,10 @@ namespace BrovanGUI.Models
             };
 
             if (Session != null)
+            {
                 Info.Environment[Brovan.Core.Helpers.SessionIdentity.Variable] = Session;
+                Info.Environment[Brovan.Core.Helpers.SessionIdentity.LauncherVariable] = "1";
+            }
 
             foreach (string Argument in Arguments)
                 Info.ArgumentList.Add(Argument);

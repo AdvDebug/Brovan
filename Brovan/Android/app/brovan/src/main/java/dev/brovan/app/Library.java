@@ -1338,13 +1338,14 @@ final class Library {
         });
     }
 
-    void clearRunMark(String id, String key) throws IOException {
-        locked(() -> {
+    boolean clearRunMark(String id, String key) throws IOException {
+        return locked(() -> {
             Properties run = readRun(id);
-            if (run.remove(key) != null) {
-                write(runRecord(id), run);
+            if (run.remove(key) == null) {
+                return false;
             }
-            return null;
+            write(runRecord(id), run);
+            return true;
         });
     }
 

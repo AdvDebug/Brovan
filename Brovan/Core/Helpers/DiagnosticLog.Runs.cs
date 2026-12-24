@@ -14,6 +14,8 @@ namespace Brovan.Core.Helpers
         public string Module { get; set; }
         public string Text { get; set; }
         public string Summary { get; set; }
+        public string Message { get; set; }
+        public bool MessageShown { get; set; }
         public bool Clean { get; set; }
     }
 
@@ -97,6 +99,8 @@ namespace Brovan.Core.Helpers
                         Module = Facts.GetValueOrDefault("module"),
                         Text = Facts.GetValueOrDefault("text"),
                         Summary = Facts.GetValueOrDefault("summary"),
+                        Message = Facts.GetValueOrDefault("message"),
+                        MessageShown = Facts.GetValueOrDefault("message-shown") == "true",
                         Clean = Facts.GetValueOrDefault("clean") == "true",
                     } : null,
                 };

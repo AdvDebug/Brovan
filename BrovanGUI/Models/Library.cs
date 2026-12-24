@@ -82,6 +82,7 @@ namespace BrovanGUI.Models
         public string? Status { get; set; }
         public string? Name { get; set; }
         public string? Summary { get; set; }
+        public string? Message { get; set; }
         public bool Clean { get; set; }
 
         // A program chooses its own exit code. An NTSTATUS error, an exception code such as 0xE0434352 or a signal is not its choice.

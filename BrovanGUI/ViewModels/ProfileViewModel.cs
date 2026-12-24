@@ -539,10 +539,10 @@ namespace BrovanGUI.ViewModels
 
         public CrashNotice(ProfileViewModel Profile, MainViewModel Owner, RunRecord Run, RunListingOutcome? Outcome, Action Close)
         {
-            Title = Profile.Name + " stopped by itself";
-            string Summary = Outcome?.Summary ?? "Brovan ended before it could record why";
+            Title = Profile.Name + (Outcome?.Message == null ? " stopped by itself" : " could not start");
+            string Summary = Outcome?.Message?.Trim() ?? Outcome?.Summary ?? "Brovan ended before it could record why";
             int Offset = Summary.IndexOf("+0x", StringComparison.Ordinal);
-            Reason = (Offset < 0 ? Summary : Summary.Substring(0, Offset)) + ".";
+            Reason = (Offset < 0 ? Summary : Summary.Substring(0, Offset)).TrimEnd('.') + ".";
             CanInstallRuntimes = Outcome?.Name == DllNotFound && Owner.Setup.HostIsLinux && !Owner.Setup.RuntimesReady;
             if (CanInstallRuntimes)
                 Reason += " Installing the Visual C++ runtimes usually fixes that.";

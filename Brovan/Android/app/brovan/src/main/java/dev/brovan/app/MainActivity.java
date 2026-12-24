@@ -1317,7 +1317,7 @@ public class MainActivity extends AppCompatActivity {
     private void launch(Program program) {
         StoreLaunch.start(this, program, settings, player -> {
             holdOrientation();
-            startActivity(player);
+            startActivity(player.putExtra(PlayerActivity.EXTRA_FROM_LIBRARY, true));
         }, this::snack);
     }
 

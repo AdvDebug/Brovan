@@ -95,6 +95,7 @@ public class PlayerActivity extends AppCompatActivity
     static final String EXTRA_RESERVATION = "store_reservation";
     static final String EXTRA_TOKEN = "token";
     static final String EXTRA_DEPTH = "depth";
+    static final String EXTRA_FROM_LIBRARY = "from_library";
 
     private static final int MAX_LINES = 1200;
     private static final int TRIM_CHUNK = 200;
