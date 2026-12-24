@@ -217,7 +217,7 @@ namespace Brovan.Core.Emulation.Guests
                 return new GuestEndDescription("exit 0", "The program closed", null);
 
             if (Status <= 128 || Status > 128 + 64)
-                return new GuestEndDescription("exit " + Status, null, null);
+                return new GuestEndDescription("exit " + Status, "The program ended with code " + Status, null);
 
             uint Signal = Status - 128;
             string Phrase = Signal switch

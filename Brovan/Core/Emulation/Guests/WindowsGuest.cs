@@ -343,6 +343,10 @@ namespace Brovan.Core.Emulation.Guests
 
         public GuestEndDescription DescribeEnd(BinaryEmulator Instance, uint Status)
         {
+            // Below the warning severity an exit code is a number the program chose, not an NTSTATUS.
+            if (Status is not 0 and < 0x80000000)
+                return new GuestEndDescription(null, "The program ended with code " + Status, null);
+
             NTSTATUS Code = (NTSTATUS)Status;
             string Name = Enum.IsDefined(Code) ? Code.ToString() : null;
             string Phrase = Code switch
