@@ -84,15 +84,26 @@ namespace Brovan.Core.Emulation.OS.Windows
         // Before the exit of the process can be seen.
         internal void EndAll(uint ExitCode)
         {
-            using RankedLock.Scope StateScope = Instance.SchedulerLock.EnterScope();
-            if (Starters.Count == 0)
-                return;
-
-            foreach (EmulatedThread Thread in Instance.Threads.Values)
+            using (Instance.SchedulerLock.EnterScope())
             {
-                if (Thread != null && Thread.State != EmulatedThreadState.Terminated)
-                    End(Thread, TicketOf(Thread), ExitCode);
+                if (Starters.Count == 0)
+                    return;
+
+                foreach (EmulatedThread Thread in Instance.Threads.Values)
+                {
+                    if (Thread != null && Thread.State != EmulatedThreadState.Terminated)
+                        End(Thread, TicketOf(Thread), ExitCode);
+                }
             }
+
+            // No pass follows that rings, and the exit commit can come much later.
+            RingStarters();
+        }
+
+        private void RingStarters()
+        {
+            for (uint Due = Interlocked.Exchange(ref Rings, 0); Due != 0; Due &= Due - 1)
+                SessionPump.Ring(BitOperations.TrailingZeroCount(Due));
         }
 
         internal ThreadTicket TicketOf(EmulatedThread Thread)
@@ -100,8 +111,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         internal void Service()
         {
-            for (uint Due = Interlocked.Exchange(ref Rings, 0); Due != 0; Due &= Due - 1)
-                SessionPump.Ring(BitOperations.TrailingZeroCount(Due));
+            RingStarters();
 
             // Read before the ends are, so an end that comes later is due again.
             long Latches = RemoteGuestProcess.LatchCount;
