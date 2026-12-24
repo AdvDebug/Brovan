@@ -78,15 +78,18 @@ namespace Brovan.Core.Emulation
             for (int Client = 0; Client < _clients.Length; Client++)
             {
                 if (_now[Client] == HostWorkDelay.Due && _promised[Client] > _elapsedMs + ClockStepMs)
-                    CountUnlessAnnounced(Instance, _clients[Client]);
+                    CountUnlessAnnounced(Instance, _sleepEpoch, _elapsedMs, _clients[Client]);
             }
         }
 
         internal void WaitEnded(BinaryEmulator Instance, int Worker, string Wait)
         {
             if (_silentSleepWorker == Worker)
-                CountUnlessAnnounced(Instance, "wait " + Wait);
+                CountUnlessAnnounced(Instance, _sleepEpoch, _elapsedMs, "wait " + Wait);
         }
+
+        internal void FoundUnannounced(BinaryEmulator Instance, long ScannedEpoch, long SinceScanMs, string Found)
+            => CountUnlessAnnounced(Instance, ScannedEpoch, SinceScanMs, "unannounced " + Found);
 
         // The try bumps itself, so only a bump from a host thread can be the announcement.
         internal void RetryFoundWork(BinaryEmulator Instance, long HostEpoch, string Name)
@@ -97,10 +100,10 @@ namespace Brovan.Core.Emulation
 
         internal void Report() => _log.Report();
 
-        private void CountUnlessAnnounced(BinaryEmulator Instance, string Name)
+        private void CountUnlessAnnounced(BinaryEmulator Instance, long Epoch, long LateMs, string Name)
         {
-            if (!SpinWait.SpinUntil(() => Instance.WakeSignal.Current != _sleepEpoch, AnnounceMs))
-                Count(Name, _elapsedMs);
+            if (!SpinWait.SpinUntil(() => Instance.WakeSignal.Current != Epoch, AnnounceMs))
+                Count(Name, LateMs);
         }
 
         private void Count(string Name, long LateMs)

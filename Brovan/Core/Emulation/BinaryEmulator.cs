@@ -876,13 +876,42 @@ namespace Brovan.Core.Emulation
                 SchedulerLock.Pulse();
         }
 
-        // Timed wakes have no producer, so one thread wakes an idle worker every SweepIntervalMs, and at once for a host
-        // kick that no worker takes yet. While every worker is parked, any bump wakes one at once, and the next pass comes when
-        // the last one that parked asked for it. A worker that was just woken has to park again first. A running worker serves
-        // its own bumps.
+        private bool IdlePassDue()
+        {
+            SchedulerLock.AssertHeld(nameof(IdlePassDue));
+            long Now = EmulatedTickCount64;
+            if (MlfqQueuedThreads.Count != 0 || WakeSignal.Current != LastScannedWakeEpoch || Now >= EarliestWaitDeadline || _emulator.HasDeferredFrees)
+                return true;
+
+            // A pass sees the change behind a Tick only in its scan.
+            int HostDelay = Guest.HostWorkDelayMs(this);
+            return HostDelay == HostWorkDelay.Due || Now - LastFullWakeupScanTick >= (HostDelay <= HostWorkDelay.Tick ? HostWorkDelay.Tick : IdleLimitMs);
+        }
+
+        private void RunSweeper()
+        {
+            try
+            {
+                SweepLoop();
+            }
+            catch (Exception Failure)
+            {
+                EndGuestAfter(Failure, "The sweeper");
+                SignalSchedulerExit();
+            }
+        }
+
+        private void EndGuestAfter(Exception Failure, string HostThread)
+        {
+            Utils.LogError($"[Scheduler] {HostThread} stopped on an unhandled {Failure.GetType().Name}: {Failure.Message}");
+            MarkGuestEnded();
+        }
+
+        // Timed wakes have no producer, so a thread has to look for them.
         private void SweepLoop()
         {
             bool Pulse = true;
+            bool WasAllParked = true;
             while (!SchedulerExiting)
             {
                 bool AllParked;
@@ -892,7 +921,7 @@ namespace Brovan.Core.Emulation
                 {
                     WakeSignal.SweepKick.Reset();
                     bool Kicked = WakeSignal.HostKicks != HostKicksTaken && !IdleWorkerComes;
-                    bool Woken = (Pulse || Kicked) && IdleWorkers != 0;
+                    bool Woken = IdleWorkers != 0 && (Kicked || (Pulse && (WasAllParked || KeepsIdleTick || IdlePassDue())));
                     if (Woken)
                     {
                         WakeIdleWorker();
@@ -904,6 +933,7 @@ namespace Brovan.Core.Emulation
                     SleepMs = ParkedSleepMs;
                 }
 
+                WasAllParked = AllParked;
                 if (AllParked)
                 {
                     WakeSignal.WaitPast(Observed, SleepMs);
@@ -911,6 +941,8 @@ namespace Brovan.Core.Emulation
                 }
                 else
                 {
+                    // NT moves the shared clock page at each clock interrupt, also while a thread computes.
+                    Guest.RefreshGuestClock(this);
                     Pulse = !WakeSignal.SweepKick.Wait(SweepIntervalMs);
                 }
             }
@@ -1196,6 +1228,7 @@ namespace Brovan.Core.Emulation
                 Threads[Thread.ThreadId] = Thread;
                 ThreadOrder.Add((int)Thread.ThreadId);
                 Thread.Owner = this;
+                WakeSignal.Bump();
             }
         }
 
@@ -3495,7 +3528,12 @@ namespace Brovan.Core.Emulation
                 if (Check && TrySatisfyThreadWait(Thread, Now))
                 {
                     if (IdleGaps != null && !IsDeadlineExpired(Thread.WaitDeadline, Now))
-                        IdleGaps.WaitEnded(this, Worker.Index, WaitKindOf(Thread));
+                    {
+                        if (WakeScanIterating && ScanHasSeenAll)
+                            IdleGaps.FoundUnannounced(this, LastScannedWakeEpoch, Now - LastFullWakeupScanTick, "wait " + WaitKindOf(Thread));
+                        else
+                            IdleGaps.WaitEnded(this, Worker.Index, WaitKindOf(Thread));
+                    }
 
                     CompleteThreadWait(Thread);
                     Changed = true;
@@ -3513,8 +3551,19 @@ namespace Brovan.Core.Emulation
             if (Thread.State == EmulatedThreadState.Waiting && Thread.WaitActive && Thread.WaitDeadline != -1 && Thread.WaitDeadline < EarliestDeadline)
                 EarliestDeadline = Thread.WaitDeadline;
 
+            if (!Changed && WakeScanIterating)
+                CheckReadyAnnounced(Thread, InQueue);
             EnqueueMlfqThread(Thread, ReadyQueues, InQueue, Levels, SchedulerTick, WokeThread: Changed);
             return Changed;
+        }
+
+        // A wait on a deferred list was visited by the last scan but not checked.
+        private bool ScanHasSeenAll => WakeSignal.Current == LastScannedWakeEpoch && DeferredWaitChecks == 0;
+
+        private void CheckReadyAnnounced(EmulatedThread Thread, HashSet<int> InQueue)
+        {
+            if (IdleGaps != null && ScanHasSeenAll && IsMlfqRunnableThread(Thread) && !InQueue.Contains((int)Thread.ThreadId))
+                IdleGaps.FoundUnannounced(this, LastScannedWakeEpoch, EmulatedTickCount64 - LastFullWakeupScanTick, "ready thread");
         }
 
         private bool DeferWaitCheck(EmulatedThread Thread)
@@ -3894,7 +3943,10 @@ namespace Brovan.Core.Emulation
         {
             using RankedLock.Scope SchedulerScope = SchedulerLock.EnterScope();
             for (int i = IndexNewThreads(); i < WakeScanList.Count; i++)
+            {
+                CheckReadyAnnounced(WakeScanList[i], InQueue);
                 EnqueueMlfqThread(WakeScanList[i], ReadyQueues, InQueue, Levels, SchedulerTick);
+            }
         }
 
         // The dequeue, the claim and the change to Running are one section, so no other worker sees the thread
@@ -4173,7 +4225,7 @@ namespace Brovan.Core.Emulation
             {
                 try
                 {
-                    Helpers[0] = StartSchedulerThread("BrovanSchedulerSweep", SweepLoop);
+                    Helpers[0] = StartSchedulerThread("BrovanSchedulerSweep", RunSweeper);
                     for (int i = 1; i < WorkerCount; i++)
                     {
                         SchedulerWorker Extra = Workers[i];
@@ -4222,8 +4274,7 @@ namespace Brovan.Core.Emulation
                 }
                 catch (Exception ex) when (Worker.Index != 0)
                 {
-                    Utils.LogError($"[Scheduler] Worker {Worker.Index} stopped on an unhandled {ex.GetType().Name}: {ex.Message}");
-                    MarkGuestEnded();
+                    EndGuestAfter(ex, $"Worker {Worker.Index}");
                     return false;
                 }
                 finally
@@ -4310,6 +4361,7 @@ namespace Brovan.Core.Emulation
                 // The aging rebuild takes KernelLock. The wake scan does not.
                 bool AgingDue = AgingThresholdSlices > 0 && SchedulerTick % AgingThresholdSlices == 0;
                 bool ScanDue;
+                bool Scanned = false;
                 using (SchedulerLock.EnterScope())
                 {
                     if (!AgingDue && ThreadOrder.Count != KnownThreadOrderCount)
@@ -4335,6 +4387,7 @@ namespace Brovan.Core.Emulation
                 }
                 else if (ScanDue)
                 {
+                    Scanned = true;
                     using (SchedulerLock.EnterScope())
                     {
                         if (Debug)
@@ -4353,9 +4406,11 @@ namespace Brovan.Core.Emulation
 
                 if (!TryDispatchMlfqThread(Self, ReadyQueues, InQueue, Levels, out EmulatedThread ImmaBeEmulatedOOO, out int SelectedLevel, out EmulatedThreadState StateBeforeSlice))
                 {
-                    using (EnterKernelLockScope())
-                    using (SchedulerLock.EnterScope())
+                    // The scan above and its deferred checks saw every wait that this one would, unless something bumped since.
+                    if (!Scanned || WakeSignal.Current != Volatile.Read(ref LastScannedWakeEpoch))
                     {
+                        using RankedLock.Scope KernelScope = EnterKernelLockScope();
+                        using RankedLock.Scope SchedulerScope = SchedulerLock.EnterScope();
                         Mark = HoldMark();
                         UpdateMlfqWakeups(ReadyQueues, InQueue, Levels, SchedulerTick);
                         NoteHold(HoldSite.WakeScan, Mark);
