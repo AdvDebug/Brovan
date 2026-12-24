@@ -981,14 +981,8 @@ namespace Brovan.Core.Emulation.OS.Windows
             }
 
             // Valid only while the kernel lock is held.
-            internal unsafe ReadOnlySpan<byte> HostView(BinaryEmulator Instance, uint Offset, int Length)
-            {
-                if (Segments != null)
-                    return default;
-
-                IntPtr Host = Instance.GetHostPointer(FirstAddress + Offset, (ulong)Length);
-                return Host == IntPtr.Zero ? default : new ReadOnlySpan<byte>((void*)Host, Length);
-            }
+            internal ReadOnlySpan<byte> HostView(BinaryEmulator Instance, uint Offset, int Length)
+                => Segments != null ? default : Instance.WinHelper.HostView(FirstAddress + Offset, Length);
 
             internal bool Read(BinaryEmulator Instance, uint Offset, Span<byte> Into)
             {

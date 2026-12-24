@@ -1,6 +1,7 @@
 using System;
 using Brovan.Core.Emulation.Guests;
 using Brovan.Core.Helpers;
+using Brovan.Core.Settings;
 using static Brovan.Core.Helpers.BinaryHelpers;
 
 namespace Brovan.Core.Emulation.OS.Windows
@@ -206,14 +207,14 @@ namespace Brovan.Core.Emulation.OS.Windows
                 }
             }
 
-            // Bounded chunks keep a guest-sized read from growing the shared scratch buffer to the file size.
+            // A chunk is what the shared scratch buffer keeps between calls, so a large read never makes it grow and shrink.
             int Done = 0;
             bool StreamEnded = false;
             try
             {
                 while (Done < ToRead)
                 {
-                    int ChunkSize = Math.Min(IoChunkBytes, ToRead - Done);
+                    int ChunkSize = Math.Min(MemoryBudget.SharedBufferBytes, ToRead - Done);
                     Span<byte> Slice = Instance.WinHelper.Shared.GetSpan((uint)ChunkSize);
                     int Got = Stream.ReadAt(Offset + Done, Slice.Slice(0, ChunkSize));
                     if (Got <= 0)

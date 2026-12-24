@@ -1,5 +1,6 @@
 using System;
 using Brovan.Core.Helpers;
+using Brovan.Core.Settings;
 using static Brovan.Core.Helpers.BinaryHelpers;
 
 namespace Brovan.Core.Emulation.OS.Windows
@@ -138,15 +139,17 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return NTSTATUS.STATUS_INVALID_USER_BUFFER;
             }
 
-            // Bounded chunks keep a guest-sized write from growing the shared scratch buffer to the data size.
             int Done = 0;
             try
             {
                 while (Done < ToWrite)
                 {
                     int ChunkSize = Math.Min(NtReadFile.IoChunkBytes, ToWrite - Done);
-                    Span<byte> Incoming = Instance.WinHelper.ReadMemorySpan(BufferPtr + (ulong)Done, (uint)ChunkSize);
-                    if (Incoming.Length == 0)
+                    ReadOnlySpan<byte> Incoming = Instance.WinHelper.HostView(BufferPtr + (ulong)Done, ChunkSize);
+                    if (Incoming.IsEmpty)
+                        Incoming = Instance.WinHelper.ReadMemorySpan(BufferPtr + (ulong)Done, (uint)Math.Min(MemoryBudget.SharedBufferBytes, ChunkSize));
+
+                    if (Incoming.IsEmpty)
                     {
                         Instance.WinHelper.WriteIoStatusBlock(Instance, IoStatusBlockPtr, NTSTATUS.STATUS_INVALID_USER_BUFFER, 0);
                         return NTSTATUS.STATUS_INVALID_USER_BUFFER;

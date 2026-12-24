@@ -1046,6 +1046,13 @@ namespace Brovan.Core.Emulation.OS.Windows
             return Emulator._emulator.ReadMemory(Address, Buffer, Size) ? Buffer.Slice(0, (int)Size) : Span<byte>.Empty;
         }
 
+        // Good until this worker enters the guest again. Empty when the range is not one run of host memory.
+        internal unsafe ReadOnlySpan<byte> HostView(ulong Address, int Length)
+        {
+            IntPtr Host = Emulator.GetHostPointer(Address, (ulong)Length);
+            return Host == IntPtr.Zero ? default : new ReadOnlySpan<byte>((void*)Host, Length);
+        }
+
         /// <summary>
         /// Writes zero bytes from the reusable Windows syscall scratch buffer.
         /// </summary>
