@@ -3473,7 +3473,6 @@ namespace Brovan.Core.Emulation.OS.Windows
         public ushort Fnid;
         public int WindowExtraBytes;
         public bool IsDialog;
-        public ulong DialogPointer;
         public bool Dirty
         {
             get => DirtyValue;

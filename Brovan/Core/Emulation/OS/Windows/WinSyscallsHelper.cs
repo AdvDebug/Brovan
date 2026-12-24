@@ -9104,8 +9104,6 @@ namespace Brovan.Core.Emulation.OS.Windows
         private const int UserWindowParentOffset = 0x30;
         private const int UserWindowExtraBytesOffset = 0xC8;
         private const int UserWindowExtraPointerOffset = 0x128;
-        // DefDlgProcWorker reaches the DLG block user32 allocated through this slot.
-        private const int UserWindowExtraDialogPointerOffset = 0x08;
         private const int UserWindowChildOffset = 0x38;
         private const int UserWindowOwnerOffset = 0x40;
         private const int UserWindowNextOffset = 0x48;
@@ -9347,8 +9345,6 @@ namespace Brovan.Core.Emulation.OS.Windows
             Emulator._emulator.WriteMemory(Window.ClientWindowAddress + (ulong)UserWindowExtraBytesOffset, (uint)Window.WindowExtraBytes, 4);
             Emulator._emulator.WriteMemory(Window.ClientWindowAddress + (ulong)UserWindowExtraPointerOffset, ExtraBytes, 8);
 
-            if (ExtraBytes != 0 && Window.WindowExtraBytes >= UserWindowExtraDialogPointerOffset + 8)
-                Emulator._emulator.WriteMemory(ExtraBytes + UserWindowExtraDialogPointerOffset, Window.DialogPointer, 8);
             Emulator._emulator.WriteMemory(Window.ClientWindowAddress + (ulong)UserWindowUserDataOffset, Window.UserData, 8);
             Emulator._emulator.WriteMemory(Window.ClientWindowAddress + 0xB8, Window.ClientTextBytes, 4);
             Emulator._emulator.WriteMemory(Window.ClientWindowAddress + 0xC0, TextObject, 8);
