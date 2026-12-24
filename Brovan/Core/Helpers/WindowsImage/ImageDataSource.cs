@@ -19,7 +19,7 @@ namespace Brovan.Core.Helpers.WindowsImage
             {
                 int Count = Read(Offset + Total, Buffer.Slice(Total));
                 if (Count <= 0)
-                    throw new EndOfStreamException($"Truncated read at offset {Offset + Total} ({Buffer.Length - Total} bytes missing).");
+                    throw new EndOfStreamException("The file ends too early, so it is damaged or its download is incomplete.");
 
                 Total += Count;
             }

@@ -71,6 +71,14 @@ namespace Brovan.Core.Helpers.WindowsImage
 
         private static readonly string[] VersionKeyFiles = { CompositionTableSet.KeyFile };
 
+        private static readonly string[] RequiredFiles =
+        {
+            LibrariesDirectory + "/ntdll.dll", RegistryStagingDirectory + "/SYSTEM", RegistryStagingDirectory + "/SOFTWARE",
+        };
+
+        private const int ProcessorArchitectureArm64 = 12;
+        private const int FirstWindows11Build = 22000;
+
         private const int CopyBufferSize = 1 << 20;
 
         private const int MaxEmptyDirectoryDepth = 16;
@@ -247,6 +255,7 @@ namespace Brovan.Core.Helpers.WindowsImage
             if (ImageIndex < 1)
                 ImageIndex = 1;
 
+            RequireServedPlatform(Reader, ImageIndex);
             RecoverRegistrySwap(BaseDirectory);
 
             Report($"[*] {Reader.Compression} image, {Reader.ImageCount} edition(s), reading edition {ImageIndex}.");
@@ -273,6 +282,7 @@ namespace Brovan.Core.Helpers.WindowsImage
                 CollectFile(Contents, DefaultUserHive, RegistryStagingDirectory + "/" + UserHiveName, Files, Report);
             }
 
+            RequireWindows(Files, ImageIndex);
             ReplaceOwnedContent(BaseDirectory, OwnedDirectories(Files));
 
             foreach (string ImagePath in EmptyDirectories)
@@ -609,6 +619,30 @@ namespace Brovan.Core.Helpers.WindowsImage
             return true;
         }
 
+        private static void RequireServedPlatform(WimReader Reader, int ImageIndex)
+        {
+            if (!Reader.TryReadPlatform(ImageIndex, out int Architecture, out int Build))
+                return;
+
+            if (Architecture != WinSxS.ProcessorArchitectureAmd64)
+            {
+                string Processors = Architecture == ProcessorArchitectureArm64 ? "Arm" : "32-bit";
+                throw new NotSupportedException($"This is Windows for {Processors} processors. Brovan needs the x64 edition of Windows 11 on every device, phones included.");
+            }
+
+            if (Build != 0 && Build < FirstWindows11Build)
+                throw new NotSupportedException($"This Windows is older than Windows 11 (build {Build}). Brovan needs the files of Windows 11.");
+        }
+
+        private static void RequireWindows(List<PendingFile> Files, int ImageIndex)
+        {
+            foreach (string Required in RequiredFiles)
+            {
+                if (!Files.Exists(Pending => string.Equals(Pending.Name, Required, StringComparison.OrdinalIgnoreCase)))
+                    throw new FileNotFoundException($"Edition {ImageIndex} of this image is not a complete Windows. Choose a Windows 11 ISO.");
+            }
+        }
+
         /// <summary>
         /// Accepts either an ISO holding sources/install.wim (or install.esd) or a bare WIM.
         /// </summary>
@@ -634,7 +668,7 @@ namespace Brovan.Core.Helpers.WindowsImage
                 return Esd;
             }
 
-            throw new FileNotFoundException("The media contains neither sources/install.wim nor sources/install.esd.");
+            throw new FileNotFoundException("This ISO holds no Windows to install. Choose a Windows 11 ISO.");
         }
 
         // The C:\Windows folders that hold no file in the image, such as Temp and Installer, are copied whole as empty folders.

@@ -23,7 +23,7 @@ namespace Brovan.Core.Helpers.WindowsImage
         {
             UdfVolume? Udf = UdfVolume.TryOpen(Source);
             if (Udf == null)
-                throw new InvalidDataException("The image is not a UDF volume.");
+                throw new InvalidDataException("This file is not a Windows ISO, or its download is incomplete.");
 
             return new IsoReader(Source, Udf);
         }

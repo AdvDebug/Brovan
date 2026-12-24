@@ -2,7 +2,10 @@ using System;
 using System.Buffers;
 using System.Buffers.Binary;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
+using System.Xml;
+using Brovan.Core.Emulation.OS.Windows;
 
 namespace Brovan.Core.Helpers.WindowsImage
 {
@@ -80,9 +83,11 @@ namespace Brovan.Core.Helpers.WindowsImage
 
         // wimgapi writes solid resources in 64 MB chunks, its largest.
         private const int MaxChunkSize = 64 << 20;
+        private const int MaxDescriptionBytes = 4 << 20;
 
         private readonly ImageDataSource Source;
         private readonly bool OwnsSource;
+        private readonly WimResource Description;
         private readonly Dictionary<Sha1Hash, WimBlob> BlobsByHash = new Dictionary<Sha1Hash, WimBlob>();
         private readonly List<WimBlob> MetadataBlobs = new List<WimBlob>();
         private readonly Dictionary<WimResource, WimResourceSource> DecodedResources = new Dictionary<WimResource, WimResourceSource>();
@@ -128,6 +133,7 @@ namespace Brovan.Core.Helpers.WindowsImage
                 throw new NotSupportedException("Split WIM images are not supported; supply the single file media instead.");
 
             WimResource BlobTable = ReadResourceHeader(Header.Slice(48));
+            Description = ReadResourceHeader(Header.Slice(72));
             ReadBlobTable(BlobTable);
         }
 
@@ -306,6 +312,54 @@ namespace Brovan.Core.Helpers.WindowsImage
         public WimBlob? FindBlob(in WimDirectoryEntry Entry)
         {
             return FindBlob(Entry.Hash);
+        }
+
+        public bool TryReadPlatform(int ImageIndex, out int Architecture, out int Build)
+        {
+            Architecture = -1;
+            Build = 0;
+
+            if (Description.UncompressedSize <= 0 || Description.UncompressedSize > MaxDescriptionBytes)
+                return false;
+
+            byte[] Text = new byte[(int)Description.UncompressedSize];
+            using (ImageDataSource Contents = OpenResource(Description))
+                Contents.ReadExact(0, Text);
+
+            string Index = ImageIndex.ToString(CultureInfo.InvariantCulture);
+
+            try
+            {
+                using XmlReader Reader = WinSxS.CreateManifestReader(Text);
+                while (Reader.ReadToFollowing("IMAGE"))
+                {
+                    if (Reader.GetAttribute("INDEX") != Index)
+                        continue;
+
+                    using XmlReader Image = Reader.ReadSubtree();
+                    while (Image.Read())
+                    {
+                        if (Image.NodeType != XmlNodeType.Element || Image.Name is not ("ARCH" or "BUILD"))
+                            continue;
+
+                        bool IsBuild = Image.Name == "BUILD";
+                        if (!Image.Read() || !int.TryParse(Image.Value, NumberStyles.None, CultureInfo.InvariantCulture, out int Value))
+                            continue;
+
+                        if (IsBuild)
+                            Build = Value;
+                        else
+                            Architecture = Value;
+                    }
+
+                    return Architecture >= 0;
+                }
+            }
+            catch (XmlException)
+            {
+            }
+
+            return false;
         }
 
         /// <summary>

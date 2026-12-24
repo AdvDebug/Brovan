@@ -53,7 +53,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         private const byte StreamHandleSection = 3;
 
         private const ushort ProcessorArchitectureIntel = 0;
-        private const ushort ProcessorArchitectureAmd64 = 9;
+        internal const ushort ProcessorArchitectureAmd64 = 9;
         private const ushort ProcessorArchitectureIa32OnWin64 = 10;
 
         private static readonly XmlReaderSettings ManifestReaderSettings = new XmlReaderSettings
