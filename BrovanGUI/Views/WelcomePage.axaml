@@ -6,13 +6,25 @@
              x:DataType="vm:WelcomeViewModel">
 
     <StackPanel HorizontalAlignment="Center" VerticalAlignment="Center" Spacing="20" Width="520" Margin="32">
-        <Image Source="/Assets/brovan.ico" Width="56" Height="56" HorizontalAlignment="Center" RenderOptions.BitmapInterpolationMode="HighQuality" />
+        <Image Source="/Assets/brovan.ico" Width="56" Height="56" HorizontalAlignment="Center" RenderOptions.BitmapInterpolationMode="HighQuality"
+               IsVisible="{Binding !$parent[Window].((vm:MainViewModel)DataContext).Companion}" />
         <StackPanel Spacing="8">
             <TextBlock Classes="h1" Text="Your library is empty" HorizontalAlignment="Center" />
             <TextBlock Text="Add a Windows or Linux program. Each one gets a profile with its own settings, and Brovan launches it from here."
                        FontSize="14" LineHeight="21" Foreground="{DynamicResource TextSecondary}" TextAlignment="Center" TextWrapping="Wrap" />
         </StackPanel>
-        <views:DropZone Classes="dropzone" Height="150" Command="{Binding AddProgramCommand}">
+        <views:DropZone Classes="dropzone" Command="{Binding AddProgramCommand}" IsVisible="{Binding $parent[Window].((vm:MainViewModel)DataContext).Companion}">
+            <Panel>
+                <Rectangle Classes="dash" StrokeThickness="1.5" StrokeDashArray="4,3" RadiusX="10" RadiusY="10" />
+                <StackPanel HorizontalAlignment="Center" Margin="0,18,0,16">
+                    <ContentControl ContentTemplate="{StaticResource SpeechBubble}" Content="Got a game for me?" HorizontalAlignment="Center" />
+                    <views:CompanionView Scene="Waiting" HorizontalAlignment="Center" Margin="0,2,0,12" />
+                    <TextBlock Text="Drop a program here" FontSize="14" HorizontalAlignment="Center" />
+                    <TextBlock Text="A Windows .exe or a Linux program" FontSize="12" Foreground="{DynamicResource TextTertiary}" HorizontalAlignment="Center" Margin="0,4,0,0" />
+                </StackPanel>
+            </Panel>
+        </views:DropZone>
+        <views:DropZone Classes="dropzone" Height="150" Command="{Binding AddProgramCommand}" IsVisible="{Binding !$parent[Window].((vm:MainViewModel)DataContext).Companion}">
             <Panel>
                 <Rectangle Classes="dash" StrokeThickness="1.5" StrokeDashArray="4,3" RadiusX="10" RadiusY="10" />
                 <StackPanel Spacing="6" HorizontalAlignment="Center" VerticalAlignment="Center">

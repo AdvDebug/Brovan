@@ -32,6 +32,7 @@
             <StackPanel>
                 <TextBlock Classes="group" Text="APPEARANCE" />
                 <Border Classes="groupcard">
+                    <StackPanel>
                     <views:SettingCard Header="Theme" Description="How this window looks.">
                         <ComboBox Classes="setting" ItemsSource="{Binding Themes}" SelectedItem="{Binding SelectedTheme}">
                             <ComboBox.ItemTemplate>
@@ -41,6 +42,10 @@
                             </ComboBox.ItemTemplate>
                         </ComboBox>
                     </views:SettingCard>
+                    <views:SettingCard Header="Show the little robot" Description="He shows up in an empty library, during an installation and after a crash. Never while a program runs.">
+                        <ToggleSwitch IsChecked="{Binding Companion}" VerticalAlignment="Center" OnContent="" OffContent="" MinWidth="0" />
+                    </views:SettingCard>
+                    </StackPanel>
                 </Border>
             </StackPanel>
 

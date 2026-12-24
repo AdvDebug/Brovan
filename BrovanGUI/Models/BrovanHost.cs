@@ -586,6 +586,19 @@ namespace BrovanGUI.Models
         [return: MarshalAs(UnmanagedType.Bool)]
         private static extern bool SetProcessInformation(IntPtr Process, int InformationClass, ref ProcessPowerThrottlingState Information, uint Size);
 
+        public static bool AnimationsEnabled { get; } = ReadAnimationsEnabled();
+
+        private const uint SpiGetClientAreaAnimation = 0x1042;
+
+        private static bool ReadAnimationsEnabled()
+        {
+            return !OperatingSystem.IsWindows() || !SystemParametersInfoW(SpiGetClientAreaAnimation, 0, out int Enabled, 0) || Enabled != 0;
+        }
+
+        [DllImport("user32.dll")]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool SystemParametersInfoW(uint Action, uint Parameter, out int Value, uint Flags);
+
         public static void OpenExternal(string Target)
         {
             try

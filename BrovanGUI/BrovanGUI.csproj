@@ -21,6 +21,7 @@
 
     <ItemGroup>
         <AvaloniaResource Include="Assets\brovan.ico" />
+        <AvaloniaResource Include="Assets\*.png" />
         <Compile Include="../Brovan/Core/Helpers/InstalledProgramsFingerprint.cs" Link="Models/InstalledProgramsFingerprint.cs" />
         <Compile Include="../Brovan/Core/Helpers/WindowsGuestIdentity.cs" Link="Models/WindowsGuestIdentity.cs" />
         <Compile Include="../Brovan/Core/Helpers/SessionIdentity.cs" Link="Models/SessionIdentity.cs" />

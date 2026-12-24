@@ -133,6 +133,14 @@ namespace BrovanGUI.ViewModels
             private set => Set(ref InstallingDxvkValue, value);
         }
 
+        private WorkProgress? WorkValue;
+
+        public WorkProgress? Work
+        {
+            get => WorkValue;
+            private set => Set(ref WorkValue, value);
+        }
+
         public bool CanRunTool => BrovanFound && !Busy;
         public bool CanInstallWindows => CanRunTool && LicenseAccepted;
 
@@ -262,15 +270,73 @@ namespace BrovanGUI.ViewModels
         private async Task<int> Run(string Title, params string[] Arguments)
         {
             IsBusy = true;
+            WorkProgress Current = new WorkProgress(Title);
+            void Follow()
+            {
+                if (Owner.Output.Lines.Count != 0)
+                    Current.Read(Owner.Output.Lines[Owner.Output.Lines.Count - 1]);
+            }
+
+            Work = Current;
+            Owner.Output.Lines.Changed += Follow;
             try
             {
                 return await Owner.RunTool(Title, Arguments);
             }
             finally
             {
+                Owner.Output.Lines.Changed -= Follow;
+                Work = null;
                 IsBusy = false;
                 Refresh();
             }
+        }
+    }
+
+    public sealed class WorkProgress : ObservableObject
+    {
+        private const string Marker = "[*] ";
+        private string DetailValue = "This can take a few minutes. You can keep using your computer.";
+        private double PartValue;
+
+        public WorkProgress(string Title)
+        {
+            this.Title = Title;
+        }
+
+        public string Title { get; }
+
+        public string Detail
+        {
+            get => DetailValue;
+            private set => Set(ref DetailValue, value);
+        }
+
+        public double Part
+        {
+            get => PartValue;
+            private set
+            {
+                if (Set(ref PartValue, value))
+                    Raise(nameof(PartUnknown));
+            }
+        }
+
+        public bool PartUnknown => PartValue == 0;
+
+        // The importer writes "[*] 250 of 3421 files, 96 MB."
+        public void Read(string Line)
+        {
+            if (!Line.StartsWith(Marker, StringComparison.Ordinal))
+                return;
+
+            string[] Words = Line.Substring(Marker.Length).Split(' ', 5);
+            if (Words.Length < 4 || Words[1] != "of" || !Words[3].StartsWith("files", StringComparison.Ordinal)
+                || !int.TryParse(Words[0], out int Done) || !int.TryParse(Words[2], out int Total) || Done <= 0 || Total < Done)
+                return;
+
+            Part = (double)Done / Total;
+            Detail = Line.Substring(Marker.Length);
         }
     }
 

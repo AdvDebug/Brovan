@@ -206,6 +206,20 @@ namespace BrovanGUI.ViewModels
                 Base != null && BaseComparer.Equals(Profile.Model.InstalledBase, Base));
         }
 
+        public bool Companion
+        {
+            get => Library.Companion;
+            set
+            {
+                if (Library.Companion == value)
+                    return;
+
+                Library.Companion = value;
+                Raise();
+                Save();
+            }
+        }
+
         public bool HasSelection => Selected != null;
         public bool HasProfiles => ProfilesForSelectedBase().Any();
         public bool HasVisibleProfiles => VisibleProfiles.Count != 0;
@@ -925,6 +939,8 @@ namespace BrovanGUI.ViewModels
 
                 Run.Outcome = Found.Outcome?.Summary ?? "Ended before Brovan recorded why";
                 Profile.RunDescribed();
+                if (!Run.Stopped && (Found.Outcome?.Crashed ?? Run.ExitCode != 0))
+                    Profile.ShowCrash(Run, Found.Outcome);
                 Save();
             }
             catch (Exception Error)

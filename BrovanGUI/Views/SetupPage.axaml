@@ -21,6 +21,8 @@
                 </Button>
             </Grid>
 
+            <ContentControl Content="{Binding Work}" ContentTemplate="{StaticResource WorkCard}" IsVisible="{Binding Work, Converter={x:Static ObjectConverters.IsNotNull}}" />
+
             <StackPanel>
                 <TextBlock Classes="group" Text="REQUIRED" />
                 <Border Classes="groupcard">

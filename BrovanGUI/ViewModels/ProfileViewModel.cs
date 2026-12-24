@@ -158,6 +158,7 @@ namespace BrovanGUI.ViewModels
                 RaiseStatus();
                 if (value)
                 {
+                    Crash = null;
                     RunClock ??= new DispatcherTimer(TimeSpan.FromSeconds(1), DispatcherPriority.Background, (_, _) => Raise(nameof(RecentRuns)));
                     RunClock.Start();
                 }
@@ -257,6 +258,20 @@ namespace BrovanGUI.ViewModels
         }
 
         public void RunDescribed() => Raise(nameof(RecentRuns));
+
+        private CrashNotice? CrashValue;
+
+        public CrashNotice? Crash
+        {
+            get => CrashValue;
+            private set => Set(ref CrashValue, value);
+        }
+
+        public void ShowCrash(RunRecord Run, RunListingOutcome? Outcome)
+        {
+            if (!Running && Model.Runs.Count != 0 && Model.Runs[0] == Run)
+                Crash = new CrashNotice(this, Owner, Run, Outcome, () => Crash = null);
+        }
         public bool StatusWarn => !Running && (ExecutableMissing || LastExit is int Code && Code != 0);
         public bool CanLocate => !IsInstalled && ExecutableMissing && !Running;
         public bool CanLaunch => !ExecutableMissing && !Running;
@@ -516,6 +531,42 @@ namespace BrovanGUI.ViewModels
         public RelayCommand? OpenLogCommand { get; }
         public AsyncCommand? ExportReportCommand { get; }
         public bool HasLog => OpenLogCommand != null;
+    }
+
+    public sealed class CrashNotice
+    {
+        private const string DllNotFound = "STATUS_DLL_NOT_FOUND";
+
+        public CrashNotice(ProfileViewModel Profile, MainViewModel Owner, RunRecord Run, RunListingOutcome? Outcome, Action Close)
+        {
+            Title = Profile.Name + " stopped by itself";
+            string Summary = Outcome?.Summary ?? "Brovan ended before it could record why";
+            int Offset = Summary.IndexOf("+0x", StringComparison.Ordinal);
+            Reason = (Offset < 0 ? Summary : Summary.Substring(0, Offset)) + ".";
+            CanInstallRuntimes = Outcome?.Name == DllNotFound && Owner.Setup.HostIsLinux && !Owner.Setup.RuntimesReady;
+            if (CanInstallRuntimes)
+                Reason += " Installing the Visual C++ runtimes usually fixes that.";
+
+            RetryCommand = Profile.LaunchCommand;
+            CloseCommand = new RelayCommand(Close);
+            InstallRuntimesCommand = new RelayCommand(() =>
+            {
+                Owner.ShowSetupCommand.Execute(null);
+                if (Owner.Setup.InstallRuntimesCommand.CanExecute(null))
+                    Owner.Setup.InstallRuntimesCommand.Execute(null);
+            });
+            if (Run.Session is string Session)
+                SaveReportCommand = new AsyncCommand(() => Owner.ExportRunReport(Session), Owner.ReportError);
+        }
+
+        public string Title { get; }
+        public string Reason { get; }
+        public bool CanInstallRuntimes { get; }
+        public bool CanSaveReport => SaveReportCommand != null;
+        public AsyncCommand RetryCommand { get; }
+        public RelayCommand InstallRuntimesCommand { get; }
+        public AsyncCommand? SaveReportCommand { get; }
+        public RelayCommand CloseCommand { get; }
     }
 
     public sealed class WelcomeViewModel

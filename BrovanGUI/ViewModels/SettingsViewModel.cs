@@ -75,6 +75,12 @@ namespace BrovanGUI.ViewModels
             }
         }
 
+        public bool Companion
+        {
+            get => Owner.Companion;
+            set => Owner.Companion = value;
+        }
+
         public List<CategoryViewModel> Categories
         {
             get => CategoryList;

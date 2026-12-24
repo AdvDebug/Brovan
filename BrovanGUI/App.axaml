@@ -1,6 +1,7 @@
 <Application xmlns="https://github.com/avaloniaui"
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
              xmlns:views="using:BrovanGUI.Views"
+             xmlns:vm="using:BrovanGUI.ViewModels"
              xmlns:sys="using:System"
              x:Class="BrovanGUI.App"
              RequestedThemeVariant="Dark">
@@ -17,6 +18,29 @@
 
     <Application.Resources>
         <ResourceDictionary>
+            <DataTemplate x:Key="SpeechBubble" x:DataType="sys:String">
+                <StackPanel>
+                    <Panel>
+                        <Border Background="#7F8FD6" Margin="3,0" />
+                        <Border Background="#7F8FD6" Margin="0,3" />
+                        <Border Background="#141C38" Margin="3" Padding="13,5,13,6">
+                            <TextBlock Text="{Binding}" FontSize="14" FontWeight="SemiBold" Foreground="#EEF1F8" />
+                        </Border>
+                    </Panel>
+                    <Border Background="#7F8FD6" Width="9" Height="3" HorizontalAlignment="Left" Margin="34,0,0,0" />
+                    <Border Background="#7F8FD6" Width="3" Height="3" HorizontalAlignment="Left" Margin="37,0,0,0" />
+                </StackPanel>
+            </DataTemplate>
+            <DataTemplate x:Key="WorkCard" x:DataType="vm:WorkProgress">
+                <Border Classes="groupcard" Padding="24,8,24,22">
+                    <StackPanel Spacing="4">
+                        <views:CompanionView Scene="Playing" HorizontalAlignment="Center" IsVisible="{Binding $parent[Window].((vm:MainViewModel)DataContext).Companion}" Margin="0,0,0,10" />
+                        <TextBlock Text="{Binding Title}" FontSize="18" FontWeight="SemiBold" TextAlignment="Center" TextWrapping="Wrap" />
+                        <TextBlock Classes="muted" FontSize="13" Text="{Binding Detail}" TextAlignment="Center" />
+                        <ProgressBar Value="{Binding Part}" Maximum="1" IsIndeterminate="{Binding PartUnknown}" Width="290" Margin="0,12,0,0" HorizontalAlignment="Center" />
+                    </StackPanel>
+                </Border>
+            </DataTemplate>
             <ResourceDictionary.ThemeDictionaries>
                 <ResourceDictionary x:Key="Dark">
                     <SolidColorBrush x:Key="BgWindow" Color="#141414" />

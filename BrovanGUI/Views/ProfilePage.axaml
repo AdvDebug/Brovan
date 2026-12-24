@@ -120,6 +120,32 @@
                                 IsVisible="{Binding BackendWarning, Converter={x:Static StringConverters.IsNotNullOrEmpty}}" />
             </StackPanel>
 
+            <ContentControl Content="{Binding Crash}" IsVisible="{Binding Crash, Converter={x:Static ObjectConverters.IsNotNull}}">
+                <ContentControl.ContentTemplate>
+                    <DataTemplate DataType="vm:CrashNotice">
+                        <Border Classes="groupcard">
+                            <Panel>
+                                <StackPanel Margin="24,20,24,22">
+                                    <views:CompanionView Scene="Repairing" HorizontalAlignment="Center" IsVisible="{Binding $parent[Window].((vm:MainViewModel)DataContext).Companion}" Margin="0,0,0,14" />
+                                    <TextBlock Text="{Binding Title}" FontSize="18" FontWeight="SemiBold" TextAlignment="Center" TextWrapping="Wrap" />
+                                    <TextBlock Classes="muted" FontSize="13" Text="{Binding Reason}" TextAlignment="Center" MaxWidth="560" Margin="0,4,0,0" />
+                                    <StackPanel Orientation="Horizontal" Spacing="10" HorizontalAlignment="Center" Margin="0,16,0,0">
+                                        <Button Classes="accent secondary" Command="{Binding InstallRuntimesCommand}" IsVisible="{Binding CanInstallRuntimes}">
+                                            <TextBlock Text="Install runtimes" Foreground="White" />
+                                        </Button>
+                                        <Button Classes="secondary" Content="Try again" Command="{Binding RetryCommand}" />
+                                        <Button Classes="secondary" Content="Save a report" Command="{Binding SaveReportCommand}" IsVisible="{Binding CanSaveReport}" />
+                                    </StackPanel>
+                                </StackPanel>
+                                <Button Classes="iconbtn" Command="{Binding CloseCommand}" ToolTip.Tip="Close" HorizontalAlignment="Right" VerticalAlignment="Top" Margin="8">
+                                    <Path Classes="icon muted" Width="11" Height="11" Data="{StaticResource IconClose}" />
+                                </Button>
+                            </Panel>
+                        </Border>
+                    </DataTemplate>
+                </ContentControl.ContentTemplate>
+            </ContentControl>
+
             <StackPanel IsVisible="{Binding HasRuns}">
                 <Grid ColumnDefinitions="*,Auto">
                     <TextBlock Classes="group" Text="RECENT RUNS" />

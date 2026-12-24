@@ -56,6 +56,7 @@ namespace BrovanGUI.Models
         public bool LicenseAccepted { get; set; }
         public bool WelcomeDone { get; set; }
         public bool SortByRecent { get; set; }
+        public bool Companion { get; set; } = true;
         public Dictionary<string, string> Defaults { get; set; } = new();
         public List<Profile> Profiles { get; set; } = new();
         public List<Profile> RemovedInstalled { get; set; } = new();
@@ -73,8 +74,17 @@ namespace BrovanGUI.Models
 
     public sealed class RunListingOutcome
     {
+        public string? Kind { get; set; }
+        public string? Status { get; set; }
+        public string? Name { get; set; }
         public string? Summary { get; set; }
         public bool Clean { get; set; }
+
+        // A program chooses its own exit code. An NTSTATUS error, an exception code such as 0xE0434352 or a signal is not its choice.
+        [JsonIgnore]
+        public bool Crashed => !Clean && Name != "STATUS_CONTROL_C_EXIT" && (Kind != "guest-exit" || Name?.StartsWith("signal ", StringComparison.Ordinal) == true
+            || Status?.StartsWith("0xC", StringComparison.OrdinalIgnoreCase) == true || Status?.StartsWith("0xE", StringComparison.OrdinalIgnoreCase) == true
+            || Name == "STATUS_BREAKPOINT");
     }
 
     [JsonSourceGenerationOptions(WriteIndented = true, PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase, DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull)]
