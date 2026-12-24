@@ -181,7 +181,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             }
 
             WindowsFileStream Stream = FileObj.GetFileStream();
-            if (Stream == null || (!Stream.ExistsAsFile && !Stream.HoldsReadableFile))
+            if (Stream == null || (!Stream.HoldsReadableFile && !Stream.ExistsAsFile))
             {
                 Instance.WinHelper.WriteIoStatusBlock(Instance, IoStatusBlockPtr, NTSTATUS.STATUS_OBJECT_NAME_NOT_FOUND, 0);
                 return NTSTATUS.STATUS_OBJECT_NAME_NOT_FOUND;

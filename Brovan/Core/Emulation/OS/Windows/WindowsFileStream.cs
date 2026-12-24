@@ -25,6 +25,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         private string CachedHandlePath;
         private bool CachedHandleWritable;
         private bool CachedHandleReadable;
+        private bool CachedHandleInReadLayer;
         private HostFileReadLease? ReadLease;
         private EventWaitHandle? ReadEvent;
 
@@ -379,7 +380,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             get
             {
                 lock (HandleLock)
-                    return CachedHandle != null && CachedHandleReadable && string.Equals(CachedHandlePath, EffectiveReadHostPath, StringComparison.Ordinal);
+                    return HoldsWriteStoreFile || (CachedHandle != null && CachedHandleReadable && string.Equals(CachedHandlePath, EffectiveReadHostPath, StringComparison.Ordinal));
             }
         }
 
@@ -1018,13 +1019,10 @@ namespace Brovan.Core.Emulation.OS.Windows
             }
         }
 
-        // A held handle stays on the file it opened, as an NT handle stays on its file object.
+        // A copy in the write store takes the place of a file in the read layer, so a handle there is asked for again.
         private SafeFileHandle AcquireReadHandle()
         {
-            if (Nameless)
-                return CachedHandle;
-
-            if (HoldsWriteHandle && CachedHandleReadable)
+            if (Nameless || HoldsWriteStoreFile)
                 return CachedHandle;
 
             string HostPath = EffectiveReadHostPath;
@@ -1056,6 +1054,10 @@ namespace Brovan.Core.Emulation.OS.Windows
             CachedHandleReadable = true;
             return CachedHandle;
         }
+
+        // WriteHostPath looks for links in the whole path, which a read of a system file never needs.
+        private bool HoldsWriteStoreFile =>
+            CachedHandle != null && CachedHandleReadable && !CachedHandleInReadLayer && string.Equals(CachedHandlePath, WriteHostPath, StringComparison.Ordinal);
 
         private bool HoldsWriteHandle =>
             CachedHandle != null && CachedHandleWritable && string.Equals(CachedHandlePath, WriteHostPath, StringComparison.Ordinal);
@@ -1108,7 +1110,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                     return;
 
                 if (!ReadsWriteStore
-                    && !TryOpenStore(ReadHostPath, ReadData, out Kind, out IsFile, out IsDirectory, out Attributes))
+                    && !TryOpenStore(ReadHostPath, ReadData, out Kind, out IsFile, out IsDirectory, out Attributes, InReadLayer: true))
                     return;
 
                 ReadLookupKind = Kind;
@@ -1173,7 +1175,8 @@ namespace Brovan.Core.Emulation.OS.Windows
             return GeneralHelper.IO.TryGetHostAttributes(new FileInfo(HostPath), out Attributes);
         }
 
-        private bool TryOpenStore(string HostPath, bool ReadData, out GeneralHelper.IO.HostEntryKind Kind, out bool IsFile, out bool IsDirectory, out FileAttributes Attributes)
+        private bool TryOpenStore(string HostPath, bool ReadData, out GeneralHelper.IO.HostEntryKind Kind, out bool IsFile, out bool IsDirectory, out FileAttributes Attributes,
+            bool InReadLayer = false)
         {
             IsFile = false;
             IsDirectory = false;
@@ -1195,6 +1198,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 CachedHandlePath = HostPath;
                 CachedHandleWritable = false;
                 CachedHandleReadable = ReadData && IsFile;
+                CachedHandleInReadLayer = InReadLayer;
             }
 
             return true;
@@ -1214,6 +1218,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             CachedHandlePath = null;
             CachedHandleWritable = false;
             CachedHandleReadable = false;
+            CachedHandleInReadLayer = false;
         }
 
         protected override void Dispose(bool disposing)
