@@ -113,10 +113,10 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
                 for (int Row = 0; Row < Height; Row++)
                 {
-                    int SourceRow = (int)((long)Row * SourceHeight / Height);
+                    int SourceRow = BlitRows.SampleAt(Row, Height, SourceHeight);
                     for (int Column = 0; Column < Width; Column++)
                     {
-                        int Source = SourceRow * SourceWidth + (int)((long)Column * SourceWidth / Width);
+                        int Source = SourceRow * SourceWidth + BlitRows.SampleAt(Column, Width, SourceWidth);
                         ref uint Pixel = ref Target[Row * Width + Column];
                         if (Alpha)
                         {

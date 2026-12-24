@@ -3275,16 +3275,16 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         // false when no part of the source is inside.
         internal static bool TryDrawDibRect(BinaryEmulator Instance, ulong Hdc, ulong BitsAddress, in DibHeader Header, uint Usage,
             long BufferRows, int DestX, int DestY, int DestWidth, int DestHeight, int SourceX, long SourceTop, int SourceWidth,
-            int SourceHeight, uint Rop, out bool Drawn)
+            int SourceHeight, bool MirrorX, bool MirrorY, uint Rop, out bool Drawn)
         {
             return TryDrawDibRect(Instance, Hdc, default, BitsAddress, Header, Usage, BufferRows, DestX, DestY, DestWidth, DestHeight,
-                SourceX, SourceTop, SourceWidth, SourceHeight, Rop, out Drawn);
+                SourceX, SourceTop, SourceWidth, SourceHeight, MirrorX, MirrorY, Rop, out Drawn);
         }
 
         // A Target with bits is drawn into directly, with no DC.
         private static bool TryDrawDibRect(BinaryEmulator Instance, ulong Hdc, in Win32kBitmap Target, ulong BitsAddress, in DibHeader Header,
             uint Usage, long BufferRows, int DestX, int DestY, int DestWidth, int DestHeight, int SourceX, long SourceTop, int SourceWidth,
-            int SourceHeight, uint Rop, out bool Drawn)
+            int SourceHeight, bool MirrorX, bool MirrorY, uint Rop, out bool Drawn)
         {
             Drawn = false;
             if (!IsBlitExtentValid(DestWidth, DestHeight) || !IsBlitExtentValid(SourceWidth, SourceHeight))
@@ -3299,10 +3299,13 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
             int BlockWidth = (int)(Right - Left);
             int BlockHeight = (int)(Bottom - Top);
-            long DestLeft = DestX + (Left - SourceX) * DestWidth / SourceWidth;
-            long DestRight = DestX + (Right - SourceX) * DestWidth / SourceWidth;
-            long DestTop = DestY + (Top - SourceTop) * DestHeight / SourceHeight;
-            long DestBottom = DestY + (Bottom - SourceTop) * DestHeight / SourceHeight;
+            GdiClipRect Inside = new()
+            {
+                Left = (int)(Left - SourceX),
+                Top = (int)(Top - SourceTop),
+                Right = (int)(Right - SourceX),
+                Bottom = (int)(Bottom - SourceTop),
+            };
 
             bool ForWindow = false;
             bool Pooled = true;
@@ -3317,21 +3320,10 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                     return false;
 
                 Drawn = true;
-                if (DestRight <= DestLeft || DestBottom <= DestTop || DestRight > int.MaxValue || DestBottom > int.MaxValue)
-                    return true;
-
-                int X = (int)DestLeft;
-                int Y = (int)DestTop;
-                int Width = (int)(DestRight - DestLeft);
-                int Height = (int)(DestBottom - DestTop);
-                if (Target.BitsAddress != 0)
-                    return TryBlitBlockIntoBitmap(Instance, Target, X, Y, Width, Height, Block, BlockWidth, BlockHeight, Rop, 0);
-
-                if (!ForWindow)
-                    return BlitBlockToDc(Instance, Hdc, X, Y, Width, Height, Block, BlockWidth, BlockHeight, Rop);
-
-                Handed = true;
-                return BlitOwnedBlockToDc(Instance, Hdc, X, Y, Width, Height, Pixels, Pooled, BlockWidth, BlockHeight, Rop);
+                BlitRows.Mirror(Block, ref Inside, SourceWidth, SourceHeight, MirrorX, MirrorY);
+                StretchJoin Join = Target.BitsAddress != 0 ? StretchJoin.None : Instance.WinHelper.ReadDcStretchJoin(Hdc);
+                return DrawSourcePart(Instance, Hdc, Target, DestX, DestY, DestWidth, DestHeight, Pixels, ForWindow, Pooled, Inside, SourceWidth,
+                    SourceHeight, false, Join, Rop, out Handed);
             }
             finally
             {
@@ -3345,7 +3337,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         {
             long SourceTop = GetDibSourceTop(StartScan, Scans, SourceY, Height);
             return TryDrawDibRect(Instance, Hdc, BitsAddress, Header, Usage, Scans, DestX, DestY, Width, Height, SourceX, SourceTop,
-                Width, Height, SrcCopyRop, out _);
+                Width, Height, false, false, SrcCopyRop, out _);
         }
 
         // NT: GrepSetDIBits draws the whole DIB at the top left of the bitmap.
@@ -3354,7 +3346,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         {
             long SourceTop = GetDibSourceTop(StartScan, Scans, 0, Header.Rows);
             return Bitmap.BitsAddress != 0 && TryDrawDibRect(Instance, 0, Bitmap, BitsAddress, Header, Usage, Scans, 0, 0, Header.Width,
-                Header.Rows, 0, SourceTop, Header.Width, Header.Rows, SrcCopyRop, out _);
+                Header.Rows, 0, SourceTop, Header.Width, Header.Rows, false, false, SrcCopyRop, out _);
         }
 
         // Layout of the region object NtGdiCreateRectRgn builds.
@@ -4747,7 +4739,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                     ReadOnlySpan<uint> Pixels = Gathered;
                     if (!Solid)
                     {
-                        int SourceRow = (int)((long)(Row - Y) * SourceHeight / Height);
+                        int SourceRow = BlitRows.SampleAt(Row - Y, Height, SourceHeight);
                         ReadOnlySpan<uint> SourceLine = Source.Slice(SourceRow * SourceWidth, SourceWidth);
                         if (Unscaled)
                         {
@@ -4822,6 +4814,102 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 if (!Taken && Pooled)
                     ArrayPool<uint>.Shared.Return(Owned);
             }
+        }
+
+        // NT: a negative extent covers Start + Extent + 1 through Start.
+        internal static bool OrderExtent(ref int Start, ref int Extent)
+        {
+            long Moved = Start;
+            if (!OrderExtent(ref Moved, ref Extent) || Moved < int.MinValue)
+                return false;
+
+            Start = (int)Moved;
+            return true;
+        }
+
+        internal static bool OrderExtent(ref long Start, ref int Extent)
+        {
+            if (Extent >= 0)
+                return true;
+
+            if (Extent == int.MinValue)
+                return false;
+
+            Start += Extent + 1;
+            Extent = -Extent;
+            return true;
+        }
+
+        internal static bool TryLocateBlitSource(BinaryEmulator Instance, ulong Hdc, ref int X, ref int Y, int Width, int Height,
+            out Win32kBitmap Source, out GdiClipRect Inside)
+        {
+            Inside = default;
+            if (!TryGetDcBitmap(Instance, Hdc, out Source) || !CanBlitBitmap(Source))
+                return false;
+
+            Instance.WinHelper.ReadDcOrigin(Hdc, out int OffsetX, out int OffsetY);
+            X += OffsetX;
+            Y += OffsetY;
+            Inside.Left = (int)Math.Clamp(-(long)X, 0, Width);
+            Inside.Top = (int)Math.Clamp(-(long)Y, 0, Height);
+            Inside.Right = (int)Math.Clamp((long)Source.Width - X, Inside.Left, Width);
+            Inside.Bottom = (int)Math.Clamp((long)Source.Height - Y, Inside.Top, Height);
+            return true;
+        }
+
+        // NT draws nothing for the part of a source rectangle that is outside the source. Pixels holds the part Inside.
+        internal static bool DrawSourcePart(BinaryEmulator Instance, ulong Hdc, in Win32kBitmap Target, int X, int Y, int Width, int Height,
+            uint[] Pixels, bool ForWindow, bool Pooled, in GdiClipRect Inside, int SourceWidth, int SourceHeight, bool Near, StretchJoin Join,
+            uint Rop, out bool Handed)
+        {
+            Handed = false;
+            int BlockWidth = Inside.Right - Inside.Left;
+            int BlockHeight = Inside.Bottom - Inside.Top;
+            if (Width >= SourceWidth && Height >= SourceHeight)
+                Join = StretchJoin.None;
+
+            if (Width == SourceWidth && Height == SourceHeight)
+            {
+                X += Inside.Left;
+                Y += Inside.Top;
+                Width = BlockWidth;
+                Height = BlockHeight;
+            }
+            else if (Near || Join != StretchJoin.None || BlockWidth != SourceWidth || BlockHeight != SourceHeight)
+            {
+                GdiClipRect Drawn = BlitRows.StretchedPart(Inside, Width, Height, SourceWidth, SourceHeight, Near);
+                int Columns = Drawn.Right - Drawn.Left;
+                int Rows = Drawn.Bottom - Drawn.Top;
+                if (Columns <= 0 || Rows <= 0)
+                    return true;
+
+                bool StretchedPooled = true;
+                uint[] Stretched = ForWindow ? RentGuiPixels(Columns * Rows, out StretchedPooled) : ArrayPool<uint>.Shared.Rent(Columns * Rows);
+                bool Taken = false;
+                try
+                {
+                    BlitRows.Stretch(Pixels.AsSpan(0, BlockWidth * BlockHeight), Inside, SourceWidth, SourceHeight, Width, Height, Drawn, Near,
+                        Join, Stretched.AsSpan(0, Columns * Rows));
+                    GdiClipRect All = new() { Right = Columns, Bottom = Rows };
+                    return DrawSourcePart(Instance, Hdc, Target, X + Drawn.Left, Y + Drawn.Top, Columns, Rows, Stretched, ForWindow,
+                        StretchedPooled, All, Columns, Rows, false, StretchJoin.None, Rop, out Taken);
+                }
+                finally
+                {
+                    if (!Taken && StretchedPooled)
+                        ArrayPool<uint>.Shared.Return(Stretched);
+                }
+            }
+
+            ReadOnlySpan<uint> Block = Pixels.AsSpan(0, BlockWidth * BlockHeight);
+            if (Target.BitsAddress != 0)
+                return TryBlitBlockIntoBitmap(Instance, Target, X, Y, Width, Height, Block, BlockWidth, BlockHeight, Rop, 0);
+
+            if (!ForWindow)
+                return BlitBlockToDc(Instance, Hdc, X, Y, Width, Height, Block, BlockWidth, BlockHeight, Rop);
+
+            Handed = true;
+            return BlitOwnedBlockToDc(Instance, Hdc, X, Y, Width, Height, Pixels, Pooled, BlockWidth, BlockHeight, Rop);
         }
 
         // TryGetDcBitmap is not asked, because it makes the display surface of a screen DC.
@@ -11557,6 +11645,13 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         }
     }
 
+    internal enum StretchJoin
+    {
+        None,
+        And,
+        Or,
+    }
+
     internal static class BlitRows
     {
         internal static void ApplyRop(uint Index, uint Pattern, ReadOnlySpan<uint> Source, Span<uint> Row)
@@ -11706,10 +11801,115 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             return WithPattern | WithoutPattern;
         }
 
+        // NT StretchDIBDirect: a destination pixel takes the source pixel under its centre.
+        internal static int SampleAt(int Index, int Extent, int SourceExtent) =>
+            (int)((2L * Index + 1) * SourceExtent / (2L * Extent));
+
         internal static void FillColumnMap(Span<int> Map, int First, int Width, int SourceWidth)
         {
             for (int Column = 0; Column < Map.Length; Column++)
-                Map[Column] = (int)((long)(First + Column) * SourceWidth / Width);
+                Map[Column] = SampleAt(First + Column, Width, SourceWidth);
+        }
+
+        internal static void Mirror(Span<uint> Block, ref GdiClipRect Inside, int SourceWidth, int SourceHeight, bool MirrorX, bool MirrorY)
+        {
+            int Width = Inside.Right - Inside.Left;
+            int Height = Inside.Bottom - Inside.Top;
+            if (MirrorX)
+            {
+                for (int Row = 0; Row < Height; Row++)
+                    Block.Slice(Row * Width, Width).Reverse();
+
+                (Inside.Left, Inside.Right) = (SourceWidth - Inside.Right, SourceWidth - Inside.Left);
+            }
+
+            if (MirrorY)
+            {
+                for (int Top = 0, Bottom = Height - 1; Top < Bottom; Top++, Bottom--)
+                    ShapeRows.Swap(Block.Slice(Top * Width, Width), Block.Slice(Bottom * Width, Width));
+
+                (Inside.Top, Inside.Bottom) = (SourceHeight - Inside.Bottom, SourceHeight - Inside.Top);
+            }
+        }
+
+        private static int FirstSampleFrom(int Edge, int Extent, int SourceExtent, bool Near)
+        {
+            if (Edge <= 0)
+                return 0;
+
+            if (Near)
+                return Edge < SourceExtent ? Math.Min(Edge, Extent) : Extent;
+
+            long Reach = 2L * SourceExtent;
+            return (int)Math.Min((2L * Edge * Extent - SourceExtent + Reach - 1) / Reach, Extent);
+        }
+
+        internal static GdiClipRect StretchedPart(in GdiClipRect Inside, int Width, int Height, int SourceWidth, int SourceHeight, bool Near) => new()
+        {
+            Left = FirstSampleFrom(Inside.Left, Width, SourceWidth, Near),
+            Top = FirstSampleFrom(Inside.Top, Height, SourceHeight, Near),
+            Right = FirstSampleFrom(Inside.Right, Width, SourceWidth, Near),
+            Bottom = FirstSampleFrom(Inside.Bottom, Height, SourceHeight, Near),
+        };
+
+        private static void FillSpans(Span<int> Firsts, Span<int> Lasts, int First, int Extent, int SourceExtent, int BlockStart, bool Near, bool Joined)
+        {
+            for (int Index = 0; Index < Lasts.Length; Index++)
+            {
+                int At = First + Index;
+                int Last = (Near ? Math.Min(At, SourceExtent - 1) : SampleAt(At, Extent, SourceExtent)) - BlockStart;
+                int Previous = !Joined ? Last - 1 : At == 0 ? -1 : SampleAt(At - 1, Extent, SourceExtent) - BlockStart;
+                Lasts[Index] = Last;
+                Firsts[Index] = Math.Min(Math.Max(Previous + 1, 0), Last);
+            }
+        }
+
+        // NT: BLACKONWHITE joins the source pixels that a smaller image skips with AND, WHITEONBLACK with OR.
+        internal static void Stretch(ReadOnlySpan<uint> Block, in GdiClipRect Inside, int SourceWidth, int SourceHeight, int Width, int Height,
+            in GdiClipRect Drawn, bool Near, StretchJoin Join, Span<uint> Target)
+        {
+            int BlockWidth = Inside.Right - Inside.Left;
+            int Columns = Drawn.Right - Drawn.Left;
+            int Rows = Drawn.Bottom - Drawn.Top;
+            bool Joins = Join != StretchJoin.None && !Near;
+            int[] Rented = ArrayPool<int>.Shared.Rent(2 * (Columns + Rows));
+            try
+            {
+                Span<int> FirstColumns = Rented.AsSpan(0, Columns);
+                Span<int> LastColumns = Rented.AsSpan(Columns, Columns);
+                Span<int> FirstRows = Rented.AsSpan(2 * Columns, Rows);
+                Span<int> LastRows = Rented.AsSpan(2 * Columns + Rows, Rows);
+                FillSpans(FirstColumns, LastColumns, Drawn.Left, Width, SourceWidth, Inside.Left, Near, Joins && Width < SourceWidth);
+                FillSpans(FirstRows, LastRows, Drawn.Top, Height, SourceHeight, Inside.Top, Near, Joins && Height < SourceHeight);
+
+                for (int Row = 0; Row < Rows; Row++)
+                {
+                    Span<uint> Line = Target.Slice(Row * Columns, Columns);
+                    if (!Joins)
+                    {
+                        Gather(Block.Slice(LastRows[Row] * BlockWidth, BlockWidth), LastColumns, Line);
+                        continue;
+                    }
+
+                    Line.Fill(Join == StretchJoin.And ? uint.MaxValue : 0);
+                    for (int SourceRow = FirstRows[Row]; SourceRow <= LastRows[Row]; SourceRow++)
+                    {
+                        ReadOnlySpan<uint> Source = Block.Slice(SourceRow * BlockWidth, BlockWidth);
+                        for (int Column = 0; Column < Columns; Column++)
+                        {
+                            uint Pixel = Line[Column];
+                            for (int From = FirstColumns[Column]; From <= LastColumns[Column]; From++)
+                                Pixel = Join == StretchJoin.And ? Pixel & Source[From] : Pixel | Source[From];
+
+                            Line[Column] = Pixel;
+                        }
+                    }
+                }
+            }
+            finally
+            {
+                ArrayPool<int>.Shared.Return(Rented);
+            }
         }
 
         internal static void Gather(ReadOnlySpan<uint> SourceLine, ReadOnlySpan<int> Map, Span<uint> Row)

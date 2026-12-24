@@ -305,7 +305,7 @@ namespace Brovan.Android
 
                 for (int y = clippedTop; y < clippedBottom; y++)
                 {
-                    int sourceRow = (int)((long)(y - top) * sourceHeight / height);
+                    int sourceRow = BlitRows.SampleAt(y - top, height, sourceHeight);
                     ReadOnlySpan<uint> sourceLine = rows ? BlitRows.RowAt(primitive, sourceRow) : pixels.AsSpan(sourceRow * sourceWidth, sourceWidth);
                     ReadOnlySpan<uint> line;
                     if (unscaled)

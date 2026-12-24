@@ -2456,7 +2456,7 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
 
                 for (int row = 0; row < height; row++)
                 {
-                    int sourceRow = height == sourceHeight ? row : (int)((long)row * sourceHeight / height);
+                    int sourceRow = BlitRows.SampleAt(row, height, sourceHeight);
                     ReadOnlySpan<uint> sourceLine = rows != IntPtr.Zero
                         ? BlitRows.RowAt(primitive, sourceRow)
                         : pixels.AsSpan(sourceRow * sourceWidth, sourceWidth);

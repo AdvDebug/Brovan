@@ -243,7 +243,44 @@ namespace Brovan.Tests
                 BlitRows.Gather(Source, Map, Row);
 
                 for (int Column = 0; Column < Count; Column++)
-                    Assert.Equal(Source[(int)((long)(First + Column) * SourceWidth / Width)], Row[Column]);
+                    Assert.Equal(Source[(int)Math.Floor((First + Column + 0.5) * SourceWidth / Width)], Row[Column]);
+            }
+        }
+
+        // Rows and columns recorded from Windows by tests/gui/stretch_map.
+        [Theory]
+        [InlineData(5, 13, (int)StretchJoin.None, false, new uint[] { 1, 3, 6, 9, 11 })]
+        [InlineData(5, 13, (int)StretchJoin.And, false, new uint[] { 0, 2, 4, 0, 10 })]
+        [InlineData(5, 13, (int)StretchJoin.Or, false, new uint[] { 1, 3, 7, 15, 11 })]
+        [InlineData(9, 8, (int)StretchJoin.None, true, new uint[] { 0, 1, 2, 3, 4, 5, 6, 7, 7 })]
+        [InlineData(1, 2, (int)StretchJoin.None, true, new uint[] { 0 })]
+        public void AStretchTakesThePixelsWindowsTakes(int Width, int SourceWidth, int Join, bool Near, uint[] Wanted)
+        {
+            uint[] Source = new uint[SourceWidth];
+            for (int Column = 0; Column < SourceWidth; Column++)
+                Source[Column] = (uint)Column;
+
+            uint[] Row = new uint[Width];
+            BlitRows.Stretch(Source, new() { Right = SourceWidth, Bottom = 1 }, SourceWidth, 1, Width, 1, new() { Right = Width, Bottom = 1 }, Near, (StretchJoin)Join, Row);
+            Assert.Equal(Wanted, Row);
+        }
+
+        [Fact]
+        public void AStretchDrawsOnlyWhereTheSourceHasPixels()
+        {
+            Random Rng = new Random(9);
+            for (int Round = 0; Round < 500; Round++)
+            {
+                int SourceWidth = Rng.Next(1, 40);
+                int Width = Rng.Next(1, 60);
+                int Left = Rng.Next(0, SourceWidth);
+                int Right = Rng.Next(Left + 1, SourceWidth + 1);
+                GdiClipRect Drawn = BlitRows.StretchedPart(new() { Left = Left, Right = Right, Bottom = 1 }, Width, 1, SourceWidth, 1, false);
+                for (int Column = 0; Column < Width; Column++)
+                {
+                    int From = BlitRows.SampleAt(Column, Width, SourceWidth);
+                    Assert.Equal(From >= Left && From < Right, Column >= Drawn.Left && Column < Drawn.Right);
+                }
             }
         }
 

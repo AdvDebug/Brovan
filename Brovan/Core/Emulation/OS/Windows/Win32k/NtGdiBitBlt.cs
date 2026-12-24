@@ -1,5 +1,6 @@
 using System;
 using System.Buffers;
+using Brovan.Core.Emulation.OS.SharedHelpers;
 using static Brovan.Core.Helpers.BinaryHelpers;
 
 namespace Brovan.Core.Emulation.OS.Windows.Win32k
@@ -25,39 +26,39 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 return NTSTATUS.STATUS_SUCCESS;
             }
 
-            int Count = Width * Height;
+            // A rop with no source term needs no source DC.
+            if (!Win32kHelper.RopUsesSource(Rop))
+            {
+                bool Filled = Win32kHelper.PatBltDc(Instance, DestDc, X, Y, Width, Height, Rop, Instance.WinHelper.ReadDcSelectedBrush(DestDc));
+                Instance.SetLastWinError(Filled ? Win32kHelper.ERROR_SUCCESS : Win32kHelper.ERROR_INVALID_HANDLE);
+                Instance.SetRawSyscallReturn(Filled ? 1UL : 0UL);
+                return NTSTATUS.STATUS_SUCCESS;
+            }
+
+            if (!Win32kHelper.TryLocateBlitSource(Instance, SourceDc, ref SourceX, ref SourceY, Width, Height, out Win32kBitmap Source, out GdiClipRect Inside))
+                return Win32kHelper.FailWithError(Instance, Win32kHelper.ERROR_INVALID_HANDLE);
+
+            int BlockWidth = Inside.Right - Inside.Left;
+            int BlockHeight = Inside.Bottom - Inside.Top;
+            int Count = BlockWidth * BlockHeight;
+            if (Count == 0)
+            {
+                Instance.SetRawSyscallReturn(1);
+                return NTSTATUS.STATUS_SUCCESS;
+            }
+
             uint[] Pixels = Win32kHelper.RentWindowBlock(Instance, DestDc, Count, out bool ForWindow, out bool Pooled);
             bool Handed = false;
             bool Rendered;
             try
             {
                 Span<uint> Block = Pixels.AsSpan(0, Count);
-                if (!Win32kHelper.TryReadDcBlock(Instance, SourceDc, SourceX, SourceY, Width, Height, Block))
-                {
-                    // A rop with no source term needs no source DC.
-                    if (Win32kHelper.RopUsesSource(Rop))
-                    {
-                        Instance.SetLastWinError(Win32kHelper.ERROR_INVALID_HANDLE);
-                        Instance.SetRawSyscallReturn(0);
-                        return NTSTATUS.STATUS_SUCCESS;
-                    }
+                if (!Win32kHelper.TryReadBitmapBlock(Instance, Source, SourceX + Inside.Left, SourceY + Inside.Top, BlockWidth, BlockHeight, Block))
+                    return Win32kHelper.FailWithError(Instance, Win32kHelper.ERROR_INVALID_HANDLE);
 
-                    Block.Clear();
-                }
-                else
-                {
-                    Win32kHelper.TranslateBlitSource(Instance, SourceDc, DestDc, Block);
-                }
-
-                if (ForWindow)
-                {
-                    Handed = true;
-                    Rendered = Win32kHelper.BlitOwnedBlockToDc(Instance, DestDc, X, Y, Width, Height, Pixels, Pooled, Width, Height, Rop);
-                }
-                else
-                {
-                    Rendered = Win32kHelper.BlitBlockToDc(Instance, DestDc, X, Y, Width, Height, Block, Width, Height, Rop);
-                }
+                Win32kHelper.TranslateBlitSource(Instance, SourceDc, DestDc, Block);
+                Rendered = Win32kHelper.DrawSourcePart(Instance, DestDc, default, X, Y, Width, Height, Pixels, ForWindow, Pooled, Inside, Width, Height,
+                    false, StretchJoin.None, Rop, out Handed);
             }
             finally
             {

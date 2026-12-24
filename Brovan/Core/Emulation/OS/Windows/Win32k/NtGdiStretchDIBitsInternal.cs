@@ -56,8 +56,12 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             }
 
             long SourceTop = !Copy && Header.TopDown ? SourceY : Win32kHelper.GetDibSourceTop(0, Rows, SourceY, SourceHeight);
-            if (!Win32kHelper.TryDrawDibRect(Instance, Hdc, BitsAddress, Header, Usage, Rows, DestX, DestY, DestWidth, DestHeight, SourceX, SourceTop,
-                SourceWidth, SourceHeight, Rop, out bool Drawn))
+            bool MirrorX = (DestWidth < 0) != (SourceWidth < 0);
+            bool MirrorY = (DestHeight < 0) != (SourceHeight < 0);
+            if (!Win32kHelper.OrderExtent(ref DestX, ref DestWidth) || !Win32kHelper.OrderExtent(ref DestY, ref DestHeight)
+                || !Win32kHelper.OrderExtent(ref SourceX, ref SourceWidth) || !Win32kHelper.OrderExtent(ref SourceTop, ref SourceHeight)
+                || !Win32kHelper.TryDrawDibRect(Instance, Hdc, BitsAddress, Header, Usage, Rows, DestX, DestY, DestWidth, DestHeight, SourceX, SourceTop,
+                    SourceWidth, SourceHeight, MirrorX, MirrorY, Rop, out bool Drawn))
             {
                 return Win32kHelper.FailWithError(Instance, Win32kHelper.ERROR_INVALID_PARAMETER);
             }

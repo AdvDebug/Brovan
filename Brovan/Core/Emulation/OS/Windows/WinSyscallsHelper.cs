@@ -6726,6 +6726,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         private const uint FillModeAlternate = 1;
         private const int DcAttrStretchModeOffset = 0xE8;
         private const uint StretchModeBlackOnWhite = 1;
+        private const uint StretchModeWhiteOnBlack = 2;
         private const int DcAttrWindowExtXOffset = 0x13C;
         private const int DcAttrWindowExtYOffset = 0x140;
         private const int DcAttrViewportExtXOffset = 0x14C;
@@ -6941,6 +6942,18 @@ namespace Brovan.Core.Emulation.OS.Windows
             TextColor = Emulator.ReadMemoryUInt(DcAttr + DcAttrTextColorOffset) & 0x00FFFFFF;
             BackColor = Emulator.ReadMemoryUInt(DcAttr + DcAttrBackgroundColorOffset) & 0x00FFFFFF;
             Opaque = Emulator.ReadMemoryUInt(DcAttr + DcAttrBackgroundModeOffset) != TransparentBackgroundMode;
+        }
+
+        // NT: HALFTONE averages, which Brovan does not. It takes one source pixel, as COLORONCOLOR does.
+        internal Win32k.StretchJoin ReadDcStretchJoin(ulong Hdc)
+        {
+            ulong DcAttr = GetDcAttributeAddress(Hdc);
+            return DcAttr == 0 ? Win32k.StretchJoin.None : Emulator.ReadMemoryUInt(DcAttr + DcAttrStretchModeOffset) switch
+            {
+                StretchModeBlackOnWhite => Win32k.StretchJoin.And,
+                StretchModeWhiteOnBlack => Win32k.StretchJoin.Or,
+                _ => Win32k.StretchJoin.None,
+            };
         }
 
         // NT: GreSetTextColor and GreSetBkColor. A change publishes the realized colour and marks the DC dirty.

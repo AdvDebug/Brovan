@@ -1,5 +1,6 @@
 using System;
 using System.Buffers;
+using Brovan.Core.Emulation.OS.SharedHelpers;
 using static Brovan.Core.Helpers.BinaryHelpers;
 
 namespace Brovan.Core.Emulation.OS.Windows.Win32k
@@ -23,10 +24,21 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             int SourceHeight = unchecked((int)Instance.WinHelper.GetArg(9));
             uint Rop = (uint)Instance.WinHelper.GetArg(10) & ~RopFlags;
 
+            // NT hands a stretch between equal sizes to BitBlt, which orders the edges of a negative extent.
+            if (Width == SourceWidth && Height == SourceHeight)
+            {
+                X = unchecked(X + Math.Min(Width, 0));
+                Y = unchecked(Y + Math.Min(Height, 0));
+                SourceX = unchecked(SourceX + Math.Min(Width, 0));
+                SourceY = unchecked(SourceY + Math.Min(Height, 0));
+                Width = SourceWidth = Math.Max(Width, unchecked(-Width));
+                Height = SourceHeight = Math.Max(Height, unchecked(-Height));
+            }
+
             bool MirrorX = (Width < 0) != (SourceWidth < 0);
             bool MirrorY = (Height < 0) != (SourceHeight < 0);
-            if (!Normalize(ref X, ref Width) || !Normalize(ref Y, ref Height) || !Normalize(ref SourceX, ref SourceWidth)
-                || !Normalize(ref SourceY, ref SourceHeight) || !Win32kHelper.IsBlitExtentValid(Width, Height)
+            if (!Win32kHelper.OrderExtent(ref X, ref Width) || !Win32kHelper.OrderExtent(ref Y, ref Height) || !Win32kHelper.OrderExtent(ref SourceX, ref SourceWidth)
+                || !Win32kHelper.OrderExtent(ref SourceY, ref SourceHeight) || !Win32kHelper.IsBlitExtentValid(Width, Height)
                 || !Win32kHelper.IsBlitExtentValid(SourceWidth, SourceHeight))
             {
                 Instance.SetLastWinError(Win32kHelper.ERROR_INVALID_PARAMETER);
@@ -34,40 +46,43 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 return NTSTATUS.STATUS_SUCCESS;
             }
 
-            int Count = SourceWidth * SourceHeight;
+            // A rop with no source term needs no source DC.
+            if (!Win32kHelper.RopUsesSource(Rop))
+            {
+                bool Filled = Win32kHelper.PatBltDc(Instance, DestDc, X, Y, Width, Height, Rop, Instance.WinHelper.ReadDcSelectedBrush(DestDc));
+                Instance.SetLastWinError(Filled ? Win32kHelper.ERROR_SUCCESS : Win32kHelper.ERROR_INVALID_HANDLE);
+                Instance.SetRawSyscallReturn(Filled ? 1UL : 0UL);
+                return NTSTATUS.STATUS_SUCCESS;
+            }
+
+            if (!Win32kHelper.TryLocateBlitSource(Instance, SourceDc, ref SourceX, ref SourceY, SourceWidth, SourceHeight, out Win32kBitmap Source,
+                out GdiClipRect Inside))
+                return Win32kHelper.FailWithError(Instance, Win32kHelper.ERROR_INVALID_HANDLE);
+
+            int BlockWidth = Inside.Right - Inside.Left;
+            int BlockHeight = Inside.Bottom - Inside.Top;
+            int Count = BlockWidth * BlockHeight;
+            if (Count == 0)
+            {
+                Instance.SetRawSyscallReturn(1);
+                return NTSTATUS.STATUS_SUCCESS;
+            }
+
+            // NT copies pixel by pixel when both sizes differ by one at most, and repeats the last pixel. A mirrored image is stretched.
+            bool Near = !MirrorX && !MirrorY && Math.Abs(Width - SourceWidth) <= 1 && Math.Abs(Height - SourceHeight) <= 1;
             uint[] Pixels = Win32kHelper.RentWindowBlock(Instance, DestDc, Count, out bool ForWindow, out bool Pooled);
             bool Handed = false;
             bool Rendered;
             try
             {
                 Span<uint> Block = Pixels.AsSpan(0, Count);
-                if (!Win32kHelper.TryReadDcBlock(Instance, SourceDc, SourceX, SourceY, SourceWidth, SourceHeight, Block))
-                {
-                    // A rop with no source term needs no source DC.
-                    if (Win32kHelper.RopUsesSource(Rop))
-                    {
-                        Instance.SetLastWinError(Win32kHelper.ERROR_INVALID_HANDLE);
-                        Instance.SetRawSyscallReturn(0);
-                        return NTSTATUS.STATUS_SUCCESS;
-                    }
+                if (!Win32kHelper.TryReadBitmapBlock(Instance, Source, SourceX + Inside.Left, SourceY + Inside.Top, BlockWidth, BlockHeight, Block))
+                    return Win32kHelper.FailWithError(Instance, Win32kHelper.ERROR_INVALID_HANDLE);
 
-                    Block.Clear();
-                }
-                else
-                {
-                    Win32kHelper.TranslateBlitSource(Instance, SourceDc, DestDc, Block);
-                }
-
-                Mirror(Block, SourceWidth, SourceHeight, MirrorX, MirrorY);
-                if (ForWindow)
-                {
-                    Handed = true;
-                    Rendered = Win32kHelper.BlitOwnedBlockToDc(Instance, DestDc, X, Y, Width, Height, Pixels, Pooled, SourceWidth, SourceHeight, Rop);
-                }
-                else
-                {
-                    Rendered = Win32kHelper.BlitBlockToDc(Instance, DestDc, X, Y, Width, Height, Block, SourceWidth, SourceHeight, Rop);
-                }
+                Win32kHelper.TranslateBlitSource(Instance, SourceDc, DestDc, Block);
+                BlitRows.Mirror(Block, ref Inside, SourceWidth, SourceHeight, MirrorX, MirrorY);
+                Rendered = Win32kHelper.DrawSourcePart(Instance, DestDc, default, X, Y, Width, Height, Pixels, ForWindow, Pooled, Inside, SourceWidth,
+                    SourceHeight, Near, Instance.WinHelper.ReadDcStretchJoin(DestDc), Rop, out Handed);
             }
             finally
             {
@@ -78,39 +93,6 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             Instance.SetLastWinError(Rendered ? Win32kHelper.ERROR_SUCCESS : Win32kHelper.ERROR_INVALID_HANDLE);
             Instance.SetRawSyscallReturn(Rendered ? 1UL : 0UL);
             return NTSTATUS.STATUS_SUCCESS;
-        }
-
-        // NT: a negative extent covers Start + Extent + 1 through Start and mirrors the image.
-        private static bool Normalize(ref int Start, ref int Extent)
-        {
-            if (Extent >= 0)
-                return true;
-
-            if (Extent == int.MinValue)
-                return false;
-
-            long Moved = (long)Start + Extent + 1;
-            if (Moved < int.MinValue)
-                return false;
-
-            Start = (int)Moved;
-            Extent = -Extent;
-            return true;
-        }
-
-        private static void Mirror(Span<uint> Block, int Width, int Height, bool MirrorX, bool MirrorY)
-        {
-            if (MirrorX)
-            {
-                for (int Row = 0; Row < Height; Row++)
-                    Block.Slice(Row * Width, Width).Reverse();
-            }
-
-            if (MirrorY)
-            {
-                for (int Top = 0, Bottom = Height - 1; Top < Bottom; Top++, Bottom--)
-                    ShapeRows.Swap(Block.Slice(Top * Width, Width), Block.Slice(Bottom * Width, Width));
-            }
         }
     }
 }
