@@ -491,7 +491,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 TryCommitExitLocked();
 
                 if (!_exitPublished && _ownSlot >= 0)
-                    SessionPump.PulseDeliveries();
+                    SessionPump.WatcherCalls.Pulse();
 
                 return _exitCode;
             }
@@ -992,7 +992,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return;
 
             PendingReleases.Enqueue(Cell);
-            SessionPump.PulseDeliveries();
+            SessionPump.WatcherCalls.Pulse();
         }
 
         // Opens no more cells, and the tokens still held elsewhere match nothing afterwards.
@@ -1214,14 +1214,17 @@ namespace Brovan.Core.Emulation.OS.Windows
 
                 SessionView Next = new SessionView(Epoch, Published, (ushort)CannotWake, (ushort)Ending);
                 if (ReferenceEquals(Interlocked.CompareExchange(ref _observed, Next, Current), Current))
+                {
+                    SessionPump.WatcherCalls.Pulse();
                     return true;
+                }
             }
         }
 
         private static void RequestWatcher(int Due)
         {
             Interlocked.Or(ref _watcherDue, Due);
-            SessionPump.PulseDeliveries();
+            SessionPump.WatcherCalls.Pulse();
         }
 
         internal static void WatchMembersAgain() => RequestWatcher(DueMembers);
@@ -1258,6 +1261,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         private static void OnHostExited(object Sender, EventArgs Arguments)
         {
             Interlocked.Increment(ref _hostExitGeneration);
+            SessionPump.WatcherCalls.Pulse();
             SessionPump.Deliver();
         }
 
@@ -1766,7 +1770,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 if (_ownSlot < 0)
                     return;
 
-                long Seen = SessionPump.Deliveries;
+                long Seen = SessionPump.WatcherCalls.Current;
                 long Now = Environment.TickCount64;
                 SessionView View = Observed;
                 long Generation = HostExitGeneration;
@@ -1821,7 +1825,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                     NextFull = Math.Min(NextFull, Environment.TickCount64 + RetryMilliseconds);
 
                 long Left = Math.Max(NextFull - Environment.TickCount64, 0);
-                Woke = SessionPump.WaitForDelivery(Seen, SessionPump.AnySlot, false, NextFull, SessionPump.BackstopMilliseconds,
+                Woke = SessionPump.WaitFor(SessionPump.WatcherCalls, Seen, SessionPump.AnySlot, false, NextFull, SessionPump.BackstopMilliseconds,
                     (int)Math.Min(Left, ControlPollMilliseconds), CancellationToken.None);
             }
         }

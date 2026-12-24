@@ -10,6 +10,40 @@ namespace Brovan.Core.Emulation.OS.Windows
         Expired,
     }
 
+    internal sealed class PulseCount
+    {
+        private readonly object _sync = new();
+        private long _count;
+
+        internal long Current => Interlocked.Read(ref _count);
+
+        internal void Pulse()
+        {
+            lock (_sync)
+            {
+                _count++;
+                Monitor.PulseAll(_sync);
+            }
+        }
+
+        internal void WakeWaiters()
+        {
+            lock (_sync)
+                Monitor.PulseAll(_sync);
+        }
+
+        internal bool WaitPast(long Seen, int Milliseconds, CancellationToken Cancel)
+        {
+            lock (_sync)
+            {
+                if (_count == Seen && !Cancel.IsCancellationRequested)
+                    Monitor.Wait(_sync, Milliseconds);
+
+                return _count != Seen && !Cancel.IsCancellationRequested;
+            }
+        }
+    }
+
     internal static unsafe class SessionPump
     {
         private const string FileName = "doorbells.bin";
@@ -50,8 +84,8 @@ namespace Brovan.Core.Emulation.OS.Windows
         // Write these logs after releasing Sync.
         private static readonly ConcurrentQueue<string> DeferredLogs = new();
 
-        private static readonly object DeliveriesSync = new();
-        private static long _deliveries;
+        private static readonly PulseCount _deliveries = new();
+        internal static readonly PulseCount WatcherCalls = new();
 
         // Ring only after the work is published. Any thread may ring, also one that does not hold KernelLock.
         internal static void Ring(int Slot)
@@ -157,27 +191,24 @@ namespace Brovan.Core.Emulation.OS.Windows
         // Only for a consumer that runs on the scheduler pass. Any other thread rings the slot of this process instead.
         internal static void Rescan() => _rescan = true;
 
-        internal static long Deliveries => Interlocked.Read(ref _deliveries);
+        internal static long Deliveries => _deliveries.Current;
 
         internal static bool RingFailed => _ringFailed;
 
-        internal static void PulseDeliveries()
+        internal static void PulseDeliveries() => _deliveries.Pulse();
+
+        private static void PulseAll()
         {
-            lock (DeliveriesSync)
-            {
-                _deliveries++;
-                Monitor.PulseAll(DeliveriesSync);
-            }
+            _deliveries.Pulse();
+            WatcherCalls.Pulse();
         }
 
-        private static void WakeWaiters()
-        {
-            lock (DeliveriesSync)
-                Monitor.PulseAll(DeliveriesSync);
-        }
+        internal static DeliveryWait WaitForDelivery(long Seen, int Ringer, bool Contended, long Deadline, int CapMilliseconds, int PollMilliseconds,
+            CancellationToken Cancel)
+            => WaitFor(_deliveries, Seen, Ringer, Contended, Deadline, CapMilliseconds, PollMilliseconds, Cancel);
 
         // Only Delivered lets the caller skip a check.
-        internal static DeliveryWait WaitForDelivery(long Seen, int Ringer, bool Contended, long Deadline, int CapMilliseconds, int PollMilliseconds,
+        internal static DeliveryWait WaitFor(PulseCount Pulses, long Seen, int Ringer, bool Contended, long Deadline, int CapMilliseconds, int PollMilliseconds,
             CancellationToken Cancel)
         {
             long Left = Deadline - Environment.TickCount64;
@@ -196,19 +227,8 @@ namespace Brovan.Core.Emulation.OS.Windows
             }
 
             int Limit = (int)Math.Min(Left, Math.Min(CapMilliseconds, BackstopMilliseconds));
-            using (Cancel.CanBeCanceled ? Cancel.Register(WakeWaiters) : default)
-            {
-                lock (DeliveriesSync)
-                {
-                    if (_deliveries == Seen && !Cancel.IsCancellationRequested)
-                        Monitor.Wait(DeliveriesSync, Limit);
-
-                    if (_deliveries != Seen && !Cancel.IsCancellationRequested)
-                        return DeliveryWait.Delivered;
-                }
-            }
-
-            return DeliveryWait.Expired;
+            using (Cancel.CanBeCanceled ? Cancel.Register(Pulses.WakeWaiters) : default)
+                return Pulses.WaitPast(Seen, Limit, Cancel) ? DeliveryWait.Delivered : DeliveryWait.Expired;
         }
 
         internal static bool CanWait(int Ringer)
@@ -297,7 +317,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 }
             }
 
-            PulseDeliveries();
+            PulseAll();
             if (Listener.Join(StopJoinMilliseconds))
             {
                 Volatile.Write(ref _listener, null);
@@ -398,7 +418,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                     {
                         Volatile.Write(ref *Sleeping, 0);
                         _listenFailed = true;
-                        PulseDeliveries();
+                        PulseAll();
                         WakeStats.Count(WakeStats.Fallbacks);
                         Utils.LogError($"[SessionPump] The doorbell wait failed, so this process polls the session: {Error}");
                         break;
@@ -460,7 +480,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             _ringFailed = true;
             DeferredLogs.Enqueue($"[SessionPump] A doorbell wake failed, so this process's rings stop waking other processes: {Error}");
-            PulseDeliveries();
+            PulseAll();
         }
 
         private static void AfterLock(int Outcome)
