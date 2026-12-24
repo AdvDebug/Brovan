@@ -46,10 +46,14 @@ namespace Brovan.Core.Emulation.OS.Windows
             internal ulong DiskSize => TotalClusters * BytesPerCluster;
         }
 
-        internal static unsafe bool TryGetVolumeSpace(out VolumeSpace Space)
+        internal static bool TryGetVolumeSpace(out VolumeSpace Space)
+        {
+            return TryGetHostSpace(GeneralHelper.IO.ResolveVirtualHostPath("C:\\", BinaryFormat.PE), out Space);
+        }
+
+        internal static unsafe bool TryGetHostSpace(string Root, out VolumeSpace Space)
         {
             Space = default;
-            string Root = GeneralHelper.IO.ResolveVirtualHostPath("C:\\", BinaryFormat.PE);
             if (string.IsNullOrEmpty(Root))
                 return false;
 

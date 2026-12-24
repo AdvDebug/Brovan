@@ -283,6 +283,7 @@ namespace Brovan.Core.Helpers.WindowsImage
             }
 
             RequireWindows(Files, ImageIndex);
+            RequireFreeSpace(BaseDirectory, Files);
             ReplaceOwnedContent(BaseDirectory, OwnedDirectories(Files));
 
             foreach (string ImagePath in EmptyDirectories)
@@ -469,6 +470,25 @@ namespace Brovan.Core.Helpers.WindowsImage
             => ImagePath.Length > Directory.Length && ImagePath[Directory.Length] == '/'
                && ImagePath.StartsWith(Directory, StringComparison.OrdinalIgnoreCase);
 
+        private static void RequireFreeSpace(string BaseDirectory, List<PendingFile> Files)
+        {
+            if (!WindowsStorageDeviceSupport.TryGetHostSpace(BaseDirectory, out WindowsStorageDeviceSupport.VolumeSpace Space))
+                return;
+
+            const long Cluster = (long)WindowsStorageDeviceSupport.BytesPerCluster;
+            long Needed = 0;
+            foreach (PendingFile Pending in Files)
+            {
+                FileInfo Replaced = new FileInfo(ResolveTarget(BaseDirectory, Pending.Name));
+                Needed += (Pending.Blob.Size + Cluster - 1) / Cluster - (Replaced.Exists ? Replaced.Length / Cluster : 0);
+            }
+
+            if (Needed > (long)Space.CallerFreeClusters)
+                throw new IOException($"The Windows files need {Gigabytes(Needed)} GB of free space, and {BaseDirectory} has {Gigabytes((long)Space.CallerFreeClusters)} GB. Nothing was changed.");
+
+            static string Gigabytes(long Clusters) => (Clusters * Cluster / (double)(1 << 30)).ToString("0.0", CultureInfo.InvariantCulture);
+        }
+
         private static SortedSet<string> OwnedDirectories(List<PendingFile> Files)
         {
             SortedSet<string> Owned = new SortedSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -540,7 +560,8 @@ namespace Brovan.Core.Helpers.WindowsImage
 
             try
             {
-                System.IO.Directory.Delete(Aside, true);
+                if (System.IO.Directory.Exists(Aside))
+                    System.IO.Directory.Delete(Aside, true);
             }
             catch (Exception Error) when (Error is IOException || Error is UnauthorizedAccessException)
             {
