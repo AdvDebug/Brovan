@@ -1160,6 +1160,19 @@ namespace Brovan.Core.Emulation.OS.Windows
             return WriteProbeVersion == Volatile.Read(ref VfsProbeVersion);
         }
 
+        internal static bool TryGetStoreAttributes(WindowsFileStream? Stream, string HostPath, out FileAttributes Attributes)
+        {
+            Attributes = 0;
+            if (string.IsNullOrEmpty(HostPath))
+                return false;
+
+            if (Stream != null && string.Equals(Stream.WriteHostPath, HostPath, StringComparison.Ordinal)
+                && Stream.TryGetCurrentWriteProbe(out bool IsFile, out bool IsDirectory, out Attributes))
+                return IsFile || IsDirectory;
+
+            return GeneralHelper.IO.TryGetHostAttributes(new FileInfo(HostPath), out Attributes);
+        }
+
         private bool TryOpenStore(string HostPath, bool ReadData, out GeneralHelper.IO.HostEntryKind Kind, out bool IsFile, out bool IsDirectory, out FileAttributes Attributes)
         {
             IsFile = false;

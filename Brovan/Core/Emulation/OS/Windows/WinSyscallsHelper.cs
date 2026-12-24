@@ -13878,15 +13878,8 @@ namespace Brovan.Core.Emulation.OS.Windows
                 if (string.IsNullOrEmpty(VirtualPath))
                     return;
 
-                bool Exists;
-                FileAttributes Attributes;
-                if (TargetStream != null && string.Equals(TargetStream.WriteHostPath, VirtualPath, StringComparison.Ordinal)
-                    && TargetStream.TryGetCurrentWriteProbe(out bool ProbedFile, out bool ProbedDirectory, out Attributes))
-                    Exists = ProbedFile || ProbedDirectory;
-                else
-                    Exists = GeneralHelper.IO.TryGetHostAttributes(new FileInfo(VirtualPath), out Attributes);
-
-                if (!Exists || ((Attributes & FileAttributes.Directory) != 0) != Target.Directory)
+                if (!WindowsFileStream.TryGetStoreAttributes(TargetStream, VirtualPath, out FileAttributes Attributes)
+                    || ((Attributes & FileAttributes.Directory) != 0) != Target.Directory)
                     return;
 
                 if (HostFile.IsKnown && GeneralHelper.IO.TryGetHostFileStamp(VirtualPath, out GeneralHelper.IO.HostFileStamp Current) && !Current.IsSameFile(HostFile))

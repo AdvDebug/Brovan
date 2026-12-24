@@ -358,11 +358,13 @@ namespace Brovan.Core.Emulation.OS.Windows
                 }
             }
 
+            WindowsFileStream SourceStream = FileObj.FileStream;
             Instance.WinHelper.ReleaseFileStreams(TargetPath, FileObj.Directory);
             Instance.WinHelper.ReleaseFileStreams(SourcePath, FileObj.Directory);
 
             bool Moved = (!TargetFileExists || Instance.WinHelper.HoldOpens(TargetPath))
-                && (SameName ? ChangeNameCase(SourcePath, TargetPath, FileObj.Directory) : MoveVirtualPath(SourcePath, TargetPath, FileObj.Directory, TargetFileExists));
+                && (SameName ? ChangeNameCase(SourcePath, TargetPath, FileObj.Directory)
+                    : MoveVirtualPath(SourcePath, TargetPath, FileObj.Directory, TargetFileExists, SourceStream, TargetStream));
             if (!Moved)
             {
                 Instance.WinHelper.ReleaseFileStreams(TargetPath, FileObj.Directory);
@@ -678,11 +680,14 @@ namespace Brovan.Core.Emulation.OS.Windows
             }
         }
 
-        // When it fails, the target is as it was.
-        private static bool MoveVirtualPath(string SourcePath, string TargetPath, bool DirectoryMove, bool OverFile)
+        private static bool MoveVirtualPath(string SourcePath, string TargetPath, bool DirectoryMove, bool OverFile, WindowsFileStream SourceKnown, WindowsFileStream TargetKnown)
         {
             string SourceVirtual = GeneralHelper.IO.ResolveVirtualHostPath(SourcePath, BinaryFormat.PE);
-            string TargetVirtual = GeneralHelper.IO.ResolveVirtualHostPath(TargetPath, BinaryFormat.PE, CreateDirectories: true);
+            string TargetVirtual = GeneralHelper.IO.ResolveVirtualHostPath(TargetPath, BinaryFormat.PE);
+
+            // A target that is there has its folder.
+            if (!OverFile || !WindowsFileStream.TryGetStoreAttributes(TargetKnown, TargetVirtual, out _))
+                TargetVirtual = GeneralHelper.IO.ResolveVirtualHostPath(TargetPath, BinaryFormat.PE, CreateDirectories: true);
 
             if (string.IsNullOrEmpty(TargetVirtual))
                 return false;
@@ -695,23 +700,14 @@ namespace Brovan.Core.Emulation.OS.Windows
                     if (string.IsNullOrEmpty(SourceVirtual) || !Directory.Exists(SourceVirtual))
                         return false;
 
-                    string Parent = Path.GetDirectoryName(TargetVirtual);
-                    if (!string.IsNullOrEmpty(Parent))
-                        Directory.CreateDirectory(Parent);
-
                     GeneralHelper.IO.ReplaceWithHostDirectory(SourceVirtual, TargetVirtual);
                     WindowsFileStream.InvalidateGuestPathCache();
                     return true;
                 }
 
-                if (!string.IsNullOrEmpty(SourceVirtual)
-                    && GeneralHelper.IO.TryGetHostAttributes(new FileInfo(SourceVirtual), out FileAttributes SourceAttributes)
+                if (WindowsFileStream.TryGetStoreAttributes(SourceKnown, SourceVirtual, out FileAttributes SourceAttributes)
                     && (SourceAttributes & FileAttributes.Directory) == 0)
                 {
-                    string Parent = Path.GetDirectoryName(TargetVirtual);
-                    if (!string.IsNullOrEmpty(Parent))
-                        Directory.CreateDirectory(Parent);
-
                     if (OverFile)
                         GeneralHelper.IO.ReplaceHostFile(SourceVirtual, TargetVirtual);
                     else
