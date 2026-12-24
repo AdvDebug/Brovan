@@ -708,9 +708,9 @@ namespace Brovan.Android
             };
 
             bool installed = WindowsSetup.Install(AppContext.BaseDirectory, options,
-                message => AndroidLog.Write(AndroidNative.LogInfo, message), ReportInstallProgress);
+                ReportInstall, ReportInstallProgress);
 
-            return installed ? StatusOk : StatusFailed;
+            return InstallStatus(installed);
         }
 
         [UnmanagedCallersOnly(EntryPoint = "brovan_install_runtimes")]
@@ -727,9 +727,9 @@ namespace Brovan.Android
                 return StatusInvalidArgument;
 
             bool installed = WindowsSetup.InstallRuntimes(AppContext.BaseDirectory,
-                message => AndroidLog.Write(AndroidNative.LogInfo, message), ReportInstallProgress);
+                ReportInstall, ReportInstallProgress);
 
-            return installed ? StatusOk : StatusFailed;
+            return InstallStatus(installed);
         }
 
         [UnmanagedCallersOnly(EntryPoint = "brovan_install_dxvk")]
@@ -747,6 +747,33 @@ namespace Brovan.Android
                 message => AndroidLog.Write(AndroidNative.LogInfo, message), ReportInstallProgress);
 
             return installed ? StatusOk : StatusFailed;
+        }
+
+        private static string _installProblem = string.Empty;
+
+        private static void ReportInstall(string Message)
+        {
+            const string Failed = "[-] ";
+            AndroidLog.Write(AndroidNative.LogInfo, Message);
+            if (Message.StartsWith(Failed, StringComparison.Ordinal))
+                _installProblem = Message.Substring(Failed.Length);
+        }
+
+        private static int InstallStatus(bool Installed)
+        {
+            if (Installed)
+                _installProblem = string.Empty;
+
+            return Installed ? StatusOk : StatusFailed;
+        }
+
+        [UnmanagedCallersOnly(EntryPoint = "brovan_install_failure_text")]
+        public static int InstallFailure(byte* buffer, int capacity)
+        {
+            if (buffer == null || capacity <= 0)
+                return StatusInvalidArgument;
+
+            return WriteUtf8(Interlocked.Exchange(ref _installProblem, string.Empty), buffer, capacity);
         }
 
         private static void ReportInstallProgress(long filesDone, long filesTotal, long bytesDone, long bytesTotal)

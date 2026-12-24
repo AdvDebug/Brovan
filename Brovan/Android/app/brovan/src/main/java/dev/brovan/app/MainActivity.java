@@ -1011,7 +1011,7 @@ public class MainActivity extends AppCompatActivity {
                 @Override
                 public void onFinished(int result) {
                     finishInstall(runtimesBar, runtimesDetail, result, R.string.windows_runtimes_done,
-                            R.string.windows_failed);
+                            WindowsInstall.failureText(MainActivity.this));
                     showRuntimeState(runtimesStatus, runtimesAction);
                 }
             });
@@ -1038,7 +1038,7 @@ public class MainActivity extends AppCompatActivity {
 
                 @Override
                 public void onFinished(int result) {
-                    finishInstall(bar, detail, result, R.string.windows_done, R.string.windows_failed);
+                    finishInstall(bar, detail, result, R.string.windows_done, WindowsInstall.failureText(MainActivity.this));
                     refreshRuntimes();
                 }
             });
@@ -1059,10 +1059,10 @@ public class MainActivity extends AppCompatActivity {
         detail.setText(messageId);
     }
 
-    private void finishInstall(LinearProgressIndicator bar, TextView detail, int result, int doneId, int failedId) {
+    private void finishInstall(LinearProgressIndicator bar, TextView detail, int result, int doneId, String failure) {
         setRuntimeActions(true);
         bar.setVisibility(View.GONE);
-        detail.setText(result == BrovanNative.STATUS_OK ? doneId : failedId);
+        detail.setText(result == BrovanNative.STATUS_OK ? getString(doneId) : failure);
     }
 
     private void setRuntimeActions(boolean enabled) {
@@ -1436,7 +1436,7 @@ public class MainActivity extends AppCompatActivity {
 
                 @Override
                 public void onFinished(int result) {
-                    finishInstall(bar, detail, result, R.string.settings_dxvk_done, R.string.settings_dxvk_failed);
+                    finishInstall(bar, detail, result, R.string.settings_dxvk_done, getString(R.string.settings_dxvk_failed));
                     showDxvkState(dxvkStatus, dxvkAction);
                 }
             });

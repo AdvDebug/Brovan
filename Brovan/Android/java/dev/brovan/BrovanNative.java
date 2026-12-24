@@ -274,6 +274,10 @@ public final class BrovanNative {
         return nativeStartFailureText(status);
     }
 
+    public static String installFailureText() {
+        return nativeInstallFailureText();
+    }
+
     public static String build() {
         return nativeBuild();
     }
@@ -743,6 +747,7 @@ public final class BrovanNative {
     private static native String nativeSessionId();
 
     private static native String nativeStartFailureText(int status);
+    private static native String nativeInstallFailureText();
 
     private static native String nativeBuild();
 

@@ -456,7 +456,7 @@ public class SetupActivity extends AppCompatActivity {
         showCompanion(page, false);
         action.setEnabled(true);
         bar.setVisibility(View.GONE);
-        detail.setText(ok ? getString(doneId) : getString(R.string.windows_failed));
+        detail.setText(ok ? getString(doneId) : WindowsInstall.failureText(this));
         detail.setTextColor(color(ok ? R.color.log_ok : R.color.log_error));
     }
 

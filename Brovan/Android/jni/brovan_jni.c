@@ -59,6 +59,7 @@ extern void brovan_gamepad_state(int id, int buttons, int leftTrigger, int right
                                  int rightX, int rightY);
 extern void brovan_set_rumble_sink(void *sink);
 extern int brovan_get_window_title(char *buffer, int capacity);
+extern int brovan_install_failure_text(char *buffer, int capacity);
 extern int brovan_list_windows(char *buffer, int capacity);
 extern void brovan_select_window(unsigned long long hwnd);
 extern int brovan_debug_query(const char *request, char *buffer, int capacity);
@@ -1105,6 +1106,11 @@ JNIEXPORT jstring JNICALL METHOD(ListWindows)(JNIEnv *env, jclass clazz) {
 JNIEXPORT jstring JNICALL METHOD(GetWindowTitle)(JNIEnv *env, jclass clazz) {
     (void)clazz;
     return read_into_string(env, brovan_get_window_title, 512);
+}
+
+JNIEXPORT jstring JNICALL METHOD(InstallFailureText)(JNIEnv *env, jclass clazz) {
+    (void)clazz;
+    return read_into_string(env, brovan_install_failure_text, 1024);
 }
 
 JNIEXPORT void JNICALL METHOD(DebugPause)(JNIEnv *env, jclass clazz) {

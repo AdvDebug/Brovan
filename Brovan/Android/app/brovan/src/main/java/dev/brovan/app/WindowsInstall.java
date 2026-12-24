@@ -41,6 +41,11 @@ final class WindowsInstall {
         return new File(context.getFilesDir(), "WindowsLibs/msvcp140.dll").exists();
     }
 
+    static String failureText(Context context) {
+        String reason = BrovanNative.installFailureText();
+        return reason.isEmpty() ? context.getString(R.string.windows_failed) : reason;
+    }
+
     static void windows(Activity activity, Executor worker, Uri iso, Listener listener) {
         run(activity, worker, listener, () -> {
             ParcelFileDescriptor descriptor = null;
