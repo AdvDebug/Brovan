@@ -944,6 +944,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         // What the caller gave. The window takes them after the hooks, which see them and can change the place.
         internal WinWindowClass Class;
+        internal ushort ClassAtom;
         internal ulong Parent;
         internal ulong Owner;
         internal ulong Menu;

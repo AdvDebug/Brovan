@@ -11254,7 +11254,6 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         private const int WindowProcArgumentBlockSize = 0x40;
         private const int CreateStructSize = 0x50;
         private const int CreateStructSize32 = 0x30;
-        private const int CreateStructNameChars = 96;
 
         // The syscall in progress does not answer. The procedure's result becomes its return value.
         internal static bool InvokeWindowProc(BinaryEmulator Instance, ulong Hwnd, ulong WndProc, uint Message, ulong WParam, ulong LParam,
@@ -11411,12 +11410,6 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
         internal static int CreateStructNameField(bool Wide) => Wide ? 7 : 9;
 
-        // A class named by atom stays an atom, the way CreateWindowEx was called.
-        private static bool IsNamedByAtom(WinWindow Window)
-        {
-            return Window.ClassAtom != 0 && Window.ClassName != null && Window.ClassName.StartsWith("#ATOM_", StringComparison.Ordinal);
-        }
-
         private static void WriteCreateStruct(Span<byte> Data, bool Wide, WinWindow Window, ulong Menu, ulong Parent, int X, int Y, int Width, int Height, uint Style,
             ulong Name, ulong ClassName)
         {
@@ -11444,10 +11437,9 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         internal static bool AskWindowCreation(BinaryEmulator Instance, WinWindow Window, WinWindowCreation Creation)
         {
             bool Wide = Is64(Instance);
-            bool ByAtom = IsNamedByAtom(Window);
             byte[] Data = new byte[CreateStructSizeOf(Wide)];
             WriteCreateStruct(Data, Wide, Window, Creation.Menu, Creation.Parent, Creation.X, Creation.Y, Creation.Width, Creation.Height,
-                Creation.Style, 0, ByAtom ? Window.ClassAtom : 0UL);
+                Creation.Style, 0, Creation.ClassAtom);
             Creation.Question = new WindowHookEvent
             {
                 Kind = WindowHookKind.Cbt,
@@ -11455,7 +11447,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 WParam = Window.Hwnd,
                 Data = Data,
                 Name = Creation.Named ? Window.Title : null,
-                ClassName = ByAtom ? null : Window.ClassName,
+                ClassName = Creation.ClassAtom != 0 ? null : Window.ClassName,
             };
             Creation.Step = WinWindowCreationStep.Hook;
             if (Instance.WinHelper.Hooks.Call(Creation.Question, Creation))
@@ -11477,20 +11469,25 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
         internal static bool SendWindowCreateMessage(BinaryEmulator Instance, WinWindow Window, uint Message, WinWindowCreation Creation)
         {
-            if (Window == null || !TryBeginWindowProcCallback(Instance, Window.WndProc, out ulong Callback, out ulong ArgumentBuffer))
+            if (Window == null)
+                return false;
+
+            string Name = Creation.Named ? Window.Title : null;
+            string ClassName = Creation.ClassAtom != 0 ? null : Window.ClassName;
+            ulong Reserve = WindowProcArgumentReserve + CallbackStringSize(Name) + CallbackStringSize(ClassName);
+            if (!TryBeginWindowProcCallback(Instance, Window.WndProc, out ulong Callback, out ulong ArgumentBuffer, Reserve))
                 return false;
 
             ulong CreateStruct = ArgumentBuffer + WindowProcArgumentHeaderSize;
             ulong NameAddress = CreateStruct + CreateStructSize;
-            ulong ClassAddress = NameAddress + (ulong)CreateStructNameChars * 2;
+            ulong ClassAddress = NameAddress + CallbackStringSize(Name);
+            if (!WriteCallbackString(Instance, NameAddress, Name) || !WriteCallbackString(Instance, ClassAddress, ClassName))
+                return false;
 
-            if (!WriteCallbackString(Instance, NameAddress, Window.Title))
+            if (Name == null)
                 NameAddress = 0;
-
-            if (IsNamedByAtom(Window))
-                ClassAddress = Window.ClassAtom;
-            else if (!WriteCallbackString(Instance, ClassAddress, Window.ClassName))
-                ClassAddress = 0;
+            if (ClassName == null)
+                ClassAddress = Creation.ClassAtom;
 
             bool Wide = Is64(Instance);
             Span<byte> Data = stackalloc byte[CreateStructSize].Slice(0, CreateStructSizeOf(Wide));
@@ -11512,11 +11509,12 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             return EnterWindowProc(Instance, Callback, ArgumentBuffer, Window, Message, 0, 0, Destruction);
         }
 
-        private static bool TryBeginWindowProcCallback(BinaryEmulator Instance, ulong WndProc, out ulong Callback, out ulong ArgumentBuffer)
+        private static bool TryBeginWindowProcCallback(BinaryEmulator Instance, ulong WndProc, out ulong Callback, out ulong ArgumentBuffer,
+            ulong Reserve = WindowProcArgumentReserve)
         {
             Callback = 0;
             ArgumentBuffer = 0;
-            if (WndProc == 0 || !TryBeginUserCallback(Instance, WindowProcCallbackIndex, WindowProcArgumentReserve, out Callback, out ArgumentBuffer))
+            if (WndProc == 0 || !TryBeginUserCallback(Instance, WindowProcCallbackIndex, Reserve, out Callback, out ArgumentBuffer))
                 return false;
 
             Instance.WinHelper.WriteZeroMemory(ArgumentBuffer, WindowProcArgumentBlockSize);
@@ -11564,18 +11562,15 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             Instance._emulator.WriteMemory(ArgumentBuffer + 0x28, WndProc, 8);
         }
 
-        private static bool WriteCallbackString(BinaryEmulator Instance, ulong Address, string Value)
+        private static ulong CallbackStringSize(string Text) => Text == null ? 0 : ((ulong)Text.Length + 1) * sizeof(char);
+
+        private static bool WriteCallbackString(BinaryEmulator Instance, ulong Address, string Text)
         {
-            string Text = Value ?? string.Empty;
-            if (Text.Length >= CreateStructNameChars)
-                Text = Text.Substring(0, CreateStructNameChars - 1);
+            if (Text == null)
+                return true;
 
-            uint Bytes = (uint)((Text.Length + 1) * 2);
-            Span<byte> Buffer = Instance.WinHelper.Shared.GetSpan(Bytes).Slice(0, (int)Bytes);
-            Buffer.Clear();
-            Encoding.Unicode.GetBytes(Text, Buffer);
-
-            return Instance.WriteMemory(Address, Buffer);
+            ReadOnlySpan<byte> Bytes = MemoryMarshal.AsBytes(Text.AsSpan());
+            return (Bytes.IsEmpty || Instance.WriteMemory(Address, Bytes)) && Instance._emulator.WriteMemory(Address + (ulong)Bytes.Length, 0, sizeof(char));
         }
 
         internal static ulong HandleMessageCall(BinaryEmulator Instance, ulong Hwnd, uint Message, ulong WParam, ulong LParam, bool Ansi, out bool Deferred)

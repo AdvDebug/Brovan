@@ -113,10 +113,13 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 Dirty = true,
             };
 
+            // NT: a class that the caller names by atom stays an atom in the CREATESTRUCT.
+            ulong CallerClass = ClassNamePtr != 0 ? ClassNamePtr : ClassVersionPtr;
             WinWindowCreation Creation = new WinWindowCreation
             {
                 Hwnd = hwnd,
                 Class = WindowClass,
+                ClassAtom = CallerClass <= 0xFFFF ? (ushort)CallerClass : (ushort)0,
                 Parent = CallerParent,
                 Owner = OwnerHwnd,
                 Menu = MenuHandle,
