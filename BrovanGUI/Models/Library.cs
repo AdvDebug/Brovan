@@ -103,7 +103,8 @@ namespace BrovanGUI.Models
     public static class LibraryStore
     {
         public static string Directory { get; } = Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "Brovan", "GUI");
+            // The default option returns an empty path while ~/.config does not exist.
+            Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData, Environment.SpecialFolderOption.DoNotVerify), "Brovan", "GUI");
 
         public const int MaxRemovedInstalled = 128;
 
