@@ -2847,13 +2847,66 @@ namespace Brovan.Core.Emulation.OS.Windows
     public class WinVolatileRegKey
     {
         public Hive Hive;
-        public Dictionary<string, ValueNode> Values = new Dictionary<string, ValueNode>(StringComparer.OrdinalIgnoreCase);
+        public OrderedDictionary<string, ValueNode> Values = new OrderedDictionary<string, ValueNode>(StringComparer.OrdinalIgnoreCase);
 
         // Deleted over a hive this process cannot write. They stay on disk but must read as absent.
         public HashSet<string> DeletedValues;
 
         // The key itself lives in a hive and only its values are held here, so it is not a volatile parent.
         public bool Shadow;
+    }
+
+    // Every path is a normalized NT path.
+    internal sealed class VolatileRegistryKeyTable
+    {
+        private readonly Dictionary<string, WinVolatileRegKey> ByPath = new(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<string, List<string>> ChildrenByParent = new(StringComparer.OrdinalIgnoreCase);
+
+        internal WinVolatileRegKey Find(string Path) => ByPath.GetValueOrDefault(Path);
+
+        internal bool TryGetValue(string Path, out WinVolatileRegKey Key) => ByPath.TryGetValue(Path, out Key);
+
+        internal IReadOnlyList<string> ChildrenOf(string Path) => ChildrenByParent.TryGetValue(Path, out List<string> Names) ? Names : Array.Empty<string>();
+
+        // A key that only shadows one on disk is no child of its own, because the hive lists it.
+        internal void Set(string Path, WinVolatileRegKey Key)
+        {
+            Remove(Path);
+            ByPath.Add(Path, Key);
+            int Split = Path.LastIndexOf('\\');
+            if (Split <= 0 || Key.Shadow)
+                return;
+
+            string Parent = Path.Substring(0, Split);
+            if (!ChildrenByParent.TryGetValue(Parent, out List<string> Names))
+                ChildrenByParent.Add(Parent, Names = new List<string>());
+            Names.Add(Path.Substring(Split + 1));
+        }
+
+        internal bool Remove(string Path)
+        {
+            if (!ByPath.Remove(Path, out WinVolatileRegKey Removed))
+                return false;
+
+            int Split = Path.LastIndexOf('\\');
+            if (Split > 0 && !Removed.Shadow && ChildrenByParent.TryGetValue(Path.Substring(0, Split), out List<string> Names))
+            {
+                Names.RemoveAt(Names.FindIndex(Name => Path.AsSpan(Split + 1).Equals(Name, StringComparison.OrdinalIgnoreCase)));
+                if (Names.Count == 0)
+                    ChildrenByParent.Remove(Path.Substring(0, Split));
+            }
+
+            return true;
+        }
+
+        internal void RemoveUnder(string Root)
+        {
+            foreach (string Path in ByPath.Keys)
+            {
+                if (RegistryManager.IsUnderKey(Path, Root))
+                    Remove(Path);
+            }
+        }
     }
 
     public class WinRegistryNotification

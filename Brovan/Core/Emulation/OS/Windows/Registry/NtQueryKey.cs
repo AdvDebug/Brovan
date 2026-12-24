@@ -99,7 +99,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             if (KeyInformationClass == KEY_INFORMATION_CLASS.KeyBasicInformation)
             {
-                if (!Instance.WinHelper.TryQueryRegistryKeyHeader(RegKey, out _, out _, out string Name))
+                if (!Instance.WinHelper.TryGetRegistryKeyName(RegKey, out string Name))
                 {
                     Instance._emulator.WriteMemory(ResultLengthPtr, 0u);
                     return NTSTATUS.STATUS_UNSUCCESSFUL;
@@ -150,7 +150,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             if (KeyInformationClass == KEY_INFORMATION_CLASS.KeyNodeInformation)
             {
-                if (!Instance.WinHelper.TryQueryRegistryKeyHeader(RegKey, out _, out _, out string NodeName))
+                if (!Instance.WinHelper.TryGetRegistryKeyName(RegKey, out string NodeName))
                 {
                     Instance._emulator.WriteMemory(ResultLengthPtr, 0u);
                     return NTSTATUS.STATUS_UNSUCCESSFUL;

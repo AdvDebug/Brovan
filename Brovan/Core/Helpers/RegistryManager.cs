@@ -854,36 +854,84 @@ namespace Brovan.Core.Helpers
         public bool TryGetValueLength(HiveKey Key, string Name, out int Length)
         {
             Length = 0;
-            if (!Refresh(Key))
-                return false;
-
-            HiveKey Local = Key;
-            EnsureValuesParsed(ref Local);
-            if (Local.Values == null || !Local.Values.TryGetValue(Name ?? string.Empty, out RawHiveValue Raw))
+            if (!Refresh(Key) || !TryFindValue(Key, Name ?? string.Empty, out RawHiveValue Raw))
                 return false;
 
             Length = Raw.DataLength;
             return true;
         }
 
+        // Writes and questions often alternate, so only a second question in a row is worth the table.
+        private bool TryFindValue(HiveKey Key, string Name, out RawHiveValue Raw)
+        {
+            Raw = default;
+            if (Key.ValuesAsked || Key.ValuesParsed)
+            {
+                EnsureValuesParsed(ref Key);
+                return Key.Values != null && Key.Values.TryGetValue(Name, out Raw);
+            }
+
+            Key.ValuesAsked = true;
+            if (Key.ValueCount <= 0)
+                return false;
+
+            int ListAbs = MainRootOffset + Key.ValueOffsets + 4;
+            EnsureInBounds(ListAbs, Key.ValueCount * 4);
+
+            for (int i = 0; i < Key.ValueCount; i++)
+            {
+                int RelOffset = ReadI32(ListAbs + (i * 4));
+                int VkAbs = MainRootOffset + RelOffset;
+                EnsureInBounds(VkAbs, 0x20);
+                if (!IsSignature(VkAbs + 4, (byte)'v', (byte)'k') || !ValueNameMatches(VkAbs, Name))
+                    continue;
+
+                Raw = ReadValueRecord(RelOffset, Name);
+                return true;
+            }
+
+            return false;
+        }
+
+        private bool ValueNameMatches(int VkAbs, string Name)
+        {
+            const int StackLimit = 256;
+
+            int Length = (ushort)ReadI16(VkAbs + 0x06);
+            bool Compressed = ((ushort)ReadI16(VkAbs + 0x14) & ValueNameCompressedFlag) != 0;
+            if (Length != (Compressed ? Name.Length : Name.Length * 2))
+                return false;
+
+            if (Length > StackLimit)
+                return string.Equals(ReadValueName(VkAbs), Name, StringComparison.OrdinalIgnoreCase);
+
+            EnsureInBounds(VkAbs + 0x18, Length);
+            Span<byte> Stored = stackalloc byte[Length];
+            ReadBytes(VkAbs + 0x18, Stored);
+            return RegistryHiveWriter.NameEquals(Stored, Name, Compressed);
+        }
+
+        private RawHiveValue ReadValueRecord(int RelOffset, string Name)
+        {
+            int VkAbs = MainRootOffset + RelOffset;
+            int Size = ReadI32(VkAbs + 0x08);
+            bool Inline = (Size & unchecked((int)0x80000000)) != 0;
+            return new RawHiveValue
+            {
+                Type = ReadI32(VkAbs + 0x10),
+                Name = Name,
+                DataLength = Size & 0x7FFFFFFF,
+                DataOffset = Inline ? RelOffset + 0x0C : ReadI32(VkAbs + 0x0C) + 4,
+                Inline = Inline
+            };
+        }
+
         public bool TryGetValue(HiveKey Key, string Name, out ValueNode Value)
         {
             Value = null;
+            Name ??= string.Empty;
 
-            if (!Refresh(Key))
-                return false;
-
-            if (Name == null)
-                Name = string.Empty;
-
-            HiveKey Local = Key;
-
-            EnsureValuesParsed(ref Local);
-
-            if (Local.Values == null)
-                return false;
-
-            if (!Local.Values.TryGetValue(Name, out RawHiveValue Raw))
+            if (!Refresh(Key) || !TryFindValue(Key, Name, out RawHiveValue Raw))
                 return false;
 
             byte[] ValueData = ReadValueData(Raw);
@@ -1087,6 +1135,66 @@ namespace Brovan.Core.Helpers
             return Names != null;
         }
 
+        // The order is that of NT, which numbers the children in list order.
+        internal bool TryGetSubKeyNameAt(HiveKey Key, int Index, out string Name)
+        {
+            Name = null;
+            if (Index < 0 || !Refresh(Key))
+                return false;
+
+            if (!Key.HasDamagedSubKey)
+            {
+                int Left = Index;
+                if (!TryFindSubKeyOffset(Key.SubKeyBlockOffset, ref Left, 0, out int Offset))
+                    return false;
+
+                int Abs = MainRootOffset + Offset;
+                EnsureInBounds(Abs, 0x60);
+                if (IsSignature(Abs + 4, (byte)'n', (byte)'k'))
+                {
+                    Name = ReadKeyName(Abs);
+                    return true;
+                }
+
+                Key.HasDamagedSubKey = true;
+            }
+
+            EnsureSubKeysParsed(ref Key);
+            foreach (string Whole in Key.SubKeys.Keys)
+            {
+                if (Index-- == 0)
+                {
+                    Name = Whole;
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        // The sizes are the largest since the key last was empty, in bytes, as NT reports them.
+        internal bool TryGetKeySizes(HiveKey Key, out HiveKeySizes Sizes)
+        {
+            Sizes = default;
+            if (!Refresh(Key))
+                return false;
+
+            int NameField = ReadI32(Key.KeyBlockAbs + SubKeyNameSizeOffset);
+            int LongestSubKeyName = NameField & 0xFFFF;
+
+            // Where a hive has something in the upper half, the size in the lower half can be too small.
+            if ((NameField & ~0xFFFF) != 0)
+            {
+                EnsureSubKeysParsed(ref Key);
+                foreach (string SubKeyName in Key.SubKeys.Keys)
+                    LongestSubKeyName = Math.Max(LongestSubKeyName, SubKeyName.Length * 2);
+            }
+
+            Sizes = new HiveKeySizes(Key.SubKeyCount, LongestSubKeyName, Key.ValueCount, ReadI32(Key.KeyBlockAbs + ValueNameSizeOffset),
+                ReadI32(Key.KeyBlockAbs + ValueDataSizeOffset));
+            return true;
+        }
+
         public bool TryQueryKeyHeader(HiveKey Key, out int SubKeyCount, out int ValueCount, out string Name)
         {
             SubKeyCount = 0;
@@ -1109,83 +1217,57 @@ namespace Brovan.Core.Helpers
             return true;
         }
 
+        // NT numbers the values in the order they were made.
+        internal bool TryGetValueAt(HiveKey Key, int Index, out RawHiveValue Raw)
+        {
+            Raw = default;
+            if (Index < 0 || !Refresh(Key) || Index >= Key.ValueCount)
+                return false;
+
+            if (!Key.HasDamagedValue)
+            {
+                int ListAbs = MainRootOffset + Key.ValueOffsets + 4;
+                EnsureInBounds(ListAbs, Key.ValueCount * 4);
+
+                int RelOffset = ReadI32(ListAbs + (Index * 4));
+                int VkAbs = MainRootOffset + RelOffset;
+                EnsureInBounds(VkAbs, 0x20);
+                if (IsSignature(VkAbs + 4, (byte)'v', (byte)'k'))
+                {
+                    Raw = ReadValueRecord(RelOffset, ReadValueName(VkAbs));
+                    return true;
+                }
+
+                Key.HasDamagedValue = true;
+            }
+
+            EnsureValuesParsed(ref Key);
+            foreach (RawHiveValue Whole in Key.Values.Values)
+            {
+                if (Index-- == 0)
+                {
+                    Raw = Whole;
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
         public bool TryEnumerateValueFull(HiveKey Key, int Index, out string Name, out int Type, out byte[] Data)
         {
-            Name = null;
-            Type = 0;
-            Data = null;
-
-            if (Index < 0 || !Refresh(Key))
-                return false;
-
-            int Abs = Key.KeyBlockAbs;
-            EnsureInBounds(Abs, 0x60);
-
-            if (!IsSignature(Abs + 4, (byte)'n', (byte)'k'))
-                return false;
-
-            int ValueCount = ReadI32(Abs + 0x28);
-            int ValueOffsets = ReadI32(Abs + 0x2C);
-
-            if (ValueCount <= 0)
-                return false;
-
-            if (Index >= ValueCount)
-                return false;
-
-            int ListAbs = MainRootOffset + ValueOffsets + 4;
-            EnsureInBounds(ListAbs, ValueCount * 4);
-
-            int RelOffset = ReadI32(ListAbs + (Index * 4));
-            int VkAbs = MainRootOffset + RelOffset;
-
-            EnsureInBounds(VkAbs, 0x20);
-
-            if (!IsSignature(VkAbs + 4, (byte)'v', (byte)'k'))
-                return false;
-
-            int Size = ReadI32(VkAbs + 0x08);
-            int Offset = ReadI32(VkAbs + 0x0C);
-            int ValueType = ReadI32(VkAbs + 0x10);
-
-            Name = ReadValueName(VkAbs);
-
-            RawHiveValue Raw = new RawHiveValue
-            {
-                Type = ValueType,
-                Name = Name,
-                DataLength = Size & 0x7FFFFFFF,
-                DataOffset = Offset + 4,
-                Inline = (Size & unchecked((int)0x80000000)) != 0
-            };
-
-            if (Raw.Inline)
-                Raw.DataOffset = RelOffset + 0x0C;
-
-            Type = ValueType;
-            Data = ReadValueData(Raw);
-
-            return true;
+            bool Found = TryGetValueAt(Key, Index, out RawHiveValue Raw);
+            Name = Raw.Name;
+            Type = Raw.Type;
+            Data = Found ? ReadValueData(Raw) : null;
+            return Found;
         }
 
         public bool TryReadValueData(HiveKey Key, string Name, out byte[] Data)
         {
             Data = null;
 
-            if (!Refresh(Key))
-                return false;
-
-            if (Name == null)
-                Name = string.Empty;
-
-            HiveKey Local = Key;
-
-            EnsureValuesParsed(ref Local);
-
-            if (Local.Values == null)
-                return false;
-
-            if (!Local.Values.TryGetValue(Name, out RawHiveValue Raw))
+            if (!Refresh(Key) || !TryFindValue(Key, Name ?? string.Empty, out RawHiveValue Raw))
                 return false;
 
             Data = ReadValueData(Raw);
@@ -1438,6 +1520,7 @@ namespace Brovan.Core.Helpers
                 return !Key.Invalid;
 
             Key.Generation = Generation;
+            Key.ValuesAsked = false;
             Key.ValuesParsed = false;
             Key.SubKeysParsed = false;
             Key.Values = null;
@@ -1463,6 +1546,11 @@ namespace Brovan.Core.Helpers
 
         // NT uses WorkVar only in memory. The writer puts a number there that tells two keys in one cell apart.
         private const int StampOffset = 0x48;
+
+        // The upper half holds the user, virtualization and debug flags.
+        internal const int SubKeyNameSizeOffset = 0x38;
+        internal const int ValueNameSizeOffset = 0x40;
+        internal const int ValueDataSizeOffset = 0x44;
 
         private HiveKey ReadKeyAtAbsolute(int Abs)
         {
@@ -1529,28 +1617,8 @@ namespace Brovan.Core.Helpers
                 if (!IsSignature(VkAbs + 4, (byte)'v', (byte)'k'))
                     continue;
 
-                int Size = ReadI32(VkAbs + 0x08);
-                int Offset = ReadI32(VkAbs + 0x0C);
-                int ValueType = ReadI32(VkAbs + 0x10);
-
                 string ValueName = ReadValueName(VkAbs);
-
-                RawHiveValue Raw = new RawHiveValue
-                {
-                    Type = ValueType,
-                    Name = ValueName,
-                    DataLength = Size & 0x7FFFFFFF,
-                    DataOffset = Offset + 4,
-                    Inline = (Size & unchecked((int)0x80000000)) != 0
-                };
-
-                if (Raw.Inline)
-                {
-                    Raw.DataOffset = RelOffset + 0x0C;
-                }
-
-                if (!Values.ContainsKey(ValueName))
-                    Values.Add(ValueName, Raw);
+                Values.TryAdd(ValueName, ReadValueRecord(RelOffset, ValueName));
             }
 
             Key.Values = Values;
@@ -1892,12 +1960,19 @@ namespace Brovan.Core.Helpers
             internal uint Generation;
             internal bool Invalid;
 
+            internal bool ValuesAsked;
             internal bool ValuesParsed;
             internal bool SubKeysParsed;
+
+            // From then on an index counts only the whole records, so a damaged one does not end a listing.
+            internal bool HasDamagedValue;
+            internal bool HasDamagedSubKey;
 
             internal Dictionary<string, RawHiveValue> Values;
             internal Dictionary<string, int> SubKeys;
         }
+
+        internal readonly record struct HiveKeySizes(int SubKeys, int LongestSubKeyName, int Values, int LongestValueName, int LargestValue);
 
         public struct RawHiveValue
         {
@@ -2068,9 +2143,20 @@ namespace Brovan.Core.Helpers
             ReleaseSecurity(ReadI32(RootOffset + Target + 0x30));
             ReleaseCell(Target);
 
-            WriteI32(RootOffset + Parent + 0x18, Math.Max(0, ReadI32(RootOffset + Parent + 0x18) - 1));
+            int Left = Math.Max(0, ReadI32(RootOffset + Parent + 0x18) - 1);
+            WriteI32(RootOffset + Parent + 0x18, Left);
+            if (Left == 0)
+                WriteSubKeyNameSize(Parent, 0);
             WriteI64(RootOffset + Parent + 0x08, DateTime.UtcNow.ToFileTimeUtc());
             return true;
+        }
+
+        private int ReadSubKeyNameSize(int KeyRel) => ReadI32(RootOffset + KeyRel + RegistryHiveReader.SubKeyNameSizeOffset) & 0xFFFF;
+
+        private void WriteSubKeyNameSize(int KeyRel, int Bytes)
+        {
+            long FieldAbs = RootOffset + KeyRel + RegistryHiveReader.SubKeyNameSizeOffset;
+            WriteI32(FieldAbs, (ReadI32(FieldAbs) & ~0xFFFF) | Bytes);
         }
 
         public bool TrySetValue(string RelativePath, string Name, int Type, byte[] Data)
@@ -2104,10 +2190,10 @@ namespace Brovan.Core.Helpers
 
             long KeyAbs = RootOffset + KeyRel;
             int NameBytes = Encoding.Unicode.GetByteCount(Name);
-            if (NameBytes > ReadI32(KeyAbs + 0x40))
-                WriteI32(KeyAbs + 0x40, NameBytes);
-            if (Data.Length > ReadI32(KeyAbs + 0x44))
-                WriteI32(KeyAbs + 0x44, Data.Length);
+            if (NameBytes > ReadI32(KeyAbs + RegistryHiveReader.ValueNameSizeOffset))
+                WriteI32(KeyAbs + RegistryHiveReader.ValueNameSizeOffset, NameBytes);
+            if (Data.Length > ReadI32(KeyAbs + RegistryHiveReader.ValueDataSizeOffset))
+                WriteI32(KeyAbs + RegistryHiveReader.ValueDataSizeOffset, Data.Length);
 
             WriteI64(KeyAbs + 0x08, DateTime.UtcNow.ToFileTimeUtc());
             return true;
@@ -2133,6 +2219,8 @@ namespace Brovan.Core.Helpers
 
             if (Count - 1 == 0)
             {
+                WriteI32(KeyAbs + RegistryHiveReader.ValueNameSizeOffset, 0);
+                WriteI32(KeyAbs + RegistryHiveReader.ValueDataSizeOffset, 0);
                 WriteI32(KeyAbs + 0x2C, -1);
                 ReleaseCell(ListRel);
             }
@@ -2343,8 +2431,8 @@ namespace Brovan.Core.Helpers
             WriteI32(ParentAbs + 0x18, ReadI32(ParentAbs + 0x18) + 1);
 
             int NameBytes = Encoding.Unicode.GetByteCount(Name);
-            if (NameBytes > ReadI32(ParentAbs + 0x38))
-                WriteI32(ParentAbs + 0x38, NameBytes);
+            if (NameBytes > ReadSubKeyNameSize(ParentRel))
+                WriteSubKeyNameSize(ParentRel, Math.Min(NameBytes, 0xFFFF));
 
             WriteI64(ParentAbs + 0x08, DateTime.UtcNow.ToFileTimeUtc());
             ReleaseCell(Detached);
@@ -2809,7 +2897,7 @@ namespace Brovan.Core.Helpers
             return NameEquals(Local, Name, Compressed);
         }
 
-        private static bool NameEquals(ReadOnlySpan<byte> Bytes, string Name, bool Compressed)
+        internal static bool NameEquals(ReadOnlySpan<byte> Bytes, string Name, bool Compressed)
         {
             for (int i = 0; i < Name.Length; i++)
             {

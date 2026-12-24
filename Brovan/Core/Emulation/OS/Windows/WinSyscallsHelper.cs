@@ -3070,11 +3070,8 @@ namespace Brovan.Core.Emulation.OS.Windows
         /// </summary>
         public uint RegistryGeneration;
 
-        private static readonly Comparison<ValueNode> RegistryValueNameOrder =
-            static (Left, Right) => string.Compare(Left.Name ?? string.Empty, Right.Name ?? string.Empty, StringComparison.OrdinalIgnoreCase);
-
         // REG_OPTION_VOLATILE keys, plus the keys of a hive that could not be opened for writing.
-        public Dictionary<string, WinVolatileRegKey> VolatileRegistryKeys = new(StringComparer.OrdinalIgnoreCase);
+        internal readonly VolatileRegistryKeyTable VolatileRegistryKeys = new();
         private readonly HashSet<string> SyntheticDirectories = new(StringComparer.OrdinalIgnoreCase);
         internal string SyntheticVolumeGuid { get; private set; }
         internal string SyntheticVolumeGuidSymbolicLink { get; private set; }
@@ -12124,7 +12121,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (string.IsNullOrEmpty(NtPath) || IsRegistryPathDeleted(NtPath))
                 return false;
 
-            Dictionary<string, ValueNode> Merged = new(StringComparer.OrdinalIgnoreCase);
+            OrderedDictionary<string, ValueNode> Merged = new(StringComparer.OrdinalIgnoreCase);
 
             if (RegKey.Hive != null && RegKey.Hive.Reader != null && RegKey.HasParsedKey)
             {
@@ -12155,14 +12152,15 @@ namespace Brovan.Core.Emulation.OS.Windows
                 }
             }
 
-            Values = new List<ValueNode>(Merged.Count);
-            foreach (var Pair in Merged)
-                Values.Add(Pair.Value);
-
-            Values.Sort(RegistryValueNameOrder);
+            Values = new List<ValueNode>(Merged.Values);
             RegKey.CachedValues = Values;
             return true;
         }
+
+        // Nothing in memory adds to what the hive holds or hides it, so a listing reads the hive in place and keeps no copy.
+        private bool HiveHoldsValues(WinRegKey RegKey) => RegKey.HasParsedKey && VolatileRegistryKeys.Find(NormalizeNtRegistryPath(RegKey.FullPath)) == null;
+
+        private bool HiveHoldsSubKeys(WinRegKey RegKey) => RegKey.HasParsedKey && VolatileRegistryKeys.ChildrenOf(NormalizeNtRegistryPath(RegKey.FullPath)).Count == 0;
 
         public bool TryCollectRegistrySubKeyNames(WinRegKey RegKey, out List<string> Names)
         {
@@ -12198,11 +12196,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 }
             }
 
-            foreach (string VolatilePath in VolatileRegistryKeys.Keys)
-            {
-                if (IsDirectRegistryChild(NtPath, VolatilePath, out string ChildName))
-                    Names.Add(ChildName);
-            }
+            Names.AddRange(VolatileRegistryKeys.ChildrenOf(NtPath));
 
             Names.Sort(StringComparer.OrdinalIgnoreCase);
 
@@ -12237,6 +12231,13 @@ namespace Brovan.Core.Emulation.OS.Windows
         {
             Name = null;
 
+            if (RegKey != null && HiveHoldsSubKeys(RegKey))
+            {
+                Name = RegKey.Hive.Read((RegKey.ParsedKey, Index),
+                    static (Reader, Asked) => Reader.TryGetSubKeyNameAt(Asked.ParsedKey, Asked.Index, out string Found) ? Found : null);
+                return Name != null;
+            }
+
             if (Index < 0 || !TryCollectRegistrySubKeyNames(RegKey, out List<string> Names) || Index >= Names.Count)
                 return false;
 
@@ -12254,34 +12255,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 && SubKeyCount > 0)
                 return true;
 
-            foreach (string VolatilePath in VolatileRegistryKeys.Keys)
-            {
-                if (IsDirectRegistryChild(NtPath, VolatilePath, out _))
-                    return true;
-            }
-
-            return false;
-        }
-
-        private bool IsDirectRegistryChild(string ParentPath, string ChildPath, out string ChildName)
-        {
-            ChildName = null;
-
-            if (string.IsNullOrEmpty(ParentPath) || string.IsNullOrEmpty(ChildPath))
-                return false;
-
-            ParentPath = NormalizeKeyPath(ParentPath);
-            ChildPath = NormalizeKeyPath(ChildPath);
-
-            if (!ChildPath.StartsWith(ParentPath + "\\", StringComparison.OrdinalIgnoreCase))
-                return false;
-
-            string Rest = ChildPath.Substring(ParentPath.Length + 1);
-            if (string.IsNullOrEmpty(Rest) || Rest.Contains("\\", StringComparison.Ordinal))
-                return false;
-
-            ChildName = Rest;
-            return true;
+            return VolatileRegistryKeys.ChildrenOf(NtPath).Count != 0;
         }
 
         private string GetRegistryKeyNameFromPath(string NtPath)
@@ -12311,11 +12285,20 @@ namespace Brovan.Core.Emulation.OS.Windows
             MaxValueDataBytes = 0;
             Name = null;
 
-            if (!TryQueryRegistryKeyHeader(RegKey, out SubKeyCount, out ValueCount, out Name))
+            if (!TryGetRegistryKeyName(RegKey, out Name))
                 return false;
 
-            if (TryCollectRegistrySubKeyNames(RegKey, out List<string> SubKeyNames))
+            RegistryHiveReader.HiveKeySizes Sizes = !RegKey.HasParsedKey ? default : RegKey.Hive.Read(RegKey.ParsedKey,
+                static (Reader, Key) => Reader.TryGetKeySizes(Key, out RegistryHiveReader.HiveKeySizes Found) ? Found : default);
+            SubKeyCount = Sizes.SubKeys;
+            ValueCount = Sizes.Values;
+            MaxSubKeyNameChars = Sizes.LongestSubKeyName / 2;
+            MaxValueNameChars = Sizes.LongestValueName / 2;
+            MaxValueDataBytes = Sizes.LargestValue;
+
+            if (!HiveHoldsSubKeys(RegKey) && TryCollectRegistrySubKeyNames(RegKey, out List<string> SubKeyNames))
             {
+                SubKeyCount = SubKeyNames.Count;
                 foreach (string SubKeyName in SubKeyNames)
                 {
                     if (!string.IsNullOrEmpty(SubKeyName) && SubKeyName.Length > MaxSubKeyNameChars)
@@ -12323,8 +12306,9 @@ namespace Brovan.Core.Emulation.OS.Windows
                 }
             }
 
-            if (TryGetRegistryValues(RegKey, out List<ValueNode> Values))
+            if (!HiveHoldsValues(RegKey) && TryGetRegistryValues(RegKey, out List<ValueNode> Values))
             {
+                ValueCount = Values.Count;
                 foreach (ValueNode Value in Values)
                 {
                     string ValueName = Value.Name ?? string.Empty;
@@ -12418,10 +12402,8 @@ namespace Brovan.Core.Emulation.OS.Windows
             return (End >= 0 ? Text.Slice(0, End) : Text).ToString();
         }
 
-        public bool TryQueryRegistryKeyHeader(WinRegKey RegKey, out int SubKeyCount, out int ValueCount, out string Name)
+        public bool TryGetRegistryKeyName(WinRegKey RegKey, out string Name)
         {
-            SubKeyCount = 0;
-            ValueCount = 0;
             Name = null;
 
             if (RegKey == null)
@@ -12435,12 +12417,6 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (string.IsNullOrEmpty(Name) && RegKey.Hive != null && RegKey.Hive.Reader != null && RegKey.HasParsedKey)
                 RegKey.Hive.Reader.TryQueryKeyHeader(RegKey.ParsedKey, out _, out _, out Name);
 
-            if (TryCollectRegistrySubKeyNames(RegKey, out List<string> SubKeyNames))
-                SubKeyCount = SubKeyNames.Count;
-
-            if (TryGetRegistryValues(RegKey, out List<ValueNode> Values))
-                ValueCount = Values.Count;
-
             return true;
         }
 
@@ -12449,6 +12425,16 @@ namespace Brovan.Core.Emulation.OS.Windows
             ValueName = null;
             ValueType = 0;
             DataLength = 0;
+
+            if (RegKey != null && HiveHoldsValues(RegKey))
+            {
+                RegistryHiveReader.RawHiveValue Raw = RegKey.Hive.Read((RegKey.ParsedKey, Index),
+                    static (Reader, Asked) => Reader.TryGetValueAt(Asked.ParsedKey, Asked.Index, out RegistryHiveReader.RawHiveValue Found) ? Found : default);
+                ValueName = Raw.Name;
+                ValueType = Raw.Type;
+                DataLength = Raw.DataLength;
+                return ValueName != null;
+            }
 
             if (!TryGetRegistryValues(RegKey, out List<ValueNode> Values) || Index < 0 || Index >= Values.Count)
                 return false;
@@ -12465,6 +12451,13 @@ namespace Brovan.Core.Emulation.OS.Windows
             ValueName = null;
             ValueType = 0;
             Data = null;
+
+            if (RegKey != null && HiveHoldsValues(RegKey))
+            {
+                (ValueName, ValueType, Data) = RegKey.Hive.Read((RegKey.ParsedKey, Index),
+                    static (Reader, Asked) => Reader.TryEnumerateValueFull(Asked.ParsedKey, Asked.Index, out string Name, out int Type, out byte[] Found) ? (Name, Type, Found) : default);
+                return ValueName != null;
+            }
 
             if (!TryGetRegistryValues(RegKey, out List<ValueNode> Values) || Index < 0 || Index >= Values.Count)
                 return false;
@@ -12528,7 +12521,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             if (Volatile || Hive == null || !Hive.Writable || ParentVolatile)
             {
-                VolatileRegistryKeys[NtPath] = new WinVolatileRegKey { Hive = Hive };
+                VolatileRegistryKeys.Set(NtPath, new WinVolatileRegKey { Hive = Hive });
             }
             else
             {
@@ -12588,7 +12581,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (!VolatileRegistryKeys.TryGetValue(NtPath, out WinVolatileRegKey Volatile))
             {
                 Volatile = new WinVolatileRegKey { Hive = Hive, Shadow = true };
-                VolatileRegistryKeys[NtPath] = Volatile;
+                VolatileRegistryKeys.Set(NtPath, Volatile);
             }
 
             return Volatile;
@@ -12804,7 +12797,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 Hive = Hive,
                 ParsedKey = Key,
                 HasParsedKey = !TempOnly && Hive != null && Hive.Reader != null,
-                MemoryKey = TempOnly ? VolatileRegistryKeys.GetValueOrDefault(NtPath) : null
+                MemoryKey = TempOnly ? VolatileRegistryKeys.Find(NtPath) : null
             };
         }
 
@@ -12814,7 +12807,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (Key.HasParsedKey)
                 return !Key.Hive.Read(Key.ParsedKey, static (Reader, Parsed) => Reader.IsLive(Parsed));
 
-            return Key.MemoryKey != null && !ReferenceEquals(VolatileRegistryKeys.GetValueOrDefault(Key.FullPath), Key.MemoryKey);
+            return Key.MemoryKey != null && !ReferenceEquals(VolatileRegistryKeys.Find(Key.FullPath), Key.MemoryKey);
         }
 
         public WinHandle OpenRegistryKey(string NtPath, AccessMask Permissions)
@@ -12956,11 +12949,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (Entry.FileRecord is WinFile Record)
                 ReleaseFileObject(Record);
 
-            foreach (string KeyPath in VolatileRegistryKeys.Keys)
-            {
-                if (RegistryManager.IsUnderKey(KeyPath, MountName))
-                    VolatileRegistryKeys.Remove(KeyPath);
-            }
+            VolatileRegistryKeys.RemoveUnder(MountName);
 
             for (int Index = RegistryNotifications.Count - 1; Index >= 0; Index--)
             {
