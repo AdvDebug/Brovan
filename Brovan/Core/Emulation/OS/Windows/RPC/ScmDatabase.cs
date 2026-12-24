@@ -395,6 +395,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 Publish(Changed.Key, Changed.Value);
             Working.Clear();
             Interlocked.Increment(ref *(ulong*)(Table.Base + ChangeCounterField));
+            SessionPump.RingAll();
         }
 
         private void Publish(int Record, in ServiceEntry Value)
