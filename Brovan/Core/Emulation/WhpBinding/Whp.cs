@@ -542,6 +542,7 @@ namespace Brovan.Core.Emulation
             IntPtr backing = IntPtr.Zero;
             BackingAllocation allocation = null;
             bool replaced = false;
+            bool accessRemoved = false;
             _pageBackings.EndParking(address, size, IntPtr.Zero);
 
             for (ulong off = 0; off < size; off += WhpConstants.PageSize)
@@ -576,8 +577,11 @@ namespace Brovan.Core.Emulation
                     IsAlias = true,
                     Permissions = perm,
                 });
-                _paging.SetLeaf(guest, perm);
+                accessRemoved |= _paging.SetLeaf(guest, perm);
             }
+
+            if (accessRemoved)
+                _gate.ShootDownGuestTlbs();
 
             // New pages install lazily, as in MapMemory. Replaced pages must go now, or a processor keeps using them.
             if (replaced)
@@ -703,6 +707,7 @@ namespace Brovan.Core.Emulation
                 return true;
             }
 
+            bool accessRemoved = false;
             for (ulong off = 0; off < size; off += WhpConstants.PageSize)
             {
                 ulong guest = address + off;
@@ -712,6 +717,8 @@ namespace Brovan.Core.Emulation
                 bool isAlias = current?.IsAlias ?? false;
                 if (host == IntPtr.Zero && !TryPlaceBacking(guest, WhpConstants.PageSize, out backing, out host))
                 {
+                    if (accessRemoved)
+                        _gate.ShootDownGuestTlbs();
                     RebuildMappings();
                     _error = WhpErrors.NoMemory;
                     return false;
@@ -732,8 +739,11 @@ namespace Brovan.Core.Emulation
                 else
                     _paging.ReplacePage(guest, page);
                 MarkSpanDirty(guest, WhpConstants.PageSize);
-                _paging.SetLeaf(guest, perm);
+                accessRemoved |= _paging.SetLeaf(guest, perm);
             }
+
+            if (accessRemoved)
+                _gate.ShootDownGuestTlbs();
 
             _error = WhpErrors.Ok;
             return true;
@@ -767,8 +777,7 @@ namespace Brovan.Core.Emulation
                         (foreign ??= new()).Add((guest, page.HostPage));
 
                     bool park = CanPark(guest, page);
-                    if (park)
-                        accessRemoved |= _paging.SetLeaf(guest, GuestPagePermission.None);
+                    accessRemoved |= _paging.SetLeaf(guest, GuestPagePermission.None) && park;
                     RemoveGuestPage(guest);
                     _pageBackings.ReleasePage(guest, page, park);
                 }
@@ -780,11 +789,15 @@ namespace Brovan.Core.Emulation
             if (accessRemoved)
                 _gate.ShootDownGuestTlbs();
 
+            int refusedMaps = _stillMappedBacking.Count;
             RefreshMmioHostPages(address, size);
             if (removedRegions != 0)
                 RefreshTrappedPages();
             else
                 RebuildMappings();
+            // A refused unmap flushed no processor.
+            if (_stillMappedBacking.Count != refusedMaps)
+                _gate.ShootDownGuestTlbs();
             FreeReleasedBackings();
 
             // The owner frees foreign memory as soon as this returns true.
@@ -3480,7 +3493,6 @@ namespace Brovan.Core.Emulation
             return WhpNative.QueryWorkingSetEx(WhpNative.CurrentProcess, &entry, (uint)sizeof(WorkingSetExInformation)) && entry.Valid;
         }
 
-        // UnmapMemory leaves PTEs in place, so an accessed bit counts only on a page that is still mapped.
         private unsafe bool IsBlockDense(ulong blockBase)
         {
             ulong* directoryEntry = _paging.FindDirectoryEntry(blockBase);
@@ -3497,11 +3509,7 @@ namespace Brovan.Core.Emulation
             int accessed = 0;
             for (int i = 0; i < TouchBlockPages; i++)
             {
-                if ((Volatile.Read(ref table[i]) & WhpConstants.PageTableEntryAccessed) == 0)
-                    continue;
-
-                if (_paging.TryLookupPage(blockBase + (ulong)i * WhpConstants.PageSize, out GuestPage page)
-                    && page.Permissions != GuestPagePermission.None && ++accessed >= TouchDensePages)
+                if ((Volatile.Read(ref table[i]) & WhpConstants.PageTableEntryAccessed) != 0 && ++accessed >= TouchDensePages)
                     return true;
             }
 

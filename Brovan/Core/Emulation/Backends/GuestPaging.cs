@@ -135,27 +135,36 @@ namespace Brovan.Core.Emulation
             ulong entry = GuestPageEntries.Leaf(pageBase, permissions != GuestPagePermission.None,
                 (permissions & GuestPagePermission.Write) != 0, (permissions & GuestPagePermission.Execute) != 0, _guestLimit);
 
-            ulong old;
-            if (!_watch.HasWatchedPages)
+            GuestPage? watched = null;
+            if (_watch.HasWatchedPages && _pages.TryGetValue(pageBase, out GuestPage page) && page.Watch.Watched)
+                watched = page;
+
+            // NT: an untouched page has no valid PTE until its first access.
+            if (watched != null && watched.Watch.Untouched)
+                entry = 0;
+
+            ulong old = Volatile.Read(ref slot);
+            bool flush = false;
+            while ((old & GuestPageEntries.Present) != 0)
             {
-                old = slot;
+                flush = GuestPageEntries.RemovesAccess(old, entry);
+
+                // A write watch asks the accessed bit whether a processor used the page, so it goes only together with a flush.
+                ulong next = flush ? entry : entry | (old & GuestPageEntries.Accessed);
+
+                // Another processor can set the accessed and dirty bits of a present entry until the swap.
+                ulong seen = Interlocked.CompareExchange(ref slot, next, old);
+                if (seen == old)
+                    break;
+                old = seen;
+            }
+            if ((old & GuestPageEntries.Present) == 0)
                 Volatile.Write(ref slot, entry);
-            }
-            else
-            {
-                _pages.TryGetValue(pageBase, out GuestPage page);
 
-                // NT: an untouched page has no valid PTE until its first access.
-                if (page != null && page.Watch.Untouched)
-                    entry = 0;
+            if (watched != null && (old & GuestPageEntries.Dirty) != 0)
+                watched.Watch.Written = true;
 
-                // Another processor can set the dirty bit until the swap.
-                old = Interlocked.Exchange(ref slot, entry);
-                if ((old & GuestPageEntries.Dirty) != 0 && page != null && page.Watch.Watched)
-                    page.Watch.Written = true;
-            }
-
-            return GuestPageEntries.RemovesAccess(old, entry);
+            return flush;
         }
 
         public void EnsureLeafTables(ulong start, ulong end)
@@ -293,11 +302,22 @@ namespace Brovan.Core.Emulation
         ref WatchState IWriteWatchBackend.BeginWatch(ulong pageBase, GuestPagePermission permission, out GuestPagePermission pagePermission)
             => ref ((IWriteWatchBackend)this).FindWatch(pageBase, out pagePermission);
 
-        // x86 sets the accessed bit before it caches a translation.
         bool IWriteWatchBackend.Arm(ulong pageBase, GuestPagePermission permission)
         {
             ulong* entry = FindLeafEntry(pageBase, ref _watchTable, ref _watchTableRange);
-            return entry != null && (Interlocked.Exchange(ref *entry, 0) & GuestPageEntries.Accessed) != 0;
+            if (entry == null)
+                return false;
+
+            // A processor can hold the translation of an accessed page, so that entry stays for Reveal to change.
+            ulong old = Volatile.Read(ref *entry);
+            while ((old & GuestPageEntries.Accessed) == 0)
+            {
+                ulong seen = Interlocked.CompareExchange(ref *entry, 0, old);
+                if (seen == old)
+                    return false;
+                old = seen;
+            }
+            return true;
         }
 
         void IWriteWatchBackend.Reveal(ulong pageBase, GuestPagePermission permission, in WatchState state, bool byHost)
