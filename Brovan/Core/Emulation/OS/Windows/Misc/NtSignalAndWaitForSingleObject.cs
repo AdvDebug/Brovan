@@ -25,8 +25,12 @@ namespace Brovan.Core.Emulation.OS.Windows
             ulong SignalHandle = Instance.WinHelper.GetArg(0);
             ulong WaitHandle = Instance.WinHelper.GetArg(1);
             bool Alertable = (byte)Instance.WinHelper.GetArg(2) != 0;
+            Task<NTSTATUS>? Release = Instance.WinHelper.TakeRetriedHostWork<Task<NTSTATUS>>();
             if (!Instance.WinHelper.TryReadTimeout(Instance.WinHelper.GetArg(3), out long? Timeout))
                 return NTSTATUS.STATUS_ACCESS_VIOLATION;
+
+            if (Release != null)
+                return WaitAfterRelease(Instance, Thread, State, Release, Alertable, Timeout);
 
             NTSTATUS Status = Instance.WinHelper.ReferenceObjectByHandle(SignalHandle, AccessMask.None, out IHandleObject Target, out AccessMask Granted);
             if (Status != NTSTATUS.STATUS_SUCCESS)
@@ -43,6 +47,23 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (SharedObjectClient.TryCollectFirst(Instance, Thread, State))
                 return NTSTATUS.STATUS_PENDING;
 
+            if (Target is WinSharedMutex or WinSemaphore { IsShared: true })
+            {
+                // An object that goes to another process during the release would start the call again and release twice.
+                bool Stays = State.TryMarkWaitObjectsUsedLocally(Mixed: true);
+                State.ClearWaitObjects();
+                if (Target is WinSemaphore && (Granted & AccessMask.SemaphoreModifyState) == 0)
+                    return NTSTATUS.STATUS_ACCESS_DENIED;
+
+                if (!Stays)
+                    return Instance.WinHelper.TryRetrySyscallAfterSlice(0) ? NTSTATUS.STATUS_PENDING : NTSTATUS.STATUS_UNSUCCESSFUL;
+
+                Release = SharedObjectClient.PostRelease(Instance, Target, Awaited);
+                if (Release.IsCompleted)
+                    return WaitAfterRelease(Instance, Thread, State, Release, Alertable, Timeout);
+                return Instance.WinHelper.TryRetrySyscallWhenDone(Release) ? NTSTATUS.STATUS_PENDING : NTSTATUS.STATUS_UNSUCCESSFUL;
+            }
+
             Status = Signal(Instance, Target, Granted);
             if (Status != NTSTATUS.STATUS_SUCCESS)
             {
@@ -52,6 +73,16 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return Status;
             }
 
+            return Instance.WaitForObjects(Thread, State, WaitAll: true, Alertable, Timeout);
+        }
+
+        private static NTSTATUS WaitAfterRelease(BinaryEmulator Instance, EmulatedThread Thread, WindowsThreadState State, Task<NTSTATUS> Release, bool Alertable, long? Timeout)
+        {
+            if (Release.Result != NTSTATUS.STATUS_SUCCESS)
+                return Release.Result;
+
+            State.ClearWaitObjects();
+            Instance.AddWaitObject(State, (IHandleObject)Release.AsyncState!);
             return Instance.WaitForObjects(Thread, State, WaitAll: true, Alertable, Timeout);
         }
 
@@ -67,12 +98,6 @@ namespace Brovan.Core.Emulation.OS.Windows
                     if (Instance.WakeWaitersForObject(Event))
                         Instance.LimitSliceAfterWake();
                     return NTSTATUS.STATUS_SUCCESS;
-
-                case WinSharedMutex:
-                case WinSemaphore { IsShared: true }:
-                    if ((Instance.Settings.Flags & LogFlags.Issues) != 0)
-                        Instance.TriggerEventMessage("[-] NtSignalAndWaitForSingleObject cannot signal a mutex or a semaphore that processes share.", LogFlags.Issues);
-                    return NTSTATUS.STATUS_NOT_SUPPORTED;
 
                 case WinMutex Mutex:
                     return NtReleaseMutant.Release(Mutex, (uint)Instance.CurrentThreadId, out _);

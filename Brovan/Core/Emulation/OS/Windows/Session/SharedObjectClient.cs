@@ -442,6 +442,33 @@ namespace Brovan.Core.Emulation.OS.Windows
                 }));
         }
 
+        internal static Task<NTSTATUS> PostRelease(BinaryEmulator Instance, IHandleObject Target, object Context)
+        {
+            TaskCompletionSource<NTSTATUS> Done = new TaskCompletionSource<NTSTATUS>(Context, TaskCreationOptions.RunContinuationsAsynchronously);
+            SharedObjectCall.Completion End = (Instance, _, Status, _, _) =>
+            {
+                Done.TrySetResult(Status);
+                Instance.WakeSignal.Bump();
+                return Status;
+            };
+
+            SharedObjectCall Call;
+            if (Target is WinSharedMutex Mutex)
+            {
+                Call = new SharedObjectCall(SessionOperation.ObjectRelease, (uint)Mutex.RecordId, Mutex.RecordGeneration, Request(Instance, 0, out _), 0, End);
+            }
+            else
+            {
+                SharedEventKey Key = ((WinSemaphore)Target).Shared!;
+                byte[] Input = Request(Instance, 4, out Span<byte> Body);
+                BinaryPrimitives.WriteInt32LittleEndian(Body, 1);
+                Call = new SharedObjectCall(SessionOperation.ObjectReleaseSemaphore, (uint)Key.RecordId, Key.RecordGeneration, Input, 0, End);
+            }
+
+            RemoteCalls.Post(Instance, Call);
+            return Done.Task;
+        }
+
         internal static NTSTATUS QuerySemaphore(BinaryEmulator Instance, SharedEventKey Key, Func<int, int, NTSTATUS> Write)
             => RemoteCalls.Start(Instance, new SharedObjectCall(SessionOperation.ObjectQuerySemaphore, (uint)Key.RecordId, Key.RecordGeneration,
                 Request(Instance, 0, out _), 0, (_, Call, Status, Result, _) =>
