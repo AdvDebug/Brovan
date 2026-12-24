@@ -9541,18 +9541,18 @@ namespace Brovan.Core.Emulation.OS.Windows
             int TextBytes = Encoding.Unicode.GetByteCount(Title);
             uint RequiredBytes = checked((uint)TextBytes + 2);
 
-            if (Window.ClientTextAddress == 0 || Window.ClientTextBytes + 2 < RequiredBytes ||
-                !Emulator.IsRegionMapped(Window.ClientTextAddress, RequiredBytes))
+            if (Window.ClientTextCapacity < RequiredBytes || !Emulator.IsRegionMapped(Window.ClientTextAddress, RequiredBytes))
             {
-                ulong AllocationSize = Math.Max(RequiredBytes, 0x100u);
-                ulong Address = Emulator.MapUniqueAddress(AllocationSize, MemoryProtection.ReadWrite);
+                uint Capacity = (uint)BinaryEmulator.AlignUp(Math.Max((ulong)RequiredBytes, Window.ClientTextCapacity * 2UL), PageSize);
+                ulong Address = Emulator.MapUniqueAddress(Capacity, MemoryProtection.ReadWrite);
                 if (Address == 0)
                     return 0;
 
-                if (!WriteZeroMemory(Address, (uint)AllocationSize))
-                    return 0;
+                if (Window.ClientTextAddress != 0)
+                    (Window.OutgrownClientTexts ??= new List<ulong>()).Add(Window.ClientTextAddress);
 
                 Window.ClientTextAddress = Address;
+                Window.ClientTextCapacity = Capacity;
             }
 
             Span<byte> Buffer = Shared.GetSpan(RequiredBytes);
@@ -11118,11 +11118,25 @@ namespace Brovan.Core.Emulation.OS.Windows
         // it has not noticed is gone still lands on mapped memory.
         private void ReleaseUserWindowObject(WinWindow Window)
         {
-            if (Window == null || Window.ClientWindowAddress == 0)
+            if (Window == null)
                 return;
 
-            Emulator.UnmapMemoryRegion(Window.ClientWindowAddress);
-            Window.ClientWindowAddress = 0;
+            ReleaseClientPages(ref Window.ClientWindowAddress);
+            ReleaseClientPages(ref Window.ClientClassAddress);
+            ReleaseClientPages(ref Window.ClientTextAddress);
+            Window.ClientTextCapacity = 0;
+            foreach (ulong Outgrown in Window.OutgrownClientTexts ?? [])
+                Emulator.UnmapMemoryRegion(Outgrown);
+
+            Window.OutgrownClientTexts = null;
+        }
+
+        private void ReleaseClientPages(ref ulong Address)
+        {
+            if (Address != 0)
+                Emulator.UnmapMemoryRegion(Address);
+
+            Address = 0;
         }
 
         public WinWindow GetDestroyedWindow(ulong Hwnd)
@@ -11130,12 +11144,13 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (Hwnd == 0)
                 return null;
 
-            return DestroyedWindows.TryGetValue(Hwnd, out WinWindow Window) ? Window : null;
+            return DestroyedWindows.TryGetValue(Hwnd, out WinWindow Window) && !Window.TornDown ? Window : null;
         }
 
         public void ForgetDestroyedWindow(ulong Hwnd)
         {
-            DestroyedWindows.Remove(Hwnd);
+            if (DestroyedWindows.TryGetValue(Hwnd, out WinWindow Window))
+                Window.TornDown = true;
         }
 
         /// <summary>

@@ -3483,6 +3483,13 @@ namespace Brovan.Core.Emulation.OS.Windows
         public ulong ClientClassAddress;
         public ulong ClientTextAddress;
         public uint ClientTextBytes;
+        public uint ClientTextCapacity;
+
+        // user32 on another thread can still read a text that grew out of its pages, so they stay as long as the window object.
+        internal List<ulong> OutgrownClientTexts;
+
+        // The window procedure can still run.
+        internal bool TornDown;
         public bool PendingWindowPosChanged;
         public uint PendingWindowPosFlags;
 
