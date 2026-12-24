@@ -10112,6 +10112,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             if (Minimized == Window.Minimized && Maximized == Window.Maximized && OuterWidth == Window.Width && OuterHeight == Window.Height)
                 return false;
 
+            bool Restored = Window.Minimized && !Minimized;
             DropOutdatedFrame(Window);
             TakeShowState(Window, Minimized, Maximized);
             Window.Width = OuterWidth;
@@ -10119,7 +10120,11 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             Window.MenuBarStale = true;
             Win32kMenu.UpdateBar(Instance, Window);
 
-            MarkWindowDirty(Instance, Window);
+            // Nothing in a minimized window was invalidated.
+            if (Restored)
+                InvalidateWholeWindow(Instance, Window);
+            else
+                MarkWindowDirty(Instance, Window);
             Instance.WinHelper.MaterializeUserWindow(Window);
             return true;
         }
@@ -10575,8 +10580,8 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             if (Window == null || Window.Destroyed)
                 return;
 
-            GetScreenRects(Instance, Window, out _, out GdiClipRect Client);
-            AddUpdateRegion(Instance, Window, null, Client);
+            GetScreenRects(Instance, Window, out GdiClipRect Whole, out GdiClipRect Client);
+            AddUpdateRegion(Instance, Window, null, Whole, Client);
         }
 
         internal const uint RDW_INVALIDATE = 0x0001;
@@ -10891,7 +10896,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
             bool ClipChildren = (Window.Style & WindowStyleClipChildren) != 0;
             if (!ClipChildren)
-                ApplyUpdate(Instance, Window, Area, ClientRect, Flags);
+                ApplyUpdate(Instance, Window, Area, WindowRect, ClientRect, Flags);
 
             if (Window.Children.Count != 0 && (Flags & RDW_NOCHILDREN) == 0 && !Window.Minimized
                 && ((Flags & RDW_ALLCHILDREN) != 0 || !ClipChildren))
@@ -10932,7 +10937,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             }
 
             if (ClipChildren)
-                ApplyUpdate(Instance, Window, Area, ClientRect, Flags);
+                ApplyUpdate(Instance, Window, Area, WindowRect, ClientRect, Flags);
 
             if ((Flags & RdwChild) == 0 || (Window.ExStyle & (WindowExStyleTransparent | WindowExStyleLayered)) != 0
                 || (Window.Style & WindowStyleClipSiblings) == 0)
@@ -10984,7 +10989,8 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         }
 
         // NT: InternalInvalidate3. The update region is in client coordinates and not cut to the window.
-        private static void ApplyUpdate(BinaryEmulator Instance, WinWindow Window, List<GdiClipRect> Area, in GdiClipRect ClientRect, uint Flags)
+        private static void ApplyUpdate(BinaryEmulator Instance, WinWindow Window, List<GdiClipRect> Area, in GdiClipRect WindowRect,
+            in GdiClipRect ClientRect, uint Flags)
         {
             if ((Flags & RDW_INVALIDATE) != 0)
             {
@@ -10998,7 +11004,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 if ((Flags & RDW_FRAME) != 0)
                     Window.SendNcPaint = true;
 
-                AddUpdateRegion(Instance, Window, Area, ClientRect);
+                AddUpdateRegion(Instance, Window, Area, WindowRect, ClientRect);
                 return;
             }
 
@@ -11027,17 +11033,22 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             }
         }
 
-        private static void AddUpdateRegion(BinaryEmulator Instance, WinWindow Window, List<GdiClipRect> Area, in GdiClipRect ClientRect)
+        private static void AddUpdateRegion(BinaryEmulator Instance, WinWindow Window, List<GdiClipRect> Area, in GdiClipRect WindowRect,
+            in GdiClipRect ClientRect)
         {
             List<GdiClipRect> Region = Window.UpdateRegion ??= new List<GdiClipRect>();
             bool WasPending = Region.Count > 0;
 
             if (Area == null)
             {
-                GdiClipRect Client = ToClientRect(ClientRect);
+                // NT: a window that is all frame owes a WM_PAINT too.
+                GdiClipRect Whole = ToClientRect(ClientRect);
+                if (IsEmpty(Whole) && !Window.Minimized)
+                    Whole = ShiftRect(WindowRect, -(long)ClientRect.Left, -(long)ClientRect.Top);
+
                 Region.Clear();
-                if (!IsEmpty(Client))
-                    Region.Add(Client);
+                if (!IsEmpty(Whole))
+                    Region.Add(Whole);
             }
             else
             {

@@ -110,7 +110,9 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 ActivationContext = Instance.WinHelper.GetArg(16),
                 DpiContext = DpiContext,
                 WindowExtraBytes = WindowClass.WindowExtraBytes,
-                Dirty = true,
+
+                // ShowNewWindow invalidates what shows. A child of a hidden window waits for its parent.
+                Dirty = false,
             };
 
             // NT: a class that the caller names by atom stays an atom in the CREATESTRUCT.
