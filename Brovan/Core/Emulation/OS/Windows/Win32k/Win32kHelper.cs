@@ -8021,6 +8021,13 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 return;
             }
 
+            // The host has cleared the extended bit of its right Shift key.
+            if (IsKeyMessage(Message) && (byte)WParam == VkShift && (byte)(LParam >> 16) == RightShiftScanCode)
+                LParam |= KeyLParamExtended;
+
+            // NT: the state of a key belongs to the desktop, whatever becomes of its message.
+            TrackKeyState(State, Message, WParam, LParam);
+
             if (SourceGone)
                 return;
 
@@ -8051,12 +8058,6 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
             if (Message == WM_MOUSEMOVE && !Event.Injected && TakeWarpEcho(Instance, State, Root, in Event))
                 return;
-
-            // The host has cleared the extended bit of its right Shift key.
-            if (IsKeyMessage(Message) && (byte)WParam == VkShift && (byte)(LParam >> 16) == RightShiftScanCode)
-                LParam |= KeyLParamExtended;
-
-            TrackKeyState(State, Message, WParam, LParam);
 
             if (IsPointerInput(Message))
             {
