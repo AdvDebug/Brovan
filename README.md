@@ -47,7 +47,7 @@ Brovan runs Windows programs and games in a sandbox, on Windows, Linux and Andro
 
 1. **Download** Brovan for [Windows](https://github.com/AdvDebug/Brovan/releases/download/latest-build/Brovan-win-x64.zip) or [Linux](https://github.com/AdvDebug/Brovan/releases/download/latest-build/Brovan-linux-x64.tar.gz) from the [latest build](https://github.com/AdvDebug/Brovan/releases/tag/latest-build).
 2. **Extract it** and open **BrovanGUI**.
-3. **Follow the welcome screen.** It copies your Windows registry once, after one administrator prompt, and offers **Install DXVK**, which most games need. On Linux, it asks for a Windows 11 ISO instead and takes the system files from it.
+3. **Follow the welcome screen.** It copies your Windows registry once, after one administrator prompt, and offers **Install DXVK**, which most games need. On Linux, it asks for a [Windows 11 ISO](https://www.microsoft.com/software-download/windows11) instead and takes the system files from it.
 4. **Drop the game's `.exe`** on the window, or click **+** next to **Library**, then click **Launch**.
 
 <p align="center"><img src="docs/images/launcher.png" alt="The BrovanGUI library with Hollow Knight: Silksong running" width="80%" /><br/><sub>Each game keeps its own settings and a list of its recent runs.</sub></p>
@@ -61,12 +61,12 @@ On Windows, Brovan runs much faster with **Windows Hypervisor Platform**, which 
 1. Open the Start menu, type **Turn Windows features on or off** and open it.
 2. Tick **Windows Hypervisor Platform**, click **OK**, and restart.
 
-If BrovanGUI still says it is not available, turn on virtualization (Intel VT-x, AMD-V or SVM) in your PC's BIOS. On Linux, Brovan uses KVM, and your user needs access to `/dev/kvm`.
+If BrovanGUI still says it is not available, turn on virtualization (Intel VT-x, AMD-V or SVM) in your PC's BIOS. On Linux, Brovan uses KVM, and your user needs access to `/dev/kvm`. Run `sudo usermod -aG kvm $USER`, then log out and in again.
 </details>
 
 ### On Android
 
-Install [the APK](https://github.com/AdvDebug/Brovan/releases/download/latest-build/Brovan-android-arm64.apk) from the latest build, open the app and follow its setup. One step asks for a Windows ISO on your phone and imports the system files from it. The app can open Microsoft's download page if you need one.
+Install [the APK](https://github.com/AdvDebug/Brovan/releases/download/latest-build/Brovan-android-arm64.apk) from the latest build, open the app and follow its setup. One step asks for a Windows 11 ISO on your phone and imports the system files from it. Take the ISO for x64 PCs, not the Arm one. The app can open Microsoft's download page if you need one.
 
 <p align="center"><img src="docs/images/android-not-a-human.jpg" alt="No, I'm Not a Human running in Brovan on an Android phone, with on-screen controls" width="80%" /><br/><sub>No, I'm Not a Human on a Pixel 7, with Brovan's on-screen controls</sub></p>
 

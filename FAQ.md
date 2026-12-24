@@ -53,13 +53,13 @@ Maybe. Brovan is in early development, so many games and programs run and some d
 
 ### How do I make it run faster?
 
-On Windows, turn on **Windows Hypervisor Platform** under *Turn Windows features on or off* and restart. On Linux, give your user access to `/dev/kvm`. BrovanGUI then runs programs on the real CPU instead of emulating it, which is much faster.
+On Windows, turn on **Windows Hypervisor Platform** under *Turn Windows features on or off* and restart. On Linux, give your user access to `/dev/kvm` with `sudo usermod -aG kvm $USER`, then log out and in again. BrovanGUI then runs programs on the real CPU instead of emulating it, which is much faster.
 
 If BrovanGUI still says it is not available, turn on virtualization (Intel VT-x, AMD-V or SVM) in your PC's BIOS.
 
 ### Do I need Windows files on Linux or Android?
 
-Yes. Windows programs need the real Windows system files, and Brovan does not include any Microsoft files. On Linux, pick a Windows 11 ISO in BrovanGUI's **Setup**, and Brovan imports the files once. On Android, the app's setup asks for a Windows ISO on your phone and imports the files the same way. Using them needs a valid Windows license. On Windows, Brovan uses the files you already have.
+Yes. Windows programs need the real Windows system files, and Brovan does not include any Microsoft files. On Linux, pick a Windows 11 ISO in BrovanGUI's **Setup**, and Brovan imports the files once. On Android, the app's setup asks for the same ISO on your phone and imports the files the same way. Both need the ISO for x64 PCs, not the Arm one. Using them needs a valid Windows license. On Windows, Brovan uses the files you already have.
 
 ### Is it safe to run programs I do not trust?
 
