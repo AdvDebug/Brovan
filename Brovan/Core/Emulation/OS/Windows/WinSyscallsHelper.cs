@@ -6279,8 +6279,11 @@ namespace Brovan.Core.Emulation.OS.Windows
         private const uint PAGE_EXECUTE = 0x10;
         internal const uint PAGE_EXECUTE_READ = 0x20;
         private const uint PAGE_EXECUTE_READWRITE = 0x40;
+        internal const uint PAGE_EXECUTE_WRITECOPY = 0x80;
 
-        public ulong ConvertInternalToWinProtect(MemoryProtection Protection)
+        public ulong ConvertInternalToWinProtect(MemoryProtection Protection) => WinProtectOf(Protection);
+
+        internal static uint WinProtectOf(MemoryProtection Protection)
         {
             bool HasExec = (Protection & MemoryProtection.Execute) != 0;
             bool HasRead = (Protection & MemoryProtection.Read) != 0;

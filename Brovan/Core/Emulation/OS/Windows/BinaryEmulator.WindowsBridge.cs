@@ -1925,7 +1925,7 @@ namespace Brovan.Core.Emulation
             if (!_emulator.SetMemoryProtection(AlignedBase, AlignedSize, GetGuardedHostProtection(Protection, Special)))
                 return false;
 
-            uint EffectiveWinProtect = WinProtect != 0 ? WinProtect : (WinHelper != null ? (uint)WinHelper.ConvertInternalToWinProtect(Protection) : 0);
+            uint EffectiveWinProtect = WinProtect != 0 ? WinProtect : WinSysHelper.WinProtectOf(Protection);
 
             SpliceWinProtectionRange(AlignedBase, AlignedEnd, Protection, EffectiveWinProtect, Special);
             return true;
@@ -1950,7 +1950,7 @@ namespace Brovan.Core.Emulation
                 if (!_emulator.SetMemoryProtection(AlignedBase, AlignedEnd - AlignedBase, Range.Protection))
                     return false;
 
-                uint EffectiveWinProtect = Range.WinProtect != 0 ? Range.WinProtect : (WinHelper != null ? (uint)WinHelper.ConvertInternalToWinProtect(Range.Protection) : 0);
+                uint EffectiveWinProtect = Range.WinProtect != 0 ? Range.WinProtect : WinSysHelper.WinProtectOf(Range.Protection);
                 AlignedRanges.Add((AlignedBase, AlignedEnd, Range.Protection, EffectiveWinProtect));
             }
 
@@ -2132,9 +2132,9 @@ namespace Brovan.Core.Emulation
                 return false;
             }
 
-            ulong Mapped = MapWinMemoryRegion(BaseAddress, ImageSize, MemoryProtection.ReadWrite, SpecialProtections.None, AllocationType.Image, BaseAddress, HostBacking: Storage);
+            bool Mapped = ClaimImage(BaseAddress, ImageSize, Storage);
             _emulator.ReleaseSharedStorage(Storage);
-            if (Mapped == 0)
+            if (!Mapped)
                 return false;
 
             foreach (PeImageExtent Extent in Extents)
@@ -2235,6 +2235,10 @@ namespace Brovan.Core.Emulation
             return ApplyWinProtectionRanges(Ranges);
         }
 
+        private bool ClaimImage(ulong BaseAddress, ulong ImageSize, IntPtr Storage = default)
+            => MapWinMemoryRegion(BaseAddress, ImageSize, MemoryProtection.ReadWrite, SpecialProtections.None, AllocationType.Image, BaseAddress,
+                AllocationProtect: WinSysHelper.PAGE_EXECUTE_WRITECOPY, HostBacking: Storage) != 0;
+
         private static void DescribeImage(WinModule Module, BinaryFile Image, ulong BaseAddress, ulong ImageSize)
         {
             Module.OriginalBase = Image.PE.ImageBase;
@@ -2258,8 +2262,7 @@ namespace Brovan.Core.Emulation
             bool Mapped = Layout != null && MapPeImageFromLayoutCache(Layout, BaseAddress, ImageSize, Module, Extents);
             if (!Mapped)
             {
-                Mapped = MapWinMemoryRegion(BaseAddress, ImageSize, MemoryProtection.ReadWrite, SpecialProtections.None, AllocationType.Image, BaseAddress) != 0
-                    && WritePeImageHeadersAndSections(Program, BaseAddress, ImageSize, Module, Extents);
+                Mapped = ClaimImage(BaseAddress, ImageSize) && WritePeImageHeadersAndSections(Program, BaseAddress, ImageSize, Module, Extents);
             }
 
             if (!Mapped || !ApplyPeImageProtections(Program, Module))
@@ -2316,8 +2319,9 @@ namespace Brovan.Core.Emulation
                     BaseAddress = MapPeImageBySections(Library, BaseAddress, Module);
                 else if (Layout == null || !MapPeImageFromLayoutCache(Layout, BaseAddress, ImageSize, Module, Extents))
                 {
-                    BaseAddress = MapWinMemoryRegion(BaseAddress, ImageSize, MemoryProtection.ReadWrite, SpecialProtections.None, AllocationType.Image, BaseAddress);
-                    Fill = BaseAddress != 0;
+                    Fill = ClaimImage(BaseAddress, ImageSize);
+                    if (!Fill)
+                        BaseAddress = 0;
                 }
             }
 
@@ -3404,7 +3408,7 @@ namespace Brovan.Core.Emulation
                 {
                     ConsumeFreedMemoryRange(AlignedAddress, AlignedSize);
 
-                    uint WinProtect = Protect != 0 ? Protect : (WinHelper != null ? (uint)WinHelper.ConvertInternalToWinProtect(Protection) : 0);
+                    uint WinProtect = Protect != 0 ? Protect : WinSysHelper.WinProtectOf(Protection);
                     uint WinAllocationProtect = AllocationProtect != 0 ? AllocationProtect : WinProtect;
 
                     MemoryRegion Region = new MemoryRegion
@@ -3450,7 +3454,7 @@ namespace Brovan.Core.Emulation
                 {
                     ConsumeFreedMemoryRange(CurrentAddress, AlignedSize);
 
-                    uint WinProtect = WinHelper != null ? (uint)WinHelper.ConvertInternalToWinProtect(Protection) : 0;
+                    uint WinProtect = WinSysHelper.WinProtectOf(Protection);
 
                     MemoryRegion Region = new MemoryRegion
                     {
