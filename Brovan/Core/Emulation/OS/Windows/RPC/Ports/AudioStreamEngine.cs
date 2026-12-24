@@ -18,7 +18,6 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
         protected const int OffQueueWrite = 0x00C;
         protected const int OffClientCursor = 0x018;
         protected const int OffServerCursor = 0x020;
-        protected const int IdleWaitMilliseconds = 5;
 
         protected const int StopTimeoutMilliseconds = 200;
         private const int OffVolatileFlags = 0x0AC;
@@ -37,6 +36,10 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
         private readonly Thread Worker;
         private readonly ManualResetEventSlim StopRequested = new ManualResetEventSlim(false, 0);
         private readonly TaskCompletionSource EndedSource = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly ManualResetEventSlim StartedOrStopped = new ManualResetEventSlim(false, 0);
+
+        // The running bit lies in guest memory, so a client can set it without a call.
+        private const int StartBackstopMilliseconds = 1000;
 
         private readonly object PeriodLock = new();
         private WinEvent PeriodEvent;
@@ -96,6 +99,16 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
 
         protected void Pause(int Milliseconds) => StopRequested.Wait(Milliseconds);
 
+        // The client sets the running bit before it calls AudioSrv to start the stream.
+        internal void NoteStarted() => StartedOrStopped.Set();
+
+        protected void WaitForStart()
+        {
+            StartedOrStopped.Reset();
+            if (!StreamRunning && !Stopping)
+                StartedOrStopped.Wait(StartBackstopMilliseconds);
+        }
+
         protected void SignalPeriod()
         {
             lock (PeriodLock)
@@ -141,6 +154,7 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
         public void RequestStop()
         {
             StopRequested.Set();
+            StartedOrStopped.Set();
             SetPeriodEvent(null);
         }
 
@@ -238,7 +252,7 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
                         if (Edge.Sounding)
                             Output.Write(Edge.Leave());
 
-                        Pause(IdleWaitMilliseconds);
+                        WaitForStart();
                         continue;
                     }
 
@@ -355,7 +369,7 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
                 if (!StreamRunning)
                 {
                     Due = 0;
-                    Pause(IdleWaitMilliseconds);
+                    WaitForStart();
                     continue;
                 }
 

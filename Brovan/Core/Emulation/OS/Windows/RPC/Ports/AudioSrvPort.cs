@@ -449,6 +449,8 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
             if (TryGetStream(Cookie, out AudioStream Stream))
             {
                 Stream.Running = Message.ProcNumber == ProcStartStream;
+                if (Stream.Running)
+                    Stream.Engine?.NoteStarted();
                 Log(Instance, $"stream {Stream.Id} {(Stream.Running ? "started" : "stopped")}.");
             }
 
