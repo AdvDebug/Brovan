@@ -5,6 +5,7 @@ using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Runtime.InteropServices;
 using System.Threading;
+using Brovan.Core.Settings;
 
 namespace Brovan.Core.Emulation.OS.SharedHelpers
 {
@@ -954,13 +955,18 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
 
         private static unsafe void DrawBlend(IntPtr hdc, in GdiPrimitive primitive)
         {
-            int count = primitive.SourceWidth * primitive.SourceHeight;
-            if (!_blendSource.Ensure(primitive.SourceWidth, primitive.SourceHeight))
+            if (!_blendSource.EnsureRoom(primitive.SourceWidth, primitive.SourceHeight))
                 return;
 
-            primitive.Pixels.AsSpan(0, count).CopyTo(new Span<uint>((void*)_blendSource.Bits, count));
+            CopyRows(primitive.Pixels, primitive.SourceWidth, _blendSource.Pixels, _blendSource.Width, primitive.SourceWidth, primitive.SourceHeight);
             GdiAlphaBlend(hdc, primitive.X1, primitive.Y1, primitive.X2 - primitive.X1, primitive.Y2 - primitive.Y1,
                 _blendSource.Dc, 0, 0, primitive.SourceWidth, primitive.SourceHeight, primitive.BlendFunction);
+        }
+
+        private static void CopyRows(ReadOnlySpan<uint> source, int sourcePitch, Span<uint> target, int targetPitch, int width, int height)
+        {
+            for (int row = 0; row < height; row++)
+                source.Slice(row * sourcePitch, width).CopyTo(target.Slice(row * targetPitch, width));
         }
 
         private static unsafe void DrawPoly(IntPtr hdc, in GdiPrimitive primitive)
@@ -1361,12 +1367,11 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
 
             lock (MetricsLock)
             {
-                if (!_raster.Ensure(width, height))
+                if (!_raster.EnsureRoom(width, height))
                     return false;
 
                 IntPtr hdc = _raster.Dc;
-                Span<uint> surface = new Span<uint>((void*)_raster.Bits, Count);
-                pixels.Slice(0, Count).CopyTo(surface);
+                CopyRows(pixels, width, _raster.Pixels, _raster.Width, width, height);
 
                 IntPtr previousFont = font != IntPtr.Zero ? SelectObject(hdc, font) : IntPtr.Zero;
                 SetTextColor(hdc, unchecked((int)(textColor & 0x00FFFFFF)));
@@ -1387,7 +1392,7 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                 if (!drawn)
                     return false;
 
-                surface.CopyTo(pixels.Slice(0, Count));
+                CopyRows(_raster.Pixels, _raster.Width, pixels, width, width, height);
             }
 
             return true;
@@ -1407,7 +1412,25 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
 
             public int Height { get; private set; }
 
+            public readonly unsafe Span<uint> Pixels => new Span<uint>((void*)Bits, Width * Height);
+
             public readonly bool Matches(int width, int height) => Dc != IntPtr.Zero && Width == width && Height == height;
+
+            // The host maps a section for each new surface.
+            public bool EnsureRoom(int width, int height)
+            {
+                static bool IsKept(long width, long height) => width * height * sizeof(uint) <= MemoryBudget.ScratchSurfaceBytes;
+
+                if (Dc != IntPtr.Zero && width <= Width && height <= Height && IsKept(Width, Height))
+                    return true;
+
+                long wide = ((long)width + 255) & ~255L;
+                long high = ((long)height + 31) & ~31L;
+                if (IsKept(Math.Max(wide, Width), Math.Max(high, Height)))
+                    (wide, high) = (Math.Max(wide, Width), Math.Max(high, Height));
+
+                return IsKept(wide, high) ? Ensure((int)wide, (int)high) : Ensure(width, height);
+            }
 
             public unsafe bool Ensure(int width, int height)
             {
