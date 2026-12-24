@@ -445,6 +445,9 @@ namespace BrovanGUI.ViewModels
             if (Key is "backend.guest-kernel")
                 return Hypervisor ? null : "Hypervisor only";
 
+            if (Key is "backend.contain" or "backend.x87")
+                return string.Equals(Backend.Trim(), "fex", StringComparison.OrdinalIgnoreCase) ? null : "FEX only";
+
             return null;
         }
 
