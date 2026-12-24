@@ -206,6 +206,11 @@ namespace BrovanGUI.ViewModels
                 Base != null && BaseComparer.Equals(Profile.Model.InstalledBase, Base));
         }
 
+        private static readonly TimeSpan GoodRun = TimeSpan.FromMinutes(10);
+        private static readonly TimeSpan StarPause = TimeSpan.FromDays(7);
+        private const int MaxStarRefusals = 2;
+        private bool RanWell;
+
         public bool Companion
         {
             get => Library.Companion;
@@ -218,6 +223,46 @@ namespace BrovanGUI.ViewModels
                 Raise();
                 Save();
             }
+        }
+
+        public Season? TakeCard()
+        {
+            if (!Companion || HasRunning || Page == PageKind.Onboarding || PackagePromptVisible || Selected == null || Selected.LastRunFailed)
+                return null;
+
+            DateTime Now = DateTime.Now;
+            int HijriYear = Seasons.HijriYearOfRamadan(Now);
+            if (HijriYear != 0)
+            {
+                if (Library.GreetedYear == HijriYear)
+                    return null;
+
+                Library.GreetedYear = HijriYear;
+                Save();
+                return Season.Ramadan;
+            }
+
+            bool Due = RanWell && !Library.StarGiven && Library.StarRefusals < MaxStarRefusals && !(Now - Library.StarAsked < StarPause);
+            RanWell = false;
+            if (!Due)
+                return null;
+
+            Library.StarAsked = Now;
+            Save();
+            return Seasons.Of(Now);
+        }
+
+        public void GiveStar()
+        {
+            Library.StarGiven = true;
+            Save();
+            BrovanHost.OpenExternal("https://github.com/AdvDebug/Brovan");
+        }
+
+        public void RefuseStar()
+        {
+            Library.StarRefusals++;
+            Save();
         }
 
         public bool HasSelection => Selected != null;
@@ -885,6 +930,9 @@ namespace BrovanGUI.ViewModels
             return await Setup.InstallSystemFilesAsync();
         }
 
+        public event Action? Started;
+        public event Action? AllEnded;
+
         private void Start(ProfileViewModel Profile)
         {
             List<string> Arguments = BrovanHost.LaunchArguments(Profile.Model, Library.Defaults, Schema, Setup.HypervisorAvailable);
@@ -896,6 +944,7 @@ namespace BrovanGUI.ViewModels
                 bool Stopped = StoppedByUser.Remove(Profile);
                 Profile.IsRunning = false;
                 RunRecord Run = Profile.RecordRun(Code, Stopped, Session);
+                RanWell = (Code == 0 || Stopped) && Run.Seconds >= GoodRun.TotalSeconds;
                 _ = DescribeRun(Profile, Run, Executable);
                 RequestInstalledCatalog();
                 Profile.LastExitCode = Stopped ? 0 : Code;
@@ -907,13 +956,17 @@ namespace BrovanGUI.ViewModels
                     Output.IsOpen = true;
 
                 if (Running.Count == 0)
+                {
                     OutputViewModel.ReleaseMemory();
+                    AllEnded?.Invoke();
+                }
             }, Session);
 
             if (Child == null)
                 return;
 
             Running[Profile] = Child;
+            Started?.Invoke();
             Profile.Model.LastLaunched = DateTime.Now;
             Profile.IsRunning = true;
             if (Library.SortByRecent)

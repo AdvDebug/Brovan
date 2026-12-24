@@ -19,6 +19,7 @@ namespace BrovanGUI.Views
         private const double NarrowWidth = 1000;
 
         private readonly MainViewModel ViewModel;
+        private StarCard? Card;
         private bool CloseConfirmed;
         private double GripStartY;
         private double GripStartHeight;
@@ -63,6 +64,27 @@ namespace BrovanGUI.Views
                 _ = ViewModel.SampleInstalledCatalog(true, true);
             };
             Activated += (_, _) => _ = ViewModel.SampleInstalledCatalog(IsVisible && WindowState != WindowState.Minimized, true);
+            // Activated comes before IsActive is set.
+            PropertyChanged += (_, Event) =>
+            {
+                if (Event.Property == IsActiveProperty)
+                    OfferCard();
+            };
+            ViewModel.AllEnded += OfferCard;
+            ViewModel.Started += () => Card?.Leave();
+            ViewModel.PropertyChanged += (_, Event) =>
+            {
+                if (Event.PropertyName == nameof(MainViewModel.Companion) && !ViewModel.Companion)
+                    Card?.Leave();
+            };
+            KeyDown += (_, Event) =>
+            {
+                if (Event.Key != Key.Escape || Card == null)
+                    return;
+
+                Card.Refuse();
+                Event.Handled = true;
+            };
             Closed += (_, _) =>
             {
                 InstalledPoll.Stop();
@@ -82,6 +104,23 @@ namespace BrovanGUI.Views
                 ViewModel.StopAll();
                 ViewModel.SaveNow();
             };
+        }
+
+        private void OfferCard()
+        {
+            if (Card != null || !IsActive || CloseOverlay.IsVisible || ViewModel.TakeCard() is not Season Season)
+                return;
+
+            StarCard Shown = new StarCard(Season) { Margin = new Thickness(0, 0, 21, 21) };
+            Card = Shown;
+            Shown.Starred += ViewModel.GiveStar;
+            Shown.Refused += ViewModel.RefuseStar;
+            Shown.Finished += () =>
+            {
+                CardHost.Children.Remove(Shown);
+                Card = null;
+            };
+            CardHost.Children.Add(Shown);
         }
 
         private void OutputPropertyChanged(object? Sender, PropertyChangedEventArgs Event)

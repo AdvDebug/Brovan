@@ -276,6 +276,8 @@
                 </TransitioningContentControl.PageTransition>
             </TransitioningContentControl>
 
+            <Panel Grid.Row="0" x:Name="CardHost" HorizontalAlignment="Right" VerticalAlignment="Bottom" />
+
             <Border Grid.Row="1" BorderBrush="{DynamicResource BorderSubtle}" BorderThickness="0,1,0,0" Background="{DynamicResource BgSidebar}" IsVisible="{Binding ShowOutputBar}"
                     BoxShadow="0 -6 18 0 #33000000">
                 <Grid RowDefinitions="Auto,Auto">

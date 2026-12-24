@@ -42,7 +42,7 @@
                             </ComboBox.ItemTemplate>
                         </ComboBox>
                     </views:SettingCard>
-                    <views:SettingCard Header="Show the little robot" Description="He shows up in an empty library, during an installation and after a crash. Never while a program runs.">
+                    <views:SettingCard Header="Show the little robot" Description="He shows up in an empty library, during an installation, after a crash and now and then after a good game. Never while a program runs.">
                         <ToggleSwitch IsChecked="{Binding Companion}" VerticalAlignment="Center" OnContent="" OffContent="" MinWidth="0" />
                     </views:SettingCard>
                     </StackPanel>

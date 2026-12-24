@@ -1,0 +1,94 @@
+<UserControl xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:views="using:BrovanGUI.Views"
+             x:Class="BrovanGUI.Views.StarCard"
+             Width="440" Height="154" ClipToBounds="False">
+
+    <UserControl.Styles>
+        <Style Selector="Button.star">
+            <Setter Property="Background" Value="#FFD663" />
+            <Setter Property="Foreground" Value="#22172A" />
+            <Setter Property="BorderBrush" Value="#F39B39" />
+            <Setter Property="BorderThickness" Value="0,0,0,3" />
+            <Setter Property="CornerRadius" Value="0" />
+            <Setter Property="Padding" Value="14,0" />
+            <Setter Property="FontWeight" Value="Bold" />
+            <Setter Property="FontSize" Value="14" />
+        </Style>
+        <Style Selector="Button.star:pointerover /template/ ContentPresenter#PART_ContentPresenter, Button.star:pressed /template/ ContentPresenter#PART_ContentPresenter">
+            <Setter Property="Background" Value="#FFE78A" />
+            <Setter Property="Foreground" Value="#22172A" />
+            <Setter Property="BorderBrush" Value="#F39B39" />
+        </Style>
+        <Style Selector="Button.give">
+            <Setter Property="Background" Value="#33304B" />
+            <Setter Property="Foreground" Value="#FFE7A4" />
+            <Setter Property="BorderBrush" Value="#E0AD51" />
+            <Setter Property="BorderThickness" Value="1.5" />
+            <Setter Property="CornerRadius" Value="6" />
+            <Setter Property="Padding" Value="39,0,9,0" />
+            <Setter Property="FontWeight" Value="SemiBold" />
+            <Setter Property="FontSize" Value="14" />
+        </Style>
+        <Style Selector="Button.give:pointerover /template/ ContentPresenter#PART_ContentPresenter, Button.give:pressed /template/ ContentPresenter#PART_ContentPresenter">
+            <Setter Property="Background" Value="#49405A" />
+            <Setter Property="Foreground" Value="White" />
+            <Setter Property="BorderBrush" Value="#E0AD51" />
+        </Style>
+        <Style Selector="Button.bare">
+            <Setter Property="Background" Value="Transparent" />
+            <Setter Property="BorderThickness" Value="0" />
+        </Style>
+        <Style Selector="Button.bare:pointerover /template/ ContentPresenter#PART_ContentPresenter, Button.bare:pressed /template/ ContentPresenter#PART_ContentPresenter">
+            <Setter Property="Background" Value="Transparent" />
+        </Style>
+        <Style Selector="Button.shut">
+            <Setter Property="Background" Value="Transparent" />
+            <Setter Property="BorderThickness" Value="0" />
+            <Setter Property="Padding" Value="0" />
+            <Setter Property="CornerRadius" Value="6" />
+        </Style>
+        <Style Selector="Button.shut:pointerover /template/ ContentPresenter#PART_ContentPresenter">
+            <Setter Property="Background" Value="#1FFFFFFF" />
+        </Style>
+    </UserControl.Styles>
+
+    <Canvas x:Name="Area" Background="Transparent">
+        <views:PaintLayer x:Name="Back" Width="440" Height="154" IsHitTestVisible="False" />
+        <views:PaintLayer x:Name="Figure" Width="440" Height="154" IsHitTestVisible="False" />
+        <Button x:Name="Touch" Classes="bare" Canvas.Left="12" Canvas.Top="16" Width="141" Height="122"
+                AutomationProperties.Name="Play with BB. Press three times quickly to get his attention." />
+
+        <TextBlock x:Name="Greeting" Canvas.Left="165" Canvas.Top="34" Width="251" Text="Ramadan&#10;Kareem" FontSize="35" LineHeight="40" FontWeight="Bold"
+                   LetterSpacing="-1" Foreground="#FFE19A" TextAlignment="Center" IsVisible="False" />
+
+        <TextBlock x:Name="Heading" Canvas.Left="168" Canvas.Top="26" FontSize="19" FontWeight="Bold" LetterSpacing="-0.4" Foreground="#F9FAFF" />
+        <TextBlock x:Name="Words" Canvas.Left="168" Canvas.Top="54" FontSize="15" Foreground="#CBD5EF"
+                   AutomationProperties.LiveSetting="Polite" />
+
+        <Button x:Name="Star" Classes="star" AutomationProperties.Name="Star on GitHub" Canvas.Left="168" Canvas.Top="94" Width="158" Height="36" Click="StarClick"
+                Clip="M0,4 L4,4 L4,0 L154,0 L154,4 L158,4 L158,32 L154,32 L154,36 L4,36 L4,32 L0,32 Z">
+            <StackPanel Orientation="Horizontal" Spacing="8" HorizontalAlignment="Center">
+                <Path Width="17" Height="17" Stretch="Uniform" Fill="#22172A" VerticalAlignment="Center"
+                      Data="M9,1H11V3H12V5H13V7H19V10H17V12H15V14H16V18H14V17H12V16H11V15H9V16H8V17H6V18H4V14H5V12H3V10H1V7H7V5H8V3H9Z" />
+                <TextBlock Text="Star on GitHub" Foreground="#22172A" VerticalAlignment="Center" />
+            </StackPanel>
+        </Button>
+        <TextBlock x:Name="Score" Canvas.Left="207" Canvas.Top="103" Text="You 1 &#183; BB 0" FontSize="14" FontWeight="Bold" Foreground="#FFE297" IsVisible="False" />
+        <Button x:Name="Give" Classes="give" Canvas.Left="168" Canvas.Top="94" Width="152" Height="36" Click="GiveClick" IsVisible="False">
+            <TextBlock Text="Give it back" Foreground="#FFE7A4" VerticalAlignment="Center" />
+        </Button>
+        <StackPanel x:Name="Thanks" Canvas.Left="168" Canvas.Top="102" Orientation="Horizontal" Spacing="9" IsVisible="False">
+            <Path Width="18" Height="16" Stretch="Uniform" Fill="#FF6685" VerticalAlignment="Center"
+                  Data="M2,0h3v1h1v1h1V1h1V0h3v1h1v1h1v4h-2v1h-1v1H9v1H8v1H7v1H6v-1H5V9H4V8H3V7H2V6H0V2h1V1h1Z" />
+            <TextBlock Text="Thanks for playing!" FontSize="15" FontWeight="Bold" Foreground="#65ECDF" VerticalAlignment="Center" />
+        </StackPanel>
+
+        <views:PaintLayer x:Name="Prize" Width="440" Height="154" IsHitTestVisible="False" />
+        <Button x:Name="Shut" Classes="shut" Canvas.Left="402" Canvas.Top="8" Width="30" Height="30" Click="ShutClick" ToolTip.Tip="Not now (Esc)"
+                AutomationProperties.Name="Not now">
+            <Path Width="10" Height="10" Stretch="Uniform" Stroke="#A3ACCD" StrokeThickness="2" StrokeLineCap="Round" Data="M0,0 L10,10 M10,0 L0,10"
+                  HorizontalAlignment="Center" VerticalAlignment="Center" />
+        </Button>
+    </Canvas>
+</UserControl>

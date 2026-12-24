@@ -57,6 +57,10 @@ namespace BrovanGUI.Models
         public bool WelcomeDone { get; set; }
         public bool SortByRecent { get; set; }
         public bool Companion { get; set; } = true;
+        public bool StarGiven { get; set; }
+        public int StarRefusals { get; set; }
+        public DateTime? StarAsked { get; set; }
+        public int GreetedYear { get; set; }
         public Dictionary<string, string> Defaults { get; set; } = new();
         public List<Profile> Profiles { get; set; } = new();
         public List<Profile> RemovedInstalled { get; set; } = new();
