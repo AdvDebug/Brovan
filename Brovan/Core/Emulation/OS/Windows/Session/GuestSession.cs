@@ -1442,7 +1442,14 @@ namespace Brovan.Core.Emulation.OS.Windows
             }
 
             Volatile.Write(ref _lock, Opened);
+            return true;
+        }
 
+        // It grows with the pipes and ports of the session, so no start and no request to end this process waits for it.
+        private static void StartPurge() => new Thread(PurgeAbandoned) { IsBackground = true, Priority = ThreadPriority.Lowest, Name = "Brovan session purge" }.Start();
+
+        private static void PurgeAbandoned()
+        {
             try
             {
                 PurgeAbandonedSessions();
@@ -1454,8 +1461,6 @@ namespace Brovan.Core.Emulation.OS.Windows
             {
                 Utils.LogError($"[GuestSession] Purging abandoned session files failed: {Ex.Message}");
             }
-
-            return true;
         }
 
         // A purge decides under the lock, so it either finds the opener or is done before the table is mapped.
@@ -1702,6 +1707,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             long NextFull = 0;
             long NextCrashCheck = 0;
             DeliveryWait Woke = DeliveryWait.Expired;
+            StartPurge();
 
             while (true)
             {

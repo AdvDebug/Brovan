@@ -96,16 +96,26 @@ namespace Brovan.Core.Helpers
 
         internal static void Note(string Key, string Value)
         {
+            if (TryAddFact(Key, Value))
+                KeepFacts();
+        }
+
+        private static bool TryAddFact(string Key, string Value)
+        {
             if (Utils.DiscardErrorLog || string.IsNullOrEmpty(Value))
-                return;
+                return false;
 
             Value = OneLine(Value);
             WriteLine("#" + Key + ": " + Value);
             lock (Sync)
-            {
                 Facts[Key] = Value;
+            return true;
+        }
+
+        private static void KeepFacts()
+        {
+            lock (Sync)
                 WriteFacts();
-            }
         }
 
         // The note is written under the lock that raised the peak, so a lower value never replaces a higher one.
@@ -160,17 +170,20 @@ namespace Brovan.Core.Helpers
             lock (Sync)
                 _guest = new WeakReference<BinaryEmulator>(Emulator);
 
-            Note("image", ImageName);
-            Note("machine", Machine);
-            Note("backend", Backend);
+            bool Added = TryAddFact("image", ImageName);
+            Added |= TryAddFact("machine", Machine);
+            Added |= TryAddFact("backend", Backend);
             try
             {
-                Note("guest", Emulator.Guest?.DescribeGuest(Emulator));
+                Added |= TryAddFact("guest", Emulator.Guest?.DescribeGuest(Emulator));
             }
             catch (Exception Error) when (Error is IOException or UnauthorizedAccessException or InvalidOperationException)
             {
                 Utils.LogError("[DiagnosticLog] The guest could not describe itself: " + Error.Message);
             }
+
+            if (Added)
+                KeepFacts();
         }
 
         internal static void Flush()

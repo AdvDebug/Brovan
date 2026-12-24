@@ -11868,6 +11868,10 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             SyntheticDirectories.Add(Normalized);
 
+            // The first process of the session made it, and a folder that the guest removed since stays gone.
+            if (ProcessInheritance.IsLaunched)
+                return;
+
             // Answering a query is not enough, creating a file under one of these needs the directory to exist.
             string HostPath = GeneralHelper.IO.ResolveVirtualHostPath(Normalized, BinaryFormat.PE);
             if (string.IsNullOrEmpty(HostPath))
