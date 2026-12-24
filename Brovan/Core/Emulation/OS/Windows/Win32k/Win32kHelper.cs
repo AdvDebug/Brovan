@@ -7934,11 +7934,27 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
         private const int MaxHostInputEventsPerDrain = 64;
 
+        private static readonly AnnouncedWork HostInput = new("host input");
+
+        internal static bool IsHostInputAwaited(BinaryEmulator Instance) => HostEventQueue.HasPending && Instance.HasActiveGetMessageWait();
+
+        internal static int HostInputDelayMs(BinaryEmulator Instance) => IsHostInputAwaited(Instance) ? HostInput.DelayMs(Instance.WakeSignal) : HostWorkDelay.Quiet;
+
         internal static void DrainHostEvents(BinaryEmulator Instance)
         {
             if (!HostEventQueue.HasPending)
                 return;
 
+            HostInput.BeginTry(Instance.WakeSignal);
+            TakeHostEvents(Instance, out bool MoreQueued);
+            if (MoreQueued)
+                HostInput.TryAgain();
+            HostInput.EndTry(Instance);
+        }
+
+        private static void TakeHostEvents(BinaryEmulator Instance, out bool MoreQueued)
+        {
+            MoreQueued = false;
             Instance.WinHelper.Taskbar.DeliverHostEvents();
 
             // Nothing can be delivered before the guest makes a window visible, and the host queue must survive
@@ -7993,17 +8009,18 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             }
 
             Win32kState State = GetState(Instance);
-            for (int i = 0; i < MaxHostInputEventsPerDrain; i++)
+            int Taken = 0;
+            while (Taken < MaxHostInputEventsPerDrain && HostEventQueue.TryDequeue(out HostEventQueue.HostEvent Event))
             {
-                if (!HostEventQueue.TryDequeue(out HostEventQueue.HostEvent Event))
-                    break;
-
+                Taken++;
                 SettleKeyState(State);
                 DeliverHostEvent(Instance, State, in Event, Presented, ref Present);
             }
 
             if (Present)
                 Instance.WinHelper.PresentDesktop();
+
+            MoreQueued = Taken == MaxHostInputEventsPerDrain;
         }
 
         private static void DeliverHostEvent(BinaryEmulator Instance, Win32kState State, in HostEventQueue.HostEvent Event, ulong Presented, ref bool Present)

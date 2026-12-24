@@ -559,7 +559,7 @@ namespace Brovan.Core.Emulation.Guests
             bool WorkersStarted = !WinHelper.WorkerFactoryArrivals.IsEmpty && WorkerFactoryHelper.ServiceArrivals(Instance, WinHelper.WorkerFactoryArrivals);
 
             // A thread that polls drains host input in its own syscall, where raw input and activation name that thread.
-            if (OS.SharedHelpers.HostEventQueue.HasPending && Instance.HasActiveGetMessageWait())
+            if (Win32kHelper.IsHostInputAwaited(Instance))
                 Win32kHelper.DrainHostEvents(Instance);
 
             bool ConnectsFinished = WinHelper.AfdConnects.HasFinished;
@@ -634,7 +634,7 @@ namespace Brovan.Core.Emulation.Guests
                 case HostWork.WindowsTimers:
                     return Instance.WindowsTimerDelayMs;
                 case HostWork.HostInput:
-                    return DueIf(OS.SharedHelpers.HostEventQueue.HasPending);
+                    return Win32kHelper.HostInputDelayMs(Instance);
                 default:
                     return HostWorkDelay.Due;
             }
