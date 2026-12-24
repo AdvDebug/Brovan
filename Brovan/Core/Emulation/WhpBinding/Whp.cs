@@ -74,9 +74,11 @@ namespace Brovan.Core.Emulation
         private readonly List<ulong> _activeMapStarts = new();
         private readonly HashSet<ulong> _keptMapStarts = new();
 
-        // Kept maps never merge, so past this count the next rebuild merges everything and starts over.
         private const int MaxGpaRanges = 8192;
         private const int MapHeadroom = 64;
+        private const int JoinMargin = MaxGpaRanges / 8;
+        private int _mapsAfterJoin;
+        private bool _mapLimitReported;
         private const ulong PopulateLimitBytes = 32UL * 1024 * 1024;
         private const ulong PopulateMinBytes = 64UL * 1024;
         private const int ResidencyQueryPages = 4096;
@@ -2825,6 +2827,13 @@ namespace Brovan.Core.Emulation
         {
             using RankedLock.Scope mappingHold = _paging.LockMappings();
             _mappingsDirty = false;
+            if (!_fullRebuildRequired && _dirtyRanges.Count == 0)
+                return;
+
+            if (HasMapHeadroom)
+                _mapsAfterJoin = 0;
+            else if (_activeMaps.Count >= _mapsAfterJoin + JoinMargin)
+                JoinActiveMaps();
 
             if (!_fullRebuildRequired)
             {
@@ -2838,6 +2847,43 @@ namespace Brovan.Core.Emulation
             RebuildMappingsFull();
             _fullRebuildRequired = false;
             _dirtyRanges.Clear();
+        }
+
+        private bool HasMapHeadroom => _activeMaps.Count + MapHeadroom < MaxGpaRanges;
+
+        // WHP takes an unmap or a new map over any part of its maps, so joining their records needs no call.
+        private void JoinActiveMaps()
+        {
+            int kept = 0;
+            ulong start = _activeMapStarts[0];
+            InstalledMap run = _activeMaps[start];
+            for (int i = 1; i < _activeMapStarts.Count; i++)
+            {
+                ulong next = _activeMapStarts[i];
+                InstalledMap map = _activeMaps[next];
+                if (start + run.Size == next && run.Flags == map.Flags && run.Host.ToInt64() + (long)run.Size == map.Host.ToInt64())
+                {
+                    run.Size += map.Size;
+                    _activeMaps.Remove(next);
+                    continue;
+                }
+
+                _activeMaps[start] = run;
+                _activeMapStarts[kept++] = start;
+                start = next;
+                run = map;
+            }
+
+            _activeMaps[start] = run;
+            _activeMapStarts[kept++] = start;
+            _activeMapStarts.RemoveRange(kept, _activeMapStarts.Count - kept);
+            _mapsAfterJoin = kept;
+
+            if (!HasMapHeadroom && !_mapLimitReported)
+            {
+                _mapLimitReported = true;
+                Utils.LogError($"[Whp] The guest has {kept} separate mapped ranges, so each change now maps whole ranges again and freed pages lose their mapping.");
+            }
         }
 
         private void RebuildMappingsFull()
@@ -2959,11 +3005,11 @@ namespace Brovan.Core.Emulation
         }
 
         // A map whose pages still map as installed stays as it is. Replacing it unmaps it for a moment from
-        // processors that are using it. Maps merge only when they run out.
+        // processors that are using it.
         private void MarkIntactMaps(ulong spanStart, ulong spanEnd)
         {
             _keptMapStarts.Clear();
-            if (_activeMaps.Count + MapHeadroom >= MaxGpaRanges) return;
+            if (!HasMapHeadroom) return;
 
             int firstIndex = FirstActiveMapIndexAtOrBefore(spanStart);
             for (int i = firstIndex; i < _activeMapStarts.Count; i++)
@@ -3175,7 +3221,7 @@ namespace Brovan.Core.Emulation
 
         private void RebuildMappingsIncremental(ulong spanStart, ulong spanEnd)
         {
-            if (_activeMaps.Count + MapHeadroom < MaxGpaRanges)
+            if (HasMapHeadroom)
             {
                 SplitActiveMapAt(spanStart);
                 SplitActiveMapAt(spanEnd);
