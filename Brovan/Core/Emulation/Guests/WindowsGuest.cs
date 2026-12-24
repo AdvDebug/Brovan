@@ -194,66 +194,13 @@ namespace Brovan.Core.Emulation.Guests
 
             // NT sets StackRandomizationDisabled unless the image is ASLR-relocated or IL-only (PspApplyMitigationOptions).
             RandomizeThreadStacks = Binary.PE.ILOnly || BinaryEmulator.IsDynamicallyRelocatable(Binary);
-            ulong ImageBase = Binary.PE.ImageBase;
-            ReadOnlySpan<byte> BinaryData = Binary.GetBinaryData();
-            ulong ImageSize = BinaryEmulator.GetPeImageSize(Binary);
-            int HeaderSize = BinaryEmulator.GetPeHeaderCopySize(Binary, ImageSize);
-            ulong BaseAddress = Instance.MapWinMemoryRegion(ImageBase, (ulong)HeaderSize, MemoryProtection.ReadWrite, SpecialProtections.None, AllocationType.Image, ImageBase);
-
-            if (HeaderSize != 0)
-            {
-                int HeaderBytes = Math.Min(HeaderSize, BinaryData.Length);
-                if (HeaderBytes != 0)
-                    Instance._emulator.WriteMemory(BaseAddress, BinaryData.Slice(0, HeaderBytes));
-            }
-
-            WinModule Module = new WinModule();
-
-            foreach (PortableBinarySection Section in Binary.PE.Sections)
-            {
-                if (Section.VirtualAddress == 0)
-                    continue;
-
-                ulong VirtualSpan = Section.VirtualSize != 0 ? Section.VirtualSize : Section.RawSize;
-                if (VirtualSpan == 0)
-                    continue;
-
-                ulong SectionSize = Instance.AlignToPageSize(VirtualSpan);
-                ulong SectionAddr = ImageBase + (ulong)Section.VirtualAddress;
-
-                if (Instance.MapWinMemoryRegion(SectionAddr, SectionSize, Instance.GetMemoryProtection(Section.Characteristics), SpecialProtections.None, AllocationType.Image, ImageBase) == 0)
-                    continue;
-
-                bool Ok = true;
-                if (Section.RawSize > 0 && Section.RawSize <= int.MaxValue)
-                {
-                    long RawOffsetLong = Section.RawOffset;
-                    if (RawOffsetLong >= 0 && RawOffsetLong < BinaryData.Length)
-                    {
-                        int RawOffset = (int)RawOffsetLong;
-                        int RawSize = (int)Section.RawSize;
-                        int MaxReadable = BinaryData.Length - RawOffset;
-                        int BytesToWrite = Math.Min(RawSize, MaxReadable);
-                        if (BytesToWrite != 0)
-                            Ok = Instance._emulator.WriteMemory(SectionAddr, BinaryData.Slice(RawOffset, BytesToWrite));
-                    }
-                }
-
-                if (Ok)
-                    Module.Sections.TryAdd(SectionAddr, Section);
-            }
+            WinModule Module = Instance.MapProgramImage(Binary);
 
             if (!string.IsNullOrEmpty(Binary.Location) && File.Exists(Binary.Location))
             {
                 Module.Name = GeneralHelper.IO.GetWindowsFileName(Instance.GuestImagePath);
                 Module.Path = Instance.GuestImagePath;
             }
-
-            Module.OriginalBase = Binary.PE.ImageBase;
-            Module.MappedBase = BaseAddress;
-            Module.SizeOfImage = ImageSize;
-            Module.EntryPoint = Module.MappedBase + Binary.EntryPoint;
-            Module.Architecture = Binary.Architecture;
 
             PrepareWinEnvironment(Instance, Module);
         }

@@ -148,7 +148,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 string ImagePath = Path.Combine(Directory, ComputeKey(Library, Location, Stamp, ImageSize) + ".img");
                 FileInfo Info = new FileInfo(ImagePath);
 
-                if (!Info.Exists || Info.Length != (long)ImageSize)
+                if (!IsWhole(Info, ImageSize))
                 {
                     QueueBuild(new PendingBuild { Location = Location, Stamp = Stamp, ImageSize = ImageSize, Extents = Extents.ToArray(), ImagePath = ImagePath });
                     return null;
@@ -246,8 +246,27 @@ namespace Brovan.Core.Emulation.OS.Windows
             return Directory;
         }
 
+        private static bool IsWhole(FileInfo Image, ulong ImageSize) => Image.Exists && Image.Length == (long)ImageSize;
+
+        private static FileStream TryClaimBuild(string ImagePath)
+        {
+            try
+            {
+                return new FileStream(ImagePath + ".claim", FileMode.OpenOrCreate, FileAccess.Write, FileShare.None, 1, FileOptions.DeleteOnClose);
+            }
+            catch (Exception Ex) when (Ex is IOException || Ex is UnauthorizedAccessException)
+            {
+                return null;
+            }
+        }
+
         private static bool Build(PendingBuild Job)
         {
+            // The processes of one program miss its images together, and one build serves them all.
+            using FileStream Claim = TryClaimBuild(Job.ImagePath);
+            if (Claim == null || IsWhole(new FileInfo(Job.ImagePath), Job.ImageSize))
+                return false;
+
             string TempPath = Job.ImagePath + "." + Environment.ProcessId.ToString(CultureInfo.InvariantCulture) + ".tmp";
             byte[] Buffer = ArrayPool<byte>.Shared.Rent(CopyChunkBytes);
             try

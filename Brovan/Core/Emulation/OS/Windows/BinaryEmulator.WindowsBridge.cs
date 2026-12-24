@@ -2235,6 +2235,39 @@ namespace Brovan.Core.Emulation
             return ApplyWinProtectionRanges(Ranges);
         }
 
+        private static void DescribeImage(WinModule Module, BinaryFile Image, ulong BaseAddress, ulong ImageSize)
+        {
+            Module.OriginalBase = Image.PE.ImageBase;
+            Module.MappedBase = BaseAddress;
+            Module.SizeOfImage = ImageSize;
+            Module.EntryPoint = BaseAddress + Image.EntryPoint;
+            Module.Architecture = Image.Architecture;
+        }
+
+        internal WinModule MapProgramImage(BinaryFile Program)
+        {
+            ulong BaseAddress = Program.PE.ImageBase;
+            ulong ImageSize = GetPeImageSize(Program);
+            List<PeImageExtent> Extents = GetPeImageExtents(Program, ImageSize);
+            WinModule Module = new WinModule();
+            DescribeImage(Module, Program, BaseAddress, ImageSize);
+
+            // Most of what runs is the program, so it stays in memory that translated code reaches directly.
+            WinImageLayoutCache.View Layout = _emulator.AdoptedStorageMissesFastPath ? null : WinImageLayoutCache.TryOpen(Program, ImageSize, Extents,
+                false, null, out _);
+            bool Mapped = Layout != null && MapPeImageFromLayoutCache(Layout, BaseAddress, ImageSize, Module, Extents);
+            if (!Mapped)
+            {
+                Mapped = MapWinMemoryRegion(BaseAddress, ImageSize, MemoryProtection.ReadWrite, SpecialProtections.None, AllocationType.Image, BaseAddress) != 0
+                    && WritePeImageHeadersAndSections(Program, BaseAddress, ImageSize, Module, Extents);
+            }
+
+            if (!Mapped || !ApplyPeImageProtections(Program, Module))
+                throw new InvalidOperationException($"The program image could not be mapped at 0x{BaseAddress:X}.");
+
+            return Module;
+        }
+
         // Without KernelLock the caller passes the image identity. A null CanonicalPath takes it from a table KernelLock owns.
         public WinModule LoadWinLibrary(BinaryFile Library, bool TriggerMessage, string GuestPath, bool AddToModuleList = true, ulong RequestedBase = 0,
             bool MapBySections = false, ulong ImageBase = 0, ulong ImageSectionId = 0, string? CanonicalPath = null)
@@ -2305,12 +2338,7 @@ namespace Brovan.Core.Emulation
                 Module.Path = Library.Location;
             }
 
-            Module.OriginalBase = Library.PE.ImageBase;
-            Module.MappedBase = BaseAddress;
-            Module.SizeOfImage = ImageSize;
-            Module.EntryPoint = Module.MappedBase + Library.EntryPoint;
-            Module.Architecture = Library.Architecture;
-
+            DescribeImage(Module, Library, BaseAddress, ImageSize);
             Module.SetExports(Library);
 
             ApplyPERelocations(Module, Library, ImageBase);
