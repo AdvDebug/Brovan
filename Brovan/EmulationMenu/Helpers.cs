@@ -1295,6 +1295,7 @@ namespace Brovan
 
             DebuggerPauseRequested = true;
             Emulator.EscapeScheduler = true;
+            Emulator.WakeSignal.Bump();
         }
 
         /// <summary>

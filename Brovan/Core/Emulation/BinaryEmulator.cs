@@ -4239,6 +4239,9 @@ namespace Brovan.Core.Emulation
                 if (DeferredFreeWaitDue(Self))
                     WaitForDeferredFrees(Self);
 
+                // Before the flags, so a bump that follows one after its test ends the idle wait.
+                long PassEpoch = WakeSignal.Current;
+                long PassHostEpoch = WakeSignal.HostCurrent;
                 if (SchedulerExiting)
                     return true;
 
@@ -4252,8 +4255,6 @@ namespace Brovan.Core.Emulation
                 long SchedulerTick;
                 using (SchedulerLock.EnterScope())
                     SchedulerTick = ++MlfqSchedulerTick;
-                long PassEpoch = WakeSignal.Current;
-                long PassHostEpoch = WakeSignal.HostCurrent;
 
                 // Code cache upkeep belongs to worker 0, and its resolve clears only the jump caches of the processor
                 // that worker 0 runs.
