@@ -510,6 +510,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         STATUS_NO_SUCH_FILE = 0xC000000F,
         STATUS_SHARING_VIOLATION = 0xC0000043,
         STATUS_CANNOT_DELETE = 0xC0000121,
+        STATUS_KEY_DELETED = 0xC000017C,
         STATUS_INVALID_LOCK_RANGE = 0xC00001A1,
         STATUS_MUTANT_NOT_OWNED = 0xC0000046,
         STATUS_MUTANT_LIMIT_EXCEEDED = 0xC0000191,
@@ -2824,6 +2825,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         public RegistryHiveReader.HiveKey ParsedKey;
         public bool HasParsedKey;
+        internal WinVolatileRegKey MemoryKey;
 
         public List<string> CachedSubKeyNames;
         public List<ValueNode> CachedValues;

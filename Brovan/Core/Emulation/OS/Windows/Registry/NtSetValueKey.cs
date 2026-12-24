@@ -36,6 +36,9 @@ namespace Brovan.Core.Emulation.OS.Windows
             if ((Instance.Settings.Flags & LogFlags.Syscall) != 0)
                 Instance.TriggerEventMessage($"[+] NtSetValueKey Running with the FullPath: {RegKey.FullPath}, ValueName: {ValueName}", LogFlags.Syscall);
 
+            if (Instance.WinHelper.IsRegistryKeyDeleted(RegKey))
+                return NTSTATUS.STATUS_KEY_DELETED;
+
             if (!Instance.WinHelper.SetRegistryValue(RegKey, ValueName, (int)Type, Data))
                 return NTSTATUS.STATUS_OBJECT_NAME_NOT_FOUND;
 

@@ -58,6 +58,9 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (RegKey == null)
                 return NTSTATUS.STATUS_INVALID_HANDLE;
 
+            if (Instance.WinHelper.IsRegistryKeyDeleted(RegKey))
+                return NTSTATUS.STATUS_KEY_DELETED;
+
             if (!Instance.WinHelper.TryGetRegistryValue(RegKey, ValueName, out ValueNode Value))
             {
                 if ((Instance.Settings.Flags & LogFlags.Syscall) != 0)

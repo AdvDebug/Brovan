@@ -51,6 +51,9 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return NTSTATUS.STATUS_INVALID_HANDLE;
             }
 
+            if (Instance.WinHelper.IsRegistryKeyDeleted(RegKey))
+                return NTSTATUS.STATUS_KEY_DELETED;
+
             if ((Instance.Settings.Flags & LogFlags.Syscall) != 0)
                 Instance.TriggerEventMessage($"[+] NtQueryKey Running with the FullPath: {RegKey.FullPath}", LogFlags.Syscall);
 

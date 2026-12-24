@@ -47,6 +47,9 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (CompletionFilter == 0)
                 return NTSTATUS.STATUS_INVALID_PARAMETER;
 
+            if (Instance.WinHelper.IsRegistryKeyDeleted(RegKey))
+                return NTSTATUS.STATUS_KEY_DELETED;
+
             if ((Instance.Settings.Flags & LogFlags.Syscall) != 0)
                 Instance.TriggerEventMessage($"[+] NtNotifyChangeKey Running with the FullPath: {RegKey.FullPath}, Filter: 0x{CompletionFilter:X}, WatchTree: {WatchTree}, Async: {Asynchronous}", LogFlags.Syscall);
 

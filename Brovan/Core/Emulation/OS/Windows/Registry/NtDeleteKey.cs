@@ -15,6 +15,10 @@ namespace Brovan.Core.Emulation.OS.Windows
             if ((Instance.Settings.Flags & LogFlags.Syscall) != 0)
                 Instance.TriggerEventMessage($"[+] NtDeleteKey Running with the FullPath: {RegKey.FullPath}", LogFlags.Syscall);
 
+            // NT: a key that is gone deletes again with success.
+            if (Instance.WinHelper.IsRegistryKeyDeleted(RegKey))
+                return NTSTATUS.STATUS_SUCCESS;
+
             if (!Instance.WinHelper.DeleteRegistryKey(RegKey, out RegistryDeleteStatus DeleteStatus))
             {
                 switch (DeleteStatus)

@@ -1295,6 +1295,7 @@ namespace Brovan.Core.Helpers
                 SubKeyBlockOffset = BinaryPrimitives.ReadInt32LittleEndian(Header[0x1C..]),
                 ValueCount = ValueCount,
                 ValueOffsets = BinaryPrimitives.ReadInt32LittleEndian(Header[0x28..]),
+                Stamp = BinaryPrimitives.ReadInt32LittleEndian(Header[0x44..]),
                 Generation = Generation
             };
             return true;
@@ -1426,6 +1427,8 @@ namespace Brovan.Core.Helpers
                 throw new InvalidDataException("Invalid regf signature");
         }
 
+        internal bool IsLive(HiveKey Key) => Refresh(Key);
+
         private bool Refresh(HiveKey Key)
         {
             if (Key == null)
@@ -1441,7 +1444,8 @@ namespace Brovan.Core.Helpers
             Key.SubKeys = null;
 
             if (Key.KeyBlockAbs <= 0 || (long)Key.KeyBlockAbs + 0x60 > Length || !IsSignature(Key.KeyBlockAbs + 4, (byte)'n', (byte)'k')
-                || ReadI32(Key.KeyBlockAbs + ParentCellOffset) != Key.ParentCell || ReadKeyName(Key.KeyBlockAbs) != Key.Name)
+                || ReadI32(Key.KeyBlockAbs + ParentCellOffset) != Key.ParentCell || ReadI32(Key.KeyBlockAbs + StampOffset) != Key.Stamp
+                || ReadKeyName(Key.KeyBlockAbs) != Key.Name)
             {
                 Key.Invalid = true;
                 return false;
@@ -1456,6 +1460,9 @@ namespace Brovan.Core.Helpers
         }
 
         private const int ParentCellOffset = 0x14;
+
+        // NT uses WorkVar only in memory. The writer puts a number there that tells two keys in one cell apart.
+        private const int StampOffset = 0x48;
 
         private HiveKey ReadKeyAtAbsolute(int Abs)
         {
@@ -1473,6 +1480,7 @@ namespace Brovan.Core.Helpers
             {
                 KeyBlockAbs = Abs,
                 ParentCell = ReadI32(Abs + ParentCellOffset),
+                Stamp = ReadI32(Abs + StampOffset),
                 Name = ReadKeyName(Abs),
                 SubKeyBlockOffset = SubKeys,
                 SubKeyCount = SubKeyCount,
@@ -1874,6 +1882,7 @@ namespace Brovan.Core.Helpers
         {
             internal int KeyBlockAbs;
             internal int ParentCell;
+            internal int Stamp;
             internal string Name;
             public int SubKeyBlockOffset;
             public int SubKeyCount;
@@ -2600,6 +2609,7 @@ namespace Brovan.Core.Helpers
             BinaryPrimitives.WriteInt32LittleEndian(Record.Slice(0x28), -1);
             BinaryPrimitives.WriteInt32LittleEndian(Record.Slice(0x2C), SecurityRel);
             BinaryPrimitives.WriteInt32LittleEndian(Record.Slice(0x30), -1);
+            BinaryPrimitives.WriteInt32LittleEndian(Record.Slice(0x44), Random.Shared.Next());
             BinaryPrimitives.WriteUInt16LittleEndian(Record.Slice(0x48), (ushort)NameBytes.Length);
             NameBytes.CopyTo(Record.Slice(KeyHeaderSize));
 

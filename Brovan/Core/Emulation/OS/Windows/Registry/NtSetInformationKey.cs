@@ -31,6 +31,9 @@ namespace Brovan.Core.Emulation.OS.Windows
             if ((Instance.Settings.Flags & LogFlags.Syscall) != 0)
                 Instance.TriggerEventMessage($"[+] NtSetInformationKey Running with the FullPath: {RegKey.FullPath}, Class: {KeySetInformationClass}", LogFlags.Syscall);
 
+            if (Instance.WinHelper.IsRegistryKeyDeleted(RegKey))
+                return NTSTATUS.STATUS_KEY_DELETED;
+
             uint Value = BinaryPrimitives.ReadUInt32LittleEndian(Input);
             switch (KeySetInformationClass)
             {

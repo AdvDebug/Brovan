@@ -2176,6 +2176,12 @@ namespace Brovan.Core.Emulation.OS.Windows
                     return false;
                 }
 
+                if (IsRegistryKeyDeleted(ParentKey))
+                {
+                    Status = NTSTATUS.STATUS_KEY_DELETED;
+                    return false;
+                }
+
                 if (string.IsNullOrEmpty(KeyPath))
                 {
                     KeyPath = ParentKey.FullPath;
@@ -12781,20 +12787,14 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (string.IsNullOrEmpty(NtPath))
                 return null;
 
-            if (Wow64View
-                && TryApplyWow64RegistryRedirect(NtPath, out string Redirected)
-                && RegistryKeyExistsExact(Redirected, out Hive RedirectedHive, out RegistryHiveReader.HiveKey RedirectedKey, out bool RedirectedTempOnly))
-            {
-                return new WinRegKey
-                {
-                    FullPath = Redirected,
-                    Hive = RedirectedHive,
-                    Key = null,
-                    ParsedKey = RedirectedKey,
-                    HasParsedKey = !RedirectedTempOnly && RedirectedHive != null && RedirectedHive.Reader != null
-                };
-            }
+            if (Wow64View && TryApplyWow64RegistryRedirect(NtPath, out string Redirected) && ResolveExactRegistryKey(Redirected) is WinRegKey RedirectedKey)
+                return RedirectedKey;
 
+            return ResolveExactRegistryKey(NtPath);
+        }
+
+        private WinRegKey ResolveExactRegistryKey(string NtPath)
+        {
             if (!RegistryKeyExistsExact(NtPath, out Hive Hive, out RegistryHiveReader.HiveKey Key, out bool TempOnly))
                 return null;
 
@@ -12802,10 +12802,19 @@ namespace Brovan.Core.Emulation.OS.Windows
             {
                 FullPath = NtPath,
                 Hive = Hive,
-                Key = null,
                 ParsedKey = Key,
-                HasParsedKey = !TempOnly && Hive != null && Hive.Reader != null
+                HasParsedKey = !TempOnly && Hive != null && Hive.Reader != null,
+                MemoryKey = TempOnly ? VolatileRegistryKeys.GetValueOrDefault(NtPath) : null
             };
+        }
+
+        // NT answers every use of such a handle with STATUS_KEY_DELETED, also when a new key has the name.
+        internal bool IsRegistryKeyDeleted(WinRegKey Key)
+        {
+            if (Key.HasParsedKey)
+                return !Key.Hive.Read(Key.ParsedKey, static (Reader, Parsed) => Reader.IsLive(Parsed));
+
+            return Key.MemoryKey != null && !ReferenceEquals(VolatileRegistryKeys.GetValueOrDefault(Key.FullPath), Key.MemoryKey);
         }
 
         public WinHandle OpenRegistryKey(string NtPath, AccessMask Permissions)
