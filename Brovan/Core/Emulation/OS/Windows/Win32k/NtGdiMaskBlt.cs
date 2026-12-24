@@ -36,6 +36,19 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             if (Masked && (!Win32kHelper.TryGetBitmap(Instance, MaskHandle, out Mask) || Mask.BitsPerPixel != 1 || Mask.Planes != 1))
                 return Win32kHelper.FailWithError(Instance, Win32kHelper.ERROR_INVALID_HANDLE);
 
+            if (Win32kHelper.RopUsesSource(Foreground << 16) || Masked && Win32kHelper.RopUsesSource(Background << 16))
+            {
+                (int FromX, int FromY) = (X, Y);
+                if (!Win32kHelper.CutToSource(Instance, SourceDc, ref X, ref Y, ref Width, ref Height, ref SourceX, ref SourceY))
+                {
+                    Instance.SetBooleanSyscallReturn(true);
+                    return NTSTATUS.STATUS_SUCCESS;
+                }
+
+                MaskX += X - FromX;
+                MaskY += Y - FromY;
+            }
+
             int Count = Width * Height;
             uint[] SourcePixels = ArrayPool<uint>.Shared.Rent(Count);
             uint[] MaskPixels = Masked ? ArrayPool<uint>.Shared.Rent(Count) : null;

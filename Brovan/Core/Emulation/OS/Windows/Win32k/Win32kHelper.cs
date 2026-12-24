@@ -5524,10 +5524,27 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 (Right, Bottom) = (Math.Min(Right, Box.Right), Math.Min(Bottom, Box.Bottom));
             }
 
-            Left = Math.Max(Left - OffsetX, X);
-            Top = Math.Max(Top - OffsetY, Y);
-            Right = Math.Min(Right - OffsetX, (long)X + Width);
-            Bottom = Math.Min(Bottom - OffsetY, (long)Y + Height);
+            return CutBlit(Left - OffsetX, Top - OffsetY, Right - OffsetX, Bottom - OffsetY, ref X, ref Y, ref Width, ref Height, ref SourceX, ref SourceY);
+        }
+
+        // NT: an unscaled blit draws only the part whose source pixels exist.
+        internal static bool CutToSource(BinaryEmulator Instance, ulong SourceDc, ref int X, ref int Y, ref int Width, ref int Height, ref int SourceX, ref int SourceY)
+        {
+            if (!TryGetDcBitmap(Instance, SourceDc, out Win32kBitmap Source) || !CanBlitBitmap(Source))
+                return true;
+
+            Instance.WinHelper.ReadDcOrigin(SourceDc, out int OffsetX, out int OffsetY);
+            long Left = (long)X - SourceX - OffsetX;
+            long Top = (long)Y - SourceY - OffsetY;
+            return CutBlit(Left, Top, Left + Source.Width, Top + Source.Height, ref X, ref Y, ref Width, ref Height, ref SourceX, ref SourceY);
+        }
+
+        private static bool CutBlit(long Left, long Top, long Right, long Bottom, ref int X, ref int Y, ref int Width, ref int Height, ref int SourceX, ref int SourceY)
+        {
+            Left = Math.Max(Left, X);
+            Top = Math.Max(Top, Y);
+            Right = Math.Min(Right, (long)X + Width);
+            Bottom = Math.Min(Bottom, (long)Y + Height);
             if (Right <= Left || Bottom <= Top)
                 return false;
 
