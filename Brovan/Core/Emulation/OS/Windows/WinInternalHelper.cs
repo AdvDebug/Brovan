@@ -1157,6 +1157,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         private readonly int UnicodeStringOffsetBuffer;
 
         private const int MaxUnicodeStringBytes = 0x800; // hard cap (bytes)
+        private const int MaxListEntries = 2048;
 
         private readonly BinaryEmulator Emulator;
         private readonly WinSysHelper WinHelper;
@@ -1181,6 +1182,8 @@ namespace Brovan.Core.Emulation.OS.Windows
         private ulong LastHeadBlink;
 
         private readonly Dictionary<ulong, ModuleInfo> LastSnapshot = new Dictionary<ulong, ModuleInfo>();
+        private readonly HashSet<ulong> ReadEntries = new HashSet<ulong>();
+        private bool WholeListDue = true;
 
         private struct ModuleInfo
         {
@@ -1188,6 +1191,9 @@ namespace Brovan.Core.Emulation.OS.Windows
             public uint SizeOfImage;
             public string BaseName;
             public string FullName;
+
+            // The loader links an entry before it fills all of it.
+            public readonly bool IsComplete => DllBase != 0 && SizeOfImage != 0 && !string.IsNullOrEmpty(BaseName);
         }
 
         internal PebLdrTracker(BinaryEmulator emulator, WinSysHelper winHelper)
@@ -1240,6 +1246,23 @@ namespace Brovan.Core.Emulation.OS.Windows
             PendingRefreshHooks = true;
             PendingSync = true;
             DelayEdges = 2;
+        }
+
+        internal bool HasRead(ulong Base) => LastSnapshot.ContainsKey(Base);
+
+        // An unload takes an entry out of the list, and the next load can get its memory and its base.
+        internal void NotifyImageUnmapped(ulong Base)
+        {
+            if (LastSnapshot.Remove(Base, out ModuleInfo Info))
+                LogUnloaded(Info);
+            WholeListDue = true;
+            NotifyImageMapped();
+        }
+
+        private void LogUnloaded(in ModuleInfo Info)
+        {
+            if ((Emulator.Settings.Flags & LogFlags.General) != 0)
+                Emulator.TriggerEventMessage($"[-] Unloaded {Info.BaseName} at 0x{Info.DllBase:X}.", LogFlags.General);
         }
 
         internal void SyncFromSyscall()
@@ -1428,56 +1451,48 @@ namespace Brovan.Core.Emulation.OS.Windows
             HookedLdrDataBases.Add(LdrData);
         }
 
+        // The loader adds a module at the tail, so a load is read from there back to an entry that was read before.
+        private bool TryApplyNewModules()
+        {
+            ulong LdrData = SafeReadPointer(Emulator.PEB + (ulong)PebOffsetLdr);
+            ulong Head = LdrData + (ulong)PebLdrOffsetInLoadOrder;
+            if (WholeListDue || LdrData == 0 || !Emulator.IsRegionMapped(Head, (uint)(PointerSize * 2)))
+                return false;
+
+            List<(ulong Entry, ModuleInfo Info)> Added = new List<(ulong Entry, ModuleInfo Info)>();
+            ulong Cursor = SafeReadPointer(Head + (ulong)PointerSize);
+            while (!ReadEntries.Contains(Cursor))
+            {
+                if (Cursor == Head || Cursor == 0 || Added.Count == MaxListEntries || !TryReadEntry(Cursor, out ModuleInfo Info) || !Info.IsComplete)
+                    return false;
+
+                Added.Add((Cursor, Info));
+                Cursor = SafeReadPointer(Cursor + (ulong)PointerSize);
+            }
+
+            for (int Index = Added.Count - 1; Index >= 0; Index--)
+            {
+                (ulong Entry, ModuleInfo Info) = Added[Index];
+                ReadEntries.Add(Entry);
+                LastSnapshot[Info.DllBase] = Info;
+                ApplyLoaded(Info);
+            }
+
+            return true;
+        }
+
         private bool TrySnapshotAndApply()
         {
+            if (TryApplyNewModules())
+                return true;
+
             if (!TryReadSnapshot(out var Snapshot))
                 return false;
 
             foreach (var kv in Snapshot)
             {
-                if (LastSnapshot.ContainsKey(kv.Key))
-                    continue;
-
-                var info = kv.Value;
-                if ((Emulator.Settings.Flags & LogFlags.General) != 0)
-                    Emulator.TriggerEventMessage($"[+] Loaded {info.BaseName} at 0x{info.DllBase:X}.", LogFlags.General);
-
-                var existing = WinHelper.WinModules.FirstOrDefault(m => m != null && m.MappedBase == info.DllBase);
-                if (existing == null)
-                {
-                    WinImageView? MappedView = WinHelper.FindMappedImageViewByAddress(info.DllBase);
-                    if (MappedView != null && MappedView.Base == info.DllBase)
-                        existing = MappedView.Module;
-                }
-
-                if (existing == null)
-                {
-                    existing = new WinModule
-                    {
-                        Architecture = Emulator._binary.Architecture,
-                        MappedBase = info.DllBase,
-                        SizeOfImage = info.SizeOfImage,
-                        Name = info.BaseName,
-                        Path = string.IsNullOrEmpty(info.FullName) ? null : info.FullName,
-                        Initialized = true
-                    };
-                }
-                else
-                {
-                    existing.SizeOfImage = info.SizeOfImage;
-                    existing.Name = info.BaseName;
-                    if (!string.IsNullOrEmpty(info.FullName))
-                        existing.Path = info.FullName;
-                    existing.Initialized = true;
-                }
-
-                existing.IsSectionView = false;
-                existing.CanonicalImagePath = WinHelper.CanonicalizeImagePath(!string.IsNullOrEmpty(existing.Path) ? existing.Path : existing.Name);
-                if (existing.ImageSectionId == 0 && !string.IsNullOrEmpty(existing.CanonicalImagePath))
-                    WinHelper.AttachImageSectionIdentity(existing, existing.CanonicalImagePath);
-
-                if (!WinHelper.WinModules.Any(m => m != null && m.MappedBase == existing.MappedBase))
-                    WinHelper.WinModules.Add(existing);
+                if (!LastSnapshot.ContainsKey(kv.Key))
+                    ApplyLoaded(kv.Value);
             }
 
             foreach (var kv in LastSnapshot)
@@ -1486,8 +1501,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                     continue;
 
                 var info = kv.Value;
-                if ((Emulator.Settings.Flags & LogFlags.General) != 0)
-                    Emulator.TriggerEventMessage($"[-] Unloaded {info.BaseName} at 0x{info.DllBase:X}.", LogFlags.General);
+                LogUnloaded(info);
 
                 var existing = WinHelper.WinModules.FirstOrDefault(m => m != null && m.MappedBase == info.DllBase);
                 if (existing != null)
@@ -1499,6 +1513,49 @@ namespace Brovan.Core.Emulation.OS.Windows
                 LastSnapshot[kv.Key] = kv.Value;
 
             return true;
+        }
+
+        private void ApplyLoaded(ModuleInfo info)
+        {
+            if ((Emulator.Settings.Flags & LogFlags.General) != 0)
+                Emulator.TriggerEventMessage($"[+] Loaded {info.BaseName} at 0x{info.DllBase:X}.", LogFlags.General);
+
+            var existing = WinHelper.WinModules.FirstOrDefault(m => m != null && m.MappedBase == info.DllBase);
+            if (existing == null)
+            {
+                WinImageView? MappedView = WinHelper.FindMappedImageViewByAddress(info.DllBase);
+                if (MappedView != null && MappedView.Base == info.DllBase)
+                    existing = MappedView.Module;
+            }
+
+            if (existing == null)
+            {
+                existing = new WinModule
+                {
+                    Architecture = Emulator._binary.Architecture,
+                    MappedBase = info.DllBase,
+                    SizeOfImage = info.SizeOfImage,
+                    Name = info.BaseName,
+                    Path = string.IsNullOrEmpty(info.FullName) ? null : info.FullName,
+                    Initialized = true
+                };
+            }
+            else
+            {
+                existing.SizeOfImage = info.SizeOfImage;
+                existing.Name = info.BaseName;
+                if (!string.IsNullOrEmpty(info.FullName))
+                    existing.Path = info.FullName;
+                existing.Initialized = true;
+            }
+
+            existing.IsSectionView = false;
+            existing.CanonicalImagePath = WinHelper.CanonicalizeImagePath(!string.IsNullOrEmpty(existing.Path) ? existing.Path : existing.Name);
+            if (existing.ImageSectionId == 0 && !string.IsNullOrEmpty(existing.CanonicalImagePath))
+                WinHelper.AttachImageSectionIdentity(existing, existing.CanonicalImagePath);
+
+            if (!WinHelper.WinModules.Any(m => m != null && m.MappedBase == existing.MappedBase))
+                WinHelper.WinModules.Add(existing);
         }
 
         private bool TryReadSnapshot(out Dictionary<ulong, ModuleInfo> Snapshot)
@@ -1517,39 +1574,48 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (Cursor == 0)
                 return false;
 
+            ReadEntries.Clear();
+            WholeListDue = false;
             int Guard = 0;
-            while (Cursor != Head && Cursor != 0 && Guard++ < 2048)
+            while (Cursor != Head && Cursor != 0 && Guard++ < MaxListEntries)
             {
-                ulong Entry = Cursor - (ulong)LdrEntryOffsetInLoadOrderLinks;
-
-                if (!Emulator.IsRegionMapped(Entry, (uint)LdrEntrySize))
-                    return false;
-
-                ulong DllBase = SafeReadPointer(Entry + (ulong)LdrEntryOffsetDllBase);
-                uint SizeOfImage = SafeReadUInt(Entry + (ulong)LdrEntryOffsetSizeOfImage);
-
-                if (!TryReadUnicodeString(Entry + (ulong)LdrEntryOffsetBaseDllName, out string BaseName))
-                    return false;
-
-                TryReadUnicodeString(Entry + (ulong)LdrEntryOffsetFullDllName, out string FullName);
-
-                if (DllBase != 0 && SizeOfImage != 0 && !string.IsNullOrEmpty(BaseName))
+                if (!TryReadEntry(Cursor, out ModuleInfo Info))
                 {
-                    BaseName = BaseName.TrimEnd('\0');
-                    FullName = FullName?.TrimEnd('\0');
+                    WholeListDue = true;
+                    return false;
+                }
 
-                    Snapshot[DllBase] = new ModuleInfo
-                    {
-                        DllBase = DllBase,
-                        SizeOfImage = SizeOfImage,
-                        BaseName = BaseName,
-                        FullName = FullName
-                    };
+                if (Info.IsComplete)
+                {
+                    Snapshot[Info.DllBase] = Info;
+                    ReadEntries.Add(Cursor);
+                }
+                else
+                {
+                    WholeListDue = true;
                 }
 
                 Cursor = SafeReadPointer(Cursor + (ulong)ListEntryOffsetFlink);
             }
 
+            return true;
+        }
+
+        private bool TryReadEntry(ulong Links, out ModuleInfo Info)
+        {
+            Info = default;
+            ulong Entry = Links - (ulong)LdrEntryOffsetInLoadOrderLinks;
+            if (!Emulator.IsRegionMapped(Entry, (uint)LdrEntrySize) || !TryReadUnicodeString(Entry + (ulong)LdrEntryOffsetBaseDllName, out string BaseName))
+                return false;
+
+            TryReadUnicodeString(Entry + (ulong)LdrEntryOffsetFullDllName, out string FullName);
+            Info = new ModuleInfo
+            {
+                DllBase = SafeReadPointer(Entry + (ulong)LdrEntryOffsetDllBase),
+                SizeOfImage = SafeReadUInt(Entry + (ulong)LdrEntryOffsetSizeOfImage),
+                BaseName = BaseName.TrimEnd('\0'),
+                FullName = FullName?.TrimEnd('\0')
+            };
             return true;
         }
 

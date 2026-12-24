@@ -4544,10 +4544,11 @@ namespace Brovan.Core.Emulation.OS.Windows
         }
 
         // A load that took the base again before this ran keeps its module marked loaded. A view the guest's loader list
-        // never held changes nothing the tracker mirrors.
+        // never held changes nothing the tracker mirrors. The view of a second load at one base has a module that the
+        // tracker did not mark, so the base answers as well.
         private void ForgetUnmappedImage(WinImageView View)
         {
-            if (View.Module.IsSectionView)
+            if (View.Module.IsSectionView && LdrTracker?.HasRead(View.Base) != true)
                 return;
 
             bool Reused;
@@ -4561,7 +4562,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                     Loaded.Initialized = false;
             }
 
-            LdrTracker?.NotifyImageMapped();
+            LdrTracker?.NotifyImageUnmapped(View.Base);
         }
 
         // A section that lost its last view and has no handle left; the release itself needs KernelLock.
