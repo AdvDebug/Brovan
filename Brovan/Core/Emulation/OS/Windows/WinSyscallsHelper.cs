@@ -4319,7 +4319,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             SectionRange Range = SectionRanges[Index];
             SectionRanges.RemoveAt(Index);
             ForgetLockedPages(Range.Base, Range.End);
-            Emulator.UnmapMemoryRuns(Range.Base, Range.End - Range.Base);
+            Emulator.ReleaseAllocation(Range.Base, Range.End);
         }
 
         public bool IsSectionViewAddress(ulong Address)
@@ -4500,7 +4500,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (Section.BackingAddress == Removed.Base)
                 Section.BackingAddress = 0;
 
-            bool UnmappedView = Emulator.UnmapMemoryRuns(Removed.Base, Removed.Size);
+            bool UnmappedView = Emulator.ReleaseAllocation(Removed.Base, Removed.Base + Removed.Size);
             ForgetLockedPages(Removed.Base, Removed.Base + Removed.Size);
             Tail = new UnmapTail(Section, null);
             return UnmappedView;
@@ -4512,29 +4512,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             WinImageView View = SectionRanges[RangeIndex].Image!;
             ulong End = View.Base + View.Size;
 
-            int First = Emulator.FindFirstRegionStartingBefore(View.Base) + 1;
-            int Last = Emulator.FindFirstRegionStartingBefore(End) + 1;
-
-            bool UnmappedAny = false;
-            for (int i = Last - 1; i >= First; i--)
-            {
-                MemoryRegion Region = Emulator._memory[i];
-                ulong Size = Region.Size != 0 ? Region.Size : (Region.RequestedSize + 0xFFF) & ~0xFFFUL;
-                if (Size == 0 || !IsRegionOfImage(Region, View))
-                    continue;
-
-                if (Emulator._emulator.UnmapMemory(Region.BaseAddress, Size))
-                {
-                    using (Emulator.AddressSpace.Change())
-                    {
-                        Emulator.RemoveMemoryRegionAt(i);
-                        Emulator.AddFreedRegion(Region.BaseAddress, Size);
-                    }
-                    UnmappedAny = true;
-                }
-            }
-
-            if (!UnmappedAny)
+            if (!Emulator.ReleaseAllocation(View.Base, End))
                 return false;
 
             SectionRanges.RemoveAt(RangeIndex);

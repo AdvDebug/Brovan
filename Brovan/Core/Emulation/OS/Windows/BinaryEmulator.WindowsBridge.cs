@@ -1781,7 +1781,7 @@ namespace Brovan.Core.Emulation
         }
 
         private void SpliceWinProtectionRange(ulong AlignedBase, ulong AlignedEnd, MemoryProtection Protection, uint WinProtect, SpecialProtections Special,
-            bool Commit = false)
+            bool? Committed = null)
         {
             using AddressSpace.Window Changing = AddressSpace.Change();
             if (AlignedEnd <= AlignedBase || _memory.Count == 0)
@@ -1826,10 +1826,10 @@ namespace Brovan.Core.Emulation
                 Region.Protections = Protection;
                 Region.Protect = WinProtect;
                 Region.SpecialProtections = Special;
-                if (Commit)
+                if (Committed is bool Commit)
                 {
-                    Region.IsCommitted = true;
-                    Region.Flags = AllocationType.Commited;
+                    Region.IsCommitted = Commit;
+                    Region.Flags = Commit ? AllocationType.Commited : AllocationType.Reserved;
                 }
                 return Region;
             }
@@ -2331,7 +2331,7 @@ namespace Brovan.Core.Emulation
             // image page before its content, and this claim shows zeros.
             if (Fill && !WritePeImageHeadersAndSections(Library, BaseAddress, ImageSize, Module, Extents))
             {
-                UnmapMemoryRuns(BaseAddress, ImageSize, UnmapImage: true);
+                ReleaseAllocation(BaseAddress, BaseAddress + ImageSize);
                 return Fail();
             }
 
@@ -2347,7 +2347,7 @@ namespace Brovan.Core.Emulation
             ApplyPERelocations(Module, Library, ImageBase);
             if (!MapBySections && !ApplyPeImageProtections(Library, Module))
             {
-                UnmapMemoryRuns(BaseAddress, ImageSize, UnmapImage: true);
+                ReleaseAllocation(BaseAddress, BaseAddress + ImageSize);
                 return Fail();
             }
 
@@ -2786,6 +2786,8 @@ namespace Brovan.Core.Emulation
             if (AllocationBase == 0)
                 AllocationBase = Alias;
 
+            bool IsNewView = !IsRegionMapped(Alias, AlignedSize);
+
             for (ulong Offset = 0; Offset < AlignedSize;)
             {
                 IntPtr HostPages = GetHostPointer(Address + Offset, PageSize);
@@ -2813,7 +2815,10 @@ namespace Brovan.Core.Emulation
 
                 if (!Mapped)
                 {
-                    UnmapMemoryRuns(Alias, AlignedSize);
+                    if (IsNewView)
+                        ReleaseAllocation(AllocationBase, Alias + AlignedSize);
+                    else
+                        DecommitMemory(Alias, AlignedSize);
                     return false;
                 }
 
@@ -2885,28 +2890,86 @@ namespace Brovan.Core.Emulation
             }
         }
 
-        public bool UnmapMemoryRuns(ulong BaseAddress, ulong Size, bool UnmapImage = false)
+        // Each unmap stops the other processors, so neighbouring regions go in one. A hole ends the run, because Unicorn
+        // refuses a range with an unmapped page.
+        private bool UnmapCommittedRuns(ulong AllocationBase, ulong Start, ulong End)
         {
-            using RankedLock.Scope AddressHold = AddressSpace.Hold();
-            bool UnmappedAny = false;
-
-            for (ulong Offset = 0; Offset < Size;)
+            FindWinRegionWindow(Start, End, out int First, out int Last);
+            ulong RunStart = 0;
+            ulong RunEnd = 0;
+            List<(ulong Start, ulong End)>? Kept = null;
+            for (int i = First; i < Last; i++)
             {
-                ulong Address = BaseAddress + Offset;
-                if (!TryFindMemoryRegion(Address, out MemoryRegion Run) || Run.BaseAddress != Address || Run.Size == 0)
-                {
-                    Offset += PageSize;
+                MemoryRegion Region = _memory[i];
+                if (Region.AllocationBase != AllocationBase || (Region.IsReserved && !Region.IsCommitted))
                     continue;
+
+                ulong PartStart = Math.Max(Region.BaseAddress, Start);
+                ulong PartEnd = Math.Min(AlignUp(GetRangeEnd(Region.BaseAddress, Region.Size), PageSize), End);
+                if (PartStart != RunEnd)
+                {
+                    if (!UnmapRun(RunStart, RunEnd))
+                        (Kept ??= new()).Add((RunStart, RunEnd));
+                    RunStart = PartStart;
                 }
-
-                ulong RunSize = AlignUp(Run.Size, PageSize);
-                if (UnmapMemoryRegion(Address, UnmapImage))
-                    UnmappedAny = true;
-
-                Offset += RunSize;
+                RunEnd = PartEnd;
             }
 
-            return UnmappedAny;
+            if (!UnmapRun(RunStart, RunEnd))
+                (Kept ??= new()).Add((RunStart, RunEnd));
+
+            if (Kept == null)
+                return true;
+
+            MarkUnmappedRuns(AllocationBase, Start, End, Kept);
+            return false;
+        }
+
+        private void MarkUnmappedRuns(ulong AllocationBase, ulong Start, ulong End, List<(ulong Start, ulong End)> Kept)
+        {
+            FindWinRegionWindow(Start, End, out int First, out int Last);
+            // Backwards, because a splice changes no index below its region but by a merge into it.
+            for (int i = Last - 1; i >= First; i--)
+            {
+                MemoryRegion Region = _memory[i];
+                ulong PartStart = Math.Max(Region.BaseAddress, Start);
+                ulong PartEnd = Math.Min(AlignUp(GetRangeEnd(Region.BaseAddress, Region.Size), PageSize), End);
+                if (Region.AllocationBase == AllocationBase && Region.IsCommitted && !Kept.Exists(Run => PartStart < Run.End && Run.Start < PartEnd))
+                    SpliceWinProtectionRange(PartStart, PartEnd, MemoryProtection.None, Region.AllocationProtect, SpecialProtections.None, Committed: false);
+            }
+        }
+
+        private bool UnmapRun(ulong Start, ulong End)
+        {
+            if (End <= Start || _emulator.UnmapMemory(Start, End - Start))
+                return true;
+
+            Utils.LogError($"[UnmapRun] Could not unmap 0x{Start:X}-0x{End:X}: {_emulator.GetLastError()}.");
+            return false;
+        }
+
+        internal bool ReleaseAllocation(ulong AllocationBase, ulong End)
+        {
+            using RankedLock.Scope AddressHold = AddressSpace.Hold();
+            bool Unmapped = UnmapCommittedRuns(AllocationBase, AllocationBase, End);
+
+            using AddressSpace.Window Changing = AddressSpace.Change();
+            FindWinRegionWindow(AllocationBase, End, out int First, out int Last);
+            int Kept = First;
+            for (int i = First; i < Last; i++)
+            {
+                MemoryRegion Region = _memory[i];
+                if (Region.AllocationBase == AllocationBase && (Unmapped || !Region.IsCommitted))
+                    AddFreedRegion(Region.BaseAddress, AlignUp(Region.Size, PageSize));
+                else
+                    _memory[Kept++] = Region;
+            }
+
+            if (Kept == Last)
+                return false;
+
+            _memory.RemoveRange(Kept, Last - Kept);
+            return Unmapped;
         }
 
         public bool CommitMemory(ulong BaseAddress, ulong Size, uint Protect) => CommitMemory(BaseAddress, Size, Protect, out _);
@@ -3000,7 +3063,7 @@ namespace Brovan.Core.Emulation
                 return false;
             }
 
-            SpliceWinProtectionRange(BaseAddress, End, NewProt, Protect, Special, Commit: true);
+            SpliceWinProtectionRange(BaseAddress, End, NewProt, Protect, Special, Committed: true);
             return true;
         }
 
@@ -3094,88 +3157,13 @@ namespace Brovan.Core.Emulation
             if (Size == 0)
                 return false;
 
+            // The callers keep the range inside one allocation.
             ulong Start = BaseAddress & ~0xFFFUL;
             ulong End = AlignUp(BaseAddress + Size, PageSize);
-
-            if (!TryFindMemoryRegion(Start, out MemoryRegion Anchor) || !Anchor.IsReserved || WinHelper == null)
+            if (!TryFindMemoryRegion(Start, out MemoryRegion Region) || !Region.IsReserved || !UnmapCommittedRuns(Region.AllocationBase, Start, End))
                 return false;
 
-            ulong AllocationBase = Anchor.AllocationBase;
-            FindWinRegionWindow(Start, End, out int First, out int Last);
-            List<MemoryRegion> Replacement = new List<MemoryRegion>((Last - First) + 2);
-
-            for (int i = First; i < Last; i++)
-            {
-                MemoryRegion Region = _memory[i];
-                if (!Region.IsReserved || Region.AllocationBase != AllocationBase)
-                {
-                    Replacement.Add(Region);
-                    continue;
-                }
-
-                ulong RegionStart = Region.BaseAddress;
-                ulong RegionEnd = GetRangeEnd(Region.BaseAddress, Region.Size);
-                if (RegionEnd <= Start || RegionStart >= End)
-                {
-                    Replacement.Add(Region);
-                    continue;
-                }
-
-                ulong OverlapStart = Math.Max(RegionStart, Start);
-                ulong OverlapEnd = Math.Min(RegionEnd, End);
-                ulong LeftSize = OverlapStart - RegionStart;
-                ulong MidSize = OverlapEnd - OverlapStart;
-                ulong RightSize = RegionEnd - OverlapEnd;
-
-                if (LeftSize > 0)
-                {
-                    MemoryRegion Left = Region;
-                    Left.BaseAddress = RegionStart;
-                    Left.Size = LeftSize;
-                    Left.RequestedSize = LeftSize;
-                    Replacement.Add(Left);
-                }
-
-                if (MidSize > 0)
-                {
-                    if (Region.IsCommitted && IsRegionMapped(OverlapStart, 1) && !_emulator.UnmapMemory(OverlapStart, MidSize))
-                        return false;
-
-                    MemoryProtection AllocationProt = WinHelper.ConvertWinProtectToInternal(Region.AllocationProtect);
-                    Replacement.Add(new MemoryRegion
-                    {
-                        BaseAddress = OverlapStart,
-                        Size = MidSize,
-                        RequestedSize = MidSize,
-                        AllocationBase = Region.AllocationBase,
-                        AllocationProtect = Region.AllocationProtect,
-                        Protect = Region.AllocationProtect,
-                        IsReserved = true,
-                        IsCommitted = false,
-                        IsWriteWatch = Region.IsWriteWatch,
-                        FromPlaceholder = Region.FromPlaceholder,
-                        InitialProtections = AllocationProt,
-                        Protections = MemoryProtection.None,
-                        SpecialProtections = SpecialProtections.None,
-                        Flags = AllocationType.Reserved
-                    });
-                }
-
-                if (RightSize > 0)
-                {
-                    MemoryRegion Right = Region;
-                    Right.BaseAddress = OverlapEnd;
-                    Right.Size = RightSize;
-                    Right.RequestedSize = RightSize;
-                    Replacement.Add(Right);
-                }
-            }
-
-            using (AddressSpace.Change())
-            {
-                _memory.ReplaceRange(First, Last - First, Replacement);
-                MergeAdjacentWinRegions(First - 1, First + Replacement.Count);
-            }
+            SpliceWinProtectionRange(Start, End, MemoryProtection.None, Region.AllocationProtect, SpecialProtections.None, Committed: false);
             return true;
         }
 
@@ -3186,35 +3174,11 @@ namespace Brovan.Core.Emulation
                 !Head.IsReserved || Head.AllocationBase != AllocationBase)
                 return false;
 
-            ulong Start = AllocationBase;
-            ulong End = AllocationBase;
             int Last = First;
+            while (Last + 1 < _memory.Count && _memory[Last + 1].AllocationBase == AllocationBase)
+                Last++;
 
-            for (; Last < _memory.Count && _memory[Last].AllocationBase == AllocationBase; Last++)
-            {
-                MemoryRegion Region = _memory[Last];
-                if (!Region.IsReserved)
-                    continue;
-
-                End = Math.Max(End, Region.BaseAddress + Region.Size);
-                if (Region.IsCommitted && IsRegionMapped(Region.BaseAddress, 1) && !_emulator.UnmapMemory(Region.BaseAddress, Region.Size))
-                    return false;
-            }
-
-            using (AddressSpace.Change())
-            {
-                int Kept = First;
-                for (int i = First; i < Last; i++)
-                {
-                    if (!_memory[i].IsReserved)
-                        _memory[Kept++] = _memory[i];
-                }
-
-                _memory.RemoveRange(Kept, Last - Kept);
-
-                AddFreedRegion(Start, End - Start);
-            }
-            return true;
+            return ReleaseAllocation(AllocationBase, AlignUp(GetRangeEnd(_memory[Last].BaseAddress, _memory[Last].Size), PageSize));
         }
 
         // NT: the part above End becomes an allocation of its own.
@@ -3231,17 +3195,8 @@ namespace Brovan.Core.Emulation
                     return false;
             }
 
-            for (int i = First; i < Last; i++)
-            {
-                MemoryRegion Region = _memory[i];
-                ulong UnmapStart = Math.Max(Region.BaseAddress, Start);
-                ulong UnmapEnd = Math.Min(AlignUp(GetRangeEnd(Region.BaseAddress, Region.Size), PageSize), End);
-                if (Region.IsCommitted && UnmapEnd > UnmapStart && IsRegionMapped(UnmapStart, 1) && !_emulator.UnmapMemory(UnmapStart, UnmapEnd - UnmapStart))
-                {
-                    Utils.LogError($"[ReleaseMemoryRange] Could not unmap 0x{UnmapStart:X}-0x{UnmapEnd:X}.");
-                    return false;
-                }
-            }
+            if (!UnmapCommittedRuns(_memory[First].AllocationBase, Start, End))
+                return false;
 
             using (AddressSpace.Change())
             {
