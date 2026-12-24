@@ -7059,7 +7059,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         public ulong ReadDcSelectedPen(ulong Hdc)
         {
             ulong DcAttr = GetDcAttributeAddress(Hdc);
-            return DcAttr == 0 ? 0 : Emulator.ReadMemoryULong(DcAttr + DcAttrSelectedPenOffset);
+            return DcAttr == 0 ? 0 : Emulator.ReadMemoryUInt(DcAttr + DcAttrSelectedPenOffset);
         }
 
         private const int DcAttrLayoutOffset = 0x6C;
@@ -7241,7 +7241,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         public ulong ReadDcSelectedBrush(ulong Hdc)
         {
             ulong DcAttr = GetDcAttributeAddress(Hdc);
-            return DcAttr == 0 ? 0 : Emulator.ReadMemoryULong(DcAttr + DcAttrSelectedBrushOffset);
+            return DcAttr == 0 ? 0 : Emulator.ReadMemoryUInt(DcAttr + DcAttrSelectedBrushOffset);
         }
 
         public uint ReadDcObjectColor(ulong Hdc, bool Pen)
@@ -7274,7 +7274,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             return GdiHandleTableAddress;
         }
 
-        // A 32 bit gdi32 batches into the native TEB with the same layout.
+        // A 32 bit gdi32 batches into the native TEB with the same layout. It sign-extends the handles, which have 32 bits.
         private const ulong TebGdiBatchOffsetOffset = 0x2F0;
         private const ulong TebGdiBatchHdcOffset = 0x2F8;
         private const ulong TebGdiBatchBufferOffset = 0x300;
@@ -7309,7 +7309,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return;
 
             uint Offset = Emulator.ReadMemoryUInt(Teb + TebGdiBatchOffsetOffset);
-            ulong Hdc = Emulator.ReadMemoryULong(Teb + TebGdiBatchHdcOffset);
+            ulong Hdc = Emulator.ReadMemoryUInt(Teb + TebGdiBatchHdcOffset);
             Emulator._emulator.WriteMemory(Teb + TebGdiBatchCountOffset, 0u, 4);
             Emulator._emulator.WriteMemory(Teb + TebGdiBatchOffsetOffset, Offset & GdiBatchOffsetKeepMask, 4);
             Emulator._emulator.WriteMemory(Teb + TebGdiBatchHdcOffset, 0UL, 8);
@@ -7343,7 +7343,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 case GdiBatchDeleteRegion:
                 case GdiBatchDeleteObject:
                     if (Entry.Length >= 0x10)
-                        Win32kHelper.DeleteGdiObject(Emulator, BinaryPrimitives.ReadUInt64LittleEndian(Entry.Slice(8)));
+                        Win32kHelper.DeleteGdiObject(Emulator, BinaryPrimitives.ReadUInt32LittleEndian(Entry.Slice(8)));
                     return;
             }
 
@@ -7360,7 +7360,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                         {
                             Win32kHelper.PatBltDc(Emulator, Hdc, BinaryPrimitives.ReadInt32LittleEndian(Entry.Slice(4)),
                                 BinaryPrimitives.ReadInt32LittleEndian(Entry.Slice(8)), BinaryPrimitives.ReadInt32LittleEndian(Entry.Slice(12)),
-                                BinaryPrimitives.ReadInt32LittleEndian(Entry.Slice(16)), Rop, BinaryPrimitives.ReadUInt64LittleEndian(Entry.Slice(24)));
+                                BinaryPrimitives.ReadInt32LittleEndian(Entry.Slice(16)), Rop, BinaryPrimitives.ReadUInt32LittleEndian(Entry.Slice(24)));
                         }
                     }
                     return;
@@ -7380,7 +7380,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                             ReadOnlySpan<byte> Rect = Entry.Slice(FirstRect + i * RectSize, RectSize);
                             Win32kHelper.PatBltDc(Emulator, Hdc, BinaryPrimitives.ReadInt32LittleEndian(Rect),
                                 BinaryPrimitives.ReadInt32LittleEndian(Rect.Slice(4)), BinaryPrimitives.ReadInt32LittleEndian(Rect.Slice(8)),
-                                BinaryPrimitives.ReadInt32LittleEndian(Rect.Slice(12)), Rop, BinaryPrimitives.ReadUInt64LittleEndian(Rect.Slice(16)));
+                                BinaryPrimitives.ReadInt32LittleEndian(Rect.Slice(12)), Rop, BinaryPrimitives.ReadUInt32LittleEndian(Rect.Slice(16)));
                         }
                     }
                     return;
@@ -7403,7 +7403,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
                 case GdiBatchSelectFont:
                     if (Entry.Length >= 0x10)
-                        Win32kHelper.SelectFont(Emulator, Hdc, BinaryPrimitives.ReadUInt64LittleEndian(Entry.Slice(8)));
+                        Win32kHelper.SelectFont(Emulator, Hdc, BinaryPrimitives.ReadUInt32LittleEndian(Entry.Slice(8)));
                     return;
             }
         }
