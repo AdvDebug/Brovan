@@ -3522,6 +3522,40 @@ namespace Brovan.Core.Emulation.OS.Windows
             return true;
         }
 
+        // The arguments are those of every NtOpen call on a named object. NT: ObOpenObjectByName.
+        internal NTSTATUS OpenNamedObject<T>(SharedObjectKind? Shared = null, bool TypeIgnoresCase = false) where T : class, IHandleObject
+        {
+            ulong HandlePtr = GetArg(0);
+            AccessMask DesiredAccess = (AccessMask)(uint)GetArg(1);
+            ulong ObjectAttributesPtr = GetArg(2);
+
+            if (!Emulator.IsMemoryRangeMapped(HandlePtr, (uint)PointerSize))
+                return NTSTATUS.STATUS_ACCESS_VIOLATION;
+
+            if (ObjectAttributesPtr == 0)
+                return NTSTATUS.STATUS_INVALID_PARAMETER;
+
+            if (!TryReadObjectAttributesName(ObjectAttributesPtr, out _, out uint Attributes, out _, out string FullName, out NTSTATUS Status))
+                return Status;
+
+            if (string.IsNullOrEmpty(FullName))
+                return NTSTATUS.STATUS_OBJECT_PATH_SYNTAX_BAD;
+
+            if (!TryLookupNameForOpen(FullName, Attributes, out T? Found, out Status, TypeIgnoresCase))
+            {
+                if (Status == NTSTATUS.STATUS_OBJECT_NAME_NOT_FOUND && Shared is SharedObjectKind Kind && SharedObjectClient.Covers(Emulator, FullName))
+                    return SharedObjectClient.CreateOrOpen(Emulator, Kind, FullName, Attributes, SharedDisposition.Open, default, DesiredAccess, HandlePtr);
+
+                if ((Emulator.Settings.Flags & LogFlags.Syscall) != 0)
+                    Emulator.TriggerEventMessage($"[!] No {typeof(T).Name} can be opened as \"{FullName}\": {Status}.", LogFlags.Syscall);
+
+                return Status;
+            }
+
+            WinHandle Handle = OpenObjectHandle(Found, DesiredAccess, NewHandleFlagsOf(Attributes));
+            return PublishNewHandle(HandlePtr, Handle.Handle);
+        }
+
         private IHandleObject? FindDirectoryOrLink(string? FullName)
         {
             return TryGetNamedObjectDirectory(FullName, out _, out _, out IHandleObject? Existing) && Existing is WinSymbolicLink or WinObjectDirectory
