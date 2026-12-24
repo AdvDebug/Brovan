@@ -51,6 +51,19 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             if (Left < 0 || Top < 0 || Left + SourceWidth > Source.Width || Top + SourceHeight > Source.Height)
                 return Win32kHelper.FailWithError(Instance, Win32kHelper.ERROR_INVALID_PARAMETER);
 
+            if (Width == SourceWidth && Height == SourceHeight)
+            {
+                int CutLeft = (int)Left;
+                int CutTop = (int)Top;
+                if (!Win32kHelper.CutToDrawBox(Instance, DestDc, ref X, ref Y, ref Width, ref Height, ref CutLeft, ref CutTop))
+                {
+                    Instance.SetRawSyscallReturn(1);
+                    return NTSTATUS.STATUS_SUCCESS;
+                }
+
+                (Left, Top, SourceWidth, SourceHeight) = (CutLeft, CutTop, Width, Height);
+            }
+
             if (Win32kHelper.WaitsForBlitRoom(Instance, DestDc, SourceWidth, SourceHeight))
                 return NTSTATUS.STATUS_PENDING;
 

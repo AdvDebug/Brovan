@@ -7771,7 +7771,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         }
 
         // Surface coordinates.
-        private void GetDcDrawTarget(ulong Hwnd, ulong Hdc, out int OffsetX, out int OffsetY, out ulong Root, out GdiClipRect[] Clip)
+        internal void GetDcDrawTarget(ulong Hwnd, ulong Hdc, out int OffsetX, out int OffsetY, out ulong Root, out GdiClipRect[] Clip)
         {
             int SurfaceX;
             int SurfaceY;

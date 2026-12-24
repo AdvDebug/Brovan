@@ -3514,6 +3514,24 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 Bottom = (int)(Bottom - SourceTop),
             };
 
+            if (Target.BitsAddress == 0 && DestWidth == SourceWidth && DestHeight == SourceHeight && !MirrorX && !MirrorY
+                && (long)DestX + Inside.Right <= int.MaxValue && (long)DestY + Inside.Bottom <= int.MaxValue)
+            {
+                int CutX = DestX + Inside.Left;
+                int CutY = DestY + Inside.Top;
+                int CutLeft = (int)Left;
+                int CutTop = (int)Top;
+                if (!CutToDrawBox(Instance, Hdc, ref CutX, ref CutY, ref BlockWidth, ref BlockHeight, ref CutLeft, ref CutTop))
+                {
+                    Drawn = TryReadDibBlock(Instance, Hdc, BitsAddress, Header, Usage, BufferRows, 0, 0, 0, 0, Span<uint>.Empty);
+                    return Drawn;
+                }
+
+                (Left, Top) = (CutLeft, CutTop);
+                (Inside.Left, Inside.Top) = (CutX - DestX, CutY - DestY);
+                (Inside.Right, Inside.Bottom) = (Inside.Left + BlockWidth, Inside.Top + BlockHeight);
+            }
+
             if (Target.BitsAddress == 0 && WaitsForBlitRoom(Instance, Hdc, BlockWidth, BlockHeight))
             {
                 Parked = true;
@@ -5465,6 +5483,60 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             return GetHwndFromDc(Instance, Hdc) != 0;
         }
 
+        internal static bool CutToDrawBox(BinaryEmulator Instance, ulong Hdc, ref int X, ref int Y, ref int Width, ref int Height, ref int SourceX, ref int SourceY)
+        {
+            long Left = int.MinValue;
+            long Top = int.MinValue;
+            long Right = int.MaxValue;
+            long Bottom = int.MaxValue;
+            int OffsetX;
+            int OffsetY;
+            GdiClipRect[] Clip;
+            if (GetHwndFromDc(Instance, Hdc) is not 0 and ulong Hwnd)
+            {
+                Instance.WinHelper.GetDcDrawTarget(Hwnd, Hdc, out OffsetX, out OffsetY, out _, out Clip);
+            }
+            else
+            {
+                if (!TryGetDcBitmap(Instance, Hdc, out Win32kBitmap Target))
+                    return true;
+
+                Instance.WinHelper.ReadDcOrigin(Hdc, out OffsetX, out OffsetY);
+                TryGetDcClip(Instance, Hdc, out Clip);
+                (Left, Top, Right, Bottom) = (0, 0, Target.Width, Target.Height);
+            }
+
+            if (Clip != null)
+            {
+                if (Clip.Length == 0)
+                    return false;
+
+                GdiClipRect Box = Clip[0];
+                foreach (GdiClipRect Rect in Clip)
+                {
+                    Box.Left = Math.Min(Box.Left, Rect.Left);
+                    Box.Top = Math.Min(Box.Top, Rect.Top);
+                    Box.Right = Math.Max(Box.Right, Rect.Right);
+                    Box.Bottom = Math.Max(Box.Bottom, Rect.Bottom);
+                }
+
+                (Left, Top) = (Math.Max(Left, Box.Left), Math.Max(Top, Box.Top));
+                (Right, Bottom) = (Math.Min(Right, Box.Right), Math.Min(Bottom, Box.Bottom));
+            }
+
+            Left = Math.Max(Left - OffsetX, X);
+            Top = Math.Max(Top - OffsetY, Y);
+            Right = Math.Min(Right - OffsetX, (long)X + Width);
+            Bottom = Math.Min(Bottom - OffsetY, (long)Y + Height);
+            if (Right <= Left || Bottom <= Top)
+                return false;
+
+            SourceX = unchecked(SourceX + (int)(Left - X));
+            SourceY = unchecked(SourceY + (int)(Top - Y));
+            (X, Y, Width, Height) = ((int)Left, (int)Top, (int)(Right - Left), (int)(Bottom - Top));
+            return true;
+        }
+
         // NT has drawn a blit when the call returns.
         // Call it before any output, because a parked call starts again from the top.
         internal static bool WaitsForBlitRoom(BinaryEmulator Instance, ulong Hdc, int Width, int Height)
@@ -5569,6 +5641,19 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             uint[] Owned = CopyPixelsForGuiThread(Source, Count, out bool Pooled);
             Instance.WinHelper.EnqueueGdiBlit(Hwnd, 0, X, Y, X + Width, Y + Height, Owned, Pooled, SourceWidth, SourceHeight, Rop);
             return true;
+        }
+
+        internal static bool IsDcReadable(BinaryEmulator Instance, ulong Hdc)
+            => TryGetDcBitmap(Instance, Hdc, out Win32kBitmap Source) && CanBlitBitmap(Source) && Instance.IsRegionMapped(Source.BitsAddress, Source.BitsSize);
+
+        internal static NTSTATUS FinishHiddenBlit(BinaryEmulator Instance, ulong SourceDc, uint Rop)
+        {
+            if (RopUsesSource(Rop) && !IsDcReadable(Instance, SourceDc))
+                return FailWithError(Instance, ERROR_INVALID_HANDLE);
+
+            Instance.SetLastWinError(ERROR_SUCCESS);
+            Instance.SetRawSyscallReturn(1);
+            return NTSTATUS.STATUS_SUCCESS;
         }
 
         internal static bool TryReadDcBlock(BinaryEmulator Instance, ulong Hdc, int X, int Y, int Width, int Height, Span<uint> Destination)

@@ -55,6 +55,14 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 return NTSTATUS.STATUS_SUCCESS;
             }
 
+            if (Width == SourceWidth && Height == SourceHeight && !MirrorX && !MirrorY)
+            {
+                if (!Win32kHelper.CutToDrawBox(Instance, DestDc, ref X, ref Y, ref Width, ref Height, ref SourceX, ref SourceY))
+                    return Win32kHelper.FinishHiddenBlit(Instance, SourceDc, Rop);
+
+                (SourceWidth, SourceHeight) = (Width, Height);
+            }
+
             if (!Win32kHelper.TryLocateBlitSource(Instance, SourceDc, ref SourceX, ref SourceY, SourceWidth, SourceHeight, out Win32kBitmap Source,
                 out GdiClipRect Inside))
                 return Win32kHelper.FailWithError(Instance, Win32kHelper.ERROR_INVALID_HANDLE);
