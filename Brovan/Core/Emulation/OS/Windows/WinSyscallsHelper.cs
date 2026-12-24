@@ -12089,6 +12089,13 @@ namespace Brovan.Core.Emulation.OS.Windows
                     TempOnly = false;
                     return true;
                 }
+
+                // Another process deleted the key under it.
+                if (IsVolatile && Volatile.Shadow)
+                {
+                    VolatileRegistryKeys.Remove(NtPath);
+                    TempOnly = false;
+                }
             }
 
             return TempOnly;
@@ -12606,10 +12613,10 @@ namespace Brovan.Core.Emulation.OS.Windows
         internal bool SetRegistryValue(WinRegKey Key, string ValueName, int Type, byte[] Data)
         {
             // A key handle's path is already in its caller's view.
-            return SetRegistryValue(Key.FullPath, ValueName, Type, Data, false);
+            return SetRegistryValue(Key.FullPath, ValueName, Type, Data, false, FromGuest: true);
         }
 
-        private bool SetRegistryValue(string NtPath, string ValueName, int Type, byte[] Data, bool Wow64View)
+        private bool SetRegistryValue(string NtPath, string ValueName, int Type, byte[] Data, bool Wow64View, bool FromGuest = false)
         {
             NtPath = NormalizeNtRegistryPath(NtPath);
             if (string.IsNullOrEmpty(NtPath))
@@ -12621,7 +12628,9 @@ namespace Brovan.Core.Emulation.OS.Windows
             ValueName ??= string.Empty;
             Data ??= Array.Empty<byte>();
 
-            if (VolatileRegistryKeys.TryGetValue(ResolvedPath, out WinVolatileRegKey Volatile))
+            // Over a key on disk, memory holds only the values that Brovan put there. The guest's own go to the disk.
+            if (VolatileRegistryKeys.TryGetValue(ResolvedPath, out WinVolatileRegKey Volatile)
+                && !(FromGuest && Volatile.Shadow && Hive is { Writable: true } && !Volatile.Values.ContainsKey(ValueName)))
             {
                 Volatile.Values[ValueName] = new ValueNode { Name = ValueName, Type = Type, Data = Data };
                 Volatile.DeletedValues?.Remove(ValueName);
