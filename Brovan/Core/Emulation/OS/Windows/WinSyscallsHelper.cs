@@ -12515,7 +12515,8 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (string.IsNullOrEmpty(ParentPath))
                 return false;
 
-            if (!CreateRegistryKeyPath(ParentPath, Volatile, Wow64View, out _))
+            // A parent that is there keeps its own values where they are.
+            if (!RegistryKeyExists(ParentPath, Wow64View, out _, out _, out _, out _) && !CreateRegistryKeyPath(ParentPath, Volatile, Wow64View, out _))
                 return false;
 
             Hive Hive = GetHiveByNtPath(NtPath);
