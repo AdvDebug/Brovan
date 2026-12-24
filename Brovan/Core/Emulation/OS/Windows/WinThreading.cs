@@ -1,3 +1,4 @@
+using System.Buffers.Binary;
 using System.Collections.Generic;
 using Brovan.Core.Emulation.OS.SharedHelpers;
 using static Brovan.Core.Emulation.OS.Windows.WinSysHelper;
@@ -110,6 +111,11 @@ namespace Brovan.Core.Emulation.OS.Windows
         }
 
         public ulong Win32ThreadInfo { get; set; }
+
+        // Null until a hook of this thread is set.
+        internal Win32k.WindowHookChains Hooks;
+        internal Win32k.WindowHookCall RunningHook;
+        internal bool FetchesClientProcedures;
         public ExceptionInformation ExceptionInformation { get; set; }
         public WinWorkerFactory WorkerFactory { get; set; }
         public ulong WorkerFactoryMiniPackets { get; set; }
@@ -517,6 +523,9 @@ namespace Brovan.Core.Emulation.OS.Windows
     // Runs when the callback returns, on the caller's stack. True when it entered another callback.
     public abstract class WinCallbackContinuation
     {
+        // The sender of a received message gets its answer from the continuation, not from the end of this callback.
+        internal virtual bool AnswersSender => false;
+
         internal abstract bool Resume(BinaryEmulator Emulator, ref ulong Value);
     }
 
@@ -547,7 +556,8 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         internal override bool Resume(BinaryEmulator Emulator, ref ulong Value)
         {
-            return Win32k.Win32kHelper.InvokeWindowProc(Emulator, Hwnd, Callback, Message, Data, Value, DeferredSyscallResult: 1);
+            return Win32k.Win32kHelper.InvokeWindowProc(Emulator, Hwnd, Callback, Message, Data, Value, DeferredSyscallResult: 1,
+                Caller: Win32k.Win32kHelper.WindowProcCaller.Dispatch);
         }
     }
 
@@ -572,18 +582,275 @@ namespace Brovan.Core.Emulation.OS.Windows
         private readonly ulong MessagePtr;
         private readonly Win32k.Win32kMessage Message;
         private readonly WindowsThreadState Reader;
+        private readonly uint? PeekFlags;
 
-        internal WinPostedMessageRead(ulong MessagePtr, in Win32k.Win32kMessage Message, WindowsThreadState Reader)
+        internal WinPostedMessageRead(ulong MessagePtr, in Win32k.Win32kMessage Message, WindowsThreadState Reader, uint? PeekFlags)
         {
             this.MessagePtr = MessagePtr;
             this.Message = Message;
             this.Reader = Reader;
+            this.PeekFlags = PeekFlags;
         }
 
         internal override bool Resume(BinaryEmulator Emulator, ref ulong Value)
         {
-            if (!Win32k.Win32kHelper.WriteMessage(Emulator, MessagePtr, Message, Reader))
+            if (!Win32k.Win32kHelper.GiveMessage(Emulator, MessagePtr, Message, Reader, PeekFlags, out bool HookEntered))
                 Brovan.Core.Helpers.Utils.LogError($"[-] win32k: the message buffer at 0x{MessagePtr:X} could not take its message after the window procedure ran.");
+            return HookEntered;
+        }
+    }
+
+    internal sealed class WinHookedRead : WinCallbackContinuation
+    {
+        private readonly ulong MessagePtr;
+        private readonly Win32k.WindowHookEvent Event;
+        private readonly bool Waits;
+
+        internal WinHookedRead(ulong MessagePtr, Win32k.WindowHookEvent Event, bool Waits)
+        {
+            this.MessagePtr = MessagePtr;
+            this.Event = Event;
+            this.Waits = Waits;
+        }
+
+        internal override bool Resume(BinaryEmulator Emulator, ref ulong Value)
+        {
+            if (!Emulator.WriteMemory(MessagePtr, Event.Data))
+            {
+                Emulator.SetLastWinError(Win32k.Win32kHelper.ERROR_NOACCESS);
+                Value = 0;
+                return false;
+            }
+
+            uint Message = BinaryPrimitives.ReadUInt32LittleEndian(Event.Data.AsSpan(Emulator.WinHelper.PointerSize));
+            Value = Waits && Message == Win32k.Win32kHelper.WM_QUIT ? 0UL : 1UL;
+            return false;
+        }
+    }
+
+    // What a WH_CBT hook has to do with a step of the kernel. Told of it, the hook cannot refuse it.
+    internal enum WinHookConsent
+    {
+        Ask,
+        Tell,
+        Given,
+    }
+
+    internal enum WinHookedStepKind : byte
+    {
+        None,
+        Activate,
+        Focus,
+        GiveFocus,
+        TellActivation,
+        TellFocus,
+    }
+
+    internal sealed class WinHookedStep : WinCallbackContinuation
+    {
+        private readonly WinHookedStepKind Kind;
+        private readonly ulong Hwnd;
+        private readonly ulong Target;
+
+        internal WinHookedStep(WinHookedStepKind Kind, ulong Hwnd, ulong Target)
+        {
+            this.Kind = Kind;
+            this.Hwnd = Hwnd;
+            this.Target = Target;
+        }
+
+        // A window procedure that ran since the step was queued can have moved the activation or the focus.
+        private bool IsOvertaken(WinSysHelper Helper)
+        {
+            switch (Kind)
+            {
+                case WinHookedStepKind.Activate:
+                    return Helper.ActiveWindow == Target;
+
+                case WinHookedStepKind.Focus when Target == 0:
+                    return Helper.FocusWindow != Hwnd;
+
+                case WinHookedStepKind.Focus:
+                    return Helper.ActiveWindow != Target || RootOf(Helper, Helper.FocusWindow) == Target;
+
+                case WinHookedStepKind.GiveFocus:
+                    return RootOf(Helper, Target) != Helper.ActiveWindow;
+
+                default:
+                    return false;
+            }
+        }
+
+        private static ulong RootOf(WinSysHelper Helper, ulong Hwnd) => Helper.GetRootWindow(Helper.GetWindow(Hwnd))?.Hwnd ?? 0;
+
+        internal bool Begin(BinaryEmulator Emulator, in Win32k.WindowHookFrame Frame)
+        {
+            WinSysHelper Helper = Emulator.WinHelper;
+            if (IsOvertaken(Helper))
+                return false;
+
+            bool Entered = false;
+            switch (Kind)
+            {
+                case WinHookedStepKind.Activate:
+                case WinHookedStepKind.TellActivation:
+                    Entered = Helper.Hooks.AskActivation(Target, this, Frame);
+                    break;
+
+                case WinHookedStepKind.Focus:
+                case WinHookedStepKind.TellFocus:
+                    Entered = Helper.Hooks.Ask(Win32k.WindowHooks.HcbtSetFocus, Target, Kind == WinHookedStepKind.Focus ? Helper.FocusWindow : 0, this, Frame);
+                    break;
+            }
+
+            if (!Entered)
+                Run(Emulator);
+
+            return Entered;
+        }
+
+        internal override bool Resume(BinaryEmulator Emulator, ref ulong Value)
+        {
+            if (Value == 0)
+                Run(Emulator);
+
+            return false;
+        }
+
+        private void Run(BinaryEmulator Emulator)
+        {
+            WinWindow Window = Emulator.WinHelper.GetWindow(Target);
+            if ((Window == null && Target != 0) || IsOvertaken(Emulator.WinHelper))
+                return;
+
+            if (Kind == WinHookedStepKind.Activate)
+                Win32k.Win32kHelper.ActivateWindow(Emulator, Window, FromHost: false, WinHookConsent.Given);
+            else if (Kind is WinHookedStepKind.Focus or WinHookedStepKind.GiveFocus)
+                Win32k.Win32kHelper.MoveFocus(Emulator, Target, FromHost: false);
+        }
+    }
+
+    // NT: xxxSetFocus asks for the focus first, then for the activation.
+    internal sealed class WinFocusRequest : WinCallbackContinuation
+    {
+        private readonly ulong Hwnd;
+        private bool AsksActivation;
+
+        internal WinFocusRequest(ulong Hwnd)
+        {
+            this.Hwnd = Hwnd;
+        }
+
+        internal bool Begin(BinaryEmulator Emulator)
+        {
+            return Hwnd != Emulator.WinHelper.FocusWindow
+                && Emulator.WinHelper.Hooks.Ask(Win32k.WindowHooks.HcbtSetFocus, Hwnd, Emulator.WinHelper.FocusWindow, this);
+        }
+
+        internal override bool Resume(BinaryEmulator Emulator, ref ulong Value)
+        {
+            WinWindow Window = Emulator.WinHelper.GetWindow(Hwnd);
+            bool Refused = Value != 0;
+            Value = 0;
+            if (Hwnd != 0 && (Refused || Window == null))
+            {
+                Emulator.SetLastWinError(Window == null ? Win32k.Win32kHelper.ERROR_INVALID_WINDOW_HANDLE
+                    : AsksActivation ? Win32k.Win32kHelper.ERROR_INVALID_PARAMETER : Win32k.Win32kHelper.ERROR_ACCESS_DENIED);
+                return false;
+            }
+
+            if (Refused)
+                return false;
+
+            if (!AsksActivation && Win32k.Win32kHelper.NeedsActivation(Emulator, Window, out WinWindow Root))
+            {
+                AsksActivation = true;
+                if (Emulator.WinHelper.Hooks.AskActivation(Root.Hwnd, this))
+                    return true;
+            }
+
+            Value = Win32k.Win32kHelper.TakeFocus(Emulator, Window, Asked: true);
+            return false;
+        }
+    }
+
+    internal sealed class WinHookedSystemCommand : WinCallbackContinuation
+    {
+        private readonly ulong Hwnd;
+        private readonly uint Command;
+        private readonly ulong LParam;
+
+        internal WinHookedSystemCommand(ulong Hwnd, uint Command, ulong LParam)
+        {
+            this.Hwnd = Hwnd;
+            this.Command = Command;
+            this.LParam = LParam;
+        }
+
+        internal override bool Resume(BinaryEmulator Emulator, ref ulong Value)
+        {
+            WinWindow Window = Value == 0 ? Emulator.WinHelper.GetWindow(Hwnd) : null;
+            bool Deferred = false;
+            Value = 0;
+            if (Window != null)
+                Win32k.Win32kHelper.RunSystemCommand(Emulator, Window, Command, LParam, Asked: true, out Deferred);
+
+            return Deferred;
+        }
+    }
+
+    internal sealed class WinHookedShow : WinCallbackContinuation
+    {
+        private readonly ulong Hwnd;
+        private readonly uint Command;
+        private readonly ulong Result;
+
+        internal WinHookedShow(ulong Hwnd, uint Command, ulong Result)
+        {
+            this.Hwnd = Hwnd;
+            this.Command = Command;
+            this.Result = Result;
+        }
+
+        internal override bool Resume(BinaryEmulator Emulator, ref ulong Value)
+        {
+            WinWindow Window = Value == 0 ? Emulator.WinHelper.GetWindow(Hwnd) : null;
+            Value = Result;
+            return Window != null && Win32k.NtUserShowWindow.Show(Emulator, Window, Command, Result, Asked: true);
+        }
+    }
+
+    // NT: xxxCallMsgFilter. The WH_MSGFILTER hooks see what no WH_SYSMSGFILTER hook took.
+    internal sealed class WinMessageFilter : WinCallbackContinuation
+    {
+        private readonly Win32k.WindowHookEvent Event;
+
+        internal WinMessageFilter(Win32k.WindowHookEvent Event)
+        {
+            this.Event = Event;
+        }
+
+        internal bool Begin(BinaryEmulator Emulator)
+        {
+            Event.Kind = Win32k.WindowHookKind.SystemMessageFilter;
+            return Emulator.WinHelper.Hooks.Call(Event, this) || CallOwn(Emulator);
+        }
+
+        private bool CallOwn(BinaryEmulator Emulator)
+        {
+            Event.Kind = Win32k.WindowHookKind.MessageFilter;
+            return Emulator.WinHelper.Hooks.Call(Event, this);
+        }
+
+        internal override bool Resume(BinaryEmulator Emulator, ref ulong Value)
+        {
+            if (Event.Kind == Win32k.WindowHookKind.MessageFilter)
+                return false;
+
+            if (Value == 0)
+                return CallOwn(Emulator);
+
+            Value = 1;
             return false;
         }
     }
@@ -675,6 +942,19 @@ namespace Brovan.Core.Emulation.OS.Windows
         public WinWindowCreationStep Step;
         public ulong CalculatedClient;
 
+        // What the caller gave. The window takes them after the hooks, which see them and can change the place.
+        internal WinWindowClass Class;
+        internal ulong Parent;
+        internal ulong Owner;
+        internal ulong Menu;
+        internal bool Named;
+        internal uint Style;
+        internal int X;
+        internal int Y;
+        internal int Width;
+        internal int Height;
+        internal Win32k.WindowHookEvent Question;
+
         internal override bool Resume(BinaryEmulator Emulator, ref ulong Value)
         {
             return Emulator.WinHelper.ContinueWindowCreation(this, Value, out Value);
@@ -762,11 +1042,14 @@ namespace Brovan.Core.Emulation.OS.Windows
         public int Next;
         public ulong PendingRelease;
 
+        internal bool Asks;
+
         // The clipboard owner that was sent WM_RENDERALLFORMATS, before its WM_DESTROY.
         public ulong RenderedAll;
 
         internal override bool Resume(BinaryEmulator Emulator, ref ulong Value)
         {
+            Emulator.WinHelper.TakeDestructionAnswer(this, Value);
             if (Emulator.WinHelper.RunWindowDestruction(this))
                 return true;
 
@@ -781,11 +1064,15 @@ namespace Brovan.Core.Emulation.OS.Windows
         public readonly uint Message;
         public readonly bool Root;
 
-        public WinWindowDestructionStep(ulong Hwnd, uint Message, bool Root)
+        // Of a question to the hooks, which has no message.
+        internal readonly int Depth;
+
+        public WinWindowDestructionStep(ulong Hwnd, uint Message, bool Root, int Depth = 0)
         {
             this.Hwnd = Hwnd;
             this.Message = Message;
             this.Root = Root;
+            this.Depth = Depth;
         }
     }
 
@@ -797,6 +1084,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         Size,
         Move,
         LoadMenu,
+        Hook,
     }
 
     public static class WinEmulatedThread

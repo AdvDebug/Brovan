@@ -39,7 +39,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         }
 
         // True while a window procedure runs. The syscall then returns Result.
-        internal static bool Show(BinaryEmulator Instance, WinWindow Window, uint Command, ulong Result)
+        internal static bool Show(BinaryEmulator Instance, WinWindow Window, uint Command, ulong Result, bool Asked = false)
         {
             bool WasVisible = Window.Visible;
             bool WasMinimized = Window.Minimized;
@@ -58,6 +58,9 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 || (Normal && (Command == SW_SHOWNORMAL || Command == SW_SHOWNOACTIVATE || Command == SW_RESTORE || Command == SW_SHOWDEFAULT));
             if (KeepsState && Win32kHelper.IsOwnedByCurrentThread(Instance, Window))
                 return ShowByPosition(Instance, Window, Command, Result);
+
+            if (!Asked && !KeepsState && Instance.WinHelper.Hooks.Ask(WindowHooks.HcbtMinMax, Window.Hwnd, Command, new WinHookedShow(Window.Hwnd, Command, Result)))
+                return true;
 
             Win32kHelper.GetClientRect(Instance, Window, out int OldClientX, out int OldClientY, out int OldClientWidth, out int OldClientHeight);
             WindowPlace? NormalPlace = Window.NormalPlace;

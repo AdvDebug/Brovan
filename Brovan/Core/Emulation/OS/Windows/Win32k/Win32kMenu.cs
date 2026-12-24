@@ -172,7 +172,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
         private static MenuState GetState(BinaryEmulator Instance) => States.GetValue(Instance, static _ => new MenuState());
 
-        private static WinMenu Get(BinaryEmulator Instance, ulong Handle)
+        internal static WinMenu Get(BinaryEmulator Instance, ulong Handle)
         {
             if (!Instance.WinHelper.TryGetUserHandleIndex(Handle, WinSysHelper.UserHandleTypeMenu, out ushort Index))
                 return null;

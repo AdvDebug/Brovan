@@ -694,6 +694,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             WinEmulatedThread.TryGetState(Thread)?.DropHostWork();
             Clipboard?.ThreadEnded(Thread.ThreadId);
+            Hooks.ThreadEnded(Thread);
             Win32kHelper.DropSendsTo(Emulator, Thread.ThreadId);
             Win32kHelper.DropThreadMessages(Emulator, Thread.ThreadId, DestroyThreadWindows(Thread.ThreadId));
             Win32kHelper.DropSendsFrom(Emulator, Thread);
@@ -3665,8 +3666,13 @@ namespace Brovan.Core.Emulation.OS.Windows
         private const ulong Win32ClientInfoX64CompatFlags2Offset = 0x18;
         private const ulong Win32ClientInfoX86CompatFlags2Offset = 0x10;
         private const uint CompatFlags2OldFrameMetrics = 0x20000000;
+        private const uint ClientInfoFromOtherThread = 0x10;
         private const int Win32ClientInfoDesktopSlot = 4;
+        private const int Win32ClientInfoNextHookSlot = 6;
+        private const int Win32ClientInfoHookFlagsSlot = 7;
+        private const int Win32ClientInfoSendResultSlot = 13;
         private const ulong UserDeskInfoWindowOffset = 0x08;
+        private const ulong UserDeskInfoHooksOffset = 0x10;
         private const ulong UserDeskInfoFlagsOffset = 0x40;
         private const uint DeskInfoComposited = 0x1;
         private const int Win32ClientInfoActiveWindowSlot = 8;
@@ -3858,6 +3864,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         private const uint DefaultDisplayFrequency = 60;
         private uint PrimaryDisplayFrequency;
         internal Win32kClipboard Clipboard;
+        internal readonly WindowHooks Hooks;
 
         // A null handle names it. The session has one, but keys of two processes never meet.
         internal readonly WinKeyedEvent SystemKeyedEvent = new WinKeyedEvent { Name = "SystemKeyedEvent" };
@@ -3865,6 +3872,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         internal const byte UserHandleTypeWindow = 1;
         internal const byte UserHandleTypeMenu = 2;
         internal const byte UserHandleTypeCursor = 3;
+        internal const byte UserHandleTypeHook = 5;
         private const byte UserHandleTypeCallProc = 7;
         internal const byte UserHandleTypeAccelerator = 8;
         private const byte UserHandleTypeMonitor = 0xC;
@@ -3896,6 +3904,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             HandleManager = new HandleManager(Emulator);
             HostJobs = new HostJobs(Emulator.WakeSignal);
             RemoteThreads = new RemoteThreads(Emulator);
+            Hooks = new WindowHooks(Emulator);
             SyntheticVolumeGuid = Guid.NewGuid().ToString("D").ToLowerInvariant();
             SyntheticVolumeGuidSymbolicLink = $"\\??\\Volume{{{SyntheticVolumeGuid}}}";
             SyntheticVolumeWin32GuidPath = $"\\\\?\\Volume{{{SyntheticVolumeGuid}}}\\";
@@ -5490,6 +5499,29 @@ namespace Brovan.Core.Emulation.OS.Windows
                 : Emulator.ReadMemoryUInt(Table + (ulong)Index * 4);
         }
 
+        private bool? UserCallbacksKnown;
+        private static ReadOnlySpan<byte> SharedTextCallbacks => new byte[] { 52, 55, 90, 91, 97 };
+
+        // win32k numbers the callbacks and user32 lays out the table. In every version seen these entries share one procedure or two,
+        // and they lie on both sides of the numbers from 40 to 49 and of 76.
+        internal bool AreUserCallbacksKnown()
+        {
+            if (UserCallbacksKnown is bool Known)
+                return Known;
+
+            ulong Shared = GetKernelCallbackEntry(6);
+            ulong Text = GetKernelCallbackEntry(51);
+            if (Shared == 0 || Text == 0)
+                return false;
+
+            Known = Shared == GetKernelCallbackEntry(96);
+            foreach (byte Index in SharedTextCallbacks)
+                Known &= Text == GetKernelCallbackEntry(Index);
+
+            UserCallbacksKnown = Known;
+            return Known;
+        }
+
         // Wow64KiUserCallbackDispatcher builds this frame. It holds the interrupted EIP, the API index, the buffer, its
         // length, a registration record and the old ESP.
         private const int UserCallbackFrameSize32 = 0x1C;
@@ -5577,7 +5609,8 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         /// <param name="ArgumentBuffer">Must lie in a frame that <see cref="TryMapUserCallbackFrame"/> accepted.</param>
         internal bool EnterUserCallback(ulong Callback, uint CallbackIndex, ulong ArgumentBuffer, WinCallbackContinuation Continuation = null,
-            ulong SyscallRetryRip = 0, ulong? DeferredSyscallResult = null, WinSentMessageReply ReceivedSend = null, WinWindow Window = null)
+            ulong SyscallRetryRip = 0, ulong? DeferredSyscallResult = null, WinSentMessageReply ReceivedSend = null, WinWindow Window = null,
+            uint? DpiContext = null)
         {
             EmulatedThread Thread = Emulator.CurrentThread;
             if (Thread == null || Callback == 0)
@@ -5629,7 +5662,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             }
 
             WindowsThreadState State = WinEmulatedThread.GetState(Thread);
-            Frame.DpiContext = Win32kDpi.EnterWindowContext(Emulator, State, Window);
+            Frame.DpiContext = Win32kDpi.EnterCallbackContext(Emulator, State, Window?.DpiContext ?? DpiContext);
             State.UserCallbackFrames.Push(Frame);
             ResumeAt(Callback);
             Emulator.SuppressSyscallStatusWrite = true;
@@ -5647,51 +5680,73 @@ namespace Brovan.Core.Emulation.OS.Windows
         private ulong ClientPfnScratch;
         private bool ClientPfnFetched;
         private const int ClientPfnScratchSize = 0x18;
+        private ulong ClientPfnAnsi;
+        private ulong ClientPfnUnicode;
 
         // Windows has csrss fetch the client procedure tables. Brovan has no csrss, so the first thread that
         // needs them makes the call and repeats its own syscall. True means return at once and run again.
-        // The tables hold 64-bit user32 procedures, which a 32-bit guest does not have.
         public bool BeginClientPfnFetch()
         {
-            if (ClientPfnFetched || PointerSize != 8)
+            if (ClientPfnFetched || WinEmulatedThread.TryGetState(Emulator.CurrentThread) is not { } State)
                 return false;
 
-            if (ClientPfnScratch != 0)
+            if (State.FetchesClientProcedures)
             {
+                State.FetchesClientProcedures = false;
                 ClientPfnFetched = true;
                 PublishClientPfnArrays(
-                    Emulator.ReadMemoryULong(ClientPfnScratch),
-                    Emulator.ReadMemoryULong(ClientPfnScratch + 8),
-                    Emulator.ReadMemoryULong(ClientPfnScratch + 16));
+                    ReadPointer(ClientPfnScratch),
+                    ReadPointer(ClientPfnScratch + (ulong)PointerSize),
+                    ReadPointer(ClientPfnScratch + 2 * (ulong)PointerSize));
                 return false;
             }
 
             WinModule Ntdll = WinModules.FirstOrDefault(m => m != null && m.Name != null && m.Name.Equals("ntdll.dll", StringComparison.OrdinalIgnoreCase));
             ulong Retrieve = Ntdll == null ? 0 : GetExportAddress(Ntdll, "RtlRetrieveNtUserPfn");
-            ulong Scratch = Retrieve == 0 ? 0 : Emulator.MapUniqueAddress(ClientPfnScratchSize, MemoryProtection.ReadWrite);
-            if (Scratch == 0 || !WriteZeroMemory(Scratch, ClientPfnScratchSize))
+            ulong Scratch = ClientPfnScratch;
+            if (Scratch == 0 && Retrieve != 0)
+            {
+                Scratch = Emulator.MapUniqueAddress(ClientPfnScratchSize, MemoryProtection.ReadWrite);
+                if (Scratch != 0 && !WriteZeroMemory(Scratch, ClientPfnScratchSize))
+                    Scratch = 0;
+            }
+
+            if (Scratch == 0)
             {
                 ClientPfnFetched = true;
                 return false;
             }
 
             ClientPfnScratch = Scratch;
-            if (BeginGuestCall(Retrieve, Scratch, Scratch + 8, Scratch + 16, 0, 0, Emulator.ReadRegister(Emulator.IPRegister)))
+            State.FetchesClientProcedures = true;
+            if (BeginGuestCall(Retrieve, Scratch, Scratch + (ulong)PointerSize, Scratch + 2 * (ulong)PointerSize, 0, 0, GetSyscallRip()))
                 return true;
 
+            State.FetchesClientProcedures = false;
             ClientPfnFetched = true;
             return false;
         }
 
         public void PublishClientPfnArrays(ulong Ansi, ulong Unicode, ulong Worker)
         {
-            ulong ServerInfo = EnsureUserServerInfo();
+            ClientPfnAnsi = Ansi;
+            ClientPfnUnicode = Unicode;
+
+            // The shared tables hold 64-bit procedures, which a 32-bit guest does not have.
+            ulong ServerInfo = PointerSize == 8 ? EnsureUserServerInfo() : 0;
             if (ServerInfo == 0 || Unicode == 0)
                 return;
 
             CopyGuestBytes(Ansi, ServerInfo + UserServerInfoClientProcsAnsiOffset, ClientPfnTableBytes);
             CopyGuestBytes(Unicode, ServerInfo + UserServerInfoClientProcsUnicodeOffset, ClientPfnTableBytes);
             CopyGuestBytes(Worker, ServerInfo + UserServerInfoClientProcsWorkerOffset, ClientPfnWorkerBytes);
+        }
+
+        // The entries are 8 bytes in both widths.
+        internal ulong GetClientProcedure(int Index, bool Ansi)
+        {
+            ulong Table = Ansi ? ClientPfnAnsi : ClientPfnUnicode;
+            return Table != 0 && TryReadPointer(Table + (ulong)Index * 8, out ulong Procedure) ? Procedure : 0;
         }
 
         public ushort GetWindowClassFunctionId(WinWindow Window)
@@ -5988,13 +6043,14 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return false;
 
             if (Frame.DpiContext is uint Previous)
-                Win32kDpi.LeaveWindowContext(Emulator, State, Previous);
+                Win32kDpi.LeaveCallbackContext(Emulator, State, Previous);
 
             ulong ResultValue = 0;
             if (ResultAddress != 0 && ResultLength >= (uint)PointerSize)
                 TryReadPointer(ResultAddress, out ResultValue);
 
-            Frame.ReceivedSend?.EndDelivery(Emulator, ResultValue);
+            if (Frame.Continuation is not { AnswersSender: true })
+                Frame.ReceivedSend?.EndDelivery(Emulator, ResultValue);
 
             if (PointerSize == 4)
                 RestoreUserCallbackContext32(Thread, Frame);
@@ -6051,6 +6107,64 @@ namespace Brovan.Core.Emulation.OS.Windows
             Emulator.SuppressSyscallStatusWrite = true;
         }
 
+        internal bool BeginWindowCreation(WinWindow Window, WinWindowCreation Creation)
+        {
+            if (Hooks.Watches(WindowHookKind.Cbt))
+            {
+                RegisterWindow(Window);
+                if (Win32kHelper.AskWindowCreation(Emulator, Window, Creation))
+                    return true;
+            }
+
+            return PlaceNewWindow(Window, Creation);
+        }
+
+        private bool PlaceNewWindow(WinWindow Window, WinWindowCreation Creation)
+        {
+            Win32kHelper.ResolveDefaultPlacement(Emulator, Window.Style, Window.DpiContext, ref Creation.X, ref Creation.Y, ref Creation.Width, ref Creation.Height);
+
+            // NT ConstrainWindowSIZERECT.
+            Window.X = Math.Clamp(Creation.X, short.MinValue, short.MaxValue);
+            Window.Y = Math.Clamp(Creation.Y, short.MinValue, short.MaxValue);
+            Window.Width = (uint)Math.Clamp(Creation.Width, 0, ushort.MaxValue);
+            Window.Height = (uint)Math.Clamp(Creation.Height, 0, ushort.MaxValue);
+            Window.OwnerHwnd = Creation.Owner;
+
+            // NT adds this style itself, and the CREATESTRUCT does not show it.
+            if (Win32kHelper.IsChild(Window))
+                Window.MenuHandle = Creation.Menu;
+            else
+                Window.Style |= Win32kHelper.WindowStyleClipSiblings;
+
+            if ((Creation.Style & Win32kHelper.WindowStyleVisible) != 0)
+                Win32kHelper.SetVisible(Window, true);
+
+            if (WinWindows.ContainsKey(Window.Hwnd))
+                ShowNewWindow(Window);
+            else
+                RegisterWindow(Window);
+
+            // NT: a child goes below its siblings, whatever the hook asked for.
+            if (Creation.Question is { InsertAfter: not 0 } Answer && Window.ParentHwnd == 0)
+                UpdateWindowZOrder(Window.Hwnd, Answer.InsertAfter);
+
+            if (!Win32kHelper.IsChild(Window))
+            {
+                WinMenu Bar = Win32kMenu.Get(Emulator, Creation.Menu);
+                if (Bar != null)
+                {
+                    Window.MenuBarStale = true;
+                    Win32kMenu.LockWindowMenu(Emulator, Window, Bar, System: false);
+                }
+                else if (Win32kMenu.BeginLoadClassMenu(Emulator, Creation.Class, Creation))
+                {
+                    return true;
+                }
+            }
+
+            return Win32kHelper.SendWindowCreateMessage(Emulator, Window, Win32kHelper.WM_NCCREATE, Creation);
+        }
+
         // A window procedure refuses the window with FALSE from WM_NCCREATE or -1 from WM_CREATE, and the
         // caller gets NULL.
         internal bool ContinueWindowCreation(WinWindowCreation Creation, ulong Answer, out ulong Result)
@@ -6062,6 +6176,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             // WOW64 sign-extends an x86 -1 before xxxCreateWindowEx compares it (whcbfnINLPCREATESTRUCT).
             bool Refused = Creation.Step switch
             {
+                WinWindowCreationStep.Hook => Answer != 0,
                 WinWindowCreationStep.NonClientCreate => Answer == 0,
                 WinWindowCreationStep.Create => (long)Answer == -1 || (PointerSize == 4 && Answer == uint.MaxValue),
                 _ => false,
@@ -6071,14 +6186,26 @@ namespace Brovan.Core.Emulation.OS.Windows
             {
                 Result = 0;
                 if (Window == null)
-                    return false;
+                {
+                    if (Creation.Step == WinWindowCreationStep.Hook)
+                        Emulator.SetLastWinError(Win32kHelper.ERROR_INVALID_PARAMETER);
 
-                return Creation.Step == WinWindowCreationStep.NonClientCreate
+                    return false;
+                }
+
+                return Creation.Step is WinWindowCreationStep.NonClientCreate or WinWindowCreationStep.Hook
                     ? BeginWindowFree(Window)
                     : BeginWindowDestruction(Window, 0);
             }
 
             Result = Creation.Hwnd;
+
+            if (Creation.Step == WinWindowCreationStep.Hook)
+            {
+                Win32kHelper.TakeHookedPlace(Creation, PointerSize);
+                Creation.Step = WinWindowCreationStep.NonClientCreate;
+                return PlaceNewWindow(Window, Creation);
+            }
 
             if (Creation.Step == WinWindowCreationStep.LoadMenu)
             {
@@ -8428,6 +8555,41 @@ namespace Brovan.Core.Emulation.OS.Windows
             }
         }
 
+        // NT: fsHooks of the thread and of its desktop. user32 enters the kernel for a hook only when one of them has its bit.
+        internal void PublishThreadHooks(WindowsThreadState State, uint Flags)
+        {
+            WriteWin32ClientInfoDword(State, (ulong)Win32ClientInfoHookFlagsSlot * 8UL, (ulong)Win32ClientInfoHookFlagsSlot * 4UL, Flags);
+        }
+
+        internal void PublishDesktopHooks(uint Flags)
+        {
+            ulong Desktop = EnsureUserClientDesktop();
+            if (Desktop != 0)
+                Emulator._emulator.WriteMemory(Desktop + UserDeskInfoHooksOffset, Flags, 4);
+        }
+
+        // CallNextHookEx asks the kernel only while this names a hook.
+        internal void PublishRunningHook(WindowsThreadState State, ulong Next)
+        {
+            WriteWin32ClientInfoSlot(State, Win32ClientInfoNextHookSlot, Next);
+        }
+
+        internal void PublishSendHook(WindowsThreadState State, bool FromOtherThread, ulong Result)
+        {
+            uint Flags = Emulator.ReadMemoryUInt(NativeClientInfo(State)) & ~ClientInfoFromOtherThread;
+            WriteWin32ClientInfoDword(State, 0, 0, FromOtherThread ? Flags | ClientInfoFromOtherThread : Flags);
+            WriteWin32ClientInfoSlot(State, Win32ClientInfoSendResultSlot, Result);
+        }
+
+        internal void ReadSendHook(WindowsThreadState State, out bool FromOtherThread, out ulong Result)
+        {
+            ulong ClientInfo = NativeClientInfo(State);
+            FromOtherThread = (Emulator.ReadMemoryUInt(ClientInfo) & ClientInfoFromOtherThread) != 0;
+            Result = Emulator.ReadMemoryULong(ClientInfo + (ulong)Win32ClientInfoSendResultSlot * 8UL);
+        }
+
+        private static ulong NativeClientInfo(WindowsThreadState State) => (State.NativeTeb != 0 ? State.NativeTeb : State.Teb) + Win32ClientInfoX64Base;
+
         // NT: CoreMessaging keeps its tagCoreMessagingTebEntry block in this CLIENTINFO slot of the x64 TEB.
         internal ulong ReadCoreMessagingTebEntry(WindowsThreadState State)
         {
@@ -8968,6 +9130,27 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         internal bool IsDesktopWindow(ulong Hwnd) => Hwnd != 0 && Hwnd == DesktopRoot?.Hwnd;
 
+        // A thread that the guest can name and that runs in no thread of this process.
+        internal bool IsForeignThread(uint ThreadId)
+        {
+            if (IsTaskbarThread(ThreadId) || ThreadId == DesktopRoot?.OwnerThreadId || RemoteThreads.Knows(ThreadId))
+                return true;
+
+            foreach (WinProcess Process in WinProcesses)
+            {
+                if (Process.MainThreadId == ThreadId && !IsOwnProcess(Process))
+                    return true;
+            }
+
+            foreach ((_, MemberProcess Member) in GetSessionMembers())
+            {
+                if (Member.MainThreadId == ThreadId)
+                    return true;
+            }
+
+            return false;
+        }
+
         internal bool IsTaskbarThread(uint ThreadId) => ThreadId != 0 && ThreadId == TaskbarWindow?.OwnerThreadId;
 
         internal bool IsTaskbarWindow(ulong Hwnd) => Hwnd != 0 && Hwnd == TaskbarWindow?.Hwnd;
@@ -9429,21 +9612,6 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         private readonly Dictionary<string, ushort> RegisteredMessageAtoms = new(StringComparer.OrdinalIgnoreCase);
         private readonly Dictionary<ushort, string> RegisteredMessageNames = new();
-        private readonly Dictionary<ulong, (int HookId, ulong HookProc)> WindowsHooks = new();
-        private ulong NextWindowsHook = 0x1F0000;
-
-        public ulong RegisterWindowsHook(int HookId, ulong HookProc)
-        {
-            ulong Hook = NextWindowsHook;
-            NextWindowsHook += 4;
-            WindowsHooks[Hook] = (HookId, HookProc);
-            return Hook;
-        }
-
-        public bool UnregisterWindowsHook(ulong Hook)
-        {
-            return WindowsHooks.Remove(Hook);
-        }
 
         public void UnregisterWindowClass(WinWindowClass WindowClass)
         {
@@ -10539,6 +10707,11 @@ namespace Brovan.Core.Emulation.OS.Windows
                 LinkTopLevelWindow(Window);
             }
 
+            ShowNewWindow(Window);
+        }
+
+        private void ShowNewWindow(WinWindow Window)
+        {
             if (Window.Visible && Window.ParentHwnd == 0)
                 SetThreadWindowContext(Window);
 
@@ -10630,6 +10803,14 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (Depth >= MaxWindowAncestorDepth || !Destruction.Planned.Add(Window.Hwnd))
                 return;
 
+            if (Destruction.ExitingThreadId == 0 && Hooks.Watches(WindowHookKind.Cbt))
+                Destruction.Steps.Add(new WinWindowDestructionStep(Window.Hwnd, 0, false, Depth));
+            else
+                PlanAcceptedDestruction(Destruction, Window, Depth);
+        }
+
+        private void PlanAcceptedDestruction(WinWindowDestruction Destruction, WinWindow Window, int Depth)
+        {
             if ((Window.Style & Win32kHelper.WindowStyleChild) == 0)
             {
                 uint ThreadId = Destruction.ExitingThreadId != 0 ? Destruction.ExitingThreadId : Emulator.CurrentThread?.ThreadId ?? 0;
@@ -10642,20 +10823,49 @@ namespace Brovan.Core.Emulation.OS.Windows
 
                     // NT keeps another thread's window alive and clears its owner.
                     if (Win32kHelper.OwnedByThread(Owned, ThreadId))
-                    {
                         PlanWindowDestruction(Destruction, Owned, Depth + 1);
-                    }
                     else
-                    {
-                        Owned.OwnerHwnd = 0;
-                        MaterializeUserWindow(Owned);
-                    }
+                        ClearOwner(Owned);
                 }
             }
 
             Destruction.Steps.Add(new WinWindowDestructionStep(Window.Hwnd, Win32kHelper.WM_DESTROY, true));
             PlanTreeDestroyMessages(Destruction, Window, Depth);
             PlanTreeNonClientDestroyMessages(Destruction, Window, Depth);
+        }
+
+        private void ClearOwner(WinWindow Window)
+        {
+            Window.OwnerHwnd = 0;
+            MaterializeUserWindow(Window);
+        }
+
+        // NT: a refused DestroyWindow returns FALSE. An owned window that a hook keeps loses its owner.
+        internal void TakeDestructionAnswer(WinWindowDestruction Destruction, ulong Answer)
+        {
+            if (!Destruction.Asks)
+                return;
+
+            Destruction.Asks = false;
+            WinWindowDestructionStep Step = Destruction.Steps[Destruction.Next - 1];
+            if (!WinWindows.TryGetValue(Step.Hwnd, out WinWindow Window))
+                return;
+
+            if (Answer == 0)
+                AcceptDestruction(Destruction, Window, Step.Depth);
+            else if (Step.Depth == 0)
+                Destruction.Result = 0;
+            else
+                ClearOwner(Window);
+        }
+
+        // The hook can have given the window children and owned windows, so its own steps are planned here.
+        private void AcceptDestruction(WinWindowDestruction Destruction, WinWindow Window, int Depth)
+        {
+            List<WinWindowDestructionStep> Later = Destruction.Steps.GetRange(Destruction.Next, Destruction.Steps.Count - Destruction.Next);
+            Destruction.Steps.RemoveRange(Destruction.Next, Later.Count);
+            PlanAcceptedDestruction(Destruction, Window, Depth);
+            Destruction.Steps.AddRange(Later);
         }
 
         private void PlanTreeDestroyMessages(WinWindowDestruction Destruction, WinWindow Window, int Depth)
@@ -10702,6 +10912,17 @@ namespace Brovan.Core.Emulation.OS.Windows
                 WinWindowDestructionStep Step = Destruction.Steps[Destruction.Next++];
                 if (!WinWindows.TryGetValue(Step.Hwnd, out WinWindow Window))
                     continue;
+
+                if (Step.Message == 0)
+                {
+                    Destruction.Asks = true;
+                    if (Hooks.Ask(WindowHooks.HcbtDestroyWindow, Step.Hwnd, 0, Destruction))
+                        return true;
+
+                    Destruction.Asks = false;
+                    AcceptDestruction(Destruction, Window, Step.Depth);
+                    continue;
+                }
 
                 if (Step.Message == Win32kHelper.WM_DESTROY)
                 {
@@ -10765,8 +10986,9 @@ namespace Brovan.Core.Emulation.OS.Windows
             Win32kHelper.ClearUpdateTree(Emulator, Window);
             Win32kHelper.InvalidateParentArea(Emulator, Window);
 
+            // The steps after this one read the new state, so a hook hears of the activation and cannot refuse it.
             if (Window.Hwnd == ActiveWindow)
-                Win32kHelper.ActivateNextWindow(Emulator, Window);
+                Win32kHelper.ActivateNextWindow(Emulator, Window, WinHookConsent.Tell);
 
             PresentDesktop();
         }

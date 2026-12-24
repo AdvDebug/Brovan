@@ -22,6 +22,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             ulong MenuHandle = Instance.WinHelper.GetArg(10);
             ulong InstanceHandle = Instance.WinHelper.GetArg(11);
             ulong CreateParam = Instance.WinHelper.GetArg(12);
+            ulong CallerParent = ParentHwnd;
 
             bool InDesktop = Instance.WinHelper.IsDesktopWindow(ParentHwnd);
             if (InDesktop)
@@ -40,15 +41,10 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 return Win32kHelper.FailWithError(Instance, Win32kHelper.ERROR_TLW_WITH_WSCHILD);
 
             // Without WS_CHILD the argument is a menu for the bar.
-            WinMenu BarMenu = null;
-            if (!Child && MenuHandle != 0)
+            if (!Child && MenuHandle != 0 && Win32kMenu.Validate(Instance, MenuHandle) == null)
             {
-                BarMenu = Win32kMenu.Validate(Instance, MenuHandle);
-                if (BarMenu == null)
-                {
-                    Instance.SetRawSyscallReturn(0);
-                    return NTSTATUS.STATUS_SUCCESS;
-                }
+                Instance.SetRawSyscallReturn(0);
+                return NTSTATUS.STATUS_SUCCESS;
             }
 
             // ClassVersionPtr holds the class identity, even for unversioned classes.
@@ -86,10 +82,6 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 ParentHwnd = 0;
             }
 
-            // NT adds these implied styles.
-            if (!Child)
-                Style |= Win32kHelper.WindowStyleClipSiblings;
-
             bool Overlapped = (Style & (Win32kHelper.WindowStyleChild | Win32kHelper.WindowStylePopup)) == 0;
             if (Overlapped)
                 Style |= Win32kHelper.WindowStyleCaption;
@@ -101,13 +93,6 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 : ExStyle & ~Win32kHelper.WindowExStyleWindowEdge;
 
             uint DpiContext = Win32kDpi.GetCreationContext(Instance, Child ? Instance.WinHelper.GetWindow(ParentHwnd) : null);
-            Win32kHelper.ResolveDefaultPlacement(Instance, Style, DpiContext, ref x, ref y, ref width, ref height);
-
-            // NT ConstrainWindowSIZERECT.
-            x = Math.Clamp(x, short.MinValue, short.MaxValue);
-            y = Math.Clamp(y, short.MinValue, short.MaxValue);
-            width = Math.Clamp(width, 0, ushort.MaxValue);
-            height = Math.Clamp(height, 0, ushort.MaxValue);
 
             WinWindow window = new WinWindow
             {
@@ -115,16 +100,9 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 ClassAtom = WindowClass.Atom,
                 Title = title,
                 ClassName = string.IsNullOrEmpty(WindowClass.Name) ? "#UNNAMED" : WindowClass.Name,
-                Visible = (Style & Win32kHelper.WindowStyleVisible) != 0,
-                Style = Style,
+                Style = Style & ~Win32kHelper.WindowStyleVisible,
                 ExStyle = ExStyle,
-                X = x,
-                Y = y,
-                Width = (uint)width,
-                Height = (uint)height,
                 ParentHwnd = ParentHwnd,
-                OwnerHwnd = OwnerHwnd,
-                MenuHandle = Child ? MenuHandle : 0,
                 InstanceHandle = InstanceHandle,
                 CreateParam = CreateParam,
                 OwnerThreadId = Instance.CurrentThread?.ThreadId ?? 0,
@@ -135,22 +113,25 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 Dirty = true,
             };
 
-            Instance.WinHelper.RegisterWindow(window);
-            if (BarMenu != null)
+            WinWindowCreation Creation = new WinWindowCreation
             {
-                window.MenuBarStale = true;
-                Win32kMenu.LockWindowMenu(Instance, window, BarMenu, System: false);
-            }
+                Hwnd = hwnd,
+                Class = WindowClass,
+                Parent = CallerParent,
+                Owner = OwnerHwnd,
+                Menu = MenuHandle,
+                Named = WindowNamePtr != 0,
+                Style = Style,
+                X = x,
+                Y = y,
+                Width = width,
+                Height = height,
+            };
+
             Instance.SetLastWinError(0);
+            if (!Instance.WinHelper.BeginWindowCreation(window, Creation))
+                Win32kHelper.ReturnAfterNotifications(Instance, hwnd);
 
-            WinWindowCreation Creation = new WinWindowCreation { Hwnd = hwnd };
-            if (!Child && BarMenu == null && Win32kMenu.BeginLoadClassMenu(Instance, WindowClass, Creation))
-                return NTSTATUS.STATUS_SUCCESS;
-
-            if (Win32kHelper.SendWindowCreateMessage(Instance, window, Win32kHelper.WM_NCCREATE, Creation))
-                return NTSTATUS.STATUS_SUCCESS;
-
-            Win32kHelper.ReturnAfterNotifications(Instance, hwnd);
             return NTSTATUS.STATUS_SUCCESS;
         }
     }

@@ -23,6 +23,9 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 return NTSTATUS.STATUS_SUCCESS;
             }
 
+            if (FunctionId is Win32kHelper.FnidHookSend or Win32kHelper.FnidHookSendResult)
+                return Instance.WinHelper.Hooks.CallNextSend(Hwnd, Message, WParam, LParam);
+
             ulong TimeoutParameters = FunctionId == Win32kHelper.FnidSendMessageTimeout ? XParam : 0;
             bool AwaitsReply = FunctionId == Win32kHelper.FnidSendMessage || TimeoutParameters != 0;
 
@@ -72,7 +75,8 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                     // NT: SendNotifyMessage is SendMessageCallback with no callback, so it returns TRUE too.
                     else if (Win32kHelper.InvokeWindowProc(Instance, Hwnd, WndProc, Message, WParam, LParam,
                         TimeoutParameters == 0 ? null : new WinSendMessageTimeout(TimeoutParameters),
-                        DeferredSyscallResult: FunctionId == Win32kHelper.FnidSendNotifyMessage ? 1UL : null))
+                        DeferredSyscallResult: FunctionId == Win32kHelper.FnidSendNotifyMessage ? 1UL : null,
+                        Caller: FunctionId == Win32kHelper.FnidSendMessageCallProc ? Win32kHelper.WindowProcCaller.Dispatch : Win32kHelper.WindowProcCaller.Send))
                     {
                         return NTSTATUS.STATUS_SUCCESS;
                     }

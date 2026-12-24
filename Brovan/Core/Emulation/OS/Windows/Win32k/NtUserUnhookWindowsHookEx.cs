@@ -6,9 +6,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
     {
         public NTSTATUS Handle(BinaryEmulator Instance)
         {
-            ulong Hook = Instance.WinHelper.GetArg(0);
-
-            Instance.SetRawSyscallReturn(Instance.WinHelper.UnregisterWindowsHook(Hook) ? 1u : 0u);
+            Instance.SetBooleanSyscallReturn(Instance.WinHelper.Hooks.Remove(Instance.WinHelper.GetArg(0)));
             return NTSTATUS.STATUS_SUCCESS;
         }
     }

@@ -1119,8 +1119,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
             Change.Position = Position;
             Change.CalculatedClient = Parameters;
-            WriteWindowProcCallbackArguments(Instance, ArgumentBuffer, Window.Hwnd, Window.WndProc, WM_NCCALCSIZE, 1, Parameters);
-            return Instance.WinHelper.EnterUserCallback(Callback, WindowProcCallbackIndex, ArgumentBuffer, Change, Window: Window);
+            return EnterWindowProc(Instance, Callback, ArgumentBuffer, Window, WM_NCCALCSIZE, 1, Parameters, Change);
         }
 
         internal static bool SendCalculateClient(BinaryEmulator Instance, WinWindow Window, WinWindowCreation Creation)
@@ -1133,8 +1132,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             if (!TryWriteGuestRect(Instance, Creation.CalculatedClient, MakeRect(Left, Top, Window.Width, Window.Height)))
                 return false;
 
-            WriteWindowProcCallbackArguments(Instance, ArgumentBuffer, Window.Hwnd, Window.WndProc, WM_NCCALCSIZE, 0, Creation.CalculatedClient);
-            return Instance.WinHelper.EnterUserCallback(Callback, WindowProcCallbackIndex, ArgumentBuffer, Creation, Window: Window);
+            return EnterWindowProc(Instance, Callback, ArgumentBuffer, Window, WM_NCCALCSIZE, 0, Creation.CalculatedClient, Creation);
         }
 
         private static void TakeCalculatedClient(BinaryEmulator Instance, WinWindow Window, WinWindowPosChange Change)
@@ -1213,9 +1211,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             if (Change != null)
                 Change.WindowPos = WindowPos;
 
-            WriteWindowProcCallbackArguments(Instance, ArgumentBuffer, Window.Hwnd, Window.WndProc, Message, 0, WindowPos);
-            return Instance.WinHelper.EnterUserCallback(Callback, WindowProcCallbackIndex, ArgumentBuffer, Change, SyscallRetryRip,
-                DeferredSyscallResult: DeferredSyscallResult, Window: Window);
+            return EnterWindowProc(Instance, Callback, ArgumentBuffer, Window, Message, 0, WindowPos, Change, SyscallRetryRip, DeferredSyscallResult);
         }
 
         internal static bool IsOwnedByCurrentThread(BinaryEmulator Instance, WinWindow Window)
@@ -5630,8 +5626,12 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             public readonly int Depth;
             public readonly WinSentMessageReply Reply;
 
-            public Win32kSentNotification(in Win32kMessage Message, uint Sender, int Depth, WinSentMessageReply Reply)
+            // wParam names the window that the step is for.
+            public readonly WinHookedStepKind Step;
+
+            public Win32kSentNotification(in Win32kMessage Message, uint Sender, int Depth, WinSentMessageReply Reply, WinHookedStepKind Step)
             {
+                this.Step = Step;
                 this.Message = Message;
                 this.Sender = Sender;
                 this.Depth = Depth;
@@ -5674,13 +5674,13 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         }
 
         private static void AddNotification(BinaryEmulator Instance, Win32kState State, ulong Hwnd, uint Message, ulong WParam, ulong LParam, bool WithoutSender,
-            WinSentMessageReply Reply = null)
+            WinSentMessageReply Reply = null, WinHookedStepKind Step = WinHookedStepKind.None)
         {
             Win32kMessage Notification = new Win32kMessage(Hwnd, Message, WParam, LParam, Instance.WinHelper.KuserSharedData.CurrentTickCount, State.CursorScreenX, State.CursorScreenY, 0, true);
 
             EmulatedThread Thread = Instance.CurrentThread;
             uint Sender = WithoutSender ? 0 : Thread?.ThreadId ?? 0;
-            State.SentNotifications.Add(new Win32kSentNotification(Notification, Sender, GetCallbackDepth(Thread), Reply));
+            State.SentNotifications.Add(new Win32kSentNotification(Notification, Sender, GetCallbackDepth(Thread), Reply, Step));
         }
 
         internal static NTSTATUS SendToOtherThread(BinaryEmulator Instance, WinWindow Target, uint Message, ulong WParam, ulong LParam, bool Ansi, ulong TimeoutParameters)
@@ -5967,6 +5967,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             EmulatedThread Thread = Instance.CurrentThread;
             uint ThreadId = Thread?.ThreadId ?? 0;
             int Depth = GetCallbackDepth(Thread);
+            int Last = -1;
 
             for (int i = 0; i < Pending.Count;)
             {
@@ -5981,16 +5982,26 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 bool Eligible = IsOwnSend(Candidate, ThreadId) ? Candidate.Depth >= Depth : Reading;
                 if (Eligible && OwnedByThread(Instance, Candidate.Message.Hwnd, ThreadId))
                 {
-                    Pending.RemoveAt(i);
-                    Notification = Candidate;
-                    return true;
+                    // The top-level window gets the messages of its activation before the focus goes on to its child.
+                    if (Candidate.Step != WinHookedStepKind.GiveFocus)
+                    {
+                        Pending.RemoveAt(i);
+                        Notification = Candidate;
+                        return true;
+                    }
+
+                    if (Last < 0)
+                        Last = i;
                 }
 
                 i++;
             }
 
-            Notification = default;
-            return false;
+            Notification = Last < 0 ? default : Pending[Last];
+            if (Last >= 0)
+                Pending.RemoveAt(Last);
+
+            return Last >= 0;
         }
 
         // A send whose sender waits is never overtaken.
@@ -6022,12 +6033,19 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         private static bool InvokeNotification(BinaryEmulator Instance, Win32kState State, in Win32kSentNotification Entry, ulong SyscallRetryRip, ulong? Result)
         {
             Win32kMessage Notification = Entry.Message;
+
+            if (Entry.Step != WinHookedStepKind.None)
+                return new WinHookedStep(Entry.Step, Notification.Hwnd, Notification.WParam).Begin(Instance, new WindowHookFrame(0, SyscallRetryRip, Result));
+
             WinWindow Window = Instance.WinHelper.GetWindow(Notification.Hwnd);
+            uint ThreadId = Instance.CurrentThread?.ThreadId ?? 0;
+            bool FromOtherThread = Entry.Reply != null ? Entry.Reply.Sender?.ThreadId != ThreadId : Entry.Sender != 0 && Entry.Sender != ThreadId;
             ulong WndProc = Entry.Reply is { Ansi: true }
                 ? Instance.WinHelper.GetAnsiWindowProc(Window.WndProc, Instance.WinHelper.GetWindowClassFunctionId(Window))
                 : Window.WndProc;
             if (InvokeWindowProc(Instance, Notification.Hwnd, WndProc, Notification.Message, Notification.WParam, Notification.LParam,
-                SyscallRetryRip: SyscallRetryRip, DeferredSyscallResult: Result, ReceivedSend: Entry.Reply))
+                SyscallRetryRip: SyscallRetryRip, DeferredSyscallResult: Result, ReceivedSend: Entry.Reply,
+                Caller: FromOtherThread ? WindowProcCaller.SendOfOtherThread : WindowProcCaller.Send))
             {
                 return true;
             }
@@ -6695,9 +6713,11 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             return Window is { WndProc: not 0 };
         }
 
-        internal static bool TryCompleteRead(BinaryEmulator Instance, ulong MessagePtr, in Win32kMessage Message, WindowsThreadState Reader, bool Removed,
+        // The flags of PeekMessage, or null for GetMessage.
+        internal static bool TryCompleteRead(BinaryEmulator Instance, ulong MessagePtr, in Win32kMessage Message, WindowsThreadState Reader, uint? PeekFlags,
             out bool CallbackEntered)
         {
+            bool Removed = PeekFlags is not uint Flags || RemoveFlagSet(Flags);
             CallbackEntered = false;
             if (Message.AsksHit)
             {
@@ -6717,7 +6737,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             bool SendFirst = Removed && IsSentWhenRemoved(Instance, Message, out Window);
             if (!SendFirst)
             {
-                if (!WriteMessage(Instance, MessagePtr, Message, Reader))
+                if (!GiveMessage(Instance, MessagePtr, Message, Reader, PeekFlags, out CallbackEntered))
                     return false;
 
                 Instance.SetLastWinError(0);
@@ -6729,14 +6749,39 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 return false;
 
             Instance.SetLastWinError(0);
-            WinPostedMessageRead CopyOut = new WinPostedMessageRead(MessagePtr, AsSentPosted(Message), Reader);
+            WinPostedMessageRead CopyOut = new WinPostedMessageRead(MessagePtr, AsSentPosted(Message), Reader, PeekFlags);
             CallbackEntered = InvokeWindowProc(Instance, Message.Hwnd, Window.WndProc, Message.Message, Message.WParam, Message.LParam, CopyOut,
                 DeferredSyscallResult: 1);
             if (CallbackEntered)
                 return true;
 
             Utils.LogError($"[-] win32k: the window procedure of 0x{Message.Hwnd:X} cannot run for a posted 0x{Message.Message:X}, so the reader gets it as posted.");
-            return WriteMessage(Instance, MessagePtr, Message, Reader);
+            return GiveMessage(Instance, MessagePtr, Message, Reader, PeekFlags, out CallbackEntered);
+        }
+
+        // NT: the WH_GETMESSAGE hooks come last, and the program gets what they leave of the message.
+        internal static bool GiveMessage(BinaryEmulator Instance, ulong MessagePtr, in Win32kMessage Message, WindowsThreadState Reader, uint? PeekFlags,
+            out bool HookEntered)
+        {
+            const uint PM_REMOVE = 1;
+
+            HookEntered = false;
+            if (!Instance.WinHelper.Hooks.Watches(WindowHookKind.GetMessage))
+                return WriteMessage(Instance, MessagePtr, Message, Reader);
+
+            if (!IsMessageWritable(Instance, MessagePtr))
+                return false;
+
+            WindowHookEvent Event = new WindowHookEvent
+            {
+                Kind = WindowHookKind.GetMessage,
+                WParam = PeekFlags ?? PM_REMOVE,
+                Data = new byte[MessageSize(Is64(Instance))],
+            };
+            FormatMessage(Instance, Message, Reader, Event.Data);
+            NoteRead(Reader, Message);
+            HookEntered = Instance.WinHelper.Hooks.Call(Event, new WinHookedRead(MessagePtr, Event, PeekFlags == null));
+            return HookEntered || Instance.WriteMemory(MessagePtr, Event.Data);
         }
 
         // The window behind one that answered HTTRANSPARENT, when the same thread owns it.
@@ -7061,13 +7106,25 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
         private static bool Is64(BinaryEmulator Instance) => Instance.WinHelper.PointerSize == 8;
 
+        internal static int MessageSize(bool Wide) => Wide ? MSG64_SIZE : MSG32_SIZE;
+
         internal static bool WriteMessage(BinaryEmulator Instance, ulong Address, Win32kMessage Message, WindowsThreadState Reader)
         {
-            bool Wide = Is64(Instance);
-            int Size = Wide ? MSG64_SIZE : MSG32_SIZE;
+            int Size = MessageSize(Is64(Instance));
             if (Address == 0 || !Instance.IsRegionMapped(Address, (uint)Size))
                 return false;
 
+            Span<byte> Buffer = stackalloc byte[MSG64_SIZE].Slice(0, Size);
+            FormatMessage(Instance, Message, Reader, Buffer);
+            if (!Instance.WriteMemory(Address, Buffer))
+                return false;
+
+            NoteRead(Reader, Message);
+            return true;
+        }
+
+        private static void FormatMessage(BinaryEmulator Instance, in Win32kMessage Message, WindowsThreadState Reader, Span<byte> Buffer)
+        {
             // NT: the thread keeps the character of a packet key for TranslateMessage, and the program sees only the key.
             ulong WParam = Message.WParam;
             if (Message.IsInput && Message.Message is >= WM_KEYDOWN and <= WM_SYSKEYUP && (byte)WParam == VkPacket)
@@ -7081,9 +7138,8 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             int Y = Message.Y;
             Win32kDpi.ConvertPoint(ref X, ref Y, Win32kDpi.ContextPerMonitor, Win32kDpi.GetThreadContext(Instance, Reader));
 
-            Span<byte> Buffer = Instance.WinHelper.Shared.GetSpan((ulong)Size);
             Buffer.Clear();
-            if (Wide)
+            if (Is64(Instance))
             {
                 BinaryPrimitives.WriteUInt64LittleEndian(Buffer.Slice(0x00, 8), Message.Hwnd);
                 BinaryPrimitives.WriteUInt32LittleEndian(Buffer.Slice(0x08, 4), Message.Message);
@@ -7103,19 +7159,17 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 BinaryPrimitives.WriteInt32LittleEndian(Buffer.Slice(0x14, 4), X);
                 BinaryPrimitives.WriteInt32LittleEndian(Buffer.Slice(0x18, 4), Y);
             }
+        }
 
-            if (!Instance.WriteMemory(Address, Buffer.Slice(0, Size)))
-                return false;
+        private static void NoteRead(WindowsThreadState Reader, in Win32kMessage Message)
+        {
+            if (Reader == null)
+                return;
 
-            if (Reader != null)
-            {
-                Reader.LastMessageX = Message.X;
-                Reader.LastMessageY = Message.Y;
-                Reader.LastMessageTime = Message.Time;
-                Reader.MessageExtraInfo = Message.ExtraInfo;
-            }
-
-            return true;
+            Reader.LastMessageX = Message.X;
+            Reader.LastMessageY = Message.Y;
+            Reader.LastMessageTime = Message.Time;
+            Reader.MessageExtraInfo = Message.ExtraInfo;
         }
 
         internal static bool TryReadMessage(BinaryEmulator Instance, ulong Address, out Win32kMessage Message)
@@ -8118,7 +8172,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         /// <summary>
         /// NT: xxxActivateWindow. The messages are queued in the order NT sends them.
         /// </summary>
-        internal static void ActivateWindow(BinaryEmulator Instance, WinWindow Window, bool FromHost)
+        internal static void ActivateWindow(BinaryEmulator Instance, WinWindow Window, bool FromHost, WinHookConsent Consent = WinHookConsent.Ask)
         {
             WinSysHelper Helper = Instance.WinHelper;
             Window = Helper.GetRootWindow(Window);
@@ -8134,6 +8188,18 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             bool Insists = !FromHost && MayTakeForeground(Instance);
             if (Previous == Hwnd && (ApplicationActive || Background))
                 return;
+
+            // The host shows its activation already, so a hook only hears of it.
+            if (FromHost)
+                Consent = WinHookConsent.Tell;
+
+            if (Consent != WinHookConsent.Given && Previous != Hwnd && Helper.Hooks.Watches(Window.OwnerThreadId, WindowHookKind.Cbt))
+            {
+                bool Asks = Consent == WinHookConsent.Ask;
+                QueueHookedStep(Instance, Hwnd, Hwnd, Asks ? WinHookedStepKind.Activate : WinHookedStepKind.TellActivation, FromHost);
+                if (Asks)
+                    return;
+            }
 
             WinWindow Old = Previous != Hwnd ? Helper.GetWindow(Previous) : null;
             if (Old != null)
@@ -8160,7 +8226,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
             PostNotification(Instance, Hwnd, WM_NCACTIVATE, Background ? 0UL : 1UL, 0, FromHost);
             PostNotification(Instance, Hwnd, WM_ACTIVATE, WA_ACTIVE | MinimizedFlag(Window), Old != null ? Previous : 0, FromHost);
-            MoveFocus(Instance, Window.Minimized ? 0 : Hwnd, FromHost);
+            RequestFocus(Instance, Window.Minimized ? 0 : Hwnd, FromHost, Consent);
 
             Helper.SetThreadWindowContext(Window);
             Helper.PublishForegroundWindow();
@@ -8171,7 +8237,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 Helper.RequestHostActivation(Hwnd, Insists);
         }
 
-        internal static void DeactivateApplication(BinaryEmulator Instance, bool FromHost)
+        internal static void DeactivateApplication(BinaryEmulator Instance, bool FromHost, WinHookConsent Consent = WinHookConsent.Ask)
         {
             WinSysHelper Helper = Instance.WinHelper;
             ulong Previous = Helper.ActiveWindow;
@@ -8186,18 +8252,18 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             }
 
             PostActivateApp(Instance, false, FromHost);
-            MoveFocus(Instance, 0, FromHost);
+            RequestFocus(Instance, 0, FromHost, Consent);
 
             Helper.ActiveWindow = 0;
             Helper.ForegroundWindow = 0;
-            Helper.PublishFocusState(0, 0);
+            Helper.PublishFocusState(Helper.FocusWindow, 0);
             Helper.PublishForegroundWindow();
         }
 
         /// <summary>
         /// NT: activation goes to the owner, else to the next window below that can take it.
         /// </summary>
-        internal static void ActivateNextWindow(BinaryEmulator Instance, WinWindow Leaving)
+        internal static void ActivateNextWindow(BinaryEmulator Instance, WinWindow Leaving, WinHookConsent Consent = WinHookConsent.Ask)
         {
             WinSysHelper Helper = Instance.WinHelper;
             WinWindow Next = null;
@@ -8220,9 +8286,9 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             }
 
             if (Next != null)
-                ActivateWindow(Instance, Next, false);
+                ActivateWindow(Instance, Next, false, Consent);
             else
-                DeactivateApplication(Instance, false);
+                DeactivateApplication(Instance, false, Consent);
         }
 
         private static bool IsActivationCandidate(WinWindow Window, WinWindow Leaving)
@@ -8238,6 +8304,57 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         private static void PostActivateApp(BinaryEmulator Instance, bool Active, bool FromHost)
         {
             BroadcastNotification(Instance, WM_ACTIVATEAPP, Active ? 1UL : 0UL, 0, FromHost);
+        }
+
+        // A step of the kernel that waits for its turn among the sent messages, because a WH_CBT hook is asked first.
+        private static void QueueHookedStep(BinaryEmulator Instance, ulong Hwnd, ulong Target, WinHookedStepKind Step, bool FromHost)
+        {
+            AddNotification(Instance, GetState(Instance), Hwnd, 0, Target, 0, WithoutSender: FromHost, Step: Step);
+            Instance.WakeSignal.Bump();
+        }
+
+        private static void RequestFocus(BinaryEmulator Instance, ulong Focus, bool FromHost, WinHookConsent Consent)
+        {
+            WinSysHelper Helper = Instance.WinHelper;
+            WinWindow Window = Helper.GetWindow(Focus != 0 ? Focus : Helper.FocusWindow);
+            if (Focus != Helper.FocusWindow && Window != null && Helper.Hooks.Watches(Window.OwnerThreadId, WindowHookKind.Cbt))
+            {
+                bool Asks = !FromHost && Consent != WinHookConsent.Tell;
+                QueueHookedStep(Instance, Window.Hwnd, Focus, Asks ? WinHookedStepKind.Focus : WinHookedStepKind.TellFocus, FromHost);
+                if (Asks)
+                    return;
+            }
+
+            MoveFocus(Instance, Focus, FromHost);
+        }
+
+        internal static bool NeedsActivation(BinaryEmulator Instance, WinWindow Window, out WinWindow Root)
+        {
+            Root = Window == null ? null : Instance.WinHelper.GetRootWindow(Window);
+            return Root != null && Root.Hwnd != Instance.WinHelper.ActiveWindow;
+        }
+
+        // NT: xxxSetFocus. Focus in another top-level window activates that window. The result is the window that had the focus.
+        internal static ulong TakeFocus(BinaryEmulator Instance, WinWindow Window, bool Asked)
+        {
+            WinSysHelper Helper = Instance.WinHelper;
+            ulong Focus = Window?.Hwnd ?? 0;
+            bool Activates = NeedsActivation(Instance, Window, out WinWindow Root);
+            if (Activates)
+                ActivateWindow(Instance, Root, false, Asked ? WinHookConsent.Given : WinHookConsent.Ask);
+
+            if (Window != null)
+                Helper.SetThreadWindowContext(Window);
+
+            // The activation gives the focus to the top-level window first, and with a hook that waits for its answer.
+            ulong Previous = !Activates || !Asked ? Helper.FocusWindow : Root.Minimized ? 0 : Root.Hwnd;
+            if (Activates && Asked)
+                QueueHookedStep(Instance, Focus, Focus, WinHookedStepKind.GiveFocus, FromHost: false);
+            else
+                MoveFocus(Instance, Focus, false);
+
+            Instance.SetLastWinError(0);
+            return Previous;
         }
 
         internal static void MoveFocus(BinaryEmulator Instance, ulong Focus, bool FromHost)
@@ -8268,7 +8385,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             {
                 PostNotification(Instance, Window.Hwnd, WM_CANCELMODE, 0, 0, false);
                 if (Instance.WinHelper.FocusWindow == Window.Hwnd)
-                    MoveFocus(Instance, 0, false);
+                    RequestFocus(Instance, 0, false, WinHookConsent.Ask);
             }
 
             if (Changed)
@@ -8601,9 +8718,12 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         }
 
         // NT: xxxSysCommand. The host runs the move and size loop, and its moves arrive as those of a host frame do.
-        private static void RunSystemCommand(BinaryEmulator Instance, WinWindow Window, uint Command, out bool Deferred)
+        internal static void RunSystemCommand(BinaryEmulator Instance, WinWindow Window, uint Command, ulong LParam, bool Asked, out bool Deferred)
         {
-            Deferred = false;
+            Deferred = !Asked && Instance.WinHelper.Hooks.Ask(WindowHooks.HcbtSysCommand, Command & 0xFFF0, LParam, new WinHookedSystemCommand(Window.Hwnd, Command, LParam));
+            if (Deferred)
+                return;
+
             uint Detail = Command & 0xF;
             switch (Command & 0xFFF0)
             {
@@ -11128,7 +11248,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
         // The plain callback shape passes hwnd, message, wParam and lParam unchanged. The
         // DispatchMessage-shaped entry beside it carries no lParam, only a pointer to the MSG.
-        private const uint WindowProcCallbackIndex = 2;
+        internal const uint WindowProcCallbackIndex = 2;
         private const ulong WindowProcArgumentReserve = 0x400;
         private const int WindowProcArgumentHeaderSize = 0x30;
         private const int WindowProcArgumentBlockSize = 0x40;
@@ -11139,14 +11259,52 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         // The syscall in progress does not answer. The procedure's result becomes its return value.
         internal static bool InvokeWindowProc(BinaryEmulator Instance, ulong Hwnd, ulong WndProc, uint Message, ulong WParam, ulong LParam,
             WinCallbackContinuation Continuation = null, ulong SyscallRetryRip = 0, ulong? DeferredSyscallResult = null,
-            WinSentMessageReply ReceivedSend = null)
+            WinSentMessageReply ReceivedSend = null, WindowProcCaller Caller = WindowProcCaller.Send)
         {
             if (!TryBeginWindowProcCallback(Instance, WndProc, out ulong Callback, out ulong ArgumentBuffer))
                 return false;
 
             WriteWindowProcCallbackArguments(Instance, ArgumentBuffer, Hwnd, WndProc, Message, WParam, LParam);
-            return Instance.WinHelper.EnterUserCallback(Callback, WindowProcCallbackIndex, ArgumentBuffer, Continuation, SyscallRetryRip,
-                DeferredSyscallResult, ReceivedSend, Instance.WinHelper.GetWindow(Hwnd));
+            return EnterWindowProc(Instance, Callback, ArgumentBuffer, Instance.WinHelper.GetWindow(Hwnd), Message, WParam, LParam, Caller, Continuation,
+                new WindowHookFrame(ArgumentBuffer, SyscallRetryRip, DeferredSyscallResult, ReceivedSend));
+        }
+
+        internal enum WindowProcCaller
+        {
+            Send,
+            SendOfOtherThread,
+
+            // DispatchMessage, or a program that names the procedure. NT runs no hook for these.
+            Dispatch,
+        }
+
+        private static bool EnterWindowProc(BinaryEmulator Instance, ulong Callback, ulong ArgumentBuffer, WinWindow Window, uint Message, ulong WParam, ulong LParam,
+            WinCallbackContinuation Continuation, ulong SyscallRetryRip = 0, ulong? DeferredSyscallResult = null)
+        {
+            WriteWindowProcCallbackArguments(Instance, ArgumentBuffer, Window.Hwnd, Window.WndProc, Message, WParam, LParam);
+            return EnterWindowProc(Instance, Callback, ArgumentBuffer, Window, Message, WParam, LParam, WindowProcCaller.Send, Continuation,
+                new WindowHookFrame(ArgumentBuffer, SyscallRetryRip, DeferredSyscallResult));
+        }
+
+        private static bool EnterWindowProc(BinaryEmulator Instance, ulong Callback, ulong ArgumentBuffer, WinWindow Window, uint Message, ulong WParam, ulong LParam,
+            WindowProcCaller Caller, WinCallbackContinuation Continuation, in WindowHookFrame Frame)
+        {
+            if (Caller != WindowProcCaller.Dispatch && Instance.WinHelper.Hooks.WatchesSends && Window is { ClientWindowAddress: not 0 })
+            {
+                WindowHookEvent Event = new WindowHookEvent
+                {
+                    Kind = WindowHookKind.CallWindowProc,
+                    WParam = WParam,
+                    LParam = LParam,
+                    Window = Window,
+                    Message = Message,
+                    FromOtherThread = Caller == WindowProcCaller.SendOfOtherThread,
+                };
+                return new WindowHookedSend(Callback, Frame, Event, Continuation).Begin(Instance);
+            }
+
+            return Instance.WinHelper.EnterUserCallback(Callback, WindowProcCallbackIndex, ArgumentBuffer, Continuation, Frame.SyscallRetryRip,
+                Frame.DeferredSyscallResult, Frame.ReceivedSend, Window);
         }
 
         // NT: xxxUpdateWindow2. A window paints before its children, top of the z-order first. A null window is the desktop.
@@ -11245,6 +11403,78 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             return false;
         }
 
+        internal static int CreateStructSizeOf(bool Wide) => Wide ? CreateStructSize : CreateStructSize32;
+
+        // In pointers. The height, the width, y and x lie together, and the class follows the name.
+        internal const int CreateStructPlaceField = 4;
+        internal const int CreateStructPlaceSize = 16;
+
+        internal static int CreateStructNameField(bool Wide) => Wide ? 7 : 9;
+
+        // A class named by atom stays an atom, the way CreateWindowEx was called.
+        private static bool IsNamedByAtom(WinWindow Window)
+        {
+            return Window.ClassAtom != 0 && Window.ClassName != null && Window.ClassName.StartsWith("#ATOM_", StringComparison.Ordinal);
+        }
+
+        private static void WriteCreateStruct(Span<byte> Data, bool Wide, WinWindow Window, ulong Menu, ulong Parent, int X, int Y, int Width, int Height, uint Style,
+            ulong Name, ulong ClassName)
+        {
+            uint PointerSize = Wide ? 8u : 4u;
+            Data.Clear();
+            WinSysHelper.WritePointerField(Data, 0, PointerSize, Window.CreateParam);
+            WinSysHelper.WritePointerField(Data, 1, PointerSize, Window.InstanceHandle);
+            WinSysHelper.WritePointerField(Data, 2, PointerSize, Menu);
+            WinSysHelper.WritePointerField(Data, 3, PointerSize, Parent);
+
+            Span<byte> Place = Data.Slice(CreateStructPlaceField * (int)PointerSize);
+            BinaryPrimitives.WriteInt32LittleEndian(Place, Height);
+            BinaryPrimitives.WriteInt32LittleEndian(Place.Slice(4), Width);
+            BinaryPrimitives.WriteInt32LittleEndian(Place.Slice(8), Y);
+            BinaryPrimitives.WriteInt32LittleEndian(Place.Slice(12), X);
+            BinaryPrimitives.WriteUInt32LittleEndian(Place.Slice(CreateStructPlaceSize), Style);
+
+            int NameField = CreateStructNameField(Wide);
+            WinSysHelper.WritePointerField(Data, NameField, PointerSize, Name);
+            WinSysHelper.WritePointerField(Data, NameField + 1, PointerSize, ClassName);
+            BinaryPrimitives.WriteUInt32LittleEndian(Data.Slice((NameField + 2) * (int)PointerSize), Window.ExStyle);
+        }
+
+        // NT: the hook sees the place that the caller gave, before the default place is chosen.
+        internal static bool AskWindowCreation(BinaryEmulator Instance, WinWindow Window, WinWindowCreation Creation)
+        {
+            bool Wide = Is64(Instance);
+            bool ByAtom = IsNamedByAtom(Window);
+            byte[] Data = new byte[CreateStructSizeOf(Wide)];
+            WriteCreateStruct(Data, Wide, Window, Creation.Menu, Creation.Parent, Creation.X, Creation.Y, Creation.Width, Creation.Height,
+                Creation.Style, 0, ByAtom ? Window.ClassAtom : 0UL);
+            Creation.Question = new WindowHookEvent
+            {
+                Kind = WindowHookKind.Cbt,
+                Code = WindowHooks.HcbtCreateWindow,
+                WParam = Window.Hwnd,
+                Data = Data,
+                Name = Creation.Named ? Window.Title : null,
+                ClassName = ByAtom ? null : Window.ClassName,
+            };
+            Creation.Step = WinWindowCreationStep.Hook;
+            if (Instance.WinHelper.Hooks.Call(Creation.Question, Creation))
+                return true;
+
+            Creation.Step = WinWindowCreationStep.NonClientCreate;
+            Creation.Question = null;
+            return false;
+        }
+
+        internal static void TakeHookedPlace(WinWindowCreation Creation, int PointerSize)
+        {
+            ReadOnlySpan<byte> Place = Creation.Question.Data.AsSpan(CreateStructPlaceField * PointerSize);
+            Creation.Height = BinaryPrimitives.ReadInt32LittleEndian(Place);
+            Creation.Width = BinaryPrimitives.ReadInt32LittleEndian(Place.Slice(4));
+            Creation.Y = BinaryPrimitives.ReadInt32LittleEndian(Place.Slice(8));
+            Creation.X = BinaryPrimitives.ReadInt32LittleEndian(Place.Slice(12));
+        }
+
         internal static bool SendWindowCreateMessage(BinaryEmulator Instance, WinWindow Window, uint Message, WinWindowCreation Creation)
         {
             if (Window == null || !TryBeginWindowProcCallback(Instance, Window.WndProc, out ulong Callback, out ulong ArgumentBuffer))
@@ -11257,54 +11487,21 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             if (!WriteCallbackString(Instance, NameAddress, Window.Title))
                 NameAddress = 0;
 
-            // A class named by atom stays an atom, the way CreateWindowEx was called.
-            if (Window.ClassAtom != 0 && Window.ClassName != null && Window.ClassName.StartsWith("#ATOM_", StringComparison.Ordinal))
+            if (IsNamedByAtom(Window))
                 ClassAddress = Window.ClassAtom;
             else if (!WriteCallbackString(Instance, ClassAddress, Window.ClassName))
                 ClassAddress = 0;
 
-            Span<byte> Data = Instance.WinHelper.Shared.GetSpan(CreateStructSize).Slice(0, CreateStructSize);
-            Data.Clear();
+            bool Wide = Is64(Instance);
+            Span<byte> Data = stackalloc byte[CreateStructSize].Slice(0, CreateStructSizeOf(Wide));
 
             // NT: hMenu is a child's id and a top level window's menu.
             ulong Menu = IsChild(Window) ? Window.MenuHandle : Win32kMenu.GetBar(Window)?.Handle ?? 0;
-            if (Is64(Instance))
-            {
-                BinaryPrimitives.WriteUInt64LittleEndian(Data.Slice(0x00, 8), Window.CreateParam);
-                BinaryPrimitives.WriteUInt64LittleEndian(Data.Slice(0x08, 8), Window.InstanceHandle);
-                BinaryPrimitives.WriteUInt64LittleEndian(Data.Slice(0x10, 8), Menu);
-                BinaryPrimitives.WriteUInt64LittleEndian(Data.Slice(0x18, 8), Window.ParentHwnd);
-                BinaryPrimitives.WriteUInt32LittleEndian(Data.Slice(0x20, 4), Window.Height);
-                BinaryPrimitives.WriteUInt32LittleEndian(Data.Slice(0x24, 4), Window.Width);
-                BinaryPrimitives.WriteUInt32LittleEndian(Data.Slice(0x28, 4), (uint)Window.Y);
-                BinaryPrimitives.WriteUInt32LittleEndian(Data.Slice(0x2C, 4), (uint)Window.X);
-                BinaryPrimitives.WriteUInt32LittleEndian(Data.Slice(0x30, 4), Window.Style);
-                BinaryPrimitives.WriteUInt64LittleEndian(Data.Slice(0x38, 8), NameAddress);
-                BinaryPrimitives.WriteUInt64LittleEndian(Data.Slice(0x40, 8), ClassAddress);
-                BinaryPrimitives.WriteUInt32LittleEndian(Data.Slice(0x48, 4), Window.ExStyle);
-            }
-            else
-            {
-                Data = Data.Slice(0, CreateStructSize32);
-                BinaryPrimitives.WriteUInt32LittleEndian(Data.Slice(0x00, 4), (uint)Window.CreateParam);
-                BinaryPrimitives.WriteUInt32LittleEndian(Data.Slice(0x04, 4), (uint)Window.InstanceHandle);
-                BinaryPrimitives.WriteUInt32LittleEndian(Data.Slice(0x08, 4), (uint)Menu);
-                BinaryPrimitives.WriteUInt32LittleEndian(Data.Slice(0x0C, 4), (uint)Window.ParentHwnd);
-                BinaryPrimitives.WriteUInt32LittleEndian(Data.Slice(0x10, 4), Window.Height);
-                BinaryPrimitives.WriteUInt32LittleEndian(Data.Slice(0x14, 4), Window.Width);
-                BinaryPrimitives.WriteUInt32LittleEndian(Data.Slice(0x18, 4), (uint)Window.Y);
-                BinaryPrimitives.WriteUInt32LittleEndian(Data.Slice(0x1C, 4), (uint)Window.X);
-                BinaryPrimitives.WriteUInt32LittleEndian(Data.Slice(0x20, 4), Window.Style);
-                BinaryPrimitives.WriteUInt32LittleEndian(Data.Slice(0x24, 4), (uint)NameAddress);
-                BinaryPrimitives.WriteUInt32LittleEndian(Data.Slice(0x28, 4), (uint)ClassAddress);
-                BinaryPrimitives.WriteUInt32LittleEndian(Data.Slice(0x2C, 4), Window.ExStyle);
-            }
-
+            WriteCreateStruct(Data, Wide, Window, Menu, Creation.Parent, Window.X, Window.Y, (int)Window.Width, (int)Window.Height, Creation.Style, NameAddress, ClassAddress);
             if (!Instance.WriteMemory(CreateStruct, Data))
                 return false;
 
-            WriteWindowProcCallbackArguments(Instance, ArgumentBuffer, Window.Hwnd, Window.WndProc, Message, 0, CreateStruct);
-            return Instance.WinHelper.EnterUserCallback(Callback, WindowProcCallbackIndex, ArgumentBuffer, Creation, Window: Window);
+            return EnterWindowProc(Instance, Callback, ArgumentBuffer, Window, Message, 0, CreateStruct, Creation);
         }
 
         internal static bool SendWindowDestroyMessage(BinaryEmulator Instance, WinWindow Window, uint Message, WinWindowDestruction Destruction)
@@ -11312,8 +11509,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             if (Window == null || !TryBeginWindowProcCallback(Instance, Window.WndProc, out ulong Callback, out ulong ArgumentBuffer))
                 return false;
 
-            WriteWindowProcCallbackArguments(Instance, ArgumentBuffer, Window.Hwnd, Window.WndProc, Message, 0, 0);
-            return Instance.WinHelper.EnterUserCallback(Callback, WindowProcCallbackIndex, ArgumentBuffer, Destruction, Window: Window);
+            return EnterWindowProc(Instance, Callback, ArgumentBuffer, Window, Message, 0, 0, Destruction);
         }
 
         private static bool TryBeginWindowProcCallback(BinaryEmulator Instance, ulong WndProc, out ulong Callback, out ulong ArgumentBuffer)
@@ -11461,7 +11657,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 }
 
                 case WM_SYSCOMMAND:
-                    RunSystemCommand(Instance, Window, (uint)WParam, out Deferred);
+                    RunSystemCommand(Instance, Window, (uint)WParam, LParam, Asked: false, out Deferred);
                     return 0;
 
                 case WM_NCCALCSIZE:
@@ -11912,6 +12108,10 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         internal const ushort FnidStatic = 0x02A8;
         internal const ushort FnidIme = 0x02A9;
         internal const ushort FnidGhost = 0x02AA;
+
+        // CallNextHookEx of a send names the kind of its hook by one of these.
+        internal const ushort FnidHookSend = 0x02AB;
+        internal const ushort FnidHookSendResult = 0x02AC;
 
         internal const ushort FnidSendMessage = 0x02B1;
         private const ushort FnidSendMessageFirst = FnidSendMessage;

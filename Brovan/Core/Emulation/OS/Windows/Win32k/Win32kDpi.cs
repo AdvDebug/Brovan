@@ -71,19 +71,19 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             return IsValidContext(Context) ? Context & ContextMask : GetProcessContext(Instance);
         }
 
-        // NT runs a window procedure in the context of its window. Null when the thread is in it already.
-        internal static uint? EnterWindowContext(BinaryEmulator Instance, WindowsThreadState Thread, WinWindow Window)
+        // Null when the thread is in the context already, or the callback has none of its own.
+        internal static uint? EnterCallbackContext(BinaryEmulator Instance, WindowsThreadState Thread, uint? Context)
         {
-            if (Window == null || GetThreadContext(Instance, Thread) == Window.DpiContext)
+            if (Context is not uint Entered || GetThreadContext(Instance, Thread) == Entered)
                 return null;
 
             ulong Address = ContextAddress(Thread);
             uint Previous = Instance.ReadMemoryUInt(Address);
-            Instance._emulator.WriteMemory(Address, Window.DpiContext, 4);
+            Instance._emulator.WriteMemory(Address, Entered, 4);
             return Previous;
         }
 
-        internal static void LeaveWindowContext(BinaryEmulator Instance, WindowsThreadState Thread, uint Previous)
+        internal static void LeaveCallbackContext(BinaryEmulator Instance, WindowsThreadState Thread, uint Previous)
             => Instance._emulator.WriteMemory(ContextAddress(Thread), Previous, 4);
 
         private static ulong ContextAddress(WindowsThreadState Thread) => (Thread.NativeTeb != 0 ? Thread.NativeTeb : Thread.Teb) + TebContextOffset;

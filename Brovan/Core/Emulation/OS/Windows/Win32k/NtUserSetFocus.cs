@@ -19,22 +19,9 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             if (Window != null && !Win32kHelper.CanTakeFocus(Instance, Window))
                 return Win32kHelper.FailWithError(Instance, Win32kHelper.ERROR_INVALID_PARAMETER);
 
-            ulong Previous = Instance.WinHelper.FocusWindow;
+            if (!new WinFocusRequest(Hwnd).Begin(Instance))
+                Win32kHelper.ReturnAfterNotifications(Instance, Win32kHelper.TakeFocus(Instance, Window, Asked: false));
 
-            // NT: focus in another top-level window activates that window.
-            if (Window != null)
-            {
-                WinWindow Root = Instance.WinHelper.GetRootWindow(Window);
-                if (Root != null && Root.Hwnd != Instance.WinHelper.ActiveWindow)
-                    Win32kHelper.ActivateWindow(Instance, Root, false);
-
-                Instance.WinHelper.SetThreadWindowContext(Window);
-            }
-
-            Win32kHelper.MoveFocus(Instance, Hwnd, false);
-
-            Instance.SetLastWinError(0);
-            Win32kHelper.ReturnAfterNotifications(Instance, Previous);
             return NTSTATUS.STATUS_SUCCESS;
         }
     }

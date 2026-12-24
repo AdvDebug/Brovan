@@ -41,6 +41,8 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         internal void Cancel(in ThreadTicket Ticket) => Own?.Free(Ticket);
 
+        internal bool Knows(uint ThreadId) => Running.Exists(Thread => Thread.ThreadId == ThreadId);
+
         internal WinRemoteThread Open(RemoteGuestProcess Process, uint ThreadId, in ThreadTicket Ticket)
         {
             WinRemoteThread Thread = new WinRemoteThread(Process, ThreadId, Own, Ticket);
