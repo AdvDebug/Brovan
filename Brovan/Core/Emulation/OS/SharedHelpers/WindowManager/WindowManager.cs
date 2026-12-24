@@ -1053,7 +1053,14 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
         public static uint Blend(uint function, uint source, uint destination)
         {
             uint constant = (function >> 16) & 0xFF;
-            if ((function >> 24 & AlphaFormatSourceAlpha) == 0)
+            uint alpha = source >> 24;
+            bool sourceAlpha = (function >> 24 & AlphaFormatSourceAlpha) != 0;
+
+            // NT vAlphaPerPixelAndConst: with a constant below 255 a transparent pixel draws nothing, and an opaque one is a constant blend.
+            if (sourceAlpha && constant != 255 && alpha == 0)
+                return destination;
+
+            if (!sourceAlpha || (constant != 255 && alpha == 255))
             {
                 uint result = 0;
                 for (int shift = 0; shift < 32; shift += 8)
@@ -1094,18 +1101,23 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                 {
                     Vector128<uint> pixels = Vector128.Create(source.Slice(column, Vector128<uint>.Count));
                     Vector128<uint> below = Vector128.Create(destination.Slice(column, Vector128<uint>.Count));
-                    Vector128<uint> blended;
-                    if (!sourceAlpha)
+                    Vector128<uint> blended = default;
+                    if (!sourceAlpha || constant != 255)
                     {
                         Vector128<ushort> low = Div255(LowBytes(pixels) * weight + LowBytes(below) * rest);
                         Vector128<ushort> high = Div255(HighBytes(pixels) * weight + HighBytes(below) * rest);
                         blended = (low | high << 8).AsUInt32();
                     }
-                    else
+
+                    if (sourceAlpha)
                     {
+                        Vector128<uint> alpha = pixels >>> 24;
                         Vector128<uint> scaled = constant == 255 ? pixels : Scale(pixels, weight);
                         Vector128<uint> left = full - (scaled >>> 24);
-                        blended = scaled + Scale(below, (left | left << 16).AsUInt16());
+                        Vector128<uint> mixed = scaled + Scale(below, (left | left << 16).AsUInt16());
+                        blended = constant == 255 ? mixed
+                            : Vector128.ConditionalSelect(Vector128.Equals(alpha, full), blended,
+                                Vector128.ConditionalSelect(Vector128.Equals(alpha, Vector128<uint>.Zero), below, mixed));
                     }
 
                     blended.CopyTo(result.Slice(column, Vector128<uint>.Count));
