@@ -5503,6 +5503,13 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         private const int SavedCallbackRegisters32 = 8;
 
+        // NT: KiCallUserMode. A callback ends inside its own frame, so it never gives these back itself.
+        private static readonly int[] KeptRegisters64 =
+        {
+            (int)Registers.UC_X86_REG_RBX, (int)Registers.UC_X86_REG_RBP, (int)Registers.UC_X86_REG_RSI, (int)Registers.UC_X86_REG_RDI,
+            (int)Registers.UC_X86_REG_R12, (int)Registers.UC_X86_REG_R13, (int)Registers.UC_X86_REG_R14, (int)Registers.UC_X86_REG_R15,
+        };
+
         private ulong UserCallbackDispatcher;
 
         private ulong GetUserCallbackDispatcher()
@@ -5543,6 +5550,8 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return Frame;
             }
 
+            Frame.SavedRegisters64 = new ulong[KeptRegisters64.Length];
+            Emulator._emulator.ReadRegisterBatch(KeptRegisters64, Frame.SavedRegisters64, KeptRegisters64.Length);
             Frame.SavedReturnAddress = Emulator.ReadMemoryULong(StackPointer);
             if (SyscallRetryRip != 0)
             {
@@ -5989,6 +5998,8 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             if (PointerSize == 4)
                 RestoreUserCallbackContext32(Thread, Frame);
+            else
+                Emulator._emulator.WriteRegisterBatch(KeptRegisters64, Frame.SavedRegisters64, KeptRegisters64.Length);
 
             if (Frame.SyscallRetryRip != 0)
             {
