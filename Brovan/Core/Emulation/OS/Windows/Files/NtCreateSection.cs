@@ -14,7 +14,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         private const uint PAGE_EXECUTE = 0x10;
         private const uint PAGE_EXECUTE_READ = 0x20;
         private const uint PAGE_EXECUTE_READWRITE = 0x40;
-        private const uint PAGE_EXECUTE_WRITECOPY = 0x80;
+        private const uint PAGE_EXECUTE_WRITECOPY = WinSysHelper.PAGE_EXECUTE_WRITECOPY;
 
         private const AccessMask ExecuteDataAccess = AccessMask.GenericAll | AccessMask.MaximumAllowed | AccessMask.GenericExecute | AccessMask.FileExecute;
 

@@ -24,7 +24,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         private const uint MemResetUndo = 0x01000000;
         private const uint PageNoAccess = 0x01;
         private const uint PageWriteCopy = 0x08;
-        private const uint PageExecuteWriteCopy = 0x80;
+        private const uint PageExecuteWriteCopy = WinSysHelper.PAGE_EXECUTE_WRITECOPY;
         private const int MaxClearedAddressBits = 53;
 
         // MEM_COMMIT, MEM_RESERVE, MEM_REPLACE_PLACEHOLDER, MEM_RESERVE_PLACEHOLDER, MEM_RESET, MEM_TOP_DOWN,

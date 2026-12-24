@@ -3306,7 +3306,8 @@ namespace Brovan.Core.Emulation
                     ConsumeFreedMemoryRange(AlignedAddress, AlignedSize);
 
                     uint WinProtect = Protect != 0 ? Protect : WinSysHelper.ToWinProtect(Protection);
-                    uint WinAllocationProtect = AllocationProtect != 0 ? AllocationProtect : WinProtect;
+                    uint WinAllocationProtect = AllocationProtect != 0 ? AllocationProtect
+                        : (Flags & AllocationType.Image) != 0 ? WinSysHelper.PAGE_EXECUTE_WRITECOPY : WinProtect;
 
                     MemoryRegion Region = new MemoryRegion
                     {

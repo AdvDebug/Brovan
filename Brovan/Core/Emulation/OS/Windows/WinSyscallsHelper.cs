@@ -6265,7 +6265,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 case 0x20: // PAGE_EXECUTE_READ
                     return MemoryProtection.ReadExecute;
                 case 0x40: // PAGE_EXECUTE_READWRITE
-                case 0x80: // PAGE_EXECUTE_WRITECOPY -> treat as ExecuteReadWrite
+                case PAGE_EXECUTE_WRITECOPY: // treat as ExecuteReadWrite
                     return MemoryProtection.All;
                 default:
                     return MemoryProtection.None;
