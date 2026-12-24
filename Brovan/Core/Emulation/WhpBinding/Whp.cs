@@ -45,7 +45,6 @@ namespace Brovan.Core.Emulation
         private const ulong BackingWindowSize = 16UL * 1024 * 1024;
         private const int BackingWindowPages = (int)(BackingWindowSize / WhpConstants.PageSize);
         private static readonly bool BackingWindowsDisabled = Environment.GetEnvironmentVariable("BROVAN_NO_BACKING_WINDOWS") == "1";
-        private static readonly bool NoAccessMapsDisabled = Environment.GetEnvironmentVariable("BROVAN_NO_NOACCESS_MAPS") == "1";
 
         // Ranges WHvUnmapGpaRange refused. Their host memory is freed only with the partition.
         private readonly List<InstalledMap> _stillMappedBacking = new();
@@ -688,7 +687,7 @@ namespace Brovan.Core.Emulation
                         HostPage = pageHost,
                         OwnedBacking = backing,
                         Permissions = perm,
-                        WriteRetained = RetainsWriteWithoutAccess(perm, false) || installedWritable,
+                        WriteRetained = GuestPagePermissions.RetainsWrite(perm, false) || installedWritable,
                     };
                     SetGuestPage(guest, page);
                     _paging.SetLeaf(guest, perm);
@@ -731,7 +730,7 @@ namespace Brovan.Core.Emulation
                     OwnedBacking = backing,
                     IsAlias = isAlias,
                     Permissions = perm,
-                    WriteRetained = RetainsWriteWithoutAccess(perm, isAlias) || (revived && InstalledWritableAt(guest, host)),
+                    WriteRetained = GuestPagePermissions.RetainsWrite(perm, isAlias) || (revived && InstalledWritableAt(guest, host)),
                     Watch = current?.Watch ?? default,
                 };
                 if (current == null)
@@ -848,13 +847,11 @@ namespace Brovan.Core.Emulation
 
                 GuestPagePermission old = page.Permissions;
                 bool wasWritable = (old & GuestPagePermission.Write) != 0;
-                WhvMapGpaRangeFlags oldFlags = MapFlags(page);
-                bool oldLeaves = LeavesGpaMap(page);
 
-                GuestPage next = page.WithPermissions(perm, page.WriteRetained || wasWritable || RetainsWriteWithoutAccess(perm, page.IsAlias));
+                GuestPage next = page.WithPermissions(perm, page.MapsWritable);
                 _paging.ReplacePage(guest, next);
 
-                if (MapFlags(next) != oldFlags || LeavesGpaMap(next) != oldLeaves)
+                if (next.MapsWritable != page.MapsWritable || next.LeavesPartitionMap != page.LeavesPartitionMap)
                     MarkSpanDirty(guest, WhpConstants.PageSize);
 
                 if (wasWritable == writable && (old == GuestPagePermission.None) == (perm == GuestPagePermission.None))
@@ -875,20 +872,8 @@ namespace Brovan.Core.Emulation
             return true;
         }
 
-        // A GPA mapping stays writable once write is granted or a private page loses all access. The guest PTE holds
-        // the current permission, so neither change needs a remap, which flushes the whole partition.
-        private static bool MapsWritable(GuestPage page)
-            => (page.Permissions & GuestPagePermission.Write) != 0 || page.WriteRetained;
-
-        private static bool LeavesGpaMap(GuestPage page)
-            => NoAccessMapsDisabled && page.Permissions == GuestPagePermission.None;
-
-        // An alias may sit on read-only host memory, so only a private page is mapped writable while it has no access.
-        private static bool RetainsWriteWithoutAccess(GuestPagePermission perm, bool isAlias)
-            => perm == GuestPagePermission.None && !NoAccessMapsDisabled && !isAlias;
-
         private static WhvMapGpaRangeFlags MapFlags(GuestPage page)
-            => MapsWritable(page)
+            => page.MapsWritable
                 ? WhvMapGpaRangeFlags.Read | WhvMapGpaRangeFlags.Write | WhvMapGpaRangeFlags.Execute
                 : WhvMapGpaRangeFlags.Read | WhvMapGpaRangeFlags.Execute;
 
@@ -2034,7 +2019,7 @@ namespace Brovan.Core.Emulation
         // A freed private window page keeps its GPA map, since the next commit at its address gets the same slot.
         private bool CanPark(ulong guest, GuestPage page)
             => !GuestPaging.ParkingDisabled
-               && !NoAccessMapsDisabled
+               && !GuestPagePermissions.NoAccessMapsDisabled
                && !page.IsAlias
                && page.OwnedBacking != IntPtr.Zero
                && (_trappedPages.Count == 0 || !_trappedPages.ContainsKey(guest))
@@ -2873,7 +2858,7 @@ namespace Brovan.Core.Emulation
                 }
 
                 cursor = runAddress + WhpConstants.PageSize;
-                if (page.HostPage == IntPtr.Zero || LeavesGpaMap(page))
+                if (page.HostPage == IntPtr.Zero || page.LeavesPartitionMap)
                     continue;
 
                 if (anyTrapped && _trappedPages.TryGetValue(runAddress, out bool writeOnly))
@@ -2900,7 +2885,7 @@ namespace Brovan.Core.Emulation
                     ulong nextAddress = runAddress + runSize;
                     if (anyKept && _keptMapStarts.Contains(nextAddress)) break;
                     if (!_mappedPages.TryGetValue(nextAddress, out GuestPage next)) break;
-                    if (LeavesGpaMap(next) || MapFlags(next) != runFlags) break;
+                    if (next.LeavesPartitionMap || MapFlags(next) != runFlags) break;
                     if (anyTrapped && _trappedPages.ContainsKey(nextAddress)) break;
                     if (next.HostPage.ToInt64() != runHostBaseLong + (long)runSize) break;
                     holdsNoAccess |= next.Permissions == GuestPagePermission.None;
@@ -3035,7 +3020,7 @@ namespace Brovan.Core.Emulation
                     if (_paging.IsParkedAt(address, new IntPtr(map.Host.ToInt64() + (long)off))) continue;
                     return false;
                 }
-                if (page.HostPage == IntPtr.Zero || LeavesGpaMap(page)) return false;
+                if (page.HostPage == IntPtr.Zero || page.LeavesPartitionMap) return false;
                 if (page.HostPage.ToInt64() != map.Host.ToInt64() + (long)off) return false;
 
                 WhvMapGpaRangeFlags flags;
@@ -3328,7 +3313,7 @@ namespace Brovan.Core.Emulation
                 if (!_mappedPages.TryGetValue(address, out GuestPage page)
                     || page == null
                     || page.HostPage == IntPtr.Zero
-                    || LeavesGpaMap(page))
+                    || page.LeavesPartitionMap)
                 {
                     address += WhpConstants.PageSize;
                     continue;
@@ -3358,7 +3343,7 @@ namespace Brovan.Core.Emulation
                 {
                     if (anyKept && _keptMapStarts.Contains(address + runSize)) break;
                     if (!_mappedPages.TryGetValue(address + runSize, out GuestPage next) || next == null) break;
-                    if (LeavesGpaMap(next) || MapFlags(next) != runFlags) break;
+                    if (next.LeavesPartitionMap || MapFlags(next) != runFlags) break;
                     if (next.HostPage == IntPtr.Zero) break;
                     if (anyTrapped && _trappedPages.ContainsKey(address + runSize)) break;
                     if (next.HostPage.ToInt64() != runHostBaseLong + (long)runSize) break;
@@ -3906,7 +3891,7 @@ namespace Brovan.Core.Emulation
             }
 
             if (!_mappedPages.TryGetValue(pageGpa, out GuestPage page) || page == null
-                || page.HostPage == IntPtr.Zero || LeavesGpaMap(page))
+                || page.HostPage == IntPtr.Zero || page.LeavesPartitionMap)
                 return;
 
             WhvMapGpaRangeFlags flags = _trappedPages.TryGetValue(pageGpa, out bool writeOnly) && writeOnly

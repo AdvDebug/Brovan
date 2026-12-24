@@ -32,6 +32,11 @@ namespace Brovan.Core.Emulation
 
         public bool WriteRetained { get; init; }
 
+        // The guest PTE holds the write bit, so a partition mapping that was writable once stays writable.
+        public bool MapsWritable => (Permissions & GuestPagePermission.Write) != 0 || WriteRetained;
+
+        public bool LeavesPartitionMap => GuestPagePermissions.NoAccessMapsDisabled && Permissions == GuestPagePermission.None;
+
         // Only the watch state changes in place, so a reader without a lock sees one whole mapping.
         public WatchState Watch;
 
@@ -48,6 +53,12 @@ namespace Brovan.Core.Emulation
 
     internal static class GuestPagePermissions
     {
+        public static readonly bool NoAccessMapsDisabled = Environment.GetEnvironmentVariable("BROVAN_NO_NOACCESS_MAPS") == "1";
+
+        // An alias may sit on read-only host memory, so only a private page is mapped writable before a grant.
+        public static bool RetainsWrite(GuestPagePermission permission, bool isAlias)
+            => permission == GuestPagePermission.None && !NoAccessMapsDisabled && !isAlias;
+
         public static GuestPagePermission FromProtection(MemoryProtection protection)
         {
             GuestPagePermission perm = GuestPagePermission.None;

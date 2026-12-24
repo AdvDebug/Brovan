@@ -2329,7 +2329,7 @@ namespace Brovan.Core.Emulation
                 return Fail();
 
             // The claimed range is this image's, so the fill reads the file with no address space lock held. NT shows no
-            // image page before its content. The claim stays read-write because a no-access range costs a memslot rebuild on KVM.
+            // image page before its content, and this claim shows zeros.
             if (Fill && !WritePeImageHeadersAndSections(Library, BaseAddress, ImageSize, Module, Extents))
             {
                 UnmapMemoryRuns(BaseAddress, ImageSize, UnmapImage: true);

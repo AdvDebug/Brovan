@@ -459,7 +459,7 @@ namespace Brovan.Core.Emulation
                         HostPage = pageHost,
                         OwnedBacking = backing,
                         Permissions = perm,
-                        WriteRetained = revived && InstalledWritableAt(guest, pageHost),
+                        WriteRetained = GuestPagePermissions.RetainsWrite(perm, false) || (revived && InstalledWritableAt(guest, pageHost)),
                     };
                     SetGuestPage(guest, page);
                 }
@@ -504,7 +504,7 @@ namespace Brovan.Core.Emulation
                     OwnedBacking = owned,
                     IsAlias = current?.IsAlias ?? false,
                     Permissions = perm,
-                    WriteRetained = false,
+                    WriteRetained = current?.MapsWritable ?? GuestPagePermissions.RetainsWrite(perm, false),
                     Watch = current?.Watch ?? default,
                 };
                 if (current == null)
@@ -633,10 +633,11 @@ namespace Brovan.Core.Emulation
                 GuestPagePermission old = page.Permissions;
                 bool wasWritable = (old & GuestPagePermission.Write) != 0;
 
-                if (old == GuestPagePermission.None || perm == GuestPagePermission.None || (writable && !MapsWritable(page)))
-                    MarkSpanDirty(guest, KvmConstants.PageSize);
+                GuestPage next = page.WithPermissions(perm, page.MapsWritable);
+                _paging.ReplacePage(guest, next);
 
-                _paging.ReplacePage(guest, page.WithPermissions(perm, page.WriteRetained || wasWritable));
+                if (next.MapsWritable != page.MapsWritable || next.LeavesPartitionMap != page.LeavesPartitionMap)
+                    MarkSpanDirty(guest, KvmConstants.PageSize);
 
                 if (wasWritable == writable && (old == GuestPagePermission.None) == (perm == GuestPagePermission.None))
                     continue;
@@ -676,13 +677,8 @@ namespace Brovan.Core.Emulation
             }
         }
 
-        // A memslot stays writable once write is granted and the guest PTE holds the current write bit.
-        // Removing write then needs no slot split, which deletes and refaults the slot.
-        private static bool MapsWritable(GuestPage page)
-            => (page.Permissions & GuestPagePermission.Write) != 0 || page.WriteRetained;
-
         private static uint SlotFlags(GuestPage page)
-            => MapsWritable(page) ? 0 : KvmConstants.MemSlotReadOnly;
+            => page.MapsWritable ? 0 : KvmConstants.MemSlotReadOnly;
 
         public bool WatchWrites(ulong address, ulong size)
         {
@@ -2908,7 +2904,7 @@ namespace Brovan.Core.Emulation
                     if (_paging.IsParkedAt(address, new IntPtr(slot.Host.ToInt64() + (long)off))) continue;
                     return false;
                 }
-                if (page.HostPage == IntPtr.Zero || page.Permissions == GuestPagePermission.None) return false;
+                if (page.HostPage == IntPtr.Zero || page.LeavesPartitionMap) return false;
                 if (page.HostPage.ToInt64() != slot.Host.ToInt64() + (long)off) return false;
 
                 uint flags;
@@ -2958,7 +2954,7 @@ namespace Brovan.Core.Emulation
                 }
 
                 cursor = runAddress + KvmConstants.PageSize;
-                if (page.HostPage == IntPtr.Zero || page.Permissions == GuestPagePermission.None)
+                if (page.HostPage == IntPtr.Zero || page.LeavesPartitionMap)
                     continue;
 
                 if (anyTrapped && _trappedPages.TryGetValue(runAddress, out bool writeOnly))
@@ -2977,7 +2973,7 @@ namespace Brovan.Core.Emulation
                     ulong nextAddress = runAddress + runSize;
                     if (anyKept && _keptSlotStarts.Contains(nextAddress)) break;
                     if (!_mappedPages.TryGetValue(nextAddress, out GuestPage next)) break;
-                    if (next.Permissions == GuestPagePermission.None || SlotFlags(next) != runFlags) break;
+                    if (next.LeavesPartitionMap || SlotFlags(next) != runFlags) break;
                     if (anyTrapped && _trappedPages.ContainsKey(nextAddress)) break;
                     if (next.HostPage.ToInt64() != runHostBaseLong + (long)runSize) break;
                     runSize += KvmConstants.PageSize;
@@ -3185,7 +3181,7 @@ namespace Brovan.Core.Emulation
                 if (!_mappedPages.TryGetValue(address, out GuestPage page)
                     || page == null
                     || page.HostPage == IntPtr.Zero
-                    || page.Permissions == GuestPagePermission.None)
+                    || page.LeavesPartitionMap)
                 {
                     address += KvmConstants.PageSize;
                     continue;
@@ -3207,7 +3203,7 @@ namespace Brovan.Core.Emulation
                 {
                     if (anyKept && _keptSlotStarts.Contains(address + runSize)) break;
                     if (!_mappedPages.TryGetValue(address + runSize, out GuestPage next) || next == null) break;
-                    if (next.Permissions == GuestPagePermission.None || SlotFlags(next) != runFlags) break;
+                    if (next.LeavesPartitionMap || SlotFlags(next) != runFlags) break;
                     if (next.HostPage == IntPtr.Zero) break;
                     if (anyTrapped && _trappedPages.ContainsKey(address + runSize)) break;
                     if (next.HostPage.ToInt64() != runHostBaseLong + (long)runSize) break;
