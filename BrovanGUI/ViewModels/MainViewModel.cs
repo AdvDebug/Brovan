@@ -743,11 +743,16 @@ namespace BrovanGUI.ViewModels
 
         public void AddDroppedFile(string Path)
         {
-            if (BrovanHost.IsProgram(Path) || IsInstallerPackage(Path))
+            if (BrovanHost.IsProgram(Path) || IsInstallerPackage(Path) || IsArchive(Path))
                 AddProfileFromPath(Path);
             else
                 ReportProblem(System.IO.Path.GetFileName(Path) + " was not added. It is not a Windows or Linux program, or it could not be read.");
         }
+
+        private static readonly string[] ArchiveExtensions = { ".zip", ".rar", ".7z", ".gz", ".xz", ".iso", ".wim", ".esd" };
+
+        private static bool IsArchive(string Path) =>
+            Array.Exists(ArchiveExtensions, Extension => Path.EndsWith(Extension, StringComparison.OrdinalIgnoreCase)) && !BrovanHost.IsProgram(Path);
 
         // A Windows Installer package is not a program to keep. Its setup runs once, and what it installs joins the library.
         private static bool IsInstallerPackage(string Path) =>
@@ -809,6 +814,12 @@ namespace BrovanGUI.ViewModels
             if (IsInstallerPackage(Path))
             {
                 SetPendingPackage(Path);
+                return;
+            }
+
+            if (IsArchive(Path))
+            {
+                ReportProblem(System.IO.Path.GetFileName(Path) + " was not added, because it is a container of other files. Unpack it first, then add the program from inside it.");
                 return;
             }
 
