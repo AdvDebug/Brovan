@@ -267,6 +267,10 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 return;
             }
 
+            // exit() runs the destructors of a driver that the probe may still be loading.
+            if (!GeneralHelper.IsWindows && Volatile.Read(ref DisplayProbe) == null)
+                AppDomain.CurrentDomain.ProcessExit += static (_, _) => EndDisplayProbe();
+
             Task<ProbeResult> Probe = Task.Factory.StartNew(RunProbe, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
             Volatile.Write(ref DisplayProbe, Probe);
             Probe.ContinueWith(_ =>
