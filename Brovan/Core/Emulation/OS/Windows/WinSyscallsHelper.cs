@@ -1053,7 +1053,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         public bool WritePadded(ulong Address, ulong Length, ReadOnlySpan<byte> Produced)
         {
-            if (!Emulator.WriteMemory(Address, Produced))
+            if (!Produced.IsEmpty && !Emulator.WriteMemory(Address, Produced))
                 return false;
 
             ulong Done = (ulong)Produced.Length;

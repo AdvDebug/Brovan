@@ -1,3 +1,5 @@
+using System.Runtime.InteropServices;
+using Brovan.Core.Emulation.OS.SharedHelpers;
 using System.Buffers.Binary;
 using static Brovan.Core.Helpers.BinaryHelpers;
 
@@ -12,7 +14,6 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         private const uint D3DDDIFMT_X1R5G5B5 = 24;
         private const uint D3DDDIFMT_A1R5G5B5 = 25;
         private const uint D3DDDIFMT_P8 = 41;
-        private const int ColorTableBytes = 256 * 4;
 
         public NTSTATUS Handle(BinaryEmulator Instance)
         {
@@ -35,6 +36,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 return NTSTATUS.STATUS_INVALID_PARAMETER;
 
             ushort BitsPerPixel;
+            Win32kBitmap Layout = default;
             switch (Format)
             {
                 case D3DDDIFMT_R8G8B8:
@@ -45,14 +47,25 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                     BitsPerPixel = 32;
                     break;
                 case D3DDDIFMT_R5G6B5:
+                    BitsPerPixel = 16;
+                    (Layout.RedMask, Layout.GreenMask, Layout.BlueMask) = (0xF800, 0x07E0, 0x001F);
+                    break;
                 case D3DDDIFMT_X1R5G5B5:
                 case D3DDDIFMT_A1R5G5B5:
                     BitsPerPixel = 16;
+                    (Layout.RedMask, Layout.GreenMask, Layout.BlueMask) = (0x7C00, 0x03E0, 0x001F);
                     break;
                 case D3DDDIFMT_P8:
                     BitsPerPixel = 8;
-                    if (ColorTable != 0 && !Instance.ReadMemory(ColorTable, Instance.WinHelper.Shared.GetSpan(ColorTableBytes).Slice(0, ColorTableBytes)))
+                    if (ColorTable == 0)
+                        break;
+
+                    Layout.Colors = new uint[Win32kHelper.MaxDibColors];
+                    if (!Instance.ReadMemory(ColorTable, MemoryMarshal.AsBytes(Layout.Colors.AsSpan())))
                         return NTSTATUS.STATUS_ACCESS_VIOLATION;
+
+                    for (int Index = 0; Index < Layout.Colors.Length; Index++)
+                        Layout.Colors[Index] = HostColor.FromColorRef(Layout.Colors[Index] & 0x00FFFFFF);
                     break;
                 default:
                     return NTSTATUS.STATUS_INVALID_PARAMETER;
@@ -67,7 +80,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 return NTSTATUS.STATUS_INVALID_PARAMETER;
 
             ulong Hdc = 0;
-            ulong Bitmap = CreateSurface(Instance, Memory, Width, Height, Pitch, BitsPerPixel);
+            ulong Bitmap = CreateSurface(Instance, Memory, Width, Height, Pitch, BitsPerPixel, Layout);
             if (Bitmap != 0)
             {
                 Hdc = Win32kHelper.CreateDeviceContext(Instance, 0, false);
@@ -92,12 +105,13 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         }
 
         // NT bCreateDIB: rows step by the DWORD aligned size of the whole pixels in the pitch, not by the pitch.
-        private static ulong CreateSurface(BinaryEmulator Instance, ulong Memory, int Width, int Height, uint Pitch, ushort BitsPerPixel)
+        private static ulong CreateSurface(BinaryEmulator Instance, ulong Memory, int Width, int Height, uint Pitch, ushort BitsPerPixel,
+            in Win32kBitmap Layout)
         {
-            if (BitsPerPixel < 24)
+            if (BitsPerPixel == 8 && Layout.Colors == null)
             {
                 if ((Instance.Settings.Flags & LogFlags.Issues) != 0)
-                    Instance.TriggerEventMessage($"[!] NtGdiDdDDICreateDCFromMemory: a {BitsPerPixel} bpp surface is not implemented.", LogFlags.Issues);
+                    Instance.TriggerEventMessage("[!] NtGdiDdDDICreateDCFromMemory: an 8 bpp surface with no colour table is not implemented.", LogFlags.Issues);
                 return 0;
             }
 
@@ -118,6 +132,10 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 BitsSize = BitsSize,
                 TopDown = true,
                 CallerOwnsBits = true,
+                Colors = Layout.Colors,
+                RedMask = Layout.RedMask,
+                GreenMask = Layout.GreenMask,
+                BlueMask = Layout.BlueMask,
             });
         }
     }

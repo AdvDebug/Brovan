@@ -148,7 +148,8 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             }
             else if (Depth == 1)
             {
-                BinaryPrimitives.WriteUInt32LittleEndian(Table.Slice(4), 0x00FFFFFF);
+                BinaryPrimitives.WriteUInt32LittleEndian(Table, Bitmap.Colors != null ? Bitmap.Colors[0] & 0x00FFFFFF : 0);
+                BinaryPrimitives.WriteUInt32LittleEndian(Table.Slice(4), Bitmap.Colors != null ? Bitmap.Colors[1] & 0x00FFFFFF : 0x00FFFFFF);
             }
 
             if (V5)
@@ -170,7 +171,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 Span<uint> Pixels = Rented.AsSpan(0, Bitmap.Width);
                 for (int Row = 0; Row < Bitmap.Height; Row++)
                 {
-                    if (!Win32kHelper.TryReadBitmapBlock(Instance, Bitmap, 0, Row, Bitmap.Width, 1, Pixels))
+                    if (!Win32kHelper.TryReadBitmapBlock(Instance, Bitmap, 0, Row, Bitmap.Width, 1, Pixels, Bitmap.BitsPerPixel == 1 && Bitmap.Colors != null))
                         return false;
 
                     Span<byte> Line = Bits.Slice((Bitmap.Height - 1 - Row) * Stride, Stride);

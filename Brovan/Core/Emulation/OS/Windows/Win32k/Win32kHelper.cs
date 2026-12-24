@@ -132,6 +132,17 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         public uint SectionOffset;
         public bool CallerOwnsBits;
         public ForeignWindows.Surface Foreign;
+
+        // A monochrome bitmap without a table is drawn in the colours of the DC.
+        public uint[] Colors;
+        public uint RedMask;
+        public uint GreenMask;
+        public uint BlueMask;
+
+        public bool HasMasks => (RedMask | GreenMask | BlueMask) != 0;
+
+        public bool IsConverted => Colors != null
+            || (HasMasks && !(RedMask == 0x00FF0000 && GreenMask == 0x0000FF00 && BlueMask == 0x000000FF));
     }
 
     internal readonly ref struct CallBuffer
@@ -409,6 +420,9 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             public readonly Dictionary<ulong, Win32kDeviceContext> DeviceContexts = new();
             public bool WorldTransformRefusalReported;
             public readonly Dictionary<ulong, Win32kPenBrush> PenBrushObjects = new();
+
+            // PALETTEENTRY values, red in the low byte.
+            public readonly Dictionary<ulong, uint[]> Palettes = new();
             public readonly Dictionary<ulong, Win32kBitmap> Bitmaps = new();
 
             // GDI objects that a DC or one of its saved states selects, and whether they are deleted.
@@ -2197,13 +2211,84 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             return CreatePenBrush(Instance, new Win32kPenBrush { ColorRef = ColorRef });
         }
 
-        internal static ulong CreatePaletteHandle(BinaryEmulator Instance)
+        internal static ulong CreatePaletteHandle(BinaryEmulator Instance, uint[] Entries)
         {
             ulong Handle = Instance.WinHelper.AllocateGdiHandle(PaletteHandleType);
+            if (Handle != 0)
+                GetState(Instance).Palettes[Handle] = Entries;
 
             Instance.SetLastWinError(Handle == 0 ? ERROR_INVALID_PARAMETER : ERROR_SUCCESS);
             return Handle;
         }
+
+        // NT: the entries of the stock palette. A display without a palette uses no other default.
+        private static readonly uint[] DefaultPaletteEntries =
+        [
+            0x000000, 0x000080, 0x008000, 0x008080, 0x800000, 0x800080, 0x808000, 0xC0C0C0, 0xC0DCC0, 0xF0CAA6,
+            0xF0FBFF, 0xA4A0A0, 0x808080, 0x0000FF, 0x00FF00, 0x00FFFF, 0xFF0000, 0xFF00FF, 0xFFFF00, 0xFFFFFF,
+        ];
+
+        internal static bool TryGetPalette(BinaryEmulator Instance, ulong Handle, out uint[] Entries)
+        {
+            Win32kState State = GetState(Instance);
+            if (State.Palettes.TryGetValue(Handle, out Entries))
+                return true;
+
+            Entries = DefaultPaletteEntries;
+            return Handle != 0 && Handle == State.StockObjects[DefaultPaletteIndex];
+        }
+
+        // NT: the entries between the halves of the default palette (win32kbase), each with PC_NOCOLLAPSE.
+        private static readonly uint[] HalftoneMiddle =
+        [
+            0x330000, 0x000033, 0x330033, 0x333300, 0x161616, 0x1C1C1C, 0x222222, 0x292929, 0x555555, 0x4D4D4D, 0x424242, 0x393939,
+            0x807CFF, 0x5050FF, 0x9300D6, 0xFFECCC, 0xC6D6EF, 0xD6E7E7, 0x90A9AD, 0x00FF33, 0x000066, 0x000099, 0x0000CC, 0x003300,
+            0x003333, 0x003366, 0x003399, 0x0033CC, 0x0033FF, 0x006600, 0x006633, 0x006666, 0x006699, 0x0066CC, 0x0066FF, 0x009900,
+            0x009933, 0x009966, 0x009999, 0x0099CC, 0x0099FF, 0x00CC00, 0x00CC33, 0x00CC66, 0x00CC99, 0x00CCCC, 0x00CCFF, 0x00FF66,
+            0x00FF99, 0x00FFCC, 0x33FF00, 0xFF0033, 0x330066, 0x330099, 0x3300CC, 0x3300FF, 0xFF3300, 0x333333, 0x333366, 0x333399,
+            0x3333CC, 0x3333FF, 0x336600, 0x336633, 0x336666, 0x336699, 0x3366CC, 0x3366FF, 0x339900, 0x339933, 0x339966, 0x339999,
+            0x3399CC, 0x3399FF, 0x33CC00, 0x33CC33, 0x33CC66, 0x33CC99, 0x33CCCC, 0x33CCFF, 0x33FF33, 0x33FF66, 0x33FF99, 0x33FFCC,
+            0x33FFFF, 0x660000, 0x660033, 0x660066, 0x660099, 0x6600CC, 0x6600FF, 0x663300, 0x663333, 0x663366, 0x663399, 0x6633CC,
+            0x6633FF, 0x666600, 0x666633, 0x666666, 0x666699, 0x6666CC, 0x669900, 0x669933, 0x669966, 0x669999, 0x6699CC, 0x6699FF,
+            0x66CC00, 0x66CC33, 0x66CC99, 0x66CCCC, 0x66CCFF, 0x66FF00, 0x66FF33, 0x66FF99, 0x66FFCC, 0xCC00FF, 0xFF00CC, 0x999900,
+            0x993399, 0x990099, 0x9900CC, 0x990000, 0x993333, 0x990066, 0x9933CC, 0x9900FF, 0x996600, 0x996633, 0x993366, 0x996699,
+            0x9966CC, 0x9933FF, 0x999933, 0x999966, 0x999999, 0x9999CC, 0x9999FF, 0x99CC00, 0x99CC33, 0x66CC66, 0x99CC99, 0x99CCCC,
+            0x99CCFF, 0x99FF00, 0x99FF33, 0x99CC66, 0x99FF99, 0x99FFCC, 0x99FFFF, 0xCC0000, 0x990033, 0xCC0066, 0xCC0099, 0xCC00CC,
+            0x993300, 0xCC3333, 0xCC3366, 0xCC3399, 0xCC33CC, 0xCC33FF, 0xCC6600, 0xCC6633, 0x996666, 0xCC6699, 0xCC66CC, 0x9966FF,
+            0xCC9900, 0xCC9933, 0xCC9966, 0xCC9999, 0xCC99CC, 0xCC99FF, 0xCCCC00, 0xCCCC33, 0xCCCC66, 0xCCCC99, 0xCCCCCC, 0xCCCCFF,
+            0xCCFF00, 0xCCFF33, 0x99FF66, 0xCCFF99, 0xCCFFCC, 0xCCFFFF, 0xCC0033, 0xFF0066, 0xFF0099, 0xCC3300, 0xFF3333, 0xFF3366,
+            0xFF3399, 0xFF33CC, 0xFF33FF, 0xFF6600, 0xFF6633, 0xCC6666, 0xFF6699, 0xFF66CC, 0xCC66FF, 0xFF9900, 0xFF9933, 0xFF9966,
+            0xFF9999, 0xFF99CC, 0xFF99FF, 0xFFCC00, 0xFFCC33, 0xFFCC66, 0xFFCC99, 0xFFCCCC, 0xFFCCFF, 0xFFFF33, 0xCCFF66, 0xFFFF99,
+            0xFFFFCC, 0x6666FF, 0x66FF66, 0x66FFFF, 0xFF6666, 0xFF66FF, 0xFFFF66, 0x2100A5, 0x5F5F5F, 0x777777, 0x868686, 0x969696,
+            0xCBCBCB, 0xB2B2B2, 0xD7D7D7, 0xDDDDDD, 0xE3E3E3, 0xEAEAEA, 0xF1F1F1, 0xF8F8F8,
+        ];
+
+        internal static ulong CreateHalftonePalette(BinaryEmulator Instance)
+        {
+            int Half = DefaultPaletteEntries.Length / 2;
+            uint[] Entries = new uint[MaxDibColors];
+            DefaultPaletteEntries.AsSpan(0, Half).CopyTo(Entries);
+            DefaultPaletteEntries.AsSpan(Half).CopyTo(Entries.AsSpan(MaxDibColors - Half));
+            for (int Index = 0; Index < HalftoneMiddle.Length; Index++)
+                Entries[Half + Index] = HalftoneMiddle[Index] | EntryNoCollapse;
+
+            return CreatePaletteHandle(Instance, Entries);
+        }
+
+        private const uint EntryNoCollapse = 0x04000000;
+
+        internal static bool TryResizePalette(BinaryEmulator Instance, ulong Handle, int Count)
+        {
+            Dictionary<ulong, uint[]> Palettes = GetState(Instance).Palettes;
+            if (!Palettes.TryGetValue(Handle, out uint[] Entries) || Count <= 0 || Count > MaxPaletteEntries)
+                return false;
+
+            Array.Resize(ref Entries, Count);
+            Palettes[Handle] = Entries;
+            return true;
+        }
+
+        internal const int MaxPaletteEntries = 1024;
 
         internal static Win32kPenBrush ResolvePenBrush(BinaryEmulator Instance, ulong Handle, bool IsPen)
         {
@@ -2838,6 +2923,18 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             return true;
         }
 
+        internal static void SetBitmapFormat(BinaryEmulator Instance, ulong Handle, in Win32kBitmap Format)
+        {
+            ref Win32kBitmap Bitmap = ref CollectionsMarshal.GetValueRefOrNullRef(GetState(Instance).Bitmaps, Handle);
+            if (Unsafe.IsNullRef(ref Bitmap))
+                return;
+
+            Bitmap.Colors = Format.Colors;
+            Bitmap.RedMask = Format.RedMask;
+            Bitmap.GreenMask = Format.GreenMask;
+            Bitmap.BlueMask = Format.BlueMask;
+        }
+
         // The bitmap owns its bits from here on, and RemoveBitmap releases them, unless CallerOwnsBits.
         internal static ulong AddBitmap(BinaryEmulator Instance, in Win32kBitmap Bitmap, bool Stock = false)
         {
@@ -2859,6 +2956,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             if (Copy == 0 || !TryGetBitmap(Instance, Copy, out Win32kBitmap Target))
                 return 0;
 
+            SetBitmapFormat(Instance, Copy, Source with { Colors = (uint[])Source.Colors?.Clone() });
             int RowBytes = Math.Min(Source.Stride, Target.Stride);
             Span<byte> Row = Instance.WinHelper.Shared.GetSpan((ulong)RowBytes).Slice(0, RowBytes);
             for (int Y = 0; Y < Height; Y++)
@@ -3072,8 +3170,9 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         internal const uint BI_RGB = 0;
         internal const uint BI_BITFIELDS = 3;
         internal const uint DIB_RGB_COLORS = 0;
+        internal const uint DIB_PAL_COLORS = 1;
         private const int BitfieldMasksOffset = 0x28;
-        private const int MaxDibColors = 256;
+        internal const int MaxDibColors = 256;
 
         internal struct DibHeader
         {
@@ -3144,26 +3243,33 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             return true;
         }
 
-        // DIB_PAL_COLORS tables name entries of the DC palette, which Brovan does not model.
-        internal static bool TryReadDibColors(BinaryEmulator Instance, in DibHeader Header, uint Usage, Span<uint> Colors, out int Count)
+        // Hdc gives the palette that a DIB_PAL_COLORS table names entries of.
+        internal static bool TryReadDibColors(BinaryEmulator Instance, ulong Hdc, in DibHeader Header, uint Usage, Span<uint> Colors, out int Count)
         {
             Count = 0;
-            if (Usage != DIB_RGB_COLORS)
+            if (Usage > DIB_PAL_COLORS)
                 return false;
 
             int Max = 1 << Header.BitsPerPixel;
             bool Core = Header.HeaderSize == BitmapCoreHeaderSize;
             int Entries = Core || Header.ColorsUsed == 0 || Header.ColorsUsed > (uint)Max ? Max : (int)Header.ColorsUsed;
-            int EntrySize = Core ? 3 : 4;
+            int EntrySize = Usage == DIB_PAL_COLORS ? 2 : Core ? 3 : 4;
 
             Span<byte> Table = stackalloc byte[MaxDibColors * 4];
             Table = Table.Slice(0, Entries * EntrySize);
             if (!Instance.ReadMemory(Header.Address + Header.HeaderSize, Table, (uint)Table.Length))
                 return false;
 
+            TryGetPalette(Instance, GetDcSelectedPalette(Instance, Hdc), out uint[] Palette);
             for (int i = 0; i < Entries; i++)
             {
                 int Offset = i * EntrySize;
+                if (Usage == DIB_PAL_COLORS)
+                {
+                    Colors[i] = HostColor.FromColorRef(Palette[BinaryPrimitives.ReadUInt16LittleEndian(Table.Slice(Offset)) % Palette.Length] & 0x00FFFFFF);
+                    continue;
+                }
+
                 Colors[i] = (uint)(Table[Offset] | (Table[Offset + 1] << 8) | (Table[Offset + 2] << 16));
             }
 
@@ -3171,8 +3277,37 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             return true;
         }
 
+        internal static bool TryReadDibFormat(BinaryEmulator Instance, ulong Hdc, in DibHeader Header, uint Usage, out Win32kBitmap Format)
+        {
+            Format = default;
+            switch (Header.BitsPerPixel)
+            {
+                case 1 or 4 or 8 when Header.Compression == BI_RGB:
+                    Format.Colors = new uint[1 << Header.BitsPerPixel];
+                    return TryReadDibColors(Instance, Hdc, Header, Usage, Format.Colors, out _);
+
+                case 16 or 32 when Header.Compression == BI_BITFIELDS:
+                    Format.RedMask = Header.RedMask;
+                    Format.GreenMask = Header.GreenMask;
+                    Format.BlueMask = Header.BlueMask;
+                    return Format.HasMasks;
+
+                case 16 when Header.Compression == BI_RGB:
+                    Format.RedMask = 0x7C00;
+                    Format.GreenMask = 0x03E0;
+                    Format.BlueMask = 0x001F;
+                    return true;
+
+                case 24 or 32:
+                    return Header.Compression == BI_RGB;
+
+                default:
+                    return false;
+            }
+        }
+
         // Reads a block that lies inside bits of BufferRows rows, with Y in rows from the top of those rows.
-        private static bool TryReadDibBlock(BinaryEmulator Instance, ulong BitsAddress, in DibHeader Header, uint Usage, long BufferRows,
+        private static bool TryReadDibBlock(BinaryEmulator Instance, ulong Hdc, ulong BitsAddress, in DibHeader Header, uint Usage, long BufferRows,
             int X, int Y, int Width, int Height, Span<uint> Destination)
         {
             if (BitsAddress == 0 || Header.Planes != 1 || Width < 0 || Height < 0)
@@ -3189,7 +3324,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
             Span<uint> Colors = stackalloc uint[MaxDibColors];
             int ColorCount = 0;
-            if (Indexed && !TryReadDibColors(Instance, Header, Usage, Colors, out ColorCount))
+            if (Indexed && !TryReadDibColors(Instance, Hdc, Header, Usage, Colors, out ColorCount))
                 return false;
 
             uint RedMask = Header.Compression == BI_BITFIELDS ? Header.RedMask : (Bpp == 16 ? 0x7C00u : 0x00FF0000u);
@@ -3295,7 +3430,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             long Top = Math.Max(SourceTop, 0L);
             long Bottom = Math.Min(SourceTop + SourceHeight, BufferRows);
             if (Right <= Left || Bottom <= Top)
-                return TryReadDibBlock(Instance, BitsAddress, Header, Usage, BufferRows, 0, 0, 0, 0, Span<uint>.Empty);
+                return TryReadDibBlock(Instance, Hdc, BitsAddress, Header, Usage, BufferRows, 0, 0, 0, 0, Span<uint>.Empty);
 
             int BlockWidth = (int)(Right - Left);
             int BlockHeight = (int)(Bottom - Top);
@@ -3316,14 +3451,14 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             try
             {
                 Span<uint> Block = Pixels.AsSpan(0, BlockWidth * BlockHeight);
-                if (!TryReadDibBlock(Instance, BitsAddress, Header, Usage, BufferRows, (int)Left, (int)Top, BlockWidth, BlockHeight, Block))
+                if (!TryReadDibBlock(Instance, Hdc, BitsAddress, Header, Usage, BufferRows, (int)Left, (int)Top, BlockWidth, BlockHeight, Block))
                     return false;
 
                 Drawn = true;
                 BlitRows.Mirror(Block, ref Inside, SourceWidth, SourceHeight, MirrorX, MirrorY);
                 StretchJoin Join = Target.BitsAddress != 0 ? StretchJoin.None : Instance.WinHelper.ReadDcStretchJoin(Hdc);
                 return DrawSourcePart(Instance, Hdc, Target, DestX, DestY, DestWidth, DestHeight, Pixels, ForWindow, Pooled, Inside, SourceWidth,
-                    SourceHeight, false, Join, Rop, out Handed);
+                    SourceHeight, false, Join, Rop, false, out Handed);
             }
             finally
             {
@@ -3955,6 +4090,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
             RemovePenBrush(Instance, Handle);
             RemoveFont(Instance, Handle);
+            State.Palettes.Remove(Handle);
             State.RegionRects.Remove(Handle);
             return Instance.WinHelper.FreeGdiHandle(Handle);
         }
@@ -4406,11 +4542,10 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             return Handle != 0 && State.Bitmaps.TryGetValue(Handle, out Bitmap);
         }
 
-        // Packed colour and monochrome DDBs. A DIB section of a lower depth draws through a colour table the blit does not carry.
         internal static bool CanBlitBitmap(in Win32kBitmap Bitmap)
         {
             return Bitmap.Planes == 1
-                && (Bitmap.BitsPerPixel == 32 || Bitmap.BitsPerPixel == 24 || (Bitmap.BitsPerPixel == 1 && !Bitmap.DibSection))
+                && (Bitmap.BitsPerPixel is 1 or 24 or 32 || Bitmap.Colors != null || Bitmap.HasMasks)
                 && Bitmap.BitsAddress != 0
                 && Bitmap.Width > 0
                 && Bitmap.Height > 0;
@@ -4475,19 +4610,29 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             return Bitmap.BitsAddress + (ulong)((long)Line * Bitmap.Stride);
         }
 
-        // NT: a monochrome DDB bit is white when set. The leftmost pixel is the high bit.
-        private static bool TryReadMonoRow(BinaryEmulator Instance, in Win32kBitmap Bitmap, int Row, int X, int Width, Span<uint> Destination)
+        // The leftmost pixel is the high bit. Stored gives the values in memory instead of their colours.
+        private static bool TryReadPackedRow(BinaryEmulator Instance, in Win32kBitmap Bitmap, int Row, int X, int Width, Span<uint> Destination,
+            bool Stored = false)
         {
-            int FirstByte = X >> 3;
-            int Bytes = ((X + Width - 1) >> 3) - FirstByte + 1;
-            byte[] Rented = Bytes > MonoRowStackBytes ? ArrayPool<byte>.Shared.Rent(Bytes) : null;
-            Span<byte> Line = Rented != null ? Rented.AsSpan(0, Bytes) : stackalloc byte[MonoRowStackBytes].Slice(0, Bytes);
+            int Bpp = Bitmap.BitsPerPixel;
+            long FirstBit = (long)X * Bpp;
+            int FirstByte = (int)(FirstBit >> 3);
+            int Bytes = (int)((FirstBit + (long)Width * Bpp + 7) >> 3) - FirstByte;
+            byte[] Rented = Bytes > PackedRowStackBytes ? ArrayPool<byte>.Shared.Rent(Bytes) : null;
+            Span<byte> Line = Rented != null ? Rented.AsSpan(0, Bytes) : stackalloc byte[PackedRowStackBytes].Slice(0, Bytes);
             try
             {
                 if (!Instance.ReadMemory(BitmapRowAddress(Bitmap, Row) + (ulong)FirstByte, Line, (uint)Bytes))
                     return false;
 
-                DibRows.WidenIndexed(Line, X & 7, 1, Destination.Slice(0, Width), MonoColors);
+                Span<uint> Pixels = Destination.Slice(0, Width);
+                if (Bpp <= 8)
+                    DibRows.WidenIndexed(Line, (int)(FirstBit & 7), Bpp, Pixels, Stored ? IndexTable : Bitmap.Colors != null ? Bitmap.Colors : MonoColors);
+                else if (Stored)
+                    DibRows.WidenStored(Line, Bpp / 8, Pixels);
+                else
+                    DibRows.WidenMasked(Line, Bpp / 8, Pixels, Bitmap.RedMask, Bitmap.GreenMask, Bitmap.BlueMask);
+
                 return true;
             }
             finally
@@ -4497,9 +4642,67 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             }
         }
 
-        private const int MonoRowStackBytes = 512;
+        private const int PackedRowStackBytes = 512;
 
-        private static ReadOnlySpan<uint> MonoColors => [0, MonoWhite];
+        private static readonly uint[] MonoColors = [0, MonoWhite];
+
+        // Each index as its own colour, so a blit through it moves indexes.
+        private static readonly uint[] IndexTable = CreateIndexTable();
+
+        private static uint[] CreateIndexTable()
+        {
+            uint[] Table = new uint[MaxDibColors];
+            for (int Index = 0; Index < Table.Length; Index++)
+                Table[Index] = (uint)Index;
+
+            return Table;
+        }
+
+        private static bool TryWriteStoredRow(BinaryEmulator Instance, in Win32kBitmap Bitmap, int Row, int X, int Width, ReadOnlySpan<uint> Values, Span<byte> Packed)
+        {
+            int Bpp = Bitmap.BitsPerPixel;
+            long FirstBit = (long)X * Bpp;
+            int FirstByte = (int)(FirstBit >> 3);
+            int Bytes = (int)((FirstBit + (long)Width * Bpp + 7) >> 3) - FirstByte;
+            ulong Address = BitmapRowAddress(Bitmap, Row) + (ulong)FirstByte;
+            Span<byte> Line = Packed.Slice(0, Bytes);
+            if (Bpp < 8 && !Instance.ReadMemory(Address, Line, (uint)Bytes))
+                return false;
+
+            DibRows.PackStored(Values.Slice(0, Width), (int)(FirstBit & 7), Bpp, Line);
+            return Instance.WriteMemory(Address, Line);
+        }
+
+        private const int ColorMemoSlots = 256;
+
+        // Memo keeps the entries found for the last colours, two values a slot.
+        private static void ToStored(in Win32kBitmap Bitmap, ReadOnlySpan<uint> Pixels, Span<uint> Values, Span<uint> Memo)
+        {
+            if (Bitmap.Colors == null)
+            {
+                for (int Column = 0; Column < Pixels.Length; Column++)
+                {
+                    uint Pixel = Pixels[Column];
+                    Values[Column] = DibRows.NarrowChannel((Pixel >> 16) & 0xFF, Bitmap.RedMask) | DibRows.NarrowChannel((Pixel >> 8) & 0xFF, Bitmap.GreenMask)
+                        | DibRows.NarrowChannel(Pixel & 0xFF, Bitmap.BlueMask);
+                }
+
+                return;
+            }
+
+            for (int Column = 0; Column < Pixels.Length; Column++)
+            {
+                uint Key = (Pixels[Column] & 0x00FFFFFF) | 0x01000000;
+                int Slot = (int)((Key ^ (Key >> 7) ^ (Key >> 13)) % ColorMemoSlots) * 2;
+                if (Memo[Slot] != Key)
+                {
+                    Memo[Slot] = Key;
+                    Memo[Slot + 1] = (uint)DibRows.NearestColor(Bitmap.Colors, Key);
+                }
+
+                Values[Column] = Memo[Slot + 1];
+            }
+        }
 
         private static bool TryWriteMonoRow(BinaryEmulator Instance, in Win32kBitmap Bitmap, int Row, int X, int Width, ReadOnlySpan<uint> Source, Span<byte> Packed)
         {
@@ -4524,7 +4727,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         internal const int MonoThreshold = 382;
         private const uint MonoWhite = 0x00FFFFFF;
 
-        private static bool IsMonoBitmap(in Win32kBitmap Bitmap) => Bitmap.BitsPerPixel == 1;
+        private static bool IsMonoBitmap(in Win32kBitmap Bitmap) => Bitmap.BitsPerPixel == 1 && Bitmap.Colors == null;
 
         // NT: a monochrome source takes the destination's text colour for black and its background colour for white.
         // A colour source written to a monochrome destination is white where it matches the source background colour.
@@ -4549,10 +4752,10 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             BlitRows.SelectKey(Block, Key, MonoWhite);
         }
 
-        private static bool TryReadBitmapRow(BinaryEmulator Instance, in Win32kBitmap Bitmap, int Row, int X, int Width, Span<uint> Destination)
+        private static bool TryReadBitmapRow(BinaryEmulator Instance, in Win32kBitmap Bitmap, int Row, int X, int Width, Span<uint> Destination, bool Stored = false)
         {
-            if (IsMonoBitmap(Bitmap))
-                return TryReadMonoRow(Instance, Bitmap, Row, X, Width, Destination);
+            if (IsMonoBitmap(Bitmap) || Bitmap.IsConverted)
+                return TryReadPackedRow(Instance, Bitmap, Row, X, Width, Destination, Stored);
 
             int BytesPerPixel = Bitmap.BitsPerPixel / 8;
             int Bytes = Width * BytesPerPixel;
@@ -4588,7 +4791,8 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             return Instance.WriteMemory(Address, Line);
         }
 
-        internal static bool TryReadBitmapBlock(BinaryEmulator Instance, in Win32kBitmap Bitmap, int X, int Y, int Width, int Height, Span<uint> Destination)
+        internal static bool TryReadBitmapBlock(BinaryEmulator Instance, in Win32kBitmap Bitmap, int X, int Y, int Width, int Height, Span<uint> Destination,
+            bool Stored = false)
         {
             if (!CanBlitBitmap(Bitmap) || Width <= 0 || Height <= 0)
                 return false;
@@ -4618,7 +4822,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 if (Left != X || Right != X + Width)
                     Line.Clear();
 
-                if (!TryReadBitmapRow(Instance, Bitmap, SourceRow, Left, Right - Left, Line.Slice(Left - X)))
+                if (!TryReadBitmapRow(Instance, Bitmap, SourceRow, Left, Right - Left, Line.Slice(Left - X), Stored))
                     return false;
             }
 
@@ -4626,7 +4830,8 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         }
 
         internal static bool TryBlitBlockIntoBitmap(BinaryEmulator Instance, in Win32kBitmap Bitmap, int X, int Y, int Width, int Height,
-            ReadOnlySpan<uint> Source, int SourceWidth, int SourceHeight, uint Rop, uint PatternPixel, GdiClipRect[] Clip = null, uint? Blend = null)
+            ReadOnlySpan<uint> Source, int SourceWidth, int SourceHeight, uint Rop, uint PatternPixel, GdiClipRect[] Clip = null, uint? Blend = null,
+            bool Stored = false)
         {
             if (!CanBlitBitmap(Bitmap) || Width <= 0 || Height <= 0 || SourceWidth <= 0 || SourceHeight <= 0)
                 return false;
@@ -4642,7 +4847,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 return true;
 
             if (Clip == null)
-                return BlitRowsIntoBitmap(Instance, Bitmap, X, Y, Width, Height, Source, SourceWidth, SourceHeight, Rop, PatternPixel, Left, Top, Right, Bottom, Blend);
+                return BlitRowsIntoBitmap(Instance, Bitmap, X, Y, Width, Height, Source, SourceWidth, SourceHeight, Rop, PatternPixel, Left, Top, Right, Bottom, Blend, Stored);
 
             foreach (GdiClipRect Rect in Clip)
             {
@@ -4653,7 +4858,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 if (ClipRight <= ClipLeft || ClipBottom <= ClipTop)
                     continue;
 
-                if (!BlitRowsIntoBitmap(Instance, Bitmap, X, Y, Width, Height, Source, SourceWidth, SourceHeight, Rop, PatternPixel, ClipLeft, ClipTop, ClipRight, ClipBottom, Blend))
+                if (!BlitRowsIntoBitmap(Instance, Bitmap, X, Y, Width, Height, Source, SourceWidth, SourceHeight, Rop, PatternPixel, ClipLeft, ClipTop, ClipRight, ClipBottom, Blend, Stored))
                     return false;
             }
 
@@ -4662,8 +4867,12 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
         private static bool BlitRowsIntoBitmap(BinaryEmulator Instance, in Win32kBitmap Bitmap, int X, int Y, int Width, int Height,
             ReadOnlySpan<uint> Source, int SourceWidth, int SourceHeight, uint Rop, uint PatternPixel, int Left, int Top, int Right, int Bottom,
-            uint? Blend)
+            uint? Blend, bool Stored)
         {
+            if (Bitmap.IsConverted)
+                return BlitRowsIntoConverted(Instance, Bitmap, X, Y, Width, Height, Source, SourceWidth, SourceHeight, Rop, PatternPixel, Left, Top, Right,
+                    Bottom, Blend, Stored);
+
             if (Bitmap.Foreign != null)
                 Instance.WinHelper.ForeignWindows.AddDamage(Instance, Bitmap.Foreign, new GdiClipRect { Left = Left, Top = Top, Right = Right, Bottom = Bottom });
 
@@ -4794,10 +5003,79 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             }
         }
 
+        // NT: a rop works on the stored values, and a blend on the colours. Stored says that Source has stored values already.
+        private static bool BlitRowsIntoConverted(BinaryEmulator Instance, in Win32kBitmap Bitmap, int X, int Y, int Width, int Height,
+            ReadOnlySpan<uint> Source, int SourceWidth, int SourceHeight, uint Rop, uint PatternPixel, int Left, int Top, int Right, int Bottom,
+            uint? Blend, bool Stored)
+        {
+            int Columns = Right - Left;
+            uint Index = (Rop >> 16) & 0xFF;
+            bool Copy = Rop == SrcCopyRop;
+            bool ReadDestination = !Copy && RopUsesDestination(Rop);
+            Span<uint> Memo = stackalloc uint[2 * ColorMemoSlots];
+            Span<uint> Pattern = stackalloc uint[] { PatternPixel };
+            ToStored(Bitmap, Pattern, Pattern, Memo);
+
+            uint[] Rented = ArrayPool<uint>.Shared.Rent(2 * Columns);
+            int[] RentedMap = ArrayPool<int>.Shared.Rent(Columns);
+            byte[] Packed = ArrayPool<byte>.Shared.Rent((int)(((long)Columns * Bitmap.BitsPerPixel + 7) >> 3) + 1);
+            try
+            {
+                Span<uint> Pixels = Rented.AsSpan(0, Columns);
+                Span<uint> Line = Rented.AsSpan(Columns, Columns);
+                Span<int> Map = RentedMap.AsSpan(0, Columns);
+                BlitRows.FillColumnMap(Map, Left - X, Width, SourceWidth);
+
+                int GatheredRow = -1;
+                for (int Row = Top; Row < Bottom; Row++)
+                {
+                    int SourceRow = BlitRows.SampleAt(Row - Y, Height, SourceHeight);
+                    if (SourceRow != GatheredRow)
+                    {
+                        BlitRows.Gather(Source.Slice(SourceRow * SourceWidth, SourceWidth), Map, Pixels);
+                        GatheredRow = SourceRow;
+                        if (!Stored && Blend == null)
+                            ToStored(Bitmap, Pixels, Pixels, Memo);
+                    }
+
+                    if (Blend is uint Function)
+                    {
+                        if (!TryReadPackedRow(Instance, Bitmap, Row, Left, Columns, Line))
+                            return false;
+
+                        HostColor.BlendRow(Function, Pixels, Line, Line);
+                        ToStored(Bitmap, Line, Line, Memo);
+                    }
+                    else if (ReadDestination)
+                    {
+                        if (!TryReadPackedRow(Instance, Bitmap, Row, Left, Columns, Line, true))
+                            return false;
+
+                        BlitRows.ApplyRop(Index, Pattern[0], Pixels, Line);
+                    }
+                    else if (!Copy)
+                    {
+                        BlitRows.ApplyRopOverBlack(Index, Pattern[0], Pixels, Line);
+                    }
+
+                    if (!TryWriteStoredRow(Instance, Bitmap, Row, Left, Columns, Copy && Blend == null ? Pixels : Line, Packed))
+                        return false;
+                }
+
+                return true;
+            }
+            finally
+            {
+                ArrayPool<uint>.Shared.Return(Rented);
+                ArrayPool<int>.Shared.Return(RentedMap);
+                ArrayPool<byte>.Shared.Return(Packed);
+            }
+        }
+
         internal static bool BlitBlockToDc(BinaryEmulator Instance, ulong Hdc, int X, int Y, int Width, int Height,
             ReadOnlySpan<uint> Source, int SourceWidth, int SourceHeight, uint Rop, uint? Blend = null)
         {
-            return BlitBlockToDc(Instance, Hdc, X, Y, Width, Height, Source, null, false, SourceWidth, SourceHeight, Rop, Blend, out _);
+            return BlitBlockToDc(Instance, Hdc, X, Y, Width, Height, Source, null, false, SourceWidth, SourceHeight, Rop, Blend, false, out _);
         }
 
         // Takes ownership of Owned, which comes from RentGuiPixels.
@@ -4807,7 +5085,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             bool Taken = false;
             try
             {
-                return BlitBlockToDc(Instance, Hdc, X, Y, Width, Height, Owned, Owned, Pooled, SourceWidth, SourceHeight, Rop, Blend, out Taken);
+                return BlitBlockToDc(Instance, Hdc, X, Y, Width, Height, Owned, Owned, Pooled, SourceWidth, SourceHeight, Rop, Blend, false, out Taken);
             }
             finally
             {
@@ -4857,10 +5135,85 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             return true;
         }
 
+        // NT moves the stored values between equal formats, so equal colours of a table keep their places and a spare bit stays.
+        internal static bool SharesFormat(BinaryEmulator Instance, ulong DestDc, in Win32kBitmap Source)
+        {
+            if (!Source.IsConverted || !TryGetDcBitmap(Instance, DestDc, out Win32kBitmap Dest) || !Dest.IsConverted || Source.BitsPerPixel != Dest.BitsPerPixel)
+                return false;
+
+            // Only tables of 256 colours are compared.
+            return Source.Colors != null
+                ? Source.BitsPerPixel == 8 && Dest.Colors != null && Source.Colors.AsSpan().SequenceEqual(Dest.Colors)
+                : Dest.Colors == null && Source.RedMask == Dest.RedMask && Source.GreenMask == Dest.GreenMask && Source.BlueMask == Dest.BlueMask;
+        }
+
+        internal static uint GetNearestColor(BinaryEmulator Instance, ulong Hdc, uint Color)
+        {
+            uint Kind = Color >> 24;
+            if (Kind == PaletteIndexColor)
+            {
+                TryGetPalette(Instance, GetDcSelectedPalette(Instance, Hdc), out uint[] Palette);
+                Color = Palette[(Color & 0xFFFF) < Palette.Length ? Color & 0xFFFF : 0];
+            }
+
+            Color &= 0x00FFFFFF;
+            if (!TryGetDcBitmap(Instance, Hdc, out Win32kBitmap Bitmap))
+                return Color;
+
+            uint Pixel = HostColor.FromColorRef(Color);
+            if (GetBitmapColors(Bitmap) is uint[] Colors)
+                return HostColor.FromColorRef(Colors[DibRows.NearestColor(Colors, Pixel)]);
+
+            if (!Bitmap.IsConverted)
+                return Color;
+
+            Span<uint> Value = stackalloc uint[] { Pixel };
+            ToStored(Bitmap, Value, Value, default);
+            return HostColor.FromColorRef((DibRows.ExpandMaskedChannel(Value[0], Bitmap.RedMask) << 16)
+                | (DibRows.ExpandMaskedChannel(Value[0], Bitmap.GreenMask) << 8) | DibRows.ExpandMaskedChannel(Value[0], Bitmap.BlueMask));
+        }
+
+        private const uint PaletteIndexColor = 1;
+
+        internal static uint[] GetBitmapColors(in Win32kBitmap Bitmap) => IsMonoBitmap(Bitmap) ? MonoColors : Bitmap.Colors;
+
+        // NT: the tables GetDIBits gives a bitmap that has none of that size.
+        internal static uint[] GetDefaultDibColors(int BitsPerPixel) => BitsPerPixel switch
+        {
+            1 => MonoColors,
+            4 => VgaColors,
+            _ => RainbowColors,
+        };
+
+        private static readonly uint[] VgaColors =
+        [
+            0x000000, 0x800000, 0x008000, 0x808000, 0x000080, 0x800080, 0x008080, 0x808080,
+            0xC0C0C0, 0xFF0000, 0x00FF00, 0xFFFF00, 0x0000FF, 0xFF00FF, 0x00FFFF, 0xFFFFFF,
+        ];
+
+        private static readonly uint[] RainbowColors = CreateRainbowColors();
+
+        // NT: XEPALOBJ::vInit256Rainbow, three bits of red and of green and two of blue between the halves of the default palette.
+        private static uint[] CreateRainbowColors()
+        {
+            uint[] Table = new uint[MaxDibColors];
+            for (int Index = 0; Index < Table.Length; Index++)
+                Table[Index] = (uint)(((Index & 7) << 21) | ((Index & 0x38) << 10) | (Index & 0xC0));
+
+            int Half = DefaultPaletteEntries.Length / 2;
+            for (int Index = 0; Index < Half; Index++)
+            {
+                Table[Index] = HostColor.FromColorRef(DefaultPaletteEntries[Index]);
+                Table[Table.Length - Half + Index] = HostColor.FromColorRef(DefaultPaletteEntries[Half + Index]);
+            }
+
+            return Table;
+        }
+
         // NT draws nothing for the part of a source rectangle that is outside the source. Pixels holds the part Inside.
         internal static bool DrawSourcePart(BinaryEmulator Instance, ulong Hdc, in Win32kBitmap Target, int X, int Y, int Width, int Height,
             uint[] Pixels, bool ForWindow, bool Pooled, in GdiClipRect Inside, int SourceWidth, int SourceHeight, bool Near, StretchJoin Join,
-            uint Rop, out bool Handed)
+            uint Rop, bool Stored, out bool Handed)
         {
             Handed = false;
             int BlockWidth = Inside.Right - Inside.Left;
@@ -4877,11 +5230,21 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             }
             else if (Near || Join != StretchJoin.None || BlockWidth != SourceWidth || BlockHeight != SourceHeight)
             {
-                GdiClipRect Drawn = BlitRows.StretchedPart(Inside, Width, Height, SourceWidth, SourceHeight, Near);
+                GdiClipRect Surface = GetTargetExtent(Instance, Hdc, Target);
+                GdiClipRect Drawn = IntersectClamped(BlitRows.StretchedPart(Inside, Width, Height, SourceWidth, SourceHeight, Near), Surface, X, Y);
                 int Columns = Drawn.Right - Drawn.Left;
                 int Rows = Drawn.Bottom - Drawn.Top;
                 if (Columns <= 0 || Rows <= 0)
                     return true;
+
+                // NT joins the values that the target stores.
+                Win32kBitmap Format = Target;
+                if (Join != StretchJoin.None && !Stored && (Format.BitsAddress != 0 || TryGetDcBitmap(Instance, Hdc, out Format)) && Format.IsConverted)
+                {
+                    Span<uint> Part = Pixels.AsSpan(0, BlockWidth * BlockHeight);
+                    ToStored(Format, Part, Part, stackalloc uint[2 * ColorMemoSlots]);
+                    Stored = true;
+                }
 
                 bool StretchedPooled = true;
                 uint[] Stretched = ForWindow ? RentGuiPixels(Columns * Rows, out StretchedPooled) : ArrayPool<uint>.Shared.Rent(Columns * Rows);
@@ -4892,7 +5255,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                         Join, Stretched.AsSpan(0, Columns * Rows));
                     GdiClipRect All = new() { Right = Columns, Bottom = Rows };
                     return DrawSourcePart(Instance, Hdc, Target, X + Drawn.Left, Y + Drawn.Top, Columns, Rows, Stretched, ForWindow,
-                        StretchedPooled, All, Columns, Rows, false, StretchJoin.None, Rop, out Taken);
+                        StretchedPooled, All, Columns, Rows, false, StretchJoin.None, Rop, Stored, out Taken);
                 }
                 finally
                 {
@@ -4903,14 +5266,35 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
             ReadOnlySpan<uint> Block = Pixels.AsSpan(0, BlockWidth * BlockHeight);
             if (Target.BitsAddress != 0)
-                return TryBlitBlockIntoBitmap(Instance, Target, X, Y, Width, Height, Block, BlockWidth, BlockHeight, Rop, 0);
+                return TryBlitBlockIntoBitmap(Instance, Target, X, Y, Width, Height, Block, BlockWidth, BlockHeight, Rop, 0, null, null, Stored);
 
             if (!ForWindow)
-                return BlitBlockToDc(Instance, Hdc, X, Y, Width, Height, Block, BlockWidth, BlockHeight, Rop);
+                return BlitBlockToDc(Instance, Hdc, X, Y, Width, Height, Block, null, false, BlockWidth, BlockHeight, Rop, null, Stored, out _);
 
             Handed = true;
             return BlitOwnedBlockToDc(Instance, Hdc, X, Y, Width, Height, Pixels, Pooled, BlockWidth, BlockHeight, Rop);
         }
+
+        private static GdiClipRect GetTargetExtent(BinaryEmulator Instance, ulong Hdc, in Win32kBitmap Target)
+        {
+            if (Target.BitsAddress != 0)
+                return new GdiClipRect { Right = Target.Width, Bottom = Target.Height };
+
+            if (!GetState(Instance).DeviceContexts.TryGetValue(Hdc, out Win32kDeviceContext Dc))
+                return default;
+
+            GetDcDeviceExtent(Instance, Dc, out GdiClipRect Extent);
+            Instance.WinHelper.ReadDcOrigin(Hdc, out int OffsetX, out int OffsetY);
+            return ShiftRect(Extent, -(long)OffsetX, -(long)OffsetY);
+        }
+
+        private static GdiClipRect IntersectClamped(in GdiClipRect Part, in GdiClipRect Extent, int X, int Y) => new()
+        {
+            Left = (int)Math.Clamp((long)Extent.Left - X, Part.Left, Part.Right),
+            Top = (int)Math.Clamp((long)Extent.Top - Y, Part.Top, Part.Bottom),
+            Right = (int)Math.Clamp((long)Extent.Right - X, Part.Left, Part.Right),
+            Bottom = (int)Math.Clamp((long)Extent.Bottom - Y, Part.Top, Part.Bottom),
+        };
 
         // TryGetDcBitmap is not asked, because it makes the display surface of a screen DC.
         internal static bool DrawsToWindow(BinaryEmulator Instance, ulong Hdc)
@@ -4927,7 +5311,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
         // With Owned set, Source is its pixels. Taken says the window's queue has them.
         private static bool BlitBlockToDc(BinaryEmulator Instance, ulong Hdc, int X, int Y, int Width, int Height,
-            ReadOnlySpan<uint> Source, uint[] Owned, bool Pooled, int SourceWidth, int SourceHeight, uint Rop, uint? Blend, out bool Taken)
+            ReadOnlySpan<uint> Source, uint[] Owned, bool Pooled, int SourceWidth, int SourceHeight, uint Rop, uint? Blend, bool Stored, out bool Taken)
         {
             Taken = false;
             if (Width <= 0 || Height <= 0 || SourceWidth <= 0 || SourceHeight <= 0)
@@ -4947,7 +5331,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 Instance.WinHelper.ReadDcOrigin(Hdc, out int OffsetX, out int OffsetY);
                 TryGetDcClip(Instance, Hdc, out GdiClipRect[] Clip);
                 return TryBlitBlockIntoBitmap(Instance, Target, X + OffsetX, Y + OffsetY, Width, Height, Source, SourceWidth, SourceHeight, Rop, PatternPixel,
-                    Clip, Blend);
+                    Clip, Blend, Stored);
             }
 
             ulong Hwnd = Instance.WinHelper.GetHwndFromDc(Hdc);
@@ -12202,6 +12586,74 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 Target[Column] = ((uint)Red[(int)((Raw & RedMask) >> RedShift)] << 16)
                     | ((uint)Green[(int)((Raw & GreenMask) >> GreenShift)] << 8)
                     | Blue[(int)((Raw & BlueMask) >> BlueShift)];
+            }
+        }
+
+        internal static uint NarrowChannel(uint Channel, uint Mask)
+        {
+            int Bits = BitOperations.PopCount(Mask);
+            return Mask == 0 ? 0 : (Bits > 8 ? Channel << (Bits - 8) : Channel >> (8 - Bits)) << BitOperations.TrailingZeroCount(Mask);
+        }
+
+        // NT: XEPALOBJ::ulGetNearestFromPalentry, the first of the entries at the smallest distance. To 256 colours NT goes through a
+        // table of 5 bits a channel, which can pick another entry. That is not modelled.
+        internal static int NearestColor(ReadOnlySpan<uint> Colors, uint Pixel)
+        {
+            int Best = 0;
+            int BestDistance = int.MaxValue;
+            for (int Index = 0; Index < Colors.Length && BestDistance != 0; Index++)
+            {
+                uint Color = Colors[Index];
+                int Red = (int)((Color >> 16) & 0xFF) - (int)((Pixel >> 16) & 0xFF);
+                int Green = (int)((Color >> 8) & 0xFF) - (int)((Pixel >> 8) & 0xFF);
+                int Blue = (int)(Color & 0xFF) - (int)(Pixel & 0xFF);
+                int Distance = Red * Red + Green * Green + Blue * Blue;
+                if (Distance < BestDistance)
+                {
+                    BestDistance = Distance;
+                    Best = Index;
+                }
+            }
+
+            return Best;
+        }
+
+        internal static void WidenStored(ReadOnlySpan<byte> Line, int BytesPerPixel, Span<uint> Target)
+        {
+            if (BytesPerPixel == 4)
+            {
+                Line.CopyTo(MemoryMarshal.AsBytes(Target));
+                return;
+            }
+
+            for (int Column = 0; Column < Target.Length; Column++)
+                Target[Column] = BinaryPrimitives.ReadUInt16LittleEndian(Line.Slice(Column * 2, 2));
+        }
+
+        internal static void PackStored(ReadOnlySpan<uint> Values, int FirstBit, int Bpp, Span<byte> Line)
+        {
+            for (int Column = 0; Column < Values.Length; Column++)
+            {
+                uint Value = Values[Column];
+                switch (Bpp)
+                {
+                    case 8:
+                        Line[Column] = (byte)Value;
+                        break;
+                    case 16:
+                        BinaryPrimitives.WriteUInt16LittleEndian(Line.Slice(Column * 2, 2), (ushort)Value);
+                        break;
+                    case 32:
+                        BinaryPrimitives.WriteUInt32LittleEndian(Line.Slice(Column * 4, 4), Value);
+                        break;
+                    default:
+                        int Bit = FirstBit + Column * Bpp;
+                        int Shift = 8 - Bpp - (Bit & 7);
+                        uint Mask = (1u << Bpp) - 1;
+                        ref byte At = ref Line[Bit >> 3];
+                        At = (byte)((At & ~(Mask << Shift)) | ((Value & Mask) << Shift));
+                        break;
+                }
             }
         }
 

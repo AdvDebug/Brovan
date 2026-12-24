@@ -36,7 +36,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 InitialBits = 0;
 
             ulong Handle = (Init & CbmCreateDib) != 0
-                ? CreateDib(Instance, HasHeader, Header, Usage, MaxInfoBytes, InitialBits, MaxBitsBytes)
+                ? CreateDib(Instance, Hdc, HasHeader, Header, Usage, MaxInfoBytes, InitialBits, MaxBitsBytes)
                 : CreateCompatible(Instance, Hdc, Width, Height, (Init & CbmInit) != 0 ? InitialBits : 0, Header, Usage);
             if (Handle == 0)
                 return Fail(Instance);
@@ -47,26 +47,27 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         }
 
         // NT: GrepCreateDIBitmapReal makes the bitmap in the format of the BITMAPINFO and copies the bits in unchanged.
-        private static ulong CreateDib(BinaryEmulator Instance, bool HasHeader, in Win32kHelper.DibHeader Header, uint Usage, uint MaxInfoBytes,
+        private static ulong CreateDib(BinaryEmulator Instance, ulong Hdc, bool HasHeader, in Win32kHelper.DibHeader Header, uint Usage, uint MaxInfoBytes,
             ulong Bits, uint MaxBitsBytes)
         {
             if ((Usage != Win32kHelper.DIB_RGB_COLORS && Usage != DibPalColors) || !HasHeader || !IsValidDibFormat(Header, Usage, MaxInfoBytes))
                 return 0;
 
-            ushort HeldBitsPerPixel = GetHeldBitsPerPixel(Instance, Header, Usage);
-            if (HeldBitsPerPixel == 0 && (Instance.Settings.Flags & LogFlags.Issues) != 0)
-                Instance.TriggerEventMessage($"[!] NtGdiCreateDIBitmapInternal: a {Header.BitsPerPixel} bpp DIB is held at the display depth.", LogFlags.Issues);
+            if (!Win32kHelper.TryReadDibFormat(Instance, Hdc, Header, Usage, out Win32kBitmap Format))
+                return 0;
 
-            ushort BitsPerPixel = HeldBitsPerPixel != 0 ? HeldBitsPerPixel : Win32kHelper.DisplayBitsPerPixel;
-            ulong Handle = Win32kHelper.CreateBitmap(Instance, Header.Width, Header.Rows, 1, BitsPerPixel, false, false);
+            // NT marks a black and white table as monochrome, and such a bitmap is drawn in the colours of the DC.
+            if (Header.BitsPerPixel == 1 && Format.Colors[0] == 0 && Format.Colors[1] == White)
+                Format.Colors = null;
+
+            ulong Handle = Win32kHelper.CreateBitmap(Instance, Header.Width, Header.Rows, 1, Header.BitsPerPixel, false, false);
+            Win32kHelper.SetBitmapFormat(Instance, Handle, Format);
             if (Handle == 0 || Bits == 0)
                 return Handle;
 
             long DibBytes = (long)Win32kHelper.GetBitmapStride(Header.Width, 1, Header.BitsPerPixel, true) * Header.Rows;
             if (DibBytes <= MaxBitsBytes && Win32kHelper.TryGetBitmap(Instance, Handle, out Win32kBitmap Bitmap)
-                && (HeldBitsPerPixel != 0
-                    ? CopyRows(Instance, Bitmap, Bits, Header)
-                    : Win32kHelper.TrySetDibBitsToBitmap(Instance, Bitmap, 0, (uint)Header.Rows, Bits, Header, Usage)))
+                && CopyRows(Instance, Bitmap, Bits, Header))
             {
                 return Handle;
             }
@@ -131,26 +132,6 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 Entries = Header.ColorsUsed;
 
             return MaxInfoBytes - Header.HeaderSize >= Entries * (Usage == DibPalColors ? 2u : 4u);
-        }
-
-        // Brovan bitmaps carry no colour table, so a 1 bpp DIB is held as monochrome only when its table is black and white.
-        private static ushort GetHeldBitsPerPixel(BinaryEmulator Instance, in Win32kHelper.DibHeader Header, uint Usage)
-        {
-            switch (Header.BitsPerPixel)
-            {
-                case 24:
-                    return 24;
-                case 32:
-                    bool StandardMasks = Header.RedMask == 0x00FF0000 && Header.GreenMask == 0x0000FF00 && Header.BlueMask == 0x000000FF;
-                    return Header.Compression == Win32kHelper.BI_RGB || StandardMasks ? (ushort)32 : (ushort)0;
-                case 1:
-                    Span<uint> Colors = stackalloc uint[2];
-                    bool BlackWhite = Win32kHelper.TryReadDibColors(Instance, Header, Usage, Colors, out int Count)
-                        && Count == 2 && Colors[0] == 0 && Colors[1] == White;
-                    return BlackWhite ? (ushort)1 : (ushort)0;
-                default:
-                    return 0;
-            }
         }
 
         private static NTSTATUS Fail(BinaryEmulator Instance)

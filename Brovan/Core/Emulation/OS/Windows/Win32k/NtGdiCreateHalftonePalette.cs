@@ -6,7 +6,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
     {
         public NTSTATUS Handle(BinaryEmulator Instance)
         {
-            Instance.SetRawSyscallReturn(Win32kHelper.CreatePaletteHandle(Instance));
+            Instance.SetRawSyscallReturn(Win32kHelper.CreateHalftonePalette(Instance));
             return NTSTATUS.STATUS_SUCCESS;
         }
     }

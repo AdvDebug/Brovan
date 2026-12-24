@@ -76,13 +76,14 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             try
             {
                 Span<uint> Block = Pixels.AsSpan(0, Count);
-                if (!Win32kHelper.TryReadBitmapBlock(Instance, Source, SourceX + Inside.Left, SourceY + Inside.Top, BlockWidth, BlockHeight, Block))
+                bool Stored = Win32kHelper.SharesFormat(Instance, DestDc, Source);
+                if (!Win32kHelper.TryReadBitmapBlock(Instance, Source, SourceX + Inside.Left, SourceY + Inside.Top, BlockWidth, BlockHeight, Block, Stored))
                     return Win32kHelper.FailWithError(Instance, Win32kHelper.ERROR_INVALID_HANDLE);
 
                 Win32kHelper.TranslateBlitSource(Instance, SourceDc, DestDc, Block);
                 BlitRows.Mirror(Block, ref Inside, SourceWidth, SourceHeight, MirrorX, MirrorY);
                 Rendered = Win32kHelper.DrawSourcePart(Instance, DestDc, default, X, Y, Width, Height, Pixels, ForWindow, Pooled, Inside, SourceWidth,
-                    SourceHeight, Near, Instance.WinHelper.ReadDcStretchJoin(DestDc), Rop, out Handed);
+                    SourceHeight, Near, Instance.WinHelper.ReadDcStretchJoin(DestDc), Rop, Stored, out Handed);
             }
             finally
             {

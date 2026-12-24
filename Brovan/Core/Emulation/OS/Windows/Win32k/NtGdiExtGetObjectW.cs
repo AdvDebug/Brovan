@@ -17,6 +17,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         // lbHatch is a ULONG_PTR, so LOGBRUSH loses its tail padding on x86.
         private const int LogBrush32Size = 0x0C;
         private const uint BiRgb = 0;
+        private const uint BiBitfields = 3;
 
         public NTSTATUS Handle(BinaryEmulator Instance)
         {
@@ -26,6 +27,9 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
             if (Win32kHelper.TryGetFontEnumLogFont(Instance, Handle, out byte[] EnumLogFont))
                 return GetFont(Instance, EnumLogFont, (uint)Count, OutBuffer);
+
+            if (Win32kHelper.TryGetPalette(Instance, Handle, out uint[] Entries))
+                return GetPalette(Instance, Entries.Length, Count, OutBuffer);
 
             bool IsBitmap = Win32kHelper.TryGetBitmap(Instance, Handle, out Win32kBitmap Bitmap);
             Win32kPenBrush PenBrush = default;
@@ -90,6 +94,13 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             return NTSTATUS.STATUS_SUCCESS;
         }
 
+        private static NTSTATUS GetPalette(BinaryEmulator Instance, int Entries, int Count, ulong OutBuffer)
+        {
+            bool Answered = OutBuffer == 0 || (Count >= sizeof(ushort) && Instance._emulator.WriteMemory(OutBuffer, (ushort)Entries, sizeof(ushort)));
+            Instance.SetRawSyscallReturn(Answered ? sizeof(ushort) : 0ul);
+            return NTSTATUS.STATUS_SUCCESS;
+        }
+
         private static NTSTATUS Fail(BinaryEmulator Instance)
         {
             Instance.SetLastWinError(Win32kHelper.ERROR_INVALID_PARAMETER);
@@ -122,11 +133,17 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             Span<byte> Header = Buffer.Slice(BitmapSize, BitmapInfoHeaderSize);
             BinaryPrimitives.WriteUInt32LittleEndian(Header.Slice(0x00, 4), BitmapInfoHeaderSize);
             BinaryPrimitives.WriteInt32LittleEndian(Header.Slice(0x04, 4), Bitmap.Width);
-            BinaryPrimitives.WriteInt32LittleEndian(Header.Slice(0x08, 4), Bitmap.TopDown ? -Bitmap.Height : Bitmap.Height);
+            BinaryPrimitives.WriteInt32LittleEndian(Header.Slice(0x08, 4), Bitmap.Height);
             BinaryPrimitives.WriteUInt16LittleEndian(Header.Slice(0x0C, 2), Bitmap.Planes);
             BinaryPrimitives.WriteUInt16LittleEndian(Header.Slice(0x0E, 2), Bitmap.BitsPerPixel);
-            BinaryPrimitives.WriteUInt32LittleEndian(Header.Slice(0x10, 4), BiRgb);
+            BinaryPrimitives.WriteUInt32LittleEndian(Header.Slice(0x10, 4), Bitmap.HasMasks ? BiBitfields : BiRgb);
             BinaryPrimitives.WriteUInt32LittleEndian(Header.Slice(0x14, 4), Bitmap.BitsSize);
+            BinaryPrimitives.WriteInt32LittleEndian(Header.Slice(0x20, 4), Bitmap.Colors?.Length ?? 0);
+
+            Span<byte> Masks = Buffer.Slice(BitmapSize + BitmapInfoHeaderSize);
+            BinaryPrimitives.WriteUInt32LittleEndian(Masks, Bitmap.RedMask);
+            BinaryPrimitives.WriteUInt32LittleEndian(Masks.Slice(4), Bitmap.GreenMask);
+            BinaryPrimitives.WriteUInt32LittleEndian(Masks.Slice(8), Bitmap.BlueMask);
 
             // dsBitfields follows the header, then dshSection at pointer alignment and dsOffset.
             if (Wide)

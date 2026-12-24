@@ -1,43 +1,41 @@
-using System.Buffers.Binary;
 using static Brovan.Core.Helpers.BinaryHelpers;
 
 namespace Brovan.Core.Emulation.OS.Windows.Win32k
 {
     internal class NtGdiCreateDIBSection : IWinSyscall
     {
-        private const int BitmapCoreHeaderSize = 12;
-        private const int BitmapInfoHeaderSize = 40;
-        private const uint BI_RGB = 0;
-        private const uint BI_BITFIELDS = 3;
         private const AccessMask SectionMapAccess = AccessMask.SectionMapRead | AccessMask.SectionMapWrite;
 
         public NTSTATUS Handle(BinaryEmulator Instance)
         {
+            ulong Hdc = Instance.WinHelper.GetArg(0);
             ulong SectionHandle = Instance.WinHelper.GetArg(1);
             uint Offset = (uint)Instance.WinHelper.GetArg(2);
             ulong HeaderAddress = Instance.WinHelper.GetArg(3);
             ulong BitsPointerOut = Instance.WinHelper.GetArg(8);
 
-            if (!TryReadHeader(Instance, HeaderAddress, out int Width, out int Height, out ushort Planes, out ushort BitsPerPixel, out uint Compression)
-                || Planes != 1
-                || (Compression != BI_RGB && Compression != BI_BITFIELDS))
+            uint Usage = (uint)Instance.WinHelper.GetArg(4);
+            if (!Win32kHelper.TryReadDibHeader(Instance, HeaderAddress, out Win32kHelper.DibHeader Header) || Header.Planes != 1
+                || !Win32kHelper.TryReadDibFormat(Instance, Hdc, Header, Usage, out Win32kBitmap Format))
             {
                 return Fail(Instance);
             }
 
-            bool TopDown = Height < 0;
-            int AbsoluteHeight = TopDown ? -Height : Height;
-
+            int Width = Header.Width;
+            int AbsoluteHeight = Header.Rows;
+            ushort BitsPerPixel = Header.BitsPerPixel;
+            bool TopDown = Header.TopDown;
             bool Parked = false;
             ulong Handle = SectionHandle != 0
                 ? CreateOverSection(Instance, Width, AbsoluteHeight, BitsPerPixel, TopDown, SectionHandle, Offset, out Parked)
-                : Win32kHelper.CreateBitmap(Instance, Width, AbsoluteHeight, Planes, BitsPerPixel, true, TopDown);
+                : Win32kHelper.CreateBitmap(Instance, Width, AbsoluteHeight, 1, BitsPerPixel, true, TopDown);
             if (Parked)
                 return NTSTATUS.STATUS_PENDING;
 
             if (Handle == 0 || !Win32kHelper.TryGetBitmap(Instance, Handle, out Win32kBitmap Bitmap))
                 return Fail(Instance);
 
+            Win32kHelper.SetBitmapFormat(Instance, Handle, Format);
             if (BitsPointerOut == 0 || !Instance.WinHelper.WritePointer(BitsPointerOut, Bitmap.BitsAddress))
             {
                 Win32kHelper.DeleteBitmap(Instance, Handle);
@@ -116,46 +114,6 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             Instance.SetLastWinError(Win32kHelper.ERROR_INVALID_PARAMETER);
             Instance.SetRawSyscallReturn(0);
             return NTSTATUS.STATUS_SUCCESS;
-        }
-
-        private static bool TryReadHeader(BinaryEmulator Instance, ulong Address, out int Width, out int Height, out ushort Planes, out ushort BitsPerPixel, out uint Compression)
-        {
-            Width = 0;
-            Height = 0;
-            Planes = 0;
-            BitsPerPixel = 0;
-            Compression = BI_RGB;
-
-            if (Address == 0 || !Instance.IsRegionMapped(Address, BitmapCoreHeaderSize))
-                return false;
-
-            uint HeaderSize = Instance.ReadMemoryUInt(Address);
-            int ReadSize = HeaderSize == BitmapCoreHeaderSize ? BitmapCoreHeaderSize : BitmapInfoHeaderSize;
-            if (HeaderSize != BitmapCoreHeaderSize && HeaderSize < BitmapInfoHeaderSize)
-                return false;
-
-            if (!Instance.IsRegionMapped(Address, (ulong)ReadSize))
-                return false;
-
-            Span<byte> Header = Instance.WinHelper.Shared.GetSpan((ulong)ReadSize);
-            if (!Instance.ReadMemory(Address, Header, (uint)ReadSize))
-                return false;
-
-            if (ReadSize == BitmapCoreHeaderSize)
-            {
-                Width = BinaryPrimitives.ReadUInt16LittleEndian(Header.Slice(0x04, 2));
-                Height = BinaryPrimitives.ReadUInt16LittleEndian(Header.Slice(0x06, 2));
-                Planes = BinaryPrimitives.ReadUInt16LittleEndian(Header.Slice(0x08, 2));
-                BitsPerPixel = BinaryPrimitives.ReadUInt16LittleEndian(Header.Slice(0x0A, 2));
-                return true;
-            }
-
-            Width = BinaryPrimitives.ReadInt32LittleEndian(Header.Slice(0x04, 4));
-            Height = BinaryPrimitives.ReadInt32LittleEndian(Header.Slice(0x08, 4));
-            Planes = BinaryPrimitives.ReadUInt16LittleEndian(Header.Slice(0x0C, 2));
-            BitsPerPixel = BinaryPrimitives.ReadUInt16LittleEndian(Header.Slice(0x0E, 2));
-            Compression = BinaryPrimitives.ReadUInt32LittleEndian(Header.Slice(0x10, 4));
-            return true;
         }
     }
 }
