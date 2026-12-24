@@ -18,7 +18,6 @@ namespace Brovan.Tests
                    Left.Protect == Right.Protect &&
                    Left.IsReserved == Right.IsReserved &&
                    Left.IsCommitted == Right.IsCommitted &&
-                   Left.IsReset == Right.IsReset &&
                    Left.IsSecured == Right.IsSecured &&
                    Left.IsNoChange == Right.IsNoChange &&
                    Left.IsWriteWatch == Right.IsWriteWatch &&
@@ -79,7 +78,6 @@ namespace Brovan.Tests
             Region.Protect = R.Next(12) == 0 ? 0x104u : 4u;
             Region.IsReserved = R.Next(14) != 0;
             Region.IsCommitted = R.Next(14) != 0;
-            Region.IsReset = R.Next(16) == 0;
             Region.IsSecured = R.Next(16) == 0;
             Region.IsNoChange = R.Next(16) == 0;
             Region.IsWriteWatch = R.Next(16) == 0;
@@ -154,7 +152,7 @@ namespace Brovan.Tests
             Right.BaseAddress = Left.BaseAddress + Left.Size;
             Assert.True(RegionMerge.CanMerge(in Left, in Right));
 
-            MemoryRegion[] Changed = new MemoryRegion[17];
+            MemoryRegion[] Changed = new MemoryRegion[16];
             for (int i = 0; i < Changed.Length; i++)
                 Changed[i] = Right;
 
@@ -164,7 +162,7 @@ namespace Brovan.Tests
             Changed[3].Protect = 2;
             Changed[4].IsReserved = !Right.IsReserved;
             Changed[5].IsCommitted = !Right.IsCommitted;
-            Changed[6].IsReset = !Right.IsReset;
+            Changed[6].BaseAddress -= 0x1000;
             Changed[7].IsSecured = !Right.IsSecured;
             Changed[8].IsNoChange = !Right.IsNoChange;
             Changed[9].IsWriteWatch = !Right.IsWriteWatch;
@@ -174,7 +172,6 @@ namespace Brovan.Tests
             Changed[13].InitialProtections = MemoryProtection.Read;
             Changed[14].SpecialProtections = SpecialProtections.Guard;
             Changed[15].Flags = AllocationType.Reserved;
-            Changed[16].BaseAddress -= 0x1000;
 
             foreach (MemoryRegion Other in Changed)
             {

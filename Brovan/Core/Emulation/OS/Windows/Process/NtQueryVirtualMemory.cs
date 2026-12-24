@@ -538,8 +538,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         internal static uint RegionWinProtect(BinaryEmulator Instance, in MemoryRegion Region)
         {
-            // NT never reads back the PAGE_TARGETS_* and enclave bits.
-            uint Protect = Region.Protect & 0x6FF;
+            uint Protect = Region.Protect & ~(uint)PageGuard;
 
             if (Protect == 0 || Instance.WinHelper.ConvertWinProtectToInternal(Protect) != Region.Protections)
                 Protect = (uint)Instance.WinHelper.ConvertInternalToWinProtect(Region.Protections);

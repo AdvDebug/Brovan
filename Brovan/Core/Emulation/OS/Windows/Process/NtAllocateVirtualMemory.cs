@@ -120,12 +120,6 @@ namespace Brovan.Core.Emulation.OS.Windows
                     return false;
                 }
 
-                if (Region.IsReset != Reset)
-                {
-                    Region.IsReset = Reset;
-                    Instance.SetMemoryRegion(Index, Region);
-                }
-
                 Current = Math.Min(RegionEnd, End);
             }
 
@@ -421,9 +415,9 @@ namespace Brovan.Core.Emulation.OS.Windows
                     return NTSTATUS.STATUS_CONFLICTING_ADDRESSES;
             }
 
-            if (Commit && !Instance.CommitMemory(BaseAddress, RegionSize, Protect))
+            if (Commit && !Instance.CommitMemory(BaseAddress, RegionSize, Protect, out BackendError Error))
             {
-                NTSTATUS Failure = Instance.GetLastError() == BackendError.OutOfMemory
+                NTSTATUS Failure = Error == BackendError.OutOfMemory
                     ? NTSTATUS.STATUS_COMMITMENT_LIMIT
                     : Reserve ? NTSTATUS.STATUS_NO_MEMORY : NTSTATUS.STATUS_CONFLICTING_ADDRESSES;
 
@@ -450,9 +444,9 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (!Instance.ReplacePlaceholder(Start, End - Start, Protect, WriteWatch))
                 return NTSTATUS.STATUS_CONFLICTING_ADDRESSES;
 
-            if (Commit && !Instance.CommitMemory(Start, End - Start, Protect))
+            if (Commit && !Instance.CommitMemory(Start, End - Start, Protect, out BackendError Error))
             {
-                NTSTATUS Failure = Instance.GetLastError() == BackendError.OutOfMemory ? NTSTATUS.STATUS_COMMITMENT_LIMIT : NTSTATUS.STATUS_NO_MEMORY;
+                NTSTATUS Failure = Error == BackendError.OutOfMemory ? NTSTATUS.STATUS_COMMITMENT_LIMIT : NTSTATUS.STATUS_NO_MEMORY;
 
                 if (!Instance.ConvertToPlaceholder(Start, End))
                     Utils.LogError($"[NtAllocateVirtualMemory] Could not restore the placeholder at 0x{Start:X} after a failed commit.");

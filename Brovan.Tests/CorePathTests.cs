@@ -247,7 +247,7 @@ namespace Brovan.Tests
             // A field added to MemoryRegion goes into MemoryRegion.Equals.
             System.Reflection.FieldInfo[] Fields = typeof(MemoryRegion).GetFields(System.Reflection.BindingFlags.Instance
                 | System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic);
-            Assert.Equal(19, Fields.Length);
+            Assert.Equal(18, Fields.Length);
             foreach (System.Reflection.FieldInfo Field in Fields)
             {
                 foreach (MemoryRegion Start in new[] { Region, default })

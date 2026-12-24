@@ -299,13 +299,23 @@ namespace Brovan.Core.Emulation
 
         public ulong AllocationBase;
 
-        public uint AllocationProtect;
+        // Without the PAGE_TARGETS_* and enclave bits, which say how to make a change and not what the pages are.
+        private const uint PageProtectionBits = 0x7FF;
 
-        public uint Protect;
+        public uint AllocationProtect
+        {
+            readonly get => field;
+            set => field = value & PageProtectionBits;
+        }
+
+        public uint Protect
+        {
+            readonly get => field;
+            set => field = value & PageProtectionBits;
+        }
 
         public bool IsReserved;
         public bool IsCommitted;
-        public bool IsReset;
 
         // NT: secured VAD.
         public bool IsSecured;
@@ -354,7 +364,6 @@ namespace Brovan.Core.Emulation
                 && Protect == Other.Protect
                 && IsReserved == Other.IsReserved
                 && IsCommitted == Other.IsCommitted
-                && IsReset == Other.IsReset
                 && IsSecured == Other.IsSecured
                 && IsNoChange == Other.IsNoChange
                 && IsWriteWatch == Other.IsWriteWatch

@@ -1755,8 +1755,7 @@ namespace Brovan.Core.Emulation
         internal bool TryResolveGuardPage(ulong Address, out NTSTATUS Status)
         {
             Status = NTSTATUS.STATUS_GUARD_PAGE_VIOLATION;
-            if (!TryFindMemoryRegion(Address, out MemoryRegion GuardedRegion) || !HasGuardProtection(GuardedRegion.SpecialProtections)
-                || !UnguardPage(Address, GuardedRegion))
+            if (!UnguardPage(Address))
                 return false;
 
             EmulatedThread StackOwner = FindThreadStackContaining(Address);
@@ -1765,64 +1764,24 @@ namespace Brovan.Core.Emulation
             return true;
         }
 
-        private bool UnguardPage(ulong Address, MemoryRegion GuardedRegion)
+        private bool UnguardPage(ulong Address)
         {
             using RankedLock.Scope AddressHold = AddressSpace.Hold();
             ulong PageBase = Address & ~(PageSize - 1);
-            if (!_emulator.SetMemoryProtection(PageBase, PageSize, GuardedRegion.Protections))
+            if (!TryFindMemoryRegion(Address, out MemoryRegion Guarded) || !HasGuardProtection(Guarded.SpecialProtections)
+                || !_emulator.SetMemoryProtection(PageBase, PageSize, Guarded.Protections))
                 return false;
 
             // NT: write watch counts the guard fault as the first access.
             Span<byte> Touched = stackalloc byte[1];
             _emulator.ReadMemory(Address, Touched);
 
-            ulong PageEnd = PageBase + PageSize;
-            FindWinRegionWindow(PageBase, PageEnd, out int First, out int Last);
-            List<MemoryRegion> Replacement = new List<MemoryRegion>((Last - First) + 2);
-
-            for (int i = First; i < Last; i++)
-            {
-                MemoryRegion Region = _memory[i];
-                ulong RegionStart = Region.BaseAddress;
-                ulong RegionEnd = GetRangeEnd(Region.BaseAddress, Region.Size);
-
-                if (RegionEnd <= PageBase || RegionStart >= PageEnd)
-                {
-                    Replacement.Add(Region);
-                    continue;
-                }
-
-                ulong MiddleStart = Math.Max(RegionStart, PageBase);
-                ulong MiddleEnd = Math.Min(RegionEnd, PageEnd);
-
-                if (RegionStart < MiddleStart)
-                    Replacement.Add(ClipRegion(Region, RegionStart, MiddleStart));
-
-                if (MiddleEnd > MiddleStart)
-                {
-                    MemoryRegion Middle = ClipRegion(Region, MiddleStart, MiddleEnd);
-                    Middle.SpecialProtections = SpecialProtections.None;
-                    Middle.Protect &= ~PAGE_GUARD;
-                    Replacement.Add(Middle);
-                }
-
-                if (MiddleEnd < RegionEnd)
-                    Replacement.Add(ClipRegion(Region, MiddleEnd, RegionEnd));
-            }
-
-            using (AddressSpace.Change())
-            {
-                _memory.ReplaceRange(First, Last - First, Replacement);
-                MergeAllWinRegions();
-            }
+            SpliceWinProtectionRange(PageBase, PageBase + PageSize, Guarded.Protections, Guarded.Protect & ~PAGE_GUARD, SpecialProtections.None);
             return true;
         }
 
-        /// <summary>
-        /// Rewrites the mapped region list for one protection change, splitting only the regions the range
-        /// covers instead of rebuilding the whole list, then re-merging just the window it touched.
-        /// </summary>
-        private void SpliceWinProtectionRange(ulong AlignedBase, ulong AlignedEnd, MemoryProtection Protection, uint WinProtect, SpecialProtections Special)
+        private void SpliceWinProtectionRange(ulong AlignedBase, ulong AlignedEnd, MemoryProtection Protection, uint WinProtect, SpecialProtections Special,
+            bool Commit = false)
         {
             using AddressSpace.Window Changing = AddressSpace.Change();
             if (AlignedEnd <= AlignedBase || _memory.Count == 0)
@@ -1830,6 +1789,10 @@ namespace Brovan.Core.Emulation
 
             FindWinRegionWindow(AlignedBase, AlignedEnd, out int First, out int Last);
             if (Last == First)
+                return;
+
+            if (Last - First == 1 && TryMoveRegionBorder(First, WithProtection(ClipRegion(_memory[First], Math.Max(_memory[First].BaseAddress, AlignedBase),
+                    Math.Min(GetRangeEnd(_memory[First].BaseAddress, _memory[First].Size), AlignedEnd)))))
                 return;
 
             int SpliceStart = First;
@@ -1853,18 +1816,54 @@ namespace Brovan.Core.Emulation
             }
 
             for (int i = First; i < Last; i++)
+                _memory[i] = WithProtection(_memory[i]);
+
+            MergeAdjacentWinRegions(SpliceStart - 1, SpliceEnd);
+
+            MemoryRegion WithProtection(MemoryRegion Region)
             {
-                MemoryRegion Middle = _memory[i];
-                Middle.RequestedSize = Middle.Size;
-                Middle.Protections = Protection;
-                Middle.Protect = WinProtect;
-                Middle.SpecialProtections = Special;
-                _memory[i] = Middle;
+                Region.RequestedSize = Region.Size;
+                Region.Protections = Protection;
+                Region.Protect = WinProtect;
+                Region.SpecialProtections = Special;
+                if (Commit)
+                {
+                    Region.IsCommitted = true;
+                    Region.Flags = AllocationType.Commited;
+                }
+                return Region;
+            }
+        }
+
+        private bool TryMoveRegionBorder(int Index, in MemoryRegion Changed)
+        {
+            MemoryRegion Region = _memory[Index];
+            ulong End = GetRangeEnd(Region.BaseAddress, Region.Size);
+            ulong ChangedEnd = GetRangeEnd(Changed.BaseAddress, Changed.Size);
+
+            if (Changed.BaseAddress == Region.BaseAddress && ChangedEnd < End && Index > 0)
+            {
+                MemoryRegion Before = _memory[Index - 1];
+                if (!RegionMerge.CanMerge(in Before, in Changed))
+                    return false;
+
+                _memory[Index - 1] = ClipRegion(Before, Before.BaseAddress, ChangedEnd);
+                _memory[Index] = ClipRegion(Region, ChangedEnd, End);
+                return true;
             }
 
-            // Only the spliced span and the two regions flanking it can have gained a mergeable neighbour;
-            // everything outside that window was already merged by whoever wrote it.
-            MergeAdjacentWinRegions(SpliceStart - 1, SpliceEnd);
+            if (Changed.BaseAddress > Region.BaseAddress && ChangedEnd == End && Index + 1 < _memory.Count)
+            {
+                MemoryRegion After = _memory[Index + 1];
+                if (!RegionMerge.CanMerge(in Changed, in After))
+                    return false;
+
+                _memory[Index] = ClipRegion(Region, Region.BaseAddress, Changed.BaseAddress);
+                _memory[Index + 1] = ClipRegion(After, Changed.BaseAddress, GetRangeEnd(After.BaseAddress, After.Size));
+                return true;
+            }
+
+            return false;
         }
 
         private static MemoryRegion ClipRegion(MemoryRegion Region, ulong Start, ulong End)
@@ -1875,10 +1874,7 @@ namespace Brovan.Core.Emulation
             return Region;
         }
 
-        /// <summary>
-        /// Collapses adjacent regions that carry identical attributes inside a window of the region list,
-        /// so a query reports one region where Windows would.
-        /// </summary>
+        // Each edit merges the window it touched, so no two neighbours outside it can be merged.
         private void MergeAdjacentWinRegions(int First, int Last)
         {
             using AddressSpace.Window Changing = AddressSpace.Change();
@@ -1894,8 +1890,11 @@ namespace Brovan.Core.Emulation
                 _memory.RemoveRange(Kept + 1, Last - Kept);
         }
 
-        // CommitMemory adds regions without a merge. A window merge would leave those runs split in a query.
-        private void MergeAllWinRegions() => MergeAdjacentWinRegions(0, _memory.Count - 1);
+        private void MergeWinRegionsAround(ulong Start, ulong End)
+        {
+            FindWinRegionWindow(Start, End, out int First, out int Last);
+            MergeAdjacentWinRegions(First - 1, Last);
+        }
 
         private void FindWinRegionWindow(ulong Start, ulong End, out int First, out int Last)
         {
@@ -1925,7 +1924,7 @@ namespace Brovan.Core.Emulation
             if (!_emulator.SetMemoryProtection(AlignedBase, AlignedSize, GetGuardedHostProtection(Protection, Special)))
                 return false;
 
-            uint EffectiveWinProtect = WinProtect != 0 ? WinProtect : WinSysHelper.WinProtectOf(Protection);
+            uint EffectiveWinProtect = WinProtect != 0 ? WinProtect : WinSysHelper.ToWinProtect(Protection);
 
             SpliceWinProtectionRange(AlignedBase, AlignedEnd, Protection, EffectiveWinProtect, Special);
             return true;
@@ -1950,7 +1949,7 @@ namespace Brovan.Core.Emulation
                 if (!_emulator.SetMemoryProtection(AlignedBase, AlignedEnd - AlignedBase, Range.Protection))
                     return false;
 
-                uint EffectiveWinProtect = Range.WinProtect != 0 ? Range.WinProtect : WinSysHelper.WinProtectOf(Range.Protection);
+                uint EffectiveWinProtect = Range.WinProtect != 0 ? Range.WinProtect : WinSysHelper.ToWinProtect(Range.Protection);
                 AlignedRanges.Add((AlignedBase, AlignedEnd, Range.Protection, EffectiveWinProtect));
             }
 
@@ -2668,6 +2667,7 @@ namespace Brovan.Core.Emulation
                     SpecialProtections = SpecialProtections.None,
                     Flags = AllocationType.Commited
                 });
+                MergeWinRegionsAround(BaseAddress, BaseAddress + AlignedSize);
             }
 
             return true;
@@ -2847,6 +2847,7 @@ namespace Brovan.Core.Emulation
                 SpecialProtections = SpecialProtections.None,
                 Flags = AllocationType.Reserved
             });
+            MergeWinRegionsAround(BaseAddress, BaseAddress + Size);
         }
 
         private void CarveMemoryRange(ulong BaseAddress, ulong Size)
@@ -2908,8 +2909,11 @@ namespace Brovan.Core.Emulation
             return UnmappedAny;
         }
 
-        public bool CommitMemory(ulong BaseAddress, ulong Size, uint Protect)
+        public bool CommitMemory(ulong BaseAddress, ulong Size, uint Protect) => CommitMemory(BaseAddress, Size, Protect, out _);
+
+        internal bool CommitMemory(ulong BaseAddress, ulong Size, uint Protect, out BackendError Error)
         {
+            Error = BackendError.None;
             using RankedLock.Scope AddressHold = AddressSpace.Hold();
             ulong AlignedBase = BaseAddress & ~(PageSize - 1);
             ulong AlignedEnd = AlignUp(GetRangeEnd(BaseAddress, Size), PageSize);
@@ -2933,113 +2937,18 @@ namespace Brovan.Core.Emulation
                 return false;
             }
 
-            if (!TryCommitSpanningRange(BaseAddress, Size, Protect, out bool SingleRegion))
+            if (!TryCommitReservedRange(BaseAddress, Size, Protect, ref Error))
                 return false;
-
-            if (!SingleRegion)
-            {
-                WinHelper.MirrorCommitToSectionAliases(BaseAddress, Size);
-                return true;
-            }
-
-            MemoryProtection NewProt = WinHelper.ConvertWinProtectToInternal(Protect);
-            SpecialProtections Special = (Protect & 0x100) != 0 ? SpecialProtections.Guard : SpecialProtections.None;
-            if (!MapCommittedPages(BaseAddress, Size, GetGuardedHostProtection(NewProt, Special), Region.IsWriteWatch))
-            {
-                Utils.LogError($"[CommitMemory] Host backing allocation failed for 0x{Size:X} bytes at 0x{BaseAddress:X}.");
-                return false;
-            }
-
-            MemoryProtection AllocationProt = WinHelper.ConvertWinProtectToInternal(Region.AllocationProtect);
-
-            using (AddressSpace.Change())
-            {
-                RemoveMemoryRegion(Region);
-
-                ulong Before = BaseAddress - Region.BaseAddress;
-                ulong After = (Region.BaseAddress + Region.Size) - (BaseAddress + Size);
-
-                if (Before > 0)
-                {
-                    AddMemoryRegion(new MemoryRegion
-                    {
-                        BaseAddress = Region.BaseAddress,
-                        Size = Before,
-                        RequestedSize = Before,
-                        AllocationBase = Region.AllocationBase,
-                        AllocationProtect = Region.AllocationProtect,
-                        Protect = Region.AllocationProtect,
-                        IsReserved = true,
-                        IsCommitted = false,
-                        IsReset = Region.IsReset,
-                        IsWriteWatch = Region.IsWriteWatch,
-                        FromPlaceholder = Region.FromPlaceholder,
-                        InitialProtections = AllocationProt,
-                        Protections = MemoryProtection.None,
-                        SpecialProtections = SpecialProtections.None,
-                        Flags = AllocationType.Reserved
-                    });
-                }
-
-                AddMemoryRegion(new MemoryRegion
-                {
-                    BaseAddress = BaseAddress,
-                    Size = Size,
-                    RequestedSize = Size,
-                    AllocationBase = Region.AllocationBase,
-                    AllocationProtect = Region.AllocationProtect,
-                    Protect = Protect,
-                    IsReserved = true,
-                    IsCommitted = true,
-                    IsReset = Region.IsReset,
-                    IsWriteWatch = Region.IsWriteWatch,
-                    FromPlaceholder = Region.FromPlaceholder,
-                    InitialProtections = AllocationProt,
-                    Protections = NewProt,
-                    SpecialProtections = Special,
-                    Flags = AllocationType.Commited
-                });
-
-                if (After > 0)
-                {
-                    AddMemoryRegion(new MemoryRegion
-                    {
-                        BaseAddress = BaseAddress + Size,
-                        Size = After,
-                        RequestedSize = After,
-                        AllocationBase = Region.AllocationBase,
-                        AllocationProtect = Region.AllocationProtect,
-                        Protect = Region.AllocationProtect,
-                        IsReserved = true,
-                        IsCommitted = false,
-                        IsReset = Region.IsReset,
-                        IsWriteWatch = Region.IsWriteWatch,
-                        FromPlaceholder = Region.FromPlaceholder,
-                        InitialProtections = AllocationProt,
-                        Protections = MemoryProtection.None,
-                        SpecialProtections = SpecialProtections.None,
-                        Flags = AllocationType.Reserved
-                    });
-                }
-            }
 
             WinHelper.MirrorCommitToSectionAliases(BaseAddress, Size);
             return true;
         }
 
-        /// <summary>
-        /// Handles the cases where a range that runs past the end of the
-        /// region holding its start, or one whose pages are already committed. Commits page-run by page-run
-        /// and then applies the requested protection across the whole range in one pass.
-        /// </summary>
-        private bool TryCommitSpanningRange(ulong BaseAddress, ulong Size, uint Protect, out bool SingleRegion)
+        private bool TryCommitReservedRange(ulong BaseAddress, ulong Size, uint Protect, ref BackendError Error)
         {
-            using RankedLock.Scope AddressHold = AddressSpace.Hold();
-            SingleRegion = false;
-
             ulong End = BaseAddress + Size;
             ulong AllocationBase = 0;
-            bool AnyUncommitted = false;
+            bool AnyCommitted = false;
 
             for (ulong Cursor = BaseAddress; Cursor < End;)
             {
@@ -3057,71 +2966,62 @@ namespace Brovan.Core.Emulation
                 else if (PartBase != AllocationBase)
                     return false;
 
-                if (!Part.IsCommitted)
-                    AnyUncommitted = true;
-
+                AnyCommitted |= Part.IsCommitted;
                 Cursor = GetRangeEnd(Part.BaseAddress, Part.Size);
             }
 
             if (AllocationBase == 0)
                 return false;
 
-            if (TryFindMemoryRegion(BaseAddress, out MemoryRegion Whole) && !Whole.IsCommitted &&
-                End <= GetRangeEnd(Whole.BaseAddress, Whole.Size))
-            {
-                SingleRegion = true;
-                return true;
-            }
-
             MemoryProtection NewProt = WinHelper.ConvertWinProtectToInternal(Protect);
             SpecialProtections Special = (Protect & 0x100) != 0 ? SpecialProtections.Guard : SpecialProtections.None;
+            MemoryProtection HostProtection = GetGuardedHostProtection(NewProt, Special);
 
-            if (AnyUncommitted)
+            for (ulong Cursor = BaseAddress; Cursor < End;)
             {
-                for (ulong Cursor = BaseAddress; Cursor < End;)
+                if (!TryFindMemoryRegion(Cursor, out MemoryRegion Part))
+                    return false;
+
+                ulong PartEnd = Math.Min(GetRangeEnd(Part.BaseAddress, Part.Size), End);
+                if (!Part.IsCommitted && !MapCommittedPages(Cursor, PartEnd - Cursor, HostProtection, Part.IsWriteWatch))
                 {
-                    if (!TryFindMemoryRegion(Cursor, out MemoryRegion Part) || GetRangeEnd(Part.BaseAddress, Part.Size) <= Cursor)
-                        return false;
-
-                    ulong PartEnd = Math.Min(GetRangeEnd(Part.BaseAddress, Part.Size), End);
-
-                    if (!Part.IsCommitted && !MapCommittedPages(Cursor, PartEnd - Cursor, GetGuardedHostProtection(NewProt, Special), Part.IsWriteWatch))
-                        return false;
-
-                    Cursor = PartEnd;
+                    Error = _emulator.GetLastError();
+                    UnmapUncommittedPages(BaseAddress, Cursor);
+                    return false;
                 }
+
+                Cursor = PartEnd;
             }
 
-            if (!ProtectMemoryRange(BaseAddress, Size, NewProt, Protect, Special))
+            if (AnyCommitted && !_emulator.SetMemoryProtection(BaseAddress, Size, HostProtection))
+            {
+                Error = _emulator.GetLastError();
+                UnmapUncommittedPages(BaseAddress, End);
                 return false;
+            }
 
-            MarkRangeCommitted(BaseAddress, Size);
+            SpliceWinProtectionRange(BaseAddress, End, NewProt, Protect, Special, Commit: true);
             return true;
         }
 
-        private void MarkRangeCommitted(ulong BaseAddress, ulong Size)
+        private void UnmapUncommittedPages(ulong Start, ulong End)
         {
-            using AddressSpace.Window Changing = AddressSpace.Change();
-            ulong End = BaseAddress + Size;
-
-            for (int i = FindFirstRegionStartingBefore(BaseAddress) + 1; i < _memory.Count && _memory[i].BaseAddress <= End; i++)
+            for (ulong Cursor = Start; Cursor < End && TryFindMemoryRegion(Cursor, out MemoryRegion Part);)
             {
-                MemoryRegion Region = _memory[i];
-                if (GetRangeEnd(Region.BaseAddress, Region.Size) > End)
-                    continue;
-
-                Region.IsCommitted = true;
-                Region.Flags = AllocationType.Commited;
-                _memory[i] = Region;
+                ulong PartEnd = Math.Min(GetRangeEnd(Part.BaseAddress, Part.Size), End);
+                if (!Part.IsCommitted && !_emulator.UnmapMemory(Cursor, PartEnd - Cursor))
+                    Utils.LogError($"[CommitMemory] Could not take back 0x{PartEnd - Cursor:X} bytes at 0x{Cursor:X}: {_emulator.GetLastError()}.");
+                Cursor = PartEnd;
             }
-
-            MergeAllWinRegions();
         }
 
         private bool MapCommittedPages(ulong BaseAddress, ulong Size, MemoryProtection Protection, bool WriteWatch)
         {
             if (!_emulator.MapMemory(BaseAddress, Size, Protection))
+            {
+                Utils.LogError($"[CommitMemory] Host backing allocation failed for 0x{Size:X} bytes at 0x{BaseAddress:X}.");
                 return false;
+            }
 
             if (!WriteWatch || _emulator.WatchWrites(BaseAddress, Size, Protection))
                 return true;
@@ -3252,7 +3152,6 @@ namespace Brovan.Core.Emulation
                         Protect = Region.AllocationProtect,
                         IsReserved = true,
                         IsCommitted = false,
-                        IsReset = Region.IsReset,
                         IsWriteWatch = Region.IsWriteWatch,
                         FromPlaceholder = Region.FromPlaceholder,
                         InitialProtections = AllocationProt,
@@ -3275,7 +3174,7 @@ namespace Brovan.Core.Emulation
             using (AddressSpace.Change())
             {
                 _memory.ReplaceRange(First, Last - First, Replacement);
-                MergeAllWinRegions();
+                MergeAdjacentWinRegions(First - 1, First + Replacement.Count);
             }
             return true;
         }
@@ -3408,7 +3307,7 @@ namespace Brovan.Core.Emulation
                 {
                     ConsumeFreedMemoryRange(AlignedAddress, AlignedSize);
 
-                    uint WinProtect = Protect != 0 ? Protect : WinSysHelper.WinProtectOf(Protection);
+                    uint WinProtect = Protect != 0 ? Protect : WinSysHelper.ToWinProtect(Protection);
                     uint WinAllocationProtect = AllocationProtect != 0 ? AllocationProtect : WinProtect;
 
                     MemoryRegion Region = new MemoryRegion
@@ -3431,6 +3330,7 @@ namespace Brovan.Core.Emulation
                         Region.PoisonedMemory = (AlignedAddress + Size, AlignedAddress + AlignedSize);
 
                     AddMemoryRegion(Region);
+                    MergeWinRegionsAround(AlignedAddress, AlignedAddress + AlignedSize);
                     return AlignedAddress;
                 }
 
@@ -3454,7 +3354,7 @@ namespace Brovan.Core.Emulation
                 {
                     ConsumeFreedMemoryRange(CurrentAddress, AlignedSize);
 
-                    uint WinProtect = WinSysHelper.WinProtectOf(Protection);
+                    uint WinProtect = WinSysHelper.ToWinProtect(Protection);
 
                     MemoryRegion Region = new MemoryRegion
                     {
@@ -3825,7 +3725,6 @@ namespace Brovan.Core.Emulation
                    Left.Protect == Right.Protect &&
                    Left.IsReserved == Right.IsReserved &&
                    Left.IsCommitted == Right.IsCommitted &&
-                   Left.IsReset == Right.IsReset &&
                    Left.IsSecured == Right.IsSecured &&
                    Left.IsNoChange == Right.IsNoChange &&
                    Left.IsWriteWatch == Right.IsWriteWatch &&
