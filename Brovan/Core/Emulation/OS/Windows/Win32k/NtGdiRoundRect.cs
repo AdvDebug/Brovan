@@ -16,13 +16,13 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             int Width = unchecked((int)Instance.WinHelper.GetArg(5));
             int Height = unchecked((int)Instance.WinHelper.GetArg(6));
 
-            ulong Hwnd = Instance.WinHelper.GetHwndFromDc(Hdc);
-            if (Hwnd == 0)
+            if (!Win32kHelper.HostDrawsShapes(Instance, Hdc))
             {
-                Instance.SetRawSyscallReturn(0);
+                Instance.SetRawSyscallReturn(Win32kHelper.DrawRound(Instance, Hdc, Left, Top, Right, Bottom, Width, Height) ? 1UL : 0UL);
                 return NTSTATUS.STATUS_SUCCESS;
             }
 
+            ulong Hwnd = Instance.WinHelper.GetHwndFromDc(Hdc);
             Win32kPenBrush Pen = Win32kHelper.ResolveDcPenBrush(Instance, Hdc, Instance.WinHelper.ReadDcSelectedPen(Hdc), true);
             Win32kPenBrush Brush = Win32kHelper.ResolveDcPenBrush(Instance, Hdc, Instance.WinHelper.ReadDcSelectedBrush(Hdc), false);
 

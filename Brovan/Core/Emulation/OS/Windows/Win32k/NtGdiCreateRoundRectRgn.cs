@@ -10,7 +10,9 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             if (!Win32kHelper.TryGetRegionRect(Instance, out GdiClipRect Rect))
                 return NTSTATUS.STATUS_SUCCESS;
 
-            ulong Region = Win32kHelper.CreatePathRegion(Instance, RegionPath.FromRoundRect(Rect, (int)Instance.WinHelper.GetArg(4), (int)Instance.WinHelper.GetArg(5)), false);
+            RegionPath Path = new RegionPath();
+            Path.AddRoundRect(Rect, (int)Instance.WinHelper.GetArg(4), (int)Instance.WinHelper.GetArg(5));
+            ulong Region = Win32kHelper.CreatePathRegion(Instance, Path, false);
             if (Region == 0)
                 return Win32kHelper.FailWithError(Instance, Win32kHelper.ERROR_NOT_ENOUGH_MEMORY);
 

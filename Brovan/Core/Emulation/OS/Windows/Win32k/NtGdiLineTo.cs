@@ -11,14 +11,17 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             int X = unchecked((int)Instance.WinHelper.GetArg(1));
             int Y = unchecked((int)Instance.WinHelper.GetArg(2));
 
-            ulong Hwnd = Instance.WinHelper.GetHwndFromDc(Hdc);
-            if (Hwnd == 0)
+            Instance.WinHelper.ReadDcCurrentPosition(Hdc, out int StartX, out int StartY);
+            if (!Win32kHelper.HostDrawsShapes(Instance, Hdc))
             {
-                Instance.SetRawSyscallReturn(0);
+                bool Drawn = Win32kHelper.DrawLine(Instance, Hdc, StartX, StartY, X, Y);
+                if (Drawn)
+                    Instance.WinHelper.WriteDcCurrentPosition(Hdc, X, Y);
+                Instance.SetRawSyscallReturn(Drawn ? 1UL : 0UL);
                 return NTSTATUS.STATUS_SUCCESS;
             }
 
-            Instance.WinHelper.ReadDcCurrentPosition(Hdc, out int StartX, out int StartY);
+            ulong Hwnd = Instance.WinHelper.GetHwndFromDc(Hdc);
             ulong PenHandle = Instance.WinHelper.ReadDcSelectedPen(Hdc);
             Win32kPenBrush Pen = Win32kHelper.ResolveDcPenBrush(Instance, Hdc, PenHandle, true);
 

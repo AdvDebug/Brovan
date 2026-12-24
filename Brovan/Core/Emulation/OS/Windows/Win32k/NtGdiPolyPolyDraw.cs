@@ -10,6 +10,9 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
     {
         private const uint PolygonType = 1;
         private const uint PolylineType = 2;
+        private const uint PolyBezierType = 3;
+        private const uint PolylineToType = 4;
+        private const uint PolyBezierToType = 5;
         private const uint RegionType = 6;
         private const uint AlternateFill = 1;
         private const uint WindingFill = 2;
@@ -26,13 +29,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             uint DrawType = (uint)Instance.WinHelper.GetArg(4);
 
             ulong Hwnd = DrawType == RegionType ? 0 : Instance.WinHelper.GetHwndFromDc(Hdc);
-            if ((Hwnd == 0 && DrawType != RegionType) || PointsPtr == 0 || CountsPtr == 0 || FigureCount == 0)
-            {
-                Instance.SetRawSyscallReturn(0);
-                return NTSTATUS.STATUS_SUCCESS;
-            }
-
-            if (DrawType != PolygonType && DrawType != PolylineType && DrawType != RegionType)
+            if (DrawType < PolygonType || DrawType > RegionType || PointsPtr == 0 || CountsPtr == 0 || FigureCount == 0)
             {
                 Instance.SetRawSyscallReturn(0);
                 return NTSTATUS.STATUS_SUCCESS;
@@ -73,6 +70,29 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             if (DrawType == RegionType)
                 return CreateRegion(Instance, (uint)Hdc, PointsPtr, Counts, TotalPoints);
 
+            // NT draws one figure of these, and no more.
+            if (DrawType >= PolyBezierType && Counts.Length != 1)
+                return 0;
+
+            foreach (uint Count in Counts)
+            {
+                bool Fits = DrawType switch
+                {
+                    PolyBezierType => Count % 3 == 1 && Count > 1,
+                    PolylineToType => true,
+                    PolyBezierToType => Count % 3 == 0,
+                    _ => Count > 1,
+                };
+                if (!Fits)
+                {
+                    Instance.SetLastWinError(Win32kHelper.ERROR_INVALID_PARAMETER);
+                    return 0;
+                }
+            }
+
+            if (DrawType > PolylineType || !Win32kHelper.HostDrawsShapes(Instance, Hdc))
+                return DrawFigures(Instance, Hdc, DrawType, PointsPtr, Counts, (int)TotalPoints) ? 1UL : 0UL;
+
             Win32kPenBrush Pen = Win32kHelper.ResolveDcPenBrush(Instance, Hdc, Instance.WinHelper.ReadDcSelectedPen(Hdc), true);
             Win32kPenBrush Brush = DrawType == PolygonType
                 ? Win32kHelper.ResolveDcPenBrush(Instance, Hdc, Instance.WinHelper.ReadDcSelectedBrush(Hdc), false)
@@ -85,13 +105,6 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             {
                 ulong FigureBytes = (ulong)PointCount * PointSize;
 
-                // A figure too short to draw still owns its points, and the ones after it are found past them.
-                if (PointCount < 2)
-                {
-                    PointOffset += FigureBytes;
-                    continue;
-                }
-
                 GdiPoint[] Points = new GdiPoint[PointCount];
                 if (!Instance.ReadMemory(PointsPtr + PointOffset, MemoryMarshal.AsBytes(Points.AsSpan())))
                     break;
@@ -103,6 +116,41 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             }
 
             return 1;
+        }
+
+        private static bool DrawFigures(BinaryEmulator Instance, ulong Hdc, uint DrawType, ulong PointsPtr, ReadOnlySpan<uint> Counts, int Total)
+        {
+            bool FromPosition = DrawType is PolylineToType or PolyBezierToType;
+            uint[] Rented = Win32kHelper.RentGuiPixels((Total + 1) * 2, out bool Pooled);
+            try
+            {
+                Span<GdiPoint> Points = MemoryMarshal.Cast<uint, GdiPoint>(Rented.AsSpan(0, (Total + 1) * 2));
+                if (!Instance.ReadMemory(PointsPtr, MemoryMarshal.AsBytes(Points.Slice(1))))
+                    return false;
+
+                if (!FromPosition)
+                {
+                    Points = Points.Slice(1);
+                }
+                else
+                {
+                    Instance.WinHelper.ReadDcCurrentPosition(Hdc, out int X, out int Y);
+                    Points[0] = new GdiPoint { X = X, Y = Y };
+                }
+
+                if (!Win32kHelper.DrawFigures(Instance, Hdc, Points, FromPosition ? [(uint)Points.Length] : Counts, DrawType == PolygonType,
+                    DrawType is PolyBezierType or PolyBezierToType))
+                    return false;
+
+                if (FromPosition)
+                    Instance.WinHelper.WriteDcCurrentPosition(Hdc, Points[^1].X, Points[^1].Y);
+                return true;
+            }
+            finally
+            {
+                if (Pooled)
+                    ArrayPool<uint>.Shared.Return(Rented);
+            }
         }
 
         private static ulong CreateRegion(BinaryEmulator Instance, uint FillMode, ulong PointsPtr, ReadOnlySpan<uint> Counts, ulong TotalPoints)

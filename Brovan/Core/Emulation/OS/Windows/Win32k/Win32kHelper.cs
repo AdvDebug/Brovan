@@ -541,6 +541,9 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             public readonly List<GdiClipRect> RegionResult = new();
 
             public readonly List<GdiClipRect> DcArea = new();
+            public readonly List<GdiClipRect> ShapeArea = new();
+            public readonly List<GdiClipRect> ShapeEdge = new();
+            public readonly List<GdiClipRect> ShapeRest = new();
             public readonly List<GdiClipRect> DcWork = new();
             public readonly List<GdiClipRect> ClipShift = new();
             public readonly List<GdiClipRect> ClipCombine = new();

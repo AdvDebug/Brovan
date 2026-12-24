@@ -4,13 +4,15 @@ using Brovan.Core.Emulation.OS.SharedHelpers;
 
 namespace Brovan.Core.Emulation.OS.Windows.Win32k
 {
-    // Closed outlines in 1/16 pixels that become a region.
+    // In 1/16 pixels.
     internal sealed class RegionPath
     {
         private const int Unit = 16;
         private const int MaxCoordinate = 1 << 27;
-        private const int MaxScanWork = 1 << 24;
+        private const int MaxScanWork = 1 << 26;
+        private const int MaxEdges = 1 << 20;
         internal const int MaxPoints = 1 << 16;
+        internal const int MaxDrawnRects = 1 << 20;
 
         // NT: 1 - 4 * (sqrt(2) - 1) / 3 as a fraction of 2^32, how far a Bezier control point is from the corner of a quarter of an ellipse.
         private const long CornerControl = 1922922357;
@@ -49,47 +51,60 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         // Where the next curve starts. The last drawn point of a flattened curve can be 1/16 beside it.
         private (long X, long Y) Current;
 
+        // A path with a trace is followed by a pen and makes no region.
+        internal List<PathSegment> Trace;
+
+        // The rest of a path that is drawn at once is left out.
+        internal GdiClipRect? Visible;
+
+        private int Lines;
+
+        internal bool IsTooLarge => Lines > MaxScanWork || Edges.Count > MaxEdges || Trace?.Count > MaxEdges;
+
+        // NT: the widener follows a curve itself, from the last drawn point and along its tangents. A fill has made lines of it before.
+        internal bool KeepsCurves;
+
         internal static bool IsCoordinate(int Value) => Value >= -MaxCoordinate && Value < MaxCoordinate;
 
         // NT: bEllipse.
-        internal static RegionPath FromEllipse(in GdiClipRect Rect) => FromCorners(Rect, 1, 1, false);
+        internal void AddEllipse(in GdiClipRect Rect, bool Drawn = false) => AddCorners(Rect, 1, 1, false, Drawn);
 
         // NT: bRoundRect.
-        internal static RegionPath FromRoundRect(in GdiClipRect Rect, int CornerWidth, int CornerHeight)
+        internal void AddRoundRect(in GdiClipRect Rect, int CornerWidth, int CornerHeight, bool Drawn = false)
         {
             float HalfWidth = ((long)Rect.Right - Rect.Left) / 2f;
             float HalfHeight = ((long)Rect.Bottom - Rect.Top) / 2f;
-            if (HalfWidth == 0 || HalfHeight == 0)
-                return FromCorners(Rect, 0, 0, true);
-
-            return FromCorners(Rect, Math.Min(Math.Abs((float)CornerWidth) / HalfWidth, 2) * 0.5f, Math.Min(Math.Abs((float)CornerHeight) / HalfHeight, 2) * 0.5f, true);
+            bool Flat = HalfWidth == 0 || HalfHeight == 0;
+            AddCorners(Rect, Flat ? 0 : Math.Min(Math.Abs((float)CornerWidth) / HalfWidth, 2) * 0.5f,
+                Flat ? 0 : Math.Min(Math.Abs((float)CornerHeight) / HalfHeight, 2) * 0.5f, true, Drawn);
         }
 
-        private static RegionPath FromCorners(in GdiClipRect Rect, float ShareX, float ShareY, bool HasSides)
+        // NT: EBOX. The box that a pen follows ends one pixel earlier, and the box of a region is a little larger on each side.
+        private void AddCorners(in GdiClipRect Rect, float ShareX, float ShareY, bool HasSides, bool Drawn)
         {
-            long Left = (long)Rect.Left * Unit - 4;
-            long Top = (long)Rect.Top * Unit - 4;
-            long Right = (long)Rect.Right * Unit - 28;
-            long Bottom = (long)Rect.Bottom * Unit - 28;
+            int Before = Drawn ? 0 : 4;
+            int After = Drawn ? 16 : 28;
+            long Left = (long)Rect.Left * Unit - Before;
+            long Top = (long)Rect.Top * Unit - Before;
+            long Right = (long)Rect.Right * Unit - After;
+            long Bottom = (long)Rect.Bottom * Unit - After;
             long Across = (long)MathF.Round(((Right - Left + 1) >> 1) * ShareX, MidpointRounding.AwayFromZero);
             long Up = (long)MathF.Round(((Top - Bottom + 1) >> 1) * ShareY, MidpointRounding.AwayFromZero);
             long NearAcross = (CornerControl * Across) >> 32;
             long NearUp = (CornerControl * Up) >> 32;
 
-            RegionPath Path = new RegionPath();
-            Path.MoveTo(Right, HasSides ? Top - Up : Bottom + Up);
-            Path.CurveTo((Right, Top - NearUp), (Right - NearAcross, Top), (Right - Across, Top));
+            MoveTo(Right, HasSides ? Top - Up : Bottom + Up);
+            CurveTo((Right, Top - NearUp), (Right - NearAcross, Top), (Right - Across, Top));
             if (HasSides)
-                Path.LineTo(Left + Across, Top);
-            Path.CurveTo((Left + NearAcross, Top), (Left, Top - NearUp), (Left, Top - Up));
+                LineTo(Left + Across, Top);
+            CurveTo((Left + NearAcross, Top), (Left, Top - NearUp), (Left, Top - Up));
             if (HasSides)
-                Path.LineTo(Left, Bottom + Up);
-            Path.CurveTo((Left, Bottom + NearUp), (Left + NearAcross, Bottom), (Left + Across, Bottom));
+                LineTo(Left, Bottom + Up);
+            CurveTo((Left, Bottom + NearUp), (Left + NearAcross, Bottom), (Left + Across, Bottom));
             if (HasSides)
-                Path.LineTo(Right - Across, Bottom);
-            Path.CurveTo((Right - NearAcross, Bottom), (Right, Bottom + NearUp), (Right, Bottom + Up));
-            Path.Close();
-            return Path;
+                LineTo(Right - Across, Bottom);
+            CurveTo((Right - NearAcross, Bottom), (Right, Bottom + NearUp), (Right, Bottom + Up));
+            Close();
         }
 
         internal void AddFigure(ReadOnlySpan<GdiPoint> Points)
@@ -101,6 +116,71 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             Close();
         }
 
+        // Curves takes the points after the first in threes, two control points and an end.
+        internal void Follow(ReadOnlySpan<GdiPoint> Points, bool Curves, bool Closed)
+        {
+            Start(Points[0]);
+            int Step = Curves ? 3 : 1;
+            for (int i = 1; i + Step <= Points.Length && !IsTooLarge; i += Step)
+                Extend(Points.Slice(i, Step));
+
+            if (Closed)
+                Close();
+        }
+
+        internal void Start(in GdiPoint Point) => MoveTo((long)Point.X * Unit, (long)Point.Y * Unit);
+
+        // One point is the end of a line, and three are a curve.
+        internal void Extend(ReadOnlySpan<GdiPoint> Next)
+        {
+            if (Next.Length == 1)
+                LineTo((long)Next[0].X * Unit, (long)Next[0].Y * Unit);
+            else
+                CurveTo(ToUnits(Next[0]), ToUnits(Next[1]), ToUnits(Next[2]));
+        }
+
+        private static (long X, long Y) ToUnits(in GdiPoint Point) => ((long)Point.X * Unit, (long)Point.Y * Unit);
+
+        internal void AddBox(long X1, long Y1, long X2, long Y2)
+        {
+            MoveTo(X1, Y1);
+            LineTo(X2, Y1);
+            LineTo(X2, Y2);
+            LineTo(X1, Y2);
+            Close();
+        }
+
+        // Figures that turn one way join in a winding fill.
+        internal void AddTurnedFigure(List<(long X, long Y)> Points)
+        {
+            long Area = 0;
+            for (int i = 0; i < Points.Count; i++)
+            {
+                (long X, long Y) From = Points[i];
+                (long X, long Y) To = Points[(i + 1) % Points.Count];
+                Area += (From.X - Points[0].X) * (To.Y - Points[0].Y) - (To.X - Points[0].X) * (From.Y - Points[0].Y);
+            }
+
+            if (Area <= 0)
+                Points.Reverse();
+            MoveTo(Points[0].X, Points[0].Y);
+            for (int i = 1; i < Points.Count; i++)
+                LineTo(Points[i].X, Points[i].Y);
+            Close();
+        }
+
+        // NT: bPenFlatten.
+        internal static List<PathSegment> TraceHalfCircle(long Radius)
+        {
+            long NearX = Radius - ((CornerControl * Radius) >> 32);
+            long NearY = -Radius - ((CornerControl * -Radius) >> 32);
+            RegionPath Path = new RegionPath { Trace = new List<PathSegment>() };
+            Path.MoveTo(Radius, 0);
+            Path.CurveTo((Radius, NearY), (NearX, -Radius), (0, -Radius));
+            Path.CurveTo((-NearX, -Radius), (-Radius, NearY), (-Radius, 0));
+            return Path.Trace;
+        }
+
         private void MoveTo(long X, long Y) => First = Drawn = Current = (X, Y);
 
         private void LineTo(long X, long Y)
@@ -109,12 +189,22 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             Current = (X, Y);
         }
 
-        private void Close() => LineTo(First.X, First.Y);
+        internal void Close() => LineTo(First.X, First.Y);
 
         private void Draw((long X, long Y) To)
         {
             (long X, long Y) From = Drawn;
             Drawn = To;
+            Lines++;
+            if (IsTooLarge)
+                return;
+
+            if (Trace != null)
+            {
+                Trace.Add(new PathSegment(From, To, (To.X - From.X, To.Y - From.Y)));
+                return;
+            }
+
             int Direction = 1;
             if (To.Y < From.Y)
                 (From, To, Direction) = (To, From, -1);
@@ -122,6 +212,12 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             // A row counts where its top edge is inside.
             int Top = (int)((From.Y + Unit - 1) >> 4);
             int Bottom = (int)((To.Y + Unit - 1) >> 4);
+            if (Visible is GdiClipRect Shown)
+            {
+                Top = Math.Max(Top, Shown.Top);
+                Bottom = Math.Min(Bottom, Shown.Bottom);
+            }
+
             if (Top >= Bottom)
                 return;
 
@@ -152,13 +248,30 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         // 1024 pixels. BEZIER64 first cuts a larger one into pieces with whole control points, and that moves its edge a little.
         private void CurveTo((long X, long Y) Control1, (long X, long Y) Control2, (long X, long Y) End)
         {
+            (long X, long Y) Start = KeepsCurves ? Drawn : Current;
+            int Before = Trace?.Count ?? 0;
+            Flatten(Start, Control1, Control2, End);
+            if (KeepsCurves && Trace.Count - Before > 1)
+            {
+                Turn(Before, (Control1.X - Start.X, Control1.Y - Start.Y));
+                Turn(Trace.Count - 1, (End.X - Control2.X, End.Y - Control2.Y));
+            }
+        }
+
+        private void Turn(int Index, (long X, long Y) Along)
+        {
+            if (Along != (0, 0))
+                Trace[Index] = Trace[Index] with { Along = Along };
+        }
+
+        private void Flatten((long X, long Y) Start, (long X, long Y) Control1, (long X, long Y) Control2, (long X, long Y) End)
+        {
             const int SmallExtent = 0x4000;
             const int FirstError = 0xFFC0;
             const long SmallError = 0x7FE00;
             const long CutError = 0x300000000000;
             const long PieceError = 0x400000000;
 
-            (long X, long Y) Start = Current;
             Current = End;
 
             long OriginX = Math.Min(Math.Min(Start.X, Control1.X), Math.Min(Control2.X, End.X));
@@ -311,9 +424,13 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         }
 
         // NT: RGNMEMOBJ::vCreate. False when the region is too large to make.
-        internal bool TryFill(bool Winding, List<GdiClipRect> Rects)
+        internal bool TryFill(bool Winding, List<GdiClipRect> Rects, int MaxRects = Win32kHelper.MaxRegionRects)
         {
             Rects.Clear();
+            if (IsTooLarge)
+                return false;
+
+            GdiClipRect Shown = Visible ?? new GdiClipRect { Left = int.MinValue, Right = int.MaxValue };
             Edges.Sort(static (A, B) => A.Top.CompareTo(B.Top));
 
             Edge[] Active = new Edge[Edges.Count];
@@ -362,8 +479,8 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
                 Span<Edge> Crossed = Active.AsSpan(0, ActiveCount);
                 int Bottom = GetEndOfBand(Crossed, Row, Next < Edges.Count ? Edges[Next].Top : int.MaxValue);
-                AddBand(Crossed, Winding, Row, Bottom, Rects, ref Above);
-                if (Rects.Count > Win32kHelper.MaxRegionRects)
+                AddBand(Crossed, Winding, Row, Bottom, Shown, Rects, ref Above);
+                if (Rects.Count > MaxRects)
                     return false;
 
                 if (Bottom == Row + 1)
@@ -390,7 +507,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             return Bottom;
         }
 
-        private static void AddBand(ReadOnlySpan<Edge> Crossed, bool Winding, int Top, int Bottom, List<GdiClipRect> Rects, ref int Above)
+        private static void AddBand(ReadOnlySpan<Edge> Crossed, bool Winding, int Top, int Bottom, in GdiClipRect Shown, List<GdiClipRect> Rects, ref int Above)
         {
             int First = Rects.Count;
             int Turns = 0;
@@ -401,8 +518,12 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                     Left = Edge.Crossing;
 
                 Turns = Winding ? Turns + Edge.Direction : 1 - Turns;
-                long Right = Edge.Crossing;
-                if (Turns != 0 || Left == Right)
+                if (Turns != 0)
+                    continue;
+
+                Left = Math.Max(Left, Shown.Left);
+                long Right = Math.Min(Edge.Crossing, Shown.Right);
+                if (Left >= Right)
                     continue;
 
                 if (Rects.Count > First && Rects[^1].Right == Left)
