@@ -340,13 +340,17 @@ namespace Brovan.Core.Emulation
                     _committed[word] &= ~RangeMask(word, first, end);
             }
 
-            public bool IsLive(IntPtr start, ulong size)
+            public bool IsLive(IntPtr start, ulong size) => HasAll(_live, start, size);
+
+            public bool IsCommitted(IntPtr start, ulong size) => HasAll(_committed, start, size);
+
+            private bool HasAll(ulong[] slots, IntPtr start, ulong size)
             {
                 int first = PageOf(start);
                 int end = PageOf(new IntPtr(start.ToInt64() + (long)size - 1)) + 1;
                 for (int word = first >> 6; word <= (end - 1) >> 6; word++)
                 {
-                    if ((~_live[word] & RangeMask(word, first, end)) != 0)
+                    if ((~slots[word] & RangeMask(word, first, end)) != 0)
                         return false;
                 }
                 return true;
@@ -2146,8 +2150,10 @@ namespace Brovan.Core.Emulation
             if (backing == IntPtr.Zero)
                 return IntPtr.Zero;
 
-            // A window is reserved past its committed slots.
-            if (allocation.Window != null && !allocation.Window.IsLive(hostPointer, size))
+            // A window is reserved past its committed slots. A freed slot can still be behind a view, and it stays while the
+            // block has an alias or a pin.
+            if (allocation.Window != null && !allocation.Window.IsLive(hostPointer, size)
+                && (allocation.IsDiscardable || !allocation.Window.IsCommitted(hostPointer, size)))
                 return IntPtr.Zero;
 
             allocation.Pins++;

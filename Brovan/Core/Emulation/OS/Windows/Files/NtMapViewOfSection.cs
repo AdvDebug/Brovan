@@ -523,12 +523,18 @@ namespace Brovan.Core.Emulation.OS.Windows
                 if (!Instance.ReserveMemory(ViewBase, ViewSize, AllocationProtect))
                     return NTSTATUS.STATUS_CONFLICTING_ADDRESSES;
 
+                if (!Instance.WinHelper.ShowCommittedPages(Section, ViewBase, SectionOffset, ViewSize))
+                {
+                    Instance.ReleaseMemory(ViewBase);
+                    return NTSTATUS.STATUS_NO_MEMORY;
+                }
+
                 // Only a view that spans the whole section may stand in as the section's backing range.
                 // latching a partial one makes every address above it look like part of this section.
                 if (Section.BackingAddress == 0 && SectionOffset == 0 && ViewSize >= Section.Size)
                     Section.BackingAddress = ViewBase;
 
-                Section.AddView(SectionOffset, ViewBase, ViewSize, false, Instance.WinHelper.ConvertWinProtectToInternal(Section.Protection), FromPlaceholder);
+                Section.AddView(SectionOffset, ViewBase, ViewSize, FromPlaceholder);
             }
             else
             {
@@ -542,7 +548,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 if (!Mapped)
                     return NTSTATUS.STATUS_CONFLICTING_ADDRESSES;
 
-                Section.AddView(SectionOffset, ViewBase, ViewSize, true, ViewProtection, FromPlaceholder);
+                Section.AddView(SectionOffset, ViewBase, ViewSize, FromPlaceholder);
             }
 
             Instance.WinHelper.TrackSectionRange(ViewBase, ViewSize, WinSysHelper.SectionRangeKind.View, Section);

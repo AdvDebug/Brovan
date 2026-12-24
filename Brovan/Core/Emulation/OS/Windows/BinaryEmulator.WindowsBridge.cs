@@ -2826,10 +2826,9 @@ namespace Brovan.Core.Emulation
             if (AlignedSize == 0 || WinHelper == null)
                 return false;
 
-            if (AllocationBase == 0)
+            bool IsNewView = AllocationBase == 0;
+            if (IsNewView)
                 AllocationBase = Alias;
-
-            bool IsNewView = !IsRegionMapped(Alias, AlignedSize);
 
             for (ulong Offset = 0; Offset < AlignedSize;)
             {
@@ -2866,6 +2865,24 @@ namespace Brovan.Core.Emulation
                 }
 
                 Offset += Run;
+            }
+
+            return true;
+        }
+
+        // A page that the view shows already keeps the protection the guest gave it there.
+        internal bool ShowSharedPages(ulong View, ulong Address, ulong Size)
+        {
+            AddressSpace.AssertLocked(nameof(ShowSharedPages));
+            ulong End = View + Size;
+            for (ulong Cursor = View; Cursor < End && TryFindMemoryRegion(Cursor, out MemoryRegion Part);)
+            {
+                ulong PartEnd = Math.Min(GetRangeEnd(Part.BaseAddress, Part.Size), End);
+                if (!Part.IsCommitted && !MapSharedMemoryRange(Cursor, Address + (Cursor - View), PartEnd - Cursor,
+                        WinHelper.ConvertWinProtectToInternal(Part.AllocationProtect), Part.AllocationProtect, Part.AllocationBase))
+                    return false;
+
+                Cursor = PartEnd;
             }
 
             return true;
@@ -3046,8 +3063,11 @@ namespace Brovan.Core.Emulation
             if (!TryCommitReservedRange(BaseAddress, Size, Protect, ref Error))
                 return false;
 
-            WinHelper.MirrorCommitToSectionAliases(BaseAddress, Size);
-            return true;
+            if (WinHelper.ShowCommitInOtherViews(BaseAddress, Size))
+                return true;
+
+            Error = _emulator.GetLastError();
+            return false;
         }
 
         private bool TryCommitReservedRange(ulong BaseAddress, ulong Size, uint Protect, ref BackendError Error)

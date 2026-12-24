@@ -4386,25 +4386,49 @@ namespace Brovan.Core.Emulation.OS.Windows
             return Section;
         }
 
-        public void MirrorCommitToSectionAliases(ulong Address, ulong Size)
+        // NT: a committed page belongs to the section, so every view shows it, with the protection of that view.
+        internal bool ShowCommitInOtherViews(ulong Address, ulong Size)
         {
             if (!TryFindSectionRange(Address, out int RangeIndex) || SectionRanges[RangeIndex].Kind != SectionRangeKind.View)
-                return;
+                return true;
 
             WinSection? Section = SectionRanges[RangeIndex].Section;
-            if (Section?.Views == null || Section.Views.Count < 2 || !Section.TryFindOwningView(Address, Size, out ulong SectionOffset))
-                return;
+            if (Section?.Views == null || Section.Views.Count < 2 || Section.Storage != IntPtr.Zero || !Section.TryFindView(Address, out WinSectionView Source))
+                return true;
 
-            for (int ViewIndex = 0; ViewIndex < Section.Views.Count; ViewIndex++)
+            ulong SectionOffset = Source.Offset + (Address - Source.Base);
+            foreach (WinSectionView View in Section.Views)
             {
-                WinSectionView Alias = Section.Views[ViewIndex];
-                if (!Alias.IsAlias || SectionOffset < Alias.Offset || SectionOffset - Alias.Offset + Size > Alias.Size)
-                    continue;
-
-                ulong AliasAddress = Alias.Base + (SectionOffset - Alias.Offset);
-                uint AliasProtect = (uint)ConvertInternalToWinProtect(Alias.Protection);
-                Emulator.MapSharedMemoryRange(AliasAddress, Address, Size, Alias.Protection, AliasProtect, Alias.Base);
+                if (View.Base != Source.Base && !ShowPagesOfView(View.Base, View.Offset, View.Size, Address, SectionOffset, Size))
+                    return false;
             }
+
+            return true;
+        }
+
+        internal bool ShowCommittedPages(WinSection Section, ulong ViewBase, ulong SectionOffset, ulong ViewSize)
+        {
+            if (Section.Views == null)
+                return true;
+
+            foreach (WinSectionView Source in Section.Views)
+            {
+                if (!ShowPagesOfView(ViewBase, SectionOffset, ViewSize, Source.Base, Source.Offset, Source.Size))
+                    return false;
+            }
+
+            return true;
+        }
+
+        private bool ShowPagesOfView(ulong ViewBase, ulong ViewOffset, ulong ViewSize, ulong SourceBase, ulong SourceOffset, ulong SourceSize)
+        {
+            ulong Start = Math.Max(ViewOffset, SourceOffset);
+            ulong End = Math.Min(ViewOffset + ViewSize, SourceOffset + SourceSize);
+            if (Start >= End || Emulator.ShowSharedPages(ViewBase + (Start - ViewOffset), SourceBase + (Start - SourceOffset), End - Start))
+                return true;
+
+            Utils.LogError($"[Section] The view at 0x{ViewBase:X} does not show 0x{End - Start:X} committed bytes at section offset 0x{Start:X}: {Emulator._emulator.GetLastError()}.");
+            return false;
         }
 
         // What an unmap leaves for after its address space scope, both under KernelLock: the release of a section that

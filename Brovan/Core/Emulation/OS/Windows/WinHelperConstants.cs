@@ -3122,8 +3122,6 @@ namespace Brovan.Core.Emulation.OS.Windows
         public ulong Offset;
         public ulong Base;
         public ulong Size;
-        public bool IsAlias;
-        public MemoryProtection Protection;
         public bool FromPlaceholder;
     }
 
@@ -3209,9 +3207,6 @@ namespace Brovan.Core.Emulation.OS.Windows
                 for (int Index = 0; Index < Views.Count; Index++)
                 {
                     WinSectionView View = Views[Index];
-                    if (View.IsAlias)
-                        continue;
-
                     if (Offset >= View.Offset && Offset - View.Offset + Size <= View.Size)
                     {
                         Tracked = true;
@@ -3224,38 +3219,16 @@ namespace Brovan.Core.Emulation.OS.Windows
             return BackingAddress != 0 ? BackingAddress + Offset : 0;
         }
 
-        public void AddView(ulong Offset, ulong Base, ulong Size, bool IsAlias, MemoryProtection Protection, bool FromPlaceholder)
+        public void AddView(ulong Offset, ulong Base, ulong Size, bool FromPlaceholder)
         {
             Views ??= new List<WinSectionView>();
-            Views.Add(new WinSectionView { Offset = Offset, Base = Base, Size = Size, IsAlias = IsAlias, Protection = Protection, FromPlaceholder = FromPlaceholder });
+            Views.Add(new WinSectionView { Offset = Offset, Base = Base, Size = Size, FromPlaceholder = FromPlaceholder });
 
             if (Base < ViewLow)
                 ViewLow = Base;
 
             if (Base + Size > ViewHigh)
                 ViewHigh = Base + Size;
-        }
-
-        /// <summary>
-        /// Maps an address inside a view that owns its storage back to the section offset it holds.
-        /// </summary>
-        public bool TryFindOwningView(ulong Address, ulong Size, out ulong Offset)
-        {
-            if (Views != null)
-            {
-                for (int Index = 0; Index < Views.Count; Index++)
-                {
-                    WinSectionView View = Views[Index];
-                    if (View.IsAlias || Address < View.Base || Address - View.Base + Size > View.Size)
-                        continue;
-
-                    Offset = View.Offset + (Address - View.Base);
-                    return true;
-                }
-            }
-
-            Offset = 0;
-            return false;
         }
 
         public bool RemoveViewContaining(ulong Address, out WinSectionView Removed)
