@@ -526,26 +526,9 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         internal static bool TryReadSessionRecord(out AdapterIdentity Identity)
         {
             Identity = null;
-            string Directory = GuestSession.OpenDirectory;
-            if (Directory == null)
+            byte[] Record = GuestSession.TryReadRecord(SessionFileName, RecordSize);
+            if (Record == null || Record.Length != RecordSize)
                 return false;
-
-            string FilePath = Path.Combine(Directory, SessionFileName);
-            if (!File.Exists(FilePath))
-                return false;
-
-            byte[] Record = new byte[RecordSize];
-            try
-            {
-                using FileStream Stream = new FileStream(FilePath, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
-                if (Stream.Length != RecordSize)
-                    return false;
-                Stream.ReadExactly(Record);
-            }
-            catch (Exception Error) when (Error is IOException || Error is UnauthorizedAccessException)
-            {
-                return false;
-            }
 
             ReadOnlySpan<byte> Data = Record;
             uint VendorId = BinaryPrimitives.ReadUInt32LittleEndian(Data.Slice(RecordVendorId));
@@ -572,13 +555,8 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             return true;
         }
 
-        // The first writer of a session wins, and GuestSession deletes the record with the session.
         internal static void WriteSessionRecord(AdapterIdentity Identity)
         {
-            string Directory = GuestSession.OpenDirectory;
-            if (Directory == null)
-                return;
-
             byte[] Record = new byte[RecordSize];
             Span<byte> Data = Record;
             string Description = Fit(Identity.Description, MaxDescriptionChars);
@@ -600,26 +578,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             Encoding.Unicode.GetBytes(Provider, Data.Slice(RecordProvider));
             Encoding.Unicode.GetBytes(DriverVersion, Data.Slice(RecordDriverVersion));
 
-            string Final = Path.Combine(Directory, SessionFileName);
-            string Temporary = Final + "." + Environment.ProcessId.ToString("X") + ".tmp";
-            try
-            {
-                File.WriteAllBytes(Temporary, Record);
-                File.Move(Temporary, Final, false);
-            }
-            catch (Exception Error) when (Error is IOException || Error is UnauthorizedAccessException)
-            {
-                if (!File.Exists(Final))
-                    Utils.LogError($"[HostDisplayGpu] Cannot keep the display GPU for the session: {Error.Message}");
-                try
-                {
-                    File.Delete(Temporary);
-                }
-                catch (Exception DeleteError) when (DeleteError is IOException || DeleteError is UnauthorizedAccessException)
-                {
-                    Utils.LogError($"[HostDisplayGpu] Cannot delete {Temporary}: {DeleteError.Message}");
-                }
-            }
+            GuestSession.KeepRecord(SessionFileName, Record);
         }
 
         private static string Fit(string Text, int MaxChars) => Text.Length > MaxChars ? Text.Substring(0, MaxChars) : Text;

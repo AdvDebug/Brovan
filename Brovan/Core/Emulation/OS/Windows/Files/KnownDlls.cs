@@ -2,6 +2,8 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Runtime.InteropServices;
+using System.Text;
+using System.Threading;
 using Brovan.Core.Helpers;
 using static Brovan.Core.Helpers.BinaryHelpers;
 
@@ -18,16 +20,35 @@ namespace Brovan.Core.Emulation.OS.Windows
         internal const string NativeDirectory = @"C:\Windows\System32";
         internal const string Wow64Directory = @"C:\Windows\SysWOW64";
 
+        private const string RecordHeader = "known-dlls 1";
+        private const int MaxRecordBytes = 64 * 1024;
+
         private HashSet<string> Native;
         private HashSet<string> Wow64;
 
         public bool Contains(WinSysHelper WinHelper, bool Wow64Set, string FileName)
         {
             HashSet<string> Names = Wow64Set
-                ? Wow64 ??= Build(WinHelper, Wow64Directory)
-                : Native ??= Build(WinHelper, NativeDirectory);
+                ? Wow64 ??= ReadOrBuild(WinHelper, Wow64Directory, "known-dlls-32.txt")
+                : Native ??= ReadOrBuild(WinHelper, NativeDirectory, "known-dlls-64.txt");
 
             return Names.Contains(FileName);
+        }
+
+        // NT builds the sections once, at boot.
+        private static HashSet<string> ReadOrBuild(WinSysHelper WinHelper, string Directory, string RecordName)
+        {
+            if (GuestSession.TryReadRecord(RecordName, MaxRecordBytes) is byte[] Record)
+            {
+                string[] Lines = Encoding.UTF8.GetString(Record).Split('\n', StringSplitOptions.RemoveEmptyEntries);
+                if (Lines.Length > 1 && Lines[0] == RecordHeader)
+                    return new HashSet<string>(Lines[1..], StringComparer.OrdinalIgnoreCase);
+            }
+
+            HashSet<string> Names = Build(WinHelper, Directory);
+            byte[] Built = Encoding.UTF8.GetBytes(RecordHeader + "\n" + string.Join('\n', Names));
+            ThreadPool.UnsafeQueueUserWorkItem(static Kept => GuestSession.KeepRecord(Kept.RecordName, Kept.Built), (RecordName, Built), true);
+            return Names;
         }
 
         private static HashSet<string> Build(WinSysHelper WinHelper, string Directory)

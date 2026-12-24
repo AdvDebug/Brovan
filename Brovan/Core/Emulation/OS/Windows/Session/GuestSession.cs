@@ -174,6 +174,58 @@ namespace Brovan.Core.Emulation.OS.Windows
             }
         }
 
+        internal static byte[] TryReadRecord(string Name, int MaxBytes)
+        {
+            string Folder = OpenDirectory;
+            string Location = Folder == null ? null : Path.Combine(Folder, Name);
+            if (Location == null || !File.Exists(Location))
+                return null;
+
+            try
+            {
+                using FileStream Stream = new FileStream(Location, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
+                if (Stream.Length > MaxBytes)
+                    return null;
+
+                byte[] Record = new byte[Stream.Length];
+                Stream.ReadExactly(Record);
+                return Record;
+            }
+            catch (Exception Error) when (Error is IOException || Error is UnauthorizedAccessException)
+            {
+                return null;
+            }
+        }
+
+        // The first writer of a session wins.
+        internal static void KeepRecord(string Name, byte[] Record)
+        {
+            string Folder = OpenDirectory;
+            if (Folder == null)
+                return;
+
+            string Final = Path.Combine(Folder, Name);
+            string Temporary = Final + "." + Environment.ProcessId.ToString("X") + ".tmp";
+            try
+            {
+                File.WriteAllBytes(Temporary, Record);
+                File.Move(Temporary, Final, false);
+            }
+            catch (Exception Error) when (Error is IOException || Error is UnauthorizedAccessException)
+            {
+                if (!File.Exists(Final))
+                    Utils.LogError($"[GuestSession] Cannot keep {Name} for the session: {Error.Message}");
+                try
+                {
+                    File.Delete(Temporary);
+                }
+                catch (Exception DeleteError) when (DeleteError is IOException || DeleteError is UnauthorizedAccessException)
+                {
+                    Utils.LogError($"[GuestSession] Cannot delete {Temporary}: {DeleteError.Message}");
+                }
+            }
+        }
+
         internal static void CreatePrivateDirectory(string Location)
         {
             System.IO.Directory.CreateDirectory(Location);
