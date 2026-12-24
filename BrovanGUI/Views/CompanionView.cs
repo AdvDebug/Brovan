@@ -16,6 +16,7 @@ namespace BrovanGUI.Views
         Playing,
         Waiting,
         Repairing,
+        Greeting,
     }
 
     public sealed class CompanionView : Control
@@ -25,18 +26,17 @@ namespace BrovanGUI.Views
 
         private const int CellWidth = 100;
         private const int CellHeight = 60;
-        private const int CropLeft = 12;
-        private const int CropWidth = 82;
         private const int CropBottom = 56;
         private const double Zoom = 3;
         private const int RestAfterMilliseconds = 30000;
 
         private static readonly SceneData[] Scenes =
         {
-            new SceneData("BB plays a game", 14, 0, 170, 130, 130, 130, 110, 150, 130, 130, 120, 120, 330, 220, 220, 220, 300),
-            new SceneData("BB waits for a game", 22, 0, 260, 260, 130, 130, 130, 260, 340, 340, 340, 120, 420, 420, 110),
-            new SceneData("BB repairs his television", 11, 4, 420, 150, 260, 240,
+            new SceneData("BB plays a game", 12, 82, 14, 0, 170, 130, 130, 130, 110, 150, 130, 130, 120, 120, 330, 220, 220, 220, 300),
+            new SceneData("BB waits for a game", 12, 82, 22, 0, 260, 260, 130, 130, 130, 260, 340, 340, 340, 120, 420, 420, 110),
+            new SceneData("BB repairs his television", 12, 82, 11, 4, 420, 150, 260, 240,
                 230, 170, 120, 260, 230, 170, 120, 260, 230, 170, 120, 260, 420, 420, 110),
+            new SceneData("BB waves hello", 34, 34, 20, 11, 700, 100, 65, 90, 140, 70, 115, 70, 112, 85, 165, 1000),
         };
 
         private readonly DispatcherTimer Timer;
@@ -122,7 +122,8 @@ namespace BrovanGUI.Views
         private void UpdateTimer()
         {
             bool Seen = Host == null || Host.WindowState != WindowState.Minimized && (Host.IsActive || Scene == CompanionScene.Playing);
-            if (!Seen || !BrovanHost.AnimationsEnabled)
+            bool Still = Data.LoopStart == Data.Times.Length - 1 && Frame == Data.LoopStart;
+            if (!Seen || Still || !BrovanHost.AnimationsEnabled)
             {
                 Timer.Stop();
                 return;
@@ -147,14 +148,14 @@ namespace BrovanGUI.Views
             Frame = Frame + 1 < Data.Times.Length ? Frame + 1 : Data.LoopStart;
             Timer.Interval = TimeSpan.FromMilliseconds(Data.Times[Frame]);
             InvalidateVisual();
-            if (Frame == Data.LoopStart && Scene != CompanionScene.Playing && Environment.TickCount64 > AwakeUntil)
+            if (Frame == Data.LoopStart && Scene != CompanionScene.Playing && (Environment.TickCount64 > AwakeUntil || Data.LoopStart == Data.Times.Length - 1))
                 Timer.Stop();
         }
 
         protected override Size MeasureOverride(Size Available)
         {
             double Scale = DeviceScale(this, Zoom);
-            return new Size(CropWidth * Scale, (CropBottom - Data.Top) * Scale);
+            return new Size(Data.Width * Scale, (CropBottom - Data.Top) * Scale);
         }
 
         public override void Render(DrawingContext Context)
@@ -166,21 +167,25 @@ namespace BrovanGUI.Views
             int Height = CropBottom - Data.Top;
             using (Context.PushRenderOptions(new RenderOptions { BitmapInterpolationMode = BitmapInterpolationMode.None }))
             {
-                Context.DrawImage(Sheet, new Rect(Frame * CellWidth + CropLeft, (int)Scene * CellHeight + Data.Top, CropWidth, Height),
-                    new Rect(0, 0, CropWidth * Scale, Height * Scale));
+                Context.DrawImage(Sheet, new Rect(Frame * CellWidth + Data.Left, (int)Scene * CellHeight + Data.Top, Data.Width, Height),
+                    new Rect(0, 0, Data.Width * Scale, Height * Scale));
             }
         }
 
         private sealed class SceneData
         {
             public readonly string Name;
+            public readonly int Left;
+            public readonly int Width;
             public readonly int Top;
             public readonly int LoopStart;
             public readonly int[] Times;
 
-            public SceneData(string Name, int Top, int LoopStart, params int[] Times)
+            public SceneData(string Name, int Left, int Width, int Top, int LoopStart, params int[] Times)
             {
                 this.Name = Name;
+                this.Left = Left;
+                this.Width = Width;
                 this.Top = Top;
                 this.LoopStart = LoopStart;
                 this.Times = Times;

@@ -86,6 +86,7 @@
     <string name="companion_playing">BB plays a game</string>
     <string name="companion_waiting">BB waits for a game</string>
     <string name="companion_repairing">BB repairs his television</string>
+    <string name="companion_greeting">BB waves hello</string>
     <string name="crash_title">%1$s stopped by itself</string>
     <string name="crash_title_start">%1$s could not start</string>
     <string name="crash_runtimes">Installing the Visual C++ runtimes in Settings usually fixes that.</string>

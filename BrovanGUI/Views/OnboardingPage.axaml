@@ -72,14 +72,22 @@
             </ScrollViewer.OpacityMask>
             <StackPanel Margin="32,32,32,8" Spacing="20" Width="640" HorizontalAlignment="Center" VerticalAlignment="Top">
 
-                <StackPanel Spacing="14">
-                    <Image Source="/Assets/brovan.ico" Width="56" Height="56" HorizontalAlignment="Left" RenderOptions.BitmapInterpolationMode="HighQuality" />
-                    <StackPanel Spacing="6">
+                <Grid ColumnDefinitions="Auto,*">
+                    <Panel Margin="0,0,22,0" VerticalAlignment="Center">
+                        <Panel IsVisible="{Binding $parent[Window].((vm:MainViewModel)DataContext).Companion}">
+                            <views:CompanionView Scene="Greeting" IsVisible="{Binding Setup.Work, Converter={x:Static ObjectConverters.IsNull}}" />
+                            <Image Source="/Assets/brovan.ico" Width="56" Height="56" RenderOptions.BitmapInterpolationMode="HighQuality"
+                                   IsVisible="{Binding Setup.Work, Converter={x:Static ObjectConverters.IsNotNull}}" />
+                        </Panel>
+                        <Image Source="/Assets/brovan.ico" Width="56" Height="56" RenderOptions.BitmapInterpolationMode="HighQuality"
+                               IsVisible="{Binding !$parent[Window].((vm:MainViewModel)DataContext).Companion}" />
+                    </Panel>
+                    <StackPanel Grid.Column="1" Spacing="6" VerticalAlignment="Center">
                         <TextBlock Text="{Binding Title}" FontSize="32" FontWeight="SemiBold" LetterSpacing="-0.5" />
                         <TextBlock Text="{Binding Lead}"
                                    FontSize="14" LineHeight="21" Foreground="{DynamicResource TextSecondary}" TextWrapping="Wrap" />
                     </StackPanel>
-                </StackPanel>
+                </Grid>
 
                 <StackPanel Spacing="8">
                     <Grid ColumnDefinitions="Auto,Auto,*">
@@ -107,9 +115,8 @@
                     </ProgressBar>
                 </StackPanel>
 
-                <Panel IsVisible="{Binding Setup.HostIsLinux}">
-                    <ContentControl Content="{Binding Setup.Work}" ContentTemplate="{StaticResource WorkCard}"
-                                    IsVisible="{Binding Setup.Work, Converter={x:Static ObjectConverters.IsNotNull}}" />
+                <Panel IsVisible="{Binding Setup.Work, Converter={x:Static ObjectConverters.IsNotNull}}">
+                    <ContentControl Content="{Binding Setup.Work}" ContentTemplate="{StaticResource WorkCard}" IsVisible="{Binding Setup.HostIsLinux}" />
                 </Panel>
 
                 <StackPanel Spacing="10">
