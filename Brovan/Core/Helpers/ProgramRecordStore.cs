@@ -142,7 +142,7 @@ namespace Brovan.Core.Helpers
         // Null on a host that refuses the lock.
         private CrossProcessLock TryEnterLock(out bool Held)
         {
-            CrossProcessLock Lock = CrossProcessLock.Open(LockName, Path.GetDirectoryName(StorePath));
+            CrossProcessLock Lock = CrossProcessLock.OpenForBase(LockName, AppContext.BaseDirectory);
             Held = Lock != null && Lock.Enter(LockWaitMilliseconds).IsAcquired();
             return Lock;
         }

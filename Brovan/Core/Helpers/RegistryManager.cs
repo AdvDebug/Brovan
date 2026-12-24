@@ -3465,7 +3465,7 @@ namespace Brovan.Core.Helpers
             if (ResolveNtMountPoint(Path.GetFileName(HivePath)) == null)
                 return false;
 
-            using CrossProcessLock Lock = CrossProcessLock.Open(HiveLockName(HivePath), BootHiveLockDirectory(HivePath));
+            using CrossProcessLock Lock = CrossProcessLock.OpenForBase(HiveLockName(HivePath), BootHiveLockDirectory(HivePath));
             bool Complete = false;
             if (Lock == null)
             {
@@ -3662,7 +3662,7 @@ namespace Brovan.Core.Helpers
                     // Without its lock the hive stays writable, so a write fails instead of landing in the volatile shadow.
                     Loaded.LockRequired = LockDirectory != null;
                     if (Loaded.LockRequired)
-                        Loaded.WriteLock = CrossProcessLock.Open(HiveLockName(HivePath), LockDirectory);
+                        Loaded.WriteLock = CrossProcessLock.OpenForBase(HiveLockName(HivePath), LockDirectory);
                 }
 
                 return Loaded;

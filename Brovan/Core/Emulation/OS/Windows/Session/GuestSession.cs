@@ -16,7 +16,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         internal const int SlotCount = 16;
 
         private const string SpawnTokenVariable = "BROVAN_SPAWN_TOKEN";
-        private const string DirectoryName = "Sessions";
+        internal const string DirectoryName = "Sessions";
         private const string TableFileName = "processes.bin";
 
         // Builds that disagree on the session files never share a session.
@@ -1512,10 +1512,25 @@ namespace Brovan.Core.Emulation.OS.Windows
                 SessionNames.PurgeAbandoned(SessionNames.Pipes, GuestPipeChannel.PipeExtension, GuestPipeChannel.RemoveIfAbandoned);
                 SessionNames.PurgeAbandoned(SessionNames.AlpcPorts, AlpcSessionPort.Extension, AlpcSessionPort.RemoveIfAbandoned);
                 SessionNames.PurgeAbandoned(SessionNames.AlpcChannels, AlpcChannel.Extension, AlpcChannel.RemoveIfAbandoned);
+                RemoveStrayLocks();
             }
             catch (Exception Ex)
             {
                 Utils.LogError($"[GuestSession] Purging abandoned session files failed: {Ex.Message}");
+            }
+        }
+
+        // Older versions leave lock files beside the program.
+        private static void RemoveStrayLocks()
+        {
+            if (GeneralHelper.IsWindows)
+                return;
+
+            foreach (string LockFile in System.IO.Directory.GetFiles(AppContext.BaseDirectory, "Brovan*.lock"))
+            {
+                using CrossProcessLock Lock = CrossProcessLock.Open(Path.GetFileNameWithoutExtension(LockFile), AppContext.BaseDirectory);
+                if (Lock != null && Lock.Enter(0).IsAcquired())
+                    Lock.ExitAndDelete();
             }
         }
 

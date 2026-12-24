@@ -1,4 +1,5 @@
 using System.Runtime.InteropServices;
+using Brovan.Core.Emulation.OS.Windows;
 using Microsoft.Win32.SafeHandles;
 
 namespace Brovan.Core.Helpers
@@ -65,6 +66,23 @@ namespace Brovan.Core.Helpers
                 Found.References++;
                 return new CrossProcessLock(Found);
             }
+        }
+
+        internal static CrossProcessLock OpenForBase(string Name, string BaseDirectory)
+        {
+            string Folder = Path.Combine(BaseDirectory, GuestSession.DirectoryName);
+            try
+            {
+                if (!GeneralHelper.IsWindows)
+                    System.IO.Directory.CreateDirectory(Folder);
+            }
+            catch (Exception Error) when (Error is IOException or UnauthorizedAccessException)
+            {
+                Utils.LogError($"[CrossProcessLock] Cannot create {Folder}: {Error.Message}");
+                return null;
+            }
+
+            return Open(Name, Folder);
         }
 
         internal CrossProcessLockResult Enter(int TimeoutMilliseconds) =>
