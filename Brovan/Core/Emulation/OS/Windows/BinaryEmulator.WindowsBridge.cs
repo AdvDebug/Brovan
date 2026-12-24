@@ -658,7 +658,8 @@ namespace Brovan.Core.Emulation
                 if ((BecameSignaled || Timer.Signaled) && HasWorkerFactoryTimerWaiter && WakeWaitersForObject(Timer))
                     return true;
 
-                if ((BecameSignaled || Timer.Signaled) && HasHandleWaiter)
+                // The scan before this checked the waiters of a timer that was signaled already.
+                if (BecameSignaled && HasHandleWaiter)
                     return true;
 
                 if (!Timer.Active)
