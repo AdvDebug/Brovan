@@ -3576,8 +3576,8 @@ namespace Brovan.Core.Emulation.OS.Windows
         {
             using RankedLock.Scope StateScope = EnterStateScope();
             Queued.Enqueue(Entry);
-            Signal();
             Factory?.NoteArrival();
+            Signal();
         }
 
         public WinIoCompletionEntry Take()

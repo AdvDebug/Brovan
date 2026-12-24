@@ -355,7 +355,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         internal static void SweepEnded()
         {
-            Volatile.Write(ref _nextSweep, Environment.TickCount64 + SweepMilliseconds);
+            Volatile.Write(ref _nextSweep, HostWorkDelay.FineClock + SweepMilliseconds);
             SharedObjectTable? Table = Volatile.Read(ref _table);
             if (Table == null)
                 return;
@@ -392,7 +392,11 @@ namespace Brovan.Core.Emulation.OS.Windows
             }
         }
 
-        internal static bool SweepDue => IsHome && Environment.TickCount64 >= Volatile.Read(ref _nextSweep);
+        internal static bool SweepDue => SweepDelayMs == HostWorkDelay.Due;
+
+        private static int SweepDelayMs => IsHome ? HostWorkDelay.Until(Volatile.Read(ref _nextSweep), HostWorkDelay.FineClock) : HostWorkDelay.Quiet;
+
+        internal static int DelayMs => Math.Min(SweepDelayMs, ExpireDelayMs);
 
         internal static void Close()
         {
@@ -786,7 +790,9 @@ namespace Brovan.Core.Emulation.OS.Windows
         // Ends every pending wait whose deadline passed, and keeps the next deadline.
         internal static void Expire() => Volatile.Write(ref _nextExpiry, Volatile.Read(ref _table)?.Expire() ?? long.MaxValue);
 
-        internal static bool ExpireDue => Environment.TickCount64 >= Volatile.Read(ref _nextExpiry);
+        internal static bool ExpireDue => ExpireDelayMs == HostWorkDelay.Due;
+
+        private static int ExpireDelayMs => HostWorkDelay.Until(Volatile.Read(ref _nextExpiry), Environment.TickCount64);
 
         // A member's mailbox ended, so its holds, waits and results go.
         internal static void Sweep(in MemberIncarnation Member) => Volatile.Read(ref _table)?.Sweep(Member);
@@ -1134,6 +1140,9 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         private static SessionMapping? Open()
         {
+            if (Volatile.Read(ref _mapping) is SessionMapping Opened)
+                return Opened;
+
             lock (Sync)
             {
                 if (_mapping != null || _unavailable)
@@ -1150,7 +1159,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                     return null;
                 }
 
-                _mapping = SessionMapping.OpenFile(Path.Combine(GuestSession.Directory, FileName), FileMode.OpenOrCreate, HeaderSize);
+                Volatile.Write(ref _mapping, SessionMapping.OpenFile(Path.Combine(GuestSession.Directory, FileName), FileMode.OpenOrCreate, HeaderSize));
                 _unavailable = _mapping == null;
                 return _mapping;
             }

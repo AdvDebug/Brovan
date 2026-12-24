@@ -6,7 +6,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 {
     internal interface IPendingIoSource
     {
-        // Read without KernelLock, unless the source rings.
+        // Read without KernelLock, unless the source rings. A source that does not ring bumps after it moved this.
         long Generation { get; }
 
         // A change rings the doorbell of a process whose request marked itself. The source can lie in memory that is only safe to
@@ -86,9 +86,6 @@ namespace Brovan.Core.Emulation.OS.Windows
     // Requests that the scheduler tries again, each pass or when the source they wait on moved.
     internal sealed class PendingIoQueue
     {
-        // A lost ring costs this much.
-        private const int FullTryIntervalMilliseconds = 50;
-
         internal sealed class Watch
         {
             internal IPendingIoSource Source;
@@ -105,27 +102,28 @@ namespace Brovan.Core.Emulation.OS.Windows
         private Watch[] Polled = Array.Empty<Watch>();
         private int EveryPass;
         private int WaitForRing;
-        private long NextFullTry;
+        private readonly AnnouncedWork FullTry = new("pending I/O");
         private bool MissedRing;
         private ulong Pass;
 
         internal int Count => Pending.Count;
 
         // Read without KernelLock.
-        internal bool IsDue
+        internal int DelayMs
         {
             get
             {
-                if (Volatile.Read(ref EveryPass) != 0 || (Volatile.Read(ref MissedRing) && Volatile.Read(ref WaitForRing) != 0) || IsFullTryDue)
-                    return true;
+                bool Rings = Volatile.Read(ref WaitForRing) != 0;
+                if (Volatile.Read(ref EveryPass) != 0 || (Rings && Volatile.Read(ref MissedRing)))
+                    return HostWorkDelay.Due;
 
                 foreach (Watch Watched in Volatile.Read(ref Polled))
                 {
                     if (Volatile.Read(ref Watched.Waiting) != 0 && Watched.Source.Generation != Volatile.Read(ref Watched.Seen))
-                        return true;
+                        return HostWorkDelay.Due;
                 }
 
-                return false;
+                return Rings ? FullTry.RetryInMs : HostWorkDelay.Quiet;
             }
         }
 
@@ -136,7 +134,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             Wake.Bump();
         }
 
-        private bool IsFullTryDue => Volatile.Read(ref WaitForRing) != 0 && Environment.TickCount64 >= Volatile.Read(ref NextFullTry);
+        private bool IsFullTryDue => Volatile.Read(ref WaitForRing) != 0 && FullTry.RetryInMs == HostWorkDelay.Due;
 
         // Before is the generation from before the first try, so a change since then is not lost.
         private void Add(BinaryEmulator Instance, PendingIoRequest Request, long Before)
@@ -170,7 +168,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return;
 
             if (WaitForRing == 0)
-                Volatile.Write(ref NextFullTry, Environment.TickCount64 + FullTryIntervalMilliseconds);
+                FullTry.BeginTry(Instance.WakeSignal);
             Volatile.Write(ref WaitForRing, WaitForRing + 1);
 
             // A change from before the mark rang nobody.
@@ -268,7 +266,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             bool TryAll = IsFullTryDue;
             if (TryAll)
-                Volatile.Write(ref NextFullTry, Environment.TickCount64 + FullTryIntervalMilliseconds);
+                FullTry.BeginTry(Instance.WakeSignal);
             Volatile.Write(ref MissedRing, false);
 
             // A ring can take a mark after its change was seen, so a request without its mark is tried even when nothing moved.
@@ -316,6 +314,9 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             foreach (Watch Watched in Watches.Values)
                 Watched.Moved = false;
+
+            if (TryAll)
+                FullTry.EndTry(Instance);
         }
 
         // The request behind one that leaves without a result can go on, and no change of the source says so.

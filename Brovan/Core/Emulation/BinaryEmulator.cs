@@ -424,7 +424,6 @@ namespace Brovan.Core.Emulation
 
         // MaxAddress is inclusive on x64 and exclusive on x86.
         public ulong UserAddressEnd => AlignUp(MaxAddress, PageSize);
-        private const int IdleWaitSliceMs = 5;
 
         // Held by every host thread that touches guest object or OS layer state. On Split only the work that needs it
         // takes it (EnterKernelLockScope).
@@ -532,6 +531,9 @@ namespace Brovan.Core.Emulation
         private ulong _schedulerPendingInstructions;
 
         private const int IdleWaitBackstopMs = 1000;
+
+        // Work that nobody announces and no client of HostWorkDelayMs names can come this late.
+        private const int IdleSleepLimitMs = 5;
         private const int DeferredFreeBackstopMs = 50;
         private const int SweepIntervalMs = 1;
         internal const int SchedulerThreadStackSize = 4 * 1024 * 1024;
@@ -539,9 +541,8 @@ namespace Brovan.Core.Emulation
         private bool IdleWaitSkipped;
 
         private long ParkedEpoch;
-
-        // How long the last worker that parked would have slept alone.
         private int ParkedSleepMs = SweepIntervalMs;
+        internal readonly IdleGapCheck IdleGaps;
 
         // The host kicks that a worker serves in a pass it still has to begin.
         private long HostKicksTaken;
@@ -551,6 +552,17 @@ namespace Brovan.Core.Emulation
 
         private static readonly bool KeepsIdleTick = Environment.GetEnvironmentVariable("BROVAN_NO_IDLE_SLEEP") == "1";
 
+        private int IdleLimitMs => IdleGaps != null ? IdleGapCheck.SleepLimitMs : KeepsIdleTick ? HostWorkDelay.Tick : IdleSleepLimitMs;
+
+        private int SleepUntilDue(int Milliseconds, long PassEpoch)
+        {
+            IdleGaps?.BeginSleep(this, PassEpoch);
+
+            // A wait that another worker started since Milliseconds was chosen can end sooner.
+            int Delay = Math.Min(Guest.HostWorkDelayMs(this), HostWorkDelay.Until(EarliestWaitDeadline, EmulatedTickCount64));
+            return Math.Clamp(Delay, SweepIntervalMs, Milliseconds);
+        }
+
         // An idle worker sleeps until a producer or the sweeper pulses it. The timeout is only a backstop
         // against a lost pulse.
         private void IdleWait(int Milliseconds, long PassEpoch, long PassHostEpoch)
@@ -558,6 +570,7 @@ namespace Brovan.Core.Emulation
             if (!SmpEnabled)
             {
                 // A bump from the pass itself ends one wait, never two in a row. A host bump always ends it.
+                Milliseconds = SleepUntilDue(Milliseconds, PassEpoch);
                 IdleWaitSkipped = IdleWaitSkipped
                     ? !WakeSignal.WaitPastHost(PassHostEpoch, Milliseconds)
                     : !WakeSignal.WaitPast(PassEpoch, Milliseconds);
@@ -568,8 +581,6 @@ namespace Brovan.Core.Emulation
             if (_emulator.HasDeferredFrees)
                 _emulator.CompleteDeferredFrees(false);
 
-            // Work that is due after the pass has nobody who wakes this process for it.
-            int SleepMs = KeepsIdleTick || Guest.HostWorkDue(this) ? SweepIntervalMs : Milliseconds;
             using (SchedulerLock.EnterScope())
             {
                 // A kick that came during the pass found nobody idle, so this worker makes one more pass for it.
@@ -583,7 +594,9 @@ namespace Brovan.Core.Emulation
                     if (IdleWorkers == SmpWorkerCount)
                     {
                         ParkedEpoch = PassEpoch;
-                        ParkedSleepMs = SleepMs;
+
+                        // Read here, because the pass of another worker can bring a due time nearer without a bump.
+                        ParkedSleepMs = SleepUntilDue(Milliseconds, PassEpoch);
                         WakeSignal.SweepKick.Set();
                     }
 
@@ -1413,6 +1426,7 @@ namespace Brovan.Core.Emulation
 
             this.Syscalls = new SyscallManager(this);
             Guest = GuestFactory.Create(Binary);
+            IdleGaps = IdleGapCheck.Open(Guest);
             _settingsObserveDispatch = ObservesDispatch(Settings);
             _splitCapable = Guest.SupportsConcurrentSyscalls && !BigLockForced;
 
@@ -1487,6 +1501,7 @@ namespace Brovan.Core.Emulation
 
             this.Syscalls = new SyscallManager(this);
             this.Guest = Guest;
+            IdleGaps = IdleGapCheck.Open(Guest);
             _settingsObserveDispatch = ObservesDispatch(Settings);
             _splitCapable = Guest.SupportsConcurrentSyscalls && !BigLockForced;
 
@@ -3478,6 +3493,9 @@ namespace Brovan.Core.Emulation
                 bool Check = !CanSkipWaitCheck(Thread, Now);
                 if (Check && TrySatisfyThreadWait(Thread, Now))
                 {
+                    if (IdleGaps != null && !IsDeadlineExpired(Thread.WaitDeadline, Now))
+                        IdleGaps.WaitEnded(this, Worker.Index, WaitKindOf(Thread));
+
                     CompleteThreadWait(Thread);
                     Changed = true;
                 }
@@ -4255,6 +4273,11 @@ namespace Brovan.Core.Emulation
                 long SchedulerTick;
                 using (SchedulerLock.EnterScope())
                     SchedulerTick = ++MlfqSchedulerTick;
+                if (IdleGaps != null)
+                {
+                    using (SchedulerLock.EnterScope())
+                        IdleGaps.BeginPass(this, Self.Index);
+                }
 
                 // Code cache upkeep belongs to worker 0, and its resolve clears only the jump caches of the processor
                 // that worker 0 runs.
@@ -4263,7 +4286,7 @@ namespace Brovan.Core.Emulation
 
                 long Mark;
                 bool HostWorkFinished = false;
-                if (Volatile.Read(ref TerminationRequested) != 0 || Guest.HostWorkDue(this))
+                if (Volatile.Read(ref TerminationRequested) != 0 || Guest.HostWorkDelayMs(this) == HostWorkDelay.Due)
                 {
                     using (EnterKernelLockScope())
                     {
@@ -4364,7 +4387,7 @@ namespace Brovan.Core.Emulation
                             else if (DispatchedThreads != 0 || DeferredWaitChecks != 0)
                                 WaitMs = SweepIntervalMs;
                             else if (StartSuspendedApplied && !StartSuspendedReleased)
-                                WaitMs = IdleWaitSliceMs;
+                                WaitMs = IdleLimitMs;
                             else if (!HasLiveMlfqThread())
                             {
                                 MarkGuestEnded();
@@ -4378,15 +4401,13 @@ namespace Brovan.Core.Emulation
                             {
                                 if (Debug)
                                     TriggerDebugMessage($"scheduler: no runnable thread, waiting up to {SleepMs}ms");
-                                WaitMs = Math.Min(SleepMs, IdleWaitSliceMs);
+                                WaitMs = Math.Min(SleepMs, IdleLimitMs);
                             }
                             else
                             {
                                 AssertKernelLockHeld(nameof(IGuestEnvironment.AwaitsHostWork));
                                 if (Guest.AwaitsHostWork(this))
-                                {
-                                    WaitMs = IdleWaitSliceMs;
-                                }
+                                    WaitMs = IdleLimitMs;
                                 else if (Debug)
                                     TriggerDebugMessage($"scheduler: no runnable thread and no pending wakeup total={_schedulerTotal} slices={_schedulerSlices}");
                             }
@@ -4812,6 +4833,7 @@ namespace Brovan.Core.Emulation
             // "exit" command calls Environment.Exit.
             _emulator.PersistCodeCache();
             _emulator.ReportStats();
+            IdleGaps?.Report();
             ReportGuestKernelStats();
             PageMirror.ReportStats();
             foreach (RankedLock Lock in _rankedLocks)

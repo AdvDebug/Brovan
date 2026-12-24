@@ -407,6 +407,10 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
         internal bool NeedsService => Scheduled || Compositor.HasWork || TokensChanged || Compositor.HasForgottenSurfaces;
 
+        private readonly AnnouncedWork Work = new("composition");
+
+        internal int DelayMs(WakeSignal Wake) => NeedsService ? Work.DelayMs(Wake) : HostWorkDelay.Quiet;
+
         // Null when no table set covers the guest's win32kbase.sys, and then no batch is handled.
         internal CompositionTableSet Tables { get; private set; }
         private bool TablesResolved;
@@ -545,11 +549,13 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
         internal void Service(BinaryEmulator Instance)
         {
+            Work.BeginTry(Instance.WakeSignal);
             Scheduled = false;
             foreach (CompositionChannel Channel in Slots)
                 Channel?.ReturnBatches();
 
             Compositor.Service(Instance);
+            Work.EndTry(Instance);
         }
 
         internal void SnapshotBatches(List<(CompositionChannel Channel, uint Processed)> Batches)

@@ -173,10 +173,15 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
         internal bool NeedsService => PendingPresents.Count != 0 || Gpu.HasBlocked || Win32kDxgk.HasUnpublishedProbe;
 
+        private readonly AnnouncedWork Work = new("Dxgk");
+
+        internal int DelayMs(WakeSignal Wake) => NeedsService ? Work.DelayMs(Wake) : HostWorkDelay.Quiet;
+
         // Presents retire first, because a retire can free room for a present that holds up its context.
         // A HashSet allows Remove while it is enumerated.
         internal void Service(BinaryEmulator Instance)
         {
+            Work.BeginTry(Instance.WakeSignal);
             if (Win32kDxgk.HasUnpublishedProbe)
                 Win32kDxgk.PublishProbeResult(Instance.WinHelper);
 
@@ -189,6 +194,8 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
             if (Gpu.HasBlocked)
                 Gpu.Run(Instance);
+
+            Work.EndTry(Instance);
         }
 
         // The redirection surface's open data holds only for the d3d11 and WARP versions Brovan.WinFacts checked.

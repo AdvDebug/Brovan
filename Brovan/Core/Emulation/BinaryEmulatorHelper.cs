@@ -182,8 +182,10 @@ namespace Brovan.Core.Emulation
         // Runs between slices. True when finished host work needs a wakeup scan.
         bool PollHostWork(BinaryEmulator Instance) => false;
 
-        // Read without KernelLock. Every producer bumps or rings, so a stale false costs one pass.
-        bool HostWorkDue(BinaryEmulator Instance) => true;
+        // Runs on any thread without KernelLock and never blocks, because the caller can hold SchedulerLock.
+        int HostWorkDelayMs(BinaryEmulator Instance, Span<int> PerClient = default) => HostWorkDelay.Due;
+
+        string[] HostWorkNames => Array.Empty<string>();
 
         // True while host work or another process can still wake a thread, so the scheduler waits instead of ending.
         bool AwaitsHostWork(BinaryEmulator Instance) => false;

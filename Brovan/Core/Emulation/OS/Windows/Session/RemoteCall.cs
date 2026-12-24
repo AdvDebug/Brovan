@@ -92,6 +92,37 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         internal static bool HasPending => Pending.Count != 0;
 
+        // The answer of a posted call rings, so only a call that still waits for its lane is tried on every pass.
+        private static readonly AnnouncedWork Posted = new("remote calls");
+        private static long _nextDeadline = long.MaxValue;
+        private static bool _hasUnposted;
+
+        internal static int DelayMs(WakeSignal Wake)
+        {
+            if (!HasPending)
+                return HostWorkDelay.Quiet;
+
+            if (Volatile.Read(ref _hasUnposted) || !SessionPump.CanWait(SessionPump.AnySlot))
+                return HostWorkDelay.Due;
+
+            return Math.Min(Posted.DelayMs(Wake), HostWorkDelay.Until(Volatile.Read(ref _nextDeadline), Environment.TickCount64));
+        }
+
+        private static void PublishDelay()
+        {
+            long Next = long.MaxValue;
+            bool Unposted = false;
+            foreach (RemoteCall Call in Pending)
+            {
+                Unposted |= !Call.Posted;
+                if (!Call.NoDeadline)
+                    Next = Math.Min(Next, Call.Deadline);
+            }
+
+            Volatile.Write(ref _nextDeadline, Next);
+            Volatile.Write(ref _hasUnposted, Unposted);
+        }
+
         // By slot, a member whose last call ended on the timer.
         private static readonly MemberIncarnation?[] Silent = new MemberIncarnation?[GuestSession.SlotCount];
 
@@ -137,6 +168,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return;
 
             _servicing = true;
+            Posted.BeginTry(Instance.WakeSignal);
             try
             {
                 long Now = Environment.TickCount64;
@@ -148,9 +180,12 @@ namespace Brovan.Core.Emulation.OS.Windows
                     else if (!TryMoveBack(Call, Index))
                         Index++;
                 }
+
+                Posted.EndTry(Instance);
             }
             finally
             {
+                PublishDelay();
                 _servicing = false;
             }
         }
@@ -268,6 +303,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             }
             finally
             {
+                PublishDelay();
                 _servicing = false;
             }
         }

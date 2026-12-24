@@ -83,6 +83,9 @@ namespace Brovan.Core.Emulation.OS.Windows
             }
         }
 
+        // The watcher finds an end and bumps, and a process without a session slot has none.
+        internal static int DelayMs => GuestSession.OwnSlot < 0 && AnyLive ? HostWorkDelay.Tick : HostWorkDelay.Quiet;
+
         internal readonly RemoteProcessEndObject EndObject;
 
         internal SharedElement WaitElement => SharedElement.Process(Incarnation, GuestSession.CellIndex(Volatile.Read(ref Cell)));
@@ -209,20 +212,26 @@ namespace Brovan.Core.Emulation.OS.Windows
         internal static RemoteGuestProcess ForQuery(uint ProcessId, in MemberIncarnation Incarnation, BinaryEmulator Owner) =>
             new RemoteGuestProcess(ProcessId, Incarnation, GuestSession.NoCell, null, Owner, 0, 0);
 
-        internal static void PollLive(bool Force)
+        internal static bool TryPollLive(bool Force)
         {
             RemoteGuestProcess[] Snapshot;
 
             lock (Live)
             {
                 if (Live.Count == 0)
-                    return;
+                    return true;
 
                 Snapshot = Live.ToArray();
             }
 
+            bool Complete = true;
             foreach (RemoteGuestProcess Process in Snapshot)
-                Process.Refresh(Force);
+            {
+                if (!Process.Refresh(Force) && Environment.TickCount64 < Process.BusyUntilTick)
+                    Complete = false;
+            }
+
+            return Complete;
         }
 
         private bool Refresh(bool Force = false)

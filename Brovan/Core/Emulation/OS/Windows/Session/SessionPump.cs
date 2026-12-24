@@ -26,6 +26,9 @@ namespace Brovan.Core.Emulation.OS.Windows
         private static readonly bool WakeDisabled = Environment.GetEnvironmentVariable("BROVAN_NO_SESSION_WAKE") == "1";
 
         private static readonly object Sync = new();
+
+        // Taken inside Sync and not held over a call to the host while the guest runs, because a reader can hold SchedulerLock.
+        private static readonly object BellGate = new();
         private static SessionMapping _doorbells;
         private static bool _unavailable;
         private static bool _closed;
@@ -84,7 +87,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             Volatile.Write(ref _wake, Instance.WakeSignal);
             long Members = GuestSession.MemberChanges;
 
-            lock (Sync)
+            lock (BellGate)
             {
                 // Without its doorbell the member still serves every pass what other processes leave for it.
                 if (_doorbells != null)
@@ -123,22 +126,25 @@ namespace Brovan.Core.Emulation.OS.Windows
         }
 
         // A member without a doorbell serves every pass.
-        internal static bool IsDue
+        internal static int DelayMs
         {
             get
             {
                 int Slot = GuestSession.OwnSlot;
                 if (Slot < 0)
-                    return false;
+                    return HostWorkDelay.Quiet;
 
-                lock (Sync)
+                lock (BellGate)
                 {
                     if (_doorbells == null)
-                        return _unavailable;
+                        return _unavailable ? HostWorkDelay.Due : HostWorkDelay.Tick;
 
-                    return _rescan || Volatile.Read(ref *(uint*)Doorbell(Slot)) != _seenDoorbell
-                        || GuestSession.MemberChanges != Volatile.Read(ref _servedMembers);
+                    if (_rescan || Volatile.Read(ref *(uint*)Doorbell(Slot)) != _seenDoorbell
+                        || GuestSession.MemberChanges != Volatile.Read(ref _servedMembers))
+                        return HostWorkDelay.Due;
                 }
+
+                return CanWait(AnySlot) ? HostWorkDelay.Quiet : HostWorkDelay.Tick;
             }
         }
 
@@ -315,8 +321,12 @@ namespace Brovan.Core.Emulation.OS.Windows
                     ClearSleepingLocked(Slot);
                 }
 
-                _seenDoorbell = 0;
-                _rescan = false;
+                lock (BellGate)
+                {
+                    _seenDoorbell = 0;
+                    _rescan = false;
+                }
+
                 return Opened;
             }
         }
@@ -349,8 +359,12 @@ namespace Brovan.Core.Emulation.OS.Windows
                     _peerWakes[Slot] = null;
                 }
 
-                _doorbells?.Dispose();
-                _doorbells = null;
+                lock (BellGate)
+                {
+                    _doorbells?.Dispose();
+                    _doorbells = null;
+                }
+
                 _closed = true;
             }
         }
@@ -470,10 +484,15 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (_unavailable || _closed)
                 return false;
 
-            _doorbells = SessionMapping.OpenFile(Path.Combine(GuestSession.Directory, FileName), FileMode.OpenOrCreate,
+            SessionMapping? Opened = SessionMapping.OpenFile(Path.Combine(GuestSession.Directory, FileName), FileMode.OpenOrCreate,
                 (long)GuestSession.SlotCount * DoorbellStride);
-            _unavailable = _doorbells == null;
-            return _doorbells != null;
+            lock (BellGate)
+            {
+                _doorbells = Opened;
+                _unavailable = Opened == null;
+            }
+
+            return Opened != null;
         }
 
         private static class WakeStats

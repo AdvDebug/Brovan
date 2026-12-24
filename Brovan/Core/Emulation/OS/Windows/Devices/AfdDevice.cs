@@ -2682,10 +2682,13 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             internal bool HasWork => HasPending || (Watcher != null && Watcher.HasReady);
 
-            internal bool IsDue(long Now)
+            internal int DelayMs(BinaryEmulator Instance)
             {
+                if (Watcher is { HasReady: true })
+                    return HostWorkDelay.Due;
+
                 long Deadline = Volatile.Read(ref EarliestDeadline);
-                return (Watcher is { } Ready && Ready.HasReady) || (Deadline >= 0 && BinaryEmulator.IsDeadlineExpired(Deadline, Now));
+                return Deadline >= 0 ? HostWorkDelay.Until(Deadline, Instance.EmulatedTickCount64) : HostWorkDelay.Quiet;
             }
 
             internal NTSTATUS Pend(BinaryEmulator Instance, PendingPoll Poll)

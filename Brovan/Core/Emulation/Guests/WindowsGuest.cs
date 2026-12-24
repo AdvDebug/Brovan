@@ -566,13 +566,101 @@ namespace Brovan.Core.Emulation.Guests
             return Instance.RefreshWindowsTimersAndWakeWaiters() || ConnectsFinished || WorkersStarted;
         }
 
-        public bool HostWorkDue(BinaryEmulator Instance)
-            => WinHelper == null || SessionPump.IsDue || WinHelper.HostJobs.HasFinished || RemoteCalls.HasPending || WinHelper.ForeignWindows.HasUnsent || RemoteWindowSend.IsDue || WinHelper.RemoteThreads.IsDue || AlpcMessaging.HasExpiredAnswers
-                || SharedObjectHome.ExpireDue || SharedObjectHome.SweepDue || SharedObjectClient.IsDue
-                || OS.Windows.RPC.Ports.ScmRun.IsDue(WinHelper) || WinHelper.PendingIo.IsDue || !WinHelper.WorkerFactoryArrivals.IsEmpty
-                || WinHelper.AfdRequests.IsDue(Instance.EmulatedTickCount64) || WinHelper.AfdConnects.HasFinished || WinHelper.DxgkProcess.NeedsService
-                || WinHelper.Composition.NeedsService || Instance.IsWindowsTimerDue
-                || OS.SharedHelpers.HostEventQueue.HasPending;
+        private enum HostWork
+        {
+            Doorbell,
+            HostJobs,
+            RemoteCalls,
+            ForeignWindows,
+            RemoteWindowSends,
+            RemoteThreads,
+            RemoteProcesses,
+            AlpcAnswers,
+            SharedObjectHome,
+            SharedObjectClient,
+            Services,
+            PendingIo,
+            WorkerFactories,
+            Sockets,
+            SocketConnects,
+            Dxgk,
+            Composition,
+            WindowsTimers,
+            HostInput,
+        }
+
+        private static readonly string[] _hostWorkNames = Enum.GetNames<HostWork>();
+
+        public string[] HostWorkNames => _hostWorkNames;
+
+        private int HostWorkDelayOf(BinaryEmulator Instance, HostWork Client)
+        {
+            switch (Client)
+            {
+                case HostWork.Doorbell:
+                    return SessionPump.DelayMs;
+                case HostWork.HostJobs:
+                    return DueIf(WinHelper.HostJobs.HasFinished);
+                case HostWork.RemoteCalls:
+                    return RemoteCalls.DelayMs(Instance.WakeSignal);
+                case HostWork.ForeignWindows:
+                    return DueIf(WinHelper.ForeignWindows.HasUnsent);
+                case HostWork.RemoteWindowSends:
+                    return RemoteWindowSend.DelayMs;
+                case HostWork.RemoteThreads:
+                    return DueIf(WinHelper.RemoteThreads.IsDue);
+                case HostWork.RemoteProcesses:
+                    return RemoteGuestProcess.DelayMs;
+                case HostWork.AlpcAnswers:
+                    return DueIf(AlpcMessaging.HasExpiredAnswers);
+                case HostWork.SharedObjectHome:
+                    return SharedObjectHome.DelayMs;
+                case HostWork.SharedObjectClient:
+                    return SharedObjectClient.DelayMs;
+                case HostWork.Services:
+                    return OS.Windows.RPC.Ports.ScmRun.DelayMs(WinHelper);
+                case HostWork.PendingIo:
+                    return WinHelper.PendingIo.DelayMs;
+                case HostWork.WorkerFactories:
+                    return DueIf(!WinHelper.WorkerFactoryArrivals.IsEmpty);
+                case HostWork.Sockets:
+                    return WinHelper.AfdRequests.DelayMs(Instance);
+                case HostWork.SocketConnects:
+                    return DueIf(WinHelper.AfdConnects.HasFinished);
+                case HostWork.Dxgk:
+                    return WinHelper.DxgkProcess.DelayMs(Instance.WakeSignal);
+                case HostWork.Composition:
+                    return WinHelper.Composition.DelayMs(Instance.WakeSignal);
+                case HostWork.WindowsTimers:
+                    return Instance.WindowsTimerDelayMs;
+                case HostWork.HostInput:
+                    return DueIf(OS.SharedHelpers.HostEventQueue.HasPending);
+                default:
+                    return HostWorkDelay.Due;
+            }
+        }
+
+        private static int DueIf(bool IsDue) => IsDue ? HostWorkDelay.Due : HostWorkDelay.Quiet;
+
+        public int HostWorkDelayMs(BinaryEmulator Instance, Span<int> PerClient = default)
+        {
+            if (WinHelper == null)
+                return HostWorkDelay.Due;
+
+            int Delay = HostWorkDelay.Quiet;
+            for (int Client = 0; Client < _hostWorkNames.Length; Client++)
+            {
+                int Left = HostWorkDelayOf(Instance, (HostWork)Client);
+                if (!PerClient.IsEmpty)
+                    PerClient[Client] = Left;
+                else if (Left == HostWorkDelay.Due)
+                    return Left;
+
+                Delay = Math.Min(Delay, Left);
+            }
+
+            return Delay;
+        }
 
         public bool AwaitsHostWork(BinaryEmulator Instance)
             => WinHelper != null && (Instance.HasActiveGetMessageWait() || Instance.HasPendingHostIo() || AlpcMessaging.HasRemoteWork || AlpcMessaging.HasDeferredAnswers

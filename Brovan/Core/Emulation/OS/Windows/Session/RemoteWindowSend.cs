@@ -41,7 +41,9 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         internal static bool HasWaiting => Waiting.Count != 0;
 
-        internal static bool IsDue => Waiting.Count != 0 && Environment.TickCount64 >= _nextCheck;
+        internal static bool IsDue => DelayMs == HostWorkDelay.Due;
+
+        internal static int DelayMs => Waiting.Count != 0 ? HostWorkDelay.Until(Volatile.Read(ref _nextCheck), HostWorkDelay.FineClock) : HostWorkDelay.Quiet;
 
         internal static void Start(BinaryEmulator Instance, in SessionWindow Window, uint Message, in WindowMessageParameters Parameters, WinSentMessageReply Reply)
         {
@@ -116,7 +118,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         // NT ends a send with 0 when the thread that would run it ends.
         internal static void Service(BinaryEmulator Instance)
         {
-            _nextCheck = Environment.TickCount64 + CheckMilliseconds;
+            _nextCheck = HostWorkDelay.FineClock + CheckMilliseconds;
             foreach (KeyValuePair<ulong, Send> Each in Waiting)
             {
                 if (Each.Value.Target.HasExited)

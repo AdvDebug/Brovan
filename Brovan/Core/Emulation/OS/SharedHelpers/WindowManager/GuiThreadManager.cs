@@ -691,6 +691,8 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                 if (dropped || slot.Drawing)
                     ConsumeAfterDraw(slot, serial);
 
+                if (dropped)
+                    HostEventQueue.WakeSignal?.Bump();
                 return dropped;
             }
         }

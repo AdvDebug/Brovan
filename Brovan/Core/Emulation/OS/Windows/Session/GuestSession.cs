@@ -1811,7 +1811,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 {
                     SeenEpoch = View.Epoch;
                     SeenGeneration = Generation;
-                    RemoteGuestProcess.PollLive(Everything || HostExit || Poll);
+                    Retry |= !RemoteGuestProcess.TryPollLive(Everything || HostExit || Poll);
                     Retry |= AlpcMessaging.PollRemotePeers();
                     if (_watchOrdinaryMembers && !_ordinaryMembersGone)
                         Retry |= !TryCheckOrdinaryMembers();

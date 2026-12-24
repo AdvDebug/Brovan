@@ -999,28 +999,38 @@ namespace Brovan.Core.Emulation.OS.Windows
             return SessionEpoch != Volatile.Read(ref _seenSessionEpoch) || HostExits != Volatile.Read(ref _seenHostExits);
         }
 
-        internal static bool IsDue
+        internal static bool IsDue => DelayMs == HostWorkDelay.Due;
+
+        internal static int DelayMs
         {
             get
             {
                 if (!_used)
-                    return false;
+                    return HostWorkDelay.Quiet;
 
-                if (_changesDue || SharedEventLaunch.EndsDue || (_waitCount != 0 && Environment.TickCount64 >= Volatile.Read(ref _nextCheck)))
-                    return true;
+                if (HasNews())
+                    return HostWorkDelay.Due;
 
-                ulong Epoch = SharedObjectHome.TableEpoch;
-                if (Epoch != 0 && Epoch != _knownEpoch)
-                    return true;
-
-                if (_processWaits != 0 && SessionMoved(out _, out _))
-                    return true;
-
-                if (_kept != 0 && RemoteGuestProcess.LatchCount != Volatile.Read(ref _seenLatches))
-                    return true;
-
-                return !_collecting && (_applied > _acknowledged || SharedObjectHome.ResultWord(GuestSession.OwnSlot) != _seenWord);
+                return _waitCount != 0 ? HostWorkDelay.Until(Volatile.Read(ref _nextCheck), Environment.TickCount64) : HostWorkDelay.Quiet;
             }
+        }
+
+        private static bool HasNews()
+        {
+            if (_changesDue || SharedEventLaunch.EndsDue)
+                return true;
+
+            ulong Epoch = SharedObjectHome.TableEpoch;
+            if (Epoch != 0 && Epoch != _knownEpoch)
+                return true;
+
+            if (_processWaits != 0 && SessionMoved(out _, out _))
+                return true;
+
+            if (_kept != 0 && RemoteGuestProcess.LatchCount != Volatile.Read(ref _seenLatches))
+                return true;
+
+            return !_collecting && (_applied > _acknowledged || SharedObjectHome.ResultWord(GuestSession.OwnSlot) != _seenWord);
         }
 
         // Runs under KernelLock.

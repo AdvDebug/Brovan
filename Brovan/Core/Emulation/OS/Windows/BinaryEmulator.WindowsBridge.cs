@@ -585,14 +585,11 @@ namespace Brovan.Core.Emulation
             Volatile.Write(ref EarliestWindowsTimerDue, -1);
         }
 
-        internal bool IsWindowsTimerDue
-        {
-            get
-            {
-                long Due = Volatile.Read(ref EarliestWindowsTimerDue);
-                return Due < 0 || EmulatedTickCount64 >= Due;
-            }
-        }
+        internal bool IsWindowsTimerDue => WindowsTimerDelayMs == HostWorkDelay.Due;
+
+        internal int WindowsTimerDelayMs => Volatile.Read(ref EarliestWindowsTimerDue) is long Due and not long.MaxValue
+            ? HostWorkDelay.Until(Due, EmulatedTickCount64)
+            : HostWorkDelay.Quiet;
 
         internal bool RefreshWindowsTimersAndWakeWaiters()
         {
@@ -930,6 +927,10 @@ namespace Brovan.Core.Emulation
 
         private long LastFiledWaitSweepTick;
         private const long FiledWaitSweepIntervalMs = 50;
+
+        private static string WaitKindOf(EmulatedThread Thread) => WinEmulatedThread.TryGetState(Thread) is { } State
+            ? State.IoRequest?.WaitLabel ?? State.WaitKind.ToString()
+            : "by handle";
 
         internal static bool IsWaitFiled(EmulatedThread Thread) => WinEmulatedThread.TryGetState(Thread)?.WaitFiled == true;
 

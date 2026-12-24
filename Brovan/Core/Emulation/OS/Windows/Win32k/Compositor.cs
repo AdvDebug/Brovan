@@ -351,11 +351,12 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             }
         }
 
-        // The wake scan runs the compositor only while it has work, so work that starts bumps the wake epoch.
+        // The pass runs the compositor once per epoch, so work that it has not seen bumps. A frame in flight bumps at its end.
         private void MarkDirty(BinaryEmulator Instance, WindowState Window)
         {
+            bool WasDirty = Window.Dirty;
             Window.Dirty = true;
-            if (HasWork)
+            if (HasWork && (WasDirty || Window.InFlight))
                 return;
 
             HasWork = true;

@@ -179,6 +179,9 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
         private const int DefaultPipeTimeoutMilliseconds = 30000;
         private const int RecheckMilliseconds = 1000;
         private const int ProbeMilliseconds = 1000;
+
+        // A process of another session changes the same table and rings nobody here.
+        private const int OtherSessionMilliseconds = 50;
         private const int ProbedHoldersLimit = 64;
 
         private const string ControlKey = "\\ControlSet001\\Control";
@@ -189,15 +192,21 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
 
         internal static long Now => Environment.TickCount64;
 
+        internal static bool IsDue(WinSysHelper Helper) => DelayMs(Helper) == HostWorkDelay.Due;
+
         // Called without KernelLock.
-        internal static bool IsDue(WinSysHelper Helper)
+        internal static int DelayMs(WinSysHelper Helper)
         {
             ScmServices Services = Helper.Services;
             if (Volatile.Read(ref Services.Pending) == 0)
-                return false;
+                return HostWorkDelay.Quiet;
 
+            int Delay = HostWorkDelay.Until(Volatile.Read(ref Services.DueAt), Now);
             ScmDatabase Database = Volatile.Read(ref Services.Database);
-            return Now >= Volatile.Read(ref Services.DueAt) || (Database != null && Database.ChangeCount != Volatile.Read(ref Services.SeenChange));
+            if (Database == null)
+                return Delay;
+
+            return Database.ChangeCount != Volatile.Read(ref Services.SeenChange) ? HostWorkDelay.Due : Math.Min(Delay, OtherSessionMilliseconds);
         }
 
         internal static bool Waits(WinSysHelper Helper) => Volatile.Read(ref Helper.Services.Pending) != 0;
