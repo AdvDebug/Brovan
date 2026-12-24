@@ -267,6 +267,26 @@ namespace Brovan.Tests
             Assert.False(Region.Equals(Poisoned));
         }
 
+        [Fact]
+        public void OnlyFailuresInARowTurnPopulateOff()
+        {
+            PopulateState State = new PopulateState(true);
+            for (int i = 0; i < 40; i++)
+            {
+                for (int Failure = 0; Failure < 7; Failure++)
+                    State.Failed("Test", 0x1000, 0x10000, "a failure");
+                Assert.False(State.IsOff);
+                State.Succeeded();
+            }
+
+            for (int Failure = 0; Failure < 8; Failure++)
+                State.Failed("Test", 0x1000, 0x10000, "a failure");
+            Assert.True(State.IsOff);
+            State.Failed("Test", 0x1000, 0x10000, "a failure");
+            Assert.True(State.IsOff);
+            Assert.True(new PopulateState(false).IsOff);
+        }
+
         public struct PlainPair
         {
             public uint First;

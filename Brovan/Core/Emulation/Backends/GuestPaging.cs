@@ -13,6 +13,33 @@ namespace Brovan.Core.Emulation
         ulong AllocateTablePage();
     }
 
+    // One failure can be a moment without host memory, a row of them is a host without the request.
+    internal sealed class PopulateState
+    {
+        private const int FailuresBeforeOff = 8;
+
+        private int _failures;
+        private bool _reported;
+
+        public PopulateState(bool supported) => IsOff = !supported;
+
+        public bool IsOff { get; private set; }
+
+        public void Succeeded() => _failures = 0;
+
+        public void Failed(string backend, ulong address, ulong size, string error)
+        {
+            bool turnsOff = ++_failures == FailuresBeforeOff;
+            IsOff |= turnsOff;
+            if (_reported && !turnsOff)
+                return;
+
+            _reported = true;
+            Utils.LogError($"[{backend}] Populating 0x{size:X} bytes at 0x{address:X} failed with {error}. "
+                + (turnsOff ? $"It failed {_failures} times in a row, so every page now faults at its first touch." : "Its pages fault at their first touch."));
+        }
+    }
+
     // Write watch uses the x86 PTE dirty bit.
     internal sealed unsafe class GuestPaging : GuestPageRecords, IWriteWatchBackend
     {

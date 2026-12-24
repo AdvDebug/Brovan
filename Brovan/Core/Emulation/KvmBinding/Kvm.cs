@@ -47,7 +47,7 @@ namespace Brovan.Core.Emulation
         private bool _avxEnabled;
         private ulong _cr4Protection;
         private int _ymmHighOffset = 576;
-        private bool _populateUnavailable;
+        private readonly PopulateState _populate = new(true);
         private const ulong PopulateLimitBytes = 32UL * 1024 * 1024;
         private const ulong PopulateMinBytes = 64UL * 1024;
         private const int ResidencyQueryPages = 4096;
@@ -1814,15 +1814,16 @@ namespace Brovan.Core.Emulation
         // An oversized range is skipped, not clipped, because a clipped tail still faults page by page.
         private void PopulateRange(ulong address, ulong size, IntPtr backing)
         {
-            if (_populateUnavailable || !_supportsPreFault) return;
+            if (_populate.IsOff || !_supportsPreFault) return;
             if (size < PopulateMinBytes || size > PopulateLimitBytes) return;
 
             // A read populate would map the zero page read only and fault again on the first write.
             if (KvmNative.madvise(backing, (UIntPtr)size, KvmNative.MADV_POPULATE_WRITE) != 0)
             {
-                _populateUnavailable = true;
+                _populate.Failed("Kvm", address, size, $"errno {Marshal.GetLastWin32Error()}");
                 return;
             }
+            _populate.Succeeded();
 
             // The ioctl takes the vCPU mutex, which KVM_RUN holds.
             VirtualProcessor vp = CurrentVp;
@@ -1836,7 +1837,7 @@ namespace Brovan.Core.Emulation
         // so only resident pages get an entry built ahead of time.
         private unsafe void PopulateResidentRange(ulong address, ulong size, IntPtr backing)
         {
-            if (_populateUnavailable || !_supportsPreFault) return;
+            if (_populate.IsOff || !_supportsPreFault) return;
             if (backing == IntPtr.Zero || size < PopulateMinBytes || size > PopulateLimitBytes) return;
 
             VirtualProcessor vp = CurrentVp;

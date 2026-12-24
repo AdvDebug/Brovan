@@ -54,7 +54,7 @@ namespace Brovan.Core.Emulation
         private readonly Dictionary<ulong, bool> _trappedPages = new();
 
         private bool _mappingsDirty;
-        private bool _populateUnavailable = !WhpNative.HasAdviseGpaRange;
+        private readonly PopulateState _populate = new(WhpNative.HasAdviseGpaRange);
         private bool _touchPopulateArmed;
         private bool _avxEnabled;
         private ulong _cr4Protection;
@@ -2723,7 +2723,7 @@ namespace Brovan.Core.Emulation
         // The PDE keeps naming its table, so a processor that still caches it keeps a valid translation and needs no flush.
         private unsafe void WithholdCoveredBlocks(ulong address, ulong size)
         {
-            if (size <= PopulateLimitBytes || _populateUnavailable)
+            if (size <= PopulateLimitBytes || _populate.IsOff)
                 return;
 
             ulong first = (address + TouchBlockSize - 1) & ~(TouchBlockSize - 1);
@@ -3114,7 +3114,7 @@ namespace Brovan.Core.Emulation
         // WHvRunVirtualProcessor, so they never reach the exit switch.
         private void PopulateRange(ulong gpa, ulong size, WhvMapGpaRangeFlags flags)
         {
-            if (_populateUnavailable || SkipsFreshPopulate(size)) return;
+            if (_populate.IsOff || SkipsFreshPopulate(size)) return;
 
             PopulateSpan(gpa, size, flags);
         }
@@ -3135,7 +3135,7 @@ namespace Brovan.Core.Emulation
         // working set by their full size.
         private unsafe void PopulateResidentRange(ulong gpa, ulong size, IntPtr host, WhvMapGpaRangeFlags flags)
         {
-            if (_populateUnavailable || host == IntPtr.Zero || size < PopulateMinBytes) return;
+            if (_populate.IsOff || host == IntPtr.Zero || size < PopulateMinBytes) return;
 
             ulong pageCount = size / WhpConstants.PageSize;
             int chunkPages = (int)Math.Min(pageCount, ResidencyQueryPages);
@@ -3213,10 +3213,9 @@ namespace Brovan.Core.Emulation
             int hr = WhpNative.WHvAdviseGpaRange(_partition, &range, 1, WhvAdviseGpaRangeCode.Populate,
                 &populate, (uint)sizeof(WhvAdviseGpaRangePopulate));
             if (WhpNative.Failed(hr))
-            {
-                _populateUnavailable = true;
-                Utils.LogError($"[Whp] Populating 0x{size:X} bytes at 0x{gpa:X} failed with 0x{hr:X8}, so every page now faults at its first touch.");
-            }
+                _populate.Failed("Whp", gpa, size, $"0x{hr:X8}");
+            else
+                _populate.Succeeded();
         }
 
         private void RebuildMappingsIncremental(ulong spanStart, ulong spanEnd)
@@ -3489,7 +3488,7 @@ namespace Brovan.Core.Emulation
             if (_mappingsDirty)
                 RebuildMappings();
 
-            if (_populateUnavailable)
+            if (_populate.IsOff)
                 return;
 
             ulong blockBase = faultPage & ~(TouchBlockSize - 1);
@@ -3512,7 +3511,7 @@ namespace Brovan.Core.Emulation
                 ulong partStart = Math.Max(start, blockBase);
                 ulong partEnd = Math.Min(end, blockEnd);
                 PopulateMapped(partStart, partEnd - partStart, new IntPtr(map.Host.ToInt64() + (long)(partStart - start)), map.Flags, !dense, true);
-                if (_populateUnavailable) return;
+                if (_populate.IsOff) return;
             }
         }
 
