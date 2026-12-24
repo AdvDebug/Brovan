@@ -113,6 +113,50 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
 
         private static readonly Dictionary<uint, AudioStream> Streams = new Dictionary<uint, AudioStream>();
         private static uint NextStreamId = 1;
+        private static Task DevicesClosed = Task.CompletedTask;
+
+        // A device can take long to close, so the memory of the stream waits for it off KernelLock.
+        private sealed class EngineEnd : HostJob
+        {
+            private readonly AudioEngine Engine;
+            private readonly IntPtr Pin;
+            private readonly ulong SectionHandle;
+
+            public EngineEnd(AudioStream Stream)
+            {
+                Engine = Stream.Engine;
+                Pin = Stream.EnginePin;
+                SectionHandle = Stream.ServerSectionHandle;
+            }
+
+            internal override Task RunAsync(CancellationToken Token) => Engine.Ended;
+
+            internal override void Complete(BinaryEmulator Instance)
+            {
+                Instance.UnpinBacking(Pin);
+                if (SectionHandle != 0)
+                    Instance.WinHelper.CloseHandle(SectionHandle);
+            }
+        }
+
+        // A client expects a period event soon after its start, so the start is answered when the device is open.
+        private sealed class StartAnswer : HostJob
+        {
+            private readonly AudioStreamEngine Engine;
+            private readonly DeferredAnswer Answer;
+            private readonly byte[] Response;
+
+            public StartAnswer(AudioStreamEngine Engine, DeferredAnswer Answer, byte[] Response)
+            {
+                this.Engine = Engine;
+                this.Answer = Answer;
+                this.Response = Response;
+            }
+
+            internal override Task RunAsync(CancellationToken Token) => Engine.DeviceOpened.WaitAsync(Token);
+
+            internal override void Complete(BinaryEmulator Instance) => Answer.Send(Instance, Response);
+        }
 
         private const uint ContextCookieMagic = 0x4F445541; // 'AUDO'
         private const uint TsNotificationCookieMagic = 0x4E505354; // 'TSPN'
@@ -226,6 +270,8 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
 
                 case LrpcMessageType.Request:
                     Reply.Data = DispatchRequest(Port, Message, Reply, Instance);
+                    if (Reply.Deferred != null)
+                        return NTSTATUS.STATUS_SUCCESS;
                     break;
 
                 default:
@@ -247,7 +293,7 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
                 ? DispatchAudioClient(Message, Reply, Instance)
                 : DispatchAudioSrv(Message, Instance);
 
-            if (Response != null)
+            if (Response != null || Reply.Deferred != null)
                 return Response;
 
             Log(Instance, $"unimplemented proc {Message.ProcNumber} on \"{Port?.Name}\" ({Message.StubData.Length} stub bytes).");
@@ -368,7 +414,7 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
 
                 case ProcStartStream:
                 case ProcStopStream:
-                    return AcknowledgeStreamTransition(Message, Instance);
+                    return AcknowledgeStreamTransition(Message, Reply, Instance);
 
                 case ProcGetStreamLatency:
                     return GetStreamLatency(Message);
@@ -395,7 +441,7 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
             }
         }
 
-        private static byte[] AcknowledgeStreamTransition(in LrpcMessage Message, BinaryEmulator Instance)
+        private static byte[] AcknowledgeStreamTransition(in LrpcMessage Message, PortReply Reply, BinaryEmulator Instance)
         {
             Ndr20Reader Reader = new Ndr20Reader(Message.StubData);
             Reader.TryReadContextHandle(out ReadOnlySpan<byte> Cookie);
@@ -408,7 +454,21 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
 
             Ndr20Writer Writer = new Ndr20Writer(16);
             Writer.WriteInt32(0);
-            return LrpcPacket.BuildResponse(Message, Writer.ToArray());
+            byte[] Response = LrpcPacket.BuildResponse(Message, Writer.ToArray());
+            return Stream is { Running: true, Engine: AudioStreamEngine Engine } && TryAnswerWhenOpen(Instance, Reply, Engine, Response) ? null : Response;
+        }
+
+        private static bool TryAnswerWhenOpen(BinaryEmulator Instance, PortReply Reply, AudioStreamEngine Engine, byte[] Response)
+        {
+            if (Engine.DeviceOpened.IsCompleted || Reply.TakeDeferredAnswer() is not DeferredAnswer Answer)
+                return false;
+
+            if (Instance.WinHelper.HostJobs.TryStart(new StartAnswer(Engine, Answer, Response), Response.Length))
+                return true;
+
+            AlpcMessaging.AbandonDeferredAnswer(Instance, Answer, WakeSender: false);
+            Reply.Deferred = null;
+            return false;
         }
 
         // audiosrv runs these checks in this order, and the first rule broken decides the status
@@ -576,9 +636,12 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
 
             if (TryGetStream(Cookie, out AudioStream Stream))
             {
-                Log(Instance, $"stream {Stream.Id} released after {Stream.Engine?.TransferredBytes ?? 0} bytes.");
+                Log(Instance, $"stream {Stream.Id} released after {Stream.Engine?.TransferredBytes ?? 0} bytes, {(Stream.Engine as AudioStreamEngine)?.Backend ?? "no"} backend.");
 
-                if (StopEngine(Instance, Stream) && Stream.ServerSectionHandle != 0)
+                Stream.Engine?.RequestStop();
+                if (Stream.Engine != null && Instance.WinHelper.HostJobs.TryStart(new EngineEnd(Stream), SectionBytes(Stream)))
+                    DevicesClosed = DevicesClosed.IsCompleted ? Stream.Engine.Ended : Task.WhenAll(DevicesClosed, Stream.Engine.Ended);
+                else if (StopEngine(Instance, Stream) && Stream.ServerSectionHandle != 0)
                     Instance.WinHelper.CloseHandle(Stream.ServerSectionHandle);
 
                 RemoveHandlePort(Instance, Stream);
@@ -1316,12 +1379,9 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
                 return true;
             }
 
-            AudioStreamEngine Engine = new AudioStreamEngine(
-                Instance, Host, RingBufferOffset, Stream.RingBytes, Stream.Format,
-                new AudioSinkFormat(MixSampleRate, MixChannels, MixBitsPerSample));
-
-            Stream.Engine = Engine;
-            Log(Instance, $"stream {Stream.Id} engine started on the {Engine.Backend} backend.");
+            Stream.Engine = new AudioStreamEngine(Instance, Host, RingBufferOffset, Stream.RingBytes, Stream.Format,
+                new AudioSinkFormat(MixSampleRate, MixChannels, MixBitsPerSample), DevicesClosed);
+            Log(Instance, $"stream {Stream.Id} engine started.");
             return true;
         }
 

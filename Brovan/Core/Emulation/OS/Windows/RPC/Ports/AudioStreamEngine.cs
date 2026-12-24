@@ -3,6 +3,7 @@ using System.Buffers.Binary;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Threading;
+using System.Threading.Tasks;
 using Brovan.Core.Emulation.OS.SharedHelpers;
 
 namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
@@ -19,7 +20,7 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
         protected const int OffServerCursor = 0x020;
         protected const int IdleWaitMilliseconds = 5;
 
-        private const int StopTimeoutMilliseconds = 200;
+        protected const int StopTimeoutMilliseconds = 200;
         private const int OffVolatileFlags = 0x0AC;
         private const int OffPositionRecord1 = 0x050;
         private const int OffStartPosition = 0x078;
@@ -35,6 +36,7 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
         private readonly BinaryEmulator Instance;
         private readonly Thread Worker;
         private readonly ManualResetEventSlim StopRequested = new ManualResetEventSlim(false, 0);
+        private readonly TaskCompletionSource EndedSource = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
 
         private readonly object PeriodLock = new();
         private WinEvent PeriodEvent;
@@ -46,7 +48,7 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
             this.Instance = Instance;
             this.Block = Block;
 
-            Worker = new Thread(Run)
+            Worker = new Thread(RunToEnd)
             {
                 IsBackground = true,
                 Priority = ThreadPriority.AboveNormal,
@@ -60,6 +62,21 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
         protected void StartWorker() => Worker.Start();
 
         protected abstract void Run();
+
+        private void RunToEnd()
+        {
+            try
+            {
+                Run();
+            }
+            finally
+            {
+                EndedSource.SetResult();
+            }
+        }
+
+        // The worker uses no guest memory after it.
+        public Task Ended => EndedSource.Task;
 
         public void SetPeriodEvent(WinEvent Event)
         {
@@ -121,13 +138,18 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
             *(uint*)(Record + OffPositionRecordFlags) = Flags;
         }
 
+        public void RequestStop()
+        {
+            StopRequested.Set();
+            SetPeriodEvent(null);
+        }
+
         /// <summary>
         /// Returns false when the worker is still running, which means the guest memory it uses must stay mapped.
         /// </summary>
         public bool Stop()
         {
-            StopRequested.Set();
-            SetPeriodEvent(null);
+            RequestStop();
             return Worker.Join(StopTimeoutMilliseconds);
         }
     }
@@ -146,28 +168,34 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
         private readonly double StreamFramesPerSinkByte;
         private readonly int MaxTake;
         private readonly int QueueFloorBytes;
-        private readonly AudioOutput Output;
+        private readonly AudioSinkFormat SinkFormat;
+        private readonly Task DeviceFree;
         private readonly AudioSampleConverter Converter;
         private readonly AudioEdgeRamp Edge;
         private readonly byte[] Chunk;
+        private readonly TaskCompletionSource DeviceSource = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
 
         private volatile AudioGains Gains;
 
-        public string Backend => Output.Backend;
+        public string Backend { get; private set; } = "no";
+
+        // Also ends when the thread ends without a device.
+        public Task DeviceOpened => Task.WhenAny(DeviceSource.Task, Ended);
 
         public void SetGains(ReadOnlySpan<float> StreamGains, ReadOnlySpan<float> SessionGains) =>
             Gains = Converter.CreateGains(StreamGains, SessionGains);
 
-        public AudioStreamEngine(BinaryEmulator Instance, IntPtr Block, uint BufferStart, uint RingBytes, in WaveFormat Format, AudioSinkFormat SinkFormat)
+        /// <param name="DeviceFree">Ends when the streams released before this one have closed their devices, because a host can have one device for one stream.</param>
+        public AudioStreamEngine(BinaryEmulator Instance, IntPtr Block, uint BufferStart, uint RingBytes, in WaveFormat Format, AudioSinkFormat SinkFormat, Task DeviceFree)
             : base(Instance, Block, "Brovan audio engine")
         {
             this.BufferStart = BufferStart;
             this.RingBytes = RingBytes;
+            this.SinkFormat = SinkFormat;
+            this.DeviceFree = DeviceFree;
             BlockAlign = Format.BlockAlign;
             SampleRate = Format.SampleRate;
             StreamFramesPerSinkByte = (double)Format.SampleRate / SinkFormat.SampleRate / SinkFormat.BlockAlign;
-
-            Output = new AudioOutput(SinkFormat, AudioSinkFactory.Create);
 
             int ChunkFrames = (int)Math.Clamp(Format.SampleRate * ChunkMilliseconds / 1000, 1, MaxChunkBytes / BlockAlign);
             Chunk = new byte[ChunkFrames * BlockAlign];
@@ -193,10 +221,16 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
             long Read = 0;
             long Played = 0;
 
-            // The sink is torn down here rather than in Dispose so that no host device buffer is freed
+            DeviceFree.Wait(StopTimeoutMilliseconds);
+            if (Stopping)
+                return;
+
+            // The sink is made and torn down here, so a slow device holds up nobody else and no host device buffer is freed
             // while this thread is still inside Sink.Write.
-            try
+            using (AudioOutput Output = new AudioOutput(SinkFormat, AudioSinkFactory.Create))
             {
+                Backend = Output.Backend;
+                DeviceSource.SetResult();
                 while (!Stopping)
                 {
                     if (!StreamRunning)
@@ -259,10 +293,6 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
                     PublishPosition((ulong)Played, SampleRate, BlockAlign, GuestQpc());
                     SignalPeriod();
                 }
-            }
-            finally
-            {
-                Output.Dispose();
             }
         }
     }
