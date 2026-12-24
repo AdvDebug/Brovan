@@ -228,6 +228,8 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         internal const int HcbtCreateWindow = 3;
         internal const int HcbtDestroyWindow = 4;
         internal const int HcbtActivate = 5;
+        internal const int HcbtClickSkipped = 6;
+        internal const int HcbtKeySkipped = 7;
         internal const int HcbtSysCommand = 8;
         internal const int HcbtSetFocus = 9;
 
@@ -247,13 +249,16 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
         internal const uint SendFlags = 1u << ((int)WindowHookKind.CallWindowProc + 1) | 1u << ((int)WindowHookKind.CallWindowProcResult + 1);
 
-        private const uint Called = SendFlags | 1u << ((int)WindowHookKind.MessageFilter + 1) | 1u << ((int)WindowHookKind.SystemMessageFilter + 1)
-            | 1u << ((int)WindowHookKind.GetMessage + 1) | 1u << ((int)WindowHookKind.Cbt + 1);
+        internal const uint ReadFlags = 1u << ((int)WindowHookKind.GetMessage + 1) | 1u << ((int)WindowHookKind.Keyboard + 1) | 1u << ((int)WindowHookKind.Mouse + 1);
+
+        private const uint Called = SendFlags | ReadFlags | 1u << ((int)WindowHookKind.MessageFilter + 1) | 1u << ((int)WindowHookKind.SystemMessageFilter + 1)
+            | 1u << ((int)WindowHookKind.Cbt + 1);
 
         private const uint CallbackSend = Win32kHelper.WindowProcCallbackIndex;
         private const uint CallbackValue = 40;
         private const uint CallbackActivate = 41;
         private const uint CallbackCreate = 42;
+        private const uint CallbackMouse = 44;
         private const uint CallbackMessage = 47;
 
         private const int ProcedureSend = 17;
@@ -606,8 +611,10 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         {
             WindowHookKind.CallWindowProc or WindowHookKind.CallWindowProcResult => CallbackSend,
             WindowHookKind.MessageFilter or WindowHookKind.SystemMessageFilter or WindowHookKind.GetMessage => CallbackMessage,
+            WindowHookKind.Mouse => CallbackMouse,
             WindowHookKind.Cbt => Event.Code switch
             {
+                HcbtClickSkipped => CallbackMouse,
                 HcbtCreateWindow => CallbackCreate,
                 HcbtActivate => CallbackActivate,
                 _ => CallbackValue,
@@ -615,8 +622,10 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             _ => CallbackValue,
         };
 
+        internal static int MouseStructSize(bool Wide) => Wide ? 0x28 : 0x18;
+
         // The size of the arguments, and where the event's structure lies in them, or 0. The hook procedure and the dispatcher that
-        // calls it follow a structure of 16 bytes or less, and go before a message.
+        // calls it follow a structure of 16 bytes or less, and go before a larger one.
         private static int WriteArguments(Span<byte> Arguments, uint Callback, WindowHook Hook, WindowHookEvent Event, ulong Dispatch, bool Wide, out int Data)
         {
             uint PointerSize = Wide ? 8u : 4u;
@@ -671,9 +680,9 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                     WinSysHelper.WritePointerField(Arguments, 2, PointerSize, Hook.Procedure);
                     WinSysHelper.WritePointerField(Arguments, 3, PointerSize, Dispatch);
                     int Header = 4 * (int)PointerSize;
-                    if (Callback == CallbackMessage)
+                    if (Callback is CallbackMessage or CallbackMouse)
                     {
-                        Data = Header;
+                        Data = Callback == CallbackMouse ? Header + (int)PointerSize : Header;
                         Event.Data.CopyTo(Arguments.Slice(Data));
                         return Data + Event.Data.Length + (int)PointerSize;
                     }
@@ -731,6 +740,10 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
                 case CallbackActivate:
                     Event.Data = new byte[2 * Helper.PointerSize];
+                    break;
+
+                case CallbackMouse:
+                    Event.Data = new byte[MouseStructSize(Wide)];
                     break;
 
                 case CallbackCreate:

@@ -116,6 +116,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         internal Win32k.WindowHookChains Hooks;
         internal Win32k.WindowHookCall RunningHook;
         internal bool FetchesClientProcedures;
+        internal Win32k.Win32kMessage? ApprovedInput;
         public ExceptionInformation ExceptionInformation { get; set; }
         public WinWorkerFactory WorkerFactory { get; set; }
         public ulong WorkerFactoryMiniPackets { get; set; }
@@ -597,6 +598,57 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (!Win32k.Win32kHelper.GiveMessage(Emulator, MessagePtr, Message, Reader, PeekFlags, out bool HookEntered))
                 Brovan.Core.Helpers.Utils.LogError($"[-] win32k: the message buffer at 0x{MessagePtr:X} could not take its message after the window procedure ran.");
             return HookEntered;
+        }
+    }
+
+    // NT: xxxScanSysQueue.
+    internal sealed class WinHookedInput : WinCallbackContinuation
+    {
+        private readonly Win32k.Win32kMessage Input;
+        private readonly bool Removed;
+        private readonly Win32k.WindowHookFrame Frame;
+        private bool Answered;
+        private bool Refused;
+
+        internal WinHookedInput(in Win32k.Win32kMessage Input, bool Removed, ulong RetryRip)
+        {
+            this.Input = Input;
+            this.Removed = Removed;
+            Frame = new Win32k.WindowHookFrame(SyscallRetryRip: RetryRip);
+        }
+
+        internal bool Begin(BinaryEmulator Emulator)
+        {
+            if (Emulator.WinHelper.Hooks.Call(Win32k.Win32kHelper.MakeInputEvent(Emulator, Input, Removed, Skipped: false), this, Frame))
+                return true;
+
+            if (Removed)
+                Win32k.Win32kHelper.TakeInput(Emulator, Input, Remove: true);
+
+            return false;
+        }
+
+        internal override bool Resume(BinaryEmulator Emulator, ref ulong Value)
+        {
+            if (!Answered)
+            {
+                Answered = true;
+                Refused = Value != 0;
+                bool Leaves = Refused || Removed;
+                bool Queued = Win32k.Win32kHelper.TakeInput(Emulator, Input, Leaves);
+
+                // NT: input that a mouse hook has read itself is gone for this read.
+                if (!Refused && !Queued && Win32k.Win32kHelper.StaysQueuedForHook(Input))
+                    return false;
+
+                if (Leaves && Emulator.WinHelper.Hooks.Call(Win32k.Win32kHelper.MakeInputEvent(Emulator, Input, Removed, Skipped: true), this, Frame))
+                    return true;
+            }
+
+            if (!Refused)
+                WinEmulatedThread.GetState(Emulator.CurrentThread).ApprovedInput = Input;
+
+            return false;
         }
     }
 

@@ -1356,7 +1356,7 @@ namespace Brovan.Core.Emulation
                 return false;
 
             if (Next.AsksHit || Win32kHelper.IsSentWhenRemoved(this, Next, out _) || !Win32kHelper.IsMessageWritable(this, State.GetMessageMessagePtr)
-                || WinHelper.Hooks.Watches(State, WindowHooks.FlagOf(WindowHookKind.GetMessage)))
+                || WinHelper.Hooks.Watches(State, WindowHooks.ReadFlags))
             {
                 State.ChangeKindInScan(WindowsWaitKind.Retry);
                 return true;

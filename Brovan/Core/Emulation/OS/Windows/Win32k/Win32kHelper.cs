@@ -36,7 +36,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         // Mouse input whose window says at the read what the pointer hit.
         public readonly bool AsksHit;
 
-        // Names input that asked for its hit.
+        // 0 for a message that is no input.
         public readonly uint Serial;
 
         // Mouse input whose window is decided at the read. It is beyond the window that the host holds the pointer for, or on
@@ -6130,7 +6130,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             long Age = Math.Max(Environment.TickCount64 - Event.Tick, 0);
             uint Time = Event.Time != 0 ? Event.Time : unchecked(Instance.WinHelper.KuserSharedData.CurrentTickCount - (uint)Age);
             QueueMessage(State, new Win32kMessage(Hwnd, Message, WParam, LParam, Time, State.CursorScreenX, State.CursorScreenY,
-                IsInput: true, AsksHit: AsksHit, Serial: AsksHit ? ++State.LastInputSerial : 0, Outside: Event.Outside, ExtraInfo: Event.ExtraInfo));
+                IsInput: true, AsksHit: AsksHit, Serial: ++State.LastInputSerial, Outside: Event.Outside, ExtraInfo: Event.ExtraInfo));
             State.HasOutsideInput |= Event.Outside;
             Instance.WakeSignal.Bump();
         }
@@ -6460,7 +6460,9 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
             if (Index >= 0)
             {
-                TakeMessage(Instance, State, Index, Found, Message, Remove);
+                // NT: a mouse hook runs while its input is still in the queue. A key or a wheel turn leaves it before its hook runs.
+                if (!Remove || !StaysQueuedForHook(Message) || !Instance.WinHelper.Hooks.Watches(ThreadId, WindowHookKind.Mouse))
+                    TakeMessage(Instance, State, Index, Found, Message, Remove);
                 return true;
             }
 
@@ -6582,7 +6584,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 ulong Target = ResolveInputTarget(Instance, Under.Hwnd, Input.Message, Input.X, Input.Y, ref LParam);
                 bool AsksHit = HasOwnHitTest(Instance, Under.Hwnd, Input.Message);
                 RemoveMessageAt(State, Index, new Win32kMessage(Target, Input.Message, Input.WParam, LParam, Input.Time, Input.X, Input.Y, IsInput: true,
-                    AsksHit: AsksHit, Serial: AsksHit ? ++State.LastInputSerial : 0, ExtraInfo: Input.ExtraInfo));
+                    AsksHit: AsksHit, Serial: ++State.LastInputSerial, ExtraInfo: Input.ExtraInfo));
                 Instance.NoteScanPost();
                 Instance.WakeSignal.Bump();
             }
@@ -6611,7 +6613,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
             // NT: a message for the right Shift key loses its extended bit when it is removed (UpdateKeyStateForMessage).
             ulong LParam = Remove && IsKeyMessage(Message) && (byte)Read.WParam == VkShift ? Read.LParam & ~(ulong)KeyLParamExtended : Read.LParam;
-            return new Win32kMessage(Read.Hwnd, Message, Read.WParam, LParam, Read.Time, Read.X, Read.Y, IsInput: true, ExtraInfo: Read.ExtraInfo);
+            return new Win32kMessage(Read.Hwnd, Message, Read.WParam, LParam, Read.Time, Read.X, Read.Y, IsInput: true, Serial: Read.Serial, ExtraInfo: Read.ExtraInfo);
         }
 
         private static ulong GetInputCapture(BinaryEmulator Instance, in Win32kMessage Input, WinWindow Window)
@@ -6711,7 +6713,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
         // The flags of PeekMessage, or null for GetMessage.
         internal static bool TryCompleteRead(BinaryEmulator Instance, ulong MessagePtr, in Win32kMessage Message, WindowsThreadState Reader, uint? PeekFlags,
-            out bool CallbackEntered)
+            bool Approved, out bool CallbackEntered)
         {
             bool Removed = PeekFlags is not uint Flags || RemoveFlagSet(Flags);
             CallbackEntered = false;
@@ -6727,6 +6729,16 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
                 CallbackEntered = true;
                 return true;
+            }
+
+            if (!Approved && IsInputHooked(Instance, Message))
+            {
+                if (!IsMessageWritable(Instance, MessagePtr))
+                    return false;
+
+                CallbackEntered = new WinHookedInput(Message, Removed, Instance.WinHelper.GetSyscallRip()).Begin(Instance);
+                if (CallbackEntered)
+                    return true;
             }
 
             WinWindow Window = null;
@@ -6753,6 +6765,94 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
             Utils.LogError($"[-] win32k: the window procedure of 0x{Message.Hwnd:X} cannot run for a posted 0x{Message.Message:X}, so the reader gets it as posted.");
             return GiveMessage(Instance, MessagePtr, Message, Reader, PeekFlags, out CallbackEntered);
+        }
+
+        private static WindowHookKind? InputHookKind(in Win32kMessage Message)
+        {
+            if (!Message.IsInput)
+                return null;
+
+            return IsKeyMessage(Message.Message) ? WindowHookKind.Keyboard
+                : IsWheel(Message.Message) || IsQueuedPointerInput(Message) ? WindowHookKind.Mouse
+                : null;
+        }
+
+        internal static bool StaysQueuedForHook(in Win32kMessage Message) => InputHookKind(Message) == WindowHookKind.Mouse && !IsWheel(Message.Message);
+
+        private static bool IsInputHooked(BinaryEmulator Instance, in Win32kMessage Message)
+        {
+            return InputHookKind(Message) is WindowHookKind Kind && Instance.WinHelper.Hooks.Watches(Kind);
+        }
+
+        internal static WindowHookEvent MakeInputEvent(BinaryEmulator Instance, in Win32kMessage Input, bool Removed, bool Skipped)
+        {
+            const int HcNoRemove = 3;
+
+            bool Key = InputHookKind(Input) == WindowHookKind.Keyboard;
+            WindowHookEvent Event = new WindowHookEvent
+            {
+                Kind = Skipped ? WindowHookKind.Cbt : Key ? WindowHookKind.Keyboard : WindowHookKind.Mouse,
+                Code = Skipped ? Key ? WindowHooks.HcbtKeySkipped : WindowHooks.HcbtClickSkipped : Removed ? 0 : HcNoRemove,
+                WParam = Key ? (byte)Input.WParam : Input.Message,
+                LParam = Key ? Input.LParam : 0,
+            };
+            if (Key)
+                return Event;
+
+            // MOUSEHOOKSTRUCTEX.
+            bool Wide = Is64(Instance);
+            uint PointerSize = Wide ? 8u : 4u;
+            int X = Input.X;
+            int Y = Input.Y;
+            Win32kDpi.ConvertPoint(ref X, ref Y, Win32kDpi.ContextPerMonitor, Win32kDpi.GetThreadContext(Instance));
+            bool NonClient = IsNonClientMouse(Input.Message);
+            bool HasData = IsWheel(Input.Message) || IsButtonOfX(Input.Message);
+            Event.Data = new byte[WindowHooks.MouseStructSize(Wide)];
+            Span<byte> Data = Event.Data;
+            BinaryPrimitives.WriteInt32LittleEndian(Data, X);
+            BinaryPrimitives.WriteInt32LittleEndian(Data.Slice(4), Y);
+            WinSysHelper.WritePointerField(Data.Slice(8), 0, PointerSize, Input.Hwnd);
+            Span<byte> Rest = Data.Slice(8 + (int)PointerSize);
+            BinaryPrimitives.WriteUInt32LittleEndian(Rest, NonClient ? (ushort)Input.WParam : IsWheel(Input.Message) ? HtNowhere : HtClient);
+            WinSysHelper.WritePointerField(Rest, 1, PointerSize, Input.ExtraInfo);
+            BinaryPrimitives.WriteUInt32LittleEndian(Rest.Slice(2 * (int)PointerSize), HasData ? (uint)Input.WParam & 0xFFFF0000 : 0);
+            return Event;
+        }
+
+        private static bool IsButtonOfX(uint Message)
+        {
+            uint Client = IsNonClientMouse(Message) ? Message + NonClientMouseDelta : Message;
+            return Client is WM_XBUTTONDOWN or WM_XBUTTONUP or WM_XBUTTONDOWN + DoubleClickDelta;
+        }
+
+        internal static bool TakeInput(BinaryEmulator Instance, in Win32kMessage Input, bool Remove)
+        {
+            Win32kState State = GetState(Instance);
+            int Index = 0;
+            foreach (Win32kMessage Queued in State.MessageQueue)
+            {
+                if (Queued.IsInput && Queued.Serial == Input.Serial)
+                {
+                    if (Remove)
+                        TakeMessage(Instance, State, Index, Queued, Input, Remove);
+                    return true;
+                }
+
+                Index++;
+            }
+
+            return false;
+        }
+
+        internal static bool TryTakeApprovedInput(WindowsThreadState Reader, out Win32kMessage Input)
+        {
+            Input = default;
+            if (Reader?.ApprovedInput is not Win32kMessage Approved)
+                return false;
+
+            Input = Approved;
+            Reader.ApprovedInput = null;
+            return true;
         }
 
         // NT: the WH_GETMESSAGE hooks come last, and the program gets what they leave of the message.

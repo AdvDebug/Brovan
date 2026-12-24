@@ -20,10 +20,10 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             return Instance.WinHelper.ContinueParked(Thread);
         }
 
-        private static NTSTATUS CompleteRead(BinaryEmulator Instance, ulong MessagePtr, in Win32kMessage Message, WindowsThreadState State)
+        private static NTSTATUS CompleteRead(BinaryEmulator Instance, ulong MessagePtr, in Win32kMessage Message, WindowsThreadState State, bool Approved = false)
         {
             State.LastQueueRead = Instance.EmulatedTickCount64;
-            if (!Win32kHelper.TryCompleteRead(Instance, MessagePtr, Message, State, PeekFlags: null, out bool CallbackEntered))
+            if (!Win32kHelper.TryCompleteRead(Instance, MessagePtr, Message, State, PeekFlags: null, Approved, out bool CallbackEntered))
                 return Win32kHelper.FailWithError(Instance, Win32kHelper.ERROR_NOACCESS);
 
             if (CallbackEntered || (Message.Message != Win32kHelper.WM_QUIT && Win32kHelper.TryDeliverWindowPosChanged(Instance, 1)))
@@ -56,6 +56,9 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
             if (Thread.WaitActive)
                 return ContinueWait(Instance, Thread);
+
+            if (Win32kHelper.TryTakeApprovedInput(State, out Win32kMessage Input))
+                return CompleteRead(Instance, MessagePtr, Input, State, Approved: true);
 
             if (Win32kQueuePort.TryCollectFirst(Instance, Thread))
                 return NTSTATUS.STATUS_PENDING;
