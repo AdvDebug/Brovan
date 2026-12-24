@@ -213,6 +213,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         internal const uint ERROR_NOT_FOUND = 1168;
         internal const uint ERROR_INVALID_FLAGS = 1004;
         internal const uint ERROR_INVALID_CURSOR_HANDLE = 1402;
+        internal const uint ERROR_INVALID_ACCEL_HANDLE = 1403;
         internal const uint ERROR_CALL_NOT_IMPLEMENTED = 120;
         internal const uint ERROR_INSUFFICIENT_BUFFER = 122;
         internal const uint ERROR_INVALID_NAME = 123;
@@ -423,6 +424,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
             // PALETTEENTRY values, red in the low byte.
             public readonly Dictionary<ulong, uint[]> Palettes = new();
+            public readonly Dictionary<ushort, byte[]> AcceleratorTables = new();
             public readonly Dictionary<ulong, Win32kBitmap> Bitmaps = new();
 
             // GDI objects that a DC or one of its saved states selects, and whether they are deleted.
@@ -486,6 +488,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
             // NT: the state of a message queue follows the input that was read from it, and KeyState the input that came.
             public readonly byte[] ReadKeyState = new byte[256];
+            public readonly bool[] UnreadKeys = new bool[256];
             public bool KeyStateUnread;
 
             public readonly Queue<PointerWarp> PointerWarps = new();
@@ -7717,6 +7720,9 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         private static void ChangeKey(Win32kState State, byte Key, ulong LParam, bool Down)
         {
             SetKeyDown(State.KeyState, Key, LParam, Down, State.KeyPressedSinceQuery);
+            State.UnreadKeys[Key] = true;
+            if (Key is VkShift or VkControl or VkMenu)
+                State.UnreadKeys[SideOf(Key, LParam)] = true;
             State.KeyStateUnread = true;
         }
 
@@ -7733,9 +7739,29 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             if (!State.KeyStateUnread || State.MessageQueue.InputCount != 0)
                 return;
 
-            State.KeyState.AsSpan().CopyTo(State.ReadKeyState);
+            // NT: afUpdateKeyState. A state that SetKeyboardState gave another key stays.
+            for (int Key = 0; Key < KeyStateSize; Key++)
+            {
+                if (State.UnreadKeys[Key])
+                    State.ReadKeyState[Key] = State.KeyState[Key];
+            }
+
+            State.UnreadKeys.AsSpan().Clear();
             State.KeyStateUnread = false;
         }
+
+        internal static void SetKeyboardState(BinaryEmulator Instance, ReadOnlySpan<byte> Keys)
+        {
+            DrainHostEvents(Instance);
+
+            Win32kState State = GetState(Instance);
+            SettleKeyState(State);
+            for (int Key = 0; Key < KeyStateSize; Key++)
+                State.ReadKeyState[Key] = (byte)(Keys[Key] & (KeyStateDown | KeyStateToggled));
+        }
+
+        private static byte SideOf(byte Key, ulong LParam) =>
+            (byte)(VkLShift + (Key - VkShift) * 2 + ((LParam & KeyLParamExtended) != 0 ? 1 : 0));
 
         private static byte XButtonKey(ulong WParam)
         {
@@ -7752,8 +7778,8 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         {
             if (Key is VkShift or VkControl or VkMenu)
             {
-                int Side = VkLShift + (Key - VkShift) * 2 + ((LParam & KeyLParamExtended) != 0 ? 1 : 0);
-                SetKeyDown(Keys, (byte)Side, Down, Pressed);
+                byte Side = SideOf(Key, LParam);
+                SetKeyDown(Keys, Side, Down, Pressed);
                 if (!Down && (Keys[Side ^ 1] & KeyStateDown) != 0)
                     return;
             }
@@ -8204,6 +8230,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             // A deactivated queue holds nothing down, key up posted or not.
             for (int Vk = 0; Vk < State.KeyState.Length; Vk++)
                 State.KeyState[Vk] &= KeyStateToggled;
+            State.UnreadKeys.AsSpan().Fill(true);
             State.KeyStateUnread = true;
 
             if (State.KeysHeld == 0)

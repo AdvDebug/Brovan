@@ -340,6 +340,42 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             return PopupOwner != null;
         }
 
+        internal static bool TryGetCommandState(BinaryEmulator Instance, WinMenu Menu, uint Id, out uint State)
+        {
+            bool Found = TryLookUp(Instance, Menu, Id, false, out WinMenu Owner, out int Index);
+            State = Found ? Owner.Items[Index].State : 0;
+            return Found;
+        }
+
+        // NT: UT_FindTopLevelMenuIndex. An item that opens a submenu is no command.
+        internal static int FindTopLevelItem(BinaryEmulator Instance, WinMenu Menu, uint Id)
+        {
+            if (!TryLookUp(Instance, Menu, Id, false, out WinMenu Owner, out int Index) || Owner.Items[Index].SubMenu != null)
+                return -1;
+
+            return ItemContaining(Menu, Owner == Menu ? null : Owner, Id, BeginWalk(Instance), 0);
+        }
+
+        // NT: ItemContainingSubMenu, which starts at the last item.
+        private static int ItemContaining(WinMenu Menu, WinMenu Wanted, uint Id, ulong Walk, int Depth)
+        {
+            if (Depth > MaxMenuDepth || Menu.Walk == Walk)
+                return -1;
+
+            Menu.Walk = Walk;
+            for (int i = Menu.Items.Count - 1; i >= 0; i--)
+            {
+                WinMenu SubMenu = Menu.Items[i].SubMenu;
+                bool Contains = SubMenu == null
+                    ? Wanted == null && Menu.Items[i].Id == Id
+                    : SubMenu == Wanted || ItemContaining(SubMenu, Wanted, Id, Walk, Depth + 1) >= 0;
+                if (Contains)
+                    return i;
+            }
+
+            return -1;
+        }
+
         // NT: xxxInsertMenuItem.
         internal static bool Insert(BinaryEmulator Instance, WinMenu Menu, uint Item, bool ByPosition, in MenuItemInfo Info, string Text)
         {
@@ -1108,6 +1144,10 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             return false;
         }
 
+        // For a syscall that goes on with the menu. It runs again from the given address and takes the load like a send.
+        internal static bool BeginLoadSystemMenu(BinaryEmulator Instance, WinWindow Window, ulong SyscallRetryRip, WinSentMessageReply Load)
+            => BeginClientLoadMenu(Instance, 0, SystemMenuResource, new SystemMenuLoad(Window.Hwnd), SyscallRetryRip, Load);
+
         private static ulong SystemSubMenu(BinaryEmulator Instance, WinWindow Window)
         {
             WinMenu System = Window.SystemMenu;
@@ -1143,7 +1183,8 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         }
 
         // NT: xxxClientLoadMenu. user32 calls LoadMenuW on the module, or on itself for a NULL module, and returns the menu.
-        private static bool BeginClientLoadMenu(BinaryEmulator Instance, ulong Module, ulong Name, WinCallbackContinuation Continuation)
+        private static bool BeginClientLoadMenu(BinaryEmulator Instance, ulong Module, ulong Name, WinCallbackContinuation Continuation,
+            ulong SyscallRetryRip = 0, WinSentMessageReply Load = null)
         {
             if (!Win32kHelper.TryBeginUserCallback(Instance, ClientLoadMenuCallbackIndex, CallbackArgumentReserve, out ulong Callback, out ulong Message))
                 return false;
@@ -1168,7 +1209,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             if (!Instance._emulator.WriteMemory(Message, Data))
                 return false;
 
-            return Instance.WinHelper.EnterUserCallback(Callback, ClientLoadMenuCallbackIndex, Message, Continuation);
+            return Instance.WinHelper.EnterUserCallback(Callback, ClientLoadMenuCallbackIndex, Message, Continuation, SyscallRetryRip, ReceivedSend: Load);
         }
 
         private static ulong FinishLoadSystemMenu(BinaryEmulator Instance, ulong Hwnd, ulong Loaded)

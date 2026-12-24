@@ -3829,6 +3829,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         internal const byte UserHandleTypeMenu = 2;
         internal const byte UserHandleTypeCursor = 3;
         private const byte UserHandleTypeCallProc = 7;
+        internal const byte UserHandleTypeAccelerator = 8;
         private const byte UserHandleTypeMonitor = 0xC;
         private ulong UserPrimaryMonitorHandle;
         private ulong UserServerInfoAddress;
