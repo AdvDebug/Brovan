@@ -951,8 +951,8 @@ namespace BrovanGUI.ViewModels
                 LastRunFailed = !Stopped && Code != 0;
                 string At = " at " + DateTime.Now.ToString("HH:mm");
                 LastRun = Stopped ? Profile.Name + " stopped" + At : Code == 0 ? Profile.Name + " finished" + At : Profile.Name + " exited with code " + Code + At;
-                Output.WriteLine(Code == 0 ? "[*] " + Profile.Name + " finished." : "[-] " + Profile.Name + " exited with code " + Code + ".");
-                if (Code != 0)
+                Output.WriteLine(LastRunFailed ? "[-] " + Profile.Name + " exited with code " + Code + "." : "[*] " + Profile.Name + (Stopped ? " stopped." : " finished."));
+                if (LastRunFailed)
                     Output.IsOpen = true;
 
                 if (Running.Count == 0)
