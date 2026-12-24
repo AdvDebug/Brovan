@@ -20,6 +20,19 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             return NTSTATUS.STATUS_SUCCESS;
         }
 
+        internal static KerningPairData[] ReadAll(BinaryEmulator Instance, ulong Hdc)
+        {
+            if (!Win32kHelper.TryGetRealizedFont(Instance, Hdc, out ITextMetricsSupport Text, out IntPtr Font))
+                return [];
+
+            uint Total = Text.GetKerningPairs(Font, Span<KerningPairData>.Empty);
+            if (Total == 0 || Total > MaxPairs)
+                return [];
+
+            KerningPairData[] Pairs = new KerningPairData[Total];
+            return Text.GetKerningPairs(Font, Pairs) == Total ? Pairs : [];
+        }
+
         private static uint Read(BinaryEmulator Instance, ulong Hdc, uint Count, ulong PairsPtr)
         {
             if (PairsPtr != 0 && (Count == 0 || Count > MaxPairs))
