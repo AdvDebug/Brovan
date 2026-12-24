@@ -18,6 +18,9 @@ namespace Brovan.Core.Emulation
         [ThreadStatic]
         private static WakeSignal t_served;
 
+        [ThreadStatic]
+        private static long t_bumps;
+
         private long Counter;
         private long HostCounter;
         private long KickCounter;
@@ -40,6 +43,8 @@ namespace Brovan.Core.Emulation
         // Counts the bumps from host threads that an idle worker serves at once.
         internal long HostKicks => Volatile.Read(ref KickCounter);
 
+        internal static long BumpsByThisThread => t_bumps;
+
         public long Bump() => Bump(KicksSweeper: true);
 
         // For a host producer that can come thousands of times a second, such as a mouse. While a worker runs, the sweeper's next
@@ -49,6 +54,7 @@ namespace Brovan.Core.Emulation
         private long Bump(bool KicksSweeper)
         {
             long Epoch = Interlocked.Increment(ref Counter);
+            t_bumps++;
             if (!ReferenceEquals(t_served, this))
             {
                 Interlocked.Increment(ref HostCounter);

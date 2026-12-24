@@ -3610,6 +3610,8 @@ namespace Brovan.Core.Emulation
         {
             using RankedLock.Scope SchedulerScope = SchedulerLock.EnterScope();
             long ScanEpoch = WakeSignal.Current;
+            long OwnBumps = WakeSignal.BumpsByThisThread;
+            bool OthersBumped;
             bool Changed = false;
             long EarliestDeadline = long.MaxValue;
             long Now = EmulatedTickCount64;
@@ -3649,6 +3651,7 @@ namespace Brovan.Core.Emulation
             while (true)
             {
                 Served = WakeSignal.Current;
+                OthersBumped = Served - ScanEpoch != WakeSignal.BumpsByThisThread - OwnBumps;
                 UnfileWokenWaits(Now);
                 if (WakeScanWoken.Count == 0)
                     break;
@@ -3676,7 +3679,9 @@ namespace Brovan.Core.Emulation
             }
 
             WakeScanIterating = false;
-            if (PostedInWakeScan)
+
+            // A producer without SchedulerLock can end a wait that this scan had visited before.
+            if (PostedInWakeScan || OthersBumped)
             {
                 PostedInWakeScan = false;
                 Served = ScanEpoch;
