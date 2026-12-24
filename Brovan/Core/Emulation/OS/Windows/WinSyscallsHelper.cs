@@ -9372,8 +9372,11 @@ namespace Brovan.Core.Emulation.OS.Windows
             Emulator._emulator.WriteMemory(Window.ClientWindowAddress + (ulong)UserWindowExtraPointerOffset, ExtraBytes, 8);
 
             Emulator._emulator.WriteMemory(Window.ClientWindowAddress + (ulong)UserWindowUserDataOffset, Window.UserData, 8);
-            Emulator._emulator.WriteMemory(Window.ClientWindowAddress + 0xB8, Window.ClientTextBytes, 4);
+
+            // user32 on another thread can read between the two, and only the new text has the new length.
             Emulator._emulator.WriteMemory(Window.ClientWindowAddress + 0xC0, TextObject, 8);
+            Interlocked.MemoryBarrier();
+            Emulator._emulator.WriteMemory(Window.ClientWindowAddress + 0xB8, Window.ClientTextBytes, 4);
             Emulator._emulator.WriteMemory(Window.ClientWindowAddress + (ulong)UserWindowActivationContextOffset, Window.ActivationContext, 8);
 
             PublishWindowPaintState(Window);
