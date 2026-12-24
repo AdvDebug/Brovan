@@ -18,7 +18,10 @@ namespace Brovan.Core.Emulation.OS.Windows
         List<string> EmulatorOptions, uint ParentProcessId, uint SpawnToken = 0);
 
     // An admission holds one place under the session cap, until TryStart takes it or CancelAdmission gives it back.
-    internal readonly record struct LaunchAdmission(string HostImage, SECTION_IMAGE_INFORMATION ImageInformation, int Depth);
+    internal readonly record struct LaunchAdmission(string HostImage, SECTION_IMAGE_INFORMATION ImageInformation, int Depth, int SessionProcesses);
+
+    internal readonly record struct PreparedLaunch(LaunchRequest Request, LaunchAdmission Admission, string WorkingDirectory, uint SpawnToken, byte[] Identity,
+        byte[] InheritRecord);
 
     // HostProcess is null when the host launcher starts the process.
     internal readonly record struct StartedProcess(Process HostProcess, uint SpawnToken, string HostImage, string InheritPath, byte[] Identity, int Depth,
@@ -660,31 +663,60 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         internal sealed class PendingLaunch : IAbandonableWork
         {
-            internal readonly StartedProcess Started;
-            internal readonly string ImagePath;
-            internal readonly bool StartSuspended;
+            private const int Starting = 0;
+            private const int Running = 1;
+            private const int Cancelled = 2;
+
+            internal readonly PreparedLaunch Prepared;
             internal readonly uint ProcessFlags;
             private readonly WinSysHelper Owner;
             private LaunchHolds Holds;
             internal Task<PendingLaunch> Startup;
+            internal StartedProcess Started;
             internal bool Ready;
+            internal NTSTATUS Refusal = NTSTATUS.STATUS_UNSUCCESSFUL;
             internal MemberProcess Child;
             internal ulong PebAddress;
             internal ulong StartupParameters;
             internal MemberIncarnation Member;
             internal NtCreateUserProcess.CreatorOutputs Outputs;
             internal SharedPublication Publication;
+            private readonly TaskCompletionSource StartEnd = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             private long Cell = GuestSession.NoCell;
             private int Dropped;
+            private int Stage;
 
-            internal PendingLaunch(WinSysHelper Owner, in StartedProcess Started, string ImagePath, bool StartSuspended, uint ProcessFlags, LaunchHolds Holds)
+            internal Task StartEnded => StartEnd.Task;
+
+            internal bool Runs => Volatile.Read(ref Stage) == Running;
+
+            // Under KernelLock.
+            internal bool Settled => StartEnded.IsCompleted && (Runs || Holds == null);
+
+            internal void EndStart() => StartEnd.TrySetResult();
+
+            internal PendingLaunch(WinSysHelper Owner, in PreparedLaunch Prepared, uint ProcessFlags, LaunchHolds Holds)
             {
                 this.Owner = Owner;
-                this.Started = Started;
-                this.ImagePath = ImagePath;
-                this.StartSuspended = StartSuspended;
+                this.Prepared = Prepared;
                 this.ProcessFlags = ProcessFlags;
                 this.Holds = Holds;
+            }
+
+            internal void NoteStarted(in StartedProcess Child)
+            {
+                Started = Child;
+                if (Interlocked.CompareExchange(ref Stage, Running, Starting) == Cancelled)
+                    GuestProcessLauncher.Abandon(Child);
+            }
+
+            // Under KernelLock.
+            internal void Cancel()
+            {
+                ReleaseHolds();
+                Drop();
+                if (Interlocked.Exchange(ref Stage, Cancelled) == Running)
+                    GuestProcessLauncher.Abandon(Started);
             }
 
             // Under KernelLock.
@@ -764,43 +796,86 @@ namespace Brovan.Core.Emulation.OS.Windows
             return true;
         }
 
-        /// <summary>
-        /// Starts the child and waits for its startup on a host thread, because a child can hold its startup for
-        /// minutes and the creator holds KernelLock. Startup completes when the wait ends and WakeSignal is bumped.
-        /// </summary>
+        // A child can hold its startup for minutes, and the creator holds KernelLock.
         /// <param name="Admission">The place of the launch under the session cap. This call takes it, also when the start fails.</param>
         /// <param name="InheritRecordFor">Builds the inheritance record from the image subsystem and the token form.</param>
-        /// <param name="Holds">The handles and exit cells InheritRecordFor holds. The launch owns them, and a failed start releases them.</param>
+        /// <param name="Holds">The handles and exit cells InheritRecordFor holds. The launch owns them, and a refused one releases them.</param>
         internal static bool TryBeginLaunch(BinaryEmulator Instance, in LaunchRequest Request, in LaunchAdmission Admission, uint ProcessFlags,
             InheritRecordBuilder InheritRecordFor, LaunchHolds Holds, out PendingLaunch Launch, out NTSTATUS Status)
         {
             Launch = null;
 
-            bool Started = false;
-            StartedProcess Process = default;
+            bool Ready = false;
+            PreparedLaunch Prepared = default;
             Status = NTSTATUS.STATUS_UNSUCCESSFUL;
             try
             {
-                Started = TryStart(Request, Admission, InheritRecordFor, out Process, out Status);
+                Ready = TryPrepare(Request, Admission, InheritRecordFor, out Prepared, out Status);
             }
             finally
             {
-                if (!Started)
+                if (!Ready)
                     Holds.Release(Instance.WinHelper);
             }
 
-            if (!Started)
+            if (!Ready)
                 return false;
 
-            Launch = new PendingLaunch(Instance.WinHelper, Process, Request.ImagePath, Request.StartSuspended, ProcessFlags, Holds);
-            Launch.Startup = Task.Factory.StartNew(static State => AwaitStartup((PendingLaunch)State), Launch, CancellationToken.None,
+            Launch = new PendingLaunch(Instance.WinHelper, Prepared, ProcessFlags, Holds);
+            List<PendingLaunch> Launches = Instance.WinHelper.Launches;
+            Launches.RemoveAll(static Old => Old.Settled);
+            Launches.Add(Launch);
+            Launch.Startup = Task.Factory.StartNew(static State => StartAndAwait((PendingLaunch)State), Launch, CancellationToken.None,
                 TaskCreationOptions.LongRunning, TaskScheduler.Default);
             Launch.Startup.ContinueWith(static (_, State) => ((BinaryEmulator)State).WakeSignal.Bump(), Instance, TaskContinuationOptions.ExecuteSynchronously);
             return true;
         }
 
-        private static PendingLaunch AwaitStartup(PendingLaunch Launch)
+        // NT finishes a create before its thread ends.
+        internal static void EndStarts(BinaryEmulator Instance, int TimeoutMilliseconds)
         {
+            PendingLaunch[] Launches;
+            using (Instance.KernelLock.EnterScope())
+                Launches = Instance.WinHelper.Launches.ToArray();
+
+            if (Launches.Length == 0)
+                return;
+
+            if (!Task.WaitAll(Array.ConvertAll(Launches, static Launch => Launch.StartEnded), TimeoutMilliseconds))
+                Utils.LogError("[GuestProcessLauncher] A process start did not end at guest end, so its child does not run.");
+
+            using (Instance.KernelLock.EnterScope())
+            {
+                foreach (PendingLaunch Launch in Launches)
+                {
+                    if (!Launch.Runs)
+                        Launch.Cancel();
+                }
+            }
+        }
+
+        private static PendingLaunch StartAndAwait(PendingLaunch Launch)
+        {
+            try
+            {
+                if (!TryStart(Launch.Prepared, out StartedProcess Started, out NTSTATUS Refusal))
+                {
+                    Launch.Refusal = Refusal;
+                    return Launch;
+                }
+
+                Launch.NoteStarted(Started);
+            }
+            catch (Exception Error)
+            {
+                Utils.LogError($"[GuestProcessLauncher] Starting {Path.GetFileName(Launch.Prepared.Admission.HostImage)} failed: {Error.Message}");
+                return Launch;
+            }
+            finally
+            {
+                Launch.EndStart();
+            }
+
             try
             {
                 Launch.Ready = WaitForStartup(Launch.Started, Environment.TickCount64 + StartupTimeoutMilliseconds, CancellationToken.None, true,
@@ -829,7 +904,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (!Launch.Ready)
             {
                 // Never a status that passes NT_SUCCESS, because the creator would take the launch as a created process.
-                Status = NTSTATUS.STATUS_UNSUCCESSFUL;
+                Status = Launch.Refusal;
                 return false;
             }
 
@@ -844,7 +919,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 PID = Launch.Child.ProcessId,
                 PPID = Instance.WinHelper.PID,
                 Name = Path.GetFileName(Started.HostImage),
-                Path = Launch.Child.ImagePath.Length != 0 ? Launch.Child.ImagePath : Launch.ImagePath,
+                Path = Launch.Child.ImagePath.Length != 0 ? Launch.Child.ImagePath : Launch.Prepared.Request.ImagePath,
                 HostImagePath = Started.HostImage,
                 Arch = ImageInformation.Machine == MachineAmd64 ? BinaryArchitecture.x64 : BinaryArchitecture.x86,
                 CreationTime = Launch.Child.CreationTime,
@@ -877,13 +952,51 @@ namespace Brovan.Core.Emulation.OS.Windows
         internal static bool TryAdmit(in LaunchRequest Request, out LaunchAdmission Admission, out NTSTATUS Status)
             => TryAdmit(Request, true, out Admission, out Status, out _);
 
-        internal static bool TryStart(in LaunchRequest Request, in LaunchAdmission Admission, InheritRecordBuilder InheritRecordFor, out StartedProcess Started, out NTSTATUS Status)
+        private static bool TryStart(in LaunchRequest Request, in LaunchAdmission Admission, InheritRecordBuilder InheritRecordFor, out StartedProcess Started, out NTSTATUS Status)
+        {
+            Started = default;
+            return TryPrepare(Request, Admission, InheritRecordFor, out PreparedLaunch Prepared, out Status) && TryStart(Prepared, out Started, out Status);
+        }
+
+        private static bool TryPrepare(in LaunchRequest Request, in LaunchAdmission Admission, InheritRecordBuilder InheritRecordFor, out PreparedLaunch Prepared, out NTSTATUS Status)
+        {
+            Prepared = default;
+            bool Done = false;
+            try
+            {
+                string WorkingDirectory = ResolveWorkingDirectory(Request.CurrentDirectory, Admission.HostImage);
+                byte[] Identity = TokenTransfer.Write(Request.Token);
+                if (Identity == null)
+                {
+                    Utils.LogError($"[GuestProcessLauncher] The token of {Path.GetFileName(Admission.HostImage)} does not fit the token form.");
+                    Status = NTSTATUS.STATUS_INSUFFICIENT_RESOURCES;
+                    return false;
+                }
+
+                byte[] InheritRecord = InheritRecordFor(Admission.ImageInformation.SubSystemType, Identity, out Status);
+                if (InheritRecord == null)
+                    return false;
+
+                uint SpawnToken = Request.SpawnToken != 0 ? Request.SpawnToken : NextSpawnToken();
+                Prepared = new PreparedLaunch(Request, Admission, WorkingDirectory, SpawnToken, Identity, InheritRecord);
+                Status = NTSTATUS.STATUS_SUCCESS;
+                Done = true;
+                return true;
+            }
+            finally
+            {
+                if (!Done)
+                    CancelAdmission();
+            }
+        }
+
+        private static bool TryStart(in PreparedLaunch Prepared, out StartedProcess Started, out NTSTATUS Status)
         {
             string InheritPath = null;
             bool Done = false;
             try
             {
-                Done = TryStartWithRecord(Request, Admission, InheritRecordFor, ref InheritPath, out Started, out Status);
+                Done = TryStartWithRecord(Prepared, ref InheritPath, out Started, out Status);
             }
             finally
             {
@@ -968,7 +1081,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return false;
             }
 
-            if (!TryReserveLaunchSlot(WaitForSession, out Status, out SessionBusy))
+            if (!TryReserveLaunchSlot(WaitForSession, out Status, out int SessionProcesses, out SessionBusy))
                 return false;
 
             int Depth = GetSpawnDepth();
@@ -980,37 +1093,19 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return false;
             }
 
-            Admission = new LaunchAdmission(HostImage, ImageInformation, Depth);
+            Admission = new LaunchAdmission(HostImage, ImageInformation, Depth, SessionProcesses);
             return true;
         }
 
-        private static bool TryStartWithRecord(in LaunchRequest Request, in LaunchAdmission Admission, InheritRecordBuilder InheritRecordFor, ref string InheritPath, out StartedProcess Started, out NTSTATUS Status)
+        private static bool TryStartWithRecord(in PreparedLaunch Prepared, ref string InheritPath, out StartedProcess Started, out NTSTATUS Status)
         {
             Started = default;
-            string CommandLine = Request.CommandLine;
-            string CurrentDirectory = Request.CurrentDirectory;
-            string HostImage = Admission.HostImage;
-            SECTION_IMAGE_INFORMATION ImageInformation = Admission.ImageInformation;
-            int Depth = Admission.Depth;
-
-            string GuestArguments = StripArgv0(CommandLine);
-            string WorkingDirectory = ResolveWorkingDirectory(CurrentDirectory, HostImage);
-            uint SpawnToken = Request.SpawnToken != 0 ? Request.SpawnToken : NextSpawnToken();
-
-            byte[] Identity = TokenTransfer.Write(Request.Token);
-            if (Identity == null)
-            {
-                Utils.LogError($"[GuestProcessLauncher] The token of {Path.GetFileName(HostImage)} does not fit the token form.");
-                Status = NTSTATUS.STATUS_INSUFFICIENT_RESOURCES;
-                return false;
-            }
-
-            byte[] InheritRecord = InheritRecordFor(ImageInformation.SubSystemType, Identity, out NTSTATUS Refusal);
-            if (InheritRecord == null)
-            {
-                Status = Refusal;
-                return false;
-            }
+            LaunchRequest Request = Prepared.Request;
+            string HostImage = Prepared.Admission.HostImage;
+            int Depth = Prepared.Admission.Depth;
+            string GuestArguments = StripArgv0(Request.CommandLine);
+            uint SpawnToken = Prepared.SpawnToken;
+            DiagnosticLog.NotePeak("session-peak", Prepared.Admission.SessionProcesses);
 
             try
             {
@@ -1034,7 +1129,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
                     InheritPath = Candidate;
                     using (Record)
-                        Record.Write(InheritRecord);
+                        Record.Write(Prepared.InheritRecord);
                     break;
                 }
             }
@@ -1050,7 +1145,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (HostLauncher != null)
             {
                 // The guest form of the directory: the new process maps it back to a guest path.
-                if (!HostLauncher(HostImage, GuestArguments, StripNtPrefix(CurrentDirectory), GuestSession.SessionId, SpawnToken, Depth + 1))
+                if (!HostLauncher(HostImage, GuestArguments, StripNtPrefix(Request.CurrentDirectory), GuestSession.SessionId, SpawnToken, Depth + 1))
                 {
                     Utils.LogError($"[GuestProcessLauncher] The host refused to launch {HostImage}.");
                     Status = NTSTATUS.STATUS_NOT_SUPPORTED;
@@ -1059,7 +1154,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
                 HostProcess = null;
             }
-            else if (!TryStartEmulator(Request, HostImage, GuestArguments, WorkingDirectory, SpawnToken, Depth, out HostProcess))
+            else if (!TryStartEmulator(Request, HostImage, GuestArguments, Prepared.WorkingDirectory, SpawnToken, Depth, out HostProcess))
             {
                 Status = NTSTATUS.STATUS_NOT_SUPPORTED;
                 return false;
@@ -1068,7 +1163,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             lock (StartedTokens)
                 StartedTokens.Add(SpawnToken);
 
-            Started = new StartedProcess(HostProcess, SpawnToken, HostImage, InheritPath, Identity, Depth, ImageInformation);
+            Started = new StartedProcess(HostProcess, SpawnToken, HostImage, InheritPath, Prepared.Identity, Depth, Prepared.Admission.ImageInformation);
             Status = NTSTATUS.STATUS_SUCCESS;
             return true;
         }
@@ -1373,8 +1468,9 @@ namespace Brovan.Core.Emulation.OS.Windows
             return int.TryParse(Environment.GetEnvironmentVariable(SpawnDepthVariable), out int Depth) && Depth > 0 ? Depth : 0;
         }
 
-        private static bool TryReserveLaunchSlot(bool WaitForSession, out NTSTATUS Status, out bool SessionBusy)
+        private static bool TryReserveLaunchSlot(bool WaitForSession, out NTSTATUS Status, out int SessionProcesses, out bool SessionBusy)
         {
+            SessionProcesses = 0;
             SessionBusy = false;
             int OthersStarting;
             uint[] Started;
@@ -1396,16 +1492,15 @@ namespace Brovan.Core.Emulation.OS.Windows
             }
 
             // A started launch whose token a slot holds needs no other slot.
-            int SessionProcesses = Taken + OthersStarting - Joined;
-            if (SessionProcesses >= GuestSession.SlotCount)
+            SessionProcesses = Taken + OthersStarting - Joined + 1;
+            if (SessionProcesses > GuestSession.SlotCount)
             {
                 CancelAdmission();
-                Utils.LogError($"[GuestProcessLauncher] Refusing to launch: the session already has {SessionProcesses} guest processes.");
+                Utils.LogError($"[GuestProcessLauncher] Refusing to launch: the session already has {SessionProcesses - 1} guest processes.");
                 Status = NTSTATUS.STATUS_INSUFFICIENT_RESOURCES;
                 return false;
             }
 
-            DiagnosticLog.NotePeak("session-peak", SessionProcesses + 1);
             Status = NTSTATUS.STATUS_SUCCESS;
             return true;
         }

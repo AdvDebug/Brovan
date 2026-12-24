@@ -3034,6 +3034,9 @@ namespace Brovan.Core.Emulation.OS.Windows
         internal HandleManager HandleManager;
         internal readonly ObjectSecurity ObjectSecurity = new ObjectSecurity();
         internal HostJobs HostJobs;
+
+        // Under KernelLock.
+        internal readonly List<GuestProcessLauncher.PendingLaunch> Launches = new List<GuestProcessLauncher.PendingLaunch>();
         internal int LazySectionFiles;
         internal readonly RPC.Ports.ScmServices Services = new RPC.Ports.ScmServices();
 

@@ -101,6 +101,7 @@ namespace Brovan.Core.Emulation.Guests
         private int _hostJobsEnded;
         private bool _hostJobsDrained;
         private const int HostJobDrainMilliseconds = 10000;
+        private const int ProcessStartEndMilliseconds = 10000;
         private const int BorrowedFrameEndMilliseconds = 5000;
         private const int TrayEndMilliseconds = 1000;
 
@@ -382,6 +383,7 @@ namespace Brovan.Core.Emulation.Guests
             if (WinHelper == null)
                 return;
 
+            GuestProcessLauncher.EndStarts(Instance, ProcessStartEndMilliseconds);
             RpcssSessionTable.End();
             EndHostJobs(Instance);
             CloseSectionFiles(Instance);

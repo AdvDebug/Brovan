@@ -282,9 +282,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                     if (Instance.WinHelper.TryRetrySyscallWhenDone(Pending.Startup))
                         return NTSTATUS.STATUS_PENDING;
 
-                    Pending.ReleaseHolds();
-                    Pending.Drop();
-                    GuestProcessLauncher.Abandon(Pending.Started);
+                    Pending.Cancel();
                     Publication?.End(Instance);
                     return NTSTATUS.STATUS_UNSUCCESSFUL;
                 }
@@ -340,7 +338,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             }
 
             WinRemoteThread Thread = Instance.WinHelper.RemoteThreads.Open(Process.Remote, Process.MainThreadId != 0 ? Process.MainThreadId : Process.PID, InitialThread);
-            Thread.SuspendCount = Pending.StartSuspended ? 1 : 0;
+            Thread.SuspendCount = Pending.Prepared.Request.StartSuspended ? 1 : 0;
             Thread.Initial = true;
 
             Instance.WinHelper.WinProcesses.Add(Process);
