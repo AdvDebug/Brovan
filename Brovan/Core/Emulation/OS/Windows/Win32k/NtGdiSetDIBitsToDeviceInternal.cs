@@ -23,11 +23,15 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 return Win32kHelper.FailWithError(Instance, Win32kHelper.ERROR_INVALID_PARAMETER);
 
             // NT: an empty destination draws nothing and still answers Scans.
+            bool Parked = false;
             if (Scans != 0 && Width != 0 && Height != 0
-                && !Win32kHelper.TrySetDibBitsToDevice(Instance, Hdc, DestX, DestY, Width, Height, SourceX, SourceY, StartScan, Scans, BitsAddress, Header, Usage))
+                && !Win32kHelper.TrySetDibBitsToDevice(Instance, Hdc, DestX, DestY, Width, Height, SourceX, SourceY, StartScan, Scans, BitsAddress, Header, Usage, out Parked))
             {
                 return Win32kHelper.FailWithError(Instance, Win32kHelper.ERROR_INVALID_PARAMETER);
             }
+
+            if (Parked)
+                return NTSTATUS.STATUS_PENDING;
 
             Instance.SetRawSyscallReturn(Scans);
             return NTSTATUS.STATUS_SUCCESS;

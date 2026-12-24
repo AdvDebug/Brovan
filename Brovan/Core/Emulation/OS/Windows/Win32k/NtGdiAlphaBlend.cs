@@ -51,6 +51,9 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             if (Left < 0 || Top < 0 || Left + SourceWidth > Source.Width || Top + SourceHeight > Source.Height)
                 return Win32kHelper.FailWithError(Instance, Win32kHelper.ERROR_INVALID_PARAMETER);
 
+            if (Win32kHelper.WaitsForBlitRoom(Instance, DestDc, SourceWidth, SourceHeight))
+                return NTSTATUS.STATUS_PENDING;
+
             int Count = SourceWidth * SourceHeight;
             uint[] Pixels = Win32kHelper.RentGuiPixels(Count, out bool Pooled);
             bool Handed = false;

@@ -3481,18 +3481,19 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         // false when no part of the source is inside.
         internal static bool TryDrawDibRect(BinaryEmulator Instance, ulong Hdc, ulong BitsAddress, in DibHeader Header, uint Usage,
             long BufferRows, int DestX, int DestY, int DestWidth, int DestHeight, int SourceX, long SourceTop, int SourceWidth,
-            int SourceHeight, bool MirrorX, bool MirrorY, uint Rop, out bool Drawn)
+            int SourceHeight, bool MirrorX, bool MirrorY, uint Rop, out bool Drawn, out bool Parked)
         {
             return TryDrawDibRect(Instance, Hdc, default, BitsAddress, Header, Usage, BufferRows, DestX, DestY, DestWidth, DestHeight,
-                SourceX, SourceTop, SourceWidth, SourceHeight, MirrorX, MirrorY, Rop, out Drawn);
+                SourceX, SourceTop, SourceWidth, SourceHeight, MirrorX, MirrorY, Rop, out Drawn, out Parked);
         }
 
         // A Target with bits is drawn into directly, with no DC.
         private static bool TryDrawDibRect(BinaryEmulator Instance, ulong Hdc, in Win32kBitmap Target, ulong BitsAddress, in DibHeader Header,
             uint Usage, long BufferRows, int DestX, int DestY, int DestWidth, int DestHeight, int SourceX, long SourceTop, int SourceWidth,
-            int SourceHeight, bool MirrorX, bool MirrorY, uint Rop, out bool Drawn)
+            int SourceHeight, bool MirrorX, bool MirrorY, uint Rop, out bool Drawn, out bool Parked)
         {
             Drawn = false;
+            Parked = false;
             if (!IsBlitExtentValid(DestWidth, DestHeight) || !IsBlitExtentValid(SourceWidth, SourceHeight))
                 return false;
 
@@ -3512,6 +3513,12 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 Right = (int)(Right - SourceX),
                 Bottom = (int)(Bottom - SourceTop),
             };
+
+            if (Target.BitsAddress == 0 && WaitsForBlitRoom(Instance, Hdc, BlockWidth, BlockHeight))
+            {
+                Parked = true;
+                return true;
+            }
 
             bool ForWindow = false;
             bool Pooled = true;
@@ -3539,11 +3546,11 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         }
 
         internal static bool TrySetDibBitsToDevice(BinaryEmulator Instance, ulong Hdc, int DestX, int DestY, int Width, int Height,
-            int SourceX, int SourceY, uint StartScan, uint Scans, ulong BitsAddress, in DibHeader Header, uint Usage)
+            int SourceX, int SourceY, uint StartScan, uint Scans, ulong BitsAddress, in DibHeader Header, uint Usage, out bool Parked)
         {
             long SourceTop = GetDibSourceTop(StartScan, Scans, SourceY, Height);
             return TryDrawDibRect(Instance, Hdc, BitsAddress, Header, Usage, Scans, DestX, DestY, Width, Height, SourceX, SourceTop,
-                Width, Height, false, false, SrcCopyRop, out _);
+                Width, Height, false, false, SrcCopyRop, out _, out Parked);
         }
 
         // NT: GrepSetDIBits draws the whole DIB at the top left of the bitmap.
@@ -3552,7 +3559,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         {
             long SourceTop = GetDibSourceTop(StartScan, Scans, 0, Header.Rows);
             return Bitmap.BitsAddress != 0 && TryDrawDibRect(Instance, 0, Bitmap, BitsAddress, Header, Usage, Scans, 0, 0, Header.Width,
-                Header.Rows, 0, SourceTop, Header.Width, Header.Rows, false, false, SrcCopyRop, out _);
+                Header.Rows, 0, SourceTop, Header.Width, Header.Rows, false, false, SrcCopyRop, out _, out _);
         }
 
         // Layout of the region object NtGdiCreateRectRgn builds.
@@ -5456,6 +5463,16 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         internal static bool DrawsToWindow(BinaryEmulator Instance, ulong Hdc)
         {
             return GetHwndFromDc(Instance, Hdc) != 0;
+        }
+
+        // NT has drawn a blit when the call returns.
+        // Call it before any output, because a parked call starts again from the top.
+        internal static bool WaitsForBlitRoom(BinaryEmulator Instance, ulong Hdc, int Width, int Height)
+        {
+            WinSysHelper Helper = Instance.WinHelper;
+            Task Waited = Helper.TakeRetriedHostWork<Task>();
+            return DrawsToWindow(Instance, Hdc) && Helper.GuiManager?.WaitForBlitRoom((long)Width * Height * sizeof(uint), Waited) is { } Room
+                && Helper.TryRetrySyscallWhenDone(Room);
         }
 
         internal static uint[] RentWindowBlock(BinaryEmulator Instance, ulong Hdc, int Count, out bool ForWindow, out bool Pooled)

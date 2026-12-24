@@ -282,6 +282,9 @@ namespace Brovan.Core.Settings
         // Host-side pixels of the top-level windows of one process.
         public static ulong BackingStoreBytes { get; private set; }
 
+        // A full HD frame has 8 MB.
+        public static long QueuedBlitBytes { get; private set; }
+
         // ALPC connections of a process to ports of other processes in the session, and the bytes of each direction.
         public static int AlpcRemoteConnections { get; private set; }
         public static int AlpcChannelRingBytes { get; private set; }
@@ -395,6 +398,7 @@ namespace Brovan.Core.Settings
             UnicornRetireBytes = PendingFreeBytes / 4;
             HostTopLevels = GeneralHelper.IsWindows ? int.MaxValue : (int)Pick(Off: 4096, Minimal: 2048, Medium: 512, High: 256, Aggressive: 128);
             BackingStoreBytes = Megabytes(Pick(Off: 1024, Minimal: 512, Medium: 256, High: 128, Aggressive: 64));
+            QueuedBlitBytes = (long)Megabytes(Pick(Off: 24, Minimal: 24, Medium: 16, High: 8, Aggressive: 8));
             AlpcRemoteConnections = (int)Pick(Off: 1024, Minimal: 768, Medium: 512, High: 256, Aggressive: 128);
             AlpcChannelRingBytes = (int)Kilobytes(Pick(Off: 1024, Minimal: 1024, Medium: 512, High: 256, Aggressive: 256));
             ulong PhysicalMegabytes = Pick(Off: 8192, Minimal: 6144, Medium: 4096, High: 3072, Aggressive: 2048);

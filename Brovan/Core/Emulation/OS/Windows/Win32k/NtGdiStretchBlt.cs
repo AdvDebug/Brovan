@@ -68,6 +68,9 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 return NTSTATUS.STATUS_SUCCESS;
             }
 
+            if (Win32kHelper.WaitsForBlitRoom(Instance, DestDc, BlockWidth, BlockHeight))
+                return NTSTATUS.STATUS_PENDING;
+
             // NT copies pixel by pixel when both sizes differ by one at most, and repeats the last pixel. A mirrored image is stretched.
             bool Near = !MirrorX && !MirrorY && Math.Abs(Width - SourceWidth) <= 1 && Math.Abs(Height - SourceHeight) <= 1;
             uint[] Pixels = Win32kHelper.RentWindowBlock(Instance, DestDc, Count, out bool ForWindow, out bool Pooled);

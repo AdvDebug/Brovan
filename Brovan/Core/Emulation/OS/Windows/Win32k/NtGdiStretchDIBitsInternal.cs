@@ -39,8 +39,11 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             if (Copy && DestWidth == SourceWidth && DestHeight == SourceHeight && SourceWidth > 0 && SourceHeight > 0 && SourceX == 0 && SourceY == 0)
             {
                 uint Scans = (uint)Math.Min(SourceHeight, Rows);
-                if (!Win32kHelper.TrySetDibBitsToDevice(Instance, Hdc, DestX, DestY, DestWidth, DestHeight, 0, 0, 0, Scans, BitsAddress, Header, Usage))
+                if (!Win32kHelper.TrySetDibBitsToDevice(Instance, Hdc, DestX, DestY, DestWidth, DestHeight, 0, 0, 0, Scans, BitsAddress, Header, Usage, out bool Waits))
                     return Win32kHelper.FailWithError(Instance, Win32kHelper.ERROR_INVALID_PARAMETER);
+
+                if (Waits)
+                    return NTSTATUS.STATUS_PENDING;
 
                 Instance.SetRawSyscallReturn(Scans);
                 return NTSTATUS.STATUS_SUCCESS;
@@ -61,10 +64,13 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             if (!Win32kHelper.OrderExtent(ref DestX, ref DestWidth) || !Win32kHelper.OrderExtent(ref DestY, ref DestHeight)
                 || !Win32kHelper.OrderExtent(ref SourceX, ref SourceWidth) || !Win32kHelper.OrderExtent(ref SourceTop, ref SourceHeight)
                 || !Win32kHelper.TryDrawDibRect(Instance, Hdc, BitsAddress, Header, Usage, Rows, DestX, DestY, DestWidth, DestHeight, SourceX, SourceTop,
-                    SourceWidth, SourceHeight, MirrorX, MirrorY, Rop, out bool Drawn))
+                    SourceWidth, SourceHeight, MirrorX, MirrorY, Rop, out bool Drawn, out bool Parked))
             {
                 return Win32kHelper.FailWithError(Instance, Win32kHelper.ERROR_INVALID_PARAMETER);
             }
+
+            if (Parked)
+                return NTSTATUS.STATUS_PENDING;
 
             Instance.SetRawSyscallReturn(unchecked((uint)(Drawn || !Copy ? Answer : 0)));
             return NTSTATUS.STATUS_SUCCESS;

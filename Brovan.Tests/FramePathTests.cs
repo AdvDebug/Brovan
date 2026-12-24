@@ -2,8 +2,11 @@ using System;
 using System.Collections.Generic;
 using System.Runtime.InteropServices;
 using System.Threading;
+using System.Threading.Tasks;
+using Brovan.Core.Emulation;
 using Brovan.Core.Emulation.OS.SharedHelpers;
 using Brovan.Core.Emulation.OS.Windows.Win32k;
+using Brovan.Core.Settings;
 using Xunit;
 
 namespace Brovan.Tests
@@ -72,6 +75,8 @@ namespace Brovan.Tests
             internal readonly List<GdiPrimitive> Drawn = new();
             internal readonly List<uint[]> DrawnPixels = new();
             internal bool TakesRows;
+            internal int DrawMilliseconds;
+            internal volatile int Pumps;
 
             public bool IsConnected => true;
 
@@ -79,9 +84,7 @@ namespace Brovan.Tests
 
             public IWindow CreateWindow(WindowOptions options) => new HostWindow();
 
-            public void PumpEvents()
-            {
-            }
+            public void PumpEvents() => Pumps++;
 
             public void WaitForEvents(int timeoutMilliseconds) => Woken.Wait(timeoutMilliseconds);
 
@@ -97,6 +100,7 @@ namespace Brovan.Tests
 
                 Entered.Set();
                 Leave.Wait(WaitMilliseconds);
+                Thread.Sleep(DrawMilliseconds);
             }
 
             public bool DrawsRows(in GdiPrimitive primitive) => TakesRows;
@@ -211,6 +215,143 @@ namespace Brovan.Tests
             {
                 Gui.Dispose();
                 Pin.Free();
+            }
+        }
+
+        [Fact]
+        public void BlitsWaitForRoomUntilTheQueueGoesDown()
+        {
+            WakeSignal Before = HostEventQueue.WakeSignal;
+            WakeSignal Signal = HostEventQueue.WakeSignal = new WakeSignal();
+            GuiThreadManager Gui = Start(out HostDisplay Display);
+            try
+            {
+                int Side = 1024;
+                long Bytes = (long)Side * Side * sizeof(uint);
+                int Fits = (int)(MemoryBudget.QueuedBlitBytes / Bytes);
+
+                Display.Leave.Reset();
+                Assert.Null(Gui.WaitForBlitRoom(long.MaxValue / 2));
+                uint[] Pixels = new uint[Side * Side];
+                for (int i = 0; i < Fits; i++)
+                {
+                    Assert.Null(Gui.WaitForBlitRoom(Bytes));
+                    Gui.EnqueueGdiPrimitive(Frame(Pixels, Side, Side));
+                }
+
+                Task Room = Gui.WaitForBlitRoom(Bytes);
+                Assert.NotNull(Room);
+                Assert.Same(Room, Gui.WaitForBlitRoom(Bytes));
+                Assert.False(Room.Wait(50));
+
+                long Kicks = Signal.HostKicks;
+                Display.Leave.Set();
+                Assert.True(Room.Wait(WaitMilliseconds));
+                Assert.True(SpinWait.SpinUntil(() => Signal.HostKicks != Kicks, WaitMilliseconds));
+                Assert.True(SpinWait.SpinUntil(() => Gui.WaitForBlitRoom(long.MaxValue / 2) == null, WaitMilliseconds));
+                lock (Display.Drawn)
+                    Assert.Equal(Fits, Display.Drawn.Count);
+            }
+            finally
+            {
+                Display.Leave.Set();
+                Gui.Dispose();
+                HostEventQueue.WakeSignal = Before;
+            }
+        }
+
+        [Fact]
+        public void ALargeBlitGetsItsTurnWhileSmallOnesComeIn()
+        {
+            GuiThreadManager Gui = Start(out HostDisplay Display);
+            try
+            {
+                int Side = 256;
+                long Small = (long)Side * Side * sizeof(uint);
+                uint[] Pixels = new uint[Side * Side];
+                Display.Leave.Reset();
+                Gui.EnqueueGdiPrimitive(Frame(Pixels, Side, Side));
+
+                Task Room = Gui.WaitForBlitRoom(MemoryBudget.QueuedBlitBytes);
+                Assert.NotNull(Room);
+                Assert.NotNull(Gui.WaitForBlitRoom(Small));
+                Assert.NotNull(Gui.WaitForBlitRoom(MemoryBudget.QueuedBlitBytes, Room));
+
+                Display.Leave.Set();
+                Assert.True(Room.Wait(WaitMilliseconds));
+                Display.Leave.Reset();
+                Assert.Null(Gui.WaitForBlitRoom(Small));
+                Gui.EnqueueGdiPrimitive(Frame(Pixels, Side, Side));
+                Assert.Null(Gui.WaitForBlitRoom(MemoryBudget.QueuedBlitBytes, Room));
+            }
+            finally
+            {
+                Display.Leave.Set();
+                Gui.Dispose();
+            }
+        }
+
+        [Fact]
+        public void AFrameIsDrawnAfterWhatWasQueuedBeforeIt()
+        {
+            GuiThreadManager Gui = Start(out HostDisplay Display);
+            try
+            {
+                const int Blits = 12;
+                Display.DrawMilliseconds = 3;
+                Display.Leave.Reset();
+                for (int i = 0; i < Blits; i++)
+                    Gui.EnqueueGdiPrimitive(Frame(new uint[4], 2, 2));
+
+                Assert.True(Display.Entered.Wait(WaitMilliseconds));
+                Assert.True(Gui.TrySubmitFrame(Window, Frame(new uint[4], 2, 2), out GuiThreadManager.FrameSlot Slot, out long Serial));
+                Display.Leave.Set();
+                Assert.True(SpinWait.SpinUntil(() => Slot.HasConsumed(Serial), WaitMilliseconds));
+                lock (Display.Drawn)
+                {
+                    Assert.Equal(Blits, Display.Drawn.FindIndex(Drawn => Drawn.Presented));
+                }
+            }
+            finally
+            {
+                Display.Leave.Set();
+                Gui.Dispose();
+            }
+        }
+
+        [Fact]
+        public void TheEndOfTheDisplayEndsTheWaitForRoom()
+        {
+            GuiThreadManager Gui = Start(out HostDisplay Display);
+            Display.Leave.Reset();
+            Gui.EnqueueGdiPrimitive(Frame(new uint[4], 2, 2));
+            Task Room = Gui.WaitForBlitRoom(MemoryBudget.QueuedBlitBytes);
+            Assert.NotNull(Room);
+
+            Task End = Task.Run(Gui.Dispose);
+            Assert.True(Room.Wait(WaitMilliseconds));
+            Assert.Null(Gui.WaitForBlitRoom(long.MaxValue / 2));
+            Display.Leave.Set();
+            Assert.True(End.Wait(WaitMilliseconds));
+        }
+
+        [Fact]
+        public void HostEventsAreTakenBetweenSlowDraws()
+        {
+            GuiThreadManager Gui = Start(out HostDisplay Display);
+            try
+            {
+                Display.DrawMilliseconds = 5;
+                int Before = Display.Pumps;
+                for (int i = 0; i < 40; i++)
+                    Gui.EnqueueGdiPrimitive(Frame(new uint[4], 2, 2));
+
+                Assert.True(SpinWait.SpinUntil(() => Gui.WaitForBlitRoom(long.MaxValue / 2) == null, WaitMilliseconds));
+                Assert.True(Display.Pumps - Before >= 10, $"{Display.Pumps - Before} pumps");
+            }
+            finally
+            {
+                Gui.Dispose();
             }
         }
 

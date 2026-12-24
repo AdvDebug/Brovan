@@ -47,6 +47,9 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 return NTSTATUS.STATUS_SUCCESS;
             }
 
+            if (Win32kHelper.WaitsForBlitRoom(Instance, DestDc, BlockWidth, BlockHeight))
+                return NTSTATUS.STATUS_PENDING;
+
             uint[] Pixels = Win32kHelper.RentWindowBlock(Instance, DestDc, Count, out bool ForWindow, out bool Pooled);
             bool Handed = false;
             bool Rendered;

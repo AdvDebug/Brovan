@@ -110,7 +110,6 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
     {
         private const int InitializationTimeoutMilliseconds = 5000;
         private const int ShutdownTimeoutMilliseconds = 2000;
-        private const int DrainBudget = 4096;
         private static readonly long DrainTicks = Stopwatch.Frequency * 8 / 1000;
 
         private static readonly bool TopLevelWindowsDisabled = Environment.GetEnvironmentVariable("BROVAN_NO_TOP_LEVEL_WINDOWS") == "1";
@@ -153,6 +152,11 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
         private bool _hasPendingPresent;
         private bool _hasAppliedPresent;
         private int _parked;
+
+        private readonly object _blitSync = new();
+        private long _queuedBlitBytes;
+        private TaskCompletionSource _blitRoom;
+        private bool _blitsEnded;
 
         private const int MaxOwnerDepth = 16;
 
@@ -567,7 +571,45 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
             if (_disposed)
                 return;
 
+            if (primitive.Pixels != null)
+                CountBlit(BlitBytes(primitive));
+
             Submit(new GuiCommand { Kind = GuiCommandKind.GdiPrimitive, Primitive = primitive });
+        }
+
+        private static long BlitBytes(in GdiPrimitive primitive) => (long)primitive.SourceWidth * primitive.SourceHeight * sizeof(uint);
+
+        // A blit that has waited goes on, so the ones of other threads cannot keep it waiting.
+        public Task WaitForBlitRoom(long bytes, Task waited = null)
+        {
+            lock (_blitSync)
+            {
+                if (_blitsEnded || waited is { IsCompleted: true } || _queuedBlitBytes == 0
+                    || _blitRoom == null && _queuedBlitBytes + bytes <= MemoryBudget.QueuedBlitBytes)
+                {
+                    return null;
+                }
+
+                return (_blitRoom ??= new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)).Task;
+            }
+        }
+
+        private void CountBlit(long bytes, bool ends = false)
+        {
+            TaskCompletionSource room = null;
+            lock (_blitSync)
+            {
+                _queuedBlitBytes += bytes;
+                _blitsEnded |= ends;
+                if (_blitsEnded || _queuedBlitBytes <= MemoryBudget.QueuedBlitBytes / 2)
+                    (room, _blitRoom) = (_blitRoom, null);
+            }
+
+            if (room == null)
+                return;
+
+            room.SetResult();
+            HostEventQueue.WakeSignal?.Bump();
         }
 
         /// <summary>
@@ -1038,6 +1080,7 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                 return;
 
             _disposed = true;
+            CountBlit(0, ends: true);
 
             TaskCompletionSource<bool> completion = new(TaskCreationOptions.RunContinuationsAsynchronously);
             Submit(new GuiCommand { Kind = GuiCommandKind.Shutdown, Request = completion });
@@ -1136,6 +1179,7 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
             catch (Exception ex)
             {
                 Utils.LogError($"[GuiThreadManager] Failed to create display: {ex.Message}");
+                CountBlit(0, ends: true);
                 _initCompletion.SetResult(false);
                 return;
             }
@@ -1173,8 +1217,16 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
             {
                 bool worked = ApplyPendingPresent();
                 worked |= ApplyPendingTopLevels();
-                worked |= DrainCommands();
-                worked |= DrawFrames();
+
+                bool framesWait;
+                lock (_presentSync)
+                    framesWait = _pendingFrameSlots.Count != 0;
+
+                worked |= DrainCommands(framesWait ? _commands.Count : 0);
+
+                // A frame covers what was queued before it, so one that comes during the drain can have to wait for the next pass.
+                if (framesWait || _commands.IsEmpty)
+                    worked |= DrawFrames();
                 _stores.Flush();
                 wait = UpdateFrameBadge();
                 return worked;
@@ -1218,14 +1270,18 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
             return true;
         }
 
-        private bool DrainCommands()
+        private bool DrainCommands(int least)
         {
             bool executed = false;
+            long end = Stopwatch.GetTimestamp() + DrainTicks;
 
-            for (int i = 0; i < DrainBudget && _running && _commands.TryDequeue(out GuiCommand command); i++)
+            // What is drawn shows after the drain, and host input is taken then.
+            while (_running && _commands.TryDequeue(out GuiCommand command))
             {
                 Execute(in command);
                 executed = true;
+                if (--least <= 0 && Stopwatch.GetTimestamp() >= end)
+                    break;
             }
 
             return executed;
@@ -1238,7 +1294,16 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
             switch (command.Kind)
             {
                 case GuiCommandKind.GdiPrimitive:
-                    DrawPrimitive(in command.Primitive);
+                    try
+                    {
+                        DrawPrimitive(in command.Primitive);
+                    }
+                    finally
+                    {
+                        if (command.Primitive.Pixels != null)
+                            CountBlit(-BlitBytes(command.Primitive));
+                    }
+
                     return;
 
                 case GuiCommandKind.RenderText:
