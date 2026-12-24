@@ -76,6 +76,13 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
         private bool _disposed;
         private bool _rawMouseFollowsFocus;
 
+        private Func<bool> _hostLoopPass;
+
+        // Read by the threads that wake the GUI thread.
+        private IntPtr _loopWindow;
+
+        private readonly Timer _hostLoopRetry;
+
         // GUI thread only. Non-zero while the host applies a guest request, so its events are not echoed back.
         private int _applyingGuestState;
 
@@ -122,6 +129,11 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
         private const uint WM_SYSKEYDOWN = 0x0104;
         private const uint WM_SYSKEYUP = 0x0105;
         private const uint WM_SYSCOMMAND = 0x0112;
+        private const uint WM_CONTEXTMENU = 0x007B;
+        private const uint WM_NCLBUTTONDOWN = 0x00A1;
+        private const uint WM_NCRBUTTONDOWN = 0x00A4;
+        private const uint WM_HOSTLOOPWAKE = 0x8000;
+        private const int HostLoopRetryMilliseconds = 10;
         private const uint SC_KEYMENU = 0xF100;
         private const int SM_SWAPBUTTON = 23;
         private const int VK_LBUTTON = 0x01;
@@ -236,6 +248,7 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
 
             _instanceHandle = GetModuleHandleW(null);
             _threadId = GetCurrentThreadId();
+            _hostLoopRetry = new Timer(static manager => ((WindowsWinManager)manager).WakeHostLoop(), this, Timeout.Infinite, Timeout.Infinite);
             _className = $"BrovanWindow_{Guid.NewGuid():N}";
             _surfaceClassName = $"BrovanSurface_{Guid.NewGuid():N}";
             RegisterWindowClass();
@@ -432,7 +445,51 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
 
         public void Wake()
         {
+            WakeHostLoop();
             _wakeEvent.Set();
+        }
+
+        // NT: every loop of DefWindowProc takes sent messages. The ones for a press on the caption or its buttons take nothing else,
+        // no timer either.
+        private void WakeHostLoop()
+        {
+            IntPtr loopWindow = Volatile.Read(ref _loopWindow);
+            if (loopWindow != IntPtr.Zero)
+                SendNotifyMessageW(loopWindow, WM_HOSTLOOPWAKE, IntPtr.Zero, IntPtr.Zero);
+        }
+
+        public void ServeHostLoops(Func<bool> passLeavesWork) => _hostLoopPass = passLeavesWork;
+
+        private IntPtr RunHostLoop(IntPtr hwnd, uint msg, IntPtr wParam, IntPtr lParam)
+        {
+            IntPtr outer = _loopWindow;
+            Volatile.Write(ref _loopWindow, hwnd);
+            ServeHostLoop();
+            try
+            {
+                return DefWindowProcW(hwnd, msg, wParam, lParam);
+            }
+            finally
+            {
+                Volatile.Write(ref _loopWindow, outer);
+            }
+        }
+
+        private void ServeHostLoop()
+        {
+            if (_loopWindow == IntPtr.Zero || _hostLoopPass == null)
+                return;
+
+            IntPtr previous = HostDisplayMetrics.EnterWindowDpiContext(DpiAwareness.PerMonitor);
+            try
+            {
+                if (_hostLoopPass())
+                    _hostLoopRetry.Change(HostLoopRetryMilliseconds, Timeout.Infinite);
+            }
+            finally
+            {
+                HostDisplayMetrics.LeaveWindowDpiContext(previous);
+            }
         }
 
         public void Dispose()
@@ -441,6 +498,7 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                 return;
 
             _disposed = true;
+            _hostLoopRetry.Dispose();
 
             foreach (KeyValuePair<IntPtr, WindowsWindow> entry in Windows)
             {
@@ -2169,6 +2227,8 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
 
             private uint SizeType => IsZoomed(_hwnd) ? SIZE_MAXIMIZED : 0u;
 
+            private bool IsRestored => !IsIconic(_hwnd) && !IsZoomed(_hwnd);
+
             private void ReportGeometry(int x, int y, int width, int height)
             {
                 if (IsIconic(_hwnd))
@@ -2289,7 +2349,7 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
             {
                 _frameDrag = false;
                 ReleaseCapture();
-                IntPtr Result = DefWindowProcW(_hwnd, WM_SYSCOMMAND, command, point);
+                IntPtr Result = _manager.RunHostLoop(_hwnd, WM_SYSCOMMAND, command, point);
                 POINT Origin = new POINT { X = 0, Y = 0 };
                 if (GetCursorPos(out POINT End) && ClientToScreen(_hwnd, ref Origin))
                     HostEventQueue.EnqueuePointer(WM_LBUTTONUP, 0, HostEventQueue.MakeLParam(End.X - Origin.X, End.Y - Origin.Y), _guestWindow, Origin.X, Origin.Y);
@@ -2645,7 +2705,16 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                         if ((unchecked((uint)(long)wParam) & 0xFFF0) == SC_KEYMENU && (unchecked((uint)(long)lParam) & 0xFFFF) != ' ')
                             return IntPtr.Zero;
 
-                        break;
+                        return _manager.RunHostLoop(_hwnd, msg, wParam, lParam);
+
+                    case WM_NCLBUTTONDOWN:
+                    case WM_NCRBUTTONDOWN:
+                    case WM_CONTEXTMENU:
+                        return _manager.RunHostLoop(_hwnd, msg, wParam, lParam);
+
+                    case WM_HOSTLOOPWAKE:
+                        _manager.ServeHostLoop();
+                        return IntPtr.Zero;
 
                     // With a store, the guest repaints the client from its own WM_SIZE.
                     case WM_SIZE:
@@ -2662,7 +2731,12 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                         ApplyCursorClip();
                         PlaceOverlay();
                         if (!EchoesGuest)
+                        {
+                            if (IsRestored)
+                                (_boundsX, _boundsY) = ((short)(long)lParam, (short)((long)lParam >> 16));
+
                             HostEventQueue.Enqueue(WM_MOVE, SizeType, unchecked((ulong)(long)lParam), _guestWindow);
+                        }
                         break;
 
                     case WM_PAINT when Store != null:
@@ -2721,8 +2795,13 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                     Store?.Resize(width, height);
                 }
 
-                if (!EchoesGuest)
-                    HostEventQueue.Enqueue(WM_SIZE, sizeType, lParam, _guestWindow);
+                if (EchoesGuest)
+                    return;
+
+                if (IsRestored)
+                    (_boundsWidth, _boundsHeight) = (width, height);
+
+                HostEventQueue.Enqueue(WM_SIZE, sizeType, lParam, _guestWindow);
             }
 
             // The GUI thread is left in the DPI awareness of the window it handled last, and what it asks the host about a window is in
@@ -2845,6 +2924,10 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
 
         [DllImport("user32.dll")]
         private static extern short GetAsyncKeyState(int vKey);
+
+        [DllImport("user32.dll")]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool SendNotifyMessageW(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
 
         [DllImport("user32.dll", SetLastError = true)]
         [return: MarshalAs(UnmanagedType.Bool)]

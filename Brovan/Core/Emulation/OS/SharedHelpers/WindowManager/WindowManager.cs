@@ -1290,6 +1290,11 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
 
         void Wake();
 
+        // A host can keep the GUI thread in a loop of its own, below PumpEvents, while the user moves a window or holds a menu open.
+        void ServeHostLoops(Func<bool> passLeavesWork)
+        {
+        }
+
         bool IsConnected { get; }
 
         IntPtr NativeHandle { get; }

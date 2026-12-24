@@ -111,6 +111,7 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
         private const int InitializationTimeoutMilliseconds = 5000;
         private const int ShutdownTimeoutMilliseconds = 2000;
         private const int DrainBudget = 4096;
+        private static readonly long DrainTicks = Stopwatch.Frequency * 8 / 1000;
 
         private static readonly bool TopLevelWindowsDisabled = Environment.GetEnvironmentVariable("BROVAN_NO_TOP_LEVEL_WINDOWS") == "1";
 
@@ -141,6 +142,11 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
         private volatile IWindow _window;
         private volatile bool _disposed;
         private bool _running = true;
+
+        // GUI thread only.
+        private bool _inPass;
+        private bool _inHostLoop;
+        private long _nextHostLoopPass;
 
         private PresentState _pendingPresent;
         private PresentState _appliedPresent;
@@ -1134,19 +1140,14 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                 return;
             }
 
+            _display.ServeHostLoops(RunHostLoopPass);
             _initCompletion.SetResult(true);
 
             while (_running)
             {
                 try
                 {
-                    bool worked = ApplyPendingPresent();
-                    worked |= ApplyPendingTopLevels();
-                    worked |= DrainCommands();
-                    worked |= DrawFrames();
-                    _stores.Flush();
-                    int wait = UpdateFrameBadge();
-
+                    bool worked = RunPass(out int wait);
                     _display.PumpEvents();
 
                     if (worked || !_running)
@@ -1163,6 +1164,58 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                     Utils.LogError($"[GuiThreadManager] GUI thread error: {ex.Message}");
                 }
             }
+        }
+
+        private bool RunPass(out int wait)
+        {
+            _inPass = true;
+            try
+            {
+                bool worked = ApplyPendingPresent();
+                worked |= ApplyPendingTopLevels();
+                worked |= DrainCommands();
+                worked |= DrawFrames();
+                _stores.Flush();
+                wait = UpdateFrameBadge();
+                return worked;
+            }
+            finally
+            {
+                _inPass = false;
+            }
+        }
+
+        private bool RunHostLoopPass()
+        {
+            if (_inPass || !_running)
+                return false;
+
+            // The host takes a wake before its input, so the input gets as much time as the passes.
+            if (Stopwatch.GetTimestamp() < _nextHostLoopPass)
+                return true;
+
+            Interlocked.Exchange(ref _parked, 0);
+            _inHostLoop = true;
+            try
+            {
+                RunPass(out _);
+            }
+            catch (Exception ex)
+            {
+                Utils.LogError($"[GuiThreadManager] GUI thread error: {ex.Message}");
+            }
+            finally
+            {
+                _inHostLoop = false;
+                _nextHostLoopPass = Stopwatch.GetTimestamp() + DrainTicks;
+            }
+
+            Interlocked.Exchange(ref _parked, 1);
+            if (!_running || !HasWork())
+                return false;
+
+            Interlocked.Exchange(ref _parked, 0);
+            return true;
         }
 
         private bool DrainCommands()
@@ -1454,16 +1507,17 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                 }
                 else
                 {
-                    bool stateAsked = baseline.State != frame.State || baseline.StateRevision != frame.StateRevision;
+                    bool stateAsked = baseline.StateRevision != frame.StateRevision || !_inHostLoop && baseline.State != frame.State;
                     if (stateAsked)
                     {
                         HostEventQueue.BeginAnswer(entry.Window, ShowRevision(frame));
                         host.State = frame.State;
                     }
 
+                    // A place the guest did not ask for is one the host reported, and the user has moved the window on since.
                     if ((placed || !stateAsked) && (frameChanged || baseline.PlaceRevision != frame.PlaceRevision
-                        || baseline.ContentX != frame.ContentX || baseline.ContentY != frame.ContentY
-                        || baseline.ContentWidth != frame.ContentWidth || baseline.ContentHeight != frame.ContentHeight))
+                        || !_inHostLoop && (baseline.ContentX != frame.ContentX || baseline.ContentY != frame.ContentY
+                            || baseline.ContentWidth != frame.ContentWidth || baseline.ContentHeight != frame.ContentHeight)))
                     {
                         HostEventQueue.BeginAnswer(entry.Window, frame.PlaceRevision);
                         host.SetClientBounds(frame.ContentX, frame.ContentY, frame.ContentWidth, frame.ContentHeight);
