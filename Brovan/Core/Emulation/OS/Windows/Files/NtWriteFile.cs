@@ -240,7 +240,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (string.IsNullOrWhiteSpace(Path))
                 return false;
 
-            Path = Path.Replace('/', '\\').TrimEnd('\\');
+            Path = GeneralHelper.IO.FromSysnative(Path.Replace('/', '\\').TrimEnd('\\'));
 
             if (Path.Equals(@"\\.\PhysicalDrive0", StringComparison.OrdinalIgnoreCase))
             {

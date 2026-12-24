@@ -616,7 +616,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 Value = Value.Substring(4);
 
             if (Value.Length >= 2 && char.IsLetter(Value[0]) && Value[1] == ':' && (Value.Length == 2 || Value[2] == '\\'))
-                Value = Value.Substring(2);
+                Value = GeneralHelper.IO.FromSysnative(Value).Substring(2);
 
             if (!Value.StartsWith("\\", StringComparison.Ordinal))
                 Value = "\\" + Value.TrimStart('\\');

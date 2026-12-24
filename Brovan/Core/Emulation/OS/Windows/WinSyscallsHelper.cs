@@ -2224,7 +2224,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 Path = Path.Substring(4);
 
             if (Path.Length >= 3 && char.IsLetter(Path[0]) && Path[1] == ':' && Path[2] == '\\')
-                return WindowsStorageDeviceSupport.VolumeDeviceName + Path.Substring(2);
+                return WindowsStorageDeviceSupport.VolumeDeviceName + GeneralHelper.IO.FromSysnative(Path).Substring(2);
 
             if (Path.StartsWith("\\\\", StringComparison.OrdinalIgnoreCase))
                 return "\\Device\\Mup" + Path.Substring(1);
@@ -5215,6 +5215,34 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         public string ResolveWindowsFilePath(string Path, ulong RootDirectory = 0)
         {
+            string Resolved = ResolveFilePath(Path, RootDirectory);
+
+            // NT: wow64 redirects a relative name by the path of its handle, and an absolute name only in \??\.
+            return RootDirectory != 0
+                ? GeneralHelper.IO.BindSystem32(GeneralHelper.IO.FromSysnative(Resolved), true)
+                : GeneralHelper.IO.BindSystem32(Resolved, !IsGlobalObjectName(Path));
+        }
+
+        private static bool IsGlobalObjectName(string Path)
+        {
+            const string DosDevices = "\\??\\";
+            ReadOnlySpan<char> Name = Path;
+            if (Name.StartsWith(DosDevices))
+                Name = Name.Slice(DosDevices.Length);
+
+            foreach (string Prefix in GlobalNamePrefixes)
+            {
+                if (Name.StartsWith(Prefix, StringComparison.OrdinalIgnoreCase))
+                    return true;
+            }
+
+            return false;
+        }
+
+        private static readonly string[] GlobalNamePrefixes = { "\\SystemRoot\\", "\\Device\\", "\\GLOBAL??\\", "\\DosDevices\\", "GLOBALROOT\\" };
+
+        private string ResolveFilePath(string Path, ulong RootDirectory)
+        {
             if (string.IsNullOrWhiteSpace(Path))
                 return string.Empty;
 
@@ -5251,6 +5279,8 @@ namespace Brovan.Core.Emulation.OS.Windows
                 Value = "C:\\Windows\\" + Value.Substring("\\SystemRoot\\".Length);
             else if (Value.StartsWith("SystemRoot\\", StringComparison.OrdinalIgnoreCase))
                 Value = "C:\\Windows\\" + Value.Substring("SystemRoot\\".Length);
+            else if (Value.Equals("\\SystemRoot", StringComparison.OrdinalIgnoreCase))
+                Value = "C:\\Windows";
             else if (Value.StartsWith("\\Windows\\", StringComparison.OrdinalIgnoreCase))
                 Value = "C:\\" + Value.TrimStart('\\');
             else if (Value.Equals("\\Windows", StringComparison.OrdinalIgnoreCase))
@@ -5265,12 +5295,15 @@ namespace Brovan.Core.Emulation.OS.Windows
                 if (Root != null && !string.IsNullOrEmpty(Root.Path))
                 {
                     string Base = Root.Path.EndsWith("\\", StringComparison.Ordinal) ? Root.Path : Root.Path + "\\";
-                    return ResolveWindowsFilePath(Base + Value);
+                    return ResolveFilePath(Base + Value, 0);
                 }
             }
 
             return Value.Length >= 3 && char.IsLetter(Value[0]) && Value[1] == ':' && Value[2] == '\\' ? Value : string.Empty;
         }
+
+        private static string WithoutPrefix(string Value, string Prefix) =>
+            Value.StartsWith(Prefix, StringComparison.OrdinalIgnoreCase) ? Value.Substring(Prefix.Length) : Value;
 
         private static string CleanWindowsPath(string Path)
         {
@@ -5282,6 +5315,8 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             while (Value.StartsWith("\\??\\", StringComparison.OrdinalIgnoreCase))
                 Value = Value.Substring(4);
+
+            Value = WithoutPrefix(WithoutPrefix(Value, "\\GLOBAL??\\"), "\\DosDevices\\");
 
             while (Value.Contains("\\\\", StringComparison.Ordinal) && !Value.StartsWith("\\\\", StringComparison.Ordinal))
                 Value = Value.Replace("\\\\", "\\", StringComparison.Ordinal);

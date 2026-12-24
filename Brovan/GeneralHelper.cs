@@ -3051,31 +3051,48 @@ namespace Brovan
             /// </summary>
             private static string ApplyWow64FileRedirect(string WinPath)
             {
-                if (!Wow64FileRedirect || string.IsNullOrEmpty(WinPath))
+                if (!Wow64FileRedirectDefault || string.IsNullOrEmpty(WinPath))
                     return WinPath;
 
-                if (WinPath.Equals(SysnativeWindowsPath, StringComparison.OrdinalIgnoreCase))
-                    return System32WindowsPath;
+                // NT: Sysnative leads to System32 also for a thread that turned the redirection off.
+                if (IsUnderOrIs(WinPath, SysnativeWindowsPath))
+                    return FromSysnative(WinPath);
 
-                if (WinPath.StartsWith(SysnativeWindowsPath + "\\", StringComparison.OrdinalIgnoreCase))
-                    return System32WindowsPath + "\\" + WinPath.Substring(SysnativeWindowsPath.Length + 1);
+                return Wow64FileRedirect ? RedirectSystem32(WinPath) : WinPath;
+            }
 
-                if (WinPath.Equals(System32WindowsPath, StringComparison.OrdinalIgnoreCase))
-                    return SysWow64WindowsPath;
-
-                if (!WinPath.StartsWith(System32WindowsPath + "\\", StringComparison.OrdinalIgnoreCase))
+            private static string RedirectSystem32(string WinPath)
+            {
+                if (!IsUnderOrIs(WinPath, System32WindowsPath))
                     return WinPath;
 
-                string Rest = WinPath.Substring(System32WindowsPath.Length + 1);
+                string Rest = WinPath.Substring(System32WindowsPath.Length);
                 foreach (string Excluded in Wow64RedirectExclusions)
                 {
-                    if (Rest.Equals(Excluded, StringComparison.OrdinalIgnoreCase) ||
-                        Rest.StartsWith(Excluded + "\\", StringComparison.OrdinalIgnoreCase))
+                    if (Rest.Length != 0 && IsUnderOrIs(Rest.Substring(1), Excluded))
                         return WinPath;
                 }
 
-                return SysWow64WindowsPath + "\\" + Rest;
+                return SysWow64WindowsPath + Rest;
             }
+
+            private static bool IsUnderOrIs(string WinPath, string Folder) =>
+                WinPath.StartsWith(Folder, StringComparison.OrdinalIgnoreCase) && (WinPath.Length == Folder.Length || WinPath[Folder.Length] == '\\');
+
+            // An open file keeps its copy of System32 when its thread turns the redirection on or off later.
+            internal static string BindSystem32(string WinPath, bool Redirected)
+            {
+                if (!Wow64FileRedirectDefault)
+                    return WinPath;
+
+                if (Redirected && Wow64FileRedirect)
+                    return RedirectSystem32(WinPath);
+
+                return IsUnderOrIs(WinPath, System32WindowsPath) ? SysnativeWindowsPath + WinPath.Substring(System32WindowsPath.Length) : WinPath;
+            }
+
+            internal static string FromSysnative(string WinPath) =>
+                IsUnderOrIs(WinPath, SysnativeWindowsPath) ? System32WindowsPath + WinPath.Substring(SysnativeWindowsPath.Length) : WinPath;
 
             private static string ResolveVirtualHostPathInternal(string WinPath, bool CreateDirectories, bool PreserveFinalLink = false)
                 => CheckSandboxedFullPath(GetUncheckedVirtualPath(WinPath), CreateDirectories, PreserveFinalLink, ReadOnly: false, out _);
