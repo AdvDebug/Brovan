@@ -81,6 +81,10 @@ namespace Brovan.Core.Emulation.OS.Windows
             }
         }
 
+        // Under KernelLock, so no other creation takes the last place before TryCreate.
+        internal static bool HasRoom(BinaryEmulator Instance) =>
+            !Disabled && Volatile.Read(ref Instance.WinHelper.LazySectionFiles) < MemoryBudget.LazySectionFiles;
+
         // Under KernelLock, at creation. False when the section copies its file instead.
         internal static bool TryCreate(BinaryEmulator Instance, WindowsFileStream Source, IntPtr Storage, ulong StorageSize, out SectionFill Fill)
         {

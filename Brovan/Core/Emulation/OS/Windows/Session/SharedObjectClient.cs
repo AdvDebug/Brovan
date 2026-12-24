@@ -306,7 +306,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             string? Shadow = Disposition == SharedDisposition.Open ? SharedShadow(Instance, FullName) : null;
             if (Disposition != SharedDisposition.Open)
             {
-                if (Size > uint.MaxValue)
+                if (Size > WinSysHelper.MaxSessionSectionBytes)
                 {
                     Allocation = NTSTATUS.STATUS_NO_MEMORY;
                 }

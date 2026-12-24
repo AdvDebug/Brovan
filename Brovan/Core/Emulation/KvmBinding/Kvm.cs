@@ -1789,6 +1789,12 @@ namespace Brovan.Core.Emulation
         {
             hugePages = false;
             ulong huge = KvmConstants.HugePageSize;
+            if (size > ulong.MaxValue - huge - guestAddress)
+            {
+                pointer = IntPtr.Zero;
+                return false;
+            }
+
             ulong firstBlock = (guestAddress + huge - 1) & ~(huge - 1);
             if (firstBlock + huge > guestAddress + size)
                 return TryAllocateBackingMemory(size, out pointer);

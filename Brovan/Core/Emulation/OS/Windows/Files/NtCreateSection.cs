@@ -16,6 +16,9 @@ namespace Brovan.Core.Emulation.OS.Windows
         private const uint PAGE_EXECUTE_READWRITE = 0x40;
         private const uint PAGE_EXECUTE_WRITECOPY = WinSysHelper.PAGE_EXECUTE_WRITECOPY;
 
+        // The copy runs under KernelLock.
+        private const ulong MaxCopiedFileBytes = uint.MaxValue;
+
         private const AccessMask ExecuteDataAccess = AccessMask.GenericAll | AccessMask.MaximumAllowed | AccessMask.GenericExecute | AccessMask.FileExecute;
 
         // Write-copy uses private pages and needs no file write access.
@@ -184,25 +187,12 @@ namespace Brovan.Core.Emulation.OS.Windows
 
                 bool IsReserveOnly = (AllocationAttributes & SEC_RESERVE) != 0 && FileHandle == 0;
 
-                if (Size > uint.MaxValue && !IsReserveOnly)
+                if (Size > uint.MaxValue && IsImage)
                     return NTSTATUS.STATUS_NO_MEMORY;
 
-                if (Grow != null)
-                {
-                    WindowsFileStream Writable = Grow.GetFileStream(true);
-                    if (Writable == null)
-                        return NTSTATUS.STATUS_ACCESS_DENIED;
-                    try
-                    {
-                        Writable.SetLength((long)Size);
-                        Grow.Real = true;
-                    }
-                    catch (Exception Ex)
-                    {
-                        Utils.LogError($"[NtCreateSection] Growing \"{Grow.Path}\" to 0x{Size:X} failed: {Ex.Message}");
-                        return NTSTATUS.STATUS_ACCESS_DENIED;
-                    }
-                }
+                // NT's answers for sizes that no machine can back.
+                if (Size >= 1UL << 62)
+                    return IsReserveOnly && Size <= ~0xFFFUL ? NTSTATUS.STATUS_INSUFFICIENT_RESOURCES : NTSTATUS.STATUS_SECTION_TOO_BIG;
 
                 IntPtr Storage = IntPtr.Zero;
                 string SharedMemoryPath = null;
@@ -210,9 +200,13 @@ namespace Brovan.Core.Emulation.OS.Windows
                 if (!IsImage && !IsReserveOnly)
                 {
                     ulong StorageSize = Instance.AlignToPageSize(Size);
+                    ulong FileSize = Source != null ? (ulong)Source.Length : 0;
+                    bool FitsCopy = Math.Min(FileSize, StorageSize) <= MaxCopiedFileBytes;
+                    if (!FitsCopy && !SectionFill.HasRoom(Instance))
+                        return RefuseCopy(Source);
 
                     // Cheaper than moving the pages and every view at the spawn.
-                    if (Inherit)
+                    if (Inherit && Size <= WinSysHelper.MaxSessionSectionBytes)
                         Storage = Instance.WinHelper.AllocateSessionStorage(StorageSize, out SharedMemoryPath);
 
                     if (Storage == IntPtr.Zero)
@@ -221,8 +215,23 @@ namespace Brovan.Core.Emulation.OS.Windows
                     if (Storage == IntPtr.Zero)
                         return NTSTATUS.STATUS_COMMITMENT_LIMIT;
 
+                    // After the storage, so a section that finds no memory leaves its file as it was.
+                    if (Grow != null && !TrySetFileSize(Grow, Size))
+                    {
+                        Instance._emulator.ReleaseSharedStorage(Storage);
+                        return NTSTATUS.STATUS_ACCESS_DENIED;
+                    }
+
                     // Session storage is mapped by another process that does not fill it, so it holds the whole file.
                     bool Lazy = Source != null && SharedMemoryPath == null && SectionFill.TryCreate(Instance, Source, Storage, StorageSize, out Fill);
+
+                    if (!Lazy && !FitsCopy)
+                    {
+                        Instance._emulator.ReleaseSharedStorage(Storage);
+                        if (Grow != null)
+                            TrySetFileSize(Grow, FileSize);
+                        return RefuseCopy(Source);
+                    }
 
                     // The last mapped page includes file bytes past the section size.
                     if (Source != null && !Lazy && !CopyToStorage(Source, Storage, StorageSize))
@@ -245,6 +254,31 @@ namespace Brovan.Core.Emulation.OS.Windows
                     Instance.TriggerEventMessage($"[+] NtCreateSection: Name=\"{FullName}\", Handle=0x{Handle.Handle:X}, Size=0x{Size:X}, Attr=0x{AllocationAttributes:X}, Prot=0x{SectionPageProtection:X}, File=0x{FileHandle:X}.", LogFlags.Syscall);
 
                 return NTSTATUS.STATUS_SUCCESS;
+            }
+        }
+
+        private static NTSTATUS RefuseCopy(WindowsFileStream Source)
+        {
+            Utils.LogError($"[NtCreateSection] \"{Source.GuestPath}\" is too large to copy, and its file cannot be read as views map it.");
+            return NTSTATUS.STATUS_COMMITMENT_LIMIT;
+        }
+
+        private static bool TrySetFileSize(WinFile File, ulong Size)
+        {
+            WindowsFileStream Writable = File.GetFileStream(true);
+            if (Writable == null)
+                return false;
+
+            try
+            {
+                Writable.SetLength((long)Size);
+                File.Real = true;
+                return true;
+            }
+            catch (Exception Ex)
+            {
+                Utils.LogError($"[NtCreateSection] Setting the size of \"{File.Path}\" to 0x{Size:X} failed: {Ex.Message}");
+                return false;
             }
         }
 

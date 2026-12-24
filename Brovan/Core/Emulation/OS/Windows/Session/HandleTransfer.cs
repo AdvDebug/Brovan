@@ -51,7 +51,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             Refusal = NTSTATUS.STATUS_SUCCESS;
             if (Entry.Object is WinSection Section)
             {
-                if (Section.Fill != null && !SectionFill.Complete(Instance, Section, SectionFill.Stats.Event.CompletedForShare))
+                if (Section.Fill != null && Section.Size <= WinSysHelper.MaxSessionSectionBytes && !SectionFill.Complete(Instance, Section, SectionFill.Stats.Event.CompletedForShare))
                 {
                     Refusal = NTSTATUS.STATUS_IN_PAGE_ERROR;
                     return false;
@@ -435,7 +435,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (Descriptor.Length != DescriptorLength || (DescriptorLength != 0 && !ObjectSecurity.IsKeepable(Descriptor)))
                 throw new FormatException($"section handle 0x{Handle:X} with a damaged descriptor");
 
-            if (Size == 0 || Size > uint.MaxValue || (Attributes & SecImage) != 0)
+            if (Size == 0 || Size > WinSysHelper.MaxSessionSectionBytes || (Attributes & SecImage) != 0)
                 throw new FormatException($"section handle 0x{Handle:X} with size 0x{Size:X} and attributes 0x{Attributes:X}");
 
             ulong StorageSize = Emulator.AlignToPageSize(Size);

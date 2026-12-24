@@ -13291,6 +13291,9 @@ namespace Brovan.Core.Emulation.OS.Windows
             return Storage;
         }
 
+        // Session memory of a section is a file of its size that every member maps whole.
+        internal const ulong MaxSessionSectionBytes = uint.MaxValue;
+
         // Moves Storage, so host code must not keep a pointer into it.
         // A section that reads its file as views map it is filled first (HandleTransfer.TryWrite).
         internal unsafe bool TryShareSectionStorage(WinSection Section)
@@ -13302,7 +13305,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (Section.SharedMemoryPath != null)
                 return true;
 
-            if (Section.Storage == IntPtr.Zero || Section.BackingAddress != 0 || Section.IsImage)
+            if (Section.Storage == IntPtr.Zero || Section.BackingAddress != 0 || Section.IsImage || Section.Size > MaxSessionSectionBytes)
                 return false;
 
             ulong StorageSize = Emulator.AlignToPageSize(Section.Size);

@@ -406,6 +406,11 @@ namespace Brovan.Core.Emulation.OS.Windows
                 }
             }
 
+            // NT refuses a view that the address space cannot hold before it looks at the section.
+            ulong UserEnd = Instance.UserAddressEnd;
+            if (RequestedBase == 0 && RequestedSize > UserEnd)
+                return NTSTATUS.STATUS_INVALID_PARAMETER;
+
             // NT: a view that replaces a placeholder may start on any page.
             ulong Granularity = ReplacePlaceholder ? PageSize : WinSysHelper.AllocationGranularity;
             if ((SectionOffset & (Granularity - 1)) != 0 || (RequestedBase & (Granularity - 1)) != 0)
@@ -429,8 +434,9 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return NTSTATUS.STATUS_INVALID_PARAMETER;
 
             ReturnedSize = RequestedSize != 0 ? BinaryEmulator.AlignUp(RequestedSize, PageSize) : SectionEnd - SectionOffset;
+            if (ReturnedSize > UserEnd)
+                return NTSTATUS.STATUS_NO_MEMORY;
 
-            ulong UserEnd = Instance.UserAddressEnd;
             if (RequestedBase != 0 && RequestedBase >= UserEnd)
                 return NTSTATUS.STATUS_INVALID_PARAMETER;
 
