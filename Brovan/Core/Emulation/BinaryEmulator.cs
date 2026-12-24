@@ -533,7 +533,7 @@ namespace Brovan.Core.Emulation
         private const int IdleWaitBackstopMs = 1000;
 
         // Work that nobody announces and no client of HostWorkDelayMs names can come this late.
-        private const int IdleSleepLimitMs = 5;
+        private const int IdleSleepLimitMs = 50;
         private const int DeferredFreeBackstopMs = 50;
         private const int SweepIntervalMs = 1;
         internal const int SchedulerThreadStackSize = 4 * 1024 * 1024;
@@ -919,6 +919,7 @@ namespace Brovan.Core.Emulation
         private void SignalSchedulerExit()
         {
             SchedulerExiting = true;
+            WakeSignal.Bump();
             _emulator.StopAllProcessors();
             using (SchedulerLock.EnterScope())
                 SchedulerLock.PulseAll();
@@ -4387,7 +4388,7 @@ namespace Brovan.Core.Emulation
                             else if (DispatchedThreads != 0 || DeferredWaitChecks != 0)
                                 WaitMs = SweepIntervalMs;
                             else if (StartSuspendedApplied && !StartSuspendedReleased)
-                                WaitMs = IdleLimitMs;
+                                WaitMs = TryGetNextWaitSleepMs(out int NextMs, IdleLimitMs) ? NextMs : IdleLimitMs;
                             else if (!HasLiveMlfqThread())
                             {
                                 MarkGuestEnded();
