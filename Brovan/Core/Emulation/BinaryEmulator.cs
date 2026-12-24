@@ -4258,7 +4258,7 @@ namespace Brovan.Core.Emulation
 
                 // Code cache upkeep belongs to worker 0, and its resolve clears only the jump caches of the processor
                 // that worker 0 runs.
-                if ((SchedulerTick & 0x7) == 0 && Self.Index == 0)
+                if (Self.Index == 0)
                     _emulator.MaintainCodeCache();
 
                 long Mark;

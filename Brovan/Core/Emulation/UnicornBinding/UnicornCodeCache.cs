@@ -46,6 +46,8 @@ namespace Brovan.Core.Emulation
         private static bool PendingResolves;
         private static int IdleResolves;
         private const int MaxIdleResolves = 8;
+        private const int RunsPerResolve = 8;
+        private static int RunsToResolve = RunsPerResolve;
         private static ulong SavedUsedBytes = ulong.MaxValue;
 
         // Worker 0 alone reads and writes the generation state, from the scheduler hook.
@@ -53,6 +55,9 @@ namespace Brovan.Core.Emulation
         private const ulong GenerationQuietBytes = 256 * 1024;
         private const long GenerationQuietMs = 10_000;
         private const long GenerationSampleMs = 1_000;
+
+        // Idle workers can leave worker 0 asleep for BinaryEmulator.IdleWaitBackstopMs.
+        private const long GenerationGapMs = 3_000;
         private static bool GenerationsOff = Environment.GetEnvironmentVariable("BROVAN_NO_CODE_GENERATIONS") == "1";
         private static readonly PeriodicStats GenerationLog = new PeriodicStats("BROVAN_CODE_GENERATION_STATS", "Code generations:", DescribeGenerations);
         private static long GenerationSampledAt;
@@ -259,9 +264,10 @@ namespace Brovan.Core.Emulation
         /// </summary>
         private static void ResolvePending(Unicorn Engine)
         {
-            if (!PendingResolves)
+            if (!PendingResolves || --RunsToResolve > 0)
                 return;
 
+            RunsToResolve = RunsPerResolve;
             PendingResolves = Engine.ResolveCodeCache(out uint Resolved, out _);
 
             // Some blocks never become verifiable. a page the guest maps once and
@@ -295,7 +301,7 @@ namespace Brovan.Core.Emulation
             ulong Used = Info.CodeGenUsed;
             bool Flushed = Info.FlushCount != GenerationFlushCount;
             // Worker 0 did not sample for a while, so how quiet the guest was is not known.
-            if (Flushed || Since > 2 * GenerationSampleMs || Used >= QuietUsed + GenerationQuietBytes)
+            if (Flushed || Since > GenerationGapMs || Used >= QuietUsed + GenerationQuietBytes)
             {
                 if (Flushed)
                 {
