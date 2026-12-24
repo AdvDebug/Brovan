@@ -5216,6 +5216,91 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             return Table;
         }
 
+        // NT: the key is the nearest colour that the source can store, and a pixel is compared as it is stored.
+        internal static bool TryReadTransparentBlock(BinaryEmulator Instance, in Win32kBitmap Source, int X, int Y, int Width, int Height, uint Key,
+            Span<uint> Pixels, Span<uint> Mask)
+        {
+            Span<uint> Wanted = stackalloc uint[] { HostColor.FromColorRef(Key & 0x00FFFFFF) };
+            bool Compact = Source.IsConverted || IsMonoBitmap(Source);
+            uint Compared = Compact ? uint.MaxValue : 0x00FFFFFF;
+            if (GetBitmapColors(Source) is uint[] Colors)
+                Wanted[0] = (uint)DibRows.NearestColor(Colors, Wanted[0]);
+            else if (Compact)
+                ToStored(Source, Wanted, Wanted, default);
+
+            if (!TryReadBitmapBlock(Instance, Source, X, Y, Width, Height, Mask, Compact) || !TryReadBitmapBlock(Instance, Source, X, Y, Width, Height, Pixels))
+                return false;
+
+            uint Transparent = Wanted[0] & Compared;
+            for (int Index = 0; Index < Mask.Length; Index++)
+                Mask[Index] = (Mask[Index] & Compared) == Transparent ? uint.MaxValue : 0;
+
+            return true;
+        }
+
+        private const uint SourceAndRop = 0x008800C6;
+        private const uint SourcePaintRop = 0x00EE0086;
+
+        // The AND clears what the OR fills. Both work on the values that the target stores.
+        internal static bool TransparentBlitToBitmap(BinaryEmulator Instance, ulong Hdc, in Win32kBitmap Target, int X, int Y, int Width, int Height,
+            Span<uint> Pixels, Span<uint> Mask, int SourceWidth, int SourceHeight)
+        {
+            bool Stored = Target.IsConverted;
+            if (Stored)
+                ToStored(Target, Pixels, Pixels, stackalloc uint[2 * ColorMemoSlots]);
+
+            // NT clears the fourth byte of a pixel with 32 bits.
+            uint Kept = Stored ? uint.MaxValue : 0x00FFFFFF;
+            for (int Index = 0; Index < Pixels.Length; Index++)
+                Pixels[Index] &= Kept & ~Mask[Index];
+
+            return BlitBlockToDc(Instance, Hdc, X, Y, Width, Height, Mask, null, false, SourceWidth, SourceHeight, SourceAndRop, null, Stored, out _)
+                && BlitBlockToDc(Instance, Hdc, X, Y, Width, Height, Pixels, null, false, SourceWidth, SourceHeight, SourcePaintRop, null, Stored, out _);
+        }
+
+        internal static bool IsPaintingBrush(BinaryEmulator Instance, ulong Handle)
+            => TryGetPenBrush(Instance, Handle, out Win32kPenBrush Found) && !Found.IsNull;
+
+        internal static bool PaintRegion(BinaryEmulator Instance, ulong Hdc, List<GdiClipRect> Rects, uint Rop, ulong Brush)
+        {
+            foreach (GdiClipRect Rect in Rects)
+            {
+                if (!PatBltDc(Instance, Hdc, Rect.Left, Rect.Top, Rect.Right - Rect.Left, Rect.Bottom - Rect.Top, Rop, Brush))
+                    return false;
+            }
+
+            return true;
+        }
+
+        internal static bool TryFrameRegion(BinaryEmulator Instance, ulong Region, int Width, int Height, List<GdiClipRect> Frame)
+        {
+            GetRegionScratch(Instance, out List<GdiClipRect> Inside, out List<GdiClipRect> Outside, out _);
+            if (!TryReadRegion(Instance, Region, Inside))
+                return false;
+
+            Frame.Clear();
+            if (Inside.Count == 0)
+                return true;
+
+            GetRegionBounds(Inside, out GdiClipRect Bounds);
+            RegionPath Near = new RegionPath { Visible = Bounds };
+            Bounds.Left--;
+            Bounds.Top--;
+            Bounds.Right++;
+            Bounds.Bottom++;
+            List<GdiClipRect> Parts = new() { Bounds };
+            if (!CombineRegions(Parts, Inside, RgnDiff, Outside))
+                return false;
+
+            foreach (GdiClipRect Rect in Outside)
+            {
+                Near.AddBox(Math.Max((long)Rect.Left - Width, int.MinValue) * 16, Math.Max((long)Rect.Top - Height, int.MinValue) * 16,
+                    Math.Min((long)Rect.Right + Width, int.MaxValue) * 16, Math.Min((long)Rect.Bottom + Height, int.MaxValue) * 16);
+            }
+
+            return Near.TryFill(true, Parts, MaxCombinedRects) && CombineRegions(Parts, Inside, RgnAnd, Frame);
+        }
+
         // NT draws nothing for the part of a source rectangle that is outside the source. Pixels holds the part Inside.
         internal static bool DrawSourcePart(BinaryEmulator Instance, ulong Hdc, in Win32kBitmap Target, int X, int Y, int Width, int Height,
             uint[] Pixels, bool ForWindow, bool Pooled, in GdiClipRect Inside, int SourceWidth, int SourceHeight, bool Near, StretchJoin Join,
