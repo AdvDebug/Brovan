@@ -8635,12 +8635,16 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         private const uint ButtonStyleGroupBox = 0x07;
         private const uint StaticStyleNotify = 0x0100;
 
+        private static bool IsGroupBox(WinWindow Window)
+            => (Window.Fnid == FnidButton || string.Equals(Window.ClassName, "Button", StringComparison.OrdinalIgnoreCase))
+                && (Window.Style & ButtonStyleTypeMask) == ButtonStyleGroupBox;
+
         // NT: the user32 and comctl32 control procedures answer WM_NCHITTEST with HTTRANSPARENT for a group box
         // and for a Static without SS_NOTIFY, so the hit test goes on to the sibling below.
         private static bool IsHitTransparent(WinWindow Window)
         {
-            if (Window.Fnid == FnidButton || string.Equals(Window.ClassName, "Button", StringComparison.OrdinalIgnoreCase))
-                return (Window.Style & ButtonStyleTypeMask) == ButtonStyleGroupBox;
+            if (IsGroupBox(Window))
+                return true;
 
             if (Window.Fnid == FnidStatic || string.Equals(Window.ClassName, "Static", StringComparison.OrdinalIgnoreCase))
                 return (Window.Style & StaticStyleNotify) == 0;
@@ -9621,6 +9625,61 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 Found = HitTest(Instance, Instance.WinHelper.GetWindow(TopLevel[i]), X, Y);
 
             return Found;
+        }
+
+        internal const uint SkipInvisible = 0x0001;
+        internal const uint SkipDisabled = 0x0002;
+        internal const uint SkipTransparent = 0x0004;
+
+        // NT: _ChildWindowFromPointEx and _RealChildWindowFromPoint. The second takes a group box only when no other child has the point.
+        internal static NTSTATUS AnswerChildFromPoint(BinaryEmulator Instance, uint Skip, bool GroupBoxLast)
+        {
+            WinWindow Parent = Instance.WinHelper.GetWindow(Instance.WinHelper.GetArg(0));
+            if (Parent == null)
+                return FailWithError(Instance, ERROR_INVALID_WINDOW_HANDLE);
+
+            ReadPointArg(Instance, 1, out int X, out int Y);
+            Win32kDpi.ConvertPoint(ref X, ref Y, Win32kDpi.GetThreadContext(Instance), Parent.DpiContext);
+            Instance.SetRawSyscallReturn(ChildFromClientPoint(Instance, Parent, X, Y, Skip, GroupBoxLast));
+            return NTSTATUS.STATUS_SUCCESS;
+        }
+
+        private static ulong ChildFromClientPoint(BinaryEmulator Instance, WinWindow Parent, int X, int Y, uint Skip, bool GroupBoxLast)
+        {
+            bool Desktop = Instance.WinHelper.IsDesktopWindow(Parent.Hwnd);
+            if (Desktop)
+            {
+                if (!RectContains(Win32kDpi.GetScreenRect(Parent.DpiContext), X, Y))
+                    return 0;
+            }
+            else
+            {
+                GetClientRect(Instance, Parent, out int Left, out int Top, out int Width, out int Height);
+                if (X < 0 || Y < 0 || X >= Width || Y >= Height || !IsInShape(Parent, X + Left - Parent.X, Y + Top - Parent.Y))
+                    return 0;
+            }
+
+            // The list of top level windows ends with the one in front.
+            List<ulong> Children = Desktop ? Instance.WinHelper.TopLevelWindows : Parent.Children;
+            ulong GroupBox = 0;
+            for (int i = 0; i < Children.Count; i++)
+            {
+                WinWindow Child = Instance.WinHelper.GetWindow(Children[Desktop ? Children.Count - 1 - i : i]);
+                if (Child == null || Child.Destroyed || ((Skip & SkipInvisible) != 0 && !Child.Visible)
+                    || ((Skip & SkipDisabled) != 0 && (Child.Style & WindowStyleDisabled) != 0)
+                    || ((Skip & SkipTransparent) != 0 && (Child.ExStyle & WindowExStyleTransparent) != 0))
+                    continue;
+
+                if (!RectContains(MakeRect(Child.X, Child.Y, Child.Width, Child.Height), X, Y) || !IsInShape(Child, X - Child.X, Y - Child.Y))
+                    continue;
+
+                if (!GroupBoxLast || !IsGroupBox(Child))
+                    return Child.Hwnd;
+
+                GroupBox = Child.Hwnd;
+            }
+
+            return GroupBox != 0 ? GroupBox : Parent.Hwnd;
         }
 
         private static WinWindow TopLevelFromPoint(BinaryEmulator Instance, int X, int Y)
@@ -12181,7 +12240,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         private static ulong WindowTextLength(BinaryEmulator Instance, string Text, bool Ansi)
             => (ulong)(Ansi ? Instance.WinHelper.ToAnsiBytes(Text).Length : Text.Length);
 
-        private static ulong WriteWindowText(BinaryEmulator Instance, string Text, ulong BufferAddress, ulong CapacityCharacters, bool Ansi)
+        internal static ulong WriteWindowText(BinaryEmulator Instance, string Text, ulong BufferAddress, ulong CapacityCharacters, bool Ansi)
         {
             if (BufferAddress == 0 || CapacityCharacters == 0)
                 return 0;
