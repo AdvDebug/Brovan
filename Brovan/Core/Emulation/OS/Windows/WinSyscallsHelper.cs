@@ -305,6 +305,13 @@ namespace Brovan.Core.Emulation.OS.Windows
             return TryParkForSyscallRetry(-1, HostWork, SyncIo);
         }
 
+        internal NTSTATUS RunParked(Func<NTSTATUS> HostWork)
+        {
+            Task<NTSTATUS> Work = Task.Factory.StartNew(HostWork, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+            Work.ContinueWith(static (_, State) => ((WakeSignal)State!).Bump(), Emulator.WakeSignal, TaskContinuationOptions.ExecuteSynchronously);
+            return TryRetrySyscallWhenDone(Work) ? NTSTATUS.STATUS_PENDING : Work.Result;
+        }
+
         // Call it before any output, because a parked call starts again from the top.
         internal bool TryGetNetwork(out GuestNetworkSnapshot Snapshot, out NTSTATUS Parked)
         {

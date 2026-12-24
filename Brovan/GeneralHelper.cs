@@ -4231,6 +4231,26 @@ namespace Brovan
                     DropStaged(Aside);
             }
 
+            // The reference keeps the file open for the flush when its owner closes the handle first.
+            internal static Action TakeFlush(SafeFileHandle Held)
+            {
+                bool Referenced = false;
+                Held.DangerousAddRef(ref Referenced);
+                return () =>
+                {
+                    try
+                    {
+                        // The API refuses a handle that was closed, although the reference keeps its file open.
+                        using SafeFileHandle Borrowed = new SafeFileHandle(Held.DangerousGetHandle(), false);
+                        RandomAccess.FlushToDisk(Borrowed);
+                    }
+                    finally
+                    {
+                        Held.DangerousRelease();
+                    }
+                };
+            }
+
             /// <summary>
             /// Opens a host entry once to learn what it is, and returns the handle for a file or a directory. Unknown
             /// means the host cannot answer this way and the caller probes by path instead.

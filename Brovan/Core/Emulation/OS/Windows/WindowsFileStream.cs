@@ -703,22 +703,24 @@ namespace Brovan.Core.Emulation.OS.Windows
             }
         }
 
-        public override void Flush()
+        public override void Flush() => TakeFlush()?.Invoke();
+
+        internal Action? TakeFlush()
         {
             if (string.IsNullOrWhiteSpace(WriteHostPath))
-                return;
+                return null;
 
             lock (HandleLock)
             {
                 if (!HoldsWriteHandle)
                 {
                     if (!File.Exists(WriteHostPath))
-                        return;
+                        return null;
 
                     AcquireWriteHandle();
                 }
 
-                RandomAccess.FlushToDisk(CachedHandle);
+                return GeneralHelper.IO.TakeFlush(CachedHandle);
             }
         }
 
