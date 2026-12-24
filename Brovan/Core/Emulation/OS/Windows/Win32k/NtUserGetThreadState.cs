@@ -6,6 +6,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
     internal class NtUserGetThreadState : IWinSyscall
     {
         private const uint ThreadStateCaptureWindow = 0x2;
+        private const uint ThreadStateInputState = 0x5;
         private const uint ThreadStateMessageExtraInfo = 0x7;
         private const uint ThreadStateMessageTime = 0x9;
         private const uint ThreadStateWin32ThreadInfo = 0xE;
@@ -30,6 +31,14 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             if (Routine == ThreadStateCaptureWindow)
             {
                 Instance.SetRawSyscallReturn(Win32kHelper.GetCaptureOfThread(Instance, Instance.CurrentThread?.ThreadId ?? 0));
+                return NTSTATUS.STATUS_SUCCESS;
+            }
+
+            // NT answers for what is new since the last read. This also counts a key or a button that a read left behind.
+            if (Routine == ThreadStateInputState)
+            {
+                const uint Asked = Win32kHelper.QS_KEY | Win32kHelper.QS_MOUSEBUTTON;
+                Instance.SetBooleanSyscallReturn(Win32kHelper.GetQueuedWakeBits(Instance, Asked, Instance.CurrentThread?.ThreadId ?? 0) != 0);
                 return NTSTATUS.STATUS_SUCCESS;
             }
 

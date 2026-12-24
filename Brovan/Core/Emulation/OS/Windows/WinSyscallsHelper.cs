@@ -3685,6 +3685,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         private const ulong ClientFocusInfoFocusOffset = 0x20;
         private const ulong ClientFocusInfoActiveOffset = 0x28;
 
+        private const ulong ClientFocusInfoNewInputOffset = 0x04;
         private const ulong ClientFocusInfoWakeBitsOffset = 0x08;
         internal const uint QueueStatusRawInput = 0x0400;
         private const uint ClientThreadInfoSize = 0x40;
@@ -8446,6 +8447,8 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (Block == 0 || !WriteZeroMemory(Block, ClientFocusInfoSize))
                 return false;
 
+            // GetInputState answers no by itself while the bits of a key and of a button are clear, and asks the kernel otherwise.
+            Emulator._emulator.WriteMemory(Block + ClientFocusInfoNewInputOffset, Win32kHelper.QS_KEY | Win32kHelper.QS_MOUSEBUTTON, 4);
             State.ClientFocusInfo = Block;
             WriteWin32ClientInfoSlot(State, Win32ClientInfoFocusInfoSlot, Block);
             return true;

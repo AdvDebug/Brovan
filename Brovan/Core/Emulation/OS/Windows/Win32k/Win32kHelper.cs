@@ -5906,10 +5906,8 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
         private static void QueueNotificationMessage(Win32kState State, in Win32kMessage Notification)
         {
-            State.MessageQueue.Enqueue(Notification);
+            QueueMessage(State, Notification);
             State.QueuedNotifications++;
-            if (State.QueuedWakeBitsValid)
-                State.QueuedWakeBits |= GetQueuedMessageWakeBits(Notification);
         }
 
         private static int GetCallbackDepth(EmulatedThread Thread)
@@ -6131,10 +6129,9 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
             long Age = Math.Max(Environment.TickCount64 - Event.Tick, 0);
             uint Time = Event.Time != 0 ? Event.Time : unchecked(Instance.WinHelper.KuserSharedData.CurrentTickCount - (uint)Age);
-            State.MessageQueue.Enqueue(new Win32kMessage(Hwnd, Message, WParam, LParam, Time, State.CursorScreenX, State.CursorScreenY,
+            QueueMessage(State, new Win32kMessage(Hwnd, Message, WParam, LParam, Time, State.CursorScreenX, State.CursorScreenY,
                 IsInput: true, AsksHit: AsksHit, Serial: AsksHit ? ++State.LastInputSerial : 0, Outside: Event.Outside, ExtraInfo: Event.ExtraInfo));
             State.HasOutsideInput |= Event.Outside;
-            NoteQueuedMessage(State, Message);
             Instance.WakeSignal.Bump();
         }
 
@@ -6151,8 +6148,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                     if (Instance.WinHelper.GetWindow(TargetHwnd) == null)
                         continue;
 
-                    State.MessageQueue.Enqueue(new Win32kMessage(TargetHwnd, Message, WParam, LParam, Time, X, Y));
-                    NoteQueuedMessage(State, Message);
+                    QueueMessage(State, new Win32kMessage(TargetHwnd, Message, WParam, LParam, Time, X, Y));
                 }
 
                 Instance.WakeSignal.Bump();
@@ -6169,8 +6165,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             if (Message == WM_PAINT && IsQueued(State, Hwnd, WM_PAINT))
                 return true;
 
-            State.MessageQueue.Enqueue(new Win32kMessage(Hwnd, Message, WParam, LParam, Time, X, Y, TargetThreadId));
-            NoteQueuedMessage(State, Message);
+            QueueMessage(State, new Win32kMessage(Hwnd, Message, WParam, LParam, Time, X, Y, TargetThreadId));
             Instance.WakeSignal.Bump();
             return true;
         }
@@ -6186,10 +6181,11 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             return false;
         }
 
-        private static void NoteQueuedMessage(Win32kState State, uint Message)
+        private static void QueueMessage(Win32kState State, in Win32kMessage Message)
         {
+            State.MessageQueue.Enqueue(Message);
             if (State.QueuedWakeBitsValid)
-                State.QueuedWakeBits |= GetMessageWakeBits(Message);
+                State.QueuedWakeBits |= GetQueuedMessageWakeBits(Message);
         }
 
         internal static void PostQuitMessage(BinaryEmulator Instance, uint ExitCode)
@@ -7084,10 +7080,6 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
             switch (Message)
             {
-                case WM_PAINT:
-                    return QS_PAINT;
-                case WM_TIMER:
-                    return QS_TIMER;
                 case WM_INPUT:
                     return QS_RAWINPUT;
                 case WM_MOUSEMOVE:
@@ -11858,7 +11850,11 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         // Stands in for a sent message, so only a reader of sent messages gets it.
         private static uint GetQueuedMessageWakeBits(in Win32kMessage Message)
         {
-            return Message.Notification ? QS_SENDMESSAGE
+            if (Message.Notification)
+                return QS_SENDMESSAGE;
+
+            // NT: a post is a posted message, also when it names a key or a button.
+            return !Message.IsInputQueued ? QS_POSTMESSAGE
                 : GetMessageWakeBits(Message.IsInput && IsNonClientMouse(Message.Message) ? Message.Message + NonClientMouseDelta : Message.Message);
         }
 
