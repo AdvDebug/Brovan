@@ -863,6 +863,13 @@ namespace Brovan.Core.Emulation.OS.Windows
             }
         }
 
+        // Another process can have made the copy that this write goes to, so the length comes from the write handle.
+        internal long GetAppendOffset()
+        {
+            lock (HandleLock)
+                return RandomAccess.GetLength(AcquireWriteHandle());
+        }
+
         public void WriteAppend(byte[] buffer, int offset, int count)
         {
             ValidateBuffer(buffer, offset, count);
@@ -1244,7 +1251,12 @@ namespace Brovan.Core.Emulation.OS.Windows
                 throw new UnauthorizedAccessException("No Windows VFS write path is available.");
 
             if (File.Exists(WriteHostPath))
+            {
+                // Another process made it since the probe.
+                if (WriteProbeFoundNothing)
+                    DropStoreProbes();
                 return;
+            }
 
             if (Directory.Exists(WriteHostPath))
                 throw new UnauthorizedAccessException("The Windows VFS write path is a directory.");

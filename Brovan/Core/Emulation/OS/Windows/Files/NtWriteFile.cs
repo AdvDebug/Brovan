@@ -105,19 +105,38 @@ namespace Brovan.Core.Emulation.OS.Windows
             }
 
             CrossProcessLock Appends = null;
-            if (Offset == NtReadFile.FileWriteToEndOfFile)
-            {
-                Appends = FileObj.EnterAppend(Stream.WriteHostPath);
-                Offset = Stream.Length;
-            }
-
             try
             {
+                if (Offset == NtReadFile.FileWriteToEndOfFile)
+                {
+                    Appends = FileObj.EnterAppend(Stream.WriteHostPath);
+                    if (!TryGetAppendOffset(FileObj, Stream, Length, out Offset))
+                    {
+                        Instance.WinHelper.WriteIoStatusBlock(Instance, IoStatusBlockPtr, NTSTATUS.STATUS_ACCESS_DENIED, 0);
+                        return NTSTATUS.STATUS_ACCESS_DENIED;
+                    }
+                }
+
                 return WriteAt(Instance, FileHandle, FileObj, Stream, ApcRoutine, ApcContext, IoStatusBlockPtr, BufferPtr, Length, Offset, Key);
             }
             finally
             {
                 Appends?.Exit();
+            }
+        }
+
+        private static bool TryGetAppendOffset(WinFile FileObj, WindowsFileStream Stream, uint Length, out long Offset)
+        {
+            Offset = 0;
+            try
+            {
+                Offset = Length == 0 ? Stream.Length : Stream.GetAppendOffset();
+                return true;
+            }
+            catch (Exception Ex)
+            {
+                Utils.LogError($"[NtWriteFile] {FileObj.Path}: {Ex.Message}");
+                return false;
             }
         }
 
