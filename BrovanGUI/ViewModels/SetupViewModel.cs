@@ -209,7 +209,7 @@ namespace BrovanGUI.ViewModels
 
         private async Task BrowseBrovan()
         {
-            string? Picked = await Owner.Dialogs.PickFileAsync("Locate the Brovan emulator", BrovanHost.ExecutableName);
+            string? Picked = await Owner.Dialogs.PickFileAsync("Locate the Brovan emulator", "Brovan", BrovanHost.ExecutableName);
             if (Picked != null)
                 await Owner.SetBrovanPath(Picked);
         }
@@ -223,7 +223,7 @@ namespace BrovanGUI.ViewModels
             IsBusy = true;
             try
             {
-                Picked = await Owner.Dialogs.PickFileAsync("Choose a Windows 11 ISO", "*.iso", "*.wim", "*.esd");
+                Picked = await Owner.Dialogs.PickFileAsync("Choose a Windows 11 ISO", "Windows images", "*.iso", "*.wim", "*.esd");
             }
             finally
             {
