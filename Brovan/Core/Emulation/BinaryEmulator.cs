@@ -4345,7 +4345,6 @@ namespace Brovan.Core.Emulation
                         // The checks that end the run are one section under both locks, so no hand-back, host completion
                         // or handler on another worker falls between them.
                         int WaitMs = -1;
-                        bool RefreshClock = false;
                         using (EnterKernelLockScope())
                         using (SchedulerLock.EnterScope())
                         {
@@ -4380,7 +4379,6 @@ namespace Brovan.Core.Emulation
                                 if (Debug)
                                     TriggerDebugMessage($"scheduler: no runnable thread, waiting up to {SleepMs}ms");
                                 WaitMs = Math.Min(SleepMs, IdleWaitSliceMs);
-                                RefreshClock = true;
                             }
                             else
                             {
@@ -4388,7 +4386,6 @@ namespace Brovan.Core.Emulation
                                 if (Guest.AwaitsHostWork(this))
                                 {
                                     WaitMs = IdleWaitSliceMs;
-                                    RefreshClock = true;
                                 }
                                 else if (Debug)
                                     TriggerDebugMessage($"scheduler: no runnable thread and no pending wakeup total={_schedulerTotal} slices={_schedulerSlices}");
@@ -4400,8 +4397,7 @@ namespace Brovan.Core.Emulation
 
                         if (WaitMs > 0)
                             IdleWait(WaitMs, PassEpoch, PassHostEpoch);
-                        if (RefreshClock)
-                            Guest.RefreshGuestClock(this);
+                        Guest.RefreshGuestClock(this);
                         Self.WakeupScanRequired = true;
                         continue;
                     }
@@ -4427,6 +4423,7 @@ namespace Brovan.Core.Emulation
                             EnqueueMlfqThread(ImmaBeEmulatedOOO, ReadyQueues, InQueue, Levels, SchedulerTick);
                         }
                         IdleWait(SweepIntervalMs, PassEpoch, PassHostEpoch);
+                        Guest.RefreshGuestClock(this);
 
                         // Every processor may have been busy with a dispatched thread only for the moment of the bind,
                         // so the next attempt looks for a victim again.
