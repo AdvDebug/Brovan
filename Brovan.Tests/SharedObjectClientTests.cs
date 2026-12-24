@@ -93,14 +93,10 @@ namespace Brovan.Tests
         }
 
         [Fact]
-        public void PacketsAloneTickAsOftenAsAWaitLooksForALostHome()
+        public void OnlyWhatNoWordAnnouncesIsCheckedOften()
         {
-            int WaitTick = SharedObjectClient.CheckInterval(1);
-            int PacketTick = SharedObjectClient.CheckInterval(0);
-
-            Assert.Equal(50, WaitTick);
-            Assert.Equal(1000, PacketTick);
-            Assert.Equal(SessionPump.BackstopMilliseconds, PacketTick);
+            Assert.Equal(50, SharedObjectClient.CheckInterval(Urgent: true));
+            Assert.Equal(SessionPump.BackstopMilliseconds, SharedObjectClient.CheckInterval(Urgent: false));
         }
 
         [Fact]

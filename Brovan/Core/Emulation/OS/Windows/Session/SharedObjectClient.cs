@@ -175,12 +175,11 @@ namespace Brovan.Core.Emulation.OS.Windows
         private const int CallerBytes = 8;
         private const int CollectResults = 64;
 
-        // A lost ring costs a wait at most this long.
-        private const int CheckMilliseconds = 50;
+        // A home can be lost without a move of the result word.
+        private const int CheckMilliseconds = 1000;
 
-        // Packets alone need no such check, because a grant moves the result word, which every pass reads. Their tick backs
-        // that up and finds a home that was lost without a word, as often as a wait looks for one.
-        private const int PacketCheckMilliseconds = CheckMilliseconds * (int)ClaimEveryChecks;
+        // No word announces the latch of a kept result, a failed collect or a home that gave the role up.
+        private const int UrgentCheckMilliseconds = 50;
 
         // A home that is busy answers within a few scheduler passes. One that takes longer keeps the packets until its sweep,
         // and the exit goes on.
@@ -213,14 +212,12 @@ namespace Brovan.Core.Emulation.OS.Windows
         private static ulong _seenWord;
 
         // The last collect filled its answer and moved the cursor, so the home may hold more.
-        private static bool _resultsLeft;
+        private static volatile bool _resultsLeft;
 
         private static TaskCompletionSource? _collected;
         private static volatile bool _used;
-        private static long _nextCheck;
-        private static volatile int _checkEvery = PacketCheckMilliseconds;
-        private static uint _checks;
-        private const uint ClaimEveryChecks = 20;
+        private static volatile bool _collectFailed;
+        private static long _checkedAt;
         private static ulong _knownEpoch;
         private static readonly Dictionary<IHandleObject, SharedObjectCall> Closing = new Dictionary<IHandleObject, SharedObjectCall>();
 
@@ -837,16 +834,15 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         internal static bool HasWaits => _waitCount != 0;
 
-        private static void CountWaits()
-        {
-            _waitCount = Waits.Count + Packets.Count;
-            int Every = CheckInterval(Waits.Count);
-            if (Every < _checkEvery)
-                Volatile.Write(ref _nextCheck, Math.Min(Volatile.Read(ref _nextCheck), Environment.TickCount64 + Every));
-            _checkEvery = Every;
-        }
+        private static void CountWaits() => _waitCount = Waits.Count + Packets.Count;
 
-        internal static int CheckInterval(int WaitCount) => WaitCount != 0 ? CheckMilliseconds : PacketCheckMilliseconds;
+        internal static int CheckInterval(bool Urgent) => Urgent ? UrgentCheckMilliseconds : CheckMilliseconds;
+
+        private static bool HomeServes()
+            => SharedObjectHome.IsHome || (SharedObjectHome.TryReadHome(out _, out _, out uint State, out _) && State == SharedObjectHome.StateServing);
+
+        private static int CheckDelayMs
+            => HostWorkDelay.Until(Volatile.Read(ref _checkedAt) + CheckInterval(_kept != 0 || _collectFailed || !HomeServes()), HostWorkDelay.FineClock);
 
         internal static ulong NextPacketSequence() => ++_nextWaitSequence;
 
@@ -1011,7 +1007,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 if (HasNews())
                     return HostWorkDelay.Due;
 
-                return _waitCount != 0 ? HostWorkDelay.Until(Volatile.Read(ref _nextCheck), Environment.TickCount64) : HostWorkDelay.Quiet;
+                return _waitCount != 0 ? CheckDelayMs : HostWorkDelay.Quiet;
             }
         }
 
@@ -1030,15 +1026,15 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (_kept != 0 && RemoteGuestProcess.LatchCount != Volatile.Read(ref _seenLatches))
                 return true;
 
-            return !_collecting && (_applied > _acknowledged || SharedObjectHome.ResultWord(GuestSession.OwnSlot) != _seenWord);
+            return !_collecting && HomeHoldsResults(SharedObjectHome.ResultWord(GuestSession.OwnSlot));
         }
 
         // Runs under KernelLock.
         internal static void Pump(BinaryEmulator Instance)
         {
-            bool Ticked = _waitCount != 0 && Environment.TickCount64 >= Volatile.Read(ref _nextCheck);
-            Volatile.Write(ref _nextCheck, Environment.TickCount64 + _checkEvery);
-
+            bool Ticked = _waitCount != 0 && CheckDelayMs == HostWorkDelay.Due;
+            if (Ticked)
+                Volatile.Write(ref _checkedAt, HostWorkDelay.FineClock);
 
             if (_changesDue)
                 SendChanges(Instance);
@@ -1056,10 +1052,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 DropStale(Instance, Epoch);
 
             // Waits need a home to decide them. A home that ended without a word is found by the mailbox check in the claim.
-            // A wait pumps every tick and checks on every twentieth, and packets alone check on each of their ticks.
-            bool ClaimDue = Waits.Count != 0 ? ++_checks % ClaimEveryChecks == 0 : Ticked;
-            if (_waitCount != 0 && !SharedObjectHome.IsHome
-                && (ClaimDue || (SharedObjectHome.TryReadHome(out _, out _, out uint HomeState, out _) && HomeState != SharedObjectHome.StateServing)))
+            if (_waitCount != 0 && !SharedObjectHome.IsHome && (Ticked || !HomeServes()))
                 SharedObjectHome.TryClaim(Instance);
 
             if (_processWaits != 0 && SessionMoved(out ulong SessionEpoch, out long HostExits))
@@ -1069,15 +1062,16 @@ namespace Brovan.Core.Emulation.OS.Windows
                 RemoteCalls.Post(Instance, new SharedObjectCall(SessionOperation.ObjectRescan, 0, 0, Request(Instance, 0, out _), 0, Ignore));
             }
 
-            // The word differs from the last answer's while the home holds a result that the answer did not bring. Before the
-            // home knows this process, the word is an earlier member's of the slot, and the first answer replaces it. Each
-            // tick asks too.
+            // Each tick asks too. A collect tells the home what the ones before it applied, so the last one waits for the next.
             ulong Word = SharedObjectHome.ResultWord(GuestSession.OwnSlot);
-            if (_collecting || (_applied <= _acknowledged && Word == _seenWord && !Ticked))
+            if (_collecting || (!HomeHoldsResults(Word) && !Ticked))
                 return;
 
             Collect(Instance, Word);
         }
+
+        // The word names the last result of the home, also when an answer was full before it.
+        private static bool HomeHoldsResults(ulong Word) => _resultsLeft || Word != _seenWord;
 
         private static void Collect(BinaryEmulator Instance, ulong Word)
         {
@@ -1092,6 +1086,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                     // The home's word for this answer. The word read at the post can be an earlier member's of the slot, and
                     // it stands only for a collect that failed, so the next one waits for a change or a tick.
                     _seenWord = Status == NTSTATUS.STATUS_SUCCESS ? Answered : Word;
+                    _collectFailed = Status != NTSTATUS.STATUS_SUCCESS;
                     if (Status == NTSTATUS.STATUS_SUCCESS)
                     {
                         _acknowledged = Math.Max(_acknowledged, Sent);
@@ -1126,7 +1121,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             while (true)
             {
                 ulong Word = SharedObjectHome.ResultWord(GuestSession.OwnSlot);
-                if (!_resultsLeft && Word == _seenWord)
+                if (!HomeHoldsResults(Word))
                     return false;
 
                 if (_collecting)
