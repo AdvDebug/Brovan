@@ -615,6 +615,12 @@ namespace Brovan.Core.Helpers.WindowsImage
                 System.IO.Directory.Move(Aside, Live);
         }
 
+        public static bool IsImportUnfinished(string BaseDirectory)
+        {
+            string Root = Path.Combine(BaseDirectory, SystemRootDirectory);
+            return System.IO.Directory.Exists(Root) && !File.Exists(Path.Combine(Root, LayoutFileName));
+        }
+
         public static bool IsRegistrySwapInterrupted(string BaseDirectory)
         {
             (string Live, _, string Aside) = RegistryDirectories(BaseDirectory);

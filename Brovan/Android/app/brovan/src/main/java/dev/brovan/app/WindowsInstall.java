@@ -29,7 +29,12 @@ final class WindowsInstall {
     }
 
     static boolean filesPresent(Context context) {
-        return new File(context.getFilesDir(), "WindowsLibs").isDirectory();
+        File files = context.getFilesDir();
+        File systemRoot = new File(files, "SystemRoot");
+
+        // An import writes SystemRoot/layout last.
+        return new File(files, "WindowsLibs").isDirectory()
+                && (!systemRoot.exists() || new File(systemRoot, "layout").exists());
     }
 
     static boolean runtimesPresent(Context context) {

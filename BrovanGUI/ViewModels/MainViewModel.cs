@@ -865,7 +865,7 @@ namespace BrovanGUI.ViewModels
                     return;
             }
 
-            if (Setup.NeedsSystemFiles && !BrovanHost.IsLinuxProgram(Profile.Executable))
+            if (Setup.HostIsLinux && !BrovanHost.IsLinuxProgram(Profile.Executable))
             {
                 Setup.Refresh();
                 if (Setup.NeedsSystemFiles && (!await InstallSystemFiles(Profile) || !CanLaunch(Profile)))

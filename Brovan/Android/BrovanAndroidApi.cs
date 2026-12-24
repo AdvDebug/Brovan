@@ -525,7 +525,7 @@ namespace Brovan.Android
             if (Core.BinaryFile.GetBinaryFormat(path) == BinaryHelpers.BinaryFormat.ELF)
                 return StatusOk;
 
-            if (!Directory.Exists(GeneralHelper.WindowsLibsPath))
+            if (!Directory.Exists(GeneralHelper.WindowsLibsPath) || WindowsImageImporter.IsImportUnfinished(AppContext.BaseDirectory))
                 return StatusMissingWindowsLibs;
 
             if (!Directory.Exists(Path.Combine(AppContext.BaseDirectory, WindowsImageImporter.RegistryDirectory)))

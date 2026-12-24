@@ -50,10 +50,15 @@ namespace BrovanGUI.Models
             {
                 string Directory = Path.GetDirectoryName(Executable) ?? string.Empty;
                 State.Directory = Directory;
-                State.SystemFiles = File.Exists(Path.Combine(Directory, "WindowsLibs", "ntdll.dll"));
                 State.Runtimes = File.Exists(Path.Combine(Directory, "WindowsLibs", "msvcp140.dll"));
                 State.Registry = File.Exists(Path.Combine(Directory, "WinReg", "SYSTEM"))
                     && File.Exists(Path.Combine(Directory, "WinReg", "SOFTWARE"));
+
+                // Only an import makes SystemRoot, and it writes the layout file last.
+                string SystemRoot = Path.Combine(Directory, "SystemRoot");
+                State.SystemFiles = File.Exists(Path.Combine(Directory, "WindowsLibs", "ntdll.dll"))
+                    && (State.HostIsWindows || State.Registry)
+                    && (!System.IO.Directory.Exists(SystemRoot) || File.Exists(Path.Combine(SystemRoot, "layout")));
 
                 string VersionFile = Path.Combine(Directory, "dxvk.version");
                 if (File.Exists(VersionFile))

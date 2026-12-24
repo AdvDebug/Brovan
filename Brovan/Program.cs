@@ -579,6 +579,12 @@ namespace Brovan
                 return false;
             }
 
+            if (!IsWindows && WindowsImageImporter.IsImportUnfinished(AppContext.BaseDirectory))
+            {
+                PrintFatal("[-] A Windows import has not finished, so some system files are missing. Wait for it, or run Brovan with --install-windows again.");
+                return false;
+            }
+
             // Prefer the map from the imported apisetschema.dll over anything else
             bool ApiSetMapReady = false;
             if (!File.Exists(BinaryEmulator.ApiSetMapPath) || File.GetLastWriteTimeUtc(Path.Combine(WindowsLibsPath, "apisetschema.dll")) > File.GetLastWriteTimeUtc(BinaryEmulator.ApiSetMapPath))
