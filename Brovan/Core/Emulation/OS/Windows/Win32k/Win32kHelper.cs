@@ -3119,20 +3119,64 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 return false;
 
             AlignBox(Align, TextWidth, TextHeight, Ascent, ref X, ref Y);
-            int Count = TextWidth * TextHeight;
+
+            // NT: a glyph can reach beyond the box of its text, as the end of a slanted one does.
+            int Margin = TextHeight / 2;
+            int Width = TextWidth + 2 * Margin;
+            if (!IsBlitExtentValid(Width, TextHeight))
+                return false;
+
+            X -= Margin;
+            int Count = Width * TextHeight;
             uint[] Rented = RentGuiPixels(Count, out bool Pooled);
             try
             {
                 Span<uint> Pixels = Rented.AsSpan(0, Count);
-                return TryReadBitmapBlock(Instance, Bitmap, X, Y, TextWidth, TextHeight, Pixels)
-                    && Instance.WinHelper.RasterizeText(Font, Text, Pixels, TextWidth, TextHeight, 0, 0, TextColor, BackColor, Opaque, Options)
-                    && TryBlitBlockIntoBitmap(Instance, Bitmap, X, Y, TextWidth, TextHeight, Pixels, TextWidth, TextHeight, SrcCopyRop, 0, Clip);
+                uint Back = HostColor.FromColorRef(BackColor);
+                if (Opaque)
+                    Pixels.Fill(Back);
+                else if (!TryReadBitmapBlock(Instance, Bitmap, X, Y, Width, TextHeight, Pixels))
+                    return false;
+
+                if (!Instance.WinHelper.RasterizeText(Font, Text, Pixels, Width, TextHeight, Margin, 0, TextColor, BackColor, Opaque, Options))
+                    return false;
+
+                if (Opaque)
+                {
+                    X += CutToBackground(Pixels, Margin, TextWidth, TextHeight, Back, out int Shown);
+                    Width = Shown;
+                }
+
+                return TryBlitBlockIntoBitmap(Instance, Bitmap, X, Y, Width, TextHeight, Pixels, Width, TextHeight, SrcCopyRop, 0, Clip);
             }
             finally
             {
                 if (Pooled)
                     ArrayPool<uint>.Shared.Return(Rented);
             }
+        }
+
+        // NT: the background of opaque text covers the box of the text and all of each glyph.
+        private static int CutToBackground(Span<uint> Pixels, int Margin, int TextWidth, int Height, uint Back, out int Shown)
+        {
+            int Width = TextWidth + 2 * Margin;
+            int Left = Margin;
+            int Right = Margin + TextWidth;
+            for (int Row = 0; Row < Height; Row++)
+            {
+                Span<uint> Line = Pixels.Slice(Row * Width, Width);
+                int First = Line[..Left].IndexOfAnyExcept(Back);
+                if (First >= 0)
+                    Left = First;
+
+                Right += Line[Right..].LastIndexOfAnyExcept(Back) + 1;
+            }
+
+            Shown = Right - Left;
+            for (int Row = 0; Row < Height; Row++)
+                Pixels.Slice(Row * Width + Left, Shown).CopyTo(Pixels[(Row * Shown)..]);
+
+            return Left;
         }
 
         private static bool TryMeasureDcText(BinaryEmulator Instance, IntPtr Font, string Text, uint Options, uint Align,
