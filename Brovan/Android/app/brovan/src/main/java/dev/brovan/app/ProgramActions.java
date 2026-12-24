@@ -19,6 +19,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.ExecutorService;
+import java.util.function.Consumer;
 
 final class ProgramActions {
 
@@ -30,6 +31,7 @@ final class ProgramActions {
 
     private static final String SHORTCUT_PREFIX = "program-";
     private static final int LOW_MEMORY_MEDIUM = 2;
+    private static final long RETRY_OFFER_MILLIS = 10 * 60 * 1000;
 
     private final AppCompatActivity activity;
     private final Library library;
@@ -76,13 +78,32 @@ final class ProgramActions {
                 continue;
             }
             try {
-                library.clearLowMemoryExit(program.id());
+                library.clearRunMark(program.id(), Library.KEY_LOW_MEMORY_EXIT);
             } catch (IOException failure) {
                 host.message(failure.getMessage());
                 return;
             }
             stepUpForMemory(program, new ProgramSettings(library, program, settings));
             return;
+        }
+    }
+
+    void offerRetry(List<Program> programs, Consumer<Program> launch) {
+        for (Program program : programs) {
+            long failed = program.newFailure();
+            if (failed == 0) {
+                continue;
+            }
+            try {
+                library.clearRunMark(program.id(), Library.KEY_NEW_FAILURE);
+            } catch (IOException failure) {
+                host.message(failure.getMessage());
+                return;
+            }
+            if (System.currentTimeMillis() - failed < RETRY_OFFER_MILLIS) {
+                new RunsSheet(activity, worker, program).offerRetry(() -> launch.accept(program));
+                return;
+            }
         }
     }
 

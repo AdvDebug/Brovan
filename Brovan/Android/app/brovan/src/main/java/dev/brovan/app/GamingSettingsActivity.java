@@ -175,6 +175,8 @@ public class GamingSettingsActivity extends AppCompatActivity {
             });
             chips.addView(chip);
         }
+        toggle(list, R.string.companion_show, R.string.companion_show_summary, settings.companion(),
+                settings::setCompanion);
     }
 
     private void showAccounts() {

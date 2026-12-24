@@ -7,6 +7,7 @@ import android.content.Context;
 import android.database.Cursor;
 import android.net.Uri;
 import android.os.Build;
+import android.os.SystemClock;
 import android.os.Environment;
 import android.os.storage.StorageManager;
 import android.os.storage.StorageVolume;
@@ -1251,12 +1252,16 @@ final class Library {
             }
             run.setProperty("running", "false");
             run.setProperty("failure", failure == null ? "" : failure);
+            if (failure != null) {
+                run.setProperty(KEY_NEW_FAILURE, Long.toString(System.currentTimeMillis()));
+            }
             write(runRecord(id), run);
             return null;
         });
     }
 
     static final String KEY_LOW_MEMORY_EXIT = "low_memory_exit";
+    static final String KEY_NEW_FAILURE = "new_failure";
 
     static ApplicationExitInfo exitInfo(Context context, int pid, long since) {
         ActivityManager manager = context.getSystemService(ActivityManager.class);
@@ -1321,6 +1326,10 @@ final class Library {
                     if (exit != null && exit.getReason() == ApplicationExitInfo.REASON_LOW_MEMORY
                             && exit.getImportance() <= ActivityManager.RunningAppProcessInfo.IMPORTANCE_VISIBLE) {
                         run.setProperty(KEY_LOW_MEMORY_EXIT, "true");
+                    } else if (exit != null) {
+                        run.setProperty(KEY_NEW_FAILURE, Long.toString(exit.getTimestamp()));
+                    } else if (parseLong(run.getProperty("started")) > System.currentTimeMillis() - SystemClock.elapsedRealtime()) {
+                        run.setProperty(KEY_NEW_FAILURE, Long.toString(System.currentTimeMillis()));
                     }
                     write(runRecord(program.id()), run);
                 }
@@ -1329,10 +1338,10 @@ final class Library {
         });
     }
 
-    void clearLowMemoryExit(String id) throws IOException {
+    void clearRunMark(String id, String key) throws IOException {
         locked(() -> {
             Properties run = readRun(id);
-            if (run.remove(KEY_LOW_MEMORY_EXIT) != null) {
+            if (run.remove(key) != null) {
                 write(runRecord(id), run);
             }
             return null;

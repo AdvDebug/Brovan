@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+    <item android:left="2dp" android:right="2dp" android:bottom="4dp">
+        <color android:color="@color/speech_edge" />
+    </item>
+    <item android:top="2dp" android:bottom="6dp">
+        <color android:color="@color/speech_edge" />
+    </item>
+    <item android:left="2dp" android:top="2dp" android:right="2dp" android:bottom="6dp">
+        <color android:color="@color/speech_fill" />
+    </item>
+    <item android:width="6dp" android:height="2dp" android:bottom="2dp" android:gravity="bottom|left" android:left="24dp">
+        <color android:color="@color/speech_edge" />
+    </item>
+    <item android:width="2dp" android:height="2dp" android:gravity="bottom|left" android:left="26dp">
+        <color android:color="@color/speech_edge" />
+    </item>
+</layer-list>

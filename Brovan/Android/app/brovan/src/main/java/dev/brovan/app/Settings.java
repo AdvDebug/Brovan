@@ -53,6 +53,7 @@ final class Settings {
     private static final String KEY_DISPLAY_SCALE = "display_scale";
     private static final String KEY_SUSTAINED = "sustained";
     private static final String KEY_SHOW_FPS = "show_fps";
+    private static final String KEY_COMPANION = "companion";
     private static final String KEY_RUMBLE = "rumble";
     private static final String KEY_SETUP_DISMISSED = "setup_dismissed";
     private static final String KEY_CONTROL_LAYOUT = "control_layout";
@@ -248,6 +249,14 @@ final class Settings {
 
     void setSustainedPerformance(boolean value) {
         preferences.edit().putBoolean(KEY_SUSTAINED, value).apply();
+    }
+
+    boolean companion() {
+        return preferences.getBoolean(KEY_COMPANION, true);
+    }
+
+    void setCompanion(boolean value) {
+        preferences.edit().putBoolean(KEY_COMPANION, value).apply();
     }
 
     boolean showFps() {

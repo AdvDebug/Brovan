@@ -18,7 +18,9 @@ import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import androidx.appcompat.app.AppCompatActivity;
 import androidx.core.content.FileProvider;
+import androidx.lifecycle.Lifecycle;
 
 import dev.brovan.BrovanNative;
 
@@ -40,25 +42,97 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.Executor;
+import java.util.function.BiConsumer;
 
 final class RunsSheet {
 
     private static final int LOG_PART_BYTES = 32 * 1024;
     private static final String REPORTS_DIRECTORY = "reports";
 
-    private final Activity activity;
+    private final AppCompatActivity activity;
     private final Executor worker;
     private final Program program;
     private final List<JSONObject> runs = new ArrayList<>();
     private View body;
 
-    RunsSheet(Activity activity, Executor worker, Program program) {
+    RunsSheet(AppCompatActivity activity, Executor worker, Program program) {
         this.activity = activity;
         this.worker = worker;
         this.program = program;
     }
 
     void show() {
+        load(this::present);
+    }
+
+    void offerRetry(Runnable retry) {
+        load((found, readable) -> {
+            if (!activity.getLifecycle().getCurrentState().isAtLeast(Lifecycle.State.RESUMED) || found.isEmpty()
+                    || !stoppedByItself(found.get(0))) {
+                return;
+            }
+
+            JSONObject run = found.get(0);
+            JSONObject outcome = run.optJSONObject("outcome");
+            BottomSheetDialog sheet = new BottomSheetDialog(activity);
+            View crash = LayoutInflater.from(sheet.getContext()).inflate(R.layout.sheet_crash, null, false);
+            CompanionView companion = crash.findViewById(R.id.crash_companion);
+            companion.show(CompanionView.REPAIRING);
+            companion.setVisibility(new Settings(activity).companion() ? View.VISIBLE : View.GONE);
+            ((TextView) crash.findViewById(R.id.crash_title)).setText(activity.getString(R.string.crash_title, program.name()));
+            ((TextView) crash.findViewById(R.id.crash_reason)).setText(reason(run, outcome));
+            crash.findViewById(R.id.crash_details).setOnClickListener(button -> {
+                sheet.dismiss();
+                show();
+            });
+            crash.findViewById(R.id.crash_retry).setOnClickListener(button -> {
+                sheet.dismiss();
+                retry.run();
+            });
+            sheet.setContentView(crash);
+            sheet.getBehavior().setState(BottomSheetBehavior.STATE_EXPANDED);
+            sheet.getBehavior().setSkipCollapsed(true);
+            sheet.show();
+            crash.findViewById(R.id.crash_retry).requestFocus();
+        });
+    }
+
+    private String reason(JSONObject run, JSONObject outcome) {
+        String text = phrase(run, outcome, false);
+        int offset = text.indexOf("+0x");
+        if (offset >= 0) {
+            text = text.substring(0, offset);
+        }
+        if (!text.endsWith(".")) {
+            text += ".";
+        }
+        boolean missing = outcome != null && outcome.optString("name").equals("STATUS_DLL_NOT_FOUND");
+        return missing && !WindowsInstall.runtimesPresent(activity)
+                ? text + " " + activity.getString(R.string.crash_runtimes) : text;
+    }
+
+    // A program chooses its own exit code. An NTSTATUS error, an exception code such as 0xE0434352 or a signal is not its choice.
+    private boolean stoppedByItself(JSONObject run) {
+        JSONObject outcome = run.optJSONObject("outcome");
+        if (outcome == null) {
+            if (run.optBoolean("running")) {
+                return false;
+            }
+            ApplicationExitInfo info = Library.exitInfo(activity, run.optInt("rootPid"), startedMillis(run));
+            return info == null || info.getReason() == ApplicationExitInfo.REASON_CRASH
+                    || info.getReason() == ApplicationExitInfo.REASON_CRASH_NATIVE
+                    || info.getReason() == ApplicationExitInfo.REASON_ANR
+                    || info.getReason() == ApplicationExitInfo.REASON_SIGNALED;
+        }
+
+        String name = outcome.optString("name");
+        String status = outcome.optString("status");
+        return !outcome.optBoolean("clean") && !name.equals("STATUS_CONTROL_C_EXIT")
+                && (!outcome.optString("kind").equals("guest-exit") || name.startsWith("signal ")
+                || status.startsWith("0xC") || status.startsWith("0xE") || name.equals("STATUS_BREAKPOINT"));
+    }
+
+    private void load(BiConsumer<List<JSONObject>, Boolean> loaded) {
         String base = activity.getFilesDir().getAbsolutePath();
         worker.execute(() -> {
             String json = BrovanNative.listRuns(base);
@@ -83,7 +157,7 @@ final class RunsSheet {
                 }
             }
             boolean listed = readable;
-            activity.runOnUiThread(() -> present(found, listed));
+            activity.runOnUiThread(() -> loaded.accept(found, listed));
         });
     }
 

@@ -19,6 +19,14 @@
                     <TextView style="@style/SettingsChoiceLabel" android:text="@string/library_style" />
                     <TextView android:id="@+id/library_style" style="@style/SettingsChoiceValue" />
                 </LinearLayout>
+                <LinearLayout style="@style/SettingsSwitchRow">
+                    <LinearLayout style="@style/SettingsSwitchText">
+                        <TextView style="@style/SettingsRowTitle" android:text="@string/companion_show" />
+                        <TextView style="@style/SettingsRowSummary" android:text="@string/companion_show_summary" />
+                    </LinearLayout>
+                    <com.google.android.material.materialswitch.MaterialSwitch android:id="@+id/companion"
+                        style="@style/SettingsSwitch" android:contentDescription="@string/companion_show" />
+                </LinearLayout>
             </LinearLayout>
         </com.google.android.material.card.MaterialCardView>
 

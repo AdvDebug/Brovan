@@ -192,6 +192,13 @@
             android:paddingEnd="48dp"
             android:visibility="gone">
 
+            <dev.brovan.app.CompanionView
+                android:id="@+id/gaming_empty_companion"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginBottom="14dp"
+                android:visibility="gone" />
+
             <TextView
                 android:id="@+id/gaming_empty_title"
                 android:layout_width="wrap_content"

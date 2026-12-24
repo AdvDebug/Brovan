@@ -437,6 +437,7 @@ public class SetupActivity extends AppCompatActivity {
 
     private void startWork(MaterialButton action, LinearProgressIndicator bar, TextView detail, int messageId) {
         busy(true);
+        showCompanion(settings.companion());
         action.setEnabled(false);
         bar.setIndeterminate(true);
         reveal(bar);
@@ -450,10 +451,17 @@ public class SetupActivity extends AppCompatActivity {
         boolean ok = status == BrovanNative.STATUS_OK;
 
         busy(false);
+        showCompanion(false);
         action.setEnabled(true);
         bar.setVisibility(View.GONE);
         detail.setText(ok ? getString(doneId) : getString(R.string.windows_failed));
         detail.setTextColor(color(ok ? R.color.log_ok : R.color.log_error));
+    }
+
+    private void showCompanion(boolean shown) {
+        page.findViewById(R.id.page_companion).setVisibility(shown ? View.VISIBLE : View.GONE);
+        page.findViewById(R.id.page_art_base).setVisibility(shown ? View.INVISIBLE : View.VISIBLE);
+        page.findViewById(R.id.page_art).setVisibility(shown ? View.INVISIBLE : View.VISIBLE);
     }
 
     private void advance(LinearProgressIndicator bar, long done, long total) {

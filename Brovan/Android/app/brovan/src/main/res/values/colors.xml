@@ -41,4 +41,7 @@
     <color name="storage_needed">#FF1D9E75</color>
     <color name="storage_unknown">#FF878787</color>
     <color name="storage_track">#FF2A2A2E</color>
+    <color name="speech_fill">#FF141C38</color>
+    <color name="speech_edge">#FF7F8FD6</color>
+    <color name="speech_text">#FFEEF1F8</color>
 </resources>

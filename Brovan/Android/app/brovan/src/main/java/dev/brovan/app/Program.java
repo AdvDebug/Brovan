@@ -55,6 +55,8 @@ public final class Program {
     public String workingDirectory() { return values.getProperty(Library.KEY_WORKING_DIRECTORY, ""); }
     public String lastFailure() { return run.getProperty("failure", ""); }
 
+    long newFailure() { return Library.parseLong(run.getProperty(Library.KEY_NEW_FAILURE)); }
+
     boolean lowMemoryExit() { return Boolean.parseBoolean(run.getProperty(Library.KEY_LOW_MEMORY_EXIT)); }
 
     long lastStarted() { return Library.parseLong(run.getProperty("started")); }

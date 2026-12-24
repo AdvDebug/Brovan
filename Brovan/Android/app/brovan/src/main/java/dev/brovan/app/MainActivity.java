@@ -129,6 +129,8 @@ public class MainActivity extends AppCompatActivity {
     private TextView libraryCount;
     private ImageButton libraryLayout;
     private View emptyState;
+    private View emptyCompanion;
+    private View emptyAdd;
     private Uri selectedIso;
     private TextView isoLabel;
     private View isoImport;
@@ -739,6 +741,11 @@ public class MainActivity extends AppCompatActivity {
         emptyState = view.findViewById(R.id.empty);
         emptyTitle = view.findViewById(R.id.empty_title);
         emptyBody = view.findViewById(R.id.empty_body);
+        emptyCompanion = view.findViewById(R.id.empty_companion);
+        emptyAdd = view.findViewById(R.id.empty_add);
+        emptyAdd.setOnClickListener(button -> programImport.show());
+        emptyCompanion.setOnClickListener(button -> programImport.show());
+        ((CompanionView) view.findViewById(R.id.empty_companion_view)).show(CompanionView.WAITING);
         libraryCount = view.findViewById(R.id.list_count);
         libraryLayout = view.findViewById(R.id.library_layout);
         libraryLayout.setVisibility(View.VISIBLE);
@@ -1240,6 +1247,7 @@ public class MainActivity extends AppCompatActivity {
             List<Program> programs = library.list();
             adapter.submit(programs);
             actions.offerLowMemory(programs);
+            actions.offerRetry(programs, this::launch);
             libraryCount.setText(getResources().getQuantityString(R.plurals.library_count, programs.size(),
                     programs.size()));
             showEmptyState();
@@ -1257,6 +1265,8 @@ public class MainActivity extends AppCompatActivity {
         }
 
         boolean nothingImported = adapter.isLibraryEmpty();
+        emptyAdd.setVisibility(nothingImported ? View.VISIBLE : View.GONE);
+        emptyCompanion.setVisibility(nothingImported && settings.companion() ? View.VISIBLE : View.GONE);
         emptyTitle.setText(nothingImported ? R.string.library_empty_title : R.string.library_search_empty_title);
         emptyBody.setText(nothingImported ? R.string.library_empty_body : R.string.library_search_empty_body);
     }
@@ -1482,6 +1492,10 @@ public class MainActivity extends AppCompatActivity {
         TextView style = view.findViewById(R.id.library_style);
         style.setText(ProgramAdapter.Style.of(settings.libraryStyle()).labelId());
         ((View) style.getParent()).setOnClickListener(button -> showStyles());
+        bindSwitch(view, R.id.companion, settings.companion(), shown -> {
+            settings.setCompanion(shown);
+            showEmptyState();
+        });
 
         LinearLayout roles = view.findViewById(R.id.theme_roles);
         Palette.Role[] all = Palette.Role.values();

@@ -102,6 +102,7 @@ public class GamingActivity extends AppCompatActivity implements InputManager.In
     private StoreGameAdapter epicAdapter;
     private TextView[] tabs;
     private TextView emptyNote;
+    private CompanionView emptyCompanion;
     private int tab = TAB_ALL;
     private boolean epicLoading;
     private boolean epicRefreshPending;
@@ -179,6 +180,8 @@ public class GamingActivity extends AppCompatActivity implements InputManager.In
         search = findViewById(R.id.gaming_search);
         games = findViewById(R.id.gaming_games);
         emptyNote = findViewById(R.id.gaming_empty_note);
+        emptyCompanion = findViewById(R.id.gaming_empty_companion);
+        emptyCompanion.show(CompanionView.WAITING);
         tabs = new TextView[]{findViewById(R.id.gaming_tab_all), findViewById(R.id.gaming_tab_epic)};
         for (int i = 0; i < tabs.length; i++) {
             int index = i;
@@ -506,6 +509,7 @@ public class GamingActivity extends AppCompatActivity implements InputManager.In
         if (fullRefresh) {
             epicAdapter.installed(new HashSet<>(epicInstalled.keySet()));
             actions.offerLowMemory(shown);
+            actions.offerRetry(programs, this::launch);
         }
     }
 
@@ -607,6 +611,8 @@ public class GamingActivity extends AppCompatActivity implements InputManager.In
         boolean none = shown == 0;
         empty.setVisibility(none ? View.VISIBLE : View.GONE);
         emptyNote.setVisibility(View.GONE);
+        boolean waiting = none && tab != TAB_EPIC && adapter.isLibraryEmpty() && settings.companion();
+        emptyCompanion.setVisibility(waiting ? View.VISIBLE : View.GONE);
         if (!none) {
             return;
         }

@@ -80,6 +80,16 @@
     <string name="library_empty_title">No programs yet</string>
     <string name="library_empty_body">Add the folder that contains a Windows program and all its files. Brovan copies the folder into its own storage.</string>
     <string name="library_add_title">Add a program</string>
+    <string name="companion_show">Show the little robot</string>
+    <string name="companion_show_summary">He shows up in an empty library, while Setup installs something and after a crash. Never while a program runs.</string>
+    <string name="companion_ask">Got a game for me?</string>
+    <string name="companion_playing">BB plays a game</string>
+    <string name="companion_waiting">BB waits for a game</string>
+    <string name="companion_repairing">BB repairs his television</string>
+    <string name="crash_title">%1$s stopped by itself</string>
+    <string name="crash_runtimes">Installing the Visual C++ runtimes in Settings usually fixes that.</string>
+    <string name="crash_retry">Try again</string>
+    <string name="crash_details">Details</string>
     <string name="library_add">Add</string>
     <plurals name="library_count">
         <item quantity="one">%d program</item>

@@ -11,7 +11,14 @@
         style="@style/SetupColumn">
 
         <FrameLayout style="@style/SetupArt">
+            <dev.brovan.app.CompanionView
+                android:id="@+id/page_companion"
+                android:layout_width="match_parent"
+                android:layout_height="match_parent"
+                android:visibility="gone" />
+
             <ImageView
+                android:id="@+id/page_art_base"
                 style="@style/SetupArtLayer"
                 android:src="@drawable/art_graphics"
                 app:tint="@color/text_secondary" />
