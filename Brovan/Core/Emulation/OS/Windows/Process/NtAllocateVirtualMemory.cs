@@ -305,14 +305,43 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (Process.Remote == null)
                 return NTSTATUS.STATUS_INVALID_CID;
 
-            NTSTATUS RemoteStatus = Process.Remote.AllocateMemory(BaseAddress, RegionSize, AllocationType, Protect, Requirements, out ulong GrantedBase, out ulong GrantedSize);
-            if (RemoteStatus != NTSTATUS.STATUS_SUCCESS)
-                return RemoteStatus;
+            byte[] Input = new byte[32];
+            BinaryPrimitives.WriteUInt32LittleEndian(Input, AllocationType);
+            BinaryPrimitives.WriteUInt32LittleEndian(Input.AsSpan(4), Protect);
+            BinaryPrimitives.WriteUInt64LittleEndian(Input.AsSpan(8), Requirements.Lowest);
+            BinaryPrimitives.WriteUInt64LittleEndian(Input.AsSpan(16), Requirements.Highest);
+            BinaryPrimitives.WriteUInt64LittleEndian(Input.AsSpan(24), Requirements.Alignment);
+            return RemoteCalls.Start(Instance, new RemoteAllocation(Process.Remote, BaseAddress, RegionSize, Input, BaseAddressPtr, RegionSizePtr, OutputWidth));
+        }
 
-            if ((Instance.Settings.Flags & LogFlags.Syscall) != 0)
-                Instance.TriggerEventMessage($"[+] Allocated 0x{GrantedSize:X} bytes in process \"{Process.Name}\" at 0x{GrantedBase:X}.", LogFlags.Syscall);
+        // NT finishes the call of a thread that is ended in it, so the memory stays when the caller is gone.
+        private sealed class RemoteAllocation : RemoteCall
+        {
+            private readonly ulong BaseAddressPtr;
+            private readonly ulong RegionSizePtr;
+            private readonly uint OutputWidth;
 
-            return WriteOutputs(Instance, BaseAddressPtr, RegionSizePtr, GrantedBase, GrantedSize, OutputWidth);
+            internal RemoteAllocation(RemoteGuestProcess Target, ulong BaseAddress, ulong RegionSize, byte[] Input, ulong BaseAddressPtr, ulong RegionSizePtr,
+                uint OutputWidth)
+                : base(Target, SessionOperation.AllocateMemory, BaseAddress, RegionSize, Input, 8)
+            {
+                this.BaseAddressPtr = BaseAddressPtr;
+                this.RegionSizePtr = RegionSizePtr;
+                this.OutputWidth = OutputWidth;
+            }
+
+            internal override NTSTATUS ExitedStatus => NTSTATUS.STATUS_PROCESS_IS_TERMINATING;
+
+            internal override NTSTATUS Ended(BinaryEmulator Instance, MailboxOutcome Outcome, NTSTATUS Status, ulong Result, ReadOnlySpan<byte> Answer)
+            {
+                NTSTATUS Final = StatusOf(Outcome, Status);
+                if (Final != NTSTATUS.STATUS_SUCCESS || LostThread)
+                    return Final;
+
+                return Answer.Length < Output.Length
+                    ? NTSTATUS.STATUS_UNSUCCESSFUL
+                    : WriteOutputs(Instance, BaseAddressPtr, RegionSizePtr, Result, BinaryPrimitives.ReadUInt64LittleEndian(Answer), OutputWidth);
+            }
         }
 
         // A commit at address zero reserves too, and a replaced placeholder is a reservation that existed before.

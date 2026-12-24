@@ -654,20 +654,37 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (MemoryInformation == 0 || !Instance.IsRegionMapped(MemoryInformation, RequiredLength))
                 return NTSTATUS.STATUS_ACCESS_VIOLATION;
 
-            Span<byte> Canonical = stackalloc byte[CanonicalBasicInformationBytes];
-            NTSTATUS Status = Process.Remote.QueryMemory(Address, Canonical);
-            if (Status != NTSTATUS.STATUS_SUCCESS)
-                return Status;
+            return RemoteCalls.Start(Instance, new RemoteQuery(Process.Remote, Address, MemoryInformation, (int)RequiredLength));
+        }
 
-            Deserialize(Canonical, out MEMORY_BASIC_INFORMATION Info);
+        private sealed class RemoteQuery : RemoteCall
+        {
+            private readonly ulong MemoryInformation;
+            private readonly int RequiredLength;
 
-            Span<byte> Data = Instance.WinHelper.Shared.GetSpan(RequiredLength);
-            Serialize(Info, Is64, Data);
+            internal RemoteQuery(RemoteGuestProcess Target, ulong Address, ulong MemoryInformation, int RequiredLength)
+                : base(Target, SessionOperation.QueryMemory, Address, 0, Array.Empty<byte>(), CanonicalBasicInformationBytes)
+            {
+                this.MemoryInformation = MemoryInformation;
+                this.RequiredLength = RequiredLength;
+            }
 
-            if (!Instance.WriteMemory(MemoryInformation, Data.Slice(0, (int)RequiredLength)))
-                return NTSTATUS.STATUS_ACCESS_VIOLATION;
+            internal override NTSTATUS ExitedStatus => NTSTATUS.STATUS_PROCESS_IS_TERMINATING;
 
-            return NTSTATUS.STATUS_SUCCESS;
+            internal override NTSTATUS Ended(BinaryEmulator Instance, MailboxOutcome Outcome, NTSTATUS Status, ulong Result, ReadOnlySpan<byte> Answer)
+            {
+                NTSTATUS Final = StatusOf(Outcome, Status);
+                if (Final != NTSTATUS.STATUS_SUCCESS || LostThread)
+                    return Final;
+
+                if (Answer.Length != Output.Length)
+                    return NTSTATUS.STATUS_UNSUCCESSFUL;
+
+                Deserialize(Answer, out MEMORY_BASIC_INFORMATION Info);
+                Span<byte> Data = stackalloc byte[0x30];
+                Serialize(Info, Instance.WinHelper.PointerSize == 8, Data);
+                return Instance.WriteMemory(MemoryInformation, Data.Slice(0, RequiredLength)) ? NTSTATUS.STATUS_SUCCESS : NTSTATUS.STATUS_ACCESS_VIOLATION;
+            }
         }
     }
 }

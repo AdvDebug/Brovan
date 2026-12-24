@@ -31,11 +31,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
                 // Only the create-suspended hold is known on this side.
                 if (Previous == 1)
-                {
-                    NTSTATUS ResumeStatus = Remote.Process.ResumeInitialThread(Remote.ThreadId);
-                    if (ResumeStatus != NTSTATUS.STATUS_SUCCESS)
-                        return ResumeStatus;
-                }
+                    return RemoteCalls.Start(Instance, new RemoteResume(Remote, PreviousSuspendCountPtr));
 
                 if (Previous > 0)
                     Remote.SuspendCount--;
@@ -77,6 +73,37 @@ namespace Brovan.Core.Emulation.OS.Windows
             }
 
             return NTSTATUS.STATUS_SUCCESS;
+        }
+
+        // The target refuses any thread but its initial one.
+        private sealed class RemoteResume : RemoteCall
+        {
+            private readonly WinRemoteThread Held;
+            private readonly ulong PreviousSuspendCountPtr;
+
+            internal RemoteResume(WinRemoteThread Held, ulong PreviousSuspendCountPtr)
+                : base(Held.Process, SessionOperation.ResumeProcess, Held.ThreadId, 0, Array.Empty<byte>(), 0)
+            {
+                this.Held = Held;
+                this.PreviousSuspendCountPtr = PreviousSuspendCountPtr;
+            }
+
+            internal override NTSTATUS Ended(BinaryEmulator Instance, MailboxOutcome Outcome, NTSTATUS Status, ulong Result, ReadOnlySpan<byte> Answer)
+            {
+                NTSTATUS Final = StatusOf(Outcome, Status);
+                if (Final != NTSTATUS.STATUS_SUCCESS)
+                    return Final;
+
+                // Two resumes can wait for the one hold.
+                uint Previous = (uint)Held.SuspendCount;
+                if (Previous > 0)
+                    Held.SuspendCount--;
+
+                if (PreviousSuspendCountPtr != 0 && !LostThread)
+                    Instance.WinHelper.WriteUInt32(PreviousSuspendCountPtr, Previous);
+
+                return NTSTATUS.STATUS_SUCCESS;
+            }
         }
     }
 }

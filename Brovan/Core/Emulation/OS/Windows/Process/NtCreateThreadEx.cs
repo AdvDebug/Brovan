@@ -66,6 +66,45 @@ namespace Brovan.Core.Emulation.OS.Windows
             return Reserve != 0 && Reserve <= Instance.MaxAddress;
         }
 
+        private sealed class RemoteStart : RemoteCall
+        {
+            private readonly ThreadTicket Ticket;
+            internal uint ProcessId;
+            internal ulong ThreadHandlePtr;
+            internal ulong AttributeList;
+            internal AccessMask Access;
+            internal ObjectHandleFlags Flags;
+
+            internal RemoteStart(RemoteGuestProcess Target, ulong StartRoutine, ulong Argument, byte[] Input, in ThreadTicket Ticket)
+                : base(Target, SessionOperation.CreateThread, StartRoutine, Argument, Input, 0)
+            {
+                this.Ticket = Ticket;
+            }
+
+            internal override NTSTATUS ExitedStatus => NTSTATUS.STATUS_PROCESS_IS_TERMINATING;
+
+            internal override NTSTATUS Ended(BinaryEmulator Instance, MailboxOutcome Outcome, NTSTATUS Status, ulong Result, ReadOnlySpan<byte> Answer)
+            {
+                WinSysHelper Helper = Instance.WinHelper;
+                NTSTATUS Final = StatusOf(Outcome, Status);
+
+                // The new thread runs in the target whether its creator still lives or not. Without a handle nobody asks for its end.
+                if (Final != NTSTATUS.STATUS_SUCCESS || LostThread)
+                {
+                    Helper.RemoteThreads.Cancel(Ticket);
+                    return Final;
+                }
+
+                WinRemoteThread Remote = Helper.RemoteThreads.Open(Target, (uint)Result, Ticket);
+                WinHandle Handle = Helper.HandleManager.AddHandle(Remote, Access, Flags);
+                if (!Helper.WritePointer(ThreadHandlePtr, Handle.Handle))
+                    return NTSTATUS.STATUS_ACCESS_VIOLATION;
+
+                WriteThreadCreationAttributes(Instance, ProcessId, (uint)Result, 0, AttributeList);
+                return NTSTATUS.STATUS_SUCCESS;
+            }
+        }
+
         public NTSTATUS Handle(BinaryEmulator Instance)
         {
 
@@ -110,25 +149,19 @@ namespace Brovan.Core.Emulation.OS.Windows
                     if ((CreateFlags & 0x1UL) != 0)
                         return NTSTATUS.STATUS_NOT_SUPPORTED;
 
-                    RemoteThreads Ends = Instance.WinHelper.RemoteThreads;
-                    if (!Ends.TryReserve(out ThreadTicket Ticket))
+                    if (!Instance.WinHelper.RemoteThreads.TryReserve(out ThreadTicket Ticket))
                         return NTSTATUS.STATUS_INSUFFICIENT_RESOURCES;
 
-                    NTSTATUS RemoteStatus = Target.Remote.CreateThread(StartRoutine, Argument, Ticket, out uint RemoteThreadId);
-                    if (RemoteStatus != NTSTATUS.STATUS_SUCCESS)
+                    byte[] Input = new byte[ThreadTicket.Bytes];
+                    Ticket.Write(Input);
+                    return RemoteCalls.Start(Instance, new RemoteStart(Target.Remote, StartRoutine, Argument, Input, Ticket)
                     {
-                        Ends.Cancel(Ticket);
-                        return RemoteStatus;
-                    }
-
-                    WinRemoteThread Remote = Ends.Open(Target.Remote, RemoteThreadId, Ticket);
-                    WinHandle RemoteHandle = Instance.WinHelper.HandleManager.AddHandle(Remote, (AccessMask)(uint)DesiredAccess, HandleFlags);
-
-                    if (!Instance.WinHelper.WritePointer(ThreadHandlePtr, RemoteHandle.Handle))
-                        return NTSTATUS.STATUS_ACCESS_VIOLATION;
-
-                    WriteThreadCreationAttributes(Instance, Target.PID, RemoteThreadId, 0, AttributeList);
-                    return NTSTATUS.STATUS_SUCCESS;
+                        ProcessId = Target.PID,
+                        ThreadHandlePtr = ThreadHandlePtr,
+                        AttributeList = AttributeList,
+                        Access = (AccessMask)(uint)DesiredAccess,
+                        Flags = HandleFlags,
+                    });
                 }
             }
 

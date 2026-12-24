@@ -8,10 +8,10 @@ namespace Brovan.Core.Emulation.OS.Windows
         // Null while an ordered call has no home to go to yet.
         internal RemoteGuestProcess? Target;
         internal readonly SessionOperation Operation;
-        internal readonly ulong Address;
+        internal ulong Address { get; private set; }
         internal readonly ulong Argument;
-        internal readonly byte[] Input;
-        internal readonly byte[] Output;
+        internal byte[] Input { get; private set; }
+        internal byte[] Output { get; private set; }
 
         internal virtual int TimeoutMilliseconds => GuestSessionMailbox.ResponseTimeoutMilliseconds;
 
@@ -27,6 +27,9 @@ namespace Brovan.Core.Emulation.OS.Windows
         // Set by an Ended that hands its thread to a later call, which completes this one.
         internal bool EndsLater;
 
+        // Set by AskAgain. The status of that Ended is not used.
+        internal bool AsksAgain;
+
         protected RemoteCall(RemoteGuestProcess Target, SessionOperation Operation, ulong Address, ulong Argument, byte[] Input, int OutputBytes)
         {
             this.Target = Target;
@@ -36,6 +39,19 @@ namespace Brovan.Core.Emulation.OS.Windows
             this.Input = Input;
             Output = OutputBytes == 0 ? Array.Empty<byte>() : new byte[OutputBytes];
         }
+
+        // For an Ended with a part of its work left. The call goes again behind the others, and its thread stays parked.
+        private protected void AskAgain(ulong Address, byte[] Input, int OutputBytes)
+        {
+            this.Address = Address;
+            this.Input = Input;
+            if (Output.Length != OutputBytes)
+                Output = new byte[OutputBytes];
+            AsksAgain = true;
+        }
+
+        // The thread ended while it was parked, and its stack can be gone. A call that never parked has no thread.
+        private protected bool LostThread => Thread != null && !IsLive;
 
         internal override WinFile File => null;
 
@@ -86,9 +102,17 @@ namespace Brovan.Core.Emulation.OS.Windows
             // Without a session slot no doorbell wakes a parked thread, so the call runs at once.
             if (GuestSession.OwnSlot < 0)
             {
-                MailboxOutcome Outcome = Send(Instance, Call.Target, Call.Operation, Call.Address, Call.Argument, Call.Input, Call.Output,
-                    out NTSTATUS Status, out int OutputLength, out ulong Result);
-                return Conclude(Instance, Call, Outcome, Status, Result, OutputLength);
+                NTSTATUS Final;
+                do
+                {
+                    Call.AsksAgain = false;
+                    MailboxOutcome Outcome = Send(Instance, Call.Target, Call.Operation, Call.Address, Call.Argument, Call.Input, Call.Output,
+                        out NTSTATUS Status, out int OutputLength, out ulong Result);
+                    Final = Conclude(Instance, Call, Outcome, Status, Result, OutputLength);
+                }
+                while (Call.AsksAgain);
+
+                return Final;
             }
 
             Call.Deadline = Environment.TickCount64 + Call.TimeoutMilliseconds;
@@ -121,7 +145,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                     RemoteCall Call = Pending[Index];
                     if (Advance(Instance, Call, Index, Now))
                         Pending.RemoveAt(Index);
-                    else
+                    else if (!TryMoveBack(Call, Index))
                         Index++;
                 }
             }
@@ -237,6 +261,8 @@ namespace Brovan.Core.Emulation.OS.Windows
 
                     if (Advance(Instance, Call, Index, Now))
                         Pending.RemoveAt(Index);
+                    else
+                        TryMoveBack(Call, Index);
                     return;
                 }
             }
@@ -290,6 +316,19 @@ namespace Brovan.Core.Emulation.OS.Windows
             return End(Instance, Call, Outcome, Status, Result, OutputLength);
         }
 
+        private static bool TryMoveBack(RemoteCall Call, int Index)
+        {
+            if (!Call.AsksAgain)
+                return false;
+
+            Call.AsksAgain = false;
+            Call.Posted = false;
+            Call.Deadline = Environment.TickCount64 + Call.TimeoutMilliseconds;
+            Pending.RemoveAt(Index);
+            Pending.Add(Call);
+            return true;
+        }
+
         private static bool HasEarlierCall(RemoteCall Call, int Index)
         {
             for (int Earlier = 0; Earlier < Index; Earlier++)
@@ -318,6 +357,9 @@ namespace Brovan.Core.Emulation.OS.Windows
                 Silent[Call.Target!.Incarnation.Slot] = Outcome == MailboxOutcome.TimedOut ? Call.Target.Incarnation : null;
 
             NTSTATUS Final = Conclude(Instance, Call, Outcome, Status, Result, OutputLength);
+            if (Call.AsksAgain)
+                return false;
+
             if (!Call.EndsLater)
                 Call.Complete(Instance, Final);
             return true;
@@ -338,6 +380,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         internal static void Release(BinaryEmulator Instance)
         {
+            // The outcome is a failure or the last answer, so a call that would ask again stops here.
             while (Pending.Count != 0)
             {
                 RemoteCall Call = Pending[Pending.Count - 1];

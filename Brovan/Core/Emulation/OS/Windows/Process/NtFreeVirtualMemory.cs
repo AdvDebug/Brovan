@@ -1,4 +1,5 @@
 using System;
+using System.Buffers.Binary;
 using Brovan.Core.Helpers;
 using static Brovan.Core.Helpers.BinaryHelpers;
 
@@ -51,24 +52,54 @@ namespace Brovan.Core.Emulation.OS.Windows
             ulong RegionSize = Instance.WinHelper.ReadPointer(RegionSizePtr);
 
             if (!Instance.WinHelper.IsOwnProcess(Process))
+                return FreeRemote(Instance, Process, BaseAddress, RegionSize, FreeType, BaseAddressPtr, RegionSizePtr);
+
+            Status = Free(Instance, ref BaseAddress, ref RegionSize, FreeType);
+            return Status == NTSTATUS.STATUS_SUCCESS ? WriteOutputs(Instance, BaseAddressPtr, RegionSizePtr, BaseAddress, RegionSize) : Status;
+        }
+
+        private static NTSTATUS WriteOutputs(BinaryEmulator Instance, ulong BaseAddressPtr, ulong RegionSizePtr, ulong BaseAddress, ulong RegionSize)
+        {
+            return Instance.WinHelper.WritePointer(BaseAddressPtr, BaseAddress) && Instance.WinHelper.WritePointer(RegionSizePtr, RegionSize)
+                ? NTSTATUS.STATUS_SUCCESS
+                : NTSTATUS.STATUS_ACCESS_VIOLATION;
+        }
+
+        private static NTSTATUS FreeRemote(BinaryEmulator Instance, WinProcess Process, ulong BaseAddress, ulong RegionSize, uint FreeType, ulong BaseAddressPtr,
+            ulong RegionSizePtr)
+        {
+            if (Process.Remote == null)
+                return NTSTATUS.STATUS_INVALID_CID;
+
+            byte[] Input = new byte[4];
+            BinaryPrimitives.WriteUInt32LittleEndian(Input, FreeType);
+            return RemoteCalls.Start(Instance, new RemoteFree(Process.Remote, BaseAddress, RegionSize, Input, BaseAddressPtr, RegionSizePtr));
+        }
+
+        private sealed class RemoteFree : RemoteCall
+        {
+            private readonly ulong BaseAddressPtr;
+            private readonly ulong RegionSizePtr;
+
+            internal RemoteFree(RemoteGuestProcess Target, ulong BaseAddress, ulong RegionSize, byte[] Input, ulong BaseAddressPtr, ulong RegionSizePtr)
+                : base(Target, SessionOperation.FreeMemory, BaseAddress, RegionSize, Input, 8)
             {
-                if (Process.Remote == null)
-                    return NTSTATUS.STATUS_INVALID_CID;
-
-                Status = Process.Remote.FreeMemory(BaseAddress, RegionSize, FreeType, out BaseAddress, out RegionSize);
+                this.BaseAddressPtr = BaseAddressPtr;
+                this.RegionSizePtr = RegionSizePtr;
             }
-            else
+
+            internal override NTSTATUS ExitedStatus => NTSTATUS.STATUS_PROCESS_IS_TERMINATING;
+
+            internal override NTSTATUS Ended(BinaryEmulator Instance, MailboxOutcome Outcome, NTSTATUS Status, ulong Result, ReadOnlySpan<byte> Answer)
             {
-                Status = Free(Instance, ref BaseAddress, ref RegionSize, FreeType);
+                NTSTATUS Final = StatusOf(Outcome, Status);
+                if (Final != NTSTATUS.STATUS_SUCCESS || LostThread)
+                    return Final;
+
+                return Answer.Length < Output.Length
+                    ? NTSTATUS.STATUS_UNSUCCESSFUL
+                    : WriteOutputs(Instance, BaseAddressPtr, RegionSizePtr, Result, BinaryPrimitives.ReadUInt64LittleEndian(Answer));
             }
-
-            if (Status != NTSTATUS.STATUS_SUCCESS)
-                return Status;
-
-            if (!Instance.WinHelper.WritePointer(BaseAddressPtr, BaseAddress) || !Instance.WinHelper.WritePointer(RegionSizePtr, RegionSize))
-                return NTSTATUS.STATUS_ACCESS_VIOLATION;
-
-            return NTSTATUS.STATUS_SUCCESS;
         }
 
         internal static NTSTATUS Free(BinaryEmulator Instance, ref ulong BaseAddress, ref ulong RegionSize, uint FreeType)

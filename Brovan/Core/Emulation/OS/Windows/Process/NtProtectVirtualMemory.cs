@@ -1,4 +1,5 @@
 using System;
+using System.Buffers.Binary;
 using static Brovan.Core.Helpers.BinaryHelpers;
 
 namespace Brovan.Core.Emulation.OS.Windows
@@ -38,30 +39,60 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             ulong BaseAddress = Instance.WinHelper.ReadPointer(BaseAddressPtr);
             ulong RegionSize = Instance.WinHelper.ReadPointer(RegionSizePtr);
-            uint OldProtection;
-
+            Outputs To = new Outputs(BaseAddressPtr, RegionSizePtr, OldProtectionPtr);
             if (!Instance.WinHelper.IsOwnProcess(Process))
+                return ProtectRemote(Instance, Process, BaseAddress, RegionSize, NewProtection, To);
+
+            Status = Protect(Instance, ref BaseAddress, ref RegionSize, NewProtection, out uint OldProtection);
+            return Status == NTSTATUS.STATUS_SUCCESS ? To.Write(Instance, BaseAddress, RegionSize, OldProtection) : Status;
+        }
+
+        private readonly record struct Outputs(ulong BaseAddressPtr, ulong RegionSizePtr, ulong OldProtectionPtr)
+        {
+            internal NTSTATUS Write(BinaryEmulator Instance, ulong BaseAddress, ulong RegionSize, uint OldProtection)
             {
-                if (Process.Remote == null)
-                    return NTSTATUS.STATUS_INVALID_CID;
+                if (!Instance.WinHelper.WritePointer(BaseAddressPtr, BaseAddress) || !Instance.WinHelper.WritePointer(RegionSizePtr, RegionSize))
+                    return NTSTATUS.STATUS_ACCESS_VIOLATION;
 
-                Status = Process.Remote.ProtectMemory(BaseAddress, RegionSize, NewProtection, out BaseAddress, out RegionSize, out OldProtection);
+                return OldProtectionPtr == 0 || Instance.WinHelper.WriteUInt32(OldProtectionPtr, OldProtection)
+                    ? NTSTATUS.STATUS_SUCCESS
+                    : NTSTATUS.STATUS_ACCESS_VIOLATION;
             }
-            else
+        }
+
+        private static NTSTATUS ProtectRemote(BinaryEmulator Instance, WinProcess Process, ulong BaseAddress, ulong RegionSize, uint NewProtection, in Outputs To)
+        {
+            if (Process.Remote == null)
+                return NTSTATUS.STATUS_INVALID_CID;
+
+            byte[] Input = new byte[4];
+            BinaryPrimitives.WriteUInt32LittleEndian(Input, NewProtection);
+            return RemoteCalls.Start(Instance, new RemoteProtect(Process.Remote, BaseAddress, RegionSize, Input, To));
+        }
+
+        private sealed class RemoteProtect : RemoteCall
+        {
+            private readonly Outputs To;
+
+            // The answer holds the size and the old protection.
+            internal RemoteProtect(RemoteGuestProcess Target, ulong BaseAddress, ulong RegionSize, byte[] Input, in Outputs To)
+                : base(Target, SessionOperation.ProtectMemory, BaseAddress, RegionSize, Input, 12)
             {
-                Status = Protect(Instance, ref BaseAddress, ref RegionSize, NewProtection, out OldProtection);
+                this.To = To;
             }
 
-            if (Status != NTSTATUS.STATUS_SUCCESS)
-                return Status;
+            internal override NTSTATUS ExitedStatus => NTSTATUS.STATUS_PROCESS_IS_TERMINATING;
 
-            if (!Instance.WinHelper.WritePointer(BaseAddressPtr, BaseAddress) || !Instance.WinHelper.WritePointer(RegionSizePtr, RegionSize))
-                return NTSTATUS.STATUS_ACCESS_VIOLATION;
+            internal override NTSTATUS Ended(BinaryEmulator Instance, MailboxOutcome Outcome, NTSTATUS Status, ulong Result, ReadOnlySpan<byte> Answer)
+            {
+                NTSTATUS Final = StatusOf(Outcome, Status);
+                if (Final != NTSTATUS.STATUS_SUCCESS || LostThread)
+                    return Final;
 
-            if (OldProtectionPtr != 0 && !Instance.WinHelper.WriteUInt32(OldProtectionPtr, OldProtection))
-                return NTSTATUS.STATUS_ACCESS_VIOLATION;
-
-            return NTSTATUS.STATUS_SUCCESS;
+                return Answer.Length < Output.Length
+                    ? NTSTATUS.STATUS_UNSUCCESSFUL
+                    : To.Write(Instance, Result, BinaryPrimitives.ReadUInt64LittleEndian(Answer), BinaryPrimitives.ReadUInt32LittleEndian(Answer.Slice(8)));
+            }
         }
 
         internal static NTSTATUS Protect(BinaryEmulator Instance, ref ulong BaseAddress, ref ulong RegionSize, uint NewProtection, out uint OldProtection)

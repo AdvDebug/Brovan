@@ -298,118 +298,6 @@ namespace Brovan.Core.Emulation.OS.Windows
             }
         }
 
-        internal NTSTATUS ReadMemory(ulong Address, Span<byte> Destination, out int Read)
-        {
-            Read = 0;
-
-            return Call(SessionOperation.ReadMemory, Address, 0, ReadOnlySpan<byte>.Empty, Destination, out Read, out _);
-        }
-
-        internal NTSTATUS WriteMemory(ulong Address, ReadOnlySpan<byte> Source, out ulong Written)
-        {
-            Written = 0;
-
-            return Call(SessionOperation.WriteMemory, Address, 0, Source, Span<byte>.Empty, out _, out Written);
-        }
-
-        internal NTSTATUS QueryMemory(ulong Address, Span<byte> Destination)
-        {
-            NTSTATUS Status = Call(SessionOperation.QueryMemory, Address, 0, ReadOnlySpan<byte>.Empty, Destination, out int Length, out _);
-            if (Status != NTSTATUS.STATUS_SUCCESS)
-                return Status;
-
-            return Length == Destination.Length ? NTSTATUS.STATUS_SUCCESS : NTSTATUS.STATUS_UNSUCCESSFUL;
-        }
-
-        internal NTSTATUS AllocateMemory(ulong Address, ulong RegionSize, uint AllocationType, uint Protect, NtAllocateVirtualMemory.AddressRequirements Requirements, out ulong AllocatedBase, out ulong AllocatedSize)
-        {
-            AllocatedBase = 0;
-            AllocatedSize = 0;
-
-            Span<byte> Request = stackalloc byte[32];
-            BinaryPrimitives.WriteUInt32LittleEndian(Request, AllocationType);
-            BinaryPrimitives.WriteUInt32LittleEndian(Request.Slice(4), Protect);
-            BinaryPrimitives.WriteUInt64LittleEndian(Request.Slice(8), Requirements.Lowest);
-            BinaryPrimitives.WriteUInt64LittleEndian(Request.Slice(16), Requirements.Highest);
-            BinaryPrimitives.WriteUInt64LittleEndian(Request.Slice(24), Requirements.Alignment);
-
-            Span<byte> Granted = stackalloc byte[8];
-            NTSTATUS Result = Call(SessionOperation.AllocateMemory, Address, RegionSize, Request, Granted, out int GrantedLength, out AllocatedBase);
-
-            if (Result != NTSTATUS.STATUS_SUCCESS)
-                return Result;
-
-            if (GrantedLength < Granted.Length)
-                return NTSTATUS.STATUS_UNSUCCESSFUL;
-
-            AllocatedSize = BinaryPrimitives.ReadUInt64LittleEndian(Granted);
-            return NTSTATUS.STATUS_SUCCESS;
-        }
-
-        internal NTSTATUS FreeMemory(ulong Address, ulong RegionSize, uint FreeType, out ulong FreedBase, out ulong FreedSize)
-        {
-            FreedBase = 0;
-            FreedSize = 0;
-
-            Span<byte> Request = stackalloc byte[4];
-            BinaryPrimitives.WriteUInt32LittleEndian(Request, FreeType);
-
-            Span<byte> Freed = stackalloc byte[8];
-            NTSTATUS Result = Call(SessionOperation.FreeMemory, Address, RegionSize, Request, Freed, out int FreedLength, out FreedBase);
-            if (Result != NTSTATUS.STATUS_SUCCESS)
-                return Result;
-
-            if (FreedLength < Freed.Length)
-                return NTSTATUS.STATUS_UNSUCCESSFUL;
-
-            FreedSize = BinaryPrimitives.ReadUInt64LittleEndian(Freed);
-            return NTSTATUS.STATUS_SUCCESS;
-        }
-
-        internal NTSTATUS ProtectMemory(ulong Address, ulong RegionSize, uint NewProtect, out ulong ProtectedBase, out ulong ProtectedSize, out uint OldProtect)
-        {
-            ProtectedBase = 0;
-            ProtectedSize = 0;
-            OldProtect = 0;
-
-            Span<byte> Request = stackalloc byte[4];
-            BinaryPrimitives.WriteUInt32LittleEndian(Request, NewProtect);
-
-            Span<byte> Changed = stackalloc byte[12];
-            NTSTATUS Result = Call(SessionOperation.ProtectMemory, Address, RegionSize, Request, Changed, out int ChangedLength, out ProtectedBase);
-            if (Result != NTSTATUS.STATUS_SUCCESS)
-                return Result;
-
-            if (ChangedLength < Changed.Length)
-                return NTSTATUS.STATUS_UNSUCCESSFUL;
-
-            ProtectedSize = BinaryPrimitives.ReadUInt64LittleEndian(Changed);
-            OldProtect = BinaryPrimitives.ReadUInt32LittleEndian(Changed.Slice(8));
-            return NTSTATUS.STATUS_SUCCESS;
-        }
-
-        internal NTSTATUS CreateThread(ulong StartRoutine, ulong Argument, in ThreadTicket Ticket, out uint ThreadId)
-        {
-            ThreadId = 0;
-
-            Span<byte> Request = stackalloc byte[ThreadTicket.Bytes];
-            Ticket.Write(Request);
-            NTSTATUS Result = Call(SessionOperation.CreateThread, StartRoutine, Argument, Request, Span<byte>.Empty, out _, out ulong RemoteThreadId);
-            if (Result == NTSTATUS.STATUS_SUCCESS)
-                ThreadId = (uint)RemoteThreadId;
-
-            return Result;
-        }
-
-        /// <summary>
-        /// Releases a process that was created suspended, so its creator can inject before any guest code runs.
-        /// </summary>
-        /// <param name="ThreadId">The process refuses any thread but its initial one.</param>
-        internal NTSTATUS ResumeInitialThread(uint ThreadId)
-        {
-            return Call(SessionOperation.ResumeProcess, ThreadId, 0, ReadOnlySpan<byte>.Empty, Span<byte>.Empty, out _, out _);
-        }
-
         /// <summary>
         /// Killing the host process leaves the guest no chance to shut down, so that is the fallback, not the path.
         /// </summary>
@@ -442,17 +330,6 @@ namespace Brovan.Core.Emulation.OS.Windows
                     return NTSTATUS.STATUS_ACCESS_DENIED;
                 }
             }
-        }
-
-        private NTSTATUS Call(SessionOperation Operation, ulong Address, ulong Argument, ReadOnlySpan<byte> Input, Span<byte> Output, out int OutputLength,
-            out ulong Result)
-        {
-            OutputLength = 0;
-            Result = 0;
-
-            MailboxOutcome Outcome = RemoteCalls.Send(Owner, this, Operation, Address, Argument, Input, Output, out NTSTATUS Status, out OutputLength,
-                out Result);
-            return StatusOf(Outcome, Status);
         }
 
         internal static NTSTATUS StatusOf(MailboxOutcome Outcome, NTSTATUS Answered) => Outcome switch

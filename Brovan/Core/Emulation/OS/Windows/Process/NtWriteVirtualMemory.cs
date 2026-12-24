@@ -18,59 +18,83 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             // NT does not check the handle for an empty request.
             ulong Copied = 0;
-            NTSTATUS Status = NumberOfBytesToWrite == 0
-                ? NTSTATUS.STATUS_SUCCESS
-                : WriteProcess(Instance, ProcessHandle, BaseAddress, Buffer, NumberOfBytesToWrite, out Copied);
+            NTSTATUS Status = NTSTATUS.STATUS_SUCCESS;
+            if (NumberOfBytesToWrite != 0)
+            {
+                Status = Instance.WinHelper.ResolveProcessHandle(ProcessHandle, AccessMask.ProcessVMWrite, out WinProcess Process);
+                if (Status == NTSTATUS.STATUS_SUCCESS && !Instance.WinHelper.IsOwnProcess(Process))
+                    return WriteRemote(Instance, Process, BaseAddress, new NtReadVirtualMemory.CopyRequest(Buffer, NumberOfBytesToWrite, BytesWrittenPtr, BytesWrittenSize));
+
+                if (Status == NTSTATUS.STATUS_SUCCESS)
+                    Status = NtReadVirtualMemory.CopyLocal(Instance, Buffer, BaseAddress, NumberOfBytesToWrite, out Copied);
+            }
 
             NtReadVirtualMemory.WriteCount(Instance, BytesWrittenPtr, Copied, BytesWrittenSize);
             return Status;
         }
 
-        private static NTSTATUS WriteProcess(BinaryEmulator Instance, ulong ProcessHandle, ulong BaseAddress, ulong Buffer, ulong Length, out ulong Copied)
+        private static NTSTATUS WriteRemote(BinaryEmulator Instance, WinProcess Process, ulong BaseAddress, in NtReadVirtualMemory.CopyRequest Request)
         {
-            Copied = 0;
+            NTSTATUS Status = NTSTATUS.STATUS_INVALID_CID;
+            if (Process.Remote != null)
+            {
+                Status = NTSTATUS.STATUS_PARTIAL_COPY;
+                if (TryReadChunk(Instance, Request, 0, out byte[] First))
+                    return RemoteCalls.Start(Instance, new RemoteWrite(Process.Remote, BaseAddress, Request, First));
+            }
 
-            NTSTATUS Status = Instance.WinHelper.ResolveProcessHandle(ProcessHandle, AccessMask.ProcessVMWrite, out WinProcess Process);
-            if (Status != NTSTATUS.STATUS_SUCCESS)
-                return Status;
-
-            if (Instance.WinHelper.IsOwnProcess(Process))
-                return NtReadVirtualMemory.CopyLocal(Instance, Buffer, BaseAddress, Length, out Copied);
-            if (Process.Remote == null)
-                return NTSTATUS.STATUS_INVALID_CID;
-            return WriteRemote(Instance, Process, BaseAddress, Buffer, Length, out Copied);
+            NtReadVirtualMemory.WriteCount(Instance, Request.CountPtr, 0, Request.CountSize);
+            return Status;
         }
 
-        private static NTSTATUS WriteRemote(BinaryEmulator Instance, WinProcess Process, ulong BaseAddress, ulong Buffer, ulong Length, out ulong Copied)
+        private static bool TryReadChunk(BinaryEmulator Instance, in NtReadVirtualMemory.CopyRequest Request, ulong Copied, out byte[] Chunk)
         {
-            Copied = 0;
-            byte[] Rented = ArrayPool<byte>.Shared.Rent((int)Math.Min(Length, NtReadVirtualMemory.CopyChunkBytes));
+            Chunk = new byte[(int)Math.Min(Request.Length - Copied, NtReadVirtualMemory.CopyChunkBytes)];
+            ulong Source = Request.Buffer + Copied;
+            return Instance.AccessibleLength(Source, (ulong)Chunk.Length, false) == (ulong)Chunk.Length && Instance._emulator.ReadMemory(Source, Chunk.AsSpan());
+        }
 
-            try
+        // The source is read again for each chunk, when the chunk goes out.
+        private sealed class RemoteWrite : RemoteCall
+        {
+            private readonly ulong BaseAddress;
+            private readonly NtReadVirtualMemory.CopyRequest Request;
+            private ulong Copied;
+
+            internal RemoteWrite(RemoteGuestProcess Target, ulong BaseAddress, in NtReadVirtualMemory.CopyRequest Request, byte[] First)
+                : base(Target, SessionOperation.WriteMemory, BaseAddress, 0, First, 0)
             {
-                while (Copied < Length)
+                this.BaseAddress = BaseAddress;
+                this.Request = Request;
+            }
+
+            internal override NTSTATUS ExitedStatus => NTSTATUS.STATUS_PARTIAL_COPY;
+
+            internal override NTSTATUS Ended(BinaryEmulator Instance, MailboxOutcome Outcome, NTSTATUS Status, ulong Result, ReadOnlySpan<byte> Answer)
+            {
+                if (LostThread)
+                    return NTSTATUS.STATUS_CANCELLED;
+
+                NTSTATUS Final = StatusOf(Outcome, Status);
+                ulong Written = Outcome == MailboxOutcome.Answered ? Math.Min(Result, (ulong)Input.Length) : 0;
+                Copied += Written;
+                if (Final != NTSTATUS.STATUS_SUCCESS || Written < (ulong)Input.Length)
+                    Final = Copied == 0 && Final != NTSTATUS.STATUS_SUCCESS ? Final : NTSTATUS.STATUS_PARTIAL_COPY;
+
+                if (Final == NTSTATUS.STATUS_SUCCESS && Copied < Request.Length)
                 {
-                    uint Chunk = (uint)Math.Min(Length - Copied, NtReadVirtualMemory.CopyChunkBytes);
-                    Span<byte> Data = Rented.AsSpan(0, (int)Chunk);
+                    if (TryReadChunk(Instance, Request, Copied, out byte[] Next))
+                    {
+                        AskAgain(BaseAddress + Copied, Next, 0);
+                        return Final;
+                    }
 
-                    if (Instance.AccessibleLength(Buffer + Copied, Chunk, false) < Chunk || !Instance._emulator.ReadMemory(Buffer + Copied, Data))
-                        return NTSTATUS.STATUS_PARTIAL_COPY;
-
-                    NTSTATUS RemoteStatus = Process.Remote.WriteMemory(BaseAddress + Copied, Data, out ulong Written);
-                    Copied += Math.Min(Written, Chunk);
-
-                    if (RemoteStatus != NTSTATUS.STATUS_SUCCESS || Written < Chunk)
-                        return Copied == 0 && RemoteStatus != NTSTATUS.STATUS_SUCCESS && RemoteStatus != NTSTATUS.STATUS_PARTIAL_COPY
-                            ? RemoteStatus
-                            : NTSTATUS.STATUS_PARTIAL_COPY;
+                    Final = NTSTATUS.STATUS_PARTIAL_COPY;
                 }
-            }
-            finally
-            {
-                ArrayPool<byte>.Shared.Return(Rented);
-            }
 
-            return NTSTATUS.STATUS_SUCCESS;
+                NtReadVirtualMemory.WriteCount(Instance, Request.CountPtr, Copied, Request.CountSize);
+                return Final;
+            }
         }
     }
 }
