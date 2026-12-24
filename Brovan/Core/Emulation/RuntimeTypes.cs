@@ -22,7 +22,11 @@ namespace Brovan.Core.Emulation
         private long HostCounter;
         private long KickCounter;
         private int Sleeping;
-        private readonly ManualResetEventSlim Gate = new(false);
+        private readonly ManualResetEventSlim Gate = new(false, 0);
+
+        // Producers that answer each other bump again within microseconds. A guest that slept through its last wait has none.
+        private const int SpinsAfterBump = 35;
+        private bool BumpEndedLastWait = true;
 
         // Ends the sweeper's wait for its next tick. Spin count 0, so the wait blocks at once and the tick stays on time while guest
         // processors load the cores.
@@ -80,7 +84,13 @@ namespace Brovan.Core.Emulation
             Interlocked.Exchange(ref Sleeping, 1);
             bool Waits = Volatile.Read(ref Count) == Observed;
             if (Waits)
-                Gate.Wait(Milliseconds);
+            {
+                SpinWait Spinner = default;
+                while (BumpEndedLastWait && !Gate.IsSet && Spinner.Count < SpinsAfterBump)
+                    Spinner.SpinOnce(sleep1Threshold: -1);
+
+                BumpEndedLastWait = Gate.Wait(Milliseconds);
+            }
 
             Volatile.Write(ref Sleeping, 0);
             return Waits;
