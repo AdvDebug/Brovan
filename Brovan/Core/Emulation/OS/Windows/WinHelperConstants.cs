@@ -207,6 +207,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         public string CanonicalImagePath;
         public ulong ImageSectionId;
         public ulong CopyAllowanceTaken;
+        internal bool KeepsLinkedBase;
         public bool IsSectionView;
         public bool Initialized;
         public Dictionary<ulong, PortableBinarySection> Sections = new Dictionary<ulong, PortableBinarySection>();

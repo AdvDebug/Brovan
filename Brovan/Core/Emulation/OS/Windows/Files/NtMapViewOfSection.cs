@@ -368,6 +368,8 @@ namespace Brovan.Core.Emulation.OS.Windows
 
                     ReturnedBase = Module.MappedBase;
                     ReturnedSize = Module.SizeOfImage;
+                    if (Module.KeepsLinkedBase && SectionBase == 0)
+                        SectionBase = Module.OriginalBase;
 
                     // Two first maps of one section can both find no base. The one that sets it first is at base.
                     ulong ViewImageBase;

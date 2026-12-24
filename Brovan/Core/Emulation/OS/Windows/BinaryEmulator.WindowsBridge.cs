@@ -1489,10 +1489,47 @@ namespace Brovan.Core.Emulation
             return Directory.VirtualAddress != 0 && Directory.Size != 0;
         }
 
+        private const int RelocationHeaderSize = 8;
+
         internal static bool IsDynamicallyRelocatable(BinaryFile Binary)
             => (Binary.PE.DllCharacteristics & DllCharacteristics.DynamicBase) != 0 && HasBaseRelocations(Binary);
 
-        internal void ApplyPERelocations(WinModule Module, BinaryFile Binary, ulong ImageBase = 0)
+        // NT checks the whole table first and maps an image with a damaged one as if it had none.
+        private static bool IsRelocationTableSound(ReadOnlySpan<byte> Table, ulong ImageSize)
+        {
+            long LastPage = -1;
+            while (Table.Length != 0)
+            {
+                if (Table.Length < RelocationHeaderSize)
+                    return false;
+
+                uint PageRva = BinaryPrimitives.ReadUInt32LittleEndian(Table);
+                uint BlockSize = BinaryPrimitives.ReadUInt32LittleEndian(Table.Slice(4));
+                if (Table.Length == RelocationHeaderSize && BlockSize == 0)
+                    return true;
+
+                if (BlockSize < RelocationHeaderSize || (BlockSize & 1) != 0 || BlockSize > (uint)Table.Length || PageRva <= LastPage || PageRva >= ImageSize)
+                    return false;
+
+                foreach (ushort Entry in MemoryMarshal.Cast<byte, ushort>(Table.Slice(RelocationHeaderSize, (int)BlockSize - RelocationHeaderSize)))
+                {
+                    int Type = Entry >> 12;
+                    ulong EntryEnd = PageRva + (ulong)(Entry & 0xFFF) + (Type == 3 ? 4UL : 8UL);
+                    if (Type is not (0 or 3 or 10) || (Type != 0 && EntryEnd > ImageSize))
+                        return false;
+                }
+
+                LastPage = PageRva;
+                Table = Table.Slice((int)BlockSize);
+            }
+
+            return true;
+        }
+
+        // Room for 32 million addresses. No real image has that many, and the table is read whole.
+        private const ulong MaxRelocationTableBytes = 64 * 1024 * 1024;
+
+        internal bool ApplyPERelocations(WinModule Module, BinaryFile Binary, ulong ImageBase = 0)
         {
             ulong PreferredBase = Binary.PE.ImageBase;
             ulong MappedBase = Module.MappedBase;
@@ -1500,16 +1537,26 @@ namespace Brovan.Core.Emulation
 
             long RelocationDelta = (long)(TargetBase - PreferredBase);
             if (RelocationDelta == 0)
-                return;
+                return true;
 
             // NT does not relocate IL-only images (LdrpIsILOnlyImage).
             if (Binary.PE.ILOnly)
-                return;
+                return true;
 
             if (!HasBaseRelocations(Binary))
-                return;
+                return true;
 
             var RelocationDirectory = GetBaseRelocationDirectory(Binary);
+            ulong ImageSize = GetPeImageSize(Binary);
+            if (RelocationDirectory.VirtualAddress > ImageSize
+                || RelocationDirectory.Size > ImageSize - RelocationDirectory.VirtualAddress)
+                return false;
+
+            if (RelocationDirectory.Size > MaxRelocationTableBytes)
+            {
+                Utils.LogError($"[Loader] \"{Module.Name}\" has a relocation table of 0x{RelocationDirectory.Size:X} bytes, so it is not relocated.");
+                return false;
+            }
 
             ulong RelocationTableAddress = MappedBase + RelocationDirectory.VirtualAddress;
             int TableSize = (int)RelocationDirectory.Size;
@@ -1520,24 +1567,23 @@ namespace Brovan.Core.Emulation
 
             try
             {
-                if (!ReadMemory(RelocationTableAddress, Table.AsSpan(0, TableSize), (uint)TableSize))
-                    return;
+                // NT reads no block from a directory that holds only a header, and moves the image.
+                if (TableSize == RelocationHeaderSize)
+                    TableSize = 0;
+                else if (!ReadMemory(RelocationTableAddress, Table.AsSpan(0, TableSize), (uint)TableSize)
+                    || !IsRelocationTableSound(Table.AsSpan(0, TableSize), ImageSize))
+                    return false;
 
                 int Cursor = 0;
-                while (Cursor + 8 <= TableSize)
+                while (Cursor < TableSize)
                 {
                     uint PageRva = BinaryPrimitives.ReadUInt32LittleEndian(Table.AsSpan(Cursor, 4));
                     uint BlockSize = BinaryPrimitives.ReadUInt32LittleEndian(Table.AsSpan(Cursor + 4, 4));
-                    if (BlockSize < 8)
+                    if (BlockSize == 0)
                         break;
 
-                    int EntriesOffset = Cursor + 8;
-                    int EntryBytes = (int)BlockSize - 8;
-                    if (EntriesOffset + EntryBytes > TableSize)
-                        EntryBytes = TableSize - EntriesOffset;
-                    if (EntryBytes < 0)
-                        break;
-
+                    int EntriesOffset = Cursor + RelocationHeaderSize;
+                    int EntryBytes = (int)BlockSize - RelocationHeaderSize;
                     Cursor += (int)BlockSize;
 
                     ulong PageBase = MappedBase + PageRva;
@@ -1559,16 +1605,10 @@ namespace Brovan.Core.Emulation
                         ushort RelocationType = (ushort)(Entry >> 12);
                         int Offset = Entry & 0x0FFF;
 
-                        int Width = RelocationType == 3 ? 4 : RelocationType == 10 ? 8 : 0;
                         if (RelocationType == 0)
                             continue;
 
-                        if (Width == 0)
-                        {
-                            if ((Settings.Flags & LogFlags.Issues) != 0)
-                                TriggerEventMessage($"[-] Unsupported relocation type {RelocationType} in {Module.Name}", LogFlags.Issues);
-                            continue;
-                        }
+                        int Width = RelocationType == 3 ? 4 : 8;
 
                         if (Offset + Width > Available)
                         {
@@ -1621,6 +1661,7 @@ namespace Brovan.Core.Emulation
                 else
                     _emulator.WriteMemory(OptionalHeader + 0x1C, (uint)TargetBase);
             }
+            return true;
         }
 
         public BinaryFile LoadBinary(string Path)
@@ -2344,7 +2385,9 @@ namespace Brovan.Core.Emulation
             DescribeImage(Module, Library, BaseAddress, ImageSize);
             Module.SetExports(Library);
 
-            ApplyPERelocations(Module, Library, ImageBase);
+            Module.KeepsLinkedBase = !ApplyPERelocations(Module, Library, ImageBase);
+            if (Module.KeepsLinkedBase)
+                Utils.LogError($"[LoadWinLibrary] {Module.Name} has a damaged relocation table, so it keeps the addresses it was linked with.");
             if (!MapBySections && !ApplyPeImageProtections(Library, Module))
             {
                 ReleaseAllocation(BaseAddress, BaseAddress + ImageSize);
