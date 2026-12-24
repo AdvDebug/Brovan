@@ -6,7 +6,7 @@ using Win32kTimer = Brovan.Core.Emulation.OS.Windows.Win32k.Win32kHelper.Win32kT
 
 namespace Brovan.Tests
 {
-    public sealed class MessagePumpTests
+    public sealed partial class MessagePumpTests
     {
         private static bool IsCandidate(WinWindow Window) => Window.Dirty && Window.Visible && !Window.Destroyed;
 
@@ -332,6 +332,7 @@ namespace Brovan.Tests
         public void HasPendingCoversEverythingADrainTakes()
         {
             HostEventQueue.Reset();
+            HostEventQueue.RawMouseWanted = true;
             try
             {
                 Assert.False(HostEventQueue.HasPending);
@@ -383,6 +384,7 @@ namespace Brovan.Tests
             }
             finally
             {
+                HostEventQueue.RawMouseWanted = false;
                 HostEventQueue.Reset();
             }
         }

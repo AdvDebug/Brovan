@@ -39,6 +39,7 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
 
             // Input that a program sends, with its own time and extra information.
             public bool Injected;
+            public bool NeverMerges;
             public uint Time;
             public ulong ExtraInfo;
         }
@@ -64,6 +65,9 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
         internal const uint PointerLeft = 0x10000002;
 
         internal static bool RawMouseAvailable;
+
+        // NT makes no raw input before a program registers for it (RawInputRequestedForMouse).
+        internal static volatile bool RawMouseWanted;
 
         private static int _pendingRepaint;
         private static int _closeRequested;
@@ -238,21 +242,18 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
 
         public static void EnqueueRawMouseMotion(int deltaX, int deltaY)
         {
-            if (deltaX == 0 && deltaY == 0)
+            if (!RawMouseWanted || deltaX == 0 && deltaY == 0)
                 return;
 
             lock (InputSync)
             {
-                if (_count != 0)
+                ref HostEvent queued = ref FindMergeable(RawMouseMotion, 0);
+                if (!Unsafe.IsNullRef(ref queued))
                 {
-                    ref HostEvent tail = ref _input[(_head + _count - 1) & (_input.Length - 1)];
-                    if (tail.Message == RawMouseMotion)
-                    {
-                        tail.WParam = unchecked((ulong)(long)(unchecked((int)(uint)tail.WParam) + deltaX));
-                        tail.LParam = unchecked((ulong)(long)(unchecked((int)(uint)tail.LParam) + deltaY));
-                        Signal();
-                        return;
-                    }
+                    queued.WParam = unchecked((ulong)(long)(unchecked((int)(uint)queued.WParam) + deltaX));
+                    queued.LParam = unchecked((ulong)(long)(unchecked((int)(uint)queued.LParam) + deltaY));
+                    Signal();
+                    return;
                 }
 
                 if (_count == _input.Length)
@@ -320,19 +321,35 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
             });
         }
 
+        // A mouse reports its travel and its position in turn, so the one ends no run of the other.
+        private static ref HostEvent FindMergeable(uint message, ulong window)
+        {
+            for (int i = _count - 1; i >= 0; i--)
+            {
+                ref HostEvent queued = ref _input[(_head + i) & (_input.Length - 1)];
+                if (queued.Message == message && queued.Window == window)
+                    return ref queued;
+
+                if (queued.Message != RawMouseMotion && (message != RawMouseMotion || queued.Message != WM_MOUSEMOVE))
+                    break;
+            }
+
+            return ref Unsafe.NullRef<HostEvent>();
+        }
+
         private static void Enqueue(in HostEvent hostEvent)
         {
             uint message = hostEvent.Message;
 
             lock (InputSync)
             {
-                if ((message == WM_MOUSEMOVE || message == WM_SIZE || message == WM_MOVE) && _count != 0)
+                if (message == WM_MOUSEMOVE || message == WM_SIZE || message == WM_MOVE)
                 {
-                    ref HostEvent tail = ref _input[(_head + _count - 1) & (_input.Length - 1)];
-                    if (tail.Message == message && tail.Window == hostEvent.Window)
+                    ref HostEvent queued = ref FindMergeable(message, hostEvent.Window);
+                    if (!Unsafe.IsNullRef(ref queued))
                     {
-                        tail = hostEvent;
-                        tail.Tick = Environment.TickCount64;
+                        queued = hostEvent;
+                        queued.Tick = Environment.TickCount64;
                         Signal();
                         return;
                     }

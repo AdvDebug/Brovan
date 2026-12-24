@@ -155,16 +155,18 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                     Registrations.RemoveAt(Index);
             }
 
-            if ((Flags & RIDEV_REMOVE) != 0)
-                return;
-
-            Registrations.Add(new RawInputRegistration
+            if ((Flags & RIDEV_REMOVE) == 0)
             {
-                UsagePage = UsagePage,
-                Usage = Usage,
-                Flags = Flags,
-                Target = Target,
-            });
+                Registrations.Add(new RawInputRegistration
+                {
+                    UsagePage = UsagePage,
+                    Usage = Usage,
+                    Flags = Flags,
+                    Target = Target,
+                });
+            }
+
+            HostEventQueue.RawMouseWanted = TryResolveUsage(GetState(Instance), UsageMouse, out _, out _);
         }
 
         internal static int RegistrationCount(BinaryEmulator Instance) => GetState(Instance).Registrations.Count;

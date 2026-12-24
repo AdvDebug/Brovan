@@ -14,6 +14,14 @@ using static Brovan.Core.Helpers.BinaryHelpers;
 
 namespace Brovan.Core.Emulation.OS.Windows.Win32k
 {
+    // NT merges input of one source only (IsEqualInputSource).
+    internal enum Win32kInputMerge : byte
+    {
+        Never,
+        Hardware,
+        Injected,
+    }
+
     internal readonly struct Win32kMessage
     {
         public readonly ulong Hwnd;
@@ -45,12 +53,19 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
         public readonly ulong ExtraInfo;
 
+        public readonly Win32kInputMerge Merge;
+
+        public Win32kMessage WithoutMerge() => new Win32kMessage(Hwnd, Message, WParam, LParam, Time, X, Y, TargetThreadId, Notification, IsInput,
+            AsksHit, Serial, Outside, ExtraInfo);
+
         // NT keeps this apart from the posted messages, which are read first.
         public bool IsInputQueued => IsInput || Message == Win32kHelper.WM_INPUT;
 
         public Win32kMessage(ulong Hwnd, uint Message, ulong WParam, ulong LParam, uint Time, int X, int Y, uint TargetThreadId = 0, bool Notification = false,
-            bool IsInput = false, bool AsksHit = false, uint Serial = 0, bool Outside = false, ulong ExtraInfo = 0)
+            bool IsInput = false, bool AsksHit = false, uint Serial = 0, bool Outside = false, ulong ExtraInfo = 0,
+            Win32kInputMerge Merge = Win32kInputMerge.Never)
         {
+            this.Merge = Merge;
             this.ExtraInfo = ExtraInfo;
             this.Outside = Outside;
             this.IsInput = IsInput;
@@ -167,26 +182,78 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
     internal sealed class Win32kMessageQueue
     {
-        private readonly Queue<Win32kMessage> Messages = new();
+        private Win32kMessage[] Messages = new Win32kMessage[16];
+        private int Head;
 
-        public int Count => Messages.Count;
+        public int Count { get; private set; }
 
         public int InputCount { get; private set; }
 
+        public ref readonly Win32kMessage this[int Index] => ref Slot(Index);
+
+        private ref Win32kMessage Slot(int Index)
+        {
+            ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual((uint)Index, (uint)Count);
+            return ref Messages[(Head + Index) & (Messages.Length - 1)];
+        }
+
         public void Enqueue(in Win32kMessage Message)
         {
+            if (Count == Messages.Length)
+            {
+                Win32kMessage[] Larger = new Win32kMessage[Count * 2];
+                Messages.AsSpan(Head).CopyTo(Larger);
+                Messages.AsSpan(0, Head).CopyTo(Larger.AsSpan(Count - Head));
+                (Messages, Head) = (Larger, 0);
+            }
+
+            Count++;
+            Slot(Count - 1) = Message;
             InputCount += Message.IsInputQueued ? 1 : 0;
-            Messages.Enqueue(Message);
         }
 
         public Win32kMessage Dequeue()
         {
-            Win32kMessage Message = Messages.Dequeue();
+            Win32kMessage Message = Slot(0);
             InputCount -= Message.IsInputQueued ? 1 : 0;
+            Head = (Head + 1) & (Messages.Length - 1);
+            Count--;
             return Message;
         }
 
-        public Queue<Win32kMessage>.Enumerator GetEnumerator() => Messages.GetEnumerator();
+        public void Replace(int Index, in Win32kMessage Message)
+        {
+            ref Win32kMessage Queued = ref Slot(Index);
+            InputCount += (Message.IsInputQueued ? 1 : 0) - (Queued.IsInputQueued ? 1 : 0);
+            Queued = Message;
+        }
+
+        public void RemoveAt(int Index)
+        {
+            InputCount -= Slot(Index).IsInputQueued ? 1 : 0;
+            for (int i = Index; i + 1 < Count; i++)
+                Slot(i) = Slot(i + 1);
+
+            Count--;
+        }
+
+        public Enumerator GetEnumerator() => new Enumerator(this);
+
+        public struct Enumerator
+        {
+            private readonly Win32kMessageQueue Queue;
+            private int Index;
+
+            internal Enumerator(Win32kMessageQueue Queue)
+            {
+                this.Queue = Queue;
+                Index = -1;
+            }
+
+            public readonly Win32kMessage Current => Queue[Index];
+
+            public bool MoveNext() => ++Index < Queue.Count;
+        }
     }
 
     internal static partial class Win32kHelper
@@ -6131,11 +6198,68 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
             long Age = Math.Max(Environment.TickCount64 - Event.Tick, 0);
             uint Time = Event.Time != 0 ? Event.Time : unchecked(Instance.WinHelper.KuserSharedData.CurrentTickCount - (uint)Age);
-            QueueMessage(State, new Win32kMessage(Hwnd, Message, WParam, LParam, Time, State.CursorScreenX, State.CursorScreenY,
-                IsInput: true, AsksHit: AsksHit, Serial: ++State.LastInputSerial, Outside: Event.Outside, ExtraInfo: Event.ExtraInfo));
+            Win32kInputMerge Merge = Event.NeverMerges ? Win32kInputMerge.Never : Event.Injected ? Win32kInputMerge.Injected : Win32kInputMerge.Hardware;
+            int Earlier = FindInputToMerge(Instance, State.MessageQueue, Hwnd, Message, Merge, ref WParam);
+            Win32kMessage Input = new Win32kMessage(Hwnd, Message, WParam, LParam, Time, State.CursorScreenX, State.CursorScreenY,
+                IsInput: true, AsksHit: AsksHit, Serial: ++State.LastInputSerial, Outside: Event.Outside, ExtraInfo: Event.ExtraInfo, Merge: Merge);
+
+            if (Earlier >= 0 && Message != WM_MOUSEMOVE)
+            {
+                RemoveMessageAt(State, Earlier, Input);
+            }
+            else
+            {
+                if (Earlier >= 0)
+                    RemoveMessageAt(State, Earlier);
+                QueueMessage(State, Input);
+            }
+
             State.HasOutsideInput |= Event.Outside;
             Instance.WakeSignal.Bump();
         }
+
+        // NT holds one mouse move apart from the queue until it is read or a button comes (CMouseProcessor::PostPendingMouseMove), so
+        // a newer move replaces it also behind keys and wheel turns. A wheel turn is added to the one right before it
+        // (GetCoalesceableMouseMessage). Raw input counts for neither.
+        internal static int FindInputToMerge(BinaryEmulator Instance, Win32kMessageQueue Queue, ulong Hwnd, uint Message, Win32kInputMerge Merge, ref ulong WParam)
+        {
+            bool Moves = Message == WM_MOUSEMOVE;
+            if (Merge == Win32kInputMerge.Never || !Moves && !IsWheel(Message))
+                return -1;
+
+            int Left = Queue.InputCount;
+            for (int i = Queue.Count - 1; i >= 0 && Left > 0; i--)
+            {
+                ref readonly Win32kMessage Queued = ref Queue[i];
+                Left -= Queued.IsInputQueued ? 1 : 0;
+                if (!Queued.IsInput || Queued.Hwnd != Hwnd && !SharesInputQueue(Instance, Queued.Hwnd, Hwnd))
+                    continue;
+
+                if (Queued.Message != Message || Queued.Merge != Merge)
+                {
+                    if (!Moves || IsQueuedPointerInput(Queued))
+                        return -1;
+
+                    continue;
+                }
+
+                if (Moves)
+                    return i;
+
+                short Delta = unchecked((short)((ushort)(Queued.WParam >> 16) + (ushort)(WParam >> 16)));
+                if (Delta == short.MinValue)
+                    return -1;
+
+                WParam = (ulong)(ushort)Delta << 16 | (ushort)WParam;
+                return i;
+            }
+
+            return -1;
+        }
+
+        private static bool SharesInputQueue(BinaryEmulator Instance, ulong Hwnd, ulong Other)
+            => Instance.WinHelper.GetWindow(Hwnd) is { } Window && Instance.WinHelper.GetWindow(Other) is { } Second
+                && SharesInputQueue(Instance, Window, Second.OwnerThreadId);
 
         private static bool PostMessage(BinaryEmulator Instance, Win32kState State, ulong Hwnd, uint Message, ulong WParam, ulong LParam, uint TargetThreadId = 0)
         {
@@ -6825,6 +6949,20 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         {
             uint Client = IsNonClientMouse(Message) ? Message + NonClientMouseDelta : Message;
             return Client is WM_XBUTTONDOWN or WM_XBUTTONUP or WM_XBUTTONDOWN + DoubleClickDelta;
+        }
+
+        // The read goes on with this input after its hook, so a newer one must not take its place.
+        internal static void HoldInput(BinaryEmulator Instance, in Win32kMessage Input)
+        {
+            Win32kMessageQueue Queue = GetState(Instance).MessageQueue;
+            for (int i = 0; i < Queue.Count; i++)
+            {
+                if (!Queue[i].IsInput || Queue[i].Serial != Input.Serial)
+                    continue;
+
+                Queue.Replace(i, Queue[i].WithoutMerge());
+                return;
+            }
         }
 
         internal static bool TakeInput(BinaryEmulator Instance, in Win32kMessage Input, bool Remove)
@@ -12212,24 +12350,13 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
         private static void RemoveMessageAt(Win32kState State, int Index, Win32kMessage? Replacement = null)
         {
-            Win32kMessageQueue Queue = State.MessageQueue;
             State.QueuedWakeBitsValid = false;
-
-            if (Index == 0 && Replacement == null)
-            {
-                Queue.Dequeue();
-                return;
-            }
-
-            int Count = Queue.Count;
-            for (int i = 0; i < Count; i++)
-            {
-                Win32kMessage Message = Queue.Dequeue();
-                if (i != Index)
-                    Queue.Enqueue(Message);
-                else if (Replacement is { } New)
-                    Queue.Enqueue(New);
-            }
+            if (Replacement is { } New)
+                State.MessageQueue.Replace(Index, New);
+            else if (Index == 0)
+                State.MessageQueue.Dequeue();
+            else
+                State.MessageQueue.RemoveAt(Index);
         }
 
         private static string ReadWindowTextPointer(BinaryEmulator Instance, ulong Address, bool Ansi)

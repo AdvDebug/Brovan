@@ -619,6 +619,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         internal bool Begin(BinaryEmulator Emulator)
         {
+            Win32k.Win32kHelper.HoldInput(Emulator, Input);
             if (Emulator.WinHelper.Hooks.Call(Win32k.Win32kHelper.MakeInputEvent(Emulator, Input, Removed, Skipped: false), this, Frame))
                 return true;
 

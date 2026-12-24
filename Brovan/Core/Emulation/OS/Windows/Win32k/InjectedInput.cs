@@ -12,6 +12,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         private const uint MouseFlagXUp = 0x0100;
         private const uint MouseFlagWheel = 0x0800;
         private const uint MouseFlagHWheel = 0x1000;
+        private const uint MouseFlagMoveNoCoalesce = 0x2000;
         private const uint MouseFlagVirtualDesk = 0x4000;
         private const uint MouseFlagAbsolute = 0x8000;
 
@@ -222,12 +223,13 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             if (Foreground != 0)
                 Win32kRawInput.DeliverHostRawMouse(Instance, Foreground, State.CursorScreenX - FromX, State.CursorScreenY - FromY);
 
-            DeliverInjected(Instance, State, WM_MOUSEMOVE, GetMouseKeys(Instance), 0, Origin);
+            DeliverInjected(Instance, State, WM_MOUSEMOVE, GetMouseKeys(Instance), 0, Origin, NeverMerges: (Flags & MouseFlagMoveNoCoalesce) != 0);
         }
 
         // A key goes to the window in front, pointer input to the window under the pointer. Where this process has no such
         // window only the state of the keys and the pointer changes.
-        private static void DeliverInjected(BinaryEmulator Instance, Win32kState State, uint Message, ulong WParam, ulong LParam, in InjectedOrigin Origin)
+        private static void DeliverInjected(BinaryEmulator Instance, Win32kState State, uint Message, ulong WParam, ulong LParam, in InjectedOrigin Origin,
+            bool NeverMerges = false)
         {
             bool Pointer = Message >= WM_MOUSEMOVE;
             ulong Capture = GetCaptureWindow(Instance);
@@ -278,6 +280,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 Outside = Outside,
                 Tick = Environment.TickCount64,
                 Injected = true,
+                NeverMerges = NeverMerges,
                 Time = Origin.Time,
                 ExtraInfo = Origin.ExtraInfo,
             };

@@ -608,6 +608,9 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
 
         private static unsafe void ForwardRawInput(IntPtr rawInput)
         {
+            if (!HostEventQueue.RawMouseWanted)
+                return;
+
             int headerSize = 8 + 2 * IntPtr.Size;
             byte* buffer = stackalloc byte[128];
             uint size = 128;
