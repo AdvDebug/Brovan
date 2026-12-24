@@ -88,6 +88,22 @@ namespace Brovan.Core.Helpers
             Data.CopyTo(new Span<byte>(Base + Offset, Data.Length));
         }
 
+        internal Action TakeFlush()
+        {
+            MemoryMappedViewAccessor Current = View;
+            return () =>
+            {
+                try
+                {
+                    Current?.Flush();
+                }
+                catch (ObjectDisposedException)
+                {
+                    // A hive that grew has a new map, and the pages of the old one went back to the file.
+                }
+            };
+        }
+
         public void Dispose()
         {
             try
@@ -257,6 +273,26 @@ namespace Brovan.Core.Helpers
             Interlocked.MemoryBarrier();
             return Reader.TryReadSequence(out uint First, out uint Second) && First == SeenSequence && Second == SeenSecondSequence
                 && (First == Second || DeadWrite == (First, Second));
+        }
+
+        internal Action TakeFlush()
+        {
+            if (Writer == null)
+                return null;
+
+            Action FlushMap = Map?.TakeFlush();
+            Action FlushFile = GeneralHelper.IO.TakeFlush(Handle);
+            return () =>
+            {
+                try
+                {
+                    FlushMap?.Invoke();
+                }
+                finally
+                {
+                    FlushFile();
+                }
+            };
         }
 
         internal bool CreateKey(string RelativePath, out bool CreatedNew)
