@@ -263,10 +263,13 @@ namespace Brovan.Core.Emulation.OS.Windows
         // The arrays can grow while another thread reads them.
         internal bool NamesWaitObject(WaitableHandleObject Object)
         {
-            foreach (WaitEntry Entry in ParkedObjects)
+            if (IoRequest is SharedWait { Watched: not null } Wait)
             {
-                if (ReferenceEquals(Entry.Waitable, Object))
-                    return true;
+                foreach (WaitEntry Entry in Wait.Objects)
+                {
+                    if (ReferenceEquals(Entry.Waitable, Object))
+                        return true;
+                }
             }
 
             WaitEntry[] Entries = WaitObjects;

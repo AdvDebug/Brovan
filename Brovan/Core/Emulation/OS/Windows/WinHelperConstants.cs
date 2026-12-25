@@ -2749,7 +2749,8 @@ namespace Brovan.Core.Emulation.OS.Windows
             WasAbandoned = Abandoned;
         }
 
-        internal bool IsNamedByWait(BinaryEmulator Instance) => _staysLocal || TargetedBy is { Count: > 0 } || Instance?.IsNamedByWait(this) == true;
+        // NT: a wait packet cannot name a mutant.
+        internal bool IsNamedByWait(BinaryEmulator Instance) => _staysLocal || Instance?.IsNamedByWait(this) == true;
 
         /// <returns>False when a wait names the mutex, when it moved already, or when its state is no longer the one given.</returns>
         internal bool TryMove(BinaryEmulator Instance, uint Owner, int Recursion, bool WasAbandoned)

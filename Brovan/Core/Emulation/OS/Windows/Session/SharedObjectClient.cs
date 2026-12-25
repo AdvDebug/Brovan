@@ -781,11 +781,13 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             ulong Sequence = Polling ? 0 : ++_nextWaitSequence;
             WaitEntry[] Kept = Polling ? Array.Empty<WaitEntry>() : State.WaitObjects.AsSpan(0, Count).ToArray();
-            State.ClearWaitObjects();
             State.UsesSharedObjects = true;
 
             byte[] Input = Request(Instance, Thread, SharedObjectHome.ObjectsSize(Objects.Length), out Span<byte> Body);
             SharedObjectHome.EncodeObjects(Body, WaitAll, Sequence, HostDeadline, Objects);
+
+            // Request can take an answer that moves a local object to the home, unless a wait names the object.
+            State.ClearWaitObjects();
 
             if (Polling)
                 return RemoteCalls.Start(Instance, new SharedObjectCall(SessionOperation.ObjectTryWait, State.CreationSequence, 0, Input, 0,
