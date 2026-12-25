@@ -136,6 +136,9 @@ namespace Brovan.Core.Settings
         // The pixels of one pattern brush, which the host keeps with 32 bits each.
         public static int BrushPatternBytes { get; private set; }
 
+        // The frame lists of the animated cursors of a process and the images of its cursors for the host.
+        public static int CursorBytes { get; private set; }
+
         // The points of all GDI paths of a process, which the host keeps with 9 bytes each.
         public static int GdiPathPoints { get; private set; }
 
@@ -382,6 +385,7 @@ namespace Brovan.Core.Settings
             RunningObjectBytes = (int)Megabytes(Pick(Off: 16, Minimal: 16, Medium: 8, High: 4, Aggressive: 2));
             SessionProcesses = (int)Pick(Off: 64, Minimal: 48, Medium: 32, High: 24, Aggressive: 16);
             BrushPatternBytes = (int)Megabytes(Pick(Off: 32, Minimal: 32, Medium: 16, High: 8, Aggressive: 4));
+            CursorBytes = (int)Megabytes(Pick(Off: 32, Minimal: 32, Medium: 16, High: 8, Aggressive: 4));
             GdiPathPoints = (int)Pick(Off: 1 << 20, Minimal: 1 << 20, Medium: 1 << 19, High: 1 << 18, Aggressive: 1 << 17);
             AlpcQueuedViewBytes = (long)Megabytes(Pick(Off: 64, Minimal: 64, Medium: 32, High: 16, Aggressive: 8));
             AlpcHandleBlobs = (int)Pick(Off: 1024, Minimal: 1024, Medium: 512, High: 256, Aggressive: 128);

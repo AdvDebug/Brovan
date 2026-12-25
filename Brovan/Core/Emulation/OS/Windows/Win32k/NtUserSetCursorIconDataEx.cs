@@ -80,6 +80,9 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                     || !TryReadFrames(Instance, Data, Frames, (int)FrameCount, (int)StepCount))
                     return Fail(Instance);
 
+                if (!Win32kHelper.TryChargeCursor(Instance, Data, ((int)FrameCount + (int)StepCount) * sizeof(ulong)))
+                    return Win32kHelper.FailWithError(Instance, Win32kHelper.ERROR_NOT_ENOUGH_MEMORY);
+
                 Win32kHelper.SetCursorIconData(Instance, Cursor, Data);
                 Instance.SetBooleanSyscallReturn(true);
                 return NTSTATUS.STATUS_SUCCESS;

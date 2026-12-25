@@ -590,6 +590,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             public ulong UpdateLockWindow;
             public readonly ulong[] SystemCursors = new ulong[Win32k.SystemCursors.Count];
             public readonly List<ulong> SharedCursorIcons = new();
+            public long CursorBytes;
             public readonly ulong[] SystemIcons = new ulong[Win32k.SystemIcons.Count];
             public bool CursorAssigned;
             public int CursorShowCount;
@@ -774,6 +775,8 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             public uint[] Rates;
 
             public HostCursor Host;
+
+            public int ChargedBytes;
         }
 
         internal sealed class Win32kTimer
@@ -12486,6 +12489,17 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 State.SharedCursorIcons.Add(Handle);
         }
 
+        internal static bool TryChargeCursor(BinaryEmulator Instance, Win32kCursorIcon Icon, int Bytes)
+        {
+            Win32kState State = GetState(Instance);
+            if (Bytes > MemoryBudget.CursorBytes - State.CursorBytes)
+                return false;
+
+            State.CursorBytes += Bytes;
+            Icon.ChargedBytes += Bytes;
+            return true;
+        }
+
         internal static bool TryGetCursorObject(BinaryEmulator Instance, ulong Handle, out Win32kCursorIcon Data)
             => GetState(Instance).CursorIcons.TryGetValue(Handle, out Data);
 
@@ -12574,6 +12588,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 return true;
 
             State.CursorIcons.Remove(Handle);
+            State.CursorBytes -= Icon.ChargedBytes;
             foreach (ulong Frame in Icon.Frames ?? [])
                 DestroyCursorIcon(Instance, Frame);
 
@@ -12664,9 +12679,16 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             if (!TryGetCursorIcon(Instance, State.CursorHandle, out Win32kCursorIcon Icon))
                 return HostCursor.Get(HostCursorShape.Arrow);
 
-            return Icon.Host ??= ReadIconImage(Instance, State.CursorHandle, HostCursor.MaxSide, out int Width, out int Height, KeepsInversion: true) is { } Pixels
-                ? new HostCursor(Pixels, Width, Height, Icon.HotspotX, Icon.HotspotY)
-                : HostCursor.Get(HostCursorShape.Arrow);
+            if (Icon.Host != null)
+                return Icon.Host;
+
+            if (ReadIconImage(Instance, State.CursorHandle, HostCursor.MaxSide, out int Width, out int Height, KeepsInversion: true) is not { } Pixels)
+                return Icon.Host = HostCursor.Get(HostCursorShape.Arrow);
+
+            HostCursor Image = new HostCursor(Pixels, Width, Height, Icon.HotspotX, Icon.HotspotY);
+            if (TryChargeCursor(Instance, Icon, Pixels.Length * sizeof(uint)))
+                Icon.Host = Image;
+            return Image;
         }
 
         // WM_PAINT is not queued. The message fetch reports one while the flag stands.
