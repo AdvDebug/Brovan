@@ -9405,12 +9405,12 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                     {
                         WinWindow Shown = Instance.WinHelper.GetWindow(TopLevel);
                         if (Shown != null && Shown.Visible && !Shown.Destroyed)
-                            InvalidateWholeWindow(Instance, Shown);
+                            InvalidateWholeWindow(Instance, Shown, RdwForOwner);
                     }
                 }
                 else
                 {
-                    InvalidateWholeWindow(Instance, Instance.WinHelper.GetWindow(Presented));
+                    InvalidateWholeWindow(Instance, Instance.WinHelper.GetWindow(Presented), RdwForOwner);
                 }
 
                 Present = true;
@@ -9428,7 +9428,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 WinWindow Repainted = Instance.WinHelper.GetWindow(RepaintWindow);
                 if (Repainted != null)
                 {
-                    InvalidateWholeWindow(Instance, Repainted);
+                    InvalidateWholeWindow(Instance, Repainted, RdwForOwner);
                     Instance.WinHelper.Composition.Compositor.Redraw(Instance, RepaintWindow);
                     Instance.WinHelper.ForeignFrames.Redraw(RepaintWindow);
                     Present = true;
@@ -11698,7 +11698,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
             // Nothing in a minimized window was invalidated.
             if (Restored)
-                InvalidateWholeWindow(Instance, Window);
+                InvalidateWholeWindow(Instance, Window, RdwForOwner);
             else
                 MarkWindowDirty(Instance, Window);
             Instance.WinHelper.MaterializeUserWindow(Window);
@@ -12321,6 +12321,9 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         // NT: lets an invalidation reach layered children.
         private const uint RdwReachLayered = 0x10000;
 
+        // The host repaints for the thread that owns the window.
+        private const uint RdwForOwner = 0x20000;
+
         // NT: zzzBltValidBits flags.
         private const uint RdwUncovered = RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN;
         private const uint RdwWholeWindow = RdwUncovered | RDW_FRAME;
@@ -12492,10 +12495,10 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             return true;
         }
 
-        internal static void InvalidateWholeWindow(BinaryEmulator Instance, WinWindow Window)
+        internal static void InvalidateWholeWindow(BinaryEmulator Instance, WinWindow Window, uint Origin = 0)
         {
             if (Window != null && !Window.Destroyed && Window.Visible)
-                InternalInvalidate(Instance, Window, null, RdwWholeWindow);
+                InternalInvalidate(Instance, Window, null, RdwWholeWindow | Origin);
         }
 
         // NT: xxxInternalInvalidate. Area is in screen coordinates, null for the whole window.
@@ -12719,7 +12722,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             if ((Flags & RDW_INVALIDATE) != 0)
             {
                 // NT: once another thread has invalidated the window, validation waits for the next BeginPaint.
-                if (!IsOwnedByCurrentThread(Instance, Window))
+                if ((Flags & RdwForOwner) == 0 && !IsOwnedByCurrentThread(Instance, Window))
                     Window.UpdateDirty = true;
 
                 if ((Flags & RDW_ERASE) != 0)
