@@ -22,11 +22,17 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         internal static bool TryGetIndex(string Module, ulong Name, out int Index)
         {
             Index = (int)Math.Min(Name - FirstName, int.MaxValue);
-            return Index < Groups.Length && string.Equals(Module, ModuleName, StringComparison.OrdinalIgnoreCase);
+            return Index < Groups.Length && IsOwnModule(Module);
         }
 
-        // NT: xxxClientLoadImage. Without a module user32 takes its own.
+        internal static bool IsOwnModule(string Module) => string.Equals(Module, ModuleName, StringComparison.OrdinalIgnoreCase);
+
         internal static bool BeginLoad(BinaryEmulator Instance, int Index)
+            => BeginLoadImage(Instance, Groups[Index], ImageIcon, WinSysHelper.ScaleDpiMetric(WinSysHelper.DpiMetricIconWidth, HostDisplayMetrics.SystemDpi), 0,
+                new IconLoad(Index, Instance.GetLastWinError()));
+
+        // NT: xxxClientLoadImage. Without a module user32 takes its own.
+        internal static bool BeginLoadImage(BinaryEmulator Instance, uint Group, uint Type, int Size, uint Flags, WinCallbackContinuation Then)
         {
             if (!Instance.WinHelper.AreUserCallbacksKnown()
                 || !Win32kHelper.TryBeginUserCallback(Instance, ClientLoadImageCallbackIndex, CallbackArgumentReserve, out ulong Callback, out ulong Message))
@@ -39,14 +45,14 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             BinaryPrimitives.WriteInt32LittleEndian(Data, Data.Length);
 
             Span<byte> Image = Data.Slice(Is64 ? 0x40 : 0x24);
-            int Size = WinSysHelper.ScaleDpiMetric(WinSysHelper.DpiMetricIconWidth, HostDisplayMetrics.SystemDpi);
-            BinaryPrimitives.WriteUInt32LittleEndian(Image, Groups[Index]);
+            BinaryPrimitives.WriteUInt32LittleEndian(Image, Group);
             Image = Image.Slice(Instance.WinHelper.PointerSize);
-            BinaryPrimitives.WriteUInt32LittleEndian(Image, ImageIcon);
+            BinaryPrimitives.WriteUInt32LittleEndian(Image, Type);
             BinaryPrimitives.WriteInt32LittleEndian(Image.Slice(4), Size);
             BinaryPrimitives.WriteInt32LittleEndian(Image.Slice(8), Size);
+            BinaryPrimitives.WriteUInt32LittleEndian(Image.Slice(12), Flags);
 
-            return Instance.WriteMemory(Message, Data) && Instance.WinHelper.EnterUserCallback(Callback, ClientLoadImageCallbackIndex, Message, new IconLoad(Index, Instance.GetLastWinError()));
+            return Instance.WriteMemory(Message, Data) && Instance.WinHelper.EnterUserCallback(Callback, ClientLoadImageCallbackIndex, Message, Then);
         }
 
         private sealed class IconLoad : WinCallbackContinuation

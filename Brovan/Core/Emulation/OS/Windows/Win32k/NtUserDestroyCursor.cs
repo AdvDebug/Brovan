@@ -10,7 +10,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             bool Destroyed = Win32kHelper.DestroyCursorIcon(Instance, Cursor);
 
             if (!Destroyed)
-                Instance.SetLastWinError(Win32kHelper.ERROR_INVALID_HANDLE);
+                Instance.SetLastWinError(Win32kHelper.ERROR_INVALID_CURSOR_HANDLE);
             Instance.SetBooleanSyscallReturn(Destroyed);
             return NTSTATUS.STATUS_SUCCESS;
         }

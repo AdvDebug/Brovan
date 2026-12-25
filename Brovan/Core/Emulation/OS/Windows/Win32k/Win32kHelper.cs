@@ -541,7 +541,8 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             public int QueuedNotifications;
             public ulong CursorHandle;
             public ulong UpdateLockWindow;
-            public ulong StockCursor;
+            public readonly ulong[] SystemCursors = new ulong[Win32k.SystemCursors.Count];
+            public readonly List<ulong> SharedCursorIcons = new();
             public readonly ulong[] SystemIcons = new ulong[Win32k.SystemIcons.Count];
             public bool CursorAssigned;
             public int CursorShowCount;
@@ -697,6 +698,18 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             public int HotspotY;
             public uint Flags;
             public uint BitsPerPixel;
+
+            public bool IsEmpty;
+
+            // The resource it came from. A name that is a number is in Id.
+            public string Module;
+            public string Name;
+            public ulong Id;
+
+            // Of an animated one, which has no image of its own.
+            public ulong[] Frames;
+            public int[] Steps;
+            public uint[] Rates;
         }
 
         internal sealed class Win32kTimer
@@ -11726,39 +11739,112 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             Win32kRawInput.ResetPointerBaseline(Instance, ClientX, ClientY);
         }
 
-        /// <summary>
-        /// Hands out the one handle every stock cursor resolves to. The shape is the host's, but a guest that asks
-        /// for a stock cursor has to get something other than NULL back: NULL is how it says "no cursor".
-        /// </summary>
-        internal static ulong EnsureStockCursor(BinaryEmulator Instance)
+        internal const ushort ResourceTypeCursor = 1;
+        internal const ushort ResourceTypeIcon = 3;
+        internal const uint CursorAnimated = 0x0008;
+        internal const uint CursorFrame = 0x0040;
+        internal const uint CursorKnownFlags = 0x104F;
+        private const uint CursorShared = 0x0004;
+        private const uint CursorUnlisted = 0x1000;
+
+        internal static ulong GetSystemCursor(BinaryEmulator Instance, int Index)
+        {
+            ref ulong Cursor = ref GetState(Instance).SystemCursors[Index];
+            if (Cursor == 0)
+                Cursor = Instance.WinHelper.ReserveUserHandle(WinSysHelper.UserHandleTypeCursor);
+
+            return Cursor;
+        }
+
+        // The loaded cursor gives its image to the handle that the program may know already.
+        internal static ulong KeepSystemCursor(BinaryEmulator Instance, int Index, ulong Loaded)
         {
             Win32kState State = GetState(Instance);
-            if (State.StockCursor == 0)
-                State.StockCursor = Instance.WinHelper.ReserveUserHandle(WinSysHelper.UserHandleTypeCursor);
+            ulong Cursor = GetSystemCursor(Instance, Index);
+            if (Cursor == 0 || State.CursorIcons.ContainsKey(Cursor))
+            {
+                DestroyCursorIcon(Instance, Loaded);
+                return Cursor;
+            }
 
-            return State.StockCursor;
+            if (State.CursorIcons.Remove(Loaded, out Win32kCursorIcon Icon))
+            {
+                State.SharedCursorIcons.Remove(Loaded);
+                Instance.WinHelper.ReleaseUserHandle(Loaded);
+                (Icon.Module, Icon.Id) = ("USER32", SystemCursors.GetName(Index));
+                State.CursorIcons[Cursor] = Icon;
+            }
+
+            return Cursor;
+        }
+
+        internal static bool IsCursor(BinaryEmulator Instance, ulong Handle)
+        {
+            Win32kState State = GetState(Instance);
+            return State.CursorIcons.ContainsKey(Handle) || Array.IndexOf(State.SystemCursors, Handle) >= 0;
         }
 
         internal static ulong SetCursorHandle(BinaryEmulator Instance, ulong Handle)
         {
             Win32kState State = GetState(Instance);
-            ulong Previous = State.CursorAssigned ? State.CursorHandle : EnsureStockCursor(Instance);
+            ulong Previous = GetCursorHandle(Instance);
 
             State.CursorHandle = Handle;
             State.CursorAssigned = true;
             ApplyCursorVisibility(Instance, State);
+            if (Previous != 0 && Previous != Handle && !IsCursor(Instance, Previous))
+                Instance.WinHelper.ReleaseUserHandle(Previous);
             return Previous;
+        }
+
+        // A name that is a number stands in the pointer of its string.
+        internal static bool TryReadResourceName(BinaryEmulator Instance, ulong UnicodeString, out ulong Id, out string Name)
+        {
+            Id = 0;
+            Name = null;
+            if (UnicodeString == 0 || !Instance.WinHelper.TryReadPointer(UnicodeString + (ulong)Instance.WinHelper.PointerSize, out ulong Buffer) || Buffer == 0)
+                return false;
+
+            if (Buffer <= ushort.MaxValue)
+            {
+                Id = Buffer;
+                return true;
+            }
+
+            return Instance.WinHelper.TryReadUnicodeString(UnicodeString, out Name, out _) && Name.Length != 0;
+        }
+
+        internal static ulong FindSharedCursorIcon(BinaryEmulator Instance, string Module, ulong Id, string Name, ushort Type, int Width, int Height, uint BitsPerPixel)
+        {
+            Win32kState State = GetState(Instance);
+            for (int i = State.SharedCursorIcons.Count - 1; i >= 0; i--)
+            {
+                Win32kCursorIcon Icon = State.CursorIcons[State.SharedCursorIcons[i]];
+                if (Icon.ResourceType == Type && Icon.Id == Id && string.Equals(Icon.Name, Name, StringComparison.OrdinalIgnoreCase)
+                    && string.Equals(Icon.Module, Module, StringComparison.OrdinalIgnoreCase)
+                    && (Icon.Frames != null || (Width == 0 || Icon.Width == Width) && (Height == 0 || Icon.Height / 2 == Height) && (BitsPerPixel == 0 || Icon.BitsPerPixel == BitsPerPixel)))
+                {
+                    return State.SharedCursorIcons[i];
+                }
+            }
+
+            return 0;
         }
 
         internal static void SetCursorIconData(BinaryEmulator Instance, ulong Handle, Win32kCursorIcon Data)
         {
-            GetState(Instance).CursorIcons[Handle] = Data;
+            Win32kState State = GetState(Instance);
+            State.CursorIcons[Handle] = Data;
+            if ((Data.Flags & (CursorShared | CursorUnlisted)) == CursorShared && Data.Module != null && !State.SharedCursorIcons.Contains(Handle))
+                State.SharedCursorIcons.Add(Handle);
         }
 
+        internal static bool TryGetCursorObject(BinaryEmulator Instance, ulong Handle, out Win32kCursorIcon Data)
+            => GetState(Instance).CursorIcons.TryGetValue(Handle, out Data);
+
+        // An animated one answers with its first frame.
         internal static bool TryGetCursorIcon(BinaryEmulator Instance, ulong Handle, out Win32kCursorIcon Data)
-        {
-            return GetState(Instance).CursorIcons.TryGetValue(Handle, out Data);
-        }
+            => TryGetCursorObject(Instance, Handle, out Data) && (Data.Frames == null || TryGetCursorObject(Instance, Data.Frames[0], out Data));
 
         // The mask and the image of an icon, and whether the image carries alpha. Without a color bitmap the image is the
         // second half of the mask.
@@ -11829,13 +11915,26 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             Win32kState State = GetState(Instance);
 
             // NT: a program does not own these, and its call succeeds.
-            if (Handle != 0 && Array.IndexOf(State.SystemIcons, Handle) >= 0)
+            if (Handle != 0 && (Array.IndexOf(State.SystemIcons, Handle) >= 0 || Array.IndexOf(State.SystemCursors, Handle) >= 0))
                 return true;
 
-            if (!State.CursorIcons.Remove(Handle))
+            if (!State.CursorIcons.TryGetValue(Handle, out Win32kCursorIcon Icon))
                 return false;
 
-            if (Handle != State.StockCursor && Handle != State.CursorHandle)
+            if ((Icon.Flags & CursorShared) != 0)
+                return true;
+
+            State.CursorIcons.Remove(Handle);
+            foreach (ulong Frame in Icon.Frames ?? [])
+                DestroyCursorIcon(Instance, Frame);
+
+            if (Icon.MaskBitmap != 0)
+                DeleteGdiObject(Instance, Icon.MaskBitmap);
+            if (Icon.ColorBitmap != 0)
+                DeleteGdiObject(Instance, Icon.ColorBitmap);
+
+            // SetCursor releases the handle of the current one.
+            if (Handle != State.CursorHandle)
                 Instance.WinHelper.ReleaseUserHandle(Handle);
 
             return true;
@@ -11844,7 +11943,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         internal static ulong GetCursorHandle(BinaryEmulator Instance)
         {
             Win32kState State = GetState(Instance);
-            return State.CursorAssigned ? State.CursorHandle : EnsureStockCursor(Instance);
+            return State.CursorAssigned ? State.CursorHandle : GetSystemCursor(Instance, SystemCursors.Wait);
         }
 
         internal static bool IsCursorShowing(BinaryEmulator Instance)
