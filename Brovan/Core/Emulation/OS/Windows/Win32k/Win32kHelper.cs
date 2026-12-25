@@ -379,6 +379,12 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         internal const uint WM_KILLFOCUS = 0x0008;
         internal const uint WM_ACTIVATEAPP = 0x001C;
         internal const uint WM_NCACTIVATE = 0x0086;
+        private const uint WM_QUERYENDSESSION = 0x0011;
+        internal const uint WM_QUERYOPEN = 0x0013;
+        private const uint WM_VKEYTOITEM = 0x002E;
+        private const uint WM_CHARTOITEM = 0x002F;
+        private const uint WM_POWERBROADCAST = 0x0218;
+        private const uint WM_DEVICECHANGE = 0x0219;
         internal const uint WM_MOVE = 0x0003;
         internal const uint WM_WINDOWPOSCHANGING = 0x0046;
         internal const uint WM_WINDOWPOSCHANGED = 0x0047;
@@ -12843,6 +12849,18 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                         InitScrollInfo(Instance, Window);
 
                     return 1;
+
+                case WM_NCACTIVATE:
+                case WM_QUERYENDSESSION:
+                case WM_QUERYOPEN:
+                case WM_POWERBROADCAST:
+                case WM_DEVICECHANGE:
+                    return 1;
+
+                // NT: no key was handled.
+                case WM_VKEYTOITEM:
+                case WM_CHARTOITEM:
+                    return ulong.MaxValue;
 
                 case WM_PAINT:
                     Deferred = ContinuePaint(Instance, new WinPaintBegin { Hwnd = Window.Hwnd }, 0, out _);
