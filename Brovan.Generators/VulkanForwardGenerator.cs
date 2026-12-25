@@ -4,6 +4,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Text;
+using System.Text.RegularExpressions;
 using System.Xml.Linq;
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.Text;
@@ -4569,7 +4570,8 @@ namespace Brovan.Generators
             db.AppendLine("                default: return -3;");
             db.AppendLine("            }");
             db.AppendLine("        }");
-            db.Append(methodB);
+            db.Append(Regex.Replace(methodB.ToString(), "BrovVulkLayout\\.MemberOffset\\[\"(\\w+)\\.(\\w+)\"\\]",
+                x => ComputeLayout(m, x.Groups[1].Value, cache).Offsets[x.Groups[2].Value].ToString()));
             db.AppendLine();
             db.Append("        internal static readonly System.Collections.Generic.HashSet<uint> MayLoseDevice = new System.Collections.Generic.HashSet<uint> { ").Append(loseB).AppendLine("};");
             db.Append("        internal static readonly System.Collections.Generic.HashSet<uint> RunsBesideAcquire = new System.Collections.Generic.HashSet<uint> { ").Append(besideB).AppendLine("};");

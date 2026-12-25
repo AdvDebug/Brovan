@@ -441,6 +441,44 @@ namespace Brovan.Tests
         }
 
         [Fact]
+        public void ForgettingAHandleForgetsWhatWasMadeFromIt()
+        {
+            using GenState St = new GenState();
+            uint Device = St.Register((IntPtr)0x1000, "VkBuffer", 0);
+            uint First = BrovVulkGenDispatch.GuestIdBase, Far = BrovVulkGenDispatch.GuestIdBase + (1u << 20);
+            List<uint> Pools = new List<uint>();
+            for (int k = 0; k < 600; k++)
+                Pools.Add(St.Register((IntPtr)(0x2000 + k * 16), "VkDescriptorPool", Device));
+            for (uint k = 0; k < 600; k++)
+            {
+                AddId(St, First + k, (IntPtr)(0x100000 + k * 16), "VkDescriptorSet", Pools[(int)k % 3]);
+                AddId(St, Far + k * 4096, (IntPtr)(0x200000 + k * 16), "VkDescriptorSet", Pools[(int)k % 3]);
+            }
+
+            St.Forget(First + 3);
+            St.Forget(Far + 597 * 4096);
+            St.ForgetChildren(Pools[0]);
+            Assert.Equal("VkDescriptorPool", St.TypeOf(Pools[0]));
+            for (uint k = 0; k < 600; k++)
+            {
+                string? Wanted = k % 3 == 0 ? null : "VkDescriptorSet";
+                Assert.Equal(Wanted, St.TypeOf(First + k));
+                Assert.Equal(Wanted, St.TypeOf(Far + k * 4096));
+                Assert.Equal(k % 3 == 0 ? 0 : First + k, St.IdOf((IntPtr)(0x100000 + k * 16), "VkDescriptorSet"));
+            }
+
+            AddId(St, First + 3, (IntPtr)0x300000, "VkDescriptorSet", Pools[0]);
+            Assert.Equal((IntPtr)0x300000, St.Lookup(First + 3, "VkDescriptorSet"));
+            St.Forget(Pools[1]);
+            Assert.Null(St.TypeOf(First + 1));
+            Assert.Equal("VkDescriptorSet", St.TypeOf(First + 2));
+            St.Forget(Device);
+            Assert.All(Pools, Id => Assert.Null(St.TypeOf(Id)));
+            Assert.Null(St.TypeOf(First + 2));
+            Assert.Null(St.TypeOf(Far + 2 * 4096));
+        }
+
+        [Fact]
         public void PlainStructsDecodeByteForByte()
         {
             using GenState St = new GenState();

@@ -557,11 +557,151 @@ namespace Brovan.Core.Emulation.OS.Windows
             public ulong Named;
 
             public bool OnWindow;
+
+            public uint FirstChild;
+            public uint NextSibling;
+            public uint PreviousSibling;
         }
 
-        private readonly Dictionary<uint, HandleEntry> _handles = new Dictionary<uint, HandleEntry>();
-        private readonly Dictionary<(IntPtr Ptr, string Type), uint> _ids = new Dictionary<(IntPtr, string), uint>();
-        private readonly Dictionary<uint, HashSet<uint>> _children = new Dictionary<uint, HashSet<uint>>();
+        private sealed class HandlePages
+        {
+            private const int PageBits = 8;
+            private const int PageSize = 1 << PageBits;
+
+            private HandleEntry[]?[] _pages = new HandleEntry[]?[16];
+            private int[] _live = new int[16];
+
+            public ref HandleEntry FindOrNull(uint index)
+            {
+                uint page = index >> PageBits;
+                if (page < (uint)_pages.Length && _pages[page] is HandleEntry[] entries)
+                {
+                    ref HandleEntry e = ref entries[index & (PageSize - 1)];
+                    if (e.Type != null)
+                        return ref e;
+                }
+                return ref Unsafe.NullRef<HandleEntry>();
+            }
+
+            public void Add(uint index, in HandleEntry e)
+            {
+                int page = (int)(index >> PageBits);
+                if (page >= _pages.Length)
+                {
+                    int pages = Math.Max(page + 1, _pages.Length * 2);
+                    Array.Resize(ref _pages, pages);
+                    Array.Resize(ref _live, pages);
+                }
+
+                ref HandleEntry slot = ref (_pages[page] ??= new HandleEntry[PageSize])[index & (PageSize - 1)];
+                if (slot.Type == null)
+                    _live[page]++;
+                slot = e;
+            }
+
+            public void Remove(uint index, ref HandleEntry found)
+            {
+                found = default;
+                int page = (int)(index >> PageBits);
+                if (--_live[page] == 0)
+                    _pages[page] = null;
+            }
+
+            public IEnumerable<uint> Indices()
+            {
+                for (int page = 0; page < _pages.Length; page++)
+                {
+                    for (int k = 0; _pages[page] is HandleEntry[] entries && k < PageSize; k++)
+                    {
+                        if (entries[k].Type != null)
+                            yield return (uint)(page << PageBits | k);
+                    }
+                }
+            }
+        }
+
+        // Host ids count up from 1 and the guest hands out its ids from GuestIdBase, so pages of entries hold both.
+        // The guest can also name any id, and one past PagedGuestIds costs a dictionary entry and not a page.
+        private sealed class HandleTable
+        {
+            private const uint PagedGuestIds = 1 << 16;
+
+            private readonly HandlePages _host = new HandlePages();
+            private readonly HandlePages _guest = new HandlePages();
+            private readonly Dictionary<uint, HandleEntry> _farGuest = new Dictionary<uint, HandleEntry>();
+
+            public ref HandleEntry FindOrNull(uint id)
+            {
+                if (id < BrovVulkGenDispatch.GuestIdBase)
+                    return ref _host.FindOrNull(id);
+                if (id - BrovVulkGenDispatch.GuestIdBase < PagedGuestIds)
+                    return ref _guest.FindOrNull(id - BrovVulkGenDispatch.GuestIdBase);
+                return ref CollectionsMarshal.GetValueRefOrNullRef(_farGuest, id);
+            }
+
+            public bool TryGetValue(uint id, out HandleEntry e)
+            {
+                ref HandleEntry found = ref FindOrNull(id);
+                bool has = !Unsafe.IsNullRef(ref found);
+                e = has ? found : default;
+                return has;
+            }
+
+            public bool ContainsKey(uint id) => !Unsafe.IsNullRef(ref FindOrNull(id));
+
+            public void Add(uint id, in HandleEntry e)
+            {
+                if (id < BrovVulkGenDispatch.GuestIdBase)
+                    _host.Add(id, e);
+                else if (id - BrovVulkGenDispatch.GuestIdBase < PagedGuestIds)
+                    _guest.Add(id - BrovVulkGenDispatch.GuestIdBase, e);
+                else
+                    _farGuest[id] = e;
+            }
+
+            public bool Remove(uint id, out HandleEntry e)
+            {
+                ref HandleEntry found = ref FindOrNull(id);
+                if (Unsafe.IsNullRef(ref found))
+                {
+                    e = default;
+                    return false;
+                }
+
+                e = found;
+                if (id < BrovVulkGenDispatch.GuestIdBase)
+                    _host.Remove(id, ref found);
+                else if (id - BrovVulkGenDispatch.GuestIdBase < PagedGuestIds)
+                    _guest.Remove(id - BrovVulkGenDispatch.GuestIdBase, ref found);
+                else
+                    _farGuest.Remove(id);
+                return true;
+            }
+
+            public IEnumerable<uint> Keys
+            {
+                get
+                {
+                    foreach (uint index in _host.Indices())
+                        yield return index;
+                    foreach (uint index in _guest.Indices())
+                        yield return BrovVulkGenDispatch.GuestIdBase + index;
+                    foreach (uint id in _farGuest.Keys)
+                        yield return id;
+                }
+            }
+        }
+
+        // Few handles share a pointer, so the pointer alone spreads them.
+        private sealed class ByPointer : IEqualityComparer<(IntPtr Ptr, string Type)>
+        {
+            public bool Equals((IntPtr Ptr, string Type) x, (IntPtr Ptr, string Type) y) => x.Ptr == y.Ptr && x.Type == y.Type;
+
+            public int GetHashCode((IntPtr Ptr, string Type) key) => key.Ptr.GetHashCode();
+        }
+
+        private readonly HandleTable _handles = new HandleTable();
+        private readonly Dictionary<(IntPtr Ptr, string Type), uint> _ids = new Dictionary<(IntPtr, string), uint>(new ByPointer());
         private readonly Stack<uint> _forgetting = new Stack<uint>();
         // Pipeline ids handed out before their host pipeline exists. They are not in _handles until applied.
         private readonly Dictionary<uint, (BrovVulkParks.HostCall? Call, int Index, uint Device)> _deferredPipelines = new();
@@ -930,7 +1070,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             for (uint k = 0; k < count; k++)
             {
                 uint id = ((uint*)ids)[k];
-                if (id < BrovVulkGenDispatch.GuestIdBase || id == uint.MaxValue || _handles.ContainsKey(id) || !_guestIdScratch.Add(id))
+                if (id < BrovVulkGenDispatch.GuestIdBase || id == uint.MaxValue || _handles.ContainsKey(id) || (count != 1 && !_guestIdScratch.Add(id)))
                     throw new InvalidOperationException($"BrovVulk generic: guest id 0x{id:X} for {type} is not free.");
             }
         }
@@ -956,21 +1096,45 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         private void Add(uint id, IntPtr ptr, string type, uint parent)
         {
-            uint device = type == "VkDevice" ? id
-                : parent != 0 && _handles.TryGetValue(parent, out HandleEntry owner) ? owner.Device : 0;
-            _handles[id] = new HandleEntry(ptr, type, parent, ++_serial, device) { OnWindow = type is "VkSurfaceKHR" or "VkSwapchainKHR" };
-            _ids[(ptr, type)] = id;
-
-            if (parent != 0)
+            HandleEntry entry = new HandleEntry(ptr, type, parent, ++_serial, 0) { OnWindow = type is "VkSurfaceKHR" or "VkSwapchainKHR" };
+            ref HandleEntry owner = ref _handles.FindOrNull(parent);
+            if (!Unsafe.IsNullRef(ref owner))
             {
-                if (!_children.TryGetValue(parent, out HashSet<uint>? siblings))
-                {
-                    siblings = new HashSet<uint>();
-                    _children[parent] = siblings;
-                }
-                siblings.Add(id);
+                entry.Device = owner.Device;
+                entry.NextSibling = owner.FirstChild;
+                owner.FirstChild = id;
+                ref HandleEntry next = ref _handles.FindOrNull(entry.NextSibling);
+                if (!Unsafe.IsNullRef(ref next))
+                    next.PreviousSibling = id;
             }
+
+            if (type == "VkDevice")
+                entry.Device = id;
+            _handles.Add(id, entry);
+            _ids[(ptr, type)] = id;
         }
+
+        private void LeaveSiblings(uint id, in HandleEntry e)
+        {
+            ref HandleEntry next = ref _handles.FindOrNull(e.NextSibling);
+            if (!Unsafe.IsNullRef(ref next))
+                next.PreviousSibling = e.PreviousSibling;
+
+            ref HandleEntry previous = ref _handles.FindOrNull(e.PreviousSibling);
+            if (!Unsafe.IsNullRef(ref previous))
+            {
+                previous.NextSibling = e.NextSibling;
+                return;
+            }
+
+            ref HandleEntry parent = ref _handles.FindOrNull(e.Parent);
+            if (!Unsafe.IsNullRef(ref parent) && parent.FirstChild == id)
+                parent.FirstChild = e.NextSibling;
+        }
+
+        private uint ChildAfter(uint id) => _handles.TryGetValue(id, out HandleEntry e) ? e.NextSibling : 0;
+
+        private uint FirstChildOf(uint id) => _handles.TryGetValue(id, out HandleEntry e) ? e.FirstChild : 0;
 
         public bool HasLostDevice => _lostDevices.Count != 0;
 
@@ -1055,8 +1219,8 @@ namespace Brovan.Core.Emulation.OS.Windows
 
                 return IntPtr.Zero;
             }
-            ref HandleEntry e = ref CollectionsMarshal.GetValueRefOrNullRef(_handles, id);
-            if (!System.Runtime.CompilerServices.Unsafe.IsNullRef(ref e) && e.Type == type)
+            ref HandleEntry e = ref _handles.FindOrNull(id);
+            if (!Unsafe.IsNullRef(ref e) && e.Type == type)
             {
                 if (e.Device != 0)
                 {
@@ -1122,6 +1286,9 @@ namespace Brovan.Core.Emulation.OS.Windows
                         device = e.Ptr;
                     else if (_handles.TryGetValue(e.Parent, out HandleEntry parent) && parent.Type == "VkDevice")
                         device = parent.Ptr;
+                    LeaveSiblings(next, e);
+                    for (uint child = e.FirstChild; child != 0; child = ChildAfter(child))
+                        _forgetting.Push(child);
                     Retire.ForgetObject(e.Ptr, e.Type);
                     if (_openRecordings.Count != 0 && MayBeBound(e.Named))
                         InvalidateBound(e.Ptr, e.Type, e.Named);
@@ -1217,8 +1384,6 @@ namespace Brovan.Core.Emulation.OS.Windows
                     if (_ids.TryGetValue((e.Ptr, e.Type), out uint mapped) && mapped == next)
                         _ids.Remove((e.Ptr, e.Type));
 
-                    if (e.Parent != 0 && _children.TryGetValue(e.Parent, out HashSet<uint>? siblings))
-                        siblings.Remove(next);
                 }
 
                 _mappings.Remove(next);
@@ -1236,21 +1401,12 @@ namespace Brovan.Core.Emulation.OS.Windows
                     share.Owner.ReleaseGpuShare(share.Hold);
                 if (_viewableStorage.Count != 0 && _viewableStorage.Remove(next, out ViewableStorage? storage))
                     storage.Owner.ReleaseSharedStorage(storage.Storage);
-
-                if (_children.Remove(next, out HashSet<uint>? children))
-                {
-                    foreach (uint child in children)
-                        _forgetting.Push(child);
-                }
             }
         }
 
         public void ForgetChildren(uint id)
         {
-            if (!_children.Remove(id, out HashSet<uint>? children))
-                return;
-
-            foreach (uint child in children)
+            for (uint child; (child = FirstChildOf(id)) != 0;)
                 Forget(child);
         }
 
@@ -1695,8 +1851,9 @@ namespace Brovan.Core.Emulation.OS.Windows
                     continue;
                 Retire.Unhold(set.Device, IntPtr.Zero, null, _released.ToArray());
                 uint id = IdOf(entry.Key, "VkDescriptorSet");
-                if (_handles.TryGetValue(id, out HandleEntry e))
-                    _handles[id] = e with { Serial = ++_serial };
+                ref HandleEntry e = ref _handles.FindOrNull(id);
+                if (!Unsafe.IsNullRef(ref e))
+                    e.Serial = ++_serial;
             }
         }
 
@@ -2357,10 +2514,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         public void ResetPoolRecordings(uint poolId)
         {
-            if (!_children.TryGetValue(poolId, out HashSet<uint>? children))
-                return;
-
-            foreach (uint child in children)
+            for (uint child = FirstChildOf(poolId); child != 0; child = ChildAfter(child))
             {
                 if (_handles.TryGetValue(child, out HandleEntry e) && e.Type == "VkCommandBuffer")
                     ResetRecording(e.Ptr);
@@ -2615,8 +2769,8 @@ namespace Brovan.Core.Emulation.OS.Windows
             foreach (IntPtr view in extent.Views ?? Array.Empty<IntPtr>())
             {
                 HoldFor(CallDevice, framebuffer, "VkFramebuffer", view, "VkImageView");
-                ref HandleEntry entry = ref CollectionsMarshal.GetValueRefOrNullRef(_handles, IdOf(view, "VkImageView"));
-                if (!System.Runtime.CompilerServices.Unsafe.IsNullRef(ref entry))
+                ref HandleEntry entry = ref _handles.FindOrNull(IdOf(view, "VkImageView"));
+                if (!Unsafe.IsNullRef(ref entry))
                     entry.Named = ulong.MaxValue;
             }
         }
@@ -4709,18 +4863,12 @@ namespace Brovan.Core.Emulation.OS.Windows
         public IntPtr[] DevicesOf(uint instance)
         {
             List<IntPtr>? devices = null;
-            if (_children.TryGetValue(instance, out HashSet<uint>? physicalDevices))
+            for (uint physicalDevice = FirstChildOf(instance); physicalDevice != 0; physicalDevice = ChildAfter(physicalDevice))
             {
-                foreach (uint physicalDevice in physicalDevices)
+                for (uint id = FirstChildOf(physicalDevice); id != 0; id = ChildAfter(id))
                 {
-                    if (!_children.TryGetValue(physicalDevice, out HashSet<uint>? made))
-                        continue;
-
-                    foreach (uint id in made)
-                    {
-                        if (_handles.TryGetValue(id, out HandleEntry e) && e.Type == "VkDevice")
-                            (devices ??= new List<IntPtr>()).Add(e.Ptr);
-                    }
+                    if (_handles.TryGetValue(id, out HandleEntry e) && e.Type == "VkDevice")
+                        (devices ??= new List<IntPtr>()).Add(e.Ptr);
                 }
             }
 

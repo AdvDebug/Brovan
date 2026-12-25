@@ -27,7 +27,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         internal static readonly int BufferViewRange = BrovVulkLayout.MemberOffset["VkBufferViewCreateInfo.range"];
         private static readonly int ImageViewCreateInfoSid = Array.IndexOf(BrovVulkStructMeta.STypes, (uint)BrovVulkConstants.VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO);
         private static readonly int PipelineLayoutSid = Array.IndexOf(BrovVulkStructMeta.STypes, (uint)BrovVulkConstants.VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO);
-        private static readonly Dictionary<int, int> ColorCounts = ColorCountMembers(
+        private static readonly int[] ColorCounts = ColorCountMembers(
             (BrovVulkConstants.VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO, "VkPipelineRenderingCreateInfo.colorAttachmentCount"),
             (BrovVulkConstants.VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO, "VkPipelineColorBlendStateCreateInfo.attachmentCount"),
             (BrovVulkConstants.VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_LOCATION_INFO, "VkRenderingAttachmentLocationInfo.colorAttachmentCount"),
@@ -335,8 +335,8 @@ namespace Brovan.Core.Emulation.OS.Windows
                 st.CheckImageView(dst);
             else if (sid == PipelineLayoutSid)
                 st.CheckPipelineLayout(dst);
-            else if (ColorCounts.TryGetValue(sid, out int colorCount))
-                st.CheckColorCount(*(uint*)(dst + colorCount));
+            else if (ColorCounts[sid] != 0)
+                st.CheckColorCount(*(uint*)(dst + ColorCounts[sid]));
             else if (sid == GraphicsPipelineSid)
                 st.CheckSubpass(*(IntPtr*)(dst + GraphicsPipelinePass), *(uint*)(dst + GraphicsPipelineSubpass));
             else if (sid == BufferViewCreateInfoSid)
@@ -364,9 +364,10 @@ namespace Brovan.Core.Emulation.OS.Windows
             }
         }
 
-        private static Dictionary<int, int> ColorCountMembers(params (int SType, string Member)[] members)
+        // By struct id. No count is a struct's first member, so 0 marks a struct without one.
+        private static int[] ColorCountMembers(params (int SType, string Member)[] members)
         {
-            Dictionary<int, int> counts = new Dictionary<int, int>();
+            int[] counts = new int[BrovVulkStructMeta.STypes.Length];
             foreach ((int sType, string member) in members)
             {
                 int sid = Array.IndexOf(BrovVulkStructMeta.STypes, (uint)sType);
