@@ -278,6 +278,29 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             if (Instance.WinHelper.BeginClientPfnFetch())
                 return NTSTATUS.STATUS_SUCCESS;
 
+            MenuLoop Loop = OpenPopup(Instance, State, Window, Menu, Flags);
+            return Win32kRoutine.Start(Instance, Routine => Loop.RunPopup(Routine, State, Flags, X, Y, Exclude));
+        }
+
+        // NT makes the command of a double click on that part of the caption the default item.
+        internal static IEnumerator<RoutineStep> TrackSystemMenu(BinaryEmulator Instance, Win32kRoutine R, WinWindow Window, uint Default, int X, int Y)
+        {
+            const uint Flags = TpmSystemMenu | TpmRightButton;
+
+            yield return RoutineStep.Do(E => Window.SystemMenu == null && Win32kMenu.GetSystemMenu(E, Window, false, out _));
+            WindowsThreadState State = WinEmulatedThread.GetState(Instance.CurrentThread);
+            WinMenu Menu = Win32kMenu.Get(Instance, Win32kMenu.SystemSubMenu(Instance, Window));
+            if (Menu == null || State.MenuLoop != null || Instance.WinHelper.GetWindow(Window.Hwnd) != Window)
+                yield break;
+
+            Win32kMenu.UpdateSystemMenu(Instance, Window);
+            Win32kMenu.SetDefaultItem(Instance, Menu, Default, ByPosition: false);
+            yield return RoutineStep.Call(OpenPopup(Instance, State, Window, Menu, Flags).RunPopup(R, State, Flags, X, Y, null));
+            R.ReturnValue = 0;
+        }
+
+        private static MenuLoop OpenPopup(BinaryEmulator Instance, WindowsThreadState State, WinWindow Window, WinMenu Menu, uint Flags)
+        {
             MenuLoop Loop = new MenuLoop(Instance, Window, State.MenuLoop)
             {
                 RightButton = (Flags & TpmRightButton) != 0,
@@ -294,7 +317,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 DroppedLeft = (Menu.Flags & Win32kMenu.MenuFlagRightToLeft) != 0,
             };
             State.MenuLoop = Loop;
-            return Win32kRoutine.Start(Instance, Routine => Loop.RunPopup(Routine, State, Flags, X, Y, Exclude));
+            return Loop;
         }
 
         private bool IsButtonHeld => (Win32kHelper.GetKeyState(Instance, RightButton ? VkRightButton : VkLeftButton) & 0x8000) != 0;
@@ -392,10 +415,12 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 return Win32kHelper.MoveCapture(E, Notify, 0);
             });
             yield return RoutineStep.Send(Notify, WM_SETCURSOR, Notify, MsgfMenu);
-            if (Root.IsMenuBar)
+            ulong Told = Root.Menu?.Handle ?? 0;
+            if (Root.IsMenuBar || Root.IsSystemMenu)
             {
                 yield return RoutineStep.Do(E => NotifyWindow is { SystemMenu: null } Window && Win32kMenu.GetSystemMenu(E, Window, false, out _));
-                if (!TryTakeBarMenus())
+                Told = GetInitMenu(out WinMenu System)?.Handle ?? 0;
+                if (Root.IsMenuBar && !TryTakeBarMenus(System, Told))
                 {
                     yield return RoutineStep.Do(GiveCaptureBack);
                     R.Answer = 0;
@@ -404,26 +429,35 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             }
 
             if (!NoNotify)
-                yield return RoutineStep.Send(Notify, WM_INITMENU, Root.Menu.Handle, 0);
+                yield return RoutineStep.Send(Notify, WM_INITMENU, Told, 0);
 
             ByPosition = (Root.Menu.Flags & Win32kMenu.MnsNotifyByPos) != 0;
             R.Answer = NotifyWindow == null || Root.Gone ? 0u : 1u;
         }
 
-        // NT: xxxGetInitMenuParam. A child has its system menu only.
-        private bool TryTakeBarMenus()
+        // NT: xxxGetInitMenuParam. The system menu is set up only where it is the answer.
+        private WinMenu GetInitMenu(out WinMenu System)
         {
-            if (NotifyWindow is not { } Window)
+            System = NotifyWindow is { } Window && Win32kMenu.HasSystemMenuStyle(Window) ? Window.SystemMenu : null;
+            if (NotifyWindow is { Minimized: false } Shown && Win32kMenu.GetBar(Shown) is { Items.Count: > 0 } Bar)
+                return Bar;
+
+            if (System != null)
+                Win32kMenu.UpdateSystemMenu(Instance, NotifyWindow);
+            return System;
+        }
+
+        private bool TryTakeBarMenus(WinMenu System, ulong First)
+        {
+            if (First == 0 || NotifyWindow is not { } Window)
                 return false;
 
-            WinMenu Bar = Win32kMenu.GetBar(Window);
-            WinMenu System = Win32kMenu.HasSystemMenuStyle(Window) ? Window.SystemMenu : null;
-            if (Bar == null && System == null)
-                return false;
+            bool OnlySystem = System?.Handle == First;
+            if (!OnlySystem && System != null)
+                Win32kMenu.UpdateSystemMenu(Instance, Window);
 
-            Win32kMenu.UpdateSystemMenu(Instance, Window);
             Win32kMenu.PlaceSystemMenu(Instance, Window);
-            Root.SetBarMenus(Bar ?? System, Bar != null ? System : null, Bar == null);
+            Root.SetBarMenus(Win32kMenu.Get(Instance, First), OnlySystem ? null : System, OnlySystem);
             return true;
         }
 
@@ -460,7 +494,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
                 bool Press = Message.Message is Win32kHelper.WM_LBUTTONDOWN or Win32kHelper.WM_RBUTTONDOWN or WM_NCLBUTTONDOWN or WM_NCRBUTTONDOWN;
                 if (!Press)
-                    Take(ref Message);
+                    Win32kHelper.TakeRead(Instance, ref Message, Instance.CurrentThread.ThreadId);
 
                 if (TryGetTimer(Message, out MenuPopup Timed))
                 {
@@ -477,7 +511,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 }
 
                 if (Press && Runs)
-                    Take(ref Message);
+                    Win32kHelper.TakeRead(Instance, ref Message, Instance.CurrentThread.ThreadId);
 
                 if (!Handled)
                 {
@@ -507,18 +541,6 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
         private bool TryPeek(uint Kind, bool Remove, out Win32kMessage Message)
             => Win32kHelper.TryGetMessage(Instance, 0, Kind, Kind, Win32kHelper.QS_ALLINPUT, Remove, Instance.CurrentThread.ThreadId, out Message);
-
-        // A read keeps input in the queue for a mouse hook, which does not run here.
-        private void Take(ref Win32kMessage Message)
-        {
-            if (Message.AsksHit)
-                Win32kHelper.AnswerHit(Instance, Message, Message.Hwnd, Win32kHelper.HtClient);
-
-            if (Message.IsInput)
-                Win32kHelper.TakeInput(Instance, Message, true);
-            else if (TryPeek(Message.Message, true, out Win32kMessage Taken))
-                Message = Taken;
-        }
 
         private bool CallFilter(BinaryEmulator Instance, in Win32kMessage Message)
         {

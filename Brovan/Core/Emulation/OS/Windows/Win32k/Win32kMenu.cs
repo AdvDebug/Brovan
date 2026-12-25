@@ -125,12 +125,6 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         internal const ulong HbmMenuPopupMinimize = 11;
         internal const ulong HbmMenuCallback = ulong.MaxValue;
 
-        private const uint ScSize = 0xF000;
-        private const uint ScMove = 0xF010;
-        private const uint ScMinimize = 0xF020;
-        private const uint ScMaximize = 0xF030;
-        private const uint ScClose = 0xF060;
-        private const uint ScRestore = 0xF120;
         private const uint ScTaskList = 0xF130;
 
         internal const uint MenuFlagPopup = 0x0001;
@@ -1540,20 +1534,20 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 || (Window.ExStyle & Win32kHelper.WindowExStyleDlgModalFrame) != 0;
             if (!HasDialogFrame || (Style & (Win32kHelper.WindowStyleMinimizeBox | Win32kHelper.WindowStyleMaximizeBox | Win32kHelper.WindowStyleThickFrame)) != 0)
             {
-                Enable(ScSize, !Window.Minimized && !Fills && (Style & Win32kHelper.WindowStyleThickFrame) != 0);
-                Enable(ScMinimize, !Window.Minimized && (Style & Win32kHelper.WindowStyleMinimizeBox) != 0);
-                Enable(ScMaximize, HasMaximizeBox && !Window.Maximized);
-                Enable(ScRestore, Window.Minimized || Fills);
+                Enable(Win32kHelper.ScSize, !Window.Minimized && !Fills && (Style & Win32kHelper.WindowStyleThickFrame) != 0);
+                Enable(Win32kHelper.ScMinimize, !Window.Minimized && (Style & Win32kHelper.WindowStyleMinimizeBox) != 0);
+                Enable(Win32kHelper.ScMaximize, HasMaximizeBox && !Window.Maximized);
+                Enable(Win32kHelper.ScRestore, Window.Minimized || Fills);
             }
 
-            Enable(ScMove, Window.Minimized ? Window.ParentHwnd != 0 : !Fills || (Window.ParentHwnd == 0 && Win32kHelper.IsSmallerThanWorkArea(Window)));
-            SetDefaultItem(Instance, Menu, Window.Minimized ? ScRestore : ScClose, ByPosition: false);
+            Enable(Win32kHelper.ScMove, Window.Minimized ? Window.ParentHwnd != 0 : !Fills || (Window.ParentHwnd == 0 && Win32kHelper.IsSmallerThanWorkArea(Window)));
+            SetDefaultItem(Instance, Menu, Window.Minimized ? Win32kHelper.ScRestore : Win32kHelper.ScClose, ByPosition: false);
 
             void Enable(uint Command, bool Enabled) =>
                 ChangeItemState(Instance, Menu.Handle, Command, Enabled ? 0 : MfsDisabledGrayed, MfsDisabledGrayed);
         }
 
-        private static ulong SystemSubMenu(BinaryEmulator Instance, WinWindow Window)
+        internal static ulong SystemSubMenu(BinaryEmulator Instance, WinWindow Window)
         {
             WinMenu System = Window.SystemMenu;
             if (System == null || System.Items.Count == 0 || System.Items[0].SubMenu == null)
@@ -1623,10 +1617,10 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 return 0;
 
             SetMenuInfo(Instance, Menu, MimStyle | MimApplyToSubMenus, MnsCheckOrBitmap, 0, 0, 0, 0);
-            SetSystemBitmap(Instance, Menu, ScClose, HbmMenuPopupClose);
-            SetSystemBitmap(Instance, Menu, ScMinimize, HbmMenuPopupMinimize);
-            SetSystemBitmap(Instance, Menu, ScMaximize, HbmMenuPopupMaximize);
-            SetSystemBitmap(Instance, Menu, ScRestore, HbmMenuPopupRestore);
+            SetSystemBitmap(Instance, Menu, Win32kHelper.ScClose, HbmMenuPopupClose);
+            SetSystemBitmap(Instance, Menu, Win32kHelper.ScMinimize, HbmMenuPopupMinimize);
+            SetSystemBitmap(Instance, Menu, Win32kHelper.ScMaximize, HbmMenuPopupMaximize);
+            SetSystemBitmap(Instance, Menu, Win32kHelper.ScRestore, HbmMenuPopupRestore);
 
             WinWindow Window = Instance.WinHelper.GetWindow(Hwnd);
             if (Window == null || Window.Destroyed)

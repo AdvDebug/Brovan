@@ -7806,6 +7806,8 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 if (Queued.IsInput)
                 {
                     ReadKey(State, Queued);
+                    if (Read.Message == WM_KEYUP && (byte)Read.WParam == VkApps && MenuLoop.Of(Instance.CurrentThread) == null)
+                        PostMessage(Instance, Read.Hwnd, WM_CONTEXTMENU, Read.Hwnd, ContextMenu.ByKeyboard);
                     NoteClick(State, Queued, Read);
                     if (GetPress(Read) != 0 || IsKeyMessage(Read.Message))
                         State.LastInputIsKey = IsKeyMessage(Read.Message);
@@ -7855,9 +7857,9 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 ulong Root = Instance.WinHelper.GetRootWindow(Instance.WinHelper.GetWindow(Input.Hwnd))?.Hwnd ?? 0;
                 WinWindow Under = TopLevelFromPoint(Instance, Input.X, Input.Y);
                 (int X, int Y) = PointIn(Under, Input.X, Input.Y);
-                if (Under != null && Under.Hwnd == Root && Under.OwnFrame == null && FindNCHit(Instance, Under, X, Y) == HtMenu)
+                if (Under != null && Under.Hwnd == Root && Under.OwnFrame == null && FindNCHit(Instance, Under, X, Y) is uint Hit && IsServedFramePart(Hit, Input.Message))
                 {
-                    RemoveMessageAt(State, Index, ApplyHit(Instance, Input, Root, HtMenu));
+                    RemoveMessageAt(State, Index, ApplyHit(Instance, Input, Root, Hit));
                     Instance.NoteScanPost();
                     Instance.WakeSignal.Bump();
                     continue;
@@ -8174,6 +8176,18 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             }
 
             return false;
+        }
+
+        // A read that removes keeps input in the queue for a mouse hook.
+        internal static void TakeRead(BinaryEmulator Instance, ref Win32kMessage Message, uint ThreadId)
+        {
+            if (Message.AsksHit)
+                AnswerHit(Instance, Message, Message.Hwnd, HtClient);
+
+            if (Message.IsInput)
+                TakeInput(Instance, Message, true);
+            else if (TryGetMessage(Instance, 0, Message.Message, Message.Message, QS_ALLINPUT, true, ThreadId, out Win32kMessage Taken))
+                Message = Taken;
         }
 
         internal static bool LastInputIsKey(BinaryEmulator Instance) => GetState(Instance).LastInputIsKey;
@@ -9216,8 +9230,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             return (X, Y);
         }
 
-        // NT posts non-client mouse messages with the hit code and the screen point. Only the menu bar has a handler, so a
-        // point on any other part of the frame the guest draws goes nowhere.
+        // NT posts non-client mouse messages with the hit code and the screen point.
         private static bool TryRouteNonClient(BinaryEmulator Instance, Win32kState State, ulong Root, uint Message, ulong WParam, ulong LParam, in HostEventQueue.HostEvent Event)
         {
             if (!IsPointerInput(Message) || GetCaptureWindow(Instance) != 0)
@@ -9235,11 +9248,14 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             // A press that is not read yet can still start a capture, so a drag over the frame waits for the reader too.
             bool Drags = Message is WM_LBUTTONUP or WM_RBUTTONUP or WM_MBUTTONUP or WM_XBUTTONUP
                 || Message == WM_MOUSEMOVE && (GetMouseKeys(Instance) & MouseButtonKeys) != 0;
-            if (Hit == HtMenu || Drags)
+            if (IsServedFramePart(Hit, Message) || Drags)
                 PostInput(Instance, State, Root, Message, WParam, LParam, Event with { Outside = true }, false);
 
             return true;
         }
+
+        private static bool IsServedFramePart(uint Hit, uint Message)
+            => Hit == HtMenu || Hit is HtCaption or HtSysMenu && Message is WM_RBUTTONDOWN or WM_RBUTTONUP;
 
         // NT asks every window. Here only one that made its own frame is asked, because the host has the frame of the others.
         private static bool HasOwnHitTest(BinaryEmulator Instance, ulong Root, uint Message)
@@ -10145,12 +10161,12 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         private const uint WM_NCLBUTTONUP = 0x00A2;
         private const uint WM_NCLBUTTONDBLCLK = 0x00A3;
         private const uint WM_SYSCOMMAND = 0x0112;
-        private const uint ScSize = 0xF000;
-        private const uint ScMove = 0xF010;
-        private const uint ScMinimize = 0xF020;
-        private const uint ScMaximize = 0xF030;
-        private const uint ScClose = 0xF060;
-        private const uint ScRestore = 0xF120;
+        internal const uint ScSize = 0xF000;
+        internal const uint ScMove = 0xF010;
+        internal const uint ScMinimize = 0xF020;
+        internal const uint ScMaximize = 0xF030;
+        internal const uint ScClose = 0xF060;
+        internal const uint ScRestore = 0xF120;
 
         // NT: xxxDWP_NCMouse. A size command names its edge from 1 in the order of the hit codes.
         private static uint GetFrameCommand(Win32kState State, WinWindow Window, uint Message, uint Hit)
@@ -13199,7 +13215,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 return true;
             }
 
-            return MenuKeys.TryHandle(Instance, Window, Message, WParam, LParam, out Status);
+            return ContextMenu.TryHandle(Instance, Window, Message, LParam, out Status) || MenuKeys.TryHandle(Instance, Window, Message, WParam, LParam, out Status);
         }
 
         internal static ulong HandleMessageCall(BinaryEmulator Instance, ulong Hwnd, uint Message, ulong WParam, ulong LParam, bool Ansi, out bool Deferred)

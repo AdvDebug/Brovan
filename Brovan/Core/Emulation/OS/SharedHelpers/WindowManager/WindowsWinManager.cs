@@ -155,7 +155,9 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
         private const ushort HidUsagePageGeneric = 0x01;
         private const ushort HidUsageMouse = 0x02;
         private const int HTCLIENT = 1;
+        private const int HTCAPTION = 2;
         private const int HTSYSMENU = 3;
+        private const uint MK_RBUTTON = 0x0002;
         private static readonly IntPtr IDC_ARROW = new(32512);
         private const uint WM_LBUTTONDOWN = 0x0201;
         private const uint WM_LBUTTONUP = 0x0202;
@@ -2484,6 +2486,16 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                     ReleaseCapture();
             }
 
+            private void ReportPointer(uint message, uint keys, IntPtr point)
+            {
+                HoldPointer(message, keys);
+                POINT origin = new POINT { X = 0, Y = 0 };
+                if (ClientToScreen(_hwnd, ref origin))
+                    HostEventQueue.EnqueuePointer(message, keys, unchecked((ulong)(long)point), _guestWindow, origin.X, origin.Y, IsOutside(point));
+                else
+                    HostEventQueue.Enqueue(message, keys, unchecked((ulong)(long)point), _guestWindow);
+            }
+
             private bool IsOutside(IntPtr point)
             {
                 int x = unchecked((short)(long)point);
@@ -2813,18 +2825,9 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                     case WM_MBUTTONUP:
                     case WM_XBUTTONDOWN:
                     case WM_XBUTTONUP:
-                    {
                         FollowPointer();
-                        HoldPointer(msg, unchecked((uint)(long)wParam));
-                        POINT origin = new POINT { X = 0, Y = 0 };
-                        if (ClientToScreen(_hwnd, ref origin))
-                            HostEventQueue.EnqueuePointer(msg, unchecked((ulong)(long)wParam), unchecked((ulong)(long)lParam), _guestWindow, origin.X, origin.Y,
-                                IsOutside(lParam));
-                        else
-                            HostEventQueue.Enqueue(msg, unchecked((ulong)(long)wParam), unchecked((ulong)(long)lParam), _guestWindow);
-
+                        ReportPointer(msg, unchecked((uint)(long)wParam), lParam);
                         break;
-                    }
 
                     case WM_MOUSELEAVE:
                         _followsPointer = false;
@@ -2907,9 +2910,16 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                         HostEventQueue.Enqueue(WM_SYSCOMMAND, SC_KEYMENU, ' ', _guestWindow);
                         return IntPtr.Zero;
 
-                    case WM_NCLBUTTONDOWN:
-                    case WM_NCRBUTTONDOWN:
+                    case WM_NCRBUTTONDOWN when unchecked((int)(long)wParam) is HTCAPTION or HTSYSMENU:
+                        POINT corner = new POINT { X = 0, Y = 0 };
+                        if (ClientToScreen(_hwnd, ref corner))
+                            ReportPointer(WM_RBUTTONDOWN, MK_RBUTTON, PackPoint(new POINT { X = (short)(long)lParam - corner.X, Y = (short)((long)lParam >> 16) - corner.Y }));
+                        return IntPtr.Zero;
+
                     case WM_CONTEXTMENU:
+                        return IntPtr.Zero;
+
+                    case WM_NCLBUTTONDOWN:
                         return _manager.RunHostLoop(_hwnd, msg, wParam, lParam);
 
                     case WM_HOSTLOOPWAKE:

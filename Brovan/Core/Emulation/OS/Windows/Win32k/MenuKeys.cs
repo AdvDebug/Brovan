@@ -37,6 +37,11 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 case Win32kHelper.WM_SYSKEYDOWN when Key == VkF10:
                 case Win32kHelper.WM_KEYDOWN when Key == VkF10:
                     State.F10Down = true;
+                    if ((Win32kHelper.GetKeyState(Instance, Win32kHelper.VkShift) & 0x8000) != 0)
+                    {
+                        Status = ContextMenu.Ask(Instance, Window, ContextMenu.ByKeyboard);
+                        return true;
+                    }
                     break;
 
                 case Win32kHelper.WM_KEYUP:
