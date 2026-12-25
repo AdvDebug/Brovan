@@ -611,6 +611,11 @@ namespace Brovan.Core.Helpers
         internal const int MainRootOffset = 0x1000;
         internal const int MaxDataSegment = 16344;
 
+        // Each with the cell size in front and without the name or the entries that follow.
+        private const int KeyRecordBytes = 0x50;
+        private const int ValueRecordBytes = 0x18;
+        private const int ListHeaderBytes = 0x08;
+
         internal const ushort ListFast = 'l' | ('f' << 8);
         internal const ushort ListHashed = 'l' | ('h' << 8);
         internal const ushort ListPlain = 'l' | ('i' << 8);
@@ -918,7 +923,7 @@ namespace Brovan.Core.Helpers
             {
                 int RelOffset = ReadI32(ListAbs + (i * 4));
                 int VkAbs = MainRootOffset + RelOffset;
-                EnsureInBounds(VkAbs, 0x20);
+                EnsureInBounds(VkAbs, ValueRecordBytes);
                 if (!IsSignature(VkAbs + 4, (byte)'v', (byte)'k') || !ValueNameMatches(VkAbs, Name))
                     continue;
 
@@ -1034,7 +1039,7 @@ namespace Brovan.Core.Helpers
                 return false;
 
             int ItemAbs = MainRootOffset + BlockOffset;
-            EnsureInBounds(ItemAbs, 0x08);
+            EnsureInBounds(ItemAbs, ListHeaderBytes);
 
             ushort BlockType = ReadKind(ItemAbs + 4);
             bool Hashed = BlockType == ListFast || BlockType == ListHashed;
@@ -1122,7 +1127,7 @@ namespace Brovan.Core.Helpers
                 return false;
 
             int ItemAbs = MainRootOffset + BlockOffset;
-            EnsureInBounds(ItemAbs, 0x0C);
+            EnsureInBounds(ItemAbs, ListHeaderBytes);
 
             ushort BlockType = ReadKind(ItemAbs + 4);
             bool Hashed = BlockType == ListFast || BlockType == ListHashed;
@@ -1185,7 +1190,7 @@ namespace Brovan.Core.Helpers
                     return false;
 
                 int Abs = MainRootOffset + Offset;
-                EnsureInBounds(Abs, 0x60);
+                EnsureInBounds(Abs, KeyRecordBytes);
                 if (IsSignature(Abs + 4, (byte)'n', (byte)'k'))
                 {
                     Name = ReadKeyName(Abs);
@@ -1241,7 +1246,7 @@ namespace Brovan.Core.Helpers
                 return false;
 
             int Abs = Key.KeyBlockAbs;
-            EnsureInBounds(Abs, 0x60);
+            EnsureInBounds(Abs, KeyRecordBytes);
 
             if (!IsSignature(Abs + 4, (byte)'n', (byte)'k'))
                 return false;
@@ -1267,7 +1272,7 @@ namespace Brovan.Core.Helpers
 
                 int RelOffset = ReadI32(ListAbs + (Index * 4));
                 int VkAbs = MainRootOffset + RelOffset;
-                EnsureInBounds(VkAbs, 0x20);
+                EnsureInBounds(VkAbs, ValueRecordBytes);
                 if (IsSignature(VkAbs + 4, (byte)'v', (byte)'k'))
                 {
                     Raw = ReadValueRecord(RelOffset, ReadValueName(VkAbs));
@@ -1562,7 +1567,7 @@ namespace Brovan.Core.Helpers
             Key.Values = null;
             Key.SubKeys = null;
 
-            if (Key.KeyBlockAbs <= 0 || (long)Key.KeyBlockAbs + 0x60 > Length || !IsSignature(Key.KeyBlockAbs + 4, (byte)'n', (byte)'k')
+            if (Key.KeyBlockAbs <= 0 || (long)Key.KeyBlockAbs + KeyRecordBytes > Length || !IsSignature(Key.KeyBlockAbs + 4, (byte)'n', (byte)'k')
                 || ReadI32(Key.KeyBlockAbs + ParentCellOffset) != Key.ParentCell || ReadI32(Key.KeyBlockAbs + StampOffset) != Key.Stamp
                 || ReadKeyName(Key.KeyBlockAbs) != Key.Name)
             {
@@ -1590,7 +1595,7 @@ namespace Brovan.Core.Helpers
 
         private HiveKey ReadKeyAtAbsolute(int Abs)
         {
-            EnsureInBounds(Abs, 0x60);
+            EnsureInBounds(Abs, KeyRecordBytes);
 
             if (!IsSignature(Abs + 4, (byte)'n', (byte)'k'))
                 throw new InvalidDataException($"Expected nk at {Abs:X}");
@@ -1648,7 +1653,7 @@ namespace Brovan.Core.Helpers
                 int RelOffset = ReadI32(ListAbs + (i * 4));
                 int VkAbs = MainRootOffset + RelOffset;
 
-                EnsureInBounds(VkAbs, 0x20);
+                EnsureInBounds(VkAbs, ValueRecordBytes);
 
                 if (!IsSignature(VkAbs + 4, (byte)'v', (byte)'k'))
                     continue;
@@ -1682,7 +1687,7 @@ namespace Brovan.Core.Helpers
                 return;
 
             int ItemAbs = MainRootOffset + BlockOffset;
-            EnsureInBounds(ItemAbs, 0x0C);
+            EnsureInBounds(ItemAbs, ListHeaderBytes);
 
             ushort BlockType = ReadKind(ItemAbs + 4);
             bool Hashed = BlockType == ListFast || BlockType == ListHashed;
@@ -1709,7 +1714,7 @@ namespace Brovan.Core.Helpers
 
                 int SubKeyAbs = MainRootOffset + Offset;
 
-                EnsureInBounds(SubKeyAbs, 0x60);
+                EnsureInBounds(SubKeyAbs, KeyRecordBytes);
 
                 if (!IsSignature(SubKeyAbs + 4, (byte)'n', (byte)'k'))
                     continue;
