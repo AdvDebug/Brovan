@@ -5798,19 +5798,11 @@ namespace Brovan.Core.Emulation.OS.Windows
         public ulong GetAnsiWindowProc(ulong WndProc, ushort Fnid)
         {
             int Index = Fnid - Win32kHelper.FnidScrollBar;
-            if (WndProc == 0 || Index < 0 || Index >= ClientPfnTableBytes / 8)
+            if (WndProc == 0 || Index < 0 || Index >= ClientPfnTableBytes / 8 || GetClientProcedure(Index, Ansi: false) != WndProc)
                 return WndProc;
 
-            ulong ServerInfo = EnsureUserServerInfo();
-            if (ServerInfo == 0)
-                return WndProc;
-
-            ulong Offset = (ulong)Index * 8;
-            if (Emulator.ReadMemoryULong(ServerInfo + UserServerInfoClientProcsUnicodeOffset + Offset) != WndProc)
-                return WndProc;
-
-            ulong Ansi = Emulator.ReadMemoryULong(ServerInfo + UserServerInfoClientProcsAnsiOffset + Offset);
-            return Ansi != 0 ? Ansi : WndProc;
+            ulong Procedure = GetClientProcedure(Index, Ansi: true);
+            return Procedure != 0 ? Procedure : WndProc;
         }
 
         private void CopyGuestBytes(ulong From, ulong To, int Length)
