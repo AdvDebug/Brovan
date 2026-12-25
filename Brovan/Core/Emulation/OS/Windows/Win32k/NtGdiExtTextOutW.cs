@@ -58,33 +58,10 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             uint Align = Instance.WinHelper.ReadDcTextAlign(Hdc);
             bool Moves = (Align & Win32kHelper.TaUpdateCp) != 0 && Instance.WinHelper.ReadDcCurrentPosition(Hdc, out X, out Y);
             Instance.WinHelper.ReadDcTextColors(Hdc, out uint TextColor, out uint BackColor, out bool Opaque);
-            ulong Hwnd = Instance.WinHelper.GetHwndFromDc(Hdc);
-            if (Hwnd == 0)
-            {
-                bool Drawn = Win32kHelper.TryRenderTextToDcBitmap(Instance, Hdc, Text, Dx, X, Y, Options, Align, Rect, TextColor, BackColor, Opaque);
-                if (Drawn && Moves)
-                    Win32kHelper.MovePastText(Instance, Hdc, Text, Dx, X, Y, Options, Align);
-                Instance.SetRawSyscallReturn(Drawn ? 1UL : 0UL);
-                return NTSTATUS.STATUS_SUCCESS;
-            }
-
-            WinWindow Window = Instance.WinHelper.GetWindow(Hwnd);
-            if (Window == null)
-            {
-                Instance.SetRawSyscallReturn(1);
-                return NTSTATUS.STATUS_SUCCESS;
-            }
-
-            if (Rect is not GdiClipRect Bounds)
-            {
-                Win32kHelper.GetClientSize(Instance, Window, out int ClientWidth, out int ClientHeight);
-                Bounds = new GdiClipRect { Right = ClientWidth, Bottom = ClientHeight };
-            }
-
-            bool Queued = Win32kHelper.EnqueueWindowText(Instance, Hwnd, Hdc, Text, Dx, X, Y, Options, Align, Bounds, TextColor, BackColor, Opaque);
-            if (Queued && Moves)
+            bool Drawn = Win32kHelper.DrawDcText(Instance, Hdc, Text, Dx, X, Y, Options, Align, Rect, TextColor, BackColor, Opaque);
+            if (Drawn && Moves)
                 Win32kHelper.MovePastText(Instance, Hdc, Text, Dx, X, Y, Options, Align);
-            Instance.SetRawSyscallReturn(Queued ? 1UL : 0UL);
+            Instance.SetRawSyscallReturn(Drawn ? 1UL : 0UL);
             return NTSTATUS.STATUS_SUCCESS;
         }
     }

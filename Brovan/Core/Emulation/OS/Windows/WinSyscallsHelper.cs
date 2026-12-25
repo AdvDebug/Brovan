@@ -7600,7 +7600,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 BinaryPrimitives.WriteUInt32LittleEndian(Zeroed.Slice((int)Defaults[i]), Defaults[i + 1]);
 
             // Mark matrices stale so gdi32 calls NtGdiTransformPoints.
-            BinaryPrimitives.WriteUInt32LittleEndian(Zeroed.Slice(DcAttrXformFlagsOffset), XformFlagsWorldIdentity | XformFlagsWorldChanged);
+            BinaryPrimitives.WriteUInt32LittleEndian(Zeroed.Slice(DcAttrXformFlagsOffset), XformFlagsWorldIdentity | (XformFlagsWorldChanged & ~XformFlagsWorldSet));
             Emulator._emulator.WriteMemory(DcAttr, Zeroed);
             return DcAttr;
         }
@@ -7778,19 +7778,22 @@ namespace Brovan.Core.Emulation.OS.Windows
         }
 
         // NT: MoveToEx in gdi32 starts the dashes again.
-        internal bool TakeDcDashRestart(ulong Hdc)
-        {
-            const uint DirtyDashPosition = 0x400;
+        internal bool TakeDcDashRestart(ulong Hdc) => TakeDcDirty(Hdc, 0x400);
 
+        // NT: MoveToEx in gdi32 only writes the logical position.
+        internal bool TakeDcMoved(ulong Hdc) => TakeDcDirty(Hdc, 0x200);
+
+        private bool TakeDcDirty(ulong Hdc, uint Flag)
+        {
             ulong DcAttr = GetDcAttributeAddress(Hdc);
             if (DcAttr == 0)
                 return true;
 
             uint Dirty = Emulator.ReadMemoryUInt(DcAttr + DcAttrDirtyOffset);
-            if ((Dirty & DirtyDashPosition) == 0)
+            if ((Dirty & Flag) == 0)
                 return false;
 
-            Emulator._emulator.WriteMemory(DcAttr + DcAttrDirtyOffset, Dirty & ~DirtyDashPosition, 4);
+            Emulator._emulator.WriteMemory(DcAttr + DcAttrDirtyOffset, Dirty & ~Flag, 4);
             return true;
         }
 
@@ -7839,6 +7842,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         private const int DcAttrXformFlagsOffset = 0x154;
         private const uint XformFlagsWorldIdentity = 0x2;
         private const uint XformFlagsWorldChanged = 0x80B0;
+        private const uint XformFlagsWorldSet = 0x20;
         private const uint XformFlagsOriginChanged = 0x2010;
 
         public void MarkDcWorldTransformChanged(ulong Hdc, bool Identity)
@@ -7850,6 +7854,13 @@ namespace Brovan.Core.Emulation.OS.Windows
             uint Flags = Emulator.ReadMemoryUInt(DcAttr + DcAttrXformFlagsOffset) | XformFlagsWorldChanged;
             Flags = Identity ? Flags | XformFlagsWorldIdentity : Flags & ~XformFlagsWorldIdentity;
             Emulator._emulator.WriteMemory(DcAttr + DcAttrXformFlagsOffset, Flags, 4);
+        }
+
+        // NT: WORLD_TRANSFORM_SET stays when the transform is gone, and a shape keeps its last row and column from then on.
+        internal bool HadDcWorldTransform(ulong Hdc)
+        {
+            ulong DcAttr = GetDcAttributeAddress(Hdc);
+            return DcAttr != 0 && (Emulator.ReadMemoryUInt(DcAttr + DcAttrXformFlagsOffset) & XformFlagsWorldSet) != 0;
         }
 
         // Device position of logical 0,0.
@@ -8306,14 +8317,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             Rect.Right = unchecked(Rect.Right + ShiftX);
             Rect.Bottom = unchecked(Rect.Bottom + ShiftY);
 
-            ulong Hwnd = Win32kHelper.GetHwndFromDc(Emulator, Hdc);
-            if (Hwnd == 0)
-            {
-                Win32kHelper.TryRenderTextToDcBitmap(Emulator, Hdc, Text, Dx, X, Y, Options, Align, HasRect ? Rect : null, TextColor, BackColor, Opaque);
-                return;
-            }
-
-            Win32kHelper.EnqueueWindowText(Emulator, Hwnd, Hdc, Text, Dx, X, Y, Options, Align, Rect, TextColor, BackColor, Opaque);
+            Win32kHelper.DrawDcText(Emulator, Hdc, Text, Dx, X, Y, Options, Align, HasRect ? Rect : null, TextColor, BackColor, Opaque);
         }
 
         private void RunGdiBatchTextOutRect(ulong Hdc, ReadOnlySpan<byte> Entry)

@@ -12,7 +12,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
         // The host draws into its windows itself, but only with R2_COPYPEN.
         internal static bool HostDrawsShapes(BinaryEmulator Instance, ulong Hdc)
-            => GetState(Instance).DeviceContexts.TryGetValue(Hdc, out Win32kDeviceContext Dc) && Dc.Hwnd != 0 && Dc.IsPlain
+            => GetState(Instance).DeviceContexts.TryGetValue(Hdc, out Win32kDeviceContext Dc) && Dc.Hwnd != 0 && Dc.IsPlain && !Dc.PathIsOpen && !Instance.WinHelper.HadDcWorldTransform(Hdc)
                 && Instance.WinHelper.ReadDcMix(Hdc, out bool Advanced) == MixCopyPen && !Advanced
                 && IsHostPen(ResolvePenBrush(Instance, Instance.WinHelper.ReadDcSelectedPen(Hdc), true))
                 && ResolvePenBrush(Instance, Instance.WinHelper.ReadDcSelectedBrush(Hdc), false).Pattern == null;
@@ -40,6 +40,21 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
             // From the current position, so the dashes go on too.
             internal bool Continues { get; init; }
+
+            // The types of a GdiPath, where each figure has its own mix of lines and curves.
+            internal ReadOnlySpan<byte> Types { get; init; }
+
+            internal int StepAt(int Point) => (Types.IsEmpty ? Curves : (Types[Point] & GdiPath.CurveType) != 0) ? 3 : 1;
+
+            internal bool ClosesAt(int Last) => Closed || (!Types.IsEmpty && (Types[Last] & GdiPath.CloseBit) != 0);
+
+            internal void Follow(int First, int Count, RegionPath Path)
+            {
+                Path.Start(Points[First]);
+                int End = First + Count;
+                for (int i = First + 1, Step; i < End && i + (Step = StepAt(i)) <= End && !Path.IsTooLarge; i += Step)
+                    Path.Extend(Points.Slice(i, Step));
+            }
         }
 
         private sealed class ShapePainter
@@ -67,16 +82,21 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             private readonly bool FillsGaps;
             private readonly Win32kPenBrush Gap;
             private bool DrawsGaps;
+
+            // The path that takes the shapes of the DC. They draw nothing then.
+            internal readonly GdiPath Record;
             internal readonly bool IsWide;
             internal readonly Win32kPenBrush Pen;
             internal readonly Win32kPenBrush Brush;
             private long ThinPixels;
             private int DashPosition;
 
+            internal bool FillsWinding => Instance.WinHelper.ReadDcWindingFill(Hdc);
+
             // NT: a frame that is smaller than a pen inside it is filled with the pen.
             internal bool IsFilledByPen { get; private set; }
 
-            internal ShapePainter(BinaryEmulator Instance, ulong Hdc)
+            internal ShapePainter(BinaryEmulator Instance, ulong Hdc, bool Strokes = true, bool Fills = true, GdiPath Into = null)
             {
                 this.Instance = Instance;
                 this.Hdc = Hdc;
@@ -84,8 +104,8 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 Rop = GetMixRop(Mix);
                 Instance.WinHelper.ReadDcTextColors(Hdc, out _, out uint BackColor, out IsOpaque);
                 ulong PenHandle = Instance.WinHelper.ReadDcSelectedPen(Hdc);
-                Pen = ResolveDcPenBrush(Instance, Hdc, PenHandle, true);
-                Brush = ResolveDcPenBrush(Instance, Hdc, Instance.WinHelper.ReadDcSelectedBrush(Hdc), false);
+                Pen = Strokes ? ResolveDcPenBrush(Instance, Hdc, PenHandle, true) : new Win32kPenBrush { IsPen = true, Style = PenStyleNull };
+                Brush = Fills ? ResolveDcPenBrush(Instance, Hdc, Instance.WinHelper.ReadDcSelectedBrush(Hdc), false) : new Win32kPenBrush { Style = BrushStyleNull };
 
                 Win32kState State = GetState(Instance);
                 Area = State.ShapeArea;
@@ -96,10 +116,19 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 if (!State.DeviceContexts.TryGetValue(Hdc, out Dc))
                     return;
 
-                PenChanged = Dc.DrawnPen != PenHandle;
-                Dc.DrawnPen = PenHandle;
-                GetDcEffectiveArea(Instance, Dc, Visible);
-                GetRegionBounds(Visible, out Bounds);
+                Record = GetOpenPath(Dc) ?? Into;
+                if (Record == null)
+                {
+                    if (Strokes)
+                    {
+                        PenChanged = Dc.DrawnPen != PenHandle;
+                        Dc.DrawnPen = PenHandle;
+                    }
+
+                    GetDcEffectiveArea(Instance, Dc, Visible);
+                    GetRegionBounds(Visible, out Bounds);
+                }
+
                 Transform = GetDcTransform(Instance, Dc, out _);
                 Bounds = ShiftRect(Bounds, -(long)Transform.OriginX, -(long)Transform.OriginY);
 
@@ -134,14 +163,44 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
             internal RegionPath NewPath() => new RegionPath { Visible = Bounds, PointUnit = 1 };
 
-            private RegionPath NewTrace(bool KeepsCurves) => new RegionPath { Trace = new List<PathSegment>(), KeepsCurves = KeepsCurves, PointUnit = 1 };
+            private static RegionPath NewTrace(bool KeepsCurves) => new RegionPath { Trace = new List<PathSegment>(), KeepsCurves = KeepsCurves, PointUnit = 1 };
 
-            internal (int X, int Y) ToLogical((long X, long Y) Point)
-                => Transform.ToLogical((int)(Point.X >> 4) + Transform.OriginX, (int)(Point.Y >> 4) + Transform.OriginY);
+            // What a placed point lacks to a device point.
+            private (long X, long Y) Origin => Record != null ? default : (Transform.OriginX * 16L, Transform.OriginY * 16L);
 
-            // NT: EBOX orders the sides by the device in GM_COMPATIBLE and by their numbers in GM_ADVANCED.
-            internal GdiClipRect OrderSides(GdiClipRect Rect, bool Clockwise)
+            // NT keeps the current position in 1/16 pixels, until MoveToEx or another transform. False beyond the limits.
+            internal bool TryPlacePosition(out (long X, long Y) Position, out bool HasMoved)
             {
+                HasMoved = Instance.WinHelper.TakeDcMoved(Hdc) || !Dc.PositionTransform.Equals(Transform);
+                if (!HasMoved)
+                {
+                    Position = (Dc.Position.X - Origin.X, Dc.Position.Y - Origin.Y);
+                    return true;
+                }
+
+                Instance.WinHelper.ReadDcCurrentPosition(Hdc, out int X, out int Y);
+                bool Fits = TryPlace(X, Y, out Position);
+                KeepPosition(Position, Fits ? Transform : default);
+                return Fits;
+            }
+
+            private void KeepPosition((long X, long Y) Position, in DcTransform By)
+            {
+                Dc.Position = new GdiPoint { X = unchecked((int)(Position.X + Origin.X)), Y = unchecked((int)(Position.Y + Origin.Y)) };
+                Dc.PositionTransform = By;
+            }
+
+            internal void SetPosition((long X, long Y) Position, (int X, int Y)? Logical = null)
+            {
+                KeepPosition(Position, Transform);
+                (int X, int Y) = Logical ?? Transform.ToLogical(Dc.Position.X >> 4, Dc.Position.Y >> 4);
+                Instance.WinHelper.WriteDcCurrentPosition(Hdc, X, Y);
+            }
+
+            // NT: EBOX orders the sides by the device in GM_COMPATIBLE and by their numbers in GM_ADVANCED. SetArcDirection swaps the top and the bottom.
+            internal GdiClipRect OrderSides(GdiClipRect Rect)
+            {
+                bool Clockwise = Dc.ArcsClockwise;
                 bool Mirrors = !Advanced && Transform.MirrorsX;
                 bool Flips = !Advanced && Transform.MirrorsY;
                 if (Rect.Left > Rect.Right != Mirrors)
@@ -152,7 +211,15 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             }
 
             internal bool TryPlace(int X, int Y, out (long X, long Y) Point)
-                => Transform.TryToPath(X, Y, MaxShapeCoordinate * 16L, !Advanced, out Point) && IsShapeCoordinate(X) && IsShapeCoordinate(Y);
+            {
+                if (!Transform.TryToPath(X, Y, MaxShapeCoordinate * 16L, !Advanced, out Point) || !IsShapeCoordinate(X) || !IsShapeCoordinate(Y))
+                    return false;
+                if (Record == null)
+                    return true;
+
+                Point = (Point.X + Transform.OriginX * 16L, Point.Y + Transform.OriginY * 16L);
+                return IsShapeCoordinate(Point.X >> 4) && IsShapeCoordinate(Point.Y >> 4);
+            }
 
             internal bool TryPlace(Span<GdiPoint> Points)
             {
@@ -167,23 +234,52 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 return true;
             }
 
-            // NT: EBOX. In GM_COMPATIBLE the last row and column of pixels are not part of the shape, and a shape can have nothing left.
-            internal bool TryPlaceBox(in GdiClipRect Rect, bool Round, out PathBox Box, out bool IsEmpty)
+            internal bool TryTakeDevicePoints(ReadOnlySpan<GdiPoint> Points, Span<GdiPoint> Placed)
+            {
+                (long X, long Y) = Origin;
+                for (int i = 0; i < Points.Length; i++)
+                {
+                    (long X, long Y) At = (Points[i].X - X, Points[i].Y - Y);
+                    if (!IsShapeCoordinate(At.X >> 4) || !IsShapeCoordinate(At.Y >> 4))
+                        return FailTooLarge();
+
+                    Placed[i] = new GdiPoint { X = (int)At.X, Y = (int)At.Y };
+                }
+
+                return true;
+            }
+
+            internal bool TryPlaceCorners(in GdiClipRect Rect, out PathBox Box)
             {
                 Box = default;
-                IsEmpty = false;
                 if (!TryPlace(Rect.Right, Rect.Top, out (long X, long Y) RightTop) || !TryPlace(Rect.Left, Rect.Top, out (long X, long Y) LeftTop)
                     || !TryPlace(Rect.Left, Rect.Bottom, out (long X, long Y) LeftBottom))
                     return false;
 
+                Box = new PathBox(RightTop, LeftTop, LeftBottom);
+                return true;
+            }
+
+            // NT: EBOX. In GM_COMPATIBLE the last row and column of pixels are not part of the shape, and a shape can have nothing left.
+            internal bool TryPlaceBox(in GdiClipRect Rect, bool Round, out PathBox Box, out bool IsEmpty)
+            {
+                IsEmpty = false;
+                if (!TryPlaceCorners(Rect, out Box))
+                    return false;
+
                 if (IsWide && Pen.DashStyle == PenStyleInsideFrame)
                 {
-                    Box = PlaceInside(Rect, new PathBox(RightTop, LeftTop, LeftBottom));
+                    Box = PlaceInside(Rect, Box);
                     return true;
                 }
 
+                ((long X, long Y) RightTop, (long X, long Y) LeftTop, (long X, long Y) LeftBottom) = Box;
+
                 bool Grows = Round && Pen.IsNull;
-                if (!Advanced)
+
+                // NT: GrepRectangle draws a thin frame without an EBOX.
+                bool IsThinFrame = !Round && !IsWide && Transform.KeepsAxes && Record == null;
+                if (!Advanced && (IsThinFrame || !Instance.WinHelper.HadDcWorldTransform(Hdc)))
                 {
                     long Before = Grows ? 4 : 0;
                     long Lost = Grows ? 32 : 16;
@@ -192,11 +288,13 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                     long Right = Math.Max(LeftTop.X, RightTop.X) + Before - Lost;
                     long Bottom = Math.Max(LeftTop.Y, LeftBottom.Y) + Before - Lost;
                     IsEmpty = Right < Left || Bottom < Top;
+                    if (Dc.ArcsClockwise)
+                        (Top, Bottom) = (Bottom, Top);
                     Box = new PathBox((Right, Top), (Left, Top), (Left, Bottom));
                     return true;
                 }
 
-                if (!Round && !IsWide && Transform.KeepsAxes)
+                if (IsThinFrame)
                 {
                     RightTop = RoundUp(RightTop);
                     LeftTop = RoundUp(LeftTop);
@@ -219,13 +317,15 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
             private PathBox PlaceInside(in GdiClipRect Rect, in PathBox Box)
             {
-                long Width = Pen.PenWidth;
-                IsFilledByPen = Width > (long)Rect.Right - Rect.Left || Width > (long)Rect.Bottom - Rect.Top;
+                int Width = Pen.PenWidth;
+                IsFilledByPen = Width > Math.Abs((long)Rect.Right - Rect.Left) || Width > Math.Abs((long)Rect.Bottom - Rect.Top);
                 if (IsFilledByPen)
                     return Box;
 
-                (long X, long Y) Along = Halve(Transform.ToFixLength(Pen.PenWidth, Pen.PenWidth));
-                (long X, long Y) Across = Halve(Transform.ToFixLength(-Pen.PenWidth, Pen.PenWidth));
+                int Right = Rect.Right < Rect.Left ? -Width : Width;
+                int Down = Rect.Bottom < Rect.Top ? -Width : Width;
+                (long X, long Y) Along = Halve(Transform.ToFixLength(Right, Down));
+                (long X, long Y) Across = Halve(Transform.ToFixLength(-Right, Down));
                 return new PathBox((Box.RightTop.X + Across.X, Box.RightTop.Y + Across.Y), (Box.LeftTop.X + Along.X, Box.LeftTop.Y + Along.Y),
                     (Box.LeftBottom.X - Across.X, Box.LeftBottom.Y - Across.Y));
 
@@ -239,6 +339,12 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             internal bool Draw(RegionPath Inside, bool Winding, scoped in ShapeFigures Figures, List<PathSegment> Trace = null, RegionPath Frame = null,
                 bool TraceIsOpen = false)
             {
+                if (Record != null)
+                {
+                    Utils.LogError("[-] win32k: a shape does not record itself in the open path.");
+                    return false;
+                }
+
                 bool Drawn = DrawParts(Inside, Winding, Figures, Trace, Frame, TraceIsOpen);
                 Trim(Area);
                 Trim(Edge);
@@ -324,40 +430,79 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             private bool IsPenTooWide => Math.Max(Math.Max(Math.Abs(PenAcross.X), Math.Abs(PenAcross.Y)), Math.Max(Math.Abs(PenUp.X), Math.Abs(PenUp.Y)))
                 > WidePen.MaxWidth * 16L;
 
+            private PenShape PenShapeOfDc => Pen.Extended is ExtendedPen Extended
+                ? new PenShape(Extended.End, Extended.Join, Pen.PenWidth, Extended.WideDashes, Dc.MiterLimit)
+                : new PenShape(PenEnd.Round, PenJoin.Round, Pen.PenWidth);
+
             private RegionPath Widen(scoped in ShapeFigures Figures, List<PathSegment> Trace, bool TraceIsOpen)
             {
-                RegionPath Outline = NewPath();
-                ExtendedPen Extended = Pen.Extended;
-                WidePen Wide = NewWidePen(Extended == null ? new PenShape(PenEnd.Round, PenJoin.Round, Pen.PenWidth)
-                    : new PenShape(Extended.End, Extended.Join, Pen.PenWidth, Extended.WideDashes));
-                if (Trace != null && !TryAddWide(Wide, Trace, !TraceIsOpen, Trace[0].From, Outline))
+                WidePen Wide = NewWidePen(PenShapeOfDc);
+                if (Trace != null && !TryAddWide(Wide, Trace, !TraceIsOpen, Trace[0].From))
                     return null;
 
-                int First = 0;
-                foreach (uint Count in Figures.Counts)
-                {
-                    GdiPoint Start = Figures.Points[First];
-                    RegionPath Path = NewTrace(KeepsCurves: true);
-                    Path.Follow(Figures.Points.Slice(First, (int)Count), Figures.Curves, Figures.Closed);
-                    if (Path.IsTooLarge || Outline.IsTooLarge || !TryAddWide(Wide, Path.Trace, Figures.Closed, (Start.X, Start.Y), Outline))
-                        return null;
+                return TryAddWide(Wide, Figures, Figures.Types.IsEmpty || WidensCurves) ? NewOutline(Wide) : null;
+            }
 
-                    First += (int)Count;
+            // NT: a thin pen of CreatePen widens a path to one pixel, and a cosmetic one of ExtCreatePen does not.
+            internal bool RecordWidened(scoped in ShapeFigures Figures)
+            {
+                if (IsPenTooWide)
+                    return false;
+
+                WidePen Wide = IsWide ? NewWidePen(PenShapeOfDc) : new WidePen(default, default, new PenShape(PenEnd.Round, PenJoin.Round, 0), Transform);
+                if (!TryAddWide(Wide, Figures, KeepsCurves: true))
+                    return false;
+
+                for (int i = 0; i < Wide.FigureCount; i++)
+                {
+                    ReadOnlySpan<(long X, long Y)> Points = Wide.GetFigure(i);
+                    Record.MoveTo(Points[0]);
+                    foreach ((long X, long Y) Point in Points.Slice(1))
+                        Record.LineTo(Point);
+                    Record.Close();
                 }
 
+                return true;
+            }
+
+            private RegionPath NewOutline(WidePen Wide)
+            {
+                RegionPath Outline = NewPath();
+                for (int i = 0; i < Wide.FigureCount; i++)
+                    Outline.AddFigure(Wide.GetFigure(i));
                 return Outline;
             }
 
             private WidePen NewWidePen(in PenShape Shape) => new WidePen(PenAcross, PenUp, Shape, Transform);
 
-            private static bool TryAddWide(WidePen Wide, List<PathSegment> Segments, bool Closed, (long X, long Y) Start, RegionPath Outline)
+            private static bool TryAddWide(WidePen Wide, scoped in ShapeFigures Figures, bool KeepsCurves)
+            {
+                int First = 0;
+                foreach (uint Count in Figures.Counts)
+                {
+                    GdiPoint Start = Figures.Points[First];
+                    bool Closes = Figures.ClosesAt(First + (int)Count - 1);
+                    RegionPath Path = NewTrace(KeepsCurves);
+                    Figures.Follow(First, (int)Count, Path);
+                    if (Closes)
+                        Path.Close();
+                    if (Path.IsTooLarge || !TryAddWide(Wide, Path.Trace, Closes, (Start.X, Start.Y)))
+                        return false;
+
+                    First += (int)Count;
+                }
+
+                return true;
+            }
+
+            private static bool TryAddWide(WidePen Wide, List<PathSegment> Segments, bool Closed, (long X, long Y) Start)
             {
                 DropEmpty(Segments);
                 if (Segments.Count != 0)
-                    return Wide.TryAddOutline(Segments, Closed, Outline);
+                    return Wide.TryAddOutline(Segments, Closed);
 
-                Wide.AddDot(Start, Outline);
-                return true;
+                Wide.AddDot(Start);
+                return !Wide.IsTooLarge;
             }
 
             // The last of the segments left out says how the line goes on.
@@ -401,15 +546,9 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 if (!IsWide || IsPenTooWide || Pen.Extended != null || IsFilledByPen)
                     return null;
 
-                RegionPath Path = NewTrace(KeepsCurves: false);
-                Path.Follow(Corners, Curves: false, Closed: true);
-                DropEmpty(Path.Trace);
-                if (Path.Trace.Count == 0)
-                    return null;
-
-                RegionPath Outline = NewPath();
-                NewWidePen(new PenShape(PenEnd.Flat, PenJoin.Miter, Pen.PenWidth)).TryAddOutline(Path.Trace, true, Outline);
-                return Outline;
+                WidePen Wide = NewWidePen(new PenShape(PenEnd.Flat, PenJoin.Miter, Pen.PenWidth));
+                return TryAddWide(Wide, new ShapeFigures { Points = Corners, Counts = [(uint)Corners.Length], Closed = true }, KeepsCurves: false) && Wide.FigureCount != 0
+                    ? NewOutline(Wide) : null;
             }
 
             private bool DrawThinLines(scoped in ShapeFigures Figures, List<PathSegment> Trace)
@@ -442,24 +581,23 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                     return false;
 
                 RegionPath Path = NewTrace(KeepsCurves: false);
-                int Step = Figures.Curves ? 3 : 1;
                 int First = 0;
                 foreach (uint Count in Figures.Counts)
                 {
-                    ReadOnlySpan<GdiPoint> Points = Figures.Points.Slice(First, (int)Count);
                     if (First != 0)
                         DashPosition = 0;
-                    First += (int)Count;
-                    Path.Start(Points[0]);
-                    for (int i = 1; i + Step <= Points.Length; i += Step)
+                    int End = First + (int)Count;
+                    Path.Start(Figures.Points[First]);
+                    for (int i = First + 1, Step; i < End && i + (Step = Figures.StepAt(i)) <= End; i += Step)
                     {
-                        Path.Extend(Points.Slice(i, Step));
+                        Path.Extend(Figures.Points.Slice(i, Step));
                         if (!DrawThinLines(Path.Trace))
                             return false;
                         Path.Trace.Clear();
                     }
 
-                    if (Figures.Closed)
+                    First = End;
+                    if (Figures.ClosesAt(End - 1))
                     {
                         Path.Close();
                         if (!DrawThinLines(Path.Trace))
@@ -579,7 +717,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             }
         }
 
-        private static bool IsShapeCoordinate(int Value) => Value >= -MaxShapeCoordinate && Value <= MaxShapeCoordinate;
+        private static bool IsShapeCoordinate(long Value) => Value >= -MaxShapeCoordinate && Value <= MaxShapeCoordinate;
 
         private static bool OrderShape(ref int Left, ref int Top, ref int Right, ref int Bottom)
         {
@@ -590,9 +728,9 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             return IsShapeCoordinate(Left) && IsShapeCoordinate(Top) && IsShapeCoordinate(Right) && IsShapeCoordinate(Bottom);
         }
 
-        internal static bool DrawLine(BinaryEmulator Instance, ulong Hdc, int X1, int Y1, int X2, int Y2)
+        internal static bool DrawLine(BinaryEmulator Instance, ulong Hdc, int X, int Y)
         {
-            Span<GdiPoint> Points = stackalloc GdiPoint[] { new GdiPoint { X = X1, Y = Y1 }, new GdiPoint { X = X2, Y = Y2 } };
+            Span<GdiPoint> Points = stackalloc GdiPoint[] { default, new GdiPoint { X = X, Y = Y } };
             return DrawFigures(Instance, Hdc, Points, [2], Closed: false, Curves: false, Continues: true);
         }
 
@@ -602,12 +740,15 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 return false;
 
             ShapePainter Painter = new ShapePainter(Instance, Hdc);
-            if (!Painter.TryPlaceBox(new GdiClipRect { Left = Left, Top = Top, Right = Right, Bottom = Bottom }, false, out PathBox Box, out bool IsEmpty))
+            if (!Painter.TryPlaceBox(Painter.OrderSides(new GdiClipRect { Left = Left, Top = Top, Right = Right, Bottom = Bottom }), false, out PathBox Box, out bool IsEmpty))
                 return false;
             if (IsEmpty)
                 return true;
 
             ReadOnlySpan<GdiPoint> Corners = stackalloc GdiPoint[] { ToPoint(Box.RightTop), ToPoint(Box.LeftTop), ToPoint(Box.LeftBottom), ToPoint(Box.RightBottom) };
+            if (Painter.Record != null)
+                return Painter.Record.AddFigures(Corners, [4], Closed: true, Curves: false);
+
             return Painter.Draw(Painter.MakeInside(Box, Corners), false, new ShapeFigures { Points = Corners, Counts = [4], Closed = true }, Frame: Painter.MakeFrame(Corners));
 
             static GdiPoint ToPoint((long X, long Y) At) => new GdiPoint { X = (int)At.X, Y = (int)At.Y };
@@ -622,12 +763,18 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             if (!IsKnownDc(Instance, Hdc) || !OrderShape(ref Left, ref Top, ref Right, ref Bottom))
                 return false;
 
-            GdiClipRect Rect = new GdiClipRect { Left = Left, Top = Top, Right = Right, Bottom = Bottom };
             ShapePainter Painter = new ShapePainter(Instance, Hdc);
+            GdiClipRect Rect = Painter.OrderSides(new GdiClipRect { Left = Left, Top = Top, Right = Right, Bottom = Bottom });
             if (!Painter.TryPlaceBox(Rect, true, out PathBox Box, out bool IsEmpty))
                 return false;
             if (IsEmpty)
                 return true;
+
+            if (Painter.Record != null)
+            {
+                Follow(new RegionPath { Record = Painter.Record });
+                return !Painter.Record.IsTooLarge;
+            }
 
             List<PathSegment> Outline = null;
             if (!Painter.Pen.IsNull)
@@ -646,81 +793,98 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
         internal static bool DrawArc(BinaryEmulator Instance, ulong Hdc, ArcKind Kind, GdiClipRect Rect, in GdiPoint From, in GdiPoint To)
         {
-            if (!GetState(Instance).DeviceContexts.TryGetValue(Hdc, out Win32kDeviceContext Dc))
+            if (!IsKnownDc(Instance, Hdc))
                 return false;
 
             ShapePainter Painter = new ShapePainter(Instance, Hdc);
-            Rect = Painter.OrderSides(Rect, Dc.ArcsClockwise);
+            Rect = Painter.OrderSides(Rect);
             if (!Painter.TryPlaceBox(Rect, true, out PathBox Box, out bool IsEmpty))
                 return false;
-            if (IsEmpty)
-                return true;
 
-            // NT: GM_COMPATIBLE sorts the corners, so the turned way comes after it.
-            if (Dc.ArcsClockwise && Box.LeftTop.Y < Box.LeftBottom.Y && !Painter.Advanced)
-                Box = new PathBox(Box.RightBottom, Box.LeftBottom, Box.LeftTop);
+            return IsEmpty || DrawArc(Painter, Kind, Box, ArcPoint.Along(Rect, From, To));
+        }
 
+        // NT: GrepAngleArc. The angles count against the clock, and the box keeps its last row and column.
+        internal static bool DrawAngleArc(BinaryEmulator Instance, ulong Hdc, in GdiClipRect Rect, float Start, float Length)
+        {
+            if (!IsKnownDc(Instance, Hdc))
+                return false;
+
+            GdiClipRect Turned = Length < 0 ? new GdiClipRect { Left = Rect.Left, Top = Rect.Bottom, Right = Rect.Right, Bottom = Rect.Top } : Rect;
+            ShapePainter Painter = new ShapePainter(Instance, Hdc);
+            return Painter.TryPlaceCorners(Turned, out PathBox Box)
+                && DrawArc(Painter, ArcKind.ArcTo, Box, ArcPoint.Sweep(Length < 0 ? -Start : Start, MathF.Abs(Length)));
+        }
+
+        private static bool DrawArc(ShapePainter Painter, ArcKind Kind, in PathBox Box, in ArcSpan Span)
+        {
             (long X, long Y) Start = default;
-            if (Kind == ArcKind.ArcTo)
+            bool HasMoved = false;
+            if (Kind == ArcKind.ArcTo && !Painter.TryPlacePosition(out Start, out HasMoved))
+                return false;
+
+            (long X, long Y) End;
+            if (Painter.Record != null)
             {
-                Instance.WinHelper.ReadDcCurrentPosition(Hdc, out int X, out int Y);
-                if (!Painter.TryPlace(X, Y, out Start))
+                if (Kind == ArcKind.ArcTo)
+                    Painter.Record.ContinueFrom(Start, HasMoved);
+                End = new RegionPath { Record = Painter.Record }.AddArc(Box, Kind, Span, Start);
+                if (Painter.Record.IsTooLarge)
+                    return false;
+            }
+            else
+            {
+                bool Closed = Kind is ArcKind.Chord or ArcKind.Pie;
+                RegionPath Outline = new RegionPath { Trace = new List<PathSegment>(), KeepsCurves = Closed ? Painter.WidensCurves : Painter.IsWide };
+                End = Outline.AddArc(Box, Kind, Span, Start);
+                RegionPath Inside = null;
+                if (Closed)
+                {
+                    Inside = Painter.NewPath();
+                    Inside.AddArc(Box, Kind, Span, Start);
+                }
+
+                if (!Painter.Draw(Inside, false, default, Painter.Pen.IsNull ? null : Outline.Trace, TraceIsOpen: !Closed))
                     return false;
             }
 
-            bool Closed = Kind is ArcKind.Chord or ArcKind.Pie;
-            (ArcPoint First, ArcPoint Last) = ArcPoint.Along(Rect, From, To);
-            RegionPath Outline = new RegionPath { Trace = new List<PathSegment>(), KeepsCurves = Closed ? Painter.WidensCurves : Painter.IsWide };
-            (long X, long Y) End = Outline.AddArc(Box, Kind, First, Last, Start);
-            RegionPath Inside = null;
-            if (Closed)
-            {
-                Inside = Painter.NewPath();
-                Inside.AddArc(Box, Kind, First, Last, Start);
-            }
-
-            if (!Painter.Draw(Inside, false, default, Painter.Pen.IsNull ? null : Outline.Trace, TraceIsOpen: !Closed))
-                return false;
-
             if (Kind == ArcKind.ArcTo)
-            {
-                (int X, int Y) = Painter.ToLogical(End);
-                Instance.WinHelper.WriteDcCurrentPosition(Hdc, X, Y);
-            }
-
+                Painter.SetPosition(End);
             return true;
         }
 
-        // Each figure has a point at least. The points become device points.
+        // Each figure has a point at least. The points become device points, and the first one of a figure that goes on is the current position.
         internal static bool DrawFigures(BinaryEmulator Instance, ulong Hdc, Span<GdiPoint> Points, ReadOnlySpan<uint> Counts, bool Closed, bool Curves, bool Continues)
         {
             if (!IsKnownDc(Instance, Hdc))
                 return false;
 
             ShapePainter Painter = new ShapePainter(Instance, Hdc);
-            if (!Painter.TryPlace(Points))
-                return false;
-
-            RegionPath Inside = null;
-            if (Closed && !Painter.Brush.IsNull)
+            (int X, int Y) End = (Points[^1].X, Points[^1].Y);
+            bool HasMoved = false;
+            if (Continues)
             {
-                Inside = Painter.NewPath();
-                int First = 0;
-                foreach (uint Count in Counts)
-                {
-                    Inside.AddFigure(Points.Slice(First, (int)Count));
-                    First += (int)Count;
-                }
+                if (Points.Length == 1)
+                    return true;
+                if (!Painter.TryPlacePosition(out (long X, long Y) Position, out HasMoved))
+                    return false;
+
+                Points[0] = new GdiPoint { X = (int)Position.X, Y = (int)Position.Y };
             }
 
-            return Painter.Draw(Inside, Instance.WinHelper.ReadDcWindingFill(Hdc), new ShapeFigures
-            {
-                Points = Points,
-                Counts = Counts,
-                Closed = Closed,
-                Curves = Curves,
-                Continues = Continues,
-            });
+            if (!Painter.TryPlace(Continues ? Points.Slice(1) : Points)
+                || !(Painter.Record?.AddFigures(Points, Counts, Closed, Curves, Continues && !HasMoved) ?? Draw(Painter, Points, Counts, Closed, Curves, Continues)))
+                return false;
+
+            if (Continues)
+                Painter.SetPosition((Points[^1].X, Points[^1].Y), End);
+            return true;
+        }
+
+        private static bool Draw(ShapePainter Painter, ReadOnlySpan<GdiPoint> Points, ReadOnlySpan<uint> Counts, bool Closed, bool Curves, bool Continues)
+        {
+            ShapeFigures Figures = new ShapeFigures { Points = Points, Counts = Counts, Closed = Closed, Curves = Curves, Continues = Continues };
+            return Painter.Draw(Closed && !Painter.Brush.IsNull ? FollowAll(Figures, Painter.NewPath()) : null, Painter.FillsWinding, Figures);
         }
     }
 }

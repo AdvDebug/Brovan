@@ -3,6 +3,9 @@ using Brovan.Core.Emulation.OS.SharedHelpers;
 
 namespace Brovan.Core.Emulation.OS.Windows.Win32k
 {
+    // The curve between the two points can start again after a turn, and the rest of a turn goes from the last point to the first.
+    internal readonly record struct ArcSpan(ArcPoint From, ArcPoint To, bool IsOneCurve, bool IsRestOneCurve = false, int Turns = 0);
+
     // NT computes an arc in single precision, and a double gives other pixels.
     internal readonly struct ArcPoint
     {
@@ -37,9 +40,8 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         };
 
         // NT: vArctan, then vCosSin, or vCosSinPrecise for two angles that are close.
-        internal static (ArcPoint From, ArcPoint To) Along(in GdiClipRect Rect, in GdiPoint From, in GdiPoint To)
+        internal static ArcSpan Along(in GdiClipRect Rect, in GdiPoint From, in GdiPoint To)
         {
-            const float Close = 3;
             float CenterX = ((float)Rect.Left + Rect.Right) * 0.5f;
             float CenterY = ((float)Rect.Top + Rect.Bottom) * 0.5f;
             float RadiusX = ((float)Rect.Right - Rect.Left) * 0.5f;
@@ -47,15 +49,52 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             bool IsFlat = RadiusX == 0 || RadiusY == 0;
             (float FromAngle, int FromQuadrant) = IsFlat ? (0, 0) : Arctangent((From.X - CenterX) / RadiusX, (From.Y - CenterY) / RadiusY);
             (float ToAngle, int ToQuadrant) = IsFlat ? (0, 0) : Arctangent((To.X - CenterX) / RadiusX, (To.Y - CenterY) / RadiusY);
-            float Between = MathF.Abs(ToAngle - FromAngle);
-            bool Precise = Between != 0 && Between - Close < 0;
-            return (Place(FromAngle, FromQuadrant, Precise), Place(ToAngle, ToQuadrant, Precise));
+            bool Precise = IsClose(MathF.Abs(ToAngle - FromAngle));
+            (float X, float Y) First = GetPoint(FromAngle, Precise);
+            (float X, float Y) Last = GetPoint(ToAngle, Precise);
+            return new ArcSpan(new ArcPoint(First.X, First.Y, FromAngle, FromQuadrant), new ArcPoint(Last.X, Last.Y, ToAngle, ToQuadrant),
+                FromQuadrant == ToQuadrant && ToAngle > FromAngle);
         }
 
-        private static ArcPoint Place(float Angle, int Quadrant, bool Precise)
+        // NT: GrepAngleArc. The length is not negative.
+        internal static ArcSpan Sweep(float Start, float Length)
         {
-            (float Cosine, float Sine) = Precise ? Series(Angle) : (Cos(Angle), Sin(Angle));
-            return new ArcPoint(Cosine, Sine, Angle, Quadrant);
+            const float MaxAngle = 3600;
+            const int MaxTurns = 8;
+            const float MaxQuarters = 4294967296f;
+            float End = Start + Length;
+            bool Precise = IsClose(End - Start);
+            (float X, float Y) First = GetPoint(Start, Precise);
+            (float X, float Y) Last = GetPoint(End, Precise);
+            int FromQuadrant = GetQuadrant(First.X, First.Y);
+            int ToQuadrant = GetQuadrant(Last.X, Last.Y);
+            float Quarters = Length * (1 / 90f);
+            int Whole = Quarters < MaxQuarters ? unchecked((int)(uint)Quarters) : 0;
+            int Turns = Math.Min(Whole >> 2, MaxTurns);
+            int Quarter = Whole & 3;
+            if (MathF.Abs(Start) > MaxAngle)
+                (Start, FromQuadrant) = Arctangent(First.X, First.Y);
+            if (MathF.Abs(End) > MaxAngle)
+            {
+                (End, ToQuadrant) = Arctangent(Last.X, Last.Y);
+                Quarter = (ToQuadrant - FromQuadrant) & 3;
+                if (Quarter == 0 && Start > End)
+                    Quarter = 3;
+            }
+
+            return new ArcSpan(new ArcPoint(First.X, First.Y, Start, FromQuadrant), new ArcPoint(Last.X, Last.Y, End, ToQuadrant), Quarter == 0, Quarter == 3, Turns);
+        }
+
+        private static bool IsClose(float Between) => Between != 0 && Between - 3 < 0;
+
+        private static (float X, float Y) GetPoint(float Angle, bool Precise) => Precise ? Series(Angle) : TakeFromTable(Angle);
+
+        private static int GetQuadrant(float X, float Y)
+        {
+            if (Y < 0)
+                return X >= 0 ? 3 : 2;
+
+            return X > 0 ? 0 : Y == 0 ? 2 : 1;
         }
 
         private static (float Angle, int Quadrant) Arctangent(float X, float Y)
@@ -82,27 +121,33 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             };
         }
 
-        private static float Sin(float Degrees)
+        // NT: vCosSin. An angle that does not fit counts as 0.
+        private static (float Cosine, float Sine) TakeFromTable(float Degrees)
         {
             float Scaled = MathF.Abs(Degrees) * StepsPerDegree;
-            int Step = (int)Scaled;
-            float Part = Scaled - Step;
-            int Quarter = Step / TableSteps;
-            Step %= TableSteps;
+            uint Step = Scaled < 4294967296f ? (uint)Scaled : 0;
+            float Part = Scaled - MathF.Truncate(Scaled);
+            uint Quarter = Step / TableSteps;
+            float Sine = TakeQuarter(Quarter, (int)(Step % TableSteps), Part);
+            return (TakeQuarter(Quarter + 1, (int)(Step % TableSteps), Part), Degrees < 0 ? -Sine : Sine);
+        }
+
+        private static float TakeQuarter(uint Quarter, int Step, float Part)
+        {
             float High = SineTable[TableSteps - Step];
             float Value = (Quarter & 1) != 0
                 ? -((High - SineTable[TableSteps - 1 - Step]) * Part) + High
                 : (SineTable[Step + 1] - SineTable[Step]) * Part + SineTable[Step];
-            return Degrees < 0 != ((Quarter & 2) != 0) ? -Value : Value;
+            return (Quarter & 2) != 0 ? -Value : Value;
         }
 
-        internal static float Cos(float Degrees) => Sin(Degrees + 90);
+        internal static float Cos(float Degrees) => TakeFromTable(Degrees).Cosine;
 
         private static (float Cosine, float Sine) Series(float Degrees)
         {
             const int Terms = 13;
             float Turns = Degrees / 360;
-            float Angle = (Turns - (int)Turns) * 360;
+            float Angle = (Turns - MathF.Truncate(Turns)) * 360;
             bool Down = 180 - Angle < 0;
             if (Down)
                 Angle = 360 - Angle;

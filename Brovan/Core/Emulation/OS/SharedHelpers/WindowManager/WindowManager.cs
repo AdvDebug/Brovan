@@ -1248,6 +1248,15 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
         bool RasterizeText(IntPtr font, string text, TextLayout layout, Span<uint> pixels, int width, int height,
             int x, int y, uint textColor, uint backColor, bool opaque, uint options) => false;
 
+        // The path that a text makes, in 1/16 pixels and with the types of GetPath. The rectangle has the units of the position.
+        bool TraceText(IntPtr font, string text, TextLayout layout, int x, int y, in GdiClipRect rect, bool opaque, uint options, int maxPoints,
+            out GdiPoint[] points, out byte[] types)
+        {
+            points = null;
+            types = null;
+            return false;
+        }
+
         uint GetFontData(IntPtr font, uint table, uint offset, Span<byte> buffer) => NoFontData;
 
         string GetRealizedFace(IntPtr font) => null;

@@ -341,6 +341,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         internal const uint ERROR_MENU_ITEM_NOT_FOUND = 1456;
         internal const uint ERROR_FILE_NOT_FOUND = 2;
         internal const uint ERROR_NOT_ENOUGH_MEMORY = 8;
+        internal const uint ERROR_CAN_NOT_COMPLETE = 1003;
         internal const uint ERROR_NOT_ENOUGH_QUOTA = 1816;
         internal const uint ERROR_INCORRECT_SIZE = 1462;
         internal const uint ERROR_TLW_WITH_WSCHILD = 1406;
@@ -541,6 +542,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
         private sealed class Win32kState
         {
+            public readonly GdiPathBudget PathBudget = new();
             public readonly Win32kMessageQueue MessageQueue = new();
             public readonly List<Win32kTimer> Timers = new();
             public readonly Dictionary<ulong, Win32kCursorIcon> CursorIcons = new();
@@ -689,6 +691,14 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             public readonly List<GdiClipRect> PaintArea = new();
         }
 
+        // NT: EngSetLastError writes the 64-bit TEB. wow64 copies the error to a 32-bit program after a call, but not after a turbo thunk,
+        // whose kind is above the service number in the stub.
+        internal static void SetLastGdiError(BinaryEmulator Instance, uint Error)
+        {
+            if (!Instance.IsX86Guest || Instance.WinHelper.ReadSyscallNumber() >> 16 == 0)
+                Instance.SetLastWinError(Error);
+        }
+
         internal static NTSTATUS FailWithError(BinaryEmulator Instance, uint Error)
         {
             Instance.SetLastWinError(Error);
@@ -809,6 +819,11 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             public bool ArcsClockwise;
             public int DashPosition;
             public ulong DrawnPen;
+            public GdiPoint Position;
+            public DcTransform PositionTransform;
+            public GdiPath Path;
+            public bool PathIsOpen;
+            public float MiterLimit;
 
             // Rented, DcAttributeSaveSize bytes used.
             public byte[] Attributes;
@@ -842,6 +857,14 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             // Where the next line goes on in the dashes of a thin pen, and the pen of the last shape.
             public int DashPosition;
             public ulong DrawnPen;
+
+            // The current position in 1/16 pixels, valid with the transform it was made with.
+            public GdiPoint Position;
+            public DcTransform PositionTransform;
+
+            public GdiPath Path;
+            public bool PathIsOpen;
+            public float MiterLimit = WidePen.DefaultMiterLimit;
 
             // Device coordinates. Null when not set.
             public GdiClipRect[] Clip;
@@ -2191,6 +2214,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             if (Dc.SavedStates != null)
                 ReturnSavedStates(Instance, Dc, 0);
 
+            DropPath(Dc);
             DropObject(Instance, Dc.SelectedBitmap);
             Instance.WinHelper.ResetDcAttributes((ushort)Hdc);
             Win32kDeviceContext Clean = NewDeviceContext(Instance, Hdc, Dc.Hwnd, false, true);
@@ -2300,6 +2324,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             if (Dc.SavedStates != null)
                 ReturnSavedStates(Instance, Dc, 0);
 
+            DropPath(Dc);
             DropObject(Instance, Dc.SelectedBitmap);
             Instance.WinHelper.FreeGdiHandle(Hdc);
             if (Dc.Foreign != null)
@@ -3718,7 +3743,30 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             return Copy;
         }
 
-        internal static bool EnqueueWindowText(BinaryEmulator Instance, ulong Hwnd, ulong Hdc, string Text, int[] Dx, int X, int Y, uint Options,
+        internal static bool DrawDcText(BinaryEmulator Instance, ulong Hdc, string Text, int[] Dx, int X, int Y, uint Options, uint Align, GdiClipRect? Rect,
+            uint TextColor, uint BackColor, bool Opaque)
+        {
+            if (HasOpenPath(Instance, Hdc))
+                return AddTextToPath(Instance, Hdc, Text, Dx, X, Y, Options, Align, Rect, Opaque);
+
+            ulong Hwnd = GetHwndFromDc(Instance, Hdc);
+            if (Hwnd == 0)
+                return TryRenderTextToDcBitmap(Instance, Hdc, Text, Dx, X, Y, Options, Align, Rect, TextColor, BackColor, Opaque);
+
+            WinWindow Window = Instance.WinHelper.GetWindow(Hwnd);
+            if (Window == null)
+                return true;
+
+            if (Rect is not GdiClipRect Bounds)
+            {
+                GetClientSize(Instance, Window, out int Width, out int Height);
+                Bounds = new GdiClipRect { Right = Width, Bottom = Height };
+            }
+
+            return EnqueueWindowText(Instance, Hwnd, Hdc, Text, Dx, X, Y, Options, Align, Bounds, TextColor, BackColor, Opaque);
+        }
+
+        private static bool EnqueueWindowText(BinaryEmulator Instance, ulong Hwnd, ulong Hdc, string Text, int[] Dx, int X, int Y, uint Options,
             uint Align, GdiClipRect Bounds, uint TextColor, uint BackColor, bool Opaque)
         {
             Win32kFont Selected = ResolveDcFontObject(Instance, Hdc, out Win32kDeviceContext Dc);
@@ -4092,7 +4140,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 (Across, Up) = ((long)Math.Round(Across * Cosine - Up * Sine), (long)Math.Round(Across * Sine + Up * Cosine));
             }
 
-            Instance.WinHelper.WriteDcCurrentPosition(Hdc, unchecked((int)(X + Across)), unchecked((int)(Y - Up)));
+            SetLogicalPosition(Instance, Hdc, unchecked((int)(X + Across)), unchecked((int)(Y - Up)));
         }
 
         internal static bool TryRenderTextToDcBitmap(BinaryEmulator Instance, ulong Hdc, string Text, int[] Dx, int X, int Y, uint Options, uint Align,
@@ -5228,11 +5276,10 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         private static bool TryGetTurnedBox(in DcTransform Transform, in GdiClipRect Rect, GdiClipRect? Visible, List<GdiClipRect> Area)
         {
             RegionPath Path = new RegionPath { Visible = Visible };
-            Path.AddTurnedFigure(new List<(long X, long Y)>
-            {
+            Path.AddFigure([
                 Transform.ToFix(Rect.Left, Rect.Top), Transform.ToFix(Rect.Right, Rect.Top),
                 Transform.ToFix(Rect.Right, Rect.Bottom), Transform.ToFix(Rect.Left, Rect.Bottom),
-            });
+            ]);
             Area.Clear();
             return Path.TryFill(true, Area, RegionPath.MaxDrawnRects);
         }
@@ -5776,10 +5823,12 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
             Dc.SavedStates ??= new List<Win32kDcState>();
             HoldObject(Instance, Hdc, Dc.SelectedBitmap);
+            Dc.Path?.Hold();
             Dc.SavedStates.Add(new Win32kDcState
             {
                 Bitmap = Dc.SelectedBitmap, Font = Dc.SelectedFont, Clip = Dc.Clip, World = Dc.World, MapMode = Dc.MapMode, ArcsClockwise = Dc.ArcsClockwise, DashPosition = Dc.DashPosition,
-                DrawnPen = Dc.DrawnPen, Attributes = Attributes,
+                DrawnPen = Dc.DrawnPen, Position = Dc.Position, PositionTransform = Dc.PositionTransform, Path = Dc.Path, PathIsOpen = Dc.PathIsOpen, MiterLimit = Dc.MiterLimit,
+                Attributes = Attributes,
             });
             return Dc.SavedStates.Count;
         }
@@ -5806,6 +5855,13 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             Dc.ArcsClockwise = Saved.ArcsClockwise;
             Dc.DashPosition = Saved.DashPosition;
             Dc.DrawnPen = Saved.DrawnPen;
+            Dc.Position = Saved.Position;
+            Dc.PositionTransform = Saved.PositionTransform;
+            Saved.Path?.Hold();
+            DropPath(Dc);
+            Dc.Path = Saved.Path;
+            Dc.PathIsOpen = Saved.PathIsOpen;
+            Dc.MiterLimit = Saved.MiterLimit;
 
             ulong AttributeBlock = Instance.WinHelper.GetDcAttributeAddress(Hdc);
             if (Saved.Attributes != null && AttributeBlock != 0)
@@ -5825,6 +5881,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 if (Dc.SavedStates[i].Attributes != null)
                     ArrayPool<byte>.Shared.Return(Dc.SavedStates[i].Attributes);
 
+                Dc.SavedStates[i].Path?.Release();
                 DropObject(Instance, Dc.SavedStates[i].Bitmap);
             }
 

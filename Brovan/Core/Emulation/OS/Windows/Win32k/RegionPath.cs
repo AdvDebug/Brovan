@@ -34,7 +34,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         private const int Unit = 16;
         private const int MaxCoordinate = 1 << 27;
         private const int MaxScanWork = 1 << 26;
-        private const int MaxEdges = 1 << 20;
+        internal const int MaxEdges = 1 << 20;
         internal const int MaxPoints = 1 << 16;
         internal const int MaxDrawnRects = 1 << 20;
 
@@ -78,6 +78,9 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         // A path with a trace is followed by a pen and makes no region.
         internal List<PathSegment> Trace;
 
+        // A path with a record gives it all points and makes neither a trace nor a region.
+        internal GdiPath Record;
+
         // The rest of a path that is drawn at once is left out.
         internal GdiClipRect? Visible;
 
@@ -99,8 +102,8 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         // NT: bRoundRect.
         internal void AddRoundRect(in PathBox Box, in GdiClipRect Rect, int CornerWidth, int CornerHeight)
         {
-            float HalfWidth = ((long)Rect.Right - Rect.Left) / 2f;
-            float HalfHeight = ((long)Rect.Bottom - Rect.Top) / 2f;
+            float HalfWidth = Math.Abs((long)Rect.Right - Rect.Left) / 2f;
+            float HalfHeight = Math.Abs((long)Rect.Bottom - Rect.Top) / 2f;
             bool Flat = HalfWidth == 0 || HalfHeight == 0;
             AddCorners(Box, Flat ? 0 : Math.Min(Math.Abs((float)CornerWidth) / HalfWidth, 2) * 0.5f,
                 Flat ? 0 : Math.Min(Math.Abs((float)CornerHeight) / HalfHeight, 2) * 0.5f, true);
@@ -157,28 +160,28 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         }
 
         // NT: bPartialArc.
-        internal (long X, long Y) AddArc(in PathBox Box, ArcKind Kind, in ArcPoint From, in ArcPoint To, (long X, long Y) Start)
+        internal (long X, long Y) AddArc(in PathBox Box, ArcKind Kind, in ArcSpan Span, (long X, long Y) Start)
         {
             (long X, long Y) Across = HalfOf(Box.RightTop, Box.LeftTop);
             (long X, long Y) Up = HalfOf(Box.LeftTop, Box.LeftBottom);
             (long X, long Y) Center = Plus(Plus(Box.LeftBottom, Across), Up);
 
-            (long X, long Y) First = Place(From.X, From.Y);
-            MoveTo(Kind == ArcKind.ArcTo ? Start : First);
+            (long X, long Y) FirstPoint = Place(Span.From.X, Span.From.Y);
             if (Kind == ArcKind.ArcTo)
-                LineTo(First);
-
-            if (From.Quadrant == To.Quadrant && To.Angle > From.Angle)
             {
-                CurveWithin(From, To);
+                First = Drawn = Current = Start;
+                LineTo(FirstPoint);
             }
             else
             {
-                int Quadrant = (From.Quadrant + 1) & 3;
-                CurveWithin(From, ArcPoint.OfAxis(Quadrant));
-                for (; Quadrant != To.Quadrant; Quadrant = (Quadrant + 1) & 3)
-                    RoundCorner(Box, Quadrant, Across, Up);
-                CurveWithin(ArcPoint.OfAxis(Quadrant), To);
+                MoveTo(FirstPoint);
+            }
+
+            CurveBetween(Box, Span.From, Span.To, Span.IsOneCurve);
+            for (int Turn = 0; Turn < Span.Turns; Turn++)
+            {
+                CurveBetween(Box, Span.To, Span.From, Span.IsRestOneCurve);
+                CurveBetween(Box, Span.From, Span.To, Span.IsOneCurve);
             }
 
             (long X, long Y) End = Current;
@@ -192,6 +195,21 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 => (Center.X + ToLong(Up.X * Y + Across.X * X), Center.Y + ToLong(Up.Y * Y + Across.Y * X));
 
             static long ToLong(float Value) => (long)MathF.Round(Value, MidpointRounding.AwayFromZero);
+
+            void CurveBetween(in PathBox Box, in ArcPoint From, in ArcPoint To, bool IsOneCurve)
+            {
+                if (IsOneCurve)
+                {
+                    CurveWithin(From, To);
+                    return;
+                }
+
+                int Quadrant = (From.Quadrant + 1) & 3;
+                CurveWithin(From, ArcPoint.OfAxis(Quadrant));
+                for (; Quadrant != To.Quadrant; Quadrant = (Quadrant + 1) & 3)
+                    RoundCorner(Box, Quadrant, Across, Up);
+                CurveWithin(ArcPoint.OfAxis(Quadrant), To);
+            }
 
             // NT: bPartialQuadrantArc. The control points are on the way to the point where the two tangents meet.
             void CurveWithin(in ArcPoint Begin, in ArcPoint Finish)
@@ -228,18 +246,6 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             Close();
         }
 
-        // Curves takes the points after the first in threes, two control points and an end.
-        internal void Follow(ReadOnlySpan<GdiPoint> Points, bool Curves, bool Closed)
-        {
-            Start(Points[0]);
-            int Step = Curves ? 3 : 1;
-            for (int i = 1; i + Step <= Points.Length && !IsTooLarge; i += Step)
-                Extend(Points.Slice(i, Step));
-
-            if (Closed)
-                Close();
-        }
-
         internal void Start(in GdiPoint Point) => MoveTo(ToUnits(Point));
 
         // One point is the end of a line, and three are a curve.
@@ -262,22 +268,11 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             Close();
         }
 
-        // Figures that turn one way join in a winding fill.
-        internal void AddTurnedFigure(List<(long X, long Y)> Points)
+        internal void AddFigure(ReadOnlySpan<(long X, long Y)> Points)
         {
-            long Area = 0;
-            for (int i = 0; i < Points.Count; i++)
-            {
-                (long X, long Y) From = Points[i];
-                (long X, long Y) To = Points[(i + 1) % Points.Count];
-                Area += (From.X - Points[0].X) * (To.Y - Points[0].Y) - (To.X - Points[0].X) * (From.Y - Points[0].Y);
-            }
-
-            if (Area <= 0)
-                Points.Reverse();
             MoveTo(Points[0]);
-            for (int i = 1; i < Points.Count; i++)
-                LineTo(Points[i]);
+            foreach ((long X, long Y) Point in Points.Slice(1))
+                LineTo(Point);
             Close();
         }
 
@@ -294,15 +289,28 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             return Path.Trace;
         }
 
-        private void MoveTo((long X, long Y) To) => First = Drawn = Current = To;
+        private void MoveTo((long X, long Y) To)
+        {
+            First = Drawn = Current = To;
+            Record?.MoveTo(To);
+        }
 
         private void LineTo((long X, long Y) To)
         {
-            Draw(To);
+            if (Record != null)
+                Record.LineTo(To);
+            else
+                Draw(To);
             Current = To;
         }
 
-        internal void Close() => LineTo(First);
+        internal void Close()
+        {
+            if (Record != null)
+                Record.Close();
+            else
+                LineTo(First);
+        }
 
         private void Draw((long X, long Y) To)
         {
@@ -361,6 +369,13 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         // 1024 pixels. BEZIER64 first cuts a larger one into pieces with whole control points, and that moves its edge a little.
         private void CurveTo((long X, long Y) Control1, (long X, long Y) Control2, (long X, long Y) End)
         {
+            if (Record != null)
+            {
+                Record.CurveTo(Control1, Control2, End);
+                Current = End;
+                return;
+            }
+
             (long X, long Y) Start = KeepsCurves ? Drawn : Current;
             int Before = Trace?.Count ?? 0;
             Flatten(Start, Control1, Control2, End);

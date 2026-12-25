@@ -1545,6 +1545,51 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
             return true;
         }
 
+        public unsafe bool TraceText(IntPtr font, string text, TextLayout layout, int x, int y, in GdiClipRect rect, bool opaque, uint options, int maxPoints,
+            out GdiPoint[] points, out byte[] types)
+        {
+            points = null;
+            types = null;
+            using MetricsFont selected = new MetricsFont(font);
+            IntPtr hdc = selected.Dc;
+            int saved = hdc == IntPtr.Zero ? 0 : SaveDC(hdc);
+            if (saved == 0)
+                return false;
+
+            if (layout.Mapping is DcMapping mapping)
+                ApplyMapping(hdc, mapping, layout.ShiftX, layout.ShiftY);
+            RECT box = new RECT { Left = rect.Left, Top = rect.Top, Right = rect.Right, Bottom = rect.Bottom };
+            SetBkMode(hdc, opaque ? OPAQUE : TRANSPARENT);
+            SetTextAlign(hdc, layout.Align);
+            bool traced = BeginPath(hdc);
+            fixed (int* advances = layout.Dx)
+                traced = traced && ExtTextOutW(hdc, x, y, options, ref box, text, (uint)text.Length, (IntPtr)advances) && EndPath(hdc);
+
+            // GetPath gives whole logical units, so a unit becomes 1/16 of a pixel first.
+            WorldTransform fine = new WorldTransform(1 / 16f, 0, 0, 1 / 16f, 0, 0);
+            SetGraphicsMode(hdc, GM_ADVANCED);
+            SetMapMode(hdc, MM_TEXT);
+            SetWindowOrgEx(hdc, 0, 0, IntPtr.Zero);
+            SetViewportOrgEx(hdc, 0, 0, IntPtr.Zero);
+            SetWorldTransform(hdc, ref fine);
+            int count = traced ? GetPath(hdc, null, null, 0) : -1;
+            if (count >= 0 && count <= maxPoints)
+            {
+                points = new GdiPoint[count];
+                types = new byte[count];
+                fixed (GdiPoint* target = points)
+                fixed (byte* kinds = types)
+                    traced = count == 0 || GetPath(hdc, target, kinds, count) == count;
+            }
+            else
+            {
+                traced = false;
+            }
+
+            RestoreDC(hdc, saved);
+            return traced;
+        }
+
         // Use in place through the owner's field. A copy shares the owner's GDI objects.
         private struct DibSurface
         {
@@ -3456,7 +3501,17 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
         private static extern uint SetTextAlign(IntPtr hdc, uint align);
 
         private const int GM_ADVANCED = 2;
+        private const int MM_TEXT = 1;
         private const int MM_ANISOTROPIC = 8;
+
+        [DllImport("gdi32.dll")]
+        private static extern bool BeginPath(IntPtr hdc);
+
+        [DllImport("gdi32.dll")]
+        private static extern bool EndPath(IntPtr hdc);
+
+        [DllImport("gdi32.dll")]
+        private static extern unsafe int GetPath(IntPtr hdc, GdiPoint* points, byte* types, int count);
 
         [DllImport("gdi32.dll")]
         private static extern int SetGraphicsMode(IntPtr hdc, int mode);

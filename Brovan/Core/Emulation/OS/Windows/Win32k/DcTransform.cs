@@ -4,7 +4,7 @@ using Brovan.Core.Emulation.OS.SharedHelpers;
 namespace Brovan.Core.Emulation.OS.Windows.Win32k
 {
     // NT's MATRIX from the world to the device. The factors and the shift count 1/16 pixels.
-    internal readonly struct DcTransform
+    internal readonly record struct DcTransform
     {
         private const int Unit = 16;
 
@@ -119,15 +119,18 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             return (unchecked(DeviceX - OriginX), unchecked(DeviceY - OriginY));
         }
 
-        // NT rounds the scaled point and the shift each on its own.
         internal (int X, int Y) ToLogical(int X, int Y)
+            => IsShift ? FixToLogical((long)X * Unit, (long)Y * Unit) : FixToLogical(unchecked(X * Unit), unchecked(Y * Unit));
+
+        // NT rounds the scaled point and the shift each on its own.
+        internal (int X, int Y) FixToLogical(long X, long Y)
         {
             if (IsShift)
-                return (unchecked((int)(X + ((8 - FixX) >> 4))), unchecked((int)(Y + ((8 - FixY) >> 4))));
+                return (unchecked((int)((X + 8 - FixX) >> 4)), unchecked((int)((Y + 8 - FixY) >> 4)));
 
             WorldTransform Back = GetInverse();
-            float DeviceX = unchecked(X * Unit);
-            float DeviceY = unchecked(Y * Unit);
+            float DeviceX = X;
+            float DeviceY = Y;
             return (unchecked((int)(ToLong(DeviceX * Back.M11 + DeviceY * Back.M21) + ToLong(Back.Dx))),
                 unchecked((int)(ToLong(DeviceX * Back.M12 + DeviceY * Back.M22) + ToLong(Back.Dy))));
         }
