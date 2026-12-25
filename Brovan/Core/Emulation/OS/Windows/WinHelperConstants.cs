@@ -3687,6 +3687,9 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         internal WinWorkerFactory Factory;
 
+        // A wait packet is queued when its target has signalled, and the signal stamps the target, not the port.
+        internal override bool IsPolled => true;
+
         public void Post(WinIoCompletionEntry Entry)
         {
             using RankedLock.Scope StateScope = EnterStateScope();
