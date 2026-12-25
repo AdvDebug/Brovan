@@ -128,8 +128,10 @@ jobs:
           # The RSS limit covers the driver process. MemoryGuard covers the harness. The repository
           # is public and libFuzzer prints crash inputs, so its output goes only to the encrypted report.
           # GitHub drops a runner that has no memory left. In this group the kernel ends the process that took it.
-          sudo -E systemd-run --scope --quiet --uid="$(id -u)" --gid="$(id -g)" \
-            -p MemoryMax=75% -p MemorySwapMax=0 -p OOMPolicy=continue bash -c '
+          # sudo drops the environment.
+          sudo systemd-run --scope --quiet --uid="$(id -u)" --gid="$(id -g)" \
+            -p MemoryMax=75% -p MemorySwapMax=0 -p OOMPolicy=continue \
+            env PATH="$PATH" HOME="$HOME" DOTNET_ROOT="$DOTNET_ROOT" VK_DRIVER_FILES="$VK_DRIVER_FILES" GITHUB_ENV="$GITHUB_ENV" bash -c '
               "$@"
               status=$?
               group=/sys/fs/cgroup$(cut -d: -f3- /proc/self/cgroup)
