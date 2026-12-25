@@ -483,7 +483,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             return NTSTATUS.STATUS_SUCCESS;
         }
 
-        internal static NTSTATUS ConnectGuest(BinaryEmulator Instance, WinPort ConnectionPort, ulong PortHandlePtr, ObjectHandleFlags PortHandleFlags, ulong PortAttributesPtr, uint Flags, ulong MessagePtr, ulong BufferLengthPtr, ulong TimeoutPtr)
+        internal static NTSTATUS ConnectGuest(BinaryEmulator Instance, WinPort ConnectionPort, ulong PortHandlePtr, ObjectHandleFlags PortHandleFlags, ulong PortAttributesPtr, uint Flags, ulong MessagePtr, ulong BufferLengthPtr, ulong SendAttributesPtr, ulong TimeoutPtr)
         {
             NTSTATUS CaptureStatus = CaptureConnectingClient(Instance, PortAttributesPtr, out AlpcSecurityContext Client, out bool AllowImpersonation, out uint PortFlags);
             if (CaptureStatus != NTSTATUS.STATUS_SUCCESS)
@@ -521,6 +521,17 @@ namespace Brovan.Core.Emulation.OS.Windows
                 WaitSemaphore = WaitSemaphoreFor(PortFlags),
             };
 
+            NTSTATUS SecurityStatus = TryFindSecurityAttribute(Instance, SendAttributesPtr, out ulong SecurityAttributePtr);
+            AlpcSecurityContext SecurityContext = null;
+            if (SecurityStatus == NTSTATUS.STATUS_SUCCESS && SecurityAttributePtr != 0)
+                SecurityStatus = CaptureSendSecurity(Instance, Connection.ClientPort, SecurityAttributePtr, out SecurityContext);
+
+            if (SecurityStatus != NTSTATUS.STATUS_SUCCESS)
+            {
+                EndConnection(Instance, Connection, SecurityStatus);
+                return SecurityStatus;
+            }
+
             AlpcWait Wait = new AlpcWait
             {
                 Kind = AlpcWaitKind.Connect,
@@ -534,6 +545,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             };
 
             AlpcMessage Request = NewMessage(Instance, Connection, LpcConnectionRequest, Data);
+            AttachContext(Request, SecurityContext);
             bool Synchronous = (Flags & SyncRequestFlag) != 0;
             if (ConnectionPort.HostServer != null)
                 return ConnectHostServer(Instance, ConnectionPort.HostServer, Wait, Request, Synchronous);
@@ -620,7 +632,9 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         private static NTSTATUS ConnectHostServer(BinaryEmulator Instance, AlpcHostServer Server, AlpcWait Wait, AlpcMessage Request, bool Synchronous)
         {
-            if (!TryAcceptHostServer(Instance, Server, Request.Connection, Request.Data, out byte[] Reply))
+            bool Accepted = TryAcceptHostServer(Instance, Server, Request.Connection, Request.Data, out byte[] Reply);
+            ReleaseContext(Request);
+            if (!Accepted)
                 return Synchronous ? NTSTATUS.STATUS_PORT_CONNECTION_REFUSED : CompleteAsyncConnect(Instance, Wait, Request, null, Request.ProcessId, Request.ThreadId);
 
             return Synchronous
@@ -817,6 +831,27 @@ namespace Brovan.Core.Emulation.OS.Windows
             return true;
         }
 
+        private static NTSTATUS TryFindSecurityAttribute(BinaryEmulator Instance, ulong SendAttributesPtr, out ulong AttributePtr)
+        {
+            AttributePtr = 0;
+            if (SendAttributesPtr == 0)
+                return NTSTATUS.STATUS_SUCCESS;
+
+            if (!Instance.WinHelper.TryReadUInt64(SendAttributesPtr, out ulong Header))
+                return NTSTATUS.STATUS_ACCESS_VIOLATION;
+
+            if (((uint)(Header >> 32) & SecurityAttribute) != 0)
+                AttributePtr = SendAttributesPtr + AttributeOffset(Instance, (uint)Header, SecurityAttribute);
+            return NTSTATUS.STATUS_SUCCESS;
+        }
+
+        private static void AttachContext(AlpcMessage Message, AlpcSecurityContext Context)
+        {
+            Message.SecurityContext = Context;
+            if (Context != null)
+                Context.Messages++;
+        }
+
         private static void ReleaseContext(AlpcMessage Message)
         {
             AlpcSecurityContext Context = Message.SecurityContext;
@@ -1010,7 +1045,8 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (Queue == null || !Queue.Delivered.TryGetValue(MessageId, out AlpcMessage Received) || (CallbackId != 0 && Received.CallbackId != CallbackId))
                 return NTSTATUS.STATUS_INVALID_MESSAGE;
 
-            if (Received.Connection != (Port.IsClientEnd ? null : Port.Connection))
+            bool OnConnectionPort = Port.ServerQueue != null && Received.Type == LpcConnectionRequest;
+            if (!OnConnectionPort && Received.Connection != (Port.IsClientEnd ? null : Port.Connection))
                 return NTSTATUS.STATUS_ACCESS_DENIED;
 
             Message = Received;
@@ -1210,7 +1246,8 @@ namespace Brovan.Core.Emulation.OS.Windows
                 if (Message == null)
                     return NTSTATUS.STATUS_INVALID_MESSAGE;
 
-                if (Message.SecurityContext == null && !Connection.AllowImpersonation)
+                // NT: a connection request gives only the security context that was sent with it.
+                if (Message.SecurityContext == null && (Connection == null || !Connection.AllowImpersonation))
                     return NTSTATUS.STATUS_ACCESS_DENIED;
 
                 Context = Message.SecurityContext ?? Connection.Client;
@@ -1255,6 +1292,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (!AcceptConnection)
             {
                 Queue.Delivered.Remove(MessageId);
+                ReleaseContext(Request);
                 if (Connection.Remote != null)
                     RefuseRemoteConnect(Connection, NTSTATUS.STATUS_PORT_CONNECTION_REFUSED);
                 else if (Connection.AsyncConnect != null && Connection.State == AlpcConnectionState.Connecting)
@@ -1274,6 +1312,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (!ClientWaits)
             {
                 Queue.Delivered.Remove(MessageId);
+                ReleaseContext(Request);
                 EndConnection(Instance, Connection, NTSTATUS.STATUS_PORT_DISCONNECTED);
                 ReleasePeer(Connection);
                 return NTSTATUS.STATUS_PORT_DISCONNECTED;
@@ -1294,6 +1333,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             }
 
             Queue.Delivered.Remove(MessageId);
+            ReleaseContext(Request);
             Connection.PortContext = PortContext;
             Connection.State = AlpcConnectionState.Connected;
             Connection.ClientReachable = Connection.ClientPort != null || Connection.Remote != null;
@@ -1478,10 +1518,8 @@ namespace Brovan.Core.Emulation.OS.Windows
             AlpcMessage Message = NewMessage(Instance, Connection, LpcRequest, Data);
             Message.Sequence = ++Connection.NextSequence;
             Message.AnswerFacts = new AlpcRequestFacts(TypeFlags, Message.CallbackId, MessageContext);
-            Message.SecurityContext = SecurityContext;
+            AttachContext(Message, SecurityContext);
             Message.View = SentView.Carried;
-            if (SecurityContext != null)
-                SecurityContext.Messages++;
             if (WaitsForReply)
             {
                 Message.ReplyWait = new AlpcWait

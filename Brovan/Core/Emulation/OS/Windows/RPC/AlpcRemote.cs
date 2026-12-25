@@ -480,6 +480,8 @@ namespace Brovan.Core.Emulation.OS.Windows
         private const uint QosEffectiveOnly = 0x8;
         private const uint QosAllowImpersonation = 0x10;
         private const uint QosAcceptsRequests = 0x20;
+        private const uint QosRequestContext = 0x40;
+        private const int QosRequestShift = 8;
 
         private const int MaxFramesPerPass = 64;
 
@@ -631,6 +633,9 @@ namespace Brovan.Core.Emulation.OS.Windows
         private static NTSTATUS ConnectRemote(BinaryEmulator Instance, WinPort ConnectionPort, AlpcConnection Connection, AlpcWait Wait, AlpcMessage Request,
             uint PortFlags, long? Timeout)
         {
+            AlpcSecurityContext Sent = Request.SecurityContext;
+            ReleaseContext(Request);
+
             // The record opens again here, so no connect that fails before this point holds its mapping.
             AlpcSessionPort Target = AlpcSessionPort.TryOpenLive(ConnectionPort.Name);
             if (Target == null)
@@ -671,6 +676,8 @@ namespace Brovan.Core.Emulation.OS.Windows
                     Qos |= QosAllowImpersonation;
                 if ((PortFlags & AcceptRequestsFlag) != 0)
                     Qos |= QosAcceptsRequests;
+                if (Sent != null)
+                    Qos |= QosRequestContext | ContextQos(Sent) << QosRequestShift;
 
                 Frame Connect = new Frame(FrameConnect, 0, 0, Request.MessageId, Request.CallbackId, 0, 0, Request.ProcessId, Request.ThreadId, Qos, Identity, Request.Data);
                 Span<byte> Entry = stackalloc byte[AlpcSessionPort.EntryBytes];
@@ -727,9 +734,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             {
                 Identity = TokenTransfer.Write(Message.SecurityContext.Token);
                 Flags |= FrameContextToken;
-                Qos = (uint)Message.SecurityContext.Qos.Level & QosLevelMask;
-                if (Message.SecurityContext.Qos.EffectiveOnly)
-                    Qos |= QosEffectiveOnly;
+                Qos = ContextQos(Message.SecurityContext);
             }
             else if (Message.SenderToken is WinToken Token && Token.Revision is TokenRevision Revision
                 && (Token.TokenId != Peer.SentTokenId || Revision != Peer.SentRevision))
@@ -1033,7 +1038,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return;
             }
 
-            Enqueue(Instance, Port, new AlpcMessage
+            AlpcMessage Request = new AlpcMessage
             {
                 Type = LpcConnectionRequest,
                 TypeFlags = LpcContinuationRequired,
@@ -1044,8 +1049,20 @@ namespace Brovan.Core.Emulation.OS.Windows
                 CallbackId = TakeId(ref NextCallbackId),
                 Connection = Connection,
                 SenderToken = Dynamic ? Token : null,
-            });
+            };
+            if ((Connect.Qos & QosRequestContext) != 0)
+                AttachContext(Request, ContextOf(Token, Connect.Qos >> QosRequestShift));
+            Enqueue(Instance, Port, Request);
         }
+
+        private static uint ContextQos(AlpcSecurityContext Context)
+            => ((uint)Context.Qos.Level & QosLevelMask) | (Context.Qos.EffectiveOnly ? QosEffectiveOnly : 0);
+
+        private static AlpcSecurityContext ContextOf(WinToken Token, uint Qos) => new AlpcSecurityContext
+        {
+            Token = Token,
+            Qos = new SecurityQos((SecurityImpersonationLevel)(Qos & QosLevelMask), DynamicTracking: false, EffectiveOnly: (Qos & QosEffectiveOnly) != 0),
+        };
 
         private static void AcceptHostServerConnect(BinaryEmulator Instance, AlpcHostServer Server, AlpcConnection Connection, ReadOnlySpan<byte> Data)
         {
@@ -1303,11 +1320,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 if (!TokenTransfer.TryRead(Incoming.Identity, Incoming.ProcessId, out WinToken ContextToken))
                     return false;
 
-                Context = new AlpcSecurityContext
-                {
-                    Token = ContextToken,
-                    Qos = new SecurityQos((SecurityImpersonationLevel)(Incoming.Qos & QosLevelMask), DynamicTracking: false, EffectiveOnly: (Incoming.Qos & QosEffectiveOnly) != 0),
-                };
+                Context = ContextOf(ContextToken, Incoming.Qos);
                 return true;
             }
 
