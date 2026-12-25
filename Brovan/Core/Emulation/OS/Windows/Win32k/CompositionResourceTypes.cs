@@ -119,6 +119,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
     internal class CompositionVisual : CompositionPropertyChangeResource
     {
         private CompositionResource Transform;
+        private CompositionResource Content;
 
         internal CompositionVisual Parent;
 
@@ -140,6 +141,12 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             CompositionTableSet Tables = Channel.Tables;
             if (Property == Tables.Property(CompositionProperty.VisualTransform))
                 return SetReferenceSlot(Instance, ref Transform, Target, Tables.RequiredBases(CompositionProperty.VisualTransform), Optional: true);
+
+            // NT takes a brush as the content too, in the versions and feature states whose bases name one. It is not modeled.
+            if (Property == Tables.Property(CompositionProperty.VisualContent))
+                return Target is null or CompositionSurfaceBitmap || !IsDerivedFromAny(Tables, Target.Type, Tables.RequiredBases(CompositionProperty.VisualContent))
+                    ? SetReferenceSlot(Instance, ref Content, Target, Tables.RequiredBases(CompositionProperty.VisualContent), Optional: true)
+                    : Unserved;
 
             return Tables.IsOwnProperty(CompositionClass.Visual, CompositionSlots.Reference, Property) ? Unserved : NTSTATUS.STATUS_INVALID_PARAMETER;
         }
@@ -191,6 +198,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         internal override void ReleaseReferences(BinaryEmulator Instance)
         {
             ReleaseSlot(Instance, ref Transform);
+            ReleaseSlot(Instance, ref Content);
             ReleaseChildren(Instance);
         }
     }

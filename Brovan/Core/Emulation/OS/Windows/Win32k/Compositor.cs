@@ -606,6 +606,10 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             if (Visual.TryGet(CompositionName.VisualOpacity, out CompositorValue Own))
                 Opacity *= float.IsNaN(Own.Float(0)) ? 0f : Math.Clamp(Own.Float(0), 0f, 1f);
 
+            // Not verified against DWM: content draws at its own size from the visual's origin.
+            if (TryGetSurface(Visual.Reference(CompositionProperty.VisualContent), out CompositorSurfaceCopy Content))
+                List.Add(new CompositorTexture(X, Y, X + Content.Width, Y + Content.Height, Content, 0, 0, Content.Width, Content.Height, Opacity));
+
             if (Visual.Class == CompositionClass.SpriteVisual && Visual.TryGet(CompositionName.VisualSize, out CompositorValue Size))
             {
                 CompositorResource Brush = Visual.Reference(CompositionProperty.SpriteVisualBrush);
@@ -804,18 +808,22 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             SurfaceBytes -= Copy.Bytes;
         }
 
+        private bool TryGetSurface(CompositorResource Bitmap, out CompositorSurfaceCopy Copy)
+        {
+            Copy = null;
+            if (Bitmap is not { Class: CompositionClass.CompositionSurfaceBitmap, Held: DxgkCompositionSurface Surface })
+                return false;
+
+            Met.Add(Surface);
+            return Surfaces.TryGetValue(Surface, out Copy);
+        }
+
         // The brush's stretch, alignment and transform are not drawn.
         private bool TryGetSurface(CompositorResource Brush, out CompositorSurfaceCopy Copy, out DxgkDirtyRect Source)
         {
             Copy = null;
             Source = default;
-            if (!Process.HasName(CompositionName.SurfaceBrushSourceRect) ||
-                Brush.Reference(CompositionProperty.SurfaceBrushSurface) is not { Class: CompositionClass.CompositionSurfaceBitmap } Bitmap ||
-                Bitmap.Held is not DxgkCompositionSurface Surface)
-                return false;
-
-            Met.Add(Surface);
-            if (!Surfaces.TryGetValue(Surface, out Copy))
+            if (!Process.HasName(CompositionName.SurfaceBrushSourceRect) || !TryGetSurface(Brush.Reference(CompositionProperty.SurfaceBrushSurface), out Copy))
                 return false;
 
             Source = new DxgkDirtyRect(0, 0, Copy.Width, Copy.Height);

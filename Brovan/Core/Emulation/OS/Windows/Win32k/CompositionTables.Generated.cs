@@ -126,6 +126,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         VisualTargetRoot,
         SurfaceBrushSurface,
         SurfaceBitmapSurface,
+        VisualContent,
     }
 
     internal sealed class CompositionTableSet
@@ -322,10 +323,12 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 (CompositionProperty.VisualTargetRoot, 0x34u, new uint[] { 0xC4 }),
                 (CompositionProperty.SurfaceBrushSurface, 0x0u, new uint[] { 0x2A, 0x47, 0x81, 0xCA }),
                 (CompositionProperty.SurfaceBitmapSurface, 0x0u, new uint[] {  }),
+                (CompositionProperty.VisualContent, 0xAu, new uint[] { 0x2F }),
             },
             new[]
             {
                 (CompositionClass.Visual, 0x3u, CompositionProperty.VisualTransform),
+                (CompositionClass.Visual, 0xAu, CompositionProperty.VisualContent),
                 (CompositionClass.SurfaceBrush, 0x0u, CompositionProperty.SurfaceBrushSurface),
                 (CompositionClass.SpriteVisual, 0x34u, CompositionProperty.SpriteVisualBrush),
                 (CompositionClass.SpriteVisual, 0x3u, CompositionProperty.VisualTransform),
@@ -481,10 +484,12 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 (CompositionProperty.VisualTargetRoot, 0x34u, new uint[] { 0xC4 }),
                 (CompositionProperty.SurfaceBrushSurface, 0x0u, new uint[] { 0x2A, 0x47, 0x81, 0xCA }),
                 (CompositionProperty.SurfaceBitmapSurface, 0x0u, new uint[] {  }),
+                (CompositionProperty.VisualContent, 0xAu, new uint[] { 0x2F }),
             },
             new[]
             {
                 (CompositionClass.Visual, 0x3u, CompositionProperty.VisualTransform),
+                (CompositionClass.Visual, 0xAu, CompositionProperty.VisualContent),
                 (CompositionClass.SurfaceBrush, 0x0u, CompositionProperty.SurfaceBrushSurface),
                 (CompositionClass.SpriteVisual, 0x34u, CompositionProperty.SpriteVisualBrush),
                 (CompositionClass.SpriteVisual, 0x3u, CompositionProperty.VisualTransform),
@@ -639,10 +644,12 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 (CompositionProperty.VisualTargetRoot, 0x34u, new uint[] { 0xC4 }),
                 (CompositionProperty.SurfaceBrushSurface, 0x0u, new uint[] { 0x2A, 0x47, 0x81, 0xCA }),
                 (CompositionProperty.SurfaceBitmapSurface, 0x0u, new uint[] {  }),
+                (CompositionProperty.VisualContent, 0xAu, new uint[] { 0x2F }),
             },
             new[]
             {
                 (CompositionClass.Visual, 0x3u, CompositionProperty.VisualTransform),
+                (CompositionClass.Visual, 0xAu, CompositionProperty.VisualContent),
                 (CompositionClass.SurfaceBrush, 0x0u, CompositionProperty.SurfaceBrushSurface),
                 (CompositionClass.SpriteVisual, 0x34u, CompositionProperty.SpriteVisualBrush),
                 (CompositionClass.SpriteVisual, 0x3u, CompositionProperty.VisualTransform),
@@ -796,10 +803,12 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 (CompositionProperty.VisualTargetRoot, 0x34u, new uint[] { 0xB5 }),
                 (CompositionProperty.SurfaceBrushSurface, 0x0u, new uint[] { 0x28, 0x45, 0x74, 0xBB }),
                 (CompositionProperty.SurfaceBitmapSurface, 0x0u, new uint[] {  }),
+                (CompositionProperty.VisualContent, 0xBu, new uint[] { 0x2D }),
             },
             new[]
             {
                 (CompositionClass.Visual, 0x4u, CompositionProperty.VisualTransform),
+                (CompositionClass.Visual, 0xBu, CompositionProperty.VisualContent),
                 (CompositionClass.SurfaceBrush, 0x0u, CompositionProperty.SurfaceBrushSurface),
                 (CompositionClass.SpriteVisual, 0x34u, CompositionProperty.SpriteVisualBrush),
                 (CompositionClass.SpriteVisual, 0x4u, CompositionProperty.VisualTransform),
@@ -954,10 +963,12 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 (CompositionProperty.VisualTargetRoot, 0x34u, new uint[] { 0xB6 }),
                 (CompositionProperty.SurfaceBrushSurface, 0x0u, new uint[] { 0x28, 0x46, 0x75, 0xBC }),
                 (CompositionProperty.SurfaceBitmapSurface, 0x0u, new uint[] {  }),
+                (CompositionProperty.VisualContent, 0xBu, new uint[] { 0x2E }),
             },
             new[]
             {
                 (CompositionClass.Visual, 0x4u, CompositionProperty.VisualTransform),
+                (CompositionClass.Visual, 0xBu, CompositionProperty.VisualContent),
                 (CompositionClass.SurfaceBrush, 0x0u, CompositionProperty.SurfaceBrushSurface),
                 (CompositionClass.SpriteVisual, 0x34u, CompositionProperty.SpriteVisualBrush),
                 (CompositionClass.SpriteVisual, 0x4u, CompositionProperty.VisualTransform),
@@ -1112,10 +1123,12 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 (CompositionProperty.VisualTargetRoot, 0x34u, new uint[] { 0xB6 }),
                 (CompositionProperty.SurfaceBrushSurface, 0x0u, new uint[] { 0x29, 0x46, 0x75, 0xBC }),
                 (CompositionProperty.SurfaceBitmapSurface, 0x0u, new uint[] {  }),
+                (CompositionProperty.VisualContent, 0xBu, new uint[] { 0x2E }),
             },
             new[]
             {
                 (CompositionClass.Visual, 0x4u, CompositionProperty.VisualTransform),
+                (CompositionClass.Visual, 0xBu, CompositionProperty.VisualContent),
                 (CompositionClass.SurfaceBrush, 0x0u, CompositionProperty.SurfaceBrushSurface),
                 (CompositionClass.SpriteVisual, 0x34u, CompositionProperty.SpriteVisualBrush),
                 (CompositionClass.SpriteVisual, 0x4u, CompositionProperty.VisualTransform),
@@ -1271,10 +1284,12 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 (CompositionProperty.VisualTargetRoot, 0x34u, new uint[] { 0xB8 }),
                 (CompositionProperty.SurfaceBrushSurface, 0x0u, new uint[] { 0x2A, 0x47, 0x76, 0xBE }),
                 (CompositionProperty.SurfaceBitmapSurface, 0x0u, new uint[] {  }),
+                (CompositionProperty.VisualContent, 0xBu, new uint[] { 0x2F }),
             },
             new[]
             {
                 (CompositionClass.Visual, 0x4u, CompositionProperty.VisualTransform),
+                (CompositionClass.Visual, 0xBu, CompositionProperty.VisualContent),
                 (CompositionClass.SurfaceBrush, 0x0u, CompositionProperty.SurfaceBrushSurface),
                 (CompositionClass.SpriteVisual, 0x34u, CompositionProperty.SpriteVisualBrush),
                 (CompositionClass.SpriteVisual, 0x4u, CompositionProperty.VisualTransform),
@@ -1429,10 +1444,12 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 (CompositionProperty.VisualTargetRoot, 0x34u, new uint[] { 0xB4 }),
                 (CompositionProperty.SurfaceBrushSurface, 0x0u, new uint[] { 0x22, 0x29, 0x45, 0x74, 0xBA }),
                 (CompositionProperty.SurfaceBitmapSurface, 0x0u, new uint[] {  }),
+                (CompositionProperty.VisualContent, 0xBu, new uint[] { 0x11, 0x2D }),
             },
             new[]
             {
                 (CompositionClass.Visual, 0x4u, CompositionProperty.VisualTransform),
+                (CompositionClass.Visual, 0xBu, CompositionProperty.VisualContent),
                 (CompositionClass.SurfaceBrush, 0x0u, CompositionProperty.SurfaceBrushSurface),
                 (CompositionClass.SpriteVisual, 0x34u, CompositionProperty.SpriteVisualBrush),
                 (CompositionClass.SpriteVisual, 0x4u, CompositionProperty.VisualTransform),
@@ -1587,10 +1604,12 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 (CompositionProperty.VisualTargetRoot, 0x33u, new uint[] { 0x9C }),
                 (CompositionProperty.SurfaceBrushSurface, 0x2u, new uint[] { 0x6E }),
                 (CompositionProperty.SurfaceBitmapSurface, 0x0u, new uint[] {  }),
+                (CompositionProperty.VisualContent, 0xBu, new uint[] { 0x24 }),
             },
             new[]
             {
                 (CompositionClass.Visual, 0x4u, CompositionProperty.VisualTransform),
+                (CompositionClass.Visual, 0xBu, CompositionProperty.VisualContent),
                 (CompositionClass.SurfaceBrush, 0x2u, CompositionProperty.SurfaceBrushSurface),
                 (CompositionClass.SpriteVisual, 0x33u, CompositionProperty.SpriteVisualBrush),
                 (CompositionClass.SpriteVisual, 0x4u, CompositionProperty.VisualTransform),
@@ -1742,10 +1761,12 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 (CompositionProperty.VisualTargetRoot, 0x33u, new uint[] { 0x9E }),
                 (CompositionProperty.SurfaceBrushSurface, 0x2u, new uint[] { 0x6F }),
                 (CompositionProperty.SurfaceBitmapSurface, 0x0u, new uint[] {  }),
+                (CompositionProperty.VisualContent, 0xBu, new uint[] { 0x25 }),
             },
             new[]
             {
                 (CompositionClass.Visual, 0x4u, CompositionProperty.VisualTransform),
+                (CompositionClass.Visual, 0xBu, CompositionProperty.VisualContent),
                 (CompositionClass.SurfaceBrush, 0x2u, CompositionProperty.SurfaceBrushSurface),
                 (CompositionClass.SpriteVisual, 0x33u, CompositionProperty.SpriteVisualBrush),
                 (CompositionClass.SpriteVisual, 0x4u, CompositionProperty.VisualTransform),
@@ -1897,10 +1918,12 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 (CompositionProperty.VisualTargetRoot, 0x33u, new uint[] { 0x9A }),
                 (CompositionProperty.SurfaceBrushSurface, 0x2u, new uint[] { 0x6D }),
                 (CompositionProperty.SurfaceBitmapSurface, 0x0u, new uint[] {  }),
+                (CompositionProperty.VisualContent, 0xBu, new uint[] { 0x10, 0x23 }),
             },
             new[]
             {
                 (CompositionClass.Visual, 0x4u, CompositionProperty.VisualTransform),
+                (CompositionClass.Visual, 0xBu, CompositionProperty.VisualContent),
                 (CompositionClass.SurfaceBrush, 0x2u, CompositionProperty.SurfaceBrushSurface),
                 (CompositionClass.SpriteVisual, 0x33u, CompositionProperty.SpriteVisualBrush),
                 (CompositionClass.SpriteVisual, 0x4u, CompositionProperty.VisualTransform),
