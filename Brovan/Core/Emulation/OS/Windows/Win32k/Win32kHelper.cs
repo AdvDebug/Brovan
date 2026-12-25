@@ -12088,7 +12088,6 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             return true;
         }
 
-        // user32 answers IsIconic and IsZoomed from the style bits.
         internal static void SetVisible(WinWindow Window, bool Visible)
         {
             Window.Visible = Visible;
@@ -12108,6 +12107,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             TakeShowState(Window, Minimized, Maximized);
         }
 
+        // user32 answers IsIconic and IsZoomed from the style bits.
         private static void TakeShowState(WinWindow Window, bool Minimized, bool Maximized)
         {
             if (!Minimized && !Maximized)
@@ -12845,7 +12845,6 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 Instance.WinHelper.PresentInvalidation();
         }
 
-        // NT: GetTopLevelWindow walks up while the window is WS_CHILD without WS_POPUP.
         internal static bool IsChild(WinWindow Window) => (Window.Style & (WindowStyleChild | WindowStylePopup)) == WindowStyleChild;
 
         // A POINT by value is one argument on x64 and two on x86.
@@ -12856,6 +12855,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             Y = (int)(uint)(Point >> 32);
         }
 
+        // NT: GetTopLevelWindow walks up while the window is WS_CHILD without WS_POPUP.
         internal static WinWindow GetTopLevelWindow(BinaryEmulator Instance, WinWindow Window)
         {
             for (int Depth = 0; Window != null && IsChild(Window) && Depth < MaxWindowTreeDepth; Depth++)
