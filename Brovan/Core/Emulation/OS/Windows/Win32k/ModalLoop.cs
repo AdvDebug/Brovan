@@ -19,7 +19,10 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         internal static IEnumerator<RoutineStep> Dispatch(BinaryEmulator Instance, Win32kMessage Message)
         {
             Win32kHelper.TranslateMessage(Instance, Message, 0);
-            yield return RoutineStep.Do(E => DispatchToProcedure(E, Message));
+            if (Message.Message == Win32kHelper.WM_SYSTIMER)
+                yield return RoutineStep.Call(ScrollBarTrack.RunTimer(Instance, Message.Hwnd, Message.WParam));
+            else
+                yield return RoutineStep.Do(E => DispatchToProcedure(E, Message));
         }
 
         private static bool DispatchToProcedure(BinaryEmulator Instance, in Win32kMessage Message)

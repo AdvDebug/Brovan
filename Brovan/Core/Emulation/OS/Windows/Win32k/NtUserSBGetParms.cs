@@ -26,7 +26,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 return NTSTATUS.STATUS_ACCESS_VIOLATION;
 
             Win32kHelper.Win32kScrollInfo Info = Win32kHelper.Win32kScrollInfo.Read(Raw);
-            bool Answered = Win32kHelper.GetScrollParameters(Window, (int)Bar, ref Info);
+            bool Answered = Win32kHelper.GetScrollParameters(Instance, Window, (int)Bar, ref Info);
             Info.WriteFields(Raw);
             if (!Instance.WriteMemory(InfoPtr, Raw))
                 return NTSTATUS.STATUS_ACCESS_VIOLATION;

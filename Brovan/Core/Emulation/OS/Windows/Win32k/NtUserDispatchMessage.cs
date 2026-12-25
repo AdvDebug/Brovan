@@ -7,10 +7,15 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
     {
         public NTSTATUS Handle(BinaryEmulator Instance)
         {
+            if (Win32kRoutine.TryContinue(Instance, out NTSTATUS Status))
+                return Status;
 
             ulong MessagePtr = Instance.WinHelper.GetArg(0);
             if (!Win32kHelper.TryReadMessage(Instance, MessagePtr, out Win32kMessage Message))
                 return NTSTATUS.STATUS_ACCESS_VIOLATION;
+
+            if (Message.Message == Win32kHelper.WM_SYSTIMER)
+                return Win32kRoutine.Start(Instance, _ => ScrollBarTrack.RunTimer(Instance, Message.Hwnd, Message.WParam));
 
             WinWindow Window = Message.Hwnd == 0 ? null : Instance.WinHelper.GetWindow(Message.Hwnd);
             if (Message.Hwnd != 0 && Window == null)

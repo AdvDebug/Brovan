@@ -422,6 +422,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         // Innermost last.
         internal List<Win32k.Win32kRoutine> Routines;
         internal Win32k.MenuLoop MenuLoop;
+        internal Win32k.ScrollBarTrack ScrollTrack;
 
         // NT: QF_FMENUSTATUS and QF_FF10STATUS. The key that goes up now is the only one that went down.
         internal bool AltAlone;
