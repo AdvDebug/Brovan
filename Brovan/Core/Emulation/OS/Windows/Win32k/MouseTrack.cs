@@ -8,6 +8,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
     {
         internal const uint DefaultHoverTime = 400;
         internal const int HoverSize = 4;
+        internal const ulong HoverTimer = 1;
 
         internal const uint TME_HOVER = 0x00000001;
         internal const uint TME_LEAVE = 0x00000002;
@@ -80,7 +81,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             HoverX = LastX;
             HoverY = LastY;
             EndHover(Instance);
-            Hover = Win32kHelper.StartHoverTimer(Instance, Hwnd, HoverTime);
+            Hover = Win32kHelper.StartSystemTimer(Instance, Hwnd, HoverTimer, HoverTime);
         }
 
         // NT: xxxTrackMouseMove, for each mouse message a thread reads.
@@ -105,7 +106,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
             HoverX = LastX;
             HoverY = LastY;
-            Win32kHelper.RestartHoverTimer(Instance, Hover);
+            Win32kHelper.RestartSystemTimer(Instance, Hover);
         }
 
         internal void PointerIn(ulong Window)
@@ -162,7 +163,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             Win32kHelper.GetLastCursorPosition(Instance, out int X, out int Y);
             if (!IsInHoverArea(X, Y))
             {
-                Win32kHelper.RestartHoverTimer(Instance, Hover);
+                Win32kHelper.RestartSystemTimer(Instance, Hover);
                 Win32kHelper.WakeMessageWaiters(Instance);
                 return;
             }
@@ -205,7 +206,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
         private void EndHover(BinaryEmulator Instance)
         {
-            Win32kHelper.StopHoverTimer(Instance, Hover);
+            Win32kHelper.StopSystemTimer(Instance, Hover);
             Hover = null;
         }
     }

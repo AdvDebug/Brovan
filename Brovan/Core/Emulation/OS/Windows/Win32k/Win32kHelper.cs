@@ -420,6 +420,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         internal const uint WM_NCDESTROY = 0x0082;
         internal const uint WM_PAINT = 0x000F;
         internal const uint WM_TIMER = 0x0113;
+        internal const uint WM_SYSTIMER = 0x0118;
         internal const uint WM_SETTEXT = 0x000C;
         internal const uint WM_SETREDRAW = 0x000B;
         internal const uint WM_KEYDOWN = 0x0100;
@@ -707,8 +708,10 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             public long Due;
             public uint ThreadId;
 
-            // MouseTrack's own timer, which KillTimer does not find and WM_TIMER does not report.
-            public bool IsHover;
+            // NT: TMRF_SYSTEM. SetTimer and KillTimer do not find it, and a read gives WM_SYSTIMER.
+            public bool IsSystem;
+
+            internal uint Message => IsSystem ? WM_SYSTIMER : WM_TIMER;
         }
 
         internal sealed class Win32kCaret
@@ -7627,7 +7630,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             Win32kTimer Timer = null;
             foreach (Win32kTimer Candidate in State.Timers)
             {
-                if (Candidate.Hwnd == Hwnd && Candidate.Id == Id && !Candidate.IsHover)
+                if (Candidate.Hwnd == Hwnd && Candidate.Id == Id && !Candidate.IsSystem)
                 {
                     Timer = Candidate;
                     break;
@@ -7655,7 +7658,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
             for (int i = 0; i < State.Timers.Count; i++)
             {
-                if (State.Timers[i].Hwnd != Hwnd || State.Timers[i].Id != Id || State.Timers[i].IsHover)
+                if (State.Timers[i].Hwnd != Hwnd || State.Timers[i].Id != Id || State.Timers[i].IsSystem)
                     continue;
 
                 if (!TimerOwnedByThread(Instance, State.Timers[i], ThreadId))
@@ -7668,21 +7671,22 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             return false;
         }
 
-        internal static Win32kTimer StartHoverTimer(BinaryEmulator Instance, ulong Hwnd, uint Elapse)
+        // user32 hands a WM_SYSTIMER to win32k only when its lParam is not zero.
+        internal static Win32kTimer StartSystemTimer(BinaryEmulator Instance, ulong Hwnd, ulong Id, uint Elapse)
         {
-            Win32kTimer Timer = new Win32kTimer { Hwnd = Hwnd, Elapse = Math.Clamp(Elapse, USER_TIMER_MINIMUM, USER_TIMER_MAXIMUM), IsHover = true };
-            RestartHoverTimer(Instance, Timer);
+            Win32kTimer Timer = new Win32kTimer { Hwnd = Hwnd, Id = Id, Proc = Id, Elapse = Math.Clamp(Elapse, USER_TIMER_MINIMUM, USER_TIMER_MAXIMUM), IsSystem = true };
+            RestartSystemTimer(Instance, Timer);
             GetState(Instance).Timers.Add(Timer);
             WakeMessageWaiters(Instance);
             return Timer;
         }
 
-        internal static void RestartHoverTimer(BinaryEmulator Instance, Win32kTimer Timer)
+        internal static void RestartSystemTimer(BinaryEmulator Instance, Win32kTimer Timer)
         {
             Timer.Due = Instance.CreateEmulatedDeadlineMilliseconds(Timer.Elapse);
         }
 
-        internal static void StopHoverTimer(BinaryEmulator Instance, Win32kTimer Timer)
+        internal static void StopSystemTimer(BinaryEmulator Instance, Win32kTimer Timer)
         {
             if (Timer != null && GetState(Instance).Timers.Remove(Timer))
                 WakeMessageWaiters(Instance);
@@ -7699,13 +7703,14 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         // A deadline for a timer the caller cannot consume parks it on an expiry it never clears.
         internal static long GetNextTimerDue(BinaryEmulator Instance, ulong HwndFilter, uint ThreadId, uint MinMessage, uint MaxMessage)
         {
-            if (HwndFilter == NoWindowFilter || !MessageInFilter(WM_TIMER, MinMessage, MaxMessage))
+            if (HwndFilter == NoWindowFilter)
                 return -1;
 
-            return GetNextTimerDue(GetState(Instance).Timers, Instance.WinHelper.WinWindows, HwndFilter, ThreadId);
+            return GetNextTimerDue(GetState(Instance).Timers, Instance.WinHelper.WinWindows, HwndFilter, ThreadId, MinMessage, MaxMessage);
         }
 
-        internal static long GetNextTimerDue(List<Win32kTimer> Timers, Dictionary<ulong, WinWindow> Windows, ulong HwndFilter, uint ThreadId)
+        internal static long GetNextTimerDue(List<Win32kTimer> Timers, Dictionary<ulong, WinWindow> Windows, ulong HwndFilter, uint ThreadId,
+            uint MinMessage = 0, uint MaxMessage = 0)
         {
             long Earliest = -1;
             for (int i = 0; i < Timers.Count;)
@@ -7719,7 +7724,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 }
 
                 i++;
-                if (!PassesWindowFilter(Windows, Timer.Hwnd, HwndFilter))
+                if (!PassesWindowFilter(Windows, Timer.Hwnd, HwndFilter) || !MessageInFilter(Timer.Message, MinMessage, MaxMessage))
                     continue;
 
                 if (!TimerOwnedByThread(Timer, Window, ThreadId))
@@ -7772,15 +7777,17 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             Instance.WakeSignal.Bump();
         }
 
-        private static Win32kTimer FindDueTimer(BinaryEmulator Instance, Win32kState State, ulong HwndFilter, uint ThreadId)
+        private static Win32kTimer FindDueTimer(BinaryEmulator Instance, Win32kState State, ulong HwndFilter, uint ThreadId,
+            uint MinMessage = 0, uint MaxMessage = 0)
         {
             if (State.Timers.Count == 0 || HwndFilter == NoWindowFilter)
                 return null;
 
-            return FindDueTimer(State.Timers, Instance.WinHelper.WinWindows, HwndFilter, ThreadId, Instance.EmulatedTickCount64);
+            return FindDueTimer(State.Timers, Instance.WinHelper.WinWindows, HwndFilter, ThreadId, Instance.EmulatedTickCount64, MinMessage, MaxMessage);
         }
 
-        internal static Win32kTimer FindDueTimer(List<Win32kTimer> Timers, Dictionary<ulong, WinWindow> Windows, ulong HwndFilter, uint ThreadId, long Now)
+        internal static Win32kTimer FindDueTimer(List<Win32kTimer> Timers, Dictionary<ulong, WinWindow> Windows, ulong HwndFilter, uint ThreadId, long Now,
+            uint MinMessage = 0, uint MaxMessage = 0)
         {
             Win32kTimer Earliest = null;
             for (int i = 0; i < Timers.Count;)
@@ -7797,7 +7804,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 if (Timer.Due > Now)
                     continue;
 
-                if (!PassesWindowFilter(Windows, Timer.Hwnd, HwndFilter))
+                if (!PassesWindowFilter(Windows, Timer.Hwnd, HwndFilter) || !MessageInFilter(Timer.Message, MinMessage, MaxMessage))
                     continue;
 
                 if (!TimerOwnedByThread(Timer, Window, ThreadId))
@@ -7874,10 +7881,10 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             }
 
             // WM_TIMER is the lowest priority message and is synthesized, not queued.
-            if ((WakeMask & QS_TIMER) != 0 && MessageInFilter(WM_TIMER, MinMessage, MaxMessage))
+            if ((WakeMask & QS_TIMER) != 0)
             {
-                Win32kTimer Timer = FindDueTimer(Instance, State, HwndFilter, ThreadId);
-                if (Timer is { IsHover: true })
+                Win32kTimer Timer = FindDueTimer(Instance, State, HwndFilter, ThreadId, MinMessage, MaxMessage);
+                if (Timer is { IsSystem: true, Id: MouseTrack.HoverTimer })
                 {
                     State.Track.HoverDue(Instance);
                     return TryGetMessage(Instance, HwndFilter, MinMessage, MaxMessage, WakeMask, Remove, ThreadId, out Message);
@@ -7885,7 +7892,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
                 if (Timer != null)
                 {
-                    Message = SynthesizeMessage(Instance, State, Timer.Hwnd, WM_TIMER, Timer.Id, Timer.Proc);
+                    Message = SynthesizeMessage(Instance, State, Timer.Hwnd, Timer.Message, Timer.Id, Timer.Proc);
                     if (Remove)
                         Timer.Due = Instance.CreateEmulatedDeadlineMilliseconds(Timer.Elapse);
 
