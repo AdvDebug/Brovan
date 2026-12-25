@@ -3990,10 +3990,45 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 Y -= Ascent;
         }
 
+        internal const uint TaUpdateCp = 0x1;
         private const uint TaRight = 0x2;
         private const uint TaCenter = 0x6;
         private const uint TaBottom = 0x8;
         private const uint TaBaseline = 0x18;
+
+        // NT: centered text moves the current position only by its Dy steps.
+        internal static void MovePastText(BinaryEmulator Instance, ulong Hdc, string Text, int[] Dx, int X, int Y, uint Options, uint Align)
+        {
+            if (Text.Length == 0)
+                return;
+
+            Win32kFont Selected = ResolveDcFontObject(Instance, Hdc);
+            long Across = 0;
+            long Up = 0;
+            if (Dx != null)
+            {
+                int Step = (Options & ITextMetricsSupport.EtoPdy) != 0 ? 2 : 1;
+                for (int Index = 0; Index < Dx.Length; Index += Step)
+                {
+                    Across += Dx[Index];
+                    Up += Step == 2 ? Dx[Index + 1] : 0;
+                }
+            }
+            else if (TryMeasureDcText(Instance, ResolveDcFont(Instance, Hdc), Text, Options, 0, out int Width, out _, out _))
+            {
+                Across = Width;
+            }
+
+            uint Horizontal = Align & TaCenter;
+            Across = Horizontal == TaCenter ? 0 : Horizontal == TaRight ? -Across : Across;
+            if (IsTurned(Selected))
+            {
+                (double Sine, double Cosine) = Math.SinCos(Selected.Description.Escapement * Math.PI / 1800);
+                (Across, Up) = ((long)Math.Round(Across * Cosine - Up * Sine), (long)Math.Round(Across * Sine + Up * Cosine));
+            }
+
+            Instance.WinHelper.WriteDcCurrentPosition(Hdc, unchecked((int)(X + Across)), unchecked((int)(Y - Up)));
+        }
 
         internal static bool TryRenderTextToDcBitmap(BinaryEmulator Instance, ulong Hdc, string Text, int[] Dx, int X, int Y, uint Options, uint Align,
             GdiClipRect? Rect, uint TextColor, uint BackColor, bool Opaque, IntPtr Font = default)

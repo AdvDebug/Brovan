@@ -56,11 +56,14 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 Rect = Given;
 
             uint Align = Instance.WinHelper.ReadDcTextAlign(Hdc);
+            bool Moves = (Align & Win32kHelper.TaUpdateCp) != 0 && Instance.WinHelper.ReadDcCurrentPosition(Hdc, out X, out Y);
             Instance.WinHelper.ReadDcTextColors(Hdc, out uint TextColor, out uint BackColor, out bool Opaque);
             ulong Hwnd = Instance.WinHelper.GetHwndFromDc(Hdc);
             if (Hwnd == 0)
             {
                 bool Drawn = Win32kHelper.TryRenderTextToDcBitmap(Instance, Hdc, Text, Dx, X, Y, Options, Align, Rect, TextColor, BackColor, Opaque);
+                if (Drawn && Moves)
+                    Win32kHelper.MovePastText(Instance, Hdc, Text, Dx, X, Y, Options, Align);
                 Instance.SetRawSyscallReturn(Drawn ? 1UL : 0UL);
                 return NTSTATUS.STATUS_SUCCESS;
             }
@@ -79,6 +82,8 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             }
 
             bool Queued = Win32kHelper.EnqueueWindowText(Instance, Hwnd, Hdc, Text, Dx, X, Y, Options, Align, Bounds, TextColor, BackColor, Opaque);
+            if (Queued && Moves)
+                Win32kHelper.MovePastText(Instance, Hdc, Text, Dx, X, Y, Options, Align);
             Instance.SetRawSyscallReturn(Queued ? 1UL : 0UL);
             return NTSTATUS.STATUS_SUCCESS;
         }
