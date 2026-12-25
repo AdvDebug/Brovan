@@ -7721,6 +7721,23 @@ namespace Brovan.Core.Emulation.OS.Windows
             Emulator._emulator.WriteMemory(DcAttr + DcAttrCurrentPosYOffset, unchecked((uint)Y), 4);
         }
 
+        // NT: MoveToEx in gdi32 starts the dashes again.
+        internal bool TakeDcDashRestart(ulong Hdc)
+        {
+            const uint DirtyDashPosition = 0x400;
+
+            ulong DcAttr = GetDcAttributeAddress(Hdc);
+            if (DcAttr == 0)
+                return true;
+
+            uint Dirty = Emulator.ReadMemoryUInt(DcAttr + DcAttrDirtyOffset);
+            if ((Dirty & DirtyDashPosition) == 0)
+                return false;
+
+            Emulator._emulator.WriteMemory(DcAttr + DcAttrDirtyOffset, Dirty & ~DirtyDashPosition, 4);
+            return true;
+        }
+
         public ulong ReadDcSelectedPen(ulong Hdc)
         {
             ulong DcAttr = GetDcAttributeAddress(Hdc);

@@ -96,7 +96,12 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         public BrushPattern Pattern;
         public ulong Hatch;
 
-        public readonly bool IsTextHatch => !IsPen && Style == Win32kHelper.BrushStyleHatched && Hatch >= Win32kHelper.FirstTextHatch;
+        // Null for a brush and a pen of CreatePen.
+        public ExtendedPen Extended;
+
+        public readonly bool IsTextHatch => (IsPen ? Extended?.BrushStyle : Style) == Win32kHelper.BrushStyleHatched && Hatch >= Win32kHelper.FirstTextHatch;
+
+        public readonly uint DashStyle => Style & Win32kHelper.PenStyleMask;
 
         public readonly bool IsNull => Style == (IsPen ? Win32kHelper.PenStyleNull : Win32kHelper.BrushStyleNull);
     }
@@ -771,6 +776,8 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             public WorldTransform World;
             public uint MapMode;
             public bool ArcsClockwise;
+            public int DashPosition;
+            public ulong DrawnPen;
 
             // Rented, DcAttributeSaveSize bytes used.
             public byte[] Attributes;
@@ -800,6 +807,10 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
             // Logical units are pixels.
             public bool IsPlain => MapMode == WinSysHelper.MapModeText && World.IsShift;
+
+            // Where the next line goes on in the dashes of a thin pen, and the pen of the last shape.
+            public int DashPosition;
+            public ulong DrawnPen;
 
             // Device coordinates. Null when not set.
             public GdiClipRect[] Clip;
@@ -2477,9 +2488,10 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             return CreatePenBrush(Instance, new Win32kPenBrush { IsPen = true, Style = Style, ColorRef = ColorRef, PenWidth = Math.Abs(Width) });
         }
 
-        private static ulong CreatePenBrush(BinaryEmulator Instance, in Win32kPenBrush PenBrush, bool Stock = false)
+        internal static ulong CreatePenBrush(BinaryEmulator Instance, in Win32kPenBrush PenBrush, bool Stock = false)
         {
-            ulong Handle = Instance.WinHelper.AllocateGdiHandle(PenBrush.IsPen ? PenHandleType : BrushHandleType, Stock);
+            byte Type = !PenBrush.IsPen ? BrushHandleType : PenBrush.Extended == null ? PenHandleType : ExtendedPenHandleType;
+            ulong Handle = Instance.WinHelper.AllocateGdiHandle(Type, Stock);
             if (Handle != 0)
                 GetState(Instance).PenBrushObjects[Handle] = PenBrush;
 
@@ -5648,8 +5660,8 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             HoldObject(Instance, Hdc, Dc.SelectedBitmap);
             Dc.SavedStates.Add(new Win32kDcState
             {
-                Bitmap = Dc.SelectedBitmap, Font = Dc.SelectedFont, Clip = Dc.Clip, World = Dc.World, MapMode = Dc.MapMode, ArcsClockwise = Dc.ArcsClockwise,
-                Attributes = Attributes,
+                Bitmap = Dc.SelectedBitmap, Font = Dc.SelectedFont, Clip = Dc.Clip, World = Dc.World, MapMode = Dc.MapMode, ArcsClockwise = Dc.ArcsClockwise, DashPosition = Dc.DashPosition,
+                DrawnPen = Dc.DrawnPen, Attributes = Attributes,
             });
             return Dc.SavedStates.Count;
         }
@@ -5674,6 +5686,8 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             Dc.World = Saved.World;
             Dc.MapMode = Saved.MapMode;
             Dc.ArcsClockwise = Saved.ArcsClockwise;
+            Dc.DashPosition = Saved.DashPosition;
+            Dc.DrawnPen = Saved.DrawnPen;
 
             ulong AttributeBlock = Instance.WinHelper.GetDcAttributeAddress(Hdc);
             if (Saved.Attributes != null && AttributeBlock != 0)

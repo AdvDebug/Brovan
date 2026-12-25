@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using System.Runtime.InteropServices;
 using static Brovan.Core.Helpers.BinaryHelpers;
 
 namespace Brovan.Core.Emulation.OS.Windows.Win32k
@@ -11,7 +12,9 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         private const int DibSection32Size = 0x54;
         private const int BitmapInfoHeaderSize = 0x28;
         private const int LogPenSize = 0x10;
-        private const int ExtLogPen64Size = 0x20;
+        private const int NullExtLogPen64Size = 0x20;
+        private const int ExtLogPen64Size = 0x1C;
+        private const int ExtLogPen32Size = 0x18;
         private const int LogBrush64Size = 0x10;
 
         // lbHatch is a ULONG_PTR, so LOGBRUSH loses its tail padding on x86.
@@ -48,11 +51,12 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             bool AsDibSection = IsBitmap && Bitmap.DibSection && Count >= (Wide ? DibSection64Size : DibSection32Size);
 
             // NT returns a style-only EXTLOGPEN for a null pen (cjGetBrushOrPen).
-            bool AsNullExtPen = IsPenBrush && PenBrush.IsPen && PenBrush.IsNull && Wide && Count == ExtLogPen64Size && OutBuffer != 0;
+            bool AsNullExtPen = IsPenBrush && PenBrush.IsPen && PenBrush.IsNull && Wide && Count == NullExtLogPen64Size && OutBuffer != 0;
 
             int Size = IsBitmap
                 ? (AsDibSection ? (Wide ? DibSection64Size : DibSection32Size) : BitmapSize)
-                : (PenBrush.IsPen ? (AsNullExtPen ? ExtLogPen64Size : LogPenSize) : (Wide ? LogBrush64Size : LogBrush32Size));
+                : PenBrush.Extended != null ? (Wide ? ExtLogPen64Size : ExtLogPen32Size) + PenBrush.Extended.Entries.Length * sizeof(uint)
+                : (PenBrush.IsPen ? (AsNullExtPen ? NullExtLogPen64Size : LogPenSize) : (Wide ? LogBrush64Size : LogBrush32Size));
 
             if (OutBuffer == 0)
             {
@@ -74,6 +78,8 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 WriteBitmap(Buffer, Bitmap, Wide, AsDibSection, BitmapSize);
             else if (AsNullExtPen)
                 BinaryPrimitives.WriteUInt32LittleEndian(Buffer, PenBrush.Style);
+            else if (PenBrush.Extended != null)
+                WriteExtendedPen(Buffer, PenBrush, Wide);
             else
                 WritePenBrush(Buffer, PenBrush);
 
@@ -158,6 +164,24 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 BinaryPrimitives.WriteUInt32LittleEndian(Buffer.Slice(0x4C, 4), (uint)Bitmap.SectionHandle);
                 BinaryPrimitives.WriteUInt32LittleEndian(Buffer.Slice(0x50, 4), Bitmap.SectionOffset);
             }
+        }
+
+        // EXTLOGPEN.
+        private static void WriteExtendedPen(Span<byte> Buffer, in Win32kPenBrush Pen, bool Wide)
+        {
+            ExtendedPen Extended = Pen.Extended;
+            BinaryPrimitives.WriteUInt32LittleEndian(Buffer, Pen.Style);
+            BinaryPrimitives.WriteInt32LittleEndian(Buffer.Slice(0x04), Pen.PenWidth);
+            BinaryPrimitives.WriteUInt32LittleEndian(Buffer.Slice(0x08), Extended.BrushStyle);
+            BinaryPrimitives.WriteUInt32LittleEndian(Buffer.Slice(0x0C), Pen.ColorRef);
+            if (Wide)
+                BinaryPrimitives.WriteUInt64LittleEndian(Buffer.Slice(0x10), Extended.ClientHatch);
+            else
+                BinaryPrimitives.WriteUInt32LittleEndian(Buffer.Slice(0x10), (uint)Extended.ClientHatch);
+
+            Span<byte> Count = Buffer.Slice(Wide ? 0x18 : 0x14);
+            BinaryPrimitives.WriteInt32LittleEndian(Count, Extended.Entries.Length);
+            MemoryMarshal.AsBytes(Extended.Entries.AsSpan()).CopyTo(Count.Slice(sizeof(uint)));
         }
 
         private static void WritePenBrush(Span<byte> Buffer, in Win32kPenBrush PenBrush)

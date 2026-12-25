@@ -148,6 +148,32 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             return new WorldTransform(Back11, Back12, Back21, Back22, 0 - (ShiftX * Back11 + ShiftY * Back21), 0 - (ShiftX * Back12 + ShiftY * Back22));
         }
 
+        // NT takes a distance back in whole logical units, and without a scale it rounds down.
+        internal float ToLogicalSquare((long X, long Y) Fixed)
+        {
+            float X, Y;
+            if (IsShift)
+            {
+                (X, Y) = (Fixed.X >> 4, Fixed.Y >> 4);
+            }
+            else
+            {
+                WorldTransform Back = GetInverse();
+                X = ToLong(Fixed.X * Back.M11 + Fixed.Y * Back.M21);
+                Y = ToLong(Fixed.X * Back.M12 + Fixed.Y * Back.M22);
+            }
+
+            return X * X + Y * Y;
+        }
+
+        // NT: EFLOAT::vSqrt rounds down.
+        internal float ToLogicalLength((long X, long Y) Fixed)
+        {
+            float Square = ToLogicalSquare(Fixed);
+            float Root = MathF.Sqrt(Square);
+            return (double)Root * Root > Square ? MathF.BitDecrement(Root) : Root;
+        }
+
         internal WorldTransform WorldToDevice => new WorldTransform(M11 / Unit, M12 / Unit, M21 / Unit, M22 / Unit, ShiftX / Unit, ShiftY / Unit);
 
         internal WorldTransform DeviceToWorld

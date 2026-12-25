@@ -168,25 +168,28 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         }
 
         internal static ulong CreatePatternBrush(BinaryEmulator Instance, ulong Bitmap)
+            => TryMakePattern(Instance, Bitmap, out Win32kPenBrush Brush) ? CreatePenBrush(Instance, Brush) : 0;
+
+        private static bool TryMakePattern(BinaryEmulator Instance, ulong Bitmap, out Win32kPenBrush Brush)
         {
             if (!TryGetBitmap(Instance, Bitmap, out Win32kBitmap Source))
             {
                 SetObjectError(Instance, ERROR_INVALID_HANDLE);
-                return 0;
+                Brush = default;
+                return false;
             }
 
-            return CreatePatternBrush(Instance, Source, BrushStylePattern, Bitmap);
+            return TryMakePattern(Instance, Source, BrushStylePattern, Bitmap, out Brush);
         }
 
-        internal static ulong CreatePatternBrush(BinaryEmulator Instance, in Win32kBitmap Source, uint Style, ulong Client)
+        internal static bool TryMakePattern(BinaryEmulator Instance, in Win32kBitmap Source, uint Style, ulong Client, out Win32kPenBrush Brush)
         {
-            if (!TryCopyPattern(Instance, Source, out BrushPattern Pattern))
-            {
-                SetObjectError(Instance, ERROR_NOT_ENOUGH_MEMORY);
-                return 0;
-            }
+            Brush = new Win32kPenBrush { Style = Style, Hatch = Client };
+            if (TryCopyPattern(Instance, Source, out Brush.Pattern))
+                return true;
 
-            return CreatePenBrush(Instance, new Win32kPenBrush { Style = Style, Pattern = Pattern, Hatch = Client });
+            SetObjectError(Instance, ERROR_NOT_ENOUGH_MEMORY);
+            return false;
         }
 
         // NT leaves LastError unchanged on x86.

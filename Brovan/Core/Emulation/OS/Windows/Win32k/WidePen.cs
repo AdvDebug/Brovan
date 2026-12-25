@@ -1,12 +1,37 @@
 namespace Brovan.Core.Emulation.OS.Windows.Win32k
 {
     // In 1/16 pixels. Along gives the direction, which at the ends of a curve is its tangent.
-    internal readonly record struct PathSegment((long X, long Y) From, (long X, long Y) To, (long X, long Y) Along);
+    internal readonly record struct PathSegment((long X, long Y) From, (long X, long Y) To, (long X, long Y) Along)
+    {
+        // The next segment goes on in the same curve.
+        internal bool InCurve { get; init; }
 
-    // NT: win32kfull pathwide::WIDENER for a pen of CreatePen, with round ends and round joins.
+        internal (long X, long Y) Length => (To.X - From.X, To.Y - From.Y);
+    }
+
+    internal enum PenEnd : byte
+    {
+        Round,
+        Square,
+        Flat,
+    }
+
+    internal enum PenJoin : byte
+    {
+        Round,
+        Bevel,
+        Miter,
+    }
+
+    // The width and the dashes are logical units.
+    internal readonly record struct PenShape(PenEnd End, PenJoin Join, int Width, float[] Dashes = null);
+
+    // NT: win32kfull pathwide::WIDENER.
     internal sealed class WidePen
     {
         internal const int MaxWidth = 1 << 16;
+        private const int MaxDashes = 1 << 20;
+        private const float MiterLimit = 10;
 
         // NT: bHobbyize, half of each polygon for the widths 1 to 6.
         private static readonly (int X, int Y)[][] SmallPens =
@@ -19,13 +44,27 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             new[] { (48, 8), (48, -8), (40, -24), (24, -40), (8, -48), (-8, -48), (-24, -40), (-40, -24) },
         };
 
+        private readonly record struct Side(int Vertex, (long X, long Y) Offset, bool IsPastVertex);
+
+        private readonly record struct BarEnd((long X, long Y) At, (long X, long Y) Offset);
+
         private readonly (long X, long Y)[] Vertices;
         private readonly int Half;
+        private readonly PenShape Shape;
+        private readonly DcTransform Transform;
+        private readonly float HalfWidth;
+
+        // NT takes the corners of the pen as the edges of a line where only round ends show them.
+        private readonly bool UsesVertices;
         private readonly List<(long X, long Y)> Figure = new();
 
         // NT: bPolygonizePen. Across and Up are the width along each axis of the world.
-        internal WidePen((long X, long Y) Across, (long X, long Y) Up)
+        internal WidePen((long X, long Y) Across, (long X, long Y) Up, in PenShape Shape, in DcTransform Transform)
         {
+            this.Shape = Shape;
+            this.Transform = Transform;
+            HalfWidth = Shape.Width * 0.5f;
+            UsesVertices = Shape.Join == PenJoin.Round && Shape.End != PenEnd.Flat;
             List<(long X, long Y)> First = new();
             if (!TryTakeSmall(Across, Up, First) && !TryThicken(Halve(Across), Halve(Up), First))
             {
@@ -128,53 +167,107 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
         private static long ToHalfPixel(long Value) => (Value + (Value < 0 ? 3 : 4)) & ~7L;
 
-        internal void AddOutline(List<PathSegment> Segments, bool Closed, RegionPath Path)
+        internal bool TryAddOutline(List<PathSegment> Segments, bool Closed, RegionPath Path)
         {
+            float[] Dashes = Shape.Dashes;
+            int Dash = 0;
+            float Rest = Dashes?[0] ?? float.PositiveInfinity;
+            bool IsDrawn = true;
+            int Drawn = 0;
+
+            // How the first bar starts shows only at the end of the figure.
+            BarEnd? FirstEnd = null;
+            BarEnd Start = default;
             for (int i = 0; i < Segments.Count && !Path.IsTooLarge; i++)
             {
                 PathSegment Segment = Segments[i];
-                int Vertex = FindVertex(Segment.Along);
-                (long X, long Y) Offset = EdgeOffset(Vertex);
-                Figure.Add((Segment.From.X + Offset.X, Segment.From.Y + Offset.Y));
-                Figure.Add((Segment.To.X + Offset.X, Segment.To.Y + Offset.Y));
-                Figure.Add((Segment.To.X - Offset.X, Segment.To.Y - Offset.Y));
-                Figure.Add((Segment.From.X - Offset.X, Segment.From.Y - Offset.Y));
-                Finish(Path);
+                if (Dashes != null)
+                {
+                    // NT: STYLER::vNextStyleEvent. A dash ends at the end of a segment, and a gap goes on past it.
+                    float Length = Transform.ToLogicalLength(Segment.Length);
+                    float Left = Length;
+                    float Done = 0;
+                    while (IsDrawn ? Rest <= Left : Rest < Left)
+                    {
+                        Left -= Rest;
+                        Done += Rest;
+                        BarEnd End = AddEnd(GetPoint(Segment, Length, Done), Segment.Along, IsDrawn, Path);
+                        if (IsDrawn)
+                            EndBar(End);
+                        else
+                            Start = End;
 
-                if (i + 1 < Segments.Count || Closed)
-                    AddJoin(Segment, Vertex, Segments[(i + 1) % Segments.Count], Path);
-                if (!Closed && i == 0)
-                    AddEnd(Segment.From, Opposite(Vertex, true), Path);
-                if (!Closed && i + 1 == Segments.Count)
-                    AddEnd(Segment.To, Vertex, Path);
+                        IsDrawn = !IsDrawn;
+                        Dash = (Dash + 1) % Dashes.Length;
+                        Rest = Dashes[Dash];
+                        if (++Drawn > MaxDashes || Path.IsTooLarge)
+                            return false;
+                    }
+
+                    Rest -= Left;
+                    if (!IsDrawn)
+                        continue;
+                }
+
+                bool IsLast = i + 1 == Segments.Count;
+                if (IsLast && !Closed)
+                {
+                    EndBar(AddEnd(Segment.To, Segment.Along, true, Path));
+                    continue;
+                }
+
+                PathSegment Next = Segments[IsLast ? 0 : i + 1];
+                bool IsSmooth = Segment.InCurve && !UsesVertices;
+                Side In = SideOf(Segment.Along, IsSmooth || UsesVertices);
+                Side Out = SideOf(Next.Along, IsSmooth || UsesVertices);
+                EndBar(new BarEnd(Segment.To, In.Offset));
+                AddJoin(Segment, In, Next, Out, IsSmooth, Path);
+                Start = new BarEnd(Segment.To, Out.Offset);
+            }
+
+            if (!Closed || !IsDrawn)
+                Start = AddEnd(Segments[0].From, Segments[0].Along, false, Path);
+            if (FirstEnd is BarEnd Last)
+                AddBar(Start, Last, Path);
+            return true;
+
+            void EndBar(in BarEnd End)
+            {
+                if (FirstEnd != null)
+                    AddBar(Start, End, Path);
+                FirstEnd ??= End;
             }
         }
 
-        // A closed figure with pointed corners.
-        internal void AddFrame(List<PathSegment> Segments, RegionPath Path)
+        private void AddBar(in BarEnd From, in BarEnd To, RegionPath Path)
         {
-            for (int i = 0; i < Segments.Count; i++)
-            {
-                PathSegment In = Segments[i];
-                PathSegment Out = Segments[(i + 1) % Segments.Count];
-                (long X, long Y) Side = GetSide(In.Along);
-                (long X, long Y) NextSide = GetSide(Out.Along);
-                Figure.Add((In.From.X + Side.X, In.From.Y + Side.Y));
-                Figure.Add((In.To.X + Side.X, In.To.Y + Side.Y));
-                Figure.Add((In.To.X - Side.X, In.To.Y - Side.Y));
-                Figure.Add((In.From.X - Side.X, In.From.Y - Side.Y));
-                Finish(Path);
-                if (Side == NextSide)
-                    continue;
+            Figure.Add((From.At.X + From.Offset.X, From.At.Y + From.Offset.Y));
+            Figure.Add((To.At.X + To.Offset.X, To.At.Y + To.Offset.Y));
+            Figure.Add((To.At.X - To.Offset.X, To.At.Y - To.Offset.Y));
+            Figure.Add((From.At.X - From.Offset.X, From.At.Y - From.Offset.Y));
+            Finish(Path);
+        }
 
-                int Sign = In.Along.X * Out.Along.Y < In.Along.Y * Out.Along.X ? 1 : -1;
-                Figure.Add(In.To);
-                Figure.Add((In.To.X + Sign * Side.X, In.To.Y + Sign * Side.Y));
-                if (TryIntersect(Side, In.Along, NextSide, Out.Along, out (long X, long Y) Miter))
-                    Figure.Add((In.To.X + Sign * Miter.X, In.To.Y + Sign * Miter.Y));
-                Figure.Add((In.To.X + Sign * NextSide.X, In.To.Y + Sign * NextSide.Y));
-                Finish(Path);
-            }
+        // NT: ptfxFraction.
+        private static (long X, long Y) GetPoint(in PathSegment Segment, float Length, float Done)
+        {
+            if (Length == 0)
+                return Segment.From;
+
+            float Each = 1 / Length;
+            (long X, long Y) Whole = Segment.Length;
+            return (Segment.From.X + ToWhole(Each * Whole.X * Done), Segment.From.Y + ToWhole(Each * Whole.Y * Done));
+        }
+
+        private static long ToWhole(float Value) => (long)MathF.Round(Value, MidpointRounding.AwayFromZero);
+
+        private Side SideOf((long X, long Y) Along, bool AtVertex)
+        {
+            if (!AtVertex)
+                return GetSide(Along);
+
+            int Vertex = FindVertex(Along);
+            return new Side(Vertex, EdgeOffset(Vertex), false);
         }
 
         // NT: bComputeIntersect.
@@ -197,7 +290,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         }
 
         // NT: vVecPerpCompute, the point of the pen that is square to the line.
-        private (long X, long Y) GetSide((long X, long Y) Along)
+        private Side GetSide((long X, long Y) Along)
         {
             int Vertex = FindTurn(Along, out bool Turned);
             (long X, long Y) Before = Vertices[Vertex - 1];
@@ -210,7 +303,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             long Y = At.Y - (Edge.Y >> 1) + TakeShare(Edge.Y);
             if (Turned)
                 (X, Y) = (-X, -Y);
-            return ((X + (X < 0 ? 4 : 3)) & ~7L, ToHalfPixel(Y));
+            return new Side(Opposite(Vertex, Turned), ((X + (X < 0 ? 4 : 3)) & ~7L, ToHalfPixel(Y)), Reached > Left);
 
             long TakeShare(long Length)
             {
@@ -223,50 +316,105 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             }
         }
 
+        // NT draws a figure without a length only with round ends.
         internal void AddDot((long X, long Y) At, RegionPath Path)
         {
-            int Vertex = FindVertex((16, 0));
-            AddEnd(At, Vertex, Path);
-            AddEnd(At, Opposite(Vertex, true), Path);
-        }
-
-        private void AddEnd((long X, long Y) At, int Vertex, RegionPath Path)
-        {
-            (long X, long Y) Offset = EdgeOffset(Vertex);
-            Figure.Add((At.X + Offset.X, At.Y + Offset.Y));
-            AddArc(At, Vertex, Opposite(Vertex, true), 1);
-            Figure.Add((At.X - Offset.X, At.Y - Offset.Y));
-            Finish(Path);
-        }
-
-        // Only the outer side of a turn shows the pen.
-        private void AddJoin(in PathSegment In, int InVertex, in PathSegment Out, RegionPath Path)
-        {
-            int OutVertex = FindVertex(Out.Along);
-            if (InVertex == OutVertex)
+            if (Shape.End != PenEnd.Round)
                 return;
 
-            bool OnOffsetSide = In.Along.X * Out.Along.Y < In.Along.Y * Out.Along.X;
-            int From = Opposite(InVertex, !OnOffsetSide);
-            int To = Opposite(OutVertex, !OnOffsetSide);
-            (long X, long Y) FromOffset = EdgeOffset(From);
-            (long X, long Y) ToOffset = EdgeOffset(To);
+            AddEnd(At, (16, 0), true, Path);
+            AddEnd(At, (16, 0), false, Path);
+        }
+
+        // A round end is a figure of its own, and a square one moves the end of the bar.
+        private BarEnd AddEnd((long X, long Y) At, (long X, long Y) Along, bool Ahead, RegionPath Path)
+        {
+            Side Edge = SideOf(Along, UsesVertices && Shape.End == PenEnd.Round);
+            if (Shape.End == PenEnd.Square)
+            {
+                // NT: vVecSquareCompute.
+                float Length = Transform.ToLogicalLength(Along);
+                float Share = Length == 0 ? 0 : HalfWidth / Length;
+                (long X, long Y) Out = (ToWhole(Along.X * Share), ToWhole(Along.Y * Share));
+                At = Ahead ? (At.X + Out.X, At.Y + Out.Y) : (At.X - Out.X, At.Y - Out.Y);
+            }
+            else if (Shape.End == PenEnd.Round)
+            {
+                (long X, long Y) Offset = Ahead ? Edge.Offset : (-Edge.Offset.X, -Edge.Offset.Y);
+                int First = Opposite(Edge.Vertex, !Ahead);
+                Figure.Add((At.X + Offset.X, At.Y + Offset.Y));
+                AddArc(At, First, Opposite(First, true), true, !UsesVertices && !Edge.IsPastVertex, !UsesVertices && Edge.IsPastVertex);
+                Figure.Add((At.X - Offset.X, At.Y - Offset.Y));
+                Finish(Path);
+            }
+
+            return new BarEnd(At, Edge.Offset);
+        }
+
+        private void AddJoin(in PathSegment In, in Side InSide, in PathSegment Out, in Side OutSide, bool IsSmooth, RegionPath Path)
+        {
+            bool Forward = In.Along.X * Out.Along.Y < In.Along.Y * Out.Along.X;
+            if (IsSmooth || Shape.Join == PenJoin.Round)
+            {
+                if (InSide.Vertex == OutSide.Vertex && UsesVertices)
+                    return;
+
+                bool Turns = AddWedge(In.To, InSide, OutSide, Forward, !UsesVertices && !IsSmooth, Path);
+
+                // NT fills the inner side of the turn too where a flat end can show it.
+                if (Turns && !UsesVertices)
+                    AddWedge(In.To, OutSide, InSide, !Forward, !IsSmooth, Path);
+                return;
+            }
+
+            if (InSide.Offset == OutSide.Offset)
+                return;
+
+            int Sign = Forward ? 1 : -1;
             Figure.Add(In.To);
-            Figure.Add((In.To.X + FromOffset.X, In.To.Y + FromOffset.Y));
-            AddArc(In.To, From, To, OnOffsetSide ? 1 : Vertices.Length - 1);
-            Figure.Add((In.To.X + ToOffset.X, In.To.Y + ToOffset.Y));
+            Figure.Add((In.To.X + Sign * InSide.Offset.X, In.To.Y + Sign * InSide.Offset.Y));
+            if (Shape.Join == PenJoin.Miter && TryIntersect(InSide.Offset, In.Length, OutSide.Offset, Out.Length, out (long X, long Y) Miter) && IsInMiterLimit(Miter))
+                Figure.Add((In.To.X + Sign * Miter.X, In.To.Y + Sign * Miter.Y));
+            Figure.Add((In.To.X + Sign * OutSide.Offset.X, In.To.Y + Sign * OutSide.Offset.Y));
             Finish(Path);
         }
 
-        private void AddArc((long X, long Y) At, int From, int To, int Step)
+        private bool IsInMiterLimit((long X, long Y) Miter)
         {
-            // NT: vAddNice pulls the pen in by 1/16 at a whole pixel, which keeps it symmetric there.
-            bool Nice = ((At.X | At.Y) & 15) == 0;
+            float Limit = HalfWidth * MiterLimit;
+            return Limit * Limit >= Transform.ToLogicalSquare(Miter);
+        }
+
+        private bool AddWedge((long X, long Y) At, in Side A, in Side B, bool Forward, bool WithEnds, RegionPath Path)
+        {
+            int Sign = Forward ? 1 : -1;
+            int From = Opposite(A.Vertex, !Forward);
+            int To = Opposite(B.Vertex, !Forward);
+            Figure.Add(At);
+            Figure.Add((At.X + Sign * A.Offset.X, At.Y + Sign * A.Offset.Y));
+            if (From != To)
+                AddArc(At, From, To, Forward, WithEnds && A.IsPastVertex != Forward, WithEnds && B.IsPastVertex == Forward);
+            Figure.Add((At.X + Sign * B.Offset.X, At.Y + Sign * B.Offset.Y));
+            Finish(Path);
+            return From != To;
+        }
+
+        private void AddArc((long X, long Y) At, int From, int To, bool Forward, bool WithFrom, bool WithTo)
+        {
+            int Step = Forward ? 1 : Vertices.Length - 1;
+            if (WithFrom)
+                AddCorner(At, From);
             for (int i = (From + Step) % Vertices.Length; i != To; i = (i + Step) % Vertices.Length)
-            {
-                (long X, long Y) = Vertices[i];
-                Figure.Add(Nice ? (At.X + X - Math.Sign(X), At.Y + Y - Math.Sign(Y)) : (At.X + X, At.Y + Y));
-            }
+                AddCorner(At, i);
+            if (WithTo)
+                AddCorner(At, To);
+        }
+
+        // NT: vAddNice pulls the pen in by 1/16 at a whole pixel, which keeps it symmetric there.
+        private void AddCorner((long X, long Y) At, int Vertex)
+        {
+            (long X, long Y) = Vertices[Vertex];
+            Figure.Add(((At.X | At.Y) & 15) == 0 ? (At.X + X - Math.Sign(X), At.Y + Y - Math.Sign(Y)) : (At.X + X, At.Y + Y));
         }
 
         private void Finish(RegionPath Path)

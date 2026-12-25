@@ -11,15 +11,16 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             uint Bytes = Instance.WinHelper.GetArg32(2);
             ulong Client = Instance.WinHelper.GetArg(5);
 
-            Instance.SetRawSyscallReturn(Create(Instance, Packed, Usage, Bytes, Client));
+            Instance.SetRawSyscallReturn(TryMakePattern(Instance, Packed, Usage, Bytes, Client, out Win32kPenBrush Brush) ? Win32kHelper.CreatePenBrush(Instance, Brush) : 0);
             return NTSTATUS.STATUS_SUCCESS;
         }
 
         // NT: GreCreateDIBBrush. The packed DIB is the header, the table of colours and the bits.
-        private static ulong Create(BinaryEmulator Instance, ulong Packed, uint Usage, uint Bytes, ulong Client)
+        internal static bool TryMakePattern(BinaryEmulator Instance, ulong Packed, uint Usage, uint Bytes, ulong Client, out Win32kPenBrush Brush)
         {
+            Brush = default;
             if (Bytes > Win32kHelper.MaxGdiBufferBytes)
-                return 0;
+                return false;
 
             if (Bytes < Win32kHelper.BitmapInfoHeaderSize || Usage > MaxUsage || !Win32kHelper.TryReadDibHeader(Instance, Packed, out Win32kHelper.DibHeader Header)
                 || Header.HeaderSize > Bytes)
@@ -36,13 +37,12 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             uint BitsOffset = Header.HeaderSize + TableBytes;
             ulong Bitmap = NtGdiCreateDIBitmapInternal.CreateDib(Instance, 0, true, Header, Usage, Bytes, Packed + BitsOffset, Bytes - BitsOffset);
             if (Bitmap == 0)
-                return 0;
+                return false;
 
             try
             {
                 return Win32kHelper.TryGetBitmap(Instance, Bitmap, out Win32kBitmap Source)
-                    ? Win32kHelper.CreatePatternBrush(Instance, Source, Win32kHelper.BrushStyleDibPattern, Client)
-                    : 0;
+                    && Win32kHelper.TryMakePattern(Instance, Source, Win32kHelper.BrushStyleDibPattern, Client, out Brush);
             }
             finally
             {
@@ -50,10 +50,10 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             }
         }
 
-        private static ulong Refuse(BinaryEmulator Instance)
+        private static bool Refuse(BinaryEmulator Instance)
         {
             Win32kHelper.SetObjectError(Instance, Win32kHelper.ERROR_INVALID_PARAMETER);
-            return 0;
+            return false;
         }
 
         private static uint GetTableBytes(in Win32kHelper.DibHeader Header, uint Usage)

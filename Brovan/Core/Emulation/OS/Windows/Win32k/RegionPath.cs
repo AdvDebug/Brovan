@@ -368,6 +368,8 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             {
                 Turn(Before, (Control1.X - Start.X, Control1.Y - Start.Y));
                 Turn(Trace.Count - 1, (End.X - Control2.X, End.Y - Control2.Y));
+                for (int i = Before; i < Trace.Count - 1; i++)
+                    Trace[i] = Trace[i] with { InCurve = true };
             }
         }
 

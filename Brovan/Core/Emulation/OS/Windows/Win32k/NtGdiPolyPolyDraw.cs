@@ -140,7 +140,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
                 GdiPoint End = Points[^1];
                 if (!Win32kHelper.DrawFigures(Instance, Hdc, Points, FromPosition ? [(uint)Points.Length] : Counts, DrawType == PolygonType,
-                    DrawType is PolyBezierType or PolyBezierToType))
+                    DrawType is PolyBezierType or PolyBezierToType, FromPosition))
                     return false;
 
                 if (FromPosition)
