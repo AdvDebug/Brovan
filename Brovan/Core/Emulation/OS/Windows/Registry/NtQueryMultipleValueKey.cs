@@ -45,7 +45,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 ulong EntryPtr = ValueEntriesPtr + (ulong)i * EntryStride;
                 ulong ValueNamePtr = Instance.WinHelper.ReadPointer(EntryPtr);
 
-                if (!Instance.WinHelper.TryReadUnicodeString(ValueNamePtr, out string ValueName, out NTSTATUS NameStatus))
+                if (!Instance.WinHelper.TryReadValueName(ValueNamePtr, out string ValueName, out NTSTATUS NameStatus))
                     return NameStatus;
 
                 if (!Instance.WinHelper.TryGetRegistryValue(RegKey, ValueName, out ValueNode Value))

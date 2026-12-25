@@ -1367,6 +1367,17 @@ namespace Brovan.Core.Emulation.OS.Windows
             return Ok32;
         }
 
+        // NT: a value name is captured as an object name is, but an odd length gets another status.
+        internal bool TryReadValueName(ulong UnicodeStringPtr, out string Name, out NTSTATUS Status)
+        {
+            if (TryReadObjectName(UnicodeStringPtr, out Name, out Status))
+                return true;
+
+            if (Status == NTSTATUS.STATUS_OBJECT_NAME_INVALID)
+                Status = NTSTATUS.STATUS_INVALID_PARAMETER;
+            return false;
+        }
+
         // ObpCaptureObjectName ignores MaximumLength, so a name with a zero maximum still opens.
         private bool TryReadObjectName(ulong UnicodeStringPtr, out string Name, out NTSTATUS Status)
         {
@@ -2288,7 +2299,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         /// <summary>
         /// Resolves a registry OBJECT_ATTRIBUTES value to a full NT registry path.
         /// </summary>
-        public bool TryResolveRegistryObjectPath(ulong ObjectAttributesPtr, NTSTATUS MemoryFailureStatus, NTSTATUS EmptyPathStatus, NTSTATUS InvalidRootStatus,
+        public bool TryResolveRegistryObjectPath(ulong ObjectAttributesPtr, NTSTATUS MemoryFailureStatus, NTSTATUS InvalidNameStatus, NTSTATUS InvalidRootStatus,
             out string KeyPath, out WinRegKey ParentKey, out NTSTATUS Status, out uint ObjectAttributes)
         {
             KeyPath = string.Empty;
@@ -2331,20 +2342,12 @@ namespace Brovan.Core.Emulation.OS.Windows
                 ObjectAttributes = BinaryPrimitives.ReadUInt32LittleEndian(Raw.Slice(0x0C));
             }
 
-            if (ObjectNamePtr == 0)
-            {
-                Status = NTSTATUS.STATUS_INVALID_PARAMETER;
-                return false;
-            }
-
-            bool ReadName = Is64
-                ? TryReadUnicodeString64(ObjectNamePtr, out KeyPath, out Status)
-                : TryReadUnicodeString32((uint)ObjectNamePtr, out KeyPath, out Status);
-
-            if (!ReadName)
+            if (!TryReadObjectName(ObjectNamePtr, out KeyPath, out Status))
             {
                 if (Status == NTSTATUS.STATUS_ACCESS_VIOLATION)
                     Status = MemoryFailureStatus;
+                else if (Status == NTSTATUS.STATUS_OBJECT_NAME_INVALID)
+                    Status = InvalidNameStatus;
                 return false;
             }
 
@@ -2382,7 +2385,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             }
             else if (string.IsNullOrEmpty(KeyPath))
             {
-                Status = EmptyPathStatus;
+                Status = InvalidNameStatus;
                 return false;
             }
 

@@ -13,7 +13,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (Status != NTSTATUS.STATUS_SUCCESS)
                 return Status;
 
-            if (!Instance.WinHelper.TryReadUnicodeString(ValueNamePtr, out string ValueName, out Status))
+            if (!Instance.WinHelper.TryReadValueName(ValueNamePtr, out string ValueName, out Status))
                 return Status;
 
             if ((Instance.Settings.Flags & LogFlags.Syscall) != 0)
