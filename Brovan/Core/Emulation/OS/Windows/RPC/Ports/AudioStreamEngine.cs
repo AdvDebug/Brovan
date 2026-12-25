@@ -194,6 +194,14 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
 
         private volatile AudioGains Gains;
 
+        // A peak counts until the device has played what was behind it.
+        private const int PeakLifeMilliseconds = 100;
+
+        private readonly float[] SourcePeaks;
+        private readonly float[] OutputPeaks;
+        private long PeaksTakenAt;
+        private volatile bool Metered;
+
         public string Backend { get; private set; } = "no";
 
         // Also ends when the thread ends without a device.
@@ -201,6 +209,35 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
 
         public void SetGains(ReadOnlySpan<float> StreamGains, ReadOnlySpan<float> SessionGains) =>
             Gains = Converter.CreateGains(StreamGains, SessionGains);
+
+        // The first question starts the measurement.
+        public void RaiseToPeaks(Span<float> Peaks, bool BeforeVolume)
+        {
+            Metered = true;
+            if (Environment.TickCount64 - Volatile.Read(ref PeaksTakenAt) > PeakLifeMilliseconds)
+                return;
+
+            float[] Taken = BeforeVolume ? SourcePeaks : OutputPeaks;
+            for (int Channel = 0; Channel < Peaks.Length; Channel++)
+                Peaks[Channel] = Math.Max(Peaks[Channel], Math.Min(Volatile.Read(ref Taken[Channel]), 1f));
+        }
+
+        private void TakePeaks(ReadOnlySpan<byte> Source, ReadOnlySpan<byte> Mixed)
+        {
+            Span<float> Peaks = stackalloc float[SinkFormat.Channels];
+            Converter.MeasureSource(Source, Peaks);
+            for (int Channel = 0; Channel < Peaks.Length; Channel++)
+                Volatile.Write(ref SourcePeaks[Channel], Peaks[Channel]);
+
+            Peaks.Clear();
+            ReadOnlySpan<float> Samples = MemoryMarshal.Cast<byte, float>(Mixed);
+            for (int Index = 0; Index < Samples.Length; Index++)
+                Peaks[Index % Peaks.Length] = Math.Max(Peaks[Index % Peaks.Length], Math.Abs(Samples[Index]));
+            for (int Channel = 0; Channel < Peaks.Length; Channel++)
+                Volatile.Write(ref OutputPeaks[Channel], Peaks[Channel]);
+
+            Volatile.Write(ref PeaksTakenAt, Environment.TickCount64);
+        }
 
         /// <param name="DeviceFree">Ends when the streams released before this one have closed their devices, because a host can have one device for one stream.</param>
         public AudioStreamEngine(BinaryEmulator Instance, IntPtr Block, uint BufferStart, uint RingBytes, in WaveFormat Format, AudioSinkFormat SinkFormat, Task DeviceFree)
@@ -222,6 +259,9 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
             Converter = new AudioSampleConverter(Format, SinkFormat, ChunkFrames);
             Edge = new AudioEdgeRamp(SinkFormat.Channels, SinkChunkBytes, Converter.MaxOutputBytes);
             Gains = Converter.UnityGains;
+            SourcePeaks = new float[SinkFormat.Channels];
+            OutputPeaks = new float[SinkFormat.Channels];
+            PeaksTakenAt = Environment.TickCount64 - PeakLifeMilliseconds - 1;
 
             // A ring shorter than one chunk is legal. the buffer duration comes from the client.
             MaxTake = (int)Math.Min((uint)Chunk.Length, RingBytes);
@@ -298,7 +338,10 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
                     if (Contiguous < Take)
                         new ReadOnlySpan<byte>(Base + BufferStart, Take - Contiguous).CopyTo(Chunk.AsSpan(Contiguous));
 
-                    Output.Write(Edge.Enter(Converter.Convert(Chunk.AsSpan(0, Take), Gains)));
+                    ReadOnlySpan<byte> Mixed = Edge.Enter(Converter.Convert(Chunk.AsSpan(0, Take), Gains));
+                    if (Metered)
+                        TakePeaks(Chunk.AsSpan(0, Take), Mixed);
+                    Output.Write(Mixed);
 
                     // A reset during the write stays visible to the next round.
                     if (Interlocked.CompareExchange(ref *(long*)(Base + OffServerCursor), Read + Take, Read) != Read)
@@ -639,6 +682,20 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
 
             int Produced = Resample(Frames);
             return MemoryMarshal.AsBytes(Resampled.AsSpan(0, Produced * SinkChannels));
+        }
+
+        public void MeasureSource(ReadOnlySpan<byte> Source, Span<float> Peaks)
+        {
+            for (int Offset = 0; Offset + SourceBlockAlign <= Source.Length; Offset += SourceBlockAlign)
+            {
+                for (int Out = 0; Out < SinkChannels; Out++)
+                {
+                    float Sum = 0;
+                    for (int Channel = 0; Channel < SourceChannels; Channel++)
+                        Sum += ReadSample(Source.Slice(Offset + Channel * SampleBytes, SampleBytes)) * Layout[Channel * SinkChannels + Out];
+                    Peaks[Out] = Math.Max(Peaks[Out], Math.Abs(Sum));
+                }
+            }
         }
 
         private void Mix(ReadOnlySpan<byte> Source, int Frames, float[] Matrix)

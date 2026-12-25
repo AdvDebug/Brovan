@@ -1,6 +1,7 @@
 using System;
 using System.Buffers.Binary;
 using System.Collections.Generic;
+using System.Linq;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -64,6 +65,41 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
         private const uint ProcSessionGetAllVolumes = 46;
         private const uint ProcSessionSetDuckingPreference = 52;
         private const uint ProcSessionDestroy = 55;
+        private const uint ProcSessionMeterGetPeak = 56;
+        private const uint ProcSessionMeterGetChannelCount = 57;
+        private const uint ProcSessionMeterGetPeaks = 58;
+        private const uint ProcGetSessionManager = 85;
+        private const uint ProcManagerDestroy = 86;
+        private const uint ProcManagerGetSessions = 87;
+        private const uint ProcManagerGetCurrentSession = 88;
+        private const uint ProcManagerGetExistingSession = 89;
+        private const uint ProcManagerAddSessionNotification = 91;
+        private const uint ProcManagerDeleteSessionNotification = 92;
+        private const uint ProcManagerAddDuckNotification = 93;
+        private const uint ProcManagerDeleteDuckNotification = 94;
+        private const uint ProcVolumeConnect = 95;
+        private const uint ProcVolumeDisconnect = 96;
+        private const uint ProcVolumeQueryHardwareSupport = 97;
+        private const uint ProcVolumeGetRange = 98;
+        private const uint ProcVolumeGetChannelCount = 99;
+        private const uint ProcVolumeSetMasterLevel = 100;
+        private const uint ProcVolumeSetMasterScalar = 101;
+        private const uint ProcVolumeGetMasterLevel = 102;
+        private const uint ProcVolumeGetMasterScalar = 103;
+        private const uint ProcVolumeSetChannelLevel = 104;
+        private const uint ProcVolumeSetChannelScalar = 105;
+        private const uint ProcVolumeGetChannelLevel = 106;
+        private const uint ProcVolumeGetChannelScalar = 107;
+        private const uint ProcVolumeSetMute = 108;
+        private const uint ProcVolumeGetMute = 109;
+        private const uint ProcVolumeAddNotification = 110;
+        private const uint ProcVolumeDeleteNotification = 111;
+        private const uint ProcMeterGetPeak = 112;
+        private const uint ProcMeterGetChannelCount = 113;
+        private const uint ProcMeterGetPeaks = 114;
+        private const uint ProcVolumeGetStepInfo = 115;
+        private const uint ProcVolumeStepUp = 116;
+        private const uint ProcVolumeStepDown = 117;
         private const uint ProcDeriveStreamCategory = 122;
 
         private static readonly Guid RenderEndpointClass = new Guid("cd773740-b187-4974-a1d5-e0ff91372277");
@@ -110,6 +146,12 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
         private static readonly Dictionary<(string, Guid), AudioSession> Sessions = new Dictionary<(string, Guid), AudioSession>();
         private static readonly Dictionary<uint, AudioSession> SessionHandles = new Dictionary<uint, AudioSession>();
         private static uint NextSessionHandle = 1;
+
+        private static readonly Dictionary<string, AudioEndpointVolume> Volumes = new Dictionary<string, AudioEndpointVolume>();
+
+        // The endpoint of each open session manager and endpoint volume.
+        private static readonly Dictionary<uint, string> EndpointHandles = new Dictionary<uint, string>();
+        private static uint NextEndpointHandle = 1;
 
         private static readonly Dictionary<uint, AudioStream> Streams = new Dictionary<uint, AudioStream>();
         private static uint NextStreamId = 1;
@@ -161,6 +203,8 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
         private const uint ContextCookieMagic = 0x4F445541; // 'AUDO'
         private const uint TsNotificationCookieMagic = 0x4E505354; // 'TSPN'
         private const uint SessionCookieMagic = 0x53455341; // 'ASES'
+        private const uint SessionManagerCookieMagic = 0x474D5341; // 'ASMG'
+        private const uint VolumeCookieMagic = 0x4C4F5641; // 'AVOL'
 
         private const int OffVersion = 0x000;
         private const int OffTotalSize = 0x004;
@@ -231,7 +275,9 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
         private const int SFalse = (int)Orpc.SFalse;
         private const int AudioClientNotInitialized = unchecked((int)0x88890001);
         private const int AudioClientAlreadyInitialized = unchecked((int)0x88890002);
+        private const int AudioClientDeviceInvalidated = unchecked((int)0x88890004);
         private const int AudioClientUnsupportedFormat = unchecked((int)0x88890008);
+        private const int ElementNotFound = unchecked((int)0x80070490);
         private const uint RpcXInvalidBound = LrpcPacket.RpcSInvalidBound;
         private const uint MaxVolumeQueryChannels = 32;
         private const ushort AudioSessionStateInactive = 0;
@@ -430,8 +476,20 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
                 case ProcSetAllInitialStreamVolumes:
                     return DispatchStreamVolume(Message);
 
-                case >= ProcSessionGetId and <= ProcSessionDestroy:
+                case >= ProcSessionGetId and <= ProcSessionMeterGetPeaks:
                     return DispatchSession(Message, Instance);
+
+                case ProcGetSessionManager:
+                    return OpenEndpoint(Message, SessionManagerCookieMagic, Instance);
+
+                case >= ProcManagerDestroy and <= ProcManagerDeleteDuckNotification:
+                    return DispatchSessionManager(Message, Instance);
+
+                case ProcVolumeConnect:
+                    return OpenEndpoint(Message, VolumeCookieMagic, Instance);
+
+                case >= ProcVolumeDisconnect and <= ProcVolumeStepDown:
+                    return DispatchEndpointVolume(Message, Instance);
 
                 case ProcDeriveStreamCategory:
                     return DeriveStreamCategory(Message);
@@ -816,14 +874,345 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
                 return LrpcPacket.BuildResponse(Message, Writer.ToArray());
             }
 
-            uint Handle = NextSessionHandle++;
-            SessionHandles[Handle] = Stream.Session;
-            Stream.Session.Handles++;
-            Log(Instance, $"stream {Stream.Id} session handle {Handle} opened.");
-
-            WriteCookie(ref Writer, SessionCookieMagic, Handle);
+            WriteSessionHandle(ref Writer, Stream.Session);
             Writer.WriteInt32(0);
             return LrpcPacket.BuildResponse(Message, Writer.ToArray());
+        }
+
+        private static void WriteSessionHandle(ref Ndr20Writer Writer, AudioSession Session)
+        {
+            uint Handle = NextSessionHandle++;
+            SessionHandles[Handle] = Session;
+            Session.Handles++;
+            WriteCookie(ref Writer, SessionCookieMagic, Handle);
+        }
+
+        private static byte[] OpenEndpoint(in LrpcMessage Message, uint Magic, BinaryEmulator Instance)
+        {
+            Ndr20Reader Reader = new Ndr20Reader(Message.StubData);
+            if (!Reader.TryReadConformantWideString(out string EndpointId))
+                return LrpcPacket.BuildFault(Message, RpcXBadStubData);
+
+            Ndr20Writer Writer = new Ndr20Writer(32);
+            bool Active = IsEndpointIdActive(Instance, EndpointId);
+            if (Active)
+            {
+                uint Handle = NextEndpointHandle++;
+                EndpointHandles[Handle] = EndpointId;
+                WriteCookie(ref Writer, Magic, Handle);
+            }
+            else
+                Writer.WriteContextHandle(ReadOnlySpan<byte>.Empty);
+
+            if (Magic == SessionManagerCookieMagic)
+                Writer.WriteUInt32(NtQueryInformationToken.EffectiveToken(Instance).IsAppContainer ? 0u : 1u);
+            Writer.WriteInt32(Active ? 0 : AudioClientDeviceInvalidated);
+            return LrpcPacket.BuildResponse(Message, Writer.ToArray());
+        }
+
+        private static byte[] CloseEndpoint(in LrpcMessage Message, uint Handle)
+        {
+            EndpointHandles.Remove(Handle);
+            return LrpcPacket.BuildResponse(Message, Ndr20Writer.BuildContextHandleReply(Guid.Empty));
+        }
+
+        private static byte[] DispatchSessionManager(in LrpcMessage Message, BinaryEmulator Instance)
+        {
+            Ndr20Reader Reader = new Ndr20Reader(Message.StubData);
+            Reader.TryReadContextHandle(out ReadOnlySpan<byte> Cookie);
+            if (!TryGetEndpoint(Cookie, SessionManagerCookieMagic, out uint Handle, out string EndpointId))
+                return LrpcPacket.BuildFault(Message, ErrorNotFound);
+
+            if (Message.ProcNumber == ProcManagerDestroy)
+                return CloseEndpoint(Message, Handle);
+
+            Ndr20Writer Writer = new Ndr20Writer(256);
+            Writer.WriteContextHandle(Cookie);
+            int Result = 0;
+            switch (Message.ProcNumber)
+            {
+                case ProcManagerGetSessions:
+                    if (NtQueryInformationToken.EffectiveToken(Instance).IsAppContainer)
+                    {
+                        WriteSessions(ref Writer, new List<AudioSession>(), Instance);
+                        Result = EAccessDenied;
+                    }
+                    else
+                        WriteSessions(ref Writer, Sessions.Values.Where(Session => Session.EndpointId == EndpointId).ToList(), Instance);
+                    break;
+
+                case ProcManagerGetCurrentSession:
+                {
+                    if (!Reader.TryReadGuid(out Guid SessionGuid) || !Reader.TryReadUInt32(out _))
+                        return LrpcPacket.BuildFault(Message, RpcXBadStubData);
+
+                    AudioSession Session = OpenSession(EndpointId, SessionGuid);
+                    WriteSessionHandle(ref Writer, Session);
+                    Writer.WriteUniqueWideString(GetSessionInstanceId(Session, Instance));
+                    break;
+                }
+
+                case ProcManagerGetExistingSession:
+                {
+                    if (!Reader.TryReadConformantWideString(out string InstanceId))
+                        return LrpcPacket.BuildFault(Message, RpcXBadStubData);
+
+                    AudioSession Session = Sessions.Values.FirstOrDefault(Session => GetSessionInstanceId(Session, Instance) == InstanceId);
+                    if (Session == null)
+                    {
+                        Writer.WriteContextHandle(ReadOnlySpan<byte>.Empty);
+                        Result = ElementNotFound;
+                    }
+                    else
+                        WriteSessionHandle(ref Writer, Session);
+                    break;
+                }
+
+                // The notifications themselves would come through ETW.
+                case ProcManagerAddSessionNotification:
+                case ProcManagerDeleteSessionNotification:
+                case ProcManagerAddDuckNotification:
+                case ProcManagerDeleteDuckNotification:
+                    break;
+
+                default:
+                    return null;
+            }
+
+            Writer.AlignTo(4);
+            Writer.WriteInt32(Result);
+            return LrpcPacket.BuildResponse(Message, Writer.ToArray());
+        }
+
+        private static void WriteSessions(ref Ndr20Writer Writer, List<AudioSession> Listed, BinaryEmulator Instance)
+        {
+            uint Count = (uint)Listed.Count;
+            Writer.WriteUInt32(Count);
+            if (Count == 0)
+            {
+                Writer.WriteUInt32(0);
+                Writer.WriteUInt32(0);
+                return;
+            }
+
+            Writer.WriteUniqueReferent();
+            Writer.WriteUInt32(Count);
+            foreach (AudioSession Session in Listed)
+                WriteSessionHandle(ref Writer, Session);
+
+            Writer.WriteUniqueReferent();
+            Writer.WriteUInt32(Count);
+            for (int Index = 0; Index < Listed.Count; Index++)
+                Writer.WriteUniqueReferent();
+            foreach (AudioSession Session in Listed)
+                Writer.WriteConformantWideString(GetSessionInstanceId(Session, Instance));
+        }
+
+        private static byte[] DispatchEndpointVolume(in LrpcMessage Message, BinaryEmulator Instance)
+        {
+            Ndr20Reader Reader = new Ndr20Reader(Message.StubData);
+            Reader.TryReadContextHandle(out ReadOnlySpan<byte> Cookie);
+            if (!TryGetEndpoint(Cookie, VolumeCookieMagic, out uint Handle, out string EndpointId))
+                return LrpcPacket.BuildFault(Message, ErrorNotFound);
+
+            if (Message.ProcNumber == ProcVolumeDisconnect)
+                return CloseEndpoint(Message, Handle);
+
+            AudioEndpointVolume Volume = GetEndpointVolume(EndpointId);
+            Ndr20Writer Writer = new Ndr20Writer(192);
+            Writer.WriteContextHandle(Cookie);
+            bool Valid = true;
+            switch (Message.ProcNumber)
+            {
+                // The volume, the mute and the meter are all software.
+                case ProcVolumeQueryHardwareSupport:
+                    Writer.WriteUInt32(0);
+                    break;
+
+                case ProcVolumeGetRange:
+                {
+                    if (!Reader.TryReadUInt32(out uint Channel))
+                        return LrpcPacket.BuildFault(Message, RpcXBadStubData);
+
+                    Valid = Channel == uint.MaxValue || Channel < Volume.ChannelCount;
+                    Writer.WriteFloat(Valid ? AudioEndpointVolume.MinLevel : 0f);
+                    Writer.WriteFloat(Valid ? AudioEndpointVolume.MaxLevel : 0f);
+                    Writer.WriteFloat(Valid ? AudioEndpointVolume.LevelIncrement : 0f);
+                    break;
+                }
+
+                case ProcVolumeGetChannelCount:
+                case ProcMeterGetChannelCount:
+                    Writer.WriteUInt32((uint)Volume.ChannelCount);
+                    break;
+
+                case ProcVolumeSetMasterLevel:
+                case ProcVolumeSetMasterScalar:
+                {
+                    if (!Reader.TryReadGuid(out _) || !Reader.TryReadFloat(out float Value) || !TryReadChange(ref Reader, out bool WantUnchanged))
+                        return LrpcPacket.BuildFault(Message, RpcXBadStubData);
+
+                    bool Unchanged;
+                    Valid = Message.ProcNumber == ProcVolumeSetMasterLevel
+                        ? Volume.TrySetMasterLevel(Value, out Unchanged)
+                        : Volume.TrySetMasterSlider(Value, out Unchanged);
+                    FinishVolumeChange(ref Writer, EndpointId, WantUnchanged, Unchanged);
+                    break;
+                }
+
+                case ProcVolumeSetChannelLevel:
+                case ProcVolumeSetChannelScalar:
+                {
+                    if (!Reader.TryReadGuid(out _) || !Reader.TryReadUInt32(out uint Channel) || !Reader.TryReadFloat(out float Value)
+                        || !TryReadChange(ref Reader, out bool WantUnchanged))
+                    {
+                        return LrpcPacket.BuildFault(Message, RpcXBadStubData);
+                    }
+
+                    bool Unchanged;
+                    Valid = Message.ProcNumber == ProcVolumeSetChannelLevel
+                        ? Volume.TrySetChannelLevel(Channel, Value, out Unchanged)
+                        : Volume.TrySetChannelSlider(Channel, Value, out Unchanged);
+                    FinishVolumeChange(ref Writer, EndpointId, WantUnchanged, Unchanged);
+                    break;
+                }
+
+                case ProcVolumeSetMute:
+                {
+                    if (!Reader.TryReadGuid(out _) || !Reader.TryReadUInt32(out uint Mute) || !TryReadChange(ref Reader, out bool WantUnchanged))
+                        return LrpcPacket.BuildFault(Message, RpcXBadStubData);
+
+                    bool Unchanged = Volume.MuteValue == Mute;
+                    Volume.MuteValue = Mute;
+                    FinishVolumeChange(ref Writer, EndpointId, WantUnchanged, Unchanged);
+                    break;
+                }
+
+                case ProcVolumeStepUp:
+                case ProcVolumeStepDown:
+                {
+                    if (!Reader.TryReadGuid(out _) || !TryReadChange(ref Reader, out bool WantUnchanged))
+                        return LrpcPacket.BuildFault(Message, RpcXBadStubData);
+
+                    Volume.StepBy(Message.ProcNumber == ProcVolumeStepUp ? 1 : -1, out bool Unchanged);
+                    FinishVolumeChange(ref Writer, EndpointId, WantUnchanged, Unchanged);
+                    break;
+                }
+
+                case ProcVolumeGetMasterLevel:
+                    Writer.WriteFloat(Volume.MasterLevel);
+                    break;
+
+                case ProcVolumeGetMasterScalar:
+                    Writer.WriteFloat(Volume.MasterSlider);
+                    break;
+
+                case ProcVolumeGetChannelLevel:
+                case ProcVolumeGetChannelScalar:
+                {
+                    if (!Reader.TryReadUInt32(out uint Channel))
+                        return LrpcPacket.BuildFault(Message, RpcXBadStubData);
+
+                    Valid = Channel < Volume.ChannelCount;
+                    Writer.WriteFloat(!Valid ? 0f : Message.ProcNumber == ProcVolumeGetChannelLevel ? Volume.GetLevel((int)Channel) : Volume.GetSlider((int)Channel));
+                    break;
+                }
+
+                case ProcVolumeGetMute:
+                    Writer.WriteUInt32(Volume.MuteValue);
+                    break;
+
+                // The notifications themselves would come through ETW.
+                case ProcVolumeAddNotification:
+                case ProcVolumeDeleteNotification:
+                    break;
+
+                case ProcVolumeGetStepInfo:
+                    Writer.WriteUInt32(Volume.Step);
+                    Writer.WriteUInt32(AudioEndpointVolume.StepCount);
+                    break;
+
+                case ProcMeterGetPeak:
+                case ProcMeterGetPeaks:
+                    if (!TryWritePeaks(ref Reader, ref Writer, Message.ProcNumber == ProcMeterGetPeaks, Session => Session.EndpointId == EndpointId, false, out Valid))
+                        return LrpcPacket.BuildFault(Message, RpcXInvalidBound);
+                    break;
+
+                default:
+                    return null;
+            }
+
+            Writer.WriteInt32(Valid ? 0 : EInvalidArg);
+            return LrpcPacket.BuildResponse(Message, Writer.ToArray());
+        }
+
+        private static bool TryReadChange(ref Ndr20Reader Reader, out bool WantUnchanged)
+        {
+            WantUnchanged = false;
+            return Reader.TryReadUniqueGuid(out _) && Reader.TryReadUniqueUInt32(out WantUnchanged, out _);
+        }
+
+        private static void FinishVolumeChange(ref Ndr20Writer Writer, string EndpointId, bool WantUnchanged, bool Unchanged)
+        {
+            Writer.WriteUniqueUInt32(WantUnchanged, Unchanged ? 1u : 0u);
+            if (Unchanged)
+                return;
+
+            foreach (AudioSession Session in Sessions.Values)
+            {
+                if (Session.EndpointId == EndpointId)
+                    PublishSessionGains(Session);
+            }
+        }
+
+        // The streams that share an endpoint play through one host device each, so their loudest one stands for the mix.
+        private static bool TryWritePeaks(ref Ndr20Reader Reader, ref Ndr20Writer Writer, bool PerChannel, Func<AudioSession, bool> Metered, bool BeforeVolume, out bool Valid)
+        {
+            Valid = true;
+            uint Count = MixChannels;
+            if (PerChannel && (!Reader.TryReadUInt32(out Count) || Count > MaxVolumeQueryChannels))
+                return false;
+
+            float[] Peaks = new float[MixChannels];
+            foreach (AudioSession Session in Sessions.Values)
+            {
+                if (!Metered(Session))
+                    continue;
+
+                foreach (AudioStream Stream in Session.Streams)
+                    (Stream.Engine as AudioStreamEngine)?.RaiseToPeaks(Peaks, BeforeVolume);
+            }
+
+            Valid = Count == MixChannels;
+            if (PerChannel)
+                WriteLevels(ref Writer, Count, Valid ? Peaks : null);
+            else
+                Writer.WriteFloat(Peaks.Max());
+            return true;
+        }
+
+        private static AudioEndpointVolume GetEndpointVolume(string EndpointId)
+        {
+            if (!Volumes.TryGetValue(EndpointId, out AudioEndpointVolume Volume))
+                Volumes[EndpointId] = Volume = new AudioEndpointVolume(MixChannels);
+
+            return Volume;
+        }
+
+        private static bool TryGetEndpoint(ReadOnlySpan<byte> Cookie, uint Magic, out uint Handle, out string EndpointId)
+        {
+            EndpointId = null;
+            return TryReadCookieId(Cookie, Magic, out Handle) && EndpointHandles.TryGetValue(Handle, out EndpointId);
+        }
+
+        private static bool IsEndpointIdActive(BinaryEmulator Instance, string EndpointId)
+        {
+            bool Capture = EndpointId?.StartsWith(CaptureFlowPrefix + ".", StringComparison.Ordinal) == true;
+            if (!Capture && EndpointId?.StartsWith(RenderFlowPrefix + ".", StringComparison.Ordinal) != true)
+                return false;
+
+            string Name = EndpointId.Substring(RenderFlowPrefix.Length + 1);
+            return !Name.Contains('\\') && IsEndpointActive(Instance.WinHelper, MMDevicesKey + (Capture ? "\\Capture\\" : "\\Render\\") + Name);
         }
 
         private static byte[] DispatchStreamVolume(in LrpcMessage Message)
@@ -953,7 +1342,7 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
                     break;
 
                 case ProcSessionGetInstanceId:
-                    Writer.WriteUniqueWideString($"{GetSessionId(Session, Instance)}|1%b{Instance.WinHelper.PID}");
+                    Writer.WriteUniqueWideString(GetSessionInstanceId(Session, Instance));
                     break;
 
                 case ProcSessionGetProcessId:
@@ -1105,6 +1494,20 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
                     break;
                 }
 
+                case ProcSessionMeterGetPeak:
+                case ProcSessionMeterGetPeaks:
+                {
+                    if (!TryWritePeaks(ref Reader, ref Writer, Message.ProcNumber == ProcSessionMeterGetPeaks, Other => Other == Session, true, out bool Valid))
+                        return LrpcPacket.BuildFault(Message, RpcXInvalidBound);
+
+                    Result = Valid ? 0 : EInvalidArg;
+                    break;
+                }
+
+                case ProcSessionMeterGetChannelCount:
+                    Writer.WriteUInt32(MixChannels);
+                    break;
+
                 default:
                     Log(Instance, $"unimplemented session proc {Message.ProcNumber}.");
                     DumpStubData(Instance, Message);
@@ -1121,9 +1524,12 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
             return Session.Id ??= $"{Session.EndpointId}|{WinSysHelper.ToNtDevicePath(Instance.GuestImagePath)}%b{Session.SessionGuid:B}";
         }
 
-        private static void AttachSession(AudioStream Stream, Guid SessionGuid)
+        private static string GetSessionInstanceId(AudioSession Session, BinaryEmulator Instance) =>
+            $"{GetSessionId(Session, Instance)}|1%b{Instance.WinHelper.PID}";
+
+        private static AudioSession OpenSession(string EndpointId, Guid SessionGuid)
         {
-            (string, Guid) Key = (Stream.EndpointId ?? string.Empty, SessionGuid);
+            (string, Guid) Key = (EndpointId ?? string.Empty, SessionGuid);
             if (!Sessions.TryGetValue(Key, out AudioSession Session))
             {
                 Session = new AudioSession
@@ -1136,6 +1542,12 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
                 Sessions[Key] = Session;
             }
 
+            return Session;
+        }
+
+        private static void AttachSession(AudioStream Stream, Guid SessionGuid)
+        {
+            AudioSession Session = OpenSession(Stream.EndpointId, SessionGuid);
             Session.Streams.Add(Stream);
             Stream.Session = Session;
         }
@@ -1173,8 +1585,9 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
         private static void GetSessionGains(AudioSession Session, Span<float> Gains)
         {
             float Master = Session.MuteValue != 0 ? 0f : Session.Volume;
+            AudioEndpointVolume Volume = GetEndpointVolume(Session.EndpointId);
             for (int Channel = 0; Channel < Gains.Length; Channel++)
-                Gains[Channel] = Master * Session.ChannelVolumes[Channel];
+                Gains[Channel] = Master * Session.ChannelVolumes[Channel] * Volume.GetGain(Channel);
         }
 
         private static byte[] DeriveStreamCategory(in LrpcMessage Message)
@@ -1383,6 +1796,7 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
 
             Stream.Engine = new AudioStreamEngine(Instance, Host, RingBufferOffset, Stream.RingBytes, Stream.Format,
                 new AudioSinkFormat(MixSampleRate, MixChannels, MixBitsPerSample), DevicesClosed);
+            PublishGains(Stream);
             Log(Instance, $"stream {Stream.Id} engine started.");
             return true;
         }
