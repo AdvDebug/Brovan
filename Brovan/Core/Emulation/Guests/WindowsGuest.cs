@@ -2007,9 +2007,11 @@ namespace Brovan.Core.Emulation.Guests
             Instance._emulator.StopEmulation();
         }
 
-        public void SetLastWinError(BinaryEmulator Instance, uint LastError)
+        public void SetLastWinError(BinaryEmulator Instance, uint LastError) => SetLastWinError(Instance, Instance.CurrentThread, LastError);
+
+        internal void SetLastWinError(BinaryEmulator Instance, EmulatedThread Thread, uint LastError)
         {
-            ulong Teb = GetCurrentTeb(Instance);
+            ulong Teb = WinEmulatedThread.TryGetState(Thread)?.Teb ?? 0;
             if (Teb == 0)
                 return;
 

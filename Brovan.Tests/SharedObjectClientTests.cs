@@ -287,6 +287,47 @@ namespace Brovan.Tests
             Assert.False(SharedObjectClient.WaitsForLatch(Wait, NTSTATUS.STATUS_INVALID_HANDLE));
         }
 
+        private static SharedWait MessageWaitOn(params IHandleObject[] Objects)
+            => new SharedWait(1, false, Objects.Select(Each => new WaitEntry { Object = Each, Waitable = Each as WaitableHandleObject }).ToArray(), WakeMask: 0x1CFF);
+
+        [Fact]
+        public void AMessageHasTheIndexBehindTheObjects()
+        {
+            SharedWait Wait = MessageWaitOn(SharedEvent(false, 1), new WinEvent { EventType = 1 });
+            Wait.ReserveMessage(null);
+
+            Assert.True(Wait.HasLocal);
+            Assert.Equal((NTSTATUS)2, Wait.TakeLocal(null));
+            Assert.False(Wait.HasLocal);
+        }
+
+        [Fact]
+        public void AMessageThatLosesToTheHomeChangesNoObject()
+        {
+            WinEvent Local = new WinEvent { EventType = 1 };
+            WinSemaphore Semaphore = new WinSemaphore { MaximumCount = 4, CurrentCount = 1 };
+            SharedWait Wait = MessageWaitOn(SharedEvent(false, 1), Local, Semaphore);
+            Wait.ReserveMessage(null);
+            Wait.UndoLocal();
+
+            Assert.False(Wait.HasLocal);
+            Assert.False(Local.Signaled);
+            Assert.Equal(1, Semaphore.CurrentCount);
+            Assert.Equal(0, Semaphore.ReservedCount);
+        }
+
+        [Fact]
+        public void OnlyASharedWaitWithMessagesTakesTheQueuePort()
+        {
+            WindowsThreadState State = new WindowsThreadState();
+            State.StartWait(WindowsWaitKind.IoRequest);
+            State.IoRequest = WaitOn(SharedEvent(false, 1));
+            Assert.False(State.TakesQueuePort);
+
+            State.IoRequest = MessageWaitOn(SharedEvent(false, 1));
+            Assert.True(State.TakesQueuePort);
+        }
+
         [Fact]
         public void ASetOfSharedObjectsGoesToTheHome()
         {

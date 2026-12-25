@@ -49,9 +49,6 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         internal static bool IsRetry(this WindowsWaitKind Kind) => Kind is WindowsWaitKind.Retry or WindowsWaitKind.HostWorkRetry;
 
-        internal static bool TakesQueuePort(this WindowsWaitKind Kind)
-            => Kind is WindowsWaitKind.WaitMessage or WindowsWaitKind.GetMessage or WindowsWaitKind.MessageObjects;
-
         internal static bool TakesCompletions(this WindowsWaitKind Kind) => Kind is WindowsWaitKind.WorkerFactory or WindowsWaitKind.IoCompletion;
 
         // NT: an object or alert wait that reaches its deadline returns STATUS_TIMEOUT, and a park on a deadline alone
@@ -322,6 +319,9 @@ namespace Brovan.Core.Emulation.OS.Windows
             ObjectsNeedKernelLock = Kind == WindowsWaitKind.Objects && HasObjectCheckedUnderKernelLock();
             WaitKind = Kind;
         }
+
+        internal bool TakesQueuePort => WaitKind is WindowsWaitKind.WaitMessage or WindowsWaitKind.GetMessage or WindowsWaitKind.MessageObjects
+            || (WaitKind == WindowsWaitKind.IoRequest && IoRequest is SharedWait { WakeMask: not null });
 
         internal bool ObjectsNeedKernelLock { get; private set; }
 

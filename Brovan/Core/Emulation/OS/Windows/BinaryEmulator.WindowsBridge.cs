@@ -212,6 +212,8 @@ namespace Brovan.Core.Emulation
             WindowsGuest?.SetLastWinError(this, LastError);
         }
 
+        internal void SetLastWinError(EmulatedThread Thread, uint LastError) => WindowsGuest?.SetLastWinError(this, Thread, LastError);
+
         /// <summary>
         /// Sets a raw syscall return value.
         /// </summary>
@@ -402,14 +404,14 @@ namespace Brovan.Core.Emulation
             return false;
         }
 
-        internal NTSTATUS WaitForObjects(EmulatedThread Thread, WindowsThreadState State, bool WaitAll, bool Alertable, long? Timeout)
+        internal NTSTATUS WaitForObjects(EmulatedThread Thread, WindowsThreadState State, bool WaitAll, bool Alertable, long? Timeout, uint? WakeMask = null)
         {
             int Shared = SharedObjectClient.CountShared(State);
             if (Shared != 0 && !KernelLockCovered)
                 return RunWaitAgain(State);
 
             if (SharedObjectClient.GoesToHome(State, WaitAll, Shared))
-                return SharedObjectClient.Wait(this, Thread, State, WaitAll, Alertable, Timeout);
+                return SharedObjectClient.Wait(this, Thread, State, WaitAll, Alertable, Timeout, WakeMask: WakeMask);
 
             if (WinHelper.TryEndWaitWithUserApc(Thread, Alertable))
             {
@@ -434,7 +436,7 @@ namespace Brovan.Core.Emulation
             }
 
             if (Shared != 0)
-                return SharedObjectClient.Wait(this, Thread, State, WaitAll, Alertable, Timeout, State.WaitObjectCount - Shared);
+                return SharedObjectClient.Wait(this, Thread, State, WaitAll, Alertable, Timeout, State.WaitObjectCount - Shared, WakeMask);
 
             long Deadline = WinHelper.ParseRelativeDeadlineMs(Timeout);
             if (Deadline == EmulatedTickCount64)
@@ -898,6 +900,16 @@ namespace Brovan.Core.Emulation
             return Entry;
         }
 
+        internal void RemoveIoCompletionEntry(WinIoCompletion Completion, WinIoCompletionEntry Entry)
+        {
+            using RankedLock.Scope SchedulerScope = SchedulerLock.EnterScope();
+            if (!Completion.Remove(Entry))
+                return;
+
+            Entry.Packet?.Disassociate();
+            WorkerFactoryHelper.OnIoCompletionEntryDequeued(Entry);
+        }
+
         private bool ReserveWorkerFactoryEntries(WinWorkerFactory Factory, uint MaxPackets, List<WinIoCompletionEntry> Reserved)
         {
             if (Reserved == null)
@@ -1222,7 +1234,7 @@ namespace Brovan.Core.Emulation
             {
                 WindowsWaitKind.WorkerFactory => State.WorkerFactory?.Completion,
                 WindowsWaitKind.IoCompletion => State.IoCompletion,
-                _ => State.WaitKind.TakesQueuePort() ? State.QueuePort : null,
+                _ => State.TakesQueuePort ? State.QueuePort : null,
             };
         }
 
@@ -1272,7 +1284,7 @@ namespace Brovan.Core.Emulation
             if (Wait.CancelRequested || Wait.Completed)
                 return;
 
-            foreach (int Local in Wait.Watched)
+            foreach (int Local in Wait.Watched ?? Array.Empty<int>())
             {
                 ref readonly WaitEntry Entry = ref Wait.Objects[Local];
                 if (!KernelLockCovered && Entry.Waitable is null or WinIoCompletion or WinWorkerFactory)
@@ -1284,6 +1296,18 @@ namespace Brovan.Core.Emulation
                 SharedObjectClient.RequestCancel(Wait);
                 WakeSignal.Bump();
                 return;
+            }
+
+            if (Wait.WakeMask is not uint WakeMask || !KernelLockCovered)
+                return;
+
+            WinIoCompletionEntry Packet = null;
+            if (Win32kHelper.HasQueuedInputEvent(this, WakeMask, Thread.ThreadId, DrainHost: false)
+                || Win32kQueuePort.EndsMsgWait(this, Thread, WinEmulatedThread.GetState(Thread), WakeMask, DrainHost: false, out Packet))
+            {
+                Wait.ReserveMessage(Packet);
+                SharedObjectClient.RequestCancel(Wait);
+                WakeSignal.Bump();
             }
         }
 
@@ -1323,8 +1347,15 @@ namespace Brovan.Core.Emulation
                 case WindowsWaitKind.IoRequest:
                     if (!State.IoRequest.Completed)
                     {
-                        if (State.IoRequest is SharedWait { Watched: not null } Wait)
+                        if (State.IoRequest is SharedWait { WatchesHere: true } Wait)
+                        {
                             ReserveWatchedObject(Thread, Wait);
+
+                            // The home ends the wait at its timeout. The deadline here is the one of the next timer message.
+                            if (Wait.WakeMask is uint WakeMask)
+                                Thread.WaitDeadline = Win32kHelper.GetMsgWaitDeadline(this, Thread.ThreadId, WakeMask, -1);
+                            return false;
+                        }
 
                         if (!IsDeadlineExpired(Thread.WaitDeadline, Now))
                             return false;
@@ -1512,7 +1543,7 @@ namespace Brovan.Core.Emulation
                     continue;
 
                 WindowsThreadState State = WinEmulatedThread.TryGetState(Thread);
-                if (State != null && State.WaitKind.TakesQueuePort())
+                if (State != null && State.TakesQueuePort)
                     return true;
             }
 

@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using Brovan.Core.Emulation.OS.Windows.Win32k;
 using Brovan.Core.Helpers;
 
 namespace Brovan.Core.Emulation.OS.Windows
@@ -91,9 +92,13 @@ namespace Brovan.Core.Emulation.OS.Windows
         // The wait's own copy, in the order of the call. The thread's list is cleared when the wait starts.
         internal readonly WaitEntry[] Objects;
         internal readonly int[]? Watched;
+
+        internal readonly uint? WakeMask;
         private int LocalIndex = -1;
         private NTSTATUS LocalStatus;
+        private WinIoCompletionEntry? QueuePacket;
         internal bool HasLocal => LocalIndex >= 0;
+        internal bool WatchesHere => Watched != null || WakeMask != null;
 
         // The table that queued the wait. Zero until the home answers.
         internal ulong Epoch;
@@ -106,8 +111,9 @@ namespace Brovan.Core.Emulation.OS.Windows
         internal NTSTATUS? Kept;
 
         internal SharedWait(ulong Sequence, bool Alertable, WaitEntry[] Objects, bool HoldsProcess = false,
-            int[]? Watched = null)
+            int[]? Watched = null, uint? WakeMask = null)
         {
+            this.WakeMask = WakeMask;
             this.Sequence = Sequence;
             this.Alertable = Alertable;
             this.Objects = Objects;
@@ -123,12 +129,26 @@ namespace Brovan.Core.Emulation.OS.Windows
                 Semaphore.ReservedCount++;
         }
 
-        internal NTSTATUS TakeLocal()
+        // NT: the index of the queue is the one behind the objects.
+        internal void ReserveMessage(WinIoCompletionEntry? Packet)
         {
+            LocalIndex = Objects.Length;
+            LocalStatus = NTSTATUS.STATUS_SUCCESS;
+            QueuePacket = Packet;
+        }
+
+        private WaitableHandleObject? LocalObject => LocalIndex < Objects.Length ? Objects[LocalIndex].Waitable : null;
+
+        internal NTSTATUS TakeLocal(BinaryEmulator? Instance)
+        {
+            if (LocalObject is WinSemaphore Semaphore)
+                Semaphore.ReservedCount--;
+            if (QueuePacket != null && WinEmulatedThread.TryGetState(Thread)?.QueuePort is WinIoCompletion Port)
+                Instance?.RemoveIoCompletionEntry(Port, QueuePacket);
+
             int Index = LocalIndex;
             LocalIndex = -1;
-            if (Objects[Index].Waitable is WinSemaphore Semaphore)
-                Semaphore.ReservedCount--;
+            QueuePacket = null;
             return LocalStatus + (uint)Index;
         }
 
@@ -137,8 +157,9 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (!HasLocal)
                 return;
 
-            WaitableHandleObject Object = Objects[LocalIndex].Waitable;
+            WaitableHandleObject? Object = LocalObject;
             LocalIndex = -1;
+            QueuePacket = null;
             switch (Object)
             {
                 case WinEvent { EventType: 1 } Event:
@@ -167,7 +188,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         internal override WinFile File => null;
 
-        internal override string WaitLabel => "shared-object-wait";
+        internal override string WaitLabel => WakeMask != null ? "shared-message-wait" : "shared-object-wait";
     }
 
     internal static class SharedObjectClient
@@ -713,9 +734,9 @@ namespace Brovan.Core.Emulation.OS.Windows
         private const uint ManualResetEvent = 0;
         private const uint AutoResetEvent = 1;
 
-        // The home applies the deadline, so the thread parks without one.
+        // The home applies the deadline of the wait.
         internal static NTSTATUS Wait(BinaryEmulator Instance, EmulatedThread Thread, WindowsThreadState State, bool WaitAll, bool Alertable, long? Timeout,
-            int LocalCount = 0)
+            int LocalCount = 0, uint? WakeMask = null)
         {
             long Now = Environment.TickCount64;
             long HostDeadline = Timeout is long Value ? Now + Instance.WinHelper.TimeoutToMilliseconds(Value) : long.MaxValue;
@@ -768,9 +789,9 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             if (Polling)
                 return RemoteCalls.Start(Instance, new SharedObjectCall(SessionOperation.ObjectTryWait, State.CreationSequence, 0, Input, 0,
-                    Watched == null ? Ignore : (_, _, Status, _, _) => CallerStatus(Status, Watched)));
+                    Watched == null && WakeMask == null ? Ignore : (Instance, _, Status, _, _) => EndStatus(Instance, Thread, Status, Watched, WakeMask)));
 
-            SharedWait Parked = new SharedWait(Sequence, Alertable, Kept, HoldsProcess, Watched);
+            SharedWait Parked = new SharedWait(Sequence, Alertable, Kept, HoldsProcess, Watched, WakeMask);
             if (HoldsProcess && _processWaits == 0)
             {
                 Volatile.Write(ref _seenSessionEpoch, SessionEpoch);
@@ -781,7 +802,8 @@ namespace Brovan.Core.Emulation.OS.Windows
             CountWaits();
             if (HoldsProcess)
                 _processWaits++;
-            if (!Instance.WinHelper.TryParkForIoRequest(Parked, Alertable))
+            long NextTimer = WakeMask is uint Mask ? Win32kHelper.GetMsgWaitDeadline(Instance, Thread.ThreadId, Mask, -1) : -1;
+            if (!Instance.WinHelper.TryParkForIoRequest(Parked, Alertable, NextTimer))
             {
                 RemoveWait(Parked);
                 return NTSTATUS.STATUS_USER_APC;
@@ -817,6 +839,18 @@ namespace Brovan.Core.Emulation.OS.Windows
                 Index++;
             }
             return Base + Index;
+        }
+
+        private static NTSTATUS EndStatus(BinaryEmulator Instance, EmulatedThread Thread, NTSTATUS Status, int[]? Watched, uint? WakeMask)
+        {
+            const uint FirstError = 0xC0000000;
+            const uint WaitFailed = 0xFFFFFFFF;
+            Status = CallerStatus(Status, Watched);
+            if (WakeMask == null || (uint)Status < FirstError)
+                return Status;
+
+            Instance.SetLastWinError(Thread, Win32kHelper.StatusToError(Status));
+            return (NTSTATUS)WaitFailed;
         }
 
         internal static void RequestCancel(SharedWait Wait)
@@ -1296,13 +1330,13 @@ namespace Brovan.Core.Emulation.OS.Windows
             using RankedLock.Scope SchedulerScope = Instance.SchedulerLock.EnterScope();
             if (Cancelled && Wait.HasLocal && Wait.IsLive)
             {
-                Wait.Complete(Instance, Wait.TakeLocal());
+                Wait.Complete(Instance, Wait.TakeLocal(Instance));
             }
             else
             {
                 Wait.UndoLocal();
                 if (Wait.IsLive)
-                    Wait.Complete(Instance, CallerStatus(Status, Wait.Watched));
+                    Wait.Complete(Instance, EndStatus(Instance, Wait.Thread, Status, Wait.Watched, Wait.WakeMask));
             }
             return true;
         }

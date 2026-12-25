@@ -83,19 +83,40 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
         internal static bool TryEndMsgWait(BinaryEmulator Instance, EmulatedThread Thread, WindowsThreadState State, uint WakeMask, bool DrainHost = true)
         {
+            if (!EndsMsgWait(Instance, Thread, State, WakeMask, DrainHost, out WinIoCompletionEntry Packet))
+                return false;
+
+            if (Packet != null)
+                HandlePacket(Instance, State, Instance.TakeIoCompletionEntry(State.QueuePort), InputContext);
+            return true;
+        }
+
+        // The packet that ends the wait stays in the port, because something else can still end the wait first.
+        internal static bool EndsMsgWait(BinaryEmulator Instance, EmulatedThread Thread, WindowsThreadState State, uint WakeMask, bool DrainHost, out WinIoCompletionEntry Packet)
+        {
+            Packet = null;
             if (State.QueuePort == null)
                 return false;
 
             Instance.MaterializeSignaledWaitPackets(State.QueuePort);
-            while (State.QueuePort.PendingCount > 0)
+            while (State.QueuePort.First is { } Entry)
             {
-                WinIoCompletionEntry Entry = Instance.TakeIoCompletionEntry(State.QueuePort);
-                if (!HandlePacket(Instance, State, Entry, InputContext) || Win32kHelper.HasQueuedInputEvent(Instance, WakeMask, Thread.ThreadId, DrainHost))
+                if (!HasWindow(State, Entry))
+                {
+                    Packet = Entry;
+                    return true;
+                }
+
+                HandlePacket(Instance, State, Instance.TakeIoCompletionEntry(State.QueuePort), InputContext);
+                if (Win32kHelper.HasQueuedInputEvent(Instance, WakeMask, Thread.ThreadId, DrainHost))
                     return true;
             }
 
             return false;
         }
+
+        private static bool HasWindow(WindowsThreadState State, WinIoCompletionEntry Entry)
+            => Entry.ApcContext < SlotCount && State.CoreMessagingWindows[Entry.ApcContext] != 0;
 
         // NT: WaitMessage handles every packet and goes on sleeping until a message is ready (xxxRealSleepThread).
         internal static void TakePackets(BinaryEmulator Instance, WindowsThreadState State)

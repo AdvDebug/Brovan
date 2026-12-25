@@ -591,7 +591,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             State.PipeWaitDeadline = -1;
         }
 
-        // A request that is not complete by the deadline ends with STATUS_TIMEOUT.
+        // A request that is not complete by the deadline ends with STATUS_TIMEOUT, except a SharedWait, which the home ends.
         internal void ParkForIoRequest(ParkedIoRequest Request, long Deadline = -1)
         {
             using RankedLock.Scope SchedulerScope = Emulator.SchedulerLock.EnterScope();
@@ -623,13 +623,13 @@ namespace Brovan.Core.Emulation.OS.Windows
         /// queued after it finds the parked request.
         /// </summary>
         /// <returns>False when a queued user APC ended the wait. The thread did not park.</returns>
-        internal bool TryParkForIoRequest(ParkedIoRequest Request, bool Alertable)
+        internal bool TryParkForIoRequest(ParkedIoRequest Request, bool Alertable, long Deadline = -1)
         {
             using RankedLock.Scope SchedulerScope = Emulator.SchedulerLock.EnterScope();
             if (TryEndWaitWithUserApc(Emulator.CurrentThread, Alertable))
                 return false;
 
-            ParkForIoRequest(Request);
+            ParkForIoRequest(Request, Deadline);
             return true;
         }
 

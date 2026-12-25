@@ -81,7 +81,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             }
 
             if (Thread.WaitActive)
-                return ContinueWait(Instance, Thread, State.MsgWaitMask);
+                return State.WaitKind == WindowsWaitKind.MessageObjects ? ContinueWait(Instance, Thread, State.MsgWaitMask) : Instance.WinHelper.ContinueParked(Thread);
 
             if (Win32kQueuePort.TryCollectFirst(Instance, Thread))
                 return NTSTATUS.STATUS_PENDING;
@@ -119,10 +119,11 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 Instance.AddWaitObject(State, Object);
             }
 
-            if (SharedObjectClient.CountShared(State) != 0 || !State.TryMarkWaitObjectsUsedLocally())
+            bool HasShared = SharedObjectClient.CountShared(State) != 0;
+            if (HasShared ? WaitAll : !State.TryMarkWaitObjectsUsedLocally())
             {
                 State.ClearWaitObjects();
-                Instance.TriggerEventMessage("[-] NtUserMsgWaitForMultipleObjectsEx: a message wait on a shared object is not supported.", LogFlags.Issues);
+                Instance.TriggerEventMessage("[-] NtUserMsgWaitForMultipleObjectsEx: a wait for a message and all of a set with a shared object is not supported.", LogFlags.Issues);
                 Instance.SetLastWinError(Win32kHelper.ERROR_NOT_SUPPORTED);
                 return (NTSTATUS)WaitFailed;
             }
@@ -136,6 +137,19 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             {
                 State.ClearWaitObjects();
                 return (NTSTATUS)Count;
+            }
+
+            if (HasShared)
+            {
+                if (Win32kQueuePort.TryEndMsgWait(Instance, Thread, State, WakeMask))
+                {
+                    State.ClearWaitObjects();
+                    return (NTSTATUS)Count;
+                }
+
+                const long UnitsPerMillisecond = 10000;
+                long? Timeout = MillisecondsTimeout == INFINITE ? null : -(MillisecondsTimeout * UnitsPerMillisecond);
+                return Instance.WaitForObjects(Thread, State, WaitAll: false, Alertable, Timeout, WakeMask);
             }
 
             if (Instance.WinHelper.TryEndWaitWithUserApc(Thread, Alertable))

@@ -3638,6 +3638,15 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         public int PendingCount => Queued.Count;
 
+        internal WinIoCompletionEntry First
+        {
+            get
+            {
+                using RankedLock.Scope StateScope = EnterStateScope();
+                return Queued.Count != 0 ? Queued.Peek() : null;
+            }
+        }
+
         internal WinWorkerFactory Factory;
 
         public void Post(WinIoCompletionEntry Entry)

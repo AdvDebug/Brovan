@@ -317,6 +317,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         internal const uint ERROR_NO_SCROLLBARS = 1447;
         internal const uint ERROR_ALREADY_INITIALIZED = 1247;
         internal const uint ERROR_NOT_SUPPORTED = 50;
+        internal const uint ERROR_NO_SYSTEM_RESOURCES = 1450;
 
         internal const int MaxClassExtraBytes = 0x10000;
 
@@ -3237,6 +3238,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 NTSTATUS.STATUS_OBJECT_TYPE_MISMATCH or NTSTATUS.STATUS_INVALID_HANDLE => ERROR_INVALID_HANDLE,
                 NTSTATUS.STATUS_BUFFER_TOO_SMALL => ERROR_INSUFFICIENT_BUFFER,
                 NTSTATUS.STATUS_NOT_SUPPORTED => ERROR_NOT_SUPPORTED,
+                NTSTATUS.STATUS_INSUFFICIENT_RESOURCES => ERROR_NO_SYSTEM_RESOURCES,
                 // NT gives these their DXGI_ERROR form (RtlNtStatusToDosError).
                 NTSTATUS.STATUS_GRAPHICS_PRESENT_REDIRECTION_DISABLED or NTSTATUS.STATUS_GRAPHICS_TRY_AGAIN_LATER => 0xC0262000 | ((uint)Status & 0xFFF),
                 _ => ERROR_MR_MID_NOT_FOUND,
@@ -7332,7 +7334,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             if (!Instance.TryGetThread(Window.OwnerThreadId, out EmulatedThread Owner) || WinEmulatedThread.TryGetState(Owner) is not { } State)
                 return false;
 
-            return !State.WaitKind.TakesQueuePort() && Instance.EmulatedTickCount64 - State.LastQueueRead > HungThreadMilliseconds;
+            return !State.TakesQueuePort && Instance.EmulatedTickCount64 - State.LastQueueRead > HungThreadMilliseconds;
         }
 
         // NT: xxxReceiveMessages.
@@ -7829,10 +7831,12 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                     continue;
 
                 WindowsThreadState State = WinEmulatedThread.TryGetState(Thread);
-                if (State == null || !State.WaitKind.TakesQueuePort())
+                if (State == null || !State.TakesQueuePort)
                     continue;
 
-                if (State.WaitKind == WindowsWaitKind.MessageObjects)
+                if (State.IoRequest is SharedWait { WakeMask: uint WakeMask })
+                    Thread.WaitDeadline = GetMsgWaitDeadline(Instance, Thread.ThreadId, WakeMask, -1);
+                else if (State.WaitKind == WindowsWaitKind.MessageObjects)
                     Thread.WaitDeadline = GetMsgWaitDeadline(Instance, Thread.ThreadId, State.MsgWaitMask, State.MsgWaitTimeout);
                 else if (State.WaitKind == WindowsWaitKind.GetMessage)
                     Thread.WaitDeadline = GetNextTimerDue(Instance, State.GetMessageHwndFilter, Thread.ThreadId, State.GetMessageMinMessage, State.GetMessageMaxMessage);
