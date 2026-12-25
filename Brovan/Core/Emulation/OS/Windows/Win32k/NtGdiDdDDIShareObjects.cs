@@ -39,23 +39,27 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             DxgkNtObject Shared;
             if (Process.TryGet(First, out DxgkResource Resource))
             {
-                if (Count == KeyedMutexObjects)
-                    return Instance.WinUnimplemented;
-
-                if (Count != 1 || !Resource.Shared || !Resource.NtSecuritySharing)
+                DxgkKeyedMutexHandle Mutex = null;
+                DxgkOpenedSyncObject Sync = null;
+                if (Count != 1 && (Count != KeyedMutexObjects
+                    || !Process.TryGet(BinaryPrimitives.ReadUInt32LittleEndian(Handles.Slice(sizeof(uint))), out Mutex) || !Mutex.Mutex.NtSecuritySharing
+                    || !Process.TryGet(BinaryPrimitives.ReadUInt32LittleEndian(Handles.Slice(2 * sizeof(uint))), out Sync) || !Sync.Shared.NtSecuritySharing))
                     return NTSTATUS.STATUS_INVALID_PARAMETER;
 
-                DxgkStorage[] Storage = new DxgkStorage[Resource.Allocations.Count];
-                for (int Index = 0; Index < Storage.Length; Index++)
-                    Storage[Index] = Resource.Allocations[Index].Storage;
+                if (!Resource.Shared || !Resource.NtSecuritySharing || Resource.SharedFrom == null)
+                    return NTSTATUS.STATUS_INVALID_PARAMETER;
 
-                DxgkStorage.AddReferences(Storage);
-                Shared = new DxgkSharedResource { Storage = Storage };
+                Shared = new DxgkSharedAllocation(Resource.SharedFrom, Mutex?.Mutex, Sync?.Shared);
                 DesiredAccess = DxgkSharedResource.MapAccess((uint)DesiredAccess);
             }
             else if (Process.TryGet(First, out DxgkFence Fence) && Count == 1 && Fence.NtSecuritySharing)
             {
-                Shared = new DxgkSharedSyncObject { Fence = Fence };
+                Shared = new DxgkSharedSyncObject { Fence = Fence, NtSecuritySharing = true };
+                DesiredAccess = DxgkSharedSyncObject.MapAccess((uint)DesiredAccess);
+            }
+            else if (Process.TryGet(First, out DxgkOpenedSyncObject Opened) && Count == 1 && Opened.Shared.NtSecuritySharing)
+            {
+                return Opened.Shared.InsertHandle(Instance, DxgkSharedSyncObject.MapAccess((uint)DesiredAccess), SharedHandlePtr, WinSysHelper.NewHandleFlagsOf(Attributes));
             }
             else
             {

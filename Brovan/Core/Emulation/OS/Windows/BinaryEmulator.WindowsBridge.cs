@@ -96,7 +96,7 @@ namespace Brovan.Core.Emulation
         {
             DxgkSharedResource Resource = null;
             if (NtHandle)
-                Resource = WinHelper.HandleManager.GetObjectByHandle<DxgkSharedResource>(GuestValue);
+                DxgkSharedAllocation.ReferenceResource(this, GuestValue, AccessMask.None, out Resource, out _);
             else if (GuestValue <= uint.MaxValue)
                 DxgkGlobalShare.TryFind(WinHelper.DxgkProcess, (uint)GuestValue, out Resource);
 

@@ -59,9 +59,9 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 || ((Flags & FlagCreateShared) != 0 && (Flags & FlagCreateResource) == 0))
                 return NTSTATUS.STATUS_INVALID_PARAMETER;
 
-            // Runtime data is kept only for a resource shared by global handle, the one kind Brovan opens.
             bool CreateResource = (Flags & FlagCreateResource) != 0;
-            bool GlobalShare = (Flags & (FlagCreateShared | FlagNtSecuritySharing)) == FlagCreateShared;
+            bool Share = (Flags & FlagCreateShared) != 0;
+            bool NtSharing = (Flags & FlagNtSecuritySharing) != 0;
             if (BinaryPrimitives.ReadUInt32LittleEndian(Arguments.Slice(OffsetResource)) != 0 || (Flags & ~SupportedFlags) != 0
                 || (!CreateResource && WinSysHelper.ReadPointerField(Arguments.Slice(OffsetRuntimeData), 0, (uint)PointerSize) != 0))
                 return Instance.WinUnimplemented;
@@ -100,7 +100,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             byte[] RuntimeData = [];
             ulong RuntimePtr = WinSysHelper.ReadPointerField(Arguments.Slice(OffsetRuntimeData), 0, (uint)PointerSize);
             uint RuntimeSize = BinaryPrimitives.ReadUInt32LittleEndian(Arguments.Slice(OffsetRuntimeData + PointerSize));
-            if (GlobalShare && RuntimePtr != 0 && RuntimeSize != 0)
+            if (Share && RuntimePtr != 0 && RuntimeSize != 0)
             {
                 // NT copies it into pool memory of the size the caller gives.
                 if (RuntimeSize > MemoryBudget.PooledIoBytes)
@@ -122,7 +122,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             DxgkResource Resource = null;
             if (CreateResource)
             {
-                Resource = new() { Device = Device, Shared = (Flags & FlagCreateShared) != 0, NtSecuritySharing = (Flags & FlagNtSecuritySharing) != 0 };
+                Resource = new() { Device = Device, Shared = Share, NtSecuritySharing = NtSharing };
                 if (!Process.TryAdd(Resource, out _))
                 {
                     Storage.Release(Instance, Process);
@@ -151,15 +151,20 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             Resource?.Allocations.Add(Allocation);
 
             // The creating resource holds the one reference the shared resource starts with.
-            if (GlobalShare && !DxgkSharedResource.TryCreate(Instance, Process, Device.Adapter, [Storage], RuntimeData, [Warp.ToArray()], out Resource.SharedFrom))
+            if (Share)
             {
-                Process.Destroy(Instance, Resource);
-                return NTSTATUS.STATUS_NO_MEMORY;
+                if (!DxgkSharedResource.TryCreate(Instance, Process, Device.Adapter, [Storage], RuntimeData, [Warp.ToArray()], !NtSharing, out Resource.SharedFrom))
+                {
+                    Process.Destroy(Instance, Resource);
+                    return NTSTATUS.STATUS_NO_MEMORY;
+                }
+
+                Resource.SharedFrom.NtSecuritySharing = NtSharing;
             }
 
             if (Instance.WinHelper.WriteUInt32(InfoPtr, Handle) && Instance.WinHelper.WriteUInt64(InfoPtr + (ulong)OffsetGpuAddress, 0)
                 && Instance.WinHelper.WriteUInt32(ArgumentsPtr + OffsetResource, Resource?.Handle ?? 0)
-                && Instance.WinHelper.WriteUInt32(ArgumentsPtr + OffsetGlobalShare, Resource?.SharedFrom?.GlobalName.GlobalHandle ?? 0)
+                && Instance.WinHelper.WriteUInt32(ArgumentsPtr + OffsetGlobalShare, Resource?.SharedFrom?.GlobalName?.GlobalHandle ?? 0)
                 && (!Wide || Instance.WinHelper.WriteUInt32(ArgumentsPtr + (ulong)OffsetFlags, Flags | FlagZeroed)))
                 return NTSTATUS.STATUS_SUCCESS;
 

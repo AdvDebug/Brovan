@@ -72,7 +72,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             Storage.Format = Format;
 
             bool Shared = DxgkSharedResource.TryCreate(Instance, Process, Win32kDxgk.BasicRender, [Storage], WriteRuntimeData(Width, Height),
-                [WriteWarpData(Width, Height, Pitch, Bytes)], out DxgkSharedResource Resource);
+                [WriteWarpData(Width, Height, Pitch, Bytes)], true, out DxgkSharedResource Resource);
             Storage.Release(Instance, Process);
             if (!Shared)
                 return NTSTATUS.STATUS_NO_MEMORY;

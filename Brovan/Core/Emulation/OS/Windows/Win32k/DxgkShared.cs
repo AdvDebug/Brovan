@@ -164,6 +164,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         internal byte[] RuntimeData = [];
         internal byte[][] AllocationDriverData = [];
         private ulong OpenDataBytes;
+        internal bool NtSecuritySharing;
 
         public DxgkGlobalShare GlobalName { get; set; }
 
@@ -173,7 +174,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
         // NT charges the copies to the process quota. Here they count against the shared segment.
         internal static bool TryCreate(BinaryEmulator Instance, DxgkProcess Process, DxgkAdapter Adapter, DxgkStorage[] Storage, byte[] RuntimeData,
-            byte[][] DriverData, out DxgkSharedResource Resource)
+            byte[][] DriverData, bool Named, out DxgkSharedResource Resource)
         {
             Resource = null;
             ulong Bytes = (ulong)RuntimeData.Length;
@@ -195,7 +196,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             DxgkStorage.AddReferences(Storage);
             Created.InsertHeld(Instance);
 
-            if (!DxgkGlobalShare.TryName(Process, Created))
+            if (Named && !DxgkGlobalShare.TryName(Process, Created))
             {
                 Created.Unreference(Instance);
                 return false;
@@ -209,7 +210,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         internal static bool TryCreateGpuShare(BinaryEmulator Instance, DxgkProcess Process, DxgkHostShare Share, out DxgkSharedResource Resource)
         {
             DxgkStorage Storage = new DxgkStorage(Share);
-            bool Created = TryCreate(Instance, Process, Win32kDxgk.Display, [Storage], [], [[]], out Resource);
+            bool Created = TryCreate(Instance, Process, Win32kDxgk.Display, [Storage], [], [[]], true, out Resource);
             Storage.Release(Instance, Process);
             return Created;
         }
@@ -295,7 +296,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
         private bool TryOpen(BinaryEmulator Instance, DxgkProcess Process, DxgkDevice Device, out DxgkResource Opened)
         {
-            Opened = new() { Device = Device, Shared = true };
+            Opened = new() { Device = Device, Shared = true, NtSecuritySharing = NtSecuritySharing };
             if (!Process.TryAdd(Opened, out _))
             {
                 Opened = null;
@@ -355,6 +356,45 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
             Process.AllocatedBytes -= OpenDataBytes;
             DxgkStorage.Release(Instance, Process, Storage);
+        }
+    }
+
+    // NT: _DXGSHAREDALLOCOBJECT, what ShareObjects makes of a resource. The mutex and the sync object of a keyed mutex texture go with it.
+    internal sealed class DxgkSharedAllocation : DxgkNtObject
+    {
+        internal readonly DxgkSharedResource Resource;
+        internal readonly DxgkKeyedMutex Mutex;
+        internal readonly DxgkSharedSyncObject SyncObject;
+
+        internal DxgkSharedAllocation(DxgkSharedResource Resource, DxgkKeyedMutex Mutex, DxgkSharedSyncObject SyncObject)
+        {
+            this.Resource = Resource;
+            this.Mutex = Mutex;
+            this.SyncObject = SyncObject;
+            Resource.Reference();
+            Mutex?.Reference();
+            SyncObject?.Reference();
+        }
+
+        public override HandleType ObjectType => HandleType.DxgkSharedResourceHandle;
+
+        internal override string TypeName => "DxgkSharedResource";
+
+        // A handle that BrovVulk opened names the resource itself.
+        internal static NTSTATUS ReferenceResource(BinaryEmulator Instance, ulong Handle, AccessMask Access, out DxgkSharedResource Resource,
+            out DxgkSharedAllocation Shared)
+        {
+            NTSTATUS Status = Instance.WinHelper.ReferenceObjectByHandle(Handle, Access, out DxgkNtObject Object);
+            Shared = Object as DxgkSharedAllocation;
+            Resource = Shared?.Resource ?? Object as DxgkSharedResource;
+            return Status == NTSTATUS.STATUS_SUCCESS && Resource == null ? NTSTATUS.STATUS_OBJECT_TYPE_MISMATCH : Status;
+        }
+
+        protected override void OnRelease(BinaryEmulator Instance)
+        {
+            Resource.Unreference(Instance);
+            Mutex?.Unreference(Instance);
+            SyncObject?.Unreference(Instance);
         }
     }
 

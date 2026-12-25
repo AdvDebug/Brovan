@@ -125,7 +125,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 if (RealizationHandle == 0)
                     return NTSTATUS.STATUS_INVALID_PARAMETER;
 
-                Status = Instance.WinHelper.ReferenceObjectByHandle(RealizationHandle, AccessMask.StandardRightsRequired, out DxgkSharedResource Shared);
+                Status = DxgkSharedAllocation.ReferenceResource(Instance, RealizationHandle, AccessMask.StandardRightsRequired, out DxgkSharedResource Shared, out _);
                 if (Status != NTSTATUS.STATUS_SUCCESS)
                     return Status;
 

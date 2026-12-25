@@ -39,6 +39,17 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             return Instance.WinHelper.OpenObjectHandle(this, Access).Handle;
         }
 
+        // The same for a handle that a system call gives out.
+        internal NTSTATUS InsertHandle(BinaryEmulator Instance, AccessMask Access, ulong HandlePtr, ObjectHandleFlags Flags)
+        {
+            if (Released)
+                return NTSTATUS.STATUS_INVALID_PARAMETER;
+
+            Name ??= $"{TypeName}_{Instance.WinHelper.GenerateAnonymousObjectId()}";
+            HandlesClosed = false;
+            return Instance.WinHelper.PublishNewHandle(HandlePtr, Instance.WinHelper.OpenObjectHandle(this, Access, Flags).Handle);
+        }
+
         internal bool IsReleased => Released;
 
         internal void Reference() => References++;
