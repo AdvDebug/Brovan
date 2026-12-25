@@ -534,7 +534,9 @@ namespace Brovan.Core.Emulation
     {
         // Table entries, CR3 and exits name an internal page by its physical address, everything else by its guest address.
         public const ulong PhysicalBase = 0x70_0000_0000UL;
-        public const ulong AddressBase = PhysicalBase;
+
+        // NT: the kernel half of the address space, which no guest pointer names.
+        public const ulong AddressBase = 0xFFFF_8000_0000_0000UL;
 
         // Internal pages grow up from the base, and guest kernel views start this far above it.
         public const ulong ViewWindowOffset = 0x4_0000_0000UL;
