@@ -84,7 +84,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             ulong OwnerHwnd = 0;
             if (!Child && ParentHwnd != Win32kMessageOnlyParent.HwndMessage)
             {
-                OwnerHwnd = Win32kHelper.GetTopLevelWindow(Instance, Instance.WinHelper.GetWindow(ParentHwnd))?.Hwnd ?? 0;
+                OwnerHwnd = Win32kHelper.GetTopLevelWindow(Instance, Instance.WinHelper.GetWindow(ParentHwnd)) is { Foreign: null } Owner ? Owner.Hwnd : 0;
                 ParentHwnd = 0;
             }
 

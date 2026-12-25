@@ -298,6 +298,12 @@ namespace Brovan.Core.Emulation.OS.Windows
                 case SessionOperation.ChangeWindow:
                     return RemoteWindowChange.Receive(Instance, Address, (WindowChangeKind)Argument, Input, Output, out Result, out OutputLength);
 
+                case SessionOperation.ShowFrame:
+                    return Instance.WinHelper == null ? NTSTATUS.STATUS_INVALID_HANDLE : Instance.WinHelper.ForeignFrames.Receive(Sender, Address, (long)Argument, Input);
+
+                case SessionOperation.FrameShown:
+                    return Instance.WinHelper == null ? NTSTATUS.STATUS_INVALID_HANDLE : Instance.WinHelper.ForeignFrames.FrameShown(Sender, Address, (long)Argument);
+
                 case SessionOperation.ReleaseTakenHandle:
                     Instance.WinHelper?.Taken.Release(Instance, Sender, Address);
                     return NTSTATUS.STATUS_SUCCESS;

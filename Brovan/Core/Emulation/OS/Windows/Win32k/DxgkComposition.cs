@@ -443,6 +443,14 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 MarkUndrawn(Present);
         }
 
+        // The window is on another surface now, and no present may follow.
+        internal static void ShowAgain(BinaryEmulator Instance, WinWindow Window)
+        {
+            if (Window.SwapChainSurface is DxgkCompositionSurface { ActiveBuffer: { Ended: false, NewestPresent: DxgkPresentPacket Present } Buffer } && Buffer.Window == Window.Hwnd
+                && !Instance.WinHelper.Composition.Compositor.HasTargets(Window.Hwnd))
+                TryHandToWindow(Instance, Window.Hwnd, Buffer.Realizations[Present.Index], Buffer.Scaling, 0, 0, BorrowFor: null, out _, out _);
+        }
+
         // NT: a present that passed the window check shows, even when its window went before it ran.
         internal static void MarkUndrawn(DxgkPresentPacket Present)
         {
@@ -458,8 +466,8 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         internal static bool TryHandToWindow(BinaryEmulator Instance, ulong Window, DxgkStorage[] Realization, uint Scaling, int SourceLeft, int SourceTop,
             DxgkPresentPacket BorrowFor, out GuiThreadManager.FrameSlot Slot, out long Serial)
         {
-            if (Realization.Length == 1 && Instance.WinHelper.GuiManager is GuiThreadManager Gui
-                && TryCreateFrame(Instance, Window, Realization[0], Scaling, SourceLeft, SourceTop, BorrowFor != null, out GdiPrimitive Frame))
+            WinWindow Shown = Realization.Length == 1 ? Instance.WinHelper.GetWindow(Window) : null;
+            if (Shown != null && Instance.WinHelper.CanShowFrames(Shown) && TryCreateFrame(Instance, Shown, Realization[0], Scaling, SourceLeft, SourceTop, BorrowFor != null, out GdiPrimitive Frame))
             {
                 DxgkProcess Process = Instance.WinHelper.DxgkProcess;
                 bool Borrows = Frame.Rows != IntPtr.Zero;
@@ -469,7 +477,8 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                     Process.BorrowedPresents++;
                 }
 
-                if (Gui.TrySubmitFrame(Window, Frame, out Slot, out Serial))
+                bool Taken = Instance.WinHelper.TrySubmitFrame(Shown, Frame, out Slot, out Serial, out bool ReadsRows);
+                if (Taken && ReadsRows == Borrows)
                 {
                     if (Borrows)
                     {
@@ -486,6 +495,9 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                     Realization[0].Release(Instance, Process);
                     Process.BorrowedPresents--;
                 }
+
+                if (Taken)
+                    return true;
             }
 
             Slot = UndrawnSlot;
@@ -597,14 +609,14 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             return false;
         }
 
-        private static bool TryCreateFrame(BinaryEmulator Instance, ulong Hwnd, DxgkStorage Block, uint Scaling, int SourceLeft, int SourceTop, bool Borrow,
+        private static bool TryCreateFrame(BinaryEmulator Instance, WinWindow Window, DxgkStorage Block, uint Scaling, int SourceLeft, int SourceTop, bool Borrow,
             out GdiPrimitive Frame)
         {
             Frame = default;
-            WinWindow Window = Instance.WinHelper.GetWindow(Hwnd);
+            ulong Hwnd = Window.Hwnd;
             int Width = (int)Block.Width;
             int Height = (int)Block.Height;
-            if (Window == null || !HasRows(Block))
+            if (!HasRows(Block))
                 return false;
 
             Win32kHelper.GetClientSize(Instance, Window, out int ClientWidth, out int ClientHeight);

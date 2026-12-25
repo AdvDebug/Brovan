@@ -1368,6 +1368,17 @@ namespace Brovan.Core.Emulation.OS.Windows
         internal static bool IsLaunchedLocked(in MemberIncarnation Member, uint SpawnToken)
             => SpawnToken != 0 && HasIncarnationLocked(Member, true) && _table.ReadUInt32(SlotOffset(Member.Slot) + SpawnTokenOffset) == SpawnToken;
 
+        // False when another process holds the session lock.
+        internal static bool TryRemoveLiving(HashSet<MemberIncarnation> Members)
+        {
+            using SessionLock Lock = TryAcquire();
+            if (!Lock.Held)
+                return false;
+
+            Members.RemoveWhere(static Member => HasMailboxLocked(Member));
+            return true;
+        }
+
         // The caller holds the session lock. True while the member can receive mailbox requests.
         internal static bool HasMailboxLocked(in MemberIncarnation Member)
             => HasIncarnationLocked(Member, false) && _table.ReadUInt64(FencesOffset + Member.Slot * FenceSize + MailboxEpochOffset) == Member.Epoch;

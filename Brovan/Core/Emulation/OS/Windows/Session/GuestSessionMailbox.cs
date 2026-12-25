@@ -62,6 +62,10 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         // The parent or the position of a window of the target, or a message for its queue (RemoteWindowChange).
         ChangeWindow = 47,
+
+        // A frame of a window of the caller for the process of its root, and that it is on the screen (ForeignFrames).
+        ShowFrame = 48,
+        FrameShown = 49,
     }
 
     internal enum MailboxOutcome

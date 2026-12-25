@@ -338,39 +338,28 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             if (Views.Count == 0 && Surfaces.Count == 0)
                 return;
 
-            List<View> EndedViews = null;
-            List<Surface> EndedSurfaces = null;
-            using (SessionLock Lock = GuestSession.TryAcquire())
+            HashSet<MemberIncarnation> Members = new();
+            foreach (View View in Views)
+                Members.Add(View.Drawer);
+            foreach (Surface Surface in Surfaces)
+                Members.Add(Surface.Owner.Incarnation);
+
+            if (!GuestSession.TryRemoveLiving(Members))
             {
-                if (!Lock.Held)
-                {
-                    SessionPump.Rescan();
-                    return;
-                }
-
-                foreach (View View in Views)
-                {
-                    if (!GuestSession.HasMailboxLocked(View.Drawer))
-                        (EndedViews ??= new List<View>()).Add(View);
-                }
-
-                foreach (Surface Surface in Surfaces)
-                {
-                    if (!GuestSession.HasMailboxLocked(Surface.Owner.Incarnation))
-                        (EndedSurfaces ??= new List<Surface>()).Add(Surface);
-                }
+                SessionPump.Rescan();
+                return;
             }
 
-            if (EndedViews != null)
+            for (int i = Views.Count - 1; i >= 0; i--)
             {
-                foreach (View View in EndedViews)
-                    RemoveView(Views.IndexOf(View));
+                if (Members.Contains(Views[i].Drawer))
+                    RemoveView(i);
             }
 
-            if (EndedSurfaces != null)
+            for (int i = Surfaces.Count - 1; i >= 0; i--)
             {
-                foreach (Surface Surface in EndedSurfaces)
-                    End(Instance, Surface);
+                if (Members.Contains(Surfaces[i].Owner.Incarnation))
+                    End(Instance, Surfaces[i]);
             }
         }
 

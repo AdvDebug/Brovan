@@ -3813,6 +3813,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         internal readonly PendingIoQueue PendingIo = new PendingIoQueue();
         internal readonly TakenHandles Taken = new TakenHandles();
         internal readonly ForeignWindows ForeignWindows = new();
+        internal readonly ForeignFrames ForeignFrames;
         internal readonly RemoteThreads RemoteThreads;
         private Mmcss MmcssState;
         internal Mmcss Mmcss => MmcssState ??= new Mmcss(this);
@@ -4143,6 +4144,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             HostJobs = new HostJobs(Emulator.WakeSignal);
             RemoteThreads = new RemoteThreads(Emulator);
             Hooks = new WindowHooks(Emulator);
+            ForeignFrames = new ForeignFrames(Emulator);
             Dde = new DdeInstances(Emulator);
             SyntheticVolumeGuid = Guid.NewGuid().ToString("D").ToLowerInvariant();
 
@@ -7038,6 +7040,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             if (ForeignParents.Count != 0 && ForeignParents.ContainsKey(Window.ParentHwnd))
                 SessionPump.Ring(SessionWindows.SlotOf(Window.ParentHwnd));
+            ForeignFrames.WindowPublished(Window.Hwnd);
         }
 
         // The own windows with a parent of another process, by that parent, the top one first. An own parent keeps its row itself.
@@ -7058,7 +7061,12 @@ namespace Brovan.Core.Emulation.OS.Windows
         // The own windows with a child of another process. They and all windows above them have the slots of the processes that own such children.
         private readonly HashSet<ulong> AdoptingParents = new();
         private readonly Dictionary<ulong, ulong> AdoptionSlots = new();
-        private readonly List<(ulong Parent, int Slot)> Adoptions = new();
+        private readonly List<(ulong Child, ulong Parent, int Slot)> Adoptions = new();
+
+        // What the parent's window shows of each foreign child.
+        private readonly record struct AdoptedPlace(ulong Parent, ulong Number, GdiClipRect Rect, bool Shown);
+
+        private Dictionary<ulong, AdoptedPlace> AdoptedPlaces = new();
         private ulong HeardOrder = ulong.MaxValue;
 
         private List<ulong> OwnChildrenOf(ulong ParentHwnd)
@@ -7079,8 +7087,12 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return;
 
             HearAdoptedChildren();
+            if (Adoptions.Count != 0 || AdoptedPlaces.Count != 0)
+                HearAdoptedPlaces();
             if (ForeignParents.Count != 0)
                 HearForeignParents();
+            ForeignFrames.HearRoots();
+            ForeignFrames.CheckPlaces(true);
         }
 
         private void HearAdoptedChildren()
@@ -7098,7 +7110,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             HashSet<ulong> Changed = new HashSet<ulong>(AdoptingParents);
             Dictionary<ulong, ulong> Before = new Dictionary<ulong, ulong>(AdoptionSlots);
             AdoptingParents.Clear();
-            foreach ((ulong ParentHwnd, int Slot) in Adoptions)
+            foreach ((_, ulong ParentHwnd, int Slot) in Adoptions)
             {
                 if (WinWindows.ContainsKey(ParentHwnd))
                 {
@@ -7128,7 +7140,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         private void FindAdoptionSlots()
         {
             AdoptionSlots.Clear();
-            foreach ((ulong ParentHwnd, int Slot) in Adoptions)
+            foreach ((_, ulong ParentHwnd, int Slot) in Adoptions)
             {
                 WinWindow Above = GetWindow(ParentHwnd);
                 for (int Depth = 0; Above != null && Slot >= 0 && Depth < MaxWindowNesting; Depth++)
@@ -7137,6 +7149,42 @@ namespace Brovan.Core.Emulation.OS.Windows
                     Above = GetWindow(Above.ParentHwnd);
                 }
             }
+        }
+
+        // A child that only moves or hides changes no order.
+        private void HearAdoptedPlaces()
+        {
+            bool Same = Adoptions.Count == AdoptedPlaces.Count;
+            foreach ((ulong Child, ulong ParentHwnd, _) in Adoptions)
+            {
+                Same = Same && AdoptedPlaces.TryGetValue(Child, out AdoptedPlace Known) && Known.Parent == ParentHwnd
+                    && Known.Number == GetSessionWindow(Child)?.Foreign?.Number;
+            }
+
+            if (Same)
+                return;
+
+            Dictionary<ulong, AdoptedPlace> Before = AdoptedPlaces;
+            AdoptedPlaces = new Dictionary<ulong, AdoptedPlace>();
+            WindowLayoutGeneration++;
+            foreach ((ulong Hwnd, ulong ParentHwnd, _) in Adoptions)
+            {
+                if (GetSessionWindow(Hwnd) is not { Foreign: not null } Child || GetWindow(ParentHwnd) == null)
+                    continue;
+
+                AdoptedPlace Now = new AdoptedPlace(ParentHwnd, Child.Foreign.Number, Win32kHelper.MakeRect(Child.X, Child.Y, Child.Width, Child.Height), Child.Visible);
+                AdoptedPlaces[Hwnd] = Now;
+                if (Before.Remove(Hwnd, out AdoptedPlace Old) && Old.Shown)
+                    Win32kHelper.InvalidateUncovered(Emulator, GetWindow(Old.Parent), Old.Rect, Now.Shown && Old.Parent == ParentHwnd ? Now.Rect : default);
+            }
+
+            foreach (AdoptedPlace Gone in Before.Values)
+            {
+                if (Gone.Shown)
+                    Win32kHelper.InvalidateUncovered(Emulator, GetWindow(Gone.Parent), Gone.Rect, default);
+            }
+
+            PresentChildSurfaces();
         }
 
         private void HearForeignParents()
@@ -7196,21 +7244,15 @@ namespace Brovan.Core.Emulation.OS.Windows
             RunWindowDestruction(Destruction);
         }
 
-        // Its root belongs to another process, so no host window of this one shows it.
-        internal bool HasForeignRoot(WinWindow Window)
+        // Its root belongs to another process, so no host window of this one shows it. Also when a parent is gone already.
+        internal bool HasForeignRoot(WinWindow Window) => ForeignParents.Count != 0 && Window != null && GetSessionRoot(Window) is not { Foreign: null };
+
+        internal WinWindow GetSessionRoot(WinWindow Window)
         {
-            if (ForeignParents.Count == 0)
-                return false;
-
             for (int Depth = 0; Window != null && Window.ParentHwnd != 0 && Depth < MaxWindowNesting; Depth++)
-            {
-                if (ForeignParents.ContainsKey(Window.ParentHwnd))
-                    return true;
+                Window = GetSessionWindow(Window.ParentHwnd);
 
-                Window = GetWindow(Window.ParentHwnd);
-            }
-
-            return false;
+            return Window;
         }
 
         internal bool HasForeignParents => ForeignParents.Count != 0;
@@ -8309,7 +8351,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             for (int Depth = 0; Depth < MaxWindowAncestorDepth; Depth++)
             {
-                if (!WinWindows.TryGetValue(Hwnd, out WinWindow Window))
+                if (GetSessionWindow(Hwnd) is not { } Window)
                     return;
 
                 if (Window.ParentHwnd == 0)
@@ -8332,7 +8374,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         public void GetWindowSurfaceOrigin(ulong Hwnd, out int OffsetX, out int OffsetY, out ulong Root)
         {
             GetSurfaceOrigin(Hwnd, out OffsetX, out OffsetY, out Root);
-            if (!WinWindows.TryGetValue(Hwnd, out WinWindow Window))
+            if (GetSessionWindow(Hwnd) is not { } Window)
                 return;
 
             Win32kHelper.GetFrameInsets(Emulator, Window, out int InsetLeft, out int InsetTop, out _, out _);
@@ -8362,6 +8404,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         }
 
         private int WindowLayoutGeneration;
+        internal int WindowLayout => Volatile.Read(ref WindowLayoutGeneration);
         private readonly Dictionary<ulong, WindowClipEntry> WindowClips = new();
         private readonly List<GdiClipRect> WindowClipScratch = new();
 
@@ -8374,8 +8417,9 @@ namespace Brovan.Core.Emulation.OS.Windows
         // NT: CalcVisRgn. Surface coordinates.
         public GdiClipRect[] GetWindowClip(ulong Hwnd)
         {
+            // Its owner changes a foreign window without a new generation here.
             if (!WinWindows.TryGetValue(Hwnd, out WinWindow Window))
-                return null;
+                return GetSessionWindow(Hwnd) is { } Foreign ? ComputeWindowClip(Foreign, true) : null;
 
             if (!WindowClips.TryGetValue(Hwnd, out WindowClipEntry Entry))
             {
@@ -8464,7 +8508,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 Win32kHelper.IntersectShape(Rects, Window.Shape, CurrentX, CurrentY);
                 for (int Depth = 0; Depth < MaxWindowAncestorDepth && Rects.Count != 0; Depth++)
                 {
-                    if (!WinWindows.TryGetValue(Current.ParentHwnd, out WinWindow Parent))
+                    if (GetSessionWindow(Current.ParentHwnd) is not { } Parent)
                         break;
 
                     if (!Parent.Visible)
@@ -8480,12 +8524,12 @@ namespace Brovan.Core.Emulation.OS.Windows
 
                     if ((Current.Style & Win32kHelper.WindowStyleClipSiblings) != 0)
                     {
-                        foreach (ulong SiblingHwnd in Parent.Children)
+                        foreach (ulong SiblingHwnd in SessionChildrenOf(Parent))
                         {
                             if (SiblingHwnd == Current.Hwnd)
                                 break;
 
-                            if (WinWindows.TryGetValue(SiblingHwnd, out WinWindow Sibling) && CoversVisibleRegion(Sibling))
+                            if (GetSessionWindow(SiblingHwnd) is { } Sibling && CoversVisibleRegion(Sibling))
                                 Win32kHelper.SubtractWindow(Rects, Sibling, ParentX + Sibling.X, ParentY + Sibling.Y);
                         }
                     }
@@ -8506,14 +8550,24 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             if (ClipChildren)
             {
-                foreach (ulong ChildHwnd in Window.Children)
+                foreach (ulong ChildHwnd in SessionChildrenOf(Window))
                 {
-                    if (WinWindows.TryGetValue(ChildHwnd, out WinWindow Child) && CoversVisibleRegion(Child))
+                    if (GetSessionWindow(ChildHwnd) is { } Child && CoversVisibleRegion(Child))
                         Win32kHelper.SubtractWindow(Rects, Child, OriginX + Child.X, OriginY + Child.Y);
                 }
             }
 
             return Rects.ToArray();
+        }
+
+        private List<ulong> SessionChildrenOf(WinWindow Parent)
+        {
+            if (Parent.Foreign == null && !HasMixedRow(Parent.Hwnd))
+                return Parent.Children;
+
+            List<ulong> Row = new();
+            GetSessionRow(Parent.Hwnd, Row);
+            return Row;
         }
 
         private void IntersectTopLevelShape(List<GdiClipRect> Rects, WinWindow Window)
@@ -8542,6 +8596,13 @@ namespace Brovan.Core.Emulation.OS.Windows
         // Surface coordinates.
         internal void GetDcDrawTarget(ulong Hwnd, ulong Hdc, out int OffsetX, out int OffsetY, out ulong Root, out GdiClipRect[] Clip)
         {
+            // Nothing of it is on a surface of this process.
+            if (ForeignParents.Count != 0 && HasForeignRoot(GetWindow(Hwnd)))
+            {
+                (OffsetX, OffsetY, Root, Clip) = (0, 0, Hwnd, Array.Empty<GdiClipRect>());
+                return;
+            }
+
             int SurfaceX;
             int SurfaceY;
             if (Win32kHelper.IsWindowDc(Emulator, Hdc))
@@ -8557,6 +8618,8 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             OffsetX = SurfaceX;
             OffsetY = SurfaceY;
+            if (ForeignFrames.HasIncoming && GetSessionWindow(Hwnd) is { } Painted)
+                Clip = ForeignFrames.CutFrames(Painted, Root, Clip);
 
             if (Hdc == 0)
                 return;
@@ -8650,6 +8713,45 @@ namespace Brovan.Core.Emulation.OS.Windows
         }
 
         internal GuiThreadManager GuiManager => DesktopDisplay as GuiThreadManager;
+
+        // Takes the pixels, whatever it returns. With ReadsRows the rows are read until the slot is consumed.
+        internal bool TrySubmitFrame(WinWindow Window, in GdiPrimitive Frame, out GuiThreadManager.FrameSlot Slot, out long Serial, out bool ReadsRows)
+        {
+            ReadsRows = false;
+            if (HasForeignRoot(Window))
+                return ForeignFrames.TrySubmit(Window, Frame, out Slot, out Serial);
+
+            if (GuiManager is GuiThreadManager Gui)
+            {
+                ReadsRows = Frame.Rows != IntPtr.Zero;
+                return Gui.TrySubmitFrame(Window.Hwnd, Frame, out Slot, out Serial);
+            }
+
+            if (Frame.PixelsPooled)
+                ArrayPool<uint>.Shared.Return(Frame.Pixels);
+            Slot = null;
+            Serial = 0;
+            return false;
+        }
+
+        // The pixels are at another place or gone, and the producers still have them.
+        internal void ShowFramesAgain(WinWindow Window)
+        {
+            Composition.Compositor.Redraw(Emulator, Win32kHelper.GetTopLevelWindow(Emulator, Window)?.Hwnd ?? 0);
+            ShowFlipsAgain(Window, 0);
+        }
+
+        private void ShowFlipsAgain(WinWindow Window, int Depth)
+        {
+            DxgkComposition.ShowAgain(Emulator, Window);
+            for (int i = 0; i < Window.Children.Count && Depth < MaxWindowNesting; i++)
+            {
+                if (GetWindow(Window.Children[i]) is { } Child)
+                    ShowFlipsAgain(Child, Depth + 1);
+            }
+        }
+
+        internal bool CanShowFrames(WinWindow Window) => GuiManager != null || HasForeignRoot(Window);
 
         internal GdiPrimitive CreateGdiBlit(ulong Hwnd, ulong Hdc, int Left, int Top, int Right, int Bottom, uint[] Pixels, bool Pooled,
             int SourceWidth, int SourceHeight, uint Rop)
@@ -10995,6 +11097,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         internal bool TryReparentWindow(WinWindow Window, ulong NewParentHwnd, out bool Busy)
         {
             ulong OldParentHwnd = Window.ParentHwnd;
+            bool WasElsewhere = HasForeignRoot(Window);
             bool WasTopLevel;
 
             // Another process can close the rest of a circle at the same moment. It writes the parent of its own window under the same lock.
@@ -11049,6 +11152,9 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             // The same parent again changes only the place among the siblings.
             ChangeWindowLayout(Window);
+            ForeignFrames.HearRoots();
+            if (WasElsewhere != HasForeignRoot(Window))
+                ShowFramesAgain(Window);
 
             if (Win32kHelper.GetTopLevelWindow(Emulator, Window) != Window)
                 Win32k.ReferencedNtObject.Hold(Emulator, ref Window.RedirectionSurface, null);
@@ -11084,6 +11190,37 @@ namespace Brovan.Core.Emulation.OS.Windows
                     return true;
 
                 Window = GetSessionWindow(Window.ParentHwnd);
+            }
+
+            return false;
+        }
+
+        // A window inside of Other lies above it.
+        internal bool IsWindowAbove(ulong Hwnd, ulong Other)
+        {
+            ulong Branch = Hwnd;
+            WinWindow Above = GetSessionWindow(Hwnd);
+            for (int Depth = 0; Above != null && Depth < MaxWindowNesting; Depth++)
+            {
+                if (Above.Hwnd == Other)
+                    return true;
+
+                // The first parent of both. The branch that comes first in its row is on top.
+                Above = GetSessionWindow(Above.ParentHwnd);
+                if (Above != null && Above.Hwnd != Other && IsWindowUnder(Above, Other))
+                {
+                    foreach (ulong Child in SessionChildrenOf(Above))
+                    {
+                        if (Child == Branch)
+                            return !IsWindowUnder(GetSessionWindow(Branch), Other);
+                        if (IsWindowUnder(GetSessionWindow(Child), Other))
+                            return false;
+                    }
+
+                    return false;
+                }
+
+                Branch = Above?.Hwnd ?? 0;
             }
 
             return false;
@@ -12477,6 +12614,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             ForgetThreadWindowContext(Hwnd);
             Win32kQueuePort.ForgetWindow(Emulator, Window);
             Composition.Compositor.WindowDestroyed(Emulator, Hwnd);
+            ForeignFrames.WindowDestroyed(Hwnd);
             (DesktopDisplay as GuiThreadManager)?.ReleaseFrameSlot(Hwnd);
             WinWindows.Remove(Hwnd);
 

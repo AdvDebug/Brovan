@@ -1748,9 +1748,40 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             InvalidateParentArea(Instance, Window, Invalid);
         }
 
+        // What a child of another process showed and does not show any more. Client coordinates of the parent.
+        internal static void InvalidateUncovered(BinaryEmulator Instance, WinWindow Parent, in GdiClipRect Old, in GdiClipRect Now)
+        {
+            List<GdiClipRect> Invalid = GetState(Instance).RedrawArea;
+            Invalid.Clear();
+            if (!IsEmpty(Old))
+                Invalid.Add(Old);
+
+            SubtractRect(Invalid, Now);
+            InvalidateInParent(Instance, Parent, Invalid);
+        }
+
+        // Coordinates of the surface of a top-level window.
+        internal static void InvalidateSurface(BinaryEmulator Instance, WinWindow TopLevel, IReadOnlyList<GdiClipRect> Area)
+        {
+            if (TopLevel == null || Area.Count == 0)
+                return;
+
+            GetContentInsets(Instance, TopLevel, out int Left, out int Top, out _, out _);
+            List<GdiClipRect> Invalid = GetState(Instance).RedrawArea;
+            Invalid.Clear();
+            foreach (GdiClipRect Rect in Area)
+                Invalid.Add(ShiftRect(Rect, -Left, -Top));
+
+            InvalidateInParent(Instance, TopLevel, Invalid);
+        }
+
         private static void InvalidateParentArea(BinaryEmulator Instance, WinWindow Window, List<GdiClipRect> Area)
         {
-            WinWindow Parent = Window.ParentHwnd != 0 ? Instance.WinHelper.GetWindow(Window.ParentHwnd) : null;
+            InvalidateInParent(Instance, Window.ParentHwnd != 0 ? Instance.WinHelper.GetWindow(Window.ParentHwnd) : null, Area);
+        }
+
+        private static void InvalidateInParent(BinaryEmulator Instance, WinWindow Parent, List<GdiClipRect> Area)
+        {
             if (Parent == null || Parent.Destroyed || !Parent.Visible || Area.Count == 0)
                 return;
 
@@ -9334,7 +9365,10 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
             // The erase took the compositor's frames too.
             if (Present)
+            {
                 Instance.WinHelper.Composition.Compositor.RedrawAll(Instance);
+                Instance.WinHelper.ForeignFrames.Redraw(0);
+            }
 
             while (HostEventQueue.TryTakeRepaint(out ulong RepaintWindow))
             {
@@ -9343,6 +9377,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 {
                     InvalidateWholeWindow(Instance, Repainted);
                     Instance.WinHelper.Composition.Compositor.Redraw(Instance, RepaintWindow);
+                    Instance.WinHelper.ForeignFrames.Redraw(RepaintWindow);
                     Present = true;
                 }
             }
@@ -12366,7 +12401,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         internal static WinWindow GetTopLevelWindow(BinaryEmulator Instance, WinWindow Window)
         {
             for (int Depth = 0; Window != null && IsChild(Window) && Depth < MaxWindowTreeDepth; Depth++)
-                Window = Instance.WinHelper.GetWindow(Window.ParentHwnd);
+                Window = Instance.WinHelper.GetSessionWindow(Window.ParentHwnd);
 
             return Window;
         }

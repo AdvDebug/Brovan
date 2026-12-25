@@ -398,14 +398,14 @@ namespace Brovan.Core.Emulation.OS.Windows
         internal int SlotOf(ulong Hwnd)
             => Table.TryFindOwner((ushort)Hwnd / UserHandles.BlockIndexes, out _, out MemberIncarnation Owner, out _) ? Owner.Slot : -1;
 
-        // The windows of other processes whose parent is or was of this one, each as that parent and the slot of the process.
-        internal void AddAdoptions(List<(ulong Parent, int Slot)> Into)
+        // The windows of other processes whose parent is or was of this one, each with that parent and the slot of its process.
+        internal void AddAdoptions(List<(ulong Child, ulong Parent, int Slot)> Into)
         {
             Refresh();
             foreach (Place Each in Places)
             {
                 if (Each.Parent != 0 && Table.IsOwn((ushort)Each.Parent / UserHandles.BlockIndexes))
-                    Into.Add((Each.Parent, SlotOf(Each.At.Hwnd)));
+                    Into.Add((Each.At.Hwnd, Each.Parent, SlotOf(Each.At.Hwnd)));
             }
         }
 

@@ -85,6 +85,8 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
         internal bool HasTarget(ulong Hwnd, uint Slot) => Windows.TryGetValue(Hwnd, out WindowState Window) && Window.Targets[Slot] != null;
 
+        internal bool HasTargets(ulong Hwnd) => Windows.TryGetValue(Hwnd, out WindowState Window) && Window.HasTargets;
+
         internal void AttachTarget(BinaryEmulator Instance, ulong Hwnd, uint Slot, CompositionSharedVisual Visual)
         {
             ref WindowState Window = ref CollectionsMarshal.GetValueRefOrAddDefault(Windows, Hwnd, out _);
@@ -579,8 +581,8 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         private static WinWindow GetComposedWindow(BinaryEmulator Instance, ulong Hwnd)
         {
             WinWindow Target = Instance.WinHelper.GetWindow(Hwnd);
-            return Target != null && !Target.Destroyed && Instance.WinHelper.GuiManager != null &&
-                   Win32kHelper.GetTopLevelWindow(Instance, Target) is WinWindow TopLevel && !Win32kHelper.HasRedirectionBitmap(TopLevel)
+            return Target != null && !Target.Destroyed && Win32kHelper.GetTopLevelWindow(Instance, Target) is WinWindow TopLevel &&
+                   (TopLevel.Foreign != null || Instance.WinHelper.GuiManager != null) && !Win32kHelper.HasRedirectionBitmap(TopLevel)
                 ? Target
                 : null;
         }
@@ -861,7 +863,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             CompositorFrame Rastered = Raster.Result;
             WinWindow Target = Instance.WinHelper.GetWindow(Hwnd);
             CompositorDisplayList List = Window.List;
-            if (!Window.HasTargets || Target == null || Target.Destroyed || Instance.WinHelper.GuiManager is not GuiThreadManager Gui)
+            if (!Window.HasTargets || Target == null || Target.Destroyed)
             {
                 Rastered.Return();
                 FrameDone(Instance, Window);
@@ -870,7 +872,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
             GdiPrimitive Frame = Instance.WinHelper.CreateGdiBlit(Hwnd, Hdc: 0, Left: 0, Top: 0, List.Width, List.Height, Rastered.Pixels, Rastered.Pooled,
                 List.Width, List.Height, Win32kHelper.SrcCopyRop);
-            if (!Gui.TrySubmitFrame(Hwnd, Frame, out Window.Slot, out Window.Serial))
+            if (!Instance.WinHelper.TrySubmitFrame(Target, Frame, out Window.Slot, out Window.Serial, out _))
             {
                 FrameDone(Instance, Window);
                 return;

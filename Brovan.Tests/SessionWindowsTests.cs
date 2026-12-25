@@ -285,9 +285,9 @@ namespace Brovan.Tests
 
         private static string AdoptionsOf(Member Reader)
         {
-            List<(ulong Parent, int Slot)> Adoptions = new();
+            List<(ulong Child, ulong Parent, int Slot)> Adoptions = new();
             Reader.Windows.AddAdoptions(Adoptions);
-            return string.Join(' ', Adoptions.Select(Each => $"{Each.Parent:X}:{Each.Slot}"));
+            return string.Join(' ', Adoptions.Select(Each => $"{Each.Child:X} in {Each.Parent:X} of {Each.Slot}"));
         }
 
         [Fact]
@@ -305,7 +305,7 @@ namespace Brovan.Tests
 
             Child.ParentHwnd = Parent.Hwnd;
             Second.Publish(Child);
-            Assert.Equal($"{Parent.Hwnd:X}:1", AdoptionsOf(First));
+            Assert.Equal($"{Child.Hwnd:X} in {Parent.Hwnd:X} of 1", AdoptionsOf(First));
             Assert.Equal("", AdoptionsOf(Second));
             Assert.Equal("", AdoptionsOf(Reader));
 
@@ -313,7 +313,7 @@ namespace Brovan.Tests
             First.Windows.Remove((ushort)Parent.Hwnd);
             First.Table.Clear((ushort)Parent.Hwnd);
             Assert.True(Second.Windows.IsGone(Parent.Hwnd));
-            Assert.Equal($"{Parent.Hwnd:X}:1", AdoptionsOf(First));
+            Assert.Equal($"{Child.Hwnd:X} in {Parent.Hwnd:X} of 1", AdoptionsOf(First));
 
             Ended.Add(2UL << 32 | 1);
             Assert.Equal("", AdoptionsOf(First));

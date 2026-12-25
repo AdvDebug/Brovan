@@ -35,7 +35,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 return Fail(Instance, NTSTATUS.STATUS_INVALID_INFO_CLASS);
 
             WinWindow TopLevel = Win32kHelper.GetTopLevelWindow(Instance, Window);
-            if (TopLevel == null || !Win32kHelper.IsRedirected(TopLevel))
+            if (TopLevel is not { Foreign: null } || !Win32kHelper.IsRedirected(TopLevel))
                 return Fail(Instance, NTSTATUS.STATUS_INVALID_PARAMETER);
 
             Span<byte> Size = stackalloc byte[sizeof(uint)];
