@@ -41,6 +41,9 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         private readonly Dictionary<DxgkCompositionSurface, FlipInput> Inputs = new();
         private bool InputsToFill;
 
+        // The surfaces that the walk of the window being built meets.
+        private HashSet<DxgkCompositionSurface> Met = new();
+
         private static readonly List<DxgkDirtyRect> WholeSurface = new() { new DxgkDirtyRect(0, 0, int.MaxValue, int.MaxValue) };
 
         internal bool HasWork { get; private set; }
@@ -52,6 +55,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
             internal DxgkCompositionSurface BaseSurface;
             internal uint BaseScaling;
+            internal HashSet<DxgkCompositionSurface> Content = new();
             internal readonly List<DxgkPresentPacket> FramePresents = new();
             internal CompositorDisplayList List;
             internal Task<CompositorFrame> Raster;
@@ -64,10 +68,11 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
             internal bool InFlight => Raster != null || Slot != null;
 
-            internal bool Names(DxgkCompositionSurface Surface) => BaseSurface == Surface;
+            internal bool Names(DxgkCompositionSurface Surface) => BaseSurface == Surface || Content.Contains(Surface);
 
             internal void Unname(DxgkCompositionSurface Surface)
             {
+                Content.Remove(Surface);
                 if (BaseSurface == Surface)
                     BaseSurface = null;
             }
@@ -127,7 +132,10 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             MarkDirty(Instance, Window);
             Visual.Unreference(Instance);
             if (!Window.HasTargets)
+            {
                 EndBase(Instance, Window);
+                TakeMetNames(Instance, Window);
+            }
 
             return true;
         }
@@ -155,6 +163,50 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             return true;
         }
 
+        // The present of a swapchain without a window.
+        internal bool TryTakeContent(BinaryEmulator Instance, DxgkPresentPacket Present)
+        {
+            DxgkCompositionSurface Surface = Present.Buffer.Surface;
+            if (!MarkNaming(Instance, Surface))
+                return false;
+
+            TakeNewest(Surface, Present).Waiting.Add(Present);
+            return true;
+        }
+
+        private bool MarkNaming(BinaryEmulator Instance, DxgkCompositionSurface Surface)
+        {
+            bool Named = false;
+            foreach (WindowState Window in Windows.Values)
+            {
+                if (!Window.Names(Surface))
+                    continue;
+
+                Named = true;
+                MarkDirty(Instance, Window);
+            }
+
+            return Named;
+        }
+
+        private void TakeMetNames(BinaryEmulator Instance, WindowState Window)
+        {
+            (Window.Content, Met) = (Met, Window.Content);
+            foreach (DxgkCompositionSurface Surface in Window.Content)
+            {
+                if (!Inputs.ContainsKey(Surface) && Surface.ActiveBuffer is { Window: 0, NewestPresent: DxgkPresentPacket Present })
+                    TakeNewest(Surface, Present);
+            }
+
+            foreach (DxgkCompositionSurface Surface in Met)
+            {
+                if (!Window.Content.Contains(Surface))
+                    NameGone(Instance, Surface);
+            }
+
+            Met.Clear();
+        }
+
         // Given back, the window shows the newest present alone, as DWM shows the swapchain once the targets are gone.
         private void EndBase(BinaryEmulator Instance, WindowState Window)
         {
@@ -179,12 +231,30 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
         private void NameGone(BinaryEmulator Instance, DxgkCompositionSurface Surface)
         {
-            if (Surface == null || IsNamed(Surface) || !Inputs.TryGetValue(Surface, out FlipInput Input))
+            RetireUndrawable(Instance, Surface);
+            if (Surface == null || IsNamed(Surface) || !Inputs.ContainsKey(Surface))
                 return;
 
-            MarkUndrawn(Instance, Input.Waiting);
             ForgetSurface(Surface);
             Instance.WakeSignal.Bump();
+        }
+
+        // What DWM does with a present that no window can draw is not verified. It retires here.
+        private void RetireUndrawable(BinaryEmulator Instance, DxgkCompositionSurface Surface)
+        {
+            if (GetInput(Surface) is not { Waiting.Count: > 0 } Input)
+                return;
+
+            foreach ((ulong Hwnd, WindowState Window) in Windows)
+            {
+                if (!Window.Names(Surface) || !CanDraw(Instance, Hwnd, Window, out _, out _))
+                    continue;
+
+                MarkDirty(Instance, Window);
+                return;
+            }
+
+            MarkUndrawn(Instance, Input.Waiting);
         }
 
         private FlipInput GetInput(DxgkCompositionSurface Surface) => Surface != null && Inputs.TryGetValue(Surface, out FlipInput Input) ? Input : null;
@@ -216,6 +286,9 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 return;
 
             NameGone(Instance, Window.BaseSurface);
+            foreach (DxgkCompositionSurface Surface in Window.Content)
+                NameGone(Instance, Surface);
+
             MarkUndrawn(Instance, Window.FramePresents);
             Discard(Window);
             ReleaseTargets(Instance, Window);
@@ -386,7 +459,6 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
             FillInputs(Instance);
 
-            bool InFlight = false;
             foreach ((ulong Hwnd, WindowState Window) in Windows)
             {
                 if (Window.Raster is { IsCompleted: true })
@@ -395,31 +467,75 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 if (Window.Slot != null && Window.Slot.HasConsumed(Window.Serial))
                     FrameDone(Instance, Window);
 
-                if (!Window.InFlight && Window.Dirty)
+                // Else two busy windows take turns with the old copy, and the new present is never copied.
+                if (!Window.InFlight && Window.Dirty && !AwaitsCopy(Window))
                     Build(Instance, Hwnd, Window);
-
-                InFlight |= Window.InFlight;
             }
 
-            HasWork = InFlight;
-            if (!InFlight)
+            // One window can dirty another one that had its turn.
+            bool InFlight = false;
+            bool Waits = InputsToFill;
+            foreach (WindowState Window in Windows.Values)
+            {
+                InFlight |= Window.InFlight;
+                Waits |= Window.Dirty && !Window.InFlight;
+            }
+
+            HasWork = InFlight || Waits;
+            if (!HasWork)
                 Process.ConfirmAll();
+            else if (Waits && !IsRastering)
+                Instance.WakeSignal.Bump();
+        }
+
+        private bool AwaitsCopy(WindowState Window)
+        {
+            if (!InputsToFill)
+                return false;
+
+            foreach ((DxgkCompositionSurface Surface, FlipInput Input) in Inputs)
+            {
+                if (Input.Uncopied != null && Window.Names(Surface))
+                    return true;
+            }
+
+            return false;
+        }
+
+        private bool CanDraw(BinaryEmulator Instance, ulong Hwnd, WindowState Window, out int Width, out int Height)
+        {
+            Width = 0;
+            Height = 0;
+            if (!Window.HasTargets || Volatile.Read(ref Ended) != 0 || GetComposedWindow(Instance, Hwnd) is not WinWindow Target)
+                return false;
+
+            Win32kHelper.GetClientSize(Instance, Target, out Width, out Height);
+            return Win32kHelper.IsBlitExtentValid(Width, Height);
+        }
+
+        private void RetireUndrawable(BinaryEmulator Instance, WindowState Window)
+        {
+            RetireUndrawable(Instance, Window.BaseSurface);
+            foreach (DxgkCompositionSurface Surface in Window.Content)
+                RetireUndrawable(Instance, Surface);
+        }
+
+        private void CarryPresents(WindowState Window, DxgkCompositionSurface Surface)
+        {
+            if (GetInput(Surface) is not { Uncopied: null } Input)
+                return;
+
+            Window.FramePresents.AddRange(Input.Waiting);
+            Input.Waiting.Clear();
         }
 
         // Only windows without a redirection surface are drawn, because DWM's redirected content is not modeled.
         private void Build(BinaryEmulator Instance, ulong Hwnd, WindowState Window)
         {
             Window.Dirty = false;
-            WinWindow Target = Window.HasTargets ? GetComposedWindow(Instance, Hwnd) : null;
-            int Width = 0;
-            int Height = 0;
-            if (Target != null)
-                Win32kHelper.GetClientSize(Instance, Target, out Width, out Height);
-
-            FlipInput Input = GetInput(Window.BaseSurface);
-            if (Target == null || !Win32kHelper.IsBlitExtentValid(Width, Height))
+            if (!CanDraw(Instance, Hwnd, Window, out int Width, out int Height))
             {
-                MarkUndrawn(Instance, Input?.Waiting);
+                RetireUndrawable(Instance, Window);
                 return;
             }
 
@@ -437,18 +553,23 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 Walk(Shared?.Committed?.Reference(CompositionProperty.VisualTargetRoot), 0f, 0f, 1f, 0, List);
             }
 
-            Task<CompositorFrame> Raster = StartRaster(Instance, List);
-            if (Raster == null)
+            TakeMetNames(Instance, Window);
+            if (AwaitsCopy(Window))
             {
-                MarkUndrawn(Instance, Input?.Waiting);
+                Window.Dirty = true;
                 return;
             }
 
-            if (Input is { Uncopied: null })
+            Task<CompositorFrame> Raster = StartRaster(Instance, List);
+            if (Raster == null)
             {
-                Window.FramePresents.AddRange(Input.Waiting);
-                Input.Waiting.Clear();
+                RetireUndrawable(Instance, Window);
+                return;
             }
+
+            CarryPresents(Window, Window.BaseSurface);
+            foreach (DxgkCompositionSurface Surface in Window.Content)
+                CarryPresents(Window, Surface);
 
             Window.List = List;
             Process.SnapshotBatches(Window.Batches);
@@ -567,11 +688,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 if (!Present.Buffer.Ended)
                     FillFromRealization(Instance, Surface, Present.Buffer.Realizations[Present.Index], WholeSurface);
 
-                foreach (WindowState Window in Windows.Values)
-                {
-                    if (Window.BaseSurface == Surface)
-                        MarkDirty(Instance, Window);
-                }
+                MarkNaming(Instance, Surface);
             }
         }
 
@@ -692,7 +809,11 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             Source = default;
             if (!Process.HasName(CompositionName.SurfaceBrushSourceRect) ||
                 Brush.Reference(CompositionProperty.SurfaceBrushSurface) is not { Class: CompositionClass.CompositionSurfaceBitmap } Bitmap ||
-                Bitmap.Held is not DxgkCompositionSurface Surface || !Surfaces.TryGetValue(Surface, out Copy))
+                Bitmap.Held is not DxgkCompositionSurface Surface)
+                return false;
+
+            Met.Add(Surface);
+            if (!Surfaces.TryGetValue(Surface, out Copy))
                 return false;
 
             Source = new DxgkDirtyRect(0, 0, Copy.Width, Copy.Height);

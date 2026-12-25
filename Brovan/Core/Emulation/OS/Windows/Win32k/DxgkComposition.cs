@@ -402,9 +402,19 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 return false;
 
             // A present that is not drawn shows after the presents before it, which keeps the statistics in order.
-            bool Undrawn = !Instance.WinHelper.Composition.Compositor.TryTakeBase(Instance, Present) &&
-                           !TryHandToWindow(Instance, Buffer.Window, Buffer.Realizations[Present.Index], Buffer.Scaling, 0, 0, BorrowerOf(Present),
-                               out Present.Slot, out Present.Serial);
+            Compositor Compositor = Instance.WinHelper.Composition.Compositor;
+            bool Undrawn;
+            if (Buffer.Window != 0)
+            {
+                Undrawn = !Compositor.TryTakeBase(Instance, Present) && !TryHandToWindow(Instance, Buffer.Window, Buffer.Realizations[Present.Index],
+                    Buffer.Scaling, 0, 0, BorrowerOf(Present), out Present.Slot, out Present.Serial);
+            }
+            else
+            {
+                Undrawn = !Compositor.TryTakeContent(Instance, Present);
+                if (Undrawn)
+                    MarkUndrawn(Present);
+            }
 
             Buffer.Pending.Enqueue(Present);
             Buffer.NewestPresent = Present;

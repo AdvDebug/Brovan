@@ -90,14 +90,11 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             if (Buffer == null)
                 return NTSTATUS.STATUS_GRAPHICS_PRESENT_BUFFER_NOT_BOUND;
 
-            if (Buffer.Window == 0)
-                return Instance.WinUnimplemented;
-
             ulong FenceValue = BinaryPrimitives.ReadUInt64LittleEndian(Flip.Slice(OffsetFenceValue));
             int PresentLimitReleases = BinaryPrimitives.ReadUInt64LittleEndian(Flip.Slice(OffsetPresentLimitId)) != 0 ? 1 : 0;
 
             // NT completes the token as skipped when the bound window is gone.
-            if (Instance.WinHelper.GetWindow(Buffer.Window) == null)
+            if (Buffer.Window != 0 && Instance.WinHelper.GetWindow(Buffer.Window) == null)
             {
                 Buffer.Skip(Instance, FenceValue, PresentLimitReleases);
                 return NTSTATUS.STATUS_GRAPHICS_PRESENT_INVALID_WINDOW;
