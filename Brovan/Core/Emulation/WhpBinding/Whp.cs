@@ -684,6 +684,7 @@ namespace Brovan.Core.Emulation
             {
                 if (!TryPlaceBacking(address, size, out IntPtr backing, out IntPtr host))
                 {
+                    _paging.MapFailed(address, size);
                     _error = WhpErrors.NoMemory;
                     return false;
                 }
@@ -737,6 +738,7 @@ namespace Brovan.Core.Emulation
                     if (accessRemoved)
                         _gate.ShootDownGuestTlbs();
                     RebuildMappings();
+                    _paging.MapFailed(address, size);
                     _error = WhpErrors.NoMemory;
                     return false;
                 }

@@ -13,6 +13,7 @@ namespace Brovan.Tests
         {
             internal readonly GuestPageMap Pages = InternalPages.CreateMap(InternalPages.PhysicalBase);
             private readonly List<IntPtr> Memory = new List<IntPtr>();
+            internal readonly List<int> Deferred = new List<int>();
 
             public ulong AllocateTablePages(int Count)
             {
@@ -31,7 +32,7 @@ namespace Brovan.Tests
 
             public bool UnmapWindow(ulong Window) => true;
 
-            public void DeferPlaces(List<int> Places) { }
+            public void DeferPlaces(List<int> Places) => Deferred.AddRange(Places);
 
             public void Dispose()
             {
@@ -96,6 +97,27 @@ namespace Brovan.Tests
             ulong[] Written = new ulong[1];
             Assert.Equal(WriteWatchStatus.Ok, Paging.QueryWrites(Page, 1, Written));
             Assert.Equal(1UL, Written[0]);
+        }
+
+        [Fact]
+        public void AFailedMapDoesNotKeepItsPlaces()
+        {
+            const ulong Window = GuestAddressPlaces.WindowSize;
+            const ulong Far = 0x7F0000000000;
+            using Tables Backend = new Tables();
+            GuestPaging Paging = new GuestPaging(Backend, null!, Backend.Pages);
+
+            Assert.True(Paging.TryPlace(Far, GuestAddressPlaces.PoolWindows * Window));
+            Assert.False(Paging.TryPlace(Far - Window, Window));
+
+            // The range starts below the first window that needs a place.
+            Paging.MapFailed(GuestAddressPlaces.DirectEnd - Window, 2 * Window);
+            Paging.TryPlace(Far - Window, Window);
+            foreach (int Place in Backend.Deferred)
+                Paging.FreePlace(Place);
+
+            Assert.Equal(GuestAddressPlaces.PoolWindows, Backend.Deferred.Count);
+            Assert.True(Paging.TryPlace(Far - Window, Window));
         }
     }
 }

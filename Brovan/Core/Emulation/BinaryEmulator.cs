@@ -2258,39 +2258,52 @@ namespace Brovan.Core.Emulation
         {
             using RankedLock.Scope AddressHold = AddressSpace.Hold();
             ulong AlignedSize = AlignToPageSize(Size);
-            ulong SearchFrom = BaseAddress;
-            while (TryFindFreeBaseAddress(AlignedSize, PageSize, SearchFrom, MaxAddress, out ulong CurrentAddress))
+            if (!TryMapAnywhere(AlignedSize, Protection, out ulong CurrentAddress))
             {
-                if (_emulator.MapMemory(CurrentAddress, AlignedSize, Protection))
-                {
-                    ConsumeFreedMemoryRange(CurrentAddress, AlignedSize);
-
-                    MemoryRegion Region = new MemoryRegion()
-                    {
-                        BaseAddress = CurrentAddress,
-                        Size = Size,
-                        AllocationBase = CurrentAddress,
-                        InitialProtections = Protection,
-                        Protections = Protection,
-                    };
-
-                    if (Size < AlignedSize)
-                    {
-                        Region.PoisonedMemory = (CurrentAddress + Size, CurrentAddress + AlignedSize);
-                    }
-
-                    AddMemoryRegion(Region);
-                    if (Debug)
-                        TriggerDebugMessage($"memory: mapped unique base=0x{CurrentAddress:X} size=0x{Size:X} aligned=0x{AlignedSize:X} prot={Protection}");
-                    return CurrentAddress;
-                }
-
-                SearchFrom = CurrentAddress + AlignedSize;
+                if (Debug)
+                    TriggerDebugMessage($"memory: unique map failed size=0x{AlignedSize:X} prot={Protection}");
+                return 0;
             }
 
+            ConsumeFreedMemoryRange(CurrentAddress, AlignedSize);
+
+            MemoryRegion Region = new MemoryRegion()
+            {
+                BaseAddress = CurrentAddress,
+                Size = Size,
+                AllocationBase = CurrentAddress,
+                InitialProtections = Protection,
+                Protections = Protection,
+            };
+
+            if (Size < AlignedSize)
+            {
+                Region.PoisonedMemory = (CurrentAddress + Size, CurrentAddress + AlignedSize);
+            }
+
+            AddMemoryRegion(Region);
             if (Debug)
-                TriggerDebugMessage($"memory: unique map failed size=0x{AlignedSize:X} prot={Protection}");
-            return 0;
+                TriggerDebugMessage($"memory: mapped unique base=0x{CurrentAddress:X} size=0x{Size:X} aligned=0x{AlignedSize:X} prot={Protection}");
+            return CurrentAddress;
+        }
+
+        // Without host memory every further address fails too.
+        internal bool TryMapAnywhere(ulong AlignedSize, MemoryProtection Protection, out ulong Address)
+        {
+            ulong SearchFrom = BaseAddress;
+            while (TryFindFreeBaseAddress(AlignedSize, PageSize, SearchFrom, MaxAddress, out Address))
+            {
+                if (_emulator.MapMemory(Address, AlignedSize, Protection))
+                    return true;
+
+                if (_emulator.GetLastError() == BackendError.OutOfMemory)
+                    break;
+
+                SearchFrom = Address + AlignedSize;
+            }
+
+            Address = 0;
+            return false;
         }
 
         /// <summary>

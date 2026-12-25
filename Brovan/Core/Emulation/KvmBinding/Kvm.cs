@@ -130,6 +130,9 @@ namespace Brovan.Core.Emulation
             public IntPtr DebugFrameHost;
 
             public bool MmioCompletionPending;
+
+            // The access that KVM has not finished. KVM can report its next part at a later entry, under the same physical address.
+            public ulong MmioAddress;
             public bool FaultRegistersSaved;
             public LinuxKvmRegisters FaultRegisters;
 
@@ -445,6 +448,7 @@ namespace Brovan.Core.Emulation
                 {
                     if (!TryAllocateGuestBacking(address, size, out backing, out bool hugePages))
                     {
+                        _paging.MapFailed(address, size);
                         _error = KvmErrors.NoMemory;
                         return false;
                     }
@@ -497,6 +501,7 @@ namespace Brovan.Core.Emulation
                         if (accessRemoved)
                             _gate.ShootDownGuestTlbs();
                         RebuildAndShowMappedPages(address, guest);
+                        _paging.MapFailed(address, size);
                         _error = KvmErrors.NoMemory;
                         return false;
                     }
@@ -1341,6 +1346,8 @@ namespace Brovan.Core.Emulation
                     if (vp.MmioCompletionPending)
                     {
                         vp.MmioCompletionPending = false;
+                        if (rc < 0 || run.ExitReason != KvmConstants.ExitMmio)
+                            Volatile.Write(ref vp.MmioAddress, 0);
                         if (vp.FaultRegistersSaved && (rc < 0 || run.ExitReason != KvmConstants.ExitMmio))
                         {
                             vp.FaultRegistersSaved = false;
@@ -2651,6 +2658,8 @@ namespace Brovan.Core.Emulation
         }
 
 
+        private const ulong MaxAccessBytes = 64;
+
         // Each far window can need slots of its own, so far memory is refused before the slots run out.
         private bool TryPlace(ulong address, ulong size)
             => GuestAddressPlaces.IsDirect(address, size) || (HasSlotHeadroom && _paging.TryPlace(address, size));
@@ -2663,6 +2672,12 @@ namespace Brovan.Core.Emulation
                 ulong start = _activeSlotStarts[i];
                 if (start >= end) break;
                 if (start + _activeSlots[start].Size > window) return true;
+            }
+
+            foreach (GuestProcessor processor in _pool.Snapshot)
+            {
+                ulong open = Volatile.Read(ref ((VirtualProcessor)processor).MmioAddress);
+                if (open != 0 && open + MaxAccessBytes > window && open < end + MaxAccessBytes) return true;
             }
             return false;
         }
@@ -3513,6 +3528,7 @@ namespace Brovan.Core.Emulation
                 return true;
             }
 
+            Volatile.Write(ref vp.MmioAddress, address);
             uint len = mmio.Len;
             byte isWrite = mmio.IsWrite;
 

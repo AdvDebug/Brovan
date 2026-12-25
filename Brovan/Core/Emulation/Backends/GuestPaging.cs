@@ -167,6 +167,9 @@ namespace Brovan.Core.Emulation
 
         public void WindowMayBeEmpty(ulong address) => _places.WindowMayBeEmpty(address);
 
+        // The places that TryPlace gave to the range stay with their windows until places run low.
+        public void MapFailed(ulong address, ulong size) => WindowMayBeEmpty(address + size - 1);
+
         // The hypervisor refused to unmap the range, so its places stay with their windows.
         public void PinPlaces(ulong address, ulong size)
         {

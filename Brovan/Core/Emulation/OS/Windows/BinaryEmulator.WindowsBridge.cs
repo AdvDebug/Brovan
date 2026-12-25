@@ -3417,42 +3417,34 @@ namespace Brovan.Core.Emulation
         {
             using RankedLock.Scope AddressHold = AddressSpace.Hold();
             ulong AlignedSize = AlignToPageSize(Size);
-            ulong SearchFrom = BaseAddress;
-            while (TryFindFreeBaseAddress(AlignedSize, PageSize, SearchFrom, MaxAddress, out ulong CurrentAddress))
+            if (!TryMapAnywhere(AlignedSize, GetGuardedHostProtection(Protection, Special), out ulong CurrentAddress))
+                return 0;
+
+            ConsumeFreedMemoryRange(CurrentAddress, AlignedSize);
+
+            uint WinProtect = WinSysHelper.ToWinProtect(Protection);
+
+            MemoryRegion Region = new MemoryRegion
             {
-                if (_emulator.MapMemory(CurrentAddress, AlignedSize, GetGuardedHostProtection(Protection, Special)))
-                {
-                    ConsumeFreedMemoryRange(CurrentAddress, AlignedSize);
+                BaseAddress = CurrentAddress,
+                Size = Size,
+                RequestedSize = Size,
+                AllocationBase = CurrentAddress,
+                AllocationProtect = WinProtect,
+                Protect = WinProtect,
+                IsReserved = true,
+                IsCommitted = true,
+                InitialProtections = Protection,
+                Protections = Protection,
+                SpecialProtections = Special,
+                Flags = Flags
+            };
 
-                    uint WinProtect = WinSysHelper.ToWinProtect(Protection);
+            if (Size < AlignedSize)
+                Region.PoisonedMemory = (CurrentAddress + Size, CurrentAddress + AlignedSize);
 
-                    MemoryRegion Region = new MemoryRegion
-                    {
-                        BaseAddress = CurrentAddress,
-                        Size = Size,
-                        RequestedSize = Size,
-                        AllocationBase = CurrentAddress,
-                        AllocationProtect = WinProtect,
-                        Protect = WinProtect,
-                        IsReserved = true,
-                        IsCommitted = true,
-                        InitialProtections = Protection,
-                        Protections = Protection,
-                        SpecialProtections = Special,
-                        Flags = Flags
-                    };
-
-                    if (Size < AlignedSize)
-                        Region.PoisonedMemory = (CurrentAddress + Size, CurrentAddress + AlignedSize);
-
-                    AddMemoryRegion(Region);
-                    return CurrentAddress;
-                }
-
-                SearchFrom = CurrentAddress + AlignedSize;
-            }
-
-            return 0;
+            AddMemoryRegion(Region);
+            return CurrentAddress;
         }
 
         private const ulong MaxExportNameOffset = 0x40;
