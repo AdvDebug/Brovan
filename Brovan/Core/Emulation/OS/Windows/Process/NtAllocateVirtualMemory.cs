@@ -48,89 +48,41 @@ namespace Brovan.Core.Emulation.OS.Windows
             public bool Limited => Lowest != 0 || Highest != ulong.MaxValue || Alignment > WinSysHelper.AllocationGranularity;
         }
 
-        private static bool TryApplyResetState(BinaryEmulator Instance, ulong BaseAddress, ulong RegionSize, bool Reset, out NTSTATUS Status)
+        private static NTSTATUS ApplyResetState(BinaryEmulator Instance, ulong BaseAddress, ulong RegionSize, bool Reset)
         {
             using RankedLock.Scope AddressHold = Instance.AddressSpace.Hold();
-            Status = NTSTATUS.STATUS_SUCCESS;
-
-            if (BaseAddress == 0 || RegionSize == 0)
-            {
-                Status = NTSTATUS.STATUS_INVALID_PARAMETER;
-                return false;
-            }
-
-            if ((BaseAddress & (PageSize - 1)) != 0 || (RegionSize & (PageSize - 1)) != 0)
-            {
-                Status = NTSTATUS.STATUS_CONFLICTING_ADDRESSES;
-                return false;
-            }
-
             ulong End = BaseAddress + RegionSize;
-            if (End < BaseAddress)
-            {
-                Status = NTSTATUS.STATUS_CONFLICTING_ADDRESSES;
-                return false;
-            }
+            if (((BaseAddress | RegionSize) & (PageSize - 1)) != 0 || End < BaseAddress)
+                return NTSTATUS.STATUS_CONFLICTING_ADDRESSES;
 
-            Status = Instance.CheckSecuredRange(BaseAddress, RegionSize, NTSTATUS.STATUS_SECTION_PROTECTION);
+            NTSTATUS Status = Instance.CheckSecuredRange(BaseAddress, RegionSize, NTSTATUS.STATUS_SECTION_PROTECTION);
             if (Status != NTSTATUS.STATUS_SUCCESS)
-                return false;
+                return Status;
 
-            ulong Current = BaseAddress;
-            ulong AllocationBase = 0;
-            bool HasAllocationBase = false;
-            bool WriteWatch = false;
+            if (!Instance.TryFindMemoryRegion(BaseAddress, out MemoryRegion Region))
+                return NTSTATUS.STATUS_CONFLICTING_ADDRESSES;
 
-            while (Current < End)
+            ulong AllocationBase = Region.AllocationBase;
+            bool WriteWatch = Region.IsWriteWatch;
+            bool AllCommitted = true;
+            for (ulong Current = BaseAddress; Current < End; Current = Region.BaseAddress + Region.Size)
             {
-                if (!Instance.TryFindMemoryRegionIndex(Current, out int Index) || !Instance.TryFindMemoryRegion(Current, out MemoryRegion Region))
-                {
-                    Status = NTSTATUS.STATUS_MEMORY_NOT_ALLOCATED;
-                    return false;
-                }
+                if (!Instance.TryFindMemoryRegion(Current, out Region) || Region.IsPlaceholder || Region.AllocationBase != AllocationBase)
+                    return NTSTATUS.STATUS_CONFLICTING_ADDRESSES;
 
-                if (Region.IsPlaceholder)
-                {
-                    Status = NTSTATUS.STATUS_CONFLICTING_ADDRESSES;
-                    return false;
-                }
-
-                if (!Region.IsReserved || !Region.IsCommitted)
-                {
-                    Status = NTSTATUS.STATUS_MEMORY_NOT_ALLOCATED;
-                    return false;
-                }
-
-                if (!HasAllocationBase)
-                {
-                    AllocationBase = Region.AllocationBase;
-                    WriteWatch = Region.IsWriteWatch;
-                    HasAllocationBase = true;
-                }
-                else if (Region.AllocationBase != AllocationBase)
-                {
-                    Status = NTSTATUS.STATUS_MEMORY_NOT_ALLOCATED;
-                    return false;
-                }
-
-                ulong RegionEnd = Region.BaseAddress + Region.Size;
-                if (RegionEnd <= Current)
-                {
-                    Status = NTSTATUS.STATUS_MEMORY_NOT_ALLOCATED;
-                    return false;
-                }
-
-                Current = Math.Min(RegionEnd, End);
+                AllCommitted &= Region.IsCommitted;
             }
+
+            if ((Region.Flags & AllocationType.Image) != 0 ||
+                (Instance.WinHelper.TryFindSectionView(BaseAddress, out WinSection Section, out _) && !string.IsNullOrEmpty(Section.Path)))
+                return NTSTATUS.STATUS_USER_MAPPED_FILE;
+
+            // NT: a reset passes over pages that are only reserved.
+            if (!Reset)
+                return AllCommitted ? NTSTATUS.STATUS_SUCCESS : NTSTATUS.STATUS_PTE_CHANGED;
 
             // NT: MEM_RESET also resets write watch.
-            if (Reset && WriteWatch && !Instance.ResetWrittenPages(BaseAddress, End))
-            {
-                Status = NTSTATUS.STATUS_UNSUCCESSFUL;
-                return false;
-            }
-
-            return true;
+            return !WriteWatch || Instance.ResetWrittenPages(BaseAddress, End) ? NTSTATUS.STATUS_SUCCESS : NTSTATUS.STATUS_UNSUCCESSFUL;
         }
 
         // NT: ZeroBits below 32 counts top bits cleared from a 32-bit address, from 32 on it is an address mask.
@@ -221,11 +173,8 @@ namespace Brovan.Core.Emulation.OS.Windows
             bool ResetUndo = (AllocationType & MemResetUndo) != 0;
             if (Reset || ResetUndo)
             {
-                ulong ResetRegionSize = BinaryEmulator.AlignUp(RegionSize, PageSize);
-                if (!TryApplyResetState(Instance, BaseAddress, ResetRegionSize, Reset, out NTSTATUS ResetStatus))
-                    return ResetStatus;
-
-                return WriteOutputs(Instance, BaseAddressPtr, RegionSizePtr, BaseAddress, ResetRegionSize, OutputWidth);
+                Status = ApplyResetState(Instance, BaseAddress, RegionSize, Reset);
+                return Status != NTSTATUS.STATUS_SUCCESS ? Status : WriteOutputs(Instance, BaseAddressPtr, RegionSizePtr, BaseAddress, RegionSize, OutputWidth);
             }
 
             if ((Instance.Settings.Flags & LogFlags.Syscall) != 0)
