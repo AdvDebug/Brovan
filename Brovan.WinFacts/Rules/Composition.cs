@@ -127,7 +127,8 @@ namespace Brovan.WinFacts.Rules
             new("ComponentTransform3D", "CComponentTransform3DMarshaler", "CPropertyChangeResourceMarshaler", Own, Base, "CNotificationResourceMarshaler", Any,
                 Base),
             new("Visual", "CVisualMarshaler", "CVisualMarshaler", Own, "CVisualMarshaler", "CNotificationResourceMarshaler", Any, Base,
-                Ruled: new[] { SetInteger, SetFloat, SetBuffer }, Kept: new KeptReference[] { new(VisualTransform, "ComponentTransform3D", 1) }),
+                Ruled: new[] { SetInteger, SetFloat, SetBuffer },
+                Kept: new KeptReference[] { new(VisualTransform, "ComponentTransform3D", 1), new(VisualContent, "CompositionSurfaceBitmap", 0, Union: true) }),
             new("SurfaceBrush", SurfaceBrushClass, SurfaceBrushClass, SurfaceBrushClass, SurfaceBrushClass, Base, Any, Base,
                 Ruled: new[] { SetInteger, SetFloat, SetBuffer }, NullOnly: true,
                 Kept: new KeptReference[] { new(SurfaceBrushSurface, "CompositionSurfaceBitmap", 0, Union: true) }),
@@ -166,7 +167,11 @@ namespace Brovan.WinFacts.Rules
         private const string VisualTargetRoot = "VisualTargetRoot";
         private const string SurfaceBrushSurface = "SurfaceBrushSurface";
         private const string SurfaceBitmapSurface = "SurfaceBitmapSurface";
-        private static readonly string[] Properties = { PropertyChangeMask, VisualTransform, SpriteVisualBrush, VisualTargetRoot, SurfaceBrushSurface, SurfaceBitmapSurface };
+        private const string VisualContent = "VisualContent";
+        private static readonly string[] Properties =
+        {
+            PropertyChangeMask, VisualTransform, SpriteVisualBrush, VisualTargetRoot, SurfaceBrushSurface, SurfaceBitmapSurface, VisualContent,
+        };
 
         private const string CompareNone = "None";
         private const string CompareValue = "Value";
