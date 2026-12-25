@@ -14552,6 +14552,23 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             return (Value & ~(0xFFu << Shift)) | ((uint)Replacement << Shift);
         }
 
+        // NT: the unsafe_cast_fnid_or_class_to_ functions.
+        internal static bool IsControl(BinaryEmulator Instance, WinWindow Window, ushort FunctionId)
+            => Window.Fnid == FunctionId || MaskFunctionId(Instance.WinHelper.GetWindowClass(Window.ClassAtom)?.FunctionId ?? 0) == FunctionId;
+
+        // A control of user32 keeps the pointer to its own data at the start of the extra bytes.
+        internal static ulong ReadControlData(BinaryEmulator Instance, WinWindow Window)
+        {
+            ulong Extra = Instance.WinHelper.GetWindowExtraBytesAddress(Window);
+            return Extra == 0 || Window.WindowExtraBytes < sizeof(ulong) ? 0 : Instance.ReadMemoryULong(Extra);
+        }
+
+        internal static IEnumerator<RoutineStep> AskControl(Win32kRoutine R, ulong Hwnd, uint Message, ulong LParam)
+        {
+            yield return RoutineStep.Send(Hwnd, Message, 0, LParam);
+            R.ReturnValue = R.StepResult;
+        }
+
         internal static bool TryExchangeWindowExtra(BinaryEmulator Instance, WinWindow Window, int Offset, ulong Value, uint Size, out ulong Previous)
         {
             Previous = 0;
