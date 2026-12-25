@@ -201,7 +201,14 @@ namespace Brovan.Core.Emulation.OS.Windows
                     NTSTATUS MapStatus = HostFileMapping.TryCreate(Written, Size, out Mapping);
                     if (MapStatus != NTSTATUS.STATUS_SUCCESS)
                         return MapStatus;
+                }
+                else if (Source != null)
+                {
+                    Mapping = HostFileMapping.TryCreateReadOnly(Source, Size);
+                }
 
+                if (Mapping != null)
+                {
                     SharedMemoryPath = Mapping.Location;
                     Storage = Instance.WinHelper.AdoptFileMapping(Mapping, Instance.AlignToPageSize(Size));
                     if (Storage == IntPtr.Zero)

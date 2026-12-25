@@ -160,6 +160,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             Writer.Write(Section.File != null);
             if (Section.File != null)
             {
+                Writer.Write(Section.File.Writable);
                 GeneralHelper.IO.HostFileStamp Identity = Section.File.Identity;
                 Writer.Write(Identity.Volume);
                 Writer.Write(Identity.IdLow);
@@ -462,6 +463,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             string FilePath = Reader.ReadString();
             bool FileUnlinked = Reader.ReadBoolean();
             bool MapsFile = Reader.ReadBoolean();
+            bool Writable = MapsFile && Reader.ReadBoolean();
             GeneralHelper.IO.HostFileStamp Identity = MapsFile ? new(Reader.ReadUInt64(), Reader.ReadUInt64(), Reader.ReadUInt64(), 0, 0, 0) : default;
             int DescriptorLength = Reader.ReadInt32();
             if ((uint)DescriptorLength > ObjectSecurity.MaxDescriptorBytes)
@@ -475,7 +477,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 throw new FormatException($"section handle 0x{Handle:X} with size 0x{Size:X} and attributes 0x{Attributes:X}");
 
             ulong StorageSize = Emulator.AlignToPageSize(Size);
-            HostFileMapping? File = MapsFile ? HostFileMapping.TryOpen(MemoryPath, FilePath, Size, Identity) : null;
+            HostFileMapping? File = MapsFile ? HostFileMapping.TryOpen(MemoryPath, FilePath, Size, Writable, Identity) : null;
             GuestSharedMemory? Memory = MapsFile ? null : GuestSharedMemory.Open(MemoryPath, StorageSize);
             string Location = File?.Location ?? Memory?.Location;
             IntPtr Storage = File != null ? Helper.AdoptFileMapping(File, StorageSize) : Helper.AdoptSessionMemory(Memory, StorageSize);

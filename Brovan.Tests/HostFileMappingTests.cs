@@ -84,6 +84,32 @@ public sealed class HostFileMappingTests : IDisposable
     }
 
     [Fact]
+    public void AReadOnlyMappingFollowsTheFileAndKeepsWritesFromIt()
+    {
+        using WindowsFileStream Stream = Put("e.bin", new string('x', 0x2000));
+        using HostFileMapping? Mapping = HostFileMapping.TryCreateReadOnly(Stream, 0x2000);
+        Assert.NotNull(Mapping);
+        Stream.WriteAt(0x1000, new byte[] { 9 }, 0, 1);
+        Assert.Equal(9, Marshal.ReadByte(Mapping.Pointer + 0x1000));
+        Marshal.WriteByte(Mapping.Pointer, 1);
+        byte[] Read = new byte[1];
+        Assert.Equal(1, Stream.ReadAt(0, Read, 0, 1));
+        Assert.Equal((byte)'x', Read[0]);
+        Assert.Equal(UserMappedFile, Assert.ThrowsAny<IOException>(() => Stream.SetLength(5)).HResult);
+    }
+
+    [Fact]
+    public void AFileOfTheReadLayerIsNotMappedToRead()
+    {
+        if (!OperatingSystem.IsWindows())
+            return;
+
+        using WindowsFileStream Stream = WindowsFileStream.FromGuestPath(@"C:\Windows\System32\ntdll.dll");
+        Assert.True(Stream.ExistsAsFile);
+        Assert.Null(HostFileMapping.TryCreateReadOnly(Stream, 0x1000));
+    }
+
+    [Fact]
     public void AFileOfTheHostGetsACopyAndStaysAsItWas()
     {
         if (!OperatingSystem.IsWindows())

@@ -2604,10 +2604,8 @@ namespace Brovan.Core.Emulation.OS.Windows
         }
 
         // The caller checks which file it is.
-        internal static SafeFileHandle OpenDescriptor(string Location)
-            => IsDescriptorOfMember(Location)
-                ? File.OpenHandle(Location, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite | FileShare.Delete)
-                : null;
+        internal static SafeFileHandle OpenDescriptor(string Location, FileAccess Access)
+            => IsDescriptorOfMember(Location) ? File.OpenHandle(Location, FileMode.Open, Access, FileShare.ReadWrite | FileShare.Delete) : null;
 
         private static GuestSharedMemory OpenAnonymousFile(string Location, long Length)
         {

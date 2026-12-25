@@ -12626,7 +12626,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         {
             foreach (WinSection Section in WinSections)
             {
-                if (Section?.File == null || Section.FileUnlinked || !MatchesGuestPath(Section.Path, Path, null))
+                if (Section?.File is not { Writable: true } || Section.FileUnlinked || !MatchesGuestPath(Section.Path, Path, null))
                     continue;
 
                 if (HandleManager.CountHandlesByObjectId(Section.ObjectId) != 0)

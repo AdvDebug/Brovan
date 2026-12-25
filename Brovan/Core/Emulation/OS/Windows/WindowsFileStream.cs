@@ -1078,7 +1078,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             SafeFileHandle Opened;
             if (HoldsWriteStoreEntry)
             {
-                Opened = ReopenForWriting(CachedHandle);
+                Opened = Reopen(CachedHandle, FileAccess.ReadWrite);
             }
             else
             {
@@ -1099,16 +1099,27 @@ namespace Brovan.Core.Emulation.OS.Windows
         {
             HostFileChanging?.Invoke(GuestPath);
             lock (HandleLock)
-                return ReopenForWriting(AcquireWriteHandle());
+                return Reopen(AcquireWriteHandle(), FileAccess.ReadWrite);
         }
 
-        // NT writes to the file that was opened, whatever has its name by now.
-        private static SafeFileHandle ReopenForWriting(SafeFileHandle Held)
+        // As OpenWriteStoreFile, to read. Null while this stream reads from the read layer.
+        internal SafeFileHandle TryOpenStoreFileToRead()
+        {
+            lock (HandleLock)
+            {
+                SafeFileHandle Held = AcquireReadHandle();
+                return Held != null && HoldsWriteStoreFile ? Reopen(Held, FileAccess.Read) : null;
+            }
+        }
+
+        // NT works on the file that was opened, whatever has its name by now.
+        private static SafeFileHandle Reopen(SafeFileHandle Held, FileAccess Access)
         {
             if (!GeneralHelper.IsWindows)
-                return File.OpenHandle("/proc/self/fd/" + Held.DangerousGetHandle(), FileMode.Open, FileAccess.ReadWrite, ShareMode);
+                return File.OpenHandle("/proc/self/fd/" + Held.DangerousGetHandle(), FileMode.Open, Access, ShareMode);
 
-            SafeFileHandle Reopened = NativeWinImports.ReOpenFile(Held, NativeWinImports.GenericRead | NativeWinImports.GenericWrite, ShareMode, 0);
+            uint Rights = Access == FileAccess.Read ? NativeWinImports.GenericRead : NativeWinImports.GenericRead | NativeWinImports.GenericWrite;
+            SafeFileHandle Reopened = NativeWinImports.ReOpenFile(Held, Rights, ShareMode, 0);
             if (!Reopened.IsInvalid)
                 return Reopened;
 

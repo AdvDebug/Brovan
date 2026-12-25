@@ -32,7 +32,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             ulong RegionSize = Instance.WinHelper.ReadPointer(RegionSizePtr);
 
             NTSTATUS Status = FindRange(Instance, BaseAddress, RegionSize, out ulong FlushedSize, out WinSection? Section, out ulong SectionOffset);
-            if (Status == NTSTATUS.STATUS_SUCCESS && Section?.File is { } File)
+            if (Status == NTSTATUS.STATUS_SUCCESS && Section?.File is { Writable: true } File)
             {
                 if (Flushed == null)
                 {

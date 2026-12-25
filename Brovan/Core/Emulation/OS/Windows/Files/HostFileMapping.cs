@@ -26,14 +26,20 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         internal bool IsDisposed => Volatile.Read(ref Ended) != 0;
 
+        internal bool Writable { get; }
+
+        // Brovan itself can write to a page that the guest only reads, so the host pages take writes also then, and keep them from the file.
+        private static MemoryMappedFileAccess AccessFor(bool Writable) => Writable ? MemoryMappedFileAccess.ReadWrite : MemoryMappedFileAccess.CopyOnWrite;
+
         // Owns Map, also when it throws. File and Claim stay with the caller then.
-        private HostFileMapping(SafeFileHandle? File, MemoryMappedFile Map, IDisposable? Claim, string Location, ulong Size, in GeneralHelper.IO.HostFileStamp Identity)
+        private HostFileMapping(SafeFileHandle? File, MemoryMappedFile Map, IDisposable? Claim, string Location, ulong Size, bool Writable, in GeneralHelper.IO.HostFileStamp Identity)
         {
             this.Map = Map;
             this.Claim = Claim;
             this.Location = Location;
+            this.Writable = Writable;
             this.Identity = Identity;
-            Whole = WinImageLayoutCache.View.Create(Map, (long)Size, MemoryMappedFileAccess.ReadWrite);
+            Whole = WinImageLayoutCache.View.Create(Map, (long)Size, AccessFor(Writable));
             if (GeneralHelper.IsWindows)
                 File?.Dispose();
             else
@@ -56,11 +62,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 if ((ulong)Length < Size)
                     GrownFrom = Length;
                 GeneralHelper.IO.ReserveFileSpace(File, Length, (long)Size);
-
-                string? Name = GeneralHelper.IsWindows ? GuestSharedMemory.NewMappingName() : null;
-                string Location = Name ?? (Android.AndroidHost.IsActive ? string.Empty : GuestSharedMemory.ProcDescriptorPath((int)File.DangerousGetHandle()));
-                MemoryMappedFile Map = MemoryMappedFile.CreateFromFile(File, Name, 0, MemoryMappedFileAccess.ReadWrite, HandleInheritability.None, true);
-                Mapping = new HostFileMapping(File, Map, Claim, Location, Size, Identity);
+                Mapping = Create(File, Claim, Size, true, Identity);
                 return NTSTATUS.STATUS_SUCCESS;
             }
             catch (Exception Error) when (Error is IOException || Error is UnauthorizedAccessException || Error is ArgumentException)
@@ -74,8 +76,39 @@ namespace Brovan.Core.Emulation.OS.Windows
             }
         }
 
+        // Null when the write store does not have the file or the host refuses.
+        internal static HostFileMapping? TryCreateReadOnly(WindowsFileStream Stream, ulong Size)
+        {
+            SafeFileHandle? File = null;
+            try
+            {
+                File = Stream.TryOpenStoreFileToRead();
+                if (File == null)
+                    return null;
+
+                GeneralHelper.IO.HoldFileLength(File);
+                if ((ulong)RandomAccess.GetLength(File) >= Size)
+                    return Create(File, null, Size, false, IdentityOf(File));
+            }
+            catch (Exception Error) when (Error is IOException || Error is UnauthorizedAccessException || Error is ArgumentException)
+            {
+                Utils.LogError($"[HostFileMapping] \"{Stream.GuestPath}\" gets no section of its own pages: {Error.Message}");
+            }
+
+            File?.Dispose();
+            return null;
+        }
+
+        private static HostFileMapping Create(SafeFileHandle File, IDisposable? Claim, ulong Size, bool Writable, in GeneralHelper.IO.HostFileStamp Identity)
+        {
+            string? Name = GeneralHelper.IsWindows ? GuestSharedMemory.NewMappingName() : null;
+            string Location = Name ?? (Android.AndroidHost.IsActive ? string.Empty : GuestSharedMemory.ProcDescriptorPath((int)File.DangerousGetHandle()));
+            MemoryMappedFile Map = MemoryMappedFile.CreateFromFile(File, Name, 0, AccessFor(Writable), HandleInheritability.None, true);
+            return new HostFileMapping(File, Map, Claim, Location, Size, Writable, Identity);
+        }
+
         // For the child of an inherited section. The file must be the one of the parent, whatever has its name by now.
-        internal static HostFileMapping? TryOpen(string Location, string? GuestPath, ulong Size, in GeneralHelper.IO.HostFileStamp Identity)
+        internal static HostFileMapping? TryOpen(string Location, string? GuestPath, ulong Size, bool Writable, in GeneralHelper.IO.HostFileStamp Identity)
         {
             SafeFileHandle? File = null;
             IDisposable? Claim = null;
@@ -90,7 +123,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 }
                 else
                 {
-                    File = OpenFileOfParent(Location, GuestPath);
+                    File = OpenFileOfParent(Location, GuestPath, Writable);
                     if (File == null || !Identity.IsKnown || !IdentityOf(File).IsSameFile(Identity))
                     {
                         Utils.LogError($"[HostFileMapping] \"{GuestPath}\" is not the file of the inherited section any more.");
@@ -103,11 +136,11 @@ namespace Brovan.Core.Emulation.OS.Windows
                         throw new IOException("The file is shorter than its section.");
                     if (Location.Length != 0)
                         Location = GuestSharedMemory.ProcDescriptorPath((int)File.DangerousGetHandle());
-                    Map = MemoryMappedFile.CreateFromFile(File, null, 0, MemoryMappedFileAccess.ReadWrite, HandleInheritability.None, true);
+                    Map = MemoryMappedFile.CreateFromFile(File, null, 0, AccessFor(Writable), HandleInheritability.None, true);
                 }
 
-                Claim = WinImageLayoutCache.BeginWriting(Identity);
-                return new HostFileMapping(File, Map, Claim, Location, Size, Identity);
+                Claim = Writable ? WinImageLayoutCache.BeginWriting(Identity) : null;
+                return new HostFileMapping(File, Map, Claim, Location, Size, Writable, Identity);
             }
             catch (Exception Error) when (Error is IOException || Error is UnauthorizedAccessException || Error is ArgumentException)
             {
@@ -118,13 +151,15 @@ namespace Brovan.Core.Emulation.OS.Windows
             }
         }
 
-        private static SafeFileHandle? OpenFileOfParent(string Location, string? GuestPath)
+        private static SafeFileHandle? OpenFileOfParent(string Location, string? GuestPath, bool Writable)
         {
             if (Location.Length != 0)
-                return GuestSharedMemory.OpenDescriptor(Location);
+                return GuestSharedMemory.OpenDescriptor(Location, Writable ? FileAccess.ReadWrite : FileAccess.Read);
 
             using WindowsFileStream? Stream = string.IsNullOrEmpty(GuestPath) ? null : WindowsFileStream.FromGuestPath(GuestPath);
-            return Stream is { ExistsAsFile: true } ? Stream.OpenWriteStoreFile() : null;
+            if (Stream is not { ExistsAsFile: true })
+                return null;
+            return Writable ? Stream.OpenWriteStoreFile() : Stream.TryOpenStoreFileToRead();
         }
 
         private static GeneralHelper.IO.HostFileStamp IdentityOf(SafeFileHandle File)
