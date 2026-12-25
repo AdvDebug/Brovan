@@ -31,7 +31,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         internal bool IsOwn => Holder == GuestSession.OwnHolder;
 
-        internal bool IsGone => !IsNone && !IsOwn && !GuestSession.IsHolderAliveCached(Holder);
+        internal bool IsGone => !IsNone && !IsOwn && !GuestSession.MayHolderBeAlive(Holder);
 
         internal MemberIncarnation Member => new MemberIncarnation(Slot, Holder, Epoch);
 

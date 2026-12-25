@@ -218,11 +218,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 WideField(ListenersOffset + Member * sizeof(ulong)) = On ? GuestSession.OwnHolder : 0;
         }
 
-        internal bool IsListening(int Member)
-        {
-            ulong Holder = WideField(ListenersOffset + Member * sizeof(ulong));
-            return Holder != 0 && GuestSession.IsHolderAliveCached(Holder);
-        }
+        internal bool IsListening(int Member) => GuestSession.MayHolderBeAlive(WideField(ListenersOffset + Member * sizeof(ulong)));
 
         internal int Count => (int)Math.Min(Field(CountOffset), MaxEntries);
 
