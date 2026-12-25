@@ -1255,8 +1255,11 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
             EnqueuePointer(pressed ? down : up, keys | (xbutton << 16), button.X, button.Y, button.XRoot, button.YRoot, window, outside);
         }
 
-        private static void ServeExpose(BackingStore store, ref X11.XEvent nativeEvent, ulong guest)
+        private static void ServeExpose(LinuxTopLevel topLevel, ref X11.XEvent nativeEvent, ulong guest)
         {
+            if (topLevel.Store == null && !topLevel.HasUnstoredPixels)
+                return;
+
             ref X11.XExposeEvent expose = ref Unsafe.As<X11.XEvent, X11.XExposeEvent>(ref nativeEvent);
             GdiClipRect exposed = new GdiClipRect
             {
@@ -1266,7 +1269,7 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                 Bottom = expose.Y + expose.Height,
             };
 
-            if (store?.TryServe(exposed) != true)
+            if (topLevel.Store?.TryServe(exposed) != true)
                 HostEventQueue.MarkRepaint(guest);
         }
 
@@ -1313,7 +1316,7 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
 
                 case X11.Expose:
                 case X11.GraphicsExpose:
-                    ServeExpose(topLevel.Store, ref nativeEvent, guest);
+                    ServeExpose(topLevel, ref nativeEvent, guest);
                     return true;
 
                 case X11.ConfigureNotify:
@@ -3096,6 +3099,8 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
             internal IntPtr Drawable => _store.Pixmap != IntPtr.Zero ? _store.Pixmap : _window;
 
             public BackingStore Store { get; set; }
+
+            public bool HasUnstoredPixels { get; set; }
 
             public bool TryGetStoreSize(out int width, out int height)
             {

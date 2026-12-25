@@ -77,7 +77,7 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
         public bool Destroyed;
         public ITopLevelWindow Host;
         public bool LayeredByUpdate;
-        public bool Evicted;
+        public bool LostPixels;
         public bool CreateFailureLogged;
         public bool SurfaceFailureLogged;
         public long LastShown;
@@ -871,6 +871,9 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
             try
             {
                 IWindow window = ResolveWindow(primitive.Hwnd);
+                if (window == null)
+                    NoteLostDraw(primitive.Hwnd);
+
                 if (window != null && _gdiRender != null)
                 {
                     BackingStore store = EnsureStore(window, primitive.Hwnd);
@@ -1022,14 +1025,32 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
             return RefreshMilliseconds;
         }
 
+        // A window that gets its host window later asks the guest to draw again.
+        private void NoteLostDraw(ulong hwnd)
+        {
+            lock (_presentSync)
+            {
+                if (_topLevels.TryGetValue(hwnd, out TopLevelEntry entry) && entry.Host == null)
+                    entry.LostPixels = true;
+            }
+        }
+
         private BackingStore EnsureStore(IWindow window, ulong hwnd)
         {
             if (_topLevelHost == null || window is not IBackingStoreTarget target)
                 return null;
 
-            BackingStore store = target.Store;
-            if (store != null || !_stores.Enabled || _stores.Refusing || !window.Visible)
-                return store;
+            BackingStore store = target.Store ?? CreateStore(window, target, hwnd);
+            if (store == null)
+                target.HasUnstoredPixels = true;
+
+            return store;
+        }
+
+        private BackingStore CreateStore(IWindow window, IBackingStoreTarget target, ulong hwnd)
+        {
+            if (!_stores.Enabled || _stores.Refusing || !window.Visible)
+                return null;
 
             // An UpdateLayeredWindow surface keeps its pixels in the host window.
             lock (_presentSync)
@@ -1041,12 +1062,15 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
             if (!target.TryGetStoreSize(out int width, out int height) || width <= 0 || height <= 0)
                 return null;
 
-            store = BackingStore.TryCreate(_stores, target, width, height, window is ITopLevelWindow host && PresentsToItself(host));
+            bool held = window is ITopLevelWindow host && PresentsToItself(host);
+            BackingStore store = BackingStore.TryCreate(_stores, target, width, height, held);
+            if (store == null)
+                return null;
 
-            // The window shows what was drawn before the store, which the store does not have.
-            if (store != null)
+            if (held || target.HasUnstoredPixels)
                 HostEventQueue.MarkRepaint(hwnd);
 
+            target.HasUnstoredPixels = false;
             return store;
         }
 
@@ -1425,6 +1449,9 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
 
                 case GuiCommandKind.RenderText:
                     window = ResolveWindow(command.Hwnd);
+                    if (window == null)
+                        NoteLostDraw(command.Hwnd);
+
                     if (window != null && _textRender != null)
                     {
                         BackingStore store = EnsureStore(window, command.Hwnd);
@@ -1615,7 +1642,7 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                 if (entry.Host.IsForeground)
                     RequestActivation(entry.Window, true);
 
-                entry.Evicted = true;
+                entry.LostPixels = true;
                 DestroyHostWindow(entry);
             }
 
@@ -1837,9 +1864,9 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                 return null;
             }
 
-            if (entry.Evicted)
+            if (entry.LostPixels)
             {
-                entry.Evicted = false;
+                entry.LostPixels = false;
                 HostEventQueue.MarkRepaint(entry.Window);
             }
 
@@ -2047,7 +2074,12 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                 return true;
             }
 
-            (host as IBackingStoreTarget)?.Store?.BeginHold();
+            if (host is IBackingStoreTarget target)
+            {
+                target.Store?.BeginHold();
+                target.HasUnstoredPixels = true;
+            }
+
             RunHostCall(host, static window => window.BeginPresentation());
             return true;
         }
@@ -2175,7 +2207,7 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                 return false;
 
             DestroyHostWindow(victim);
-            victim.Evicted = true;
+            victim.LostPixels = true;
             return true;
         }
 

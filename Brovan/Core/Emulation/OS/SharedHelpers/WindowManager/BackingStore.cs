@@ -12,6 +12,9 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
     {
         BackingStore Store { get; set; }
 
+        // The window shows pixels of the guest that no store has.
+        bool HasUnstoredPixels { get; set; }
+
         bool TryGetStoreSize(out int width, out int height);
 
         // Keeps the pixels both sizes share. While a store exists, the window's draws go to it.
@@ -157,7 +160,7 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
         private readonly BackingStorePool _pool;
         private readonly IBackingStoreTarget _target;
 
-        // Only shrinks when in doubt, so a pixel it names is always one the guest drew.
+        // Only shrinks when in doubt, so a pixel it names is always the one the window should show.
         private readonly List<GdiClipRect> _valid = new();
         private readonly List<GdiClipRect> _dirty = new();
         private readonly List<GdiClipRect> _pieces = new();
@@ -198,6 +201,11 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
             }
 
             BackingStore store = new(pool, target, width, height, bytes) { _held = held };
+
+            // The class background is right where the guest has not drawn yet.
+            if (!held && !target.HasUnstoredPixels)
+                store._valid.Add(store.Bounds);
+
             target.Store = store;
             return store;
         }
@@ -213,6 +221,7 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
             _valid.Clear();
             _dirty.Clear();
             _target.ReleaseStore();
+            _target.HasUnstoredPixels = true;
             if (_target.Store == this)
                 _target.Store = null;
         }

@@ -1756,6 +1756,8 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
 
             public BackingStore Store { get; set; }
 
+            public bool HasUnstoredPixels { get; set; }
+
             public DpiAwareness DpiAwareness { get; }
 
             private IntPtr EnsureWindowDc()
@@ -2965,7 +2967,7 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                     // No WM_PAINT for an UpdateLayeredWindow surface. The host keeps it.
                     case WM_PAINT:
                     case WM_SHOWWINDOW:
-                        if (!_layeredByUpdate && Store == null)
+                        if (!_layeredByUpdate && Store == null && HasUnstoredPixels)
                             HostEventQueue.MarkRepaint(_guestWindow);
                         break;
 
