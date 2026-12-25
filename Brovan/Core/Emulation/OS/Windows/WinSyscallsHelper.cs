@@ -7490,8 +7490,8 @@ namespace Brovan.Core.Emulation.OS.Windows
             bool HasRect = (Options & GdiBatchNoRectFlag) == 0;
             GdiClipRect Rect = HasRect ? Win32kHelper.ReadGuestRect(Entry.Slice(0x24)) : default;
 
-            // NT: the string follows the header, and a Dx array follows the string.
             uint Count = BinaryPrimitives.ReadUInt32LittleEndian(Entry.Slice(0x38));
+            uint TextBytes = BinaryPrimitives.ReadUInt32LittleEndian(Entry.Slice(0x3C));
             ulong RecordViewport = BinaryPrimitives.ReadUInt64LittleEndian(Entry.Slice(0x4C));
 
             // ETO_OPAQUE can fill a rectangle with no text.
@@ -7501,6 +7501,18 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             // Glyph indices are any 16-bit value, so the units are kept as recorded.
             string Text = new string(MemoryMarshal.Cast<byte, char>(Entry.Slice(GdiBatchTextOutStringOffset, (int)Count * 2)));
+
+            // NT: GrepBatchTextOut. A size of the string says that the Dx array follows it.
+            int[] Dx = null;
+            if (TextBytes != 0)
+            {
+                uint Advances = Count * ((Options & ITextMetricsSupport.EtoPdy) != 0 ? 2u : 1u);
+                if (TextBytes > (uint)Payload || (TextBytes & 3) != 0 || Advances > ((uint)Payload - TextBytes) / sizeof(int))
+                    return;
+
+                Dx = MemoryMarshal.Cast<byte, int>(Entry.Slice(GdiBatchTextOutStringOffset + (int)TextBytes, (int)Advances * sizeof(int))).ToArray();
+            }
+
             uint Align = BinaryPrimitives.ReadUInt32LittleEndian(Entry.Slice(GdiBatchTextOutAlignOffset));
 
             // NT: GrepBatchTextOut draws with the colours and background mode recorded with the call.
@@ -7520,11 +7532,11 @@ namespace Brovan.Core.Emulation.OS.Windows
             ulong Hwnd = Win32kHelper.GetHwndFromDc(Emulator, Hdc);
             if (Hwnd == 0)
             {
-                Win32kHelper.TryRenderTextToDcBitmap(Emulator, Hdc, Text, X, Y, Options, Align, HasRect ? Rect : null, TextColor, BackColor, Opaque);
+                Win32kHelper.TryRenderTextToDcBitmap(Emulator, Hdc, Text, Dx, X, Y, Options, Align, HasRect ? Rect : null, TextColor, BackColor, Opaque);
                 return;
             }
 
-            Win32kHelper.EnqueueWindowText(Emulator, Hwnd, Hdc, Text, X, Y, Options, Align, Rect, TextColor, BackColor, Opaque);
+            Win32kHelper.EnqueueWindowText(Emulator, Hwnd, Hdc, Text, Dx, X, Y, Options, Align, Rect, TextColor, BackColor, Opaque);
         }
 
         private void RunGdiBatchTextOutRect(ulong Hdc, ReadOnlySpan<byte> Entry)
@@ -7870,15 +7882,17 @@ namespace Brovan.Core.Emulation.OS.Windows
         }
 
         public void EnqueueTextRender(ulong Hwnd, ulong Hdc, IntPtr Font, string text, int x, int y, int rectLeft, int rectTop, int rectRight, int rectBottom, uint options,
-            uint TextColor, uint BackColor, bool Opaque)
+            uint TextColor, uint BackColor, bool Opaque, TextLayout Layout = null)
         {
             if (DesktopDisplay is not GuiThreadManager guiManager)
                 return;
 
             GetDcDrawTarget(Hwnd, Hdc, out int SurfaceX, out int SurfaceY, out ulong Root, out GdiClipRect[] Clip);
+            if (Layout != null)
+                Layout.Box = Win32kHelper.ShiftRect(Layout.Box, SurfaceX, SurfaceY);
 
             guiManager.EnqueueTextRender(Root, Font, text, x + SurfaceX, y + SurfaceY,
-                rectLeft + SurfaceX, rectTop + SurfaceY, rectRight + SurfaceX, rectBottom + SurfaceY, options, TextColor, BackColor, Opaque, Clip);
+                rectLeft + SurfaceX, rectTop + SurfaceY, rectRight + SurfaceX, rectBottom + SurfaceY, options, TextColor, BackColor, Opaque, Clip, Layout);
         }
 
         public void EnqueueGdiLine(ulong Hwnd, ulong Hdc, int X1, int Y1, int X2, int Y2, uint PenColor, int PenWidth)
@@ -8076,6 +8090,14 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return guiManager.RasterizeText(Font, Text ?? string.Empty, Pixels, Width, Height, X, Y, TextColor, BackColor, Opaque, Options);
 
             return false;
+        }
+
+        public bool RasterizeText(IntPtr Font, string Text, TextLayout Layout, Span<uint> Pixels, int Width, int Height,
+            int X, int Y, uint TextColor, uint BackColor, bool Opaque, uint Options)
+        {
+            EnsureDesktopDisplay();
+            return DesktopDisplay is GuiThreadManager guiManager
+                && guiManager.RasterizeText(Font, Text, Layout, Pixels, Width, Height, X, Y, TextColor, BackColor, Opaque, Options);
         }
 
         public bool GetTextMetrics(IntPtr Font, out TextMetricsData Metrics)

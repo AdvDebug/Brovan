@@ -2090,9 +2090,12 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         }
 
         // A device context with no font selected uses the message font SERVERINFO advertises.
-        internal static IntPtr ResolveDcFont(BinaryEmulator Instance, ulong Hdc)
+        internal static IntPtr ResolveDcFont(BinaryEmulator Instance, ulong Hdc) => ResolveDcFont(Instance, Hdc, out _);
+
+        private static IntPtr ResolveDcFont(BinaryEmulator Instance, ulong Hdc, out bool Turned)
         {
             Win32kFont Font = ResolveDcFontObject(Instance, Hdc);
+            Turned = Font != null && (Font.Description.Escapement | Font.Description.Orientation) != 0;
             if (Font == null)
                 return Instance.WinHelper.EnsureDefaultTextFont(Win32kDpi.GetDpi(Win32kDpi.GetThreadContext(Instance)));
 
@@ -3042,10 +3045,33 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             return Copy;
         }
 
-        internal static void EnqueueWindowText(BinaryEmulator Instance, ulong Hwnd, ulong Hdc, string Text, int X, int Y, uint Options,
+        internal static void EnqueueWindowText(BinaryEmulator Instance, ulong Hwnd, ulong Hdc, string Text, int[] Dx, int X, int Y, uint Options,
             uint Align, in GdiClipRect Bounds, uint TextColor, uint BackColor, bool Opaque)
         {
-            IntPtr Font = ResolveDcFont(Instance, Hdc);
+            IntPtr Font = ResolveDcFont(Instance, Hdc, out bool Turned);
+            if ((Dx != null || Turned) && !string.IsNullOrEmpty(Text))
+            {
+                if (!TryLayOutText(Instance, Font, Text, Dx, Turned, Options, Align, ref X, ref Y, out TextLayout Layout, out _))
+                    return;
+
+                bool Realized = Instance.WinHelper.TryGetRealizedFonts(out _);
+                if (Realized || Dx == null)
+                {
+                    Instance.WinHelper.EnqueueTextRender(Hwnd, Hdc, Font, Text, X, Y, Bounds.Left, Bounds.Top, Bounds.Right, Bounds.Bottom, Options,
+                        TextColor, BackColor, Opaque, Realized ? Layout : null);
+                    return;
+                }
+
+                for (int Index = 0; Index < Text.Length; Index++)
+                {
+                    Instance.WinHelper.EnqueueTextRender(Hwnd, Hdc, Font, Text.Substring(Index, 1), X, Y, Bounds.Left, Bounds.Top, Bounds.Right, Bounds.Bottom,
+                        Index == 0 ? Options : Options & ~EtoOpaque, TextColor, BackColor, Opaque);
+                    Advance(Dx, Options, Index, ref X, ref Y);
+                }
+
+                return;
+            }
+
             if ((Align & (TaCenter | TaBaseline)) != 0 && !string.IsNullOrEmpty(Text))
             {
                 if (!TryMeasureDcText(Instance, Font, Text, Options, Align, out int Width, out int Height, out int Ascent))
@@ -3056,6 +3082,157 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
             Instance.WinHelper.EnqueueTextRender(Hwnd, Hdc, Font, Text, X, Y, Bounds.Left, Bounds.Top, Bounds.Right, Bounds.Bottom, Options,
                 TextColor, BackColor, Opaque);
+        }
+
+        // The position becomes the top left corner on a backend that draws characters one by one, and there turned text stays straight.
+        private static bool TryLayOutText(BinaryEmulator Instance, IntPtr Font, string Text, int[] Dx, bool Turned, uint Options, uint Align,
+            ref int X, ref int Y, out TextLayout Layout, out GdiClipRect Cell)
+        {
+            Layout = null;
+            Cell = default;
+            if (!TryMeasureDcText(Instance, Font, Text, Options, Align | TaBaseline, out int Width, out int Height, out int Ascent))
+                return false;
+
+            long Across = Width;
+            long Down = 0;
+            if (Dx != null)
+            {
+                int Step = (Options & ITextMetricsSupport.EtoPdy) != 0 ? 2 : 1;
+                Across = 0;
+                for (int Index = 0; Index < Dx.Length; Index += Step)
+                {
+                    Across += Math.Abs((long)Dx[Index]);
+                    Down += Step == 2 ? Math.Abs((long)Dx[Index + 1]) : 0;
+                }
+            }
+
+            if (!Instance.WinHelper.TryGetRealizedFonts(out _))
+            {
+                AlignBox(Align, (int)Math.Min(Across, int.MaxValue), Height, Ascent, ref X, ref Y);
+                Align = 0;
+                Turned = false;
+            }
+
+            // NT: a glyph can reach beyond the box of its text, as the end of a slanted one does.
+            long Reach = Height + Down;
+            GdiClipRect Box = default;
+            if (Turned)
+            {
+                Reach += Across + Height;
+                Box = MakeRect(X - Reach, Y - Reach, X + Reach, Y + Reach);
+            }
+            else
+            {
+                uint Horizontal = Align & TaCenter;
+                uint Vertical = Align & TaBaseline;
+                long Left = Horizontal == TaCenter ? X - (Across + 1) / 2 : Horizontal == TaRight ? X - Across : X;
+                long Top = Vertical == TaBottom ? (long)Y - Height : Vertical == TaBaseline ? (long)Y - Ascent : Y;
+                Cell = MakeRect(Left, Top, Left + Across, Top + Height);
+                Box = MakeRect(Left - Reach, Top - Reach, Left + Across + Reach, Top + Height + Reach);
+            }
+
+            Layout = new TextLayout { Dx = Dx, Align = Align & (TaCenter | TaBaseline), Box = Box };
+            return true;
+        }
+
+        private static GdiClipRect MakeRect(long Left, long Top, long Right, long Bottom) => new GdiClipRect
+        {
+            Left = (int)Math.Clamp(Left, int.MinValue, int.MaxValue),
+            Top = (int)Math.Clamp(Top, int.MinValue, int.MaxValue),
+            Right = (int)Math.Clamp(Right, int.MinValue, int.MaxValue),
+            Bottom = (int)Math.Clamp(Bottom, int.MinValue, int.MaxValue),
+        };
+
+        private static void Advance(int[] Dx, uint Options, int Index, ref int X, ref int Y)
+        {
+            bool Pairs = (Options & ITextMetricsSupport.EtoPdy) != 0;
+            X = unchecked(X + Dx[Pairs ? 2 * Index : Index]);
+            Y = unchecked(Y - (Pairs ? Dx[2 * Index + 1] : 0));
+        }
+
+        // Draws into the part of the box that the clip shows, so a run wider than the bitmap costs no more than the bitmap.
+        private static bool TryRenderLaidOutText(BinaryEmulator Instance, in Win32kBitmap Bitmap, IntPtr Font, string Text, int[] Dx, bool Turned,
+            int X, int Y, uint Options, uint Align, uint TextColor, uint BackColor, bool Opaque, GdiClipRect[] Clip)
+        {
+            if (!TryLayOutText(Instance, Font, Text, Dx, Turned, Options, Align, ref X, ref Y, out TextLayout Layout, out GdiClipRect Cell))
+                return false;
+
+            GdiClipRect Box = Intersect(Layout.Box, new GdiClipRect { Right = Bitmap.Width, Bottom = Bitmap.Height });
+            if (Clip != null)
+                Box = Intersect(Box, GetBoundsOf(Clip));
+
+            if (IsEmpty(Box))
+                return true;
+
+            int Width = Box.Right - Box.Left;
+            int Height = Box.Bottom - Box.Top;
+            if (!IsBlitExtentValid(Width, Height))
+                return false;
+
+            int Count = Width * Height;
+            uint[] Rented = RentGuiPixels(Count, out bool Pooled);
+            try
+            {
+                Span<uint> Pixels = Rented.AsSpan(0, Count);
+                if (!TryReadBitmapBlock(Instance, Bitmap, Box.Left, Box.Top, Width, Height, Pixels))
+                    return false;
+
+                X -= Box.Left;
+                Y -= Box.Top;
+                if (Instance.WinHelper.TryGetRealizedFonts(out _))
+                {
+                    if (!Instance.WinHelper.RasterizeText(Font, Text, Layout, Pixels, Width, Height, X, Y, TextColor, BackColor, Opaque, Options))
+                        return false;
+                }
+                else
+                {
+                    if (Opaque)
+                        FillPart(Pixels, Width, Height, ShiftRect(Cell, -Box.Left, -Box.Top), HostColor.FromColorRef(BackColor));
+
+                    for (int Index = 0; Index < Text.Length; Index++)
+                    {
+                        if (!Instance.WinHelper.RasterizeText(Font, Dx == null ? Text : Text.Substring(Index, 1), Pixels, Width, Height, X, Y,
+                                TextColor, BackColor, false, Options))
+                            return false;
+
+                        if (Dx == null)
+                            break;
+
+                        Advance(Dx, Options, Index, ref X, ref Y);
+                    }
+                }
+
+                return TryBlitBlockIntoBitmap(Instance, Bitmap, Box.Left, Box.Top, Width, Height, Pixels, Width, Height, SrcCopyRop, 0, Clip);
+            }
+            finally
+            {
+                if (Pooled)
+                    ArrayPool<uint>.Shared.Return(Rented);
+            }
+        }
+
+        private static void FillPart(Span<uint> Pixels, int Width, int Height, in GdiClipRect Rect, uint Color)
+        {
+            GdiClipRect Part = Intersect(Rect, new GdiClipRect { Right = Width, Bottom = Height });
+            for (int Row = Part.Top; Row < Part.Bottom && Part.Right > Part.Left; Row++)
+                Pixels.Slice(Row * Width + Part.Left, Part.Right - Part.Left).Fill(Color);
+        }
+
+        private static GdiClipRect GetBoundsOf(GdiClipRect[] Rects)
+        {
+            if (Rects.Length == 0)
+                return default;
+
+            GdiClipRect Bounds = Rects[0];
+            foreach (GdiClipRect Rect in Rects)
+            {
+                Bounds.Left = Math.Min(Bounds.Left, Rect.Left);
+                Bounds.Top = Math.Min(Bounds.Top, Rect.Top);
+                Bounds.Right = Math.Max(Bounds.Right, Rect.Right);
+                Bounds.Bottom = Math.Max(Bounds.Bottom, Rect.Bottom);
+            }
+
+            return Bounds;
         }
 
         private static void AlignBox(uint Align, int Width, int Height, int Ascent, ref int X, ref int Y)
@@ -3078,7 +3255,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         private const uint TaBottom = 0x8;
         private const uint TaBaseline = 0x18;
 
-        internal static bool TryRenderTextToDcBitmap(BinaryEmulator Instance, ulong Hdc, string Text, int X, int Y, uint Options, uint Align,
+        internal static bool TryRenderTextToDcBitmap(BinaryEmulator Instance, ulong Hdc, string Text, int[] Dx, int X, int Y, uint Options, uint Align,
             GdiClipRect? Rect, uint TextColor, uint BackColor, bool Opaque)
         {
             Win32kState State = GetState(Instance);
@@ -3108,7 +3285,10 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             if (string.IsNullOrEmpty(Text))
                 return true;
 
-            IntPtr Font = ResolveDcFont(Instance, Hdc);
+            IntPtr Font = ResolveDcFont(Instance, Hdc, out bool Turned);
+            if (Dx != null || Turned)
+                return TryRenderLaidOutText(Instance, Bitmap, Font, Text, Dx, Turned, X, Y, Options, Align, TextColor, BackColor, Opaque, Clip);
+
             if (!TryMeasureDcText(Instance, Font, Text, Options, Align, out int TextWidth, out int TextHeight, out int Ascent)
                 || !IsBlitExtentValid(TextWidth, TextHeight))
                 return false;
@@ -5550,15 +5730,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 if (Clip.Length == 0)
                     return false;
 
-                GdiClipRect Box = Clip[0];
-                foreach (GdiClipRect Rect in Clip)
-                {
-                    Box.Left = Math.Min(Box.Left, Rect.Left);
-                    Box.Top = Math.Min(Box.Top, Rect.Top);
-                    Box.Right = Math.Max(Box.Right, Rect.Right);
-                    Box.Bottom = Math.Max(Box.Bottom, Rect.Bottom);
-                }
-
+                GdiClipRect Box = GetBoundsOf(Clip);
                 (Left, Top) = (Math.Max(Left, Box.Left), Math.Max(Top, Box.Top));
                 (Right, Bottom) = (Math.Min(Right, Box.Right), Math.Min(Bottom, Box.Bottom));
             }

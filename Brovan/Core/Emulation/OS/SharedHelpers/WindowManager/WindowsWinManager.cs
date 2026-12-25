@@ -820,6 +820,45 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                 SelectObject(hdc, previous);
         }
 
+        public void RenderText(IntPtr windowHandle, IntPtr font, string text, TextLayout layout, int x, int y, in GdiClipRect rect, uint options,
+            uint textColor, uint backColor, bool opaque, GdiClipRect[] clip)
+        {
+            if (!Windows.TryGetValue(windowHandle, out WindowsWindow? window))
+                return;
+
+            IntPtr hdc = window.EnsureTextDeviceContext();
+            if (hdc == IntPtr.Zero)
+                return;
+
+            window.ApplyClip(hdc, clip);
+            DrawText(hdc, font, text, layout, x, y, new RECT { Left = rect.Left, Top = rect.Top, Right = rect.Right, Bottom = rect.Bottom },
+                textColor, backColor, opaque, options);
+        }
+
+        private static unsafe bool DrawText(IntPtr hdc, IntPtr font, string text, TextLayout layout, int x, int y, RECT rect,
+            uint textColor, uint backColor, bool opaque, uint options)
+        {
+            text ??= string.Empty;
+            int saved = SaveDC(hdc);
+            if (saved == 0)
+                return false;
+
+            if (font != IntPtr.Zero)
+                SelectObject(hdc, font);
+
+            SetTextColor(hdc, unchecked((int)(textColor & 0x00FFFFFF)));
+            SetBkColor(hdc, unchecked((int)(backColor & 0x00FFFFFF)));
+            SetBkMode(hdc, opaque ? OPAQUE : TRANSPARENT);
+            SetTextAlign(hdc, layout.Align);
+
+            bool drawn;
+            fixed (int* advances = layout.Dx)
+                drawn = ExtTextOutW(hdc, x, y, options, ref rect, text, (uint)text.Length, (IntPtr)advances);
+
+            RestoreDC(hdc, saved);
+            return drawn;
+        }
+
         public unsafe void ExecuteGdiPrimitive(IntPtr windowHandle, GdiPrimitive primitive)
         {
             if (!Windows.TryGetValue(windowHandle, out WindowsWindow? window))
@@ -1025,6 +1064,8 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
             {
                 lfHeight = description.Height,
                 lfWidth = description.Width,
+                lfEscapement = description.Escapement,
+                lfOrientation = description.Orientation,
                 lfWeight = description.Weight,
                 lfItalic = description.Italic ? (byte)1 : (byte)0,
                 lfUnderline = description.Underline ? (byte)1 : (byte)0,
@@ -1389,6 +1430,32 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                 if (previousFont != IntPtr.Zero)
                     SelectObject(hdc, previousFont);
 
+                if (!drawn)
+                    return false;
+
+                CopyRows(_raster.Pixels, _raster.Width, pixels, width, width, height);
+            }
+
+            return true;
+        }
+
+        public bool RasterizeText(IntPtr font, string text, TextLayout layout, Span<uint> pixels, int width, int height,
+            int x, int y, uint textColor, uint backColor, bool opaque, uint options)
+        {
+            if (width <= 0 || height <= 0 || pixels.Length < width * height)
+                return false;
+
+            lock (MetricsLock)
+            {
+                if (!_raster.EnsureRoom(width, height))
+                    return false;
+
+                CopyRows(pixels, width, _raster.Pixels, _raster.Width, width, height);
+                bool drawn = DrawText(_raster.Dc, font, text, layout, x, y, default, textColor, backColor, opaque,
+                    options & (ITextMetricsSupport.EtoGlyphIndex | ITextMetricsSupport.EtoPdy));
+
+                // The DIB bits are only current once the batch is flushed.
+                GdiFlush();
                 if (!drawn)
                     return false;
 
@@ -3195,6 +3262,15 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
 
         [DllImport("gdi32.dll", SetLastError = true)]
         private static extern int SetBkMode(IntPtr hdc, int iBkMode);
+
+        [DllImport("gdi32.dll")]
+        private static extern uint SetTextAlign(IntPtr hdc, uint align);
+
+        [DllImport("gdi32.dll")]
+        private static extern int SaveDC(IntPtr hdc);
+
+        [DllImport("gdi32.dll")]
+        private static extern bool RestoreDC(IntPtr hdc, int saved);
 
         [DllImport("gdi32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
         [return: MarshalAs(UnmanagedType.Bool)]

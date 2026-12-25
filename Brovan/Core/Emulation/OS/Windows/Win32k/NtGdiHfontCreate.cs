@@ -44,7 +44,9 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 Data[27],
                 ReadFaceName(Data),
                 Data[24],
-                Data[26]);
+                Data[26],
+                BinaryPrimitives.ReadInt32LittleEndian(Data.Slice(8)),
+                BinaryPrimitives.ReadInt32LittleEndian(Data.Slice(12)));
 
             ulong Handle = Win32kHelper.CreateFont(Instance, Description, Data.Slice(0, Win32kHelper.StoredEnumLogFontSize).ToArray());
             Instance.SetLastWinError(Handle == 0 ? Win32kHelper.ERROR_INVALID_PARAMETER : 0u);

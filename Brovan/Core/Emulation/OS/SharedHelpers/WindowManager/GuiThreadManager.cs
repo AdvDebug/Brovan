@@ -46,6 +46,7 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
         public int RectRight;
         public int RectBottom;
         public string Text;
+        public TextLayout Layout;
         public GdiClipRect[] Clip;
         public object Request;
         public GdiPrimitive Primitive;
@@ -541,7 +542,7 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
         }
 
         public void EnqueueTextRender(ulong hwnd, IntPtr font, string text, int x, int y, int rectLeft, int rectTop, int rectRight, int rectBottom, uint options,
-            uint textColor, uint backColor, bool opaque, GdiClipRect[] clip)
+            uint textColor, uint backColor, bool opaque, GdiClipRect[] clip, TextLayout layout = null)
         {
             if (_disposed || string.IsNullOrEmpty(text) && (options & ITextMetricsSupport.EtoOpaque) == 0)
                 return;
@@ -563,6 +564,7 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                 BackColor = backColor,
                 OpaqueText = opaque,
                 Clip = clip,
+                Layout = layout,
             });
         }
 
@@ -1018,6 +1020,17 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                 x, y, textColor, backColor, opaque, options);
         }
 
+        public bool RasterizeText(IntPtr font, string text, TextLayout layout, Span<uint> pixels, int width, int height,
+            int x, int y, uint textColor, uint backColor, bool opaque, uint options)
+        {
+            if (_disposed || !WaitForInitialization())
+                return false;
+
+            ITextMetricsSupport support = _textMetrics;
+            return support != null && support.RasterizeText(font, text ?? string.Empty, layout, pixels, width, height,
+                x, y, textColor, backColor, opaque, options);
+        }
+
         public IntPtr CreateFont(in FontDescription description)
         {
             if (_disposed || !WaitForInitialization())
@@ -1313,6 +1326,15 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                     if (window != null && _textRender != null)
                     {
                         BackingStore store = EnsureStore(window, command.Hwnd);
+                        GdiClipRect rect = new GdiClipRect { Left = command.RectLeft, Top = command.RectTop, Right = command.RectRight, Bottom = command.RectBottom };
+                        if (command.Layout != null)
+                        {
+                            _textRender.RenderText(window.NativeHandle, command.Font, command.Text, command.Layout, command.X, command.Y, rect,
+                                command.TextOptions, command.TextColor, command.BackColor, command.OpaqueText, command.Clip);
+                            store?.RecordText(command.Layout.Box, rect, command.TextOptions, command.Clip);
+                            return;
+                        }
+
                         _textRender.RenderText(
                             window.NativeHandle,
                             command.Hwnd,
@@ -1330,9 +1352,7 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                             command.OpaqueText,
                             command.Clip);
 
-                        store?.RecordText(_textMetrics, command.Font, command.Text, command.X, command.Y,
-                            new GdiClipRect { Left = command.RectLeft, Top = command.RectTop, Right = command.RectRight, Bottom = command.RectBottom },
-                            command.TextOptions, command.Clip);
+                        store?.RecordText(_textMetrics, command.Font, command.Text, command.X, command.Y, rect, command.TextOptions, command.Clip);
                     }
 
                     return;

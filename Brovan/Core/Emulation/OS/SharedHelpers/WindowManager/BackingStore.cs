@@ -352,6 +352,15 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
             AddDrawn(bounds, clip, false);
         }
 
+        public void RecordText(in GdiClipRect touched, in GdiClipRect rect, uint options, GdiClipRect[] clip)
+        {
+            GdiClipRect box = Normalize(rect.Left, rect.Top, rect.Right, rect.Bottom, 0);
+            if ((options & ITextMetricsSupport.EtoOpaque) != 0)
+                AddDrawn(box, clip, true);
+
+            AddDrawn((options & ITextMetricsSupport.EtoClipped) != 0 ? Win32kHelper.Intersect(touched, box) : touched, clip, false);
+        }
+
         // Covers is true only when every pixel inside the bounds and the clip is written without reading the window.
         private void AddDrawn(in GdiClipRect bounds, GdiClipRect[] clip, bool covers)
         {

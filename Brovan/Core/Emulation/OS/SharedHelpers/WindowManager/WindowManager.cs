@@ -902,6 +902,12 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
     {
         void RenderText(IntPtr windowHandle, ulong hwnd, IntPtr font, string text, int x, int y, int rectLeft, int rectTop, int rectRight, int rectBottom, uint options,
             uint textColor, uint backColor, bool opaque, GdiClipRect[] clip);
+
+        // Called on a backend with realized font facts only.
+        void RenderText(IntPtr windowHandle, IntPtr font, string text, TextLayout layout, int x, int y, in GdiClipRect rect, uint options,
+            uint textColor, uint backColor, bool opaque, GdiClipRect[] clip)
+        {
+        }
     }
 
     public enum GdiPrimitiveKind
@@ -1036,7 +1042,22 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
         byte PitchAndFamily,
         string FaceName,
         byte OutPrecision,
-        byte Quality);
+        byte Quality,
+        int Escapement = 0,
+        int Orientation = 0);
+
+    // What the string and its position do not say. Plain text has none.
+    public sealed class TextLayout
+    {
+        // One advance for each character, or a pair of them with EtoPdy. Null when the font gives the advances.
+        public int[] Dx;
+
+        // The TA_* bits of the position.
+        public uint Align;
+
+        // All that the text can touch, in the coordinates of the position.
+        public GdiClipRect Box;
+    }
 
     public sealed class FontFamilyData
     {
@@ -1185,6 +1206,9 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
         // True when the members below give GDI's answer for every font, so a failure is final. They never get a zero font.
         bool HasRealizedFontFacts => false;
 
+        bool RasterizeText(IntPtr font, string text, TextLayout layout, Span<uint> pixels, int width, int height,
+            int x, int y, uint textColor, uint backColor, bool opaque, uint options) => false;
+
         uint GetFontData(IntPtr font, uint table, uint offset, Span<byte> buffer) => NoFontData;
 
         string GetRealizedFace(IntPtr font) => null;
@@ -1230,6 +1254,7 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
         public const uint EtoOpaque = 0x0002;
         public const uint EtoClipped = 0x0004;
         public const uint EtoGlyphIndex = 0x0010;
+        public const uint EtoPdy = 0x2000;
     }
 
     [Flags]
