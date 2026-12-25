@@ -3772,6 +3772,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         private const int MessageBoxStringStride = 40;
         private const int MessageBoxStringCaptionBytes = 32;
         private const ulong UserServerInfoBorderWidthOffset = 0x1454;
+        private const ulong UserServerInfoBitsPixelOffset = 0x1B54;
         private const ulong UserServerInfoLogPixelsOffset = 0x1B56;
         private const ulong UserServerInfoProcessDpiGenerationOffset = 0x1B66;
         private const ulong UserServerInfoOemToAnsiOffset = 0x564;
@@ -8521,6 +8522,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return;
 
             uint Dpi = HostDisplayMetrics.SystemDpi;
+            Emulator._emulator.WriteMemory(UserServerInfoAddress + UserServerInfoBitsPixelOffset, Win32kHelper.DisplayBitsPerPixel, 2);
             Emulator._emulator.WriteMemory(UserServerInfoAddress + UserServerInfoLogPixelsOffset, Dpi, 2);
             Emulator._emulator.WriteMemory(UserServerInfoAddress + UserServerInfoBorderWidthOffset, WindowBorderWidth, 4);
             WriteUserMessageFont(UserServerInfoAddress + UserServerInfoMessageFontOffset, Dpi);
