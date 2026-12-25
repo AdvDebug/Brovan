@@ -63,6 +63,14 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             internal bool HasTargets => Targets[0] != null || Targets[1] != null || Targets[2] != null;
 
             internal bool InFlight => Raster != null || Slot != null;
+
+            internal bool Names(DxgkCompositionSurface Surface) => BaseSurface == Surface;
+
+            internal void Unname(DxgkCompositionSurface Surface)
+            {
+                if (BaseSurface == Surface)
+                    BaseSurface = null;
+            }
         }
 
         internal Compositor(CompositionProcess Process)
@@ -133,11 +141,10 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
             DxgkCompositionSurface Surface = Present.Buffer.Surface;
             bool Composed = GetComposedWindow(Instance, Hwnd) != null;
-            if (Window.BaseSurface != Surface || !Composed)
-            {
-                EndInput(Instance, Window.BaseSurface, GiveBack: false);
-                Window.BaseSurface = Composed ? Surface : null;
-            }
+            DxgkCompositionSurface Old = Window.BaseSurface;
+            Window.BaseSurface = Composed ? Surface : null;
+            if (Old != Window.BaseSurface)
+                NameGone(Instance, Old);
 
             if (!Composed)
                 return false;
@@ -148,40 +155,43 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             return true;
         }
 
+        // Given back, the window shows the newest present alone, as DWM shows the swapchain once the targets are gone.
         private void EndBase(BinaryEmulator Instance, WindowState Window)
         {
-            EndInput(Instance, Window.BaseSurface, GiveBack: true);
+            DxgkCompositionSurface Surface = Window.BaseSurface;
             Window.BaseSurface = null;
+            if (GetInput(Surface) is FlipInput Input)
+                MarkUndrawn(Instance, Input.Waiting, GiveBack: Input.Newest);
+
+            NameGone(Instance, Surface);
         }
 
-        // Given back, the window shows the newest present alone, as DWM shows the swapchain once the targets are gone.
-        private void EndInput(BinaryEmulator Instance, DxgkCompositionSurface Surface, bool GiveBack)
+        private bool IsNamed(DxgkCompositionSurface Surface)
         {
-            if (Surface == null)
-                return;
-
-            if (Inputs.Remove(Surface, out FlipInput Input))
+            foreach (WindowState Window in Windows.Values)
             {
-                foreach (DxgkPresentPacket Present in Input.Waiting)
-                    DxgkComposition.MarkUndrawn(Present);
-
-                if (GiveBack && Input.Newest != null)
-                    DxgkComposition.HandBack(Instance, Input.Newest);
-
-                foreach (DxgkPresentPacket Present in Input.Waiting)
-                    Present.Buffer.RetireConsumed(Instance);
-
-                Instance.WakeSignal.Bump();
+                if (Window.Names(Surface))
+                    return true;
             }
 
+            return false;
+        }
+
+        private void NameGone(BinaryEmulator Instance, DxgkCompositionSurface Surface)
+        {
+            if (Surface == null || IsNamed(Surface) || !Inputs.TryGetValue(Surface, out FlipInput Input))
+                return;
+
+            MarkUndrawn(Instance, Input.Waiting);
             ForgetSurface(Surface);
+            Instance.WakeSignal.Bump();
         }
 
         private FlipInput GetInput(DxgkCompositionSurface Surface) => Surface != null && Inputs.TryGetValue(Surface, out FlipInput Input) ? Input : null;
 
-        private static void MarkUndrawn(BinaryEmulator Instance, List<DxgkPresentPacket> Presents)
+        private static void MarkUndrawn(BinaryEmulator Instance, List<DxgkPresentPacket> Presents, DxgkPresentPacket GiveBack = null)
         {
-            if (Presents == null || Presents.Count == 0)
+            if (Presents == null || Presents.Count == 0 && GiveBack == null)
                 return;
 
             foreach (DxgkPresentPacket Present in Presents)
@@ -189,6 +199,9 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 if (Present.Slot == null)
                     DxgkComposition.MarkUndrawn(Present);
             }
+
+            if (GiveBack != null)
+                DxgkComposition.HandBack(Instance, GiveBack);
 
             foreach (DxgkPresentPacket Present in Presents)
                 Present.Buffer.RetireConsumed(Instance);
@@ -202,7 +215,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             if (!Windows.Remove(Hwnd, out WindowState Window))
                 return;
 
-            EndInput(Instance, Window.BaseSurface, GiveBack: false);
+            NameGone(Instance, Window.BaseSurface);
             MarkUndrawn(Instance, Window.FramePresents);
             Discard(Window);
             ReleaseTargets(Instance, Window);
@@ -647,6 +660,9 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
         internal void ForgetSurface(DxgkCompositionSurface Surface)
         {
+            foreach (WindowState Window in Windows.Values)
+                Window.Unname(Surface);
+
             Inputs.Remove(Surface);
             if (Surfaces.ContainsKey(Surface))
                 ForgottenSurfaces.Add(Surface);
