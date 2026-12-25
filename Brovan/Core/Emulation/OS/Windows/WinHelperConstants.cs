@@ -2741,6 +2741,9 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         internal bool IsMoved => _moved;
 
+        // Set under KernelLock.
+        internal WinSharedMutex MovedTo;
+
         internal void ReadState(out uint Owner, out int Recursion, out bool WasAbandoned)
         {
             using RankedLock.Scope StateScope = EnterStateScope();
@@ -3097,7 +3100,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         }
 
         // The record at the home that keeps the count. Set before the first handle for a named semaphore of the session and by
-        // the first push for one with no name, under the state lock, and never cleared.
+        // the first push or launch for one with no name, under the state lock, and never cleared.
         private volatile SharedEventKey _shared;
 
         internal SharedEventKey Shared { get => _shared; init => _shared = value; }

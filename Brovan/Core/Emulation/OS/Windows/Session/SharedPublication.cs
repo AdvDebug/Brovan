@@ -3,17 +3,13 @@ using Brovan.Core.Helpers;
 
 namespace Brovan.Core.Emulation.OS.Windows
 {
-    /// <summary>
-    /// The events that one launch shares, or the event, mutex or semaphore that one push shares, and the tickets that carry
-    /// them to the recipient.
-    /// </summary>
     internal sealed class SharedPublication : IAbandonableWork
     {
         // The delivery's timeout, then the time the target's redeem may take to reach the home.
         private const int PushMilliseconds = 2 * GuestSessionMailbox.ResponseTimeoutMilliseconds;
 
-        // A mutex whose state changed while the home made its record is published again this many times.
-        private const int MutexAttempts = 3;
+        // A state that changed while the home made the record, or a wait that only passed, gets another attempt.
+        private const int Attempts = 3;
 
         // The tickets of a launch name this token, so the launch never draws another one. Zero for a push.
         internal readonly uint SpawnToken;
@@ -25,16 +21,12 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         private readonly TaskCompletionSource<SharedPublication> Completion;
         private readonly TicketRecipient Recipient;
-        private readonly WinEvent[] Selected;
 
-        // The mutex of a push, and its proxy once the home keeps its state.
-        private WinMutex Mutex;
+        // The proxy of a mutex takes its place once the home keeps its state.
+        private readonly List<IHandleObject> Objects;
+        private int _publishing;
 
-        // The semaphore of a push.
-        private WinSemaphore Semaphore;
-
-        // Why a push has no ticket, in the words of its Issues line.
-        internal string Failure { get; private set; } = "got no ticket from the home";
+        private readonly Dictionary<IHandleObject, string> Failures = new Dictionary<IHandleObject, string>(ReferenceEqualityComparer.Instance);
         private readonly Dictionary<IHandleObject, ulong> Tickets = new Dictionary<IHandleObject, ulong>(ReferenceEqualityComparer.Instance);
 
         // A push keeps a handle on its object until the delivery has it, so the object has a holder at the home.
@@ -42,10 +34,10 @@ namespace Brovan.Core.Emulation.OS.Windows
         private bool _exported;
         private int _ended;
 
-        private SharedPublication(in TicketRecipient Recipient, WinEvent[] Selected)
+        private SharedPublication(in TicketRecipient Recipient, List<IHandleObject> Objects)
         {
             this.Recipient = Recipient;
-            this.Selected = Selected;
+            this.Objects = Objects;
             SpawnToken = Recipient.Launch;
             Completion = new TaskCompletionSource<SharedPublication>(this, TaskCreationOptions.RunContinuationsAsynchronously);
         }
@@ -60,88 +52,79 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (SharedObjectHome.Disabled || GuestSession.OwnSlot < 0)
                 return null;
 
-            List<WinEvent> Events = null;
+            List<IHandleObject> Carried = null;
             int Skipped = 0;
             foreach (IHandleObject Object in Objects)
             {
-                if (Object is not WinEvent { IsNamed: false } Event || (!Event.IsShared && Event.EverUsedLocally) || (Events != null && Events.Contains(Event)))
+                if (Object is not (WinEvent or WinMutex or WinSemaphore) || RefusalOf(Object) != null || (Carried != null && Carried.Contains(Object)))
                     continue;
 
-                if (Events != null && Events.Count == SharedObjectHome.MaxLaunchEvents)
+                if (Carried != null && Carried.Count == SharedObjectHome.MaxLaunchObjects)
                     Skipped++;
                 else
-                    (Events ??= new List<WinEvent>()).Add(Event);
+                    (Carried ??= new List<IHandleObject>()).Add(Object);
             }
 
-            if (Events == null)
+            if (Carried == null)
                 return null;
 
             if (Skipped != 0)
-                Utils.LogError($"[SharedPublication] One launch carries {SharedObjectHome.MaxLaunchEvents} shared events, so {Skipped} more do not cross.");
+                Utils.LogError($"[SharedPublication] One launch carries {SharedObjectHome.MaxLaunchObjects} shared objects, so {Skipped} more do not cross.");
 
-            SharedPublication Publication = new SharedPublication(TicketRecipient.OfLaunch(GuestProcessLauncher.NextSpawnToken()), Events.ToArray());
+            SharedPublication Publication = new SharedPublication(TicketRecipient.OfLaunch(GuestProcessLauncher.NextSpawnToken()), Carried);
             Publication.Publish(Instance);
             return Publication;
         }
 
-        // Runs under KernelLock, for an event with no name that this process never used.
-        internal static SharedPublication BeginPush(BinaryEmulator Instance, WinEvent Event, in MemberIncarnation Target, in HeldHandle Held)
+        // Null when the object can go to the home.
+        internal static string RefusalOf(IHandleObject Object)
+            => Object is WaitableHandleObject { IsNamed: true } ? "has a name"
+                : Object is WinEvent { IsShared: false, EverUsedLocally: true } ? "was used in this process"
+                : null;
+
+        internal static string KindOf(IHandleObject Object) => Object is WinEvent ? "Event" : Object is WinSemaphore ? "Semaphore" : "Mutex";
+
+        internal string FailureOf(IHandleObject Object) => Failures.GetValueOrDefault(Object, "got no ticket from the home");
+
+        // Runs under KernelLock.
+        internal static SharedPublication BeginPush(BinaryEmulator Instance, IHandleObject Object, in MemberIncarnation Target, in HeldHandle Held)
         {
-            SharedPublication Publication = new SharedPublication(TicketRecipient.OfMember(Target), new[] { Event }) { Held = Held };
+            SharedPublication Publication = new SharedPublication(TicketRecipient.OfMember(Target), new List<IHandleObject> { Object }) { Held = Held };
             Publication.Publish(Instance);
-            return Publication;
-        }
-
-        // Runs under KernelLock, for a mutex with no name.
-        internal static SharedPublication BeginPush(BinaryEmulator Instance, WinMutex Mutex, in MemberIncarnation Target, in HeldHandle Held)
-        {
-            SharedPublication Publication = new SharedPublication(TicketRecipient.OfMember(Target), Array.Empty<WinEvent>()) { Mutex = Mutex, Held = Held };
-            if (Mutex is WinSharedMutex)
-                Publication.Export(Instance);
-            else
-                Publication.PublishMutex(Instance, 1);
-            return Publication;
-        }
-
-        // Runs under KernelLock, for a semaphore with no name.
-        internal static SharedPublication BeginPush(BinaryEmulator Instance, WinSemaphore Semaphore, in MemberIncarnation Target, in HeldHandle Held)
-        {
-            SharedPublication Publication = new SharedPublication(TicketRecipient.OfMember(Target), Array.Empty<WinEvent>()) { Semaphore = Semaphore, Held = Held };
-            if (Semaphore.IsShared)
-                Publication.Export(Instance);
-            else
-                Publication.PublishSemaphore(Instance);
             return Publication;
         }
 
         // The delivery keeps the object from here on.
         internal HeldHandle TakeHold()
         {
-            HeldHandle Taken = Held;
+            // Another publication can have put a proxy at the held handle.
+            HeldHandle Taken = Held.Object is WinMutex { MovedTo: { } Moved } ? Held with { Object = Moved } : Held;
             Held = default;
             return Taken;
         }
 
-        internal bool TryGetTicket(WinEvent Event, out SharedEventKey Key, out ulong Ticket)
+        internal bool TryGetTicket(IHandleObject Object, out SharedEventKey Key, out ulong Ticket)
         {
-            Key = Event.Shared;
-            return Tickets.TryGetValue(Event, out Ticket) && Key != null;
+            if (Object is WinMutex { MovedTo: { } Moved })
+                Object = Moved;
+
+            Ticket = 0;
+            return SharedObjectClient.TryGetKey(Object, out Key) && Tickets.TryGetValue(Object, out Ticket);
         }
 
-        internal bool TryGetMutexTicket(out SharedEventKey Key, out ulong Ticket)
-        {
-            Ticket = 0;
-            return SharedObjectClient.TryGetKey(Mutex, out Key) && Tickets.TryGetValue(Mutex, out Ticket);
-        }
+        // A push holds its object. An object of a launch stays with the handles of this process.
+        private bool IsKept(BinaryEmulator Instance, IHandleObject Object)
+            => Recipient.IsLaunch ? Instance.WinHelper.HandleManager.HasHandleToObject(Object) : Instance.WinHelper.StillHolds(Held);
 
-        internal bool TryGetSemaphoreTicket(out SharedEventKey Key, out ulong Ticket)
+        private void Replace(int Index, IHandleObject Object)
         {
-            Ticket = 0;
-            return SharedObjectClient.TryGetKey(Semaphore, out Key) && Tickets.TryGetValue(Semaphore, out Ticket);
+            if (ReferenceEquals(Held.Object, Objects[Index]))
+                Held = Held with { Object = Object };
+            Objects[Index] = Object;
         }
 
         // The record starts with a count of zero. The share takes the count the semaphore has then, and a release gives it to the home.
-        private void PublishSemaphore(BinaryEmulator Instance)
+        private void PublishSemaphore(BinaryEmulator Instance, WinSemaphore Semaphore, int Attempt)
         {
             byte[] Input = SharedObjectClient.Request(Instance, sizeof(int), out Span<byte> Body);
             BinaryPrimitives.WriteInt32LittleEndian(Body, Semaphore.MaximumCount);
@@ -150,21 +133,26 @@ namespace Brovan.Core.Emulation.OS.Windows
                 {
                     if (Status != NTSTATUS.STATUS_SUCCESS || Answer.Length < SharedObjectHome.RecordBytes || Result != SharedObjectHome.TableEpoch)
                     {
-                        Utils.LogError($"[SharedPublication] The home made no record for the semaphore of a push ({Status}), so it does not cross.");
-                        Fail(Instance, "got no record from the home");
+                        Utils.LogError($"[SharedPublication] The home made no record for a semaphore of {Subject} ({Status}), so it does not cross.");
+                        Fail(Instance, Semaphore, "got no record from the home");
                         return Status;
                     }
 
                     SharedEventKey Key = new SharedEventKey(BinaryPrimitives.ReadInt32LittleEndian(Answer), BinaryPrimitives.ReadUInt32LittleEndian(Answer.Slice(4)), Result);
-                    if (!Instance.WinHelper.StillHolds(Held) || !Semaphore.TryShare(Instance, Key, out int Count))
+
+                    // The last close of a semaphore that is not shared yet tells the home nothing, so the check comes after the share.
+                    int Count = 0;
+                    if (IsEnded || !Semaphore.TryShare(Instance, Key, out Count) || !IsKept(Instance, Semaphore))
                     {
                         PostClose(Instance, Key.RecordId, Key.RecordGeneration);
 
-                        // Another push can have shared the semaphore while this one waited for its record.
-                        if (Semaphore.IsShared)
-                            Export(Instance);
+                        // Another publication can have shared the semaphore while this one waited for its record.
+                        if (Semaphore.IsShared || IsEnded)
+                            Published(Instance);
+                        else if (Attempt < Attempts)
+                            PublishSemaphore(Instance, Semaphore, Attempt + 1);
                         else
-                            Fail(Instance, "has a wait of this process or a use that stays in it");
+                            Fail(Instance, Semaphore, "has a wait of this process or a use that stays in it");
                         return Status;
                     }
 
@@ -176,16 +164,16 @@ namespace Brovan.Core.Emulation.OS.Windows
                             SharedObjectClient.Ignore));
                     }
 
-                    Export(Instance);
+                    Published(Instance);
                     return Status;
                 }));
         }
 
         // The record starts in the state the mutex has now. The answer moves the mutex only if it still has that state,
         // so the home and this process never both decide it.
-        private void PublishMutex(BinaryEmulator Instance, int Attempt)
+        private void PublishMutex(BinaryEmulator Instance, int Index, int Attempt)
         {
-            WinMutex Local = Mutex;
+            WinMutex Local = (WinMutex)Objects[Index];
             uint OwnerThread;
             int Recursion;
             bool WasAbandoned;
@@ -221,39 +209,39 @@ namespace Brovan.Core.Emulation.OS.Windows
                 {
                     if (Status != NTSTATUS.STATUS_SUCCESS || Answer.Length < SharedObjectHome.RecordBytes || Result != SharedObjectHome.TableEpoch)
                     {
-                        Utils.LogError($"[SharedPublication] The home made no record for the mutex of a push ({Status}), so it does not cross.");
-                        Fail(Instance, "got no record from the home");
+                        Utils.LogError($"[SharedPublication] The home made no record for a mutex of {Subject} ({Status}), so it does not cross.");
+                        Fail(Instance, Local, "got no record from the home");
                         return Status;
                     }
 
                     int Id = BinaryPrimitives.ReadInt32LittleEndian(Answer);
                     uint Generation = BinaryPrimitives.ReadUInt32LittleEndian(Answer.Slice(4));
-                    if (TryMove(Instance, Local, new SharedEventKey(Id, Generation, Result), OwnerThread, Recursion, WasAbandoned))
+                    if (TryMove(Instance, Index, new SharedEventKey(Id, Generation, Result), OwnerThread, Recursion, WasAbandoned))
                     {
-                        Export(Instance);
+                        Published(Instance);
                         return Status;
                     }
 
                     // The record names a state the mutex no longer has, so it goes.
                     PostClose(Instance, Id, Generation);
-                    if (Mutex is WinSharedMutex)
-                        Export(Instance);
-                    else if (Local.IsNamedByWait(Instance))
-                        Fail(Instance, "has a wait of this process");
-                    else if (!Instance.WinHelper.StillHolds(Held))
-                        Fail(Instance, "lost the handle that kept it");
-                    else if (Attempt < MutexAttempts && Volatile.Read(ref _ended) == 0)
-                        PublishMutex(Instance, Attempt + 1);
+                    if (Objects[Index] is WinSharedMutex || IsEnded)
+                        Published(Instance);
+                    else if (!IsKept(Instance, Local))
+                        Fail(Instance, Local, "lost the handle that kept it");
+                    else if (Attempt < Attempts)
+                        PublishMutex(Instance, Index, Attempt + 1);
                     else
-                        Fail(Instance, "changed its state while the home made its record");
+                        Fail(Instance, Local, "has a wait of this process, or its state changed each time");
                     return Status;
                 }));
         }
 
-        private void Fail(BinaryEmulator Instance, string Reason)
+        private bool IsEnded => Volatile.Read(ref _ended) != 0;
+
+        private void Fail(BinaryEmulator Instance, IHandleObject Object, string Reason)
         {
-            Failure = Reason;
-            Complete(Instance);
+            Failures[Object] = Reason;
+            Published(Instance);
         }
 
         private static void PostClose(BinaryEmulator Instance, int Id, uint Generation)
@@ -261,45 +249,69 @@ namespace Brovan.Core.Emulation.OS.Windows
                 SharedObjectClient.Ignore));
 
         // Runs under KernelLock. Every handle of the mutex names the proxy afterwards, the held one too.
-        private bool TryMove(BinaryEmulator Instance, WinMutex Local, SharedEventKey Key, uint OwnerThread, int Recursion, bool WasAbandoned)
+        private bool TryMove(BinaryEmulator Instance, int Index, SharedEventKey Key, uint OwnerThread, int Recursion, bool WasAbandoned)
         {
             WinSysHelper Helper = Instance.WinHelper;
-            if (!Helper.StillHolds(Held) || !Local.TryMove(Instance, OwnerThread, Recursion, WasAbandoned))
-            {
-                // Another push moved the mutex while this one waited for its record.
-                if (Helper.HandleManager.GetObjectByHandle(Held.Handle) is WinSharedMutex Moved && ReferenceEquals(Held.Object, Local) && Local.IsMoved)
-                {
-                    Mutex = Moved;
-                    Held = Held with { Object = Moved };
-                }
+            WinMutex Local = (WinMutex)Objects[Index];
 
+            // Another publication moved the mutex while this one waited for its record.
+            if (Local.MovedTo is { } Moved)
+                Replace(Index, Moved);
+            if (IsEnded || Local.IsMoved || !IsKept(Instance, Local) || !Local.TryMove(Instance, OwnerThread, Recursion, WasAbandoned))
                 return false;
-            }
 
             WinSharedMutex Proxy = new WinSharedMutex { Name = Local.Name, RecordId = Key.RecordId, RecordGeneration = Key.RecordGeneration, TableEpoch = Key.TableEpoch };
             Helper.HandleManager.ReplaceObject(Local, Proxy);
             Helper.WinMutexes.Remove(Local);
             Helper.WinMutexes.Add(Proxy);
-            Mutex = Proxy;
-            Held = Held with { Object = Proxy };
+            Local.MovedTo = Proxy;
+            Replace(Index, Proxy);
             return true;
         }
 
         private void Publish(BinaryEmulator Instance)
         {
-            List<WinEvent> Fresh = new List<WinEvent>();
-            foreach (WinEvent Event in Selected)
+            // This process can be the home, and then an answer comes inside the request.
+            _publishing = 1;
+            PublishEvents(Instance);
+            for (int Index = 0; Index < Objects.Count; Index++)
             {
-                if (!Event.IsShared)
+                switch (Objects[Index])
+                {
+                    case WinMutex Mutex when Mutex is not WinSharedMutex:
+                        _publishing++;
+                        PublishMutex(Instance, Index, 1);
+                        break;
+
+                    case WinSemaphore { IsShared: false } Semaphore:
+                        _publishing++;
+                        PublishSemaphore(Instance, Semaphore, 1);
+                        break;
+                }
+            }
+
+            Published(Instance);
+        }
+
+        private void Published(BinaryEmulator Instance)
+        {
+            if (--_publishing == 0)
+                Export(Instance);
+        }
+
+        private void PublishEvents(BinaryEmulator Instance)
+        {
+            List<WinEvent> Fresh = new List<WinEvent>();
+            foreach (IHandleObject Object in Objects)
+            {
+                if (Object is WinEvent { IsShared: false } Event)
                     Fresh.Add(Event);
             }
 
             if (Fresh.Count == 0)
-            {
-                Export(Instance);
                 return;
-            }
 
+            _publishing++;
             byte[] Input = SharedObjectClient.Request(Instance, SharedObjectHome.LaunchHeaderBytes + Fresh.Count, out Span<byte> Body);
             BinaryPrimitives.WriteInt32LittleEndian(Body, Fresh.Count);
             for (int Index = 0; Index < Fresh.Count; Index++)
@@ -313,7 +325,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                     else
                         Utils.LogError($"[SharedPublication] The home made no records for {Fresh.Count} events of {Subject} ({Status}), so they do not cross.");
 
-                    Export(Instance);
+                    Published(Instance);
                     return Status;
                 }));
         }
@@ -340,20 +352,14 @@ namespace Brovan.Core.Emulation.OS.Windows
         {
             ulong Epoch = SharedObjectHome.TableEpoch;
             List<IHandleObject> Shared = new List<IHandleObject>();
-            foreach (WinEvent Event in Selected)
+            foreach (IHandleObject Object in Objects)
             {
-                // An event with no handle left has no hold at the home, and one refused record would refuse the whole request.
-                if (Event.Shared is SharedEventKey Key && Key.TableEpoch == Epoch && Instance.WinHelper.HandleManager.HasHandleToObject(Event))
-                    Shared.Add(Event);
+                // An object with no handle left has no hold at the home, and one refused record would refuse the whole request.
+                if (SharedObjectClient.TryGetKey(Object, out SharedEventKey Key) && Key.TableEpoch == Epoch && Instance.WinHelper.HandleManager.HasHandleToObject(Object))
+                    Shared.Add(Object);
             }
 
-            if (SharedObjectClient.TryGetKey(Mutex, out SharedEventKey MutexKey) && MutexKey.TableEpoch == Epoch && Instance.WinHelper.HandleManager.HasHandleToObject(Mutex))
-                Shared.Add(Mutex);
-
-            if (SharedObjectClient.TryGetKey(Semaphore, out SharedEventKey SemaphoreKey) && SemaphoreKey.TableEpoch == Epoch && Instance.WinHelper.HandleManager.HasHandleToObject(Semaphore))
-                Shared.Add(Semaphore);
-
-            if (Shared.Count == 0 || Volatile.Read(ref _ended) != 0)
+            if (Shared.Count == 0 || IsEnded)
             {
                 Complete(Instance);
                 return;
@@ -383,7 +389,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                             Tickets[Shared[Index]] = BinaryPrimitives.ReadUInt64LittleEndian(Answer.Slice(Index * SharedObjectHome.TicketBytes));
 
                         // The end of a push names its ticket, which an end that came before this answer did not have.
-                        if (!Recipient.IsLaunch && Volatile.Read(ref _ended) != 0)
+                        if (!Recipient.IsLaunch && IsEnded)
                             EndPush(Instance);
                     }
                     else
@@ -411,7 +417,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (!Recipient.IsLaunch)
                 EndPush(Instance);
             else if (_exported)
-                SharedEventLaunch.PostEnd(Instance, SpawnToken, 0);
+                SharedLaunch.PostEnd(Instance, SpawnToken, 0);
         }
 
         // Runs under KernelLock, once the target took the handle. The ticket is the target's from here, and the home keeps
@@ -422,7 +428,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return;
 
             foreach (ulong Ticket in Tickets.Values)
-                SharedEventLaunch.PostEnd(Instance, 0, Ticket, Delivered: true);
+                SharedLaunch.PostEnd(Instance, 0, Ticket, Delivered: true);
             Tickets.Clear();
         }
 
@@ -430,7 +436,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         internal void EndAbandoned(BinaryEmulator Instance)
         {
             if (Recipient.IsLaunch)
-                SharedEventLaunch.PostEnd(Instance, SpawnToken, 0);
+                SharedLaunch.PostEnd(Instance, SpawnToken, 0);
             else
                 EndPush(Instance);
         }
@@ -439,7 +445,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         {
             Instance.WinHelper.Release(TakeHold());
             foreach (ulong Ticket in Tickets.Values)
-                SharedEventLaunch.PostEnd(Instance, 0, Ticket);
+                SharedLaunch.PostEnd(Instance, 0, Ticket);
             Tickets.Clear();
         }
 
@@ -448,7 +454,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         {
             Interlocked.Exchange(ref Dropped, null)?.Invoke();
             if (Interlocked.Exchange(ref _ended, 1) == 0)
-                SharedEventLaunch.QueueEnd(this);
+                SharedLaunch.QueueEnd(this);
         }
     }
 }

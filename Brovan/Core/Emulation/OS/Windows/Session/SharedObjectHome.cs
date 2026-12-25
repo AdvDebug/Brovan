@@ -664,7 +664,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                         return NTSTATUS.STATUS_INVALID_PARAMETER;
 
                     int Count = BinaryPrimitives.ReadInt32LittleEndian(Body);
-                    if (Count <= 0 || Count > MaxLaunchEvents || Count > Body.Length - LaunchHeaderBytes)
+                    if (Count <= 0 || Count > MaxLaunchObjects || Count > Body.Length - LaunchHeaderBytes)
                         return NTSTATUS.STATUS_INVALID_PARAMETER;
                     if (Output.Length < Count * RecordBytes)
                         return NTSTATUS.STATUS_BUFFER_TOO_SMALL;
@@ -972,7 +972,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         internal const int MemberBytes = 24;
         internal const int MutexStateBytes = 20;
         internal const byte TicketDelivered = 1;
-        internal const int MaxLaunchEvents = 1024;
+        internal const int MaxLaunchObjects = 1024;
 
         internal static void EncodeRecord(Span<byte> Destination, int Id, uint Generation)
         {
@@ -1034,7 +1034,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         private static bool TryReadCount(ReadOnlySpan<byte> Body, int EntryBytes, out int Count)
         {
             Count = Body.Length < LaunchHeaderBytes ? 0 : BinaryPrimitives.ReadInt32LittleEndian(Body);
-            return Count > 0 && Count <= MaxLaunchEvents && Count <= (Body.Length - LaunchHeaderBytes) / EntryBytes;
+            return Count > 0 && Count <= MaxLaunchObjects && Count <= (Body.Length - LaunchHeaderBytes) / EntryBytes;
         }
 
         internal const int PacketBytes = 8;

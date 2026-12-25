@@ -250,15 +250,15 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             foreach (KeyValuePair<ulong, HandleEntry> Pair in Chosen)
             {
-                if (Pair.Value.Object is WinEvent Event)
+                if (Pair.Value.Object is WinEvent or WinMutex or WinSemaphore)
                 {
                     SharedEventKey Key = null;
                     ulong Ticket = 0;
-                    bool Carried = Publication != null && Publication.TryGetTicket(Event, out Key, out Ticket);
+                    bool Carried = Publication != null && Publication.TryGetTicket(Pair.Value.Object, out Key, out Ticket);
                     if (Carried)
-                        HandleTransfer.WriteSharedEvent(Writer, Pair.Key, Pair.Value, Event, Key, Ticket);
+                        HandleTransfer.WriteShared(Writer, Pair.Key, Pair.Value, Key, Ticket);
                     else
-                        WriteEventUncarried(Instance, Writer, Pair.Key, Pair.Value, Event, InheritHandles);
+                        WriteSharedUncarried(Instance, Writer, Pair.Key, Pair.Value, InheritHandles, Publication);
 
                     if (++Count > MaxEntries || Buffer.Length > MaxFileBytes)
                         break;
@@ -312,15 +312,14 @@ namespace Brovan.Core.Emulation.OS.Windows
             return Buffer.ToArray();
         }
 
-        private static void WriteEventUncarried(BinaryEmulator Instance, BinaryWriter Writer, ulong Handle, HandleEntry Entry, WinEvent Event, bool Inherited)
+        private static void WriteSharedUncarried(BinaryEmulator Instance, BinaryWriter Writer, ulong Handle, HandleEntry Entry, bool Inherited, SharedPublication Publication)
         {
             if ((Instance.Settings.Flags & LogFlags.Issues) != 0)
             {
-                string Reason = Event.IsNamed ? "has a name"
-                    : !Inherited ? "is a standard handle of a launch that inherits nothing"
-                    : Event.EverUsedLocally ? "was used in this process"
-                    : "got no ticket from the home";
-                Instance.TriggerEventMessage($"[-] Event handle 0x{Handle:X} {Reason}, so the new process gets a reserved value for it.", LogFlags.Issues);
+                string Reason = SharedPublication.RefusalOf(Entry.Object)
+                    ?? (!Inherited ? "is a standard handle of a launch that inherits nothing"
+                    : Publication?.FailureOf(Entry.Object) ?? "got no ticket from the home");
+                Instance.TriggerEventMessage($"[-] {SharedPublication.KindOf(Entry.Object)} handle 0x{Handle:X} {Reason}, so the new process gets a reserved value for it.", LogFlags.Issues);
             }
 
             HandleTransfer.WriteUncarried(Writer, Handle, Entry);

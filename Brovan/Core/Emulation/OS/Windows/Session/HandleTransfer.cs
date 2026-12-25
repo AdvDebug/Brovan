@@ -162,47 +162,38 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         internal static void WriteUncarried(BinaryWriter Writer, ulong Handle, HandleEntry Entry) => WriteHeader(Writer, Handle, Entry, KindUncarried);
 
-        // The ticket names who may adopt the event: the launch of a launch record, or the target member of a pushed record.
-        internal static byte[] WriteSharedEventRecord(ulong Handle, HandleEntry Entry, WinEvent Event, SharedEventKey Key, ulong Ticket)
+        internal static byte[] WriteSharedRecord(ulong Handle, HandleEntry Entry, SharedEventKey Key, ulong Ticket)
         {
             using MemoryStream Buffer = new MemoryStream();
             using (BinaryWriter Writer = new BinaryWriter(Buffer, Encoding.UTF8, true))
-                WriteSharedEvent(Writer, Handle, Entry, Event, Key, Ticket);
+                WriteShared(Writer, Handle, Entry, Key, Ticket);
             return Buffer.ToArray();
         }
 
-        internal static void WriteSharedEvent(BinaryWriter Writer, ulong Handle, HandleEntry Entry, WinEvent Event, SharedEventKey Key, ulong Ticket)
+        // The ticket names who may adopt the object: the launch of a launch record, or the target member of a pushed record.
+        internal static void WriteShared(BinaryWriter Writer, ulong Handle, HandleEntry Entry, SharedEventKey Key, ulong Ticket)
         {
-            WriteHeader(Writer, Handle, Entry, KindSharedEvent);
-            Writer.Write(Event.EventType);
+            switch (Entry.Object)
+            {
+                case WinEvent Event:
+                    WriteHeader(Writer, Handle, Entry, KindSharedEvent);
+                    Writer.Write(Event.EventType);
+                    break;
+
+                case WinSemaphore Semaphore:
+                    WriteHeader(Writer, Handle, Entry, KindSharedSemaphore);
+                    Writer.Write(Semaphore.MaximumCount);
+                    break;
+
+                default:
+                    WriteHeader(Writer, Handle, Entry, KindSharedMutex);
+                    break;
+            }
+
             Writer.Write(Key.RecordId);
             Writer.Write(Key.RecordGeneration);
             Writer.Write(Key.TableEpoch);
             Writer.Write(Ticket);
-        }
-
-        // Only a pushed record carries these kinds. Its ticket names the target member.
-        internal static byte[] WriteSharedMutexRecord(ulong Handle, HandleEntry Entry, SharedEventKey Key, ulong Ticket)
-            => WriteSharedRecord(Handle, Entry, KindSharedMutex, Key, Ticket);
-
-        internal static byte[] WriteSharedSemaphoreRecord(ulong Handle, HandleEntry Entry, WinSemaphore Semaphore, SharedEventKey Key, ulong Ticket)
-            => WriteSharedRecord(Handle, Entry, KindSharedSemaphore, Key, Ticket, Semaphore.MaximumCount);
-
-        private static byte[] WriteSharedRecord(ulong Handle, HandleEntry Entry, byte Kind, SharedEventKey Key, ulong Ticket, int? Maximum = null)
-        {
-            using MemoryStream Buffer = new MemoryStream();
-            using (BinaryWriter Writer = new BinaryWriter(Buffer, Encoding.UTF8, true))
-            {
-                WriteHeader(Writer, Handle, Entry, Kind);
-                if (Maximum != null)
-                    Writer.Write(Maximum.Value);
-                Writer.Write(Key.RecordId);
-                Writer.Write(Key.RecordGeneration);
-                Writer.Write(Key.TableEpoch);
-                Writer.Write(Ticket);
-            }
-
-            return Buffer.ToArray();
         }
 
         // Only a launch record carries this kind, because the exit cell it names lives as long as the launch.
@@ -281,7 +272,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         }
 
         // Each kind reads all of its fields before it takes anything, so a damaged record leaves nothing behind.
-        /// <param name="PushedTicket">The ticket of a shared event or mutex that was pushed, which the reader redeems once the handle is placed.</param>
+        /// <param name="PushedTicket">The ticket of a shared object that was pushed, which the reader redeems once the handle is placed.</param>
         private static IHandleObject? ReadObject(BinaryEmulator Emulator, WinSysHelper Helper, BinaryReader Reader, ulong Handle, AccessMask Access,
             Placement Placement, out ulong PushedTicket)
         {
@@ -395,7 +386,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                         throw new FormatException("a shared event with an unknown type or no ticket");
 
                     if (Placement == Placement.AtRecordValue)
-                        return SharedEventLaunch.Adopt(Helper, EventType, Key, Ticket, Handle);
+                        return SharedLaunch.Adopt(Key, Ticket, Handle, () => SharedPush.NewEvent(Helper, EventType, Key));
 
                     PushedTicket = Ticket;
                     return SharedPush.Adopt(Helper, EventType, Key);
@@ -405,8 +396,11 @@ namespace Brovan.Core.Emulation.OS.Windows
                 {
                     SharedEventKey Key = new SharedEventKey(Reader.ReadInt32(), Reader.ReadUInt32(), Reader.ReadUInt64());
                     ulong Ticket = Reader.ReadUInt64();
-                    if (Ticket == 0 || Placement == Placement.AtRecordValue)
-                        throw new FormatException("a shared mutex in a launch record, or with no ticket");
+                    if (Ticket == 0)
+                        throw new FormatException("a shared mutex with no ticket");
+
+                    if (Placement == Placement.AtRecordValue)
+                        return SharedLaunch.Adopt(Key, Ticket, Handle, () => SharedPush.NewMutex(Helper, Key));
 
                     PushedTicket = Ticket;
                     return SharedPush.AdoptMutex(Helper, Key);
@@ -417,8 +411,11 @@ namespace Brovan.Core.Emulation.OS.Windows
                     int Maximum = Reader.ReadInt32();
                     SharedEventKey Key = new SharedEventKey(Reader.ReadInt32(), Reader.ReadUInt32(), Reader.ReadUInt64());
                     ulong Ticket = Reader.ReadUInt64();
-                    if (Maximum <= 0 || Ticket == 0 || Placement == Placement.AtRecordValue)
-                        throw new FormatException("a shared semaphore in a launch record, with no maximum or with no ticket");
+                    if (Maximum <= 0 || Ticket == 0)
+                        throw new FormatException("a shared semaphore with no maximum or no ticket");
+
+                    if (Placement == Placement.AtRecordValue)
+                        return SharedLaunch.Adopt(Key, Ticket, Handle, () => SharedPush.NewSemaphore(Helper, Maximum, Key));
 
                     PushedTicket = Ticket;
                     return SharedPush.AdoptSemaphore(Helper, Maximum, Key);

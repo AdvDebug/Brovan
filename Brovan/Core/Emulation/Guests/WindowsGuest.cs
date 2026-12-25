@@ -2980,7 +2980,7 @@ namespace Brovan.Core.Emulation.Guests
             if (WinHelper.ServiceAttempt != null && !OS.Windows.RPC.Ports.ScmRun.HandOff(Instance))
                 throw new InvalidOperationException($"The start of service {WinHelper.ServiceAttempt.Name} that this process was made for has ended.");
 
-            OS.Windows.SharedEventLaunch.BindInherited(Instance);
+            OS.Windows.SharedLaunch.BindInherited(Instance);
             OS.Windows.ProcessHandleLaunch.BindInherited(Instance);
 
             bool Published = false;

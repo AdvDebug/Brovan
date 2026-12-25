@@ -781,16 +781,13 @@ namespace Brovan.Tests
         public void ExportIsAllOrNothing()
         {
             var E = NewEvent(ManualReset: true);
-            var M = Open(ParentMain);
             ulong[] Issued = new ulong[2];
-            Assert.Equal(NTSTATUS.STATUS_OBJECT_TYPE_MISMATCH, _table.Export(Parent, TicketRecipient.OfLaunch(Launch), long.MaxValue, new[] { E, M }, Issued));
             Assert.Equal(NTSTATUS.STATUS_INVALID_HANDLE, _table.Export(Parent, TicketRecipient.OfLaunch(Launch), long.MaxValue, new[] { E, new SharedElement(SharedObjectKind.Event, 9, 1) }, Issued));
             Assert.Equal(NTSTATUS.STATUS_INVALID_HANDLE, _table.Export(Child, TicketRecipient.OfLaunch(Launch), long.MaxValue, new[] { E }, Issued));
             Assert.Equal(NTSTATUS.STATUS_INVALID_PARAMETER, _table.Export(Parent, TicketRecipient.OfLaunch(0), long.MaxValue, new[] { E }, Issued));
 
             // No ticket was issued, so the record ends with its one holder.
             _table.Close(Parent, E.Id, E.Generation);
-            _table.Close(Parent, M.Id, M.Generation);
             Assert.True(_table.IsEmpty);
         }
 
@@ -1181,11 +1178,28 @@ namespace Brovan.Tests
         }
 
         [Fact]
-        public void ALaunchTicketCarriesNoMutex()
+        public void ALaunchTicketCarriesAMutexWithItsOwner()
         {
-            var M = NewMutex(ParentMain, Recursion: 0);
+            var M = NewMutex(ParentMain, Recursion: 1);
             ulong[] Issued = new ulong[1];
-            Assert.Equal(NTSTATUS.STATUS_OBJECT_TYPE_MISMATCH, _table.Export(Parent, TicketRecipient.OfLaunch(Launch), long.MaxValue, new[] { M }, Issued));
+            Assert.Equal(NTSTATUS.STATUS_SUCCESS, _table.Export(Parent, TicketRecipient.OfLaunch(Launch), long.MaxValue, new[] { M }, Issued));
+            Assert.Equal(NTSTATUS.STATUS_SUCCESS, _table.Redeem(Child, Launch, Issued[0], M.Id, M.Generation));
+
+            Assert.Equal(NTSTATUS.STATUS_TIMEOUT, _table.TryWait(ChildMain, ChildMainSequence, new[] { M }, false));
+        }
+
+        [Fact]
+        public void HandoverKeepsTheLaunchTicketsOfAMutexAndASemaphore()
+        {
+            var M = NewMutex(ParentMain, Recursion: 1);
+            _table.CreateSemaphore(Parent, 5, out int Id, out uint Generation);
+            var S = new SharedElement(SharedObjectKind.Semaphore, Id, Generation);
+            ulong[] Issued = new ulong[2];
+            Assert.Equal(NTSTATUS.STATUS_SUCCESS, _table.Export(Parent, TicketRecipient.OfLaunch(Launch), long.MaxValue, new[] { M, S }, Issued));
+
+            SharedObjectTable Loaded = Reload();
+            Assert.Equal(NTSTATUS.STATUS_SUCCESS, Loaded.Redeem(Child, Launch, Issued[0], M.Id, M.Generation));
+            Assert.Equal(NTSTATUS.STATUS_SUCCESS, Loaded.Redeem(Child, Launch, Issued[1], S.Id, S.Generation));
         }
 
         [Fact]

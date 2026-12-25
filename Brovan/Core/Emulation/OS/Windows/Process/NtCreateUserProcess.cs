@@ -306,7 +306,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
                 Admitted = true;
 
-                // The rest runs now, or when the tickets of the shared events are here. Then it reads only the standard handles from guest memory again.
+                // The rest runs now, or when the tickets of the shared objects are here. Then it reads only the standard handles from guest memory again.
                 NTSTATUS Start(ArraySegment<ulong> Listed, SharedPublication Publication)
                 {
                     LaunchHolds Holds = new LaunchHolds();

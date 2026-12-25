@@ -558,8 +558,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 Ticket Issued = new Ticket { Writer = ReadMember(Reader), Recipient = new TicketRecipient(Reader.ReadUInt32(), ReadMember(Reader)), Deadline = Reader.ReadInt64(),
                     Delivered = Reader.ReadBoolean() };
                 Record? Each = Table.LiveRecord(Reader.ReadInt32());
-                if (Each == null || (Each.Kind != SharedObjectKind.Event && Issued.Recipient.IsLaunch) || !Issued.Recipient.IsValid
-                    || (Issued.Delivered && Issued.Recipient.IsLaunch))
+                if (Each == null || !Issued.Recipient.IsValid || (Issued.Delivered && Issued.Recipient.IsLaunch))
                     return null;
 
                 Issued.Record = Each;
@@ -970,8 +969,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             return NTSTATUS.STATUS_SUCCESS;
         }
 
-        // All or none. The writer must hold every record. Only a member ticket carries a mutex or a semaphore, because a launch shares
-        // events alone.
+        // All or none. The writer must hold every record.
         internal NTSTATUS Export(in MemberIncarnation Writer, in TicketRecipient Recipient, long Deadline, ReadOnlySpan<SharedElement> Objects, Span<ulong> Issued)
         {
             if (!Recipient.IsValid || Issued.Length < Objects.Length)
@@ -983,9 +981,6 @@ namespace Brovan.Core.Emulation.OS.Windows
                 Record? Each = Get(Objects[Index].Id, Objects[Index].Generation);
                 if (Each == null || !Each.Holders.Contains(Writer))
                     return NTSTATUS.STATUS_INVALID_HANDLE;
-
-                if (Each.Kind != SharedObjectKind.Event && Recipient.IsLaunch)
-                    return NTSTATUS.STATUS_OBJECT_TYPE_MISMATCH;
 
                 Found[Index] = Each;
             }

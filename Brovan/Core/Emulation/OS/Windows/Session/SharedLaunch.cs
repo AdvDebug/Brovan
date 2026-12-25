@@ -3,11 +3,11 @@ using Brovan.Core.Helpers;
 
 namespace Brovan.Core.Emulation.OS.Windows
 {
-    internal static class SharedEventLaunch
+    internal static class SharedLaunch
     {
         private sealed class Inherited
         {
-            internal WinEvent Event;
+            internal IHandleObject Object;
             internal SharedEventKey Key;
             internal ulong Ticket;
             internal readonly List<ulong> Handles = new List<ulong>();
@@ -53,28 +53,27 @@ namespace Brovan.Core.Emulation.OS.Windows
             RemoteCalls.Post(Instance, new SharedObjectCall(SessionOperation.ObjectEndTickets, SpawnToken, Ticket, Input, 0, SharedObjectClient.Ignore));
         }
 
-        internal static WinEvent Adopt(WinSysHelper Helper, uint EventType, SharedEventKey Key, ulong Ticket, ulong Handle)
+        internal static IHandleObject Adopt(SharedEventKey Key, ulong Ticket, ulong Handle, Func<IHandleObject> Make)
         {
             foreach (Inherited Each in Arrived)
             {
                 if (Each.Key.Names(Key))
                 {
                     Each.Handles.Add(Handle);
-                    return Each.Event;
+                    return Each.Object;
                 }
             }
 
-            if (Arrived.Count == SharedObjectHome.MaxLaunchEvents)
+            if (Arrived.Count == SharedObjectHome.MaxLaunchObjects)
             {
-                Utils.LogError($"[SharedEventLaunch] The launch record carries too many shared events, so handle 0x{Handle:X} stays reserved.");
+                Utils.LogError($"[SharedLaunch] The launch record carries too many shared objects, so handle 0x{Handle:X} stays reserved.");
                 return null;
             }
 
-            Inherited Added = new Inherited { Event = new WinEvent { Name = Helper.GenerateAnonymousObjectName("Event_"), EventType = EventType }, Key = Key, Ticket = Ticket };
-            Added.Event.TryShare(Key, out _);
+            Inherited Added = new Inherited { Object = Make(), Key = Key, Ticket = Ticket };
             Added.Handles.Add(Handle);
             Arrived.Add(Added);
-            return Added.Event;
+            return Added.Object;
         }
 
         // Runs before this process publishes its startup, because the creator ends the launch after that and the unused tickets go.
@@ -87,7 +86,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             List<Inherited> Pending = new List<Inherited>();
             foreach (Inherited Each in Arrived)
             {
-                Each.Handles.RemoveAll(Handle => !ReferenceEquals(Handles.GetObjectByHandle(Handle), Each.Event));
+                Each.Handles.RemoveAll(Handle => !ReferenceEquals(Handles.GetObjectByHandle(Handle), Each.Object));
                 if (Each.Handles.Count != 0)
                     Pending.Add(Each);
             }
@@ -106,11 +105,15 @@ namespace Brovan.Core.Emulation.OS.Windows
                     : Each.Key.TableEpoch != Epoch ? NTSTATUS.STATUS_INVALID_HANDLE
                     : (NTSTATUS)BinaryPrimitives.ReadUInt32LittleEndian(Output.AsSpan(Index * 4));
                 if (Answer == NTSTATUS.STATUS_SUCCESS)
+                {
+                    if (Each.Object is WinSharedMutex Mutex)
+                        Instance.WinHelper.WinMutexes.Add(Mutex);
                     continue;
+                }
 
                 foreach (ulong Handle in Each.Handles)
                 {
-                    Utils.LogError($"[SharedEventLaunch] The home gave no hold for the inherited event at handle 0x{Handle:X} ({Answer}), so the value stays reserved.");
+                    Utils.LogError($"[SharedLaunch] The home gave no hold for the inherited object at handle 0x{Handle:X} ({Answer}), so the value stays reserved.");
                     if (Handles.TryRemoveHandle(Handle, out HandleEntry Entry))
                         Handles.AddHandleAt(Handle, new WinUncarriedHandle(), Entry.Permissions, Entry.Flags);
                 }

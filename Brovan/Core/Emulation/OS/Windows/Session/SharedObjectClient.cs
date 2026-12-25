@@ -1065,7 +1065,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         private static bool HasNews()
         {
-            if (_changesDue || SharedEventLaunch.EndsDue)
+            if (_changesDue || SharedLaunch.EndsDue)
                 return true;
 
             ulong Epoch = SharedObjectHome.TableEpoch;
@@ -1091,8 +1091,8 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (_changesDue)
                 SendChanges(Instance);
 
-            if (SharedEventLaunch.EndsDue)
-                SharedEventLaunch.SendEnds(Instance);
+            if (SharedLaunch.EndsDue)
+                SharedLaunch.SendEnds(Instance);
 
             // Sample before delivery so a concurrent latch makes the pump due again.
             Volatile.Write(ref _seenLatches, RemoteGuestProcess.LatchCount);
