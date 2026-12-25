@@ -283,10 +283,12 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return false;
             }
 
-            for (int i = 0; i < LaneCount; i++)
+            int Used = GuestSession.Observed.SlotsUsed;
+            for (int i = 0; i <= Used; i++)
             {
-                int Place = (_nextLane + i) % LaneCount;
-                int Index = LaneIndex(Own.Slot, Place);
+                int Place = (_nextLane + i) % (Used + 1);
+                int From = Place < Used ? Place : SharedLane;
+                int Index = LaneIndex(Own.Slot, From);
                 int Lane = LaneOffset(Index);
                 if (!Lanes.IsPlaced(Index)
                     || !MailboxLane.TryBegin(Lanes.Mapping, Lane, Own, out ulong Token, out Sender, out Operation, out Address, out Argument, out Length))
@@ -294,11 +296,11 @@ namespace Brovan.Core.Emulation.OS.Windows
 
                 Length = Math.Min(Length, MaxPayloadBytes);
                 Payload = PayloadSpan(Lanes.Mapping, Lane);
-                _activeSender = Place;
+                _activeSender = From;
                 _activeLane = Lane;
                 _activeToken = Token;
                 _activeMapping = Lanes;
-                _nextLane = (Place + 1) % LaneCount;
+                _nextLane = Place + 1;
                 return true;
             }
 
@@ -356,15 +358,15 @@ namespace Brovan.Core.Emulation.OS.Windows
             bool Moved = false;
             try
             {
-                for (int Sender = 0; Sender < LaneCount; Sender++)
+                int Used = GuestSession.SlotsUsedLocked;
+                for (int Other = -1; Other < Used; Other++)
                 {
-                    int Index = LaneIndex(Member.Slot, Sender);
+                    int Index = LaneIndex(Member.Slot, Other);
                     Moved |= Lanes.IsPlaced(Index) && MailboxLane.FenceTarget(Lanes.Mapping, LaneOffset(Index), Member, Dead);
-                }
+                    if (Other < 0)
+                        continue;
 
-                for (int Other = 0; Other < GuestSession.SlotCount; Other++)
-                {
-                    int Index = LaneIndex(Other, Member.Slot);
+                    Index = LaneIndex(Other, Member.Slot);
                     Moved |= Lanes.IsPlaced(Index) && MailboxLane.FenceSender(Lanes.Mapping, LaneOffset(Index), Member);
                 }
             }

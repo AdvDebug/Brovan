@@ -128,6 +128,9 @@ namespace Brovan.Core.Settings
 
         public static int RunningObjectBytes { get; private set; }
 
+        // The guest processes of a session, each in a host process of its own. No more than GuestSession has slots.
+        public static int SessionProcesses { get; private set; }
+
         // The pixels of one pattern brush, which the host keeps with 32 bits each.
         public static int BrushPatternBytes { get; private set; }
 
@@ -362,6 +365,7 @@ namespace Brovan.Core.Settings
             HostObjects = (int)Pick(Off: 4096, Minimal: 4096, Medium: 2048, High: 1024, Aggressive: 512);
             RpcssRegistrations = (int)Pick(Off: 4096, Minimal: 4096, Medium: 2048, High: 1024, Aggressive: 512);
             RunningObjectBytes = (int)Megabytes(Pick(Off: 16, Minimal: 16, Medium: 8, High: 4, Aggressive: 2));
+            SessionProcesses = (int)Pick(Off: 64, Minimal: 48, Medium: 32, High: 24, Aggressive: 16);
             BrushPatternBytes = (int)Megabytes(Pick(Off: 32, Minimal: 32, Medium: 16, High: 8, Aggressive: 4));
             AlpcQueuedViewBytes = (long)Megabytes(Pick(Off: 64, Minimal: 64, Medium: 32, High: 16, Aggressive: 8));
             AlpcHandleBlobs = (int)Pick(Off: 1024, Minimal: 1024, Medium: 512, High: 256, Aggressive: 128);

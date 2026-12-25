@@ -1584,7 +1584,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             // A started launch whose token a slot holds needs no other slot.
             SessionProcesses = Taken + OthersStarting - Joined + 1;
-            if (SessionProcesses > GuestSession.SlotCount)
+            if (SessionProcesses > MemoryBudget.SessionProcesses)
             {
                 CancelAdmission();
                 Utils.LogError($"[GuestProcessLauncher] Refusing to launch: the session already has {SessionProcesses - 1} guest processes.");
