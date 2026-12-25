@@ -4775,13 +4775,12 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (Emulator.IsAccessible(FrameBase, FrameSize, true))
                 return true;
 
-            EmulatedThread Thread = Emulator.CurrentThread;
             for (ulong Page = AlignDown(FrameBase + FrameSize - 1, PageSize); ; Page -= PageSize)
             {
                 FaultAddress = Math.Max(Page, FrameBase);
                 if (!Emulator.IsAccessible(Page, PageSize, true))
                 {
-                    if (Thread == null || Page < Thread.StackAddress || Page >= Thread.StackAddress + Thread.StackSize)
+                    if (!Emulator.IsOnCurrentStack(Page, out _))
                         return false;
                     if (!TryCommitStackPage(Page) || !Emulator.IsAccessible(Page, PageSize, true))
                         return false;

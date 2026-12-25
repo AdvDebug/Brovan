@@ -1780,16 +1780,18 @@ namespace Brovan.Core.Emulation
             }
         }
 
-        private EmulatedThread FindThreadStackContaining(ulong Address)
+        // NT: MiCheckForUserStackOverflow takes the stack from the TEB, which a switch to a fiber and the program itself change.
+        internal bool IsOnCurrentStack(ulong Address, out ulong Reserve)
         {
-            EmulatedThread Current = CurrentThread;
-            if (Current != null && Current.StackLimit != 0 &&
-                Address >= Current.StackAddress && Address < Current.StackAddress + Current.StackSize)
-            {
-                return Current;
-            }
+            Reserve = 0;
+            ulong Teb = CurrentThread != null ? WinEmulatedThread.TryGetState(CurrentThread)?.Teb ?? 0 : 0;
+            bool Native = _binary.Architecture == BinaryArchitecture.x64;
+            if (Teb == 0 || !WinHelper.TryReadPointer(Teb + (Native ? WindowsGuest.TebStackBaseOffset64 : WindowsGuest.TebStackBaseOffset32), out ulong Base)
+                || !WinHelper.TryReadPointer(Teb + (Native ? WindowsGuest.TebDeallocationStackOffset64 : WindowsGuest.TebDeallocationStackOffset32), out Reserve))
+                return false;
 
-            return null;
+            Reserve &= ~(PageSize - 1);
+            return Address >= Reserve && Address < Base;
         }
 
         private const uint PAGE_GUARD = 0x100;
@@ -1801,41 +1803,34 @@ namespace Brovan.Core.Emulation
         internal ulong StackGuardSize => (_binary.Architecture == BinaryArchitecture.x64 ? 3UL : 2UL) * PageSize;
 
         // The guard size and the fallback when it does not fit follow MiCheckForUserStackOverflow.
-        private NTSTATUS GrowThreadStack(EmulatedThread Thread, ulong FaultPage)
+        private NTSTATUS GrowCurrentStack(ulong Reserve, ulong FaultPage)
         {
             bool Native = _binary.Architecture == BinaryArchitecture.x64;
-            ulong Teb = WinEmulatedThread.GetState(Thread).Teb;
-            ulong Guaranteed = Teb != 0 ? ReadMemoryUInt(Teb + (Native ? NativeGuaranteedStackBytes : Wow64GuaranteedStackBytes)) : 0;
+            ulong Teb = WinEmulatedThread.GetState(CurrentThread).Teb;
+            ulong Guaranteed = ReadMemoryUInt(Teb + (Native ? NativeGuaranteedStackBytes : Wow64GuaranteedStackBytes));
             ulong GuardSize = Math.Max(Guaranteed != 0 ? AlignUp(Guaranteed, PageSize) + PageSize : 0, StackGuardSize);
-            ulong Floor = Thread.StackAddress + PageSize;
+            ulong Floor = Reserve + PageSize;
 
             bool Room = FaultPage >= Floor + GuardSize;
             ulong ReleaseBase = Room ? FaultPage - GuardSize + PageSize : Floor;
             ulong ReleaseSize = Room ? GuardSize - PageSize : GuardSize;
 
             NTSTATUS Status = NTSTATUS.STATUS_SUCCESS;
-            Thread.StackLimit = FaultPage;
+            ulong Limit = FaultPage;
             if (!Room || !CommitMemory(FaultPage - GuardSize, GuardSize, PAGE_READWRITE | PAGE_GUARD))
             {
-                if (ReleaseBase + ReleaseSize <= Thread.StackAddress + Thread.StackSize && IsRegionCommitted(ReleaseBase, ReleaseSize))
+                if (IsRegionCommitted(ReleaseBase, ReleaseSize))
                     ProtectMemoryRange(ReleaseBase, ReleaseSize, WinHelper.ConvertWinProtectToInternal(PAGE_READWRITE), PAGE_READWRITE);
-                Thread.StackLimit = ReleaseBase;
+                Limit = ReleaseBase;
                 Status = NTSTATUS.STATUS_STACK_OVERFLOW;
             }
 
-            if (Teb != 0)
-            {
-                if (Native)
-                    _emulator.WriteMemory(Teb + WindowsGuest.TebStackLimitOffset64, Thread.StackLimit, 8);
-                else
-                    _emulator.WriteMemory(Teb + WindowsGuest.TebStackLimitOffset32, (uint)Thread.StackLimit);
-            }
-
+            WinHelper.WritePointer(Teb + (Native ? WindowsGuest.TebStackLimitOffset64 : WindowsGuest.TebStackLimitOffset32), Limit);
             return Status;
         }
 
         // At the end of the reserve the page only loses its guard, so a frame can still be written there.
-        internal bool TryGrowCurrentStack(ulong Address) => FindThreadStackContaining(Address) != null && TryResolveGuardPage(Address, out _);
+        internal bool TryGrowCurrentStack(ulong Address) => IsOnCurrentStack(Address, out _) && TryResolveGuardPage(Address, out _);
 
         internal bool TryHandleGuardPageViolation(BackendMemoryAccessType Type, ulong Address, out bool Resume)
         {
@@ -1869,9 +1864,8 @@ namespace Brovan.Core.Emulation
             if (!UnguardPage(Address))
                 return false;
 
-            EmulatedThread StackOwner = FindThreadStackContaining(Address);
-            if (StackOwner != null)
-                Status = GrowThreadStack(StackOwner, Address & ~(PageSize - 1));
+            if (IsOnCurrentStack(Address, out ulong Reserve))
+                Status = GrowCurrentStack(Reserve, Address & ~(PageSize - 1));
             return true;
         }
 
