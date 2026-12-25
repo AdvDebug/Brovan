@@ -15,6 +15,9 @@ namespace Brovan.Core.Emulation.OS.Windows
     {
         internal const int SlotCount = 16;
 
+        // Does not compile when a mask of slots has no bit for each slot.
+        private const uint SpareMaskBits = 64 - SlotCount;
+
         private const string SpawnTokenVariable = "BROVAN_SPAWN_TOKEN";
         internal const string DirectoryName = "Sessions";
         private const string TableFileName = "processes.bin";
@@ -1161,15 +1164,17 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         internal static bool CanWake(int Ringer)
         {
-            ushort CannotWake = Volatile.Read(ref _observed).CannotWake;
+            ulong CannotWake = Volatile.Read(ref _observed).CannotWake;
             if (Ringer == SessionPump.AnySlot)
                 return CannotWake == 0;
 
-            return (uint)Ringer < SlotCount && (CannotWake & (1 << Ringer)) == 0;
+            return (uint)Ringer < SlotCount && (CannotWake & MaskOf(Ringer)) == 0;
         }
 
+        internal static ulong MaskOf(int Slot) => 1UL << Slot;
+
         // The member published exit or left. Its host can still be alive.
-        internal static bool IsSlotEnding(int Slot) => (uint)Slot < SlotCount && (Volatile.Read(ref _observed).Ending & (1 << Slot)) != 0;
+        internal static bool IsSlotEnding(int Slot) => (uint)Slot < SlotCount && (Volatile.Read(ref _observed).Ending & MaskOf(Slot)) != 0;
 
         // Only the listener and its startup read here without the session lock. Join before Discard.
         internal static bool Observe()
@@ -1186,17 +1191,17 @@ namespace Brovan.Core.Emulation.OS.Windows
             ulong Epoch = Table.ReadUInt64(MembershipEpochOffset);
             int Own = _ownSlot;
             uint Control = Own >= 0 ? Table.ReadUInt32(SlotOffset(Own) + ControlOffset) : ControlNone;
-            int CannotWake = 0;
-            int Ending = 0;
+            ulong CannotWake = 0;
+            ulong Ending = 0;
             for (int Index = 0; Index < SlotCount; Index++)
             {
                 int Offset = SlotOffset(Index);
                 uint State = Table.ReadUInt32(Offset + StateOffset);
                 bool Left = Table.ReadUInt32(Offset + ControlOffset) == ControlLeft;
                 if (Left || State == SlotExited)
-                    Ending |= 1 << Index;
+                    Ending |= MaskOf(Index);
                 if (State != SlotFree && !Left && (Table.ReadUInt16(Offset + WakeOffset) & CannotWakeBit) != 0)
-                    CannotWake |= 1 << Index;
+                    CannotWake |= MaskOf(Index);
             }
 
             while (true)
@@ -1209,7 +1214,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 if (Epoch == Current.Epoch && Published == Current.Control && CannotWake == Current.CannotWake && Ending == Current.Ending)
                     return false;
 
-                SessionView Next = new SessionView(Epoch, Published, (ushort)CannotWake, (ushort)Ending);
+                SessionView Next = new SessionView(Epoch, Published, CannotWake, Ending);
                 if (ReferenceEquals(Interlocked.CompareExchange(ref _observed, Next, Current), Current))
                 {
                     SessionPump.WatcherCalls.Pulse();
@@ -2298,7 +2303,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         Busy,
     }
 
-    internal sealed record SessionView(ulong Epoch, uint Control, ushort CannotWake, ushort Ending);
+    internal sealed record SessionView(ulong Epoch, uint Control, ulong CannotWake, ulong Ending);
 
     internal static unsafe class SessionHolders
     {

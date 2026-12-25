@@ -154,7 +154,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (Slot < 0)
                 return false;
 
-            ulong Own = 1UL << Slot;
+            ulong Own = GuestSession.MaskOf(Slot);
             return (Volatile.Read(ref *Waiters) & Own) == 0 && (Interlocked.Or(ref *Waiters, Own) & Own) == 0;
         }
 

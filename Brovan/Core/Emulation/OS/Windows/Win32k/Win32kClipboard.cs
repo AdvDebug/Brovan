@@ -69,7 +69,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
         // What the lock hold in progress found out, told after it.
         private readonly List<uint> DueUpdates = new List<uint>();
-        private uint DueRings;
+        private ulong DueRings;
         private ulong DueViewer;
         private ulong DueOwner;
 
@@ -190,7 +190,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             for (int Member = 0; Member < GuestSession.SlotCount; Member++)
             {
                 if (Member != GuestSession.OwnSlot && (Record.IsListening(Member) || (!Record.Viewer.IsOwn && !Record.Viewer.IsNone && Record.Viewer.Slot == Member)))
-                    DueRings |= 1u << Member;
+                    DueRings |= GuestSession.MaskOf(Member);
             }
         }
 

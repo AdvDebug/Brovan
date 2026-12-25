@@ -19,7 +19,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         // Under SchedulerLock.
         private readonly Dictionary<ulong, RemoteThreadTable> Starters = new Dictionary<ulong, RemoteThreadTable>();
 
-        private uint Rings;
+        private ulong Rings;
 
         internal RemoteThreads(BinaryEmulator Instance) => this.Instance = Instance;
 
@@ -78,7 +78,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             NtQueryInformationThread.BasicInformation Last = NtQueryInformationThread.BasicInformation.Of(Instance, Thread) with { ExitStatus = ExitCode, Teb = 0 };
             if (Table.TryWriteEnd(Ticket, Last) && (uint)Ticket.Slot < GuestSession.SlotCount)
-                Interlocked.Or(ref Rings, 1u << Ticket.Slot);
+                Interlocked.Or(ref Rings, GuestSession.MaskOf(Ticket.Slot));
         }
 
         // Before the exit of the process can be seen.
@@ -102,7 +102,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         private void RingStarters()
         {
-            for (uint Due = Interlocked.Exchange(ref Rings, 0); Due != 0; Due &= Due - 1)
+            for (ulong Due = Interlocked.Exchange(ref Rings, 0); Due != 0; Due &= Due - 1)
                 SessionPump.Ring(BitOperations.TrailingZeroCount(Due));
         }
 
