@@ -34,6 +34,9 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             if (!Instance.WinHelper.TryGetKnownObjectDirectoryHandle(FullName, out ulong OutHandle))
             {
+                if (WinSysHelper.TryGetDeviceNameStatus(FullName, out NTSTATUS DeviceStatus))
+                    return DeviceStatus;
+
                 if ((Instance.Settings.Flags & LogFlags.Syscall) != 0)
                     Instance.TriggerEventMessage($"[!] NtOpenDirectoryObject object name not found: Name=\"{ObjectName}\", DesiredAccess=0x{((ulong)DesiredAccess):X}", LogFlags.Syscall);
                 return NTSTATUS.STATUS_NOT_SUPPORTED;

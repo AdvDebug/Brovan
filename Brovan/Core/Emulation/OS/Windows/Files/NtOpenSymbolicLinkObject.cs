@@ -42,7 +42,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 default:
                     string Target = ResolveSymbolicLinkTarget(AttributesRoot, Name, FullName);
                     if (Target == null)
-                        return NTSTATUS.STATUS_OBJECT_NAME_NOT_FOUND;
+                        return WinSysHelper.TryGetDeviceNameStatus(FullName, out NTSTATUS DeviceStatus) ? DeviceStatus : NTSTATUS.STATUS_OBJECT_NAME_NOT_FOUND;
 
                     LinkObj = new WinSymbolicLink
                     {

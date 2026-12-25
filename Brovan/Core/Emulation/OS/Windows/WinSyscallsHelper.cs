@@ -125,6 +125,26 @@ namespace Brovan.Core.Emulation.OS.Windows
             return Normalized;
         }
 
+        // What the open of a link or a directory answers for a name below \Device. NT gives the rest of the path to the device, so a
+        // name below a device is of the device too.
+        internal static bool TryGetDeviceNameStatus(string FullName, out NTSTATUS Status)
+        {
+            const string Devices = "\\Device\\";
+            Status = NTSTATUS.STATUS_OBJECT_NAME_NOT_FOUND;
+            if (FullName == null || !FullName.StartsWith(Devices, StringComparison.OrdinalIgnoreCase))
+                return false;
+
+            int End = FullName.IndexOf('\\', Devices.Length);
+            string First = End < 0 ? FullName : FullName.Substring(0, End);
+            bool IsDevice = WindowsStorageDeviceSupport.IsVolumeName(First) || Array.Exists(GlobalDosDeviceLinks, Link => TryStripObjectRoot(Link.Target, First, out _));
+            foreach (string Name in DeviceRegistry.Value.Keys)
+                IsDevice |= TryStripObjectRoot(Name, First, out _);
+
+            if (IsDevice)
+                Status = NTSTATUS.STATUS_OBJECT_TYPE_MISMATCH;
+            return true;
+        }
+
         // NT names the volume device "C:" and the root of its filesystem "C:\". Only the backslash separates them.
         private static bool IsDriveRootDirectory(string Path)
         {
