@@ -7314,10 +7314,12 @@ namespace Brovan.Core.Emulation.OS.Windows
         }
 
         // NT: HALFTONE averages, which Brovan does not. It takes one source pixel, as COLORONCOLOR does.
-        internal uint ReadDcMix(ulong Hdc)
+        internal uint ReadDcMix(ulong Hdc, out bool Advanced)
         {
             ulong DcAttr = GetDcAttributeAddress(Hdc);
-            return DcAttr == 0 ? DefaultModeBytes & 0xFF : Emulator.ReadMemoryUInt(DcAttr + DcAttrModeBytesOffset) & 0xFF;
+            ulong Modes = DcAttr == 0 ? (ulong)DefaultModeBytes << 32 | GraphicsModeCompatible : Emulator.ReadMemoryULong(DcAttr + DcAttrGraphicsModeOffset);
+            Advanced = (uint)Modes != GraphicsModeCompatible;
+            return (uint)(Modes >> 32) & 0xFF;
         }
 
         internal bool ReadDcWindingFill(ulong Hdc)

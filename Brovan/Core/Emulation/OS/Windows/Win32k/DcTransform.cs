@@ -83,6 +83,20 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             return (unchecked((int)(ToLong(X * M11 + Y * M21) + FixX)), unchecked((int)(ToLong(X * M12 + Y * M22) + FixY)));
         }
 
+        // A distance has no shift.
+        internal (long X, long Y) ToFixLength(int X, int Y) => IsShift ? ((long)X * Unit, (long)Y * Unit) : (ToLong(X * M11 + Y * M21), ToLong(X * M12 + Y * M22));
+
+        // In 1/16 pixels from the pixel of logical 0,0. False beyond Limit.
+        internal bool TryToPath(int X, int Y, long Limit, bool WholePixels, out (long X, long Y) Point)
+        {
+            (long X, long Y) Length = ToFixLength(X, Y);
+            Point = (Length.X + FixX, Length.Y + FixY);
+            if (WholePixels)
+                Point = ((Point.X + 8) & ~15L, (Point.Y + 8) & ~15L);
+            Point = (Point.X - OriginX * (long)Unit, Point.Y - OriginY * (long)Unit);
+            return Math.Abs(Point.X) <= Limit && Math.Abs(Point.Y) <= Limit;
+        }
+
         internal (int X, int Y) ToDevice(int X, int Y)
         {
             if (IsShift)

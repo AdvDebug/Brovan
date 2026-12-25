@@ -138,12 +138,13 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                     Points[0] = new GdiPoint { X = X, Y = Y };
                 }
 
+                GdiPoint End = Points[^1];
                 if (!Win32kHelper.DrawFigures(Instance, Hdc, Points, FromPosition ? [(uint)Points.Length] : Counts, DrawType == PolygonType,
                     DrawType is PolyBezierType or PolyBezierToType))
                     return false;
 
                 if (FromPosition)
-                    Instance.WinHelper.WriteDcCurrentPosition(Hdc, Points[^1].X, Points[^1].Y);
+                    Instance.WinHelper.WriteDcCurrentPosition(Hdc, End.X, End.Y);
                 return true;
             }
             finally

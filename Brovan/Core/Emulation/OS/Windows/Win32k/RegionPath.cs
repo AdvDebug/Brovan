@@ -4,6 +4,21 @@ using Brovan.Core.Emulation.OS.SharedHelpers;
 
 namespace Brovan.Core.Emulation.OS.Windows.Win32k
 {
+    // Three corners of a box that can be turned, in 1/16 pixels.
+    internal readonly record struct PathBox((long X, long Y) RightTop, (long X, long Y) LeftTop, (long X, long Y) LeftBottom)
+    {
+        internal (long X, long Y) RightBottom => (LeftBottom.X + RightTop.X - LeftTop.X, LeftBottom.Y + RightTop.Y - LeftTop.Y);
+
+        // NT: EBOX. The box of a region is a little larger on each side.
+        internal static PathBox OfRegion(in GdiClipRect Rect)
+        {
+            const int Before = 4;
+            const int After = 28;
+            (long Left, long Top) = (Rect.Left * 16L - Before, Rect.Top * 16L - Before);
+            return new PathBox((Rect.Right * 16L - After, Top), (Left, Top), (Left, Rect.Bottom * 16L - After));
+        }
+    }
+
     // In 1/16 pixels.
     internal sealed class RegionPath
     {
@@ -57,6 +72,9 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         // The rest of a path that is drawn at once is left out.
         internal GdiClipRect? Visible;
 
+        // What a point of a caller counts, a pixel or a 1/16 of it.
+        internal int PointUnit { private get; init; } = Unit;
+
         private int Lines;
 
         internal bool IsTooLarge => Lines > MaxScanWork || Edges.Count > MaxEdges || Trace?.Count > MaxEdges;
@@ -67,52 +85,57 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         internal static bool IsCoordinate(int Value) => Value >= -MaxCoordinate && Value < MaxCoordinate;
 
         // NT: bEllipse.
-        internal void AddEllipse(in GdiClipRect Rect, bool Drawn = false) => AddCorners(Rect, 1, 1, false, Drawn);
+        internal void AddEllipse(in PathBox Box) => AddCorners(Box, 1, 1, false);
 
         // NT: bRoundRect.
-        internal void AddRoundRect(in GdiClipRect Rect, int CornerWidth, int CornerHeight, bool Drawn = false)
+        internal void AddRoundRect(in PathBox Box, in GdiClipRect Rect, int CornerWidth, int CornerHeight)
         {
             float HalfWidth = ((long)Rect.Right - Rect.Left) / 2f;
             float HalfHeight = ((long)Rect.Bottom - Rect.Top) / 2f;
             bool Flat = HalfWidth == 0 || HalfHeight == 0;
-            AddCorners(Rect, Flat ? 0 : Math.Min(Math.Abs((float)CornerWidth) / HalfWidth, 2) * 0.5f,
-                Flat ? 0 : Math.Min(Math.Abs((float)CornerHeight) / HalfHeight, 2) * 0.5f, true, Drawn);
+            AddCorners(Box, Flat ? 0 : Math.Min(Math.Abs((float)CornerWidth) / HalfWidth, 2) * 0.5f,
+                Flat ? 0 : Math.Min(Math.Abs((float)CornerHeight) / HalfHeight, 2) * 0.5f, true);
         }
 
-        // NT: EBOX. The box that a pen follows ends one pixel earlier, and the box of a region is a little larger on each side.
-        private void AddCorners(in GdiClipRect Rect, float ShareX, float ShareY, bool HasSides, bool Drawn)
+        private void AddCorners(in PathBox Box, float ShareX, float ShareY, bool HasSides)
         {
-            int Before = Drawn ? 0 : 4;
-            int After = Drawn ? 16 : 28;
-            long Left = (long)Rect.Left * Unit - Before;
-            long Top = (long)Rect.Top * Unit - Before;
-            long Right = (long)Rect.Right * Unit - After;
-            long Bottom = (long)Rect.Bottom * Unit - After;
-            long Across = (long)MathF.Round(((Right - Left + 1) >> 1) * ShareX, MidpointRounding.AwayFromZero);
-            long Up = (long)MathF.Round(((Top - Bottom + 1) >> 1) * ShareY, MidpointRounding.AwayFromZero);
-            long NearAcross = (CornerControl * Across) >> 32;
-            long NearUp = (CornerControl * Up) >> 32;
+            (long X, long Y) RightTop = Box.RightTop, LeftTop = Box.LeftTop, LeftBottom = Box.LeftBottom, RightBottom = Box.RightBottom;
+            (long X, long Y) Across = Radius(RightTop, LeftTop, ShareX);
+            (long X, long Y) Up = Radius(LeftTop, LeftBottom, ShareY);
+            (long X, long Y) NearAcross = ((CornerControl * Across.X) >> 32, (CornerControl * Across.Y) >> 32);
+            (long X, long Y) NearUp = ((CornerControl * Up.X) >> 32, (CornerControl * Up.Y) >> 32);
 
-            MoveTo(Right, HasSides ? Top - Up : Bottom + Up);
-            CurveTo((Right, Top - NearUp), (Right - NearAcross, Top), (Right - Across, Top));
+            MoveTo(HasSides ? Minus(RightTop, Up) : Plus(RightBottom, Up));
+            CurveTo(Minus(RightTop, NearUp), Minus(RightTop, NearAcross), Minus(RightTop, Across));
             if (HasSides)
-                LineTo(Left + Across, Top);
-            CurveTo((Left + NearAcross, Top), (Left, Top - NearUp), (Left, Top - Up));
+                LineTo(Plus(LeftTop, Across));
+            CurveTo(Plus(LeftTop, NearAcross), Minus(LeftTop, NearUp), Minus(LeftTop, Up));
             if (HasSides)
-                LineTo(Left, Bottom + Up);
-            CurveTo((Left, Bottom + NearUp), (Left + NearAcross, Bottom), (Left + Across, Bottom));
+                LineTo(Plus(LeftBottom, Up));
+            CurveTo(Plus(LeftBottom, NearUp), Plus(LeftBottom, NearAcross), Plus(LeftBottom, Across));
             if (HasSides)
-                LineTo(Right - Across, Bottom);
-            CurveTo((Right - NearAcross, Bottom), (Right, Bottom + NearUp), (Right, Bottom + Up));
+                LineTo(Minus(RightBottom, Across));
+            CurveTo(Minus(RightBottom, NearAcross), Plus(RightBottom, NearUp), Plus(RightBottom, Up));
             Close();
+
+            static (long X, long Y) Radius((long X, long Y) To, (long X, long Y) From, float Share)
+            {
+                (long X, long Y) Half = ((To.X - From.X + 1) >> 1, (To.Y - From.Y + 1) >> 1);
+                return Share == 1 ? Half
+                    : ((long)MathF.Round(Half.X * Share, MidpointRounding.AwayFromZero), (long)MathF.Round(Half.Y * Share, MidpointRounding.AwayFromZero));
+            }
         }
+
+        private static (long X, long Y) Plus((long X, long Y) A, (long X, long Y) B) => (A.X + B.X, A.Y + B.Y);
+
+        private static (long X, long Y) Minus((long X, long Y) A, (long X, long Y) B) => (A.X - B.X, A.Y - B.Y);
 
         internal void AddFigure(ReadOnlySpan<GdiPoint> Points)
         {
             // NT: a coordinate beyond the limit loses its upper bits.
-            MoveTo(unchecked(Points[0].X * Unit), unchecked(Points[0].Y * Unit));
+            MoveTo((unchecked(Points[0].X * PointUnit), unchecked(Points[0].Y * PointUnit)));
             foreach (GdiPoint Point in Points.Slice(1))
-                LineTo(unchecked(Point.X * Unit), unchecked(Point.Y * Unit));
+                LineTo((unchecked(Point.X * PointUnit), unchecked(Point.Y * PointUnit)));
             Close();
         }
 
@@ -128,25 +151,25 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 Close();
         }
 
-        internal void Start(in GdiPoint Point) => MoveTo((long)Point.X * Unit, (long)Point.Y * Unit);
+        internal void Start(in GdiPoint Point) => MoveTo(ToUnits(Point));
 
         // One point is the end of a line, and three are a curve.
         internal void Extend(ReadOnlySpan<GdiPoint> Next)
         {
             if (Next.Length == 1)
-                LineTo((long)Next[0].X * Unit, (long)Next[0].Y * Unit);
+                LineTo(ToUnits(Next[0]));
             else
                 CurveTo(ToUnits(Next[0]), ToUnits(Next[1]), ToUnits(Next[2]));
         }
 
-        private static (long X, long Y) ToUnits(in GdiPoint Point) => ((long)Point.X * Unit, (long)Point.Y * Unit);
+        private (long X, long Y) ToUnits(in GdiPoint Point) => ((long)Point.X * PointUnit, (long)Point.Y * PointUnit);
 
         internal void AddBox(long X1, long Y1, long X2, long Y2)
         {
-            MoveTo(X1, Y1);
-            LineTo(X2, Y1);
-            LineTo(X2, Y2);
-            LineTo(X1, Y2);
+            MoveTo((X1, Y1));
+            LineTo((X2, Y1));
+            LineTo((X2, Y2));
+            LineTo((X1, Y2));
             Close();
         }
 
@@ -163,33 +186,34 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
             if (Area <= 0)
                 Points.Reverse();
-            MoveTo(Points[0].X, Points[0].Y);
+            MoveTo(Points[0]);
             for (int i = 1; i < Points.Count; i++)
-                LineTo(Points[i].X, Points[i].Y);
+                LineTo(Points[i]);
             Close();
         }
 
-        // NT: bPenFlatten.
-        internal static List<PathSegment> TraceHalfCircle(long Radius)
+        // NT: bPenFlatten, from one end of an axis of the ellipse to the other.
+        internal static List<PathSegment> TraceHalfEllipse((long X, long Y) Across, (long X, long Y) Up)
         {
-            long NearX = Radius - ((CornerControl * Radius) >> 32);
-            long NearY = -Radius - ((CornerControl * -Radius) >> 32);
+            (long X, long Y) Zero = default;
+            (long X, long Y) NearAcross = (Across.X - ((CornerControl * Across.X) >> 32), Across.Y - ((CornerControl * Across.Y) >> 32));
+            (long X, long Y) NearUp = (Up.X - ((CornerControl * Up.X) >> 32), Up.Y - ((CornerControl * Up.Y) >> 32));
             RegionPath Path = new RegionPath { Trace = new List<PathSegment>() };
-            Path.MoveTo(Radius, 0);
-            Path.CurveTo((Radius, NearY), (NearX, -Radius), (0, -Radius));
-            Path.CurveTo((-NearX, -Radius), (-Radius, NearY), (-Radius, 0));
+            Path.MoveTo(Across);
+            Path.CurveTo(Plus(Across, NearUp), Plus(Up, NearAcross), Up);
+            Path.CurveTo(Minus(Up, NearAcross), Minus(NearUp, Across), Minus(Zero, Across));
             return Path.Trace;
         }
 
-        private void MoveTo(long X, long Y) => First = Drawn = Current = (X, Y);
+        private void MoveTo((long X, long Y) To) => First = Drawn = Current = To;
 
-        private void LineTo(long X, long Y)
+        private void LineTo((long X, long Y) To)
         {
-            Draw((X, Y));
-            Current = (X, Y);
+            Draw(To);
+            Current = To;
         }
 
-        internal void Close() => LineTo(First.X, First.Y);
+        internal void Close() => LineTo(First);
 
         private void Draw((long X, long Y) To)
         {
