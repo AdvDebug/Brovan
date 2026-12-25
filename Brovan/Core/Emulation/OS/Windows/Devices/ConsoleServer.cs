@@ -826,6 +826,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         private const uint ApiWriteConsoleInput = 0x02000010;
         private const uint ApiGetConsoleTitle = 0x02000014;
         private const uint ApiSetConsoleTitle = 0x02000015;
+        private const uint ApiGetConsoleWindow = 0x0300001F;
 
         private const int MessageHeaderSize = 8;
         private const int MaximumDescriptorSize = 128;
@@ -1065,6 +1066,11 @@ namespace Brovan.Core.Emulation.OS.Windows
                     return NTSTATUS.STATUS_SUCCESS;
 
                 case ApiSetConsoleTitle:
+                    return NTSTATUS.STATUS_SUCCESS;
+
+                case ApiGetConsoleWindow:
+                    // The window of the host's console is no window of the guest.
+                    Descriptor.Clear();
                     return NTSTATUS.STATUS_SUCCESS;
 
                 default:
