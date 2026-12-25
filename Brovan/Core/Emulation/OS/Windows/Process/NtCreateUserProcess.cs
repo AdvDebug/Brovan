@@ -25,6 +25,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         private const ulong PsAttributeImageInfo = 6;
         private const ulong PsAttributeStdHandleInfo = 10 | 0x20000;
         private const ulong PsAttributeHandleList = 11 | 0x20000;
+        private const ulong PsAttributeJobList = 19 | 0x20000;
         private const ulong PsAttributeErrorMode = 9 | 0x20000;
         private const ulong PsAttributeParentProcess = 0 | 0x20000 | 0x40000;
 
@@ -35,13 +36,51 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         private readonly record struct CreateAttribute(ulong Attribute, ulong Size, ulong ValuePointer);
 
-        internal sealed record CreatorOutputs(ObjectHandleFlags ProcessHandleFlags, ObjectHandleFlags ThreadHandleFlags, ulong ClientId, ulong ImageInformation);
+        internal sealed record CreatorOutputs(ObjectHandleFlags ProcessHandleFlags, ObjectHandleFlags ThreadHandleFlags, ulong ClientId, ulong ImageInformation, WinJob[] Jobs);
 
         // NT (PspBuildCreateProcessContext): the whole list is copied, and a pseudo handle in it fails the create.
         private static NTSTATUS ReadHandleListAttribute(BinaryEmulator Instance, CreateAttribute[] Attributes, out ArraySegment<ulong> Handles)
         {
+            NTSTATUS Status = ReadHandleArray(Instance, Attributes, PsAttributeHandleList, out Handles);
+            for (int i = 0; i < Handles.Count; i++)
+            {
+                if ((int)(uint)Handles[i] < 0)
+                {
+                    ArrayPool<ulong>.Shared.Return(Handles.Array);
+                    Handles = default;
+                    return NTSTATUS.STATUS_INVALID_PARAMETER;
+                }
+            }
+
+            return Status;
+        }
+
+        // NT: the jobs are referenced here, so a handle that is closed during the launch changes nothing.
+        private static NTSTATUS ReadJobListAttribute(BinaryEmulator Instance, CreateAttribute[] Attributes, out WinJob[] Jobs)
+        {
+            Jobs = Array.Empty<WinJob>();
+            NTSTATUS Status = ReadHandleArray(Instance, Attributes, PsAttributeJobList, out ArraySegment<ulong> Handles);
+            if (Handles.Array == null)
+                return Status;
+
+            try
+            {
+                Jobs = new WinJob[Handles.Count];
+                for (int i = 0; i < Jobs.Length && Status == NTSTATUS.STATUS_SUCCESS; i++)
+                    Status = Instance.WinHelper.ReferenceObjectByHandle(Handles[i], AccessMask.JobObjectAssignProcess, out Jobs[i]);
+
+                return Status;
+            }
+            finally
+            {
+                ArrayPool<ulong>.Shared.Return(Handles.Array);
+            }
+        }
+
+        private static NTSTATUS ReadHandleArray(BinaryEmulator Instance, CreateAttribute[] Attributes, ulong Attribute, out ArraySegment<ulong> Handles)
+        {
             Handles = default;
-            if (!TryFindAttribute(Attributes, PsAttributeHandleList, out ulong ValuePointer, out ulong Size))
+            if (!TryFindAttribute(Attributes, Attribute, out ulong ValuePointer, out ulong Size))
                 return NTSTATUS.STATUS_SUCCESS;
 
             int PointerSize = Instance.WinHelper.PointerSize;
@@ -69,12 +108,6 @@ namespace Brovan.Core.Emulation.OS.Windows
                 {
                     for (int i = Entries.Length - 1; i >= 0; i--)
                         Entries[i] = BinaryPrimitives.ReadUInt32LittleEndian(Raw.Slice(i * 4));
-                }
-
-                foreach (ulong Listed in Entries)
-                {
-                    if ((int)(uint)Listed < 0)
-                        return NTSTATUS.STATUS_INVALID_PARAMETER;
                 }
 
                 Handles = new ArraySegment<ulong>(Rented, 0, (int)Count);
@@ -214,6 +247,10 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (CaptureStatus != NTSTATUS.STATUS_SUCCESS)
                 return CaptureStatus;
 
+            CaptureStatus = ReadJobListAttribute(Instance, Attributes, out WinJob[] Jobs);
+            if (CaptureStatus != NTSTATUS.STATUS_SUCCESS)
+                return CaptureStatus;
+
             string ImageNameHint = ReadImageNameAttribute(Instance, Attributes);
 
             // THREAD_CREATE_FLAGS_CREATE_SUSPENDED, the creator wants to act on the process before it runs.
@@ -284,7 +321,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                         return Status;
                     }
 
-                    Pending.Outputs = new CreatorOutputs(ProcessHandleFlags, ThreadHandleFlags, ClientIdOutput, ImageInformationOutput);
+                    Pending.Outputs = new CreatorOutputs(ProcessHandleFlags, ThreadHandleFlags, ClientIdOutput, ImageInformationOutput, Jobs);
                     Pending.Publication = Publication;
                     if (Instance.WinHelper.TryRetrySyscallWhenDone(Pending.Startup))
                         return NTSTATUS.STATUS_PENDING;
@@ -388,7 +425,18 @@ namespace Brovan.Core.Emulation.OS.Windows
         private static NTSTATUS AssignJobs(BinaryEmulator Instance, WinProcess Process, GuestProcessLauncher.PendingLaunch Pending)
         {
             NTSTATUS Status = FindInheritedJob(Instance, Pending.ProcessFlags, out WinJob Inherited);
-            return Status == NTSTATUS.STATUS_SUCCESS && Inherited != null ? Inherited.Assign(Process) : Status;
+            if (Status == NTSTATUS.STATUS_SUCCESS && Inherited != null)
+                Status = Inherited.Assign(Process);
+
+            foreach (WinJob Listed in Pending.Outputs.Jobs)
+            {
+                if (Status != NTSTATUS.STATUS_SUCCESS)
+                    break;
+
+                Status = Listed.Assign(Process);
+            }
+
+            return Status;
         }
 
         // NT: PspImplicitAssignProcessToJob.
