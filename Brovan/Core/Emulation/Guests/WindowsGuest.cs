@@ -387,8 +387,9 @@ namespace Brovan.Core.Emulation.Guests
             if (WinHelper == null)
                 return;
 
-            EndFileMappings(Instance);
+            // A child that still starts opens the mappings of the sections it inherits.
             GuestProcessLauncher.EndStarts(Instance, ProcessStartEndMilliseconds);
+            EndFileMappings(Instance);
             RpcssSessionTable.End();
             EndHostJobs(Instance);
             CloseSectionFiles(Instance);
@@ -2685,11 +2686,12 @@ namespace Brovan.Core.Emulation.Guests
         }
 
         private uint? _exitAfterUnmap;
+        private bool _unmapped;
 
         // NT signals a process after its address space is gone, so whoever waited for it can cut a file that it had mapped.
         private uint PublishExitAfterUnmap(uint ExitCode)
         {
-            if (WinHelper?.HoldsFileMappings != true)
+            if (_unmapped || WinHelper?.HoldsFileMappings != true)
                 return PublishExit(ExitCode);
 
             _exitAfterUnmap ??= ExitCode;
@@ -2701,6 +2703,7 @@ namespace Brovan.Core.Emulation.Guests
             using (Instance.KernelLock.EnterScope())
                 WinHelper.EndFileMappings();
 
+            _unmapped = true;
             if (_exitAfterUnmap is not uint ExitCode)
                 return;
 

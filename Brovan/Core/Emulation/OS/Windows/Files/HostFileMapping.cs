@@ -12,10 +12,11 @@ namespace Brovan.Core.Emulation.OS.Windows
         private readonly MemoryMappedFile Map;
         private readonly WinImageLayoutCache.View Whole;
         private readonly IDisposable? Claim;
+        private long GrownFrom = -1;
         private int Ended;
 
-        // Null on Windows, where an open file would keep its folder from being renamed.
-        internal SafeFileHandle? File { get; }
+        // Null on Windows once the section keeps the mapping, because an open file would keep its folder from being renamed.
+        internal SafeFileHandle? File { get; private set; }
 
         internal GeneralHelper.IO.HostFileStamp Identity { get; }
 
@@ -40,10 +41,18 @@ namespace Brovan.Core.Emulation.OS.Windows
             this.Writable = Writable;
             this.Identity = Identity;
             Whole = WinImageLayoutCache.View.Create(Map, (long)Size, AccessFor(Writable));
-            if (GeneralHelper.IsWindows)
-                File?.Dispose();
-            else
-                this.File = File;
+            this.File = File;
+        }
+
+        // Before this, Dispose gives the file its old length back.
+        internal void Keep()
+        {
+            GrownFrom = -1;
+            if (!GeneralHelper.IsWindows)
+                return;
+
+            File?.Dispose();
+            File = null;
         }
 
         internal static NTSTATUS TryCreate(WindowsFileStream Stream, ulong Size, out HostFileMapping? Mapping)
@@ -51,7 +60,6 @@ namespace Brovan.Core.Emulation.OS.Windows
             Mapping = null;
             SafeFileHandle? File = null;
             IDisposable? Claim = null;
-            long GrownFrom = -1;
             try
             {
                 File = Stream.OpenWriteStoreFile();
@@ -59,17 +67,15 @@ namespace Brovan.Core.Emulation.OS.Windows
                 Claim = WinImageLayoutCache.BeginWriting(Identity);
                 GeneralHelper.IO.HoldFileLength(File);
                 long Length = RandomAccess.GetLength(File);
-                if ((ulong)Length < Size)
-                    GrownFrom = Length;
-                GeneralHelper.IO.ReserveFileSpace(File, Length, (long)Size);
+                GeneralHelper.IO.ReserveFileSpace(File, 0, (long)Size);
                 Mapping = Create(File, Claim, Size, true, Identity);
+                if ((ulong)Length < Size)
+                    Mapping.GrownFrom = Length;
                 return NTSTATUS.STATUS_SUCCESS;
             }
             catch (Exception Error) when (Error is IOException || Error is UnauthorizedAccessException || Error is ArgumentException)
             {
                 Utils.LogError($"[HostFileMapping] \"{Stream.GuestPath}\" gets no writable section of 0x{Size:X} bytes: {Error.Message}");
-                if (GrownFrom >= 0)
-                    ShrinkBack(File!, GrownFrom);
                 File?.Dispose();
                 Claim?.Dispose();
                 return WinSysHelper.StatusOfHostFile(Error, NTSTATUS.STATUS_ACCESS_DENIED);
@@ -103,8 +109,24 @@ namespace Brovan.Core.Emulation.OS.Windows
         {
             string? Name = GeneralHelper.IsWindows ? GuestSharedMemory.NewMappingName() : null;
             string Location = Name ?? (Android.AndroidHost.IsActive ? string.Empty : GuestSharedMemory.ProcDescriptorPath((int)File.DangerousGetHandle()));
-            MemoryMappedFile Map = MemoryMappedFile.CreateFromFile(File, Name, 0, AccessFor(Writable), HandleInheritability.None, true);
-            return new HostFileMapping(File, Map, Claim, Location, Size, Writable, Identity);
+            return new HostFileMapping(File, CreateMap(File, Name, Size, Writable), Claim, Location, Size, Writable, Identity);
+        }
+
+        // NT: a section makes its file longer under the lock of the file, never shorter.
+        private static MemoryMappedFile CreateMap(SafeFileHandle File, string? Name, ulong Size, bool Writable)
+        {
+            while (true)
+            {
+                bool Grows = GeneralHelper.IsWindows && Writable && (ulong)RandomAccess.GetLength(File) < Size;
+                try
+                {
+                    return MemoryMappedFile.CreateFromFile(File, Name, Grows ? (long)Size : 0, AccessFor(Writable), HandleInheritability.None, true);
+                }
+                catch (ArgumentOutOfRangeException) when (Grows)
+                {
+                    // Another writer made the file longer than the section in between, so nothing is left to grow.
+                }
+            }
         }
 
         // For the child of an inherited section. The file must be the one of the parent, whatever has its name by now.
@@ -171,7 +193,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         {
             try
             {
-                RandomAccess.SetLength(File, Length);
+                GeneralHelper.IO.SetFileLength(File, Length);
             }
             catch (Exception Error) when (Error is IOException || Error is UnauthorizedAccessException)
             {
@@ -202,6 +224,8 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return;
 
             Whole.Dispose();
+            if (GrownFrom >= 0)
+                ShrinkBack(File!, GrownFrom);
             File?.Dispose();
             Claim?.Dispose();
             Volatile.Write(ref Ended, 1);

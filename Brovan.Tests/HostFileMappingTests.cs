@@ -1,6 +1,8 @@
 using System;
 using System.IO;
 using System.Runtime.InteropServices;
+using System.Threading;
+using System.Threading.Tasks;
 using Brovan.Core.Emulation.OS.Windows;
 using Xunit;
 
@@ -64,6 +66,99 @@ public sealed class HostFileMappingTests : IDisposable
 
         Stream.SetLength(5);
         Assert.Equal(5, Stream.Length);
+    }
+
+    [Theory]
+    [InlineData(false, 10)]
+    [InlineData(true, 0x3000)]
+    public void OnlyAKeptMappingLeavesTheFileLonger(bool Kept, long Length)
+    {
+        using WindowsFileStream Stream = Put("f.bin", "0123456789");
+        Assert.Equal(NTSTATUS.STATUS_SUCCESS, HostFileMapping.TryCreate(Stream, 0x3000, out HostFileMapping? Mapping));
+        Assert.Equal(0x3000, Stream.Length);
+        if (Kept)
+            Mapping!.Keep();
+        Mapping!.Dispose();
+        Assert.Equal(Length, Stream.Length);
+    }
+
+    // Both sides start together in each round. A Windows host needs up to 30 ms for one.
+    private static void Race(Action<int> Before, Action First, Action Second, Action<int> After)
+    {
+        int Rounds = OperatingSystem.IsWindows() ? 100 : 1000;
+        using Barrier Start = new Barrier(2);
+        using Barrier End = new Barrier(2);
+        Task Other = Task.Factory.StartNew(() =>
+        {
+            for (int Round = 0; Round < Rounds; Round++)
+            {
+                Start.SignalAndWait();
+                Thread.SpinWait(Round % 200);
+                Second();
+                End.SignalAndWait();
+            }
+        }, TaskCreationOptions.LongRunning);
+        for (int Round = 0; Round < Rounds; Round++)
+        {
+            Before(Round);
+            Assert.True(Start.SignalAndWait(10000));
+            First();
+            Assert.True(End.SignalAndWait(10000));
+            After(Round);
+        }
+
+        Other.Wait();
+    }
+
+    [Fact]
+    public void AMappingThatGrowsKeepsWhatAnotherWriterAdds()
+    {
+        using WindowsFileStream Stream = Put("g.bin", "0123456789");
+        using WindowsFileStream Writer = WindowsFileStream.FromGuestPath(GuestFolder + @"\g.bin");
+        HostFileMapping? Mapping = null;
+        NTSTATUS Status = default;
+        int Lost = 0, Refused = 0;
+        Race(_ => Stream.SetLength(0x1000),
+            () => Status = HostFileMapping.TryCreate(Stream, 0x3000, out Mapping),
+            () => Writer.WriteAt(0x4000, new byte[] { 9 }, 0, 1),
+            _ =>
+            {
+                Mapping?.Keep();
+                Mapping?.Dispose();
+                byte[] Read = new byte[1];
+                if (Stream.ReadAt(0x4000, Read, 0, 1) != 1 || Read[0] != 9)
+                    Lost++;
+                if (Status != NTSTATUS.STATUS_SUCCESS)
+                    Refused++;
+            });
+        Assert.Equal((0, 0), (Lost, Refused));
+    }
+
+    [Fact]
+    public void AnotherLengthNeverCutsAMappingThatGrows()
+    {
+        using WindowsFileStream Stream = Put("h.bin", "0123456789");
+        using WindowsFileStream Writer = WindowsFileStream.FromGuestPath(GuestFolder + @"\h.bin");
+        HostFileMapping? Mapping = null;
+        int Short = 0, Refused = 0;
+        Race(_ => Stream.SetLength(0x1000),
+            () => Refused += HostFileMapping.TryCreate(Stream, 0x8000, out Mapping) == NTSTATUS.STATUS_SUCCESS ? 0 : 1,
+            () =>
+            {
+                try
+                {
+                    Writer.SetLength(0x2000);
+                }
+                catch (IOException Error) when (Error.HResult == UserMappedFile)
+                {
+                }
+            },
+            _ =>
+            {
+                Short += Stream.Length < 0x8000 ? 1 : 0;
+                Mapping?.Dispose();
+            });
+        Assert.Equal((0, 0), (Short, Refused));
     }
 
     [Fact]

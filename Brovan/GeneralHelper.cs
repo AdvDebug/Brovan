@@ -4270,14 +4270,17 @@ namespace Brovan
             internal const int UserMappedFileResult = unchecked((int)0x800704C8);
 
             // A page behind the end of its file ends a Unix process that touches it, and Unix lets anyone cut a mapped file. So each
-            // mapping holds one byte far behind the data, by the lock of its open file, and a cut needs that byte alone.
-            private const long LengthLockOffset = 1L << 62;
+            // mapping holds one byte far behind the data, by the lock of its open file, and a change of the length needs that byte alone.
+            private const long MappedByte = 1L << 62;
 
-            private static unsafe int LockLength(SafeFileHandle File, bool Alone, bool Wait)
+            // One change at a time, so a byte that is not free always means a mapping.
+            private const long ChangeByte = MappedByte + 1;
+
+            private static unsafe int LockByte(SafeFileHandle File, long Byte, bool Alone, bool Wait)
             {
                 const int SetLock = 37, SetLockWait = 38, Interrupted = 4;
                 const short ReadLock = 0, WriteLock = 1;
-                NativeUnixImports.FileLock Lock = new NativeUnixImports.FileLock { Type = Alone ? WriteLock : ReadLock, Start = LengthLockOffset, Length = 1 };
+                NativeUnixImports.FileLock Lock = new NativeUnixImports.FileLock { Type = Alone ? WriteLock : ReadLock, Start = Byte, Length = 1 };
                 while (NativeUnixImports.Fcntl((int)File.DangerousGetHandle(), Wait ? SetLockWait : SetLock, &Lock) != 0)
                 {
                     int Error = Marshal.GetLastPInvokeError();
@@ -4288,18 +4291,18 @@ namespace Brovan
                 return 0;
             }
 
-            private static unsafe void UnlockLength(SafeFileHandle File)
+            private static unsafe void UnlockByte(SafeFileHandle File, long Byte)
             {
                 const int SetLock = 37;
                 const short Unlock = 2;
-                NativeUnixImports.FileLock Lock = new NativeUnixImports.FileLock { Type = Unlock, Start = LengthLockOffset, Length = 1 };
+                NativeUnixImports.FileLock Lock = new NativeUnixImports.FileLock { Type = Unlock, Start = Byte, Length = 1 };
                 NativeUnixImports.Fcntl((int)File.DangerousGetHandle(), SetLock, &Lock);
             }
 
             // Until File closes, no guest process cuts it. A Windows host refuses the cut of a mapped file by itself.
             internal static void HoldFileLength(SafeFileHandle File)
             {
-                int Error = IsWindows ? 0 : LockLength(File, false, true);
+                int Error = IsWindows ? 0 : LockByte(File, MappedByte, false, true);
                 if (Error != 0)
                     Utils.LogError($"[IO] The host cannot lock the length of a mapped file, errno {Error}.");
             }
@@ -4307,66 +4310,111 @@ namespace Brovan
             // Every change of a length that the guest makes. A cut under a mapping fails as on a Windows host.
             internal static void SetFileLength(SafeFileHandle File, long Length)
             {
-                const int TryAgain = 11, AccessDenied = 13;
-                if (IsWindows || Length >= RandomAccess.GetLength(File))
+                if (IsWindows)
                 {
                     RandomAccess.SetLength(File, Length);
                     return;
                 }
 
-                int Error = LockLength(File, true, false);
-                if (Error is TryAgain or AccessDenied)
+                if (TrySetLengthAlone(File, Length))
+                    return;
+
+                long Present = RandomAccess.GetLength(File);
+                if (Length < Present)
                     throw new IOException("A section of the file is mapped.", UserMappedFileResult);
 
+                // Another section can make the file longer still, and this never cuts.
+                if (Length > Present)
+                    ReserveFileSpace(File, Present, Length);
+            }
+
+            // False when a mapping holds the length.
+            private static bool TrySetLengthAlone(SafeFileHandle File, long Length)
+            {
+                const int TryAgain = 11, AccessDenied = 13;
+                bool HasTurn = LockByte(File, ChangeByte, true, true) == 0;
+                int Error = LockByte(File, MappedByte, true, false);
                 try
                 {
+                    if (Error is TryAgain or AccessDenied)
+                        return false;
+
                     RandomAccess.SetLength(File, Length);
+                    return true;
                 }
                 finally
                 {
                     if (Error == 0)
-                        UnlockLength(File);
+                        UnlockByte(File, MappedByte);
+                    if (HasTurn)
+                        UnlockByte(File, ChangeByte);
                 }
             }
 
-            // A Unix file grows with holes, and a store through a mapping into a hole on a full disk ends the process.
-            internal static void ReserveFileSpace(SafeFileHandle File, long Length, long Wanted)
+            // Makes the file longer where End is behind it, and never shorter. A Unix file grows with holes, and a store through a mapping
+            // into a hole on a full disk ends the process. A Windows host does all of it when it makes the section.
+            internal static void ReserveFileSpace(SafeFileHandle File, long Start, long End)
             {
-                const int Interrupted = 4, NoSpace = 28;
+                const int KeepSize = 1, NoSpace = 28;
                 if (IsWindows)
-                {
-                    if (Length < Wanted)
-                        RandomAccess.SetLength(File, Wanted);
                     return;
-                }
 
                 // fallocate moves the times of the file, also when it has nothing to do.
-                if (Length >= Wanted && TryGetHandleMetadata(File, out _, out _, out _, out _, out _, out long Allocated) && Allocated >= Length)
+                long Length = RandomAccess.GetLength(File);
+                if (Length >= End && TryGetHandleMetadata(File, out _, out _, out _, out _, out _, out long Allocated) && Allocated >= Length)
                     return;
 
-                int Error = 0;
-                do
-                    Error = NativeUnixImports.Fallocate((int)File.DangerousGetHandle(), 0, 0, Wanted) == 0 ? 0 : Marshal.GetLastPInvokeError();
-                while (Error == Interrupted);
+                // The space comes first, so a full disk leaves the length as it was.
+                int Error = Allocate(File, KeepSize, Start, End);
+                if (Error == 0)
+                    Error = Allocate(File, 0, Start, End);
 
                 if (Error == NoSpace)
+                {
+                    // What the disk had room for lies behind the end of the file now, and only a new length frees it.
+                    TrySetLengthAlone(File, RandomAccess.GetLength(File));
                     throw new IOException("The disk is full.", DiskFullResult);
+                }
+
                 if (Error != 0)
-                    WriteZeros(File, Length, Wanted);
+                    AppendZeros(File, End);
             }
 
-            // For a file system without fallocate.
-            private static void WriteZeros(SafeFileHandle File, long Start, long End)
+            private static int Allocate(SafeFileHandle File, int Mode, long Start, long End)
+            {
+                const int Interrupted = 4;
+                while (NativeUnixImports.Fallocate((int)File.DangerousGetHandle(), Mode, Start, End - Start) != 0)
+                {
+                    int Error = Marshal.GetLastPInvokeError();
+                    if (Error != Interrupted)
+                        return Error;
+                }
+
+                return 0;
+            }
+
+            // For a file system without fallocate. What another writer adds meanwhile stays.
+            private static void AppendZeros(SafeFileHandle File, long End)
             {
                 const int NoSpace = 28;
-                byte[] Zeros = new byte[(int)Math.Clamp(End - Start, 0, 64 * 1024)];
+                byte[] Zeros = new byte[64 * 1024];
+                long Before = RandomAccess.GetLength(File);
+                long Reached = Before;
+                bool Alone = true;
                 try
                 {
-                    for (long Offset = Start; Offset < End; Offset += Zeros.Length)
-                        RandomAccess.Write(File, Zeros.AsSpan(0, (int)Math.Min(Zeros.Length, End - Offset)), Offset);
+                    for (long Length = Before; Length < End; Length = RandomAccess.GetLength(File))
+                    {
+                        Alone &= Length == Reached;
+                        int Count = (int)Math.Min(Zeros.Length, End - Length);
+                        RandomAccess.Write(File, Zeros.AsSpan(0, Count), Length);
+                        Reached = Length + Count;
+                    }
                 }
                 catch (IOException Error) when (Error.HResult == NoSpace)
                 {
+                    if (Alone && RandomAccess.GetLength(File) <= Reached + Zeros.Length)
+                        TrySetLengthAlone(File, Before);
                     throw new IOException(Error.Message, DiskFullResult);
                 }
             }

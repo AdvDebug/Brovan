@@ -306,8 +306,12 @@ namespace Brovan.Core.Emulation.OS.Windows
                 string Directory = ResolveDirectory();
                 string Prefix = FilePrefix(File);
                 Claim = ClaimWriting(Path.Combine(Directory, Prefix + WriterExtension));
-                foreach (string Layout in System.IO.Directory.GetFiles(Directory, Prefix + "-*"))
-                    System.IO.File.Delete(Layout);
+                foreach (FileInfo Layout in new DirectoryInfo(Directory).GetFiles(Prefix + "-*"))
+                {
+                    if (!TryDelete(Layout))
+                        Utils.LogError($"[ImageCache] {Layout.Name} stays, although a view can change its file.");
+                }
+
                 return Claim;
             }
             catch (Exception Ex) when (Ex is IOException || Ex is UnauthorizedAccessException)

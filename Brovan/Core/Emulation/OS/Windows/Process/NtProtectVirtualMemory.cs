@@ -97,6 +97,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         internal static NTSTATUS Protect(BinaryEmulator Instance, ref ulong BaseAddress, ref ulong RegionSize, uint NewProtection, out uint OldProtection)
         {
+            using RankedLock.Scope KernelScope = Instance.WinHelper.MovesViewPages(BaseAddress, NewProtection) ? Instance.EnterKernelLockScope() : default;
             using RankedLock.Scope AddressHold = Instance.AddressSpace.Hold();
             OldProtection = 0;
 

@@ -209,12 +209,16 @@ namespace Brovan.Core.Emulation.OS.Windows
 
                 if (Mapping != null)
                 {
-                    SharedMemoryPath = Mapping.Location;
                     Storage = Instance.WinHelper.AdoptFileMapping(Mapping, Instance.AlignToPageSize(Size));
-                    if (Storage == IntPtr.Zero)
+                    if (Storage != IntPtr.Zero)
+                        SharedMemoryPath = Mapping.Location;
+                    else if (Written != null)
                         return NTSTATUS.STATUS_COMMITMENT_LIMIT;
+                    else
+                        Mapping = null;
                 }
-                else if (!IsImage && !IsReserveOnly)
+
+                if (Mapping == null && !IsImage && !IsReserveOnly)
                 {
                     ulong StorageSize = Instance.AlignToPageSize(Size);
                     ulong FileSize = Source != null ? (ulong)Source.Length : 0;

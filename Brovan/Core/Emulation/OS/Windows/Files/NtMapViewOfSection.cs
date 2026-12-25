@@ -561,7 +561,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 IntPtr PrivateStorage = IntPtr.Zero;
                 if (Section.File != null && WinSysHelper.IsCopyOnWrite(AllocationProtect))
                 {
-                    PrivateStorage = Instance.WinHelper.CreatePrivateStorage(Section, SectionOffset, ViewSize);
+                    PrivateStorage = Instance.WinHelper.CreatePrivateStorage(Section, SectionOffset, ViewSize, WholeView: true);
                     if (PrivateStorage == IntPtr.Zero)
                         return NTSTATUS.STATUS_COMMITMENT_LIMIT;
                 }
