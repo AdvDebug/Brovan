@@ -24,18 +24,24 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             if (!Instance.ReadMemory(ObjectsPtr, Handles))
                 return NTSTATUS.STATUS_ACCESS_VIOLATION;
 
+            // NT refuses null attributes for every object. The guest's D3D11 gives none for the sync object of a texture that it opened,
+            // which here stands for a host semaphore, and it cannot go on without that handle.
+            DxgkProcess Process = Instance.WinHelper.DxgkProcess;
             uint First = BinaryPrimitives.ReadUInt32LittleEndian(Handles);
-            if (AttributesPtr == 0 || First == 0)
+            if (First == 0 || (AttributesPtr == 0 && (Count != 1 || !Process.TryGet(First, out DxgkOpenedSyncObject _))))
                 return NTSTATUS.STATUS_INVALID_PARAMETER;
 
-            NTSTATUS NameStatus = Instance.WinHelper.ReadCreateObjectName(AttributesPtr, out string Name, out uint Attributes);
-            if (NameStatus != NTSTATUS.STATUS_SUCCESS)
-                return NameStatus;
+            uint Attributes = 0;
+            if (AttributesPtr != 0)
+            {
+                NTSTATUS NameStatus = Instance.WinHelper.ReadCreateObjectName(AttributesPtr, out string Name, out Attributes);
+                if (NameStatus != NTSTATUS.STATUS_SUCCESS)
+                    return NameStatus;
 
-            if (Name != null)
-                return Instance.WinUnimplemented;
+                if (Name != null)
+                    return Instance.WinUnimplemented;
+            }
 
-            DxgkProcess Process = Instance.WinHelper.DxgkProcess;
             DxgkNtObject Shared;
             if (Process.TryGet(First, out DxgkResource Resource))
             {
