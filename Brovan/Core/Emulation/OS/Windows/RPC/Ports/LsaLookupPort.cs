@@ -415,7 +415,7 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
         private static string NameOfDomain(int Domain, string AccountDomainName) => Domain == AccountDomain ? AccountDomainName : FixedDomains[Domain].Name;
 
         // lsass gives an empty domain name a buffer with room for the NUL, and an empty account name no buffer.
-        private static void WriteUnicodeStringHeader(ref Ndr20Writer Writer, string Value, bool EmptyHasBuffer = false)
+        internal static void WriteUnicodeStringHeader(ref Ndr20Writer Writer, string Value, bool EmptyHasBuffer = false)
         {
             if (string.IsNullOrEmpty(Value) && !EmptyHasBuffer)
             {
@@ -429,7 +429,7 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
             Writer.WriteUniqueReferent();
         }
 
-        private static void WriteUnicodeStringBuffer(ref Ndr20Writer Writer, string Value, bool EmptyHasBuffer = false)
+        internal static void WriteUnicodeStringBuffer(ref Ndr20Writer Writer, string Value, bool EmptyHasBuffer = false)
         {
             if (string.IsNullOrEmpty(Value) && !EmptyHasBuffer)
                 return;
@@ -441,7 +441,7 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
             Writer.AlignTo(4);
         }
 
-        private static void WriteSid(ref Ndr20Writer Writer, byte[] Sid)
+        internal static void WriteSid(ref Ndr20Writer Writer, byte[] Sid)
         {
             Writer.WriteUInt32(Sid[1]);
             Writer.WriteBytes(Sid);
