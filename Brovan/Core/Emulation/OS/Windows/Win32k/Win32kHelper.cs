@@ -546,7 +546,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             public readonly ulong[] SystemIcons = new ulong[Win32k.SystemIcons.Count];
             public bool CursorAssigned;
             public int CursorShowCount;
-            public bool CursorHidden;
+            public HostCursor HostCursor = HostCursor.Get(HostCursorShape.Arrow);
             public bool CursorClipped;
             public GdiClipRect CursorClip;
             public bool CursorHiddenWhileTyping;
@@ -710,6 +710,8 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             public ulong[] Frames;
             public int[] Steps;
             public uint[] Rates;
+
+            public HostCursor Host;
         }
 
         internal sealed class Win32kTimer
@@ -9312,7 +9314,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 if (State.CursorHiddenWhileTyping)
                 {
                     State.CursorHiddenWhileTyping = false;
-                    ApplyCursorVisibility(Instance, State);
+                    ApplyCursor(Instance, State);
                 }
             }
             else if (Message == WM_SIZE || Message == WM_MOVE)
@@ -11804,7 +11806,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
             State.CursorHandle = Handle;
             State.CursorAssigned = true;
-            ApplyCursorVisibility(Instance, State);
+            ApplyCursor(Instance, State);
             if (Previous != 0 && Previous != Handle && !IsCursor(Instance, Previous))
                 Instance.WinHelper.ReleaseUserHandle(Previous);
             return Previous;
@@ -11881,7 +11883,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         }
 
         /// <summary>The pixels of an icon with its mask applied, not premultiplied, or null when there is none to show.</summary>
-        internal static uint[] ReadIconImage(BinaryEmulator Instance, ulong Handle, int MaxSide, out int Width, out int Height)
+        internal static uint[] ReadIconImage(BinaryEmulator Instance, ulong Handle, int MaxSide, out int Width, out int Height, bool KeepsInversion = false)
         {
             Width = 0;
             Height = 0;
@@ -11895,9 +11897,11 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 if (!TryReadIconBlocks(Instance, Icon, Icon.Width, Icon.Height / 2, Mask.AsSpan(0, Image.Length), Image, out bool HasAlpha))
                     return null;
 
-                // A white mask pixel is clear where the image is black. It would invert the screen elsewhere, and shows its color here.
+                // A white mask pixel is clear where the image is black. Elsewhere it inverts the screen, and shows its color to a caller that cannot do that.
                 for (int i = 0; !HasAlpha && i < Image.Length; i++)
-                    Image[i] = (Mask[i] & 0xFFFFFF) != 0 && (Image[i] & 0xFFFFFF) == 0 ? 0 : 0xFF000000 | Image[i];
+                    Image[i] = (Mask[i] & 0xFFFFFF) != 0 && ((Image[i] & 0xFFFFFF) == 0 || KeepsInversion) ? Image[i] & 0xFFFFFF : 0xFF000000 | Image[i];
+                for (int i = 0; HasAlpha && KeepsInversion && i < Image.Length; i++)
+                    Image[i] = Image[i] >> 24 == 0 ? 0 : Image[i];
             }
             finally
             {
@@ -11995,7 +11999,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         {
             Win32kState State = GetState(Instance);
             State.CursorShowCount += Show ? 1 : -1;
-            ApplyCursorVisibility(Instance, State);
+            ApplyCursor(Instance, State);
             return State.CursorShowCount;
         }
 
@@ -12004,18 +12008,33 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         {
             Win32kState State = GetState(Instance);
             State.CursorHiddenWhileTyping = true;
-            ApplyCursorVisibility(Instance, State);
+            ApplyCursor(Instance, State);
         }
 
-        private static void ApplyCursorVisibility(BinaryEmulator Instance, Win32kState State)
+        private static void ApplyCursor(BinaryEmulator Instance, Win32kState State)
         {
-            bool Hidden = State.CursorShowCount < 0 || State.CursorHiddenWhileTyping ||
-                (State.CursorAssigned && State.CursorHandle == 0);
-            if (State.CursorHidden == Hidden)
+            bool Hidden = State.CursorShowCount < 0 || State.CursorHiddenWhileTyping || (State.CursorAssigned && State.CursorHandle == 0);
+            HostCursor Cursor = Hidden ? null : GetHostCursor(Instance, State);
+            if (ReferenceEquals(State.HostCursor, Cursor))
                 return;
 
-            State.CursorHidden = Hidden;
-            Instance.WinHelper.SetHostCursorVisible(!Hidden);
+            State.HostCursor = Cursor;
+            Instance.WinHelper.SetHostCursor(Cursor);
+        }
+
+        // The host shows its own cursor for each of the system. One without a readable image shows as the arrow.
+        private static HostCursor GetHostCursor(BinaryEmulator Instance, Win32kState State)
+        {
+            int Index = State.CursorAssigned ? Array.IndexOf(State.SystemCursors, State.CursorHandle) : SystemCursors.Arrow;
+            if (Index >= 0)
+                return HostCursor.Get(Index < (int)HostCursorShape.Image ? (HostCursorShape)Index : HostCursorShape.Arrow);
+
+            if (!TryGetCursorIcon(Instance, State.CursorHandle, out Win32kCursorIcon Icon))
+                return HostCursor.Get(HostCursorShape.Arrow);
+
+            return Icon.Host ??= ReadIconImage(Instance, State.CursorHandle, HostCursor.MaxSide, out int Width, out int Height, KeepsInversion: true) is { } Pixels
+                ? new HostCursor(Pixels, Width, Height, Icon.HotspotX, Icon.HotspotY)
+                : HostCursor.Get(HostCursorShape.Arrow);
         }
 
         // WM_PAINT is not queued. The message fetch reports one while the flag stands.

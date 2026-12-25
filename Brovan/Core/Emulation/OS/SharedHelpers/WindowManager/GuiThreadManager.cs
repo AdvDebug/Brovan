@@ -23,7 +23,7 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
         WarpCursor,
         FrameDrag,
         SetCursorClip,
-        SetCursorVisible,
+        SetCursor,
         EnsureTopLevel,
         ReleaseTopLevelHold,
         HideTopLevels,
@@ -351,15 +351,12 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
             });
         }
 
-        /// <summary>
-        /// Shows or hides the host pointer over the window.
-        /// </summary>
-        public void EnqueueSetCursorVisible(bool visible)
+        public void SetCursor(HostCursor cursor)
         {
             if (_disposed)
                 return;
 
-            Submit(new GuiCommand { Kind = GuiCommandKind.SetCursorVisible, X = visible ? 1 : 0 });
+            Submit(new GuiCommand { Kind = GuiCommandKind.SetCursor, Request = cursor });
         }
 
         public void EnqueuePresent(string title, int width, int height, bool visible, WindowState state)
@@ -1516,10 +1513,8 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                     return;
                 }
 
-                case GuiCommandKind.SetCursorVisible:
-                    _window?.SetCursorVisible(command.X != 0);
-                    foreach (ITopLevelWindow TopLevel in _hostWindows.Values)
-                        TopLevel.SetCursorVisible(command.X != 0);
+                case GuiCommandKind.SetCursor:
+                    _display?.SetCursor((HostCursor)command.Request);
                     return;
 
                 case GuiCommandKind.EnsureTopLevel:

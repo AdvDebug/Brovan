@@ -11140,11 +11140,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             }
         }
 
-        public void SetHostCursorVisible(bool Visible)
-        {
-            if (DesktopDisplay is GuiThreadManager GuiManager)
-                GuiManager.EnqueueSetCursorVisible(Visible);
-        }
+        public void SetHostCursor(HostCursor Cursor) => DesktopDisplay?.SetCursor(Cursor);
 
         private int UserForegroundWindowOffset = -1;
 

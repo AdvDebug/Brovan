@@ -158,7 +158,6 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
         private const int HTCAPTION = 2;
         private const int HTSYSMENU = 3;
         private const uint MK_RBUTTON = 0x0002;
-        private static readonly IntPtr IDC_ARROW = new(32512);
         private const uint WM_LBUTTONDOWN = 0x0201;
         private const uint WM_LBUTTONUP = 0x0202;
         private const uint WM_RBUTTONDOWN = 0x0204;
@@ -509,6 +508,8 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                 if (Windows.TryRemove(entry.Key, out WindowsWindow window))
                     window.Dispose();
             }
+
+            ReleaseOwnedCursor();
         }
 
         private void RegisterWindowClass()
@@ -1659,6 +1660,66 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
             return _metricsDc;
         }
 
+        // In the order of HostCursorShape.
+        private static ReadOnlySpan<ushort> CursorNames => [32512, 32513, 32514, 32515, 32516, 32642, 32643, 32644, 32645, 32646, 32648, 32650, 32651, 32631, 32649];
+
+        private IntPtr _cursor = LoadCursorW(IntPtr.Zero, 32512);
+        private IntPtr _ownedCursor;
+
+        public void SetCursor(HostCursor cursor)
+        {
+            IntPtr owned = cursor?.Shape == HostCursorShape.Image ? CreateCursor(cursor) : IntPtr.Zero;
+            _cursor = cursor == null ? IntPtr.Zero : owned != IntPtr.Zero ? owned
+                : LoadCursorW(IntPtr.Zero, cursor.Shape == HostCursorShape.Image ? CursorNames[0] : CursorNames[(int)cursor.Shape]);
+            SetCursor(_cursor);
+            ReleaseOwnedCursor();
+            _ownedCursor = owned;
+        }
+
+        // Windows keeps the image of a cursor that it shows, so the next one is set before this.
+        private void ReleaseOwnedCursor()
+        {
+            if (_ownedCursor != IntPtr.Zero)
+                DestroyCursor(_ownedCursor);
+            _ownedCursor = IntPtr.Zero;
+        }
+
+        internal static unsafe IntPtr CreateCursor(HostCursor cursor)
+        {
+            // Rows of a bitmap of one bit are whole words.
+            int stride = (cursor.Width + 15) / 16 * 2;
+            byte[] mask = new byte[stride * cursor.Height];
+            uint[] colors = new uint[cursor.Pixels.Length];
+
+            // Windows blends a cursor that has any alpha, and such a one inverts nothing.
+            bool inverts = Array.Exists(cursor.Pixels, static pixel => pixel is > 0 and <= 0xFFFFFF);
+            for (int i = 0; i < colors.Length; i++)
+            {
+                uint pixel = cursor.Pixels[i];
+                if (pixel >> 24 == 0)
+                    mask[i / cursor.Width * stride + i % cursor.Width / 8] |= (byte)(0x80 >> (i % cursor.Width & 7));
+                colors[i] = inverts ? pixel & 0xFFFFFF : pixel;
+            }
+
+            fixed (byte* maskBits = mask)
+            fixed (uint* colorBits = colors)
+            {
+                ICONINFO info = new()
+                {
+                    xHotspot = cursor.HotspotX,
+                    yHotspot = cursor.HotspotY,
+                    hbmMask = CreateBitmap(cursor.Width, cursor.Height, 1, 1, (IntPtr)maskBits),
+                    hbmColor = CreateBitmap(cursor.Width, cursor.Height, 1, 32, (IntPtr)colorBits),
+                };
+                IntPtr created = info.hbmMask != IntPtr.Zero && info.hbmColor != IntPtr.Zero ? CreateIconIndirect(ref info) : IntPtr.Zero;
+                if (info.hbmMask != IntPtr.Zero)
+                    DeleteObject(info.hbmMask);
+                if (info.hbmColor != IntPtr.Zero)
+                    DeleteObject(info.hbmColor);
+                return created;
+            }
+        }
+
         private sealed class WindowsWindow : ITopLevelWindow, IBackingStoreTarget
         {
             private static readonly GdiClipRect[] UnknownClip = new GdiClipRect[1];
@@ -1677,7 +1738,6 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
             private uint _style;
             private uint _exStyle;
             private bool _desktopChild;
-            private bool _cursorVisible = true;
             private bool _cursorClipped;
             private RECT _cursorClip;
 
@@ -2601,22 +2661,6 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                     ClipCursor(IntPtr.Zero);
             }
 
-            public void SetCursorVisible(bool visible)
-            {
-                Enter();
-
-                if (_cursorVisible == visible)
-                    return;
-
-                _cursorVisible = visible;
-                ApplyCursor();
-            }
-
-            private void ApplyCursor()
-            {
-                SetCursor(_cursorVisible ? LoadCursorW(IntPtr.Zero, IDC_ARROW) : IntPtr.Zero);
-            }
-
             public void Present()
             {
                 Enter();
@@ -2890,7 +2934,7 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                     case WM_SETCURSOR:
                         if ((unchecked((uint)(long)lParam) & 0xFFFF) == HTCLIENT)
                         {
-                            ApplyCursor();
+                            SetCursor(_manager._cursor);
                             return new IntPtr(1);
                         }
 
@@ -3165,6 +3209,26 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
 
         [DllImport("user32.dll", SetLastError = true)]
         private static extern IntPtr SetCursor(IntPtr hCursor);
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct ICONINFO
+        {
+            public int fIcon;
+            public int xHotspot;
+            public int yHotspot;
+            public IntPtr hbmMask;
+            public IntPtr hbmColor;
+        }
+
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern IntPtr CreateIconIndirect(ref ICONINFO iconInfo);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool DestroyCursor(IntPtr hCursor);
+
+        [DllImport("gdi32.dll", SetLastError = true)]
+        private static extern IntPtr CreateBitmap(int width, int height, uint planes, uint bitsPerPixel, IntPtr bits);
 
         [StructLayout(LayoutKind.Sequential)]
         private struct RAWINPUTDEVICE

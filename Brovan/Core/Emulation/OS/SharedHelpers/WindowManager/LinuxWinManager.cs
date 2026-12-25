@@ -256,7 +256,32 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
         public static partial int XDefineCursor(IntPtr display, IntPtr window, IntPtr cursor);
 
         [LibraryImport("libX11.so.6")]
-        public static partial int XUndefineCursor(IntPtr display, IntPtr window);
+        public static partial IntPtr XCreateFontCursor(IntPtr display, uint shape);
+
+        [LibraryImport("libX11.so.6")]
+        public static partial int XFreeCursor(IntPtr display, IntPtr cursor);
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct XcursorImage
+        {
+            public uint Version;
+            public uint Size;
+            public uint Width;
+            public uint Height;
+            public uint HotspotX;
+            public uint HotspotY;
+            public uint Delay;
+            public IntPtr Pixels;
+        }
+
+        [LibraryImport("libXcursor.so.1")]
+        public static partial IntPtr XcursorImageCreate(int width, int height);
+
+        [LibraryImport("libXcursor.so.1")]
+        public static partial void XcursorImageDestroy(IntPtr image);
+
+        [LibraryImport("libXcursor.so.1")]
+        public static partial IntPtr XcursorImageLoadCursor(IntPtr display, IntPtr image);
 
         [LibraryImport("libX11.so.6")]
         public static partial int XFreePixmap(IntPtr display, IntPtr pixmap);
@@ -790,7 +815,8 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
         private IntPtr _netWmWindowTypeDialog;
         private IntPtr _netActiveWindow;
         private IntPtr _netWmMoveResize;
-        private IntPtr _emptyCursor;
+        private IntPtr _cursor;
+        private readonly IntPtr[] _fontCursors = new IntPtr[(int)HostCursorShape.Image];
         private IntPtr _pointerGrab;
 
         // GUI thread only. An activation the guest asked for comes back as FocusIn, which is not host input.
@@ -991,6 +1017,7 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
             IntPtr windowHandle = CreateX11Window(options);
             LinuxWindow window = new(this, _xDisplay, windowHandle, options);
             _windows[windowHandle] = window;
+            X11.XDefineCursor(_xDisplay, windowHandle, _cursor);
 
             ApplyDecorations(windowHandle, options.Decorated);
             ApplySizeHints(windowHandle, options.Resizable, Math.Max(options.Width, 1), Math.Max(options.Height, 1));
@@ -1421,6 +1448,7 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
 
             LinuxTopLevel created = new(this, _xDisplay, handle, frame, overrideRedirect);
             _topLevels[handle] = created;
+            X11.XDefineCursor(_xDisplay, handle, _cursor);
 
             if (!overrideRedirect)
             {
@@ -1513,20 +1541,71 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
             X11.XSetWMNormalHints(_xDisplay, handle, ref hints);
         }
 
-        private unsafe IntPtr EnsureEmptyCursor(IntPtr handle)
-        {
-            if (_emptyCursor != IntPtr.Zero)
-                return _emptyCursor;
+        // The glyphs of the cursor font (X11/cursorfont.h) in the order of HostCursorShape.
+        private static ReadOnlySpan<byte> CursorGlyphs => [68, 152, 150, 34, 114, 14, 12, 108, 116, 52, 24, 150, 92, 86, 60];
 
+        public void SetCursor(HostCursor cursor)
+        {
+            IntPtr previous = Array.IndexOf(_fontCursors, _cursor) < 0 ? _cursor : IntPtr.Zero;
+            _cursor = cursor == null ? CreateEmptyCursor() : cursor.Shape == HostCursorShape.Image ? CreateImageCursor(cursor) : GetFontCursor(cursor.Shape);
+            foreach (IntPtr window in _windows.Keys)
+                X11.XDefineCursor(_xDisplay, window, _cursor);
+            foreach (IntPtr window in _topLevels.Keys)
+                X11.XDefineCursor(_xDisplay, window, _cursor);
+
+            if (previous != IntPtr.Zero)
+                X11.XFreeCursor(_xDisplay, previous);
+            X11.XFlush(_xDisplay);
+        }
+
+        private IntPtr GetFontCursor(HostCursorShape shape)
+        {
+            ref IntPtr cursor = ref _fontCursors[(int)shape];
+            if (cursor == IntPtr.Zero)
+                cursor = X11.XCreateFontCursor(_xDisplay, CursorGlyphs[(int)shape]);
+            return cursor;
+        }
+
+        private unsafe IntPtr CreateEmptyCursor()
+        {
             ulong bits = 0;
-            IntPtr pixmap = X11.XCreateBitmapFromData(_xDisplay, handle, (IntPtr)(&bits), 8, 8);
+            IntPtr pixmap = X11.XCreateBitmapFromData(_xDisplay, X11.XRootWindow(_xDisplay, _screen), (IntPtr)(&bits), 8, 8);
             if (pixmap == IntPtr.Zero)
                 return IntPtr.Zero;
 
             X11.XColor blank = default;
-            _emptyCursor = X11.XCreatePixmapCursor(_xDisplay, pixmap, pixmap, ref blank, ref blank, 0, 0);
+            IntPtr cursor = X11.XCreatePixmapCursor(_xDisplay, pixmap, pixmap, ref blank, ref blank, 0, 0);
             X11.XFreePixmap(_xDisplay, pixmap);
-            return _emptyCursor;
+            return cursor;
+        }
+
+        // X11 has no cursor that inverts the screen, so such a pixel is black here.
+        private unsafe IntPtr CreateImageCursor(HostCursor cursor)
+        {
+            try
+            {
+                IntPtr image = X11.XcursorImageCreate(cursor.Width, cursor.Height);
+                if (image != IntPtr.Zero)
+                {
+                    X11.XcursorImage* data = (X11.XcursorImage*)image;
+                    data->HotspotX = (uint)cursor.HotspotX;
+                    data->HotspotY = (uint)cursor.HotspotY;
+                    Span<uint> pixels = new((void*)data->Pixels, cursor.Pixels.Length);
+                    for (int i = 0; i < pixels.Length; i++)
+                        pixels[i] = cursor.Pixels[i] is > 0 and <= 0xFFFFFF ? 0xFF000000 : cursor.Pixels[i];
+
+                    ShapeRows.Premultiply(pixels);
+                    IntPtr created = X11.XcursorImageLoadCursor(_xDisplay, image);
+                    X11.XcursorImageDestroy(image);
+                    if (created != IntPtr.Zero)
+                        return created;
+                }
+            }
+            catch (Exception Error) when (Error is DllNotFoundException or EntryPointNotFoundException)
+            {
+            }
+
+            return GetFontCursor(HostCursorShape.Arrow);
         }
 
         internal void ForgetTopLevel(IntPtr handle)
@@ -1553,24 +1632,6 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
 
                 X11.XUngrabPointer(_xDisplay, IntPtr.Zero);
                 _pointerGrab = IntPtr.Zero;
-            }
-
-            X11.XFlush(_xDisplay);
-        }
-
-        internal void SetCursorVisible(IntPtr handle, bool visible)
-        {
-            if (visible)
-            {
-                X11.XUndefineCursor(_xDisplay, handle);
-            }
-            else
-            {
-                IntPtr cursor = EnsureEmptyCursor(handle);
-                if (cursor == IntPtr.Zero)
-                    return;
-
-                X11.XDefineCursor(_xDisplay, handle, cursor);
             }
 
             X11.XFlush(_xDisplay);
@@ -3414,8 +3475,6 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
 
             internal void ApplyCursorClip(bool focused) => _manager.ConfinePointer(_window, _cursorClipped && focused);
 
-            public void SetCursorVisible(bool visible) => _manager.SetCursorVisible(_window, visible);
-
             internal bool OnStateChanged(bool hidden, bool maximized)
             {
                 if (_hidden == hidden && _maximized == maximized)
@@ -3596,12 +3655,6 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
             }
 
             internal void ApplyCursorClip(bool focused) => _manager.ConfinePointer(_window, _cursorClipped && focused);
-
-            public void SetCursorVisible(bool visible)
-            {
-                EnsureAlive();
-                _manager.SetCursorVisible(_window, visible);
-            }
 
             public void Present()
             {

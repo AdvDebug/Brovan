@@ -46,10 +46,6 @@ namespace Brovan.Tests
             {
             }
 
-            public void SetCursorVisible(bool visible)
-            {
-            }
-
             public void Show()
             {
             }
