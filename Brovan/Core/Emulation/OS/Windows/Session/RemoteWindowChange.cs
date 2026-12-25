@@ -15,7 +15,9 @@ namespace Brovan.Core.Emulation.OS.Windows
     internal static class RemoteWindowChange
     {
         private const int PositionBytes = 32;
-        private const int PostBytes = 24;
+
+        // The error, then the posts that the process holds.
+        private const int AnswerBytes = 2 * sizeof(uint);
 
         private readonly record struct Answer(bool Again, uint Error, ulong Result);
 
@@ -35,17 +37,9 @@ namespace Brovan.Core.Emulation.OS.Windows
                 RemoteCalls.Post(Instance, Change);
         }
 
-        // The number of a registered message is each process's own, so its name goes along.
+        // A post that waits to hear if the thread of the window holds NT's limit already.
         internal static NTSTATUS PostMessage(BinaryEmulator Instance, WinWindow Window, uint Message, ulong WParam, ulong LParam)
-        {
-            string Name = WinSysHelper.IsRegisteredAtom(Message) && Instance.WinHelper.TryGetAtomName((ushort)Message, out string Registered) ? Registered : string.Empty;
-            byte[] Input = new byte[PostBytes + Encoding.Unicode.GetByteCount(Name)];
-            BinaryPrimitives.WriteUInt64LittleEndian(Input, WParam);
-            BinaryPrimitives.WriteUInt64LittleEndian(Input.AsSpan(8), LParam);
-            BinaryPrimitives.WriteUInt32LittleEndian(Input.AsSpan(16), Message);
-            Encoding.Unicode.GetBytes(Name, Input.AsSpan(PostBytes));
-            return Ask(Instance, Window, WindowChangeKind.Post, Input);
-        }
+            => Ask(Instance, Window, WindowChangeKind.Post, RemoteWindowPost.Pack(Instance, Window.Hwnd, Message, WParam, LParam));
 
         private static byte[] Pack(in Win32kDeferredWindowPos Position)
         {
@@ -76,6 +70,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             // NT: the two others wait for the thread of the window. A post fails when the process does not take it.
             Change.NoDeadline = Kind != WindowChangeKind.Post;
+            Change.Waited = true;
             RemoteCalls.Post(Instance, Change);
             return Finish(Instance, Change.Answered.Task);
         }
@@ -107,7 +102,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         {
             Result = 0;
             OutputLength = 0;
-            if (Instance.WinHelper == null || Output.Length < sizeof(uint))
+            if (Instance.WinHelper == null || Output.Length < AnswerBytes)
                 return NTSTATUS.STATUS_NOT_SUPPORTED;
 
             using BinaryEmulator.NoCurrentThread Scope = new BinaryEmulator.NoCurrentThread(Instance);
@@ -117,7 +112,8 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return NTSTATUS.STATUS_RETRY;
 
             BinaryPrimitives.WriteUInt32LittleEndian(Output, Error);
-            OutputLength = sizeof(uint);
+            BinaryPrimitives.WriteInt32LittleEndian(Output.Slice(sizeof(uint)), Kind == WindowChangeKind.Post ? CountPosted(Instance) : 0);
+            OutputLength = AnswerBytes;
             return NTSTATUS.STATUS_SUCCESS;
         }
 
@@ -146,13 +142,11 @@ namespace Brovan.Core.Emulation.OS.Windows
                     Result = 1;
                     return true;
 
-                case WindowChangeKind.Post when Input.Length >= PostBytes:
+                case WindowChangeKind.Post when RemoteWindowPost.Unpack(Instance, Input, out _, out uint Message, out ulong WParam, out ulong LParam) != 0:
                 {
-                    uint Message = Input.Length == PostBytes ? BinaryPrimitives.ReadUInt32LittleEndian(Input.Slice(16))
-                        : Instance.WinHelper.RegisterWindowMessageAtom(Encoding.Unicode.GetString(Input.Slice(PostBytes)));
-                    bool Posted = Win32kHelper.PostMessage(Instance, Window.Hwnd, Message, BinaryPrimitives.ReadUInt64LittleEndian(Input),
-                        BinaryPrimitives.ReadUInt64LittleEndian(Input.Slice(8)));
-                    Error = Posted ? 0 : ERROR_INVALID_WINDOW_HANDLE;
+                    bool Full = HoldsPostLimit(Instance, Window.OwnerThreadId);
+                    bool Posted = !Full && Win32kHelper.PostMessage(Instance, Window.Hwnd, Message, WParam, LParam);
+                    Error = Posted ? 0 : Full ? ERROR_NOT_ENOUGH_QUOTA : ERROR_INVALID_WINDOW_HANDLE;
                     Result = Posted ? 1UL : 0;
                     return true;
                 }
@@ -164,15 +158,23 @@ namespace Brovan.Core.Emulation.OS.Windows
         private sealed class Call : RemoteCall
         {
             internal readonly TaskCompletionSource<Answer> Answered = new();
+            private readonly WindowChangeKind Kind;
+            internal bool Waited;
 
             internal Call(RemoteGuestProcess Target, ulong Hwnd, WindowChangeKind Kind, byte[] Input)
-                : base(Target, SessionOperation.ChangeWindow, Hwnd, (ulong)Kind, Input, sizeof(uint))
+                : base(Target, SessionOperation.ChangeWindow, Hwnd, (ulong)Kind, Input, AnswerBytes)
             {
+                this.Kind = Kind;
             }
+
+            // A change that no thread waits for is told before this process ends, as on NT, where it is made at once.
+            internal override bool MustArrive => !Waited;
 
             internal override NTSTATUS Ended(BinaryEmulator Instance, MailboxOutcome Outcome, NTSTATUS Status, ulong Result, ReadOnlySpan<byte> Output)
             {
-                bool Taken = Outcome == MailboxOutcome.Answered && Status == NTSTATUS.STATUS_SUCCESS && Output.Length >= sizeof(uint);
+                bool Taken = Outcome == MailboxOutcome.Answered && Status == NTSTATUS.STATUS_SUCCESS && Output.Length >= AnswerBytes;
+                if (Taken && Kind == WindowChangeKind.Post)
+                    RemoteWindowPost.NoteHeld(Target.Incarnation, BinaryPrimitives.ReadInt32LittleEndian(Output.Slice(sizeof(uint))));
                 Answered.SetResult(Taken ? new Answer(false, BinaryPrimitives.ReadUInt32LittleEndian(Output), Result)
                     : new Answer(Outcome == MailboxOutcome.Answered && Status == NTSTATUS.STATUS_RETRY,
                         Outcome == MailboxOutcome.TimedOut ? ERROR_NOT_ENOUGH_QUOTA : ERROR_INVALID_WINDOW_HANDLE, 0));

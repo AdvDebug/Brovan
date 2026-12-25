@@ -7925,6 +7925,31 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             => Instance.WinHelper.GetWindow(Hwnd) is { } Window && Instance.WinHelper.GetWindow(Other) is { } Second
                 && SharesInputQueue(Instance, Window, Second.OwnerThreadId);
 
+        // NT: gUserPostMessageLimit.
+        internal const int PostLimit = 10000;
+
+        internal static int CountPosted(BinaryEmulator Instance)
+        {
+            Win32kMessageQueue Queue = GetState(Instance).MessageQueue;
+            return Queue.Count - Queue.InputCount;
+        }
+
+        internal static bool HoldsPostLimit(BinaryEmulator Instance, uint ThreadId)
+        {
+            if (CountPosted(Instance) < PostLimit)
+                return false;
+
+            int Held = 0;
+            foreach (Win32kMessage Queued in GetState(Instance).MessageQueue)
+            {
+                if (!Queued.IsInputQueued && !Queued.Notification
+                    && (Queued.TargetThreadId == ThreadId || (Queued.TargetThreadId == 0 && OwnedByThread(Instance, Queued.Hwnd, ThreadId))))
+                    Held++;
+            }
+
+            return Held >= PostLimit;
+        }
+
         private static bool PostMessage(BinaryEmulator Instance, Win32kState State, ulong Hwnd, uint Message, ulong WParam, ulong LParam, uint TargetThreadId = 0)
         {
             uint Time = Instance.WinHelper.KuserSharedData.CurrentTickCount;

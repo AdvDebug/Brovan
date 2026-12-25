@@ -332,6 +332,9 @@ namespace Brovan.Core.Emulation.OS.Windows
                 case SessionOperation.AnswerWindowMessage:
                     return RemoteWindowSend.Answered(Instance, Sender, Address, Argument, Input);
 
+                case SessionOperation.PostWindowMessages:
+                    return RemoteWindowPost.Receive(Instance, Input, out Result);
+
                 case SessionOperation.ResumeProcess:
                 {
                     if (Instance.WinHelper == null || Address != Instance.WinHelper.InitialThreadId)

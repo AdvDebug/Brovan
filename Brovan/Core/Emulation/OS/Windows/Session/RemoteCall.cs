@@ -12,6 +12,9 @@ namespace Brovan.Core.Emulation.OS.Windows
         internal readonly ulong Argument;
         internal byte[] Input { get; private set; }
 
+        // What goes to the target. A call that gathers more until it is posted has its own.
+        internal virtual ReadOnlySpan<byte> Payload => Input;
+
         // Nobody waits for this call, and what it tells must be there when the end of this process can be seen.
         internal virtual bool MustArrive => false;
 
@@ -150,7 +153,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 do
                 {
                     Call.AsksAgain = false;
-                    MailboxOutcome Outcome = Send(Instance, Call.Target, Call.Operation, Call.Address, Call.Argument, Call.Input, Call.Output,
+                    MailboxOutcome Outcome = Send(Instance, Call.Target, Call.Operation, Call.Address, Call.Argument, Call.Payload, Call.Output,
                         out NTSTATUS Status, out int OutputLength, out ulong Result);
                     Final = Conclude(Instance, Call, Outcome, Status, Result, OutputLength);
                 }
@@ -206,6 +209,17 @@ namespace Brovan.Core.Emulation.OS.Windows
         private static bool _servicing;
 
         internal static bool IsServicing => _servicing;
+
+        internal static bool IsLastFor(RemoteCall Call)
+        {
+            for (int Index = Pending.Count - 1; Index >= 0; Index--)
+            {
+                if (Pending[Index].Target?.Incarnation.Slot == Call.Target.Incarnation.Slot)
+                    return Pending[Index] == Call;
+            }
+
+            return false;
+        }
 
         // A target answers on its next pass, so only one that does not run needs this long.
         internal const int EndMilliseconds = 1000;
@@ -378,7 +392,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 if (Call.Target == null)
                     return false;
 
-                GuestSessionMailbox.Claim Claimed = GuestSessionMailbox.TryPost(Call.Target.Incarnation, Call.Operation, Call.Address, Call.Argument, Call.Input,
+                GuestSessionMailbox.Claim Claimed = GuestSessionMailbox.TryPost(Call.Target.Incarnation, Call.Operation, Call.Address, Call.Argument, Call.Payload,
                     Call.Output.Length, out Call.Sequence);
                 switch (Claimed)
                 {

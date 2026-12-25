@@ -60,12 +60,15 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         ObjectPulseEvent = 46,
 
-        // The parent or the position of a window of the target, or a message for its queue (RemoteWindowChange).
+        // The parent or the position of a window of the target, or a message that asks if its queue takes it (RemoteWindowChange).
         ChangeWindow = 47,
 
         // A frame of a window of the caller for the process of its root, and that it is on the screen (ForeignFrames).
         ShowFrame = 48,
         FrameShown = 49,
+
+        // Messages for the queues of the target (RemoteWindowPost).
+        PostWindowMessages = 50,
     }
 
     internal enum MailboxOutcome

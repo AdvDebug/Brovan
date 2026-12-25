@@ -28,7 +28,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             if (Window != null)
                 Win32kHelper.ConvertMessagePoint(Instance, Window, Message, ref LParam);
             if (Window?.Foreign != null)
-                return RemoteWindowChange.PostMessage(Instance, Window, Message, WParam, LParam);
+                return RemoteWindowPost.Post(Instance, Window, Message, WParam, LParam);
 
             bool Success = Hwnd == 0
                 ? Win32kHelper.PostThreadMessage(Instance, Instance.CurrentThread?.ThreadId ?? 0, Message, WParam, LParam)
