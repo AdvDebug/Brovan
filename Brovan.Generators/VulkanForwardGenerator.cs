@@ -920,7 +920,7 @@ namespace Brovan.Generators
                     yield return (n, "a posted command cannot have outputs");
                 else if (HostReplaced.ContainsKey(n) || ReleasesMappings(c))
                     yield return (n, "the host side of a posted command must be generated and read no guest pages");
-                else if (!EmitGuestTrampoline(m, c).Contains("bvk_post(BVK_" + n + ")"))
+                else if (!EmitGuestTrampoline(m, c).Contains("bvk_post_open(BVK_" + n + ")"))
                     yield return (n, "the guest trampoline is written by hand and does not post");
             }
 
@@ -1638,6 +1638,9 @@ namespace Brovan.Generators
 
             return false;
         }
+
+        private static bool IsRecorded(Command c) =>
+            c.Name == "vkBeginCommandBuffer" || c.Name == "vkEndCommandBuffer" || c.Name.StartsWith("vkCmd", StringComparison.Ordinal);
 
         private static bool ReleasesMappings(Command c)
         {
@@ -3461,6 +3464,203 @@ namespace Brovan.Generators
             }
         }
 
+        private sealed class GuestEncoder
+        {
+            private readonly List<(int Bytes, string Text)> _parts = new List<(int, string)>();
+
+            internal void Fixed(int bytes, string text) => _parts.Add((bytes, text));
+
+            internal void U32(string value) => Fixed(4, "bvk_p = bvk_put_u32(bvk_p, " + value + ");");
+
+            internal void U64(string value) => Fixed(8, "bvk_p = bvk_put_u64(bvk_p, " + value + ");");
+
+            internal void Sized(string call, string condition = null) =>
+                _parts.Add((0, "if (" + (condition == null ? "" : condition + " && ") + "!(bvk_p = " + call + ")) return NULL;"));
+
+            internal void Statement(string text) => _parts.Add((0, text));
+
+            internal string Finish()
+            {
+                StringBuilder b = new StringBuilder();
+                for (int i = 0; i < _parts.Count; i++)
+                {
+                    if (_parts[i].Bytes != 0 && (i == 0 || _parts[i - 1].Bytes == 0))
+                    {
+                        int run = 0;
+                        for (int k = i; k < _parts.Count && _parts[k].Bytes != 0; k++)
+                            run += _parts[k].Bytes;
+                        b.Append("    if (!(bvk_p = bvk_need(bvk_s, bvk_p, ").Append(run).Append("))) return NULL;\n");
+                    }
+                    b.Append("    ").Append(_parts[i].Text).Append("\n");
+                }
+                return b.Append("    return bvk_p;\n}\n").ToString();
+            }
+        }
+
+        private const string GuestEncoderArgs = "(bvk_stream* bvk_s, unsigned char* bvk_p, ";
+
+        private static bool SentAsBytes(Model m, string type) => m.Structs[type].IsUnion || StructIsFlat(m, type, new HashSet<string>());
+
+        private static string GuestStructArray(Model m, string type, string array, string count, Dictionary<string, Layout> cache) =>
+            SentAsBytes(m, type)
+                ? "bvk_w_array(bvk_s, bvk_p, " + array + ", " + count + ", " + ComputeLayout(m, type, cache).Size + ")"
+                : "bvk_w_structs(bvk_s, bvk_p, bvk_ser_" + type + ", " + array + ", " + count + ", (int)sizeof(" + type + "))";
+
+        private static string EmitGuestStructEncoder(Model m, string name, Dictionary<string, Layout> cache)
+        {
+            string head = "static unsigned char* bvk_ser_" + name + GuestEncoderArgs + "const unsigned char* s)\n{\n";
+            VkStruct st = m.Structs[name];
+            Layout lay = ComputeLayout(m, name, cache);
+            GuestEncoder e = new GuestEncoder();
+            if (SentAsBytes(m, name))
+            {
+                e.Fixed(lay.Size, "bvk_p = bvk_put_bytes(bvk_p, s, " + lay.Size + ");");
+                return head + e.Finish();
+            }
+
+            foreach (Member mem in st.Members)
+            {
+                MDesc d = ClassifyMember(m, st, mem, lay.Offsets, cache);
+                string at = "s + " + GuestOffset(name, d.MemName, d.Offset);
+                string sub = d.SubName != null && StructId.ContainsKey(d.SubName) ? d.SubName : null;
+                string len = "bvk_u32_at(s + " + GuestOffset(name, d.LenName, d.LenOffset) + ")";
+                if (d.LenSamples)
+                    len = "(" + len + " + 31) / 32";
+                string ptr = "bvk_ptr_at(" + at + ")";
+                string size = GuestNativeSize(name, d);
+                switch (d.Kind)
+                {
+                    case "Scalar":
+                        e.Fixed(d.Size, "bvk_p = bvk_put_scalar(bvk_p, " + at + ", " + size + ", " + d.Size + ");");
+                        break;
+                    case "Handle":
+                        e.U32("(uint32_t)(uintptr_t)" + ptr);
+                        break;
+                    case "StructValue":
+                        e.Sized("bvk_ser_" + d.SubName + "(bvk_s, bvk_p, " + at + ")");
+                        break;
+                    case "StructPtr":
+                        e.U32(ptr + " ? 1 : 0");
+                        e.Sized("bvk_ser_" + d.SubName + "(bvk_s, bvk_p, " + ptr + ")", ptr);
+                        break;
+                    case "StructArray":
+                        e.U32(ptr + " ? " + len + " : 0");
+                        e.Sized(GuestStructArray(m, d.SubName, ptr, len, cache), ptr);
+                        break;
+                    case "HandleArray":
+                        e.U32(ptr + " ? " + len + " : 0");
+                        e.Sized("bvk_w_handles(bvk_s, bvk_p, " + ptr + ", " + len + ", " + size + ")", ptr);
+                        break;
+                    case "ScalarArray":
+                        e.U32(ptr + " ? " + len + " : 0");
+                        e.Sized("bvk_w_scalars(bvk_s, bvk_p, " + ptr + ", " + len + ", " + size + ", " + d.Size + ")", ptr);
+                        break;
+                    case "StringZ":
+                        e.Sized("bvk_w_string(bvk_s, bvk_p, (const char*)" + ptr + ")");
+                        break;
+                    case "StringArray":
+                        e.U32(ptr + " ? " + len + " : 0");
+                        e.Sized("bvk_w_strings(bvk_s, bvk_p, (const char* const*)" + ptr + ", " + len + ")", ptr);
+                        break;
+                    case "PNext":
+                        e.Sized("bvk_w_chain(bvk_s, bvk_p, " + ptr + ")");
+                        break;
+                    case "BlobPtr":
+                        e.U32(ptr + " ? bvk_len_at(s + " + GuestOffset(name, d.LenName, d.LenOffset) + ", " + size + ") : 0");
+                        e.Sized("bvk_w_array(bvk_s, bvk_p, " + ptr + ", bvk_len_at(s + " + GuestOffset(name, d.LenName, d.LenOffset) + ", " + size + "), 1)", ptr);
+                        break;
+                    case "SelectArray":
+                    {
+                        string selected = "bvk_selected(bvk_u32_at(s + " + GuestOffset(name, d.SelName, d.SelOffset) + "), " + d.SelMask + "u)";
+                        e.Sized("bvk_w_u32(bvk_s, bvk_p, " + ptr + " ? " + len + " : 0)", selected);
+                        e.Sized(sub != null ? GuestStructArray(m, sub, ptr, len, cache)
+                            : "bvk_w_handles(bvk_s, bvk_p, " + ptr + ", " + len + ", " + size + ")", selected + " && " + ptr);
+                        break;
+                    }
+                }
+            }
+            return head + e.Finish();
+        }
+
+        private static string EmitGuestCommandEncoder(Model m, Command c)
+        {
+            Dictionary<string, Layout> cache = new Dictionary<string, Layout>();
+            GuestEncoder e = new GuestEncoder();
+            for (int i = 0; i < c.Params.Count; i++)
+            {
+                Param p = c.Params[i];
+                if (IsCountArrayPair(m, c, i))
+                {
+                    Param a = c.Params[i + 1];
+                    e.U32(p.Name + " ? *" + p.Name + " : 0");
+                    e.U32(a.Name + " ? 1 : 0");
+                    if (m.Structs.ContainsKey(a.Type) && StructHasPNext(m, a.Type))
+                        e.Statement("if (" + a.Name + " && " + p.Name + ") for (uint32_t k = 0; k < *" + p.Name + "; k++) if (!(bvk_p = bvk_w_u32(bvk_s, bvk_p, *(const uint32_t*)&" + a.Name + "[k]))) return NULL;");
+                    i++;
+                    continue;
+                }
+
+                string kind = ParamKind(m, p);
+                int arrLen = ArrayLenIndex(c, p, out bool arrSamples);
+                if (kind == "ScalarIn")
+                {
+                    int w = ScalarWidth(m, p.Type);
+                    if (p.Type == "float" || p.Type == "double")
+                        e.Fixed(w, "bvk_p = bvk_put_bytes(bvk_p, &" + p.Name + ", " + w + ");");
+                    else if (w == 8)
+                        e.U64("(uint64_t)" + p.Name);
+                    else
+                        e.U32("(uint32_t)" + p.Name);
+                }
+                else if (kind == "HandleIn")
+                    e.U32("(uint32_t)(uintptr_t)" + p.Name);
+                else if (kind == "AllocatorIn")
+                    e.Statement("(void)" + p.Name + ";");
+                else if (kind == "FixedArrayIn")
+                {
+                    int bytes = p.ArrayLen * ScalarWidth(m, p.Type);
+                    e.Fixed(bytes, "bvk_p = bvk_put_bytes(bvk_p, " + p.Name + ", " + bytes + ");");
+                }
+                else if (kind == "StructIn" && StructId.ContainsKey(p.Type))
+                {
+                    e.U32(p.Name + " ? 1 : 0");
+                    e.Sized("bvk_ser_" + p.Type + "(bvk_s, bvk_p, (const unsigned char*)" + p.Name + ")", p.Name);
+                }
+                else if (kind == "ArrayIn" && arrLen >= 0)
+                {
+                    string count = arrSamples ? "(((uint32_t)" + c.Params[arrLen].Name + " + 31) / 32)" : "(uint32_t)" + c.Params[arrLen].Name;
+                    e.U32(p.Name + " ? " + count + " : 0");
+                    if (m.Structs.ContainsKey(p.Type))
+                        e.Sized(GuestStructArray(m, p.Type, "(const unsigned char*)" + p.Name, count, cache), p.Name);
+                    else if (m.Handles.ContainsKey(p.Type))
+                        e.Sized("bvk_w_handles(bvk_s, bvk_p, (const unsigned char*)" + p.Name + ", " + count + ", (int)sizeof(*" + p.Name + "))", p.Name);
+                    else
+                        e.Sized("bvk_w_array(bvk_s, bvk_p, (const unsigned char*)" + p.Name + ", " + count + ", " + ScalarWidth(m, p.Type) + ")", p.Name);
+                }
+                else if (kind == "VoidIn" && c.Params.Any(x => x.Name == p.Length))
+                {
+                    string len = BlobLenExpr(c, p.Length);
+                    e.U32(p.Name + " ? " + len + " : 0");
+                    e.Sized("bvk_w_array(bvk_s, bvk_p, (const unsigned char*)" + p.Name + ", " + len + ", 1)", p.Name);
+                }
+                else if (kind == "VoidOut" && c.Params.Any(x => x.Name == p.Length))
+                    e.U32(p.Name + " ? " + BlobLenExpr(c, p.Length) + " : 0");
+                else if (IsStructLenHandleArrayOut(m, p))
+                {
+                    e.U32(p.Name + " ? " + StructLenGuestExpr(p.Length) + " : 0");
+                    if (GuestIdOutIndex(m, c) == i)
+                        e.Sized("bvk_w_handles(bvk_s, bvk_p, (const unsigned char*)" + p.Name + ", " + StructLenGuestExpr(p.Length) + ", (int)sizeof(*" + p.Name + "))", p.Name);
+                }
+                else if (kind == "ChainOut")
+                {
+                    e.U32(p.Name + " ? *(const uint32_t*)" + p.Name + " : 0");
+                    e.Sized("bvk_w_out_chain(bvk_s, bvk_p, *(const void*const*)((const char*)" + p.Name + " + BVK_PNEXT_OFF))", p.Name);
+                    e.U32("0");
+                }
+            }
+            return "static BVK_INLINE unsigned char* bvk_enc_" + c.Name + GuestEncoderArgs + GuestSig(c) + ")\n{\n" + e.Finish();
+        }
+
         private static string EmitGuestTrampoline(Model m, Command c)
         {
             if (c.Name == "vkAllocateMemory")
@@ -3476,10 +3676,10 @@ namespace Brovan.Generators
                     "        if (!bvk_bounce) bvk_bsize = 0;\n" +
                     "    }\n" +
                     "    bvk_rq_reset();\n" +
-                    "    bvk_w_u32((uint32_t)(uintptr_t)device);\n" +
-                    "    if (pAllocateInfo) { bvk_w_u32(1); bvk_ser_struct(" + StructId["VkMemoryAllocateInfo"] + ", (const unsigned char*)pAllocateInfo); } else bvk_w_u32(0);\n" +
-                    "    bvk_w_u64((uint64_t)(uintptr_t)bvk_bounce);\n" +
-                    "    bvk_w_u64(bvk_bsize);\n" +
+                    "    bvk_rq_u32((uint32_t)(uintptr_t)device);\n" +
+                    "    if (pAllocateInfo) { bvk_rq_u32(1); bvk_rq_struct(bvk_ser_VkMemoryAllocateInfo, pAllocateInfo); } else bvk_rq_u32(0);\n" +
+                    "    bvk_rq_u64((uint64_t)(uintptr_t)bvk_bounce);\n" +
+                    "    bvk_rq_u64(bvk_bsize);\n" +
                     "    unsigned char bvk_out[32]; unsigned int bvk_outLen = 0;\n" +
                     "    int bvk_r = bvk_rq_send(BVK_vkAllocateMemory, bvk_out, sizeof(bvk_out), &bvk_outLen);\n" +
                     "    if (bvk_r >= 0 && pMemory && bvk_outLen >= 8)\n" +
@@ -3497,8 +3697,8 @@ namespace Brovan.Generators
                     "{\n" +
                     "    (void)pAllocator;\n" +
                     "    bvk_rq_reset();\n" +
-                    "    bvk_w_u32((uint32_t)(uintptr_t)device);\n" +
-                    "    bvk_w_u32((uint32_t)(uintptr_t)memory);\n" +
+                    "    bvk_rq_u32((uint32_t)(uintptr_t)device);\n" +
+                    "    bvk_rq_u32((uint32_t)(uintptr_t)memory);\n" +
                     "    unsigned char bvk_out[32]; unsigned int bvk_outLen = 0;\n" +
                     "    bvk_rq_send(BVK_vkFreeMemory, bvk_out, sizeof(bvk_out), &bvk_outLen);\n" +
                     "    bvk_mem_remove((uint32_t)(uintptr_t)memory);\n" +
@@ -3525,12 +3725,12 @@ namespace Brovan.Generators
                     "        if (!bvk_map) return VK_ERROR_OUT_OF_HOST_MEMORY;\n" +
                     "    }\n" +
                     "    bvk_rq_reset();\n" +
-                    "    bvk_w_u32((uint32_t)(uintptr_t)device);\n" +
-                    "    bvk_w_u32(bvk_id);\n" +
-                    "    bvk_w_u64((uint64_t)offset);\n" +
-                    "    bvk_w_u64(bvk_span);\n" +
-                    "    bvk_w_u32((uint32_t)flags);\n" +
-                    "    bvk_w_u64((uint64_t)(uintptr_t)bvk_map);\n" +
+                    "    bvk_rq_u32((uint32_t)(uintptr_t)device);\n" +
+                    "    bvk_rq_u32(bvk_id);\n" +
+                    "    bvk_rq_u64((uint64_t)offset);\n" +
+                    "    bvk_rq_u64(bvk_span);\n" +
+                    "    bvk_rq_u32((uint32_t)flags);\n" +
+                    "    bvk_rq_u64((uint64_t)(uintptr_t)bvk_map);\n" +
                     "    unsigned char bvk_out[32]; unsigned int bvk_outLen = 0;\n" +
                     "    int bvk_r = bvk_rq_send(BVK_vkMapMemory, bvk_out, sizeof(bvk_out), &bvk_outLen);\n" +
                     "    if (bvk_r != 0) { if (!bvk_bounce) VirtualFree(bvk_map, 0, MEM_RELEASE); return (VkResult)bvk_r; }\n" +
@@ -3542,8 +3742,8 @@ namespace Brovan.Generators
                 return "VKAPI_ATTR void VKAPI_CALL vkUnmapMemory(" + GuestSig(c) + ")\n" +
                     "{\n" +
                     "    bvk_rq_reset();\n" +
-                    "    bvk_w_u32((uint32_t)(uintptr_t)device);\n" +
-                    "    bvk_w_u32((uint32_t)(uintptr_t)memory);\n" +
+                    "    bvk_rq_u32((uint32_t)(uintptr_t)device);\n" +
+                    "    bvk_rq_u32((uint32_t)(uintptr_t)memory);\n" +
                     "    unsigned char bvk_out[32]; unsigned int bvk_outLen = 0;\n" +
                     "    bvk_rq_send(BVK_vkUnmapMemory, bvk_out, sizeof(bvk_out), &bvk_outLen);\n" +
                     "    bvk_mem_clearmap((uint32_t)(uintptr_t)memory);\n" +
@@ -3552,14 +3752,14 @@ namespace Brovan.Generators
                 return "VKAPI_ATTR VkResult VKAPI_CALL " + c.Name + "(" + GuestSig(c) + ")\n" +
                     "{\n" +
                     "    bvk_rq_reset();\n" +
-                    "    bvk_w_u32((uint32_t)(uintptr_t)device);\n" +
-                    "    bvk_w_u32(pMemoryRanges ? memoryRangeCount : 0);\n" +
+                    "    bvk_rq_u32((uint32_t)(uintptr_t)device);\n" +
+                    "    bvk_rq_u32(pMemoryRanges ? memoryRangeCount : 0);\n" +
                     "    if (pMemoryRanges)\n" +
                     "        for (uint32_t bvk_k = 0; bvk_k < memoryRangeCount; bvk_k++)\n" +
                     "        {\n" +
-                    "            bvk_w_u32((uint32_t)(uintptr_t)pMemoryRanges[bvk_k].memory);\n" +
-                    "            bvk_w_u64((uint64_t)pMemoryRanges[bvk_k].offset);\n" +
-                    "            bvk_w_u64((uint64_t)pMemoryRanges[bvk_k].size);\n" +
+                    "            bvk_rq_u32((uint32_t)(uintptr_t)pMemoryRanges[bvk_k].memory);\n" +
+                    "            bvk_rq_u64((uint64_t)pMemoryRanges[bvk_k].offset);\n" +
+                    "            bvk_rq_u64((uint64_t)pMemoryRanges[bvk_k].size);\n" +
                     "        }\n" +
                     "    unsigned char bvk_out[32]; unsigned int bvk_outLen = 0;\n" +
                     "    int bvk_r = bvk_rq_send(BVK_" + c.Name + ", bvk_out, sizeof(bvk_out), &bvk_outLen);\n" +
@@ -3570,8 +3770,8 @@ namespace Brovan.Generators
                     "{\n" +
                     "    (void)pAllocator;\n" +
                     "    bvk_rq_reset();\n" +
-                    "    bvk_w_u32((uint32_t)(uintptr_t)instance);\n" +
-                    "    bvk_w_u64((uint64_t)(uintptr_t)(pCreateInfo ? pCreateInfo->hwnd : 0));\n" +
+                    "    bvk_rq_u32((uint32_t)(uintptr_t)instance);\n" +
+                    "    bvk_rq_u64((uint64_t)(uintptr_t)(pCreateInfo ? pCreateInfo->hwnd : 0));\n" +
                     "    unsigned char bvk_out[64]; unsigned int bvk_outLen = 0;\n" +
                     "    int bvk_r = bvk_rq_send(BVK_vkCreateWin32SurfaceKHR, bvk_out, sizeof(bvk_out), &bvk_outLen);\n" +
                     "    if (bvk_r >= 0 && pSurface && bvk_outLen >= 8) { uint32_t id; memcpy(&id, bvk_out + 4, 4); *pSurface = (VkSurfaceKHR)(uintptr_t)id; }\n" +
@@ -3585,7 +3785,7 @@ namespace Brovan.Generators
                     "    if (pLayerName) { if (pPropertyCount) *pPropertyCount = 0; return VK_SUCCESS; }\n" +
                     "    if (!pPropertyCount) return VK_ERROR_INITIALIZATION_FAILED;\n" +
                     "    bvk_rq_reset();\n" +
-                    (dev ? "    bvk_w_u32((uint32_t)(uintptr_t)physicalDevice);\n" : "") +
+                    (dev ? "    bvk_rq_u32((uint32_t)(uintptr_t)physicalDevice);\n" : "") +
                     "    unsigned char bvk_out[65536]; unsigned int bvk_outLen = 0;\n" +
                     "    int bvk_r = bvk_rq_send(BVK_" + c.Name + ", bvk_out, sizeof(bvk_out), &bvk_outLen);\n" +
                     "    if (bvk_r < 0) return (VkResult)bvk_r;\n" +
@@ -3604,10 +3804,10 @@ namespace Brovan.Generators
                     "{\n" +
                     "    if (!pDataSize) return VK_ERROR_INITIALIZATION_FAILED;\n" +
                     "    bvk_rq_reset();\n" +
-                    "    bvk_w_u32((uint32_t)(uintptr_t)device);\n" +
-                    "    bvk_w_u32((uint32_t)(uintptr_t)pipelineCache);\n" +
-                    "    bvk_w_u32(pData ? 1u : 0u);\n" +
-                    "    bvk_w_u64(pData ? (uint64_t)*pDataSize : 0);\n" +
+                    "    bvk_rq_u32((uint32_t)(uintptr_t)device);\n" +
+                    "    bvk_rq_u32((uint32_t)(uintptr_t)pipelineCache);\n" +
+                    "    bvk_rq_u32(pData ? 1u : 0u);\n" +
+                    "    bvk_rq_u64(pData ? (uint64_t)*pDataSize : 0);\n" +
                     "    if (!pData)\n" +
                     "    {\n" +
                     "        unsigned char bvk_out[32]; unsigned int bvk_outLen = 0;\n" +
@@ -3643,7 +3843,7 @@ namespace Brovan.Generators
             string ids = guestIds ? c.Params[idOut].Name : null;
             StringBuilder b = new StringBuilder();
             if (GuestWrapped.Contains(c.Name) || guestIds)
-                b.Append("static ").Append(c.Ret).Append(" bvk_gen_").Append(c.Name).Append("(").Append(sig).Append(guestIds ? ", int bvk_posted" : "").Append(")\n{\n");
+                b.Append("static ").Append(c.Ret).Append(" bvk_gen_").Append(c.Name).Append("(").Append(sig).Append(guestIds ? ", int bvk_may_post" : "").Append(")\n{\n");
             else
                 b.Append("VKAPI_ATTR ").Append(c.Ret).Append(" VKAPI_CALL ").Append(c.Name).Append("(").Append(sig).Append(")\n{\n");
             if (guestIds)
@@ -3652,103 +3852,42 @@ namespace Brovan.Generators
                 b.Append("    if (bvk_gn && !bvk_id_take(").Append(GuestParentExpr(m, c, c.Params[idOut].Type)).Append(", (uint32_t)(uintptr_t)").Append(c.Params[0].Name)
                  .Append(", bvk_gn, ").Append(ids).Append(", (int)sizeof(*").Append(ids).Append("))) return VK_ERROR_OUT_OF_HOST_MEMORY;\n");
             }
-            b.Append("    bvk_rq_reset();\n");
-            for (int i = 0; i < c.Params.Count; i++)
-            {
-                Param p = c.Params[i];
-                if (IsCountArrayPair(m, c, i))
-                {
-                    Param a = c.Params[i + 1];
-                    b.Append("    bvk_w_u32(").Append(p.Name).Append(" ? *").Append(p.Name).Append(" : 0);\n");
-                    b.Append("    bvk_w_u32(").Append(a.Name).Append(" ? 1 : 0);\n");
-                    if (m.Structs.ContainsKey(a.Type) && StructHasPNext(m, a.Type))
-                        b.Append("    if (").Append(a.Name).Append(" && ").Append(p.Name).Append(") for (uint32_t k = 0; k < *").Append(p.Name).Append("; k++) bvk_w_u32(*(const uint32_t*)&").Append(a.Name).Append("[k]);\n");
-                    i++;
-                    continue;
-                }
-                string kind = ParamKind(m, p);
-                int arrLen = ArrayLenIndex(c, p, out bool arrSamples);
-                if (kind == "ScalarIn")
-                {
-                    int w = ScalarWidth(m, p.Type);
-                    if (p.Type == "float" || p.Type == "double")
-                        b.Append("    { uint").Append(w == 8 ? "64" : "32").Append("_t bvk_bits; memcpy(&bvk_bits, &").Append(p.Name).Append(", sizeof bvk_bits); bvk_w_u").Append(w == 8 ? "64" : "32").Append("(bvk_bits); }\n");
-                    else
-                        b.Append("    bvk_w_u").Append(w == 8 ? "64" : "32").Append("((").Append(w == 8 ? "uint64_t" : "uint32_t").Append(")").Append(p.Name).Append(");\n");
-                }
-                else if (kind == "HandleIn")
-                {
-                    b.Append("    bvk_w_u32((uint32_t)(uintptr_t)").Append(p.Name).Append(");\n");
-                }
-                else if (kind == "AllocatorIn")
-                {
-                    b.Append("    (void)").Append(p.Name).Append(";\n");
-                }
-                else if (kind == "FixedArrayIn")
-                {
-                    b.Append("    bvk_w_bytes(").Append(p.Name).Append(", ").Append(p.ArrayLen * ScalarWidth(m, p.Type)).Append(");\n");
-                }
-                else if (kind == "StructIn" && StructId.ContainsKey(p.Type))
-                {
-                    b.Append("    if (").Append(p.Name).Append(") { bvk_w_u32(1); bvk_ser_struct(").Append(StructId[p.Type]).Append(", (const unsigned char*)").Append(p.Name).Append("); } else bvk_w_u32(0);\n");
-                }
-                else if (kind == "ArrayIn" && arrLen >= 0)
-                {
-                    string count = arrSamples ? "(((uint32_t)" + c.Params[arrLen].Name + " + 31) / 32)" : "(uint32_t)" + c.Params[arrLen].Name;
-                    b.Append("    bvk_w_u32(").Append(p.Name).Append(" ? ").Append(count).Append(" : 0);\n");
-                    b.Append("    if (").Append(p.Name).Append(") for (uint32_t k = 0; k < ").Append(count).Append("; k++) ");
-                    if (m.Structs.ContainsKey(p.Type))
-                        b.Append("bvk_ser_struct(").Append(StructId[p.Type]).Append(", (const unsigned char*)&").Append(p.Name).Append("[k]);\n");
-                    else if (m.Handles.ContainsKey(p.Type))
-                        b.Append("bvk_w_u32((uint32_t)(uintptr_t)").Append(p.Name).Append("[k]);\n");
-                    else
-                        b.Append("bvk_w_bytes(&").Append(p.Name).Append("[k], ").Append(ScalarWidth(m, p.Type)).Append(");\n");
-                }
-                else if (kind == "VoidIn" && c.Params.Any(x => x.Name == p.Length))
-                {
-                    string len = BlobLenExpr(c, p.Length);
-                    b.Append("    bvk_w_u32(").Append(p.Name).Append(" ? ").Append(len).Append(" : 0);\n");
-                    b.Append("    if (").Append(p.Name).Append(") bvk_w_bytes(").Append(p.Name).Append(", ").Append(len).Append(");\n");
-                }
-                else if (kind == "VoidOut" && c.Params.Any(x => x.Name == p.Length))
-                {
-                    b.Append("    bvk_w_u32(").Append(p.Name).Append(" ? ").Append(BlobLenExpr(c, p.Length)).Append(" : 0);\n");
-                }
-                else if (IsStructLenHandleArrayOut(m, p))
-                {
-                    b.Append("    bvk_w_u32(").Append(p.Name).Append(" ? ").Append(StructLenGuestExpr(p.Length)).Append(" : 0);\n");
-                    if (guestIds)
-                        b.Append("    if (").Append(p.Name).Append(") for (uint32_t k = 0; k < ").Append(StructLenGuestExpr(p.Length)).Append("; k++) bvk_w_u32((uint32_t)(uintptr_t)").Append(p.Name).Append("[k]);\n");
-                }
-                else if (kind == "ChainOut")
-                {
-                    b.Append("    bvk_w_u32(").Append(p.Name).Append(" ? *(const uint32_t*)").Append(p.Name).Append(" : 0);\n");
-                    b.Append("    if (").Append(p.Name).Append(") { const void *bvk_pn = *(const void*const*)((const char*)").Append(p.Name).Append(" + BVK_PNEXT_OFF); while (bvk_pn) { int bvk_sd = bvk_pnext_sid(*(const uint32_t*)bvk_pn); if (bvk_sd >= 0) { bvk_w_u32(1); bvk_w_u32(*(const uint32_t*)bvk_pn); bvk_w_u32((uint32_t)bvk_sd); } bvk_pn = *(const void*const*)((const char*)bvk_pn + BVK_PNEXT_OFF); } }\n");
-                    b.Append("    bvk_w_u32(0);\n");
-                }
-            }
-            if (c.Name == "vkBeginCommandBuffer" || c.Name == "vkEndCommandBuffer" || c.Name.StartsWith("vkCmd"))
+            string args = string.Join(", ", c.Params.Select(x => x.Name));
+            string encode = "bvk_enc_" + c.Name + "(bvk_s, bvk_p, " + args + ")";
+            if (IsRecorded(c))
             {
                 string cb = c.Params[0].Name;
+                b.Append("    bvk_stream* bvk_s = bvk_rec_stream(").Append(cb).Append(");\n");
                 if (c.Name == "vkBeginCommandBuffer")
-                    b.Append("    bvk_rec_begin(").Append(cb).Append(");\n    bvk_rec_append(").Append(cb).Append(", BVK_vkBeginCommandBuffer);\n    return VK_SUCCESS;\n}\n");
+                    b.Append("    bvk_rec_begin(bvk_s);\n");
+                b.Append("    unsigned char* bvk_p = bvk_rec_open(bvk_s, BVK_").Append(c.Name).Append(");\n");
+                b.Append("    if (bvk_p) bvk_rec_close(bvk_s, ").Append(encode).Append(");\n");
+                if (c.Name == "vkBeginCommandBuffer")
+                    b.Append("    return VK_SUCCESS;\n");
                 else if (c.Name == "vkEndCommandBuffer")
-                    b.Append("    bvk_rec_append(").Append(cb).Append(", BVK_vkEndCommandBuffer);\n    return (VkResult)bvk_rec_flush(").Append(cb).Append(");\n}\n");
-                else
-                    b.Append("    bvk_rec_append(").Append(cb).Append(", BVK_").Append(c.Name).Append(");\n}\n");
-                return b.ToString();
+                    b.Append("    return (VkResult)bvk_rec_end(bvk_s);\n");
+                b.Append("}\n");
+                return EmitGuestCommandEncoder(m, c) + b;
             }
             string release = GuestIdRelease(m, c);
+            string request = "    bvk_rq_reset();\n    bvk_stream* bvk_rq = bvk_rq_built();\n    if (bvk_rq) bvk_rq_close(bvk_enc_" + c.Name + "(bvk_rq, bvk_rq->buf + BVK_HDR, " + args + "));\n";
+            string post = "bvk_post_close(bvk_enc_" + c.Name + "(&bvk_posted, bvk_p, " + args + "))";
             if (PostedCommands.Contains(c.Name))
             {
-                b.Append("    if (!bvk_post(BVK_").Append(c.Name).Append(")) { unsigned char bvk_out[32]; unsigned int bvk_outLen = 0; bvk_rq_send(BVK_").Append(c.Name).Append(", bvk_out, sizeof(bvk_out), &bvk_outLen); }\n");
+                b.Append("    unsigned char* bvk_p = bvk_post_open(BVK_").Append(c.Name).Append(");\n");
+                b.Append("    if (!bvk_p || !").Append(post).Append(")\n    {\n    ").Append(request.Replace("\n    ", "\n        "));
+                b.Append("        unsigned char bvk_out[32]; unsigned int bvk_outLen = 0;\n        bvk_rq_send(BVK_").Append(c.Name).Append(", bvk_out, sizeof(bvk_out), &bvk_outLen);\n    }\n");
                 if (release != null)
                     b.Append("    ").Append(release).Append("\n");
                 b.Append("}\n");
-                return b.ToString();
+                return EmitGuestCommandEncoder(m, c) + b;
             }
             if (guestIds)
-                b.Append("    if (bvk_posted && bvk_post(BVK_").Append(c.Name).Append(")) return VK_SUCCESS;\n");
+            {
+                b.Append("    unsigned char* bvk_p = bvk_may_post ? bvk_post_open(BVK_").Append(c.Name).Append(") : NULL;\n");
+                b.Append("    if (bvk_p && ").Append(post).Append(") return VK_SUCCESS;\n");
+            }
+            b.Append(request);
             b.Append("    unsigned char bvk_out[").Append(GuestOutSize(m, c)).Append("]; unsigned int bvk_outLen = 0;\n");
             Param waitStruct = WaitTimeoutStructParam(m, c);
             if (waitStruct != null || c.Params.Any(x => IsWaitTimeoutParam(m, x)))
@@ -3851,7 +3990,7 @@ namespace Brovan.Generators
                 b.Append("VKAPI_ATTR ").Append(c.Ret).Append(" VKAPI_CALL ").Append(c.Name).Append("(").Append(sig).Append(")\n{\n");
                 b.Append("    return bvk_gen_").Append(c.Name).Append("(").Append(string.Join(", ", c.Params.Select(x => x.Name))).Append(", !bvk_post_disabled());\n}\n");
             }
-            return b.ToString();
+            return EmitGuestCommandEncoder(m, c) + b;
         }
 
         private static string GuestIdRelease(Model m, Command c)
@@ -4213,7 +4352,7 @@ namespace Brovan.Generators
             gs.Append("/* <auto-generated> Vulkan struct member descriptors from vk.xml. */\n");
             gs.Append("#ifndef BROVVULK_STRUCTS_H\n#define BROVVULK_STRUCTS_H\n");
             gs.Append("#include <stddef.h>\n");
-            gs.Append("typedef struct { unsigned char kind; int offset; int size; int nsize; int sub; int lenOffset; int selOffset; unsigned int selMask; unsigned char lenSamples; } BvkM;\n");
+            gs.Append("typedef struct { unsigned char kind; int offset; int size; int nsize; int sub; } BvkM;\n");
             gs.Append("#define BVK_PNEXT_OFF ((int)offsetof(VkBaseInStructure, pNext))\n");
             gs.Append("#define BVK_SAME_SIZE(tag, expr, want) typedef char bvk_sz_##tag[((int)(expr) == (want)) ? 1 : -1]\n");
             StringBuilder ga = new StringBuilder();
@@ -4228,7 +4367,7 @@ namespace Brovan.Generators
                 if (s.IsUnion || StructIsFlat(m, n, new HashSet<string>()))
                 {
                     sm.Append("new BvkM(BvkMK.Scalar, 0, ").Append(lay.Size).Append(", -1, -1, \"\", -1, 0u), ");
-                    gs.Append("{0,0,").Append(lay.Size).Append(",(int)sizeof(").Append(n).Append("),-1,-1,-1,0,0}, ");
+                    gs.Append("{0,0,").Append(lay.Size).Append(",(int)sizeof(").Append(n).Append("),-1}, ");
                     ga.Append("BVK_SAME_SIZE(u").Append(si).Append(", sizeof(").Append(n).Append("), ").Append(lay.Size).Append(");\n");
                 }
                 else
@@ -4243,10 +4382,7 @@ namespace Brovan.Generators
                         sm.Append("new BvkM(BvkMK.").Append(d.Kind).Append(", ").Append(d.Offset).Append(", ").Append(d.Size).Append(", ").Append(sub).Append(", ").Append(d.LenOffset).Append(", \"").Append(d.HandleType).Append("\", ").Append(d.SelOffset).Append(", ").Append(d.SelMask).Append("u, ").Append(d.Optional ? "true" : "false").Append(", ").Append(d.LenSamples ? "true" : "false").Append(", ").Append(d.OptionalElements ? "true" : "false").Append("), ");
                         gs.Append("{").Append(KindNum[d.Kind]).Append(",").Append(GuestOffset(n, d.MemName, d.Offset)).Append(",").Append(d.Size)
                           .Append(",").Append(GuestNativeSize(n, d))
-                          .Append(",").Append(sub)
-                          .Append(",").Append(GuestOffset(n, d.LenName, d.LenOffset))
-                          .Append(",").Append(GuestOffset(n, d.SelName, d.SelOffset))
-                          .Append(",").Append(d.SelMask).Append("u,").Append(d.LenSamples ? 1 : 0).Append("}, ");
+                          .Append(",").Append(sub).Append("}, ");
                     }
                 }
                 sm.AppendLine("},");
@@ -4333,9 +4469,6 @@ namespace Brovan.Generators
             foreach (string n in needed)
                 gs.Append(m.Structs[n].IsUnion || StructIsFlat(m, n, new HashSet<string>()) ? 1 : m.Structs[n].Members.Count).Append(", ");
             gs.Append("};\n");
-            gs.Append("static const int bvk_struct_nsizes[] = { ");
-            foreach (string n in needed) gs.Append("(int)sizeof(").Append(n).Append("), ");
-            gs.Append("};\n");
             gs.Append(ga);
             gs.Append("static int bvk_pnext_sid(unsigned int stype) {\n    switch (stype) {\n");
             foreach (string n in needed)
@@ -4364,6 +4497,14 @@ namespace Brovan.Generators
             db.AppendLine("            switch (id)");
             db.AppendLine("            {");
             StringBuilder cb = new StringBuilder();
+            foreach (string n in needed)
+                cb.Append("static unsigned char* bvk_ser_").Append(n).Append(GuestEncoderArgs).Append("const unsigned char* s);\n");
+            cb.Append("static const bvk_struct_encoder bvk_chain_encoders[] = { ");
+            foreach (string n in needed)
+                cb.Append(PNextSet.Contains(n) ? "bvk_ser_" + n : "NULL").Append(", ");
+            cb.Append("};\n");
+            foreach (string n in needed)
+                cb.Append(EmitGuestStructEncoder(m, n, cache));
             StringBuilder methodB = new StringBuilder();
             StringBuilder pb = new StringBuilder();
             StringBuilder deferB = new StringBuilder();

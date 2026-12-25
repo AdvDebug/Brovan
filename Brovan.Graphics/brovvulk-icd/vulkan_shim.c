@@ -64,13 +64,24 @@ VKAPI_ATTR VkResult VKAPI_CALL vkEnumerateDeviceLayerProperties(
 
 #define BVK_HDR 8u
 
-// A len of 0 marks a request that could not be built.
+// A request with a len of 0 could not be built.
 typedef struct
 {
     unsigned char* buf;
-    unsigned int cap;
-    unsigned int len;
-} bvk_request;
+    unsigned char* end;
+    unsigned int cap, len, count;
+    VkCommandBuffer cb;
+} bvk_stream;
+
+typedef unsigned char* (*bvk_struct_encoder)(bvk_stream*, unsigned char*, const unsigned char*);
+
+#define BVK_RECENT_RECORDINGS 4u
+
+typedef struct
+{
+    bvk_stream request;
+    bvk_stream* recent[BVK_RECENT_RECORDINGS];
+} bvk_thread;
 
 static DWORD bvk_rq_tls = TLS_OUT_OF_INDEXES;
 
@@ -94,34 +105,34 @@ static int bvk_grow(void** p, uint32_t* cap, uint32_t need, size_t elem, uint32_
 }
 
 // Same result as TlsGetValue, read from the TEB as kernelbase reads it. Unlike TlsGetValue, it leaves LastError alone.
-static BVK_INLINE bvk_request* bvk_rq_current(void)
+static BVK_INLINE bvk_thread* bvk_thread_find(void)
 {
     DWORD i = bvk_rq_tls;
     if (i < TLS_MINIMUM_AVAILABLE)
-        return (bvk_request*)BVK_TEB_PTR(offsetof(TEB, TlsSlots) + i * sizeof(void*));
+        return (bvk_thread*)BVK_TEB_PTR(offsetof(TEB, TlsSlots) + i * sizeof(void*));
     void** expansion = (void**)BVK_TEB_PTR(offsetof(TEB, TlsExpansionSlots));
-    return expansion ? (bvk_request*)expansion[i - TLS_MINIMUM_AVAILABLE] : NULL;
+    return expansion ? (bvk_thread*)expansion[i - TLS_MINIMUM_AVAILABLE] : NULL;
 }
 
-static bvk_request* bvk_rq_create(void)
+static bvk_thread* bvk_thread_create(void)
 {
-    bvk_request* rq = (bvk_request*)calloc(1, sizeof(bvk_request));
-    if (rq && !TlsSetValue(bvk_rq_tls, rq))
+    bvk_thread* t = (bvk_thread*)calloc(1, sizeof(bvk_thread));
+    if (t && !TlsSetValue(bvk_rq_tls, t))
     {
-        free(rq);
+        free(t);
         return NULL;
     }
-    return rq;
+    return t;
 }
 
-static void bvk_rq_release(void)
+static void bvk_thread_release(void)
 {
-    bvk_request* rq = bvk_rq_current();
-    if (!rq)
+    bvk_thread* t = bvk_thread_find();
+    if (!t)
         return;
     TlsSetValue(bvk_rq_tls, NULL);
-    free(rq->buf);
-    free(rq);
+    free(t->request.buf);
+    free(t);
 }
 
 BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID reserved)
@@ -135,86 +146,103 @@ BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID reserved)
     if (bvk_rq_tls == TLS_OUT_OF_INDEXES)
         return TRUE;
     if (reason == DLL_THREAD_DETACH)
-        bvk_rq_release();
+        bvk_thread_release();
     // NT: reserved is non-NULL at process exit, when the heap can be inconsistent. The OS reclaims the memory.
     else if (reason == DLL_PROCESS_DETACH && reserved == NULL)
     {
-        bvk_rq_release();
+        bvk_thread_release();
         TlsFree(bvk_rq_tls);
     }
     return TRUE;
 }
 
-static void bvk_rq_reset(void)
+static int bvk_stream_grow(bvk_stream* s, uint64_t need)
 {
-    bvk_request* rq = bvk_rq_current();
-    if (!rq)
-        rq = bvk_rq_create();
-    if (rq)
-        rq->len = bvk_grow((void**)&rq->buf, &rq->cap, BVK_HDR, 1, 8192u) ? BVK_HDR : 0;
+    if (need > UINT32_MAX || !bvk_grow((void**)&s->buf, &s->cap, (uint32_t)need, 1, 8192u))
+        return 0;
+    s->end = s->buf + s->cap;
+    return 1;
 }
 
-static bvk_request* bvk_rq_built(void)
+static unsigned char* bvk_need_more(bvk_stream* s, unsigned char* p, uint64_t bytes)
 {
-    bvk_request* rq = bvk_rq_current();
-    return rq && rq->len != 0 ? rq : NULL;
+    size_t used = (size_t)(p - s->buf);
+    return bvk_stream_grow(s, used + bytes) ? s->buf + used : NULL;
 }
 
-static BVK_INLINE unsigned char* bvk_rq_room(bvk_request* rq, unsigned int len)
+// The encoders carry the write position in p. NULL means that the stream could not grow.
+static BVK_INLINE unsigned char* bvk_need(bvk_stream* s, unsigned char* p, uint64_t bytes)
 {
-    if (!rq || rq->len == 0)
-        return NULL;
-    uint64_t need = (uint64_t)rq->len + len;
-    if (need > rq->cap && (need > UINT32_MAX || !bvk_grow((void**)&rq->buf, &rq->cap, (uint32_t)need, 1, 8192u)))
-    {
-        rq->len = 0;
-        return NULL;
-    }
-    return rq->buf + rq->len;
+    return (uint64_t)(size_t)(s->end - p) >= bytes ? p : bvk_need_more(s, p, bytes);
 }
 
-static void bvk_w_u32(uint32_t v)
+static BVK_INLINE unsigned char* bvk_put_bytes(unsigned char* p, const void* v, size_t bytes)
 {
-    bvk_request* rq = bvk_rq_current();
-    unsigned char* p = bvk_rq_room(rq, 4);
-    if (!p)
-        return;
-    memcpy(p, &v, 4);
-    rq->len += 4;
+    memcpy(p, v, bytes);
+    return p + bytes;
 }
 
-static void bvk_w_u64(uint64_t v)
-{
-    bvk_request* rq = bvk_rq_current();
-    unsigned char* p = bvk_rq_room(rq, 8);
-    if (!p)
-        return;
-    memcpy(p, &v, 8);
-    rq->len += 8;
-}
+static BVK_INLINE unsigned char* bvk_put_u32(unsigned char* p, uint32_t v) { return bvk_put_bytes(p, &v, 4); }
 
-static void bvk_w_bytes(const void* s, unsigned int len)
-{
-    bvk_request* rq = bvk_rq_current();
-    unsigned char* p = bvk_rq_room(rq, len);
-    if (!p)
-        return;
-    if (len)
-        memcpy(p, s, len);
-    rq->len += len;
-}
+static BVK_INLINE unsigned char* bvk_put_u64(unsigned char* p, uint64_t v) { return bvk_put_bytes(p, &v, 8); }
 
-static BVK_INLINE void bvk_w_scalar(const void* field, int nsize, int wsize)
+static BVK_INLINE unsigned char* bvk_put_scalar(unsigned char* p, const void* field, int nsize, int wsize)
 {
     if (nsize >= wsize)
-    {
-        bvk_w_bytes(field, (unsigned int)wsize);
-        return;
-    }
+        return bvk_put_bytes(p, field, (size_t)wsize);
 
     uint64_t wide = 0;
     memcpy(&wide, field, (size_t)nsize);
-    bvk_w_bytes(&wide, (unsigned int)wsize);
+    return bvk_put_bytes(p, &wide, (size_t)wsize);
+}
+
+static BVK_INLINE uint32_t bvk_u32_at(const unsigned char* p) { return *(const uint32_t*)p; }
+
+static BVK_INLINE const unsigned char* bvk_ptr_at(const unsigned char* p) { return *(const unsigned char* const*)p; }
+
+static BVK_INLINE uint32_t bvk_len_at(const unsigned char* p, int nsize) { return nsize == 8 ? (uint32_t)*(const uint64_t*)p : *(const uint32_t*)p; }
+
+static BVK_INLINE int bvk_selected(uint32_t type, uint32_t mask) { return type < 32 && (mask >> type & 1); }
+
+static BVK_INLINE unsigned char* bvk_w_u32(bvk_stream* s, unsigned char* p, uint32_t v)
+{
+    return (p = bvk_need(s, p, 4)) ? bvk_put_u32(p, v) : NULL;
+}
+
+static BVK_INLINE unsigned char* bvk_w_array(bvk_stream* s, unsigned char* p, const unsigned char* v, uint32_t n, int elem)
+{
+    uint64_t bytes = (uint64_t)n * (uint32_t)elem;
+    return (p = bvk_need(s, p, bytes)) ? bvk_put_bytes(p, v, (size_t)bytes) : NULL;
+}
+
+static unsigned char* bvk_w_scalars(bvk_stream* s, unsigned char* p, const unsigned char* v, uint32_t n, int nsize, int wsize)
+{
+    if (nsize == wsize)
+        return bvk_w_array(s, p, v, n, wsize);
+    p = bvk_need(s, p, (uint64_t)n * (uint32_t)wsize);
+    for (uint32_t k = 0; p && k < n; k++)
+        p = bvk_put_scalar(p, v + (size_t)k * (size_t)nsize, nsize, wsize);
+    return p;
+}
+
+static unsigned char* bvk_w_structs(bvk_stream* s, unsigned char* p, bvk_struct_encoder encode, const unsigned char* v, uint32_t n, int nsize)
+{
+    for (uint32_t k = 0; p && k < n; k++)
+        p = encode(s, p, v + (size_t)k * (size_t)nsize);
+    return p;
+}
+
+static unsigned char* bvk_w_string(bvk_stream* s, unsigned char* p, const char* v)
+{
+    uint32_t n = v ? (uint32_t)strlen(v) + 1 : 0;
+    return (p = bvk_w_u32(s, p, n)) && n ? bvk_w_array(s, p, (const unsigned char*)v, n, 1) : p;
+}
+
+static unsigned char* bvk_w_strings(bvk_stream* s, unsigned char* p, const char* const* v, uint32_t n)
+{
+    for (uint32_t k = 0; p && k < n; k++)
+        p = bvk_w_string(s, p, v[k]);
+    return p;
 }
 
 static BVK_INLINE void bvk_r_scalar(void* field, const unsigned char* src, int nsize, int wsize)
@@ -237,6 +265,63 @@ static BVK_INLINE void bvk_handle_put(void* p, uint32_t k, int nsize, uint32_t i
         *(void**)e = (void*)(uintptr_t)id;
 }
 
+static BVK_INLINE unsigned char* bvk_w_handles(bvk_stream* s, unsigned char* p, const unsigned char* v, uint32_t n, int nsize)
+{
+    p = bvk_need(s, p, (uint64_t)n * 4);
+    for (uint32_t k = 0; p && k < n; k++)
+        p = bvk_put_u32(p, bvk_handle_at(v, k, nsize));
+    return p;
+}
+
+static void bvk_rq_reset(void)
+{
+    bvk_thread* t = bvk_thread_find();
+    if (!t)
+        t = bvk_thread_create();
+    if (t)
+        t->request.len = t->request.cap >= BVK_HDR || bvk_stream_grow(&t->request, BVK_HDR) ? BVK_HDR : 0;
+}
+
+static BVK_INLINE bvk_stream* bvk_rq_stream(void)
+{
+    bvk_thread* t = bvk_thread_find();
+    return t ? &t->request : NULL;
+}
+
+static bvk_stream* bvk_rq_built(void)
+{
+    bvk_stream* rq = bvk_rq_stream();
+    return rq && rq->len != 0 ? rq : NULL;
+}
+
+static void bvk_rq_close(const unsigned char* p)
+{
+    bvk_stream* rq = bvk_rq_stream();
+    if (rq)
+        rq->len = p ? (unsigned int)(p - rq->buf) : 0;
+}
+
+static void bvk_rq_u32(uint32_t v)
+{
+    bvk_stream* rq = bvk_rq_built();
+    if (rq)
+        bvk_rq_close(bvk_w_u32(rq, rq->buf + rq->len, v));
+}
+
+static void bvk_rq_u64(uint64_t v)
+{
+    bvk_stream* rq = bvk_rq_built();
+    if (rq)
+        bvk_rq_close(bvk_w_array(rq, rq->buf + rq->len, (const unsigned char*)&v, 1, 8));
+}
+
+static void bvk_rq_struct(bvk_struct_encoder encode, const void* v)
+{
+    bvk_stream* rq = bvk_rq_built();
+    if (rq)
+        bvk_rq_close(encode(rq, rq->buf + rq->len, (const unsigned char*)v));
+}
+
 static void bvk_post_flush(void);
 
 static int bvk_rq_send(uint32_t cmd, void* out, uint32_t outCap, uint32_t* outLen)
@@ -245,7 +330,7 @@ static int bvk_rq_send(uint32_t cmd, void* out, uint32_t outCap, uint32_t* outLe
     if (h == INVALID_HANDLE_VALUE)
         return VK_ERROR_INITIALIZATION_FAILED;
 
-    bvk_request* rq = bvk_rq_built();
+    bvk_stream* rq = bvk_rq_built();
     if (!rq)
         return VK_ERROR_OUT_OF_HOST_MEMORY;
 
@@ -404,144 +489,38 @@ static void bvk_mem_remove(uint32_t id)
 
 #include "obj/generated/brovvulk_structs.h"
 
-static BVK_INLINE uint32_t bvk_arr_len(const BvkM* d, const unsigned char* s)
+static const bvk_struct_encoder bvk_chain_encoders[sizeof(bvk_struct_counts) / sizeof(bvk_struct_counts[0])];
+
+static unsigned char* bvk_w_chain(bvk_stream* s, unsigned char* p, const unsigned char* node)
 {
-    uint32_t n = *(const uint32_t*)(s + d->lenOffset);
-    return d->lenSamples ? (n + 31) / 32 : n;
+    for (; node; node = bvk_ptr_at(node + BVK_PNEXT_OFF))
+    {
+        int sid = bvk_pnext_sid(bvk_u32_at(node));
+        if (sid < 0)
+            continue;
+        if (!(p = bvk_need(s, p, 8)))
+            return NULL;
+        p = bvk_put_u32(p, 1);
+        p = bvk_put_u32(p, (uint32_t)sid);
+        return bvk_chain_encoders[sid](s, p, node);
+    }
+    return bvk_w_u32(s, p, 0);
 }
 
-static void bvk_ser_struct(int sid, const unsigned char* s)
+static unsigned char* bvk_w_out_chain(bvk_stream* s, unsigned char* p, const void* first)
 {
-    const BvkM* mm = bvk_structs[sid];
-    int mc = bvk_struct_counts[sid];
-    for (int i = 0; i < mc; i++)
+    for (const unsigned char* node = (const unsigned char*)first; p && node; node = bvk_ptr_at(node + BVK_PNEXT_OFF))
     {
-        const BvkM* d = &mm[i];
-        const unsigned char* fp = s + d->offset;
-        switch (d->kind)
-        {
-        case 0:
-            bvk_w_scalar(fp, d->nsize, d->size);
-            break;
-        case 1:
-            bvk_w_u32((uint32_t)(uintptr_t)(*(void* const*)fp));
-            break;
-        case 2:
-            bvk_ser_struct(d->sub, fp);
-            break;
-        case 3:
-        {
-            const void* p = *(const void* const*)fp;
-            if (p) { bvk_w_u32(1); bvk_ser_struct(d->sub, (const unsigned char*)p); }
-            else bvk_w_u32(0);
-            break;
-        }
-        case 4:
-        {
-            const void* p = *(const void* const*)fp;
-            uint32_t n = bvk_arr_len(d, s);
-            if (p) { bvk_w_u32(n); for (uint32_t k = 0; k < n; k++) bvk_ser_struct(d->sub, (const unsigned char*)p + (size_t)k * bvk_struct_nsizes[d->sub]); }
-            else bvk_w_u32(0);
-            break;
-        }
-        case 5:
-        {
-            const unsigned char* p = *(const unsigned char* const*)fp;
-            uint32_t n = bvk_arr_len(d, s);
-            if (p)
-            {
-                bvk_w_u32(n);
-                for (uint32_t k = 0; k < n; k++)
-                    bvk_w_u32(bvk_handle_at(p, k, d->nsize));
-            }
-            else bvk_w_u32(0);
-            break;
-        }
-        case 6:
-        {
-            const void* p = *(const void* const*)fp;
-            uint32_t n = bvk_arr_len(d, s);
-            if (p)
-            {
-                bvk_w_u32(n);
-                if (d->nsize == d->size)
-                    bvk_w_bytes(p, n * (unsigned int)d->size);
-                else
-                    for (uint32_t k = 0; k < n; k++)
-                        bvk_w_scalar((const unsigned char*)p + (size_t)k * (size_t)d->nsize, d->nsize, d->size);
-            }
-            else bvk_w_u32(0);
-            break;
-        }
-        case 7:
-        {
-            const char* p = *(const char* const*)fp;
-            if (p) { uint32_t l = (uint32_t)strlen(p) + 1; bvk_w_u32(l); bvk_w_bytes(p, l); }
-            else bvk_w_u32(0);
-            break;
-        }
-        case 8:
-        {
-            const char* const* p = *(const char* const* const*)fp;
-            uint32_t n = bvk_arr_len(d, s);
-            if (p) { bvk_w_u32(n); for (uint32_t k = 0; k < n; k++) { uint32_t l = (uint32_t)strlen(p[k]) + 1; bvk_w_u32(l); bvk_w_bytes(p[k], l); } }
-            else bvk_w_u32(0);
-            break;
-        }
-        case 9:
-        {
-            const void* pn = *(const void* const*)fp;
-            while (pn)
-            {
-                int psid = bvk_pnext_sid(*(const uint32_t*)pn);
-                if (psid >= 0)
-                {
-                    bvk_w_u32(1);
-                    bvk_w_u32((uint32_t)psid);
-                    bvk_ser_struct(psid, (const unsigned char*)pn);
-                    break;
-                }
-                pn = *(const void* const*)((const char*)pn + BVK_PNEXT_OFF);
-            }
-            if (!pn)
-                bvk_w_u32(0);
-            break;
-        }
-        case 11:
-        {
-            const void* p = *(const void* const*)fp;
-            uint32_t n = d->nsize == 8
-                ? (uint32_t)(*(const uint64_t*)(s + d->lenOffset))
-                : *(const uint32_t*)(s + d->lenOffset);
-            if (p) { bvk_w_u32(n); bvk_w_bytes(p, n); }
-            else bvk_w_u32(0);
-            break;
-        }
-        case 12:
-        {
-            uint32_t dt = *(const uint32_t*)(s + d->selOffset);
-            if (dt < 32 && (d->selMask & (1u << dt)))
-            {
-                const void* p = *(const void* const*)fp;
-                uint32_t n = *(const uint32_t*)(s + d->lenOffset);
-                if (p)
-                {
-                    bvk_w_u32(n);
-                    if (d->sub >= 0)
-                        for (uint32_t k = 0; k < n; k++)
-                            bvk_ser_struct(d->sub, (const unsigned char*)p + (size_t)k * bvk_struct_nsizes[d->sub]);
-                    else
-                        for (uint32_t k = 0; k < n; k++)
-                            bvk_w_u32(bvk_handle_at((const unsigned char*)p, k, d->nsize));
-                }
-                else bvk_w_u32(0);
-            }
-            break;
-        }
-        default:
-            break;
-        }
+        int sid = bvk_pnext_sid(bvk_u32_at(node));
+        if (sid < 0)
+            continue;
+        if (!(p = bvk_need(s, p, 12)))
+            return NULL;
+        p = bvk_put_u32(p, 1);
+        p = bvk_put_u32(p, bvk_u32_at(node));
+        p = bvk_put_u32(p, (uint32_t)sid);
     }
+    return p;
 }
 
 static unsigned int bvk_deser_body(int sid, unsigned char* dst, const unsigned char* in)
@@ -566,188 +545,6 @@ static unsigned int bvk_deser_body(int sid, unsigned char* dst, const unsigned c
         }
     }
     return off;
-}
-
-#define BVK_BATCH_ID 0xFFFFFFFEu
-#define BVK_BATCH_LIMIT 900000u
-
-typedef struct
-{
-    VkCommandBuffer cb;
-    unsigned char* buf;
-    unsigned int cap, len, count;
-} bvk_rec_slot;
-
-static SRWLOCK bvk_rec_lock = SRWLOCK_INIT;
-static bvk_rec_slot* bvk_rec_tab;
-static unsigned int bvk_rec_ntab;
-
-static bvk_rec_slot* bvk_rec_slot_for(VkCommandBuffer cb)
-{
-    bvk_rec_slot* fre = NULL;
-    for (unsigned int i = 0; i < bvk_rec_ntab; i++)
-    {
-        if (bvk_rec_tab[i].cb == cb)
-            return &bvk_rec_tab[i];
-        if (!fre && bvk_rec_tab[i].cb == VK_NULL_HANDLE)
-            fre = &bvk_rec_tab[i];
-    }
-    if (fre) { fre->cb = cb; return fre; }
-    unsigned int ni = bvk_rec_ntab + 8u;
-    bvk_rec_slot* nt = (bvk_rec_slot*)realloc(bvk_rec_tab, ni * sizeof(bvk_rec_slot));
-    if (!nt)
-        return NULL;
-    memset(nt + bvk_rec_ntab, 0, 8u * sizeof(bvk_rec_slot));
-    bvk_rec_tab = nt;
-    bvk_rec_slot* s = &bvk_rec_tab[bvk_rec_ntab];
-    s->cb = cb;
-    bvk_rec_ntab = ni;
-    return s;
-}
-
-static int bvk_rec_slot_grow(bvk_rec_slot* s, unsigned int need)
-{
-    return bvk_grow((void**)&s->buf, &s->cap, need, 1, 65536u);
-}
-
-static void bvk_rec_begin(VkCommandBuffer cb)
-{
-    AcquireSRWLockExclusive(&bvk_rec_lock);
-    bvk_rec_slot* s = bvk_rec_slot_for(cb);
-    if (s)
-    {
-        bvk_rec_slot_grow(s, BVK_HDR + 4);
-        s->len = BVK_HDR + 4;
-        s->count = 0;
-    }
-    ReleaseSRWLockExclusive(&bvk_rec_lock);
-}
-
-static int bvk_slot_send(bvk_rec_slot* s, uint32_t cmd)
-{
-    uint32_t plen = s->len - BVK_HDR;
-    memcpy(s->buf + 0, &cmd, 4);
-    memcpy(s->buf + 4, &plen, 4);
-    memcpy(s->buf + BVK_HDR, &s->count, 4);
-    HANDLE h = brov_dev();
-    int r = VK_ERROR_INITIALIZATION_FAILED;
-    if (h != INVALID_HANDLE_VALUE)
-    {
-        unsigned char obuf[32];
-        DWORD ret = 0;
-        BOOL ok = DeviceIoControl(h, IOCTL_BROVVULK_GEN, s->buf, s->len, obuf, sizeof(obuf), &ret, NULL);
-        if (ok && ret >= 4)
-            memcpy(&r, obuf, 4);
-    }
-    s->len = BVK_HDR + 4;
-    s->count = 0;
-    return r;
-}
-
-// A posted sub-command carries its length, so the host can step over one that fails.
-static int bvk_slot_put(bvk_rec_slot* s, const bvk_request* rq, uint32_t id, int withLength)
-{
-    unsigned int args = rq->len - BVK_HDR;
-    if (!bvk_rec_slot_grow(s, s->len + 4 + (withLength ? 4 : 0) + args))
-        return 0;
-    memcpy(s->buf + s->len, &id, 4);
-    s->len += 4;
-    if (withLength)
-    {
-        memcpy(s->buf + s->len, &args, 4);
-        s->len += 4;
-    }
-    memcpy(s->buf + s->len, rq->buf + BVK_HDR, args);
-    s->len += args;
-    s->count++;
-    return 1;
-}
-
-static SRWLOCK bvk_post_lock = SRWLOCK_INIT;
-static bvk_rec_slot bvk_posted;
-static int bvk_post_off = -1;
-
-static int bvk_env_flag(const char* name, int* cached)
-{
-    if (*cached < 0)
-    {
-        char v[4];
-        DWORD n = GetEnvironmentVariableA(name, v, sizeof(v));
-        *cached = n == 1 && v[0] == '1';
-    }
-    return *cached;
-}
-
-static int bvk_post_disabled(void)
-{
-    return bvk_env_flag("BROVVULK_NO_POST", &bvk_post_off);
-}
-
-// The lock stays held until the posted batch returns, so no ioctl reaches the host ahead of earlier posted work.
-static void bvk_post_flush(void)
-{
-    AcquireSRWLockExclusive(&bvk_post_lock);
-    if (bvk_posted.count != 0)
-        bvk_slot_send(&bvk_posted, BVK_POSTED_ID);
-    ReleaseSRWLockExclusive(&bvk_post_lock);
-}
-
-static int bvk_post(uint32_t id)
-{
-    const bvk_request* rq = bvk_rq_built();
-    if (!rq || bvk_post_disabled())
-        return 0;
-
-    AcquireSRWLockExclusive(&bvk_post_lock);
-    if (bvk_posted.len < BVK_HDR + 4 && bvk_rec_slot_grow(&bvk_posted, BVK_HDR + 4))
-    {
-        bvk_posted.len = BVK_HDR + 4;
-        bvk_posted.count = 0;
-    }
-    unsigned int args = rq->len - BVK_HDR;
-    if (bvk_posted.count != 0 && (uint64_t)bvk_posted.len + 8 + args > BVK_BATCH_LIMIT)
-        bvk_slot_send(&bvk_posted, BVK_POSTED_ID);
-    int posted = bvk_posted.len >= BVK_HDR + 4 && bvk_slot_put(&bvk_posted, rq, id, 1);
-    ReleaseSRWLockExclusive(&bvk_post_lock);
-    return posted;
-}
-
-static int bvk_rec_dispatch_slot(bvk_rec_slot* s)
-{
-    bvk_post_flush();
-    return bvk_slot_send(s, BVK_BATCH_ID);
-}
-
-static void bvk_rec_append(VkCommandBuffer cb, uint32_t id)
-{
-    const bvk_request* rq = bvk_rq_built();
-    if (!rq)
-        return;
-
-    AcquireSRWLockExclusive(&bvk_rec_lock);
-    bvk_rec_slot* s = bvk_rec_slot_for(cb);
-    if (s)
-    {
-        unsigned int args = rq->len - BVK_HDR;
-        if (s->count != 0 && (uint64_t)s->len + 4 + args > BVK_BATCH_LIMIT)
-            bvk_rec_dispatch_slot(s);
-        bvk_slot_put(s, rq, id, 0);
-    }
-    ReleaseSRWLockExclusive(&bvk_rec_lock);
-}
-
-static int bvk_rec_flush(VkCommandBuffer cb)
-{
-    AcquireSRWLockExclusive(&bvk_rec_lock);
-    bvk_rec_slot* s = bvk_rec_slot_for(cb);
-    int r = VK_SUCCESS;
-    if (s)
-    {
-        r = bvk_rec_dispatch_slot(s);
-        s->cb = VK_NULL_HANDLE;
-    }
-    ReleaseSRWLockExclusive(&bvk_rec_lock);
-    return r;
 }
 
 typedef struct
@@ -870,6 +667,210 @@ static void* bvk_map_del(bvk_map* m, uint32_t key)
     m->keys[i] = 0;
     m->vals[i] = NULL;
     return val;
+}
+
+#define BVK_BATCH_ID 0xFFFFFFFEu
+#define BVK_BATCH_LIMIT 900000u
+#define BVK_BATCH_START (BVK_HDR + 4u)
+
+static int bvk_stream_send(bvk_stream* s, uint32_t cmd)
+{
+    uint32_t plen = s->len - BVK_HDR;
+    memcpy(s->buf + 0, &cmd, 4);
+    memcpy(s->buf + 4, &plen, 4);
+    memcpy(s->buf + BVK_HDR, &s->count, 4);
+    HANDLE h = brov_dev();
+    int r = VK_ERROR_INITIALIZATION_FAILED;
+    if (h != INVALID_HANDLE_VALUE)
+    {
+        unsigned char obuf[32];
+        DWORD ret = 0;
+        BOOL ok = DeviceIoControl(h, IOCTL_BROVVULK_GEN, s->buf, s->len, obuf, sizeof(obuf), &ret, NULL);
+        if (ok && ret >= 4)
+            memcpy(&r, obuf, 4);
+    }
+    s->len = BVK_BATCH_START;
+    s->count = 0;
+    return r;
+}
+
+static void bvk_stream_add(bvk_stream* s, unsigned int end, int (*send)(bvk_stream*))
+{
+    if (s->count != 0 && end > BVK_BATCH_LIMIT)
+    {
+        unsigned int start = s->len, last = end - start;
+        send(s);
+        memmove(s->buf + BVK_BATCH_START, s->buf + start, last);
+        end = BVK_BATCH_START + last;
+    }
+    s->len = end;
+    s->count++;
+}
+
+static SRWLOCK bvk_post_lock = SRWLOCK_INIT;
+static bvk_stream bvk_posted;
+static int bvk_post_off = -1;
+
+static int bvk_env_flag(const char* name, int* cached)
+{
+    if (*cached < 0)
+    {
+        char v[4];
+        DWORD n = GetEnvironmentVariableA(name, v, sizeof(v));
+        *cached = n == 1 && v[0] == '1';
+    }
+    return *cached;
+}
+
+static int bvk_post_disabled(void)
+{
+    return bvk_env_flag("BROVVULK_NO_POST", &bvk_post_off);
+}
+
+static int bvk_post_send(bvk_stream* s)
+{
+    return bvk_stream_send(s, BVK_POSTED_ID);
+}
+
+// The lock stays held until the posted batch returns, so no ioctl reaches the host ahead of earlier posted work.
+static void bvk_post_flush(void)
+{
+    AcquireSRWLockExclusive(&bvk_post_lock);
+    if (bvk_posted.count != 0)
+        bvk_post_send(&bvk_posted);
+    ReleaseSRWLockExclusive(&bvk_post_lock);
+}
+
+// Takes the lock that bvk_post_close gives back, unless it returns NULL.
+static unsigned char* bvk_post_open(uint32_t id)
+{
+    if (bvk_post_disabled())
+        return NULL;
+
+    AcquireSRWLockExclusive(&bvk_post_lock);
+    if (bvk_posted.len == 0 && bvk_stream_grow(&bvk_posted, 65536u))
+        bvk_posted.len = BVK_BATCH_START;
+    unsigned char* p = bvk_posted.len != 0 ? bvk_need(&bvk_posted, bvk_posted.buf + bvk_posted.len, 8) : NULL;
+    if (!p)
+    {
+        ReleaseSRWLockExclusive(&bvk_post_lock);
+        return NULL;
+    }
+    // A posted sub-command carries its length, so the host can step over one that fails.
+    p = bvk_put_u32(p, id);
+    return bvk_put_u32(p, 0);
+}
+
+static int bvk_post_close(const unsigned char* p)
+{
+    if (p)
+    {
+        unsigned int end = (unsigned int)(p - bvk_posted.buf);
+        bvk_put_u32(bvk_posted.buf + bvk_posted.len + 4, end - bvk_posted.len - 8);
+        bvk_stream_add(&bvk_posted, end, bvk_post_send);
+    }
+    ReleaseSRWLockExclusive(&bvk_post_lock);
+    return p != NULL;
+}
+
+static SRWLOCK bvk_rec_lock = SRWLOCK_INIT;
+static bvk_map bvk_recordings;
+static bvk_stream** bvk_rec_idle;
+static uint32_t bvk_rec_nidle, bvk_rec_idlecap, bvk_rec_made;
+
+static int bvk_rec_send(bvk_stream* s)
+{
+    bvk_post_flush();
+    return bvk_stream_send(s, BVK_BATCH_ID);
+}
+
+static bvk_stream** bvk_rec_recent(VkCommandBuffer cb)
+{
+    bvk_thread* t = bvk_thread_find();
+    return t ? &t->recent[(uint32_t)(uintptr_t)cb % BVK_RECENT_RECORDINGS] : NULL;
+}
+
+static bvk_stream* bvk_rec_find(VkCommandBuffer cb)
+{
+    AcquireSRWLockExclusive(&bvk_rec_lock);
+    bvk_stream* s = (bvk_stream*)bvk_map_get(&bvk_recordings, (uint32_t)(uintptr_t)cb);
+    if (!s)
+    {
+        if (bvk_rec_nidle != 0)
+            s = bvk_rec_idle[--bvk_rec_nidle];
+        else if (bvk_grow((void**)&bvk_rec_idle, &bvk_rec_idlecap, bvk_rec_made + 1, sizeof(bvk_stream*), 16u)
+                 && (s = (bvk_stream*)calloc(1, sizeof(bvk_stream))) != NULL)
+            bvk_rec_made++;
+        if (s && (!(s->cap || bvk_stream_grow(s, 65536u)) || !bvk_map_put(&bvk_recordings, (uint32_t)(uintptr_t)cb, s)))
+        {
+            bvk_rec_idle[bvk_rec_nidle++] = s;
+            s = NULL;
+        }
+        if (s)
+        {
+            s->len = BVK_BATCH_START;
+            s->count = 0;
+            s->cb = cb;
+        }
+    }
+    ReleaseSRWLockExclusive(&bvk_rec_lock);
+
+    if (!bvk_thread_find())
+        bvk_thread_create();
+    bvk_stream** recent = bvk_rec_recent(cb);
+    if (s && recent)
+        *recent = s;
+    return s;
+}
+
+// Vulkan makes the caller synchronize a command buffer, so its recording needs no lock. A recording that went to
+// another command buffer no longer names this one.
+static BVK_INLINE bvk_stream* bvk_rec_stream(VkCommandBuffer cb)
+{
+    bvk_stream** recent = bvk_rec_recent(cb);
+    if (recent && *recent && (*recent)->cb == cb)
+        return *recent;
+    return bvk_rec_find(cb);
+}
+
+static void bvk_rec_begin(bvk_stream* s)
+{
+    if (!s)
+        return;
+    s->len = BVK_BATCH_START;
+    s->count = 0;
+}
+
+static BVK_INLINE unsigned char* bvk_rec_open(bvk_stream* s, uint32_t id)
+{
+    return s ? bvk_w_u32(s, s->buf + s->len, id) : NULL;
+}
+
+static BVK_INLINE void bvk_rec_close(bvk_stream* s, const unsigned char* p)
+{
+    if (!p)
+        return;
+    unsigned int end = (unsigned int)(p - s->buf);
+    if (end <= BVK_BATCH_LIMIT)
+    {
+        s->len = end;
+        s->count++;
+    }
+    else
+        bvk_stream_add(s, end, bvk_rec_send);
+}
+
+static int bvk_rec_end(bvk_stream* s)
+{
+    if (!s)
+        return VK_SUCCESS;
+    int r = bvk_rec_send(s);
+    AcquireSRWLockExclusive(&bvk_rec_lock);
+    bvk_map_del(&bvk_recordings, (uint32_t)(uintptr_t)s->cb);
+    s->cb = VK_NULL_HANDLE;
+    bvk_rec_idle[bvk_rec_nidle++] = s;
+    ReleaseSRWLockExclusive(&bvk_rec_lock);
+    return r;
 }
 
 #define BVK_GUEST_ID_LIMIT 0x7FFFFFF0u
@@ -1041,41 +1042,50 @@ static uint32_t bvk_add_sat(uint32_t a, uint64_t b)
     return s > 0xFFFFFFFFu ? 0xFFFFFFFFu : (uint32_t)s;
 }
 
-// The shared lock is enough for the pool writes, because Vulkan makes the caller synchronize access to the pool.
-static int bvk_desc_account(const VkDescriptorSetAllocateInfo* info, int charge)
+typedef struct
 {
-    uint64_t need[BVK_PLAIN_TYPES] = { 0 };
-    int fits = 0;
+    bvk_pool_rec* pool;
+    int known;
+    uint64_t need[BVK_PLAIN_TYPES];
+} bvk_desc_ask;
+
+static int bvk_desc_fits(const VkDescriptorSetAllocateInfo* info, bvk_desc_ask* ask)
+{
+    memset(ask, 0, sizeof(*ask));
     AcquireSRWLockShared(&bvk_desc_lock);
     bvk_pool_rec* pool = (bvk_pool_rec*)bvk_map_get(&bvk_pools, (uint32_t)(uintptr_t)info->descriptorPool);
     if (pool && pool->modeled)
     {
-        int known = !info->pNext && info->pSetLayouts;
-        for (uint32_t k = 0; known && k < info->descriptorSetCount; k++)
+        ask->pool = pool;
+        ask->known = !info->pNext && info->pSetLayouts;
+        for (uint32_t k = 0; ask->known && k < info->descriptorSetCount; k++)
         {
             bvk_layout_rec* layout = (bvk_layout_rec*)bvk_map_get(&bvk_layouts, (uint32_t)(uintptr_t)info->pSetLayouts[k]);
             if (!layout)
-                known = 0;
+                ask->known = 0;
             else
                 for (uint32_t t = 0; t < BVK_PLAIN_TYPES; t++)
-                    need[t] += layout->counts[t];
-        }
-
-        fits = known && (uint64_t)pool->sets + info->descriptorSetCount <= pool->maxSets;
-        for (uint32_t t = 0; fits && t < BVK_PLAIN_TYPES; t++)
-            fits = (uint64_t)pool->used[t] + need[t] <= pool->total[t];
-
-        if (charge && !known)
-            pool->modeled = 0;
-        else if (charge)
-        {
-            pool->sets = bvk_add_sat(pool->sets, info->descriptorSetCount);
-            for (uint32_t t = 0; t < BVK_PLAIN_TYPES; t++)
-                pool->used[t] = bvk_add_sat(pool->used[t], need[t]);
+                    ask->need[t] += layout->counts[t];
         }
     }
     ReleaseSRWLockShared(&bvk_desc_lock);
+
+    int fits = ask->known && (uint64_t)pool->sets + info->descriptorSetCount <= pool->maxSets;
+    for (uint32_t t = 0; fits && t < BVK_PLAIN_TYPES; t++)
+        fits = (uint64_t)pool->used[t] + ask->need[t] <= pool->total[t];
     return fits;
+}
+
+// Vulkan makes the caller synchronize access to the pool, so this needs no lock.
+static void bvk_desc_charge(const VkDescriptorSetAllocateInfo* info, const bvk_desc_ask* ask)
+{
+    bvk_pool_rec* pool = ask->pool;
+    if (!pool)
+        return;
+    pool->modeled = ask->known;
+    pool->sets = bvk_add_sat(pool->sets, info->descriptorSetCount);
+    for (uint32_t t = 0; t < BVK_PLAIN_TYPES; t++)
+        pool->used[t] = bvk_add_sat(pool->used[t], ask->need[t]);
 }
 
 static int bvk_raise_disabled(void)
@@ -1313,10 +1323,12 @@ VKAPI_ATTR VkResult VKAPI_CALL vkResetDescriptorPool(VkDevice device, VkDescript
 
 VKAPI_ATTR VkResult VKAPI_CALL vkAllocateDescriptorSets(VkDevice device, const VkDescriptorSetAllocateInfo *pAllocateInfo, VkDescriptorSet *pDescriptorSets)
 {
-    int posted = pAllocateInfo && !bvk_post_disabled() && bvk_desc_account(pAllocateInfo, 0);
+    bvk_desc_ask ask;
+    int fits = pAllocateInfo && bvk_desc_fits(pAllocateInfo, &ask);
+    int posted = fits && !bvk_post_disabled();
     VkResult r = bvk_gen_vkAllocateDescriptorSets(device, pAllocateInfo, pDescriptorSets, posted);
     if (r >= 0 && pAllocateInfo)
-        bvk_desc_account(pAllocateInfo, 1);
+        bvk_desc_charge(pAllocateInfo, &ask);
     return r;
 }
 
@@ -1330,11 +1342,40 @@ typedef struct
 {
     VkDescriptorUpdateTemplateEntry* entries;
     uint32_t entryCount;
+    size_t packedBytes;
     VkDescriptorUpdateTemplateType templateType;
     VkPipelineBindPoint pipelineBindPoint;
     VkPipelineLayout pipelineLayout;
     uint32_t set;
 } BvkTemplate;
+
+static size_t bvk_descriptor_size(VkDescriptorType type)
+{
+    switch (type)
+    {
+    case VK_DESCRIPTOR_TYPE_SAMPLER:
+    case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:
+    case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
+    case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
+    case VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT:
+        return sizeof(VkDescriptorImageInfo);
+    case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:
+    case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:
+    case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC:
+    case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC:
+        return sizeof(VkDescriptorBufferInfo);
+    case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER:
+    case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER:
+        return sizeof(VkBufferView);
+    default:
+        return 0;
+    }
+}
+
+static BVK_INLINE int bvk_entry_packed(const VkDescriptorUpdateTemplateEntry* e, size_t elem)
+{
+    return e->stride == elem || e->descriptorCount <= 1;
+}
 
 VKAPI_ATTR VkResult VKAPI_CALL vkCreateDescriptorUpdateTemplate(
     VkDevice device, const VkDescriptorUpdateTemplateCreateInfo* pCreateInfo,
@@ -1343,7 +1384,7 @@ VKAPI_ATTR VkResult VKAPI_CALL vkCreateDescriptorUpdateTemplate(
     (void)device; (void)pAllocator;
     if (!pCreateInfo || !pDescriptorUpdateTemplate)
         return VK_ERROR_INITIALIZATION_FAILED;
-    BvkTemplate* t = (BvkTemplate*)malloc(sizeof(BvkTemplate));
+    BvkTemplate* t = (BvkTemplate*)calloc(1, sizeof(BvkTemplate));
     if (!t)
         return VK_ERROR_OUT_OF_HOST_MEMORY;
     size_t bytes = pCreateInfo->descriptorUpdateEntryCount * sizeof(VkDescriptorUpdateTemplateEntry);
@@ -1353,8 +1394,16 @@ VKAPI_ATTR VkResult VKAPI_CALL vkCreateDescriptorUpdateTemplate(
         free(t);
         return VK_ERROR_OUT_OF_HOST_MEMORY;
     }
-    memcpy(t->entries, pCreateInfo->pDescriptorUpdateEntries, bytes);
-    t->entryCount = pCreateInfo->descriptorUpdateEntryCount;
+    for (uint32_t i = 0; i < pCreateInfo->descriptorUpdateEntryCount; i++)
+    {
+        const VkDescriptorUpdateTemplateEntry* e = &pCreateInfo->pDescriptorUpdateEntries[i];
+        size_t elem = bvk_descriptor_size(e->descriptorType);
+        if (!elem)
+            continue;
+        if (!bvk_entry_packed(e, elem))
+            t->packedBytes += e->descriptorCount * elem;
+        t->entries[t->entryCount++] = *e;
+    }
     t->templateType = pCreateInfo->templateType;
     t->pipelineBindPoint = pCreateInfo->pipelineBindPoint;
     t->pipelineLayout = pCreateInfo->pipelineLayout;
@@ -1374,93 +1423,72 @@ VKAPI_ATTR void VKAPI_CALL vkDestroyDescriptorUpdateTemplate(
     free(t);
 }
 
-static VkWriteDescriptorSet* bvk_expand_template(
-    const BvkTemplate* t, const void* pData, VkDescriptorSet descriptorSet, uint32_t* pWriteCount)
+// packed holds packedBytes.
+static unsigned char* bvk_w_template(
+    bvk_stream* s, unsigned char* p, const BvkTemplate* t, const void* pData, VkDescriptorSet descriptorSet, unsigned char* packed)
 {
-    *pWriteCount = 0;
-    size_t scratchBytes = 0;
-    for (uint32_t i = 0; i < t->entryCount; i++)
-        scratchBytes += (size_t)t->entries[i].descriptorCount * sizeof(VkDescriptorImageInfo);
-    VkWriteDescriptorSet* writes = (VkWriteDescriptorSet*)malloc(
-        t->entryCount * sizeof(VkWriteDescriptorSet) + scratchBytes);
-    if (!writes)
+    if (!(p = bvk_need(s, p, 8)))
         return NULL;
-    unsigned char* scratch = (unsigned char*)(writes + t->entryCount);
-    uint32_t writeCount = 0;
-    for (uint32_t i = 0; i < t->entryCount; i++)
+    p = bvk_put_u32(p, t->entryCount);
+    p = bvk_put_u32(p, t->entryCount);
+    for (uint32_t i = 0; p && i < t->entryCount; i++)
     {
         const VkDescriptorUpdateTemplateEntry* e = &t->entries[i];
         const unsigned char* src = (const unsigned char*)pData + e->offset;
-        VkWriteDescriptorSet* w = &writes[writeCount];
-        memset(w, 0, sizeof(*w));
-        w->sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-        w->dstSet = descriptorSet;
-        w->dstBinding = e->dstBinding;
-        w->dstArrayElement = e->dstArrayElement;
-        w->descriptorCount = e->descriptorCount;
-        w->descriptorType = e->descriptorType;
-        size_t elem;
-        int cls;
-        switch (e->descriptorType)
-        {
-        case VK_DESCRIPTOR_TYPE_SAMPLER:
-        case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:
-        case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
-        case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
-        case VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT:
-            elem = sizeof(VkDescriptorImageInfo);
-            cls = 0;
-            break;
-        case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:
-        case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:
-        case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC:
-        case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC:
-            elem = sizeof(VkDescriptorBufferInfo);
-            cls = 1;
-            break;
-        case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER:
-        case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER:
-            elem = sizeof(VkBufferView);
-            cls = 2;
-            break;
-        default:
-            continue;
-        }
-        const void* arr;
-        if (e->stride == elem)
-            arr = src;
-        else
+        size_t elem = bvk_descriptor_size(e->descriptorType);
+        if (!bvk_entry_packed(e, elem))
         {
             for (uint32_t k = 0; k < e->descriptorCount; k++)
-                memcpy(scratch + k * elem, src + (size_t)k * e->stride, elem);
-            arr = scratch;
-            scratch += (size_t)e->descriptorCount * elem;
+                memcpy(packed + k * elem, src + (size_t)k * e->stride, elem);
+            src = packed;
+            packed += e->descriptorCount * elem;
         }
-        if (cls == 0)
-            w->pImageInfo = (const VkDescriptorImageInfo*)arr;
-        else if (cls == 1)
-            w->pBufferInfo = (const VkDescriptorBufferInfo*)arr;
-        else
-            w->pTexelBufferView = (const VkBufferView*)arr;
-        writeCount++;
+        VkWriteDescriptorSet w = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };
+        w.dstSet = descriptorSet;
+        w.dstBinding = e->dstBinding;
+        w.dstArrayElement = e->dstArrayElement;
+        w.descriptorCount = e->descriptorCount;
+        w.descriptorType = e->descriptorType;
+        w.pImageInfo = (const VkDescriptorImageInfo*)src;
+        w.pBufferInfo = (const VkDescriptorBufferInfo*)src;
+        w.pTexelBufferView = (const VkBufferView*)src;
+        p = bvk_ser_VkWriteDescriptorSet(s, p, (const unsigned char*)&w);
     }
-    *pWriteCount = writeCount;
-    return writes;
+    return p;
+}
+
+static unsigned char* bvk_w_template_update(
+    bvk_stream* s, unsigned char* p, VkDevice device, const BvkTemplate* t, const void* pData, VkDescriptorSet descriptorSet, unsigned char* packed)
+{
+    p = p ? bvk_w_u32(s, p, (uint32_t)(uintptr_t)device) : NULL;
+    p = p ? bvk_w_template(s, p, t, pData, descriptorSet, packed) : NULL;
+    if (!p || !(p = bvk_need(s, p, 8)))
+        return NULL;
+    p = bvk_put_u32(p, 0);
+    return bvk_put_u32(p, 0);
 }
 
 VKAPI_ATTR void VKAPI_CALL vkUpdateDescriptorSetWithTemplate(
     VkDevice device, VkDescriptorSet descriptorSet, VkDescriptorUpdateTemplate descriptorUpdateTemplate, const void* pData)
 {
     BvkTemplate* t = (BvkTemplate*)(uintptr_t)descriptorUpdateTemplate;
-    if (!t || t->templateType != VK_DESCRIPTOR_UPDATE_TEMPLATE_TYPE_DESCRIPTOR_SET || !pData)
+    if (!t || t->templateType != VK_DESCRIPTOR_UPDATE_TEMPLATE_TYPE_DESCRIPTOR_SET || !pData || !t->entryCount)
         return;
-    uint32_t writeCount = 0;
-    VkWriteDescriptorSet* writes = bvk_expand_template(t, pData, descriptorSet, &writeCount);
-    if (!writes)
+    unsigned char* packed = t->packedBytes ? (unsigned char*)malloc(t->packedBytes) : NULL;
+    if (t->packedBytes && !packed)
         return;
-    if (writeCount)
-        vkUpdateDescriptorSets(device, writeCount, writes, 0, NULL);
-    free(writes);
+    unsigned char* p = bvk_post_open(BVK_vkUpdateDescriptorSets);
+    if (!p || !bvk_post_close(bvk_w_template_update(&bvk_posted, p, device, t, pData, descriptorSet, packed)))
+    {
+        unsigned char out[32];
+        unsigned int outLen = 0;
+        bvk_rq_reset();
+        bvk_stream* rq = bvk_rq_built();
+        if (rq)
+            bvk_rq_close(bvk_w_template_update(rq, rq->buf + BVK_HDR, device, t, pData, descriptorSet, packed));
+        bvk_rq_send(BVK_vkUpdateDescriptorSets, out, sizeof(out), &outLen);
+    }
+    free(packed);
 }
 
 VKAPI_ATTR void VKAPI_CALL vkCmdPushDescriptorSetWithTemplate(
@@ -1468,16 +1496,22 @@ VKAPI_ATTR void VKAPI_CALL vkCmdPushDescriptorSetWithTemplate(
     VkPipelineLayout layout, uint32_t set, const void* pData)
 {
     BvkTemplate* t = (BvkTemplate*)(uintptr_t)descriptorUpdateTemplate;
-    if (!t || t->templateType != VK_DESCRIPTOR_UPDATE_TEMPLATE_TYPE_PUSH_DESCRIPTORS || !pData)
+    if (!t || t->templateType != VK_DESCRIPTOR_UPDATE_TEMPLATE_TYPE_PUSH_DESCRIPTORS || !pData || !t->entryCount)
         return;
-    uint32_t writeCount = 0;
-    VkWriteDescriptorSet* writes = bvk_expand_template(t, pData, VK_NULL_HANDLE, &writeCount);
-    if (!writes)
+    unsigned char* packed = t->packedBytes ? (unsigned char*)malloc(t->packedBytes) : NULL;
+    if (t->packedBytes && !packed)
         return;
-    if (writeCount)
-        vkCmdPushDescriptorSet(commandBuffer, t->pipelineBindPoint,
-                               layout ? layout : t->pipelineLayout, set, writeCount, writes);
-    free(writes);
+    bvk_stream* s = bvk_rec_stream(commandBuffer);
+    unsigned char* p = bvk_rec_open(s, BVK_vkCmdPushDescriptorSet);
+    if (p && (p = bvk_need(s, p, 16)) != NULL)
+    {
+        p = bvk_put_u32(p, (uint32_t)(uintptr_t)commandBuffer);
+        p = bvk_put_u32(p, (uint32_t)t->pipelineBindPoint);
+        p = bvk_put_u32(p, (uint32_t)(uintptr_t)(layout ? layout : t->pipelineLayout));
+        p = bvk_put_u32(p, set);
+        bvk_rec_close(s, bvk_w_template(s, p, t, pData, VK_NULL_HANDLE, packed));
+    }
+    free(packed);
 }
 
 VKAPI_ATTR void VKAPI_CALL vkCmdPushDescriptorSetWithTemplate2(
