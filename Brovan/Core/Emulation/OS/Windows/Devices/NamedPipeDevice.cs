@@ -799,7 +799,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 Request.HoldsReadLock = true;
             }
 
-            bool Done = Request.Length == 0 ? ReadNothing(Request) : ReadData(Instance, Request, ByteStream);
+            bool Done = Request.Length == 0 && Pipe.ReadMode != GuestNamedPipe.FILE_PIPE_MESSAGE_MODE ? ReadNothing(Request) : ReadData(Instance, Request, ByteStream);
 
             if (!Done && Request.Offset == 0 && (!ByteStream || Request.Length == 0))
                 ReleaseLocks(Request);
@@ -814,10 +814,10 @@ namespace Brovan.Core.Emulation.OS.Windows
             return Done;
         }
 
-        // A zero-byte read waits for data to arrive and leaves it queued.
+        // A zero-byte read of bytes takes an empty message, or waits for data to arrive and leaves it queued. One of messages is a read whose buffer is too short.
         private static bool ReadNothing(PipeRequest Request)
         {
-            if (!Request.Pipe.Channel.InboundHasBytes)
+            if (!Request.Pipe.Channel.TrySkipEmptyMessage() && !Request.Pipe.Channel.InboundHasBytes)
                 return false;
 
             End(Request, NTSTATUS.STATUS_SUCCESS, 0);
@@ -841,8 +841,10 @@ namespace Brovan.Core.Emulation.OS.Windows
             }
             else
             {
+                // NT: a read of bytes that finds only an empty message ends with it.
+                bool Skipped = Channel.TrySkipEmptyMessage();
                 Copied = Channel.ReadBytes(Scratch, Remaining, out More);
-                if (Copied == 0 && Request.Offset == 0)
+                if (Copied == 0 && Request.Offset == 0 && !Skipped)
                     return false;
                 More &= ByteStream && Request.Pipe.BlockingMode;
             }

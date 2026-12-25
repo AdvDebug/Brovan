@@ -427,6 +427,15 @@ namespace Brovan.Core.Emulation.OS.Windows
             return Copied;
         }
 
+        internal bool TrySkipEmptyMessage()
+        {
+            if (Base == null || Inbound.IsBroken || Inbound.ReadField(SessionRing.ReadFrameRemainingField) != 0 || Inbound.Used() < FrameHeaderBytes
+                || Inbound.ReadLength(Inbound.ReadField(SessionRing.ReadCursorField)) != 0)
+                return false;
+
+            return ReadMessage(Span<byte>.Empty, out _, out _);
+        }
+
         // False when no message has started.
         internal bool ReadMessage(Span<byte> Destination, out int Copied, out bool MessageLeft)
         {
