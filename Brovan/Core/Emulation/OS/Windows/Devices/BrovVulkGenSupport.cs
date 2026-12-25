@@ -745,6 +745,12 @@ namespace Brovan.Core.Emulation.OS.Windows
         private readonly Dictionary<IntPtr, SurfaceHold> _swapchainHolds = new();
         private readonly Dictionary<uint, Allocation> _allocations = new();
         private bool _untrackedBinds;
+
+        // The replay thread does not hold KernelLock, so a command that uses a guest object stays with the thread that sent it.
+        public bool ReplaysBesideGuest { get; private set; } = true;
+
+        public void KeepReplayOnGuestThread() => ReplaysBesideGuest = false;
+
         private const uint MemoryPropertyHostCoherent = 0x4;
         private readonly Dictionary<IntPtr, DeviceImport> _deviceImports = new Dictionary<IntPtr, DeviceImport>();
         private readonly Dictionary<IntPtr, IntPtr> _devicePhysical = new Dictionary<IntPtr, IntPtr>();
@@ -4963,6 +4969,16 @@ namespace Brovan.Core.Emulation.OS.Windows
             }
         }
 
+        // A command buffer whose batch stopped early can still hold its recording from before.
+        public void RefuseRecording(uint id)
+        {
+            if (!_handles.TryGetValue(id, out HandleEntry e) || e.Type != "VkCommandBuffer" || !_recordings.TryGetValue(e.Ptr, out Recording? rec))
+                return;
+
+            rec.State = RecordingState.Invalid;
+            ClearBound(rec);
+        }
+
         public IntPtr CallDevice
         {
             get
@@ -5198,6 +5214,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             _allocations.Clear();
             _buffers.Clear();
             _untrackedBinds = false;
+            ReplaysBesideGuest = true;
             foreach ((IntPtr[] Blocks, long Bytes) kept in _retained.Values)
                 FreeRetained(kept);
             _retained.Clear();

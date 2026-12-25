@@ -8,7 +8,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 {
     internal class NtDeviceIoControlFile : IWinSyscall
     {
-        private const uint LargeObjectThreshold = 85000;
+        private const int LargeObjectThreshold = 85000;
         // The shared pool keeps rented arrays for the process lifetime.
         private static uint MaxPooledIoBytes => MemoryBudget.PooledIoBytes;
 
@@ -77,6 +77,9 @@ namespace Brovan.Core.Emulation.OS.Windows
                         Status = NTSTATUS.STATUS_UNSUCCESSFUL;
                     }
                 }
+
+                if (Data.InputTaken)
+                    RentedInput = null;
 
                 if (!WriteBackControlOutput(Instance, Status, OutputBufferPtr, OutputBufferLength, in Data))
                     Status = NTSTATUS.STATUS_ACCESS_VIOLATION;
@@ -210,7 +213,14 @@ namespace Brovan.Core.Emulation.OS.Windows
                 ArrayPool<byte>.Shared.Return(RentedOutput);
 
             if (RentedInput != null)
-                ArrayPool<byte>.Shared.Return(RentedInput);
+                ReleaseInput(RentedInput);
+        }
+
+        // For a device that kept the buffer (DeviceData.InputTaken). CaptureControlBuffers rents each one of this length.
+        internal static void ReleaseInput(byte[] InputBuffer)
+        {
+            if (InputBuffer.Length >= LargeObjectThreshold)
+                ArrayPool<byte>.Shared.Return(InputBuffer);
         }
 
         private static bool HasControlAccess(AccessMask Granted, uint ControlCode)

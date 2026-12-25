@@ -26,6 +26,9 @@ namespace Brovan.Core.Emulation.OS.Windows
         public ulong IoStatusBlock;
         public ulong UserBuffer;
         public ulong InputPointer;
+
+        // The handler keeps InputBuffer past the call.
+        public bool InputTaken;
     }
 
     public readonly struct WinPendingIo

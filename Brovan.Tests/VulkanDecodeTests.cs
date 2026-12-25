@@ -1,5 +1,8 @@
 using System.Runtime.InteropServices;
+using Brovan.Core.Emulation;
+using Brovan.Core.Emulation.OS.SharedHelpers;
 using Brovan.Core.Emulation.OS.Windows;
+using Brovan.Core.Helpers;
 using Xunit;
 
 namespace Brovan.Tests
@@ -476,6 +479,111 @@ namespace Brovan.Tests
             Assert.All(Pools, Id => Assert.Null(St.TypeOf(Id)));
             Assert.Null(St.TypeOf(First + 2));
             Assert.Null(St.TypeOf(Far + 2 * 4096));
+        }
+
+        [Fact]
+        public unsafe void AFailedQueuedBatchRefusesTheRecordingFromBefore()
+        {
+            BrovVulkDevice Device = new BrovVulkDevice();
+            GenState St = Device.GenState;
+            NoGuest Guest = new NoGuest();
+            IntPtr Buffer = (IntPtr)0x5000;
+            IntPtr* Buffers = stackalloc IntPtr[1] { Buffer };
+            byte* Info = stackalloc byte[64];
+            new Span<byte>(Info, 64).Clear();
+            St.AddRecordings((IntPtr)0x1000, (IntPtr)Info, (IntPtr)Buffers, 1);
+            uint Id = St.Register(Buffer, "VkCommandBuffer", 0);
+            St.BeginRecording(Buffer, IntPtr.Zero, true);
+            St.EndRecording(Buffer);
+            St.CollectSubmitted(Buffer, new List<IntPtr>());
+
+            // A draw outside a recording fails.
+            uint[] Words = new uint[1024];
+            Words[0] = BrovVulkDevice.BatchId;
+            Words[1] = (uint)(Words.Length - 2) * 4;
+            Words[2] = 1;
+            Words[3] = (uint)Array.IndexOf(BrovVulkApi.CommandNames, "vkCmdDraw");
+            Words[4] = Id;
+            DeviceData Data = new DeviceData { InputBuffer = MemoryMarshal.AsBytes(Words.AsSpan()).ToArray(), InputLength = (uint)Words.Length * 4 };
+            if (!Device.TryReplayLater(ref Data, Guest))
+                return;
+
+            Assert.Equal(new byte[4], Data.OutputBuffer);
+            DeviceData Next = new DeviceData { InputBuffer = new byte[] { 0xF0, 0xFF, 0xFF, 0xFF, 0, 0, 0, 0 }, InputLength = 8 };
+            Assert.Equal(NTSTATUS.STATUS_SUCCESS, Device.HandleIoctl(0x80002004, ref Next, Guest));
+            Assert.Throws<InvalidOperationException>(() => St.CollectSubmitted(Buffer, new List<IntPtr>()));
+
+            St.BeginRecording(Buffer, IntPtr.Zero, true);
+            St.EndRecording(Buffer);
+            St.CollectSubmitted(Buffer, new List<IntPtr>());
+            Assert.True(Device.ReleaseHostMemory());
+        }
+
+        private sealed class NoGuest : IGuestMemory
+        {
+            public bool IsRegionMapped(ulong Address, ulong Size) => false;
+            public bool ReadMemory(ulong Address, Span<byte> Destination) => false;
+            public bool WriteMemory(ulong Address, ReadOnlySpan<byte> Source) => false;
+            public IntPtr GetHostPointer(ulong Address, ulong Size) => IntPtr.Zero;
+            public bool RebackRegionWithHostMemory(ulong BaseAddress, ulong Size, IntPtr HostPointer) => false;
+            public bool RestoreRegionBacking(ulong BaseAddress, ulong Size) => false;
+            public LogFlags GuestLogFlags => 0;
+            public void TriggerEventMessage(string Message, LogFlags Flags) { }
+            public FrameStats Frames => null!;
+            public IntPtr EnsureHostWindowHandle(ulong GuestHwnd, out object Hold) { Hold = null!; return IntPtr.Zero; }
+            public void ReleaseHostWindowHold(object Hold) { }
+            public DpiAwareness GetHostWindowAwareness(object Hold) => default;
+            public IntPtr HostXcbConnection() => IntPtr.Zero;
+            public bool TryShareGpuObject(GpuShareKind Kind, SafeHandle Host, object Source, bool NtSharing, out uint GlobalHandle, out object Hold) { GlobalHandle = 0; Hold = null!; return false; }
+            public ulong OpenGpuShareHandle(object Hold, uint Access) => 0;
+            public object? ReferenceGpuShare(GpuShareKind Kind, ulong GuestValue, bool NtHandle, out SafeHandle? Host, out object? Source, out uint GlobalHandle) { Host = null; Source = null; GlobalHandle = 0; return null; }
+            public void ReleaseGpuShare(object Hold) { }
+        }
+
+        [Fact]
+        public void QueuedBatchesKeepTheirOrderAndBudget()
+        {
+            object Device = new object();
+            List<int> Ran = new List<int>();
+            BrovVulkReplay Replay = null!;
+            void RunNext()
+            {
+                lock (Device)
+                {
+                    if (Replay.TryTake(true, out BrovVulkReplay.Batch Next))
+                        Ran.Add(Next.PayloadLength);
+                }
+            }
+
+            Replay = new BrovVulkReplay(RunNext);
+            if (!Replay.TryAdd(new BrovVulkReplay.Batch(0, new byte[8], 0, null!), true))
+                return;
+            for (int k = 1; k < 1000; k++)
+            {
+                Assert.True(Replay.TryAdd(new BrovVulkReplay.Batch(0, new byte[8], k, null!), true));
+                if (k % 100 == 0)
+                {
+                    lock (Device)
+                    {
+                        while (Replay.TryTake(false, out BrovVulkReplay.Batch Next))
+                            Ran.Add(Next.PayloadLength);
+                        Assert.Equal(Enumerable.Range(0, k + 1), Ran);
+                    }
+                }
+            }
+
+            lock (Device)
+            {
+                byte[] Large = new byte[1 << 20];
+                int Added = 0;
+                while (Replay.TryAdd(new BrovVulkReplay.Batch(0, Large, -1, null!), true))
+                    Added++;
+                Assert.InRange(Added, 1, Brovan.Core.Settings.MemoryBudget.VulkanReplayBytes >> 20);
+                Replay.Stop();
+                Assert.False(Replay.TryTake(false, out _));
+                Assert.False(Replay.TryAdd(new BrovVulkReplay.Batch(0, Large, 0, null!), true));
+                Assert.DoesNotContain(-1, Ran);
+            }
         }
 
         [Fact]

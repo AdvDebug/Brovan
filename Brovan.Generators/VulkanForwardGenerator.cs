@@ -919,8 +919,8 @@ namespace Brovan.Generators
                     yield return (n, "a posted command must be a void device or queue command");
                 else if (c.Params.Any(p => ParamKind(m, p).EndsWith("Out", StringComparison.Ordinal)))
                     yield return (n, "a posted command cannot have outputs");
-                else if (HostReplaced.ContainsKey(n) || ReleasesMappings(c))
-                    yield return (n, "the host side of a posted command must be generated and read no guest pages");
+                else if (HostReplaced.ContainsKey(n) || ReleasesMappings(c) || ReleasesHandles(m, c) || TouchesGuest(EmitHostCase(m, c, 0)))
+                    yield return (n, "the host side of a posted command must be generated and use no guest object, because it runs without KernelLock");
                 else if (!EmitGuestTrampoline(m, c).Contains("bvk_post_open(BVK_" + n + ")"))
                     yield return (n, "the guest trampoline is written by hand and does not post");
             }
@@ -935,6 +935,8 @@ namespace Brovan.Generators
                     yield return (n, "a guest-id command needs one output, a handle array sized by a struct member");
                 else if (!FindParent(m, c, c.Params[GuestIdOutIndex(m, c)].Type, out _, out _))
                     yield return (n, "the parent of a guest-id handle is not an argument");
+                else if (TouchesGuest(EmitHostCase(m, c, 0)))
+                    yield return (n, "the host side of a guest-id command must use no guest object, because it runs without KernelLock");
             }
         }
 
@@ -1642,6 +1644,9 @@ namespace Brovan.Generators
 
         private static bool IsRecorded(Command c) =>
             c.Name == "vkBeginCommandBuffer" || c.Name == "vkEndCommandBuffer" || c.Name.StartsWith("vkCmd", StringComparison.Ordinal);
+
+        // Every generated host case gets the guest as inst.
+        private static bool TouchesGuest(string hostCase) => Regex.IsMatch(hostCase, "\\binst\\b");
 
         private static bool ReleasesMappings(Command c)
         {
@@ -4514,6 +4519,7 @@ namespace Brovan.Generators
             StringBuilder releaseB = new StringBuilder(), besideB = new StringBuilder();
             StringBuilder guestIdB = new StringBuilder();
             StringBuilder postB = new StringBuilder();
+            List<(string Name, int Id)> guestRecorded = new List<(string, int)>();
             StringBuilder procB = new StringBuilder();
             StringBuilder defB = new StringBuilder();
             defB.Append("LIBRARY vulkan-1\nEXPORTS\n");
@@ -4532,6 +4538,8 @@ namespace Brovan.Generators
                 if (hostCase == null)
                     continue;
                 AppendHostCase(db, methodB, c.Name, i, hostCase);
+                if (IsRecorded(c) && TouchesGuest(hostCase))
+                    guestRecorded.Add((c.Name, i));
                 if (ParkClasses.TryGetValue(c.Name, out string parkClass))
                     methodB.Append(parkClass);
                 string deferredDestroy = DeferredDestroyCall(m, c);
@@ -4578,6 +4586,10 @@ namespace Brovan.Generators
             db.Append("        internal static readonly System.Collections.Generic.HashSet<uint> ReleasesHandles = new System.Collections.Generic.HashSet<uint> { ").Append(releaseB).AppendLine("};");
             db.Append("        internal static readonly System.Collections.Generic.HashSet<uint> CreatesGuestIds = new System.Collections.Generic.HashSet<uint> { ").Append(guestIdB).AppendLine("};");
             db.Append("        internal static readonly System.Collections.Generic.HashSet<uint> MayPost = new System.Collections.Generic.HashSet<uint> { ").Append(postB).AppendLine("};");
+            db.Append("        internal static bool TouchesGuest(uint id) => ").Append(guestRecorded.Count == 0 ? "false" : "id is " + string.Join(" or ", guestRecorded.Select(x => x.Id + "u"))).AppendLine(";");
+            db.Append("        internal static readonly string[] GuestTouchingExtensions = { ")
+              .Append(string.Join(", ", Advertised.Where(x => EffectiveCommands(m.Extensions[x]).Any(n => guestRecorded.Any(y => y.Name == n))).OrderBy(x => x, StringComparer.Ordinal).Select(x => "\"" + x + "\"")))
+              .AppendLine(" };");
             db.AppendLine();
             db.AppendLine("        internal static class DestroyCommands");
             db.AppendLine("        {");

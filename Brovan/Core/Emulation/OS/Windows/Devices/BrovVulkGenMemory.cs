@@ -100,6 +100,11 @@ namespace Brovan.Core.Emulation.OS.Windows
             RestrictToAdvertised(st, ci, "VkDeviceCreateInfo", AdvertisedDeviceExtensions, pd);
 
             bool win32Memory = EnablesExtension(ci, ExternalMemoryWin32Name);
+            foreach (string extension in BrovVulkGenDispatch.GuestTouchingExtensions)
+            {
+                if (EnablesExtension(ci, extension))
+                    st.KeepReplayOnGuestThread();
+            }
             int standIns = VulkanStandIns.StripDeviceFeatures(st, pd, ci);
             // Generated commands run the bound pipeline with no draw this layer could leave out.
             bool cacheControl = st.BackgroundCompile && !EnablesExtension(ci, "VK_NV_device_generated_commands")

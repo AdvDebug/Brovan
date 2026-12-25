@@ -17,6 +17,8 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         private const int RetirePollSite = 0;
 
+        private static readonly byte[] SuccessAnswer = new byte[4];
+
         // One device serves the whole process, so its lock has no emulator to gate it.
         private readonly RankedLock Lock = new RankedLock("BrovVulk", RankedLock.DeviceRank, CountsCalls: true);
         internal readonly GenState GenState = new GenState();
@@ -24,19 +26,26 @@ namespace Brovan.Core.Emulation.OS.Windows
         private readonly GenReader PostedReader = new GenReader();
         private readonly GenBuf Writer = new GenBuf();
         private readonly bool[] MissingReported = new bool[BrovVulkApi.CommandCount];
+        private readonly BrovVulkReplay Replay;
+
+        public BrovVulkDevice() => Replay = new BrovVulkReplay(RunQueuedBatch);
 
         public string DeviceName => "\\Device\\BrovVulk";
 
         internal bool ReleaseHostMemory()
         {
             using (Lock.EnterScope())
+            {
+                Replay.Stop();
                 return GenState.TryDispose();
+            }
         }
 
         internal void Report()
         {
             Lock.Report();
             BrovVulkParks.ReportStats();
+            BrovVulkReplay.ReportStats();
         }
 
         public NTSTATUS Create(BinaryEmulator Instance, string DevicePath, byte[] EaBuffer, out string InternalPath, out WinDeviceDelegate Handler)
@@ -56,6 +65,9 @@ namespace Brovan.Core.Emulation.OS.Windows
             // wrote into its buffers since.
             if (Rerun is Task<BrovVulkParks.Call> { IsCompletedSuccessfully: true, Result: BrovVulkParks.HostCall Host })
                 return FinishHostCall(Host, ref Data, Instance);
+
+            if (Rerun == null && TryReplayLater(ref Data, Instance))
+                return NTSTATUS.STATUS_SUCCESS;
 
             bool CanPark = Instance.CurrentThread != null && Data.File != null && Data.File.Synchronous;
 
@@ -124,6 +136,94 @@ namespace Brovan.Core.Emulation.OS.Windows
             return NTSTATUS.STATUS_SUCCESS;
         }
 
+        // A batch answers success before it runs, so the submit is the first call that can refuse a failed recording.
+        internal bool TryReplayLater(ref DeviceData Data, IGuestMemory Instance)
+        {
+            byte[] Input = Data.InputBuffer;
+            uint InputLength = Input == null ? 0 : Math.Min(Data.InputLength, (uint)Input.Length);
+            if (InputLength < 8)
+                return false;
+
+            uint Id = BinaryPrimitives.ReadUInt32LittleEndian(Input.AsSpan(0, 4));
+            uint PayloadLen = BinaryPrimitives.ReadUInt32LittleEndian(Input.AsSpan(4, 4));
+            if (!IsBatch(Id) || PayloadLen > InputLength - 8 || PayloadLen > MaxGenPayload)
+                return false;
+
+            if (!Replay.TryAdd(new BrovVulkReplay.Batch(Id, Input, (int)PayloadLen, Instance), GenState.ReplaysBesideGuest))
+                return false;
+
+            Data.InputTaken = true;
+            Data.OutputBuffer = SuccessAnswer;
+            Data.Information = (ulong)SuccessAnswer.Length;
+            return true;
+        }
+
+        private static bool IsBatch(uint Id) => Id is BatchId or BrovVulkGenDispatch.PostedBatchId;
+
+        private void RunQueuedBatch()
+        {
+            using (Lock.EnterScope())
+            {
+                if (Replay.TryTake(true, out BrovVulkReplay.Batch Next))
+                    RunQueued(Next);
+            }
+        }
+
+        private void RunQueued(in BrovVulkReplay.Batch Next)
+        {
+            try
+            {
+                Execute(Next.Id, Next.Input, Next.PayloadLength, Next.Guest, true, false, null, out _);
+            }
+            finally
+            {
+                NtDeviceIoControlFile.ReleaseInput(Next.Input);
+            }
+        }
+
+        // The caller holds the device lock. A queued command can run on a thread without KernelLock.
+        private int Execute(uint Id, byte[] Input, int PayloadLength, IGuestMemory Instance, bool Queued, bool CanPark, Task Rerun, out BrovVulkParks.Call Parked)
+        {
+            Parked = null;
+            Reader.Reset(Input, 8, PayloadLength);
+            Writer.Reset();
+            GenState.Parks.ApplyFinished(GenState);
+            uint Failing = Id;
+            try
+            {
+                if (IsBatch(Id))
+                    return RunBatch(Input, Id == BrovVulkGenDispatch.PostedBatchId, Queued, Instance, ref Failing);
+
+                if (GenState.HasLostDevice && BrovVulkGenDispatch.MayLoseDevice.Contains(Id) && PayloadLength >= 4
+                    && GenState.IsDeviceLost(BinaryPrimitives.ReadUInt32LittleEndian(Input.AsSpan(8, 4))))
+                    return BrovVulkConstants.VK_ERROR_DEVICE_LOST;
+
+                if (BrovVulkGenDispatch.CreatesGuestIds.Contains(Id))
+                    PostStats.SentNow();
+                GenState.Parks.BeginCommand(CanPark, Rerun);
+                int Result;
+                try { Result = Dispatch(Id, Reader, Instance); }
+                catch { GenState.FailCall(); throw; }
+                finally { GenState.FreeCallAllocs(); }
+                Parked = GenState.Parks.TakeParked();
+                return Result;
+            }
+            catch (Exception Ex)
+            {
+                // Each command of a recording names its command buffer first.
+                if (Id == BatchId && PayloadLength >= 12)
+                    GenState.RefuseRecording(BinaryPrimitives.ReadUInt32LittleEndian(Input.AsSpan(16, 4)));
+                LogFailure(Failing, Ex.Message, Instance);
+                Writer.Reset();
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            finally
+            {
+                GenState.Parks.EndCommand();
+                GenState.LeaveWindowDpi();
+            }
+        }
+
         internal NTSTATUS HandleIoctl(uint Ioctl, ref DeviceData Data, IGuestMemory Instance)
         {
             if (Ioctl == IOCTL_BROVVULK_GEN)
@@ -162,50 +262,16 @@ namespace Brovan.Core.Emulation.OS.Windows
             byte[] OutBytes;
             using (Lock.EnterScope())
             {
-                Reader.Reset(Input, 8, (int)PayloadLen);
-                Writer.Reset();
+                while (Replay.TryTake(false, out BrovVulkReplay.Batch Earlier))
+                    RunQueued(Earlier);
+
                 if (GenState.Retire.HasPending)
                     PollRetire();
                 if (!GenState.ProgramChecked)
                     GenState.AttachProgram(Instance as BinaryEmulator);
                 else if (GenState.PipelineCacheCount != 0)
                     PersistentPipelineCache.Poll(GenState);
-                GenState.Parks.ApplyFinished(GenState);
-                int Result;
-                uint Failing = Id;
-                try
-                {
-                    if (Id == BatchId || Id == BrovVulkGenDispatch.PostedBatchId)
-                    {
-                        Result = RunBatch(Input, Id == BrovVulkGenDispatch.PostedBatchId, Instance, ref Failing);
-                    }
-                    else if (GenState.HasLostDevice && BrovVulkGenDispatch.MayLoseDevice.Contains(Id) && PayloadLen >= 4
-                             && GenState.IsDeviceLost(BinaryPrimitives.ReadUInt32LittleEndian(Input.AsSpan(8, 4))))
-                    {
-                        Result = BrovVulkConstants.VK_ERROR_DEVICE_LOST;
-                    }
-                    else
-                    {
-                        if (BrovVulkGenDispatch.CreatesGuestIds.Contains(Id))
-                            PostStats.SentNow();
-                        GenState.Parks.BeginCommand(CanPark, Rerun);
-                        try { Result = Dispatch(Id, Reader, Instance); }
-                        catch { GenState.FailCall(); throw; }
-                        finally { GenState.FreeCallAllocs(); }
-                        Parked = GenState.Parks.TakeParked();
-                    }
-                }
-                catch (Exception Ex)
-                {
-                    LogFailure(Failing, Ex.Message, Instance);
-                    Writer.Reset();
-                    Result = VK_ERROR_INITIALIZATION_FAILED;
-                }
-                finally
-                {
-                    GenState.Parks.EndCommand();
-                    GenState.LeaveWindowDpi();
-                }
+                int Result = Execute(Id, Input, (int)PayloadLen, Instance, false, CanPark, Rerun, out Parked);
 
                 // A park that fails answers as a poll does, so the guest keeps polling.
                 if (Parked != null)
@@ -224,7 +290,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         // The guest took success for a posted creation, so one that fails here loses its device. Vulkan still allows
         // the commands that end a handle on a lost device, so only those of its posted commands run.
-        private int RunBatch(byte[] Input, bool Posted, IGuestMemory Instance, ref uint Failing)
+        private int RunBatch(byte[] Input, bool Posted, bool Queued, IGuestMemory Instance, ref uint Failing)
         {
             uint Count = Reader.ReadU32();
             if (Count > MaxBatchCommands)
@@ -235,6 +301,9 @@ namespace Brovan.Core.Emulation.OS.Windows
             {
                 uint SubId = Reader.ReadU32();
                 Failing = SubId;
+                if (Queued && BrovVulkGenDispatch.TouchesGuest(SubId))
+                    throw new InvalidOperationException("BrovVulk generic: a recorded command that uses a guest object needs its extension enabled.");
+
                 GenReader SubReader = Reader;
                 uint Handle = 0;
                 if (Posted)
