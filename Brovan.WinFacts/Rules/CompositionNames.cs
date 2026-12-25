@@ -24,10 +24,15 @@ namespace Brovan.WinFacts.Rules
         private const ulong MaxCallId = 0x10000;
         private const uint AbsentId = 0xFFFFFFFF;
 
-        // A name with no descriptor takes its ID from the first call to Callee in Caller that passes a buffer of Bytes.
+        // A name with no descriptor takes its ID from the first call to Callee in Caller that passes a buffer of Bytes, or, with
+        // Bytes 0, from the only one, which sets a float.
         private sealed record NameRule(string Name, string[] DcompClasses, string Property, string KernelClass, CallSource Call = null, string Compare = null);
 
         private sealed record CallSource(string Caller, string Callee, int Bytes);
+
+        // The visual of the DirectComposition API sets one component of the offset at a time.
+        private const string ApiVisual = "@?$CVisualProxyBase@UIDCompositionVisualRestricted@@@DirectComposition@@UEAAJM@Z";
+        private const string FloatSetter = "?SetScalarFloatProperty@CResourceProxy@DirectComposition@@";
 
         private static readonly string[] VisualClasses = { "VisualCommon", "Visual" };
         private static readonly string[] ColorBrushClasses = { "CompositionColorBrush" };
@@ -42,6 +47,8 @@ namespace Brovan.WinFacts.Rules
             new("ColorBrushColor", ColorBrushClasses, "Color", "ColorBrush"),
             new("SurfaceBrushSourceRect", null, null, "SurfaceBrush",
                 new CallSource("?BindToSurfaceBrush@CCompositionSurface@DirectComposition@@", "?SetBufferProperty@CResourceProxy@DirectComposition@@", 16), "None"),
+            new("VisualOffsetX", null, null, "Visual", new CallSource("?SetOffsetX" + ApiVisual, FloatSetter, 0), "None"),
+            new("VisualOffsetY", null, null, "Visual", new CallSource("?SetOffsetY" + ApiVisual, FloatSetter, 0), "None"),
         };
 
         private static readonly (uint Kind, string Setter, int[] Bytes)[] Kinds =
@@ -111,17 +118,18 @@ namespace Brovan.WinFacts.Rules
         // its own size, so the source is the first 16-byte buffer.
         private static CompositionNameFact ReadCallName(VersionInputs Inputs, NameRule Rule)
         {
+            string Setter = Rule.Call.Bytes != 0 ? "Buffer" : "Float";
             if (!Inputs.Publics.NamesStartingWith(Rule.Call.Caller).Any())
-                return new CompositionNameFact(Rule.Name, Rule.KernelClass, "Buffer", AbsentId, Rule.Call.Bytes, Rule.Compare);
+                return new CompositionNameFact(Rule.Name, Rule.KernelClass, Setter, AbsentId, Rule.Call.Bytes, Rule.Compare);
 
             uint Caller = FindPrefix(Inputs, Rule.Call.Caller);
             uint Callee = FindPrefix(Inputs, Rule.Call.Callee);
             List<(ulong? Id, ulong? Bytes)> Calls = ReadCallArguments(Inputs, Caller, Callee);
-            int Index = Calls.FindIndex(Call => Call.Bytes == (ulong)Rule.Call.Bytes);
+            int Index = Rule.Call.Bytes != 0 ? Calls.FindIndex(Call => Call.Bytes == (ulong)Rule.Call.Bytes) : Calls.Count == 1 ? 0 : -1;
             if (Index < 0 || Calls[Index].Id is not ulong Id || Id >= MaxCallId)
                 throw new FactException($"{Rule.Name}: no call of {Rule.Call.Callee} with {Rule.Call.Bytes} bytes and a constant ID in {Rule.Call.Caller}");
 
-            return new CompositionNameFact(Rule.Name, Rule.KernelClass, "Buffer", (uint)Id, Rule.Call.Bytes, Rule.Compare);
+            return new CompositionNameFact(Rule.Name, Rule.KernelClass, Setter, (uint)Id, Rule.Call.Bytes, Rule.Compare);
         }
 
         private static uint FindPrefix(VersionInputs Inputs, string Prefix)
@@ -139,9 +147,11 @@ namespace Brovan.WinFacts.Rules
             ulong? Get(Register Register) => Known.TryGetValue(Register.GetFullRegister(), out ulong Value) ? Value : null;
             foreach (Instruction Instruction in Function.Instructions.OrderBy(Instruction => Instruction.IP))
             {
-                if (Instruction.FlowControl is FlowControl.Call or FlowControl.IndirectCall)
+                // A setter that only passes its argument on jumps to the callee.
+                bool ReachesCallee = Instruction.Op0Kind == OpKind.NearBranch64 && Instruction.NearBranchTarget == Inputs.Image.ImageBase + Callee;
+                if (Instruction.FlowControl is FlowControl.Call or FlowControl.IndirectCall || ReachesCallee && Instruction.FlowControl == FlowControl.UnconditionalBranch)
                 {
-                    if (Instruction.Op0Kind == OpKind.NearBranch64 && Instruction.NearBranchTarget == Inputs.Image.ImageBase + Callee)
+                    if (ReachesCallee)
                         Calls.Add((Get(Register.RDX), Get(Register.R9)));
 
                     foreach (Register Clobbered in CompositionGroup.VolatileRegisters)
