@@ -1015,7 +1015,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             }
 
             if (Change.Then != null)
-                return ContinueShowWindow(Instance, Change.Then);
+                return Change.Then.Resume(Instance, ref Result);
 
             return Change.Batch != null && SendWindowPositions(Instance, Change.Batch, Change.Next);
         }
@@ -1081,6 +1081,8 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             bool WasVisible = Window.Visible;
             int OldZOrder = Instance.WinHelper.GetZOrderIndex(Window);
             GetClientRect(Instance, Window, out int OldClientX, out int OldClientY, out int OldClientWidth, out int OldClientHeight);
+            if (Window.Minimized)
+                OldClientWidth = OldClientHeight = 0;
             if (Change.HasOldClient)
             {
                 OldClientX = Change.OldClientX;
@@ -1123,6 +1125,8 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 Flags |= SwpNoZOrder;
 
             GetClientRect(Instance, Window, out int ClientX, out int ClientY, out int ClientWidth, out int ClientHeight);
+            if (Window.Minimized)
+                ClientWidth = ClientHeight = 0;
             if (ClientX != OldClientX || ClientY != OldClientY)
                 Flags &= ~SwpNoClientMove;
             if (ClientWidth != OldClientWidth || ClientHeight != OldClientHeight)
@@ -1211,6 +1215,102 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 return false;
 
             return EnterWindowProc(Instance, Callback, ArgumentBuffer, Window, WM_NCCALCSIZE, 0, Creation.CalculatedClient, Creation);
+        }
+
+        private const uint WM_GETMINMAXINFO = 0x0024;
+
+        // MINMAXINFO is five points: the minimized size, the maximized size and place, and the two track sizes.
+        private const int MinMaxInfoSize = 40;
+        private const int MinMaxMaximum = 8;
+
+        // NT: the borders of a maximized child lie outside the client area of its parent.
+        internal static GdiClipRect GetMaximizedPlace(BinaryEmulator Instance, WinWindow Window)
+        {
+            GetClientSize(Instance, Instance.WinHelper.GetWindow(Window.ParentHwnd), out int Width, out int Height);
+            GetOuterFrame(Instance, Window, out int Border, out _);
+            return new GdiClipRect { Left = -Border, Top = -Border, Right = Width + Border, Bottom = Height + Border };
+        }
+
+        // NT: xxxInitSendValidateMinMaxInfoEx.
+        internal static bool SendMinMaxInfo(BinaryEmulator Instance, WinWindow Window, in GdiClipRect Maximum, out ulong Address, WinCallbackContinuation Then)
+        {
+            Address = 0;
+            if (!IsOwnedByCurrentThread(Instance, Window) || !TryBeginWindowProcCallback(Instance, Window.WndProc, out ulong Callback, out ulong ArgumentBuffer))
+                return false;
+
+            uint Dpi = Win32kDpi.GetDpi(Window.DpiContext);
+            uint SystemDpi = HostDisplayMetrics.SystemDpi;
+            GetOuterFrame(Instance, Window, out int Border, out int Caption);
+            bool Titled = Caption != 0 && (Window.ExStyle & WindowExStyleToolWindow) == 0;
+            int Around = WinSysHelper.ScaleDpiMetric(WinSysHelper.DpiMetricPaddedBorder, Dpi) + 2;
+            GdiClipRect Screen = Win32kDpi.GetScreenRect(Window.DpiContext);
+
+            Span<int> Info = stackalloc int[MinMaxInfoSize / sizeof(int)]
+            {
+                WinSysHelper.MinimizedWidth(SystemDpi),
+                WinSysHelper.MinimizedHeight(SystemDpi),
+                Maximum.Right - Maximum.Left,
+                Maximum.Bottom - Maximum.Top,
+                Maximum.Left,
+                Maximum.Top,
+                Titled ? WinSysHelper.ScaleDpiMetric(WinSysHelper.DpiMetricMinimumWidth, Dpi) : Math.Max(2 * Border, 2),
+                Titled ? WinSysHelper.ScaleDpiMetric(WinSysHelper.DpiMetricMinimumHeight, Dpi) : Math.Max(2 * Border, 2),
+                Screen.Right - Screen.Left + 2 * (WinSysHelper.ScaleDpiMetric(WinSysHelper.DpiMetricFrameWidth, Dpi) + Around),
+                Screen.Bottom - Screen.Top + 2 * (WinSysHelper.ScaleDpiMetric(WinSysHelper.DpiMetricFrameHeight, Dpi) + Around),
+            };
+            ulong Parameters = ArgumentBuffer + WindowProcArgumentHeaderSize;
+            if (!Instance.WriteMemory(Parameters, MemoryMarshal.AsBytes(Info)))
+                return false;
+
+            Address = Parameters;
+            return EnterWindowProc(Instance, Callback, ArgumentBuffer, Window, WM_GETMINMAXINFO, 0, Parameters, Then);
+        }
+
+        internal static void ReadMaximizedPlace(BinaryEmulator Instance, ulong Address, ref GdiClipRect Maximum)
+        {
+            // The size comes first.
+            if (TryReadGuestRect(Instance, Address + MinMaxMaximum, out GdiClipRect Asked))
+                Maximum = MakeRect(Asked.Right, Asked.Bottom, (uint)Math.Max(Asked.Left, 0), (uint)Math.Max(Asked.Top, 0));
+        }
+
+        // NT: ParkIcon. The minimized windows stand in rows from the lower left corner of the parent.
+        internal static GdiClipRect FindMinimizedPlace(BinaryEmulator Instance, WinWindow Window)
+        {
+            const int MaxPlaces = 5000;
+
+            WinWindow Parent = Instance.WinHelper.GetWindow(Window.ParentHwnd);
+            GetClientSize(Instance, Parent, out int ParentWidth, out int ParentHeight);
+            int Width = WinSysHelper.MinimizedWidth(HostDisplayMetrics.SystemDpi);
+            int Height = WinSysHelper.MinimizedHeight(HostDisplayMetrics.SystemDpi);
+            int Columns = Math.Max(ParentWidth / Width, 1);
+
+            GdiClipRect Place = default;
+            for (int Index = 0; Index < MaxPlaces; Index++)
+            {
+                Place = MakeRect(Index % Columns * Width, ParentHeight - Height * (Index / Columns + 1), (uint)Width, (uint)Height);
+                if (!IsPlaceTaken(Instance, Parent, Window, Place))
+                    break;
+            }
+
+            return Place;
+        }
+
+        private static bool IsPlaceTaken(BinaryEmulator Instance, WinWindow Parent, WinWindow Except, in GdiClipRect Place)
+        {
+            if (Parent == null)
+                return false;
+
+            foreach (ulong Hwnd in Parent.Children)
+            {
+                WinWindow Sibling = Instance.WinHelper.GetWindow(Hwnd);
+                if (Sibling is { Visible: true, Minimized: true } && Sibling != Except
+                    && !IsEmpty(Intersect(MakeRect(Sibling.X, Sibling.Y, Sibling.Width, Sibling.Height), Place)))
+                {
+                    return true;
+                }
+            }
+
+            return false;
         }
 
         private static void TakeCalculatedClient(BinaryEmulator Instance, WinWindow Window, WinWindowPosChange Change)
@@ -11448,6 +11548,15 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
         // NT: DWM marks a top-level window redirected while it is shown, with or without a redirection bitmap.
         internal static bool IsRedirected(WinWindow TopLevel) => TopLevel.Visible;
+
+        internal static bool IsInTree(BinaryEmulator Instance, WinWindow Root, ulong Hwnd)
+        {
+            WinWindow Window = Instance.WinHelper.GetWindow(Hwnd);
+            for (int Depth = 0; Window != null && Window != Root && Depth < MaxWindowTreeDepth; Depth++)
+                Window = Window.ParentHwnd != 0 ? Instance.WinHelper.GetWindow(Window.ParentHwnd) : null;
+
+            return Window == Root;
+        }
 
         internal static bool IsWindowShown(BinaryEmulator Instance, WinWindow Window)
         {

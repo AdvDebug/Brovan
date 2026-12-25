@@ -3817,7 +3817,10 @@ namespace Brovan.Core.Emulation.OS.Windows
         internal const int DpiMetricCaptionHeight = 13;
         internal const int DpiMetricFrameWidth = 14;
         internal const int DpiMetricFrameHeight = 15;
+        internal const int DpiMetricMinimumWidth = 16;
+        internal const int DpiMetricMinimumHeight = 17;
         internal const int DpiMetricMenuHeight = 26;
+        internal const int DpiMetricPaddedBorder = 29;
         private const ulong UserServerInfoKeyStateGenerationOffset = 0x1B48;
         private const ulong UserServerInfoAsyncKeyStateGenerationOffset = 0x1B4C;
         private const ulong UserServerInfoPreferencesOffset = 0x1B5C;
@@ -6305,8 +6308,22 @@ namespace Brovan.Core.Emulation.OS.Windows
                     case WinWindowCreationStep.State:
                         bool Minimized = (Creation.Style & Win32kHelper.WindowStyleMinimize) != 0;
                         bool Maximized = (Creation.Style & Win32kHelper.WindowStyleMaximize) != 0;
-                        if (Minimized || Maximized)
+                        if (!Minimized && !Maximized)
+                            break;
+
+                        if (Window.ParentHwnd == 0)
+                        {
                             Win32kHelper.SetShowState(Window, Minimized, Maximized);
+                            break;
+                        }
+
+                        Window.Style &= ~(Win32kHelper.WindowStyleMinimize | Win32kHelper.WindowStyleMaximize);
+                        MaterializeUserWindow(Window);
+                        if (new MinMaximize(Window.Hwnd, Minimized ? NtUserShowWindow.SW_SHOWMINNOACTIVE : NtUserShowWindow.SW_SHOWMAXIMIZED, Creation.Hwnd)
+                            { KeepsHidden = true, NoActivate = true, Then = Creation }.Run(Emulator))
+                        {
+                            return true;
+                        }
                         break;
 
                     case WinWindowCreationStep.ParentNotify:
@@ -8391,7 +8408,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             foreach ((int Index, int Value) in UserFixedSystemMetrics)
                 BinaryPrimitives.WriteInt32LittleEndian(Metrics.Slice(Index * 4), Value);
 
-            int CxMinimized = ScaleMetric(MinimizedWidth96, SystemDpi) + MinimizedExtra;
+            int CxMinimized = MinimizedWidth(SystemDpi);
             int CyMinimized = MinimizedHeight(SystemDpi);
             BinaryPrimitives.WriteInt32LittleEndian(Metrics.Slice(SmCxMinimized * 4), CxMinimized);
             BinaryPrimitives.WriteInt32LittleEndian(Metrics.Slice(SmCyMinimized * 4), CyMinimized);
@@ -8410,6 +8427,8 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             Emulator._emulator.WriteMemory(ServerInfo + UserServerInfoDpiMetricsOffset, Cache);
         }
+
+        internal static int MinimizedWidth(uint Dpi) => ScaleMetric(MinimizedWidth96, Dpi) + MinimizedExtra;
 
         internal static int MinimizedHeight(uint Dpi) => ScaleDpiMetric(DpiMetricCaptionHeight, Dpi) + MinimizedExtra;
 

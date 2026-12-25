@@ -1053,7 +1053,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         public ulong Result = 1;
 
         // Goes on after the last message of the change.
-        internal WinWindowShow Then;
+        internal WinCallbackContinuation Then;
         // NT keeps rcClient until the frame is recalculated, so a style change compares against the client it had before.
         public bool HasOldClient;
         public int OldClientX;

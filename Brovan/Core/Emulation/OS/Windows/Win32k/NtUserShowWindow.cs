@@ -6,16 +6,16 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
     {
         private const uint SW_HIDE = 0;
         private const uint SW_SHOWNORMAL = 1;
-        private const uint SW_SHOWMINIMIZED = 2;
+        internal const uint SW_SHOWMINIMIZED = 2;
         internal const uint SW_SHOWMAXIMIZED = 3;
-        private const uint SW_SHOWNOACTIVATE = 4;
+        internal const uint SW_SHOWNOACTIVATE = 4;
         internal const uint SW_SHOW = 5;
         internal const uint SW_MINIMIZE = 6;
-        private const uint SW_SHOWMINNOACTIVE = 7;
+        internal const uint SW_SHOWMINNOACTIVE = 7;
         private const uint SW_SHOWNA = 8;
         internal const uint SW_RESTORE = 9;
         private const uint SW_SHOWDEFAULT = 10;
-        private const uint SW_FORCEMINIMIZE = 11;
+        internal const uint SW_FORCEMINIMIZE = 11;
 
         public NTSTATUS Handle(BinaryEmulator Instance)
         {
@@ -58,6 +58,9 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 || (Normal && (Command == SW_SHOWNORMAL || Command == SW_SHOWNOACTIVATE || Command == SW_RESTORE || Command == SW_SHOWDEFAULT));
             if (KeepsState && Win32kHelper.IsOwnedByCurrentThread(Instance, Window))
                 return ShowByPosition(Instance, Window, Command, Result);
+
+            if (!KeepsState && Window.ParentHwnd != 0 && Win32kHelper.IsOwnedByCurrentThread(Instance, Window))
+                return new MinMaximize(Window.Hwnd, Command, Result).Run(Instance);
 
             if (!Asked && !KeepsState && Instance.WinHelper.Hooks.Ask(WindowHooks.HcbtMinMax, Window.Hwnd, Command, new WinHookedShow(Window.Hwnd, Command, Result)))
                 return true;
