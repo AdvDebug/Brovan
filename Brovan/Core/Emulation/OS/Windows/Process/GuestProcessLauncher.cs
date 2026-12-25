@@ -258,7 +258,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                     if (Carried)
                         HandleTransfer.WriteSharedEvent(Writer, Pair.Key, Pair.Value, Event, Key, Ticket);
                     else
-                        WriteEventUncarried(Instance, Writer, Pair.Key, Pair.Value, Event, IsListed(HandleList, Pair.Key));
+                        WriteEventUncarried(Instance, Writer, Pair.Key, Pair.Value, Event, InheritHandles);
 
                     if (++Count > MaxEntries || Buffer.Length > MaxFileBytes)
                         break;
@@ -312,15 +312,12 @@ namespace Brovan.Core.Emulation.OS.Windows
             return Buffer.ToArray();
         }
 
-        // TrySelect sorted the list.
-        private static bool IsListed(ArraySegment<ulong> HandleList, ulong Handle) => HandleList.Array != null && HandleList.AsSpan().BinarySearch(Handle) >= 0;
-
-        private static void WriteEventUncarried(BinaryEmulator Instance, BinaryWriter Writer, ulong Handle, HandleEntry Entry, WinEvent Event, bool Listed)
+        private static void WriteEventUncarried(BinaryEmulator Instance, BinaryWriter Writer, ulong Handle, HandleEntry Entry, WinEvent Event, bool Inherited)
         {
             if ((Instance.Settings.Flags & LogFlags.Issues) != 0)
             {
                 string Reason = Event.IsNamed ? "has a name"
-                    : !Listed ? "is not in a handle list of the launch"
+                    : !Inherited ? "is a standard handle of a launch that inherits nothing"
                     : Event.EverUsedLocally ? "was used in this process"
                     : "got no ticket from the home";
                 Instance.TriggerEventMessage($"[-] Event handle 0x{Handle:X} {Reason}, so the new process gets a reserved value for it.", LogFlags.Issues);
@@ -333,13 +330,19 @@ namespace Brovan.Core.Emulation.OS.Windows
         internal static bool TrySelectObjects(BinaryEmulator Instance, ulong ProcessParameters, bool InheritHandles, ArraySegment<ulong> HandleList,
             uint StdHandleState, List<IHandleObject> Objects)
         {
-            // Only a handle the launch names in its handle list is shared, so bulk inheritance leaves the creator's objects local.
-            if (HandleList.Array == null)
+            if (HandleList.Array == null && !InheritHandles)
                 return true;
 
             Dictionary<ulong, HandleEntry> Chosen = new Dictionary<ulong, HandleEntry>();
             if (!TrySelect(Instance, ProcessParameters, InheritHandles, HandleList, StdHandleState, new ulong[3], Chosen))
                 return false;
+
+            if (HandleList.Array == null)
+            {
+                foreach (HandleEntry Entry in Chosen.Values)
+                    Objects.Add(Entry.Object);
+                return true;
+            }
 
             foreach (ulong Value in HandleList)
             {
