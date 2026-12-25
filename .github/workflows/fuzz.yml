@@ -65,7 +65,7 @@ jobs:
           LIBFUZZER_DOTNET_COMMIT: bd39d4e88d715ab460a929943645be2a186cde52
           LIBFUZZER_DOTNET_SHA256: 90f019e2e9ad3a0b93c7ecc2c5afb2fbfc8b5aab6aac51c7e0d349ec79354f36
         run: |
-          curl -fsSLo libfuzzer-dotnet.cc \
+          curl -fsSL --retry 5 --retry-all-errors -o libfuzzer-dotnet.cc \
             "https://raw.githubusercontent.com/Metalnem/libfuzzer-dotnet/$LIBFUZZER_DOTNET_COMMIT/libfuzzer-dotnet.cc"
           echo "$LIBFUZZER_DOTNET_SHA256  libfuzzer-dotnet.cc" | sha256sum -c -
           clang -O2 -fsanitize=fuzzer libfuzzer-dotnet.cc -o libfuzzer-dotnet
@@ -126,6 +126,15 @@ jobs:
 
           # The RSS limit covers the driver process. MemoryGuard covers the harness. The repository
           # is public and libFuzzer prints crash inputs, so its output goes only to the encrypted report.
+          # GitHub drops a runner that has no memory left. In this group the kernel ends the process that took it.
+          sudo -E systemd-run --scope --quiet --uid="$(id -u)" --gid="$(id -g)" \
+            -p MemoryMax=75% -p MemorySwapMax=0 -p OOMPolicy=continue bash -c '
+              "$@"
+              status=$?
+              group=/sys/fs/cgroup$(cut -d: -f3- /proc/self/cgroup)
+              echo "OOM_KILLS=$(awk "/^oom_kill /{print \$2}" "$group/memory.events")" >> "$GITHUB_ENV"
+              echo "PEAK_MB=$(( $(cat "$group/memory.peak") >> 20 ))" >> "$GITHUB_ENV"
+              exit $status' _ \
           ./libfuzzer-dotnet \
             --target_path=fuzzbin/Brovan.Fuzz \
             --target_arg="libfuzzer:${{ matrix.target }}" \
@@ -180,6 +189,7 @@ jobs:
           messages() { sed -n "/^\[frame\] $2 sent\$/,/^\[frame\] $2 [^s]/p" "$1" | grep -ac '^\[validation\]'; }
           # Report only inputs that crash or hang on their own. The validation layer can crash on input the driver rejects.
           all=(crashes/*)
+          echo "INPUTS_SAVED=${#all[@]}" >> "$GITHUB_ENV"
           for f in "${all[@]}"; do
             timeout $(( FUZZ_TIMEOUT * 3 )) dotnet "$OUT/Brovan.Fuzz.dll" replay ${{ matrix.target }} "$f" > first.txt 2>&1
             rc=$?
@@ -205,6 +215,7 @@ jobs:
             echo "- crashes only the validation layer has: $(ls crashes-layer | wc -l)"
             echo "- valid calls that only lavapipe fails: $(ls crashes-driver | wc -l)"
             echo "- crashes that do not reproduce alone: $(ls crashes-flaky | wc -l)"
+            echo "- peak memory ${PEAK_MB:-unknown} MB, processes ended at the limit: ${OOM_KILLS:-unknown}"
           } | tee -a "$GITHUB_STEP_SUMMARY"
           # Set FOUND outside the pipeline subshell.
           found=(crashes/*)
@@ -254,8 +265,8 @@ jobs:
 
       - name: Fail the job if the fuzzer crashed or died
         # FUZZ_STATUS is unset when the Fuzz step never ran. An earlier failure already fails
-        # the job on its own.
-        if: always() && (env.CRASHES_FOUND == '1' || (env.FUZZ_STATUS != '' && env.FUZZ_STATUS != '0'))
+        # the job on its own. libFuzzer exits with the status of its last worker, so a status counts only without inputs.
+        if: always() && (env.CRASHES_FOUND == '1' || (env.FUZZ_STATUS != '' && env.FUZZ_STATUS != '0' && env.INPUTS_SAVED == '0'))
         run: |
           if [ "${CRASHES_FOUND:-0}" = "1" ]; then
             echo "::error::the ${{ matrix.target }} target crashed; see the encrypted report"
