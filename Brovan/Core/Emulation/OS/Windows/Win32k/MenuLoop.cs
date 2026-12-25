@@ -239,6 +239,16 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 Loop.Inside = false;
         }
 
+        // For a press on another program that takes no activation from this one. NT: xxxDeactivate tells the capture first.
+        internal static void EndAll(BinaryEmulator Instance)
+        {
+            foreach (EmulatedThread Thread in Instance.Threads.Values)
+            {
+                if (Of(Thread) is { } Loop)
+                    Win32kHelper.PostNotification(Instance, Loop.Notify, Win32kHelper.WM_CANCELMODE, 0, 0, WithoutSender: true);
+            }
+        }
+
         // NT: QF_ACTIVATIONCHANGE ends a menu, also when it is the window of the menu that becomes active.
         private bool Runs => Inside && !Root.Gone && Activation == Instance.WinHelper.ActivationChanges;
 

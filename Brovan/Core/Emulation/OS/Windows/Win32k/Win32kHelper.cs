@@ -9160,6 +9160,12 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             if (Event.ScreenPoint && !TryRouteScreenPointer(Instance, in Event, ref Root))
                 return;
 
+            if (Message == HostEventQueue.PressElsewhere)
+            {
+                MenuLoop.EndAll(Instance);
+                return;
+            }
+
             if (Message == HostEventQueue.PointerLeft)
             {
                 State.Track.PointerLeft(Instance, Root);

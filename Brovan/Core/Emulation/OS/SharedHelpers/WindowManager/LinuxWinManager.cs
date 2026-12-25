@@ -192,6 +192,7 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
 
         public const int GenericEvent = 35;
         public const int XIAllMasterDevices = 1;
+        public const int XI_RawButtonPress = 15;
         public const int XI_RawMotion = 17;
 
         [LibraryImport("libX11.so.6", StringMarshalling = StringMarshalling.Utf8)]
@@ -238,6 +239,7 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
         public struct XIRawEvent
         {
             [FieldOffset(36)] public int EventType;
+            [FieldOffset(56)] public int Detail;
             [FieldOffset(64)] public int ValuatorMaskLength;
             [FieldOffset(72)] public IntPtr ValuatorMask;
             [FieldOffset(88)] public IntPtr RawValues;
@@ -879,6 +881,7 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                 Mask[1] = 0;
                 Mask[2] = 0;
                 Mask[X11.XI_RawMotion >> 3] |= (byte)(1 << (X11.XI_RawMotion & 7));
+                Mask[X11.XI_RawButtonPress >> 3] |= (byte)(1 << (X11.XI_RawButtonPress & 7));
 
                 X11.XIEventMask Selection = new()
                 {
@@ -903,13 +906,33 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
             HostEventQueue.RawMouseAvailable = true;
         }
 
-        private unsafe void TranslateRawMotion(ref X11.XEvent nativeEvent)
+        private bool IsPointerOverOwnWindow()
+        {
+            IntPtr window = X11.XRootWindow(_xDisplay, _screen);
+            while (X11.XQueryPointer(_xDisplay, window, out _, out IntPtr child, out _, out _, out _, out _, out _) != 0 && child != IntPtr.Zero)
+            {
+                if (_windows.ContainsKey(child) || _topLevels.ContainsKey(child))
+                    return true;
+
+                window = child;
+            }
+
+            return false;
+        }
+
+        private unsafe void TranslateRawInput(ref X11.XEvent nativeEvent)
         {
             ref X11.XGenericEventCookie Cookie = ref Unsafe.As<X11.XEvent, X11.XGenericEventCookie>(ref nativeEvent);
             if (Cookie.Extension != _xiOpcode || X11.XGetEventData(_xDisplay, ref Cookie) == 0)
                 return;
 
-            if (Cookie.EventType == X11.XI_RawMotion && Cookie.Data != IntPtr.Zero)
+            const int LastButton = 3;
+            if (Cookie.EventType == X11.XI_RawButtonPress && Cookie.Data != IntPtr.Zero)
+            {
+                if (((X11.XIRawEvent*)Cookie.Data)->Detail <= LastButton && !IsPointerOverOwnWindow())
+                    HostEventQueue.Enqueue(HostEventQueue.PressElsewhere, 0, 0, 0);
+            }
+            else if (Cookie.EventType == X11.XI_RawMotion && Cookie.Data != IntPtr.Zero)
             {
                 X11.XIRawEvent* Raw = (X11.XIRawEvent*)Cookie.Data;
                 byte* Mask = (byte*)Raw->ValuatorMask;
@@ -1090,7 +1113,7 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
             {
                 case X11.GenericEvent:
                     if (_xiOpcode >= 0)
-                        TranslateRawMotion(ref nativeEvent);
+                        TranslateRawInput(ref nativeEvent);
 
                     return;
 

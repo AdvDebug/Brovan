@@ -64,6 +64,9 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
 
         internal const uint PointerLeft = 0x10000002;
 
+        // A button went down over no window of the guest, and the host may leave the focus where it is.
+        internal const uint PressElsewhere = 0x10000003;
+
         internal static bool RawMouseAvailable;
 
         // NT makes no raw input before a program registers for it (RawInputRequestedForMouse).
