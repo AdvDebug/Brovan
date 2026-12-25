@@ -78,7 +78,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                         Block[Index] = (Block[Index] | Opaque) & ~Mask[Index];
 
                     Handed = true;
-                    Drawn = Win32kHelper.BlitOwnedBlockToDc(Instance, DestDc, X, Y, Width, Height, Pixels, Pooled, SourceWidth, SourceHeight, Win32kHelper.SrcCopyRop,
+                    Drawn = Win32kHelper.BlitOwnedBlockToDcPixels(Instance, DestDc, X, Y, Width, Height, Pixels, Pooled, SourceWidth, SourceHeight, Win32kHelper.SrcCopyRop,
                         PerPixelAlpha);
                 }
                 else

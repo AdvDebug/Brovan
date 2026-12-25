@@ -17,7 +17,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             if (Win32kHelper.IsDcAreaVisible(Instance, Hdc, X, Y, unchecked(X + 1), unchecked(Y + 1)))
             {
                 uint Nearest = Win32kHelper.GetNearestColor(Instance, Hdc, Color);
-                if (Win32kHelper.PatBltDcColor(Instance, Hdc, X, Y, 1, 1, Win32kHelper.PatCopy, Nearest))
+                if (Win32kHelper.PatBltDcPixels(Instance, Hdc, X, Y, 1, 1, Win32kHelper.PatCopy, Nearest))
                     Drawn = Nearest;
             }
 

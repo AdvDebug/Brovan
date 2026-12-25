@@ -154,7 +154,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 int Top = Math.Max(Rect.Top, Bounds.Top);
                 int Right = Math.Min(Rect.Right, Bounds.Right);
                 int Bottom = Math.Min(Rect.Bottom, Bounds.Bottom);
-                return Left >= Right || Top >= Bottom || PatBltDcColor(Instance, Hdc, Left, Top, Right - Left, Bottom - Top, Rop, Color);
+                return Left >= Right || Top >= Bottom || PatBltDcPixels(Instance, Hdc, Left, Top, Right - Left, Bottom - Top, Rop, Color);
             }
 
             private RegionPath Widen(scoped in ShapeFigures Figures, List<PathSegment> Trace)

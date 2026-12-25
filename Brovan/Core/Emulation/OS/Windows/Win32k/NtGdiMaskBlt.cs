@@ -71,7 +71,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
                 if (!Masked)
                 {
-                    Rendered = Win32kHelper.BlitBlockToDc(Instance, DestDc, X, Y, Width, Height, Source, Width, Height, ForegroundRop);
+                    Rendered = Win32kHelper.BlitBlockToDcPixels(Instance, DestDc, X, Y, Width, Height, Source, Width, Height, ForegroundRop);
                 }
                 else
                 {
@@ -107,14 +107,14 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 if (Win32kHelper.TryReadDcBlock(Instance, DestDc, X, Y, Width, Height, Destination))
                 {
                     ShapeRows.ApplyMaskedRop(Foreground, Background, Pattern, MaskBlock, Destination, Source);
-                    return Win32kHelper.BlitBlockToDc(Instance, DestDc, X, Y, Width, Height, Source, Width, Height, Win32kHelper.SrcCopyRop);
+                    return Win32kHelper.BlitBlockToDcPixels(Instance, DestDc, X, Y, Width, Height, Source, Width, Height, Win32kHelper.SrcCopyRop);
                 }
 
                 if ((ReadsDestination(Foreground) && MaskBlock.ContainsAnyExcept(0u)) || (ReadsDestination(Background) && MaskBlock.Contains(0u)))
                     return false;
 
                 ShapeRows.ApplyMaskedRopOverBlack(Foreground, Background, Pattern, MaskBlock, Source);
-                return Win32kHelper.BlitBlockToDc(Instance, DestDc, X, Y, Width, Height, Source, Width, Height, Win32kHelper.SrcCopyRop,
+                return Win32kHelper.BlitBlockToDcPixels(Instance, DestDc, X, Y, Width, Height, Source, Width, Height, Win32kHelper.SrcCopyRop,
                     Win32kHelper.PremultipliedSourceOver);
             }
             finally

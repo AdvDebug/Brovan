@@ -3218,7 +3218,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
         internal static bool FillDcRect(BinaryEmulator Instance, ulong Hdc, in GdiClipRect Rect, uint ColorRef)
         {
-            return IsEmpty(Rect) || PatBltDcColor(Instance, Hdc, Rect.Left, Rect.Top, Rect.Right - Rect.Left, Rect.Bottom - Rect.Top, PatCopy, ColorRef);
+            return IsEmpty(Rect) || PatBltDcPixels(Instance, Hdc, Rect.Left, Rect.Top, Rect.Right - Rect.Left, Rect.Bottom - Rect.Top, PatCopy, ColorRef);
         }
 
         private static void IntersectClipInto(List<GdiClipRect> Target, GdiClipRect[] Clip, in GdiClipRect Bounds)
@@ -4404,10 +4404,10 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             if (DrawsNothing(Pattern, Rop))
                 return true;
 
-            return PatBltDcColor(Instance, Hdc, X, Y, Width, Height, Rop, Pattern.ColorRef);
+            return PatBltDcPixels(Instance, Hdc, X, Y, Width, Height, Rop, Pattern.ColorRef);
         }
 
-        internal static bool PatBltDcColor(BinaryEmulator Instance, ulong Hdc, int X, int Y, int Width, int Height, uint Rop, uint ColorRef)
+        internal static bool PatBltDcPixels(BinaryEmulator Instance, ulong Hdc, int X, int Y, int Width, int Height, uint Rop, uint ColorRef)
         {
             ulong Hwnd = Instance.WinHelper.GetHwndFromDc(Hdc);
             if (Hwnd != 0)
@@ -5207,20 +5207,20 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             }
         }
 
-        internal static bool BlitBlockToDc(BinaryEmulator Instance, ulong Hdc, int X, int Y, int Width, int Height,
+        internal static bool BlitBlockToDcPixels(BinaryEmulator Instance, ulong Hdc, int X, int Y, int Width, int Height,
             ReadOnlySpan<uint> Source, int SourceWidth, int SourceHeight, uint Rop, uint? Blend = null)
         {
-            return BlitBlockToDc(Instance, Hdc, X, Y, Width, Height, Source, null, false, SourceWidth, SourceHeight, Rop, Blend, false, out _);
+            return BlitBlockToDcPixels(Instance, Hdc, X, Y, Width, Height, Source, null, false, SourceWidth, SourceHeight, Rop, Blend, false, out _);
         }
 
         // Takes ownership of Owned, which comes from RentGuiPixels.
-        internal static bool BlitOwnedBlockToDc(BinaryEmulator Instance, ulong Hdc, int X, int Y, int Width, int Height,
+        internal static bool BlitOwnedBlockToDcPixels(BinaryEmulator Instance, ulong Hdc, int X, int Y, int Width, int Height,
             uint[] Owned, bool Pooled, int SourceWidth, int SourceHeight, uint Rop, uint? Blend = null)
         {
             bool Taken = false;
             try
             {
-                return BlitBlockToDc(Instance, Hdc, X, Y, Width, Height, Owned, Owned, Pooled, SourceWidth, SourceHeight, Rop, Blend, false, out Taken);
+                return BlitBlockToDcPixels(Instance, Hdc, X, Y, Width, Height, Owned, Owned, Pooled, SourceWidth, SourceHeight, Rop, Blend, false, out Taken);
             }
             finally
             {
@@ -5383,8 +5383,8 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             for (int Index = 0; Index < Pixels.Length; Index++)
                 Pixels[Index] &= Kept & ~Mask[Index];
 
-            return BlitBlockToDc(Instance, Hdc, X, Y, Width, Height, Mask, null, false, SourceWidth, SourceHeight, SourceAndRop, null, Stored, out _)
-                && BlitBlockToDc(Instance, Hdc, X, Y, Width, Height, Pixels, null, false, SourceWidth, SourceHeight, SourcePaintRop, null, Stored, out _);
+            return BlitBlockToDcPixels(Instance, Hdc, X, Y, Width, Height, Mask, null, false, SourceWidth, SourceHeight, SourceAndRop, null, Stored, out _)
+                && BlitBlockToDcPixels(Instance, Hdc, X, Y, Width, Height, Pixels, null, false, SourceWidth, SourceHeight, SourcePaintRop, null, Stored, out _);
         }
 
         internal static bool IsPaintingBrush(BinaryEmulator Instance, ulong Handle)
@@ -5489,10 +5489,10 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 return TryBlitBlockIntoBitmap(Instance, Target, X, Y, Width, Height, Block, BlockWidth, BlockHeight, Rop, 0, null, null, Stored);
 
             if (!ForWindow)
-                return BlitBlockToDc(Instance, Hdc, X, Y, Width, Height, Block, null, false, BlockWidth, BlockHeight, Rop, null, Stored, out _);
+                return BlitBlockToDcPixels(Instance, Hdc, X, Y, Width, Height, Block, null, false, BlockWidth, BlockHeight, Rop, null, Stored, out _);
 
             Handed = true;
-            return BlitOwnedBlockToDc(Instance, Hdc, X, Y, Width, Height, Pixels, Pooled, BlockWidth, BlockHeight, Rop);
+            return BlitOwnedBlockToDcPixels(Instance, Hdc, X, Y, Width, Height, Pixels, Pooled, BlockWidth, BlockHeight, Rop);
         }
 
         private static GdiClipRect GetTargetExtent(BinaryEmulator Instance, ulong Hdc, in Win32kBitmap Target)
@@ -5611,7 +5611,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         }
 
         // With Owned set, Source is its pixels. Taken says the window's queue has them.
-        private static bool BlitBlockToDc(BinaryEmulator Instance, ulong Hdc, int X, int Y, int Width, int Height,
+        private static bool BlitBlockToDcPixels(BinaryEmulator Instance, ulong Hdc, int X, int Y, int Width, int Height,
             ReadOnlySpan<uint> Source, uint[] Owned, bool Pooled, int SourceWidth, int SourceHeight, uint Rop, uint? Blend, bool Stored, out bool Taken)
         {
             Taken = false;
@@ -9424,10 +9424,10 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
             uint Near = Instance.WinHelper.GetSystemColor(TopLeft);
             uint Far = Instance.WinHelper.GetSystemColor(BottomRight);
-            PatBltDcColor(Instance, Hdc, Rect.Left, Rect.Top, Width, 1, PatCopy, Near);
-            PatBltDcColor(Instance, Hdc, Rect.Left, Rect.Top, 1, Height, PatCopy, Near);
-            PatBltDcColor(Instance, Hdc, Rect.Left, Rect.Bottom - 1, Width, 1, PatCopy, Far);
-            PatBltDcColor(Instance, Hdc, Rect.Right - 1, Rect.Top, 1, Height, PatCopy, Far);
+            PatBltDcPixels(Instance, Hdc, Rect.Left, Rect.Top, Width, 1, PatCopy, Near);
+            PatBltDcPixels(Instance, Hdc, Rect.Left, Rect.Top, 1, Height, PatCopy, Near);
+            PatBltDcPixels(Instance, Hdc, Rect.Left, Rect.Bottom - 1, Width, 1, PatCopy, Far);
+            PatBltDcPixels(Instance, Hdc, Rect.Right - 1, Rect.Top, 1, Height, PatCopy, Far);
             Rect = new GdiClipRect { Left = Rect.Left + 1, Top = Rect.Top + 1, Right = Rect.Right - 1, Bottom = Rect.Bottom - 1 };
         }
 
@@ -9785,7 +9785,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
             if (!IsEmpty(Vertical) && !IsEmpty(Horizontal))
             {
-                PatBltDcColor(Instance, Hdc, Vertical.Left, Horizontal.Top, Vertical.Right - Vertical.Left, Horizontal.Bottom - Horizontal.Top,
+                PatBltDcPixels(Instance, Hdc, Vertical.Left, Horizontal.Top, Vertical.Right - Vertical.Left, Horizontal.Bottom - Horizontal.Top,
                     PatCopy, Instance.WinHelper.GetSystemColor(COLOR_BTNFACE));
             }
         }
@@ -9868,7 +9868,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             DrawFrameLine(Instance, Hdc, ref Rect, COLOR_BTNHIGHLIGHT, COLOR_BTNSHADOW);
             if (Rect.Right > Rect.Left && Rect.Bottom > Rect.Top)
             {
-                PatBltDcColor(Instance, Hdc, Rect.Left, Rect.Top, Rect.Right - Rect.Left, Rect.Bottom - Rect.Top, PatCopy,
+                PatBltDcPixels(Instance, Hdc, Rect.Left, Rect.Top, Rect.Right - Rect.Left, Rect.Bottom - Rect.Top, PatCopy,
                     Instance.WinHelper.GetSystemColor(COLOR_BTNFACE));
             }
         }
@@ -9901,9 +9901,9 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             {
                 int Half = Far ? Height - 1 - i : i;
                 if (Vertical)
-                    PatBltDcColor(Instance, Hdc, CenterX - Half, First + i, 2 * Half + 1, 1, PatCopy, Color);
+                    PatBltDcPixels(Instance, Hdc, CenterX - Half, First + i, 2 * Half + 1, 1, PatCopy, Color);
                 else
-                    PatBltDcColor(Instance, Hdc, First + i, CenterY - Half, 1, 2 * Half + 1, PatCopy, Color);
+                    PatBltDcPixels(Instance, Hdc, First + i, CenterY - Half, 1, 2 * Half + 1, PatCopy, Color);
             }
         }
 

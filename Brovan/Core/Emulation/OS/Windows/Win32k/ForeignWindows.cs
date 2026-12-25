@@ -299,7 +299,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             for (int Y = 0; Y < Height; Y++)
                 new ReadOnlySpan<uint>((uint*)Pixels.Pointer + (long)(Rect.Top + Y) * Stride + Rect.Left, Width).CopyTo(Block.AsSpan(Y * Width, Width));
 
-            Win32kHelper.BlitOwnedBlockToDc(Instance, Hdc, Rect.Left, Rect.Top, Width, Height, Block, Pooled, Width, Height, Win32kHelper.SrcCopyRop);
+            Win32kHelper.BlitOwnedBlockToDcPixels(Instance, Hdc, Rect.Left, Rect.Top, Width, Height, Block, Pooled, Width, Height, Win32kHelper.SrcCopyRop);
         }
 
         private GuestSharedMemory OpenView(in MemberIncarnation Drawer, string Location, long Bytes)

@@ -123,7 +123,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                     continue;
 
                 if (!TryTakePixels(ref PixelsLeft, StepCost + Count)
-                    || !Win32kHelper.BlitBlockToDc(Instance, Hdc, Left, Y, Count, 1, Pixels.AsSpan(0, Count), Count, 1, Win32kHelper.SrcCopyRop))
+                    || !Win32kHelper.BlitBlockToDcPixels(Instance, Hdc, Left, Y, Count, 1, Pixels.AsSpan(0, Count), Count, 1, Win32kHelper.SrcCopyRop))
                     return false;
             }
 
@@ -175,7 +175,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                     Alpha += AlphaStep;
                 }
 
-                return Win32kHelper.BlitBlockToDc(Instance, Hdc, Part.Left, Part.Top, Part.Right - Part.Left, Part.Bottom - Part.Top, Pixels,
+                return Win32kHelper.BlitBlockToDcPixels(Instance, Hdc, Part.Left, Part.Top, Part.Right - Part.Left, Part.Bottom - Part.Top, Pixels,
                     Vertical ? 1 : Count, Vertical ? Count : 1, Win32kHelper.SrcCopyRop);
             }
             finally

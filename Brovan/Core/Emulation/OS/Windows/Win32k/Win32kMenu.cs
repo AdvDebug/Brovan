@@ -953,13 +953,13 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 return Area;
 
             uint Background = Instance.WinHelper.GetSystemColor(Win32kHelper.COLOR_MENUBAR);
-            Win32kHelper.PatBltDcColor(Instance, Hdc, Rect.Left, Rect.Top, Width, BarHeight, Win32kHelper.PatCopy, Background);
+            Win32kHelper.PatBltDcPixels(Instance, Hdc, Rect.Left, Rect.Top, Width, BarHeight, Win32kHelper.PatCopy, Background);
             if (Menu.Height < Area)
             {
                 int Line = (Window.ExStyle & (Win32kHelper.WindowExStyleWindowEdge | Win32kHelper.WindowExStyleClientEdge)) == 0
                     ? Win32kHelper.COLOR_WINDOWFRAME
                     : Win32kHelper.COLOR_BTNFACE;
-                Win32kHelper.PatBltDcColor(Instance, Hdc, Rect.Left, Rect.Top + Menu.Height, Width, 1, Win32kHelper.PatCopy,
+                Win32kHelper.PatBltDcPixels(Instance, Hdc, Rect.Left, Rect.Top + Menu.Height, Width, 1, Win32kHelper.PatCopy,
                     Instance.WinHelper.GetSystemColor(Line));
             }
 

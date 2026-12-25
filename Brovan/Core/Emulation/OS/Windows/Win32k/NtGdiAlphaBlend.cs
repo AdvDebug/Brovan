@@ -80,12 +80,12 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 if (Win32kHelper.DrawsToWindow(Instance, DestDc))
                 {
                     Handed = true;
-                    Rendered = Win32kHelper.BlitOwnedBlockToDc(Instance, DestDc, X, Y, Width, Height, Pixels, Pooled, SourceWidth, SourceHeight,
+                    Rendered = Win32kHelper.BlitOwnedBlockToDcPixels(Instance, DestDc, X, Y, Width, Height, Pixels, Pooled, SourceWidth, SourceHeight,
                         Win32kHelper.SrcCopyRop, Function);
                 }
                 else
                 {
-                    Rendered = Win32kHelper.BlitBlockToDc(Instance, DestDc, X, Y, Width, Height, Block, SourceWidth, SourceHeight, Win32kHelper.SrcCopyRop, Function);
+                    Rendered = Win32kHelper.BlitBlockToDcPixels(Instance, DestDc, X, Y, Width, Height, Block, SourceWidth, SourceHeight, Win32kHelper.SrcCopyRop, Function);
                 }
             }
             finally
