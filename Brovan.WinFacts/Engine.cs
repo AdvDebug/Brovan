@@ -53,7 +53,7 @@ namespace Brovan.WinFacts
                     continue;
                 }
 
-                Group.WriteTo(Options.Root, Results);
+                Group.WriteTo(Options.Root, Group.WithStamps(Results));
                 AppendReport(Report, Group, Results);
             }
 

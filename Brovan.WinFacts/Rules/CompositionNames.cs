@@ -72,6 +72,8 @@ namespace Brovan.WinFacts.Rules
 
         protected override (PeMachine Machine, ushort Build, ushort Revision)[] RunVersions { get; } = { };
 
+        protected override (ushort Build, ushort[] Revisions)[] Stamps { get; } = { (22621, new ushort[] { 7711, 7714, 7782 }) };
+
         internal override string Extract(VersionInputs Inputs)
         {
             List<CompositionNameFact> Facts = new();
