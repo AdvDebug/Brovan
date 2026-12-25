@@ -3106,9 +3106,9 @@ namespace Brovan.Core.Emulation.OS.Windows
             STD_ERR ??= HandleManager.AddHandle(CreateStandardHandleFile(HostStreamKind.Error), StandardOutputAccess, ObjectHandleFlags.Inherit);
         }
 
-        internal static WinFile CreateConsoleObject(ConsoleObjectKind Kind)
+        internal static WinFile CreateConsoleObject(ConsoleObjectKind Kind, uint Mode = WinFile.FILE_SYNCHRONOUS_IO_NONALERT)
         {
-            if (Kind != ConsoleObjectKind.Connect)
+            if (Kind is ConsoleObjectKind.Input or ConsoleObjectKind.Output)
                 HostTerminal.Current.Attach();
 
             return new WinFile()
@@ -3118,8 +3118,10 @@ namespace Brovan.Core.Emulation.OS.Windows
                 {
                     ConsoleObjectKind.Input => "\\Device\\ConDrv\\CurrentIn",
                     ConsoleObjectKind.Output => "\\Device\\ConDrv\\CurrentOut",
+                    ConsoleObjectKind.Reference => "\\Device\\ConDrv\\Reference",
                     _ => "\\Device\\ConDrv\\Connect",
                 },
+                Mode = Mode,
                 ConsoleKind = Kind,
                 Handler = ConsoleServer.Handle
             };
@@ -4285,7 +4287,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                     InitializeProcessTimes(Process, RandomGen.Next(60 * 1000, 2 * 60 * 60 * 1000), true);
             }
 
-            ConsoleHandle = HandleManager.AddHandle(CreateConsoleObject(ConsoleObjectKind.Connect), NtCreateFile.ConsoleAccess);
+            ConsoleHandle = HandleManager.AddHandle(CreateConsoleObject(ConsoleObjectKind.Reference), NtCreateFile.ConsoleAccess);
             RegManager.LoadBootHives();
             InitializeSyntheticRegistryDefaults();
 

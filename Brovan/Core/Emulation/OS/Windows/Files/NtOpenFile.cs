@@ -29,6 +29,10 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             bool Inherit = (Attributes & WinSysHelper.OBJ_INHERIT) != 0;
 
+            ConsoleOpen Console = new ConsoleOpen(FileHandlePtr, IoStatusBlockPtr, (AccessMask)(uint)DesiredAccess, AttributesRoot, ShareAccess, OpenOptions, Inherit);
+            if (ConsoleDriver.TryOpen(Instance, in Console, ObjectName, FullName, out NTSTATUS ConsoleStatus))
+                return ConsoleStatus;
+
             if (NtCreateFile.TryOpenPipeRelative(Instance, FileHandlePtr, IoStatusBlockPtr, (AccessMask)(uint)DesiredAccess, AttributesRoot, ObjectName, OpenOptions, Inherit, out NTSTATUS PipeStatus))
                 return PipeStatus;
 

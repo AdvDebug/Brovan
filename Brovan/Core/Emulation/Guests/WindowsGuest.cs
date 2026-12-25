@@ -2652,7 +2652,8 @@ namespace Brovan.Core.Emulation.Guests
         /// </summary>
         private void EnsureDirectBlobStandardHandles()
         {
-            WinHelper.ConsoleHandle ??= WinHelper.HandleManager.AddHandle(WinSysHelper.CreateConsoleObject(ConsoleObjectKind.Connect), NtCreateFile.ConsoleAccess);
+            // The start of kernelbase that would connect does not run here.
+            WinHelper.ConsoleHandle = WinHelper.HandleManager.AddHandle(WinSysHelper.CreateConsoleObject(ConsoleObjectKind.Connect), NtCreateFile.ConsoleAccess);
             WinHelper.AddConsoleStandardHandles();
         }
 

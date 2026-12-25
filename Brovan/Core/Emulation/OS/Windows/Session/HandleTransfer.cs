@@ -93,6 +93,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             {
                 WriteHeader(Writer, Handle, Entry, KindConsole);
                 Writer.Write((byte)File.ConsoleKind);
+                Writer.Write(File.Mode);
                 return true;
             }
 
@@ -322,10 +323,10 @@ namespace Brovan.Core.Emulation.OS.Windows
                 case KindConsole:
                 {
                     ConsoleObjectKind Console = (ConsoleObjectKind)Reader.ReadByte();
-                    if (Console != ConsoleObjectKind.Connect && Console != ConsoleObjectKind.Input && Console != ConsoleObjectKind.Output)
+                    if (Console is not (ConsoleObjectKind.Connect or ConsoleObjectKind.Input or ConsoleObjectKind.Output or ConsoleObjectKind.Reference))
                         throw new FormatException($"unknown console object kind {(byte)Console}");
 
-                    File = WinSysHelper.CreateConsoleObject(Console);
+                    File = WinSysHelper.CreateConsoleObject(Console, Reader.ReadUInt32());
                     break;
                 }
 

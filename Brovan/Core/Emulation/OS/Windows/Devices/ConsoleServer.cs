@@ -800,7 +800,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
     internal class ConsoleServer : IWinDevice
     {
-        public string DeviceName => "\\Device\\ConDrv";
+        public string DeviceName => ConsoleDriver.DeviceName;
 
         private const uint IoctlConDrvIssueUserIo = 0x00500016;
         private const uint IoctlConDrvGetServerPid = 0x00500023;

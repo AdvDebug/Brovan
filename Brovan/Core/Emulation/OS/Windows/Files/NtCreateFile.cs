@@ -81,13 +81,9 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             bool Inherit = (Attributes & WinSysHelper.OBJ_INHERIT) != 0;
 
-            if (IsConsoleRelativeObject(ObjectName, RootDirectoryHandle, Instance) || IsConsolePath(RawPath))
-            {
-                ulong HandleValue = OpenConsoleObject(Instance, RawPath, (AccessMask)DesiredAccess, Inherit);
-                Instance._emulator.WriteMemory(FileHandlePtr, HandleValue);
-                Instance.WinHelper.WriteIoStatusBlock(Instance, IoStatusBlockPtr, NTSTATUS.STATUS_SUCCESS, 1);
-                return NTSTATUS.STATUS_SUCCESS;
-            }
+            ConsoleOpen Console = new ConsoleOpen(FileHandlePtr, IoStatusBlockPtr, (AccessMask)(uint)DesiredAccess, RootDirectoryHandle, ShareAccess, CreateOptions, Inherit, EaBufferPtr, EaLength);
+            if (ConsoleDriver.TryOpen(Instance, in Console, ObjectName, RawPath, out NTSTATUS ConsoleStatus))
+                return ConsoleStatus;
 
             if (TryOpenPipeRelative(Instance, FileHandlePtr, IoStatusBlockPtr, (AccessMask)(uint)DesiredAccess, RootDirectoryHandle, ObjectName, CreateOptions, Inherit, out NTSTATUS PipeStatus))
                 return PipeStatus;
@@ -165,13 +161,9 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             bool Inherit = (Attributes & WinSysHelper.OBJ_INHERIT) != 0;
 
-            if (IsConsoleRelativeObject(ObjectName, RootDirectoryHandle, Instance) || IsConsolePath(RawPath))
-            {
-                uint HandleValue = (uint)OpenConsoleObject(Instance, RawPath, (AccessMask)DesiredAccess, Inherit);
-                Instance._emulator.WriteMemory(FileHandlePtr, HandleValue);
-                Instance.WinHelper.WriteIoStatusBlock(Instance, IoStatusBlockPtr, NTSTATUS.STATUS_SUCCESS, 1);
-                return NTSTATUS.STATUS_SUCCESS;
-            }
+            ConsoleOpen Console = new ConsoleOpen(FileHandlePtr, IoStatusBlockPtr, (AccessMask)DesiredAccess, RootDirectoryHandle, ShareAccess, CreateOptions, Inherit, EaBufferPtr, EaLength);
+            if (ConsoleDriver.TryOpen(Instance, in Console, ObjectName, RawPath, out NTSTATUS ConsoleStatus))
+                return ConsoleStatus;
 
             if (TryOpenPipeRelative(Instance, FileHandlePtr, IoStatusBlockPtr, (AccessMask)DesiredAccess, RootDirectoryHandle, ObjectName, CreateOptions, Inherit, out NTSTATUS PipeStatus))
                 return PipeStatus;
@@ -736,81 +728,6 @@ namespace Brovan.Core.Emulation.OS.Windows
                 Normalized = Normalized.Substring(4);
 
             return Normalized;
-        }
-
-        private bool IsConsoleRelativeObject(string Path, ulong RootDirectoryHandle, BinaryEmulator Instance)
-        {
-            if (string.IsNullOrEmpty(Path))
-                return false;
-
-            bool IsReference = Path.Equals("\\Reference", StringComparison.OrdinalIgnoreCase) || Path.Equals("Reference", StringComparison.OrdinalIgnoreCase);
-            bool IsConnect = Path.Equals("\\Connect", StringComparison.OrdinalIgnoreCase) || Path.Equals("Connect", StringComparison.OrdinalIgnoreCase);
-
-            if (!IsReference && !IsConnect)
-                return false;
-
-            if (RootDirectoryHandle == 0)
-                return false;
-
-            ulong ConsoleHandle = Instance.WinHelper.ConsoleHandle.Handle;
-
-            if (RootDirectoryHandle == ConsoleHandle)
-                return true;
-
-            if (Instance.WinHelper.ConsoleHandle.Handle != 0 && RootDirectoryHandle == Instance.WinHelper.ConsoleHandle.Handle)
-                return true;
-
-            return false;
-        }
-
-        private bool IsConsoleRelativeObject(string Path, uint RootDirectoryHandle, BinaryEmulator Instance)
-        {
-            return IsConsoleRelativeObject(Path, (ulong)RootDirectoryHandle, Instance);
-        }
-
-        private static ulong OpenConsoleObject(BinaryEmulator Instance, string Path, AccessMask DesiredAccess, bool Inherit)
-        {
-            string P = (Path ?? string.Empty).Trim();
-
-            if (P.StartsWith("\\??\\", StringComparison.OrdinalIgnoreCase))
-                P = P.Substring(4);
-
-            if (P.StartsWith("\\Device\\ConDrv\\", StringComparison.OrdinalIgnoreCase))
-                P = P.Substring("\\Device\\ConDrv\\".Length);
-
-            ConsoleObjectKind Kind;
-            if (P.Equals("CONIN$", StringComparison.OrdinalIgnoreCase) || P.Equals("CurrentIn", StringComparison.OrdinalIgnoreCase) || P.Equals("Input", StringComparison.OrdinalIgnoreCase))
-                Kind = ConsoleObjectKind.Input;
-            else if (P.Equals("CONOUT$", StringComparison.OrdinalIgnoreCase) || P.Equals("CurrentOut", StringComparison.OrdinalIgnoreCase) || P.Equals("Output", StringComparison.OrdinalIgnoreCase) || P.Equals("Screen", StringComparison.OrdinalIgnoreCase))
-                Kind = ConsoleObjectKind.Output;
-            else
-                return Instance.WinHelper.ConsoleHandle.Handle;
-
-            AccessMask Granted = DesiredAccess != 0 ? DesiredAccess : ConsoleAccess;
-            ulong Handle = Instance.WinHelper.HandleManager.AddHandle(WinSysHelper.CreateConsoleObject(Kind), Granted).Handle;
-            if (Inherit)
-                Instance.WinHelper.HandleManager.SetHandleFlags(Handle, ObjectHandleFlags.Inherit);
-
-            return Handle;
-        }
-
-        private bool IsConsolePath(string Path)
-        {
-            if (string.IsNullOrEmpty(Path))
-                return false;
-
-            string P = Path.Trim();
-
-            if (P.StartsWith("\\??\\", StringComparison.OrdinalIgnoreCase))
-                P = P.Substring(4);
-
-            if (P.Equals("CONIN$", StringComparison.OrdinalIgnoreCase) || P.Equals("CONOUT$", StringComparison.OrdinalIgnoreCase))
-                return true;
-
-            if (P.StartsWith("\\Device\\ConDrv", StringComparison.OrdinalIgnoreCase))
-                return true;
-
-            return false;
         }
 
         private static string ResolveNtPath(BinaryEmulator Instance, string NtPath, ulong RootDirectoryHandle)

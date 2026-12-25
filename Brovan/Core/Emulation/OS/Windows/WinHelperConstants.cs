@@ -106,7 +106,8 @@ namespace Brovan.Core.Emulation.OS.Windows
         None = 0,
         Connect,
         Input,
-        Output
+        Output,
+        Reference
     }
 
     // The emulator's own redirected stdin, stdout or stderr.
@@ -537,6 +538,9 @@ namespace Brovan.Core.Emulation.OS.Windows
         STATUS_PIPE_EMPTY = 0xC00000D9,
         STATUS_IO_TIMEOUT = 0xC00000B5,
         STATUS_PIPE_BROKEN = 0xC000014B,
+        STATUS_EA_LIST_INCONSISTENT = 0x80000014,
+        STATUS_SERVER_DISABLED = 0xC0000080,
+        STATUS_INVALID_DEVICE_STATE = 0xC0000184,
     }
 
     public enum THREADINFOCLASS : int
