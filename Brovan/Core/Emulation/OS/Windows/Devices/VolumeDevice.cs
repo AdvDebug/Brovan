@@ -6,7 +6,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         public NTSTATUS Create(BinaryEmulator Instance, string DevicePath, byte[] EaBuffer, out string InternalPath, out WinDeviceDelegate Handler)
         {
-            InternalPath = WindowsStorageDeviceSupport.VolumeDeviceName;
+            InternalPath = DevicePath;
             Handler = Handle;
             return NTSTATUS.STATUS_SUCCESS;
         }

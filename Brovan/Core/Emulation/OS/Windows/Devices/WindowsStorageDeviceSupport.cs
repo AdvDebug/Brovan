@@ -9,7 +9,10 @@ namespace Brovan.Core.Emulation.OS.Windows
 {
     internal static class WindowsStorageDeviceSupport
     {
-        internal const string VolumeDeviceName = "\\Device\\HarddiskVolume1";
+        private const string VolumeNamePrefix = "\\Device\\HarddiskVolume";
+        internal const string VolumeDeviceName = VolumeNamePrefix + "1";
+        internal const char SystemLetter = 'C';
+        private const int Letters = 26;
         internal const string PhysicalDiskDeviceName = "\\Device\\Harddisk0\\DR0";
         private const uint IOCTL_STORAGE_QUERY_PROPERTY = 0x002D1400;
         private const uint IOCTL_STORAGE_GET_DEVICE_NUMBER = 0x002D1080;
@@ -38,7 +41,61 @@ namespace Brovan.Core.Emulation.OS.Windows
         private const ulong UsnJournalId = 0xB10A000100000001UL;
         private const ulong NextUsn = 0x1000UL;
         private const ulong RootFileReferenceNumber = 0x0005000000000005UL;
-        private static readonly byte[] MountDevDeviceName = Encoding.Unicode.GetBytes(VolumeDeviceName);
+
+        // Each drive letter is a volume. The system drive is the first one, and the others follow in the order of their letters.
+        private static int NumberOf(char Letter)
+        {
+            int Index = char.ToUpperInvariant(Letter) - 'A';
+            return Letter is 'C' or 'c' ? 1 : Index < SystemLetter - 'A' ? Index + 2 : Index + 1;
+        }
+
+        internal static string VolumeNameOf(char Letter) => VolumeNamePrefix + NumberOf(Letter);
+
+        /// <param name="Length">The characters of the volume name. A path in the volume goes on with a backslash.</param>
+        internal static bool TryGetVolumeLetter(string Path, out char Letter, out int Length)
+        {
+            Letter = SystemLetter;
+            Length = VolumeNamePrefix.Length;
+            if (!Path.StartsWith(VolumeNamePrefix, StringComparison.OrdinalIgnoreCase))
+                return false;
+
+            int Number = 0;
+            while (Length < Path.Length && char.IsAsciiDigit(Path[Length]) && Number <= Letters)
+                Number = Number * 10 + Path[Length++] - '0';
+            if (Number is 0 or > Letters || (Length < Path.Length && Path[Length] != '\\'))
+                return false;
+
+            Letter = (char)('A' + (Number == 1 ? SystemLetter - 'A' : Number <= SystemLetter - 'A' + 1 ? Number - 2 : Number - 1));
+            return true;
+        }
+
+        internal static bool IsVolumeName(string Path) => TryGetVolumeLetter(Path, out _, out int Length) && Length == Path.Length;
+
+        // The guest has one random GUID, and the volumes differ in its last byte.
+        internal static Guid VolumeGuidOf(Guid SystemVolume, char Letter)
+        {
+            Span<byte> Bytes = stackalloc byte[16];
+            SystemVolume.TryWriteBytes(Bytes);
+            Bytes[15] ^= (byte)(NumberOf(Letter) - 1);
+            return new Guid(Bytes);
+        }
+
+        internal static bool TryGetLetterOfGuid(string SystemVolume, ReadOnlySpan<char> Text, out char Letter)
+        {
+            Letter = SystemLetter;
+            if (!Guid.TryParse(SystemVolume, out Guid System) || !Guid.TryParse(Text, out Guid Wanted))
+                return false;
+
+            for (char Candidate = 'A'; Candidate <= 'Z'; Candidate++)
+            {
+                if (VolumeGuidOf(System, Candidate) != Wanted)
+                    continue;
+
+                Letter = Candidate;
+                return true;
+            }
+            return false;
+        }
 
         internal readonly record struct VolumeSpace(ulong TotalClusters, ulong CallerFreeClusters, ulong FreeClusters)
         {
@@ -107,7 +164,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return false;
 
             string Value = NormalizeStoragePath(Path, null);
-            return Value.Equals(VolumeDeviceName, StringComparison.OrdinalIgnoreCase) ||
+            return IsVolumeName(Value) ||
                 Value.Equals(PhysicalDiskDeviceName, StringComparison.OrdinalIgnoreCase);
         }
 
@@ -122,10 +179,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return false;
 
             string Value = NormalizeStoragePath(Path, VolumeGuid);
-            return Value.Equals(VolumeDeviceName, StringComparison.OrdinalIgnoreCase) ||
-                Value.Equals("C:", StringComparison.OrdinalIgnoreCase) ||
-                Value.Equals("C:\\", StringComparison.OrdinalIgnoreCase) ||
-                Value.Equals("\\DosDevices\\C:", StringComparison.OrdinalIgnoreCase);
+            return IsVolumeName(Value) || (Value.Length == 3 && char.IsAsciiLetter(Value[0]) && Value[1] == ':' && Value[2] == '\\');
         }
 
         internal static string NormalizeStoragePath(string Path, string VolumeGuid = null)
@@ -147,8 +201,10 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (Value.Equals("PhysicalDrive0", StringComparison.OrdinalIgnoreCase))
                 return PhysicalDiskDeviceName;
 
-            if (Value.Equals("C:", StringComparison.OrdinalIgnoreCase))
-                return VolumeDeviceName;
+            const string DosDevices = "\\DosDevices\\";
+            string Drive = Value.StartsWith(DosDevices, StringComparison.OrdinalIgnoreCase) ? Value.Substring(DosDevices.Length) : Value;
+            if (Drive.Length == 2 && char.IsAsciiLetter(Drive[0]) && Drive[1] == ':')
+                return VolumeNameOf(Drive[0]);
 
             string Trimmed = Value.TrimStart('\\');
             if (!string.IsNullOrEmpty(VolumeGuid) && Trimmed.StartsWith("Volume{", StringComparison.OrdinalIgnoreCase))
@@ -156,14 +212,11 @@ namespace Brovan.Core.Emulation.OS.Windows
                 int CloseBrace = Trimmed.IndexOf('}');
                 if (CloseBrace >= "Volume{".Length &&
                     Trimmed.Substring(CloseBrace + 1).Trim('\\').Length == 0 &&
-                    Trimmed.Substring("Volume{".Length, CloseBrace - "Volume{".Length).Equals(VolumeGuid, StringComparison.OrdinalIgnoreCase))
+                    TryGetLetterOfGuid(VolumeGuid, Trimmed.AsSpan("Volume{".Length, CloseBrace - "Volume{".Length), out char Letter))
                 {
-                    return VolumeDeviceName;
+                    return VolumeNameOf(Letter);
                 }
             }
-
-            if (Value.Equals("\\DosDevices\\C:", StringComparison.OrdinalIgnoreCase))
-                return VolumeDeviceName;
 
             return Value;
         }
@@ -205,12 +258,13 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         private static NTSTATUS QueryMountDevDeviceName(ref DeviceData Data)
         {
-            return WriteMountDevVariableBuffer(ref Data, MountDevDeviceName);
+            return WriteMountDevVariableBuffer(ref Data, Encoding.Unicode.GetBytes(Data.File.Path));
         }
 
         private static NTSTATUS QueryMountDevUniqueId(ref DeviceData Data, BinaryEmulator Instance)
         {
-            return WriteMountDevVariableBuffer(ref Data, Instance.WinHelper.SyntheticMountDevUniqueId);
+            return WriteMountDevVariableBuffer(ref Data, TryGetVolumeLetter(Data.File.Path, out char Letter, out _)
+                ? Instance.WinHelper.VolumeGuidOf(Letter).ToByteArray() : Array.Empty<byte>());
         }
 
         private static NTSTATUS WriteMountDevVariableBuffer(ref DeviceData Data, byte[] Payload)

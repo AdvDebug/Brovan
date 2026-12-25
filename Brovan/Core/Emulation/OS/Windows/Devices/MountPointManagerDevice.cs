@@ -15,11 +15,6 @@ namespace Brovan.Core.Emulation.OS.Windows
         private const uint IOCTL_MOUNTMGR_QUERY_AUTO_MOUNT = 0x006D003C;
 
         private const int MountPointSize = 24;
-        private const string DeviceNameValue = "\\Device\\HarddiskVolume1";
-        private const string DriveSymbolicLink = "\\DosDevices\\C:";
-
-        // NT writes the drive letter without a backslash, then the folder mount points, which Brovan has none of.
-        private static readonly byte[] DosVolumePaths = Encoding.Unicode.GetBytes("C:\0\0");
 
         public string DeviceName => "\\Device\\MountPointManager";
 
@@ -82,9 +77,11 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return NTSTATUS.STATUS_BUFFER_TOO_SMALL;
 
             string DeviceName = ReadTargetDeviceName(Data.InputBuffer, Data.InputLength);
-            if (!IsKnownDeviceName(DeviceName, Instance))
+            if (!TryGetLetter(DeviceName, Instance, out char Letter))
                 return NTSTATUS.STATUS_INVALID_PARAMETER;
 
+            // NT writes the drive letter without a backslash, then the folder mount points, which Brovan has none of.
+            byte[] DosVolumePaths = Encoding.Unicode.GetBytes(Letter + ":\0\0");
             uint RequiredSize = (uint)(4 + DosVolumePaths.Length);
 
             BinaryPrimitives.WriteUInt32LittleEndian(Data.OutputBuffer.AsSpan(0, 4), (uint)DosVolumePaths.Length);
@@ -157,36 +154,30 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         private static List<MountPointEntry> SelectEntries(MountPointFilter Filter, BinaryEmulator Instance)
         {
-            List<MountPointEntry> Entries = new List<MountPointEntry>(2);
-            byte[] UniqueId = Instance.WinHelper.SyntheticMountDevUniqueId;
-            MountPointEntry Drive = new MountPointEntry(DriveSymbolicLink, UniqueId, DeviceNameValue);
-            MountPointEntry Volume = new MountPointEntry(Instance.WinHelper.SyntheticVolumeGuidSymbolicLink, UniqueId, DeviceNameValue);
+            List<MountPointEntry> Entries = new List<MountPointEntry>();
+            char NamedLetter = '\0';
+            bool ByDevice = !string.IsNullOrEmpty(Filter.DeviceName);
+            if (ByDevice && !TryGetLetter(Filter.DeviceName, Instance, out NamedLetter))
+                return Entries;
 
-            bool Empty = string.IsNullOrEmpty(Filter.SymbolicLinkName) &&
-                string.IsNullOrEmpty(Filter.DeviceName) &&
-                (Filter.UniqueId == null || Filter.UniqueId.Length == 0);
+            foreach (char Letter in Instance.WinHelper.VolumeLetters)
+            {
+                if (ByDevice && Letter != NamedLetter)
+                    continue;
 
-            if (Empty || Matches(Filter, Drive, UniqueId, Instance))
-                Entries.Add(Drive);
+                byte[] UniqueId = Instance.WinHelper.VolumeGuidOf(Letter).ToByteArray();
+                if (Filter.UniqueId != null && Filter.UniqueId.Length != 0 && !Filter.UniqueId.AsSpan().SequenceEqual(UniqueId))
+                    continue;
 
-            if (Empty || Matches(Filter, Volume, UniqueId, Instance))
-                Entries.Add(Volume);
+                string DeviceName = WindowsStorageDeviceSupport.VolumeNameOf(Letter);
+                foreach (string Link in (ReadOnlySpan<string>)[$"\\DosDevices\\{Letter}:", $"\\??\\{Instance.WinHelper.VolumeLinkOf(Letter)}"])
+                {
+                    if (string.IsNullOrEmpty(Filter.SymbolicLinkName) || NamesEqual(Filter.SymbolicLinkName, Link))
+                        Entries.Add(new MountPointEntry(Link, UniqueId, DeviceName));
+                }
+            }
 
             return Entries;
-        }
-
-        private static bool Matches(MountPointFilter Filter, MountPointEntry Entry, byte[] UniqueId, BinaryEmulator Instance)
-        {
-            if (!string.IsNullOrEmpty(Filter.SymbolicLinkName) && !NamesEqual(Filter.SymbolicLinkName, Entry.SymbolicLinkName))
-                return false;
-
-            if (!string.IsNullOrEmpty(Filter.DeviceName) && !IsKnownDeviceName(Filter.DeviceName, Instance))
-                return false;
-
-            if (Filter.UniqueId != null && Filter.UniqueId.Length != 0 && !Filter.UniqueId.AsSpan().SequenceEqual(UniqueId))
-                return false;
-
-            return true;
         }
 
         private static byte[] BuildMountPoints(List<MountPointEntry> Entries, out uint RequiredSize)
@@ -288,14 +279,14 @@ namespace Brovan.Core.Emulation.OS.Windows
             return string.Equals(NormalizeMountName(Left), NormalizeMountName(Right), StringComparison.OrdinalIgnoreCase);
         }
 
-        private static bool IsKnownDeviceName(string Name, BinaryEmulator Instance)
+        private static bool TryGetLetter(string Name, BinaryEmulator Instance, out char Letter)
         {
-            return NamesEqual(Name, DeviceNameValue) ||
-                NamesEqual(Name, "C:") ||
-                NamesEqual(Name, "C:\\") ||
-                NamesEqual(Name, DriveSymbolicLink) ||
-                NamesEqual(Name, Instance.WinHelper.SyntheticVolumeGuidSymbolicLink) ||
-                NamesEqual(Name, Instance.WinHelper.SyntheticVolumeWin32GuidPath);
+            string Volume = WindowsStorageDeviceSupport.NormalizeStoragePath(Name, Instance.WinHelper.SyntheticVolumeGuid).TrimEnd('\\');
+            if (Volume.Length == 2)
+                Volume = WindowsStorageDeviceSupport.NormalizeStoragePath(Volume);
+
+            return WindowsStorageDeviceSupport.TryGetVolumeLetter(Volume, out Letter, out int Length) && Length == Volume.Length
+                && !Instance.WinHelper.IsMissingDrive(Letter + ":");
         }
 
         private static string NormalizeMountName(string Name)

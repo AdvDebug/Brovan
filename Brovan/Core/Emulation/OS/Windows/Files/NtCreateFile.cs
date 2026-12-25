@@ -668,7 +668,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             if (Value.Length == 2 && char.IsLetter(Value[0]) && Value[1] == ':')
             {
-                DevicePath = Instance.WinHelper.IsMissingDrive(Value) ? null : "\\Device\\HarddiskVolume1";
+                DevicePath = Instance.WinHelper.IsMissingDrive(Value) ? null : WindowsStorageDeviceSupport.VolumeNameOf(Value[0]);
                 return true;
             }
 
@@ -680,9 +680,9 @@ namespace Brovan.Core.Emulation.OS.Windows
                 if (CloseBrace >= VolumePrefix.Length && VolumeGuidPath.Substring(CloseBrace + 1).Trim('\\').Length == 0)
                 {
                     string GuidText = VolumeGuidPath.Substring(VolumePrefix.Length, CloseBrace - VolumePrefix.Length);
-                    if (GuidText.Equals(Instance.WinHelper.SyntheticVolumeGuid, StringComparison.OrdinalIgnoreCase))
+                    if (WindowsStorageDeviceSupport.TryGetLetterOfGuid(Instance.WinHelper.SyntheticVolumeGuid, GuidText, out char Letter))
                     {
-                        DevicePath = "\\Device\\HarddiskVolume1";
+                        DevicePath = WindowsStorageDeviceSupport.VolumeNameOf(Letter);
                         return true;
                     }
                 }

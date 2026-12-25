@@ -57,7 +57,6 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         private static readonly (string Name, string Target)[] GlobalDosDeviceLinks =
         {
-            ("C:", WindowsStorageDeviceSupport.VolumeDeviceName),
             ("PhysicalDrive0", WindowsStorageDeviceSupport.PhysicalDiskDeviceName),
             ("PIPE", GuestNamedPipe.DeviceName),
             ("MAILSLOT", "\\Device\\MailSlot"),
@@ -120,7 +119,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             else if (Normalized.Equals("PhysicalDrive0", StringComparison.OrdinalIgnoreCase))
                 Normalized = WindowsStorageDeviceSupport.PhysicalDiskDeviceName;
             else if (!IsDriveRootDirectory(Normalized) && WindowsStorageDeviceSupport.IsVolumeDevicePath(Normalized, VolumeGuid))
-                Normalized = WindowsStorageDeviceSupport.VolumeDeviceName;
+                Normalized = WindowsStorageDeviceSupport.NormalizeStoragePath(Normalized, VolumeGuid);
 
             return Normalized;
         }
@@ -159,7 +158,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             Refused = false;
 
             string DevicePath = TranslatePipeAlias(NormalizeDevicePath(Path, SyntheticVolumeGuid));
-            if (!DeviceRegistry.Value.TryGetValue(DevicePath, out IWinDevice Device))
+            if (!DeviceRegistry.Value.TryGetValue(WindowsStorageDeviceSupport.IsVolumeName(DevicePath) ? WindowsStorageDeviceSupport.VolumeDeviceName : DevicePath, out IWinDevice Device))
             {
                 // These names are per object, so the registry cannot hold them.
                 if (GuestNamedPipe.IsPipePath(DevicePath))
@@ -2089,7 +2088,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             const byte DriveFixed = 3;
             const byte DriveRemote = 4;
 
-            if (IsDevicePath(Target, WindowsStorageDeviceSupport.VolumeDeviceName) || IsDevicePath(Target, WindowsStorageDeviceSupport.PhysicalDiskDeviceName))
+            if (WindowsStorageDeviceSupport.TryGetVolumeLetter(Target, out _, out _) || IsDevicePath(Target, WindowsStorageDeviceSupport.PhysicalDiskDeviceName))
                 return DriveFixed;
 
             if (IsDevicePath(Target, "\\Device\\Mup"))
@@ -2217,13 +2216,10 @@ namespace Brovan.Core.Emulation.OS.Windows
             return true;
         }
 
-        private const string VolumeRootPrefix = WindowsStorageDeviceSupport.VolumeDeviceName + "\\";
-
-        // The guest has one volume, and it is drive C.
         internal static string ToDosDevicePath(string Path)
         {
-            return Path.StartsWith(VolumeRootPrefix, StringComparison.OrdinalIgnoreCase)
-                ? "C:" + Path.Substring(WindowsStorageDeviceSupport.VolumeDeviceName.Length)
+            return WindowsStorageDeviceSupport.TryGetVolumeLetter(Path, out char Letter, out int Length) && Length < Path.Length
+                ? Letter + ":" + Path.Substring(Length)
                 : Path;
         }
 
@@ -2245,7 +2241,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 Path = Path.Substring(4);
 
             if (Path.Length >= 3 && char.IsLetter(Path[0]) && Path[1] == ':' && Path[2] == '\\')
-                return WindowsStorageDeviceSupport.VolumeDeviceName + GeneralHelper.IO.FromSysnative(Path).Substring(2);
+                return WindowsStorageDeviceSupport.VolumeNameOf(Path[0]) + GeneralHelper.IO.FromSysnative(Path).Substring(2);
 
             if (Path.StartsWith("\\\\", StringComparison.OrdinalIgnoreCase))
                 return "\\Device\\Mup" + Path.Substring(1);
@@ -3075,9 +3071,22 @@ namespace Brovan.Core.Emulation.OS.Windows
         internal readonly VolatileRegistryKeyTable VolatileRegistryKeys = new();
         private readonly HashSet<string> SyntheticDirectories = new(StringComparer.OrdinalIgnoreCase);
         internal string SyntheticVolumeGuid { get; private set; }
-        internal string SyntheticVolumeGuidSymbolicLink { get; private set; }
-        internal string SyntheticVolumeWin32GuidPath { get; private set; }
-        internal byte[] SyntheticMountDevUniqueId { get; private set; }
+
+        internal Guid VolumeGuidOf(char Letter) => WindowsStorageDeviceSupport.VolumeGuidOf(Guid.Parse(SyntheticVolumeGuid), Letter);
+
+        internal string VolumeLinkOf(char Letter) => $"Volume{{{VolumeGuidOf(Letter):D}}}";
+
+        internal IEnumerable<char> VolumeLetters
+        {
+            get
+            {
+                for (char Letter = 'A'; Letter <= 'Z'; Letter++)
+                {
+                    if ((DriveMap & (1u << (Letter - 'A'))) != 0)
+                        yield return Letter;
+                }
+            }
+        }
         internal readonly WinObjectDirectory GlobalDosDevices;
         // \?? of the interactive logon.
         internal readonly WinObjectDirectory DosDevices;
@@ -3928,14 +3937,15 @@ namespace Brovan.Core.Emulation.OS.Windows
             RemoteThreads = new RemoteThreads(Emulator);
             Hooks = new WindowHooks(Emulator);
             SyntheticVolumeGuid = Guid.NewGuid().ToString("D").ToLowerInvariant();
-            SyntheticVolumeGuidSymbolicLink = $"\\??\\Volume{{{SyntheticVolumeGuid}}}";
-            SyntheticVolumeWin32GuidPath = $"\\\\?\\Volume{{{SyntheticVolumeGuid}}}\\";
-            SyntheticMountDevUniqueId = Guid.Parse(SyntheticVolumeGuid).ToByteArray();
 
             GlobalDosDevices = new WinObjectDirectory(GlobalDosDevicesPath, AccessMask.ReadControl | AccessMask.DirectoryQuery | AccessMask.DirectoryTraverse, AccessMask.None, AccessMask.ReadControl | AccessMask.SymbolicLinkQuery);
             foreach ((string Name, string Target) in GlobalDosDeviceLinks)
                 GlobalDosDevices.AddLink(Name, Target);
-            GlobalDosDevices.AddLink($"Volume{{{SyntheticVolumeGuid}}}", WindowsStorageDeviceSupport.VolumeDeviceName);
+            foreach (char Letter in VolumeLetters)
+            {
+                GlobalDosDevices.AddLink(Letter + ":", WindowsStorageDeviceSupport.VolumeNameOf(Letter));
+                GlobalDosDevices.AddLink(VolumeLinkOf(Letter), WindowsStorageDeviceSupport.VolumeNameOf(Letter));
+            }
 
             DosDevices = new WinObjectDirectory($"\\Sessions\\0\\DosDevices\\{(uint)(WinToken.InteractiveLogonId >> 32):x8}-{(uint)WinToken.InteractiveLogonId:x8}", AccessMask.DirectoryAllAccess, AccessMask.None, AccessMask.SymbolicLinkAllAccess, GlobalDosDevices);
             DosDevices.AddLink("Global", "\\Global??");
@@ -5375,11 +5385,10 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return false;
 
             string GuidText = Value.Substring(Prefix.Length, CloseBrace - Prefix.Length);
-            if (!GuidText.Equals(SyntheticVolumeGuid, StringComparison.OrdinalIgnoreCase))
+            if (!WindowsStorageDeviceSupport.TryGetLetterOfGuid(SyntheticVolumeGuid, GuidText, out char Letter))
                 return false;
 
-            string Rest = Value.Substring(CloseBrace + 1).TrimStart('\\');
-            DosPath = string.IsNullOrEmpty(Rest) ? "C:\\" : "C:\\" + Rest;
+            DosPath = Letter + ":\\" + Value.Substring(CloseBrace + 1).TrimStart('\\');
             return true;
         }
 
@@ -5401,25 +5410,10 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return true;
             }
 
-            const string VolumePrefix = "\\Device\\HarddiskVolume";
-            if (!Value.StartsWith(VolumePrefix, StringComparison.OrdinalIgnoreCase))
+            if (!WindowsStorageDeviceSupport.TryGetVolumeLetter(Value, out char Letter, out int Length))
                 return false;
 
-            int RestIndex = VolumePrefix.Length;
-            while (RestIndex < Value.Length && char.IsDigit(Value[RestIndex]))
-                RestIndex++;
-
-            if (RestIndex >= Value.Length)
-            {
-                DosPath = "C:\\";
-                return true;
-            }
-
-            if (Value[RestIndex] != '\\')
-                return false;
-
-            string Relative = Value.Substring(RestIndex).TrimStart('\\');
-            DosPath = string.IsNullOrEmpty(Relative) ? "C:\\" : "C:\\" + Relative;
+            DosPath = Letter + ":\\" + Value.Substring(Length).TrimStart('\\');
             return true;
         }
 
