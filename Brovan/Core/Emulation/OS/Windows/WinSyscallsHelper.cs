@@ -4144,6 +4144,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 "\\RPC Control\\tapsrv",
                 "\\RPC Control\\keysvc",
                 "\\RPC Control\\lsapolicylookup",
+                RPC.Ports.LsaSspiPortHandler.PortName,
             })
             {
                 WinPorts.Add(new WinPort
@@ -4204,6 +4205,9 @@ namespace Brovan.Core.Emulation.OS.Windows
             // services.exe signals this once the SCM is up. A caller that does not find it creates its own
             // and waits for a service controller that never arrives. winmm's audio path fast fails on that
             CreateEventHandle(GlobalNamedObjectsPath + "\\SvcctrlStartEvent_A3752DX", 0, true, AccessMask.EventAllAccess);
+
+            // lsass.exe signals this once its packages are loaded, and sspicli asks for nothing before that.
+            CreateEventHandle(RPC.Ports.LsaSspiPortHandler.ReadyEventName, 0, true, AccessMask.EventAllAccess);
         }
 
         public enum ExceptionType
