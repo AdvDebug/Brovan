@@ -533,6 +533,9 @@ namespace Brovan.Core.Emulation.OS.Windows
         internal ulong Result;
         internal bool Replied;
         internal bool ReceiverDied;
+
+        // The message did not go to the other process, or its output did not come back.
+        internal bool Refused { get; private set; }
         internal ulong TimeoutParameters;
         internal uint Flags;
         internal uint Timeout;
@@ -560,6 +563,9 @@ namespace Brovan.Core.Emulation.OS.Windows
         // False when nothing is left to send. The procedure then does not run.
         internal virtual bool TryPrepare(BinaryEmulator Emulator) => true;
 
+        // The text of a box item needs memory in this process when the sender is another one. False when there is none.
+        internal virtual bool TryMakeRoom(BinaryEmulator Emulator, uint Characters, ref ulong LParam) => true;
+
         // A terminated sender keeps its stack until this runs.
         internal void EndDelivery(BinaryEmulator Emulator, ulong Value, bool ReceiverDied = false)
         {
@@ -573,6 +579,12 @@ namespace Brovan.Core.Emulation.OS.Windows
             Result = Value;
             Replied = true;
             Answer(Emulator);
+        }
+
+        internal void Refuse(BinaryEmulator Emulator)
+        {
+            Refused = !Replied;
+            EndDelivery(Emulator, 0);
         }
 
         protected virtual void Answer(BinaryEmulator Emulator)

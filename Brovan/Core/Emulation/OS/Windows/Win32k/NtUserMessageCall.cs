@@ -48,7 +48,13 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
             if (Win32kHelper.IsSendMessageFunction(FunctionId))
             {
-                WinWindow Target = Hwnd == 0 ? null : Instance.WinHelper.GetWindow(Hwnd);
+                WinWindow Target = Hwnd == 0 ? null : FunctionId == Win32kHelper.FnidSendMessageCallProc ? Instance.WinHelper.GetWindow(Hwnd)
+                    : Instance.WinHelper.GetSessionWindow(Hwnd);
+                if (Target?.Foreign != null)
+                {
+                    Win32kHelper.ConvertMessagePoint(Instance, Target, Message, ref LParam);
+                    return Win32kHelper.SendToOtherProcess(Instance, Target, Message, WParam, LParam, Ansi, AwaitsReply, TimeoutParameters, Callback, Data);
+                }
 
                 // A window procedure only ever runs on the thread that owns the window.
                 bool OwnedHere = Target != null && Target.OwnerThreadId == (Instance.CurrentThread?.ThreadId ?? 0);

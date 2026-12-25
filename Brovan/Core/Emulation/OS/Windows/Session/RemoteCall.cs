@@ -11,6 +11,10 @@ namespace Brovan.Core.Emulation.OS.Windows
         internal ulong Address { get; private set; }
         internal readonly ulong Argument;
         internal byte[] Input { get; private set; }
+
+        // Nobody waits for this call, and what it tells must be there when the end of this process can be seen.
+        internal virtual bool MustArrive => false;
+
         internal byte[] Output { get; private set; }
 
         internal virtual int TimeoutMilliseconds => GuestSessionMailbox.ResponseTimeoutMilliseconds;
@@ -92,10 +96,13 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         internal static bool HasPending => Pending.Count != 0;
 
-        // The answer of a posted call rings, so only a call that still waits for its lane is tried on every pass.
+        // The answer of a posted call rings, so only the first call that still waits for a lane is tried on every pass.
         private static readonly AnnouncedWork Posted = new("remote calls");
         private static long _nextDeadline = long.MaxValue;
         private static bool _hasUnposted;
+
+        // Nothing rings when a lane or the session lock becomes free.
+        internal static bool HasUnposted => Volatile.Read(ref _hasUnposted);
 
         internal static int DelayMs(WakeSignal Wake)
         {
@@ -112,9 +119,15 @@ namespace Brovan.Core.Emulation.OS.Windows
         {
             long Next = long.MaxValue;
             bool Unposted = false;
+            ulong Taken = 0;
+            bool HasOrdered = false;
             foreach (RemoteCall Call in Pending)
             {
-                Unposted |= !Call.Posted;
+                // The end of the earlier call rings, so a call that HasEarlierCall holds back is not tried until then.
+                ulong Lane = Call.Target == null ? 0 : GuestSession.MaskOf(Call.Target.Incarnation.Slot);
+                Unposted |= !Call.Posted && !(Call.Ordered ? HasOrdered : (Taken & Lane) != 0);
+                Taken |= Lane;
+                HasOrdered |= Call.Ordered;
                 if (!Call.NoDeadline)
                     Next = Math.Min(Next, Call.Deadline);
             }
@@ -193,6 +206,47 @@ namespace Brovan.Core.Emulation.OS.Windows
         private static bool _servicing;
 
         internal static bool IsServicing => _servicing;
+
+        // A target answers on its next pass, so only one that does not run needs this long.
+        internal const int EndMilliseconds = 1000;
+        private static bool _ranDown;
+
+        private static bool HasUnarrived()
+        {
+            foreach (RemoteCall Call in Pending)
+            {
+                if (Call.MustArrive && (Call.Target == null || !Call.Target.HasExited && !GuestSession.IsSlotEnding(Call.Target.Incarnation.Slot)))
+                    return true;
+            }
+
+            return false;
+        }
+
+        // Under KernelLock, before the end of this process can be seen. Two processes can end at the same time, so each still answers the other.
+        internal static void RunDown(BinaryEmulator Instance)
+        {
+            if (_ranDown || _servicing)
+                return;
+
+            _ranDown = true;
+            long Deadline = Environment.TickCount64 + EndMilliseconds;
+            while (HasUnarrived())
+            {
+                long Seen = SessionPump.Deliveries;
+                RemoteProcessRequests.Drain(Instance);
+                Service(Instance);
+                if (!HasUnarrived())
+                    return;
+
+                if (Environment.TickCount64 >= Deadline)
+                {
+                    Utils.LogError("[-] A process ended before another one took all that it was told.");
+                    return;
+                }
+
+                SessionPump.WaitForDelivery(Seen, SessionPump.AnySlot, HasUnposted, Deadline, EndMilliseconds, PollMilliseconds, CancellationToken.None);
+            }
+        }
 
         internal static MailboxOutcome Send(BinaryEmulator? Instance, RemoteGuestProcess Target, SessionOperation Operation, ulong Address,
             ulong Argument, ReadOnlySpan<byte> Input, Span<byte> Output, out NTSTATUS Status, out int OutputLength, out ulong Result)

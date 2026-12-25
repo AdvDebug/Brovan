@@ -7234,7 +7234,25 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             if (Message is WM_POWERBROADCAST or WM_DEVICECHANGE)
                 return (WParam & 0x8000) != 0;
 
-            ReadOnlySpan<ushort> Runs = SyncOnlyMessages;
+            return IsInRuns(SyncOnlyMessages, Message);
+        }
+
+        // NT: the messages of MessageTable that are only sent and go through SfnDWORD or SfnEMPTY, as first and last message of each run.
+        private static ReadOnlySpan<ushort> SyncOnlyValueMessages =>
+        [
+            0x14, 0x14, 0x27, 0x27, 0x31, 0x31, 0x3C, 0x3C, 0x59, 0x59, 0x70, 0x70, 0x85, 0x85, 0x8C, 0x8C, 0x90, 0x90, 0x108, 0x108, 0x10A, 0x10A,
+            0x110, 0x110, 0x132, 0x138, 0x1B2, 0x1B2, 0x210, 0x210, 0x281, 0x281, 0x288, 0x288, 0x2E1, 0x2E3, 0x2E5, 0x2E6, 0x2FA, 0x2FA, 0x314, 0x314,
+            0x32C, 0x32C,
+        ];
+
+        // NT: the messages of SfnOPTOUTLPDWORDOPTOUTLPDWORD and SfnOUTDWORDINDWORD.
+        private static bool HasPointerInWParam(uint Message) => Message is 0xB0 or 0xE3 or 0x140 or 0x1EB or 0x229;
+
+        internal static bool NamesMemory(uint Message, ulong WParam, ulong LParam)
+            => (LParam != 0 || (WParam != 0 && HasPointerInWParam(Message))) && IsSyncOnly(Message, WParam) && !IsInRuns(SyncOnlyValueMessages, Message);
+
+        private static bool IsInRuns(ReadOnlySpan<ushort> Runs, uint Message)
+        {
             int Index = Runs.BinarySearch((ushort)Message);
             return Index >= 0 || (~Index & 1) != 0;
         }
@@ -7264,13 +7282,22 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             Instance.WakeSignal.Bump();
         }
 
+        // No thread of this process has this ID, so the procedure sees a send of another thread.
+        private const uint ForeignSender = uint.MaxValue;
+
+        internal static void PostForeignNotification(BinaryEmulator Instance, ulong Hwnd, uint Message, ulong WParam, ulong LParam)
+        {
+            AddNotification(Instance, GetState(Instance), Hwnd, Message, WParam, LParam, WithoutSender: false, From: ForeignSender);
+            Instance.WakeSignal.Bump();
+        }
+
         private static void AddNotification(BinaryEmulator Instance, Win32kState State, ulong Hwnd, uint Message, ulong WParam, ulong LParam, bool WithoutSender,
-            WinSentMessageReply Reply = null, WinHookedStepKind Step = WinHookedStepKind.None)
+            WinSentMessageReply Reply = null, WinHookedStepKind Step = WinHookedStepKind.None, uint? From = null)
         {
             Win32kMessage Notification = new Win32kMessage(Hwnd, Message, WParam, LParam, Instance.WinHelper.KuserSharedData.CurrentTickCount, State.CursorScreenX, State.CursorScreenY, 0, true);
 
             EmulatedThread Thread = Instance.CurrentThread;
-            uint Sender = WithoutSender ? 0 : Thread?.ThreadId ?? 0;
+            uint Sender = WithoutSender ? 0 : From ?? Thread?.ThreadId ?? 0;
             QueueSent(State, new Win32kSentNotification(Notification, Sender, GetCallbackDepth(Thread), Reply, Step));
         }
 
@@ -7280,7 +7307,8 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             State.LastSent = State.MessageQueue.NoteArrival();
         }
 
-        internal static NTSTATUS SendToOtherThread(BinaryEmulator Instance, WinWindow Target, uint Message, ulong WParam, ulong LParam, bool Ansi, ulong TimeoutParameters)
+        internal static NTSTATUS SendToOtherThread(BinaryEmulator Instance, WinWindow Target, uint Message, ulong WParam, ulong LParam, bool Ansi, ulong TimeoutParameters,
+            SessionWindow? Foreign = null, in SentBlock Block = default)
         {
             if (!IsSendRerun(Instance))
             {
@@ -7291,7 +7319,10 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
                 WinSentMessageReply Started = AddSend(Instance, Target.Hwnd, Message, Ansi, Flags, Timeout);
                 Started.TimeoutParameters = TimeoutParameters;
-                QueueSend(Instance, Target.Hwnd, Message, WParam, LParam, Started);
+                if (Foreign is SessionWindow Place)
+                    RemoteWindowSend.StartFromGuest(Instance, Place, Message, WParam, LParam, Block, Ansi, Started);
+                else
+                    QueueSend(Instance, Target.Hwnd, Message, WParam, LParam, Started);
             }
 
             SendProgress Progress = TakeSend(Instance, out WinSentMessageReply Send, out NTSTATUS Status);
@@ -7304,7 +7335,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 if (Failed)
                     Instance.SetLastWinError(ERROR_INVALID_WINDOW_HANDLE);
 
-                WriteTimedSendResult(Instance, Send.TimeoutParameters, Progress == SendProgress.Returned && !Failed, Send.Result);
+                WriteTimedSendResult(Instance, Send.TimeoutParameters, Progress == SendProgress.Returned && !Failed && !Send.Refused, Send.Result);
             }
 
             Instance.SetRawSyscallReturn(Send.Result);
@@ -7321,6 +7352,32 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
             (State.PendingSends ??= new List<WinSentMessageReply>()).Add(Send);
             return Send;
+        }
+
+        internal static NTSTATUS SendToOtherProcess(BinaryEmulator Instance, WinWindow Target, uint Message, ulong WParam, ulong LParam, bool Ansi, bool AwaitsReply,
+            ulong TimeoutParameters, ulong Callback, ulong Data)
+        {
+            if (!SessionWindow.TryResolve(Instance, Target.Hwnd, out SessionWindow Place))
+                return FailWithError(Instance, ERROR_INVALID_WINDOW_HANDLE);
+
+            if (!SentBlock.TryTake(Instance, Target, Message, ref WParam, LParam, Ansi, out SentBlock Block))
+            {
+                if (TimeoutParameters != 0)
+                    WriteTimedSendResult(Instance, TimeoutParameters, false, 0);
+
+                Instance.SetRawSyscallReturn(0);
+                return NTSTATUS.STATUS_SUCCESS;
+            }
+
+            if (AwaitsReply)
+                return SendToOtherThread(Instance, Target, Message, WParam, LParam, Ansi, TimeoutParameters, Place, Block);
+
+            WinCallbackSend Answered = Callback == 0 ? null : new WinCallbackSend(Instance.CurrentThread, Target.Hwnd, Message, Ansi, Callback, Data);
+            if (!RemoteWindowSend.StartFromGuest(Instance, Place, Message, WParam, LParam, Block, Ansi, Answered) && Answered == null)
+                return FailWithError(Instance, ERROR_NOT_ENOUGH_MEMORY);
+
+            Instance.SetRawSyscallReturn(1);
+            return NTSTATUS.STATUS_SUCCESS;
         }
 
         internal static NTSTATUS SendWithCallback(BinaryEmulator Instance, ulong Hwnd, uint Message, ulong WParam, ulong LParam, bool Ansi, ulong Callback, ulong Data)

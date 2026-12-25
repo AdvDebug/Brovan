@@ -301,6 +301,9 @@ namespace Brovan.Core.Settings
         // The frames that one process has in session memory, for the windows that another process shows.
         public static ulong ForeignFrameBytes { get; private set; }
 
+        // What messages of other processes hold in this one together, and the most that one of them carries.
+        public static ulong SentMessageBytes { get; private set; }
+
         // A full HD frame has 8 MB.
         public static long QueuedBlitBytes { get; private set; }
 
@@ -433,6 +436,7 @@ namespace Brovan.Core.Settings
             ChildSurfaces = (int)Pick(Off: 256, Minimal: 128, Medium: 64, High: 32, Aggressive: 16);
             BackingStoreBytes = Megabytes(Pick(Off: 1024, Minimal: 512, Medium: 256, High: 128, Aggressive: 64));
             ForeignFrameBytes = Megabytes(Pick(Off: 512, Minimal: 384, Medium: 256, High: 128, Aggressive: 64));
+            SentMessageBytes = Megabytes(Pick(Off: 256, Minimal: 192, Medium: 128, High: 64, Aggressive: 32));
             QueuedBlitBytes = (long)Megabytes(Pick(Off: 24, Minimal: 24, Medium: 16, High: 8, Aggressive: 8));
             ScratchSurfaceBytes = (long)Megabytes(Pick(Off: 4, Minimal: 4, Medium: 2, High: 1, Aggressive: 1));
             AlpcRemoteConnections = (int)Pick(Off: 1024, Minimal: 768, Medium: 512, High: 256, Aggressive: 128);

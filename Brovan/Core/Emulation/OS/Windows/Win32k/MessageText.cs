@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using System.Runtime.InteropServices;
 using System.Text;
 using Brovan.Core.Settings;
 
@@ -12,7 +13,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         Ansi,
     }
 
-    // NT: the Sfn functions of gapfnScSendMessage that carry text.
+    // NT: the Sfn functions of gapfnScSendMessage that carry text, and SfnCOPYDATA for a message to another process.
     internal enum TextThunk : byte
     {
         None,
@@ -23,6 +24,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         Length,
         BoxItem,
         BoxLength,
+        CopyData,
     }
 
     // One entry into a window procedure. The parameters are still those of the sender.
@@ -169,6 +171,29 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             return HasIndex ? (WParam & 0xFFFF0000) | (ushort)Character : Character;
         }
 
+        internal static bool TryMeasure(BinaryEmulator Instance, ulong Address, bool Ansi, out uint Bytes)
+        {
+            Bytes = 0;
+            int Unit = Ansi ? 1 : 2;
+            uint Room = (uint)Instance.AccessibleLength(Address, MaxTextBytes, false) & (uint)-Unit;
+            Span<byte> Part = stackalloc byte[0x200];
+            for (uint Done = 0; Done < Room; Done += (uint)Part.Length)
+            {
+                Part = Part.Slice(0, (int)Math.Min((uint)Part.Length, Room - Done));
+                if (!Instance.ReadMemory(Address + Done, Part))
+                    return false;
+
+                int Units = Ansi ? Part.IndexOf((byte)0) : MemoryMarshal.Cast<byte, char>(Part).IndexOf('\0');
+                if (Units < 0)
+                    continue;
+
+                Bytes = Done + (uint)((Units + 1) * Unit);
+                return true;
+            }
+
+            return false;
+        }
+
         internal static bool TryReadText(BinaryEmulator Instance, ulong Address, bool Ansi, out string Text)
         {
             Text = null;
@@ -220,7 +245,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
     {
         private const ulong BoxError = ulong.MaxValue;
 
-        private readonly WindowProcEntry Entry;
+        private WindowProcEntry Entry;
         private readonly WindowHookFrame Frame;
         private readonly WinCallbackContinuation Then;
         private TextThunk Thunk;
@@ -412,6 +437,14 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 return false;
             }
 
+            ulong Item = Entry.LParam;
+            if (Frame.ReceivedSend?.TryMakeRoom(Instance, (uint)Value, ref Item) == false)
+            {
+                Value = BoxError;
+                return false;
+            }
+
+            Entry = Entry with { LParam = Item };
             Length = Value;
             Capacity = MessageText.LimitCharacters((uint)Value + 1UL);
             bool Entered = Crosses

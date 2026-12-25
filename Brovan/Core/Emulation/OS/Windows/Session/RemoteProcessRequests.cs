@@ -330,7 +330,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                     return RemoteWindowSend.Receive(Instance, Sender, Address, Argument, Input);
 
                 case SessionOperation.AnswerWindowMessage:
-                    return RemoteWindowSend.Answered(Instance, Sender, Address, Argument);
+                    return RemoteWindowSend.Answered(Instance, Sender, Address, Argument, Input);
 
                 case SessionOperation.ResumeProcess:
                 {

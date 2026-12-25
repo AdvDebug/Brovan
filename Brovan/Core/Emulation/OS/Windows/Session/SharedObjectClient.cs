@@ -975,7 +975,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 if (Answered || Environment.TickCount64 >= Deadline)
                     return;
 
-                SessionPump.WaitForDelivery(Seen, SessionPump.AnySlot, false, Deadline, EndMilliseconds, 1, CancellationToken.None);
+                SessionPump.WaitForDelivery(Seen, SessionPump.AnySlot, RemoteCalls.HasUnposted, Deadline, EndMilliseconds, 1, CancellationToken.None);
             }
         }
 

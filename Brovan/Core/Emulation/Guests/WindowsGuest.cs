@@ -105,8 +105,8 @@ namespace Brovan.Core.Emulation.Guests
         private const int BorrowedFrameEndMilliseconds = 5000;
         private const int TrayEndMilliseconds = 1000;
 
-        // The pass comes within one idle slice and then waits for the home, so twice the home's bound covers both.
-        private const int ExitRequestMilliseconds = 2 * SharedObjectClient.EndMilliseconds;
+        // The pass comes within one idle slice and then waits for others, so twice their bounds covers all of it.
+        private const int ExitRequestMilliseconds = 2 * (SharedObjectClient.EndMilliseconds + RemoteCalls.EndMilliseconds);
 
         // The exit that a thread off the scheduler pass asked for, until the pass or that thread publishes it.
         private uint _requestedExit;
@@ -2751,6 +2751,13 @@ namespace Brovan.Core.Emulation.Guests
         // Under KernelLock. An exit that another thread asked for is published here, after the rest.
         private void RunDown(BinaryEmulator Instance)
         {
+            if (WinHelper != null)
+            {
+                // No request of another process starts something here from now on.
+                WinHelper.OwnProcess.Exiting = true;
+                RemoteCalls.RunDown(Instance);
+            }
+
             WinHelper?.RunDownFiles();
             WinHelper?.Consoles?.RunDown(Instance);
             WinHelper?.ForeignWindows.Release();
