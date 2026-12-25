@@ -1,6 +1,6 @@
 namespace Brovan.Core.Emulation.OS.Windows.Win32k
 {
-    // NT: xxxMouseActivate. It runs when a read takes the press of a button, after the mouse hook.
+    // NT: xxxMouseActivate. It runs when a read takes mouse input, after the mouse hook.
     internal sealed class MouseActivation : WinCallbackContinuation
     {
         internal const uint Activate = 1;
@@ -13,7 +13,10 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         private readonly uint Hit;
         private readonly ulong RetryRip;
         private ulong Notified;
-        private bool Asked;
+        private Step Current;
+        private bool Eaten;
+
+        private enum Step { TellParents, Activate, Cursor }
 
         internal MouseActivation(in Win32kMessage Input, ulong RetryRip)
         {
@@ -25,38 +28,57 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         }
 
         internal static bool Applies(BinaryEmulator Instance, in Win32kMessage Message)
-            => Message.IsInput && Win32kHelper.GetPress(Message) != 0 && Win32kHelper.GetCaptureWindow(Instance) == 0;
+            => Win32kHelper.IsQueuedPointerInput(Message) && Win32kHelper.GetCaptureWindow(Instance) == 0;
 
         internal bool Begin(BinaryEmulator Instance)
         {
-            WinWindow Window = Instance.WinHelper.GetWindow(Notified);
-            bool Tells = Instance.WinHelper.GetWindow(Input.Hwnd) is { } Pressed && (Pressed.ExStyle & Win32kHelper.WindowExStyleNoParentNotify) == 0;
-            while (Window != null && Win32kHelper.IsChild(Window))
+            if (Press != 0)
             {
-                Window = Instance.WinHelper.GetWindow(Window.ParentHwnd);
-                if (Window == null)
-                    break;
+                WinWindow Window = Instance.WinHelper.GetWindow(Notified);
+                bool Tells = Instance.WinHelper.GetWindow(Input.Hwnd) is { } Pressed && (Pressed.ExStyle & Win32kHelper.WindowExStyleNoParentNotify) == 0;
+                while (Window != null && Win32kHelper.IsChild(Window))
+                {
+                    Window = Instance.WinHelper.GetWindow(Window.ParentHwnd);
+                    if (Window == null)
+                        break;
 
-                Notified = Window.Hwnd;
-                if (Tells && Win32kHelper.TellPress(Instance, Window, Input, Press, this, RetryRip))
-                    return true;
+                    Notified = Window.Hwnd;
+                    if (Tells && Win32kHelper.TellPress(Instance, Window, Input, Press, this, RetryRip))
+                        return true;
+                }
+
+                if (Window != null && Instance.WinHelper.GetWindow(Input.Hwnd) is { } Target && Target.Hwnd != Instance.WinHelper.ActiveWindow)
+                {
+                    Current = Step.Activate;
+                    if (Win32kHelper.InvokeWindowProc(Instance, Target.Hwnd, Target.WndProc, Win32kHelper.WM_MOUSEACTIVATE, Window.Hwnd, Press << 16 | Hit, this, RetryRip))
+                        return true;
+                }
             }
 
-            WinWindow Target = Instance.WinHelper.GetWindow(Input.Hwnd);
-            if (Window == null || Target == null || Target.Hwnd == Instance.WinHelper.ActiveWindow)
-                return false;
+            return AskCursor(Instance);
+        }
 
-            Asked = true;
-            return Win32kHelper.InvokeWindowProc(Instance, Target.Hwnd, Target.WndProc, Win32kHelper.WM_MOUSEACTIVATE, Window.Hwnd, Press << 16 | Hit, this, RetryRip);
+        private bool AskCursor(BinaryEmulator Instance)
+        {
+            Current = Step.Cursor;
+            return Win32kHelper.GetCaptureWindow(Instance) == 0 && Win32kHelper.AskCursor(Instance, Input, Input.Hwnd, Hit, this, RetryRip);
         }
 
         internal override bool Resume(BinaryEmulator Emulator, ref ulong Value)
         {
-            bool Answered = Asked;
-            if (!Answered && Begin(Emulator))
-                return true;
+            if (Current == Step.TellParents)
+            {
+                if (Begin(Emulator))
+                    return true;
+            }
+            else if (Current == Step.Activate)
+            {
+                Eaten = Eats(Emulator, (uint)Value);
+                if (AskCursor(Emulator))
+                    return true;
+            }
 
-            if (!Answered || !Eats(Emulator, (uint)Value))
+            if (!Eaten)
                 WinEmulatedThread.GetState(Emulator.CurrentThread).ApprovedInput = Input;
 
             return false;

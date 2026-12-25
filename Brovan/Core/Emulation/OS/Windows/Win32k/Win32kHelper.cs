@@ -8040,7 +8040,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
         private static bool IsPointerInput(uint Message) => Message >= WM_MOUSEMOVE && Message <= WM_XBUTTONUP && Message != WM_MOUSEWHEEL;
 
-        private static bool IsQueuedPointerInput(in Win32kMessage Message)
+        internal static bool IsQueuedPointerInput(in Win32kMessage Message)
             => Message.IsInput && (IsPointerInput(Message.Message) || IsNonClientMouse(Message.Message));
 
         internal static bool HasUnreadPointerInput(BinaryEmulator Instance)
@@ -8249,6 +8249,14 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         // NT: the queue holds a double click as two presses, and a press on the frame as one in the client area.
         internal static uint GetPress(in Win32kMessage Message)
             => IsButtonDown(Message.Message, out uint Down) || IsButtonDown(Message.Message - DoubleClickDelta, out Down) ? Down : 0;
+
+        // NT: the message in it is the one that was queued, before the hit and the double click.
+        internal static bool AskCursor(BinaryEmulator Instance, in Win32kMessage Input, ulong Hwnd, uint Hit, WinCallbackContinuation Then, ulong RetryRip)
+        {
+            uint Queued = GetPress(Input) is uint Press and not 0 ? Press : IsNonClientMouse(Input.Message) ? Input.Message + NonClientMouseDelta : Input.Message;
+            return Instance.WinHelper.GetWindow(Hwnd) is { WndProc: not 0 } Window
+                && InvokeWindowProc(Instance, Hwnd, Window.WndProc, WM_SETCURSOR, Hwnd, Queued << 16 | (ushort)Hit, Then, RetryRip);
+        }
 
         internal static bool TellPress(BinaryEmulator Instance, WinWindow Window, in Win32kMessage Input, uint Press, WinCallbackContinuation Then, ulong RetryRip)
         {
@@ -10397,7 +10405,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
         internal const uint HtTransparent = uint.MaxValue;
         internal const uint HtNowhere = 0;
-        private const uint HtError = unchecked((uint)-2);
+        internal const uint HtError = unchecked((uint)-2);
         internal const uint HtClient = 1;
         internal const uint HtCaption = 2;
         internal const uint HtSysMenu = 3;
@@ -10410,8 +10418,13 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         internal const uint HtHScroll = 6;
         internal const uint HtVScroll = 7;
         internal const uint HtLeft = 10;
-        private const uint HtBottomLeft = 16;
-        private const uint HtBottomRight = 17;
+        internal const uint HtRight = 11;
+        internal const uint HtTop = 12;
+        internal const uint HtTopLeft = 13;
+        internal const uint HtTopRight = 14;
+        internal const uint HtBottom = 15;
+        internal const uint HtBottomLeft = 16;
+        internal const uint HtBottomRight = 17;
         internal const uint HtBorder = 18;
 
         private const uint WM_NCLBUTTONDOWN = 0x00A1;
@@ -13546,7 +13559,8 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 return true;
             }
 
-            return ScrollBarTrack.TryHandle(Instance, Window, Message, WParam, LParam, out Status)
+            return CursorMessage.TryHandle(Instance, Window, Message, WParam, LParam, out Status)
+                || ScrollBarTrack.TryHandle(Instance, Window, Message, WParam, LParam, out Status)
                 || ContextMenu.TryHandle(Instance, Window, Message, LParam, out Status) || MenuKeys.TryHandle(Instance, Window, Message, WParam, LParam, out Status);
         }
 

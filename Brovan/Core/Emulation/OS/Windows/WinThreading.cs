@@ -979,6 +979,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         private readonly Win32k.Win32kMessage Input;
         private readonly ulong RetryRip;
         private ulong Hwnd;
+        private bool AsksCursor;
 
         internal WinHitTestRead(in Win32k.Win32kMessage Input, ulong RetryRip)
         {
@@ -997,6 +998,9 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         internal override bool Resume(BinaryEmulator Emulator, ref ulong Value)
         {
+            if (AsksCursor)
+                return false;
+
             uint Hit = (uint)Value;
             if (Hit == Win32k.Win32kHelper.HtTransparent)
             {
@@ -1011,7 +1015,8 @@ namespace Brovan.Core.Emulation.OS.Windows
             }
 
             Win32k.Win32kHelper.AnswerHit(Emulator, Input, Hwnd, Hit);
-            return false;
+            AsksCursor = Hit is Win32k.Win32kHelper.HtNowhere or Win32k.Win32kHelper.HtError;
+            return AsksCursor && Win32k.Win32kHelper.AskCursor(Emulator, Input, Hwnd, Hit, this, RetryRip);
         }
     }
 

@@ -1794,6 +1794,13 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 ChangeItemState(Instance, Menu.Handle, Command, Enabled ? 0 : MfsDisabledGrayed, MfsDisabledGrayed, out _);
         }
 
+        internal static bool AllowsSize(BinaryEmulator Instance, WinWindow Window)
+        {
+            UpdateSystemMenu(Instance, Window);
+            return Get(Instance, SystemSubMenu(Instance, Window)) is not { } Menu || !TryLookUp(Instance, Menu, Win32kHelper.ScSize, false, out WinMenu Owner, out int Index)
+                || (Owner.Items[Index].State & MfsDisabledGrayed) == 0;
+        }
+
         internal static ulong SystemSubMenu(BinaryEmulator Instance, WinWindow Window)
         {
             WinMenu System = Window.SystemMenu;
