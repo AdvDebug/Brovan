@@ -734,6 +734,7 @@ internal static class IoctlTarget
     private static Restore _restore;
     private static uint _madeSinceRecycle;
     private static ulong _memorySinceRecycle;
+    private static int _frames;
 
     // Handles made by the running input. Settle forgets them, so they never join Made.
     private static readonly List<(uint Id, string Type)> InputMade = new();
@@ -743,6 +744,7 @@ internal static class IoctlTarget
     // Every frame of an input passes here. The bootstrap and Settle use Send directly.
     private static int SendOp(byte[] input, int length)
     {
+        CapSwapchainImages(input.AsSpan(0, length));
         ReadOnlySpan<byte> frame = input.AsSpan(0, length);
         if (length < 4)
             return int.MinValue;
@@ -759,6 +761,9 @@ internal static class IoctlTarget
 
         int result = int.MinValue;
         ReadOnlySpan<byte> written = default;
+        int number = _frames++;
+        if (VulkanBootstrap.Echo)
+            Console.Error.WriteLine($"[frame] {number} sent");
         try
         {
             result = Send(input, length, out written);
@@ -766,6 +771,8 @@ internal static class IoctlTarget
         catch (Exception e) when (Oracle.Rejects(e))
         {
         }
+        if (VulkanBootstrap.Echo)
+            Console.Error.WriteLine($"[frame] {number} {Outcome(command, result)}");
 
         AllocationGuard.Check(st.AllocatedBytes - allocatedBefore, length, command);
 
@@ -793,6 +800,28 @@ internal static class IoctlTarget
     }
 
     internal static int SendOp(byte[] frame) => SendOp(frame, frame.Length);
+
+    // Lavapipe reports no image limit for a headless surface, and its size calculation overflows on a huge count.
+    private static void CapSwapchainImages(Span<byte> frame)
+    {
+        const uint Most = 64;
+        const int CountOffset = 16;
+        Span<byte> type = stackalloc byte[4];
+        BinaryPrimitives.WriteUInt32LittleEndian(type, BrovVulkConstants.VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR);
+
+        int found;
+        while ((found = frame.IndexOf(type)) >= 0 && frame.Length - found >= CountOffset + 4)
+        {
+            frame = frame.Slice(found + CountOffset);
+            if (BinaryPrimitives.ReadUInt32LittleEndian(frame) > Most)
+                BinaryPrimitives.WriteUInt32LittleEndian(frame, Most);
+        }
+    }
+
+    // A batch can skip a command that BrovVulk refused and still succeed.
+    private static string Outcome(uint command, int result)
+        => command >= (uint)BrovVulkApi.CommandCount ? "batch"
+            : result is int.MinValue or BrovVulkConstants.VK_ERROR_INITIALIZATION_FAILED ? "refused" : "forwarded";
 
     internal static void NoteDeviceMemory(ulong bytes) => _memorySinceRecycle += bytes;
 
@@ -1244,7 +1273,7 @@ internal static unsafe class VulkanBootstrap
 
     public static bool Validating { get; private set; }
 
-    public static bool EchoValidation;
+    public static bool Echo;
 
     public static void TryInitialise()
     {
@@ -1365,7 +1394,7 @@ internal static unsafe class VulkanBootstrap
         if (data == IntPtr.Zero)
             return 1;
         Feedback.Add(Feedback.ValidationMessage, *(uint*)(data + 32), 0);
-        if (EchoValidation)
+        if (Echo)
             Console.Error.WriteLine("[validation] " + Marshal.PtrToStringAnsi(*(IntPtr*)(data + 40)));
         return 1;
     }

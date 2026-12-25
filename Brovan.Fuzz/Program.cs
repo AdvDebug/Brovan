@@ -133,7 +133,7 @@ internal static class Program
 
     private static int Replay(FuzzTarget target, IEnumerable<(string Name, byte[] Data)> inputs)
     {
-        VulkanBootstrap.EchoValidation = true;
+        VulkanBootstrap.Echo = true;
         target.Prepare?.Invoke();
 
         // Unbuffered, so the name of the input that faults survives a native crash.

@@ -172,24 +172,38 @@ jobs:
           set +e
           shopt -s nullglob
           OUT=Brovan.Fuzz/bin/Release/net10.0
-          mkdir -p artifacts crashes-layer crashes-flaky
+          mkdir -p artifacts crashes-layer crashes-driver crashes-flaky
           LIMIT=40
+          # SECURITY.md: a valid call that only one driver fails is that driver's bug. SwiftShader shares no code with Mesa.
+          OTHER=/opt/google/chrome/vk_swiftshader_icd.json
+          [ -f "$OTHER" ] || echo "::warning::no second Vulkan driver, so every driver crash counts as a finding"
+          messages() { sed -n "/^\[frame\] $2 sent\$/,/^\[frame\] $2 [^s]/p" "$1" | grep -ac '^\[validation\]'; }
           # Report only inputs that crash or hang on their own. The validation layer can crash on input the driver rejects.
           all=(crashes/*)
           for f in "${all[@]}"; do
-            timeout $(( FUZZ_TIMEOUT * 3 )) dotnet "$OUT/Brovan.Fuzz.dll" replay ${{ matrix.target }} "$f" > /dev/null 2>&1
+            timeout $(( FUZZ_TIMEOUT * 3 )) dotnet "$OUT/Brovan.Fuzz.dll" replay ${{ matrix.target }} "$f" > first.txt 2>&1
             rc=$?
             if [ $rc -lt 128 ] && [ $rc -ne 124 ]; then
               mv "$f" crashes-flaky/
             elif [ "${{ matrix.vulkan }}" = "true" ]; then
               VK_LAYER_PATH=/nonexistent timeout $(( FUZZ_TIMEOUT * 3 )) dotnet "$OUT/Brovan.Fuzz.dll" replay ${{ matrix.target }} "$f" > /dev/null 2>&1
-              [ $? -eq 0 ] && mv "$f" crashes-layer/
+              if [ $? -eq 0 ]; then
+                mv "$f" crashes-layer/
+              elif [ -f "$OTHER" ]; then
+                # The call that ended the first run has to reach the second driver, or its success says nothing.
+                n=$(grep -a '^\[frame\]' first.txt | tail -1 | cut -d' ' -f2)
+                VK_DRIVER_FILES="$OTHER" timeout $(( FUZZ_TIMEOUT * 3 )) \
+                  dotnet "$OUT/Brovan.Fuzz.dll" replay ${{ matrix.target }} "$f" > second.txt 2>&1
+                [ $? -eq 0 ] && grep -aqx "\[frame\] $n forwarded" second.txt \
+                  && [ "$(messages first.txt "$n")" = 0 ] && [ "$(messages second.txt "$n")" = 0 ] && mv "$f" crashes-driver/
+              fi
             fi
           done
           {
             echo "### ${{ matrix.target }}"
             echo "- reproducing crashes: $(ls crashes | wc -l)"
             echo "- crashes only the validation layer has: $(ls crashes-layer | wc -l)"
+            echo "- valid calls that only lavapipe fails: $(ls crashes-driver | wc -l)"
             echo "- crashes that do not reproduce alone: $(ls crashes-flaky | wc -l)"
           } | tee -a "$GITHUB_STEP_SUMMARY"
           # Set FOUND outside the pipeline subshell.
@@ -225,8 +239,8 @@ jobs:
             echo "::warning::FUZZ_AGE_RECIPIENT is not set, so no report is uploaded"
             exit 0
           fi
-          mkdir -p artifacts crashes crashes-layer crashes-flaky report
-          tar -czf - artifacts crashes crashes-layer crashes-flaky \
+          mkdir -p artifacts crashes crashes-layer crashes-driver crashes-flaky report
+          tar -czf - artifacts crashes crashes-layer crashes-driver crashes-flaky \
             | age -r "$RECIPIENT" -o report/fuzz-${{ matrix.target }}.tar.gz.age
 
       - name: Upload the encrypted report
