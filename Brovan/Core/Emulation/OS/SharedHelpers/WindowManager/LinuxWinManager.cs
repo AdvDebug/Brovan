@@ -2148,12 +2148,12 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                 X11.XFreePixmap(_xDisplay, store);
         }
 
-        // Created with no input selected, so its events go to the parent.
         // The protocol has 16 bits for each.
         private static int SurfacePlace(int value) => Math.Clamp(value, short.MinValue, short.MaxValue);
 
         private static uint SurfaceSize(int value) => (uint)Math.Clamp(value, 1, short.MaxValue);
 
+        // Created with no input selected, so its events go to the parent.
         private IntPtr CreateSurfaceWindow(IntPtr parent, int x, int y, int width, int height)
         {
             if (_xDisplay == IntPtr.Zero || parent == IntPtr.Zero)
@@ -3244,6 +3244,15 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                         X11.XMapWindow(_parent._display, _window);
                     }
 
+                    X11.XFlush(_parent._display);
+                }
+
+                public void Raise()
+                {
+                    if (_window == IntPtr.Zero)
+                        return;
+
+                    X11.XRaiseWindow(_parent._display, _window);
                     X11.XFlush(_parent._display);
                 }
 

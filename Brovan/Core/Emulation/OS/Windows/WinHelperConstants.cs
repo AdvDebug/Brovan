@@ -3300,7 +3300,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
     internal readonly record struct WindowPlace(int X, int Y, uint Width, uint Height);
 
-    public readonly record struct WinWindowLayout(int X, int Y, uint Width, uint Height, uint Style, uint ExStyle, bool Visible, ulong ParentHwnd, int MenuBarHeight,
+    public readonly record struct WinWindowLayout(int X, int Y, uint Width, uint Height, uint Style, uint ExStyle, bool Visible, bool RedrawDisabled, ulong ParentHwnd, int MenuBarHeight,
         WindowInsets? OwnFrame, GdiClipRect[] Shape);
 
     public readonly record struct WindowInsets(int Left, int Top, int Right, int Bottom);

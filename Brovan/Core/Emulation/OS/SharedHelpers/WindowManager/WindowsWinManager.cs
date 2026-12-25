@@ -2764,6 +2764,12 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                     ShowWindow(_hwnd, SW_SHOWNA);
                 }
 
+                public void Raise()
+                {
+                    if (_hwnd != IntPtr.Zero)
+                        SetWindowPos(_hwnd, IntPtr.Zero, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                }
+
                 public void Dispose()
                 {
                     if (_hwnd == IntPtr.Zero)

@@ -1414,11 +1414,7 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
         void Close();
     }
 
-    /// <summary>
-    /// The client rectangle is in guest screen coordinates, which are host pixels unless the host virtualizes the
-    /// guest's DPI awareness (Windows only).
-    /// </summary>
-    // Surface coordinates. Visible is what the windows around leave of it, and null while WM_SETREDRAW holds the window back.
+    // Surface coordinates. Depth counts the parents. Visible is what the windows around leave of it, and null while WM_SETREDRAW holds the window back.
     public struct ChildSurfacePlace
     {
         public ulong Window;
@@ -1426,17 +1422,22 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
         public int Y;
         public int Width;
         public int Height;
+        public int Depth;
         public GdiClipRect[] Visible;
 
         public readonly bool HasBoundsOf(in ChildSurfacePlace other) => X == other.X && Y == other.Y && Width == other.Width && Height == other.Height;
 
         public readonly bool Matches(in ChildSurfacePlace other)
         {
-            return Window == other.Window && HasBoundsOf(other) && (Visible == null) == (other.Visible == null)
+            return Window == other.Window && HasBoundsOf(other) && Depth == other.Depth && (Visible == null) == (other.Visible == null)
                 && MemoryMarshal.AsBytes<GdiClipRect>(Visible).SequenceEqual(MemoryMarshal.AsBytes<GdiClipRect>(other.Visible));
         }
     }
 
+    /// <summary>
+    /// The client rectangle is in guest screen coordinates, which are host pixels unless the host virtualizes the
+    /// guest's DPI awareness (Windows only).
+    /// </summary>
     public struct TopLevelFrame
     {
         public ulong Window;
@@ -1688,6 +1689,8 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
 
         // Null is the whole surface, and no rectangle hides it.
         void SetRegion(GdiClipRect[] rects, int x, int y);
+
+        void Raise();
     }
 
     public interface ITopLevelWindowHost

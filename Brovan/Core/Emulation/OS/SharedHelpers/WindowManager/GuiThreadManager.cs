@@ -226,7 +226,7 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
         private ulong[] _pendingStacking;
         private (ulong Window, bool Insists)? _pendingActivation;
 
-        // Under the present lock. The array is made anew for each change of the keys and read without the lock.
+        // Under the present lock. The array is made anew for each change of the keys and read without the lock, sorted by root.
         private readonly Dictionary<(ulong Root, ulong Window), int> _childPresenters = new();
         private (ulong Root, ulong Window)[] _childPresenterKeys = Array.Empty<(ulong, ulong)>();
         private bool _childPresentersRefused;
@@ -540,7 +540,7 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                 {
                     _childPresenters[(root, window)] = count + 1;
                     if (count == 0)
-                        Volatile.Write(ref _childPresenterKeys, _childPresenters.Keys.ToArray());
+                        PublishChildPresenters();
 
                     return true;
                 }
@@ -569,8 +569,15 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                 }
 
                 _childPresenters.Remove((root, window));
-                Volatile.Write(ref _childPresenterKeys, _childPresenters.Keys.ToArray());
+                PublishChildPresenters();
             }
+        }
+
+        private void PublishChildPresenters()
+        {
+            (ulong Root, ulong Window)[] keys = _childPresenters.Keys.ToArray();
+            Array.Sort(keys);
+            Volatile.Write(ref _childPresenterKeys, keys);
         }
 
         public void ReleaseTopLevelHold(object hold)
@@ -1983,12 +1990,27 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                 if (!_surfaceHolds.TryGetValue(host, out List<PresenterHold> holds))
                     _surfaceHolds.Add(host, holds = new List<PresenterHold>(1));
 
-                holds.Add(hold);
+                StackHold(holds, hold);
             }
 
             hold.Count++;
             _heldHost = host;
             return hold;
+        }
+
+        // The host puts a new window below or above its siblings, by its own rule. A child has to lie over the window it is in.
+        private static void StackHold(List<PresenterHold> holds, PresenterHold hold)
+        {
+            int index = holds.Count;
+            while (index > 0 && holds[index - 1].Place.Depth > hold.Place.Depth)
+                index--;
+
+            holds.Insert(index, hold);
+            for (; index < holds.Count; index++)
+            {
+                if (holds[index].Surface != null)
+                    RunHostCall(holds[index].Surface, static surface => surface.Raise());
+            }
         }
 
         private bool TryBeginHold(PresenterHold hold)
@@ -2035,6 +2057,7 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
             if (!_surfaceHolds.TryGetValue(host, out List<PresenterHold> holds))
                 return;
 
+            bool restack = false;
             foreach (PresenterHold hold in holds)
             {
                 if (!hold.IsChild)
@@ -2052,10 +2075,19 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                     continue;
 
                 hold.Place = place;
+                restack |= place.Depth != old.Depth;
                 if (!place.HasBoundsOf(old))
                     RunHostCall(hold, static moved => moved.Surface.SetBounds(moved.Place.X, moved.Place.Y, moved.Place.Width, moved.Place.Height));
 
                 ShowChildSurface(hold);
+            }
+
+            if (restack)
+            {
+                PresenterHold[] all = holds.ToArray();
+                holds.Clear();
+                foreach (PresenterHold hold in all)
+                    StackHold(holds, hold);
             }
         }
 

@@ -7895,7 +7895,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         internal void NoteWindowLayout(WinWindow Window)
         {
             WinWindowLayout Layout = new WinWindowLayout(Window.X, Window.Y, Window.Width, Window.Height, Window.Style, Window.ExStyle,
-                Window.Visible, Window.ParentHwnd, Window.MenuBarHeight, Window.OwnFrame, Window.Shape);
+                Window.Visible, Window.RedrawDisabled, Window.ParentHwnd, Window.MenuBarHeight, Window.OwnFrame, Window.Shape);
             if (Layout == Window.PublishedLayout)
                 return;
 
@@ -9193,6 +9193,8 @@ namespace Brovan.Core.Emulation.OS.Windows
                 if (Window.ClientWindowAddress != 0)
                     MaterializeUserWindow(Window);
             }
+
+            PresentChildSurfaces();
         }
 
         public ulong EnsureDpiChangeRect()
@@ -10415,6 +10417,9 @@ namespace Brovan.Core.Emulation.OS.Windows
                 LinkTopLevelWindow(Window);
             }
 
+            // The same parent again changes only the place among the siblings.
+            ChangeWindowLayout(Window);
+
             if (Win32kHelper.GetTopLevelWindow(Emulator, Window) != Window)
                 Win32k.ReferencedNtObject.Hold(Emulator, ref Window.RedirectionSurface, null);
 
@@ -11036,11 +11041,21 @@ namespace Brovan.Core.Emulation.OS.Windows
                     Y = Y,
                     Width = Width,
                     Height = Height,
+                    Depth = GetWindowDepth(Child),
                     Visible = IsRedrawHeldBack(Child) ? null : GetWindowClip(Hwnd),
                 });
             }
 
             return Places?.ToArray();
+        }
+
+        private int GetWindowDepth(WinWindow Window)
+        {
+            int Depth = 0;
+            for (; Window != null && Window.ParentHwnd != 0 && Depth < MaxWindowAncestorDepth; Depth++)
+                Window = GetWindow(Window.ParentHwnd);
+
+            return Depth;
         }
 
         private bool IsRedrawHeldBack(WinWindow Window)
@@ -11061,11 +11076,14 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (DesktopDisplay is not GuiThreadManager Manager)
                 return;
 
+            ulong Sent = 0;
             foreach ((ulong Root, _) in Manager.ChildPresenters)
             {
-                if (GetWindow(Root) is not { Destroyed: false, ParentHwnd: 0 } Window)
+                // The host window of a root that left the list is gone, and a frame would make another.
+                if (Root == Sent || !PresentedTopLevels.Contains(Root) || GetWindow(Root) is not { Destroyed: false, ParentHwnd: 0 } Window)
                     continue;
 
+                Sent = Root;
                 BuildTopLevelFrame(Window, out TopLevelFrame Frame);
                 Manager.EnqueueTopLevel(Frame);
             }
