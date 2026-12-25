@@ -25,9 +25,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         private const int AssemblyRosterOffset = TocEntriesOffset + SectionCount * TocEntrySize;
         private const int RosterHeaderSize = 0x14;
         private const int RosterEntrySize = 0x18;
-        private const int RosterEntryCount = 2;
         private const int RosterEntriesOffset = AssemblyRosterOffset + RosterHeaderSize;
-        private const int FirstSectionOffset = RosterEntriesOffset + RosterEntryCount * RosterEntrySize;
 
         private const int StringSectionHeaderSize = 0x2C;
         private const int GuidSectionHeaderSize = 0x28;
@@ -134,6 +132,13 @@ namespace Brovan.Core.Emulation.OS.Windows
             public string Version;
             public string GuestDirectory;
             public string ManifestPath;
+
+            // Of an assembly of the store.
+            public string Name;
+            public string StoreName;
+            public string Language;
+            public string IdentityText;
+
             public readonly List<AssemblyIdentity> Dependencies = new();
             public readonly List<(string Name, string LoadFrom)> Files = new();
             public readonly List<(string Name, bool Versioned, string Dll)> WindowClasses = new();
@@ -275,19 +280,53 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (!TryParseManifest(Manifest, Root))
                 return false;
 
-            foreach (AssemblyIdentity Identity in Root.Dependencies)
+            string[] Languages = GetLanguages(Instance);
+            HashSet<string> Known = new(StringComparer.OrdinalIgnoreCase);
+            HashSet<string> Asked = new(StringComparer.OrdinalIgnoreCase);
+            for (int Source = -1; Source < Assemblies.Count; Source++)
             {
-                if (Assemblies.Count >= MemoryBudget.ActivationContextAssemblies)
-                    return false;
+                foreach (AssemblyIdentity Identity in Source < 0 ? Root.Dependencies : Assemblies[Source].Dependencies)
+                {
+                    if (!Asked.Add($"{Identity.Name}\n{Identity.Version}\n{Identity.PublicKeyToken}\n{Identity.ProcessorArchitecture}\n{Identity.Language}"))
+                        continue;
 
-                if (TryResolveAssembly(Instance, Identity, Architecture, out AssemblyManifest Assembly, out bool NoStore))
-                    Assemblies.Add(Assembly);
-                else if (RequireAll && !NoStore && !Identity.Optional)
-                    return false;
+                    if (Asked.Count > MemoryBudget.ActivationContextAssemblies)
+                        return false;
+
+                    if (TryResolveAssembly(Instance, Identity, Architecture, Languages, out AssemblyManifest Assembly, out bool NoStore))
+                    {
+                        if (Known.Add(Assembly.GuestDirectory))
+                            Assemblies.Add(Assembly);
+                    }
+                    else if (RequireAll && !NoStore && !Identity.Optional)
+                    {
+                        return false;
+                    }
+                }
             }
 
             return true;
         }
+
+        private const string NeutralLanguage = "none";
+
+        private static string[] GetLanguages(BinaryEmulator Instance)
+        {
+            List<string> Languages = new();
+            string Name = NtQueryInstallUILanguage.QueryInstallLanguageName(Instance);
+            for (int Length = Name.Length; Length > 0; Length = Name.LastIndexOf('-', Length - 1))
+                Languages.Add(Name.Substring(0, Length));
+
+            Languages.Add(NeutralLanguage);
+            return Languages.ToArray();
+        }
+
+        private const int StoreNameLength = 40;
+        private const int StoreLanguageLength = 8;
+
+        // A folder of the store has the start and the end of a part that is too long.
+        private static string Shorten(string Part, int Length)
+            => Part.Length <= Length ? Part : Part.Substring(0, Length / 2 - 1) + ".." + Part.Substring(Part.Length - (Length / 2 - 1));
 
         // Manifest resources can contain padding after the root element.
         private static bool TryParseManifest(byte[] Manifest, AssemblyManifest Content)
@@ -396,7 +435,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         private static bool IsSettingsNamespace(string Namespace)
             => Namespace.StartsWith(SettingsNamespacePrefix, StringComparison.Ordinal) && Namespace.EndsWith(SettingsNamespaceSuffix, StringComparison.Ordinal);
 
-        private static bool TryResolveAssembly(BinaryEmulator Instance, AssemblyIdentity Identity, BinaryArchitecture Architecture,
+        private static bool TryResolveAssembly(BinaryEmulator Instance, AssemblyIdentity Identity, BinaryArchitecture Architecture, string[] Languages,
             out AssemblyManifest Assembly, out bool NoStore)
         {
             Assembly = null;
@@ -405,19 +444,31 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (!string.IsNullOrEmpty(Identity.ProcessorArchitecture) && Identity.ProcessorArchitecture != "*")
                 ArchitectureName = Identity.ProcessorArchitecture.ToLowerInvariant();
 
-            string Language = string.IsNullOrEmpty(Identity.Language) || Identity.Language == "*"
-                ? "none"
-                : Identity.Language.ToLowerInvariant();
-
             string Token = (Identity.PublicKeyToken ?? string.Empty).ToLowerInvariant();
-            string Prefix = $"{ArchitectureName}_{Identity.Name.ToLowerInvariant()}_{Token}_";
-            string LanguagePart = $"_{Language}_";
+            string Prefix = $"{ArchitectureName}_{Shorten(Identity.Name.ToLowerInvariant(), StoreNameLength)}_{Token}_";
 
             List<WinDirectoryEntry> Candidates = NtQueryDirectoryFileCommon.ListDirectory(StoreGuestPath, Prefix + "*", null);
             NoStore = Candidates == null;
             if (NoStore)
                 return false;
 
+            if (Identity.Language != "*")
+                return TryPickAssembly(Instance, Candidates, Identity, ArchitectureName, Token, Prefix, string.IsNullOrEmpty(Identity.Language) ? NeutralLanguage : Identity.Language, out Assembly);
+
+            foreach (string Language in Languages)
+            {
+                if (TryPickAssembly(Instance, Candidates, Identity, ArchitectureName, Token, Prefix, Language, out Assembly))
+                    return true;
+            }
+
+            return false;
+        }
+
+        private static bool TryPickAssembly(BinaryEmulator Instance, List<WinDirectoryEntry> Candidates, AssemblyIdentity Identity, string ArchitectureName, string Token, string Prefix, string Language,
+            out AssemblyManifest Assembly)
+        {
+            Assembly = null;
+            string LanguagePart = $"_{Shorten(Language.ToLowerInvariant(), StoreLanguageLength)}_";
             string Best = null;
             string BestVersionText = null;
             Version BestVersion = null;
@@ -458,6 +509,12 @@ namespace Brovan.Core.Emulation.OS.Windows
             {
                 Version = BestVersionText,
                 GuestDirectory = StoreGuestPath + "\\" + Best + "\\",
+                Name = Identity.Name,
+                StoreName = Best,
+                ManifestPath = StoreManifestsGuestPath + Best + ".manifest",
+                Language = Language == NeutralLanguage ? null : Language,
+                IdentityText = Identity.Name + (Language == NeutralLanguage ? "" : $",language=\"{Language.ToLowerInvariant()}\"")
+                    + $",processorArchitecture=\"{ArchitectureName}\",publicKeyToken=\"{Token}\",type=\"win32\",version=\"{BestVersionText}\"",
             };
 
             string ManifestPath = GeneralHelper.IO.ResolveHostPath(StoreManifestsGuestPath + Best + ".manifest", BinaryFormat.PE);
@@ -487,7 +544,10 @@ namespace Brovan.Core.Emulation.OS.Windows
             Context = default;
             ContextWriter Writer = new ContextWriter(MemoryBudget.ActivationContextBytes);
 
-            if (!Writer.TryReserve(FirstSectionOffset, out _))
+            List<AssemblyManifest> Sources = new(Assemblies.Count + 1) { Root };
+            Sources.AddRange(Assemblies);
+            int RosterEntryCount = RootRosterIndex + Sources.Count;
+            if (!Writer.TryReserve(RosterEntriesOffset + RosterEntryCount * RosterEntrySize, out _))
                 return false;
 
             Writer.Write32(0x00, ActivationContextMagic);
@@ -502,12 +562,9 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             Writer.Write32(AssemblyRosterOffset + 0x00, RosterHeaderSize);
             Writer.Write32(AssemblyRosterOffset + 0x04, 1u);
-            Writer.Write32(AssemblyRosterOffset + 0x08, RosterEntryCount);
+            Writer.Write32(AssemblyRosterOffset + 0x08, (uint)RosterEntryCount);
             Writer.Write32(AssemblyRosterOffset + 0x0C, RosterEntriesOffset);
             Writer.Write32(RosterEntriesOffset, RosterEntryInvalid);
-
-            List<AssemblyManifest> Sources = new(Assemblies.Count + 1) { Root };
-            Sources.AddRange(Assemblies);
 
             for (int Index = 0; Index < SectionIds.Length; Index++)
             {
@@ -515,7 +572,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 int Base = Writer.Length;
                 bool Written = Id switch
                 {
-                    AssemblyInformationSectionId => TryWriteAssemblySection(Writer, Root),
+                    AssemblyInformationSectionId => TryWriteAssemblySection(Writer, Sources),
                     DllRedirectionSectionId => TryWriteDllRedirectionSection(Writer, Sources),
                     WindowClassRedirectionSectionId => TryWriteWindowClassSection(Writer, Sources),
                     ApplicationSettingsSectionId => TryWriteSettingsSection(Writer, Root.Settings),
@@ -545,31 +602,67 @@ namespace Brovan.Core.Emulation.OS.Windows
             return true;
         }
 
-        private static bool TryWriteAssemblySection(ContextWriter Writer, AssemblyManifest Root)
+        private static bool TryWriteAssemblySection(ContextWriter Writer, List<AssemblyManifest> Sources)
         {
-            if (!TryBeginStringSection(Writer, 1, out int Base)
-                || !Writer.TryWriteString(string.Empty, out int KeyOffset, out _)
-                || !Writer.TryReserve(AssemblyInformationSize, out int Information)
-                || !Writer.TryWriteString(Root.ManifestPath ?? string.Empty, out int PathOffset, out int PathBytes))
+            if (!TryBeginStringSection(Writer, Sources.Count, out int Base))
                 return false;
 
-            Writer.Write32(Information + 0x00, AssemblyInformationSize);
-            Writer.Write32(Information + 0x04, RootAssembly | PrivateAssembly);
-            Writer.Write32(Information + 0x10, ManifestPathWin32File);
-            Writer.Write32(Information + 0x14, (uint)PathBytes);
-            Writer.Write32(Information + 0x18, (uint)(PathOffset - Base));
-            Writer.Write32(Information + 0x24, 1u);
-            Writer.Write32(Information + 0x40, 1u);
-
-            int InformationBytes = Writer.Length - Information;
-            WriteStringEntry(Writer, Base, 0, KeyOffset, 0, Information, InformationBytes, RootRosterIndex);
-
-            int Entry = RosterEntriesOffset + RootRosterIndex * RosterEntrySize;
-            Writer.Write32(Entry + 0x00, RosterEntryRoot);
-            Writer.Write32(Entry + 0x10, (uint)Information);
-            Writer.Write32(Entry + 0x14, (uint)InformationBytes);
             Writer.Write32(AssemblyRosterOffset + 0x10, (uint)Base);
+            for (int Index = 0; Index < Sources.Count; Index++)
+            {
+                AssemblyManifest Assembly = Sources[Index];
+                bool IsRoot = Index == 0;
+                if (!Writer.TryWriteString(Assembly.Name ?? string.Empty, out int KeyOffset, out int KeyBytes) || !Writer.TryReserve(AssemblyInformationSize, out int Information)
+                    || !TryWriteText(Assembly.IdentityText, 0x08) || !TryWriteText(Assembly.ManifestPath, 0x14) || !TryWriteText(Assembly.StoreName, 0x50)
+                    || !TryWriteText(Assembly.Language, 0x5C))
+                {
+                    return false;
+                }
+
+                Writer.Write32(Information + 0x00, AssemblyInformationSize);
+                Writer.Write32(Information + 0x04, IsRoot ? RootAssembly | PrivateAssembly : 0);
+                Writer.Write32(Information + 0x10, ManifestPathWin32File);
+                Writer.Write32(Information + 0x24, 1u);
+                Writer.Write32(Information + 0x40, 1u);
+
+                int InformationBytes = Writer.Length - Information;
+                WriteStringEntry(Writer, Base, Index, KeyOffset, KeyBytes, Information, InformationBytes, RootRosterIndex + Index);
+
+                int Entry = RosterEntriesOffset + (RootRosterIndex + Index) * RosterEntrySize;
+                Writer.Write32(Entry + 0x00, IsRoot ? RosterEntryRoot : 0);
+                Writer.Write32(Entry + 0x10, (uint)Information);
+                Writer.Write32(Entry + 0x14, (uint)InformationBytes);
+                if (!IsRoot)
+                {
+                    Writer.Write32(Entry + 0x04, HashName(Assembly.Name));
+                    Writer.Write32(Entry + 0x08, (uint)KeyOffset);
+                    Writer.Write32(Entry + 0x0C, (uint)KeyBytes);
+                }
+
+                bool TryWriteText(string Text, int Field)
+                {
+                    if (string.IsNullOrEmpty(Text))
+                        return true;
+
+                    if (!Writer.TryWriteString(Text, out int Offset, out int Bytes))
+                        return false;
+
+                    Writer.Write32(Information + Field, (uint)Bytes);
+                    Writer.Write32(Information + Field + 4, (uint)(Offset - Base));
+                    return true;
+                }
+            }
+
             return true;
+        }
+
+        // NT: HASH_STRING_ALGORITHM_X65599.
+        private static uint HashName(string Name)
+        {
+            uint Hash = 0;
+            foreach (char Character in Name)
+                Hash = Hash * 65599 + char.ToUpperInvariant(Character);
+            return Hash;
         }
 
         private static bool TryWriteDllRedirectionSection(ContextWriter Writer, List<AssemblyManifest> Sources)

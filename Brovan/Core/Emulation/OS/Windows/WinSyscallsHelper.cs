@@ -3359,21 +3359,11 @@ namespace Brovan.Core.Emulation.OS.Windows
                 NativeSystemView: true);
         }
 
-        private const string FallbackMuiCulture = "en-US";
-
         internal string ResolveSystemMuiFile(string Name)
         {
-            string Installed = FallbackMuiCulture;
-            try
-            {
-                Installed = System.Globalization.CultureInfo.GetCultureInfo(NtQueryInstallUILanguage.QueryInstallLanguage(Emulator)).Name;
-            }
-            catch (System.Globalization.CultureNotFoundException)
-            {
-            }
-
+            string Installed = NtQueryInstallUILanguage.QueryInstallLanguageName(Emulator);
             return ResolveExistingMuiFile(Installed, Name)
-                ?? (Installed == FallbackMuiCulture ? null : ResolveExistingMuiFile(FallbackMuiCulture, Name));
+                ?? (Installed == NtQueryInstallUILanguage.DefaultInstallLanguageName ? null : ResolveExistingMuiFile(NtQueryInstallUILanguage.DefaultInstallLanguageName, Name));
         }
 
         private static string ResolveExistingMuiFile(string Culture, string Name)

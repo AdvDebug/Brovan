@@ -1,4 +1,6 @@
 using System;
+using System.Buffers.Binary;
+using System.Collections.Generic;
 using System.Globalization;
 using System.Text;
 using Brovan.Core.Helpers;
@@ -47,6 +49,29 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return LanguageId;
 
             return DefaultInstallLanguage;
+        }
+
+        private const string UiLanguagesKey = @"\Registry\Machine\SYSTEM\CurrentControlSet\Control\MUI\UILanguages";
+        internal const string DefaultInstallLanguageName = "en-US";
+
+        internal static string QueryInstallLanguageName(BinaryEmulator Instance)
+        {
+            WinSysHelper Helper = Instance.WinHelper;
+            ushort Language = QueryInstallLanguage(Instance);
+            WinRegKey Installed = Helper.ResolveRegistryKey(UiLanguagesKey);
+            if (Installed == null || !Helper.TryCollectRegistrySubKeyNames(Installed, out List<string> Names))
+                return DefaultInstallLanguageName;
+
+            foreach (string Name in Names)
+            {
+                if (Helper.ResolveRegistryKey(UiLanguagesKey + @"\" + Name) is { } Key && Helper.TryGetRegistryValue(Key, "LCID", out ValueNode Value)
+                    && Value?.Data is { Length: >= sizeof(uint) } Data && BinaryPrimitives.ReadUInt32LittleEndian(Data) == Language)
+                {
+                    return Name;
+                }
+            }
+
+            return DefaultInstallLanguageName;
         }
 
         private static bool TryParseLanguageId(byte[] Data, out ushort LanguageId)
