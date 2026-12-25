@@ -15,8 +15,15 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         private const int TenthsOfMillimetrePerInch = 254;
 
         // RASTERCAPS: RC_BITBLT | RC_BITMAP64 | RC_GDI20_OUTPUT | RC_DI_BITMAP | RC_DIBTODEV | RC_BIGFONT
-        // | RC_STRETCHBLT | RC_STRETCHDIB
-        private const int RasterCaps = 0x00002E99;
+        // | RC_STRETCHBLT | RC_FLOODFILL | RC_STRETCHDIB | RC_OP_DX_OUTPUT
+        private const int RasterCaps = 0x00007E99;
+
+        private const int AllCurves = 0x1FF;
+        private const int AllLines = 0xFE;
+        private const int AllPolygons = 0xFF;
+        private const int TextCaps = 0x7807;
+        private const int DotLength = 36;
+        private const int DotDiagonal = 51;
 
         public NTSTATUS Handle(BinaryEmulator Instance)
         {
@@ -55,8 +62,18 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 2 => 1, // TECHNOLOGY: DT_RASDISPLAY
                 12 => Win32kHelper.DisplayBitsPerPixel, // BITSPIXEL
                 14 => 1, // PLANES
+                16 => -1, // NUMBRUSHES
+                18 => -1, // NUMPENS
                 24 => -1, // NUMCOLORS
+                28 => AllCurves,
+                30 => AllLines,
+                32 => AllPolygons,
+                34 => TextCaps,
+                36 => 1, // CLIPCAPS: CP_RECTANGLE
                 38 => RasterCaps,
+                40 => DotLength, // ASPECTX
+                42 => DotLength, // ASPECTY
+                44 => DotDiagonal, // ASPECTXY
                 108 => 24, // COLORRES
                 116 => 60, // VREFRESH
                 121 => 0x00000003, // COLORMGMTCAPS: CM_DEVICE_ICM | CM_GAMMA_RAMP

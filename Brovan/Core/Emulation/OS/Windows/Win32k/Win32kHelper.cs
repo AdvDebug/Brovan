@@ -2213,6 +2213,25 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 ? Dc.OfDesktop ? Instance.WinHelper.DesktopWindowHandle : Dc.Foreign?.Hwnd ?? Dc.Hwnd
                 : 0;
 
+        // A DC of no window has its origin at the origin of the screen.
+        internal static bool TryGetDcScreenOrigin(BinaryEmulator Instance, ulong Hdc, out int X, out int Y)
+        {
+            X = 0;
+            Y = 0;
+            if (!GetState(Instance).DeviceContexts.TryGetValue(Hdc, out Win32kDeviceContext Dc))
+                return false;
+
+            WinWindow Window = Instance.WinHelper.GetWindow(Dc.Hwnd);
+            if (Window == null)
+                return true;
+
+            GetScreenRects(Instance, Window, out GdiClipRect Outer, out GdiClipRect Client);
+            GdiClipRect Area = Win32kDpi.ConvertRect(Dc.WindowDc ? Outer : Client, Window.DpiContext, Win32kDpi.GetThreadContext(Instance));
+            X = Area.Left;
+            Y = Area.Top;
+            return true;
+        }
+
         internal static bool IsKnownDc(BinaryEmulator Instance, ulong Hdc)
         {
             if (Hdc == 0)
