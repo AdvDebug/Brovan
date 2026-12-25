@@ -9205,14 +9205,12 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                     ? ApplyHostResize(Instance, Root, WParam, LParam)
                     : ApplyHostMove(Instance, Root, WParam, LParam);
 
+                // NT delivers WM_SIZE and WM_MOVE from DefWindowProc's answer to WM_WINDOWPOSCHANGED.
                 if (Changed)
                     QueueWindowPosChanged(Instance, State, Root, Message == WM_SIZE ? SwpNoMove | SwpNoClientMove : SwpNoSize | SwpNoClientSize);
 
                 Present = true;
-
-                // NT delivers WM_SIZE and WM_MOVE from DefWindowProc's answer to WM_WINDOWPOSCHANGED.
-                if (Changed)
-                    return;
+                return;
             }
 
             if (Win32kRawInput.DeliverHostEvent(Instance, Root, Message, WParam, LParam))
@@ -11319,8 +11317,11 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 OuterHeight = Height + (uint)(InsetTop + InsetBottom);
             }
 
+            // The program hears of a state that it set itself when the host shows it.
+            bool Owed = Window.OwesStateMessage && Minimized == Window.Minimized && Maximized == Window.Maximized;
+            Window.OwesStateMessage &= !Owed;
             if (Minimized == Window.Minimized && Maximized == Window.Maximized && OuterWidth == Window.Width && OuterHeight == Window.Height)
-                return false;
+                return Owed;
 
             bool Restored = Window.Minimized && !Minimized;
             DropOutdatedFrame(Window);
@@ -11353,6 +11354,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             {
                 Window.NotePlaceRequest(true, true);
                 Window.StateRevision = Window.PlaceRevision;
+                Window.OwesStateMessage = Minimized || Maximized;
             }
 
             TakeShowState(Window, Minimized, Maximized);
