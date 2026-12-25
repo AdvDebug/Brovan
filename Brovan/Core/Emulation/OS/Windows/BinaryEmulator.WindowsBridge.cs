@@ -204,6 +204,8 @@ namespace Brovan.Core.Emulation
             }
         }
 
+        public uint GetLastWinError() => WindowsGuest?.GetLastWinError(this) ?? 0;
+
         public void SetLastWinError(uint LastError)
         {
             WindowsGuest?.SetLastWinError(this, LastError);

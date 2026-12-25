@@ -541,6 +541,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             public ulong CursorHandle;
             public ulong UpdateLockWindow;
             public ulong StockCursor;
+            public readonly ulong[] SystemIcons = new ulong[Win32k.SystemIcons.Count];
             public bool CursorAssigned;
             public int CursorShowCount;
             public bool CursorHidden;
@@ -11753,9 +11754,28 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             return Image;
         }
 
+        internal static ulong GetSystemIcon(BinaryEmulator Instance, int Index) => GetState(Instance).SystemIcons[Index];
+
+        // Another thread can have loaded the same icon in the meantime.
+        internal static ulong KeepSystemIcon(BinaryEmulator Instance, int Index, ulong Loaded)
+        {
+            ref ulong Icon = ref GetState(Instance).SystemIcons[Index];
+            if (Icon == 0 && TryGetCursorIcon(Instance, Loaded, out _))
+                Icon = Loaded;
+            else if (Loaded != Icon)
+                DestroyCursorIcon(Instance, Loaded);
+
+            return Icon;
+        }
+
         internal static bool DestroyCursorIcon(BinaryEmulator Instance, ulong Handle)
         {
             Win32kState State = GetState(Instance);
+
+            // NT: a program does not own these, and its call succeeds.
+            if (Handle != 0 && Array.IndexOf(State.SystemIcons, Handle) >= 0)
+                return true;
+
             if (!State.CursorIcons.Remove(Handle))
                 return false;
 

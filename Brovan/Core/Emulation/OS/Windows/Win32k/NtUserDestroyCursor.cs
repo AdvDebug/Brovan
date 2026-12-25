@@ -9,7 +9,8 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             ulong Cursor = Instance.WinHelper.GetArg(0);
             bool Destroyed = Win32kHelper.DestroyCursorIcon(Instance, Cursor);
 
-            Instance.SetLastWinError(Destroyed ? 0u : Win32kHelper.ERROR_INVALID_HANDLE);
+            if (!Destroyed)
+                Instance.SetLastWinError(Win32kHelper.ERROR_INVALID_HANDLE);
             Instance.SetBooleanSyscallReturn(Destroyed);
             return NTSTATUS.STATUS_SUCCESS;
         }

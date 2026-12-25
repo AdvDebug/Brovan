@@ -2019,6 +2019,12 @@ namespace Brovan.Core.Emulation.Guests
                 Instance._emulator.WriteMemory(Teb + 0x34, LastError);
         }
 
+        public uint GetLastWinError(BinaryEmulator Instance)
+        {
+            ulong Teb = GetCurrentTeb(Instance);
+            return Teb == 0 ? 0 : Instance.ReadMemoryUInt(Teb + (Instance._binary.Architecture == BinaryArchitecture.x64 ? 0x68u : 0x34u));
+        }
+
         public void SetLastStatusValue(BinaryEmulator Instance, NTSTATUS Status)
         {
             ulong Teb = GetCurrentTeb(Instance);
