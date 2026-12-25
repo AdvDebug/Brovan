@@ -10503,58 +10503,71 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             if (!Window.Visible || Window.Minimized)
                 return;
 
-            bool Child = (Window.Style & WindowStyleChild) != 0;
-            GetHostFrameInsets(Instance, Window, out int HostLeft, out int HostTop, out int HostRight, out int HostBottom);
-            if (!Child)
+            if ((Window.Style & WindowStyleChild) == 0)
             {
                 GetContentInsets(Instance, Window, out int GuestLeft, out int GuestTop, out int GuestRight, out int GuestBottom);
                 if ((GuestLeft | GuestTop | GuestRight | GuestBottom) == 0)
                     return;
             }
 
-            uint Style = Window.Style;
-            uint ExStyle = Window.ExStyle;
             ulong Hdc = CreateDeviceContext(Instance, Window.Hwnd, true);
             if (Hdc == 0)
                 return;
 
-            GdiClipRect Rect = new GdiClipRect { Left = HostLeft, Top = HostTop, Right = (int)Window.Width - HostRight, Bottom = (int)Window.Height - HostBottom };
+            DrawWindowFrame(Instance, Window, Hdc);
+            ReleaseDeviceContext(Instance, Hdc);
+        }
+
+        // The host draws the outer frame of a top-level window, so only a DC of the program needs it.
+        internal static void DrawWindowFrame(BinaryEmulator Instance, WinWindow Window, ulong Hdc, bool Outer = false)
+        {
+            GdiClipRect Rect = new GdiClipRect { Right = (int)Window.Width, Bottom = (int)Window.Height };
+            bool Child = (Window.Style & WindowStyleChild) != 0;
+            if (Child || Outer)
+                DrawOuterFrame(Instance, Window, Hdc, ref Rect);
+
             if (!Child)
+            {
+                GetHostFrameInsets(Instance, Window, out int Left, out int Top, out int Right, out int Bottom);
+                Rect = new GdiClipRect { Left = Left, Top = Top, Right = (int)Window.Width - Right, Bottom = (int)Window.Height - Bottom };
                 Rect.Top += Win32kMenu.DrawBar(Instance, Window, Hdc, Rect);
-            else if ((ExStyle & WindowExStyleWindowEdge) != 0)
-            {
-                DrawFrameLine(Instance, Hdc, ref Rect, COLOR_3DLIGHT, COLOR_3DDKSHADOW);
-                DrawFrameLine(Instance, Hdc, ref Rect, COLOR_BTNHIGHLIGHT, COLOR_BTNSHADOW);
-            }
-            else if ((ExStyle & WindowExStyleStaticEdge) != 0)
-            {
-                DrawFrameLine(Instance, Hdc, ref Rect, COLOR_BTNSHADOW, COLOR_BTNHIGHLIGHT);
             }
 
-            if (Child)
-            {
-                int Sizing = GetSizingBorder(Instance, Window);
-                for (int i = 0; i < Sizing; i++)
-                    DrawFrameLine(Instance, Hdc, ref Rect, COLOR_ACTIVEBORDER, COLOR_ACTIVEBORDER);
-            }
-
-            if (Child && ((Style & (WindowStyleBorder | WindowStyleDlgFrame)) != 0 || (ExStyle & WindowExStyleDlgModalFrame) != 0))
-            {
-                int Color = (Style & (WindowStyleBorder | WindowStyleDlgFrame)) == WindowStyleBorder && (ExStyle & WindowExStyleDlgModalFrame) == 0
-                    ? COLOR_WINDOWFRAME
-                    : COLOR_BTNFACE;
-                DrawFrameLine(Instance, Hdc, ref Rect, Color, Color);
-            }
-
-            if ((ExStyle & WindowExStyleClientEdge) != 0)
+            if ((Window.ExStyle & WindowExStyleClientEdge) != 0)
             {
                 DrawFrameLine(Instance, Hdc, ref Rect, COLOR_BTNSHADOW, COLOR_BTNHIGHLIGHT);
                 DrawFrameLine(Instance, Hdc, ref Rect, COLOR_3DDKSHADOW, COLOR_3DLIGHT);
             }
 
             DrawScrollBars(Instance, Window, Hdc);
-            ReleaseDeviceContext(Instance, Hdc);
         }
+
+        private static void DrawOuterFrame(BinaryEmulator Instance, WinWindow Window, ulong Hdc, ref GdiClipRect Rect)
+        {
+            if ((Window.ExStyle & WindowExStyleWindowEdge) != 0)
+            {
+                DrawFrameLine(Instance, Hdc, ref Rect, COLOR_3DLIGHT, COLOR_3DDKSHADOW);
+                DrawFrameLine(Instance, Hdc, ref Rect, COLOR_BTNHIGHLIGHT, COLOR_BTNSHADOW);
+            }
+            else if ((Window.ExStyle & WindowExStyleStaticEdge) != 0)
+            {
+                DrawFrameLine(Instance, Hdc, ref Rect, COLOR_BTNSHADOW, COLOR_BTNHIGHLIGHT);
+            }
+
+            int Sizing = GetSizingBorder(Instance, Window);
+            for (int i = 0; i < Sizing; i++)
+                DrawFrameLine(Instance, Hdc, ref Rect, COLOR_ACTIVEBORDER, COLOR_ACTIVEBORDER);
+
+            if ((Window.Style & (WindowStyleBorder | WindowStyleDlgFrame)) != 0 || (Window.ExStyle & WindowExStyleDlgModalFrame) != 0)
+            {
+                int Color = GetFrameLineColor(Window);
+                DrawFrameLine(Instance, Hdc, ref Rect, Color, Color);
+            }
+        }
+
+        // NT: the thin line around a window, and the one below its menu bar.
+        internal static int GetFrameLineColor(WinWindow Window)
+            => (Window.ExStyle & (WindowExStyleWindowEdge | WindowExStyleClientEdge)) == 0 ? COLOR_WINDOWFRAME : COLOR_BTNFACE;
 
         // NT: one pixel of DrawEdge with BF_RECT. The bottom and right lines go last, so they own the far corners.
         private static void DrawFrameLine(BinaryEmulator Instance, ulong Hdc, ref GdiClipRect Rect, int TopLeft, int BottomRight)
@@ -12896,7 +12909,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             return Rect.Right <= Rect.Left || Rect.Bottom <= Rect.Top;
         }
 
-        private const int MaxWindowTreeDepth = 64;
+        internal const int MaxWindowTreeDepth = 64;
 
         // The plain callback shape passes hwnd, message, wParam and lParam unchanged. The
         // DispatchMessage-shaped entry beside it carries no lParam, only a pointer to the MSG.
@@ -13245,6 +13258,12 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 return true;
             }
 
+            if (Message == WindowPrint.WM_PRINT)
+            {
+                Status = Win32kRoutine.Start(Instance, Routine => WindowPrint.Print(Instance, Routine, Window, WParam, LParam));
+                return true;
+            }
+
             return ContextMenu.TryHandle(Instance, Window, Message, LParam, out Status) || MenuKeys.TryHandle(Instance, Window, Message, WParam, LParam, out Status);
         }
 
@@ -13445,7 +13464,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             if (GetDcClipBox(Instance, Hdc, out GdiClipRect Box) == RegionNull)
                 return false;
 
-            if ((GetWindowClassStyle(Instance, Paint) & ClassStyleParentDc) != 0)
+            if (DrawsInParentDc(Instance, Paint))
             {
                 GetClientSize(Instance, Paint, out int ClientWidth, out int ClientHeight);
                 Box = Intersect(Box, new GdiClipRect { Right = ClientWidth, Bottom = ClientHeight });
@@ -13493,6 +13512,8 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             WinWindowClass Class = Window.ClassAtom == 0 ? null : Instance.WinHelper.GetWindowClass(Window.ClassAtom);
             return Class?.Style ?? 0;
         }
+
+        internal static bool DrawsInParentDc(BinaryEmulator Instance, WinWindow Window) => (GetWindowClassStyle(Instance, Window) & ClassStyleParentDc) != 0;
 
         private const uint ClassStyleParentDc = 0x0080;
         private const ulong ControlColorTypeCount = 7;

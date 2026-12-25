@@ -974,11 +974,8 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             Win32kHelper.PatBltDcPixels(Instance, Hdc, Rect.Left, Rect.Top, Width, BarHeight, Win32kHelper.PatCopy, Background);
             if (Menu.Height < Area)
             {
-                int Line = (Window.ExStyle & (Win32kHelper.WindowExStyleWindowEdge | Win32kHelper.WindowExStyleClientEdge)) == 0
-                    ? Win32kHelper.COLOR_WINDOWFRAME
-                    : Win32kHelper.COLOR_BTNFACE;
                 Win32kHelper.PatBltDcPixels(Instance, Hdc, Rect.Left, Rect.Top + Menu.Height, Width, 1, Win32kHelper.PatCopy,
-                    Instance.WinHelper.GetSystemColor(Line));
+                    Instance.WinHelper.GetSystemColor(Win32kHelper.GetFrameLineColor(Window)));
             }
 
             MenuCanvas Canvas = GetBarCanvas(Instance, Window, Hdc);

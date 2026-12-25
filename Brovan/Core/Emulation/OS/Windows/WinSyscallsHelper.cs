@@ -7162,6 +7162,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             DcAttrViewportExtYOffset, 1,
         ];
 
+        private const int DcAttrUnmirroredWindowOrgXOffset = 0x130;
         private const int DcAttrWindowOrgXOffset = 0x134;
         private const int DcAttrWindowOrgYOffset = 0x138;
         private const int DcAttrViewportOrgXOffset = 0x144;
@@ -7268,6 +7269,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         private const int DcAttrXformFlagsOffset = 0x154;
         private const uint XformFlagsWorldIdentity = 0x2;
         private const uint XformFlagsWorldChanged = 0x80B0;
+        private const uint XformFlagsOriginChanged = 0x2010;
 
         public void MarkDcWorldTransformChanged(ulong Hdc, bool Identity)
         {
@@ -7385,6 +7387,33 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             return Emulator._emulator.WriteMemory(DcAttr + DcAttrViewportOrgXOffset, unchecked(OldX + (uint)X), 4)
                 && Emulator._emulator.WriteMemory(DcAttr + DcAttrViewportOrgYOffset, unchecked(OldY + (uint)Y), 4);
+        }
+
+        internal void ReadDcWindowOrigin(ulong Hdc, out int X, out int Y)
+        {
+            X = 0;
+            Y = 0;
+            ulong DcAttr = GetDcAttributeAddress(Hdc);
+            if (DcAttr == 0)
+                return;
+
+            X = unchecked((int)Emulator.ReadMemoryUInt(DcAttr + DcAttrWindowOrgXOffset));
+            Y = unchecked((int)Emulator.ReadMemoryUInt(DcAttr + DcAttrWindowOrgYOffset));
+        }
+
+        // NT: GreSetWindowOrg.
+        internal void SetDcWindowOrigin(ulong Hdc, int X, int Y)
+        {
+            ulong DcAttr = GetDcAttributeAddress(Hdc);
+            if (DcAttr == 0)
+                return;
+
+            Span<byte> Origin = stackalloc byte[12];
+            BinaryPrimitives.WriteInt32LittleEndian(Origin, X);
+            BinaryPrimitives.WriteInt32LittleEndian(Origin.Slice(DcAttrWindowOrgXOffset - DcAttrUnmirroredWindowOrgXOffset), X);
+            BinaryPrimitives.WriteInt32LittleEndian(Origin.Slice(DcAttrWindowOrgYOffset - DcAttrUnmirroredWindowOrgXOffset), Y);
+            Emulator.WriteMemory(DcAttr + DcAttrUnmirroredWindowOrgXOffset, Origin);
+            Emulator._emulator.WriteMemory(DcAttr + DcAttrXformFlagsOffset, Emulator.ReadMemoryUInt(DcAttr + DcAttrXformFlagsOffset) | XformFlagsOriginChanged, 4);
         }
 
         // gdi32 reads this back out of DC_ATTR and only calls the kernel when it cannot batch the change.

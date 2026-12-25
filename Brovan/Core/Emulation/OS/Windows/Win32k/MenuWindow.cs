@@ -9,14 +9,9 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         private const int FrameWidth = 3;
         private const ushort ClassAtom = 32768;
 
-        private const uint WM_PRINT = 0x0317;
-        private const uint WM_PRINTCLIENT = 0x0318;
         private const uint WM_MOUSEACTIVATE = 0x0021;
         private const uint WM_NCCALCSIZE = 0x0083;
         private const uint MN_GETHMENU = 0x01E1;
-        private const uint PrfNonClient = 0x02;
-        private const uint PrfClient = 0x04;
-        private const uint PrfEraseBackground = 0x08;
         private const ulong MaNoActivate = 3;
 
         internal static bool BeginCreate(BinaryEmulator Instance, MenuPopup Popup, ulong Owner, bool RightToLeft)
@@ -225,12 +220,12 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                     Status = Win32kRoutine.Start(Instance, _ => Paint(Instance, Window));
                     return true;
 
-                case WM_PRINTCLIENT:
+                case WindowPrint.WM_PRINTCLIENT:
                     Status = Win32kRoutine.Start(Instance, _ => DrawItems(Instance, Popup, WParam));
                     return true;
 
-                case WM_PRINT:
-                    Status = Win32kRoutine.Start(Instance, _ => Print(Instance, Popup, WParam, (uint)LParam));
+                case WindowPrint.WM_PRINT:
+                    Status = Win32kRoutine.Start(Instance, Routine => Print(Instance, Routine, Window, WParam, LParam));
                     return true;
 
                 case Win32kHelper.WM_NCPAINT:
@@ -293,31 +288,20 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             }
         }
 
-        // For a DC of the program, so the client area goes where its origin is moved to.
-        private static IEnumerator<RoutineStep> Print(BinaryEmulator Instance, MenuPopup Popup, ulong Hdc, uint Flags)
+        private static IEnumerator<RoutineStep> Print(BinaryEmulator Instance, Win32kRoutine Routine, WinWindow Window, ulong Hdc, ulong Flags)
         {
-            WinWindow Window = Popup.Window;
-            Win32kHelper.GetFrameInsets(Instance, Window, out int Left, out int Top, out _, out _);
-            if ((Flags & PrfNonClient) != 0)
+            bool HasFrame = (Flags & WindowPrint.PrfNonClient) != 0;
+            Instance.WinHelper.ReadDcWindowOrigin(Hdc, out int X, out int Y);
+            if (HasFrame)
+            {
                 DrawFrame(Instance, Window, Hdc);
-            if ((Flags & (PrfClient | PrfEraseBackground)) == 0 || !Instance.WinHelper.MoveDcOrigin(Hdc, Left, Top))
-                yield break;
-
-            try
-            {
-                if ((Flags & PrfEraseBackground) != 0)
-                {
-                    Win32kHelper.GetClientSize(Instance, Window, out int Width, out int Height);
-                    Fill(Instance, Hdc, MakeRect(0, 0, Width, Height), Win32kMenu.GetBackground(Instance, Popup.Menu, false));
-                }
-
-                if ((Flags & PrfClient) != 0)
-                    yield return RoutineStep.Call(DrawItems(Instance, Popup, Hdc));
+                Win32kHelper.GetFrameInsets(Instance, Window, out int Left, out int Top, out _, out _);
+                Instance.WinHelper.SetDcWindowOrigin(Hdc, X - Left, Y - Top);
             }
-            finally
-            {
-                Instance.WinHelper.MoveDcOrigin(Hdc, -Left, -Top);
-            }
+
+            yield return RoutineStep.Call(WindowPrint.Print(Instance, Routine, Window, Hdc, Flags & ~WindowPrint.PrfNonClient));
+            if (HasFrame)
+                Instance.WinHelper.SetDcWindowOrigin(Hdc, X, Y);
         }
 
         private static void Fill(BinaryEmulator Instance, ulong Hdc, in GdiClipRect Rect, uint Color) => Win32kHelper.FillDcRect(Instance, Hdc, Rect, Color);
