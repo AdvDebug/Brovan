@@ -4777,6 +4777,8 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             State.Fault ??= new GuestFault();
             State.Fault.Record(Emulator, Exception, Address, Parameters, ++FaultSequence);
+            if (Exception == NTSTATUS.STATUS_ACCESS_VIOLATION)
+                Direct3DRuntimeChoice.NoteAccessViolation(this, Address);
         }
 
         internal GuestFault FindFault(uint Status)

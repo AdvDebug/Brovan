@@ -40,6 +40,13 @@ namespace Brovan.Core.Emulation.OS.Windows
             WindowsWrong,
         }
 
+        private enum MarkerFault
+        {
+            None,
+            Earlier,
+            Last,
+        }
+
         private enum Pick : byte
         {
             None,
@@ -79,6 +86,9 @@ namespace Brovan.Core.Emulation.OS.Windows
             internal int HardwareAsked;
             internal int WarpDevice;
             internal int PendingWritten;
+            internal int MarkerFault;
+            internal int MarkerFaultPassed;
+            internal uint ExitStatus;
             internal int Ended;
             internal bool HadCandidate;
 
@@ -193,8 +203,32 @@ namespace Brovan.Core.Emulation.OS.Windows
                 Interlocked.CompareExchange(ref Run.PendingWritten, 1, 0) != 0)
                 return;
 
-            if (!WinHelper.HostJobs.TryStart(new PendingJob(Run, true), RecordJobBytes))
+            if (!WinHelper.HostJobs.TryStart(new PendingJob(Run, Conflict.WindowsWrong), RecordJobBytes))
                 Volatile.Write(ref Run.PendingWritten, 0);
+        }
+
+        // One crash inside a marker on DXVK settles the pick. Only the last fault of a process can be its crash, and the guest end takes
+        // back one that the program handled.
+        internal static void NoteAccessViolation(WinSysHelper WinHelper, ulong Address)
+        {
+            Launch Run = Volatile.Read(ref Current);
+            if (Run == null || Volatile.Read(ref Run.MarkerMapped) == 0 || GeneralHelper.IO.SystemCopies?.UsesSystemCopies != false || !Run.Counted)
+                return;
+
+            WinModule Module = BinaryEmulator.FindModuleContaining(WinHelper, Address);
+            if (Module == null || !IsMarker(Module.Name))
+            {
+                if (Interlocked.CompareExchange(ref Run.MarkerFault, (int)MarkerFault.Earlier, (int)MarkerFault.Last) == (int)MarkerFault.Last &&
+                    Interlocked.Exchange(ref Run.MarkerFaultPassed, 1) == 0)
+                    WinHelper.HostJobs.TryStart(new PendingJob(Run, Conflict.None), RecordJobBytes);
+                return;
+            }
+
+            if (Interlocked.Exchange(ref Run.MarkerFault, (int)MarkerFault.Last) != (int)MarkerFault.None)
+                return;
+
+            Utils.PrintHighlight($"[*] Direct3D: an access violation inside {Module.Name} on DXVK.");
+            WinHelper.HostJobs.TryStart(new PendingJob(Run, Conflict.DxvkWrong), RecordJobBytes);
         }
 
         internal static void NoteWarpDevice(WinSysHelper WinHelper)
@@ -205,7 +239,13 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             // A refused job leaves the pending to the guest end.
             if (Volatile.Read(ref Run.PendingWritten) != 0)
-                WinHelper.HostJobs.TryStart(new PendingJob(Run, false), RecordJobBytes);
+                WinHelper.HostJobs.TryStart(new PendingJob(Run, Conflict.None), RecordJobBytes);
+        }
+
+        internal static void NoteExit(uint Status)
+        {
+            if (Volatile.Read(ref Current) is Launch Run)
+                Volatile.Write(ref Run.ExitStatus, Status);
         }
 
         // With no lock held, after the guest ended.
@@ -223,13 +263,22 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (!Run.Counted)
                 return;
 
+            MarkerFault Fault = (MarkerFault)Volatile.Read(ref Run.MarkerFault);
+            if (Fault == MarkerFault.Last && Volatile.Read(ref Run.ExitStatus) == (uint)NTSTATUS.STATUS_ACCESS_VIOLATION)
+            {
+                Records.Change(Run.Program, Stored => Apply(Run, Stored, Conflict.DxvkWrong, false, true));
+                return;
+            }
+
             Conflict Kind = (Conflict)Volatile.Read(ref Run.Raised);
             if (Kind != Conflict.None)
             {
                 if (Interlocked.Exchange(ref Run.RaisedWritten, 1) == 0)
-                    Records.Change(Run.Program, Stored => Apply(Run, Stored, Kind, false));
+                    Records.Change(Run.Program, Stored => Apply(Run, Stored, Kind, false, false));
+                else if (Fault != MarkerFault.None)
+                    Records.Change(Run.Program, Stored => ClearPending(Run, Stored));
             }
-            else if (Run.HadCandidate || Volatile.Read(ref Run.PendingWritten) != 0)
+            else if (Run.HadCandidate || Fault != MarkerFault.None || Volatile.Read(ref Run.PendingWritten) != 0)
             {
                 Records.Change(Run.Program, Stored => Clear(Run, Stored));
             }
@@ -272,7 +321,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             internal override Task RunAsync(CancellationToken Token)
             {
-                Records.Change(Run.Program, Stored => Apply(Run, Stored, Kind, false));
+                Records.Change(Run.Program, Stored => Apply(Run, Stored, Kind, false, false));
                 return Task.CompletedTask;
             }
         }
@@ -280,28 +329,29 @@ namespace Brovan.Core.Emulation.OS.Windows
         private sealed class PendingJob : HostJob
         {
             private readonly Launch Run;
-            private readonly bool Set;
+            private readonly Conflict Kind;
 
-            internal PendingJob(Launch Run, bool Set)
+            internal PendingJob(Launch Run, Conflict Kind)
             {
                 this.Run = Run;
-                this.Set = Set;
+                this.Kind = Kind;
             }
 
             internal override Task RunAsync(CancellationToken Token)
             {
-                Records.Change(Run.Program, Stored => Set ? MarkPending(Run, Stored) : ClearPending(Run, Stored));
+                Records.Change(Run.Program, Stored => Kind != Conflict.None ? MarkPending(Run, Stored, Kind) : ClearPending(Run, Stored));
                 return Task.CompletedTask;
             }
         }
 
-        private static PickRecord? MarkPending(Launch Run, PickRecord? Stored)
+        private static PickRecord? MarkPending(Launch Run, PickRecord? Stored, Conflict Kind)
         {
-            if (Volatile.Read(ref Run.Ended) != 0 || Volatile.Read(ref Run.WarpDevice) != 0)
+            if (Volatile.Read(ref Run.Ended) != 0 || (Kind == Conflict.WindowsWrong && Volatile.Read(ref Run.WarpDevice) != 0) ||
+                (Kind == Conflict.DxvkWrong && Volatile.Read(ref Run.MarkerFaultPassed) != 0))
                 return null;
 
             PickRecord Record = Stored is PickRecord Found && SameImage(Run, Found) ? Found : Run.Program;
-            Record.Pending = Conflict.WindowsWrong;
+            Record.Pending = Kind;
             Record.Owner = Run.OwnerId;
             Record.OwnerStart = Run.OwnerStart;
             return Record;
@@ -323,7 +373,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             return Record;
         }
 
-        private static PickRecord? Apply(Launch Run, PickRecord? Stored, Conflict Kind, bool LeftBehind)
+        private static PickRecord? Apply(Launch Run, PickRecord? Stored, Conflict Kind, bool LeftBehind, bool Proven)
         {
             PickRecord Record = Stored is PickRecord Found && SameImage(Run, Found) ? Found : Run.Program;
             bool DropsPending = Record.Pending != Conflict.None && (LeftBehind || Run.Owns(Record));
@@ -339,7 +389,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             Pick Target = Kind == Conflict.DxvkWrong ? Pick.Windows : Pick.Dxvk;
             Record.Count = Record.Candidate == Target ? Record.Count + 1 : 1;
             Record.Candidate = Target;
-            if (Record.Count >= ConfirmingLaunches)
+            if (Proven || Record.Count >= ConfirmingLaunches)
             {
                 Record.Pick = Target;
                 Record.Candidate = Pick.None;
@@ -388,7 +438,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                     if (Now is not PickRecord Found || !SameImage(Run, Found) || Found.Pending == Conflict.None || OwnerAlive(Found))
                         return null;
 
-                    PickRecord? Promoted = Apply(Run, Found, Found.Pending, true);
+                    PickRecord? Promoted = Apply(Run, Found, Found.Pending, true, Found.Pending == Conflict.DxvkWrong);
                     if (Promoted != null)
                         After = Promoted;
                     return Promoted;
@@ -439,6 +489,17 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         private static bool SameProgram(PickRecord Left, PickRecord Right) =>
             string.Equals(Left.Path, Right.Path, GeneralHelper.IsWindows ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal);
+
+        private static bool IsMarker(string Name)
+        {
+            foreach (string Marker in Markers)
+            {
+                if (string.Equals(Name, Marker, StringComparison.OrdinalIgnoreCase))
+                    return true;
+            }
+
+            return false;
+        }
 
         // One path hosts unrelated programs there, such as dllhost and rundll32.
         private static bool IsSystemImage(string GuestPath) =>

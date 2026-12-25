@@ -2596,7 +2596,9 @@ namespace Brovan.Core.Emulation.Guests
         {
             // The RPCSS region is given up first, so a later member of the slot can take it.
             RpcssSessionTable.End();
-            return GuestSession.PublishExit(ExitCode);
+            uint Kept = GuestSession.PublishExit(ExitCode);
+            Direct3DRuntimeChoice.NoteExit(Kept);
+            return Kept;
         }
 
         /// <summary>
