@@ -244,6 +244,9 @@ namespace Brovan.Core.Emulation.OS.Windows
                 if (EnvironmentStatus != NTSTATUS.STATUS_SUCCESS)
                     return EnvironmentStatus;
 
+                if (!StartupParameters.TryRead(Instance, ProcessParameters, out StartupParameters Startup))
+                    return NTSTATUS.STATUS_ACCESS_VIOLATION;
+
                 ulong TokenHandle = TryFindAttribute(Attributes, PsAttributeToken, out ulong NamedToken, out _) ? NamedToken : 0;
                 NTSTATUS TokenStatus = GuestProcessLauncher.ResolveLaunchToken(Instance, TokenHandle, Instance.WinHelper.OwnProcess, out WinToken Launch);
                 if (TokenStatus != NTSTATUS.STATUS_SUCCESS)
@@ -267,8 +270,8 @@ namespace Brovan.Core.Emulation.OS.Windows
                 {
                     LaunchHolds Holds = new LaunchHolds();
                     GuestProcessLauncher.InheritRecordBuilder InheritRecordFor = (uint ImageSubsystem, byte[] Identity, out NTSTATUS Refusal) => ProcessInheritance.Build(
-                        Instance, ProcessParameters, Environment, InheritHandles, Listed, StdHandleState, StdHandleSubsystem, ImageSubsystem, Identity, HardErrorMode,
-                        StartSuspended, Instance.WinHelper.PID, Instance.WinHelper.Background, Holds, Publication, out Refusal);
+                        Instance, ProcessParameters, Environment, Startup, InheritHandles, Listed, StdHandleState, StdHandleSubsystem, ImageSubsystem, Identity,
+                        HardErrorMode, StartSuspended, Instance.WinHelper.PID, Instance.WinHelper.Background, Holds, Publication, out Refusal);
 
                     if (!GuestProcessLauncher.TryBeginLaunch(Instance, Request with { SpawnToken = Publication?.SpawnToken ?? 0 }, Admission, ProcessFlags, InheritRecordFor, Holds,
                             out GuestProcessLauncher.PendingLaunch Pending, out NTSTATUS Status))

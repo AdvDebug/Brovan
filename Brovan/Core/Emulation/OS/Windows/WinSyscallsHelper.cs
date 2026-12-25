@@ -2888,6 +2888,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         internal bool InheritedStandardHandles;
 
         internal byte[] InheritedEnvironment;
+        internal StartupParameters InheritedStartup;
 
         private WinHandle InheritedStandardHandle(ulong Value)
         {

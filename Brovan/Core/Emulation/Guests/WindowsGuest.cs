@@ -2767,7 +2767,8 @@ namespace Brovan.Core.Emulation.Guests
                         : (!string.IsNullOrWhiteSpace(Instance.GuestImagePath) ? Instance.GuestImagePath : (!string.IsNullOrWhiteSpace(MainModule.Path) ? MainModule.Path : (!string.IsNullOrWhiteSpace(MainModule.Name) ? MainModule.Name : "blob.bin")));
                     string CurrentDir = ResolveStartupDirectory(Instance, ImagePath);
                     string DesktopInfo = "Winsta0\\Default";
-                    string WindowTitle = ImagePath;
+                    StartupParameters Startup = WinHelper.InheritedStartup;
+                    byte[] WindowTitle = Startup?.WindowTitle ?? Encoding.Unicode.GetBytes(ImagePath);
                     string CommandLine = GeneralHelper.QuoteCommandLineArg(ImagePath);
                     if (!string.IsNullOrWhiteSpace(Instance.RawProgramArguments))
                         CommandLine += $" {Instance.RawProgramArguments}";
@@ -2775,9 +2776,10 @@ namespace Brovan.Core.Emulation.Guests
                     static byte[] Wz(string s) => Encoding.Unicode.GetBytes(s + "\0");
 
                     byte[] EnvBlock = BuildEnvironment(Instance, out ulong envSize);
-                    string DllPath = PackageIdentity?.LoaderSearchPath ?? string.Empty;
+                    byte[] DllPath = PackageIdentity?.LoaderSearchPath is string PackagePath ? Encoding.Unicode.GetBytes(PackagePath) : Startup?.DllPath ?? Array.Empty<byte>();
                     ulong HeaderSize = 0x450;
-                    ulong TotalSize = HeaderSize + (ulong)Wz(CurrentDir).Length + (ulong)Wz(DllPath).Length + (ulong)Wz(ImagePath).Length + (ulong)Wz(CommandLine).Length + (ulong)Wz(WindowTitle).Length + (ulong)Wz(DesktopInfo).Length + envSize;
+                    ulong TotalSize = HeaderSize + (ulong)Wz(CurrentDir).Length + (ulong)Wz(ImagePath).Length + (ulong)Wz(CommandLine).Length + (ulong)Wz(DesktopInfo).Length + envSize
+                        + StringSpace(DllPath) + StringSpace(WindowTitle) + StringSpace(Startup?.ShellInfo) + StringSpace(Startup?.RuntimeData);
                     TotalSize = BinaryEmulator.AlignUp(TotalSize, 0x10);
 
                     ProcessParams = Instance.MapUniqueAddress(TotalSize, MemoryProtection.ReadWrite);
@@ -2786,16 +2788,18 @@ namespace Brovan.Core.Emulation.Guests
                     Instance._emulator.WriteMemory(ProcessParams + 0x410, new byte[0x38]);
                     ulong Cursor = ProcessParams + HeaderSize;
 
-                    void WriteInlineUnicodeString(ulong StructOffset, string Value, ushort ForcedMax = 0)
+                    void WriteInlineUnicodeString(ulong StructOffset, string Value, ushort ForcedMax = 0) =>
+                        WriteInlineString(StructOffset, Encoding.Unicode.GetBytes(Value), ForcedMax);
+
+                    void WriteInlineString(ulong StructOffset, byte[] Data, ushort ForcedMax = 0)
                     {
-                        byte[] Data = Wz(Value);
                         Instance._emulator.WriteMemory(Cursor, Data);
-                        ushort Len = (ushort)(Data.Length - 2);
-                        ushort Max = ForcedMax != 0 ? ForcedMax : (ushort)Data.Length;
+                        ushort Len = (ushort)Data.Length;
+                        ushort Max = ForcedMax != 0 ? ForcedMax : (ushort)Math.Min(Data.Length + 2, ushort.MaxValue - 1);
                         Instance._emulator.WriteMemory(ProcessParams + StructOffset + 0x0, Len, 2);
                         Instance._emulator.WriteMemory(ProcessParams + StructOffset + 0x2, Max, 2);
                         Instance._emulator.WriteMemory(ProcessParams + StructOffset + 0x8, Cursor, 8);
-                        Cursor += (ulong)Data.Length;
+                        Cursor += (ulong)Data.Length + 2;
                         Cursor = BinaryEmulator.AlignUp(Cursor, 2);
                     }
 
@@ -2816,7 +2820,7 @@ namespace Brovan.Core.Emulation.Guests
                         Instance._emulator.WriteMemory(ProcessParams + 0x30, WinHelper.STD_ERR?.Handle ?? 0, 8);
                     }
                     if (DllPath.Length != 0)
-                        WriteInlineUnicodeString(0x50, DllPath);
+                        WriteInlineString(StartupParameters.DllPath64, DllPath);
                     WriteInlineUnicodeString(0x60, ImagePath);
                     WriteInlineUnicodeString(0x70, CommandLine);
                     ulong EnvPtr = Cursor;
@@ -2833,8 +2837,14 @@ namespace Brovan.Core.Emulation.Guests
                     }
                     Cursor += envSize;
                     Cursor = BinaryEmulator.AlignUp(Cursor, 2);
-                    WriteInlineUnicodeString(0xB0, WindowTitle);
+                    WriteInlineString(StartupParameters.WindowTitle64, WindowTitle);
                     WriteInlineUnicodeString(0xC0, DesktopInfo);
+                    if (Startup != null)
+                    {
+                        WriteInlineString(StartupParameters.ShellInfo64, Startup.ShellInfo);
+                        WriteInlineString(StartupParameters.RuntimeData64, Startup.RuntimeData);
+                        Instance._emulator.WriteMemory(ProcessParams + StartupParameters.Window64, Startup.Window);
+                    }
                     Instance._emulator.WriteMemory(ProcessParams + 0x408, 0u, 4);
                     Instance._emulator.WriteMemory(ProcessParams + 0x40C, 4u, 4);
                     uint Used = (uint)(Cursor - ProcessParams);
@@ -2939,6 +2949,9 @@ namespace Brovan.Core.Emulation.Guests
             Instance._emulator.WriteMemory(NativePEB + WinSxS.PebActivationContextData64, ProcessActivationContext, 8);
         }
 
+        // The string, its terminator and the padding.
+        private static ulong StringSpace(byte[] Data) => (ulong)(Data?.Length ?? 0) + 4;
+
         private ulong BuildProcessParameters32(BinaryEmulator Instance, WinModule MainModule)
         {
             string ImagePath = Instance.GuestImagePath;
@@ -2946,7 +2959,9 @@ namespace Brovan.Core.Emulation.Guests
                 ImagePath = !string.IsNullOrWhiteSpace(MainModule.Path) ? MainModule.Path : (!string.IsNullOrWhiteSpace(MainModule.Name) ? MainModule.Name : "app.exe");
             string CurrentDir = ResolveStartupDirectory(Instance, ImagePath);
             string DesktopInfo = "Winsta0\\Default";
-            string WindowTitle = ImagePath;
+            StartupParameters Startup = WinHelper.InheritedStartup;
+            byte[] WindowTitle = Startup?.WindowTitle ?? Encoding.Unicode.GetBytes(ImagePath);
+            byte[] DllPath = Startup?.DllPath ?? Array.Empty<byte>();
             string CommandLine = GeneralHelper.QuoteCommandLineArg(ImagePath);
             if (!string.IsNullOrWhiteSpace(Instance.RawProgramArguments))
                 CommandLine += $" {Instance.RawProgramArguments}";
@@ -2955,23 +2970,26 @@ namespace Brovan.Core.Emulation.Guests
 
             byte[] EnvBlock = BuildEnvironment(Instance, out ulong EnvSize);
             ulong HeaderSize = 0x300;
-            ulong TotalSize = HeaderSize + (ulong)Wz(CurrentDir).Length + (ulong)Wz(ImagePath).Length + (ulong)Wz(CommandLine).Length + (ulong)Wz(WindowTitle).Length + (ulong)Wz(DesktopInfo).Length + EnvSize;
+            ulong TotalSize = HeaderSize + (ulong)Wz(CurrentDir).Length + (ulong)Wz(ImagePath).Length + (ulong)Wz(CommandLine).Length + (ulong)Wz(DesktopInfo).Length + EnvSize
+                + StringSpace(DllPath) + StringSpace(WindowTitle) + StringSpace(Startup?.ShellInfo) + StringSpace(Startup?.RuntimeData);
             TotalSize = BinaryEmulator.AlignUp(TotalSize, 0x10);
 
             ulong Params = Instance.MapUniqueAddress(TotalSize, MemoryProtection.ReadWrite);
             Instance._emulator.WriteMemory(Params, new byte[HeaderSize]);
             ulong Cursor = Params + HeaderSize;
 
-            void WriteInlineUnicodeString(ulong StructOffset, string Value, ushort ForcedMax = 0)
+            void WriteInlineUnicodeString(ulong StructOffset, string Value, ushort ForcedMax = 0) =>
+                WriteInlineString(StructOffset, Encoding.Unicode.GetBytes(Value), ForcedMax);
+
+            void WriteInlineString(ulong StructOffset, byte[] Data, ushort ForcedMax = 0)
             {
-                byte[] Data = Wz(Value);
                 Instance._emulator.WriteMemory(Cursor, Data);
-                ushort Len = (ushort)(Data.Length - 2);
-                ushort Max = ForcedMax != 0 ? ForcedMax : (ushort)Data.Length;
+                ushort Len = (ushort)Data.Length;
+                ushort Max = ForcedMax != 0 ? ForcedMax : (ushort)Math.Min(Data.Length + 2, ushort.MaxValue - 1);
                 Instance._emulator.WriteMemory(Params + StructOffset + 0x0, Len, 2);
                 Instance._emulator.WriteMemory(Params + StructOffset + 0x2, Max, 2);
                 Instance._emulator.WriteMemory(Params + StructOffset + 0x4, (uint)Cursor);
-                Cursor += (ulong)Data.Length;
+                Cursor += (ulong)Data.Length + 2;
                 Cursor = BinaryEmulator.AlignUp(Cursor, 2);
             }
 
@@ -2987,6 +3005,8 @@ namespace Brovan.Core.Emulation.Guests
                 Instance._emulator.WriteMemory(Params + 0x1C, (uint)(WinHelper.STD_OUT?.Handle ?? 0));
                 Instance._emulator.WriteMemory(Params + 0x20, (uint)(WinHelper.STD_ERR?.Handle ?? 0));
             }
+            if (DllPath.Length != 0)
+                WriteInlineString(StartupParameters.DllPath32, DllPath);
             WriteInlineUnicodeString(0x38, ImagePath);
             WriteInlineUnicodeString(0x40, CommandLine);
             ulong EnvPtr = Cursor;
@@ -2995,8 +3015,14 @@ namespace Brovan.Core.Emulation.Guests
             Instance._emulator.WriteMemory(Params + 0x290, (uint)EnvSize);
             Cursor += EnvSize;
             Cursor = BinaryEmulator.AlignUp(Cursor, 2);
-            WriteInlineUnicodeString(0x70, WindowTitle);
+            WriteInlineString(StartupParameters.WindowTitle32, WindowTitle);
             WriteInlineUnicodeString(0x78, DesktopInfo);
+            if (Startup != null)
+            {
+                WriteInlineString(StartupParameters.ShellInfo32, Startup.ShellInfo);
+                WriteInlineString(StartupParameters.RuntimeData32, Startup.RuntimeData);
+                Instance._emulator.WriteMemory(Params + StartupParameters.Window32, Startup.Window);
+            }
 
             uint Used = (uint)(Cursor - Params);
             uint Length = Used < (uint)HeaderSize ? (uint)HeaderSize : Used;

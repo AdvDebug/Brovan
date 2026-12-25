@@ -27,11 +27,97 @@ namespace Brovan.Core.Emulation.OS.Windows
     internal readonly record struct StartedProcess(Process HostProcess, uint SpawnToken, string HostImage, string InheritPath, byte[] Identity, int Depth,
         SECTION_IMAGE_INFORMATION ImageInformation);
 
+    // Each string is the content of a UNICODE_STRING. RuntimeData holds the bytes of the C runtime of the creator.
+    internal sealed record StartupParameters(byte[] DllPath, byte[] WindowTitle, byte[] ShellInfo, byte[] RuntimeData, byte[] Window)
+    {
+        // StartingX to ShowWindowFlags.
+        internal const int WindowBytes = 36;
+
+        internal const ulong DllPath64 = 0x50;
+        internal const ulong Window64 = 0x88;
+        internal const ulong WindowTitle64 = 0xB0;
+        internal const ulong ShellInfo64 = 0xD0;
+        internal const ulong RuntimeData64 = 0xE0;
+
+        internal const ulong DllPath32 = 0x30;
+        internal const ulong Window32 = 0x4C;
+        internal const ulong WindowTitle32 = 0x70;
+        internal const ulong ShellInfo32 = 0x80;
+        internal const ulong RuntimeData32 = 0x88;
+
+        internal static bool TryRead(BinaryEmulator Instance, ulong ProcessParameters, out StartupParameters Startup)
+        {
+            bool Is64 = Instance.WinHelper.PointerSize == 8;
+            byte[] Window = new byte[WindowBytes];
+            Startup = null;
+            if (!TryReadString(Instance, ProcessParameters + (Is64 ? DllPath64 : DllPath32), Is64, out byte[] DllPath)
+                || !TryReadString(Instance, ProcessParameters + (Is64 ? WindowTitle64 : WindowTitle32), Is64, out byte[] WindowTitle)
+                || !TryReadString(Instance, ProcessParameters + (Is64 ? ShellInfo64 : ShellInfo32), Is64, out byte[] ShellInfo)
+                || !TryReadString(Instance, ProcessParameters + (Is64 ? RuntimeData64 : RuntimeData32), Is64, out byte[] RuntimeData)
+                || !Instance.ReadMemory(ProcessParameters + (Is64 ? Window64 : Window32), Window))
+                return false;
+
+            Startup = new StartupParameters(DllPath, WindowTitle, ShellInfo, RuntimeData, Window);
+            return true;
+        }
+
+        private static bool TryReadString(BinaryEmulator Instance, ulong Address, bool Is64, out byte[] Data)
+        {
+            Span<byte> Header = stackalloc byte[16];
+            Header = Header.Slice(0, Is64 ? 16 : 8);
+            Data = Array.Empty<byte>();
+            if (!Instance.ReadMemory(Address, Header))
+                return false;
+
+            ushort Length = BinaryPrimitives.ReadUInt16LittleEndian(Header);
+            ulong Buffer = Is64 ? BinaryPrimitives.ReadUInt64LittleEndian(Header.Slice(8)) : BinaryPrimitives.ReadUInt32LittleEndian(Header.Slice(4));
+            if (Length == 0 || Buffer == 0)
+                return true;
+
+            Data = new byte[Length];
+            return Instance.ReadMemory(Buffer, Data);
+        }
+
+        internal static void Write(BinaryWriter Writer, StartupParameters Startup)
+        {
+            Writer.Write(Startup != null);
+            if (Startup == null)
+                return;
+
+            WriteString(Writer, Startup.DllPath);
+            WriteString(Writer, Startup.WindowTitle);
+            WriteString(Writer, Startup.ShellInfo);
+            WriteString(Writer, Startup.RuntimeData);
+            Writer.Write(Startup.Window);
+        }
+
+        private static void WriteString(BinaryWriter Writer, byte[] Data)
+        {
+            Writer.Write((ushort)Data.Length);
+            Writer.Write(Data);
+        }
+
+        internal static StartupParameters Read(BinaryReader Reader)
+        {
+            return Reader.ReadBoolean()
+                ? new StartupParameters(ReadString(Reader), ReadString(Reader), ReadString(Reader), ReadString(Reader), ReadExactly(Reader, WindowBytes))
+                : null;
+        }
+
+        private static byte[] ReadString(BinaryReader Reader) => ReadExactly(Reader, Reader.ReadUInt16());
+
+        private static byte[] ReadExactly(BinaryReader Reader, int Count)
+        {
+            byte[] Data = Reader.ReadBytes(Count);
+            return Data.Length == Count ? Data : throw new EndOfStreamException();
+        }
+    }
+
     // Handles and environment a new process gets from its creator, passed in a session file named by the spawn token.
     internal static class ProcessInheritance
     {
         private const uint Magic = 0x48495642;
-        private const uint Version = 16;
+        private const uint Version = 17;
         private const int MaxEntries = 4096;
         private const int MaxMounts = 256;
         private const int MaxMountExclusions = 256;
@@ -138,7 +224,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         // NT duplicates requested standard handles whether they are inheritable or not (PspCopyAndFixupParameters), when the launch inherits nothing.
         /// <param name="Holds">Receives a held handle for every object in the record, which keeps it alive until the child applied it, and an exit cell for every process.</param>
-        internal static byte[] Build(BinaryEmulator Instance, ulong ProcessParameters, byte[] Environment, bool InheritHandles, ArraySegment<ulong> HandleList,
+        internal static byte[] Build(BinaryEmulator Instance, ulong ProcessParameters, byte[] Environment, StartupParameters Startup, bool InheritHandles, ArraySegment<ulong> HandleList,
             uint StdHandleState, uint StdHandleSubsystem, uint ImageSubsystem, byte[] Identity, uint HardErrorMode, bool StartSuspended, uint ParentProcessId,
             bool Background, LaunchHolds Holds, SharedPublication Publication, out NTSTATUS Refusal)
         {
@@ -156,7 +242,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             using MemoryStream Buffer = new MemoryStream();
             using BinaryWriter Writer = new BinaryWriter(Buffer, Encoding.UTF8);
             Instance.WinHelper.RemoteThreads.TryReserve(out Holds.InitialThread);
-            WriteRecordHeader(Writer, Std, Environment, Identity, HardErrorMode, StartSuspended, ParentProcessId, Holds.InitialThread, Background, null);
+            WriteRecordHeader(Writer, Std, Environment, Startup, Identity, HardErrorMode, StartSuspended, ParentProcessId, Holds.InitialThread, Background, null);
 
             long CountPosition = Buffer.Position;
             Writer.Write(0);
@@ -334,14 +420,14 @@ namespace Brovan.Core.Emulation.OS.Windows
         {
             using MemoryStream Buffer = new MemoryStream();
             using BinaryWriter Writer = new BinaryWriter(Buffer, Encoding.UTF8);
-            WriteRecordHeader(Writer, new ulong[3], null, Identity, WinSysHelper.InitialHardErrorMode, StartSuspended, ParentProcessId, default, Service != null,
+            WriteRecordHeader(Writer, new ulong[3], null, null, Identity, WinSysHelper.InitialHardErrorMode, StartSuspended, ParentProcessId, default, Service != null,
                 Service);
             Writer.Write(0);
             return Buffer.ToArray();
         }
 
-        private static void WriteRecordHeader(BinaryWriter Writer, ulong[] Std, byte[] Environment, byte[] Identity, uint HardErrorMode, bool StartSuspended,
-            uint ParentProcessId, in ThreadTicket InitialThread, bool Background, ServiceAttempt Service)
+        private static void WriteRecordHeader(BinaryWriter Writer, ulong[] Std, byte[] Environment, StartupParameters Startup, byte[] Identity, uint HardErrorMode,
+            bool StartSuspended, uint ParentProcessId, in ThreadTicket InitialThread, bool Background, ServiceAttempt Service)
         {
             Writer.Write(Magic);
             Writer.Write(Version);
@@ -353,6 +439,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (Environment != null)
                 Writer.Write(Environment);
 
+            StartupParameters.Write(Writer, Startup);
             Writer.Write(Identity.Length);
             Writer.Write(Identity);
             Writer.Write(HardErrorMode);
@@ -539,6 +626,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                         Utils.LogError("[ProcessInheritance] The inherited environment block is damaged.");
                 }
 
+                Helper.InheritedStartup = StartupParameters.Read(Reader);
                 int IdentityLength = Reader.ReadInt32();
                 byte[] Form = IdentityLength > 0 && IdentityLength <= TokenTransfer.MaxFormBytes ? Reader.ReadBytes(IdentityLength) : null;
                 if (Form == null || Form.Length != IdentityLength)
