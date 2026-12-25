@@ -14,6 +14,8 @@ namespace Brovan.Core.Emulation.OS.Windows
         Process,
         Section,
         Semaphore,
+        Directory,
+        SymbolicLink,
     }
 
     internal enum SharedDisposition : byte
@@ -69,9 +71,18 @@ namespace Brovan.Core.Emulation.OS.Windows
             && (Descriptor?.Length ?? 0) <= ObjectSecurity.MaxDescriptorBytes;
     }
 
+    // Tail is what the buffer of the target held behind its length (WinSymbolicLink.TargetTail).
+    internal readonly record struct SharedLink(string Target, string Tail)
+    {
+        internal const int MaxChars = 2048;
+
+        internal bool IsValid => Target != null && Tail != null && Target.Length + Tail.Length <= MaxChars;
+    }
+
     // The state a create gives a new record. An open, and a create that finds the name, leave the record as it is.
+    // ParentUnknown asks for a directory record of the parent, because the creator knows no directory with its name.
     internal readonly record struct SharedCreation(bool InitialOwner = false, bool ManualReset = false, bool Signaled = false, SharedSection Section = default,
-        int Count = 0, int Maximum = 0);
+        int Count = 0, int Maximum = 0, SharedLink Link = default, bool ParentUnknown = false);
 
     internal readonly record struct SharedMutexState(int CurrentCount, bool OwnedByCaller, bool Abandoned, uint OwnerProcessId, uint OwnerThreadId);
 
@@ -104,6 +115,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             // NT: a semaphore is signalled while its count is above zero, and a wait takes one.
             internal int Count;
             internal int Maximum;
+            internal SharedLink Link;
             internal readonly List<QueuedWait> Waits = new();
 
             internal void EndReservation()
@@ -250,6 +262,14 @@ namespace Brovan.Core.Emulation.OS.Windows
                     case SharedObjectKind.Semaphore:
                         Writer.Write(Each.Count);
                         Writer.Write(Each.Maximum);
+                        break;
+
+                    case SharedObjectKind.SymbolicLink:
+                        Writer.Write(Each.Link.Target);
+                        Writer.Write(Each.Link.Tail);
+                        break;
+
+                    case SharedObjectKind.Directory:
                         break;
 
                     default:
@@ -408,10 +428,11 @@ namespace Brovan.Core.Emulation.OS.Windows
                 Each.Name = Named ? Reader.ReadString() : string.Empty;
 
                 // A record keeps its name after the name left the index. A record with no name has no index entry.
-                // A section always has a name.
-                if (Each.Kind is not (SharedObjectKind.Mutex or SharedObjectKind.Event or SharedObjectKind.Section or SharedObjectKind.Semaphore)
+                // A section, a directory and a link always have a name.
+                if (Each.Kind is not (SharedObjectKind.Mutex or SharedObjectKind.Event or SharedObjectKind.Section or SharedObjectKind.Semaphore
+                        or SharedObjectKind.Directory or SharedObjectKind.SymbolicLink)
                     || (Flags & ~(SavedNamePresent | SavedIndexed)) != 0 || Named != (Each.Name.Length != 0) || (Each.Indexed && !Named)
-                    || (Each.Kind == SharedObjectKind.Section && !Named) || Each.Name.Length > MaxSavedNameChars)
+                    || (Each.Kind is SharedObjectKind.Section or SharedObjectKind.Directory or SharedObjectKind.SymbolicLink && !Named) || Each.Name.Length > MaxSavedNameChars)
                     return null;
 
                 Each.Reservations = Reader.ReadInt32();
@@ -446,6 +467,15 @@ namespace Brovan.Core.Emulation.OS.Windows
                         Each.Maximum = Reader.ReadInt32();
                         if (Each.Count < 0 || Each.Count > Each.Maximum)
                             return null;
+                        break;
+
+                    case SharedObjectKind.SymbolicLink:
+                        Each.Link = new SharedLink(Reader.ReadString(), Reader.ReadString());
+                        if (!Each.Link.IsValid)
+                            return null;
+                        break;
+
+                    case SharedObjectKind.Directory:
                         break;
 
                     default:
@@ -758,6 +788,12 @@ namespace Brovan.Core.Emulation.OS.Windows
             }
         }
 
+        private bool HasDirectoryOf(string Name)
+        {
+            int Separator = Name.LastIndexOf('\\');
+            return Separator > 0 && Find(Name.Substring(0, Separator), true) is { Kind: SharedObjectKind.Directory };
+        }
+
         // NT order: the type first, then the collision.
         internal NTSTATUS CreateOrOpen(in SharedOwner Caller, ulong ThreadSequence, SharedObjectKind Kind, string Name, bool IgnoreCase,
             SharedDisposition Disposition, in SharedCreation Creation, out Record? Found, out ulong Reservation)
@@ -782,10 +818,14 @@ namespace Brovan.Core.Emulation.OS.Windows
             }
             else
             {
+                if (Creation.ParentUnknown && !HasDirectoryOf(Name))
+                    return NTSTATUS.STATUS_OBJECT_PATH_NOT_FOUND;
+
                 if (Disposition == SharedDisposition.Open)
                     return NTSTATUS.STATUS_OBJECT_NAME_NOT_FOUND;
 
                 if ((Kind == SharedObjectKind.Section && !Creation.Section.IsValid)
+                    || (Kind == SharedObjectKind.SymbolicLink && !Creation.Link.IsValid)
                     || (Kind == SharedObjectKind.Semaphore && (Creation.Maximum <= 0 || Creation.Count < 0 || Creation.Count > Creation.Maximum)))
                     return NTSTATUS.STATUS_INVALID_PARAMETER;
 
@@ -807,6 +847,10 @@ namespace Brovan.Core.Emulation.OS.Windows
                 {
                     Found.Count = Creation.Count;
                     Found.Maximum = Creation.Maximum;
+                }
+                else if (Kind == SharedObjectKind.SymbolicLink)
+                {
+                    Found.Link = Creation.Link;
                 }
                 else if (Creation.InitialOwner)
                 {

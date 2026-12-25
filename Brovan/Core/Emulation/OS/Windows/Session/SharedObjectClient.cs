@@ -253,8 +253,8 @@ namespace Brovan.Core.Emulation.OS.Windows
             => FullName.Length > Directory.Length + 1 && FullName[Directory.Length] == '\\' && FullName.StartsWith(Directory, StringComparison.OrdinalIgnoreCase);
 
         /// <summary>
-        /// Creates or opens a shared mutex, a named event or a named semaphore. The answer installs the proxy and writes the
-        /// handle. Parks the caller behind an earlier create or open of the same name. A section goes through
+        /// Creates or opens a shared mutex, a named event, a named semaphore, a directory or a symbolic link. The answer
+        /// installs the proxy and writes the handle. Parks the caller behind an earlier create or open of the same name. A section goes through
         /// CreateOrOpenSection.
         /// </summary>
         internal static NTSTATUS CreateOrOpen(BinaryEmulator Instance, SharedObjectKind Kind, string FullName, uint Attributes, SharedDisposition Disposition,
@@ -274,7 +274,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             ObjectHandleFlags Flags = WinSysHelper.NewHandleFlagsOf(Attributes);
             BeginName(FullName);
             return RemoteCalls.Start(Instance, new SharedObjectCall(SessionOperation.ObjectCreateOrOpen, CreationSequenceOf(Instance.CurrentThread), 0, Input,
-                SharedObjectHome.OpenCapacity(FullName, Shadow, false), (Instance, Call, Status, _, Answer) =>
+                SharedObjectHome.OpenCapacity(FullName, Shadow, Kind), (Instance, Call, Status, _, Answer) =>
                 {
                     try
                     {
@@ -285,6 +285,20 @@ namespace Brovan.Core.Emulation.OS.Windows
                         EndName(Instance, FullName);
                     }
                 }));
+        }
+
+        // The tree of this process has no such directory or link. Another process of the session may have made it.
+        internal static NTSTATUS OpenUnknown(BinaryEmulator Instance, SharedObjectKind Kind, string FullName, NTSTATUS Missing, AccessMask Desired, uint Attributes,
+            ulong HandlePtr)
+        {
+            if (Missing is not (NTSTATUS.STATUS_OBJECT_NAME_NOT_FOUND or NTSTATUS.STATUS_OBJECT_PATH_NOT_FOUND) || !Covers(Instance, FullName))
+                return Missing;
+
+            WinSysHelper.ObjectAccessKind Access = Kind == SharedObjectKind.Directory ? WinSysHelper.ObjectAccessKind.Directory : WinSysHelper.ObjectAccessKind.SymbolicLink;
+            AccessMask All = Kind == SharedObjectKind.Directory ? AccessMask.DirectoryAllAccess : AccessMask.SymbolicLinkAllAccess;
+            return WinSysHelper.TryGrantObjectAccess(Desired, Access, All, out AccessMask Granted)
+                ? CreateOrOpen(Instance, Kind, FullName, Attributes, SharedDisposition.Open, default, Granted, HandlePtr)
+                : NTSTATUS.STATUS_ACCESS_DENIED;
         }
 
         /// <summary>
@@ -340,7 +354,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             ObjectHandleFlags Flags = WinSysHelper.NewHandleFlagsOf(Attributes);
             BeginName(FullName);
             return RemoteCalls.Start(Instance, new SharedObjectCall(SessionOperation.ObjectCreateOrOpen, CreationSequenceOf(Instance.CurrentThread), 0, Input,
-                SharedObjectHome.OpenCapacity(FullName, Shadow, true), (Instance, Call, Status, _, Answer) =>
+                SharedObjectHome.OpenCapacity(FullName, Shadow, SharedObjectKind.Section), (Instance, Call, Status, _, Answer) =>
                 {
                     try
                     {
@@ -487,7 +501,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 RemoteCalls.Post(Instance, new SharedObjectCall(SessionOperation.ObjectClose, (uint)Key.RecordId, Key.RecordGeneration, Request(Instance, 0, out _), 0, Ignore));
         }
 
-        // The last handle of the proxy of a named section closed. NT: the name of a section goes with
+        // The last handle of the proxy of a named section, a directory or a link closed. NT: the name of a section goes with
         // its last handle, and its views keep the memory. A proxy whose table was lost has no holder to drop.
         internal static void ClosedNamed(BinaryEmulator Instance, IHandleObject Proxy)
         {
@@ -650,8 +664,8 @@ namespace Brovan.Core.Emulation.OS.Windows
             return false;
         }
 
-        // The record at the home that a shared event, a shared semaphore or the proxy of a shared mutex or of a named section
-        // stands for.
+        // The record at the home that a shared event, a shared semaphore, a directory, a link or the proxy of a shared mutex or of
+        // a named section stands for.
         internal static bool TryGetKey(IHandleObject? Object, out SharedEventKey Key)
         {
             Key = Object switch
@@ -660,6 +674,8 @@ namespace Brovan.Core.Emulation.OS.Windows
                 WinEvent Event => Event.Shared,
                 WinSection Section => Section.Shared,
                 WinSemaphore Semaphore => Semaphore.Shared,
+                WinObjectDirectory Directory => Directory.Shared,
+                WinSymbolicLink Link => Link.Shared,
                 _ => null,
             };
             return Key != null;
@@ -1294,17 +1310,28 @@ namespace Brovan.Core.Emulation.OS.Windows
         private static NTSTATUS Install(BinaryEmulator Instance, SharedObjectCall Call, NTSTATUS Status, SharedObjectKind Kind, AccessMask Access,
             ObjectHandleFlags Flags, ulong HandlePtr, ReadOnlySpan<byte> Answer)
         {
-            SharedEventKey? Key = ReadOpenAnswer(Instance, Call, Answer, ref Status, out ulong Reservation, out string Name, out _);
+            SharedEventKey? Key = ReadOpenAnswer(Instance, Call, Answer, ref Status, out ulong Reservation, out string Name, out int StateOffset);
             if (Key == null)
                 return Status;
+
+            SharedLink Link = default;
+            if (Kind == SharedObjectKind.SymbolicLink && !SharedObjectHome.TryDecodeLink(Answer.Slice(StateOffset), out Link))
+            {
+                Utils.LogError($"[SharedObjectClient] Open of the symbolic link {Name} answered no target.");
+                PostReservation(Instance, SessionOperation.ObjectUnreserve, Reservation);
+                return NTSTATUS.STATUS_UNSUCCESSFUL;
+            }
 
             IHandleObject Proxy = Kind switch
             {
                 SharedObjectKind.Event => EventProxy(Instance, Name, Key, Answer[SharedObjectHome.OpenAnswerManualReset] != 0),
                 SharedObjectKind.Semaphore => SemaphoreProxy(Instance, Name, Key, BinaryPrimitives.ReadInt32LittleEndian(Answer.Slice(SharedObjectHome.OpenAnswerMaximum))),
+                SharedObjectKind.Directory => DirectoryProxy(Instance, Name, Key),
+                SharedObjectKind.SymbolicLink => LinkProxy(Instance, Name, Key, Link),
                 _ => MutexProxy(Instance, Name, Key.RecordId, Key.RecordGeneration, Key.TableEpoch),
             };
-            return Publish(Instance, Proxy, Access, Flags, Reservation, HandlePtr, Status);
+            // NT: an open through a create does not say that the link existed.
+            return Publish(Instance, Proxy, Access, Flags, Reservation, HandlePtr, Kind == SharedObjectKind.SymbolicLink ? NTSTATUS.STATUS_SUCCESS : Status);
         }
 
         // Null when the answer gives no record to install. Status is then what the call returns.
@@ -1490,6 +1517,32 @@ namespace Brovan.Core.Emulation.OS.Windows
             return Proxy;
         }
 
+        private static WinObjectDirectory DirectoryProxy(BinaryEmulator Instance, string Name, SharedEventKey Key)
+        {
+            WinObjectDirectory? Proxy = FindNamedProxy<WinObjectDirectory>(Key);
+            if (Proxy == null)
+            {
+                Proxy = new WinObjectDirectory(Name, AccessMask.DirectoryAllAccess, AccessMask.None, AccessMask.SymbolicLinkAllAccess) { Shared = Key };
+                Instance.WinHelper.AddNamedObject(Proxy);
+                NamedProxies.Add(Proxy);
+            }
+
+            return Proxy;
+        }
+
+        private static WinSymbolicLink LinkProxy(BinaryEmulator Instance, string Name, SharedEventKey Key, in SharedLink Link)
+        {
+            WinSymbolicLink? Proxy = FindNamedProxy<WinSymbolicLink>(Key);
+            if (Proxy == null)
+            {
+                Proxy = new WinSymbolicLink { FullName = Name, Target = Link.Target, TargetTail = Link.Tail, Shared = Key };
+                Instance.WinHelper.AddNamedObject(Proxy);
+                NamedProxies.Add(Proxy);
+            }
+
+            return Proxy;
+        }
+
         private static void PostReservation(BinaryEmulator Instance, SessionOperation Operation, ulong Reservation)
             => RemoteCalls.Post(Instance, new SharedObjectCall(Operation, 0, Reservation, Request(Instance, 0, out _), 0, Ignore));
 
@@ -1513,9 +1566,10 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return false;
             }
 
-            bool IgnoreCase = (Attributes & WinSysHelper.OBJ_CASE_INSENSITIVE) != 0;
+            // NT: the names of directories and links have no case.
+            bool IgnoreCase = (Attributes & WinSysHelper.OBJ_CASE_INSENSITIVE) != 0 || Kind is SharedObjectKind.Directory or SharedObjectKind.SymbolicLink;
             Input = Request(Instance, SharedObjectHome.NameSize(FullName, Shadow, Creation), out Span<byte> Body);
-            SharedObjectHome.EncodeName(Body, Kind, Disposition, IgnoreCase, Creation, FullName, Shadow);
+            SharedObjectHome.EncodeName(Body, Kind, Disposition, IgnoreCase, Creation with { ParentUnknown = !Instance.WinHelper.KnowsDirectoryOf(FullName) }, FullName, Shadow);
             return true;
         }
 

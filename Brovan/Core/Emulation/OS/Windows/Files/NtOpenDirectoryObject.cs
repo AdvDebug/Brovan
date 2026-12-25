@@ -27,7 +27,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             switch (Instance.WinHelper.LookupObjectDirectoryName(ref FullName, false, true, out IHandleObject Found, out _, out _, out NTSTATUS LookupStatus))
             {
                 case WinSysHelper.ObjectDirectoryLookup.Failed:
-                    return LookupStatus;
+                    return SharedObjectClient.OpenUnknown(Instance, SharedObjectKind.Directory, FullName, LookupStatus, DesiredAccess, Attributes, DirectoryHandlePtr);
                 case WinSysHelper.ObjectDirectoryLookup.Found:
                     return OpenModelledDirectory(Instance, DirectoryHandlePtr, DesiredAccess, WinSysHelper.NewHandleFlagsOf(Attributes), Found);
             }

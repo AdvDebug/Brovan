@@ -1933,6 +1933,8 @@ namespace Brovan.Core.Emulation.OS.Windows
             return Parent != null && (Lookup == ObjectDirectoryLookup.Found || Status == NTSTATUS.STATUS_OBJECT_NAME_NOT_FOUND);
         }
 
+        internal bool KnowsDirectoryOf(string FullName) => TryGetNamedObjectDirectory(FullName, out _, out _, out _);
+
         private static void AddNamedObjectLinks(WinObjectDirectory Directory, string AppContainerNamedObjects, string SessionLinks)
         {
             Directory.AddLink("Local", Directory.Path);
@@ -14545,6 +14547,9 @@ namespace Brovan.Core.Emulation.OS.Windows
 
                     KernelFiles?.ReleaseHandle(Handle);
 
+                    if (Closing == null)
+                        ClosingSyncObject = Entry.Object;
+
                     if (Closing != null && !Closing.Device && !string.IsNullOrEmpty(Closing.Path))
                     {
                         if (HandleManager.CountHandlesByObjectId(Closing.ObjectId) <= 1)
@@ -14705,6 +14710,10 @@ namespace Brovan.Core.Emulation.OS.Windows
 
                 case WinSemaphore { IsShared: true } Semaphore:
                     SharedObjectClient.Closed(Emulator, Semaphore);
+                    break;
+
+                case WinObjectDirectory or WinSymbolicLink:
+                    SharedObjectClient.ClosedNamed(Emulator, Object);
                     break;
 
                 case WinPort Port:

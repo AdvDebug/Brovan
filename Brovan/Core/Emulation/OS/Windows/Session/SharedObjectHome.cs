@@ -34,6 +34,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         private const byte CreateInitialOwner = 2;
         private const byte CreateManualReset = 4;
         private const byte CreateSignaled = 8;
+        private const byte CreateParentUnknown = 16;
 
         internal const int OpenAnswerBytes = 32;
         internal const int OpenAnswerManualReset = 24;
@@ -44,6 +45,8 @@ namespace Brovan.Core.Emulation.OS.Windows
         private const int CreateStateOffset = 12;
         private const int SectionHeaderBytes = 24;
         internal const int MaxSectionAnswerBytes = OpenAnswerBytes + SectionHeaderBytes + SharedSection.MaxLocationChars * 2 + ObjectSecurity.MaxDescriptorBytes;
+        internal const int MaxLinkAnswerBytes = OpenAnswerBytes + LinkHeaderBytes + SharedLink.MaxChars * 2;
+        private const int LinkHeaderBytes = 4;
         private const int ResultBytes = 20;
 
         private static readonly object Sync = new();
@@ -467,9 +470,14 @@ namespace Brovan.Core.Emulation.OS.Windows
                     if (Status == NTSTATUS.STATUS_OBJECT_NAME_NOT_FOUND && Shadow != null && Disposition == SharedDisposition.Open)
                         Status = Table.CreateOrOpen(Caller, ThreadSequence, Kind, Shadow, IgnoreCase, Disposition, Creation, out Found, out Reservation);
 
-                    int SectionBytes = Found is { Kind: SharedObjectKind.Section } ? SectionSize(Found.Section) : 0;
+                    int StateBytes = Found switch
+                    {
+                        { Kind: SharedObjectKind.Section } => SectionSize(Found.Section),
+                        { Kind: SharedObjectKind.SymbolicLink } => LinkSize(Found.Link),
+                        _ => 0,
+                    };
                     int NameBytes = (Found?.Name.Length ?? 0) * 2;
-                    if (Output.Length < OpenAnswerBytes + NameBytes + SectionBytes)
+                    if (Output.Length < OpenAnswerBytes + NameBytes + StateBytes)
                     {
                         Table.Unreserve(Sender, Reservation);
                         return NTSTATUS.STATUS_BUFFER_TOO_SMALL;
@@ -477,7 +485,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
                     Output.Slice(0, OpenAnswerBytes).Clear();
                     BinaryPrimitives.WriteUInt64LittleEndian(Output.Slice(16), Table.Epoch);
-                    OutputLength = OpenAnswerBytes + NameBytes + SectionBytes;
+                    OutputLength = OpenAnswerBytes + NameBytes + StateBytes;
                     if (Found == null)
                         return Status;
 
@@ -488,8 +496,10 @@ namespace Brovan.Core.Emulation.OS.Windows
                     BinaryPrimitives.WriteInt32LittleEndian(Output.Slice(OpenAnswerMaximum), Found.Maximum);
                     BinaryPrimitives.WriteUInt16LittleEndian(Output.Slice(OpenAnswerNameBytes), (ushort)NameBytes);
                     Encoding.Unicode.GetBytes(Found.Name, Output.Slice(OpenAnswerBytes));
-                    if (SectionBytes != 0)
+                    if (Found.Kind == SharedObjectKind.Section)
                         EncodeSection(Output.Slice(OpenAnswerBytes + NameBytes), Found.Section);
+                    else if (Found.Kind == SharedObjectKind.SymbolicLink)
+                        EncodeLink(Output.Slice(OpenAnswerBytes + NameBytes), Found.Link);
                     return Status;
                 }
 
@@ -811,8 +821,16 @@ namespace Brovan.Core.Emulation.OS.Windows
         // A member's mailbox ended, so its holds, waits and results go.
         internal static void Sweep(in MemberIncarnation Member) => Volatile.Read(ref _table)?.Sweep(Member);
 
-        internal static int OpenCapacity(string Name, string? Shadow, bool Section)
-            => Math.Min(GuestSessionMailbox.MaxPayloadBytes, (Section ? MaxSectionAnswerBytes : OpenAnswerBytes) + Math.Max(Name.Length, Shadow?.Length ?? 0) * 2);
+        internal static int OpenCapacity(string Name, string? Shadow, SharedObjectKind Kind)
+        {
+            int Answer = Kind switch
+            {
+                SharedObjectKind.Section => MaxSectionAnswerBytes,
+                SharedObjectKind.SymbolicLink => MaxLinkAnswerBytes,
+                _ => OpenAnswerBytes,
+            };
+            return Math.Min(GuestSessionMailbox.MaxPayloadBytes, Answer + Math.Max(Name.Length, Shadow?.Length ?? 0) * 2);
+        }
 
         internal static bool TryReadOpenName(ReadOnlySpan<byte> Answer, out string Name, out int StateOffset)
         {
@@ -833,9 +851,35 @@ namespace Brovan.Core.Emulation.OS.Windows
         internal static int NameSize(string Name, string? Shadow, in SharedCreation Creation = default)
             => CreateHeaderBytes + Name.Length * 2 + (Shadow?.Length ?? 0) * 2 + StateSize(Creation);
 
-        // What a create sends behind the names: the state of a section, or the count and the maximum of a semaphore.
+        // What a create sends behind the names: the state of a section or a link, or the count and the maximum of a semaphore.
         private static int StateSize(in SharedCreation Creation)
-            => Creation.Section.Location != null ? SectionSize(Creation.Section) : Creation.Maximum != 0 ? SemaphoreStateBytes : 0;
+            => Creation.Section.Location != null ? SectionSize(Creation.Section) : Creation.Link.Target != null ? LinkSize(Creation.Link)
+                : Creation.Maximum != 0 ? SemaphoreStateBytes : 0;
+
+        private static int LinkSize(in SharedLink Link) => LinkHeaderBytes + (Link.Target.Length + Link.Tail.Length) * 2;
+
+        private static void EncodeLink(Span<byte> Destination, in SharedLink Link)
+        {
+            int TargetBytes = Link.Target.Length * 2;
+            BinaryPrimitives.WriteInt32LittleEndian(Destination, TargetBytes);
+            Encoding.Unicode.GetBytes(Link.Target, Destination.Slice(LinkHeaderBytes));
+            Encoding.Unicode.GetBytes(Link.Tail, Destination.Slice(LinkHeaderBytes + TargetBytes));
+        }
+
+        internal static bool TryDecodeLink(ReadOnlySpan<byte> Source, out SharedLink Link)
+        {
+            Link = default;
+            if (Source.Length < LinkHeaderBytes)
+                return false;
+
+            int TargetBytes = BinaryPrimitives.ReadInt32LittleEndian(Source);
+            ReadOnlySpan<byte> Text = Source.Slice(LinkHeaderBytes);
+            if (TargetBytes < 0 || (TargetBytes & 1) != 0 || TargetBytes > Text.Length || (Text.Length & 1) != 0 || Text.Length > SharedLink.MaxChars * 2)
+                return false;
+
+            Link = new SharedLink(Encoding.Unicode.GetString(Text.Slice(0, TargetBytes)), Encoding.Unicode.GetString(Text.Slice(TargetBytes)));
+            return true;
+        }
 
         private static int SectionSize(in SharedSection Section) => SectionHeaderBytes + Section.Location.Length * 2 + (Section.Descriptor?.Length ?? 0);
 
@@ -882,7 +926,8 @@ namespace Brovan.Core.Emulation.OS.Windows
             Destination[0] = (byte)Kind;
             Destination[1] = (byte)Disposition;
             Destination[2] = (byte)((IgnoreCase ? CreateIgnoreCase : 0) | (Creation.InitialOwner ? CreateInitialOwner : 0)
-                | (Creation.ManualReset ? CreateManualReset : 0) | (Creation.Signaled ? CreateSignaled : 0));
+                | (Creation.ManualReset ? CreateManualReset : 0) | (Creation.Signaled ? CreateSignaled : 0)
+                | (Creation.ParentUnknown ? CreateParentUnknown : 0));
             BinaryPrimitives.WriteInt32LittleEndian(Destination.Slice(4), Name.Length * 2);
             BinaryPrimitives.WriteInt32LittleEndian(Destination.Slice(8), (Shadow?.Length ?? 0) * 2);
             Encoding.Unicode.GetBytes(Name, Destination.Slice(CreateHeaderBytes));
@@ -894,6 +939,10 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (Creation.Section.Location != null)
             {
                 EncodeSection(State, Creation.Section);
+            }
+            else if (Creation.Link.Target != null)
+            {
+                EncodeLink(State, Creation.Link);
             }
             else if (StateBytes != 0)
             {
@@ -1065,11 +1114,17 @@ namespace Brovan.Core.Emulation.OS.Windows
             SharedSection Section = default;
             int Count = 0;
             int Maximum = 0;
+            SharedLink Link = default;
             ReadOnlySpan<byte> State = Body.Slice(Body.Length - StateBytes);
             if (Kind == SharedObjectKind.Semaphore && StateBytes == SemaphoreStateBytes)
             {
                 Count = BinaryPrimitives.ReadInt32LittleEndian(State);
                 Maximum = BinaryPrimitives.ReadInt32LittleEndian(State.Slice(4));
+            }
+            else if (Kind == SharedObjectKind.SymbolicLink && StateBytes != 0)
+            {
+                if (!TryDecodeLink(State, out Link))
+                    return false;
             }
             else if (StateBytes != 0 && (Kind != SharedObjectKind.Section || !TryDecodeSection(State, out Section)))
             {
@@ -1077,11 +1132,12 @@ namespace Brovan.Core.Emulation.OS.Windows
             }
 
             Creation = new SharedCreation((Body[2] & CreateInitialOwner) != 0, (Body[2] & CreateManualReset) != 0, (Body[2] & CreateSignaled) != 0, Section,
-                Count, Maximum);
+                Count, Maximum, Link, (Body[2] & CreateParentUnknown) != 0);
             Name = Encoding.Unicode.GetString(Body.Slice(CreateHeaderBytes, Bytes));
             if (ShadowBytes != 0)
                 Shadow = Encoding.Unicode.GetString(Body.Slice(CreateHeaderBytes + Bytes, ShadowBytes));
             return Kind is SharedObjectKind.Mutex or SharedObjectKind.Event or SharedObjectKind.Section or SharedObjectKind.Semaphore
+                    or SharedObjectKind.Directory or SharedObjectKind.SymbolicLink
                 && Disposition <= SharedDisposition.Open;
         }
 

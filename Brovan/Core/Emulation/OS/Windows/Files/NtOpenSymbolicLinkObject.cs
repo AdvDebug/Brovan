@@ -29,7 +29,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             switch (Instance.WinHelper.LookupObjectDirectoryName(ref FullName, true, true, out IHandleObject Found, out WinObjectDirectory Parent, out _, out NTSTATUS LookupStatus))
             {
                 case WinSysHelper.ObjectDirectoryLookup.Failed:
-                    return LookupStatus;
+                    return SharedObjectClient.OpenUnknown(Instance, SharedObjectKind.SymbolicLink, FullName, LookupStatus, DesiredAccess, Attributes, LinkHandlePtr);
                 case WinSysHelper.ObjectDirectoryLookup.Found:
                     if (Found is not WinSymbolicLink FoundLink)
                         return NTSTATUS.STATUS_OBJECT_TYPE_MISMATCH;

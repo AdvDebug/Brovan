@@ -4144,6 +4144,9 @@ namespace Brovan.Core.Emulation.OS.Windows
         // NT: the rest of the MaximumLength buffer, where DefineDosDevice stacks earlier targets.
         public string TargetTail = "\0";
 
+        // The record at the home that keeps this link for the session. Null for a link that every process has from its start.
+        internal SharedEventKey Shared { get; init; }
+
         public string ObjectId => FullName;
 
         public HandleType ObjectType => HandleType.FileHandle;
@@ -4176,6 +4179,9 @@ namespace Brovan.Core.Emulation.OS.Windows
             this.AppContainerAccess = AppContainerAccess;
             this.EntryUserAccess = EntryUserAccess;
         }
+
+        // The record at the home that keeps this directory for the session. Null for one that every process has from its start.
+        internal SharedEventKey Shared { get; init; }
 
         public string ObjectId => Path;
         public HandleType ObjectType => HandleType.DirectoryHandle;
