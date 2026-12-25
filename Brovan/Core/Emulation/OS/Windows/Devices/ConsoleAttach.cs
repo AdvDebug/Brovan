@@ -68,7 +68,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         {
             if (Kind == Found.Served)
             {
-                ConsoleConnection Console = Instance.WinHelper.MakeConsoles().Open(Encoding.UTF8.GetString(Location));
+                ConsoleConnection Console = GuestSession.OwnSlot < 0 ? null : Instance.WinHelper.MakeConsoles().Open(Encoding.UTF8.GetString(Location));
                 return Console == null ? NTSTATUS.STATUS_PIPE_DISCONNECTED : ConsoleOpenWait.Connect(Instance, Console, in Open, ServerData, Waiter);
             }
 
