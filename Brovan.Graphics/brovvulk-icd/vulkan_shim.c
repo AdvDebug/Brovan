@@ -1325,6 +1325,14 @@ VKAPI_ATTR VkResult VKAPI_CALL vkAllocateDescriptorSets(VkDevice device, const V
 {
     bvk_desc_ask ask;
     int fits = pAllocateInfo && bvk_desc_fits(pAllocateInfo, &ask);
+    // Some drivers go on past maxSets, and each set would then wait for the host. Vulkan 1.1 lets a full pool refuse.
+    if (!fits && pAllocateInfo && pDescriptorSets && ask.known && ask.pool->sets != 0
+        && (uint64_t)ask.pool->sets + pAllocateInfo->descriptorSetCount > ask.pool->maxSets)
+    {
+        for (uint32_t k = 0; k < pAllocateInfo->descriptorSetCount; k++)
+            pDescriptorSets[k] = VK_NULL_HANDLE;
+        return VK_ERROR_OUT_OF_POOL_MEMORY;
+    }
     int posted = fits && !bvk_post_disabled();
     VkResult r = bvk_gen_vkAllocateDescriptorSets(device, pAllocateInfo, pDescriptorSets, posted);
     if (r >= 0 && pAllocateInfo)
