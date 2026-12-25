@@ -507,6 +507,8 @@ namespace Brovan.Core.Emulation.OS.Windows
         STATUS_NOT_SAME_OBJECT = 0xC00001AC,
         STATUS_PORT_NOT_SET = 0xC0000353,
         STATUS_RANGE_NOT_LOCKED = 0xC000007E,
+        STATUS_DISK_FULL = 0xC000007F,
+        STATUS_IO_DEVICE_ERROR = 0xC0000185,
         STATUS_FILE_IS_A_DIRECTORY = 0xC00000BA,
         STATUS_NOT_SAME_DEVICE = 0xC00000D4,
         STATUS_NOT_A_DIRECTORY = 0xC0000103,
@@ -3157,9 +3159,12 @@ namespace Brovan.Core.Emulation.OS.Windows
         public ulong Base;
         public ulong Size;
         public bool FromPlaceholder;
+
+        // Host pages of the view alone, over the whole view. The page's host pointer says which pages are on it.
+        internal IntPtr PrivateStorage;
     }
 
-    // Views, the view counts, BackingAddress, Storage, SharedMemoryPath and Released change under the address space lock.
+    // Views, the view counts, BackingAddress, Storage, SharedMemoryPath, File and Released change under the address space lock.
     // An image section's Path, ImageHostPath and identity change under KernelLock and the address space lock, its
     // ImageBase and Size under the address space lock, so an image map reads them in one hold.
     public class WinSection : IHandleObject
@@ -3176,8 +3181,11 @@ namespace Brovan.Core.Emulation.OS.Windows
         // Host pages, mapped only through the section's views.
         public IntPtr Storage;
 
-        // Null unless Storage is GuestSharedMemory.
+        // What another process maps the same pages by. Null unless Storage is GuestSharedMemory or a mapping of File.
         public string SharedMemoryPath;
+
+        // Owns Storage. Null unless Storage is the file itself.
+        internal HostFileMapping File;
 
         // Null unless Storage reads its file as views map it.
         internal SectionFill Fill;
@@ -3253,10 +3261,18 @@ namespace Brovan.Core.Emulation.OS.Windows
             return BackingAddress != 0 ? BackingAddress + Offset : 0;
         }
 
-        public void AddView(ulong Offset, ulong Base, ulong Size, bool FromPlaceholder)
+        internal void SetPrivateStorage(ulong Address, IntPtr Storage)
+        {
+            int Index = FindViewIndex(Address);
+            WinSectionView View = Views[Index];
+            View.PrivateStorage = Storage;
+            Views[Index] = View;
+        }
+
+        public void AddView(ulong Offset, ulong Base, ulong Size, bool FromPlaceholder, IntPtr PrivateStorage = default)
         {
             Views ??= new List<WinSectionView>();
-            Views.Add(new WinSectionView { Offset = Offset, Base = Base, Size = Size, FromPlaceholder = FromPlaceholder });
+            Views.Add(new WinSectionView { Offset = Offset, Base = Base, Size = Size, FromPlaceholder = FromPlaceholder, PrivateStorage = PrivateStorage });
 
             if (Base < ViewLow)
                 ViewLow = Base;

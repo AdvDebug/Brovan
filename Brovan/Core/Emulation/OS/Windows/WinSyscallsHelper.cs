@@ -456,17 +456,146 @@ namespace Brovan.Core.Emulation.OS.Windows
                 Section?.Fill?.CloseFile();
         }
 
-        // NT: a file under a data section cannot shrink below the section while the section exists (MmCanFileBeTruncated).
-        internal bool HasDataSectionOver(string Path, ulong NewSize)
+        // Under KernelLock.
+        internal bool HoldsFileMappings => WinSections.Exists(static Section => Section?.File != null) || EndingFiles.Exists(static Ending => !Ending.File.IsDisposed);
+
+        // Under KernelLock, once no thread of the guest runs any more.
+        internal void EndFileMappings()
+        {
+            foreach (WinSection Section in WinSections.ToArray())
+            {
+                if (Section?.File == null)
+                    continue;
+
+                while (Section.Views is { Count: > 0 } Views && UnmapViewOfSection(Views[^1].Base))
+                {
+                }
+
+                using RankedLock.Scope AddressHold = Emulator.AddressSpace.Hold();
+                ReleaseSectionStorage(Section);
+            }
+
+            Emulator._emulator.CompleteDeferredFrees(false);
+        }
+
+        // NT: no cut of a file while a data section of it exists, wherever the cut is (MmCanFileBeTruncated). Under KernelLock,
+        // before any output. STATUS_PENDING when the call runs again, because the host still maps a section that has ended.
+        internal NTSTATUS CheckFileCut(string Path)
         {
             foreach (WinSection Section in WinSections)
             {
-                if (Section != null && !Section.Released && !Section.IsImage && !Section.FileUnlinked && NewSize < Section.Size
-                    && MatchesGuestPath(Section.Path, Path, null))
-                    return true;
+                if (Section != null && !Section.Released && !Section.IsImage && !Section.FileUnlinked && MatchesGuestPath(Section.Path, Path, null))
+                    return NTSTATUS.STATUS_USER_MAPPED_FILE;
             }
 
-            return false;
+            EndingFiles.RemoveAll(static Ending => Ending.File.IsDisposed);
+            return EndingFiles.Exists(Ending => MatchesGuestPath(Ending.Path, Path, null)) && TryRetrySyscallAfterSlice(1)
+                ? NTSTATUS.STATUS_PENDING
+                : NTSTATUS.STATUS_SUCCESS;
+        }
+
+        // Released sections whose host mapping the backend still holds for a reader. Under KernelLock.
+        private readonly List<(HostFileMapping File, string Path)> EndingFiles = new();
+
+        /// <param name="Otherwise">The answer for an error that has no status of its own here.</param>
+        internal static NTSTATUS StatusOfHostFile(Exception Error, NTSTATUS Otherwise) => Error.HResult switch
+        {
+            GeneralHelper.IO.DiskFullResult => NTSTATUS.STATUS_DISK_FULL,
+            GeneralHelper.IO.UserMappedFileResult => NTSTATUS.STATUS_USER_MAPPED_FILE,
+            _ => Otherwise,
+        };
+
+        // Owns File, also when the backend refuses it.
+        internal IntPtr AdoptFileMapping(HostFileMapping File, ulong StorageSize)
+        {
+            IntPtr Storage = File.File != null
+                ? Emulator._emulator.AdoptSharedStorage(File.Pointer, StorageSize, File, File.File, 0)
+                : Emulator._emulator.AdoptSharedStorage(File.Pointer, StorageSize, File);
+            if (Storage == IntPtr.Zero)
+            {
+                Utils.LogError($"[HostFileMapping] The backend takes no file mapping of 0x{StorageSize:X} bytes: {Emulator._emulator.GetLastError()}.");
+                File.Dispose();
+            }
+
+            return Storage;
+        }
+
+        internal static bool IsCopyOnWrite(uint Protection) => (Protection & (PAGE_WRITECOPY | PAGE_EXECUTE_WRITECOPY)) != 0;
+
+        // Host pages for one view of a file, each shared with the file until its first write. Under the address space lock.
+        internal unsafe IntPtr CreatePrivateStorage(WinSection Section, ulong Offset, ulong Size)
+        {
+            // Such a backend shows only a whole file or its own memory, so the view gets a copy that no longer follows the file.
+            if (Emulator._emulator.ViewsAdoptedFiles)
+            {
+                IntPtr Copy = Emulator._emulator.AllocateSharedStorage(Size);
+                if (Copy != IntPtr.Zero)
+                    Buffer.MemoryCopy((byte*)Section.Storage + Offset, (void*)Copy, Size, Size);
+                return Copy;
+            }
+
+            WinImageLayoutCache.View? View = Section.File.TryCreatePrivateView(Offset, Math.Min(Size, Section.Size - Offset));
+            if (View == null)
+                return IntPtr.Zero;
+
+            IntPtr Storage = Emulator._emulator.AdoptSharedStorage(View.Pointer, Size, View);
+            if (Storage == IntPtr.Zero)
+                View.Dispose();
+            return Storage;
+        }
+
+        // NT: a page of a data view takes only what the view was mapped for. PAGE_WRITECOPY makes a page private at its first write,
+        // and a page that was not written is shared again when it becomes writable. Under the address space lock.
+        internal NTSTATUS PrepareViewPages(ulong Address, ulong Size, uint Protection, uint ViewProtection)
+        {
+            if (!TryFindSectionView(Address, out WinSection Section, out WinSectionView View))
+                return NTSTATUS.STATUS_SUCCESS;
+
+            NTSTATUS Status = NtMapViewOfSection.CheckDataViewProtection(ViewProtection, Protection);
+            if (Status != NTSTATUS.STATUS_SUCCESS || Section.File == null)
+                return Status;
+
+            bool MakesPrivate = IsCopyOnWrite(Protection);
+            if (!MakesPrivate && ((Protection & (PAGE_READWRITE | PAGE_EXECUTE_READWRITE)) == 0 || View.PrivateStorage == IntPtr.Zero))
+                return NTSTATUS.STATUS_SUCCESS;
+
+            if (View.PrivateStorage == IntPtr.Zero)
+            {
+                View.PrivateStorage = CreatePrivateStorage(Section, View.Offset, View.Size);
+                if (View.PrivateStorage == IntPtr.Zero)
+                    return NTSTATUS.STATUS_COMMITMENT_LIMIT;
+                Section.SetPrivateStorage(View.Base, View.PrivateStorage);
+            }
+
+            return MoveViewPages(Section, View, Address, Math.Min(Address + Size, View.Base + View.Size), MakesPrivate)
+                ? NTSTATUS.STATUS_SUCCESS
+                : NTSTATUS.STATUS_COMMITMENT_LIMIT;
+        }
+
+        private unsafe bool MoveViewPages(WinSection Section, in WinSectionView View, ulong Start, ulong End, bool ToPrivate)
+        {
+            const ulong PageSize = 0x1000;
+            using ProcessorHold Hold = Emulator._emulator.HoldProcessorsOutOfGuest();
+            IntPtr Shared = Section.Storage + (nint)View.Offset;
+            IntPtr Target = ToPrivate ? View.PrivateStorage : Shared;
+            for (ulong Page = Start; Page < End; Page += PageSize)
+            {
+                nint Offset = (nint)(Page - View.Base);
+                bool IsPrivate = Emulator.GetHostPointer(Page, PageSize) == View.PrivateStorage + Offset;
+                if (IsPrivate == ToPrivate)
+                    continue;
+
+                if (!ToPrivate && !new ReadOnlySpan<byte>((void*)(Shared + Offset), (int)PageSize).SequenceEqual(new ReadOnlySpan<byte>((void*)(View.PrivateStorage + Offset), (int)PageSize)))
+                    continue;
+
+                if (!Emulator.RebackRegionWithHostMemory(Page, PageSize, Target + Offset))
+                {
+                    Utils.LogError($"[Section] The page at 0x{Page:X} lost its section storage: {Emulator._emulator.GetLastError()}.");
+                    return false;
+                }
+            }
+
+            return true;
         }
 
         // While the driver may still present to a host window, the display that owns it stays.
@@ -4596,6 +4725,8 @@ namespace Brovan.Core.Emulation.OS.Windows
                 Section.BackingAddress = 0;
 
             bool UnmappedView = Emulator.ReleaseAllocation(Removed.Base, Removed.Base + Removed.Size);
+            if (Removed.PrivateStorage != IntPtr.Zero)
+                Emulator._emulator.ReleaseSharedStorage(Removed.PrivateStorage);
             ForgetLockedPages(Removed.Base, Removed.Base + Removed.Size);
             Tail = new UnmapTail(Section, null);
             return UnmappedView;
@@ -4665,16 +4796,28 @@ namespace Brovan.Core.Emulation.OS.Windows
                 Section.BackingAddress = 0;
             }
 
-            if (Section.Storage != IntPtr.Zero)
-            {
-                Emulator._emulator.ReleaseSharedStorage(Section.Storage);
-                Section.Storage = IntPtr.Zero;
-            }
-
+            ReleaseSectionStorage(Section);
             Section.Fill?.CloseFile();
             Section.Released = true;
             Section.ReleaseFileStream();
             WinSections.Remove(Section);
+        }
+
+        // Under KernelLock and the address space lock.
+        private void ReleaseSectionStorage(WinSection Section)
+        {
+            if (Section.Storage == IntPtr.Zero)
+                return;
+
+            Emulator._emulator.ReleaseSharedStorage(Section.Storage);
+            Section.Storage = IntPtr.Zero;
+            if (Section.File is not { } File)
+                return;
+
+            Section.File = null;
+            EndingFiles.RemoveAll(static Ending => Ending.File.IsDisposed);
+            if (!File.IsDisposed)
+                EndingFiles.Add((File, Section.Path));
         }
 
         /// <param name="ExceptionInformation">Optional exception parameters (up to 15).</param>
@@ -6497,6 +6640,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         private const uint PAGE_NOACCESS = 0x01;
         private const uint PAGE_READONLY = 0x02;
         internal const uint PAGE_READWRITE = 0x04;
+        private const uint PAGE_WRITECOPY = 0x08;
         private const uint PAGE_EXECUTE = 0x10;
         internal const uint PAGE_EXECUTE_READ = 0x20;
         private const uint PAGE_EXECUTE_READWRITE = 0x40;
@@ -12422,9 +12566,9 @@ namespace Brovan.Core.Emulation.OS.Windows
             => !string.IsNullOrEmpty(Path) && (string.Equals(Path, GuestPath, StringComparison.OrdinalIgnoreCase)
                || (ChildPrefix != null && Path.StartsWith(ChildPrefix, StringComparison.OrdinalIgnoreCase)));
 
-        private const uint FILE_SHARE_READ = 0x00000001;
+        internal const uint FILE_SHARE_READ = 0x00000001;
         internal const uint FILE_SHARE_WRITE = 0x00000002;
-        private const uint FILE_SHARE_DELETE = 0x00000004;
+        internal const uint FILE_SHARE_DELETE = 0x00000004;
 
         private static uint AccessToShareBits(AccessMask Access)
         {
@@ -12451,7 +12595,13 @@ namespace Brovan.Core.Emulation.OS.Windows
         public bool ShareAccessAllows(string Path, AccessMask DesiredAccess, uint ShareAccess)
         {
             uint Wanted = AccessToShareBits(DesiredAccess);
-            if (Wanted == 0 || string.IsNullOrEmpty(Path) || !OpenFilesByPath.TryGetValue(Path, out List<WinFile> Opens))
+            if (Wanted == 0 || string.IsNullOrEmpty(Path))
+                return true;
+
+            if ((ShareAccess & FILE_SHARE_WRITE) == 0 && HasWritableSection(Path))
+                return false;
+
+            if (!OpenFilesByPath.TryGetValue(Path, out List<WinFile> Opens))
                 return true;
 
             for (int Index = 0; Index < Opens.Count; Index++)
@@ -12469,6 +12619,26 @@ namespace Brovan.Core.Emulation.OS.Windows
             }
 
             return true;
+        }
+
+        // NT counts a writable section with a handle, and a writable view without one, as a writer (MmDoesFileHaveUserWritableReferences).
+        private bool HasWritableSection(string Path)
+        {
+            foreach (WinSection Section in WinSections)
+            {
+                if (Section?.File == null || Section.FileUnlinked || !MatchesGuestPath(Section.Path, Path, null))
+                    continue;
+
+                if (HandleManager.CountHandlesByObjectId(Section.ObjectId) != 0)
+                    return true;
+
+                using RankedLock.Scope AddressHold = Emulator.AddressSpace.Hold();
+                if (Section.Views?.Exists(View => Emulator.TryFindMemoryRegion(View.Base, out MemoryRegion Region)
+                    && (Region.AllocationProtect & (PAGE_READWRITE | PAGE_EXECUTE_READWRITE)) != 0) == true)
+                    return true;
+            }
+
+            return false;
         }
 
         internal WinHandle InsertFileHandle(WinFile File, AccessMask Access, bool Inherit)

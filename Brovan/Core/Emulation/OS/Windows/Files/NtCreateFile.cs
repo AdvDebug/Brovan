@@ -246,8 +246,14 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             NTSTATUS Status = LookUpRegularPath(Instance, Path, ref Permissions, CreateDisposition, CreateOptions, ShareAccess, ref IsDirectory, out WindowsFileStream Stream, out bool Exists, out bool ParentExists);
             if (Status == NTSTATUS.STATUS_SUCCESS && Exists && !IsDirectory
-                && CreateDisposition is FILE_SUPERSEDE or FILE_OVERWRITE or FILE_OVERWRITE_IF && Instance.WinHelper.HasDataSectionOver(Path, 0))
-                Status = NTSTATUS.STATUS_USER_MAPPED_FILE;
+                && CreateDisposition is FILE_SUPERSEDE or FILE_OVERWRITE or FILE_OVERWRITE_IF)
+                Status = Instance.WinHelper.CheckFileCut(Path);
+
+            if (Status == NTSTATUS.STATUS_PENDING)
+            {
+                Stream.Dispose();
+                return Status;
+            }
 
             uint Information = FILE_OPENED_INFORMATION;
             if (Status == NTSTATUS.STATUS_SUCCESS)
@@ -353,6 +359,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         private static NTSTATUS PreparePathForDisposition(WindowsFileStream Stream, bool IsDirectory, bool Exists, bool ParentExists, uint CreateDisposition, out uint Information)
         {
             Information = FILE_OPENED_INFORMATION;
+            NTSTATUS Status;
 
             if (!ParentExists)
                 return NTSTATUS.STATUS_OBJECT_PATH_NOT_FOUND;
@@ -404,8 +411,9 @@ namespace Brovan.Core.Emulation.OS.Windows
             switch (CreateDisposition)
             {
                 case FILE_SUPERSEDE:
-                    if (!CreateOrTruncateFile(Stream, Exists))
-                        return NTSTATUS.STATUS_ACCESS_DENIED;
+                    Status = CreateOrTruncateFile(Stream, Exists);
+                    if (Status != NTSTATUS.STATUS_SUCCESS)
+                        return Status;
 
                     Information = FILE_SUPERSEDED_INFORMATION;
                     return NTSTATUS.STATUS_SUCCESS;
@@ -421,8 +429,9 @@ namespace Brovan.Core.Emulation.OS.Windows
                     if (Exists)
                         return NTSTATUS.STATUS_OBJECT_NAME_COLLISION;
 
-                    if (!CreateOrTruncateFile(Stream, Exists))
-                        return NTSTATUS.STATUS_ACCESS_DENIED;
+                    Status = CreateOrTruncateFile(Stream, Exists);
+                    if (Status != NTSTATUS.STATUS_SUCCESS)
+                        return Status;
 
                     Information = FILE_CREATED_INFORMATION;
                     return NTSTATUS.STATUS_SUCCESS;
@@ -430,8 +439,9 @@ namespace Brovan.Core.Emulation.OS.Windows
                 case FILE_OPEN_IF:
                     if (!Exists)
                     {
-                        if (!CreateOrTruncateFile(Stream, Exists))
-                            return NTSTATUS.STATUS_ACCESS_DENIED;
+                        Status = CreateOrTruncateFile(Stream, Exists);
+                        if (Status != NTSTATUS.STATUS_SUCCESS)
+                            return Status;
 
                         Information = FILE_CREATED_INFORMATION;
                         return NTSTATUS.STATUS_SUCCESS;
@@ -444,15 +454,17 @@ namespace Brovan.Core.Emulation.OS.Windows
                     if (!Exists)
                         return NTSTATUS.STATUS_OBJECT_NAME_NOT_FOUND;
 
-                    if (!CreateOrTruncateFile(Stream, Exists))
-                        return NTSTATUS.STATUS_ACCESS_DENIED;
+                    Status = CreateOrTruncateFile(Stream, Exists);
+                    if (Status != NTSTATUS.STATUS_SUCCESS)
+                        return Status;
 
                     Information = FILE_OVERWRITTEN_INFORMATION;
                     return NTSTATUS.STATUS_SUCCESS;
 
                 case FILE_OVERWRITE_IF:
-                    if (!CreateOrTruncateFile(Stream, Exists))
-                        return NTSTATUS.STATUS_ACCESS_DENIED;
+                    Status = CreateOrTruncateFile(Stream, Exists);
+                    if (Status != NTSTATUS.STATUS_SUCCESS)
+                        return Status;
 
                     Information = Exists ? FILE_OVERWRITTEN_INFORMATION : FILE_CREATED_INFORMATION;
                     return NTSTATUS.STATUS_SUCCESS;
@@ -495,16 +507,16 @@ namespace Brovan.Core.Emulation.OS.Windows
             return (Permissions & AccessMask.Delete) == AccessMask.Delete;
         }
 
-        private static bool CreateOrTruncateFile(WindowsFileStream Stream, bool Exists)
+        private static NTSTATUS CreateOrTruncateFile(WindowsFileStream Stream, bool Exists)
         {
             try
             {
                 Stream.Truncate(Exists);
-                return true;
+                return NTSTATUS.STATUS_SUCCESS;
             }
-            catch
+            catch (Exception Error)
             {
-                return false;
+                return WinSysHelper.StatusOfHostFile(Error, NTSTATUS.STATUS_ACCESS_DENIED);
             }
         }
 

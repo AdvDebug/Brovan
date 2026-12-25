@@ -7,6 +7,7 @@ using System.IO.MemoryMappedFiles;
 using System.Threading;
 using Brovan.Core.Helpers;
 using Brovan.Core.Settings;
+using Microsoft.Win32.SafeHandles;
 
 namespace Brovan.Core.Emulation.OS.Windows
 {
@@ -24,6 +25,8 @@ namespace Brovan.Core.Emulation.OS.Windows
         private static readonly TimeSpan RefreshAge = TimeSpan.FromDays(1);
 
         private const int CopyChunkBytes = 1 << 20;
+        private const string WriterExtension = ".writer";
+        private const int ClaimAttempts = 100;
 
         private static readonly bool Disabled = Environment.GetEnvironmentVariable("BROVAN_NO_IMAGE_CACHE") == "1";
         private static readonly bool CopyDisabled = Environment.GetEnvironmentVariable("BROVAN_NO_IMAGE_COPY") == "1";
@@ -82,19 +85,20 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             public IntPtr Pointer { get; private set; }
 
-            // Owns Mapping from here on, and disposes it if the view cannot be made.
-            public static View Create(MemoryMappedFile Mapping, long Length, MemoryMappedFileAccess Access)
+            // An owned Mapping is disposed with the view, also if the view cannot be made.
+            public static View Create(MemoryMappedFile Mapping, long Length, MemoryMappedFileAccess Access, long Offset = 0, bool OwnsMapping = true)
             {
+                MemoryMappedFile Owned = OwnsMapping ? Mapping : null;
                 MemoryMappedViewAccessor Accessor = null;
                 try
                 {
-                    Accessor = Mapping.CreateViewAccessor(0, Length, Access);
-                    return new View(Mapping, Accessor);
+                    Accessor = Mapping.CreateViewAccessor(Offset, Length, Access);
+                    return new View(Owned, Accessor);
                 }
                 catch
                 {
                     Accessor?.Dispose();
-                    Mapping.Dispose();
+                    Owned?.Dispose();
                     throw;
                 }
             }
@@ -108,6 +112,26 @@ namespace Brovan.Core.Emulation.OS.Windows
                 Pointer = (IntPtr)(Base + Accessor.PointerOffset);
             }
 
+            // The view stays mapped until the action ran, also when it is disposed first.
+            internal Action TakeFlush(long Offset, long Length)
+            {
+                SafeMemoryMappedViewHandle Held = Accessor.SafeMemoryMappedViewHandle;
+                IntPtr Start = Pointer + (nint)Offset;
+                bool Referenced = false;
+                Held.DangerousAddRef(ref Referenced);
+                return () =>
+                {
+                    try
+                    {
+                        GeneralHelper.IO.FlushMappedRange(Start, Length);
+                    }
+                    finally
+                    {
+                        Held.DangerousRelease();
+                    }
+                };
+            }
+
             public void Dispose()
             {
                 if (Accessor == null)
@@ -115,7 +139,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
                 Accessor.SafeMemoryMappedViewHandle.ReleasePointer();
                 Accessor.Dispose();
-                Mapping.Dispose();
+                Mapping?.Dispose();
                 Accessor = null;
                 Mapping = null;
                 Pointer = IntPtr.Zero;
@@ -145,7 +169,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             try
             {
                 string Directory = ResolveDirectory();
-                string ImagePath = Path.Combine(Directory, ComputeKey(Library, Location, Stamp, ImageSize) + ".img");
+                string ImagePath = Path.Combine(Directory, FilePrefix(Stamp) + "-" + ComputeKey(Library, Location, Stamp, ImageSize) + ".img");
                 FileInfo Info = new FileInfo(ImagePath);
 
                 if (!IsWhole(Info, ImageSize))
@@ -260,6 +284,78 @@ namespace Brovan.Core.Emulation.OS.Windows
             }
         }
 
+        private static string FilePrefix(in GeneralHelper.IO.HostFileStamp Stamp)
+        {
+            ulong Hash = BinaryHelpers.FnvOffsetBasis;
+            BinaryHelpers.FnvMixNumber(ref Hash, Stamp.Volume);
+            BinaryHelpers.FnvMixNumber(ref Hash, Stamp.IdLow);
+            BinaryHelpers.FnvMixNumber(ref Hash, Stamp.IdHigh);
+            return Hash.ToString("x16", CultureInfo.InvariantCulture);
+        }
+
+        // NT forgets the image of a file that is opened for writing (MmFlushImageSection), because a write through a view
+        // moves no time of the file. The layouts go after the claim, and Build asks for the claim after it made its file.
+        internal static IDisposable BeginWriting(in GeneralHelper.IO.HostFileStamp File)
+        {
+            if (Disabled || !File.IsKnown)
+                return null;
+
+            FileStream Claim = null;
+            try
+            {
+                string Directory = ResolveDirectory();
+                string Prefix = FilePrefix(File);
+                Claim = ClaimWriting(Path.Combine(Directory, Prefix + WriterExtension));
+                foreach (string Layout in System.IO.Directory.GetFiles(Directory, Prefix + "-*"))
+                    System.IO.File.Delete(Layout);
+                return Claim;
+            }
+            catch (Exception Ex) when (Ex is IOException || Ex is UnauthorizedAccessException)
+            {
+                Utils.LogError($"[ImageCache] A file that a view can write may keep an old layout: {Ex.Message}");
+                return Claim;
+            }
+        }
+
+        // Shared by all writers of a file. The host lets go of the claim of a process that was ended.
+        private static FileStream ClaimWriting(string ClaimPath)
+        {
+            for (int Attempt = 0; ; Attempt++)
+            {
+                try
+                {
+                    FileStream Claim = new FileStream(ClaimPath, FileMode.OpenOrCreate, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 1);
+                    if (File.Exists(ClaimPath))
+                        return Claim;
+
+                    // HasWriter removed the name between the open and its lock.
+                    Claim.Dispose();
+                }
+                catch (IOException) when (Attempt < ClaimAttempts)
+                {
+                    Thread.Sleep(1);
+                }
+            }
+        }
+
+        // True while a writer holds the claim. What an ended writer left is removed.
+        private static bool HasWriter(string ClaimPath)
+        {
+            try
+            {
+                using FileStream Claim = new FileStream(ClaimPath, FileMode.Open, FileAccess.Read, FileShare.None, 1, FileOptions.DeleteOnClose);
+                return false;
+            }
+            catch (FileNotFoundException)
+            {
+                return false;
+            }
+            catch (Exception Ex) when (Ex is IOException || Ex is UnauthorizedAccessException)
+            {
+                return true;
+            }
+        }
+
         private static bool Build(PendingBuild Job)
         {
             // The processes of one program miss its images together, and one build serves them all.
@@ -272,7 +368,13 @@ namespace Brovan.Core.Emulation.OS.Windows
             try
             {
                 using FileStream Source = new FileStream(Job.Location, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 1, FileOptions.SequentialScan);
-                using FileStream Target = new FileStream(TempPath, FileMode.Create, FileAccess.Write, FileShare.None);
+                using FileStream Target = new FileStream(TempPath, FileMode.Create, FileAccess.Write, FileShare.Delete);
+                if (HasWriter(Path.Combine(Path.GetDirectoryName(Job.ImagePath), FilePrefix(Job.Stamp) + WriterExtension)))
+                {
+                    File.Delete(TempPath);
+                    return false;
+                }
+
                 Target.SetLength((long)Job.ImageSize);
 
                 foreach (BinaryEmulator.PeImageExtent Extent in Job.Extents)
@@ -310,6 +412,11 @@ namespace Brovan.Core.Emulation.OS.Windows
             try
             {
                 File.Move(TempPath, Job.ImagePath, true);
+            }
+            catch (FileNotFoundException)
+            {
+                // BeginWriting removed it.
+                return false;
             }
             catch (Exception Ex) when (Ex is IOException || Ex is UnauthorizedAccessException)
             {
@@ -349,6 +456,9 @@ namespace Brovan.Core.Emulation.OS.Windows
                 if (Temp.LastWriteTimeUtc <= Grace)
                     TryDelete(Temp);
             }
+
+            foreach (FileInfo Claim in Info.GetFiles("*" + WriterExtension))
+                HasWriter(Claim.FullName);
 
             GeneralHelper.IO.TrimToBudget(GeneralHelper.IO.FilesToTrim(Directory, "*.img"), MemoryBudget.ImageCacheDirectoryBytes,
                 TimeSpan.FromSeconds(TrimGraceSeconds), static Image => TryDelete(new FileInfo(Image.Path)));

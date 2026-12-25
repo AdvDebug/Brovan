@@ -122,6 +122,9 @@ namespace Brovan
         public static extern bool FindClose(IntPtr FindFile);
 
         [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern bool FlushViewOfFile(IntPtr BaseAddress, nuint Bytes);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
         public static extern SafeFileHandle ReOpenFile(SafeFileHandle OriginalFile, uint DesiredAccess, FileShare ShareMode, uint FlagsAndAttributes);
 
         [DllImport("kernel32.dll", SetLastError = true)]
@@ -210,6 +213,26 @@ namespace Brovan
     {
         [DllImport("libc", EntryPoint = "fcntl", SetLastError = true)]
         public static extern int Fcntl(int Descriptor, int Command, int Argument);
+
+        // struct flock of a 64-bit Linux.
+        [StructLayout(LayoutKind.Sequential)]
+        public struct FileLock
+        {
+            public short Type;
+            public short Whence;
+            public long Start;
+            public long Length;
+            public int ProcessId;
+        }
+
+        [DllImport("libc", EntryPoint = "fcntl", SetLastError = true)]
+        public static extern unsafe int Fcntl(int Descriptor, int Command, FileLock* Lock);
+
+        [DllImport("libc", EntryPoint = "fallocate", SetLastError = true)]
+        public static extern int Fallocate(int Descriptor, int Mode, long Offset, long Length);
+
+        [DllImport("libc", EntryPoint = "msync", SetLastError = true)]
+        public static extern int Msync(IntPtr Address, nuint Length, int Flags);
 
         [DllImport("libc", EntryPoint = "link", SetLastError = true, CharSet = CharSet.Ansi)]
         public static extern int Link(string oldpath, string newpath);
@@ -4240,6 +4263,127 @@ namespace Brovan
 
                 if (Aside != null)
                     DropStaged(Aside);
+            }
+
+            // The errors that a cut or a longer file raises on every host.
+            internal const int DiskFullResult = unchecked((int)0x80070070);
+            internal const int UserMappedFileResult = unchecked((int)0x800704C8);
+
+            // A page behind the end of its file ends a Unix process that touches it, and Unix lets anyone cut a mapped file. So each
+            // mapping holds one byte far behind the data, by the lock of its open file, and a cut needs that byte alone.
+            private const long LengthLockOffset = 1L << 62;
+
+            private static unsafe int LockLength(SafeFileHandle File, bool Alone, bool Wait)
+            {
+                const int SetLock = 37, SetLockWait = 38, Interrupted = 4;
+                const short ReadLock = 0, WriteLock = 1;
+                NativeUnixImports.FileLock Lock = new NativeUnixImports.FileLock { Type = Alone ? WriteLock : ReadLock, Start = LengthLockOffset, Length = 1 };
+                while (NativeUnixImports.Fcntl((int)File.DangerousGetHandle(), Wait ? SetLockWait : SetLock, &Lock) != 0)
+                {
+                    int Error = Marshal.GetLastPInvokeError();
+                    if (Error != Interrupted)
+                        return Error;
+                }
+
+                return 0;
+            }
+
+            private static unsafe void UnlockLength(SafeFileHandle File)
+            {
+                const int SetLock = 37;
+                const short Unlock = 2;
+                NativeUnixImports.FileLock Lock = new NativeUnixImports.FileLock { Type = Unlock, Start = LengthLockOffset, Length = 1 };
+                NativeUnixImports.Fcntl((int)File.DangerousGetHandle(), SetLock, &Lock);
+            }
+
+            // Until File closes, no guest process cuts it. A Windows host refuses the cut of a mapped file by itself.
+            internal static void HoldFileLength(SafeFileHandle File)
+            {
+                int Error = IsWindows ? 0 : LockLength(File, false, true);
+                if (Error != 0)
+                    Utils.LogError($"[IO] The host cannot lock the length of a mapped file, errno {Error}.");
+            }
+
+            // Every change of a length that the guest makes. A cut under a mapping fails as on a Windows host.
+            internal static void SetFileLength(SafeFileHandle File, long Length)
+            {
+                const int TryAgain = 11, AccessDenied = 13;
+                if (IsWindows || Length >= RandomAccess.GetLength(File))
+                {
+                    RandomAccess.SetLength(File, Length);
+                    return;
+                }
+
+                int Error = LockLength(File, true, false);
+                if (Error is TryAgain or AccessDenied)
+                    throw new IOException("A section of the file is mapped.", UserMappedFileResult);
+
+                try
+                {
+                    RandomAccess.SetLength(File, Length);
+                }
+                finally
+                {
+                    if (Error == 0)
+                        UnlockLength(File);
+                }
+            }
+
+            // A Unix file grows with holes, and a store through a mapping into a hole on a full disk ends the process.
+            internal static void ReserveFileSpace(SafeFileHandle File, long Length, long Wanted)
+            {
+                const int Interrupted = 4, NoSpace = 28;
+                if (IsWindows)
+                {
+                    if (Length < Wanted)
+                        RandomAccess.SetLength(File, Wanted);
+                    return;
+                }
+
+                // fallocate moves the times of the file, also when it has nothing to do.
+                if (Length >= Wanted && TryGetHandleMetadata(File, out _, out _, out _, out _, out _, out long Allocated) && Allocated >= Length)
+                    return;
+
+                int Error = 0;
+                do
+                    Error = NativeUnixImports.Fallocate((int)File.DangerousGetHandle(), 0, 0, Wanted) == 0 ? 0 : Marshal.GetLastPInvokeError();
+                while (Error == Interrupted);
+
+                if (Error == NoSpace)
+                    throw new IOException("The disk is full.", DiskFullResult);
+                if (Error != 0)
+                    WriteZeros(File, Length, Wanted);
+            }
+
+            // For a file system without fallocate.
+            private static void WriteZeros(SafeFileHandle File, long Start, long End)
+            {
+                const int NoSpace = 28;
+                byte[] Zeros = new byte[(int)Math.Clamp(End - Start, 0, 64 * 1024)];
+                try
+                {
+                    for (long Offset = Start; Offset < End; Offset += Zeros.Length)
+                        RandomAccess.Write(File, Zeros.AsSpan(0, (int)Math.Min(Zeros.Length, End - Offset)), Offset);
+                }
+                catch (IOException Error) when (Error.HResult == NoSpace)
+                {
+                    throw new IOException(Error.Message, DiskFullResult);
+                }
+            }
+
+            internal static void FlushMappedRange(IntPtr Start, long Length)
+            {
+                const int Synchronous = 4;
+                if (IsWindows)
+                {
+                    if (!NativeWinImports.FlushViewOfFile(Start, (nuint)Length))
+                        throw new Win32Exception(Marshal.GetLastPInvokeError());
+                    return;
+                }
+
+                long Lead = (long)Start & (Environment.SystemPageSize - 1);
+                if (NativeUnixImports.Msync(Start - (nint)Lead, (nuint)(Length + Lead), Synchronous) != 0)
+                    throw new IOException($"The host did not flush a view, errno {Marshal.GetLastPInvokeError()}.");
             }
 
             // The reference keeps the file open for the flush when its owner closes the handle first.

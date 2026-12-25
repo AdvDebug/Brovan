@@ -869,6 +869,16 @@ namespace Brovan.Core.Emulation.OS.Windows
                 ImagePath = ImageNameHint;
 
             Request = new LaunchRequest(ImagePath, CommandLine, CurrentDirectory, StartSuspended, null, EmulatorOptions(Instance), Instance.WinHelper.PID);
+
+            // NT opens the image for execution and shares no writing.
+            if (!string.IsNullOrWhiteSpace(ImagePath)
+                && !Instance.WinHelper.ShareAccessAllows(StripNtPrefix(ImagePath), AccessMask.FileExecute, WinSysHelper.FILE_SHARE_READ | WinSysHelper.FILE_SHARE_DELETE))
+            {
+                Admission = default;
+                Status = NTSTATUS.STATUS_SHARING_VIOLATION;
+                return false;
+            }
+
             if (!TryAdmit(Request, false, out Admission, out Status, out bool SessionBusy))
             {
                 if (!SessionBusy)
@@ -1617,7 +1627,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             try
             {
-                using FileStream Stream = File.OpenRead(HostImage);
+                using FileStream Stream = new FileStream(HostImage, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
 
                 Span<byte> Headers = stackalloc byte[HeaderBytes];
                 int Available = Stream.ReadAtLeast(Headers, HeaderBytes, false);

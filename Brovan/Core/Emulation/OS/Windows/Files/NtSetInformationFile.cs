@@ -584,19 +584,25 @@ namespace Brovan.Core.Emulation.OS.Windows
                     }
                 }
 
-                if (Instance.WinHelper.HasDataSectionOver(FileObj.Path, (ulong)Size))
+                NTSTATUS Cut = Size < Stream.Length ? Instance.WinHelper.CheckFileCut(FileObj.Path) : NTSTATUS.STATUS_SUCCESS;
+                if (Cut == NTSTATUS.STATUS_PENDING)
+                    return Cut;
+
+                if (Cut != NTSTATUS.STATUS_SUCCESS)
                 {
-                    Instance.WinHelper.WriteIoStatusBlock(Instance, IoStatusBlock, NTSTATUS.STATUS_USER_MAPPED_FILE, 0);
-                    return NTSTATUS.STATUS_USER_MAPPED_FILE;
+                    Instance.WinHelper.WriteIoStatusBlock(Instance, IoStatusBlock, Cut, 0);
+                    return Cut;
                 }
 
                 Stream.SetLength(Size);
             }
             catch (Exception Ex)
             {
-                Utils.LogError($"[NtSetInformationFile] end of file on {FileObj.Path}: {Ex.Message}");
-                Instance.WinHelper.WriteIoStatusBlock(Instance, IoStatusBlock, NTSTATUS.STATUS_ACCESS_DENIED, 0);
-                return NTSTATUS.STATUS_ACCESS_DENIED;
+                NTSTATUS Refused = WinSysHelper.StatusOfHostFile(Ex, NTSTATUS.STATUS_ACCESS_DENIED);
+                if (Refused == NTSTATUS.STATUS_ACCESS_DENIED)
+                    Utils.LogError($"[NtSetInformationFile] end of file on {FileObj.Path}: {Ex.Message}");
+                Instance.WinHelper.WriteIoStatusBlock(Instance, IoStatusBlock, Refused, 0);
+                return Refused;
             }
 
             FileObj.Real = true;

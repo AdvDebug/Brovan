@@ -129,6 +129,10 @@ namespace Brovan.Core.Emulation.OS.Windows
             if ((NewProtection & PageGuard) != 0 && (NewProtection & 0xFF) == PageNoAccess)
                 return NTSTATUS.STATUS_INVALID_PAGE_PROTECTION;
 
+            NTSTATUS Prepared = Instance.WinHelper.PrepareViewPages(AlignedBase, AlignedSize, NewProtection, OldRegion.AllocationProtect);
+            if (Prepared != NTSTATUS.STATUS_SUCCESS)
+                return Prepared;
+
             MemoryProtection NewProt = Instance.WinHelper.ConvertWinProtectToInternal(NewProtection);
             SpecialProtections NewSpecial = (NewProtection & PageGuard) != 0 ? SpecialProtections.Guard : SpecialProtections.None;
 

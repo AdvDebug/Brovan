@@ -670,14 +670,9 @@ namespace Brovan.Core.Emulation.OS.Windows
         public void WriteAllBytes(byte[] Data)
         {
             ValidateBuffer(Data, 0, Data.Length);
-            HostFileChanging?.Invoke(GuestPath);
-            EnsureWriteStore(false);
-
-            using FileStream Stream = new FileStream(WriteHostPath, FileMode.Create, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete);
+            Truncate(true);
             if (Data.Length != 0)
-                Stream.Write(Data, 0, Data.Length);
-
-            Stream.Flush();
+                WriteAt(0, Data);
             PositionValue = Data.Length;
         }
 
@@ -910,7 +905,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             HostFileChanging?.Invoke(GuestPath);
             lock (HandleLock)
             {
-                RandomAccess.SetLength(AcquireWriteHandle(), value);
+                GeneralHelper.IO.SetFileLength(AcquireWriteHandle(), value);
             }
 
             if (PositionValue > value)
@@ -931,7 +926,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 {
                     // A length set on a new file would count as a change of it.
                     if (Exists || RandomAccess.GetLength(Handle) != 0)
-                        RandomAccess.SetLength(Handle, 0);
+                        GeneralHelper.IO.SetFileLength(Handle, 0);
                 }
                 catch
                 {
@@ -1097,6 +1092,14 @@ namespace Brovan.Core.Emulation.OS.Windows
             CachedHandleWritable = true;
             CachedHandleReadable = true;
             return CachedHandle;
+        }
+
+        // A handle of its own for a mapping, which outlives this stream. Only a file of the write store has one.
+        internal SafeFileHandle OpenWriteStoreFile()
+        {
+            HostFileChanging?.Invoke(GuestPath);
+            lock (HandleLock)
+                return ReopenForWriting(AcquireWriteHandle());
         }
 
         // NT writes to the file that was opened, whatever has its name by now.

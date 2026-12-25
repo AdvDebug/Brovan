@@ -2516,10 +2516,12 @@ namespace Brovan.Core.Emulation.OS.Windows
             return Memory;
         }
 
+        internal static string NewMappingName() => MappingNamePrefix + Guid.NewGuid().ToString("N");
+
         [SupportedOSPlatform("windows")]
         private static GuestSharedMemory CreateNamedMapping(long Length)
         {
-            string Name = MappingNamePrefix + Guid.NewGuid().ToString("N");
+            string Name = NewMappingName();
             try
             {
                 return Wrap(Name, null, MemoryMappedFile.CreateNew(Name, Length, MemoryMappedFileAccess.ReadWrite), Length, false);
@@ -2593,12 +2595,23 @@ namespace Brovan.Core.Emulation.OS.Windows
             }
         }
 
-        private static GuestSharedMemory OpenAnonymousFile(string Location, long Length)
+        private static bool IsDescriptorOfMember(string Location)
         {
             string[] Parts = Location.Split('/');
-            if (Parts.Length != 5 || Parts[0].Length != 0 || Parts[1] != "proc" || Parts[3] != "fd"
-                || !uint.TryParse(Parts[2], out uint HostProcessId) || !uint.TryParse(Parts[4], out _)
-                || !GuestSession.IsLiveMemberHost(HostProcessId))
+            return Parts.Length == 5 && Parts[0].Length == 0 && Parts[1] == "proc" && Parts[3] == "fd"
+                && uint.TryParse(Parts[2], out uint HostProcessId) && uint.TryParse(Parts[4], out _)
+                && GuestSession.IsLiveMemberHost(HostProcessId);
+        }
+
+        // The caller checks which file it is.
+        internal static SafeFileHandle OpenDescriptor(string Location)
+            => IsDescriptorOfMember(Location)
+                ? File.OpenHandle(Location, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite | FileShare.Delete)
+                : null;
+
+        private static GuestSharedMemory OpenAnonymousFile(string Location, long Length)
+        {
+            if (!IsDescriptorOfMember(Location))
                 return null;
 
             FileStream FileStream = null;
@@ -2622,7 +2635,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             }
         }
 
-        private static string ProcDescriptorPath(int Descriptor) => $"/proc/{Environment.ProcessId}/fd/{Descriptor}";
+        internal static string ProcDescriptorPath(int Descriptor) => $"/proc/{Environment.ProcessId}/fd/{Descriptor}";
 
         private static GuestSharedMemory CreateSessionFile(long Length)
         {

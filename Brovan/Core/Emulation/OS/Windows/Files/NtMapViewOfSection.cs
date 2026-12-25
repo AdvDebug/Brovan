@@ -558,14 +558,27 @@ namespace Brovan.Core.Emulation.OS.Windows
                 if (Instance.IsRegionMapped(ViewBase, ViewSize))
                     return NTSTATUS.STATUS_CONFLICTING_ADDRESSES;
 
+                IntPtr PrivateStorage = IntPtr.Zero;
+                if (Section.File != null && WinSysHelper.IsCopyOnWrite(AllocationProtect))
+                {
+                    PrivateStorage = Instance.WinHelper.CreatePrivateStorage(Section, SectionOffset, ViewSize);
+                    if (PrivateStorage == IntPtr.Zero)
+                        return NTSTATUS.STATUS_COMMITMENT_LIMIT;
+                }
+
                 MemoryProtection ViewProtection = Instance.WinHelper.ConvertWinProtectToInternal(Win32Protect);
+                IntPtr HostPages = PrivateStorage != IntPtr.Zero ? PrivateStorage : Section.Storage + (nint)SectionOffset;
                 bool Mapped = Section.Storage != IntPtr.Zero
-                    ? Instance.MapSharedMemoryRegion(ViewBase, ViewSize, ViewProtection, (nint)Section.Storage + (nint)SectionOffset, AllocationProtect, ViewBase)
+                    ? Instance.MapSharedMemoryRegion(ViewBase, ViewSize, ViewProtection, HostPages, AllocationProtect, ViewBase)
                     : Instance.MapSharedMemoryRange(ViewBase, ExistingStorage, ViewSize, ViewProtection, AllocationProtect);
                 if (!Mapped)
+                {
+                    if (PrivateStorage != IntPtr.Zero)
+                        Instance._emulator.ReleaseSharedStorage(PrivateStorage);
                     return NTSTATUS.STATUS_CONFLICTING_ADDRESSES;
+                }
 
-                Section.AddView(SectionOffset, ViewBase, ViewSize, FromPlaceholder);
+                Section.AddView(SectionOffset, ViewBase, ViewSize, FromPlaceholder, PrivateStorage);
             }
 
             Instance.WinHelper.TrackSectionRange(ViewBase, ViewSize, WinSysHelper.SectionRangeKind.View, Section);

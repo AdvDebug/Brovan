@@ -387,6 +387,7 @@ namespace Brovan.Core.Emulation.Guests
             if (WinHelper == null)
                 return;
 
+            EndFileMappings(Instance);
             GuestProcessLauncher.EndStarts(Instance, ProcessStartEndMilliseconds);
             RpcssSessionTable.End();
             EndHostJobs(Instance);
@@ -2680,7 +2681,31 @@ namespace Brovan.Core.Emulation.Guests
             GuestSession.MarkExitStarted();
             Instance.WindowsGuest?.RunDown(Instance);
             Instance.WinHelper?.RemoteThreads.EndAll(ExitCode);
-            return PublishExit(ExitCode);
+            return Instance.WindowsGuest?.PublishExitAfterUnmap(ExitCode) ?? PublishExit(ExitCode);
+        }
+
+        private uint? _exitAfterUnmap;
+
+        // NT signals a process after its address space is gone, so whoever waited for it can cut a file that it had mapped.
+        private uint PublishExitAfterUnmap(uint ExitCode)
+        {
+            if (WinHelper?.HoldsFileMappings != true)
+                return PublishExit(ExitCode);
+
+            _exitAfterUnmap ??= ExitCode;
+            return _exitAfterUnmap.Value;
+        }
+
+        private void EndFileMappings(BinaryEmulator Instance)
+        {
+            using (Instance.KernelLock.EnterScope())
+                WinHelper.EndFileMappings();
+
+            if (_exitAfterUnmap is not uint ExitCode)
+                return;
+
+            _exitAfterUnmap = null;
+            Utils.SetGuestExitCode(PublishExit(ExitCode));
         }
 
         /// <summary>
@@ -2715,7 +2740,7 @@ namespace Brovan.Core.Emulation.Guests
             if (Interlocked.Exchange(ref _exitRequested, 0) != 0)
             {
                 WinHelper?.RemoteThreads.EndAll(_requestedExit);
-                Utils.SetGuestExitCode(PublishExit(_requestedExit));
+                Utils.SetGuestExitCode(PublishExitAfterUnmap(_requestedExit));
             }
 
             _ranDown.Set();

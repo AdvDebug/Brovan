@@ -134,7 +134,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             {
                 string Path = null;
                 WindowsFileStream Source = null;
-                WinFile Grow = null;
+                WindowsFileStream Written = null;
 
                 if (FileHandle != 0)
                 {
@@ -169,14 +169,12 @@ namespace Brovan.Core.Emulation.OS.Windows
                                     return NTSTATUS.STATUS_MAPPED_FILE_SIZE_ZERO;
                                 Size = FileSize;
                             }
-                            else if (Size > FileSize)
-                            {
-                                if ((SectionPageProtection & (PAGE_READWRITE | PAGE_EXECUTE_READWRITE)) == 0)
-                                    return NTSTATUS.STATUS_SECTION_TOO_BIG;
-                                Grow = FileObj;
-                            }
 
-                            if (FileSize != 0)
+                            if ((SectionPageProtection & (PAGE_READWRITE | PAGE_EXECUTE_READWRITE)) != 0)
+                                Written = Stream;
+                            else if (Size > FileSize)
+                                return NTSTATUS.STATUS_SECTION_TOO_BIG;
+                            else
                                 Source = Stream;
                         }
                     }
@@ -197,7 +195,19 @@ namespace Brovan.Core.Emulation.OS.Windows
                 IntPtr Storage = IntPtr.Zero;
                 string SharedMemoryPath = null;
                 SectionFill Fill = null;
-                if (!IsImage && !IsReserveOnly)
+                HostFileMapping Mapping = null;
+                if (Written != null)
+                {
+                    NTSTATUS MapStatus = HostFileMapping.TryCreate(Written, Size, out Mapping);
+                    if (MapStatus != NTSTATUS.STATUS_SUCCESS)
+                        return MapStatus;
+
+                    SharedMemoryPath = Mapping.Location;
+                    Storage = Instance.WinHelper.AdoptFileMapping(Mapping, Instance.AlignToPageSize(Size));
+                    if (Storage == IntPtr.Zero)
+                        return NTSTATUS.STATUS_COMMITMENT_LIMIT;
+                }
+                else if (!IsImage && !IsReserveOnly)
                 {
                     ulong StorageSize = Instance.AlignToPageSize(Size);
                     ulong FileSize = Source != null ? (ulong)Source.Length : 0;
@@ -215,21 +225,12 @@ namespace Brovan.Core.Emulation.OS.Windows
                     if (Storage == IntPtr.Zero)
                         return NTSTATUS.STATUS_COMMITMENT_LIMIT;
 
-                    // After the storage, so a section that finds no memory leaves its file as it was.
-                    if (Grow != null && !TrySetFileSize(Grow, Size))
-                    {
-                        Instance._emulator.ReleaseSharedStorage(Storage);
-                        return NTSTATUS.STATUS_ACCESS_DENIED;
-                    }
-
                     // Session storage is mapped by another process that does not fill it, so it holds the whole file.
                     bool Lazy = Source != null && SharedMemoryPath == null && SectionFill.TryCreate(Instance, Source, Storage, StorageSize, out Fill);
 
                     if (!Lazy && !FitsCopy)
                     {
                         Instance._emulator.ReleaseSharedStorage(Storage);
-                        if (Grow != null)
-                            TrySetFileSize(Grow, FileSize);
                         return RefuseCopy(Source);
                     }
 
@@ -242,6 +243,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 }
 
                 WinSection Section = Instance.WinHelper.CreateUnopenedSection(FullName, Size, SectionPageProtection, AllocationAttributes, Path, 0, Storage, SharedMemoryPath, Fill);
+                Section.File = Mapping;
                 ObjectSecurity.Keep(Instance.WinHelper, Section, Descriptor);
                 WinHandle Handle = Instance.WinHelper.OpenSectionHandle(Section, FullName, (AccessMask)(uint)DesiredAccess);
                 if (Inherit)
@@ -261,25 +263,6 @@ namespace Brovan.Core.Emulation.OS.Windows
         {
             Utils.LogError($"[NtCreateSection] \"{Source.GuestPath}\" is too large to copy, and its file cannot be read as views map it.");
             return NTSTATUS.STATUS_COMMITMENT_LIMIT;
-        }
-
-        private static bool TrySetFileSize(WinFile File, ulong Size)
-        {
-            WindowsFileStream Writable = File.GetFileStream(true);
-            if (Writable == null)
-                return false;
-
-            try
-            {
-                Writable.SetLength((long)Size);
-                File.Real = true;
-                return true;
-            }
-            catch (Exception Ex)
-            {
-                Utils.LogError($"[NtCreateSection] Setting the size of \"{File.Path}\" to 0x{Size:X} failed: {Ex.Message}");
-                return false;
-            }
         }
 
         internal static unsafe bool CopyToStorage(WindowsFileStream Source, IntPtr Storage, ulong Size)
