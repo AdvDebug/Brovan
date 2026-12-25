@@ -542,6 +542,12 @@ namespace Brovan.Core.Emulation
                 return false;
             }
 
+            if (!_paging.TryPlace(address, size))
+            {
+                _error = WhpErrors.NoMemory;
+                return false;
+            }
+
             GuestPagePermission perm = GuestPagePermissions.FromProtection(protection);
             long backingAddr = hostPointer.ToInt64();
             IntPtr backing = IntPtr.Zero;
@@ -653,6 +659,12 @@ namespace Brovan.Core.Emulation
             if (!IsGuestPageRange(address, size))
             {
                 _error = WhpErrors.InvalidArgument;
+                return false;
+            }
+
+            if (!_paging.TryPlace(address, size))
+            {
+                _error = WhpErrors.NoMemory;
                 return false;
             }
 
@@ -2595,6 +2607,29 @@ namespace Brovan.Core.Emulation
         }
 
 
+        bool IGuestPagingBackend.UsesWindow(ulong window)
+        {
+            ulong end = window + GuestAddressPlaces.WindowSize;
+            for (int i = _activeMapStarts.Count == 0 ? 0 : FirstActiveMapIndexAtOrBefore(window); i < _activeMapStarts.Count; i++)
+            {
+                ulong start = _activeMapStarts[i];
+                if (start >= end) break;
+                if (start + _activeMaps[start].Size > window) return true;
+            }
+
+            // Such a page is mapped with no record in the active maps.
+            foreach (GuestProcessor processor in _pool.Snapshot)
+            {
+                VirtualProcessor vp = (VirtualProcessor)processor;
+                if (vp.CompletionActive && vp.CompletionPageGpa >= window && vp.CompletionPageGpa < end) return true;
+            }
+            return false;
+        }
+
+        bool IGuestPagingBackend.UnmapWindow(ulong window) => UnmapGpaRange(window, GuestAddressPlaces.WindowSize);
+
+        void IGuestPagingBackend.DeferPlaces(List<int> places) => _frees.DeferPlaces(places, _paging);
+
         ulong IGuestPagingBackend.AllocateTablePage() => InternalPages.ToPhysical(AllocateInternalPage(mapIntoGuest: false));
 
         private static unsafe void WriteDescriptor(byte* gdt, int index, ulong segmentBase, uint limit, byte access, byte flags)
@@ -2687,9 +2722,16 @@ namespace Brovan.Core.Emulation
             if (size > InternalPages.AddressBase + InternalPages.ViewWindowOffset - _nextInternalPage)
                 throw new WhpException($"No internal guest address space for 0x{size:X} bytes");
 
+            // One host block for many internal pages, so their maps join.
+            if (_internalPoolOffset + size > InternalPoolSize && size < InternalPoolSize)
+            {
+                IntPtr full = _internalPoolPtr;
+                AllocateInternalPool();
+                _internalPoolFallbacks.Add((full, InternalPoolSize));
+            }
+
             IntPtr backing;
-            if (_internalPoolPtr != IntPtr.Zero &&
-                _internalPoolOffset + size <= InternalPoolSize)
+            if (_internalPoolOffset + size <= InternalPoolSize)
             {
                 backing = new IntPtr(_internalPoolPtr.ToInt64() + (long)_internalPoolOffset);
                 _internalPoolOffset += size;
@@ -2771,6 +2813,7 @@ namespace Brovan.Core.Emulation
         private void RemoveGuestPage(ulong guestAddress)
         {
             if (!_paging.RemovePage(guestAddress)) return;
+            _paging.WindowMayBeEmpty(guestAddress);
             _mappingsDirty = true;
             MarkSpanDirty(guestAddress, WhpConstants.PageSize);
         }
@@ -2867,7 +2910,7 @@ namespace Brovan.Core.Emulation
             {
                 ulong next = _activeMapStarts[i];
                 InstalledMap map = _activeMaps[next];
-                if (start + run.Size == next && run.Flags == map.Flags && run.Host.ToInt64() + (long)run.Size == map.Host.ToInt64())
+                if (start + run.Size == next && !_paging.EndsRun(next) && run.Flags == map.Flags && run.Host.ToInt64() + (long)run.Size == map.Host.ToInt64())
                 {
                     run.Size += map.Size;
                     _activeMaps.Remove(next);
@@ -2935,6 +2978,7 @@ namespace Brovan.Core.Emulation
                 while (true)
                 {
                     ulong nextAddress = runAddress + runSize;
+                    if (_paging.EndsRun(nextAddress)) break;
                     if (anyKept && _keptMapStarts.Contains(nextAddress)) break;
                     if (!_mappedPages.TryGetValue(nextAddress, out GuestPage next)) break;
                     if (next.LeavesPartitionMap || MapFlags(next) != runFlags) break;
@@ -3128,8 +3172,16 @@ namespace Brovan.Core.Emulation
         // The rebuild populates what it maps, and it leaves the map of revived pages alone.
         private void PopulateKeptMap(ulong start, ulong end, GuestPagePermission perm)
         {
-            if (perm != GuestPagePermission.None)
-                PopulateRange(start, end - start, (perm & GuestPagePermission.Write) != 0 ? WhvMapGpaRangeFlags.Write : WhvMapGpaRangeFlags.Read);
+            if (perm == GuestPagePermission.None)
+                return;
+
+            WhvMapGpaRangeFlags flags = (perm & GuestPagePermission.Write) != 0 ? WhvMapGpaRangeFlags.Write : WhvMapGpaRangeFlags.Read;
+            for (ulong from = start; from < end;)
+            {
+                ulong to = _paging.RunEnd(from, end);
+                PopulateRange(from, to - from, flags);
+                from = to;
+            }
         }
 
         // An oversized range is skipped, not clipped; the tail past the clip still faults page by page.
@@ -3282,7 +3334,7 @@ namespace Brovan.Core.Emulation
                     continue;
                 }
 
-                if (unmapEnd != start)
+                if (unmapEnd != start || _paging.EndsRun(start))
                 {
                     if (unmapEnd != unmapStart)
                         UnmapStaleBatch(unmapStart, unmapEnd, batchFirstKey);
@@ -3392,6 +3444,7 @@ namespace Brovan.Core.Emulation
 
                 while (address + runSize < spanEnd)
                 {
+                    if (_paging.EndsRun(address + runSize)) break;
                     if (anyKept && _keptMapStarts.Contains(address + runSize)) break;
                     if (!_mappedPages.TryGetValue(address + runSize, out GuestPage next) || next == null) break;
                     if (next.LeavesPartitionMap || MapFlags(next) != runFlags) break;
@@ -3560,6 +3613,7 @@ namespace Brovan.Core.Emulation
                 return true;
 
             Utils.LogError($"[Whp] GPA 0x{gpa:X}+0x{size:X} stays mapped: WHvUnmapGpaRange returned 0x{hr:X8}.");
+            _paging.PinPlaces(gpa, size);
             return false;
         }
 
@@ -3794,7 +3848,12 @@ namespace Brovan.Core.Emulation
             if (TryFinishKernelCall(vp, exit.VpRip, exit.VpRflags, exit.VpExecutionState, out bool resumed))
                 return resumed;
 
-            ulong gpa = _paging.ToAddress(exit.MemGpa);
+            if (!_paging.TryToAddress(exit.MemGpa, out ulong gpa))
+            {
+                Utils.LogError($"[Whp] An exit names the physical address 0x{exit.MemGpa:X}, which belongs to no window.");
+                return true;
+            }
+
             uint info = exit.MemAccessInfo;
             WhvMemoryAccessType accessType = (WhvMemoryAccessType)(info & 0x3);
             bool isWrite = accessType == WhvMemoryAccessType.Write;
@@ -3929,6 +3988,8 @@ namespace Brovan.Core.Emulation
         private void ReTrapPage(ulong pageGpa)
         {
             using RankedLock.Scope mappingHold = _paging.LockMappings();
+            if (!_paging.HasPlace(pageGpa))
+                return;
             UnmapGpaRange(pageGpa, WhpConstants.PageSize);
 
             if (_activeMapStarts.Count != 0)

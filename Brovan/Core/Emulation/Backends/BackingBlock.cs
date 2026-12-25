@@ -142,6 +142,7 @@ namespace Brovan.Core.Emulation
         {
             public readonly List<Entry> Entries = new();
             public readonly HostDiscardRuns Runs = new();
+            public List<int> Places;
             public QuiescenceSnapshot Snapshot;
             public ulong Bytes;
             public long SealedAt;
@@ -154,6 +155,7 @@ namespace Brovan.Core.Emulation
         private Batch _open;
         private IFreeQuiescence _host;
         private ulong _deferredBytes;
+        private GuestPaging _paging;
         private int _sealedCount;
 
         public readonly HostDiscardRuns Discards = new();
@@ -331,6 +333,22 @@ namespace Brovan.Core.Emulation
             Open.Bytes += Bytes;
         }
 
+        // Physical places whose windows have left. They wait as host memory does, because an exit can still name them.
+        public void DeferPlaces(List<int> Places, GuestPaging Paging)
+        {
+            _paging = Paging;
+            if (!Defers)
+            {
+                foreach (int Place in Places)
+                    Paging.FreePlace(Place);
+                return;
+            }
+
+            Batch Open = _open ??= new Batch();
+            (Open.Places ??= new List<int>()).AddRange(Places);
+            Settle();
+        }
+
         private void DeferRun(in HostDiscardRuns.Run Run)
         {
             Batch Open = _open ??= new Batch();
@@ -344,6 +362,12 @@ namespace Brovan.Core.Emulation
             List<Entry> Entries = Done.Entries;
             for (int i = 0; i < Entries.Count; i++)
                 _site.FreeBlock(Entries[i].Base, Entries[i].Block);
+
+            if (Done.Places != null)
+            {
+                foreach (int Place in Done.Places)
+                    _paging.FreePlace(Place);
+            }
 
             for (int i = 0; i < Done.Runs.Count; i++)
             {

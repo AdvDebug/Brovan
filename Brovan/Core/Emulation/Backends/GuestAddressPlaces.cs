@@ -191,6 +191,12 @@ namespace Brovan.Core.Emulation
             }
         }
 
+        public IEnumerable<ulong> PlacedWindows()
+        {
+            foreach (ulong window in _slots.Keys)
+                yield return window << WindowShift;
+        }
+
         public void Free(int slot)
         {
             if (_states[slot] != PlaceState.Retired)

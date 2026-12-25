@@ -24,6 +24,12 @@ namespace Brovan.Tests
                 return InternalPages.ToPhysical(Address);
             }
 
+            public bool UsesWindow(ulong Window) => false;
+
+            public bool UnmapWindow(ulong Window) => true;
+
+            public void DeferPlaces(List<int> Places) { }
+
             public void Dispose()
             {
                 foreach (IntPtr Host in Memory)

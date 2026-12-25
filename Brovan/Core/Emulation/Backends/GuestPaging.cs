@@ -11,6 +11,15 @@ namespace Brovan.Core.Emulation
     {
         // The physical address of an internal page with its record set, which the GPA map takes at the next rebuild.
         ulong AllocateTablePage();
+
+        // Whether a map, or a processor in the middle of an access, still uses the window. The page records are asked first.
+        bool UsesWindow(ulong window);
+
+        // Takes out every map of the window, also one that no record names. False when the hypervisor refuses.
+        bool UnmapWindow(ulong window);
+
+        // Frees the places once no processor can name them.
+        void DeferPlaces(List<int> places);
     }
 
     // One failure can be a moment without host memory, a row of them is a host without the request.
@@ -46,6 +55,10 @@ namespace Brovan.Core.Emulation
         private readonly IGuestPagingBackend _backend;
         private readonly GuestEntryGate _gate;
         private readonly GuestPageMap _parked;
+        private readonly GuestAddressPlaces _places = new();
+        private readonly List<int> _retired = new();
+        private readonly Func<ulong, bool> _isWindowInUse;
+        private bool _fullPoolReported;
         private ulong* _watchTable;
         private ulong _watchTableRange = ulong.MaxValue;
 
@@ -55,15 +68,130 @@ namespace Brovan.Core.Emulation
             _backend = backend;
             _gate = gate;
             _parked = new GuestPageMap(pages.AddressLimit);
+            _isWindowInUse = IsWindowInUse;
         }
 
         // The physical address of the top table.
         public ulong Root { get; private set; }
 
-        public ulong ToPhysical(ulong address) => address < InternalPages.AddressBase ? address : InternalPages.ToPhysical(address);
+        public ulong ToPhysical(ulong address) => address < GuestAddressPlaces.DirectEnd ? address : ToPhysicalAbove(address);
+
+        private ulong ToPhysicalAbove(ulong address)
+        {
+            if (address >= InternalPages.AddressBase)
+                return InternalPages.ToPhysical(address);
+            if (_places.TryToPhysical(address, out ulong physical))
+                return physical;
+
+            throw new InvalidOperationException($"The window of 0x{address:X} has no place in the physical space.");
+        }
 
         // The guest address that an exit names by its physical one.
-        public ulong ToAddress(ulong physical) => physical < InternalPages.PhysicalBase ? physical : InternalPages.ToAddress(physical);
+        public bool TryToAddress(ulong physical, out ulong address)
+        {
+            address = physical >= InternalPages.PhysicalBase ? InternalPages.ToAddress(physical) : physical;
+            if (physical < GuestAddressPlaces.DirectEnd || physical >= InternalPages.PhysicalBase)
+                return true;
+
+            using RankedLock.Scope mappingHold = LockMappings();
+            return _places.TryToAddress(physical, out address);
+        }
+
+        public bool HasPlace(ulong address) => _places.TryToPhysical(address, out _);
+
+        // A window needs its place before a page in it is recorded. False when no place is left.
+        public bool TryPlace(ulong address, ulong size) => GuestAddressPlaces.IsDirect(address, size) || TryPlaceAbove(address, size);
+
+        private bool TryPlaceAbove(ulong address, ulong size)
+        {
+            AssertMappingsHeld(nameof(TryPlace));
+
+            // On WholePass no snapshot passes, and several workers could still name a place.
+            if (_places.WantsRetire && (_host == null || _host.DefersHostFrees || !_host.RunsSeveralWorkers))
+                RetireEmptyWindows();
+            if (_places.TryPlace(address, size))
+                return true;
+
+            if (!_fullPoolReported)
+            {
+                _fullPoolReported = true;
+                Utils.LogError($"[Paging] No physical address is left for 0x{size:X} bytes at 0x{address:X}, so commits above 256 GB fail.");
+            }
+            return false;
+        }
+
+        private void RetireEmptyWindows()
+        {
+            _retired.Clear();
+            if (ChecksPlaces)
+                CheckPlaces();
+            _places.Retire(_isWindowInUse, _retired);
+            if (ChecksPlaces)
+                Utils.LogError($"[Paging] {_retired.Count} places retired.");
+            if (_retired.Count != 0)
+                _backend.DeferPlaces(_retired);
+        }
+
+        private static readonly bool ChecksPlaces = Environment.GetEnvironmentVariable("BROVAN_CHECK_PLACES") == "1";
+
+        // Every present leaf of a far window has a page record and points into the place of that window.
+        private void CheckPlaces()
+        {
+            int leaves = 0;
+            foreach (ulong window in _places.PlacedWindows())
+            {
+                ulong* table = null;
+                ulong tableRange = ulong.MaxValue;
+                for (ulong address = window; address < window + GuestAddressPlaces.WindowSize; address += PageSize)
+                {
+                    ulong* entry = FindLeafEntry(address, ref table, ref tableRange);
+                    if (entry == null || (*entry & GuestPageEntries.Present) == 0)
+                        continue;
+
+                    leaves++;
+                    if ((*entry & GuestPageEntries.AddressMask) != ToPhysical(address) || !_pages.ContainsKey(address))
+                        throw new InvalidOperationException($"The leaf of 0x{address:X} holds 0x{*entry:X}, its place is 0x{ToPhysical(address):X}.");
+                }
+            }
+            Utils.LogError($"[Paging] Checked {leaves} far pages, {_places.FreeCount} places are free.");
+        }
+
+        private bool IsWindowInUse(ulong window)
+        {
+            ulong end = window + GuestAddressPlaces.WindowSize;
+            return _pages.TryGetNext(window, end, out _, out _) || TryGetNextParked(window, end, out _, out _)
+                || _backend.UsesWindow(window) || !_backend.UnmapWindow(window);
+        }
+
+        public void FreePlace(int place) => _places.Free(place);
+
+        public void WindowMayBeEmpty(ulong address) => _places.WindowMayBeEmpty(address);
+
+        // The hypervisor refused to unmap the range, so its places stay with their windows.
+        public void PinPlaces(ulong address, ulong size)
+        {
+            if (address >= InternalPages.AddressBase)
+                return;
+            for (ulong window = address & ~(GuestAddressPlaces.WindowSize - 1); window < address + size; window += GuestAddressPlaces.WindowSize)
+                _places.Pin(window);
+        }
+
+        // Whether the page at the address does not follow the one before it in the physical space.
+        public bool EndsRun(ulong address)
+            => address >= GuestAddressPlaces.DirectEnd && (address & (GuestAddressPlaces.WindowSize - 1)) == 0
+               && address < InternalPages.AddressBase && !_places.Continues(address);
+
+        // Where the physical run of an address inside a guest range ends.
+        public ulong RunEnd(ulong address, ulong end)
+        {
+            if (end <= GuestAddressPlaces.DirectEnd || address >= InternalPages.AddressBase)
+                return end;
+
+            ulong next = address < GuestAddressPlaces.DirectEnd ? GuestAddressPlaces.DirectEnd : (address | (GuestAddressPlaces.WindowSize - 1)) + 1;
+            while (next < end && !EndsRun(next))
+                next += GuestAddressPlaces.WindowSize;
+            return Math.Min(next, end);
+        }
 
         public void CreateRoot() => Root = _backend.AllocateTablePage();
 
@@ -71,6 +199,7 @@ namespace Brovan.Core.Emulation
         {
             base.Clear();
             _parked.Clear();
+            _places.Clear();
             ParkedCount = 0;
         }
 
@@ -120,6 +249,7 @@ namespace Brovan.Core.Emulation
 
             _parked.Remove(address, out _);
             ParkedCount--;
+            WindowMayBeEmpty(address);
             revived = hostBase != IntPtr.Zero && page.HostPage.ToInt64() == hostBase.ToInt64() + (long)(address - mapStart);
             ParkedPageStats.Count(revived ? ParkedPageStats.Revived : ParkedPageStats.Dropped);
             return true;
@@ -164,7 +294,8 @@ namespace Brovan.Core.Emulation
                 return false;
 
             ref ulong slot = ref pt[Index(pageBase, 12)];
-            ulong entry = GuestPageEntries.Leaf(pageBase, ToPhysical(pageBase), permissions != GuestPagePermission.None,
+            bool present = permissions != GuestPagePermission.None;
+            ulong entry = GuestPageEntries.Leaf(pageBase, present ? ToPhysical(pageBase) : 0, present,
                 (permissions & GuestPagePermission.Write) != 0, (permissions & GuestPagePermission.Execute) != 0);
 
             GuestPage? watched = null;

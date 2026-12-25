@@ -307,6 +307,12 @@ namespace Brovan.Core.Emulation
                 return false;
             }
 
+            if (!TryPlace(address, size))
+            {
+                _error = KvmErrors.NoMemory;
+                return false;
+            }
+
             GuestPagePermission perm = GuestPagePermissions.FromProtection(protection);
             long backingAddr = hostPointer.ToInt64();
             IntPtr backing = IntPtr.Zero;
@@ -412,6 +418,12 @@ namespace Brovan.Core.Emulation
             if (!IsGuestPageRange(address, size))
             {
                 _error = KvmErrors.InvalidArgument;
+                return false;
+            }
+
+            if (!TryPlace(address, size))
+            {
+                _error = KvmErrors.NoMemory;
                 return false;
             }
 
@@ -1905,11 +1917,16 @@ namespace Brovan.Core.Emulation
 
         private void PreFaultSpan(VirtualProcessor vp, ulong address, ulong size)
         {
-            LinuxKvmPreFaultMemory range = new LinuxKvmPreFaultMemory { Gpa = _paging.ToPhysical(address), Size = size };
-            while (range.Size != 0)
+            for (ulong from = address; from < address + size;)
             {
-                if (KvmNative.ioctl(vp.Fd, KvmConstants.KvmIoPreFaultMemory, ref range) < 0)
-                    break;
+                ulong to = _paging.RunEnd(from, address + size);
+                LinuxKvmPreFaultMemory range = new LinuxKvmPreFaultMemory { Gpa = _paging.ToPhysical(from), Size = to - from };
+                while (range.Size != 0)
+                {
+                    if (KvmNative.ioctl(vp.Fd, KvmConstants.KvmIoPreFaultMemory, ref range) < 0)
+                        return;
+                }
+                from = to;
             }
         }
 
@@ -2634,6 +2651,27 @@ namespace Brovan.Core.Emulation
         }
 
 
+        // Each far window can need slots of its own, so far memory is refused before the slots run out.
+        private bool TryPlace(ulong address, ulong size)
+            => GuestAddressPlaces.IsDirect(address, size) || (HasSlotHeadroom && _paging.TryPlace(address, size));
+
+        bool IGuestPagingBackend.UsesWindow(ulong window)
+        {
+            ulong end = window + GuestAddressPlaces.WindowSize;
+            for (int i = _activeSlotStarts.Count == 0 ? 0 : FirstActiveSlotIndexAtOrBefore(window); i < _activeSlotStarts.Count; i++)
+            {
+                ulong start = _activeSlotStarts[i];
+                if (start >= end) break;
+                if (start + _activeSlots[start].Size > window) return true;
+            }
+            return false;
+        }
+
+        // Every slot has a record, and UsesWindow asks those.
+        bool IGuestPagingBackend.UnmapWindow(ulong window) => true;
+
+        void IGuestPagingBackend.DeferPlaces(List<int> places) => _frees.DeferPlaces(places, _paging);
+
         ulong IGuestPagingBackend.AllocateTablePage() => InternalPages.ToPhysical(AllocateInternalPage(mapIntoGuest: false));
 
         private void InitializeGdt()
@@ -2723,9 +2761,16 @@ namespace Brovan.Core.Emulation
             if (size > InternalPages.AddressBase + InternalPages.ViewWindowOffset - _nextInternalPage)
                 throw new KvmException($"No internal guest address space for 0x{size:X} bytes");
 
+            // One host block for many internal pages, so their maps join.
+            if (_internalPoolOffset + size > InternalPoolSize && size < InternalPoolSize)
+            {
+                IntPtr full = _internalPoolPtr;
+                AllocateInternalPool();
+                _internalPoolFallbacks.Add((full, InternalPoolSize));
+            }
+
             IntPtr backing;
-            if (_internalPoolPtr != IntPtr.Zero &&
-                _internalPoolOffset + size <= InternalPoolSize)
+            if (_internalPoolOffset + size <= InternalPoolSize)
             {
                 backing = new IntPtr(_internalPoolPtr.ToInt64() + (long)_internalPoolOffset);
                 _internalPoolOffset += size;
@@ -2773,6 +2818,7 @@ namespace Brovan.Core.Emulation
         private void RemoveGuestPage(ulong guestAddress)
         {
             if (!_paging.RemovePage(guestAddress)) return;
+            _paging.WindowMayBeEmpty(guestAddress);
             _mappingsDirty = true;
             MarkSpanDirty(guestAddress, KvmConstants.PageSize);
         }
@@ -2978,6 +3024,7 @@ namespace Brovan.Core.Emulation
                 while (true)
                 {
                     ulong nextAddress = runAddress + runSize;
+                    if (_paging.EndsRun(nextAddress)) break;
                     if (anyKept && _keptSlotStarts.Contains(nextAddress)) break;
                     if (!_mappedPages.TryGetValue(nextAddress, out GuestPage next)) break;
                     if (next.LeavesPartitionMap || SlotFlags(next) != runFlags) break;
@@ -3025,7 +3072,10 @@ namespace Brovan.Core.Emulation
                 {
                     InstalledSlot stale = _activeSlots[_staleSlotKeys[i]];
                     if (!DeleteMemslot(stale.Id))
+                    {
                         _stillMappedBacking.Add(stale);
+                        _paging.PinPlaces(_staleSlotKeys[i], stale.Size);
+                    }
                     RemoveActiveSlot(_staleSlotKeys[i]);
                 }
 
@@ -3208,6 +3258,7 @@ namespace Brovan.Core.Emulation
 
                 while (address + runSize < spanEnd)
                 {
+                    if (_paging.EndsRun(address + runSize)) break;
                     if (anyKept && _keptSlotStarts.Contains(address + runSize)) break;
                     if (!_mappedPages.TryGetValue(address + runSize, out GuestPage next) || next == null) break;
                     if (next.LeavesPartitionMap || SlotFlags(next) != runFlags) break;
@@ -3453,7 +3504,14 @@ namespace Brovan.Core.Emulation
         private unsafe bool HandleMmioExit(VirtualProcessor vp, ref LinuxKvmRun run)
         {
             ref LinuxKvmMmioExit mmio = ref run.Exit.Mmio;
-            ulong address = _paging.ToAddress(mmio.PhysAddr);
+            if (!_paging.TryToAddress(mmio.PhysAddr, out ulong address))
+            {
+                Utils.LogError($"[Kvm] An exit names the physical address 0x{mmio.PhysAddr:X}, which belongs to no window.");
+                mmio.Data = 0;
+                vp.MmioCompletionPending = true;
+                return true;
+            }
+
             uint len = mmio.Len;
             byte isWrite = mmio.IsWrite;
 
@@ -3567,18 +3625,22 @@ namespace Brovan.Core.Emulation
             uint len = mmio.Len;
             if (len == 0 || len > sizeof(ulong)) return;
 
-            ulong address = _paging.ToAddress(mmio.PhysAddr);
             using RankedLock.Scope mappingHold = _paging.LockMappings();
+            bool named = _paging.TryToAddress(mmio.PhysAddr, out ulong address);
             if (mmio.IsWrite != 0)
             {
                 ulong data = mmio.Data;
-                TryWriteMemoryInternal(address, new ReadOnlySpan<byte>(&data, (int)len));
+                if (named)
+                    TryWriteMemoryInternal(address, new ReadOnlySpan<byte>(&data, (int)len));
                 return;
             }
 
             ulong value = 0;
-            if (TryReadMemoryInternal(address, new Span<byte>(&value, (int)len)))
-                mmio.Data = value;
+            if (named)
+                TryReadMemoryInternal(address, new Span<byte>(&value, (int)len));
+
+            // KVM gives the guest what stands here, also when no page was read.
+            mmio.Data = value;
         }
 
         private bool HandleException(uint exception, uint errorCode)

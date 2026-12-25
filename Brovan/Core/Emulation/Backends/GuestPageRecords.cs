@@ -14,7 +14,7 @@ namespace Brovan.Core.Emulation
         protected readonly WriteWatch _watch;
         private RankedLock? _mappingLock;
         protected RankedLock? _checkedLock;
-        private IBackendHost? _host;
+        protected IBackendHost? _host;
         private PageMirror? _mirror;
 
         public GuestPageRecords(GuestPageMap pages, ulong guestLimit, WriteWatch watch)
