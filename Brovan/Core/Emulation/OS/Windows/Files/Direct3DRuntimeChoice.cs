@@ -15,7 +15,8 @@ namespace Brovan.Core.Emulation.OS.Windows
     internal static class Direct3DRuntimeChoice
     {
         private const string Direct2D = "d2d1.dll";
-        private static readonly string[] Markers = { Direct2D, "dcomp.dll" };
+        private const string Composition = "dcomp.dll";
+        private static readonly string[] Markers = { Composition, Direct2D };
         private const int ConfirmingLaunches = 2;
         private const long RecordJobBytes = 4096;
 
@@ -27,6 +28,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             Learned,
             Packaged,
             Imports,
+            ImportsComposition,
             FirstLoad,
             OwnVulkanLoader,
         }
@@ -144,11 +146,13 @@ namespace Brovan.Core.Emulation.OS.Windows
                 Decide(Run, Choice, true, Source.Incomplete, $"DXVK incomplete: {Missing} missing");
             else if (HasOwnVulkanLoader(Instance.GuestImagePath))
                 Decide(Run, Choice, true, Source.OwnVulkanLoader, "vulkan-1.dll next to the image");
+            else if (TryFindImportedMarker(Instance._binary.Location, Instance.GuestImagePath, out string Marker) && Marker == Composition)
+                Decide(Run, Choice, true, Source.ImportsComposition, $"imports {Marker}");
             else if (TryGetLearned(Run, out bool LearnedWindows))
                 Decide(Run, Choice, LearnedWindows, Source.Learned, "learned");
             else if (Packaged)
                 Decide(Run, Choice, true, Source.Packaged, "packaged");
-            else if (TryFindImportedMarker(Instance._binary.Location, Instance.GuestImagePath, out string Marker))
+            else if (Marker != null)
                 Decide(Run, Choice, true, Source.Imports, $"imports {Marker}");
 
             WindowsFileStream.InvalidateGuestPathCache();
