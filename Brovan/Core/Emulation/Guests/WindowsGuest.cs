@@ -563,8 +563,8 @@ namespace Brovan.Core.Emulation.Guests
             if (AlpcMessaging.HasExpiredAnswers)
                 AlpcMessaging.AbandonExpiredAnswers(Instance);
 
-            if (WinHelper.Consoles is { InputMoved: true } Consoles)
-                Consoles.TellInput();
+            if (WinHelper.Consoles is { DelayMs: HostWorkDelay.Due } Consoles)
+                Consoles.Service(Instance);
 
             if (WinHelper.PendingIo.Count != 0)
                 WinHelper.PendingIo.Poll(Instance);
@@ -596,7 +596,7 @@ namespace Brovan.Core.Emulation.Guests
             SharedObjectHome,
             SharedObjectClient,
             Services,
-            ConsoleInput,
+            Consoles,
             PendingIo,
             WorkerFactories,
             Sockets,
@@ -639,8 +639,8 @@ namespace Brovan.Core.Emulation.Guests
                     return SharedObjectClient.DelayMs;
                 case HostWork.Services:
                     return OS.Windows.RPC.Ports.ScmRun.DelayMs(WinHelper);
-                case HostWork.ConsoleInput:
-                    return DueIf(WinHelper.Consoles is { InputMoved: true });
+                case HostWork.Consoles:
+                    return WinHelper.Consoles?.DelayMs ?? HostWorkDelay.Quiet;
                 case HostWork.PendingIo:
                     return WinHelper.PendingIo.DelayMs;
                 case HostWork.WorkerFactories:
@@ -687,7 +687,7 @@ namespace Brovan.Core.Emulation.Guests
         public bool AwaitsHostWork(BinaryEmulator Instance)
             => WinHelper != null && (Instance.HasActiveGetMessageWait() || Instance.HasPendingHostIo() || AlpcMessaging.HasRemoteWork || AlpcMessaging.HasDeferredAnswers
                 || RemoteCalls.HasPending || RemoteWindowSend.HasWaiting || WinHelper.HostJobs.HasOutstanding || OS.Windows.RPC.Ports.ScmRun.Waits(WinHelper)
-                || SharedObjectClient.HasWaits || SharedObjectHome.IsHome || RemoteGuestProcess.AnyLive || WinHelper.Consoles is { AwaitsServer: true }
+                || SharedObjectClient.HasWaits || SharedObjectHome.IsHome || RemoteGuestProcess.AnyLive || WinHelper.Consoles is { AwaitsHostWork: true }
                 || WinHelper.Composition.Compositor.AwaitsHostWork || WinHelper.ForeignFrames.AwaitsHostWork);
 
         public void OnTerminationRequested(BinaryEmulator Instance)
@@ -2736,15 +2736,21 @@ namespace Brovan.Core.Emulation.Guests
         {
             if (Instance.WindowsGuest is WindowsGuest Guest)
             {
-                Guest._requestedExit = ExitCode;
-                Volatile.Write(ref Guest._exitRequested, 1);
-                Instance.RequestTermination();
+                BeginExit(Instance, ExitCode);
                 Guest._ranDown.Wait(ExitRequestMilliseconds);
                 if (Interlocked.Exchange(ref Guest._exitRequested, 0) == 0)
                     return;
             }
 
             Utils.SetGuestExitCode(PublishExit(ExitCode));
+            Instance.RequestTermination();
+        }
+
+        internal static void BeginExit(BinaryEmulator Instance, uint ExitCode)
+        {
+            WindowsGuest Guest = Instance.WindowsGuest;
+            Guest._requestedExit = ExitCode;
+            Volatile.Write(ref Guest._exitRequested, 1);
             Instance.RequestTermination();
         }
 

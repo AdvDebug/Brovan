@@ -3083,6 +3083,22 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         internal ConsoleConnections MakeConsoles() => Consoles ??= new ConsoleConnections();
 
+        // CtrlRoutine of kernelbase.
+        internal ulong ControlRoutine { get; private set; }
+
+        // BaseClientConnectRoutine of basesrv.
+        internal NTSTATUS TakeControlRoutine(ulong Data, uint Length)
+        {
+            Span<byte> Routine = stackalloc byte[sizeof(ulong)];
+            if (Length != Routine.Length)
+                return NTSTATUS.STATUS_INVALID_PARAMETER;
+            if (!Emulator.ReadMemory(Data, Routine))
+                return NTSTATUS.STATUS_ACCESS_VIOLATION;
+
+            ControlRoutine = BinaryPrimitives.ReadUInt64LittleEndian(Routine);
+            return NTSTATUS.STATUS_SUCCESS;
+        }
+
         internal ulong InheritedConsole;
 
         // Null in a process that starts without a console.

@@ -1,3 +1,4 @@
+using System.Buffers.Binary;
 using static Brovan.Core.Helpers.BinaryHelpers;
 using Brovan.Core.Emulation.OS.Windows.RPC.Ports;
 
@@ -94,6 +95,11 @@ namespace Brovan.Core.Emulation.OS.Windows
         }
 
         private const uint SecurityQosSize = 0x0C;
+
+        private const uint InlineConnectServer = 0x20;
+        private const uint InlineConnectStatus = 0x24;
+        private const uint InlineConnectData = 0x28;
+        private const uint InlineConnectEnd = 0x30;
 
         public NTSTATUS Handle(BinaryEmulator Instance)
         {
@@ -242,6 +248,9 @@ namespace Brovan.Core.Emulation.OS.Windows
                     }
                 }
 
+                if (Written && ConnectionInfoLength >= InlineConnectEnd && CsrssPortHandler.IsCsrApiPort(PortName))
+                    Written = TakeInlineConnect(Instance, ConnectionInfoPtr);
+
                 Written = Written && Helper.WriteUInt32(ConnectionInfoLengthPtr, ConnectionInfoLength);
             }
 
@@ -258,6 +267,21 @@ namespace Brovan.Core.Emulation.OS.Windows
                 Instance.TriggerEventMessage($"[+] NtConnectPort: Port=\"{PortName}\", Handle=0x{Handle.Handle:X}", LogFlags.Syscall);
 
             return NTSTATUS.STATUS_SUCCESS;
+        }
+
+        // csrsrv (CsrpHandleInlineUserConnect). Only basesrv can be named, and a refusal makes ntdll connect with a message of its own.
+        private static bool TakeInlineConnect(BinaryEmulator Instance, ulong ConnectionInfoPtr)
+        {
+            Span<byte> Header = stackalloc byte[2 * sizeof(uint)];
+            if (!Instance.ReadMemory(ConnectionInfoPtr + InlineConnectServer, Header))
+                return false;
+            if (BinaryPrimitives.ReadUInt32LittleEndian(Header.Slice(sizeof(uint))) != 0)
+                return true;
+
+            NTSTATUS Status = BinaryPrimitives.ReadUInt32LittleEndian(Header) == CsrssPortHandler.BASESRV_INDEX
+                ? Instance.WinHelper.TakeControlRoutine(ConnectionInfoPtr + InlineConnectData, InlineConnectEnd - InlineConnectData)
+                : NTSTATUS.STATUS_INVALID_PARAMETER;
+            return Instance.WinHelper.WriteUInt32(ConnectionInfoPtr + InlineConnectStatus, (uint)Status);
         }
 
         // NT: WOW64 also accepts the x64 length and skips the alignment check.

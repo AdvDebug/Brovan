@@ -32,6 +32,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         Cancel,
         Disconnect,
         Watch,
+        Listen,
     }
 
     internal enum ConsoleAnswerKind : uint
@@ -40,6 +41,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         TakeOutput,
         Done,
         State,
+        Control,
     }
 
     [StructLayout(LayoutKind.Sequential, Pack = 8)]
@@ -120,6 +122,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         private AlpcConnection Server;
         private bool Connected;
         private bool Watches;
+        private bool Listens;
         private uint LastTag;
 
         internal ConsoleLink(ConsoleConnection Console) => this.Console = Console;
@@ -192,6 +195,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             }
 
             Connected = true;
+            Listen(Instance);
             ConsoleCall[] Calls = Waiting.ToArray();
             Waiting.Clear();
             foreach (ConsoleCall Call in Calls)
@@ -332,6 +336,26 @@ namespace Brovan.Core.Emulation.OS.Windows
 
                 Console.Input.SetState(Answer.InputState != 0);
                 Watch(Instance);
+            }) == NTSTATUS.STATUS_SUCCESS;
+        }
+
+        // The server answers it with a control event. The next one tells the server that this process has dealt with the last event.
+        internal void Listen(BinaryEmulator Instance)
+        {
+            if (Listens || !Connected || Console.Owner.IsEnding)
+                return;
+
+            byte[] Data = new byte[ConsoleMessage.Bytes];
+            MemoryMarshal.Write(Data, new ConsoleMessage { Kind = ConsoleMessageKind.Listen });
+            Listens = AlpcMessaging.SendHost(Instance, Server, Data, default, (Result, Reply, _) =>
+            {
+                Listens = false;
+                if (Result != NTSTATUS.STATUS_SUCCESS || !TryReadAnswer(Reply, out ConsoleAnswer Answer))
+                    return;
+
+                Console.Input.SetState(Answer.InputState != 0);
+                Console.Owner.Control(Instance, (uint)Answer.Information);
+                Listen(Instance);
             }) == NTSTATUS.STATUS_SUCCESS;
         }
 
@@ -500,6 +524,8 @@ namespace Brovan.Core.Emulation.OS.Windows
         internal void Hear(BinaryEmulator Instance)
         {
             Link.TryConnect(Instance);
+            // One that found no room before.
+            Link.Listen(Instance);
             Host?.Hear();
         }
 
@@ -529,6 +555,11 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         // Replaced as a whole, because the scheduler reads it without KernelLock.
         private ConsoleHost[] Hosts = Array.Empty<ConsoleHost>();
+
+        // It goes on when the process leaves the console.
+        private ConsoleControl Ending;
+
+        internal bool IsEnding => Volatile.Read(ref Ending) != null;
 
         private bool IsFull => Consoles.Count >= MemoryBudget.AlpcRemoteConnections;
 
@@ -567,31 +598,60 @@ namespace Brovan.Core.Emulation.OS.Windows
                 Consoles[i].Hear(Instance);
         }
 
-        // The guest sets the event of a server without a ring for anybody.
-        internal bool InputMoved
+        internal int DelayMs
         {
             get
             {
+                // The guest sets the event of a server without a ring for anybody.
                 foreach (ConsoleHost Host in Volatile.Read(ref Hosts))
                 {
                     if (Host.InputMoved)
-                        return true;
+                        return HostWorkDelay.Due;
                 }
 
-                return false;
+                return Volatile.Read(ref Ending)?.DelayMs ?? HostWorkDelay.Quiet;
             }
         }
 
-        internal void TellInput()
+        internal void Service(BinaryEmulator Instance)
         {
             foreach (ConsoleHost Host in Hosts)
                 Host.TellInput();
+
+            if (Ending == null || Ending.DelayMs != HostWorkDelay.Due || !Ending.TrySettle(Instance))
+                return;
+
+            Volatile.Write(ref Ending, null);
+            foreach (ConsoleConnection Console in Consoles)
+                Console.Link.Listen(Instance);
         }
 
-        internal bool AwaitsServer
+        internal void Control(BinaryEmulator Instance, uint Event)
+        {
+            ConsoleControl Begun = ConsoleControl.Begin(Instance, Event);
+            if (Ending == null)
+                Volatile.Write(ref Ending, Begun);
+        }
+
+        // False when this process serves no console of the target. NT compares the ProcessConsoleHostProcess of the target.
+        internal bool TryControl(uint ProcessId, uint Event, Action Done)
+        {
+            foreach (ConsoleHost Host in Hosts)
+            {
+                if (Host.TryControl(ProcessId, Event, Done))
+                    return true;
+            }
+
+            return false;
+        }
+
+        internal bool AwaitsHostWork
         {
             get
             {
+                if (Ending != null)
+                    return true;
+
                 foreach (ConsoleConnection Console in Consoles)
                 {
                     if (Console.Link.WaitsForServer)

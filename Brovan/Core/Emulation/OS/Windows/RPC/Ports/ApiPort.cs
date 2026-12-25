@@ -51,7 +51,7 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
         private const int DefineDosDeviceBufferChars = 0x1000;
 
         private const uint CSRSRV_INDEX = 0;
-        private const uint BASESRV_INDEX = 1;
+        internal const uint BASESRV_INDEX = 1;
         private const uint CONSRV_INDEX = 2;
         private const uint USERSRV_INDEX = 3;
 
@@ -119,7 +119,7 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
 
             if (IsCsrApiPort(Port?.Name))
             {
-                Reply.Data = HandleCsrPort(Port, SendData, Instance);
+                Reply.Data = HandleCsrPort(Port, SendData, Reply, Instance);
                 return NTSTATUS.STATUS_SUCCESS;
             }
 
@@ -134,7 +134,7 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
 
         internal static bool AnswersAsync(WinPort Port, byte[] Message) => QueuesAnswers(Port) && LrpcPacket.ExpectsAnswer(Message);
 
-        private static byte[] HandleCsrPort(WinPort Port, byte[] SendData, BinaryEmulator Instance)
+        private static byte[] HandleCsrPort(WinPort Port, byte[] SendData, PortReply Served, BinaryEmulator Instance)
         {
             byte[] Reply = (byte[])SendData.Clone();
             PreparePortReply(Reply);
@@ -212,7 +212,7 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
                     HandleConSrvApi(Reply, ApiIndex, Instance);
                     break;
                 case USERSRV_INDEX:
-                    HandleUserSrvApi(Reply, ApiIndex, Instance);
+                    HandleUserSrvApi(Reply, ApiIndex, Served, Instance);
                     break;
                 default:
                     WriteCsrStatus(Reply, NTSTATUS.STATUS_SUCCESS);
@@ -295,15 +295,13 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
 
         private static void HandleBaseSrvConnect(byte[] Reply, BinaryEmulator Instance)
         {
-            if (Reply.Length < OffCsrDataStart + 0x10)
+            if (!TryReadClientConnectData(Reply, out _, out ulong ConnectionInfo, out uint ConnectionInfoSize))
                 return;
 
-            TryReadClientConnectData(Reply, out uint ServerId, out ulong ConnectionInfo, out uint ConnectionInfoSize);
-
-            Span<byte> Data = stackalloc byte[0x10];
-            WriteU64(Reply, OffCsrDataStart + 0x00, 0UL);
-            WriteU64(Reply, OffCsrDataStart + 0x08, 0UL);
-            TryWriteClientConnectData(Reply, Instance, Data, ServerId, ConnectionInfo, ConnectionInfoSize);
+            NTSTATUS Status = Instance.WinHelper.TakeControlRoutine(ConnectionInfo, ConnectionInfoSize);
+            if (Status != NTSTATUS.STATUS_SUCCESS)
+                WriteU32(Reply, OffClientConnectConnectionInfoSize, 0);
+            WriteCsrStatus(Reply, Status);
         }
 
         private static void HandleConSrvConnect(byte[] Reply, BinaryEmulator Instance)
@@ -465,12 +463,15 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
             }
         }
 
-        private static void HandleUserSrvApi(byte[] Reply, uint ApiIndex, BinaryEmulator Instance)
+        private static void HandleUserSrvApi(byte[] Reply, uint ApiIndex, PortReply Served, BinaryEmulator Instance)
         {
             WriteCsrStatus(Reply, NTSTATUS.STATUS_SUCCESS);
 
             switch (ApiIndex)
             {
+                case 0x401:
+                    EndTask(Reply, Served, Instance);
+                    break;
                 case 4: // SrvActivateDebugger.
                 case 5: // SrvGetThreadConsoleDesktop.
                 case 8: // SrvCreateSystemThreads.
@@ -479,6 +480,26 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
                 default:
                     break;
             }
+        }
+
+        // SrvEndTask.
+        private static void EndTask(byte[] Reply, PortReply Served, BinaryEmulator Instance)
+        {
+            if (Reply.Length < OffCsrDataStart + 0x1C)
+                return;
+
+            uint ProcessId = ReadU32(Reply, OffCsrDataStart + 0x10);
+            uint Event = ReadU32(Reply, OffCsrDataStart + 0x18);
+            if (ProcessId == 0)
+            {
+                // The task of a window.
+                WriteCsrStatus(Reply, NTSTATUS.STATUS_NOT_IMPLEMENTED);
+                return;
+            }
+
+            DeferredAnswer Answer = null;
+            if (Instance.WinHelper.Consoles?.TryControl(ProcessId, Event, () => Answer?.Send(Instance, Reply)) == true && ConsoleControl.IsAwaited(Event))
+                Answer = Served.TakeDeferredAnswer();
         }
 
         private static void StoreShutdownParameters(byte[] Reply, BinaryEmulator Instance)
@@ -1066,7 +1087,7 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
             return addr;
         }
 
-        private static bool IsCsrApiPort(string Name)
+        internal static bool IsCsrApiPort(string Name)
         {
             return string.Equals(Name, "\\Windows\\ApiPort", StringComparison.OrdinalIgnoreCase) ||
                    string.Equals(Name, "\\Windows\\SbApiPort", StringComparison.OrdinalIgnoreCase) ||

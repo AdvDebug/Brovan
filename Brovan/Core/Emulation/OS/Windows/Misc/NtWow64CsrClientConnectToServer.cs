@@ -1,9 +1,12 @@
+using Brovan.Core.Emulation.OS.Windows.RPC.Ports;
+
 namespace Brovan.Core.Emulation.OS.Windows
 {
     internal class NtWow64CsrClientConnectToServer : IWinSyscall
     {
         public NTSTATUS Handle(BinaryEmulator Instance)
         {
+            uint Server = (uint)Instance.WinHelper.GetArg(1);
             ulong ConnectionInfo = Instance.WinHelper.GetArg(2);
             uint ConnectionInfoSize = (uint)Instance.WinHelper.GetArg(3);
             ulong ServerToServerCallPtr = Instance.WinHelper.GetArg(4);
@@ -20,7 +23,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                     return NTSTATUS.STATUS_ACCESS_VIOLATION;
             }
 
-            return NTSTATUS.STATUS_SUCCESS;
+            return Server == CsrssPortHandler.BASESRV_INDEX ? Instance.WinHelper.TakeControlRoutine(ConnectionInfo, ConnectionInfoSize) : NTSTATUS.STATUS_SUCCESS;
         }
     }
 }

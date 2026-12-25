@@ -44,13 +44,21 @@ namespace Brovan.Core.Emulation.OS.Windows
     {
         internal readonly record struct Numbers(ulong Client, ulong Input, ulong Output);
 
+        internal readonly record struct ControlCall(uint Event, Action Done);
+
         internal sealed class Client
         {
             internal readonly Dictionary<uint, Numbers> Connections = new Dictionary<uint, Numbers>();
             internal readonly Dictionary<uint, ConsoleIo> Requests = new Dictionary<uint, ConsoleIo>();
             internal uint LastConnection;
             internal uint User;
+            internal uint ProcessId;
             internal AlpcHostRequest Watch;
+
+            // One control event at a time, and the next listen of the client ends it.
+            internal readonly Queue<ControlCall> Controls = new Queue<ControlCall>();
+            internal AlpcHostRequest Listen;
+            internal Action Running;
 
             // The state of the event in the last answer. A client starts with an event that is not set.
             internal bool Told;
@@ -198,6 +206,47 @@ namespace Brovan.Core.Emulation.OS.Windows
             Volatile.Write(ref Count, Count + Change);
         }
 
+        internal bool TryControl(uint ProcessId, uint Event, Action Done)
+        {
+            foreach (Client Client in Clients)
+            {
+                if (Client.ProcessId != ProcessId || Client.Connections.Count == 0)
+                    continue;
+                if (Client.Controls.Count >= MemoryBudget.ConsoleWaitingRequests)
+                    return false;
+
+                Client.Controls.Enqueue(new ControlCall(Event, Done));
+                if (Client.Listen != null)
+                    AnswerListen(Client);
+                return true;
+            }
+
+            return false;
+        }
+
+        private void AnswerListen(Client Client)
+        {
+            AlpcHostRequest Listen = Client.Listen;
+            ControlCall Call = Client.Controls.Dequeue();
+            Client.Listen = null;
+            Client.Running = Call.Done;
+            Answer(Listen, Client, new ConsoleAnswer { Kind = ConsoleAnswerKind.Control, Information = Call.Event }, default);
+        }
+
+        private static void EndRunning(Client Client)
+        {
+            Action Done = Client.Running;
+            Client.Running = null;
+            Done?.Invoke();
+        }
+
+        private static void EndControls(Client Client)
+        {
+            EndRunning(Client);
+            while (Client.Controls.TryDequeue(out ControlCall Call))
+                Call.Done();
+        }
+
         internal void Hear()
         {
             uint Changes = Record.Changes;
@@ -244,6 +293,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 }
 
                 Client.Requests.Clear();
+                EndControls(Client);
             }
 
             Move();
@@ -270,6 +320,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 Post(ConsoleFunction.Disconnect, Numbers.Client, 0);
             Client.Requests.Clear();
             Client.Connections.Clear();
+            EndControls(Client);
             Move();
         }
 
@@ -329,6 +380,13 @@ namespace Brovan.Core.Emulation.OS.Windows
                         AnswerWatch(Client);
                     return;
 
+                case ConsoleMessageKind.Listen when Request != null && Client.Listen == null:
+                    Client.Listen = Request;
+                    EndRunning(Client);
+                    if (Client.Controls.Count != 0)
+                        AnswerListen(Client);
+                    return;
+
                 default:
                     throw new FormatException($"a console message of the kind {(uint)Message.Kind}");
             }
@@ -358,6 +416,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             Client.User = Message.User;
             if (Message.Function == ConsoleFunction.Connect)
             {
+                Client.ProcessId = Message.ProcessId;
                 Io.Client = Message.ProcessId;
                 Io.Object = Message.Object;
             }
