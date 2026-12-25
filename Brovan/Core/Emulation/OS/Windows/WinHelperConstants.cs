@@ -2812,6 +2812,9 @@ namespace Brovan.Core.Emulation.OS.Windows
         public KeyNode Key;
         public long LastWriteTime;
         public uint Wow64Flags;
+
+        // A 32-bit program opened it in the 64-bit view, which holds for the keys that it opens below.
+        internal bool NativeView;
         public uint ControlFlags;
         public uint VirtualizationFlags;
         public uint DebugInformation;

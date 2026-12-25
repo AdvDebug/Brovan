@@ -31,7 +31,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                     return NTSTATUS.STATUS_ACCESS_VIOLATION;
             }
 
-            if (!Instance.WinHelper.TryResolveRegistryObjectPath(ObjectAttributesPtr, NTSTATUS.STATUS_ACCESS_VIOLATION, NTSTATUS.STATUS_INVALID_PARAMETER, NTSTATUS.STATUS_INVALID_PARAMETER, out string KeyPath, out string ParentPath, out NTSTATUS Status, out uint Attributes))
+            if (!Instance.WinHelper.TryResolveRegistryObjectPath(ObjectAttributesPtr, NTSTATUS.STATUS_ACCESS_VIOLATION, NTSTATUS.STATUS_INVALID_PARAMETER, NTSTATUS.STATUS_INVALID_PARAMETER, out string KeyPath, out WinRegKey Parent, out NTSTATUS Status, out uint Attributes))
             {
                 return Status;
             }
@@ -45,7 +45,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             const uint RegOptionVolatile = 0x00000001;
 
-            bool Wow64View = Instance.WinHelper.OpensInWow64View(DesiredAccess, ParentPath);
+            bool Wow64View = Instance.WinHelper.OpensInWow64View(DesiredAccess, Parent);
             bool CreatedNew = false;
             if (!Instance.WinHelper.RegistryKeyExists(KeyPath, Wow64View, out _, out _, out _, out _)
                 && !Instance.WinHelper.CreateRegistryKeyPath(KeyPath, (CreateOptions & RegOptionVolatile) != 0, Wow64View, out CreatedNew))

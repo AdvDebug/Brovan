@@ -81,16 +81,14 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
 
         internal static LocalServer TryReadServer(WinSysHelper Helper, Guid Class)
         {
-            WinRegKey AppIdKey = ReadAppIdKey(Helper, Class);
-            if (TryReadLocalService(Helper, AppIdKey, out string Service))
+            if (!TryFindServer(Helper, Class, out WinRegKey AppIdKey, out string Service, out WinRegKey ServerKey, out string CommandLine))
+                return null;
+
+            if (Service != null)
             {
                 TryReadString(Helper, AppIdKey, "ServiceParameters", out string Parameters);
                 return new LocalServer(null, null, false, false, Service, SplitServiceParameters(Parameters));
             }
-
-            WinRegKey ServerKey = Helper.ResolveRegistryKey(MachineClasses + "\\CLSID\\" + Class.ToString("B") + "\\LocalServer32");
-            if (!TryReadString(Helper, ServerKey, null, out string CommandLine) || string.IsNullOrWhiteSpace(CommandLine))
-                return null;
 
             TryReadString(Helper, ServerKey, "ServerExecutable", out string Executable);
             bool Interactive = false;
@@ -121,13 +119,30 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
             return new LocalServer(ImagePath, CommandLine + " -Embedding", Interactive, (Flags & AppIdPerPackage) != 0);
         }
 
-        // NT: rpcss reads a class's AppID in its own 64-bit view, and LocalService before LocalServer32.
-        private static WinRegKey ReadAppIdKey(WinSysHelper Helper, Guid Class)
+        // NT: CComCatalog::GetClassInfoInternal. The client's view goes first, then the other one if only it has a server.
+        private static bool TryFindServer(WinSysHelper Helper, Guid Class, out WinRegKey AppIdKey, out string Service, out WinRegKey ServerKey, out string CommandLine)
         {
-            WinRegKey ClassKey = Helper.ResolveNativeRegistryKey(MachineClasses + "\\CLSID\\" + Class.ToString("B"));
-            return TryReadString(Helper, ClassKey, "AppID", out string AppIdText) && Guid.TryParse(AppIdText, out Guid AppId)
+            string NativeView = MachineClasses + "\\CLSID\\";
+            string Wow64View = MachineClasses + "\\WOW6432Node\\CLSID\\";
+            bool X86 = Helper.Emulator.IsX86Guest;
+            return TryReadClass(Helper, (X86 ? Wow64View : NativeView) + Class.ToString("B"), out AppIdKey, out Service, out ServerKey, out CommandLine)
+                || TryReadClass(Helper, (X86 ? NativeView : Wow64View) + Class.ToString("B"), out AppIdKey, out Service, out ServerKey, out CommandLine);
+        }
+
+        // NT: rpcss reads LocalService before LocalServer32.
+        private static bool TryReadClass(WinSysHelper Helper, string ClassPath, out WinRegKey AppIdKey, out string Service, out WinRegKey ServerKey, out string CommandLine)
+        {
+            ServerKey = null;
+            CommandLine = null;
+            AppIdKey = TryReadString(Helper, Helper.ResolveNativeRegistryKey(ClassPath), "AppID", out string AppIdText) && Guid.TryParse(AppIdText, out Guid AppId)
                 ? Helper.ResolveNativeRegistryKey(MachineClasses + "\\AppID\\" + AppId.ToString("B"))
                 : null;
+            if (TryReadString(Helper, AppIdKey, "LocalService", out Service) && !string.IsNullOrWhiteSpace(Service))
+                return true;
+
+            Service = null;
+            ServerKey = Helper.ResolveNativeRegistryKey(ClassPath + "\\LocalServer32");
+            return TryReadString(Helper, ServerKey, null, out CommandLine) && !string.IsNullOrWhiteSpace(CommandLine);
         }
 
         internal static WinRegKey ReadImageAppIdKey(WinSysHelper Helper)
@@ -138,13 +153,8 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
                 : null;
         }
 
-        internal static bool TryReadLocalService(WinSysHelper Helper, Guid Class, out string Service) => TryReadLocalService(Helper, ReadAppIdKey(Helper, Class), out Service);
-
-        private static bool TryReadLocalService(WinSysHelper Helper, WinRegKey AppIdKey, out string Service)
-        {
-            Service = null;
-            return AppIdKey != null && TryReadString(Helper, AppIdKey, "LocalService", out Service) && !string.IsNullOrWhiteSpace(Service);
-        }
+        internal static bool TryReadLocalService(WinSysHelper Helper, Guid Class, out string Service)
+            => TryFindServer(Helper, Class, out _, out Service, out _, out _) && Service != null;
 
         private static string[] SplitServiceParameters(string Parameters)
         {

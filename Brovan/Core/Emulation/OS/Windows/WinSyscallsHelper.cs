@@ -2289,10 +2289,10 @@ namespace Brovan.Core.Emulation.OS.Windows
         /// Resolves a registry OBJECT_ATTRIBUTES value to a full NT registry path.
         /// </summary>
         public bool TryResolveRegistryObjectPath(ulong ObjectAttributesPtr, NTSTATUS MemoryFailureStatus, NTSTATUS EmptyPathStatus, NTSTATUS InvalidRootStatus,
-            out string KeyPath, out string ParentPath, out NTSTATUS Status, out uint ObjectAttributes)
+            out string KeyPath, out WinRegKey ParentKey, out NTSTATUS Status, out uint ObjectAttributes)
         {
             KeyPath = string.Empty;
-            ParentPath = null;
+            ParentKey = null;
             Status = NTSTATUS.STATUS_SUCCESS;
             ObjectAttributes = 0;
 
@@ -2351,7 +2351,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             bool ThroughAppHive = false;
             if (RootDirectory != 0)
             {
-                WinRegKey ParentKey = HandleManager.GetObjectByHandle<WinRegKey>(RootDirectory);
+                ParentKey = HandleManager.GetObjectByHandle<WinRegKey>(RootDirectory);
                 if (ParentKey == null || string.IsNullOrEmpty(ParentKey.FullPath))
                 {
                     Status = InvalidRootStatus;
@@ -2367,7 +2367,6 @@ namespace Brovan.Core.Emulation.OS.Windows
                 if (string.IsNullOrEmpty(KeyPath))
                 {
                     KeyPath = ParentKey.FullPath;
-                    ParentPath = KeyPath;
                     return true;
                 }
 
@@ -2377,7 +2376,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                     return false;
                 }
 
-                ParentPath = ParentKey.FullPath.TrimEnd('\\', '\0');
+                string ParentPath = ParentKey.FullPath.TrimEnd('\\', '\0');
                 KeyPath = ParentPath + "\\" + KeyPath;
                 ThroughAppHive = RegistryManager.IsAppHivePath(ParentPath);
             }
@@ -13607,8 +13606,12 @@ namespace Brovan.Core.Emulation.OS.Windows
         private const uint KeyWow64_32Key = 0x0200;
 
         // NT: a relative name under a key that is already past the SOFTWARE redirection point keeps that key's view.
-        internal bool OpensInWow64View(AccessMask DesiredAccess, string ParentPath)
+        internal bool OpensInWow64View(AccessMask DesiredAccess, WinRegKey Parent)
         {
+            // kernelbase, not the kernel, serves KEY_WOW64_32KEY to a 64-bit program.
+            if (!Emulator.IsX86Guest)
+                return false;
+
             uint Access = (uint)DesiredAccess;
             if ((Access & KeyWow64_64Key) != 0)
                 return false;
@@ -13616,34 +13619,35 @@ namespace Brovan.Core.Emulation.OS.Windows
             if ((Access & KeyWow64_32Key) != 0)
                 return true;
 
-            if (ParentPath != null && TryApplyWow64RegistryRedirect(NormalizeNtRegistryPath(ParentPath), out _))
-                return false;
-
-            return Emulator.IsX86Guest;
+            return Parent == null || !Parent.NativeView && !TryApplyWow64RegistryRedirect(NormalizeNtRegistryPath(Parent.FullPath), out _, out _);
         }
 
         internal bool RegistryKeyExists(string NtPath, bool Wow64View, out Hive Hive, out RegistryHiveReader.HiveKey Key, out bool TempOnly, out string ResolvedPath)
         {
             string Normalized = NormalizeNtRegistryPath(NtPath);
 
-            if (Wow64View
-                && TryApplyWow64RegistryRedirect(Normalized, out string Redirected)
-                && RegistryKeyExistsExact(Redirected, out Hive, out Key, out TempOnly))
+            if (Wow64View && TryApplyWow64RegistryRedirect(Normalized, out string Redirected, out bool Strict))
             {
-                ResolvedPath = Redirected;
-                return true;
+                bool Exists = RegistryKeyExistsExact(Redirected, out Hive, out Key, out TempOnly);
+                if (Exists || Strict)
+                {
+                    ResolvedPath = Redirected;
+                    return Exists;
+                }
             }
 
             ResolvedPath = Normalized;
             return RegistryKeyExistsExact(Normalized, out Hive, out Key, out TempOnly);
         }
 
-        /// <summary>
-        /// Rewrites an HKLM SOFTWARE key into its WOW6432Node view for 32-bit guests
-        /// </summary>
-        private static bool TryApplyWow64RegistryRedirect(string NtPath, out string Redirected)
+        // NT shares SOFTWARE\Classes between the views, but not these keys in it.
+        private static readonly string[] Wow64ClassKeys = { "CLSID", "DirectShow", "Interface", "Media Type", "MediaFoundation" };
+
+        // Strict is false where the key of the 64-bit view serves when the 32-bit view has none.
+        private static bool TryApplyWow64RegistryRedirect(string NtPath, out string Redirected, out bool Strict)
         {
             Redirected = null;
+            Strict = false;
             if (string.IsNullOrEmpty(NtPath))
                 return false;
 
@@ -13662,9 +13666,17 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             int Separator = Tail.IndexOf('\\');
             string FirstSegment = Separator < 0 ? Tail : Tail.Substring(0, Separator);
-            if (FirstSegment.Equals("Wow6432Node", StringComparison.OrdinalIgnoreCase) ||
-                FirstSegment.Equals("Classes", StringComparison.OrdinalIgnoreCase))
+            if (FirstSegment.Equals("Wow6432Node", StringComparison.OrdinalIgnoreCase))
                 return false;
+
+            if (FirstSegment.Equals("Classes", StringComparison.OrdinalIgnoreCase))
+            {
+                string ClassKey = Separator < 0 ? string.Empty : Tail.Substring(Separator + 1).Split('\\', 2)[0];
+                Strict = Array.Exists(Wow64ClassKeys, Name => Name.Equals(ClassKey, StringComparison.OrdinalIgnoreCase));
+                if (Strict)
+                    Redirected = NtPath.Insert(SoftwareEnd + 1 + Separator, "\\WOW6432Node");
+                return Strict;
+            }
 
             Redirected = NtPath.Substring(0, SoftwareEnd) + "\\Wow6432Node\\" + Tail;
             return true;
@@ -14145,7 +14157,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return false;
 
             // NT creates a key of the 32-bit view under Wow6432Node, even when the 64-bit view has it.
-            if (Wow64View && TryApplyWow64RegistryRedirect(NtPath, out string Redirected))
+            if (Wow64View && TryApplyWow64RegistryRedirect(NtPath, out string Redirected, out _))
             {
                 NtPath = Redirected;
                 Wow64View = false;
@@ -14437,8 +14449,12 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (string.IsNullOrEmpty(NtPath))
                 return null;
 
-            if (Wow64View && TryApplyWow64RegistryRedirect(NtPath, out string Redirected) && ResolveExactRegistryKey(Redirected) is WinRegKey RedirectedKey)
-                return RedirectedKey;
+            if (Wow64View && TryApplyWow64RegistryRedirect(NtPath, out string Redirected, out bool Strict))
+            {
+                WinRegKey RedirectedKey = ResolveExactRegistryKey(Redirected);
+                if (RedirectedKey != null || Strict)
+                    return RedirectedKey;
+            }
 
             return ResolveExactRegistryKey(NtPath);
         }
@@ -14482,6 +14498,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             TryGrantObjectAccess(Permissions, ObjectAccessKind.Key, AccessMask.KeyAllAccess, out AccessMask Granted);
             WinHandle Handle = HandleManager.AddHandle(RegKey, Granted, Flags);
 
+            RegKey.NativeView = Emulator.IsX86Guest && !Wow64View;
             RegKey.AppHive = RegKey.Hive?.App;
             if (RegKey.AppHive != null)
                 RegKey.AppHive.LiveKeys++;
