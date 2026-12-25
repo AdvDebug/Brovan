@@ -1147,6 +1147,8 @@ namespace Brovan.Core.Emulation
 
         private readonly long EmulatedSystemTimeBaseFileTimeUtc = DateTime.UtcNow.ToFileTimeUtc();
 
+        private readonly long WallClockStart = System.Diagnostics.Stopwatch.GetTimestamp();
+
         private readonly System.Diagnostics.Stopwatch _wallClock = System.Diagnostics.Stopwatch.StartNew();
 
         /// <summary>
@@ -1154,12 +1156,13 @@ namespace Brovan.Core.Emulation
         /// </summary>
         internal long EmulatedTickCount64 => _wallClock.ElapsedMilliseconds;
 
-        internal long GetEmulatedSystemTimeFileTimeUtc()
-        {
-            if (EmulatedTickCount64 > (long.MaxValue - EmulatedSystemTimeBaseFileTimeUtc) / 10000)
-                return long.MaxValue;
+        internal long GetEmulatedSystemTimeFileTimeUtc() => GetEmulatedSystemTimeFileTimeUtc(out _);
 
-            return EmulatedSystemTimeBaseFileTimeUtc + (EmulatedTickCount64 * 10000);
+        internal long GetEmulatedSystemTimeFileTimeUtc(out ulong PerformanceCounter)
+        {
+            long Elapsed = EmulatedTickCount64 * 10000;
+            PerformanceCounter = (ulong)(ToPerformanceCounts(WallClockStart) + Elapsed);
+            return EmulatedSystemTimeBaseFileTimeUtc + Elapsed;
         }
 
         internal long CreateEmulatedDeadlineMilliseconds(long Milliseconds)

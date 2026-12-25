@@ -594,6 +594,13 @@ namespace Brovan.Core.Emulation.OS.Windows
         private const int UserModeGlobalLoggerLength = 0x20;
         private const int OffsetXStateConfiguration = 0x3D8;
         private const int OffsetQpcFrequency = 0x300;
+        private const int OffsetTimeUpdateLock = 0x340;
+        private const int OffsetBaselineSystemTimeQpc = 0x348;
+        private const int OffsetBaselineInterruptTimeQpc = 0x350;
+        private const int OffsetQpcSystemTimeIncrement = 0x358;
+        private const int OffsetQpcInterruptTimeIncrement = 0x360;
+        private const int OffsetQpcSystemTimeIncrementShift = 0x368;
+        private const int OffsetQpcInterruptTimeIncrementShift = 0x369;
         private const int OffsetQpcBias = 0x3B8;
         private const int OffsetQpcData = 0x3C6;
         private const int OffsetSharedDataFlags = 0x2F0;
@@ -608,6 +615,10 @@ namespace Brovan.Core.Emulation.OS.Windows
         private const ushort DefaultCyclesPerYield = 62;
 
         internal const long QpcFrequency = 10_000_000;
+
+        // NT: ntdll takes (counts << shift) * increment >> 64 as 100 ns units, which is one unit per count here.
+        private const ulong QpcTimeIncrement = 1UL << 63;
+        private const byte QpcTimeIncrementShift = 1;
         private const int OffsetTickCountQuad = 0x320;
         private const int OffsetCookie = 0x330;
 
@@ -620,6 +631,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         private bool RefreshedOnRead;
 
         private long LastUpdateTimestamp;
+        private ulong _timeUpdateLock;
 
         // The read hook runs inside the reading processor's run, so with host pointers to both pages it takes only this
         // lock and touches no backend state. The pages are secured, so their backing never moves.
@@ -854,20 +866,31 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         private void FillTimeFields(ulong Offset, Span<byte> Destination)
         {
-            if (Offset != 0 || Destination.Length < OffsetTickCountQuad + 12)
+            if (Offset != 0 || Destination.Length < OffsetBaselineInterruptTimeQpc + 8)
                 return;
 
-            ComputeDynamicFields(out ulong SystemTime, out ulong InterruptTime, out ulong TickCountQuad);
-
-            WriteKsystemTimeToSpan(Destination, OffsetSystemTime, SystemTime);
-            WriteKsystemTimeToSpan(Destination, OffsetInterruptTime, InterruptTime);
-            WriteKsystemTimeToSpan(Destination, OffsetTickCountQuad, TickCountQuad);
-            BitConverter.TryWriteBytes(Destination.Slice(OffsetTickCountLowDeprecated, 4), (uint)TickCountQuad);
-
-            if (Destination.Length >= OffsetQpcFrequency + 8)
-                BinaryPrimitives.WriteInt64LittleEndian(Destination.Slice(OffsetQpcFrequency, 8), QpcFrequency);
-
+            WriteTimeFields(Destination);
             RefreshSharedPageIfDue();
+        }
+
+        private void WriteTimeFields(Span<byte> Page)
+        {
+            ComputeDynamicFields(out ulong SystemTime, out ulong SystemTimeCounter, out ulong InterruptTime, out ulong TickCountQuad);
+
+            // NT: a reader of the precise times waits while the word is odd, and reads again when it changed.
+            ref ulong UpdateLock = ref MemoryMarshal.AsRef<ulong>(Page.Slice(OffsetTimeUpdateLock, 8));
+            Volatile.Write(ref UpdateLock, ++_timeUpdateLock);
+            Interlocked.MemoryBarrier();
+
+            WriteKsystemTimeToSpan(Page, OffsetSystemTime, SystemTime);
+            WriteKsystemTimeToSpan(Page, OffsetInterruptTime, InterruptTime);
+            WriteKsystemTimeToSpan(Page, OffsetTickCountQuad, TickCountQuad);
+            BinaryPrimitives.WriteUInt32LittleEndian(Page.Slice(OffsetTickCountLowDeprecated, 4), (uint)TickCountQuad);
+            BinaryPrimitives.WriteUInt64LittleEndian(Page.Slice(OffsetBaselineSystemTimeQpc, 8), SystemTimeCounter);
+            BinaryPrimitives.WriteUInt64LittleEndian(Page.Slice(OffsetBaselineInterruptTimeQpc, 8), InterruptTime);
+
+            Volatile.Write(ref UpdateLock, ++_timeUpdateLock);
+            BinaryPrimitives.WriteInt64LittleEndian(Page.Slice(OffsetQpcFrequency, 8), QpcFrequency);
         }
 
         private void IgnoreWrite(ulong Offset, ReadOnlySpan<byte> Data)
@@ -879,9 +902,9 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         internal uint CurrentTickCount => (uint)((CurrentInterruptTime / HundredNsPerDefaultTick * TickCountMultiplier) >> 24);
 
-        private void ComputeDynamicFields(out ulong SystemTime, out ulong InterruptTime, out ulong TickCountQuad)
+        private void ComputeDynamicFields(out ulong SystemTime, out ulong SystemTimeCounter, out ulong InterruptTime, out ulong TickCountQuad)
         {
-            SystemTime = unchecked((ulong)Emulator.GetEmulatedSystemTimeFileTimeUtc());
+            SystemTime = unchecked((ulong)Emulator.GetEmulatedSystemTimeFileTimeUtc(out SystemTimeCounter));
             InterruptTime = CurrentInterruptTime;
             TickCountQuad = InterruptTime / HundredNsPerDefaultTick;
         }
@@ -894,28 +917,31 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             Volatile.Write(ref LastUpdateTimestamp, Now);
 
-            ComputeDynamicFields(out ulong SystemTime, out ulong InterruptTime, out ulong TickCountQuad);
-
             if (KuserPage != IntPtr.Zero)
             {
                 unsafe
                 {
                     Span<byte> Page = new Span<byte>((void*)KuserPage, (int)PageSize);
-                    WriteKsystemTimeToSpan(Page, OffsetSystemTime, SystemTime);
-                    WriteKsystemTimeToSpan(Page, OffsetInterruptTime, InterruptTime);
-                    WriteKsystemTimeToSpan(Page, OffsetTickCountQuad, TickCountQuad);
-                    BinaryPrimitives.WriteUInt32LittleEndian(Page.Slice(OffsetTickCountLowDeprecated, 4), (uint)TickCountQuad);
                     BinaryPrimitives.WriteUInt32LittleEndian(Page.Slice(GetSystemCallOffset(), 4), 0u);
-                    BinaryPrimitives.WriteInt64LittleEndian(Page.Slice(OffsetQpcFrequency, 8), QpcFrequency);
+                    WriteTimeFields(Page);
                 }
             }
             else
             {
+                ComputeDynamicFields(out ulong SystemTime, out ulong SystemTimeCounter, out ulong InterruptTime, out ulong TickCountQuad);
+
+                Emulator._emulator.WriteMemory(Emulator.KUSER_SHARED_DATA + OffsetTimeUpdateLock, ++_timeUpdateLock, 8);
+                Interlocked.MemoryBarrier();
                 WriteKsystemTimeToMemory(OffsetSystemTime, SystemTime);
                 WriteKsystemTimeToMemory(OffsetInterruptTime, InterruptTime);
                 WriteKsystemTimeToMemory(OffsetTickCountQuad, TickCountQuad);
 
                 Emulator._emulator.WriteMemory(Emulator.KUSER_SHARED_DATA + OffsetTickCountLowDeprecated, (uint)TickCountQuad, 4);
+                Emulator._emulator.WriteMemory(Emulator.KUSER_SHARED_DATA + OffsetBaselineSystemTimeQpc, SystemTimeCounter, 8);
+                Emulator._emulator.WriteMemory(Emulator.KUSER_SHARED_DATA + OffsetBaselineInterruptTimeQpc, InterruptTime, 8);
+                Interlocked.MemoryBarrier();
+                Emulator._emulator.WriteMemory(Emulator.KUSER_SHARED_DATA + OffsetTimeUpdateLock, ++_timeUpdateLock, 8);
+
                 Emulator._emulator.WriteMemory(Emulator.KUSER_SHARED_DATA + (ulong)GetSystemCallOffset(), 0u, 4);
                 Emulator._emulator.WriteMemory(Emulator.KUSER_SHARED_DATA + (ulong)OffsetQpcFrequency, (ulong)QpcFrequency, 8);
             }
@@ -1054,6 +1080,12 @@ namespace Brovan.Core.Emulation.OS.Windows
             Page[OffsetQpcData + 1] = 0;
 
             Array.Clear(Page, OffsetQpcBias, 8);
+
+            BinaryPrimitives.WriteUInt64LittleEndian(Page.AsSpan(OffsetQpcSystemTimeIncrement, 8), QpcTimeIncrement);
+            BinaryPrimitives.WriteUInt64LittleEndian(Page.AsSpan(OffsetQpcInterruptTimeIncrement, 8), QpcTimeIncrement);
+            Page[OffsetQpcSystemTimeIncrementShift] = QpcTimeIncrementShift;
+            Page[OffsetQpcInterruptTimeIncrementShift] = QpcTimeIncrementShift;
+            BinaryPrimitives.WriteUInt64LittleEndian(Page.AsSpan(OffsetTimeUpdateLock, 8), _timeUpdateLock);
 
             string SystemRoot = WindowsVersionInfo.SystemRoot;
             Array.Clear(Page, OffsetNtSystemRoot, Math.Min(Page.Length - OffsetNtSystemRoot, 520));
