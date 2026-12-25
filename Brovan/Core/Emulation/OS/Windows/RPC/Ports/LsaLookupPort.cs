@@ -152,7 +152,7 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
             return false;
         }
 
-        private static bool TryTranslateSids(ReadOnlySpan<byte> Stub, BinaryEmulator Instance, out byte[] Reply)
+        internal static bool TryTranslateSids(ReadOnlySpan<byte> Stub, BinaryEmulator Instance, out byte[] Reply)
         {
             Reply = null;
             Ndr20Reader Reader = new Ndr20Reader(Stub);
@@ -205,7 +205,7 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
             }
         }
 
-        private static bool TryTranslateNames(ReadOnlySpan<byte> Stub, BinaryEmulator Instance, out byte[] Reply)
+        internal static bool TryTranslateNames(ReadOnlySpan<byte> Stub, BinaryEmulator Instance, out byte[] Reply)
         {
             Reply = null;
             Ndr20Reader Reader = new Ndr20Reader(Stub);
@@ -264,6 +264,14 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
             {
                 ArrayPool<Translation>.Shared.Return(Rented, clearArray: true);
             }
+        }
+
+        internal static bool TryGetAccountName(BinaryEmulator Instance, ReadOnlySpan<byte> Sid, out string Domain, out string Name)
+        {
+            Translation Found = TranslateSid(Sid);
+            Domain = Found.Domain == NoDomain ? null : NameOfDomain(Found.Domain, ReadComputerName(Instance));
+            Name = Found.Name;
+            return Found.Mapped;
         }
 
         private static Translation TranslateSid(ReadOnlySpan<byte> Sid)

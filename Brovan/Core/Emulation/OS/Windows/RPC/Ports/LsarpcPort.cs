@@ -2,7 +2,7 @@ using System.Runtime.InteropServices;
 
 namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
 {
-    // The LSA policy interface (MS-LSAD), for the privilege lookups and the domains of the policy, and the credential store that the same interface serves.
+    // The LSA policy interface (MS-LSAD, MS-LSAT), for the lookups and the domains of the policy, and the credential store that the same interface serves.
     internal static class LsarpcPortHandler
     {
         public const string PortName = "\\RPC Control\\LSARPC_ENDPOINT";
@@ -15,6 +15,8 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
         private const uint ProcLookupPrivilegeName = 32;
         private const uint ProcOpenPolicy2 = 44;
         private const uint ProcQueryInformationPolicy2 = 46;
+        private const uint ProcLookupSids2 = 57;
+        private const uint ProcLookupNames3 = 68;
 
         // POLICY_INFORMATION_CLASS.
         private const ushort PrimaryDomainInformation = 3;
@@ -56,6 +58,12 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
                 case ProcQueryInformationPolicy:
                 case ProcQueryInformationPolicy2:
                     return TryQueryPolicy(ProcNumber, Stub, Instance, out Reply);
+
+                case ProcLookupSids2:
+                    return LsaLookupPortHandler.TryTranslateSids(Stub, Instance, out Reply);
+
+                case ProcLookupNames3:
+                    return LsaLookupPortHandler.TryTranslateNames(Stub, Instance, out Reply);
 
                 case ProcLookupPrivilegeValue:
                     return TryLookupValue(Stub, out Reply);

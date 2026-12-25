@@ -3,7 +3,7 @@ using System.Text;
 
 namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
 {
-    // sspirpc, interface 4f32adc8-6052-4a04-8701-293ccf2096f0 v1.0. Only the list of the packages is served.
+    // sspirpc, interface 4f32adc8-6052-4a04-8701-293ccf2096f0 v1.0. Only the list of the packages and the name of the user are served.
     internal static class LsaSspiPortHandler
     {
         public const string PortName = "\\RPC Control\\lsasspirpc";
@@ -12,6 +12,11 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
         private const uint ProcConnect = 0;
         private const uint ProcDisconnect = 1;
         private const uint ProcCall = 3;
+        private const uint ProcGetUserInfo = 15;
+
+        // EXTENDED_NAME_FORMAT, and the bit that leaves out the domain.
+        private const uint NameSamCompatible = 2;
+        private const uint NameWithoutDomain = 0x10000;
 
         // The message has the layout of a 64-bit client for a WOW64 client too.
         private const int MessageBytes = 0xD8;
@@ -78,6 +83,9 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
 
                 case ProcCall:
                     return TryCall(Stub, Instance, out Reply);
+
+                case ProcGetUserInfo:
+                    return TryGetUserInfo(Stub, Instance, out Reply);
             }
 
             return false;
@@ -97,6 +105,41 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
             Writer.WriteUInt32((uint)Packages.Length);
             Writer.WriteContextHandle(Guid.NewGuid());
             Writer.WriteUInt32((uint)NTSTATUS.STATUS_SUCCESS);
+            Reply = Writer.ToArray();
+            return true;
+        }
+
+        private static bool TryGetUserInfo(ReadOnlySpan<byte> Stub, BinaryEmulator Instance, out byte[] Reply)
+        {
+            Reply = null;
+            Ndr20Reader Reader = new Ndr20Reader(Stub);
+            if (!Reader.TryReadContextHandle(out _))
+                return false;
+
+            // The process and the thread of the caller.
+            Reader.Align(sizeof(ulong));
+            if (!Reader.TryReadBytes(2 * sizeof(ulong), out _) || !Reader.TryReadUInt32(out uint Format))
+                return false;
+
+            WinToken Token = NtQueryInformationToken.EffectiveToken(Instance);
+            string Name = null;
+            NTSTATUS Status = NTSTATUS.STATUS_NO_SUCH_LOGON_SESSION;
+            if (!Token.IsAnonymous)
+            {
+                // Another format names a directory account, and the guest is in no domain.
+                Status = NTSTATUS.STATUS_NONE_MAPPED;
+                if ((Format & ~NameWithoutDomain) == NameSamCompatible && LsaLookupPortHandler.TryGetAccountName(Instance, NtQueryInformationToken.UserSidOf(Token), out string Domain, out string Account))
+                {
+                    Name = (Format & NameWithoutDomain) != 0 ? Account : Domain + "\\" + Account;
+                    Status = NTSTATUS.STATUS_SUCCESS;
+                }
+            }
+
+            Ndr20Writer Writer = new Ndr20Writer(40 + 2 * (Name?.Length ?? 0));
+            LsaLookupPortHandler.WriteUnicodeStringHeader(ref Writer, Name);
+            LsaLookupPortHandler.WriteUnicodeStringBuffer(ref Writer, Name);
+            Writer.WriteUInt32(0);
+            Writer.WriteUInt32((uint)Status);
             Reply = Writer.ToArray();
             return true;
         }
