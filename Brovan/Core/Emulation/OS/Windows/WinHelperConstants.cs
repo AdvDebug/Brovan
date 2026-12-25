@@ -3486,10 +3486,17 @@ namespace Brovan.Core.Emulation.OS.Windows
         internal sealed class PaintCandidateCount
         {
             private int Value;
+            private long Added;
 
             internal int Count => Volatile.Read(ref Value);
             internal bool Any => Count != 0;
-            internal void Add() => Interlocked.Increment(ref Value);
+            internal long Arrivals => Volatile.Read(ref Added);
+            internal void Add()
+            {
+                Interlocked.Increment(ref Value);
+                Interlocked.Increment(ref Added);
+            }
+
             internal void Remove() => Interlocked.Decrement(ref Value);
         }
 

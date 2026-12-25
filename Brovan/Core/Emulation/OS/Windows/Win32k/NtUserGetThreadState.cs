@@ -30,11 +30,12 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 return NTSTATUS.STATUS_SUCCESS;
             }
 
-            // NT answers for what is new since the last read. This also counts a key or a button that a read left behind.
+            // NT looks at more kinds than it answers for, so posted messages are seen afterwards too.
             if (Routine == ThreadStateInputState)
             {
-                const uint Asked = Win32kHelper.QS_KEY | Win32kHelper.QS_MOUSEBUTTON;
-                Instance.SetBooleanSyscallReturn(Win32kHelper.GetQueuedWakeBits(Instance, Asked, Instance.CurrentThread?.ThreadId ?? 0) != 0);
+                const uint Asked = Win32kHelper.QS_ALLINPUT & ~Win32kHelper.QS_HOTKEY;
+                uint Status = Win32kHelper.GetQueueStatus(Instance, Asked, Looks: true);
+                Instance.SetBooleanSyscallReturn((Status & (Win32kHelper.QS_KEY | Win32kHelper.QS_MOUSEBUTTON)) != 0);
                 return NTSTATUS.STATUS_SUCCESS;
             }
 

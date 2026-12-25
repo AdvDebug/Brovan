@@ -63,8 +63,8 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             uint Count = (uint)Instance.WinHelper.GetArg(0);
             ulong HandlesPtr = Instance.WinHelper.GetArg(1);
             uint MillisecondsTimeout = (uint)Instance.WinHelper.GetArg(2);
-            uint WakeMask = (uint)Instance.WinHelper.GetArg(3);
             uint Flags = (uint)Instance.WinHelper.GetArg(4);
+            uint WakeMask = (ushort)Instance.WinHelper.GetArg(3) | (Flags << 16 & QueueLook.CountsSeen);
 
             EmulatedThread Thread = Instance.CurrentThread;
             if (Thread == null)

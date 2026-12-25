@@ -194,7 +194,22 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
     internal sealed class Win32kMessageQueue
     {
         private Win32kMessage[] Messages = new Win32kMessage[16];
+        private ulong[] Arrivals = new ulong[16];
+        private ulong InputArrival;
         private int Head;
+
+        public ulong LastArrival { get; private set; }
+
+        public ulong NoteArrival() => ++LastArrival;
+
+        // The reader of input changes with the capture, and a look of the new one did not see it.
+        public void RenewInput() => InputArrival = NoteArrival();
+
+        public ulong ArrivalOf(int Index)
+        {
+            ulong Arrival = Arrivals[Place(Index)];
+            return this[Index].IsInputQueued ? Math.Max(Arrival, InputArrival) : Arrival;
+        }
 
         public int Count { get; private set; }
 
@@ -202,25 +217,33 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
         public ref readonly Win32kMessage this[int Index] => ref Slot(Index);
 
-        private ref Win32kMessage Slot(int Index)
+        private int Place(int Index)
         {
             ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual((uint)Index, (uint)Count);
-            return ref Messages[(Head + Index) & (Messages.Length - 1)];
+            return (Head + Index) & (Messages.Length - 1);
         }
+
+        private ref Win32kMessage Slot(int Index) => ref Messages[Place(Index)];
 
         public void Enqueue(in Win32kMessage Message)
         {
             if (Count == Messages.Length)
             {
-                Win32kMessage[] Larger = new Win32kMessage[Count * 2];
-                Messages.AsSpan(Head).CopyTo(Larger);
-                Messages.AsSpan(0, Head).CopyTo(Larger.AsSpan(Count - Head));
-                (Messages, Head) = (Larger, 0);
+                (Messages, Arrivals, Head) = (Grow(Messages, Head), Grow(Arrivals, Head), 0);
             }
 
             Count++;
             Slot(Count - 1) = Message;
+            Arrivals[Place(Count - 1)] = NoteArrival();
             InputCount += Message.IsInputQueued ? 1 : 0;
+        }
+
+        private static T[] Grow<T>(T[] Full, int Head)
+        {
+            T[] Larger = new T[Full.Length * 2];
+            Full.AsSpan(Head).CopyTo(Larger);
+            Full.AsSpan(0, Head).CopyTo(Larger.AsSpan(Full.Length - Head));
+            return Larger;
         }
 
         public Win32kMessage Dequeue()
@@ -237,13 +260,17 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             ref Win32kMessage Queued = ref Slot(Index);
             InputCount += (Message.IsInputQueued ? 1 : 0) - (Queued.IsInputQueued ? 1 : 0);
             Queued = Message;
+            Arrivals[Place(Index)] = NoteArrival();
         }
 
         public void RemoveAt(int Index)
         {
             InputCount -= Slot(Index).IsInputQueued ? 1 : 0;
             for (int i = Index; i + 1 < Count; i++)
+            {
                 Slot(i) = Slot(i + 1);
+                Arrivals[Place(i)] = Arrivals[Place(i + 1)];
+            }
 
             Count--;
         }
@@ -490,6 +517,9 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         internal const uint QS_ALLEVENTS = QS_INPUT | QS_POSTMESSAGE | QS_TIMER | QS_PAINT | QS_HOTKEY;
         internal const uint QS_ALLINPUT = QS_ALLEVENTS | QS_SENDMESSAGE;
 
+        // NT: what a read without PM_QS flags asks for (CalcWakeMask).
+        internal const uint QS_ALLREAD = QS_ALLINPUT | QS_ALLPOSTMESSAGE;
+
         internal const ushort DisplayBitsPerPixel = 32;
 
         private const uint WA_INACTIVE = 0;
@@ -552,6 +582,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             public readonly Queue<ulong> PendingWindowPosChanged = new();
             public readonly List<Win32kInputAttachment> InputAttachments = new();
             public readonly List<Win32kSentNotification> SentNotifications = new();
+            public ulong LastSent;
             public int QueuedNotifications;
             public ulong CursorHandle;
             public ulong UpdateLockWindow;
@@ -1873,6 +1904,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         private static void SetCaptureWindow(BinaryEmulator Instance, Win32kState State, ulong Hwnd)
         {
             State.CaptureWindow = Hwnd;
+            State.MessageQueue.RenewInput();
             Instance.WinHelper.SetUserCaptureActive(Hwnd != 0);
             Instance.WakeSignal.Bump();
         }
@@ -7239,7 +7271,13 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
             EmulatedThread Thread = Instance.CurrentThread;
             uint Sender = WithoutSender ? 0 : Thread?.ThreadId ?? 0;
-            State.SentNotifications.Add(new Win32kSentNotification(Notification, Sender, GetCallbackDepth(Thread), Reply, Step));
+            QueueSent(State, new Win32kSentNotification(Notification, Sender, GetCallbackDepth(Thread), Reply, Step));
+        }
+
+        private static void QueueSent(Win32kState State, in Win32kSentNotification Sent)
+        {
+            State.SentNotifications.Add(Sent);
+            State.LastSent = State.MessageQueue.NoteArrival();
         }
 
         internal static NTSTATUS SendToOtherThread(BinaryEmulator Instance, WinWindow Target, uint Message, ulong WParam, ulong LParam, bool Ansi, ulong TimeoutParameters)
@@ -7295,7 +7333,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         internal static void QueueSendCallback(BinaryEmulator Instance, WinCallbackSend Send)
         {
             Win32kMessage Notification = new Win32kMessage(Send.Hwnd, Send.Message, 0, 0, Instance.WinHelper.KuserSharedData.CurrentTickCount, 0, 0, 0, true);
-            GetState(Instance).SentNotifications.Add(new Win32kSentNotification(Notification, 0, 0, Send, WinHookedStepKind.None));
+            QueueSent(GetState(Instance), new Win32kSentNotification(Notification, 0, 0, Send, WinHookedStepKind.None));
             Instance.WakeSignal.Bump();
         }
 
@@ -7891,6 +7929,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
             Thread.QuitExitCode = ExitCode;
             Thread.QuitPosted = true;
+            Thread.QuitArrival = GetState(Instance).MessageQueue.NoteArrival();
             Instance.WakeSignal.Bump();
         }
 
@@ -8011,7 +8050,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         }
 
         internal static long GetNextTimerDue(List<Win32kTimer> Timers, Dictionary<ulong, WinWindow> Windows, ulong HwndFilter, uint ThreadId,
-            uint MinMessage = 0, uint MaxMessage = 0)
+            uint MinMessage = 0, uint MaxMessage = 0, long After = long.MinValue)
         {
             long Earliest = -1;
             for (int i = 0; i < Timers.Count;)
@@ -8031,7 +8070,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 if (!TimerOwnedByThread(Timer, Window, ThreadId))
                     continue;
 
-                if (Earliest == -1 || Timer.Due < Earliest)
+                if (Timer.Due > After && (Earliest == -1 || Timer.Due < Earliest))
                     Earliest = Timer.Due;
             }
 
@@ -8048,7 +8087,8 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         // A timer that is already due counts as a ready message, so only a later one sets the deadline.
         internal static long GetMsgWaitDeadline(BinaryEmulator Instance, uint ThreadId, uint WakeMask, long Timeout)
         {
-            long TimerDue = (WakeMask & QS_TIMER) != 0 ? GetNextTimerDue(Instance, 0, ThreadId, 0, 0) : -1;
+            long TimerDue = (WakeMask & QS_TIMER) == 0 ? -1
+                : GetNextTimerDue(GetState(Instance).Timers, Instance.WinHelper.WinWindows, 0, ThreadId, After: LookOf(Instance, WakeMask, ThreadId)?.TimerTime ?? long.MinValue);
             if (TimerDue == -1 || Instance.IsEmulatedDeadlineExpired(TimerDue) || (Timeout != -1 && Timeout <= TimerDue))
                 return Timeout;
 
@@ -8074,23 +8114,23 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 else if (State.WaitKind == WindowsWaitKind.GetMessage)
                     Thread.WaitDeadline = GetNextTimerDue(Instance, State.GetMessageHwndFilter, Thread.ThreadId, State.GetMessageMinMessage, State.GetMessageMaxMessage);
                 else
-                    Thread.WaitDeadline = GetNextTimerDue(Instance, 0, Thread.ThreadId, 0, 0);
+                    Thread.WaitDeadline = GetMsgWaitDeadline(Instance, Thread.ThreadId, QS_ALLINPUT, -1);
             }
 
             Instance.WakeSignal.Bump();
         }
 
         private static Win32kTimer FindDueTimer(BinaryEmulator Instance, Win32kState State, ulong HwndFilter, uint ThreadId,
-            uint MinMessage = 0, uint MaxMessage = 0)
+            uint MinMessage = 0, uint MaxMessage = 0, long After = long.MinValue)
         {
             if (State.Timers.Count == 0 || HwndFilter == NoWindowFilter)
                 return null;
 
-            return FindDueTimer(State.Timers, Instance.WinHelper.WinWindows, HwndFilter, ThreadId, Instance.EmulatedTickCount64, MinMessage, MaxMessage);
+            return FindDueTimer(State.Timers, Instance.WinHelper.WinWindows, HwndFilter, ThreadId, Instance.EmulatedTickCount64, MinMessage, MaxMessage, After);
         }
 
         internal static Win32kTimer FindDueTimer(List<Win32kTimer> Timers, Dictionary<ulong, WinWindow> Windows, ulong HwndFilter, uint ThreadId, long Now,
-            uint MinMessage = 0, uint MaxMessage = 0)
+            uint MinMessage = 0, uint MaxMessage = 0, long After = long.MinValue)
         {
             Win32kTimer Earliest = null;
             for (int i = 0; i < Timers.Count;)
@@ -8104,7 +8144,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 }
 
                 i++;
-                if (Timer.Due > Now)
+                if (Timer.Due > Now || Timer.Due <= After)
                     continue;
 
                 if (!PassesWindowFilter(Windows, Timer.Hwnd, HwndFilter) || !MessageInFilter(Timer.Message, MinMessage, MaxMessage))
@@ -8125,6 +8165,8 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         {
             Win32kQueuePort.DrainForMessages(Instance, ThreadId, WakeMask);
             Win32kState State = GetState(Instance);
+            uint Asked = QueueLook.AskedByRead(WakeMask, MinMessage, MaxMessage);
+            NoteLook(Instance, State, ThreadId, Asked);
             if (State.QueuedNotifications != 0)
                 DropOvertakenNotifications(Instance, State);
 
@@ -8196,8 +8238,15 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 if (Timer != null)
                 {
                     Message = SynthesizeMessage(Instance, State, Timer.Hwnd, Timer.Message, Timer.Id, Timer.Proc);
-                    if (Remove)
-                        Timer.Due = Instance.CreateEmulatedDeadlineMilliseconds(Timer.Elapse);
+                    Timer.Due = Instance.CreateEmulatedDeadlineMilliseconds(Timer.Elapse);
+                    if (!Remove)
+                    {
+                        // NT: DoTimer posts the message, and the timer runs on.
+                        Message = new Win32kMessage(Message.Hwnd, Message.Message, Message.WParam, Message.LParam, Message.Time, Message.X, Message.Y,
+                            Timer.Hwnd == 0 ? ThreadId : 0);
+                        QueueMessage(State, Message);
+                        NoteLook(Instance, State, ThreadId, Asked);
+                    }
 
                     return true;
                 }
@@ -8820,7 +8869,21 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
         internal static bool HasQueuedInputEvent(BinaryEmulator Instance, uint WakeMask, uint ThreadId, bool DrainHost = true)
         {
-            return GetQueuedWakeBits(Instance, WakeMask, ThreadId, DrainHost) != 0;
+            return GetQueuedWakeBits(Instance, (ushort)WakeMask, ThreadId, DrainHost, LookOf(Instance, WakeMask, ThreadId)) != 0;
+        }
+
+        // Null when everything that is there counts.
+        private static QueueLook LookOf(BinaryEmulator Instance, uint WakeMask, uint ThreadId)
+            => (WakeMask & QueueLook.CountsSeen) == 0 && Instance.TryGetThread(ThreadId, out EmulatedThread Thread) ? WinEmulatedThread.TryGetState(Thread)?.QueueLook : null;
+
+        private static void NoteLook(BinaryEmulator Instance, Win32kState State, uint ThreadId, uint Asked)
+        {
+            if (!Instance.TryGetThread(ThreadId, out EmulatedThread Thread) || WinEmulatedThread.TryGetState(Thread) is not { } Reader)
+                return;
+
+            Reader.QueueLook ??= new QueueLook();
+            Reader.QueueLook.Note(Asked, State.MessageQueue.LastArrival, Instance.EmulatedTickCount64, (Asked & QS_PAINT) != 0 && FindDirtyWindow(Instance, 0, ThreadId) != null,
+                Instance.WinHelper.PaintCandidates.Arrivals, (Asked & QS_SENDMESSAGE) != 0 && HasSentMessageFor(Instance, ThreadId));
         }
 
         // For a layout that is not a substitute, both halves of the HKL are the language the KLID ends with.
@@ -8932,16 +8995,22 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             return Measured;
         }
 
-        // The low half should be only what arrived since the last call, which the queue does not record.
-        internal static uint GetQueueStatus(BinaryEmulator Instance, uint Flags)
+        internal static uint GetQueueStatus(BinaryEmulator Instance, uint Flags, bool Looks)
         {
-            uint Bits = GetQueuedWakeBits(Instance, Flags, Instance.CurrentThread?.ThreadId ?? 0);
-            return (Bits << 16) | Bits;
+            const uint KnownKinds = 0x5DFF;
+            uint ThreadId = Instance.CurrentThread?.ThreadId ?? 0;
+            uint Asked = Flags & KnownKinds;
+            uint There = GetQueuedWakeBits(Instance, Asked, ThreadId);
+            uint New = GetQueuedWakeBits(Instance, Asked, ThreadId, DrainHost: false, LookOf(Instance, Asked, ThreadId));
+            if (Looks)
+                NoteLook(Instance, GetState(Instance), ThreadId, Asked);
+
+            return (There << 16) | New;
         }
 
         // A thread told about work it may not dequeue wakes, finds nothing, and parks again at once.
         // The wake scan passes DrainHost false: the pass drains host input for blocked waiters before it.
-        internal static uint GetQueuedWakeBits(BinaryEmulator Instance, uint WakeMask, uint ThreadId, bool DrainHost = true)
+        internal static uint GetQueuedWakeBits(BinaryEmulator Instance, uint WakeMask, uint ThreadId, bool DrainHost = true, QueueLook Look = null)
         {
             if (DrainHost)
                 DrainHostEvents(Instance);
@@ -8955,11 +9024,12 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             if (ThreadId != 0)
             {
                 Queued = 0;
-                foreach (Win32kMessage Candidate in State.MessageQueue)
+                for (int i = 0; i < State.MessageQueue.Count; i++)
                 {
+                    ref readonly Win32kMessage Candidate = ref State.MessageQueue[i];
                     ulong Capture = State.CaptureWindow == 0 ? 0 : GetInputCapture(Instance, Candidate, Instance.WinHelper.GetWindow(Candidate.Hwnd));
                     if (Capture != 0 ? OwnedByThread(Instance, Capture, ThreadId) : OwnedByThread(Instance, Candidate, ThreadId))
-                        Queued |= GetQueuedMessageWakeBits(Candidate);
+                        Queued |= NewOf(GetQueuedMessageWakeBits(Candidate), State.MessageQueue.ArrivalOf(i));
                 }
             }
             else
@@ -8974,23 +9044,27 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                     State.QueuedWakeBitsValid = true;
                 }
 
-                Queued = State.QueuedWakeBits;
+                Queued = NewOf(State.QueuedWakeBits, State.MessageQueue.LastArrival);
             }
 
-            uint Bits = GetQuittingThread(Instance, ThreadId) != null ? Queued | QS_POSTMESSAGE : Queued;
-            if ((Bits & QS_POSTMESSAGE) != 0)
-                Bits |= QS_ALLPOSTMESSAGE;
-
-            if ((WakeMask & QS_SENDMESSAGE) != 0 && HasSentMessageFor(Instance, ThreadId))
+            uint Bits = GetQuittingThread(Instance, ThreadId) is { } Quitting ? Queued | NewOf(QS_POSTMESSAGE, Quitting.QuitArrival) : Queued;
+            if ((WakeMask & QS_SENDMESSAGE) != 0 && (Look == null || Look.IsSentNew(State.LastSent)) && HasSentMessageFor(Instance, ThreadId))
                 Bits |= QS_SENDMESSAGE;
 
-            if ((WakeMask & QS_PAINT) != 0 && FindDirtyWindow(Instance, 0, ThreadId) != null)
+            if ((WakeMask & QS_PAINT) != 0 && (Look == null || Look.IsPaintNew(Instance.WinHelper.PaintCandidates.Arrivals)) && FindDirtyWindow(Instance, 0, ThreadId) != null)
                 Bits |= QS_PAINT;
 
-            if ((WakeMask & QS_TIMER) != 0 && FindDueTimer(Instance, State, 0, ThreadId) != null)
+            if ((WakeMask & QS_TIMER) != 0 && FindDueTimer(Instance, State, 0, ThreadId, After: Look?.TimerTime ?? long.MinValue) != null)
                 Bits |= QS_TIMER;
 
             return Bits & WakeMask;
+
+            uint NewOf(uint Kinds, ulong Arrival)
+            {
+                if ((Kinds & QS_POSTMESSAGE) != 0)
+                    Kinds |= QS_ALLPOSTMESSAGE;
+                return Look == null ? Kinds : Look.NewOf(Kinds, Arrival);
+            }
         }
 
         private static uint GetMessageWakeBits(uint Message)
@@ -9763,7 +9837,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             return RectContains(MakeRect(Left, Top, (uint)(Width + InsetLeft + InsetRight), (uint)(Height + InsetTop + InsetBottom)), ScreenX, ScreenY);
         }
 
-        private const uint NonClientMouseDelta = WM_MOUSEMOVE - 0x00A0;
+        internal const uint NonClientMouseDelta = WM_MOUSEMOVE - 0x00A0;
 
         private const uint SwpPositionFlags = SwpNoSize | SwpNoMove | SwpNoClientSize | SwpNoClientMove;
 
@@ -9778,6 +9852,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 Window.PendingWindowPosChanged = true;
                 Window.PendingWindowPosFlags = SwpPositionFlags;
                 State.PendingWindowPosChanged.Enqueue(Hwnd);
+                State.LastSent = State.MessageQueue.NoteArrival();
                 Instance.WakeSignal.Bump();
             }
 
@@ -14305,7 +14380,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         {
             uint Filter = Flags >> 16;
             if (Filter == 0)
-                return QS_ALLINPUT;
+                return QS_ALLREAD;
 
             if ((Filter & QS_INPUT) != 0)
                 Filter |= QS_INPUT;

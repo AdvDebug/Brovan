@@ -1448,7 +1448,7 @@ namespace Brovan.Core.Emulation
             }
 
             Win32kQueuePort.TakePackets(this, State);
-            if (!Win32kHelper.TryGetMessage(this, State.GetMessageHwndFilter, State.GetMessageMinMessage, State.GetMessageMaxMessage, Win32kHelper.QS_ALLINPUT, false, Thread.ThreadId, out Win32kMessage Next))
+            if (!Win32kHelper.TryGetMessage(this, State.GetMessageHwndFilter, State.GetMessageMinMessage, State.GetMessageMaxMessage, Win32kHelper.QS_ALLREAD, false, Thread.ThreadId, out Win32kMessage Next))
                 return false;
 
             if (Next.AsksHit || Win32kHelper.IsSentWhenRemoved(this, Next, out _) || !Win32kHelper.IsMessageWritable(this, State.GetMessageMessagePtr)
@@ -1458,7 +1458,7 @@ namespace Brovan.Core.Emulation
                 return true;
             }
 
-            if (!Win32kHelper.TryGetMessage(this, State.GetMessageHwndFilter, State.GetMessageMinMessage, State.GetMessageMaxMessage, Win32kHelper.QS_ALLINPUT, true, Thread.ThreadId, out Win32kMessage Message))
+            if (!Win32kHelper.TryGetMessage(this, State.GetMessageHwndFilter, State.GetMessageMinMessage, State.GetMessageMaxMessage, Win32kHelper.QS_ALLREAD, true, Thread.ThreadId, out Win32kMessage Message))
                 return false;
 
             Win32kHelper.WriteMessage(this, State.GetMessageMessagePtr, Message, State);

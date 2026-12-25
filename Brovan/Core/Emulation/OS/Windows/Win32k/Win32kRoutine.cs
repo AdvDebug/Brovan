@@ -182,7 +182,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             switch (Next.Kind)
             {
                 case RoutineStepKind.Wait:
-                    WaitMask = Next.Message;
+                    WaitMask = Next.Message | QueueLook.CountsSeen;
                     return false;
 
                 case RoutineStepKind.Send:

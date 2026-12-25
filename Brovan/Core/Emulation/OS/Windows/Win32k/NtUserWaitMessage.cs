@@ -33,7 +33,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             }
 
             if (!Thread.WaitActive)
-                return Instance.WinHelper.ParkUntil(Thread, Win32kHelper.GetNextTimerDue(Instance, 0, Thread.ThreadId, 0, 0), false, WindowsWaitKind.WaitMessage);
+                return Instance.WinHelper.ParkUntil(Thread, Win32kHelper.GetMsgWaitDeadline(Instance, Thread.ThreadId, Win32kHelper.QS_ALLINPUT, -1), false, WindowsWaitKind.WaitMessage);
 
             return Instance.WinHelper.ContinueParked(Thread);
         }

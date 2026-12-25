@@ -9,7 +9,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             WindowsThreadState State = WinEmulatedThread.GetState(Thread);
 
             Win32kHelper.DrainHostEvents(Instance);
-            if (Win32kHelper.TryGetMessage(Instance, State.GetMessageHwndFilter, State.GetMessageMinMessage, State.GetMessageMaxMessage, Win32kHelper.QS_ALLINPUT, true, Thread.ThreadId, out Win32kMessage Message))
+            if (Win32kHelper.TryGetMessage(Instance, State.GetMessageHwndFilter, State.GetMessageMinMessage, State.GetMessageMaxMessage, Win32kHelper.QS_ALLREAD, true, Thread.ThreadId, out Win32kMessage Message))
             {
                 ulong MessagePtr = State.GetMessageMessagePtr;
                 Instance.WinHelper.ClearWaitState(Thread);
@@ -73,7 +73,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             if (Win32kHelper.ReceiveNotification(Instance, SyscallRip))
                 return NTSTATUS.STATUS_SUCCESS;
 
-            if (Win32kHelper.TryGetMessage(Instance, HwndFilter, MinMessage, MaxMessage, Win32kHelper.QS_ALLINPUT, true, Thread.ThreadId, out Win32kMessage Message))
+            if (Win32kHelper.TryGetMessage(Instance, HwndFilter, MinMessage, MaxMessage, Win32kHelper.QS_ALLREAD, true, Thread.ThreadId, out Win32kMessage Message))
                 return CompleteRead(Instance, MessagePtr, Message, State);
 
             if (Win32kHelper.TryDeliverWindowPosChanged(Instance, 0, SyscallRip))

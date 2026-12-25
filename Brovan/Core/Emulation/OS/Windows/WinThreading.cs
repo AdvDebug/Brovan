@@ -435,7 +435,9 @@ namespace Brovan.Core.Emulation.OS.Windows
         internal bool TextRoomDoubled;
         internal bool CountsText;
         internal long LastQueueRead;
+        internal Win32k.QueueLook QueueLook;
         internal bool QuitPosted;
+        internal ulong QuitArrival;
         internal uint QuitExitCode;
         public uint RetrySyscallNumber { get; set; }
         internal ulong RetrySyscallStack { get; set; }
