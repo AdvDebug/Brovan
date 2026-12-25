@@ -3840,7 +3840,6 @@ namespace Brovan.Core.Emulation.OS.Windows
         private const string MessageFontFace = "Segoe UI";
         private const int MessageFontWeight = 400;
         private const byte MessageFontCharSet = 1;
-        private const byte MessageFontQuality = 5;
 
         internal const int NonClientMetricsSize = 504;
         internal const int IconMetricsSize = 108;
@@ -8678,7 +8677,9 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return Text;
 
             EnsureDesktopDisplay();
-            Text.Font = CreateHostFont(DescribeMessageFont(Dpi, false, MessageFontQuality));
+            Text.Font = CreateHostFont(new FontDescription(
+                GetSystemFontHeight(Dpi),
+                0, MessageFontWeight, false, false, false, MessageFontCharSet, 0, MessageFontFace, OutPrecision: 0, Quality: 0));
 
             return Text;
         }
@@ -8692,7 +8693,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             ref IntPtr Font = ref EnsureDefaultText(Dpi).MenuFonts[(Bold ? 1 : 0) + (Smooth ? 2 : 0)];
             if (Font == IntPtr.Zero)
-                Font = CreateHostFont(DescribeMessageFont(Dpi, Bold, Smooth ? MessageFontQuality : NotSmoothed));
+                Font = CreateHostFont(DescribeMessageFont(Dpi, Bold, Smooth ? (byte)0 : NotSmoothed));
             return Font;
         }
 
@@ -8700,7 +8701,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         {
             ref ulong Handle = ref EnsureDefaultText(Dpi).MenuFontHandles[Bold ? 1 : 0];
             if (Handle == 0)
-                Handle = Win32kHelper.CreatePublicFont(Emulator, DescribeMessageFont(Dpi, Bold, MessageFontQuality), 0, Stock: false);
+                Handle = Win32kHelper.CreatePublicFont(Emulator, DescribeMessageFont(Dpi, Bold), 0, Stock: false);
             return Handle;
         }
 
@@ -8727,7 +8728,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         private const int BoldFontWeight = 700;
 
-        private FontDescription DescribeMessageFont(uint Dpi, bool Bold, byte Quality) => new(GetSystemFontHeight(Dpi), 0, Bold ? BoldFontWeight : MessageFontWeight, false, false, false,
+        private FontDescription DescribeMessageFont(uint Dpi, bool Bold, byte Quality = 0) => new(GetSystemFontHeight(Dpi), 0, Bold ? BoldFontWeight : MessageFontWeight, false, false, false,
             MessageFontCharSet, 0, MessageFontFace, OutPrecision: 0, Quality: Quality);
 
         public string DefaultFaceName => MessageFontFace;
@@ -8781,8 +8782,9 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         internal static void WriteSystemLogFont(Span<byte> Font, int Height)
         {
+            // NT: a system font drops the precisions and the quality that the registry gives it.
             FontDescription Description = new FontDescription(Height, 0, MessageFontWeight, false, false, false,
-                MessageFontCharSet, 0, MessageFontFace, OutPrecision: 0, Quality: MessageFontQuality);
+                MessageFontCharSet, 0, MessageFontFace, OutPrecision: 0, Quality: 0);
             WriteLogFont(Font, Description, ClipPrecision: 0);
         }
 

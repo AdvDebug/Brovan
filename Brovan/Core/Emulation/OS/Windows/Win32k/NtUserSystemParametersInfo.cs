@@ -1,3 +1,4 @@
+using System.Buffers.Binary;
 using System.Runtime.InteropServices;
 using Brovan.Core.Emulation.OS.SharedHelpers;
 using static Brovan.Core.Helpers.BinaryHelpers;
@@ -12,7 +13,9 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         private const uint SpiGetScreenSaveActive = 0x0010;
         private const uint SpiSetScreenSaveActive = 0x0011;
         private const uint SpiGetKeyboardDelay = 0x0016;
-        private const uint SpiGetNonClientMetrics = 0x0029;
+        internal const uint SpiGetIconTitleLogFont = 0x001F;
+        internal const uint SpiGetNonClientMetrics = 0x0029;
+        internal const uint SpiGetIconMetrics = 0x002D;
         private const uint NonClientMetricsSizeWithoutPadding = 500;
         private const uint SpiGetWorkArea = 0x0030;
         private const uint SpiGetHighContrast = 0x0042;
@@ -193,6 +196,33 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                         Instance.SetLastWinError(Win32kHelper.ERROR_NOACCESS);
                         break;
                     }
+
+                    Instance.SetRawSyscallReturn(1);
+                    return NTSTATUS.STATUS_SUCCESS;
+                }
+
+                case SpiGetIconTitleLogFont:
+                case SpiGetIconMetrics:
+                {
+                    // NT: neither uiParam nor cbSize is checked.
+                    Span<byte> Icon = stackalloc byte[WinSysHelper.IconMetricsSize];
+                    Icon = Icon.Slice(0, Action == SpiGetIconMetrics ? WinSysHelper.IconMetricsSize : WinSysHelper.LogFontSize);
+                    if (!Win32kHelper.IsWritableParameter(Instance, ParameterPtr, (uint)Icon.Length))
+                        return Win32kHelper.FailWithError(Instance, Win32kHelper.ERROR_NOACCESS);
+
+                    uint Dpi = Win32kDpi.GetDpi(Win32kDpi.GetThreadContext(Instance));
+                    if (Action == SpiGetIconMetrics)
+                    {
+                        BinaryPrimitives.WriteInt32LittleEndian(Icon, WinSysHelper.IconMetricsSize);
+                        Instance.WinHelper.WriteIconMetrics(Icon, Dpi);
+                    }
+                    else
+                    {
+                        WinSysHelper.WriteSystemLogFont(Icon, Instance.WinHelper.GetSystemFontHeight(Dpi));
+                    }
+
+                    if (!Instance.WriteMemory(ParameterPtr, Icon))
+                        return Win32kHelper.FailWithError(Instance, Win32kHelper.ERROR_NOACCESS);
 
                     Instance.SetRawSyscallReturn(1);
                     return NTSTATUS.STATUS_SUCCESS;

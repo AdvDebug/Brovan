@@ -1,14 +1,11 @@
 using System.Buffers.Binary;
+using static Brovan.Core.Emulation.OS.Windows.Win32k.NtUserSystemParametersInfo;
 using static Brovan.Core.Helpers.BinaryHelpers;
 
 namespace Brovan.Core.Emulation.OS.Windows.Win32k
 {
     internal class NtUserSystemParametersInfoForDpi : IWinSyscall
     {
-        private const uint SpiGetIconTitleLogFont = 0x001F;
-        private const uint SpiGetNonClientMetrics = 0x0029;
-        private const uint SpiGetIconMetrics = 0x002D;
-
         public NTSTATUS Handle(BinaryEmulator Instance)
         {
             uint Action = Instance.WinHelper.GetArg32(0);
@@ -27,9 +24,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             if (Dpi == 0 || ParameterPtr == 0 || Expected == 0 || Size != (uint)Expected)
                 return Win32kHelper.FailWithError(Instance, Win32kHelper.ERROR_INVALID_PARAMETER);
 
-            // NT requires 4-byte alignment only for native x64 callers.
-            if ((Instance.WinHelper.PointerSize == 8 && (ParameterPtr & 3) != 0)
-                || Instance.WinHelper.ProbeForWrite(ParameterPtr, Size) != NTSTATUS.STATUS_SUCCESS)
+            if (!Win32kHelper.IsWritableParameter(Instance, ParameterPtr, Size))
                 return Win32kHelper.FailWithError(Instance, Win32kHelper.ERROR_NOACCESS);
 
             Span<byte> Buffer = stackalloc byte[WinSysHelper.NonClientMetricsSize];

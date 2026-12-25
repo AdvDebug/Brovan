@@ -640,6 +640,12 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             return NTSTATUS.STATUS_SUCCESS;
         }
 
+        // NT wants the alignment only from an x64 caller.
+        internal static bool IsWritableParameter(BinaryEmulator Instance, ulong Address, uint Length)
+        {
+            return (Instance.WinHelper.PointerSize != 8 || (Address & 3) == 0) && Instance.WinHelper.ProbeForWrite(Address, Length) == NTSTATUS.STATUS_SUCCESS;
+        }
+
         // For a call that answers a handle or a BOOL and takes its error from a status.
         internal static NTSTATUS FailWithStatus(BinaryEmulator Instance, NTSTATUS Status)
         {
