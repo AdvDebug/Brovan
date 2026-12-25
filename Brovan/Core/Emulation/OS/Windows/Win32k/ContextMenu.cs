@@ -22,24 +22,32 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                     return true;
 
                 case WM_NCRBUTTONDOWN:
-                    if (!IsMenuPart(Win32kHelper.FindNCHit(Instance, Window, X, Y)) || !IsActive(Instance, Window))
+                    if (!OpensMenu(Instance, Window, Win32kHelper.FindNCHit(Instance, Window, X, Y)))
                         return false;
 
                     Status = Win32kRoutine.Start(Instance, Routine => AskOnRelease(Instance, Routine, Window));
                     return true;
 
-                case Win32kHelper.WM_CONTEXTMENU when Win32kHelper.IsChild(Window):
-                    ulong Parent = Window.ParentHwnd;
-                    Status = Win32kRoutine.Start(Instance, _ => Send(Parent, Window.Hwnd, LParam));
-                    return true;
-
                 case Win32kHelper.WM_CONTEXTMENU:
                     uint Hit = Win32kHelper.FindNCHit(Instance, Window, X, Y);
-                    if (!IsMenuPart(Hit) || !IsActive(Instance, Window))
+                    if (!IsScrollBar(Hit) && Win32kHelper.IsChild(Window))
+                    {
+                        ulong Parent = Window.ParentHwnd;
+                        Status = Win32kRoutine.Start(Instance, _ => Send(Parent, Window.Hwnd, LParam));
+                        return true;
+                    }
+
+                    if (!OpensMenu(Instance, Window, Hit))
                         return false;
 
                     if (Instance.WinHelper.BeginClientPfnFetch())
                         return true;
+
+                    if (IsScrollBar(Hit))
+                    {
+                        Status = Win32kRoutine.Start(Instance, Routine => ScrollBarTrack.RunMenu(Instance, Routine, Window, Hit == Win32kHelper.HtVScroll, X, Y));
+                        return true;
+                    }
 
                     uint Default = Hit == Win32kHelper.HtSysMenu ? Win32kHelper.ScClose : Window.Minimized || Window.Maximized ? Win32kHelper.ScRestore : Win32kHelper.ScMaximize;
                     Status = Win32kRoutine.Start(Instance, Routine => MenuLoop.TrackSystemMenu(Instance, Routine, Window, Default, X, Y));
@@ -86,9 +94,12 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 yield return RoutineStep.Send(Window.Hwnd, Win32kHelper.WM_CONTEXTMENU, Window.Hwnd, ToLParam(X, Y));
         }
 
-        private static bool IsMenuPart(uint Hit) => Hit is Win32kHelper.HtCaption or Win32kHelper.HtSysMenu;
+        private static bool IsMenuPart(uint Hit) => Hit is Win32kHelper.HtCaption or Win32kHelper.HtSysMenu || IsScrollBar(Hit);
 
-        private static bool IsActive(BinaryEmulator Instance, WinWindow Window) => Instance.WinHelper.ActiveWindow == Window.Hwnd;
+        private static bool IsScrollBar(uint Hit) => Hit is Win32kHelper.HtVScroll or Win32kHelper.HtHScroll;
+
+        private static bool OpensMenu(BinaryEmulator Instance, WinWindow Window, uint Hit)
+            => IsMenuPart(Hit) && Instance.WinHelper.ActiveWindow == (IsScrollBar(Hit) ? Win32kHelper.GetTopLevelWindow(Instance, Window) : Window)?.Hwnd;
 
         private static ulong ToLParam(int X, int Y) => (ulong)(int)HostEventQueue.MakeLParam(X, Y);
     }

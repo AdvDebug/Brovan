@@ -377,6 +377,16 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             R.ReturnValue = 0;
         }
 
+        internal static IEnumerator<RoutineStep> TrackCommand(BinaryEmulator Instance, Win32kRoutine R, WinWindow Window, WinMenu Menu, int X, int Y)
+        {
+            const uint Flags = TpmReturnCommand | TpmNoNotify | TpmRightButton;
+
+            WindowsThreadState State = WinEmulatedThread.GetState(Instance.CurrentThread);
+            R.ReturnValue = 0;
+            if (State.MenuLoop == null)
+                yield return RoutineStep.Call(OpenPopup(Instance, State, Window, Menu, Flags).RunPopup(R, State, Flags, X, Y, null));
+        }
+
         private static MenuLoop OpenPopup(BinaryEmulator Instance, WindowsThreadState State, WinWindow Window, WinMenu Menu, uint Flags)
         {
             MenuLoop Loop = new MenuLoop(Instance, Window, State.MenuLoop)

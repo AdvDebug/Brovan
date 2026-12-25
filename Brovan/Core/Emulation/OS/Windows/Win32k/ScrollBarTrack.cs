@@ -22,6 +22,8 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         internal const uint ScVScroll = 0xF070;
         internal const uint ScHScroll = 0xF080;
 
+        private enum Start { Press, Jump, FromMenu }
+
         private readonly BinaryEmulator Instance;
         private readonly WindowsThreadState State;
         private readonly WinWindow Window;
@@ -105,8 +107,37 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             // NT takes the bar from the hit in the low bits.
             ScrollBarTrack Track = new ScrollBarTrack(Instance, State, Window, (Command & 1) != 0);
             (int X, int Y) = Track.ToWindow((short)LParam, (short)(LParam >> 16));
-            bool Jumps = (Win32kHelper.GetKeyState(Instance, Win32kHelper.VkShift) & 0x8000) != 0;
-            yield return RoutineStep.Call(Track.Run(R, X, Y, Jumps));
+            bool Shift = (Win32kHelper.GetKeyState(Instance, Win32kHelper.VkShift) & 0x8000) != 0;
+            yield return RoutineStep.Call(Track.Run(R, X, Y, Shift ? Start.Jump : Start.Press));
+        }
+
+        // NT: xxxDoScrollMenu. The low byte of a command is the scroll code.
+        internal static IEnumerator<RoutineStep> RunMenu(BinaryEmulator Instance, Win32kRoutine R, WinWindow Window, bool Vertical, int X, int Y)
+        {
+            if (ScrollBar.GetDisabledArrows(Window, Vertical) == ScrollBar.DisableBoth)
+                yield break;
+
+            yield return RoutineStep.Do(E => Win32kMenu.BeginLoadScrollMenu(E, Vertical));
+            if (Window.Destroyed || Win32kMenu.GetScrollMenu(Instance, Vertical) is not { } Menu)
+                yield break;
+
+            yield return RoutineStep.Call(MenuLoop.TrackCommand(Instance, R, Window, Menu, X, Y));
+            uint Command = (uint)R.ReturnValue;
+            R.ReturnValue = 0;
+            if (Command == 0 || Window.Destroyed)
+                yield break;
+
+            ScrollBarTrack Track = new ScrollBarTrack(Instance, WinEmulatedThread.GetState(Instance.CurrentThread), Window, Vertical);
+            if ((byte)Command == ScrollBar.ThumbPosition)
+            {
+                (X, Y) = Track.ToWindow(X, Y);
+                yield return RoutineStep.Call(Track.Run(R, X, Y, Start.FromMenu));
+                yield break;
+            }
+
+            yield return Track.Scroll((byte)Command, 0);
+            if (!Window.Destroyed)
+                yield return Track.Scroll(ScrollBar.EndScroll, 0);
         }
 
         private (int X, int Y) ToWindow(int ScreenX, int ScreenY)
@@ -115,9 +146,9 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             return ((Window.ExStyle & Win32kHelper.WindowExStyleLayoutRtl) != 0 ? Rect.Right - ScreenX : ScreenX - Rect.Left, ScreenY - Rect.Top);
         }
 
-        private IEnumerator<RoutineStep> Run(Win32kRoutine R, int X, int Y, bool Jumps)
+        private IEnumerator<RoutineStep> Run(Win32kRoutine R, int X, int Y, Start How)
         {
-            if (State.ScrollTrack != null || !TryPress(Vertical ? Y : X, Jumps))
+            if (State.ScrollTrack != null || !TryPress(Vertical ? Y : X, How))
                 yield break;
 
             State.ScrollTrack = this;
@@ -133,7 +164,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                     if (!Runs)
                         yield break;
 
-                    if (Jumps)
+                    if (How != Start.Press)
                         Grip = -(Layout.Thumb / 2);
                 }
 
@@ -206,7 +237,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         }
 
         // NT: xxxSBTrackInit up to its loop.
-        private bool TryPress(int Pixel, bool Jumps)
+        private bool TryPress(int Pixel, Start How)
         {
             uint Disabled = ScrollBar.GetDisabledArrows(Window, Vertical);
             if (Disabled == ScrollBar.DisableBoth)
@@ -221,7 +252,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             if ((Part == ScrollBar.LineUp && (Disabled & ScrollBar.DisableUp) != 0) || (Part == ScrollBar.LineDown && (Disabled & ScrollBar.DisableDown) != 0))
                 return false;
 
-            if (Part >= ScrollBar.PageUp && Jumps)
+            if (How == Start.FromMenu || How == Start.Jump && Part >= ScrollBar.PageUp)
                 Part = ScrollBar.ThumbPosition;
 
             HoldsThumb = Part == ScrollBar.ThumbPosition;

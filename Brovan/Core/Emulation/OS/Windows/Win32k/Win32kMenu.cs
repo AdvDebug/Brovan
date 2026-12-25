@@ -185,6 +185,10 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
             // What the current syscall changed. MenuLoop.Answer empties it.
             public readonly List<MenuPopup> ChangedPopups = new();
+
+            // NT keeps them in the desktop.
+            public WinMenu VerticalScrollMenu;
+            public WinMenu HorizontalScrollMenu;
         }
 
         private static readonly ConditionalWeakTable<BinaryEmulator, MenuState> States = new();
@@ -1709,6 +1713,8 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         private const int LoadMenuMessageSize64 = 0x40;
         private const int LoadMenuMessageSize32 = 0x24;
         private const uint SystemMenuResource = 16;
+        private const uint HorizontalScrollMenuResource = 64;
+        private const uint VerticalScrollMenuResource = 80;
         internal const uint MnsCheckOrBitmap = 0x04000000;
         internal const uint MnsNotifyByPos = 0x08000000;
         internal const uint MnsNoCheck = 0x80000000;
@@ -1748,6 +1754,18 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             Result = SystemSubMenu(Instance, Window);
             return false;
         }
+
+        // NT: xxxGetScrollMenu.
+        internal static WinMenu GetScrollMenu(BinaryEmulator Instance, bool Vertical)
+        {
+            MenuState State = GetState(Instance);
+            WinMenu Menu = Vertical ? State.VerticalScrollMenu : State.HorizontalScrollMenu;
+            return Menu is { Freed: false, Items: [{ SubMenu: { } SubMenu }, ..] } ? SubMenu : null;
+        }
+
+        internal static bool BeginLoadScrollMenu(BinaryEmulator Instance, bool Vertical)
+            => GetScrollMenu(Instance, Vertical) == null
+                && BeginClientLoadMenu(Instance, 0, Vertical ? VerticalScrollMenuResource : HorizontalScrollMenuResource, new ScrollMenuLoad(Vertical));
 
         // NT: xxxSetSysMenu. A window with no system menu of its own shares one, which is set up again before each use.
         internal static void UpdateSystemMenu(BinaryEmulator Instance, WinWindow Window)
@@ -2067,6 +2085,20 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             Menu.BlockBytes = 0;
             Menu.ItemCapacity = 0;
             Menu.StringUsed = 0;
+        }
+
+        private sealed class ScrollMenuLoad(bool Vertical) : WinCallbackContinuation
+        {
+            internal override bool Resume(BinaryEmulator Emulator, ref ulong Value)
+            {
+                MenuState State = GetState(Emulator);
+                WinMenu Menu = Get(Emulator, Value);
+                if (Vertical)
+                    State.VerticalScrollMenu = Menu;
+                else
+                    State.HorizontalScrollMenu = Menu;
+                return false;
+            }
         }
 
         private sealed class SystemMenuLoad : WinCallbackContinuation
