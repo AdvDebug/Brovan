@@ -2349,7 +2349,8 @@ namespace Brovan.Core.Emulation
                 else if (IsFree(PreferredBase))
                     BaseAddress = PreferredBase;
                 else
-                    BaseAddress = GetSuitableBaseAddress(ImageSize, WinSysHelper.AllocationGranularity);
+                    BaseAddress = GetSuitableBaseAddress(ImageSize, WinSysHelper.AllocationGranularity,
+                        Library.Architecture == BinaryArchitecture.x64 ? WinSysHelper.LowestImage64 : this.BaseAddress);
 
                 if (BaseAddress == 0)
                 {

@@ -231,6 +231,9 @@ namespace Brovan.Core.Emulation.OS.Windows
         internal const ulong IntInstructionLength = 2;
 
         internal const ulong AllocationGranularity = 0x10000;
+        // NT relocates no DLL of a 64-bit process below 4 GB, and the system DLLs are at one address in all processes.
+        internal const ulong LowestImage64 = 0x100000000;
+        internal const ulong LowestPrivate64 = 0x200000000;
 
         public ulong GetSyscallRip()
         {

@@ -319,7 +319,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 ulong Highest = Math.Min(Instance.MaxAddress, Requirements.Highest);
                 ulong Lowest = Requirements.Lowest != 0
                     ? Requirements.Lowest
-                    : Requirements.Limited || Instance.WinHelper.PointerSize != 8 ? LowSearchStart : 0x0000000100000000UL;
+                    : Requirements.Limited || Instance.WinHelper.PointerSize != 8 ? LowSearchStart : WinSysHelper.LowestPrivate64;
                 ulong Alignment = Math.Max(Requirements.Alignment, WinSysHelper.AllocationGranularity);
 
                 // HighestEndingAddress is inclusive, the search end is not.

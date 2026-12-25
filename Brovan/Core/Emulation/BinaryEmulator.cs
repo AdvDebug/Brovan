@@ -2433,10 +2433,10 @@ namespace Brovan.Core.Emulation
                 _freedmemory.RemoveRange(firstTouch + 1, lastTouch - firstTouch - 1);
         }
 
-        public ulong GetSuitableBaseAddress(ulong Size, ulong Alignment)
+        public ulong GetSuitableBaseAddress(ulong Size, ulong Alignment, ulong Lowest)
         {
             ulong AlignedSize = AlignToPageSize(Size);
-            ulong SearchFrom = BaseAddress;
+            ulong SearchFrom = Lowest;
 
             while (TryFindFreeBaseAddress(AlignedSize, Alignment, SearchFrom, MaxAddress, out ulong Candidate))
             {
