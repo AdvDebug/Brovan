@@ -526,6 +526,9 @@ namespace Brovan.Core.Emulation.OS.Windows
             this.Ansi = Ansi;
         }
 
+        // False when nothing is left to send. The procedure then does not run.
+        internal virtual bool TryPrepare(BinaryEmulator Emulator) => true;
+
         // A terminated sender keeps its stack until this runs.
         internal void EndDelivery(BinaryEmulator Emulator, ulong Value, bool ReceiverDied = false)
         {

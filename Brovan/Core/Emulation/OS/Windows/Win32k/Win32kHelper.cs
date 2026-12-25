@@ -1756,6 +1756,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             if (Previous != null || Hwnd != 0)
                 SetCaptureWindow(Instance, State, Hwnd);
 
+            State.Track.CoolItem(Instance);
             State.Track.Settle(Instance);
 
             if (Previous is { WndProc: not 0 })
@@ -7309,6 +7310,12 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             uint ThreadId = Instance.CurrentThread?.ThreadId ?? 0;
             bool FromOtherThread = Entry.Reply != null ? Entry.Reply.Sender?.ThreadId != ThreadId : Entry.Sender != 0 && Entry.Sender != ThreadId;
             WindowProcCaller Caller = FromOtherThread ? WindowProcCaller.SendOfOtherThread : WindowProcCaller.Send;
+            if (Entry.Reply?.TryPrepare(Instance) == false)
+            {
+                Entry.Reply.EndDelivery(Instance, 0);
+                return false;
+            }
+
             if (Entry.Reply is { Data: not null })
             {
                 if (InvokeWindowProcWithData(Instance, Window, Notification.Message, Notification.WParam, Entry.Reply, Caller, SyscallRetryRip, Result))
@@ -9205,10 +9212,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             if (Win32kRawInput.DeliverHostEvent(Instance, Root, Message, WParam, LParam))
             {
                 if (!Event.Outside && TryRouteNonClient(Instance, State, Root, Message, WParam, LParam, in Event))
-                {
-                    State.Track.PointerLeft(Instance, Root);
                     return;
-                }
 
                 (int X, int Y) = IsWheel(Message) ? HostPointOnScreen(Instance, Root, in Event) : (State.CursorScreenX, State.CursorScreenY);
                 ulong Target = ResolveInputTarget(Instance, Root, Message, X, Y, ref LParam);
@@ -9295,6 +9299,8 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 || Message == WM_MOUSEMOVE && (GetMouseKeys(Instance) & MouseButtonKeys) != 0;
             if (IsServedFramePart(Hit, Message) || Drags)
                 PostInput(Instance, State, Root, Message, WParam, LParam, Event with { Outside = true }, false);
+            else
+                State.Track.PointerLeft(Instance, Root);
 
             return true;
         }

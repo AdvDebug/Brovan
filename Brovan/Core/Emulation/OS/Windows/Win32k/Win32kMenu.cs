@@ -112,6 +112,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         private const uint MftRightJustify = 0x4000;
         internal const uint MfsDefault = 0x1000;
         internal const uint MfsHilite = 0x0080;
+        internal const uint MfsHotTrack = 0x0100;
         internal const uint MfsChecked = 0x0008;
         internal const uint MfsDisabledGrayed = 0x0003;
         internal const uint MfByPosition = 0x0400;
@@ -1099,6 +1100,32 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             }
         }
 
+        internal static int FindBarItem(BinaryEmulator Instance, ulong Hwnd, int ScreenX, int ScreenY)
+        {
+            const ulong TracksHotItems = 0x80000080;
+            return (Win32kHelper.GetUserPreferencesMask(Instance) & TracksHotItems) == TracksHotItems
+                && Instance.WinHelper.GetWindow(Hwnd) is { } Window && GetBar(Window) is { Freed: false } Menu
+                ? HitTest(Instance, Window, Menu, ScreenX, ScreenY)
+                : -1;
+        }
+
+        // NT: xxxHotTrackMenu.
+        internal static bool HotTrackItem(BinaryEmulator Instance, ulong Hwnd, int Index, bool On)
+        {
+            if (Instance.WinHelper.GetWindow(Hwnd) is not { } Window || GetBar(Window) is not { Freed: false } Menu || (uint)Index >= (uint)Menu.Items.Count)
+                return false;
+
+            WinMenuItem Item = Menu.Items[Index];
+            if (On && (Item.State & 1) != 0)
+                return false;
+
+            Item.State = On ? Item.State | MfsHotTrack : Item.State & ~MfsHotTrack;
+            PublishItem(Instance, Menu, Index);
+            if (Window.Visible)
+                MenuDrawing.DrawItemWhileReading(Instance, Window, Menu, Item);
+            return true;
+        }
+
         // NT: xxxHiliteMenuItem and xxxMNInvertItem.
         internal static IEnumerator<RoutineStep> HiliteItem(BinaryEmulator Instance, Win32kRoutine Routine, WinWindow Window, WinMenu Menu, int Index, bool On)
         {
@@ -1213,6 +1240,8 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
         // NT: MNDrawHilite.
         internal static bool IsHilited(WinMenuItem Item) => (Item.State & MfsHilite) != 0 && !IsSystemBitmapOnly(Item);
+
+        internal static bool IsLit(WinMenuItem Item) => IsHilited(Item) || (Item.State & MfsHotTrack) != 0;
 
         internal static bool IsMeasuredByOwner(WinMenuItem Item) => (Item.Type & MftOwnerDraw) != 0 || Item.ItemBitmap == HbmMenuCallback;
 

@@ -30,6 +30,9 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         private int LastX;
         private int LastY;
 
+        // The item of the menu bar of Hwnd that shows the pointer over it, or -1.
+        private int HotItem = -1;
+
         // The host window the pointer was last in, and whether it left that one after input nobody has read yet.
         private ulong HostWindow;
         private bool Left;
@@ -83,8 +86,15 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         // NT: xxxTrackMouseMove, for each mouse message a thread reads.
         internal void MessageRead(BinaryEmulator Instance, in Win32kMessage Message, uint MessageHit, bool Moves)
         {
+            int Item = MessageHit == Win32kHelper.HtMenu && Moves ? Win32kMenu.FindBarItem(Instance, Message.Hwnd, Message.X, Message.Y) : -1;
+            if (Message.Hwnd != Hwnd || Item != HotItem)
+                CoolItem(Instance);
+
             if (Message.Hwnd != Hwnd || (MessageHit == Win32kHelper.HtClient) != InClient)
                 Leave(Instance);
+
+            if (Item >= 0 && HotItem < 0 && Win32kMenu.HotTrackItem(Instance, Message.Hwnd, Item, true))
+                HotItem = Item;
 
             Hwnd = Message.Hwnd;
             Hit = MessageHit;
@@ -124,11 +134,23 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             Hwnd = 0;
         }
 
+        // NT: xxxCapture ends the tracking of the menu bar.
+        internal void CoolItem(BinaryEmulator Instance)
+        {
+            if (HotItem < 0)
+                return;
+
+            int Item = HotItem;
+            HotItem = -1;
+            Win32kMenu.HotTrackItem(Instance, Hwnd, Item, false);
+        }
+
         internal void Forget(BinaryEmulator Instance, ulong Window)
         {
             if (Window != Hwnd)
                 return;
 
+            HotItem = -1;
             EndHover(Instance);
             Leaves = false;
             Hwnd = 0;
@@ -160,6 +182,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
         private void Leave(BinaryEmulator Instance)
         {
+            CoolItem(Instance);
             EndHover(Instance);
             if (!Leaves)
                 return;

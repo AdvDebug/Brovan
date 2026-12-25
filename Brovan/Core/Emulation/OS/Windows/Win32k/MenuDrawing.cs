@@ -22,6 +22,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         private const uint StateSelected = 0x01;
         private const uint StateGrayed = 0x06;
         private const uint StateDefault = 0x20;
+        private const uint StateHotLight = 0x40;
         private const uint StateInactive = 0x80;
         private const uint StateNoAccelerator = 0x100;
         private const uint GrayedBlend = 0x01660000;
@@ -76,6 +77,63 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
             if (OwnerDrawn && !Canvas.Bar && Item.SubMenu != null && Menu.Items.Contains(Item))
                 DrawSubMenuArrow(Instance, Canvas, Rect, Color(Instance, Win32kHelper.COLOR_MENUTEXT));
+        }
+
+        // For a change that no syscall of the program waits for. The program draws its item when the thread reads its queue.
+        internal static void DrawItemWhileReading(BinaryEmulator Instance, WinWindow Window, WinMenu Menu, WinMenuItem Item)
+        {
+            if (Win32kMenu.IsMeasuredByOwner(Item))
+                Win32kHelper.QueueSend(Instance, Window.Hwnd, WM_DRAWITEM, 0, 0, new QueuedDraw(Instance.CurrentThread, Window.Hwnd, Menu, Item));
+
+            if ((Item.Type & (Win32kMenu.MftOwnerDraw | Win32kMenu.MftSeparator)) != 0)
+                return;
+
+            ulong Hdc = Win32kHelper.CreateDeviceContext(Instance, Window.Hwnd, true);
+            if (Hdc == 0)
+                return;
+
+            DrawPlainItem(Instance, Menu, Item, Win32kMenu.GetBarCanvas(Instance, Window, Hdc), Item.Y, false);
+            Win32kHelper.ReleaseDeviceContext(Instance, Hdc);
+        }
+
+        private sealed class QueuedDraw : WinSentMessageReply
+        {
+            private readonly WinMenu Menu;
+            private readonly WinMenuItem Item;
+            private MenuCanvas Canvas;
+            private OwnerDraw Draw;
+
+            internal QueuedDraw(EmulatedThread Thread, ulong Hwnd, WinMenu Menu, WinMenuItem Item) : base(Thread, 0, Hwnd, WM_DRAWITEM, false)
+            {
+                this.Menu = Menu;
+                this.Item = Item;
+            }
+
+            // The program can take the item away before it reads.
+            internal override bool TryPrepare(BinaryEmulator Instance)
+            {
+                if (Instance.WinHelper.GetWindow(Hwnd) is not { Visible: true } Window || Win32kMenu.GetBar(Window) != Menu || Menu.Freed || !Menu.Items.Contains(Item))
+                    return false;
+
+                ulong Hdc = Win32kHelper.CreateDeviceContext(Instance, Hwnd, true);
+                if (Hdc == 0)
+                    return false;
+
+                Canvas = Win32kMenu.GetBarCanvas(Instance, Window, Hdc);
+                GdiClipRect Rect = new() { Left = Item.X, Top = Item.Y, Right = Item.X + Item.Width, Bottom = Item.Y + Item.Height };
+                Draw = BeginOwnerDraw(Instance, Menu, Item, Canvas, Rect, false);
+                Data = Draw.Data;
+                return true;
+            }
+
+            protected override void Answer(BinaryEmulator Instance)
+            {
+                if (Canvas.Hdc == 0)
+                    return;
+
+                EndOwnerDraw(Instance, Canvas, Draw);
+                Win32kHelper.ReleaseDeviceContext(Instance, Canvas.Hdc);
+            }
         }
 
         // Data is the DRAWITEMSTRUCT. Hdc is not the DC of the menu for an item that is drawn in one colour.
@@ -159,27 +217,27 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         private static bool IsDimmed(WinMenuItem Item, in MenuCanvas Canvas) => (IsGrayed(Item) || Canvas.Inactive) && !Win32kMenu.IsSystemBitmapOnly(Item);
 
         private static uint GetItemBackground(BinaryEmulator Instance, WinMenu Menu, WinMenuItem Item, in MenuCanvas Canvas)
-            => Win32kMenu.IsHilited(Item) ? Color(Instance, Win32kHelper.COLOR_MENUHILIGHT) : Win32kMenu.GetBackground(Instance, Menu, Canvas.Bar);
+            => Win32kMenu.IsLit(Item) ? Color(Instance, Win32kHelper.COLOR_MENUHILIGHT) : Win32kMenu.GetBackground(Instance, Menu, Canvas.Bar);
 
         // NT draws such an item in a bitmap of one bit first.
         private static bool IsOneColor(BinaryEmulator Instance, WinMenu Menu, WinMenuItem Item, in MenuCanvas Canvas)
-            => IsDimmed(Item, Canvas) && !Win32kMenu.IsHilited(Item) && GetItemBackground(Instance, Menu, Item, Canvas) == Color(Instance, Win32kHelper.COLOR_BTNFACE);
+            => IsDimmed(Item, Canvas) && !Win32kMenu.IsLit(Item) && GetItemBackground(Instance, Menu, Item, Canvas) == Color(Instance, Win32kHelper.COLOR_BTNFACE);
 
         private static uint GetTextColor(BinaryEmulator Instance, WinMenu Menu, WinMenuItem Item, in MenuCanvas Canvas)
             => Color(Instance, IsOneColor(Instance, Menu, Item, Canvas) ? Win32kHelper.COLOR_BTNSHADOW
                 : IsDimmed(Item, Canvas) ? Win32kHelper.COLOR_GRAYTEXT
-                : Win32kMenu.IsHilited(Item) ? Win32kHelper.COLOR_HIGHLIGHTTEXT
+                : Win32kMenu.IsLit(Item) ? Win32kHelper.COLOR_HIGHLIGHTTEXT
                 : Win32kHelper.COLOR_MENUTEXT);
 
         internal static void DrawPlainItem(BinaryEmulator Instance, WinMenu Menu, WinMenuItem Item, in MenuCanvas Canvas, int ItemTop, bool Selecting)
         {
             bool Bar = Canvas.Bar;
             GdiClipRect Rect = new() { Left = Item.X, Top = ItemTop, Right = Item.X + Item.Width, Bottom = ItemTop + Item.Height };
-            bool Hilited = Win32kMenu.IsHilited(Item);
+            bool Lit = Win32kMenu.IsLit(Item);
             uint Back = GetItemBackground(Instance, Menu, Item, Canvas);
-            if (Hilited || Bar || Selecting)
+            if (Lit || Bar || Selecting)
                 Fill(Instance, Canvas.Hdc, Rect.Left, Rect.Top, Item.Width, Item.Height, Back);
-            if (Hilited)
+            if (Lit)
                 Outline(Instance, Canvas.Hdc, Rect, Color(Instance, Win32kHelper.COLOR_HIGHLIGHT));
 
             bool OneColor = IsOneColor(Instance, Menu, Item, Canvas);
@@ -195,7 +253,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         {
             bool Wide = Instance.WinHelper.PointerSize == 8;
             uint PointerSize = Wide ? 8u : 4u;
-            uint State = (Win32kMenu.IsHilited(Item) ? StateSelected : 0) | ((Item.State & 1) != 0 ? StateGrayed : 0)
+            uint State = (Win32kMenu.IsHilited(Item) ? StateSelected : 0) | ((Item.State & Win32kMenu.MfsHotTrack) != 0 ? StateHotLight : 0) | ((Item.State & 1) != 0 ? StateGrayed : 0)
                 | (Item.State & Win32kMenu.MfsChecked) | ((Item.State & Win32kMenu.MfsDefault) != 0 ? StateDefault : 0)
                 | (Canvas.Inactive ? StateInactive : 0) | (Canvas.Underlines ? 0 : StateNoAccelerator);
             byte[] Data = new byte[Wide ? 64 : 48];
