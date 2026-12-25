@@ -61,7 +61,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             if (OutBuffer == 0)
             {
                 // NT: a DIB section says the size of a BITMAP here too (GreExtGetObjectW).
-                Instance.SetLastWinError(0);
+                Win32kHelper.SetLastGdiError(Instance, 0);
                 Instance.SetRawSyscallReturn((ulong)(IsBitmap ? BitmapSize : Size));
                 return NTSTATUS.STATUS_SUCCESS;
             }
@@ -83,7 +83,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             else
                 WritePenBrush(Buffer, PenBrush);
 
-            Instance.SetLastWinError(0);
+            Win32kHelper.SetLastGdiError(Instance, 0);
             Instance.SetRawSyscallReturn(Copied == 0 || Instance.WriteMemory(OutBuffer, Buffer.Slice(0, Copied)) ? (ulong)Size : 0ul);
             return NTSTATUS.STATUS_SUCCESS;
         }
@@ -111,7 +111,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
         private static NTSTATUS Fail(BinaryEmulator Instance)
         {
-            Instance.SetLastWinError(Win32kHelper.ERROR_INVALID_PARAMETER);
+            Win32kHelper.SetLastGdiError(Instance, Win32kHelper.ERROR_INVALID_PARAMETER);
             Instance.SetRawSyscallReturn(0);
             return NTSTATUS.STATUS_SUCCESS;
         }

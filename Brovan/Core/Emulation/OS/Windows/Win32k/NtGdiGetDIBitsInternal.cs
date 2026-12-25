@@ -82,7 +82,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             int Stride = Win32kHelper.GetBitmapStride(Header.Width, 1, Header.BitsPerPixel, true);
             if (Header.Width <= 0 || Header.Height == 0 || Header.Height == int.MinValue || Stride == 0)
             {
-                Instance.SetLastWinError(Win32kHelper.ERROR_INVALID_PARAMETER);
+                Win32kHelper.SetLastGdiError(Instance, Win32kHelper.ERROR_INVALID_PARAMETER);
                 return 0;
             }
 

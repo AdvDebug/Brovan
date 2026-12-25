@@ -30,7 +30,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             }
 
             if (!Win32kHelper.TryReadDibHeader(Instance, HeaderAddress, out Win32kHelper.DibHeader Header) || Header.Width <= 0 || Header.Rows <= 0)
-                return Win32kHelper.FailWithError(Instance, Win32kHelper.ERROR_INVALID_PARAMETER);
+                return Win32kHelper.FailGdiCall(Instance, Win32kHelper.ERROR_INVALID_PARAMETER);
 
             int Rows = Header.Rows;
             bool Copy = Rop == Win32kHelper.SrcCopyRop;
@@ -41,7 +41,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             {
                 uint Scans = (uint)Math.Min(SourceHeight, Rows);
                 if (!Win32kHelper.TrySetDibBitsToDevice(Instance, Hdc, DestX, DestY, DestWidth, DestHeight, 0, 0, 0, Scans, BitsAddress, Header, Usage, out bool Waits))
-                    return Win32kHelper.FailWithError(Instance, Win32kHelper.ERROR_INVALID_PARAMETER);
+                    return Win32kHelper.FailGdiCall(Instance, Win32kHelper.ERROR_INVALID_PARAMETER);
 
                 if (Waits)
                     return NTSTATUS.STATUS_PENDING;
@@ -69,7 +69,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 || !Win32kHelper.TryDrawDibRect(Instance, Hdc, BitsAddress, Header, Usage, Rows, DestX, DestY, DestWidth, DestHeight, SourceX, SourceTop,
                     SourceWidth, SourceHeight, MirrorX, MirrorY, Rop, out bool Drawn, out bool Parked, Turned))
             {
-                return Win32kHelper.FailWithError(Instance, Win32kHelper.ERROR_INVALID_PARAMETER);
+                return Win32kHelper.FailGdiCall(Instance, Win32kHelper.ERROR_INVALID_PARAMETER);
             }
 
             if (Parked)

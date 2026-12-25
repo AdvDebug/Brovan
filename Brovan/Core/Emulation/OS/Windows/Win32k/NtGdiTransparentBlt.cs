@@ -24,7 +24,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             uint Key = Instance.WinHelper.GetArg32(10);
 
             if (!Win32kHelper.IsKnownDc(Instance, DestDc) || !Win32kHelper.IsKnownDc(Instance, SourceDc) || Width < 0 || Height < 0 || SourceWidth < 0 || SourceHeight < 0)
-                return Win32kHelper.FailWithError(Instance, Win32kHelper.ERROR_INVALID_PARAMETER);
+                return Win32kHelper.FailGdiCall(Instance, Win32kHelper.ERROR_INVALID_PARAMETER);
 
             if (Width == 0 || Height == 0)
             {
@@ -41,7 +41,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             // NT: the target can be mirrored or turned, the source not.
             bool Turned = !Win32kHelper.PlaceBlit(Instance, DestDc, ref X, ref Y, ref Width, ref Height);
             if (!Win32kHelper.PlaceBlit(Instance, SourceDc, ref SourceX, ref SourceY, ref SourceWidth, ref SourceHeight) || SourceWidth < 0 || SourceHeight < 0)
-                return Win32kHelper.FailWithError(Instance, Win32kHelper.ERROR_INVALID_PARAMETER);
+                return Win32kHelper.FailGdiCall(Instance, Win32kHelper.ERROR_INVALID_PARAMETER);
 
             if (Width == 0 || Height == 0 || SourceWidth == 0 || SourceHeight == 0)
             {
@@ -52,28 +52,28 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             bool MirrorX = Width < 0;
             bool MirrorY = Height < 0;
             if (!Win32kHelper.OrderExtent(ref X, ref Width) || !Win32kHelper.OrderExtent(ref Y, ref Height))
-                return Win32kHelper.FailWithError(Instance, Win32kHelper.ERROR_INVALID_PARAMETER);
+                return Win32kHelper.FailGdiCall(Instance, Win32kHelper.ERROR_INVALID_PARAMETER);
 
             if (!Win32kHelper.TryGetDcBitmap(Instance, SourceDc, out Win32kBitmap Source))
-                return Win32kHelper.FailWithError(Instance, Win32kHelper.ERROR_INVALID_HANDLE);
+                return Win32kHelper.FailGdiCall(Instance, Win32kHelper.ERROR_INVALID_HANDLE);
 
             Instance.WinHelper.ReadDcOrigin(SourceDc, out int OffsetX, out int OffsetY);
             long Left = (long)SourceX + OffsetX;
             long Top = (long)SourceY + OffsetY;
             if (Left < 0 || Top < 0 || Left + SourceWidth > Source.Width || Top + SourceHeight > Source.Height
                 || !Win32kHelper.IsBlitTargetValid(X, Y, Width, Height) || !Win32kHelper.IsBlitExtentValid(SourceWidth, SourceHeight))
-                return Win32kHelper.FailWithError(Instance, Win32kHelper.ERROR_INVALID_PARAMETER);
+                return Win32kHelper.FailGdiCall(Instance, Win32kHelper.ERROR_INVALID_PARAMETER);
 
             bool ToWindow = Win32kHelper.DrawsToWindow(Instance, DestDc);
             Win32kBitmap Target = default;
             if (!ToWindow)
             {
                 if (!Win32kHelper.TryGetDcBitmap(Instance, DestDc, out Target))
-                    return Win32kHelper.FailWithError(Instance, Win32kHelper.ERROR_INVALID_HANDLE);
+                    return Win32kHelper.FailGdiCall(Instance, Win32kHelper.ERROR_INVALID_HANDLE);
 
                 Instance.WinHelper.ReadDcOrigin(DestDc, out int TargetX, out int TargetY);
                 if (Target.BitsAddress == Source.BitsAddress && Overlaps(Left, SourceWidth, (long)X + TargetX, Width) && Overlaps(Top, SourceHeight, (long)Y + TargetY, Height))
-                    return Win32kHelper.FailWithError(Instance, Win32kHelper.ERROR_INVALID_PARAMETER);
+                    return Win32kHelper.FailGdiCall(Instance, Win32kHelper.ERROR_INVALID_PARAMETER);
             }
 
             int Count = SourceWidth * SourceHeight;
@@ -86,7 +86,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 Span<uint> Block = Pixels.AsSpan(0, Count);
                 Span<uint> Mask = MaskPixels.AsSpan(0, Count);
                 if (!Win32kHelper.TryReadTransparentBlock(Instance, Source, (int)Left, (int)Top, SourceWidth, SourceHeight, Key, Block, Mask))
-                    return Win32kHelper.FailWithError(Instance, Win32kHelper.ERROR_INVALID_HANDLE);
+                    return Win32kHelper.FailGdiCall(Instance, Win32kHelper.ERROR_INVALID_HANDLE);
 
                 Win32kHelper.TranslateBlitSource(Instance, SourceDc, DestDc, Block);
                 GdiClipRect Inside = new GdiClipRect { Right = SourceWidth, Bottom = SourceHeight };

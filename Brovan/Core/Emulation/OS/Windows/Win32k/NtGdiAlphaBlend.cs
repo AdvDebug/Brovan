@@ -25,7 +25,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             byte Format = (byte)(Function >> 24);
             if (Operation != Win32kHelper.BlendOpSourceOver || (Format & ~Win32kHelper.AlphaFormatSourceAlpha) != 0
                 || Width < 0 || Height < 0 || SourceWidth < 0 || SourceHeight < 0)
-                return Win32kHelper.FailWithError(Instance, Win32kHelper.ERROR_INVALID_PARAMETER);
+                return Win32kHelper.FailGdiCall(Instance, Win32kHelper.ERROR_INVALID_PARAMETER);
 
             // A null source DC leaves LastError unchanged, and an empty source ends the call before its DC is looked at.
             if (SourceDc == 0 || SourceWidth == 0 || SourceHeight == 0)
@@ -37,7 +37,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             // NT: the target can be mirrored or turned, the source not.
             bool Turned = !Win32kHelper.PlaceBlit(Instance, DestDc, ref X, ref Y, ref Width, ref Height);
             if (!Win32kHelper.PlaceBlit(Instance, SourceDc, ref SourceX, ref SourceY, ref SourceWidth, ref SourceHeight) || SourceWidth < 0 || SourceHeight < 0)
-                return Win32kHelper.FailWithError(Instance, Win32kHelper.ERROR_INVALID_PARAMETER);
+                return Win32kHelper.FailGdiCall(Instance, Win32kHelper.ERROR_INVALID_PARAMETER);
 
             if (Width == 0 || Height == 0 || SourceWidth == 0 || SourceHeight == 0)
             {
@@ -49,16 +49,16 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             bool MirrorY = Height < 0;
             if (!Win32kHelper.OrderExtent(ref X, ref Width) || !Win32kHelper.OrderExtent(ref Y, ref Height)
                 || !Win32kHelper.IsBlitTargetValid(X, Y, Width, Height) || !Win32kHelper.IsBlitExtentValid(SourceWidth, SourceHeight))
-                return Win32kHelper.FailWithError(Instance, Win32kHelper.ERROR_INVALID_PARAMETER);
+                return Win32kHelper.FailGdiCall(Instance, Win32kHelper.ERROR_INVALID_PARAMETER);
 
             if (!Win32kHelper.TryGetDcBitmap(Instance, SourceDc, out Win32kBitmap Source))
-                return Win32kHelper.FailWithError(Instance, Win32kHelper.ERROR_INVALID_HANDLE);
+                return Win32kHelper.FailGdiCall(Instance, Win32kHelper.ERROR_INVALID_HANDLE);
 
             Instance.WinHelper.ReadDcOrigin(SourceDc, out int SourceOffsetX, out int SourceOffsetY);
             long Left = (long)SourceX + SourceOffsetX;
             long Top = (long)SourceY + SourceOffsetY;
             if (Left < 0 || Top < 0 || Left + SourceWidth > Source.Width || Top + SourceHeight > Source.Height)
-                return Win32kHelper.FailWithError(Instance, Win32kHelper.ERROR_INVALID_PARAMETER);
+                return Win32kHelper.FailGdiCall(Instance, Win32kHelper.ERROR_INVALID_PARAMETER);
 
             if (Width == SourceWidth && Height == SourceHeight && !Turned && !MirrorX && !MirrorY)
             {
@@ -84,7 +84,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             {
                 Span<uint> Block = Pixels.AsSpan(0, Count);
                 if (!Win32kHelper.TryReadBitmapBlock(Instance, Source, (int)Left, (int)Top, SourceWidth, SourceHeight, Block))
-                    return Win32kHelper.FailWithError(Instance, Win32kHelper.ERROR_INVALID_HANDLE);
+                    return Win32kHelper.FailGdiCall(Instance, Win32kHelper.ERROR_INVALID_HANDLE);
 
                 GdiClipRect Inside = new GdiClipRect { Right = SourceWidth, Bottom = SourceHeight };
                 BlitRows.Mirror(Block, ref Inside, SourceWidth, SourceHeight, MirrorX, MirrorY);

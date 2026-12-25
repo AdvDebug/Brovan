@@ -25,7 +25,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
             if (!Win32kHelper.IsBlitExtentValid(Width, Height))
             {
-                Instance.SetLastWinError(Win32kHelper.ERROR_INVALID_PARAMETER);
+                Win32kHelper.SetLastGdiError(Instance, Win32kHelper.ERROR_INVALID_PARAMETER);
                 Instance.SetRawSyscallReturn(0);
                 return NTSTATUS.STATUS_SUCCESS;
             }
@@ -34,7 +34,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             if (!Win32kHelper.RopUsesSource(Rop))
             {
                 bool Filled = Win32kHelper.PatBltDc(Instance, DestDc, X, Y, Width, Height, Rop, Instance.WinHelper.ReadDcSelectedBrush(DestDc));
-                Instance.SetLastWinError(Filled ? Win32kHelper.ERROR_SUCCESS : Win32kHelper.ERROR_INVALID_HANDLE);
+                Win32kHelper.SetLastGdiError(Instance, Filled ? Win32kHelper.ERROR_SUCCESS : Win32kHelper.ERROR_INVALID_HANDLE);
                 Instance.SetRawSyscallReturn(Filled ? 1UL : 0UL);
                 return NTSTATUS.STATUS_SUCCESS;
             }
@@ -43,7 +43,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 return Win32kHelper.FinishHiddenBlit(Instance, SourceDc, Rop);
 
             if (!Win32kHelper.TryLocateBlitSource(Instance, SourceDc, ref SourceX, ref SourceY, Width, Height, out Win32kBitmap Source, out GdiClipRect Inside))
-                return Win32kHelper.FailWithError(Instance, Win32kHelper.ERROR_INVALID_HANDLE);
+                return Win32kHelper.FailGdiCall(Instance, Win32kHelper.ERROR_INVALID_HANDLE);
 
             int BlockWidth = Inside.Right - Inside.Left;
             int BlockHeight = Inside.Bottom - Inside.Top;
@@ -65,7 +65,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 Span<uint> Block = Pixels.AsSpan(0, Count);
                 bool Stored = Win32kHelper.SharesFormat(Instance, DestDc, Source);
                 if (!Win32kHelper.TryReadBitmapBlock(Instance, Source, SourceX + Inside.Left, SourceY + Inside.Top, BlockWidth, BlockHeight, Block, Stored))
-                    return Win32kHelper.FailWithError(Instance, Win32kHelper.ERROR_INVALID_HANDLE);
+                    return Win32kHelper.FailGdiCall(Instance, Win32kHelper.ERROR_INVALID_HANDLE);
 
                 Win32kHelper.TranslateBlitSource(Instance, SourceDc, DestDc, Block);
                 Rendered = Win32kHelper.DrawSourcePart(Instance, DestDc, default, X, Y, Width, Height, Pixels, ForWindow, Pooled, Inside, Width, Height,
@@ -77,7 +77,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                     ArrayPool<uint>.Shared.Return(Pixels);
             }
 
-            Instance.SetLastWinError(Rendered ? Win32kHelper.ERROR_SUCCESS : Win32kHelper.ERROR_INVALID_HANDLE);
+            Win32kHelper.SetLastGdiError(Instance, Rendered ? Win32kHelper.ERROR_SUCCESS : Win32kHelper.ERROR_INVALID_HANDLE);
             Instance.SetRawSyscallReturn(Rendered ? 1UL : 0UL);
             return NTSTATUS.STATUS_SUCCESS;
         }

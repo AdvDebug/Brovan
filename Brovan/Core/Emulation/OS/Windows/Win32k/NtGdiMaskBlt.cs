@@ -25,10 +25,10 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             uint Rop4 = Instance.WinHelper.GetArg32(11);
 
             if (Win32kHelper.HasScale(Instance, DestDc) || Win32kHelper.HasScale(Instance, SourceDc))
-                return Win32kHelper.FailWithError(Instance, Win32kHelper.ERROR_INVALID_PARAMETER);
+                return Win32kHelper.FailGdiCall(Instance, Win32kHelper.ERROR_INVALID_PARAMETER);
 
             if (!Win32kHelper.IsBlitExtentValid(Width, Height))
-                return Win32kHelper.FailWithError(Instance, Win32kHelper.ERROR_INVALID_PARAMETER);
+                return Win32kHelper.FailGdiCall(Instance, Win32kHelper.ERROR_INVALID_PARAMETER);
 
             uint Foreground = (Rop4 >> 16) & 0xFF;
             uint Background = Rop4 >> 24;
@@ -37,7 +37,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
             Win32kBitmap Mask = default;
             if (Masked && (!Win32kHelper.TryGetBitmap(Instance, MaskHandle, out Mask) || Mask.BitsPerPixel != 1 || Mask.Planes != 1))
-                return Win32kHelper.FailWithError(Instance, Win32kHelper.ERROR_INVALID_HANDLE);
+                return Win32kHelper.FailGdiCall(Instance, Win32kHelper.ERROR_INVALID_HANDLE);
 
             if (Win32kHelper.RopUsesSource(Foreground << 16) || Masked && Win32kHelper.RopUsesSource(Background << 16))
             {
@@ -65,7 +65,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 }
                 else if (Win32kHelper.RopUsesSource(Foreground << 16) || (Masked && Win32kHelper.RopUsesSource(Background << 16)))
                 {
-                    return Win32kHelper.FailWithError(Instance, Win32kHelper.ERROR_INVALID_HANDLE);
+                    return Win32kHelper.FailGdiCall(Instance, Win32kHelper.ERROR_INVALID_HANDLE);
                 }
                 else
                 {
@@ -91,7 +91,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             }
 
             if (!Rendered)
-                return Win32kHelper.FailWithError(Instance, Win32kHelper.ERROR_INVALID_PARAMETER);
+                return Win32kHelper.FailGdiCall(Instance, Win32kHelper.ERROR_INVALID_PARAMETER);
 
             Instance.SetBooleanSyscallReturn(true);
             return NTSTATUS.STATUS_SUCCESS;

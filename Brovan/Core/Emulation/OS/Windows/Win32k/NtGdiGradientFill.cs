@@ -33,7 +33,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             if (Mode > FillTriangle || VertexPtr == 0 || MeshPtr == 0 || VertexCount == 0 || MeshCount == 0 || VertexCount > MaxVertices
                 || MeshCount > (Win32kHelper.MaxGdiBufferBytes - VertexCount * VertexSize) / (Corners * sizeof(uint)))
             {
-                return Win32kHelper.FailWithError(Instance, Win32kHelper.ERROR_INVALID_PARAMETER);
+                return Win32kHelper.FailGdiCall(Instance, Win32kHelper.ERROR_INVALID_PARAMETER);
             }
 
             GradientVertex[] Vertices = ArrayPool<GradientVertex>.Shared.Rent((int)VertexCount);

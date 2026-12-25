@@ -15,7 +15,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
             if (!Win32kHelper.IsKnownDc(Instance, Hdc))
             {
-                Instance.SetLastWinError(Win32kHelper.ERROR_INVALID_HANDLE);
+                Win32kHelper.SetLastGdiError(Instance, Win32kHelper.ERROR_INVALID_HANDLE);
                 Instance.SetRawSyscallReturn(uint.MaxValue);
                 return NTSTATUS.STATUS_SUCCESS;
             }
@@ -30,7 +30,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 Instance._emulator.WriteMemory(SignaturePtr + 16, Latin1CodePageBit, 4);
             }
 
-            Instance.SetLastWinError(0);
+            Win32kHelper.SetLastGdiError(Instance, 0);
             Instance.SetRawSyscallReturn(Win32kHelper.GetDcCharSet(Instance, Hdc));
             return NTSTATUS.STATUS_SUCCESS;
         }

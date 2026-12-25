@@ -27,7 +27,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
             if (!Win32kHelper.IsKnownDc(Instance, Hdc))
             {
-                Instance.SetLastWinError(Win32kHelper.ERROR_INVALID_HANDLE);
+                Win32kHelper.SetLastGdiError(Instance, Win32kHelper.ERROR_INVALID_HANDLE);
                 return 0;
             }
 

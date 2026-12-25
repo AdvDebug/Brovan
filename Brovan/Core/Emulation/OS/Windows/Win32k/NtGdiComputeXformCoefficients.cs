@@ -11,12 +11,12 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
             if (!Win32kHelper.IsKnownDc(Instance, Hdc))
             {
-                Instance.SetLastWinError(Win32kHelper.ERROR_INVALID_PARAMETER);
+                Win32kHelper.SetLastGdiError(Instance, Win32kHelper.ERROR_INVALID_PARAMETER);
                 Instance.SetRawSyscallReturn(0);
                 return NTSTATUS.STATUS_SUCCESS;
             }
 
-            Instance.SetLastWinError(0);
+            Win32kHelper.SetLastGdiError(Instance, 0);
             Instance.SetRawSyscallReturn(1);
             return NTSTATUS.STATUS_SUCCESS;
         }

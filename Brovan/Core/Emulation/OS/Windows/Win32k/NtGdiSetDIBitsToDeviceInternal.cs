@@ -20,14 +20,14 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             uint Usage = (uint)Instance.WinHelper.GetArg(11);
 
             if (!Win32kHelper.TryReadDibHeader(Instance, HeaderAddress, out Win32kHelper.DibHeader Header) || Header.Width <= 0 || Header.Rows <= 0)
-                return Win32kHelper.FailWithError(Instance, Win32kHelper.ERROR_INVALID_PARAMETER);
+                return Win32kHelper.FailGdiCall(Instance, Win32kHelper.ERROR_INVALID_PARAMETER);
 
             // NT: an empty destination draws nothing and still answers Scans.
             bool Parked = false;
             if (Scans != 0 && Width != 0 && Height != 0
                 && !Win32kHelper.TrySetDibBitsToDevice(Instance, Hdc, DestX, DestY, Width, Height, SourceX, SourceY, StartScan, Scans, BitsAddress, Header, Usage, out Parked))
             {
-                return Win32kHelper.FailWithError(Instance, Win32kHelper.ERROR_INVALID_PARAMETER);
+                return Win32kHelper.FailGdiCall(Instance, Win32kHelper.ERROR_INVALID_PARAMETER);
             }
 
             if (Parked)

@@ -13,7 +13,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
             if (!Instance.WinHelper.ReadDcBrushOrigin(Hdc, out int PreviousX, out int PreviousY))
             {
-                Instance.SetLastWinError(Win32kHelper.ERROR_INVALID_HANDLE);
+                Win32kHelper.SetLastGdiError(Instance, Win32kHelper.ERROR_INVALID_HANDLE);
                 Instance.SetBooleanSyscallReturn(false);
                 return NTSTATUS.STATUS_SUCCESS;
             }
@@ -28,7 +28,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             }
 
             Instance.WinHelper.WriteDcBrushOrigin(Hdc, X, Y);
-            Instance.SetLastWinError(0);
+            Win32kHelper.SetLastGdiError(Instance, 0);
             Instance.SetBooleanSyscallReturn(true);
             return NTSTATUS.STATUS_SUCCESS;
         }

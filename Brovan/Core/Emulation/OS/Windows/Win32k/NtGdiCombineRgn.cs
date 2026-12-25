@@ -18,14 +18,14 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 || (Mode != Win32kHelper.RgnCopy && !Win32kHelper.TryReadRegion(Instance, SourceB, B))
                 || !Win32kHelper.CombineRegions(A, B, Mode, Result))
             {
-                Instance.SetLastWinError(Win32kHelper.ERROR_INVALID_HANDLE);
+                Win32kHelper.SetLastGdiError(Instance, Win32kHelper.ERROR_INVALID_HANDLE);
                 Instance.SetRawSyscallReturn((ulong)Win32kHelper.RegionError);
                 return NTSTATUS.STATUS_SUCCESS;
             }
 
             int Type = Win32kHelper.WriteRegion(Instance, Destination, Result);
             if (Type == Win32kHelper.RegionError)
-                Instance.SetLastWinError(Win32kHelper.ERROR_INVALID_HANDLE);
+                Win32kHelper.SetLastGdiError(Instance, Win32kHelper.ERROR_INVALID_HANDLE);
             Instance.SetRawSyscallReturn((ulong)Type);
             return NTSTATUS.STATUS_SUCCESS;
         }

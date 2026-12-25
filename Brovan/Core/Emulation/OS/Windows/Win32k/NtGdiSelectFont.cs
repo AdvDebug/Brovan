@@ -9,7 +9,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             ulong Hdc = Instance.WinHelper.GetArg(0);
             ulong Font = Instance.WinHelper.GetArg(1);
 
-            Instance.SetLastWinError(0);
+            Win32kHelper.SetLastGdiError(Instance, 0);
             Instance.SetRawSyscallReturn(Win32kHelper.SelectFont(Instance, Hdc, Font));
             return NTSTATUS.STATUS_SUCCESS;
         }

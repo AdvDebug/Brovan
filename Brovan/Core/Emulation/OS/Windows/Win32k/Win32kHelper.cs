@@ -699,6 +699,13 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 Instance.SetLastWinError(Error);
         }
 
+        internal static NTSTATUS FailGdiCall(BinaryEmulator Instance, uint Error)
+        {
+            SetLastGdiError(Instance, Error);
+            Instance.SetRawSyscallReturn(0);
+            return NTSTATUS.STATUS_SUCCESS;
+        }
+
         internal static NTSTATUS FailWithError(BinaryEmulator Instance, uint Error)
         {
             Instance.SetLastWinError(Error);
@@ -2738,7 +2745,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         {
             if (!IsKnownDc(Instance, Hdc))
             {
-                Instance.SetLastWinError(ERROR_INVALID_HANDLE);
+                SetLastGdiError(Instance, ERROR_INVALID_HANDLE);
                 return false;
             }
 
@@ -2832,7 +2839,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
             if (!IsKnownDc(Instance, Hdc))
             {
-                Instance.SetLastWinError(ERROR_INVALID_HANDLE);
+                SetLastGdiError(Instance, ERROR_INVALID_HANDLE);
                 return DefaultCharSet << 16;
             }
 
@@ -2890,7 +2897,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             if (Handle != 0)
                 GetState(Instance).Palettes[Handle] = Entries;
 
-            Instance.SetLastWinError(Handle == 0 ? ERROR_INVALID_PARAMETER : ERROR_SUCCESS);
+            SetLastGdiError(Instance, Handle == 0 ? ERROR_INVALID_PARAMETER : ERROR_SUCCESS);
             return Handle;
         }
 
@@ -4886,7 +4893,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             {
                 if (!RegionPath.IsCoordinate((int)Instance.WinHelper.GetArg(i)))
                 {
-                    FailWithError(Instance, ERROR_INVALID_PARAMETER);
+                    FailGdiCall(Instance, ERROR_INVALID_PARAMETER);
                     return false;
                 }
             }
@@ -5744,7 +5751,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
             if (Direction is not (ArcCounterClockwise or ArcClockwise))
             {
-                Instance.SetLastWinError(ERROR_INVALID_PARAMETER);
+                SetLastGdiError(Instance, ERROR_INVALID_PARAMETER);
                 return 0;
             }
 
@@ -7125,9 +7132,9 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         internal static NTSTATUS FinishHiddenBlit(BinaryEmulator Instance, ulong SourceDc, uint Rop)
         {
             if (RopUsesSource(Rop) && !IsDcReadable(Instance, SourceDc))
-                return FailWithError(Instance, ERROR_INVALID_HANDLE);
+                return FailGdiCall(Instance, ERROR_INVALID_HANDLE);
 
-            Instance.SetLastWinError(ERROR_SUCCESS);
+            SetLastGdiError(Instance, ERROR_SUCCESS);
             Instance.SetRawSyscallReturn(1);
             return NTSTATUS.STATUS_SUCCESS;
         }

@@ -13,19 +13,19 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             int Result = Win32kHelper.GetDcClipBox(Instance, Hdc, out GdiClipRect Box);
             if (Result == Win32kHelper.RegionError || RectPtr == 0)
             {
-                Instance.SetLastWinError(Win32kHelper.ERROR_INVALID_PARAMETER);
+                Win32kHelper.SetLastGdiError(Instance, Win32kHelper.ERROR_INVALID_PARAMETER);
                 Instance.SetRawSyscallReturn((ulong)Win32kHelper.RegionError);
                 return NTSTATUS.STATUS_SUCCESS;
             }
 
             if (!Win32kHelper.TryWriteGuestRect(Instance, RectPtr, Box))
             {
-                Instance.SetLastWinError(Win32kHelper.ERROR_INVALID_PARAMETER);
+                Win32kHelper.SetLastGdiError(Instance, Win32kHelper.ERROR_INVALID_PARAMETER);
                 Instance.SetRawSyscallReturn((ulong)Win32kHelper.RegionError);
                 return NTSTATUS.STATUS_SUCCESS;
             }
 
-            Instance.SetLastWinError(0);
+            Win32kHelper.SetLastGdiError(Instance, 0);
             Instance.SetRawSyscallReturn((ulong)Result);
             return NTSTATUS.STATUS_SUCCESS;
         }

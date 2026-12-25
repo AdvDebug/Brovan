@@ -11,7 +11,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
             bool Restored = Win32kHelper.RestoreDeviceContext(Instance, Hdc, Level);
 
-            Instance.SetLastWinError(Restored ? Win32kHelper.ERROR_SUCCESS : Win32kHelper.ERROR_INVALID_PARAMETER);
+            Win32kHelper.SetLastGdiError(Instance, Restored ? Win32kHelper.ERROR_SUCCESS : Win32kHelper.ERROR_INVALID_PARAMETER);
             Instance.SetRawSyscallReturn(Restored ? 1UL : 0UL);
             return NTSTATUS.STATUS_SUCCESS;
         }

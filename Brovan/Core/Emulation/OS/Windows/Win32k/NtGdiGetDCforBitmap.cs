@@ -8,7 +8,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         {
             ulong BitmapHandle = Instance.WinHelper.GetArg(0);
 
-            Instance.SetLastWinError(0);
+            Win32kHelper.SetLastGdiError(Instance, 0);
             Instance.SetRawSyscallReturn(Win32kHelper.FindDcForBitmap(Instance, BitmapHandle));
             return NTSTATUS.STATUS_SUCCESS;
         }

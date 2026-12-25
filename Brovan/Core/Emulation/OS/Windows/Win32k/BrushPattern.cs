@@ -196,7 +196,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         internal static void SetObjectError(BinaryEmulator Instance, uint Error)
         {
             if (Instance.WinHelper.PointerSize == 8)
-                Instance.SetLastWinError(Error);
+                SetLastGdiError(Instance, Error);
         }
 
         private static bool TryCopyPattern(BinaryEmulator Instance, in Win32kBitmap Source, out BrushPattern Pattern)

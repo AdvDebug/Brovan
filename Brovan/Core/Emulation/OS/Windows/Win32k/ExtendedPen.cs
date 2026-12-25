@@ -111,7 +111,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
             if (!Fits)
             {
-                Instance.SetLastWinError(ERROR_INVALID_PARAMETER);
+                SetLastGdiError(Instance, ERROR_INVALID_PARAMETER);
                 return 0;
             }
 
@@ -140,7 +140,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                     break;
 
                 default:
-                    Instance.SetLastWinError(ERROR_INVALID_PARAMETER);
+                    SetLastGdiError(Instance, ERROR_INVALID_PARAMETER);
                     return 0;
             }
 

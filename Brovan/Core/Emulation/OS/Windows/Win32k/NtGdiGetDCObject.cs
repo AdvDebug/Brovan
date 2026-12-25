@@ -28,7 +28,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 _ => 0,
             };
 
-            Instance.SetLastWinError(0);
+            Win32kHelper.SetLastGdiError(Instance, 0);
             Instance.SetRawSyscallReturn(Object);
             return NTSTATUS.STATUS_SUCCESS;
         }

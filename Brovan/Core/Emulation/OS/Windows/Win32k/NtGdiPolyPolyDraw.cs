@@ -37,7 +37,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
             if (FigureCount > MaxFigures)
             {
-                Instance.SetLastWinError(Win32kHelper.ERROR_INVALID_PARAMETER);
+                Win32kHelper.SetLastGdiError(Instance, Win32kHelper.ERROR_INVALID_PARAMETER);
                 Instance.SetRawSyscallReturn(0);
                 return NTSTATUS.STATUS_SUCCESS;
             }
@@ -85,7 +85,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 };
                 if (!Fits)
                 {
-                    Instance.SetLastWinError(Win32kHelper.ERROR_INVALID_PARAMETER);
+                    Win32kHelper.SetLastGdiError(Instance, Win32kHelper.ERROR_INVALID_PARAMETER);
                     return 0;
                 }
             }
@@ -156,7 +156,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             {
                 if (PointCount < 2)
                 {
-                    Instance.SetLastWinError(Win32kHelper.ERROR_INVALID_PARAMETER);
+                    Win32kHelper.SetLastGdiError(Instance, Win32kHelper.ERROR_INVALID_PARAMETER);
                     return 0;
                 }
 

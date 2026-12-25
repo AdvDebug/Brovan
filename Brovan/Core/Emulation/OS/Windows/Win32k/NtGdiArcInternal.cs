@@ -15,9 +15,9 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
             bool Drawn = false;
             if (!Win32kHelper.IsKnownDc(Instance, Hdc))
-                Instance.SetLastWinError(Win32kHelper.ERROR_INVALID_HANDLE);
+                Win32kHelper.SetLastGdiError(Instance, Win32kHelper.ERROR_INVALID_HANDLE);
             else if (Kind > (uint)ArcKind.Pie)
-                Instance.SetLastWinError(Win32kHelper.ERROR_INVALID_PARAMETER);
+                Win32kHelper.SetLastGdiError(Instance, Win32kHelper.ERROR_INVALID_PARAMETER);
             else
                 Drawn = Win32kHelper.DrawArc(Instance, Hdc, (ArcKind)Kind, Box, From, To);
 

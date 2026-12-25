@@ -14,7 +14,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             Path.AddEllipse(PathBox.OfRegion(Rect));
             ulong Region = Win32kHelper.CreatePathRegion(Instance, Path, false);
             if (Region == 0)
-                return Win32kHelper.FailWithError(Instance, Win32kHelper.ERROR_NOT_ENOUGH_MEMORY);
+                return Win32kHelper.FailGdiCall(Instance, Win32kHelper.ERROR_NOT_ENOUGH_MEMORY);
 
             Instance.SetRawSyscallReturn(Region);
             return NTSTATUS.STATUS_SUCCESS;

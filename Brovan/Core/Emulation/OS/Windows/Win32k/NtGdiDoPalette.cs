@@ -76,7 +76,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         {
             if (!Win32kHelper.TryGetDcBitmap(Instance, Hdc, out Win32kBitmap Bitmap) || Bitmap.Colors == null)
             {
-                Instance.SetLastWinError(Win32kHelper.ERROR_INVALID_HANDLE);
+                Win32kHelper.SetLastGdiError(Instance, Win32kHelper.ERROR_INVALID_HANDLE);
                 return 0;
             }
 
@@ -99,7 +99,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         {
             uint[] Colors = Win32kHelper.TryGetDcBitmap(Instance, Hdc, out Win32kBitmap Bitmap) ? Win32kHelper.GetBitmapColors(Bitmap) : null;
             if (Colors == null)
-                Instance.SetLastWinError(Win32kHelper.ERROR_INVALID_HANDLE);
+                Win32kHelper.SetLastGdiError(Instance, Win32kHelper.ERROR_INVALID_HANDLE);
 
             return Colors == null ? 0 : WriteEntries(Instance, Colors, Start, Count, EntriesPtr);
         }

@@ -12,7 +12,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
             ulong Bitmap = Win32kHelper.CreateCompatibleBitmap(Instance, Hdc, Width, Height);
 
-            Instance.SetLastWinError(Bitmap == 0 ? Win32kHelper.ERROR_INVALID_PARAMETER : Win32kHelper.ERROR_SUCCESS);
+            Win32kHelper.SetLastGdiError(Instance, Bitmap == 0 ? Win32kHelper.ERROR_INVALID_PARAMETER : Win32kHelper.ERROR_SUCCESS);
             Instance.SetRawSyscallReturn(Bitmap);
             return NTSTATUS.STATUS_SUCCESS;
         }

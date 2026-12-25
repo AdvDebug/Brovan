@@ -12,7 +12,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
             int Result = Win32kHelper.SelectDcClipRegion(Instance, Hdc, Region, Mode);
             if (Result == Win32kHelper.RegionError)
-                Instance.SetLastWinError(Win32kHelper.ERROR_INVALID_PARAMETER);
+                Win32kHelper.SetLastGdiError(Instance, Win32kHelper.ERROR_INVALID_PARAMETER);
             Instance.SetRawSyscallReturn((ulong)Result);
             return NTSTATUS.STATUS_SUCCESS;
         }

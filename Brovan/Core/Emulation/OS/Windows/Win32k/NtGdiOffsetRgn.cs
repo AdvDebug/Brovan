@@ -15,7 +15,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             Win32kHelper.GetRegionScratch(Instance, out List<GdiClipRect> Rects, out _, out _);
             if (!Win32kHelper.TryReadRegion(Instance, Region, Rects))
             {
-                Instance.SetLastWinError(Win32kHelper.ERROR_INVALID_HANDLE);
+                Win32kHelper.SetLastGdiError(Instance, Win32kHelper.ERROR_INVALID_HANDLE);
                 Instance.SetRawSyscallReturn((ulong)Win32kHelper.RegionError);
                 return NTSTATUS.STATUS_SUCCESS;
             }

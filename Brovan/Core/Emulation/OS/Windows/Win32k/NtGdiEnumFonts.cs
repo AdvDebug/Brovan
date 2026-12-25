@@ -54,7 +54,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 if (!WriteCount(Instance, CountPtr, Required))
                     return Fail(Instance, Win32kHelper.ERROR_INVALID_PARAMETER);
 
-                Instance.SetLastWinError(Win32kHelper.ERROR_SUCCESS);
+                Win32kHelper.SetLastGdiError(Instance, Win32kHelper.ERROR_SUCCESS);
                 Instance.SetBooleanSyscallReturn(true);
                 return NTSTATUS.STATUS_SUCCESS;
             }
@@ -92,7 +92,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             }
 
             WriteCount(Instance, CountPtr, Required);
-            Instance.SetLastWinError(Win32kHelper.ERROR_SUCCESS);
+            Win32kHelper.SetLastGdiError(Instance, Win32kHelper.ERROR_SUCCESS);
             Instance.SetBooleanSyscallReturn(true);
             return NTSTATUS.STATUS_SUCCESS;
         }
@@ -191,7 +191,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
         private static NTSTATUS Fail(BinaryEmulator Instance, uint Error)
         {
-            Instance.SetLastWinError(Error);
+            Win32kHelper.SetLastGdiError(Instance, Error);
             Instance.SetBooleanSyscallReturn(false);
             return NTSTATUS.STATUS_SUCCESS;
         }

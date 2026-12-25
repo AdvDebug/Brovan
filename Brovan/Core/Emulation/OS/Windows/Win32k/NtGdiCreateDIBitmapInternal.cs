@@ -41,7 +41,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             if (Handle == 0)
                 return Fail(Instance);
 
-            Instance.SetLastWinError(0);
+            Win32kHelper.SetLastGdiError(Instance, 0);
             Instance.SetRawSyscallReturn(Handle);
             return NTSTATUS.STATUS_SUCCESS;
         }
@@ -136,7 +136,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
         private static NTSTATUS Fail(BinaryEmulator Instance)
         {
-            Instance.SetLastWinError(Win32kHelper.ERROR_INVALID_PARAMETER);
+            Win32kHelper.SetLastGdiError(Instance, Win32kHelper.ERROR_INVALID_PARAMETER);
             Instance.SetRawSyscallReturn(0);
             return NTSTATUS.STATUS_SUCCESS;
         }

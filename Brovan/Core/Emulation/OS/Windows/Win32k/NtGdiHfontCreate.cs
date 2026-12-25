@@ -18,7 +18,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
             if (LogFontPtr == 0 || Size == 0 || Size > MaxEnumLogFontSize)
             {
-                Instance.SetLastWinError(Win32kHelper.ERROR_INVALID_PARAMETER);
+                Win32kHelper.SetLastGdiError(Instance, Win32kHelper.ERROR_INVALID_PARAMETER);
                 Instance.SetRawSyscallReturn(0);
                 return NTSTATUS.STATUS_SUCCESS;
             }
@@ -49,7 +49,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 BinaryPrimitives.ReadInt32LittleEndian(Data.Slice(12)));
 
             ulong Handle = Win32kHelper.CreateFont(Instance, Description, Data.Slice(0, Win32kHelper.StoredEnumLogFontSize).ToArray());
-            Instance.SetLastWinError(Handle == 0 ? Win32kHelper.ERROR_INVALID_PARAMETER : 0u);
+            Win32kHelper.SetLastGdiError(Instance, Handle == 0 ? Win32kHelper.ERROR_INVALID_PARAMETER : 0u);
             Instance.SetRawSyscallReturn(Handle);
             return NTSTATUS.STATUS_SUCCESS;
         }

@@ -16,7 +16,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             ulong Handle = Win32kHelper.CreateBitmap(Instance, Width, Height, Planes, BitsPerPixel, false, false);
             if (Handle == 0)
             {
-                Instance.SetLastWinError(Win32kHelper.ERROR_INVALID_PARAMETER);
+                Win32kHelper.SetLastGdiError(Instance, Win32kHelper.ERROR_INVALID_PARAMETER);
                 Instance.SetRawSyscallReturn(0);
                 return NTSTATUS.STATUS_SUCCESS;
             }
@@ -28,13 +28,13 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 if (Win32kHelper.CopyBitmapBits(Instance, Bitmap, InitialBits, Size, true) != Size)
                 {
                     Win32kHelper.DeleteBitmap(Instance, Handle);
-                    Instance.SetLastWinError(Win32kHelper.ERROR_INVALID_PARAMETER);
+                    Win32kHelper.SetLastGdiError(Instance, Win32kHelper.ERROR_INVALID_PARAMETER);
                     Instance.SetRawSyscallReturn(0);
                     return NTSTATUS.STATUS_SUCCESS;
                 }
             }
 
-            Instance.SetLastWinError(0);
+            Win32kHelper.SetLastGdiError(Instance, 0);
             Instance.SetRawSyscallReturn(Handle);
             return NTSTATUS.STATUS_SUCCESS;
         }
