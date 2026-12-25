@@ -2129,9 +2129,6 @@ namespace Brovan.Core.Emulation.OS.Windows
             bool NotifyServer = Connection.State == AlpcConnectionState.Connected || Connection.ClientDisconnected;
             DropConnectReply(Instance, Connection);
             Connection.ClientReachable = false;
-            if (Connection.Remote != null && (NotifyServer || (Connection.AsyncConnect != null && Connection.State == AlpcConnectionState.Connecting)))
-                SendFrame(Connection, Frame.Signal(FrameClientClosed));
-
             EndConnection(Instance, Connection, NTSTATUS.STATUS_PORT_DISCONNECTED);
             if (Connection.ClientPort != null && EndReceivers(Connection.ClientPort.Queue))
                 Instance.WakeSignal.Bump();
@@ -2169,13 +2166,11 @@ namespace Brovan.Core.Emulation.OS.Windows
             Connection.HostServerState = null;
         }
 
-        private static void CloseServer(BinaryEmulator Instance, AlpcConnection Connection)
+        internal static void CloseServer(BinaryEmulator Instance, AlpcConnection Connection)
         {
             bool NotifyClient = Connection.ClientReachable;
             Connection.ClientReachable = false;
-            if (Connection.Remote != null && NotifyClient)
-                SendFrame(Connection, Frame.Signal(FrameServerClosed));
-            else if (Connection.Remote == null && Connection.AsyncConnect != null && Connection.State == AlpcConnectionState.Connecting)
+            if (Connection.Remote == null && Connection.AsyncConnect != null && Connection.State == AlpcConnectionState.Connecting)
                 CancelAsyncConnect(Instance, Connection);
 
             EndConnection(Instance, Connection, NTSTATUS.STATUS_PORT_DISCONNECTED, NTSTATUS.STATUS_MESSAGE_LOST);

@@ -255,6 +255,9 @@ namespace Brovan.Core.Emulation.OS.Windows
         private const int MinCapacity = 0x40000;
         private const int MaxCapacity = 0x100000;
 
+        // In place of the holder of an end that is closed. 0 is an end that nobody took yet.
+        private const ulong ClosedEnd = ulong.MaxValue;
+
         internal readonly ulong Id;
         private readonly string Location;
         private SessionMapping Mapping;
@@ -330,16 +333,20 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (Mapping == null)
                 return;
 
-            // Each end clears its own holder before it reads the other, so at least one end of two that leave together
+            // Each end closes its own word before it reads the other, so at least one end of two that leave together
             // deletes the file.
-            Interlocked.Exchange(ref Mapping.UInt64At(ClientEnd ? ClientHolderOffset : ServerHolderOffset), 0);
+            Interlocked.Exchange(ref Mapping.UInt64At(ClientEnd ? ClientHolderOffset : ServerHolderOffset), ClosedEnd);
             ulong Other = Mapping.ReadUInt64(ClientEnd ? ServerHolderOffset : ClientHolderOffset);
             Mapping.Dispose();
             Mapping = null;
 
-            if (!GuestSession.IsHolderAliveCached(Other))
+            if (!IsHeld(Other))
                 SessionNames.Delete(Location);
         }
+
+        internal bool IsClosed(bool ClientEnd) => Mapping.ReadUInt64(ClientEnd ? ClientHolderOffset : ServerHolderOffset) == ClosedEnd;
+
+        private static bool IsHeld(ulong Holder) => Holder != ClosedEnd && GuestSession.IsHolderAliveCached(Holder);
 
         // A channel the client is still writing has no magic yet.
         internal static void RemoveIfAbandoned(string Location)
@@ -352,8 +359,8 @@ namespace Brovan.Core.Emulation.OS.Windows
             using (Head)
             {
                 Abandoned = Head.ReadUInt32(MagicOffset) == Magic
-                    && !GuestSession.IsHolderAliveCached(Head.ReadUInt64(ClientHolderOffset))
-                    && !GuestSession.IsHolderAliveCached(Head.ReadUInt64(ServerHolderOffset));
+                    && !IsHeld(Head.ReadUInt64(ClientHolderOffset))
+                    && !IsHeld(Head.ReadUInt64(ServerHolderOffset));
             }
 
             if (Abandoned)
@@ -402,6 +409,9 @@ namespace Brovan.Core.Emulation.OS.Windows
         internal SessionRing Outbound => IsClient ? Channel.ToServer : Channel.ToClient;
 
         internal SessionRing Inbound => IsClient ? Channel.ToClient : Channel.ToServer;
+
+        // The other end closed its port or its process is gone. What it wrote before can still lie in the ring.
+        internal bool HasLeft => PeerEnded || Channel.IsClosed(ClientEnd: !IsClient);
 
         internal bool HasStagedView => StagedView != null;
 
@@ -456,13 +466,11 @@ namespace Brovan.Core.Emulation.OS.Windows
         private const byte FrameReply = 5;
         private const byte FrameAnswer = 6;
         private const byte FrameDatagram = 7;
-        private const byte FrameClientClosed = 8;
-        private const byte FrameServerClosed = 9;
-        private const byte FrameFailed = 10;
+        private const byte FrameFailed = 8;
 
         // A part of the view of the next frame of another kind. The request id holds the size of the view, and the
         // callback id the offset of the part.
-        private const byte FrameView = 11;
+        private const byte FrameView = 9;
 
         private const byte FrameWaits = 0x1;
         private const byte FrameSenderToken = 0x2;
@@ -903,7 +911,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                     continue;
 
                 // Read before the frames, so nothing that the other end wrote is left behind.
-                bool HasEnded = Peer.PeerEnded;
+                bool HasLeft = Peer.HasLeft;
                 int Count = 0;
                 while (Count < MaxFramesPerPass && !Peer.Released && Peer.Inbound.TryReadFrame(InboundFrame, out int Length))
                 {
@@ -916,7 +924,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
                 if (Count == MaxFramesPerPass)
                     SessionPump.Rescan();
-                else if (!Peer.Released && (HasEnded || Peer.Inbound.IsBroken))
+                else if (!Peer.Released && (HasLeft || Peer.Inbound.IsBroken))
                     EndPeer(Instance, Connection);
             }
 
@@ -1152,8 +1160,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                     AlpcWait Wait = Connection.ConnectWait;
                     if (Connection.State != AlpcConnectionState.Connecting || Wait == null || !Wait.IsLive)
                     {
-                        // The connect gave up first, so the server learns that its new connection is closed.
-                        SendFrame(Connection, Frame.Signal(FrameClientClosed));
+                        // The connect gave up first.
                         EndConnection(Instance, Connection, NTSTATUS.STATUS_PORT_DISCONNECTED);
                         ReleasePeer(Connection);
                         return;
@@ -1234,13 +1241,6 @@ namespace Brovan.Core.Emulation.OS.Windows
                     return;
                 }
 
-                // NT: a client learns that the server closed its end only when it sends next.
-                case FrameServerClosed:
-                    Connection.ClientReachable = false;
-                    EndConnection(Instance, Connection, NTSTATUS.STATUS_PORT_DISCONNECTED, NTSTATUS.STATUS_MESSAGE_LOST);
-                    ReleasePeer(Connection);
-                    return;
-
                 default:
                     Peer.Inbound.MarkBroken();
                     return;
@@ -1301,10 +1301,6 @@ namespace Brovan.Core.Emulation.OS.Windows
                     Enqueue(Instance, Connection.ConnectionPort, Message);
                     return;
                 }
-
-                case FrameClientClosed:
-                    EndClient(Instance, Connection);
-                    return;
 
                 default:
                     Peer.Inbound.MarkBroken();
@@ -1368,7 +1364,8 @@ namespace Brovan.Core.Emulation.OS.Windows
             ReleasePeer(Connection);
         }
 
-        // NT: a request the server process received and never answered is lost with the process (STATUS_MESSAGE_LOST).
+        // NT: a request the server received and never answered is lost with its end (STATUS_MESSAGE_LOST), and a client without one
+        // learns of the end only when it sends next.
         private static void EndPeer(BinaryEmulator Instance, AlpcConnection Connection)
         {
             if (Connection.Remote.IsClient)
@@ -1409,6 +1406,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             lock (Watched)
                 Watched.Remove(Peer);
             Peer.Channel.Release(Peer.IsClient);
+            SessionPump.Ring(Peer.PeerSlot);
             Peer.Host?.Dispose();
             Peer.Host = null;
         }

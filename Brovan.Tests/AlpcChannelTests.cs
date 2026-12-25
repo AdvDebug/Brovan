@@ -70,5 +70,25 @@ namespace Brovan.Tests
             Assert.Equal(NTSTATUS.STATUS_MESSAGE_LOST, Answers[^1]);
             Assert.True(Client.Remote.Released);
         }
+
+        [Fact]
+        public void ACloseBehindAFullRingArrives()
+        {
+            uint Id = 1;
+            while (TryAnswer(Id, 0xF000))
+                Id++;
+            while (Server.Remote.Outbound.Free >= HeaderBytes + 4)
+                Assert.True(TryAnswer(Id++, Math.Min(Server.Remote.Outbound.Free - HeaderBytes - 4, 0xF000)));
+            int Written = (int)Id - 1;
+            Assert.InRange(Written, 2, Requests - 1);
+
+            AlpcMessaging.CloseServer(null, Server);
+            Pump();
+
+            Assert.Equal(Requests, Answers.Count);
+            Assert.Equal(Written, Answers.Count(static Status => Status == NTSTATUS.STATUS_SUCCESS));
+            Assert.Equal(Requests - Written, Answers.Count(static Status => Status == NTSTATUS.STATUS_MESSAGE_LOST));
+            Assert.True(Client.Remote.Released);
+        }
     }
 }
