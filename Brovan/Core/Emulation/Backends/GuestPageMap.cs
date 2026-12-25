@@ -90,6 +90,11 @@ namespace Brovan.Core.Emulation
         private const int Fanout = 1 << LevelBits;
         private const int SlotMask = Fanout - 1;
 
+        // Lower pages have a root of their own, so the cost of a lookup there does not grow with the address limit.
+        private const int LowPageBits = 3 * LevelBits;
+        private const ulong LowPages = 1UL << LowPageBits;
+        private const int FullTopShift = LowPageBits - LevelBits;
+
         private sealed class Node
         {
             public readonly Node?[]? Children;
@@ -106,20 +111,30 @@ namespace Brovan.Core.Emulation
         }
 
         private readonly ulong _pageLimit;
+        private readonly ulong _lowLimit;
         private readonly int _topShift;
         private Node _root;
+        private readonly Node?[] _above;
+        private readonly ulong _internalFirst;
+        private readonly ulong _internalPages;
+        private Node? _internal;
         private IBackendHost? _checkHost;
         private RankedLock? _checkLock;
 
-        public GuestPageMap(ulong addressLimit)
+        // The internal pages lie outside the addresses of the guest, at internalBase and up.
+        public GuestPageMap(ulong addressLimit, ulong internalBase = 0, ulong internalSize = 0)
         {
             _pageLimit = addressLimit >> PageShift;
-            if (_pageLimit < 2)
+            _internalFirst = internalBase >> PageShift;
+            _internalPages = internalSize >> PageShift;
+            if (_pageLimit < 2 || _internalPages > LowPages || (_internalPages != 0 && _internalFirst < _pageLimit))
                 throw new ArgumentOutOfRangeException(nameof(addressLimit));
 
-            int bits = BitOperations.Log2(_pageLimit - 1) + 1;
+            _lowLimit = Math.Min(_pageLimit, LowPages);
+            int bits = BitOperations.Log2(_lowLimit - 1) + 1;
             _topShift = (bits - 1) / LevelBits * LevelBits;
             _root = new Node(_topShift == 0);
+            _above = new Node[(int)((_pageLimit - 1) >> LowPageBits) + 1];
         }
 
         public ulong AddressLimit => _pageLimit << PageShift;
@@ -142,17 +157,36 @@ namespace Brovan.Core.Emulation
             }
 
             ulong number = address >> PageShift;
-            if (number >= _pageLimit)
-                return null;
+            return number < _lowLimit ? Find(Volatile.Read(ref _root), _topShift, number) : GetAbove(number);
+        }
 
-            Node? node = Volatile.Read(ref _root);
-            for (int shift = _topShift; shift != 0; shift -= LevelBits)
+        private GuestPage? GetAbove(ulong number)
+        {
+            Node? root = AboveRoot(number, out ulong inside);
+            return root == null ? null : Find(root, FullTopShift, inside);
+        }
+
+        private Node? AboveRoot(ulong number, out ulong inside)
+        {
+            if (number < _pageLimit)
             {
-                node = Volatile.Read(ref node.Children![(int)(number >> shift) & SlotMask]);
+                inside = number & (LowPages - 1);
+                return Volatile.Read(ref _above[(int)(number >> LowPageBits)]);
+            }
+
+            inside = number - _internalFirst;
+            return inside < _internalPages ? Volatile.Read(ref _internal) : null;
+        }
+
+        private static GuestPage? Find(Node? node, int topShift, ulong number)
+        {
+            for (int shift = topShift; shift != 0; shift -= LevelBits)
+            {
+                node = Volatile.Read(ref node!.Children![(int)(number >> shift) & SlotMask]);
                 if (node == null)
                     return null;
             }
-            return Volatile.Read(ref node.Pages![(int)number & SlotMask]);
+            return Volatile.Read(ref node!.Pages![(int)number & SlotMask]);
         }
 
         public bool TryGetValue(ulong address, out GuestPage page)
@@ -180,11 +214,15 @@ namespace Brovan.Core.Emulation
         {
             ArgumentNullException.ThrowIfNull(page);
             ulong number = address >> PageShift;
-            if (number >= _pageLimit)
-                throw new ArgumentOutOfRangeException(nameof(address));
-
             Node node = _root;
-            for (int shift = _topShift; shift != 0; shift -= LevelBits)
+            int topShift = _topShift;
+            if (number >= _lowLimit)
+            {
+                node = RootToFill(number, out number);
+                topShift = FullTopShift;
+            }
+
+            for (int shift = topShift; shift != 0; shift -= LevelBits)
             {
                 ref Node? child = ref node.Children![(int)(number >> shift) & SlotMask];
                 if (child == null)
@@ -201,10 +239,36 @@ namespace Brovan.Core.Emulation
             Volatile.Write(ref slot, page);
         }
 
+        private Node RootToFill(ulong number, out ulong inside)
+        {
+            Node? root = AboveRoot(number, out inside);
+            if (root != null)
+                return root;
+
+            root = new Node(false);
+            if (number < _pageLimit)
+                Volatile.Write(ref _above[(int)(number >> LowPageBits)], root);
+            else if (inside < _internalPages)
+                Volatile.Write(ref _internal, root);
+            else
+                throw new ArgumentOutOfRangeException(nameof(number));
+            return root;
+        }
+
         public bool Remove(ulong address, out GuestPage removed)
         {
             ulong number = address >> PageShift;
-            GuestPage? found = number < _pageLimit ? Remove(_root, _topShift, number) : null;
+            GuestPage? found;
+            if (number < _lowLimit)
+            {
+                found = Remove(_root, _topShift, number);
+            }
+            else
+            {
+                Node? root = AboveRoot(number, out ulong inside);
+                found = root == null ? null : Remove(root, FullTopShift, inside);
+            }
+
             removed = found!;
             return found != null;
         }
@@ -235,17 +299,37 @@ namespace Brovan.Core.Emulation
         }
 
         public bool TryGetNext(ulong pageAddress, out ulong foundAddress, out GuestPage page)
-            => TryGetNext(pageAddress, _pageLimit << PageShift, out foundAddress, out page);
+            => TryGetNext(pageAddress, ulong.MaxValue, out foundAddress, out page);
 
         public bool TryGetNext(ulong pageAddress, ulong endAddress, out ulong foundAddress, out GuestPage page)
         {
-            ulong number = pageAddress >> PageShift;
-            ulong limit = Math.Min(_pageLimit, (endAddress + PageSize - 1) >> PageShift);
-            ulong foundNumber = 0;
-            GuestPage? found = number < limit ? FindNext(_root, _topShift, number, limit, out foundNumber) : null;
+            ulong end = (endAddress >> PageShift) + ((endAddress & (PageSize - 1)) != 0 ? 1UL : 0);
+            GuestPage? found = FindFrom(pageAddress >> PageShift, end, out ulong foundNumber);
             foundAddress = foundNumber << PageShift;
             page = found!;
             return found != null;
+        }
+
+        private GuestPage? FindFrom(ulong number, ulong end, out ulong foundNumber)
+        {
+            GuestPage? found = FindIn(_root, _topShift, 0, _lowLimit, number, end, out foundNumber);
+            for (ulong first = LowPages; found == null && first < _pageLimit && first < end; first += LowPages)
+                found = FindIn(_above[(int)(first >> LowPageBits)], FullTopShift, first, Math.Min(LowPages, _pageLimit - first), number, end, out foundNumber);
+
+            return found ?? FindIn(_internal, FullTopShift, _internalFirst, _internalPages, number, end, out foundNumber);
+        }
+
+        private static GuestPage? FindIn(Node? root, int topShift, ulong first, ulong count, ulong number, ulong end, out ulong foundNumber)
+        {
+            foundNumber = 0;
+            if (root == null || end <= first)
+                return null;
+
+            ulong from = number > first ? number - first : 0;
+            ulong limit = Math.Min(count, end - first);
+            GuestPage? found = from < limit ? FindNext(root, topShift, from, limit, out foundNumber) : null;
+            foundNumber += first;
+            return found;
         }
 
         private static GuestPage? FindNext(Node node, int shift, ulong number, ulong limit, out ulong found)
@@ -281,6 +365,11 @@ namespace Brovan.Core.Emulation
             return null;
         }
 
-        public void Clear() => Volatile.Write(ref _root, new Node(_topShift == 0));
+        public void Clear()
+        {
+            Volatile.Write(ref _root, new Node(_topShift == 0));
+            Array.Clear(_above);
+            Volatile.Write(ref _internal, null);
+        }
     }
 }
