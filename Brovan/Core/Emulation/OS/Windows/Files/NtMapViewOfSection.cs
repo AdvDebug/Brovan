@@ -14,6 +14,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         private const uint MemReserve = 0x2000;
         internal const uint MemReplacePlaceholder = 0x4000;
         private const uint MemTopDown = 0x100000;
+        private const uint MemDifferentImageBaseOk = 0x800000;
         private const uint SecNoChange = 0x400000;
         internal const uint NumaNodeMask = 0x7F;
 
@@ -346,8 +347,9 @@ namespace Brovan.Core.Emulation.OS.Windows
                         return NTSTATUS.STATUS_INVALID_IMAGE_FORMAT;
 
                     // NT maps an image built for another machine and reports it in the status. Only the
-                    // loader refuses the mismatch.
-                    bool MachineMismatch = Image.Architecture != Instance._binary.Architecture;
+                    // loader refuses the mismatch. A WOW64 process has two machines.
+                    bool WideImageInWow64 = Instance.IsX86Guest && Image.Architecture == BinaryArchitecture.x64;
+                    bool MachineMismatch = Image.Architecture != Instance._binary.Architecture && !WideImageInWow64 && BinaryEmulator.ContainsCode(Image);
 
                     ulong ImageSize = BinaryEmulator.GetPeImageSize(Image);
                     using (Instance.AddressSpace.Hold())
@@ -356,7 +358,8 @@ namespace Brovan.Core.Emulation.OS.Windows
                         return NTSTATUS.STATUS_CONFLICTING_ADDRESSES;
 
                     // NT relocates an ASLR image once per section, and all views share it. Other images keep their preferred base.
-                    bool Relocatable = !Image.PE.ILOnly && BinaryEmulator.IsDynamicallyRelocatable(Image);
+                    // The base of a 64-bit image is above 4 GB, where no view of a WOW64 process is.
+                    bool Relocatable = !Image.PE.ILOnly && !WideImageInWow64 && BinaryEmulator.IsDynamicallyRelocatable(Image);
                     ulong SectionBase = SectionImageBase != 0 ? SectionImageBase : Relocatable ? 0 : Image.PE.ImageBase;
 
                     WinModule Module = Instance.LoadWinLibrary(Image, false, GuestPath, false, RequestedBase, ImageBase: SectionBase,
@@ -390,6 +393,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                         return NTSTATUS.STATUS_ACCESS_VIOLATION;
 
                     NTSTATUS Status = MachineMismatch ? NTSTATUS.STATUS_IMAGE_MACHINE_TYPE_MISMATCH
+                        : WideImageInWow64 && (AllocationType & MemDifferentImageBaseOk) != 0 ? NTSTATUS.STATUS_IMAGE_AT_DIFFERENT_BASE
                         : ReturnedBase != ViewImageBase ? NTSTATUS.STATUS_IMAGE_NOT_AT_BASE
                         : NTSTATUS.STATUS_SUCCESS;
 

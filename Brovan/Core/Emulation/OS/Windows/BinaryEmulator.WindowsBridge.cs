@@ -8,6 +8,7 @@ using Brovan.Core.Helpers;
 using Brovan.Analysis;
 using static Brovan.Core.Helpers.BinaryHelpers;
 using static Brovan.Core.Emulation.OS.Windows.WinSysHelper;
+using SectionCharacteristics = System.Reflection.PortableExecutable.SectionCharacteristics;
 
 namespace Brovan.Core.Emulation
 {
@@ -1546,6 +1547,11 @@ namespace Brovan.Core.Emulation
         internal static bool IsDynamicallyRelocatable(BinaryFile Binary)
             => (Binary.PE.DllCharacteristics & DllCharacteristics.DynamicBase) != 0 && HasBaseRelocations(Binary);
 
+        internal static bool ContainsCode(BinaryFile Binary)
+            => Binary.EntryPoint != 0
+            || (Binary.Architecture == BinaryArchitecture.x64 ? Binary.PE.OptionalHeader64.SizeOfCode : Binary.PE.OptionalHeader32.SizeOfCode) != 0
+            || Array.Exists(Binary.PE.Sections, Section => (Section.Characteristics & SectionCharacteristics.MemExecute) != 0);
+
         // NT checks the whole table first and maps an image with a damaged one as if it had none.
         private static bool IsRelocationTableSound(ReadOnlySpan<byte> Table, ulong ImageSize)
         {
@@ -2400,7 +2406,7 @@ namespace Brovan.Core.Emulation
                     BaseAddress = PreferredBase;
                 else
                     BaseAddress = GetSuitableBaseAddress(ImageSize, WinSysHelper.AllocationGranularity,
-                        Library.Architecture == BinaryArchitecture.x64 ? WinSysHelper.LowestImage64 : this.BaseAddress);
+                        Library.Architecture == BinaryArchitecture.x64 && !IsX86Guest ? WinSysHelper.LowestImage64 : this.BaseAddress);
 
                 if (BaseAddress == 0)
                 {
