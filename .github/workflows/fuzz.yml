@@ -60,15 +60,16 @@ jobs:
           # --no-install-recommends omits the fuzzer runtime unless requested.
           sudo apt-get install -y --no-install-recommends $PACKAGES
 
+      - name: Checkout libfuzzer-dotnet
+        uses: actions/checkout@v4
+        with:
+          repository: Metalnem/libfuzzer-dotnet
+          ref: bd39d4e88d715ab460a929943645be2a186cde52
+          path: libfuzzer-source
+
       - name: Build libfuzzer-dotnet
-        env:
-          LIBFUZZER_DOTNET_COMMIT: bd39d4e88d715ab460a929943645be2a186cde52
-          LIBFUZZER_DOTNET_SHA256: 90f019e2e9ad3a0b93c7ecc2c5afb2fbfc8b5aab6aac51c7e0d349ec79354f36
         run: |
-          curl -fsSL --retry 5 --retry-all-errors -o libfuzzer-dotnet.cc \
-            "https://raw.githubusercontent.com/Metalnem/libfuzzer-dotnet/$LIBFUZZER_DOTNET_COMMIT/libfuzzer-dotnet.cc"
-          echo "$LIBFUZZER_DOTNET_SHA256  libfuzzer-dotnet.cc" | sha256sum -c -
-          clang -O2 -fsanitize=fuzzer libfuzzer-dotnet.cc -o libfuzzer-dotnet
+          clang -O2 -fsanitize=fuzzer libfuzzer-source/libfuzzer-dotnet.cc -o libfuzzer-dotnet
           test -x ./libfuzzer-dotnet && echo "libfuzzer-dotnet ready"
 
       - name: Build the harness
