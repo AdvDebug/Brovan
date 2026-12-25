@@ -802,15 +802,8 @@ namespace Brovan.Core.Emulation.OS.Windows
     {
         public string DeviceName => "\\Device\\ConDrv";
 
-        private const uint IoctlConDrvReadIo = 0x00500004;
-        private const uint IoctlConDrvCompleteIo = 0x0050000B;
-        private const uint IoctlConDrvReadInput = 0x0050000F;
-        private const uint IoctlConDrvWriteOutput = 0x00500013;
         private const uint IoctlConDrvIssueUserIo = 0x00500016;
-        private const uint IoctlConDrvSetServerInformation = 0x0050001F;
         private const uint IoctlConDrvGetServerPid = 0x00500023;
-        private const uint IoctlConDrvGetDisplayMode = 0x00500027;
-        private const uint IoctlConDrvSetDisplayMode = 0x0050002B;
 
         private const uint ApiGetConsoleCP = 0x01000000;
         private const uint ApiGetConsoleMode = 0x01000001;
@@ -860,32 +853,17 @@ namespace Brovan.Core.Emulation.OS.Windows
                 case IoctlConDrvIssueUserIo:
                     return HandleIssueUserIo(ref Data, Instance);
 
-                case IoctlConDrvGetServerPid:
-                    if (Data.OutputBuffer != null && Data.OutputLength >= 4)
-                    {
-                        BinaryPrimitives.WriteUInt32LittleEndian(Data.OutputBuffer, Instance.WinHelper.PID);
-                        Data.Information = 4;
-                    }
-                    return NTSTATUS.STATUS_SUCCESS;
+                case IoctlConDrvGetServerPid when Data.File.ConsoleKind == ConsoleObjectKind.Connect:
+                    if (Data.OutputLength != sizeof(ulong))
+                        return NTSTATUS.STATUS_INVALID_BUFFER_SIZE;
 
-                case IoctlConDrvGetDisplayMode:
-                    if (Data.OutputBuffer != null && Data.OutputLength >= 4)
-                    {
-                        BinaryPrimitives.WriteUInt32LittleEndian(Data.OutputBuffer, 0);
-                        Data.Information = 4;
-                    }
-                    return NTSTATUS.STATUS_SUCCESS;
+                    // The driver reports no length for these bytes.
+                    return Instance._emulator.WriteMemory(Data.UserBuffer, (ulong)Instance.WinHelper.PID, sizeof(ulong)) ? NTSTATUS.STATUS_SUCCESS
+                        : NTSTATUS.STATUS_ACCESS_VIOLATION;
 
-                case IoctlConDrvReadIo:
-                case IoctlConDrvCompleteIo:
-                case IoctlConDrvReadInput:
-                case IoctlConDrvWriteOutput:
-                case IoctlConDrvSetServerInformation:
-                case IoctlConDrvSetDisplayMode:
+                // The codes of a console server too. The driver serves them on its server handle only.
                 default:
-                    if (Data.OutputBuffer != null && Data.OutputLength > 0)
-                        Array.Clear(Data.OutputBuffer, 0, (int)Data.OutputLength);
-                    return NTSTATUS.STATUS_SUCCESS;
+                    return NTSTATUS.STATUS_INVALID_DEVICE_REQUEST;
             }
         }
 
