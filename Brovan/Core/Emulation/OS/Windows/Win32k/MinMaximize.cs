@@ -22,6 +22,8 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             Minimized,
         }
 
+        // NT: what user32 asks for the child that stops being the maximized one.
+        private const uint GiveBack = 0xCC;
         private const uint StateChanged = 0x8000;
         private const uint NoCopyBits = 0x0100;
         private const ulong Bottom = 1;
@@ -139,6 +141,9 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 case NtUserShowWindow.SW_RESTORE:
                     return Window.Minimized && Window.WasMaximized ? Target.Maximized : Target.Normal;
 
+                case GiveBack:
+                    return Window.MaximizedFromMinimized ? Target.Minimized : Target.Normal;
+
                 default:
                     return Target.Normal;
             }
@@ -153,6 +158,8 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
             if (NoActivate || Command is NtUserShowWindow.SW_SHOWNOACTIVATE or NtUserShowWindow.SW_MINIMIZE or NtUserShowWindow.SW_SHOWMINNOACTIVE)
                 Flags |= Win32kHelper.SwpNoActivate;
+            else if (Command == GiveBack)
+                Flags |= Win32kHelper.SwpNoActivate | Win32kHelper.SwpNoZOrder;
 
             if (Wanted != Target.Minimized)
             {
@@ -164,6 +171,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
                 WindowPlace Normal = Window.NormalPlace ?? new WindowPlace(Window.X, Window.Y, Window.Width, Window.Height);
                 Place = Wanted == Target.Maximized ? Maximum : Win32kHelper.MakeRect(Normal.X, Normal.Y, Normal.Width, Normal.Height);
+                Window.MaximizedFromMinimized = Wanted == Target.Maximized && WasMinimized;
                 Win32kHelper.SetShowState(Window, false, Wanted == Target.Maximized);
             }
             else if (WasMinimized)

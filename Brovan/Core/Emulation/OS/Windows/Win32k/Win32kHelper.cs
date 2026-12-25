@@ -350,7 +350,8 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         internal const uint WindowStyleDlgFrame = 0x00400000;
         internal const uint WindowStyleCaption = WindowStyleBorder | WindowStyleDlgFrame;
         internal const uint WindowStyleThickFrame = 0x00040000;
-        private const uint WindowStyleMaximizeBox = 0x00010000;
+        internal const uint WindowStyleMaximizeBox = 0x00010000;
+        internal const uint WindowStyleMinimizeBox = 0x00020000;
         internal const uint WindowStyleSysMenu = 0x00080000;
         internal const uint WindowStyleVScroll = 0x00200000;
         internal const uint WindowStyleHScroll = 0x00100000;
@@ -982,13 +983,21 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             return FinishWindowPos(Instance, Window, Change);
         }
 
-        private static bool SendWindowPositions(BinaryEmulator Instance, List<Win32kDeferredWindowPos> Positions, int Start)
+        private static bool SendWindowPositions(BinaryEmulator Instance, List<Win32kDeferredWindowPos> Positions, int Start, ulong Result = 1)
         {
+            // NT: xxxEndDeferWindowPosEx activates the first window that asks for it.
+            int Activated = 0;
+            while (Activated < Positions.Count && (Positions[Activated].Flags & SwpNoActivate) != 0)
+                Activated++;
+
             for (int i = Start; i < Positions.Count; i++)
             {
                 WinWindow Window = Instance.WinHelper.GetWindow(Positions[i].Hwnd);
-                if (Window != null && SendWindowPos(Instance, Window, new WinWindowPosChange { Position = Positions[i], Batch = Positions, Next = i + 1 }))
+                if (Window != null && SendWindowPos(Instance, Window, new WinWindowPosChange
+                    { Position = Positions[i], Batch = Positions, Next = i + 1, Activates = i == Activated, Result = Result }))
+                {
                     return true;
+                }
             }
 
             return false;
@@ -998,7 +1007,12 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         {
             Result = Change.Result;
             WinWindow Window = Change.Changed ? null : Instance.WinHelper.GetWindow(Change.Position.Hwnd);
-            if (Window != null && !Window.Destroyed)
+            if (Window != null && !Window.Destroyed && Change.Applied)
+            {
+                if (SendWindowPosChanged(Instance, Window, Change))
+                    return true;
+            }
+            else if (Window != null && !Window.Destroyed)
             {
                 if (Change.CalculatedClient != 0)
                     TakeCalculatedClient(Instance, Window, Change);
@@ -1008,7 +1022,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 if (FinishWindowPos(Instance, Window, Change))
                     return true;
             }
-            else if (!Change.Changed && Change.Batch == null)
+            else if (!Change.Applied && Change.Batch == null)
             {
                 Result = 0;
                 return false;
@@ -1017,7 +1031,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             if (Change.Then != null)
                 return Change.Then.Resume(Instance, ref Result);
 
-            return Change.Batch != null && SendWindowPositions(Instance, Change.Batch, Change.Next);
+            return Change.Batch != null && SendWindowPositions(Instance, Change.Batch, Change.Next, Change.Result);
         }
 
         // NT: xxxCalcValidRects.
@@ -1132,21 +1146,37 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             if (ClientWidth != OldClientWidth || ClientHeight != OldClientHeight)
                 Flags &= ~SwpNoClientSize;
 
-            if ((Flags & SwpChangeMask) == SwpNothingChanged)
-                return false;
-
-            if (!IsOwnedByCurrentThread(Instance, Window))
-            {
-                QueueWindowPosChanged(Instance, GetState(Instance), Window.Hwnd, Flags);
-                return false;
-            }
-
             Change.Position.X = Window.X;
             Change.Position.Y = Window.Y;
             Change.Position.Width = (int)Window.Width;
             Change.Position.Height = (int)Window.Height;
             Change.Position.Flags = Flags;
+            Change.Applied = true;
+
+            // NT: xxxSwpActivate.
+            if (Change.Activates && (Flags & SwpNoActivate) == 0 && IsChild(Window) && IsOwnedByCurrentThread(Instance, Window)
+                && InvokeWindowProc(Instance, Window.Hwnd, Window.WndProc, WM_CHILDACTIVATE, 0, 0, Change))
+            {
+                return true;
+            }
+
+            return SendWindowPosChanged(Instance, Window, Change);
+        }
+
+        private const uint WM_CHILDACTIVATE = 0x0022;
+
+        private static bool SendWindowPosChanged(BinaryEmulator Instance, WinWindow Window, WinWindowPosChange Change)
+        {
             Change.Changed = true;
+            if ((Change.Position.Flags & SwpChangeMask) == SwpNothingChanged)
+                return false;
+
+            if (!IsOwnedByCurrentThread(Instance, Window))
+            {
+                QueueWindowPosChanged(Instance, GetState(Instance), Window.Hwnd, Change.Position.Flags);
+                return false;
+            }
+
             return SendWindowPosMessage(Instance, Window, WM_WINDOWPOSCHANGED, Change.Position, Change);
         }
 
@@ -1223,6 +1253,12 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         private const int MinMaxInfoSize = 40;
         private const int MinMaxMaximum = 8;
 
+        internal static bool IsSmallerThanWorkArea(WinWindow Window)
+        {
+            GdiClipRect Work = Win32kDpi.GetWorkArea(Window.DpiContext);
+            return Window.Width < Work.Right - Work.Left || Window.Height < Work.Bottom - Work.Top;
+        }
+
         // NT: the borders of a maximized child lie outside the client area of its parent.
         internal static GdiClipRect GetMaximizedPlace(BinaryEmulator Instance, WinWindow Window)
         {
@@ -1293,6 +1329,60 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             }
 
             return Place;
+        }
+
+        // NT: xxxArrangeIconicWindows. The windows keep the order of the places they stand nearest to. True while a window
+        // procedure runs, and the syscall then returns the count.
+        internal static bool ArrangeMinimizedWindows(BinaryEmulator Instance, WinWindow Parent, out int Count)
+        {
+            const uint NoCopyBits = 0x0100;
+
+            GetClientSize(Instance, Parent, out int ParentWidth, out int ParentHeight);
+            int Width = WinSysHelper.MinimizedWidth(HostDisplayMetrics.SystemDpi);
+            int Height = WinSysHelper.MinimizedHeight(HostDisplayMetrics.SystemDpi);
+            int Columns = Math.Max(ParentWidth / Width, 1);
+
+            List<WinWindow> Minimized = new List<WinWindow>();
+            for (int i = Parent.Children.Count - 1; i >= 0; i--)
+            {
+                if (Instance.WinHelper.GetWindow(Parent.Children[i]) is { Visible: true, Minimized: true } Child)
+                    Minimized.Add(Child);
+            }
+
+            List<WinWindow> Ordered = new List<WinWindow>(Minimized.Count);
+            foreach (WinWindow Child in Minimized)
+            {
+                int At = 0;
+                while (At < Ordered.Count && !StandsBefore(Child, Ordered[At]))
+                    At++;
+                Ordered.Insert(At, Child);
+            }
+
+            List<Win32kDeferredWindowPos> Positions = new List<Win32kDeferredWindowPos>(Ordered.Count);
+            for (int i = 0; i < Ordered.Count; i++)
+            {
+                Positions.Add(new Win32kDeferredWindowPos
+                {
+                    Hwnd = Ordered[i].Hwnd,
+                    X = i % Columns * Width,
+                    Y = ParentHeight - Height * (i / Columns + 1),
+                    Width = Width,
+                    Height = Height,
+                    Flags = SwpNoZOrder | SwpNoActivate | NoCopyBits,
+                });
+            }
+
+            Count = Positions.Count;
+            return SendWindowPositions(Instance, Positions, 0, (ulong)Count);
+
+            bool StandsBefore(WinWindow First, WinWindow Second)
+            {
+                int FirstRow = NearestRow(First);
+                int SecondRow = NearestRow(Second);
+                return FirstRow != SecondRow ? FirstRow < SecondRow : First.X < Second.X;
+            }
+
+            int NearestRow(WinWindow Child) => (int)Math.Floor(((long)ParentHeight + Height / 2 - Child.Y) / (double)Height);
         }
 
         private static bool IsPlaceTaken(BinaryEmulator Instance, WinWindow Parent, WinWindow Except, in GdiClipRect Place)
@@ -9995,6 +10085,18 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
         private static bool RectContains(in GdiClipRect Rect, int X, int Y) =>
             X >= Rect.Left && X < Rect.Right && Y >= Rect.Top && Y < Rect.Bottom;
+
+        internal const uint FramePartBits = 0xF;
+
+        // NT: the WFMPRESENT, WFVPRESENT, WFHPRESENT and WFCPRESENT bits that xxxCalcClientRect sets.
+        internal static uint GetFrameParts(BinaryEmulator Instance, WinWindow Window)
+        {
+            if (Window.Minimized)
+                return 0;
+
+            GetScrollBarRects(Instance, Window, out GdiClipRect Vertical, out GdiClipRect Horizontal);
+            return (Win32kMenu.GetBar(Window) != null ? 1u : 0) | (IsEmpty(Vertical) ? 0 : 2u) | (IsEmpty(Horizontal) ? 0 : 4u) | (HasCaption(Window.Style) ? 8u : 0);
+        }
 
         // Window rect space. An empty rect is a bar that is not there.
         private static void GetScrollBarRects(BinaryEmulator Instance, WinWindow Window, out GdiClipRect Vertical, out GdiClipRect Horizontal)

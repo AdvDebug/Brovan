@@ -7,7 +7,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
     {
         public NTSTATUS Handle(BinaryEmulator Instance)
         {
-            ulong ParentHwnd = Instance.WinHelper.DesktopAsNull(Instance.WinHelper.GetArg(1));
+            ulong Hwnd = Instance.WinHelper.DesktopAsNull(Instance.WinHelper.GetArg(1));
             bool EnumChildren = Instance.WinHelper.GetArg32(2) != 0;
             uint ThreadId = (uint)Instance.WinHelper.GetArg(4);
             uint MaxCount = (uint)Instance.WinHelper.GetArg(5);
@@ -17,25 +17,29 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             if (NeededPtr == 0 || !Instance.IsRegionMapped(NeededPtr, 4))
                 return NTSTATUS.STATUS_ACCESS_VIOLATION;
 
-            List<ulong> Roots;
-            if (ParentHwnd == 0)
+            // NT: a thread replaces the window that the caller names.
+            WinWindow Window = null;
+            if (Hwnd != 0 && ThreadId == 0)
             {
-                Roots = Instance.WinHelper.TopLevelWindows;
-            }
-            else
-            {
-                WinWindow Parent = Instance.WinHelper.GetWindow(ParentHwnd);
-                if (Parent == null)
+                Window = Instance.WinHelper.GetWindow(Hwnd);
+                if (Window == null)
                 {
                     Instance.SetLastWinError(Win32kHelper.ERROR_INVALID_WINDOW_HANDLE);
-                    return NTSTATUS.STATUS_INVALID_PARAMETER;
+                    return NTSTATUS.STATUS_INVALID_HANDLE;
                 }
-
-                Roots = Parent.Children;
             }
 
             List<ulong> Handles = new List<ulong>();
-            Collect(Instance, Roots, ParentHwnd == 0, EnumChildren, ThreadId, Handles);
+            if (Window != null && EnumChildren)
+            {
+                Collect(Instance, Window.Children, false, true, 0, ThreadId, Handles);
+            }
+            else
+            {
+                // NT: without the children the list goes from the window itself down through its siblings.
+                WinWindow Parent = Window == null ? null : Instance.WinHelper.GetWindow(Window.ParentHwnd);
+                Collect(Instance, Parent?.Children ?? Instance.WinHelper.TopLevelWindows, Parent == null, EnumChildren, Window?.Hwnd ?? 0, ThreadId, Handles);
+            }
 
             // The list user32 walks is terminated by a null entry, and the count covers it.
             uint Needed = (uint)Handles.Count + 1;
@@ -71,19 +75,21 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             return NTSTATUS.STATUS_SUCCESS;
         }
 
-        private static void Collect(BinaryEmulator Instance, List<ulong> Windows, bool BottomFirst, bool Recurse, uint ThreadId, List<ulong> Handles)
+        private static void Collect(BinaryEmulator Instance, List<ulong> Windows, bool BottomFirst, bool Recurse, ulong First, uint ThreadId, List<ulong> Handles)
         {
             for (int i = 0; i < Windows.Count; i++)
             {
                 WinWindow Window = Instance.WinHelper.GetWindow(Windows[BottomFirst ? Windows.Count - 1 - i : i]);
-                if (Window == null)
+                if (Window == null || (First != 0 && Window.Hwnd != First))
                     continue;
+
+                First = 0;
 
                 if (ThreadId == 0 || Window.OwnerThreadId == ThreadId)
                     Handles.Add(Window.Hwnd);
 
                 if (Recurse && Window.Children.Count != 0)
-                    Collect(Instance, Window.Children, false, true, ThreadId, Handles);
+                    Collect(Instance, Window.Children, false, true, 0, ThreadId, Handles);
             }
         }
     }

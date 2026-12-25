@@ -9514,6 +9514,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             const uint PaintBits = UserWindowStateInternalPaint | UserWindowStateUpdateDirty;
             uint State = Emulator.ReadMemoryUInt(Window.ClientWindowAddress + UserWindowPaintStateOffset);
             State = Window.PaintPending ? State | PaintBits : State & ~PaintBits;
+            State = (State & ~Win32kHelper.FramePartBits) | Win32kHelper.GetFrameParts(Emulator, Window);
 
             Emulator._emulator.WriteMemory(Window.ClientWindowAddress + (ulong)UserWindowPaintStateOffset, State, 4);
         }
@@ -9555,6 +9556,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             Emulator._emulator.WriteMemory(Window.ClientWindowAddress + (ulong)UserWindowBandOffset, UserWindowBandDesktop, 4);
             Emulator._emulator.WriteMemory(Window.ClientWindowAddress + (ulong)UserWindowIdOffset, (uint)Window.MenuHandle, 4);
             Emulator._emulator.WriteMemory(Window.ClientWindowAddress + UserWindowMenuOffset, Win32kMenu.GetClientAddress(Window.BarMenu), 8);
+            Emulator._emulator.WriteMemory(Window.ClientWindowAddress + UserWindowSystemMenuOffset, Win32kMenu.GetClientAddress(Window.SystemMenu), 8);
             Emulator._emulator.WriteMemory(Window.ClientWindowAddress + (ulong)UserWindowThreadIdOffset, Window.OwnerThreadId, 4);
             Emulator._emulator.WriteMemory(Window.ClientWindowAddress + (ulong)UserWindowProcessIdOffset, PID, 4);
 
@@ -9590,6 +9592,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         private const int UserWindowScrollInfoOffset = 0x90;
         private const ulong UserWindowMenuOffset = 0x98;
+        private const ulong UserWindowSystemMenuOffset = 0xA0;
         private const ulong UserWindowRegionOffset = 0xA8;
         private const ulong UserScrollInfoSize = 40;
 

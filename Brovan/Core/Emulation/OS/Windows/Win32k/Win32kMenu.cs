@@ -110,6 +110,8 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         private const ulong HbmMenuPopupMaximize = 10;
         private const ulong HbmMenuPopupMinimize = 11;
 
+        private const uint ScSize = 0xF000;
+        private const uint ScMove = 0xF010;
         private const uint ScMinimize = 0xF020;
         private const uint ScMaximize = 0xF030;
         private const uint ScClose = 0xF060;
@@ -1142,6 +1144,33 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
             Result = SystemSubMenu(Instance, Window);
             return false;
+        }
+
+        // NT: xxxSetSysMenu. A window with no system menu of its own shares one, which is set up again before each use.
+        internal static void UpdateSystemMenu(BinaryEmulator Instance, WinWindow Window)
+        {
+            WinMenu Menu = Get(Instance, SystemSubMenu(Instance, Window));
+            if (Menu == null)
+                return;
+
+            uint Style = Window.Style;
+            bool HasMaximizeBox = (Style & Win32kHelper.WindowStyleMaximizeBox) != 0;
+            bool Fills = Window.Maximized && !Window.Minimized && HasMaximizeBox;
+            bool HasDialogFrame = (Style & Win32kHelper.WindowStyleCaption) == Win32kHelper.WindowStyleDlgFrame
+                || (Window.ExStyle & Win32kHelper.WindowExStyleDlgModalFrame) != 0;
+            if (!HasDialogFrame || (Style & (Win32kHelper.WindowStyleMinimizeBox | Win32kHelper.WindowStyleMaximizeBox | Win32kHelper.WindowStyleThickFrame)) != 0)
+            {
+                Enable(ScSize, !Window.Minimized && !Fills && (Style & Win32kHelper.WindowStyleThickFrame) != 0);
+                Enable(ScMinimize, !Window.Minimized && (Style & Win32kHelper.WindowStyleMinimizeBox) != 0);
+                Enable(ScMaximize, HasMaximizeBox && !Window.Maximized);
+                Enable(ScRestore, Window.Minimized || Fills);
+            }
+
+            Enable(ScMove, Window.Minimized ? Window.ParentHwnd != 0 : !Fills || (Window.ParentHwnd == 0 && Win32kHelper.IsSmallerThanWorkArea(Window)));
+            SetDefaultItem(Instance, Menu, Window.Minimized ? ScRestore : ScClose, ByPosition: false);
+
+            void Enable(uint Command, bool Enabled) =>
+                ChangeItemState(Instance, Menu.Handle, Command, Enabled ? 0 : MfsDisabledGrayed, MfsDisabledGrayed);
         }
 
         // For a syscall that goes on with the menu. It runs again from the given address and takes the load like a send.

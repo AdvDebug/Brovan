@@ -3340,6 +3340,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         // NT: the checkpoint. The rectangle a minimized or maximized window goes back to, and WPF_RESTORETOMAXIMIZED.
         internal WindowPlace? NormalPlace;
         internal bool WasMaximized;
+        internal bool MaximizedFromMinimized;
 
         // Counts what the program does to the place or the show state. The host answers a request with its number, and the
         // answer to an older one is out of date. The others are the count at the last change of the state, the position and

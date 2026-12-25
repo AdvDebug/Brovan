@@ -1047,7 +1047,9 @@ namespace Brovan.Core.Emulation.OS.Windows
         internal WindowInsets? OwnFrame;
         internal bool SetsShape;
         internal GdiClipRect[] Shape;
+        internal bool Applied;
         public bool Changed;
+        internal bool Activates = true;
         internal List<Win32k.Win32kHelper.Win32kDeferredWindowPos> Batch;
         public int Next;
         public ulong Result = 1;
