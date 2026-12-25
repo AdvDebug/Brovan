@@ -252,6 +252,10 @@ namespace Brovan.Core.Emulation.OS.Windows
                 if (TokenStatus != NTSTATUS.STATUS_SUCCESS)
                     return TokenStatus;
 
+                NTSTATUS JobStatus = FindInheritedJob(Instance, ProcessFlags, out _);
+                if (JobStatus != NTSTATUS.STATUS_SUCCESS)
+                    return JobStatus;
+
                 uint HardErrorMode = ReadErrorMode(Instance, Attributes);
 
                 // A launch that fails these checks shares nothing.
@@ -345,10 +349,17 @@ namespace Brovan.Core.Emulation.OS.Windows
             Thread.Initial = true;
 
             Instance.WinHelper.WinProcesses.Add(Process);
-            InheritJob(Instance, Process, Pending.ProcessFlags);
+            Status = AssignJobs(Instance, Process, Pending);
 
             ulong ProcessHandle = Instance.WinHelper.HandleManager.AddHandle(Process, AccessMask.ProcessAllAccess, Outputs.ProcessHandleFlags).Handle;
             ulong ThreadHandle = Instance.WinHelper.HandleManager.AddHandle(Thread, AccessMask.ThreadAllAccess, Outputs.ThreadHandleFlags).Handle;
+            if (Status != NTSTATUS.STATUS_SUCCESS)
+            {
+                Process.Remote.Terminate((uint)Status);
+                Instance.WinHelper.CloseHandle(ThreadHandle);
+                Instance.WinHelper.CloseHandle(ProcessHandle);
+                return Status;
+            }
 
             if (ProcessHandlePtr != 0 && Instance.IsRegionMapped(ProcessHandlePtr, (ulong)PointerSize))
                 Instance.WinHelper.WritePointer(ProcessHandlePtr, ProcessHandle);
@@ -374,23 +385,32 @@ namespace Brovan.Core.Emulation.OS.Windows
             return NTSTATUS.STATUS_SUCCESS;
         }
 
-        private static void InheritJob(BinaryEmulator Instance, WinProcess Child, uint ProcessFlags)
+        private static NTSTATUS AssignJobs(BinaryEmulator Instance, WinProcess Process, GuestProcessLauncher.PendingLaunch Pending)
+        {
+            NTSTATUS Status = FindInheritedJob(Instance, Pending.ProcessFlags, out WinJob Inherited);
+            return Status == NTSTATUS.STATUS_SUCCESS && Inherited != null ? Inherited.Assign(Process) : Status;
+        }
+
+        // NT: PspImplicitAssignProcessToJob.
+        private static NTSTATUS FindInheritedJob(BinaryEmulator Instance, uint ProcessFlags, out WinJob Job)
         {
             const uint ProcessCreateFlagsBreakaway = 0x1;
             const uint JobLimitBreakawayOk = 0x800;
             const uint JobLimitSilentBreakawayOk = 0x1000;
 
-            WinJob Job = Instance.WinHelper.OwnProcess?.Job;
+            WinJob Own = Instance.WinHelper.OwnProcess?.Job;
+            uint LeavesOn = JobLimitSilentBreakawayOk | ((ProcessFlags & ProcessCreateFlagsBreakaway) != 0 ? JobLimitBreakawayOk : 0);
+            Job = Own;
+            while (Job != null && (Job.LimitFlags & LeavesOn) != 0)
+                Job = Job.Parent;
+
             if (Job == null)
-                return;
+                return NTSTATUS.STATUS_SUCCESS;
 
-            bool Breakaway = (Job.LimitFlags & JobLimitSilentBreakawayOk) != 0 ||
-                ((ProcessFlags & ProcessCreateFlagsBreakaway) != 0 && (Job.LimitFlags & JobLimitBreakawayOk) != 0);
-            if (Breakaway)
-                return;
+            if ((ProcessFlags & ProcessCreateFlagsBreakaway) != 0 && ReferenceEquals(Job, Own))
+                return NTSTATUS.STATUS_ACCESS_DENIED;
 
-            Child.Job = Job;
-            Job.AddMember(Child);
+            return Job.CheckRoom(null);
         }
 
         // NT: with WriteOutputOnExit the creator gets a handle to the image file.

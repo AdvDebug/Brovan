@@ -376,6 +376,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         STATUS_SECTION_TOO_BIG = 0xC0000040,
         STATUS_PORT_CONNECTION_REFUSED = 0xC0000041,
         STATUS_INVALID_PORT_HANDLE = 0xC0000042,
+        STATUS_QUOTA_EXCEEDED = 0xC0000044,
         STATUS_INVALID_PAGE_PROTECTION = 0xC0000045,
         STATUS_PORT_ALREADY_SET = 0xC0000048,
         STATUS_SECTION_NOT_IMAGE = 0xC0000049,
@@ -1235,6 +1236,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         ProcessQueryLimitedInformation = 0x00001000,
         ProcessSetLimitedInformation = 0x00002000,
         ProcessAllAccess = StandardRightsRequired | Synchronize | 0xFFFF,
+        JobObjectAssignProcess = 0x00000001,
         ThreadTerminate = 0x00000001,
         ThreadSuspendResume = 0x00000002,
         ThreadAlert = 0x00000004,
@@ -4394,9 +4396,125 @@ namespace Brovan.Core.Emulation.OS.Windows
 
     public sealed class WinJob : IHandleObject
     {
+        private const int MaxParents = 100;
+
         public string Name;
         public bool IsTerminated;
+        // Also the processes of the jobs nested in this one.
         public readonly List<WinProcess> Members = new List<WinProcess>();
+        internal WinJob Parent { get; private set; }
+
+        internal bool IsWithin(WinJob Outer)
+        {
+            for (WinJob Level = this; Level != null; Level = Level.Parent)
+            {
+                if (ReferenceEquals(Level, Outer))
+                    return true;
+            }
+
+            return false;
+        }
+
+        // NT (PsAssignProcessToJobObject): a process moves down to a job below its own, or its job becomes the parent of a job that never had a process.
+        internal NTSTATUS Assign(WinProcess Process)
+        {
+            WinJob Current = Process.Job;
+            if (Current != null && Current.IsWithin(this))
+                return NTSTATUS.STATUS_SUCCESS;
+
+            bool Nests = Current != null && !IsWithin(Current);
+            if (Nests)
+            {
+                if (Parent != null || Members.Count != 0)
+                    return NTSTATUS.STATUS_ACCESS_DENIED;
+
+                if ((HasUiLimits && Current.ChainHasUiLimits()) || Current.CountParents() >= MaxParents)
+                    return NTSTATUS.STATUS_NOT_SUPPORTED;
+            }
+
+            NTSTATUS Status = CheckRoom(Current);
+            if (Status != NTSTATUS.STATUS_SUCCESS)
+                return Status;
+
+            if (Nests)
+                Parent = Current;
+
+            Process.Job = this;
+            for (WinJob Level = this; Level != null; Level = Level.Parent)
+                Level.AddMember(Process);
+
+            return NTSTATUS.STATUS_SUCCESS;
+        }
+
+        internal NTSTATUS CheckRoom(WinJob Above)
+        {
+            const uint LimitActiveProcess = 0x8;
+
+            for (WinJob Level = this; Level != null && !ReferenceEquals(Level, Above); Level = Level.Parent)
+            {
+                if ((Level.LimitFlags & LimitActiveProcess) != 0 && Level.CountActive() >= Level.ActiveProcessLimit)
+                    return NTSTATUS.STATUS_QUOTA_EXCEEDED;
+            }
+
+            return NTSTATUS.STATUS_SUCCESS;
+        }
+
+        // NT (PspSetUILimitJobObject): of the jobs around one process, only one has user interface limits.
+        internal NTSTATUS SetUiRestrictions(uint Class)
+        {
+            const uint ValidClasses = 0x3FF;
+
+            if ((Class & ~ValidClasses) != 0)
+                return NTSTATUS.STATUS_INVALID_PARAMETER;
+
+            if (Parent != null && Parent.ChainHasUiLimits())
+                return NTSTATUS.STATUS_NOT_SUPPORTED;
+
+            foreach (WinProcess Process in Members)
+            {
+                for (WinJob Level = Process.Job; Level != null && !ReferenceEquals(Level, this); Level = Level.Parent)
+                {
+                    if (Level.HasUiLimits)
+                        return NTSTATUS.STATUS_NOT_SUPPORTED;
+                }
+            }
+
+            HasUiLimits |= Class != UiRestrictionsClass;
+            UiRestrictionsClass = Class;
+            return NTSTATUS.STATUS_SUCCESS;
+        }
+
+        private bool ChainHasUiLimits()
+        {
+            for (WinJob Level = this; Level != null; Level = Level.Parent)
+            {
+                if (Level.HasUiLimits)
+                    return true;
+            }
+
+            return false;
+        }
+
+        private int CountParents()
+        {
+            int Count = 0;
+            for (WinJob Level = Parent; Level != null; Level = Level.Parent)
+                Count++;
+
+            return Count;
+        }
+
+        private uint CountActive()
+        {
+            uint Active = 0;
+            foreach (WinProcess Process in Members)
+            {
+                if (WinSysHelper.IsProcessAlive(Process))
+                    Active++;
+            }
+
+            return Active;
+        }
 
         internal void AddMember(WinProcess Process)
         {
@@ -4419,7 +4537,8 @@ namespace Brovan.Core.Emulation.OS.Windows
         public uint PriorityClass;
         public uint SchedulingClass;
 
-        public uint UiRestrictionsClass;
+        public uint UiRestrictionsClass { get; private set; }
+        private bool HasUiLimits;
         public uint EndOfJobTimeAction;
 
         public ulong CompletionPort;

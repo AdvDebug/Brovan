@@ -59,8 +59,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 case JOBOBJECTINFOCLASS.JobObjectBasicLimitInformation:
                     return SetBasicLimitInformation(Instance, Job, Data);
                 case JOBOBJECTINFOCLASS.JobObjectBasicUIRestrictions:
-                    Job.UiRestrictionsClass = ReadUInt32(Data, 0x00);
-                    return NTSTATUS.STATUS_SUCCESS;
+                    return Job.SetUiRestrictions(ReadUInt32(Data, 0x00));
                 case JOBOBJECTINFOCLASS.JobObjectEndOfJobTimeInformation:
                     Job.EndOfJobTimeAction = ReadUInt32(Data, 0x00);
                     return NTSTATUS.STATUS_SUCCESS;

@@ -13091,7 +13091,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                     return NTSTATUS.STATUS_OBJECT_TYPE_MISMATCH;
             }
 
-            if (Process.Job == null || (Job != null && !ReferenceEquals(Process.Job, Job)))
+            if (Process.Job == null || (Job != null && !Process.Job.IsWithin(Job)))
                 return NTSTATUS.STATUS_PROCESS_NOT_IN_JOB;
 
             return NTSTATUS.STATUS_PROCESS_IN_JOB;
@@ -13099,21 +13099,15 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         public NTSTATUS AssignProcessToJobHandle(ulong JobHandle, ulong ProcessHandle)
         {
-            WinJob Job = GetJobByHandle(JobHandle, AccessMask.GiveTemp);
-            if (Job == null)
-                return NTSTATUS.STATUS_INVALID_HANDLE;
-
-            NTSTATUS Status = ResolveProcessHandle(ProcessHandle, AccessMask.GiveTemp, out WinProcess Process);
+            NTSTATUS Status = ReferenceObjectByHandle(JobHandle, AccessMask.JobObjectAssignProcess, out WinJob Job);
             if (Status != NTSTATUS.STATUS_SUCCESS)
                 return Status;
 
-            if (Process.Job != null && !ReferenceEquals(Process.Job, Job))
-                return NTSTATUS.STATUS_ACCESS_DENIED;
+            Status = ResolveProcessHandle(ProcessHandle, AccessMask.ProcessSetQuota | AccessMask.ProcessTerminate, out WinProcess Process);
+            if (Status != NTSTATUS.STATUS_SUCCESS)
+                return Status;
 
-            Process.Job = Job;
-            Job.AddMember(Process);
-
-            return NTSTATUS.STATUS_SUCCESS;
+            return IsProcessAlive(Process) ? Job.Assign(Process) : NTSTATUS.STATUS_ACCESS_DENIED;
         }
 
         // Statuses follow ObReferenceObjectByHandle.
