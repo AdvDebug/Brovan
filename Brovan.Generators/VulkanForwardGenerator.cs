@@ -2911,7 +2911,7 @@ namespace Brovan.Generators
                 case "vkCmdEndRendering2KHR": line = "st.EndInstance(p0, false);"; break;
                 case "vkCmdBeginRendering": line = "st.BeginRendering(p0, p1);"; break;
                 case "vkBeginCommandBuffer":
-                    post.Add("                if (rr >= 0) st.BeginRecording(p0, p1, true);");
+                    post.Add("                if (rr >= 0) st.BeginRecording(p0, p1, true);\n                else st.ResetRecording(p0);");
                     line = "st.BeginRecording(p0, p1, false);";
                     break;
                 case "vkCmdSetColorBlendEnableEXT":
