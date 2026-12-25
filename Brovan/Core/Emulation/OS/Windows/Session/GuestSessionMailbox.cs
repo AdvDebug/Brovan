@@ -81,7 +81,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         private const string FileName = "mailboxes.bin";
 
         private const int LaneCount = GuestSession.SlotCount + 1;
-        private const int SharedLane = GuestSession.SlotCount;
+        internal const int SharedLane = GuestSession.SlotCount;
         internal const int LaneSize = 0x10000;
 
         private const int HeadSize = (GuestSession.SlotCount * LaneCount + 0xFFF) & ~0xFFF;
@@ -147,7 +147,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                     return Claim.Unavailable;
 
                 SessionMapping Mapping = Lanes.Mapping;
-                int Lane = LaneOffset(Index);
+                int Lane = LaneOffset(Lanes, Index);
                 if (Sender < 0)
                     MailboxLane.ReclaimStale(Mapping, Lane, ResponseTimeoutMilliseconds);
 
@@ -176,13 +176,14 @@ namespace Brovan.Core.Emulation.OS.Windows
             Result = 0;
             Answered = false;
 
-            SessionMapping? Mapping = Lease()?.Mapping;
-            if (Mapping == null)
+            SessionParts? Lanes = Lease();
+            if (Lanes == null)
                 return true;
 
             try
             {
-                int Lane = LaneOffset(LaneIndex(Target.Slot, GuestSession.OwnSlot));
+                SessionMapping Mapping = Lanes.Mapping;
+                int Lane = LaneOffset(Lanes, LaneIndex(Target.Slot, GuestSession.OwnSlot));
                 MailboxLane.Take Ended = MailboxLane.TryTake(Mapping, Lane, Token, PayloadSpan(Mapping, Lane), Output, out Status, out OutputLength,
                     out Result);
                 if (Ended == MailboxLane.Take.Pending)
@@ -216,7 +217,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 if (!Lanes.IsPlaced(Index))
                     return 0;
 
-                MailboxLane.State Current = MailboxLane.StateOf(MailboxLane.Claim(Lanes.Mapping, LaneOffset(Index)));
+                MailboxLane.State Current = MailboxLane.StateOf(MailboxLane.Claim(Lanes.Mapping, LaneOffset(Lanes, Index)));
                 return Current == MailboxLane.State.Free || GuestSession.OwnSlot < 0 ? 0 : int.MaxValue;
             }
             finally
@@ -234,14 +235,15 @@ namespace Brovan.Core.Emulation.OS.Windows
             OutputLength = 0;
             Result = 0;
 
-            SessionMapping? Mapping = Lease()?.Mapping;
-            if (Mapping == null)
+            SessionParts? Lanes = Lease();
+            if (Lanes == null)
                 return Reason;
 
             MailboxOutcome Outcome;
             try
             {
-                int Lane = LaneOffset(LaneIndex(Target.Slot, GuestSession.OwnSlot));
+                SessionMapping Mapping = Lanes.Mapping;
+                int Lane = LaneOffset(Lanes, LaneIndex(Target.Slot, GuestSession.OwnSlot));
                 MailboxLane.Take Ended = MailboxLane.Abandon(Mapping, Lane, Token, PayloadSpan(Mapping, Lane), Output, out Status, out OutputLength,
                     out Result);
                 Settle(Ended, Reason, out Outcome, out Certainty);
@@ -283,13 +285,12 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return false;
             }
 
-            int Used = GuestSession.Observed.SlotsUsed;
-            for (int i = 0; i <= Used; i++)
+            int Slots = GuestSession.Observed.SlotsEverTaken;
+            for (int i = 0; i <= Slots; i++)
             {
-                int Place = (_nextLane + i) % (Used + 1);
-                int From = Place < Used ? Place : SharedLane;
+                int From = SenderAt(_nextLane + i, Slots);
                 int Index = LaneIndex(Own.Slot, From);
-                int Lane = LaneOffset(Index);
+                int Lane = LaneOffset(Lanes, Index);
                 if (!Lanes.IsPlaced(Index)
                     || !MailboxLane.TryBegin(Lanes.Mapping, Lane, Own, out ulong Token, out Sender, out Operation, out Address, out Argument, out Length))
                     continue;
@@ -300,7 +301,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 _activeLane = Lane;
                 _activeToken = Token;
                 _activeMapping = Lanes;
-                _nextLane = Place + 1;
+                _nextLane = (_nextLane + i + 1) % (Slots + 1);
                 return true;
             }
 
@@ -358,16 +359,16 @@ namespace Brovan.Core.Emulation.OS.Windows
             bool Moved = false;
             try
             {
-                int Used = GuestSession.SlotsUsedLocked;
-                for (int Other = -1; Other < Used; Other++)
+                int Slots = GuestSession.SlotsEverTakenLocked;
+                for (int Other = -1; Other < Slots; Other++)
                 {
                     int Index = LaneIndex(Member.Slot, Other);
-                    Moved |= Lanes.IsPlaced(Index) && MailboxLane.FenceTarget(Lanes.Mapping, LaneOffset(Index), Member, Dead);
+                    Moved |= Lanes.IsPlaced(Index) && MailboxLane.FenceTarget(Lanes.Mapping, LaneOffset(Lanes, Index), Member, Dead);
                     if (Other < 0)
                         continue;
 
                     Index = LaneIndex(Other, Member.Slot);
-                    Moved |= Lanes.IsPlaced(Index) && MailboxLane.FenceSender(Lanes.Mapping, LaneOffset(Index), Member);
+                    Moved |= Lanes.IsPlaced(Index) && MailboxLane.FenceSender(Lanes.Mapping, LaneOffset(Lanes, Index), Member);
                 }
             }
             finally
@@ -402,7 +403,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                     return;
 
                 if (_leases == 0)
-                    Lanes.Mapping.Dispose();
+                    Lanes.Dispose();
                 else
                     _detached = Lanes;
             }
@@ -449,7 +450,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             {
                 if (--_leases == 0 && _detached != null)
                 {
-                    _detached.Mapping.Dispose();
+                    _detached.Dispose();
                     _detached = null;
                 }
             }
@@ -488,6 +489,13 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         private static int LaneIndex(int Target, int Sender) => Target * LaneCount + (Sender >= 0 ? Sender : SharedLane);
 
-        private static int LaneOffset(int Index) => HeadSize + Index * LaneSize;
+        private static int LaneOffset(SessionParts Lanes, int Index) => (int)Lanes.OffsetOf(Index);
+
+        // Each step names another sender: the slots that were ever taken, and the senders without one.
+        internal static int SenderAt(int Step, int Slots)
+        {
+            int Place = Step % (Slots + 1);
+            return Place < Slots ? Place : SharedLane;
+        }
     }
 }

@@ -52,9 +52,9 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         private const int MembershipEpochOffset = TableSize;
 
-        // How many slots, from the first one, a member ever took. It only grows, and a member takes the lowest free slot.
-        private const int SlotsUsedOffset = MembershipEpochOffset + 8;
-        private const int LastCheckOffset = SlotsUsedOffset + 8;
+        // It only grows. A member takes the lowest free slot, so every slot that was ever taken lies before it.
+        private const int SlotsEverTakenOffset = MembershipEpochOffset + 8;
+        private const int LastCheckOffset = SlotsEverTakenOffset + 8;
         private const int ClaimEpochsOffset = LastCheckOffset + 8;
         private const int CellsOffset = ClaimEpochsOffset + SlotCount * 8;
         private const int CellCount = SlotCount * 4;
@@ -213,7 +213,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             try
             {
                 File.WriteAllBytes(Temporary, Record);
-                File.Move(Temporary, Final, false);
+                GeneralHelper.IO.MoveToFreeHostName(Temporary, Final);
             }
             catch (Exception Error) when (Error is IOException || Error is UnauthorizedAccessException)
             {
@@ -580,7 +580,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                     return SpawnLookup.Busy;
 
                 Epoch = _table.ReadUInt64(MembershipEpochOffset);
-                for (int Index = 0; Index < SlotsUsedLocked; Index++)
+                for (int Index = 0; Index < SlotsEverTakenLocked; Index++)
                 {
                     int Offset = SlotOffset(Index);
                     uint State = _table.ReadUInt32(Offset + StateOffset);
@@ -751,7 +751,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 if (!Lock.Held)
                     return false;
 
-                for (int Index = 0; Index < SlotsUsedLocked; Index++)
+                for (int Index = 0; Index < SlotsEverTakenLocked; Index++)
                 {
                     int Offset = SlotOffset(Index);
                     if (_table.ReadUInt32(Offset + StateOffset) == SlotLive && _table.ReadUInt32(Offset + HostProcessIdOffset) == HostProcessId)
@@ -787,7 +787,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 if (!Lock.Held)
                     return false;
 
-                for (int Index = 0; Index < SlotsUsedLocked; Index++)
+                for (int Index = 0; Index < SlotsEverTakenLocked; Index++)
                 {
                     int Offset = SlotOffset(Index);
                     uint Token = _table.ReadUInt32(Offset + SpawnTokenOffset);
@@ -820,7 +820,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 if (!Lock.Held)
                     return;
 
-                for (int Index = 0; Index < SlotsUsedLocked; Index++)
+                for (int Index = 0; Index < SlotsEverTakenLocked; Index++)
                 {
                     int Offset = SlotOffset(Index);
                     if (_table.ReadUInt32(Offset + StateOffset) != SlotLive)
@@ -1164,9 +1164,9 @@ namespace Brovan.Core.Emulation.OS.Windows
         internal static SessionView Observed => Volatile.Read(ref _observed);
 
         // The caller holds the session lock.
-        internal static int SlotsUsedLocked => ReadSlotsUsed(_table);
+        internal static int SlotsEverTakenLocked => ReadSlotsEverTaken(_table);
 
-        private static int ReadSlotsUsed(SessionMapping Table) => (int)Math.Min(Table.ReadUInt32(SlotsUsedOffset), SlotCount);
+        private static int ReadSlotsEverTaken(SessionMapping Table) => (int)Math.Min(Table.ReadUInt32(SlotsEverTakenOffset), SlotCount);
 
         internal static long HostExitGeneration => Interlocked.Read(ref _hostExitGeneration);
 
@@ -1201,7 +1201,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         {
             // The epoch comes first, so a view with a new epoch has the count that belongs to it.
             ulong Epoch = Table.ReadUInt64(MembershipEpochOffset);
-            int Used = ReadSlotsUsed(Table);
+            int Used = ReadSlotsEverTaken(Table);
             int Own = _ownSlot;
             uint Control = Own >= 0 ? Table.ReadUInt32(SlotOffset(Own) + ControlOffset) : ControlNone;
             ulong CannotWake = 0;
@@ -1224,7 +1224,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                     return false;
 
                 uint Published = Epoch == Current.Epoch && !ClearsControl && Control == ControlNone ? Current.Control : Control;
-                if (Epoch == Current.Epoch && Published == Current.Control && CannotWake == Current.CannotWake && Ending == Current.Ending && Used == Current.SlotsUsed)
+                if (Epoch == Current.Epoch && Published == Current.Control && CannotWake == Current.CannotWake && Ending == Current.Ending && Used == Current.SlotsEverTaken)
                     return false;
 
                 SessionView Next = new SessionView(Epoch, Published, CannotWake, Ending, Used);
@@ -1410,7 +1410,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             try
             {
-                for (int Slot = 0; Slot < ReadSlotsUsed(Table); Slot++)
+                for (int Slot = 0; Slot < ReadSlotsEverTaken(Table); Slot++)
                 {
                     if (HasFenceIntentLocked(Slot))
                         FinishFenceLocked(Slot);
@@ -1773,6 +1773,8 @@ namespace Brovan.Core.Emulation.OS.Windows
                 {
                     if (!TryWatchOwnSlot(View, Due, Everything, CrashCheck, CheckAsked, ref NextCrashCheck, ref Retry, out Request, out ExitCode, out Ending))
                         return;
+
+                    NextFull = WakeForCheck(NextFull, NextCrashCheck, Now);
                 }
 
                 // NT: termination leaves the exit status intact once exit starts.
@@ -1882,7 +1884,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         {
             Slot = -1;
 
-            for (int Index = 0; Index < SlotsUsedLocked; Index++)
+            for (int Index = 0; Index < SlotsEverTakenLocked; Index++)
             {
                 int Offset = SlotOffset(Index);
                 if (_table.ReadUInt32(Offset + StateOffset) != SlotLive || _table.ReadUInt32(Offset + GuestProcessIdOffset) != GuestProcessId)
@@ -1901,8 +1903,10 @@ namespace Brovan.Core.Emulation.OS.Windows
             return false;
         }
 
-        // One member asks the host about all of them, and the others take its time. The time is written after a whole check, so one that
-        // dies on the way leaves the old time.
+        // A check that is due already waits for the lock, and the retry wakes for it.
+        internal static long WakeForCheck(long Full, long Check, long Now) => Check > Now ? Math.Min(Full, Check) : Full;
+
+        // The time goes in after the whole check, so a member that dies on the way leaves the old one.
         private static long CheckMembersLocked(bool Asked)
         {
             long Now = Environment.TickCount64;
@@ -1926,7 +1930,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         {
             int Count = 0;
 
-            for (int Index = 0; Index < SlotsUsedLocked; Index++)
+            for (int Index = 0; Index < SlotsEverTakenLocked; Index++)
             {
                 int Offset = SlotOffset(Index);
                 uint State = _table.ReadUInt32(Offset + StateOffset);
@@ -1964,7 +1968,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 if (!Lock.Held)
                     return false;
 
-                for (int Index = 0; Index < SlotsUsedLocked; Index++)
+                for (int Index = 0; Index < SlotsEverTakenLocked; Index++)
                 {
                     int Offset = SlotOffset(Index);
                     if (_table.ReadUInt32(Offset + StateOffset) == SlotLive && (_table.ReadUInt16(Offset + WakeOffset) & BackgroundBit) == 0
@@ -2023,7 +2027,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             _cannotWakePublished = !CanRing;
 
             _table.WriteUInt64(ClaimEpochsOffset + Slot * 8, _table.ReadUInt64(MembershipEpochOffset) + 1);
-            _table.WriteUInt32(SlotsUsedOffset, (uint)Math.Max(SlotsUsedLocked, Slot + 1));
+            _table.WriteUInt32(SlotsEverTakenOffset, (uint)Math.Max(SlotsEverTakenLocked, Slot + 1));
             _table.WriteUInt32(Offset + StateOffset, SlotLive);
             AdvanceMembershipLocked();
             _table.Flush();
@@ -2060,7 +2064,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         // A member that published its exit keeps its slot until its host ends, and the session ends with the last of them.
         private static bool HasOtherHolderLocked()
         {
-            for (int Index = 0; Index < SlotsUsedLocked; Index++)
+            for (int Index = 0; Index < SlotsEverTakenLocked; Index++)
             {
                 int Offset = SlotOffset(Index);
                 if (_table.ReadUInt32(Offset + StateOffset) != SlotFree && _table.ReadUInt32(Offset + ControlOffset) != ControlLeft
@@ -2106,8 +2110,6 @@ namespace Brovan.Core.Emulation.OS.Windows
         }
 
         private const int LivenessCacheMilliseconds = 100;
-
-        // The members, and the processes that opened the session and have no slot yet.
         private const int LivenessCacheLimit = SlotCount + OpenerSlots;
 
         // A liveness result is valid only for the host-exit generation in which its probe started.
@@ -2333,7 +2335,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         Busy,
     }
 
-    internal sealed record SessionView(ulong Epoch, uint Control, ulong CannotWake, ulong Ending, int SlotsUsed);
+    internal sealed record SessionView(ulong Epoch, uint Control, ulong CannotWake, ulong Ending, int SlotsEverTaken);
 
     internal static unsafe class SessionHolders
     {

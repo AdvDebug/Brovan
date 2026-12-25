@@ -60,7 +60,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         private const int ObjectsOffset = RegistrationsOffset + RegistrationCapacity * RegistrationEntryStride;
         private const int RegionBytes = ObjectsOffset + ObjectCapacity * ObjectEntryStride;
 
-        // The launch cells lie in the head of the file, before the regions. Only a holder of the session lock writes a cell.
+        // Only a holder of the session lock writes a cell.
         internal const int LaunchCellCapacity = 16;
         private const int CellStateField = 0x00;
         private const int CellPerAppField = 0x08;
@@ -497,7 +497,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             lock (Sync)
             {
-                _table?.Mapping.Dispose();
+                _table?.Dispose();
                 _table = null;
             }
         }
@@ -556,7 +556,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             return Holder == 0 ? null : Region;
         }
 
-        private static byte* RegionAt(int Slot) => _table.Mapping.Base + HeadBytes + (long)Slot * RegionBytes;
+        private static byte* RegionAt(int Slot) => _table.Mapping.Base + _table.OffsetOf(Slot);
 
         private static byte* OxidEntryAt(byte* Region, int Index) => Region + RegionHeaderBytes + (long)Index * OxidEntryStride;
 

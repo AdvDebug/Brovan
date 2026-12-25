@@ -144,10 +144,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         }
     }
 
-    // A session file with a large place for each of its parts, of which most are never used. A write through a view has no answer
-    // for a full disk, so a part gets its place on the disk through the file first. The head says which parts have one, and it is
-    // there from the start.
-    internal sealed unsafe class SessionParts
+    internal sealed unsafe class SessionParts : IDisposable
     {
         private static readonly byte[] Zeros = new byte[0x10000];
 
@@ -168,7 +165,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             this.PartBytes = PartBytes;
         }
 
-        /// <param name="HeadBytes">One byte for each part, and what the client keeps before the parts.</param>
+        // The head has one byte for each part, and behind them what the client keeps there.
         internal static SessionParts Open(string Location, int HeadBytes, int PartBytes, int Parts)
         {
             long Length = HeadBytes + (long)PartBytes * Parts;
@@ -195,7 +192,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                         throw new IOException("There is no space on the disk.");
                 }
 
-                File.Move(Temporary, Location, false);
+                GeneralHelper.IO.MoveToFreeHostName(Temporary, Location);
                 return true;
             }
             catch (Exception Error) when (Error is IOException || Error is UnauthorizedAccessException)
@@ -208,15 +205,17 @@ namespace Brovan.Core.Emulation.OS.Windows
             }
         }
 
+        internal long OffsetOf(int Part) => First + (long)Part * PartBytes;
+
         internal bool IsPlaced(int Part) => Volatile.Read(ref Mapping.Base[Part]) != 0;
 
-        // One caller at a time for a part. Nobody reads a part before it has its place.
+        // A write through a view has no answer for a full disk, so the zeros go through the file. One caller at a time for a part.
         internal bool TryPlace(int Part)
         {
             if (IsPlaced(Part))
                 return true;
 
-            if (!WriteZeros(Mapping.BackingFile, First + (long)Part * PartBytes, PartBytes))
+            if (!WriteZeros(Mapping.BackingFile, OffsetOf(Part), PartBytes))
             {
                 if (!RefusalReported)
                     Utils.LogError($"[SessionParts] The disk has no space for {PartBytes >> 10} KB of {Path.GetFileName(Location)}.");
@@ -227,6 +226,8 @@ namespace Brovan.Core.Emulation.OS.Windows
             Volatile.Write(ref Mapping.Base[Part], 1);
             return true;
         }
+
+        public void Dispose() => Mapping.Dispose();
 
         private static bool TryWriteZeros(SafeFileHandle File, long Offset, int Length)
         {

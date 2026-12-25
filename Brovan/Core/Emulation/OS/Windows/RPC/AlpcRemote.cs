@@ -932,7 +932,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 if (Record == null)
                     continue;
 
-                for (int Slot = 0; Slot < GuestSession.Observed.SlotsUsed; Slot++)
+                for (int Slot = 0; Slot < GuestSession.Observed.SlotsEverTaken; Slot++)
                 {
                     SessionRing Lane = Record.Lane(Slot);
                     while (TryTakeConnectEntry(Lane, Slot, out ulong ChannelId, out ulong Holder))

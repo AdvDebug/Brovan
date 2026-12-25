@@ -128,7 +128,6 @@ namespace Brovan.Core.Settings
 
         public static int RunningObjectBytes { get; private set; }
 
-        // The guest processes of a session, each in a host process of its own. No more than GuestSession has slots.
         public static int SessionProcesses { get; private set; }
 
         // The pixels of one pattern brush, which the host keeps with 32 bits each.

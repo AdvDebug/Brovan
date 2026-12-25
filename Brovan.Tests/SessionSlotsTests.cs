@@ -47,6 +47,45 @@ namespace Brovan.Tests
         }
 
         [Fact]
+        public void AMemberThatTookTheTimeOfAnotherWakesWhenItEnds()
+        {
+            // It looked 900 ms after the check of the other one, and its own round ends 900 ms after it is due.
+            Assert.False(GuestSession.IsCheckDue(50_900, 50_000, false, out long Next));
+            Assert.Equal(51_000, GuestSession.WakeForCheck(50_900 + Second, Next, 50_900));
+
+            // A check that missed the lock is due already, and must not make the watcher spin.
+            Assert.Equal(51_900, GuestSession.WakeForCheck(51_900, 50_900, 50_900));
+            Assert.Equal(51_900, GuestSession.WakeForCheck(51_900, 0, 50_900));
+        }
+
+        [Theory]
+        [InlineData(0)]
+        [InlineData(1)]
+        [InlineData(3)]
+        [InlineData(GuestSession.SlotCount)]
+        public void AWalkOfTheLanesTakesEachSenderOnce(int Slots)
+        {
+            HashSet<int> Every = new HashSet<int>(Enumerable.Range(0, Slots)) { GuestSessionMailbox.SharedLane };
+            for (int First = 0; First <= Slots; First++)
+            {
+                List<int> Seen = new List<int>();
+                for (int Step = 0; Step <= Slots; Step++)
+                    Seen.Add(GuestSessionMailbox.SenderAt(First + Step, Slots));
+
+                Assert.Equal(Every.Count, Seen.Count);
+                Assert.True(Every.SetEquals(Seen));
+            }
+        }
+
+        [Fact]
+        public void TheLaneOfANewMemberComesWithTheNextView()
+        {
+            const int NewSlot = 5;
+            Assert.DoesNotContain(NewSlot, Enumerable.Range(0, 3).Select(static Step => GuestSessionMailbox.SenderAt(Step, 2)));
+            Assert.Contains(NewSlot, Enumerable.Range(0, NewSlot + 2).Select(static Step => GuestSessionMailbox.SenderAt(Step, NewSlot + 1)));
+        }
+
+        [Fact]
         public void ACheckThatSomebodyAskedForAlwaysRuns()
         {
             Assert.True(GuestSession.IsCheckDue(50_010, 50_000, true, out long Next));
