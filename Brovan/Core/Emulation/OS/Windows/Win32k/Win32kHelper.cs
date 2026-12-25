@@ -9768,6 +9768,9 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             if (Previous == 0 && Helper.ForegroundWindow == 0)
                 return;
 
+            // NT: xxxDeactivate.
+            PostNotification(Instance, GetCaptureWindow(Instance), WM_CANCELMODE, 0, 0, FromHost);
+
             WinWindow Old = Helper.GetWindow(Previous);
             if (Old != null)
             {
