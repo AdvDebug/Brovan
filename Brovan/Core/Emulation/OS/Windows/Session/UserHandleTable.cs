@@ -96,19 +96,20 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return null;
             }
 
-            IntPtr Shared = IntPtr.Zero;
+            // A system call writes to an address of the guest whatever its protection is, and such a write must not reach the other processes.
+            IntPtr Shown = Own;
             if (File != null)
             {
-                Shared = Instance._emulator.AdoptSharedStorage((IntPtr)File.Base, FileBytes, File, File.BackingFile, 0);
-                if (Shared == IntPtr.Zero)
+                Shown = File.TryAddPrivateView(Bytes);
+                if (Shown == IntPtr.Zero || Instance._emulator.AdoptSharedStorage(Shown, Bytes, File, File.BackingFile, 0) == IntPtr.Zero)
                 {
                     File.Dispose();
                     return null;
                 }
             }
 
-            return TryMap(Instance, Own, Shared == IntPtr.Zero ? Own : Shared, out ulong Address)
-                ? new UserHandleTable(Own, Shared, Address, Member, Instance.WinHelper.PID, GuestSession.IsHolderAliveCached, GuestSession.IsHolderGone)
+            return TryMap(Instance, Own, Shown, out ulong Address)
+                ? new UserHandleTable(Own, File == null ? IntPtr.Zero : (IntPtr)File.Base, Address, Member, Instance.WinHelper.PID, GuestSession.IsHolderAliveCached, GuestSession.IsHolderGone)
                 : null;
         }
 

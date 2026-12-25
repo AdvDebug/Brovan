@@ -12,6 +12,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         private FileStream Stream;
         private MemoryMappedFile Map;
         private MemoryMappedViewAccessor View;
+        private WinImageLayoutCache.View PrivateView;
 
         internal byte* Base { get; private set; }
 
@@ -45,6 +46,21 @@ namespace Brovan.Core.Emulation.OS.Windows
         }
 
         internal void FlushToDisk() => View.Flush();
+
+        // A page follows the file until the first write through this view, and that write stays in this process.
+        internal IntPtr TryAddPrivateView(long Bytes)
+        {
+            try
+            {
+                PrivateView = WinImageLayoutCache.View.Create(Map, Bytes, MemoryMappedFileAccess.CopyOnWrite, OwnsMapping: false);
+                return PrivateView.Pointer;
+            }
+            catch (Exception Error) when (Error is IOException || Error is UnauthorizedAccessException || Error is ArgumentException)
+            {
+                Utils.LogError($"[SessionMapping] No private view of {Bytes} bytes: {Error.Message}");
+                return IntPtr.Zero;
+            }
+        }
 
         private SessionMapping(FileStream Stream, MemoryMappedFile Map, MemoryMappedViewAccessor View, byte* Base, long Length)
         {
@@ -135,9 +151,11 @@ namespace Brovan.Core.Emulation.OS.Windows
                 View.SafeMemoryMappedViewHandle.Dispose();
 
             View.Dispose();
+            PrivateView?.Dispose();
             Map.Dispose();
             Stream?.Dispose();
             View = null;
+            PrivateView = null;
             Map = null;
             Stream = null;
             Base = null;
