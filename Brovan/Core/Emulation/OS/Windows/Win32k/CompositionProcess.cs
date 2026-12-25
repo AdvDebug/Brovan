@@ -174,6 +174,19 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
         internal void MarkChanged(BinaryEmulator Instance, in CompositionChange Change, bool Due = true)
         {
+            // NT keeps the offset in the fields that the setters of its components write, so the last write of either kind counts.
+            if (Change.Kind == CompositionChangeKind.Value && (CompositionName)Change.Key == CompositionName.VisualOffset)
+            {
+                CompositionChange Component = Change;
+                Component.Key = (byte)CompositionName.VisualOffsetX;
+                Component.Value = CompositorValue.FromFloat(Change.Value.Float(0));
+                MarkChanged(Instance, Component, Due);
+                Component.Key = (byte)CompositionName.VisualOffsetY;
+                Component.Value = CompositorValue.FromFloat(Change.Value.Float(1));
+                MarkChanged(Instance, Component, Due);
+                return;
+            }
+
             BatchDue |= Due;
             if (Due && Change.Resource != null)
                 Change.Resource.DueOrdinal = Ordinal + 1;

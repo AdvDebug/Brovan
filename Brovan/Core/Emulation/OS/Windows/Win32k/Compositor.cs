@@ -596,11 +596,10 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             if (Visual.TryGet(CompositionName.VisualIsVisible, out CompositorValue Visible) && Visible.Integer == 0)
                 return;
 
-            if (Visual.TryGet(CompositionName.VisualOffset, out CompositorValue Offset))
-            {
-                X += Offset.Float(0);
-                Y += Offset.Float(1);
-            }
+            if (Visual.TryGet(CompositionName.VisualOffsetX, out CompositorValue Left))
+                X += Left.Float(0);
+            if (Visual.TryGet(CompositionName.VisualOffsetY, out CompositorValue Top))
+                Y += Top.Float(0);
 
             // NT clamps the opacity it stores, and a NaN to 0.
             if (Visual.TryGet(CompositionName.VisualOpacity, out CompositorValue Own))
