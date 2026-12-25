@@ -382,6 +382,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         internal const uint WM_NCACTIVATE = 0x0086;
         private const uint WM_QUERYENDSESSION = 0x0011;
         internal const uint WM_QUERYOPEN = 0x0013;
+        internal const uint WM_MOUSEACTIVATE = 0x0021;
         private const uint WM_VKEYTOITEM = 0x002E;
         private const uint WM_CHARTOITEM = 0x002F;
         private const uint WM_POWERBROADCAST = 0x0218;
@@ -1331,8 +1332,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             return Place;
         }
 
-        // NT: xxxArrangeIconicWindows. The windows keep the order of the places they stand nearest to. True while a window
-        // procedure runs, and the syscall then returns the count.
+        // NT: xxxArrangeIconicWindows.
         internal static bool ArrangeMinimizedWindows(BinaryEmulator Instance, WinWindow Parent, out int Count)
         {
             const uint NoCopyBits = 0x0100;
@@ -7746,7 +7746,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
         private const uint DoubleClickDelta = 2;
 
-        private static bool IsNonClientMouse(uint Message) => Message >= WM_MOUSEMOVE - NonClientMouseDelta && Message <= WM_XBUTTONUP - NonClientMouseDelta;
+        internal static bool IsNonClientMouse(uint Message) => Message >= WM_MOUSEMOVE - NonClientMouseDelta && Message <= WM_XBUTTONUP - NonClientMouseDelta;
 
         private static bool IsButtonDown(uint Message, out uint Down)
         {
@@ -7895,6 +7895,16 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                     return true;
             }
 
+            if (!Approved && Removed && MouseActivation.Applies(Instance, Message))
+            {
+                if (!IsMessageWritable(Instance, MessagePtr))
+                    return false;
+
+                CallbackEntered = new MouseActivation(Message, Instance.WinHelper.GetSyscallRip()).Begin(Instance);
+                if (CallbackEntered)
+                    return true;
+            }
+
             WinWindow Window = null;
             bool SendFirst = Removed && IsSentWhenRemoved(Instance, Message, out Window);
             if (!SendFirst)
@@ -7971,6 +7981,23 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             WinSysHelper.WritePointerField(Rest, 1, PointerSize, Input.ExtraInfo);
             BinaryPrimitives.WriteUInt32LittleEndian(Rest.Slice(2 * (int)PointerSize), HasData ? (uint)Input.WParam & 0xFFFF0000 : 0);
             return Event;
+        }
+
+        // NT: the queue holds a double click as two presses, and a press on the frame as one in the client area.
+        internal static uint GetPress(in Win32kMessage Message)
+            => IsButtonDown(Message.Message, out uint Down) || IsButtonDown(Message.Message - DoubleClickDelta, out Down) ? Down : 0;
+
+        internal static bool TellPress(BinaryEmulator Instance, WinWindow Window, in Win32kMessage Input, uint Press, WinCallbackContinuation Then, ulong RetryRip)
+        {
+            (int X, int Y) = PointIn(Window, Input.X, Input.Y);
+            GetScreenRects(Instance, Window, out _, out GdiClipRect Client);
+            ulong WParam = (Press == WM_XBUTTONDOWN ? Input.WParam & 0xFFFF0000 : 0) | Press;
+            ulong LParam = HostEventQueue.MakeLParam(X - Client.Left, Y - Client.Top);
+            if (IsOwnedByCurrentThread(Instance, Window))
+                return InvokeWindowProc(Instance, Window.Hwnd, Window.WndProc, WM_PARENTNOTIFY, WParam, LParam, Then, RetryRip);
+
+            PostNotification(Instance, Window.Hwnd, WM_PARENTNOTIFY, WParam, LParam, WithoutSender: false);
+            return false;
         }
 
         private static bool IsButtonOfX(uint Message)
@@ -13060,6 +13087,11 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                         InitScrollInfo(Instance, Window);
 
                     return 1;
+
+                case WM_MOUSEACTIVATE:
+                    Deferred = IsChild(Window) && Instance.WinHelper.GetWindow(Window.ParentHwnd) is { } Above && IsOwnedByCurrentThread(Instance, Above)
+                        && InvokeWindowProc(Instance, Above.Hwnd, Above.WndProc, Message, WParam, LParam, new MouseActivationDefault(LParam));
+                    return MouseActivationDefault.Answer(LParam);
 
                 case WM_NCACTIVATE:
                 case WM_QUERYENDSESSION:

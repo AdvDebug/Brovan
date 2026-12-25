@@ -1401,7 +1401,7 @@ namespace Brovan.Core.Emulation
                 return false;
 
             if (Next.AsksHit || Win32kHelper.IsSentWhenRemoved(this, Next, out _) || !Win32kHelper.IsMessageWritable(this, State.GetMessageMessagePtr)
-                || WinHelper.Hooks.Watches(State, WindowHooks.ReadFlags))
+                || WinHelper.Hooks.Watches(State, WindowHooks.ReadFlags) || MouseActivation.Applies(this, Next))
             {
                 State.ChangeKindInScan(WindowsWaitKind.Retry);
                 return true;

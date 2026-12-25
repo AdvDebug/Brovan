@@ -653,9 +653,13 @@ namespace Brovan.Core.Emulation.OS.Windows
                     return true;
             }
 
-            if (!Refused)
-                WinEmulatedThread.GetState(Emulator.CurrentThread).ApprovedInput = Input;
+            if (Refused)
+                return false;
 
+            if (Removed && Win32k.MouseActivation.Applies(Emulator, Input) && new Win32k.MouseActivation(Input, Frame.SyscallRetryRip).Begin(Emulator))
+                return true;
+
+            WinEmulatedThread.GetState(Emulator.CurrentThread).ApprovedInput = Input;
             return false;
         }
     }
