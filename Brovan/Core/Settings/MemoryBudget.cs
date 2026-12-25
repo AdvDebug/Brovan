@@ -126,6 +126,8 @@ namespace Brovan.Core.Settings
         // Class objects one guest process has registered with RPCSS at a time.
         public static int RpcssRegistrations { get; private set; }
 
+        public static int RunningObjectBytes { get; private set; }
+
         // Replies with handles that the clients of one ALPC handler port keep at a time.
         public static int AlpcHandleBlobs { get; private set; }
 
@@ -353,6 +355,7 @@ namespace Brovan.Core.Settings
             HostMessagingObjects = (int)Pick(Off: 4096, Minimal: 4096, Medium: 2048, High: 1024, Aggressive: 512);
             HostObjects = (int)Pick(Off: 4096, Minimal: 4096, Medium: 2048, High: 1024, Aggressive: 512);
             RpcssRegistrations = (int)Pick(Off: 4096, Minimal: 4096, Medium: 2048, High: 1024, Aggressive: 512);
+            RunningObjectBytes = (int)Megabytes(Pick(Off: 16, Minimal: 16, Medium: 8, High: 4, Aggressive: 2));
             AlpcQueuedViewBytes = (long)Megabytes(Pick(Off: 64, Minimal: 64, Medium: 32, High: 16, Aggressive: 8));
             AlpcHandleBlobs = (int)Pick(Off: 1024, Minimal: 1024, Medium: 512, High: 256, Aggressive: 128);
             ScmClientContexts = (int)Pick(Off: 4096, Minimal: 4096, Medium: 2048, High: 1024, Aggressive: 512);

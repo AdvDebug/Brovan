@@ -23,7 +23,7 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
         private static readonly Guid InstantiationInfo = new Guid("000001ab-0000-0000-c000-000000000046");
         private static readonly Guid ScmReplyInfo = new Guid("000001b6-0000-0000-c000-000000000046");
         private static readonly Guid WinRtActivationProperties = new Guid("9fc104cb-0379-43b5-a1a0-ce1260700e0a");
-        private static readonly Guid[] ServedInterfaces = { LocalObjectExporter, Scm, ScmLocalActivator, EndpointMapper.Interface };
+        private static readonly Guid[] ServedInterfaces = { LocalObjectExporter, Scm, ScmLocalActivator, EndpointMapper.Interface, RunningObjectTable.Interface };
 
         // The flat part of ComWinRTActivationProperties on the wire. The class id is the first pointee after it.
         private const int WinRtPropertiesFlatSize = 64;
@@ -79,7 +79,7 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
 
         private const uint RegdbEClassNotReg = 0x80040154;
         private const uint CoEServerStopping = 0x80080008;
-        private const uint CoEWrongServerIdentity = 0x80004015;
+        internal const uint CoEWrongServerIdentity = 0x80004015;
 
         // _RegInput entries: CLSID, OXID, IPID, REGCLS flags and service id.
         private const int RegistrationEntrySize = 48;
@@ -218,6 +218,8 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
                 Stub = HandleLocalObjectExporter(Message.ProcNumber, Message.StubData, Instance);
             else if (Target == Scm)
                 Stub = HandleScm(Message.ProcNumber, Message.StubData, Instance);
+            else if (Target == RunningObjectTable.Interface)
+                Stub = RunningObjectTable.Handle(Message.ProcNumber, Message.StubData, Instance);
 
             if (Stub == null)
                 return false;

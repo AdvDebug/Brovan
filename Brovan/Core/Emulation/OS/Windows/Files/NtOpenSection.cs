@@ -1,5 +1,6 @@
 using System;
 using System.IO;
+using Brovan.Core.Emulation.OS.Windows.RPC.Ports;
 using static Brovan.Core.Helpers.BinaryHelpers;
 
 namespace Brovan.Core.Emulation.OS.Windows
@@ -57,6 +58,9 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return Lookup;
 
             Existing ??= Instance.WinHelper.FindSectionByName(FullName, Name);
+            if (Existing == null && RunningObjectTable.IsHintTable(FullName) && (Existing = RunningObjectTable.OpenHintTable(Instance)) == null)
+                return NTSTATUS.STATUS_COMMITMENT_LIMIT;
+
             if (Existing != null)
             {
                 if (Existing.IsImage && Existing.ImageSectionId == 0 && !string.IsNullOrEmpty(ResolvedKnownDllBackingPath))

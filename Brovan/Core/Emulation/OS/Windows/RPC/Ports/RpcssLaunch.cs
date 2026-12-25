@@ -130,6 +130,14 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
                 : null;
         }
 
+        internal static WinRegKey ReadImageAppIdKey(WinSysHelper Helper)
+        {
+            WinRegKey ImageKey = Helper.ResolveNativeRegistryKey(MachineClasses + "\\AppID\\" + Helper.OwnProcess.Name);
+            return TryReadString(Helper, ImageKey, "AppID", out string AppIdText) && Guid.TryParse(AppIdText, out Guid AppId)
+                ? Helper.ResolveNativeRegistryKey(MachineClasses + "\\AppID\\" + AppId.ToString("B"))
+                : null;
+        }
+
         internal static bool TryReadLocalService(WinSysHelper Helper, Guid Class, out string Service) => TryReadLocalService(Helper, ReadAppIdKey(Helper, Class), out Service);
 
         private static bool TryReadLocalService(WinSysHelper Helper, WinRegKey AppIdKey, out string Service)

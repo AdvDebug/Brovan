@@ -1,3 +1,4 @@
+using System.Runtime.InteropServices;
 using Brovan.Core.Emulation.OS.Windows.RPC.Ports;
 using Brovan.Core.Helpers;
 
@@ -9,6 +10,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         private const int OxidCapacity = 32;
         private const int RegistrationCapacity = 64;
+        private const int ObjectCapacity = 32;
 
         private const int HolderField = 0x00;
         private const int RegionHeaderBytes = 64;
@@ -40,9 +42,23 @@ namespace Brovan.Core.Emulation.OS.Windows
         private const int RegistrationEntryBytes = PackageField + PackageNameChars * sizeof(char);
         private const int RegistrationEntryStride = (RegistrationEntryBytes + 63) & ~63;
 
+        private const int ObjectIdField = 0x08;
+        private const int ObjectTimeField = 0x10;
+        private const int ObjectProcessIdField = 0x18;
+        private const int ObjectBucketField = 0x1C;
+        private const int ObjectAnyClientField = 0x20;
+        private const int ObjectElevatedField = 0x24;
+        private const int ObjectIntegrityField = 0x28;
+        private const int ObjectPartLengthsField = 0x2C;
+        private const int ObjectPartCount = 6;
+        private const int ObjectPartsField = ObjectPartLengthsField + ObjectPartCount * sizeof(int);
+        private const int ObjectPartBytes = 4096;
+        private const int ObjectEntryStride = (ObjectPartsField + ObjectPartBytes + 63) & ~63;
+
         // Each session slot has one region, and only the process that owns the slot writes it.
         private const int RegistrationsOffset = RegionHeaderBytes + OxidCapacity * OxidEntryStride;
-        private const int RegionBytes = RegistrationsOffset + RegistrationCapacity * RegistrationEntryStride;
+        private const int ObjectsOffset = RegistrationsOffset + RegistrationCapacity * RegistrationEntryStride;
+        private const int RegionBytes = ObjectsOffset + ObjectCapacity * ObjectEntryStride;
 
         // Launch cells follow the regions. Only a holder of the session lock writes a cell.
         internal const int LaunchCellCapacity = 16;
@@ -222,6 +238,90 @@ namespace Brovan.Core.Emulation.OS.Windows
                             && Registration.Key != 0 && Registration.Class == Class)
                         {
                             Found.Add(Registration);
+                            (Holders ??= new List<ulong>()).Add(RegionHolder);
+                        }
+                    }
+                }
+            }
+
+            for (int Index = Found.Count - 1; Index >= First; Index--)
+            {
+                if (!GuestSession.IsHolderAliveCached(Holders[Index - First]))
+                    Found.RemoveAt(Index);
+            }
+        }
+
+        // An entry that is published already takes the new state.
+        internal static void PublishRunningObject(RunningObjectTable.Entry Object)
+        {
+            byte[][] Parts = { MemoryMarshal.AsBytes(Object.Owner.Desktop.AsSpan()).ToArray(), Object.Owner.UserSid, Object.Owner.ContainerSid,
+                Object.Comparison, Object.Object, Object.Name };
+            int Bytes = 0;
+            foreach (byte[] Part in Parts)
+                Bytes += Part.Length;
+
+            if (Bytes > ObjectPartBytes)
+            {
+                Utils.LogError($"[-] RPCSS: a running object has {Bytes} bytes, more than the session table holds; other processes do not see it.");
+                return;
+            }
+
+            string Location = PendingLocation();
+            lock (Sync)
+            {
+                byte* Region = OwnRegion(Location);
+                if (Region == null)
+                    return;
+
+                byte* Entry = FindObjectEntry(Region, Object.Id);
+                if (Entry == null)
+                    Entry = FindObjectEntry(Region, 0);
+
+                if (Entry == null)
+                    Utils.LogError("[-] RPCSS: the session table has no room for a running object; other processes do not see it.");
+                else
+                    WriteObjectEntry(Entry, Object, Parts);
+            }
+        }
+
+        internal static void WithdrawRunningObject(ulong Id)
+        {
+            lock (Sync)
+            {
+                byte* Region = OwnRegion(null);
+                byte* Entry = Region == null || Id == 0 ? null : FindObjectEntry(Region, Id);
+                if (Entry != null)
+                    FreeObjectEntry(Entry);
+            }
+        }
+
+        // The objects of the other processes, all of them or those of one bucket.
+        internal static void CopyRunningObjects(uint? Bucket, List<RunningObjectTable.Entry> Found)
+        {
+            List<ulong> Holders = null;
+            int First = Found.Count;
+            string Location = PendingLocation();
+            lock (Sync)
+            {
+                if (!TryOpenLocked(Location))
+                    return;
+
+                for (int Slot = 0; Slot < GuestSession.SlotCount; Slot++)
+                {
+                    byte* Region = OtherRegion(Slot, out ulong RegionHolder);
+                    if (Region == null)
+                        continue;
+
+                    for (int Index = 0; Index < ObjectCapacity; Index++)
+                    {
+                        byte* Entry = ObjectEntryAt(Region, Index);
+                        if (Volatile.Read(ref *(ulong*)(Entry + ObjectIdField)) == 0 || (Bucket.HasValue && *(uint*)(Entry + ObjectBucketField) != Bucket.Value))
+                            continue;
+
+                        uint Generation = BeginRead(Entry);
+                        if (TryCopyObjectEntry(Entry, out RunningObjectTable.Entry Object) && EndRead(Region, Entry, Generation, RegionHolder) && Object.Id != 0)
+                        {
+                            Found.Add(Object);
                             (Holders ??= new List<ulong>()).Add(RegionHolder);
                         }
                     }
@@ -437,6 +537,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             {
                 ClearOxidEntries(Region);
                 ClearRegistrationEntries(Region);
+                ClearObjectEntries(Region);
                 Volatile.Write(ref Holder, GuestSession.OwnHolder);
             }
 
@@ -558,6 +659,81 @@ namespace Brovan.Core.Emulation.OS.Windows
             Registration = new RpcssPortHandler.ClassRegistration(*(uint*)(Entry + KeyField), *(Guid*)(Entry + ClassField), *(ulong*)(Entry + RegistrationOxidField),
                 *(Guid*)(Entry + IpidField), *(uint*)(Entry + FlagsField), *(uint*)(Entry + ProcessIdField),
                 new ReadOnlySpan<byte>(Entry + SidField, (int)SidLength).ToArray(), new string(new ReadOnlySpan<char>(Entry + PackageField, PackageLength)), Holder);
+            return true;
+        }
+
+        private static byte* ObjectEntryAt(byte* Region, int Index) => Region + ObjectsOffset + (long)Index * ObjectEntryStride;
+
+        private static byte* FindObjectEntry(byte* Region, ulong Id)
+        {
+            for (int Index = 0; Index < ObjectCapacity; Index++)
+            {
+                byte* Entry = ObjectEntryAt(Region, Index);
+                if (*(ulong*)(Entry + ObjectIdField) == Id)
+                    return Entry;
+            }
+
+            return null;
+        }
+
+        private static void ClearObjectEntries(byte* Region)
+        {
+            for (int Index = 0; Index < ObjectCapacity; Index++)
+            {
+                byte* Entry = ObjectEntryAt(Region, Index);
+                if (*(ulong*)(Entry + ObjectIdField) != 0)
+                    FreeObjectEntry(Entry);
+            }
+        }
+
+        private static void FreeObjectEntry(byte* Entry)
+        {
+            uint Writing = BeginWrite(Entry);
+            *(ulong*)(Entry + ObjectIdField) = 0;
+            EndWrite(Entry, Writing);
+        }
+
+        private static void WriteObjectEntry(byte* Entry, RunningObjectTable.Entry Object, byte[][] Parts)
+        {
+            uint Writing = BeginWrite(Entry);
+            *(ulong*)(Entry + ObjectIdField) = Object.Id;
+            *(ulong*)(Entry + ObjectTimeField) = Object.ChangeTime;
+            *(uint*)(Entry + ObjectProcessIdField) = Object.ProcessId;
+            *(uint*)(Entry + ObjectBucketField) = Object.Bucket;
+            *(uint*)(Entry + ObjectAnyClientField) = Object.AnyClient ? 1u : 0u;
+            *(uint*)(Entry + ObjectElevatedField) = Object.Owner.Elevated ? 1u : 0u;
+            *(uint*)(Entry + ObjectIntegrityField) = Object.Owner.IntegrityRid;
+
+            int Offset = 0;
+            for (int Index = 0; Index < ObjectPartCount; Index++)
+            {
+                *(int*)(Entry + ObjectPartLengthsField + Index * sizeof(int)) = Parts[Index].Length;
+                Parts[Index].CopyTo(new Span<byte>(Entry + ObjectPartsField + Offset, ObjectPartBytes - Offset));
+                Offset += Parts[Index].Length;
+            }
+
+            EndWrite(Entry, Writing);
+        }
+
+        private static bool TryCopyObjectEntry(byte* Entry, out RunningObjectTable.Entry Object)
+        {
+            Object = null;
+            byte[][] Parts = new byte[ObjectPartCount][];
+            int Offset = 0;
+            for (int Index = 0; Index < ObjectPartCount; Index++)
+            {
+                int Length = *(int*)(Entry + ObjectPartLengthsField + Index * sizeof(int));
+                if ((uint)Length > (uint)(ObjectPartBytes - Offset))
+                    return false;
+
+                Parts[Index] = new ReadOnlySpan<byte>(Entry + ObjectPartsField + Offset, Length).ToArray();
+                Offset += Length;
+            }
+
+            RunningObjectTable.Principal Owner = new RunningObjectTable.Principal(new string(MemoryMarshal.Cast<byte, char>(Parts[0])), Parts[1],
+                *(uint*)(Entry + ObjectIntegrityField), *(uint*)(Entry + ObjectElevatedField) != 0, Parts[2]);
+            Object = new RunningObjectTable.Entry(*(ulong*)(Entry + ObjectIdField), *(ulong*)(Entry + ObjectTimeField), *(uint*)(Entry + ObjectProcessIdField),
+                *(uint*)(Entry + ObjectAnyClientField) != 0, Owner, Parts[3], Parts[4], Parts[5]);
             return true;
         }
 
