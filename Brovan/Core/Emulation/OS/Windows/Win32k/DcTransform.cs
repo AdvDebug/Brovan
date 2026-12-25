@@ -92,6 +92,13 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             return (((FixedX >> 3) + 1) >> 1, ((FixedY >> 3) + 1) >> 1);
         }
 
+        // From logical 0,0.
+        internal (int X, int Y) ToPixel(int X, int Y)
+        {
+            (int DeviceX, int DeviceY) = ToDevice(X, Y);
+            return (unchecked(DeviceX - OriginX), unchecked(DeviceY - OriginY));
+        }
+
         // NT rounds the scaled point and the shift each on its own.
         internal (int X, int Y) ToLogical(int X, int Y)
         {

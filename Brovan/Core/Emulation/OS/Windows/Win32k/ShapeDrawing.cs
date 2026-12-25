@@ -12,7 +12,8 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
         // The host draws into its windows itself, but only with R2_COPYPEN.
         internal static bool HostDrawsShapes(BinaryEmulator Instance, ulong Hdc)
-            => Instance.WinHelper.GetHwndFromDc(Hdc) != 0 && Instance.WinHelper.ReadDcMix(Hdc) == MixCopyPen && !HasScale(Instance, Hdc);
+            => GetState(Instance).DeviceContexts.TryGetValue(Hdc, out Win32kDeviceContext Dc) && Dc.Hwnd != 0 && Dc.IsPlain
+                && Instance.WinHelper.ReadDcMix(Hdc) == MixCopyPen;
 
         private static readonly byte[] MixRops = { 0x00, 0x05, 0x0A, 0x0F, 0x50, 0x55, 0x5A, 0x5F, 0xA0, 0xA5, 0xAA, 0xAF, 0xF0, 0xF5, 0xFA, 0xFF };
 

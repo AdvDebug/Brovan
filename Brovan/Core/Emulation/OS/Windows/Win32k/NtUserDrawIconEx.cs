@@ -82,19 +82,19 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             ReadOnlySpan<uint> MaskBlock, ReadOnlySpan<uint> ImageBlock, int SourceWidth, int SourceHeight)
         {
             if (Alpha)
-                return Win32kHelper.BlitBlockToDcPixels(Instance, Hdc, X, Y, Width, Height, ImageBlock, SourceWidth, SourceHeight, Win32kHelper.SrcCopyRop, SourceAlphaBlend);
+                return Win32kHelper.BlitBlockToDc(Instance, Hdc, X, Y, Width, Height, ImageBlock, SourceWidth, SourceHeight, Win32kHelper.SrcCopyRop, SourceAlphaBlend);
 
             if ((Flags & DiMask) != 0)
             {
                 uint Rop = (Flags & DiImage) != 0 ? SrcAndRop : Win32kHelper.SrcCopyRop;
-                if (!Win32kHelper.BlitBlockToDcPixels(Instance, Hdc, X, Y, Width, Height, MaskBlock, SourceWidth, SourceHeight, Rop))
+                if (!Win32kHelper.BlitBlockToDc(Instance, Hdc, X, Y, Width, Height, MaskBlock, SourceWidth, SourceHeight, Rop))
                     return false;
             }
 
             if ((Flags & DiImage) != 0)
             {
                 uint Rop = (Flags & DiMask) != 0 ? SrcInvertRop : Win32kHelper.SrcCopyRop;
-                if (!Win32kHelper.BlitBlockToDcPixels(Instance, Hdc, X, Y, Width, Height, ImageBlock, SourceWidth, SourceHeight, Rop))
+                if (!Win32kHelper.BlitBlockToDc(Instance, Hdc, X, Y, Width, Height, ImageBlock, SourceWidth, SourceHeight, Rop))
                     return false;
             }
 
@@ -132,7 +132,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                     }
                 }
 
-                return Win32kHelper.BlitBlockToDcPixels(Instance, Hdc, X, Y, Width, Height, Target, Width, Height, Win32kHelper.SrcCopyRop);
+                return Win32kHelper.BlitBlockToDc(Instance, Hdc, X, Y, Width, Height, Target, Width, Height, Win32kHelper.SrcCopyRop);
             }
             finally
             {

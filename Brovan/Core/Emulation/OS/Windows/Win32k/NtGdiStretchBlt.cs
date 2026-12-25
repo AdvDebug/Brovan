@@ -24,8 +24,31 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             int SourceHeight = unchecked((int)Instance.WinHelper.GetArg(9));
             uint Rop = (uint)Instance.WinHelper.GetArg(10) & ~RopFlags;
 
-            if (Win32kHelper.HasScale(Instance, DestDc) || Win32kHelper.HasScale(Instance, SourceDc))
+            return Stretch(Instance, DestDc, X, Y, Width, Height, SourceDc, SourceX, SourceY, SourceWidth, SourceHeight, Rop);
+        }
+
+        internal static NTSTATUS Stretch(BinaryEmulator Instance, ulong DestDc, int X, int Y, int Width, int Height, ulong SourceDc,
+            int SourceX, int SourceY, int SourceWidth, int SourceHeight, uint Rop)
+        {
+            // A rop with no source term needs no source DC.
+            if (!Win32kHelper.RopUsesSource(Rop))
+            {
+                bool Filled = Win32kHelper.PatBltDc(Instance, DestDc, X, Y, Width, Height, Rop, Instance.WinHelper.ReadDcSelectedBrush(DestDc));
+                Instance.SetLastWinError(Filled ? Win32kHelper.ERROR_SUCCESS : Win32kHelper.ERROR_INVALID_HANDLE);
+                Instance.SetRawSyscallReturn(Filled ? 1UL : 0UL);
+                return NTSTATUS.STATUS_SUCCESS;
+            }
+
+            // NT: a source that is turned is refused.
+            bool Turned = !Win32kHelper.PlaceBlit(Instance, DestDc, ref X, ref Y, ref Width, ref Height);
+            if (!Win32kHelper.PlaceBlit(Instance, SourceDc, ref SourceX, ref SourceY, ref SourceWidth, ref SourceHeight))
                 return Win32kHelper.FailWithError(Instance, Win32kHelper.ERROR_INVALID_PARAMETER);
+
+            if (Width == 0 || Height == 0 || SourceWidth == 0 || SourceHeight == 0)
+            {
+                Instance.SetRawSyscallReturn(1);
+                return NTSTATUS.STATUS_SUCCESS;
+            }
 
             // NT hands a stretch between equal sizes to BitBlt, which orders the edges of a negative extent.
             if (Width == SourceWidth && Height == SourceHeight)
@@ -41,7 +64,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             bool MirrorX = (Width < 0) != (SourceWidth < 0);
             bool MirrorY = (Height < 0) != (SourceHeight < 0);
             if (!Win32kHelper.OrderExtent(ref X, ref Width) || !Win32kHelper.OrderExtent(ref Y, ref Height) || !Win32kHelper.OrderExtent(ref SourceX, ref SourceWidth)
-                || !Win32kHelper.OrderExtent(ref SourceY, ref SourceHeight) || !Win32kHelper.IsBlitExtentValid(Width, Height)
+                || !Win32kHelper.OrderExtent(ref SourceY, ref SourceHeight) || !Win32kHelper.IsBlitTargetValid(X, Y, Width, Height)
                 || !Win32kHelper.IsBlitExtentValid(SourceWidth, SourceHeight))
             {
                 Instance.SetLastWinError(Win32kHelper.ERROR_INVALID_PARAMETER);
@@ -49,16 +72,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 return NTSTATUS.STATUS_SUCCESS;
             }
 
-            // A rop with no source term needs no source DC.
-            if (!Win32kHelper.RopUsesSource(Rop))
-            {
-                bool Filled = Win32kHelper.PatBltDc(Instance, DestDc, X, Y, Width, Height, Rop, Instance.WinHelper.ReadDcSelectedBrush(DestDc));
-                Instance.SetLastWinError(Filled ? Win32kHelper.ERROR_SUCCESS : Win32kHelper.ERROR_INVALID_HANDLE);
-                Instance.SetRawSyscallReturn(Filled ? 1UL : 0UL);
-                return NTSTATUS.STATUS_SUCCESS;
-            }
-
-            if (Width == SourceWidth && Height == SourceHeight && !MirrorX && !MirrorY)
+            if (Width == SourceWidth && Height == SourceHeight && !MirrorX && !MirrorY && !Turned)
             {
                 if (!Win32kHelper.CutToDrawBox(Instance, DestDc, ref X, ref Y, ref Width, ref Height, ref SourceX, ref SourceY))
                     return Win32kHelper.FinishHiddenBlit(Instance, SourceDc, Rop);
@@ -96,7 +110,8 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
                 Win32kHelper.TranslateBlitSource(Instance, SourceDc, DestDc, Block);
                 BlitRows.Mirror(Block, ref Inside, SourceWidth, SourceHeight, MirrorX, MirrorY);
-                Rendered = Win32kHelper.DrawSourcePart(Instance, DestDc, default, X, Y, Width, Height, Pixels, ForWindow, Pooled, Inside, SourceWidth,
+                Rendered = Turned ? Win32kHelper.BlitTurnedBlock(Instance, DestDc, X, Y, Width, Height, Block, default, Inside, SourceWidth, SourceHeight, Rop, null, Stored)
+                    : Win32kHelper.DrawSourcePart(Instance, DestDc, default, X, Y, Width, Height, Pixels, ForWindow, Pooled, Inside, SourceWidth,
                     SourceHeight, Near, Instance.WinHelper.ReadDcStretchJoin(DestDc), Rop, Stored, out Handed);
             }
             finally

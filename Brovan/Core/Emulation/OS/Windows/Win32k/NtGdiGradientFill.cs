@@ -67,15 +67,27 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
         private static bool IsCoordinate(int Value) => Value >= -MaxCoordinate && Value <= MaxCoordinate;
 
-        private static bool Draw(BinaryEmulator Instance, ulong Hdc, ReadOnlySpan<GradientVertex> Points, ReadOnlySpan<uint> Indices, uint Mode)
+        private static bool Draw(BinaryEmulator Instance, ulong Hdc, Span<GradientVertex> Points, ReadOnlySpan<uint> Indices, uint Mode)
         {
-            int Shown = Win32kHelper.GetDcClipBox(Instance, Hdc, out GdiClipRect Clip);
+            int Shown = Win32kHelper.GetDcPixelBox(Instance, Hdc, out GdiClipRect Clip, out DcTransform Transform);
             if (Shown == Win32kHelper.RegionError)
                 return false;
             if (Shown == Win32kHelper.RegionNull)
                 return true;
 
             long PixelsLeft = MaxDrawnPixels;
+            if (Mode != FillTriangle && !Transform.KeepsAxes)
+                return DrawTurnedRects(Instance, Hdc, Transform, Points, Indices, Mode == FillVertical, Clip, ref PixelsLeft);
+
+            if (!Transform.IsShift)
+            {
+                foreach (ref GradientVertex Point in Points)
+                    (Point.X, Point.Y) = Transform.ToPixel(Point.X, Point.Y);
+
+                if (!IsMeshValid(Points, Indices))
+                    return false;
+            }
+
             if (Mode != FillTriangle)
             {
                 for (int i = 0; i < Indices.Length; i += 2)
@@ -87,6 +99,36 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 return true;
             }
 
+            return DrawTriangles(Instance, Hdc, Points, Indices, Clip, ref PixelsLeft);
+        }
+
+        // NT: a turned rectangle is two triangles.
+        private static bool DrawTurnedRects(BinaryEmulator Instance, ulong Hdc, in DcTransform Transform, ReadOnlySpan<GradientVertex> Points,
+            ReadOnlySpan<uint> Indices, bool Vertical, in GdiClipRect Clip, ref long PixelsLeft)
+        {
+            Span<GradientVertex> Corners = stackalloc GradientVertex[4];
+            ReadOnlySpan<uint> Halves = [0, 1, 2, 0, 2, 3];
+            for (int i = 0; i < Indices.Length; i += 2)
+            {
+                ref readonly GradientVertex A = ref Points[(int)Indices[i]], B = ref Points[(int)Indices[i + 1]];
+                (Corners[0], Corners[2]) = (A, B);
+                Corners[1] = Vertical ? A : B;
+                Corners[3] = Vertical ? B : A;
+                (Corners[1].X, Corners[1].Y) = (B.X, A.Y);
+                (Corners[3].X, Corners[3].Y) = (A.X, B.Y);
+                foreach (ref GradientVertex Corner in Corners)
+                    (Corner.X, Corner.Y) = Transform.ToPixel(Corner.X, Corner.Y);
+
+                if (!IsMeshValid(Corners, Halves) || !DrawTriangles(Instance, Hdc, Corners, Halves, Clip, ref PixelsLeft))
+                    return false;
+            }
+
+            return true;
+        }
+
+        private static bool DrawTriangles(BinaryEmulator Instance, ulong Hdc, ReadOnlySpan<GradientVertex> Points, ReadOnlySpan<uint> Indices,
+            in GdiClipRect Clip, ref long PixelsLeft)
+        {
             bool Drawn = true;
             uint[] Pixels = ArrayPool<uint>.Shared.Rent(Clip.Right - Clip.Left);
             GradientTriangle.Row[] Rows = ArrayPool<GradientTriangle.Row>.Shared.Rent(Clip.Bottom - Clip.Top);

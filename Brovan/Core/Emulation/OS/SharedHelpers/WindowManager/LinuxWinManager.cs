@@ -2443,29 +2443,38 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                 return;
             }
 
-            // XPutImage does not scale.
-            nuint bytes = (nuint)((long)width * height * sizeof(uint));
-            uint* data = (uint*)NativeMemory.Alloc(bytes);
+            // XPutImage does not scale. The box can be far larger than the window.
+            if (X11.XGetGeometry(_xDisplay, windowHandle, out _, out _, out _, out uint windowWidth, out uint windowHeight, out _, out _) == 0)
+                return;
 
-            bool pooled = (ulong)width * sizeof(int) <= MemoryBudget.PooledIoBytes;
-            int[] map = width == sourceWidth ? null : pooled ? ArrayPool<int>.Shared.Rent(width) : new int[width];
+            int left = (int)Math.Clamp(-(long)primitive.X1, 0, width);
+            int top = (int)Math.Clamp(-(long)primitive.Y1, 0, height);
+            int columns = (int)Math.Clamp((long)windowWidth - primitive.X1, 0, width) - left;
+            int lines = (int)Math.Clamp((long)windowHeight - primitive.Y1, 0, height) - top;
+            if (columns <= 0 || lines <= 0)
+                return;
+
+            uint* data = (uint*)NativeMemory.Alloc((nuint)((long)columns * lines * sizeof(uint)));
+
+            bool pooled = (ulong)columns * sizeof(int) <= MemoryBudget.PooledIoBytes;
+            int[] map = width == sourceWidth ? null : pooled ? ArrayPool<int>.Shared.Rent(columns) : new int[columns];
             try
             {
                 if (map != null)
-                    BlitRows.FillColumnMap(map.AsSpan(0, width), 0, width, sourceWidth);
+                    BlitRows.FillColumnMap(map.AsSpan(0, columns), left, width, sourceWidth);
 
-                for (int row = 0; row < height; row++)
+                for (int row = 0; row < lines; row++)
                 {
-                    int sourceRow = BlitRows.SampleAt(row, height, sourceHeight);
+                    int sourceRow = BlitRows.SampleAt(top + row, height, sourceHeight);
                     ReadOnlySpan<uint> sourceLine = rows != IntPtr.Zero
                         ? BlitRows.RowAt(primitive, sourceRow)
                         : pixels.AsSpan(sourceRow * sourceWidth, sourceWidth);
-                    Span<uint> target = new Span<uint>(data + (long)row * width, width);
+                    Span<uint> target = new Span<uint>(data + (long)row * columns, columns);
 
                     if (map == null)
-                        sourceLine.CopyTo(target);
+                        sourceLine.Slice(left, columns).CopyTo(target);
                     else
-                        BlitRows.Gather(sourceLine, map.AsSpan(0, width), target);
+                        BlitRows.Gather(sourceLine, map.AsSpan(0, columns), target);
                 }
             }
             finally
@@ -2474,15 +2483,14 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                     ArrayPool<int>.Shared.Return(map);
             }
 
-            int putLeft = 0, putTop = 0, putWidth = width, putHeight = height;
-            if (primitive.Blend && !BlendWithWindow(windowHandle, primitive, data, width, height, out putLeft, out putTop, out putWidth, out putHeight))
+            if (primitive.Blend && !BlendWithWindow(windowHandle, primitive.BlendFunction, data, primitive.X1 + left, primitive.Y1 + top, columns, lines))
             {
                 NativeMemory.Free(data);
                 return;
             }
 
             IntPtr image = X11.XCreateImage(_xDisplay, visual, depth, X11.ZPixmap, 0, data,
-                (uint)width, (uint)height, 32, 0);
+                (uint)columns, (uint)lines, 32, 0);
 
             if (image == IntPtr.Zero)
             {
@@ -2491,43 +2499,27 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
             }
 
             SetGraphicsFunction(gc, X11.GXcopy);
-            X11.XPutImage(_xDisplay, windowHandle, gc, image, putLeft, putTop, primitive.X1 + putLeft, primitive.Y1 + putTop,
-                (uint)putWidth, (uint)putHeight);
+            X11.XPutImage(_xDisplay, windowHandle, gc, image, 0, 0, primitive.X1 + left, primitive.Y1 + top, (uint)columns, (uint)lines);
             DestroyImage(image);
         }
 
-        // Reads back the part of the window under the blit and composites the pixels onto it. Gives the part of the blit to put.
-        private unsafe bool BlendWithWindow(IntPtr windowHandle, in GdiPrimitive primitive, uint* data, int width, int height,
-            out int left, out int top, out int putWidth, out int putHeight)
+        // Reads back the part of the window under the pixels and composites them onto it.
+        private unsafe bool BlendWithWindow(IntPtr windowHandle, uint function, uint* data, int x, int y, int width, int height)
         {
-            left = top = putWidth = putHeight = 0;
-            if (X11.XGetGeometry(_xDisplay, windowHandle, out _, out _, out _, out uint windowWidth, out uint windowHeight, out _, out _) == 0)
-                return false;
-
-            left = Math.Max(0, -primitive.X1);
-            top = Math.Max(0, -primitive.Y1);
-            int right = (int)Math.Min(width, (long)windowWidth - primitive.X1);
-            int bottom = (int)Math.Min(height, (long)windowHeight - primitive.Y1);
-            putWidth = right - left;
-            putHeight = bottom - top;
-            if (putWidth <= 0 || putHeight <= 0)
-                return false;
-
-            IntPtr image = X11.XGetImage(_xDisplay, windowHandle, primitive.X1 + left, primitive.Y1 + top, (uint)putWidth, (uint)putHeight,
-                unchecked((nuint)~0UL), X11.ZPixmap);
+            IntPtr image = X11.XGetImage(_xDisplay, windowHandle, x, y, (uint)width, (uint)height, unchecked((nuint)~0UL), X11.ZPixmap);
             if (image == IntPtr.Zero)
                 return false;
 
             X11.XImage view = *(X11.XImage*)image;
-            bool read = view.Data != IntPtr.Zero && view.BitsPerPixel == 32 && view.BytesPerLine >= putWidth * sizeof(uint);
+            bool read = view.Data != IntPtr.Zero && view.BitsPerPixel == 32 && view.BytesPerLine >= width * sizeof(uint);
             if (read)
             {
-                for (int row = 0; row < putHeight; row++)
+                for (int row = 0; row < height; row++)
                 {
-                    Span<uint> below = new Span<uint>((byte*)view.Data + (long)row * view.BytesPerLine, putWidth);
-                    Span<uint> line = new Span<uint>(data + (long)(top + row) * width + left, putWidth);
+                    Span<uint> below = new Span<uint>((byte*)view.Data + (long)row * view.BytesPerLine, width);
+                    Span<uint> line = new Span<uint>(data + (long)row * width, width);
                     BlitRows.CopyAsOpaque(below, below);
-                    HostColor.BlendRow(primitive.BlendFunction, line, below, line);
+                    HostColor.BlendRow(function, line, below, line);
                 }
             }
 

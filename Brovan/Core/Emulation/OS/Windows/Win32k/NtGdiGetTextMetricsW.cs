@@ -19,15 +19,17 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 return NTSTATUS.STATUS_SUCCESS;
             }
 
-            IntPtr Font = Win32kHelper.ResolveDcFont(Instance, Hdc);
-            if (Font == Win32kHelper.UnrealizableFont)
+            if (!Instance.WinHelper.GetTextMetrics(Win32kHelper.ResolveDcFont(Instance, Hdc), out TextMetricsData Metrics))
             {
-                Instance.SetRawSyscallReturn(0);
-                return NTSTATUS.STATUS_SUCCESS;
-            }
+                // With realized font facts a failure is NT's own, as for a font too large to realize.
+                if (Instance.WinHelper.TryGetRealizedFonts(out _))
+                {
+                    Instance.SetRawSyscallReturn(0);
+                    return NTSTATUS.STATUS_SUCCESS;
+                }
 
-            if (!Instance.WinHelper.GetTextMetrics(Font, out TextMetricsData Metrics))
                 Metrics = Win32kHelper.DefaultTextMetrics;
+            }
 
             int Size = BufferSize >= Win32kHelper.TextMetricInternalSize ? Win32kHelper.TextMetricInternalSize : Win32kHelper.TextMetricWSize;
             Span<byte> Buffer = Instance.WinHelper.Shared.GetSpan((ulong)Size).Slice(0, Size);

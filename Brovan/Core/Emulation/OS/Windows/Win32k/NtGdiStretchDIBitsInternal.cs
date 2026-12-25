@@ -36,7 +36,8 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             bool Copy = Rop == Win32kHelper.SrcCopyRop;
 
             // NT: an unscaled copy from the corner goes through SetDIBitsToDevice and answers what it answers.
-            if (Copy && DestWidth == SourceWidth && DestHeight == SourceHeight && SourceWidth > 0 && SourceHeight > 0 && SourceX == 0 && SourceY == 0)
+            if (Copy && DestWidth == SourceWidth && DestHeight == SourceHeight && SourceWidth > 0 && SourceHeight > 0 && SourceX == 0 && SourceY == 0
+                && !Win32kHelper.HasScale(Instance, Hdc))
             {
                 uint Scans = (uint)Math.Min(SourceHeight, Rows);
                 if (!Win32kHelper.TrySetDibBitsToDevice(Instance, Hdc, DestX, DestY, DestWidth, DestHeight, 0, 0, 0, Scans, BitsAddress, Header, Usage, out bool Waits))
@@ -49,22 +50,24 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 return NTSTATUS.STATUS_SUCCESS;
             }
 
-            // NT: a copy answers the row count and counts rows from the bottom. Any other rop answers biHeight and
-            // counts the rows of a top-down DIB from the top.
-            int Answer = Copy ? Rows : Header.Height;
+            // NT: a copy answers the row count and counts rows from the bottom. Any other rop and a turned copy answer biHeight and
+            // count the rows of a top-down DIB from the top.
+            bool Turned = !Win32kHelper.PlaceBlit(Instance, Hdc, ref DestX, ref DestY, ref DestWidth, ref DestHeight);
+            bool Counted = Copy && !Turned;
+            int Answer = Counted ? Rows : Header.Height;
             if (DestWidth == 0 || DestHeight == 0)
             {
                 Instance.SetRawSyscallReturn(unchecked((uint)(Copy ? SourceHeight : Answer)));
                 return NTSTATUS.STATUS_SUCCESS;
             }
 
-            long SourceTop = !Copy && Header.TopDown ? SourceY : Win32kHelper.GetDibSourceTop(0, Rows, SourceY, SourceHeight);
+            long SourceTop = !Counted && Header.TopDown ? SourceY : Win32kHelper.GetDibSourceTop(0, Rows, SourceY, SourceHeight);
             bool MirrorX = (DestWidth < 0) != (SourceWidth < 0);
             bool MirrorY = (DestHeight < 0) != (SourceHeight < 0);
             if (!Win32kHelper.OrderExtent(ref DestX, ref DestWidth) || !Win32kHelper.OrderExtent(ref DestY, ref DestHeight)
                 || !Win32kHelper.OrderExtent(ref SourceX, ref SourceWidth) || !Win32kHelper.OrderExtent(ref SourceTop, ref SourceHeight)
                 || !Win32kHelper.TryDrawDibRect(Instance, Hdc, BitsAddress, Header, Usage, Rows, DestX, DestY, DestWidth, DestHeight, SourceX, SourceTop,
-                    SourceWidth, SourceHeight, MirrorX, MirrorY, Rop, out bool Drawn, out bool Parked))
+                    SourceWidth, SourceHeight, MirrorX, MirrorY, Rop, out bool Drawn, out bool Parked, Turned))
             {
                 return Win32kHelper.FailWithError(Instance, Win32kHelper.ERROR_INVALID_PARAMETER);
             }

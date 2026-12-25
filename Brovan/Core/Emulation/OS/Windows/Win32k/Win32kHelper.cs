@@ -2108,7 +2108,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
         // NT realizes no font of more than some 107000 pixels. The host decides about the ones near that.
         private const double MaxFontPixels = 1 << 17;
-        internal static readonly IntPtr UnrealizableFont = -1;
+        private static readonly IntPtr UnrealizableFont = -1;
 
         // GDI takes the scale from the DC, so one HFONT serves every scale on a backend with realized font facts. Another backend gets a
         // font of the device height, which only draws.
@@ -2848,6 +2848,13 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 NTSTATUS.STATUS_GRAPHICS_PRESENT_REDIRECTION_DISABLED or NTSTATUS.STATUS_GRAPHICS_TRY_AGAIN_LATER => 0xC0262000 | ((uint)Status & 0xFFF),
                 _ => ERROR_MR_MID_NOT_FOUND,
             };
+        }
+
+        // A stretch computes only what the target shows, so its box can be larger than a block.
+        internal static bool IsBlitTargetValid(int X, int Y, int Width, int Height)
+        {
+            const int Limit = 1 << 29;
+            return Width is > 0 and <= Limit && Height is > 0 and <= Limit && X is >= -Limit and <= Limit && Y is >= -Limit and <= Limit;
         }
 
         // A blit block is built in host memory, so a guest extent gets the budget a bitmap gets.
@@ -3612,10 +3619,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
         internal static bool FillDcRect(BinaryEmulator Instance, ulong Hdc, in GdiClipRect Rect, uint ColorRef)
         {
-            if (HasScale(Instance, Hdc))
-                return false;
-
-            return IsEmpty(Rect) || PatBltDcPixels(Instance, Hdc, Rect.Left, Rect.Top, Rect.Right - Rect.Left, Rect.Bottom - Rect.Top, PatCopy, ColorRef);
+            return IsEmpty(Rect) || FillDcBox(Instance, Hdc, Rect.Left, Rect.Top, Rect.Right - Rect.Left, Rect.Bottom - Rect.Top, PatCopy, ColorRef);
         }
 
         private static void IntersectClipInto(List<GdiClipRect> Target, GdiClipRect[] Clip, in GdiClipRect Bounds)
@@ -3917,20 +3921,20 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         // false when no part of the source is inside.
         internal static bool TryDrawDibRect(BinaryEmulator Instance, ulong Hdc, ulong BitsAddress, in DibHeader Header, uint Usage,
             long BufferRows, int DestX, int DestY, int DestWidth, int DestHeight, int SourceX, long SourceTop, int SourceWidth,
-            int SourceHeight, bool MirrorX, bool MirrorY, uint Rop, out bool Drawn, out bool Parked)
+            int SourceHeight, bool MirrorX, bool MirrorY, uint Rop, out bool Drawn, out bool Parked, bool Turned = false)
         {
             return TryDrawDibRect(Instance, Hdc, default, BitsAddress, Header, Usage, BufferRows, DestX, DestY, DestWidth, DestHeight,
-                SourceX, SourceTop, SourceWidth, SourceHeight, MirrorX, MirrorY, Rop, out Drawn, out Parked);
+                SourceX, SourceTop, SourceWidth, SourceHeight, MirrorX, MirrorY, Rop, out Drawn, out Parked, Turned);
         }
 
         // A Target with bits is drawn into directly, with no DC.
         private static bool TryDrawDibRect(BinaryEmulator Instance, ulong Hdc, in Win32kBitmap Target, ulong BitsAddress, in DibHeader Header,
             uint Usage, long BufferRows, int DestX, int DestY, int DestWidth, int DestHeight, int SourceX, long SourceTop, int SourceWidth,
-            int SourceHeight, bool MirrorX, bool MirrorY, uint Rop, out bool Drawn, out bool Parked)
+            int SourceHeight, bool MirrorX, bool MirrorY, uint Rop, out bool Drawn, out bool Parked, bool Turned = false)
         {
             Drawn = false;
             Parked = false;
-            if (!IsBlitExtentValid(DestWidth, DestHeight) || !IsBlitExtentValid(SourceWidth, SourceHeight))
+            if (!IsBlitTargetValid(DestX, DestY, DestWidth, DestHeight) || !IsBlitExtentValid(SourceWidth, SourceHeight))
                 return false;
 
             long Left = Math.Max(SourceX, 0L);
@@ -3950,7 +3954,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 Bottom = (int)(Bottom - SourceTop),
             };
 
-            if (Target.BitsAddress == 0 && DestWidth == SourceWidth && DestHeight == SourceHeight && !MirrorX && !MirrorY
+            if (Target.BitsAddress == 0 && !Turned && DestWidth == SourceWidth && DestHeight == SourceHeight && !MirrorX && !MirrorY
                 && (long)DestX + Inside.Right <= int.MaxValue && (long)DestY + Inside.Bottom <= int.MaxValue)
             {
                 int CutX = DestX + Inside.Left;
@@ -3988,6 +3992,9 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
                 Drawn = true;
                 BlitRows.Mirror(Block, ref Inside, SourceWidth, SourceHeight, MirrorX, MirrorY);
+                if (Turned)
+                    return BlitTurnedBlock(Instance, Hdc, DestX, DestY, DestWidth, DestHeight, Block, default, Inside, SourceWidth, SourceHeight, Rop, null, false);
+
                 StretchJoin Join = Target.BitsAddress != 0 ? StretchJoin.None : Instance.WinHelper.ReadDcStretchJoin(Hdc);
                 return DrawSourcePart(Instance, Hdc, Target, DestX, DestY, DestWidth, DestHeight, Pixels, ForWindow, Pooled, Inside, SourceWidth,
                     SourceHeight, false, Join, Rop, false, out Handed);
@@ -4002,6 +4009,10 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         internal static bool TrySetDibBitsToDevice(BinaryEmulator Instance, ulong Hdc, int DestX, int DestY, int Width, int Height,
             int SourceX, int SourceY, uint StartScan, uint Scans, ulong BitsAddress, in DibHeader Header, uint Usage, out bool Parked)
         {
+            // NT moves the corner and keeps the size in pixels.
+            if (HasScale(Instance, Hdc))
+                (DestX, DestY) = GetDcTransform(Instance, Hdc).ToPixel(DestX, DestY);
+
             long SourceTop = GetDibSourceTop(StartScan, Scans, SourceY, Height);
             return TryDrawDibRect(Instance, Hdc, BitsAddress, Header, Usage, Scans, DestX, DestY, Width, Height, SourceX, SourceTop,
                 Width, Height, false, false, SrcCopyRop, out _, out Parked);
@@ -4533,9 +4544,10 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             {
                 List<GdiClipRect> Turned = new List<GdiClipRect>();
                 List<GdiClipRect> Before = new List<GdiClipRect>();
+                // NT rounds the corners for GreIntersectClipRect and keeps them for GreExcludeClipRect.
                 RegionPath Path = new RegionPath();
                 Path.AddFigure(Transform.ToDeviceCorners(Given));
-                if (!Path.TryFill(false, Turned, RegionPath.MaxDrawnRects))
+                if (!(Exclude ? TryGetTurnedBox(Transform, Given, null, Turned) : Path.TryFill(false, Turned, RegionPath.MaxDrawnRects)))
                     return RegionError;
 
                 GetDcClipBase(Instance, Dc, Before);
@@ -4692,6 +4704,22 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             return GetRegionType(Area);
         }
 
+        // In pixels from logical 0,0.
+        internal static int GetDcPixelBox(BinaryEmulator Instance, ulong Hdc, out GdiClipRect Box, out DcTransform Transform)
+        {
+            Box = default;
+            Transform = default;
+            if (!GetState(Instance).DeviceContexts.TryGetValue(Hdc, out Win32kDeviceContext Dc))
+                return RegionError;
+
+            List<GdiClipRect> Area = GetState(Instance).DcArea;
+            GetDcEffectiveArea(Instance, Dc, Area);
+            GetRegionBounds(Area, out Box);
+            Transform = GetDcTransform(Instance, Dc, out _);
+            Box = ShiftRect(Box, -(long)Transform.OriginX, -(long)Transform.OriginY);
+            return GetRegionType(Area);
+        }
+
         private const int RandomRegionClip = 1;
         private const int RandomRegionMeta = 2;
         private const int RandomRegionApi = 3;
@@ -4737,17 +4765,30 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
         internal static bool IsDcAreaVisible(BinaryEmulator Instance, ulong Hdc, int Left, int Top, int Right, int Bottom)
         {
+            return GetState(Instance).DeviceContexts.TryGetValue(Hdc, out Win32kDeviceContext Dc) && IsDeviceAreaVisible(Instance, Dc,
+                GetDcTransform(Instance, Dc, out _).ToDeviceBox(new GdiClipRect { Left = Left, Top = Top, Right = Right, Bottom = Bottom }));
+        }
+
+        // Turns the point into a pixel from logical 0,0.
+        internal static bool TryPlacePixel(BinaryEmulator Instance, ulong Hdc, ref int X, ref int Y)
+        {
             if (!GetState(Instance).DeviceContexts.TryGetValue(Hdc, out Win32kDeviceContext Dc))
                 return false;
 
-            GdiClipRect Box = GetDcTransform(Instance, Dc, out _).ToDeviceBox(new GdiClipRect { Left = Left, Top = Top, Right = Right, Bottom = Bottom });
-            (Left, Top, Right, Bottom) = (Box.Left, Box.Top, Box.Right, Box.Bottom);
+            DcTransform Transform = GetDcTransform(Instance, Dc, out _);
+            (int DeviceX, int DeviceY) = Transform.ToDevice(X, Y);
+            X = unchecked(DeviceX - Transform.OriginX);
+            Y = unchecked(DeviceY - Transform.OriginY);
+            return IsDeviceAreaVisible(Instance, Dc, new GdiClipRect { Left = DeviceX, Top = DeviceY, Right = unchecked(DeviceX + 1), Bottom = unchecked(DeviceY + 1) });
+        }
 
+        private static bool IsDeviceAreaVisible(BinaryEmulator Instance, Win32kDeviceContext Dc, in GdiClipRect Box)
+        {
             List<GdiClipRect> Area = GetState(Instance).DcArea;
             GetDcEffectiveArea(Instance, Dc, Area);
             foreach (GdiClipRect Rect in Area)
             {
-                if (Left < Rect.Right && Right > Rect.Left && Top < Rect.Bottom && Bottom > Rect.Top)
+                if (Box.Left < Rect.Right && Box.Right > Rect.Left && Box.Top < Rect.Bottom && Box.Bottom > Rect.Top)
                     return true;
             }
 
@@ -4764,9 +4805,16 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         internal static bool TryGetDcClip(BinaryEmulator Instance, ulong Hdc, out GdiClipRect[] Clip)
         {
             Clip = null;
-            Win32kState State = GetState(Instance);
-            if (!State.DeviceContexts.TryGetValue(Hdc, out Win32kDeviceContext Dc) || (Dc.Clip == null && Dc.PaintArea == null))
+            return GetState(Instance).DeviceContexts.TryGetValue(Hdc, out Win32kDeviceContext Dc) && TryGetDcClip(Instance, Dc, out Clip);
+        }
+
+        private static bool TryGetDcClip(BinaryEmulator Instance, Win32kDeviceContext Dc, out GdiClipRect[] Clip)
+        {
+            Clip = null;
+            if (Dc.Clip == null && Dc.PaintArea == null)
                 return false;
+
+            Win32kState State = GetState(Instance);
 
             if (Dc.PaintArea == null || Dc.Clip == null)
             {
@@ -4791,7 +4839,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         internal static GdiClipRect[] GetDcDrawClip(BinaryEmulator Instance, ulong Hdc, GdiClipRect[] Visible, int SurfaceX, int SurfaceY)
         {
             Win32kState State = GetState(Instance);
-            if (!State.DeviceContexts.TryGetValue(Hdc, out Win32kDeviceContext Dc) || !TryGetDcClip(Instance, Hdc, out GdiClipRect[] DcClip))
+            if (!State.DeviceContexts.TryGetValue(Hdc, out Win32kDeviceContext Dc) || !TryGetDcClip(Instance, Dc, out GdiClipRect[] DcClip))
                 return Visible;
 
             if (Dc.DrawClip != null && ReferenceEquals(Dc.DrawClipSource, DcClip) && ReferenceEquals(Dc.DrawClipVisible, Visible)
@@ -4823,26 +4871,50 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
         internal static bool PatBltDc(BinaryEmulator Instance, ulong Hdc, int X, int Y, int Width, int Height, uint Rop, ulong Brush)
         {
-            if (HasScale(Instance, Hdc))
+            Win32kPenBrush Pattern = ResolveDcPenBrush(Instance, Hdc, Brush, false);
+            return DrawsNothing(Pattern, Rop) || FillDcBox(Instance, Hdc, X, Y, Width, Height, Rop, Pattern.ColorRef);
+        }
+
+        private static bool FillDcBox(BinaryEmulator Instance, ulong Hdc, int X, int Y, int Width, int Height, uint Rop, uint ColorRef)
+        {
+            if (!GetState(Instance).DeviceContexts.TryGetValue(Hdc, out Win32kDeviceContext Dc) || Dc.IsPlain)
+                return PatBltDcPixels(Instance, Hdc, X, Y, Width, Height, Rop, ColorRef);
+
+            DcTransform Transform = GetDcTransform(Instance, Dc, out _);
+            GdiClipRect Box = new GdiClipRect { Left = X, Top = Y, Right = unchecked(X + Width), Bottom = unchecked(Y + Height) };
+            if (Transform.KeepsAxes)
+            {
+                Box = ShiftRect(Transform.ToDeviceBox(Box), -(long)Transform.OriginX, -(long)Transform.OriginY);
+                return PatBltDcPixels(Instance, Hdc, Box.Left, Box.Top, Box.Right - Box.Left, Box.Bottom - Box.Top, Rop, ColorRef);
+            }
+
+            GetDcDeviceExtent(Instance, Dc, out GdiClipRect Extent);
+            List<GdiClipRect> Area = new List<GdiClipRect>();
+            if (!TryGetTurnedBox(Transform, Box, Extent, Area))
                 return false;
 
-            Win32kPenBrush Pattern = ResolveDcPenBrush(Instance, Hdc, Brush, false);
-            if (DrawsNothing(Pattern, Rop))
-                return true;
+            foreach (GdiClipRect Part in Area)
+            {
+                if (!PatBltDcPixels(Instance, Hdc, Part.Left - Transform.OriginX, Part.Top - Transform.OriginY, Part.Right - Part.Left, Part.Bottom - Part.Top,
+                        Rop, ColorRef))
+                    return false;
+            }
 
-            return PatBltDcPixels(Instance, Hdc, X, Y, Width, Height, Rop, Pattern.ColorRef);
+            return true;
         }
 
         internal static bool PatBltDcPixels(BinaryEmulator Instance, ulong Hdc, int X, int Y, int Width, int Height, uint Rop, uint ColorRef)
         {
-            ulong Hwnd = Instance.WinHelper.GetHwndFromDc(Hdc);
-            if (Hwnd != 0)
+            if (!GetState(Instance).DeviceContexts.TryGetValue(Hdc, out Win32kDeviceContext Dc))
+                return false;
+
+            if (Dc.Hwnd != 0)
             {
-                Instance.WinHelper.EnqueueGdiFillRect(Hwnd, Hdc, X, Y, X + Width, Y + Height, ColorRef, Rop);
+                Instance.WinHelper.EnqueueGdiFillRect(Dc.Hwnd, Hdc, X, Y, X + Width, Y + Height, ColorRef, Rop);
                 return true;
             }
 
-            if (!TryGetDcBitmap(Instance, Hdc, out Win32kBitmap Target) || !CanBlitBitmap(Target))
+            if (!TryGetDcBitmap(Instance, Dc, out Win32kBitmap Target) || !CanBlitBitmap(Target))
                 return false;
 
             if (Width < 0)
@@ -4860,8 +4932,10 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             if (Width == 0 || Height == 0)
                 return true;
 
-            Instance.WinHelper.ReadDcOrigin(Hdc, out int OffsetX, out int OffsetY);
-            TryGetDcClip(Instance, Hdc, out GdiClipRect[] Clip);
+            DcTransform Transform = GetDcTransform(Instance, Dc, out _);
+            int OffsetX = Transform.OriginX;
+            int OffsetY = Transform.OriginY;
+            TryGetDcClip(Instance, Dc, out GdiClipRect[] Clip);
             uint PatternPixel = HostColor.FromColorRef(ColorRef);
             ReadOnlySpan<uint> Unused = stackalloc uint[1];
             return TryBlitBlockIntoBitmap(Instance, Target, X + OffsetX, Y + OffsetY, Width, Height, Unused, 1, 1, Rop, PatternPixel, Clip);
@@ -5137,13 +5211,18 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         // A window DC draws through the host window, so only a screen context resolves to the display surface.
         internal static bool TryGetDcBitmap(BinaryEmulator Instance, ulong Hdc, out Win32kBitmap Bitmap)
         {
-            Win32kState State = GetState(Instance);
             Bitmap = default;
+            return GetState(Instance).DeviceContexts.TryGetValue(Hdc, out Win32kDeviceContext Dc) && TryGetDcBitmap(Instance, Dc, out Bitmap);
+        }
 
+        private static bool TryGetDcBitmap(BinaryEmulator Instance, Win32kDeviceContext Dc, out Win32kBitmap Bitmap)
+        {
             // NT: a window DC draws to the window. The stock bitmap it carries is not its surface.
-            if (!State.DeviceContexts.TryGetValue(Hdc, out Win32kDeviceContext Dc) || Dc.Hwnd != 0)
+            Bitmap = default;
+            if (Dc.Hwnd != 0)
                 return false;
 
+            Win32kState State = GetState(Instance);
             ulong Handle = GetDcSurface(Instance, State, Dc);
             return Handle != 0 && State.Bitmaps.TryGetValue(Handle, out Bitmap);
         }
@@ -6002,17 +6081,21 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             int OffsetX;
             int OffsetY;
             GdiClipRect[] Clip;
-            if (GetHwndFromDc(Instance, Hdc) is not 0 and ulong Hwnd)
+            if (!GetState(Instance).DeviceContexts.TryGetValue(Hdc, out Win32kDeviceContext Dc))
+                return true;
+
+            if (Dc.Hwnd != 0)
             {
-                Instance.WinHelper.GetDcDrawTarget(Hwnd, Hdc, out OffsetX, out OffsetY, out _, out Clip);
+                Instance.WinHelper.GetDcDrawTarget(Dc.Hwnd, Hdc, out OffsetX, out OffsetY, out _, out Clip);
             }
             else
             {
-                if (!TryGetDcBitmap(Instance, Hdc, out Win32kBitmap Target))
+                if (!TryGetDcBitmap(Instance, Dc, out Win32kBitmap Target))
                     return true;
 
-                Instance.WinHelper.ReadDcOrigin(Hdc, out OffsetX, out OffsetY);
-                TryGetDcClip(Instance, Hdc, out Clip);
+                DcTransform Transform = GetDcTransform(Instance, Dc, out _);
+                (OffsetX, OffsetY) = (Transform.OriginX, Transform.OriginY);
+                TryGetDcClip(Instance, Dc, out Clip);
                 (Left, Top, Right, Bottom) = (0, 0, Target.Width, Target.Height);
             }
 
@@ -6073,12 +6156,135 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             return ForWindow ? RentGuiPixels(Count, out Pooled) : ArrayPool<uint>.Shared.Rent(Count);
         }
 
+        // Turns the box of a blit into pixels from logical 0,0. A mirrored side gets a negative extent, and a turned box stays logical.
+        internal static bool PlaceBlit(BinaryEmulator Instance, ulong Hdc, ref int X, ref int Y, ref int Width, ref int Height)
+        {
+            if (!GetState(Instance).DeviceContexts.TryGetValue(Hdc, out Win32kDeviceContext Dc) || Dc.IsPlain)
+                return true;
+
+            DcTransform Transform = GetDcTransform(Instance, Dc, out _);
+            if (!Transform.KeepsAxes)
+                return false;
+
+            (int Right, int Bottom) = Transform.ToPixel(unchecked(X + Width), unchecked(Y + Height));
+            (X, Y) = Transform.ToPixel(X, Y);
+            Width = unchecked(Right - X);
+            Height = unchecked(Bottom - Y);
+            return true;
+        }
+
+        // In logical units.
+        internal static bool BlitBlockToDc(BinaryEmulator Instance, ulong Hdc, int X, int Y, int Width, int Height, ReadOnlySpan<uint> Source,
+            int SourceWidth, int SourceHeight, uint Rop, uint? Blend = null)
+        {
+            GdiClipRect Inside = new GdiClipRect { Right = SourceWidth, Bottom = SourceHeight };
+            if (!PlaceBlit(Instance, Hdc, ref X, ref Y, ref Width, ref Height))
+                return BlitTurnedBlock(Instance, Hdc, X, Y, Width, Height, Source, default, Inside, SourceWidth, SourceHeight, Rop, Blend, false);
+
+            if (Width == 0 || Height == 0)
+                return true;
+
+            bool MirrorX = Width < 0;
+            bool MirrorY = Height < 0;
+            if (!OrderExtent(ref X, ref Width) || !OrderExtent(ref Y, ref Height) || !IsBlitTargetValid(X, Y, Width, Height))
+                return false;
+
+            if (!MirrorX && !MirrorY)
+                return BlitBlockToDcPixels(Instance, Hdc, X, Y, Width, Height, Source, SourceWidth, SourceHeight, Rop, Blend);
+
+            int Count = SourceWidth * SourceHeight;
+            uint[] Rented = ArrayPool<uint>.Shared.Rent(Count);
+            try
+            {
+                Source.Slice(0, Count).CopyTo(Rented);
+                BlitRows.Mirror(Rented.AsSpan(0, Count), ref Inside, SourceWidth, SourceHeight, MirrorX, MirrorY);
+                return BlitBlockToDcPixels(Instance, Hdc, X, Y, Width, Height, Rented.AsSpan(0, Count), SourceWidth, SourceHeight, Rop, Blend);
+            }
+            finally
+            {
+                ArrayPool<uint>.Shared.Return(Rented);
+            }
+        }
+
+        // The box is logical. Each device pixel takes the source pixel under it. NT steps along the edges (EngPlgBlt), so a pixel at the border of
+        // two source pixels can differ. The source has the pixels of Inside, and a pixel with a mask stays as it is.
+        internal static bool BlitTurnedBlock(BinaryEmulator Instance, ulong Hdc, int X, int Y, int Width, int Height, ReadOnlySpan<uint> Source,
+            ReadOnlySpan<uint> Mask, in GdiClipRect Inside, int SourceWidth, int SourceHeight, uint Rop, uint? Blend, bool Stored)
+        {
+            if (!GetState(Instance).DeviceContexts.TryGetValue(Hdc, out Win32kDeviceContext Dc))
+                return false;
+
+            DcTransform Transform = GetDcTransform(Instance, Dc, out _);
+            GdiClipRect Box = new GdiClipRect { Left = X, Top = Y, Right = unchecked(X + Width), Bottom = unchecked(Y + Height) };
+            (long X, long Y) Corner = Transform.ToFix(Box.Left, Box.Top);
+            (long X, long Y) Across = Transform.ToFix(Box.Right, Box.Top);
+            (long X, long Y) Down = Transform.ToFix(Box.Left, Box.Bottom);
+            Across = (Across.X - Corner.X, Across.Y - Corner.Y);
+            Down = (Down.X - Corner.X, Down.Y - Corner.Y);
+            double Surface = (double)Across.X * Down.Y - (double)Across.Y * Down.X;
+            GetDcDeviceExtent(Instance, Dc, out GdiClipRect Extent);
+            List<GdiClipRect> Area = new List<GdiClipRect>();
+            if (Surface == 0)
+                return true;
+            if (!TryGetTurnedBox(Transform, Box, Extent, Area))
+                return false;
+
+            const double EdgeNudge = 1.0 / 1024;
+            int BlockWidth = Inside.Right - Inside.Left;
+            uint[] Rented = ArrayPool<uint>.Shared.Rent(Math.Max(1, Extent.Right - Extent.Left));
+            try
+            {
+                foreach (GdiClipRect Part in Area)
+                {
+                    for (int Row = Part.Top; Row < Part.Bottom; Row++)
+                    {
+                        int Count = 0;
+                        for (int Column = Part.Left; Column <= Part.Right; Column++)
+                        {
+                            bool Taken = false;
+                            if (Column < Part.Right)
+                            {
+                                // NT: a pixel on an edge belongs to what lies right of it or below.
+                                double FromX = Column * 16.0 - Corner.X + EdgeNudge;
+                                double FromY = Row * 16.0 - Corner.Y + EdgeNudge;
+                                int SourceX = SampleAt((FromX * Down.Y - FromY * Down.X) / Surface, SourceWidth);
+                                int SourceY = SampleAt((Across.X * FromY - Across.Y * FromX) / Surface, SourceHeight);
+                                Taken = SourceX >= Inside.Left && SourceX < Inside.Right && SourceY >= Inside.Top && SourceY < Inside.Bottom;
+                                int Index = Taken ? (SourceY - Inside.Top) * BlockWidth + SourceX - Inside.Left : 0;
+                                Taken = Taken && (Mask.IsEmpty || Mask[Index] == 0);
+                                if (Taken)
+                                    Rented[Count++] = Source[Index];
+                            }
+
+                            if (Taken || Count == 0)
+                                continue;
+
+                            if (!BlitBlockToDcPixels(Instance, Hdc, Column - Count - Transform.OriginX, Row - Transform.OriginY, Count, 1, Rented.AsSpan(0, Count), null, false,
+                                    Count, 1, Rop, Blend, Stored, out _))
+                                return false;
+
+                            Count = 0;
+                        }
+                    }
+                }
+
+                return true;
+            }
+            finally
+            {
+                ArrayPool<uint>.Shared.Return(Rented);
+            }
+
+            static int SampleAt(double Share, int Length) => (int)Math.Clamp(Math.Floor(Share * Length), 0, Length - 1);
+        }
+
         // With Owned set, Source is its pixels. Taken says the window's queue has them.
         private static bool BlitBlockToDcPixels(BinaryEmulator Instance, ulong Hdc, int X, int Y, int Width, int Height,
             ReadOnlySpan<uint> Source, uint[] Owned, bool Pooled, int SourceWidth, int SourceHeight, uint Rop, uint? Blend, bool Stored, out bool Taken)
         {
             Taken = false;
-            if (Width <= 0 || Height <= 0 || SourceWidth <= 0 || SourceHeight <= 0 || HasScale(Instance, Hdc))
+            if (Width <= 0 || Height <= 0 || SourceWidth <= 0 || SourceHeight <= 0
+                || !GetState(Instance).DeviceContexts.TryGetValue(Hdc, out Win32kDeviceContext Dc))
                 return false;
 
             int Count = SourceWidth * SourceHeight;
@@ -6090,15 +6296,15 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 return true;
 
             uint PatternPixel = HostColor.FromColorRef(Pattern.ColorRef);
-            if (TryGetDcBitmap(Instance, Hdc, out Win32kBitmap Target) && CanBlitBitmap(Target))
+            if (TryGetDcBitmap(Instance, Dc, out Win32kBitmap Target) && CanBlitBitmap(Target))
             {
-                Instance.WinHelper.ReadDcOrigin(Hdc, out int OffsetX, out int OffsetY);
-                TryGetDcClip(Instance, Hdc, out GdiClipRect[] Clip);
-                return TryBlitBlockIntoBitmap(Instance, Target, X + OffsetX, Y + OffsetY, Width, Height, Source, SourceWidth, SourceHeight, Rop, PatternPixel,
-                    Clip, Blend, Stored);
+                DcTransform Transform = GetDcTransform(Instance, Dc, out _);
+                TryGetDcClip(Instance, Dc, out GdiClipRect[] Clip);
+                return TryBlitBlockIntoBitmap(Instance, Target, X + Transform.OriginX, Y + Transform.OriginY, Width, Height, Source, SourceWidth, SourceHeight,
+                    Rop, PatternPixel, Clip, Blend, Stored);
             }
 
-            ulong Hwnd = Instance.WinHelper.GetHwndFromDc(Hdc);
+            ulong Hwnd = Dc.Hwnd;
             if (Hwnd == 0)
                 return false;
 
@@ -6187,12 +6393,10 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         // NT: NtGdiGetPixel. CLR_INVALID for a point outside the surface or the clip. A window surface is not read back here.
         internal static uint GetDcPixel(BinaryEmulator Instance, ulong Hdc, int X, int Y)
         {
-            if (!TryGetDcBitmap(Instance, Hdc, out Win32kBitmap Source) || HasScale(Instance, Hdc))
+            if (!TryGetDcBitmap(Instance, Hdc, out Win32kBitmap Source))
                 return ColorInvalid;
 
-            Instance.WinHelper.ReadDcOrigin(Hdc, out int OffsetX, out int OffsetY);
-            int DeviceX = X + OffsetX;
-            int DeviceY = Y + OffsetY;
+            (int DeviceX, int DeviceY) = GetDcTransform(Instance, Hdc).ToDevice(X, Y);
             if ((uint)DeviceX >= (uint)Source.Width || (uint)DeviceY >= (uint)Source.Height)
                 return ColorInvalid;
 
