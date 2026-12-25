@@ -15,6 +15,13 @@ namespace Brovan.Core.Emulation.OS.Windows
             ulong ApcArgument2 = Instance.WinHelper.GetArg(5);
             ulong ApcArgument3 = Instance.WinHelper.GetArg(6);
 
+            if ((ApcFlags & ~(WinPendingUserApc.SpecialUserApc | WinPendingUserApc.CallbackDataContext)) != 0)
+                return NTSTATUS.STATUS_INVALID_PARAMETER;
+
+            // WOW64 has no special user APC.
+            if ((ApcFlags & WinPendingUserApc.SpecialUserApc) != 0 && Instance.WinHelper.PointerSize == 4)
+                return NTSTATUS.STATUS_NOT_SUPPORTED;
+
             EmulatedThread Thread = NtQueueApcThread.GetTargetThread(Instance, ThreadHandle);
             return NtQueueApcThread.Queue(Instance, Thread, ApcFlags, ApcRoutine, ApcArgument1, ApcArgument2, ApcArgument3);
         }

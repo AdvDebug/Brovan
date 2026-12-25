@@ -5100,7 +5100,8 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return DispatchUserApcX86(Thread, State, ApcIndex, Apc, Dispatcher);
 
             const int ContinueOffset = 0x4F0;
-            const int StackLayoutSize = 0x508;
+            const int CallbackDataOffset = 0x510;
+            int StackLayoutSize = Apc.WantsContext ? CallbackDataOffset + 4 * sizeof(ulong) : 0x508;
 
             ulong InitialRsp = Thread.Context.RSP;
 
@@ -5128,6 +5129,12 @@ namespace Brovan.Core.Emulation.OS.Windows
             WriteUInt64(StackLayout, 0x18, Apc.ApcRoutine);
             WriteInt32(StackLayout, ContinueOffset, 1);
             WriteInt32(StackLayout, ContinueOffset + 0x4, 1);
+            if (Apc.WantsContext)
+            {
+                WriteUInt64(StackLayout, 0x08, NewRsp + CallbackDataOffset);
+                WriteUInt64(StackLayout, CallbackDataOffset, Apc.ApcArgument2);
+                WriteUInt64(StackLayout, CallbackDataOffset + sizeof(ulong), NewRsp);
+            }
 
             const uint ApcContextFlags = WindowsThreadContext64.CONTEXT_AMD64 | WindowsThreadContext64.CONTEXT_CONTROL | WindowsThreadContext64.CONTEXT_INTEGER
                 | WindowsThreadContext64.CONTEXT_FLOATING_POINT | WindowsThreadContext64.CONTEXT_DEBUG_REGISTERS;
@@ -5161,11 +5168,11 @@ namespace Brovan.Core.Emulation.OS.Windows
         private bool DispatchUserApcX86(EmulatedThread Thread, WindowsThreadState State, int ApcIndex, WinPendingUserApc Apc, ulong Dispatcher)
         {
             const uint ContextOffset = 0x14;
+            const uint CallbackDataOffset = 0x300;
             const uint ExceptionRegistrationOffset = 0x310;
             const uint FrameSize = ExceptionRegistrationOffset + 0x10;
 
-            const uint ContextFlags = WindowsThreadContext64.CONTEXT_I386 | WindowsThreadContext64.CONTEXT_CONTROL | WindowsThreadContext64.CONTEXT_INTEGER
-                | WindowsThreadContext64.CONTEXT_SEGMENTS;
+            const uint ContextFlags = WindowsThreadContext64.CONTEXT_I386 | WindowsThreadContext64.CONTEXT_CONTROL | WindowsThreadContext64.CONTEXT_INTEGER;
 
             Thread.Context ??= new CpuContext();
             uint InitialEsp = (uint)Thread.Context.RSP;
@@ -5182,6 +5189,12 @@ namespace Brovan.Core.Emulation.OS.Windows
             WriteUInt32(Frame, 0x08, (uint)Apc.ApcArgument2);
             WriteUInt32(Frame, 0x0C, (uint)Apc.ApcArgument3);
             WriteUInt32(Frame, 0x10, 1);
+            if (Apc.WantsContext)
+            {
+                WriteUInt32(Frame, 0x08, NewEsp + CallbackDataOffset);
+                WriteUInt32(Frame, (int)CallbackDataOffset, (uint)Apc.ApcArgument2);
+                WriteUInt32(Frame, (int)CallbackDataOffset + sizeof(uint), NewEsp + ContextOffset);
+            }
             WindowsThreadContext64.WriteContext(Emulator, Thread, NewEsp + ContextOffset, ContextFlags, ContextSource.SavedContext,
                 Frame: Frame.Slice((int)ContextOffset));
             WriteUInt32(Frame, (int)ExceptionRegistrationOffset, 0xFFFFFFFF);

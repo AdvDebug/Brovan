@@ -16,7 +16,13 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             uint ApcFlags = 0;
             if (ReserveHandle == 1)
+            {
+                // WOW64 takes the value for a handle.
+                if (Instance.WinHelper.PointerSize == 4)
+                    return NTSTATUS.STATUS_INVALID_HANDLE;
+
                 ApcFlags = WinPendingUserApc.SpecialUserApc;
+            }
 
             EmulatedThread Thread = NtQueueApcThread.GetTargetThread(Instance, ThreadHandle);
             return NtQueueApcThread.Queue(Instance, Thread, ApcFlags, ApcRoutine, ApcArgument1, ApcArgument2, ApcArgument3);

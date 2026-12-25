@@ -8,6 +8,7 @@ namespace Brovan.Core.Emulation.OS.Windows
     public sealed class WinPendingUserApc
     {
         public const uint SpecialUserApc = 0x1;
+        public const uint CallbackDataContext = 0x10000;
 
         public uint Flags;
         public ulong ApcRoutine;
@@ -16,6 +17,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         public ulong ApcArgument3;
 
         public bool IsSpecial => (Flags & SpecialUserApc) != 0;
+        public bool WantsContext => (Flags & CallbackDataContext) != 0;
     }
 
     // Abandon can run under the scheduler lock, so it only marks what it holds.
