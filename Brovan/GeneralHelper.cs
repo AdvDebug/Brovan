@@ -2174,7 +2174,8 @@ namespace Brovan
                     if (!File.Exists(HostPath))
                         return false;
 
-                    using FileStream Stream = File.OpenRead(HostPath);
+                    // The writer can be a file of the guest that CloseHandleLater still has.
+                    using FileStream Stream = new FileStream(HostPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
                     if (Stream.Length == 0 || Stream.Length > MaxBytes)
                         return false;
 

@@ -35,6 +35,15 @@ public sealed class HostFileReplaceTests : IDisposable
     }
 
     [Fact]
+    public void AFileThatAWriterHasOpenIsRead()
+    {
+        string Target = Put("target", "text");
+        using FileStream Writer = new(Target, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite | FileShare.Delete);
+        Assert.True(GeneralHelper.IO.TryReadHostFile(Target, 100, out byte[] Data));
+        Assert.Equal("text"u8.ToArray(), Data);
+    }
+
+    [Fact]
     public void ACopyThatFailsLeavesTheTargetAsItWas()
     {
         string Target = Put("target", "old");
