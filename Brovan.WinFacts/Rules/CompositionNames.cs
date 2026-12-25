@@ -32,6 +32,7 @@ namespace Brovan.WinFacts.Rules
 
         // The visual of the DirectComposition API sets one component of the offset at a time.
         private const string ApiVisual = "@?$CVisualProxyBase@UIDCompositionVisualRestricted@@@DirectComposition@@UEAAJM@Z";
+        private const string ApiScale = "@CScaleTransformProxy@DirectComposition@@UEAAJM@Z";
         private const string FloatSetter = "?SetScalarFloatProperty@CResourceProxy@DirectComposition@@";
 
         private static readonly string[] VisualClasses = { "VisualCommon", "Visual" };
@@ -49,6 +50,10 @@ namespace Brovan.WinFacts.Rules
                 new CallSource("?BindToSurfaceBrush@CCompositionSurface@DirectComposition@@", "?SetBufferProperty@CResourceProxy@DirectComposition@@", 16), "None"),
             new("VisualOffsetX", null, null, "Visual", new CallSource("?SetOffsetX" + ApiVisual, FloatSetter, 0), "None"),
             new("VisualOffsetY", null, null, "Visual", new CallSource("?SetOffsetY" + ApiVisual, FloatSetter, 0), "None"),
+            new("ScaleTransformScaleX", null, null, "ScaleTransform", new CallSource("?SetScaleX" + ApiScale, FloatSetter, 0)),
+            new("ScaleTransformScaleY", null, null, "ScaleTransform", new CallSource("?SetScaleY" + ApiScale, FloatSetter, 0)),
+            new("ScaleTransformCenterX", null, null, "ScaleTransform", new CallSource("?SetCenterX" + ApiScale, FloatSetter, 0)),
+            new("ScaleTransformCenterY", null, null, "ScaleTransform", new CallSource("?SetCenterY" + ApiScale, FloatSetter, 0)),
         };
 
         private static readonly (uint Kind, string Setter, int[] Bytes)[] Kinds =

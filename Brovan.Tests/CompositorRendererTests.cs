@@ -69,6 +69,11 @@ namespace Brovan.Tests
                         Bottom = Top + Rng.Next(1, 40) + (float)Rng.NextDouble();
                     }
 
+                    if (Rng.Next(4) == 0)
+                        (Left, Right) = (Right, Left);
+                    if (Rng.Next(4) == 0)
+                        (Top, Bottom) = (Bottom, Top);
+
                     float Opacity = Rng.Next(2) == 0 ? 1f : (float)Rng.NextDouble();
                     CompositorTexture Texture = new CompositorTexture(Left, Top, Right, Bottom, Surface, SourceLeft, SourceTop, SourceRight,
                         SourceBottom, Opacity, Rng.Next(2) == 0);
@@ -107,13 +112,13 @@ namespace Brovan.Tests
             int SourceBottom = Math.Clamp(Texture.SourceBottom, 0, Surface.Height);
             float DestinationWidth = Texture.Right - Texture.Left;
             float DestinationHeight = Texture.Bottom - Texture.Top;
-            if (!(Opacity > 0f) || SourceLeft >= SourceRight || SourceTop >= SourceBottom || !(DestinationWidth > 0f) || !(DestinationHeight > 0f))
+            if (!(Opacity > 0f) || SourceLeft >= SourceRight || SourceTop >= SourceBottom || DestinationWidth == 0f || DestinationHeight == 0f)
                 return;
 
-            int Left = Edge(Texture.Left, Width);
-            int Right = Edge(Texture.Right, Width);
-            int Top = Edge(Texture.Top, Height);
-            int Bottom = Edge(Texture.Bottom, Height);
+            int Left = Edge(Math.Min(Texture.Left, Texture.Right), Width);
+            int Right = Edge(Math.Max(Texture.Left, Texture.Right), Width);
+            int Top = Edge(Math.Min(Texture.Top, Texture.Bottom), Height);
+            int Bottom = Edge(Math.Max(Texture.Top, Texture.Bottom), Height);
             float ScaleX = (SourceRight - SourceLeft) / DestinationWidth;
             float ScaleY = (SourceBottom - SourceTop) / DestinationHeight;
             uint Weight = (uint)(Opacity * 255f);

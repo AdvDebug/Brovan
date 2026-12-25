@@ -9,7 +9,7 @@ using Brovan.Core.Settings;
 
 namespace Brovan.Core.Emulation.OS.Windows.Win32k
 {
-    // Straight RGBA, with the opacity of its visuals applied to the alpha.
+    // Straight RGBA, with the opacity of its visuals applied to the alpha. A negative scale puts the right edge left of the left one.
     internal readonly record struct CompositorRectangle(float Left, float Top, float Right, float Bottom, float Red, float Green, float Blue, float Alpha);
 
     // The pixels are premultiplied 0xAARRGGBB rows of Width.
@@ -132,24 +132,24 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
         private static bool TryGetExtent(in CompositorRectangle Rectangle, int Width, int Height, out int Left, out int Top, out int Right, out int Bottom)
         {
-            Left = Edge(Rectangle.Left, Width);
-            Right = Edge(Rectangle.Right, Width);
-            Top = Edge(Rectangle.Top, Height);
-            Bottom = Edge(Rectangle.Bottom, Height);
+            Left = Edge(Math.Min(Rectangle.Left, Rectangle.Right), Width);
+            Right = Edge(Math.Max(Rectangle.Left, Rectangle.Right), Width);
+            Top = Edge(Math.Min(Rectangle.Top, Rectangle.Bottom), Height);
+            Bottom = Edge(Math.Max(Rectangle.Top, Rectangle.Bottom), Height);
             return Math.Clamp(Rectangle.Alpha, 0f, 1f) > 0f && Left < Right && Top < Bottom;
         }
 
         private static bool TryGetExtent(in CompositorTexture Texture, int Width, int Height, out int Left, out int Top, out int Right, out int Bottom)
         {
             CompositorSurfaceCopy Surface = Texture.Surface;
-            Left = Edge(Texture.Left, Width);
-            Right = Edge(Texture.Right, Width);
-            Top = Edge(Texture.Top, Height);
-            Bottom = Edge(Texture.Bottom, Height);
+            Left = Edge(Math.Min(Texture.Left, Texture.Right), Width);
+            Right = Edge(Math.Max(Texture.Left, Texture.Right), Width);
+            Top = Edge(Math.Min(Texture.Top, Texture.Bottom), Height);
+            Bottom = Edge(Math.Max(Texture.Top, Texture.Bottom), Height);
             return Math.Clamp(Texture.Opacity, 0f, 1f) > 0f &&
                    Math.Clamp(Texture.SourceLeft, 0, Surface.Width) < Math.Clamp(Texture.SourceRight, 0, Surface.Width) &&
                    Math.Clamp(Texture.SourceTop, 0, Surface.Height) < Math.Clamp(Texture.SourceBottom, 0, Surface.Height) &&
-                   Texture.Right - Texture.Left > 0f && Texture.Bottom - Texture.Top > 0f && Left < Right && Top < Bottom;
+                   Left < Right && Top < Bottom;
         }
 
         private static void Fill(uint[] Pixels, int Width, int Height, in CompositorRectangle Rectangle)

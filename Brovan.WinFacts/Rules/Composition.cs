@@ -78,6 +78,7 @@ namespace Brovan.WinFacts.Rules
         private const uint MaxScanProperty = 0x10000;
         private const uint WideMaskProperty = 0xFFFF;
         private const int ColorBytes = 16;
+        private const uint TableProperties = 64;
 
         private const string SetInteger = "SetIntegerProperty";
         private const string SetBuffer = "SetBufferProperty";
@@ -138,6 +139,8 @@ namespace Brovan.WinFacts.Rules
                 Kept: new KeptReference[] { new(VisualTargetRoot, "Visual", 0) }),
             new("CompositionSurfaceBitmap", SurfaceBitmapClass, SurfaceBitmapClass, Base, Base, Base, Any, SurfaceBitmapClass,
                 Ruled: new[] { SetInteger }, HandleName: SurfaceBitmapSurface),
+            new("ScaleTransform", ScaleTransformClass, PropertyChangeClass, Base, Base, "CNotificationResourceMarshaler", Any, Base, Ruled: new[] { SetFloat },
+                Inherited: true),
         };
 
         private const string Base = "<base>";
@@ -147,6 +150,7 @@ namespace Brovan.WinFacts.Rules
         private const string SpriteVisualClass = "CSpriteVisualMarshaler";
         private const string VisualTargetClass = "CVisualTargetMarshaler";
         private const string SurfaceBitmapClass = "CCompositionSurfaceBitmapMarshaler";
+        private const string ScaleTransformClass = "CScaleTransformMarshaler";
         private const string FloatSignature = "UEAAJIMPEA_N@Z";
         private const int MaxBufferBytes = 64;
         private const ulong MaxSizeCompare = 0x1000;
@@ -184,10 +188,11 @@ namespace Brovan.WinFacts.Rules
         private sealed record CreateCase(uint Opcode, ulong Call, uint MaxType);
 
         // An opened class comes from the open of a shared resource, never from the factory. NullOnly means Brovan takes only
-        // null for the class's other own references, so each of them must take null.
+        // null for the class's other own references, so each of them must take null. Inherited reads a ruled setter that is not the
+        // class's own function, because the base setter can answer from a table of the type's properties.
         private sealed record ClassRule(string Name, string NtClass, string Integer, string Buffer, string Reference, string CallbackId, string Float,
             string Handle, bool Opened = false, string[] Ruled = null, string RuleOwner = null, KeptReference[] Kept = null, bool NullOnly = false,
-            string HandleName = null);
+            string HandleName = null, bool Inherited = false);
 
         // A kept reference takes null and exactly the types derived from the ancestor Up levels above the anchor class's type.
         // A union one takes the anchor's type and a union of subtrees, recorded by their highest roots.
@@ -1100,17 +1105,18 @@ namespace Brovan.WinFacts.Rules
             ClassRule Class, string Method, string Setter, List<(string Class, CompositionPropertyFact Property)> Kept, List<CompositionOwnPropertiesFact> OwnFacts,
             List<CompositionRuleFact> RuleFacts)
         {
-            // A base stub, or the per-type table that answers floats in some builds, gets no rules.
+            // A base stub gets no rules, and neither does a per-type table that the class rule does not ask for.
             uint Vtable = Inputs.Publics.Find(VtableName(Class.NtClass));
             uint Function = VtableEntry(Inputs, Vtable, Slots[Method]);
-            if (!Inputs.Publics.NamesAt(Function).Any(Name => Name.StartsWith(MemberName(Class.NtClass, Method), StringComparison.Ordinal)))
+            bool OwnFunction = Inputs.Publics.NamesAt(Function).Any(Name => Name.StartsWith(MemberName(Class.NtClass, Method), StringComparison.Ordinal));
+            if (!OwnFunction && !Class.Inherited)
                 return;
 
             // Build 28000 has no base float setter.
             List<uint> Stubs = new();
             foreach (string Name in new[] { SetInteger, SetBuffer, SetFloat })
             {
-                if (Inputs.Publics.TryFind(MemberName(BaseClass, Name), Name == SetFloat ? FloatSignature : "", out uint Stub))
+                if (Inputs.Publics.TryFind(MemberName(BaseClass, Name), Name == SetFloat ? FloatSignature : "", out uint Stub) && Stub != Function)
                     Stubs.Add(Stub);
             }
 
@@ -1118,7 +1124,8 @@ namespace Brovan.WinFacts.Rules
             uint ReferenceSetter = VtableEntry(Inputs, Vtable, Slots[SetReference]);
             uint Emit = VtableEntry(Inputs, Vtable, Slots[EmitUpdate]);
             CompositionPropertyFact[] Gates = Kept.Where(Entry => Entry.Class == Class.Name).Select(Entry => Entry.Property).ToArray();
-            uint[] Properties = ScanProperties(Inputs, Function).ToArray();
+            IEnumerable<uint> Scanned = ScanProperties(Inputs, Function);
+            uint[] Properties = (OwnFunction ? Scanned : Scanned.Union(Enumerable.Range(0, (int)TableProperties).Select(Id => (uint)Id)).Order()).ToArray();
             int[] Sizes = Method == SetBuffer ? ScanSizes(Inputs, Function) : null;
             ulong[] Candidates = Method == SetInteger ? ScanValues(Inputs, Function) : null;
             string[] Shapes = new string[2];

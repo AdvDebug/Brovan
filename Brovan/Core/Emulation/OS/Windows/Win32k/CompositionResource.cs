@@ -267,6 +267,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             CompositionClass.SpriteVisual => new CompositionSpriteVisual(Type, Channel),
             CompositionClass.SurfaceBrush => new CompositionSurfaceBrush(Type, Channel),
             CompositionClass.CompositionSurfaceBitmap => new CompositionSurfaceBitmap(Type, Channel),
+            CompositionClass.ScaleTransform => new CompositionScaleTransform(Type, Channel),
             _ => null
         };
     }

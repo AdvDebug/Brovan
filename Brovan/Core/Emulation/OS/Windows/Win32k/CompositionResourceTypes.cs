@@ -116,6 +116,17 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         protected override CompositionSlots BaseSlots => CompositionSlots.Reference | CompositionSlots.Handle;
     }
 
+    internal sealed class CompositionScaleTransform : CompositionPropertyChangeResource
+    {
+        internal CompositionScaleTransform(uint Type, CompositionChannel Channel) : base(Type, Channel)
+        {
+        }
+
+        protected override CompositionSlots BaseSlots => CompositionSlots.Buffer | CompositionSlots.Reference | CompositionSlots.Handle;
+
+        protected override NTSTATUS FloatFallback(uint Property, float Value) => NTSTATUS.STATUS_INVALID_PARAMETER;
+    }
+
     internal class CompositionVisual : CompositionPropertyChangeResource
     {
         private CompositionResource Transform;

@@ -116,6 +116,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         SpriteVisual,
         VisualTarget,
         CompositionSurfaceBitmap,
+        ScaleTransform,
     }
 
     internal enum CompositionProperty : byte
@@ -310,6 +311,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 (0x1E, CompositionClass.ComponentTransform3D),
                 (0x2A, CompositionClass.CompositionSurfaceBitmap),
                 (0x93, CompositionClass.VisualTarget),
+                (0x98, CompositionClass.ScaleTransform),
                 (0xB2, CompositionClass.SpriteVisual),
                 (0xB5, CompositionClass.SurfaceBrush),
                 (0xC4, CompositionClass.Visual),
@@ -364,6 +366,8 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                     new uint[] { 0x1, 0x7, 0x8 }),
                 (CompositionClass.CompositionSurfaceBitmap, CompositionSlots.Integer,
                     new uint[] { 0x1, 0x2, 0x3 }),
+                (CompositionClass.ScaleTransform, CompositionSlots.Float,
+                    new uint[] { 0x0, 0x1, 0x2, 0x3 }),
             },
             new (CompositionClass, CompositionSlots, uint[])[]
             {
@@ -424,6 +428,10 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 new(CompositionClass.CompositionSurfaceBitmap, CompositionSlots.Integer, 0x1u, 0, null, CompositionCompare.NonZero, 0x0ul),
                 new(CompositionClass.CompositionSurfaceBitmap, CompositionSlots.Integer, 0x2u, 0, null, CompositionCompare.NonZero, 0x0ul),
                 new(CompositionClass.CompositionSurfaceBitmap, CompositionSlots.Integer, 0x3u, 0, null, CompositionCompare.Never, null),
+                new(CompositionClass.ScaleTransform, CompositionSlots.Float, 0x0u, 0, null, CompositionCompare.Value, 0x3F800000ul),
+                new(CompositionClass.ScaleTransform, CompositionSlots.Float, 0x1u, 0, null, CompositionCompare.Value, 0x3F800000ul),
+                new(CompositionClass.ScaleTransform, CompositionSlots.Float, 0x2u, 0, null, CompositionCompare.Value, 0x0ul),
+                new(CompositionClass.ScaleTransform, CompositionSlots.Float, 0x3u, 0, null, CompositionCompare.Value, 0x0ul),
             },
             new (CompositionClass, CompositionClass)[]
             {
@@ -471,6 +479,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 (0x1E, CompositionClass.ComponentTransform3D),
                 (0x2A, CompositionClass.CompositionSurfaceBitmap),
                 (0x93, CompositionClass.VisualTarget),
+                (0x98, CompositionClass.ScaleTransform),
                 (0xB2, CompositionClass.SpriteVisual),
                 (0xB5, CompositionClass.SurfaceBrush),
                 (0xC4, CompositionClass.Visual),
@@ -525,6 +534,8 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                     new uint[] { 0x1, 0x7, 0x8 }),
                 (CompositionClass.CompositionSurfaceBitmap, CompositionSlots.Integer,
                     new uint[] { 0x1, 0x2, 0x3 }),
+                (CompositionClass.ScaleTransform, CompositionSlots.Float,
+                    new uint[] { 0x0, 0x1, 0x2, 0x3 }),
             },
             new (CompositionClass, CompositionSlots, uint[])[]
             {
@@ -584,6 +595,10 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 new(CompositionClass.SurfaceBrush, CompositionSlots.Buffer, 0x8u, 1, null, CompositionCompare.None, null),
                 new(CompositionClass.CompositionSurfaceBitmap, CompositionSlots.Integer, 0x1u, 0, null, CompositionCompare.NonZero, 0x0ul),
                 new(CompositionClass.CompositionSurfaceBitmap, CompositionSlots.Integer, 0x2u, 0, null, CompositionCompare.NonZero, 0x0ul),
+                new(CompositionClass.ScaleTransform, CompositionSlots.Float, 0x0u, 0, null, CompositionCompare.Value, 0x3F800000ul),
+                new(CompositionClass.ScaleTransform, CompositionSlots.Float, 0x1u, 0, null, CompositionCompare.Value, 0x3F800000ul),
+                new(CompositionClass.ScaleTransform, CompositionSlots.Float, 0x2u, 0, null, CompositionCompare.Value, 0x0ul),
+                new(CompositionClass.ScaleTransform, CompositionSlots.Float, 0x3u, 0, null, CompositionCompare.Value, 0x0ul),
             },
             new (CompositionClass, CompositionClass)[]
             {
@@ -631,6 +646,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 (0x1E, CompositionClass.ComponentTransform3D),
                 (0x2A, CompositionClass.CompositionSurfaceBitmap),
                 (0x93, CompositionClass.VisualTarget),
+                (0x98, CompositionClass.ScaleTransform),
                 (0xB2, CompositionClass.SpriteVisual),
                 (0xB5, CompositionClass.SurfaceBrush),
                 (0xC4, CompositionClass.Visual),
@@ -685,6 +701,8 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                     new uint[] { 0x1, 0x7, 0x8 }),
                 (CompositionClass.CompositionSurfaceBitmap, CompositionSlots.Integer,
                     new uint[] { 0x1, 0x2 }),
+                (CompositionClass.ScaleTransform, CompositionSlots.Float,
+                    new uint[] { 0x0, 0x1, 0x2, 0x3 }),
             },
             new (CompositionClass, CompositionSlots, uint[])[]
             {
@@ -744,6 +762,10 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 new(CompositionClass.SurfaceBrush, CompositionSlots.Buffer, 0x8u, 1, null, CompositionCompare.None, null),
                 new(CompositionClass.CompositionSurfaceBitmap, CompositionSlots.Integer, 0x1u, 0, null, CompositionCompare.NonZero, 0x0ul),
                 new(CompositionClass.CompositionSurfaceBitmap, CompositionSlots.Integer, 0x2u, 0, null, CompositionCompare.NonZero, 0x0ul),
+                new(CompositionClass.ScaleTransform, CompositionSlots.Float, 0x0u, 0, null, CompositionCompare.Value, 0x3F800000ul),
+                new(CompositionClass.ScaleTransform, CompositionSlots.Float, 0x1u, 0, null, CompositionCompare.Value, 0x3F800000ul),
+                new(CompositionClass.ScaleTransform, CompositionSlots.Float, 0x2u, 0, null, CompositionCompare.Value, 0x0ul),
+                new(CompositionClass.ScaleTransform, CompositionSlots.Float, 0x3u, 0, null, CompositionCompare.Value, 0x0ul),
             },
             new (CompositionClass, CompositionClass)[]
             {
@@ -790,6 +812,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 (0x1E, CompositionClass.ComponentTransform3D),
                 (0x28, CompositionClass.CompositionSurfaceBitmap),
                 (0x85, CompositionClass.VisualTarget),
+                (0x8A, CompositionClass.ScaleTransform),
                 (0xA3, CompositionClass.SpriteVisual),
                 (0xA6, CompositionClass.SurfaceBrush),
                 (0xB5, CompositionClass.Visual),
@@ -844,6 +867,8 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                     new uint[] { 0x1, 0x2, 0x8, 0x9, 0xA }),
                 (CompositionClass.CompositionSurfaceBitmap, CompositionSlots.Integer,
                     new uint[] { 0x1, 0x2 }),
+                (CompositionClass.ScaleTransform, CompositionSlots.Float,
+                    new uint[] { 0x1, 0x2, 0x3, 0x4 }),
             },
             new (CompositionClass, CompositionSlots, uint[])[]
             {
@@ -904,6 +929,10 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 new(CompositionClass.SurfaceBrush, CompositionSlots.Buffer, 0xAu, 1, null, CompositionCompare.Never, null, NonZero: true, Requires: CompositionProperty.SurfaceBrushSurface, RequiredBases: new uint[] { 0x28 }),
                 new(CompositionClass.CompositionSurfaceBitmap, CompositionSlots.Integer, 0x1u, 0, null, CompositionCompare.NonZero, 0x0ul),
                 new(CompositionClass.CompositionSurfaceBitmap, CompositionSlots.Integer, 0x2u, 0, null, CompositionCompare.NonZero, 0x0ul),
+                new(CompositionClass.ScaleTransform, CompositionSlots.Float, 0x1u, 0, null, CompositionCompare.Value, 0x3F800000ul),
+                new(CompositionClass.ScaleTransform, CompositionSlots.Float, 0x2u, 0, null, CompositionCompare.Value, 0x3F800000ul),
+                new(CompositionClass.ScaleTransform, CompositionSlots.Float, 0x3u, 0, null, CompositionCompare.Value, 0x0ul),
+                new(CompositionClass.ScaleTransform, CompositionSlots.Float, 0x4u, 0, null, CompositionCompare.Value, 0x0ul),
             },
             new (CompositionClass, CompositionClass)[]
             {
@@ -950,6 +979,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 (0x1E, CompositionClass.ComponentTransform3D),
                 (0x28, CompositionClass.CompositionSurfaceBitmap),
                 (0x86, CompositionClass.VisualTarget),
+                (0x8B, CompositionClass.ScaleTransform),
                 (0xA4, CompositionClass.SpriteVisual),
                 (0xA7, CompositionClass.SurfaceBrush),
                 (0xB6, CompositionClass.Visual),
@@ -1004,6 +1034,8 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                     new uint[] { 0x1, 0x2, 0x8, 0x9, 0xA }),
                 (CompositionClass.CompositionSurfaceBitmap, CompositionSlots.Integer,
                     new uint[] { 0x1, 0x2 }),
+                (CompositionClass.ScaleTransform, CompositionSlots.Float,
+                    new uint[] { 0x1, 0x2, 0x3, 0x4 }),
             },
             new (CompositionClass, CompositionSlots, uint[])[]
             {
@@ -1064,6 +1096,10 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 new(CompositionClass.SurfaceBrush, CompositionSlots.Buffer, 0xAu, 1, null, CompositionCompare.Never, null, NonZero: true, Requires: CompositionProperty.SurfaceBrushSurface, RequiredBases: new uint[] { 0x28 }),
                 new(CompositionClass.CompositionSurfaceBitmap, CompositionSlots.Integer, 0x1u, 0, null, CompositionCompare.NonZero, 0x0ul),
                 new(CompositionClass.CompositionSurfaceBitmap, CompositionSlots.Integer, 0x2u, 0, null, CompositionCompare.NonZero, 0x0ul),
+                new(CompositionClass.ScaleTransform, CompositionSlots.Float, 0x1u, 0, null, CompositionCompare.Value, 0x3F800000ul),
+                new(CompositionClass.ScaleTransform, CompositionSlots.Float, 0x2u, 0, null, CompositionCompare.Value, 0x3F800000ul),
+                new(CompositionClass.ScaleTransform, CompositionSlots.Float, 0x3u, 0, null, CompositionCompare.Value, 0x0ul),
+                new(CompositionClass.ScaleTransform, CompositionSlots.Float, 0x4u, 0, null, CompositionCompare.Value, 0x0ul),
             },
             new (CompositionClass, CompositionClass)[]
             {
@@ -1110,6 +1146,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 (0x1E, CompositionClass.ComponentTransform3D),
                 (0x29, CompositionClass.CompositionSurfaceBitmap),
                 (0x86, CompositionClass.VisualTarget),
+                (0x8B, CompositionClass.ScaleTransform),
                 (0xA4, CompositionClass.SpriteVisual),
                 (0xA7, CompositionClass.SurfaceBrush),
                 (0xB6, CompositionClass.Visual),
@@ -1164,6 +1201,8 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                     new uint[] { 0x1, 0x2, 0x8, 0x9, 0xA }),
                 (CompositionClass.CompositionSurfaceBitmap, CompositionSlots.Integer,
                     new uint[] { 0x1, 0x2 }),
+                (CompositionClass.ScaleTransform, CompositionSlots.Float,
+                    new uint[] { 0x1, 0x2, 0x3, 0x4 }),
             },
             new (CompositionClass, CompositionSlots, uint[])[]
             {
@@ -1224,6 +1263,10 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 new(CompositionClass.SurfaceBrush, CompositionSlots.Buffer, 0xAu, 1, null, CompositionCompare.Never, null, NonZero: true, Requires: CompositionProperty.SurfaceBrushSurface, RequiredBases: new uint[] { 0x29 }),
                 new(CompositionClass.CompositionSurfaceBitmap, CompositionSlots.Integer, 0x1u, 0, null, CompositionCompare.NonZero, 0x0ul),
                 new(CompositionClass.CompositionSurfaceBitmap, CompositionSlots.Integer, 0x2u, 0, null, CompositionCompare.NonZero, 0x0ul),
+                new(CompositionClass.ScaleTransform, CompositionSlots.Float, 0x1u, 0, null, CompositionCompare.Value, 0x3F800000ul),
+                new(CompositionClass.ScaleTransform, CompositionSlots.Float, 0x2u, 0, null, CompositionCompare.Value, 0x3F800000ul),
+                new(CompositionClass.ScaleTransform, CompositionSlots.Float, 0x3u, 0, null, CompositionCompare.Value, 0x0ul),
+                new(CompositionClass.ScaleTransform, CompositionSlots.Float, 0x4u, 0, null, CompositionCompare.Value, 0x0ul),
             },
             new (CompositionClass, CompositionClass)[]
             {
@@ -1271,6 +1314,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 (0x1E, CompositionClass.ComponentTransform3D),
                 (0x2A, CompositionClass.CompositionSurfaceBitmap),
                 (0x87, CompositionClass.VisualTarget),
+                (0x8C, CompositionClass.ScaleTransform),
                 (0xA6, CompositionClass.SpriteVisual),
                 (0xA9, CompositionClass.SurfaceBrush),
                 (0xB8, CompositionClass.Visual),
@@ -1325,6 +1369,8 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                     new uint[] { 0x1, 0x2, 0x8, 0x9, 0xA }),
                 (CompositionClass.CompositionSurfaceBitmap, CompositionSlots.Integer,
                     new uint[] { 0x1, 0x2 }),
+                (CompositionClass.ScaleTransform, CompositionSlots.Float,
+                    new uint[] { 0x1, 0x2, 0x3, 0x4 }),
             },
             new (CompositionClass, CompositionSlots, uint[])[]
             {
@@ -1385,6 +1431,10 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 new(CompositionClass.SurfaceBrush, CompositionSlots.Buffer, 0xAu, 1, null, CompositionCompare.Never, null, NonZero: true, Requires: CompositionProperty.SurfaceBrushSurface, RequiredBases: new uint[] { 0x2A }),
                 new(CompositionClass.CompositionSurfaceBitmap, CompositionSlots.Integer, 0x1u, 0, null, CompositionCompare.NonZero, 0x0ul),
                 new(CompositionClass.CompositionSurfaceBitmap, CompositionSlots.Integer, 0x2u, 0, null, CompositionCompare.NonZero, 0x0ul),
+                new(CompositionClass.ScaleTransform, CompositionSlots.Float, 0x1u, 0, null, CompositionCompare.Value, 0x3F800000ul),
+                new(CompositionClass.ScaleTransform, CompositionSlots.Float, 0x2u, 0, null, CompositionCompare.Value, 0x3F800000ul),
+                new(CompositionClass.ScaleTransform, CompositionSlots.Float, 0x3u, 0, null, CompositionCompare.Value, 0x0ul),
+                new(CompositionClass.ScaleTransform, CompositionSlots.Float, 0x4u, 0, null, CompositionCompare.Value, 0x0ul),
             },
             new (CompositionClass, CompositionClass)[]
             {
@@ -1431,6 +1481,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 (0x1E, CompositionClass.ComponentTransform3D),
                 (0x29, CompositionClass.CompositionSurfaceBitmap),
                 (0x85, CompositionClass.VisualTarget),
+                (0x8A, CompositionClass.ScaleTransform),
                 (0xA4, CompositionClass.SpriteVisual),
                 (0xA7, CompositionClass.SurfaceBrush),
                 (0xB4, CompositionClass.Visual),
@@ -1485,6 +1536,8 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                     new uint[] { 0x1, 0x2, 0x8, 0x9, 0xA }),
                 (CompositionClass.CompositionSurfaceBitmap, CompositionSlots.Integer,
                     new uint[] { 0x1, 0x2 }),
+                (CompositionClass.ScaleTransform, CompositionSlots.Float,
+                    new uint[] { 0x1, 0x2, 0x3, 0x4 }),
             },
             new (CompositionClass, CompositionSlots, uint[])[]
             {
@@ -1545,6 +1598,10 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 new(CompositionClass.SurfaceBrush, CompositionSlots.Buffer, 0xAu, 1, null, CompositionCompare.Never, null, NonZero: true, Requires: CompositionProperty.SurfaceBrushSurface, RequiredBases: new uint[] { 0x29 }),
                 new(CompositionClass.CompositionSurfaceBitmap, CompositionSlots.Integer, 0x1u, 0, null, CompositionCompare.NonZero, 0x0ul),
                 new(CompositionClass.CompositionSurfaceBitmap, CompositionSlots.Integer, 0x2u, 0, null, CompositionCompare.NonZero, 0x0ul),
+                new(CompositionClass.ScaleTransform, CompositionSlots.Float, 0x1u, 0, null, CompositionCompare.Value, 0x3F800000ul),
+                new(CompositionClass.ScaleTransform, CompositionSlots.Float, 0x2u, 0, null, CompositionCompare.Value, 0x3F800000ul),
+                new(CompositionClass.ScaleTransform, CompositionSlots.Float, 0x3u, 0, null, CompositionCompare.Value, 0x0ul),
+                new(CompositionClass.ScaleTransform, CompositionSlots.Float, 0x4u, 0, null, CompositionCompare.Value, 0x0ul),
             },
             new (CompositionClass, CompositionClass)[]
             {
@@ -1591,6 +1648,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 (0x1F, CompositionClass.CompositionSurfaceBitmap),
                 (0x3C, CompositionClass.BlurredWallpaperBackdropBrush),
                 (0x6E, CompositionClass.VisualTarget),
+                (0x73, CompositionClass.ScaleTransform),
                 (0x8B, CompositionClass.SpriteVisual),
                 (0x8E, CompositionClass.SurfaceBrush),
                 (0x9C, CompositionClass.Visual),
@@ -1643,6 +1701,8 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                     new uint[] { 0x1, 0x3 }),
                 (CompositionClass.CompositionSurfaceBitmap, CompositionSlots.Integer,
                     new uint[] { 0x1, 0x2 }),
+                (CompositionClass.ScaleTransform, CompositionSlots.Float,
+                    new uint[] { 0x1, 0x2, 0x3, 0x4 }),
             },
             new (CompositionClass, CompositionSlots, uint[])[]
             {
@@ -1702,6 +1762,10 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 new(CompositionClass.SurfaceBrush, CompositionSlots.Buffer, 0x3u, 16, null, CompositionCompare.None, null),
                 new(CompositionClass.CompositionSurfaceBitmap, CompositionSlots.Integer, 0x1u, 0, null, CompositionCompare.NonZero, 0x0ul),
                 new(CompositionClass.CompositionSurfaceBitmap, CompositionSlots.Integer, 0x2u, 0, null, CompositionCompare.NonZero, 0x0ul),
+                new(CompositionClass.ScaleTransform, CompositionSlots.Float, 0x1u, 0, null, CompositionCompare.None, null),
+                new(CompositionClass.ScaleTransform, CompositionSlots.Float, 0x2u, 0, null, CompositionCompare.None, null),
+                new(CompositionClass.ScaleTransform, CompositionSlots.Float, 0x3u, 0, null, CompositionCompare.None, null),
+                new(CompositionClass.ScaleTransform, CompositionSlots.Float, 0x4u, 0, null, CompositionCompare.None, null),
             },
             new (CompositionClass, CompositionClass)[]
             {
@@ -1748,6 +1812,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 (0x20, CompositionClass.CompositionSurfaceBitmap),
                 (0x3D, CompositionClass.BlurredWallpaperBackdropBrush),
                 (0x6F, CompositionClass.VisualTarget),
+                (0x74, CompositionClass.ScaleTransform),
                 (0x8D, CompositionClass.SpriteVisual),
                 (0x90, CompositionClass.SurfaceBrush),
                 (0x9E, CompositionClass.Visual),
@@ -1800,6 +1865,8 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                     new uint[] { 0x1, 0x3 }),
                 (CompositionClass.CompositionSurfaceBitmap, CompositionSlots.Integer,
                     new uint[] { 0x1, 0x2 }),
+                (CompositionClass.ScaleTransform, CompositionSlots.Float,
+                    new uint[] { 0x1, 0x2, 0x3, 0x4 }),
             },
             new (CompositionClass, CompositionSlots, uint[])[]
             {
@@ -1859,6 +1926,10 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 new(CompositionClass.SurfaceBrush, CompositionSlots.Buffer, 0x3u, 16, null, CompositionCompare.None, null),
                 new(CompositionClass.CompositionSurfaceBitmap, CompositionSlots.Integer, 0x1u, 0, null, CompositionCompare.NonZero, 0x0ul),
                 new(CompositionClass.CompositionSurfaceBitmap, CompositionSlots.Integer, 0x2u, 0, null, CompositionCompare.NonZero, 0x0ul),
+                new(CompositionClass.ScaleTransform, CompositionSlots.Float, 0x1u, 0, null, CompositionCompare.None, null),
+                new(CompositionClass.ScaleTransform, CompositionSlots.Float, 0x2u, 0, null, CompositionCompare.None, null),
+                new(CompositionClass.ScaleTransform, CompositionSlots.Float, 0x3u, 0, null, CompositionCompare.None, null),
+                new(CompositionClass.ScaleTransform, CompositionSlots.Float, 0x4u, 0, null, CompositionCompare.None, null),
             },
             new (CompositionClass, CompositionClass)[]
             {
@@ -1905,6 +1976,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 (0x1F, CompositionClass.CompositionSurfaceBitmap),
                 (0x3B, CompositionClass.BlurredWallpaperBackdropBrush),
                 (0x6D, CompositionClass.VisualTarget),
+                (0x72, CompositionClass.ScaleTransform),
                 (0x8B, CompositionClass.SpriteVisual),
                 (0x8E, CompositionClass.SurfaceBrush),
                 (0x9A, CompositionClass.Visual),
@@ -1957,6 +2029,8 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                     new uint[] { 0x1, 0x3 }),
                 (CompositionClass.CompositionSurfaceBitmap, CompositionSlots.Integer,
                     new uint[] { 0x1, 0x2 }),
+                (CompositionClass.ScaleTransform, CompositionSlots.Float,
+                    new uint[] { 0x1, 0x2, 0x3, 0x4 }),
             },
             new (CompositionClass, CompositionSlots, uint[])[]
             {
@@ -2016,6 +2090,10 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 new(CompositionClass.SurfaceBrush, CompositionSlots.Buffer, 0x3u, 16, null, CompositionCompare.None, null),
                 new(CompositionClass.CompositionSurfaceBitmap, CompositionSlots.Integer, 0x1u, 0, null, CompositionCompare.NonZero, 0x0ul),
                 new(CompositionClass.CompositionSurfaceBitmap, CompositionSlots.Integer, 0x2u, 0, null, CompositionCompare.NonZero, 0x0ul),
+                new(CompositionClass.ScaleTransform, CompositionSlots.Float, 0x1u, 0, null, CompositionCompare.None, null),
+                new(CompositionClass.ScaleTransform, CompositionSlots.Float, 0x2u, 0, null, CompositionCompare.None, null),
+                new(CompositionClass.ScaleTransform, CompositionSlots.Float, 0x3u, 0, null, CompositionCompare.None, null),
+                new(CompositionClass.ScaleTransform, CompositionSlots.Float, 0x4u, 0, null, CompositionCompare.None, null),
             },
             new (CompositionClass, CompositionClass)[]
             {

@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Numerics;
 using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
@@ -552,7 +553,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             foreach (CompositionSharedVisual Shared in Window.Targets)
             {
                 WalkStamp++;
-                Walk(Shared?.Committed?.Reference(CompositionProperty.VisualTargetRoot), 0f, 0f, 1f, 0, List);
+                Walk(Shared?.Committed?.Reference(CompositionProperty.VisualTargetRoot), Matrix3x2.Identity, 1f, 0, List);
             }
 
             TakeMetNames(Instance, Window);
@@ -587,7 +588,23 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 : null;
         }
 
-        private void Walk(CompositorResource Visual, float X, float Y, float Opacity, int Depth, CompositorDisplayList List)
+        // DWM applies the transform first, then the offset, then the parent (CVisual::CalcTransform).
+        private static Matrix3x2 PlaceVisual(CompositorResource Visual, in Matrix3x2 Parent)
+        {
+            Vector2 Offset = new(FloatOf(Visual, CompositionName.VisualOffsetX, 0f), FloatOf(Visual, CompositionName.VisualOffsetY, 0f));
+            Matrix3x2 Place = Matrix3x2.CreateTranslation(Offset) * Parent;
+            if (Visual.Reference(CompositionProperty.VisualTransform) is not { Class: CompositionClass.ScaleTransform } Scale)
+                return Place;
+
+            Vector2 Factors = new(FloatOf(Scale, CompositionName.ScaleTransformScaleX, 1f), FloatOf(Scale, CompositionName.ScaleTransformScaleY, 1f));
+            Vector2 Center = new(FloatOf(Scale, CompositionName.ScaleTransformCenterX, 0f), FloatOf(Scale, CompositionName.ScaleTransformCenterY, 0f));
+            return Matrix3x2.CreateScale(Factors, Center) * Place;
+        }
+
+        private static float FloatOf(CompositorResource Resource, CompositionName Name, float Start)
+            => Resource.TryGet(Name, out CompositorValue Value) ? Value.Float(0) : Start;
+
+        private void Walk(CompositorResource Visual, in Matrix3x2 Parent, float Opacity, int Depth, CompositorDisplayList List)
         {
             if (Visual == null || Depth > MaxDepth || Visual.WalkStamp == WalkStamp)
                 return;
@@ -596,10 +613,8 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             if (Visual.TryGet(CompositionName.VisualIsVisible, out CompositorValue Visible) && Visible.Integer == 0)
                 return;
 
-            if (Visual.TryGet(CompositionName.VisualOffsetX, out CompositorValue Left))
-                X += Left.Float(0);
-            if (Visual.TryGet(CompositionName.VisualOffsetY, out CompositorValue Top))
-                Y += Top.Float(0);
+            Matrix3x2 Place = PlaceVisual(Visual, Parent);
+            Vector2 Origin = Place.Translation;
 
             // NT clamps the opacity it stores, and a NaN to 0.
             if (Visual.TryGet(CompositionName.VisualOpacity, out CompositorValue Own))
@@ -607,20 +622,23 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
             // Not verified against DWM: content draws at its own size from the visual's origin.
             if (TryGetSurface(Visual.Reference(CompositionProperty.VisualContent), out CompositorSurfaceCopy Content))
-                List.Add(new CompositorTexture(X, Y, X + Content.Width, Y + Content.Height, Content, 0, 0, Content.Width, Content.Height, Opacity));
+            {
+                Vector2 End = Vector2.Transform(new Vector2(Content.Width, Content.Height), Place);
+                List.Add(new CompositorTexture(Origin.X, Origin.Y, End.X, End.Y, Content, 0, 0, Content.Width, Content.Height, Opacity));
+            }
 
-            if (Visual.Class == CompositionClass.SpriteVisual && Visual.TryGet(CompositionName.VisualSize, out CompositorValue Size))
+            if (Visual.Class == CompositionClass.SpriteVisual && Visual.TryGet(CompositionName.VisualSize, out CompositorValue Size) && Size.Float(0) > 0f && Size.Float(1) > 0f)
             {
                 CompositorResource Brush = Visual.Reference(CompositionProperty.SpriteVisualBrush);
+                Vector2 End = Vector2.Transform(new Vector2(Size.Float(0), Size.Float(1)), Place);
                 if (Brush?.Class == CompositionClass.ColorBrush && Brush.TryGet(CompositionName.ColorBrushColor, out CompositorValue Color))
-                    List.Add(new CompositorRectangle(X, Y, X + Size.Float(0), Y + Size.Float(1), Color.Float(0), Color.Float(1), Color.Float(2),
-                        Color.Float(3) * Opacity));
+                    List.Add(new CompositorRectangle(Origin.X, Origin.Y, End.X, End.Y, Color.Float(0), Color.Float(1), Color.Float(2), Color.Float(3) * Opacity));
                 else if (Brush?.Class == CompositionClass.SurfaceBrush && TryGetSurface(Brush, out CompositorSurfaceCopy Copy, out DxgkDirtyRect Source))
-                    List.Add(new CompositorTexture(X, Y, X + Size.Float(0), Y + Size.Float(1), Copy, Source.Left, Source.Top, Source.Right, Source.Bottom, Opacity));
+                    List.Add(new CompositorTexture(Origin.X, Origin.Y, End.X, End.Y, Copy, Source.Left, Source.Top, Source.Right, Source.Bottom, Opacity));
             }
 
             foreach (CompositorResource Child in Visual.Children)
-                Walk(Child, X, Y, Opacity, Depth + 1, List);
+                Walk(Child, Place, Opacity, Depth + 1, List);
         }
 
         private bool IsRastering

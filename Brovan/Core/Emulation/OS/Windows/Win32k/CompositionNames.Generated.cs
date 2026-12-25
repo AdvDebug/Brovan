@@ -27,6 +27,10 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         SurfaceBrushSourceRect,
         VisualOffsetX,
         VisualOffsetY,
+        ScaleTransformScaleX,
+        ScaleTransformScaleY,
+        ScaleTransformCenterX,
+        ScaleTransformCenterY,
     }
 
     internal sealed class CompositionNameSet
@@ -52,6 +56,10 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 (CompositionName.SurfaceBrushSourceRect, CompositionClass.SurfaceBrush, CompositionSlots.Buffer, 0xFFFFFFFFu, 16, CompositionCompare.None),
                 (CompositionName.VisualOffsetX, CompositionClass.Visual, CompositionSlots.Float, 0x0u, 0, CompositionCompare.None),
                 (CompositionName.VisualOffsetY, CompositionClass.Visual, CompositionSlots.Float, 0x1u, 0, CompositionCompare.None),
+                (CompositionName.ScaleTransformScaleX, CompositionClass.ScaleTransform, CompositionSlots.Float, 0x0u, 0, null),
+                (CompositionName.ScaleTransformScaleY, CompositionClass.ScaleTransform, CompositionSlots.Float, 0x1u, 0, null),
+                (CompositionName.ScaleTransformCenterX, CompositionClass.ScaleTransform, CompositionSlots.Float, 0x2u, 0, null),
+                (CompositionName.ScaleTransformCenterY, CompositionClass.ScaleTransform, CompositionSlots.Float, 0x3u, 0, null),
             });
 
         private static readonly CompositionNameSet Set22621_169 = new(
@@ -65,6 +73,10 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 (CompositionName.SurfaceBrushSourceRect, CompositionClass.SurfaceBrush, CompositionSlots.Buffer, 0xFFFFFFFFu, 16, CompositionCompare.None),
                 (CompositionName.VisualOffsetX, CompositionClass.Visual, CompositionSlots.Float, 0x0u, 0, CompositionCompare.None),
                 (CompositionName.VisualOffsetY, CompositionClass.Visual, CompositionSlots.Float, 0x1u, 0, CompositionCompare.None),
+                (CompositionName.ScaleTransformScaleX, CompositionClass.ScaleTransform, CompositionSlots.Float, 0x0u, 0, null),
+                (CompositionName.ScaleTransformScaleY, CompositionClass.ScaleTransform, CompositionSlots.Float, 0x1u, 0, null),
+                (CompositionName.ScaleTransformCenterX, CompositionClass.ScaleTransform, CompositionSlots.Float, 0x2u, 0, null),
+                (CompositionName.ScaleTransformCenterY, CompositionClass.ScaleTransform, CompositionSlots.Float, 0x3u, 0, null),
             });
 
         private static readonly CompositionNameSet Set26100_1 = new(
@@ -78,6 +90,10 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 (CompositionName.SurfaceBrushSourceRect, CompositionClass.SurfaceBrush, CompositionSlots.Buffer, 0xFFFFFFFFu, 16, CompositionCompare.None),
                 (CompositionName.VisualOffsetX, CompositionClass.Visual, CompositionSlots.Float, 0x1u, 0, CompositionCompare.None),
                 (CompositionName.VisualOffsetY, CompositionClass.Visual, CompositionSlots.Float, 0x2u, 0, CompositionCompare.None),
+                (CompositionName.ScaleTransformScaleX, CompositionClass.ScaleTransform, CompositionSlots.Float, 0x1u, 0, null),
+                (CompositionName.ScaleTransformScaleY, CompositionClass.ScaleTransform, CompositionSlots.Float, 0x2u, 0, null),
+                (CompositionName.ScaleTransformCenterX, CompositionClass.ScaleTransform, CompositionSlots.Float, 0x3u, 0, null),
+                (CompositionName.ScaleTransformCenterY, CompositionClass.ScaleTransform, CompositionSlots.Float, 0x4u, 0, null),
             });
 
         private static readonly CompositionNameSet Set26100_8972 = new(
@@ -91,6 +107,10 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 (CompositionName.SurfaceBrushSourceRect, CompositionClass.SurfaceBrush, CompositionSlots.Buffer, 0x1u, 16, CompositionCompare.None),
                 (CompositionName.VisualOffsetX, CompositionClass.Visual, CompositionSlots.Float, 0x1u, 0, CompositionCompare.None),
                 (CompositionName.VisualOffsetY, CompositionClass.Visual, CompositionSlots.Float, 0x2u, 0, CompositionCompare.None),
+                (CompositionName.ScaleTransformScaleX, CompositionClass.ScaleTransform, CompositionSlots.Float, 0x1u, 0, null),
+                (CompositionName.ScaleTransformScaleY, CompositionClass.ScaleTransform, CompositionSlots.Float, 0x2u, 0, null),
+                (CompositionName.ScaleTransformCenterX, CompositionClass.ScaleTransform, CompositionSlots.Float, 0x3u, 0, null),
+                (CompositionName.ScaleTransformCenterY, CompositionClass.ScaleTransform, CompositionSlots.Float, 0x4u, 0, null),
             });
 
         private static readonly CompositionNameSet Set28000_2605 = new(
@@ -104,6 +124,10 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 (CompositionName.SurfaceBrushSourceRect, CompositionClass.SurfaceBrush, CompositionSlots.Buffer, 0x3u, 16, CompositionCompare.None),
                 (CompositionName.VisualOffsetX, CompositionClass.Visual, CompositionSlots.Float, 0x1u, 0, CompositionCompare.None),
                 (CompositionName.VisualOffsetY, CompositionClass.Visual, CompositionSlots.Float, 0x2u, 0, CompositionCompare.None),
+                (CompositionName.ScaleTransformScaleX, CompositionClass.ScaleTransform, CompositionSlots.Float, 0x1u, 0, null),
+                (CompositionName.ScaleTransformScaleY, CompositionClass.ScaleTransform, CompositionSlots.Float, 0x2u, 0, null),
+                (CompositionName.ScaleTransformCenterX, CompositionClass.ScaleTransform, CompositionSlots.Float, 0x3u, 0, null),
+                (CompositionName.ScaleTransformCenterY, CompositionClass.ScaleTransform, CompositionSlots.Float, 0x4u, 0, null),
             });
 
         internal static CompositionNameSet Find(ushort Build, ushort Revision) => (Build, Revision) switch
