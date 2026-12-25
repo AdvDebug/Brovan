@@ -62,7 +62,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         internal NTSTATUS GetDc(BinaryEmulator Instance, ulong Hwnd, bool Frame)
         {
             Task<WindowArea?> Asked = Instance.WinHelper.TakeRetriedHostWork<Task<WindowArea?>>();
-            if (!GuestSession.TryFindHandleBlockOwner(UserHandles.BlockOf(Hwnd), out MemberIncarnation Owner, out uint ProcessId) || Owner == GuestSession.OwnIncarnation)
+            if (!Instance.WinHelper.TryFindUserHandleOwner(Hwnd, out MemberIncarnation Owner, out uint ProcessId) || Owner == GuestSession.OwnIncarnation)
                 return Win32kHelper.FailWithError(Instance, Win32kHelper.ERROR_INVALID_WINDOW_HANDLE);
 
             RemoteGuestProcess Target = RemoteGuestProcess.ForQuery(ProcessId, Owner, Instance);

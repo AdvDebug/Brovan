@@ -2644,6 +2644,7 @@ namespace Brovan.Core.Emulation.Guests
         {
             WinHelper?.RunDownFiles();
             WinHelper?.ForeignWindows.Release();
+            WinHelper?.CloseUserHandles();
             WinHelper?.Clipboard?.EndProcess();
             OS.SharedHelpers.HostTray.RemoveAll();
             SharedObjectClient.EndPackets(Instance);

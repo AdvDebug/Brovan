@@ -11,10 +11,11 @@ namespace Brovan.Core.Emulation.OS.Windows
         // The indexes above are those of clipboard data.
         internal const int IndexCount = 0x8000;
         internal const int BlockCount = IndexCount / BlockIndexes;
-        private const int BlockIndexes = 64;
+        internal const int BlockIndexes = 64;
 
-        // Objects that every process has under one value. No process claims their block.
+        // Objects that every process has under one value. No process claims a block with an entry of its own table page.
         private const int CommonBlock = 0;
+        internal const int FirstClaimedBlock = UserHandleTable.OwnEntries / BlockIndexes;
         internal const ushort MonitorIndex = 1;
         internal const ushort DesktopIndex = 2;
         internal const ushort TaskbarIndex = 3;
@@ -32,10 +33,13 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         private readonly Block[] Blocks = new Block[(ushort.MaxValue + 1) / BlockIndexes];
         private readonly Queue<ushort> Free = new();
+        private readonly UserHandleTable Table;
         private int Live;
         private ushort NextUniq = (ushort)(1 + GuestSession.OwnIncarnation.Epoch * 0x2D5 % (AnyUniq - 1));
 
-        internal static int BlockOf(ulong Handle) => (ushort)Handle / BlockIndexes;
+        internal UserHandles(UserHandleTable Table) => this.Table = Table;
+
+        private static int BlockOf(ulong Handle) => (ushort)Handle / BlockIndexes;
 
         /// <returns>0 when the process has no handle left.</returns>
         internal ulong Reserve(byte Type)
@@ -71,26 +75,48 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         private bool TryAddBlock()
         {
-            int Claimed = GuestSession.ClaimHandleBlock();
-
             // No other process sees the windows of one without a session slot.
-            if (Claimed == GuestSession.NoHandleBlocks)
-                Claimed = Array.IndexOf(Blocks, null, CommonBlock + 1, BlockCount - CommonBlock - 1);
-
-            if (Claimed <= CommonBlock)
+            int Taken = Table is { IsShared: true } ? Table.ClaimBlock() : Array.IndexOf(Blocks, null, FirstClaimedBlock, BlockCount - FirstClaimedBlock);
+            if (Taken <= CommonBlock)
                 return false;
 
-            Blocks[Claimed] = new Block();
+            Blocks[Taken] = new Block();
             for (int Place = 0; Place < BlockIndexes; Place++)
-                Free.Enqueue((ushort)(Claimed * BlockIndexes + Place));
+                Free.Enqueue((ushort)(Taken * BlockIndexes + Place));
 
             return true;
         }
 
-        internal void MarkDestroyed(ushort Index) => Blocks[Index / BlockIndexes].Destroyed[Index % BlockIndexes] = true;
+        internal void ClearEnded() => Table?.ClearEnded();
+
+        internal void Close() => Table?.Close();
+
+        internal bool TryFindOwner(ulong Handle, out MemberIncarnation Owner, out uint ProcessId)
+        {
+            Owner = default;
+            ProcessId = 0;
+            return Table != null && Table.TryFindOwner(BlockOf(Handle), out Owner, out ProcessId);
+        }
+
+        internal bool Publish(ushort Index, ulong Object, ulong Thread, ulong Desktop)
+        {
+            if (Table == null || !IsReserved(Index))
+                return false;
+
+            Read(Index, out byte Type, out ushort Uniq, out bool Destroyed);
+            Table.Write(Index, Object, Thread, Desktop, Type, Uniq, Destroyed);
+            return true;
+        }
+
+        internal void MarkDestroyed(ushort Index)
+        {
+            Blocks[Index / BlockIndexes].Destroyed[Index % BlockIndexes] = true;
+            Table?.MarkDestroyed(Index);
+        }
 
         internal void Release(ushort Index)
         {
+            Table?.Clear(Index);
             Block Owner = Blocks[Index / BlockIndexes];
             Owner.Types[Index % BlockIndexes] = 0;
             Owner.Destroyed[Index % BlockIndexes] = false;

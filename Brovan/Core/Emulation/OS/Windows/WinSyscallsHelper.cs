@@ -3689,8 +3689,8 @@ namespace Brovan.Core.Emulation.OS.Windows
         // Bottom of the z-order first.
         public readonly List<ulong> TopLevelWindows = new();
         private UserHandles _userHandles;
-        private UserHandles UserHandles => _userHandles ??= new UserHandles();
-        private const uint UserHandleEntrySize = 0x20;
+        private UserHandleTable UserHandleTable;
+        private UserHandles UserHandles => _userHandles ??= new UserHandles(UserHandleTable = UserHandleTable.Create(Emulator));
         private const ulong UserWindowObjectSize = 0x200;
         private const ulong UserClassObjectSize = 0x100;
         private const ulong UserDesktopInfoSize = 0x48;
@@ -3923,9 +3923,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         private const byte UserHandleTypeMonitor = 0xC;
         private ulong UserPrimaryMonitorHandle;
         private ulong UserServerInfoAddress;
-        private ulong UserHandleTableAddress;
         private ulong UserDesktopInfoAddress;
-        private ulong UserDesktopOwnerAddress;
         private ulong UserPrimaryMonitorAddress;
 
         // NT keeps this per monitor (tagMONITOR +0x4A) for the whole session.
@@ -6773,13 +6771,14 @@ namespace Brovan.Core.Emulation.OS.Windows
         }
 
         public bool PublishUserHandle(ulong Handle, ulong Object, ulong ThreadInfo)
-        {
-            ushort Index = (ushort)Handle;
-            if (!UserHandles.IsReserved(Index) || !EnsureUserSharedInfo(out _, out ulong HandleTable, out uint EntrySize))
-                return false;
+            => EnsureUserSharedInfo(out _, out _, out _) && UserHandles.Publish((ushort)Handle, Object, ThreadInfo, UserDesktopTag);
 
-            return WriteUserHandleEntry(HandleTable + (ulong)Index * EntrySize, Index, Object, ThreadInfo);
-        }
+        // user32 takes a window for one of its own desktop when the entry has the value that its CLIENTINFO names. No other
+        // process has this one, so user32 asks for each window of another process (NtUserMapDesktopObject).
+        private static ulong UserDesktopTag => 1UL << 63 | (ulong)(byte)GuestSession.OwnIncarnation.Slot << 48 | (uint)GuestSession.OwnIncarnation.Epoch;
+
+        // The process that has a handle value of the session, also when it freed the object since.
+        internal bool TryFindUserHandleOwner(ulong Handle, out MemberIncarnation Owner, out uint ProcessId) => UserHandles.TryFindOwner(Handle, out Owner, out ProcessId);
 
         // NT: HMMarkObjectDestroy. The entry stays until the object is freed, and user32 refuses it from now on.
         public void MarkUserHandleDestroyed(ulong Handle)
@@ -6789,9 +6788,6 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return;
 
             UserHandles.MarkDestroyed(Index);
-            if (UserHandleTableAddress != 0)
-                Emulator._emulator.WriteMemory(UserHandleTableAddress + (ulong)Index * UserHandleEntrySize + UserHandleEntryFlagsOffset,
-                    UserHandleFlagDestroy, 1);
         }
 
         internal void ReleaseUserHandle(ulong Handle)
@@ -6800,11 +6796,13 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (!UserHandles.IsReserved(Index))
                 return;
 
-            if (UserHandleTableAddress != 0 && Emulator.IsRegionMapped(UserHandleTableAddress + (ulong)Index * UserHandleEntrySize, UserHandleEntrySize))
-                WriteZeroMemory(UserHandleTableAddress + (ulong)Index * UserHandleEntrySize, UserHandleEntrySize);
-
             UserHandles.Release(Index);
         }
+
+        // The session has seen the end of a member.
+        internal void ClearEndedUserHandles() => _userHandles?.ClearEnded();
+
+        internal void CloseUserHandles() => _userHandles?.Close();
 
         public bool TryGetUserHandleIndex(ulong Handle, byte ExpectedType, out ushort Index) => UserHandles.TryGetIndex(Handle, ExpectedType, out Index);
 
@@ -6996,8 +6994,9 @@ namespace Brovan.Core.Emulation.OS.Windows
         public bool EnsureUserSharedInfo(out ulong ServerInfo, out ulong HandleTable, out uint EntrySize)
         {
             ServerInfo = EnsureUserServerInfo();
-            HandleTable = EnsureUserHandleTable();
-            EntrySize = UserHandleEntrySize;
+            _ = UserHandles;
+            HandleTable = UserHandleTable?.Address ?? 0;
+            EntrySize = UserHandleTable.EntryBytes;
             EnsureUserMessageBitmask(out _);
             EnsureGdiHandleTable();
 
@@ -8849,17 +8848,6 @@ namespace Brovan.Core.Emulation.OS.Windows
             return HasPlateau ? ScaleDpiMetric(Slot, Dpi) : ScaleMetric(ScaleDpiMetric(Slot, HostDisplayMetrics.DefaultDpi), Dpi);
         }
 
-        private ulong EnsureUserHandleTable()
-        {
-            const ulong TableSize = UserHandles.IndexCount * UserHandleEntrySize;
-
-            if (UserHandleTableAddress != 0 && Emulator.IsRegionMapped(UserHandleTableAddress, TableSize))
-                return UserHandleTableAddress;
-
-            UserHandleTableAddress = Emulator.MapUniqueAddress(TableSize, MemoryProtection.ReadWrite);
-            return UserHandleTableAddress;
-        }
-
         private ulong PublishedFocusHwnd;
         private ulong PublishedActiveHwnd;
 
@@ -8922,7 +8910,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 Emulator._emulator.WriteMemory(Address, Updated, 4);
         }
 
-        public void EnsureUserClientThreadInfo(EmulatedThread Thread, ulong ThreadInfo)
+        public void EnsureUserClientThreadInfo(EmulatedThread Thread)
         {
             if (Thread == null)
                 return;
@@ -8986,7 +8974,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (State.Teb == 0)
                 return;
 
-            EnsureUserClientThreadInfo(Thread, 0);
+            EnsureUserClientThreadInfo(Thread);
             WriteWin32ClientInfoSlot(State, Win32ClientInfoActiveWindowSlot, ActiveHandle);
             WriteWin32ClientInfoSlot(State, Win32ClientInfoActiveWindowPointerSlot, ActiveWindowPointer);
         }
@@ -9288,7 +9276,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (Address == 0 || !WriteZeroMemory(Address, 0x1000))
                 return 0;
 
-            Emulator._emulator.WriteMemory(Address, UserDesktopOwnerAddress, 8);
+            Emulator._emulator.WriteMemory(Address, UserDesktopTag, 8);
             Emulator._emulator.WriteMemory(Address + UserDeskInfoWindowOffset, EnsureUserDesktopWindowObject(), 8);
             Emulator._emulator.WriteMemory(Address + UserDeskInfoFlagsOffset, DeskInfoComposited, 4);
             UserClientDesktopAddress = Address;
@@ -9299,15 +9287,6 @@ namespace Brovan.Core.Emulation.OS.Windows
         {
             if (UserDesktopInfoAddress != 0 && Emulator.IsRegionMapped(UserDesktopInfoAddress, UserDesktopInfoSize))
                 return UserDesktopInfoAddress;
-
-            if (UserDesktopOwnerAddress == 0 || !Emulator.IsRegionMapped(UserDesktopOwnerAddress, 8))
-            {
-                UserDesktopOwnerAddress = Emulator.MapUniqueAddress(0x1000, MemoryProtection.ReadWrite);
-                if (UserDesktopOwnerAddress == 0)
-                    return 0;
-
-                WriteZeroMemory(UserDesktopOwnerAddress, 0x1000);
-            }
 
             ulong PrimaryMonitor = EnsureUserPrimaryMonitor();
             if (PrimaryMonitor == 0)
@@ -9371,69 +9350,33 @@ namespace Brovan.Core.Emulation.OS.Windows
             return PublishUserHandle(Window.Hwnd, ClientWindow, ThreadInfo);
         }
 
-        private const int UserHandleEntryFlagsOffset = 0x19;
-        private const byte UserHandleFlagDestroy = 1;
+        private uint LastUserThread;
 
-        private bool WriteUserHandleEntry(ulong Entry, ushort Index, ulong Object, ulong ThreadInfo)
-        {
-            Span<byte> Data = stackalloc byte[(int)UserHandleEntrySize];
-            WriteU64(Data, 0x00, Object);
-            WriteU64(Data, 0x08, ThreadInfo);
-            WriteU64(Data, 0x10, UserDesktopOwnerAddress);
-            UserHandles.Read(Index, out Data[0x18], out ushort Uniq, out bool Destroyed);
-            Data[UserHandleEntryFlagsOffset] = Destroyed ? UserHandleFlagDestroy : (byte)0;
-            WriteU16(Data, 0x1A, Uniq);
-            return Emulator._emulator.WriteMemory(Entry, Data);
-        }
+        // NT: a kernel address, which user32 only compares. GetWindowThreadProcessId compares the owner of an entry with the ID
+        // of the calling thread, so a value is above every ID. A 32-bit user32 extends the low half with its sign.
+        private ulong NewUserThreadTag() => 1UL << 30 | (ulong)(byte)GuestSession.OwnIncarnation.Slot << 22 | (++LastUserThread & 0x3FFFFF);
 
-        private ulong EnsureUserThreadInfo(EmulatedThread Thread)
+        internal ulong EnsureUserThreadInfo(EmulatedThread Thread)
         {
             if (Thread == null)
                 return 0;
 
             WindowsThreadState State = WinEmulatedThread.GetState(Thread);
-            ulong ThreadInfo = State.Win32ThreadInfo;
-            ulong Teb = State.Teb;
-            ulong NativeTeb = State.NativeTeb != 0 ? State.NativeTeb : Teb;
+            if (State.Teb == 0)
+                return 0;
 
-            if (ThreadInfo == 0 && NativeTeb != 0)
-                ThreadInfo = Emulator.ReadMemoryULong(NativeTeb + 0x78);
-
-            if (ThreadInfo == 0 && Teb != 0)
+            if (State.Win32ThreadInfo == 0)
             {
-                ulong SlabSize = Emulator._binary.Architecture == BinaryArchitecture.x64 ? 0x2000UL : 0x1000UL;
-                ulong Bias = Emulator._binary.Architecture == BinaryArchitecture.x64 ? 0x800UL : 0x400UL;
-                ulong SlabBase = Emulator.MapUniqueAddress(SlabSize, MemoryProtection.ReadWrite);
-
-                if (SlabBase != 0 && WriteZeroMemory(SlabBase, (uint)SlabSize))
-                    ThreadInfo = SlabBase + Bias;
+                State.LastQueueRead = Emulator.EmulatedTickCount64;
+                State.Win32ThreadInfo = NewUserThreadTag();
+                ulong NativeTeb = State.NativeTeb != 0 ? State.NativeTeb : State.Teb;
+                Emulator._emulator.WriteMemory(NativeTeb + 0x78, State.Win32ThreadInfo, 8);
+                if (Emulator._binary.Architecture != BinaryArchitecture.x64)
+                    Emulator._emulator.WriteMemory(State.Teb + 0x40, (uint)State.Win32ThreadInfo, 4);
             }
 
-            if (ThreadInfo != 0)
-            {
-                if (State.Win32ThreadInfo == 0)
-                    State.LastQueueRead = Emulator.EmulatedTickCount64;
-                State.Win32ThreadInfo = ThreadInfo;
-
-                if (Emulator._binary.Architecture == BinaryArchitecture.x64)
-                {
-                    uint Low = (uint)(ThreadInfo & 0xFFFFFFFFUL);
-                    uint High = (uint)(ThreadInfo >> 32);
-                    Emulator._emulator.WriteMemory(Teb + 0x78, ThreadInfo, 8);
-                    Emulator._emulator.WriteMemory(Teb + 0xE8, Low, 4);
-                    Emulator._emulator.WriteMemory(Teb + 0xF0, High, 4);
-                }
-                else
-                {
-                    uint ThreadInfo32 = (uint)ThreadInfo;
-                    Emulator._emulator.WriteMemory(Teb + 0x40, ThreadInfo32, 4);
-                    Emulator._emulator.WriteMemory(NativeTeb + 0x78, ThreadInfo, 8);
-                }
-
-                EnsureUserClientThreadInfo(Thread, ThreadInfo);
-            }
-
-            return ThreadInfo;
+            EnsureUserClientThreadInfo(Thread);
+            return State.Win32ThreadInfo;
         }
 
         /// <summary>
@@ -9689,7 +9632,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             Emulator._emulator.WriteMemory(Address + (ulong)UserWindowBandOffset, UserWindowBandDesktop, 4);
             Emulator._emulator.WriteMemory(Address + (ulong)UserWindowThreadIdOffset, Window.OwnerThreadId, 4);
             Emulator._emulator.WriteMemory(Address + (ulong)UserWindowProcessIdOffset, Window.SystemProcess?.PID ?? 0, 4);
-            PublishUserHandle(Window.Hwnd, Address, Window.OwnerThreadId);
+            PublishUserHandle(Window.Hwnd, Address, NewUserThreadTag());
             return true;
         }
 

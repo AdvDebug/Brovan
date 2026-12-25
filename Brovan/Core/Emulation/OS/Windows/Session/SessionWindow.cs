@@ -21,7 +21,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return true;
             }
 
-            bool Found = GuestSession.TryFindHandleBlockOwner(UserHandles.BlockOf(Hwnd), out MemberIncarnation Owner, out uint ProcessId)
+            bool Found = Instance.WinHelper.TryFindUserHandleOwner(Hwnd, out MemberIncarnation Owner, out uint ProcessId)
                 && Owner != GuestSession.OwnIncarnation;
             Window = Found ? new SessionWindow(Owner.Holder, Owner.Epoch, Owner.Slot, ProcessId, 0, (uint)Hwnd) : default;
             return Found;

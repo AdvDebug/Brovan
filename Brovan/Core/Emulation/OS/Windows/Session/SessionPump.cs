@@ -152,6 +152,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 Volatile.Write(ref _servedMembers, Members);
                 Instance.WinHelper?.Taken.ReleaseEnded(Instance);
                 Instance.WinHelper?.ForeignWindows.ReleaseEnded(Instance);
+                Instance.WinHelper?.ClearEndedUserHandles();
             }
 
             AlpcMessaging.DrainRemote(Instance);
