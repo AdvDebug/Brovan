@@ -6,11 +6,12 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
     {
         public NTSTATUS Handle(BinaryEmulator Instance)
         {
-            WinWindow Window = Instance.WinHelper.GetWindow(Instance.WinHelper.GetArg(0));
+            WinWindow Window = Instance.WinHelper.GetSessionWindow(Instance.WinHelper.GetArg(0));
             if (Window == null)
                 return Win32kHelper.FailWithError(Instance, Win32kHelper.ERROR_INVALID_WINDOW_HANDLE);
 
-            Instance.SetRawSyscallReturn(Instance.WinHelper.GetRootWindow(Window)?.Hwnd ?? 0);
+            ulong Root = NtUserGetAncestor.GetRoot(Instance, Window);
+            Instance.SetRawSyscallReturn(Root == Win32kMessageOnlyParent.HwndMessage ? 0 : Root);
             return NTSTATUS.STATUS_SUCCESS;
         }
     }

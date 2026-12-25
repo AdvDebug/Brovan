@@ -12,10 +12,9 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             ulong ClassNamePtr = Instance.WinHelper.GetArg(2);
             ulong WindowNamePtr = Instance.WinHelper.GetArg(3);
 
-            WinWindow Parent = null;
             if (Win32kMessageOnlyParent.IsHwndMessage(ParentHwnd))
                 ParentHwnd = Win32kMessageOnlyParent.HwndMessage;
-            else if (ParentHwnd != 0 && (Parent = Instance.WinHelper.GetWindow(ParentHwnd)) == null)
+            else if (ParentHwnd != 0 && Instance.WinHelper.GetSessionWindow(ParentHwnd) == null)
                 return Win32kHelper.FailWithError(Instance, Win32kHelper.ERROR_INVALID_WINDOW_HANDLE);
 
             // NT: the taskbar has no sibling of its class.
@@ -26,7 +25,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             }
 
             WinWindow ChildAfter = null;
-            if (ChildAfterHwnd != 0 && (ChildAfter = Instance.WinHelper.GetWindow(ChildAfterHwnd)) == null)
+            if (ChildAfterHwnd != 0 && (ChildAfter = Instance.WinHelper.GetSessionWindow(ChildAfterHwnd)) == null)
                 return Win32kHelper.FailWithError(Instance, Win32kHelper.ERROR_INVALID_WINDOW_HANDLE);
 
             ulong PointerSize = (ulong)Instance.WinHelper.PointerSize;
@@ -62,17 +61,16 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             {
                 if (ParentHwnd != 0)
                 {
-                    Parent ??= Instance.WinHelper.GetWindow(ParentHwnd);
-                    Found = Parent == null ? null : FindIn(Instance, Parent.Children, false, ChildAfterHwnd, ClassName, Title);
+                    Found = FindIn(Instance, ParentHwnd, ChildAfterHwnd, ClassName, Title);
                 }
                 else
                 {
                     // NT: the desktop's children from the top, then the message-only windows when no child is given.
-                    Found = FindIn(Instance, Instance.WinHelper.TopLevelWindows, true, ChildAfterHwnd, ClassName, Title);
+                    Found = FindIn(Instance, 0, ChildAfterHwnd, ClassName, Title);
                     if (Found == null && string.IsNullOrEmpty(Title) && string.Equals(ClassName, Taskbar.ClassName, StringComparison.OrdinalIgnoreCase))
                         Found = Instance.WinHelper.FindTaskbarWindow();
-                    if (Found == null && ChildAfter == null && !InDesktop && Instance.WinHelper.GetWindow(Win32kMessageOnlyParent.HwndMessage) is WinWindow MessageRoot)
-                        Found = FindIn(Instance, MessageRoot.Children, false, 0, ClassName, Title);
+                    if (Found == null && ChildAfter == null && !InDesktop)
+                        Found = FindIn(Instance, Win32kMessageOnlyParent.HwndMessage, 0, ClassName, Title);
                 }
             }
 
@@ -80,21 +78,17 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             return NTSTATUS.STATUS_SUCCESS;
         }
 
-        private static WinWindow FindIn(BinaryEmulator Instance, List<ulong> Windows, bool TopLast, ulong ChildAfterHwnd, string ClassName, string Title)
+        private static WinWindow FindIn(BinaryEmulator Instance, ulong ParentHwnd, ulong ChildAfterHwnd, string ClassName, string Title)
         {
-            int Start = 0;
-            if (ChildAfterHwnd != 0)
-            {
-                int At = Windows.IndexOf(ChildAfterHwnd);
-                if (At < 0)
-                    return null;
+            List<ulong> Row = new List<ulong>();
+            Instance.WinHelper.GetSessionRow(ParentHwnd, Row);
+            int After = ChildAfterHwnd == 0 ? -1 : Row.IndexOf(ChildAfterHwnd);
+            if (ChildAfterHwnd != 0 && After < 0)
+                return null;
 
-                Start = TopLast ? Windows.Count - At : At + 1;
-            }
-
-            for (int i = Start; i < Windows.Count; i++)
+            for (int i = After + 1; i < Row.Count; i++)
             {
-                WinWindow Window = Instance.WinHelper.GetWindow(Windows[TopLast ? Windows.Count - 1 - i : i]);
+                WinWindow Window = Instance.WinHelper.GetSessionWindow(Row[i]);
                 if (Window == null)
                     continue;
 

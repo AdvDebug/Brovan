@@ -550,12 +550,17 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             public bool CursorHiddenWhileTyping;
             public bool HostFocused = true;
 
+            // Another guest program took the foreground, and the host still has its focus here.
+            public bool FocusYielded;
+
             // Zero when the key is up, 1 for WM_KEYDOWN, 2 for WM_SYSKEYDOWN.
             public readonly byte[] KeyDownMessage = new byte[256];
             public int KeysHeld;
 
             // When a click on an icon of this process gave it the right to the foreground, or 0. A newer host focus ends it.
             public long ForegroundGrantTick;
+            // NT: the process flag of ApplyForegroundPolicy. The first activation, an input and 30 s end it.
+            public long StartForegroundRightUntil;
             // NT: gppiInputProvider. An input that changes nothing counts, and the input of the user does not end it.
             public bool ProvidedInput;
             public ulong InjectedPressRoot;
@@ -2224,12 +2229,12 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             if (!GetState(Instance).DeviceContexts.TryGetValue(Hdc, out Win32kDeviceContext Dc))
                 return false;
 
-            WinWindow Window = Instance.WinHelper.GetWindow(Dc.Hwnd);
+            WinWindow Window = Instance.WinHelper.GetSessionWindow(Dc.Foreign?.Hwnd ?? Dc.Hwnd);
             if (Window == null)
                 return true;
 
             GetScreenRects(Instance, Window, out GdiClipRect Outer, out GdiClipRect Client);
-            GdiClipRect Area = Win32kDpi.ConvertRect(Dc.WindowDc ? Outer : Client, Window.DpiContext, Win32kDpi.GetThreadContext(Instance));
+            GdiClipRect Area = Win32kDpi.ConvertRect(Dc.Foreign?.Frame ?? Dc.WindowDc ? Outer : Client, Window.DpiContext, Win32kDpi.GetThreadContext(Instance));
             X = Area.Left;
             Y = Area.Top;
             return true;
@@ -9192,6 +9197,16 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 return;
             }
 
+            if ((State.FocusYielded || State.StartForegroundRightUntil != 0) && (IsKeyMessage(Message) || IsButtonDown(Message, out _)))
+            {
+                // The host never moved its focus away, so it does not report it again.
+                if (State.FocusYielded)
+                    ApplyHostFocus(Instance, State, SourceGone ? 0 : Source, true, Event.Tick);
+
+                State.StartForegroundRightUntil = 0;
+                PublishForegroundRight(Instance, State);
+            }
+
             // The host has cleared the extended bit of its right Shift key.
             if (IsKeyMessage(Message) && (byte)WParam == VkShift && (byte)(LParam >> 16) == RightShiftScanCode)
                 LParam |= KeyLParamExtended;
@@ -9693,6 +9708,9 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 State.ForegroundGrantTick = 0;
             if (!Overtaken)
                 State.ForegroundTakenTick = 0;
+            State.FocusYielded = false;
+            State.StartForegroundRightUntil = 0;
+            PublishForegroundRight(Instance, State);
 
             if (Focused)
             {
@@ -9707,7 +9725,11 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 Target ??= Instance.WinHelper.GetWindow(Instance.WinHelper.GetTopVisibleWindow());
 
                 if (Target != null)
+                {
+                    Instance.WinHelper.HostFocusTick = HostTick;
                     ActivateWindow(Instance, Target, true);
+                    Instance.WinHelper.HostFocusTick = 0;
+                }
 
                 return;
             }
@@ -9722,7 +9744,51 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 DeactivateApplication(Instance, true);
         }
 
-        internal static void GrantForeground(BinaryEmulator Instance, long HostTick) => GetState(Instance).ForegroundGrantTick = HostTick;
+        // Between two guest programs the word of the session decides. The host sends its focus change later, or not at all.
+        internal static void HearSessionForeground(BinaryEmulator Instance, bool Taken)
+        {
+            Win32kState State = GetState(Instance);
+            if (Taken && Instance.WinHelper.GetForegroundWindow() != 0)
+            {
+                bool Focused = State.HostFocused;
+                ApplyHostFocus(Instance, State, 0, false, Environment.TickCount64);
+                State.FocusYielded = Focused;
+            }
+            else if (!Taken && State.FocusYielded)
+            {
+                ApplyHostFocus(Instance, State, 0, true, Environment.TickCount64);
+            }
+        }
+
+        internal static void GrantForeground(BinaryEmulator Instance, long HostTick)
+        {
+            Win32kState State = GetState(Instance);
+            State.ForegroundGrantTick = HostTick;
+            PublishForegroundRight(Instance, State);
+        }
+
+        internal static void GiveStartForegroundRight(BinaryEmulator Instance)
+        {
+            const int StartMilliseconds = 30000;
+
+            Win32kState State = GetState(Instance);
+            State.StartForegroundRightUntil = Environment.TickCount64 + StartMilliseconds;
+            PublishForegroundRight(Instance, State);
+        }
+
+        private static void NoteProvidedInput(BinaryEmulator Instance, Win32kState State)
+        {
+            State.ProvidedInput = true;
+            PublishForegroundRight(Instance, State);
+        }
+
+        internal static long ForegroundRightUntil(BinaryEmulator Instance) => ForegroundRightUntil(GetState(Instance));
+
+        private static long ForegroundRightUntil(Win32kState State)
+            => State.ForegroundGrantTick != 0 || State.ProvidedInput ? long.MaxValue : State.StartForegroundRightUntil;
+
+        // The processes that this one starts ask for it.
+        private static void PublishForegroundRight(BinaryEmulator Instance, Win32kState State) => Instance.WinHelper.PublishForegroundRight(ForegroundRightUntil(State));
 
         // The host gives its focus to no hidden window.
         internal static void BringPopupToFront(BinaryEmulator Instance, WinWindow Popup, ulong Owner)
@@ -9762,15 +9828,20 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 && (Window.ExStyle & WindowExStyleNoActivate) == 0;
         }
 
-        // Another host process holds the foreground, so the guest cannot take it.
+        // Another program of the host or of the session holds the foreground, so the guest cannot take it.
         internal static bool IsApplicationInBackground(BinaryEmulator Instance)
         {
-            return !GetState(Instance).HostFocused && Instance.WinHelper.GetForegroundWindow() == 0 && !MayTakeForeground(Instance);
+            return Instance.WinHelper.GetForegroundWindow() == 0 && (!GetState(Instance).HostFocused || Instance.WinHelper.OtherGuestHasForeground)
+                && !MayTakeForeground(Instance);
         }
 
-        // NT: after a click on its icon in the notification area, after it sent input, or while the thread is attached to the one
-        // that has the foreground.
-        private static bool MayTakeForeground(BinaryEmulator Instance)
+        // NT: at its start, after a click on its icon in the notification area, after it sent input, or while the thread is attached
+        // to the one that has the foreground.
+        internal static bool MayTakeForeground(BinaryEmulator Instance)
+            => GetState(Instance).StartForegroundRightUntil > Environment.TickCount64 || InsistsOnForeground(Instance);
+
+        // The right at the start does not take the focus from another program of the host, because the input there ends it and is not seen here.
+        private static bool InsistsOnForeground(BinaryEmulator Instance)
             => GetState(Instance) is { } State && (State.ForegroundGrantTick != 0 || State.ProvidedInput)
                 || Instance.WinHelper.TaskbarHasForeground && SharesInputQueue(Instance, Instance.WinHelper.TaskbarWindow, (uint)Instance.CurrentThreadId);
 
@@ -9792,7 +9863,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
             // NT: in the background the thread still activates its own windows, with inactive captions.
             bool Background = !FromHost && IsApplicationInBackground(Instance);
-            bool Insists = !FromHost && MayTakeForeground(Instance);
+            bool Insists = !FromHost && InsistsOnForeground(Instance);
             if (Previous == Hwnd && (ApplicationActive || Background))
                 return;
 
@@ -9815,7 +9886,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 PostNotification(Instance, Previous, WM_ACTIVATE, WA_INACTIVE | MinimizedFlag(Old), Hwnd, FromHost);
             }
 
-            Helper.RaiseActivatedWindow(Window);
+            Helper.RaiseActivatedWindow(Window, !Background);
 
             if (!ApplicationActive && Previous == 0)
                 PostActivateApp(Instance, true, FromHost);
@@ -9828,6 +9899,9 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 if (State.ForegroundGrantTick != 0)
                     (State.ForegroundTakenTick, State.ForegroundGrantTick) = (State.ForegroundGrantTick, 0);
             }
+
+            State.StartForegroundRightUntil = 0;
+            PublishForegroundRight(Instance, State);
 
             State.LastActiveWindow = Hwnd;
 
@@ -11198,9 +11272,9 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             Top = Window.Y;
 
             ulong ParentHwnd = Window.ParentHwnd;
-            while (ParentHwnd != 0)
+            for (int Depth = 0; ParentHwnd != 0 && Depth < WinSysHelper.MaxWindowNesting; Depth++)
             {
-                WinWindow Parent = Instance.WinHelper.GetWindow(ParentHwnd);
+                WinWindow Parent = Instance.WinHelper.GetSessionWindow(ParentHwnd);
                 if (Parent == null)
                     break;
 
@@ -13525,6 +13599,13 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             }
         }
 
+        internal static ulong ReadWindowText(BinaryEmulator Instance, WinWindow Window, uint Message, ulong WParam, ulong LParam, bool Ansi) => Message switch
+        {
+            WM_GETTEXT => WriteWindowText(Instance, Window.Title ?? string.Empty, LParam, WParam, Ansi),
+            WM_GETTEXTLENGTH => WindowTextLength(Instance, Window.Title ?? string.Empty, Ansi),
+            _ => 0,
+        };
+
         private static ulong DefaultWindowProc(BinaryEmulator Instance, WinWindow Window, uint Message, ulong WParam, ulong LParam, bool Ansi, out bool Deferred)
         {
             Deferred = false;
@@ -13545,10 +13626,8 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                     return 0;
 
                 case WM_GETTEXT:
-                    return WriteWindowText(Instance, Window.Title ?? string.Empty, LParam, WParam, Ansi);
-
                 case WM_GETTEXTLENGTH:
-                    return WindowTextLength(Instance, Window.Title ?? string.Empty, Ansi);
+                    return ReadWindowText(Instance, Window, Message, WParam, LParam, Ansi);
 
                 case WM_NOTIFYFORMAT:
                     return LParam != NfQuery ? 0 : Window.CreatedByAnsi ? NfrAnsi : NfrUnicode;

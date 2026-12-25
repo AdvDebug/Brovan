@@ -6,12 +6,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
     {
         public NTSTATUS Handle(BinaryEmulator Instance)
         {
-
-            ulong Hwnd = Instance.WinHelper.GetArg(0);
-            WinWindow Window = Instance.WinHelper.GetWindow(Hwnd);
-
-            ulong ClientAddress = Instance.WinHelper.GetUserWindowClientAddress(Window);
-            Instance.SetRawSyscallReturn(ClientAddress);
+            Instance.SetRawSyscallReturn(Instance.WinHelper.MapSessionWindow(Instance.WinHelper.GetArg(0)));
             return NTSTATUS.STATUS_SUCCESS;
         }
     }

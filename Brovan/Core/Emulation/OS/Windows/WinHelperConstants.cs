@@ -3309,6 +3309,17 @@ namespace Brovan.Core.Emulation.OS.Windows
     // NT: a property that was set by name holds a use of its atom.
     internal readonly record struct WinWindowProperty(ulong Value, bool HoldsAtom);
 
+    internal sealed class ForeignWindowCopy
+    {
+        internal uint ProcessId;
+
+        // The publication that the copy has, and what the window object in the guest shows of it and of the parents.
+        internal ulong Number;
+        internal ulong Shown;
+        internal (ulong Order, uint Pages) Links;
+        internal uint Call;
+    }
+
     public class WinWindow : IHandleObject
     {
         public ulong Hwnd;
@@ -3328,6 +3339,15 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         // Set for a window that a process of the system owns.
         internal WinProcess SystemProcess;
+
+        // Set for a window of another guest process. The WinWindow is then a copy of its record in SessionWindows.
+        internal ForeignWindowCopy Foreign;
+
+        internal uint? OtherProcessId => Foreign?.ProcessId ?? SystemProcess?.PID;
+
+        // The place among the windows of the session with the same parent, a higher one above. It counts while the window is linked.
+        internal long Rank;
+        internal bool Linked;
 
         // NT: the window's own DPI awareness context. The position and size, the frame and the messages of the window are in its pixels.
         internal uint DpiContext;

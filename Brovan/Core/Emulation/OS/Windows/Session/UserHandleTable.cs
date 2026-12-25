@@ -3,6 +3,15 @@ using static Brovan.Core.Helpers.BinaryHelpers;
 
 namespace Brovan.Core.Emulation.OS.Windows
 {
+    // Words of the session behind the rows. Every process changes them with one interlocked operation.
+    internal enum SessionWord
+    {
+        WindowChanges,
+        HighestRank,
+        LowestRank,
+        Foreground,
+    }
+
     /// <summary>
     /// The USER handle table that user32 reads. Every guest process of the session maps the same one read only, and a process
     /// writes the entries of the blocks it claimed. No lock is needed, because each block has one writer.
@@ -19,6 +28,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         // The file has the member of each block in the place of those entries, and behind the table one row for each slot.
         private const int RowWords = 4;
+        private const uint WordsOffset = Bytes + 0x800;
         internal const uint FileBytes = Bytes + 0x1000;
         private const string FileName = "userhandles.bin";
 
@@ -33,6 +43,9 @@ namespace Brovan.Core.Emulation.OS.Windows
         private const int RowHolder = 1;
         private const int RowProcess = 2;
 
+        // Until when a process that this one starts gets its right to the foreground, in the milliseconds of the host.
+        private const int RowForegroundRight = 3;
+
         // A member word is the slot and the epoch. The flag says that this member clears the block of one that ended.
         private const int SlotShift = 56;
         private const ulong ClearingFlag = 1UL << 55;
@@ -40,7 +53,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         private readonly ulong* Own;
         private readonly ulong* Rest;
         private readonly ulong* Shared;
-        private readonly ulong Self;
+        internal readonly ulong Member;
         private readonly Func<ulong, bool> IsHolderAlive;
         private readonly Func<ulong, bool> IsHolderGone;
         private bool Closed;
@@ -49,7 +62,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         /// <param name="Own">The entries that stay with the process, or all of them when it has no session.</param>
         /// <param name="Shared">The file of the session, or null.</param>
-        internal UserHandleTable(IntPtr Own, IntPtr Shared, ulong Address, in MemberIncarnation Member, uint ProcessId, Func<ulong, bool> IsHolderAlive,
+        internal UserHandleTable(IntPtr Own, IntPtr Shared, ulong Address, in MemberIncarnation Owner, uint ProcessId, Func<ulong, bool> IsHolderAlive,
             Func<ulong, bool> IsHolderGone)
         {
             this.Own = (ulong*)Own;
@@ -61,12 +74,13 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (Shared == IntPtr.Zero)
                 return;
 
-            Self = (ulong)(uint)Member.Slot << SlotShift | Member.Epoch;
-            ulong* Row = RowOf(Self);
+            Member = (ulong)(uint)Owner.Slot << SlotShift | Owner.Epoch;
+            ulong* Row = RowOf(Member);
             Interlocked.Exchange(ref Row[RowMember], 0);
-            Volatile.Write(ref Row[RowHolder], Member.Holder);
+            Volatile.Write(ref Row[RowHolder], Owner.Holder);
             Volatile.Write(ref Row[RowProcess], ProcessId);
-            Volatile.Write(ref Row[RowMember], Self);
+            Volatile.Write(ref Row[RowForegroundRight], 0);
+            Volatile.Write(ref Row[RowMember], Member);
             ClearEnded();
         }
 
@@ -118,6 +132,8 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         internal bool IsShared => Shared != null;
 
+        internal ref ulong Word(SessionWord Name) => ref Shared[WordsOffset / sizeof(ulong) + (int)Name];
+
         /// <returns>0 when no block is free.</returns>
         internal int ClaimBlock()
         {
@@ -133,7 +149,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         {
             for (int Block = UserHandles.FirstClaimedBlock; !Closed && Block < UserHandles.BlockCount; Block++)
             {
-                if (Volatile.Read(ref BlockWord(Block)) == 0 && Interlocked.CompareExchange(ref BlockWord(Block), Self, 0) == 0)
+                if (Volatile.Read(ref BlockWord(Block)) == 0 && Interlocked.CompareExchange(ref BlockWord(Block), Member, 0) == 0)
                     return Block;
             }
 
@@ -141,14 +157,15 @@ namespace Brovan.Core.Emulation.OS.Windows
         }
 
         // The process that has a handle value, also when it freed the object since.
-        internal bool TryFindOwner(int Block, out MemberIncarnation Owner, out uint ProcessId)
+        internal bool TryFindOwner(int Block, out ulong Word, out MemberIncarnation Owner, out uint ProcessId)
         {
+            Word = 0;
             Owner = default;
             ProcessId = 0;
             if (Shared == null || Block < UserHandles.FirstClaimedBlock || Block >= UserHandles.BlockCount)
                 return false;
 
-            ulong Word = Volatile.Read(ref BlockWord(Block));
+            Word = Volatile.Read(ref BlockWord(Block));
             if (Word == 0 || (Word & ClearingFlag) != 0)
                 return false;
 
@@ -160,6 +177,42 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             Owner = new MemberIncarnation((int)(Word >> SlotShift), Holder, Word & (ClearingFlag - 1));
             return true;
+        }
+
+        internal bool IsForeign(int Block) => Volatile.Read(ref BlockWord(Block)) is var Word && Word != 0 && Word != Member && (Word & ClearingFlag) == 0;
+
+        /// <param name="Hwnd">The whole value of the window with this index.</param>
+        internal bool TryFindWindow(int Index, out uint Hwnd)
+        {
+            ulong State = Volatile.Read(ref EntryAt(Index)[StateField]);
+            Hwnd = (uint)(State >> UniqShift & 0xFFFF) << 16 | (uint)Index;
+            return (byte)State == WinSysHelper.UserHandleTypeWindow && (State >> DestroyedShift & 1) == 0;
+        }
+
+        // The other members have a doorbell each. Nobody is rung when this process is alone.
+        internal void RingOthers()
+        {
+            for (int Slot = 0; Slot < GuestSession.SlotCount; Slot++)
+            {
+                ulong Word = Volatile.Read(ref RowOf((ulong)Slot << SlotShift)[RowMember]);
+                if (Word != 0 && Word != Member)
+                    SessionPump.Ring(Slot);
+            }
+        }
+
+        internal void SetForegroundRight(long Until) => Volatile.Write(ref RowOf(Member)[RowForegroundRight], (ulong)Until);
+
+        // Also of a process that ended, until another one takes its slot.
+        internal bool HasForegroundRight(uint ProcessId, long Now)
+        {
+            for (int Slot = 0; Slot < GuestSession.SlotCount; Slot++)
+            {
+                ulong* Row = RowOf((ulong)Slot << SlotShift);
+                if ((uint)Volatile.Read(ref Row[RowProcess]) == ProcessId && (long)Volatile.Read(ref Row[RowForegroundRight]) > Now)
+                    return true;
+            }
+
+            return false;
         }
 
         // user32 of another process can read the entry while it changes, and it reads the state first.
@@ -203,6 +256,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 ClearAt(Block * UserHandles.BlockIndexes + Place);
 
             Volatile.Write(ref BlockWord(Block), 0);
+            Interlocked.Increment(ref Word(SessionWord.WindowChanges));
         }
 
         // A host process that cannot be read is not gone, and it still writes its entries.
@@ -227,8 +281,8 @@ namespace Brovan.Core.Emulation.OS.Windows
             for (int Block = UserHandles.FirstClaimedBlock; Block < UserHandles.BlockCount; Block++)
             {
                 ulong Word = Volatile.Read(ref BlockWord(Block));
-                if (Word != 0 && (Word & ~ClearingFlag) != Self && HasEnded(Word)
-                    && Interlocked.CompareExchange(ref BlockWord(Block), Self | ClearingFlag, Word) == Word)
+                if (Word != 0 && (Word & ~ClearingFlag) != Member && HasEnded(Word)
+                    && Interlocked.CompareExchange(ref BlockWord(Block), Member | ClearingFlag, Word) == Word)
                     ClearBlock(Block);
             }
         }
@@ -245,11 +299,11 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             for (int Block = UserHandles.FirstClaimedBlock; Block < UserHandles.BlockCount; Block++)
             {
-                if (Volatile.Read(ref BlockWord(Block)) == Self)
+                if (Volatile.Read(ref BlockWord(Block)) == Member)
                     ClearBlock(Block);
             }
 
-            Volatile.Write(ref RowOf(Self)[RowMember], 0);
+            Volatile.Write(ref RowOf(Member)[RowMember], 0);
         }
     }
 }

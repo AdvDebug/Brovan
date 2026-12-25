@@ -44,7 +44,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         internal static void InjectMouse(BinaryEmulator Instance, int X, int Y, int Data, uint Flags, in InjectedOrigin Origin)
         {
             Win32kState State = GetState(Instance);
-            State.ProvidedInput = true;
+            NoteProvidedInput(Instance, State);
             SettleKeyState(State);
             if ((Flags & MouseFlagMove) != 0)
                 MoveInjectedPointer(Instance, State, X, Y, Flags, Origin);
@@ -91,7 +91,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         internal static void InjectKey(BinaryEmulator Instance, ushort VirtualKey, ushort ScanCode, uint Flags, in InjectedOrigin Origin)
         {
             Win32kState State = GetState(Instance);
-            State.ProvidedInput = true;
+            NoteProvidedInput(Instance, State);
             SettleKeyState(State);
             bool Up = (Flags & KeyFlagUp) != 0;
             bool Extended = (Flags & KeyFlagExtended) != 0;

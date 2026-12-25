@@ -17,7 +17,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             ulong Hwnd = Instance.WinHelper.GetArg(0);
             ulong PlacementPtr = Instance.WinHelper.GetArg(1);
 
-            WinWindow Window = Instance.WinHelper.GetWindowOrSystemWindow(Hwnd);
+            WinWindow Window = Instance.WinHelper.GetSessionOrSystemWindow(Hwnd);
             if (Window == null || PlacementPtr == 0 || !Instance.IsRegionMapped(PlacementPtr, WindowPlacementSize))
             {
                 Instance.SetLastWinError(Win32kHelper.ERROR_INVALID_WINDOW_HANDLE);

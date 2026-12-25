@@ -52,7 +52,7 @@ namespace Brovan.Tests
             First.MarkDestroyed(FirstOf(Block));
             Assert.Equal(0x0123_0101UL, Entry(FirstOf(Block), StateField));
 
-            Assert.True(Second.TryFindOwner(Block, out MemberIncarnation Owner, out uint ProcessId));
+            Assert.True(Second.TryFindOwner(Block, out _, out MemberIncarnation Owner, out uint ProcessId));
             Assert.Equal(new MemberIncarnation(0, HolderOf(0, 1), 1), Owner);
             Assert.Equal(1000U, ProcessId);
         }
@@ -76,16 +76,16 @@ namespace Brovan.Tests
             // Its host still runs, whatever the session says about the member, and one that cannot be read may run.
             Neighbour.ClearEnded();
             Unreadable.Add(HolderOf(0, 1));
-            Assert.True(Neighbour.TryFindOwner(Block, out _, out _));
+            Assert.True(Neighbour.TryFindOwner(Block, out _, out _, out _));
             Neighbour.ClearEnded();
             Assert.NotEqual(0UL, Entry(FirstOf(Block), StateField));
             Assert.NotEqual(Block, Neighbour.ClaimBlock());
 
             Ended.Add(HolderOf(0, 1));
-            Assert.False(Neighbour.TryFindOwner(Block, out _, out _));
+            Assert.False(Neighbour.TryFindOwner(Block, out _, out _, out _));
             Neighbour.ClearEnded();
             Assert.Equal(0UL, Entry(FirstOf(Block), StateField));
-            Assert.False(Neighbour.TryFindOwner(Block, out _, out _));
+            Assert.False(Neighbour.TryFindOwner(Block, out _, out _, out _));
             Assert.Equal(Block, Neighbour.ClaimBlock());
         }
 
@@ -113,7 +113,7 @@ namespace Brovan.Tests
             ((ulong*)File)[Block] = 1UL << 56 | 1UL << 55 | 2;
             Ended.Add(HolderOf(0, 1));
             UserHandleTable Third = Open(2, 3);
-            Assert.False(Third.TryFindOwner(Block, out _, out _));
+            Assert.False(Third.TryFindOwner(Block, out _, out _, out _));
             Assert.NotEqual(0UL, Entry(FirstOf(Block), StateField));
 
             Ended.Add(HolderOf(1, 2));
@@ -137,7 +137,7 @@ namespace Brovan.Tests
             First.Clear(FirstOf(Block));
             Assert.Equal(0UL, Entry(FirstOf(Block), StateField));
             Assert.Equal(0, First.ClaimBlock());
-            Assert.True(Second.TryFindOwner(Block, out MemberIncarnation Owner, out _));
+            Assert.True(Second.TryFindOwner(Block, out _, out MemberIncarnation Owner, out _));
             Assert.Equal(1, Owner.Slot);
         }
     }

@@ -13,7 +13,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
             ulong Hwnd = Instance.WinHelper.GetArg(0);
             ulong RectPtr = Instance.WinHelper.GetArg(1);
-            WinWindow Window = Instance.WinHelper.GetWindow(Hwnd);
+            WinWindow Window = Instance.WinHelper.GetSessionWindow(Hwnd);
 
             if (Window == null)
             {

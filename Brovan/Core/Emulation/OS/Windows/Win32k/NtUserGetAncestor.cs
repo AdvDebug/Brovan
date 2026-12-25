@@ -14,7 +14,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             ulong Hwnd = Instance.WinHelper.GetArg(0);
             uint Flags = (uint)Instance.WinHelper.GetArg(1);
 
-            WinWindow Window = Instance.WinHelper.GetWindow(Hwnd);
+            WinWindow Window = Instance.WinHelper.GetSessionWindow(Hwnd);
             if (Window == null)
             {
                 Instance.SetRawSyscallReturn(0);
@@ -46,13 +46,12 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             return NTSTATUS.STATUS_SUCCESS;
         }
 
-        private static ulong GetRoot(BinaryEmulator Instance, WinWindow Window)
+        internal static ulong GetRoot(BinaryEmulator Instance, WinWindow Window)
         {
             WinWindow Current = Window;
-
-            while (Current.ParentHwnd != 0)
+            for (int Depth = 0; Current.ParentHwnd != 0 && Depth < WinSysHelper.MaxWindowNesting; Depth++)
             {
-                WinWindow Parent = Instance.WinHelper.GetWindow(Current.ParentHwnd);
+                WinWindow Parent = Instance.WinHelper.GetSessionWindow(Current.ParentHwnd);
                 if (Parent == null)
                     break;
 
@@ -65,12 +64,11 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         private static ulong GetRootOwner(BinaryEmulator Instance, WinWindow Window)
         {
             WinWindow Current = Window;
-
-            while (true)
+            for (int Depth = 0; Depth < 2 * WinSysHelper.MaxWindowNesting; Depth++)
             {
                 if (Current.ParentHwnd != 0)
                 {
-                    WinWindow Parent = Instance.WinHelper.GetWindow(Current.ParentHwnd);
+                    WinWindow Parent = Instance.WinHelper.GetSessionWindow(Current.ParentHwnd);
                     if (Parent != null)
                     {
                         Current = Parent;
@@ -80,7 +78,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
                 if (Current.OwnerHwnd != 0)
                 {
-                    WinWindow Owner = Instance.WinHelper.GetWindow(Current.OwnerHwnd);
+                    WinWindow Owner = Instance.WinHelper.GetSessionWindow(Current.OwnerHwnd);
                     if (Owner != null)
                     {
                         Current = Owner;

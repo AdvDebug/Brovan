@@ -116,6 +116,13 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 return Status;
             }
 
+            // NT: the default procedure runs in the caller, also for a window of another process.
+            if (!Win32kHelper.IsSendMessageFunction(FunctionId) && Instance.WinHelper.GetSessionWindow(Hwnd) is { Foreign: not null } Foreign)
+            {
+                Instance.SetRawSyscallReturn(Win32kHelper.ReadWindowText(Instance, Foreign, Message, WParam, LParam, Ansi));
+                return NTSTATUS.STATUS_SUCCESS;
+            }
+
             ulong Result = Win32kHelper.HandleMessageCall(Instance, Hwnd, Message, WParam, LParam, Ansi, out bool Deferred);
             if ((FunctionId == Win32kHelper.FnidSendMessageCallback || FunctionId == Win32kHelper.FnidSendNotifyMessage) && Instance.WinHelper.GetWindowOrSystemWindow(Hwnd) != null)
                 Result = 1;

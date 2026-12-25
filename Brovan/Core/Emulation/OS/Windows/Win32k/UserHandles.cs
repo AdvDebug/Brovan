@@ -95,7 +95,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         {
             Owner = default;
             ProcessId = 0;
-            return Table != null && Table.TryFindOwner(BlockOf(Handle), out Owner, out ProcessId);
+            return Table != null && Table.TryFindOwner(BlockOf(Handle), out _, out Owner, out ProcessId);
         }
 
         internal bool Publish(ushort Index, ulong Object, ulong Thread, ulong Desktop)
@@ -145,8 +145,13 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (Blocks[Index / BlockIndexes] is not { } Owner || Owner.Types[Place] != Type || Owner.Destroyed[Place])
                 return false;
 
-            ushort Uniq = (ushort)((Handle >> 16) & AnyUniq);
-            return Uniq == Owner.Uniqs[Place] || Uniq == AnyUniq;
+            return Matches(Handle, Owner.Uniqs[Place]);
+        }
+
+        internal static bool Matches(ulong Handle, ushort Uniq)
+        {
+            ushort Named = (ushort)((Handle >> 16) & AnyUniq);
+            return Named == Uniq || Named == AnyUniq;
         }
     }
 }

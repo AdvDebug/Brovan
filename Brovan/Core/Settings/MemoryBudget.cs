@@ -157,6 +157,9 @@ namespace Brovan.Core.Settings
         // USER handle table entries of one process. NT's default quota (USERProcessHandleQuota) is 10000.
         public static int UserHandles { get; private set; }
 
+        // Guest pages with a window object of another process, one page for each. The oldest is used again.
+        public static int ForeignWindowObjects { get; private set; }
+
         // Clipboard data of one window station, on disk in the session folder. Below 2 GB, so a span reaches all of it.
         public static uint ClipboardBytes { get; private set; }
 
@@ -367,6 +370,7 @@ namespace Brovan.Core.Settings
             ScmServiceReferences = (int)Pick(Off: 4096, Minimal: 4096, Medium: 2048, High: 2048, Aggressive: 1024);
             DxgkHandles = (int)Pick(Off: 65536, Minimal: 49152, Medium: 32768, High: 16384, Aggressive: 8192);
             UserHandles = (int)Pick(Off: 10000, Minimal: 10000, Medium: 8192, High: 4096, Aggressive: 2048);
+            ForeignWindowObjects = (int)Pick(Off: 4096, Minimal: 4096, Medium: 2048, High: 1024, Aggressive: 512);
             ClipboardBytes = (uint)Megabytes(Pick(Off: 1024, Minimal: 512, Medium: 256, High: 128, Aggressive: 64));
             UserMenuSpareBlocks = (int)Pick(Off: 64, Minimal: 64, Medium: 32, High: 16, Aggressive: 8);
             DxgkQueuedPackets = (int)Pick(Off: 16384, Minimal: 12288, Medium: 8192, High: 4096, Aggressive: 2048);

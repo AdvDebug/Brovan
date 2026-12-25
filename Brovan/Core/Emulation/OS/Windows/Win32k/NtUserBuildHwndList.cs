@@ -21,7 +21,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             WinWindow Window = null;
             if (Hwnd != 0 && ThreadId == 0)
             {
-                Window = Instance.WinHelper.GetWindow(Hwnd);
+                Window = Instance.WinHelper.GetSessionWindow(Hwnd);
                 if (Window == null)
                 {
                     Instance.SetLastWinError(Win32kHelper.ERROR_INVALID_WINDOW_HANDLE);
@@ -29,17 +29,12 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 }
             }
 
+            // NT: without the children the list goes from the window itself down through its siblings.
             List<ulong> Handles = new List<ulong>();
             if (Window != null && EnumChildren)
-            {
-                Collect(Instance, Window.Children, false, true, 0, ThreadId, Handles);
-            }
+                Collect(Instance, Window.Hwnd, true, 0, ThreadId, Handles);
             else
-            {
-                // NT: without the children the list goes from the window itself down through its siblings.
-                WinWindow Parent = Window == null ? null : Instance.WinHelper.GetWindow(Window.ParentHwnd);
-                Collect(Instance, Parent?.Children ?? Instance.WinHelper.TopLevelWindows, Parent == null, EnumChildren, Window?.Hwnd ?? 0, ThreadId, Handles);
-            }
+                Collect(Instance, Window?.ParentHwnd ?? 0, EnumChildren, Window?.Hwnd ?? 0, ThreadId, Handles);
 
             // The list user32 walks is terminated by a null entry, and the count covers it.
             uint Needed = (uint)Handles.Count + 1;
@@ -75,21 +70,25 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             return NTSTATUS.STATUS_SUCCESS;
         }
 
-        private static void Collect(BinaryEmulator Instance, List<ulong> Windows, bool BottomFirst, bool Recurse, ulong First, uint ThreadId, List<ulong> Handles)
+        private static void Collect(BinaryEmulator Instance, ulong ParentHwnd, bool Recurse, ulong First, uint ThreadId, List<ulong> Handles, int Depth = 0)
         {
-            for (int i = 0; i < Windows.Count; i++)
+            List<ulong> Row = new List<ulong>();
+            Instance.WinHelper.GetSessionRow(ParentHwnd, Row);
+            foreach (ulong Hwnd in Row)
             {
-                WinWindow Window = Instance.WinHelper.GetWindow(Windows[BottomFirst ? Windows.Count - 1 - i : i]);
-                if (Window == null || (First != 0 && Window.Hwnd != First))
+                if (First != 0 && Hwnd != First)
                     continue;
 
                 First = 0;
+                WinWindow Window = Instance.WinHelper.GetSessionWindow(Hwnd);
+                if (Window == null)
+                    continue;
 
                 if (ThreadId == 0 || Window.OwnerThreadId == ThreadId)
-                    Handles.Add(Window.Hwnd);
+                    Handles.Add(Hwnd);
 
-                if (Recurse && Window.Children.Count != 0)
-                    Collect(Instance, Window.Children, false, true, 0, ThreadId, Handles);
+                if (Recurse && Depth < WinSysHelper.MaxWindowNesting)
+                    Collect(Instance, Hwnd, true, 0, ThreadId, Handles, Depth + 1);
             }
         }
     }

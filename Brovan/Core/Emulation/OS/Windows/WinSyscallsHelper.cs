@@ -3690,7 +3690,10 @@ namespace Brovan.Core.Emulation.OS.Windows
         public readonly List<ulong> TopLevelWindows = new();
         private UserHandles _userHandles;
         private UserHandleTable UserHandleTable;
-        private UserHandles UserHandles => _userHandles ??= new UserHandles(UserHandleTable = UserHandleTable.Create(Emulator));
+        private UserHandles UserHandles => _userHandles ??= CreateUserHandles();
+
+        // Null without a session.
+        private SessionWindows SessionWindows;
         private const ulong UserWindowObjectSize = 0x200;
         private const ulong UserClassObjectSize = 0x100;
         private const ulong UserDesktopInfoSize = 0x48;
@@ -3862,6 +3865,9 @@ namespace Brovan.Core.Emulation.OS.Windows
         private const int IconMetricsFontOffset = 16;
 
         private const int MaxWindowAncestorDepth = 32;
+
+        // Parents that several processes write can form a circle.
+        internal const int MaxWindowNesting = 256;
 
         // user32 answers GetSysColor from the first array and GetSysColorBrush from the second.
         private const ulong UserServerInfoSystemColorOffset = 0x11D8;
@@ -6796,13 +6802,76 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (!UserHandles.IsReserved(Index))
                 return;
 
+            SessionWindows?.Remove(Index);
             UserHandles.Release(Index);
+        }
+
+        private UserHandles CreateUserHandles()
+        {
+            UserHandleTable = UserHandleTable.Create(Emulator);
+            if (UserHandleTable is { IsShared: true })
+            {
+                EnsureProcessWindowStation();
+                ulong Desktop = BinaryHelpers.FnvOffsetBasis;
+                BinaryHelpers.FnvMixBytes(ref Desktop, MemoryMarshal.AsBytes(StartupWindowStation.DefaultDesktop.ObjectId.ToUpperInvariant().AsSpan()));
+                SessionWindows = new SessionWindows(UserHandleTable, Desktop, StartupWindowStation.Interactive, FrameOf,
+                    (Block, Create) => SessionWindows.OpenRecords(GuestSession.OpenDirectory, Block, Create));
+
+                // The user started the first process of the session.
+                if (!ProcessInheritance.IsLaunched || SessionWindows.InheritsForegroundRight(OwnProcess.PPID, ParentOfSessionProcess))
+                    Win32kHelper.GiveStartForegroundRight(Emulator);
+            }
+
+            return new UserHandles(UserHandleTable);
+        }
+
+        private WindowInsets FrameOf(WinWindow Window)
+        {
+            Win32kHelper.GetFrameInsets(Emulator, Window, out int Left, out int Top, out int Right, out int Bottom);
+            return new WindowInsets(Left, Top, Right, Bottom);
+        }
+
+        private void PublishSessionWindow(WinWindow Window)
+        {
+            if (SessionWindows != null && UserHandles.TryGetIndex(Window.Hwnd, UserHandleTypeWindow, out ushort Index) && Index >= UserHandleTable.OwnEntries)
+                SessionWindows.Publish(Index, Window);
+        }
+
+        internal void PublishForegroundRight(long Until) => SessionWindows?.SetForegroundRight(Until);
+
+        private uint ParentOfSessionProcess(uint ProcessId)
+        {
+            foreach ((_, MemberProcess Member) in GetSessionMembers())
+            {
+                if (Member.ProcessId == ProcessId)
+                    return Member.ParentProcessId;
+            }
+
+            return 0;
         }
 
         // The session has seen the end of a member.
         internal void ClearEndedUserHandles() => _userHandles?.ClearEnded();
 
-        internal void CloseUserHandles() => _userHandles?.Close();
+        internal void CloseUserHandles()
+        {
+            // NT: a process that this one started just before keeps the right for 5 s.
+            const int EndedRightMilliseconds = 5000;
+
+            if (SessionWindows != null)
+            {
+                long Now = Environment.TickCount64;
+                SessionWindows.SetForegroundRight(GetForegroundWindow() != 0 || Win32kHelper.ForegroundRightUntil(Emulator) > Now ? Now + EndedRightMilliseconds : 0);
+                ForegroundWindow = 0;
+            }
+
+            _userHandles?.Close();
+
+            // The next owner of a block writes its records.
+            SessionWindows?.Dispose();
+            SessionWindows = null;
+            SessionWindows.FlushStats();
+        }
 
         public bool TryGetUserHandleIndex(ulong Handle, byte ExpectedType, out ushort Index) => UserHandles.TryGetIndex(Handle, ExpectedType, out Index);
 
@@ -9414,6 +9483,129 @@ namespace Brovan.Core.Emulation.OS.Windows
             return Window.ClientWindowAddress;
         }
 
+        private void WriteWindowLinks(WinWindow Window, ulong FirstChild, ulong Previous, ulong Next, ulong Owner)
+        {
+            Emulator._emulator.WriteMemory(Window.ClientWindowAddress + (ulong)UserWindowChildOffset, FirstChild, 8);
+            Emulator._emulator.WriteMemory(Window.ClientWindowAddress + (ulong)UserWindowNextOffset, Next, 8);
+            Emulator._emulator.WriteMemory(Window.ClientWindowAddress + (ulong)UserWindowPreviousOffset, Previous, 8);
+            Emulator._emulator.WriteMemory(Window.ClientWindowAddress + (ulong)UserWindowOwnerOffset, Owner, 8);
+        }
+
+        // The page of a window object of another process has its class and its text too.
+        private const ulong ForeignClassOffset = UserWindowObjectSize;
+        private const ulong ForeignTextOffset = 0x600;
+        private const int ForeignClassNameBytes = (int)(ForeignTextOffset - ForeignClassOffset - UserClassObjectSize);
+        private readonly Queue<WinWindow> ForeignObjects = new();
+
+        // The objects of one call link to each other, so none of them gives its page to another one.
+        private uint ForeignCall;
+        private uint ForeignPagesMoved;
+        private readonly List<ulong> RelativesRow = new();
+        private (ulong Parent, ulong Order) RelativesKey = (0, ulong.MaxValue);
+
+        // user32 asks for the object of a window it does not own, and follows the links of that object without another call.
+        internal ulong MapSessionWindow(ulong Hwnd)
+        {
+            WinWindow Window = GetSessionWindow(Hwnd);
+            if (Window?.Foreign == null)
+                return GetUserWindowClientAddress(Window);
+
+            ForeignCall++;
+            RefreshForeignParents(Window, 0);
+            if (!RefreshForeignWindowObject(Window))
+                return 0;
+
+            ulong Order = SessionWindows.Order;
+            if (Window.Foreign.Links == (Order, ForeignPagesMoved))
+                return Window.ClientWindowAddress;
+
+            List<ulong> Children = new();
+            GetSessionRow(Window.Hwnd, Children);
+            ulong FirstChild = Children.Count != 0 ? RelatedObject(Children[0]) : 0;
+
+            if (RelativesKey != (Window.ParentHwnd, Order))
+            {
+                RelativesRow.Clear();
+                GetSessionRow(Window.ParentHwnd, RelativesRow);
+                RelativesKey = (Window.ParentHwnd, Order);
+            }
+
+            int At = RelativesRow.IndexOf(Window.Hwnd);
+            ulong Previous = At > 0 ? RelatedObject(RelativesRow[At - 1]) : 0;
+            ulong Next = At >= 0 && At + 1 < RelativesRow.Count ? RelatedObject(RelativesRow[At + 1]) : 0;
+            WriteWindowLinks(Window, FirstChild, Previous, Next, RelatedObject(Window.OwnerHwnd));
+            Window.Foreign.Links = (Order, ForeignPagesMoved);
+            return Window.ClientWindowAddress;
+        }
+
+        // The outermost one first, because the place of a child is on the screen.
+        private void RefreshForeignParents(WinWindow Window, int Depth)
+        {
+            if (GetSessionWindow(Window.ParentHwnd) is not { Foreign: not null } Parent || Depth >= MaxWindowAncestorDepth)
+                return;
+
+            RefreshForeignParents(Parent, Depth + 1);
+            RefreshForeignWindowObject(Parent);
+        }
+
+        private ulong RelatedObject(ulong Hwnd)
+        {
+            WinWindow Window = GetSessionWindow(Hwnd);
+            return Window == null || (Window.Foreign != null && !RefreshForeignWindowObject(Window)) ? 0 : Window.ClientWindowAddress;
+        }
+
+        private bool RefreshForeignWindowObject(WinWindow Window)
+        {
+            ForeignWindowCopy Copy = Window.Foreign;
+            Copy.Call = ForeignCall;
+
+            WinWindow Parent = GetSessionWindow(Window.ParentHwnd);
+            ulong Shown = BinaryHelpers.FnvOffsetBasis;
+            BinaryHelpers.FnvMixNumber(ref Shown, Copy.Number);
+            BinaryHelpers.FnvMixNumber(ref Shown, Parent?.Foreign?.Shown ?? 0);
+            if (Window.ClientWindowAddress != 0 && Copy.Shown == Shown && (Parent == null || Parent.Foreign != null))
+                return true;
+
+            if (Window.ClientWindowAddress == 0)
+            {
+                ulong Address = 0;
+                for (int i = ForeignObjects.Count; i >= Settings.MemoryBudget.ForeignWindowObjects && Address == 0; i--)
+                {
+                    WinWindow Oldest = ForeignObjects.Dequeue();
+                    if (Oldest.Foreign.Call == ForeignCall)
+                    {
+                        ForeignObjects.Enqueue(Oldest);
+                        continue;
+                    }
+
+                    (Address, Oldest.ClientWindowAddress) = (Oldest.ClientWindowAddress, 0);
+                    ForeignPagesMoved++;
+                }
+
+                if (Address == 0)
+                    Address = Emulator.MapUniqueAddress(PageSize, MemoryProtection.ReadWrite);
+                if (Address == 0 || !WriteZeroMemory(Address, (uint)PageSize))
+                    return false;
+
+                Window.ClientWindowAddress = Address;
+                Window.ClientClassAddress = Address + ForeignClassOffset;
+                Window.ClientTextAddress = Address + ForeignTextOffset;
+                Window.ClientTextCapacity = (uint)(PageSize - ForeignTextOffset);
+                ForeignObjects.Enqueue(Window);
+            }
+
+            Copy.Shown = Shown;
+            Span<byte> Name = stackalloc byte[ForeignClassNameBytes];
+            Name.Clear();
+            ReadOnlySpan<byte> Ansi = ToAnsiBytes(Window.ClassName ?? string.Empty);
+            Ansi.Slice(0, Math.Min(Ansi.Length, Name.Length - 1)).CopyTo(Name);
+            ulong NameAddress = Window.ClientClassAddress + UserClassObjectSize;
+            Emulator.WriteMemory(NameAddress, Name);
+            Emulator._emulator.WriteMemory(Window.ClientClassAddress + UserClassAnsiNameOffset, NameAddress, 8);
+            RefreshUserWindowObject(Window);
+            return true;
+        }
+
         private ulong FirstChildObject(WinWindow Window)
         {
             for (int i = 0; i < Window.Children.Count; i++)
@@ -9551,6 +9743,38 @@ namespace Brovan.Core.Emulation.OS.Windows
         internal WinWindow GetWindowOrDesktop(ulong Hwnd) => IsDesktopWindow(Hwnd) ? DesktopRoot : GetWindow(Hwnd);
 
         internal WinWindow GetWindowOrSystemWindow(ulong Hwnd) => IsTaskbarWindow(Hwnd) ? TaskbarWindow : GetWindowOrDesktop(Hwnd);
+
+        // Also one of another guest process. That one is a copy, for reading.
+        internal WinWindow GetSessionWindow(ulong Hwnd) => Hwnd == 0 ? null : GetWindow(Hwnd) ?? SessionWindows?.Find(Hwnd);
+
+        internal WinWindow GetSessionOrSystemWindow(ulong Hwnd) => Hwnd == 0 ? null : GetWindowOrSystemWindow(Hwnd) ?? SessionWindows?.Find(Hwnd);
+
+        private readonly List<SessionWindowPlace> ForeignRow = new();
+
+        // The top one first. The parent 0 is the desktop.
+        internal void GetSessionRow(ulong ParentHwnd, List<ulong> Into)
+        {
+            ForeignRow.Clear();
+            SessionWindows?.AddRow(ParentHwnd, ForeignRow);
+
+            List<ulong> Own = ParentHwnd == 0 ? TopLevelWindows : GetWindow(ParentHwnd)?.Children;
+            int Foreign = 0;
+            for (int i = 0; Own != null && i < Own.Count; i++)
+            {
+                ulong Hwnd = Own[ParentHwnd == 0 ? Own.Count - 1 - i : i];
+                if (Foreign < ForeignRow.Count && WinWindows.TryGetValue(Hwnd, out WinWindow Window))
+                {
+                    SessionWindowPlace Place = new SessionWindowPlace(ParentHwnd == 0 && IsTopmost(Window), Window.Rank, (uint)Hwnd);
+                    while (Foreign < ForeignRow.Count && ForeignRow[Foreign].IsAbove(Place))
+                        Into.Add(ForeignRow[Foreign++].Hwnd);
+                }
+
+                Into.Add(Hwnd);
+            }
+
+            while (Foreign < ForeignRow.Count)
+                Into.Add(ForeignRow[Foreign++].Hwnd);
+        }
 
         // Null when the host shows no notification area to this process, or the process has no visible window station.
         internal WinWindow FindTaskbarWindow()
@@ -9694,10 +9918,8 @@ namespace Brovan.Core.Emulation.OS.Windows
             uint Style = Window.Visible ? Window.Style | Win32kHelper.WindowStyleVisible : Window.Style & ~Win32kHelper.WindowStyleVisible;
             uint ExStyleWithState = Window.ExStyle | (Window.Visible ? UserWindowStateVisible : 0u);
 
-            ulong ParentObject = 0;
-            if (Window.ParentHwnd != 0 && WinWindows.TryGetValue(Window.ParentHwnd, out WinWindow ParentWindow))
-                ParentObject = ParentWindow.ClientWindowAddress;
-
+            bool Foreign = Window.Foreign != null;
+            ulong ParentObject = GetSessionWindow(Window.ParentHwnd)?.ClientWindowAddress ?? 0;
             if (ParentObject == 0)
                 ParentObject = EnsureUserDesktopWindowObject();
 
@@ -9707,22 +9929,22 @@ namespace Brovan.Core.Emulation.OS.Windows
             Emulator._emulator.WriteMemory(Window.ClientWindowAddress + (ulong)UserWindowParentOffset, ParentObject, 8);
 
             // GetDlgItem, EnumChildWindows and the dialog tab order walk this list client-side.
-            Emulator._emulator.WriteMemory(Window.ClientWindowAddress + (ulong)UserWindowChildOffset, FirstChildObject(Window), 8);
-            GetSiblingObjects(Window, out ulong PreviousObject, out ulong NextObject);
-            Emulator._emulator.WriteMemory(Window.ClientWindowAddress + (ulong)UserWindowNextOffset, NextObject, 8);
-            Emulator._emulator.WriteMemory(Window.ClientWindowAddress + (ulong)UserWindowPreviousOffset, PreviousObject, 8);
+            if (!Foreign)
+            {
+                GetSiblingObjects(Window, out ulong PreviousObject, out ulong NextObject);
+                ulong OwnerObject = 0;
+                if (Window.OwnerHwnd != 0 && WinWindows.TryGetValue(Window.OwnerHwnd, out WinWindow OwnerWindow))
+                    OwnerObject = OwnerWindow.ClientWindowAddress;
 
-            ulong OwnerObject = 0;
-            if (Window.OwnerHwnd != 0 && WinWindows.TryGetValue(Window.OwnerHwnd, out WinWindow OwnerWindow))
-                OwnerObject = OwnerWindow.ClientWindowAddress;
+                WriteWindowLinks(Window, FirstChildObject(Window), PreviousObject, NextObject, OwnerObject);
+            }
 
-            Emulator._emulator.WriteMemory(Window.ClientWindowAddress + (ulong)UserWindowOwnerOffset, OwnerObject, 8);
             Emulator._emulator.WriteMemory(Window.ClientWindowAddress + (ulong)UserWindowBandOffset, UserWindowBandDesktop, 4);
             Emulator._emulator.WriteMemory(Window.ClientWindowAddress + (ulong)UserWindowIdOffset, (uint)Window.MenuHandle, 4);
             Emulator._emulator.WriteMemory(Window.ClientWindowAddress + UserWindowMenuOffset, Win32kMenu.GetClientAddress(Window.BarMenu), 8);
             Emulator._emulator.WriteMemory(Window.ClientWindowAddress + UserWindowSystemMenuOffset, Win32kMenu.GetClientAddress(Window.SystemMenu), 8);
             Emulator._emulator.WriteMemory(Window.ClientWindowAddress + (ulong)UserWindowThreadIdOffset, Window.OwnerThreadId, 4);
-            Emulator._emulator.WriteMemory(Window.ClientWindowAddress + (ulong)UserWindowProcessIdOffset, PID, 4);
+            Emulator._emulator.WriteMemory(Window.ClientWindowAddress + (ulong)UserWindowProcessIdOffset, Window.OtherProcessId ?? PID, 4);
 
             PublishWindowRects(Window, 0);
             Emulator._emulator.WriteMemory(Window.ClientWindowAddress + UserWindowRegionOffset, Window.ShapeRegion, 8);
@@ -9795,6 +10017,9 @@ namespace Brovan.Core.Emulation.OS.Windows
         // Both are in screen coordinates, so a move updates the descendants too.
         private void PublishWindowRects(WinWindow Window, int Depth)
         {
+            if (Depth == 0)
+                PublishSessionWindow(Window);
+
             ulong Address = Window.ClientWindowAddress;
             if (Address == 0)
                 return;
@@ -10367,6 +10592,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 if (!NewParent.Children.Contains(Window.Hwnd))
                     NewParent.Children.Insert(0, Window.Hwnd);
 
+                PlaceChild(NewParent, Window, WindowPlacing.Top);
                 RefreshWindowFamily(NewParent);
 
                 MaterializeUserWindow(Window);
@@ -10474,13 +10700,16 @@ namespace Brovan.Core.Emulation.OS.Windows
             Siblings.RemoveAt(Previous);
 
             int Index;
+            WindowPlacing Placing = WindowPlacing.Below;
             if (InsertAfter == HWND_BOTTOM)
             {
                 Index = Siblings.Count;
+                Placing = WindowPlacing.Bottom;
             }
             else if (InsertAfter == HWND_TOP)
             {
                 Index = 0;
+                Placing = WindowPlacing.Top;
             }
             else
             {
@@ -10489,6 +10718,8 @@ namespace Brovan.Core.Emulation.OS.Windows
             }
 
             Siblings.Insert(Index, Hwnd);
+            if (Index != Previous || Placing != WindowPlacing.Below)
+                PlaceChild(Parent, Window, Placing);
             if (Index == Previous)
                 return false;
 
@@ -10505,6 +10736,10 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return false;
 
             uint ExStyle = Window.ExStyle;
+            WindowPlacing Placing = WindowPlacing.Top;
+            long? Ceiling = null;
+            Moved.Clear();
+            Moved.Add(Window);
 
             if (Special == HWND_TOPMOST)
             {
@@ -10518,13 +10753,19 @@ namespace Brovan.Core.Emulation.OS.Windows
                     Window.ExStyle &= ~Win32kHelper.WindowExStyleTopmost;
                     MoveToTopOfBand(Window);
                 }
+                else
+                {
+                    Moved.Clear();
+                    Placing = WindowPlacing.Above;
+                }
             }
             else if (InsertAfter == HWND_TOP)
             {
-                MoveToTopOfBand(Window);
+                Placing = RaiseInBand(Window, false, out Ceiling);
             }
             else if (InsertAfter == HWND_BOTTOM)
             {
+                Placing = WindowPlacing.Bottom;
                 Window.ExStyle &= ~Win32kHelper.WindowExStyleTopmost;
                 TopLevelWindows.RemoveAt(Previous);
                 TopLevelWindows.Insert(0, Window.Hwnd);
@@ -10534,12 +10775,16 @@ namespace Brovan.Core.Emulation.OS.Windows
                 TopLevelWindows.RemoveAt(Previous);
                 int Anchor = TopLevelWindows.IndexOf(InsertAfter);
                 int Index = Anchor < 0 ? Previous : Anchor;
+                Placing = Anchor < 0 ? WindowPlacing.Above : WindowPlacing.Below;
+                if (Anchor < 0)
+                    Moved.Clear();
                 int BandStart = LowestTopmostIndex();
                 Index = IsTopmost(Window) ? Math.Max(Index, BandStart) : Math.Min(Index, BandStart);
                 TopLevelWindows.Insert(Index, Window.Hwnd);
             }
 
             LiftOwnedWindows(Window, 0);
+            PlaceMoved(Placing, Ceiling);
             RelinkTopLevelWindows();
 
             if (Window.ExStyle != ExStyle)
@@ -10569,6 +10814,119 @@ namespace Brovan.Core.Emulation.OS.Windows
             TopLevelWindows.Insert(IsTopmost(Window) ? TopLevelWindows.Count : LowestTopmostIndex(), Window.Hwnd);
         }
 
+        // NT: CalcForegroundInsertAfter. A thread without the right to the foreground does not come over the program that has it. Its window goes above the
+        // highest visible one it has, or behind those of the foreground thread.
+        private WindowPlacing RaiseInBand(WinWindow Window, bool TakesForeground, out long? Ceiling)
+        {
+            Ceiling = null;
+            ulong Foreground = TakesForeground || SessionWindows == null || IsTopmost(Window) ? 0 : SessionWindows.Foreground;
+            if (Foreground == 0 || Win32kHelper.MayTakeForeground(Emulator))
+            {
+                MoveToTopOfBand(Window);
+                return WindowPlacing.Top;
+            }
+
+            WinWindow Highest = null;
+            for (int i = LowestTopmostIndex() - 1; i >= 0 && Highest == null; i--)
+            {
+                if (WinWindows.TryGetValue(TopLevelWindows[i], out WinWindow Other) && Other.Visible && !Other.Destroyed && (Other != Window || Window.Linked))
+                    Highest = Other;
+            }
+
+            if (Highest != null && IsOwnedBy(Highest, Window))
+            {
+                Moved.Clear();
+                return WindowPlacing.Above;
+            }
+
+            TopLevelWindows.Remove(Window.Hwnd);
+            if (Highest != null)
+            {
+                TopLevelWindows.Insert(TopLevelWindows.IndexOf(Highest.Hwnd) + 1, Window.Hwnd);
+                return WindowPlacing.Above;
+            }
+
+            int Index = LowestTopmostIndex();
+            Ceiling = SessionWindows.RankBehindForeground(Foreground);
+            while (Ceiling != null && Index > 0 && WinWindows.TryGetValue(TopLevelWindows[Index - 1], out WinWindow Hidden) && Hidden.Rank > Ceiling)
+                Index--;
+
+            TopLevelWindows.Insert(Index, Window.Hwnd);
+            return Ceiling == null ? WindowPlacing.Top : WindowPlacing.Below;
+        }
+
+        private bool IsOwnedBy(WinWindow Window, WinWindow Owner)
+        {
+            for (int Depth = 0; Window != null && Depth < MaxWindowAncestorDepth; Depth++)
+            {
+                if (Window == Owner)
+                    return true;
+
+                Window = GetWindow(Window.OwnerHwnd);
+            }
+
+            return false;
+        }
+
+        private readonly HashSet<WinWindow> Moved = new();
+        private readonly List<WinWindow> PlacedRow = new();
+
+        private void PlaceMoved(WindowPlacing Placing, long? Ceiling = null)
+        {
+            if (SessionWindows == null || Moved.Count == 0)
+                return;
+
+            PlaceMoved(false, Placing, Ceiling);
+            PlaceMoved(true, Ceiling == null ? Placing : WindowPlacing.Top, null);
+        }
+
+        private void PlaceMoved(bool Topmost, WindowPlacing Placing, long? Ceiling)
+        {
+            PlacedRow.Clear();
+            for (int i = TopLevelWindows.Count - 1; i >= 0; i--)
+            {
+                if (WinWindows.TryGetValue(TopLevelWindows[i], out WinWindow Window) && IsTopmost(Window) == Topmost)
+                    PlacedRow.Add(Window);
+            }
+
+            // The lowest first, because each group that goes to the top comes above the one before.
+            for (int End = PlacedRow.Count; End > 0; End--)
+            {
+                int First = End;
+                while (First > 0 && Moved.Contains(PlacedRow[First - 1]))
+                    First--;
+
+                if (First == End)
+                    continue;
+
+                PlaceRow(First, End - First, Placing, Ceiling);
+                End = First + 1;
+            }
+        }
+
+        private void PlaceChild(WinWindow Parent, WinWindow Window, WindowPlacing Placing)
+        {
+            if (SessionWindows == null)
+                return;
+
+            PlacedRow.Clear();
+            foreach (ulong Hwnd in Parent.Children)
+            {
+                if (WinWindows.TryGetValue(Hwnd, out WinWindow Child))
+                    PlacedRow.Add(Child);
+            }
+
+            int At = PlacedRow.IndexOf(Window);
+            if (At >= 0)
+                PlaceRow(At, 1, Placing, null);
+        }
+
+        private void PlaceRow(int First, int Count, WindowPlacing Placing, long? Ceiling)
+        {
+            foreach (WinWindow Window in CollectionsMarshal.AsSpan(PlacedRow)[SessionWindows.PlaceAt(PlacedRow, First, Count, Placing, Ceiling)])
+                PublishSessionWindow(Window);
+        }
+
         private void LiftOwnedWindows(WinWindow Owner, int Depth)
         {
             if (Depth >= MaxWindowAncestorDepth || !TopLevelWindows.Contains(Owner.Hwnd))
@@ -10595,19 +10953,26 @@ namespace Brovan.Core.Emulation.OS.Windows
                 TopLevelWindows.Insert(Above++, Window.Hwnd);
 
             foreach (WinWindow Window in Owned)
+            {
+                Moved.Add(Window);
                 LiftOwnedWindows(Window, Depth + 1);
+            }
         }
 
         public void LinkTopLevelWindow(WinWindow Window)
         {
             if (!TopLevelWindows.Contains(Window.Hwnd))
             {
-                TopLevelWindows.Insert(IsTopmost(Window) ? TopLevelWindows.Count : LowestTopmostIndex(), Window.Hwnd);
+                TopLevelWindows.Add(Window.Hwnd);
+                Moved.Clear();
+                Moved.Add(Window);
+                WindowPlacing Placing = RaiseInBand(Window, false, out long? Ceiling);
+                PlaceMoved(Placing, Ceiling);
                 RelinkTopLevelWindows();
             }
         }
 
-        public void RaiseActivatedWindow(WinWindow Window)
+        public void RaiseActivatedWindow(WinWindow Window, bool TakesForeground)
         {
             WinWindow Root = Window;
             for (int Depth = 0; Root.OwnerHwnd != 0 && Depth < MaxWindowAncestorDepth; Depth++)
@@ -10618,16 +10983,24 @@ namespace Brovan.Core.Emulation.OS.Windows
                 Root = Owner;
             }
 
-            MoveToTopOfBand(Root);
-            LiftOwnedWindows(Root, 0);
-
+            RaiseGroup(Root, TakesForeground);
             if (Root != Window)
-            {
-                MoveToTopOfBand(Window);
-                LiftOwnedWindows(Window, 0);
-            }
+                RaiseGroup(Window, TakesForeground);
 
             RelinkTopLevelWindows();
+        }
+
+        private void RaiseGroup(WinWindow Window, bool TakesForeground)
+        {
+            // A window that is not linked yet has no place.
+            if (!TopLevelWindows.Contains(Window.Hwnd))
+                return;
+
+            Moved.Clear();
+            Moved.Add(Window);
+            WindowPlacing Placing = RaiseInBand(Window, TakesForeground, out long? Ceiling);
+            LiftOwnedWindows(Window, 0);
+            PlaceMoved(Placing, Ceiling);
         }
 
         // GetWindow walks these links in the client window objects without a syscall.
@@ -10654,7 +11027,21 @@ namespace Brovan.Core.Emulation.OS.Windows
                 Emulator._emulator.WriteMemory(UserDesktopWindowAddress + (ulong)UserWindowChildOffset, 0UL, 8);
         }
 
-        public ulong ForegroundWindow;
+        private ulong OwnForegroundWindow;
+
+        public ulong ForegroundWindow
+        {
+            get => OwnForegroundWindow;
+            set
+            {
+                ulong Old = OwnForegroundWindow;
+                OwnForegroundWindow = value;
+                SessionWindows?.SetForeground(Old, value, HostFocusTick != 0 ? HostFocusTick : Environment.TickCount64);
+            }
+        }
+
+        // When the host gave the focus that is being applied, or 0.
+        internal long HostFocusTick;
 
         public ulong GetForegroundWindow()
         {
@@ -10662,14 +11049,20 @@ namespace Brovan.Core.Emulation.OS.Windows
             return Hwnd != 0 && WinWindows.TryGetValue(Hwnd, out WinWindow Window) && !Window.Destroyed ? Hwnd : 0;
         }
 
+        internal bool OtherGuestHasForeground => SessionWindows != null && SessionWindows.Foreground != 0;
+
         internal bool TaskbarHasForeground => GetForegroundWindow() == 0 && TaskbarWindow != null;
 
-        // NT answers with the window of whichever program has the foreground. The taskbar stands for every other program.
+        // NT answers with the window of whichever program has the foreground. The taskbar stands for every program of the host.
         internal ulong GetDesktopForegroundWindow()
         {
-            ulong Hwnd = GetForegroundWindow();
-            return Hwnd != 0 ? Hwnd : (TaskbarWindow ?? FindTaskbarWindow())?.Hwnd ?? 0;
+            ulong Hwnd = SessionWindows?.Foreground ?? 0;
+            if (Hwnd == 0)
+                Hwnd = GetForegroundWindow();
+            return Hwnd != 0 ? Hwnd : TaskbarStandIn;
         }
+
+        private ulong TaskbarStandIn => (TaskbarWindow ?? FindTaskbarWindow())?.Hwnd ?? 0;
 
         public WinWindow GetForegroundOrTopVisibleWindow() => GetWindow(GetForegroundWindow()) ?? GetWindow(GetTopVisibleWindow());
 
@@ -10786,6 +11179,12 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         private ulong PublishedForeground = ulong.MaxValue;
 
+        internal void HearForegroundWindow()
+        {
+            if (SessionWindows != null)
+                Win32kHelper.HearSessionForeground(Emulator, SessionWindows.Foreground != 0);
+        }
+
         public void PublishForegroundWindow()
         {
             ulong ServerInfo = EnsureUserServerInfo();
@@ -10796,8 +11195,9 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (Foreground == PublishedForeground)
                 return;
 
+            // user32 gives no window whose entry has another desktop, and that is each one of another process.
             PublishedForeground = Foreground;
-            Emulator._emulator.WriteMemory(ServerInfo + (ulong)Offset, GetDesktopForegroundWindow(), 8);
+            Emulator._emulator.WriteMemory(ServerInfo + (ulong)Offset, Foreground != 0 ? Foreground : TaskbarStandIn, 8);
         }
 
         // Host geometry and host input belong to this window, not always the foreground one.
@@ -11223,6 +11623,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 if (!Parent.Children.Contains(Window.Hwnd))
                     Parent.Children.Add(Window.Hwnd);
 
+                PlaceChild(Parent, Window, WindowPlacing.Bottom);
                 RefreshWindowFamily(Parent);
                 return;
             }
@@ -11239,13 +11640,13 @@ namespace Brovan.Core.Emulation.OS.Windows
         {
             Deferred = false;
 
-            if (Hwnd == Win32kMessageOnlyParent.HwndMessage || !WinWindows.TryGetValue(Hwnd, out WinWindow Window))
+            if (Hwnd == Win32kMessageOnlyParent.HwndMessage || GetSessionWindow(Hwnd) is not { } Window)
             {
                 Emulator.SetLastWinError(Win32kHelper.ERROR_INVALID_WINDOW_HANDLE);
                 return false;
             }
 
-            if (!OwnedByCurrentThread(Window))
+            if (Window.Foreign != null || !OwnedByCurrentThread(Window))
             {
                 Emulator.SetLastWinError(Win32kHelper.ERROR_ACCESS_DENIED);
                 return false;
@@ -11517,6 +11918,8 @@ namespace Brovan.Core.Emulation.OS.Windows
         {
             WindowLayoutGeneration++;
             WindowClips.Remove(Window.Hwnd);
+            Window.Linked = false;
+            PublishSessionWindow(Window);
 
             if (Window.ParentHwnd != 0 && WinWindows.TryGetValue(Window.ParentHwnd, out WinWindow Parent))
             {
