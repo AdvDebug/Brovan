@@ -12,7 +12,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         // Runs under KernelLock, in the pusher.
         internal static bool MayPush(BinaryEmulator Instance, ulong Handle, IHandleObject Object)
         {
-            string Reason = SharedPublication.RefusalOf(Object)
+            string Reason = (Object is WaitableHandleObject { IsNamed: true } ? "has a name" : SharedPublication.RefusalOf(Object))
                 ?? (SharedObjectHome.Disabled || GuestSession.OwnSlot < 0 ? "has no session to share it in" : null);
             if (Reason == null)
                 return true;
@@ -38,15 +38,17 @@ namespace Brovan.Core.Emulation.OS.Windows
         internal static WinSemaphore AdoptSemaphore(WinSysHelper Helper, int Maximum, SharedEventKey Key)
             => FindHeld<WinSemaphore>(Helper, Key) ?? NewSemaphore(Helper, Maximum, Key);
 
-        internal static WinSemaphore NewSemaphore(WinSysHelper Helper, int Maximum, SharedEventKey Key)
-            => new WinSemaphore { Name = Helper.GenerateAnonymousObjectName("Semaphore_"), MaximumCount = Maximum, Shared = Key };
+        private static string NameOf(WinSysHelper Helper, string Name, string Prefix) => string.IsNullOrEmpty(Name) ? Helper.GenerateAnonymousObjectName(Prefix) : Name;
+
+        internal static WinSemaphore NewSemaphore(WinSysHelper Helper, int Maximum, SharedEventKey Key, string Name = null)
+            => new WinSemaphore { Name = NameOf(Helper, Name, "Semaphore_"), MaximumCount = Maximum, Shared = Key };
 
         internal static WinEvent Adopt(WinSysHelper Helper, uint EventType, SharedEventKey Key)
             => FindHeld<WinEvent>(Helper, Key) ?? NewEvent(Helper, EventType, Key);
 
-        internal static WinEvent NewEvent(WinSysHelper Helper, uint EventType, SharedEventKey Key)
+        internal static WinEvent NewEvent(WinSysHelper Helper, uint EventType, SharedEventKey Key, string Name = null)
         {
-            WinEvent Proxy = new WinEvent { Name = Helper.GenerateAnonymousObjectName("Event_"), EventType = EventType };
+            WinEvent Proxy = new WinEvent { Name = NameOf(Helper, Name, "Event_"), EventType = EventType };
             Proxy.TryShare(Key, out _);
             return Proxy;
         }
@@ -64,8 +66,8 @@ namespace Brovan.Core.Emulation.OS.Windows
             return NewMutex(Helper, Key);
         }
 
-        internal static WinSharedMutex NewMutex(WinSysHelper Helper, SharedEventKey Key)
-            => new WinSharedMutex { Name = Helper.GenerateAnonymousObjectName("Mutant_"), RecordId = Key.RecordId, RecordGeneration = Key.RecordGeneration, TableEpoch = Key.TableEpoch };
+        internal static WinSharedMutex NewMutex(WinSysHelper Helper, SharedEventKey Key, string Name = null)
+            => new WinSharedMutex { Name = NameOf(Helper, Name, "Mutant_"), RecordId = Key.RecordId, RecordGeneration = Key.RecordGeneration, TableEpoch = Key.TableEpoch };
 
         /// <summary>
         /// The redeems of a proxy that this process did not hold when its first pushed handle arrived. One hold keeps the

@@ -194,6 +194,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             Writer.Write(Key.RecordGeneration);
             Writer.Write(Key.TableEpoch);
             Writer.Write(Ticket);
+            Writer.Write(((WaitableHandleObject)Entry.Object).IsNamed ? Entry.Object.ObjectId : string.Empty);
         }
 
         // Only a launch record carries this kind, because the exit cell it names lives as long as the launch.
@@ -382,11 +383,12 @@ namespace Brovan.Core.Emulation.OS.Windows
                     uint EventType = Reader.ReadUInt32();
                     SharedEventKey Key = new SharedEventKey(Reader.ReadInt32(), Reader.ReadUInt32(), Reader.ReadUInt64());
                     ulong Ticket = Reader.ReadUInt64();
+                    string Name = Reader.ReadString();
                     if (EventType > 1 || Ticket == 0)
                         throw new FormatException("a shared event with an unknown type or no ticket");
 
                     if (Placement == Placement.AtRecordValue)
-                        return SharedLaunch.Adopt(Key, Ticket, Handle, () => SharedPush.NewEvent(Helper, EventType, Key));
+                        return SharedLaunch.Adopt(Key, Ticket, Handle, Name, () => SharedPush.NewEvent(Helper, EventType, Key, Name));
 
                     PushedTicket = Ticket;
                     return SharedPush.Adopt(Helper, EventType, Key);
@@ -396,11 +398,12 @@ namespace Brovan.Core.Emulation.OS.Windows
                 {
                     SharedEventKey Key = new SharedEventKey(Reader.ReadInt32(), Reader.ReadUInt32(), Reader.ReadUInt64());
                     ulong Ticket = Reader.ReadUInt64();
+                    string Name = Reader.ReadString();
                     if (Ticket == 0)
                         throw new FormatException("a shared mutex with no ticket");
 
                     if (Placement == Placement.AtRecordValue)
-                        return SharedLaunch.Adopt(Key, Ticket, Handle, () => SharedPush.NewMutex(Helper, Key));
+                        return SharedLaunch.Adopt(Key, Ticket, Handle, Name, () => SharedPush.NewMutex(Helper, Key, Name));
 
                     PushedTicket = Ticket;
                     return SharedPush.AdoptMutex(Helper, Key);
@@ -411,11 +414,12 @@ namespace Brovan.Core.Emulation.OS.Windows
                     int Maximum = Reader.ReadInt32();
                     SharedEventKey Key = new SharedEventKey(Reader.ReadInt32(), Reader.ReadUInt32(), Reader.ReadUInt64());
                     ulong Ticket = Reader.ReadUInt64();
+                    string Name = Reader.ReadString();
                     if (Maximum <= 0 || Ticket == 0)
                         throw new FormatException("a shared semaphore with no maximum or no ticket");
 
                     if (Placement == Placement.AtRecordValue)
-                        return SharedLaunch.Adopt(Key, Ticket, Handle, () => SharedPush.NewSemaphore(Helper, Maximum, Key));
+                        return SharedLaunch.Adopt(Key, Ticket, Handle, Name, () => SharedPush.NewSemaphore(Helper, Maximum, Key, Name));
 
                     PushedTicket = Ticket;
                     return SharedPush.AdoptSemaphore(Helper, Maximum, Key);

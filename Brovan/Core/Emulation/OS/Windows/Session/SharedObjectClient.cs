@@ -1553,6 +1553,13 @@ namespace Brovan.Core.Emulation.OS.Windows
             return Proxy;
         }
 
+        internal static void TakeName(BinaryEmulator Instance, IHandleObject Proxy)
+        {
+            Instance.WinHelper.AddNamedObject(Proxy);
+            if (Proxy is not WinSharedMutex)
+                NamedProxies.Add(Proxy);
+        }
+
         private static WinObjectDirectory DirectoryProxy(BinaryEmulator Instance, string Name, SharedEventKey Key)
         {
             WinObjectDirectory? Proxy = FindNamedProxy<WinObjectDirectory>(Key);

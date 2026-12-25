@@ -78,7 +78,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         // Null when the object can go to the home.
         internal static string RefusalOf(IHandleObject Object)
-            => Object is WaitableHandleObject { IsNamed: true } ? "has a name"
+            => Object is WaitableHandleObject { IsNamed: true } && !SharedObjectClient.TryGetKey(Object, out _) ? "has a name that only this process knows"
                 : Object is WinEvent { IsShared: false, EverUsedLocally: true } ? "was used in this process"
                 : null;
 

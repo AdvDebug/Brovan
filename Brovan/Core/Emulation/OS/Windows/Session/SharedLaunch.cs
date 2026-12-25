@@ -8,6 +8,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         private sealed class Inherited
         {
             internal IHandleObject Object;
+            internal bool IsNamed;
             internal SharedEventKey Key;
             internal ulong Ticket;
             internal readonly List<ulong> Handles = new List<ulong>();
@@ -53,7 +54,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             RemoteCalls.Post(Instance, new SharedObjectCall(SessionOperation.ObjectEndTickets, SpawnToken, Ticket, Input, 0, SharedObjectClient.Ignore));
         }
 
-        internal static IHandleObject Adopt(SharedEventKey Key, ulong Ticket, ulong Handle, Func<IHandleObject> Make)
+        internal static IHandleObject Adopt(SharedEventKey Key, ulong Ticket, ulong Handle, string Name, Func<IHandleObject> Make)
         {
             foreach (Inherited Each in Arrived)
             {
@@ -70,7 +71,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return null;
             }
 
-            Inherited Added = new Inherited { Object = Make(), Key = Key, Ticket = Ticket };
+            Inherited Added = new Inherited { Object = Make(), IsNamed = Name.Length != 0, Key = Key, Ticket = Ticket };
             Added.Handles.Add(Handle);
             Arrived.Add(Added);
             return Added.Object;
@@ -108,6 +109,8 @@ namespace Brovan.Core.Emulation.OS.Windows
                 {
                     if (Each.Object is WinSharedMutex Mutex)
                         Instance.WinHelper.WinMutexes.Add(Mutex);
+                    if (Each.IsNamed)
+                        SharedObjectClient.TakeName(Instance, Each.Object);
                     continue;
                 }
 
