@@ -287,11 +287,13 @@ namespace Brovan.Core.Emulation.OS.Windows
             byte[] Record = Array.Empty<byte>();
             WinEvent Event = SourceObject as WinEvent;
             WinMutex Mutex = SourceObject as WinMutex;
+            WinSemaphore Semaphore = SourceObject as WinSemaphore;
             HandleEntry Entry = new HandleEntry { Object = SourceObject, Permissions = Access, Flags = Attributes };
             if (Target.HasExited)
                 Refused = HandleDelivery.Exited;
             else if (Event != null ? !SharedPush.MayPush(Instance, SourceHandle, Event)
                 : Mutex != null ? !SharedPush.MayPush(Instance, SourceHandle, Mutex)
+                : Semaphore != null ? !SharedPush.MayPush(Instance, SourceHandle, Semaphore)
                 : !HandleTransfer.TryWriteRecord(Instance, SourceHandle, Entry, out Record))
                 Refused = NTSTATUS.STATUS_NOT_SUPPORTED;
 
@@ -308,14 +310,15 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (CloseSource)
                 CloseSourceHandle(Instance, SourceHandle);
 
-            if (Event == null && Mutex == null)
+            if (Event == null && Mutex == null && Semaphore == null)
                 return RemoteCalls.Start(Instance, new HandleDelivery(Target, Record, TargetHandlePtr, Held, null));
 
             // The record names a ticket of the home, so the call runs again when the ticket is here.
             SharedPublication Publication = Event != null
                 ? SharedPublication.BeginPush(Instance, Event, Target.Incarnation, Held)
-                : SharedPublication.BeginPush(Instance, Mutex, Target.Incarnation, Held);
-            Publication.Resume = Ticketed => DeliverShared(Instance, Target, SourceHandle, Entry, Event, TargetHandlePtr, Ticketed);
+                : Mutex != null ? SharedPublication.BeginPush(Instance, Mutex, Target.Incarnation, Held)
+                : SharedPublication.BeginPush(Instance, Semaphore, Target.Incarnation, Held);
+            Publication.Resume = Ticketed => DeliverShared(Instance, Target, SourceHandle, Entry, TargetHandlePtr, Ticketed);
             if (Instance.WinHelper.TryRetrySyscallWhenDone(Publication.Done))
                 return NTSTATUS.STATUS_PENDING;
 
@@ -323,17 +326,22 @@ namespace Brovan.Core.Emulation.OS.Windows
             return NTSTATUS.STATUS_UNSUCCESSFUL;
         }
 
-        // Event is null for a mutex, whose proxy the publication keeps.
-        private static NTSTATUS DeliverShared(BinaryEmulator Instance, RemoteGuestProcess Target, ulong SourceHandle, HandleEntry Entry, WinEvent Event,
-            ulong TargetHandlePtr, SharedPublication Publication)
+        private static NTSTATUS DeliverShared(BinaryEmulator Instance, RemoteGuestProcess Target, ulong SourceHandle, HandleEntry Entry, ulong TargetHandlePtr,
+            SharedPublication Publication)
         {
             SharedEventKey Key;
             ulong Ticket;
-            if (Event != null ? !Publication.TryGetTicket(Event, out Key, out Ticket) : !Publication.TryGetMutexTicket(out Key, out Ticket))
+            bool Issued = Entry.Object switch
+            {
+                WinEvent Event => Publication.TryGetTicket(Event, out Key, out Ticket),
+                WinSemaphore => Publication.TryGetSemaphoreTicket(out Key, out Ticket),
+                _ => Publication.TryGetMutexTicket(out Key, out Ticket),
+            };
+            if (!Issued)
             {
                 Publication.End(Instance);
                 if ((Instance.Settings.Flags & LogFlags.Issues) != 0)
-                    Instance.TriggerEventMessage($"[-] {(Event != null ? "Event" : "Mutex")} handle 0x{SourceHandle:X} {Publication.Failure}, so it cannot pass to another process.", LogFlags.Issues);
+                    Instance.TriggerEventMessage($"[-] {(Entry.Object is WinEvent ? "Event" : Entry.Object is WinSemaphore ? "Semaphore" : "Mutex")} handle 0x{SourceHandle:X} {Publication.Failure}, so it cannot pass to another process.", LogFlags.Issues);
                 return NTSTATUS.STATUS_NOT_SUPPORTED;
             }
 
@@ -343,9 +351,12 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return HandleDelivery.Exited;
             }
 
-            byte[] Record = Event != null
-                ? HandleTransfer.WriteSharedEventRecord(SourceHandle, Entry, Event, Key, Ticket)
-                : HandleTransfer.WriteSharedMutexRecord(SourceHandle, Entry, Key, Ticket);
+            byte[] Record = Entry.Object switch
+            {
+                WinEvent Event => HandleTransfer.WriteSharedEventRecord(SourceHandle, Entry, Event, Key, Ticket),
+                WinSemaphore Semaphore => HandleTransfer.WriteSharedSemaphoreRecord(SourceHandle, Entry, Semaphore, Key, Ticket),
+                _ => HandleTransfer.WriteSharedMutexRecord(SourceHandle, Entry, Key, Ticket),
+            };
             return RemoteCalls.Start(Instance, new HandleDelivery(Target, Record, TargetHandlePtr, Publication.TakeHold(), Publication));
         }
 
@@ -356,7 +367,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             private readonly ulong TargetHandlePtr;
             private readonly HeldHandle Held;
 
-            // The ticket of a pushed event or mutex, which ends here when the target did not take the handle and is left to the
+            // The ticket of a pushed event, mutex or semaphore, which ends here when the target did not take the handle and is left to the
             // target when it did.
             private readonly SharedPublication Ticketed;
 

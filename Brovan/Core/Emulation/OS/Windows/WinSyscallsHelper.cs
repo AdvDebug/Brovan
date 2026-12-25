@@ -14508,7 +14508,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         // can become shared after this answer, so a close that used the answer reads IsShared again after its removal.
         internal static CloseTail ClassifyClose(IHandleObject Object) => Object switch
         {
-            WinEvent { IsNamed: false, IsShared: false } or WinSemaphore { IsNamed: false } => CloseTail.None,
+            WinEvent { IsNamed: false, IsShared: false } or WinSemaphore { IsNamed: false, IsShared: false } => CloseTail.None,
             _ => CloseTail.KernelLock,
         };
 
@@ -14705,7 +14705,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                     break;
 
                 case WinSemaphore { IsShared: true } Semaphore:
-                    SharedObjectClient.ClosedNamed(Emulator, Semaphore);
+                    SharedObjectClient.Closed(Emulator, Semaphore);
                     break;
 
                 case WinPort Port:

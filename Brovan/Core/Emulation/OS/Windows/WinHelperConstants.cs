@@ -3099,11 +3099,40 @@ namespace Brovan.Core.Emulation.OS.Windows
             CurrentCount = (int)Math.Min((long)Count + ReleaseCount, MaximumCount - ReservedCount);
         }
 
-        // The record at the home that keeps the count of a named semaphore of the session. Set before the first handle and
-        // never cleared. Null for a semaphore that this process alone decides.
-        internal SharedEventKey Shared;
+        // The record at the home that keeps the count. Set before the first handle for a named semaphore of the session and by
+        // the first push for one with no name, under the state lock, and never cleared.
+        private volatile SharedEventKey _shared;
 
-        internal bool IsShared => Shared != null;
+        internal SharedEventKey Shared { get => _shared; init => _shared = value; }
+
+        internal bool IsShared => _shared != null;
+
+        // Set for work that releases the semaphore or waits on it here and cannot follow it to the home. Never cleared.
+        private bool _staysLocal;
+
+        /// <returns>False for a shared semaphore.</returns>
+        internal bool TryKeepLocal()
+        {
+            using RankedLock.Scope StateScope = EnterStateScope();
+            if (_shared != null)
+                return false;
+
+            _staysLocal = true;
+            return true;
+        }
+
+        /// <returns>False while a wait or a wait packet of this process names the semaphore. Moved is the count that the home has to get.</returns>
+        internal bool TryShare(BinaryEmulator Instance, SharedEventKey Key, out int Moved)
+        {
+            using RankedLock.Scope StateScope = EnterStateScope();
+            Moved = Count;
+            if (_shared != null || _staysLocal || ReservedCount != 0 || TargetedBy is { Count: > 0 } || Instance.IsNamedByWait(this))
+                return false;
+
+            _shared = Key;
+            CurrentCount = 0;
+            return true;
+        }
 
         // The home decides every wait on a shared semaphore, so it is never signalled here.
         internal override bool IsSignaledFor(BinaryEmulator Instance, EmulatedThread Thread) => Count > 0 && Shared == null;

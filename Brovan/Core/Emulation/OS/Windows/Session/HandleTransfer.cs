@@ -15,6 +15,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         private const byte KindSharedEvent = 8;
         private const byte KindProcess = 9;
         private const byte KindSharedMutex = 10;
+        private const byte KindSharedSemaphore = 11;
 
         private const uint SecImage = 0x01000000;
 
@@ -180,13 +181,21 @@ namespace Brovan.Core.Emulation.OS.Windows
             Writer.Write(Ticket);
         }
 
-        // Only a pushed record carries this kind. Its ticket names the target member.
+        // Only a pushed record carries these kinds. Its ticket names the target member.
         internal static byte[] WriteSharedMutexRecord(ulong Handle, HandleEntry Entry, SharedEventKey Key, ulong Ticket)
+            => WriteSharedRecord(Handle, Entry, KindSharedMutex, Key, Ticket);
+
+        internal static byte[] WriteSharedSemaphoreRecord(ulong Handle, HandleEntry Entry, WinSemaphore Semaphore, SharedEventKey Key, ulong Ticket)
+            => WriteSharedRecord(Handle, Entry, KindSharedSemaphore, Key, Ticket, Semaphore.MaximumCount);
+
+        private static byte[] WriteSharedRecord(ulong Handle, HandleEntry Entry, byte Kind, SharedEventKey Key, ulong Ticket, int? Maximum = null)
         {
             using MemoryStream Buffer = new MemoryStream();
             using (BinaryWriter Writer = new BinaryWriter(Buffer, Encoding.UTF8, true))
             {
-                WriteHeader(Writer, Handle, Entry, KindSharedMutex);
+                WriteHeader(Writer, Handle, Entry, Kind);
+                if (Maximum != null)
+                    Writer.Write(Maximum.Value);
                 Writer.Write(Key.RecordId);
                 Writer.Write(Key.RecordGeneration);
                 Writer.Write(Key.TableEpoch);
@@ -401,6 +410,18 @@ namespace Brovan.Core.Emulation.OS.Windows
 
                     PushedTicket = Ticket;
                     return SharedPush.AdoptMutex(Helper, Key);
+                }
+
+                case KindSharedSemaphore:
+                {
+                    int Maximum = Reader.ReadInt32();
+                    SharedEventKey Key = new SharedEventKey(Reader.ReadInt32(), Reader.ReadUInt32(), Reader.ReadUInt64());
+                    ulong Ticket = Reader.ReadUInt64();
+                    if (Maximum <= 0 || Ticket == 0 || Placement == Placement.AtRecordValue)
+                        throw new FormatException("a shared semaphore in a launch record, with no maximum or with no ticket");
+
+                    PushedTicket = Ticket;
+                    return SharedPush.AdoptSemaphore(Helper, Maximum, Key);
                 }
 
                 case KindProcess:

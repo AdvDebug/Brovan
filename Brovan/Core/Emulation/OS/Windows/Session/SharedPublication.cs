@@ -4,8 +4,8 @@ using Brovan.Core.Helpers;
 namespace Brovan.Core.Emulation.OS.Windows
 {
     /// <summary>
-    /// The events that one launch shares, or the event or mutex that one push shares, and the tickets that carry them to
-    /// the recipient.
+    /// The events that one launch shares, or the event, mutex or semaphore that one push shares, and the tickets that carry
+    /// them to the recipient.
     /// </summary>
     internal sealed class SharedPublication : IAbandonableWork
     {
@@ -29,6 +29,9 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         // The mutex of a push, and its proxy once the home keeps its state.
         private WinMutex Mutex;
+
+        // The semaphore of a push.
+        private WinSemaphore Semaphore;
 
         // Why a push has no ticket, in the words of its Issues line.
         internal string Failure { get; private set; } = "got no ticket from the home";
@@ -100,6 +103,17 @@ namespace Brovan.Core.Emulation.OS.Windows
             return Publication;
         }
 
+        // Runs under KernelLock, for a semaphore with no name.
+        internal static SharedPublication BeginPush(BinaryEmulator Instance, WinSemaphore Semaphore, in MemberIncarnation Target, in HeldHandle Held)
+        {
+            SharedPublication Publication = new SharedPublication(TicketRecipient.OfMember(Target), Array.Empty<WinEvent>()) { Semaphore = Semaphore, Held = Held };
+            if (Semaphore.IsShared)
+                Publication.Export(Instance);
+            else
+                Publication.PublishSemaphore(Instance);
+            return Publication;
+        }
+
         // The delivery keeps the object from here on.
         internal HeldHandle TakeHold()
         {
@@ -118,6 +132,53 @@ namespace Brovan.Core.Emulation.OS.Windows
         {
             Ticket = 0;
             return SharedObjectClient.TryGetKey(Mutex, out Key) && Tickets.TryGetValue(Mutex, out Ticket);
+        }
+
+        internal bool TryGetSemaphoreTicket(out SharedEventKey Key, out ulong Ticket)
+        {
+            Ticket = 0;
+            return SharedObjectClient.TryGetKey(Semaphore, out Key) && Tickets.TryGetValue(Semaphore, out Ticket);
+        }
+
+        // The record starts with a count of zero. The share takes the count the semaphore has then, and a release gives it to the home.
+        private void PublishSemaphore(BinaryEmulator Instance)
+        {
+            byte[] Input = SharedObjectClient.Request(Instance, sizeof(int), out Span<byte> Body);
+            BinaryPrimitives.WriteInt32LittleEndian(Body, Semaphore.MaximumCount);
+            RemoteCalls.Post(Instance, new SharedObjectCall(SessionOperation.ObjectPublish, (ulong)SharedObjectKind.Semaphore, 0, Input, SharedObjectHome.RecordBytes,
+                (Instance, _, Status, Result, Answer) =>
+                {
+                    if (Status != NTSTATUS.STATUS_SUCCESS || Answer.Length < SharedObjectHome.RecordBytes || Result != SharedObjectHome.TableEpoch)
+                    {
+                        Utils.LogError($"[SharedPublication] The home made no record for the semaphore of a push ({Status}), so it does not cross.");
+                        Fail(Instance, "got no record from the home");
+                        return Status;
+                    }
+
+                    SharedEventKey Key = new SharedEventKey(BinaryPrimitives.ReadInt32LittleEndian(Answer), BinaryPrimitives.ReadUInt32LittleEndian(Answer.Slice(4)), Result);
+                    if (!Instance.WinHelper.StillHolds(Held) || !Semaphore.TryShare(Instance, Key, out int Count))
+                    {
+                        PostClose(Instance, Key.RecordId, Key.RecordGeneration);
+
+                        // Another push can have shared the semaphore while this one waited for its record.
+                        if (Semaphore.IsShared)
+                            Export(Instance);
+                        else
+                            Fail(Instance, "has a wait of this process or a use that stays in it");
+                        return Status;
+                    }
+
+                    if (Count != 0)
+                    {
+                        byte[] Release = SharedObjectClient.Request(Instance, sizeof(int), out Span<byte> Units);
+                        BinaryPrimitives.WriteInt32LittleEndian(Units, Count);
+                        RemoteCalls.Post(Instance, new SharedObjectCall(SessionOperation.ObjectReleaseSemaphore, (uint)Key.RecordId, Key.RecordGeneration, Release, 0,
+                            SharedObjectClient.Ignore));
+                    }
+
+                    Export(Instance);
+                    return Status;
+                }));
         }
 
         // The record starts in the state the mutex has now. The answer moves the mutex only if it still has that state,
@@ -288,6 +349,9 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             if (SharedObjectClient.TryGetKey(Mutex, out SharedEventKey MutexKey) && MutexKey.TableEpoch == Epoch && Instance.WinHelper.HandleManager.HasHandleToObject(Mutex))
                 Shared.Add(Mutex);
+
+            if (SharedObjectClient.TryGetKey(Semaphore, out SharedEventKey SemaphoreKey) && SemaphoreKey.TableEpoch == Epoch && Instance.WinHelper.HandleManager.HasHandleToObject(Semaphore))
+                Shared.Add(Semaphore);
 
             if (Shared.Count == 0 || Volatile.Read(ref _ended) != 0)
             {

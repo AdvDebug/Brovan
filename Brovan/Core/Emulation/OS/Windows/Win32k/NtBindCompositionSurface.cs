@@ -104,7 +104,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 return Status;
 
             // The composition releases the present limit from its own passes, and the count of a shared semaphore is at the home.
-            if (Semaphore is { IsShared: true })
+            if (Semaphore != null && !Semaphore.TryKeepLocal())
             {
                 Utils.LogError("[Issues] NtBindCompositionSurface was given a present limit semaphore that is shared with another process, and Brovan releases it only in this process. It is refused.");
                 return NTSTATUS.STATUS_NOT_SUPPORTED;

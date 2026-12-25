@@ -474,20 +474,20 @@ namespace Brovan.Core.Emulation.OS.Windows
         // The last local handle closed. The proxy leaves this process, and the home drops its holder after every earlier request.
         internal static void Closed(BinaryEmulator Instance, WinSharedMutex Proxy) => PostNamedClose(Instance, Proxy, Proxy.RecordId, Proxy.RecordGeneration);
 
-        // The close of a shared event with no name does not wait for the answer. A handle that arrived after the removal
-        // keeps the hold for its own last close.
-        internal static void Closed(BinaryEmulator Instance, WinEvent Event)
+        // An event or a semaphore. The close of one with no name does not wait for the answer. A handle that arrived after the
+        // removal keeps the hold for its own last close.
+        internal static void Closed(BinaryEmulator Instance, IHandleObject Object)
         {
-            if (Event.Shared is not SharedEventKey Key || Instance.WinHelper.HandleManager.HasHandleToObject(Event))
+            if (!TryGetKey(Object, out SharedEventKey Key) || Instance.WinHelper.HandleManager.HasHandleToObject(Object))
                 return;
 
-            if (NamedProxies.Remove(Event))
-                PostNamedClose(Instance, Event, Key.RecordId, Key.RecordGeneration);
+            if (NamedProxies.Remove(Object))
+                PostNamedClose(Instance, Object, Key.RecordId, Key.RecordGeneration);
             else
                 RemoteCalls.Post(Instance, new SharedObjectCall(SessionOperation.ObjectClose, (uint)Key.RecordId, Key.RecordGeneration, Request(Instance, 0, out _), 0, Ignore));
         }
 
-        // The last handle of the proxy of a named section or a named semaphore closed. NT: the name of a section goes with
+        // The last handle of the proxy of a named section closed. NT: the name of a section goes with
         // its last handle, and its views keep the memory. A proxy whose table was lost has no holder to drop.
         internal static void ClosedNamed(BinaryEmulator Instance, IHandleObject Proxy)
         {
@@ -650,8 +650,8 @@ namespace Brovan.Core.Emulation.OS.Windows
             return false;
         }
 
-        // The record at the home that a shared event or the proxy of a shared mutex, of a named section or of a named
-        // semaphore stands for.
+        // The record at the home that a shared event, a shared semaphore or the proxy of a shared mutex or of a named section
+        // stands for.
         internal static bool TryGetKey(IHandleObject? Object, out SharedEventKey Key)
         {
             Key = Object switch

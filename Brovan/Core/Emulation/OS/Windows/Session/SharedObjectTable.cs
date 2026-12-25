@@ -408,10 +408,10 @@ namespace Brovan.Core.Emulation.OS.Windows
                 Each.Name = Named ? Reader.ReadString() : string.Empty;
 
                 // A record keeps its name after the name left the index. A record with no name has no index entry.
-                // A section and a semaphore always have a name.
+                // A section always has a name.
                 if (Each.Kind is not (SharedObjectKind.Mutex or SharedObjectKind.Event or SharedObjectKind.Section or SharedObjectKind.Semaphore)
                     || (Flags & ~(SavedNamePresent | SavedIndexed)) != 0 || Named != (Each.Name.Length != 0) || (Each.Indexed && !Named)
-                    || (Each.Kind is SharedObjectKind.Section or SharedObjectKind.Semaphore && !Named) || Each.Name.Length > MaxSavedNameChars)
+                    || (Each.Kind == SharedObjectKind.Section && !Named) || Each.Name.Length > MaxSavedNameChars)
                     return null;
 
                 Each.Reservations = Reader.ReadInt32();
@@ -867,6 +867,16 @@ namespace Brovan.Core.Emulation.OS.Windows
             Generation = Created.Generation;
         }
 
+        // A semaphore with no name that its creator shares. Its count follows as a release.
+        internal void CreateSemaphore(in MemberIncarnation Creator, int Maximum, out int Id, out uint Generation)
+        {
+            Record Created = Allocate(SharedObjectKind.Semaphore, string.Empty, Indexed: false);
+            Created.Maximum = Maximum;
+            Created.Holders.Add(Creator);
+            Id = Created.Id;
+            Generation = Created.Generation;
+        }
+
         internal NTSTATUS ChangeProducer(in MemberIncarnation Caller, int Id, uint Generation, bool Keep)
         {
             Record? Found = Get(Id, Generation);
@@ -916,7 +926,8 @@ namespace Brovan.Core.Emulation.OS.Windows
             return NTSTATUS.STATUS_SUCCESS;
         }
 
-        // All or none. The writer must hold every record. Only a member ticket carries a mutex, because a launch shares events alone.
+        // All or none. The writer must hold every record. Only a member ticket carries a mutex or a semaphore, because a launch shares
+        // events alone.
         internal NTSTATUS Export(in MemberIncarnation Writer, in TicketRecipient Recipient, long Deadline, ReadOnlySpan<SharedElement> Objects, Span<ulong> Issued)
         {
             if (!Recipient.IsValid || Issued.Length < Objects.Length)
@@ -1672,7 +1683,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             return WasAbandoned;
         }
 
-        // A record with no name, an event or a mutex that its creator shared, is reached only through a hold. A record with
+        // A record with no name, which its creator shared, is reached only through a hold. A record with
         // a name is reached through the name, also before the open that found it is committed.
         private static bool Reaches(Record Found, in MemberIncarnation Member) => Found.Name.Length != 0 || Found.Holders.Contains(Member);
 

@@ -263,17 +263,41 @@ namespace Brovan.Core.Emulation.OS.Windows
             WaitObjects[WaitObjectCount++] = new WaitEntry { Object = Object, Waitable = Waitable };
         }
 
-        // The objects of one process share the state lock, so one take covers the check and the marks.
-        internal bool TryMarkWaitObjectsUsedLocally(bool Mixed = false)
+        // The arrays can grow while another thread reads them.
+        internal bool NamesWaitObject(WaitableHandleObject Object)
+        {
+            foreach (WaitEntry Entry in ParkedObjects)
+            {
+                if (ReferenceEquals(Entry.Waitable, Object))
+                    return true;
+            }
+
+            WaitEntry[] Entries = WaitObjects;
+            int Count = Math.Min(WaitObjectCount, Entries.Length);
+            for (int Index = 0; Index < Count; Index++)
+            {
+                if (ReferenceEquals(Entries[Index].Waitable, Object))
+                    return true;
+            }
+
+            return false;
+        }
+
+        // The objects of one process share the state lock, so one take covers the check and the marks. A semaphore gets no
+        // mark, because SharedPublication looks for its waits (WinSemaphore.TryShare).
+        internal bool TryMarkWaitObjectsUsedLocally(int Shared = 0, bool KeepsSemaphores = false)
         {
             WaitableHandleObject First = null;
             for (int Index = 0; Index < WaitObjectCount && First == null; Index++)
                 First = WaitObjects[Index].Waitable;
 
             using RankedLock.Scope StateScope = First != null ? First.EnterStateScope() : default;
+            if (SharedObjectClient.CountShared(this) != Shared)
+                return false;
+
             for (int Index = 0; Index < WaitObjectCount; Index++)
             {
-                if (WaitObjects[Index].Waitable is WinMutex { IsMoved: true } || (!Mixed && WaitObjects[Index].Waitable is WinEvent { IsShared: true }))
+                if (WaitObjects[Index].Waitable is WinMutex { IsMoved: true })
                     return false;
             }
 
@@ -283,6 +307,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 {
                     case WinEvent Event when !Event.IsShared && !Event.TryMarkUsedLocally():
                     case WinMutex Mutex when Mutex is not WinSharedMutex && !Mutex.TryMarkWaitedLocally():
+                    case WinSemaphore Semaphore when KeepsSemaphores && !Semaphore.IsShared && !Semaphore.TryKeepLocal():
                         return false;
                 }
             }

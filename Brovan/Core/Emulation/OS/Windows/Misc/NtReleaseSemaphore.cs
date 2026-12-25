@@ -55,6 +55,11 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return SharedObjectClient.ReleaseSemaphore(Instance, Shared, ReleaseCount, PreviousCountPtr);
 
             NTSTATUS Status = Release(Semaphore, ReleaseCount, out int PreviousCount);
+
+            // The semaphore moved to the home after the call resolved it. The call starts again and goes there.
+            if (Status == NTSTATUS.STATUS_RETRY)
+                return Instance.WinHelper.TryRetrySyscallAfterSlice(0) ? NTSTATUS.STATUS_PENDING : NTSTATUS.STATUS_UNSUCCESSFUL;
+
             if (Status != NTSTATUS.STATUS_SUCCESS)
                 return Status;
 
@@ -70,6 +75,9 @@ namespace Brovan.Core.Emulation.OS.Windows
         {
             using RankedLock.Scope StateScope = Semaphore.EnterStateScope();
             PreviousCount = Semaphore.CurrentCount;
+            if (Semaphore.IsShared)
+                return NTSTATUS.STATUS_RETRY;
+
             if (Semaphore.CurrentCount + Semaphore.ReservedCount > Semaphore.MaximumCount - ReleaseCount)
                 return NTSTATUS.STATUS_SEMAPHORE_LIMIT_EXCEEDED;
 

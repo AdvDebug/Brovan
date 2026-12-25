@@ -110,7 +110,8 @@ namespace Brovan.Tests
             State.AddWaitObject(Proxy, Proxy);
 
             Assert.True(State.HasObjectCheckedUnderKernelLock());
-            Assert.True(State.TryMarkWaitObjectsUsedLocally());
+            Assert.False(State.TryMarkWaitObjectsUsedLocally());
+            Assert.True(State.TryMarkWaitObjectsUsedLocally(Shared: 1));
             Assert.False(Proxy.EverWaitedLocally);
             Assert.True(SharedObjectClient.TryGetKey(Proxy, out SharedEventKey Key));
             Assert.True(Key.Names(new SharedEventKey(3, 7, 1)));

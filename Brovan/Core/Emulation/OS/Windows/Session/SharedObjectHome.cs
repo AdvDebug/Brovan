@@ -618,7 +618,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                     return Status;
                 }
 
-                // The address is zero for events and SharedObjectKind.Mutex for one mutex. Event records start unsignalled, and
+                // The address is zero for events, and the kind for one mutex or one semaphore. Event records start unsignalled, and
                 // the sender sets the state of each one next. A mutex record starts in the state the body gives.
                 case SessionOperation.ObjectPublish:
                 {
@@ -631,6 +631,20 @@ namespace Brovan.Core.Emulation.OS.Windows
 
                         Table.CreateMutex(new SharedOwner(Sender, Caller.ProcessId, OwnerThread), OwnerSequence, Recursion, Abandoned, out int Shared, out uint SharedGeneration);
                         EncodeRecord(Output, Shared, SharedGeneration);
+                        OutputLength = RecordBytes;
+                        Result = Table.Epoch;
+                        return NTSTATUS.STATUS_SUCCESS;
+                    }
+
+                    if ((uint)Address == (uint)SharedObjectKind.Semaphore)
+                    {
+                        if (Body.Length < sizeof(int) || BinaryPrimitives.ReadInt32LittleEndian(Body) <= 0)
+                            return NTSTATUS.STATUS_INVALID_PARAMETER;
+                        if (Output.Length < RecordBytes)
+                            return NTSTATUS.STATUS_BUFFER_TOO_SMALL;
+
+                        Table.CreateSemaphore(Sender, BinaryPrimitives.ReadInt32LittleEndian(Body), out int Made, out uint MadeGeneration);
+                        EncodeRecord(Output, Made, MadeGeneration);
                         OutputLength = RecordBytes;
                         Result = Table.Epoch;
                         return NTSTATUS.STATUS_SUCCESS;

@@ -420,7 +420,7 @@ namespace Brovan.Core.Emulation
             if (Shared != 0 && WaitAll)
                 return RefuseMixedSharedWait(State);
 
-            if (!State.TryMarkWaitObjectsUsedLocally(Mixed: Shared != 0))
+            if (!State.TryMarkWaitObjectsUsedLocally(Shared))
                 return RunWaitAgain(State);
 
             // A ready local object wins even over an earlier shared object to avoid a round trip.
@@ -446,7 +446,19 @@ namespace Brovan.Core.Emulation
             return WinHelper.ParkUntil(Thread, Deadline, Alertable, WindowsWaitKind.Objects, WaitAll);
         }
 
-        // An event became shared, or a mutex moved to the home, after the call resolved its objects. The call starts again
+        // Runs under SchedulerLock. A wait that has its objects and did not mark them yet starts again.
+        internal bool IsNamedByWait(WaitableHandleObject Object)
+        {
+            foreach (EmulatedThread Thread in LiveThreads)
+            {
+                if (WinEmulatedThread.TryGetState(Thread)?.NamesWaitObject(Object) == true)
+                    return true;
+            }
+
+            return false;
+        }
+
+        // An event or a semaphore became shared, or a mutex moved to the home, after the call resolved its objects. The call starts again
         // and resolves to KernelLock.
         private NTSTATUS RunWaitAgain(WindowsThreadState State)
         {
