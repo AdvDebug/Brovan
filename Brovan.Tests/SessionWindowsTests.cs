@@ -283,6 +283,66 @@ namespace Brovan.Tests
             Assert.Null(Reader.Windows.Find(A.Hwnd));
         }
 
+        private static string AdoptionsOf(Member Reader)
+        {
+            List<(ulong Parent, int Slot)> Adoptions = new();
+            Reader.Windows.AddAdoptions(Adoptions);
+            return string.Join(' ', Adoptions.Select(Each => $"{Each.Parent:X}:{Each.Slot}"));
+        }
+
+        [Fact]
+        public void OnlyTheOwnerOfAParentHearsOfItsChildren()
+        {
+            Member First = new Member(this, 0);
+            Member Second = new Member(this, 1);
+            Member Reader = new Member(this, 2);
+            WinWindow Parent = First.Create("parent");
+            WinWindow Child = Second.Create("child");
+            WinWindow MessageOnly = Second.Create("message", Linked: false);
+            (MessageOnly.ParentHwnd, MessageOnly.Linked) = (unchecked((ulong)-3L), true);
+            Second.Publish(MessageOnly);
+            Assert.Equal("", AdoptionsOf(First));
+
+            Child.ParentHwnd = Parent.Hwnd;
+            Second.Publish(Child);
+            Assert.Equal($"{Parent.Hwnd:X}:1", AdoptionsOf(First));
+            Assert.Equal("", AdoptionsOf(Second));
+            Assert.Equal("", AdoptionsOf(Reader));
+
+            // The parent went before its process heard of the child.
+            First.Windows.Remove((ushort)Parent.Hwnd);
+            First.Table.Clear((ushort)Parent.Hwnd);
+            Assert.True(Second.Windows.IsGone(Parent.Hwnd));
+            Assert.Equal($"{Parent.Hwnd:X}:1", AdoptionsOf(First));
+
+            Ended.Add(2UL << 32 | 1);
+            Assert.Equal("", AdoptionsOf(First));
+        }
+
+        [Fact]
+        public void OnlyAWindowThatIsCertainlyGoneIsGone()
+        {
+            Member First = new Member(this, 0);
+            Member Second = new Member(this, 1);
+            WinWindow Window = First.Create("a");
+            Assert.False(Second.Windows.IsGone(Window.Hwnd));
+            Assert.True(Second.Windows.IsGone(Window.Hwnd ^ 0x10000));
+            Assert.Equal(0, Second.Windows.SlotOf(Window.Hwnd));
+
+            Ended.Add(1UL << 32 | 1);
+            Assert.True(Second.Windows.IsGone(Window.Hwnd));
+        }
+
+        [Fact]
+        public void TheSameWindowAgainIsNoPublication()
+        {
+            Member First = new Member(this, 0);
+            WinWindow Window = First.Create("a");
+            Assert.False(First.Windows.Publish((ushort)Window.Hwnd, Window));
+            Window.X++;
+            Assert.True(First.Windows.Publish((ushort)Window.Hwnd, Window));
+        }
+
         [Fact]
         public void TheWindowsOfAKilledProcessAreGoneAtOnce()
         {

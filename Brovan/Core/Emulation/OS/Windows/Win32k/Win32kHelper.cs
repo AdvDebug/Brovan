@@ -297,6 +297,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         internal const uint ERROR_NOACCESS = 998;
         internal const uint ERROR_PRIVILEGE_NOT_HELD = 1314;
         internal const uint ERROR_INVALID_USER_BUFFER = 1784;
+        internal const uint ERROR_MESSAGE_SYNC_ONLY = 1159;
         internal const uint ERROR_INVALID_WINDOW_HANDLE = 1400;
         private const uint ERROR_TIMEOUT = 1460;
         private const uint SMTO_BLOCK = 0x1;
@@ -308,6 +309,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         internal const uint ERROR_MENU_ITEM_NOT_FOUND = 1456;
         internal const uint ERROR_FILE_NOT_FOUND = 2;
         internal const uint ERROR_NOT_ENOUGH_MEMORY = 8;
+        internal const uint ERROR_NOT_ENOUGH_QUOTA = 1816;
         internal const uint ERROR_INCORRECT_SIZE = 1462;
         internal const uint ERROR_TLW_WITH_WSCHILD = 1406;
         internal const uint ERROR_CANNOT_FIND_WND_CLASS = 1407;
@@ -920,12 +922,77 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         internal const uint SwpShowWindow = 0x0040;
         internal const uint SwpHideWindow = 0x0080;
 
+        // NT: the messages of a posted queue that only a send can carry (MessageTable), because they can have a pointer.
+        private static ReadOnlySpan<ushort> SendOnlyMessages => new ushort[]
+        {
+            0x0001, 0x000C, 0x000D, 0x000E, 0x0014, 0x001A, 0x001B, 0x0024, 0x0027, 0x002B, 0x002C, 0x002D, 0x0031, 0x0038, 0x0039, 0x003C,
+            0x0046, 0x0047, 0x0049, 0x004A, 0x0053, 0x0059, 0x005A, 0x0070, 0x007C, 0x007D, 0x0081, 0x0083, 0x0085, 0x0087, 0x008B, 0x008C,
+            0x0090, 0x0091, 0x0092, 0x0093, 0x0094, 0x0095, 0x00B0, 0x00B2, 0x00B3, 0x00B4, 0x00C2, 0x00C4, 0x00CB, 0x00E3, 0x00E9, 0x00EA,
+            0x00EB, 0x0108, 0x010A, 0x0110, 0x011A, 0x011C, 0x0124, 0x0132, 0x0133, 0x0134, 0x0135, 0x0136, 0x0137, 0x0138, 0x0140, 0x0143,
+            0x0148, 0x0149, 0x014A, 0x014C, 0x014D, 0x0152, 0x0158, 0x0164, 0x0180, 0x0181, 0x0189, 0x018A, 0x018C, 0x018F, 0x0191, 0x0192,
+            0x0196, 0x0198, 0x01A2, 0x01AA, 0x01AB, 0x01AC, 0x01AD, 0x01B2, 0x01EB, 0x0210, 0x0213, 0x0214, 0x0216, 0x0220, 0x0229, 0x022A,
+            0x022B, 0x022D, 0x022E, 0x022F, 0x024D, 0x0281, 0x0283, 0x0288, 0x02E0, 0x02E1, 0x02E2, 0x02E3, 0x02E4, 0x02E5, 0x02E6, 0x02FA,
+            0x0309, 0x030B, 0x030C, 0x0314, 0x032C, 0x033F, 0x0341, 0x0344,
+        };
+
+        internal static bool IsSendOnly(uint Message, ulong WParam)
+        {
+            const uint WM_POWERBROADCAST = 0x0218;
+            const uint WM_DEVICECHANGE = 0x0219;
+
+            return Message < 0x400 && (SendOnlyMessages.BinarySearch((ushort)Message) >= 0
+                || (Message is WM_POWERBROADCAST or WM_DEVICECHANGE && (WParam & 0x8000) != 0));
+        }
+
+        /// <returns>False when another process holds the session lock. Nothing changed then.</returns>
+        internal static bool TryChangeParent(BinaryEmulator Instance, WinWindow Window, ulong NewParentHwnd, out uint Error, out ulong Previous)
+        {
+            Previous = 0;
+            Error = ERROR_INVALID_WINDOW_HANDLE;
+            WinWindow NewParent = Win32kMessageOnlyParent.IsHwndMessage(NewParentHwnd) ? Win32kMessageOnlyParent.Ensure(Instance)
+                : Instance.WinHelper.GetSessionWindow(NewParentHwnd);
+            if (NewParentHwnd != 0 && NewParent is not { Destroyed: false })
+                return true;
+
+            // NT: only between windows of one process.
+            Error = ERROR_INVALID_STATE;
+            if (NewParent?.Foreign == null && Win32kDpi.GivesContext(NewParent) && NewParent.DpiContext != Window.DpiContext)
+                return true;
+
+            // NT: ValidateNewParent refuses a window that the window owns.
+            Error = ERROR_INVALID_PARAMETER;
+            WinWindow Owner = NewParent;
+            for (int Depth = 0; Owner != null && Depth < MaxWindowTreeDepth; Depth++)
+            {
+                if (Depth != 0 && Owner == Window)
+                    return true;
+
+                Owner = Instance.WinHelper.GetSessionWindow(Owner.OwnerHwnd);
+            }
+
+            ulong Before = Window.ParentHwnd;
+            if (!Instance.WinHelper.TryReparentWindow(Window, NewParent?.Hwnd ?? 0, out bool Busy))
+                return !Busy;
+
+            // NT: the window is hidden and shown again, and its thread hears of both.
+            if (Window.Visible && !IsOwnedByCurrentThread(Instance, Window))
+            {
+                PostNotification(Instance, Window.Hwnd, WM_SHOWWINDOW, 0, 0, WithoutSender: false);
+                PostNotification(Instance, Window.Hwnd, WM_SHOWWINDOW, 1, 0, WithoutSender: false);
+                QueueWindowPosChanged(Instance, GetState(Instance), Window.Hwnd, SwpNothingChanged | SwpNoActivate | SwpShowWindow);
+            }
+
+            Error = 0;
+            Previous = Before != 0 ? Before : Instance.WinHelper.DesktopWindowHandle;
+            return true;
+        }
+
         // NT: _FChildVisible.
         internal static bool IsParentShown(BinaryEmulator Instance, WinWindow Window)
         {
             for (int Depth = 0; Window.ParentHwnd != 0 && Depth < MaxWindowTreeDepth; Depth++)
             {
-                Window = Instance.WinHelper.GetWindow(Window.ParentHwnd);
+                Window = Instance.WinHelper.GetSessionWindow(Window.ParentHwnd);
                 if (Window == null || !Window.Visible)
                     return Window == null;
             }
@@ -1041,8 +1108,10 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
             for (int i = Start; i < Positions.Count; i++)
             {
-                WinWindow Window = Instance.WinHelper.GetWindow(Positions[i].Hwnd);
-                if (Window != null && SendWindowPos(Instance, Window, new WinWindowPosChange
+                WinWindow Window = Instance.WinHelper.GetSessionWindow(Positions[i].Hwnd);
+                if (Window?.Foreign != null)
+                    RemoteWindowChange.PostPosition(Instance, Window, Positions[i]);
+                else if (Window != null && SendWindowPos(Instance, Window, new WinWindowPosChange
                     { Position = Positions[i], Batch = Positions, Next = i + 1, Activates = i == Activated, Result = Result }))
                 {
                     return true;
@@ -1312,7 +1381,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         internal static GdiClipRect GetMaximizedPlace(BinaryEmulator Instance, WinWindow Window)
         {
             GdiClipRect Around = Win32kDpi.GetScreenRect(Window.DpiContext);
-            if (Instance.WinHelper.GetWindow(Window.ParentHwnd) is { } Parent)
+            if (Instance.WinHelper.GetSessionWindow(Window.ParentHwnd) is { } Parent)
                 GetClientSize(Instance, Parent, out Around.Right, out Around.Bottom);
 
             GetOuterFrame(Instance, Window, out int Border, out _);
@@ -1408,10 +1477,15 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         {
             const int MaxPlaces = 5000;
 
-            WinWindow Parent = Instance.WinHelper.GetWindow(Window.ParentHwnd);
-            GetClientSize(Instance, Parent, out int ParentWidth, out int ParentHeight);
+            WinWindow Parent = Instance.WinHelper.GetSessionWindow(Window.ParentHwnd);
             int Width = WinSysHelper.MinimizedWidth(HostDisplayMetrics.SystemDpi);
             int Height = WinSysHelper.MinimizedHeight(HostDisplayMetrics.SystemDpi);
+
+            // A parent in another process can be gone before the thread of its child ends the child.
+            if (Parent == null)
+                return MakeRect(Window.X, Window.Y, (uint)Width, (uint)Height);
+
+            GetClientSize(Instance, Parent, out int ParentWidth, out int ParentHeight);
             int Columns = Math.Max(ParentWidth / Width, 1);
 
             GdiClipRect Place = default;
@@ -8509,6 +8583,14 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
             ulong Locked = GetState(Instance).UpdateLockWindow;
             WinWindow Found = FindDirtyWindowAmong(Instance, Instance.WinHelper.TopLevelWindows, true, ThreadId, Locked, 0);
+            if (Found == null && Instance.WinHelper.HasForeignParents)
+            {
+                foreach ((ulong ParentHwnd, List<ulong> Children) in Instance.WinHelper.ForeignRows)
+                {
+                    if (Found == null && IsWindowShown(Instance, Instance.WinHelper.GetSessionWindow(ParentHwnd)))
+                        Found = FindDirtyWindowAmong(Instance, Children, false, ThreadId, Locked, 0);
+                }
+            }
 
             return Found != null && PassesWindowFilter(Instance.WinHelper.WinWindows, Found.Hwnd, HwndFilter) ? Found : null;
         }
@@ -10102,6 +10184,36 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             Instance.WakeSignal.Bump();
         }
 
+        // NT: xxxSendDestroyMessages goes down the tree, and WM_NCDESTROY comes up.
+        internal static void QueueEndWithParent(BinaryEmulator Instance, WinWindow Window)
+        {
+            QueueForTree(Instance, Window, Window.OwnerThreadId, WM_DESTROY, true, 0);
+            QueueForTree(Instance, Window, Window.OwnerThreadId, WM_NCDESTROY, false, 0);
+            QueueHookedStep(Instance, Window.Hwnd, Window.Hwnd, WinHookedStepKind.EndWithParent, FromHost: true);
+        }
+
+        private static void QueueForTree(BinaryEmulator Instance, WinWindow Window, uint ThreadId, uint Message, bool ParentFirst, int Depth)
+        {
+            if (Window == null || Depth >= MaxWindowTreeDepth)
+                return;
+
+            if (ParentFirst)
+                Queue();
+            foreach (ulong Hwnd in Window.Children)
+                QueueForTree(Instance, Instance.WinHelper.GetWindow(Hwnd), ThreadId, Message, ParentFirst, Depth + 1);
+            if (!ParentFirst)
+                Queue();
+
+            void Queue()
+            {
+                // The windows end in the thread of the top one, and the send to another thread ends with its window.
+                if (OwnedByThread(Window, ThreadId))
+                    PostNotification(Instance, Window.Hwnd, Message, 0, 0, WithoutSender: false);
+                else
+                    PostMessage(Instance, Window.Hwnd, Message, 0, 0);
+            }
+        }
+
         private static void RequestFocus(BinaryEmulator Instance, ulong Focus, bool FromHost, WinHookConsent Consent)
         {
             WinSysHelper Helper = Instance.WinHelper;
@@ -11293,15 +11405,31 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             }
         }
 
-        internal static ulong WindowFromPoint(BinaryEmulator Instance, int X, int Y)
+        internal static ulong WindowFromPoint(BinaryEmulator Instance, int X, int Y) => WindowFromPoint(Instance, 0, X, Y, 0);
+
+        private static ulong WindowFromPoint(BinaryEmulator Instance, ulong ParentHwnd, int X, int Y, int Depth)
         {
-            ulong Found = 0;
-            List<ulong> TopLevel = Instance.WinHelper.TopLevelWindows;
+            if (Depth >= MaxWindowTreeDepth)
+                return 0;
 
-            for (int i = TopLevel.Count - 1; i >= 0 && Found == 0; i--)
-                Found = HitTest(Instance, Instance.WinHelper.GetWindow(TopLevel[i]), X, Y);
+            List<ulong> Row = new List<ulong>();
+            Instance.WinHelper.GetSessionRow(ParentHwnd, Row);
+            foreach (ulong Hwnd in Row)
+            {
+                WinWindow Window = Instance.WinHelper.GetSessionWindow(Hwnd);
+                if (!ContainsPoint(Instance, Window, X, Y))
+                    continue;
 
-            return Found;
+                ulong Hit = WindowFromPoint(Instance, Hwnd, X, Y, Depth + 1);
+                if (Hit != 0)
+                    return Hit;
+
+                // NT sends WM_NCHITTEST only to windows of the calling thread.
+                if (!IsOwnedByCurrentThread(Instance, Window) || !IsHitTransparent(Window))
+                    return Hwnd;
+            }
+
+            return 0;
         }
 
         internal const uint SkipInvisible = 0x0001;
@@ -11336,12 +11464,12 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                     return 0;
             }
 
-            // The list of top level windows ends with the one in front.
-            List<ulong> Children = Desktop ? Instance.WinHelper.TopLevelWindows : Parent.Children;
+            List<ulong> Children = new List<ulong>();
+            Instance.WinHelper.GetSessionRow(Desktop ? 0 : Parent.Hwnd, Children);
             ulong GroupBox = 0;
             for (int i = 0; i < Children.Count; i++)
             {
-                WinWindow Child = Instance.WinHelper.GetWindow(Children[Desktop ? Children.Count - 1 - i : i]);
+                WinWindow Child = Instance.WinHelper.GetSessionWindow(Children[i]);
                 if (Child == null || Child.Destroyed || ((Skip & SkipInvisible) != 0 && !Child.Visible)
                     || ((Skip & SkipDisabled) != 0 && (Child.Style & WindowStyleDisabled) != 0)
                     || ((Skip & SkipTransparent) != 0 && (Child.ExStyle & WindowExStyleTransparent) != 0))
@@ -11384,25 +11512,6 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             (X, Y) = PointIn(Window, X, Y);
             GetAbsoluteWindowPosition(Instance, Window, out int Left, out int Top);
             return X >= Left && Y >= Top && X < Left + (int)Window.Width && Y < Top + (int)Window.Height && IsInShape(Window, X - Left, Y - Top);
-        }
-
-        private static ulong HitTest(BinaryEmulator Instance, WinWindow Window, int X, int Y)
-        {
-            if (!ContainsPoint(Instance, Window, X, Y))
-                return 0;
-
-            foreach (ulong Child in Window.Children)
-            {
-                ulong Hit = HitTest(Instance, Instance.WinHelper.GetWindow(Child), X, Y);
-                if (Hit != 0)
-                    return Hit;
-            }
-
-            // NT sends WM_NCHITTEST only to windows of the calling thread.
-            if (IsOwnedByCurrentThread(Instance, Window) && IsHitTransparent(Window))
-                return 0;
-
-            return Window.Hwnd;
         }
 
         internal static void GetClientSize(BinaryEmulator Instance, WinWindow Window, out int Width, out int Height)
@@ -12284,7 +12393,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
             for (int Depth = 0; Window.ParentHwnd != 0 && Depth < MaxWindowTreeDepth; Depth++)
             {
-                Window = Instance.WinHelper.GetWindow(Window.ParentHwnd);
+                Window = Instance.WinHelper.GetSessionWindow(Window.ParentHwnd);
                 if (Window == null)
                     return true;
 
@@ -12737,7 +12846,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         {
             for (int Depth = 0; Window.ParentHwnd != 0 && Depth < MaxWindowTreeDepth; Depth++)
             {
-                WinWindow Parent = Instance.WinHelper.GetWindow(Window.ParentHwnd);
+                WinWindow Parent = Instance.WinHelper.GetSessionWindow(Window.ParentHwnd);
                 if (Parent == null)
                     break;
 
@@ -12978,7 +13087,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             {
                 long OriginX = 0;
                 long OriginY = 0;
-                WinWindow Parent = Window.ParentHwnd != 0 ? Instance.WinHelper.GetWindow(Window.ParentHwnd) : null;
+                WinWindow Parent = Window.ParentHwnd != 0 ? Instance.WinHelper.GetSessionWindow(Window.ParentHwnd) : null;
                 if (Parent != null)
                 {
                     GetScreenRects(Instance, Parent, out _, out GdiClipRect ParentClient);
@@ -14165,7 +14274,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 if ((Window.Style & (WindowStyleChild | WindowStylePopup)) != WindowStyleChild)
                     break;
 
-                Window = Instance.WinHelper.GetWindow(Window.ParentHwnd);
+                Window = Instance.WinHelper.GetSessionWindow(Window.ParentHwnd);
             }
 
             return true;

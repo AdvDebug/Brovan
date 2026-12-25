@@ -295,6 +295,9 @@ namespace Brovan.Core.Emulation.OS.Windows
                     return Instance.WinHelper == null ? NTSTATUS.STATUS_INVALID_HANDLE
                         : Instance.WinHelper.ForeignWindows.Draw(Instance, Sender, Address, Argument != 0, Input);
 
+                case SessionOperation.ChangeWindow:
+                    return RemoteWindowChange.Receive(Instance, Address, (WindowChangeKind)Argument, Input, Output, out Result, out OutputLength);
+
                 case SessionOperation.ReleaseTakenHandle:
                     Instance.WinHelper?.Taken.Release(Instance, Sender, Address);
                     return NTSTATUS.STATUS_SUCCESS;

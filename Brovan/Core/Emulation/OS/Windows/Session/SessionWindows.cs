@@ -164,11 +164,11 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         private static byte* CopyOf(byte* Record, ulong Number) => Record + CopiesStart + (int)(Number & 1) * CopyBytes;
 
-        internal void Publish(int Index, WinWindow Window)
+        internal bool Publish(int Index, WinWindow Window)
         {
             byte* Record = RecordAt(Index, true);
             if (Record == null)
-                return;
+                return false;
 
             string ClassName = Window.ClassName ?? string.Empty;
             string Title = Window.Title ?? string.Empty;
@@ -183,7 +183,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 && Caption.SequenceEqual(new ReadOnlySpan<char>(Last + TextStart, Caption.Length)))
             {
                 Stats.Count(Stats.Unchanged);
-                return;
+                return false;
             }
 
             byte* Copy = CopyOf(Record, Number + 1);
@@ -195,6 +195,8 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (Old.Member != Head.Member || Old.Hwnd != Head.Hwnd || Old.Rank != Head.Rank || Old.Parent != Head.Parent || Old.Linked != Head.Linked
                 || Old.Topmost != Head.Topmost)
                 RaiseChanges();
+
+            return true;
         }
 
         internal void Remove(int Index)
@@ -388,6 +390,23 @@ namespace Brovan.Core.Emulation.OS.Windows
         {
             foreach (ref readonly Place Each in RowOf((uint)Parent))
                 Into.Add(Each.At);
+        }
+
+        internal bool IsGone(ulong Hwnd) => Table.IsWindowGone((uint)Hwnd);
+
+        /// <returns>The slot of the process that owns the window, or -1.</returns>
+        internal int SlotOf(ulong Hwnd)
+            => Table.TryFindOwner((ushort)Hwnd / UserHandles.BlockIndexes, out _, out MemberIncarnation Owner, out _) ? Owner.Slot : -1;
+
+        // The windows of other processes whose parent is or was of this one, each as that parent and the slot of the process.
+        internal void AddAdoptions(List<(ulong Parent, int Slot)> Into)
+        {
+            Refresh();
+            foreach (Place Each in Places)
+            {
+                if (Each.Parent != 0 && Table.IsOwn((ushort)Each.Parent / UserHandles.BlockIndexes))
+                    Into.Add((Each.Parent, SlotOf(Each.At.Hwnd)));
+            }
         }
 
         internal ulong Order

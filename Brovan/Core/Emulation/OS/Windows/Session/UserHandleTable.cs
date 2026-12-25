@@ -179,6 +179,9 @@ namespace Brovan.Core.Emulation.OS.Windows
             return true;
         }
 
+        internal bool IsOwn(int Block)
+            => Block >= UserHandles.FirstClaimedBlock && Block < UserHandles.BlockCount && Volatile.Read(ref BlockWord(Block)) == Member;
+
         internal bool IsForeign(int Block) => Volatile.Read(ref BlockWord(Block)) is var Word && Word != 0 && Word != Member && (Word & ClearingFlag) == 0;
 
         /// <param name="Hwnd">The whole value of the window with this index.</param>
@@ -187,6 +190,17 @@ namespace Brovan.Core.Emulation.OS.Windows
             ulong State = Volatile.Read(ref EntryAt(Index)[StateField]);
             Hwnd = (uint)(State >> UniqShift & 0xFFFF) << 16 | (uint)Index;
             return (byte)State == WinSysHelper.UserHandleTypeWindow && (State >> DestroyedShift & 1) == 0;
+        }
+
+        // Certain, unlike a search that finds no window, which can also be a process that could not be read.
+        internal bool IsWindowGone(uint Hwnd)
+        {
+            int Index = (ushort)Hwnd;
+            if (!TryFindWindow(Index, out uint Whole) || Whole != Hwnd)
+                return true;
+
+            ulong Word = Volatile.Read(ref BlockWord(Index / UserHandles.BlockIndexes));
+            return Word == 0 || (Word & ClearingFlag) != 0 || (Word != Member && HasEnded(Word));
         }
 
         // The other members have a doorbell each. Nobody is rung when this process is alone.
@@ -278,13 +292,21 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (Shared == null || Closed)
                 return;
 
+            bool Cleared = false;
             for (int Block = UserHandles.FirstClaimedBlock; Block < UserHandles.BlockCount; Block++)
             {
                 ulong Word = Volatile.Read(ref BlockWord(Block));
                 if (Word != 0 && (Word & ~ClearingFlag) != Member && HasEnded(Word)
                     && Interlocked.CompareExchange(ref BlockWord(Block), Member | ClearingFlag, Word) == Word)
+                {
                     ClearBlock(Block);
+                    Cleared = true;
+                }
             }
+
+            // Another process can have looked at the end of that member too early.
+            if (Cleared)
+                RingOthers();
         }
 
         // When the guest ended. Nothing of this process is written afterwards.

@@ -761,6 +761,9 @@ namespace Brovan.Core.Emulation.OS.Windows
         GiveFocus,
         TellActivation,
         TellFocus,
+
+        // The parent belonged to another process and is gone.
+        EndWithParent,
     }
 
     internal sealed class WinHookedStep : WinCallbackContinuation
@@ -844,6 +847,8 @@ namespace Brovan.Core.Emulation.OS.Windows
                 Win32k.Win32kHelper.ActivateWindow(Emulator, Window, FromHost: false, WinHookConsent.Given);
             else if (Kind is WinHookedStepKind.Focus or WinHookedStepKind.GiveFocus)
                 Win32k.Win32kHelper.MoveFocus(Emulator, Target, FromHost: false);
+            else if (Kind == WinHookedStepKind.EndWithParent)
+                Emulator.WinHelper.EndWithParent(Window);
         }
     }
 

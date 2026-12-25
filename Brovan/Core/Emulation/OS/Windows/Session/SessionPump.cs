@@ -159,6 +159,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             RPC.Ports.RpcssPortHandler.Advance();
             Instance.WinHelper?.Clipboard?.Hear();
             Instance.WinHelper?.HearForegroundWindow();
+            Instance.WinHelper?.HearRelatives();
         }
 
         // A member without a doorbell serves every pass.

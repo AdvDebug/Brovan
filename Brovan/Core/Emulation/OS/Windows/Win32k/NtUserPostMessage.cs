@@ -6,6 +6,8 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
     {
         public NTSTATUS Handle(BinaryEmulator Instance)
         {
+            if (RemoteWindowChange.TryFinish(Instance, out NTSTATUS Status))
+                return Status;
 
             ulong Hwnd = Instance.WinHelper.GetArg(0);
             uint Message = (uint)Instance.WinHelper.GetArg(1);
@@ -19,8 +21,14 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 return NTSTATUS.STATUS_SUCCESS;
             }
 
-            if (Instance.WinHelper.GetWindow(Hwnd) is { } Window)
+            if (Win32kHelper.IsSendOnly(Message, WParam))
+                return Win32kHelper.FailWithError(Instance, Win32kHelper.ERROR_MESSAGE_SYNC_ONLY);
+
+            WinWindow Window = Instance.WinHelper.GetSessionWindow(Hwnd);
+            if (Window != null)
                 Win32kHelper.ConvertMessagePoint(Instance, Window, Message, ref LParam);
+            if (Window?.Foreign != null)
+                return RemoteWindowChange.PostMessage(Instance, Window, Message, WParam, LParam);
 
             bool Success = Hwnd == 0
                 ? Win32kHelper.PostThreadMessage(Instance, Instance.CurrentThread?.ThreadId ?? 0, Message, WParam, LParam)

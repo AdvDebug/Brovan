@@ -1279,6 +1279,23 @@ namespace Brovan.Core.Emulation
         private int GuestEndReported;
 
         internal int CurrentThreadId { get => Worker.CurrentThreadId; set => Worker.CurrentThreadId = value; }
+
+        // Without several workers the last thread stays current between its slices, and no guest callback can start in it there.
+        internal readonly ref struct NoCurrentThread
+        {
+            private readonly BinaryEmulator Instance;
+            private readonly int Kept;
+
+            internal NoCurrentThread(BinaryEmulator Instance)
+            {
+                this.Instance = Instance;
+                Kept = Instance.CurrentThreadId;
+                Instance.CurrentThreadId = -1;
+            }
+
+            public void Dispose() => Instance.CurrentThreadId = Kept;
+        }
+
         private bool SchedulerRefreshRequested { get => Worker.RefreshRequested; set => Worker.RefreshRequested = value; }
 
         // Threads keeps a terminated entry while something still refers to it, so a thread-id lookup made

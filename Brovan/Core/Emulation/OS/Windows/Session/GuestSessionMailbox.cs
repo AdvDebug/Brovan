@@ -59,6 +59,9 @@ namespace Brovan.Core.Emulation.OS.Windows
         DrawWindow = 45,
 
         ObjectPulseEvent = 46,
+
+        // The parent or the position of a window of the target, or a message for its queue (RemoteWindowChange).
+        ChangeWindow = 47,
     }
 
     internal enum MailboxOutcome

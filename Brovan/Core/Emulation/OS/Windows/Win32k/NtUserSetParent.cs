@@ -6,38 +6,24 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
     {
         public NTSTATUS Handle(BinaryEmulator Instance)
         {
+            if (RemoteWindowChange.TryFinish(Instance, out NTSTATUS Status))
+                return Status;
+
             ulong Hwnd = Instance.WinHelper.GetArg(0);
             ulong NewParentHwnd = Instance.WinHelper.DesktopAsNull(Instance.WinHelper.GetArg(1));
 
-            WinWindow Window = Instance.WinHelper.GetWindow(Hwnd);
+            WinWindow Window = Instance.WinHelper.GetSessionWindow(Hwnd);
             if (Window == null)
-            {
-                Instance.SetLastWinError(Win32kHelper.ERROR_INVALID_WINDOW_HANDLE);
-                Instance.SetRawSyscallReturn(0);
-                return NTSTATUS.STATUS_SUCCESS;
-            }
+                return Win32kHelper.FailWithError(Instance, Win32kHelper.ERROR_INVALID_WINDOW_HANDLE);
 
-            WinWindow NewParent = NewParentHwnd == 0 ? null : Instance.WinHelper.GetWindow(NewParentHwnd);
-            if (NewParentHwnd != 0 && NewParent == null)
-            {
-                Instance.SetLastWinError(Win32kHelper.ERROR_INVALID_WINDOW_HANDLE);
-                Instance.SetRawSyscallReturn(0);
-                return NTSTATUS.STATUS_SUCCESS;
-            }
+            if (Window.Foreign != null)
+                return RemoteWindowChange.SetParent(Instance, Window, NewParentHwnd);
 
-            if (Win32kDpi.GivesContext(NewParent) && NewParent.DpiContext != Window.DpiContext)
-                return Win32kHelper.FailWithError(Instance, Win32kHelper.ERROR_INVALID_STATE);
+            if (!Win32kHelper.TryChangeParent(Instance, Window, NewParentHwnd, out uint Error, out ulong Previous))
+                return Instance.WinHelper.TryRetrySyscallAfterSlice(1) ? NTSTATUS.STATUS_PENDING : Win32kHelper.FailWithError(Instance, Win32kHelper.ERROR_NOT_ENOUGH_MEMORY);
 
-            ulong Previous = Window.ParentHwnd;
-            if (!Instance.WinHelper.ReparentWindow(Window, NewParent))
-            {
-                Instance.SetLastWinError(Win32kHelper.ERROR_INVALID_PARAMETER);
-                Instance.SetRawSyscallReturn(0);
-                return NTSTATUS.STATUS_SUCCESS;
-            }
-
-            Instance.SetLastWinError(0);
-            Instance.SetRawSyscallReturn(Previous != 0 ? Previous : Instance.WinHelper.DesktopWindowHandle);
+            Instance.SetLastWinError(Error);
+            Instance.SetRawSyscallReturn(Previous);
             return NTSTATUS.STATUS_SUCCESS;
         }
     }

@@ -19,7 +19,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 Flags = (uint)Instance.WinHelper.GetArg(7),
             };
 
-            WinWindow Window = Instance.WinHelper.GetWindow(Position.Hwnd);
+            WinWindow Window = Instance.WinHelper.GetSessionWindow(Position.Hwnd);
             if (Window != null)
                 Win32kHelper.ConvertWindowPos(Instance, Window, ref Position);
 
