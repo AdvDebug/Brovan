@@ -26,8 +26,8 @@ namespace Brovan.Core.Emulation.OS.Windows
         private const uint HandleTypeHostAllocation = 0x80;
 
         private const string ExternalMemoryWin32Name = ExternalMemoryWin32.GuestExtension;
-        private const uint HandleTypeOpaqueWin32 = ExternalMemoryWin32.OpaqueWin32;
-        private const uint HandleTypeOpaqueWin32Kmt = ExternalMemoryWin32.OpaqueWin32Kmt;
+        private const uint HandleTypeOpaqueWin32 = ExternalHandles.OpaqueWin32;
+        private const uint HandleTypeOpaqueWin32Kmt = ExternalHandles.OpaqueWin32Kmt;
 
         // DXGI_SHARED_RESOURCE_READ | DXGI_SHARED_RESOURCE_WRITE
         private const uint SharedResourceReadWrite = 0x80000001;
@@ -367,7 +367,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (ImportStats.Enabled && imported == 0 && viewableStorage == IntPtr.Zero && st.IsCoherentMemory(id))
                 ImportStats.RecordChain(next, AllocationFlags);
             if (exportTypes != 0)
-                st.SetExport(id, ExportedMemory.Of(st, device, exportTypes, requested, memoryTypeIndex));
+                st.SetExport(id, new ExportedMemory(st, device, exportTypes, requested, memoryTypeIndex));
             // NT: memory opened from a share keeps the share alive.
             if (shareHold != null)
                 st.KeepGpuShare(id, inst, shareHold, shareHandle);
@@ -399,7 +399,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 {
                     uint types = *(uint*)(node + ExportHandleTypes);
                     exportTypes |= types;
-                    *(uint*)(node + ExportHandleTypes) = ExternalMemoryWin32.ToHost(types);
+                    *(uint*)(node + ExportHandleTypes) = ExternalHandles.ToHost(types);
                     external = true;
                     continue;
                 }
@@ -419,7 +419,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (type != HandleTypeOpaqueWin32 && type != HandleTypeOpaqueWin32Kmt)
                 return BrovVulkConstants.VK_ERROR_INVALID_EXTERNAL_HANDLE;
 
-            object? hold = inst.ReferenceGpuShare(*(ulong*)(import + ImportHandle), type == HandleTypeOpaqueWin32, out shared, out object? source,
+            object? hold = inst.ReferenceGpuShare(GpuShareKind.Memory, *(ulong*)(import + ImportHandle), type == HandleTypeOpaqueWin32, out shared, out object? source,
                 out shareHandle);
             if (hold == null)
                 return BrovVulkConstants.VK_ERROR_INVALID_EXTERNAL_HANDLE;
@@ -455,7 +455,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 if (rr < 0)
                     return rr;
 
-                if (!inst.TryShareGpuMemory(host!, export, out globalHandle, out hold))
+                if (!inst.TryShareGpuObject(GpuShareKind.Memory, host!, export, (export.HandleTypes & HandleTypeOpaqueWin32) != 0, out globalHandle, out hold))
                     return BrovVulkConstants.VK_ERROR_TOO_MANY_OBJECTS;
                 st.KeepGpuShare(id, inst, hold, globalHandle);
             }

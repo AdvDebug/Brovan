@@ -5,16 +5,10 @@ using Microsoft.Win32.SafeHandles;
 
 namespace Brovan.Core.Emulation.OS.Windows
 {
-    // Guest NT and KMT types map to OPAQUE_WIN32 on Windows and OPAQUE_FD on Linux and Android.
     internal static unsafe class ExternalMemoryWin32
     {
         internal const string GuestExtension = "VK_KHR_external_memory_win32";
         private const string FdExtension = "VK_KHR_external_memory_fd";
-
-        internal const uint OpaqueWin32 = (uint)BrovVulkConstants.VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT;
-        internal const uint OpaqueWin32Kmt = (uint)BrovVulkConstants.VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_KMT_BIT;
-        private const uint OpaqueFd = (uint)BrovVulkConstants.VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
-        private const uint GuestTypes = OpaqueWin32 | OpaqueWin32Kmt;
 
         private const int StImportMemoryFdInfo = BrovVulkConstants.VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR;
         private const int StMemoryGetFdInfo = BrovVulkConstants.VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR;
@@ -23,9 +17,6 @@ namespace Brovan.Core.Emulation.OS.Windows
         private static readonly int GetFdMemory = BrovVulkLayout.MemberOffset["VkMemoryGetFdInfoKHR.memory"];
         private static readonly int GetFdHandleType = BrovVulkLayout.MemberOffset["VkMemoryGetFdInfoKHR.handleType"];
         private static readonly int GetFdInfoSize = BrovVulkLayout.StructSize["VkMemoryGetFdInfoKHR"];
-
-        // F_DUPFD_CLOEXEC
-        private const int DuplicateDescriptorCloseOnExec = 1030;
 
         private static readonly IntPtr FdExtensionName = Marshal.StringToHGlobalAnsi(FdExtension);
         private static readonly IntPtr GetMemoryFdName = Marshal.StringToHGlobalAnsi("vkGetMemoryFdKHR");
@@ -44,18 +35,13 @@ namespace Brovan.Core.Emulation.OS.Windows
         private static readonly int GetWin32HandleType = BrovVulkLayout.MemberOffset["VkMemoryGetWin32HandleInfoKHR.handleType"];
         private static readonly int GetWin32InfoSize = BrovVulkLayout.StructSize["VkMemoryGetWin32HandleInfoKHR"];
 
-        // Android is Linux here.
-        private static bool UsesFd => GeneralHelper.IsLinux;
-
-        private static uint HostType => UsesFd ? OpaqueFd : OpaqueWin32;
-
-        internal static uint ToHost(uint types) => (types & GuestTypes) == 0 ? types : (types & ~GuestTypes) | HostType;
+        private static bool UsesFd => ExternalHandles.UsesFd;
 
         // Linux host handle types stay private to the host.
         private static uint ToGuest(uint types)
         {
-            uint kept = UsesFd ? 0 : types & ~OpaqueWin32Kmt;
-            return (types & HostType) != 0 ? kept | GuestTypes : kept;
+            uint kept = UsesFd ? 0 : types & ~ExternalHandles.OpaqueWin32Kmt;
+            return (types & ExternalHandles.HostType) != 0 ? kept | ExternalHandles.GuestTypes : kept;
         }
 
         internal static bool Advertises(Dictionary<string, uint> hostExtensions) => UsesFd && hostExtensions.ContainsKey(FdExtension);
@@ -82,7 +68,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             }
         }
 
-        internal static void BufferInfo(IntPtr info) => *(uint*)(info + BufferInfoHandleType) = ToHost(*(uint*)(info + BufferInfoHandleType));
+        internal static void BufferInfo(IntPtr info) => *(uint*)(info + BufferInfoHandleType) = ExternalHandles.ToHost(*(uint*)(info + BufferInfoHandleType));
 
         internal static void BufferProperties(IntPtr properties) => MemoryPropertiesToGuest(properties + BufferMemoryProperties);
 
@@ -97,7 +83,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             for (IntPtr node = *(IntPtr*)(info + VkOffsets.NodePNext); node != IntPtr.Zero; node = *(IntPtr*)(node + VkOffsets.NodePNext))
             {
                 if (*(int*)node == sType)
-                    *(uint*)(node + offset) = ToHost(*(uint*)(node + offset));
+                    *(uint*)(node + offset) = ExternalHandles.ToHost(*(uint*)(node + offset));
             }
         }
 
@@ -107,19 +93,18 @@ namespace Brovan.Core.Emulation.OS.Windows
             duplicate = null;
             if (!UsesFd)
             {
-                *(uint*)(node + ImportWin32HandleType) = OpaqueWin32;
+                *(uint*)(node + ImportWin32HandleType) = ExternalHandles.OpaqueWin32;
                 *(IntPtr*)(node + ImportWin32Handle) = share.DangerousGetHandle();
                 return true;
             }
 
-            int fd = NativeUnixImports.Fcntl((int)share.DangerousGetHandle(), DuplicateDescriptorCloseOnExec, 0);
-            if (fd < 0)
+            duplicate = ExternalHandles.DuplicateFd(share);
+            if (duplicate == null)
                 return false;
 
-            duplicate = new SafeFileHandle(fd, ownsHandle: true);
             *(int*)node = StImportMemoryFdInfo;
-            *(uint*)(node + ImportFdHandleType) = OpaqueFd;
-            *(int*)(node + ImportFd) = fd;
+            *(uint*)(node + ImportFdHandleType) = ExternalHandles.OpaqueFd;
+            *(int*)(node + ImportFd) = (int)duplicate.DangerousGetHandle();
             return true;
         }
 
@@ -133,7 +118,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 new Span<byte>(info, GetWin32InfoSize).Clear();
                 *(int*)info = BrovVulkConstants.VK_STRUCTURE_TYPE_MEMORY_GET_WIN32_HANDLE_INFO_KHR;
                 *(IntPtr*)(info + GetWin32Memory) = memory;
-                *(uint*)(info + GetWin32HandleType) = OpaqueWin32;
+                *(uint*)(info + GetWin32HandleType) = ExternalHandles.OpaqueWin32;
                 IntPtr handle = IntPtr.Zero;
                 int rr = (int)BrovVulkApi.vkGetMemoryWin32HandleKHR(device, (IntPtr)info, (IntPtr)(&handle));
                 if (rr >= 0 && handle != IntPtr.Zero)
@@ -148,7 +133,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             new Span<byte>(fdInfo, GetFdInfoSize).Clear();
             *(int*)fdInfo = StMemoryGetFdInfo;
             *(IntPtr*)(fdInfo + GetFdMemory) = memory;
-            *(uint*)(fdInfo + GetFdHandleType) = OpaqueFd;
+            *(uint*)(fdInfo + GetFdHandleType) = ExternalHandles.OpaqueFd;
             int fd = -1;
             int result = ((delegate* unmanaged<IntPtr, IntPtr, int*, int>)getMemoryFd)(device, (IntPtr)fdInfo, &fd);
             if (result >= 0 && fd >= 0)
@@ -163,42 +148,17 @@ namespace Brovan.Core.Emulation.OS.Windows
         internal readonly uint HandleTypes;
         private readonly ulong Size;
         private readonly uint MemoryTypeIndex;
-        private readonly byte[]? DeviceUuid;
-        private readonly byte[]? DriverUuid;
+        private readonly ExportedFrom From;
 
-        private ExportedMemory(uint handleTypes, ulong size, uint memoryTypeIndex, byte[]? deviceUuid, byte[]? driverUuid)
+        internal ExportedMemory(GenState st, IntPtr device, uint handleTypes, ulong size, uint memoryTypeIndex)
         {
             HandleTypes = handleTypes;
             Size = size;
             MemoryTypeIndex = memoryTypeIndex;
-            DeviceUuid = deviceUuid;
-            DriverUuid = driverUuid;
+            From = new ExportedFrom(st, device);
         }
 
-        internal static ExportedMemory Of(GenState st, IntPtr device, uint handleTypes, ulong size, uint memoryTypeIndex)
-        {
-            Identify(st, device, out byte[]? deviceUuid, out byte[]? driverUuid);
-            return new ExportedMemory(handleTypes, size, memoryTypeIndex, deviceUuid, driverUuid);
-        }
-
-        internal bool Accepts(GenState st, IntPtr device, ulong size, uint memoryTypeIndex)
-        {
-            Identify(st, device, out byte[]? deviceUuid, out byte[]? driverUuid);
-            return size == Size && memoryTypeIndex == MemoryTypeIndex && SameUuid(deviceUuid, DeviceUuid) && SameUuid(driverUuid, DriverUuid);
-        }
-
-        private static void Identify(GenState st, IntPtr device, out byte[]? deviceUuid, out byte[]? driverUuid)
-        {
-            deviceUuid = null;
-            driverUuid = null;
-            if (!st.TryGetDevicePhysical(device, out IntPtr physicalDevice))
-                return;
-
-            VulkanStandIns.DeviceGaps gaps = VulkanStandIns.Gaps(physicalDevice);
-            deviceUuid = gaps.DeviceUuid;
-            driverUuid = gaps.DriverUuid;
-        }
-
-        private static bool SameUuid(byte[]? a, byte[]? b) => a == null ? b == null : b != null && a.AsSpan().SequenceEqual(b);
+        internal bool Accepts(GenState st, IntPtr device, ulong size, uint memoryTypeIndex) =>
+            size == Size && memoryTypeIndex == MemoryTypeIndex && From.IsSame(new ExportedFrom(st, device));
     }
 }

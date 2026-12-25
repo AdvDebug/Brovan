@@ -258,15 +258,21 @@ namespace Brovan.Core.Emulation
         IntPtr HostXcbConnection();
 
         // Takes ownership of Host and retains Source for imports. Release Hold with ReleaseGpuShare.
-        bool TryShareGpuMemory(SafeHandle Host, object Source, out uint GlobalHandle, out object Hold);
+        bool TryShareGpuObject(GpuShareKind Kind, SafeHandle Host, object Source, bool NtSharing, out uint GlobalHandle, out object Hold);
 
         // Access uses DXGI shared resource flags.
         ulong OpenGpuShareHandle(object Hold, uint Access);
 
         // Release a non-null reference with ReleaseGpuShare.
-        object? ReferenceGpuShare(ulong GuestValue, bool NtHandle, out SafeHandle? Host, out object? Source, out uint GlobalHandle);
+        object? ReferenceGpuShare(GpuShareKind Kind, ulong GuestValue, bool NtHandle, out SafeHandle? Host, out object? Source, out uint GlobalHandle);
 
         void ReleaseGpuShare(object Hold);
+    }
+
+    public enum GpuShareKind : byte
+    {
+        Memory,
+        Semaphore,
     }
 
     [Flags]

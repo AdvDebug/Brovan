@@ -100,6 +100,8 @@ namespace Brovan.Core.Emulation.OS.Windows
         internal static readonly int DeviceCreateInfoExtensionCount = BrovVulkLayout.MemberOffset["VkDeviceCreateInfo.enabledExtensionCount"];
         internal static readonly int DeviceCreateInfoExtensionNames = BrovVulkLayout.MemberOffset["VkDeviceCreateInfo.ppEnabledExtensionNames"];
 
+        private static readonly int ExportFenceHandleTypes = BrovVulkLayout.MemberOffset["VkExportFenceCreateInfo.handleTypes"];
+        private static readonly int ExternalFenceHandleTypes = BrovVulkLayout.MemberOffset["VkExternalFenceProperties.exportFromImportedHandleTypes"];
         // Every feature struct shares the VkPhysicalDeviceFeatures2 header.
         private static readonly int FeatureBits = BrovVulkLayout.MemberOffset["VkPhysicalDeviceFeatures2.features"];
         private static readonly int Vulkan12DrawIndirectCount = BrovVulkLayout.MemberOffset["VkPhysicalDeviceVulkan12Features.drawIndirectCount"];
@@ -382,6 +384,8 @@ namespace Brovan.Core.Emulation.OS.Windows
             public bool RobustImageAccess2;
             public bool NullDescriptor;
             public bool TimelineSemaphore;
+            public bool SharesTimelineSemaphores;
+            public bool SharesBinarySemaphores;
             public int CompilingProbes;
             public bool ServesDivisorExt;
             public uint MaxVertexAttribDivisor;
@@ -529,6 +533,8 @@ namespace Brovan.Core.Emulation.OS.Windows
                 HostFeatures(physicalDevice, StPhysicalDeviceTimelineSemaphoreFeatures, timeline);
                 gaps.TimelineSemaphore = *(uint*)(timeline + TimelineFeature) != 0;
             }
+
+            ExternalSemaphoreWin32.Probe(physicalDevice, gaps);
         }
 
         internal static bool AdvertisesExtension(IntPtr physicalDevice, string name)
@@ -540,6 +546,8 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return gaps.ServesDivisorExt;
             if (name == ExternalMemoryWin32.GuestExtension)
                 return ExternalMemoryWin32.Advertises(gaps.HostExtensions);
+            if (name == ExternalSemaphoreWin32.GuestExtension)
+                return true;
 
             foreach ((int bit, string candidate, _) in Extensions)
             {
@@ -1280,6 +1288,9 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (text == ExternalMemoryWin32.GuestExtension)
                 return ExternalMemoryWin32.HostExtensionName(name);
 
+            if (text == ExternalSemaphoreWin32.GuestExtension)
+                return ExternalSemaphoreWin32.HostExtensionName(name, gaps);
+
             foreach ((int bit, string candidate, _) in Extensions)
             {
                 if (string.Equals(candidate, text, StringComparison.Ordinal))
@@ -1422,6 +1433,19 @@ namespace Brovan.Core.Emulation.OS.Windows
         {
             if (properties != IntPtr.Zero)
                 ExternalMemoryWin32.BufferProperties(properties);
+        }
+
+        // VK_KHR_external_fence_win32 is withheld, so no fence type can be exported or imported.
+        internal static void ExternalFenceProperties(IntPtr properties)
+        {
+            if (properties != IntPtr.Zero)
+                new Span<uint>((void*)(properties + ExternalFenceHandleTypes), 3).Clear();
+        }
+
+        internal static int CreateFence(IntPtr createInfo)
+        {
+            byte* export = createInfo == IntPtr.Zero ? null : GenState.FindNode(createInfo, BrovVulkConstants.VK_STRUCTURE_TYPE_EXPORT_FENCE_CREATE_INFO);
+            return export != null && *(uint*)(export + ExportFenceHandleTypes) != 0 ? BrovVulkConstants.VK_ERROR_INVALID_EXTERNAL_HANDLE : 0;
         }
 
         internal static void QueueFamilyProperties(IntPtr physicalDevice, uint count, IntPtr properties, int stride, int flagsOffset)

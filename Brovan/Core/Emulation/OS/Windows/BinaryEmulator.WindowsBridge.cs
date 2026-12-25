@@ -75,45 +75,78 @@ namespace Brovan.Core.Emulation
 
         void IGuestMemory.ReleaseSharedStorage(IntPtr Storage) => _emulator.ReleaseSharedStorage(Storage);
 
-        bool IGuestMemory.TryShareGpuMemory(SafeHandle Host, object Source, out uint GlobalHandle, out object Hold)
+        bool IGuestMemory.TryShareGpuObject(GpuShareKind Kind, SafeHandle Host, object Source, bool NtSharing, out uint GlobalHandle, out object Hold)
         {
             GlobalHandle = 0;
             Hold = null;
             DxgkProcess Process = WinHelper.DxgkProcess;
-            if (!DxgkHostShare.TryCreate(Process, Host, Source, out DxgkHostShare Share)
-                || !DxgkSharedResource.TryCreateGpuShare(this, Process, Share, out DxgkSharedResource Resource))
+            if (!DxgkHostShare.TryCreate(Process, Host, Source, out DxgkHostShare Share))
                 return false;
 
-            GlobalHandle = Resource.GlobalName.GlobalHandle;
-            Hold = Resource;
+            DxgkNtObject Shared;
+            if (Kind == GpuShareKind.Semaphore)
+            {
+                if (!DxgkSharedSyncObject.TryCreateGpuShare(this, Process, Share, NtSharing, out DxgkSharedSyncObject Sync))
+                    return false;
+
+                Shared = Sync;
+            }
+            else
+            {
+                if (!DxgkSharedResource.TryCreateGpuShare(this, Process, Share, out DxgkSharedResource Resource))
+                    return false;
+
+                Resource.NtSecuritySharing = NtSharing;
+                Shared = Resource;
+            }
+
+            GlobalHandle = ((IDxgkNamed)Shared).GlobalName.GlobalHandle;
+            Hold = Shared;
             return true;
         }
 
-        ulong IGuestMemory.OpenGpuShareHandle(object Hold, uint Access) =>
-            ((DxgkSharedResource)Hold).OpenHandle(this, DxgkSharedResource.MapAccess(Access));
+        ulong IGuestMemory.OpenGpuShareHandle(object Hold, uint Access) => ((DxgkNtObject)Hold).OpenHandle(this,
+            Hold is DxgkSharedSyncObject ? DxgkSharedSyncObject.MapAccess(Access) : DxgkSharedResource.MapAccess(Access));
 
-        object? IGuestMemory.ReferenceGpuShare(ulong GuestValue, bool NtHandle, out SafeHandle? Host, out object? Source, out uint GlobalHandle)
+        object? IGuestMemory.ReferenceGpuShare(GpuShareKind Kind, ulong GuestValue, bool NtHandle, out SafeHandle? Host, out object? Source, out uint GlobalHandle)
         {
-            DxgkSharedResource Resource = null;
-            if (NtHandle)
-                DxgkSharedAllocation.ReferenceResource(this, GuestValue, AccessMask.None, out Resource, out _);
-            else if (GuestValue <= uint.MaxValue)
-                DxgkGlobalShare.TryFind(WinHelper.DxgkProcess, (uint)GuestValue, out Resource);
+            DxgkNtObject Shared;
+            DxgkHostShare Share;
+            if (Kind == GpuShareKind.Semaphore)
+            {
+                DxgkSharedSyncObject Sync = null;
+                if (NtHandle)
+                    WinHelper.ReferenceObjectByHandle(GuestValue, AccessMask.None, out Sync);
+                else if (GuestValue <= uint.MaxValue)
+                    DxgkGlobalShare.TryFind(WinHelper.DxgkProcess, (uint)GuestValue, out Sync);
+                Shared = Sync;
+                Share = Sync?.HostShare;
+            }
+            else
+            {
+                DxgkSharedResource Resource = null;
+                if (NtHandle)
+                    DxgkSharedAllocation.ReferenceResource(this, GuestValue, AccessMask.None, out Resource, out _);
+                else if (GuestValue <= uint.MaxValue)
+                    DxgkGlobalShare.TryFind(WinHelper.DxgkProcess, (uint)GuestValue, out Resource);
+                Shared = Resource;
+                Share = Resource?.GpuShare;
+            }
 
             Host = null;
             Source = null;
             GlobalHandle = 0;
-            if (Resource is not { IsReleased: false, GpuShare: DxgkHostShare Share })
+            if (Share == null || Shared.IsReleased)
                 return null;
 
-            Resource.Reference();
+            Shared.Reference();
             Host = Share.Host;
             Source = Share.Source;
-            GlobalHandle = Resource.GlobalName?.GlobalHandle ?? 0;
-            return Resource;
+            GlobalHandle = ((IDxgkNamed)Shared).GlobalName?.GlobalHandle ?? 0;
+            return Shared;
         }
 
-        void IGuestMemory.ReleaseGpuShare(object Hold) => ((DxgkSharedResource)Hold).Unreference(this);
+        void IGuestMemory.ReleaseGpuShare(object Hold) => ((DxgkNtObject)Hold).Unreference(this);
 
         internal ulong TEB => WindowsGuest?.GetCurrentTeb(this) ?? 0;
 

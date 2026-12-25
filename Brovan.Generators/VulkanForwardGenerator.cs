@@ -594,7 +594,6 @@ namespace Brovan.Generators
 
         private static readonly Dictionary<string, string> ExtDenylist = new Dictionary<string, string>
         {
-            ["VK_KHR_external_semaphore_win32"] = "host handle crosses the boundary",
             ["VK_KHR_external_fence_win32"] = "host handle crosses the boundary",
             ["VK_KHR_win32_keyed_mutex"] = "host handle crosses the boundary",
             ["VK_NV_external_memory_win32"] = "host handle crosses the boundary",
@@ -643,6 +642,7 @@ namespace Brovan.Generators
         {
             ["VK_KHR_maintenance6"] = new[] { "VkBindMemoryStatus" },
             ["VK_KHR_external_memory_win32"] = new[] { "VkExportMemoryWin32HandleInfoKHR" },
+            ["VK_KHR_external_semaphore_win32"] = new[] { "VkExportSemaphoreWin32HandleInfoKHR", "VkD3D12FenceSubmitInfoKHR" },
             ["VK_EXT_debug_utils"] = new[] { "VkDebugUtilsMessengerCreateInfoEXT", "VkDebugUtilsObjectNameInfoEXT" },
         };
 
@@ -652,6 +652,8 @@ namespace Brovan.Generators
         {
             ["vkGetMemoryWin32HandleKHR"] = "BrovVulkGenMemory.GetMemoryWin32Handle",
             ["vkGetMemoryWin32HandlePropertiesKHR"] = "BrovVulkGenMemory.GetMemoryWin32HandleProperties",
+            ["vkGetSemaphoreWin32HandleKHR"] = "ExternalSemaphoreWin32.GetHandle",
+            ["vkImportSemaphoreWin32HandleKHR"] = "ExternalSemaphoreWin32.Import",
             ["vkWaitForFences"] = "BrovVulkParks.WaitForFences",
             ["vkWaitSemaphores"] = "BrovVulkParks.WaitSemaphores",
             ["vkAcquireNextImageKHR"] = "BrovVulkParks.AcquireNextImage",
@@ -2447,6 +2449,7 @@ namespace Brovan.Generators
                 if (outIdx < 0 || infoIdx < 0)
                     return null;
                 post.Add("                if (rr >= 0) st.NoteSemaphore(p" + outIdx + ", p" + infoIdx + ");");
+                post.Add("                if (rr >= 0) ExternalSemaphoreWin32.NoteExport(st, p0, p" + outIdx + ", exported);");
             }
 
             if (c.Name == "vkGetSemaphoreCounterValue")
@@ -3042,6 +3045,12 @@ namespace Brovan.Generators
                     b.Append("                VulkanStandIns.ExternalBufferInfo(p1);\n");
                     post.Insert(0, "                VulkanStandIns.ExternalBufferProperties(p2);");
                     return false;
+                case "vkGetPhysicalDeviceExternalSemaphoreProperties":
+                    post.Insert(0, "                ExternalSemaphoreWin32.Properties(p0, p1, p2);");
+                    return false;
+                case "vkGetPhysicalDeviceExternalFenceProperties":
+                    post.Insert(0, "                VulkanStandIns.ExternalFenceProperties(p2);");
+                    return false;
                 case "vkGetPhysicalDeviceQueueFamilyProperties":
                     post.Insert(0, "                VulkanStandIns.QueueFamilyProperties(p0, p1c, p1a, BrovVulkLayout.StructSize[\"VkQueueFamilyProperties\"], BrovVulkLayout.MemberOffset[\"VkQueueFamilyProperties.queueFlags\"]);");
                     return false;
@@ -3191,6 +3200,18 @@ namespace Brovan.Generators
             if (name == "vkCreateImageView" && device != null)
             {
                 b.Append("                int early = VulkanStandIns.CreateImageView(st, ").Append(device).Append(", p1);\n");
+                return true;
+            }
+
+            if (name == "vkCreateSemaphore" && device != null)
+            {
+                b.Append("                int early = ExternalSemaphoreWin32.Create(st, ").Append(device).Append(", p1, out uint exported);\n");
+                return true;
+            }
+
+            if (name == "vkCreateFence")
+            {
+                b.Append("                int early = VulkanStandIns.CreateFence(p1);\n");
                 return true;
             }
 

@@ -145,7 +145,7 @@ internal sealed unsafe class FuzzGuest : IGuestMemory, IDisposable
 
     public IntPtr HostXcbConnection() => IntPtr.Zero;
 
-    public bool TryShareGpuMemory(SafeHandle Host, object Source, out uint GlobalHandle, out object Hold)
+    public bool TryShareGpuObject(GpuShareKind Kind, SafeHandle Host, object Source, bool NtSharing, out uint GlobalHandle, out object Hold)
     {
         Host.Dispose();
         GlobalHandle = 0;
@@ -155,7 +155,7 @@ internal sealed unsafe class FuzzGuest : IGuestMemory, IDisposable
 
     public ulong OpenGpuShareHandle(object Hold, uint Access) => 0;
 
-    public object? ReferenceGpuShare(ulong GuestValue, bool NtHandle, out SafeHandle? Host, out object? Source, out uint GlobalHandle)
+    public object? ReferenceGpuShare(GpuShareKind Kind, ulong GuestValue, bool NtHandle, out SafeHandle? Host, out object? Source, out uint GlobalHandle)
     {
         Host = null;
         Source = null;

@@ -471,6 +471,16 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         // NT: dxgkrnl's generic mapping for DxgkSharedSyncObject.
         internal static AccessMask MapAccess(uint Desired) => (AccessMask)NtAccessCheck.ApplyGenericMapping(Desired, 0x20001, 0x20002, 0x120000, 0x1F0003);
 
+        internal static bool TryCreateGpuShare(BinaryEmulator Instance, DxgkProcess Process, DxgkHostShare Share, bool NtSharing, out DxgkSharedSyncObject Shared)
+        {
+            DxgkSharedSyncObject Created = new() { HostShare = Share, NtSecuritySharing = NtSharing };
+            Created.InsertHeld(Instance);
+            Shared = DxgkGlobalShare.TryName(Process, Created) ? Created : null;
+            if (Shared == null)
+                Created.Unreference(Instance);
+            return Shared != null;
+        }
+
         // NT opens every kind of sync object this way but a monitored fence.
         internal NTSTATUS TryOpen(BinaryEmulator Instance, DxgkProcess Process, out DxgkOpenedSyncObject Opened)
         {

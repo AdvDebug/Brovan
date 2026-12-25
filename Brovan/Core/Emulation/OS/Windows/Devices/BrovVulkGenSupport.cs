@@ -858,6 +858,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         // Devices with Win32 memory enabled map to vkGetMemoryFdKHR when available.
         private readonly Dictionary<IntPtr, IntPtr> _win32MemoryDevices = new Dictionary<IntPtr, IntPtr>();
         private readonly Dictionary<uint, ExportedMemory> _exports = new Dictionary<uint, ExportedMemory>();
+        private readonly Dictionary<IntPtr, ExportedSemaphore> _semaphoreExports = new Dictionary<IntPtr, ExportedSemaphore>();
         private uint _next = 1;
         private readonly HashSet<uint> _lostDevices = new HashSet<uint>();
         private readonly Dictionary<uint, IntPtr> _ownerKeys = new Dictionary<uint, IntPtr>();
@@ -1148,6 +1149,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                             break;
                         case "VkSemaphore":
                             _timelines.Remove(e.Ptr);
+                            _semaphoreExports.Remove(e.Ptr);
                             break;
                         case "VkFence":
                             _signalledFences.Remove(e.Ptr);
@@ -2014,9 +2016,11 @@ namespace Brovan.Core.Emulation.OS.Windows
                 _timelines.TryAdd(semaphore, 0);
         }
 
+        public bool IsTimeline(IntPtr semaphore) => _timelines.ContainsKey(semaphore);
+
         public void CheckTimeline(IntPtr semaphore)
         {
-            if (!_timelines.ContainsKey(semaphore))
+            if (!IsTimeline(semaphore))
                 throw new InvalidOperationException("BrovVulk generic: the semaphore is not a timeline semaphore.");
         }
 
@@ -4507,8 +4511,16 @@ namespace Brovan.Core.Emulation.OS.Windows
             return found;
         }
 
-        public void KeepGpuShare(uint id, IGuestMemory owner, object hold, uint globalHandle) =>
+        public void KeepGpuShare(uint id, IGuestMemory owner, object hold, uint globalHandle)
+        {
+            if (_gpuShares.TryGetValue(id, out GpuShare? replaced))
+                replaced.Owner.ReleaseGpuShare(replaced.Hold);
             _gpuShares[id] = new GpuShare { Owner = owner, Hold = hold, GlobalHandle = globalHandle };
+        }
+
+        public void SetSemaphoreExport(IntPtr semaphore, ExportedSemaphore export) => _semaphoreExports[semaphore] = export;
+
+        public ExportedSemaphore? SemaphoreExport(IntPtr semaphore) => _semaphoreExports.TryGetValue(semaphore, out ExportedSemaphore? export) ? export : null;
 
         public void KeepViewableStorage(uint id, IGuestMemory owner, IntPtr storage, ulong size, uint hostType) =>
             _viewableStorage[id] = new ViewableStorage { Owner = owner, Storage = storage, Size = size, HostType = hostType };
