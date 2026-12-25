@@ -52,8 +52,9 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 Flags = BinaryPrimitives.ReadUInt32LittleEndian(Buffer.Slice(FlagsOffset, 4)),
                 HotspotX = BinaryPrimitives.ReadInt16LittleEndian(Buffer.Slice(HotspotOffset, 2)),
                 HotspotY = BinaryPrimitives.ReadInt16LittleEndian(Buffer.Slice(HotspotOffset + 2, 2)),
-                MaskBitmap = BinaryPrimitives.ReadUInt64LittleEndian(Buffer.Slice(MaskBitmapOffset, 8)),
-                ColorBitmap = BinaryPrimitives.ReadUInt64LittleEndian(Buffer.Slice(ColorBitmapOffset, 8)),
+                // A GDI handle has 32 bits, and a 32-bit user32 extends its sign.
+                MaskBitmap = BinaryPrimitives.ReadUInt32LittleEndian(Buffer.Slice(MaskBitmapOffset, 4)),
+                ColorBitmap = BinaryPrimitives.ReadUInt32LittleEndian(Buffer.Slice(ColorBitmapOffset, 4)),
                 BitsPerPixel = BinaryPrimitives.ReadUInt32LittleEndian(Buffer.Slice(BppOffset, 4)),
                 Width = BinaryPrimitives.ReadInt32LittleEndian(Buffer.Slice(WidthOffset, 4)),
                 Height = BinaryPrimitives.ReadInt32LittleEndian(Buffer.Slice(HeightOffset, 4)),
