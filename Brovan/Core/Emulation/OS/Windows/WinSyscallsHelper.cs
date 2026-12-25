@@ -6566,6 +6566,10 @@ namespace Brovan.Core.Emulation.OS.Windows
                     break;
 
                 case WinWindowCreationStep.NonClientCreate:
+                    // SetParent has linked it already.
+                    if (Window.ParentHwnd != Creation.LinkParent)
+                        break;
+
                     // The parent does not know its new child yet, so its end left the child alone.
                     if (Creation.HasLocalParent && !ForeignParents.ContainsKey(Window.ParentHwnd) && GetWindow(Window.ParentHwnd) is not { Destroyed: false })
                     {
@@ -6608,6 +6612,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                         break;
 
                     case WinWindowCreationStep.NonClientCreate:
+                        Creation.LinkParent = Window.ParentHwnd;
                         Creation.HasLocalParent = Window.ParentHwnd != 0 && WinWindows.ContainsKey(Window.ParentHwnd);
                         if (Win32kHelper.SendWindowCreateMessage(Emulator, Window, Win32kHelper.WM_NCCREATE, Creation))
                             return true;
@@ -12350,9 +12355,9 @@ namespace Brovan.Core.Emulation.OS.Windows
         {
             if (Window.ParentHwnd != 0 && OwnChildrenOf(Window.ParentHwnd) is { } Row)
             {
-                if (!Row.Contains(Window.Hwnd))
-                    Row.Add(Window.Hwnd);
-
+                // SetParent can have put it on top.
+                Row.Remove(Window.Hwnd);
+                Row.Add(Window.Hwnd);
                 PlaceChild(Window, WindowPlacing.Bottom);
                 RefreshRow(Window.ParentHwnd);
                 return;

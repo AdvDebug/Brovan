@@ -1124,6 +1124,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         internal ulong Owner;
         internal ulong Menu;
         internal bool Named;
+        internal ulong LinkParent;
         internal bool HasLocalParent;
         internal uint Style;
         internal int X;
