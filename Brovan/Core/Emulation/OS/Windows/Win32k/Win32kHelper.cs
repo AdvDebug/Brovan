@@ -10794,6 +10794,8 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         internal const uint ScMaximize = 0xF030;
         internal const uint ScClose = 0xF060;
         internal const uint ScRestore = 0xF120;
+        private const uint ScScreenSave = 0xF140;
+        private const uint ScMonitorPower = 0xF170;
 
         // NT: xxxDWP_NCMouse. A size command names its edge from 1 in the order of the hit codes.
         private static uint GetFrameCommand(Win32kState State, WinWindow Window, uint Message, uint Hit)
@@ -10832,9 +10834,18 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             return Hit == HtCaption ? ScMove | HtCaption : Hit >= HtLeft && Hit <= HtBottomRight ? ScSize | (Hit - HtLeft + 1) : 0;
         }
 
+        // NT: xxxSysCommand asks this before its hook. The three commands are not about the window.
+        private static bool TakesSystemCommand(BinaryEmulator Instance, WinWindow Window, uint Command)
+            => Command is Win32kMenu.ScTaskList or ScScreenSave or ScMonitorPower
+                || GetCaptureOfThread(Instance, Instance.CurrentThread.ThreadId) == 0 && (Window.Style & WindowStyleDisabled) == 0;
+
         // NT: xxxSysCommand. The host runs the move and size loop, and its moves arrive as those of a host frame do.
         internal static void RunSystemCommand(BinaryEmulator Instance, WinWindow Window, uint Command, ulong LParam, bool Asked, out bool Deferred)
         {
+            // NT: the code of an accelerator is no position.
+            if (LParam == Win32kHelper.AcceleratorCode)
+                LParam = 0;
+
             Deferred = !Asked && Instance.WinHelper.Hooks.Ask(WindowHooks.HcbtSysCommand, Command & 0xFFF0, LParam, new WinHookedSystemCommand(Window.Hwnd, Command, LParam));
             if (Deferred)
                 return;
@@ -10848,8 +10859,8 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                         Instance.WinHelper.GuiManager?.EnqueueFrameDrag(Window.Hwnd, Command);
                     return;
 
-                case ScMinimize:
-                case ScMaximize:
+                case ScMinimize when !Window.Minimized:
+                case ScMaximize when Window.Minimized || !Window.Maximized:
                 case ScRestore:
                     Deferred = NtUserShowWindow.Show(Instance, Window, (Command & 0xFFF0) switch
                     {
@@ -13945,6 +13956,12 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             if (Message == WindowPrint.WM_PRINT)
             {
                 Status = Win32kRoutine.Start(Instance, Routine => WindowPrint.Print(Instance, Routine, Window, WParam, LParam));
+                return true;
+            }
+
+            if (Message == WM_SYSCOMMAND && !TakesSystemCommand(Instance, Window, (uint)WParam & 0xFFF0))
+            {
+                Instance.SetRawSyscallReturn(0);
                 return true;
             }
 

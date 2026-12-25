@@ -20,9 +20,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             switch (Message)
             {
                 case WM_SYSCOMMAND when (WParam & 0xFFF0) is MenuLoop.ScKeyMenu or MenuLoop.ScMouseMenu:
-                    if (Win32kHelper.GetCaptureOfThread(Instance, Instance.CurrentThread.ThreadId) == 0 && (Window.Style & Win32kHelper.WindowStyleDisabled) == 0)
-                        return MenuLoop.TryStartBar(Instance, Window, (uint)WParam & 0xFFF0, LParam, out Status);
-                    break;
+                    return MenuLoop.TryStartBar(Instance, Window, (uint)WParam & 0xFFF0, LParam, out Status);
 
                 case Win32kHelper.WM_SYSKEYDOWN when (LParam & AltHeld) != 0:
                     State.F10Down = false;

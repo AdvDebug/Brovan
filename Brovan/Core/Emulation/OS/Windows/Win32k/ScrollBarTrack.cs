@@ -82,10 +82,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             uint Command = (uint)WParam;
             if (Message == WM_SYSCOMMAND && (Command & 0xFFF0) is ScVScroll or ScHScroll)
             {
-                if (Win32kHelper.GetCaptureOfThread(Instance, Instance.CurrentThread.ThreadId) != 0 || (Window.Style & Win32kHelper.WindowStyleDisabled) != 0)
-                    Instance.SetRawSyscallReturn(0);
-                else
-                    Status = Win32kRoutine.Start(Instance, Routine => AnswerCommand(Instance, Routine, State, Window, Command, LParam));
+                Status = Win32kRoutine.Start(Instance, Routine => AnswerCommand(Instance, Routine, State, Window, Command, LParam));
                 return true;
             }
 

@@ -15,7 +15,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         private const int AcceleratorAlt = 0x10;
         private const int AcceleratorLast = 0x80;
 
-        private const uint AcceleratorCode = 0x00010000;
+        internal const uint AcceleratorCode = 0x00010000;
         private const uint SystemCommandMask = 0xF000;
 
         private const uint WM_COMMAND = 0x0111;

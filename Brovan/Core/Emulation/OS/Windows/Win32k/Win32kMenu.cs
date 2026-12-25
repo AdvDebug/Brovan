@@ -130,7 +130,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         internal const ulong HbmMenuPopupMinimize = 11;
         internal const ulong HbmMenuCallback = ulong.MaxValue;
 
-        private const uint ScTaskList = 0xF130;
+        internal const uint ScTaskList = 0xF130;
 
         internal const uint MenuFlagPopup = 0x0001;
         internal const uint MenuFlagRightToLeft = 0x0020;
