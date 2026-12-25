@@ -60,7 +60,7 @@ namespace Brovan.Core.Emulation
         void IGuestMemory.ReleaseHostWindowHold(object Hold) => WinHelper.ReleaseHostWindowHold(Hold);
 
         OS.SharedHelpers.DpiAwareness IGuestMemory.GetHostWindowAwareness(object Hold)
-            => Hold is OS.SharedHelpers.SurfaceHold Held ? Held.Host.DpiAwareness : Win32kDpi.GetHostAwareness(Win32kDpi.GetProcessContext(this));
+            => Hold is OS.SharedHelpers.PresenterHold Held ? Held.Host.DpiAwareness : Win32kDpi.GetHostAwareness(Win32kDpi.GetProcessContext(this));
 
         IntPtr IGuestMemory.HostXcbConnection() => WinHelper.HostXcbConnection();
 
