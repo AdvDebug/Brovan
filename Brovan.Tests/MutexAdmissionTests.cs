@@ -12,26 +12,28 @@ namespace Brovan.Tests
         }
 
         [Fact]
-        public void AWaitSetMarksAMutexInIt()
+        public void AWaitThatEndedLetsAMutexMove()
         {
-            WinMutex Waited = new WinMutex { Signaled = true };
-            WinMutex Outside = new WinMutex { Signaled = true };
+            WinMutex Mutex = new WinMutex { Signaled = true };
             WindowsThreadState State = new WindowsThreadState();
-            State.AddWaitObject(Waited, Waited);
-
+            State.AddWaitObject(Mutex, Mutex);
             Assert.True(State.TryMarkWaitObjectsUsedLocally());
+            Assert.True(State.NamesWaitObject(Mutex));
+            State.ClearWaitObjects();
 
-            Assert.True(Waited.EverWaitedLocally);
-            Assert.False(Outside.EverWaitedLocally);
+            Assert.False(State.NamesWaitObject(Mutex));
+            Assert.True(Mutex.TryMove(null, 0, 0, false));
         }
 
         [Fact]
-        public void AMutexThatAWaitNamedDoesNotMove()
+        public void AMutexOfAWaitThatCannotStartAgainDoesNotMove()
         {
             WinMutex Mutex = Owned(7, 1);
-            Assert.True(Mutex.TryMarkWaitedLocally());
+            WindowsThreadState State = new WindowsThreadState();
+            State.AddWaitObject(Mutex, Mutex);
+            Assert.True(State.TryMarkWaitObjectsUsedLocally(KeepsLocal: true));
 
-            Assert.False(Mutex.TryMove(7, 1, false));
+            Assert.False(Mutex.TryMove(null, 7, 1, false));
             Assert.False(Mutex.IsMoved);
         }
 
@@ -43,10 +45,10 @@ namespace Brovan.Tests
             Assert.Equal((7u, 2, false), (Owner, Recursion, WasAbandoned));
 
             Mutex.RecursionCount = 1;
-            Assert.False(Mutex.TryMove(Owner, Recursion, WasAbandoned));
-            Assert.False(Mutex.TryMove(8, 1, false));
-            Assert.False(Mutex.TryMove(7, 1, true));
-            Assert.True(Mutex.TryMove(7, 1, false));
+            Assert.False(Mutex.TryMove(null, Owner, Recursion, WasAbandoned));
+            Assert.False(Mutex.TryMove(null, 8, 1, false));
+            Assert.False(Mutex.TryMove(null, 7, 1, true));
+            Assert.True(Mutex.TryMove(null, 7, 1, false));
             Assert.True(Mutex.IsMoved);
         }
 
@@ -54,8 +56,8 @@ namespace Brovan.Tests
         public void AMutexMovesOnce()
         {
             WinMutex Mutex = new WinMutex { Signaled = true };
-            Assert.True(Mutex.TryMove(0, 0, false));
-            Assert.False(Mutex.TryMove(0, 0, false));
+            Assert.True(Mutex.TryMove(null, 0, 0, false));
+            Assert.False(Mutex.TryMove(null, 0, 0, false));
         }
 
         [Fact]
@@ -63,12 +65,11 @@ namespace Brovan.Tests
         {
             WinMutex Mutex = new WinMutex { Signaled = true };
             Assert.True(Mutex.IsSignaledFor(null, null));
-            Assert.True(Mutex.TryMove(0, 0, false));
+            Assert.True(Mutex.TryMove(null, 0, 0, false));
 
             Assert.False(Mutex.IsSignaledFor(null, null));
             Assert.False(Mutex.TryAcquireFor(null, null, out _));
-            Assert.False(Mutex.TryMarkWaitedLocally());
-            Assert.False(Mutex.EverWaitedLocally);
+            Assert.False(Mutex.TryKeepLocal());
         }
 
         [Fact]
@@ -76,7 +77,7 @@ namespace Brovan.Tests
         {
             WinMutex Moved = new WinMutex { Signaled = true };
             WinMutex Local = new WinMutex { Signaled = true };
-            Assert.True(Moved.TryMove(0, 0, false));
+            Assert.True(Moved.TryMove(null, 0, 0, false));
             WindowsThreadState State = new WindowsThreadState();
             State.AddWaitObject(Local, Local);
             State.AddWaitObject(Moved, Moved);
@@ -90,7 +91,7 @@ namespace Brovan.Tests
             WinEvent Event = new WinEvent();
             WinMutex Local = new WinMutex { Signaled = true };
             WinMutex Moved = new WinMutex { Signaled = true };
-            Assert.True(Moved.TryMove(0, 0, false));
+            Assert.True(Moved.TryMove(null, 0, 0, false));
             WindowsThreadState State = new WindowsThreadState();
             State.AddWaitObject(Event, Event);
             State.AddWaitObject(Local, Local);
@@ -99,7 +100,6 @@ namespace Brovan.Tests
             Assert.False(State.TryMarkWaitObjectsUsedLocally());
 
             Assert.False(Event.EverUsedLocally);
-            Assert.False(Local.EverWaitedLocally);
         }
 
         [Fact]
@@ -112,7 +112,6 @@ namespace Brovan.Tests
             Assert.True(State.HasObjectCheckedUnderKernelLock());
             Assert.False(State.TryMarkWaitObjectsUsedLocally());
             Assert.True(State.TryMarkWaitObjectsUsedLocally(Shared: 1));
-            Assert.False(Proxy.EverWaitedLocally);
             Assert.True(SharedObjectClient.TryGetKey(Proxy, out SharedEventKey Key));
             Assert.True(Key.Names(new SharedEventKey(3, 7, 1)));
 

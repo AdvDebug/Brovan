@@ -280,9 +280,9 @@ namespace Brovan.Core.Emulation.OS.Windows
             return false;
         }
 
-        // The objects of one process share the state lock, so one take covers the check and the marks. A semaphore gets no
-        // mark, because SharedPublication looks for its waits (WinSemaphore.TryShare).
-        internal bool TryMarkWaitObjectsUsedLocally(int Shared = 0, bool KeepsSemaphores = false)
+        // The objects of one process share the state lock, so one take covers the check and the marks. A mutex and a semaphore get
+        // no mark, because SharedPublication looks for their waits (BinaryEmulator.IsNamedByWait).
+        internal bool TryMarkWaitObjectsUsedLocally(int Shared = 0, bool KeepsLocal = false)
         {
             WaitableHandleObject First = null;
             for (int Index = 0; Index < WaitObjectCount && First == null; Index++)
@@ -303,8 +303,8 @@ namespace Brovan.Core.Emulation.OS.Windows
                 switch (WaitObjects[Index].Waitable)
                 {
                     case WinEvent Event when !Event.IsShared && !Event.TryMarkUsedLocally():
-                    case WinMutex Mutex when Mutex is not WinSharedMutex && !Mutex.TryMarkWaitedLocally():
-                    case WinSemaphore Semaphore when KeepsSemaphores && !Semaphore.IsShared && !Semaphore.TryKeepLocal():
+                    case WinMutex Mutex when KeepsLocal && Mutex is not WinSharedMutex && !Mutex.TryKeepLocal():
+                    case WinSemaphore Semaphore when KeepsLocal && !Semaphore.IsShared && !Semaphore.TryKeepLocal():
                         return false;
                 }
             }

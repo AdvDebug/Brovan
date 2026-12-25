@@ -24,12 +24,10 @@ namespace Brovan.Core.Emulation.OS.Windows
             return false;
         }
 
-        // Runs under KernelLock, in the pusher. A mutex that a wait in this process named stays here, because the home cannot
-        // take over what those waits left.
+        // Runs under KernelLock, in the pusher.
         internal static bool MayPush(BinaryEmulator Instance, ulong Handle, WinMutex Mutex)
         {
             string Reason = Mutex.IsNamed ? "has a name"
-                : Mutex is not WinSharedMutex && Mutex.EverWaitedLocally ? "was waited on in this process"
                 : SharedObjectHome.Disabled || GuestSession.OwnSlot < 0 ? "has no session to share it in"
                 : null;
             if (Reason == null)

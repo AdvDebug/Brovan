@@ -50,7 +50,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (Target is WinSharedMutex or WinSemaphore { IsShared: true })
             {
                 // An object that goes to another process during the release would start the call again and release twice.
-                bool Stays = State.TryMarkWaitObjectsUsedLocally(SharedObjectClient.CountShared(State), KeepsSemaphores: true);
+                bool Stays = State.TryMarkWaitObjectsUsedLocally(SharedObjectClient.CountShared(State), KeepsLocal: true);
                 State.ClearWaitObjects();
                 if (Target is WinSemaphore && (Granted & AccessMask.SemaphoreModifyState) == 0)
                     return NTSTATUS.STATUS_ACCESS_DENIED;

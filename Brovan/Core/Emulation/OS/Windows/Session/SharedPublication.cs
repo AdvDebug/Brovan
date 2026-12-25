@@ -92,7 +92,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             return Publication;
         }
 
-        // Runs under KernelLock, for a mutex with no name that no wait in this process named.
+        // Runs under KernelLock, for a mutex with no name.
         internal static SharedPublication BeginPush(BinaryEmulator Instance, WinMutex Mutex, in MemberIncarnation Target, in HeldHandle Held)
         {
             SharedPublication Publication = new SharedPublication(TicketRecipient.OfMember(Target), Array.Empty<WinEvent>()) { Mutex = Mutex, Held = Held };
@@ -238,8 +238,8 @@ namespace Brovan.Core.Emulation.OS.Windows
                     PostClose(Instance, Id, Generation);
                     if (Mutex is WinSharedMutex)
                         Export(Instance);
-                    else if (Local.EverWaitedLocally)
-                        Fail(Instance, "was waited on in this process");
+                    else if (Local.IsNamedByWait(Instance))
+                        Fail(Instance, "has a wait of this process");
                     else if (!Instance.WinHelper.StillHolds(Held))
                         Fail(Instance, "lost the handle that kept it");
                     else if (Attempt < MutexAttempts && Volatile.Read(ref _ended) == 0)
@@ -264,7 +264,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         private bool TryMove(BinaryEmulator Instance, WinMutex Local, SharedEventKey Key, uint OwnerThread, int Recursion, bool WasAbandoned)
         {
             WinSysHelper Helper = Instance.WinHelper;
-            if (!Helper.StillHolds(Held) || !Local.TryMove(OwnerThread, Recursion, WasAbandoned))
+            if (!Helper.StillHolds(Held) || !Local.TryMove(Instance, OwnerThread, Recursion, WasAbandoned))
             {
                 // Another push moved the mutex while this one waited for its record.
                 if (Helper.HandleManager.GetObjectByHandle(Held.Handle) is WinSharedMutex Moved && ReferenceEquals(Held.Object, Local) && Local.IsMoved)

@@ -2722,23 +2722,17 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         public int SignalState => RecursionCount == 0 ? 1 : 1 - RecursionCount;
 
-        // Set once a wait in this process names the mutex, under the state lock, and never cleared. The waits that
-        // followed cannot move to the home, so such a mutex is never shared.
-        private volatile bool _everWaitedLocally;
-
-        internal bool EverWaitedLocally => _everWaitedLocally;
+        // Set for a wait that cannot start again. Never cleared.
+        private bool _staysLocal;
 
         /// <returns>False for a mutex that moved to the home, which no wait in this process decides.</returns>
-        internal bool TryMarkWaitedLocally()
+        internal bool TryKeepLocal()
         {
-            if (_everWaitedLocally)
-                return true;
-
             using RankedLock.Scope StateScope = EnterStateScope();
             if (_moved)
                 return false;
 
-            _everWaitedLocally = true;
+            _staysLocal = true;
             return true;
         }
 
@@ -2755,11 +2749,13 @@ namespace Brovan.Core.Emulation.OS.Windows
             WasAbandoned = Abandoned;
         }
 
-        /// <returns>False when a wait named the mutex, when it moved already, or when its state is no longer the one given.</returns>
-        internal bool TryMove(uint Owner, int Recursion, bool WasAbandoned)
+        internal bool IsNamedByWait(BinaryEmulator Instance) => _staysLocal || TargetedBy is { Count: > 0 } || Instance?.IsNamedByWait(this) == true;
+
+        /// <returns>False when a wait names the mutex, when it moved already, or when its state is no longer the one given.</returns>
+        internal bool TryMove(BinaryEmulator Instance, uint Owner, int Recursion, bool WasAbandoned)
         {
             using RankedLock.Scope StateScope = EnterStateScope();
-            if (_everWaitedLocally || _moved || OwnerThread != Owner || RecursionCount != Recursion || Abandoned != WasAbandoned)
+            if (_moved || OwnerThread != Owner || RecursionCount != Recursion || Abandoned != WasAbandoned || IsNamedByWait(Instance))
                 return false;
 
             _moved = true;
