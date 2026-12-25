@@ -1371,7 +1371,12 @@ namespace Brovan.Core.Emulation
                     return TrySatisfyGetMessage(Thread, State);
 
                 case WindowsWaitKind.MessageObjects:
-                    return TrySatisfyMessageObjects(Thread, State, Now);
+                    if (!TrySatisfyMessageObjects(Thread, State, Now))
+                        return false;
+
+                    if (Win32kRoutine.IsWaiting(State))
+                        State.ChangeKindInScan(WindowsWaitKind.Retry);
+                    return true;
 
                 case WindowsWaitKind.Objects:
                     if (TryTakeWaitObjects(Thread, State, Thread.WaitAll, out int Index, out NTSTATUS WaitStatus))

@@ -22,6 +22,11 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         public int Y;
         public int Width;
         public int Height;
+
+        // Of its bitmap, or what WM_MEASUREITEM answered. Below zero before that.
+        public int BitmapWidth = -1;
+        public int BitmapHeight = -1;
+        public int TabWidth;
     }
 
     internal sealed class WinMenu
@@ -45,6 +50,12 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         public uint StringUsed;
         public int Width;
         public int Height;
+
+        // Where the text of a popup with bitmaps starts, or 0.
+        public int TextLeft;
+        public bool Scrolls;
+        public int TopItem;
+        public int MaxTop;
         public ulong Walk;
         public int WalkDepth;
         public int WalkBudget;
@@ -92,12 +103,15 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         private const uint MiimFType = 0x0100;
 
         private const uint MftBitmap = 0x0004;
+        internal const uint MftBarBreak = 0x0020;
         private const uint MftBreak = 0x0060;
-        private const uint MftOwnerDraw = 0x0100;
-        private const uint MftSeparator = 0x0800;
+        internal const uint MftOwnerDraw = 0x0100;
+        internal const uint MftRadioCheck = 0x0200;
+        internal const uint MftSeparator = 0x0800;
         private const uint MftRightOrder = 0x2000;
         private const uint MftRightJustify = 0x4000;
-        private const uint MfsDefault = 0x1000;
+        internal const uint MfsDefault = 0x1000;
+        internal const uint MfsHilite = 0x0080;
         internal const uint MfsChecked = 0x0008;
         internal const uint MfsDisabledGrayed = 0x0003;
         private const uint MfByPosition = 0x0400;
@@ -105,10 +119,11 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
         private const ulong HbmMenuSystem = 1;
         private const ulong HbmMenuMbarMinimizeD = 7;
-        private const ulong HbmMenuPopupClose = 8;
-        private const ulong HbmMenuPopupRestore = 9;
-        private const ulong HbmMenuPopupMaximize = 10;
-        private const ulong HbmMenuPopupMinimize = 11;
+        internal const ulong HbmMenuPopupClose = 8;
+        internal const ulong HbmMenuPopupRestore = 9;
+        internal const ulong HbmMenuPopupMaximize = 10;
+        internal const ulong HbmMenuPopupMinimize = 11;
+        internal const ulong HbmMenuCallback = ulong.MaxValue;
 
         private const uint ScSize = 0xF000;
         private const uint ScMove = 0xF010;
@@ -222,6 +237,10 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             State.Menus[Menu.Index] = Menu;
             return Menu;
         }
+
+        internal static void Hold(WinMenu Menu) => Lock(Menu);
+
+        internal static void LetGo(BinaryEmulator Instance, WinMenu Menu) => Unlock(Instance, Menu);
 
         private static void Lock(WinMenu Menu)
         {
@@ -473,6 +492,9 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 Item.Text = Text;
                 Item.TextAddress = 0;
             }
+
+            if ((Mask & (MiimBitmap | MiimFType)) != 0)
+                Item.BitmapWidth = Item.BitmapHeight = -1;
 
             if ((Mask & MiimBitmap) != 0)
             {
@@ -991,6 +1013,336 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             return Area;
         }
 
+        internal static MenuMetrics GetMetrics(BinaryEmulator Instance, WinWindow Window)
+        {
+            WinSysHelper Helper = Instance.WinHelper;
+            uint Dpi = Win32kDpi.GetDpi(Window.DpiContext);
+            IntPtr Font = Helper.EnsureDefaultTextFont(Dpi);
+            Helper.TryGetDefaultCharDimensions(Dpi, out int CharWidth, out _);
+            if (!Helper.GetTextMetrics(Font, out TextMetricsData Metrics))
+                Metrics = Win32kHelper.DefaultTextMetrics;
+
+            int Height = Metrics.Height + Metrics.ExternalLeading;
+            return new MenuMetrics(Dpi, CharWidth, Height, Metrics.Ascent, Height + 2,
+                WinSysHelper.ScaleDpiMetric(WinSysHelper.DpiMetricMenuHeight, Dpi), WinSysHelper.ScaleDpiMetric(WinSysHelper.DpiMetricMenuCheck, Dpi),
+                WinSysHelper.ScaleDpiMetric(WinSysHelper.DpiMetricMenuWidth, Dpi));
+        }
+
+        internal static int GetScrollBand(BinaryEmulator Instance, WinWindow Window) => GetMetrics(Instance, Window).LineHeight;
+
+        internal static uint GetBackground(BinaryEmulator Instance, WinMenu Menu, bool Bar)
+            => Menu.Background != 0 && Win32kHelper.TryGetPenBrush(Instance, Menu.Background, out Win32kPenBrush Brush) && !Brush.IsPen
+                ? Brush.ColorRef
+                : Instance.WinHelper.GetSystemColor(Bar ? Win32kHelper.COLOR_MENUBAR : Win32kHelper.COLOR_MENU);
+
+        internal static bool IsMeasuredByOwner(WinMenuItem Item) => (Item.Type & MftOwnerDraw) != 0 || Item.ItemBitmap == HbmMenuCallback;
+
+        // The text ends at a tab. What follows goes to the next column, or to the right end after a backspace.
+        internal static void SplitText(string Text, out string Before, out string After, out bool Right)
+        {
+            int End = Text.AsSpan().IndexOfAny('\t', '\b');
+            Before = End < 0 ? Text : Text.Substring(0, End);
+            After = End < 0 ? string.Empty : Text.Substring(End + 1);
+            Right = End >= 0 && Text[End] == '\b';
+        }
+
+        internal static string RemovePrefix(string Text, out int Mnemonic)
+        {
+            Mnemonic = -1;
+            if (Text.IndexOf('&') < 0)
+                return Text;
+
+            StringBuilder Builder = new StringBuilder(Text.Length);
+            for (int i = 0; i < Text.Length; i++)
+            {
+                if (Text[i] == '&')
+                {
+                    if (++i >= Text.Length)
+                        break;
+                    if (Text[i] != '&')
+                        Mnemonic = Builder.Length;
+                }
+
+                Builder.Append(Text[i]);
+            }
+
+            return Builder.ToString();
+        }
+
+        private static void MeasureBitmap(BinaryEmulator Instance, WinMenuItem Item, in MenuMetrics Metrics)
+        {
+            if (Item.ItemBitmap == 0 || Item.BitmapWidth >= 0)
+                return;
+
+            if (Item.ItemBitmap > HbmMenuPopupMinimize && Win32kHelper.TryGetBitmap(Instance, Item.ItemBitmap, out Win32kBitmap Bitmap))
+                (Item.BitmapWidth, Item.BitmapHeight) = (Bitmap.Width, Bitmap.Height);
+            else
+                (Item.BitmapWidth, Item.BitmapHeight) = (Metrics.SizeWidth + (Item.ItemBitmap == HbmMenuSystem ? 2 : 0), Metrics.RowHeight);
+        }
+
+        // NT: xxxMNItemSize for a popup.
+        private static void MeasurePopupItem(BinaryEmulator Instance, WinMenu Menu, WinMenuItem Item, in MenuMetrics Metrics, out int Width, out int Height)
+        {
+            if ((Item.Type & MftOwnerDraw) != 0)
+            {
+                Width = Math.Max(Item.BitmapWidth, 0) + 2 * Metrics.CharWidth;
+                Height = Item.BitmapHeight >= 0 ? Item.BitmapHeight : Metrics.FontHeight;
+                return;
+            }
+
+            if ((Item.Type & MftSeparator) != 0)
+            {
+                (Width, Height) = (0, Metrics.RowHeight / 2);
+                return;
+            }
+
+            MeasureBitmap(Instance, Item, Metrics);
+            Width = Math.Max(Item.BitmapWidth, 0);
+            Height = Math.Max(Item.BitmapHeight, 0);
+            if (Item.Text != null)
+            {
+                int Tab = Item.Text.IndexOf('\t');
+                string Before = Tab < 0 ? Item.Text : Item.Text.Substring(0, Tab);
+                Instance.WinHelper.MeasureText(Instance.WinHelper.EnsureMenuFont(Metrics.Dpi, (Item.State & MfsDefault) != 0, true), RemovePrefix(Before, out _), out int TextWidth, out _);
+                Height = Math.Max(Height, Metrics.LineHeight);
+                Width += TextWidth + (Width != 0 ? 2 : 0);
+            }
+
+            if ((Menu.Flags & MnsCheckOrBitmap) != 0 || (Menu.Flags & MnsNoCheck) == 0)
+                Width += Metrics.CheckSize;
+            Width += 6;
+            Height += 2;
+        }
+
+        // NT: xxxMNRecalcTabStrings. All items of a column get its width. The answer is its right end.
+        private static int EndColumn(BinaryEmulator Instance, WinMenu Menu, int First, int End, int Left, int Widest, in MenuMetrics Metrics)
+        {
+            int Right = 0;
+            bool AllOwnerDrawn = true;
+            for (int i = First; i < End; i++)
+            {
+                WinMenuItem Item = Menu.Items[i];
+                int After = 0;
+                if ((Item.Type & MftOwnerDraw) == 0)
+                {
+                    AllOwnerDrawn = false;
+                    if (Item.Text != null)
+                    {
+                        int Tab = Item.Text.IndexOf('\t');
+                        if (Tab >= 0)
+                        {
+                            Instance.WinHelper.MeasureText(Instance.WinHelper.EnsureMenuFont(Metrics.Dpi, false, true), Item.Text.Substring(Tab + 1), out After, out _);
+                            After += Metrics.CharWidth;
+                        }
+                    }
+                }
+
+                Item.TabWidth = Widest;
+                Right = Math.Max(Right, Left + Widest + After);
+            }
+
+            if (!AllOwnerDrawn)
+                Right += Metrics.CheckSize + Metrics.CharWidth;
+            for (int i = First; i < End; i++)
+                Menu.Items[i].Width = Right - Left;
+            return Right;
+        }
+
+        // NT: xxxMNCompute for a popup, and MNCheckScroll.
+        internal static void ComputePopup(BinaryEmulator Instance, WinWindow Window, WinMenu Menu, int MaxHeight, out int Width, out int Height)
+        {
+            const int ColumnGap = 4;
+            const int Frame = 6;
+
+            MenuMetrics Metrics = GetMetrics(Instance, Window);
+            List<WinMenuItem> Items = Menu.Items;
+            int X = 0;
+            int Y = 0;
+            int First = 0;
+            int Widest = 0;
+            int ImageWidth = 0;
+            bool HasImages = false;
+            Menu.Height = 0;
+            for (int i = 0; i < Items.Count; i++)
+            {
+                WinMenuItem Item = Items[i];
+                MeasurePopupItem(Instance, Menu, Item, Metrics, out int ItemWidth, out int ItemHeight);
+                ImageWidth = Math.Max(ImageWidth, Item.ItemBitmap != 0 ? Item.BitmapWidth : 0);
+                HasImages |= Item.ItemBitmap != 0 && Item.Text != null;
+                if ((Item.Type & MftBreak) != 0)
+                {
+                    X = EndColumn(Instance, Menu, First, i, X, Widest, Metrics) + ColumnGap;
+                    (Y, First, Widest) = (0, i, 0);
+                }
+
+                (Item.X, Item.Y, Item.Height) = (X, Y, ItemHeight);
+                Y += ItemHeight;
+                Widest = Math.Max(Widest, ItemWidth);
+                Menu.Height = Math.Max(Menu.Height, Y);
+            }
+
+            Menu.Width = EndColumn(Instance, Menu, First, Items.Count, X, Widest, Metrics);
+            Menu.TextLeft = !HasImages || First != 0 ? 0
+                : 4 + ((Menu.Flags & MnsNoCheck) != 0 ? ImageWidth : (Menu.Flags & MnsCheckOrBitmap) != 0 ? Math.Max(ImageWidth, Metrics.CheckSize) : ImageWidth + Metrics.CheckSize);
+
+            if (Menu.MaxHeight != 0)
+                MaxHeight = (int)Math.Min(Menu.MaxHeight, (uint)MaxHeight);
+            Menu.Scrolls = Items.Count != 0 && Items[0].Width == Menu.Width && Menu.Height > MaxHeight - Frame;
+            if (Menu.Scrolls)
+                LimitHeight(Menu, MaxHeight - Frame - 2 * Metrics.LineHeight);
+            else
+                Menu.TopItem = Menu.MaxTop = 0;
+
+            Width = Menu.Width;
+            Height = Menu.Height + (Menu.Scrolls ? 2 * Metrics.LineHeight : 0);
+            for (int i = 0; i < Items.Count; i++)
+            {
+                if (!PublishItem(Instance, Menu, i))
+                    break;
+            }
+        }
+
+        private static void LimitHeight(WinMenu Menu, int Room)
+        {
+            List<WinMenuItem> Items = Menu.Items;
+            int Shown = 1;
+            while (Shown < Items.Count && Items[Shown].Y <= Room)
+                Shown++;
+
+            Menu.Height = Shown > 1 ? Items[Shown - 1].Y : Items[0].Height;
+            int Top = Items.Count - 1;
+            for (int Rest = Items[Top].Height; Top > 0 && Rest + Items[Top - 1].Height <= Menu.Height; Rest += Items[--Top].Height)
+            {
+            }
+
+            Menu.MaxTop = Top;
+            Menu.TopItem = Math.Min(Menu.TopItem, Top);
+        }
+
+        // False when it is as asked already.
+        internal static bool SetHilite(BinaryEmulator Instance, WinMenu Menu, int Index, bool On)
+        {
+            WinMenuItem Item = Menu.Items[Index];
+            if ((Item.State & MfsHilite) != 0 == On)
+                return false;
+
+            Item.State ^= MfsHilite;
+            PublishItem(Instance, Menu, Index);
+            return true;
+        }
+
+        internal static void ClearHilite(BinaryEmulator Instance, WinMenu Menu)
+        {
+            for (int i = 0; i < Menu.Items.Count; i++)
+                SetHilite(Instance, Menu, i, false);
+        }
+
+        // NT: MNFindNextValidItem. An item that is grayed can be selected.
+        internal static int FindNextItem(WinMenu Menu, int Index, int Step, bool Separators = false)
+        {
+            int Count = Menu.Items.Count;
+            bool Known = (uint)Index < (uint)Count;
+            int Start = Known ? Index : Step > 0 ? -1 : Count;
+            for (int i = 1; i <= Count; i++)
+            {
+                int Candidate = (Start + Step * i % Count + Count) % Count;
+                if (Known && Candidate == Index && Count != 1)
+                    break;
+
+                WinMenuItem Item = Menu.Items[Candidate];
+                if ((Item.Type & MftSeparator) != 0 ? Separators : Item.ItemBitmap - 2 > HbmMenuMbarMinimizeD - 2)
+                    return Candidate;
+            }
+
+            return -1;
+        }
+
+        // NT: MNFindItemInColumn. The nearest item of the next column.
+        internal static int FindItemBeside(WinMenu Menu, int Index, int Step)
+        {
+            int First = FindNextItem(Menu, -1, Step);
+            if (First < 0 || (uint)Index >= (uint)Menu.Items.Count)
+                return -1;
+
+            WinMenuItem From = Menu.Items[Index];
+            int Best = -1;
+            int BestX = 20000;
+            int BestY = 20000;
+            for (int i = 0; i < Menu.Items.Count; i++)
+            {
+                Index = FindNextItem(Menu, Index, Step);
+                if (Index < 0 || Index == First)
+                    break;
+
+                int X = Math.Abs(Menu.Items[Index].X - From.X);
+                int Y = Math.Abs(Menu.Items[Index].Y - From.Y);
+                if (Y < BestY && X != 0 && X <= BestX)
+                    (Best, BestX, BestY) = (Index, X, Y);
+            }
+
+            return Best;
+        }
+
+        // NT: xxxMNFindChar. An underlined letter wins over a first letter.
+        private static int FindLetter(WinMenu Menu, char Character, int Start)
+        {
+            int First = -1;
+            char Wanted = char.ToUpperInvariant(Character);
+            int Index = Start;
+            for (int i = 0; i < Menu.Items.Count; i++)
+            {
+                Index = FindNextItem(Menu, Index, 1, Separators: true);
+                if (Index < 0)
+                    Index = Start;
+                if (Index < 0)
+                    break;
+
+                string Text = Menu.Items[Index].Text;
+                if (string.IsNullOrEmpty(Text))
+                    continue;
+
+                string Shown = RemovePrefix(Text[0] == '\b' ? Text.Substring(1) : Text, out int Mnemonic);
+                if (Mnemonic >= 0 && char.ToUpperInvariant(Shown[Mnemonic]) == Wanted)
+                    return Index;
+
+                if (First < 0 && Shown.Length != 0 && Text[0] != '&' && char.ToUpperInvariant(Shown[0]) == Wanted)
+                    First = Index;
+                if (Index == Start)
+                    break;
+            }
+
+            return First;
+        }
+
+        // NT: the search in xxxMNChar. -1 for no item, -2 when all that match are grayed.
+        internal static int FindCharacter(WinMenu Menu, char Character, int Start, out bool Only)
+        {
+            Only = false;
+            int First = FindLetter(Menu, Character, Start);
+            if (First < 0)
+                return -1;
+
+            int Found = First;
+            while (IsGrayed(Found))
+            {
+                Found = FindLetter(Menu, Character, Found);
+                if (Found == First)
+                    return -2;
+            }
+
+            int Other = Found;
+            do
+            {
+                Other = FindLetter(Menu, Character, Other);
+            }
+            while (IsGrayed(Other) && Other != First);
+
+            Only = Other == First || Other == Found;
+            return Found;
+
+            bool IsGrayed(int Index) => Index >= 0 && (Menu.Items[Index].State & MfsDisabledGrayed) != 0;
+        }
+
         // NT: xxxGetMenuItemRect. Screen coordinates. Popup items are placed on the window's client area.
         internal static bool GetItemRect(BinaryEmulator Instance, WinWindow Window, WinMenu Menu, uint Index, out GdiClipRect Rect)
         {
@@ -1040,6 +1392,8 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                     return -3;
                 if (Y >= Menu.Height)
                     return -4;
+                if (Menu.Scrolls && Menu.TopItem < Menu.Items.Count)
+                    Y += Menu.Items[Menu.TopItem].Y;
             }
 
             List<WinMenuItem> Items = Menu.Items;
@@ -1108,7 +1462,9 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         private const int LoadMenuMessageSize64 = 0x40;
         private const int LoadMenuMessageSize32 = 0x24;
         private const uint SystemMenuResource = 16;
-        private const uint MnsCheckOrBitmap = 0x04000000;
+        internal const uint MnsCheckOrBitmap = 0x04000000;
+        internal const uint MnsNotifyByPos = 0x08000000;
+        internal const uint MnsNoCheck = 0x80000000;
 
         internal static bool HasSystemMenuStyle(WinWindow Window) => (Window.Style & Win32kHelper.WindowStyleSysMenu) != 0;
 

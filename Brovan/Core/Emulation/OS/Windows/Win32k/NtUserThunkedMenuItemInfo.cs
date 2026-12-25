@@ -52,6 +52,12 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 return false;
 
             uint Width = (uint)Instance.WinHelper.PointerSize;
+            ulong Bitmap = ReadField(Data, Is64 ? 0x48 : 0x2C, Width);
+
+            // HBMMENU_CALLBACK is minus one in either width.
+            if (Bitmap == uint.MaxValue)
+                Bitmap = Win32kMenu.HbmMenuCallback;
+
             Info = new MenuItemInfo(
                 BinaryPrimitives.ReadUInt32LittleEndian(Data.Slice(0x04)),
                 BinaryPrimitives.ReadUInt32LittleEndian(Data.Slice(0x08)),
@@ -61,7 +67,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 ReadField(Data, Is64 ? 0x20 : 0x18, Width),
                 ReadField(Data, Is64 ? 0x28 : 0x1C, Width),
                 ReadField(Data, Is64 ? 0x30 : 0x20, Width),
-                ReadField(Data, Is64 ? 0x48 : 0x2C, Width));
+                Bitmap);
             return true;
         }
 

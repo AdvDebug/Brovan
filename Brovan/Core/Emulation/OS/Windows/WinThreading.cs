@@ -367,7 +367,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         internal void ChangeKindInScan(WindowsWaitKind To)
         {
             bool Allowed = To == WindowsWaitKind.Retry
-                ? WaitKind is WindowsWaitKind.SendReply or WindowsWaitKind.GetMessage
+                ? WaitKind is WindowsWaitKind.SendReply or WindowsWaitKind.GetMessage or WindowsWaitKind.MessageObjects
                 : To == WindowsWaitKind.None && WaitKind is WindowsWaitKind.WaitMessage or WindowsWaitKind.GetMessage;
             if (!Allowed && RankedLock.OrderChecked)
                 Environment.FailFast($"[WaitKind] A scan changed a {WaitKind} wait into {To}.");
@@ -396,6 +396,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         // Innermost last.
         internal List<Win32k.Win32kRoutine> Routines;
+        internal Win32k.MenuLoop MenuLoop;
         internal long LastQueueRead;
         internal bool QuitPosted;
         internal uint QuitExitCode;
@@ -985,6 +986,9 @@ namespace Brovan.Core.Emulation.OS.Windows
         public uint Error;
         public List<ulong> Children;
         public int NextChild;
+
+        // The kernel draws after the messages and then ends the paint itself.
+        internal bool KeepsDc;
 
         internal override bool Resume(BinaryEmulator Emulator, ref ulong Value)
         {

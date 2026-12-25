@@ -6,6 +6,8 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
     {
         public NTSTATUS Handle(BinaryEmulator Instance)
         {
+            if (Win32kRoutine.TryContinue(Instance, out NTSTATUS Status))
+                return Status;
 
             ulong Hwnd = Instance.WinHelper.GetArg(0);
             uint Message = (uint)Instance.WinHelper.GetArg(1);
@@ -98,6 +100,12 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 {
                     return Win32kHelper.PostSend(Instance, Hwnd, Message, WParam, LParam, WithoutSender: false);
                 }
+            }
+
+            if (!Win32kHelper.IsSendMessageFunction(FunctionId) && Instance.WinHelper.GetWindow(Hwnd) is { } Own && Win32kHelper.IsOwnedByCurrentThread(Instance, Own)
+                && Win32kHelper.TryRunMessage(Instance, Own, FunctionId, Message, WParam, LParam, out Status))
+            {
+                return Status;
             }
 
             ulong Result = Win32kHelper.HandleMessageCall(Instance, Hwnd, Message, WParam, LParam, Ansi, out bool Deferred);

@@ -1,0 +1,468 @@
+using System.Buffers;
+using Brovan.Core.Emulation.OS.SharedHelpers;
+using Brovan.Core.Helpers;
+
+namespace Brovan.Core.Emulation.OS.Windows.Win32k
+{
+    // The metrics of DPIMETRICS that menus use, at the DPI of a window.
+    internal readonly record struct MenuMetrics(uint Dpi, int CharWidth, int FontHeight, int FontAscent, int LineHeight, int RowHeight,
+        int CheckSize, int SizeWidth);
+
+    // Where an item is drawn and what the pixels below it are.
+    internal readonly record struct MenuCanvas(ulong Hdc, MenuMetrics Metrics, bool Bar, bool Underlines, ulong Notify);
+
+    // NT: xxxDrawMenuItem and xxxRealDrawMenuItem. NT draws the glyphs with the Marlett font, which not every host has.
+    internal static class MenuDrawing
+    {
+        private const uint WM_DRAWITEM = 0x002B;
+        private const uint WM_MEASUREITEM = 0x002C;
+        private const uint TypeMenu = 1;
+        private const uint ActionDrawEntire = 1;
+        private const uint ActionSelect = 2;
+        private const uint StateSelected = 0x01;
+        private const uint StateGrayed = 0x06;
+        private const uint StateDefault = 0x20;
+        private const uint StateNoAccelerator = 0x100;
+        private const uint GrayedBlend = 0x01660000;
+        private const int MaxItemExtent = 0x4000;
+
+        internal static IEnumerator<RoutineStep> MeasureItems(Win32kRoutine R, BinaryEmulator Instance, WinMenu Menu, ulong Notify, int FontHeight)
+        {
+            for (int i = 0; i < Menu.Items.Count; i++)
+            {
+                WinMenuItem Item = Menu.Items[i];
+                if (!Win32kMenu.IsMeasuredByOwner(Item) || Item.BitmapWidth >= 0)
+                    continue;
+
+                bool Wide = Instance.WinHelper.PointerSize == 8;
+                byte[] Data = new byte[Wide ? 32 : 24];
+                WinSysHelper.WriteU32(Data, 0, TypeMenu);
+                WinSysHelper.WriteU32(Data, 8, Item.Id);
+                WinSysHelper.WriteU32(Data, 16, (uint)FontHeight);
+                WinSysHelper.WritePointerField(Data.AsSpan(Wide ? 24 : 20), 0, Wide ? 8u : 4u, Item.ItemData);
+                yield return RoutineStep.SendData(Notify, WM_MEASUREITEM, 0, Data);
+                Item.BitmapWidth = Math.Clamp(BitConverter.ToInt32(Data, 12), 0, MaxItemExtent);
+                Item.BitmapHeight = Math.Clamp(BitConverter.ToInt32(Data, 16), 0, MaxItemExtent);
+            }
+        }
+
+        internal static IEnumerator<RoutineStep> DrawItem(BinaryEmulator Instance, WinMenu Menu, WinMenuItem Item, MenuCanvas Canvas, int Scroll, bool Selecting)
+        {
+            bool Bar = Canvas.Bar;
+            int ItemTop = Item.Y - Scroll;
+            GdiClipRect Rect = new() { Left = Item.X, Top = ItemTop, Right = Item.X + Item.Width, Bottom = ItemTop + Item.Height };
+            if ((Item.Type & Win32kMenu.MftOwnerDraw) != 0)
+            {
+                Instance.WinHelper.SetDcColors(Canvas.Hdc, Color(Instance, Win32kHelper.COLOR_MENUTEXT), Color(Instance, Win32kHelper.COLOR_MENU));
+                yield return AskOwner(Instance, Menu, Item, Canvas, Rect, Selecting);
+                if (!Bar && Item.SubMenu != null && Menu.Items.Contains(Item))
+                    DrawSubMenuArrow(Instance, Canvas, Rect, Color(Instance, Win32kHelper.COLOR_MENUTEXT));
+                yield break;
+            }
+
+            if ((Item.Type & Win32kMenu.MftSeparator) != 0)
+            {
+                if (!Bar)
+                    DrawSeparator(Instance, Canvas.Hdc, Rect);
+                yield break;
+            }
+
+            bool Hilited = (Item.State & Win32kMenu.MfsHilite) != 0;
+            uint Back = Hilited ? Color(Instance, Win32kHelper.COLOR_MENUHILIGHT) : Win32kMenu.GetBackground(Instance, Menu, Bar);
+            if (Hilited || Bar || Selecting)
+                Fill(Instance, Canvas.Hdc, Rect.Left, Rect.Top, Item.Width, Item.Height, Back);
+            if (Hilited)
+                Outline(Instance, Canvas.Hdc, Rect, Color(Instance, Win32kHelper.COLOR_HIGHLIGHT));
+
+            uint Text = Color(Instance, Hilited ? Win32kHelper.COLOR_HIGHLIGHTTEXT : Win32kHelper.COLOR_MENUTEXT);
+            bool Grayed = (Item.State & Win32kMenu.MfsDisabledGrayed & 1) != 0;
+            bool Embossed = Grayed && Back == Color(Instance, Win32kHelper.COLOR_BTNFACE);
+            if (Embossed)
+            {
+                Text = Color(Instance, Win32kHelper.COLOR_BTNSHADOW);
+                DrawContent(Instance, Menu, Item, Canvas, ItemTop, 1, Color(Instance, Win32kHelper.COLOR_BTNHIGHLIGHT), Back, OneColor: true);
+            }
+            else if (Grayed)
+            {
+                Text = Color(Instance, Win32kHelper.COLOR_GRAYTEXT);
+            }
+
+            DrawContent(Instance, Menu, Item, Canvas, ItemTop, 0, Text, Back, OneColor: Embossed);
+            if (Item.ItemBitmap == Win32kMenu.HbmMenuCallback)
+            {
+                int Left = GetImageLeft(Menu, Item, Canvas);
+                int Top = (Item.Height - Item.BitmapHeight) / 2;
+                GdiClipRect Image = new() { Left = Left, Top = Top, Right = Left + Item.BitmapWidth, Bottom = Top + Item.BitmapHeight };
+                if (!Instance.WinHelper.MoveDcOrigin(Canvas.Hdc, Rect.Left, Rect.Top))
+                    yield break;
+
+                try
+                {
+                    yield return AskOwner(Instance, Menu, Item, Canvas, Image, false);
+                }
+                finally
+                {
+                    Instance.WinHelper.MoveDcOrigin(Canvas.Hdc, -Rect.Left, -Rect.Top);
+                }
+            }
+        }
+
+        // DRAWITEMSTRUCT.
+        private static RoutineStep AskOwner(BinaryEmulator Instance, WinMenu Menu, WinMenuItem Item, in MenuCanvas Canvas, in GdiClipRect Rect, bool Selecting)
+        {
+            bool Wide = Instance.WinHelper.PointerSize == 8;
+            uint PointerSize = Wide ? 8u : 4u;
+            uint State = ((Item.State & Win32kMenu.MfsHilite) != 0 ? StateSelected : 0) | ((Item.State & 1) != 0 ? StateGrayed : 0)
+                | (Item.State & Win32kMenu.MfsChecked) | ((Item.State & Win32kMenu.MfsDefault) != 0 ? StateDefault : 0)
+                | (Canvas.Underlines ? 0 : StateNoAccelerator);
+            byte[] Data = new byte[Wide ? 64 : 48];
+            WinSysHelper.WriteU32(Data, 0, TypeMenu);
+            WinSysHelper.WriteU32(Data, 8, Item.Id);
+            WinSysHelper.WriteU32(Data, 12, Selecting ? ActionSelect : ActionDrawEntire);
+            WinSysHelper.WriteU32(Data, 16, State);
+            int Rest = Wide ? 24 : 20;
+            WinSysHelper.WritePointerField(Data.AsSpan(Rest), 0, PointerSize, Menu.Handle);
+            WinSysHelper.WritePointerField(Data.AsSpan(Rest), 1, PointerSize, Canvas.Hdc);
+            Rest += 2 * (int)PointerSize;
+            Win32kHelper.WriteGuestRect(Data.AsSpan(Rest), Rect);
+            WinSysHelper.WritePointerField(Data.AsSpan(Rest + 16), 0, PointerSize, Item.ItemData);
+            return RoutineStep.SendData(Canvas.Notify, WM_DRAWITEM, 0, Data);
+        }
+
+        private static uint Color(BinaryEmulator Instance, int Index) => Instance.WinHelper.GetSystemColor(Index);
+
+        private static void Fill(BinaryEmulator Instance, ulong Hdc, int X, int Y, int Width, int Height, uint Color)
+            => Win32kHelper.FillDcRect(Instance, Hdc, new GdiClipRect { Left = X, Top = Y, Right = X + Width, Bottom = Y + Height }, Color);
+
+        private static void Outline(BinaryEmulator Instance, ulong Hdc, in GdiClipRect Rect, uint Color)
+        {
+            int Width = Rect.Right - Rect.Left;
+            int Height = Rect.Bottom - Rect.Top;
+            Fill(Instance, Hdc, Rect.Left, Rect.Top, Width, 1, Color);
+            Fill(Instance, Hdc, Rect.Left, Rect.Bottom - 1, Width, 1, Color);
+            Fill(Instance, Hdc, Rect.Left, Rect.Top, 1, Height, Color);
+            Fill(Instance, Hdc, Rect.Right - 1, Rect.Top, 1, Height, Color);
+        }
+
+        private static void DrawSeparator(BinaryEmulator Instance, ulong Hdc, in GdiClipRect Rect)
+        {
+            int Y = Rect.Top + (Rect.Bottom - Rect.Top) / 2 - 1;
+            int Width = Rect.Right - Rect.Left - 2;
+            Fill(Instance, Hdc, Rect.Left + 1, Y, Width, 1, Color(Instance, Win32kHelper.COLOR_BTNSHADOW));
+            Fill(Instance, Hdc, Rect.Left + 1, Y + 1, Width, 1, Color(Instance, Win32kHelper.COLOR_BTNHIGHLIGHT));
+        }
+
+        internal static void DrawColumnLine(BinaryEmulator Instance, ulong Hdc, int X, int Height)
+        {
+            Fill(Instance, Hdc, X - 3, 0, 1, Height, Color(Instance, Win32kHelper.COLOR_BTNSHADOW));
+            Fill(Instance, Hdc, X - 2, 0, 1, Height, Color(Instance, Win32kHelper.COLOR_BTNHIGHLIGHT));
+        }
+
+        private static bool ShowsCheck(WinMenuItem Item) => (Item.State & Win32kMenu.MfsChecked) != 0 || Item.UncheckedBitmap != 0;
+
+        private static bool ShowsImage(WinMenu Menu, WinMenuItem Item)
+            => Item.ItemBitmap != 0 && ((Menu.Flags & Win32kMenu.MnsCheckOrBitmap) == 0 || !ShowsCheck(Item) || (Menu.Flags & Win32kMenu.MenuFlagPopup) == 0);
+
+        private static int GetImageLeft(WinMenu Menu, WinMenuItem Item, in MenuCanvas Canvas)
+        {
+            if (Canvas.Bar)
+                return Item.Text != null ? Canvas.Metrics.CharWidth : 0;
+            if ((Menu.Flags & Win32kMenu.MnsNoCheck) != 0)
+                return 4;
+            return (Menu.Flags & Win32kMenu.MnsCheckOrBitmap) != 0 && ShowsImage(Menu, Item) ? 2 : Canvas.Metrics.CheckSize + 4;
+        }
+
+        private static void DrawContent(BinaryEmulator Instance, WinMenu Menu, WinMenuItem Item, in MenuCanvas Canvas, int Top, int Shift, uint Text, uint Back, bool OneColor)
+        {
+            MenuMetrics Metrics = Canvas.Metrics;
+            int Left = Item.X + Shift;
+            Top += Shift;
+            if (!Canvas.Bar && (Menu.Flags & Win32kMenu.MnsNoCheck) == 0 && ShowsCheck(Item))
+                DrawCheck(Instance, Item, Canvas, Left, Top, Text, Back);
+
+            int TextLeft = GetImageLeft(Menu, Item, Canvas);
+            if (ShowsImage(Menu, Item))
+            {
+                int ImageTop = Math.Max((Item.Height - Item.BitmapHeight) / 2, 0);
+                if (Item.ItemBitmap <= Win32kMenu.HbmMenuPopupMinimize)
+                    MenuGlyphs.DrawSystemBitmap(Instance, Canvas, Item.ItemBitmap, Left + TextLeft, Top, Text);
+                else if (Item.ItemBitmap != Win32kMenu.HbmMenuCallback)
+                    DrawImage(Instance, Canvas.Hdc, Item.ItemBitmap, Left + TextLeft, Top + ImageTop, Item.BitmapWidth, Item.BitmapHeight, Text, Back, OneColor, Shift != 0,
+                        (Item.State & Win32kMenu.MfsHilite) != 0, (Item.State & 1) != 0);
+            }
+
+            if (!Canvas.Bar && Menu.TextLeft != 0)
+                TextLeft = Menu.TextLeft;
+            else if (Item.ItemBitmap != 0)
+                TextLeft += Item.BitmapWidth + 2;
+            else if (Canvas.Bar)
+                TextLeft = Metrics.CharWidth;
+
+            if (!string.IsNullOrEmpty(Item.Text))
+                DrawItemText(Instance, Item, Canvas, Left, Top, TextLeft, Text, Smooth: !OneColor);
+
+            if (!Canvas.Bar && Item.SubMenu != null)
+                DrawSubMenuArrow(Instance, Canvas, new GdiClipRect { Left = Left, Top = Top, Right = Left + Item.Width, Bottom = Top + Item.Height }, Text);
+        }
+
+        private static void DrawItemText(BinaryEmulator Instance, WinMenuItem Item, in MenuCanvas Canvas, int Left, int Top, int TextLeft, uint Color, bool Smooth)
+        {
+            MenuMetrics Metrics = Canvas.Metrics;
+            GdiClipRect Clip = new() { Left = Left, Top = Top, Right = Left + Item.Width, Bottom = Top + Item.Height };
+            IntPtr Font = Instance.WinHelper.EnsureMenuFont(Metrics.Dpi, (Item.State & Win32kMenu.MfsDefault) != 0, Smooth);
+            int Room = Item.Height - Metrics.FontHeight - 1;
+            int Y = Top + Math.Max(Room, 0) / 2;
+
+            Win32kMenu.SplitText(Item.Text, out string Before, out string After, out bool Right);
+            Before = Win32kMenu.RemovePrefix(Before, out int Mnemonic);
+            DrawText(Instance, Canvas.Hdc, Font, Before, Left + TextLeft, Y, Clip, Color);
+            if (Mnemonic >= 0 && Canvas.Underlines)
+            {
+                Instance.WinHelper.MeasureText(Font, Before.Substring(0, Mnemonic), out int Skipped, out _);
+                Instance.WinHelper.MeasureText(Font, Before.Substring(Mnemonic, 1), out int Width, out _);
+                Fill(Instance, Canvas.Hdc, Left + TextLeft + Skipped, Y + Metrics.FontAscent + 1, Width, 1, Color);
+            }
+
+            if (After.Length == 0 || Canvas.Bar)
+                return;
+
+            int X = Left + Item.TabWidth + Metrics.CharWidth;
+            if (Right)
+            {
+                Instance.WinHelper.MeasureText(Font, Item.Text, out int Width, out _);
+                X = Left + Item.Width - Metrics.CheckSize - 2 - Width;
+            }
+
+            DrawText(Instance, Canvas.Hdc, Font, After, X, Y, Clip, Color);
+        }
+
+        private static void DrawText(BinaryEmulator Instance, ulong Hdc, IntPtr Font, string Text, int X, int Y, in GdiClipRect Clip, uint Color)
+        {
+            if (Text.Length == 0)
+                return;
+
+            ulong Hwnd = Instance.WinHelper.GetHwndFromDc(Hdc);
+            if (Hwnd != 0)
+                Instance.WinHelper.EnqueueTextRender(Hwnd, Hdc, Font, Text, X, Y, Clip.Left, Clip.Top, Clip.Right, Clip.Bottom, ITextMetricsSupport.EtoClipped, Color, 0, false);
+            else
+                Win32kHelper.TryRenderTextToDcBitmap(Instance, Hdc, Text, null, X, Y, ITextMetricsSupport.EtoClipped, 0, Clip, Color, 0, false, Font);
+        }
+
+        // NT: DrawMenuItemCheckMark.
+        private static void DrawCheck(BinaryEmulator Instance, WinMenuItem Item, in MenuCanvas Canvas, int Left, int Top, uint Text, uint Back)
+        {
+            bool Checked = (Item.State & Win32kMenu.MfsChecked) != 0;
+            int Size = Canvas.Metrics.CheckSize;
+            int Y = Top + Math.Max(Item.Height - Size, 0) / 2;
+            ulong Bitmap = Checked ? Item.CheckedBitmap : Item.UncheckedBitmap;
+            if (Bitmap != 0)
+                DrawImage(Instance, Canvas.Hdc, Bitmap, Left + 2, Y, Size, Size, Text, Back, false, false, false, false, AsMask: true);
+            else if (Checked)
+                MenuGlyphs.DrawCheck(Instance, Canvas.Hdc, Left, Y, Size, (Item.Type & Win32kMenu.MftRadioCheck) != 0, Text);
+        }
+
+        private static void DrawSubMenuArrow(BinaryEmulator Instance, in MenuCanvas Canvas, in GdiClipRect Rect, uint Color)
+            => MenuGlyphs.DrawSubMenuArrow(Instance, Canvas.Hdc, Rect, Canvas.Metrics.CheckSize, Color);
+
+        // The pixels below are known, so the mix is made here. A window cannot be read.
+        private static void DrawImage(BinaryEmulator Instance, ulong Hdc, ulong Handle, int X, int Y, int Width, int Height, uint Text, uint Back, bool OneColor, bool Behind,
+            bool Hilited, bool Grayed, bool AsMask = false)
+        {
+            if (!Win32kHelper.TryGetBitmap(Instance, Handle, out Win32kBitmap Bitmap))
+                return;
+
+            Width = Math.Min(Width, Bitmap.Width);
+            Height = Math.Min(Height, Bitmap.Height);
+            if (!Win32kHelper.IsBlitExtentValid(Width, Height))
+                return;
+
+            bool Mono = Bitmap.BitsPerPixel == 1;
+            bool Alpha = Bitmap.DibSection && Bitmap.BitsPerPixel == 32;
+            if (Alpha && Behind)
+                return;
+
+            int Count = Width * Height;
+            uint[] Rented = ArrayPool<uint>.Shared.Rent(Count);
+            try
+            {
+                Span<uint> Pixels = Rented.AsSpan(0, Count);
+                if (!Win32kHelper.TryReadBitmapBlock(Instance, Bitmap, 0, 0, Width, Height, Pixels))
+                    return;
+
+                uint Under = HostColor.FromColorRef(Back);
+                uint Ink = HostColor.FromColorRef(Text);
+                for (int i = 0; i < Count; i++)
+                {
+                    uint Pixel = Pixels[i];
+                    if (Alpha)
+                        Pixels[i] = HostColor.Blend(Grayed ? GrayedBlend : Win32kHelper.PremultipliedSourceOver, Grayed ? ToGray(Pixel) : Pixel, Under);
+                    else if (OneColor)
+                        Pixels[i] = (Pixel & 0xFFFFFF) == 0xFFFFFF ? Under : Ink;
+                    else if (Mono || AsMask)
+                        Pixels[i] = (Ink & ~Pixel) | (Under & Pixel);
+                    else if (Hilited)
+                        Pixels[i] = ~Pixel;
+                }
+
+                if (Behind)
+                    DrawBehind(Instance, Hdc, X, Y, Width, Height, Pixels, Under, Text);
+                else
+                    Win32kHelper.BlitBlockToDc(Instance, Hdc, X, Y, Width, Height, Pixels, Width, Height, Win32kHelper.SrcCopyRop);
+            }
+            finally
+            {
+                ArrayPool<uint>.Shared.Return(Rented);
+            }
+        }
+
+        // The light edge of an embossed image. The image itself covers the rest right after.
+        private static void DrawBehind(BinaryEmulator Instance, ulong Hdc, int X, int Y, int Width, int Height, ReadOnlySpan<uint> Pixels, uint Under, uint Color)
+        {
+            for (int Row = 0; Row < Height; Row++)
+            {
+                ReadOnlySpan<uint> Line = Pixels.Slice(Row * Width, Width);
+                for (int Start = 0; Start < Width;)
+                {
+                    bool Set = Line[Start] != Under;
+                    int End = Start + 1;
+                    while (End < Width && Line[End] != Under == Set)
+                        End++;
+                    if (Set)
+                        Fill(Instance, Hdc, X + Start, Y + Row, End - Start, 1, Color);
+                    Start = End;
+                }
+            }
+        }
+
+        private static uint ToGray(uint Pixel)
+        {
+            uint Gray = (29 * ((Pixel >> 16) & 0xFF) + 150 * ((Pixel >> 8) & 0xFF) + 77 * (Pixel & 0xFF) + 129) >> 8;
+            return (Pixel & 0xFF000000) | Gray << 16 | Gray << 8 | Gray;
+        }
+    }
+
+    // The shapes of the Marlett glyphs that menus show, by the size of their cell.
+    internal static class MenuGlyphs
+    {
+        private static void Fill(BinaryEmulator Instance, ulong Hdc, int X, int Y, int Width, int Height, uint Color)
+            => Win32kHelper.FillDcRect(Instance, Hdc, new GdiClipRect { Left = X, Top = Y, Right = X + Width, Bottom = Y + Height }, Color);
+
+        internal static void DrawCheck(BinaryEmulator Instance, ulong Hdc, int X, int Y, int Size, bool Radio, uint Color)
+        {
+            if (Radio)
+            {
+                int Dot = Math.Max((Size - 1) / 3, 2);
+                X += (Size - 3) / 2;
+                Y += (Size - Dot) / 2;
+                int Corner = Dot > 3 ? 1 : 0;
+                for (int Row = 0; Row < Dot; Row++)
+                {
+                    int Cut = Row == 0 || Row == Dot - 1 ? Corner : 0;
+                    Fill(Instance, Hdc, X + Cut, Y + Row, Dot - 2 * Cut, 1, Color);
+                }
+
+                return;
+            }
+
+            int Falls = Math.Max((Size + 4) / 8, 1);
+            int Rises = (Size + 1) / 4;
+            int Stroke = Math.Max((Size + 1) / 5, 1);
+            X += (Size + 1) / 4;
+            Y += (Size - Rises - Stroke) / 2;
+            for (int Column = 0; Column <= Falls + Rises; Column++)
+                Fill(Instance, Hdc, X + Column, Y + Rises - Falls + (Column <= Falls ? Column : 2 * Falls - Column), 1, Stroke, Color);
+        }
+
+        internal static void DrawSubMenuArrow(BinaryEmulator Instance, ulong Hdc, in GdiClipRect Rect, int Size, uint Color)
+        {
+            int Half = Math.Max((Size - 1) / 4, 1);
+            int X = Rect.Right - (2 * Size + 1) / 3;
+            int Y = Rect.Top + Math.Max((Rect.Bottom - Rect.Top - Size - 2) / 2, 0) + (Size - 2) / 2;
+            for (int Column = 0; Column <= Half; Column++)
+                Fill(Instance, Hdc, X + Column, Y - Half + Column, 1, 2 * (Half - Column) + 1, Color);
+        }
+
+        // NT: MNDrawArrow. An arrow that leads nowhere is embossed.
+        internal static void DrawScrollArrow(BinaryEmulator Instance, ulong Hdc, in MenuMetrics Metrics, int X, int Y, bool Up, bool Enabled)
+        {
+            int Rows = (Metrics.CheckSize + 2) / 3;
+            int Center = X + Metrics.CheckSize + (Metrics.CheckSize + 1) / 2;
+            Y += (Metrics.LineHeight - Rows + (Up ? 0 : 1)) / 2;
+            if (Enabled)
+            {
+                Draw(Center, Y, Instance.WinHelper.GetSystemColor(Win32kHelper.COLOR_MENUTEXT));
+                return;
+            }
+
+            Draw(Center + 1, Y + 1, Instance.WinHelper.GetSystemColor(Win32kHelper.COLOR_BTNHIGHLIGHT));
+            Draw(Center, Y, Instance.WinHelper.GetSystemColor(Win32kHelper.COLOR_BTNSHADOW));
+
+            void Draw(int CenterX, int Top, uint Color)
+            {
+                for (int Row = 0; Row < Rows; Row++)
+                {
+                    int Half = Up ? Row : Rows - 1 - Row;
+                    Fill(Instance, Hdc, CenterX - Half, Top + Row, 2 * Half + 1, 1, Color);
+                }
+            }
+        }
+
+        internal static void DrawSystemBitmap(BinaryEmulator Instance, in MenuCanvas Canvas, ulong Bitmap, int X, int Y, uint Color)
+        {
+            ulong Hdc = Canvas.Hdc;
+            int Size = Canvas.Metrics.SizeWidth;
+            int Thick = Math.Max(Size / 12, 1);
+            switch (Bitmap)
+            {
+                case Win32kMenu.HbmMenuPopupClose:
+                {
+                    int Length = Size * 13 / 24;
+                    int Stroke = Math.Max(Size / 8, 2);
+                    X += Size / 12;
+                    Y += Size / 4;
+                    for (int Row = 0; Row < Length; Row++)
+                    {
+                        int First = Math.Min(Row, Length - 1 - Row);
+                        int Cut = First == 0 ? 1 : 0;
+                        int Left = First - 1 + Cut;
+                        Fill(Instance, Hdc, X + Left, Y + Row, Stroke - Cut, 1, Color);
+                        Fill(Instance, Hdc, X + Length - Left - Stroke + Cut, Y + Row, Stroke - Cut, 1, Color);
+                    }
+
+                    break;
+                }
+
+                case Win32kMenu.HbmMenuPopupMaximize:
+                    Frame(X + Size / 24, Y + Size * 7 / 24, Size * 14 / 24, Size * 13 / 24, Size * 14 / 24);
+                    break;
+
+                case Win32kMenu.HbmMenuPopupMinimize:
+                    Fill(Instance, Hdc, X + Size / 24, Y + Size * 18 / 24, Size * 10 / 24, Thick, Color);
+                    break;
+
+                case Win32kMenu.HbmMenuPopupRestore:
+                {
+                    int Width = Size * 10 / 24;
+                    int Height = Size * 8 / 24;
+                    int Over = Size * 4 / 24;
+                    int Down = Size * 5 / 24;
+                    int Top = Y + Size * 7 / 24;
+                    Fill(Instance, Hdc, X + Over, Top, Width, Thick, Color);
+                    Fill(Instance, Hdc, X + Over, Top, 1, Down, Color);
+                    Fill(Instance, Hdc, X + Over + Width - 1, Top, 1, Height, Color);
+                    Fill(Instance, Hdc, X + Width, Top + Height - 1, Over, 1, Color);
+                    Frame(X, Top + Down, Width, Height, Width);
+                    break;
+                }
+            }
+
+            void Frame(int Left, int Top, int Width, int Height, int Line)
+            {
+                Fill(Instance, Hdc, Left, Top, Line, Thick, Color);
+                Fill(Instance, Hdc, Left, Top, 1, Height, Color);
+                Fill(Instance, Hdc, Left + Width - 1, Top, 1, Height, Color);
+                Fill(Instance, Hdc, Left, Top + Height - 1, Width, 1, Color);
+            }
+        }
+    }
+}

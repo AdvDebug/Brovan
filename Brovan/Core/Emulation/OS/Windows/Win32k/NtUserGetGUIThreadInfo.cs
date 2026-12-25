@@ -6,6 +6,9 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
     internal class NtUserGetGUIThreadInfo : IWinSyscall
     {
         private const uint GUI_CARETBLINKING = 0x00000001;
+        private const uint GUI_INMENUMODE = 0x00000004;
+        private const uint GUI_SYSTEMMENUMODE = 0x00000008;
+        private const uint GUI_POPUPMENUMODE = 0x00000010;
         private const int CaretRectSize = 16;
 
         public NTSTATUS Handle(BinaryEmulator Instance)
@@ -42,6 +45,14 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             WinSysHelper.WritePointerField(Windows, 1, PointerSize, OfThread(Instance, Instance.WinHelper.FocusWindow, ThreadId));
             WinSysHelper.WritePointerField(Windows, 2, PointerSize, Win32kHelper.GetCaptureOfThread(Instance, ThreadId));
 
+            uint Flags = 0;
+            MenuLoop.Describe(Instance.Threads.GetValueOrDefault(ThreadId), out ulong MenuOwner, out bool Popup, out bool System);
+            if (MenuOwner != 0)
+            {
+                Flags = GUI_INMENUMODE | (Popup ? GUI_POPUPMENUMODE : 0) | (System ? GUI_SYSTEMMENUMODE : 0);
+                WinSysHelper.WritePointerField(Windows, 3, PointerSize, MenuOwner);
+            }
+
             Win32kHelper.Win32kCaret Caret = Win32kHelper.GetOwnedCaret(Instance, 0);
             if (Caret != null && OfThread(Instance, Caret.Hwnd, ThreadId) != 0)
             {
@@ -52,8 +63,10 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 BinaryPrimitives.WriteInt32LittleEndian(Rect.Slice(8), Caret.X + Caret.Width);
                 BinaryPrimitives.WriteInt32LittleEndian(Rect.Slice(12), Caret.Y + Caret.Height);
                 if (Caret.ShowCount > 0)
-                    BinaryPrimitives.WriteUInt32LittleEndian(Info.Slice(4), GUI_CARETBLINKING);
+                    Flags |= GUI_CARETBLINKING;
             }
+
+            BinaryPrimitives.WriteUInt32LittleEndian(Info.Slice(4), Flags);
 
             if (!Instance.WriteMemory(InfoPtr, Info))
                 return Win32kHelper.FailWithError(Instance, Win32kHelper.ERROR_NOACCESS);

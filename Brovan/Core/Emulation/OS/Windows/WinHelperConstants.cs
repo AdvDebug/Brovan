@@ -3312,6 +3312,9 @@ namespace Brovan.Core.Emulation.OS.Windows
     {
         public ulong Hwnd;
 
+        // Of a window that a menu opened.
+        internal Win32k.MenuPopup Popup;
+
         // Set for a window that a process of the system owns.
         internal WinProcess SystemProcess;
 

@@ -3820,7 +3820,9 @@ namespace Brovan.Core.Emulation.OS.Windows
         internal const int DpiMetricFrameHeight = 15;
         internal const int DpiMetricMinimumWidth = 16;
         internal const int DpiMetricMinimumHeight = 17;
+        internal const int DpiMetricMenuWidth = 25;
         internal const int DpiMetricMenuHeight = 26;
+        internal const int DpiMetricMenuCheck = 27;
         internal const int DpiMetricPaddedBorder = 29;
         private const ulong UserServerInfoKeyStateGenerationOffset = 0x1B48;
         private const ulong UserServerInfoAsyncKeyStateGenerationOffset = 0x1B4C;
@@ -3926,7 +3928,19 @@ namespace Brovan.Core.Emulation.OS.Windows
         private const uint DpiChangeRectSize = 0x10;
         private ulong DpiChangeRectAddress;
         private ulong UserSharedInfoMirrorAddress;
-        public ulong ActiveWindow;
+        public ulong ActiveWindow
+        {
+            get => ActiveWindowHandle;
+            set
+            {
+                if (value != ActiveWindowHandle)
+                    ActivationChanges++;
+                ActiveWindowHandle = value;
+            }
+        }
+
+        private ulong ActiveWindowHandle;
+        internal uint ActivationChanges { get; private set; }
         public ulong FocusWindow;
         // Ordinal: the result keeps the input's case.
         private readonly Dictionary<string, LinkedListNode<(string Input, string Normalized)>> _normalizedPathCache = new(StringComparer.Ordinal);
@@ -7314,6 +7328,16 @@ namespace Brovan.Core.Emulation.OS.Windows
             return true;
         }
 
+        internal bool MoveDcOrigin(ulong Hdc, int X, int Y)
+        {
+            ulong DcAttr = GetDcAttributeAddress(Hdc);
+            if (DcAttr == 0 || !TryReadUInt32(DcAttr + DcAttrViewportOrgXOffset, out uint OldX) || !TryReadUInt32(DcAttr + DcAttrViewportOrgYOffset, out uint OldY))
+                return false;
+
+            return Emulator._emulator.WriteMemory(DcAttr + DcAttrViewportOrgXOffset, unchecked(OldX + (uint)X), 4)
+                && Emulator._emulator.WriteMemory(DcAttr + DcAttrViewportOrgYOffset, unchecked(OldY + (uint)Y), 4);
+        }
+
         // gdi32 reads this back out of DC_ATTR and only calls the kernel when it cannot batch the change.
         public bool ReadDcBrushOrigin(ulong Hdc, out int X, out int Y)
         {
@@ -8539,6 +8563,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         private sealed class DefaultText
         {
             public IntPtr Font;
+            public readonly IntPtr[] MenuFonts = new IntPtr[4];
             public int CharWidth;
             public int CharHeight;
         }
@@ -8555,15 +8580,27 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return Text;
 
             EnsureDesktopDisplay();
-            Text.Font = CreateHostFont(new FontDescription(
-                GetSystemFontHeight(Dpi),
-                0, MessageFontWeight, false, false, false, MessageFontCharSet, 0, MessageFontFace, OutPrecision: 0,
-                Quality: MessageFontQuality));
+            Text.Font = CreateHostFont(DescribeMessageFont(Dpi, MessageFontWeight, MessageFontQuality));
 
             return Text;
         }
 
         public IntPtr EnsureDefaultTextFont(uint Dpi) => EnsureDefaultText(Dpi).Font;
+
+        // NT draws the text of a grayed item in a bitmap of one bit, so it is not smoothed.
+        internal IntPtr EnsureMenuFont(uint Dpi, bool Bold, bool Smooth)
+        {
+            const int BoldWeight = 700;
+            const byte NotSmoothed = 3;
+
+            ref IntPtr Font = ref EnsureDefaultText(Dpi).MenuFonts[(Bold ? 1 : 0) + (Smooth ? 2 : 0)];
+            if (Font == IntPtr.Zero)
+                Font = CreateHostFont(DescribeMessageFont(Dpi, Bold ? BoldWeight : MessageFontWeight, Smooth ? MessageFontQuality : NotSmoothed));
+            return Font;
+        }
+
+        private FontDescription DescribeMessageFont(uint Dpi, int Weight, byte Quality) => new(GetSystemFontHeight(Dpi), 0, Weight, false, false, false,
+            MessageFontCharSet, 0, MessageFontFace, OutPrecision: 0, Quality: Quality);
 
         public string DefaultFaceName => MessageFontFace;
 
@@ -9868,7 +9905,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             Data[Offset + 1] = (byte)(Value >> 8);
         }
 
-        private static void WriteU32(Span<byte> Data, int Offset, uint Value)
+        internal static void WriteU32(Span<byte> Data, int Offset, uint Value)
         {
             for (int i = 0; i < 4; i++)
                 Data[Offset + i] = (byte)(Value >> (i * 8));
@@ -10815,7 +10852,9 @@ namespace Brovan.Core.Emulation.OS.Windows
                 GuestInsetBottom = GuestBottom,
                 Style = Win32kHelper.GetHostStyle(Emulator, Window) & ~FrameStateStyles,
                 GuestStyle = Window.Style & ~FrameStateStyles,
-                ExStyle = Window.ExStyle & ~Win32kHelper.WindowExStyleClientEdge,
+                ExStyle = Window.Popup != null
+                    ? (Window.ExStyle & ~(Win32kHelper.WindowExStyleDlgModalFrame | Win32kHelper.WindowExStyleWindowEdge)) | Win32kHelper.WindowExStyleNoActivate
+                    : Window.ExStyle & ~Win32kHelper.WindowExStyleClientEdge,
 
                 // A host frame would still show around a window with no area.
                 Visible = IsShownOnHost(Window) && Window.Width != 0 && Window.Height != 0,
@@ -11372,6 +11411,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             Window.Destroyed = true;
             ReleaseWindowProperties(Window);
             Win32kMenu.ReleaseWindowMenus(Emulator, Window);
+            Window.Popup?.Release(Emulator);
             Win32kHelper.FreeOwnDc(Emulator, Window);
             Win32kHelper.FreeShape(Emulator, Window);
             Window.PublishedLayout = default;

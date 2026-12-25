@@ -279,6 +279,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         internal const uint ERROR_MR_MID_NOT_FOUND = 317;
         internal const uint ERROR_NOT_FOUND = 1168;
         internal const uint ERROR_INVALID_FLAGS = 1004;
+        internal const uint ERROR_POPUP_ALREADY_ACTIVE = 1446;
         internal const uint ERROR_INVALID_CURSOR_HANDLE = 1402;
         internal const uint ERROR_INVALID_ACCEL_HANDLE = 1403;
         internal const uint ERROR_CALL_NOT_IMPLEMENTED = 120;
@@ -582,6 +583,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             public (ulong Hwnd, uint Hit) PressedFrameButton;
             public readonly MouseTrack Track = new();
             public uint LastInputSerial;
+            public bool LastInputIsKey;
             public bool HasOutsideInput;
 
             public uint QueuedWakeBits;
@@ -1738,6 +1740,13 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         // NT: xxxCapture. The window that had the capture hears who takes it, also when that is the window itself.
         internal static void ChangeCapture(BinaryEmulator Instance, ulong Hwnd, ulong Result)
         {
+            if (!MoveCapture(Instance, Hwnd, Result))
+                Instance.SetRawSyscallReturn(Result);
+        }
+
+        // True while the window that had it hears of the change.
+        internal static bool MoveCapture(BinaryEmulator Instance, ulong Hwnd, ulong Result)
+        {
             Win32kState State = GetState(Instance);
             WinWindow Previous = Instance.WinHelper.GetWindow(GetCaptureOfThread(Instance, Instance.CurrentThread?.ThreadId ?? 0));
             if (Previous != null || Hwnd != 0)
@@ -1749,11 +1758,19 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             {
                 if (!IsOwnedByCurrentThread(Instance, Previous))
                     PostNotification(Instance, Previous.Hwnd, WM_CAPTURECHANGED, 0, Hwnd, WithoutSender: false);
-                else if (InvokeWindowProc(Instance, Previous.Hwnd, Previous.WndProc, WM_CAPTURECHANGED, 0, Hwnd, DeferredSyscallResult: Result))
-                    return;
+                else
+                    return InvokeWindowProc(Instance, Previous.Hwnd, Previous.WndProc, WM_CAPTURECHANGED, 0, Hwnd, DeferredSyscallResult: Result);
             }
 
-            Instance.SetRawSyscallReturn(Result);
+            return false;
+        }
+
+        // For a menu that ends with its thread, which runs no window procedure.
+        internal static void ForgetCapture(BinaryEmulator Instance, ulong Hwnd)
+        {
+            Win32kState State = GetState(Instance);
+            if (State.CaptureWindow == Hwnd)
+                SetCaptureWindow(Instance, State, 0);
         }
 
         internal static void ForgetInputWindow(BinaryEmulator Instance, ulong Hwnd)
@@ -2930,6 +2947,54 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         internal const byte KeyStateDown = 0x80;
         internal const byte KeyStateToggled = 0x01;
 
+        private const uint TranslateFailWithoutCharacter = 0x2;
+        private const uint MoreCharactersFollow = 0x02000000;
+
+        internal static bool TranslateMessage(BinaryEmulator Instance, in Win32kMessage Message, uint Flags)
+        {
+            if (Instance.WinHelper.GetWindow(Message.Hwnd) == null)
+                return false;
+
+            uint CharMessage;
+            uint DeadCharMessage;
+            switch (Message.Message)
+            {
+                case WM_KEYDOWN:
+                case WM_KEYUP:
+                case WM_SYSKEYUP:
+                    CharMessage = WM_CHAR;
+                    DeadCharMessage = WM_DEADCHAR;
+                    break;
+                case WM_SYSKEYDOWN:
+                    CharMessage = WM_SYSCHAR;
+                    DeadCharMessage = WM_SYSDEADCHAR;
+                    break;
+                default:
+                    return false;
+            }
+
+            Span<byte> KeyState = stackalloc byte[KeyStateSize];
+            CopyKeyboardState(Instance, KeyState);
+
+            Span<char> Characters = stackalloc char[MaxKeyCharacters];
+            uint LParam = (uint)Message.LParam;
+            int Count = TranslateKey(Instance, (ushort)Message.WParam, LParam >> 16, KeyState, Characters);
+            if (Count == 0)
+                return (Flags & TranslateFailWithoutCharacter) == 0;
+
+            uint Posted = CharMessage;
+            if (Count < 0)
+            {
+                Posted = DeadCharMessage;
+                Count = -Count;
+            }
+
+            for (int Index = 0; Index < Count; Index++)
+                PostMessage(Instance, Message.Hwnd, Posted, Characters[Index], Index < Count - 1 ? LParam | MoreCharactersFollow : LParam);
+
+            return true;
+        }
+
         internal static int TranslateKey(BinaryEmulator Instance, uint VirtualKey, uint ScanCode, ReadOnlySpan<byte> KeyState, Span<char> Output)
         {
             if ((ScanCode & ScanCodeKeyUp) != 0 || Output.IsEmpty || KeyState.Length < KeyStateSize)
@@ -3704,7 +3769,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         private const uint TaBaseline = 0x18;
 
         internal static bool TryRenderTextToDcBitmap(BinaryEmulator Instance, ulong Hdc, string Text, int[] Dx, int X, int Y, uint Options, uint Align,
-            GdiClipRect? Rect, uint TextColor, uint BackColor, bool Opaque)
+            GdiClipRect? Rect, uint TextColor, uint BackColor, bool Opaque, IntPtr Font = default)
         {
             Win32kState State = GetState(Instance);
             if (!State.DeviceContexts.TryGetValue(Hdc, out Win32kDeviceContext Dc) || Dc.Hwnd != 0 || Dc.SelectedBitmap == 0)
@@ -3743,7 +3808,9 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             if (string.IsNullOrEmpty(Text))
                 return true;
 
-            IntPtr Font = ResolveHostFont(Instance, Selected);
+            if (Font == IntPtr.Zero)
+                Font = ResolveHostFont(Instance, Selected);
+
             if (Dx != null || !Transform.IsShift || IsTurned(Selected))
                 return TryRenderLaidOutText(Instance, Bitmap, Selected, Font, Text, Dx, Transform, Mapping, X, Y, Options, Align, TextColor, BackColor, Opaque, Clip);
 
@@ -6908,6 +6975,28 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             }
         }
 
+        // The structure lies in the callback frame, above the arguments. The caller reads it back from the address.
+        private const int MaxSentStructSize = 0x100;
+
+        internal static ulong StartDataSend(BinaryEmulator Instance, WinWindow Window, uint Message, ulong WParam, ReadOnlySpan<byte> Data)
+        {
+            WinSentMessageReply Send = AddSend(Instance, Window.Hwnd, Message, false, 0, 0);
+            if (IsOwnedByCurrentThread(Instance, Window) && Data.Length <= MaxSentStructSize
+                && TryBeginWindowProcCallback(Instance, Window.WndProc, out ulong Callback, out ulong ArgumentBuffer))
+            {
+                ulong Address = ArgumentBuffer + WindowProcArgumentHeaderSize;
+                WriteWindowProcCallbackArguments(Instance, ArgumentBuffer, Window.Hwnd, Window.WndProc, Message, WParam, Address);
+                if (Instance.WriteMemory(Address, Data) && EnterWindowProc(Instance, Callback, ArgumentBuffer, Window, Message, WParam, Address,
+                    WindowProcCaller.Send, null, new WindowHookFrame(ArgumentBuffer, Instance.WinHelper.GetSyscallRip(), null, Send)))
+                {
+                    return Address;
+                }
+            }
+
+            Send.EndDelivery(Instance, 0);
+            return 0;
+        }
+
         internal enum SendProgress
         {
             // The syscall returns the status at once and runs again.
@@ -7088,10 +7177,10 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         }
 
         // NT: xxxReceiveMessages.
-        internal static bool ReceiveNotification(BinaryEmulator Instance, ulong SyscallRip)
+        internal static bool ReceiveNotification(BinaryEmulator Instance, ulong SyscallRip, bool Reading = true)
         {
             Win32kState State = GetState(Instance);
-            while (TryTakeNotification(Instance, State, true, out Win32kSentNotification Notification))
+            while (TryTakeNotification(Instance, State, Reading, out Win32kSentNotification Notification))
             {
                 if (InvokeNotification(Instance, State, Notification, SyscallRip, null))
                     return true;
@@ -7717,6 +7806,8 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 {
                     ReadKey(State, Queued);
                     NoteClick(State, Queued, Read);
+                    if (GetPress(Read) != 0 || IsKeyMessage(Read.Message))
+                        State.LastInputIsKey = IsKeyMessage(Read.Message);
                 }
 
                 if (Queued.Message == WM_INPUT)
@@ -8083,6 +8174,10 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
             return false;
         }
+
+        internal static bool LastInputIsKey(BinaryEmulator Instance) => GetState(Instance).LastInputIsKey;
+
+        internal static void NoteMenuInput(BinaryEmulator Instance, bool Key) => GetState(Instance).LastInputIsKey = Key;
 
         internal static bool TryTakeApprovedInput(WindowsThreadState Reader, out Win32kMessage Input)
         {
@@ -8455,7 +8550,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             return true;
         }
 
-        private static void FormatMessage(BinaryEmulator Instance, in Win32kMessage Message, WindowsThreadState Reader, Span<byte> Buffer)
+        internal static void FormatMessage(BinaryEmulator Instance, in Win32kMessage Message, WindowsThreadState Reader, Span<byte> Buffer)
         {
             // NT: the thread keeps the character of a packet key for TranslateMessage, and the program sees only the key.
             ulong WParam = Message.WParam;
@@ -8705,7 +8800,8 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             Result = 0;
             if (Paint.PaintStruct == 0)
             {
-                ReleaseDeviceContext(Instance, Paint.Hdc, EndsPaint: true);
+                if (!Paint.KeepsDc)
+                    ReleaseDeviceContext(Instance, Paint.Hdc, EndsPaint: true);
                 return false;
             }
 
@@ -9726,7 +9822,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         }
 
         private const uint WM_ENABLE = 0x000A;
-        private const uint WM_CANCELMODE = 0x001F;
+        internal const uint WM_CANCELMODE = 0x001F;
 
         // NT: xxxEnableWindowWorker. Disabling sends WM_CANCELMODE and takes the focus away, and a change sends WM_ENABLE.
         internal static void PostEnableNotifications(BinaryEmulator Instance, WinWindow Window, bool Enable, bool Changed)
@@ -10205,7 +10301,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         internal static void GetHostFrameInsets(BinaryEmulator Instance, WinWindow Window, out int Left, out int Top, out int Right, out int Bottom)
         {
             Left = Top = Right = Bottom = 0;
-            if (Window.ParentHwnd != 0)
+            if (Window.ParentHwnd != 0 || Window.Popup != null)
                 return;
 
             GetOuterFrame(Instance, Window, out int Border, out int Caption);
@@ -10225,6 +10321,9 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         // The host draws no frame around a window whose client area covers the caption.
         internal static uint GetHostStyle(BinaryEmulator Instance, WinWindow Window)
         {
+            if (Window.Popup != null)
+                return Window.Style & ~WindowStyleBorder;
+
             if (Window.OwnFrame is not { } Own)
                 return Window.Style;
 
@@ -12670,7 +12769,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             };
         }
 
-        private static int SaturatingAdd(int Value, long Offset)
+        internal static int SaturatingAdd(int Value, long Offset)
         {
             return (int)Math.Clamp(Value + Offset, int.MinValue, int.MaxValue);
         }
@@ -13033,6 +13132,22 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
             ReadOnlySpan<byte> Bytes = MemoryMarshal.AsBytes(Text.AsSpan());
             return (Bytes.IsEmpty || Instance.WriteMemory(Address, Bytes)) && Instance._emulator.WriteMemory(Address + (ulong)Bytes.Length, 0, sizeof(char));
+        }
+
+        // The messages whose default does more than one call to the program.
+        internal static bool TryRunMessage(BinaryEmulator Instance, WinWindow Window, ushort FunctionId, uint Message, ulong WParam, ulong LParam, out NTSTATUS Status)
+        {
+            Status = NTSTATUS.STATUS_SUCCESS;
+            if (FunctionId == FnidMenu && Window.Popup != null)
+                return MenuWindow.TryHandle(Instance, Window, Message, WParam, LParam, out Status);
+
+            if (Message == WM_CANCELMODE && MenuLoop.IsNotifiedBy(Instance.CurrentThread, Window.Hwnd))
+            {
+                Status = Win32kRoutine.Start(Instance, Routine => MenuLoop.CancelFromWindow(Instance, Routine));
+                return true;
+            }
+
+            return false;
         }
 
         internal static ulong HandleMessageCall(BinaryEmulator Instance, ulong Hwnd, uint Message, ulong WParam, ulong LParam, bool Ansi, out bool Deferred)
@@ -13791,6 +13906,11 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         internal const int COLOR_BTNSHADOW = 16;
         internal const int COLOR_GRAYTEXT = 17;
         internal const int COLOR_MENUBAR = 30;
+        internal const int COLOR_MENU = 4;
+        internal const int COLOR_HIGHLIGHT = 13;
+        internal const int COLOR_HIGHLIGHTTEXT = 14;
+        internal const int COLOR_MENUHILIGHT = 29;
+        internal const uint MenuShowDelay = 400;
 
         internal static bool TryGetOemBitmapSize(int Index, out int Width, out int Height)
         {

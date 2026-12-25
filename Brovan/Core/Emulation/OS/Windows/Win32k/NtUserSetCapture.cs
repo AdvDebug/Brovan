@@ -12,8 +12,8 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             if (Hwnd != 0 && Window == null)
                 return Win32kHelper.FailWithError(Instance, Win32kHelper.ERROR_INVALID_WINDOW_HANDLE);
 
-            // NT: xxxSetCapture refuses a window of another input queue and sets no error.
-            if (Window != null && !Win32kHelper.SharesInputQueue(Instance, Window, ThreadId))
+            // NT: xxxSetCapture refuses a window of another input queue, and any while a menu is open. It sets no error.
+            if (MenuLoop.LocksCapture(Instance) || (Window != null && !Win32kHelper.SharesInputQueue(Instance, Window, ThreadId)))
             {
                 Instance.SetRawSyscallReturn(0);
                 return NTSTATUS.STATUS_SUCCESS;
