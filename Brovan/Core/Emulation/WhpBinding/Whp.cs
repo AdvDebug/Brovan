@@ -2630,7 +2630,8 @@ namespace Brovan.Core.Emulation
 
         void IGuestPagingBackend.DeferPlaces(List<int> places) => _frees.DeferPlaces(places, _paging);
 
-        ulong IGuestPagingBackend.AllocateTablePage() => InternalPages.ToPhysical(AllocateInternalPage(mapIntoGuest: false));
+        ulong IGuestPagingBackend.AllocateTablePages(int count)
+            => InternalPages.ToPhysical(AllocateInternalRange((ulong)count * WhpConstants.PageSize, GuestPagePermission.ReadWrite, false));
 
         private static unsafe void WriteDescriptor(byte* gdt, int index, ulong segmentBase, uint limit, byte access, byte flags)
             => Unsafe.WriteUnaligned(gdt + index * 8, SegmentDescriptor.Make(segmentBase, limit, access, flags));

@@ -14,14 +14,17 @@ namespace Brovan.Tests
             internal readonly GuestPageMap Pages = InternalPages.CreateMap(InternalPages.PhysicalBase);
             private readonly List<IntPtr> Memory = new List<IntPtr>();
 
-            public ulong AllocateTablePage()
+            public ulong AllocateTablePages(int Count)
             {
-                IntPtr Host = (IntPtr)NativeMemory.AlignedAlloc((nuint)PageBytes, (nuint)PageBytes);
-                new Span<byte>((void*)Host, (int)PageBytes).Clear();
-                ulong Address = InternalPages.AddressBase + (ulong)Memory.Count * PageBytes;
-                Memory.Add(Host);
-                Pages.Set(Address, new GuestPage { HostPage = Host });
-                return InternalPages.ToPhysical(Address);
+                ulong First = InternalPages.AddressBase + (ulong)Memory.Count * PageBytes;
+                for (int i = 0; i < Count; i++)
+                {
+                    IntPtr Host = (IntPtr)NativeMemory.AlignedAlloc((nuint)PageBytes, (nuint)PageBytes);
+                    new Span<byte>((void*)Host, (int)PageBytes).Clear();
+                    Pages.Set(InternalPages.AddressBase + (ulong)Memory.Count * PageBytes, new GuestPage { HostPage = Host });
+                    Memory.Add(Host);
+                }
+                return InternalPages.ToPhysical(First);
             }
 
             public bool UsesWindow(ulong Window) => false;

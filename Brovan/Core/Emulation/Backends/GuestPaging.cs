@@ -9,8 +9,8 @@ namespace Brovan.Core.Emulation
 {
     internal interface IGuestPagingBackend
     {
-        // The physical address of an internal page with its record set, which the GPA map takes at the next rebuild.
-        ulong AllocateTablePage();
+        // The physical address of zeroed internal pages in a row, with their records set, which the GPA map takes at the next rebuild.
+        ulong AllocateTablePages(int count);
 
         // Whether a map, or a processor in the middle of an access, still uses the window. The page records are asked first.
         bool UsesWindow(ulong window);
@@ -193,7 +193,26 @@ namespace Brovan.Core.Emulation
             return Math.Min(next, end);
         }
 
-        public void CreateRoot() => Root = _backend.AllocateTablePage();
+        public void CreateRoot() => Root = AllocateTable();
+
+        // Tables come in groups, because each group is one map of the partition and KVM has few of them.
+        private const int TableGroupPages = 64;
+
+        private ulong _nextTable;
+        private ulong _tableGroupEnd;
+
+        private ulong AllocateTable()
+        {
+            if (_nextTable == _tableGroupEnd)
+            {
+                _nextTable = _backend.AllocateTablePages(TableGroupPages);
+                _tableGroupEnd = _nextTable + TableGroupPages * PageSize;
+            }
+
+            ulong table = _nextTable;
+            _nextTable += PageSize;
+            return table;
+        }
 
         public override void Clear()
         {
@@ -353,7 +372,7 @@ namespace Brovan.Core.Emulation
                 return 0;
 
             AssertMappingsHeld(nameof(EnsureChildTable));
-            ulong childGpa = _backend.AllocateTablePage();
+            ulong childGpa = AllocateTable();
             entries[index] = childGpa | newEntryFlags;
             return childGpa;
         }
