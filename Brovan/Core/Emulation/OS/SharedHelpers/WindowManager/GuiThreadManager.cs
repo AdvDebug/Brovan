@@ -88,6 +88,25 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
         }
     }
 
+    // The token of GenState for a guest window whose swapchain presents to the host.
+    internal sealed class SurfaceHold
+    {
+        public readonly ITopLevelWindow Host;
+        public readonly ulong Window;
+
+        // Null when the top level presents to its host window itself.
+        public IPresentationSurface Surface;
+        public int Count;
+
+        public SurfaceHold(ITopLevelWindow host, ulong window)
+        {
+            Host = host;
+            Window = window;
+        }
+
+        public IntPtr NativeHandle => Surface?.NativeHandle ?? Host.NativeHandle;
+    }
+
     internal struct PresentState
     {
         public string Title;
@@ -194,11 +213,10 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
 
         // GUI thread only. An orphaned host window outlived its guest window and goes when its last hold does.
         private readonly Dictionary<ulong, ITopLevelWindow> _hostWindows = new();
-        private readonly Dictionary<ITopLevelWindow, int> _surfaceHolds = new();
 
         // GUI thread only. The first hold of a window decides how its swapchain presents until the last hold goes: a window
         // that draws part of its frame itself presents through a surface over its client area, any other to itself.
-        private readonly Dictionary<ITopLevelWindow, IPresentationSurface> _clientSurfaces = new();
+        private readonly Dictionary<ITopLevelWindow, List<SurfaceHold>> _surfaceHolds = new();
         private readonly HashSet<ITopLevelWindow> _orphanedHosts = new();
         private List<TopLevelEntry> _applyingTopLevels = new();
         private List<TopLevelEntry> _applyingDestroyed = new();
@@ -470,7 +488,7 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
             if (!SupportsTopLevels)
                 return IntPtr.Zero;
 
-            TaskCompletionSource<(object Hold, IntPtr Handle)> completion = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            TaskCompletionSource<(SurfaceHold Hold, IntPtr Handle)> completion = new(TaskCreationOptions.RunContinuationsAsynchronously);
             Submit(new GuiCommand { Kind = GuiCommandKind.EnsureTopLevel, Hwnd = window, Request = completion });
             WaitForGuiThread(completion.Task, nameof(EnsureTopLevelHandle));
 
@@ -482,13 +500,14 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                 return IntPtr.Zero;
             }
 
-            (hold, IntPtr handle) = completion.Task.Result;
+            (SurfaceHold taken, IntPtr handle) = completion.Task.Result;
+            hold = taken;
             return handle;
         }
 
         public void ReleaseTopLevelHold(object hold)
         {
-            if (_disposed || hold is not (ITopLevelWindow or IPresentationSurface))
+            if (_disposed || hold is not SurfaceHold)
                 return;
 
             Submit(new GuiCommand { Kind = GuiCommandKind.ReleaseTopLevelHold, Request = hold });
@@ -947,8 +966,7 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
             if (!target.TryGetStoreSize(out int width, out int height) || width <= 0 || height <= 0)
                 return null;
 
-            bool held = window is ITopLevelWindow host && _surfaceHolds.ContainsKey(host) && !_clientSurfaces.ContainsKey(host);
-            store = BackingStore.TryCreate(_stores, target, width, height, held);
+            store = BackingStore.TryCreate(_stores, target, width, height, window is ITopLevelWindow host && PresentsToItself(host));
 
             // The window shows what was drawn before the store, which the store does not have.
             if (store != null)
@@ -1406,32 +1424,15 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                 {
                     ApplyPendingTopLevels();
                     ITopLevelWindow host = EnsureHostWindow(command.Hwnd, 0);
-                    object hold = host;
-                    IntPtr handle = IntPtr.Zero;
-                    if (host != null)
-                    {
-                        if (CollectionsMarshal.GetValueRefOrAddDefault(_surfaceHolds, host, out _)++ == 0)
-                            BeginHold(command.Hwnd, host);
-                        _heldHost = host;
+                    SurfaceHold hold = host != null ? TakeHold(host, command.Hwnd) : null;
 
-                        // BeginPresentation can replace the host's native window.
-                        if (_clientSurfaces.TryGetValue(host, out IPresentationSurface surface))
-                        {
-                            hold = surface;
-                            handle = surface.NativeHandle;
-                        }
-                        else
-                        {
-                            handle = host.NativeHandle;
-                        }
-                    }
-
-                    ((TaskCompletionSource<(object, IntPtr)>)command.Request).SetResult((hold, handle));
+                    // Read after the hold began, because BeginPresentation can replace the host's native window.
+                    ((TaskCompletionSource<(SurfaceHold, IntPtr)>)command.Request).SetResult((hold, hold?.NativeHandle ?? IntPtr.Zero));
                     return;
                 }
 
                 case GuiCommandKind.ReleaseTopLevelHold:
-                    ReleaseHold(command.Request is IPresentationSurface held ? held.Parent : (ITopLevelWindow)command.Request);
+                    ReleaseHold((SurfaceHold)command.Request);
                     return;
 
                 case GuiCommandKind.HideTopLevels:
@@ -1621,7 +1622,7 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                     }
                 }
 
-                if (_clientSurfaces.TryGetValue(host, out IPresentationSurface surface)
+                if (FindHold(host, entry.Window)?.Surface is IPresentationSurface surface
                     && (baseline.GuestInsetLeft != record.GuestInsetLeft || baseline.GuestInsetTop != record.GuestInsetTop
                         || baseline.ClientWidth != record.ClientWidth || baseline.ClientHeight != record.ClientHeight))
                 {
@@ -1853,21 +1854,77 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
 
         private void DisposeHost(ITopLevelWindow host)
         {
-            if (_clientSurfaces.Remove(host, out IPresentationSurface surface))
-                RunHostCall(surface, static held => held.Dispose());
+            if (_surfaceHolds.TryGetValue(host, out List<SurfaceHold> holds))
+            {
+                foreach (SurfaceHold hold in holds)
+                    DisposeSurface(hold);
+            }
 
             ReleaseStore(host);
             RunHostCall(host, static window => window.Dispose());
         }
 
-        private void BeginHold(ulong window, ITopLevelWindow host)
+        private static void DisposeSurface(SurfaceHold hold)
         {
+            if (hold.Surface != null)
+                RunHostCall(hold.Surface, static surface => surface.Dispose());
+        }
+
+        private SurfaceHold FindHold(ITopLevelWindow host, ulong window)
+        {
+            if (_surfaceHolds.TryGetValue(host, out List<SurfaceHold> holds))
+            {
+                foreach (SurfaceHold hold in holds)
+                {
+                    if (hold.Window == window)
+                        return hold;
+                }
+            }
+
+            return null;
+        }
+
+        private bool PresentsToItself(ITopLevelWindow host)
+        {
+            if (_surfaceHolds.TryGetValue(host, out List<SurfaceHold> holds))
+            {
+                foreach (SurfaceHold hold in holds)
+                {
+                    if (hold.Surface == null)
+                        return true;
+                }
+            }
+
+            return false;
+        }
+
+        private SurfaceHold TakeHold(ITopLevelWindow host, ulong window)
+        {
+            SurfaceHold hold = FindHold(host, window);
+            if (hold == null)
+            {
+                hold = new SurfaceHold(host, window);
+                BeginHold(hold);
+                if (!_surfaceHolds.TryGetValue(host, out List<SurfaceHold> holds))
+                    _surfaceHolds.Add(host, holds = new List<SurfaceHold>(1));
+
+                holds.Add(hold);
+            }
+
+            hold.Count++;
+            _heldHost = host;
+            return hold;
+        }
+
+        private void BeginHold(SurfaceHold hold)
+        {
+            ITopLevelWindow host = hold.Host;
             TopLevelFrame frame = default;
             bool layeredByUpdate = false;
             TopLevelEntry entry;
             lock (_presentSync)
             {
-                if (_topLevels.TryGetValue(window, out entry) && entry.Applied is TopLevelFrame applied)
+                if (_topLevels.TryGetValue(hold.Window, out entry) && entry.Applied is TopLevelFrame applied)
                 {
                     frame = applied;
                     layeredByUpdate = entry.LayeredByUpdate;
@@ -1878,7 +1935,7 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
             if (_clientSurfacesSupported && guestFrame && !layeredByUpdate && (frame.ExStyle & Win32kHelper.WindowExStyleLayered) == 0
                 && TryCreateClientSurface(entry, host, frame, out IPresentationSurface surface))
             {
-                _clientSurfaces[host] = surface;
+                hold.Surface = surface;
                 return;
             }
 
@@ -1909,10 +1966,24 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
             return false;
         }
 
-        private void ReleaseHold(ITopLevelWindow host)
+        private void ReleaseHold(SurfaceHold hold)
         {
-            ref int count = ref CollectionsMarshal.GetValueRefOrNullRef(_surfaceHolds, host);
-            if (Unsafe.IsNullRef(ref count) || --count > 0)
+            ITopLevelWindow host = hold.Host;
+            if (!_surfaceHolds.TryGetValue(host, out List<SurfaceHold> holds) || --hold.Count > 0)
+                return;
+
+            holds.Remove(hold);
+            if (hold.Surface != null)
+            {
+                DisposeSurface(hold);
+            }
+            else
+            {
+                (host as IBackingStoreTarget)?.Store?.EndHold();
+                RunHostCall(host, static window => window.EndPresentation());
+            }
+
+            if (holds.Count != 0)
                 return;
 
             _surfaceHolds.Remove(host);
@@ -1921,16 +1992,6 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                 _heldHost = null;
                 foreach (ITopLevelWindow other in _surfaceHolds.Keys)
                     _heldHost = other;
-            }
-
-            if (_clientSurfaces.Remove(host, out IPresentationSurface surface))
-            {
-                RunHostCall(surface, static held => held.Dispose());
-            }
-            else
-            {
-                (host as IBackingStoreTarget)?.Store?.EndHold();
-                RunHostCall(host, static window => window.EndPresentation());
             }
 
             if (_orphanedHosts.Remove(host))
@@ -2026,7 +2087,6 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                 _hostWindows.Clear();
                 _orphanedHosts.Clear();
                 _surfaceHolds.Clear();
-                _clientSurfaces.Clear();
                 _evictable.Clear();
                 _ownedHosts.Clear();
                 _stores.ReportStats();

@@ -1627,8 +1627,6 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
     // A swapchain presents to NativeHandle. The surface takes no input, so its parent gets the mouse and keeps the focus.
     public interface IPresentationSurface : IDisposable
     {
-        ITopLevelWindow Parent { get; }
-
         IntPtr NativeHandle { get; }
 
         void SetBounds(int x, int y, int width, int height);

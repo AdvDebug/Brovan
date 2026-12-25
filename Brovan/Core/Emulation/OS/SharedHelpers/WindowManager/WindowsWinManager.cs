@@ -2711,8 +2711,6 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                     _hwnd = hwnd;
                 }
 
-                public ITopLevelWindow Parent => _parent;
-
                 public IntPtr NativeHandle => _hwnd;
 
                 public void SetBounds(int x, int y, int width, int height)
