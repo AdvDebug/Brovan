@@ -86,6 +86,10 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         // A distance has no shift.
         internal (long X, long Y) ToFixLength(int X, int Y) => IsShift ? ((long)X * Unit, (long)Y * Unit) : (ToLong(X * M11 + Y * M21), ToLong(X * M12 + Y * M22));
 
+        // NT rounds a distance in pixels once, so a half goes away from 0.
+        internal (long X, long Y) ToPixelLength(int X, int Y)
+            => IsShift ? (X, Y) : (ToLong(X * (M11 / Unit) + Y * (M21 / Unit)), ToLong(X * (M12 / Unit) + Y * (M22 / Unit)));
+
         // In 1/16 pixels from the pixel of logical 0,0. False beyond Limit.
         internal bool TryToPath(int X, int Y, long Limit, bool WholePixels, out (long X, long Y) Point)
         {

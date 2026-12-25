@@ -4885,19 +4885,34 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             if (!Transform.KeepsAxes)
             {
                 List<GdiClipRect> Turned = new List<GdiClipRect>();
-                List<GdiClipRect> Before = new List<GdiClipRect>();
+
                 // NT rounds the corners for GreIntersectClipRect and keeps them for GreExcludeClipRect.
-                RegionPath Path = new RegionPath();
-                Path.AddFigure(Transform.ToDeviceCorners(Given));
-                if (!(Exclude ? TryGetTurnedBox(Transform, Given, null, Turned) : Path.TryFill(false, Turned, RegionPath.MaxDrawnRects)))
-                    return RegionError;
+                bool TryFill(GdiClipRect? Visible, int Limit)
+                {
+                    if (Exclude)
+                        return TryGetTurnedBox(Transform, Given, Visible, Turned);
 
-                GetDcClipBase(Instance, Dc, Before);
-                if (!CombineRegions(Before, Turned, Exclude ? RgnDiff : RgnAnd, Clip))
-                    return RegionError;
+                    RegionPath Path = new RegionPath { Visible = Visible };
+                    Path.AddFigure(Transform.ToDeviceCorners(Given));
+                    return Path.TryFill(false, Turned, Limit);
+                }
 
-                Dc.Clip = Clip.ToArray();
-                return Clip.Count == 0 ? RegionNull : RegionComplex;
+                // A clip with more boxes than a region can hold is cut to the surface.
+                if (!Exclude && Dc.Clip == null && TryFill(null, MaxRegionRects))
+                {
+                    Dc.Clip = Turned.ToArray();
+                }
+                else
+                {
+                    List<GdiClipRect> Before = GetDcClipBase(Instance, Dc, new List<GdiClipRect>());
+                    GetRegionBounds(Before, out GdiClipRect Bounds);
+                    if (!TryFill(Bounds, RegionPath.MaxDrawnRects) || !CombineRegions(Before, Turned, Exclude ? RgnDiff : RgnAnd, Clip))
+                        return RegionError;
+
+                    Dc.Clip = Clip.ToArray();
+                }
+
+                return Dc.Clip.Length == 0 ? RegionNull : RegionComplex;
             }
 
             GdiClipRect Rect = Transform.ToDeviceBox(Given);
@@ -5013,9 +5028,10 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             if (Dc.Clip == null)
                 return RegionSimple;
 
+            (long DeviceX, long DeviceY) = GetDcTransform(Instance, Dc, out _).ToPixelLength(X, Y);
             GdiClipRect[] Moved = new GdiClipRect[Dc.Clip.Length];
             for (int i = 0; i < Moved.Length; i++)
-                Moved[i] = ShiftRect(Dc.Clip[i], X, Y);
+                Moved[i] = ShiftRect(Dc.Clip[i], DeviceX, DeviceY);
 
             Dc.Clip = Moved;
             return GetRegionType(Moved);

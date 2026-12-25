@@ -7314,29 +7314,22 @@ namespace Brovan.Core.Emulation.OS.Windows
             return true;
         }
 
-        // NT: DC::vMakeIso takes the smaller of the two scales for both axes.
+        // NT: DC::vMakeIso takes the smaller of the two scales for both axes, and decides with the rounded height.
         private static bool MakeIsotropic(int WindowCx, int WindowCy, ref int ViewportCx, ref int ViewportCy)
         {
             if (WindowCx == 0 || WindowCy == 0)
                 return false;
 
-            long Across = Math.Abs((long)ViewportCx * WindowCy);
-            long Down = Math.Abs((long)ViewportCy * WindowCx);
-            if (Across == Down)
-                return false;
-
-            if (Across > Down)
-                ViewportCx = Shrink(WindowCx, ViewportCy, WindowCy, ViewportCx);
+            (int BeforeCx, int BeforeCy) = (ViewportCx, ViewportCy);
+            long Down = Scale(ViewportCx, WindowCy, WindowCx);
+            if (Math.Abs((long)ViewportCy) >= Down)
+                ViewportCy = (int)(ViewportCy > 0 ? Down : -Down);
             else
-                ViewportCy = Shrink(WindowCy, ViewportCx, WindowCx, ViewportCy);
-            return true;
+                ViewportCx = (int)(ViewportCx > 0 ? 1 : -1) * (int)Math.Min(Scale(ViewportCy, WindowCx, WindowCy), int.MaxValue);
+            return ViewportCx != BeforeCx || ViewportCy != BeforeCy;
 
-            static int Shrink(long Window, long OtherViewport, long OtherWindow, int Sign)
-            {
-                long Extent = (Math.Abs(Window * OtherViewport) + Math.Abs(OtherWindow) / 2) / Math.Abs(OtherWindow);
-                Extent = Math.Clamp(Extent, 1, int.MaxValue);
-                return (int)(Sign < 0 ? -Extent : Extent);
-            }
+            static long Scale(int Viewport, int Window, int OtherWindow)
+                => (long)MathF.Round(MathF.Abs((float)Viewport * Window / OtherWindow), MidpointRounding.AwayFromZero);
         }
 
         internal void SetDcMapMode(ulong Hdc, uint Mode, int WindowCx, int WindowCy, int ViewportCx, int ViewportCy, uint SetFlags, uint ClearFlags)
