@@ -558,7 +558,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 if (NotifyWindow is not { } Window || (Root.IsMenuBar && !IsActive(Window)))
                     break;
 
-                if (!TryPeek(0, false, out Win32kMessage Message))
+                if (!ModalLoop.TryPeek(Instance, out Win32kMessage Message))
                 {
                     if (!Idle)
                     {
@@ -582,7 +582,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                     continue;
                 }
 
-                yield return RoutineStep.Do(E => CallFilter(E, Message));
+                yield return RoutineStep.Do(E => ModalLoop.CallFilter(E, Message, MsgfMenu));
                 bool Handled = R.StepResult != 0;
                 if (!Handled && Runs)
                 {
@@ -594,10 +594,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                     Win32kHelper.TakeRead(Instance, ref Message, Instance.CurrentThread.ThreadId);
 
                 if (!Handled)
-                {
-                    Win32kHelper.TranslateMessage(Instance, Message, 0);
-                    yield return RoutineStep.Do(E => Dispatch(E, Message));
-                }
+                    yield return RoutineStep.Call(ModalLoop.Dispatch(Instance, Message));
 
                 Idle |= Message.Message is not (Win32kHelper.WM_TIMER or Win32kHelper.WM_PAINT);
             }
@@ -618,29 +615,6 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         // NT: a menu bar runs while its window or a child of it is active.
         private bool IsActive(WinWindow Window) => Instance.WinHelper.GetWindow(Instance.WinHelper.ActiveWindow) is { } Shown
             && Shown == (Instance.WinHelper.GetRootWindow(Window) ?? Window);
-
-        private bool TryPeek(uint Kind, bool Remove, out Win32kMessage Message)
-            => Win32kHelper.TryGetMessage(Instance, 0, Kind, Kind, Win32kHelper.QS_ALLINPUT, Remove, Instance.CurrentThread.ThreadId, out Message);
-
-        private bool CallFilter(BinaryEmulator Instance, in Win32kMessage Message)
-        {
-            if (!Instance.WinHelper.Hooks.Watches(WindowHookKind.MessageFilter) && !Instance.WinHelper.Hooks.Watches(WindowHookKind.SystemMessageFilter))
-                return false;
-
-            byte[] Data = new byte[Win32kHelper.MessageSize(Instance.WinHelper.PointerSize == 8)];
-            Win32kHelper.FormatMessage(Instance, Message, WinEmulatedThread.TryGetState(Instance.CurrentThread), Data);
-            return new WinMessageFilter(new WindowHookEvent { Code = MsgfMenu, Data = Data }).Begin(Instance);
-        }
-
-        private static bool Dispatch(BinaryEmulator Instance, in Win32kMessage Message)
-        {
-            WinWindow Window = Instance.WinHelper.GetWindow(Message.Hwnd);
-            ulong Procedure = Message.Message == Win32kHelper.WM_TIMER && Message.LParam != 0 ? Message.LParam : Window?.WndProc ?? 0;
-            ulong LParam = Procedure == Message.LParam && Procedure != 0 ? (uint)Instance.EmulatedTickCount64 : Message.LParam;
-            return (Window != null || Message.Hwnd == 0) && Procedure != 0
-                && Win32kHelper.InvokeWindowProc(Instance, Message.Hwnd, Procedure, Message.Message, Message.WParam, LParam,
-                    Caller: Win32kHelper.WindowProcCaller.Dispatch);
-        }
 
         private bool TryGetTimer(in Win32kMessage Message, out MenuPopup Popup)
         {
@@ -1315,7 +1289,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             }
 
             Win32kMessage Message = new Win32kMessage(Window?.Hwnd ?? 0, WM_MENUSELECT, WParam, LParam, 0, 0, 0);
-            yield return RoutineStep.Do(E => CallFilter(E, Message));
+            yield return RoutineStep.Do(E => ModalLoop.CallFilter(E, Message, MsgfMenu));
             if (R.StepResult == 0)
                 yield return RoutineStep.Send(Notify, WM_MENUSELECT, WParam, LParam);
         }
