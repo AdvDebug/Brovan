@@ -81,6 +81,11 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (FileObj.Handler?.Target is IWinDeviceRead DeviceRead)
                 return DeviceRead.Read(Instance, FileObj, Event, ApcRoutine, ApcContext, IoStatusBlockPtr, BufferPtr, Length);
 
+            if (FileObj.ConsoleKind == ConsoleObjectKind.Input && Instance.WinHelper.Consoles != null
+                && ConsoleDriver.TryRedirect(Instance, FileObj, ConsoleRequest.Transfer(ConsoleFunction.Read,
+                    PendingIoRequest.CreateIo(Instance, FileObj, Event, ApcRoutine, ApcContext, IoStatusBlockPtr), BufferPtr, Length), out Status))
+                return Status;
+
             if (FileObj.HostStream == HostStreamKind.Input)
                 return ReadHostStream(Instance, FileObj, Event, ApcRoutine, ApcContext, IoStatusBlockPtr, BufferPtr, Length);
 

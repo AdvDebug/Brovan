@@ -280,9 +280,15 @@ namespace Brovan.Core.Emulation.OS.Windows
             WinProcess Process => Process.Remote != null ? Process.Remote.EndObject : Process.EndObject,
             WaitableHandleObject Waitable => Waitable,
             WinKeyedEvent => SignalledWaitObject,
-            WinFile { ConsoleKind: not ConsoleObjectKind.Input } File => FileWaitObject(File),
+            WinFile { ConsoleKind: not ConsoleObjectKind.Input } File => ConsoleFile.Of(File)?.WaitEvent is WinEvent Input ? WiredEvent(Input) : FileWaitObject(File),
             _ => null,
         };
+
+        private WaitableHandleObject WiredEvent(WinEvent Event)
+        {
+            Wire(Event);
+            return Event;
+        }
 
         private WaitableHandleObject FileWaitObject(WinFile File)
         {

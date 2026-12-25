@@ -3076,6 +3076,11 @@ namespace Brovan.Core.Emulation.OS.Windows
             return new WinHandle { Handle = Value, HandleType = Entry.Object.ObjectType, Permissions = Entry.Permissions };
         }
 
+        // Null until this process has a file of a served console.
+        internal ConsoleConnections Consoles { get; private set; }
+
+        internal ConsoleConnections MakeConsoles() => Consoles ??= new ConsoleConnections();
+
         internal ulong InheritedConsole;
 
         // Null in a process that starts without a console.
@@ -3090,8 +3095,16 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return false;
             }
 
-            if (InheritedStartup?.ConsoleHandle == StartupParameters.DetachedConsole)
+            long Given = InheritedStartup?.ConsoleHandle ?? 0;
+            if (Given == StartupParameters.DetachedConsole)
                 return false;
+
+            // NT leaves the value of a handle it could not duplicate, and then the start of a console program fails.
+            if ((int)Given > 0 && Emulator._binary.IsConsoleImage)
+            {
+                ConsoleHandle = new WinHandle { Handle = (ulong)Given };
+                return false;
+            }
 
             ConsoleHandle = HandleManager.AddHandle(CreateConsoleObject(ConsoleObjectKind.Reference), NtCreateFile.ConsoleAccess);
             return true;
@@ -3306,7 +3319,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         internal readonly CompositionProcess Composition = new();
         private GuestNetworkInterfaces NetworkInterfaces;
         private readonly WinObjectDirectory[] NamedObjectRoots;
-        private BinaryEmulator Emulator;
+        internal BinaryEmulator Emulator;
 
         private uint CachedDriveMap;
 

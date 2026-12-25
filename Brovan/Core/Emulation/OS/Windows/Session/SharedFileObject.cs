@@ -34,27 +34,20 @@ namespace Brovan.Core.Emulation.OS.Windows
         // The last holder is gone, and nobody can become one.
         private const uint StateEnded = 4;
 
-        private const string CellDirectoryName = "files";
-        private const string CellExtension = ".object";
+        private static readonly SessionRecord.Kind CellKind = new SessionRecord.Kind("files", ".object", "BrovanFile_", CellBytes);
 
-        private readonly SessionMapping Mapping;
+        // Its lock guards the holders, the name and the end, and a request holds it from the claim of the position to its update.
+        private readonly SessionRecord Record;
         private readonly byte* Base;
-
-        // A leaf. It guards the holders, the name and the end, and a request holds it from the claim of the position to its update.
-        private readonly CrossProcessLock Lock;
         private int Slot = -1;
 
-        internal string CellPath { get; }
+        internal string CellPath => Record.Location;
 
-        private SharedFileObject(string CellPath, SessionMapping Mapping, CrossProcessLock Lock)
+        private SharedFileObject(SessionRecord Record)
         {
-            this.CellPath = CellPath;
-            this.Mapping = Mapping;
-            this.Lock = Lock;
-            Base = Mapping.Base;
+            this.Record = Record;
+            Base = Record.Base;
         }
-
-        private static string CellDirectory => Path.Combine(GuestSession.Directory, CellDirectoryName);
 
         private ref uint State => ref *(uint*)(Base + StateOffset);
 
@@ -64,9 +57,9 @@ namespace Brovan.Core.Emulation.OS.Windows
             set => Volatile.Write(ref *(long*)(Base + PositionOffset), value);
         }
 
-        internal bool TryEnterPosition() => TryEnter();
+        internal bool TryEnterPosition() => Record.TryEnter();
 
-        internal void LeavePosition() => Lock.Exit();
+        internal void LeavePosition() => Record.Exit();
 
         internal bool DeletePending
         {
@@ -82,26 +75,10 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         internal static SharedFileObject Create(long Position, string Name, bool DeleteOnClose, bool DeletePending, in HostFileStamp File)
         {
-            if (Name.Length > MaxNameChars)
+            if (Name.Length > MaxNameChars || SessionRecord.Create(in CellKind) is not SessionRecord Made)
                 return null;
 
-            if (GuestSession.OpenDirectory == null)
-                return null;
-
-            try
-            {
-                Directory.CreateDirectory(CellDirectory);
-            }
-            catch (Exception Error) when (Error is IOException or UnauthorizedAccessException)
-            {
-                Utils.LogError($"[SharedFileObject] Cannot make {CellDirectory}: {Error.Message}");
-                return null;
-            }
-
-            SharedFileObject Cell = Map(Path.Combine(CellDirectory, Guid.NewGuid().ToString("N") + CellExtension), FileMode.CreateNew);
-            if (Cell == null)
-                return null;
-
+            SharedFileObject Cell = new SharedFileObject(Made);
             Cell.Position = Position;
             Cell.State = (DeleteOnClose ? StateDeleteOnClose : 0) | (DeletePending ? StateDeletePending : 0);
             Cell.WriteName(Name, File);
@@ -113,74 +90,43 @@ namespace Brovan.Core.Emulation.OS.Windows
         // Null for a path outside this session's cells, and for an object whose last holder is gone.
         internal static SharedFileObject Open(string CellPath)
         {
-            if (string.IsNullOrEmpty(CellPath) || !CellPath.EndsWith(CellExtension, StringComparison.Ordinal))
+            if (SessionRecord.Open(in CellKind, CellPath) is not SessionRecord Opened)
                 return null;
 
-            string Full = Path.GetFullPath(CellPath);
-            string Root = Path.GetFullPath(CellDirectory) + Path.DirectorySeparatorChar;
-            if (!Full.StartsWith(Root, GeneralHelper.IsWindows ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal))
-                return null;
-
-            SharedFileObject Cell = Map(Full, FileMode.Open);
-            if (Cell == null)
-                return null;
-
-            if (Volatile.Read(ref *(uint*)(Cell.Base + MagicOffset)) == Magic && Cell.TryEnter())
+            SharedFileObject Cell = new SharedFileObject(Opened);
+            if (Volatile.Read(ref *(uint*)(Cell.Base + MagicOffset)) == Magic && Opened.TryEnter())
             {
                 if ((Cell.State & StateEnded) == 0)
                     Cell.Slot = SessionHolders.Register(Cell.Base + HoldersOffset, HolderSlots);
-                Cell.Lock.Exit();
+                Opened.Exit();
             }
 
             if (Cell.Slot >= 0)
                 return Cell;
 
-            Cell.Close();
+            Opened.Close();
             return null;
-        }
-
-        private static SharedFileObject Map(string CellPath, FileMode Mode)
-        {
-            CrossProcessLock Lock = CrossProcessLock.Open("BrovanFile_" + Path.GetFileNameWithoutExtension(CellPath), Path.GetDirectoryName(CellPath));
-            if (Lock == null)
-                return null;
-
-            SessionMapping Mapping = SessionMapping.OpenFile(CellPath, Mode, CellBytes);
-            if (Mapping != null)
-                return new SharedFileObject(CellPath, Mapping, Lock);
-
-            Lock.Dispose();
-            return null;
-        }
-
-        private bool TryEnter()
-        {
-            if (Lock.Enter(GuestSession.LockTimeoutMilliseconds).IsAcquired())
-                return true;
-
-            Utils.LogError($"[SharedFileObject] The lock of {CellPath} was not taken.");
-            return false;
         }
 
         internal void Rename(string Name, in HostFileStamp File)
         {
-            if (Name.Length > MaxNameChars || !TryEnter())
+            if (Name.Length > MaxNameChars || !Record.TryEnter())
                 return;
 
             WriteName(Name, File);
-            Lock.Exit();
+            Record.Exit();
         }
 
         /// <param name="Version">The name the caller has. Zero is none.</param>
         internal bool TryReadNewName(ref uint Version, out string Name)
         {
             Name = null;
-            if (Volatile.Read(ref *(uint*)(Base + NameVersionOffset)) == Version || !TryEnter())
+            if (Volatile.Read(ref *(uint*)(Base + NameVersionOffset)) == Version || !Record.TryEnter())
                 return false;
 
             Version = *(uint*)(Base + NameVersionOffset);
             Name = ReadName();
-            Lock.Exit();
+            Record.Exit();
             return true;
         }
 
@@ -204,43 +150,21 @@ namespace Brovan.Core.Emulation.OS.Windows
         internal End Leave(bool Passing = false)
         {
             End Result = default;
-            bool Entered = TryEnter();
+            bool Entered = Record.TryEnter();
             SessionHolders.Release(Base + HoldersOffset, Slot);
-            bool Last = Entered && !Passing && SessionHolders.AllGone(Base + HoldersOffset, HolderSlots);
-            if (Last)
+            if (Entered && !Passing && SessionHolders.AllGone(Base + HoldersOffset, HolderSlots))
             {
                 ulong* Host = (ulong*)(Base + HostFileOffset);
                 Result = new End((State & (StateDeleteOnClose | StateDeletePending)) != 0, ReadName(), new HostFileStamp(Host[0], Host[1], Host[2], 0, 0, 0));
                 State |= StateEnded;
-                Lock.ExitAndDelete();
-            }
-            else if (Entered)
-            {
-                Lock.Exit();
+                Record.End();
+                return Result;
             }
 
-            Close();
-            if (Last)
-                RemoveCell();
+            if (Entered)
+                Record.Exit();
+            Record.Close();
             return Result;
-        }
-
-        private void RemoveCell()
-        {
-            try
-            {
-                File.Delete(CellPath);
-            }
-            catch (Exception Error) when (Error is IOException or UnauthorizedAccessException)
-            {
-                Utils.LogError($"[SharedFileObject] Cannot remove {CellPath}: {Error.Message}");
-            }
-        }
-
-        private void Close()
-        {
-            Mapping.Dispose();
-            Lock.Dispose();
         }
     }
 }

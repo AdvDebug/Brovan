@@ -594,7 +594,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         internal static bool IsLaunched => GuestSession.SpawnToken != 0;
 
-        // Returns the standard handles that arrived, zero for each one this process makes itself.
+        // Returns the standard handles as the creator wrote them. An object need not have crossed.
         internal static ulong[] Apply(BinaryEmulator Emulator, WinSysHelper Helper, out byte[] Identity, out uint ParentProcessId)
         {
             Identity = null;

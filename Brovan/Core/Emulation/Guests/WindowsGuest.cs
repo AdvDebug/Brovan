@@ -563,6 +563,9 @@ namespace Brovan.Core.Emulation.Guests
             if (AlpcMessaging.HasExpiredAnswers)
                 AlpcMessaging.AbandonExpiredAnswers(Instance);
 
+            if (WinHelper.Consoles is { InputMoved: true } Consoles)
+                Consoles.TellInput();
+
             if (WinHelper.PendingIo.Count != 0)
                 WinHelper.PendingIo.Poll(Instance);
 
@@ -593,6 +596,7 @@ namespace Brovan.Core.Emulation.Guests
             SharedObjectHome,
             SharedObjectClient,
             Services,
+            ConsoleInput,
             PendingIo,
             WorkerFactories,
             Sockets,
@@ -635,6 +639,8 @@ namespace Brovan.Core.Emulation.Guests
                     return SharedObjectClient.DelayMs;
                 case HostWork.Services:
                     return OS.Windows.RPC.Ports.ScmRun.DelayMs(WinHelper);
+                case HostWork.ConsoleInput:
+                    return DueIf(WinHelper.Consoles is { InputMoved: true });
                 case HostWork.PendingIo:
                     return WinHelper.PendingIo.DelayMs;
                 case HostWork.WorkerFactories:
@@ -681,7 +687,7 @@ namespace Brovan.Core.Emulation.Guests
         public bool AwaitsHostWork(BinaryEmulator Instance)
             => WinHelper != null && (Instance.HasActiveGetMessageWait() || Instance.HasPendingHostIo() || AlpcMessaging.HasRemoteWork || AlpcMessaging.HasDeferredAnswers
                 || RemoteCalls.HasPending || RemoteWindowSend.HasWaiting || WinHelper.HostJobs.HasOutstanding || OS.Windows.RPC.Ports.ScmRun.Waits(WinHelper)
-                || SharedObjectClient.HasWaits || SharedObjectHome.IsHome || RemoteGuestProcess.AnyLive
+                || SharedObjectClient.HasWaits || SharedObjectHome.IsHome || RemoteGuestProcess.AnyLive || WinHelper.Consoles is { AwaitsServer: true }
                 || WinHelper.Composition.Compositor.AwaitsHostWork || WinHelper.ForeignFrames.AwaitsHostWork);
 
         public void OnTerminationRequested(BinaryEmulator Instance)
@@ -2746,6 +2752,7 @@ namespace Brovan.Core.Emulation.Guests
         private void RunDown(BinaryEmulator Instance)
         {
             WinHelper?.RunDownFiles();
+            WinHelper?.Consoles?.RunDown(Instance);
             WinHelper?.ForeignWindows.Release();
             WinHelper?.ForeignFrames.Release();
             WinHelper?.CloseUserHandles();

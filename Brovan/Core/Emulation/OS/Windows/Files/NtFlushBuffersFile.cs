@@ -33,6 +33,14 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (FileObj.Pipe?.Channel != null)
                 return Instance.WinHelper.PendingIo.Submit(Instance, PipeIo.Create(Instance, PipeRequestKind.Flush, FileObj, null, 0, 0, IoStatusBlockPtr));
 
+            if (FileObj.Handler?.Target is IWinDeviceWrite DeviceWrite)
+                return DeviceWrite.Flush(Instance, FileObj, IoStatusBlockPtr);
+
+            if (FileObj.ConsoleKind is ConsoleObjectKind.Input or ConsoleObjectKind.Output && Instance.WinHelper.Consoles != null
+                && ConsoleDriver.TryRedirect(Instance, FileObj, ConsoleRequest.Transfer(ConsoleFunction.Flush, PendingIoRequest.CreateIo(Instance, FileObj, null, 0, 0, IoStatusBlockPtr), 0, 0),
+                    out NTSTATUS Redirected))
+                return Redirected;
+
             NTSTATUS Status = TryTakeFlush(FileObj, out Action? HostFlush);
             if (HostFlush == null)
                 return Complete(Instance, IoStatusBlockPtr, Status);

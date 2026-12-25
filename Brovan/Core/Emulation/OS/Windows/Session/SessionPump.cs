@@ -157,6 +157,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             }
 
             AlpcMessaging.DrainRemote(Instance);
+            Instance.WinHelper?.Consoles?.Hear(Instance);
             RPC.Ports.RpcssPortHandler.Advance();
             Instance.WinHelper?.Clipboard?.Hear();
             Instance.WinHelper?.HearForegroundWindow();

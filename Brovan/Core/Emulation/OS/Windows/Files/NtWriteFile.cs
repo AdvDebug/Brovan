@@ -30,6 +30,14 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (FileObj.Pipe != null)
                 return WritePipe(Instance, FileObj, Event, ApcRoutine, ApcContext, IoStatusBlockPtr, BufferPtr, Length);
 
+            if (FileObj.Handler?.Target is IWinDeviceWrite DeviceWrite)
+                return DeviceWrite.Write(Instance, FileObj, Event, ApcRoutine, ApcContext, IoStatusBlockPtr, BufferPtr, Length);
+
+            if (FileObj.ConsoleKind == ConsoleObjectKind.Output && Instance.WinHelper.Consoles != null
+                && ConsoleDriver.TryRedirect(Instance, FileObj, ConsoleRequest.Transfer(ConsoleFunction.Write,
+                    PendingIoRequest.CreateIo(Instance, FileObj, Event, ApcRoutine, ApcContext, IoStatusBlockPtr), BufferPtr, Length), out Status))
+                return Status;
+
             if (FileObj.ConsoleKind == ConsoleObjectKind.Output || FileObj.HostStream is HostStreamKind.Output or HostStreamKind.Error)
             {
                 // NT: a pipe copies the buffer at once, so a fault leaves the IO_STATUS_BLOCK alone.

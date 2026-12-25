@@ -1816,6 +1816,14 @@ namespace Brovan.Core.Emulation.OS.Windows
         NTSTATUS Read(BinaryEmulator Instance, WinFile File, WinEvent? Event, ulong ApcRoutine, ulong ApcContext, ulong IoStatusBlock, ulong Buffer, uint Length);
     }
 
+    // Under KernelLock.
+    public interface IWinDeviceWrite
+    {
+        NTSTATUS Write(BinaryEmulator Instance, WinFile File, WinEvent? Event, ulong ApcRoutine, ulong ApcContext, ulong IoStatusBlock, ulong Buffer, uint Length);
+
+        NTSTATUS Flush(BinaryEmulator Instance, WinFile File, ulong IoStatusBlock);
+    }
+
     public interface IHandleObject
     {
         string ObjectId { get; }

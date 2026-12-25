@@ -16,6 +16,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         private const byte KindProcess = 9;
         private const byte KindSharedMutex = 10;
         private const byte KindSharedSemaphore = 11;
+        private const byte KindServedConsole = 12;
 
         // NtCreateSection makes no larger section.
         private const ulong MaxFileSectionBytes = 1UL << 62;
@@ -93,6 +94,16 @@ namespace Brovan.Core.Emulation.OS.Windows
             {
                 WriteHeader(Writer, Handle, Entry, KindConsole);
                 Writer.Write((byte)File.ConsoleKind);
+                Writer.Write(File.Mode);
+                return true;
+            }
+
+            if (ConsoleFile.Of(File) is ConsoleFile Served)
+            {
+                WriteHeader(Writer, Handle, Entry, KindServedConsole);
+                Writer.Write(Served.Console.Record.Location);
+                Writer.Write((byte)Served.Kind);
+                Writer.Write(Served.Number);
                 Writer.Write(File.Mode);
                 return true;
             }
@@ -330,6 +341,21 @@ namespace Brovan.Core.Emulation.OS.Windows
                     break;
                 }
 
+                case KindServedConsole:
+                {
+                    string Location = Reader.ReadString();
+                    ConsoleFileKind Served = (ConsoleFileKind)Reader.ReadByte();
+                    ulong Number = Reader.ReadUInt64();
+                    uint Mode = Reader.ReadUInt32();
+                    if (Served > ConsoleFileKind.Object)
+                        throw new FormatException($"unknown console file kind {(byte)Served}");
+
+                    File = Helper.MakeConsoles().Open(Location) is ConsoleConnection Shared ? ConsoleFile.TryMake(Shared, Served, Mode, Number) : null;
+                    if (File == null)
+                        return null;
+                    break;
+                }
+
                 case KindHostStream:
                 {
                     HostStreamKind Stream = (HostStreamKind)Reader.ReadByte();
@@ -535,6 +561,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (Object is WinFile File)
             {
                 File.Pipe?.Dispose();
+                ConsoleFile.Of(File)?.Closed(Helper.Emulator, File);
                 Helper.ReleaseFileObject(File);
             }
             else if (Object is WinSection Section)

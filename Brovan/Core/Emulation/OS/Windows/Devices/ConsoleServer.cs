@@ -802,9 +802,6 @@ namespace Brovan.Core.Emulation.OS.Windows
     {
         public string DeviceName => ConsoleDriver.DeviceName;
 
-        private const uint IoctlConDrvIssueUserIo = 0x00500016;
-        private const uint IoctlConDrvGetServerPid = 0x00500023;
-
         private const uint ApiGetConsoleCP = 0x01000000;
         private const uint ApiGetConsoleMode = 0x01000001;
         private const uint ApiSetConsoleMode = 0x01000002;
@@ -850,10 +847,17 @@ namespace Brovan.Core.Emulation.OS.Windows
         {
             switch (IOCTL)
             {
-                case IoctlConDrvIssueUserIo:
+                case ConsoleDriver.IoctlIssueUserIo:
+                    if (Instance.WinHelper.Consoles != null && Data.File.ConsoleKind is ConsoleObjectKind.Input or ConsoleObjectKind.Output)
+                    {
+                        NTSTATUS Status = ConsoleRequest.TryReadUserIo(Instance, in Data, out ConsoleRequest Request);
+                        if (Status != NTSTATUS.STATUS_SUCCESS || ConsoleDriver.TryRedirect(Instance, Data.File, Request, out Status))
+                            return Status;
+                    }
+
                     return HandleIssueUserIo(ref Data, Instance);
 
-                case IoctlConDrvGetServerPid when Data.File.ConsoleKind == ConsoleObjectKind.Connect:
+                case ConsoleDriver.IoctlGetServerPid when Data.File.ConsoleKind == ConsoleObjectKind.Connect:
                     if (Data.OutputLength != sizeof(ulong))
                         return NTSTATUS.STATUS_INVALID_BUFFER_SIZE;
 
@@ -869,11 +873,11 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         private static NTSTATUS HandleIssueUserIo(ref DeviceData Data, BinaryEmulator Instance)
         {
-            UserIoRequest Request = new UserIoRequest(Instance, in Data);
-            if (!Request.Valid)
-                return NTSTATUS.STATUS_INVALID_PARAMETER;
+            NTSTATUS Read = ConsoleUserIo.TryRead(Instance, in Data, out ConsoleUserIo Request);
+            if (Read != NTSTATUS.STATUS_SUCCESS)
+                return Read;
 
-            if (!Request.TryGetBuffer(0, out uint MessageSize, out ulong MessageAddress) || MessageSize < MessageHeaderSize)
+            if (Request.InputCount == 0 || !Request.TryGetBuffer(0, out uint MessageSize, out ulong MessageAddress) || MessageSize < MessageHeaderSize)
                 return NTSTATUS.STATUS_INVALID_PARAMETER;
 
             Span<byte> Message = stackalloc byte[MessageHeaderSize];
@@ -914,7 +918,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             return Instance.WinHelper.GetFileByHandle(Client, AccessMask.GiveTemp);
         }
 
-        private static NTSTATUS Dispatch(BinaryEmulator Instance, WinFile Target, uint ApiNumber, Span<byte> Descriptor, in UserIoRequest Request)
+        private static NTSTATUS Dispatch(BinaryEmulator Instance, WinFile Target, uint ApiNumber, Span<byte> Descriptor, in ConsoleUserIo Request)
         {
             ConsoleObjectKind Kind = Target != null ? Target.ConsoleKind : ConsoleObjectKind.None;
             ConsoleState State = Instance.WinHelper.ConsoleState;
@@ -1068,7 +1072,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             }
         }
 
-        private static NTSTATUS WriteConsole(BinaryEmulator Instance, Span<byte> Descriptor, in UserIoRequest Request)
+        private static NTSTATUS WriteConsole(BinaryEmulator Instance, Span<byte> Descriptor, in ConsoleUserIo Request)
         {
             if (Descriptor.Length < 5)
                 return NTSTATUS.STATUS_INVALID_PARAMETER;
@@ -1120,7 +1124,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             return NTSTATUS.STATUS_SUCCESS;
         }
 
-        private static NTSTATUS ReadConsole(BinaryEmulator Instance, Span<byte> Descriptor, in UserIoRequest Request, ConsoleState State)
+        private static NTSTATUS ReadConsole(BinaryEmulator Instance, Span<byte> Descriptor, in ConsoleUserIo Request, ConsoleState State)
         {
             if (Descriptor.Length < 20)
                 return NTSTATUS.STATUS_INVALID_PARAMETER;
@@ -1203,7 +1207,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             return NTSTATUS.STATUS_SUCCESS;
         }
 
-        private static NTSTATUS GetConsoleInput(BinaryEmulator Instance, Span<byte> Descriptor, in UserIoRequest Request, ConsoleState State)
+        private static NTSTATUS GetConsoleInput(BinaryEmulator Instance, Span<byte> Descriptor, in ConsoleUserIo Request, ConsoleState State)
         {
             if (Descriptor.Length < 8)
                 return NTSTATUS.STATUS_INVALID_PARAMETER;
@@ -1249,7 +1253,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             return NTSTATUS.STATUS_SUCCESS;
         }
 
-        private static NTSTATUS WriteConsoleInput(BinaryEmulator Instance, Span<byte> Descriptor, in UserIoRequest Request, ConsoleState State)
+        private static NTSTATUS WriteConsoleInput(BinaryEmulator Instance, Span<byte> Descriptor, in ConsoleUserIo Request, ConsoleState State)
         {
             if (Descriptor.Length < 8)
                 return NTSTATUS.STATUS_INVALID_PARAMETER;
@@ -1373,69 +1377,6 @@ namespace Brovan.Core.Emulation.OS.Windows
         {
             BinaryPrimitives.WriteUInt16LittleEndian(Destination, X);
             BinaryPrimitives.WriteUInt16LittleEndian(Destination.Slice(2), Y);
-        }
-
-        /// <summary>
-        /// A parsed CD_USER_DEFINED_IO header plus its CD_IO_BUFFER table.
-        /// </summary>
-        private readonly ref struct UserIoRequest
-        {
-            private const int TableOffset = 0x10;
-            private const int Stride = 0x10;
-
-            private readonly ReadOnlySpan<byte> Raw;
-            private readonly DeviceData Origin;
-
-            public readonly ulong Client;
-            public readonly uint InputCount;
-            public readonly uint OutputCount;
-            public readonly bool Valid;
-
-            public UserIoRequest(BinaryEmulator Instance, in DeviceData Data)
-            {
-                Client = 0;
-                InputCount = 0;
-                OutputCount = 0;
-                Valid = false;
-                Raw = default;
-                Origin = Data;
-
-                byte[] Buffer = Data.InputBuffer;
-                uint Length = Data.InputLength;
-                if (Buffer == null || Length < TableOffset || Buffer.Length < Length)
-                    return;
-
-                ReadOnlySpan<byte> Header = Buffer.AsSpan(0, (int)Length);
-                Client = BinaryPrimitives.ReadUInt64LittleEndian(Header);
-                InputCount = BinaryPrimitives.ReadUInt32LittleEndian(Header.Slice(0x08));
-                OutputCount = BinaryPrimitives.ReadUInt32LittleEndian(Header.Slice(0x0C));
-
-                if (InputCount == 0 || OutputCount == 0)
-                    return;
-
-                long Required = TableOffset + (long)(InputCount + OutputCount) * Stride;
-                if (Length < Required)
-                    return;
-
-                Raw = Header;
-                Valid = true;
-            }
-
-            public WinPendingIo SyncIo(BinaryEmulator Instance) => new WinPendingIo(in Origin, Instance.CurrentThreadId);
-
-            public bool TryGetBuffer(uint Index, out uint Size, out ulong Address)
-            {
-                Size = 0;
-                Address = 0;
-
-                if (!Valid || Index >= InputCount + OutputCount)
-                    return false;
-
-                ReadOnlySpan<byte> Entry = Raw.Slice(TableOffset + (int)Index * Stride, Stride);
-                Size = BinaryPrimitives.ReadUInt32LittleEndian(Entry);
-                Address = BinaryPrimitives.ReadUInt64LittleEndian(Entry.Slice(0x08));
-                return Address != 0;
-            }
         }
     }
 }

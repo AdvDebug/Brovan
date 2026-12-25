@@ -8,13 +8,82 @@ namespace Brovan.Core.Emulation.OS.Windows
     internal readonly record struct ConsoleOpen(ulong HandlePtr, ulong IoStatusBlock, AccessMask Access, ulong Root, uint ShareAccess, uint Options, bool Inherit,
         ulong EaBuffer = 0, uint EaLength = 0);
 
+    // CdSubmitUserIo. The driver has one layout for the clients of both widths, and takes the low half of an address from a 32-bit one.
+    internal readonly ref struct ConsoleUserIo
+    {
+        private const int HeaderBytes = 0x10;
+        private const int EntryBytes = 0x10;
+        private const uint MaxBuffers = 0x0FFFFFFE;
+
+        private readonly ReadOnlySpan<byte> Raw;
+        private readonly DeviceData Origin;
+        private readonly bool IsNarrow;
+
+        // The file the request goes to, or zero for the file it was sent on.
+        internal ulong Client => BinaryPrimitives.ReadUInt64LittleEndian(Raw);
+
+        internal uint InputCount => BinaryPrimitives.ReadUInt32LittleEndian(Raw.Slice(0x08));
+
+        internal uint OutputCount => BinaryPrimitives.ReadUInt32LittleEndian(Raw.Slice(0x0C));
+
+        private ConsoleUserIo(BinaryEmulator Instance, in DeviceData Data)
+        {
+            Raw = Data.InputBuffer.AsSpan(0, (int)Data.InputLength);
+            Origin = Data;
+            IsNarrow = Instance.WinHelper.PointerSize != 8;
+        }
+
+        internal static NTSTATUS TryRead(BinaryEmulator Instance, in DeviceData Data, out ConsoleUserIo Request)
+        {
+            Request = default;
+            if (Data.InputBuffer == null || Data.InputLength < HeaderBytes)
+                return NTSTATUS.STATUS_INVALID_BUFFER_SIZE;
+
+            ConsoleUserIo Read = new ConsoleUserIo(Instance, in Data);
+            ulong Buffers = (ulong)Read.InputCount + Read.OutputCount;
+            if (Buffers > MaxBuffers)
+                return NTSTATUS.STATUS_INTEGER_OVERFLOW;
+            if (Data.InputLength < HeaderBytes + Buffers * EntryBytes)
+                return NTSTATUS.STATUS_INVALID_BUFFER_SIZE;
+
+            Request = Read;
+            return NTSTATUS.STATUS_SUCCESS;
+        }
+
+        internal WinPendingIo SyncIo(BinaryEmulator Instance) => new WinPendingIo(in Origin, Instance.CurrentThreadId);
+
+        internal bool TryGetBuffer(uint Index, out uint Size, out ulong Address)
+        {
+            Size = 0;
+            Address = 0;
+            if (Index >= InputCount + OutputCount)
+                return false;
+
+            ReadOnlySpan<byte> Entry = Raw.Slice(HeaderBytes + (int)Index * EntryBytes, EntryBytes);
+            Size = BinaryPrimitives.ReadUInt32LittleEndian(Entry);
+            Address = IsNarrow ? BinaryPrimitives.ReadUInt32LittleEndian(Entry.Slice(0x08)) : BinaryPrimitives.ReadUInt64LittleEndian(Entry.Slice(0x08));
+            return Address != 0;
+        }
+    }
+
     internal static class ConsoleDriver
     {
         internal const string DeviceName = "\\Device\\ConDrv";
+        internal const uint IoctlIssueUserIo = 0x500016;
+        internal const uint IoctlGetServerPid = 0x500023;
         private const string DosPrefix = "\\??\\";
 
         // Every other access is refused (CdpConvertClientDesiredAccess).
         private const uint ObjectAccess = 0x001201BF;
+
+        // CdpObjectCreationTable.
+        private const uint KindInput = 1;
+        private const uint KindOutput = 2;
+        private const uint KindScreenBuffer = 3;
+        private const uint KindByAccess = 4;
+
+        private const int ClientHeaderBytes = 12;
+        private const uint ShareReadWrite = 3;
 
         private const uint MaxEaBytes = 1 << 17;
         private const int EaHeaderBytes = 8;
@@ -29,7 +98,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (Open.Root != 0)
             {
                 Root = Instance.WinHelper.HandleManager.GetObjectByHandle<WinFile>(Open.Root);
-                if (Root == null || Root.ConsoleKind == ConsoleObjectKind.None)
+                if (Root == null || (Root.ConsoleKind == ConsoleObjectKind.None && ConsoleFile.Of(Root) == null))
                     return false;
 
                 Name = ObjectName ?? string.Empty;
@@ -73,14 +142,22 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (Open.Access == AccessMask.None)
                 return NTSTATUS.STATUS_ACCESS_DENIED;
 
+            uint Mode = NtCreateFile.ModeFromCreateOptions(Open.Options);
             switch (Name.ToUpperInvariant())
             {
+                case "\\SERVER":
+                    // The other end is another process of the session.
+                    ConsoleConnection Made = GuestSession.OwnSlot < 0 ? null : Instance.WinHelper.MakeConsoles().Create();
+                    return Publish(Instance, in Open, Made == null ? null : ConsoleFile.TryMake(Made, ConsoleFileKind.Server, Mode));
+
                 case "\\CONNECT":
                     return Connect(Instance, in Open, Root);
 
                 case "\\REFERENCE":
                     if (Root == null)
                         return NTSTATUS.STATUS_INVALID_HANDLE;
+                    if (ConsoleFile.Of(Root) is { Kind: ConsoleFileKind.Server or ConsoleFileKind.Connect } Referenced)
+                        return Publish(Instance, in Open, ConsoleFile.TryMake(Referenced.Console, ConsoleFileKind.Reference, Mode));
                     if (Root.ConsoleKind != ConsoleObjectKind.Connect)
                         return NTSTATUS.STATUS_OBJECT_TYPE_MISMATCH;
                     return Publish(Instance, in Open, ConsoleObjectKind.Reference);
@@ -92,14 +169,16 @@ namespace Brovan.Core.Emulation.OS.Windows
                     return OpenDefault(Instance, in Open, Root, ConsoleObjectKind.Output);
 
                 case "\\CURRENTIN":
-                    return CreateClient(Instance, in Open, Root, ConsoleObjectKind.Input);
+                    return CreateClient(Instance, in Open, Root, KindInput);
 
                 case "\\CURRENTOUT":
+                    return CreateClient(Instance, in Open, Root, KindOutput);
+
                 case "\\SCREENBUFFER":
-                    return CreateClient(Instance, in Open, Root, ConsoleObjectKind.Output);
+                    return CreateClient(Instance, in Open, Root, KindScreenBuffer);
 
                 case "\\CONSOLE":
-                    return CreateClient(Instance, in Open, Root, ConsoleObjectKind.None);
+                    return CreateClient(Instance, in Open, Root, KindByAccess);
 
                 default:
                     return NTSTATUS.STATUS_NOT_FOUND;
@@ -128,6 +207,11 @@ namespace Brovan.Core.Emulation.OS.Windows
                 // Only the console broker of a service connects without a console to name.
                 return NTSTATUS.STATUS_SERVER_DISABLED;
             }
+            else if (ConsoleFile.Of(Root) is { Kind: ConsoleFileKind.Reference } Reference)
+            {
+                Status = TryReadEa(Instance, in Open, "server"u8, out byte[] Server);
+                return Status == NTSTATUS.STATUS_SUCCESS ? ConsoleOpenWait.Connect(Instance, Reference.Console, in Open, Server) : Status;
+            }
             else if (Root.ConsoleKind != ConsoleObjectKind.Reference)
             {
                 return NTSTATUS.STATUS_INVALID_HANDLE;
@@ -140,50 +224,116 @@ namespace Brovan.Core.Emulation.OS.Windows
         {
             if (!IsObjectAccess(Open.Access))
                 return NTSTATUS.STATUS_ACCESS_DENIED;
-            if (FindConnection(Instance, Root, out _) != NTSTATUS.STATUS_SUCCESS)
-                return NTSTATUS.STATUS_INVALID_HANDLE;
-            return Publish(Instance, in Open, Kind);
+
+            ConsoleFile Served = ConsoleFile.Of(Root);
+            if (Served is not { Kind: ConsoleFileKind.Server })
+            {
+                if (FindConnection(Instance, Root, out WinFile Connection) != NTSTATUS.STATUS_SUCCESS)
+                    return NTSTATUS.STATUS_INVALID_HANDLE;
+
+                Served = ConsoleFile.Of(Connection);
+                if (Served == null)
+                    return Publish(Instance, in Open, Kind);
+            }
+
+            if (!Served.Console.Record.HasEvent)
+                return NTSTATUS.STATUS_INVALID_DEVICE_STATE;
+            return Publish(Instance, in Open, ConsoleFile.TryMake(Served.Console, Kind == ConsoleObjectKind.Input ? ConsoleFileKind.Input : ConsoleFileKind.Output,
+                NtCreateFile.ModeFromCreateOptions(Open.Options)));
         }
 
-        // Kind None stands for a name that opens the side its access asks for.
-        private static NTSTATUS CreateClient(BinaryEmulator Instance, in ConsoleOpen Open, WinFile Root, ConsoleObjectKind Kind)
+        private static NTSTATUS CreateClient(BinaryEmulator Instance, in ConsoleOpen Open, WinFile Root, uint Kind)
         {
-            NTSTATUS Status = FindConnection(Instance, Root, out _);
+            NTSTATUS Status = FindConnection(Instance, Root, out WinFile Connection);
             if (Status != NTSTATUS.STATUS_SUCCESS)
                 return Status;
+
+            ConsoleFile Served = ConsoleFile.Of(Connection);
+            if (Served is { Console.Record.HasEvent: false })
+                return NTSTATUS.STATUS_INVALID_DEVICE_STATE;
             if (!IsObjectAccess(Open.Access))
                 return NTSTATUS.STATUS_ACCESS_DENIED;
 
-            if (Kind == ConsoleObjectKind.None)
+            AccessMask Access = ToGeneric(Open.Access);
+            if (Served != null)
             {
-                // conhost refuses both sides together.
-                bool Reads = Holds(Open.Access, NtCreateFile.FileGenericMapping.GenericRead);
-                if (Reads == Holds(Open.Access, NtCreateFile.FileGenericMapping.GenericWrite))
-                    return NTSTATUS.STATUS_INVALID_PARAMETER;
-                Kind = Reads ? ConsoleObjectKind.Input : ConsoleObjectKind.Output;
+                Status = TryReadEa(Instance, in Open, default, out byte[] Value);
+                if (Status != NTSTATUS.STATUS_SUCCESS)
+                    return Status;
+
+                byte[] Data = new byte[ClientHeaderBytes + (Value?.Length ?? 0)];
+                BinaryPrimitives.WriteUInt32LittleEndian(Data, Kind);
+                BinaryPrimitives.WriteUInt32LittleEndian(Data.AsSpan(4), Kind == KindScreenBuffer ? Open.ShareAccess : ShareReadWrite);
+                BinaryPrimitives.WriteUInt32LittleEndian(Data.AsSpan(8), (uint)Access);
+                Value?.CopyTo(Data, ClientHeaderBytes);
+                return ConsoleOpenWait.CreateObject(Instance, Served, in Open, Kind, Data);
             }
 
-            return Publish(Instance, in Open, Kind);
+            if (Kind == KindByAccess)
+            {
+                // conhost refuses both sides together.
+                bool Reads = (Access & AccessMask.GenericRead) != 0;
+                if (Reads == ((Access & AccessMask.GenericWrite) != 0))
+                    return NTSTATUS.STATUS_INVALID_PARAMETER;
+                Kind = Reads ? KindInput : KindOutput;
+            }
+
+            return Publish(Instance, in Open, Kind == KindInput ? ConsoleObjectKind.Input : ConsoleObjectKind.Output);
         }
 
         private static bool IsObjectAccess(AccessMask Access) => ((uint)Access & ~ObjectAccess) == 0;
 
-        private static bool Holds(AccessMask Access, uint Rights) => ((uint)Access & Rights) == Rights;
+        // CdpConvertClientDesiredAccess. A generic right stands for all of its rights.
+        private static AccessMask ToGeneric(AccessMask Access)
+        {
+            GENERIC_MAPPING Map = NtCreateFile.FileGenericMapping;
+            return Whole(Map.GenericRead, AccessMask.GenericRead) | Whole(Map.GenericWrite, AccessMask.GenericWrite) | Whole(Map.GenericExecute, AccessMask.GenericExecute);
+
+            AccessMask Whole(uint Rights, AccessMask Generic) => ((uint)Access & Rights) == Rights ? Generic : AccessMask.None;
+        }
 
         private static NTSTATUS Publish(BinaryEmulator Instance, in ConsoleOpen Open, ConsoleObjectKind Kind)
         {
-            WinFile File = WinSysHelper.CreateConsoleObject(Kind, NtCreateFile.ModeFromCreateOptions(Open.Options));
-            WinHandle Handle = Instance.WinHelper.HandleManager.AddHandle(File, Open.Access, Open.Inherit ? ObjectHandleFlags.Inherit : ObjectHandleFlags.None);
-            Instance.WinHelper.WritePointer(Open.HandlePtr, Handle.Handle);
-            Instance.WinHelper.WriteIoStatusBlock(Instance, Open.IoStatusBlock, NTSTATUS.STATUS_SUCCESS, 0);
+            Publish(Instance, in Open, WinSysHelper.CreateConsoleObject(Kind, NtCreateFile.ModeFromCreateOptions(Open.Options)), 0);
             return NTSTATUS.STATUS_SUCCESS;
         }
+
+        private static NTSTATUS Publish(BinaryEmulator Instance, in ConsoleOpen Open, WinFile File)
+        {
+            if (File == null)
+                return NTSTATUS.STATUS_INSUFFICIENT_RESOURCES;
+
+            Publish(Instance, in Open, File, 0);
+            return NTSTATUS.STATUS_SUCCESS;
+        }
+
+        internal static void Publish(BinaryEmulator Instance, in ConsoleOpen Open, WinFile File, ulong Information)
+        {
+            WinHandle Handle = Instance.WinHelper.HandleManager.AddHandle(File, Open.Access, Open.Inherit ? ObjectHandleFlags.Inherit : ObjectHandleFlags.None);
+            Instance.WinHelper.WritePointer(Open.HandlePtr, Handle.Handle);
+            Instance.WinHelper.WriteIoStatusBlock(Instance, Open.IoStatusBlock, NTSTATUS.STATUS_SUCCESS, Information);
+        }
+
+        // NT: an input or output file has no console of its own, and a request on it goes to the console of the process that makes it.
+        internal static bool TryRedirect(BinaryEmulator Instance, WinFile File, ConsoleRequest Request, out NTSTATUS Status)
+        {
+            Status = FindConnection(Instance, null, out WinFile Connection);
+            if (Status != NTSTATUS.STATUS_SUCCESS)
+                return true;
+            if (ConsoleFile.Of(Connection) is not ConsoleFile Served)
+                return false;
+
+            Status = Served.Send(Instance, File.ConsoleKind == ConsoleObjectKind.Input ? ConsoleTarget.Input : ConsoleTarget.Output, 0, Request);
+            return true;
+        }
+
+        private static bool IsConnection(WinFile File) => File.ConsoleKind == ConsoleObjectKind.Connect || ConsoleFile.Of(File) is { Connection: not 0 };
 
         // CdGetProcessConnection.
         internal static NTSTATUS FindConnection(BinaryEmulator Instance, WinFile Root, out WinFile Connection)
         {
             Connection = Root;
-            if (Root != null && Root.ConsoleKind == ConsoleObjectKind.Connect)
+            if (Root != null && IsConnection(Root))
                 return NTSTATUS.STATUS_SUCCESS;
 
             Connection = null;
@@ -195,7 +345,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return NTSTATUS.STATUS_INVALID_HANDLE;
             if (Named is not WinFile File)
                 return NTSTATUS.STATUS_OBJECT_TYPE_MISMATCH;
-            if (File.ConsoleKind != ConsoleObjectKind.Connect)
+            if (!IsConnection(File))
                 return NTSTATUS.STATUS_UNSUCCESSFUL;
 
             Connection = File;
