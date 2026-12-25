@@ -337,11 +337,15 @@ namespace Brovan.Core.Emulation.OS.Windows
             => Path.Combine(DirectoryOf(Kind), Hash(Name).ToString("x16") + "." + Instance.ToString() + Extension);
 
         // A closed instance leaves a gap in the numbers, so the files are listed, not counted.
-        internal static string[] InstancePaths(string Kind, string Name, string Extension)
+        internal static string[] InstancePaths(string Kind, string Name, string Extension) => FindPaths(Kind, Hash(Name).ToString("x16") + ".*" + Extension);
+
+        internal static string[] AllInstancePaths(string Kind, string Extension) => FindPaths(Kind, "*" + Extension);
+
+        private static string[] FindPaths(string Kind, string Pattern)
         {
             try
             {
-                return System.IO.Directory.GetFiles(DirectoryOf(Kind), Hash(Name).ToString("x16") + ".*" + Extension);
+                return System.IO.Directory.GetFiles(DirectoryOf(Kind), Pattern);
             }
             catch (Exception Error) when (Error is IOException || Error is UnauthorizedAccessException)
             {

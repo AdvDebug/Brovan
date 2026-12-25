@@ -48,7 +48,12 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (DirectoryHandle.RefusesApcRoutine(ApcRoutine))
                 return NTSTATUS.STATUS_INVALID_PARAMETER;
 
-            if (DirectoryHandle.Device)
+            bool Pipes = DirectoryHandle.Pipe is { IsRoot: true };
+            if (Pipes && (FILE_INFORMATION_CLASS)FileInformationClass is not (FILE_INFORMATION_CLASS.FileDirectoryInformation or FILE_INFORMATION_CLASS.FileFullDirectoryInformation
+                or FILE_INFORMATION_CLASS.FileBothDirectoryInformation or FILE_INFORMATION_CLASS.FileNamesInformation))
+                return NTSTATUS.STATUS_INVALID_INFO_CLASS;
+
+            if (DirectoryHandle.Device && !Pipes)
             {
                 Instance.WinHelper.WriteIoStatusBlock(Instance, IoStatusBlock, NTSTATUS.STATUS_INVALID_HANDLE, 0);
                 return NTSTATUS.STATUS_INVALID_HANDLE;
@@ -63,7 +68,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 Mask = string.Empty;
 
             // NT rejects "." and ".." as a search mask.
-            if (Mask == "." || Mask == "..")
+            if (!Pipes && (Mask == "." || Mask == ".."))
             {
                 Instance.WinHelper.WriteIoStatusBlock(Instance, IoStatusBlock, NTSTATUS.STATUS_OBJECT_NAME_INVALID, 0);
                 return NTSTATUS.STATUS_OBJECT_NAME_INVALID;
@@ -73,7 +78,8 @@ namespace Brovan.Core.Emulation.OS.Windows
             bool ReturnSingleEntry = (QueryFlags & SL_RETURN_SINGLE_ENTRY) != 0;
             bool NoCursorUpdate = (QueryFlags & SL_NO_CURSOR_UPDATE) != 0;
 
-            bool MaskProvided = !string.IsNullOrEmpty(Mask);
+            // NT: npfs keeps the mask of the first query on a handle.
+            bool MaskProvided = !string.IsNullOrEmpty(Mask) && !(Pipes && DirectoryHandle.DirectoryMask != null);
             bool MaskChanged = MaskProvided && !string.Equals(DirectoryHandle.DirectoryMask ?? string.Empty, Mask, StringComparison.OrdinalIgnoreCase);
 
             bool FirstQueryOfHandle = false;
@@ -82,10 +88,10 @@ namespace Brovan.Core.Emulation.OS.Windows
             {
                 string GuestDirectory = DirectoryHandle.Path;
                 string EffectiveMask = MaskProvided ? Mask : (DirectoryHandle.DirectoryMask ?? string.Empty);
-                WindowsFileStream DirectoryStream = DirectoryHandle.GetFileStream();
+                WindowsFileStream DirectoryStream = Pipes ? null : DirectoryHandle.GetFileStream();
                 List<WinDirectoryEntry> Entries;
                 using (Instance.WinHelper.LeaveKernelLock())
-                    Entries = ListDirectory(GuestDirectory, EffectiveMask, DirectoryStream);
+                    Entries = Pipes ? GuestPipeChannel.ListPipes(EffectiveMask) : ListDirectory(GuestDirectory, EffectiveMask, DirectoryStream);
 
                 if (Entries == null)
                 {
@@ -108,8 +114,8 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             if (DirectoryHandle.DirectoryIndex >= DirectoryHandle.DirectoryEntries.Count)
             {
-                // NT answers STATUS_NO_SUCH_FILE only to the first query on a handle, not to a restarted scan.
-                NTSTATUS EmptyStatus = FirstQueryOfHandle ? NTSTATUS.STATUS_NO_SUCH_FILE : NTSTATUS.STATUS_NO_MORE_FILES;
+                // NT answers STATUS_NO_SUCH_FILE only to the first query on a handle, not to a restarted scan, and npfs never.
+                NTSTATUS EmptyStatus = FirstQueryOfHandle && !Pipes ? NTSTATUS.STATUS_NO_SUCH_FILE : NTSTATUS.STATUS_NO_MORE_FILES;
                 Instance.WinHelper.WriteIoStatusBlock(Instance, IoStatusBlock, EmptyStatus, 0);
                 Instance.WinHelper.QueueImmediateCompletion(DirectoryHandle, ApcRoutine, ApcContext, IoStatusBlock, EmptyStatus, 0);
                 return EmptyStatus;
@@ -437,7 +443,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             };
         }
 
-        private static bool MatchesMask(ReadOnlySpan<char> Name, string Mask)
+        internal static bool MatchesMask(ReadOnlySpan<char> Name, string Mask)
         {
             if (string.IsNullOrEmpty(Mask) || Mask == "*")
                 return true;

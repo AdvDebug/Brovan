@@ -110,6 +110,28 @@ namespace Brovan.Core.Emulation.OS.Windows
         // NT: NpQueryNameInfo. The name starts after the device.
         internal string QueryName => IsAnonymous ? string.Empty : IsRoot ? "\\" : GuestPath.Substring(DeviceName.Length);
 
+        // NT: npfs has no query by name, so the I/O manager opens the client end and closes it again.
+        internal static bool TryQueryAttributes(BinaryEmulator Instance, string ObjectName, out NTSTATUS Status)
+        {
+            const string DosPrefix = "\\??\\pipe\\";
+            Status = NTSTATUS.STATUS_SUCCESS;
+            string Name = ObjectName.StartsWith(DosPrefix, StringComparison.OrdinalIgnoreCase) ? ObjectName.Substring(DosPrefix.Length)
+                : ObjectName.StartsWith(DeviceName + "\\", StringComparison.OrdinalIgnoreCase) ? ObjectName.Substring(DeviceName.Length + 1) : string.Empty;
+            if (Name.Length == 0)
+                return false;
+
+            Status = TryCreateClient(Instance.WinHelper.TranslatePipeAlias(DeviceName + "\\" + Name), PipeProcess.Of(Instance), out GuestNamedPipe Client);
+            Client?.Dispose();
+            return true;
+        }
+
+        internal static bool TryGetListedName(string GuestPath, out string Name)
+        {
+            bool Listed = GuestPath.StartsWith(DeviceName + "\\", StringComparison.OrdinalIgnoreCase) && !GuestPath.StartsWith(AnonymousPrefix, StringComparison.Ordinal);
+            Name = Listed ? GuestPath.Substring(DeviceName.Length + 1) : null;
+            return Listed;
+        }
+
         // Both ends of an anonymous pipe carry the path it was given, also in another process.
         internal bool IsAnonymous => GuestPath.StartsWith(AnonymousPrefix, StringComparison.Ordinal);
 

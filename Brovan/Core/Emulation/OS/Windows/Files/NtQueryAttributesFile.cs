@@ -88,6 +88,13 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (string.IsNullOrEmpty(Name))
                 return NTSTATUS.STATUS_OBJECT_NAME_INVALID;
 
+            if (AttributesRoot == 0 && GuestNamedPipe.TryQueryAttributes(Instance, FullName, out NTSTATUS PipeStatus))
+            {
+                EmulatedPath = FullName;
+                Data = new GeneralHelper.IO.HostEntryData(FileAttributes.Normal, 0, 0, 0, 0);
+                return PipeStatus;
+            }
+
             EmulatedPath = Instance.WinHelper.ResolveWindowsFilePath(FullName, AttributesRoot);
             if (string.IsNullOrEmpty(EmulatedPath))
                 return NTSTATUS.STATUS_OBJECT_NAME_NOT_FOUND;

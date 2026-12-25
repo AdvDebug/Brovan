@@ -1,4 +1,6 @@
 using System;
+using System.Diagnostics;
+using System.Linq;
 using System.Collections.Generic;
 using System.IO;
 using System.Runtime.CompilerServices;
@@ -38,7 +40,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         private const int FrameHeaderBytes = SessionRing.FrameHeaderBytes;
 
         private const uint HeaderMagic = 0x32505642;
-        private const uint HeaderVersion = 6;
+        private const uint HeaderVersion = 7;
 
         private const int MagicOffset = 0x00;
         private const int VersionOffset = 0x04;
@@ -59,6 +61,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         private const int DefaultTimeoutOffset = 0x650;
         private const int ActivityOffset = 0x658;
         private const int TransitionOwnerOffset = 0x660;
+        private const int CreatedOffset = 0x668;
         private const int ServerToClientOffset = 0x700;
         private const int ClientToServerOffset = 0x800;
         private const int DataOffset = 0x900;
@@ -798,6 +801,33 @@ namespace Brovan.Core.Emulation.OS.Windows
             return Live;
         }
 
+        // NT: NpQueryDirectory. The names stand in the order of their first instances, and the sizes count instances.
+        internal static List<WinDirectoryEntry> ListPipes(string Mask)
+        {
+            Dictionary<string, (WinDirectoryEntry Entry, long Made)> Pipes = new(StringComparer.OrdinalIgnoreCase);
+            foreach (string Path in SessionNames.AllInstancePaths(SessionNames.Pipes, PipeExtension))
+            {
+                if (!TryMap(Path, FileMode.Open, 0, out SessionMapping Mapping))
+                    continue;
+
+                using (Mapping)
+                {
+                    byte* At = Mapping.Base;
+                    if (!HeaderValid(At, Mapping.Length, out _, out _, out string GuestName) || !GuestNamedPipe.TryGetListedName(GuestName, out string Name)
+                        || InstanceWord.ReadAt(At).State == StateCreating || !HasLiveHolderAt(At, ServerHoldersOffset))
+                        continue;
+
+                    if (!Pipes.TryGetValue(Name, out (WinDirectoryEntry Entry, long Made) Listed))
+                        Listed = (new WinDirectoryEntry { Name = Name, FileAttributes = (uint)FileAttributes.Normal, AllocationSize = ReadFieldAt(At, MaxInstancesOffset) }, long.MaxValue);
+
+                    Listed.Entry.EndOfFile++;
+                    Pipes[Name] = (Listed.Entry, Math.Min(Listed.Made, Volatile.Read(ref Unsafe.AsRef<long>(At + CreatedOffset))));
+                }
+            }
+
+            return Pipes.Values.Where(Each => NtQueryDirectoryFileCommon.MatchesMask(Each.Entry.Name, Mask)).OrderBy(Each => Each.Made).Select(Each => Each.Entry).ToList();
+        }
+
         internal static PipeAvailability FindServer(string GuestName, out long DefaultTimeout)
         {
             DefaultTimeout = 0;
@@ -923,6 +953,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             WriteFieldAt(At, InboundQuotaOffset, InboundQuota);
             WriteProcessAt(At, ServerProcessOffset, Origin.Server);
             Volatile.Write(ref Unsafe.AsRef<long>(At + DefaultTimeoutOffset), Origin.DefaultTimeout);
+            Volatile.Write(ref Unsafe.AsRef<long>(At + CreatedOffset), Stopwatch.GetTimestamp());
             SessionHolders.Claim(At + ServerHoldersOffset, 0);
             WriteFieldAt(At, VersionOffset, HeaderVersion);
 
