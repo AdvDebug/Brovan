@@ -3320,6 +3320,9 @@ namespace Brovan.Core.Emulation.OS.Windows
         internal Win32k.MenuPopup Popup;
         internal bool MenuUnderlines;
 
+        // NT: WFFRAMEON. The last WM_NCACTIVATE that the default procedure got.
+        internal bool FrameActive;
+
         // Set for a window that a process of the system owns.
         internal WinProcess SystemProcess;
 

@@ -31,7 +31,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
                     State.AltAlone = Key == VkMenu && !State.AltAlone;
                     if (State.AltAlone && GetTopLevel(Instance, Window) is { } Shown)
-                        Win32kMenu.SetBarUnderlines(Instance, Shown, true);
+                        return Underline(Instance, Shown, true, out Status);
                     break;
 
                 case Win32kHelper.WM_SYSKEYDOWN when Key == VkF10:
@@ -56,7 +56,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                     if (Starts)
                         Sent = Win32kHelper.InvokeWindowProc(Instance, Top.Hwnd, Top.WndProc, WM_SYSCOMMAND, MenuLoop.ScKeyMenu, 0, DeferredSyscallResult: 0);
                     else if (Key == VkMenu)
-                        Win32kMenu.SetBarUnderlines(Instance, Top, false);
+                        return Underline(Instance, Top, false, out Status);
                     break;
                 }
 
@@ -82,6 +82,12 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
             if (!Sent)
                 Instance.SetRawSyscallReturn(0);
+            return true;
+        }
+
+        private static bool Underline(BinaryEmulator Instance, WinWindow Window, bool Shown, out NTSTATUS Status)
+        {
+            Status = Win32kRoutine.Start(Instance, _ => Win32kMenu.SetBarUnderlines(Instance, Window, Shown));
             return true;
         }
 

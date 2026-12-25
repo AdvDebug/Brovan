@@ -6,6 +6,9 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
     {
         public NTSTATUS Handle(BinaryEmulator Instance)
         {
+            if (Win32kRoutine.TryContinue(Instance, out NTSTATUS Status))
+                return Status;
+
             ulong Hwnd = Instance.WinHelper.GetArg(0);
             int Left = (int)(uint)Instance.WinHelper.GetArg(1);
             int Right = (int)(uint)Instance.WinHelper.GetArg(2);
@@ -34,8 +37,10 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             }
 
             Width -= (long)Left + Right;
-            int Height = Win32kMenu.CalcBar(Instance, Window, Left, Top, (int)Math.Clamp(Width, 0, int.MaxValue));
-            Instance.SetRawSyscallReturn((uint)Height);
+            if (Win32kMenu.GetBar(Window) is { Freed: false } Menu)
+                return Win32kMenu.AnswerFromBar(Instance, Window, Menu, () => (uint)Win32kMenu.CalcBar(Instance, Window, Left, Top, (int)Math.Clamp(Width, 0, int.MaxValue)));
+
+            Instance.SetRawSyscallReturn(0);
             return NTSTATUS.STATUS_SUCCESS;
         }
     }

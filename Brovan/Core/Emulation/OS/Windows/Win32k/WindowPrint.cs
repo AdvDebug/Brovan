@@ -25,7 +25,10 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             // The window itself counts as shown here.
             WinWindow Parent = Window.ParentHwnd == 0 ? null : Helper.GetWindow(Window.ParentHwnd);
             if ((Flags & PrfNonClient) != 0 && !Window.Minimized && (Parent == null || (!Parent.Minimized && Win32kHelper.IsWindowShown(Instance, Parent))))
+            {
                 Win32kHelper.DrawWindowFrame(Instance, Window, Hdc, Outer: true);
+                yield return RoutineStep.Call(Win32kMenu.DrawOwnerItems(Instance, Window, Hdc));
+            }
 
             if ((Flags & PrfClient) == 0)
             {

@@ -125,7 +125,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         private const uint WM_SETCURSOR = 0x0020;
         private const uint WM_HELP = 0x0053;
         private const uint WM_ENTERIDLE = 0x0121;
-        private const uint WM_MENUSELECT = 0x011F;
+        internal const uint WM_MENUSELECT = 0x011F;
         private const uint WM_MENUCHAR = 0x0120;
         private const uint WM_MENURBUTTONUP = 0x0122;
         private const uint WM_MENUCOMMAND = 0x0126;
@@ -352,7 +352,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                     yield break;
                 }
 
-                yield return RoutineStep.Call(MenuDrawing.MeasureItems(R, Instance, Root.Menu, Notify, Win32kMenu.GetMetrics(Instance, Root.Window).FontHeight));
+                yield return RoutineStep.Call(MenuDrawing.MeasureItems(Instance, Root.Menu, Notify, Win32kMenu.GetMetrics(Instance, Root.Window).FontHeight));
                 if (Root.Gone)
                     yield break;
 
@@ -370,16 +370,14 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             }
         }
 
-        private void Leave(WindowsThreadState State)
+        private bool Leave(WindowsThreadState State)
         {
+            bool Shown = Root.IsMenuBar && Root.Item(Root.Selected) != null;
             Inside = false;
             if (HoldsCapture)
                 Win32kHelper.ForgetCapture(Instance, Notify);
 
             HoldsCapture = false;
-            if (Root.IsMenuBar && NotifyWindow is { } Owner && Root.Item(Root.Selected) != null)
-                Win32kMenu.RedrawBar(Instance, Owner);
-
             for (MenuPopup Popup = Root; Popup != null;)
             {
                 MenuPopup Next = Popup.Next;
@@ -389,6 +387,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
             if (State.MenuLoop == this)
                 State.MenuLoop = Outer;
+            return Shown;
         }
 
         private bool GiveCaptureBack(BinaryEmulator Instance)
@@ -934,27 +933,39 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
         private IEnumerator<RoutineStep> RunBar(Win32kRoutine R, WindowsThreadState State, uint Command, ulong LParam)
         {
+            bool Left = false;
             try
             {
-                yield return RoutineStep.Do(E => E.WinHelper.Hooks.Ask(WindowHooks.HcbtSysCommand, Command, LParam, null));
-                if (R.StepResult != 0 || NotifyWindow == null)
-                    yield break;
-
-                yield return RoutineStep.Send(Notify, WM_ENTERMENULOOP, 0, 0);
-                if (Command == ScKeyMenu)
-                    yield return RoutineStep.Call(StartByKey(R, (char)LParam));
-                else
-                    yield return RoutineStep.Call(StartByPress(R, (short)LParam, (short)(LParam >> 16)));
-
+                yield return RoutineStep.Call(AskForBar(R, Command, LParam));
                 if (Inside)
                     yield return RoutineStep.Call(Loop(R));
+
+                bool Outdated = Leave(State);
+                Left = true;
+                if (NotifyWindow is { } Window && (Outdated || Window.MenuUnderlines))
+                {
+                    Window.MenuUnderlines = false;
+                    yield return RoutineStep.Call(Win32kMenu.RedrawBar(Instance, Window));
+                }
             }
             finally
             {
-                Leave(State);
-                if (NotifyWindow is { MenuUnderlines: true } Window)
-                    Win32kMenu.SetBarUnderlines(Instance, Window, false);
+                if (!Left)
+                    Leave(State);
             }
+        }
+
+        private IEnumerator<RoutineStep> AskForBar(Win32kRoutine R, uint Command, ulong LParam)
+        {
+            yield return RoutineStep.Do(E => E.WinHelper.Hooks.Ask(WindowHooks.HcbtSysCommand, Command, LParam, null));
+            if (R.StepResult != 0 || NotifyWindow == null)
+                yield break;
+
+            yield return RoutineStep.Send(Notify, WM_ENTERMENULOOP, 0, 0);
+            if (Command == ScKeyMenu)
+                yield return RoutineStep.Call(StartByKey(R, (char)LParam));
+            else
+                yield return RoutineStep.Call(StartByPress(R, (short)LParam, (short)(LParam >> 16)));
         }
 
         // NT: the start of xxxMNLoop. A press that is over already opens nothing.
@@ -978,7 +989,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         private IEnumerator<RoutineStep> StartByKey(Win32kRoutine R, char Key)
         {
             KeyUsed = true;
-            Win32kMenu.SetBarUnderlines(Instance, NotifyWindow, true);
+            yield return RoutineStep.Call(Win32kMenu.SetBarUnderlines(Instance, NotifyWindow, true));
             yield return RoutineStep.Call(StartMenu(R, true));
             if (R.Answer == 0)
                 yield break;
@@ -1213,10 +1224,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             ulong LParam = 0;
             if (Menu != null && (uint)Index < (uint)Menu.Items.Count)
             {
-                WinMenuItem Item = Menu.Items[Index];
-                uint Flags = (Item.Type & 0x6B64) | (Item.State & 0x8B) | (Item.SubMenu != null ? MenuSelectPopup : 0)
-                    | (ByKeyboard ? 0 : MenuSelectMouse) | (Root.IsSystemMenu ? MenuSelectSystem : 0);
-                WParam = (Item.SubMenu != null ? (ushort)Index : (ushort)Item.Id) | Flags << 16;
+                WParam = Win32kMenu.GetSelectionParameter(Menu.Items[Index], Index, (ByKeyboard ? 0 : MenuSelectMouse) | (Root.IsSystemMenu ? MenuSelectSystem : 0));
                 LParam = Menu.Handle;
             }
             else if (Menu != null)
@@ -1277,7 +1285,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 Popup.Dropped = Index;
                 Popup.DropNextPopup |= Popup.IsMenuBar;
                 Active = Next;
-                yield return RoutineStep.Call(MenuDrawing.MeasureItems(R, Instance, Menu, Notify, Win32kMenu.GetMetrics(Instance, Next.Window).FontHeight));
+                yield return RoutineStep.Call(MenuDrawing.MeasureItems(Instance, Menu, Notify, Win32kMenu.GetMetrics(Instance, Next.Window).FontHeight));
                 if (Next.Gone || Popup.Gone || Popup.Item(Index) == null)
                     yield break;
 

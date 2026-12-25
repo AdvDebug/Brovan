@@ -43,39 +43,43 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             if (Height == 0)
                 Height = (Flags & DiDefaultSize) != 0 ? WinSysHelper.ScaleDpiMetric(WinSysHelper.DpiMetricIconHeight, Dpi) : SourceHeight;
 
-            if (!Win32kHelper.IsBlitExtentValid(Width, Height) || !Win32kHelper.IsBlitExtentValid(SourceWidth, SourceHeight))
+            bool Drawn = Draw(Instance, Hdc, X, Y, Width, Height, Icon, Brush, Flags);
+            if (!Drawn)
                 return Win32kHelper.FailWithError(Instance, Win32kHelper.ERROR_INVALID_PARAMETER);
+
+            Instance.SetBooleanSyscallReturn(true);
+            return NTSTATUS.STATUS_SUCCESS;
+        }
+
+        internal static bool Draw(BinaryEmulator Instance, ulong Hdc, int X, int Y, int Width, int Height, in Win32kHelper.Win32kCursorIcon Icon, ulong Brush = 0, uint Flags = DiNormal)
+        {
+            int SourceWidth = Icon.Width;
+            int SourceHeight = Icon.Height / 2;
+            if (!Win32kHelper.IsBlitExtentValid(Width, Height) || !Win32kHelper.IsBlitExtentValid(SourceWidth, SourceHeight))
+                return false;
 
             int Count = SourceWidth * SourceHeight;
             uint[] MaskPixels = ArrayPool<uint>.Shared.Rent(Count);
             uint[] ImagePixels = ArrayPool<uint>.Shared.Rent(Count);
-            bool Drawn;
             try
             {
                 Span<uint> MaskBlock = MaskPixels.AsSpan(0, Count);
                 Span<uint> ImageBlock = ImagePixels.AsSpan(0, Count);
-                Drawn = Win32kHelper.TryReadIconBlocks(Instance, Icon, SourceWidth, SourceHeight, MaskBlock, ImageBlock, out bool Alpha);
-                if (Drawn)
-                {
-                    Alpha &= (Flags & DiNormal) == DiNormal;
-                    if (Alpha)
-                        ShapeRows.Premultiply(ImageBlock);
-                    Drawn = Brush != 0
-                        ? DrawFlickerFree(Instance, Hdc, X, Y, Width, Height, Brush, Flags, Alpha, MaskBlock, ImageBlock, SourceWidth, SourceHeight)
-                        : DrawDirect(Instance, Hdc, X, Y, Width, Height, Flags, Alpha, MaskBlock, ImageBlock, SourceWidth, SourceHeight);
-                }
+                if (!Win32kHelper.TryReadIconBlocks(Instance, Icon, SourceWidth, SourceHeight, MaskBlock, ImageBlock, out bool Alpha))
+                    return false;
+
+                Alpha &= (Flags & DiNormal) == DiNormal;
+                if (Alpha)
+                    ShapeRows.Premultiply(ImageBlock);
+                return Brush != 0
+                    ? DrawFlickerFree(Instance, Hdc, X, Y, Width, Height, Brush, Flags, Alpha, MaskBlock, ImageBlock, SourceWidth, SourceHeight)
+                    : DrawDirect(Instance, Hdc, X, Y, Width, Height, Flags, Alpha, MaskBlock, ImageBlock, SourceWidth, SourceHeight);
             }
             finally
             {
                 ArrayPool<uint>.Shared.Return(MaskPixels);
                 ArrayPool<uint>.Shared.Return(ImagePixels);
             }
-
-            if (!Drawn)
-                return Win32kHelper.FailWithError(Instance, Win32kHelper.ERROR_INVALID_PARAMETER);
-
-            Instance.SetBooleanSyscallReturn(true);
-            return NTSTATUS.STATUS_SUCCESS;
         }
 
         private static bool DrawDirect(BinaryEmulator Instance, ulong Hdc, int X, int Y, int Width, int Height, uint Flags, bool Alpha,

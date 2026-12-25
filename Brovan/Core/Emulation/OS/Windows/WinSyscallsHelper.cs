@@ -8539,7 +8539,17 @@ namespace Brovan.Core.Emulation.OS.Windows
             Emulator._emulator.WriteMemory(Generation, (ushort)(Emulator._emulator.ReadMemoryUShort(Generation) + 1), 2);
 
             foreach (DefaultText Text in DefaultTexts.Values)
+            {
                 DeleteHostFont(Text.Font);
+                foreach (IntPtr Font in Text.MenuFonts)
+                    DeleteHostFont(Font);
+                foreach (ulong Handle in Text.MenuFontHandles)
+                {
+                    if (Win32kHelper.RemoveFont(Emulator, Handle))
+                        FreeGdiHandle(Handle);
+                }
+            }
+
             DefaultTexts.Clear();
         }
 
@@ -8651,6 +8661,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         {
             public IntPtr Font;
             public readonly IntPtr[] MenuFonts = new IntPtr[4];
+            public readonly ulong[] MenuFontHandles = new ulong[2];
             public int CharWidth;
             public int CharHeight;
         }
@@ -8667,7 +8678,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return Text;
 
             EnsureDesktopDisplay();
-            Text.Font = CreateHostFont(DescribeMessageFont(Dpi, MessageFontWeight, MessageFontQuality));
+            Text.Font = CreateHostFont(DescribeMessageFont(Dpi, false, MessageFontQuality));
 
             return Text;
         }
@@ -8677,16 +8688,46 @@ namespace Brovan.Core.Emulation.OS.Windows
         // NT draws the text of a grayed item in a bitmap of one bit, so it is not smoothed.
         internal IntPtr EnsureMenuFont(uint Dpi, bool Bold, bool Smooth)
         {
-            const int BoldWeight = 700;
             const byte NotSmoothed = 3;
 
             ref IntPtr Font = ref EnsureDefaultText(Dpi).MenuFonts[(Bold ? 1 : 0) + (Smooth ? 2 : 0)];
             if (Font == IntPtr.Zero)
-                Font = CreateHostFont(DescribeMessageFont(Dpi, Bold ? BoldWeight : MessageFontWeight, Smooth ? MessageFontQuality : NotSmoothed));
+                Font = CreateHostFont(DescribeMessageFont(Dpi, Bold, Smooth ? MessageFontQuality : NotSmoothed));
             return Font;
         }
 
-        private FontDescription DescribeMessageFont(uint Dpi, int Weight, byte Quality) => new(GetSystemFontHeight(Dpi), 0, Weight, false, false, false,
+        internal ulong EnsureMenuFontHandle(uint Dpi, bool Bold)
+        {
+            ref ulong Handle = ref EnsureDefaultText(Dpi).MenuFontHandles[Bold ? 1 : 0];
+            if (Handle == 0)
+                Handle = Win32kHelper.CreatePublicFont(Emulator, DescribeMessageFont(Dpi, Bold, MessageFontQuality), 0, Stock: false);
+            return Handle;
+        }
+
+        internal bool IsMenuFont(ulong Handle)
+        {
+            foreach (DefaultText Text in DefaultTexts.Values)
+            {
+                if (Array.IndexOf(Text.MenuFontHandles, Handle) >= 0)
+                    return true;
+            }
+
+            return false;
+        }
+
+        // gdi32 answers GetCurrentObject from the attributes.
+        internal ulong SelectDcFont(ulong Hdc, ulong Font)
+        {
+            ulong Previous = Win32kHelper.SelectFont(Emulator, Hdc, Font);
+            ulong DcAttr = GetDcAttributeAddress(Hdc);
+            if (DcAttr != 0)
+                Emulator._emulator.WriteMemory(DcAttr + DcAttrSelectedFontOffset, Font, 8);
+            return Previous;
+        }
+
+        private const int BoldFontWeight = 700;
+
+        private FontDescription DescribeMessageFont(uint Dpi, bool Bold, byte Quality) => new(GetSystemFontHeight(Dpi), 0, Bold ? BoldFontWeight : MessageFontWeight, false, false, false,
             MessageFontCharSet, 0, MessageFontFace, OutPrecision: 0, Quality: Quality);
 
         public string DefaultFaceName => MessageFontFace;

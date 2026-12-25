@@ -2058,6 +2058,26 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
         internal static void FreeForeignBitmap(BinaryEmulator Instance, ForeignWindows.Surface Surface) => FreeBitmap(Instance, Surface.Bitmap);
 
+        // A DC of the kernel with a bitmap of one bit. A program can draw into it, but gdi32 reads and sets no attribute of it.
+        // ReleaseDeviceContext frees both.
+        internal static ulong CreateKernelMonoDc(BinaryEmulator Instance, int Width, int Height)
+        {
+            if (!IsBlitExtentValid(Width, Height))
+                return 0;
+
+            ulong Bitmap = CreateBitmap(Instance, Width, Height, 1, 1, false, false);
+            ulong Hdc = Bitmap == 0 ? 0 : Instance.WinHelper.AllocateGdiHandle(0x01, Public: true);
+            if (Hdc != 0)
+            {
+                GetState(Instance).DeviceContexts[Hdc] = NewDeviceContext(Instance, Hdc, 0, false, false);
+                TrySelectDcBitmap(Instance, Hdc, Bitmap, out _);
+                PatBltDcPixels(Instance, Hdc, 0, 0, Width, Height, PatCopy, 0xFFFFFF);
+            }
+
+            DeleteBitmap(Instance, Bitmap);
+            return Hdc;
+        }
+
         internal static ulong CreateDeviceContext(BinaryEmulator Instance, ulong Hwnd, bool WindowDc, bool Display = false)
         {
             if (Hwnd != 0 && Instance.WinHelper.GetWindow(Hwnd) == null)
@@ -3182,6 +3202,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             Win32kState State = GetState(Instance);
             return Handle == State.StockBitmap || Handle == State.DisplaySurfaceBitmap || Array.IndexOf(State.StockObjects, Handle) >= 0
                 || Array.IndexOf(State.UnawareStockObjects, Handle) >= 0 || Instance.WinHelper.IsSystemColorBrush(Handle)
+                || Instance.WinHelper.IsMenuFont(Handle)
                 || State.ShapeRegions.Contains(Handle) || (State.Bitmaps.TryGetValue(Handle, out Win32kBitmap Bitmap) && Bitmap.Foreign != null);
         }
 
@@ -3294,11 +3315,13 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         }
 
         private static ulong CreateStockFont(BinaryEmulator Instance, in StockFont Font, bool Stock = true)
+            => CreatePublicFont(Instance, new FontDescription(Font.Height, Font.Width, Font.Weight, false, false, false,
+                Font.CharSet, Font.PitchAndFamily, Font.FaceName, Font.OutPrecision, Font.Quality), Font.ClipPrecision, Stock);
+
+        internal static ulong CreatePublicFont(BinaryEmulator Instance, in FontDescription Description, byte ClipPrecision, bool Stock)
         {
-            FontDescription Description = new FontDescription(Font.Height, Font.Width, Font.Weight, false, false, false,
-                Font.CharSet, Font.PitchAndFamily, Font.FaceName, Font.OutPrecision, Font.Quality);
             byte[] EnumLogFont = new byte[StoredEnumLogFontSize];
-            WinSysHelper.WriteLogFont(EnumLogFont, Description, Font.ClipPrecision);
+            WinSysHelper.WriteLogFont(EnumLogFont, Description, ClipPrecision);
             return CreateFont(Instance, Description, EnumLogFont, Stock, Public: true);
         }
 
@@ -13258,6 +13281,19 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 return true;
             }
 
+            if (Message == WM_NCACTIVATE)
+            {
+                bool Redraw = LParam != (Instance.WinHelper.PointerSize == 8 ? ulong.MaxValue : uint.MaxValue);
+                Status = Win32kRoutine.Start(Instance, Routine => Win32kMenu.ActivateFrame(Instance, Routine, Window, (WParam & 1) != 0, Redraw));
+                return true;
+            }
+
+            if (Message is WM_NCPAINT or WM_NCCALCSIZE && Win32kMenu.AsksOwner(Window))
+            {
+                Status = Win32kRoutine.Start(Instance, _ => Message == WM_NCPAINT ? PaintFrame(Instance, Window) : AnswerClientRect(Instance, Window, LParam));
+                return true;
+            }
+
             if (Message == WindowPrint.WM_PRINT)
             {
                 Status = Win32kRoutine.Start(Instance, Routine => WindowPrint.Print(Instance, Routine, Window, WParam, LParam));
@@ -13265,6 +13301,36 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             }
 
             return ContextMenu.TryHandle(Instance, Window, Message, LParam, out Status) || MenuKeys.TryHandle(Instance, Window, Message, WParam, LParam, out Status);
+        }
+
+        private static IEnumerator<RoutineStep> PaintFrame(BinaryEmulator Instance, WinWindow Window)
+        {
+            yield return RoutineStep.Call(Win32kMenu.MeasureBar(Instance, Window));
+            DrawWindowFrame(Instance, Window);
+            ulong Hdc = !Window.Visible || Window.Minimized ? 0 : CreateDeviceContext(Instance, Window.Hwnd, true);
+            if (Hdc == 0)
+                yield break;
+
+            try
+            {
+                yield return RoutineStep.Call(Win32kMenu.DrawOwnerItems(Instance, Window, Hdc));
+            }
+            finally
+            {
+                ReleaseDeviceContext(Instance, Hdc);
+            }
+        }
+
+        private static IEnumerator<RoutineStep> AnswerClientRect(BinaryEmulator Instance, WinWindow Window, ulong Address)
+        {
+            yield return RoutineStep.Call(Win32kMenu.MeasureBar(Instance, Window));
+            WriteClientRect(Instance, Window, Address);
+        }
+
+        private static void WriteClientRect(BinaryEmulator Instance, WinWindow Window, ulong Address)
+        {
+            if (TryReadGuestRect(Instance, Address, out GdiClipRect WindowRect))
+                TryWriteGuestRect(Instance, Address, CalculateClientRect(Instance, Window, WindowRect));
         }
 
         internal static ulong HandleMessageCall(BinaryEmulator Instance, ulong Hwnd, uint Message, ulong WParam, ulong LParam, bool Ansi, out bool Deferred)
@@ -13353,9 +13419,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                     return 0;
 
                 case WM_NCCALCSIZE:
-                    if (TryReadGuestRect(Instance, LParam, out GdiClipRect WindowRect))
-                        TryWriteGuestRect(Instance, LParam, CalculateClientRect(Instance, Window, WindowRect));
-
+                    WriteClientRect(Instance, Window, LParam);
                     return 0;
 
                 case WM_NCHITTEST:

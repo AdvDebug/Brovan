@@ -114,11 +114,15 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         internal const uint MfsHilite = 0x0080;
         internal const uint MfsChecked = 0x0008;
         internal const uint MfsDisabledGrayed = 0x0003;
-        private const uint MfByPosition = 0x0400;
+        internal const uint MfByPosition = 0x0400;
         private const uint ItemFlagsInvalid = 0xFFFF0000;
 
-        private const ulong HbmMenuSystem = 1;
-        private const ulong HbmMenuMbarMinimizeD = 7;
+        internal const ulong HbmMenuSystem = 1;
+        internal const ulong HbmMenuMbarRestore = 2;
+        internal const ulong HbmMenuMbarMinimize = 3;
+        internal const ulong HbmMenuMbarClose = 5;
+        internal const ulong HbmMenuMbarCloseD = 6;
+        internal const ulong HbmMenuMbarMinimizeD = 7;
         internal const ulong HbmMenuPopupClose = 8;
         internal const ulong HbmMenuPopupRestore = 9;
         internal const ulong HbmMenuPopupMaximize = 10;
@@ -467,7 +471,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 return false;
 
             bool Result = SetItemInfo(Instance, Owner, Owner.Items[Index], Info, Text);
-            return Publish(Instance, Owner) && Result;
+            return Publish(Instance, Owner, Resizes: (Info.Mask & (MiimState | MiimFType | MiimString | MiimBitmap)) != 0) && Result;
         }
 
         // NT: SetLPITEMInfoNoRedraw.
@@ -487,11 +491,9 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 Item.TextAddress = 0;
             }
 
-            if ((Mask & (MiimBitmap | MiimFType)) != 0)
-                Item.BitmapWidth = Item.BitmapHeight = -1;
-
             if ((Mask & MiimBitmap) != 0)
             {
+                Item.BitmapWidth = Item.BitmapHeight = -1;
                 Item.ItemBitmap = Info.ItemBitmap;
                 if (Info.ItemBitmap - HbmMenuSystem <= HbmMenuPopupMinimize - HbmMenuSystem)
                     Item.State |= ItemStateSystemBitmap;
@@ -886,73 +888,105 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
         private static int ComputeBar(BinaryEmulator Instance, WinWindow Window, WinMenu Menu, int Left, int Top, int BarWidth)
         {
-            uint Dpi = Win32kDpi.GetDpi(Window.DpiContext);
-            int RowHeight = WinSysHelper.ScaleDpiMetric(WinSysHelper.DpiMetricMenuHeight, Dpi);
-            IntPtr Font = Instance.WinHelper.EnsureDefaultTextFont(Dpi);
-            Instance.WinHelper.TryGetDefaultCharDimensions(Dpi, out int Padding, out _);
+            MenuMetrics Metrics = GetMetrics(Instance, Window);
+            int LeastHeight = 0;
+            int Height = LayOutBar(Instance, Menu, Metrics, Left, Top, BarWidth, ref LeastHeight);
 
-            int X = Left;
-            int Y = Top;
-            List<WinMenuItem> Items = Menu.Items;
-            for (int i = 0; i < Items.Count; i++)
-            {
-                WinMenuItem Item = Items[i];
-                int Width = MeasureBarItem(Instance, Font, Item, RowHeight, Padding);
-                if (i > 0 && ((Item.Type & MftBreak) != 0 || X + Width + Padding > Left + BarWidth))
-                {
-                    X = Left;
-                    Y += RowHeight;
-                }
+            // All rows get the height of the tallest item.
+            if (LeastHeight != 0)
+                Height = LayOutBar(Instance, Menu, Metrics, Left, Top, BarWidth, ref LeastHeight);
 
-                Item.X = X;
-                Item.Y = Y;
-                Item.Width = Width;
-                Item.Height = (Item.Type & MftSeparator) != 0 ? RowHeight / 2 : RowHeight;
-                X += Width;
-            }
-
+            JustifyBar(Menu, BarWidth);
             Menu.Notify = Window.Hwnd;
-            for (int i = 0; i < Items.Count; i++)
+            for (int i = 0; i < Menu.Items.Count; i++)
             {
                 if (!PublishItem(Instance, Menu, i))
                     break;
             }
 
             Menu.Width = BarWidth;
-            Menu.Height = Y - Top + RowHeight;
-            return Menu.Height;
+            Menu.Height = Height;
+            return Height;
         }
 
-        private static int MeasureBarItem(BinaryEmulator Instance, IntPtr Font, WinMenuItem Item, int RowHeight, int Padding)
+        // NT: xxxMNCompute for a bar.
+        private static int LayOutBar(BinaryEmulator Instance, WinMenu Menu, in MenuMetrics Metrics, int Left, int Top, int BarWidth, ref int LeastHeight)
         {
-            if ((Item.Type & MftSeparator) != 0)
-                return 0;
+            int X = Left;
+            int Y = Top;
+            int RowHeight = Metrics.RowHeight;
+            for (int i = 0; i < Menu.Items.Count; i++)
+            {
+                WinMenuItem Item = Menu.Items[i];
+                MeasureBarItem(Instance, Item, Metrics, out int Width, out int Height);
+                Height = Math.Max(Height, LeastHeight);
+                if (i == 0)
+                    RowHeight = Height;
+                else if ((Item.Type & MftBreak) != 0 || X + Width + Metrics.CharWidth > Left + BarWidth)
+                {
+                    X = Left;
+                    Y += RowHeight;
+                    RowHeight = Height;
+                }
 
-            if (Item.Text == null || (Item.Type & (MftOwnerDraw | MftBitmap)) != 0)
-                return RowHeight;
+                (Item.X, Item.Y, Item.Width, Item.Height) = (X, Y, Width, Height);
+                X += Width;
+                if (RowHeight != Height)
+                    RowHeight = LeastHeight = Math.Max(RowHeight, Height);
+            }
 
-            Instance.WinHelper.MeasureText(Font, GetBarText(Item.Text), out int Width, out _);
-            return Width + 2 * Padding;
+            return Y - Top + RowHeight;
+        }
+
+        // NT: xxxMNItemSize. The owner decides the width of an item in a bar, but not its height.
+        private static void MeasureBarItem(BinaryEmulator Instance, WinMenuItem Item, in MenuMetrics Metrics, out int Width, out int Height)
+        {
+            bool OwnerDrawn = (Item.Type & MftOwnerDraw) != 0;
+            Width = 0;
+            Height = Metrics.RowHeight;
+            if ((Item.Type & MftSeparator) != 0 && !OwnerDrawn)
+            {
+                Height /= 2;
+                return;
+            }
+
+            if (!OwnerDrawn)
+                MeasureBitmap(Instance, Item, Metrics);
+            if (OwnerDrawn || Item.ItemBitmap != 0)
+                Width = Math.Max(Item.BitmapWidth, 0);
+            if (Item.ItemBitmap != 0)
+                Height = Math.Max(Height, Item.BitmapHeight);
+            if (!OwnerDrawn && Item.Text != null)
+            {
+                Instance.WinHelper.MeasureText(Instance.WinHelper.EnsureMenuFont(Metrics.Dpi, (Item.State & MfsDefault) != 0, true), GetBarText(Item.Text), out int TextWidth, out _);
+                Width += TextWidth + (Width != 0 ? 2 : 0);
+            }
+
+            if (Item.ItemBitmap == 0 || Item.Text != null)
+                Width += 2 * Metrics.CharWidth;
+            if (Item.Text is { Length: > 0 } Text && Text[0] == '\b')
+                Width -= Metrics.CharWidth;
+        }
+
+        // NT: MBC_RightJustifyMenu.
+        private static void JustifyBar(WinMenu Menu, int BarWidth)
+        {
+            int First = Menu.Items.FindIndex(static Item => (Item.Type & MftRightJustify) != 0);
+            if (First < 0)
+                return;
+
+            int Right = Menu.Items[0].X + BarWidth;
+            for (int i = Menu.Items.Count - 1; i >= First; i--)
+            {
+                Right -= Menu.Items[i].Width;
+                Menu.Items[i].X = Math.Max(Menu.Items[i].X, Right);
+            }
         }
 
         private static string GetBarText(string Text)
         {
             int Tab = Text.IndexOf('\t');
-            if (Tab >= 0)
-                Text = Text.Substring(0, Tab);
-
-            if (Text.IndexOf('&') < 0)
-                return Text;
-
-            StringBuilder Builder = new StringBuilder(Text.Length);
-            for (int i = 0; i < Text.Length; i++)
-            {
-                if (Text[i] == '&' && ++i >= Text.Length)
-                    break;
-                Builder.Append(Text[i]);
-            }
-
-            return Builder.ToString();
+            return RemovePrefix(Tab < 0 ? Text : Text.Substring(0, Tab), out _);
         }
 
         // NT: xxxMenuBarDraw. Returns the height the frame gave the bar.
@@ -981,7 +1015,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             MenuCanvas Canvas = GetBarCanvas(Instance, Window, Hdc);
             foreach (WinMenuItem Item in Menu.Items)
             {
-                if ((Item.Type & (MftSeparator | MftOwnerDraw)) == 0 && Item.Y < Bottom)
+                if ((Item.Type & MftSeparator) == 0 && !IsMeasuredByOwner(Item) && Item.Y < Bottom)
                     MenuDrawing.DrawPlainItem(Instance, Menu, Item, Canvas, Item.Y, false);
             }
 
@@ -989,30 +1023,154 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         }
 
         internal static MenuCanvas GetBarCanvas(BinaryEmulator Instance, WinWindow Window, ulong Hdc)
-            => new(Hdc, GetMetrics(Instance, Window), true, Window.MenuUnderlines, Window.Hwnd);
+            => new(Hdc, GetMetrics(Instance, Window), true, Window.MenuUnderlines, Window.Hwnd, !Window.FrameActive || Instance.WinHelper.GetForegroundWindow() == 0);
 
-        internal static void RedrawBar(BinaryEmulator Instance, WinWindow Window)
+        // An item that the program measures or draws makes the frame a routine.
+        internal static bool AsksOwner(WinWindow Window) => GetBar(Window) is { Freed: false } Menu && Menu.Items.Exists(IsMeasuredByOwner);
+
+        internal static IEnumerator<RoutineStep> MeasureBar(BinaryEmulator Instance, WinWindow Window)
+        {
+            if (GetBar(Window) is not { } Menu || !HasUnmeasuredItem(Menu))
+                yield break;
+
+            yield return RoutineStep.Call(MeasureItems(Instance, Window, Menu));
+            Window.MenuBarStale = true;
+            if (!Window.Destroyed)
+                Instance.WinHelper.MaterializeUserWindow(Window);
+        }
+
+        // An item keeps the size that its owner gave.
+        private static IEnumerator<RoutineStep> MeasureItems(BinaryEmulator Instance, WinWindow Window, WinMenu Menu)
+        {
+            if (!HasUnmeasuredItem(Menu))
+                yield break;
+
+            yield return RoutineStep.Call(MenuDrawing.MeasureItems(Instance, Menu, Window.Hwnd, GetMetrics(Instance, Window).FontHeight));
+            Menu.Width = 0;
+        }
+
+        private static bool HasUnmeasuredItem(WinMenu Menu) => Menu.Items.Exists(static Item => IsMeasuredByOwner(Item) && Item.BitmapWidth < 0);
+
+        // The answer needs the place of the items, so the program is asked for their sizes first.
+        internal static NTSTATUS AnswerFromBar(BinaryEmulator Instance, WinWindow Window, WinMenu Menu, Func<ulong> Answer)
+        {
+            if (Window != null && (Menu.Flags & MenuFlagPopup) == 0 && HasUnmeasuredItem(Menu))
+                return Win32kRoutine.Start(Instance, Routine => AnswerAfterMeasure(Routine, Instance, Window, Menu, Answer));
+
+            Instance.SetRawSyscallReturn(Answer());
+            return NTSTATUS.STATUS_SUCCESS;
+        }
+
+        private static IEnumerator<RoutineStep> AnswerAfterMeasure(Win32kRoutine Routine, BinaryEmulator Instance, WinWindow Window, WinMenu Menu, Func<ulong> Answer)
+        {
+            yield return RoutineStep.Call(MeasureItems(Instance, Window, Menu));
+            Routine.ReturnValue = Answer();
+        }
+
+        internal static IEnumerator<RoutineStep> DrawOwnerItems(BinaryEmulator Instance, WinWindow Window, ulong Hdc)
+        {
+            WinMenu Menu = GetBarHeight(Window) == 0 ? null : GetBar(Window);
+            for (int i = 0; Menu != null && !Menu.Freed && Menu == GetBar(Window) && i < Menu.Items.Count; i++)
+            {
+                if (IsMeasuredByOwner(Menu.Items[i]))
+                    yield return RoutineStep.Call(MenuDrawing.DrawItem(Instance, Menu, Menu.Items[i], GetBarCanvas(Instance, Window, Hdc), 0, false));
+            }
+        }
+
+        internal static IEnumerator<RoutineStep> RedrawBar(BinaryEmulator Instance, WinWindow Window)
         {
             if (!Window.Visible || GetBarHeight(Window) == 0)
-                return;
+                yield break;
 
+            yield return RoutineStep.Call(MeasureItems(Instance, Window, GetBar(Window)));
             ulong Hdc = Win32kHelper.CreateDeviceContext(Instance, Window.Hwnd, true);
             if (Hdc == 0)
-                return;
+                yield break;
 
-            Win32kHelper.GetHostFrameInsets(Instance, Window, out int Left, out int Top, out int Right, out int Bottom);
-            DrawBar(Instance, Window, Hdc, new GdiClipRect { Left = Left, Top = Top, Right = (int)Window.Width - Right, Bottom = (int)Window.Height - Bottom });
-            Win32kHelper.ReleaseDeviceContext(Instance, Hdc);
+            try
+            {
+                Win32kHelper.GetHostFrameInsets(Instance, Window, out int Left, out int Top, out int Right, out int Bottom);
+                DrawBar(Instance, Window, Hdc, new GdiClipRect { Left = Left, Top = Top, Right = (int)Window.Width - Right, Bottom = (int)Window.Height - Bottom });
+                yield return RoutineStep.Call(DrawOwnerItems(Instance, Window, Hdc));
+            }
+            finally
+            {
+                Win32kHelper.ReleaseDeviceContext(Instance, Hdc);
+            }
+        }
+
+        // NT: xxxHiliteMenuItem and xxxMNInvertItem.
+        internal static IEnumerator<RoutineStep> HiliteItem(BinaryEmulator Instance, Win32kRoutine Routine, WinWindow Window, WinMenu Menu, int Index, bool On)
+        {
+            Routine.ReturnValue = 1;
+            bool Bar = (Menu.Flags & MenuFlagPopup) == 0;
+            if (Bar)
+            {
+                yield return RoutineStep.Call(MeasureItems(Instance, Window, Menu));
+                RecomputeBarIfNeeded(Instance, Window, Menu);
+            }
+
+            uint WParam = 0;
+            ulong LParam = 0;
+            if (Index >= 0)
+            {
+                if (Index >= Menu.Items.Count || (Bar && Window.Minimized))
+                    yield break;
+
+                WinMenuItem Item = Menu.Items[Index];
+                if ((Item.Type & MftSeparator) == 0)
+                {
+                    if (!SetHilite(Instance, Menu, Index, On))
+                        yield break;
+
+                    ulong Hdc = Window.Visible ? Win32kHelper.CreateDeviceContext(Instance, Window.Hwnd, Bar) : 0;
+                    if (Hdc != 0)
+                    {
+                        try
+                        {
+                            yield return RoutineStep.Call(MenuDrawing.DrawItem(Instance, Menu, Item, GetBarCanvas(Instance, Window, Hdc) with { Bar = Bar }, 0, true));
+                        }
+                        finally
+                        {
+                            Win32kHelper.ReleaseDeviceContext(Instance, Hdc);
+                        }
+                    }
+                }
+
+                WParam = GetSelectionParameter(Item, Index, 0);
+                LParam = Menu.Handle;
+            }
+
+            if (On)
+                yield return RoutineStep.Send(Window.Hwnd, MenuLoop.WM_MENUSELECT, WParam, LParam);
+        }
+
+        // WM_MENUSELECT names a submenu by its place.
+        internal static uint GetSelectionParameter(WinMenuItem Item, int Index, uint Flags)
+        {
+            const uint OpensPopup = 0x10;
+            bool Popup = Item.SubMenu != null;
+            Flags |= (Item.Type & 0x6B64) | (Item.State & 0x8B) | (Popup ? OpensPopup : 0);
+            return (Popup ? (ushort)Index : (ushort)Item.Id) | Flags << 16;
+        }
+
+        // NT: xxxDWP_DoNCActivate.
+        internal static IEnumerator<RoutineStep> ActivateFrame(BinaryEmulator Instance, Win32kRoutine Routine, WinWindow Window, bool Active, bool Redraw)
+        {
+            Routine.ReturnValue = 1;
+            Window.FrameActive = Active;
+            if (Redraw && !Window.Minimized)
+                yield return RoutineStep.Call(RedrawBar(Instance, Window));
         }
 
         // NT: xxxDrawMenuBarUnderlines.
-        internal static void SetBarUnderlines(BinaryEmulator Instance, WinWindow Window, bool Shown)
+        internal static IEnumerator<RoutineStep> SetBarUnderlines(BinaryEmulator Instance, WinWindow Window, bool Shown)
         {
             if (Window.MenuUnderlines == Shown)
-                return;
+                yield break;
 
             Window.MenuUnderlines = Shown;
-            RedrawBar(Instance, Window);
+            yield return RoutineStep.Call(RedrawBar(Instance, Window));
         }
 
         // NT: MNPositionSysMenu. The one item of the system menu lies where the caption shows the icon.
@@ -1050,6 +1208,12 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 ? Brush.ColorRef
                 : Instance.WinHelper.GetSystemColor(Bar ? Win32kHelper.COLOR_MENUBAR : Win32kHelper.COLOR_MENU);
 
+        // NT: MNIsCachedBmpOnly.
+        internal static bool IsSystemBitmapOnly(WinMenuItem Item) => (Item.State & ItemStateSystemBitmap) != 0 && Item.Text == null;
+
+        // NT: MNDrawHilite.
+        internal static bool IsHilited(WinMenuItem Item) => (Item.State & MfsHilite) != 0 && !IsSystemBitmapOnly(Item);
+
         internal static bool IsMeasuredByOwner(WinMenuItem Item) => (Item.Type & MftOwnerDraw) != 0 || Item.ItemBitmap == HbmMenuCallback;
 
         // The text ends at a tab. What follows goes to the next column, or to the right end after a backspace.
@@ -1086,7 +1250,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
         private static void MeasureBitmap(BinaryEmulator Instance, WinMenuItem Item, in MenuMetrics Metrics)
         {
-            if (Item.ItemBitmap == 0 || Item.BitmapWidth >= 0)
+            if (Item.ItemBitmap is 0 or HbmMenuCallback || Item.BitmapWidth >= 0)
                 return;
 
             if (Item.ItemBitmap > HbmMenuPopupMinimize && Win32kHelper.TryGetBitmap(Instance, Item.ItemBitmap, out Win32kBitmap Bitmap))
@@ -1683,13 +1847,13 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             return Instance._emulator.WriteMemory(Menu.Block + (ulong)Index * ItemSize, Data);
         }
 
-        private static bool Publish(BinaryEmulator Instance, WinMenu Menu)
+        private static bool Publish(BinaryEmulator Instance, WinMenu Menu, bool Resizes = true)
         {
             if (Menu.Freed)
                 return false;
 
-            Menu.Width = 0;
-            Menu.Height = 0;
+            if (Resizes)
+                Menu.Width = Menu.Height = 0;
             List<WinMenuItem> Items = Menu.Items;
             if (Items.Count == 0)
                 return PublishHeader(Instance, Menu);
