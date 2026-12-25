@@ -902,6 +902,8 @@ namespace Brovan.Core.Emulation.OS.Windows
                 if (Peer == null || Peer.Released)
                     continue;
 
+                // Read before the frames, so nothing that the other end wrote is left behind.
+                bool HasEnded = Peer.PeerEnded;
                 int Count = 0;
                 while (Count < MaxFramesPerPass && !Peer.Released && Peer.Inbound.TryReadFrame(InboundFrame, out int Length))
                 {
@@ -914,8 +916,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
                 if (Count == MaxFramesPerPass)
                     SessionPump.Rescan();
-
-                if (!Peer.Released && (Peer.PeerEnded || Peer.Inbound.IsBroken))
+                else if (!Peer.Released && (HasEnded || Peer.Inbound.IsBroken))
                     EndPeer(Instance, Connection);
             }
 
@@ -1384,7 +1385,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             }
         }
 
-        private static void Track(AlpcConnection Connection)
+        internal static void Track(AlpcConnection Connection)
         {
             AlpcRemotePeer Peer = Connection.Remote;
             Peer.Host = GuestSession.OpenWatchedHolder(Peer.PeerHolder);
@@ -1396,7 +1397,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             GuestSession.WatchMembersAgain();
         }
 
-        private static void ReleasePeer(AlpcConnection Connection)
+        internal static void ReleasePeer(AlpcConnection Connection)
         {
             AlpcRemotePeer Peer = Connection.Remote;
             if (Peer == null || Peer.Released)
