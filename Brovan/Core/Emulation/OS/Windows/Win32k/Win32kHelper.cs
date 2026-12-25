@@ -7937,8 +7937,8 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 State.Track.Settle(Instance);
         }
 
-        // NT holds the pointer for a capture only, and input that is read before can start one. So the first input that waits for
-        // the reader is settled when it reads. Beyond the window it goes to another window of the program or to none.
+        // NT holds the pointer for a capture only, and input that is read before can start or end one. So the first input that waits
+        // for the reader is settled when it reads. Without a capture it goes to the window under the point or to none.
         private static void SettleOutsideInput(BinaryEmulator Instance, Win32kState State, uint ThreadId)
         {
             while (true)
@@ -7963,28 +7963,29 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 if (!Input.Outside || GetCaptureOfThread(Instance, ThreadId) != 0)
                     return;
 
-                ulong Root = Instance.WinHelper.GetRootWindow(Instance.WinHelper.GetWindow(Input.Hwnd))?.Hwnd ?? 0;
                 WinWindow Under = TopLevelFromPoint(Instance, Input.X, Input.Y);
                 (int X, int Y) = PointIn(Under, Input.X, Input.Y);
-                if (Under != null && Under.Hwnd == Root && Under.OwnFrame == null && FindNCHit(Instance, Under, X, Y) is uint Hit && IsServedFramePart(Hit, Input.Message))
+                uint Hit = Under is { OwnFrame: null } ? FindNCHit(Instance, Under, X, Y) : HtClient;
+                bool Disabled = Under == null || (Under.Style & WindowStyleDisabled) != 0;
+                if (!Disabled && IsServedFramePart(Hit, Input.Message))
                 {
-                    RemoveMessageAt(State, Index, ApplyHit(Instance, Input, Root, Hit));
+                    RemoveMessageAt(State, Index, ApplyHit(Instance, Input, Under.Hwnd, Hit));
                     Instance.NoteScanPost();
                     Instance.WakeSignal.Bump();
                     continue;
                 }
 
-                if (Under == null || Under.Hwnd == Root || (Under.Style & WindowStyleDisabled) != 0 || !IsInGuestFrame(Instance, Under, X, Y))
+                if (Disabled || Hit != HtClient || !IsInGuestFrame(Instance, Under, X, Y))
                 {
                     RemoveMessageAt(State, Index);
-                    State.Track.PointerLeft(Instance, Root);
+                    State.Track.PointerLeft(Instance, Instance.WinHelper.GetRootWindow(Instance.WinHelper.GetWindow(Input.Hwnd))?.Hwnd ?? 0);
                     continue;
                 }
 
                 GetClientScreenOrigin(Instance, Under.Hwnd, out int Left, out int Top);
                 ulong LParam = HostEventQueue.MakeLParam(X - Left, Y - Top);
                 ulong Target = ResolveInputTarget(Instance, Under.Hwnd, Input.Message, Input.X, Input.Y, ref LParam);
-                bool AsksHit = HasOwnHitTest(Instance, Under.Hwnd, Input.Message);
+                bool AsksHit = AsksForHit(Instance, Target, Input.Message);
                 RemoveMessageAt(State, Index, new Win32kMessage(Target, Input.Message, Input.WParam, LParam, Input.Time, Input.X, Input.Y, IsInput: true,
                     AsksHit: AsksHit, Serial: ++State.LastInputSerial, ExtraInfo: Input.ExtraInfo));
                 Instance.NoteScanPost();
@@ -8292,7 +8293,10 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         internal static void TakeRead(BinaryEmulator Instance, ref Win32kMessage Message, uint ThreadId)
         {
             if (Message.AsksHit)
+            {
                 AnswerHit(Instance, Message, Message.Hwnd, HtClient);
+                Message = ApplyHit(Instance, Message, Message.Hwnd, HtClient);
+            }
 
             if (Message.IsInput)
                 TakeInput(Instance, Message, true);
@@ -8341,10 +8345,17 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         }
 
         // The window behind one that answered HTTRANSPARENT, when the same thread owns it.
-        internal static bool TryGetWindowBelow(BinaryEmulator Instance, ulong Hwnd, out ulong Below)
+        internal static bool TryGetWindowBelow(BinaryEmulator Instance, ulong Hwnd, int X, int Y, out ulong Below)
         {
-            Below = Instance.WinHelper.GetWindow(Hwnd)?.ParentHwnd ?? 0;
-            return Below != 0 && Instance.WinHelper.GetWindow(Below) is { } Parent && IsOwnedByCurrentThread(Instance, Parent);
+            Below = 0;
+            if (Instance.WinHelper.GetWindow(Instance.WinHelper.GetWindow(Hwnd)?.ParentHwnd ?? 0) is not { } Parent)
+                return false;
+
+            (X, Y) = PointIn(Parent, X, Y);
+            Instance.WinHelper.GetSurfaceOrigin(Parent.Hwnd, out _, out _, out ulong Root);
+            GetContentOrigin(Instance, Instance.WinHelper.GetWindow(Root), out int Left, out int Top);
+            Below = ChildFromPoint(Instance, Parent.Hwnd, X - Left, Y - Top, 0, Parent.Children.IndexOf(Hwnd) + 1);
+            return Instance.WinHelper.GetWindow(Below) is { } Window && IsOwnedByCurrentThread(Instance, Window);
         }
 
         // The queued input becomes what its hit makes of it. NT skips input that hit nothing.
@@ -9296,7 +9307,8 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
                 (int X, int Y) = IsWheel(Message) ? HostPointOnScreen(Instance, Root, in Event) : (State.CursorScreenX, State.CursorScreenY);
                 ulong Target = ResolveInputTarget(Instance, Root, Message, X, Y, ref LParam);
-                PostInput(Instance, State, Target, Message, WParam, LParam, in Event, !Event.Outside && HasOwnHitTest(Instance, Root, Message));
+                bool WaitsForReader = Event.Outside || IsPointerInput(Message) && GetCaptureWindow(Instance) != 0;
+                PostInput(Instance, State, Target, Message, WParam, LParam, Event with { Outside = WaitsForReader }, !WaitsForReader && AsksForHit(Instance, Target, Message));
 
                 if (State.MouseInPointer && (!Event.Outside || GetCaptureWindow(Instance) != 0))
                     PostPointerMessage(Instance, State, Target, Message, WParam, in Event);
@@ -9388,9 +9400,9 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         private static bool IsServedFramePart(uint Hit, uint Message)
             => Hit == HtMenu || Hit is HtCaption or HtSysMenu && Message is WM_RBUTTONDOWN or WM_RBUTTONUP;
 
-        // NT asks every window. Here only one that made its own frame is asked, because the host has the frame of the others.
-        private static bool HasOwnHitTest(BinaryEmulator Instance, ulong Root, uint Message)
-            => IsPointerInput(Message) && Instance.WinHelper.GetWindow(Root)?.OwnFrame != null && GetCaptureWindow(Instance) == 0;
+        // NT asks every window. The host has the frame of a top level window that did not make its own.
+        private static bool AsksForHit(BinaryEmulator Instance, ulong Hwnd, uint Message)
+            => IsPointerInput(Message) && Instance.WinHelper.GetWindow(Hwnd) is { } Window && (Window.ParentHwnd != 0 || Window.OwnFrame != null);
 
         private static bool IsInGuestFrame(BinaryEmulator Instance, WinWindow Window, int ScreenX, int ScreenY)
         {
@@ -10205,7 +10217,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         }
 
         // X and Y are on the surface of the top level window, which starts above the client area when there is a menu bar.
-        private static ulong ChildFromPoint(BinaryEmulator Instance, ulong Hwnd, int X, int Y, int Depth)
+        private static ulong ChildFromPoint(BinaryEmulator Instance, ulong Hwnd, int X, int Y, int Depth, int First = 0)
         {
             if (Depth >= MaxWindowTreeDepth)
                 return Hwnd;
@@ -10214,7 +10226,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             if (Window == null)
                 return Hwnd;
 
-            for (int i = 0; i < Window.Children.Count; i++)
+            for (int i = First; i < Window.Children.Count; i++)
             {
                 WinWindow Child = Instance.WinHelper.GetWindow(Window.Children[i]);
                 if (Child == null || !Child.Visible || (Child.Style & WindowStyleDisabled) != 0)

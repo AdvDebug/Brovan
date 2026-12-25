@@ -999,7 +999,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             uint Hit = (uint)Value;
             if (Hit == Win32k.Win32kHelper.HtTransparent)
             {
-                if (Win32k.Win32kHelper.TryGetWindowBelow(Emulator, Hwnd, out ulong Below))
+                if (Win32k.Win32kHelper.TryGetWindowBelow(Emulator, Hwnd, Input.X, Input.Y, out ulong Below))
                 {
                     Hwnd = Below;
                     if (Ask(Emulator))
