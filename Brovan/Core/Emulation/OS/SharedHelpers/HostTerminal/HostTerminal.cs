@@ -111,6 +111,11 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
 
         public static IHostTerminal Current => Volatile.Read(ref _current) ?? Create();
 
+        internal static bool IsHidden => Volatile.Read(ref _current) is HiddenTerminal;
+
+        // Before the guest runs.
+        internal static void Hide(Func<uint> CodePage) => Volatile.Write(ref _current, new HiddenTerminal(CodePage));
+
         private static IHostTerminal Create()
         {
             lock (CreateLock)

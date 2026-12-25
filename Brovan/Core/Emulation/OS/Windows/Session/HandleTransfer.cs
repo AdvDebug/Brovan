@@ -1,4 +1,5 @@
 using System.Text;
+using Brovan.Core.Emulation.OS.SharedHelpers;
 using Brovan.Core.Helpers;
 
 namespace Brovan.Core.Emulation.OS.Windows
@@ -362,8 +363,8 @@ namespace Brovan.Core.Emulation.OS.Windows
                     if (Stream is not (HostStreamKind.Input or HostStreamKind.Output or HostStreamKind.Error))
                         throw new FormatException($"unknown host stream kind {(byte)Stream}");
 
-                    // Stands for this process's own stream, which may be a console here.
-                    File = WinSysHelper.CreateStandardHandleFile(Stream);
+                    // Stands for this process's own stream, which may be a console here, but not the hidden one.
+                    File = HostTerminal.IsHidden ? WinSysHelper.CreateHostStreamFile(Stream) : WinSysHelper.CreateStandardHandleFile(Stream);
                     break;
                 }
 

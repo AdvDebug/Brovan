@@ -3163,7 +3163,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         }
 
         // Synchronous, as CreatePipe and a shell redirect open it.
-        private static WinFile CreateHostStreamFile(HostStreamKind Stream)
+        internal static WinFile CreateHostStreamFile(HostStreamKind Stream)
         {
             return new WinFile() { Device = true, Path = "\\Device\\NamedPipe\\Brovan", HostStream = Stream, Mode = WinFile.FILE_SYNCHRONOUS_IO_NONALERT };
         }
@@ -4238,11 +4238,14 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             Steam = SteamAppContext.Resolve(Emulator, GenerateRandomPID());
 
+            bool MakesConsole = TryMakeConsole();
+            if (MakesConsole && Binary.IsConsoleImage && InheritedStartup is { NamesStandardHandles: false })
+                Array.Clear(InheritedStd);
+
             STD_IN = InheritedStandardHandle(InheritedStd[0]);
             STD_OUT = InheritedStandardHandle(InheritedStd[1]);
             STD_ERR = InheritedStandardHandle(InheritedStd[2]);
 
-            bool MakesConsole = TryMakeConsole();
             if (Binary.IsConsoleImage)
             {
                 if (MakesConsole)
@@ -9103,6 +9106,12 @@ namespace Brovan.Core.Emulation.OS.Windows
                 Text[i] = Table.ToUnicode(Bytes[i], false);
 
             return new string(Text);
+        }
+
+        internal uint ReadOemCodePage()
+        {
+            ReadSystemCodePages(out _, out uint OemCodePage);
+            return OemCodePage;
         }
 
         // NT: ntdll RtlpQueryNlsSystemCodePages.

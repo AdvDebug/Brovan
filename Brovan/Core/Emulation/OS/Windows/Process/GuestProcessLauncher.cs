@@ -6,6 +6,7 @@ using System.Reflection.PortableExecutable;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Text;
+using Brovan.Core.Emulation.OS.SharedHelpers;
 using Brovan.Core.Helpers;
 using Brovan.Core.Settings;
 using static Brovan.Core.Helpers.BinaryHelpers;
@@ -30,10 +31,19 @@ namespace Brovan.Core.Emulation.OS.Windows
 
     // Each string is the content of a UNICODE_STRING. RuntimeData holds the bytes of the C runtime of the creator.
     internal sealed record StartupParameters(byte[] DllPath, byte[] WindowTitle, byte[] ShellInfo, byte[] RuntimeData, byte[] Window, long ConsoleHandle, uint ConsoleFlags,
-        uint ProcessGroupId)
+        uint ProcessGroupId, bool HidesConsole)
     {
         // DETACHED_PROCESS. The other values below zero ask for a new console.
         internal const long DetachedConsole = -1;
+
+        // CREATE_NO_WINDOW.
+        private const long ConsoleWithoutWindow = -3;
+
+        private const int WindowFlagsOffset = 28;
+        private const uint UseStdHandles = 0x100;
+
+        // kernelbase (ConsoleAllocate): without it a new console brings its own three handles.
+        internal bool NamesStandardHandles => (BinaryPrimitives.ReadUInt32LittleEndian(Window.AsSpan(WindowFlagsOffset)) & UseStdHandles) != 0;
 
         internal const ulong ConsoleHandleOffset = 0x10;
         internal const ulong ConsoleFlags64 = 0x18;
@@ -74,7 +84,9 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             long ConsoleHandle = Is64 ? BinaryPrimitives.ReadInt64LittleEndian(Console) : BinaryPrimitives.ReadInt32LittleEndian(Console);
             uint ConsoleFlags = BinaryPrimitives.ReadUInt32LittleEndian(Console.Slice((int)((Is64 ? ConsoleFlags64 : ConsoleFlags32) - ConsoleHandleOffset)));
-            Startup = new StartupParameters(DllPath, WindowTitle, ShellInfo, RuntimeData, Window, ConsoleHandle, ConsoleFlags, BinaryPrimitives.ReadUInt32LittleEndian(Group));
+            bool HidesConsole = ConsoleHandle == ConsoleWithoutWindow || (HostTerminal.IsHidden && (int)ConsoleHandle > 0);
+            Startup = new StartupParameters(DllPath, WindowTitle, ShellInfo, RuntimeData, Window, ConsoleHandle, ConsoleFlags, BinaryPrimitives.ReadUInt32LittleEndian(Group),
+                HidesConsole);
             return true;
         }
 
@@ -109,6 +121,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             Writer.Write(Startup.ConsoleHandle);
             Writer.Write(Startup.ConsoleFlags);
             Writer.Write(Startup.ProcessGroupId);
+            Writer.Write(Startup.HidesConsole);
         }
 
         private static void WriteString(BinaryWriter Writer, byte[] Data)
@@ -121,7 +134,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         {
             return Reader.ReadBoolean()
                 ? new StartupParameters(ReadString(Reader), ReadString(Reader), ReadString(Reader), ReadString(Reader), ReadExactly(Reader, WindowBytes), Reader.ReadInt64(),
-                    Reader.ReadUInt32(), Reader.ReadUInt32())
+                    Reader.ReadUInt32(), Reader.ReadUInt32(), Reader.ReadBoolean())
                 : null;
         }
 
@@ -138,7 +151,7 @@ namespace Brovan.Core.Emulation.OS.Windows
     internal static class ProcessInheritance
     {
         private const uint Magic = 0x48495642;
-        private const uint Version = 19;
+        private const uint Version = 20;
         private const int MaxEntries = 4096;
         private const int MaxMounts = 256;
         private const int MaxMountExclusions = 256;
@@ -669,6 +682,8 @@ namespace Brovan.Core.Emulation.OS.Windows
                 }
 
                 Helper.InheritedStartup = StartupParameters.Read(Reader);
+                if (Helper.InheritedStartup is { HidesConsole: true })
+                    HostTerminal.Hide(Helper.ReadOemCodePage);
                 int IdentityLength = Reader.ReadInt32();
                 byte[] Form = IdentityLength > 0 && IdentityLength <= TokenTransfer.MaxFormBytes ? Reader.ReadBytes(IdentityLength) : null;
                 if (Form == null || Form.Length != IdentityLength)
