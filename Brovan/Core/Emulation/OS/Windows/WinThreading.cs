@@ -625,6 +625,26 @@ namespace Brovan.Core.Emulation.OS.Windows
         }
     }
 
+    // NT: SMF_CB_REQUEST. The sender goes on, and the answer comes back to it as a send that runs its callback (SMF_CB_REPLY).
+    internal sealed class WinCallbackSend : WinSentMessageReply
+    {
+        internal readonly ulong Callback;
+        internal readonly ulong CallbackData;
+
+        internal WinCallbackSend(EmulatedThread Sender, ulong Hwnd, uint Message, bool Ansi, ulong Callback, ulong CallbackData)
+            : base(Sender, 0, Hwnd, Message, Ansi)
+        {
+            this.Callback = Callback;
+            this.CallbackData = CallbackData;
+        }
+
+        protected override void Answer(BinaryEmulator Emulator)
+        {
+            if (Sender.State != EmulatedThreadState.Terminated)
+                Win32k.Win32kHelper.QueueSendCallback(Emulator, this);
+        }
+    }
+
     internal sealed class WinSendMessageTimeout : WinCallbackContinuation
     {
         private readonly ulong Parameters;

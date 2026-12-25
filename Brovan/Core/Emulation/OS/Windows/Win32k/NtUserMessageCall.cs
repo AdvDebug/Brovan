@@ -43,6 +43,9 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 return Win32kHelper.FailWithError(Instance, Win32kHelper.ERROR_NOACCESS);
             }
 
+            if (FunctionId is Win32kHelper.FnidSendMessageCallback or Win32kHelper.FnidSendNotifyMessage && Win32kHelper.IsSyncOnly(Message, WParam))
+                return Win32kHelper.FailWithError(Instance, Win32kHelper.ERROR_MESSAGE_SYNC_ONLY);
+
             if (Win32kHelper.IsSendMessageFunction(FunctionId))
             {
                 WinWindow Target = Hwnd == 0 ? null : Instance.WinHelper.GetWindow(Hwnd);
@@ -102,6 +105,10 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 else if (AwaitsReply && Target != null && Target.OwnerThreadId != 0)
                 {
                     return Win32kHelper.SendToOtherThread(Instance, Target, Message, WParam, LParam, Ansi, TimeoutParameters);
+                }
+                else if (Target != null && Target.OwnerThreadId != 0 && FunctionId == Win32kHelper.FnidSendMessageCallback && Callback != 0)
+                {
+                    return Win32kHelper.SendWithCallback(Instance, Hwnd, Message, WParam, LParam, Ansi, Callback, Data);
                 }
                 else if (Target != null && Target.OwnerThreadId != 0
                     && (FunctionId == Win32kHelper.FnidSendNotifyMessage || (FunctionId == Win32kHelper.FnidSendMessageCallback && Callback == 0)))

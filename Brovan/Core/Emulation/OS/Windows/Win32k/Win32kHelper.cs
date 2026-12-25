@@ -290,6 +290,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         internal const uint ERROR_MR_MID_NOT_FOUND = 317;
         internal const uint ERROR_NOT_FOUND = 1168;
         internal const uint ERROR_INVALID_FLAGS = 1004;
+        internal const uint ERROR_MESSAGE_SYNC_ONLY = 1159;
         internal const uint ERROR_POPUP_ALREADY_ACTIVE = 1446;
         internal const uint ERROR_INVALID_CURSOR_HANDLE = 1402;
         internal const uint ERROR_INVALID_ACCEL_HANDLE = 1403;
@@ -302,7 +303,6 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         internal const uint ERROR_NOACCESS = 998;
         internal const uint ERROR_PRIVILEGE_NOT_HELD = 1314;
         internal const uint ERROR_INVALID_USER_BUFFER = 1784;
-        internal const uint ERROR_MESSAGE_SYNC_ONLY = 1159;
         internal const uint ERROR_INVALID_WINDOW_HANDLE = 1400;
         private const uint ERROR_TIMEOUT = 1460;
         private const uint SMTO_BLOCK = 0x1;
@@ -932,28 +932,6 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
         internal const uint SwpShowWindow = 0x0040;
         internal const uint SwpHideWindow = 0x0080;
-
-        // NT: the messages of a posted queue that only a send can carry (MessageTable), because they can have a pointer.
-        private static ReadOnlySpan<ushort> SendOnlyMessages => new ushort[]
-        {
-            0x0001, 0x000C, 0x000D, 0x000E, 0x0014, 0x001A, 0x001B, 0x0024, 0x0027, 0x002B, 0x002C, 0x002D, 0x0031, 0x0038, 0x0039, 0x003C,
-            0x0046, 0x0047, 0x0049, 0x004A, 0x0053, 0x0059, 0x005A, 0x0070, 0x007C, 0x007D, 0x0081, 0x0083, 0x0085, 0x0087, 0x008B, 0x008C,
-            0x0090, 0x0091, 0x0092, 0x0093, 0x0094, 0x0095, 0x00B0, 0x00B2, 0x00B3, 0x00B4, 0x00C2, 0x00C4, 0x00CB, 0x00E3, 0x00E9, 0x00EA,
-            0x00EB, 0x0108, 0x010A, 0x0110, 0x011A, 0x011C, 0x0124, 0x0132, 0x0133, 0x0134, 0x0135, 0x0136, 0x0137, 0x0138, 0x0140, 0x0143,
-            0x0148, 0x0149, 0x014A, 0x014C, 0x014D, 0x0152, 0x0158, 0x0164, 0x0180, 0x0181, 0x0189, 0x018A, 0x018C, 0x018F, 0x0191, 0x0192,
-            0x0196, 0x0198, 0x01A2, 0x01AA, 0x01AB, 0x01AC, 0x01AD, 0x01B2, 0x01EB, 0x0210, 0x0213, 0x0214, 0x0216, 0x0220, 0x0229, 0x022A,
-            0x022B, 0x022D, 0x022E, 0x022F, 0x024D, 0x0281, 0x0283, 0x0288, 0x02E0, 0x02E1, 0x02E2, 0x02E3, 0x02E4, 0x02E5, 0x02E6, 0x02FA,
-            0x0309, 0x030B, 0x030C, 0x0314, 0x032C, 0x033F, 0x0341, 0x0344,
-        };
-
-        internal static bool IsSendOnly(uint Message, ulong WParam)
-        {
-            const uint WM_POWERBROADCAST = 0x0218;
-            const uint WM_DEVICECHANGE = 0x0219;
-
-            return Message < 0x400 && (SendOnlyMessages.BinarySearch((ushort)Message) >= 0
-                || (Message is WM_POWERBROADCAST or WM_DEVICECHANGE && (WParam & 0x8000) != 0));
-        }
 
         /// <returns>False when another process holds the session lock. Nothing changed then.</returns>
         internal static bool TryChangeParent(BinaryEmulator Instance, WinWindow Window, ulong NewParentHwnd, out uint Error, out ulong Previous)
@@ -7125,6 +7103,35 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             Instance.WakeSignal.Bump();
         }
 
+        // NT: bSyncOnly of MessageTable, as first and last message of each run.
+        private static ReadOnlySpan<ushort> SyncOnlyMessages =>
+        [
+            0x1, 0x1, 0xC, 0xE, 0x14, 0x14, 0x1A, 0x1B, 0x24, 0x24, 0x27, 0x27, 0x2B, 0x2D, 0x31, 0x31, 0x38, 0x39, 0x3C, 0x3C, 0x46, 0x47, 0x49, 0x4A,
+            0x53, 0x53, 0x59, 0x5A, 0x70, 0x70, 0x7C, 0x7D, 0x81, 0x81, 0x83, 0x83, 0x85, 0x85, 0x87, 0x87, 0x8B, 0x8C, 0x90, 0x95, 0xB0, 0xB0,
+            0xB2, 0xB4, 0xC2, 0xC2, 0xC4, 0xC4, 0xCB, 0xCB, 0xE3, 0xE3, 0xE9, 0xEB, 0x108, 0x108, 0x10A, 0x10A, 0x110, 0x110, 0x11A, 0x11A,
+            0x11C, 0x11C, 0x124, 0x124, 0x132, 0x138, 0x140, 0x140, 0x143, 0x143, 0x148, 0x14A, 0x14C, 0x14D, 0x152, 0x152, 0x158, 0x158,
+            0x164, 0x164, 0x180, 0x181, 0x189, 0x18A, 0x18C, 0x18C, 0x18F, 0x18F, 0x191, 0x192, 0x196, 0x196, 0x198, 0x198, 0x1A2, 0x1A2,
+            0x1AA, 0x1AD, 0x1B2, 0x1B2, 0x1EB, 0x1EB, 0x210, 0x210, 0x213, 0x214, 0x216, 0x216, 0x220, 0x220, 0x229, 0x22B, 0x22D, 0x22F,
+            0x24D, 0x24D, 0x281, 0x281, 0x283, 0x283, 0x288, 0x288, 0x2E0, 0x2E6, 0x2FA, 0x2FA, 0x309, 0x309, 0x30B, 0x30C, 0x314, 0x314,
+            0x32C, 0x32C, 0x33F, 0x33F, 0x341, 0x341, 0x344, 0x344,
+        ];
+
+        private const uint FirstUserMessage = 0x0400;
+
+        // NT: TESTSYNCONLYMESSAGE. Such a message has a pointer that is good only while its sender waits.
+        internal static bool IsSyncOnly(uint Message, ulong WParam)
+        {
+            if (Message >= FirstUserMessage)
+                return false;
+
+            if (Message is WM_POWERBROADCAST or WM_DEVICECHANGE)
+                return (WParam & 0x8000) != 0;
+
+            ReadOnlySpan<ushort> Runs = SyncOnlyMessages;
+            int Index = Runs.BinarySearch((ushort)Message);
+            return Index >= 0 || (~Index & 1) != 0;
+        }
+
         internal static NTSTATUS PostSend(BinaryEmulator Instance, ulong Hwnd, uint Message, ulong WParam, ulong LParam, bool WithoutSender)
         {
             PostNotification(Instance, Hwnd, Message, WParam, LParam, WithoutSender);
@@ -7202,6 +7209,23 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             (State.PendingSends ??= new List<WinSentMessageReply>()).Add(Send);
             return Send;
         }
+
+        internal static NTSTATUS SendWithCallback(BinaryEmulator Instance, ulong Hwnd, uint Message, ulong WParam, ulong LParam, bool Ansi, ulong Callback, ulong Data)
+        {
+            QueueSend(Instance, Hwnd, Message, WParam, LParam, new WinCallbackSend(Instance.CurrentThread, Hwnd, Message, Ansi, Callback, Data));
+            Instance.SetRawSyscallReturn(1);
+            return NTSTATUS.STATUS_SUCCESS;
+        }
+
+        internal static void QueueSendCallback(BinaryEmulator Instance, WinCallbackSend Send)
+        {
+            Win32kMessage Notification = new Win32kMessage(Send.Hwnd, Send.Message, 0, 0, Instance.WinHelper.KuserSharedData.CurrentTickCount, 0, 0, 0, true);
+            GetState(Instance).SentNotifications.Add(new Win32kSentNotification(Notification, 0, 0, Send, WinHookedStepKind.None));
+            Instance.WakeSignal.Bump();
+        }
+
+        private static bool IsForThread(BinaryEmulator Instance, in Win32kSentNotification Notification, uint ThreadId)
+            => Notification.Reply is WinCallbackSend { Replied: true } Answered ? Answered.Sender.ThreadId == ThreadId : OwnedByThread(Instance, Notification.Message.Hwnd, ThreadId);
 
         internal static void QueueSend(BinaryEmulator Instance, ulong Hwnd, uint Message, ulong WParam, ulong LParam, WinSentMessageReply Send)
         {
@@ -7379,8 +7403,18 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                     continue;
 
                 WinSentMessageReply Reply = Pending[i].Reply;
+                if (Reply is WinCallbackSend { Replied: true })
+                    continue;
+
                 Pending.RemoveAt(i);
                 Reply?.EndDelivery(Instance, 0);
+            }
+
+            // One with a callback ends here even while its procedure runs, and its answer is lost.
+            foreach (WinUserCallbackFrame Frame in WinEmulatedThread.TryGetState(Instance.CurrentThread)?.UserCallbackFrames ?? [])
+            {
+                if (Frame.ReceivedSend is WinCallbackSend Send && Send.Hwnd == Hwnd)
+                    Send.EndDelivery(Instance, 0);
             }
         }
 
@@ -7390,7 +7424,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             for (int i = Pending.Count - 1; i >= 0; i--)
             {
                 WinSentMessageReply Reply = Pending[i].Reply;
-                if (Reply == null || !OwnedByThread(Instance, Pending[i].Message.Hwnd, ThreadId))
+                if (Reply == null || Reply is WinCallbackSend { Replied: true } || !OwnedByThread(Instance, Pending[i].Message.Hwnd, ThreadId))
                     continue;
 
                 Pending.RemoveAt(i);
@@ -7409,7 +7443,8 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                     continue;
 
                 Pending.RemoveAt(i);
-                Reply.EndDelivery(Instance, 0);
+                if (Reply is not WinCallbackSend)
+                    Reply.EndDelivery(Instance, 0);
             }
 
             RemoteWindowSend.EndFrom(Instance, Thread);
@@ -7489,7 +7524,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 }
 
                 bool Eligible = IsOwnSend(Candidate, ThreadId) ? Candidate.Depth >= Depth : Reading;
-                if (Eligible && OwnedByThread(Instance, Candidate.Message.Hwnd, ThreadId))
+                if (Eligible && IsForThread(Instance, Candidate, ThreadId))
                 {
                     // The top-level window gets the messages of its activation before the focus goes on to its child.
                     if (Candidate.Step != WinHookedStepKind.GiveFocus)
@@ -7516,7 +7551,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         // A send whose sender waits is never overtaken.
         private static bool IsDeliverable(BinaryEmulator Instance, in Win32kSentNotification Notification)
         {
-            return Instance.WinHelper.GetWindow(Notification.Message.Hwnd) != null
+            return Notification.Reply is WinCallbackSend { Replied: true } || Instance.WinHelper.GetWindow(Notification.Message.Hwnd) != null
                 && (Notification.Reply != null || !IsOvertaken(Instance, Notification.Message));
         }
 
@@ -7529,7 +7564,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         {
             foreach (Win32kSentNotification Candidate in State.SentNotifications)
             {
-                if (!IsOwnSend(Candidate, ThreadId) && OwnedByThread(Instance, Candidate.Message.Hwnd, ThreadId)
+                if (!IsOwnSend(Candidate, ThreadId) && IsForThread(Instance, Candidate, ThreadId)
                     && IsDeliverable(Instance, Candidate))
                 {
                     return true;
@@ -7545,6 +7580,10 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
             if (Entry.Step != WinHookedStepKind.None)
                 return new WinHookedStep(Entry.Step, Notification.Hwnd, Notification.WParam).Begin(Instance, new WindowHookFrame(0, SyscallRetryRip, Result));
+
+            if (Entry.Reply is WinCallbackSend { Replied: true } Answered)
+                return InvokeWindowProc(Instance, Answered.Hwnd, Answered.Callback, Answered.Message, Answered.CallbackData, Answered.Result, SyscallRetryRip: SyscallRetryRip,
+                    DeferredSyscallResult: Result, Sender: TextKind.None, Caller: WindowProcCaller.Dispatch);
 
             WinWindow Window = Instance.WinHelper.GetWindow(Notification.Hwnd);
             uint ThreadId = Instance.CurrentThread?.ThreadId ?? 0;

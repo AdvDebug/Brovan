@@ -18,6 +18,9 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 return NTSTATUS.STATUS_SUCCESS;
             }
 
+            if (Win32kHelper.IsSyncOnly(Message, WParam))
+                return Win32kHelper.FailWithError(Instance, Win32kHelper.ERROR_MESSAGE_SYNC_ONLY);
+
             if (TargetThreadId == 0
                 || !Instance.Threads.TryGetValue(TargetThreadId, out EmulatedThread Target)
                 || Target == null
