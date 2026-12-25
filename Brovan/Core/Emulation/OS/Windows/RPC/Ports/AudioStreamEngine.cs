@@ -130,16 +130,19 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
             WritePositionRecord(Base + (Selector == 0 ? OffPositionRecord1 : OffPositionRecord0), Position, Qpc, SampleRate, PositionContinuous);
             Interlocked.Exchange(ref *(int*)(Base + OffPositionSelector), Selector == 0 ? 1 : 0);
 
+            // A start that is latched for a stopped stream stays for the next run, whose positions can begin at 0.
             int Flags = Volatile.Read(ref *(int*)(Base + OffVolatileFlags));
-            if ((Flags & FlagStartLatched) != 0)
+            if ((Flags & (FlagRunning | FlagStartLatched)) != FlagRunning)
                 return;
 
             *(ulong*)(Base + OffStartPosition) = Position;
             *(ulong*)(Base + OffStartPadding) = 0;
             *(long*)(Base + OffStartQpc) = Qpc;
             Interlocked.Exchange(ref *(long*)(Base + OffStartBytes), (long)Position * BlockAlign);
-            Interlocked.Or(ref *(int*)(Base + OffVolatileFlags), FlagsTimestamped);
+            Interlocked.CompareExchange(ref *(int*)(Base + OffVolatileFlags), Flags | FlagsTimestamped, Flags);
         }
+
+        protected unsafe void ForgetStart() => Interlocked.And(ref *(int*)((byte*)Block + OffVolatileFlags), ~FlagStartLatched);
 
         protected static unsafe void WritePositionRecord(byte* Record, ulong Position, long Qpc, float SampleRate, uint Flags)
         {
@@ -298,13 +301,19 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
                     Output.Write(Edge.Enter(Converter.Convert(Chunk.AsSpan(0, Take), Gains)));
 
                     // A reset during the write stays visible to the next round.
-                    Interlocked.CompareExchange(ref *(long*)(Base + OffServerCursor), Read + Take, Read);
+                    if (Interlocked.CompareExchange(ref *(long*)(Base + OffServerCursor), Read + Take, Read) != Read)
+                        continue;
+
                     Read += Take;
                     TransferredBytes += Take;
 
                     long Heard = Read / BlockAlign - (long)(Output.QueuedBytes * StreamFramesPerSinkByte);
                     Played = Math.Max(Played, Heard);
                     PublishPosition((ulong)Played, SampleRate, BlockAlign, GuestQpc());
+
+                    // The client can stop, reset and start again before the position is out.
+                    if (Interlocked.Read(ref *(long*)(Base + OffServerCursor)) != Read)
+                        ForgetStart();
                     SignalPeriod();
                 }
             }
