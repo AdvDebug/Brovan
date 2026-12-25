@@ -2764,6 +2764,7 @@ namespace Brovan.Core.Emulation.Guests
             {
                 // No request of another process starts something here from now on.
                 WinHelper.OwnProcess.Exiting = true;
+                GuestProcessLauncher.CancelUnfinished(Instance);
                 RemoteCalls.RunDown(Instance);
             }
 

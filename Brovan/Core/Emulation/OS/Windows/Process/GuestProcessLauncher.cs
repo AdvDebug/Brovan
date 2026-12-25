@@ -771,6 +771,8 @@ namespace Brovan.Core.Emulation.OS.Windows
         // No creator waits longer than this for the startup of its child.
         internal const int LongestStartupMilliseconds = StartupTimeoutMilliseconds + MaxStartupHoldMilliseconds + StartupHoldGraceMilliseconds;
 
+        private const int KillTimeoutMilliseconds = 2000;
+
         private const int HeaderBytes = 0x400;
         private const ushort DosSignature = 0x5A4D;
         private const uint NtSignature = 0x00004550;
@@ -833,7 +835,10 @@ namespace Brovan.Core.Emulation.OS.Windows
             internal bool Runs => Volatile.Read(ref Stage) == Running;
 
             // Under KernelLock.
-            internal bool Settled => StartEnded.IsCompleted && (Runs || Holds == null);
+            internal bool Settled => StartEnded.IsCompleted && Holds == null;
+
+            // Under KernelLock. A create is finished when its thread takes the child, or when the child of an ended thread started.
+            internal bool Unfinished => Holds != null && (Volatile.Read(ref Dropped) == 0 || !Startup.IsCompleted || !Ready);
 
             internal void EndStart() => StartEnd.TrySetResult();
 
@@ -853,12 +858,15 @@ namespace Brovan.Core.Emulation.OS.Windows
             }
 
             // Under KernelLock.
-            internal void Cancel()
+            internal bool Cancel()
             {
                 ReleaseHolds();
                 Drop();
-                if (Interlocked.Exchange(ref Stage, Cancelled) == Running)
-                    GuestProcessLauncher.Abandon(Started);
+                if (Interlocked.Exchange(ref Stage, Cancelled) != Running)
+                    return false;
+
+                GuestProcessLauncher.Abandon(Started);
+                return true;
             }
 
             // Under KernelLock.
@@ -898,7 +906,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             }
 
             // NT finishes a create before the creating thread ends, so the child keeps running. At the end of the process the
-            // holds stay, which passes what they hold on to the child.
+            // holds stay, and CancelUnfinished ends the child or leaves them to pass what they hold on to it.
             void IAbandonableWork.Abandon()
             {
                 if (!Owner.OwnProcess.Exiting)
@@ -983,12 +991,32 @@ namespace Brovan.Core.Emulation.OS.Windows
             return true;
         }
 
+        // Under KernelLock, before the files of the process run down.
+        // NT: PspInsertProcess refuses the child of a terminated creator with STATUS_PROCESS_IS_TERMINATING.
+        internal static void CancelUnfinished(BinaryEmulator Instance)
+        {
+            foreach (PendingLaunch Launch in Instance.WinHelper.Launches)
+            {
+                if (!Launch.Unfinished)
+                    continue;
+
+                Launch.Refusal = NTSTATUS.STATUS_PROCESS_IS_TERMINATING;
+
+                // The child can hold a shared file until its host process is gone.
+                if (Launch.Cancel() && !HasEnded(Launch.Started.HostProcess, KillTimeoutMilliseconds))
+                    Utils.LogError("[GuestProcessLauncher] The host process of a cancelled child did not end, so a file it holds can stay.");
+            }
+        }
+
         // NT finishes a create before its thread ends.
         internal static void EndStarts(BinaryEmulator Instance, int TimeoutMilliseconds)
         {
             PendingLaunch[] Launches;
             using (Instance.KernelLock.EnterScope())
+            {
+                CancelUnfinished(Instance);
                 Launches = Instance.WinHelper.Launches.ToArray();
+            }
 
             if (Launches.Length == 0)
                 return;
@@ -1040,7 +1068,8 @@ namespace Brovan.Core.Emulation.OS.Windows
                 Launch.Ready = false;
             }
 
-            if (!Launch.Ready)
+            // Cancel ended the child of a launch that no longer runs.
+            if (!Launch.Ready && Launch.Runs)
             {
                 Utils.LogError($"[GuestProcessLauncher] {Path.GetFileName(Launch.Started.HostImage)} never reached guest startup.");
                 Abandon(Launch.Started);
@@ -1053,7 +1082,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         {
             Process = null;
             Launch.ReleaseHolds();
-            if (!Launch.Ready)
+            if (!Launch.Ready || !Launch.Runs)
             {
                 // Never a status that passes NT_SUCCESS, because the creator would take the launch as a created process.
                 Status = Launch.Refusal;
@@ -1522,6 +1551,18 @@ namespace Brovan.Core.Emulation.OS.Windows
             catch (Exception Ex)
             {
                 Utils.LogError($"[GuestProcessLauncher] Failed to stop host process {HostProcess.Id}: {Ex.Message}");
+            }
+        }
+
+        private static bool HasEnded(Process HostProcess, int TimeoutMilliseconds)
+        {
+            try
+            {
+                return HostProcess == null || HostProcess.WaitForExit(TimeoutMilliseconds);
+            }
+            catch (Exception Error) when (Error is InvalidOperationException or System.ComponentModel.Win32Exception)
+            {
+                return false;
             }
         }
 
