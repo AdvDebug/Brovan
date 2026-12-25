@@ -999,7 +999,8 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         private IEnumerator<RoutineStep> StartByKey(Win32kRoutine R, char Key)
         {
             KeyUsed = true;
-            yield return RoutineStep.Call(Win32kMenu.SetBarUnderlines(Instance, NotifyWindow, true));
+            if (NotifyWindow is { } Window)
+                yield return RoutineStep.Call(Win32kMenu.SetBarUnderlines(Instance, Window, true));
             yield return RoutineStep.Call(StartMenu(R, true));
             if (R.Answer == 0)
                 yield break;
